@@ -243,16 +243,30 @@ fn assert_monitor_controls(mgr: &mut ExtensionManager, mon_ctx: &MonitorCtx) {
         .expect("kylver.monitor panel node");
     let panel_texts = texts_in(&monitor_panel);
     for expected in [
+        "Displays",
+        "Brightness",
         "Studio Display DP-1",
+        "All Displays",
         "Night Light",
-        "Scale",
-        "Resolution",
-        "Refresh Rate",
-        "Arrangement",
+        "Text size",
+        "Display details",
     ] {
         assert!(
             panel_texts.contains(&expected),
             "expected '{expected}' in kylver.monitor panel, got {panel_texts:?}"
+        );
+    }
+
+    mgr.on_action("kylver.monitor", "toggle_details", json!({}))
+        .expect("expand display details");
+    let expanded_panel = mgr
+        .render_panel("kylver.monitor", &panel_ctx)
+        .expect("expanded kylver.monitor panel node");
+    let expanded_texts = texts_in(&expanded_panel);
+    for expected in ["Scale", "Resolution", "Refresh Rate", "Arrangement"] {
+        assert!(
+            expanded_texts.contains(&expected),
+            "expected '{expected}' in expanded kylver.monitor panel, got {expanded_texts:?}"
         );
     }
 }
@@ -493,6 +507,8 @@ fn check_laptop_panel(mgr: &mut ExtensionManager, panel_ctx: &PanelCtx, multi_sn
     //    Night Light Auto Solar, Display Enabled, and Mirror/Extend.
     mgr.on_action("kylver.monitor", "select_monitor", json!({ "index": 1 }))
         .expect("select eDP-1");
+    mgr.on_action("kylver.monitor", "toggle_details", json!({}))
+        .expect("expand display details");
     let _ = mgr.deliver_event("compositor.changed", multi_snap.clone());
     let edp_panel = mgr
         .render_panel("kylver.monitor", panel_ctx)
@@ -500,7 +516,7 @@ fn check_laptop_panel(mgr: &mut ExtensionManager, panel_ctx: &PanelCtx, multi_sn
     let edp_texts = texts_in(&edp_panel);
     assert!(
         edp_texts.contains(&"Brightness"),
-        "eDP-1 panel must show sysfs Brightness, got {edp_texts:?}"
+        "eDP-1 panel must show Brightness section, got {edp_texts:?}"
     );
     assert!(edp_texts.contains(&"82%"));
     assert_auto_solar(&edp_texts);
@@ -508,8 +524,8 @@ fn check_laptop_panel(mgr: &mut ExtensionManager, panel_ctx: &PanelCtx, multi_sn
 }
 
 fn assert_auto_solar(edp_texts: &[&str]) {
-    assert!(edp_texts.contains(&"Warmth · Auto Solar"));
-    assert!(edp_texts.contains(&"3600K"));
+    assert!(edp_texts.contains(&"Auto Solar"));
+    assert!(edp_texts.contains(&"3600 K"));
 }
 
 fn assert_display_modes(edp_texts: &[&str]) {
@@ -519,7 +535,6 @@ fn assert_display_modes(edp_texts: &[&str]) {
 }
 
 fn check_ddc_panel(mgr: &mut ExtensionManager, panel_ctx: &PanelCtx, multi_snap: &Value) {
-    // 2. Select DP-1 (re-push snapshot brightness so mock brightness_get doesn't clobber DDC/CI tag).
     mgr.on_action("kylver.monitor", "select_monitor", json!({ "index": 2 }))
         .expect("select DP-1");
     let _ = mgr.deliver_event("compositor.changed", multi_snap.clone());
@@ -528,8 +543,8 @@ fn check_ddc_panel(mgr: &mut ExtensionManager, panel_ctx: &PanelCtx, multi_snap:
         .expect("DP-1 panel");
     let dp_texts = texts_in(&dp_panel);
     assert!(
-        dp_texts.contains(&"Brightness · DDC/CI"),
-        "external DDC/CI monitor must display DDC/CI brightness header, got {dp_texts:?}"
+        dp_texts.iter().any(|t| t.contains("DDC/CI")),
+        "external DDC/CI monitor must display DDC/CI metadata, got {dp_texts:?}"
     );
     assert!(
         dp_texts
@@ -565,7 +580,6 @@ fn change_external_display(mgr: &mut ExtensionManager, multi_snap: &Value) {
 }
 
 fn check_projector_panel(mgr: &mut ExtensionManager, panel_ctx: &PanelCtx, multi_snap: Value) {
-    // 3. Restore 3-output snapshot, select HDMI-A-1 (unavailable brightness) -> slider is hidden cleanly.
     let _ = mgr.deliver_event("compositor.changed", multi_snap.clone());
     mgr.on_action("kylver.monitor", "select_monitor", json!({ "index": 3 }))
         .expect("select HDMI-A-1");
@@ -575,8 +589,12 @@ fn check_projector_panel(mgr: &mut ExtensionManager, panel_ctx: &PanelCtx, multi
         .expect("HDMI-A-1 panel");
     let hdmi_texts = texts_in(&hdmi_panel);
     assert!(
-        !hdmi_texts.iter().any(|t| t.starts_with("Brightness")),
-        "unavailable brightness output must hide Brightness slider, got {hdmi_texts:?}"
+        hdmi_texts.iter().any(|t| t == &"3 · HDMI-A-1"),
+        "HDMI-A-1 row must still appear for selection, got {hdmi_texts:?}"
+    );
+    assert!(
+        !hdmi_texts.iter().any(|t| t.starts_with("Brightness ·")),
+        "unavailable brightness output must not display a Brightness backend header, got {hdmi_texts:?}"
     );
 }
 

@@ -18,7 +18,7 @@ mod panel;
 #[path = "monitor/view.rs"]
 mod view;
 
-use view::{collect_texts, find_button_on_press, find_slider, find_toggle, has_key, node_props};
+use view::{collect_texts, find_slider, find_toggle, has_key, node_props};
 
 fn mode(width: u32, height: u32, refresh_mhz: u32) -> Value {
     json!({ "width": width, "height": height, "refresh_mhz": refresh_mhz })

@@ -113,14 +113,18 @@ fn night_light_toggle_slider_clamping_and_presets() {
 }
 
 fn check_disabled_controls(mgr: &mut ExtensionManager) {
-    // Initially Night Light is available & disabled: toggle shows, slider & presets stay collapsed.
     let panel_off = render_panel_or_panic(mgr, "eDP-1");
     let Some(toggle_off) = find_toggle(&panel_off, "night_light_toggle") else {
         panic!("expected night_light_toggle when night_light_available=true");
     };
-    assert_eq!(toggle_off.label, "Night Light");
+    assert_eq!(toggle_off.a11y_label.as_deref(), Some("Night Light"));
     assert!(!toggle_off.checked);
-    assert_eq!(toggle_off.description.as_deref(), Some("Off · 6500K"));
+    assert!(collect_texts(&panel_off).iter().any(|t| t == "Night Light"));
+    assert!(
+        collect_texts(&panel_off)
+            .iter()
+            .any(|t| t == "Off · 6500 K")
+    );
     assert_eq!(
         toggle_off.on_change.as_ref().map(|a| a.handler.as_str()),
         Some("toggle_night_light")
@@ -131,12 +135,11 @@ fn check_disabled_controls(mgr: &mut ExtensionManager) {
     );
     assert!(
         !has_key(&panel_off, "night_light_presets"),
-        "preset pills should only render when Night Light is enabled"
+        "preset pills stay out of the everyday Night Light card"
     );
 }
 
 fn check_temperature_controls(mgr: &mut ExtensionManager) {
-    // The custom Warmth row owns the Kelvin readout; a unit would add a second header.
     let panel_on = render_panel_or_panic(mgr, "eDP-1");
     let Some(slider) = find_slider(&panel_on, "night_light_temp_slider") else {
         panic!("expected night_light_temp_slider when Night Light is enabled");
@@ -146,32 +149,9 @@ fn check_temperature_controls(mgr: &mut ExtensionManager) {
     assert_eq!(slider.step, Some(100.0));
     assert_eq!(slider.value, 4000.0);
     assert_eq!(slider.unit, None);
-    assert!(collect_texts(&panel_on).iter().any(|t| t == "4000K"));
-    let tick_values: Vec<f64> = slider.ticks.iter().map(|t| t.value).collect();
-    assert_eq!(tick_values, vec![3000.0, 4000.0, 5000.0, 6500.0]);
-
-    for (key, expected_label, expected_k) in [
-        ("night_light_preset:3500", "Warm 3500K", 3500_i64),
-        ("night_light_preset:4500", "Balanced 4500K", 4500_i64),
-        ("night_light_preset:6500", "Day 6500K", 6500_i64),
-    ] {
-        let Some((label, _active, on_press)) = find_button_on_press(&panel_on, key) else {
-            panic!("expected quick preset pill {key}");
-        };
-        assert_eq!(label, expected_label);
-        let Some(action) = on_press else {
-            panic!("expected on_press action on {key}");
-        };
-        assert_eq!(action.handler, "set_night_light_preset");
-        assert_eq!(
-            action
-                .payload
-                .as_ref()
-                .and_then(|p| p.get("temperature_k"))
-                .and_then(Value::as_i64),
-            Some(expected_k)
-        );
-    }
+    assert!(slider.ticks.is_empty());
+    assert!(collect_texts(&panel_on).iter().any(|t| t == "4000 K"));
+    assert!(!has_key(&panel_on, "night_light_presets"));
 }
 
 fn check_temperature_clamping(mgr: &mut ExtensionManager, bridge: &MonitorMockBridge) {

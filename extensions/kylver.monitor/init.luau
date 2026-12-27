@@ -820,6 +820,7 @@ local function sync_toggle_panel(state: MonitorState, monitor: string?): boolean
 		refresh_night_light(state)
 		refresh_text_size(state)
 	else
+		state.details_expanded = false
 		state.rotate_menu_open = false
 		state.drag_session = nil
 	end
@@ -851,6 +852,7 @@ function M.init(): MonitorState
 			yielded_outputs = {},
 		},
 		mirror = false,
+		details_expanded = false,
 		rotate_menu_open = false,
 		panel_open = false,
 		canvas_width = 336,
@@ -1084,9 +1086,25 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 		return
 	end
 
+	if action_id == "open_settings" then
+		pcall(shell.ui.open_settings, "displays")
+		return
+	end
+
+	if action_id == "toggle_details" then
+		state.details_expanded = not state.details_expanded
+		if not state.details_expanded then
+			state.rotate_menu_open = false
+		end
+		return
+	end
+
 	if action_id == "select_monitor" and type(payload) == "table" and type(payload.index) == "number" then
 		local index = math.clamp(math.floor(payload.index), 1, math.max(1, #state.monitors))
 		state.rotate_menu_open = payload.rotate == true and (index ~= state.selected_index or not state.rotate_menu_open)
+		if state.rotate_menu_open then
+			state.details_expanded = true
+		end
 		state.selected_index = index
 		local mon = selected_monitor(state)
 		if mon ~= nil then
@@ -1483,7 +1501,12 @@ function M.on_action(state: MonitorState, action_id: string, payload: any)
 				pcall(shell.ui.close_panel, EXT_ID)
 			end
 		elseif key == "r" then
-			state.rotate_menu_open = not state.rotate_menu_open
+			if not state.details_expanded then
+				state.details_expanded = true
+				state.rotate_menu_open = true
+			else
+				state.rotate_menu_open = not state.rotate_menu_open
+			end
 		elseif ctrl and (key == "h" or key == "left") then
 			if LayoutMap.snap_direction(state.monitors, state.selected_index, "left") then
 				apply_layout_positions(state)
