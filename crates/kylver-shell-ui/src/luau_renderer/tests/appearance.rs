@@ -117,6 +117,13 @@ fn resolves_hex_and_semantic_colors_and_named_icons() {
         );
     }
 
+    assert_eq!(
+        parse_hex_color("#283641"),
+        Some(kylver_kit::to_rune_color(kylver_tokens::Rgba::from_rgb8(
+            0x28, 0x36, 0x41
+        ))),
+        "parse_hex_color must decode sRGB hex into linear rune::Color"
+    );
     assert_eq!(resolve_color("accent", &look), look.accent);
     assert_eq!(resolve_color("bar.bg", &look), look.bg_bar);
     assert_eq!(resolve_color("text.muted", &look), look.text_muted);

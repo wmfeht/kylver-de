@@ -106,12 +106,9 @@ pub fn parse_hex_color(raw: &str) -> Option<Color> {
         }
         _ => return None,
     };
-    Some(Color {
-        r: f32::from(r) / 255.0,
-        g: f32::from(g) / 255.0,
-        b: f32::from(b) / 255.0,
-        a: f32::from(a) / 255.0,
-    })
+    Some(kylver_kit::to_rune_color(kylver_tokens::Rgba::from_rgba8(
+        r, g, b, a,
+    )))
 }
 
 #[must_use]
