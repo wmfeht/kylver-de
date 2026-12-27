@@ -33,11 +33,20 @@ pub(in crate::host) fn load_input_config(host: &LiveSettingsHost) -> InputConfig
         connected_devices = status.input.devices;
     }
 
+    let active_input_method = host
+        .service_paths
+        .fcitx5_profile
+        .as_ref()
+        .map(|path| kylver_services::Fcitx5Service::with_profile_path(path.clone()).snapshot())
+        .filter(|snap| snap.is_ime_active && !snap.active_im.trim().is_empty())
+        .map(|snap| snap.active_im);
+
     InputConfigSnapshot {
         config,
         available_cursor_themes,
         active_layout_index,
         connected_devices,
+        active_input_method,
     }
 }
 

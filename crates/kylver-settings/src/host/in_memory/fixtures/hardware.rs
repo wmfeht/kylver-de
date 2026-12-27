@@ -27,6 +27,7 @@ pub(super) fn input_config() -> InputConfigSnapshot {
             "Breeze_Snow".to_owned(),
         ],
         active_layout_index: 0,
+        active_input_method: None,
         connected_devices: vec![
             InputDeviceSummary {
                 sysname: "event0".to_owned(),
