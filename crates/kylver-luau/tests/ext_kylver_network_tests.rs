@@ -463,15 +463,25 @@ fn node_key(node: &ViewNode) -> Option<&str> {
     }
 }
 
-fn node_tooltip(node: &ViewNode) -> Option<&str> {
+fn node_events(node: &ViewNode) -> Option<&kylver_luau::ActionBinding> {
     match node {
         ViewNode::Row { props, .. }
         | ViewNode::Col { props, .. }
         | ViewNode::Box { props, .. }
         | ViewNode::BarIconButton { props, .. }
-        | ViewNode::Button { props, .. } => props.events.tooltip.as_deref(),
+        | ViewNode::Button { props, .. }
+        | ViewNode::Toggle { props, .. }
+        | ViewNode::TextField { props, .. } => Some(&props.events),
         _ => None,
     }
+}
+
+fn node_a11y_label(node: &ViewNode) -> Option<&str> {
+    node_events(node).and_then(|e| e.a11y_label.as_deref())
+}
+
+fn node_tooltip(node: &ViewNode) -> Option<&str> {
+    node_events(node).and_then(|e| e.tooltip.as_deref())
 }
 
 fn find_by_key<'a>(node: &'a ViewNode, target: &str) -> Option<&'a ViewNode> {
@@ -575,6 +585,8 @@ fn collect_icon_glyphs<'a>(node: &'a ViewNode, out: &mut Vec<(&'a str, Option<&'
 
 #[path = "ext_kylver_network_tests/actions.rs"]
 mod actions;
+#[path = "ext_kylver_network_tests/details.rs"]
+mod details;
 #[path = "ext_kylver_network_tests/events.rs"]
 mod events;
 #[path = "ext_kylver_network_tests/names.rs"]

@@ -48,7 +48,7 @@ pub(super) fn build_network_snapshot(profile: FixtureProfile) -> NetworkSnapshot
                 ipv4_address: Some("192.168.1.42".to_owned()),
                 gateway: Some("192.168.1.1".to_owned()),
                 devices: network_devices(),
-                access_points: nearby_networks(),
+                access_points: nearby_networks(profile),
                 vpns: build_vpn_connections(profile),
                 stats: Some(NetworkStats {
                     iface: "wlan0".to_owned(),
@@ -90,45 +90,103 @@ fn network_devices() -> Vec<NetworkDeviceInfo> {
     ]
 }
 
-fn nearby_networks() -> Vec<WifiAccessPoint> {
-    vec![
+struct ApSpec {
+    ssid: &'static str,
+    bssid: &'static str,
+    strength: u8,
+    frequency_mhz: u32,
+    band: &'static str,
+    secured: bool,
+    active: bool,
+}
+
+impl ApSpec {
+    fn into_ap(self) -> WifiAccessPoint {
         WifiAccessPoint {
-            ssid: "Studio-5G".to_owned(),
-            bssid: "AA:BB:CC:11:22:01".to_owned(),
+            ssid: self.ssid.to_owned(),
+            bssid: self.bssid.to_owned(),
+            strength: self.strength,
+            frequency_mhz: self.frequency_mhz,
+            band: self.band.to_owned(),
+            secured: self.secured,
+            active: self.active,
+        }
+    }
+}
+
+fn nearby_networks(profile: FixtureProfile) -> Vec<WifiAccessPoint> {
+    let mut aps = vec![
+        ApSpec {
+            ssid: "Studio-5G",
+            bssid: "AA:BB:CC:11:22:01",
             strength: 84,
             frequency_mhz: 5180,
-            band: "5ghz".to_owned(),
+            band: "5ghz",
             secured: true,
             active: true,
-        },
-        WifiAccessPoint {
-            ssid: "Studio-6E".to_owned(),
-            bssid: "AA:BB:CC:11:22:02".to_owned(),
+        }
+        .into_ap(),
+        ApSpec {
+            ssid: "Studio-6E",
+            bssid: "AA:BB:CC:11:22:02",
             strength: 76,
             frequency_mhz: 6115,
-            band: "6ghz".to_owned(),
+            band: "6ghz",
             secured: true,
             active: false,
-        },
-        WifiAccessPoint {
-            ssid: "Lab-Guest".to_owned(),
-            bssid: "AA:BB:CC:11:22:03".to_owned(),
+        }
+        .into_ap(),
+        ApSpec {
+            ssid: "Lab-Guest",
+            bssid: "AA:BB:CC:11:22:03",
             strength: 58,
             frequency_mhz: 2437,
-            band: "2.4ghz".to_owned(),
+            band: "2.4ghz",
             secured: false,
             active: false,
-        },
-        WifiAccessPoint {
-            ssid: "NeighborMesh".to_owned(),
-            bssid: "AA:BB:CC:11:22:04".to_owned(),
+        }
+        .into_ap(),
+        ApSpec {
+            ssid: "NeighborMesh",
+            bssid: "AA:BB:CC:11:22:04",
             strength: 34,
             frequency_mhz: 5745,
-            band: "5ghz".to_owned(),
+            band: "5ghz",
             secured: true,
             active: false,
-        },
+        }
+        .into_ap(),
+    ];
+    if matches!(profile, FixtureProfile::Stress) {
+        aps.extend(stress_networks());
+    }
+    aps
+}
+
+fn stress_networks() -> Vec<WifiAccessPoint> {
+    [
+        ("Workshop-North", "05", 71, 5220, "5ghz", true),
+        ("Conference-Room-A", "06", 66, 5500, "5ghz", true),
+        ("Cafe-Public", "07", 52, 2412, "2.4ghz", false),
+        ("IoT-VLAN-24", "08", 47, 2462, "2.4ghz", true),
+        ("Testbed-6GHz-Lab", "09", 43, 6275, "6ghz", true),
+        ("Printer-Direct-88", "10", 39, 2437, "2.4ghz", true),
+        ("Rooftop-Mesh-East", "11", 28, 5765, "5ghz", true),
+        ("Mobile-Hotspot-Backup", "12", 21, 5180, "5ghz", true),
     ]
+    .into_iter()
+    .map(
+        |(ssid, oct, strength, freq, band, secured)| WifiAccessPoint {
+            ssid: ssid.to_owned(),
+            bssid: format!("AA:BB:CC:11:22:{oct}"),
+            strength,
+            frequency_mhz: freq,
+            band: band.to_owned(),
+            secured,
+            active: false,
+        },
+    )
+    .collect()
 }
 
 fn build_vpn_connections(profile: FixtureProfile) -> Vec<VpnConnection> {

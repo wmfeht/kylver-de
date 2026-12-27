@@ -217,13 +217,25 @@ fn panel_vpn_section_renders_mixed_protocols_and_states_and_hides_when_empty() {
     let mut empty_texts = Vec::new();
     collect_texts(&empty_panel, &mut empty_texts);
     assert!(!empty_texts.contains(&"VPN"));
-    assert!(empty_texts.contains(&"Wi-Fi Networks"));
+    assert!(find_by_key(&empty_panel, "wifi_tab_switch").is_some());
+    assert!(empty_texts.contains(&"Scan"));
 
     // 2. Mixed WireGuard (connected) + OpenVPN (connecting, disconnecting, disconnected).
     bridge.lock_state().vpns = sample_mixed_vpns();
     let snap = bridge.lock_state().snapshot_json();
     let _ = mgr.deliver_event("network.changed", snap);
 
+    let collapsed_panel = must_some(
+        mgr.render_panel(EXT_ID, &panel_ctx),
+        "panel with collapsed VPN row",
+    );
+    assert!(find_by_key(&collapsed_panel, "vpn_section_header").is_some());
+    assert!(find_by_key(&collapsed_panel, "vpn_list").is_none());
+
+    must_ok(
+        mgr.dispatch_action(EXT_ID, "toggle_vpn_section", json!({})),
+        "expand VPN section",
+    );
     let panel = must_some(mgr.render_panel(EXT_ID, &panel_ctx), "panel with VPNs");
     let vpn_header = must_some(
         find_by_key(&panel, "vpn_section_header"),
@@ -247,23 +259,17 @@ fn assert_section_order(panel: &ViewNode) {
     let ViewNode::Col { children, .. } = panel else {
         panic!("expected network_panel_root Col, got: {panel:?}");
     };
-    let pos_stats = must_some(
+    let pos_conn = must_some(
         children
             .iter()
-            .position(|n| node_key(n) == Some("network_stats_grid")),
-        "network_stats_grid index",
+            .position(|n| node_key(n) == Some("conn_card:wlan0")),
+        "conn_card:wlan0 index",
     );
-    let pos_vpn_hdr = must_some(
+    let pos_vpn = must_some(
         children
             .iter()
             .position(|n| node_key(n) == Some("vpn_section_header")),
         "vpn_section_header index",
-    );
-    let pos_vpn_list = must_some(
-        children
-            .iter()
-            .position(|n| node_key(n) == Some("vpn_list")),
-        "vpn_list index",
     );
     let pos_wifi_scroll = must_some(
         children
@@ -272,9 +278,11 @@ fn assert_section_order(panel: &ViewNode) {
         "wifi_list_scroll index",
     );
     assert!(
-        pos_stats < pos_vpn_hdr && pos_vpn_hdr < pos_vpn_list && pos_vpn_list < pos_wifi_scroll,
-        "VPN section must sit between active link details/stats and Wi-Fi networks: stats={pos_stats}, vpn_hdr={pos_vpn_hdr}, vpn_list={pos_vpn_list}, wifi={pos_wifi_scroll}"
+        pos_conn < pos_vpn && pos_vpn < pos_wifi_scroll,
+        "VPN section must sit between active connection card and Wi-Fi networks: conn={pos_conn}, vpn={pos_vpn}, wifi={pos_wifi_scroll}"
     );
+    let vpn_card = &children[pos_vpn];
+    assert!(find_by_key(vpn_card, "vpn_list").is_some());
 }
 
 fn vpn_button<'a>(

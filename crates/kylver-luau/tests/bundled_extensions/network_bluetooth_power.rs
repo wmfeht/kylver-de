@@ -130,6 +130,8 @@ fn network_vpn_and_power_charge_limit_profiles_lifecycle() {
 
 fn switch_vpns(mgr: &mut ExtensionManager, bridge: &RealisticMockHostBridge) {
     // 1. Network VPN rendering + connect/disconnect mutations.
+    mgr.dispatch_action("kylver.network", "toggle_vpn_section", json!({}))
+        .expect("expand VPN section");
     let net_panel = mgr
         .render_panel("kylver.network", &default_test_panel_ctx("kylver.network"))
         .expect("network panel with VPNs");
@@ -138,7 +140,7 @@ fn switch_vpns(mgr: &mut ExtensionManager, bridge: &RealisticMockHostBridge) {
     assert!(
         net_texts.iter().any(|t| t.contains("Office WireGuard"))
             && net_texts.iter().any(|t| t.contains("Home OpenVPN")),
-        "expected WireGuard and OpenVPN rows in network panel, got {net_texts:?}"
+        "expected WireGuard and OpenVPN rows in expanded VPN section, got {net_texts:?}"
     );
 
     mgr.dispatch_action(
