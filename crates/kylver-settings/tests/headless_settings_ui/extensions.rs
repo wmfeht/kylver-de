@@ -315,9 +315,15 @@ fn bar_gear_opens_and_focuses_the_widget_drawer() {
     assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Bar)));
     let _ = rt.update_state(|s, _| {
         s.search_query.clear();
+        let _ = s.select_bar_widget("kylver.media");
         true
     });
-    step_expect_frame(&mut rt, "filtered bar");
+    step_expect_frame(&mut rt, "selected bar widget");
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "bar-selected-settings");
+        true
+    });
+    step_expect_frame(&mut rt, "scroll bar gear into view");
     click_control(&mut rt, "bar-selected-settings", "Bar gear jump");
     settle_drawer(&mut rt);
     assert!(

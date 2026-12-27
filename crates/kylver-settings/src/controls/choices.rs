@@ -256,15 +256,12 @@ pub fn choice_menu(
 }
 
 #[must_use]
-pub fn choice_menu_start(
+pub fn choice_menu_start_parts(
     state: &SettingsState,
     look: &KylverLook,
     spec: ChoiceSpec,
-    menu_layer: &mut Vec<El>,
-) -> El {
-    let (toggle, popover) = build_menu(state, look, spec, Placement::BottomStart);
-    menu_layer.extend(popover);
-    toggle
+) -> (El, Option<El>) {
+    build_menu(state, look, spec, Placement::BottomStart)
 }
 
 #[must_use]

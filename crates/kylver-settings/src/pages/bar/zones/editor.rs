@@ -7,8 +7,8 @@ use kylver_services::BarZone;
 use rune::{Cursor, El, Tx, col, el, row, text};
 
 use crate::controls::{
-    ChoiceOption, ChoiceSpec, DISABLED_OPACITY, card_surface, choice_menu_start, control_border,
-    panel_border, row_desc_font, row_title_font, small_medium_font,
+    ChoiceOption, ChoiceSpec, DISABLED_OPACITY, card_surface, choice_menu_start_parts,
+    control_border, panel_border, row_desc_font, row_title_font, small_medium_font,
 };
 use crate::state::SettingsState;
 
@@ -154,21 +154,19 @@ fn editor_move_zone_block(
         })
         .collect();
 
-    let picker = col().w_full().min_w(0.0).child(
-        choice_menu_start(
-            state,
-            look,
-            ChoiceSpec {
-                id: Cow::Borrowed("bar-selected-move-zone"),
-                title: Cow::Owned(format!("Move {ext_label} to zone")),
-                current: zone.label().to_owned(),
-                disabled: false,
-                options: move_options,
-            },
-            menu_layer,
-        )
-        .w_full(),
+    let (toggle, popover) = choice_menu_start_parts(
+        state,
+        look,
+        ChoiceSpec {
+            id: Cow::Borrowed("bar-selected-move-zone"),
+            title: Cow::Owned(format!("Move {ext_label} to zone")),
+            current: zone.label().to_owned(),
+            disabled: false,
+            options: move_options,
+        },
     );
+    menu_layer.extend(popover);
+    let picker = col().w_full().min_w(0.0).child(toggle.w_full());
 
     col()
         .w_full()

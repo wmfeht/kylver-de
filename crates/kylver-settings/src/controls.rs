@@ -23,7 +23,7 @@ pub use buttons::{BadgeTone, KeycapSpec, badge_pill, conflict_link_pill, keybind
 pub use canvas::MonitorCanvasState;
 pub use choices::{
     ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, SegmentChoice, choice_menu,
-    choice_menu_start, segmented_toggles, segmented_toggles_owned,
+    choice_menu_start_parts, segmented_toggles, segmented_toggles_owned,
 };
 pub use disclosure::{
     DisclosureSpec, disclosure_content_key, disclosure_row, disclosure_trigger_key,
