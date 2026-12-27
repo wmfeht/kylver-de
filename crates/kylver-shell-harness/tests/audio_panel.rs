@@ -52,14 +52,6 @@ fn has_key(panel: &[ElementInfo], key: &str) -> bool {
     panel.iter().any(|el| el.key.as_deref() == Some(&full))
 }
 
-fn maybe_save_snap(harness: &HeadlessHarness, name: &str) {
-    if let Ok(dir) = std::env::var("KYLVER_SNAP_632_DIR") {
-        let _ = std::fs::create_dir_all(&dir);
-        let bytes = harness.render_software_png().expect("render software png");
-        std::fs::write(std::path::Path::new(&dir).join(name), bytes).expect("write snap");
-    }
-}
-
 fn scroll_to_bottom(harness: &mut HeadlessHarness) {
     let scroll_rect = element(&harness.elements(), "audio_panel_scroll").rect;
     let cx = scroll_rect[0] + scroll_rect[2] * 0.5;
@@ -170,7 +162,6 @@ fn compact_panel_uses_check_marks_and_separates_unmute_from_saved_volume() {
     }
     let bar = element(&panel, "audio_panel_scroll:scrollbar");
     assert!(bar.rect[3] <= 0.5, "expected no overflow at 320x540");
-    maybe_save_snap(&harness, "test-rounded-320.png");
 }
 
 #[test]
@@ -198,7 +189,6 @@ fn square_fira_and_scaled_text_keep_all_controls_reachable() {
     let sq_top = square.elements();
     assert!(has_key(&sq_top, "sink_active_check:40"));
     assert!(has_key(&sq_top, "source_active_check:51"));
-    maybe_save_snap(&square, "test-square-320.png");
     scroll_to_bottom(&mut square);
     let sq_bot = square.elements();
     let streams = element(&sq_bot, "audio_streams_section");
@@ -210,7 +200,6 @@ fn square_fira_and_scaled_text_keep_all_controls_reachable() {
         .apply_theme_toml("[typography]\nbase_size = 14.4\n")
         .expect("apply scaled theme");
     scaled.settle();
-    maybe_save_snap(&scaled, "test-scaled-320.png");
     scroll_to_bottom(&mut scaled);
     let sc_bot = scaled.elements();
     let sc_streams = element(&sc_bot, "audio_streams_section");

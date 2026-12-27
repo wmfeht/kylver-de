@@ -288,7 +288,7 @@ local function build_device_row(
 		ui.text(label, {
 			font_size = 12,
 			font_weight = if is_active then "semibold" else "normal",
-			color = if is_active then "accent.fg" else "text.base",
+			color = if is_active then "text.strong" else "text.base",
 			wrap = true,
 		}),
 	}
@@ -344,8 +344,8 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 			label = "",
 			icon = icon,
 			variant = if st.muted then "danger" else "ghost",
-			width = 22,
-			height = 22,
+			width = 24,
+			height = 24,
 			padding = 0,
 			justify = "center",
 			tooltip = if st.muted then "Unmute stream" else "Mute stream",
