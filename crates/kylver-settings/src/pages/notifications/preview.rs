@@ -16,7 +16,7 @@ use crate::state::SettingsState;
 
 const STAGE_HEIGHT: f32 = 172.0;
 const STAGE_PADDING: f32 = 12.0;
-pub(super) const PREVIEW_WIDTH_SCALE: f32 = 0.58;
+pub(super) const PREVIEW_WIDTH_SCALE: f32 = 0.74;
 
 pub(super) fn preview_card_width(width_px: u32) -> f32 {
     let clamped = width_px.clamp(MIN_NOTIFICATION_WIDTH, MAX_NOTIFICATION_WIDTH);

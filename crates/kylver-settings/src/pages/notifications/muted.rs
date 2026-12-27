@@ -92,12 +92,13 @@ fn muted_empty_row(look: &KylverLook) -> El {
         .gaps(10.0, look.space.lg)
         .items_center()
         .child(leading)
-        .child(open_center_button(look, surface, icon_ink))
+        .child(open_center_button(look, surface))
 }
 
-fn open_center_button(look: &KylverLook, surface: Color, icon_ink: Color) -> El {
+fn open_center_button(look: &KylverLook, surface: Color) -> El {
     let c = &look.kit.c;
     let ink = readable_body_ink(look, surface, look.fill.muted, c.text_base);
+    let icon_ink = readable_accent_ink(look, surface, look.fill.muted, c.text_muted);
     row()
         .key("notifications-open-center")
         .role("button")

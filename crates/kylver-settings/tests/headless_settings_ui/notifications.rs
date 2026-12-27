@@ -2,13 +2,108 @@
 
 use super::*;
 use kylver_services::{NotificationAnchor, NotificationRule, NotificationsConfig};
-use kylver_settings::TestNotificationOutcome;
+use kylver_settings::{SettingsObservation, TestNotificationOutcome};
 
 fn card_rect(rt: &Panel) -> [f32; 4] {
     rt.runtime()
         .presented("notifications-toast-preview-card")
         .expect("preview card")
         .0
+}
+
+fn stage_rect(rt: &Panel) -> [f32; 4] {
+    rt.runtime()
+        .presented("notifications-toast-preview-stage")
+        .expect("preview stage")
+        .0
+}
+
+fn assert_card_within_stage(rt: &Panel, label: &str) {
+    let stage = stage_rect(rt);
+    let card = card_rect(rt);
+    assert!(
+        card[0] >= stage[0] - 0.5
+            && card[1] >= stage[1] - 0.5
+            && card[0] + card[2] <= stage[0] + stage[2] + 0.5
+            && card[1] + card[3] <= stage[1] + stage[3] + 0.5,
+        "{label}: preview card {card:?} exceeds stage {stage:?}"
+    );
+}
+
+fn rect_contains(outer: [f64; 4], inner: [f32; 4]) -> bool {
+    let [x, y, w, h] = inner.map(f64::from);
+    x >= outer[0] - 0.5
+        && y >= outer[1] - 0.5
+        && x + w <= outer[0] + outer[2] + 0.5
+        && y + h <= outer[1] + outer[3] + 0.5
+}
+
+fn measure_preview_widths(rt: &mut Panel, label: &str) -> ([f32; 4], [f32; 4]) {
+    let measure = |rt: &mut Panel, width: u32, tag: &str| {
+        let _ = rt.update_state(|s, _| {
+            let mut cfg = s.shell_config.notifications.clone();
+            cfg.width = width;
+            s.set_notifications_config(cfg);
+            true
+        });
+        step_settled(rt, tag);
+        assert_card_within_stage(rt, tag);
+        card_rect(rt)
+    };
+    let narrow = measure(rt, 300, &format!("{label} narrow"));
+    let wide = measure(rt, 440, &format!("{label} wide"));
+    (narrow, wide)
+}
+
+fn assert_send_test_outside_status(rt: &mut Panel) {
+    let title_rect = Probe(rt).rect(Target("notifications-test-feedback-title"));
+    let send_rect = Probe(rt).rect(Target("notifications-send-test-btn"));
+
+    let mut obs = SettingsObservation::new();
+    obs.request(rt, 21);
+    let commit = obs
+        .step_frame(rt, 0.016)
+        .expect("step observed frame")
+        .expect("committed frame");
+    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+    let tree = obs
+        .panel_tree(rt, 21, commit.frame_seq)
+        .expect("panel tree");
+    tree.validate_tree().expect("valid panel tree");
+
+    let mut stack: Vec<(u8, String)> = Vec::new();
+    let mut saw_send_btn = false;
+    let mut saw_status_for_title = false;
+    for node in &tree.nodes {
+        while stack.last().is_some_and(|(d, _)| *d >= node.depth) {
+            stack.pop();
+        }
+        let in_status = stack.iter().any(|(_, role)| role == "status");
+        if node.role == "button" && node.name.as_deref() == Some("Send Test Notification") {
+            saw_send_btn = true;
+            assert!(
+                !in_status,
+                "Send Test Notification button must not be nested inside role=\"status\""
+            );
+        }
+        if node.role == "status" && rect_contains(node.bounds_logical, title_rect) {
+            saw_status_for_title = true;
+            assert!(
+                !rect_contains(node.bounds_logical, send_rect),
+                "role=\"status\" bounds {:?} must not wrap send button {send_rect:?}",
+                node.bounds_logical
+            );
+        }
+        stack.push((node.depth, node.role.clone()));
+    }
+    assert!(
+        saw_send_btn,
+        "missing Send Test Notification button in tree"
+    );
+    assert!(
+        saw_status_for_title,
+        "missing role=\"status\" node containing feedback title {title_rect:?}"
+    );
 }
 
 fn card_instance(rt: &Panel, rect: [f32; 4]) -> rune::render::Instance {
@@ -150,29 +245,22 @@ fn inline_preview_reflects_anchor_positions_and_card_width() {
         "vertical order"
     );
 
-    let _ = rt.update_state(|s, _| {
-        let mut cfg = s.shell_config.notifications.clone();
-        cfg.width = 300;
-        s.set_notifications_config(cfg);
-        true
-    });
-    step_settled(&mut rt, "preview narrow width");
-    let narrow = card_rect(&rt);
-
-    let _ = rt.update_state(|s, _| {
-        let mut cfg = s.shell_config.notifications.clone();
-        cfg.width = 440;
-        s.set_notifications_config(cfg);
-        true
-    });
-    step_settled(&mut rt, "preview wide width");
-    let wide = card_rect(&rt);
-
+    let (narrow_960, wide_960) = measure_preview_widths(&mut rt, "960");
     assert!(
-        wide[2] > narrow[2] + 60.0,
-        "expected wide card ({}) > narrow card ({})",
-        wide[2],
-        narrow[2]
+        wide_960[2] > narrow_960[2],
+        "expected wide card ({}) > narrow card ({}) at 960px",
+        wide_960[2],
+        narrow_960[2]
+    );
+
+    rt.runtime_mut().set_viewport((1440.0, 900.0), 1.0);
+    rt.mark_dirty();
+    let (narrow_1440, wide_1440) = measure_preview_widths(&mut rt, "1440");
+    assert!(
+        wide_1440[2] > narrow_1440[2] + 60.0,
+        "expected wide card ({}) > narrow card ({}) + 60 at 1440px",
+        wide_1440[2],
+        narrow_1440[2]
     );
 }
 
@@ -338,7 +426,17 @@ fn delivery_feedback_row_distinguishes_dnd_and_queued_without_duplicate_banner()
         p.text(Target("notifications-test-feedback-detail")),
         "Normal urgency \u{00B7} ID 2 saved to history. No toast was shown."
     );
+    assert_eq!(
+        p.find_el(Target("notifications-test-feedback")).role,
+        "status"
+    );
+    assert_ne!(
+        p.find_el(Target("notifications-test-feedback-row")).role,
+        "status"
+    );
     assert!(p.has_key(Target("notifications-toast-preview-card")));
+
+    assert_send_test_outside_status(&mut rt);
 }
 
 #[test]

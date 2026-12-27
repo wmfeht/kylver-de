@@ -269,6 +269,8 @@ fn test_feedback_row(state: &SettingsState, look: &KylverLook) -> El {
     let desc_color = readable_body_ink(look, surface, Color::TRANSPARENT, c.text_muted);
 
     let leading = row()
+        .key("notifications-test-feedback")
+        .role("status")
         .grow(1.0)
         .shrink()
         .min_w(220.0)
@@ -298,8 +300,7 @@ fn test_feedback_row(state: &SettingsState, look: &KylverLook) -> El {
         );
 
     row()
-        .key("notifications-test-feedback")
-        .role("status")
+        .key("notifications-test-feedback-row")
         .w_full()
         .min_w(0.0)
         .px(18.0)
@@ -526,7 +527,6 @@ fn history_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery
 
 fn history_limit_row(state: &SettingsState, look: &KylverLook) -> El {
     let cfg = &state.shell_config.notifications;
-    let disabled = !cfg.persist_history;
     let ctrl = keyed_number_stepper(
         look,
         "notifications-history-limit".to_owned(),
@@ -538,7 +538,7 @@ fn history_limit_row(state: &SettingsState, look: &KylverLook) -> El {
             20.0,
         ),
         "",
-        disabled,
+        false,
         |s, v, _| {
             let mut next = s.shell_config.notifications.clone();
             next.history_limit = (v.round().max(20.0) as usize).clamp(
@@ -555,8 +555,7 @@ fn history_limit_row(state: &SettingsState, look: &KylverLook) -> El {
             "History limit",
             "20\u{2013}500 records. Turning off persistence keeps this limit.",
         )
-        .indented()
-        .disabled(disabled),
+        .indented(),
         ctrl,
     )
 }
