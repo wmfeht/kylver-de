@@ -82,6 +82,76 @@ fn assert_empty_geometry(h: &HeadlessHarness, case: &LayoutCase) -> [f32; 4] {
     panel
 }
 
+fn rgb_distance(a: [u8; 3], b: [u8; 3]) -> u32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| u32::from(x.abs_diff(y)))
+        .max()
+        .unwrap_or(0)
+}
+
+fn pixel_rgb(img: &image::RgbaImage, x: u32, y: u32) -> [u8; 3] {
+    let p = img.get_pixel(x.min(img.width() - 1), y.min(img.height() - 1));
+    [p[0], p[1], p[2]]
+}
+
+fn assert_empty_borders_and_corners(h: &HeadlessHarness, panel: [f32; 4], case: &LayoutCase) {
+    let png = h.render_software_png().expect("render software png");
+    let img = image::load_from_memory(&png)
+        .expect("decode png")
+        .to_rgba8();
+    let x0 = panel[0].round() as u32;
+    let y0 = panel[1].round() as u32;
+    let x1 = ((panel[0] + panel[2]).round() as u32).saturating_sub(1);
+    let y1 = ((panel[1] + panel[3]).round() as u32).saturating_sub(1);
+    let mx = (x0 + x1) / 2;
+    let my = (y0 + y1) / 2;
+
+    let backdrop = pixel_rgb(&img, x0.saturating_sub(8), y0.saturating_sub(8));
+    let body_fill = pixel_rgb(&img, x1.saturating_sub(12), y0 + 12);
+    let footer_fill = pixel_rgb(&img, x0 + 12, y1.saturating_sub(12));
+
+    let top = pixel_rgb(&img, mx, y0);
+    let bottom = pixel_rgb(&img, mx, y1);
+    let left = pixel_rgb(&img, x0, my);
+    let right = pixel_rgb(&img, x1, my);
+
+    for (edge, px, inside) in [
+        ("top", top, body_fill),
+        ("bottom", bottom, footer_fill),
+        ("left", left, body_fill),
+        ("right", right, body_fill),
+    ] {
+        assert!(
+            rgb_distance(px, backdrop) > 40 && rgb_distance(px, inside) > 40,
+            "{}: {edge} border pixel {px:?} not distinct from backdrop={backdrop:?} and fill={inside:?}",
+            case.name
+        );
+    }
+
+    let corners = [
+        ("top-left", pixel_rgb(&img, x0, y0)),
+        ("top-right", pixel_rgb(&img, x1, y0)),
+        ("bottom-left", pixel_rgb(&img, x0, y1)),
+        ("bottom-right", pixel_rgb(&img, x1, y1)),
+    ];
+    for (label, corner) in corners {
+        if case.roundness == 0.0 {
+            assert!(
+                rgb_distance(corner, top) <= 12 && rgb_distance(corner, backdrop) > 40,
+                "{}: expected square {label} corner to match border {top:?}, got {corner:?} (backdrop={backdrop:?})",
+                case.name
+            );
+        } else {
+            assert!(
+                rgb_distance(corner, top) > 40 && rgb_distance(corner, backdrop) <= 20,
+                "{}: expected rounded {label} corner near backdrop {backdrop:?}, got {corner:?} (border={top:?})",
+                case.name
+            );
+        }
+    }
+}
+
 fn assert_empty_layout(case: &LayoutCase) {
     let mut h = wallpaper_harness(case);
     let panel = assert_empty_geometry(&h, case);
@@ -109,20 +179,7 @@ fn assert_empty_layout(case: &LayoutCase) {
         case.name
     );
 
-    if case.roundness == 0.0 {
-        let png = h.render_software_png().expect("render software png");
-        let img = image::load_from_memory(&png)
-            .expect("decode png")
-            .to_rgba8();
-        let px = (panel[0].floor() as u32).min(img.width() - 1);
-        let py = (panel[1].floor() as u32).min(img.height() - 1);
-        let alpha = img.get_pixel(px, py)[3];
-        assert!(
-            alpha > 200,
-            "{}: expected opaque square corner, got alpha={alpha}",
-            case.name
-        );
-    }
+    assert_empty_borders_and_corners(&h, panel, case);
 
     h.press_key(Key::Tab);
     h.settle();

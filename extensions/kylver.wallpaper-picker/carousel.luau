@@ -465,6 +465,10 @@ local function build_empty_footer_buttons(can_choose: boolean, can_open: boolean
 			key = "wp-empty-close",
 			label = "Close",
 			variant = "default",
+			bg = "surface.base",
+			color = "text.strong",
+			border_width = 1,
+			border_color = "text.muted",
 			min_width = 68,
 			on_press = "close_picker",
 		}),
@@ -476,10 +480,12 @@ local function build_empty_footer_buttons(can_choose: boolean, can_open: boolean
 			ui.button({
 				key = "wp-empty-open-folder",
 				label = "Open Folder",
-				icon = "folder",
+				icon = "folder-open",
 				variant = if open_primary then "primary" else "default",
-				bg = if open_primary then "surface.accent" else nil,
-				color = if open_primary then "text.inverse" else nil,
+				bg = if open_primary then "surface.accent" else "surface.base",
+				color = if open_primary then "text.inverse" else "text.strong",
+				border_width = if open_primary then nil else 1,
+				border_color = if open_primary then nil else "text.muted",
 				on_press = "open_folder",
 			})
 		)
@@ -520,7 +526,7 @@ local function render_empty_state(state: WallpaperPickerState, modal_ctx: any, m
 
 	local body = ui.col({
 		key = "wp-empty-body",
-		padding = { top = 20, right = 22, bottom = 18, left = 22 },
+		padding = { top = 19, right = 21, bottom = 18, left = 21 },
 		gap = 14,
 		align = "stretch",
 	}, {
@@ -548,6 +554,8 @@ local function render_empty_state(state: WallpaperPickerState, modal_ctx: any, m
 		ui.row({
 			key = "wp-empty-path-box",
 			bg = "surface.deep",
+			border_width = 1,
+			border_color = "text.muted",
 			radius = resolve_radius(corner_radius, 8),
 			padding = { v = 10, h = 12 },
 			gap = 8,
@@ -571,20 +579,26 @@ local function render_empty_state(state: WallpaperPickerState, modal_ctx: any, m
 		}),
 	})
 
+	local card_r = resolve_radius(corner_radius, 12)
+	local footer_r = math.max(0, card_r - 1)
 	local footer_buttons = build_empty_footer_buttons(can_choose, can_open)
 	local min_row_w = (if #footer_buttons == 3 then 390 elseif #footer_buttons == 2 then 250 else 110) * font_scale
 		+ 36
 	local footer = if card_w >= min_row_w
 		then ui.row({
 			key = "wp-empty-actions",
-			padding = { top = 12, right = 18, bottom = 12, left = 18 },
+			bg = "surface.bar",
+			corners = { 0, 0, footer_r, footer_r },
+			padding = { top = 12, right = 17, bottom = 11, left = 17 },
 			gap = 8,
 			align = "center",
 			justify = "end",
 		}, footer_buttons)
 		else ui.col({
 			key = "wp-empty-actions",
-			padding = { top = 12, right = 18, bottom = 12, left = 18 },
+			bg = "surface.bar",
+			corners = { 0, 0, footer_r, footer_r },
+			padding = { top = 12, right = 17, bottom = 11, left = 17 },
 			gap = 8,
 			align = "end",
 		}, footer_buttons)
@@ -593,11 +607,13 @@ local function render_empty_state(state: WallpaperPickerState, modal_ctx: any, m
 		key = "wp-empty-state",
 		width = card_w,
 		max_width = max_card_w,
+		padding = 1,
 		align = "stretch",
 		bg = "surface.base",
-		border = { width = 1, color = "border.base" },
+		border_width = 1,
+		border_color = "text.muted",
 		backdrop_blur = 14,
-		radius = resolve_radius(corner_radius, 12),
+		radius = card_r,
 		surface_effects = "panel",
 	}, {
 		body,
