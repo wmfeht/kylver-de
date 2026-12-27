@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: MIT
 
 mod card;
+mod hover_pin;
 mod placement;
 
-use std::collections::BTreeMap;
+#[cfg(test)]
+mod hit_and_pin_tests;
+
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use card::ToastRenderer;
+use hover_pin::ToastHoverPin;
 use kylver_kit::panel_ui::PanelStyle;
 use kylver_protocol::shm_ring::PanelGlassSpec;
-use kylver_services::notifications::ActiveToast;
+use kylver_services::notifications::NotificationAnchor;
 use kylver_services::{ServiceHub, ServiceSlice, ShellSnapshot};
 use kylver_shell_core::{
     BarAnchorRegistry, ComponentHost, KeyboardMode, LogicalRect, NOTIFICATION_TOAST_SURFACE_ID,
@@ -38,6 +43,7 @@ pub struct NotificationToastSurface {
     hub: ServiceHub,
     bar_anchors: Option<Arc<BarAnchorRegistry>>,
     image_pool: Arc<ScaledImagePool>,
+    hover_pin: ToastHoverPin,
 }
 
 impl std::fmt::Debug for NotificationToastSurface {
@@ -54,6 +60,7 @@ impl NotificationToastSurface {
             hub,
             bar_anchors: None,
             image_pool: create_image_cache(NOTIFICATION_IMAGE_POOL_CAPACITY),
+            hover_pin: ToastHoverPin::default(),
         }
     }
 
@@ -94,6 +101,7 @@ impl ShellComponent for NotificationToastSurface {
     }
 
     fn on_hide(&mut self) {
+        self.hover_pin.clear();
         self.hub.notifications().defer_toasts(&[]);
         self.hub.notifications().resume_timers();
         self.image_pool.clear();
@@ -102,7 +110,13 @@ impl ShellComponent for NotificationToastSurface {
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
         let notif = &ctx.snapshot.notifications;
         if notif.active_toasts.is_empty() {
+            self.hover_pin.clear();
             return el().key("notifications-toast-empty").w_full().h_full();
+        }
+
+        let live_ids: BTreeSet<u32> = notif.active_toasts.iter().map(|t| t.id()).collect();
+        if self.hover_pin.prune_missing(&live_ids) {
+            self.hub.notifications().resume_timers();
         }
 
         let look = crate::look_from_snapshot(&ctx.snapshot);
@@ -116,28 +130,15 @@ impl ShellComponent for NotificationToastSurface {
             surface: self,
             look: &look,
             panel_style,
+            pause_on_hover: cfg.pause_on_hover,
             compact: false,
         };
-        let mut stack = col()
-            .key("notifications-toast-stack")
-            .w(width)
-            .gap(TOAST_STACK_GAP);
-        let mut deferred = Vec::new();
-        let mut remaining = area.height;
-        let mut shown = 0;
-        for group in group_toasts(&notif.active_toasts) {
-            let fit = renderer
-                .fit_group(&group, width, area.height)
-                .filter(|(_, height)| shown < max_visible && *height <= remaining);
-            if let Some((layout, height)) = fit {
-                stack = stack.child(layout.render_group(&group, width, cfg.pause_on_hover));
-                remaining -= height + TOAST_STACK_GAP;
-                shown += 1;
-            } else {
-                deferred.extend(group.iter().map(|toast| toast.id()));
-            }
-        }
-        self.hub.notifications().defer_toasts(&deferred);
+        let bounds = StackBounds {
+            width,
+            max_height: area.height,
+            max_visible,
+        };
+        let stack = self.build_stack(&renderer, notif, bounds);
 
         el().key("notifications-toast-root")
             .w_full()
@@ -173,6 +174,81 @@ impl ShellComponent for NotificationToastSurface {
     }
 }
 
+#[derive(Clone, Copy)]
+struct StackBounds {
+    width: f32,
+    max_height: f32,
+    max_visible: usize,
+}
+
+impl NotificationToastSurface {
+    fn build_stack(
+        &self,
+        renderer: &ToastRenderer<'_>,
+        notif: &kylver_services::notifications::NotificationSnapshot,
+        bounds: StackBounds,
+    ) -> El {
+        let ordered = self.hover_pin.order_groups(&notif.active_toasts);
+        let mut remaining = bounds.max_height;
+        let mut shown = 0;
+        let mut deferred = Vec::new();
+        let mut pinned_els = Vec::new();
+        let mut fresh_els = Vec::new();
+        let mut shown_leaders = Vec::new();
+
+        for (is_pinned, group) in ordered
+            .pinned
+            .into_iter()
+            .map(|g| (true, g))
+            .chain(ordered.fresh.into_iter().map(|g| (false, g)))
+        {
+            let fit = renderer
+                .fit_group(&group, bounds.width, bounds.max_height)
+                .filter(|(_, height)| shown < bounds.max_visible && *height <= remaining);
+            if let Some((layout, height)) = fit {
+                shown_leaders.push(group[0].id());
+                let target = if is_pinned {
+                    &mut pinned_els
+                } else {
+                    &mut fresh_els
+                };
+                target.push(layout.render_group(&group, bounds.width));
+                remaining -= height + TOAST_STACK_GAP;
+                shown += 1;
+            } else {
+                deferred.extend(group.iter().map(|toast| toast.id()));
+            }
+        }
+        self.hover_pin.set_displayed(shown_leaders);
+        self.hub.notifications().defer_toasts(&deferred);
+
+        // Keep pinned cards anchored to the fixed screen edge by placing newly
+        // arrived groups at the expanding end of the stack.
+        let children: Vec<El> = if is_bottom_anchored(notif.config.anchor) {
+            fresh_els.into_iter().chain(pinned_els).collect()
+        } else {
+            pinned_els.into_iter().chain(fresh_els).collect()
+        };
+        let mut stack = col()
+            .key("notifications-toast-stack")
+            .w(bounds.width)
+            .gap(TOAST_STACK_GAP);
+        for node in children {
+            stack = stack.child(node);
+        }
+        stack
+    }
+}
+
+fn is_bottom_anchored(anchor: NotificationAnchor) -> bool {
+    matches!(
+        anchor,
+        NotificationAnchor::BottomLeft
+            | NotificationAnchor::BottomCenter
+            | NotificationAnchor::BottomRight
+    )
+}
+
 impl Drop for NotificationToastSurface {
     fn drop(&mut self) {
         self.on_hide();
@@ -186,20 +262,6 @@ fn valid_input_rect(rect: &LogicalRect) -> bool {
         && rect.height.is_finite()
         && rect.width > 0.0
         && rect.height > 0.0
-}
-
-fn group_toasts(toasts: &[ActiveToast]) -> Vec<Vec<&ActiveToast>> {
-    let mut indices = BTreeMap::new();
-    let mut groups: Vec<Vec<&ActiveToast>> = Vec::new();
-    for toast in toasts {
-        let key = toast.record.display_source().to_ascii_lowercase();
-        let index = indices.entry(key).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
-        });
-        groups[*index].push(toast);
-    }
-    groups
 }
 
 #[cfg(test)]

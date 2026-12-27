@@ -337,7 +337,15 @@ fn narrow_toast_contains_long_markup_actions_and_caption() {
         );
     }
     let caption = element(&shell, &format!("toast-caption-{id}"));
-    assert!(caption.rect[1] >= y + h);
+    assert!(
+        caption.rect[0] >= x
+            && caption.rect[0] + caption.rect[2] <= x + w
+            && caption.rect[1] >= y
+            && caption.rect[1] + caption.rect[3] <= y + h,
+        "caption must sit inline inside the toast card header: caption={:?}, card={:?}",
+        caption.rect,
+        [x, y, w, h]
+    );
     assert_eq!(caption.visible, caption.rect);
 }
 

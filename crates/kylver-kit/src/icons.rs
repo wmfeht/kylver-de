@@ -182,6 +182,7 @@ define_icons! {
 
     // UI controls & navigation
     Check = "check" => lucide_svg!(r#"<path d="M20 6 9 17l-5-5"/>"#),
+    CheckCheck = "check-check" => lucide_svg!(r#"<path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>"#),
     Plus = "plus" => lucide_svg!(r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#),
     Minus = "minus" => lucide_svg!(r#"<path d="M5 12h14"/>"#),
     ChevronLeft = "chevron-left" => lucide_svg!(r#"<path d="m15 18-6-6 6-6"/>"#),
@@ -765,6 +766,7 @@ mod tests {
             (IconName::Play, "play"),
             (IconName::Pin, "pin"),
             (IconName::Check, "check"),
+            (IconName::CheckCheck, "check-check"),
             (IconName::ChevronUp, "chevron-up"),
             (IconName::ChevronDown, "chevron-down"),
             (IconName::Info, "info"),
