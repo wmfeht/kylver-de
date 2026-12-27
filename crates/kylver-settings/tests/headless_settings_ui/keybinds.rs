@@ -828,7 +828,7 @@ fn lockscreen_key_permissions_preserve_mixed_policy_via_power_lock_link() {
     click_control(
         &mut rt,
         "keybinds-open-power-lock",
-        "open Power & Lock from Keybinds",
+        "open Power from Keybinds",
     );
     assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::PowerLock);
     assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));

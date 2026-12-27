@@ -39,7 +39,7 @@ pub(crate) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
     }
 }
 
-fn linear_luminance(c: Color) -> f32 {
+pub(crate) fn linear_luminance(c: Color) -> f32 {
     0.2126 * clamp_unit(c.r, 0.0) + 0.7152 * clamp_unit(c.g, 0.0) + 0.0722 * clamp_unit(c.b, 0.0)
 }
 

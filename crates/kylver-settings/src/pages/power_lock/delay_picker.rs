@@ -4,7 +4,10 @@ use kylver_kit::{IconName, KylverLook};
 use rune::{Color, Cursor, El, Key, KeyEvent, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Placement, popover};
 
-use crate::controls::{card_surface, control_border, readable_body_ink, small_medium_font};
+use crate::controls::{
+    MIN_BODY_CONTRAST, card_surface, composite_srgb_over, control_border, linear_contrast_ratio,
+    linear_luminance, mix_srgb, readable_body_ink, small_medium_font,
+};
 use crate::state::SettingsState;
 
 use super::idle_model::{
@@ -160,8 +163,8 @@ fn picker_colors(look: &KylverLook, enabled: bool, is_open: bool) -> (Color, Col
     let c = &look.kit.c;
     let card_bg = card_surface(look);
     if !enabled {
-        let fill = look.fill.muted;
-        let ink = readable_body_ink(look, card_bg, fill, c.text_muted);
+        let fill = Color::TRANSPARENT;
+        let ink = disabled_picker_ink(look, card_bg, fill);
         return (fill, c.border_muted, ink);
     }
     if is_open {
@@ -172,6 +175,41 @@ fn picker_colors(look: &KylverLook, enabled: bool, is_open: bool) -> (Color, Col
     let fill = look.transparency.opaque(c.bg_base);
     let ink = readable_body_ink(look, card_bg, fill, c.text_base);
     (fill, control_border(look), ink)
+}
+
+fn disabled_picker_ink(look: &KylverLook, card_bg: Color, fill: Color) -> Color {
+    let c = &look.kit.c;
+    let base_bg = look.transparency.opaque(c.bg_base);
+    let opaque_card = composite_srgb_over(card_bg, base_bg);
+    let surface = composite_srgb_over(fill, opaque_card);
+    let enabled_ink = readable_body_ink(look, card_bg, base_bg, c.text_base);
+    let enabled_lum = linear_luminance(composite_srgb_over(enabled_ink, base_bg));
+
+    let is_readable_and_subdued = |cand: Color| {
+        let comp = composite_srgb_over(cand, surface);
+        let contrast_ok = linear_contrast_ratio(comp, surface) >= MIN_BODY_CONTRAST;
+        let cand_lum = linear_luminance(comp);
+        let subdued = if look.is_light {
+            cand_lum > enabled_lum
+        } else {
+            cand_lum < enabled_lum
+        };
+        contrast_ok && subdued
+    };
+
+    if is_readable_and_subdued(c.text_muted) {
+        return c.text_muted;
+    }
+    // Step gradually toward enabled_ink so disabled text hits 4.5:1 without jumping to text_strong.
+    for start in [c.text_muted, surface] {
+        for step in 1..=255 {
+            let candidate = mix_srgb(start, enabled_ink, step as f32 / 255.0);
+            if is_readable_and_subdued(candidate) {
+                return candidate;
+            }
+        }
+    }
+    c.text_muted
 }
 
 fn delay_option_row(look: &KylverLook, spec: &DelayPickerSpec<'_>, idx: usize, secs: u64) -> El {
@@ -265,4 +303,58 @@ fn delay_popover(look: &KylverLook, spec: &DelayPickerSpec<'_>) -> El {
         Placement::BottomStart,
         look.space.xs,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use kylver_tokens::bundled_presets;
+
+    use super::*;
+
+    #[test]
+    fn disabled_picker_subdued_hierarchy_and_contrast_across_presets() {
+        for tokens in bundled_presets() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+            let card_bg = composite_srgb_over(card_surface(&look), base_bg);
+
+            let (dis_fill, _dis_border, dis_ink) = picker_colors(&look, false, false);
+            let (en_fill, _en_border, en_ink) = picker_colors(&look, true, false);
+
+            let dis_bg = composite_srgb_over(dis_fill, card_bg);
+            let en_bg = composite_srgb_over(en_fill, card_bg);
+            let dis_fg = composite_srgb_over(dis_ink, dis_bg);
+            let en_fg = composite_srgb_over(en_ink, en_bg);
+
+            assert_eq!(dis_fill, Color::TRANSPARENT, "{}", tokens.name);
+            assert!(
+                linear_contrast_ratio(dis_fg, dis_bg) >= MIN_BODY_CONTRAST,
+                "{}: disabled picker contrast below AA: {}",
+                tokens.name,
+                linear_contrast_ratio(dis_fg, dis_bg)
+            );
+            assert!(
+                linear_contrast_ratio(en_fg, en_bg) >= MIN_BODY_CONTRAST,
+                "{}: enabled picker contrast below AA: {}",
+                tokens.name,
+                linear_contrast_ratio(en_fg, en_bg)
+            );
+
+            let dis_lum = linear_luminance(dis_fg);
+            let en_lum = linear_luminance(en_fg);
+            if look.is_light {
+                assert!(
+                    dis_lum > en_lum,
+                    "{}: light-theme disabled ink ({dis_lum}) must be lighter than enabled ({en_lum})",
+                    tokens.name
+                );
+            } else {
+                assert!(
+                    dis_lum < en_lum,
+                    "{}: dark-theme disabled ink ({dis_lum}) must be dimmer than enabled ({en_lum})",
+                    tokens.name
+                );
+            }
+        }
+    }
 }

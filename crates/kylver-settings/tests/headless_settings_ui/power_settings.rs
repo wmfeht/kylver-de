@@ -263,6 +263,55 @@ fn assert_delay_picker_menu_and_step(rt: &mut Panel, host: &InMemorySettingsHost
     assert_eq!(live_text(rt, "power-idle-dim-secs-delay-value"), "3 min");
 }
 
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    let ax1 = a[0] + a[2];
+    let ay1 = a[1] + a[3];
+    let bx1 = b[0] + b[2];
+    let by1 = b[1] + b[3];
+    a[0] < bx1 - 0.5 && ax1 > b[0] + 0.5 && a[1] < by1 - 0.5 && ay1 > b[1] + 0.5
+}
+
+fn assert_no_pair_overlaps(parts: &[(&str, [f32; 4])], context: &str) {
+    for i in 0..parts.len() {
+        for j in (i + 1)..parts.len() {
+            assert!(
+                !rects_overlap(parts[i].1, parts[j].1),
+                "{context}: {} {:?} overlaps {} {:?}",
+                parts[i].0,
+                parts[i].1,
+                parts[j].0,
+                parts[j].1
+            );
+        }
+    }
+}
+
+fn assert_stage_parts_readable_and_disjoint(rt: &Panel, size: (f32, f32)) {
+    let (w, h) = size;
+    for key in STAGE_KEYS {
+        let title = live_rect(rt, &format!("settings-row-title-{key}"));
+        assert!(
+            title[2] >= 60.0 && title[3] > 0.0,
+            "{w}x{h}: stage `{key}` title collapsed: {title:?}"
+        );
+
+        let mut parts = vec![
+            ("title", title),
+            ("icon", live_rect(rt, &format!("settings-stage-icon-{key}"))),
+            (
+                "picker",
+                live_rect(rt, &format!("settings-delay-picker-{key}")),
+            ),
+            ("switch", live_rect(rt, &format!("settings-switch-{key}"))),
+        ];
+        let note_key = format!("{key}-disabled-note");
+        if has_live_key(rt, &note_key) {
+            parts.push(("disabled-note", live_rect(rt, &note_key)));
+        }
+        assert_no_pair_overlaps(&parts, &format!("{w}x{h}: stage `{key}`"));
+    }
+}
+
 #[test]
 fn power_compact_widths_stack_lock_groups_without_clipping() {
     for (w, h) in [(760.0, 520.0), (620.0, 560.0)] {
@@ -285,6 +334,30 @@ fn power_compact_widths_stack_lock_groups_without_clipping() {
                 "{w}x{h}: stage `{key}` rect {row_rect:?} overflows page viewport {vp:?}"
             );
         }
+        assert_stage_parts_readable_and_disjoint(&rt, (w, h));
+
+        let stay_awake = live_rect(&rt, "settings-switch-power-stay-awake");
+        let right_edge = stay_awake[0] + stay_awake[2];
+        for key in STAGE_KEYS {
+            let sw = live_rect(&rt, &format!("settings-switch-{key}"));
+            assert!(
+                (sw[0] + sw[2] - right_edge).abs() <= EPS,
+                "{w}x{h}: stage `{key}` switch right edge {:?} != {right_edge}",
+                sw[0] + sw[2]
+            );
+        }
+        let charge_sw = live_rect(&rt, "settings-switch-power-charge-limit-enabled");
+        let lid_btn = live_rect(&rt, "settings-choice-power-lid-close-action-toggle");
+        assert!(
+            (charge_sw[0] + charge_sw[2] - right_edge).abs() <= EPS,
+            "{w}x{h}: charge limit switch right edge {} != {right_edge}",
+            charge_sw[0] + charge_sw[2]
+        );
+        assert!(
+            (lid_btn[0] + lid_btn[2] - right_edge).abs() <= EPS,
+            "{w}x{h}: lid close menu right edge {} != {right_edge}",
+            lid_btn[0] + lid_btn[2]
+        );
     }
 }
 

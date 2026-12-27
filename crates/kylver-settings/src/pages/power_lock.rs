@@ -31,6 +31,7 @@ pub use format::{
 pub use idle_model::{IdleStage, SavedIdleDelays};
 
 const TWO_COL_LOCK_BREAKPOINT: f32 = 720.0;
+const STACK_SUMMARY_CONTROL_BREAKPOINT: f32 = 460.0;
 const DEFAULT_DESKTOP_CONTENT_WIDTH: f32 = 1126.0;
 
 pub const SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver battery health charge limit threshold lid close clamshell ac power button idle actions pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur volume mute playback brightness keybinds";
@@ -141,11 +142,12 @@ fn append_battery_and_lid_section(
     menu_layer: &mut Vec<El>,
     out: &mut Vec<El>,
 ) {
+    let stack_control = ctx.content_width < STACK_SUMMARY_CONTROL_BREAKPOINT;
     let mut rows: Vec<Option<El>> = Vec::new();
-    if let Some(bat_row) = battery::summary_row(ctx.state, ctx.look, ctx.query) {
+    if let Some(bat_row) = battery::summary_row(ctx.state, ctx.look, ctx.query, stack_control) {
         rows.push(Some(bat_row));
     }
-    for lid_row in actions::lid_rows(ctx.state, ctx.look, ctx.query, menu_layer) {
+    for lid_row in actions::lid_rows(ctx.state, ctx.query, stack_control, menu_layer) {
         rows.push(Some(lid_row));
     }
     if let Some(card) = group_card(ctx.look, rows) {
@@ -177,19 +179,13 @@ fn append_idle_section(ctx: &PowerPageCtx<'_>, menu_layer: &mut Vec<El>, out: &m
 fn append_lock_groups(ctx: &PowerPageCtx<'_>, out: &mut Vec<El>) {
     let appearance_card = lock_appearance::section(ctx.state, ctx.look, ctx.query);
     let keys_card = lock_keys::section(ctx.state, ctx.look, ctx.query);
-    if ctx.side_by_side_lock()
-        && let (Some(appearance), Some(keys)) = (appearance_card.as_ref(), keys_card.as_ref())
-    {
-        let _ = (appearance, keys);
-        let first = out.is_empty();
-        out.push(lock_groups_row(
-            ctx.look,
-            first,
-            appearance_card.expect("checked"),
-            keys_card.expect("checked"),
-        ));
-        return;
-    }
+    let (appearance_card, keys_card) = match (ctx.side_by_side_lock(), appearance_card, keys_card) {
+        (true, Some(appearance), Some(keys)) => {
+            out.push(lock_groups_row(ctx.look, out.is_empty(), appearance, keys));
+            return;
+        }
+        (_, appearance, keys) => (appearance, keys),
+    };
 
     if let Some(card) = appearance_card {
         out.push(
@@ -608,7 +604,6 @@ mod tests {
             let look = KylverLook::from_tokens_with_focus(&tokens, true);
             let base_bg = look.transparency.opaque(look.kit.c.bg_base);
             let card_bg = composite_srgb_over(card_surface(&look), base_bg);
-            let disabled_fill = composite_srgb_over(look.fill.muted, card_bg);
             let enabled_fill =
                 composite_srgb_over(look.transparency.opaque(look.kit.c.bg_base), card_bg);
 
@@ -621,19 +616,6 @@ mod tests {
             assert!(
                 linear_contrast_ratio(composite_srgb_over(card_muted, card_bg), card_bg)
                     >= MIN_BODY_CONTRAST
-            );
-
-            let disabled_picker_ink = readable_body_ink(
-                &look,
-                card_surface(&look),
-                look.fill.muted,
-                look.kit.c.text_muted,
-            );
-            assert!(
-                linear_contrast_ratio(
-                    composite_srgb_over(disabled_picker_ink, disabled_fill),
-                    disabled_fill
-                ) >= MIN_BODY_CONTRAST
             );
 
             let enabled_picker_ink = readable_body_ink(

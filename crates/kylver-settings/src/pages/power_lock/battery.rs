@@ -103,6 +103,7 @@ pub(super) fn summary_row(
     state: &SettingsState,
     look: &KylverLook,
     query: &SearchQuery,
+    stack_control: bool,
 ) -> Option<El> {
     if !state.power_lock.power.battery.is_present {
         return None;
@@ -112,7 +113,7 @@ pub(super) fn summary_row(
     if !show_row {
         return None;
     }
-    Some(battery_summary(state, look))
+    Some(battery_summary(state, look, stack_control))
 }
 
 pub(super) fn detail_rows(
@@ -133,7 +134,7 @@ pub(super) fn detail_rows(
     rows
 }
 
-fn battery_summary(state: &SettingsState, look: &KylverLook) -> El {
+fn battery_summary(state: &SettingsState, look: &KylverLook, stack_control: bool) -> El {
     let pl = &state.power_lock;
     let bat = &pl.power.battery;
     let c = &look.kit.c;
@@ -144,7 +145,7 @@ fn battery_summary(state: &SettingsState, look: &KylverLook) -> El {
     let copy = col()
         .grow(1.0)
         .shrink()
-        .min_w(180.0)
+        .min_w(if stack_control { 0.0 } else { 180.0 })
         .gap(2.0)
         .child(
             text(format!("Battery \u{00B7} {pct_u8}%"))
@@ -162,9 +163,6 @@ fn battery_summary(state: &SettingsState, look: &KylverLook) -> El {
         );
 
     let leading = row()
-        .grow(1.0)
-        .shrink()
-        .min_w(200.0)
         .gap(14.0)
         .items_center()
         .child(row().w(20.0).center().child(look.icon_el(
@@ -173,6 +171,24 @@ fn battery_summary(state: &SettingsState, look: &KylverLook) -> El {
             muted_ink,
         )))
         .child(copy);
+
+    if stack_control {
+        return col()
+            .key("settings-row-power-battery-status")
+            .w_full()
+            .min_w(0.0)
+            .px(18.0)
+            .py(14.0)
+            .gap(10.0)
+            .child(leading.w_full().min_w(0.0))
+            .children(pl.charge_limit_supported.then(|| {
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .justify_end()
+                    .child(charge_limit_toggle_control(state, look, muted_ink))
+            }));
+    }
 
     let mut container = row()
         .key("settings-row-power-battery-status")
@@ -183,7 +199,7 @@ fn battery_summary(state: &SettingsState, look: &KylverLook) -> El {
         .flex_wrap()
         .gaps(10.0, 20.0)
         .items_center()
-        .child(leading);
+        .child(leading.grow(1.0).shrink().min_w(200.0));
 
     if pl.charge_limit_supported {
         container = container.child(charge_limit_toggle_control(state, look, muted_ink));

@@ -219,18 +219,7 @@ impl<T: Copy + PartialEq + 'static> ActionMenu<T> {
     }
 }
 
-fn lid_menu_row(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
-    let policy = EffectiveLidPolicy::from_state(state);
-    let subtitle = policy.compact_subtitle();
-    let (_, control) = ActionMenu {
-        spec: LID_ACTION_META.row_spec(),
-        current: state.shell_config.lock.lid_close_action,
-        choices: &LID_CHOICES,
-        label: lid_action_label,
-        apply: SettingsState::set_lid_close_action,
-    }
-    .control(state, menu_layer);
-
+fn lid_leading(look: &KylverLook, subtitle: String, stack_control: bool) -> El {
     let c = &look.kit.c;
     let muted_ink = readable_body_ink(
         look,
@@ -238,11 +227,10 @@ fn lid_menu_row(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<E
         rune::Color::TRANSPARENT,
         c.text_muted,
     );
-
     let copy = col()
         .grow(1.0)
         .shrink()
-        .min_w(180.0)
+        .min_w(if stack_control { 0.0 } else { 180.0 })
         .gap(2.0)
         .child(
             text(LID_ACTION_META.label)
@@ -257,11 +245,7 @@ fn lid_menu_row(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<E
                 .color(muted_ink)
                 .wrap(),
         );
-
-    let leading = row()
-        .grow(1.0)
-        .shrink()
-        .min_w(200.0)
+    row()
         .gap(14.0)
         .items_center()
         .child(
@@ -270,7 +254,33 @@ fn lid_menu_row(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<E
                 .center()
                 .child(look.icon_el(IconName::Monitor, 16.0, muted_ink)),
         )
-        .child(copy);
+        .child(copy)
+}
+
+fn lid_menu_row(state: &SettingsState, stack_control: bool, menu_layer: &mut Vec<El>) -> El {
+    let look = &state.look;
+    let subtitle = EffectiveLidPolicy::from_state(state).compact_subtitle();
+    let (_, control) = ActionMenu {
+        spec: LID_ACTION_META.row_spec(),
+        current: state.shell_config.lock.lid_close_action,
+        choices: &LID_CHOICES,
+        label: lid_action_label,
+        apply: SettingsState::set_lid_close_action,
+    }
+    .control(state, menu_layer);
+    let leading = lid_leading(look, subtitle, stack_control);
+
+    if stack_control {
+        return col()
+            .key("settings-row-power-lid-close-action")
+            .w_full()
+            .min_w(0.0)
+            .px(18.0)
+            .py(14.0)
+            .gap(10.0)
+            .child(leading.w_full().min_w(0.0))
+            .child(row().w_full().min_w(0.0).justify_end().child(control));
+    }
 
     row()
         .key("settings-row-power-lid-close-action")
@@ -281,7 +291,7 @@ fn lid_menu_row(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<E
         .flex_wrap()
         .gaps(10.0, 20.0)
         .items_center()
-        .child(leading)
+        .child(leading.grow(1.0).shrink().min_w(200.0))
         .child(control)
 }
 
@@ -304,16 +314,16 @@ fn effective_policy_row(state: &SettingsState, look: &KylverLook) -> El {
 
 pub(super) fn lid_rows(
     state: &SettingsState,
-    look: &KylverLook,
     query: &SearchQuery,
+    stack_control: bool,
     menu_layer: &mut Vec<El>,
 ) -> Vec<El> {
     if !LID_ACTION_META.matches(query) {
         return Vec::new();
     }
-    let mut rows = vec![lid_menu_row(state, look, menu_layer)];
+    let mut rows = vec![lid_menu_row(state, stack_control, menu_layer)];
     if !query.is_empty() {
-        rows.push(effective_policy_row(state, look));
+        rows.push(effective_policy_row(state, &state.look));
     }
     rows
 }

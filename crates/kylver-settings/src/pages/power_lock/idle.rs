@@ -17,7 +17,7 @@ use super::inhibitors;
 
 const STAGE_ICON_SLOT: f32 = 20.0;
 const STAGE_ROW_MIN_H: f32 = 58.0;
-const COMPACT_ROW_BREAKPOINT: f32 = 520.0;
+const COMPACT_ROW_BREAKPOINT: f32 = 560.0;
 
 const STAY_AWAKE_META: SearchMeta = SearchMeta::new(
     "power-stay-awake",
@@ -298,6 +298,13 @@ fn stage_item_rows(
     out
 }
 
+struct StageRowView {
+    item: IdleStageItem,
+    picker: El,
+    row_ink: Color,
+    muted_ink: Color,
+}
+
 fn stage_row(
     ctx: &IdleLayoutCtx<'_>,
     item: IdleStageItem,
@@ -312,24 +319,40 @@ fn stage_row(
 
     let picker_spec = DelayPickerSpec::new(ctx.state, item, shared_peers);
     let picker = stage_delay_picker(look, &picker_spec, menu_layer);
+    let view = StageRowView {
+        item,
+        picker,
+        row_ink,
+        muted_ink,
+    };
 
+    if ctx.tight {
+        return stage_row_compact(look, view);
+    }
+    stage_row_desktop(look, view)
+}
+
+fn stage_row_desktop(look: &KylverLook, view: StageRowView) -> El {
+    let item = view.item;
     let lead = row()
         .grow(1.0)
         .shrink()
-        .min_w(if ctx.tight { 0.0 } else { 240.0 })
+        .min_w(240.0)
         .gap(14.0)
         .items_center()
-        .child(picker)
-        .child(row().w(STAGE_ICON_SLOT).center().child(look.icon_el(
-            stage_icon(item.stage),
-            16.0,
-            row_ink,
-        )))
+        .child(view.picker)
+        .child(
+            row()
+                .key(format!("settings-stage-icon-{}", item.stage.key()))
+                .w(STAGE_ICON_SLOT)
+                .center()
+                .child(look.icon_el(stage_icon(item.stage), 16.0, view.row_ink)),
+        )
         .child(
             text(item.stage.title())
                 .key(format!("settings-row-title-{}", item.stage.key()))
                 .font(row_title_font(look))
-                .color(row_ink)
+                .color(view.row_ink)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
@@ -346,7 +369,73 @@ fn stage_row(
         .gaps(10.0, 16.0)
         .items_center()
         .child(lead)
-        .child(stage_trailing(look, item, muted_ink))
+        .child(stage_trailing(look, item, view.muted_ink))
+}
+
+fn stage_row_compact(look: &KylverLook, view: StageRowView) -> El {
+    let item = view.item;
+    let stage = item.stage;
+    let toggle = switch_control(
+        look,
+        format!("settings-switch-{}", stage.key()),
+        stage.title(),
+        item.enabled,
+        false,
+        move |s, on, _| s.set_idle_stage_enabled(stage, on),
+    );
+    let top_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(14.0)
+        .items_center()
+        .child(
+            row()
+                .key(format!("settings-stage-icon-{}", stage.key()))
+                .w(STAGE_ICON_SLOT)
+                .center()
+                .child(look.icon_el(stage_icon(stage), 16.0, view.row_ink)),
+        )
+        .child(
+            text(stage.title())
+                .key(format!("settings-row-title-{}", stage.key()))
+                .font(row_title_font(look))
+                .color(view.row_ink)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(toggle);
+
+    let mut bottom_row = row()
+        .w_full()
+        .min_w(0.0)
+        .pl(STAGE_ICON_SLOT + 14.0)
+        .flex_wrap()
+        .gaps(6.0, 12.0)
+        .items_center()
+        .child(view.picker);
+    if !item.enabled {
+        bottom_row = bottom_row.child(disabled_note(look, stage, view.muted_ink));
+    }
+
+    col()
+        .key(format!("settings-row-{}", stage.key()))
+        .w_full()
+        .min_w(0.0)
+        .min_h(STAGE_ROW_MIN_H)
+        .px(18.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(top_row)
+        .child(bottom_row)
+}
+
+fn disabled_note(look: &KylverLook, stage: IdleStage, muted_ink: Color) -> El {
+    text("Disabled \u{00B7} delay saved")
+        .key(format!("{}-disabled-note", stage.key()))
+        .font(row_desc_font(look))
+        .color(muted_ink)
 }
 
 fn stage_trailing(look: &KylverLook, item: IdleStageItem, muted_ink: Color) -> El {
@@ -361,12 +450,7 @@ fn stage_trailing(look: &KylverLook, item: IdleStageItem, muted_ink: Color) -> E
     );
     let mut trailing = row().gap(14.0).items_center();
     if !item.enabled {
-        trailing = trailing.child(
-            text("Disabled \u{00B7} delay saved")
-                .key(format!("{}-disabled-note", stage.key()))
-                .font(row_desc_font(look))
-                .color(muted_ink),
-        );
+        trailing = trailing.child(disabled_note(look, stage, muted_ink));
     }
     trailing.child(toggle)
 }

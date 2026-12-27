@@ -351,7 +351,7 @@ impl SettingsState {
         );
     }
 
-    // ── Power & Lock Page Mutations ───────────────────────────────────────────
+    // ── Power Page Mutations ──────────────────────────────────────────────────
 
     pub fn power_set_profile(&mut self, profile: &str) {
         self.record_host_result(self.host.power_set_profile(profile), None);
