@@ -6,8 +6,15 @@ use rune::{Color, El, el, row, text};
 
 pub(super) const MIN_WCAG_CONTRAST: f32 = 3.0;
 pub(crate) const MIN_BODY_CONTRAST: f32 = 4.5;
-const LEVEL_METER_WIDTH: f32 = 160.0;
-const LEVEL_METER_HEIGHT: f32 = 8.0;
+pub const MIC_METER_SEGMENTS: usize = 24;
+const LEVEL_METER_WIDTH: f32 = 200.0;
+const LEVEL_METER_HEIGHT: f32 = 24.0;
+const LEVEL_METER_PAD: f32 = 4.0;
+const LEVEL_METER_BORDER: f32 = 1.0;
+const LEVEL_METER_GAP: f32 = 2.0;
+const LEVEL_METER_SEG_HEIGHT: f32 =
+    LEVEL_METER_HEIGHT - (LEVEL_METER_PAD + LEVEL_METER_BORDER) * 2.0;
+const LEVEL_METER_MIN_SEG_WIDTH: f32 = 2.0;
 
 fn clamp_unit(v: f32, fallback: f32) -> f32 {
     if v.is_finite() {
@@ -64,6 +71,10 @@ pub fn readable_body_ink(
 }
 
 pub(crate) fn readable_danger_ink(look: &KylverLook, backdrop: Color, preferred: Color) -> Color {
+    readable_status_ink(look, backdrop, preferred)
+}
+
+pub(crate) fn readable_status_ink(look: &KylverLook, backdrop: Color, preferred: Color) -> Color {
     let base_bg = look.transparency.opaque(look.kit.c.bg_base);
     let bg = composite_srgb_over(backdrop, base_bg);
     if linear_contrast_ratio(composite_srgb_over(preferred, bg), bg) >= MIN_BODY_CONTRAST {
@@ -96,6 +107,61 @@ pub(crate) fn readable_body_ink_for_fills(
         .map(|&fill| composite_srgb_over(fill, opaque_backdrop))
         .collect();
     select_readable_ink(look, &surfaces, preferred, MIN_BODY_CONTRAST)
+}
+
+#[must_use]
+pub(crate) fn darkest_theme_bg(look: &KylverLook) -> Color {
+    let candidates = [
+        look.bg_base,
+        look.bg_raised,
+        look.bg_bar,
+        look.bg_elevated,
+        look.bg_overlay,
+        look.bg_scrim,
+    ];
+    let darkest = candidates
+        .into_iter()
+        .map(|c| Color { a: 1.0, ..c })
+        .min_by(|a, b| linear_luminance(*a).total_cmp(&linear_luminance(*b)))
+        .unwrap_or(Color::BLACK);
+    Color { a: 1.0, ..darkest }
+}
+
+pub(crate) fn lit_segment_count(normalized: f32, active: bool) -> usize {
+    if !active || !normalized.is_finite() {
+        return 0;
+    }
+    let level = normalized.clamp(0.0, 1.0);
+    if level <= 0.0 {
+        0
+    } else {
+        (level * (MIC_METER_SEGMENTS as f32))
+            .ceil()
+            .clamp(1.0, MIC_METER_SEGMENTS as f32) as usize
+    }
+}
+
+pub(crate) fn meter_segment_color(look: &KylverLook, idx: usize, total: usize) -> Color {
+    let c = &look.kit.c;
+    let max_idx = total.saturating_sub(1).max(1) as f32;
+    let pos = (idx as f32 / max_idx).clamp(0.0, 1.0);
+    if pos < 0.58 {
+        c.success.fg
+    } else if pos < 0.72 {
+        let t = (pos - 0.58) / 0.14;
+        mix_srgb(c.success.fg, c.warning.fg, t)
+    } else if pos < 0.84 {
+        c.warning.fg
+    } else if pos < 0.91 {
+        let t = (pos - 0.84) / 0.07;
+        mix_srgb(c.warning.fg, c.danger.fg, t)
+    } else {
+        c.danger.fg
+    }
+}
+
+pub(crate) fn unlit_segment_color(look: &KylverLook, trough: Color) -> Color {
+    mix_srgb(trough, look.kit.c.text_muted, 0.22)
 }
 
 fn readable_ink_with_min(
@@ -157,6 +223,13 @@ fn select_readable_ink(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LevelMeterSpec {
+    pub normalized: f32,
+    pub active: bool,
+    pub width: f32,
+}
+
 #[must_use]
 pub fn level_meter_bar(
     look: &KylverLook,
@@ -164,36 +237,50 @@ pub fn level_meter_bar(
     normalized: f32,
     active: bool,
 ) -> El {
-    let c = &look.kit.c;
+    level_meter_bar_sized(
+        look,
+        key,
+        LevelMeterSpec {
+            normalized,
+            active,
+            width: LEVEL_METER_WIDTH,
+        },
+    )
+}
+
+#[must_use]
+pub(crate) fn level_meter_bar_sized(
+    look: &KylverLook,
+    key: impl Into<String>,
+    spec: LevelMeterSpec,
+) -> El {
     let key_str = key.into();
-    let level = if normalized.is_finite() {
-        normalized.clamp(0.0, 1.0)
+    let safe_width = if spec.width.is_finite() {
+        spec.width.max(120.0)
+    } else {
+        LEVEL_METER_WIDTH
+    };
+    let level = if spec.normalized.is_finite() {
+        spec.normalized.clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let radius = look.round(999.0).min(LEVEL_METER_HEIGHT * 0.5);
-    let fill_w = if active && level > 0.0 {
-        (level * LEVEL_METER_WIDTH).clamp(0.0, LEVEL_METER_WIDTH)
-    } else {
-        0.0
-    };
+    let lit = lit_segment_count(level, spec.active);
+    let trough = darkest_theme_bg(look);
+    let unlit_color = unlit_segment_color(look, trough);
+    let trough_radius = look.round(6.0);
+    let seg_radius = look.round(1.5);
+    let inner_w = (safe_width - (LEVEL_METER_PAD + LEVEL_METER_BORDER) * 2.0).max(0.0);
+    let total_gaps = LEVEL_METER_GAP * (MIC_METER_SEGMENTS.saturating_sub(1) as f32);
+    let seg_w =
+        ((inner_w - total_gaps) / (MIC_METER_SEGMENTS as f32)).max(LEVEL_METER_MIN_SEG_WIDTH);
 
-    let fill_color = if level <= 0.70 {
-        c.icon_accent
-    } else if level <= 0.90 {
-        let t = ((level - 0.70) / 0.20).clamp(0.0, 1.0);
-        mix_srgb(c.icon_accent, c.warning.fg, t)
-    } else {
-        let t = ((level - 0.90) / 0.10).clamp(0.0, 1.0);
-        mix_srgb(c.warning.fg, c.danger.fg, t)
-    };
-
-    let mut track = el()
+    let mut track = row()
         .key(key_str.clone())
         .role("meter")
         .label("Input level")
         .range_value(
-            if active {
+            if spec.active {
                 f64::from(level * 100.0)
             } else {
                 0.0
@@ -201,27 +288,33 @@ pub fn level_meter_bar(
             0.0,
             100.0,
         )
-        .size(LEVEL_METER_WIDTH, LEVEL_METER_HEIGHT)
-        .radius(radius)
-        .fill(look.fill.muted)
-        .border(1.0, control_border(look));
+        .size(safe_width, LEVEL_METER_HEIGHT)
+        .px(LEVEL_METER_PAD)
+        .py(LEVEL_METER_PAD)
+        .gap(LEVEL_METER_GAP)
+        .items_center()
+        .radius(trough_radius)
+        .fill(trough)
+        .border(LEVEL_METER_BORDER, control_border(look));
 
-    if fill_w > 0.0 {
+    for idx in 0..MIC_METER_SEGMENTS {
+        let is_lit = idx < lit;
+        let fill = if is_lit {
+            meter_segment_color(look, idx, MIC_METER_SEGMENTS)
+        } else {
+            unlit_color
+        };
+        let state_tag = if is_lit { "lit" } else { "unlit" };
         track = track.child(
-            el().key(format!("{key_str}-fill"))
-                .absolute(0.0, 0.0)
-                .size(fill_w, LEVEL_METER_HEIGHT)
-                .radius(radius)
-                .fill(fill_color)
+            el().key(format!("{key_str}-seg-{idx}-{state_tag}"))
+                .size(seg_w, LEVEL_METER_SEG_HEIGHT)
+                .radius(seg_radius)
+                .fill(fill)
                 .a11y_hidden(),
         );
     }
 
-    if active {
-        track
-    } else {
-        track.layer_opacity(0.65)
-    }
+    track
 }
 
 #[must_use]
@@ -310,4 +403,96 @@ pub fn battery_pill(look: &KylverLook, pct: u8, charging: bool) -> El {
                 .font(small_medium_font(look))
                 .color(ink),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use kylver_tokens::{Rgba, bundled_presets};
+
+    use super::*;
+
+    #[test]
+    fn darkest_theme_bg_is_opaque_and_darkest_across_presets() {
+        for tokens in bundled_presets() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let trough = darkest_theme_bg(&look);
+            assert!((trough.a - 1.0).abs() < 1e-6);
+            let min_lum = [
+                look.bg_base,
+                look.bg_raised,
+                look.bg_bar,
+                look.bg_elevated,
+                look.bg_overlay,
+                look.bg_scrim,
+            ]
+            .into_iter()
+            .map(linear_luminance)
+            .fold(f32::INFINITY, f32::min);
+            assert!(linear_luminance(trough) <= min_lum + 1e-6);
+        }
+
+        let mut custom = bundled_presets()[0].clone();
+        custom.surface.bar = Rgba::from_rgba8(0x02, 0x03, 0x05, 0x80);
+        let look = KylverLook::from_tokens_with_focus(&custom, true);
+        let trough = darkest_theme_bg(&look);
+        assert_eq!(
+            trough,
+            Color {
+                a: 1.0,
+                ..look.bg_bar
+            }
+        );
+    }
+
+    #[test]
+    fn mic_meter_lit_count_is_clamped_and_monotonic() {
+        let cases = [
+            (0.8, false, 0),
+            (0.0, true, 0),
+            (-0.2, true, 0),
+            (f32::NAN, true, 0),
+            (0.01, true, 1),
+            (0.5, true, MIC_METER_SEGMENTS / 2),
+            (1.0, true, MIC_METER_SEGMENTS),
+            (1.5, true, MIC_METER_SEGMENTS),
+        ];
+        for (value, active, expected) in cases {
+            assert_eq!(lit_segment_count(value, active), expected);
+        }
+        let monotonic = (0..=100)
+            .map(|step| lit_segment_count(step as f32 / 100.0, true))
+            .collect::<Vec<_>>();
+        assert!(monotonic.windows(2).all(|w| w[1] >= w[0]));
+    }
+
+    #[test]
+    fn mic_meter_bands_progress_green_yellow_red_over_neutral_unlit() {
+        let look = KylverLook::from_tokens_with_focus(&bundled_presets()[0], true);
+        let unlit = unlit_segment_color(&look, darkest_theme_bg(&look));
+        let bands = [
+            (0, look.kit.c.success.fg),
+            (MIC_METER_SEGMENTS * 3 / 4, look.kit.c.warning.fg),
+            (MIC_METER_SEGMENTS - 1, look.kit.c.danger.fg),
+        ];
+        for (idx, expected) in bands {
+            let color = meter_segment_color(&look, idx, MIC_METER_SEGMENTS);
+            assert_eq!(color, expected);
+            assert_ne!(color, unlit);
+        }
+    }
+
+    #[test]
+    fn readable_status_ink_covers_warning_and_danger_contrast() {
+        for tokens in bundled_presets() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let backdrop = card_surface(&look);
+            let surface =
+                composite_srgb_over(backdrop, look.transparency.opaque(look.kit.c.bg_base));
+            for preferred in [look.kit.c.warning.fg, look.kit.c.danger.fg] {
+                let ink = readable_status_ink(&look, backdrop, preferred);
+                let ratio = linear_contrast_ratio(composite_srgb_over(ink, surface), surface);
+                assert!(ratio >= MIN_BODY_CONTRAST);
+            }
+        }
+    }
 }

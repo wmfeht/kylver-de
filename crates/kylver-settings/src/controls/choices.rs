@@ -50,6 +50,7 @@ struct Menu<'a> {
     title: String,
     toggle_key: String,
     placement: Placement,
+    width: Option<f32>,
 }
 
 impl Menu<'_> {
@@ -92,6 +93,10 @@ impl Menu<'_> {
                 ),
             )
             .child(look.icon_el(IconName::ChevronDown, 14.0, ink));
+
+        if let Some(w) = self.width {
+            toggle = toggle.w(w).max_w_full();
+        }
 
         if disabled {
             toggle = toggle.layer_opacity(DISABLED_OPACITY);
@@ -169,6 +174,7 @@ impl Menu<'_> {
             title: title_str,
             toggle_key,
             placement,
+            width: _,
         } = self;
         let kit = &look.kit;
         let c = &kit.c;
@@ -215,9 +221,9 @@ impl Menu<'_> {
 
 fn build_menu(
     state: &SettingsState,
-    look: &KylverLook,
     spec: ChoiceSpec,
     placement: Placement,
+    width: Option<f32>,
 ) -> (El, Option<El>) {
     let ChoiceSpec {
         id,
@@ -232,36 +238,56 @@ fn build_menu(
     let toggle_key = format!("settings-choice-{id_str}-toggle");
 
     let menu = Menu {
-        look,
+        look: &state.look,
         id: id_str,
         title: title_str,
         toggle_key,
         placement,
+        width,
     };
     let toggle = menu.toggle(current, disabled, is_open);
     let popover = is_open.then(|| menu.popover(options));
     (toggle, popover)
 }
 
-#[must_use]
-pub fn choice_menu(
+fn push_menu(
     state: &SettingsState,
-    look: &KylverLook,
     spec: ChoiceSpec,
+    width: Option<f32>,
     menu_layer: &mut Vec<El>,
 ) -> El {
-    let (toggle, popover) = build_menu(state, look, spec, Placement::BottomEnd);
+    let (toggle, popover) = build_menu(state, spec, Placement::BottomEnd, width);
     menu_layer.extend(popover);
     toggle
 }
 
 #[must_use]
+pub fn choice_menu(
+    state: &SettingsState,
+    _look: &KylverLook,
+    spec: ChoiceSpec,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    push_menu(state, spec, None, menu_layer)
+}
+
+#[must_use]
+pub(crate) fn choice_menu_sized(
+    state: &SettingsState,
+    spec: ChoiceSpec,
+    width: f32,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    push_menu(state, spec, Some(width), menu_layer)
+}
+
+#[must_use]
 pub fn choice_menu_start_parts(
     state: &SettingsState,
-    look: &KylverLook,
+    _look: &KylverLook,
     spec: ChoiceSpec,
 ) -> (El, Option<El>) {
-    build_menu(state, look, spec, Placement::BottomStart)
+    build_menu(state, spec, Placement::BottomStart, None)
 }
 
 #[must_use]

@@ -456,7 +456,9 @@ fn page_content(state: &SettingsState, chrome: ChromeMode, menu_layer: &mut Vec<
             pages::displays::build_for_compact(state, chrome.compact, menu_layer)
         }
         SettingsPage::Input => pages::input::build_with_layout(state, menu_layer, chrome.compact),
-        SettingsPage::Audio => pages::audio::build(state, menu_layer),
+        SettingsPage::Audio => {
+            pages::audio::build_with_layout(state, menu_layer, chrome.compact, content_width)
+        }
         SettingsPage::Network => pages::network::build(state, menu_layer),
         SettingsPage::Bluetooth => pages::bluetooth::build(state, menu_layer),
         SettingsPage::PowerLock => pages::power_lock::build(state, menu_layer),

@@ -2,6 +2,7 @@
 
 use super::*;
 use kylver_services::MicPeakSnapshot;
+use kylver_settings::MIC_METER_SEGMENTS;
 use kylver_tokens::AccelProfile;
 
 #[test]
@@ -87,13 +88,161 @@ fn audio_page_sinks_sources_overboost_mute_streams_and_live_mic_peak_meter() {
     toggle_muted_boosted_sink(&mut rt, &host);
     adjust_streams_and_test_sound(&mut rt, &host);
 
-    let clipping_fill_w = active_meter_width(&mut rt, "clipping", -3.0, 0.95);
-    let nominal_fill_w = active_meter_width(&mut rt, "nominal", -30.0, 0.50);
+    let clipping_lit = active_meter_lit_segments(&mut rt, "clipping", -16.0, 0.92);
+    let nominal_lit = active_meter_lit_segments(&mut rt, "nominal", -30.0, 0.50);
     assert!(
-        clipping_fill_w > nominal_fill_w && nominal_fill_w > 0.0,
-        "expected clipping fill width ({clipping_fill_w}) > nominal fill width ({nominal_fill_w}) > 0.0"
+        clipping_lit > nominal_lit && nominal_lit > 0,
+        "expected clipping lit count ({clipping_lit}) > nominal lit count ({nominal_lit}) > 0"
     );
+    let clipping_recheck = active_meter_lit_segments(&mut rt, "clipping-recheck", -16.0, 0.92);
+    assert_eq!(clipping_recheck, clipping_lit);
+    for idx in 0..nominal_lit {
+        let key = format!("audio-mic-meter-seg-{idx}-lit");
+        assert!(
+            find_layout_width(&rt, &key).is_some(),
+            "lower band segment {idx} must remain lit as peak rises"
+        );
+    }
     check_idle_meter(&mut rt);
+}
+
+#[test]
+fn audio_page_distinguishes_muted_saved_level_across_output_switches() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Audio, (1440.0, 900.0));
+    step_expect_frame(&mut rt, "audio muted initial");
+
+    let _ = rt.update_state(|state, _| {
+        state.audio_set_muted(42, true);
+        true
+    });
+    step_expect_frame(&mut rt, "speakers muted at 65%");
+    assert_muted_output_visible(&rt, "Built-in Speakers muted", "65%");
+
+    let _ = rt.update_state(|state, _| {
+        state.audio_set_volume(42, 0.55);
+        true
+    });
+    step_expect_frame(&mut rt, "speakers volume adjusted while muted");
+    assert_muted_output_visible(&rt, "Built-in Speakers muted", "55%");
+
+    let _ = rt.update_state(|state, _| {
+        state.audio_set_default_sink(43);
+        true
+    });
+    step_expect_frame(&mut rt, "switched to unmuted headphones");
+    let texts_headphones = visible_texts(&rt);
+    assert!(
+        texts_headphones.iter().any(|t| t == "Output volume"),
+        "unmuted headphones must show Output volume heading"
+    );
+    assert!(
+        texts_headphones.iter().any(|t| t == "80%"),
+        "unmuted headphones must show 80%"
+    );
+    assert!(
+        !texts_headphones
+            .iter()
+            .any(|t| t == "Built-in Speakers muted"),
+        "stale muted speaker title must not remain after switching output"
+    );
+
+    let _ = rt.update_state(|state, _| {
+        state.audio_set_default_sink(42);
+        true
+    });
+    step_expect_frame(&mut rt, "returned to muted speakers");
+    assert_muted_output_visible(&rt, "Built-in Speakers muted", "55%");
+}
+
+#[test]
+fn audio_page_shows_live_mic_meter_while_input_is_muted() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Audio, (1440.0, 900.0));
+    let _ = rt.update_state(|state, _| {
+        state.audio_set_muted(52, true);
+        state.audio.mic_peak = MicPeakSnapshot {
+            active: true,
+            dbfs: -16.0,
+            normalized: 0.92,
+            node_id: Some(71),
+            recorder_app: Some("OBS Studio".to_owned()),
+        };
+        true
+    });
+    step_expect_frame(&mut rt, "mic muted with active live signal");
+    let texts = visible_texts(&rt);
+    assert!(texts.iter().any(|t| t == "Built-in Microphone muted"));
+    assert!(texts.iter().any(|t| t == "Saved gain"));
+    assert!(texts.iter().any(|t| t == "75%"));
+    assert!(texts.iter().any(|t| t == "-16 dB"));
+    assert!(texts.iter().any(|t| t == "OBS Studio \u{00B7} Input muted"));
+    assert!(count_segments(&rt, "lit") > 0);
+}
+
+#[test]
+fn audio_page_aligns_columns_and_handles_rounded_square_and_compact_widths() {
+    for (label, width, height) in [
+        ("wide-1440", 1440.0, 900.0),
+        ("default-960", 960.0, 720.0),
+        ("compact-760", 760.0, 520.0),
+        ("narrow-620", 620.0, 560.0),
+    ] {
+        let (_host, mut rt) = open_page_at_size(SettingsPage::Audio, (width, height));
+        let _ = rt.update_state(|state, _| {
+            state.audio_set_muted(42, true);
+            true
+        });
+        step_expect_frame(&mut rt, label);
+        let els = rt.runtime().elements();
+        let card = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("audio-card-output") && !e.exiting)
+            .expect("audio-card-output")
+            .rect;
+
+        let out_slider = find_rect(&els, "audio-output-volume-42-slider");
+        let in_slider = find_rect(&els, "audio-input-volume-52-slider");
+        let meter = find_rect(&els, "audio-mic-meter");
+        let stream_slider = find_rect(&els, "audio-stream-61-volume-slider");
+        for (name, rect) in [
+            ("output slider", out_slider),
+            ("input slider", in_slider),
+            ("mic meter", meter),
+            ("stream slider", stream_slider),
+        ] {
+            assert!(
+                rect[0] >= card[0] - 1.5 && rect[0] + rect[2] <= card[0] + card[2] + 1.5,
+                "{label}: {name} {rect:?} overflowed card {card:?}"
+            );
+        }
+        assert!(
+            (out_slider[0] - in_slider[0]).abs() <= 1.0
+                && (out_slider[0] - stream_slider[0]).abs() <= 1.0,
+            "{label}: expected aligned slider left edges, got out={}, in={}, stream={}",
+            out_slider[0],
+            in_slider[0],
+            stream_slider[0]
+        );
+        if width >= 760.0 {
+            assert!(
+                (out_slider[0] - meter[0]).abs() <= 1.0,
+                "{label}: expected aligned meter left edge, got out={}, meter={}",
+                out_slider[0],
+                meter[0]
+            );
+        }
+    }
+
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Audio, (1440.0, 900.0));
+    let _ = rt.update_state(|state, tx| {
+        state.theme_snapshot.tokens.roundness = 0.0;
+        state.look.roundness = 0.0;
+        state.look.families.sans = "FiraCode Nerd Font".to_owned();
+        state.audio_set_muted(42, true);
+        tx.live_only();
+        true
+    });
+    step_expect_frame(&mut rt, "audio square mode with FiraCode Nerd Font");
+    assert_eq!(rt.inspect_state(|s| s.look.round(6.0)), 0.0);
 }
 
 fn toggle_muted_boosted_sink(rt: &mut Panel, host: &InMemorySettingsHost) {
@@ -162,7 +311,57 @@ fn find_layout_width(rt: &Panel, key: &str) -> Option<f32> {
         .map(|e| e.target[2])
 }
 
-fn active_meter_width(rt: &mut Panel, level: &str, dbfs: f64, normalized: f64) -> f32 {
+fn find_rect(els: &[rune::ElementInfo], key: &str) -> [f32; 4] {
+    els.iter()
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing element `{key}`"))
+        .rect
+}
+
+fn visible_texts(rt: &Panel) -> Vec<String> {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| e.text)
+        .collect()
+}
+
+fn assert_muted_output_visible(rt: &Panel, title: &str, saved_pct: &str) {
+    let texts = visible_texts(rt);
+    assert!(
+        texts.iter().any(|t| t == title),
+        "expected muted title `{title}` in {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Saved volume"),
+        "expected `Saved volume` label"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Unmute"),
+        "expected `Unmute` button"
+    );
+    assert!(
+        texts.iter().any(|t| t == saved_pct),
+        "expected saved volume `{saved_pct}` to remain visible while muted"
+    );
+}
+
+fn count_segments(rt: &Panel, state_tag: &str) -> usize {
+    let suffix = format!("-{state_tag}");
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .filter(|e| {
+            !e.exiting
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("audio-mic-meter-seg-") && k.ends_with(&suffix))
+        })
+        .count()
+}
+
+fn active_meter_lit_segments(rt: &mut Panel, level: &str, dbfs: f64, normalized: f64) -> usize {
     let _ = rt.update_state(|state, _| {
         state.audio.mic_peak = MicPeakSnapshot {
             active: true,
@@ -177,11 +376,17 @@ fn active_meter_width(rt: &mut Panel, level: &str, dbfs: f64, normalized: f64) -
     let width = find_layout_width(rt, "audio-mic-meter")
         .unwrap_or_else(|| panic!("{level} audio-mic-meter track must be laid out"));
     assert!(
-        width > 100.0,
-        "expected {level} audio-mic-meter track width > 100.0, got {width}"
+        width > 120.0,
+        "expected {level} audio-mic-meter track width > 120.0, got {width}"
     );
-    find_layout_width(rt, "audio-mic-meter-fill")
-        .unwrap_or_else(|| panic!("{level} audio-mic-meter-fill bar must be laid out"))
+    let lit = count_segments(rt, "lit");
+    let unlit = count_segments(rt, "unlit");
+    assert_eq!(
+        lit + unlit,
+        MIC_METER_SEGMENTS,
+        "{level}: expected {MIC_METER_SEGMENTS} total segments, got {lit} lit + {unlit} unlit"
+    );
+    lit
 }
 
 fn check_idle_meter(rt: &mut Panel) {
@@ -193,13 +398,18 @@ fn check_idle_meter(rt: &mut Panel) {
     let idle_track_w = find_layout_width(rt, "audio-mic-meter")
         .expect("idle audio-mic-meter track must remain laid out");
     assert!(
-        idle_track_w > 100.0,
-        "expected idle audio-mic-meter track width > 100.0, got {idle_track_w}"
+        idle_track_w > 120.0,
+        "expected idle audio-mic-meter track width > 120.0, got {idle_track_w}"
     );
-    assert!(
-        find_layout_width(rt, "audio-mic-meter-fill").is_none()
-            && rt.runtime().find("audio-mic-meter-fill").is_none(),
-        "idle MicPeakSnapshot must omit live audio-mic-meter-fill"
+    assert_eq!(
+        count_segments(rt, "lit"),
+        0,
+        "idle MicPeakSnapshot must have zero lit segments"
+    );
+    assert_eq!(
+        count_segments(rt, "unlit"),
+        MIC_METER_SEGMENTS,
+        "idle MicPeakSnapshot must keep all segments neutral unlit"
     );
 }
 

@@ -5,20 +5,27 @@ use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::pipewire::{DBFS_SILENCE, VOLUME_MAX, clamp_volume, volume_to_percent};
-use kylver_services::{
-    AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, SystemBellMode,
-};
+use kylver_services::{AudioDevice, AudioStream, MicPeakSnapshot, SystemBellMode};
 use rune::{El, row, text};
 
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, Range, RowSpec, SegmentChoice, action_button,
-    badge_pill, choice_menu, group_card, icon_button, keyed_slider_control, level_meter_bar,
-    option_row, row_desc_font, section_heading, segmented_toggles,
+    BadgeTone, ChoiceOption, ChoiceSpec, LevelMeterSpec, PickHandler, PlainSliderSpec, Range,
+    RowSpec, SegmentChoice, action_button, badge_pill, choice_menu_sized, group_card,
+    keyed_plain_slider, level_meter_bar_sized, option_row, row_desc_font, section_heading,
+    segmented_toggles,
 };
-use crate::pages::linked::{self, LinkTarget, SummaryBadge};
+use crate::pages::linked::{self, trailing_icon_link_button};
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult};
 use crate::state::{SettingRowLink, SettingsPage, SettingsState};
+
+mod controls;
+
+use self::controls::{
+    AUDIO_CONTROL_GAP, AUDIO_READOUT_WIDTH, AUDIO_SLOT_GAP, AudioLayout, AudioRowSpec,
+    StreamRoleSpec, audio_row, danger_ink, device_mute_slot, meter_readout, plain_status_label,
+    stream_mute_slot, warning_ink,
+};
 
 pub const SEARCH_KEYWORDS: &str = "audio sound volume mute unmute speaker headphones output sink microphone mic input source gain meter level dbfs pipewire wireplumber mixer stream streams playback recording test chime notification notifications system bell visual both off";
 
@@ -30,39 +37,39 @@ const UNAVAILABLE_META: SearchMeta = SearchMeta::new(
 );
 const DEFAULT_OUTPUT_META: SearchMeta = SearchMeta::new(
     "audio-default-output",
-    "Default Output",
+    "Default output",
     "Select the default output device for system audio.",
     "audio sound output sink default speaker headphones device port profile pipewire wireplumber",
 );
 const OUTPUT_VOLUME_META: SearchMeta = SearchMeta::new(
     "audio-output-volume",
-    "Master Volume",
-    "Adjust master output level (0\u{2013}150%, 100% nominal).",
-    "audio sound output sink master volume mute unmute speaker headphones level percent overdrive amplified",
+    "Output volume",
+    "Adjust output volume (0\u{2013}150%, 100% nominal). Saved volume stays visible while muted.",
+    "audio sound output sink master volume saved volume mute unmute speaker headphones level percent overdrive amplified",
 );
 const TEST_SOUND_META: SearchMeta = SearchMeta::new(
     "audio-test-sound",
-    "Test Output",
+    "Test sound",
     "Play a brief test sound on the active output device.",
-    "audio sound output test sound chime tone speaker headphones play",
+    "audio sound output test sound output chime tone speaker headphones play",
 );
 const DEFAULT_INPUT_META: SearchMeta = SearchMeta::new(
     "audio-default-input",
-    "Default Input",
+    "Default input",
     "Select the default microphone for capture and calls.",
     "audio sound input source default microphone mic device port profile pipewire wireplumber",
 );
 const INPUT_VOLUME_META: SearchMeta = SearchMeta::new(
     "audio-input-volume",
-    "Input Volume",
+    "Input volume",
     "Adjust microphone input gain (0\u{2013}150%, 100% nominal).",
-    "audio sound input source microphone mic volume gain mute unmute level percent overdrive boosted",
+    "audio sound input source microphone mic volume saved gain mute unmute level percent overdrive boosted",
 );
 const MIC_METER_META: SearchMeta = SearchMeta::new(
     "audio-mic-meter-row",
-    "Input Level",
-    "Live microphone peak meter (-45 to -15 dBFS) while an application captures audio.",
-    "audio sound input microphone mic live meter level dbfs peak recording capture",
+    "Live microphone peak",
+    "Live signal from the active microphone; input volume controls gain.",
+    "audio sound input microphone mic live meter level dbfs peak recording capture signal",
 );
 const MIXER_EMPTY_DESC: &str = "No applications are currently playing or recording audio.";
 const MIXER_META: SearchMeta = SearchMeta::new(
@@ -73,7 +80,7 @@ const MIXER_META: SearchMeta = SearchMeta::new(
 );
 const NOTIFICATION_SOUND_META: SearchMeta = SearchMeta::new(
     "audio-notification-sound",
-    "Notification Chime Sound",
+    "Notification chime",
     "Managed in Notifications. Play a subtle system alert chime when audible notifications arrive.",
     "audio sound chime notification notifications alert playback system",
 );
@@ -88,6 +95,7 @@ const VOLUME_PERCENT_MIN: f64 = 0.0;
 const VOLUME_PERCENT_MAX: f64 = VOLUME_MAX * 100.0;
 const VOLUME_PERCENT_STEP: f64 = 1.0;
 const VOLUME_PERCENT_PAGE: f64 = 10.0;
+#[cfg(test)]
 const VOLUME_LOW_THRESHOLD_PCT: u16 = 50;
 
 const SYSTEM_BELL_OPTIONS: &[(&str, SystemBellMode)] = &[
@@ -128,7 +136,7 @@ fn test_sound_hit(state: &SettingsState) -> SearchResult {
         destination: "Audio \u{00B7} Output".into(),
         title: TEST_SOUND_META.label.to_owned(),
         current_value: value.to_owned(),
-        scroll_key: format!("settings-row-{}", TEST_SOUND_META.id),
+        scroll_key: format!("settings-row-{}", DEFAULT_OUTPUT_META.id),
         focus_key,
     });
     if !has_sinks {
@@ -149,7 +157,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             id: NOTIFICATION_SOUND_META.id.to_owned(),
             page: SettingsPage::Audio,
             destination: "Audio \u{00B7} System Sounds".into(),
-            title: NOTIFICATION_SOUND_META.label.to_owned(),
+            title: "Notification Chime Sound".to_owned(),
             current_value: label.to_owned(),
             scroll_key: format!("settings-row-{}", NOTIFICATION_SOUND_META.id),
             focus_key: "audio-open-notification-sound".to_owned(),
@@ -230,29 +238,42 @@ fn dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
 
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
+    build_with_layout(state, menu_layer, false, f32::INFINITY)
+}
+
+#[must_use]
+pub fn build_with_layout(
+    state: &SettingsState,
+    menu_layer: &mut Vec<El>,
+    compact: bool,
+    content_width: f32,
+) -> Vec<El> {
     let look = &state.look;
     let query = SearchQuery::parse(&state.search_query.text);
+    let layout = AudioLayout::for_viewport(compact, content_width);
 
     let mut out = Vec::new();
     let mut first = true;
 
     if state.audio.available {
-        if let Some(card) = DeviceKind::Output.section(state, &query, menu_layer) {
-            out.push(section_heading(look, "OUTPUT DEVICE", first).key("audio-heading-output"));
+        let ctx = SectionCtx {
+            state,
+            query: &query,
+            layout,
+        };
+        if let Some(card) = DeviceKind::Output.section(&ctx, menu_layer) {
+            out.push(section_heading(look, "OUTPUT", first).key("audio-heading-output"));
             first = false;
             out.push(card.key("audio-card-output"));
         }
 
-        if let Some(card) = DeviceKind::Input.section(state, &query, menu_layer) {
-            out.push(
-                section_heading(look, "INPUT DEVICE & LIVE METER", first)
-                    .key("audio-heading-input"),
-            );
+        if let Some(card) = DeviceKind::Input.section(&ctx, menu_layer) {
+            out.push(section_heading(look, "INPUT", first).key("audio-heading-input"));
             first = false;
             out.push(card.key("audio-card-input"));
         }
 
-        if let Some(card) = application_mixer_section(state, look, &query) {
+        if let Some(card) = application_mixer_section(state, look, &query, layout) {
             out.push(section_heading(look, "APPLICATION MIXER", first).key("audio-heading-mixer"));
             first = false;
             out.push(card.key("audio-card-mixer"));
@@ -263,11 +284,8 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(card.key("audio-card-service"));
     }
 
-    if let Some(card) = system_sounds_section(state, look, &query) {
-        out.push(
-            section_heading(look, "SYSTEM & NOTIFICATION SOUNDS", first)
-                .key("audio-heading-system"),
-        );
+    if let Some(card) = system_sounds_section(state, look, &query, layout) {
+        out.push(section_heading(look, "SYSTEM SOUNDS", first).key("audio-heading-system"));
         out.push(card.key("audio-card-system"));
     }
 
@@ -307,6 +325,12 @@ enum DeviceKind {
     Input,
 }
 
+struct SectionCtx<'a> {
+    state: &'a SettingsState,
+    query: &'a SearchQuery,
+    layout: AudioLayout,
+}
+
 impl DeviceKind {
     fn devices(self, state: &SettingsState) -> &[AudioDevice] {
         match self {
@@ -326,26 +350,31 @@ impl DeviceKind {
         (device_match, recorder_match)
     }
 
-    fn section(
-        self,
-        state: &SettingsState,
-        query: &SearchQuery,
-        menu_layer: &mut Vec<El>,
-    ) -> Option<El> {
-        let (device_match, recorder_match) = self.search_hits(state, query);
-        let active = self.active_device(state);
-        let (default_meta, volume_meta) = self.metas();
+    fn show_default_row(self, device_match: bool, query: &SearchQuery) -> bool {
+        let (default_meta, _) = self.metas();
+        let test_match = matches!(self, Self::Output) && TEST_SOUND_META.matches(query);
+        device_match || default_meta.matches(query) || test_match
+    }
+
+    fn show_meter_row(self, recorder_match: bool, query: &SearchQuery) -> bool {
+        matches!(self, Self::Input) && (recorder_match || MIC_METER_META.matches(query))
+    }
+
+    fn section(self, ctx: &SectionCtx<'_>, menu_layer: &mut Vec<El>) -> Option<El> {
+        let (device_match, recorder_match) = self.search_hits(ctx.state, ctx.query);
+        let active = self.active_device(ctx.state);
+        let (_, volume_meta) = self.metas();
         let mut rows = Vec::new();
-        if device_match || default_meta.matches(query) {
-            rows.push(Some(self.default_row(state, active, menu_layer)));
+        if self.show_default_row(device_match, ctx.query) {
+            rows.push(Some(self.default_row(ctx, active, menu_layer)));
         }
-        if device_match || volume_meta.matches(query) {
-            rows.push(Some(self.volume_row(state, active)));
+        if device_match || volume_meta.matches(ctx.query) {
+            rows.push(Some(self.volume_row(ctx.state, active, ctx.layout)));
         }
-        if let Some(row) = self.monitor_row(state, query, recorder_match) {
-            rows.push(Some(row));
+        if self.show_meter_row(recorder_match, ctx.query) {
+            rows.push(Some(mic_meter_row(ctx.state, active, ctx.layout)));
         }
-        group_card(&state.look, rows)
+        group_card(&ctx.state.look, rows)
     }
 
     fn active_device(self, state: &SettingsState) -> Option<&AudioDevice> {
@@ -363,59 +392,70 @@ impl DeviceKind {
         }
     }
 
-    fn monitor_row(
-        self,
-        state: &SettingsState,
-        query: &SearchQuery,
-        recorder_match: bool,
-    ) -> Option<El> {
+    const fn default_labels(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
-            Self::Output if TEST_SOUND_META.matches(query) => Some(test_sound_row(state)),
-            Self::Input if recorder_match || MIC_METER_META.matches(query) => {
-                Some(mic_meter_row(state))
-            }
-            _ => None,
-        }
-    }
-    fn default_row(
-        self,
-        state: &SettingsState,
-        active: Option<&AudioDevice>,
-        menu_layer: &mut Vec<El>,
-    ) -> El {
-        let devices = self.devices(state);
-        let (id, title, direction, hint) = match self {
             Self::Output => (
                 "audio-default-output",
-                "Default Output",
+                "Default output",
                 "output",
                 "Select the default output device for system audio.",
             ),
             Self::Input => (
                 "audio-default-input",
-                "Default Input",
+                "Default input",
                 "input",
                 "Select the default microphone for capture and calls.",
             ),
-        };
+        }
+    }
+
+    fn default_control(self, state: &SettingsState, menu: El, disabled: bool) -> El {
+        match self {
+            Self::Output => {
+                let test_btn = action_button(
+                    &state.look,
+                    "audio-test-sound-btn".to_owned(),
+                    "Test sound",
+                    Some(IconName::Play),
+                    false,
+                    disabled,
+                    |s, _| s.audio_test_sound(),
+                );
+                row()
+                    .gap(AUDIO_CONTROL_GAP)
+                    .flex_wrap()
+                    .max_w_full()
+                    .items_center()
+                    .child(test_btn)
+                    .child(menu)
+            }
+            Self::Input => menu,
+        }
+    }
+
+    fn default_row(
+        self,
+        ctx: &SectionCtx<'_>,
+        active: Option<&AudioDevice>,
+        menu_layer: &mut Vec<El>,
+    ) -> El {
+        let state = ctx.state;
+        let devices = self.devices(state);
+        let (id, title, direction, hint) = self.default_labels();
         let current = active
             .map(device_display_label)
             .unwrap_or_else(|| format!("No {direction} devices"));
         let subtitle = active
             .map(|dev| format_device_subtitle(dev, hint))
             .unwrap_or_else(|| format!("No {direction} devices detected by PipeWire."));
-        let options = build_device_options(
-            devices,
-            active.map(|dev| dev.id),
-            match self {
-                Self::Output => SettingsState::audio_set_default_sink,
-                Self::Input => SettingsState::audio_set_default_source,
-            },
-        );
+        let on_select = match self {
+            Self::Output => SettingsState::audio_set_default_sink,
+            Self::Input => SettingsState::audio_set_default_source,
+        };
+        let options = build_device_options(devices, active.map(|dev| dev.id), on_select);
         let disabled = devices.is_empty();
-        let menu = choice_menu(
+        let menu = choice_menu_sized(
             state,
-            &state.look,
             ChoiceSpec {
                 id: Cow::Borrowed(id),
                 title: Cow::Borrowed(title),
@@ -423,163 +463,234 @@ impl DeviceKind {
                 disabled,
                 options,
             },
+            ctx.layout.picker_width,
             menu_layer,
         );
-        option_row(
+        let spec = AudioRowSpec {
+            key: id,
+            title: title.to_owned(),
+            description: &subtitle,
+            leading_icon: None,
+            title_color: None,
+            disabled,
+            compact: ctx.layout.compact,
+        };
+        audio_row(
             &state.look,
-            RowSpec::new(id, title, &subtitle).disabled(disabled),
-            menu,
+            spec,
+            self.default_control(state, menu, disabled),
         )
     }
 
-    fn volume_row(self, state: &SettingsState, active: Option<&AudioDevice>) -> El {
+    fn empty_volume_row(self, look: &KylverLook, id: &str, title: &str) -> El {
+        let (hint, badge) = match self {
+            Self::Output => (
+                "Connect or enable an output device to adjust output volume.",
+                "No Output",
+            ),
+            Self::Input => (
+                "Connect or enable a microphone to adjust input gain.",
+                "No Input",
+            ),
+        };
+        option_row(
+            look,
+            RowSpec::new(id, title, hint).disabled(true),
+            badge_pill(look, badge, BadgeTone::Muted),
+        )
+    }
+
+    const fn volume_labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Output => ("audio-output-volume", "Output volume"),
+            Self::Input => ("audio-input-volume", "Input volume"),
+        }
+    }
+
+    fn volume_row(
+        self,
+        state: &SettingsState,
+        active: Option<&AudioDevice>,
+        layout: AudioLayout,
+    ) -> El {
         let look = &state.look;
-        let (id, title) = match self {
-            Self::Output => ("audio-output-volume", "Master Volume"),
-            Self::Input => ("audio-input-volume", "Input Volume"),
-        };
+        let (id, base_title) = self.volume_labels();
         let Some(device) = active else {
-            let (hint, badge) = match self {
-                Self::Output => (
-                    "Connect or enable an output device to adjust master volume.",
-                    "No Output",
-                ),
-                Self::Input => (
-                    "Connect or enable a microphone to adjust input gain.",
-                    "No Input",
-                ),
-            };
-            return option_row(
-                look,
-                RowSpec::new(id, title, hint).disabled(true),
-                badge_pill(look, badge, BadgeTone::Muted),
-            );
+            return self.empty_volume_row(look, id, base_title);
         };
+        let control = self.volume_control(state, device, layout);
+        let spec = self.volume_row_spec(look, device, layout.compact);
+        audio_row(look, spec, control)
+    }
+
+    fn volume_control(
+        self,
+        state: &SettingsState,
+        device: &AudioDevice,
+        layout: AudioLayout,
+    ) -> El {
+        let look = &state.look;
+        let is_output = matches!(self, Self::Output);
+        let (id, slider_label) = self.volume_labels();
         let device_id = device.id;
         let pct = device_volume_percent(device);
-        let mute_btn = self.mute_button(look, device);
-        let slider_title = match self {
-            Self::Output => "Master Output Volume",
-            Self::Input => "Input Volume",
-        };
-        let slider = keyed_slider_control(
+        let muted = device.muted;
+        let mute_slot = device_mute_slot(look, device, is_output, move |s, _| {
+            let live_muted = self
+                .devices(s)
+                .iter()
+                .find(|d| d.id == device_id)
+                .map_or(muted, |d| d.muted);
+            s.audio_set_muted(device_id, !live_muted);
+        });
+        let slider = keyed_plain_slider(
             state,
             look,
-            format!("{id}-{device_id}"),
-            slider_title.to_owned(),
-            pct,
-            volume_slider_range(),
-            "%",
+            PlainSliderSpec {
+                key: format!("{id}-{device_id}"),
+                label: slider_label.to_owned(),
+                value: pct,
+                range: volume_slider_range(),
+                unit: "%",
+                track_width: layout.slider_width,
+                readout_width: AUDIO_READOUT_WIDTH,
+                gap: AUDIO_CONTROL_GAP,
+            },
             move |s, val, _| {
                 s.audio_set_volume(device_id, volume_linear_from_percent(val));
             },
         );
-        let subtitle = self.volume_subtitle(device.muted, pct);
-        let control = row()
-            .gap(look.space.sm)
+        row()
+            .gap(AUDIO_SLOT_GAP)
+            .flex_wrap()
+            .max_w_full()
             .items_center()
-            .child(mute_btn)
-            .child(slider);
-        option_row(look, RowSpec::new(id, title, subtitle), control)
+            .child(mute_slot)
+            .child(slider)
     }
 
-    fn mute_button(self, look: &KylverLook, device: &AudioDevice) -> El {
-        let id = device.id;
-        let muted = device.muted;
-        let (key, label, icon) = match self {
-            Self::Output => (
-                format!("audio-output-mute-{id}"),
-                if muted {
-                    "Unmute output"
-                } else {
-                    "Mute output"
-                },
-                output_volume_icon(muted, device.volume),
-            ),
-            Self::Input => (
-                format!("audio-input-mute-{id}"),
-                if muted {
-                    "Unmute microphone"
-                } else {
-                    "Mute microphone"
-                },
-                input_mute_icon(muted),
-            ),
-        };
-        icon_button(look, key, label, icon, false, move |s, _| {
-            let live_muted = self
-                .devices(s)
-                .iter()
-                .find(|d| d.id == id)
-                .map_or(muted, |d| d.muted);
-            s.audio_set_muted(id, !live_muted);
-        })
-    }
-
-    fn volume_subtitle(self, muted: bool, pct: f64) -> &'static str {
+    const fn muted_cue(self) -> (IconName, &'static str) {
         match self {
-            Self::Output => {
-                if muted {
-                    "Muted \u{00B7} Adjust master output level (0\u{2013}150%, 100% nominal)."
-                } else if pct > 100.0 {
-                    "Amplified above 100% nominal output level (0\u{2013}150%)."
-                } else {
-                    "Adjust master output level (0\u{2013}150%, 100% nominal)."
-                }
-            }
-            Self::Input => {
-                if muted {
-                    "Muted \u{00B7} Adjust microphone input gain (0\u{2013}150%, 100% nominal)."
-                } else if pct > 100.0 {
-                    "Boosted above 100% nominal microphone gain (0\u{2013}150%)."
-                } else {
-                    "Adjust microphone input gain (0\u{2013}150%, 100% nominal)."
-                }
-            }
+            Self::Output => (IconName::VolumeMute, "Saved volume"),
+            Self::Input => (IconName::MicOff, "Saved gain"),
+        }
+    }
+
+    fn unmuted_desc(self, pct: f64) -> &'static str {
+        if pct <= 100.0 {
+            return "";
+        }
+        match self {
+            Self::Output => "Amplified above 100% nominal output level (0\u{2013}150%).",
+            Self::Input => "Boosted above 100% nominal input gain (0\u{2013}150%).",
+        }
+    }
+
+    fn volume_row_spec(
+        self,
+        look: &KylverLook,
+        device: &AudioDevice,
+        compact: bool,
+    ) -> AudioRowSpec<'static> {
+        let (id, base_title) = self.volume_labels();
+        if device.muted {
+            let warn = warning_ink(look);
+            let (icon, saved_label) = self.muted_cue();
+            return AudioRowSpec {
+                key: id,
+                title: format!("{} muted", device_display_label(device)),
+                description: saved_label,
+                leading_icon: Some((icon, warn)),
+                title_color: Some(warn),
+                disabled: false,
+                compact,
+            };
+        }
+        AudioRowSpec {
+            key: id,
+            title: base_title.to_owned(),
+            description: self.unmuted_desc(device_volume_percent(device)),
+            leading_icon: None,
+            title_color: None,
+            disabled: false,
+            compact,
         }
     }
 }
 
-fn test_sound_row(state: &SettingsState) -> El {
-    let look = &state.look;
-    let disabled = state.audio.sinks.is_empty();
-    let test_btn = action_button(
-        look,
-        "audio-test-sound-btn".to_owned(),
-        "Test Sound",
-        Some(IconName::Play),
-        false,
-        disabled,
-        |s, _| s.audio_test_sound(),
-    );
-    option_row(
-        look,
-        TEST_SOUND_META.row_spec().disabled(disabled),
-        test_btn,
-    )
-}
-
-fn mic_meter_row(state: &SettingsState) -> El {
+fn mic_meter_row(
+    state: &SettingsState,
+    active_input: Option<&AudioDevice>,
+    layout: AudioLayout,
+) -> El {
     let look = &state.look;
     let record_streams = state.audio.record_streams();
-    let normalized = mic_meter_normalized(&state.audio.mic_peak);
-    let active = state.audio.mic_peak.active;
-    let badge_text = format_mic_meter_badge(&state.audio.mic_peak, &record_streams);
-    let badge_tone = mic_meter_badge_tone(&state.audio.mic_peak);
+    let mic_peak = &state.audio.mic_peak;
+    let normalized = mic_meter_normalized(mic_peak);
+    let active = mic_peak.active;
+    let input_muted = active_input.is_some_and(|d| d.muted);
+    let subtitle = format_mic_meter_subtitle(mic_peak, &record_streams, input_muted);
+    let readout_label = if active {
+        format_dbfs(mic_peak.dbfs)
+    } else {
+        "Idle".to_owned()
+    };
+    let readout_color = if !active {
+        look.kit.c.text_muted
+    } else if normalized > 0.90 {
+        danger_ink(look)
+    } else {
+        look.kit.c.text_base
+    };
 
-    let meter_control = row()
-        .gap(look.space.md)
+    let meter_pair = row()
+        .gap(AUDIO_CONTROL_GAP)
+        .flex_wrap()
+        .max_w_full()
         .items_center()
-        .child(level_meter_bar(look, "audio-mic-meter", normalized, active))
-        .child(badge_pill(look, badge_text, badge_tone));
+        .child(level_meter_bar_sized(
+            look,
+            "audio-mic-meter",
+            LevelMeterSpec {
+                normalized,
+                active,
+                width: layout.slider_width,
+            },
+        ))
+        .child(meter_readout(look, readout_label, readout_color));
 
-    option_row(look, MIC_METER_META.row_spec(), meter_control)
+    let meter_control = if layout.align_meter_slot {
+        row()
+            .gap(AUDIO_SLOT_GAP)
+            .flex_wrap()
+            .max_w_full()
+            .items_center()
+            .child(self::controls::action_slot_spacer())
+            .child(meter_pair)
+    } else {
+        meter_pair
+    };
+
+    audio_row(
+        look,
+        AudioRowSpec {
+            key: MIC_METER_META.id,
+            title: MIC_METER_META.label.to_owned(),
+            description: &subtitle,
+            leading_icon: None,
+            title_color: None,
+            disabled: false,
+            compact: layout.compact,
+        },
+        meter_control,
+    )
 }
 
 fn application_mixer_section(
     state: &SettingsState,
     look: &KylverLook,
     query: &SearchQuery,
+    layout: AudioLayout,
 ) -> Option<El> {
     let playback = state.audio.playback_streams();
     let record = state.audio.record_streams();
@@ -616,53 +727,34 @@ fn application_mixer_section(
 
     let rows: Vec<Option<El>> = matching_streams
         .into_iter()
-        .map(|stream| Some(build_stream_row(state, look, stream)))
+        .map(|stream| Some(build_stream_row(state, look, stream, layout)))
         .collect();
 
     group_card(look, rows)
 }
 
-fn build_stream_row(state: &SettingsState, look: &KylverLook, stream: &AudioStream) -> El {
+fn stream_row_control(
+    state: &SettingsState,
+    stream: &AudioStream,
+    title: &str,
+    layout: AudioLayout,
+) -> El {
+    let look = &state.look;
     let stream_id = stream.id;
-    let row_key = format!("audio-stream-{stream_id}");
-    let (title, subtitle) = format_stream_labels(stream);
-
-    let (dir_label, dir_tone) = match stream.direction {
-        AudioStreamDirection::Playback => (
-            "Playback",
-            if stream.muted {
-                BadgeTone::Muted
-            } else {
-                BadgeTone::Accent
-            },
-        ),
-        AudioStreamDirection::Record => (
-            "Recording",
-            if stream.muted {
-                BadgeTone::Muted
-            } else {
-                BadgeTone::Danger
-            },
-        ),
-    };
-
-    let mute_icon = match stream.direction {
-        AudioStreamDirection::Playback => output_volume_icon(stream.muted, stream.volume),
-        AudioStreamDirection::Record => input_mute_icon(stream.muted),
-    };
     let fallback_muted = stream.muted;
     let mute_label = if stream.muted {
         format!("Unmute {title}")
     } else {
         format!("Mute {title}")
     };
-
-    let mute_btn = icon_button(
+    let role_slot = stream_mute_slot(
         look,
-        format!("audio-stream-{stream_id}-mute"),
-        mute_label,
-        mute_icon,
-        false,
+        StreamRoleSpec {
+            stream_id,
+            direction: stream.direction,
+            muted: stream.muted,
+            accessible_label: mute_label,
+        },
         move |s, _| {
             let live_muted = s
                 .audio
@@ -673,62 +765,112 @@ fn build_stream_row(state: &SettingsState, look: &KylverLook, stream: &AudioStre
             s.audio_set_stream_muted(stream_id, !live_muted);
         },
     );
-
-    let pct = f64::from(volume_to_percent(stream.volume));
-    let slider = keyed_slider_control(
+    let slider = keyed_plain_slider(
         state,
         look,
-        format!("audio-stream-{stream_id}-volume"),
-        format!("{title} volume"),
-        pct,
-        volume_slider_range(),
-        "%",
+        PlainSliderSpec {
+            key: format!("audio-stream-{stream_id}-volume"),
+            label: format!("{title} volume"),
+            value: f64::from(volume_to_percent(stream.volume)),
+            range: volume_slider_range(),
+            unit: "%",
+            track_width: layout.slider_width,
+            readout_width: AUDIO_READOUT_WIDTH,
+            gap: AUDIO_CONTROL_GAP,
+        },
         move |s, val, _| {
             s.audio_set_stream_volume(stream_id, volume_linear_from_percent(val));
         },
     );
-
-    let control = row()
-        .gap(look.space.sm)
+    row()
+        .gap(AUDIO_SLOT_GAP)
+        .flex_wrap()
+        .max_w_full()
         .items_center()
-        .child(badge_pill(look, dir_label, dir_tone))
-        .child(mute_btn)
-        .child(slider);
+        .child(role_slot)
+        .child(slider)
+}
 
-    option_row(look, RowSpec::new(&row_key, &title, &subtitle), control)
+fn build_stream_row(
+    state: &SettingsState,
+    look: &KylverLook,
+    stream: &AudioStream,
+    layout: AudioLayout,
+) -> El {
+    let row_key = format!("audio-stream-{}", stream.id);
+    let (title, subtitle) = format_stream_labels(stream);
+    let control = stream_row_control(state, stream, &title, layout);
+    audio_row(
+        look,
+        AudioRowSpec {
+            key: &row_key,
+            title,
+            description: &subtitle,
+            leading_icon: None,
+            title_color: None,
+            disabled: false,
+            compact: layout.compact,
+        },
+        control,
+    )
+}
+
+fn notification_chime_row(state: &SettingsState, look: &KylverLook, layout: AudioLayout) -> El {
+    let (label, tone) = linked::notification_chime_effective(state);
+    let description = if state.shell_config.notifications.sound_enabled
+        && state.diagnostics.notifications_status.dnd
+    {
+        "Do Not Disturb is active."
+    } else {
+        ""
+    };
+    let status_color = match tone {
+        BadgeTone::Accent => look.kit.c.text_accent,
+        BadgeTone::Warning => warning_ink(look),
+        _ => look.kit.c.text_muted,
+    };
+    let target = SettingRowLink {
+        page: SettingsPage::Notifications,
+        scroll_key: "settings-row-notifications-sound-enabled",
+        focus_key: "settings-switch-notifications-sound-enabled",
+    };
+    let control = row()
+        .gap(AUDIO_CONTROL_GAP)
+        .flex_wrap()
+        .max_w_full()
+        .items_center()
+        .child(plain_status_label(look, label, status_color))
+        .child(trailing_icon_link_button(
+            look,
+            "audio-open-notification-sound".to_owned(),
+            "Open in Notifications",
+            move |s, tx| s.open_setting_row(target, tx),
+        ));
+    audio_row(
+        look,
+        AudioRowSpec {
+            key: NOTIFICATION_SOUND_META.id,
+            title: NOTIFICATION_SOUND_META.label.to_owned(),
+            description,
+            leading_icon: None,
+            title_color: None,
+            disabled: false,
+            compact: layout.compact,
+        },
+        control,
+    )
 }
 
 fn system_sounds_section(
     state: &SettingsState,
     look: &KylverLook,
     query: &SearchQuery,
+    layout: AudioLayout,
 ) -> Option<El> {
     let mut rows: Vec<Option<El>> = Vec::new();
-
     if NOTIFICATION_SOUND_META.matches(query) {
-        let (label, tone) = linked::notification_chime_effective(state);
-        let mut spec = NOTIFICATION_SOUND_META.row_spec();
-        if state.shell_config.notifications.sound_enabled
-            && state.diagnostics.notifications_status.dnd
-        {
-            spec.description = "Managed in Notifications. Do Not Disturb is active.";
-        }
-        rows.push(Some(linked::summary_row(
-            look,
-            spec,
-            SummaryBadge::new(label, tone),
-            LinkTarget {
-                row: SettingRowLink {
-                    page: SettingsPage::Notifications,
-                    scroll_key: "settings-row-notifications-sound-enabled",
-                    focus_key: "settings-switch-notifications-sound-enabled",
-                },
-                button_key: "audio-open-notification-sound",
-                button_label: "Open in Notifications",
-            },
-        )));
+        rows.push(Some(notification_chime_row(state, look, layout)));
     }
-
     if SYSTEM_BELL_META.matches(query) {
         let current_mode = state.shell_config.audio.system_bell_mode;
         let choices: Vec<SegmentChoice> = SYSTEM_BELL_OPTIONS
@@ -740,7 +882,6 @@ fn system_sounds_section(
                 (label, current_mode == mode, handler)
             })
             .collect();
-
         rows.push(Some(option_row(
             look,
             SYSTEM_BELL_META
@@ -749,7 +890,6 @@ fn system_sounds_section(
             segmented_toggles(look, "audio-system-bell-mode", choices),
         )));
     }
-
     group_card(look, rows)
 }
 
@@ -796,6 +936,7 @@ fn device_volume_percent(device: &AudioDevice) -> f64 {
     f64::from(volume_to_percent(device.volume))
 }
 
+#[cfg(test)]
 fn output_volume_icon(muted: bool, volume: f64) -> IconName {
     let pct = volume_to_percent(volume);
     if muted || pct == 0 {
@@ -807,6 +948,7 @@ fn output_volume_icon(muted: bool, volume: f64) -> IconName {
     }
 }
 
+#[cfg(test)]
 const fn input_mute_icon(muted: bool) -> IconName {
     if muted {
         IconName::MicOff
@@ -871,6 +1013,27 @@ fn resolve_recorder_name<'a>(
     record_streams.iter().copied().find_map(stream_label)
 }
 
+fn format_mic_meter_subtitle(
+    mic_peak: &MicPeakSnapshot,
+    record_streams: &[&AudioStream],
+    input_muted: bool,
+) -> String {
+    if !mic_peak.active {
+        return if input_muted {
+            "Input muted \u{00B7} no active capture".to_owned()
+        } else {
+            "No active capture \u{00B7} input volume controls gain".to_owned()
+        };
+    }
+    match (resolve_recorder_name(mic_peak, record_streams), input_muted) {
+        (Some(recorder), true) => format!("{recorder} \u{00B7} Input muted"),
+        (Some(recorder), false) => recorder.to_owned(),
+        (None, true) => "Live signal \u{00B7} Input muted".to_owned(),
+        (None, false) => "Live signal \u{00B7} input volume controls gain".to_owned(),
+    }
+}
+
+#[cfg(test)]
 fn format_mic_meter_badge(mic_peak: &MicPeakSnapshot, record_streams: &[&AudioStream]) -> String {
     if !mic_peak.active {
         return "Idle".to_owned();
@@ -882,6 +1045,7 @@ fn format_mic_meter_badge(mic_peak: &MicPeakSnapshot, record_streams: &[&AudioSt
     }
 }
 
+#[cfg(test)]
 fn mic_meter_badge_tone(mic_peak: &MicPeakSnapshot) -> BadgeTone {
     if !mic_peak.active {
         BadgeTone::Muted
@@ -967,7 +1131,10 @@ fn format_stream_labels(stream: &AudioStream) -> (String, String) {
         .map(str::to_owned)
         .unwrap_or_else(|| format!("Stream {}", stream.id));
 
-    let distinct_desc = desc.filter(|d| !d.eq_ignore_ascii_case(&title));
+    let distinct_desc = desc
+        .filter(|d| !d.eq_ignore_ascii_case(&title))
+        .map(|d| strip_app_prefix(d, &title))
+        .filter(|d| !d.is_empty());
     let subtitle = match (distinct_desc, stream.muted) {
         (Some(d), true) => format!("{d} \u{00B7} Muted"),
         (Some(d), false) => d.to_owned(),
@@ -976,6 +1143,15 @@ fn format_stream_labels(stream: &AudioStream) -> (String, String) {
     };
 
     (title, subtitle)
+}
+
+fn strip_app_prefix<'a>(desc: &'a str, title: &str) -> &'a str {
+    for sep in [" \u{2014} ", " - "] {
+        if let Some(rest) = desc.strip_prefix(title).and_then(|s| s.strip_prefix(sep)) {
+            return rest.trim();
+        }
+    }
+    desc
 }
 
 fn device_matches(device: &AudioDevice, query: &SearchQuery) -> bool {
@@ -1009,6 +1185,7 @@ mod tests {
     use std::sync::Arc;
 
     use kylver_protocol::shm_ring::PanelGlassSpec;
+    use kylver_services::AudioStreamDirection;
     use kylver_shell_core::CpuPanelRuntime;
     use rune::FontSmoothing;
 
@@ -1223,6 +1400,49 @@ mod tests {
         assert_eq!(
             format_stream_labels(&spotify_muted),
             ("Spotify".to_owned(), "Muted".to_owned())
+        );
+
+        let obs = AudioStream {
+            id: 71,
+            name: "obs-mic-capture".to_owned(),
+            description: "OBS Studio \u{2014} Mic/Aux".to_owned(),
+            app_name: Some("OBS Studio".to_owned()),
+            sec_pid: None,
+            direction: AudioStreamDirection::Record,
+            volume: 1.0,
+            volume_pct: 100,
+            muted: false,
+            state: "running".to_owned(),
+        };
+        assert_eq!(
+            format_stream_labels(&obs),
+            ("OBS Studio".to_owned(), "Mic/Aux".to_owned())
+        );
+    }
+
+    #[test]
+    fn mic_meter_subtitle_distinguishes_live_signal_and_muted_input() {
+        let active = MicPeakSnapshot {
+            active: true,
+            dbfs: -16.0,
+            normalized: 0.92,
+            node_id: Some(71),
+            recorder_app: Some("OBS Studio".to_owned()),
+        };
+        assert_eq!(format_mic_meter_subtitle(&active, &[], false), "OBS Studio");
+        assert_eq!(
+            format_mic_meter_subtitle(&active, &[], true),
+            "OBS Studio \u{00B7} Input muted"
+        );
+
+        let idle = MicPeakSnapshot::default();
+        assert_eq!(
+            format_mic_meter_subtitle(&idle, &[], false),
+            "No active capture \u{00B7} input volume controls gain"
+        );
+        assert_eq!(
+            format_mic_meter_subtitle(&idle, &[], true),
+            "Input muted \u{00B7} no active capture"
         );
     }
 

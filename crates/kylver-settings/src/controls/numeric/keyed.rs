@@ -1,11 +1,44 @@
 // SPDX-License-Identifier: MIT
 
-use super::super::{DISABLED_OPACITY, compact_font, control_border, icon_button, panel_border};
+use super::super::{
+    DISABLED_OPACITY, card_surface, compact_font, control_border, icon_button, mix_srgb,
+    panel_border,
+};
 use super::{EPSILON, KNOB, Range, SLIDER_WIDTH, SliderAction, SliderFieldState};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
 use rune::{Cursor, Drag, El, Phase, Tx, el, row, text};
 use std::rc::Rc;
+
+const PLAIN_KNOB: f32 = 14.0;
+const PLAIN_TRACK_HEIGHT: f32 = 4.0;
+
+#[derive(Clone, Copy)]
+pub(in crate::controls) struct SliderStyle {
+    pub track_width: f32,
+    pub readout_width: f32,
+    pub gap: f32,
+    pub plain: bool,
+    pub commit_on_release: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::controls) struct SliderInput {
+    pub current: f64,
+    pub style: SliderStyle,
+}
+
+impl SliderStyle {
+    pub(in crate::controls) fn standard(look: &KylverLook, commit_on_release: bool) -> Self {
+        Self {
+            track_width: SLIDER_WIDTH,
+            readout_width: 58.0,
+            gap: look.space.md,
+            plain: false,
+            commit_on_release,
+        }
+    }
+}
 
 fn readout(range: Range, current: f64, unit: &str) -> String {
     if unit.is_empty() {
@@ -117,11 +150,11 @@ impl<'a> KeyedNumber<'a> {
 
     pub(in crate::controls) fn slider(
         self,
-        current: f64,
         look: &KylverLook,
-        commit_on_release: bool,
+        input: SliderInput,
         on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
     ) -> El {
+        let SliderInput { current, style } = input;
         let Self {
             key,
             label,
@@ -132,11 +165,14 @@ impl<'a> KeyedNumber<'a> {
         let kit = &look.kit;
         let c = &kit.c;
         let frac = range.fraction(current) as f32;
-        let track_w = SLIDER_WIDTH;
+        let track_w = style.track_width;
         let slider = el()
             .key(format!("{key}-slider"))
             .role("slider")
             .label(label)
+            .a11y_value(readout(range, current, unit))
+            .range_value(current, range.min(), range.max())
+            .range_step(range.step())
             .size(track_w, 24.0)
             .cursor(Cursor::Pointer)
             .focusable(true)
@@ -147,21 +183,43 @@ impl<'a> KeyedNumber<'a> {
             range,
             clamped,
         }
-        .attach(slider, commit_on_release, on_change);
-        let slider = slider_track(slider, look, frac);
-        let readout = readout(range, current, unit);
+        .attach(slider, style.commit_on_release, on_change);
+        let slider = if style.plain {
+            plain_slider_track(slider, look, frac, track_w)
+        } else {
+            slider_track(slider, look, frac)
+        };
+        let readout_el = slider_readout_el(look, readout(range, current, unit), style);
 
-        row().gap(look.space.md).items_center().child(slider).child(
-            row()
-                .min_w(58.0)
-                .h(30.0)
-                .px(8.0)
-                .center()
-                .radius(look.round(8.0))
-                .fill(look.fill.muted)
-                .border(1.0, control_border(look))
-                .child(text(readout).font(compact_font(look)).color(c.text_base)),
-        )
+        row()
+            .gap(style.gap)
+            .items_center()
+            .child(slider)
+            .child(readout_el)
+    }
+}
+
+fn slider_readout_el(look: &KylverLook, readout_text: String, style: SliderStyle) -> El {
+    let c = &look.kit.c;
+    let label = text(readout_text)
+        .font(compact_font(look))
+        .color(c.text_base);
+    if style.plain {
+        row()
+            .w(style.readout_width)
+            .justify_end()
+            .items_center()
+            .child(label)
+    } else {
+        row()
+            .min_w(style.readout_width)
+            .h(30.0)
+            .px(8.0)
+            .center()
+            .radius(look.round(8.0))
+            .fill(look.fill.muted)
+            .border(1.0, control_border(look))
+            .child(label)
     }
 }
 
@@ -282,6 +340,43 @@ fn slider_track(slider: El, look: &KylverLook, frac: f32) -> El {
                 .radius(knob / 2.0)
                 .fill(c.bg_accent)
                 .border(1.5, c.bg_base)
+                .a11y_hidden(),
+        )
+}
+
+fn plain_slider_track(slider: El, look: &KylverLook, frac: f32, track_w: f32) -> El {
+    let c = &look.kit.c;
+    let knob = PLAIN_KNOB;
+    let track_h = PLAIN_TRACK_HEIGHT;
+    let track_radius = look.round(999.0).min(track_h / 2.0);
+    let knob_radius = look.round(999.0).min(knob / 2.0);
+    let fill_w = (frac * (track_w - knob) + knob / 2.0).clamp(0.0, track_w);
+    let knob_x = frac * (track_w - knob);
+    let track_fill = mix_srgb(card_surface(look), c.text_muted, 0.38);
+
+    slider
+        .child(
+            el().key("track")
+                .absolute(0.0, (24.0 - track_h) / 2.0)
+                .size(track_w, track_h)
+                .radius(track_radius)
+                .fill(track_fill)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("fill")
+                .absolute(0.0, (24.0 - track_h) / 2.0)
+                .size(fill_w, track_h)
+                .radius(track_radius)
+                .fill(c.bg_accent)
+                .a11y_hidden(),
+        )
+        .child(
+            el().key("thumb")
+                .absolute(knob_x, (24.0 - knob) / 2.0)
+                .size(knob, knob)
+                .radius(knob_radius)
+                .fill(c.text_strong)
                 .a11y_hidden(),
         )
 }
