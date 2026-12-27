@@ -524,6 +524,23 @@ impl StartMenuState {
         );
     }
 
+    pub fn jump_selection(&mut self, to_end: bool, tx: Option<&mut Tx>) {
+        let pane = self.active_pane();
+        let len = self.pane_len(pane);
+        if len == 0 {
+            return;
+        }
+        self.clear_selection_missing(pane);
+        if pane == Pane::Pinned {
+            self.home_focus = HomeFocus::Pinned;
+        }
+        *self.selection(pane) = if to_end { len - 1 } else { 0 };
+        self.keyboard_selection = true;
+        if let Some(tx) = tx {
+            self.scroll_pane_selection(pane, tx);
+        }
+    }
+
     pub fn page_selection(&mut self, forward: bool, tx: Option<&mut Tx>) {
         let pane = self.active_pane();
         let len = self.pane_len(pane);

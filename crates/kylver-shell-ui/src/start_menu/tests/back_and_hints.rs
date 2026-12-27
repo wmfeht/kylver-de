@@ -171,7 +171,10 @@ fn assert_nested_chrome(menu: &MenuPanel) {
         Some("Back to Home (Alt+Home)")
     );
     let hint = footer_hint(menu).expect("nested footer hint");
-    assert!(hint.contains("Bksp Back"), "expected Bksp Back in {hint}");
+    assert!(
+        hint.contains("Backspace Back"),
+        "expected Backspace Back in {hint}"
+    );
 }
 
 #[test]
@@ -538,7 +541,8 @@ fn whitespace_query_and_no_verb_search_row_show_esc_clear_and_keep_caret_keys() 
     menu.press(Key::Escape);
     assert!(menu.state().query.text.is_empty());
     assert!(
-        footer_hint(&menu).is_some_and(|h| !h.contains("Bksp Back") && !h.contains("Esc Close"))
+        footer_hint(&menu)
+            .is_some_and(|h| !h.contains("Backspace Back") && !h.contains("Esc Close"))
     );
 }
 

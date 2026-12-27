@@ -63,7 +63,7 @@ pub use shelf_drag::{ActiveShelfDrag, PinShelfDragState, SHELF_DRAG_ACTIVATE_THR
 pub(crate) use actions::RowActionVerb;
 pub(crate) use context_menu::is_pinnable_kind;
 pub(crate) use guidance::{
-    DisabledProvider, NoticeCopy, recent_notice_copy, recent_scoped_empty_copy,
+    DisabledProvider, NoticeCopy, PrefixScope, recent_notice_copy, recent_scoped_empty_copy,
     windows_disabled_copy,
 };
 use home::augment_menu_tree;

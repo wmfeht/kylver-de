@@ -436,3 +436,132 @@ fn scoped_search_controls_fit_narrow_widths_and_scaled_fonts() {
         }
     }
 }
+
+fn footer_attr(menu: &MenuPanel, key: &str) -> Option<String> {
+    menu.panel
+        .cpu_runtime()
+        .runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .and_then(|el| el.text.or(el.label))
+}
+
+#[track_caller]
+fn assert_prefix_empty(menu: &MenuPanel, heading: &str, detail: &str, hint: &str) {
+    let texts = visible_texts(menu);
+    assert!(texts.iter().any(|t| t == heading), "{texts:?}");
+    assert!(texts.iter().any(|t| t == detail), "{texts:?}");
+    assert_eq!(
+        footer_attr(menu, "startmenu-footer-title").as_deref(),
+        Some(heading)
+    );
+    assert_eq!(
+        footer_attr(menu, "startmenu-footer-hint").as_deref(),
+        Some(hint)
+    );
+}
+
+#[test]
+fn at_prefix_miss_explains_windows_scope_and_enter_searches_everywhere() {
+    let mut menu = paired_menu(default_test_config());
+    menu.type_text("@status");
+    assert!(menu.state().search_rows.is_empty());
+    assert_prefix_empty(
+        &menu,
+        "No matches in Open Windows",
+        "Only open windows were searched for @ queries.",
+        "↵ Search all · Esc Clear",
+    );
+    assert!(has_key(
+        &visible_elements(&menu),
+        PanelKey::SearchEverywhereBtn
+    ));
+    menu.press(Key::Enter);
+    assert_eq!(menu.state().query.text, "status");
+    assert!(
+        menu.state()
+            .search_rows
+            .iter()
+            .any(|r| r.row.label == "status_bar.rs")
+    );
+}
+
+#[test]
+fn at_prefix_with_windows_disabled_keeps_generic_no_match() {
+    let cfg = LauncherConfig {
+        show_open_windows: false,
+        ..default_test_config()
+    };
+    let mut menu = paired_menu(cfg);
+    menu.type_text("@zzzz");
+    assert!(
+        visible_texts(&menu)
+            .iter()
+            .any(|t| t == "No matching apps, recent files, or actions")
+    );
+}
+
+#[test]
+fn slash_prefix_miss_explains_recent_scope_and_broadens_on_enter() {
+    let mut recent_only = paired_menu(default_test_config());
+    recent_only.type_text("/firefox");
+    assert!(recent_only.state().search_rows.is_empty());
+    assert_prefix_empty(
+        &recent_only,
+        "No matches in Recent Files",
+        "Only recently used local files were searched for / queries.",
+        "↵ Search all · Esc Clear",
+    );
+    recent_only.press(Key::Enter);
+    assert_eq!(recent_only.state().query.text, "firefox");
+    assert!(
+        recent_only
+            .state()
+            .search_rows
+            .iter()
+            .any(|r| r.row.label == "Firefox")
+    );
+}
+
+#[test]
+fn slash_prefix_disabled_recent_and_bare_at_prefix_handle_empty_scope() {
+    let mut disabled = paired_menu(LauncherConfig {
+        max_recent: 0,
+        ..default_test_config()
+    });
+    disabled.type_text("/zzzz");
+    assert!(
+        visible_texts(&disabled)
+            .iter()
+            .any(|t| t == "Recent Files indexing is off")
+    );
+    assert!(
+        disabled
+            .panel
+            .cpu_runtime()
+            .runtime()
+            .find("startmenu-open-settings-btn")
+            .is_some()
+    );
+
+    let mut bare_launcher = paired_fixture_launcher();
+    bare_launcher.open_windows.clear();
+    let mut bare = MenuPanel::visible(StartMenuState::new(
+        KylverLook::default(),
+        bare_launcher,
+        default_test_config(),
+    ));
+    bare.panel.on_keyboard_enter();
+    bare.type_text("@");
+    assert_prefix_empty(
+        &bare,
+        "No matches in Open Windows",
+        "Only open windows were searched for @ queries.",
+        "Esc Clear",
+    );
+    assert!(!has_key(
+        &visible_elements(&bare),
+        PanelKey::SearchEverywhereBtn
+    ));
+}

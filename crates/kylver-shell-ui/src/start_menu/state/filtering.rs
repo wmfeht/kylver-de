@@ -6,8 +6,8 @@ use kylver_services::launcher::{
 use rune::{TextEdit, Tx};
 
 use super::guidance::{
-    DisabledProvider, NoticeCopy, disabled_provider_for_query, no_match_message,
-    scoped_source_notice, search_placeholder,
+    DisabledProvider, NoticeCopy, PrefixScope, disabled_provider_for_query, no_match_message,
+    prefix_empty_copy, prefix_scope_for_query, scoped_source_notice, search_placeholder,
 };
 use super::search_grouping::{command_completion, group_results};
 use super::selection::Pane;
@@ -159,17 +159,52 @@ impl StartMenuState {
             && self.disabled_provider_notice().is_some()
     }
 
+    pub(crate) fn prefix_search_scope(&self) -> Option<PrefixScope> {
+        if self.is_command_mode() || self.search_scope_route().is_some() {
+            return None;
+        }
+        prefix_scope_for_query(&self.query.text, &self.config)
+    }
+
+    pub(crate) fn prefix_query_body(&self) -> Option<&str> {
+        let scope = self.prefix_search_scope()?;
+        let body = self.query.text.trim().strip_prefix(scope.prefix())?.trim();
+        (!body.is_empty()).then_some(body)
+    }
+
+    pub(crate) fn prefix_empty_notice(&self) -> Option<NoticeCopy> {
+        let scope = self.prefix_search_scope()?;
+        Some(prefix_empty_copy(
+            scope,
+            !self.launcher.file_index.is_empty(),
+            self.effective_recent_status(),
+        ))
+    }
+
     pub(super) fn is_empty_scoped_search(&self) -> bool {
-        self.is_searching() && self.search_scope_route().is_some() && self.search_rows.is_empty()
+        self.is_searching()
+            && self.search_rows.is_empty()
+            && (self.search_scope_route().is_some() || self.prefix_query_body().is_some())
     }
 
     pub fn search_everywhere(&mut self, tx: Option<&mut Tx>) -> bool {
-        if !self.is_searching() || self.search_scope_route().is_none() {
+        if !self.is_searching() {
             return false;
         }
+        if self.search_scope_route().is_some() {
+            return self.search_everywhere_from_browse(tx);
+        }
+        let Some(body) = self.prefix_query_body().map(str::to_owned) else {
+            return false;
+        };
+        self.query = TextEdit::new(&body);
+        self.reset_search_for_global_query(&body, tx);
+        true
+    }
+
+    fn search_everywhere_from_browse(&mut self, tx: Option<&mut Tx>) -> bool {
         let prev_pane = self.active_pane();
         let query = self.query.text.trim().to_owned();
-        self.clear_selection_missing(Pane::Search);
         self.clear_selection_missing(Pane::Browse);
         self.nav_stack.clear();
         self.return_stack.clear();
@@ -177,22 +212,27 @@ impl StartMenuState {
         self.menu_stack.clear();
         self.menu_scroll_stack.clear();
         self.recent_origin_scroll_y = None;
-        self.clear_context_menu_raw();
         self.select_root();
         self.home_focus = HomeFocus::Pinned;
+        self.active_route_key = Some(self.current_route_key());
+        self.reset_search_for_global_query(&query, tx);
+        self.sync_announcement_for_pane_switch(prev_pane, self.active_pane());
+        true
+    }
+
+    fn reset_search_for_global_query(&mut self, query: &str, tx: Option<&mut Tx>) {
+        self.clear_selection_missing(Pane::Search);
+        self.clear_context_menu_raw();
         self.search_selected = 0;
         self.query_generation = self.query_generation.wrapping_add(1);
         self.runtime_extras.search_rows_gen = None;
         self.guard_resting_pointer();
-        self.active_route_key = Some(self.current_route_key());
         self.rebuild_all();
-        self.sync_announcement_for_pane_switch(prev_pane, self.active_pane());
         self.set_status_hint(format!("Searching everywhere for \"{query}\""));
         if let Some(tx) = tx {
             self.scroll_active_selection(tx);
             tx.focus(QUERY_FIELD_KEY, true);
         }
-        true
     }
 
     #[must_use]
