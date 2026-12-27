@@ -35,7 +35,7 @@ The 51 comparisons are static studies. Each page describes the proposed change a
 | --- | --- |
 | [#631](https://github.com/wmfeht/kylver-de/issues/631) | [Status bar: protect essential widgets and route overflow around display cutouts](./631-status-bar.md) |
 | [#632](https://github.com/wmfeht/kylver-de/issues/632) | [Audio panel: keep the active device readable at compact widths](./632-audio-panel.md) |
-| [#633](https://github.com/wmfeht/kylver-de/issues/633) | [Network panel: prioritize the active connection over transfer statistics](./633-network-panel.md) |
+| [#633](https://github.com/wmfeht/kylver-de/issues/633) | [Network panel: keep connection speed and packet loss visible](./633-network-panel.md) |
 | [#634](https://github.com/wmfeht/kylver-de/issues/634) | [Power panel: show battery status, charging controls and power profiles](./634-power-panel.md) |
 | [#635](https://github.com/wmfeht/kylver-de/issues/635) | [Notifications panel: keep the title, DND and Clear readable at 320 px](./635-notification-panel.md) |
 | [#636](https://github.com/wmfeht/kylver-de/issues/636) | [System tray: verify focus and return through nested menus and overflow](./636-system-tray.md) |
