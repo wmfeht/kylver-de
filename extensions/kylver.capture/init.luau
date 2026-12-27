@@ -13,6 +13,7 @@ type RecentEntry = {
 	width: number,
 	height: number,
 	duration_ms: number?,
+	copied_to_clipboard: boolean?,
 }
 
 type CaptureState = {
@@ -30,6 +31,7 @@ type CaptureState = {
 	recent: { RecentEntry },
 	quick_audio: string,
 	quick_fps: number,
+	next_settings_open: boolean,
 	tick_timer_id: string?,
 	panel_open: boolean,
 	panel_open_by_monitor: { [string]: boolean },
@@ -112,6 +114,9 @@ local function normalize_recent(raw_list: any): { RecentEntry }
 				width = if type(item.width) == "number" then math.floor(item.width) else 0,
 				height = if type(item.height) == "number" then math.floor(item.height) else 0,
 				duration_ms = if type(item.duration_ms) == "number" then item.duration_ms else nil,
+				copied_to_clipboard = if type(item.copied_to_clipboard) == "boolean"
+					then item.copied_to_clipboard
+					else nil,
 			})
 		end
 	end
@@ -199,6 +204,7 @@ function M.init(ctx: InitCtx): CaptureState
 		quick_fps = if type(cfg.default_fps) == "number" and cfg.default_fps >= 15
 			then math.floor(cfg.default_fps)
 			else 60,
+		next_settings_open = false,
 		tick_timer_id = nil,
 		panel_open = false,
 		panel_open_by_monitor = {},
@@ -443,6 +449,349 @@ function M.render_bar(state: CaptureState, monitor_ctx: MonitorCtx): ViewNode?
 	})
 end
 
+local function render_header(row_w: number): ViewNode
+	return ui.row({
+		key = "capture_panel_header",
+		width = row_w,
+		align = "center",
+		gap = 8,
+	}, {
+		ui.icon({
+			name = "video",
+			size = 16,
+			color = "text.accent",
+		}),
+		ui.text("Capture", {
+			font_size = 14,
+			font_weight = "semibold",
+			color = "text.strong",
+		}),
+		ui.spacer(),
+		ui.button({
+			key = "capture_open_folder_btn",
+			label = "Folder",
+			icon = "folder",
+			variant = "default",
+			height = 30,
+			tooltip = "Open captures folder",
+			on_press = "open_folder",
+		}),
+	})
+end
+
+local function render_active_recording_card(state: CaptureState, row_w: number): ViewNode
+	local dim_str = if state.region ~= nil
+		then string.format("%d×%d", state.region[3], state.region[4])
+		else "Full Screen"
+	local meta = string.format(
+		"%s · %d FPS · %s",
+		dim_str,
+		state.fps,
+		if state.encoder ~= "" then state.encoder else "H.264"
+	)
+	local hero_inner_w = math.max(0, row_w - 24)
+
+	return ui.box({
+		key = "capture_active_hero",
+		width = row_w,
+		padding = 12,
+		radius = 10,
+		bg = "surface.bar",
+		border_width = 1,
+		border_color = "border.subtle",
+	}, {
+		ui.col({ width = hero_inner_w, gap = 6 }, {
+			ui.row({
+				key = "capture_active_status",
+				width = hero_inner_w,
+				align = "center",
+				gap = 6,
+			}, {
+				ui.dot({ diameter = 8, fill = "status.warning" }),
+				ui.text("Recording", {
+					font_size = 12,
+					font_weight = "semibold",
+					color = "text.strong",
+				}),
+			}),
+			ui.text(format_mmss(state.elapsed_ms), {
+				key = "capture_active_elapsed",
+				width = hero_inner_w,
+				font_size = 28,
+				font_weight = "semibold",
+				color = "text.strong",
+			}),
+			ui.text(meta, {
+				key = "capture_active_meta",
+				width = hero_inner_w,
+				font_size = 11,
+				color = "text.base",
+				wrap = true,
+			}),
+			ui.text(audio_label(state.audio), {
+				key = "capture_active_audio",
+				width = hero_inner_w,
+				font_size = 12,
+				font_weight = "medium",
+				color = "text.strong",
+				wrap = true,
+			}),
+			ui.row({
+				key = "capture_stop_btn",
+				a11y_label = "Stop recording",
+				width = hero_inner_w,
+				height = 36,
+				margin = { top = 4 },
+				padding = { v = 0, h = 12 },
+				align = "center",
+				justify = "center",
+				gap = 8,
+				radius = 8,
+				bg = "surface.accent",
+				hover_bg = "text.accent",
+				press_scale = 0.98,
+				on_press = "stop_recording",
+			}, {
+				ui.box({
+					width = 11,
+					height = 11,
+					radius = 2,
+					bg = "text.inverse",
+				}),
+				ui.text("Stop recording", {
+					font_size = 13,
+					font_weight = "semibold",
+					color = "text.inverse",
+				}),
+			}),
+		}),
+	})
+end
+
+local function render_next_recording_card(state: CaptureState, row_w: number): ViewNode
+	local summary = string.format("%s · %d FPS", audio_label(state.quick_audio), state.quick_fps)
+	local toggle_hint = if state.next_settings_open
+		then "Hide next recording defaults"
+		else "Configure audio and frame rate for the next recording"
+	local card_children: { ViewNode } = {
+		ui.row({
+			key = "capture_next_recording_toggle",
+			a11y_label = "Next recording, " .. summary,
+			width = row_w,
+			padding = { v = 10, h = 12 },
+			align = "center",
+			gap = 10,
+			hover_bg = "bg.hover",
+			tooltip = toggle_hint,
+			on_press = "toggle_next_settings",
+		}, {
+			ui.icon({
+				name = "sliders",
+				size = 16,
+				color = "text.base",
+			}),
+			ui.col({
+				flex = 1,
+				min_width = 0,
+				gap = 2,
+			}, {
+				ui.text("Next recording", {
+					key = "capture_next_recording_header",
+					font_size = 13,
+					font_weight = "semibold",
+					color = "text.strong",
+				}),
+				ui.text(summary, {
+					key = "capture_next_recording_summary",
+					font_size = 11,
+					color = "text.base",
+					wrap = true,
+				}),
+			}),
+			ui.icon({
+				name = if state.next_settings_open then "chevron-down" else "chevron-right",
+				size = 14,
+				color = "text.base",
+			}),
+		}),
+	}
+
+	if state.next_settings_open then
+		local opts_children: { ViewNode } = {
+			ui.button({
+				key = "capture_opt_audio",
+				label = "Audio: " .. audio_label(state.quick_audio),
+				variant = "pill",
+				width = if row_w < 300 then row_w - 24 else nil,
+				flex = if row_w < 300 then nil else 1,
+				min_width = 0,
+				height = 28,
+				tooltip = "Cycle audio source for the next recording (No audio / System audio / Microphone / System + Microphone)",
+				on_press = "cycle_quick_audio",
+			}),
+			ui.button({
+				key = "capture_opt_fps",
+				label = string.format("%d FPS", state.quick_fps),
+				variant = "pill",
+				width = if row_w < 300 then row_w - 24 else nil,
+				height = 28,
+				tooltip = "Toggle frame rate for the next recording between 60 FPS and 30 FPS",
+				on_press = "toggle_quick_fps",
+			}),
+		}
+		table.insert(card_children, ui.separator({ width = row_w }))
+		if row_w < 300 then
+			table.insert(
+				card_children,
+				ui.col({
+					key = "capture_opts_row",
+					width = row_w,
+					padding = { v = 8, h = 12 },
+					gap = 6,
+				}, opts_children)
+			)
+		else
+			table.insert(
+				card_children,
+				ui.row({
+					key = "capture_opts_row",
+					width = row_w,
+					padding = { v = 8, h = 12 },
+					gap = 8,
+				}, opts_children)
+			)
+		end
+	end
+
+	return ui.col({
+		key = "capture_next_recording_group",
+		width = row_w,
+		radius = 10,
+		bg = "surface.raised",
+		border_width = 1,
+		border_color = "border.subtle",
+		clip = true,
+	}, card_children)
+end
+
+local function render_action_pair(row_w: number, row_key: string, left: ButtonProps, right: ButtonProps): ViewNode
+	local half_w = math.floor((row_w - 8) / 2)
+	local half_w_right = row_w - 8 - half_w
+	left.width = half_w
+	left.height = 34
+	left.padding = { v = 0, h = 6 }
+	left.gap = 6
+	left.justify = "center"
+	left.variant = "default"
+	right.width = half_w_right
+	right.height = 34
+	right.padding = { v = 0, h = 6 }
+	right.gap = 6
+	right.justify = "center"
+	right.variant = "default"
+	return ui.row({
+		key = row_key,
+		width = row_w,
+		gap = 8,
+	}, {
+		ui.button(left),
+		ui.button(right),
+	})
+end
+
+local function render_recent_captures(state: CaptureState, row_w: number): { ViewNode }
+	local out: { ViewNode } = {
+		ui.section_header({
+			width = row_w,
+			title = "Recent captures",
+		}),
+	}
+
+	if #state.recent == 0 then
+		table.insert(
+			out,
+			ui.box({
+				key = "capture_recent_empty_box",
+				width = row_w,
+				padding = { v = 10, h = 12 },
+				radius = 10,
+				bg = "surface.raised",
+				border_width = 1,
+				border_color = "border.subtle",
+				align = "center",
+				justify = "center",
+			}, {
+				ui.text("No screenshots or recordings saved in this session yet.", {
+					key = "capture_recent_empty",
+					font_size = 11,
+					color = "text.base",
+					wrap = true,
+				}),
+			})
+		)
+		return out
+	end
+
+	local max_show = math.min(#state.recent, 6)
+	local recent_rows: { ViewNode } = {}
+	for i = 1, max_show do
+		if i > 1 then
+			table.insert(recent_rows, ui.separator({ width = row_w }))
+		end
+		local item = state.recent[i]
+		local is_video = item.kind == "recording"
+		local trailing = if is_video and item.duration_ms ~= nil
+			then format_mmss(item.duration_ms)
+			elseif item.copied_to_clipboard == true then "Copied"
+			else string.format("%d×%d", item.width, item.height)
+		table.insert(
+			recent_rows,
+			ui.row({
+				key = "capture_recent_" .. tostring(i),
+				a11y_label = item.filename .. ", " .. trailing,
+				width = row_w,
+				align = "center",
+				gap = 8,
+				padding = { v = 9, h = 12 },
+				hover_bg = "bg.hover",
+				tooltip = item.path,
+				on_press = ui.action("open_recent", { path = item.path }),
+			}, {
+				ui.icon({
+					name = if is_video then "video" else "image",
+					size = 14,
+					color = "text.base",
+				}),
+				ui.text(item.filename, {
+					flex = 1,
+					min_width = 0,
+					font_size = 12,
+					color = "text.strong",
+					ellipsize = true,
+				}),
+				ui.text(trailing, {
+					font_size = 11,
+					color = "text.base",
+				}),
+			})
+		)
+	end
+
+	table.insert(
+		out,
+		ui.col({
+			key = "capture_recent_list",
+			width = row_w,
+			radius = 10,
+			bg = "surface.raised",
+			border_width = 1,
+			border_color = "border.subtle",
+			clip = true,
+		}, recent_rows)
+	)
+	return out
+end
+
 function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 	if state.destroyed then
 		return nil
@@ -453,307 +802,67 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 		else 330
 	local row_w = panel_w
 
-	local children: { ViewNode } = {}
+	local children: { ViewNode } = {
+		render_header(row_w),
+		ui.separator({ width = row_w }),
+	}
 
-	-- Header
-	table.insert(
-		children,
-		ui.row({
-			key = "capture_panel_header",
-			width = row_w,
-			align = "center",
-			gap = 8,
-		}, {
-			ui.text("Screen & Video Capture", {
-				font_size = 13,
-				font_weight = "semibold",
-				color = "text.strong",
-			}),
-			ui.spacer(),
-			ui.button({
-				key = "capture_open_folder_btn",
-				label = "Folder",
-				variant = "ghost",
-				height = 24,
-				tooltip = "Open captures folder",
-				on_press = "open_folder",
-			}),
-		})
-	)
-
-	-- Active recording hero card (when recording)
 	if state.recording then
-		local dim_str = if state.region ~= nil
-			then string.format("%d×%d", state.region[3], state.region[4])
-			else "Full Screen"
-		local meta = string.format(
-			"%s · %d FPS · %s",
-			dim_str,
-			state.fps,
-			if state.encoder ~= "" then state.encoder else "H.264"
-		)
-		local hero_inner_w = row_w - 24
-
+		table.insert(children, render_active_recording_card(state, row_w))
+	else
 		table.insert(
 			children,
-			ui.box({
-				key = "capture_active_hero",
+			ui.section_header({
 				width = row_w,
-				padding = 12,
-				radius = 10,
-				bg = "status.danger.bg",
-				border_width = 1,
-				border_color = "status.danger",
+				title = "Recording",
+			})
+		)
+		table.insert(
+			children,
+			render_action_pair(row_w, "capture_quick_row_2", {
+				key = "capture_btn_record_overlay",
+				label = "Record area",
+				icon = "crop",
+				tooltip = "Open video capture overlay",
+				on_press = "open_overlay_video",
 			}, {
-				ui.col({ width = hero_inner_w, gap = 8 }, {
-					ui.row({ width = hero_inner_w, align = "center", gap = 8 }, {
-						ui.dot({ diameter = 8, fill = "status.danger" }),
-						ui.text("Recording  " .. format_mmss(state.elapsed_ms), {
-							font_size = 13,
-							font_weight = "semibold",
-							font_family = "mono",
-							color = "text.strong",
-						}),
-						ui.spacer(),
-						ui.text(audio_label(state.audio), {
-							key = "capture_active_audio",
-							font_size = 11,
-							font_weight = "medium",
-							color = "text.strong",
-						}),
-					}),
-					ui.text(meta, {
-						font_size = 11,
-						color = "text.base",
-						ellipsize = true,
-					}),
-					ui.button({
-						key = "capture_stop_btn",
-						label = "Stop Recording",
-						variant = "danger",
-						width = hero_inner_w,
-						height = 32,
-						justify = "center",
-						on_press = "stop_recording",
-					}),
-				}),
+				key = "capture_btn_record_screen",
+				label = "Record screen",
+				icon = "video",
+				tooltip = "Start full-screen recording (Mod+Shift+R)",
+				on_press = "toggle_record_screen",
 			})
 		)
 	end
 
-	-- Quick Actions
-	local half_w = math.floor((row_w - 8) / 2)
-	local half_w_right = row_w - 8 - half_w
-	table.insert(children, ui.separator({ width = row_w }))
+	table.insert(children, render_next_recording_card(state, row_w))
+
 	table.insert(
 		children,
 		ui.section_header({
 			width = row_w,
-			title = "Quick Capture",
+			title = "Screenshot",
 		})
 	)
 	table.insert(
 		children,
-		ui.row({
-			key = "capture_quick_row_1",
-			width = row_w,
-			gap = 8,
+		render_action_pair(row_w, "capture_quick_row_1", {
+			key = "capture_btn_overlay",
+			label = "Select area",
+			icon = "crop",
+			tooltip = "Open interactive region/window capture overlay (Print)",
+			on_press = "open_overlay_screenshot",
 		}, {
-			ui.button({
-				key = "capture_btn_overlay",
-				label = "Select Area",
-				variant = "default",
-				bg = "accent.bg",
-				border_color = "border.accent",
-				width = half_w,
-				height = 32,
-				justify = "center",
-				tooltip = "Open interactive region/window capture overlay (Print)",
-				on_press = "open_overlay_screenshot",
-			}),
-			ui.button({
-				key = "capture_btn_fullscreen",
-				label = "Full Screenshot",
-				variant = "default",
-				width = half_w_right,
-				height = 32,
-				justify = "center",
-				tooltip = "Capture the entire screen immediately and copy PNG to clipboard",
-				on_press = "screenshot_fullscreen",
-			}),
+			key = "capture_btn_fullscreen",
+			label = "Full screen",
+			icon = "monitor",
+			tooltip = "Capture the entire screen immediately and copy PNG to clipboard",
+			on_press = "screenshot_fullscreen",
 		})
 	)
 
-	table.insert(
-		children,
-		ui.row({
-			key = "capture_quick_row_2",
-			width = row_w,
-			gap = 8,
-		}, {
-			ui.button({
-				key = "capture_btn_record_overlay",
-				label = "Record Area",
-				variant = "default",
-				width = half_w,
-				height = 30,
-				justify = "center",
-				disabled = state.recording,
-				tooltip = if state.recording
-					then "Stop recording to select another area"
-					else "Open video capture overlay",
-				on_press = if state.recording then nil else "open_overlay_video",
-			}),
-			ui.button({
-				key = "capture_btn_record_screen",
-				label = "Record Screen",
-				variant = "default",
-				width = half_w_right,
-				height = 30,
-				justify = "center",
-				disabled = state.recording,
-				tooltip = if state.recording
-					then "Stop recording to start a new screen recording"
-					else "Start full-screen recording (Mod+Shift+R)",
-				on_press = if state.recording then nil else "toggle_record_screen",
-			}),
-		})
-	)
-
-	table.insert(children, ui.separator({ width = row_w }))
-	table.insert(
-		children,
-		ui.col({
-			key = "capture_next_recording_group",
-			width = row_w,
-			gap = 8,
-		}, {
-			ui.section_header({
-				key = "capture_next_recording_header",
-				width = row_w,
-				title = "Next recording",
-			}),
-			ui.row({
-				key = "capture_opts_row",
-				width = row_w,
-				gap = 8,
-			}, {
-				ui.button({
-					key = "capture_opt_audio",
-					label = "Audio: " .. audio_label(state.quick_audio),
-					variant = "pill",
-					flex = 1,
-					min_width = 0,
-					height = 26,
-					tooltip = "Cycle audio source for the next recording (No audio / System audio / Microphone / System + Microphone)",
-					on_press = "cycle_quick_audio",
-				}),
-				ui.button({
-					key = "capture_opt_fps",
-					label = string.format("%d FPS", state.quick_fps),
-					variant = "pill",
-					height = 26,
-					tooltip = "Toggle frame rate for the next recording between 60 FPS and 30 FPS",
-					on_press = "toggle_quick_fps",
-				}),
-			}),
-		})
-	)
-
-	-- Recent captures
-	table.insert(children, ui.separator({ width = row_w }))
-	table.insert(
-		children,
-		ui.section_header({
-			width = row_w,
-			title = "Recent Captures",
-			trailing = ui.text(tostring(#state.recent), {
-				font_size = 11,
-				color = "text.muted",
-			}),
-		})
-	)
-
-	if #state.recent == 0 then
-		table.insert(
-			children,
-			ui.box({
-				key = "capture_recent_empty_box",
-				width = row_w,
-				padding = { v = 10, h = 8 },
-				align = "center",
-				justify = "center",
-			}, {
-				ui.text("No screenshots or recordings saved in this session yet.", {
-					key = "capture_recent_empty",
-					font_size = 11,
-					color = "text.muted",
-				}),
-			})
-		)
-	else
-		local max_show = math.min(#state.recent, 6)
-		local recent_rows: { ViewNode } = {}
-		for i = 1, max_show do
-			local item = state.recent[i]
-			local is_video = item.kind == "recording"
-			local badge = if is_video then "MP4" else "PNG"
-			local sub = if item.duration_ms ~= nil
-				then string.format("%d×%d · %s", item.width, item.height, format_mmss(item.duration_ms))
-				else string.format("%d×%d", item.width, item.height)
-			table.insert(
-				recent_rows,
-				ui.row({
-					key = "capture_recent_" .. tostring(i),
-					width = row_w,
-					align = "center",
-					gap = 8,
-					padding = { v = 6, h = 8 },
-					radius = 6,
-					bg = "surface.raised",
-					hover_bg = "bg.hover",
-					border_width = 1,
-					border_color = "border.subtle",
-					tooltip = item.path,
-					on_press = ui.action("open_recent", { path = item.path }),
-				}, {
-					ui.box({
-						padding = { v = 1, h = 5 },
-						radius = 4,
-						bg = if is_video then "accent.bg" else "fill.muted",
-						align = "center",
-						justify = "center",
-					}, {
-						ui.text(badge, {
-							font_size = 9,
-							font_weight = "semibold",
-							font_family = "mono",
-							color = "text.strong",
-						}),
-					}),
-					ui.text(item.filename, {
-						flex = 1,
-						min_width = 0,
-						font_size = 11,
-						color = "text.base",
-						ellipsize = true,
-					}),
-					ui.text(sub, {
-						font_size = 10,
-						font_family = "mono",
-						color = "text.base",
-					}),
-				})
-			)
-		end
-		table.insert(
-			children,
-			ui.col({
-				key = "capture_recent_list",
-				width = row_w,
-				gap = 6,
-			}, recent_rows)
-		)
+	for _, node in ipairs(render_recent_captures(state, row_w)) do
+		table.insert(children, node)
 	end
 
 	return ui.col({
@@ -811,6 +920,8 @@ function M.on_action(state: CaptureState, action_id: string, payload: JsonValue)
 			}
 			pcall(shell.capture.record_start, opts)
 		end
+	elseif action_id == "toggle_next_settings" then
+		state.next_settings_open = not state.next_settings_open
 	elseif action_id == "cycle_quick_audio" then
 		state.quick_audio = next_audio_mode(state.quick_audio)
 	elseif action_id == "toggle_quick_fps" then

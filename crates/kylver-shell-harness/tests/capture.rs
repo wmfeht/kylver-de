@@ -13,17 +13,27 @@ const PILL: &str = "luau-bar:kylver.capture:capture_rec_pill";
 const AREA: &str = "luau:kylver.capture:capture_btn_record_overlay";
 const RECORD_SCREEN: &str = "luau:kylver.capture:capture_btn_record_screen";
 const STOP: &str = "luau:kylver.capture:capture_stop_btn";
+const ACTIVE_HERO: &str = "luau:kylver.capture:capture_active_hero";
+const ACTIVE_ELAPSED: &str = "luau:kylver.capture:capture_active_elapsed";
+const ACTIVE_META: &str = "luau:kylver.capture:capture_active_meta";
 const ACTIVE_AUDIO: &str = "luau:kylver.capture:capture_active_audio";
 const NEXT_GROUP: &str = "luau:kylver.capture:capture_next_recording_group";
+const NEXT_TOGGLE: &str = "luau:kylver.capture:capture_next_recording_toggle";
 const NEXT_HEADER: &str = "luau:kylver.capture:capture_next_recording_header";
+const NEXT_SUMMARY: &str = "luau:kylver.capture:capture_next_recording_summary";
 const OPT_AUDIO: &str = "luau:kylver.capture:capture_opt_audio";
 const OPT_FPS: &str = "luau:kylver.capture:capture_opt_fps";
 
-fn harness_with(profile: FixtureProfile, edge: BarEdge, popup: bool) -> HeadlessHarness {
+fn harness_at(
+    profile: FixtureProfile,
+    edge: BarEdge,
+    popup: bool,
+    viewport_size: (f32, f32),
+) -> HeadlessHarness {
     let mut harness = HeadlessHarness::new(HarnessConfig {
         mode: HarnessMode::Offline(profile),
         edge: Some(edge),
-        viewport_size: (1440.0, 900.0),
+        viewport_size,
         bar_mode: BarMode::LuauStatusBar,
         extensions_dir: Some(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions"),
@@ -46,6 +56,10 @@ fn harness_with(profile: FixtureProfile, edge: BarEdge, popup: bool) -> Headless
         harness.settle();
     }
     harness
+}
+
+fn harness_with(profile: FixtureProfile, edge: BarEdge, popup: bool) -> HeadlessHarness {
+    harness_at(profile, edge, popup, (1440.0, 900.0))
 }
 
 fn recording(edge: BarEdge, popup: bool) -> HeadlessHarness {
@@ -110,19 +124,31 @@ fn stop_button_names_follow_elapsed_time_on_both_edges() {
     }
 }
 
+fn assert_keys_present(h: &HeadlessHarness, keys: &[&str]) {
+    for &key in keys {
+        assert!(h.element_rect(key).is_some(), "expected {key}");
+    }
+}
+
+fn assert_keys_absent(h: &HeadlessHarness, keys: &[&str]) {
+    for &key in keys {
+        assert!(h.element_rect(key).is_none(), "unexpected {key}");
+    }
+}
+
 #[test]
-fn recording_area_stays_disabled_until_recording_stops() {
+fn idle_recording_actions_replace_active_card_after_recording_stops() {
     let mut h = recording(BarEdge::Top, true);
-    assert!(element(&h, AREA).disabled && element(&h, RECORD_SCREEN).disabled);
-    assert_eq!(
-        element(&h, RECORD_SCREEN).accessible_name.as_deref(),
-        Some("Record Screen")
-    );
-    assert!(h.click_key(AREA) && h.click_key(RECORD_SCREEN));
-    assert!(element(&h, AREA).disabled && element(&h, RECORD_SCREEN).disabled);
+    assert_keys_present(&h, &[ACTIVE_HERO, STOP]);
+    assert_keys_absent(&h, &[AREA, RECORD_SCREEN]);
 
     h.trigger_event("capture.changed", json!({"recording": false}));
+    assert_keys_absent(&h, &[ACTIVE_HERO, STOP]);
     assert!(!element(&h, AREA).disabled && !element(&h, RECORD_SCREEN).disabled);
+    assert_eq!(
+        element(&h, RECORD_SCREEN).accessible_name.as_deref(),
+        Some("Record screen")
+    );
 }
 
 fn panel_texts(h: &HeadlessHarness) -> Vec<String> {
@@ -163,11 +189,15 @@ fn assert_contains_rect(outer: [f32; 4], inner: [f32; 4]) {
     assert!(inner[1] + inner[3] <= outer[1] + outer[3] + 0.5);
 }
 
-fn active_audio(h: &HeadlessHarness) -> rune::ElementInfo {
+fn text_child(h: &HeadlessHarness, key: &str) -> rune::ElementInfo {
     h.elements()
         .into_iter()
-        .find(|el| !el.exiting && el.path.ends_with(&format!("{ACTIVE_AUDIO}/#0")))
-        .unwrap_or_else(|| panic!("missing {ACTIVE_AUDIO} label"))
+        .find(|el| !el.exiting && el.path.ends_with(&format!("{key}/#0")))
+        .unwrap_or_else(|| panic!("missing {key} label"))
+}
+
+fn active_audio(h: &HeadlessHarness) -> rune::ElementInfo {
+    text_child(h, ACTIVE_AUDIO)
 }
 
 fn assert_next_audio_cycles_without_changing_active(h: &mut HeadlessHarness) {
@@ -191,56 +221,124 @@ fn assert_next_audio_cycles_without_changing_active(h: &mut HeadlessHarness) {
     }
 }
 
-#[test]
-fn stress_panel_distinguishes_active_audio_from_next_recording_defaults() {
-    let mut h = harness_with(FixtureProfile::Stress, BarEdge::Top, true);
-    let stops = stop_buttons(&h);
-    assert_eq!(stops.len(), 1);
-    assert_eq!(stops[0].key.as_deref(), Some(STOP));
-    assert_eq!(stops[0].accessible_name.as_deref(), Some("Stop Recording"));
-
-    let initial_texts = panel_texts(&h);
-    assert!(!initial_texts.iter().any(|t| t == "Stop Rec"));
-    assert!(!initial_texts.iter().any(|t| t.contains("Sys + Mic")));
-    assert!(initial_texts.iter().any(|t| t == "NEXT RECORDING"));
-    assert!(
-        initial_texts
-            .iter()
-            .any(|t| t == "1440×900 · 60 FPS · h264_vaapi")
+fn assert_active_card_layout(h: &HeadlessHarness, stop: &rune::ElementInfo) {
+    let hero = element(h, ACTIVE_HERO).rect;
+    let elapsed = text_child(h, ACTIVE_ELAPSED);
+    let meta = text_child(h, ACTIVE_META);
+    let audio = active_audio(h);
+    assert_eq!(
+        [
+            elapsed.text.as_deref(),
+            meta.text.as_deref(),
+            audio.text.as_deref(),
+        ],
+        [
+            Some("01:23"),
+            Some("320×540 · 60 FPS · h264_vaapi"),
+            Some("System + Microphone"),
+        ]
     );
 
-    let timer = h
-        .elements()
-        .into_iter()
-        .find(|el| !el.exiting && el.text.as_deref() == Some("Recording  01:23"))
-        .expect("recording timer");
-    let audio = active_audio(&h);
-    assert_eq!(audio.text.as_deref(), Some("System + Microphone"));
-    let timer_center_y = timer.rect[1] + timer.rect[3] / 2.0;
-    let audio_center_y = audio.rect[1] + audio.rect[3] / 2.0;
-    assert!((timer_center_y - audio_center_y).abs() < 2.0);
-    assert!(audio.rect[0] >= timer.rect[0] + timer.rect[2]);
-
-    let next_group = element(&h, NEXT_GROUP).rect;
-    for key in [NEXT_HEADER, OPT_AUDIO, OPT_FPS] {
-        assert_contains_rect(next_group, element(&h, key).rect);
+    for inner in [elapsed.rect, meta.rect, audio.rect, stop.rect] {
+        assert_contains_rect(hero, inner);
     }
-    assert_next_audio_cycles_without_changing_active(&mut h);
+    let stacked = [
+        (elapsed.rect, meta.rect),
+        (meta.rect, audio.rect),
+        (audio.rect, stop.rect),
+    ];
+    for (above, below) in stacked {
+        assert!(above[1] + above[3] <= below[1] + 1.0);
+    }
+    assert!((stop.rect[2] - (hero[2] - 24.0)).abs() <= 1.0);
+}
+
+fn assert_next_recording_defaults(h: &mut HeadlessHarness) {
+    let initial_texts = panel_texts(h);
+    assert!(!initial_texts.iter().any(|t| t == "Stop Rec"));
+    assert!(!initial_texts.iter().any(|t| t.contains("Sys + Mic")));
+    assert_eq!(
+        text_child(h, NEXT_SUMMARY).text.as_deref(),
+        Some("No audio · 60 FPS")
+    );
+    assert!(initial_texts.iter().any(|t| t == "Next recording"));
+    assert_keys_absent(h, &[OPT_AUDIO]);
+
+    assert!(h.click_key(NEXT_TOGGLE));
+    let next_group = element(h, NEXT_GROUP).rect;
+    for key in [NEXT_HEADER, NEXT_SUMMARY, OPT_AUDIO, OPT_FPS] {
+        assert_contains_rect(next_group, element(h, key).rect);
+    }
+    assert_next_audio_cycles_without_changing_active(h);
 
     assert_eq!(
-        element(&h, OPT_FPS).accessible_name.as_deref(),
+        element(h, OPT_FPS).accessible_name.as_deref(),
         Some("60 FPS")
     );
     assert!(h.click_key(OPT_FPS));
     assert_eq!(
-        element(&h, OPT_FPS).accessible_name.as_deref(),
-        Some("30 FPS")
+        [
+            element(h, OPT_FPS).accessible_name.as_deref(),
+            text_child(h, NEXT_SUMMARY).text.as_deref(),
+            text_child(h, ACTIVE_META).text.as_deref(),
+        ],
+        [
+            Some("30 FPS"),
+            Some("System audio · 30 FPS"),
+            Some("320×540 · 60 FPS · h264_vaapi"),
+        ]
     );
-    assert!(
-        panel_texts(&h)
-            .iter()
-            .any(|t| t == "1440×900 · 60 FPS · h264_vaapi")
+}
+
+#[test]
+fn stress_panel_stacks_active_metadata_inside_card_at_320px() {
+    let mut h = harness_at(FixtureProfile::Stress, BarEdge::Top, true, (320.0, 540.0));
+    let stops = stop_buttons(&h);
+    assert_eq!(stops.len(), 1);
+    assert_eq!(
+        [stops[0].key.as_deref(), stops[0].accessible_name.as_deref()],
+        [Some(STOP), Some("Stop recording")]
     );
+
+    assert_active_card_layout(&h, &stops[0]);
+    assert_next_recording_defaults(&mut h);
+}
+
+#[test]
+fn square_mode_and_scaled_text_keep_capture_metadata_inside_card() {
+    let mut h = harness_at(FixtureProfile::Stress, BarEdge::Top, true, (320.0, 540.0));
+    h.hub()
+        .apply_theme_toml(
+            "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\nbase_size = 15.0\n",
+        )
+        .expect("apply square theme");
+    h.settle();
+
+    let hero = element(&h, ACTIVE_HERO).rect;
+    let card = element(&h, "luau-panel-card:kylver.capture").rect;
+    assert_contains_rect(card, hero);
+    for key in [ACTIVE_ELAPSED, ACTIVE_META, ACTIVE_AUDIO, STOP] {
+        assert_contains_rect(hero, element(&h, key).rect);
+    }
+    assert!(h.click_key(NEXT_TOGGLE));
+    assert_contains_rect(card, element(&h, NEXT_GROUP).rect);
+    for key in [OPT_AUDIO, OPT_FPS] {
+        assert_contains_rect(element(&h, NEXT_GROUP).rect, element(&h, key).rect);
+    }
+}
+
+#[test]
+fn stress_panel_controls_are_keyboard_focusable_and_stop_is_reachable() {
+    let h = harness_at(FixtureProfile::Stress, BarEdge::Top, true, (320.0, 540.0));
+    let stop = element(&h, STOP);
+    assert_eq!(stop.role, "button");
+    assert_eq!(stop.accessible_name.as_deref(), Some("Stop recording"));
+    assert_eq!(stop.visible, stop.rect);
+
+    let toggle = element(&h, NEXT_TOGGLE);
+    assert_eq!(toggle.role, "button");
+    assert_contains_rect(toggle.visible, element(&h, NEXT_HEADER).rect);
+    assert_contains_rect(toggle.visible, element(&h, NEXT_SUMMARY).rect);
 }
 
 #[test]
@@ -261,55 +359,130 @@ fn recording_border_is_behind_bar_and_centered_popup() {
     assert_eq!(py - y, y + hgt - py - ph);
 }
 
-fn assert_contrast(h: &HeadlessHarness, labels: &[&str]) {
-    let png = h.render_software_png().expect("render recording");
-    let image = image::load_from_memory(&png).expect("decode").to_rgba8();
+fn label_rect_in_bounds(
+    elements: &[rune::ElementInfo],
+    prefix: &str,
+    label: &str,
+    image_size: (u32, u32),
+) -> [f32; 4] {
+    let el = elements
+        .iter()
+        .find(|el| !el.exiting && el.path.contains(prefix) && el.text.as_deref() == Some(label))
+        .unwrap_or_else(|| panic!("missing {label}"));
+    let [x, y, w, height] = el.rect;
+    assert!(
+        x >= 2.0 && x + w <= image_size.0 as f32 && y >= 0.0 && y + height <= image_size.1 as f32,
+        "{label} ({}) out of bounds {:?} in {}x{}",
+        el.path,
+        el.rect,
+        image_size.0,
+        image_size.1
+    );
+    el.rect
+}
+
+fn max_contrast_in_rect(image: &image::RgbaImage, rect: [f32; 4]) -> f32 {
     let pixel = |x, y| {
         let [r, g, b, _] = image.get_pixel(x, y).0;
         Rgba::from_rgb8(r, g, b)
     };
-    let elements = h.elements();
-    for &label in labels {
-        let [x, y, w, height] = elements
-            .iter()
-            .find(|el| el.text.as_deref() == Some(label))
-            .unwrap_or_else(|| panic!("missing {label}"))
-            .rect;
-        let bg = pixel((x - 2.0) as u32, (y + height / 2.0) as u32);
-        let mut ratio = 0.0_f32;
-        for row in y.ceil() as u32..(y + height) as u32 {
-            for col in x.ceil() as u32..(x + w) as u32 {
-                ratio = ratio.max(pixel(col, row).contrast_ratio(bg));
-            }
+    let [x, y, w, height] = rect;
+    let bg = pixel((x - 2.0) as u32, (y + height / 2.0) as u32);
+    let mut ratio = 0.0_f32;
+    for row in y.ceil() as u32..(y + height) as u32 {
+        for col in x.ceil() as u32..(x + w) as u32 {
+            ratio = ratio.max(pixel(col, row).contrast_ratio(bg));
         }
+    }
+    ratio
+}
+
+fn assert_contrast(h: &HeadlessHarness, prefix: &str, labels: &[&str]) {
+    let png = h.render_software_png().expect("render recording");
+    let image = image::load_from_memory(&png).expect("decode").to_rgba8();
+    let elements = h.elements();
+    let size = (image.width(), image.height());
+    for &label in labels {
+        let rect = label_rect_in_bounds(&elements, prefix, label, size);
+        let ratio = max_contrast_in_rect(&image, rect);
         assert!(ratio >= 4.5, "{label}: {ratio}:1");
     }
 }
 
 #[test]
 fn enabled_recording_labels_meet_text_contrast() {
+    let panel = "luau:kylver.capture:";
     assert_contrast(
         &recording(BarEdge::Top, true),
+        panel,
         &[
-            "Stop Recording",
-            "Recording  00:42",
+            "Capture",
+            "Folder",
+            "Recording",
+            "00:42",
             "Microphone",
-            "Select Area",
-            "Audio: No audio",
-            "60 FPS",
-            "MP4",
-            "PNG",
-            "1920×1080 · 00:18",
+            "Stop recording",
+            "Next recording",
+            "No audio · 60 FPS",
+            "Select area",
+            "Full screen",
+            "kylver-demo-1035.mp4",
+            "00:18",
+            "kylver-shot-1040.png",
+            "2560×1440",
         ],
     );
-    let mut stress = harness_with(FixtureProfile::Stress, BarEdge::Top, true);
+    let mut stress = harness_at(FixtureProfile::Stress, BarEdge::Top, true, (320.0, 540.0));
     assert_contrast(
         &stress,
-        &["Stop Recording", "Recording  01:23", "System + Microphone"],
+        panel,
+        &[
+            "Recording",
+            "01:23",
+            "320×540 · 60 FPS · h264_vaapi",
+            "System + Microphone",
+            "Stop recording",
+            "Next recording",
+            "No audio · 60 FPS",
+        ],
     );
-    assert!(stress.click_key(OPT_AUDIO));
-    assert!(stress.click_key(OPT_AUDIO));
-    assert!(stress.click_key(OPT_AUDIO));
-    assert_contrast(&stress, &["Audio: System + Microphone"]);
-    assert_contrast(&recording(BarEdge::Top, false), &["REC 00:42"]);
+    assert!(stress.click_key(NEXT_TOGGLE));
+    for _ in 0..3 {
+        assert!(stress.click_key(OPT_AUDIO));
+    }
+    assert_contrast(&stress, panel, &["Audio: System + Microphone", "60 FPS"]);
+}
+
+#[test]
+fn light_theme_idle_and_bar_labels_meet_text_contrast() {
+    let panel = "luau:kylver.capture:";
+    let mut light = harness_at(FixtureProfile::Stress, BarEdge::Top, true, (320.0, 540.0));
+    light
+        .hub()
+        .preview_theme_preset(Some("kylver-light"))
+        .expect("kylver-light preset");
+    light.settle();
+    assert_contrast(
+        &light,
+        panel,
+        &[
+            "Recording",
+            "01:23",
+            "320×540 · 60 FPS · h264_vaapi",
+            "System + Microphone",
+            "Stop recording",
+            "Next recording",
+            "No audio · 60 FPS",
+            "Select area",
+            "Full screen",
+        ],
+    );
+
+    let idle = harness_at(FixtureProfile::Rich, BarEdge::Top, true, (320.0, 540.0));
+    assert_contrast(&idle, panel, &["Record area", "Record screen"]);
+    assert_contrast(
+        &recording(BarEdge::Top, false),
+        "luau-bar:kylver.capture:",
+        &["REC 00:42"],
+    );
 }
