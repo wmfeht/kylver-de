@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::{DEFAULT_RESIZE_STEP_PX, KeybindCategory, MAX_RESIZE_STEP_PX};
-use rune::{Color, Cursor, El, KeyEvent, Tx, col, row, text};
+use rune::{Color, Cursor, El, KeyEvent, Spring, Transition, Tx, col, row, text};
 
 use super::{
     LOCKSCREEN_KEYS_META, LOCKSCREEN_ROW_KEY, NUMBERED_WORKSPACES_META,
@@ -22,6 +22,7 @@ use crate::shortcut_conflicts::format_display_chord;
 use crate::state::{KeybindFilter, SettingsState};
 
 const JUMP_ROW_COLUMNS: usize = 4;
+const JUMP_CHECK_SLOT: f32 = 13.0;
 const FIRST_HEADING_SCROLL_OFFSET: f32 = 24.0;
 const INLINE_ROW_SCROLL_OFFSET: f32 = 16.0;
 
@@ -442,7 +443,7 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
     let reveal_row_key = item.reveal_row_key.clone();
     let focus_key = item.focus_key.clone();
 
-    let mut btn = row()
+    let btn = row()
         .key(jump_key)
         .role("button")
         .label(format!("Jump to {}", item.label))
@@ -459,6 +460,7 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
         .press(c.pressed)
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
+        .motion(Spring::NONE)
         .cursor(Cursor::Pointer)
         .press_on_return()
         .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
@@ -468,13 +470,22 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
                 tx.focus(focus, true);
             }
         });
+    let mut check_slot = row()
+        .key("check-slot")
+        .w(JUMP_CHECK_SLOT)
+        .h(JUMP_CHECK_SLOT)
+        .items_center()
+        .justify_center()
+        .motion(Spring::NONE)
+        .instant_changes();
     if active {
-        btn = btn.child(
-            look.icon_el(IconName::Check, 13.0, palette.ink)
-                .key("check"),
+        check_slot = check_slot.child(
+            look.icon_el(IconName::Check, JUMP_CHECK_SLOT, palette.ink)
+                .key("check")
+                .transition(Transition::none()),
         );
     }
-    btn.child(
+    btn.child(check_slot).child(
         text(item.label.to_owned())
             .key("label")
             .font(small_medium_font(look))

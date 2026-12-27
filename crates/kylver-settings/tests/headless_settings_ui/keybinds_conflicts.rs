@@ -703,6 +703,162 @@ fn child_keys_of(rt: &Panel, parent_key: &str) -> Vec<(Option<String>, Option<St
         .collect()
 }
 
+const WORKFLOWS_JUMP_KEY: &str = "keybinds-jump-workflows";
+
+#[derive(Clone, Copy)]
+enum JumpPart {
+    Slot,
+    Check,
+    Label,
+}
+
+impl JumpPart {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Slot => "check-slot",
+            Self::Check => "check",
+            Self::Label => "label",
+        }
+    }
+}
+
+fn find_part<'a>(
+    elements: &'a [rune::ElementInfo],
+    parent_path: &str,
+    part: JumpPart,
+) -> &'a rune::ElementInfo {
+    let prefix = format!("{parent_path}/");
+    elements
+        .iter()
+        .find(|e| !e.exiting && e.path.starts_with(&prefix) && e.key.as_deref() == Some(part.key()))
+        .unwrap_or_else(|| panic!("missing `{}` under `{parent_path}`", part.key()))
+}
+
+fn find_live<'a>(elements: &'a [rune::ElementInfo], key: &str) -> &'a rune::ElementInfo {
+    elements
+        .iter()
+        .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element `{key}`"))
+}
+
+fn step_animation_frame(rt: &mut Panel) {
+    let glass = rt.inspect_state(|s| s.glass_spec());
+    if let Some(meta) = rt.step_frame(0.016, glass).expect("animation frame") {
+        rt.on_frame_done(meta.slot_idx, meta.frame_seq);
+    }
+}
+
+fn colors_close(a: rune::Color, b: rune::Color) -> bool {
+    (a.r - b.r).abs() <= 0.01
+        && (a.g - b.g).abs() <= 0.01
+        && (a.b - b.b).abs() <= 0.01
+        && (a.a - b.a).abs() <= 0.01
+}
+
+struct JumpSnapBaseline {
+    btn: [f32; 4],
+    slot: [f32; 4],
+    label: [f32; 4],
+    fill: rune::Color,
+    border: rune::Color,
+}
+
+impl JumpSnapBaseline {
+    fn capture(rt: &mut Panel) -> Self {
+        let (fill, border) = rt.inspect_state(|s| {
+            (
+                s.look.kit.alpha(s.look.kit.c.bg_accent, 0.18),
+                s.look.border_accent,
+            )
+        });
+        let elements = rt.runtime().elements();
+        let btn = find_live(&elements, WORKFLOWS_JUMP_KEY);
+        let slot = find_part(&elements, &btn.path, JumpPart::Slot);
+        let lbl = find_part(&elements, &btn.path, JumpPart::Label);
+        let prefix = format!("{}/", slot.path);
+        assert!(
+            elements
+                .iter()
+                .all(|e| !(e.path.starts_with(&prefix) && e.key.as_deref() == Some("check"))),
+            "inactive check-slot must not contain a check icon"
+        );
+        Self {
+            btn: btn.rect,
+            slot: slot.rect,
+            label: lbl.rect,
+            fill,
+            border,
+        }
+    }
+
+    fn assert_snapped(&self, rt: &Panel, frame: usize) {
+        let elements = rt.runtime().elements();
+        let btn = find_live(&elements, WORKFLOWS_JUMP_KEY);
+        let slot = find_part(&elements, &btn.path, JumpPart::Slot);
+        let check = find_part(&elements, &slot.path, JumpPart::Check);
+        let label = find_part(&elements, &btn.path, JumpPart::Label);
+        let check_right = check.rect[0] + check.rect[2];
+        let eps = 0.01;
+        assert!(
+            (btn.rect[2] - self.btn[2]).abs() <= eps,
+            "frame {frame}: width {} -> {}",
+            self.btn[2],
+            btn.rect[2]
+        );
+        assert!(
+            (slot.rect[0] - self.slot[0]).abs() <= eps
+                && (slot.rect[2] - 13.0).abs() <= eps
+                && (slot.rect[3] - 13.0).abs() <= eps,
+            "frame {frame}: check-slot {:?} -> {:?}",
+            self.slot,
+            slot.rect
+        );
+        assert!(
+            (label.rect[0] - self.label[0]).abs() <= eps,
+            "frame {frame}: label x {} -> {}",
+            self.label[0],
+            label.rect[0]
+        );
+        assert!(
+            check_right <= label.rect[0] + eps,
+            "frame {frame}: check right {check_right} > label left {}",
+            label.rect[0]
+        );
+        assert!(
+            check.opacity >= 0.99,
+            "frame {frame}: check opacity {} < 0.99",
+            check.opacity
+        );
+        assert!(
+            colors_close(btn.fill, self.fill)
+                && btn
+                    .border_color
+                    .is_some_and(|c| colors_close(c, self.border)),
+            "frame {frame}: fill {:?} / border {:?} did not snap",
+            btn.fill,
+            btn.border_color
+        );
+    }
+}
+
+#[test]
+fn keybinds_jump_active_state_snaps_without_overlap_or_shift() {
+    for (label, size) in [("desktop", (1440.0, 900.0)), ("compact", (760.0, 520.0))] {
+        let (_host, mut rt) = open_page_sized(SettingsPage::Keybinds, size);
+        settle_keybinds(&mut rt, &format!("{label} initial"));
+        let baseline = JumpSnapBaseline::capture(&mut rt);
+        click_control(&mut rt, WORKFLOWS_JUMP_KEY, label);
+        for frame in 1..=8 {
+            if frame > 1 {
+                step_animation_frame(&mut rt);
+            }
+            if matches!(frame, 1 | 2 | 4 | 6 | 8) {
+                baseline.assert_snapped(&rt, frame);
+            }
+        }
+    }
+}
+
 #[test]
 fn keybinds_jumps_reveal_heading_and_first_action_across_widths() {
     for (label, size) in [("desktop", (1440.0, 900.0)), ("compact", (760.0, 520.0))] {
@@ -711,26 +867,29 @@ fn keybinds_jumps_reveal_heading_and_first_action_across_widths() {
         if label == "desktop" {
             assert_desktop_toolbar_alignment(&rt);
         }
-        let inactive_children = child_keys_of(&rt, "keybinds-jump-workflows");
+        let expected_children = vec![
+            (Some("check-slot".to_owned()), None),
+            (Some("label".to_owned()), Some("Workflows".to_owned())),
+        ];
         assert_eq!(
-            inactive_children,
-            vec![(Some("label".to_owned()), Some("Workflows".to_owned()))],
-            "{label}: inactive jump button must key its label"
+            child_keys_of(&rt, WORKFLOWS_JUMP_KEY),
+            expected_children,
+            "{label}: inactive jump button must reserve check-slot and key its label"
         );
         let steps = all_bidirectional_jumps(&mut rt);
         for (idx, check) in steps.iter().enumerate() {
             let ctx = format!("{label} step {idx} {}", check.jump);
             click_and_check_jump(&mut rt, check, &ctx);
         }
-        let active_children = child_keys_of(&rt, "keybinds-jump-workflows");
         assert_eq!(
-            active_children,
-            vec![
-                (Some("check".to_owned()), None),
-                (Some("label".to_owned()), Some("Workflows".to_owned())),
-            ],
-            "{label}: active jump button must keep stable keys for check icon and label"
+            child_keys_of(&rt, WORKFLOWS_JUMP_KEY),
+            expected_children,
+            "{label}: active jump button must keep stable check-slot and label keys"
         );
+        let elements = rt.runtime().elements();
+        let btn = find_live(&elements, WORKFLOWS_JUMP_KEY);
+        let slot = find_part(&elements, &btn.path, JumpPart::Slot);
+        let _ = find_part(&elements, &slot.path, JumpPart::Check);
         assert!(
             !find_checked(&mut rt, "keybinds-jump-shell-apps"),
             "{label}: previous jump button must clear checked state"
