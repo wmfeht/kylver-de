@@ -128,6 +128,7 @@ pub struct CompositorConfig {
     pub publish_activation_env: bool,
     pub primary_gpu: Option<String>,
     pub drm_devices: Vec<String>,
+    pub env_drm_devices: Option<String>,
 }
 
 impl Default for CompositorConfig {
@@ -157,6 +158,7 @@ impl Default for CompositorConfig {
             publish_activation_env: false,
             primary_gpu: None,
             drm_devices: Vec::new(),
+            env_drm_devices: None,
         }
     }
 }

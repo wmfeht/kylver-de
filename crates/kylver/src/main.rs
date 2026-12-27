@@ -141,7 +141,8 @@ impl Cli {
     ) -> CompositorConfig {
         let shell_ownership = self.shell_ownership();
         let primary_gpu = resolve_primary_gpu_override(self.primary_gpu, env_primary_gpu);
-        let drm_devices = resolve_drm_devices_override(self.drm_devices, env_drm_devices);
+        let (drm_devices, env_drm_devices) =
+            resolve_drm_devices_override(self.drm_devices, env_drm_devices);
         CompositorConfig {
             backend: self.backend.into(),
             socket_name: self.socket,
@@ -167,6 +168,7 @@ impl Cli {
             publish_activation_env: self.publish_activation_env,
             primary_gpu,
             drm_devices,
+            env_drm_devices,
         }
     }
 }
@@ -182,17 +184,22 @@ fn resolve_primary_gpu_override(cli: Option<String>, env_val: Option<&str>) -> O
         .map(str::to_owned)
 }
 
-fn resolve_drm_devices_override(cli: Vec<String>, env_val: Option<&str>) -> Vec<String> {
+fn resolve_drm_devices_override(
+    cli: Vec<String>,
+    env_val: Option<&str>,
+) -> (Vec<String>, Option<String>) {
     let from_cli: Vec<String> = cli
         .into_iter()
         .flat_map(|s| kylver_core::parse_drm_devices_env(&s))
         .collect();
     if !from_cli.is_empty() {
-        return from_cli;
+        return (from_cli, None);
     }
-    env_val
-        .map(kylver_core::parse_drm_devices_env)
-        .unwrap_or_default()
+    let from_env = env_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (Vec::new(), from_env)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -373,12 +380,10 @@ mod tests {
                 ),
             );
         assert_eq!(env_only.primary_gpu.as_deref(), Some("0000:01:00.0"));
+        assert!(env_only.drm_devices.is_empty());
         assert_eq!(
-            env_only.drm_devices,
-            vec![
-                "/dev/dri/by-path/pci-0000:01:00.0-card",
-                "/dev/dri/by-path/pci-0000:00:02.0-card",
-            ]
+            env_only.env_drm_devices.as_deref(),
+            Some("/dev/dri/by-path/pci-0000:01:00.0-card:/dev/dri/by-path/pci-0000:00:02.0-card")
         );
 
         let cli_wins = Cli::try_parse_from([
@@ -397,5 +402,6 @@ mod tests {
             cli_wins.drm_devices,
             vec!["/dev/dri/card0", "/dev/dri/card1"]
         );
+        assert_eq!(cli_wins.env_drm_devices, None);
     }
 }

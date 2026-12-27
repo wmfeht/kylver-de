@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,7 +8,10 @@ use kylver_core::{
     GpuCandidate, GpuSelectionPolicy, candidate_matches_spec, is_internal_panel_connector,
     parse_hex_sysfs_u32, select_primary_render_gpu,
 };
-use smithay::backend::drm::{DrmNode, NodeType};
+use smithay::backend::{
+    drm::{DrmNode, NodeType},
+    udev,
+};
 use tracing::warn;
 
 const SYS_CLASS_DRM: &str = "/sys/class/drm";
@@ -22,8 +26,26 @@ pub(super) struct DiscoveredGpu {
 
 // Sysfs-only discovery: never enumerate Vulkan or open `/dev/dri/cardX`, which
 // would wake a D3cold discrete GPU via vendor ICD or driver ioctls.
-pub(super) fn discover_seat_gpus(_seat: &str) -> Vec<DiscoveredGpu> {
-    discover_seat_gpus_from_sysfs(Path::new(SYS_CLASS_DRM), Path::new(DEV_DRI))
+pub(super) fn discover_seat_gpus(seat: &str) -> Vec<DiscoveredGpu> {
+    let gpus = discover_seat_gpus_from_sysfs(Path::new(SYS_CLASS_DRM), Path::new(DEV_DRI));
+    match udev::all_gpus(seat) {
+        Ok(allowed) => filter_gpus_for_seat(gpus, &allowed),
+        Err(err) => {
+            warn!(
+                seat,
+                error = %err,
+                "udev seat GPU enumeration failed; using unfiltered sysfs cards"
+            );
+            gpus
+        }
+    }
+}
+
+fn filter_gpus_for_seat(gpus: Vec<DiscoveredGpu>, allowed_paths: &[PathBuf]) -> Vec<DiscoveredGpu> {
+    let allowed: HashSet<&Path> = allowed_paths.iter().map(PathBuf::as_path).collect();
+    gpus.into_iter()
+        .filter(|gpu| allowed.contains(Path::new(&gpu.candidate.card_path)))
+        .collect()
 }
 
 pub(super) fn discover_seat_gpus_from_sysfs(
@@ -88,14 +110,7 @@ pub(super) fn choose_primary_drm_gpu(
     config: &crate::CompositorConfig,
     saved_monitors: &crate::monitors::MonitorConfigStore,
 ) -> anyhow::Result<SelectedGpu> {
-    let policy = GpuSelectionPolicy::from_config_and_overrides(
-        saved_monitors.gpu_config(),
-        kylver_core::GpuPolicyOverrides {
-            cli_primary: config.primary_gpu.as_deref(),
-            cli_devices: &config.drm_devices,
-            ..kylver_core::GpuPolicyOverrides::default()
-        },
-    );
+    let policy = build_gpu_selection_policy(config, saved_monitors);
     let seat_gpus = discover_seat_gpus(seat_name);
     if let Some(selected) = select_primary_gpu_from_discovered(&seat_gpus, &policy) {
         return Ok(selected);
@@ -109,6 +124,21 @@ pub(super) fn choose_primary_drm_gpu(
     })
 }
 
+fn build_gpu_selection_policy(
+    config: &crate::CompositorConfig,
+    saved_monitors: &crate::monitors::MonitorConfigStore,
+) -> GpuSelectionPolicy {
+    GpuSelectionPolicy::from_config_and_overrides(
+        saved_monitors.gpu_config(),
+        kylver_core::GpuPolicyOverrides {
+            cli_primary: config.primary_gpu.as_deref(),
+            cli_devices: &config.drm_devices,
+            env_devices: config.env_drm_devices.as_deref(),
+            ..kylver_core::GpuPolicyOverrides::default()
+        },
+    )
+}
+
 pub(super) fn select_primary_gpu_from_discovered(
     gpus: &[DiscoveredGpu],
     policy: &GpuSelectionPolicy,
@@ -116,21 +146,43 @@ pub(super) fn select_primary_gpu_from_discovered(
     let candidates: Vec<GpuCandidate> = gpus.iter().map(|gpu| gpu.candidate.clone()).collect();
     let idx = select_primary_render_gpu(&candidates, policy)?;
     let chosen = &gpus[idx];
-    if let Some(ref requested) = policy.primary
-        && !candidate_matches_spec(&chosen.candidate, requested)
-    {
-        warn!(
-            requested = %requested,
-            selected = %chosen.candidate.card_path,
-            "requested primary GPU override not found among eligible DRM cards; falling back"
-        );
-    }
+    warn_unmatched_policy(policy, &candidates, &chosen.candidate);
     Some(SelectedGpu {
         card_path: PathBuf::from(&chosen.candidate.card_path),
         primary_node: chosen.primary_node,
         render_node: chosen.render_node,
         pci_bus_id: chosen.candidate.pci_bus_id.clone(),
         discovered_gpus: gpus.len(),
+    })
+}
+
+fn warn_unmatched_policy(
+    policy: &GpuSelectionPolicy,
+    candidates: &[GpuCandidate],
+    chosen: &GpuCandidate,
+) {
+    if !policy.devices.is_empty() && !any_candidate_matches_allowlist(candidates, &policy.devices) {
+        warn!(
+            devices = ?policy.devices,
+            "requested DRM device allowlist matched no discovered cards; falling back to all cards"
+        );
+    }
+    if let Some(ref requested) = policy.primary
+        && !candidate_matches_spec(chosen, requested)
+    {
+        warn!(
+            requested = %requested,
+            selected = %chosen.card_path,
+            "requested primary GPU override not found among eligible DRM cards; falling back"
+        );
+    }
+}
+
+fn any_candidate_matches_allowlist(candidates: &[GpuCandidate], allowlist: &[String]) -> bool {
+    candidates.iter().any(|candidate| {
+        allowlist
+            .iter()
+            .any(|spec| candidate_matches_spec(candidate, spec))
     })
 }
 
@@ -376,5 +428,166 @@ mod tests {
         assert_eq!(parse_card_index("card0-HDMI-A-1"), None);
         assert_eq!(parse_card_index("renderD128"), None);
         assert_eq!(parse_card_index("card"), None);
+    }
+
+    #[test]
+    fn env_drm_devices_overrides_saved_primary_gpu_through_compositor_config() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sys_drm = tmp.path().join("sys/class/drm");
+        let dev_dri = tmp.path().join("dev/dri");
+        let pci_root = tmp.path().join("pci");
+        fs::create_dir_all(&sys_drm).expect("sys_drm");
+        fs::create_dir_all(&dev_dri).expect("dev_dri");
+
+        install_mock_card(
+            &sys_drm,
+            &dev_dri,
+            &pci_root,
+            MockCardSpec {
+                card: "card0",
+                render: Some("renderD128"),
+                pci_bus: "0000:00:02.0",
+                vendor: "0x8086",
+                pci_class: "0x030000",
+                driver: "i915",
+                boot_vga: true,
+                connectors: &[("eDP-1", "connected")],
+            },
+        );
+        install_mock_card(
+            &sys_drm,
+            &dev_dri,
+            &pci_root,
+            MockCardSpec {
+                card: "card1",
+                render: Some("renderD129"),
+                pci_bus: "0000:01:00.0",
+                vendor: "0x10de",
+                pci_class: "0x030000",
+                driver: "nvidia-drm",
+                boot_vga: false,
+                connectors: &[("HDMI-A-1", "connected")],
+            },
+        );
+
+        let monitors_path = tmp.path().join("monitors.toml");
+        let mut store = crate::monitors::MonitorConfigStore::load_from_path(&monitors_path);
+        store.set_gpu_config(kylver_tokens::GpuConfig {
+            primary: "0000:00:02.0".to_owned(),
+            ..kylver_tokens::GpuConfig::default()
+        });
+
+        let env_list = format!(
+            "{}:{}",
+            dev_dri.join("card1").display(),
+            dev_dri.join("card0").display()
+        );
+        let config = crate::CompositorConfig {
+            env_drm_devices: Some(env_list),
+            ..crate::CompositorConfig::default()
+        };
+        let policy = build_gpu_selection_policy(&config, &store);
+        let gpus = discover_seat_gpus_from_sysfs(&sys_drm, &dev_dri);
+        let selected = select_primary_gpu_from_discovered(&gpus, &policy).expect("selected");
+        assert_eq!(selected.card_path, dev_dri.join("card1"));
+        assert_eq!(selected.pci_bus_id.as_deref(), Some("0000:01:00.0"));
+    }
+
+    #[test]
+    fn seat_filter_keeps_only_matching_cards() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sys_drm = tmp.path().join("sys/class/drm");
+        let dev_dri = tmp.path().join("dev/dri");
+        let pci_root = tmp.path().join("pci");
+        fs::create_dir_all(&sys_drm).expect("sys_drm");
+        fs::create_dir_all(&dev_dri).expect("dev_dri");
+
+        for (card, bus) in [("card0", "0000:00:02.0"), ("card1", "0000:01:00.0")] {
+            install_mock_card(
+                &sys_drm,
+                &dev_dri,
+                &pci_root,
+                MockCardSpec {
+                    card,
+                    render: Some("renderD128"),
+                    pci_bus: bus,
+                    vendor: "0x8086",
+                    pci_class: "0x030000",
+                    driver: "i915",
+                    boot_vga: card == "card0",
+                    connectors: &[],
+                },
+            );
+        }
+
+        let all = discover_seat_gpus_from_sysfs(&sys_drm, &dev_dri);
+        let only_card1 = filter_gpus_for_seat(all.clone(), &[dev_dri.join("card1")]);
+        assert_eq!(only_card1.len(), 1);
+        assert_eq!(
+            only_card1[0].candidate.card_path,
+            dev_dri.join("card1").to_string_lossy()
+        );
+        assert!(filter_gpus_for_seat(all, &[]).is_empty());
+    }
+
+    #[test]
+    fn handles_malformed_sysfs_dangling_device_link_and_dumb_only_card() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sys_drm = tmp.path().join("sys/class/drm");
+        let dev_dri = tmp.path().join("dev/dri");
+        let pci_root = tmp.path().join("pci");
+        fs::create_dir_all(&sys_drm).expect("sys_drm");
+        fs::create_dir_all(&dev_dri).expect("dev_dri");
+
+        install_mock_card(
+            &sys_drm,
+            &dev_dri,
+            &pci_root,
+            MockCardSpec {
+                card: "card0",
+                render: Some("renderD128"),
+                pci_bus: "0000:00:02.0",
+                vendor: "not-hex",
+                pci_class: "bogus",
+                driver: "i915",
+                boot_vga: true,
+                connectors: &[],
+            },
+        );
+        install_mock_card(
+            &sys_drm,
+            &dev_dri,
+            &pci_root,
+            MockCardSpec {
+                card: "card1",
+                render: None,
+                pci_bus: "0000:02:00.0",
+                vendor: "0x17e9",
+                pci_class: "0x038000",
+                driver: "evdi",
+                boot_vga: false,
+                connectors: &[("DVI-I-1", "connected")],
+            },
+        );
+        let dangling_card = sys_drm.join("card2");
+        fs::create_dir_all(&dangling_card).expect("card2");
+        symlink(
+            tmp.path().join("missing/0000:03:00.0"),
+            dangling_card.join("device"),
+        )
+        .expect("dangling link");
+
+        let gpus = discover_seat_gpus_from_sysfs(&sys_drm, &dev_dri);
+        assert_eq!(gpus.len(), 3);
+        assert_eq!(gpus[0].candidate.vendor_id, None);
+        assert_eq!(gpus[0].candidate.pci_class, None);
+        assert_eq!(gpus[1].candidate.render_path, None);
+        assert_eq!(gpus[1].candidate.class(), kylver_core::GpuClass::DumbOnly);
+        assert_eq!(
+            gpus[2].candidate.pci_bus_id.as_deref(),
+            Some("0000:03:00.0")
+        );
+        assert_eq!(gpus[2].candidate.by_path, None);
+        assert_eq!(gpus[2].candidate.driver, "");
     }
 }

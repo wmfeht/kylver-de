@@ -9,25 +9,37 @@ impl<'a> ColonParts<'a> {
         Self(raw.split(':').map(str::trim).collect())
     }
 
-    fn join_pci_at(&self, idx: usize) -> Option<String> {
+    fn join_pci_at(&self, idx: usize) -> Option<(String, usize)> {
         let first = self.0.get(idx)?;
-        let bus = self.0.get(idx + 1)?;
-        let slot_fn = self.0.get(idx + 2)?;
-        let is_pci_tuple = ends_with_pci_domain(first.as_bytes()) && is_hex_len(bus.as_bytes(), 2);
-        if is_pci_tuple && starts_with_pci_slot_fn(slot_fn.as_bytes()) {
-            Some(format!("{first}:{bus}:{slot_fn}"))
-        } else {
-            None
+        let mut combined = (*first).to_owned();
+        let mut next = idx + 1;
+        while let Some(tail) = self.pci_tail(&combined, next) {
+            combined.push(':');
+            combined.push_str(tail.0);
+            combined.push(':');
+            combined.push_str(tail.1);
+            next += 2;
         }
+        (next > idx + 1).then_some((combined, next))
+    }
+
+    fn pci_tail(&self, prefix: &str, idx: usize) -> Option<(&'a str, &'a str)> {
+        if !ends_with_pci_domain(prefix.as_bytes()) {
+            return None;
+        }
+        let bus = self.0.get(idx)?;
+        let slot_fn = self.0.get(idx + 1)?;
+        let valid = is_hex_len(bus.as_bytes(), 2) && starts_with_pci_slot_fn(slot_fn.as_bytes());
+        valid.then_some((*bus, *slot_fn))
     }
 
     fn collect_devices(&self) -> Vec<String> {
         let mut devices = Vec::new();
         let mut idx = 0;
         while idx < self.0.len() {
-            if let Some(joined) = self.join_pci_at(idx) {
+            if let Some((joined, next)) = self.join_pci_at(idx) {
                 devices.push(joined);
-                idx += 3;
+                idx = next;
                 continue;
             }
             if !self.0[idx].is_empty() {
@@ -174,6 +186,15 @@ mod tests {
         assert_eq!(
             parse_drm_devices_env("0000:01:00.0, 0000:00:02.0"),
             vec!["0000:01:00.0", "0000:00:02.0"]
+        );
+        assert_eq!(
+            parse_drm_devices_env(
+                "/dev/dri/by-path/pci-0000:00:0d.0-pci-0000:01:00.0-card:/dev/dri/by-path/pci-0000:00:02.0-card"
+            ),
+            vec![
+                "/dev/dri/by-path/pci-0000:00:0d.0-pci-0000:01:00.0-card",
+                "/dev/dri/by-path/pci-0000:00:02.0-card",
+            ]
         );
         assert_eq!(parse_hex_sysfs_u32("0x8086\n"), Some(0x8086));
         assert_eq!(parse_hex_sysfs_u32("0X030200"), Some(0x030200));

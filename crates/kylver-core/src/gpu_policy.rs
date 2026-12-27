@@ -125,6 +125,7 @@ impl GpuCandidate {
     fn is_integrated_amd(&self) -> bool {
         let is_amd =
             self.vendor_id == Some(VENDOR_AMD) || self.driver_is_any(&["amdgpu", "radeon"]);
+        // Without a PCI device ID table, boot_vga is the only sysfs hint separating AMD APUs from dGPUs.
         is_amd && self.boot_vga
     }
 }
@@ -171,7 +172,7 @@ impl GpuSelectionPolicy {
         .into_iter()
         .flatten()
         .find_map(GpuDeviceSpec::parse)
-        .map(GpuDeviceSpec::into_owned);
+        .and_then(GpuDeviceSpec::into_spec);
         Self { primary, devices }
     }
 
@@ -182,20 +183,28 @@ impl GpuSelectionPolicy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct GpuDeviceSpec<'a>(&'a str);
+enum GpuDeviceSpec<'a> {
+    Auto,
+    Device(&'a str),
+}
 
 impl<'a> GpuDeviceSpec<'a> {
     fn parse(raw: &'a str) -> Option<Self> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_PRIMARY_GPU) {
+        if trimmed.is_empty() {
             None
+        } else if trimmed.eq_ignore_ascii_case(DEFAULT_PRIMARY_GPU) {
+            Some(Self::Auto)
         } else {
-            Some(Self(trimmed))
+            Some(Self::Device(trimmed))
         }
     }
 
-    fn into_owned(self) -> String {
-        self.0.to_owned()
+    fn into_spec(self) -> Option<String> {
+        match self {
+            Self::Auto => None,
+            Self::Device(spec) => Some(spec.to_owned()),
+        }
     }
 }
 
@@ -323,15 +332,19 @@ fn match_explicit_primary(
     eligible: &[usize],
     policy: &GpuSelectionPolicy,
 ) -> Option<usize> {
-    let spec = policy.primary.as_deref().and_then(GpuDeviceSpec::parse)?;
+    let spec = policy
+        .primary
+        .as_deref()
+        .and_then(GpuDeviceSpec::parse)
+        .and_then(GpuDeviceSpec::into_spec)?;
     let matching_render = eligible.iter().copied().find(|&idx| {
-        is_render_capable(classes[idx]) && candidate_matches_spec(&candidates[idx], spec.0)
+        is_render_capable(classes[idx]) && candidate_matches_spec(&candidates[idx], &spec)
     });
     matching_render.or_else(|| {
         eligible
             .iter()
             .copied()
-            .find(|&idx| candidate_matches_spec(&candidates[idx], spec.0))
+            .find(|&idx| candidate_matches_spec(&candidates[idx], &spec))
     })
 }
 
@@ -346,8 +359,8 @@ fn pick_internal_panel_gpu(
         .filter(|&idx| is_render_capable(classes[idx]) && candidates[idx].has_internal_panel)
         .min_by_key(|&idx| {
             (
-                std::cmp::Reverse(candidates[idx].connected_connectors.len()),
                 class_priority(classes[idx]),
+                std::cmp::Reverse(candidates[idx].connected_connectors.len()),
                 idx,
             )
         })
@@ -607,5 +620,51 @@ mod tests {
             devices: Vec::new(),
         };
         assert_eq!(absent_policy.select_primary(&candidates), Some(0));
+    }
+
+    #[test]
+    fn explicit_auto_override_stops_chain_before_saved_config() {
+        let candidates = [
+            TestGpu::INTEL.build(true, &["eDP-1"]),
+            TestGpu::NVIDIA.build(false, &["HDMI-A-1"]),
+        ];
+        let saved = GpuConfig {
+            primary: "0000:01:00.0".to_owned(),
+            ..GpuConfig::default()
+        };
+
+        let cli_auto = GpuSelectionPolicy::from_config_and_overrides(
+            &saved,
+            GpuPolicyOverrides {
+                cli_primary: Some("auto"),
+                env_primary: Some("dgpu"),
+                ..GpuPolicyOverrides::default()
+            },
+        );
+        assert_eq!(cli_auto.primary, None);
+        assert_eq!(cli_auto.select_primary(&candidates), Some(0));
+
+        let env_auto = GpuSelectionPolicy::from_config_and_overrides(
+            &saved,
+            GpuPolicyOverrides {
+                env_primary: Some("AUTO"),
+                env_devices: Some("/dev/dri/card1:/dev/dri/card0"),
+                ..GpuPolicyOverrides::default()
+            },
+        );
+        assert_eq!(env_auto.primary, None);
+        assert_eq!(env_auto.select_primary(&candidates), Some(0));
+    }
+
+    #[test]
+    fn internal_panel_tie_break_prefers_igpu_over_dgpu_with_more_outputs() {
+        let candidates = [
+            TestGpu::NVIDIA.build(false, &["eDP-1", "HDMI-A-1", "DP-1"]),
+            TestGpu::INTEL.build(true, &["eDP-1"]),
+        ];
+        assert_eq!(
+            GpuSelectionPolicy::default().select_primary(&candidates),
+            Some(1)
+        );
     }
 }

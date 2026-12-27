@@ -517,13 +517,14 @@ pub(super) fn reconcile_drm_outputs_for_resume(rt: &mut DrmRuntime, preserve_dpm
 }
 
 fn reconcile_drm_outputs_inner(rt: &mut DrmRuntime, force_probe: bool, preserve_dpms_off: bool) {
-    let discovered = match discover_connected_outputs(&rt.drm, force_probe) {
-        Ok(list) => list,
-        Err(err) => {
-            warn!(error = %err, "failed to probe DRM connectors during reconciliation");
-            return;
-        }
-    };
+    let discovered =
+        match discover_connected_outputs(&rt.drm, force_probe, rt.gpu_pci_slot.as_deref()) {
+            Ok(list) => list,
+            Err(err) => {
+                warn!(error = %err, "failed to probe DRM connectors during reconciliation");
+                return;
+            }
+        };
 
     let connected_by_handle: HashMap<connector::Handle, &DiscoveredConnector> = discovered
         .iter()

@@ -56,7 +56,7 @@ pub(super) fn check_multi_gpu(
     let has_nvidia_drm = nvidia_drm_dir.exists() || cards.iter().any(SysfsCard::is_nvidia);
 
     let mut checks = Vec::new();
-    if nvidia_drm_dir.exists() {
+    if has_nvidia_drm {
         checks.push(check_nvidia_modeset(&nvidia_drm_dir));
     }
     if !cards.is_empty() {
@@ -253,7 +253,7 @@ fn find_bound_secondary_framebuffers(
     let mut bound = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("fb") {
+        if !is_fb_node_name(&name) {
             continue;
         }
         let Some(bus) = symlink_basename(&entry.path().join("device")) else {
@@ -325,6 +325,10 @@ fn parse_card_index(name: &str) -> Option<u32> {
         return None;
     }
     suffix.parse().ok()
+}
+
+fn is_fb_node_name(name: &str) -> bool {
+    name.strip_prefix("fb").is_some_and(is_ascii_digits)
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -566,6 +570,9 @@ mod tests {
         let fb1 = sys_dir.join("class/graphics/fb1");
         fs::create_dir_all(&fb1).expect("fb1");
         symlink(&dgpu_dev, fb1.join("device")).expect("fb1 device link");
+        let fbcon = sys_dir.join("class/graphics/fbcon");
+        fs::create_dir_all(&fbcon).expect("fbcon");
+        symlink(&dgpu_dev, fbcon.join("device")).expect("fbcon device link");
 
         let icd_dir = tmp.path().join("icd");
         let intel_icd = write_icd(
@@ -593,7 +600,8 @@ mod tests {
 
         let fbdev = find(&checks, "hardware_seat.secondary_fbdev");
         assert_eq!(fbdev.status, CheckStatus::Warn);
-        assert!(fbdev.detail.as_deref().is_some_and(|d| d.contains("fb1")));
+        let fbdev_detail = fbdev.detail.as_deref().expect("fbdev detail");
+        assert!(fbdev_detail.contains("fb1") && !fbdev_detail.contains("fbcon"));
 
         let nvidia_icd = write_icd(&icd_dir, "nvidia_icd.json", "libGLX_nvidia.so.0");
         let checks_with_both = check_multi_gpu(&test_ctx(sys_dir), &[intel_icd, nvidia_icd]);

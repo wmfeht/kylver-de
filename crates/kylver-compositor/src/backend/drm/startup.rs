@@ -249,12 +249,7 @@ fn open_drm_hardware(
 ) -> anyhow::Result<(DrmHardwareSetup, DrmStartupNotifiers)> {
     let saved_monitors = MonitorConfigStore::load_default();
     let (dev, notifiers) = open_drm_device_and_nodes(config, &saved_monitors)?;
-    let mut discovered = discover_connected_outputs(&dev.drm, true)?;
-    if let Some(ref pci_bus_id) = dev.pci_bus_id {
-        for conn in &mut discovered {
-            conn.monitor_identity.gpu_pci_slot = Some(pci_bus_id.clone());
-        }
-    }
+    let discovered = discover_connected_outputs(&dev.drm, true, dev.pci_bus_id.as_deref())?;
     if discovered.is_empty() {
         bail!("no connected DRM output found");
     }
@@ -962,6 +957,7 @@ fn build_and_prime_drm_runtime(
         keyboard_leds: KeyboardLedTracker::new(),
         primary_node: inputs.hw.dev.primary_node,
         render_node: inputs.hw.dev.render_node,
+        gpu_pci_slot: inputs.hw.dev.pci_bus_id,
         async_flip_caps: inputs.hw.dev.async_flip_caps,
         frame_scheduling_mode_override: inputs.config.frame_scheduling,
         render_margin_us_override: inputs.config.render_margin_us,

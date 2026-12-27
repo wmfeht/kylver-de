@@ -55,6 +55,7 @@ impl DrmNodeId {
         AdapterDrmNodes::from_vk_properties(props).matches(*self)
     }
 }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VulkanAdapterPolicy {
     ExactDrmNode(DrmNodeId),
