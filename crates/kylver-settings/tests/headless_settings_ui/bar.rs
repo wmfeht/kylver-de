@@ -232,12 +232,19 @@ fn drag_tray_below_power(rt: &mut Panel, host: &InMemorySettingsHost) {
             "kylver.tray".to_owned(),
         ]
     );
+    assert!(
+        rt.inspect_state(|s| s.visible_status_banner().is_some()),
+        "reordering via drag must announce new position"
+    );
 }
 
 fn drop_media_in_empty_zone(
     rt: &mut Panel,
     host: &InMemorySettingsHost,
 ) -> kylver_services::BarLayoutConfig {
+    settle_drawer(rt);
+    click_control(rt, "bar-zone-card-left", "select Left zone");
+    settle_drawer(rt);
     let (m_x, m_y) = rt
         .runtime()
         .find("bar-widget-drag-kylver.media")
@@ -245,14 +252,19 @@ fn drop_media_in_empty_zone(
     let (cb_x, cb_y) = rt
         .runtime()
         .find("bar-zone-card-center_begin")
-        .expect("empty center_begin card");
+        .expect("empty center_begin zone button");
 
     begin_drag(rt, (m_x, m_y), (cb_x, cb_y), "bar dnd empty");
-    assert!(
-        rt.runtime()
-            .find("bar-zone-empty-drop-center_begin")
-            .is_some(),
-        "hovered empty zone must render highlighted empty-drop target cue"
+    assert_eq!(
+        rt.inspect_state(|s| {
+            s.bar_widget_drag
+                .active
+                .as_ref()
+                .and_then(|a| a.drop_target)
+                .map(|t| t.zone)
+        }),
+        Some(BarZone::CenterBegin),
+        "hovered empty zone in ZONES column must accept drop"
     );
     dispatch_pointer_button(rt, cb_x, cb_y, PointerButton::Primary, false);
     step_expect_frame(rt, "bar dnd empty drop");
@@ -262,19 +274,25 @@ fn drop_media_in_empty_zone(
         .bar
         .layout
         .expect("persisted layout after empty zone drop");
-    assert_eq!(
-        after_empty_drop.zone(BarZone::Left),
-        &["kylver.workspaces".to_owned()]
-    );
+    assert_eq!(after_empty_drop.zone(BarZone::Left), &["kylver.workspaces"]);
     assert_eq!(
         after_empty_drop.zone(BarZone::CenterBegin),
-        &["kylver.media".to_owned()]
+        &["kylver.media"]
+    );
+    assert_eq!(
+        rt.inspect_state(|s| (
+            s.bar_widget_drag.selected_zone,
+            s.bar_widget_drag.selected_widget_id.clone()
+        )),
+        (BarZone::CenterBegin, Some("kylver.media".to_owned()))
     );
 
     after_empty_drop
 }
 
 fn cancel_clock_drag_with_escape(rt: &mut Panel) {
+    click_control(rt, "bar-zone-card-center", "select Center zone");
+    drain_layout(rt, "bar dnd center zone layout");
     let (c_x, c_y) = rt
         .runtime()
         .find("bar-widget-drag-kylver.clock")
@@ -282,7 +300,7 @@ fn cancel_clock_drag_with_escape(rt: &mut Panel) {
     let (ce_x, ce_y) = rt
         .runtime()
         .find("bar-zone-card-center_end")
-        .expect("center_end card");
+        .expect("center_end zone button");
 
     begin_drag(rt, (c_x, c_y), (ce_x, ce_y), "bar dnd esc");
     assert!(rt.inspect_state(|s| s.bar_widget_drag.is_dragging()));
@@ -356,10 +374,13 @@ fn drop_clock_over_nav_rail(rt: &mut Panel) {
 }
 
 fn move_audio_with_fallback_button(rt: &mut Panel, host: &InMemorySettingsHost) {
+    click_control(rt, "bar-zone-card-right", "select Right zone");
+    drain_layout(rt, "bar fallback right zone layout");
+    click_control(rt, "bar-widget-drag-kylver.audio", "select audio widget");
     let (bx, by) = rt
         .runtime()
-        .find("bar-zone-right-0-down")
-        .expect("right-0 down button");
+        .find("bar-selected-move-down")
+        .expect("selected widget move down button");
     dispatch_pointer_button(rt, bx, by, PointerButton::Primary, true);
     step_expect_frame(rt, "bar fallback btn down");
     assert!(
@@ -410,7 +431,7 @@ fn bar_widget_drag_survives_same_page_nav_click_and_bar_reset() {
     step_expect_frame(&mut rt, "post-floating frame");
     settle_drawer(&mut rt);
     drain_layout(&mut rt, "post-floating drain layout frame");
-    drag_to_left(&mut rt, "kylver.media", "post-nav");
+    drag_to_left(&mut rt, BarZone::Right, "kylver.media", "post-nav");
     drain_layout(&mut rt, "post-nav drain layout frame");
     assert_eq!(
         host.shell_config()
@@ -424,21 +445,19 @@ fn bar_widget_drag_survives_same_page_nav_click_and_bar_reset() {
     click_control(&mut rt, "bar-layout-reset", "bar widget layout reset");
     drain_layout(&mut rt, "bar reset drain layout frame");
     assert_zone_rects(&mut rt, "after bar-layout-reset");
-    let after_layout_reset = host.shell_config().bar;
-    assert_eq!(
-        after_layout_reset.layout,
-        Some(kylver_settings::default_bar_layout())
+    let after = host.shell_config().bar;
+    assert_eq!(after.layout, Some(kylver_settings::default_bar_layout()));
+    assert!(after.floating && after.position == BarPosition::Bottom);
+    assert!(after.background == BarBackgroundMode::Glassy);
+    assert!(
+        (after.floating_margin_x - 20.0).abs() < 1e-4
+            && (after.floating_margin_y - 12.0).abs() < 1e-4
     );
-    assert!(after_layout_reset.floating);
-    assert_eq!(after_layout_reset.position, BarPosition::Bottom);
-    assert_eq!(after_layout_reset.background, BarBackgroundMode::Glassy);
-    assert!((after_layout_reset.floating_margin_x - 20.0).abs() < 1e-4);
-    assert!((after_layout_reset.floating_margin_y - 12.0).abs() < 1e-4);
     assert_eq!(
         host.reset_defaults_calls(),
         vec![Some("bar_layout".to_owned())]
     );
-    drag_to_left(&mut rt, "kylver.clock", "post-reset");
+    drag_to_left(&mut rt, BarZone::Center, "kylver.clock", "post-reset");
 
     assert_eq!(
         host.shell_config()
@@ -455,7 +474,13 @@ fn bar_widget_drag_survives_same_page_nav_click_and_bar_reset() {
     );
 }
 
-fn drag_to_left(rt: &mut Panel, widget: &str, context: &str) {
+fn drag_to_left(rt: &mut Panel, source_zone: BarZone, widget: &str, context: &str) {
+    click_control(
+        rt,
+        &format!("bar-zone-card-{}", source_zone.key()),
+        &format!("{context} select zone"),
+    );
+    drain_layout(rt, &format!("{context} zone layout"));
     let handle = rt
         .runtime()
         .find(&format!("bar-widget-drag-{widget}"))

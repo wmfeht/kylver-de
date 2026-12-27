@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::{DISABLED_OPACITY, body_font, control_border, small_medium_font};
 use kylver_kit::{IconName, KylverLook};
-use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Placement, popover};
 
 use crate::state::SettingsState;
@@ -49,6 +49,7 @@ struct Menu<'a> {
     id: String,
     title: String,
     toggle_key: String,
+    placement: Placement,
 }
 
 impl Menu<'_> {
@@ -82,9 +83,13 @@ impl Menu<'_> {
             .focusable(!disabled)
             .disabled(disabled)
             .child(
-                el().grow(1.0)
-                    .center()
-                    .child(text(current).font(body_font(look)).color(ink).a11y_hidden()),
+                row().grow(1.0).min_w(0.0).items_center().child(
+                    text(current)
+                        .font(body_font(look))
+                        .color(ink)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
             )
             .child(look.icon_el(IconName::ChevronDown, 14.0, ink));
 
@@ -142,7 +147,7 @@ impl Menu<'_> {
                     .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
                         s.open_choice = None;
                         on_pick(s, tx);
-                        tx.focus(anchor.clone(), true);
+                        tx.return_focus(anchor.clone(), true);
                     })
                     .child(
                         text(opt.label)
@@ -163,6 +168,7 @@ impl Menu<'_> {
             id: id_str,
             title: title_str,
             toggle_key,
+            placement,
         } = self;
         let kit = &look.kit;
         let c = &kit.c;
@@ -203,23 +209,16 @@ impl Menu<'_> {
         };
         surface = surface.fill(opaque_fill).border(1.0, border);
 
-        popover::anchored(
-            kit,
-            surface,
-            &toggle_key,
-            Placement::BottomEnd,
-            look.space.xs,
-        )
+        popover::anchored(kit, surface, &toggle_key, placement, look.space.xs)
     }
 }
 
-#[must_use]
-pub fn choice_menu(
+fn build_menu(
     state: &SettingsState,
     look: &KylverLook,
     spec: ChoiceSpec,
-    menu_layer: &mut Vec<El>,
-) -> El {
+    placement: Placement,
+) -> (El, Option<El>) {
     let ChoiceSpec {
         id,
         title,
@@ -237,13 +236,32 @@ pub fn choice_menu(
         id: id_str,
         title: title_str,
         toggle_key,
+        placement,
     };
     let toggle = menu.toggle(current, disabled, is_open);
-    if is_open {
-        menu_layer.push(menu.popover(options));
-    }
+    let popover = is_open.then(|| menu.popover(options));
+    (toggle, popover)
+}
 
+#[must_use]
+pub fn choice_menu(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: ChoiceSpec,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let (toggle, popover) = build_menu(state, look, spec, Placement::BottomEnd);
+    menu_layer.extend(popover);
     toggle
+}
+
+#[must_use]
+pub fn choice_menu_start_parts(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: ChoiceSpec,
+) -> (El, Option<El>) {
+    build_menu(state, look, spec, Placement::BottomStart)
 }
 
 #[must_use]

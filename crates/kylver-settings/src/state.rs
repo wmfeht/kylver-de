@@ -33,6 +33,7 @@ use crate::watcher::ConfigChange;
 
 mod appearance;
 mod bar;
+pub(crate) use bar::builtin_bar_widget_label;
 mod bluetooth;
 mod devices;
 mod displays;

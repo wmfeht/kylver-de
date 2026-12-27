@@ -25,6 +25,8 @@ mod appearance_effects;
 mod appearance_wallpaper;
 #[path = "headless_settings_ui/bar.rs"]
 mod bar;
+#[path = "headless_settings_ui/bar_editor.rs"]
+mod bar_editor;
 #[path = "headless_settings_ui/bar_reset.rs"]
 mod bar_reset;
 #[path = "headless_settings_ui/bluetooth.rs"]
