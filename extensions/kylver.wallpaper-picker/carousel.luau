@@ -465,11 +465,11 @@ local function build_empty_footer_buttons(can_choose: boolean, can_open: boolean
 			key = "wp-empty-close",
 			label = "Close",
 			variant = "default",
-			bg = "surface.base",
+			bg = "surface.bar",
 			color = "text.strong",
 			border_width = 1,
 			border_color = "text.muted",
-			min_width = 68,
+			min_width = 76,
 			on_press = "close_picker",
 		}),
 	}
@@ -482,7 +482,7 @@ local function build_empty_footer_buttons(can_choose: boolean, can_open: boolean
 				label = "Open Folder",
 				icon = "folder-open",
 				variant = if open_primary then "primary" else "default",
-				bg = if open_primary then "surface.accent" else "surface.base",
+				bg = if open_primary then "surface.accent" else "surface.bar",
 				color = if open_primary then "text.inverse" else "text.strong",
 				border_width = if open_primary then nil else 1,
 				border_color = if open_primary then nil else "text.muted",
@@ -526,8 +526,8 @@ local function render_empty_state(state: WallpaperPickerState, modal_ctx: any, m
 
 	local body = ui.col({
 		key = "wp-empty-body",
-		padding = { top = 19, right = 21, bottom = 18, left = 21 },
-		gap = 14,
+		padding = { top = 20, right = 21, bottom = 20, left = 21 },
+		gap = 16,
 		align = "stretch",
 	}, {
 		ui.col({
@@ -583,13 +583,13 @@ local function render_empty_state(state: WallpaperPickerState, modal_ctx: any, m
 	local footer_r = math.max(0, card_r - 1)
 	local footer_buttons = build_empty_footer_buttons(can_choose, can_open)
 	local min_row_w = (if #footer_buttons == 3 then 390 elseif #footer_buttons == 2 then 250 else 110) * font_scale
-		+ 36
+		+ 44
 	local footer = if card_w >= min_row_w
 		then ui.row({
 			key = "wp-empty-actions",
 			bg = "surface.bar",
 			corners = { 0, 0, footer_r, footer_r },
-			padding = { top = 12, right = 17, bottom = 11, left = 17 },
+			padding = { top = 14, right = 21, bottom = 13, left = 21 },
 			gap = 8,
 			align = "center",
 			justify = "end",
@@ -598,7 +598,7 @@ local function render_empty_state(state: WallpaperPickerState, modal_ctx: any, m
 			key = "wp-empty-actions",
 			bg = "surface.bar",
 			corners = { 0, 0, footer_r, footer_r },
-			padding = { top = 12, right = 17, bottom = 11, left = 17 },
+			padding = { top = 14, right = 21, bottom = 13, left = 21 },
 			gap = 8,
 			align = "end",
 		}, footer_buttons)

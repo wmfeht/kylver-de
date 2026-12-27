@@ -16,8 +16,7 @@ struct LayoutCase {
     fira_code: bool,
 }
 
-fn wallpaper_harness(case: &LayoutCase) -> HeadlessHarness {
-    let extensions_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+fn wallpaper_harness_in(case: &LayoutCase, extensions_dir: PathBuf) -> HeadlessHarness {
     let config = HarnessConfig {
         mode: HarnessMode::Offline(FixtureProfile::Rich),
         extensions_dir: Some(extensions_dir),
@@ -44,6 +43,11 @@ fn wallpaper_harness(case: &LayoutCase) -> HeadlessHarness {
     harness
 }
 
+fn wallpaper_harness(case: &LayoutCase) -> HeadlessHarness {
+    let extensions_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
+    wallpaper_harness_in(case, extensions_dir)
+}
+
 fn rect_of(h: &HeadlessHarness, suffix: &str, case_name: &str) -> [f32; 4] {
     h.element_rect(&format!("{WP}{suffix}"))
         .unwrap_or_else(|| panic!("{case_name}: missing {suffix}"))
@@ -67,6 +71,9 @@ fn assert_empty_geometry(h: &HeadlessHarness, case: &LayoutCase) -> [f32; 4] {
     let path_box = rect_of(h, "empty-path-box", case.name);
     let divider = rect_of(h, "empty-divider", case.name);
     let close = rect_of(h, "empty-close", case.name);
+    let trailing = h
+        .element_rect(&format!("{WP}empty-choose"))
+        .unwrap_or(close);
 
     assert_contained(panel, [0.0, 0.0, case.size.0, case.size.1], case.name);
     assert_contained(body, panel, case.name);
@@ -75,10 +82,18 @@ fn assert_empty_geometry(h: &HeadlessHarness, case: &LayoutCase) -> [f32; 4] {
     assert_contained(path_box, body, case.name);
     assert_contained(divider, panel, case.name);
     assert_contained(close, panel, case.name);
+    assert_contained(trailing, panel, case.name);
     assert!(copy[1] >= label[1] + label[3] - 0.5, "{}", case.name);
     assert!(path_box[1] >= copy[1] + copy[3] - 0.5, "{}", case.name);
     assert!(divider[1] >= body[1] + body[3] - 0.5, "{}", case.name);
     assert!(close[1] >= divider[1] + divider[3] - 0.5, "{}", case.name);
+    let path_right = path_box[0] + path_box[2];
+    let trailing_right = trailing[0] + trailing[2];
+    assert!(
+        (trailing_right - path_right).abs() <= 0.5,
+        "{}: trailing action right={trailing_right} != path box right={path_right}",
+        case.name
+    );
     panel
 }
 
@@ -233,5 +248,65 @@ fn empty_wallpaper_modal_layout_holds_for_rounded_square_narrow_and_scaled_text(
     ];
     for case in &cases {
         assert_empty_layout(case);
+    }
+}
+
+fn stubbed_both_actions_dir() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().expect("temp extensions dir");
+    let src =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/kylver.wallpaper-picker");
+    let dst = tmp.path().join("kylver.wallpaper-picker");
+    std::fs::create_dir_all(&dst).expect("create extension dir");
+    for name in ["card.luau", "carousel.luau", "manifest.toml"] {
+        std::fs::copy(src.join(name), dst.join(name)).expect("copy extension file");
+    }
+    let init = std::fs::read_to_string(src.join("init.luau")).expect("read init.luau");
+    let stub = r#"local ok, result = true, {
+		dirs = { "~/Pictures/Wallpapers" },
+		user_dirs = { "~/Pictures/Wallpapers" },
+		primary_dir = "~/Pictures/Wallpapers",
+		can_choose_image = true,
+		can_open_folder = true,
+	}"#;
+    let patched = init.replace("local ok, result = pcall(shell.theme.wallpaper_dirs)", stub);
+    assert_ne!(patched, init, "expected wallpaper_dirs call in init.luau");
+    std::fs::write(dst.join("init.luau"), patched).expect("write patched init.luau");
+    tmp
+}
+
+#[test]
+fn empty_wallpaper_both_actions_align_right_edge() {
+    let ext_dir = stubbed_both_actions_dir();
+    let cases = [
+        LayoutCase {
+            name: "both-rounded-inter",
+            size: (1440.0, 900.0),
+            roundness: 1.0,
+            base_size: 12.0,
+            fira_code: false,
+        },
+        LayoutCase {
+            name: "both-scaled-15-inter",
+            size: (1440.0, 900.0),
+            roundness: 1.0,
+            base_size: 15.0,
+            fira_code: false,
+        },
+        LayoutCase {
+            name: "both-scaled-15-fira",
+            size: (1440.0, 900.0),
+            roundness: 0.0,
+            base_size: 15.0,
+            fira_code: true,
+        },
+    ];
+    for case in &cases {
+        let h = wallpaper_harness_in(case, ext_dir.path().to_path_buf());
+        let panel = assert_empty_geometry(&h, case);
+        let open = rect_of(&h, "empty-open-folder", case.name);
+        let choose = rect_of(&h, "empty-choose", case.name);
+        assert_contained(open, panel, case.name);
+        assert_contained(choose, panel, case.name);
+        assert_empty_borders_and_corners(&h, panel, case);
     }
 }
