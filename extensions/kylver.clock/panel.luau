@@ -369,7 +369,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 	local hero_children: { ViewNode } = {
 		ui.text(hero_title, {
 			key = "clock-panel-hero-title",
-			font_size = 16,
+			font_size = 17,
 			font_weight = "bold",
 			color = "text.strong",
 			wrap = true,
@@ -387,7 +387,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 			ui.progress({
 				key = "clock-year-progress",
 				fraction = year_fraction,
-				height = 5,
+				height = 6,
 				color = "accent",
 			})
 		)
@@ -422,7 +422,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 		}, {
 			ui.text(month_title, {
 				key = "clock-month-title-text",
-				font_size = 14,
+				font_size = 15,
 				font_weight = "semibold",
 				color = "text.strong",
 				align = "center",
@@ -453,7 +453,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 				justify = "center",
 			}, {
 				ui.text(label, {
-					font_size = 11,
+					font_size = 11.5,
 					font_weight = "semibold",
 					color = "text.base",
 					align = "center",
@@ -481,7 +481,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 				ui.box({
 					key = "clock-iso-w-" .. tostring(row),
 					width = week_col_w,
-					height = 30,
+					height = 34,
 					align = "center",
 					justify = "center",
 				}, {
@@ -503,14 +503,14 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 			local cell_props: ContainerProps = {
 				key = string.format("clock-day-%04d-%02d-%02d", cy, cm, cd),
 				flex = 1,
-				height = 30,
+				height = 34,
 				radius = 6,
 				align = "center",
 				justify = "center",
 			}
 
 			local text_props: TextProps = {
-				font_size = 12,
+				font_size = 13,
 				font_weight = if is_today then "bold" else "normal",
 				align = "center",
 			}
@@ -536,7 +536,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 	local day_grid = ui.grid({
 		key = "clock-calendar-grid",
 		columns = 7,
-		row_gap = 4,
+		row_gap = 6,
 		col_gap = 4,
 		flex = 1,
 	}, day_cells)
@@ -562,7 +562,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 			on_press = "toggle_week_start",
 		}, {
 			ui.text("W", {
-				font_size = 11,
+				font_size = 11.5,
 				font_weight = "bold",
 				color = "text.base",
 				align = "center",
@@ -589,7 +589,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 				ui.col({
 					key = "clock-week-col",
 					width = week_col_w,
-					gap = 4,
+					gap = 6,
 				}, week_cells),
 				ui.box({
 					key = "clock-week-divider",
@@ -622,7 +622,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 	return ui.col({
 		key = "kylver.clock.panel",
 		gap = 10,
-		padding = { v = 12, h = 14 },
+		padding = { v = 2, h = 2 },
 		on_key = "panel_key",
 		on_wheel = "panel_wheel",
 	}, sections)

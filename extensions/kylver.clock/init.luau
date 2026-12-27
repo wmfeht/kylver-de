@@ -184,7 +184,7 @@ local function format_display(state: ClockState, vertical: boolean): string
 	end
 
 	if snap.date_short ~= "" then
-		return snap.date_short .. "  " .. time_str
+		return snap.date_short .. " " .. time_str
 	end
 	return time_str
 end
@@ -454,7 +454,7 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 		})
 		local balance_line = ui.box({ width = 2 })
 		local text_box = ui.box({
-			padding = { v = 6, h = 0 },
+			padding = { v = 0, h = 0 },
 			align = "center",
 			justify = "center",
 		}, lines)

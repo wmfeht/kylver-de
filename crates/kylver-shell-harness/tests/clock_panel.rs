@@ -91,7 +91,7 @@ fn assert_grid(elements: &[ElementInfo], show_iso_weeks: bool) {
     for (i, cell) in cells.iter().enumerate() {
         near(cell.rect[0], x + (i % 7) as f32 * (width + 4.0));
         near(cell.rect[2], width);
-        near(cell.rect[3], 30.0);
+        near(cell.rect[3], 34.0);
         centered_label(elements, cell);
     }
 
@@ -112,8 +112,8 @@ fn assert_grid(elements: &[ElementInfo], show_iso_weeks: bool) {
             let week_cell = element(elements, &format!("luau:kylver.clock:clock-iso-w-{row}"));
             near(week_cell.rect[0], week_col.rect[0]);
             near(week_cell.rect[2], week_col.rect[2]);
-            near(week_cell.rect[1], gy + row as f32 * 34.0);
-            near(week_cell.rect[3], 30.0);
+            near(week_cell.rect[1], gy + row as f32 * 40.0);
+            near(week_cell.rect[3], 34.0);
             centered_label(elements, week_cell);
         }
     } else {

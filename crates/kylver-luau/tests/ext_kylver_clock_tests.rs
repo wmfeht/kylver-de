@@ -971,7 +971,7 @@ fn preserves_bar_format_cycling_vertical_rendering_and_toggle_seconds() {
 
     // Default mode: date_time
     let bar0 = render_bar_ok(&mut mgr, &mon);
-    assert_eq!(first_text(&bar0).as_deref(), Some("Wed Dec 10  09:42"));
+    assert_eq!(first_text(&bar0).as_deref(), Some("Wed Dec 10 09:42"));
 
     // Each vertical line is measured and centered independently.
     let mut mon_vert = mon.clone();
@@ -995,14 +995,14 @@ fn preserves_bar_format_cycling_vertical_rendering_and_toggle_seconds() {
     dispatch_ok(&mut mgr, "cycle_mode", Value::Null);
     assert_eq!(
         first_text(&render_bar_ok(&mut mgr, &mon)).as_deref(),
-        Some("Wed Dec 10  09:42")
+        Some("Wed Dec 10 09:42")
     );
 
     // Middle-click action `toggle_seconds` enables seconds and persists patch.
     dispatch_ok(&mut mgr, "toggle_seconds", Value::Null);
     assert_eq!(
         first_text(&render_bar_ok(&mut mgr, &mon)).as_deref(),
-        Some("Wed Dec 10  09:42:15")
+        Some("Wed Dec 10 09:42:15")
     );
     let patches = bridge.with_state(|s| s.config_patches.clone());
     assert!(patches.contains(&json!({ "show_seconds": true })));
@@ -1010,7 +1010,7 @@ fn preserves_bar_format_cycling_vertical_rendering_and_toggle_seconds() {
     // Existing IPC actions `refresh`, `cycle_mode`, `status` preserved.
     let refreshed = ipc_ok(&mut mgr, "refresh", vec![]);
     assert_eq!(refreshed["ok"], json!(true));
-    assert_eq!(refreshed["text"], json!("Wed Dec 10  09:42:15"));
+    assert_eq!(refreshed["text"], json!("Wed Dec 10 09:42:15"));
 
     let cycled = ipc_ok(&mut mgr, "cycle_mode", vec![]);
     assert_eq!(cycled["ok"], json!(true));
