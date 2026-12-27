@@ -368,7 +368,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 
 	local hero_heading = ui.col({
 		key = "clock-panel-hero-heading",
-		gap = 6,
+		gap = 13,
 	}, {
 		ui.text(hero_title, {
 			key = "clock-panel-hero-title",
@@ -400,7 +400,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 
 	local hero = ui.col({
 		key = "clock-panel-hero",
-		gap = 16,
+		gap = 9,
 		tooltip = "Click to jump back to today (t)",
 		on_press = "jump_today",
 	}, hero_children)
@@ -486,7 +486,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 				ui.box({
 					key = "clock-iso-w-" .. tostring(row),
 					width = week_col_w,
-					height = 34,
+					height = 33,
 					align = "center",
 					justify = "center",
 				}, {
@@ -508,7 +508,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 			local cell_props: ContainerProps = {
 				key = string.format("clock-day-%04d-%02d-%02d", cy, cm, cd),
 				flex = 1,
-				height = 34,
+				height = 33,
 				radius = 6,
 				align = "center",
 				justify = "center",
@@ -541,7 +541,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 	local day_grid = ui.grid({
 		key = "clock-calendar-grid",
 		columns = 7,
-		row_gap = 6,
+		row_gap = 4,
 		col_gap = 4,
 		flex = 1,
 	}, day_cells)
@@ -594,7 +594,7 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 				ui.col({
 					key = "clock-week-col",
 					width = week_col_w,
-					gap = 6,
+					gap = 4,
 				}, week_cells),
 				ui.box({
 					key = "clock-week-divider",
