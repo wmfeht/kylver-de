@@ -5,6 +5,8 @@ local Panel = require("panel")
 
 type TrayItemEntry = Panel.TrayItemEntry
 type MenuStackFrame = Panel.MenuStackFrame
+type InlineMenuState = Panel.InlineMenuState
+type NavStop = Panel.NavStop
 
 type TrayState = {
 	items: { TrayItemEntry },
@@ -22,6 +24,16 @@ type TrayState = {
 	menu_item_title: string?,
 	menu_root: any,
 	menu_stack: { MenuStackFrame },
+	menu_focus_id: number?,
+	expanded_item_key: string?,
+	expanded_item_id: string?,
+	expanded_item_title: string?,
+	expanded_menu_root: any,
+	expanded_submenu_ids: { number },
+	focus_kind: ("app" | "menu")?,
+	focus_app_key: string?,
+	focus_menu_id: number?,
+	return_label: string?,
 }
 
 local SHELL_OWNED_TRAY_IDS: { [string]: boolean } = {
@@ -230,6 +242,17 @@ local function resolve_config_id(state: TrayState, target_id: string, explicit_i
 	return nil
 end
 
+local function clear_inline_menu(state: TrayState)
+	state.expanded_item_key = nil
+	state.expanded_item_id = nil
+	state.expanded_item_title = nil
+	state.expanded_menu_root = nil
+	state.expanded_submenu_ids = {}
+	state.focus_kind = nil
+	state.focus_app_key = nil
+	state.focus_menu_id = nil
+end
+
 local function clear_menu_state(state: TrayState)
 	state.popup_mode = nil
 	state.saw_host_panel_open = false
@@ -239,6 +262,8 @@ local function clear_menu_state(state: TrayState)
 	state.menu_item_title = nil
 	state.menu_root = nil
 	state.menu_stack = {}
+	state.menu_focus_id = nil
+	clear_inline_menu(state)
 end
 
 local function close_active_popup(state: TrayState)
@@ -247,6 +272,322 @@ local function close_active_popup(state: TrayState)
 	if prev_mode ~= nil then
 		pcall(shell.ui.close_popup, prev_mode)
 	end
+end
+
+local function inline_state_of(state: TrayState): InlineMenuState
+	return {
+		item_key = state.expanded_item_key,
+		item_id = state.expanded_item_id,
+		item_title = state.expanded_item_title,
+		root = state.expanded_menu_root,
+		expanded_submenu_ids = state.expanded_submenu_ids,
+		focus_kind = state.focus_kind,
+		focus_app_key = state.focus_app_key,
+		focus_menu_id = state.focus_menu_id,
+		return_label = state.return_label,
+	}
+end
+
+local function first_enabled_menu_id(entries: { Panel.TrayMenuEntry }): number?
+	for _, entry in ipairs(entries) do
+		if entry.visible ~= false and entry.is_separator ~= true and entry.enabled ~= false then
+			local label = Panel.clean_label(entry.label)
+			local has_sub = type(entry.children) == "table" and #entry.children > 0
+			if label ~= "" or has_sub then
+				return entry.id
+			end
+		end
+	end
+	return nil
+end
+
+local function find_menu_entry(entries: { Panel.TrayMenuEntry }, target_id: number): Panel.TrayMenuEntry?
+	for _, entry in ipairs(entries) do
+		if entry.id == target_id then
+			return entry
+		end
+		if type(entry.children) == "table" then
+			local found = find_menu_entry(entry.children :: { Panel.TrayMenuEntry }, target_id)
+			if found ~= nil then
+				return found
+			end
+		end
+	end
+	return nil
+end
+
+local function find_submenu_index(ids: { number }, target_id: number): number?
+	for idx, id in ipairs(ids) do
+		if id == target_id then
+			return idx
+		end
+	end
+	return nil
+end
+
+local function expand_inline_app(
+	state: TrayState,
+	item_key: string,
+	target_id: string,
+	title: string,
+	focus_first: boolean
+): (boolean, string?)
+	local ok, tree = pcall(shell.tray.open_dbusmenu, target_id)
+	if not ok or type(tree) ~= "table" then
+		return false, nil
+	end
+	state.expanded_item_key = item_key
+	state.expanded_item_id = target_id
+	state.expanded_item_title = title
+	state.expanded_menu_root = tree
+	state.expanded_submenu_ids = {}
+	if focus_first then
+		local first_id = first_enabled_menu_id(Panel.extract_children(tree))
+		if first_id ~= nil then
+			state.focus_kind = "menu"
+			state.focus_app_key = item_key
+			state.focus_menu_id = first_id
+			return true, "tray-inline-menu-item:" .. tostring(first_id)
+		end
+	end
+	state.focus_kind = "app"
+	state.focus_app_key = item_key
+	state.focus_menu_id = nil
+	return true, "tray-manage-row:" .. item_key
+end
+
+local function toggle_inline_submenu(state: TrayState, menu_id: number, focus_first: boolean): (boolean, string?)
+	if state.expanded_menu_root == nil then
+		return false, nil
+	end
+	local entry = find_menu_entry(Panel.extract_children(state.expanded_menu_root), menu_id)
+	if entry == nil or type(entry.children) ~= "table" or #entry.children == 0 then
+		return false, nil
+	end
+	local existing = find_submenu_index(state.expanded_submenu_ids, menu_id)
+	if existing ~= nil then
+		while #state.expanded_submenu_ids >= existing do
+			table.remove(state.expanded_submenu_ids)
+		end
+		state.focus_kind = "menu"
+		state.focus_app_key = state.expanded_item_key
+		state.focus_menu_id = menu_id
+		return true, "tray-inline-menu-item:" .. tostring(menu_id)
+	end
+	table.insert(state.expanded_submenu_ids, menu_id)
+	if focus_first then
+		local first_id = first_enabled_menu_id(entry.children :: { Panel.TrayMenuEntry })
+		if first_id ~= nil then
+			state.focus_kind = "menu"
+			state.focus_app_key = state.expanded_item_key
+			state.focus_menu_id = first_id
+			return true, "tray-inline-menu-item:" .. tostring(first_id)
+		end
+	end
+	state.focus_kind = "menu"
+	state.focus_app_key = state.expanded_item_key
+	state.focus_menu_id = menu_id
+	return true, "tray-inline-menu-item:" .. tostring(menu_id)
+end
+
+local function find_current_stop_index(state: TrayState, stops: { NavStop }): number?
+	if state.focus_kind == "menu" and state.focus_menu_id ~= nil then
+		for idx, stop in ipairs(stops) do
+			if stop.kind == "menu" and stop.menu_id == state.focus_menu_id then
+				return idx
+			end
+		end
+	elseif state.focus_kind == "app" and state.focus_app_key ~= nil then
+		for idx, stop in ipairs(stops) do
+			if stop.kind == "app" and stop.app_key == state.focus_app_key then
+				return idx
+			end
+		end
+	end
+	return nil
+end
+
+local function apply_focus_stop(state: TrayState, stop: NavStop): string
+	state.focus_kind = stop.kind
+	state.focus_app_key = stop.app_key
+	state.focus_menu_id = stop.menu_id
+	return stop.key
+end
+
+local function handle_manage_key(state: TrayState, key: string): (boolean, string?)
+	local managed = filter_managed_items(state.items, state.hide_shell_owned)
+	local stops = Panel.build_nav_stops(managed, inline_state_of(state))
+	local cur_idx = find_current_stop_index(state, stops)
+
+	if key == "ArrowDown" or key == "ArrowUp" then
+		if #stops == 0 then
+			return false, nil
+		end
+		local next_idx = if cur_idx == nil
+			then (if key == "ArrowDown" then 1 else #stops)
+			elseif key == "ArrowDown" then math.min(#stops, cur_idx + 1)
+			else math.max(1, cur_idx - 1)
+		return true, apply_focus_stop(state, stops[next_idx])
+	end
+
+	if key == "ArrowLeft" or key == "Escape" then
+		if #state.expanded_submenu_ids > 0 then
+			local popped = table.remove(state.expanded_submenu_ids)
+			state.focus_kind = "menu"
+			state.focus_app_key = state.expanded_item_key
+			state.focus_menu_id = popped
+			return true, "tray-inline-menu-item:" .. tostring(popped)
+		end
+		if type(state.expanded_item_key) == "string" and state.expanded_item_key ~= "" then
+			local app_key = state.expanded_item_key
+			clear_inline_menu(state)
+			state.focus_kind = "app"
+			state.focus_app_key = app_key
+			return true, "tray-manage-row:" .. app_key
+		end
+		return false, nil
+	end
+
+	if key == "ArrowRight" then
+		if cur_idx == nil then
+			if #stops > 0 then
+				return true, apply_focus_stop(state, stops[1])
+			end
+			return false, nil
+		end
+		local stop = stops[cur_idx]
+		if stop.kind == "app" and stop.has_menu then
+			if state.expanded_item_key == stop.app_key and state.expanded_menu_root ~= nil then
+				local first_id = first_enabled_menu_id(Panel.extract_children(state.expanded_menu_root))
+				if first_id ~= nil then
+					state.focus_kind = "menu"
+					state.focus_app_key = stop.app_key
+					state.focus_menu_id = first_id
+					return true, "tray-inline-menu-item:" .. tostring(first_id)
+				end
+				return true, stop.key
+			end
+			local expanded, reveal = expand_inline_app(state, stop.app_key, stop.app_id, stop.app_title, true)
+			if expanded then
+				return true, reveal
+			end
+			return true, stop.key
+		elseif stop.kind == "menu" and stop.has_submenu and stop.menu_id ~= nil then
+			if find_submenu_index(state.expanded_submenu_ids, stop.menu_id) ~= nil then
+				local entry = find_menu_entry(Panel.extract_children(state.expanded_menu_root), stop.menu_id)
+				if entry ~= nil and type(entry.children) == "table" then
+					local first_id = first_enabled_menu_id(entry.children :: { Panel.TrayMenuEntry })
+					if first_id ~= nil then
+						state.focus_kind = "menu"
+						state.focus_menu_id = first_id
+						return true, "tray-inline-menu-item:" .. tostring(first_id)
+					end
+				end
+				return true, stop.key
+			end
+			local toggled, reveal = toggle_inline_submenu(state, stop.menu_id, true)
+			if toggled then
+				return true, reveal
+			end
+		end
+		return false, nil
+	end
+
+	if key == "Enter" or key == "Space" then
+		if cur_idx == nil then
+			return false, nil
+		end
+		local stop = stops[cur_idx]
+		if stop.kind == "app" then
+			if stop.only_menu then
+				local expanded, reveal = expand_inline_app(state, stop.app_key, stop.app_id, stop.app_title, true)
+				return expanded, reveal
+			end
+			close_active_popup(state)
+			pcall(shell.tray.activate, stop.app_id, 0, 0)
+			return true, nil
+		elseif stop.kind == "menu" and stop.menu_id ~= nil then
+			if stop.has_submenu then
+				local toggled, reveal = toggle_inline_submenu(state, stop.menu_id, true)
+				return toggled, reveal
+			end
+			local target = state.expanded_item_id
+			if type(target) == "string" and target ~= "" then
+				pcall(shell.tray.click_menu_item, target, stop.menu_id)
+			end
+			close_active_popup(state)
+			return true, nil
+		end
+	end
+
+	return false, nil
+end
+
+local function handle_dbusmenu_key(state: TrayState, key: string): (boolean, string?)
+	local entries = Panel.current_children(state.menu_root, state.menu_stack)
+	local ids: { number } = {}
+	for _, entry in ipairs(entries) do
+		if entry.visible ~= false and entry.is_separator ~= true and entry.enabled ~= false then
+			local label = Panel.clean_label(entry.label)
+			local has_sub = type(entry.children) == "table" and #entry.children > 0
+			if label ~= "" or has_sub then
+				table.insert(ids, entry.id)
+			end
+		end
+	end
+
+	if key == "ArrowLeft" or key == "Escape" then
+		if #state.menu_stack > 0 then
+			local frame = table.remove(state.menu_stack)
+			if frame ~= nil then
+				state.menu_focus_id = frame.menu_id
+				return true, "tray-menu-item:" .. tostring(frame.menu_id)
+			end
+		end
+		return false, nil
+	end
+
+	if key == "ArrowDown" or key == "ArrowUp" then
+		if #ids == 0 then
+			return false, nil
+		end
+		local cur: number? = nil
+		for i, id in ipairs(ids) do
+			if id == state.menu_focus_id then
+				cur = i
+				break
+			end
+		end
+		local next_i = if cur == nil
+			then (if key == "ArrowDown" then 1 else #ids)
+			elseif key == "ArrowDown" then math.min(#ids, cur + 1)
+			else math.max(1, cur - 1)
+		state.menu_focus_id = ids[next_i]
+		return true, "tray-menu-item:" .. tostring(ids[next_i])
+	end
+
+	if (key == "ArrowRight" or key == "Enter" or key == "Space") and state.menu_focus_id ~= nil then
+		local menu_id = state.menu_focus_id
+		local label, children = Panel.find_submenu(entries, menu_id)
+		if children ~= nil then
+			table.insert(state.menu_stack, {
+				menu_id = menu_id,
+				label = label or "",
+				children = children,
+			})
+			local first_id = first_enabled_menu_id(children)
+			state.menu_focus_id = first_id
+			return true, if first_id ~= nil then "tray-menu-item:" .. tostring(first_id) else nil
+		end
+		if key ~= "ArrowRight" and type(state.menu_item_id) == "string" then
+			pcall(shell.tray.click_menu_item, state.menu_item_id, menu_id)
+			clear_menu_state(state)
+			pcall(shell.ui.close_popup, "dbusmenu")
+			return true, nil
+		end
+	end
+
+	return false, nil
 end
 
 local function open_item_menu(
@@ -279,6 +620,7 @@ local function open_item_menu(
 		state.menu_item_title = title
 		state.menu_root = tree
 		state.menu_stack = {}
+		state.menu_focus_id = first_enabled_menu_id(Panel.extract_children(tree))
 		local ok_open, res = pcall(shell.ui.open_popup, "dbusmenu", monitor)
 		if not ok_open or (type(res) == "table" and (res :: any).visible == false) then
 			clear_menu_state(state)
@@ -313,6 +655,16 @@ function M.init(ctx: InitCtx): TrayState
 		menu_item_title = nil,
 		menu_root = nil,
 		menu_stack = {},
+		menu_focus_id = nil,
+		expanded_item_key = nil,
+		expanded_item_id = nil,
+		expanded_item_title = nil,
+		expanded_menu_root = nil,
+		expanded_submenu_ids = {},
+		focus_kind = nil,
+		focus_app_key = nil,
+		focus_menu_id = nil,
+		return_label = nil,
 	}
 
 	shell.on("bar.unmounted")
@@ -347,6 +699,18 @@ function M.on_event(state: TrayState, topic: string, payload: JsonValue): boolea
 			if not still_exists then
 				clear_menu_state(state)
 				pcall(shell.ui.close_popup, "dbusmenu")
+			end
+		end
+		if type(state.expanded_item_id) == "string" then
+			local still_exists = false
+			for _, item in ipairs(state.items) do
+				if Panel.target_id(item) == state.expanded_item_id and not is_passive(item) then
+					still_exists = true
+					break
+				end
+			end
+			if not still_exists then
+				clear_inline_menu(state)
 			end
 		end
 		return true
@@ -495,18 +859,59 @@ function M.render_panel(state: TrayState, panel_ctx: PanelCtx): ViewNode
 			state.menu_stack,
 			panel_ctx,
 			state.menu_config_id,
-			is_pinned
+			is_pinned,
+			state.menu_focus_id
 		)
 	end
 
 	local managed = filter_managed_items(state.items, state.hide_shell_owned)
-	return Panel.render_manage(managed, state.pinned, state.hidden, panel_ctx)
+	return Panel.render_manage(managed, state.pinned, state.hidden, panel_ctx, inline_state_of(state))
 end
 
-function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
+function M.on_action(state: TrayState, action_id: string, payload: JsonValue): (boolean?, string?)
 	local p: { [string]: any } = if type(payload) == "table" then payload :: { [string]: any } else {}
 
-	if action_id == "hover_change" then
+	if action_id == "opened_from" then
+		state.return_label = if type(p.label) == "string" and p.label ~= "" then p.label else nil
+		return true, nil
+	elseif action_id == "key" then
+		local key = if type(p.key) == "string" then p.key else ""
+		if state.popup_mode == "dbusmenu" and state.menu_root ~= nil then
+			return handle_dbusmenu_key(state, key)
+		end
+		return handle_manage_key(state, key)
+	elseif action_id == "inline_toggle_app" then
+		local item_key = if type(p.key) == "string" then p.key else ""
+		local target_id = if type(p.id) == "string" then p.id else ""
+		local title = if type(p.title) == "string" then p.title else target_id
+		if item_key == "" or target_id == "" then
+			return false, nil
+		end
+		if state.expanded_item_key == item_key then
+			clear_inline_menu(state)
+			state.focus_kind = "app"
+			state.focus_app_key = item_key
+			return true, "tray-manage-row:" .. item_key
+		end
+		return expand_inline_app(state, item_key, target_id, title, true)
+	elseif action_id == "inline_toggle_submenu" then
+		if type(p.menu_id) == "number" then
+			return toggle_inline_submenu(state, p.menu_id, true)
+		end
+		return false, nil
+	elseif action_id == "inline_focus_item" then
+		if p.kind == "app" and type(p.key) == "string" then
+			state.focus_kind = "app"
+			state.focus_app_key = p.key
+			state.focus_menu_id = nil
+			return true, "tray-manage-row:" .. p.key
+		elseif p.kind == "menu" and type(p.menu_id) == "number" then
+			state.focus_kind = "menu"
+			state.focus_menu_id = p.menu_id
+			return true, "tray-inline-menu-item:" .. tostring(p.menu_id)
+		end
+		return false, nil
+	elseif action_id == "hover_change" then
 		local mon = if type(p.monitor) == "string" then p.monitor else "primary"
 		state.hovered_by_monitor[mon] = p.hovered == true
 	elseif action_id == "drawer_page" and type(p.monitor) == "string" and type(p.pages) == "number" and p.pages > 1 then
@@ -527,6 +932,7 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 				then p.monitor
 				else nil
 			clear_menu_state(state)
+			state.return_label = nil
 			state.popup_mode = "manage"
 			local ok_open, res = pcall(shell.ui.open_popup, "manage", monitor)
 			if not ok_open or (type(res) == "table" and (res :: any).visible == false) then
@@ -539,7 +945,7 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 	elseif action_id == "item_activate" then
 		local target_id = tostring(p.id or "")
 		if target_id == "" then
-			return
+			return false, nil
 		end
 		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= ""
 			then p.monitor
@@ -562,7 +968,7 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 	elseif action_id == "item_context_menu" then
 		local target_id = tostring(p.id or "")
 		if target_id == "" then
-			return
+			return false, nil
 		end
 		local monitor: string? = if type(p.monitor) == "string" and p.monitor ~= ""
 			then p.monitor
@@ -583,7 +989,7 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 	elseif action_id == "item_scroll" then
 		local target_id = tostring(p.id or "")
 		if target_id == "" then
-			return
+			return false, nil
 		end
 		local orientation = "vertical"
 		local delta = 0
@@ -626,10 +1032,14 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 		end
 	elseif action_id == "menu_click_item" then
 		local menu_id = p.menu_id
-		if type(menu_id) == "number" and type(state.menu_item_id) == "string" then
-			pcall(shell.tray.click_menu_item, state.menu_item_id, menu_id)
-			clear_menu_state(state)
-			pcall(shell.ui.close_popup, "dbusmenu")
+		if type(menu_id) == "number" then
+			local target = if type(state.menu_item_id) == "string" and state.menu_item_id ~= ""
+				then state.menu_item_id
+				else state.expanded_item_id
+			if type(target) == "string" and target ~= "" then
+				pcall(shell.tray.click_menu_item, target, menu_id)
+				close_active_popup(state)
+			end
 		end
 	elseif action_id == "menu_toggle_pin" then
 		local item_id = p.id
@@ -676,6 +1086,7 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue)
 			})
 		end
 	end
+	return nil, nil
 end
 
 return M

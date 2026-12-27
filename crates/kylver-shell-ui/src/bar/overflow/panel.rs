@@ -418,15 +418,24 @@ fn activate_overflow_item(
         OverflowActionKind::OpenPanel => {
             let spec = target.card_spec(
                 ext_id,
-                ((330.0, 420.0), target.bar_thickness),
+                ((360.0, 420.0), target.bar_thickness),
                 &host.anchors,
             );
             let mut guard = host
                 .popups
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = guard.request_popout(PopoutKind::Card(spec), false, Instant::now());
+            let _ = guard.replace_with_return(PopoutKind::Card(spec), None, Instant::now());
             drop(guard);
+            dispatch_ext_payload(
+                &host.extensions,
+                ext_id,
+                "opened_from",
+                serde_json::json!({
+                    "id": super::BAR_OVERFLOW_OWNER_ID,
+                    "label": "More Bar Items",
+                }),
+            );
             host.dispatcher
                 .dispatch(ShellAction::ShowPanel(LUAU_PANEL_SURFACE_ID.to_owned()));
         }
@@ -434,7 +443,16 @@ fn activate_overflow_item(
 }
 
 fn dispatch_ext_action(extensions: &Arc<Mutex<ExtensionManager>>, ext_id: &str, action: &str) {
+    dispatch_ext_payload(extensions, ext_id, action, serde_json::json!({}));
+}
+
+fn dispatch_ext_payload(
+    extensions: &Arc<Mutex<ExtensionManager>>,
+    ext_id: &str,
+    action: &str,
+    payload: serde_json::Value,
+) {
     if let Ok(Some(handle)) = crate::luau_renderer::try_extension_handle(extensions, ext_id) {
-        let _ = handle.try_dispatch_action(action, serde_json::json!({}));
+        let _ = handle.try_dispatch_action(action, payload);
     }
 }

@@ -267,6 +267,7 @@ pub fn compute_popup_rect(
 #[derive(Clone, Debug, Default)]
 pub struct PopupCoordinator {
     active: Option<ActivePopout>,
+    return_popout: Option<Box<ActivePopout>>,
     bar_targets: Vec<BarHitTarget>,
 }
 
@@ -303,6 +304,38 @@ impl PopupCoordinator {
         self.active
             .as_ref()
             .map(|a| (a.kind.owner_id().to_owned(), a.content_panel_id.clone()))
+    }
+
+    #[must_use]
+    pub fn return_popout_owner(&self) -> Option<&str> {
+        self.return_popout.as_ref().map(|prev| prev.kind.owner_id())
+    }
+
+    pub fn replace_with_return(
+        &mut self,
+        kind: PopoutKind,
+        content_panel_id: Option<String>,
+        now: Instant,
+    ) -> PopoutTransition {
+        let normalized_content = content_panel_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty() && id != kind.owner_id());
+        let active = build_active_popout(kind, normalized_content, now);
+        let prev = self.active.replace(active.clone());
+        self.return_popout = prev.as_ref().map(|p| Box::new(p.clone()));
+        match prev {
+            Some(previous) => PopoutTransition::Replaced {
+                previous_owner: previous.kind.owner_id().to_owned(),
+                active,
+            },
+            None => PopoutTransition::Opened { active },
+        }
+    }
+
+    pub fn pop_return_popout(&mut self) -> Option<ActivePopout> {
+        let restored = *self.return_popout.take()?;
+        self.active = Some(restored.clone());
+        Some(restored)
     }
 
     #[must_use]
@@ -345,9 +378,13 @@ impl PopupCoordinator {
         if let Some(prev) = self.active.take() {
             let prev_owner = prev.kind.owner_id().to_owned();
             if toggle_if_same && prev.matches_content(&next_owner, normalized_content.as_deref()) {
+                self.return_popout = None;
                 return PopoutTransition::ToggledOff {
                     previous_owner: prev_owner,
                 };
+            }
+            if prev_owner != next_owner {
+                self.return_popout = None;
             }
             let active = build_active_popout(kind, normalized_content, now);
             self.active = Some(active.clone());
@@ -357,6 +394,7 @@ impl PopupCoordinator {
             };
         }
 
+        self.return_popout = None;
         let active = build_active_popout(kind, normalized_content, now);
         self.active = Some(active.clone());
         PopoutTransition::Opened { active }
@@ -395,11 +433,13 @@ impl PopupCoordinator {
     }
 
     pub fn dismiss(&mut self) -> Option<ActivePopout> {
+        self.return_popout = None;
         self.active.take()
     }
 
     pub fn dismiss_if_owner(&mut self, owner_id: &str) -> bool {
         if self.active_popout_owner() == Some(owner_id) {
+            self.return_popout = None;
             self.active = None;
             true
         } else {
@@ -418,6 +458,7 @@ impl PopupCoordinator {
                     && (req == ext_id || active.content_panel_id.as_deref() == Some(req)))
         });
         if matches {
+            self.return_popout = None;
             self.active = None;
             true
         } else {
@@ -431,6 +472,7 @@ impl PopupCoordinator {
             .as_ref()
             .is_some_and(|a| a.kind.monitor_global_id() == Some(monitor_global_id))
         {
+            self.return_popout = None;
             self.active.take()
         } else {
             None

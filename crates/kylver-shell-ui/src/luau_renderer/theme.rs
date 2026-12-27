@@ -51,6 +51,7 @@ pub fn resolve_color(token: &str, look: &KylverLook) -> Color {
         "border.subtle" | "border.muted" => look.border_subtle,
         "border.strong" => c.border_strong,
         "border.accent" => look.border_accent,
+        "border.focus" => look.kit.c.border_focus,
         "border.danger" => look.border_danger,
         "text" | "text.base" | "fg" | "foreground" => look.text_base,
         "text.strong" | "text.primary" => look.text_strong,
@@ -151,6 +152,10 @@ pub fn resolve_named_icon(name: &str) -> Option<IconName> {
         "moon" | "dark" => Some(IconName::Moon),
         "refresh" | "reload" => Some(IconName::Refresh),
         "alert-triangle" | "warn" => Some(IconName::Warning),
+        "gamepad" => Some(IconName::Gamepad2),
+        "tray" | "grid" => Some(IconName::Launcher),
+        "return" => Some(IconName::CornerDownLeft),
+        "back" => Some(IconName::ArrowLeft),
         _ => None,
     }
 }

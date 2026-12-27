@@ -15,7 +15,7 @@ use crate::view_node::ViewNode;
 
 use super::{DEFAULT_BAR_RENDER_WAIT, ExtensionHandle};
 use crate::ext_runtime::callbacks::{
-    IpcRequest, Update, apply_update_to_instance, finish_callback,
+    IpcRequest, Update, apply_key_action_to_instance, apply_update_to_instance, finish_callback,
 };
 use crate::ext_runtime::events::deliver_event_to_instance;
 use crate::ext_runtime::modal::{modal_hook_on_instance, open_outcome};
@@ -307,29 +307,48 @@ impl ExtensionHandle {
         }
     }
 
+    fn try_run_update<T>(
+        &self,
+        timeout_reason: &str,
+        default: T,
+        run: impl FnOnce(&mut ExtensionInstance, Duration, Duration) -> Result<T, LuauError>,
+    ) -> Result<T, LuauError> {
+        let Some(_guard) = self.try_acquire_in_flight() else {
+            return Ok(default);
+        };
+        let Ok(mut ext) = self.instance.try_lock() else {
+            return Ok(default);
+        };
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let outcome = run(&mut ext, self.interrupt_budget, self.wall_budget);
+            self.record_update_health(&ext, timeout_reason, &outcome);
+            outcome
+        }));
+        self.unwrap_runtime_result("on_action", res)
+    }
+
     pub fn try_dispatch_action(
         &self,
         action_id: &str,
         payload: serde_json::Value,
     ) -> Result<bool, LuauError> {
-        let Some(_guard) = self.try_acquire_in_flight() else {
-            return Ok(false);
-        };
-        let Ok(mut ext) = self.instance.try_lock() else {
-            return Ok(false);
-        };
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            let outcome = apply_update_to_instance(
-                &mut ext,
-                &self.id,
-                Update::Action(action_id, payload),
-                self.interrupt_budget,
-                self.wall_budget,
-            );
-            self.record_update_health(&ext, &format!("action '{action_id}' timed out"), &outcome);
-            outcome
-        }));
-        self.unwrap_runtime_result("on_action", res).map(|()| true)
+        self.try_run_update(
+            &format!("action '{action_id}' timed out"),
+            false,
+            |ext, b, wb| {
+                apply_update_to_instance(ext, &self.id, Update::Action(action_id, payload), b, wb)
+                    .map(|()| true)
+            },
+        )
+    }
+
+    pub fn try_dispatch_key_with_reveal(
+        &self,
+        payload: serde_json::Value,
+    ) -> Result<(bool, Option<String>), LuauError> {
+        self.try_run_update("action 'key' timed out", (false, None), |ext, b, wb| {
+            apply_key_action_to_instance(ext, &self.id, payload, (b, wb))
+        })
     }
 
     pub fn on_config_changed(&self, new_config: serde_json::Value) -> Result<(), LuauError> {
@@ -645,16 +664,16 @@ impl ExtensionHandle {
         Some(ViewNode::stale_badge(&self.id, &reason))
     }
 
-    fn record_update_health(
+    fn record_update_health<T>(
         &self,
         ext: &ExtensionInstance,
         timeout_reason: &str,
-        res: &Result<(), LuauError>,
+        res: &Result<T, LuauError>,
     ) {
         let mut health = self.lock_health();
         health.sync_from(ext);
         match res {
-            Ok(()) if matches!(ext.status, ExtensionStatus::Active) => {
+            Ok(_) if matches!(ext.status, ExtensionStatus::Active) => {
                 health.clear_stale();
             }
             Err(LuauError::InterruptTimeout { .. }) => {

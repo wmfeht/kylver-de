@@ -8,7 +8,7 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use kylver_protocol::ipc::CaptureEventPayload;
 use kylver_services::{
     BrightnessBackend, ClockSnapshot, DisplayBrightnessInfo, Fcitx5Group, Fcitx5InputMethod,
-    Fcitx5Snapshot, ServiceHub, TrayItem, TraySnapshot, TrayStatus,
+    Fcitx5Snapshot, ServiceHub, TrayItem, TrayMenuItem, TraySnapshot, TrayStatus,
 };
 
 mod audio;
@@ -93,6 +93,7 @@ pub fn apply_fixture(
     hub.network().set_snapshot(build_network_snapshot(profile));
     hub.power().set_snapshot(build_power_snapshot(profile));
     hub.tray().set_snapshot(build_tray_snapshot(profile));
+    apply_tray_menus_fixture(hub, profile);
     hub.bluetooth()
         .set_snapshot(build_bluetooth_snapshot(profile));
     let _ = hub.media().set_players(build_media_players(profile), true);
@@ -326,6 +327,84 @@ fn build_tray_snapshot(profile: FixtureProfile) -> TraySnapshot {
         available: true,
         watcher_hosted: true,
         items,
+    }
+}
+
+fn menu_leaf(id: i32, label: &str, icon_name: Option<&str>) -> TrayMenuItem {
+    menu_submenu(id, label, icon_name, Vec::new())
+}
+
+fn menu_submenu(
+    id: i32,
+    label: &str,
+    icon_name: Option<&str>,
+    children: Vec<TrayMenuItem>,
+) -> TrayMenuItem {
+    TrayMenuItem {
+        id,
+        label: label.to_owned(),
+        enabled: true,
+        visible: true,
+        icon_name: icon_name.map(str::to_owned),
+        toggle_type: None,
+        toggle_state: None,
+        is_separator: false,
+        children,
+    }
+}
+
+fn apply_tray_menus_fixture(hub: &ServiceHub, profile: FixtureProfile) {
+    let tray = hub.tray();
+    tray.clear_offline_menus();
+    if matches!(profile, FixtureProfile::Minimal) {
+        return;
+    }
+
+    let simple_menu = |title: &str| {
+        menu_submenu(
+            0,
+            "",
+            None,
+            vec![
+                menu_leaf(1, &format!("Open {title}"), None),
+                menu_leaf(2, "Preferences", Some("settings")),
+                menu_leaf(3, "Quit", None),
+            ],
+        )
+    };
+
+    for (id, title) in [
+        ("discord", "Discord"),
+        ("obs", "OBS Studio"),
+        ("steam", "Steam"),
+        ("syncthing", "Syncthing"),
+        ("tailscale", "Tailscale"),
+    ] {
+        tray.set_offline_menu(id, simple_menu(title));
+    }
+
+    if matches!(profile, FixtureProfile::Stress) {
+        tray.set_offline_menu(
+            "dropbox",
+            menu_submenu(
+                0,
+                "",
+                None,
+                vec![
+                    menu_leaf(1, "Open Dropbox folder", Some("folder")),
+                    menu_submenu(
+                        2,
+                        "Pause syncing",
+                        Some("pause"),
+                        vec![
+                            menu_leaf(21, "30 minutes", None),
+                            menu_leaf(22, "1 hour", None),
+                            menu_leaf(23, "Until tomorrow", None),
+                        ],
+                    ),
+                ],
+            ),
+        );
     }
 }
 

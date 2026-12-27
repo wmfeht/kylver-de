@@ -245,6 +245,8 @@ mod watcher;
 
 struct TrayServiceInner {
     snapshot: RwLock<TraySnapshot>,
+    offline_menus: RwLock<HashMap<String, TrayMenuItem>>,
+    offline_menu_clicks: RwLock<Vec<(String, i32)>>,
     connection: AsyncMutex<Option<Connection>>,
     icon_dirs: Vec<PathBuf>,
     icon_cache_dir: PathBuf,
@@ -266,6 +268,8 @@ impl TrayService {
         Self {
             inner: Arc::new(TrayServiceInner {
                 snapshot: RwLock::new(TraySnapshot::default()),
+                offline_menus: RwLock::new(HashMap::new()),
+                offline_menu_clicks: RwLock::new(Vec::new()),
                 connection: AsyncMutex::new(None),
                 icon_dirs,
                 icon_cache_dir,
@@ -288,6 +292,46 @@ impl TrayService {
             .snapshot
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+    }
+
+    pub fn set_offline_menu(&self, id_or_key: impl Into<String>, menu: TrayMenuItem) {
+        self.inner
+            .offline_menus
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id_or_key.into(), menu);
+    }
+
+    pub fn clear_offline_menus(&self) {
+        self.inner
+            .offline_menus
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    #[must_use]
+    pub fn take_offline_menu_clicks(&self) -> Vec<(String, i32)> {
+        std::mem::take(
+            &mut *self
+                .inner
+                .offline_menu_clicks
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn find_offline_menu(&self, item: &TrayItem, requested: &str) -> Option<TrayMenuItem> {
+        let menus = self
+            .inner
+            .offline_menus
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        menus
+            .get(requested)
+            .or_else(|| menus.get(&item.service_key))
+            .or_else(|| menus.get(&item.id))
+            .cloned()
     }
 
     pub fn start(
@@ -376,10 +420,18 @@ impl TrayService {
 
     pub async fn open_dbusmenu(&self, id: &str) -> Result<TrayMenuItem, ServiceError> {
         let item = self.find_item(id)?;
+        let maybe_conn = self.inner.connection.lock().await.clone();
+        let Some(conn) = maybe_conn else {
+            if let Some(menu) = self.find_offline_menu(&item, id) {
+                return Ok(menu);
+            }
+            return Err(ServiceError::Dbus(
+                "tray D-Bus session is not connected".to_owned(),
+            ));
+        };
         let menu_path = item
             .menu_path
             .ok_or_else(|| ServiceError::Dbus(format!("tray item '{id}' has no DBusMenu path")))?;
-        let conn = self.connection().await?;
         let proxy = Proxy::new(&conn, item.bus_name, menu_path, DBUSMENU_INTERFACE)
             .await
             .map_err(|e| ServiceError::Dbus(e.to_string()))?;
@@ -397,10 +449,23 @@ impl TrayService {
 
     pub async fn click_menu_item(&self, id: &str, menu_id: i32) -> Result<(), ServiceError> {
         let item = self.find_item(id)?;
+        let maybe_conn = self.inner.connection.lock().await.clone();
+        let Some(conn) = maybe_conn else {
+            if self.find_offline_menu(&item, id).is_some() {
+                self.inner
+                    .offline_menu_clicks
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((id.to_owned(), menu_id));
+                return Ok(());
+            }
+            return Err(ServiceError::Dbus(
+                "tray D-Bus session is not connected".to_owned(),
+            ));
+        };
         let menu_path = item
             .menu_path
             .ok_or_else(|| ServiceError::Dbus(format!("tray item '{id}' has no DBusMenu path")))?;
-        let conn = self.connection().await?;
         let proxy = Proxy::new(&conn, item.bus_name, menu_path, DBUSMENU_INTERFACE)
             .await
             .map_err(|e| ServiceError::Dbus(e.to_string()))?;
