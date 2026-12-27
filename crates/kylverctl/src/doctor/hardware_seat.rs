@@ -8,15 +8,19 @@ use serde_json::Value;
 use super::{CheckStatus, DoctorCheck, DoctorContext, push_unique};
 
 pub(super) fn check_hardware_seat(ctx: &DoctorContext) -> Vec<DoctorCheck> {
-    vec![
+    let (valid_icds, invalid_explicit) =
+        collect_valid_vulkan_icds(&ctx.vulkan_icd_dirs, ctx.vk_icd_filenames.as_deref());
+    let mut checks = vec![
         check_drm_devices(&ctx.dri_dir),
-        check_vulkan_icds(&ctx.vulkan_icd_dirs, ctx.vk_icd_filenames.as_deref()),
+        format_vulkan_icd_check(&ctx.vulkan_icd_dirs, &valid_icds, &invalid_explicit),
         check_seat_provider(
             &ctx.systemd_seats_dir,
             &ctx.seatd_socket_path,
             ctx.libseat_backend.as_deref(),
         ),
-    ]
+    ];
+    checks.extend(super::multi_gpu::check_multi_gpu(ctx, &valid_icds));
+    checks
 }
 
 #[derive(Default)]
@@ -183,12 +187,22 @@ fn collect_directory_icds(dir: &Path, valid_manifests: &mut Vec<PathBuf>) {
     }
 }
 
-fn check_vulkan_icds(icd_dirs: &[PathBuf], vk_icd_filenames: Option<&str>) -> DoctorCheck {
+fn collect_valid_vulkan_icds(
+    icd_dirs: &[PathBuf],
+    vk_icd_filenames: Option<&str>,
+) -> (Vec<PathBuf>, Vec<String>) {
     let (mut valid_manifests, invalid_explicit) = explicit_icds(vk_icd_filenames);
     for dir in icd_dirs {
         collect_directory_icds(dir, &mut valid_manifests);
     }
+    (valid_manifests, invalid_explicit)
+}
 
+fn format_vulkan_icd_check(
+    icd_dirs: &[PathBuf],
+    valid_manifests: &[PathBuf],
+    invalid_explicit: &[String],
+) -> DoctorCheck {
     let valid_list: Vec<String> = valid_manifests
         .iter()
         .map(|p| p.display().to_string())
@@ -229,7 +243,7 @@ fn check_vulkan_icds(icd_dirs: &[PathBuf], vk_icd_filenames: Option<&str>) -> Do
         };
     }
 
-    missing_vulkan_icds(icd_dirs, &invalid_explicit)
+    missing_vulkan_icds(icd_dirs, invalid_explicit)
 }
 
 fn missing_vulkan_icds(icd_dirs: &[PathBuf], invalid_explicit: &[String]) -> DoctorCheck {

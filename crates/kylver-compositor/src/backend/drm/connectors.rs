@@ -15,6 +15,7 @@ use smithay::{
 };
 use tracing::{debug, warn};
 
+pub(super) use super::gpu_discovery::choose_primary_drm_gpu;
 use super::modes::{DrmModeCandidate, build_mode_summaries, select_best_mode};
 use crate::edid::{EdidHdrCapabilities, ParsedEdid, parse_edid};
 
@@ -479,6 +480,7 @@ fn build_monitor_identity(
             manufacture_year: parsed.manufacture_year,
             edid_hash: parsed.edid_hash,
             mst_path,
+            gpu_pci_slot: None,
             connector_name: connector_name.to_owned(),
             edid_valid: true,
         },

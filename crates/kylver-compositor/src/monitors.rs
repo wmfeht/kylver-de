@@ -8,6 +8,7 @@ use std::{
 
 pub use kylver_gpu::TearingPolicy;
 pub use kylver_protocol::ipc::VrrMode;
+pub use kylver_tokens::{GpuConfig, SecondaryCopyMode};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -106,6 +107,8 @@ impl SavedMonitorConfig {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct MonitorsFile {
+    #[serde(default, skip_serializing_if = "GpuConfig::is_default")]
+    gpu: GpuConfig,
     #[serde(default)]
     monitors: Vec<SavedMonitorConfig>,
 }
@@ -113,6 +116,7 @@ struct MonitorsFile {
 #[derive(Clone, Debug)]
 pub struct MonitorConfigStore {
     path: Option<PathBuf>,
+    gpu: GpuConfig,
     entries: Vec<SavedMonitorConfig>,
 }
 
@@ -202,6 +206,7 @@ impl MonitorConfigStore {
             Some(path) => Self::load_from_path(path),
             None => Self {
                 path: None,
+                gpu: GpuConfig::default(),
                 entries: Vec::new(),
             },
         }
@@ -210,25 +215,27 @@ impl MonitorConfigStore {
     #[must_use]
     pub fn load_from_path(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let entries = Self::load_entries(&path);
+        let (gpu, entries) = Self::load_file(&path);
         Self {
             path: Some(path),
+            gpu,
             entries,
         }
     }
 
-    fn load_entries(path: &Path) -> Vec<SavedMonitorConfig> {
+    fn load_file(path: &Path) -> (GpuConfig, Vec<SavedMonitorConfig>) {
         let mut entries = Vec::new();
         let Ok(raw) = fs::read_to_string(path) else {
-            return entries;
+            return (GpuConfig::default(), entries);
         };
         let parsed = match toml::from_str::<MonitorsFile>(&raw) {
             Ok(parsed) => parsed,
             Err(err) => {
                 warn!(path = %path.display(), error = %err, "failed to parse monitors.toml; ignoring persisted monitor config");
-                return entries;
+                return (GpuConfig::default(), entries);
             }
         };
+        let gpu = parsed.gpu.normalized();
         for mut cfg in parsed.monitors {
             match cfg.normalize_connectors() {
                 Ok(()) => {}
@@ -244,13 +251,14 @@ impl MonitorConfigStore {
             }
             upsert_entry(&mut entries, cfg);
         }
-        entries
+        (gpu, entries)
     }
 
     #[must_use]
-    pub const fn in_memory() -> Self {
+    pub fn in_memory() -> Self {
         Self {
             path: None,
+            gpu: GpuConfig::default(),
             entries: Vec::new(),
         }
     }
@@ -258,6 +266,24 @@ impl MonitorConfigStore {
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    #[must_use]
+    pub const fn gpu_config(&self) -> &GpuConfig {
+        &self.gpu
+    }
+
+    pub fn set_gpu_config(&mut self, gpu: GpuConfig) {
+        self.gpu = gpu.normalized();
+    }
+
+    pub fn set_gpu_config_and_save(&mut self, gpu: GpuConfig) -> anyhow::Result<GpuConfig> {
+        let normalized = gpu.normalized();
+        if let Some(ref path) = self.path {
+            write_monitors_file(path, &normalized, &self.entries)?;
+        }
+        self.gpu = normalized.clone();
+        Ok(normalized)
     }
 
     #[must_use]
@@ -288,33 +314,43 @@ impl MonitorConfigStore {
         }
 
         if let Some(ref path) = self.path {
-            let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-            if let Some(dir) = parent {
-                fs::create_dir_all(dir)?;
-            }
-            let dir = parent.unwrap_or_else(|| Path::new("."));
             let mut next_entries = self.entries.clone();
             upsert_entry(&mut next_entries, cfg);
-            let file = MonitorsFile {
-                monitors: next_entries.clone(),
-            };
-            let serialized = toml::to_string_pretty(&file)?;
-            let seq = NEXT_MONITORS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = dir.join(format!(".monitors.toml.tmp.{}.{seq}", std::process::id()));
-            if let Err(err) = fs::write(&tmp_path, serialized) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
-            if let Err(err) = fs::rename(&tmp_path, path) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err.into());
-            }
+            write_monitors_file(path, &self.gpu, &next_entries)?;
             self.entries = next_entries;
         } else {
             upsert_entry(&mut self.entries, cfg);
         }
         Ok(())
     }
+}
+
+fn write_monitors_file(
+    path: &Path,
+    gpu: &GpuConfig,
+    entries: &[SavedMonitorConfig],
+) -> anyhow::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir)?;
+    }
+    let dir = parent.unwrap_or_else(|| Path::new("."));
+    let file = MonitorsFile {
+        gpu: gpu.clone(),
+        monitors: entries.to_vec(),
+    };
+    let serialized = toml::to_string_pretty(&file)?;
+    let seq = NEXT_MONITORS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".monitors.toml.tmp.{}.{seq}", std::process::id()));
+    if let Err(err) = fs::write(&tmp_path, serialized) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 #[must_use]
@@ -723,5 +759,58 @@ refresh_mhz = 120000
                 .width,
             Some(1920)
         );
+    }
+
+    #[test]
+    fn gpu_section_omitted_when_default_and_preserved_on_monitor_saves() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("monitors.toml");
+        let mut store = MonitorConfigStore::load_from_path(&path);
+        assert!(store.gpu_config().is_default());
+
+        store
+            .upsert_and_save(SavedMonitorConfig {
+                name: "eDP-1".to_owned(),
+                width: Some(1920),
+                height: Some(1080),
+                ..SavedMonitorConfig::default()
+            })
+            .expect("save default gpu monitors.toml");
+        let raw_default = fs::read_to_string(&path).expect("read default monitors.toml");
+        assert!(
+            !raw_default.contains("[gpu]"),
+            "default GpuConfig must omit [gpu] section:\n{raw_default}"
+        );
+
+        let custom_gpu = GpuConfig {
+            primary: "0000:00:02.0".to_owned(),
+            devices: vec!["/dev/dri/by-path/pci-0000:00:02.0-card".to_owned()],
+            secondary_copy_mode: SecondaryCopyMode::GpuBlit,
+            allow_dormant_secondary: false,
+            dormant_teardown_delay_ms: 8000,
+        };
+        let saved = store
+            .set_gpu_config_and_save(custom_gpu.clone())
+            .expect("save custom gpu config");
+        assert_eq!(saved, custom_gpu);
+
+        // Saving a display layout must preserve the non-default [gpu] section.
+        store
+            .upsert_and_save(SavedMonitorConfig {
+                name: "HDMI-A-1".to_owned(),
+                width: Some(2560),
+                height: Some(1440),
+                ..SavedMonitorConfig::default()
+            })
+            .expect("save second monitor");
+        let raw_with_gpu = fs::read_to_string(&path).expect("read monitors.toml with gpu");
+        assert!(
+            raw_with_gpu.contains("[gpu]"),
+            "non-default GpuConfig must be preserved:\n{raw_with_gpu}"
+        );
+
+        let reloaded = MonitorConfigStore::load_from_path(&path);
+        assert_eq!(reloaded.gpu_config(), &custom_gpu);
+        assert_eq!(reloaded.entries().len(), 2);
     }
 }

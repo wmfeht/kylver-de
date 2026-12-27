@@ -97,6 +97,8 @@ pub struct MonitorIdentity {
     pub edid_hash: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mst_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_pci_slot: Option<String>,
     #[serde(default)]
     pub connector_name: String,
     #[serde(default)]
@@ -121,6 +123,10 @@ impl MonitorIdentity {
             .mst_path
             .map(|p| p.trim().to_owned())
             .filter(|p| !p.is_empty());
+        self.gpu_pci_slot = self
+            .gpu_pci_slot
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         self
     }
 

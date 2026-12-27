@@ -107,6 +107,12 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     publish_activation_env: bool,
 
+    #[arg(long)]
+    primary_gpu: Option<String>,
+
+    #[arg(long)]
+    drm_devices: Vec<String>,
+
     #[arg(last = true)]
     spawn: Vec<String>,
 }
@@ -123,7 +129,19 @@ impl Cli {
     }
 
     fn into_compositor_config(self) -> CompositorConfig {
+        let env_primary = std::env::var("KYLVER_PRIMARY_GPU").ok();
+        let env_devices = std::env::var("KYLVER_DRM_DEVICES").ok();
+        self.into_compositor_config_with_env(env_primary.as_deref(), env_devices.as_deref())
+    }
+
+    fn into_compositor_config_with_env(
+        self,
+        env_primary_gpu: Option<&str>,
+        env_drm_devices: Option<&str>,
+    ) -> CompositorConfig {
         let shell_ownership = self.shell_ownership();
+        let primary_gpu = resolve_primary_gpu_override(self.primary_gpu, env_primary_gpu);
+        let drm_devices = resolve_drm_devices_override(self.drm_devices, env_drm_devices);
         CompositorConfig {
             backend: self.backend.into(),
             socket_name: self.socket,
@@ -147,8 +165,34 @@ impl Cli {
             frame_scheduling: self.frame_scheduling.map(Into::into),
             render_margin_us: self.render_margin_us,
             publish_activation_env: self.publish_activation_env,
+            primary_gpu,
+            drm_devices,
         }
     }
+}
+
+fn resolve_primary_gpu_override(cli: Option<String>, env_val: Option<&str>) -> Option<String> {
+    let from_cli = cli.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    if from_cli.is_some() {
+        return from_cli;
+    }
+    env_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_drm_devices_override(cli: Vec<String>, env_val: Option<&str>) -> Vec<String> {
+    let from_cli: Vec<String> = cli
+        .into_iter()
+        .flat_map(|s| kylver_core::parse_drm_devices_env(&s))
+        .collect();
+    if !from_cli.is_empty() {
+        return from_cli;
+    }
+    env_val
+        .map(kylver_core::parse_drm_devices_env)
+        .unwrap_or_default()
 }
 
 fn main() -> anyhow::Result<()> {
@@ -316,5 +360,42 @@ mod tests {
             Some(kylver_compositor::FrameSchedulingMode::Immediate)
         );
         assert_eq!(explicit_cfg.render_margin_us, Some(1200));
+    }
+
+    #[test]
+    fn gpu_cli_flags_take_precedence_over_env_vars() {
+        let env_only = Cli::try_parse_from(["kylver", "--backend", "drm"])
+            .expect("parse default drm")
+            .into_compositor_config_with_env(
+                Some("0000:01:00.0"),
+                Some(
+                    "/dev/dri/by-path/pci-0000:01:00.0-card:/dev/dri/by-path/pci-0000:00:02.0-card",
+                ),
+            );
+        assert_eq!(env_only.primary_gpu.as_deref(), Some("0000:01:00.0"));
+        assert_eq!(
+            env_only.drm_devices,
+            vec![
+                "/dev/dri/by-path/pci-0000:01:00.0-card",
+                "/dev/dri/by-path/pci-0000:00:02.0-card",
+            ]
+        );
+
+        let cli_wins = Cli::try_parse_from([
+            "kylver",
+            "--backend",
+            "drm",
+            "--primary-gpu",
+            "igpu",
+            "--drm-devices",
+            "/dev/dri/card0:/dev/dri/card1",
+        ])
+        .expect("parse gpu flags")
+        .into_compositor_config_with_env(Some("dgpu"), Some("/dev/dri/card9"));
+        assert_eq!(cli_wins.primary_gpu.as_deref(), Some("igpu"));
+        assert_eq!(
+            cli_wins.drm_devices,
+            vec!["/dev/dri/card0", "/dev/dri/card1"]
+        );
     }
 }

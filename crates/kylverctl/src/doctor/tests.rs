@@ -223,6 +223,7 @@ fn build_healthy_fixture() -> (TempDir, DoctorContext) {
         xdg_session_type: Some("wayland".to_owned()),
         dbus_session_bus_address: Some("unix:path=/run/user/1000/bus".to_owned()),
         dri_dir,
+        sys_dir: base.join("sys"),
         vulkan_icd_dirs: vec![icd_dir],
         vk_icd_filenames: None,
         systemd_seats_dir: seats_dir,

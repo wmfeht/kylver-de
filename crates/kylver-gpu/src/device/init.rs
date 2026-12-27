@@ -6,7 +6,7 @@ use std::pin::pin;
 use std::sync::atomic::AtomicBool;
 use std::task::{Context, Poll, Waker};
 
-use super::adapter::{drm_support, pick_vulkan_adapter_for_drm_node};
+use super::adapter::{VulkanAdapterPolicy, drm_support, pick_vulkan_adapter_for_drm_node};
 use super::extensions::collect_supported_interop_extensions;
 use super::modifiers::query_drm_format_modifiers;
 use super::{DrmNodeId, GpuError, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles};
@@ -27,7 +27,11 @@ impl VulkanHostContext {
         let instance = Gpu::instance();
 
         let mut adapters = block_on_ready(instance.enumerate_adapters(wgpu::Backends::VULKAN));
-        let adapter = pick_vulkan_adapter_for_drm_node(&mut adapters, target_node)
+        let policy = target_node.map(|target| VulkanAdapterPolicy::PreferDrmNode {
+            target,
+            prefer_integrated_fallback: true,
+        });
+        let adapter = pick_vulkan_adapter_for_drm_node(&mut adapters, policy)
             .ok_or_else(|| GpuError::DeviceInit("no Vulkan adapter enumerated".to_owned()))?;
 
         let adapter_info = adapter.get_info();

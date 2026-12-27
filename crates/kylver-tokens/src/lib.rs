@@ -4,6 +4,7 @@ pub mod ansi;
 pub mod audio;
 pub mod color;
 pub mod error;
+pub mod gpu;
 pub mod hdr;
 pub mod input;
 pub mod loader;
@@ -20,6 +21,9 @@ pub use ansi::AnsiPalette;
 pub use audio::SystemBellMode;
 pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
 pub use error::TokenError;
+pub use gpu::{
+    DEFAULT_DORMANT_TEARDOWN_DELAY_MS, DEFAULT_PRIMARY_GPU, GpuConfig, SecondaryCopyMode,
+};
 pub use hdr::*;
 pub use input::{
     AccelProfile, ClickMethod, CursorConfig, CursorConfigOverride, DEFAULT_ACCEL_SPEED,

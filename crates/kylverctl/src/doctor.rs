@@ -5,6 +5,7 @@ pub mod automation;
 mod binaries;
 mod compositor_ipc;
 mod hardware_seat;
+mod multi_gpu;
 mod runtime_env;
 mod systemd_dbus;
 
@@ -151,6 +152,7 @@ pub struct DoctorContext {
     pub xdg_session_type: Option<String>,
     pub dbus_session_bus_address: Option<String>,
     pub dri_dir: PathBuf,
+    pub sys_dir: PathBuf,
     pub vulkan_icd_dirs: Vec<PathBuf>,
     pub vk_icd_filenames: Option<String>,
     pub systemd_seats_dir: PathBuf,
@@ -203,6 +205,7 @@ impl DoctorContext {
             xdg_session_type: read_non_empty_string("XDG_SESSION_TYPE"),
             dbus_session_bus_address: read_non_empty_string("DBUS_SESSION_BUS_ADDRESS"),
             dri_dir: PathBuf::from("/dev/dri"),
+            sys_dir: PathBuf::from("/sys"),
             vulkan_icd_dirs: vec![
                 PathBuf::from("/etc/vulkan/icd.d"),
                 PathBuf::from("/usr/share/vulkan/icd.d"),

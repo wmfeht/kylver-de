@@ -71,7 +71,7 @@ pub use decoration_host::{
     DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId, OverviewTextSurface,
 };
 pub use device::{
-    AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, DrmFormatModifier, DrmNodeId,
+    AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, DrmFormatModifier, DrmNodeId, VulkanAdapterPolicy,
     VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles, decode_amd_modifier,
     describe_drm_modifier,
 };

@@ -126,6 +126,8 @@ pub struct CompositorConfig {
     pub frame_scheduling: Option<FrameSchedulingMode>,
     pub render_margin_us: Option<u32>,
     pub publish_activation_env: bool,
+    pub primary_gpu: Option<String>,
+    pub drm_devices: Vec<String>,
 }
 
 impl Default for CompositorConfig {
@@ -153,6 +155,8 @@ impl Default for CompositorConfig {
             frame_scheduling: None,
             render_margin_us: None,
             publish_activation_env: false,
+            primary_gpu: None,
+            drm_devices: Vec::new(),
         }
     }
 }

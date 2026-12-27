@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: MIT
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use kylver_core::{
+    GpuCandidate, GpuSelectionPolicy, candidate_matches_spec, is_internal_panel_connector,
+    parse_hex_sysfs_u32, select_primary_render_gpu,
+};
+use smithay::backend::drm::{DrmNode, NodeType};
+use tracing::warn;
+
+const SYS_CLASS_DRM: &str = "/sys/class/drm";
+const DEV_DRI: &str = "/dev/dri";
+
+#[derive(Debug, Clone)]
+pub(super) struct DiscoveredGpu {
+    pub(super) primary_node: Option<DrmNode>,
+    pub(super) render_node: Option<DrmNode>,
+    pub(super) candidate: GpuCandidate,
+}
+
+// Sysfs-only discovery: never enumerate Vulkan or open `/dev/dri/cardX`, which
+// would wake a D3cold discrete GPU via vendor ICD or driver ioctls.
+pub(super) fn discover_seat_gpus(_seat: &str) -> Vec<DiscoveredGpu> {
+    discover_seat_gpus_from_sysfs(Path::new(SYS_CLASS_DRM), Path::new(DEV_DRI))
+}
+
+pub(super) fn discover_seat_gpus_from_sysfs(
+    sys_drm_dir: &Path,
+    dev_dri_dir: &Path,
+) -> Vec<DiscoveredGpu> {
+    let Ok(entries) = fs::read_dir(sys_drm_dir) else {
+        return Vec::new();
+    };
+    let mut cards: Vec<(u32, String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let index = parse_card_index(&name)?;
+            Some((index, name, entry.path()))
+        })
+        .collect();
+    cards.sort_by_key(|(index, _, _)| *index);
+
+    cards
+        .into_iter()
+        .map(|(_, card_name, card_sys_dir)| {
+            inspect_sysfs_card(sys_drm_dir, dev_dri_dir, &card_name, &card_sys_dir)
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct SelectedGpu {
+    pub(super) card_path: PathBuf,
+    pub(super) primary_node: Option<DrmNode>,
+    pub(super) render_node: Option<DrmNode>,
+    pub(super) pci_bus_id: Option<String>,
+    pub(super) discovered_gpus: usize,
+}
+
+impl SelectedGpu {
+    pub(super) fn resolve_drm_nodes(&self) -> anyhow::Result<(DrmNode, DrmNode)> {
+        let primary_node = match self.primary_node {
+            Some(node) => node,
+            None => DrmNode::from_path(&self.card_path).map_err(|err| {
+                anyhow::anyhow!(
+                    "failed to resolve DrmNode for {}: {err}",
+                    self.card_path.display()
+                )
+            })?,
+        };
+        let render_node = self
+            .render_node
+            .or_else(|| {
+                primary_node
+                    .node_with_type(NodeType::Render)
+                    .and_then(Result::ok)
+            })
+            .unwrap_or(primary_node);
+        Ok((primary_node, render_node))
+    }
+}
+
+pub(super) fn choose_primary_drm_gpu(
+    seat_name: &str,
+    config: &crate::CompositorConfig,
+    saved_monitors: &crate::monitors::MonitorConfigStore,
+) -> anyhow::Result<SelectedGpu> {
+    let policy = GpuSelectionPolicy::from_config_and_overrides(
+        saved_monitors.gpu_config(),
+        kylver_core::GpuPolicyOverrides {
+            cli_primary: config.primary_gpu.as_deref(),
+            cli_devices: &config.drm_devices,
+            ..kylver_core::GpuPolicyOverrides::default()
+        },
+    );
+    let seat_gpus = discover_seat_gpus(seat_name);
+    if let Some(selected) = select_primary_gpu_from_discovered(&seat_gpus, &policy) {
+        return Ok(selected);
+    }
+    Ok(SelectedGpu {
+        card_path: super::connectors::discover_primary_gpu(seat_name)?,
+        primary_node: None,
+        render_node: None,
+        pci_bus_id: None,
+        discovered_gpus: seat_gpus.len(),
+    })
+}
+
+pub(super) fn select_primary_gpu_from_discovered(
+    gpus: &[DiscoveredGpu],
+    policy: &GpuSelectionPolicy,
+) -> Option<SelectedGpu> {
+    let candidates: Vec<GpuCandidate> = gpus.iter().map(|gpu| gpu.candidate.clone()).collect();
+    let idx = select_primary_render_gpu(&candidates, policy)?;
+    let chosen = &gpus[idx];
+    if let Some(ref requested) = policy.primary
+        && !candidate_matches_spec(&chosen.candidate, requested)
+    {
+        warn!(
+            requested = %requested,
+            selected = %chosen.candidate.card_path,
+            "requested primary GPU override not found among eligible DRM cards; falling back"
+        );
+    }
+    Some(SelectedGpu {
+        card_path: PathBuf::from(&chosen.candidate.card_path),
+        primary_node: chosen.primary_node,
+        render_node: chosen.render_node,
+        pci_bus_id: chosen.candidate.pci_bus_id.clone(),
+        discovered_gpus: gpus.len(),
+    })
+}
+
+fn parse_card_index(name: &str) -> Option<u32> {
+    let suffix = name.strip_prefix("card")?;
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    suffix.parse().ok()
+}
+
+fn inspect_sysfs_card(
+    sys_drm_dir: &Path,
+    dev_dri_dir: &Path,
+    card_name: &str,
+    card_sys_dir: &Path,
+) -> DiscoveredGpu {
+    let card_path_buf = dev_dri_dir.join(card_name);
+    let primary_node = DrmNode::from_path(&card_path_buf).ok();
+    let render_node =
+        primary_node.and_then(|node| node.node_with_type(NodeType::Render).and_then(Result::ok));
+    let device_dir = card_sys_dir.join("device");
+    let pci_bus_id = symlink_basename(&device_dir);
+    let by_path = pci_bus_id.as_deref().and_then(|bus| {
+        let candidate = dev_dri_dir.join("by-path").join(format!("pci-{bus}-card"));
+        candidate
+            .exists()
+            .then(|| candidate.to_string_lossy().into_owned())
+    });
+    let render_path = render_node
+        .and_then(|node| node.dev_path())
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| find_sysfs_render_path(&device_dir, dev_dri_dir));
+    let vendor_id = read_trimmed(&device_dir.join("vendor")).and_then(|s| parse_hex_sysfs_u32(&s));
+    let pci_class = read_trimmed(&device_dir.join("class")).and_then(|s| parse_hex_sysfs_u32(&s));
+    let driver = symlink_basename(&device_dir.join("driver")).unwrap_or_default();
+    let boot_vga = read_trimmed(&device_dir.join("boot_vga")).is_some_and(|v| v == "1");
+    let connected_connectors = read_cached_connected_connectors(sys_drm_dir, card_name);
+    let has_internal_panel = connected_connectors
+        .iter()
+        .any(|name| is_internal_panel_connector(name));
+
+    DiscoveredGpu {
+        primary_node,
+        render_node,
+        candidate: GpuCandidate {
+            card_path: card_path_buf.to_string_lossy().into_owned(),
+            render_path,
+            pci_bus_id,
+            by_path,
+            vendor_id,
+            pci_class,
+            driver,
+            boot_vga,
+            connected_connectors,
+            has_internal_panel,
+        },
+    }
+}
+
+fn find_sysfs_render_path(device_dir: &Path, dev_dri_dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(device_dir.join("drm")).ok()?;
+    let mut renders: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            name.starts_with("renderD").then_some(name)
+        })
+        .collect();
+    renders.sort();
+    renders
+        .into_iter()
+        .next()
+        .map(|name| dev_dri_dir.join(name).to_string_lossy().into_owned())
+}
+
+// Reads `/sys/class/drm/cardX-*/status`, which returns kernel-cached connector state
+// (`READ_ONCE(connector->status)`) without triggering a hardware reprobe.
+fn read_cached_connected_connectors(sys_drm_dir: &Path, card_name: &str) -> Vec<String> {
+    let prefix = format!("{card_name}-");
+    let Ok(entries) = fs::read_dir(sys_drm_dir) else {
+        return Vec::new();
+    };
+    let mut connected: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let connector_name = name.strip_prefix(&prefix)?;
+            let status = read_trimmed(&entry.path().join("status"))?;
+            (status == "connected").then(|| connector_name.to_owned())
+        })
+        .collect();
+    connected.sort();
+    connected
+}
+
+fn symlink_basename(path: &Path) -> Option<String> {
+    fs::read_link(path)
+        .ok()
+        .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()))
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|content| content.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct MockCardSpec<'a> {
+        card: &'a str,
+        render: Option<&'a str>,
+        pci_bus: &'a str,
+        vendor: &'a str,
+        pci_class: &'a str,
+        driver: &'a str,
+        boot_vga: bool,
+        connectors: &'a [(&'a str, &'a str)],
+    }
+
+    fn install_mock_card(sys_drm: &Path, dev_dri: &Path, pci_root: &Path, spec: MockCardSpec<'_>) {
+        let dev_dir = pci_root.join(spec.pci_bus);
+        let driver_dir = pci_root.join("drivers").join(spec.driver);
+        fs::create_dir_all(&dev_dir).expect("pci dev dir");
+        fs::create_dir_all(&driver_dir).expect("driver dir");
+        fs::write(dev_dir.join("vendor"), format!("{}\n", spec.vendor)).expect("vendor");
+        fs::write(dev_dir.join("class"), format!("{}\n", spec.pci_class)).expect("class");
+        fs::write(
+            dev_dir.join("boot_vga"),
+            if spec.boot_vga { "1\n" } else { "0\n" },
+        )
+        .expect("boot_vga");
+        symlink(&driver_dir, dev_dir.join("driver")).expect("driver symlink");
+
+        if let Some(render) = spec.render {
+            let drm_sub = dev_dir.join("drm").join(render);
+            fs::create_dir_all(&drm_sub).expect("renderD sysfs");
+        }
+
+        let card_dir = sys_drm.join(spec.card);
+        fs::create_dir_all(&card_dir).expect("card sysfs");
+        symlink(&dev_dir, card_dir.join("device")).expect("device symlink");
+
+        let by_path_dir = dev_dri.join("by-path");
+        fs::create_dir_all(&by_path_dir).expect("by-path dir");
+        let card_node = dev_dri.join(spec.card);
+        fs::write(&card_node, b"").expect("card placeholder");
+        symlink(
+            &card_node,
+            by_path_dir.join(format!("pci-{}-card", spec.pci_bus)),
+        )
+        .expect("by-path symlink");
+
+        for &(conn_name, status) in spec.connectors {
+            let conn_dir = sys_drm.join(format!("{}-{conn_name}", spec.card));
+            fs::create_dir_all(&conn_dir).expect("connector sysfs");
+            fs::write(conn_dir.join("status"), format!("{status}\n")).expect("status");
+        }
+    }
+
+    #[test]
+    fn discovers_optimus_sysfs_cards_and_selects_igpu_without_vulkan() {
+        let tmp = TempDir::new().expect("tempdir");
+        let sys_drm = tmp.path().join("sys/class/drm");
+        let dev_dri = tmp.path().join("dev/dri");
+        let pci_root = tmp.path().join("pci");
+        fs::create_dir_all(&sys_drm).expect("sys_drm");
+        fs::create_dir_all(&dev_dri).expect("dev_dri");
+
+        install_mock_card(
+            &sys_drm,
+            &dev_dri,
+            &pci_root,
+            MockCardSpec {
+                card: "card0",
+                render: Some("renderD128"),
+                pci_bus: "0000:00:02.0",
+                vendor: "0x8086",
+                pci_class: "0x030000",
+                driver: "i915",
+                boot_vga: true,
+                connectors: &[("eDP-1", "connected"), ("DP-1", "disconnected")],
+            },
+        );
+        install_mock_card(
+            &sys_drm,
+            &dev_dri,
+            &pci_root,
+            MockCardSpec {
+                card: "card1",
+                render: Some("renderD129"),
+                pci_bus: "0000:01:00.0",
+                vendor: "0x10de",
+                pci_class: "0x030000",
+                driver: "nvidia-drm",
+                boot_vga: false,
+                connectors: &[("HDMI-A-1", "connected")],
+            },
+        );
+
+        let gpus = discover_seat_gpus_from_sysfs(&sys_drm, &dev_dri);
+        assert_eq!(gpus.len(), 2);
+        assert_eq!(gpus[0].candidate.driver, "i915");
+        assert_eq!(gpus[0].candidate.vendor_id, Some(0x8086));
+        assert_eq!(gpus[0].candidate.pci_class, Some(0x030000));
+        assert_eq!(
+            gpus[0].candidate.pci_bus_id.as_deref(),
+            Some("0000:00:02.0")
+        );
+        assert!(
+            gpus[0]
+                .candidate
+                .by_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with("pci-0000:00:02.0-card"))
+        );
+        assert_eq!(gpus[0].candidate.connected_connectors, vec!["eDP-1"]);
+        assert!(gpus[0].candidate.has_internal_panel);
+
+        assert_eq!(gpus[1].candidate.driver, "nvidia-drm");
+        assert_eq!(gpus[1].candidate.vendor_id, Some(0x10de));
+        assert_eq!(gpus[1].candidate.connected_connectors, vec!["HDMI-A-1"]);
+        assert!(!gpus[1].candidate.has_internal_panel);
+
+        let selected = select_primary_gpu_from_discovered(&gpus, &GpuSelectionPolicy::default())
+            .expect("selected primary");
+        assert_eq!(selected.card_path, dev_dri.join("card0"));
+        assert_eq!(selected.pci_bus_id.as_deref(), Some("0000:00:02.0"));
+    }
+
+    #[test]
+    fn card_index_parser_rejects_connector_entries() {
+        assert_eq!(parse_card_index("card0"), Some(0));
+        assert_eq!(parse_card_index("card12"), Some(12));
+        assert_eq!(parse_card_index("card0-HDMI-A-1"), None);
+        assert_eq!(parse_card_index("renderD128"), None);
+        assert_eq!(parse_card_index("card"), None);
+    }
+}

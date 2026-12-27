@@ -12,64 +12,109 @@ pub const SELECTOR_RANK_EDID_HASH: u8 = 3;
 pub const SELECTOR_RANK_MST_PATH: u8 = 2;
 pub const SELECTOR_RANK_CONNECTOR: u8 = 1;
 
-#[must_use]
-pub fn resolve_monitor_keys(identities: &[MonitorIdentity]) -> Vec<MonitorKey> {
-    let mut edid_counts: BTreeMap<EdidIdentifier, usize> = BTreeMap::new();
-    let mut hash_counts: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut mst_counts: BTreeMap<&str, usize> = BTreeMap::new();
+struct IdentityCounts<'a> {
+    edid: BTreeMap<EdidIdentifier, usize>,
+    hash: BTreeMap<u64, usize>,
+    mst: BTreeMap<&'a str, usize>,
+    conn_gpu_slots: BTreeMap<&'a str, Vec<Option<&'a str>>>,
+}
 
-    for identity in identities {
+impl<'a> IdentityCounts<'a> {
+    fn from_identities(identities: &'a [MonitorIdentity]) -> Self {
+        let mut counts = Self {
+            edid: BTreeMap::new(),
+            hash: BTreeMap::new(),
+            mst: BTreeMap::new(),
+            conn_gpu_slots: BTreeMap::new(),
+        };
+        for identity in identities {
+            counts.record(identity);
+        }
+        counts
+    }
+
+    fn record(&mut self, identity: &'a MonitorIdentity) {
         if let Some(edid) = identity.edid_identifier_tuple() {
-            *edid_counts.entry(edid).or_insert(0) += 1;
+            *self.edid.entry(edid).or_insert(0) += 1;
         }
         if identity.edid_valid
             && let Some(hash) = identity.edid_hash
         {
-            *hash_counts.entry(hash).or_insert(0) += 1;
+            *self.hash.entry(hash).or_insert(0) += 1;
         }
-        if let Some(path) = identity
-            .mst_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            *mst_counts.entry(path).or_insert(0) += 1;
+        if let Some(path) = trimmed_non_empty(identity.mst_path.as_deref()) {
+            *self.mst.entry(path).or_insert(0) += 1;
+        }
+        let slot = normalized_gpu_slot(identity);
+        let slots = self
+            .conn_gpu_slots
+            .entry(identity.connector_name.trim())
+            .or_default();
+        if !slots.contains(&slot) {
+            slots.push(slot);
         }
     }
 
+    fn has_cross_gpu_collision(&self, connector_name: &str) -> bool {
+        self.conn_gpu_slots
+            .get(connector_name.trim())
+            .is_some_and(|slots| slots.len() > 1)
+    }
+}
+
+#[must_use]
+pub fn resolve_monitor_keys(identities: &[MonitorIdentity]) -> Vec<MonitorKey> {
+    let counts = IdentityCounts::from_identities(identities);
     identities
         .iter()
-        .map(|identity| select_unique_key(identity, &edid_counts, &hash_counts, &mst_counts))
+        .map(|identity| select_unique_key(identity, &counts))
         .collect()
 }
 
-fn select_unique_key(
-    identity: &MonitorIdentity,
-    edid_counts: &BTreeMap<EdidIdentifier, usize>,
-    hash_counts: &BTreeMap<u64, usize>,
-    mst_counts: &BTreeMap<&str, usize>,
-) -> MonitorKey {
+fn trimmed_non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn normalized_gpu_slot(identity: &MonitorIdentity) -> Option<&str> {
+    trimmed_non_empty(identity.gpu_pci_slot.as_deref())
+}
+
+fn select_unique_key(identity: &MonitorIdentity, counts: &IdentityCounts<'_>) -> MonitorKey {
     if let Some(edid) = identity.edid_identifier_tuple()
-        && edid_counts.get(&edid).copied() == Some(1)
+        && counts.edid.get(&edid).copied() == Some(1)
     {
         return MonitorKey::EdidIdentifier(edid);
     }
     if identity.edid_valid
         && let Some(hash) = identity.edid_hash
-        && hash_counts.get(&hash).copied() == Some(1)
+        && counts.hash.get(&hash).copied() == Some(1)
     {
         return MonitorKey::EdidHash(hash);
     }
-    if let Some(path) = identity
-        .mst_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        && mst_counts.get(path).copied() == Some(1)
+    if let Some(path) = trimmed_non_empty(identity.mst_path.as_deref())
+        && counts.mst.get(path).copied() == Some(1)
     {
         return MonitorKey::MstPath(path.to_owned());
     }
-    MonitorKey::ConnectorName(identity.connector_name.trim().to_owned())
+    connector_tier_key(identity, counts)
+}
+
+fn connector_tier_key(identity: &MonitorIdentity, counts: &IdentityCounts<'_>) -> MonitorKey {
+    let conn = identity.connector_name.trim();
+    let label = if counts.has_cross_gpu_collision(conn) {
+        match normalized_gpu_slot(identity) {
+            Some(slot) => format!("{conn}@{slot}"),
+            None => conn.to_owned(),
+        }
+    } else {
+        conn.to_owned()
+    };
+    MonitorKey::ConnectorName(label)
+}
+
+fn same_physical_connector(prev: &MonitorIdentity, incoming: &MonitorIdentity) -> bool {
+    prev.connector_name.trim() == incoming.connector_name
+        && normalized_gpu_slot(prev) == normalized_gpu_slot(incoming)
 }
 
 #[must_use]
@@ -84,7 +129,7 @@ pub fn guard_empty_edid(
     let Some(prev) = previous else {
         return incoming;
     };
-    if !prev.edid_valid || prev.connector_name.trim() != incoming.connector_name {
+    if !prev.edid_valid || !same_physical_connector(prev, &incoming) {
         return incoming;
     }
     let mut retained = prev.clone();

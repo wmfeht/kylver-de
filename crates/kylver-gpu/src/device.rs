@@ -5,6 +5,7 @@ mod extensions;
 mod init;
 mod modifiers;
 
+pub use adapter::VulkanAdapterPolicy;
 pub use modifiers::{
     AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, decode_amd_modifier, describe_drm_modifier,
 };

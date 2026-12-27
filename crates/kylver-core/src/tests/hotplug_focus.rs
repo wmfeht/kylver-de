@@ -13,6 +13,7 @@ fn make_edid_identity(connector: &str, serial: &str) -> MonitorIdentity {
         manufacture_year: Some(2024),
         edid_hash: Some(0xAAA1),
         mst_path: None,
+        gpu_pci_slot: None,
         connector_name: connector.to_owned(),
         edid_valid: true,
     }
