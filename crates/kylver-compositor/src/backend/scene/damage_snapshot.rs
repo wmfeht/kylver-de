@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 
 use kylver_core::{OutputId, Rect, WindowId, WindowPose};
-use kylver_gpu::{DecorationSurfaceId, MemfdPanelHost, OutputTransform};
+use kylver_gpu::{
+    BackdropBlurRegion, DecorationSurfaceId, MemfdPanelHost, MemfdPanelSurface, OutputTransform,
+    PhysicalRect,
+};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 use kylver_ssd::{SsdInsets, SsdMetrics, SsdWindowSpec};
 use smithay::{
@@ -120,45 +123,74 @@ fn hash_panel_state(panel: &PanelDrawSpec, panel_host: &MemfdPanelHost) -> u64 {
     }
     if let Some(surf) = panel_host.panel(panel.panel_id) {
         fnv1a_mix_u64(&mut state_hash, surf.target_generation());
-        fnv1a_mix_u64(
-            &mut state_hash,
-            surf.last_frame_seq().map_or(u64::MAX, u64::from),
-        );
     }
     state_hash
+}
+
+fn clamp_panel_rect(rect: PhysicalRect, bounds: PhysicalRect) -> Option<PhysicalRect> {
+    let x0 = rect.x.max(bounds.x);
+    let y0 = rect.y.max(bounds.y);
+    let x1 = rect.right().min(bounds.right());
+    let y1 = rect.bottom().min(bounds.bottom());
+    (x1 > x0 && y1 > y0).then(|| PhysicalRect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+fn project_panel_damage(
+    panel: &PanelDrawSpec,
+    surf: &MemfdPanelSurface,
+    prev_seq: u32,
+    proj: DamageProjection,
+) -> Option<Vec<PhysicalRect>> {
+    let raw_rects = surf.damage_since(prev_seq)?;
+    let sx = panel.rect.width / (surf.width().max(1) as f32);
+    let sy = panel.rect.height / (surf.height().max(1) as f32);
+    let out = raw_rects
+        .into_iter()
+        .filter_map(|r| {
+            let logical = Rect::new(
+                panel.rect.x + (r.x as f32) * sx,
+                panel.rect.y + (r.y as f32) * sy,
+                (r.width as f32) * sx,
+                (r.height as f32) * sy,
+            );
+            proj.project_rect(logical)
+        })
+        .collect();
+    Some(out)
+}
+
+fn expand_rect_pad(rect: Rect, pad: f32) -> Rect {
+    Rect::new(
+        rect.x - pad,
+        rect.y - pad,
+        rect.width + pad * 2.0,
+        rect.height + pad * 2.0,
+    )
+}
+
+fn blur_region_extents(br: &BackdropBlurRegion) -> (Option<Rect>, Option<Rect>) {
+    let has_shadow = br.shadow_radius_px > 0.0 && br.shadow_color[3] > 0.0;
+    let shadow_pad = if has_shadow {
+        br.shadow_radius_px + br.shadow_offset[0].abs().max(br.shadow_offset[1].abs()) + 2.0
+    } else {
+        0.0
+    };
+    let shadow = has_shadow.then(|| expand_rect_pad(br.rect, shadow_pad));
+    let halo = (br.blur_px > 0 || has_shadow)
+        .then(|| expand_rect_pad(br.rect, (br.blur_px as f32).max(shadow_pad) + 2.0));
+    (shadow, halo)
 }
 
 fn panel_blur_and_shadow_bounds(panel: &PanelDrawSpec) -> (Rect, Option<Rect>) {
     let mut visual_logical = panel.rect;
     let mut halo_logical: Option<Rect> = None;
     for br in &panel.blur_regions {
-        let has_shadow = br.shadow_radius_px > 0.0 && br.shadow_color[3] > 0.0;
-        let shadow_pad = if has_shadow {
-            br.shadow_radius_px + br.shadow_offset[0].abs().max(br.shadow_offset[1].abs()) + 2.0
-        } else {
-            0.0
-        };
-        if has_shadow {
-            let expanded = Rect::new(
-                br.rect.x - shadow_pad,
-                br.rect.y - shadow_pad,
-                br.rect.width + shadow_pad * 2.0,
-                br.rect.height + shadow_pad * 2.0,
-            );
+        let (shadow, halo) = blur_region_extents(br);
+        if let Some(expanded) = shadow {
             visual_logical = union_rect(visual_logical, expanded);
         }
-        if br.blur_px > 0 || has_shadow {
-            let halo_pad = (br.blur_px as f32).max(shadow_pad) + 2.0;
-            let halo = Rect::new(
-                br.rect.x - halo_pad,
-                br.rect.y - halo_pad,
-                br.rect.width + halo_pad * 2.0,
-                br.rect.height + halo_pad * 2.0,
-            );
-            halo_logical = Some(match halo_logical {
-                Some(prev) => union_rect(prev, halo),
-                None => halo,
-            });
+        if let Some(next_halo) = halo {
+            halo_logical = Some(halo_logical.map_or(next_halo, |prev| union_rect(prev, next_halo)));
         }
     }
     (visual_logical, halo_logical)
@@ -176,14 +208,32 @@ fn push_panel_layer_elements(
             continue;
         };
         let blur_halo_bounds = halo_logical.and_then(|rect| proj.project_rect(rect));
+        let key = DamageElementKey::ShellPanel(panel.panel_id.0);
+        let surf = input.panel_host.panel(panel.panel_id);
+        let surface_commit = surf
+            .and_then(MemfdPanelSurface::last_frame_seq)
+            .map(u64::from);
+        let committed_damage = input
+            .tracker
+            .prev_surface_commit(key)
+            .zip(surface_commit)
+            .filter(|(prev, cur)| prev != cur)
+            .and_then(|(prev, _)| u32::try_from(prev).ok())
+            .and_then(|prev_seq| project_panel_damage(panel, surf?, prev_seq, proj))
+            .map(|rects| {
+                rects
+                    .into_iter()
+                    .filter_map(|r| clamp_panel_rect(r, visual_bounds))
+                    .collect()
+            });
         out.push(TrackedDamageElement {
-            key: DamageElementKey::ShellPanel(panel.panel_id.0),
+            key,
             visual_bounds,
             content_bounds: Some(visual_bounds),
             blur_halo_bounds,
             state_hash: hash_panel_state(panel, input.panel_host),
-            surface_commit: None,
-            committed_damage: None,
+            surface_commit,
+            committed_damage,
         });
     }
 }

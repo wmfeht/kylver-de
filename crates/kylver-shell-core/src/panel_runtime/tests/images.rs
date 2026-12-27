@@ -11,7 +11,10 @@ struct ImgPanelState {
 }
 
 fn img_panel_view(state: &ImgPanelState, _cx: &mut Cx<ImgPanelState>) -> El {
-    let mut root = el().w_full().h_full();
+    let mut root = el()
+        .w_full()
+        .h_full()
+        .fill(rune::Color::WHITE.alpha(((state.tick % 2) as f32) * 0.1));
     if let Some(px) = state.pixels.as_ref() {
         root = root.child(el().size(96.0, 54.0).pixels_fit(px, SurfaceFit::Fill));
     }
@@ -117,16 +120,16 @@ fn assert_image_removal(rt: &mut CpuPanelRuntime<ImgPanelState>, reader: &ShmRin
         s.pixels = None;
         true
     });
-    let _meta4 = rt
+    let meta4 = rt
         .step_frame(1.0 / 60.0, PanelGlassSpec::default())
         .expect("step 4")
         .expect("commit 4");
     rt.runtime_mut().settle_all();
     rt.mark_dirty();
-    let _meta4b = rt
+    let meta4b = rt
         .step_frame(1.0 / 60.0, PanelGlassSpec::default())
         .expect("step 4b")
-        .expect("commit 4b");
+        .unwrap_or(meta4);
     assert!(
         !rt.instances()
             .iter()
@@ -138,7 +141,7 @@ fn assert_image_removal(rt: &mut CpuPanelRuntime<ImgPanelState>, reader: &ShmRin
     let meta5 = rt
         .step_frame(1.0 / 60.0, PanelGlassSpec::default())
         .expect("step 5")
-        .expect("commit 5");
+        .unwrap_or(meta4b);
     let delta5 = reader
         .read_slot_image_delta(meta5.slot_idx as usize)
         .expect("read delta 5")

@@ -103,18 +103,19 @@ fn check_steady_frame(rt: &mut CpuPanelRuntime<TrayRenderState>, reader: &ShmRin
         s.tick += 1;
         true
     });
-    let meta2 = rt
+    if let Some(meta2) = rt
         .step_frame(1.0 / 60.0, Default::default())
         .expect("step 2")
-        .expect("commit 2");
-    let delta2 = reader
-        .read_slot_image_delta(meta2.slot_idx as usize)
-        .expect("read delta 2")
-        .expect("header present");
-    assert!(
-        delta2.updates.is_empty(),
-        "unchanged SVG/PNG tray icons must not churn ImageAtlas"
-    );
+    {
+        let delta2 = reader
+            .read_slot_image_delta(meta2.slot_idx as usize)
+            .expect("read delta 2")
+            .expect("header present");
+        assert!(
+            delta2.updates.is_empty(),
+            "unchanged SVG/PNG tray icons must not churn ImageAtlas"
+        );
+    }
 }
 
 #[test]

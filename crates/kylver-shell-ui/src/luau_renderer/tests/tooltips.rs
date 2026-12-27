@@ -548,3 +548,82 @@ fn hovered_tooltip_clears_immediately_when_control_loses_tooltip_while_stationar
         "disabling a hovered button must immediately emit HideTooltip under a stationary pointer"
     );
 }
+
+struct CountingTooltipState {
+    view_calls: Arc<std::sync::atomic::AtomicUsize>,
+    tooltip_anchors: Arc<TooltipAnchorCache>,
+    actions: Vec<ShellAction>,
+}
+
+impl LuauHostTarget for CountingTooltipState {
+    fn emit_shell_action(&mut self, action: ShellAction) {
+        self.actions.push(action);
+    }
+}
+
+fn counting_tooltip_runtime(
+    view_calls: Arc<std::sync::atomic::AtomicUsize>,
+) -> CpuPanelRuntime<CountingTooltipState> {
+    let state = CountingTooltipState {
+        view_calls,
+        tooltip_anchors: Arc::new(TooltipAnchorCache::default()),
+        actions: Vec::new(),
+    };
+    CpuPanelRuntime::new(
+        "test-tooltip-live-only",
+        state,
+        |s: &CountingTooltipState, _cx| {
+            s.view_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let look = KylverLook::default();
+            let ctx = RenderViewCtx::panel(&look, "kylver.audio", Arc::new(NoopActionSink))
+                .with_tooltip_anchors(Arc::clone(&s.tooltip_anchors));
+            let node = ViewNode::Box {
+                props: NodeProps {
+                    style: NodeStyle {
+                        width: Some(64.0),
+                        height: Some(32.0),
+                        bg: Some("surface.card".to_owned()),
+                        hover_bg: Some("surface.hover".to_owned()),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding {
+                        key: Some("mute-btn".to_owned()),
+                        tooltip: Some("Mute audio".to_owned()),
+                        ..ActionBinding::default()
+                    },
+                },
+                children: Vec::new(),
+            };
+            render_view_node_for::<CountingTooltipState>(&node, &ctx)
+        },
+        (160.0, 64.0),
+        1.0,
+    )
+    .expect("create runtime")
+}
+
+#[test]
+fn hovering_tooltipped_luau_button_stays_live_only_without_view_rebuilds() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let view_calls = Arc::new(AtomicUsize::new(0));
+    let mut rt = counting_tooltip_runtime(Arc::clone(&view_calls));
+
+    settle_layout(&mut rt);
+    let views_after_layout = view_calls.load(Ordering::Relaxed);
+    assert_eq!(views_after_layout, 1);
+
+    rt.pointer_move(32.0, 16.0);
+    let _ = rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("hover frame");
+    assert!(tooltip(&rt.runtime().state.actions).is_some());
+    assert_eq!(view_calls.load(Ordering::Relaxed), views_after_layout);
+
+    rt.pointer_leave();
+    let _ = rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("leave frame");
+    assert_eq!(view_calls.load(Ordering::Relaxed), views_after_layout);
+}

@@ -656,7 +656,6 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 			justify = "center",
 			gap = metrics.layout_gap,
 			bg = "surface.base",
-			backdrop_blur = 14,
 			border_width = 1,
 			border_color = "border.base",
 			radius = resolve_radius(corner_radius, 14),

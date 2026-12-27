@@ -140,7 +140,7 @@ impl PanelObservation {
         }
         if allowed && wl_surface_id != 0 {
             self.requested = Some(wl_surface_id);
-            runtime.mark_dirty();
+            runtime.mark_commit_required();
         } else {
             self.revoke();
         }

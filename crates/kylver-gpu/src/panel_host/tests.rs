@@ -873,3 +873,137 @@ fn memfd_panel_host_renders_kind_image_textures_and_survives_renderer_recycling_
         "GPU reset recovery must re-upload mirrored ImageAtlas pages cleanly"
     );
 }
+
+#[derive(Clone, Copy)]
+struct HoverButtonScene {
+    hovered: bool,
+}
+
+fn hover_scene_view(state: &HoverButtonScene, _: &mut Cx<HoverButtonScene>) -> El {
+    let btn_color = if state.hovered {
+        Color {
+            r: 0.9,
+            g: 0.3,
+            b: 0.2,
+            a: 1.0,
+        }
+    } else {
+        Color {
+            r: 0.2,
+            g: 0.2,
+            b: 0.25,
+            a: 1.0,
+        }
+    };
+    el().w_full()
+        .h_full()
+        .fill(Color {
+            r: 0.08,
+            g: 0.08,
+            b: 0.1,
+            a: 1.0,
+        })
+        .child(
+            el().key("btn")
+                .pin(Some(300.0), Some(200.0), None, None)
+                .size(48.0, 28.0)
+                .fill(btn_color),
+        )
+}
+
+#[test]
+fn memfd_panel_host_tracks_tight_partial_damage_for_button_updates() {
+    let ctx = VulkanHostContext::new().expect("create VulkanHostContext");
+    let mut host = MemfdPanelHost::new_internal_texture(ctx);
+    let id = PanelId(301);
+    let (width, height) = (640_u32, 360_u32);
+    host.register_panel(id, "partial-hover", width, height)
+        .expect("register");
+    let (writer, reader) = make_ring_pair("kylver-partial-hover");
+    host.attach_ring(id, reader).expect("attach ring");
+
+    let mut rt = Runtime::new(
+        HoverButtonScene { hovered: false },
+        hover_scene_view,
+        (width as f32, height as f32),
+        Env::new(true, 1.0),
+    );
+    rt.set_font_smoothing(FontSmoothing::Off);
+    let _ = rt.frame(0.0);
+    let c1 = write_runtime_commit(&mut rt, &writer, 0, 1);
+    host.ingest_commit(id, &c1).expect("ingest 1");
+
+    rt.update(|s, _| s.hovered = true);
+    let _ = rt.frame(0.016);
+    let c2 = write_runtime_commit(&mut rt, &writer, 1, 2);
+    host.ingest_commit(id, &c2).expect("ingest 2");
+
+    let surf = host.panel(id).expect("panel");
+    let rects = surf
+        .damage_since(1)
+        .expect("small button hover must produce bounded partial damage");
+    let [dmg] = rects.as_slice() else {
+        panic!("expected single tight damage rect, got {rects:?}");
+    };
+    assert!(
+        dmg.x <= 300
+            && dmg.y <= 200
+            && dmg.right() >= 348
+            && dmg.bottom() >= 228
+            && dmg.width <= 64
+            && dmg.height <= 44,
+        "damage rect must tightly bound button: {dmg:?}"
+    );
+    assert_eq!(surf.damage_since(2), Some(Vec::new()));
+    assert_eq!(surf.damage_since(99), None);
+}
+
+#[test]
+fn superseded_image_commit_and_glyph_overwrite_force_full_panel_damage() {
+    let ctx = VulkanHostContext::new().expect("create VulkanHostContext");
+    let mut host = MemfdPanelHost::new_internal_texture(ctx);
+    let id = PanelId(302);
+    let (width, height) = (160_u32, 90_u32);
+    host.register_panel(id, "superseded-img", width, height)
+        .expect("register");
+    let layout = RingLayout::with_image_region(256, ATLAS_SIZE, 256, 4 * 1024 * 1024).expect("v2");
+    let writer = ShmRingWriter::create("kylver-superseded-img", layout).expect("writer");
+    let reader = ShmRingReader::from_fd(writer.try_clone_fd().expect("fd"), writer.byte_size())
+        .expect("reader");
+    host.attach_ring(id, reader).expect("attach ring");
+
+    let mut rt = image_runtime([230, 35, 195, 255], width, height);
+    let c1 = write_img_commit(&mut rt, &writer, (0, 1), true);
+    host.ingest_commit(id, &c1).expect("ingest 1");
+
+    // Queue commit 2 with an in-place image update, then supersede it with commit 3 carrying
+    // no image delta before encoding: damage_since(1) must fail closed to full damage (`None`).
+    let c2 = write_img_commit(&mut rt, &writer, (1, 2), true);
+    let c3 = write_img_commit(&mut rt, &writer, (0, 3), false);
+    host.queue_commit(id, c2).expect("queue 2");
+    host.queue_commit(id, c3).expect("queue 3 supersedes 2");
+    let mut encoder = host
+        .context()
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+    host.encode_dirty_panels(&mut encoder).expect("encode 3");
+    assert_eq!(host.panel(id).expect("panel").damage_since(1), None);
+
+    // A glyph atlas overwrite (`y0 < prev_max_seen_row`) must also fail closed to full damage.
+    let rows = vec![0_u8; 16 * (ATLAS_SIZE as usize)];
+    writer
+        .write_slot_atlas_rows(c3.slot_idx as usize, 0, 16, &rows)
+        .expect("write glyph rows");
+    let mut c4 = c3;
+    c4.frame_seq = 4;
+    c4.atlas_height = 64;
+    c4.atlas_dirty_y_start = 0;
+    c4.atlas_dirty_y_end = 16;
+    host.ingest_commit(id, &c4).expect("ingest 4");
+    let mut c5 = c4;
+    c5.frame_seq = 5;
+    c5.atlas_dirty_y_start = 0;
+    c5.atlas_dirty_y_end = 8;
+    host.ingest_commit(id, &c5).expect("ingest 5 overwrite");
+    assert_eq!(host.panel(id).expect("panel").damage_since(4), None);
+}

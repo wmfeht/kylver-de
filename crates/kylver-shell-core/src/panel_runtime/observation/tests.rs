@@ -81,7 +81,7 @@ fn observed_frame_is_immutable_and_scoped_to_surface_and_commit() {
     let tree = panel.panel_tree(7, changed).expect("changed frame");
     assert!(tree.semantic_revision > revision);
     assert_eq!(tree.nodes[0].name.as_deref(), Some("Pause"));
-    panel.cpu_runtime_mut().mark_dirty();
+    panel.cpu_runtime_mut().force_full_atlas_resync();
     let next = step(&mut panel);
     assert!(panel.panel_tree(7, changed).is_none());
     assert!(panel.panel_tree(7, next).is_none());

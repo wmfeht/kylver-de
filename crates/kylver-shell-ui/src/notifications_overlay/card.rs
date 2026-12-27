@@ -445,12 +445,15 @@ impl ToastRenderer<'_> {
         let hover_pin = self.surface.hover_pin.clone();
         let pause_on_hover = self.pause_on_hover;
         card.on_hover_change(
-            move |_host: &mut ComponentHost, hovered: bool, _tx: &mut Tx| {
+            move |_host: &mut ComponentHost, hovered: bool, tx: &mut Tx| {
                 let changed = if hovered {
                     hover_pin.enter(toast_id)
                 } else {
                     hover_pin.leave(toast_id)
                 };
+                if hovered || !changed {
+                    tx.live_only();
+                }
                 if changed && pause_on_hover {
                     if hovered {
                         hub_hover.notifications().pause_timers();

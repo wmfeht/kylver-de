@@ -107,21 +107,27 @@ fn open_page(page: SettingsPage) -> (Arc<InMemorySettingsHost>, Panel) {
 
 fn step_expect_frame(rt: &mut Panel, context: &str) -> u32 {
     let glass = rt.inspect_state(|s| s.glass_spec());
-    let commit = rt
+    let had_commit = rt.frame_seq() > 0;
+    let instance_count = match rt
         .step_frame(0.016, glass)
         .unwrap_or_else(|err| panic!("{context}: step_frame failed: {err}"))
-        .unwrap_or_else(|| panic!("{context}: dirty state must emit FrameCommitMeta"));
+    {
+        Some(commit) => {
+            rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+            commit.instance_count
+        }
+        None if had_commit => rt.instances().len() as u32,
+        None => panic!("{context}: initial dirty state must emit FrameCommitMeta"),
+    };
     assert!(
-        commit.instance_count > 10,
-        "{context}: expected > 10 Rune instances, got {}",
-        commit.instance_count
+        instance_count > 10,
+        "{context}: expected > 10 Rune instances, got {instance_count}"
     );
     assert!(
         rt.max_seen_atlas_row() > 0,
         "{context}: must populate R8 CPU glyph atlas rows"
     );
-    rt.on_frame_done(commit.slot_idx, commit.frame_seq);
-    commit.instance_count
+    instance_count
 }
 
 fn settle_drawer(rt: &mut Panel) {

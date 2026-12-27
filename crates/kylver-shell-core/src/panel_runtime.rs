@@ -60,6 +60,10 @@ pub struct CpuPanelRuntime<S: 'static> {
     force_full_atlas_resync: bool,
     last_image_pages: Vec<SentImagePageState>,
     force_full_image_resync: bool,
+    last_committed_instances: Vec<u8>,
+    last_committed_glass: Option<PanelGlassSpec>,
+    last_committed_wants_next_frame: bool,
+    force_commit: bool,
     viewport: Viewport,
 }
 
@@ -120,6 +124,10 @@ impl<S: 'static> CpuPanelRuntime<S> {
             force_full_atlas_resync: false,
             last_image_pages: Vec::new(),
             force_full_image_resync: false,
+            last_committed_instances: Vec::new(),
+            last_committed_glass: None,
+            last_committed_wants_next_frame: false,
+            force_commit: true,
             viewport,
         })
     }
@@ -148,9 +156,15 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
+    pub(super) fn mark_commit_required(&mut self) {
+        self.force_commit = true;
+        self.dirty = true;
+    }
+
     pub fn force_full_atlas_resync(&mut self) {
         self.force_full_atlas_resync = true;
         self.force_full_image_resync = true;
+        self.force_commit = true;
         self.dirty = true;
     }
 
@@ -192,7 +206,9 @@ impl<S: 'static> CpuPanelRuntime<S> {
     pub fn pointer_move(&mut self, x: f32, y: f32) {
         self.runtime.pointer_move(x, y);
         // Query live interactive hit targets first so `.inert()` decorative overlays (such as
-        // `startmenu-panel-border`) never shadow hover transitions between buttons underneath.
+        // `startmenu-panel-border`) never shadow hover transitions between buttons underneath,
+        // falling back to general picking so non-interactive `.help(...)` nodes still wake Rune
+        // while `can_elide_commit` suppresses GPU commits when nothing visually changes.
         let next_hover = self
             .runtime
             .element_at_with(x, y, Pick::new().interactive(true))
@@ -644,7 +660,7 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
             });
         }
         if visible {
-            self.runtime.mark_dirty();
+            self.runtime.mark_commit_required();
         }
     }
 
@@ -756,6 +772,10 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
 
     fn needs_frame(&self) -> bool {
         self.runtime.needs_frame()
+    }
+
+    fn require_next_commit(&mut self) {
+        self.runtime.mark_commit_required();
     }
 
     fn step_frame(
@@ -980,6 +1000,9 @@ impl PanelDriver for ComponentPanelDriver {
             }
             true
         });
+        if visible {
+            self.runtime.mark_commit_required();
+        }
     }
 
     fn is_visible(&self) -> bool {
@@ -1090,6 +1113,10 @@ impl PanelDriver for ComponentPanelDriver {
 
     fn needs_frame(&self) -> bool {
         self.runtime.needs_frame()
+    }
+
+    fn require_next_commit(&mut self) {
+        self.runtime.mark_commit_required();
     }
 
     fn step_frame(

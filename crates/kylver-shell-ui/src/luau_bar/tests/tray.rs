@@ -95,10 +95,10 @@ impl Tray {
     }
 
     fn step(&mut self) {
-        self.bar
+        let _ = self
+            .bar
             .step_frame(1.0 / 60.0, &ShellDispatcher::noop())
-            .expect("bar frame")
-            .expect("scheduled frame");
+            .expect("bar frame");
     }
 
     fn settle(&mut self) {

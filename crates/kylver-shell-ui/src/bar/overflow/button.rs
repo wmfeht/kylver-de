@@ -122,7 +122,10 @@ fn attach_overflow_anchor<S: LuauHostTarget>(
     anchors: Arc<BarAnchorRegistry>,
 ) -> El {
     let (floating_margins, bleed_px, output_local_layout) = placement;
-    button.on_layout(move |_state: &mut S, rect: [f32; 4]| {
+    button.on_layout_tx(move |_state: &mut S, rect: [f32; 4], tx: &mut rune::Tx| {
+        if !output_local_layout {
+            tx.live_only();
+        }
         let local = LogicalRect::from_array(rect);
         let translated = if output_local_layout {
             local

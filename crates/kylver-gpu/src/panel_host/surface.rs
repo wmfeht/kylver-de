@@ -5,7 +5,9 @@ use std::fmt;
 use kylver_core::Size;
 use kylver_protocol::shm_ring::{FrameCommitMeta, PanelGlassSpec};
 
+use super::damage::diff_instance_damage;
 use super::{MemfdPanelSurface, PanelBackingTarget, PanelId};
+use crate::PhysicalRect;
 use crate::atlas_mirror::MirrorAtlas;
 use crate::device::VulkanHostContext;
 use crate::dmabuf_bridge::{ExportedDmabuf, PanelRenderOutput};
@@ -35,6 +37,43 @@ impl fmt::Debug for MemfdPanelSurface {
 }
 
 impl MemfdPanelSurface {
+    pub(super) fn reset_damage_tracking(&mut self) {
+        self.prev_instances.clear();
+        self.has_rendered_instances = false;
+        self.pending_full_damage = false;
+        self.damage_history.clear();
+    }
+
+    pub(super) fn sync_commit_atlases(&mut self, commit: &FrameCommitMeta) -> Result<(), GpuError> {
+        let Some(ring) = self.ring.as_ref() else {
+            return Ok(());
+        };
+        ring.layout().validate_commit(commit)?;
+        let prev_max_row = self.atlas.max_seen_row();
+        let _atlas_dirty = self.atlas.sync_from_ring(ring, commit)?;
+        let images_dirty = self.image_atlas.sync_from_ring(ring, commit)?;
+        let glyph_overwritten = commit.atlas_dirty_y_start < commit.atlas_dirty_y_end
+            && commit.atlas_dirty_y_start < prev_max_row;
+        if images_dirty || glyph_overwritten {
+            self.pending_full_damage = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn record_commit_damage(&mut self, frame_seq: u32) {
+        let force_full = std::mem::take(&mut self.pending_full_damage);
+        let panel_damage = (self.has_rendered_instances && !force_full)
+            .then(|| {
+                diff_instance_damage(
+                    &self.prev_instances,
+                    &self.instances,
+                    (self.width, self.height),
+                )
+            })
+            .flatten();
+        self.damage_history.record(frame_seq, panel_damage);
+    }
+
     pub(super) fn busy_in_frame(&self, now: u64) -> bool {
         self.pending_commit.is_some() || self.last_active_frame == now
     }
@@ -155,6 +194,13 @@ impl MemfdPanelSurface {
     #[must_use]
     pub const fn last_frame_seq(&self) -> Option<u32> {
         self.last_frame_seq
+    }
+
+    #[must_use]
+    pub fn damage_since(&self, prev_frame_seq: u32) -> Option<Vec<PhysicalRect>> {
+        let current_seq = self.last_frame_seq?;
+        self.damage_history
+            .damage_since(prev_frame_seq, current_seq, (self.width, self.height))
     }
 
     #[must_use]

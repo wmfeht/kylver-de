@@ -68,35 +68,22 @@ fn step_panel(
         .clamp(0.0, 0.05);
     panel.last_frame_time = now;
 
+    if panel.awaiting_first_commit {
+        let _ = guard_panel_call(&panel_id, "require_next_commit", || {
+            panel.driver.require_next_commit();
+        });
+    }
+
     let step_result = guard_panel_call(&panel_id, "step_frame", || {
         panel.driver.step_frame(dt, dispatcher)
     });
     match step_result {
-        Some(Ok(Some(meta))) => {
-            if !panel.sync_protection(true) {
-                panel.wayland.set_visible(false);
-                panel.last_visible = Some(false);
-                panel.driver.on_frame_done(meta.slot_idx, meta.frame_seq);
-                tracing::warn!("protected modal requires shell manager v10");
-                return None;
-            }
-            if panel.driver.take_ring_reattach() {
-                panel
-                    .wayland
-                    .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
-            }
+        Some(Ok(Some(meta))) => commit_panel_frame(panel, &meta, ctx),
+        Some(Ok(None)) => {
             sync_panel_input_region(panel);
             sync_panel_blur_rect(panel);
-            panel.wayland.commit_frame(&meta);
-            panel.in_flight_seq = Some(meta.frame_seq);
-            panel.last_frame_slot = meta.slot_idx;
-            reveal_committed_panel_if_ready(panel);
-            if let Some(request) = ctx.observation.as_deref_mut() {
-                request.committed(panel, meta.slot_idx, meta.frame_seq);
-            }
             super::a11y::sync_panel_a11y(panel, ctx.session_locked, ctx.a11y_wake);
         }
-        Some(Ok(None)) => {}
         Some(Err(err)) => {
             tracing::warn!(
                 target: super::LOG_TARGET,
@@ -109,6 +96,35 @@ fn step_panel(
         None => return Some(panel_id),
     }
     None
+}
+
+fn commit_panel_frame(
+    panel: &mut MountedPanel,
+    meta: &kylver_protocol::shm_ring::FrameCommitMeta,
+    ctx: &mut FrameCtx<'_>,
+) {
+    if !panel.sync_protection(true) {
+        panel.wayland.set_visible(false);
+        panel.last_visible = Some(false);
+        panel.driver.on_frame_done(meta.slot_idx, meta.frame_seq);
+        tracing::warn!("protected modal requires shell manager v10");
+        return;
+    }
+    if panel.driver.take_ring_reattach() {
+        panel
+            .wayland
+            .attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
+    }
+    sync_panel_input_region(panel);
+    sync_panel_blur_rect(panel);
+    panel.wayland.commit_frame(meta);
+    panel.in_flight_seq = Some(meta.frame_seq);
+    panel.last_frame_slot = meta.slot_idx;
+    reveal_committed_panel_if_ready(panel);
+    if let Some(request) = ctx.observation.as_deref_mut() {
+        request.committed(panel, meta.slot_idx, meta.frame_seq);
+    }
+    super::a11y::sync_panel_a11y(panel, ctx.session_locked, ctx.a11y_wake);
 }
 
 fn reveal_committed_panel_if_ready(panel: &mut MountedPanel) {
