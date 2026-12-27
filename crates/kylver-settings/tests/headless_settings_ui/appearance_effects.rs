@@ -3,7 +3,9 @@
 use super::*;
 use kylver_services::BarBackgroundMode;
 use kylver_settings::controls::{disclosure_content_key, disclosure_trigger_key};
+use kylver_settings::state::SettingRowLink;
 use kylver_tokens::{SurfaceEffectsOverride, TypeOverride};
+use rune::{Cx, El, ScrollSpec, col};
 
 fn live_text_count(rt: &Panel, needle: &str) -> usize {
     rt.runtime()
@@ -63,8 +65,34 @@ struct DisclosureVariant<'a> {
     mono: &'a str,
 }
 
+fn appearance_page_view(state: &SettingsState, _cx: &mut Cx<SettingsState>) -> El {
+    let mut menu_layer = Vec::new();
+    let content = pages::appearance::build(state, &mut menu_layer);
+    col()
+        .key("settings-page-scroll")
+        .w_full()
+        .h_full()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .children(content)
+        .children(menu_layer)
+}
+
+fn open_appearance_page_at_size(size: (f32, f32)) -> Panel {
+    let (_host, state) = page_state(SettingsPage::Appearance);
+    CpuPanelRuntime::new(
+        "org.kylver.Settings.test",
+        state,
+        appearance_page_view,
+        size,
+        1.0,
+    )
+    .expect("create GPU-free CpuPanelRuntime")
+}
+
 fn open_disclosure_variant(spec: &DisclosureVariant<'_>) -> Panel {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, spec.size);
+    let mut rt = open_appearance_page_at_size(spec.size);
     let _ = rt.update_state(|s, _| {
         s.patch_theme(ThemeOverride {
             roundness: Some(spec.roundness),
@@ -348,38 +376,138 @@ fn bar_shadow_glow_summary_shows_source_states_preserves_values_and_returns_via_
     assert_transparent_bar_summary(&mut rt);
 }
 
-#[test]
-fn open_in_bar_during_active_search_clears_on_bar_and_restores_on_keyboard_return() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (SETTINGS_WIDTH, 1800.0));
-    rt.runtime_mut().on_key = Some(SettingsState::handle_key);
-    let _ = rt.update_state(|s, _| {
-        s.search_query.replace_text("bar shadow");
-        true
-    });
-    step_expect_frame(&mut rt, "appearance filtered to bar shadow");
-
-    for (ev, label) in [
+fn bar_return_cases() -> [(KeyEvent, &'static str); 3] {
+    [
         (KeyEvent::from(Key::Escape), "Escape with active search"),
         (alt_left_event(), "Alt+Left with active search"),
         (
             KeyEvent::from(Key::BrowserBack),
             "BrowserBack with active search",
         ),
-    ] {
-        click_control(&mut rt, "appearance-open-bar-decoration", label);
-        assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Bar);
-        assert_eq!(rt.inspect_state(|s| s.search_query.text.clone()), "");
-        let _ = rt.key_event(ev, true, false);
-        step_expect_frame(&mut rt, &format!("{label}: return"));
-        assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Appearance);
-        assert_eq!(
-            rt.inspect_state(|s| s.search_query.text.clone()),
-            "bar shadow"
-        );
-        assert_eq!(
-            live_focused_key(&rt).as_deref(),
-            Some("appearance-open-bar-decoration")
-        );
+    ]
+}
+
+fn assert_global_search_view(rt: &mut Panel, expected_query: &str, label: &str) {
+    assert_eq!(
+        rt.inspect_state(|s| s.search_query.text.clone()),
+        expected_query,
+        "{label}: unexpected search query"
+    );
+    assert!(
+        rt.runtime().find("settings-search-results").is_some(),
+        "{label}: global search results view must be mounted"
+    );
+    assert!(
+        rt.runtime()
+            .find("appearance-open-bar-decoration")
+            .is_none(),
+        "{label}: page body must not render underneath global search results"
+    );
+}
+
+fn assert_page_with_search_return(
+    rt: &mut Panel,
+    expected_page: SettingsPage,
+    expected_focus: &str,
+    label: &str,
+) {
+    let (page, query, has_return) = rt.inspect_state(|s| {
+        (
+            s.page,
+            s.search_query.text.clone(),
+            s.search_return().is_some(),
+        )
+    });
+    assert_eq!(
+        (page, query.as_str(), has_return),
+        (expected_page, "", true),
+        "{label}: unexpected page/query/search_return state"
+    );
+    assert_eq!(
+        live_focused_key(rt).as_deref(),
+        Some(expected_focus),
+        "{label}: unexpected focused control"
+    );
+}
+
+fn assert_link_return_restores_query_and_search_view(rt: &mut Panel, ev: &KeyEvent, label: &str) {
+    let bar_link = SettingRowLink {
+        page: SettingsPage::Bar,
+        scroll_key: "settings-row-bar-decoration-effects",
+        focus_key: "settings-switch-bar-decoration-effects",
+    };
+    let origin = SettingRowLink {
+        page: SettingsPage::Appearance,
+        scroll_key: "settings-row-appearance-bar-decoration-effects",
+        focus_key: "appearance-open-bar-decoration",
+    };
+    let _ = rt.update_state(|s, tx| {
+        s.search_query.replace_text("bar shadow");
+        s.open_setting_row_from(bar_link, origin, tx);
+        true
+    });
+    step_expect_frame(rt, &format!("{label}: open bar directly"));
+    assert_eq!(
+        rt.inspect_state(|s| (s.page, s.search_query.text.clone())),
+        (SettingsPage::Bar, String::new())
+    );
+
+    let _ = rt.key_event(ev.clone(), true, false);
+    step_expect_frame(rt, &format!("{label}: direct return"));
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Appearance);
+    assert_global_search_view(rt, "bar shadow", &format!("{label}: direct return"));
+}
+
+fn assert_search_to_bar_double_return(rt: &mut Panel, ev: &KeyEvent, label: &str) {
+    let result_key = "settings-search-result-appearance-bar-decoration-effects";
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("bar shadow");
+        true
+    });
+    step_expect_frame(rt, &format!("{label}: search bar shadow"));
+    assert_global_search_view(rt, "bar shadow", label);
+
+    click_control(rt, result_key, &format!("{label}: open search result"));
+    assert_page_with_search_return(
+        rt,
+        SettingsPage::Appearance,
+        "appearance-open-bar-decoration",
+        &format!("{label}: opened search result"),
+    );
+
+    click_control(rt, "appearance-open-bar-decoration", label);
+    assert_eq!(
+        rt.inspect_state(|s| (
+            s.page,
+            s.search_query.text.clone(),
+            s.search_return().is_some()
+        )),
+        (SettingsPage::Bar, String::new(), true)
+    );
+
+    let _ = rt.key_event(ev.clone(), true, false);
+    step_expect_frame(rt, &format!("{label}: return to appearance"));
+    assert_page_with_search_return(
+        rt,
+        SettingsPage::Appearance,
+        "appearance-open-bar-decoration",
+        &format!("{label}: return to appearance"),
+    );
+
+    let _ = rt.key_event(ev.clone(), true, false);
+    step_expect_frame(rt, &format!("{label}: return to search results"));
+    assert_global_search_view(rt, "bar shadow", &format!("{label}: return to search"));
+    assert_eq!(live_focused_key(rt).as_deref(), Some(result_key));
+}
+
+#[test]
+fn open_in_bar_during_active_search_clears_on_bar_and_restores_on_keyboard_return() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (SETTINGS_WIDTH, 1800.0));
+    rt.runtime_mut().on_key = Some(SettingsState::handle_key);
+
+    for (ev, label) in bar_return_cases() {
+        assert_link_return_restores_query_and_search_view(&mut rt, &ev, label);
+        assert_search_to_bar_double_return(&mut rt, &ev, label);
     }
     assert!(!rt.inspect_state(|s| s.should_close));
 }
