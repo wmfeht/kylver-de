@@ -2,10 +2,14 @@
 -- SPDX-License-Identifier: MIT
 
 local MODAL_ID = "kylver.portal-picker"
-local FRAME_INSET = 15 -- 14px card padding plus a pixel for the border.
+local BODY_PAD_V = 12
+local BODY_PAD_H = 16
+local CHROME_PAD_V = 10
+local CHROME_PAD_H = 16
 local GRID_COLUMNS = 2
 local GRID_GAP = 12
 local SECTION_GAP = 12
+local CARD_PAD = 8
 local SUMMARY_PAD_V = 6
 local SUMMARY_PAD_H = 8
 local SUMMARY_BORDER = 1
@@ -557,14 +561,16 @@ end
 
 -- Declarative Modal Renderer
 
-local function format_candidate_labels(cand: PortalCandidateItem): (string, string)
+local function format_candidate_labels(cand: PortalCandidateItem): (string, string?)
 	if cand.kind == "monitor" then
 		local dims = if cand.width > 0 and cand.height > 0
 			then (tostring(cand.width) .. "×" .. tostring(cand.height))
-			else cand.subtitle
-		local primary = if dims ~= "" then (cand.title .. " · " .. dims) else cand.title
-		local secondary = if cand.subtitle ~= "" and cand.subtitle ~= dims then cand.subtitle else "Display output"
-		return primary, secondary
+			else ""
+		local secondary: string? = if cand.subtitle ~= "" and cand.subtitle ~= dims
+			then cand.subtitle
+			elseif dims ~= "" then dims
+			else nil
+		return cand.title, secondary
 	else
 		local secondary = if cand.app_id ~= nil and cand.app_id ~= ""
 			then cand.app_id
@@ -599,13 +605,15 @@ local function pluralize(count: number, singular: string, plural: string): strin
 end
 
 -- Keep active choices visible even when navigating or scrolling away from them.
-local function selection_subtitle(state: PortalPickerState): string
+local function selection_summary_parts(state: PortalPickerState): (string, string?, string)
 	local monitors, windows = selected_by_kind(state)
 	local total = #monitors + #windows
 	if total == 1 then
 		local only = if #monitors == 1 then monitors[1] else windows[1]
-		local prefix = if only.kind == "monitor" then "Selected monitor: " else "Selected window: "
-		return prefix .. only.title
+		if only.kind == "monitor" then
+			return "Entire screen: ", only.title, "monitor"
+		end
+		return "Window: ", only.title, "app-window"
 	end
 	if total > 1 then
 		local parts: { string } = {}
@@ -615,9 +623,18 @@ local function selection_subtitle(state: PortalPickerState): string
 		if #windows > 0 then
 			table.insert(parts, pluralize(#windows, "window", "windows"))
 		end
-		return "Selected: " .. table.concat(parts, ", ")
+		return "Selected: " .. table.concat(parts, ", "), nil, if #monitors > 0 then "monitor" else "app-window"
 	end
-	return if state.multiple then "Choose one or more sources to share" else "Choose a screen or window to share"
+	local empty_msg = if state.multiple then "Choose one or more sources to share" else "Choose a screen or window to share"
+	return empty_msg, nil, if state.active_tab == "window" then "app-window" else "monitor"
+end
+
+local function selection_subtitle(state: PortalPickerState): string
+	local prefix, value = selection_summary_parts(state)
+	if value ~= nil then
+		return prefix .. value
+	end
+	return prefix
 end
 
 local function estimate_monitor_row_height(
@@ -833,109 +850,431 @@ local function render_selection_summary(
 	}, children), total_h
 end
 
+local function estimate_requester_height(requester_id: string, content_width: number, scale: number): number
+	local label_h = math.ceil(16 * scale)
+	local chars_per_line = math.max(1, math.floor(content_width / (7.6 * scale)))
+	local id_len = utf8.len(requester_id) or #requester_id
+	local lines = math.max(1, math.ceil(id_len / chars_per_line))
+	local id_h = lines * math.ceil(18 * scale)
+	return label_h + 2 + id_h
+end
+
+local function render_tab_item(
+	kind: "monitor" | "window",
+	label: string,
+	icon_name: string,
+	active: boolean,
+	tab_width: number,
+	inner_tab_radius: number
+): ViewNode
+	local fg = if active then "text.accent" else "text.base"
+	local bar_width = math.max(0, tab_width - 2 * inner_tab_radius)
+	local bar_radius = if inner_tab_radius > 0 then 1 else 0
+	local tab_inner = ui.row({
+		key = "portal-source-tabs-inner-" .. kind,
+		width = tab_width,
+		padding = { v = 5, h = 10 },
+		gap = 6,
+		align = "center",
+		justify = "center",
+	}, {
+		ui.icon({
+			key = "portal-source-tabs-icon-" .. kind,
+			name = icon_name,
+			size = 14,
+			color = fg,
+		}),
+		ui.text(label, {
+			key = "portal-source-tabs-label-" .. kind,
+			color = fg,
+			font_size = 12,
+			font_weight = if active then "semibold" else "medium",
+			min_width = 0,
+			ellipsize = true,
+		}),
+	})
+	return ui.col({
+		key = "portal-source-tabs-" .. kind,
+		width = tab_width,
+		align = "center",
+		bg = if active then "accent.bg" else "transparent",
+		hover_bg = "hover",
+		radius = inner_tab_radius,
+		border_width = 0,
+		clip = true,
+		a11y_label = label,
+		on_press = ui.action("switch_tab", { value = kind }),
+	}, {
+		tab_inner,
+		ui.box({
+			key = "portal-source-tabs-bar-" .. kind,
+			width = bar_width,
+			height = 2,
+			radius = bar_radius,
+			bg = if active then "surface.accent" else "transparent",
+		}),
+	})
+end
+
+local function render_check_badge(
+	state: PortalPickerState,
+	cand: PortalCandidateItem,
+	selected: boolean,
+	body_bg: string,
+	card_width: number
+): ViewNode?
+	if not (selected or state.multiple) then
+		return nil
+	end
+	if selected then
+		return ui.icon({
+			key = "portal-card-check:" .. cand.id,
+			name = "circle-check",
+			size = 18,
+			color = "text.accent",
+			x = math.max(4, card_width - 28),
+			y = 10,
+		})
+	end
+	return ui.box({
+		key = "portal-card-check:" .. cand.id,
+		width = 18,
+		height = 18,
+		radius = 9,
+		bg = body_bg,
+		border_color = "text.muted",
+		border_width = 1,
+		x = math.max(4, card_width - 28),
+		y = 10,
+	})
+end
+
+local function render_candidate_card(
+	state: PortalPickerState,
+	cand: PortalCandidateItem,
+	selected: boolean,
+	focused: boolean,
+	body_bg: string,
+	card_width: number,
+	card_height: number,
+	thumb_height: number,
+	card_radius: number,
+	thumb_radius: number
+): ViewNode
+	local primary_lbl, secondary_lbl = format_candidate_labels(cand)
+	local has_thumb = cand.thumbnail_path ~= nil and cand.thumbnail_path ~= ""
+	local border_w = if focused then 2 else 1
+	local border_color = if selected then "accent" elseif focused then "text.strong" else "text.muted"
+	local card_bg = if selected then "accent.bg" elseif focused then "surface.raised" else body_bg
+	local icon_name = if cand.kind == "window" then "app-window" else "monitor"
+	local icon_color = if selected then "text.accent" else "text.base"
+	local inner_w = math.max(40, card_width - 2 * border_w)
+
+	local body: ViewNode
+	if has_thumb and cand.thumbnail_path ~= nil then
+		local thumb_w = math.max(24, inner_w - 2 * CARD_PAD)
+		local meta_children: { ViewNode } = {
+			ui.text(primary_lbl, {
+				key = "portal-card-title:" .. cand.id,
+				color = "text.strong",
+				font_size = 12,
+				font_weight = "semibold",
+				ellipsize = true,
+			}),
+		}
+		if secondary_lbl ~= nil and secondary_lbl ~= "" then
+			table.insert(
+				meta_children,
+				ui.text(secondary_lbl, {
+					key = "portal-card-subtitle:" .. cand.id,
+					color = "text.base",
+					font_size = 10,
+					ellipsize = true,
+				})
+			)
+		end
+		body = ui.col({
+			key = "portal-card-body:" .. cand.id,
+			width = inner_w,
+			padding = CARD_PAD,
+			gap = 8,
+		}, {
+			ui.image({
+				key = "portal-thumb-img:" .. cand.id,
+				source = cand.thumbnail_path,
+				width = thumb_w,
+				height = thumb_height,
+				fit = "cover",
+				radius = thumb_radius,
+				placeholder_bg = "surface.raised",
+			}),
+			ui.col({
+				key = "portal-card-meta:" .. cand.id,
+				width = thumb_w,
+				gap = 2,
+			}, meta_children),
+		})
+	else
+		local center_children: { ViewNode } = {
+			ui.icon({
+				key = "portal-thumb-icon:" .. cand.id,
+				name = icon_name,
+				size = 28,
+				color = icon_color,
+			}),
+			ui.text(primary_lbl, {
+				key = "portal-card-title:" .. cand.id,
+				color = "text.strong",
+				font_size = 13,
+				font_weight = "semibold",
+				align = "center",
+				width = math.max(24, inner_w - 24),
+				ellipsize = true,
+			}),
+		}
+		if secondary_lbl ~= nil and secondary_lbl ~= "" then
+			table.insert(
+				center_children,
+				ui.text(secondary_lbl, {
+					key = "portal-card-subtitle:" .. cand.id,
+					color = "text.base",
+					font_size = 11,
+					align = "center",
+					width = math.max(24, inner_w - 24),
+					ellipsize = true,
+				})
+			)
+		end
+		body = ui.col({
+			key = "portal-thumb-fallback:" .. cand.id,
+			width = inner_w,
+			min_height = card_height,
+			padding = { v = 12, h = 12 },
+			gap = 6,
+			align = "center",
+			justify = "center",
+		}, center_children)
+	end
+
+	local stack_children: { ViewNode } = { body }
+	local badge = render_check_badge(state, cand, selected, body_bg, card_width)
+	if badge ~= nil then
+		table.insert(stack_children, badge)
+	end
+
+	local source = { id = cand.id, request_id = state.request_id }
+	return ui.col({
+		key = "portal-card:" .. cand.id,
+		width = card_width,
+		padding = 0,
+		radius = card_radius,
+		bg = card_bg,
+		border_color = border_color,
+		border_width = border_w,
+		hover_border = if selected then "accent" else "text.strong",
+		on_press = ui.action("select_candidate", source),
+		on_double_press = ui.action("confirm_candidate", source),
+	}, {
+		ui.stack({
+			key = "portal-card-stack:" .. cand.id,
+			width = inner_w,
+			min_height = if has_thumb then nil else card_height,
+		}, stack_children),
+	})
+end
+
+local function render_footer_summary(state: PortalPickerState, stacked: boolean, content_width: number): ViewNode
+	local prefix, value, icon_name = selection_summary_parts(state)
+	local text_node: ViewNode
+	if value ~= nil then
+		text_node = ui.row({
+			key = "portal-footer-summary-pair",
+			flex = 1,
+			min_width = 0,
+			align = "center",
+			gap = 0,
+		}, {
+			ui.text(prefix, {
+				key = "portal-footer-summary-prefix",
+				color = "text.base",
+				font_size = 12,
+				font_weight = "normal",
+			}),
+			ui.text(value, {
+				key = "portal-footer-summary-value",
+				color = "text.strong",
+				font_size = 12,
+				font_weight = "semibold",
+				flex = 1,
+				min_width = 0,
+				ellipsize = true,
+			}),
+		})
+	else
+		text_node = ui.text(prefix, {
+			key = "portal-footer-summary-text",
+			color = "text.base",
+			font_size = 12,
+			font_weight = "normal",
+			flex = 1,
+			min_width = 0,
+			ellipsize = true,
+		})
+	end
+	local summary_props: ContainerProps = {
+		key = "portal-footer-summary",
+		width = if stacked then content_width else nil,
+		flex = if stacked then nil else 1,
+		min_width = 0,
+		align = "center",
+		gap = 8,
+		a11y_label = selection_subtitle(state),
+	}
+	return ui.row(summary_props, {
+		ui.icon({
+			key = "portal-footer-icon",
+			name = icon_name,
+			size = 15,
+			color = "text.base",
+		}),
+		text_node,
+	})
+end
+
 function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
 	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local card_radius = math.min(radius, 8)
+	local tab_radius = math.min(radius, 6)
 	local thumb_radius = math.max(0, card_radius - 2)
+	local is_light = ctx.is_light == true
 
-	-- Match the manifest constraints in logical pixels, including the host card insets.
-	local width = math.floor(math.min(560, math.max(320, ctx.monitor_width or 1920) * 0.90)) - 2 * FRAME_INSET
-	local height = math.floor(math.max(240, ctx.monitor_height or 1080) * 0.82) - 2 * FRAME_INSET
+	-- Match manifest width inside the host card's 1px border so dividers span edge to edge.
+	local outer_w = math.floor(math.min(560, math.max(320, ctx.monitor_width or 1920) * 0.90))
+	local outer_h = math.floor(math.max(240, ctx.monitor_height or 1080) * 0.82)
+	local width = math.max(160, outer_w - 2)
+	local inner_radius = math.max(0, radius - 1)
+	local content_width = math.max(160, width - 2 * BODY_PAD_H)
 	local scale = math.max(1, ctx.font_scale or 1)
+	local chrome_bg = if is_light then "surface.opaque" else "surface.deep"
+	local body_bg = if is_light then "surface.raised" else "surface.base"
+
+	local requester_id = if state.app_id ~= "" then state.app_id else "Unknown application"
 	local tabs = state.allow_monitors and state.allow_windows
-	local header_height = math.max(40, math.ceil(33 * scale) + 2)
+	local header_h = math.max(40, math.ceil(22 * scale) + 2 * CHROME_PAD_V)
+	local requester_h = estimate_requester_height(requester_id, content_width, scale)
 	local monitors, windows = selected_by_kind(state)
 	local show_summary = state.multiple and (#monitors + #windows > 0)
 	local summary_node: ViewNode? = nil
 	local summary_height = 0
 	if show_summary then
-		summary_node, summary_height = render_selection_summary(state, monitors, windows, width, scale, card_radius)
+		summary_node, summary_height = render_selection_summary(state, monitors, windows, content_width, scale, card_radius)
 	end
-	-- Header, divider and footer plus optional tab, selection summary and persistence rows.
-	local fixed = header_height + 1 + 32 + 3 * SECTION_GAP
-		+ (if tabs then 30 + SECTION_GAP else 0)
+	local stack_footer = width < 420 * scale
+	local footer_h = if stack_footer
+		then math.max(84, 32 + math.ceil(20 * scale) + 10 + 2 * CHROME_PAD_V)
+		else math.max(48, 32 + 2 * CHROME_PAD_V)
+	local fixed = header_h + 1 + 2 * BODY_PAD_V + requester_h + SECTION_GAP
+		+ (if tabs then math.ceil(18 * scale) + 14 + SECTION_GAP else 0)
 		+ (if show_summary then summary_height + SECTION_GAP else 0)
 		+ (if state.allow_persist then 30 + SECTION_GAP else 0)
-	local grid_height = math.clamp(height - fixed, 48, 420)
-	local card_width = math.floor((width - GRID_GAP) / GRID_COLUMNS)
-	local thumb_width = card_width - 18
+		+ 1 + footer_h
+	local grid_height = math.clamp(outer_h - fixed, 64, 420)
+	local card_width = math.floor((content_width - GRID_GAP) / GRID_COLUMNS)
+	local card_height = math.min(90, math.max(80, math.floor(grid_height)))
+	local thumb_width = math.max(24, card_width - 2 * CARD_PAD - 2)
 	local thumb_height = math.min(math.ceil(thumb_width * 9 / 16), math.max(16, grid_height - 26 - math.ceil(28 * scale)))
-
-	local header_title = if state.app_id ~= ""
-		then (state.app_id .. " wants to share your screen")
-		else "Select a screen or window to share"
 
 	local header = ui.row({
 		key = "portal-header",
 		width = width,
+		padding = { v = CHROME_PAD_V, h = CHROME_PAD_H },
+		gap = 10,
 		align = "center",
-		gap = 12,
+		bg = chrome_bg,
+		corners = { tl = inner_radius, tr = inner_radius, br = 0, bl = 0 },
 	}, {
-		ui.box({
-			key = "portal-header-icon-badge",
-			width = 40,
-			height = 40,
-			radius = card_radius,
-			bg = "accent.bg",
-			border_color = "accent",
-			border_width = 1,
-			align = "center",
-			justify = "center",
-		}, {
-			ui.icon({
-				key = "portal-header-icon",
-				glyph = if state.active_tab == "window" then "󰖯" else "󰍹",
-				size = 18,
-				color = "accent.fg",
-			}),
+		ui.icon({
+			key = "portal-header-icon",
+			name = "screen-share",
+			size = 18,
+			color = "text.accent",
 		}),
-		ui.col({
-			key = "portal-header-text",
+		ui.text("Share your screen", {
+			key = "portal-title",
+			color = "text.strong",
+			font_size = 16,
+			font_weight = "bold",
 			flex = 1,
 			min_width = 0,
-			gap = 2,
-		}, {
-			ui.text(header_title, {
-				key = "portal-title",
-				color = "text.strong",
-				font_size = 15,
-				font_weight = "semibold",
-				ellipsize = true,
-			}),
-			ui.text(selection_subtitle(state), {
-				key = "portal-subtitle",
-				color = "text.muted",
-				font_size = 11,
-				ellipsize = true,
-			}),
+			wrap = true,
 		}),
 	})
 
-	local body_children: { any } = { header }
+	local requester_block = ui.col({
+		key = "portal-requester",
+		width = content_width,
+		gap = 2,
+	}, {
+		ui.text("Requested by", {
+			key = "portal-requester-label",
+			color = "text.muted",
+			font_size = 12,
+			font_weight = "normal",
+		}),
+		ui.text(requester_id, {
+			key = "portal-requester-id",
+			color = "text.strong",
+			font_size = 13,
+			font_weight = "semibold",
+			width = content_width,
+			min_width = 0,
+			wrap = true,
+		}),
+	})
 
-	-- Segmented tab switcher (only shown when both Monitors and Windows are permitted)
+	local body_children: { any } = { requester_block }
+
 	if tabs then
 		local mon_count = count_by_kind(state.candidates, "monitor")
 		local win_count = count_by_kind(state.candidates, "window")
+		local tab_inner_w = math.max(80, content_width - 6)
+		local mon_tab_w = math.floor(tab_inner_w / 2)
+		local win_tab_w = tab_inner_w - mon_tab_w
+		local inner_tab_radius = math.max(0, tab_radius - 3)
 		table.insert(
 			body_children,
-			ui.segmented({
+			ui.row({
 				key = "portal-source-tabs",
-				width = width,
-				bg = "surface.opaque",
-				selected = state.active_tab,
-				options = {
-					{ value = "monitor", label = "Monitors (" .. tostring(mon_count) .. ")" },
-					{ value = "window", label = "Windows (" .. tostring(win_count) .. ")" },
-				},
-				on_change = ui.action("switch_tab"),
+				width = content_width,
+				padding = 3,
+				bg = chrome_bg,
+				radius = tab_radius,
+				clip = true,
+				border_color = "border.subtle",
+				border_width = 1,
+			}, {
+				render_tab_item(
+					"monitor",
+					"Monitors (" .. tostring(mon_count) .. ")",
+					"monitor",
+					state.active_tab == "monitor",
+					mon_tab_w,
+					inner_tab_radius
+				),
+				render_tab_item(
+					"window",
+					"Windows (" .. tostring(win_count) .. ")",
+					"app-window",
+					state.active_tab == "window",
+					win_tab_w,
+					inner_tab_radius
+				),
 			})
 		)
 	end
 
-	-- Candidate 2-column scrollable grid
 	local vis = visible_candidates(state)
 	if #vis == 0 then
 		local empty_msg = if state.active_tab == "window"
@@ -945,10 +1284,10 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			body_children,
 			ui.box({
 				key = "portal-empty-state",
-				width = width,
+				width = content_width,
 				height = math.min(180, grid_height),
-				bg = "surface.raised",
-				border_color = "border",
+				bg = body_bg,
+				border_color = "text.muted",
 				border_width = 1,
 				radius = card_radius,
 				align = "center",
@@ -966,121 +1305,34 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		for idx, cand in ipairs(vis) do
 			local selected = is_selected(state, cand.id)
 			local focused = idx == state.focused_index
-			local primary_lbl, secondary_lbl = format_candidate_labels(cand)
-
-			local preview_node: any
-			if cand.thumbnail_path ~= nil and cand.thumbnail_path ~= "" then
-				preview_node = ui.image({
-					key = "portal-thumb-img:" .. cand.id,
-					source = cand.thumbnail_path,
-					width = thumb_width,
-					height = thumb_height,
-					fit = "cover",
-					radius = thumb_radius,
-					placeholder_bg = "surface.raised",
-				})
-			else
-				preview_node = ui.box({
-					key = "portal-thumb-fallback:" .. cand.id,
-					width = thumb_width,
-					height = thumb_height,
-					bg = "surface.raised",
-					radius = thumb_radius,
-					align = "center",
-					justify = "center",
-				}, {
-					ui.icon({
-						key = "portal-thumb-icon:" .. cand.id,
-						glyph = if cand.kind == "window" then "󰖯" else "󰍹",
-						size = 32,
-						color = if selected then "accent" else "text.muted",
-					}),
-				})
-			end
-
-			local meta_row_children: { any } = {
-				ui.col({
-					key = "portal-card-meta:" .. cand.id,
-					flex = 1,
-					min_width = 0,
-					gap = 2,
-				}, {
-					ui.text(primary_lbl, {
-						key = "portal-card-title:" .. cand.id,
-						color = "text.strong",
-						font_size = 12,
-						font_weight = "semibold",
-						ellipsize = true,
-					}),
-					ui.text(secondary_lbl, {
-						key = "portal-card-subtitle:" .. cand.id,
-						color = "text.base",
-						font_size = 10,
-						ellipsize = true,
-					}),
-				}),
-			}
-
-			if state.multiple or selected then
-				table.insert(
-					meta_row_children,
-					ui.box({
-						key = "portal-card-check:" .. cand.id,
-						width = 20,
-						height = 20,
-						radius = 6,
-						bg = "surface.opaque",
-						border_color = if selected then "accent" elseif focused then "border.strong" else "border",
-						border_width = if selected then 2 else 1,
-						align = "center",
-						justify = "center",
-					}, {
-						ui.text(if selected then "✓" else "", {
-							key = "portal-card-check-glyph:" .. cand.id,
-							color = if selected then "accent.fg" else "text.strong",
-							font_size = 11,
-							font_weight = "bold",
-						}),
-					})
+			table.insert(
+				cards,
+				render_candidate_card(
+					state,
+					cand,
+					selected,
+					focused,
+					body_bg,
+					card_width,
+					card_height,
+					thumb_height,
+					card_radius,
+					thumb_radius
 				)
-			end
-
-			local source = { id = cand.id, request_id = state.request_id }
-			local card = ui.col({
-				key = "portal-card:" .. cand.id,
-				width = card_width,
-				padding = 8,
-				gap = 8,
-				radius = card_radius,
-				bg = if selected then "accent.bg" elseif focused then "surface.raised" else "surface.opaque",
-				border_color = if focused then "border.strong" elseif selected then "accent" else "border",
-				border_width = if focused or selected then 2 else 1,
-				hover_border = if selected then "accent" else "border.strong",
-				on_press = ui.action("select_candidate", source),
-				on_double_press = ui.action("confirm_candidate", source),
-			}, {
-				preview_node,
-				ui.row({
-					key = "portal-card-footer:" .. cand.id,
-					width = thumb_width,
-					align = "center",
-					gap = 8,
-				}, meta_row_children),
-			})
-			table.insert(cards, card)
+			)
 		end
 
 		table.insert(
 			body_children,
 			ui.scroll({
 				key = "portal-candidate-scroll",
-				width = width,
+				width = content_width,
 				max_height = grid_height,
 				axis = "vertical",
 			}, {
 				ui.grid({
 					key = "portal-candidate-grid",
-					width = width,
+					width = content_width,
 					columns = GRID_COLUMNS,
 					row_gap = GRID_GAP,
 					col_gap = GRID_GAP,
@@ -1089,18 +1341,17 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		)
 	end
 
-	-- Selection summary above Share
 	if summary_node ~= nil then
 		table.insert(body_children, summary_node)
 	end
 
-	-- Optional persistence toggle
 	if state.allow_persist then
 		table.insert(
 			body_children,
 			ui.toggle({
 				key = "portal-persist-toggle",
-				width = width,
+				width = content_width,
+				padding = 0,
 				label = "Remember this selection",
 				checked = state.persist,
 				on_change = ui.action("toggle_persist"),
@@ -1108,67 +1359,85 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		)
 	end
 
-	table.insert(body_children, ui.separator({ key = "portal-footer-sep", width = width }))
+	local body = ui.col({
+		key = "portal-body",
+		width = width,
+		padding = { v = BODY_PAD_V, h = BODY_PAD_H },
+		gap = SECTION_GAP,
+		bg = body_bg,
+	}, body_children)
 
 	local can_share = #state.selected_ids >= 1
 	local share_label = if state.multiple and #state.selected_ids > 1
 		then ("Share (" .. tostring(#state.selected_ids) .. ")")
 		else "Share"
-	local hint_text = if width < 440 * scale then "Space select · Enter share"
-		elseif tabs then "Arrows navigate · Space select · Tab switch · Enter share · Esc cancel"
-		else "Arrows navigate · Space select · Enter share · Esc cancel"
 
-	local footer = ui.row({
-		key = "portal-footer",
-		width = width,
+	local footer_actions = ui.row({
+		key = "portal-footer-actions",
+		width = if stack_footer then content_width else nil,
 		align = "center",
-		justify = "space-between",
-		gap = 12,
+		justify = if stack_footer then "end" else nil,
+		gap = 8,
 	}, {
-		ui.text(hint_text, {
-			key = "portal-footer-hint",
-			color = "text.muted",
-			font_size = 10,
-			flex = 1,
-			min_width = 0,
-			ellipsize = true,
+		ui.button({
+			key = "portal-cancel-btn",
+			label = "Cancel",
+			variant = "default",
+			bg = body_bg,
+			color = "text.strong",
+			border_width = 1,
+			border_color = "text.muted",
+			hover_bg = "hover",
+			padding = { v = 6, h = 14 },
+			font_size = 12,
+			on_press = ui.action("cancel"),
 		}),
-		ui.row({
-			key = "portal-footer-actions",
-			align = "center",
-			gap = 8,
-		}, {
-			ui.button({
-				key = "portal-cancel-btn",
-				label = "Cancel",
-				variant = "ghost",
-				padding = { v = 6, h = 12 },
-				font_size = 12,
-				on_press = ui.action("cancel"),
-			}),
-			ui.button({
-				key = "portal-share-btn",
-				label = share_label,
-				-- Keep the neutral button's high-contrast ink; indicate readiness with the fill and border.
-				variant = "default",
-				disabled = not can_share,
-				bg = if can_share then "accent.bg" else "surface.opaque",
-				border_color = if can_share then "accent" else "border.subtle",
-				hover_bg = "surface.raised",
-				opacity = if can_share then 1 else 0.85,
-				padding = { v = 6, h = 14 },
-				font_size = 12,
-				on_press = ui.action("confirm"),
-			}),
+		ui.button({
+			key = "portal-share-btn",
+			label = share_label,
+			variant = "default",
+			disabled = not can_share,
+			bg = if can_share then "surface.accent" else "surface.opaque",
+			color = if can_share then "text.inverse" else "text.strong",
+			border_width = 1,
+			border_color = if can_share then "surface.accent" else "text.muted",
+			opacity = if can_share then 1 else 0.85,
+			padding = { v = 6, h = 16 },
+			font_size = 12,
+			on_press = ui.action("confirm"),
 		}),
 	})
-	table.insert(body_children, footer)
+
+	local footer_props: ContainerProps = {
+		key = "portal-footer",
+		width = width,
+		padding = { v = CHROME_PAD_V, h = CHROME_PAD_H },
+		align = if stack_footer then "start" else "center",
+		justify = if stack_footer then nil else "space-between",
+		gap = if stack_footer then 10 else 12,
+		bg = chrome_bg,
+		corners = { tl = 0, tr = 0, br = inner_radius, bl = inner_radius },
+	}
+	local footer_children: { ViewNode } = {
+		render_footer_summary(state, stack_footer, content_width),
+		footer_actions,
+	}
+	local footer = if stack_footer
+		then ui.col(footer_props, footer_children)
+		else ui.row(footer_props, footer_children)
 
 	return ui.col({
 		key = "kylver-portal-picker-modal",
-		width = width,
-		gap = SECTION_GAP,
-	}, body_children)
+		width = outer_w,
+		padding = 1,
+		gap = 0,
+	}, {
+		header,
+		ui.separator({ key = "portal-header-sep", width = width }),
+		body,
+		ui.separator({ key = "portal-footer-sep", width = width }),
+		footer,
+	})
 end
 
 return M
