@@ -653,6 +653,21 @@ fn assert_blank_submit_rejected_inline(rt: &mut Panel) {
     assert_inline_error_positioned_below_app_id(rt);
 }
 
+fn assert_create_profile_no_horizontal_shift(rt: &Panel, muted: ([f32; 4], [f32; 4])) {
+    let create_ready = presented_rect(rt, "hdr-draft-create");
+    let cancel_ready = presented_rect(rt, "hdr-draft-cancel");
+    assert!(
+        (create_ready[2] - muted.0[2]).abs() <= 0.01,
+        "Create Profile width must not shift between empty ({:?}) and ready ({create_ready:?})",
+        muted.0
+    );
+    assert!(
+        (cancel_ready[0] - muted.1[0]).abs() <= 0.01,
+        "Cancel must not shift horizontally between empty ({:?}) and ready ({cancel_ready:?})",
+        muted.1
+    );
+}
+
 #[test]
 fn hdr_profile_validation_is_inline_accessible_and_preserves_draft() {
     let (_host, mut rt) = open_page_at_size(SettingsPage::Displays, (1440.0, 900.0));
@@ -691,6 +706,10 @@ fn hdr_profile_validation_is_inline_accessible_and_preserves_draft() {
         )
     });
     assert_eq!(draft, ("Grand Theft".to_owned(), "Gaming".to_owned(), true));
+    let muted_rects = (
+        presented_rect(&rt, "hdr-draft-create"),
+        presented_rect(&rt, "hdr-draft-cancel"),
+    );
 
     let _ = rt.update_state(|state, _| {
         state
@@ -706,6 +725,7 @@ fn hdr_profile_validation_is_inline_accessible_and_preserves_draft() {
     assert!(rt.runtime().find("hdr-draft-app-id-error").is_none());
 
     scroll_to_key(&mut rt, "hdr-draft-create", "hdr form: valid submit");
+    assert_create_profile_no_horizontal_shift(&rt, muted_rects);
     click_control(&mut rt, "hdr-draft-create", "hdr form: create exact");
     assert!(rt.inspect_state(|s| !s.hdr_add_profile_open));
     assert!(rt.inspect_state(|s| s.hdr.window_rules.iter().any(|r| {

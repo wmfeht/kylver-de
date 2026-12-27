@@ -32,14 +32,13 @@ pub(super) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
     }
 }
 
+fn linear_luminance(c: Color) -> f32 {
+    0.2126 * clamp_unit(c.r, 0.0) + 0.7152 * clamp_unit(c.g, 0.0) + 0.0722 * clamp_unit(c.b, 0.0)
+}
+
 pub(super) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
-    let lum = |c: Color| {
-        0.2126 * clamp_unit(c.r, 0.0)
-            + 0.7152 * clamp_unit(c.g, 0.0)
-            + 0.0722 * clamp_unit(c.b, 0.0)
-    };
-    let l1 = lum(a);
-    let l2 = lum(b);
+    let l1 = linear_luminance(a);
+    let l2 = linear_luminance(b);
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
     (hi + 0.05) / (lo + 0.05)
 }
@@ -62,6 +61,26 @@ pub fn readable_body_ink(
     preferred: Color,
 ) -> Color {
     readable_ink_with_min(look, backdrop, fill, (preferred, MIN_BODY_CONTRAST))
+}
+
+pub(crate) fn readable_danger_ink(look: &KylverLook, backdrop: Color, preferred: Color) -> Color {
+    let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+    let bg = composite_srgb_over(backdrop, base_bg);
+    if linear_contrast_ratio(composite_srgb_over(preferred, bg), bg) >= MIN_BODY_CONTRAST {
+        return preferred;
+    }
+    let toward = if linear_luminance(bg) < 0.5 {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    for step in 1..=20 {
+        let candidate = mix_srgb(preferred, toward, (step as f32) * 0.05);
+        if linear_contrast_ratio(composite_srgb_over(candidate, bg), bg) >= MIN_BODY_CONTRAST {
+            return candidate;
+        }
+    }
+    readable_body_ink(look, backdrop, Color::TRANSPARENT, preferred)
 }
 
 fn readable_ink_with_min(

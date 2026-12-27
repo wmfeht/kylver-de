@@ -14,14 +14,13 @@ use rune_kit::headless::Disclosure;
 use super::hdr_window_drawers::{rule_override_drawer, session_window_drawer};
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, action_button, badge_pill, card_surface, choice_menu,
-    compact_font, control_border, danger_action_button, group_card, mix_srgb, option_row,
-    panel_border, readable_body_ink, row_desc_font, row_title_font, scaled_font, search_field,
-    small_medium_font, switch_control,
+    compact_font, control_border, danger_action_button, group_card, option_row, panel_border,
+    readable_body_ink, readable_danger_ink, row_desc_font, row_title_font, scaled_font,
+    search_field, small_medium_font, switch_control,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::{HDR_DRAFT_APP_ID_EDIT_KEY, HDR_DRAFT_APP_ID_FIELD_KEY, SettingsState};
 
-const MIN_BODY_CONTRAST: f32 = 4.5;
 const HDR_DRAFT_TITLE_EDIT_KEY: &str = "hdr-draft-title";
 const HDR_DRAFT_LABEL_EDIT_KEY: &str = "hdr-draft-label";
 const HDR_DRAFT_SCOPE_KEY: &str = "hdr-draft-scope-output";
@@ -247,52 +246,6 @@ struct DraftFieldSpec<'a> {
     validate_on_blur: bool,
 }
 
-fn linear_luminance(c: Color) -> f32 {
-    0.2126 * c.r.clamp(0.0, 1.0) + 0.7152 * c.g.clamp(0.0, 1.0) + 0.0722 * c.b.clamp(0.0, 1.0)
-}
-
-fn contrast_ratio(a: Color, b: Color) -> f32 {
-    let l1 = linear_luminance(a);
-    let l2 = linear_luminance(b);
-    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
-fn composite_over(fg: Color, bg: Color) -> Color {
-    let a = fg.a.clamp(0.0, 1.0);
-    let blend = |f: f32, b: f32| {
-        let out_srgb = rune::color::srgb_encode(f.clamp(0.0, 1.0)) * a
-            + rune::color::srgb_encode(b.clamp(0.0, 1.0)) * (1.0 - a);
-        rune::color::srgb_decode(out_srgb)
-    };
-    Color {
-        r: blend(fg.r, bg.r),
-        g: blend(fg.g, bg.g),
-        b: blend(fg.b, bg.b),
-        a: 1.0,
-    }
-}
-
-fn readable_danger_ink(look: &KylverLook, surface: Color, preferred: Color) -> Color {
-    let base_bg = look.transparency.opaque(look.kit.c.bg_base);
-    let bg = composite_over(surface, base_bg);
-    if contrast_ratio(composite_over(preferred, bg), bg) >= MIN_BODY_CONTRAST {
-        return preferred;
-    }
-    let toward = if linear_luminance(bg) < 0.5 {
-        Color::WHITE
-    } else {
-        Color::BLACK
-    };
-    for step in 1..=20 {
-        let candidate = mix_srgb(preferred, toward, (step as f32) * 0.05);
-        if contrast_ratio(composite_over(candidate, bg), bg) >= MIN_BODY_CONTRAST {
-            return candidate;
-        }
-    }
-    readable_body_ink(look, surface, Color::TRANSPARENT, preferred)
-}
-
 fn form_heading_font(look: &KylverLook) -> TextStyle {
     scaled_font(
         look,
@@ -319,7 +272,7 @@ fn scope_subtitle(state: &SettingsState) -> String {
         )
 }
 
-fn add_profile_scope_row(state: &SettingsState, look: &KylverLook, _surface: Color) -> El {
+fn add_profile_scope_row(state: &SettingsState, look: &KylverLook) -> El {
     let c = &look.kit.c;
     let well_fill = input_well_fill(look);
     let title_ink = readable_body_ink(look, well_fill, Color::TRANSPARENT, c.text_strong);
@@ -579,7 +532,6 @@ fn add_profile_panel(
         .px(20.0)
         .py(18.0)
         .gap(16.0)
-        .fill(surface)
         .child(
             text("New HDR window profile")
                 .key("hdr-add-profile-heading")
@@ -628,7 +580,7 @@ fn add_profile_panel(
             },
         ))
         .child(optional_fields_group(state, look, compact, surface))
-        .child(add_profile_scope_row(state, look, surface))
+        .child(add_profile_scope_row(state, look))
         .child(el().w_full().h(1.0).fill(panel_border(look)).a11y_hidden())
         .child(add_profile_actions(state, look, surface))
 }
@@ -653,7 +605,7 @@ fn create_profile_button(look: &KylverLook, surface: Color, ready: bool) -> El {
         .role("button")
         .label("Create Profile")
         .min_h(30.0)
-        .px(12.0)
+        .px(11.0)
         .py(5.0)
         .gap(6.0)
         .items_center()
