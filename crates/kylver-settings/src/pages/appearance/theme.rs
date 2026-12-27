@@ -11,14 +11,14 @@ use kylver_tokens::{
 use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, action_button, badge_pill, body_font,
-    card_surface, choice_menu, group_card, icon_button, option_row, panel_border, row_desc_font,
-    row_title_font, search_field, section_heading_font, segmented_toggles, segmented_toggles_owned,
-    settings_bar_look, switch_row,
+    BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, RowSpec, action_button, badge_pill,
+    body_font, card_surface, choice_menu, group_card, icon_button, option_row, panel_border,
+    row_desc_font, row_title_font, search_field, section_heading_font, segmented_toggles,
+    segmented_toggles_owned, settings_bar_look, switch_row,
 };
 
 use crate::host::{ThemeCatalogEntry, format_theme_display_name};
-use crate::pages::linked::{self, LinkTarget, SummaryBadge};
+use crate::pages::linked::{self, LinkNav, LinkTarget};
 use crate::pages::tone::tone_selector;
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult};
@@ -56,9 +56,9 @@ const SHELL_INHERIT_META: SearchMeta = SearchMeta::new(
 );
 const BAR_DECORATION_META: SearchMeta = SearchMeta::new(
     "appearance-bar-decoration-effects",
-    "Apply decoration shadow & glow to bar",
+    "Bar shadow and glow",
     "Managed in Bar. Inherit drop shadow and glow effects from the active window decoration pack on docked and floating status bars.",
-    "window decoration pack bar drop shadow glow effects top status bar docked floating inherit",
+    "window decoration pack bar apply decoration shadow glow effects top status bar docked floating inherit",
 );
 const CATALOG_META: SearchMeta = SearchMeta::new(
     "appearance-theme-library",
@@ -79,13 +79,13 @@ const THEME_METAS: &[SearchMeta] = &[
 pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
     let mut hits = Vec::new();
     if BAR_DECORATION_META.matches(query) {
-        let (label, _) = linked::bar_deco_effective(state);
+        let summary = linked::bar_shadow_glow_summary(state);
         hits.push(SearchResult::from_spec(HitSpec {
             id: BAR_DECORATION_META.id.to_owned(),
             page: SettingsPage::Appearance,
-            destination: "Appearance \u{00B7} Theme".into(),
+            destination: "Appearance \u{00B7} Window decoration pack".into(),
             title: BAR_DECORATION_META.label.to_owned(),
-            current_value: label.to_owned(),
+            current_value: summary.short_value(),
             scroll_key: format!("settings-row-{}", BAR_DECORATION_META.id),
             focus_key: "appearance-open-bar-decoration".to_owned(),
         }));
@@ -141,21 +141,37 @@ pub(super) fn theme_card_section(
         )));
     }
 
-    if BAR_DECORATION_META.matches(query) {
-        let (label, tone) = linked::bar_deco_effective(state);
-        let (scroll_key, focus_key) = if linked::bar_is_transparent(state) {
-            ("settings-row-bar-background", "settings-bar-background-0")
-        } else {
-            (
-                "settings-row-bar-decoration-effects",
-                "settings-switch-bar-decoration-effects",
-            )
-        };
-        rows.push(Some(linked::summary_row(
-            look,
-            BAR_DECORATION_META.row_spec().indented(),
-            SummaryBadge::new(label, tone),
-            LinkTarget {
+    group_card(look, rows)
+}
+
+pub(super) fn bar_shadow_glow_section(
+    state: &SettingsState,
+    look: &KylverLook,
+    query: &SearchQuery,
+) -> Option<El> {
+    if !BAR_DECORATION_META.matches(query) {
+        return None;
+    }
+    let summary = linked::bar_shadow_glow_summary(state);
+    let (scroll_key, focus_key) = if summary.transparent {
+        ("settings-row-bar-background", "settings-bar-background-0")
+    } else {
+        (
+            "settings-row-bar-decoration-effects",
+            "settings-switch-bar-decoration-effects",
+        )
+    };
+    let spec = RowSpec::new(
+        BAR_DECORATION_META.id,
+        BAR_DECORATION_META.label,
+        &summary.source,
+    );
+    let row_el = linked::shadow_glow_summary_row(
+        look,
+        spec,
+        &summary,
+        LinkNav {
+            target: LinkTarget {
                 row: SettingRowLink {
                     page: SettingsPage::Bar,
                     scroll_key,
@@ -164,10 +180,14 @@ pub(super) fn theme_card_section(
                 button_key: "appearance-open-bar-decoration",
                 button_label: "Open in Bar",
             },
-        )));
-    }
-
-    group_card(look, rows)
+            return_to: SettingRowLink {
+                page: SettingsPage::Appearance,
+                scroll_key: "settings-row-appearance-bar-decoration-effects",
+                focus_key: "appearance-open-bar-decoration",
+            },
+        },
+    );
+    group_card(look, vec![Some(row_el)])
 }
 
 fn theme_variant(state: &SettingsState, look: &KylverLook) -> El {

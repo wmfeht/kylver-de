@@ -268,14 +268,14 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         "EFFECTS & MOTION",
         effects::effects_motion_section(state, look, &query),
     );
-    if let Some(rules_card) = transparency_rules::per_app_rules_section(state, look, &query) {
-        out.push(section_heading(
-            look,
-            "PER-APP TRANSPARENCY RULES",
-            out.is_empty(),
-        ));
-        out.push(rules_card);
-    }
+    section(
+        "WINDOW EFFECTS",
+        transparency_rules::per_app_rules_section(state, look, &query),
+    );
+    section(
+        "WINDOW DECORATION PACK",
+        theme::bar_shadow_glow_section(state, look, &query),
+    );
 
     if RESET_OVERRIDES_META.matches(&query) {
         out.push(

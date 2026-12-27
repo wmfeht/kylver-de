@@ -19,6 +19,8 @@ mod app_sync;
 mod app_sync_pause;
 #[path = "headless_settings_ui/appearance.rs"]
 mod appearance;
+#[path = "headless_settings_ui/appearance_effects.rs"]
+mod appearance_effects;
 #[path = "headless_settings_ui/appearance_wallpaper.rs"]
 mod appearance_wallpaper;
 #[path = "headless_settings_ui/bar.rs"]

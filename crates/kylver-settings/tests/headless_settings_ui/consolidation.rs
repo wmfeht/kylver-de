@@ -204,8 +204,16 @@ fn bar_owns_bar_effects_reports_floating_inheritance_and_suppresses_transparent_
     assert!(
         deco_texts
             .iter()
-            .any(|t| t == "On (Inherited \u{00B7} Floating)"),
+            .any(|t| t == "Inherited from Default \u{00B7} Floating"),
         "unexpected Appearance bar decoration summary texts: {deco_texts:?}"
+    );
+    assert!(
+        deco_texts.iter().any(|t| t == "Shadow"),
+        "expected Shadow label in summary row: {deco_texts:?}"
+    );
+    assert!(
+        deco_texts.iter().any(|t| t == "Glow"),
+        "expected Glow label in summary row: {deco_texts:?}"
     );
     let glow_texts = el_texts_inside(&rt, "settings-row-bar-glow");
     assert!(

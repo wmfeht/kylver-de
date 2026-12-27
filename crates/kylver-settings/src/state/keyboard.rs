@@ -38,7 +38,10 @@ impl SettingsState {
         if self.nav.keybind_search.recording {
             return self.handle_recorded_key(None, ev, tx);
         }
-        if !tx.key_repeat() && self.is_search_back_shortcut(ev) {
+        if !tx.key_repeat() && self.is_back_shortcut(ev) {
+            if self.return_to_link(tx) {
+                return true;
+            }
             return self.return_to_search(tx);
         }
         if ev.key != Key::Escape || tx.key_repeat() {
@@ -48,8 +51,8 @@ impl SettingsState {
         true
     }
 
-    fn is_search_back_shortcut(&self, ev: &KeyEvent) -> bool {
-        self.search_return().is_some()
+    fn is_back_shortcut(&self, ev: &KeyEvent) -> bool {
+        (self.search_return().is_some() || self.nav.link_return.is_some())
             && (ev.key == Key::BrowserBack || (ev.mods.alt && ev.key == Key::Left))
     }
 
@@ -163,6 +166,9 @@ impl SettingsState {
         }
         if self.page == crate::state::SettingsPage::Startup && self.startup.add_open {
             self.hide_startup_add_form();
+            return;
+        }
+        if self.return_to_link(tx) {
             return;
         }
         if self.return_to_search(tx) {

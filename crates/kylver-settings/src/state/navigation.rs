@@ -113,6 +113,12 @@ pub struct SettingRowLink {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkReturnState {
+    pub(crate) origin: SettingRowLink,
+    pub(crate) query: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PageTarget {
     pub page: SettingsPage,
     pub section: Option<String>,
@@ -585,6 +591,39 @@ impl SettingsState {
     pub fn open_setting_row(&mut self, link: SettingRowLink, tx: &mut Tx) {
         self.navigate_to(link.page);
         self.focus_revealed_row(link.scroll_key.to_owned(), link.focus_key.to_owned(), tx);
+    }
+
+    pub fn open_setting_row_from(
+        &mut self,
+        link: SettingRowLink,
+        origin: SettingRowLink,
+        tx: &mut Tx,
+    ) {
+        let query = (!self.search_query.text.is_empty()).then(|| self.search_query.text.clone());
+        if query.is_some() {
+            self.search_query.clear();
+        }
+        self.navigate_to(link.page);
+        self.nav.link_return = Some(LinkReturnState { origin, query });
+        self.focus_revealed_row(link.scroll_key.to_owned(), link.focus_key.to_owned(), tx);
+    }
+
+    pub fn return_to_link(&mut self, tx: &mut Tx) -> bool {
+        let Some(ret) = self.nav.link_return.take() else {
+            return false;
+        };
+        if let Some(query) = ret.query {
+            self.search_query.replace_text(query);
+        } else {
+            self.search_query.clear();
+        }
+        self.navigate_to(ret.origin.page);
+        self.focus_revealed_row(
+            ret.origin.scroll_key.to_owned(),
+            ret.origin.focus_key.to_owned(),
+            tx,
+        );
+        true
     }
 
     fn focus_revealed_row(&mut self, scroll_key: String, focus_key: String, tx: &mut Tx) {
