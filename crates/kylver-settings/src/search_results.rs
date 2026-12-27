@@ -40,6 +40,7 @@ pub struct SearchResult {
     pub current_value: String,
     pub scroll_key: String,
     pub focus_key: String,
+    pub reveal_key: Option<String>,
     pub connector: Option<String>,
     pub extension_id: Option<String>,
     pub layout_id: Option<String>,
@@ -59,6 +60,7 @@ impl SearchResult {
             current_value: spec.current_value,
             scroll_key: spec.scroll_key,
             focus_key: spec.focus_key,
+            reveal_key: None,
             connector: None,
             extension_id: None,
             layout_id: None,
@@ -71,6 +73,10 @@ impl SearchResult {
     #[must_use]
     pub fn with_parent(mut self, parent: ParentDependency) -> Self {
         if !parent.satisfied {
+            if self.reveal_key.is_none() {
+                self.reveal_key = Some(self.scroll_key.clone());
+            }
+            self.scroll_key.clone_from(&parent.scroll_key);
             self.focus_key.clone_from(&parent.focus_key);
         }
         self.parent = Some(parent);
@@ -107,6 +113,7 @@ impl SearchResult {
             page: self.page,
             scroll_key: scroll_key.to_owned(),
             focus_key: focus_key.to_owned(),
+            reveal_key: self.reveal_key.clone(),
             connector: self.connector.clone(),
             extension_id: self.extension_id.clone(),
             layout_id: self.layout_id.clone(),
@@ -135,6 +142,7 @@ pub struct SearchResultTarget {
     pub page: SettingsPage,
     pub scroll_key: String,
     pub focus_key: String,
+    pub reveal_key: Option<String>,
     pub connector: Option<String>,
     pub extension_id: Option<String>,
     pub layout_id: Option<String>,

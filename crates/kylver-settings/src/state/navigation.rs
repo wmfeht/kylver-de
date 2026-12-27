@@ -538,6 +538,17 @@ impl SettingsState {
         self.nav.search_ui.last_query.clear();
     }
 
+    pub fn clear_search_and_refocus(&mut self, tx: &mut Tx) {
+        self.search_query.clear();
+        self.reset_search_selection();
+        let target = if self.nav.rail.compact && self.nav.rail.collapsed {
+            "settings-rail-toggle"
+        } else {
+            "settings-search"
+        };
+        tx.focus_when_shown(target, true);
+    }
+
     pub fn sync_search_selection(&mut self) {
         if self.nav.search_ui.last_query != self.search_query.text {
             self.nav.search_ui.selected_index = 0;
@@ -659,7 +670,11 @@ impl SettingsState {
             self.select_layout_plugin(layout_id);
         }
         self.expand_disclosure_for_focus(&target.focus_key);
+        let reveal_key = target
+            .reveal_key
+            .unwrap_or_else(|| target.scroll_key.clone());
         self.focus_revealed_row(target.scroll_key, target.focus_key, tx);
+        self.nav.revealed_row_key = Some(reveal_key);
     }
 
     pub fn open_setting_row(&mut self, link: SettingRowLink, tx: &mut Tx) {

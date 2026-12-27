@@ -545,6 +545,30 @@ fn sdr_white_hit(
     )
 }
 
+pub(super) fn no_display_search_hits(
+    query: &SearchQuery,
+) -> Vec<crate::search_results::SearchResult> {
+    use crate::search_results::{HitSpec, SearchResult};
+    use crate::state::SettingsPage;
+
+    let guidance = "No display is currently selected or connected. Connect a display to configure High Dynamic Range (HDR).";
+    if !HDR_TOGGLE_META.matches_with(query, &[guidance]) {
+        return Vec::new();
+    }
+    vec![
+        SearchResult::from_spec(HitSpec {
+            id: "displays-hdr-none".to_owned(),
+            page: SettingsPage::Displays,
+            destination: "Displays".into(),
+            title: HDR_TOGGLE_META.label.to_owned(),
+            current_value: "No display".to_owned(),
+            scroll_key: "settings-page-body-displays".to_owned(),
+            focus_key: String::new(),
+        })
+        .with_unavailable(guidance),
+    ]
+}
+
 pub(super) fn search_hits(
     state: &SettingsState,
     selected: &OutputSummary,

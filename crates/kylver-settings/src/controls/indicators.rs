@@ -5,6 +5,7 @@ use kylver_kit::{IconName, KylverLook};
 use rune::{Color, El, el, row, text};
 
 pub(super) const MIN_WCAG_CONTRAST: f32 = 3.0;
+pub(super) const MIN_BODY_CONTRAST: f32 = 4.5;
 const LEVEL_METER_WIDTH: f32 = 160.0;
 const LEVEL_METER_HEIGHT: f32 = 8.0;
 
@@ -50,13 +51,32 @@ pub fn readable_accent_ink(
     fill: Color,
     preferred: Color,
 ) -> Color {
+    readable_ink_with_min(look, backdrop, fill, (preferred, MIN_WCAG_CONTRAST))
+}
+
+#[must_use]
+pub fn readable_body_ink(
+    look: &KylverLook,
+    backdrop: Color,
+    fill: Color,
+    preferred: Color,
+) -> Color {
+    readable_ink_with_min(look, backdrop, fill, (preferred, MIN_BODY_CONTRAST))
+}
+
+fn readable_ink_with_min(
+    look: &KylverLook,
+    backdrop: Color,
+    fill: Color,
+    (preferred, min_contrast): (Color, f32),
+) -> Color {
     let c = &look.kit.c;
     let base_surface = look.transparency.opaque(c.bg_base);
     let opaque_backdrop = composite_srgb_over(backdrop, base_surface);
     let surface = composite_srgb_over(fill, opaque_backdrop);
     let contrast_of = |fg: Color| linear_contrast_ratio(composite_srgb_over(fg, surface), surface);
 
-    if contrast_of(preferred) >= MIN_WCAG_CONTRAST {
+    if contrast_of(preferred) >= min_contrast {
         return preferred;
     }
 
@@ -74,7 +94,7 @@ pub fn readable_accent_ink(
     };
 
     let (theme_ink, theme_ratio) = best_of(&[c.text_strong, c.text_base, c.text_inverse]);
-    if theme_ratio >= MIN_WCAG_CONTRAST {
+    if theme_ratio >= min_contrast {
         return theme_ink;
     }
 

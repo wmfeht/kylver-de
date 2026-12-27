@@ -87,6 +87,7 @@ pub enum ThemeFilter {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RailState {
     pub(crate) collapsed: bool,
+    pub(crate) compact: bool,
     pub(crate) pending_scroll: bool,
 }
 

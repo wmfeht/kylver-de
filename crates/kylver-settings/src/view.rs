@@ -48,6 +48,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     // Compositor owns frosted backdrop blur behind this surface via `PanelGlassSpec` on
     // `commit_frame`; avoid in-surface `El::backdrop_blur` on the root canvas.
     let show_rail = chrome.show_rail;
+    let is_compact = chrome.compact;
     let mut root = row()
         .key("kylver-settings-root")
         .role("dialog")
@@ -59,6 +60,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
             s.set_window_active(active);
         })
         .on_layout_tx(move |s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
+            s.nav.rail.compact = is_compact;
             if !show_rail {
                 s.nav.rail.pending_scroll = true;
             }
@@ -626,11 +628,10 @@ fn search_body(state: &SettingsState, look: &KylverLook, data: SearchBodyData<'_
         .min_w(0.0)
         .px(if data.compact { 16.0 } else { 24.0 })
         .pt(if data.compact { 4.0 } else { 20.0 })
-        .pb(24.0);
+        .pb(24.0)
+        .children(build_banners(state, look));
     if data.results.is_empty() {
-        return body
-            .children(build_banners(state, look))
-            .child(empty_search_state(state, look));
+        return body.child(empty_search_state(state, look));
     }
     body.children(search_results::results_panel_for(
         state,
@@ -672,9 +673,7 @@ fn empty_search_state(state: &SettingsState, look: &KylverLook) -> El {
             false,
             false,
             |s: &mut SettingsState, tx: &mut Tx| {
-                s.search_query.clear();
-                s.reset_search_selection();
-                tx.focus("settings-search", true);
+                s.clear_search_and_refocus(tx);
             },
         ))
 }

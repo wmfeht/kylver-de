@@ -95,7 +95,6 @@ pub fn global_search_field(state: &SettingsState, look: &KylverLook) -> El {
         placeholder: "Search all settings",
         width: None,
     };
-    let key = spec.key;
     let search_box = SearchBox {
         look,
         edit: &state.search_query,
@@ -108,7 +107,7 @@ pub fn global_search_field(state: &SettingsState, look: &KylverLook) -> El {
             s.sync_search_selection();
         })
         .on_input_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
-            handle_global_search_key(s, key, ev, tx)
+            handle_global_search_key(s, ev, tx)
         });
     search_box.wrap(field)
 }
@@ -128,31 +127,19 @@ fn activate_selected_search_result(s: &mut SettingsState, tx: &mut Tx) -> bool {
     true
 }
 
-fn handle_global_search_key(
-    s: &mut SettingsState,
-    key: &'static str,
-    ev: &KeyEvent,
-    tx: &mut Tx,
-) -> bool {
+fn handle_global_search_key(s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Down if has_no_modifiers(ev) => s.move_search_selection(1, tx),
         Key::Up if has_no_modifiers(ev) => s.move_search_selection(-1, tx),
         Key::Enter => activate_selected_search_result(s, tx),
-        Key::Escape => handle_global_search_escape(s, key, ev, tx),
+        Key::Escape => handle_global_search_escape(s, ev, tx),
         _ => false,
     }
 }
 
-fn handle_global_search_escape(
-    s: &mut SettingsState,
-    key: &'static str,
-    ev: &KeyEvent,
-    tx: &mut Tx,
-) -> bool {
+fn handle_global_search_escape(s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if !s.search_query.text.is_empty() {
-        s.search_query.clear();
-        s.reset_search_selection();
-        tx.focus(key, true);
+        s.clear_search_and_refocus(tx);
         return true;
     }
     // Rune's TextEdit consumes Escape to blur before App::on_key runs.

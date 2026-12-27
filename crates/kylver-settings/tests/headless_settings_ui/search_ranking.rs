@@ -77,6 +77,7 @@ fn assert_drag_ranking_and_targets(rt: &mut Panel) {
             results[0].is_fallback,
             results[1..].iter().all(|r| r.is_fallback),
             first == selected,
+            first.as_ref().map(|t| t.scroll_key.as_str()),
             first.as_ref().map(|t| t.focus_key.as_str()),
         ),
         (
@@ -85,6 +86,7 @@ fn assert_drag_ranking_and_targets(rt: &mut Panel) {
             false,
             true,
             true,
+            Some("settings-row-input-touchpad-tap"),
             Some("settings-switch-input-touchpad-tap"),
         )
     );
@@ -155,12 +157,19 @@ fn issue_613_hdr_from_appearance_ranks_displays_first_with_explanation() {
     });
     let _ = step_expect_frame(&mut rt, "hdr query from Appearance on non-HDR display");
     let results = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse("hdr")));
-    assert_eq!(results[0].page, SettingsPage::Displays);
-    assert_eq!(results[0].id, "displays-hdr-eDP-1");
-    assert!(!results[0].is_fallback);
-    assert!(results[0].unavailable.is_some());
-    assert!(has_text_containing(&rt, "No CTA-861 HDR metadata detected"));
-    assert!(!has_key(&rt, "settings-page-body-appearance"));
+    assert_eq!(
+        (
+            results[0].page,
+            results[0].id.as_str(),
+            results[0].is_fallback,
+            results[0].unavailable.is_some(),
+        ),
+        (SettingsPage::Displays, "displays-hdr-eDP-1", false, true)
+    );
+    assert!(
+        has_text_containing(&rt, "No CTA-861 HDR metadata detected")
+            && !has_key(&rt, "settings-page-body-appearance")
+    );
 
     let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
     let _ = step_expect_frame(&mut rt, "Enter opens Displays HDR");
@@ -180,6 +189,27 @@ fn issue_613_hdr_from_appearance_ranks_displays_first_with_explanation() {
         disabled[0].unavailable.as_deref(),
         Some("Enable this display to toggle High Dynamic Range (HDR).")
     );
+
+    let _ = rt.update_state(|s, _| {
+        s.displays.outputs.clear();
+        s.display_draft_outputs.clear();
+        s.selected_display_connector = None;
+        s.search_query.replace_text("hdr");
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "hdr query with no display selected");
+    let none_hits = rt.inspect_state(|s| collect_search_results(s, &SearchQuery::parse("hdr")));
+    assert_eq!(none_hits[0].id, "displays-hdr-none");
+    assert_eq!(none_hits[0].page, SettingsPage::Displays);
+    assert!(
+        !none_hits
+            .iter()
+            .any(|h| h.id == "displays-night-light-enabled")
+    );
+    assert!(has_text_containing(
+        &rt,
+        "No display is currently selected or connected"
+    ));
 }
 
 #[test]
@@ -193,20 +223,29 @@ fn issue_613_zero_match_query_keeps_query_and_enter_is_noop() {
         true
     });
     let _ = step_expect_frame(&mut rt, "zero-match search");
-    assert!(has_key(&rt, "settings-empty-search"));
-    assert!(has_key(&rt, "settings-search-footer"));
-    assert!(has_text_containing(&rt, "0 results"));
-    assert!(!has_key(&rt, "settings-page-body-appearance"));
+    assert!(
+        has_key(&rt, "settings-empty-search")
+            && has_key(&rt, "settings-search-footer")
+            && has_text_containing(&rt, "0 results")
+            && !has_key(&rt, "settings-page-body-appearance")
+    );
 
     let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
     let _ = step_expect_frame(&mut rt, "Enter on zero-match query");
-    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Appearance);
     assert_eq!(
-        rt.inspect_state(|s| s.search_query.text.clone()),
-        "xyzzy_nonexistent"
+        (
+            rt.inspect_state(|s| s.page),
+            rt.inspect_state(|s| s.search_query.text.clone()),
+            rt.inspect_state(|s| s.search_return().is_none()),
+            rt.inspect_state(|s| s.should_close),
+        ),
+        (
+            SettingsPage::Appearance,
+            "xyzzy_nonexistent".to_owned(),
+            true,
+            false,
+        )
     );
-    assert!(rt.inspect_state(|s| s.search_return().is_none()));
-    assert!(!rt.inspect_state(|s| s.should_close));
 }
 
 #[test]
@@ -278,4 +317,47 @@ fn issue_613_search_view_follows_rounded_and_square_look_without_warnings() {
         }
         assert!(rt.runtime().live_only_warnings().is_empty());
     }
+}
+
+#[test]
+fn issue_613_compact_escape_focuses_surviving_rail_toggle() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (760.0, 520.0));
+    rt.runtime_mut().on_key = Some(SettingsState::handle_key);
+
+    let _ = rt.update_state(|s, _| {
+        s.set_rail_collapsed(true);
+        s.search_query.replace_text("drag");
+        s.search_query.focused = true;
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "compact search with collapsed rail");
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    let _ = step_expect_frame(&mut rt, "after Escape in compact search");
+
+    assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
+    assert_eq!(focused_key(&rt).as_deref(), Some("settings-rail-toggle"));
+    assert!(rt.runtime().live_only_warnings().is_empty());
+}
+
+#[test]
+fn issue_613_error_and_config_banners_remain_visible_during_active_search() {
+    use kylver_settings::host::{ConfigFileKind, ConfigFileStatus};
+
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (1440.0, 900.0));
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("drag");
+        s.save_error = Some("Save failed.".to_owned());
+        s.config_health.set(
+            ConfigFileKind::Shell,
+            ConfigFileStatus::ParseError {
+                path: std::path::PathBuf::from("/tmp/shell.toml"),
+                message: "invalid TOML".to_owned(),
+            },
+        );
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "active search with save and config errors");
+    assert!(has_key(&rt, "settings-search-results"));
+    assert!(has_key(&rt, "settings-error-banner"));
+    assert!(has_key(&rt, "settings-config-error-shell"));
 }
