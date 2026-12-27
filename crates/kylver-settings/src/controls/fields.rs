@@ -162,12 +162,27 @@ pub(super) fn search(
     search_box.wrap(field)
 }
 
+type CommitHandler = Rc<dyn Fn(&mut SettingsState, String, &mut Tx)>;
+
+#[derive(Clone, Copy)]
+pub(super) enum FieldWidth {
+    Fixed(f32),
+    Flex { min: f32 },
+}
+
+struct FrameSpec<'a> {
+    key: &'a str,
+    width: FieldWidth,
+    focused: bool,
+}
+
 pub(super) struct TextField<'a> {
     look: &'a KylverLook,
     key: String,
     label: String,
     placeholder: String,
-    width: f32,
+    width: FieldWidth,
+    trailing: Option<El>,
 }
 
 impl<'a> TextField<'a> {
@@ -177,6 +192,29 @@ impl<'a> TextField<'a> {
         placeholder: String,
         width: f32,
     ) -> Self {
+        Self::with_width(look, field, placeholder, FieldWidth::Fixed(width))
+    }
+
+    pub(super) fn flex(
+        look: &'a KylverLook,
+        field: super::FieldLabel,
+        placeholder: String,
+        min_width: f32,
+    ) -> Self {
+        Self::with_width(
+            look,
+            field,
+            placeholder,
+            FieldWidth::Flex { min: min_width },
+        )
+    }
+
+    fn with_width(
+        look: &'a KylverLook,
+        field: super::FieldLabel,
+        placeholder: String,
+        width: FieldWidth,
+    ) -> Self {
         let super::FieldLabel { key, label } = field;
         Self {
             look,
@@ -184,73 +222,73 @@ impl<'a> TextField<'a> {
             label,
             placeholder,
             width,
+            trailing: None,
         }
+    }
+
+    pub(super) fn trailing(mut self, trailing: Option<El>) -> Self {
+        self.trailing = trailing;
+        self
     }
 
     fn input(self, edit: &TextEdit) -> El {
         let look = self.look;
         let kit = &look.kit;
         let c = &kit.c;
-        text_input(edit, compact_font(look))
+        let mut el = text_input(edit, compact_font(look))
             .single_line()
             .key(format!("settings-text-{}", self.key))
             .label(self.label)
-            .placeholder(self.placeholder, c.text_weak)
             .color(c.text_base)
             .caret(c.text_accent, kit.selection())
             .spellcheck(false)
             .grow(1.0)
             .shrink()
-            .min_w(0.0)
+            .min_w(0.0);
+        if !self.placeholder.is_empty() {
+            el = el.placeholder(self.placeholder, c.text_weak);
+        }
+        el
     }
 
-    fn frame(look: &KylverLook, width: f32, focused: bool, input: El) -> El {
+    fn frame(look: &KylverLook, spec: FrameSpec<'_>, input: El) -> El {
         let c = &look.kit.c;
-        row()
-            .w(width)
-            .h(32.0)
+        let base = row()
+            .key(format!("settings-text-{}-frame", spec.key))
             .px(10.0)
             .items_center()
             .radius(look.round(8.0))
             .fill(look.fill.muted)
             .border(
                 1.0,
-                if focused {
+                if spec.focused {
                     c.border_focus
                 } else {
                     control_border(look)
                 },
             )
-            .child(input)
+            .child(input);
+        match spec.width {
+            FieldWidth::Fixed(w) => base.w(w).h(32.0),
+            FieldWidth::Flex { min } => {
+                let framed = base.grow(1.0).shrink().min_w(min).min_h(32.0).py(5.0);
+                if spec.focused {
+                    framed.outline(2.0, 2.0, c.border_focus)
+                } else {
+                    framed
+                }
+            }
+        }
     }
 
-    pub(super) fn apply(
-        self,
-        edit: &TextEdit,
-        current_value: &str,
-        on_commit: impl Fn(&mut SettingsState, String, &mut Tx) + 'static,
-    ) -> El {
-        let look = self.look;
-        let width = self.width;
-        let field_key = &self.key;
-        let focused = edit.focused;
-
-        let key_edit = field_key.clone();
-        let key_submit = field_key.clone();
-        let key_apply = field_key.clone();
-        let apply_key = format!("settings-text-{field_key}-apply");
-        let initial_for_edit = current_value.to_owned();
-        let initial_for_apply = current_value.to_owned();
-        let on_commit = Rc::new(on_commit);
-        let on_commit_enter = Rc::clone(&on_commit);
-        let on_commit_apply = Rc::clone(&on_commit);
-
-        let input = self
-            .input(edit)
+    fn apply_input(self, edit: &TextEdit, initial: String, on_commit: CommitHandler) -> El {
+        let key_edit = self.key.clone();
+        let key_submit = self.key.clone();
+        self.input(edit)
             .on_edit(move |s: &mut SettingsState| {
                 s.text_edits
                     .entry(key_edit.clone())
-                    .or_insert_with(|| TextEdit::new(&initial_for_edit))
+                    .or_insert_with(|| TextEdit::new(&initial))
             })
             .on_input_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
                 if ev.key == Key::Enter {
@@ -259,17 +297,39 @@ impl<'a> TextField<'a> {
                         .get(&key_submit)
                         .map(|ed| ed.text.clone())
                         .unwrap_or_default();
-                    on_commit_enter(s, val, tx);
+                    on_commit(s, val, tx);
                     return true;
                 }
                 false
-            });
+            })
+    }
 
-        let box_el = Self::frame(look, width, focused, input);
+    pub(super) fn apply(
+        mut self,
+        edit: &TextEdit,
+        current_value: &str,
+        on_commit: impl Fn(&mut SettingsState, String, &mut Tx) + 'static,
+    ) -> El {
+        let look = self.look;
+        let width = self.width;
+        let field_key = self.key.clone();
+        let trailing = self.trailing.take();
+        let focused = edit.focused;
+        let on_commit: CommitHandler = Rc::new(on_commit);
 
+        let input = self.apply_input(edit, current_value.to_owned(), Rc::clone(&on_commit));
+        let frame_spec = FrameSpec {
+            key: &field_key,
+            width,
+            focused,
+        };
+        let box_el = Self::frame(look, frame_spec, input);
+
+        let key_apply = field_key.clone();
+        let initial_for_apply = current_value.to_owned();
         let apply_btn = action_button(
             look,
-            apply_key,
+            format!("settings-text-{field_key}-apply"),
             "Apply",
             None,
             false,
@@ -279,18 +339,26 @@ impl<'a> TextField<'a> {
                     .text_edits
                     .get(&key_apply)
                     .map_or_else(|| initial_for_apply.clone(), |ed| ed.text.clone());
-                on_commit_apply(s, val, tx);
+                on_commit(s, val, tx);
             },
         );
 
-        row()
+        let actions = match trailing {
+            Some(extra) => row().gap(8.0).items_center().child(apply_btn).child(extra),
+            None => apply_btn,
+        };
+        let mut container = row()
             .gap(8.0)
             .flex_wrap()
             .min_w(0.0)
             .max_w_full()
             .items_center()
             .child(box_el)
-            .child(apply_btn)
+            .child(actions);
+        if matches!(width, FieldWidth::Flex { .. }) {
+            container = container.w_full();
+        }
+        container
     }
 
     pub(super) fn live(
@@ -300,7 +368,7 @@ impl<'a> TextField<'a> {
         on_commit: impl Fn(&mut SettingsState, String, &mut Tx) + 'static,
     ) -> El {
         let (look, width) = (self.look, self.width);
-        let field_key = &self.key;
+        let field_key = self.key.clone();
         let focused = edit.focused;
 
         let key_edit = field_key.clone();
@@ -343,7 +411,15 @@ impl<'a> TextField<'a> {
                 false
             });
 
-        Self::frame(look, width, focused, input)
+        Self::frame(
+            look,
+            FrameSpec {
+                key: &field_key,
+                width,
+                focused,
+            },
+            input,
+        )
     }
 
     fn draft_input(self, edit: &TextEdit) -> El {
@@ -364,7 +440,8 @@ impl<'a> TextField<'a> {
         let edit = state.draft_edits.get(&self.key).unwrap_or(&fallback);
         let focused = edit.focused;
 
-        let key_submit = self.key.clone();
+        let field_key = self.key.clone();
+        let key_submit = field_key.clone();
         let (look, width) = (self.look, self.width);
         let input = self.draft_input(edit).on_input_key(
             move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
@@ -381,14 +458,31 @@ impl<'a> TextField<'a> {
             },
         );
 
-        Self::frame(look, width, focused, input)
+        Self::frame(
+            look,
+            FrameSpec {
+                key: &field_key,
+                width,
+                focused,
+            },
+            input,
+        )
     }
 
     pub(super) fn draft(self, state: &SettingsState) -> El {
         let fallback = TextEdit::new("");
         let edit = state.draft_edits.get(&self.key).unwrap_or(&fallback);
         let focused = edit.focused;
+        let field_key = self.key.clone();
 
-        Self::frame(self.look, self.width, focused, self.draft_input(edit))
+        Self::frame(
+            self.look,
+            FrameSpec {
+                key: &field_key,
+                width: self.width,
+                focused,
+            },
+            self.draft_input(edit),
+        )
     }
 }
