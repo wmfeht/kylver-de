@@ -6,7 +6,7 @@ Source review found control targets as small as 18 logical px in the titlebar an
 
 ## Design comparison
 
-Each close control has a 32 × 32 px target around a 16 px icon. Hover affects only the close target; the active tab underline and drag area stay visible.
+Close buttons use a subtle hover fill without a border, keeping the active tab underline clear. Each 16 px icon retains a 32 × 32 px target.
 
 ### Window tabs with separate close, pin and maximize controls
 
