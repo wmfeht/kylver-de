@@ -11,6 +11,14 @@ pub const DEFAULT_FOCUSED_BORDER_PX: f32 = 2.0;
 
 pub const DEFAULT_RESIZE_HANDLE_PX: f32 = 6.0;
 
+pub const DEFAULT_CONTROL_TARGET_PX: f32 = 32.0;
+
+pub const DEFAULT_CONTROL_ICON_PX: f32 = 16.0;
+
+pub const DEFAULT_TAB_INDICATOR_PX: f32 = 2.0;
+
+pub const DEFAULT_TAB_CLOSE_PAD_PX: f32 = 2.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SsdNegotiationMode {
     #[default]
@@ -215,17 +223,27 @@ impl SsdMetrics {
         } else {
             4.0
         };
-        let titlebar_height = space.bar_height.clamp(24.0, 44.0);
-        let tab_strip_height = (space.bar_height - 2.0).clamp(22.0, 40.0);
         let border_width_unfocused = DEFAULT_UNFOCUSED_BORDER_PX;
         let border_width_focused = DEFAULT_FOCUSED_BORDER_PX;
         let resize_handle_thickness = DEFAULT_RESIZE_HANDLE_PX;
 
         let button_gap = space.xs.clamp(2.0, 8.0);
         let header_padding_x = space.sm.clamp(4.0, 16.0);
-        let button_size = (titlebar_height - space.xs * 2.0).clamp(18.0, 28.0);
+        let button_size = DEFAULT_CONTROL_TARGET_PX;
         let tab_gap = space.xs.clamp(2.0, 8.0);
-        let tab_close_size = (tab_strip_height - space.xs * 2.5).clamp(14.0, 22.0);
+        let tab_close_size = DEFAULT_CONTROL_TARGET_PX;
+
+        // Keep chrome tall enough for 32x32 targets clear of the 4px top resize handle,
+        // the 2px active tab underline, and the 1px bottom divider (40px inner row + 1px divider).
+        let min_chrome_height = DEFAULT_CONTROL_TARGET_PX + 9.0;
+        let titlebar_height = space
+            .bar_height
+            .max(min_chrome_height)
+            .clamp(min_chrome_height, 56.0);
+        let tab_strip_height = space
+            .bar_height
+            .max(min_chrome_height)
+            .clamp(min_chrome_height, 56.0);
 
         // Window frame outer radius uses `2 × base_radius` (8px at default 4px / 100% roundness,
         // 0px at 0% roundness, 16px at 200% roundness).

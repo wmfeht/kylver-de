@@ -21,9 +21,10 @@ pub use hit_test::{
     inverse_transform_point_with_y_offset, is_local_point_in_client_area,
 };
 pub use policy::{
-    DEFAULT_FOCUSED_BORDER_PX, DEFAULT_RESIZE_HANDLE_PX, DEFAULT_UNFOCUSED_BORDER_PX, SsdInsets,
-    SsdMetrics, SsdNegotiationMode, SsdNegotiationPolicy, SsdTabItem, SsdWindowSpec,
-    SsdWindowState, compute_ssd_insets, negotiate_decoration_style,
+    DEFAULT_CONTROL_ICON_PX, DEFAULT_CONTROL_TARGET_PX, DEFAULT_FOCUSED_BORDER_PX,
+    DEFAULT_RESIZE_HANDLE_PX, DEFAULT_TAB_CLOSE_PAD_PX, DEFAULT_TAB_INDICATOR_PX,
+    DEFAULT_UNFOCUSED_BORDER_PX, SsdInsets, SsdMetrics, SsdNegotiationMode, SsdNegotiationPolicy,
+    SsdTabItem, SsdWindowSpec, SsdWindowState, compute_ssd_insets, negotiate_decoration_style,
 };
 pub use renderer::{SsdFrameOutput, SsdSceneBuilder};
 
