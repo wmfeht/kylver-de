@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kylver_tokens::WorkspaceSwitchingMode;
 
@@ -83,6 +83,14 @@ pub(crate) fn handle_set_available_layouts(
     mark_layout_changed(ctx);
 }
 
+pub(crate) fn handle_set_disabled_layouts(ctx: &mut ReduceCtx<'_, '_>, disabled: BTreeSet<String>) {
+    ctx.state.disabled_layouts = disabled
+        .into_iter()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .collect();
+}
+
 pub(crate) fn handle_cycle_workspace_layout(ctx: &mut ReduceCtx<'_, '_>) {
     handle_cycle_workspace_layout_on_output(ctx, ctx.state.focused_output);
 }
@@ -91,14 +99,15 @@ pub(crate) fn handle_cycle_workspace_layout_on_output(
     ctx: &mut ReduceCtx<'_, '_>,
     output: OutputId,
 ) {
-    if ctx.state.available_layouts.len() <= 1 {
+    if ctx.state.available_layouts.is_empty() {
         return;
     }
     if resolve_output_active_workspace(ctx.state, output).is_none() {
         return;
     }
-    layout_apply::cycle_output_workspace_layout(ctx.state, output);
-    mark_layout_changed(ctx);
+    if layout_apply::cycle_output_workspace_layout(ctx.state, output) {
+        mark_layout_changed(ctx);
+    }
 }
 
 pub(crate) fn handle_set_workspace_layout(ctx: &mut ReduceCtx<'_, '_>, layout_id: String) {

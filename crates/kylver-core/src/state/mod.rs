@@ -5,7 +5,7 @@ mod outputs;
 mod queries;
 mod workspace;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::geometry::{
     DEFAULT_WORKSPACE_COUNT, DecorationStyle, Rect, Size, WindowId, WindowPose, WindowSizeHints,
@@ -110,6 +110,7 @@ pub struct CompositorState {
     pub(crate) prev_workspace: u32,
     pub(crate) default_layout_id: String,
     pub(crate) available_layouts: Vec<String>,
+    pub(crate) disabled_layouts: BTreeSet<String>,
     pub(crate) workspace_layouts: BTreeMap<WorkspaceKey, String>,
     pub(crate) next_id: u64,
     pub(crate) order: Vec<WindowId>,
@@ -170,6 +171,7 @@ impl CompositorState {
             prev_workspace: 1,
             default_layout_id: DEFAULT_LAYOUT_ID.to_owned(),
             available_layouts: vec![DEFAULT_LAYOUT_ID.to_owned()],
+            disabled_layouts: BTreeSet::new(),
             workspace_layouts: BTreeMap::new(),
             next_id: 1,
             order: Vec::new(),

@@ -20,7 +20,7 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult};
 use crate::state::{SettingRowLink, SettingsPage, SettingsState};
 
-pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decorations master dwindle scroll floating reload edit schema settings error traceback bundled user override focus policy hover click workspace layouts.toml manifest.toml";
+pub const SEARCH_KEYWORDS: &str = "extensions scripts luau plugins layouts decorations master dwindle scroll floating reload edit schema settings error traceback bundled user override enable disable manifest.toml layout.luau";
 
 const WINDOW_DECORATIONS_META: SearchMeta = SearchMeta::new(
     "extensions-window-decorations",
@@ -82,8 +82,12 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     hits
 }
 
+pub(crate) fn header_actions(state: &SettingsState, look: &KylverLook, compact: bool) -> El {
+    layouts::header_actions(state, look, compact)
+}
+
 fn any_layout_section_matches(state: &SettingsState, query: &SearchQuery) -> bool {
-    layouts::any_layout_matches(state, query) || layouts::WORKSPACE_LAYOUTS_META.matches(query)
+    layouts::any_layout_matches(state, query)
 }
 
 #[must_use]
@@ -216,25 +220,20 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
-    if let Some(card) = scripts_section(state, &query, menu_layer) {
-        out.push(section_heading(look, "PROGRAMMATIC LUAU SCRIPTS", true).key("scripts-heading"));
-        out.push(card.key("scripts-card"));
-    }
-
     let layouts_list_matches = layouts::LAYOUTS_LIST_META.matches(&query);
     if let Some(card) =
         layouts::layouts_list_section(state, layouts_list_matches, &query, menu_layer)
     {
-        out.push(section_heading(look, "INSTALLED LAYOUTS", out.is_empty()).key("layouts-heading"));
+        out.push(layouts::section_header(state, look, true));
         out.push(card.key("layouts-card"));
     }
 
-    if let Some(card) = layouts::workspace_layouts_section(state, &query, menu_layer) {
+    if let Some(card) = scripts_section(state, &query, menu_layer) {
         out.push(
-            section_heading(look, "PER-WORKSPACE LAYOUTS", out.is_empty())
-                .key("workspace-layouts-heading"),
+            section_heading(look, "PROGRAMMATIC LUAU SCRIPTS", out.is_empty())
+                .key("scripts-heading"),
         );
-        out.push(card.key("workspace-layouts-card"));
+        out.push(card.key("scripts-card"));
     }
 
     let ext_list_matches = EXTENSIONS_LIST_META.matches(&query);

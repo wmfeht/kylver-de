@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -257,6 +257,7 @@ pub enum Action {
         layouts: Vec<String>,
         default_layout: String,
     },
+    SetDisabledLayouts(BTreeSet<String>),
     CycleWorkspaceLayout,
     SetWorkspaceLayout(String),
     SetWorkspaceLayouts(BTreeMap<u32, String>),

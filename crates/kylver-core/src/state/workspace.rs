@@ -159,6 +159,34 @@ impl CompositorState {
     }
 
     #[must_use]
+    pub fn disabled_layouts(&self) -> &std::collections::BTreeSet<String> {
+        &self.disabled_layouts
+    }
+
+    #[must_use]
+    pub fn is_layout_disabled(&self, layout_id: &str) -> bool {
+        let needle = layout_id.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let needle_slug = needle.strip_prefix("kylver.").unwrap_or(needle);
+        self.disabled_layouts.iter().any(|entry| {
+            let entry = entry.trim();
+            let entry_slug = entry.strip_prefix("kylver.").unwrap_or(entry);
+            entry.eq_ignore_ascii_case(needle) || entry_slug.eq_ignore_ascii_case(needle_slug)
+        })
+    }
+
+    #[must_use]
+    pub fn enabled_layouts(&self) -> Vec<String> {
+        self.available_layouts
+            .iter()
+            .filter(|id| !self.is_layout_disabled(id))
+            .cloned()
+            .collect()
+    }
+
+    #[must_use]
     pub fn workspace_has_urgent_on(&self, output: OutputId, ws: u32) -> bool {
         let key = WorkspaceKey::new(output, ws);
         self.windows

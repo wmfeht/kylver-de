@@ -146,6 +146,8 @@ settings_host! {
 
         fn reload_layouts(&self) -> Result<(), String>;
 
+        fn set_layout_enabled(&self, id: &str, enabled: bool) -> Result<(), String>;
+
         fn workspace_layouts(&self) -> WorkspaceLayoutConfig;
 
         fn set_workspace_layout_assignment(

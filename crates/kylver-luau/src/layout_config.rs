@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -29,6 +29,8 @@ struct RawOutputWorkspaceLayouts {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct RawWorkspaceLayoutsFile {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    disabled: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     workspaces: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -43,6 +45,7 @@ pub struct OutputWorkspaceLayoutConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkspaceLayoutConfig {
+    pub disabled: BTreeSet<String>,
     pub workspaces: BTreeMap<u32, String>,
     pub outputs: Vec<OutputWorkspaceLayoutConfig>,
 }
@@ -69,21 +72,9 @@ impl WorkspaceLayoutConfig {
             return String::new();
         }
         let mut out = String::new();
-        if !normalized.workspaces.is_empty() {
-            out.push_str("[workspaces]\n");
-            append_workspace_entries(&mut out, &normalized.workspaces);
-        }
-        for entry in &normalized.outputs {
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str("[[outputs]]\n");
-            if let Ok(monitor_val) = toml::Value::try_from(&entry.monitor) {
-                out.push_str(&format!("monitor = {monitor_val}\n"));
-            }
-            out.push_str("[outputs.workspaces]\n");
-            append_workspace_entries(&mut out, &entry.workspaces);
-        }
+        append_disabled_section(&mut out, &normalized.disabled);
+        append_global_workspaces_section(&mut out, &normalized.workspaces);
+        append_outputs_section(&mut out, &normalized.outputs);
         out
     }
 
@@ -128,6 +119,7 @@ impl WorkspaceLayoutConfig {
 
     #[must_use]
     pub fn normalized(self) -> Self {
+        let disabled = clean_disabled_set(self.disabled);
         let workspaces = clean_workspace_map(self.workspaces);
         let outputs = self
             .outputs
@@ -142,8 +134,26 @@ impl WorkspaceLayoutConfig {
             })
             .collect();
         Self {
+            disabled,
             workspaces,
             outputs,
+        }
+    }
+
+    #[must_use]
+    pub fn is_disabled(&self, layout_id: &str) -> bool {
+        layout_id_in_set(&self.disabled, layout_id)
+    }
+
+    pub fn set_enabled(&mut self, layout_id: &str, enabled: bool) {
+        let trimmed = layout_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.disabled
+            .retain(|entry| !layout_ids_match(entry, trimmed));
+        if !enabled {
+            self.disabled.insert(trimmed.to_owned());
         }
     }
 
@@ -206,10 +216,11 @@ impl WorkspaceLayoutConfig {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.workspaces.is_empty() && self.outputs.is_empty()
+        self.disabled.is_empty() && self.workspaces.is_empty() && self.outputs.is_empty()
     }
 
     fn from_raw(raw: RawWorkspaceLayoutsFile) -> Self {
+        let disabled = clean_disabled_set(raw.disabled);
         let workspaces = parse_raw_workspace_map(raw.workspaces);
         let outputs = raw
             .outputs
@@ -224,10 +235,31 @@ impl WorkspaceLayoutConfig {
             })
             .collect();
         Self {
+            disabled,
             workspaces,
             outputs,
         }
     }
+}
+
+fn clean_disabled_set(raw: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+    raw.into_iter()
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty())
+        .collect()
+}
+
+fn layout_ids_match(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    let a_slug = a.strip_prefix("kylver.").unwrap_or(a);
+    let b_slug = b.strip_prefix("kylver.").unwrap_or(b);
+    a.eq_ignore_ascii_case(b) || a_slug.eq_ignore_ascii_case(b_slug)
+}
+
+fn layout_id_in_set(set: &BTreeSet<String>, layout_id: &str) -> bool {
+    let needle = layout_id.trim();
+    !needle.is_empty() && set.iter().any(|entry| layout_ids_match(entry, needle))
 }
 
 fn parse_raw_workspace_map(raw: BTreeMap<String, String>) -> BTreeMap<u32, String> {
@@ -282,6 +314,40 @@ fn resolve_layout_map(
         }
     }
     resolved
+}
+
+fn append_disabled_section(out: &mut String, disabled: &BTreeSet<String>) {
+    if disabled.is_empty() {
+        return;
+    }
+    let items: Vec<toml::Value> = disabled.iter().cloned().map(toml::Value::String).collect();
+    let list = toml::Value::Array(items);
+    out.push_str(&format!("disabled = {list}\n"));
+}
+
+fn append_global_workspaces_section(out: &mut String, workspaces: &BTreeMap<u32, String>) {
+    if workspaces.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str("[workspaces]\n");
+    append_workspace_entries(out, workspaces);
+}
+
+fn append_outputs_section(out: &mut String, outputs: &[OutputWorkspaceLayoutConfig]) {
+    for entry in outputs {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("[[outputs]]\n");
+        if let Ok(monitor_val) = toml::Value::try_from(&entry.monitor) {
+            out.push_str(&format!("monitor = {monitor_val}\n"));
+        }
+        out.push_str("[outputs.workspaces]\n");
+        append_workspace_entries(out, &entry.workspaces);
+    }
 }
 
 fn append_workspace_entries(out: &mut String, workspaces: &BTreeMap<u32, String>) {
@@ -492,6 +558,37 @@ monitor = { connector_name = "DP-2" }
         assert_eq!(
             dp2_resolved.get(&2).map(String::as_str),
             Some("kylver.floating")
+        );
+    }
+
+    #[test]
+    fn disabled_layouts_round_trip_and_match_short_or_prefixed_ids() {
+        let tmp = TempDir::new().expect("tempdir");
+        let path = tmp.path().join("layouts.toml");
+
+        let mut cfg = WorkspaceLayoutConfig::default();
+        cfg.workspaces.insert(2, "kylver.scroll".to_owned());
+        cfg.set_enabled("kylver.scroll", false);
+        cfg.set_enabled("  ", false);
+        assert!(cfg.is_disabled("kylver.scroll"));
+        assert!(cfg.is_disabled("scroll"));
+        assert!(!cfg.is_disabled("kylver.master"));
+        assert!(!cfg.is_empty());
+
+        cfg.save_atomic(&path).expect("save disabled");
+        let reloaded = WorkspaceLayoutConfig::load_from_path(&path).expect("reload disabled");
+        assert!(reloaded.is_disabled("kylver.scroll"));
+        assert_eq!(
+            reloaded.workspaces.get(&2).map(String::as_str),
+            Some("kylver.scroll")
+        );
+
+        let mut reenabled = reloaded;
+        reenabled.set_enabled("scroll", true);
+        assert!(!reenabled.is_disabled("kylver.scroll"));
+        assert_eq!(
+            reenabled.workspaces.get(&2).map(String::as_str),
+            Some("kylver.scroll")
         );
     }
 }

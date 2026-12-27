@@ -607,6 +607,9 @@ impl KylverState {
             .ok_or_else(|| format!("layout `{needle}` is not registered"))?;
 
         if self.core.active_layout_id() != resolved {
+            if self.core.is_layout_disabled(&resolved) {
+                return Err(format!("layout `{resolved}` is disabled"));
+            }
             self.dispatch(Action::SetWorkspaceLayout(resolved.clone()));
         }
         Ok(resolved)
@@ -635,6 +638,9 @@ impl KylverState {
             .ok_or_else(|| format!("layout `{needle}` is not registered"))?;
 
         if self.core.active_layout_id_on(output) != resolved {
+            if self.core.is_layout_disabled(&resolved) {
+                return Err(format!("layout `{resolved}` is disabled"));
+            }
             self.dispatch(Action::SetWorkspaceLayoutOnOutput {
                 output,
                 layout_id: resolved.clone(),
@@ -849,6 +855,13 @@ impl KylverState {
         };
         match WorkspaceLayoutConfig::load_from_path(path) {
             Ok(cfg) => {
+                let prev_disabled = self.core.disabled_layouts().clone();
+                if prev_disabled != cfg.disabled {
+                    self.dispatch(Action::SetDisabledLayouts(cfg.disabled.clone()));
+                    self.metadata_revision = self.metadata_revision.wrapping_add(1);
+                    self.needs_redraw = true;
+                    self.push_shell_state_snapshot();
+                }
                 let available = self.core.available_layouts().to_vec();
                 let outputs: Vec<(OutputId, String, MonitorIdentity)> =
                     self.outputs

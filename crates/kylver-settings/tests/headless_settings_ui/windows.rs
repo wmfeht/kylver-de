@@ -443,13 +443,24 @@ fn moved_controls_no_longer_duplicate_on_appearance_or_extensions() {
         true
     });
     step_expect_frame(&mut rt, "extensions without duplicate layout picker");
-    assert_missing_keys(&rt, &["settings-choice-extensions-active-layout-toggle"]);
+    assert_missing_keys(
+        &rt,
+        &[
+            "settings-choice-extensions-active-layout-toggle",
+            "workspace-layouts-card",
+            "layouts-use-kylver.master",
+            "layouts-use-kylver.dwindle",
+            "layouts-use-kylver.scroll",
+            "layouts-use-kylver.floating",
+        ],
+    );
     assert_has_keys(
         &rt,
         &[
             "settings-row-extensions-window-decorations",
             "layouts-card",
-            "workspace-layouts-card",
+            "layouts-reload-button",
+            "layouts-toggle-kylver.scroll",
         ],
     );
 }

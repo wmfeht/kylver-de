@@ -131,6 +131,30 @@ fn live_host_discovers_bundled_and_user_layouts_updates_defaults_and_persists_wo
         Some("user.custom")
     );
     assert!(!loaded.workspaces.contains_key(&3));
+
+    host.set_layout_enabled("user.custom", false)
+        .expect("disable custom layout");
+    let reloaded = host.workspace_layouts();
+    assert!(reloaded.is_disabled("user.custom"));
+    assert_eq!(
+        reloaded.workspaces.get(&2).map(String::as_str),
+        Some("user.custom")
+    );
+    let sock_unused = tmp.path().join("unused-after-disable.sock");
+    let reopened = isolated_host_with_xdg(&tmp, sock_unused);
+    let reopened_layouts = reopened.list_layouts();
+    let custom = reopened_layouts
+        .iter()
+        .find(|l| l.id == "user.custom")
+        .expect("disabled layout remains listed after reopen");
+    assert!(!custom.enabled);
+    assert!(
+        reopened_layouts
+            .iter()
+            .find(|l| l.id == "kylver.master")
+            .expect("master listed")
+            .enabled
+    );
 }
 
 #[test]
@@ -261,4 +285,86 @@ fn ipc_only_layouts_use_bundled_plugin_target_only_when_dir_exists() {
         .expect("no_dir entry");
     assert!(!no_dir.is_bundled);
     assert!(matches!(no_dir.manifest_target, EditorTarget::File(_)));
+}
+
+fn spawn_stale_disabled_ipc_server(
+    sock_path: &Path,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    JoinHandle<()>,
+) {
+    let listener = UnixListener::bind(sock_path).expect("bind mock socket");
+    let reloads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reloads_srv = std::sync::Arc::clone(&reloads);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_srv = std::sync::Arc::clone(&stop);
+    let server = thread::spawn(move || {
+        while !stop_srv.load(std::sync::atomic::Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let Ok(req) = read_request(&stream) else {
+                continue;
+            };
+            let resp = match req {
+                ControlRequest::LayoutList => ControlResponse::ok_data(
+                    "layouts",
+                    json!({
+                        "layouts": ["kylver.master"],
+                        "active": "kylver.master",
+                        "entries": [
+                            { "id": "kylver.master", "enabled": true },
+                            { "id": "user.custom", "enabled": false },
+                        ],
+                    }),
+                ),
+                ControlRequest::LayoutReload => {
+                    reloads_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ControlResponse::ok("Layouts reloaded")
+                }
+                other => ControlResponse::err(format!("unexpected: {other:?}")),
+            };
+            let _ = write_response(&mut stream, &resp);
+        }
+    });
+    (reloads, stop, server)
+}
+
+#[test]
+fn set_layout_enabled_notifies_compositor_and_ignores_stale_ipc_disabled_flag() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    write_fixture_layouts(tmp.path());
+
+    let sock_path = tmp.path().join("mock-stale-ipc.sock");
+    let (reloads, stop, server) = spawn_stale_disabled_ipc_server(&sock_path);
+
+    let host = isolated_host_with_xdg(&tmp, sock_path.clone());
+    host.set_layout_enabled("user.custom", false)
+        .expect("disable custom");
+    assert_eq!(reloads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(
+        !host
+            .list_layouts()
+            .iter()
+            .find(|l| l.id == "user.custom")
+            .expect("custom listed")
+            .enabled
+    );
+
+    host.set_layout_enabled("user.custom", true)
+        .expect("re-enable custom");
+    assert_eq!(reloads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(
+        host.list_layouts()
+            .iter()
+            .find(|l| l.id == "user.custom")
+            .expect("custom listed")
+            .enabled,
+        "re-enabled layout must not snap back to disabled on stale IPC"
+    );
+
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::os::unix::net::UnixStream::connect(&sock_path);
+    server.join().expect("server join");
 }
