@@ -202,19 +202,16 @@ fn check_startup(rt: &mut Panel, compact: bool, ctx: &str) {
     }
 }
 
-fn check_keyboard(rt: &mut Panel, compact: bool, ctx: &str) {
+fn check_keyboard(rt: &mut Panel, _compact: bool, ctx: &str) {
     navigate(rt, SettingsPage::Input);
     step_expect_frame(rt, ctx);
     let els = rt.runtime().elements();
     let header = find_el(&els, "input-xkb-layouts-header").rect;
-    let desc = find_text(&els, "Ordered XKB layouts applied to the compositor seat.").rect;
+    let heading = find_text(&els, "KEYBOARD LAYOUTS").rect;
     let add_menu = find_el(&els, "settings-choice-input-xkb-add-layout-toggle").rect;
 
-    assert_no_overlap(desc, add_menu, &format!("{ctx} keyboard desc vs add"));
+    assert_no_overlap(heading, add_menu, &format!("{ctx} keyboard heading vs add"));
     assert_within_x(add_menu, header, &format!("{ctx} keyboard add"));
-    if compact {
-        assert_below(add_menu, desc, &format!("{ctx} keyboard add"));
-    }
 }
 
 fn check_app_sync(rt: &mut Panel, compact: bool, ctx: &str) {

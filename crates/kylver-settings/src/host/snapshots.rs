@@ -453,6 +453,8 @@ pub struct InputConfigSnapshot {
     pub active_layout_index: u32,
     #[serde(default)]
     pub connected_devices: Vec<InputDeviceSummary>,
+    #[serde(default)]
+    pub active_input_method: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1,6 +1,15 @@
 // SPDX-License-Identifier: MIT
 
+use rune::{Color, Cursor, ScrollSpec, el};
+use rune_kit::{Placement, popover};
+
+use super::current_input::active_layout_slot_index;
+use super::muted_readable_ink;
 use super::*;
+use crate::controls::{
+    card_surface, control_border, mono_font, panel_border, readable_body_ink, section_heading_font,
+    small_medium_font,
+};
 use crate::shortcut_conflicts::{
     LAYOUT_SWITCH_CONFLICT_ID, LAYOUT_SWITCH_OPTIONS, LAYOUT_SWITCH_TOKENS,
     active_layout_switch_option, layout_switch_conflicts, layout_switch_label, xkb_layout_count,
@@ -57,9 +66,9 @@ const COMPOSE_KEY_OPTIONS: &[(&str, Option<&str>)] = &[
 const COMPOSE_KEY_TOKENS: &[&str] = &["compose:ralt", "compose:rctrl", "compose:menu"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct XkbLayoutSlot {
-    code: String,
-    variant: String,
+pub(super) struct XkbLayoutSlot {
+    pub(super) code: String,
+    pub(super) variant: String,
 }
 
 const LAYOUTS_META: SearchMeta = SearchMeta::new(
@@ -84,7 +93,8 @@ const REPEAT_RATE_META: SearchMeta = SearchMeta::new(
 pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     let kb = &state.input_config.config.keyboard;
     let show_layout_switch = layout_switch_row_visible(kb);
-    layout_matches(query, false)
+    super::current_input::matches_query(state, query)
+        || layout_matches(query, false)
         || GROUPS
             .iter()
             .filter(|g| g.id != LAYOUT_SWITCH_CONFLICT_ID || show_layout_switch)
@@ -115,23 +125,49 @@ pub(super) fn keyboard_dynamic_matches(state: &SettingsState, query: &SearchQuer
     })
 }
 
-pub(super) fn keyboard_section(
+fn matching_layout_switch_group(
+    kb: &KeyboardConfig,
+    kb_device_match: bool,
+    query: &SearchQuery,
+) -> Option<&'static OptionGroup> {
+    if !layout_switch_row_visible(kb) {
+        return None;
+    }
+    GROUPS
+        .iter()
+        .find(|g| g.id == LAYOUT_SWITCH_CONFLICT_ID)
+        .filter(|g| group_visible(g, true, kb_device_match, query))
+}
+
+pub(super) fn layouts_section(
     state: &SettingsState,
     query: &SearchQuery,
+    first: bool,
     menu_layer: &mut Vec<El>,
-) -> Vec<El> {
-    let mut cards = Vec::new();
+) -> Option<(El, El)> {
+    let kb = &state.input_config.config.keyboard;
     let kb_device_match = !query.is_empty() && keyboard_dynamic_matches(state, query);
+    let show_layouts = layout_matches(query, kb_device_match);
+    let switch_group = matching_layout_switch_group(kb, kb_device_match, query);
 
-    if layout_matches(query, kb_device_match)
-        && let Some(card) = xkb_layouts_card(state, menu_layer)
-    {
-        cards.push(card);
+    if !show_layouts && switch_group.is_none() {
+        return None;
     }
-    if let Some(card) = xkb_options_and_repeat_card(state, query, kb_device_match, menu_layer) {
-        cards.push(card);
+
+    let slots = parse_xkb_layouts(&kb.layout, &kb.variant);
+    let mut rows: Vec<Option<El>> = Vec::with_capacity(slots.len() + 1);
+    if show_layouts {
+        for idx in 0..slots.len() {
+            rows.push(Some(layout_row(state, &slots, idx, menu_layer)));
+        }
     }
-    cards
+    if let Some(group) = switch_group {
+        rows.push(Some(layout_switch_row(state, group, menu_layer)));
+    }
+    let card = group_card(&state.look, rows)?;
+    let add_control = add_layout_menu(state, &slots, menu_layer);
+    let header = layout_header(&state.look, first, add_control);
+    Some((header, card))
 }
 
 fn layout_matches(query: &SearchQuery, kb_device_match: bool) -> bool {
@@ -145,26 +181,11 @@ fn common_layout_matches(query: &SearchQuery) -> bool {
             .any(|(code, name)| query.matches_fields(&[code, name]))
 }
 
-fn xkb_layouts_card(state: &SettingsState, menu_layer: &mut Vec<El>) -> Option<El> {
-    let look = &state.look;
-    let kb = &state.input_config.config.keyboard;
-    let slots = parse_xkb_layouts(&kb.layout, &kb.variant);
-    let total = slots.len();
-    let mut rows: Vec<Option<El>> = Vec::with_capacity(total + 1);
-    rows.push(Some(layout_header(
-        look,
-        total,
-        add_layout_menu(state, &slots, menu_layer),
-    )));
-    for idx in 0..total {
-        rows.push(Some(layout_row(state, &slots, idx, menu_layer)));
-    }
-    group_card(look, rows)
-}
+const ADD_LAYOUT_ID: &str = "input-xkb-add-layout";
+const ADD_LAYOUT_TOGGLE_KEY: &str = "settings-choice-input-xkb-add-layout-toggle";
 
-fn add_layout_menu(state: &SettingsState, slots: &[XkbLayoutSlot], menu_layer: &mut Vec<El>) -> El {
-    let look = &state.look;
-    let add_options: Vec<ChoiceOption> = COMMON_XKB_LAYOUTS
+fn add_layout_options(slots: &[XkbLayoutSlot]) -> Vec<ChoiceOption> {
+    COMMON_XKB_LAYOUTS
         .iter()
         .filter(|(code, _)| {
             !slots
@@ -178,68 +199,179 @@ fn add_layout_menu(state: &SettingsState, slots: &[XkbLayoutSlot], menu_layer: &
                 });
             })
         })
-        .collect();
+        .collect()
+}
 
-    if add_options.is_empty() {
-        badge_pill(look, "All added", BadgeTone::Muted)
-    } else {
-        choice_menu(
-            state,
-            look,
-            ChoiceSpec {
-                id: Cow::Borrowed("input-xkb-add-layout"),
-                title: Cow::Borrowed("Add Keyboard Layout"),
-                current: "+ Add Keyboard Layout".to_owned(),
-                disabled: false,
-                options: add_options,
-            },
-            menu_layer,
-        )
+fn recessed_fill(look: &KylverLook) -> Color {
+    Color {
+        a: 1.0,
+        ..look.bg_bar
     }
 }
 
-fn layout_header(look: &KylverLook, total: usize, add_control: El) -> El {
+fn add_layout_trigger(look: &KylverLook, is_open: bool) -> El {
     let c = &look.kit.c;
-
-    let count_text = if total == 1 {
-        "1 layout".to_owned()
+    let (fill, border, ink) = if is_open {
+        (look.fill.highlight, c.border_active, c.text_accent)
     } else {
-        format!("{total} layouts")
+        let base_fill = recessed_fill(look);
+        let text_ink = readable_body_ink(look, look.bg_base, base_fill, c.text_strong);
+        (base_fill, control_border(look), text_ink)
     };
+    row()
+        .key(ADD_LAYOUT_TOGGLE_KEY)
+        .role("button")
+        .label("Add layout")
+        .checked(is_open)
+        .min_h(32.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(6.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(fill)
+        .border(1.0, border)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .hover(c.hover)
+        .press(look.fill.highlight)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState| {
+            s.close_font_pickers();
+            s.startup_app_picker.close();
+            s.open_choice = if s.open_choice.as_deref() == Some(ADD_LAYOUT_ID) {
+                None
+            } else {
+                Some(ADD_LAYOUT_ID.to_owned())
+            };
+        })
+        .child(look.icon_el(IconName::Plus, 13.0, ink))
+        .child(
+            text("Add layout")
+                .font(small_medium_font(look))
+                .color(ink)
+                .a11y_hidden(),
+        )
+}
+
+fn add_layout_menu(state: &SettingsState, slots: &[XkbLayoutSlot], menu_layer: &mut Vec<El>) -> El {
+    let look = &state.look;
+    let add_options = add_layout_options(slots);
+    if add_options.is_empty() {
+        return badge_pill(look, "All added", BadgeTone::Muted);
+    }
+    let is_open = state.open_choice.as_deref() == Some(ADD_LAYOUT_ID);
+    let trigger = add_layout_trigger(look, is_open);
+    if is_open {
+        menu_layer.push(add_layout_popover(look, add_options));
+    }
+    trigger
+}
+
+fn add_layout_option_row(look: &KylverLook, idx: usize, opt: ChoiceOption) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let on_pick = opt.on_pick;
+    row()
+        .key(format!("settings-choice-input-xkb-add-layout-opt-{idx}"))
+        .role("menuitemradio")
+        .label(opt.label.clone())
+        .checked(opt.selected)
+        .w_full()
+        .min_h(28.0)
+        .px(look.space.sm)
+        .py(look.space.xs)
+        .gap(10.0)
+        .items_center()
+        .radius(kit.radius.sm)
+        .hover(c.hover)
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+            s.open_choice = None;
+            on_pick(s, tx);
+            tx.return_focus(ADD_LAYOUT_TOGGLE_KEY.to_owned(), true);
+        })
+        .child(
+            text(opt.label)
+                .font(body_font(look))
+                .color(c.text_base)
+                .grow(1.0)
+                .a11y_hidden(),
+        )
+}
+
+fn add_layout_popover(look: &KylverLook, options: Vec<ChoiceOption>) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let rows: Vec<El> = options
+        .into_iter()
+        .enumerate()
+        .map(|(idx, opt)| add_layout_option_row(look, idx, opt))
+        .collect();
+    let body = col()
+        .key("settings-choice-input-xkb-add-layout-menu")
+        .role("menu")
+        .label("Add Keyboard Layout")
+        .min_w(196.0)
+        .max_h(280.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .modal_tx(true, move |s: &mut SettingsState, tx: &mut Tx| {
+            s.open_choice = None;
+            tx.focus(ADD_LAYOUT_TOGGLE_KEY.to_owned(), true);
+        })
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(look.space.xs)
+                .gap(look.space.xxs)
+                .children(rows),
+        );
+    let opaque_fill = Color {
+        a: 1.0,
+        ..look.transparency.opaque(c.surface_raised)
+    };
+    let border = if look.transparency.enabled {
+        look.transparency
+            .frosted_border(kit.alpha(c.std_border, 0.5))
+    } else {
+        c.border_base
+    };
+    let surface = popover::raised(kit, body, kit.radius.md)
+        .fill(opaque_fill)
+        .border(1.0, border);
+    popover::anchored(
+        kit,
+        surface,
+        ADD_LAYOUT_TOGGLE_KEY,
+        Placement::BottomEnd,
+        look.space.xs,
+    )
+}
+
+fn layout_header(look: &KylverLook, first: bool, add_control: El) -> El {
+    let heading = text("KEYBOARD LAYOUTS")
+        .font(section_heading_font(look))
+        .color(look.kit.c.text_muted);
+
     row()
         .key("input-xkb-layouts-header")
         .w_full()
         .min_w(0.0)
-        .px(18.0)
-        .py(12.0)
+        .px(4.0)
+        .pt(if first { 0.0 } else { 24.0 })
+        .pb(10.0)
         .flex_wrap()
         .gaps(8.0, look.space.md)
+        .justify_between()
         .items_center()
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(250.0)
-                .gap(2.0)
-                .child(
-                    row()
-                        .gap(look.space.sm)
-                        .flex_wrap()
-                        .items_center()
-                        .child(
-                            text("Keyboard Layouts")
-                                .font(row_title_font(look))
-                                .color(c.text_base),
-                        )
-                        .child(badge_pill(look, count_text, BadgeTone::Muted)),
-                )
-                .child(
-                    text("Ordered XKB layouts applied to the compositor seat.")
-                        .font(row_desc_font(look))
-                        .color(c.text_muted)
-                        .wrap(),
-                ),
-        )
+        .child(heading)
         .child(add_control)
 }
 
@@ -252,7 +384,10 @@ fn layout_row(
     let slot = &slots[idx];
     let look = &state.look;
     let c = &look.kit.c;
-    let active_idx = state.input_config.active_layout_index as usize;
+    let card_bg = card_surface(look);
+    let active_idx = active_layout_slot_index(slots.len(), state.input_config.active_layout_index);
+    let is_active = idx == active_idx;
+    let layout_name = xkb_layout_name(&slot.code);
     let layout_label = format_xkb_layout_label(&slot.code);
     let variant_label = variant_display_label(&slot.code, &slot.variant);
     let variant_options = build_variant_options(&slot.code, &slot.variant, idx);
@@ -271,19 +406,33 @@ fn layout_row(
     );
 
     let [up_btn, down_btn, remove_btn] = layout_actions(look, &layout_label, idx, slots.len());
-    let icon_color = if idx == active_idx {
-        c.icon_accent
-    } else {
-        c.icon_muted
-    };
-    let label_cluster = layout_row_label(look, icon_color, layout_label, &slot.variant);
+    let label_cluster = layout_row_label(look, &slot.code, layout_name, &slot.variant);
 
-    let controls = row()
+    let mut controls = row()
         .gap(6.0)
         .flex_wrap()
         .min_w(0.0)
         .max_w_full()
-        .items_center()
+        .items_center();
+
+    if is_active {
+        let active_ink = readable_body_ink(look, card_bg, card_bg, c.text_accent);
+        controls = controls.child(
+            row()
+                .key("input-xkb-active-layout-badge")
+                .gap(4.0)
+                .pr(6.0)
+                .items_center()
+                .child(look.icon_el(IconName::Check, 13.0, active_ink))
+                .child(
+                    text("Active layout")
+                        .font(small_medium_font(look))
+                        .color(active_ink),
+                ),
+        );
+    }
+
+    controls = controls
         .child(variant_menu)
         .child(up_btn)
         .child(down_btn)
@@ -294,7 +443,7 @@ fn layout_row(
         .w_full()
         .min_w(0.0)
         .px(18.0)
-        .py(10.0)
+        .py(12.0)
         .flex_wrap()
         .gaps(8.0, look.space.md)
         .items_center()
@@ -302,23 +451,37 @@ fn layout_row(
         .child(controls)
 }
 
-fn layout_row_label(
-    look: &KylverLook,
-    icon_color: rune::Color,
-    label: String,
-    variant: &str,
-) -> El {
+fn layout_row_label(look: &KylverLook, code: &str, name: &str, variant: &str) -> El {
+    let c = &look.kit.c;
+    let card_bg = card_surface(look);
+    let chip_fill = recessed_fill(look);
+    let code_ink = readable_body_ink(look, card_bg, chip_fill, c.text_base);
+    let title_ink = readable_body_ink(look, card_bg, card_bg, c.text_strong);
+    let code_chip = row()
+        .min_w(32.0)
+        .px(8.0)
+        .py(4.0)
+        .center()
+        .radius(look.round(5.0))
+        .fill(chip_fill)
+        .border(1.0, panel_border(look))
+        .child(
+            text(code.trim().to_ascii_lowercase())
+                .font(mono_font(look))
+                .color(code_ink),
+        );
+
     let mut cluster = row()
         .grow(1.0)
         .shrink()
-        .min_w(180.0)
-        .gap(look.space.sm)
+        .min_w(160.0)
+        .gap(look.space.md)
         .items_center()
-        .child(look.icon_el(IconName::Keyboard, 15.0, icon_color))
+        .child(code_chip)
         .child(
-            text(label)
-                .font(body_font(look))
-                .color(look.kit.c.text_base)
+            text(name.to_owned())
+                .font(row_title_font(look))
+                .color(title_ink)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
@@ -330,13 +493,58 @@ fn layout_row_label(
     cluster
 }
 
+struct LayoutActionSpec {
+    key: String,
+    label: String,
+    icon_name: IconName,
+    disabled: bool,
+}
+
+fn layout_action_button(
+    look: &KylverLook,
+    spec: LayoutActionSpec,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    let c = &look.kit.c;
+    let card_bg = card_surface(look);
+    let ink = if spec.disabled {
+        c.text_weak
+    } else {
+        muted_readable_ink(look, card_bg, c.text_muted)
+    };
+    let btn = el()
+        .key(spec.key)
+        .role("button")
+        .label(spec.label)
+        .size(28.0, 28.0)
+        .center()
+        .radius(look.round(6.0))
+        .fill(Color::TRANSPARENT)
+        .focusable(!spec.disabled)
+        .disabled(spec.disabled)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .child(look.icon_el(spec.icon_name, 14.0, ink));
+
+    if spec.disabled {
+        btn.layer_opacity(crate::controls::DISABLED_OPACITY)
+    } else {
+        btn.cursor(Cursor::Pointer)
+            .hover(c.hover)
+            .press(c.pressed)
+            .press_on_return()
+            .on_press(on_press)
+    }
+}
+
 fn layout_actions(look: &KylverLook, layout_label: &str, idx: usize, total: usize) -> [El; 3] {
-    let up_btn = icon_button(
+    let up_btn = layout_action_button(
         look,
-        format!("input-xkb-up-{idx}"),
-        format!("Move {layout_label} up"),
-        IconName::ChevronUp,
-        idx == 0,
+        LayoutActionSpec {
+            key: format!("input-xkb-up-{idx}"),
+            label: format!("Move {layout_label} up"),
+            icon_name: IconName::ArrowUp,
+            disabled: idx == 0,
+        },
         move |s, _| {
             s.update_input_config(|cfg| {
                 move_xkb_layout(&mut cfg.keyboard, idx, -1);
@@ -344,12 +552,14 @@ fn layout_actions(look: &KylverLook, layout_label: &str, idx: usize, total: usiz
         },
     );
 
-    let down_btn = icon_button(
+    let down_btn = layout_action_button(
         look,
-        format!("input-xkb-down-{idx}"),
-        format!("Move {layout_label} down"),
-        IconName::ChevronDown,
-        idx + 1 >= total,
+        LayoutActionSpec {
+            key: format!("input-xkb-down-{idx}"),
+            label: format!("Move {layout_label} down"),
+            icon_name: IconName::ArrowDown,
+            disabled: idx + 1 >= total,
+        },
         move |s, _| {
             s.update_input_config(|cfg| {
                 move_xkb_layout(&mut cfg.keyboard, idx, 1);
@@ -357,12 +567,14 @@ fn layout_actions(look: &KylverLook, layout_label: &str, idx: usize, total: usiz
         },
     );
 
-    let remove_btn = icon_button(
+    let remove_btn = layout_action_button(
         look,
-        format!("input-xkb-remove-{idx}"),
-        format!("Remove {layout_label}"),
-        IconName::Trash,
-        total <= 1,
+        LayoutActionSpec {
+            key: format!("input-xkb-remove-{idx}"),
+            label: format!("Remove {layout_label}"),
+            icon_name: IconName::Trash,
+            disabled: total <= 1,
+        },
         move |s, _| {
             s.update_input_config(|cfg| {
                 remove_xkb_layout(&mut cfg.keyboard, idx);
@@ -392,7 +604,7 @@ const GROUPS: &[OptionGroup] = &[
     },
     OptionGroup {
         id: LAYOUT_SWITCH_CONFLICT_ID,
-        title: "Layout Switch Shortcut",
+        title: "Layout switch shortcut",
         description: "Key combination to cycle between keyboard layouts. Mod matches Super in desktop shortcuts.",
         keywords: "input keyboard xkb options layout switch shortcut toggle alt+shift alt + shift mod+space mod + space super+space caps lock",
         tokens: LAYOUT_SWITCH_TOKENS,
@@ -419,24 +631,17 @@ fn group_visible(
     kb_device_match || query.matches_fields(&[group.title, group.description, group.keywords])
 }
 
-fn xkb_options_and_repeat_card(
+pub(super) fn options_and_repeat_card(
     state: &SettingsState,
     query: &SearchQuery,
-    kb_device_match: bool,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
-    let show_layout_switch = layout_switch_row_visible(&state.input_config.config.keyboard);
+    let kb_device_match = !query.is_empty() && keyboard_dynamic_matches(state, query);
     let mut rows = Vec::new();
-    for group in GROUPS
-        .iter()
-        .filter(|g| group_visible(g, show_layout_switch, kb_device_match, query))
-    {
-        let row = if group.id == LAYOUT_SWITCH_CONFLICT_ID {
-            layout_switch_row(state, group, menu_layer)
-        } else {
-            option_picker(state, group, menu_layer)
-        };
-        rows.push(Some(row));
+    for group in GROUPS.iter().filter(|g| {
+        g.id != LAYOUT_SWITCH_CONFLICT_ID && group_visible(g, false, kb_device_match, query)
+    }) {
+        rows.push(Some(option_picker(state, group, menu_layer)));
     }
     if kb_device_match || REPEAT_DELAY_META.matches(query) {
         rows.push(Some(repeat_delay(state)));
@@ -457,23 +662,47 @@ fn layout_switch_row(
         return inactive_layout_switch_row(state, group);
     }
     let look = &state.look;
+    let c = &look.kit.c;
+    let card_bg = card_surface(look);
     let current_tok = active_layout_switch_option(&kb.options);
     let picker = build_option_choice_menu(state, group, current_tok, menu_layer);
     let conflicts = layout_switch_conflicts(&state.keybinds, kb);
-    let row_el = option_row(
-        look,
-        RowSpec::new(group.id, group.title, group.description).overridden(current_tok.is_some()),
-        picker,
-    );
     if conflicts.is_empty() {
-        return row_el;
+        return option_row(
+            look,
+            RowSpec::new(group.id, group.title, group.description),
+            picker,
+        );
     }
-    col()
-        .key("input-xkb-layout-switch-wrap")
+
+    let mod_is_super = current_tok == Some("grp:win_space_toggle");
+    let copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(220.0)
+        .gap(3.0)
+        .child(
+            text(group.title.to_owned())
+                .key(format!("settings-row-title-{}", group.id))
+                .font(row_title_font(look))
+                .color(readable_body_ink(look, card_bg, card_bg, c.text_strong))
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(layout_switch_conflict_line(look, &conflicts, mod_is_super));
+
+    row()
+        .key(format!("settings-row-{}", group.id))
         .w_full()
         .min_w(0.0)
-        .child(row_el)
-        .child(layout_switch_conflict_strip(look, &conflicts))
+        .px(18.0)
+        .py(15.0)
+        .flex_wrap()
+        .gaps(10.0, look.space.xl)
+        .items_center()
+        .child(copy)
+        .child(picker)
 }
 
 fn inactive_layout_switch_row(state: &SettingsState, group: &'static OptionGroup) -> El {
@@ -507,35 +736,70 @@ fn inactive_layout_switch_row(state: &SettingsState, group: &'static OptionGroup
     )
 }
 
-fn layout_switch_conflict_strip(
+fn layout_switch_conflict_line(
     look: &KylverLook,
     conflicts: &[crate::shortcut_conflicts::LayoutSwitchConflict],
+    mod_is_super: bool,
 ) -> El {
-    let mut strip = row()
+    let c = &look.kit.c;
+    let card_bg = card_surface(look);
+    let warn_ink = readable_body_ink(look, card_bg, card_bg, c.warning.fg);
+    let muted_ink = muted_readable_ink(look, card_bg, c.text_muted);
+    let mut line = row()
         .key("input-xkb-layout-switch-conflicts")
         .w_full()
         .min_w(0.0)
-        .px(18.0)
-        .pb(12.0)
         .flex_wrap()
-        .gaps(6.0, 8.0)
+        .gaps(4.0, 4.0)
         .items_center()
-        .child(badge_pill(look, "Conflicts with", BadgeTone::Danger));
-    for conflict in conflicts {
+        .child(look.icon_el(IconName::Warning, 13.0, warn_ink))
+        .child(
+            text("Conflicts with")
+                .font(row_desc_font(look))
+                .color(warn_ink),
+        );
+    for (idx, conflict) in conflicts.iter().enumerate() {
+        if idx > 0 {
+            line = line.child(text(",").font(row_desc_font(look)).color(warn_ink));
+        }
         let target_id = conflict.id.clone();
         let link_label = if conflict.via_alias {
             format!("{} (alias)", conflict.label)
         } else {
             conflict.label.clone()
         };
-        strip = strip.child(crate::controls::conflict_link_pill(
-            look,
-            format!("input-layout-switch-conflict-{}", conflict.id),
-            link_label,
-            move |s, tx| s.open_keybind_action(&target_id, tx),
-        ));
+        line = line.child(
+            row()
+                .key(format!("input-layout-switch-conflict-{}", conflict.id))
+                .role("link")
+                .label(link_label.clone())
+                .px(2.0)
+                .radius(look.round(4.0))
+                .hover(c.hover)
+                .press(c.pressed)
+                .focusable(true)
+                .focus_ring(2.0, -2.0, c.border_focus)
+                .cursor(Cursor::Pointer)
+                .press_on_return()
+                .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+                    s.open_keybind_action(&target_id, tx);
+                })
+                .child(
+                    text(link_label)
+                        .font(row_desc_font(look))
+                        .color(warn_ink)
+                        .a11y_hidden(),
+                ),
+        );
     }
-    strip
+    if mod_is_super {
+        line = line.child(
+            text("\u{00B7} Mod is Super")
+                .font(row_desc_font(look))
+                .color(muted_ink),
+        );
+    }
+    line
 }
 
 fn build_option_choice_menu(
@@ -653,7 +917,7 @@ fn repeat_rate(state: &SettingsState) -> El {
     )
 }
 
-fn parse_xkb_layouts(layout: &str, variant: &str) -> Vec<XkbLayoutSlot> {
+pub(super) fn parse_xkb_layouts(layout: &str, variant: &str) -> Vec<XkbLayoutSlot> {
     let codes: Vec<String> = layout
         .split(',')
         .map(str::trim)
@@ -756,6 +1020,14 @@ fn remove_xkb_layout(kb: &mut KeyboardConfig, idx: usize) -> bool {
     slots.remove(idx);
     write_xkb_layouts(kb, &slots);
     true
+}
+
+pub(super) fn xkb_layout_name(code: &str) -> &str {
+    let trimmed = code.trim();
+    COMMON_XKB_LAYOUTS
+        .iter()
+        .find(|&&(c, _)| c.eq_ignore_ascii_case(trimmed))
+        .map_or(trimmed, |&(_, name)| name)
 }
 
 fn format_xkb_layout_label(code: &str) -> String {

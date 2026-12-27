@@ -8,20 +8,21 @@ use kylver_tokens::{
     AccelProfile, ClickMethod, DEFAULT_ACCEL_SPEED, DEFAULT_CURSOR_SIZE, DEFAULT_REPEAT_DELAY_MS,
     DEFAULT_REPEAT_RATE, InputConfig, KeyboardConfig, ScrollMethod,
 };
-use rune::{El, Tx, col, row, text};
+use rune::{Color, El, Tx, col, row, text};
 
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, Range, RowSpec,
-    action_button, badge_pill, body_font, choice_menu, focus_parent_if_collapsed, group_card,
-    icon_button, keyed_slider_control, option_row, row_desc_font, row_title_font, section_heading,
-    segmented_toggles, segmented_toggles_owned, switch_row,
+    action_button, badge_pill, body_font, card_surface, choice_menu, focus_parent_if_collapsed,
+    group_card, keyed_slider_control, mix_srgb, option_row, readable_body_ink, row_desc_font,
+    row_title_font, section_heading, segmented_toggles, segmented_toggles_owned, switch_control,
+    switch_row,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
 use crate::state::{SettingsPage, SettingsState};
 
+mod current_input;
 mod keyboard;
-use keyboard::keyboard_section;
 pub(crate) use keyboard::replace_xkb_option_group;
 pub const SEARCH_KEYWORDS: &str = "input keyboard layouts xkb variant caps lock escape ctrl swap layout switch shortcut compose repeat delay rate ms hz mouse pointer acceleration speed flat adaptive natural scroll natural scrolling left handed middle click emulation touchpad tap drag clickfinger button areas scroll two-finger edge dwt disable while typing cursor theme size px reset input.toml";
 
@@ -60,24 +61,24 @@ const MOUSE_MIDDLE_META: SearchMeta = SearchMeta::new(
 const TOUCHPAD_TAP_META: SearchMeta = SearchMeta::new(
     "input-touchpad-tap",
     "Tap-to-Click",
-    "Tap the touchpad with one, two, or three fingers to click.",
+    "Tap with one, two or three fingers to click.",
     "input touchpad tap to click",
 );
 const TOUCHPAD_DRAG_META: SearchMeta = SearchMeta::new(
     "input-touchpad-drag",
     "Tap-and-Drag",
-    "Double-tap and hold to drag windows or select text.",
+    "Turn on Tap-to-Click to drag with a double-tap and hold.",
     "input touchpad tap and drag gesture",
 );
 const TOUCHPAD_NATURAL_META: SearchMeta = SearchMeta::new(
     "input-touchpad-natural-scroll",
-    "Natural Scrolling",
-    "Scroll content in the same direction as finger movement.",
+    "Natural scrolling",
+    "Content moves in the same direction as your fingers.",
     "input touchpad natural scroll natural scrolling invert",
 );
 const TOUCHPAD_CLICK_META: SearchMeta = SearchMeta::new(
     "input-touchpad-click-method",
-    "Click Method",
+    "Click method",
     "Choose clickfinger or button areas for clickpad clicks.",
     "input touchpad click method clickfinger button areas clickpad",
 );
@@ -187,26 +188,47 @@ fn cursor_dynamic_matches(state: &SettingsState, query: &SearchQuery) -> bool {
 
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
+    build_with_layout(state, menu_layer, state.nav.rail.compact)
+}
+
+#[must_use]
+pub fn build_with_layout(
+    state: &SettingsState,
+    menu_layer: &mut Vec<El>,
+    compact: bool,
+) -> Vec<El> {
     let look = &state.look;
     let query = SearchQuery::parse(&state.search_query.text);
 
     let mut out = Vec::new();
     let mut first = true;
 
-    let keyboard_cards = keyboard_section(state, &query, menu_layer);
-    if !keyboard_cards.is_empty() {
-        out.push(section_heading(look, "KEYBOARD LAYOUTS & REPEAT", first));
+    if current_input::matches_query(state, &query) {
+        out.push(section_heading(look, "CURRENT INPUT", first));
         first = false;
-        append_keyboard_cards(&mut out, look, keyboard_cards);
+        out.push(current_input::current_input_card(state, compact));
     }
-    if let Some(card) = mouse_section(state, &query) {
-        out.push(section_heading(look, "MOUSE", first));
+
+    if let Some((header, card)) = keyboard::layouts_section(state, &query, first, menu_layer) {
+        out.push(header);
         first = false;
         out.push(card);
     }
 
     if let Some(card) = touchpad_section(state, &query) {
         out.push(section_heading(look, "TOUCHPAD", first));
+        first = false;
+        out.push(card);
+    }
+
+    if let Some(card) = keyboard::options_and_repeat_card(state, &query, menu_layer) {
+        out.push(section_heading(look, "KEYBOARD OPTIONS & REPEAT", first));
+        first = false;
+        out.push(card);
+    }
+
+    if let Some(card) = mouse_section(state, &query) {
+        out.push(section_heading(look, "MOUSE", first));
         first = false;
         out.push(card);
     }
@@ -220,16 +242,6 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(footer(state));
     }
     out
-}
-
-fn append_keyboard_cards(out: &mut Vec<El>, look: &KylverLook, keyboard_cards: Vec<El>) {
-    for (idx, card) in keyboard_cards.into_iter().enumerate() {
-        if idx > 0 {
-            out.push(col().w_full().pt(look.space.md).child(card));
-        } else {
-            out.push(card);
-        }
-    }
 }
 
 fn footer(state: &SettingsState) -> El {
@@ -554,13 +566,9 @@ const TOUCHPAD_METAS: &[SearchMeta] = &[
 fn touchpad_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
     let device_match = !query.is_empty() && touchpad_dynamic_matches(state, query);
     let drag_matches = device_match || TOUCHPAD_DRAG_META.matches(query);
-    let tap_enabled = state.input_config.config.touchpad.tap;
     let rows = TOUCHPAD_METAS
         .iter()
         .filter(|meta| {
-            if meta.id == TOUCHPAD_DRAG_META.id && !tap_enabled {
-                return false;
-            }
             device_match || meta.matches(query) || (meta.id == TOUCHPAD_TAP_META.id && drag_matches)
         })
         .map(|meta| Some(build_touchpad_row(state, meta.id)))
@@ -572,11 +580,8 @@ fn build_touchpad_row(state: &SettingsState, id: &str) -> El {
     let look = &state.look;
     let tp = &state.input_config.config.touchpad;
     match id {
-        "input-touchpad-tap" => switch_row(
-            look,
-            TOUCHPAD_TAP_META.row_spec().overridden(!tp.tap),
-            tp.tap,
-            |s, on, tx| {
+        "input-touchpad-tap" => {
+            switch_row(look, TOUCHPAD_TAP_META.row_spec(), tp.tap, |s, on, tx| {
                 s.update_input_config(|cfg| cfg.touchpad.tap = on);
                 if !on {
                     let _ = focus_parent_if_collapsed(
@@ -585,14 +590,12 @@ fn build_touchpad_row(state: &SettingsState, id: &str) -> El {
                         &["settings-switch-input-touchpad-tap-and-drag"],
                     );
                 }
-            },
-        ),
+            })
+        }
         "input-touchpad-drag" => tap_drag(state),
         "input-touchpad-natural-scroll" => input_switch(
             look,
-            TOUCHPAD_NATURAL_META
-                .row_spec()
-                .overridden(!tp.natural_scroll),
+            TOUCHPAD_NATURAL_META.row_spec(),
             tp.natural_scroll,
             |cfg, v| cfg.touchpad.natural_scroll = v,
         ),
@@ -617,26 +620,131 @@ fn touchpad_speed_row(state: &SettingsState) -> El {
     )
 }
 
+const MUTED_TARGET_CONTRAST: f32 = 4.75;
+
+fn clamp_unit(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        fallback
+    }
+}
+
+fn composite_srgb_over(fg: Color, bg: Color) -> Color {
+    let a = clamp_unit(fg.a, 1.0);
+    let blend = |f: f32, b: f32| {
+        let out_srgb = rune::color::srgb_encode(clamp_unit(f, 0.0)) * a
+            + rune::color::srgb_encode(clamp_unit(b, 0.0)) * (1.0 - a);
+        rune::color::srgb_decode(out_srgb)
+    };
+    Color {
+        r: blend(fg.r, bg.r),
+        g: blend(fg.g, bg.g),
+        b: blend(fg.b, bg.b),
+        a: 1.0,
+    }
+}
+
+fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| {
+        0.2126 * clamp_unit(c.r, 0.0)
+            + 0.7152 * clamp_unit(c.g, 0.0)
+            + 0.0722 * clamp_unit(c.b, 0.0)
+    };
+    let l1 = lum(a);
+    let l2 = lum(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub(super) fn muted_readable_ink(look: &KylverLook, card_bg: Color, preferred: Color) -> Color {
+    let c = &look.kit.c;
+    let base_surface = look.transparency.opaque(c.bg_base);
+    let surface = composite_srgb_over(card_bg, base_surface);
+    let contrast_of = |fg: Color| linear_contrast_ratio(composite_srgb_over(fg, surface), surface);
+
+    if contrast_of(preferred) >= MUTED_TARGET_CONTRAST {
+        return preferred;
+    }
+
+    for step in 1..=255u8 {
+        let t = f32::from(step) / 255.0;
+        let candidate = mix_srgb(preferred, c.text_strong, t);
+        if contrast_of(candidate) >= MUTED_TARGET_CONTRAST {
+            return candidate;
+        }
+    }
+
+    readable_body_ink(look, card_bg, card_bg, c.text_strong)
+}
+
 fn tap_drag(state: &SettingsState) -> El {
     let look = &state.look;
+    let c = &look.kit.c;
+    let card_bg = card_surface(look);
     let tp = &state.input_config.config.touchpad;
     let disabled = !tp.tap;
     let description = if disabled {
-        "Requires Tap-to-Click to be turned on. Double-tap and hold to drag windows, sliders, or selections."
+        "Turn on Tap-to-Click to drag with a double-tap and hold."
     } else {
         "Double-tap and hold to drag windows, sliders, or selections."
     };
-    switch_row(
+    let (title_ink, desc_ink) = if disabled {
+        (
+            muted_readable_ink(look, card_bg, mix_srgb(c.text_muted, c.text_base, 0.18)),
+            muted_readable_ink(look, card_bg, c.text_muted),
+        )
+    } else {
+        (
+            readable_body_ink(look, card_bg, card_bg, c.text_base),
+            muted_readable_ink(look, card_bg, c.text_muted),
+        )
+    };
+
+    let copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(220.0)
+        .gap(3.0)
+        .child(
+            text("Tap-and-Drag")
+                .key("settings-row-title-input-touchpad-tap-and-drag")
+                .font(row_title_font(look))
+                .color(title_ink)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(description)
+                .font(row_desc_font(look))
+                .color(desc_ink)
+                .wrap(),
+        );
+
+    let toggle = switch_control(
         look,
-        RowSpec::new("input-touchpad-tap-and-drag", "Tap-and-Drag", description)
-            .indented()
-            .disabled(disabled)
-            .overridden(tp.tap && !tp.tap_and_drag),
+        "settings-switch-input-touchpad-tap-and-drag".to_owned(),
+        "Tap-and-Drag",
         tp.tap && tp.tap_and_drag,
+        disabled,
         |s, enabled, _| {
             s.update_input_config(|cfg| cfg.touchpad.tap_and_drag = enabled);
         },
-    )
+    );
+
+    row()
+        .key("settings-row-input-touchpad-tap-and-drag")
+        .w_full()
+        .min_w(0.0)
+        .pl(36.0)
+        .pr(18.0)
+        .py(15.0)
+        .flex_wrap()
+        .gaps(10.0, look.space.xl)
+        .items_center()
+        .child(copy)
+        .child(toggle)
 }
 
 fn click_method(state: &SettingsState) -> El {
@@ -654,12 +762,7 @@ fn click_method(state: &SettingsState) -> El {
     );
     option_row(
         look,
-        RowSpec::new(
-            "input-touchpad-click-method",
-            "Click Method",
-            "Clickfinger uses finger count anywhere; Button Areas maps bottom corners.",
-        )
-        .overridden(current != ClickMethod::Clickfinger),
+        RowSpec::new("input-touchpad-click-method", "Click method", ""),
         control,
     )
 }
@@ -1028,5 +1131,40 @@ mod tests {
             .expect("step Input page frame with open choice_menu")
             .expect("popover frame must emit FrameMeta");
         assert!(popover_meta.instance_count > meta.instance_count);
+    }
+
+    #[test]
+    fn muted_readable_ink_keeps_subtitle_and_disabled_hierarchy_on_arctic_dusk() {
+        let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
+        let state = SettingsState::new(host, SettingsPage::Input);
+        let look = &state.look;
+        let c = &look.kit.c;
+        let card_bg = card_surface(look);
+        let surface = composite_srgb_over(card_bg, look.transparency.opaque(c.bg_base));
+        let ratio = |fg: Color| linear_contrast_ratio(composite_srgb_over(fg, surface), surface);
+
+        let sub_ink = muted_readable_ink(look, card_bg, c.text_muted);
+        let sub_cr = ratio(sub_ink);
+        let title_cr = ratio(c.text_strong);
+        let enabled_row_title_cr = ratio(c.text_base);
+        let warn_cr = ratio(c.warning.fg);
+        assert!(
+            (4.5..=5.5).contains(&sub_cr),
+            "expected muted subtitle contrast in 4.5..=5.5, got {sub_cr:.2}"
+        );
+        assert!(sub_cr < warn_cr && warn_cr < title_cr);
+
+        let disabled_title_ink =
+            muted_readable_ink(look, card_bg, mix_srgb(c.text_muted, c.text_base, 0.18));
+        let disabled_title_cr = ratio(disabled_title_ink);
+        assert!(disabled_title_cr >= 4.5);
+        assert!(disabled_title_cr < enabled_row_title_cr);
+        assert!(sub_cr <= disabled_title_cr);
+
+        let low_muted = Color::srgb(0x737a84);
+        let adjusted = muted_readable_ink(look, card_bg, low_muted);
+        let adjusted_cr = ratio(adjusted);
+        assert!(adjusted_cr >= 4.75);
+        assert!(adjusted_cr < title_cr);
     }
 }

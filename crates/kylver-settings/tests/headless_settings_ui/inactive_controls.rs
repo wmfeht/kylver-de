@@ -571,10 +571,13 @@ fn assert_displays_and_input_hidden(rt: &mut Panel) {
     });
     let _ = step_expect_frame(rt, "input tap off");
     assert!(has_live_key(rt, "settings-switch-input-touchpad-tap"));
-    assert!(!has_live_key(
+    assert!(has_live_key(rt, "settings-row-input-touchpad-tap-and-drag"));
+    assert_bar_effect_switch_state(
         rt,
-        "settings-row-input-touchpad-tap-and-drag"
-    ));
+        "settings-switch-input-touchpad-tap-and-drag",
+        true,
+        "input tap off disables tap-and-drag",
+    );
     assert!(rt.inspect_state(|s| s.input_config.config.touchpad.tap_and_drag));
 }
 
