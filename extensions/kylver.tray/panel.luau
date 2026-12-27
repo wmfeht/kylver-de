@@ -824,7 +824,7 @@ local function render_inline_menu_entries(
 						ui.row({
 							key = "tray-inline-submenu:" .. tostring(entry.id),
 							gap = 0,
-							padding = { left = (if depth == 0 then 32 else 12) * scale, right = (if depth == 0 then 11 else 0) * scale, top = 2, bottom = 2 },
+							padding = { left = (if depth == 0 then 49 else 12) * scale, right = (if depth == 0 then 11 else 0) * scale, top = 2, bottom = 2 },
 						}, {
 							ui.box({
 								width = 2,
@@ -1083,8 +1083,6 @@ function Panel.render_manage(
 		key = "tray-manage-card",
 		width = inner_width,
 		bg = "surface.raised",
-		border_width = 1,
-		border_color = "border.subtle",
 		radius = 8,
 		clip = true,
 		padding = { top = 4 * scale, bottom = 4 * scale, left = 0, right = 0 },
