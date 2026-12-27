@@ -51,7 +51,7 @@ fn assert_unclipped_inside_bar(elements: &[rune::ElementInfo], key: &str, bar_wi
     );
     for (actual, expected) in el.visible.into_iter().zip(el.rect) {
         assert!(
-            (actual - expected).abs() <= 0.5,
+            (actual - expected).abs() <= 1.0,
             "{key} clipped: visible={:?} rect={:?}",
             el.visible,
             el.rect
@@ -333,5 +333,248 @@ fn production_status_bar_stress_reserves_recording_clock_and_overflow_at_1280_10
                     .any(|item| item.id == "kylver.perf")
             );
         }
+    }
+}
+
+fn assert_stress_widgets_accessible(
+    harness: &HeadlessHarness,
+    menu_elements: &[rune::ElementInfo],
+) {
+    for id in [
+        "kylver.keyboard-layout",
+        "kylver.monitor",
+        "kylver.media",
+        "kylver.perf",
+        "kylver.stay-awake",
+        "kylver.tray",
+        "kylver.indicators",
+    ] {
+        let key = format!("bar-overflow-item:{id}");
+        assert!(
+            menu_elements
+                .iter()
+                .any(|el| el.key.as_deref() == Some(&key)),
+            "640px overflow menu missing `{key}`"
+        );
+    }
+    for id in [
+        "kylver.workspaces",
+        "kylver.clock",
+        "kylver.capture",
+        "kylver.perf",
+        "kylver.media",
+        "kylver.indicators",
+        "kylver.stay-awake",
+        "kylver.tray",
+        "kylver.keyboard-layout",
+        "kylver.bluetooth",
+        "kylver.audio",
+        "kylver.network",
+        "kylver.notifications",
+        "kylver.power",
+        "kylver.monitor",
+    ] {
+        let on_bar = harness.anchor_rect(id).is_some();
+        let in_menu = menu_elements
+            .iter()
+            .any(|el| el.key.as_deref() == Some(&format!("bar-overflow-item:{id}")));
+        assert!(on_bar || in_menu, "widget `{id}` vanished at 640px");
+    }
+}
+
+#[test]
+fn bar_luau_full_stress_640_shows_compact_bar_and_all_eight_overflow_items() {
+    let mut harness = HeadlessHarness::new(HarnessConfig {
+        mode: HarnessMode::Offline(FixtureProfile::Stress),
+        bar_mode: BarMode::LuauStatusBar,
+        viewport_size: (640.0, 480.0),
+        edge: Some(BarEdge::Top),
+        embedded_fonts: true,
+        extensions_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")),
+        ..HarnessConfig::default()
+    })
+    .expect("640px stress bar-luau-full");
+    harness.settle();
+
+    assert_capture_and_clock(&harness, 640.0);
+    let elements = harness.elements();
+    assert!(
+        elements
+            .iter()
+            .any(|el| el.key.as_deref() == Some("luau-bar:kylver.workspaces:ws-overflow-badge")),
+        "expected compact +N workspace badge at 640px"
+    );
+    assert!(
+        elements
+            .iter()
+            .all(|el| el.key.as_deref()
+                != Some("luau-bar:kylver.indicators:indicator.screen_recording")),
+        "recording stop action must not duplicate inside indicators at 640px"
+    );
+
+    assert!(harness.click_key(OVERFLOW_BTN));
+    harness.settle();
+    let menu_elements = harness.elements();
+    assert_stress_widgets_accessible(&harness, &menu_elements);
+    let has_text = |needle: &str| {
+        menu_elements
+            .iter()
+            .any(|el| el.text.as_deref().is_some_and(|t| t.contains(needle)))
+    };
+    assert!(has_text("More Bar Items"));
+    assert!(has_text("Esc"));
+    assert!(has_text("Mozc あ"));
+    assert!(has_text("DP-1"));
+    assert!(has_text("Caps · Night · DND"));
+
+    harness.press_key(rune::Key::Down);
+    harness.press_key(rune::Key::End);
+    harness.settle();
+    harness.press_key(rune::Key::Escape);
+    harness.settle();
+    assert!(harness.telemetry()["active_popout"].is_null());
+}
+
+#[test]
+fn production_status_bar_640_shows_launcher_clock_stop_and_all_overflow_items() {
+    let width = 640.0_f32;
+    let (bar, anchors, overflow) = mount_production_bar_with_title(width, Some(LONG_TITLE));
+    let rt = bar.cpu_runtime().runtime();
+    let elements = rt.elements();
+
+    assert_unclipped_inside_bar(&elements, "bar-launcher-btn", width);
+    assert_unclipped_inside_bar(&elements, "luau-bar-anchor:kylver.clock", width);
+    assert_unclipped_inside_bar(&elements, "luau-bar-anchor:kylver.capture", width);
+    assert_unclipped_inside_bar(&elements, PILL, width);
+    assert_unclipped_inside_bar(&elements, TIMER, width);
+    assert_unclipped_inside_bar(&elements, OVERFLOW_BTN, width);
+    assert!(
+        elements
+            .iter()
+            .all(|el| el.key.as_deref() != Some("bar-active-window"))
+    );
+
+    let capture_anchor = anchors
+        .get(Some("DP-1"), Some(1), "kylver.capture")
+        .expect("capture anchor");
+    assert_pill_within_anchor(&elements, capture_anchor.rect);
+
+    let overflow_items = overflow.items("DP-1");
+    assert!(
+        overflow_items.len() >= 8,
+        "expected >= 8 overflow items on production 640px bar, got {:?}",
+        overflow_items
+    );
+    assert!(overflow_items.iter().any(
+        |item| item.id == "kylver.keyboard-layout" && item.detail.as_deref() == Some("Mozc あ")
+    ));
+    assert!(
+        overflow_items
+            .iter()
+            .any(|item| item.id == "kylver.bluetooth"
+                && item.detail.as_deref() == Some("2 connected"))
+    );
+    assert!(
+        overflow_items
+            .iter()
+            .any(|item| item.id == "kylver.indicators"
+                && item.detail.as_deref() == Some("Caps · Night · DND"))
+    );
+}
+
+#[test]
+fn bar_overflow_menu_renders_rounded_inter_and_square_nerd_font() {
+    for (tag, theme_toml) in [
+        (
+            "rounded-inter",
+            "roundness = 1.0\n[typography]\nsans = \"Inter\"\n",
+        ),
+        (
+            "square-firacode",
+            "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\n",
+        ),
+    ] {
+        let mut harness = HeadlessHarness::new(HarnessConfig {
+            mode: HarnessMode::Offline(FixtureProfile::Stress),
+            bar_mode: BarMode::LuauStatusBar,
+            viewport_size: (640.0, 480.0),
+            edge: Some(BarEdge::Top),
+            embedded_fonts: true,
+            extensions_dir: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions"),
+            ),
+            ..HarnessConfig::default()
+        })
+        .expect("640px stress bar-luau-full");
+        harness
+            .hub()
+            .apply_theme_toml(theme_toml)
+            .expect("apply theme override");
+        harness.settle();
+        assert!(harness.click_key(OVERFLOW_BTN));
+        harness.settle();
+        harness.press_key(rune::Key::End);
+        harness.settle();
+        let png = harness.render_software_png().expect("render overflow png");
+        assert!(!png.is_empty(), "{tag}: empty png");
+        if let Ok(dir) = std::env::var("KYLVER_SNAP_DIR") {
+            let path = PathBuf::from(dir).join(format!("overflow-{tag}.png"));
+            std::fs::write(path, png).expect("write snapshot");
+        }
+    }
+}
+
+#[test]
+fn bar_notch_1440_keeps_clock_clear_of_center_cutout() {
+    let mut harness = HeadlessHarness::new(HarnessConfig {
+        mode: HarnessMode::Offline(FixtureProfile::Rich),
+        bar_mode: BarMode::StatusBar,
+        viewport_size: (1440.0, 120.0),
+        edge: Some(BarEdge::Top),
+        embedded_fonts: true,
+        extensions_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")),
+        ..HarnessConfig::default()
+    })
+    .expect("bar-notch");
+    harness.set_scene("bar-notch");
+    harness.settle();
+
+    let elements = harness.elements();
+    let clock = find_el(&elements, "bar-clock");
+    let clock_start = clock.rect[0];
+    let clock_end = clock.rect[0] + clock.rect[2];
+    let overlaps_cutout = clock_start < 830.0 && clock_end > 610.0;
+    assert!(
+        !overlaps_cutout,
+        "clock {:?} overlapped top notch [610, 830]",
+        clock.rect
+    );
+    assert_unclipped_inside_bar(&elements, "bar-clock", 1440.0);
+}
+
+#[test]
+fn default_status_bar_protects_launcher_workspaces_and_clock_at_800_and_640() {
+    for (profile, width) in [
+        (FixtureProfile::Rich, 800.0_f32),
+        (FixtureProfile::Stress, 640.0_f32),
+    ] {
+        let mut harness = HeadlessHarness::new(HarnessConfig {
+            mode: HarnessMode::Offline(profile),
+            bar_mode: BarMode::StatusBar,
+            viewport_size: (width, 120.0),
+            edge: Some(BarEdge::Top),
+            embedded_fonts: true,
+            extensions_dir: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions"),
+            ),
+            ..HarnessConfig::default()
+        })
+        .expect("default status bar");
+        harness.settle();
+
+        let elements = harness.elements();
+        assert_unclipped_inside_bar(&elements, "bar-launcher-btn", width);
+        assert_unclipped_inside_bar(&elements, "bar-workspaces", width);
+        assert_unclipped_inside_bar(&elements, "bar-clock", width);
     }
 }

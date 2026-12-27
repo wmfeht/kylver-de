@@ -153,6 +153,7 @@ pub(super) struct ZoneBatchParams<'a> {
     pub(super) metrics: BarMetrics,
     pub(super) has_builtin_launcher: bool,
     pub(super) active_window_width: f32,
+    pub(super) notch_width: f32,
 }
 
 struct PlannedCandidate {
@@ -570,6 +571,7 @@ fn build_pressure_plan(
             recording_active: query.recording,
             reserved,
             active_window_width,
+            notch_width: params.notch_width,
         },
         &items,
     )
@@ -610,19 +612,19 @@ fn span_override(
 
 fn overflow_display_order(id: &str) -> u8 {
     match id {
-        "kylver.perf" => 1,
-        "kylver.media" => 2,
-        "kylver.capture" => 3,
-        "kylver.indicators" => 4,
-        "kylver.stay-awake" => 5,
-        "kylver.tray" => 6,
-        "kylver.keyboard-layout" => 7,
-        "kylver.bluetooth" => 8,
-        "kylver.audio" => 9,
+        "kylver.keyboard-layout" => 1,
+        "kylver.bluetooth" => 2,
+        "kylver.monitor" => 3,
+        "kylver.media" => 4,
+        "kylver.perf" => 5,
+        "kylver.stay-awake" => 6,
+        "kylver.tray" => 7,
+        "kylver.indicators" => 8,
+        "kylver.notifications" => 9,
         "kylver.network" => 10,
-        "kylver.notifications" => 11,
+        "kylver.audio" => 11,
         "kylver.power" => 12,
-        "kylver.monitor" => 13,
+        "kylver.capture" => 13,
         _ => 20,
     }
 }

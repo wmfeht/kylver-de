@@ -138,7 +138,20 @@ fn power_after_clock_leaves_room_for_workspace_strip() {
 
 #[test]
 fn collapsed_indicators_release_their_popup_anchor_until_visible_again() {
-    let mut harness = stress_bar(BarEdge::Top);
+    let mut harness = HeadlessHarness::new(HarnessConfig {
+        mode: HarnessMode::Offline(FixtureProfile::Stress),
+        bar_mode: BarMode::LuauStatusBar,
+        viewport_size: (1280.0, 540.0),
+        edge: Some(BarEdge::Top),
+        embedded_fonts: true,
+        extensions_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")),
+        ..HarnessConfig::default()
+    })
+    .expect("wide stress bar");
+    let mut config = harness.live_state.hub.snapshot().config;
+    config.bar.layout = Some(compact_five_zone_layout());
+    harness.live_state.hub.set_config(config);
+    harness.settle();
     let id = "kylver.indicators";
     assert!(harness.anchor_rect(id).is_some());
     harness.set_scene("bar-left");

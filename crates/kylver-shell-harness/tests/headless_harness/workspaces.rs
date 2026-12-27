@@ -48,9 +48,13 @@ fn assert_disjoint(harness: &HeadlessHarness, edge: BarEdge) {
         "notifications",
         "power",
     ] {
-        let rect = harness
-            .element_rect(&format!("luau-bar-anchor:kylver.{id}"))
-            .unwrap_or_else(|| panic!("missing {id} on {edge:?}"));
+        let Some(rect) = harness.element_rect(&format!("luau-bar-anchor:kylver.{id}")) else {
+            assert!(
+                harness.element_rect("bar-overflow-btn").is_some(),
+                "missing {id} on {edge:?} without overflow button"
+            );
+            continue;
+        };
         assert!(
             rect[axis] >= end - 0.5,
             "{edge:?} {id}: {rect:?} after {end}"
@@ -107,7 +111,12 @@ fn ten_slots_leave_separate_targets_for_the_badge_and_tray() {
             "{edge:?}"
         );
         assert!(harness.telemetry()["active_popout"].is_null());
-        assert!(harness.click_key("luau-bar:kylver.tray:tray-chevron"));
+        if !harness.click_key("luau-bar:kylver.tray:tray-chevron") {
+            assert!(harness.click_key("bar-overflow-btn"));
+            harness.settle();
+            assert!(harness.click_key("bar-overflow-item:kylver.tray"));
+            harness.settle();
+        }
         assert_eq!(harness.telemetry()["active_popout"], "kylver.tray");
     }
 }

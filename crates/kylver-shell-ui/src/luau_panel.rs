@@ -18,7 +18,8 @@ mod hud;
 pub use hud::LuauHudSurface;
 
 use crate::bar::overflow::{
-    BAR_OVERFLOW_OWNER_ID, BarOverflowRegistry, OverflowPanelCtx, render_overflow_panel,
+    BAR_OVERFLOW_OWNER_ID, BarOverflowRegistry, OverflowKeyCtx, OverflowPanelCtx,
+    handle_overflow_panel_key, render_overflow_panel,
 };
 use crate::luau_renderer::{
     ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, TooltipAnchorCache,
@@ -335,13 +336,19 @@ impl LuauPanelSurface {
         let monitor_name = ctx.output_name().unwrap_or("primary").to_owned();
         let monitor_gid = ctx.output.as_ref().map(|o| o.global_name);
         if owner_id == BAR_OVERFLOW_OWNER_ID {
-            let items = self
+            let (items, focused_index) = self
                 .overflow
                 .as_ref()
-                .map(|reg| reg.items(&monitor_name))
+                .map(|reg| {
+                    (
+                        reg.items(&monitor_name),
+                        reg.menu_state(&monitor_name).focused_index,
+                    )
+                })
                 .unwrap_or_default();
             return Some(render_overflow_panel::<ComponentHost>(OverflowPanelCtx {
                 items: &items,
+                focused_index,
                 monitor_name,
                 monitor_gid,
                 output_size: layout.output_size,
@@ -376,6 +383,28 @@ impl LuauPanelSurface {
             .with_tooltip_anchors(Arc::clone(&self.tooltip_anchors))
             .with_scroll_gutter(crate::luau_scroll::PANEL_SCROLL_GUTTER_PX);
         Some(render_view_node(&view_node, &render_ctx))
+    }
+
+    fn handle_overflow_key(
+        &self,
+        ctx: &SurfaceContext,
+        key: &KeyEvent,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
+        handle_overflow_panel_key(
+            key,
+            OverflowKeyCtx {
+                monitor_name: ctx.output_name().unwrap_or("primary").to_owned(),
+                monitor_gid: ctx.output.as_ref().map(|o| o.global_name),
+                output_size: ctx.output_size(),
+                bar_edge: ctx.snapshot.config.bar.position,
+                registry: self.overflow.as_ref(),
+                extensions: Arc::clone(&self.extensions),
+                popups: Arc::clone(&self.popups),
+                anchors: Arc::clone(&self.bar_anchors),
+                dispatcher: dispatcher.clone(),
+            },
+        )
     }
 }
 
@@ -440,11 +469,20 @@ impl ShellComponent for LuauPanelSurface {
 
     fn on_key(
         &mut self,
-        _ctx: &SurfaceContext,
+        ctx: &SurfaceContext,
         key: &KeyEvent,
         _tx: &mut Tx,
         dispatcher: &ShellDispatcher,
     ) -> bool {
+        let owner = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_popout_owner()
+            .map(str::to_owned);
+        if owner.as_deref() == Some(BAR_OVERFLOW_OWNER_ID) {
+            return self.handle_overflow_key(ctx, key, dispatcher);
+        }
         if key.key == Key::Escape {
             dispatcher.dispatch(ShellAction::DismissPopout);
             return true;
@@ -454,12 +492,6 @@ impl ShellComponent for LuauPanelSurface {
             return true;
         }
 
-        let owner = self
-            .popups
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .active_popout_owner()
-            .map(str::to_owned);
         if let Some(ext_id) = owner
             && let Ok(Some(h)) =
                 crate::luau_renderer::try_extension_handle(&self.extensions, &ext_id)

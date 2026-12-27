@@ -51,7 +51,9 @@ impl BarRenderCtx<'_> {
     fn is_narrow(&self, bar_width: f32, font_scale: f32, workspace_count: usize) -> bool {
         let has_ext =
             self.params.right_indicators.is_some() || self.params.zone_indicators.is_some();
-        has_ext && bar_width < 1120.0 * font_scale && self.needs_indicator_space(workspace_count)
+        has_ext
+            && (bar_width < 960.0 * font_scale
+                || (bar_width < 1120.0 * font_scale && self.needs_indicator_space(workspace_count)))
     }
 
     fn bar_width(&self) -> f32 {
@@ -101,6 +103,7 @@ impl BarRenderCtx<'_> {
             floating,
             center_beside_right: false,
             notch_floor: None,
+            notch_width: 0.0,
             item_gap: 4.0 * params.metrics.font_scale,
             effects: Some(bar_fx),
             shadow_bleed: bleed_insets.inward,

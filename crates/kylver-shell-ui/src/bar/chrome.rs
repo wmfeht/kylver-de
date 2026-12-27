@@ -365,6 +365,79 @@ pub fn compute_five_zone_geometry(
     }
 }
 
+fn is_top_cutout(edge: BarEdge, spec: &NotchSpec) -> bool {
+    edge == BarEdge::Top && spec.edge == BarEdge::Top && spec.effective_floor() > 0.0
+}
+
+#[must_use]
+pub fn notch_exclusion_span(
+    bar_span: f32,
+    edge: BarEdge,
+    notch: Option<&NotchSpec>,
+) -> Option<ZoneSpan> {
+    let spec = notch.filter(|s| is_top_cutout(edge, s))?;
+    let span = finite_non_neg(bar_span);
+    let width = finite_non_neg(spec.width).min(span);
+    (width > 0.0).then(|| ZoneSpan {
+        start: ((span - width) * 0.5).max(0.0),
+        length: width,
+    })
+}
+
+struct CutoutClusterLayout {
+    span: f32,
+    left_end: f32,
+    right_start: f32,
+    gap: f32,
+    cluster_len: f32,
+    cutout: ZoneSpan,
+}
+
+impl CutoutClusterLayout {
+    fn start(self) -> f32 {
+        let beside_right = (self.right_start - self.gap - self.cluster_len).clamp(0.0, self.span);
+        if beside_right >= self.cutout.end() {
+            return beside_right;
+        }
+        let beside_left =
+            (self.cutout.start - self.gap - self.cluster_len).max(self.left_end + self.gap);
+        if beside_left + self.cluster_len <= self.cutout.start + 0.5 {
+            return beside_left.clamp(0.0, self.span);
+        }
+        let left_room = (self.cutout.start - self.left_end).max(0.0);
+        let right_room = (self.right_start - self.cutout.end()).max(0.0);
+        if left_room >= right_room {
+            (self.cutout.start - self.cluster_len)
+                .max(0.0)
+                .min(self.span)
+        } else {
+            self.cutout
+                .end()
+                .min((self.span - self.cluster_len).max(0.0))
+        }
+    }
+}
+
+fn shift_center_for_cutout(geom: &mut FiveZoneGeometry, span: f32, gap: f32, cutout: ZoneSpan) {
+    if !geom.center_cluster_span().overlaps(cutout) {
+        return;
+    }
+    let cluster_len = geom.center_begin.length + geom.center.length + geom.center_end.length;
+    let cb_start = CutoutClusterLayout {
+        span: finite_non_neg(span),
+        left_end: geom.left.end(),
+        right_start: geom.right.start,
+        gap: finite_non_neg(gap),
+        cluster_len,
+        cutout,
+    }
+    .start();
+    let clamped_span = finite_non_neg(span);
+    geom.center_begin.start = cb_start;
+    geom.center.start = (cb_start + geom.center_begin.length).clamp(0.0, clamped_span);
+    geom.center_end.start = (geom.center.start + geom.center.length).clamp(0.0, clamped_span);
+}
+
 #[must_use]
 pub fn compute_five_zone_geometry_with_notch(
     bar_span: f32,
@@ -377,7 +450,12 @@ pub fn compute_five_zone_geometry_with_notch(
 ) -> FiveZoneGeometry {
     let eff_thickness = notch.map_or(bar_thickness, |n| n.effective_bar_size(edge, bar_thickness));
     let beside_right = notch.is_some_and(|n| n.center_beside_right(edge, eff_thickness));
-    compute_five_zone_geometry(bar_span, edge_margin, cluster_gap, beside_right, sizes)
+    let mut geom =
+        compute_five_zone_geometry(bar_span, edge_margin, cluster_gap, beside_right, sizes);
+    if beside_right && let Some(cutout) = notch_exclusion_span(bar_span, edge, notch) {
+        shift_center_for_cutout(&mut geom, bar_span, cluster_gap, cutout);
+    }
+    geom
 }
 
 #[derive(Default)]
@@ -398,6 +476,7 @@ pub struct FiveZoneBarOptions<'a> {
     pub floating: bool,
     pub center_beside_right: bool,
     pub notch_floor: Option<f32>,
+    pub notch_width: f32,
     pub item_gap: f32,
     pub effects: Option<SurfaceEffects>,
     pub shadow_bleed: f32,
@@ -416,6 +495,7 @@ impl Default for FiveZoneBarOptions<'_> {
             floating: false,
             center_beside_right: false,
             notch_floor: None,
+            notch_width: 0.0,
             item_gap: 4.0,
             effects: None,
             shadow_bleed: 0.0,
@@ -438,6 +518,7 @@ impl FiveZoneBarOptions<'_> {
             }
             if spec.center_beside_right(self.edge, effective) {
                 self.center_beside_right = true;
+                self.notch_width = finite_non_neg(spec.width);
             }
         }
         self

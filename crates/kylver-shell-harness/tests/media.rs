@@ -111,7 +111,7 @@ fn fitting_title_stays_fully_visible_during_playback() {
 
 #[test]
 fn squeezed_short_title_scrolls_without_reallocating_the_bar_on_pause() {
-    let mut h = center_begin_media(FixtureProfile::Stress, BarEdge::Top, (860.0, 720.0));
+    let mut h = center_begin_media(FixtureProfile::Stress, BarEdge::Top, (480.0, 720.0));
     let track = |status: &str| {
         serde_json::json!({"active": {
             "key": "spotify", "title": "WWWWWWWWWWWW", "playback_status": status
@@ -136,7 +136,7 @@ fn squeezed_short_title_scrolls_without_reallocating_the_bar_on_pause() {
 
 #[test]
 fn collapsed_media_leaves_the_clock_clickable() {
-    let mut h = center_begin_media(FixtureProfile::Stress, BarEdge::Top, (680.0, 720.0));
+    let mut h = center_begin_media(FixtureProfile::Stress, BarEdge::Top, (260.0, 720.0));
     let elements = h.elements();
     assert_eq!(element(&elements, BUTTON).rect[2], 0.0);
     assert!(h.click_extension("kylver.clock"));

@@ -9,9 +9,13 @@ mod panel;
 mod registry;
 
 pub use button::{OverflowButtonCtx, render_overflow_button};
-pub use panel::{OverflowPanelCtx, render_overflow_panel};
+pub use panel::{
+    OverflowActivateCtx, OverflowKeyCtx, OverflowPanelCtx, activate_overflow_menu_item,
+    handle_overflow_panel_key, render_overflow_panel,
+};
 pub use registry::{
-    BarOverflowRegistry, OverflowActionKind, OverflowItem, overflow_item_from_node,
+    BarOverflowRegistry, OverflowActionKind, OverflowItem, OverflowMenuEffect, OverflowMenuInput,
+    OverflowMenuState, overflow_item_from_node, reduce_overflow_menu,
 };
 
 pub const BAR_OVERFLOW_OWNER_ID: &str = "kylver.bar-overflow";

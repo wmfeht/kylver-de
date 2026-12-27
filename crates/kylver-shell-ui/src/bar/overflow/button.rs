@@ -143,7 +143,7 @@ fn toggle_overflow_popup(
     let spec = target.card_spec(
         BAR_OVERFLOW_OWNER_ID,
         (
-            (280.0, 260.0),
+            (320.0, 380.0),
             clearance_from_edge(target.bar_edge, target.bar_thickness, floating_margins),
         ),
         anchors,

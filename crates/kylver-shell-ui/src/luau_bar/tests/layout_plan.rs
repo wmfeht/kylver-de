@@ -257,6 +257,7 @@ fn capture_modified_at(
         metrics,
         has_builtin_launcher: false,
         active_window_width: 0.0,
+        notch_width: 0.0,
     });
     composer
         .layout_state
