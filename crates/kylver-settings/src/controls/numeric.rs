@@ -9,7 +9,7 @@ mod input;
 mod keyed;
 mod slider;
 
-pub(super) use keyed::KeyedNumber;
+pub(super) use keyed::{KeyedNumber, SliderInput, SliderStyle};
 pub(super) use slider::slider_row;
 
 pub(super) struct Field<T> {

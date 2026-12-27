@@ -25,8 +25,8 @@ pub const MIN_WIDTH: f32 = 760.0;
 pub const MIN_HEIGHT: f32 = 520.0;
 
 pub use controls::{
-    LogicalMonitorRect, MONITOR_SNAP_THRESHOLD_PX, MonitorCanvasState, battery_pill,
-    level_meter_bar, monitor_arrangement_canvas, readable_accent_ink, signal_badge,
+    LogicalMonitorRect, MIC_METER_SEGMENTS, MONITOR_SNAP_THRESHOLD_PX, MonitorCanvasState,
+    battery_pill, level_meter_bar, monitor_arrangement_canvas, readable_accent_ink, signal_badge,
     snap_monitor_position,
 };
 pub use host::{

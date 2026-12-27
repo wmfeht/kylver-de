@@ -21,6 +21,7 @@ mod snapping;
 use buttons::{Action, ActionTone};
 pub use buttons::{BadgeTone, KeycapSpec, badge_pill, conflict_link_pill, keybind_capture_keycap};
 pub use canvas::MonitorCanvasState;
+pub(crate) use choices::choice_menu_sized;
 pub use choices::{
     ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, SegmentChoice, choice_menu,
     choice_menu_start_parts, segmented_toggles, segmented_toggles_owned,
@@ -34,12 +35,16 @@ pub use fonts::{
     body_font, compact_font, mono_font, page_title_font, row_desc_font, row_title_font,
     scaled_font, section_heading_font, small_medium_font,
 };
+pub(crate) use indicators::{
+    LevelMeterSpec, level_meter_bar_sized, readable_body_ink_for_fills, readable_danger_ink,
+    readable_status_ink,
+};
+pub use indicators::{
+    MIC_METER_SEGMENTS, battery_pill, level_meter_bar, readable_accent_ink, readable_body_ink,
+    signal_badge,
+};
 #[cfg(test)]
 pub(crate) use indicators::{MIN_BODY_CONTRAST, composite_srgb_over, linear_contrast_ratio};
-pub use indicators::{
-    battery_pill, level_meter_bar, readable_accent_ink, readable_body_ink, signal_badge,
-};
-pub(crate) use indicators::{readable_body_ink_for_fills, readable_danger_ink};
 pub use numeric::{NumberFieldState, SliderFieldState, SliderState};
 pub(crate) use reflow::reflow_outputs_after_resize;
 pub use rows::{RowSpec, group_card, option_row, section_heading, switch_row};
@@ -620,6 +625,44 @@ pub fn keyed_slider_commit_control(
     )
 }
 
+pub(crate) struct PlainSliderSpec {
+    pub key: String,
+    pub label: String,
+    pub value: f64,
+    pub range: Range,
+    pub unit: &'static str,
+    pub track_width: f32,
+    pub readout_width: f32,
+    pub gap: f32,
+}
+
+#[must_use]
+pub(crate) fn keyed_plain_slider(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: PlainSliderSpec,
+    on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
+) -> El {
+    let field = numeric::KeyedNumber::new(
+        FieldLabel::new(spec.key, spec.label),
+        spec.value,
+        spec.range,
+        spec.unit,
+    );
+    let current = match state.slider_fields.get(&field.key) {
+        Some(sf) if sf.slider.dragging() => sf.slider.value(),
+        _ => field.clamped,
+    };
+    let style = numeric::SliderStyle {
+        track_width: spec.track_width,
+        readout_width: spec.readout_width,
+        gap: spec.gap,
+        plain: true,
+        commit_on_release: false,
+    };
+    field.slider(look, numeric::SliderInput { current, style }, on_change)
+}
+
 fn keyed_slider_with_mode(
     state: &SettingsState,
     look: &KylverLook,
@@ -633,7 +676,14 @@ fn keyed_slider_with_mode(
         Some(sf) if sf.slider.dragging() => sf.slider.value(),
         _ => field.clamped,
     };
-    field.slider(current, look, commit_on_release, on_change)
+    field.slider(
+        look,
+        numeric::SliderInput {
+            current,
+            style: numeric::SliderStyle::standard(look, commit_on_release),
+        },
+        on_change,
+    )
 }
 
 #[must_use]
