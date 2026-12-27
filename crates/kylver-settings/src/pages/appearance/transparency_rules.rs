@@ -245,7 +245,7 @@ fn action_row(state: &SettingsState, look: &KylverLook, summary: &str) -> El {
             text(summary.to_owned())
                 .key("appearance-trans-rule-summary")
                 .font(row_desc_font(look))
-                .color(look.kit.c.text_muted),
+                .color(look.kit.c.text_base),
         )
         .child(btn)
 }
@@ -339,26 +339,44 @@ fn find_unicode_icase_ranges(haystack: &str, tokens: &[String]) -> Vec<std::ops:
     let mut ranges = Vec::new();
     for tok in tokens {
         let tok_chars: Vec<char> = tok.chars().collect();
-        if tok_chars.is_empty() {
-            continue;
-        }
-        let mut idx = 0;
-        while idx + tok_chars.len() <= hay_chars.len() {
-            let matched = tok_chars
-                .iter()
-                .enumerate()
-                .all(|(off, tc)| hay_chars[idx + off].1.to_lowercase().eq(tc.to_lowercase()));
-            if matched {
-                let start = hay_chars[idx].0;
-                let last = &hay_chars[idx + tok_chars.len() - 1];
-                ranges.push(start..(last.0 + last.1.len_utf8()));
-                idx += tok_chars.len();
-            } else {
-                idx += 1;
-            }
+        if !tok_chars.is_empty() {
+            find_unicode_token_ranges(&hay_chars, &tok_chars, &mut ranges);
         }
     }
     ranges
+}
+
+fn find_unicode_token_ranges(
+    hay_chars: &[(usize, char)],
+    tok_chars: &[char],
+    out: &mut Vec<std::ops::Range<usize>>,
+) {
+    let mut idx = 0;
+    while idx + tok_chars.len() <= hay_chars.len() {
+        if let Some(range) = unicode_match_at(hay_chars, idx, tok_chars) {
+            out.push(range);
+            idx += tok_chars.len();
+        } else {
+            idx += 1;
+        }
+    }
+}
+
+fn unicode_match_at(
+    hay_chars: &[(usize, char)],
+    idx: usize,
+    tok_chars: &[char],
+) -> Option<std::ops::Range<usize>> {
+    let matched = tok_chars
+        .iter()
+        .enumerate()
+        .all(|(off, tc)| hay_chars[idx + off].1.to_lowercase().eq(tc.to_lowercase()));
+    if !matched {
+        return None;
+    }
+    let start = hay_chars[idx].0;
+    let last = &hay_chars[idx + tok_chars.len() - 1];
+    Some(start..(last.0 + last.1.len_utf8()))
 }
 
 fn merge_ranges(ranges: &mut Vec<std::ops::Range<usize>>) {

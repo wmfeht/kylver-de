@@ -212,6 +212,11 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
             .shell_inherit_decorations
     );
 
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "appearance-open-bar-decoration");
+        true
+    });
+    step_expect_frame(&mut rt, "scroll bar decoration summary into view");
     click_control(
         &mut rt,
         "appearance-open-bar-decoration",

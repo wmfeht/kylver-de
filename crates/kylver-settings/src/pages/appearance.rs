@@ -246,23 +246,10 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     let theme_card = theme::theme_card_section(state, look, &query, menu_layer);
     let theme_lib =
         theme::catalog_matches(state, &query).then(|| theme::theme_library_section(state, look));
-    if theme_card.is_some() {
+    if theme_card.is_some() || theme_lib.is_some() {
         out.push(section_heading(look, "THEME", true));
         out.extend(theme_card);
-    }
-    if let Some(card) = theme::bar_shadow_glow_section(state, look, &query) {
-        out.push(section_heading(
-            look,
-            "WINDOW DECORATION PACK",
-            out.is_empty(),
-        ));
-        out.push(card);
-    }
-    if let Some(lib) = theme_lib {
-        if out.is_empty() {
-            out.push(section_heading(look, "THEME", true));
-        }
-        out.push(lib);
+        out.extend(theme_lib);
     }
     let mut section = |title: &str, card: Option<El>| {
         if let Some(card) = card {
@@ -282,8 +269,12 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         effects::effects_motion_section(state, look, &query),
     );
     section(
-        "PER-APP TRANSPARENCY RULES",
+        "WINDOW EFFECTS",
         transparency_rules::per_app_rules_section(state, look, &query),
+    );
+    section(
+        "WINDOW DECORATION PACK",
+        theme::bar_shadow_glow_section(state, look, &query),
     );
 
     if RESET_OVERRIDES_META.matches(&query) {

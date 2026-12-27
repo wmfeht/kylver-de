@@ -103,7 +103,7 @@ pub(crate) struct NavState {
     pub(crate) page_scroll: PageScrollState,
     pub(crate) status_banner_page: Option<SettingsPage>,
     pub(crate) pending_focus_target: Option<String>,
-    pub(crate) link_return: Option<SettingRowLink>,
+    pub(crate) link_return: Option<navigation::LinkReturnState>,
     pub(crate) search_return: Option<crate::search_results::SearchReturnState>,
     pub(crate) revealed_row_key: Option<String>,
     pub(crate) expanded_disclosures: BTreeSet<String>,

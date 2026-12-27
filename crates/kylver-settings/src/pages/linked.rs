@@ -5,7 +5,7 @@ use kylver_services::BarBackgroundMode;
 use rune::{Cursor, El, Tx, row, text};
 
 use crate::controls::{
-    BadgeTone, RowSpec, action_button, badge_pill, control_border, option_row, small_medium_font,
+    BadgeTone, RowSpec, action_button, badge_pill, mix_srgb, option_row, small_medium_font,
 };
 use crate::host::format_theme_display_name;
 use crate::state::{SettingRowLink, SettingsState};
@@ -167,7 +167,7 @@ fn bar_managed_source(fx: &kylver_kit::SurfaceEffects) -> &'static str {
 pub(super) fn bar_shadow_glow_summary(state: &SettingsState) -> BarShadowGlowSummary {
     if bar_is_transparent(state) {
         return BarShadowGlowSummary {
-            source: "Hidden (Transparent)".to_owned(),
+            source: "Bar background is transparent".to_owned(),
             shadow_on: false,
             glow_on: false,
             transparent: true,
@@ -220,7 +220,7 @@ pub(super) fn shadow_glow_summary_row(
 
 fn effect_state_pair(look: &KylverLook, label: &str, on: bool) -> El {
     let c = &look.kit.c;
-    let value_color = if on { c.text_strong } else { c.text_muted };
+    let value_color = if on { c.success.fg } else { c.text_muted };
     row()
         .gap(look.space.xs + look.space.xxs)
         .items_center()
@@ -244,6 +244,8 @@ fn trailing_icon_link_button(
 ) -> El {
     let c = &look.kit.c;
     let label_owned = label.to_owned();
+    let fill = look.transparency.opaque(look.bg_bar);
+    let border = mix_srgb(look.border_base, c.text_base, 0.45);
     row()
         .key(key)
         .role("button")
@@ -254,8 +256,8 @@ fn trailing_icon_link_button(
         .gap(6.0)
         .items_center()
         .radius(look.round(8.0))
-        .fill(look.fill.muted)
-        .border(1.0, control_border(look))
+        .fill(fill)
+        .border(1.0, border)
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
         .cursor(Cursor::Pointer)
@@ -266,10 +268,10 @@ fn trailing_icon_link_button(
         .child(
             text(label_owned)
                 .font(small_medium_font(look))
-                .color(c.text_base)
+                .color(c.text_strong)
                 .a11y_hidden(),
         )
-        .child(look.icon_el(IconName::ArrowRight, 14.0, c.text_base))
+        .child(look.icon_el(IconName::ArrowRight, 14.0, c.text_strong))
 }
 
 pub(super) fn bar_is_transparent(state: &SettingsState) -> bool {
