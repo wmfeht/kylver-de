@@ -449,7 +449,7 @@ fn page_content(state: &SettingsState, chrome: ChromeMode, menu_layer: &mut Vec<
         SettingsPage::Notifications => {
             pages::notifications::build_with_layout(state, menu_layer, chrome.compact)
         }
-        SettingsPage::Windows => pages::windows::build(state, menu_layer),
+        SettingsPage::Windows => pages::windows::build_for_width(state, content_width, menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(state),
         SettingsPage::Extensions => pages::extensions::build(state, menu_layer),
         SettingsPage::Displays => {

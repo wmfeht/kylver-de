@@ -278,22 +278,45 @@ fn open_in_extensions_tracks_external_layout_switches_and_missing_layouts() {
     assert!(element_by_key(&rt, "layouts-reload-button").focused);
 }
 
+fn rect_center_y(r: [f32; 4]) -> f32 {
+    r[1] + r[3] * 0.5
+}
+
+fn label_block_bounds(caption: [f32; 4], title: [f32; 4]) -> [f32; 4] {
+    let left = caption[0].min(title[0]);
+    let top = caption[1].min(title[1]);
+    let right = (caption[0] + caption[2]).max(title[0] + title[2]);
+    let bottom = (caption[1] + caption[3]).max(title[1] + title[3]);
+    [left, top, right - left, bottom - top]
+}
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] - 0.5
+        && a[0] + a[2] > b[0] + 0.5
+        && a[1] < b[1] + b[3] - 0.5
+        && a[1] + a[3] > b[1] + 0.5
+}
+
 #[test]
 fn windows_page_fits_1440_and_compact_widths_without_overlap() {
     for (w, h, ctx) in [
         (1440.0, 900.0, "windows 1440x900"),
         (860.0, 640.0, "windows compact 860x640"),
+        (760.0, 640.0, "windows compact 760x640"),
         (620.0, 560.0, "windows narrow 620x560"),
     ] {
         let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (w, h));
         step_expect_frame(&mut rt, ctx);
         let card = element_by_key(&rt, "windows-layout-section").rect;
         let preview = element_by_key(&rt, "windows-layout-preview").rect;
+        let caption = element_by_key(&rt, "windows-layout-caption").rect;
         let title = element_by_key(&rt, "settings-row-title-windows-window-layout").rect;
+        let label_block = label_block_bounds(caption, title);
         let open_btn = element_by_key(&rt, "windows-open-extensions").rect;
 
         for (name, r) in [
             ("preview", preview),
+            ("caption", caption),
             ("title", title),
             ("open_btn", open_btn),
         ] {
@@ -303,15 +326,68 @@ fn windows_page_fits_1440_and_compact_widths_without_overlap() {
             );
         }
         assert!(
-            preview[0] + preview[2] <= open_btn[0] + 0.5
-                || preview[1] + preview[3] <= open_btn[1] + 0.5,
+            !rects_overlap(preview, label_block),
+            "{ctx}: preview ({preview:?}) overlaps label block ({label_block:?})"
+        );
+        assert!(
+            !rects_overlap(preview, open_btn),
             "{ctx}: preview ({preview:?}) overlaps button ({open_btn:?})"
         );
         assert!(
-            title[0] + title[2] <= open_btn[0] + 0.5 || title[1] + title[3] <= open_btn[1] + 0.5,
-            "{ctx}: title ({title:?}) overlaps button ({open_btn:?})"
+            !rects_overlap(label_block, open_btn),
+            "{ctx}: label block ({label_block:?}) overlaps button ({open_btn:?})"
         );
     }
+}
+
+#[test]
+fn windows_layout_card_keeps_preview_and_label_paired_at_760_and_stacks_at_620() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (760.0, 640.0));
+    step_expect_frame(&mut rt, "windows 760x640");
+    let preview = element_by_key(&rt, "windows-layout-preview").rect;
+    let caption = element_by_key(&rt, "windows-layout-caption").rect;
+    let title = element_by_key(&rt, "settings-row-title-windows-window-layout").rect;
+    let label_block = label_block_bounds(caption, title);
+    let open_btn = element_by_key(&rt, "windows-open-extensions").rect;
+
+    assert!(
+        label_block[0] >= preview[0] + preview[2] - 0.5,
+        "760x640: label block ({label_block:?}) must sit beside preview ({preview:?})"
+    );
+    assert!(
+        (rect_center_y(preview) - rect_center_y(label_block)).abs() <= 1.0,
+        "760x640: preview center ({}) and label block center ({}) must align",
+        rect_center_y(preview),
+        rect_center_y(label_block)
+    );
+    let btn_below = open_btn[1] >= preview[1] + preview[3] - 0.5
+        && open_btn[1] >= label_block[1] + label_block[3] - 0.5;
+    let btn_aligned_beside = (rect_center_y(open_btn) - rect_center_y(preview)).abs() <= 1.0;
+    assert!(
+        btn_below || btn_aligned_beside,
+        "760x640: open_btn ({open_btn:?}) must wrap below preview|label ({preview:?}, {label_block:?}) or center beside it"
+    );
+
+    let (_host, mut narrow_rt) = open_page_at_size(SettingsPage::Windows, (620.0, 560.0));
+    step_expect_frame(&mut narrow_rt, "windows 620x560");
+    let n_preview = element_by_key(&narrow_rt, "windows-layout-preview").rect;
+    let n_caption = element_by_key(&narrow_rt, "windows-layout-caption").rect;
+    let n_title = element_by_key(&narrow_rt, "settings-row-title-windows-window-layout").rect;
+    let n_label = label_block_bounds(n_caption, n_title);
+    let n_btn = element_by_key(&narrow_rt, "windows-open-extensions").rect;
+
+    assert!(
+        n_label[1] >= n_preview[1] + n_preview[3] - 0.5,
+        "620x560: label block ({n_label:?}) must stack below preview ({n_preview:?})"
+    );
+    assert!(
+        n_btn[1] >= n_label[1] + n_label[3] - 0.5,
+        "620x560: open_btn ({n_btn:?}) must stack below label block ({n_label:?})"
+    );
+    assert!(
+        (n_preview[0] - n_label[0]).abs() <= 1.0 && (n_preview[0] - n_btn[0]).abs() <= 1.0,
+        "620x560: stacked items must share left edge ({n_preview:?}, {n_label:?}, {n_btn:?})"
+    );
 }
 
 #[test]
