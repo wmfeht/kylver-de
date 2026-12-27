@@ -2,27 +2,26 @@
 
 use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::sync::{Arc, Barrier};
 
 use ash::vk::{self, Handle};
 use kylver_tokens::SecondaryCopyMode;
 
 use super::{
-    CopyBarrierTargets, CrossGpuPresentationTier, CrossGpuProbeCaps, CrossGpuStagingRing,
-    DamageAgeTracker, STAGING_ROW_PITCH_ALIGN, SlotCopyBarrierPlan, StagingAcquireSpec,
-    StagingAllocationSide, StagingFormatRequest, StagingReuseAction, TemporarySemaphoreOutcome,
-    TransferCopyMode, TransferRect, VulkanTransferContext, ZeroCopyVariant, align_linear_row_pitch,
-    build_linear_staging_plane_layout, choose_cross_gpu_tier, choose_staging_allocation_side,
-    evaluate_staging_reuse, handle_temporary_sync_fd_submit, select_staging_fourcc,
+    CopyBarrierTargets, CrossGpuPresentationTier, CrossGpuProbeCaps, DamageAgeTracker,
+    ImportedScanoutImage, STAGING_ROW_PITCH_ALIGN, SlotCopyBarrierPlan, StagingAllocationSide,
+    StagingFormatRequest, StagingReuseAction, TemporarySemaphoreOutcome, TransferCopyMode,
+    TransferDmabufDesc, TransferRect, ZeroCopyVariant, align_linear_row_pitch,
+    build_linear_staging_plane_layout, build_linear_staging_plane_layout_with_offset,
+    choose_cross_gpu_tier, choose_staging_allocation_side, evaluate_staging_reuse,
+    handle_temporary_sync_fd_submit, resolve_external_queue_family, select_staging_fourcc,
     select_transfer_copy_mode, staging_acquire_barrier_on_render,
     staging_release_barrier_on_render,
 };
 use crate::device::extensions::collect_supported_interop_extension_names;
 use crate::device::modifiers::TransferFormatFeatures;
-use crate::device::{DrmNodeId, VulkanHostContext};
 use crate::format_table::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB2101010,
-    DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
 };
 
 #[test]
@@ -43,15 +42,20 @@ fn linear_row_pitch_aligns_to_256_bytes_with_zero_plane_size() {
     );
 
     let layout = build_linear_staging_plane_layout(align_linear_row_pitch(1366, 4));
+    let offset_layout =
+        build_linear_staging_plane_layout_with_offset(align_linear_row_pitch(1366, 4), 4096);
     assert_eq!(
         (
             layout.offset,
             layout.size,
             layout.row_pitch,
             layout.array_pitch,
-            layout.depth_pitch
+            layout.depth_pitch,
+            offset_layout.offset,
+            offset_layout.size,
+            offset_layout.row_pitch,
         ),
-        (0, 0, 5632, 0, 0)
+        (0, 0, 5632, 0, 0, 4096, 0, 5632)
     );
     assert_eq!(
         [true, false].map(choose_staging_allocation_side),
@@ -63,11 +67,28 @@ fn linear_row_pitch_aligns_to_256_bytes_with_zero_plane_size() {
 }
 
 #[test]
-fn render_barriers_enforce_foreign_queue_and_general_layout() {
+fn render_barriers_enforce_external_queue_fallback_and_general_layout() {
     let img = vk::Image::from_raw(0x101);
+    let qfs = [
+        resolve_external_queue_family(true, true),
+        resolve_external_queue_family(false, true),
+        resolve_external_queue_family(false, false),
+    ];
+    assert_eq!(
+        qfs,
+        [
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+            vk::QUEUE_FAMILY_EXTERNAL,
+            vk::QUEUE_FAMILY_IGNORED,
+        ]
+    );
     let (acq, rel) = (
-        staging_acquire_barrier_on_render(img, 0),
-        staging_release_barrier_on_render(img, 0),
+        staging_acquire_barrier_on_render(img, qfs[0], 0),
+        staging_release_barrier_on_render(img, 0, qfs[0]),
+    );
+    let (acq_ext, rel_ign) = (
+        staging_acquire_barrier_on_render(img, qfs[1], 3),
+        staging_release_barrier_on_render(img, 3, qfs[2]),
     );
     assert_eq!(
         (
@@ -79,6 +100,9 @@ fn render_barriers_enforce_foreign_queue_and_general_layout() {
             rel.new_layout,
             rel.src_queue_family_index,
             rel.dst_queue_family_index,
+            acq_ext.src_queue_family_index,
+            rel_ign.src_queue_family_index,
+            rel_ign.dst_queue_family_index,
         ),
         (
             vk::ImageLayout::UNDEFINED,
@@ -89,6 +113,9 @@ fn render_barriers_enforce_foreign_queue_and_general_layout() {
             vk::ImageLayout::GENERAL,
             0,
             vk::QUEUE_FAMILY_FOREIGN_EXT,
+            vk::QUEUE_FAMILY_EXTERNAL,
+            vk::QUEUE_FAMILY_IGNORED,
+            vk::QUEUE_FAMILY_IGNORED,
         )
     );
 }
@@ -163,11 +190,17 @@ fn damage_age_tracker_unions_damage_across_swapchain_slots() {
         tracker.plan_copy_rects((1, false), &[r1], extent),
         (true, vec![TransferRect::full(1920, 1080)])
     );
-    tracker.record_write(1, &[r1]);
-    tracker.record_write(2, &[r2]);
+    tracker.record_write(1, &[r1], extent);
+    tracker.record_write(2, &[r2], extent);
     assert_eq!(
         tracker.plan_copy_rects((1, true), &[r3], extent),
         (false, vec![r2.union(r3)])
+    );
+    // An empty frame_damage means full-frame redraw; other initialized slots must see it.
+    tracker.record_write(2, &[], extent);
+    assert_eq!(
+        tracker.plan_copy_rects((1, true), &[r3], extent),
+        (true, vec![TransferRect::full(1920, 1080)])
     );
     tracker.invalidate_slot(1);
     assert_eq!(
@@ -180,28 +213,61 @@ fn damage_age_tracker_unions_damage_across_swapchain_slots() {
 }
 
 #[test]
-fn ten_bit_channel_matching_and_opaque_blit_safety() {
+fn ten_bit_and_eight_bit_channel_matching_and_opaque_blit_safety() {
     assert_eq!(
         [
             select_transfer_copy_mode(DRM_FORMAT_XRGB2101010, DRM_FORMAT_XRGB2101010, false).ok(),
             select_transfer_copy_mode(DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR2101010, false).ok(),
             select_transfer_copy_mode(DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR2101010, false).ok(),
             select_transfer_copy_mode(DRM_FORMAT_XRGB2101010, DRM_FORMAT_XBGR2101010, true).ok(),
+            select_transfer_copy_mode(DRM_FORMAT_XRGB8888, DRM_FORMAT_XBGR8888, true).ok(),
             select_transfer_copy_mode(DRM_FORMAT_XRGB2101010, DRM_FORMAT_XBGR2101010, false).ok(),
             select_transfer_copy_mode(DRM_FORMAT_XRGB2101010, DRM_FORMAT_ABGR2101010, true).ok(),
             select_transfer_copy_mode(DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010, true).ok(),
+            select_transfer_copy_mode(DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888, true).ok(),
+            select_transfer_copy_mode(DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, true).ok(),
         ],
         [
             Some(TransferCopyMode::CopyImage),
             Some(TransferCopyMode::CopyImage),
             Some(TransferCopyMode::CopyImage),
-            Some(TransferCopyMode::BlitImage {
-                force_opaque_alpha: true,
-            }),
+            Some(TransferCopyMode::BlitImage),
+            Some(TransferCopyMode::BlitImage),
+            None,
+            None,
             None,
             None,
             None,
         ]
+    );
+}
+
+#[test]
+fn imported_scanout_image_matches_rejects_recycled_handle_with_new_buffer_id() {
+    let img = ImportedScanoutImage {
+        image: vk::Image::from_raw(0x1),
+        memories: Vec::new(),
+        width: 1920,
+        height: 1080,
+        fourcc: DRM_FORMAT_XRGB8888,
+        modifier: 0,
+        buffer_id: Some((10, 100)),
+        initialized: true,
+    };
+    let desc = TransferDmabufDesc {
+        width: 1920,
+        height: 1080,
+        fourcc: DRM_FORMAT_XRGB8888,
+        modifier: 0,
+        planes: &[],
+    };
+    assert_eq!(
+        [
+            img.matches(&desc, Some((10, 100))),
+            img.matches(&desc, Some((10, 101))),
+            img.matches(&desc, None),
+        ],
+        [true, false, false]
     );
 }
 
@@ -399,85 +465,4 @@ fn interop_extensions_use_ext_queue_family_foreign_and_version_deps() {
             blit_dst: true,
         }
     );
-}
-
-#[test]
-fn transfer_context_exact_node_never_falls_back() {
-    assert!(VulkanTransferContext::new_for_drm_node(DrmNodeId::new(999_999, 999_999)).is_err());
-}
-
-fn find_hardware_drm_node() -> Option<DrmNodeId> {
-    let ctx = VulkanHostContext::new().ok()?;
-    if ctx.capabilities().is_software_rasterizer || !ctx.supports_dmabuf_export() {
-        return None;
-    }
-    let interop = ctx.interop()?;
-    if !interop.has_extension(ash::ext::physical_device_drm::NAME) {
-        return None;
-    }
-    (128..=131)
-        .map(|minor| DrmNodeId::new(226, minor))
-        .find(|&candidate| VulkanTransferContext::new_for_drm_node(candidate).is_ok())
-}
-
-#[test]
-fn transfer_context_attach_detach_cycles_do_not_disturb_host_context() {
-    let host = VulkanHostContext::new().expect("host context");
-    let Some(node) = find_hardware_drm_node() else {
-        return;
-    };
-    for _ in 0..3 {
-        let mut transfer = VulkanTransferContext::new_for_drm_node(node)
-            .expect("dedicated transfer context on matched node");
-        assert_eq!(transfer.target_node(), node);
-        let _ = transfer.query_transfer_features(DRM_FORMAT_XRGB8888, 0);
-        transfer.clear_imported_caches();
-        drop(transfer);
-    }
-    let lost_ctx = VulkanTransferContext::new_for_drm_node(node).expect("transfer context");
-    lost_ctx.mark_device_lost();
-    assert!(lost_ctx.is_device_lost() && !host.gpu_lost());
-}
-
-#[test]
-fn concurrent_host_and_transfer_init_drop_stress() {
-    let Some(node) = find_hardware_drm_node() else {
-        return;
-    };
-    let barrier = Arc::new(Barrier::new(2));
-    let b1 = Arc::clone(&barrier);
-    let t1 = std::thread::spawn(move || {
-        b1.wait();
-        for _ in 0..2 {
-            let mut ctx = VulkanHostContext::new_for_drm_node(Some(node)).expect("host ctx");
-            ctx.mark_lost();
-            ctx.recreate().expect("recreate");
-        }
-    });
-    let b2 = Arc::clone(&barrier);
-    let t2 = std::thread::spawn(move || {
-        b2.wait();
-        for _ in 0..2 {
-            let ctx = VulkanTransferContext::new_for_drm_node(node).expect("transfer ctx");
-            assert_eq!(ctx.target_node(), node);
-        }
-    });
-    t1.join().expect("host thread");
-    t2.join().expect("transfer thread");
-
-    let host = VulkanHostContext::new_for_drm_node(Some(node)).expect("host ctx");
-    if host.supports_dmabuf_export() {
-        let mut ring = CrossGpuStagingRing::new(2);
-        let spec = StagingAcquireSpec {
-            width: 64,
-            height: 64,
-            fourcc: DRM_FORMAT_XRGB8888,
-            d_device_lost: false,
-        };
-        if let Ok(lease) = ring.acquire_slot(&host, spec, None) {
-            let slot = ring.slot(lease.slot_index).expect("allocated slot");
-            assert_eq!(slot.row_pitch() % STAGING_ROW_PITCH_ALIGN, 0);
-        }
-        ring.clear();
-    }
 }

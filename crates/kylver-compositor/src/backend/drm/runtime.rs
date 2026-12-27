@@ -89,6 +89,10 @@ pub(super) enum PresentedBuffer {
     CompositedGbm {
         _slot: Slot<GbmBuffer>,
     },
+    CompositedRenderZeroCopy {
+        staging_key: u64,
+        _fb: Arc<GbmFramebuffer>,
+    },
     CompositedDumb {
         slot_index: usize,
         _slot: Arc<CpuDumbSlot>,
@@ -140,7 +144,18 @@ impl PresentedFrame {
     pub(super) const fn dumb_slot_index(&self) -> Option<usize> {
         match &self.buffer {
             PresentedBuffer::CompositedDumb { slot_index, .. } => Some(*slot_index),
-            PresentedBuffer::CompositedGbm { .. } | PresentedBuffer::DirectScanout { .. } => None,
+            PresentedBuffer::CompositedGbm { .. }
+            | PresentedBuffer::CompositedRenderZeroCopy { .. }
+            | PresentedBuffer::DirectScanout { .. } => None,
+        }
+    }
+
+    pub(super) const fn staging_key(&self) -> Option<u64> {
+        match &self.buffer {
+            PresentedBuffer::CompositedRenderZeroCopy { staging_key, .. } => Some(*staging_key),
+            PresentedBuffer::CompositedGbm { .. }
+            | PresentedBuffer::CompositedDumb { .. }
+            | PresentedBuffer::DirectScanout { .. } => None,
         }
     }
 }

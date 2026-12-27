@@ -9,7 +9,7 @@ use tracing::info;
 
 use super::context_images::{
     DmabufImportParams, allocate_exported_linear_image, destroy_image_and_memories,
-    import_dmabuf_image,
+    dmabuf_buffer_id, import_dmabuf_image,
 };
 use super::context_init::init_transfer_handles;
 use crate::client_import::DmabufPlaneDesc;
@@ -35,6 +35,7 @@ pub struct LinearImageSpec {
 }
 
 pub struct ExportedLinearImage {
+    pub id: u64,
     pub fd: OwnedFd,
     pub width: u32,
     pub height: u32,
@@ -51,6 +52,7 @@ pub struct ImportedScanoutImage {
     pub(super) height: u32,
     pub(super) fourcc: u32,
     pub(super) modifier: u64,
+    pub(super) buffer_id: Option<(u64, u64)>,
     pub initialized: bool,
 }
 
@@ -61,8 +63,17 @@ impl ImportedScanoutImage {
     }
 
     #[must_use]
-    pub const fn matches(&self, desc: &TransferDmabufDesc<'_>) -> bool {
-        self.width == desc.width
+    pub const fn matches(
+        &self,
+        desc: &TransferDmabufDesc<'_>,
+        buffer_id: Option<(u64, u64)>,
+    ) -> bool {
+        let id_matches = match (self.buffer_id, buffer_id) {
+            (Some(a), Some(b)) => a.0 == b.0 && a.1 == b.1,
+            _ => false,
+        };
+        id_matches
+            && self.width == desc.width
             && self.height == desc.height
             && self.fourcc == desc.fourcc
             && self.modifier == desc.modifier
@@ -82,6 +93,7 @@ pub struct VulkanTransferContext {
     supports_queue_family_foreign: bool,
     supports_sync_fd_semaphore: bool,
     supports_sync_fd_fence: bool,
+    supports_disjoint_multiplane: bool,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     ext_mem_fd: ash::khr::external_memory_fd::Device,
     ext_sem_fd: ash::khr::external_semaphore_fd::Device,
@@ -92,7 +104,8 @@ pub struct VulkanTransferContext {
     idle_semaphores: Vec<vk::Semaphore>,
     imported_scanout_images: HashMap<u64, ImportedScanoutImage>,
     imported_staging_images: HashMap<u64, ImportedScanoutImage>,
-    owned_linear_images: Vec<(vk::Image, vk::DeviceMemory)>,
+    owned_linear_images: HashMap<u64, (vk::Image, vk::DeviceMemory)>,
+    next_owned_linear_id: u64,
     device_lost: AtomicBool,
 }
 
@@ -139,6 +152,7 @@ impl VulkanTransferContext {
                 supports_queue_family_foreign: h.supports_queue_family_foreign,
                 supports_sync_fd_semaphore: h.supports_sync_fd_semaphore,
                 supports_sync_fd_fence: h.supports_sync_fd_fence,
+                supports_disjoint_multiplane: h.supports_disjoint_multiplane,
                 memory_properties: h.memory_properties,
                 ext_mem_fd,
                 ext_sem_fd,
@@ -149,7 +163,8 @@ impl VulkanTransferContext {
                 idle_semaphores: Vec::new(),
                 imported_scanout_images: HashMap::new(),
                 imported_staging_images: HashMap::new(),
-                owned_linear_images: Vec::new(),
+                owned_linear_images: HashMap::new(),
+                next_owned_linear_id: 1,
                 device_lost: AtomicBool::new(false),
             })
         })
@@ -183,6 +198,17 @@ impl VulkanTransferContext {
     #[must_use]
     pub const fn supports_sync_fd_fence(&self) -> bool {
         self.supports_sync_fd_fence
+    }
+
+    #[must_use]
+    pub const fn supports_disjoint_multiplane(&self) -> bool {
+        self.supports_disjoint_multiplane
+    }
+
+    pub(super) fn mark_scanout_initialized(&mut self, slot_key: u64) {
+        if let Some(dst) = self.imported_scanout_images.get_mut(&slot_key) {
+            dst.initialized = true;
+        }
     }
 
     #[must_use]
@@ -273,6 +299,11 @@ impl VulkanTransferContext {
         self.drain_image_map(false);
     }
 
+    pub fn clear_imported_scanout_images(&mut self) {
+        self.wait_queue_idle_unless_lost();
+        self.drain_image_map(true);
+    }
+
     #[expect(
         unsafe_code,
         reason = "draining a Vulkan queue requires unsafe ash::Device::queue_wait_idle"
@@ -337,13 +368,19 @@ impl VulkanTransferContext {
         key: u64,
         params: DmabufImportParams<'_>,
     ) -> Result<&mut ImportedScanoutImage, GpuError> {
+        let buffer_id = params
+            .desc
+            .planes
+            .first()
+            .and_then(|p| dmabuf_buffer_id(p.fd));
         let matches = {
             let map = if scanout {
                 &self.imported_scanout_images
             } else {
                 &self.imported_staging_images
             };
-            map.get(&key).is_some_and(|e| e.matches(params.desc))
+            map.get(&key)
+                .is_some_and(|e| e.matches(params.desc, buffer_id))
         };
         if !matches {
             let removed = if scanout {
@@ -355,7 +392,7 @@ impl VulkanTransferContext {
                 self.wait_queue_idle_unless_lost();
                 destroy_image_and_memories(self.device(), old.image, old.memories);
             }
-            let imported = import_dmabuf_image(self, params)?;
+            let imported = import_dmabuf_image(self, params, buffer_id)?;
             let map = if scanout {
                 &mut self.imported_scanout_images
             } else {
@@ -378,9 +415,27 @@ impl VulkanTransferContext {
         if self.is_device_lost() {
             return Err(GpuError::DeviceLost);
         }
-        let (exported, image, memory) = allocate_exported_linear_image(self, spec)?;
-        self.owned_linear_images.push((image, memory));
+        let id = self.next_owned_linear_id;
+        self.next_owned_linear_id = self.next_owned_linear_id.saturating_add(1);
+        let (exported, image, memory) = allocate_exported_linear_image(self, spec, id)?;
+        self.owned_linear_images.insert(id, (image, memory));
         Ok(exported)
+    }
+
+    pub fn free_host_visible_linear_image(&mut self, id: u64) -> bool {
+        let Some((image, memory)) = self.owned_linear_images.remove(&id) else {
+            return false;
+        };
+        self.wait_queue_idle_unless_lost();
+        if let Some(device) = self.device.as_ref() {
+            destroy_image_and_memories(device, image, [memory]);
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn owned_linear_image_count(&self) -> usize {
+        self.owned_linear_images.len()
     }
 
     pub(super) fn acquire_idle_semaphore(&mut self) -> Result<vk::Semaphore, GpuError> {
@@ -458,7 +513,7 @@ impl VulkanTransferContext {
         self.drain_image_map(true);
         self.drain_image_map(false);
         if let Some(device) = self.device.take() {
-            for (image, memory) in self.owned_linear_images.drain(..) {
+            for (_, (image, memory)) in self.owned_linear_images.drain() {
                 destroy_image_and_memories(&device, image, [memory]);
             }
             for sem in self.idle_semaphores.drain(..) {

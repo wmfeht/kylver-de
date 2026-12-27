@@ -12,8 +12,8 @@ mod staging_alloc;
 
 pub use barriers::{
     CopyBarrierTargets, SlotCopyBarrierPlan, encode_staging_acquire_on_render,
-    encode_staging_release_on_render, staging_acquire_barrier_on_render,
-    staging_release_barrier_on_render,
+    encode_staging_release_on_render, resolve_external_queue_family,
+    staging_acquire_barrier_on_render, staging_release_barrier_on_render,
 };
 pub use blit::{
     CopyExecutionRequest, TemporarySemaphoreOutcome, TransferCopyMode,
@@ -31,9 +31,11 @@ pub use staging::{
     CrossGpuStagingRing, CrossGpuStagingSlot, STAGING_ROW_PITCH_ALIGN, StagingAcquireSpec,
     StagingAllocationSide, StagingFormatChoice, StagingFormatRequest, StagingReuseAction,
     StagingSlotLease, SyncFdPollStatus, align_linear_row_pitch, build_linear_staging_plane_layout,
-    choose_staging_allocation_side, evaluate_staging_reuse, poll_sync_fd_status,
-    select_staging_fourcc,
+    build_linear_staging_plane_layout_with_offset, choose_staging_allocation_side,
+    evaluate_staging_reuse, poll_sync_fd_status, select_staging_fourcc,
 };
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_hw;

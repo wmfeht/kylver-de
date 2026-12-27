@@ -11,6 +11,7 @@ mod connectors;
 mod cross_gpu;
 mod cross_gpu_probe;
 mod cross_gpu_submit;
+mod cross_gpu_zero_copy;
 mod cursor_hw;
 mod cursor_plan;
 mod cursor_sync;

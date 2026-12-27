@@ -585,6 +585,7 @@ pub(in crate::backend::drm) fn rebuild_slot_swapchain_for_polarity(
         config.fourcc,
         config.modifiers.clone(),
     ));
+    slot.cross_gpu.mark_scanout_swapchain_reset();
     slot.scanout_config = config;
     true
 }

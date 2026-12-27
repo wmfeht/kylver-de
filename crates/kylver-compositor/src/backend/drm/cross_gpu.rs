@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 
-use std::os::fd::OwnedFd;
+use std::{collections::HashMap, os::fd::OwnedFd, sync::Arc};
 
 use kylver_gpu::{
     CrossGpuPresentationTier, CrossGpuStagingRing, DamageAgeTracker, TransferCopyMode,
+    VulkanTransferContext,
 };
-use smithay::backend::drm::DrmNode;
+use smithay::backend::drm::{DrmNode, gbm::GbmFramebuffer};
 use tracing::{info, warn};
 
 use super::{
-    cross_gpu_submit::{render_gpu_blit_cross_gpu_frame, render_zero_copy_cross_gpu_frame},
+    cross_gpu_submit::render_gpu_blit_cross_gpu_frame,
+    cross_gpu_zero_copy::render_zero_copy_cross_gpu_frame,
     formats::drm_node_id_from_drm_node,
+    gpu_state::DrmGpuSlot,
     render::CompositedRenderContext,
     runtime::{CompositedFrameError, DrmOutputSlot, DrmRuntime},
 };
@@ -21,23 +24,44 @@ pub(super) use super::cross_gpu_probe::{
 
 pub(super) struct CrossGpuOutputState {
     pub(super) staging_ring: CrossGpuStagingRing,
+    pub(super) render_fb_cache: HashMap<u64, Arc<GbmFramebuffer>>,
     pub(super) damage_age: DamageAgeTracker,
     pub(super) last_copy_mode: Option<TransferCopyMode>,
+    pub(super) pending_scanout_cache_clear: bool,
 }
 
 impl CrossGpuOutputState {
     pub(super) fn new() -> Self {
         Self {
             staging_ring: CrossGpuStagingRing::default(),
+            render_fb_cache: HashMap::new(),
             damage_age: DamageAgeTracker::new(),
             last_copy_mode: None,
+            pending_scanout_cache_clear: false,
         }
     }
 
+    pub(super) fn mark_scanout_swapchain_reset(&mut self) {
+        self.pending_scanout_cache_clear = true;
+        self.damage_age.invalidate_all();
+    }
+
     pub(super) fn clear(&mut self) {
-        self.staging_ring.clear();
+        self.clear_with_transfer(None);
+    }
+
+    pub(super) fn clear_with_transfer(&mut self, transfer_ctx: Option<&mut VulkanTransferContext>) {
+        self.staging_ring.clear_with_transfer(transfer_ctx);
+        self.render_fb_cache.clear();
         self.damage_age.invalidate_all();
         self.last_copy_mode = None;
+        self.pending_scanout_cache_clear = true;
+    }
+
+    pub(super) fn prune_render_fb_cache(&mut self) {
+        let ring = &self.staging_ring;
+        self.render_fb_cache
+            .retain(|&key, _| ring.contains_staging_key(key));
     }
 }
 
@@ -66,6 +90,7 @@ impl CrossGpuWaitTarget {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DisplayFencePollAction {
     Proceed,
@@ -109,6 +134,7 @@ pub(super) fn select_cross_gpu_wait_target(
     }
 }
 
+#[cfg(test)]
 pub(super) const fn classify_display_poll_outcome(
     poll_ready: Result<bool, ()>,
 ) -> DisplayFencePollAction {
@@ -118,34 +144,58 @@ pub(super) const fn classify_display_poll_outcome(
     }
 }
 
+pub(super) fn evict_secondary_staging_ordered<C>(
+    ctx: &mut C,
+    evict_display_staging: impl FnOnce(&mut C),
+    clear_render_staging: impl FnOnce(&mut C),
+) {
+    // Strictly drain D's transfers and destroy D's imported staging VkImages before dropping R's textures.
+    evict_display_staging(ctx);
+    clear_render_staging(ctx);
+}
+
 // Primary GPU_LOST must drain D's transfers and evict D's imported staging VkImages
-// strictly BEFORE rt.scene.reset_for_gpu_lost destroys R's old VkDevice.
+// strictly BEFORE dropping R's staging textures and calling rt.scene.reset_for_gpu_lost.
 pub(super) fn evict_secondary_staging_for_primary_gpu_lost(rt: &mut DrmRuntime) {
     let primary_node = rt.primary_node;
-    for slot in rt
-        .outputs
-        .values_mut()
-        .filter(|s| s.gpu_node != primary_node)
-    {
-        slot.cross_gpu.clear();
-    }
-    for (&gpu_node, gpu_slot) in &mut rt.gpus {
-        if gpu_node == primary_node {
-            continue;
-        }
-        let Some(tctx) = gpu_slot
-            .active_mut()
-            .and_then(|active| active.transfer_ctx.as_mut())
-        else {
-            continue;
-        };
-        tctx.evict_staging_images();
-    }
+    evict_secondary_staging_ordered(
+        rt,
+        |rt| {
+            for (&gpu_node, gpu_slot) in &mut rt.gpus {
+                if gpu_node == primary_node {
+                    continue;
+                }
+                if let Some(tctx) = gpu_slot
+                    .active_mut()
+                    .and_then(|active| active.transfer_ctx.as_mut())
+                {
+                    tctx.evict_staging_images();
+                }
+            }
+        },
+        |rt| {
+            let outputs = &mut rt.outputs;
+            let gpus = &mut rt.gpus;
+            for slot in outputs.values_mut().filter(|s| s.gpu_node != primary_node) {
+                let tctx = gpus
+                    .get_mut(&slot.gpu_node)
+                    .and_then(DrmGpuSlot::active_mut)
+                    .and_then(|active| active.transfer_ctx.as_mut());
+                slot.cross_gpu.clear_with_transfer(tctx);
+            }
+        },
+    );
 }
 
 fn clear_outputs_for_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
-    for slot in rt.outputs.values_mut().filter(|s| s.gpu_node == gpu_node) {
-        slot.cross_gpu.clear();
+    let outputs = &mut rt.outputs;
+    let gpus = &mut rt.gpus;
+    for slot in outputs.values_mut().filter(|s| s.gpu_node == gpu_node) {
+        let tctx = gpus
+            .get_mut(&gpu_node)
+            .and_then(DrmGpuSlot::active_mut)
+            .and_then(|active| active.transfer_ctx.as_mut());
+        slot.cross_gpu.clear_with_transfer(tctx);
         slot.damage_tracker.invalidate_full();
     }
 }
@@ -202,7 +252,9 @@ pub(super) fn render_composited_cross_gpu_frame_for_slot(
             g.presentation_tier
         });
     match tier {
-        CrossGpuPresentationTier::ZeroCopy(_) => render_zero_copy_cross_gpu_frame(rt, slot, ctx),
+        CrossGpuPresentationTier::ZeroCopy(variant) => {
+            render_zero_copy_cross_gpu_frame(rt, slot, variant, ctx)
+        }
         CrossGpuPresentationTier::GpuBlit => render_gpu_blit_cross_gpu_frame(rt, slot, ctx),
         CrossGpuPresentationTier::CpuFallback => Err(CompositedFrameError::FallbackToCpu(
             "secondary GPU selected CpuFallback tier".to_owned(),

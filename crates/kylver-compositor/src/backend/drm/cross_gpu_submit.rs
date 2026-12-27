@@ -2,6 +2,7 @@
 
 use std::{
     os::fd::{AsFd, OwnedFd},
+    sync::Arc,
     time::Instant,
 };
 
@@ -12,16 +13,14 @@ use kylver_gpu::{
 };
 use smithay::{
     backend::allocator::{Buffer, Slot, dmabuf::AsDmabuf, gbm::GbmBuffer},
-    backend::drm::DrmNode,
+    backend::drm::{DrmNode, PlaneDamageClips, gbm::GbmFramebuffer},
     reexports::drm::control::framebuffer,
 };
 use tracing::warn;
 
 use super::{
-    buffers::import_dmabuf_into_scanout_swapchain,
     cross_gpu::{
-        CrossGpuWaitTarget, DisplayFencePollAction, classify_display_poll_outcome,
-        recover_secondary_gpu_device_lost, select_cross_gpu_wait_target,
+        CrossGpuWaitTarget, recover_secondary_gpu_device_lost, select_cross_gpu_wait_target,
     },
     explicit_sync::{
         attach_release_sync_fd_to_clients, collect_composited_explicit_sync_points_for_output,
@@ -34,11 +33,14 @@ use super::{
     },
     render::CompositedRenderContext,
     render_composited::{
-        DmabufQueueInputs, SubmittedDmabufFrame, acquire_gbm_slot_and_fb,
-        build_dmabuf_damage_clips_blob, build_slot_render_target_spec_with_swap_rb,
-        queue_dmabuf_slot_planes, record_composited_dmabuf_submitted, slot_include_software_cursor,
+        DmabufQueueInputs, acquire_gbm_slot_and_fb, build_dmabuf_damage_clips_blob,
+        build_slot_render_target_spec_with_swap_rb, queue_dmabuf_slot_planes,
+        slot_include_software_cursor,
     },
-    runtime::{CompositedFrameError, DrmOutputSlot, DrmRuntime},
+    runtime::{
+        CompositedFrameError, DrmOutputSlot, DrmRuntime, PresentedBuffer, PresentedFrame,
+        slot_frame_interval,
+    },
     transforms::resolve_plane_transform_for_buffer,
 };
 use crate::{
@@ -55,128 +57,82 @@ use crate::{
 
 const DISPLAY_FENCE_WAIT_TIMEOUT_MS: u32 = 500;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StagingReleaseAction {
+    SubmitBarrierAndSignal,
+    SubmitBarrierOnly,
+    SubmitEmptyAndSignal,
+    KeepFallback,
+}
+
+pub(super) const fn classify_staging_release_action(
+    has_rel_cmd: bool,
+    has_release_signal: bool,
+) -> StagingReleaseAction {
+    match (has_rel_cmd, has_release_signal) {
+        (true, true) => StagingReleaseAction::SubmitBarrierAndSignal,
+        (true, false) => StagingReleaseAction::SubmitBarrierOnly,
+        (false, true) => StagingReleaseAction::SubmitEmptyAndSignal,
+        (false, false) => StagingReleaseAction::KeepFallback,
+    }
+}
+
+pub(super) const fn compute_modeset_post_state(
+    rearmed_recovery: bool,
+    desired_vrr: bool,
+) -> (bool, bool, bool) {
+    // Returns (hdr_needs_modeset_commit, set_needs_redraw, set_first_frame) matching render_composited.rs.
+    if rearmed_recovery {
+        (true, true, true)
+    } else {
+        (false, desired_vrr, false)
+    }
+}
+
 fn wait_display_sync_fd(connector_name: &str, fd: OwnedFd) {
-    let poll_res = wait_sync_fd_blocking(fd.as_fd(), Some(DISPLAY_FENCE_WAIT_TIMEOUT_MS));
-    if matches!(poll_res, Ok(false)) {
-        warn!(
-            connector = %connector_name,
-            timeout_ms = DISPLAY_FENCE_WAIT_TIMEOUT_MS,
-            "timed out waiting on display GPU d_done_sync_fd; continuing without stalling render GPU"
-        );
-    } else if let Err(ref err) = poll_res {
-        warn!(
-            connector = %connector_name,
-            error = %err,
-            "error polling display GPU d_done_sync_fd"
-        );
-    }
-    if classify_display_poll_outcome(poll_res.map_err(|_| ()))
-        == DisplayFencePollAction::WaitDisplayFence
-    {
-        let _ = wait_sync_fd_blocking(fd.as_fd(), Some(DISPLAY_FENCE_WAIT_TIMEOUT_MS));
+    match wait_sync_fd_blocking(fd.as_fd(), Some(DISPLAY_FENCE_WAIT_TIMEOUT_MS)) {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(
+                connector = %connector_name,
+                timeout_ms = DISPLAY_FENCE_WAIT_TIMEOUT_MS,
+                "timed out waiting on display GPU d_done_sync_fd; continuing without stalling render GPU"
+            );
+        }
+        Err(err) => {
+            warn!(
+                connector = %connector_name,
+                error = %err,
+                "error polling display GPU d_done_sync_fd"
+            );
+        }
     }
 }
 
-pub(super) fn render_zero_copy_cross_gpu_frame(
-    rt: &mut DrmRuntime,
-    slot: &mut DrmOutputSlot,
-    ctx: CompositedRenderContext,
-) -> Result<(), CompositedFrameError> {
-    let (gbm_slot, fb_handle, slot_key) = acquire_gbm_slot_and_fb(rt, slot)?;
-    let output_u32 = slot.physical_size_u32();
-    import_zero_copy_slot(rt, slot, &gbm_slot, slot_key)?;
-
-    let scene_output_id = slot.mirror_of.unwrap_or(slot.output_id);
-    let client_syncs = collect_composited_explicit_sync_points_for_output(
-        &rt.state,
-        scene_output_id,
-        ctx.pointer_on_this_output,
-    );
-    let (acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
-    let (sync_outcome, damage_plan) = run_zero_copy_scene_pass(
-        rt,
-        slot,
-        ctx,
-        ZeroCopyPassArgs {
-            slot_key,
-            output_u32,
-            client_syncs: &client_syncs,
-            acquire_waits,
-            release_signal,
-        },
-    )?;
-    let r_done_fd = extract_r_done_fd(rt, sync_outcome, client_syncs);
-    submit_cross_gpu_display_flip(
-        rt,
-        slot,
-        ctx,
-        CrossGpuFlipArgs {
-            gbm_slot,
-            fb_handle,
-            output_u32,
-            d_done_sync_fd: r_done_fd,
-            damage_plan,
-        },
-    )
+pub(super) struct PassTarget<'a> {
+    pub(super) view: &'a wgpu::TextureView,
+    pub(super) texture: &'a wgpu::Texture,
+    pub(super) format: wgpu::TextureFormat,
+    pub(super) include_cursor: bool,
+    pub(super) scanout_slot: Option<&'a kylver_gpu::ScanoutSlot>,
+    pub(super) slot_key: u64,
+    pub(super) target_source_key: Option<(u64, u64)>,
 }
 
-fn import_zero_copy_slot(
-    rt: &DrmRuntime,
-    slot: &mut DrmOutputSlot,
-    gbm_slot: &Slot<GbmBuffer>,
-    slot_key: u64,
-) -> Result<(), CompositedFrameError> {
-    let dmabuf = gbm_slot.export().map_err(|err| {
-        CompositedFrameError::FallbackToCpu(format!("zero-copy GBM export failed: {err}"))
-    })?;
-    import_dmabuf_into_scanout_swapchain(
-        &mut slot.scanout_swapchain,
-        rt.panel_host.context(),
-        slot_key,
-        &dmabuf,
-        slot.hdr_enabled,
-    )
-    .map(|_| ())
-    .map_err(|err| match err {
-        GpuError::DeviceLost => CompositedFrameError::DeviceLost,
-        other => CompositedFrameError::FallbackToCpu(format!(
-            "zero-copy ScanoutSwapchain import failed: {other}"
-        )),
-    })
+pub(super) struct PassRequest<'a> {
+    pub(super) client_syncs: &'a [SurfaceSyncPoints],
+    pub(super) waits: Vec<AcquireSyncHandle>,
+    pub(super) signal: Option<ReleaseSyncHandle>,
+    pub(super) label: &'static str,
 }
 
-struct ZeroCopyPassArgs<'a> {
-    slot_key: u64,
-    output_u32: (u32, u32),
-    client_syncs: &'a [SurfaceSyncPoints],
-    acquire_waits: Vec<AcquireSyncHandle>,
-    release_signal: Option<ReleaseSyncHandle>,
+pub(super) struct SlotRenderState<'a> {
+    pub(super) backdrop_blur: &'a mut kylver_gpu::BackdropBlurPipeline,
+    pub(super) rendered: &'a mut crate::presentation::FrameContents,
+    pub(super) damage_tracker: &'a mut crate::backend::damage::OutputDamageTracker,
 }
 
-struct PassTarget<'a> {
-    view: &'a wgpu::TextureView,
-    texture: &'a wgpu::Texture,
-    format: wgpu::TextureFormat,
-    include_cursor: bool,
-    scanout_slot: Option<&'a kylver_gpu::ScanoutSlot>,
-    slot_key: u64,
-    target_source_key: Option<(u64, u64)>,
-}
-
-struct PassRequest<'a> {
-    client_syncs: &'a [SurfaceSyncPoints],
-    waits: Vec<AcquireSyncHandle>,
-    signal: Option<ReleaseSyncHandle>,
-    label: &'static str,
-}
-
-struct SlotRenderState<'a> {
-    backdrop_blur: &'a mut kylver_gpu::BackdropBlurPipeline,
-    rendered: &'a mut crate::presentation::FrameContents,
-    damage_tracker: &'a mut crate::backend::damage::OutputDamageTracker,
-}
-
-fn execute_target_scene_pass(
+pub(super) fn execute_target_scene_pass(
     rt: &mut DrmRuntime,
     target_spec: crate::backend::scene::OutputRenderTargetSpec,
     slot_state: SlotRenderState<'_>,
@@ -228,55 +184,6 @@ fn execute_target_scene_pass(
     Ok((sync_outcome, damage_plan))
 }
 
-fn run_zero_copy_scene_pass(
-    rt: &mut DrmRuntime,
-    slot: &mut DrmOutputSlot,
-    ctx: CompositedRenderContext,
-    args: ZeroCopyPassArgs<'_>,
-) -> Result<(StageBExplicitSyncOutcome, Option<OutputFrameDamagePlan>), CompositedFrameError> {
-    let include_cursor = slot_include_software_cursor(slot, ctx.pointer_on_this_output);
-    let scanout_slot = slot
-        .scanout_swapchain
-        .get_slot(args.slot_key)
-        .ok_or_else(|| {
-            CompositedFrameError::FallbackToCpu("zero-copy slot missing after import".to_owned())
-        })?;
-    let swaps_rb = scanout_slot.swaps_red_blue();
-    let target_spec = build_slot_render_target_spec_with_swap_rb(
-        slot,
-        ctx.logical_rect,
-        args.output_u32,
-        swaps_rb,
-    );
-    let scanout_slot = slot
-        .scanout_swapchain
-        .get_slot(args.slot_key)
-        .ok_or_else(|| {
-            CompositedFrameError::FallbackToCpu("zero-copy slot missing after import".to_owned())
-        })?;
-    let target = PassTarget {
-        view: scanout_slot.view(),
-        texture: scanout_slot.texture(),
-        format: scanout_slot.format(),
-        include_cursor,
-        scanout_slot: Some(scanout_slot),
-        slot_key: args.slot_key,
-        target_source_key: Some((args.slot_key, scanout_slot.generation())),
-    };
-    let req = PassRequest {
-        client_syncs: args.client_syncs,
-        waits: args.acquire_waits,
-        signal: args.release_signal,
-        label: "zero-copy render",
-    };
-    let slot_state = SlotRenderState {
-        backdrop_blur: &mut slot.backdrop_blur,
-        rendered: &mut slot.rendered,
-        damage_tracker: &mut slot.damage_tracker,
-    };
-    execute_target_scene_pass(rt, target_spec, slot_state, (target, req))
-}
-
 pub(super) fn render_gpu_blit_cross_gpu_frame(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -286,7 +193,12 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
     let (gbm_slot, fb_handle, slot_key) = acquire_gbm_slot_and_fb(rt, slot)?;
     let output_u32 = slot.physical_size_u32();
     let render_fourcc = choose_staging_format(rt, slot, gpu_node)?;
-    let lease = acquire_staging_lease(rt, slot, gpu_node, (output_u32, render_fourcc))?;
+    let lease = acquire_staging_lease_avoiding(
+        rt,
+        slot,
+        gpu_node,
+        ((output_u32, render_fourcc), (None, None)),
+    )?;
 
     let scene_output_id = slot.mirror_of.unwrap_or(slot.output_id);
     let client_syncs = collect_composited_explicit_sync_points_for_output(
@@ -294,12 +206,7 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (mut acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
-    if let Some(d_fd) = lease.wait_d_done_fd
-        && let Ok(wait_handle) = rt.explicit_sync.import_acquire_sync_fd(d_fd)
-    {
-        acquire_waits.push(wait_handle);
-    }
+    let (acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
 
     let rendered = render_scene_into_staging_slot(
         rt,
@@ -311,6 +218,7 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
             client_syncs,
             acquire_waits,
             release_signal,
+            wait_d_done_fd: lease.wait_d_done_fd,
         },
     )?;
     let (d_done_fd, guard_fd) = execute_display_copy(
@@ -331,14 +239,14 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
         .store_d_done_sync_fd(lease.slot_index, guard_fd);
     slot.cross_gpu
         .damage_age
-        .record_write(slot_key, &rendered.frame_damage);
+        .record_write(slot_key, &rendered.frame_damage, output_u32);
 
     submit_cross_gpu_display_flip(
         rt,
         slot,
         ctx,
         CrossGpuFlipArgs {
-            gbm_slot,
+            buffer: CrossGpuFlipBuffer::Gbm(gbm_slot),
             fb_handle,
             output_u32,
             d_done_sync_fd: d_done_fd,
@@ -385,13 +293,15 @@ fn choose_staging_format(
     Ok(choice.render_fourcc)
 }
 
-fn acquire_staging_lease(
+type AcquireShapeAndBusy = (((u32, u32), u32), (Option<u64>, Option<u64>));
+
+pub(super) fn acquire_staging_lease_avoiding(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     gpu_node: DrmNode,
-    shape: ((u32, u32), u32),
+    req: AcquireShapeAndBusy,
 ) -> Result<kylver_gpu::StagingSlotLease, CompositedFrameError> {
-    let ((width, height), fourcc) = shape;
+    let (((width, height), fourcc), busy_keys) = req;
     let d_device_lost = rt
         .gpu_active(gpu_node)
         .and_then(|g| g.transfer_ctx.as_ref())
@@ -403,14 +313,17 @@ fn acquire_staging_lease(
         .and_then(|g| g.transfer_ctx.as_mut());
     slot.cross_gpu
         .staging_ring
-        .acquire_slot(
+        .acquire_slot_avoiding(
             rt.panel_host.context(),
-            StagingAcquireSpec {
-                width,
-                height,
-                fourcc,
-                d_device_lost,
-            },
+            (
+                StagingAcquireSpec {
+                    width,
+                    height,
+                    fourcc,
+                    d_device_lost,
+                },
+                busy_keys,
+            ),
             fallback,
         )
         .map_err(|err| match err {
@@ -438,21 +351,90 @@ fn damage_rects_from_plan(plan: Option<&OutputFrameDamagePlan>) -> Vec<TransferR
         .collect()
 }
 
-struct StagingRenderArgs {
-    staging_idx: usize,
-    output_u32: (u32, u32),
-    client_syncs: Vec<SurfaceSyncPoints>,
-    acquire_waits: Vec<AcquireSyncHandle>,
-    release_signal: Option<ReleaseSyncHandle>,
+pub(super) struct StagingRenderArgs {
+    pub(super) staging_idx: usize,
+    pub(super) output_u32: (u32, u32),
+    pub(super) client_syncs: Vec<SurfaceSyncPoints>,
+    pub(super) acquire_waits: Vec<AcquireSyncHandle>,
+    pub(super) release_signal: Option<ReleaseSyncHandle>,
+    pub(super) wait_d_done_fd: Option<OwnedFd>,
 }
 
-struct StagingRenderOutput {
-    r_done_fd: Option<OwnedFd>,
-    damage_plan: Option<OutputFrameDamagePlan>,
-    frame_damage: Vec<TransferRect>,
+pub(super) struct StagingRenderOutput {
+    pub(super) r_done_fd: Option<OwnedFd>,
+    pub(super) damage_plan: Option<OutputFrameDamagePlan>,
+    pub(super) frame_damage: Vec<TransferRect>,
 }
 
-fn render_scene_into_staging_slot(
+fn import_or_wait_d_done_fd(
+    rt: &mut DrmRuntime,
+    connector_name: &str,
+    wait_d_done_fd: Option<OwnedFd>,
+) -> Option<AcquireSyncHandle> {
+    let fd = wait_d_done_fd?;
+    if !rt.explicit_sync.is_explicit() {
+        wait_display_sync_fd(connector_name, fd);
+        return None;
+    }
+    let fallback_fd = smithay::reexports::rustix::io::fcntl_dupfd_cloexec(fd.as_fd(), 0).ok();
+    match rt.explicit_sync.import_acquire_sync_fd(fd) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            warn!(
+                connector = %connector_name,
+                error = %err,
+                "failed to import d_done_sync_fd into ExplicitSyncPool; waiting synchronously"
+            );
+            if let Some(wait_fd) = fallback_fd {
+                wait_display_sync_fd(connector_name, wait_fd);
+            }
+            None
+        }
+    }
+}
+
+fn submit_staging_acquire_barrier(
+    rt: &mut DrmRuntime,
+    acq_cmd: Option<wgpu::CommandBuffer>,
+    d_done_wait: Option<AcquireSyncHandle>,
+    args: &mut StagingRenderArgs,
+) -> Result<(), CompositedFrameError> {
+    match (acq_cmd, d_done_wait) {
+        (Some(cmd), Some(wait)) => {
+            // Submit the acquire barrier in the same batch that waits on d_done_sync_fd so
+            // UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL / external -> local_qf never races D's read.
+            let res = rt.explicit_sync.submit_wgpu_with_sync(
+                rt.panel_host.context(),
+                [cmd],
+                vec![wait],
+                None,
+            );
+            if let Err(err) = res {
+                for w in std::mem::take(&mut args.acquire_waits) {
+                    rt.explicit_sync.cancel_acquire(w);
+                }
+                if let Some(sig) = args.release_signal.take() {
+                    rt.explicit_sync.cancel_release(sig);
+                }
+                signal_all_client_releases(&args.client_syncs);
+                return Err(match err {
+                    GpuError::DeviceLost => CompositedFrameError::DeviceLost,
+                    other => CompositedFrameError::RetryLater(format!(
+                        "staging acquire barrier wait submit failed: {other}"
+                    )),
+                });
+            }
+        }
+        (None, Some(wait)) => args.acquire_waits.push(wait),
+        (Some(cmd), None) => {
+            let _ = rt.panel_host.context().queue().submit([cmd]);
+        }
+        (None, None) => {}
+    }
+    Ok(())
+}
+
+pub(super) fn render_scene_into_staging_slot(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
@@ -466,9 +448,8 @@ fn render_scene_into_staging_slot(
             CompositedFrameError::FallbackToCpu("staging slot missing after acquire".to_owned())
         })?
         .encode_acquire_on_render(rt.panel_host.context());
-    if let Some(cmd) = acq_cmd {
-        let _ = rt.panel_host.context().queue().submit([cmd]);
-    }
+    let d_done_wait = import_or_wait_d_done_fd(rt, &slot.name, args.wait_d_done_fd.take());
+    submit_staging_acquire_barrier(rt, acq_cmd, d_done_wait, &mut args)?;
     let (sync_outcome, damage_plan) = run_staging_scene_pass(rt, slot, ctx, &mut args)?;
     let rel_cmd = slot
         .cross_gpu
@@ -551,14 +532,26 @@ fn submit_staging_release_barrier(
     client_syncs: &[SurfaceSyncPoints],
 ) -> Result<StageBExplicitSyncOutcome, CompositedFrameError> {
     let (release_signal, fallback_outcome) = signal_and_fallback;
-    let (cmd, sig) = match (rel_cmd, release_signal) {
-        (Some(cmd), Some(sig)) => (cmd, sig),
-        (_, maybe_sig) => {
-            if let Some(sig) = maybe_sig {
-                rt.explicit_sync.cancel_release(sig);
-            }
+    let action = classify_staging_release_action(rel_cmd.is_some(), release_signal.is_some());
+    let (cmd, sig) = match (action, rel_cmd, release_signal) {
+        (StagingReleaseAction::SubmitBarrierAndSignal, Some(cmd), Some(sig)) => (cmd, sig),
+        (StagingReleaseAction::SubmitBarrierOnly, Some(cmd), None) => {
+            let _ = rt.panel_host.context().queue().submit([cmd]);
             return Ok(fallback_outcome);
         }
+        (StagingReleaseAction::SubmitEmptyAndSignal, None, Some(sig)) => {
+            // Do not cancel `sig` into an unsynchronized handoff; signal via a zero-barrier command buffer.
+            let empty_cmd = rt
+                .panel_host
+                .context()
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-cross-gpu-staging-signal"),
+                })
+                .finish();
+            (empty_cmd, sig)
+        }
+        _ => return Ok(fallback_outcome),
     };
     match rt.explicit_sync.submit_wgpu_with_sync(
         rt.panel_host.context(),
@@ -633,6 +626,7 @@ fn execute_display_copy(
         args.frame_damage,
         args.output_u32,
     );
+    let clear_scanout_cache = std::mem::take(&mut slot.cross_gpu.pending_scanout_cache_clear);
     let copy_res = staging_slot.with_dmabuf_desc(|staging_desc| {
         let Some(tctx) = rt
             .gpus
@@ -644,6 +638,9 @@ fn execute_display_copy(
                 "secondary VulkanTransferContext missing".to_owned(),
             ));
         };
+        if clear_scanout_cache {
+            tctx.clear_imported_scanout_images();
+        }
         tctx.execute_copy(CopyExecutionRequest {
             staging_key,
             staging_desc,
@@ -680,7 +677,7 @@ fn handle_display_copy_result(
     }
 }
 
-fn prepare_sync_handles(
+pub(super) fn prepare_sync_handles(
     rt: &mut DrmRuntime,
     client_syncs: &[SurfaceSyncPoints],
 ) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
@@ -709,7 +706,7 @@ fn prepare_sync_handles(
     }
 }
 
-fn extract_r_done_fd(
+pub(super) fn extract_r_done_fd(
     rt: &mut DrmRuntime,
     sync_outcome: StageBExplicitSyncOutcome,
     client_syncs: Vec<SurfaceSyncPoints>,
@@ -730,15 +727,84 @@ fn extract_r_done_fd(
     }
 }
 
-struct CrossGpuFlipArgs {
-    gbm_slot: Slot<GbmBuffer>,
-    fb_handle: framebuffer::Handle,
-    output_u32: (u32, u32),
-    d_done_sync_fd: Option<OwnedFd>,
-    damage_plan: Option<OutputFrameDamagePlan>,
+pub(super) enum CrossGpuFlipBuffer {
+    Gbm(Slot<GbmBuffer>),
+    RenderZeroCopy {
+        staging_key: u64,
+        fb: Arc<GbmFramebuffer>,
+    },
 }
 
-fn submit_cross_gpu_display_flip(
+pub(super) struct CrossGpuFlipArgs {
+    pub(super) buffer: CrossGpuFlipBuffer,
+    pub(super) fb_handle: framebuffer::Handle,
+    pub(super) output_u32: (u32, u32),
+    pub(super) d_done_sync_fd: Option<OwnedFd>,
+    pub(super) damage_plan: Option<OutputFrameDamagePlan>,
+}
+
+struct SubmittedCrossGpuFrame {
+    args: CrossGpuFlipArgs,
+    feedbacks: PendingPresentationFeedbacks,
+    damage_clips_blob: Option<PlaneDamageClips>,
+    cursor_failed: bool,
+}
+
+fn record_cross_gpu_frame_submitted(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    ctx: CompositedRenderContext,
+    submitted: SubmittedCrossGpuFrame,
+) {
+    slot.primary_plane_has_damage_clips = submitted.damage_clips_blob.is_some();
+    if let Some(plan) = submitted.args.damage_plan {
+        slot.damage_tracker.commit(plan.pending_commit);
+    } else {
+        slot.damage_tracker.invalidate_full();
+    }
+    slot.active_overlay_planes.clear();
+    let presented_buffer = match submitted.args.buffer {
+        CrossGpuFlipBuffer::Gbm(gbm_slot) => {
+            if let Some(swapchain) = slot.gbm_swapchain.as_mut() {
+                swapchain.submitted(&gbm_slot);
+            }
+            PresentedBuffer::CompositedGbm { _slot: gbm_slot }
+        }
+        CrossGpuFlipBuffer::RenderZeroCopy { staging_key, fb } => {
+            PresentedBuffer::CompositedRenderZeroCopy {
+                staging_key,
+                _fb: fb,
+            }
+        }
+    };
+    let receipts = slot.take_receipts(rt);
+    slot.pending_frame = Some(PresentedFrame::composited(
+        presented_buffer,
+        submitted.feedbacks,
+        std::mem::take(&mut slot.rendered),
+        receipts,
+        submitted.damage_clips_blob,
+    ));
+    slot.vblank_pending = true;
+    slot.clear_async_flip_state();
+    let frame_interval = slot_frame_interval(slot);
+    let sched_cfg = rt.effective_frame_scheduling_config();
+    slot.scheduler.record_frame_submitted(
+        ctx.render_started_at,
+        Instant::now(),
+        frame_interval,
+        sched_cfg,
+        slot.vrr.is_active(),
+        false,
+    );
+    slot.busy_retry_at = None;
+    slot.first_frame = false;
+    slot.locked_frame_pending = rt.state.is_session_lock_secure();
+    slot.session_lock_frame_pending = rt.state.core.is_locked();
+    slot.needs_redraw = submitted.cursor_failed;
+}
+
+pub(super) fn submit_cross_gpu_display_flip(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
@@ -789,15 +855,14 @@ fn submit_cross_gpu_display_flip(
             damage_clips_blob: damage_clips_blob.as_ref(),
         },
     )?;
-    record_composited_dmabuf_submitted(
+    record_cross_gpu_frame_submitted(
         rt,
         slot,
         ctx,
-        SubmittedDmabufFrame {
-            gbm_slot: args.gbm_slot,
+        SubmittedCrossGpuFrame {
+            args,
             feedbacks,
             damage_clips_blob,
-            damage_plan: args.damage_plan,
             cursor_failed,
         },
     );
@@ -844,19 +909,27 @@ fn submit_cross_gpu_modeset_flip(
         },
     )
     .map_err(|err| map_modeset_error(rt, slot, err))?;
-    record_composited_dmabuf_submitted(
+    record_cross_gpu_frame_submitted(
         rt,
         slot,
         ctx,
-        SubmittedDmabufFrame {
-            gbm_slot: args.gbm_slot,
+        SubmittedCrossGpuFrame {
+            args,
             feedbacks,
             damage_clips_blob: None,
-            damage_plan: args.damage_plan,
             cursor_failed: outcome.cursor_failed,
         },
     );
-    slot.hdr_needs_modeset_commit = outcome.rearmed_recovery;
+    let desired_vrr = slot.desired_vrr(&rt.state);
+    let (keep_modeset, set_redraw, set_first_frame) =
+        compute_modeset_post_state(outcome.rearmed_recovery, desired_vrr);
+    slot.hdr_needs_modeset_commit = keep_modeset;
+    if set_redraw {
+        slot.needs_redraw = true;
+    }
+    if set_first_frame {
+        slot.first_frame = true;
+    }
     Ok(())
 }
 

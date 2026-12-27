@@ -9,7 +9,7 @@ use tracing::debug;
 use super::context::{LinearImageSpec, VulkanTransferContext};
 use super::staging::{
     CrossGpuStagingSlot, StagingAllocationSide, StagingSlotParts, align_linear_row_pitch,
-    build_linear_staging_plane_layout,
+    build_linear_staging_plane_layout_with_offset,
 };
 use crate::device::{VulkanHostContext, VulkanInteropHandles};
 use crate::dmabuf_bridge::{DRM_FORMAT_MOD_LINEAR, ExportedDmabuf};
@@ -73,7 +73,7 @@ fn allocate_render_linear_slot(
     let interop = render_ctx.interop().ok_or_else(|| {
         GpuError::DmabufExport("render Vulkan interop handles unavailable".to_owned())
     })?;
-    let vk_image = create_render_explicit_linear_image(interop, geom, geom.row_pitch)?;
+    let vk_image = create_render_explicit_linear_image(interop, geom, geom.row_pitch, 0)?;
     let mut mem_guard = StagingMemoryGuard {
         device: interop.device(),
         memory: None,
@@ -101,6 +101,7 @@ fn allocate_render_linear_slot(
         format_info: geom.format_info,
         row_pitch: u64::from(stride),
         allocation_side: StagingAllocationSide::RenderLinear,
+        display_owned_linear_id: None,
     }))
 }
 
@@ -115,10 +116,24 @@ fn allocate_display_fallback_slot(
         fourcc: geom.format_info.fourcc,
         row_pitch: geom.row_pitch,
     })?;
+    let owned_id = exported.id;
+    let res = wrap_display_fallback_in_render(render_ctx, geom, exported);
+    if res.is_err() {
+        let _ = transfer_ctx.free_host_visible_linear_image(owned_id);
+    }
+    res
+}
+
+fn wrap_display_fallback_in_render(
+    render_ctx: &VulkanHostContext,
+    geom: &SlotGeometry,
+    exported: super::context::ExportedLinearImage,
+) -> Result<CrossGpuStagingSlot, GpuError> {
     let interop = render_ctx.interop().ok_or_else(|| {
         GpuError::DmabufImport("render Vulkan interop handles unavailable".to_owned())
     })?;
-    let vk_image = create_render_explicit_linear_image(interop, geom, exported.row_pitch)?;
+    let vk_image =
+        create_render_explicit_linear_image(interop, geom, exported.row_pitch, exported.offset)?;
     let mut mem_guard = StagingMemoryGuard {
         device: interop.device(),
         memory: None,
@@ -148,6 +163,7 @@ fn allocate_display_fallback_slot(
         format_info: geom.format_info,
         row_pitch: exported.row_pitch,
         allocation_side: StagingAllocationSide::DisplayHostVisible,
+        display_owned_linear_id: Some(exported.id),
     }))
 }
 
@@ -158,6 +174,7 @@ struct FinalizeSlotInput {
     format_info: ClientFormatInfo,
     row_pitch: u64,
     allocation_side: StagingAllocationSide,
+    display_owned_linear_id: Option<u64>,
 }
 
 fn finalize_slot(input: FinalizeSlotInput) -> CrossGpuStagingSlot {
@@ -174,6 +191,7 @@ fn finalize_slot(input: FinalizeSlotInput) -> CrossGpuStagingSlot {
         format_info: input.format_info,
         row_pitch: input.row_pitch,
         allocation_side: input.allocation_side,
+        display_owned_linear_id: input.display_owned_linear_id,
     })
 }
 
@@ -185,6 +203,7 @@ fn create_render_explicit_linear_image(
     interop: &VulkanInteropHandles,
     geom: &SlotGeometry,
     row_pitch: u64,
+    offset: u64,
 ) -> Result<vk::Image, GpuError> {
     if !interop.has_extension(ash::ext::image_drm_format_modifier::NAME) {
         return Err(GpuError::DmabufExport(
@@ -198,7 +217,9 @@ fn create_render_explicit_linear_image(
     } else {
         vk::ImageCreateFlags::empty()
     };
-    let plane_layouts = [build_linear_staging_plane_layout(row_pitch)];
+    let plane_layouts = [build_linear_staging_plane_layout_with_offset(
+        row_pitch, offset,
+    )];
     let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()

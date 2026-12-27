@@ -47,14 +47,58 @@ fn select_import_tiling(supports_drm_modifier: bool, modifier: u64) -> vk::Image
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "importing a DMA-BUF VkImage requires unsafe ash calls"
-)]
-pub(super) fn import_dmabuf_image(
+pub(super) fn dmabuf_buffer_id(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+    rustix::fs::fstat(fd).ok().map(|s| (s.st_dev, s.st_ino))
+}
+
+fn planes_are_disjoint(
+    planes: &[crate::client_import::DmabufPlaneDesc<'_>],
+) -> Result<bool, GpuError> {
+    if planes.len() <= 1 {
+        return Ok(false);
+    }
+    let first_stat = rustix::fs::fstat(planes[0].fd).map_err(|err| {
+        GpuError::ScanoutTarget(format!("fstat failed on transfer DMA-BUF plane 0: {err}"))
+    })?;
+    let first_id = (first_stat.st_dev, first_stat.st_ino);
+    for (idx, plane) in planes.iter().enumerate().skip(1) {
+        if plane.fd.as_raw_fd() == planes[0].fd.as_raw_fd() {
+            continue;
+        }
+        let stat = rustix::fs::fstat(plane.fd).map_err(|err| {
+            GpuError::ScanoutTarget(format!(
+                "fstat failed on transfer DMA-BUF plane {idx}: {err}"
+            ))
+        })?;
+        if (stat.st_dev, stat.st_ino) != first_id {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn memory_plane_aspect(plane_idx: usize) -> Result<vk::ImageAspectFlags, GpuError> {
+    match plane_idx {
+        0 => Ok(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
+        1 => Ok(vk::ImageAspectFlags::MEMORY_PLANE_1_EXT),
+        2 => Ok(vk::ImageAspectFlags::MEMORY_PLANE_2_EXT),
+        3 => Ok(vk::ImageAspectFlags::MEMORY_PLANE_3_EXT),
+        other => Err(GpuError::ScanoutTarget(format!(
+            "transfer DMA-BUF plane index {other} exceeds max ({MAX_DMABUF_PLANES})"
+        ))),
+    }
+}
+
+struct ValidatedImportSpec {
+    vk_format: vk::Format,
+    tiling: vk::ImageTiling,
+    disjoint: bool,
+}
+
+fn validate_dmabuf_import(
     ctx: &VulkanTransferContext,
-    params: DmabufImportParams<'_>,
-) -> Result<ImportedScanoutImage, GpuError> {
+    params: &DmabufImportParams<'_>,
+) -> Result<ValidatedImportSpec, GpuError> {
     let desc = params.desc;
     let format_info = fourcc_to_client_format(desc.fourcc).ok_or_else(|| {
         GpuError::ScanoutTarget(format!(
@@ -69,46 +113,165 @@ pub(super) fn import_dmabuf_image(
             desc.planes.len()
         )));
     }
-    let plane_layouts = build_plane_layouts(desc);
+    let disjoint = planes_are_disjoint(desc.planes)?;
     let tiling = select_import_tiling(ctx.supports_drm_modifier(), desc.modifier);
+    let disjoint_supported =
+        tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT && ctx.supports_disjoint_multiplane();
+    if disjoint && !disjoint_supported {
+        return Err(GpuError::ScanoutTarget(format!(
+            "disjoint multi-plane {} DMA-BUF requires Vulkan >= 1.1 and VK_EXT_image_drm_format_modifier",
+            params.label
+        )));
+    }
+    Ok(ValidatedImportSpec {
+        vk_format: format_info.vk_format,
+        tiling,
+        disjoint,
+    })
+}
+
+#[expect(
+    unsafe_code,
+    reason = "creating a DMA-BUF import VkImage requires unsafe ash call"
+)]
+fn create_import_image(
+    ctx: &VulkanTransferContext,
+    params: &DmabufImportParams<'_>,
+    spec: &ValidatedImportSpec,
+) -> Result<vk::Image, GpuError> {
+    let desc = params.desc;
+    let plane_layouts = build_plane_layouts(desc);
     let mut ext_mem = vk::ExternalMemoryImageCreateInfo::default()
         .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
     let mut mod_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
         .drm_format_modifier(desc.modifier)
         .plane_layouts(&plane_layouts[..desc.planes.len()]);
-    let mut create_info =
-        base_image_info(desc, format_info.vk_format, tiling, params.usage).push_next(&mut ext_mem);
-    if tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
+    let flags = if spec.disjoint {
+        vk::ImageCreateFlags::DISJOINT
+    } else {
+        vk::ImageCreateFlags::empty()
+    };
+    let mut create_info = base_image_info(desc, spec.vk_format, spec.tiling, params.usage)
+        .flags(flags)
+        .push_next(&mut ext_mem);
+    if spec.tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
         create_info = create_info.push_next(&mut mod_info);
     }
-    let device = ctx.device();
-    // SAFETY: `device` is valid and all pNext structs outlive the call.
-    let image = unsafe { device.create_image(&create_info, None) }
-        .map_err(|err| ctx.map_vk_err("vkCreateImage (transfer import)", err))?;
-    // SAFETY: `image` is a valid image on `device`.
-    let mem_reqs = unsafe { device.get_image_memory_requirements(image) };
-    let memory = match import_dmabuf_fd_memory(ctx, desc.planes[0].fd, mem_reqs, image) {
-        Ok(mem) => mem,
-        Err(err) => {
-            // SAFETY: `image` was never bound or submitted.
-            unsafe { device.destroy_image(image, None) };
+    // SAFETY: `ctx.device()` is valid and all pNext structs outlive the call.
+    unsafe { ctx.device().create_image(&create_info, None) }
+        .map_err(|err| ctx.map_vk_err("vkCreateImage (transfer import)", err))
+}
+
+pub(super) fn import_dmabuf_image(
+    ctx: &VulkanTransferContext,
+    params: DmabufImportParams<'_>,
+    buffer_id: Option<(u64, u64)>,
+) -> Result<ImportedScanoutImage, GpuError> {
+    let spec = validate_dmabuf_import(ctx, &params)?;
+    let image = create_import_image(ctx, &params, &spec)?;
+    let memories = if spec.disjoint {
+        import_and_bind_disjoint_planes(ctx, image, params.desc)
+    } else {
+        import_and_bind_single_plane(ctx, image, params.desc.planes[0].fd)
+    };
+    let memories = match memories {
+        Ok(mems) => mems,
+        Err((allocated, err)) => {
+            destroy_image_and_memories(ctx.device(), image, allocated);
             return Err(err);
         }
     };
-    // SAFETY: `image` and `memory` are valid and compatible on `device`.
-    if let Err(err) = unsafe { device.bind_image_memory(image, memory, 0) } {
-        destroy_image_and_memories(device, image, [memory]);
-        return Err(ctx.map_vk_err("vkBindImageMemory (transfer import)", err));
-    }
     Ok(ImportedScanoutImage {
         image,
-        memories: vec![memory],
-        width: desc.width,
-        height: desc.height,
-        fourcc: desc.fourcc,
-        modifier: desc.modifier,
+        memories,
+        width: params.desc.width,
+        height: params.desc.height,
+        fourcc: params.desc.fourcc,
+        modifier: params.desc.modifier,
+        buffer_id,
         initialized: false,
     })
+}
+
+#[expect(
+    unsafe_code,
+    reason = "binding single-plane DMA-BUF memory requires unsafe ash calls"
+)]
+fn import_and_bind_single_plane(
+    ctx: &VulkanTransferContext,
+    image: vk::Image,
+    plane_fd: BorrowedFd<'_>,
+) -> Result<Vec<vk::DeviceMemory>, (Vec<vk::DeviceMemory>, GpuError)> {
+    let device = ctx.device();
+    // SAFETY: `image` is a valid image on `device`.
+    let mem_reqs = unsafe { device.get_image_memory_requirements(image) };
+    let memory = import_dmabuf_fd_memory(ctx, plane_fd, mem_reqs, Some(image))
+        .map_err(|err| (Vec::new(), err))?;
+    // SAFETY: `image` and `memory` are valid and compatible on `device`.
+    if let Err(err) = unsafe { device.bind_image_memory(image, memory, 0) } {
+        return Err((
+            vec![memory],
+            ctx.map_vk_err("vkBindImageMemory (transfer import)", err),
+        ));
+    }
+    Ok(vec![memory])
+}
+
+#[expect(
+    unsafe_code,
+    reason = "querying per-plane requirements and binding disjoint multi-plane DMA-BUFs require unsafe ash calls"
+)]
+fn import_and_bind_disjoint_planes(
+    ctx: &VulkanTransferContext,
+    image: vk::Image,
+    desc: &TransferDmabufDesc<'_>,
+) -> Result<Vec<vk::DeviceMemory>, (Vec<vk::DeviceMemory>, GpuError)> {
+    let device = ctx.device();
+    let mut memories = Vec::with_capacity(desc.planes.len());
+    for (idx, plane) in desc.planes.iter().enumerate() {
+        let aspect = memory_plane_aspect(idx).map_err(|err| (memories.clone(), err))?;
+        let mut plane_req_info =
+            vk::ImagePlaneMemoryRequirementsInfo::default().plane_aspect(aspect);
+        let req_info2 = vk::ImageMemoryRequirementsInfo2::default()
+            .image(image)
+            .push_next(&mut plane_req_info);
+        let mut mem_reqs2 = vk::MemoryRequirements2::default();
+        // SAFETY: `image` is a valid disjoint modifier image on Vulkan >= 1.1.
+        unsafe { device.get_image_memory_requirements2(&req_info2, &mut mem_reqs2) };
+        // Per VUID-VkMemoryDedicatedAllocateInfo-image-01797, omit dedicated image for disjoint planes.
+        let mem = import_dmabuf_fd_memory(ctx, plane.fd, mem_reqs2.memory_requirements, None)
+            .map_err(|err| (memories.clone(), err))?;
+        memories.push(mem);
+    }
+    let mut plane_infos = [
+        vk::BindImagePlaneMemoryInfo::default()
+            .plane_aspect(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
+        vk::BindImagePlaneMemoryInfo::default()
+            .plane_aspect(vk::ImageAspectFlags::MEMORY_PLANE_1_EXT),
+        vk::BindImagePlaneMemoryInfo::default()
+            .plane_aspect(vk::ImageAspectFlags::MEMORY_PLANE_2_EXT),
+        vk::BindImagePlaneMemoryInfo::default()
+            .plane_aspect(vk::ImageAspectFlags::MEMORY_PLANE_3_EXT),
+    ];
+    let bind_infos: Vec<vk::BindImageMemoryInfo<'_>> = memories
+        .iter()
+        .zip(plane_infos.iter_mut())
+        .map(|(&memory, plane_info)| {
+            vk::BindImageMemoryInfo::default()
+                .image(image)
+                .memory(memory)
+                .memory_offset(0)
+                .push_next(plane_info)
+        })
+        .collect();
+    // SAFETY: `image` is valid disjoint image and each plane memory matches its plane requirements.
+    if let Err(err) = unsafe { device.bind_image_memory2(&bind_infos) } {
+        return Err((
+            memories,
+            ctx.map_vk_err("vkBindImageMemory2 (disjoint transfer import)", err),
+        ));
+    }
+    Ok(memories)
 }
 
 fn build_plane_layouts(
@@ -154,7 +317,7 @@ fn import_dmabuf_fd_memory(
     ctx: &VulkanTransferContext,
     plane_fd: BorrowedFd<'_>,
     mem_reqs: vk::MemoryRequirements,
-    dedicated_image: vk::Image,
+    dedicated_image: Option<vk::Image>,
 ) -> Result<vk::DeviceMemory, GpuError> {
     let mut fd_props = vk::MemoryFdPropertiesKHR::default();
     // SAFETY: `VK_KHR_external_memory_fd` is enabled and `plane_fd` is valid for this call.
@@ -183,12 +346,15 @@ fn import_dmabuf_fd_memory(
     let mut import_fd = vk::ImportMemoryFdInfoKHR::default()
         .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
         .fd(raw_fd);
-    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(dedicated_image);
-    let alloc_info = vk::MemoryAllocateInfo::default()
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default();
+    let mut alloc_info = vk::MemoryAllocateInfo::default()
         .allocation_size(mem_reqs.size)
         .memory_type_index(mem_type)
-        .push_next(&mut import_fd)
-        .push_next(&mut dedicated);
+        .push_next(&mut import_fd);
+    if let Some(image) = dedicated_image {
+        dedicated = dedicated.image(image);
+        alloc_info = alloc_info.push_next(&mut dedicated);
+    }
     // SAFETY: `alloc_info` references stack-pinned valid structs with caller-owned `raw_fd`.
     let memory = unsafe { ctx.device().allocate_memory(&alloc_info, None) }
         .map_err(|err| ctx.map_vk_err("vkAllocateMemory (transfer import)", err))?;
@@ -203,6 +369,7 @@ fn import_dmabuf_fd_memory(
 pub(super) fn allocate_exported_linear_image(
     ctx: &VulkanTransferContext,
     spec: LinearImageSpec,
+    id: u64,
 ) -> Result<(ExportedLinearImage, vk::Image, vk::DeviceMemory), GpuError> {
     let format_info = fourcc_to_client_format(spec.fourcc).ok_or_else(|| {
         GpuError::DmabufExport(format!("unsupported staging fourcc {:#x}", spec.fourcc))
@@ -249,6 +416,7 @@ pub(super) fn allocate_exported_linear_image(
         };
     Ok((
         ExportedLinearImage {
+            id,
             fd,
             width: spec.width,
             height: spec.height,

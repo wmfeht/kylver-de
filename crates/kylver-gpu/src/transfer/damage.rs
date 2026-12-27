@@ -135,16 +135,27 @@ impl DamageAgeTracker {
             });
         let merged = Self::merge_rects(missed, frame_damage, extent);
         match merged {
-            Some(rect) => (false, vec![rect]),
+            Some(rect) => (rect == full, vec![rect]),
             None => (true, vec![full]),
         }
     }
 
-    pub fn record_write(&mut self, slot_key: u64, frame_damage: &[TransferRect]) {
+    pub fn record_write(
+        &mut self,
+        slot_key: u64,
+        frame_damage: &[TransferRect],
+        extent: (u32, u32),
+    ) {
         self.current_seq = self.current_seq.saturating_add(1);
         self.last_written_seq.insert(slot_key, self.current_seq);
-        self.history
-            .push_back((self.current_seq, frame_damage.to_vec()));
+        // Empty frame_damage signifies a full-frame redraw, so record the full extent
+        // for other already-initialized swapchain slots.
+        let recorded = if frame_damage.is_empty() {
+            vec![TransferRect::full(extent.0, extent.1)]
+        } else {
+            frame_damage.to_vec()
+        };
+        self.history.push_back((self.current_seq, recorded));
         while self.history.len() > MAX_DAMAGE_HISTORY {
             let _ = self.history.pop_front();
         }

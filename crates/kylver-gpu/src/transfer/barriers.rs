@@ -14,36 +14,91 @@ fn color_range() -> vk::ImageSubresourceRange {
     }
 }
 
+#[must_use]
+pub const fn resolve_external_queue_family(
+    supports_queue_family_foreign: bool,
+    supports_external_memory: bool,
+) -> u32 {
+    if supports_queue_family_foreign {
+        vk::QUEUE_FAMILY_FOREIGN_EXT
+    } else if supports_external_memory {
+        vk::QUEUE_FAMILY_EXTERNAL
+    } else {
+        vk::QUEUE_FAMILY_IGNORED
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct QueueFamilyPair {
+    pub external: u32,
+    pub local: u32,
+}
+
+impl QueueFamilyPair {
+    const fn normalized(self) -> (u32, u32) {
+        if self.external == vk::QUEUE_FAMILY_IGNORED {
+            (vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED)
+        } else {
+            (self.external, self.local)
+        }
+    }
+}
+
 pub fn staging_acquire_barrier_on_render(
     image: vk::Image,
+    external_qf: u32,
     local_qf: u32,
 ) -> vk::ImageMemoryBarrier<'static> {
-    vk::ImageMemoryBarrier::default()
-        .image(image)
-        .subresource_range(color_range())
-        .src_access_mask(vk::AccessFlags::empty())
-        .dst_access_mask(
+    let pair = QueueFamilyPair {
+        external: external_qf,
+        local: local_qf,
+    };
+    let (ext, local) = pair.normalized();
+    image_barrier(
+        image,
+        (
+            vk::ImageLayout::UNDEFINED,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        ),
+        (
+            vk::AccessFlags::empty(),
             vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
-        )
-        .old_layout(vk::ImageLayout::UNDEFINED)
-        .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-        .src_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
-        .dst_queue_family_index(local_qf)
+        ),
+        (ext, local),
+    )
 }
 
 pub fn staging_release_barrier_on_render(
     image: vk::Image,
     local_qf: u32,
+    external_qf: u32,
 ) -> vk::ImageMemoryBarrier<'static> {
-    vk::ImageMemoryBarrier::default()
-        .image(image)
-        .subresource_range(color_range())
-        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-        .dst_access_mask(vk::AccessFlags::empty())
-        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-        .new_layout(vk::ImageLayout::GENERAL)
-        .src_queue_family_index(local_qf)
-        .dst_queue_family_index(vk::QUEUE_FAMILY_FOREIGN_EXT)
+    render_release_barrier(
+        image,
+        QueueFamilyPair {
+            external: external_qf,
+            local: local_qf,
+        },
+    )
+}
+
+fn render_release_barrier(
+    image: vk::Image,
+    pair: QueueFamilyPair,
+) -> vk::ImageMemoryBarrier<'static> {
+    let (ext, local) = pair.normalized();
+    image_barrier(
+        image,
+        (
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+            vk::ImageLayout::GENERAL,
+        ),
+        (
+            vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags::empty(),
+        ),
+        (local, ext),
+    )
 }
 
 #[must_use]
@@ -76,16 +131,20 @@ fn encode_render_staging_barrier(
     }
     let interop = ctx.interop()?;
     let local_qf = interop.queue_family_index();
+    let external_qf = resolve_external_queue_family(
+        ctx.capabilities().supports_queue_family_foreign,
+        ctx.capabilities().supports_dmabuf_export,
+    );
     let (barrier, src_stage, dst_stage, label) = if is_release {
         (
-            staging_release_barrier_on_render(raw_image, local_qf),
+            staging_release_barrier_on_render(raw_image, local_qf, external_qf),
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             vk::PipelineStageFlags::BOTTOM_OF_PIPE,
             "kylver-cross-gpu-staging-release",
         )
     } else {
         (
-            staging_acquire_barrier_on_render(raw_image, local_qf),
+            staging_acquire_barrier_on_render(raw_image, external_qf, local_qf),
             vk::PipelineStageFlags::TOP_OF_PIPE,
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             "kylver-cross-gpu-staging-acquire",

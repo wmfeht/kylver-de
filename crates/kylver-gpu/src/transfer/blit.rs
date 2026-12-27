@@ -6,24 +6,20 @@ use ash::vk;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use tracing::warn;
 
-use super::barriers::{CopyBarrierTargets, SlotCopyBarrierPlan};
+use super::barriers::{CopyBarrierTargets, SlotCopyBarrierPlan, resolve_external_queue_family};
 use super::context::{TransferDmabufDesc, VulkanTransferContext};
 use super::damage::TransferRect;
 use crate::error::GpuError;
-use crate::format_table::{
-    DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB2101010, fourcc_is_10bit, fourcc_is_opaque,
-};
+use crate::format_table::fourcc_is_opaque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferCopyMode {
     CopyImage,
-    BlitImage { force_opaque_alpha: bool },
+    BlitImage,
 }
 
-fn is_unsafe_opaque_10bit_to_alpha(src_fourcc: u32, dst_fourcc: u32) -> bool {
-    let src_opaque_10bit = fourcc_is_10bit(src_fourcc) && fourcc_is_opaque(src_fourcc);
-    let dst_alpha_10bit = matches!(dst_fourcc, DRM_FORMAT_ABGR2101010 | DRM_FORMAT_ARGB2101010);
-    src_opaque_10bit && dst_alpha_10bit
+const fn is_unsafe_opaque_to_alpha(src_fourcc: u32, dst_fourcc: u32) -> bool {
+    fourcc_is_opaque(src_fourcc) && !fourcc_is_opaque(dst_fourcc)
 }
 
 pub fn select_transfer_copy_mode(
@@ -39,15 +35,13 @@ pub fn select_transfer_copy_mode(
             "cross-GPU format mismatch ({src_fourcc:#x} -> {dst_fourcc:#x}) requires GRAPHICS blit queue"
         )));
     }
-    // Blitting opaque XR30 into alpha-bearing AB30/AR30 would copy undefined X bits into alpha.
-    if is_unsafe_opaque_10bit_to_alpha(src_fourcc, dst_fourcc) {
+    // Blitting opaque XR24/XB24/XR30/XB30 into alpha-bearing formats would leak undefined X bits.
+    if is_unsafe_opaque_to_alpha(src_fourcc, dst_fourcc) {
         return Err(GpuError::ScanoutTarget(format!(
-            "refusing vkCmdBlitImage from opaque {src_fourcc:#x} to alpha-bearing {dst_fourcc:#x}; target opaque XB30/XR30"
+            "refusing vkCmdBlitImage from opaque {src_fourcc:#x} to alpha-bearing {dst_fourcc:#x}; target an opaque format"
         )));
     }
-    Ok(TransferCopyMode::BlitImage {
-        force_opaque_alpha: fourcc_is_opaque(src_fourcc) && fourcc_is_opaque(dst_fourcc),
-    })
+    Ok(TransferCopyMode::BlitImage)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,11 +149,7 @@ impl VulkanTransferContext {
     }
 
     fn external_queue_family(&self) -> u32 {
-        if self.supports_queue_family_foreign() {
-            vk::QUEUE_FAMILY_FOREIGN_EXT
-        } else {
-            vk::QUEUE_FAMILY_EXTERNAL
-        }
+        resolve_external_queue_family(self.supports_queue_family_foreign(), true)
     }
 
     fn prepare_copy_images(
@@ -205,9 +195,7 @@ impl VulkanTransferContext {
         } else {
             submit_res?;
         }
-        if let Ok(dst) = self.import_or_get_scanout_image(req.scanout_slot_key, req.scanout_desc) {
-            dst.initialized = true;
-        }
+        self.mark_scanout_initialized(req.scanout_slot_key);
         let d_done_fd = self.export_fence_sync_fd(export_fence)?;
         self.return_exportable_fence(export_fence);
         let staging_dup = dup_optional_fd(d_done_fd.as_ref())?;
@@ -376,7 +364,7 @@ fn color_layers() -> vk::ImageSubresourceLayers {
 fn record_rects(device: &ash::Device, cmd: vk::CommandBuffer, spec: &RecordedCopySpec<'_>) {
     match spec.copy_mode {
         TransferCopyMode::CopyImage => record_copy_image_rects(device, cmd, spec),
-        TransferCopyMode::BlitImage { .. } => record_blit_image_rects(device, cmd, spec),
+        TransferCopyMode::BlitImage => record_blit_image_rects(device, cmd, spec),
     }
 }
 

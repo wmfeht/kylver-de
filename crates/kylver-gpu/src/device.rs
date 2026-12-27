@@ -25,21 +25,67 @@ use crate::error::GpuError;
 static VULKAN_INIT_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
+static GPU_TEST: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
 thread_local! {
     // NVIDIA 620 can hang when vkDestroyDevice races pipeline creation on another
-    // device. Keep the whole GPU test exclusive, including local resource drops.
+    // device. Keep normal GPU tests exclusive (write lock), including local resource drops.
     // A libtest thread can create multiple contexts (including during recovery),
     // so acquire once per thread, before taking the shorter-lived init lock.
-    static GPU_TEST_GUARD: std::sync::MutexGuard<'static, ()> = {
-        static GPU_TEST: Mutex<()> = Mutex::new(());
-        GPU_TEST.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
+    static GPU_TEST_GUARD: std::cell::RefCell<Option<std::sync::RwLockWriteGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+    static GPU_TEST_SHARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) struct SharedGpuTestScope {
+    prev: bool,
+}
+
+#[cfg(test)]
+impl Drop for SharedGpuTestScope {
+    fn drop(&mut self) {
+        GPU_TEST_SHARED.with(|flag| flag.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn enter_shared_gpu_test_scope() -> SharedGpuTestScope {
+    let prev = GPU_TEST_SHARED.with(|flag| flag.replace(true));
+    SharedGpuTestScope { prev }
+}
+
+// Releases any per-thread write guard and holds a shared read lock across `f` so
+// concurrent init/drop stress workers stay exclusive with unrelated GPU tests while
+// contending directly on `VULKAN_INIT_LOCK` without self-deadlocking on `join`.
+#[cfg(test)]
+pub(crate) fn run_with_shared_gpu_test_guard<R>(f: impl FnOnce() -> R) -> R {
+    GPU_TEST_GUARD.with(|cell| {
+        let _ = cell.borrow_mut().take();
+    });
+    let _shared = GPU_TEST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _scope = enter_shared_gpu_test_scope();
+    f()
 }
 
 // Non-reentrant: never drop a VulkanHostContext or VulkanTransferContext inside `f`.
 pub(crate) fn with_vulkan_init_lock<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(test)]
-    GPU_TEST_GUARD.with(|_| ());
+    if !GPU_TEST_SHARED.with(std::cell::Cell::get) {
+        GPU_TEST_GUARD.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            if guard.is_none() {
+                *guard = Some(
+                    GPU_TEST
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+            }
+        });
+    }
     let _serial = VULKAN_INIT_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

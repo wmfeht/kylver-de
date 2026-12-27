@@ -2,7 +2,8 @@
 
 use kylver_gpu::{
     CrossGpuPresentationTier, CrossGpuProbeCaps, CrossGpuStagingRing, ScanoutSwapchain,
-    StagingAcquireSpec, VulkanHostContext, VulkanTransferContext, choose_cross_gpu_tier,
+    StagingAcquireSpec, TransferFormatFeatures, VulkanHostContext, VulkanTransferContext,
+    choose_cross_gpu_tier,
 };
 use kylver_tokens::SecondaryCopyMode;
 use smithay::backend::{
@@ -19,6 +20,12 @@ use super::{
 };
 
 const PROBE_SIZE: u32 = 64;
+
+const TRANSFER_PROBE_FOURCCS: [u32; 3] = [
+    kylver_gpu::DRM_FORMAT_XRGB8888,
+    kylver_gpu::DRM_FORMAT_ARGB8888,
+    kylver_gpu::DRM_FORMAT_XBGR8888,
+];
 
 fn set_secondary_cpu_fallback(rt: &mut DrmRuntime, gpu_node: DrmNode) {
     if let Some(active) = rt.gpu_active_mut(gpu_node) {
@@ -42,7 +49,7 @@ fn probe_zero_copy_pair(
     copy_mode: SecondaryCopyMode,
     render_ctx: &VulkanHostContext,
     active: &ActiveDrmGpu,
-    render_node: DrmNode,
+    render_gpu_node: DrmNode,
 ) -> (bool, bool) {
     if !matches!(
         copy_mode,
@@ -56,23 +63,31 @@ fn probe_zero_copy_pair(
     if probe_zero_copy_display_allocated(render_ctx, gbm) {
         return (true, false);
     }
-    let zc_render = probe_zero_copy_render_allocated(render_ctx, gbm, &active.drm_fd, render_node);
+    let zc_render =
+        probe_zero_copy_render_allocated(render_ctx, gbm, &active.drm_fd, render_gpu_node);
     (false, zc_render)
 }
 
+pub(super) const fn display_transfer_features_supported(
+    has_sync_fd_sem: bool,
+    supports_graphics_blit: bool,
+    linear: TransferFormatFeatures,
+    optimal: TransferFormatFeatures,
+) -> bool {
+    let dst_supported = optimal.transfer_dst || (supports_graphics_blit && optimal.blit_dst);
+    has_sync_fd_sem && linear.transfer_src && dst_supported
+}
+
 fn display_transfer_supported(tctx: &VulkanTransferContext) -> bool {
-    let linear = tctx.query_transfer_features(
-        kylver_gpu::DRM_FORMAT_XRGB8888,
-        kylver_gpu::DRM_FORMAT_MOD_LINEAR,
-    );
-    let optimal = tctx.query_transfer_features(
-        kylver_gpu::DRM_FORMAT_XRGB8888,
-        kylver_gpu::DRM_FORMAT_MOD_INVALID,
-    );
-    linear.transfer_src
-        || optimal.transfer_dst
-        || optimal.blit_dst
-        || tctx.supports_sync_fd_semaphore()
+    if !tctx.supports_sync_fd_semaphore() {
+        return false;
+    }
+    let has_graphics = tctx.supports_graphics_blit();
+    TRANSFER_PROBE_FOURCCS.iter().copied().any(|fourcc| {
+        let linear = tctx.query_transfer_features(fourcc, kylver_gpu::DRM_FORMAT_MOD_LINEAR);
+        let optimal = tctx.query_transfer_features(fourcc, kylver_gpu::DRM_FORMAT_MOD_INVALID);
+        display_transfer_features_supported(true, has_graphics, linear, optimal)
+    })
 }
 
 fn try_probe_transfer_context(
@@ -104,12 +119,13 @@ fn try_probe_transfer_context(
 fn probe_secondary_target(
     meta: &DrmGpuMetadata,
     copy_mode: SecondaryCopyMode,
-    render_ctx: &VulkanHostContext,
+    render: (&VulkanHostContext, DrmNode),
     active: &ActiveDrmGpu,
 ) -> (CrossGpuPresentationTier, Option<VulkanTransferContext>) {
+    let (render_ctx, render_gpu_node) = render;
     let gpu_node = meta.primary_node;
     let (zc_display, zc_render) =
-        probe_zero_copy_pair(copy_mode, render_ctx, active, meta.render_node);
+        probe_zero_copy_pair(copy_mode, render_ctx, active, render_gpu_node);
     let probed_tctx = if zc_display || zc_render {
         None
     } else {
@@ -151,6 +167,7 @@ pub(super) fn probe_and_attach_secondary_gpu_tier(rt: &mut DrmRuntime, gpu_node:
         return;
     }
     let copy_mode = rt.secondary_copy_mode;
+    let render_gpu_node = rt.render_node;
     let render_ctx = rt.panel_host.context();
     let Some(gpu_slot) = rt.gpus.get(&gpu_node) else {
         return;
@@ -163,7 +180,8 @@ pub(super) fn probe_and_attach_secondary_gpu_tier(rt: &mut DrmRuntime, gpu_node:
         set_secondary_cpu_fallback(rt, gpu_node);
         return;
     }
-    let (tier, transfer_ctx) = probe_secondary_target(&meta, copy_mode, render_ctx, active);
+    let (tier, transfer_ctx) =
+        probe_secondary_target(&meta, copy_mode, (render_ctx, render_gpu_node), active);
     if let Some(active_mut) = rt.gpu_active_mut(gpu_node) {
         active_mut.presentation_tier = tier;
         active_mut.transfer_ctx = transfer_ctx;
@@ -201,7 +219,7 @@ fn probe_zero_copy_render_allocated(
     render_ctx: &VulkanHostContext,
     display_gbm: &GbmDevice<DrmDeviceFd>,
     display_drm_fd: &DrmDeviceFd,
-    display_render_node: DrmNode,
+    render_gpu_node: DrmNode,
 ) -> bool {
     let mut ring = CrossGpuStagingRing::new(2);
     let spec = StagingAcquireSpec {
@@ -216,8 +234,7 @@ fn probe_zero_copy_render_allocated(
     let Some(slot) = ring.slot(lease.slot_index) else {
         return false;
     };
-    let Some(dmabuf) = smithay_dmabuf_from_exported(slot.exported_dmabuf(), display_render_node)
-    else {
+    let Some(dmabuf) = smithay_dmabuf_from_exported(slot.exported_dmabuf(), render_gpu_node) else {
         return false;
     };
     let ok = framebuffer_from_dmabuf(display_drm_fd, display_gbm, &dmabuf, false, true).is_ok();
