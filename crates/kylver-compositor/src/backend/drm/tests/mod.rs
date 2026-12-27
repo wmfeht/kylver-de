@@ -128,6 +128,7 @@ mod connectors_and_modes;
 mod cross_gpu;
 mod cursor_motion;
 mod cursor_policy;
+mod dmabuf_feedback;
 mod explicit_sync;
 mod formats_and_buffers;
 mod frame_callbacks;

@@ -49,6 +49,7 @@ pub use frozen::FrozenCapturePhase;
 pub(crate) use headless::{is_headless_placeholder_rgba, synthetic_capture_origin};
 pub(crate) use headless::{reject_headless_placeholder_evidence, synthetic_rgba_frame};
 pub(crate) use live::{LiveCaptureOutcome, PendingLiveCapture, validate_live_capture_crop};
+pub use recording::ffmpeg::RecordingGpuContext;
 use recording::{CaptureEnvironment, RecordingRequest};
 pub use region::resolve_target_region;
 pub(crate) use region::{
@@ -119,6 +120,8 @@ enum AsyncCaptureCompletion {
         frames: u64,
         width: u32,
         height: u32,
+        encoder: String,
+        is_hdr10: bool,
         error: Option<String>,
     },
     Error {
@@ -175,6 +178,7 @@ pub struct CaptureManager {
     recording_output_is_hdr: bool,
     recording_target_output_id: Option<OutputId>,
     recording_mastering_nits: (f32, f32, f32),
+    recording_gpu: RecordingGpuContext,
 }
 
 impl Default for CaptureManager {
@@ -209,7 +213,21 @@ impl CaptureManager {
             recording_output_is_hdr: false,
             recording_target_output_id: None,
             recording_mastering_nits: (1000.0, 0.0, 400.0),
+            recording_gpu: RecordingGpuContext::default(),
         }
+    }
+
+    pub fn set_recording_gpu_context(&mut self, gpu: RecordingGpuContext) {
+        if self.recording_gpu != gpu {
+            self.detected_sdr_encoder = None;
+            self.detected_hdr10_encoder = None;
+            self.recording_gpu = gpu;
+        }
+    }
+
+    #[must_use]
+    pub const fn recording_gpu_context(&self) -> &RecordingGpuContext {
+        &self.recording_gpu
     }
 
     pub(crate) fn queue_live_capture(&mut self, request: PendingLiveCapture) {

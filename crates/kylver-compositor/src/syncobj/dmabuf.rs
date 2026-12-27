@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_core::DmabufFormatPair;
 use kylver_gpu::{DrmFormatModifier, ScanoutFormatModifier};
 use smithay::{
     backend::allocator::{Format, Fourcc, Modifier},
@@ -8,6 +9,27 @@ use smithay::{
 };
 use std::collections::HashSet;
 use tracing::warn;
+
+#[must_use]
+pub fn dmabuf_formats_to_pairs(formats: &[Format]) -> Vec<DmabufFormatPair> {
+    formats
+        .iter()
+        .map(|f| DmabufFormatPair::new(f.code as u32, u64::from(f.modifier)))
+        .collect()
+}
+
+#[must_use]
+pub fn scanout_formats_to_pairs(formats: &[ScanoutFormatModifier]) -> Vec<DmabufFormatPair> {
+    formats
+        .iter()
+        .map(|f| DmabufFormatPair::new(f.fourcc, f.modifier))
+        .collect()
+}
+
+#[must_use]
+pub fn default_feedback_fourccs(formats: &[Format]) -> HashSet<u32> {
+    formats.iter().map(|f| f.code as u32).collect()
+}
 
 #[must_use]
 pub fn vulkan_dmabuf_formats(modifiers: &[DrmFormatModifier]) -> Vec<Format> {

@@ -499,6 +499,7 @@ fn init_ipc_dmabuf_and_xwayland(
         Some(&initial_dmabuf_formats),
         Some(hw.dev.render_node.dev_id()),
     );
+    configure_recording_gpu_context(&mut display_ctx.state, &hw.dev, hw.panel_host.context());
     let primary_drm_fd = hw
         .dev
         .gpus
@@ -524,6 +525,28 @@ fn init_ipc_dmabuf_and_xwayland(
         dmabuf_advertised,
         syncobj_status,
     }
+}
+
+fn configure_recording_gpu_context(
+    state: &mut KylverState,
+    dev: &OpenedDrmDevice,
+    vulkan_ctx: &VulkanHostContext,
+) {
+    let is_nvidia = dev.gpus.get(&dev.primary_node).is_some_and(|slot| {
+        let driver = slot.meta.driver.as_str();
+        driver.eq_ignore_ascii_case("nvidia-drm") || driver.eq_ignore_ascii_case("nvidia")
+    });
+    let render_node_path = (dev.render_node != dev.primary_node)
+        .then(|| dev.render_node.dev_path())
+        .flatten();
+    state
+        .capture
+        .set_recording_gpu_context(crate::capture::RecordingGpuContext {
+            render_node_path,
+            is_nvidia,
+            is_software: vulkan_ctx.capabilities().is_software_rasterizer,
+            allow_nvenc: false,
+        });
 }
 
 fn init_libinput_for_seat(

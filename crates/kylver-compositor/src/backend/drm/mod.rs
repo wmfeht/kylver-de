@@ -16,6 +16,7 @@ mod cursor_hw;
 mod cursor_plan;
 mod cursor_sync;
 mod direct_scanout;
+mod dmabuf_feedback_sync;
 mod dpms_lid;
 mod event_loop;
 mod explicit_sync;

@@ -101,6 +101,7 @@ pub(super) enum PresentedBuffer {
         _fb: Arc<GbmFramebuffer>,
         _overlay_fbs: Vec<Arc<GbmFramebuffer>>,
         _held_buffer: Option<RendererBuffer>,
+        release: crate::syncobj::DirectScanoutRelease,
     },
 }
 
@@ -156,6 +157,15 @@ impl PresentedFrame {
             PresentedBuffer::CompositedGbm { .. }
             | PresentedBuffer::CompositedDumb { .. }
             | PresentedBuffer::DirectScanout { .. } => None,
+        }
+    }
+
+    pub(super) fn drain_direct_scanout_release(&mut self) -> bool {
+        match &mut self.buffer {
+            PresentedBuffer::DirectScanout { release, .. } => release.signal_now(),
+            PresentedBuffer::CompositedGbm { .. }
+            | PresentedBuffer::CompositedRenderZeroCopy { .. }
+            | PresentedBuffer::CompositedDumb { .. } => false,
         }
     }
 }
@@ -474,6 +484,15 @@ impl DrmOutputSlot {
     pub(super) fn discard_pending_feedbacks(&mut self) {
         if let Some(frame) = self.pending_frame.as_mut() {
             let _ = frame.feedbacks.discard_in_place();
+        }
+    }
+
+    pub(super) fn drain_direct_scanout_releases(&mut self) {
+        if let Some(frame) = self.pending_frame.as_mut() {
+            let _ = frame.drain_direct_scanout_release();
+        }
+        if let Some(frame) = self.current_frame.as_mut() {
+            let _ = frame.drain_direct_scanout_release();
         }
     }
 

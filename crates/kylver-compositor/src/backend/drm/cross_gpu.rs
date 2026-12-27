@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use std::{collections::HashMap, os::fd::OwnedFd, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    os::fd::OwnedFd,
+    sync::Arc,
+};
 
 use kylver_gpu::{
-    CrossGpuPresentationTier, CrossGpuStagingRing, DamageAgeTracker, TransferCopyMode,
-    VulkanTransferContext,
+    AcquireSyncHandle, ClientBufferId, CrossGpuPresentationTier, CrossGpuStagingRing,
+    DamageAgeTracker, TransferCopyMode, VulkanTransferContext,
 };
 use smithay::backend::drm::{DrmNode, gbm::GbmFramebuffer};
 use tracing::{info, warn};
@@ -28,6 +32,8 @@ pub(super) struct CrossGpuOutputState<T = Arc<GbmFramebuffer>> {
     pub(super) damage_age: DamageAgeTracker,
     pub(super) last_copy_mode: Option<TransferCopyMode>,
     pub(super) pending_scanout_cache_clear: bool,
+    pub(super) pending_foreign_acquire_waits: Vec<AcquireSyncHandle>,
+    pub(super) logged_late_foreign_buffers: HashSet<ClientBufferId>,
 }
 
 impl<T> CrossGpuOutputState<T> {
@@ -38,6 +44,8 @@ impl<T> CrossGpuOutputState<T> {
             damage_age: DamageAgeTracker::new(),
             last_copy_mode: None,
             pending_scanout_cache_clear: false,
+            pending_foreign_acquire_waits: Vec::new(),
+            logged_late_foreign_buffers: HashSet::new(),
         }
     }
 
@@ -52,11 +60,18 @@ impl<T> CrossGpuOutputState<T> {
     }
 
     pub(super) fn clear_with_transfer(&mut self, transfer_ctx: Option<&mut VulkanTransferContext>) {
-        self.staging_ring.clear_with_transfer(transfer_ctx);
+        if let Some(tctx) = transfer_ctx {
+            tctx.clear_foreign_copy_pool();
+            self.staging_ring.clear_with_transfer(Some(tctx));
+        } else {
+            self.staging_ring.clear_with_transfer(None);
+        }
         self.render_fb_cache.clear();
         self.damage_age.invalidate_all();
         self.last_copy_mode = None;
         self.pending_scanout_cache_clear = true;
+        self.pending_foreign_acquire_waits.clear();
+        self.logged_late_foreign_buffers.clear();
     }
 
     pub(super) fn prune_render_fb_cache(&mut self) {

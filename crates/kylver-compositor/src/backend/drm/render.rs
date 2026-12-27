@@ -115,6 +115,8 @@ pub(super) fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
         rt.mark_all_enabled_outputs_dirty();
     }
     sync_all_hw_cursors(rt);
+    super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
+    super::dmabuf_feedback_sync::sync_all_per_surface_dmabuf_feedback(rt);
 }
 
 pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
@@ -304,6 +306,7 @@ fn render_slot_composited_with_fallback(
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
 ) -> bool {
+    super::dmabuf_feedback_sync::prepare_foreign_surfaces_for_slot(rt, slot);
     let mut need_gpu_lost_recovery = false;
     let mut handled = false;
 
@@ -448,6 +451,7 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
     let mut reset_vrr_ids: Vec<(OutputId, bool)> = Vec::new();
     for (&output_id, slot) in &mut rt.outputs {
         slot.discard_pending_feedbacks();
+        slot.drain_direct_scanout_releases();
         // Drop per-slot linear HDR scene target strictly BEFORE `rt.scene.reset_for_gpu_lost`
         // destroys the old `VkDevice`.
         slot.hdr_scene_target = None;

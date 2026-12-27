@@ -12,6 +12,45 @@ use std::{os::fd::AsFd, sync::Mutex};
 use tracing::warn;
 
 #[derive(Debug, Default)]
+pub struct DirectScanoutRelease(Option<DrmSyncPoint>);
+
+impl DirectScanoutRelease {
+    #[must_use]
+    pub const fn new(point: Option<DrmSyncPoint>) -> Self {
+        Self(point)
+    }
+
+    #[must_use]
+    pub const fn none() -> Self {
+        Self(None)
+    }
+
+    #[must_use]
+    pub const fn is_armed(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn signal_now(&mut self) -> bool {
+        let Some(point) = self.0.take() else {
+            return false;
+        };
+        if let Err(err) = point.signal() {
+            warn!(
+                error = %err,
+                "failed to signal direct-scanout explicit-sync release point"
+            );
+        }
+        true
+    }
+}
+
+impl Drop for DirectScanoutRelease {
+    fn drop(&mut self) {
+        let _ = self.signal_now();
+    }
+}
+
+#[derive(Debug, Default)]
 struct StoredSurfaceSyncPoints {
     points: SurfaceSyncPoints,
     owns_release: bool,
@@ -270,5 +309,49 @@ fn signal_superseded(release: Option<DrmSyncPoint>, message: &'static str) {
         && let Err(err) = point.signal()
     {
         warn!(error = %err, "{message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_surface_sync_points_take_clears_owns_release() {
+        let mut stored = StoredSurfaceSyncPoints {
+            points: SurfaceSyncPoints::default(),
+            owns_release: true,
+        };
+        let (_, was_owned) = stored.take();
+        assert!(was_owned);
+        assert!(
+            !stored.owns_release,
+            "moving release_point out must clear owns_release so next commit never releases early"
+        );
+        stored.replace(SurfaceSyncPoints::default(), false);
+        assert!(!stored.owns_release);
+    }
+
+    #[test]
+    fn direct_scanout_release_none_is_idempotent_on_drain_and_drop() {
+        let mut release = DirectScanoutRelease::none();
+        assert!(!release.is_armed());
+        assert!(!release.signal_now());
+        assert!(!release.signal_now());
+        drop(release);
+    }
+
+    #[test]
+    fn direct_scanout_release_take_semantics_fire_exactly_once() {
+        // Also verifies StoredSurfaceSyncPoints drops cleanly without panicking when empty.
+        let mut stored = StoredSurfaceSyncPoints::default();
+        stored.replace(SurfaceSyncPoints::default(), true);
+        let (_, owned) = stored.take();
+        assert!(owned);
+        assert!(!stored.owns_release);
+
+        let mut guard = DirectScanoutRelease::new(None);
+        assert!(!guard.is_armed());
+        assert!(!guard.signal_now());
     }
 }

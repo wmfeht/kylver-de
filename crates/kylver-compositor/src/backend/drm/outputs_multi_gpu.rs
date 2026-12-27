@@ -25,6 +25,12 @@ pub(super) fn clear_slot_frames_and_discard_feedbacks(
     pending_frame: &mut Option<PresentedFrame>,
     current_frame: &mut Option<PresentedFrame>,
 ) -> usize {
+    if let Some(frame) = pending_frame.as_mut() {
+        let _ = frame.drain_direct_scanout_release();
+    }
+    if let Some(frame) = current_frame.as_mut() {
+        let _ = frame.drain_direct_scanout_release();
+    }
     clear_frames_and_discard(pending_frame, current_frame, |frame| {
         frame.feedbacks.discard_in_place()
     })

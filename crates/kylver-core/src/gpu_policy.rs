@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+mod feedback;
 mod names;
 
+pub use feedback::{
+    DmabufFormatPair, FeedbackTranche, FeedbackTrancheKind, SurfaceDmabufFeedbackPlan,
+    SurfaceFeedbackInput, SurfaceOverlayState, plan_surface_dmabuf_feedback,
+};
 pub use names::{
     card_suffix_for_path, disambiguate_connector_name, disambiguate_connector_names,
     is_internal_panel_connector, parse_drm_devices_env, parse_hex_sysfs_u32,

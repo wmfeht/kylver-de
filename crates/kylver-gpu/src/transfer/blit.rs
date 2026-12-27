@@ -104,12 +104,12 @@ pub struct CopyExecutionRequest<'a> {
     pub r_done_sync_fd: Option<OwnedFd>,
 }
 
-struct RecordedCopySpec<'a> {
-    src_image: vk::Image,
-    dst_image: vk::Image,
-    copy_mode: TransferCopyMode,
-    rects: &'a [TransferRect],
-    barriers: SlotCopyBarrierPlan,
+pub(super) struct RecordedCopySpec<'a> {
+    pub(super) src_image: vk::Image,
+    pub(super) dst_image: vk::Image,
+    pub(super) copy_mode: TransferCopyMode,
+    pub(super) rects: &'a [TransferRect],
+    pub(super) barriers: SlotCopyBarrierPlan,
 }
 
 impl VulkanTransferContext {
@@ -148,7 +148,7 @@ impl VulkanTransferContext {
         self.finish_copy_submit(&req, wait_sem, export_fence)
     }
 
-    fn external_queue_family(&self) -> u32 {
+    pub(super) fn external_queue_family(&self) -> u32 {
         resolve_external_queue_family(self.supports_queue_family_foreign(), true)
     }
 
@@ -161,7 +161,7 @@ impl VulkanTransferContext {
         Ok((src_image, dst.raw_image(), dst.initialized))
     }
 
-    fn acquire_fence_or_cleanup_wait(
+    pub(super) fn acquire_fence_or_cleanup_wait(
         &mut self,
         wait_sem: Option<vk::Semaphore>,
     ) -> Result<vk::Fence, GpuError> {
@@ -206,7 +206,7 @@ impl VulkanTransferContext {
         unsafe_code,
         reason = "importing a temporary SYNC_FD semaphore requires unsafe ash call"
     )]
-    fn import_temporary_wait_sync_fd(
+    pub(super) fn import_temporary_wait_sync_fd(
         &mut self,
         r_done_sync_fd: Option<OwnedFd>,
     ) -> Result<Option<vk::Semaphore>, GpuError> {
@@ -240,7 +240,7 @@ impl VulkanTransferContext {
         unsafe_code,
         reason = "recording transfer barriers and copy/blit commands requires unsafe ash calls"
     )]
-    fn record_copy_commands(&self, spec: &RecordedCopySpec<'_>) -> Result<(), GpuError> {
+    pub(super) fn record_copy_commands(&self, spec: &RecordedCopySpec<'_>) -> Result<(), GpuError> {
         let device = self.device();
         let cmd = self.command_buffer();
         // SAFETY: Command pool has RESET_COMMAND_BUFFER and previous submit completed.
@@ -287,7 +287,7 @@ impl VulkanTransferContext {
         unsafe_code,
         reason = "submitting transfer command buffer requires unsafe ash::Device::queue_submit"
     )]
-    fn submit_copy_command(
+    pub(super) fn submit_copy_command(
         &self,
         wait_sem: Option<vk::Semaphore>,
         export_fence: vk::Fence,
@@ -317,7 +317,10 @@ impl VulkanTransferContext {
         unsafe_code,
         reason = "exporting SYNC_FD from a Vulkan fence requires unsafe ash call"
     )]
-    fn export_fence_sync_fd(&self, fence: vk::Fence) -> Result<Option<OwnedFd>, GpuError> {
+    pub(super) fn export_fence_sync_fd(
+        &self,
+        fence: vk::Fence,
+    ) -> Result<Option<OwnedFd>, GpuError> {
         if !self.supports_sync_fd_fence() {
             // SAFETY: Fall back to waiting on fence when SYNC_FD fence export is unavailable.
             let _ = unsafe { self.device().wait_for_fences(&[fence], true, u64::MAX) };
@@ -343,7 +346,7 @@ impl VulkanTransferContext {
     }
 }
 
-fn dup_optional_fd(fd: Option<&OwnedFd>) -> Result<Option<OwnedFd>, GpuError> {
+pub(super) fn dup_optional_fd(fd: Option<&OwnedFd>) -> Result<Option<OwnedFd>, GpuError> {
     let Some(fd) = fd else {
         return Ok(None);
     };

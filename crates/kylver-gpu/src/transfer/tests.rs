@@ -483,3 +483,21 @@ fn interop_extensions_use_ext_queue_family_foreign_and_version_deps() {
         }
     );
 }
+
+#[test]
+fn foreign_copy_linear_pitch_aligns_to_256_bytes_and_rejects_unknown_fourcc() {
+    use super::foreign_copy::select_foreign_copy_linear_pitch;
+    assert_eq!(
+        select_foreign_copy_linear_pitch(100, DRM_FORMAT_XRGB8888),
+        Some(512)
+    );
+    assert_eq!(
+        select_foreign_copy_linear_pitch(1920, DRM_FORMAT_XRGB8888),
+        Some(7680)
+    );
+    assert_eq!(
+        select_foreign_copy_linear_pitch(1280, DRM_FORMAT_ARGB8888),
+        Some(5120)
+    );
+    assert_eq!(select_foreign_copy_linear_pitch(100, 0xDEAD_BEEF), None);
+}

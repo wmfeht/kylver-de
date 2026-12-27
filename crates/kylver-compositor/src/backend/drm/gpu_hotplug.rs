@@ -546,6 +546,7 @@ fn teardown_secondary_gpu_to_dormant(
     if gpu_node == rt.primary_node {
         return;
     }
+    super::dmabuf_feedback_sync::revoke_all_surface_feedback_for_gpu(rt, gpu_node);
     teardown_gpu_outputs_for_removal(rt, gpu_node);
     if let Some(ref shared) = rt.validator_snapshot {
         let _ = evict_gpu_from_validator_snapshot(shared, gpu_node);
@@ -566,6 +567,7 @@ fn teardown_secondary_gpu_to_dormant(
         );
     }
     refresh_drm_validator_snapshot(rt);
+    super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
 }
 
 fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
@@ -573,6 +575,7 @@ fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
         warn!(?gpu_node, "refusing to remove primary DRM GPU");
         return;
     }
+    super::dmabuf_feedback_sync::revoke_all_surface_feedback_for_gpu(rt, gpu_node);
     teardown_gpu_outputs_for_removal(rt, gpu_node);
     if let Some(ref shared) = rt.validator_snapshot {
         let _ = evict_gpu_from_validator_snapshot(shared, gpu_node);
@@ -589,6 +592,7 @@ fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
         );
     }
     refresh_drm_validator_snapshot(rt);
+    super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
 }
 
 fn handle_udev_changed(rt: &mut DrmRuntime, device_id: u64) {

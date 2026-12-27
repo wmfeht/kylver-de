@@ -206,7 +206,8 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
+    let (mut acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
+    acquire_waits.append(&mut slot.cross_gpu.pending_foreign_acquire_waits);
 
     let rendered = render_scene_into_staging_slot(
         rt,

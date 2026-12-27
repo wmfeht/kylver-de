@@ -310,25 +310,32 @@ fn hdr_png_modes_sdr_only_and_hdr_only() {
     assert!(!hdr_only_target.exists());
 }
 
+fn sample_ffmpeg_spec<'a>(
+    encoder: &'a str,
+    is_hdr10: bool,
+    display_min_nits: f32,
+    output_path: &'a Path,
+) -> FfmpegArgsSpec<'a> {
+    FfmpegArgsSpec {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        audio: CaptureAudioMode::None,
+        is_hdr10,
+        encoder,
+        vaapi_device: Some(Path::new("/dev/dri/renderD129")),
+        display_peak_nits: 1000.0,
+        display_min_nits,
+        max_fall_nits: 400.0,
+        output_path,
+    }
+}
+
 #[test]
 fn ffmpeg_args_build_sdr_bt709_and_hdr10_x2bgr10le_ladder() {
     let out = Path::new("/tmp/test.mp4");
     for enc in ["h264_nvenc", "h264_vaapi", "libx264"] {
-        let args = build_ffmpeg_args(
-            &FfmpegArgsSpec {
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                audio: CaptureAudioMode::None,
-                is_hdr10: false,
-                encoder: enc,
-                display_peak_nits: 1000.0,
-                display_min_nits: 0.0,
-                max_fall_nits: 400.0,
-                output_path: out,
-            },
-            None,
-        );
+        let args = build_ffmpeg_args(&sample_ffmpeg_spec(enc, false, 0.0, out), None);
         assert!(args.windows(2).any(|w| w == ["-pixel_format", "rgba"]));
         assert!(args.iter().any(|a| a.contains("out_color_matrix=bt709")));
         assert!(args.windows(2).any(|w| w == ["-color_primaries", "bt709"]));
@@ -345,21 +352,7 @@ fn ffmpeg_args_build_sdr_bt709_and_hdr10_x2bgr10le_ladder() {
         "av1_vaapi",
         "libx265",
     ] {
-        let args = build_ffmpeg_args(
-            &FfmpegArgsSpec {
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                audio: CaptureAudioMode::None,
-                is_hdr10: true,
-                encoder: enc,
-                display_peak_nits: 1000.0,
-                display_min_nits: 0.005,
-                max_fall_nits: 400.0,
-                output_path: out,
-            },
-            None,
-        );
+        let args = build_ffmpeg_args(&sample_ffmpeg_spec(enc, true, 0.005, out), None);
         assert!(
             args.windows(2).any(|w| w == ["-pixel_format", "x2bgr10le"]),
             "{enc} must accept verbatim 4-bpp x2bgr10le"

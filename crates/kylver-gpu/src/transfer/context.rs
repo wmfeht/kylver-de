@@ -12,6 +12,7 @@ use super::context_images::{
     dmabuf_plane_ids, import_dmabuf_image,
 };
 use super::context_init::init_transfer_handles;
+use super::foreign_copy::ForeignCopyStagingEntry;
 use crate::client_import::{DmabufPlaneDesc, MAX_DMABUF_PLANES};
 use crate::device::modifiers::{TransferFormatFeatures, query_transfer_format_features};
 use crate::device::{DrmNodeId, with_vulkan_init_lock};
@@ -112,6 +113,7 @@ pub struct VulkanTransferContext {
     imported_scanout_images: HashMap<u64, ImportedScanoutImage>,
     imported_staging_images: HashMap<u64, ImportedScanoutImage>,
     owned_linear_images: HashMap<u64, (vk::Image, vk::DeviceMemory)>,
+    foreign_copy_pool: HashMap<u64, ForeignCopyStagingEntry>,
     next_owned_linear_id: u64,
     device_lost: AtomicBool,
 }
@@ -171,6 +173,7 @@ impl VulkanTransferContext {
                 imported_scanout_images: HashMap::new(),
                 imported_staging_images: HashMap::new(),
                 owned_linear_images: HashMap::new(),
+                foreign_copy_pool: HashMap::new(),
                 next_owned_linear_id: 1,
                 device_lost: AtomicBool::new(false),
             })
@@ -299,6 +302,53 @@ impl VulkanTransferContext {
         self.wait_queue_idle_unless_lost();
         self.drain_image_map(true);
         self.drain_image_map(false);
+        self.drain_foreign_copy_pool();
+    }
+
+    pub(super) fn next_linear_id(&mut self) -> u64 {
+        let id = self.next_owned_linear_id;
+        self.next_owned_linear_id = self.next_owned_linear_id.saturating_add(1);
+        id
+    }
+
+    pub(super) fn foreign_copy_entry(&self, pool_key: u64) -> Option<&ForeignCopyStagingEntry> {
+        self.foreign_copy_pool.get(&pool_key)
+    }
+
+    pub(super) fn foreign_copy_entry_mut(
+        &mut self,
+        pool_key: u64,
+    ) -> Option<&mut ForeignCopyStagingEntry> {
+        self.foreign_copy_pool.get_mut(&pool_key)
+    }
+
+    pub(super) fn insert_foreign_copy_entry(
+        &mut self,
+        pool_key: u64,
+        entry: ForeignCopyStagingEntry,
+    ) {
+        self.foreign_copy_pool.insert(pool_key, entry);
+    }
+
+    pub(super) fn remove_foreign_copy_entry(
+        &mut self,
+        pool_key: u64,
+    ) -> Option<ForeignCopyStagingEntry> {
+        self.foreign_copy_pool.remove(&pool_key)
+    }
+
+    pub(super) fn foreign_copy_count(&self) -> usize {
+        self.foreign_copy_pool.len()
+    }
+
+    pub(super) fn drain_foreign_copy_pool(&mut self) {
+        let Some(device) = self.device.as_ref() else {
+            self.foreign_copy_pool.clear();
+            return;
+        };
+        for (_, entry) in self.foreign_copy_pool.drain() {
+            destroy_image_and_memories(device, entry.image, [entry.memory]);
+        }
     }
 
     pub fn evict_staging_images(&mut self) {
@@ -516,6 +566,7 @@ impl VulkanTransferContext {
         self.wait_queue_idle_unless_lost();
         self.drain_image_map(true);
         self.drain_image_map(false);
+        self.drain_foreign_copy_pool();
         if let Some(device) = self.device.take() {
             for (_, (image, memory)) in self.owned_linear_images.drain() {
                 destroy_image_and_memories(&device, image, [memory]);

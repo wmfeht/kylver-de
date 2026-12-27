@@ -19,6 +19,8 @@ pub(super) struct RecordingWorker {
     pub(super) output_path: PathBuf,
     pub(super) width: u32,
     pub(super) height: u32,
+    pub(super) encoder: String,
+    pub(super) is_hdr10: bool,
     pub(super) started_at: Instant,
     pub(super) frames_written: Arc<AtomicU64>,
     pub(super) alive: Arc<AtomicBool>,
@@ -52,6 +54,7 @@ impl RecordingWorker {
             frames_written: frames_counter,
             alive: alive_flag,
             tx_done,
+            ..
         } = self;
 
         let mut count = 0_u64;
@@ -71,6 +74,8 @@ impl RecordingWorker {
             frames: count,
             width,
             height,
+            encoder: self.encoder,
+            is_hdr10: self.is_hdr10,
             error: None,
         });
     }
@@ -80,6 +85,8 @@ impl RecordingWorker {
             output_path,
             width,
             height,
+            encoder,
+            is_hdr10,
             started_at,
             frames_written,
             alive,
@@ -116,6 +123,8 @@ impl RecordingWorker {
             frames: count,
             width,
             height,
+            encoder,
+            is_hdr10,
             error: final_error,
         });
     }

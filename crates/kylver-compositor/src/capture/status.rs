@@ -15,6 +15,13 @@ impl CaptureManager {
     }
 
     #[must_use]
+    pub fn is_recording_output(&self, output_id: OutputId, _is_primary: bool) -> bool {
+        self.active_recording
+            .as_ref()
+            .is_some_and(|rec| rec.target_output_id == output_id)
+    }
+
+    #[must_use]
     pub fn is_recording_window(&self, window_id: WindowId) -> bool {
         self.active_recording.as_ref().is_some_and(|rec| {
             rec.only_window == Some(window_id)

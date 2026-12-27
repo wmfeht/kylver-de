@@ -177,6 +177,7 @@ fn pause_output_slot(
     slot.primary_plane_has_damage_clips = false;
     slot.damage_tracker.invalidate_full();
     slot.active_overlay_planes.clear();
+    slot.drain_direct_scanout_releases();
     slot.pending_frame = None;
     slot.current_frame = None;
     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);

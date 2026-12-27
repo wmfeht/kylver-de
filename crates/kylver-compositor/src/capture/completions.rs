@@ -57,29 +57,55 @@ impl CaptureManager {
                 frames,
                 width,
                 height,
+                encoder,
+                is_hdr10,
                 error,
-            } => {
-                if let Some(err) = error {
-                    warn!(path = %path, error = %err, "ffmpeg screen recording exited with error");
-                    Some(CaptureEventPayload::Error { message: err })
-                } else {
-                    self.last_recording_path = Some(path.clone());
-                    debug!(
-                        path = %path,
-                        duration_ms,
-                        frames,
-                        width,
-                        height,
-                        "ffmpeg recording file finalized"
-                    );
-                    None
-                }
-            }
+            } => self.finish_recording_completion(
+                (path, encoder, is_hdr10),
+                (duration_ms, frames, width, height),
+                error,
+            ),
             AsyncCaptureCompletion::Error { message } => {
                 warn!(error = %message, "capture worker error");
                 Some(CaptureEventPayload::Error { message })
             }
         }
+    }
+
+    fn finish_recording_completion(
+        &mut self,
+        (path, encoder, is_hdr10): (String, String, bool),
+        (duration_ms, frames, width, height): (u64, u64, u32, u32),
+        error: Option<String>,
+    ) -> Option<CaptureEventPayload> {
+        let Some(err) = error else {
+            self.last_recording_path = Some(path.clone());
+            debug!(
+                path = %path,
+                duration_ms,
+                frames,
+                width,
+                height,
+                "ffmpeg recording file finalized"
+            );
+            return None;
+        };
+        let message = if super::recording::ffmpeg::is_vaapi_encoder(&encoder) {
+            self.clear_failed_vaapi_encoder_cache(&encoder, is_hdr10);
+            let fallback = super::recording::ffmpeg::software_fallback_for_encoder(is_hdr10);
+            warn!(
+                path = %path,
+                failed_encoder = %encoder,
+                fallback,
+                error = %err,
+                "VAAPI screen recording failed at runtime; cleared cache so next recording falls back to software encoder"
+            );
+            format!("{err} (will fall back to {fallback} on next recording)")
+        } else {
+            warn!(path = %path, error = %err, "ffmpeg screen recording exited with error");
+            err
+        };
+        Some(CaptureEventPayload::Error { message })
     }
 
     fn drain_raw_completions(&mut self) -> Vec<AsyncCaptureCompletion> {

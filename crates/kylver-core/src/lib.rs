@@ -44,10 +44,12 @@ pub use geometry::{
     Rect, Size, WindowId, WindowPose, WindowSizeHints, clamp_workspace_count,
 };
 pub use gpu_policy::{
-    CrossGpuPresentationTier, GpuCandidate, GpuClass, GpuPolicyOverrides, GpuSelectionPolicy,
-    candidate_matches_spec, card_suffix_for_path, classify_gpu_candidate,
-    disambiguate_connector_name, disambiguate_connector_names, is_internal_panel_connector,
-    parse_drm_devices_env, parse_hex_sysfs_u32, select_primary_render_gpu,
+    CrossGpuPresentationTier, DmabufFormatPair, FeedbackTranche, FeedbackTrancheKind, GpuCandidate,
+    GpuClass, GpuPolicyOverrides, GpuSelectionPolicy, SurfaceDmabufFeedbackPlan,
+    SurfaceFeedbackInput, SurfaceOverlayState, candidate_matches_spec, card_suffix_for_path,
+    classify_gpu_candidate, disambiguate_connector_name, disambiguate_connector_names,
+    is_internal_panel_connector, parse_drm_devices_env, parse_hex_sysfs_u32,
+    plan_surface_dmabuf_feedback, select_primary_render_gpu,
 };
 pub use kylver_tokens::{
     DEFAULT_DORMANT_TEARDOWN_DELAY_MS, DEFAULT_PRIMARY_GPU, EdidIdentifier, GpuConfig,

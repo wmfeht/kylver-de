@@ -151,8 +151,9 @@ fn render_primary_dmabuf_frame_for_slot(
     let need_release_sync = rt.explicit_sync.is_explicit()
         && (slot.supports_in_fence || client_syncs.iter().any(|pts| pts.release_point.is_some()));
 
-    let (acquire_waits, release_signal) =
+    let (mut acquire_waits, release_signal) =
         prepare_dmabuf_sync_handles(rt, &client_syncs, need_release_sync, had_capture_work)?;
+    acquire_waits.append(&mut slot.cross_gpu.pending_foreign_acquire_waits);
 
     let include_cursor = !rt
         .state

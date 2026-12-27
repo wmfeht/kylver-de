@@ -67,7 +67,8 @@ fn render_zero_copy_display_allocated_frame(
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
+    let (mut acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
+    acquire_waits.append(&mut slot.cross_gpu.pending_foreign_acquire_waits);
     let (sync_outcome, damage_plan) = run_zero_copy_scene_pass(
         rt,
         slot,
@@ -204,7 +205,8 @@ fn render_zero_copy_render_allocated_frame(
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
+    let (mut acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
+    acquire_waits.append(&mut slot.cross_gpu.pending_foreign_acquire_waits);
     let mut rendered = render_scene_into_staging_slot(
         rt,
         slot,
