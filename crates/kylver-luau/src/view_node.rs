@@ -740,6 +740,8 @@ pub enum ViewNode {
         #[serde(default)]
         ticks: Vec<SliderTick>,
         #[serde(default)]
+        muted: bool,
+        #[serde(default)]
         disabled: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_change: Option<ActionRef>,

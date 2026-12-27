@@ -110,12 +110,6 @@ fn overflowing_quick_panels_show_resting_thumb_that_reaches_bottom_at_600px() {
             end_key: "luau:kylver.network:wifi_list_scroll",
             viewport_size: (1024.0, 600.0),
         },
-        PanelCase {
-            ext_id: "kylver.audio",
-            scroll_key: "luau:kylver.audio:audio_panel_scroll",
-            end_key: "luau:kylver.audio:audio_streams_section",
-            viewport_size: (1024.0, 600.0),
-        },
     ] {
         assert_thumb_moves_to_bottom(&case);
     }
@@ -180,6 +174,11 @@ fn rich_768px_hides_scrollbar_when_fit_and_shows_it_for_monitor() {
     for (ext_id, scroll_key, should_overflow) in [
         ("kylver.power", "luau-panel-scroll:kylver.power", false),
         ("kylver.network", "luau-panel-scroll:kylver.network", false),
+        (
+            "kylver.audio",
+            "luau:kylver.audio:audio_panel_scroll",
+            false,
+        ),
         ("kylver.monitor", "luau-panel-scroll:kylver.monitor", true),
     ] {
         let harness = popup(ext_id, FixtureProfile::Rich, (1366.0, 768.0));

@@ -262,98 +262,80 @@ function Panel.render_bar(state: AudioState, monitor_ctx: MonitorCtx): ViewNode
 	})
 end
 
+local function label_counts(devices: { AudioDeviceEntry }): { [string]: number }
+	local counts: { [string]: number } = {}
+	for _, dev in ipairs(devices) do
+		local label = Panel.device_label(dev)
+		counts[label] = (counts[label] or 0) + 1
+	end
+	return counts
+end
+
 local function build_device_row(
 	dev: AudioDeviceEntry,
 	is_active: boolean,
-	icon: string,
+	show_subtitle: boolean,
 	key_prefix: string,
 	action_name: string,
 	row_w: number
 ): ViewNode
-	local subtitle: string? = nil
-	if type(dev.active_port) == "string" and dev.active_port ~= "" then
-		subtitle = dev.active_port
-	elseif is_active then
-		subtitle = "Active"
-	end
+	local label = Panel.device_label(dev)
+	local subtitle: string? = if show_subtitle and type(dev.active_port) == "string" and dev.active_port ~= ""
+		then dev.active_port
+		else nil
 
 	local text_col: { ViewNode } = {
-		ui.text(Panel.device_label(dev), {
+		ui.text(label, {
 			font_size = 12,
 			font_weight = if is_active then "semibold" else "normal",
-			color = if is_active then "accent.fg" else nil,
-			ellipsize = true,
+			color = if is_active then "accent.fg" else "text.base",
+			wrap = true,
 		}),
 	}
 	if subtitle ~= nil then
 		table.insert(
 			text_col,
 			ui.text(subtitle, {
-				font_size = 10,
-				color = "text.muted",
-				ellipsize = true,
+				font_size = 10.5,
+				color = if is_active then "text.base" else "text.muted",
+				wrap = true,
 			})
 		)
 	end
 
-	local badge: ViewNode
+	local row_children: { ViewNode } = {
+		ui.col({ flex = 1, min_width = 0, gap = 1 }, text_col),
+	}
 	if is_active then
-		badge = ui.box({
-			key = key_prefix .. "_active_pill:" .. tostring(dev.id),
-			padding = { h = 6, v = 2 },
-			radius = 999,
-			bg = "accent",
-		}, {
-			ui.text("Active", {
-				font_size = 9.5,
-				font_weight = "semibold",
-				color = "text.inverse",
-			}),
-		})
-	else
-		badge = ui.icon({
-			glyph = "󰝦",
-			size = 13,
-			color = "text.muted",
-		})
+		table.insert(
+			row_children,
+			ui.icon({
+				key = key_prefix .. "_active_check:" .. tostring(dev.id),
+				glyph = "check",
+				size = 15,
+				color = "accent.fg",
+			})
+		)
 	end
 
 	return ui.row({
 		key = key_prefix .. ":" .. tostring(dev.id),
-		a11y_label = Panel.device_label(dev),
+		a11y_label = label,
 		width = row_w,
 		align = "center",
 		gap = 8,
-		padding = { v = 7, h = 10 },
+		padding = { v = 6, h = 12 },
 		bg = if is_active then "accent.bg" else "surface.raised",
-		border_color = if is_active then "accent" else "border.muted",
-		border_width = 1,
-		radius = 6,
 		hover_bg = "hover",
 		on_press = ui.action(action_name, { id = dev.id }),
-	}, {
-		ui.box({
-			width = 18,
-			height = 18,
-			align = "center",
-			justify = "center",
-		}, {
-			ui.icon({
-				glyph = icon,
-				size = 15,
-				color = if is_active then "accent.fg" else nil,
-			}),
-		}),
-		ui.col({ flex = 1, min_width = 0, gap = 1 }, text_col),
-		badge,
-	})
+	}, row_children)
 end
 
 local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 	local pct = Panel.volume_pct(st)
 	local is_record = st.direction == "record"
-	local icon = if st.muted then "󰖁" elseif is_record then "󰍬" else Panel.volume_glyph(pct, false)
-	local slider_w = math.max(100, row_w - 20)
+	local icon = if st.muted then "volume-mute" elseif is_record then "mic" else "volume"
+	local slider_w = math.max(100, row_w - 24)
 
 	local header_children: { ViewNode } = {
 		ui.button({
@@ -362,8 +344,8 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 			label = "",
 			icon = icon,
 			variant = if st.muted then "danger" else "ghost",
-			width = 26,
-			height = 26,
+			width = 22,
+			height = 22,
 			padding = 0,
 			justify = "center",
 			tooltip = if st.muted then "Unmute stream" else "Mute stream",
@@ -373,8 +355,8 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 			flex = 1,
 			min_width = 0,
 			font_size = 12,
-			font_weight = "medium",
-			opacity = if st.muted then 0.55 else 1.0,
+			font_weight = "semibold",
+			color = if st.muted then "text.muted" else "text.strong",
 			ellipsize = true,
 		}),
 	}
@@ -400,22 +382,21 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 		header_children,
 		ui.text(string.format("%d%%", pct), {
 			key = "stream_pct:" .. tostring(st.id),
-			font_size = 11,
-			font_weight = "semibold",
-			color = if pct > 100 and not st.muted then "accent" else "text.muted",
-			opacity = if st.muted then 0.55 else 1.0,
+			font_size = 11.5,
+			font_weight = "medium",
+			color = if st.muted
+				then "text.muted"
+				elseif pct > 100 then "accent.fg"
+				else "text.base",
 		})
 	)
 
 	return ui.col({
 		key = "stream:" .. tostring(st.id),
 		width = row_w,
-		padding = { v = 8, h = 10 },
-		gap = 4,
+		padding = { v = 5, h = 12 },
+		gap = 1,
 		bg = "surface.raised",
-		border_color = "border.muted",
-		border_width = 1,
-		radius = 6,
 	}, {
 		ui.row({ width = slider_w, align = "center", gap = 6 }, header_children),
 		ui.slider({
@@ -426,8 +407,8 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 			max = 150,
 			step = 1,
 			value = pct,
-			ticks = { { value = 100, label = "100%" } },
-			opacity = if st.muted then 0.55 else 1.0,
+			muted = st.muted,
+			ticks = { { value = 100 } },
 			on_change = ui.action("stream_volume_change", { id = st.id }),
 			on_commit = ui.action("stream_volume_commit", { id = st.id }),
 		}),
@@ -440,85 +421,48 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 	local raw_max_h = if type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0
 		then panel_ctx.max_height
 		else 520
-	local scroll_max_h = math.max(200, raw_max_h - 92)
+	local scroll_max_h = math.max(200, raw_max_h - 42)
 	local row_width = inner_width
+	local card_inner_w = math.max(100, row_width - 24)
 
 	local sink = Panel.default_sink(state)
 	local src = Panel.default_source(state)
 	local out_pct = Panel.volume_pct(sink)
 	local out_muted = sink == nil or sink.muted
-	local hero_glyph = Panel.volume_glyph(out_pct, out_muted or not state.available)
-
-	local hero_subtitle = if not state.available and #state.sinks == 0 and #state.sources == 0
-		then "PipeWire unavailable"
-		elseif sink ~= nil then Panel.device_label(sink)
-		else "No output device"
 
 	local hero_row = ui.row({
 		key = "audio_hero",
 		width = inner_width,
+		height = 28,
 		align = "center",
 		gap = 8,
 	}, {
-		ui.box({
-			key = "audio_hero_badge",
-			width = 38,
-			height = 38,
-			align = "center",
-			justify = "center",
-			radius = 6,
-			bg = if out_muted or not state.available then "surface.raised" else "accent.bg",
-			border_color = if out_muted or not state.available then "border.muted" else "accent",
-			border_width = 1,
-		}, {
-			ui.icon({
-				glyph = hero_glyph,
-				size = 18,
-				color = if out_muted or not state.available then "text.muted" else "accent.fg",
-			}),
+		ui.icon({
+			glyph = "volume",
+			size = 16,
+			color = "accent.fg",
 		}),
-		ui.col({ flex = 1, min_width = 0, gap = 2 }, {
-			ui.text("Audio", {
-				key = "audio_hero_title",
-				font_size = 14,
-				font_weight = "semibold",
-				color = "text.strong",
-				ellipsize = true,
-			}),
-			ui.text(hero_subtitle, {
-				key = "audio_hero_subtitle",
-				font_size = 11,
-				color = "text.muted",
-				ellipsize = true,
-			}),
+		ui.text("Audio", {
+			key = "audio_hero_title",
+			flex = 1,
+			min_width = 0,
+			font_size = 14,
+			font_weight = "semibold",
+			color = "text.strong",
+			ellipsize = true,
 		}),
-		ui.row({
-			key = "audio_hero_mute_btn",
-			height = 30,
-			align = "center",
+		ui.button({
+			key = "audio_settings_btn",
+			label = "",
+			icon = "settings",
+			variant = "ghost",
+			width = 28,
+			height = 28,
+			padding = 0,
 			justify = "center",
-			gap = 6,
-			padding = { h = 10 },
-			radius = 6,
-			bg = if out_muted then "danger.bg" else nil,
-			border_color = if out_muted then "border.danger" else nil,
-			border_width = if out_muted then 1 else nil,
-			hover_bg = "hover",
-			opacity = if sink == nil then 0.5 else 1.0,
-			a11y_label = if out_muted then "Unmute default output" else "Mute default output",
-			tooltip = if out_muted then "Unmute default output" else "Mute default output",
-			on_press = if sink ~= nil then "toggle_output_mute" else nil,
-		}, {
-			ui.icon({
-				glyph = if out_muted then "󰖁" else "󰕾",
-				size = 14,
-				color = if out_muted then "danger" else nil,
-			}),
-			ui.text(if out_muted then "Unmute" else "Mute", {
-				font_size = 12,
-				font_weight = "medium",
-				color = if out_muted then "danger" else nil,
-			}),
+			a11y_label = "Audio settings",
+			tooltip = "Open audio settings",
+			on_press = "open_settings",
 		}),
 	})
 
@@ -538,11 +482,11 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 				padding = { v = 24, h = 16 },
 				gap = 6,
 				bg = "surface.raised",
-				border_color = "border.muted",
+				border_color = "border.subtle",
 				border_width = 1,
 				radius = 6,
 			}, {
-				ui.icon({ glyph = "󰖁", size = 24, color = "text.muted" }),
+				ui.icon({ glyph = "volume-mute", size = 24, color = "text.muted" }),
 				ui.text("PipeWire unavailable", {
 					font_size = 13,
 					font_weight = "semibold",
@@ -559,123 +503,188 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 		return ui.col({
 			key = "audio_panel_root",
 			width = inner_width,
-			gap = 10,
+			gap = 8,
 			on_key = "panel_key",
 		}, root_children)
 	end
 
 	local body_children: { ViewNode } = {}
 
-	local out_trailing_text = if sink == nil
-		then "--"
-		elseif out_muted then string.format("Muted · %d%%", out_pct)
-		elseif out_pct > 100 then string.format("%d%% · Boost", out_pct)
-		else string.format("%d%%", out_pct)
-
-	local out_slider_w = math.max(120, row_width - 36)
-	local output_section_children: { ViewNode } = {
-		ui.section_header({
-			width = row_width,
-			title = "Output",
-			trailing = ui.text(out_trailing_text, {
-				key = "output_volume_label",
-				font_size = 11,
-				font_weight = "semibold",
-				color = if out_pct > 100 and not out_muted then "accent" else "text.muted",
-				opacity = if out_muted then 0.6 else 1.0,
-			}),
+	local mute_btn = ui.row({
+		key = "audio_hero_mute_btn",
+		height = 28,
+		align = "center",
+		justify = "center",
+		gap = 6,
+		padding = { h = 10 },
+		radius = 6,
+		bg = if out_muted then "surface.base" else nil,
+		border_color = if out_muted then "border.base" else "border.subtle",
+		border_width = 1,
+		hover_bg = "hover",
+		opacity = if sink == nil then 0.5 else 1.0,
+		a11y_label = if out_muted then "Unmute default output" else "Mute default output",
+		tooltip = if out_muted then "Unmute default output" else "Mute default output",
+		on_press = if sink ~= nil then "toggle_output_mute" else nil,
+	}, {
+		ui.icon({
+			glyph = if out_muted then "volume-mute" else "volume",
+			size = 14,
+			color = if out_muted then "warning" else "text.base",
 		}),
-		ui.row({
+		ui.text(if out_muted then "Unmute" else "Mute", {
+			font_size = 12,
+			font_weight = if out_muted then "semibold" else "medium",
+			color = if out_muted then "warning" else "text.base",
+		}),
+	})
+
+	local out_card_children: { ViewNode } = {}
+	local sink_counts = label_counts(state.sinks)
+	if #state.sinks > 0 then
+		for _, s in ipairs(state.sinks) do
+			local is_active = sink ~= nil and s.id == sink.id
+			local dup = (sink_counts[Panel.device_label(s)] or 0) > 1
+			table.insert(
+				out_card_children,
+				build_device_row(s, is_active, is_active or dup, "sink", "set_default_sink", row_width)
+			)
+			table.insert(out_card_children, ui.separator({ width = row_width }))
+		end
+	else
+		table.insert(
+			out_card_children,
+			ui.box({
+				width = row_width,
+				padding = { v = 8, h = 12 },
+				bg = "surface.raised",
+			}, {
+				ui.text("No output devices detected", { font_size = 11, color = "text.muted" }),
+			})
+		)
+		table.insert(out_card_children, ui.separator({ width = row_width }))
+	end
+
+	local out_level_heading = if out_muted
+		then "Saved volume"
+		elseif out_pct > 100 then "Volume · Boost"
+		else "Volume"
+	local out_level_text = if sink == nil then "--" else string.format("%d%%", out_pct)
+
+	table.insert(
+		out_card_children,
+		ui.col({
 			key = "output_slider_row",
 			width = row_width,
-			align = "center",
-			gap = 8,
+			padding = { v = 5, h = 12 },
+			gap = 1,
+			bg = "surface.raised",
 		}, {
-			ui.button({
-				key = "output_mute_btn",
-				label = "",
-				icon = hero_glyph,
-				variant = if out_muted then "danger" else "ghost",
-				width = 28,
-				height = 28,
-				padding = 0,
-				justify = "center",
-				disabled = sink == nil,
-				a11y_label = if out_muted then "Unmute output" else "Mute output",
-				tooltip = if out_muted then "Unmute output" else "Mute output",
-				on_press = "toggle_output_mute",
+			ui.row({ width = card_inner_w, align = "center", gap = 8 }, {
+				ui.text(out_level_heading, {
+					flex = 1,
+					min_width = 0,
+					font_size = 11.5,
+					font_weight = "semibold",
+					color = if out_muted then "text.strong" else "text.base",
+					ellipsize = true,
+				}),
+				ui.text(out_level_text, {
+					key = "output_volume_label",
+					font_size = 11.5,
+					font_weight = "medium",
+					color = if out_pct > 100 and not out_muted then "accent.fg" else "text.base",
+				}),
 			}),
 			ui.slider({
 				key = "output_volume_slider",
-				width = out_slider_w,
+				width = card_inner_w,
 				tooltip = "Output volume (%)",
 				min = 0,
 				max = 150,
 				step = 1,
 				value = out_pct,
-				ticks = { { value = 100, label = "100%" } },
+				muted = out_muted,
+				ticks = { { value = 100 } },
 				disabled = sink == nil,
-				opacity = if out_muted then 0.55 else 1.0,
 				on_change = "output_volume_change",
 				on_commit = "output_volume_commit",
 			}),
-		}),
-	}
+		})
+	)
 
-	if #state.sinks > 0 then
-		for _, s in ipairs(state.sinks) do
-			local is_active = sink ~= nil and s.id == sink.id
-			table.insert(
-				output_section_children,
-				build_device_row(s, is_active, Panel.sink_icon(s), "sink", "set_default_sink", row_width)
-			)
-		end
-	else
-		table.insert(
-			output_section_children,
-			ui.text("No output devices detected", { font_size = 11, color = "text.muted" })
-		)
-	end
+	local output_section_children: { ViewNode } = {
+		ui.section_header({
+			width = row_width,
+			title = "Output",
+			trailing = mute_btn,
+		}),
+		ui.col({
+			key = "audio_output_card",
+			width = row_width,
+			gap = 0,
+			bg = "surface.raised",
+			border_color = "border.subtle",
+			border_width = 1,
+			radius = 6,
+			clip = true,
+		}, out_card_children),
+	}
 
 	table.insert(
 		body_children,
-		ui.col({ key = "audio_output_section", width = row_width, gap = 6 }, output_section_children)
+		ui.col({ key = "audio_output_section", width = row_width, gap = 4 }, output_section_children)
 	)
 
 	local in_pct = math.clamp(Panel.volume_pct(src), 0, 100)
 	local in_muted = src == nil or src.muted
-	local in_icon = if in_muted then "󰍭" else "󰍬"
-	local in_trailing_text = if src == nil
-		then "--"
-		elseif in_muted then string.format("Muted · %d%%", in_pct)
-		else string.format("%d%%", in_pct)
+	local in_icon = if in_muted then "mic-off" else "mic"
+	local in_value_text = if src == nil then "--" else string.format("%d%%", in_pct)
+	local input_slider_w = math.max(80, card_inner_w - 24 - 34 - 16)
 
-	local input_section_children: { ViewNode } = {
-		ui.separator({ width = row_width }),
-		ui.section_header({
-			width = row_width,
-			title = "Input",
-			trailing = ui.text(in_trailing_text, {
-				key = "input_volume_label",
-				font_size = 11,
-				font_weight = "semibold",
-				color = "text.muted",
-				opacity = if in_muted then 0.6 else 1.0,
-			}),
-		}),
+	local in_card_children: { ViewNode } = {}
+	local source_counts = label_counts(state.sources)
+	if #state.sources > 0 then
+		for _, source_dev in ipairs(state.sources) do
+			local is_active = src ~= nil and source_dev.id == src.id
+			local dup = (source_counts[Panel.device_label(source_dev)] or 0) > 1
+			table.insert(
+				in_card_children,
+				build_device_row(source_dev, is_active, dup, "source", "set_default_source", row_width)
+			)
+			table.insert(in_card_children, ui.separator({ width = row_width }))
+		end
+	else
+		table.insert(
+			in_card_children,
+			ui.box({
+				width = row_width,
+				padding = { v = 8, h = 12 },
+				bg = "surface.raised",
+			}, {
+				ui.text("No input devices detected", { font_size = 11, color = "text.muted" }),
+			})
+		)
+		table.insert(in_card_children, ui.separator({ width = row_width }))
+	end
+
+	table.insert(
+		in_card_children,
 		ui.row({
 			key = "input_slider_row",
 			width = row_width,
 			align = "center",
 			gap = 8,
+			padding = { v = 5, h = 12 },
+			bg = "surface.raised",
 		}, {
 			ui.button({
 				key = "input_mute_btn",
 				label = "",
 				icon = in_icon,
 				variant = if in_muted then "danger" else "ghost",
-				width = 28,
-				height = 28,
+				width = 24,
+				height = 24,
 				padding = 0,
 				justify = "center",
 				disabled = src == nil,
@@ -685,50 +694,59 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			}),
 			ui.slider({
 				key = "input_volume_slider",
-				width = out_slider_w,
+				width = input_slider_w,
 				tooltip = "Input volume (%)",
 				min = 0,
 				max = 100,
 				step = 1,
 				value = in_pct,
+				muted = in_muted,
 				disabled = src == nil,
-				opacity = if in_muted then 0.55 else 1.0,
 				on_change = "input_volume_change",
 				on_commit = "input_volume_commit",
 			}),
-		}),
-	}
+			ui.text(in_value_text, {
+				key = "input_volume_label",
+				width = 34,
+				align = "right",
+				font_size = 11.5,
+				font_weight = "medium",
+				color = if in_muted then "text.muted" else "text.base",
+			}),
+		})
+	)
 
-	if #state.sources > 0 then
-		for _, source_dev in ipairs(state.sources) do
-			local is_active = src ~= nil and source_dev.id == src.id
-			table.insert(
-				input_section_children,
-				build_device_row(
-					source_dev,
-					is_active,
-					Panel.source_icon(source_dev),
-					"source",
-					"set_default_source",
-					row_width
-				)
-			)
-		end
-	else
-		table.insert(
-			input_section_children,
-			ui.text("No input devices detected", { font_size = 11, color = "text.muted" })
-		)
-	end
+	local input_section_children: { ViewNode } = {
+		ui.section_header({
+			width = row_width,
+			title = "Input",
+		}),
+		ui.col({
+			key = "audio_input_card",
+			width = row_width,
+			gap = 0,
+			bg = "surface.raised",
+			border_color = "border.subtle",
+			border_width = 1,
+			radius = 6,
+			clip = true,
+		}, in_card_children),
+	}
 
 	table.insert(
 		body_children,
-		ui.col({ key = "audio_input_section", width = row_width, gap = 6 }, input_section_children)
+		ui.col({ key = "audio_input_section", width = row_width, gap = 4 }, input_section_children)
 	)
 
 	if #state.streams > 0 then
+		local stream_card_children: { ViewNode } = {}
+		for idx, st in ipairs(state.streams) do
+			if idx > 1 then
+				table.insert(stream_card_children, ui.separator({ width = row_width }))
+			end
+			table.insert(stream_card_children, build_stream_row(st, row_width))
+		end
 		local streams_children: { ViewNode } = {
-			ui.separator({ width = row_width }),
 			ui.section_header({
 				width = row_width,
 				title = "App Streams",
@@ -737,13 +755,20 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 					color = "text.muted",
 				}),
 			}),
+			ui.col({
+				key = "audio_streams_card",
+				width = row_width,
+				gap = 0,
+				bg = "surface.raised",
+				border_color = "border.subtle",
+				border_width = 1,
+				radius = 6,
+				clip = true,
+			}, stream_card_children),
 		}
-		for _, st in ipairs(state.streams) do
-			table.insert(streams_children, build_stream_row(st, row_width))
-		end
 		table.insert(
 			body_children,
-			ui.col({ key = "audio_streams_section", width = row_width, gap = 6 }, streams_children)
+			ui.col({ key = "audio_streams_section", width = row_width, gap = 4 }, streams_children)
 		)
 	end
 
@@ -755,15 +780,15 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			axis = "vertical",
 			max_height = scroll_max_h,
 			clip = true,
-			padding = { bottom = 4 },
-			gap = 10,
+			padding = { bottom = 2 },
+			gap = 8,
 		}, body_children)
 	)
 
 	return ui.col({
 		key = "audio_panel_root",
 		width = inner_width,
-		gap = 10,
+		gap = 6,
 		on_key = "panel_key",
 	}, root_children)
 end

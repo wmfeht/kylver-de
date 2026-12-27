@@ -132,11 +132,17 @@ fn control_metadata_reports_states_name_status_clipping_focus_and_scroll_parent(
 
     let output_slider = find_slider(&mut client, "Output volume (%)");
     let input_slider = find_slider(&mut client, "Input volume (%)");
+    let settings = find_key(
+        &mut client,
+        Surface::Audio,
+        "luau:kylver.audio:audio_settings_btn",
+    );
     let mute = find_key(
         &mut client,
         Surface::Audio,
         "luau:kylver.audio:audio_hero_mute_btn",
     );
+    assert_eq!(settings["name_status"], "ok", "{settings}");
     assert_eq!(mute["name_status"], "ok", "{mute}");
     assert!(
         output_slider["scroll_parent"].is_string(),
@@ -146,8 +152,9 @@ fn control_metadata_reports_states_name_status_clipping_focus_and_scroll_parent(
         output_slider["scroll_parent"],
         input_slider["scroll_parent"]
     );
-    assert_ne!(output_slider["scroll_parent"], mute["scroll_parent"]);
+    assert_ne!(output_slider["scroll_parent"], settings["scroll_parent"]);
     assert_has_action(&output_slider, "reveal");
+    assert_has_action(&settings, "reveal");
     assert_has_action(&mute, "reveal");
     assert_eq!(output_slider["clipped"], false, "{output_slider}");
 }

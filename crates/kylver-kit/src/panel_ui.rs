@@ -714,6 +714,7 @@ pub struct PanelSliderSpec<'a> {
     pub step: Option<f64>,
     pub ticks: &'a [(f64, Option<&'a str>)],
     pub track_width: f32,
+    pub muted: bool,
 }
 
 #[must_use]
@@ -916,6 +917,15 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
 
     let track_fill = kit.alpha(look.fill.muted, look.fill.muted.a * 0.72);
     let track_border = kit.alpha(kit.c.std_border, kit.c.std_border.a * 0.68);
+    let (fill_color, knob_fill, knob_border) = if spec.muted {
+        (kit.c.text_base, kit.c.text_strong, kit.c.text_strong)
+    } else {
+        (
+            kit.c.bg_accent,
+            look.transparency.opaque(kit.c.surface_raised),
+            kit.c.border_active,
+        )
+    };
     let track = spec
         .accessible_track(on_change)
         .w(track_w)
@@ -933,7 +943,7 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
             el().absolute(0.0, (hit_h - track_h) * 0.5)
                 .size(fill_w, track_h)
                 .radius(track_r)
-                .fill(kit.c.bg_accent),
+                .fill(fill_color),
         );
 
     let track = spec.with_ticks(track, look, style).child(
@@ -941,8 +951,8 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
             .absolute(knob_x, (hit_h - knob_d) * 0.5)
             .size(knob_d, knob_d)
             .radius(knob_r)
-            .fill(look.transparency.opaque(kit.c.surface_raised))
-            .border(2.0, kit.c.border_active)
+            .fill(knob_fill)
+            .border(2.0, knob_border)
             .a11y_hidden(),
     );
 
@@ -1251,6 +1261,7 @@ mod tests {
                 step: None,
                 ticks: &[(0.0, None), (0.5, None), (1.0, None)],
                 track_width: 280.0,
+                muted: false,
             },
             &s.look,
             |st: &mut PanelHarness, v, _| {

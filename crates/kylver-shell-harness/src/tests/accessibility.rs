@@ -91,3 +91,43 @@ fn audio_button_announces_the_next_action_after_pointer_click() {
         assert!(harness.click_key(key));
     }
 }
+
+#[test]
+fn audio_panel_exposes_keyboard_actions_on_sliders_and_settings() {
+    let harness = HeadlessHarness::new(HarnessConfig {
+        mode: HarnessMode::Offline(FixtureProfile::Stress),
+        bar_mode: BarMode::LuauStatusBar,
+        viewport_size: (320.0, 540.0),
+        open_panel: Some("kylver.audio".into()),
+        extensions_dir: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions")),
+        embedded_fonts: true,
+        ..HarnessConfig::default()
+    })
+    .expect("audio stress harness");
+    let tree = harness.runtime.accessibility_tree();
+    let find_node = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some(key))
+            .map(|(_, node)| node)
+            .unwrap_or_else(|| panic!("missing a11y node {key}"))
+    };
+    let settings = find_node("luau:kylver.audio:audio_settings_btn");
+    assert_eq!(settings.role(), rune::rune_a11y::Role::Button);
+    assert_eq!(settings.label(), Some("Audio settings"));
+    assert!(settings.supports_action(rune::rune_a11y::Action::Click));
+
+    for key in [
+        "luau:kylver.audio:output_volume_slider-track",
+        "luau:kylver.audio:input_volume_slider-track",
+        "luau:kylver.audio:stream_volume:70-track",
+        "luau:kylver.audio:stream_volume:71-track",
+    ] {
+        let slider = find_node(key);
+        assert_eq!(slider.role(), rune::rune_a11y::Role::Slider);
+        assert!(slider.supports_action(rune::rune_a11y::Action::Increment));
+        assert!(slider.supports_action(rune::rune_a11y::Action::Decrement));
+        assert!(slider.supports_action(rune::rune_a11y::Action::SetValue));
+        assert!(slider.supports_action(rune::rune_a11y::Action::Focus));
+    }
+}
