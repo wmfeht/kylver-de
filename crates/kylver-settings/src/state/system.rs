@@ -18,9 +18,34 @@ impl SettingsState {
         self.refresh_from_host();
     }
 
+    pub fn set_idle_stage_secs(&mut self, stage: super::IdleStage, secs: u64) {
+        let clamped = stage.clamp_secs(secs);
+        if clamped > 0 {
+            self.hardware_ops.saved_idle_delays.set(stage, clamped);
+        }
+        self.update_shell_config(|cfg| stage.set_active_secs(&mut cfg.idle, clamped));
+    }
+
+    pub fn set_idle_stage_enabled(&mut self, stage: super::IdleStage, enabled: bool) {
+        let next_secs = if enabled {
+            let saved = self.hardware_ops.saved_idle_delays.get(stage);
+            if saved > 0 {
+                saved
+            } else {
+                stage.default_saved_secs()
+            }
+        } else {
+            let current = stage.active_secs(&self.shell_config.idle);
+            if current > 0 {
+                self.hardware_ops.saved_idle_delays.set(stage, current);
+            }
+            0
+        };
+        self.update_shell_config(|cfg| stage.set_active_secs(&mut cfg.idle, next_secs));
+    }
+
     pub fn set_screensaver_timeout_secs(&mut self, secs: u64) {
-        let clamped = secs.min(3600);
-        self.update_shell_config(|cfg| cfg.idle.screensaver_secs = clamped);
+        self.set_idle_stage_secs(super::IdleStage::Dim, secs);
     }
 
     pub fn set_dim_percent(&mut self, percent: u32) {
@@ -29,18 +54,15 @@ impl SettingsState {
     }
 
     pub fn set_dpms_timeout_secs(&mut self, secs: u64) {
-        let clamped = secs.min(86_400);
-        self.update_shell_config(|cfg| cfg.idle.dpms_secs = clamped);
+        self.set_idle_stage_secs(super::IdleStage::Dpms, secs);
     }
 
     pub fn set_lock_timeout_secs(&mut self, secs: u64) {
-        let clamped = secs.min(7200);
-        self.update_shell_config(|cfg| cfg.idle.lock_secs = clamped);
+        self.set_idle_stage_secs(super::IdleStage::Lock, secs);
     }
 
     pub fn set_suspend_timeout_secs(&mut self, secs: u64) {
-        let clamped = secs.min(86_400);
-        self.update_shell_config(|cfg| cfg.idle.suspend_secs = clamped);
+        self.set_idle_stage_secs(super::IdleStage::Suspend, secs);
     }
 
     pub fn set_suspend_on_battery_only(&mut self, enabled: bool) {

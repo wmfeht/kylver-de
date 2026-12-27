@@ -265,7 +265,7 @@ impl SettingsPage {
             Self::Audio => ("Audio", "audio"),
             Self::Network => ("Network", "network"),
             Self::Bluetooth => ("Bluetooth", "bluetooth"),
-            Self::PowerLock => ("Power & Lock", "power-lock"),
+            Self::PowerLock => ("Power", "power-lock"),
             Self::Startup => ("Startup Apps", "startup"),
             Self::System => ("System & Diagnostics", "system"),
         }
@@ -377,8 +377,8 @@ const DEVICES_ENTRIES: [NavEntry; 5] = [
 const SYSTEM_ENTRIES: [NavEntry; 3] = [
     NavEntry {
         page: SettingsPage::PowerLock,
-        label: "Power & Lock",
-        subtitle: "Profiles, battery, idle, locker",
+        label: "Power",
+        subtitle: "Battery, lid, idle, lock screen",
         icon: IconName::Lock,
     },
     NavEntry {

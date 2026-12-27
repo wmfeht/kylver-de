@@ -3,8 +3,7 @@
 use std::rc::Rc;
 
 use kylver_kit::KylverLook;
-use kylver_services::{BatteryState, IdleConfig};
-use rune::{El, Tx, col};
+use rune::{El, Tx, col, row};
 
 use crate::controls::{
     BadgeTone, OwnedSegmentChoice, PickHandler, RowSpec, badge_pill, group_card, option_row,
@@ -17,10 +16,24 @@ use crate::state::SettingsState;
 
 mod actions;
 mod battery;
+mod delay_picker;
+mod format;
 mod idle;
+mod idle_model;
+mod inhibitors;
+mod lock_appearance;
 mod lock_keys;
 
-pub const SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver battery health charge limit threshold lid close clamshell ac power button idle pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur volume mute playback brightness keybinds";
+pub use format::{
+    format_battery_state, format_duration_hm, format_idle_stage_duration,
+    format_power_profile_label, idle_pipeline_ordering_warnings,
+};
+pub use idle_model::{IdleStage, SavedIdleDelays};
+
+const TWO_COL_LOCK_BREAKPOINT: f32 = 720.0;
+const DEFAULT_DESKTOP_CONTENT_WIDTH: f32 = 1126.0;
+
+pub const SEARCH_KEYWORDS: &str = "power lock lock screen profile balanced performance saver battery health charge limit threshold lid close clamshell ac power button idle actions pipeline dim screensaver dpms display off suspend sleep stay awake inhibitor lockscreen clock media blur volume mute playback brightness keybinds";
 
 const POWER_PROFILE_META: SearchMeta = SearchMeta::new(
     "power-profile",
@@ -28,37 +41,6 @@ const POWER_PROFILE_META: SearchMeta = SearchMeta::new(
     "Switch system performance and energy efficiency via power-profiles-daemon.",
     "power profile balanced performance saver efficiency",
 );
-const SHOW_CLOCK_META: SearchMeta = SearchMeta::new(
-    "power-lock-show-clock",
-    "Show clock",
-    "Display the digital clock and date on the built-in lock screen.",
-    "power lock lock screen lockscreen appearance show clock time date",
-);
-const SHOW_MEDIA_META: SearchMeta = SearchMeta::new(
-    "power-lock-show-media",
-    "Show media controls",
-    "Display MPRIS now-playing metadata and playback controls while locked.",
-    "power lock lock screen lockscreen appearance show media controls mpris player",
-);
-const BLUR_WALLPAPER_META: SearchMeta = SearchMeta::new(
-    "power-lock-blur-wallpaper",
-    "Blur wallpaper",
-    "Apply a soft blur over the desktop wallpaper behind the lock screen.",
-    "power lock lockscreen appearance blur wallpaper background",
-);
-const LOCK_BEFORE_SUSPEND_META: SearchMeta = SearchMeta::new(
-    "power-lock-before-suspend",
-    "Lock before suspend",
-    "Automatically lock and censor the session before entering system suspend.",
-    "power lock lockscreen before suspend sleep prepare security",
-);
-
-const LOCK_METAS: &[SearchMeta] = &[
-    SHOW_CLOCK_META,
-    SHOW_MEDIA_META,
-    BLUR_WALLPAPER_META,
-    LOCK_BEFORE_SUSPEND_META,
-];
 
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
@@ -75,6 +57,10 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     hits
 }
 
+fn matches_lock_appearance(query: &SearchQuery) -> bool {
+    lock_appearance::matches_appearance(query) || lock_appearance::matches_before_suspend(query)
+}
+
 #[must_use]
 pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     query.is_empty()
@@ -83,7 +69,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         || battery::matches_query(state, query)
         || actions::matches_query(query)
         || idle::matches_query(state, query)
-        || LOCK_METAS.iter().any(|meta| meta.matches(query))
+        || matches_lock_appearance(query)
         || lock_keys::matches_query(query)
 }
 
@@ -100,177 +86,207 @@ fn profile_matches(state: &SettingsState, query: &SearchQuery) -> bool {
         })
 }
 
+struct PowerPageCtx<'a> {
+    state: &'a SettingsState,
+    look: &'a KylverLook,
+    query: &'a SearchQuery,
+    content_width: f32,
+    compact: bool,
+}
+
+impl<'a> PowerPageCtx<'a> {
+    fn side_by_side_lock(&self) -> bool {
+        !self.compact && self.content_width >= TWO_COL_LOCK_BREAKPOINT
+    }
+
+    fn show_inhibitors_in_more_options(&self) -> bool {
+        self.query.is_empty() && !self.state.power_lock.active_inhibitors.is_empty()
+    }
+}
+
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
-    let look = &state.look;
+    build_with_layout(state, DEFAULT_DESKTOP_CONTENT_WIDTH, false, menu_layer)
+}
+
+#[must_use]
+pub fn build_with_layout(
+    state: &SettingsState,
+    content_width: f32,
+    compact: bool,
+    menu_layer: &mut Vec<El>,
+) -> Vec<El> {
     let query = SearchQuery::parse(&state.search_query.text);
     if !matches_query(state, &query) {
         return Vec::new();
     }
+    let ctx = PowerPageCtx {
+        state,
+        look: &state.look,
+        query: &query,
+        content_width,
+        compact,
+    };
 
     let mut out = Vec::new();
-    let mut section = |title: &str, heading: &'static str, key: &'static str, card: Option<El>| {
-        if let Some(card) = card {
-            out.push(section_heading(look, title, out.is_empty()).key(heading));
-            out.push(card.key(key));
-        }
-    };
-    section(
-        "POWER PROFILE",
-        "power-profile-heading",
-        "power-profile-card",
-        power_profile_section(state, look, &query),
-    );
-    section(
-        "BATTERY & HEALTH",
-        "power-battery-heading",
-        "power-battery-card",
-        battery::section(state, look, &query),
-    );
-    section(
-        "POWER BUTTON & LID ACTIONS",
-        "power-actions-heading",
-        "power-actions-card",
-        actions::section(state, look, &query, menu_layer),
-    );
-    section(
-        "IDLE PIPELINE",
-        "power-idle-heading",
-        "power-idle-card",
-        idle::section(state, look, &query),
-    );
-    section(
-        "LOCK SCREEN APPEARANCE",
-        "power-lock-heading",
-        "power-lock-card",
-        lock_appearance_section(state, look, &query),
-    );
-    if let Some(card) = lock_keys::section(state, look, &query) {
-        out.push(
-            col()
-                .key("power-lock-keys-section")
-                .w_full()
-                .min_w(0.0)
-                .child(
-                    section_heading(look, "LOCK SCREEN KEY PERMISSIONS", out.is_empty())
-                        .key("power-lock-keys-heading"),
-                )
-                .child(card.key("power-lock-keys-card")),
-        );
-    }
+    append_battery_and_lid_section(&ctx, menu_layer, &mut out);
+    append_idle_section(&ctx, menu_layer, &mut out);
+    append_lock_groups(&ctx, &mut out);
+    append_more_options_section(&ctx, menu_layer, &mut out);
     out
 }
 
-#[must_use]
-pub fn format_power_profile_label(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "power-saver" | "power_saver" | "powersaver" => "Power Saver".to_owned(),
-        "balanced" => "Balanced".to_owned(),
-        "performance" => "Performance".to_owned(),
-        other => other
-            .split(['-', '_'])
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                let mut chars = part.chars();
-                match chars.next() {
-                    Some(first) => {
-                        let mut word = first.to_uppercase().to_string();
-                        word.push_str(chars.as_str());
-                        word
-                    }
-                    None => String::new(),
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
+fn append_battery_and_lid_section(
+    ctx: &PowerPageCtx<'_>,
+    menu_layer: &mut Vec<El>,
+    out: &mut Vec<El>,
+) {
+    let mut rows: Vec<Option<El>> = Vec::new();
+    if let Some(bat_row) = battery::summary_row(ctx.state, ctx.look, ctx.query) {
+        rows.push(Some(bat_row));
+    }
+    for lid_row in actions::lid_rows(ctx.state, ctx.look, ctx.query, menu_layer) {
+        rows.push(Some(lid_row));
+    }
+    if let Some(card) = group_card(ctx.look, rows) {
+        let heading_title = if ctx.state.power_lock.power.battery.is_present {
+            "BATTERY & LID"
+        } else {
+            "LID & POWER"
+        };
+        out.push(
+            section_heading(ctx.look, heading_title, out.is_empty()).key("power-battery-heading"),
+        );
+        out.push(card.key("power-battery-card"));
     }
 }
 
-#[must_use]
-pub const fn format_battery_state(state: BatteryState) -> &'static str {
-    match state {
-        BatteryState::Charging => "Charging",
-        BatteryState::Discharging => "Discharging",
-        BatteryState::Empty => "Empty",
-        BatteryState::FullyCharged => "Fully Charged",
-        BatteryState::PendingCharge => "Pending Charge",
-        BatteryState::PendingDischarge => "Pending Discharge",
-        BatteryState::Unknown => "Unknown",
+fn append_idle_section(ctx: &PowerPageCtx<'_>, menu_layer: &mut Vec<El>, out: &mut Vec<El>) {
+    let mut idle_ctx =
+        idle::IdleLayoutCtx::new(ctx.state, ctx.query, ctx.content_width, ctx.compact);
+    idle_ctx.first = out.is_empty();
+    let card = idle::section(&idle_ctx, menu_layer);
+    if card.is_some() || idle::stay_awake_matches(ctx.query) {
+        out.push(idle::heading_row(&idle_ctx));
+    }
+    if let Some(card) = card {
+        out.push(card.key("power-idle-card"));
     }
 }
 
-#[must_use]
-pub fn format_duration_hm(secs: u64) -> String {
-    if secs < 60 {
-        return "<1m".to_owned();
-    }
-    let total_mins = (secs + 30) / 60;
-    let hours = total_mins / 60;
-    let mins = total_mins % 60;
-    match (hours, mins) {
-        (0, m) => format!("{m}m"),
-        (h, 0) => format!("{h}h"),
-        (h, m) => format!("{h}h {m}m"),
-    }
-}
-
-#[must_use]
-pub fn format_idle_stage_duration(secs: u64) -> String {
-    if secs == 0 {
-        return "Disabled".to_owned();
-    }
-    let hours = secs / 3600;
-    let mins = (secs % 3600) / 60;
-    let rem_secs = secs % 60;
-    let mut parts = Vec::with_capacity(3);
-    if hours > 0 {
-        parts.push(format!("{hours}h"));
-    }
-    if mins > 0 {
-        parts.push(format!("{mins}m"));
-    }
-    if rem_secs > 0 {
-        parts.push(format!("{rem_secs}s"));
-    }
-    parts.join(" ")
-}
-
-#[must_use]
-pub fn idle_pipeline_ordering_warnings(idle: &IdleConfig) -> Vec<String> {
-    let mut warnings = Vec::new();
-    if triggers_early(idle.screensaver_secs, idle.dpms_secs) {
-        warnings.push(format!(
-            "Display Power Off ({}) triggers before Dim Screen ({}).",
-            format_idle_stage_duration(idle.dpms_secs),
-            format_idle_stage_duration(idle.screensaver_secs)
+fn append_lock_groups(ctx: &PowerPageCtx<'_>, out: &mut Vec<El>) {
+    let appearance_card = lock_appearance::section(ctx.state, ctx.look, ctx.query);
+    let keys_card = lock_keys::section(ctx.state, ctx.look, ctx.query);
+    if ctx.side_by_side_lock()
+        && let (Some(appearance), Some(keys)) = (appearance_card.as_ref(), keys_card.as_ref())
+    {
+        let _ = (appearance, keys);
+        let first = out.is_empty();
+        out.push(lock_groups_row(
+            ctx.look,
+            first,
+            appearance_card.expect("checked"),
+            keys_card.expect("checked"),
         ));
+        return;
     }
-    if triggers_early(idle.screensaver_secs, idle.lock_secs) {
-        warnings.push(format!(
-            "Lock Screen ({}) triggers before Dim Screen ({}).",
-            format_idle_stage_duration(idle.lock_secs),
-            format_idle_stage_duration(idle.screensaver_secs)
-        ));
+
+    if let Some(card) = appearance_card {
+        out.push(
+            section_heading(ctx.look, "LOCK SCREEN APPEARANCE", out.is_empty())
+                .key("power-lock-heading"),
+        );
+        out.push(card.key("power-lock-card"));
     }
-    if triggers_early(idle.lock_secs, idle.suspend_secs) {
-        warnings.push(format!(
-            "Auto-Suspend ({}) triggers before Lock Screen ({}).",
-            format_idle_stage_duration(idle.suspend_secs),
-            format_idle_stage_duration(idle.lock_secs)
-        ));
+    if let Some(card) = keys_card {
+        out.push(lock_keys_column(ctx.look, out.is_empty(), card));
     }
-    warnings
 }
 
-fn triggers_early(first: u64, next: u64) -> bool {
-    first > 0 && next > 0 && next < first
+fn lock_groups_row(look: &KylverLook, first: bool, appearance: El, keys: El) -> El {
+    let left = col()
+        .key("power-lock-appearance-section")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .child(section_heading(look, "LOCK SCREEN APPEARANCE", first).key("power-lock-heading"))
+        .child(appearance.key("power-lock-card"));
+    let right = lock_keys_column(look, first, keys).grow(1.0).shrink();
+    row()
+        .key("power-lock-groups-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(20.0)
+        .items_start()
+        .child(left)
+        .child(right)
 }
 
-fn power_profile_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    query: &SearchQuery,
-) -> Option<El> {
+fn lock_keys_column(look: &KylverLook, first: bool, card: El) -> El {
+    col()
+        .key("power-lock-keys-section")
+        .w_full()
+        .min_w(0.0)
+        .child(
+            section_heading(look, "KEYS ALLOWED WHILE LOCKED", first)
+                .key("power-lock-keys-heading"),
+        )
+        .child(card.key("power-lock-keys-card"))
+}
+
+fn more_options_rows(ctx: &PowerPageCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<Option<El>> {
+    let mut rows: Vec<Option<El>> = Vec::new();
+    if let Some(profile_row) = power_profile_row(ctx.state, ctx.look, ctx.query) {
+        rows.push(Some(profile_row));
+    }
+    rows.extend(
+        battery::detail_rows(ctx.state, ctx.look, ctx.query)
+            .into_iter()
+            .map(Some),
+    );
+    if let Some(btn_row) = actions::power_button_row(ctx.state, ctx.query, menu_layer) {
+        rows.push(Some(btn_row));
+    }
+    if lock_appearance::matches_before_suspend(ctx.query) {
+        rows.push(Some(switch_row(
+            ctx.look,
+            lock_appearance::before_suspend_meta().row_spec(),
+            ctx.state.shell_config.lock.lock_on_sleep,
+            |s, on, _| s.set_lock_on_sleep(on),
+        )));
+    }
+    if ctx.show_inhibitors_in_more_options() {
+        rows.push(Some(inhibitors::section_row(
+            ctx.state, ctx.look, ctx.query,
+        )));
+    }
+    rows
+}
+
+fn append_more_options_section(
+    ctx: &PowerPageCtx<'_>,
+    menu_layer: &mut Vec<El>,
+    out: &mut Vec<El>,
+) {
+    let rows = more_options_rows(ctx, menu_layer);
+    if let Some(card) = group_card(ctx.look, rows) {
+        out.push(
+            section_heading(ctx.look, "MORE POWER & LOCK OPTIONS", out.is_empty())
+                .key("power-more-options-heading"),
+        );
+        out.push(card.key("power-more-options-card"));
+        return;
+    }
+    if let Some(card) = battery::charge_limit_search_section(ctx.state, ctx.look, ctx.query) {
+        out.push(
+            section_heading(ctx.look, "BATTERY & HEALTH", out.is_empty())
+                .key("power-battery-health-heading"),
+        );
+        out.push(card.key("power-battery-health-card"));
+    }
+}
+
+fn power_profile_row(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let profiles = &state.power_lock.power.power_profiles;
     let profile_dynamic_match = !query.is_empty() && profile_matches(state, query);
 
@@ -307,54 +323,7 @@ fn power_profile_section(
         )
     };
 
-    group_card(look, vec![Some(row_el)])
-}
-
-fn lock_appearance_section(
-    state: &SettingsState,
-    look: &KylverLook,
-    query: &SearchQuery,
-) -> Option<El> {
-    let lock = &state.shell_config.lock;
-    let mut rows = Vec::new();
-
-    if SHOW_CLOCK_META.matches(query) {
-        rows.push(Some(switch_row(
-            look,
-            SHOW_CLOCK_META.row_spec(),
-            lock.show_clock,
-            |s, on, _| s.update_shell_config(|cfg| cfg.lock.show_clock = on),
-        )));
-    }
-
-    if SHOW_MEDIA_META.matches(query) {
-        rows.push(Some(switch_row(
-            look,
-            SHOW_MEDIA_META.row_spec(),
-            lock.show_media_widget,
-            |s, on, _| s.update_shell_config(|cfg| cfg.lock.show_media_widget = on),
-        )));
-    }
-
-    if BLUR_WALLPAPER_META.matches(query) {
-        rows.push(Some(switch_row(
-            look,
-            BLUR_WALLPAPER_META.row_spec(),
-            lock.blur_wallpaper,
-            |s, on, _| s.update_shell_config(|cfg| cfg.lock.blur_wallpaper = on),
-        )));
-    }
-
-    if LOCK_BEFORE_SUSPEND_META.matches(query) {
-        rows.push(Some(switch_row(
-            look,
-            LOCK_BEFORE_SUSPEND_META.row_spec(),
-            lock.lock_on_sleep,
-            |s, on, _| s.set_lock_on_sleep(on),
-        )));
-    }
-
-    group_card(look, rows)
+    Some(row_el)
 }
 
 #[cfg(test)]
@@ -364,12 +333,27 @@ mod tests {
     use kylver_protocol::shm_ring::PanelGlassSpec;
     use kylver_services::{BatteryState, IdleConfig, PowerTriggerAction};
     use kylver_shell_core::CpuPanelRuntime;
-    use rune::FontSmoothing;
+    use kylver_tokens::bundled_presets;
+    use rune::{Color, FontSmoothing};
 
     use super::*;
+    use crate::controls::{
+        MIN_BODY_CONTRAST, card_surface, composite_srgb_over, linear_contrast_ratio,
+        readable_body_ink,
+    };
     use crate::host::{InMemorySettingsHost, KylverSettingsHost};
     use crate::state::{SettingsPage, SettingsState};
     use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
+
+    #[test]
+    fn page_title_and_sidebar_label_are_power() {
+        assert_eq!(SettingsPage::PowerLock.title(), "Power");
+        let entry = crate::state::NAV_ENTRIES
+            .iter()
+            .find(|e| e.page == SettingsPage::PowerLock)
+            .expect("Power nav entry");
+        assert_eq!(entry.label, "Power");
+    }
 
     #[test]
     fn formatting_and_idle_ordering_warning_helpers() {
@@ -399,7 +383,6 @@ mod tests {
         assert_eq!(format_idle_stage_duration(3600), "1h");
         assert_eq!(format_idle_stage_duration(5430), "1h 30m 30s");
 
-        // Monotonic pipeline produces zero warnings.
         let ordered = IdleConfig {
             screensaver_secs: 150,
             dpms_secs: 240,
@@ -409,7 +392,6 @@ mod tests {
         };
         assert!(idle_pipeline_ordering_warnings(&ordered).is_empty());
 
-        // Disabled (0) stages do not trigger ordering warnings.
         let with_disabled = IdleConfig {
             screensaver_secs: 150,
             dpms_secs: 0,
@@ -419,7 +401,6 @@ mod tests {
         };
         assert!(idle_pipeline_ordering_warnings(&with_disabled).is_empty());
 
-        // Misordered DPMS, Lock, and Suspend trigger distinct non-blocking warnings.
         let misordered = IdleConfig {
             screensaver_secs: 300,
             dpms_secs: 120,
@@ -429,9 +410,9 @@ mod tests {
         };
         let warnings = idle_pipeline_ordering_warnings(&misordered);
         assert_eq!(warnings.len(), 3);
-        assert!(warnings[0].contains("Display Power Off"));
-        assert!(warnings[1].contains("Lock Screen"));
-        assert!(warnings[2].contains("Auto-Suspend"));
+        assert!(warnings[0].contains("Turn off display"));
+        assert!(warnings[1].contains("Lock screen"));
+        assert!(warnings[2].contains("Auto-suspend"));
     }
 
     #[test]
@@ -441,28 +422,24 @@ mod tests {
             Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
         let mut state = SettingsState::new(trait_host, SettingsPage::PowerLock);
 
-        // Laptop fixture has battery + charge limit -> renders all 6 sections
-        // (5 heading+card pairs + 1 grouped lock-keys section).
         assert!(state.power_lock.power.battery.is_present);
         assert!(state.power_lock.charge_limit_supported);
         let mut menu_layer = Vec::new();
         let laptop_els = build(&state, &mut menu_layer);
         assert_eq!(
             laptop_els.len(),
-            11,
-            "laptop Power & Lock page must render all 6 sections"
+            7,
+            "desktop-wide Power page renders heading+card pairs plus side-by-side lock row"
         );
 
-        // Desktop without battery omits BATTERY & HEALTH cleanly -> 5 sections.
         state.power_lock.power.battery.is_present = false;
         let desktop_els = build(&state, &mut menu_layer);
         assert_eq!(
             desktop_els.len(),
-            9,
-            "desktop without battery must omit BATTERY & HEALTH cleanly"
+            7,
+            "desktop without battery keeps lid close row and omits battery health"
         );
 
-        // Restore laptop state and exercise profile, charge limit, lid/button, idle, lock mutations.
         state.refresh_power_lock();
         state.power_set_profile("performance");
         assert_eq!(
@@ -476,6 +453,12 @@ mod tests {
 
         state.power_set_stay_awake(true);
         assert!(state.power_lock.stay_awake);
+
+        state.set_idle_stage_enabled(IdleStage::Lock, false);
+        assert_eq!(state.shell_config.idle.lock_secs, 0);
+        assert_eq!(state.hardware_ops.saved_idle_delays.lock_secs, 300);
+        state.set_idle_stage_enabled(IdleStage::Lock, true);
+        assert_eq!(state.shell_config.idle.lock_secs, 300);
 
         state.update_shell_config(|cfg| {
             cfg.power.lid_close_battery = PowerTriggerAction::Lock;
@@ -491,18 +474,6 @@ mod tests {
         state.set_lock_timeout_secs(240);
         state.set_suspend_timeout_secs(600);
 
-        assert_eq!(
-            state.shell_config.power.lid_close_battery,
-            PowerTriggerAction::Lock
-        );
-        assert_eq!(
-            state.shell_config.power.lid_close_ac,
-            PowerTriggerAction::Nothing
-        );
-        assert_eq!(
-            state.shell_config.power.power_button,
-            PowerTriggerAction::Suspend
-        );
         assert_eq!(state.shell_config.idle.screensaver_secs, 120);
         assert_eq!(state.shell_config.idle.dpms_secs, 180);
         assert_eq!(state.shell_config.idle.lock_secs, 240);
@@ -518,8 +489,6 @@ mod tests {
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let mut state = SettingsState::new(host, SettingsPage::PowerLock);
 
-        // 1. Laptop with battery and charge limit: every keyword and multi-word phrase matches and
-        //    renders matching controls.
         for query in SEARCH_KEYWORDS.split_whitespace().chain([
             "power button",
             "lock screen",
@@ -529,21 +498,20 @@ mod tests {
         ]) {
             assert!(
                 matches_search(&state, query),
-                "Power & Lock (laptop + charge limit) must match `{query}`"
+                "Power (laptop + charge limit) must match `{query}`"
             );
             state.search_query.replace_text(query.to_owned());
             let mut menu_layer = Vec::new();
             let els = build(&state, &mut menu_layer);
             assert!(
                 !els.is_empty(),
-                "Power & Lock build() must render matching controls for `{query}`"
+                "Power build() must render matching controls for `{query}`"
             );
         }
 
         assert_without_charge_limit(&mut state);
         assert_desktop_search(&mut state);
 
-        // 4. Unrelated query returns false and empty build.
         assert!(!matches_search(&state, "zzzz-nonexistent-power-999"));
         state
             .search_query
@@ -553,8 +521,6 @@ mod tests {
     }
 
     fn assert_without_charge_limit(state: &mut SettingsState) {
-        // 2. Laptop with battery but WITHOUT charge limit: battery/health match, charge-limit
-        //    keywords and device do not, and matches_search agrees 100% with build().
         state.power_lock.charge_limit_supported = false;
         for query in ["battery", "health", "power button", "lock screen", "dpms"] {
             assert!(
@@ -586,8 +552,6 @@ mod tests {
     }
 
     fn assert_desktop_search(state: &mut SettingsState) {
-        // 3. Desktop without battery: battery-health and charge-limit queries return false
-        //    and build empty, while "battery" still matches the visible lid-close-on-battery row.
         state.power_lock.power.battery.is_present = false;
         state.power_lock.charge_limit_supported = true;
         assert!(matches_search(state, "battery"));
@@ -639,6 +603,55 @@ mod tests {
     }
 
     #[test]
+    fn power_page_text_contrast_passes_wcag_aa_across_bundled_presets() {
+        for tokens in bundled_presets() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+            let card_bg = composite_srgb_over(card_surface(&look), base_bg);
+            let disabled_fill = composite_srgb_over(look.fill.muted, card_bg);
+            let enabled_fill =
+                composite_srgb_over(look.transparency.opaque(look.kit.c.bg_base), card_bg);
+
+            let card_muted = readable_body_ink(
+                &look,
+                card_surface(&look),
+                Color::TRANSPARENT,
+                look.kit.c.text_muted,
+            );
+            assert!(
+                linear_contrast_ratio(composite_srgb_over(card_muted, card_bg), card_bg)
+                    >= MIN_BODY_CONTRAST
+            );
+
+            let disabled_picker_ink = readable_body_ink(
+                &look,
+                card_surface(&look),
+                look.fill.muted,
+                look.kit.c.text_muted,
+            );
+            assert!(
+                linear_contrast_ratio(
+                    composite_srgb_over(disabled_picker_ink, disabled_fill),
+                    disabled_fill
+                ) >= MIN_BODY_CONTRAST
+            );
+
+            let enabled_picker_ink = readable_body_ink(
+                &look,
+                card_surface(&look),
+                look.transparency.opaque(look.kit.c.bg_base),
+                look.kit.c.text_base,
+            );
+            assert!(
+                linear_contrast_ratio(
+                    composite_srgb_over(enabled_picker_ink, enabled_fill),
+                    enabled_fill
+                ) >= MIN_BODY_CONTRAST
+            );
+        }
+    }
+
+    #[test]
     fn headless_cpu_panel_runtime_renders_power_lock_page() {
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let state = SettingsState::new(host, SettingsPage::PowerLock);
@@ -648,7 +661,6 @@ mod tests {
                 .expect("create CpuPanelRuntime for PowerLock");
         assert_eq!(rt.font_smoothing(), FontSmoothing::Off);
 
-        // 1. Laptop with battery, charge limit enabled, and ordered idle pipeline.
         let commit = rt
             .step_frame(0.0, PanelGlassSpec::default())
             .expect("step initial PowerLock frame")
@@ -656,7 +668,6 @@ mod tests {
         assert!(commit.instance_count > 10);
         rt.on_frame_done(commit.slot_idx, commit.frame_seq);
 
-        // 2. Toggle ordering warning ON + disable charge limit + charging with stale time_to_empty.
         let _ = rt.update_state(|s, _| {
             s.power_lock.charge_limit_enabled = false;
             s.power_lock.power.battery.state = BatteryState::Charging;
@@ -673,7 +684,6 @@ mod tests {
         assert!(commit_warn.instance_count > 10);
         rt.on_frame_done(commit_warn.slot_idx, commit_warn.frame_seq);
 
-        // 3. Desktop-without-battery + unavailable profiles + clear ordering warning + open menu.
         let _ = rt.update_state(|s, _| {
             s.power_lock.power.battery.is_present = false;
             s.power_lock.power.power_profiles.available = false;

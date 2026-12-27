@@ -28,6 +28,7 @@ use crate::host::{
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
 use crate::pages::launcher::PinnedItemDragState;
+use crate::pages::power_lock::{IdleStage, SavedIdleDelays};
 use crate::pages::startup::StartupAppPickerState;
 use crate::watcher::ConfigChange;
 
@@ -172,6 +173,7 @@ pub struct StartupUiState {
 pub(crate) struct HardwareOps {
     pub(crate) bluetooth: bluetooth::BluetoothOpsState,
     pub(crate) network: network::NetworkDeviceOpsState,
+    pub(crate) saved_idle_delays: SavedIdleDelays,
 }
 
 pub struct SettingsState {
@@ -439,6 +441,8 @@ impl SettingsState {
     }
 
     fn finalize_init(&mut self, target: &PageTarget) {
+        self.hardware_ops.saved_idle_delays =
+            SavedIdleDelays::from_idle_config(&self.shell_config.idle);
         self.refresh_keybinds();
         self.refresh_sync();
         self.refresh_wallpaper_hdr_cache();

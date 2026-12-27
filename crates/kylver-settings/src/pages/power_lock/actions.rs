@@ -2,16 +2,17 @@
 
 use std::borrow::Cow;
 
-use kylver_kit::KylverLook;
+use kylver_kit::{IconName, KylverLook};
 use kylver_protocol::ipc::OutputSummary;
 use kylver_services::{
     LidCloseAction, LidCloseOutcome, PowerButtonAction, PowerTriggerAction,
     evaluate_lid_close_policy, is_internal_connector,
 };
-use rune::El;
+use rune::{El, col, row, text};
 
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, RowSpec, badge_pill, choice_menu, group_card, option_row,
+    BadgeTone, ChoiceOption, ChoiceSpec, RowSpec, badge_pill, card_surface, choice_menu,
+    option_row, readable_body_ink, row_desc_font, row_title_font,
 };
 
 use crate::search::{SearchMeta, SearchQuery};
@@ -19,7 +20,7 @@ use crate::state::SettingsState;
 
 const LID_ACTION_META: SearchMeta = SearchMeta::new(
     "power-lid-close-action",
-    "Lid close action",
+    "When the lid closes",
     "Applies to both battery and AC power (stored in [lock] lid_close_action).",
     "power lid close action battery ac plugged clamshell suspend lock internal panel ignore nothing",
 );
@@ -137,6 +138,17 @@ impl EffectiveLidPolicy {
         self.active_outcome() != undocked
     }
 
+    fn compact_subtitle(self) -> String {
+        if self.battery_with_external != self.battery_no_external {
+            format!(
+                "With an external display: {}",
+                effective_outcome_label(self.battery_with_external).to_ascii_lowercase()
+            )
+        } else {
+            "Applies to both battery and AC power".to_owned()
+        }
+    }
+
     fn description(self) -> String {
         let power_label = if self.battery_present && self.on_battery {
             "battery"
@@ -173,7 +185,7 @@ struct ActionMenu<T: Copy + PartialEq + 'static> {
 }
 
 impl<T: Copy + PartialEq + 'static> ActionMenu<T> {
-    fn row(self, state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
+    fn control(self, state: &SettingsState, menu_layer: &mut Vec<El>) -> (RowSpec<'static>, El) {
         let label = self.label;
         let apply = self.apply;
         let options = self
@@ -198,8 +210,79 @@ impl<T: Copy + PartialEq + 'static> ActionMenu<T> {
             },
             menu_layer,
         );
-        option_row(&state.look, self.spec, control)
+        (self.spec, control)
     }
+
+    fn row(self, state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
+        let (spec, control) = self.control(state, menu_layer);
+        option_row(&state.look, spec, control)
+    }
+}
+
+fn lid_menu_row(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let policy = EffectiveLidPolicy::from_state(state);
+    let subtitle = policy.compact_subtitle();
+    let (_, control) = ActionMenu {
+        spec: LID_ACTION_META.row_spec(),
+        current: state.shell_config.lock.lid_close_action,
+        choices: &LID_CHOICES,
+        label: lid_action_label,
+        apply: SettingsState::set_lid_close_action,
+    }
+    .control(state, menu_layer);
+
+    let c = &look.kit.c;
+    let muted_ink = readable_body_ink(
+        look,
+        card_surface(look),
+        rune::Color::TRANSPARENT,
+        c.text_muted,
+    );
+
+    let copy = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(180.0)
+        .gap(2.0)
+        .child(
+            text(LID_ACTION_META.label)
+                .key("settings-row-title-power-lid-close-action")
+                .font(row_title_font(look))
+                .color(c.text_base)
+                .truncate(),
+        )
+        .child(
+            text(subtitle)
+                .font(row_desc_font(look))
+                .color(muted_ink)
+                .wrap(),
+        );
+
+    let leading = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(200.0)
+        .gap(14.0)
+        .items_center()
+        .child(
+            row()
+                .w(20.0)
+                .center()
+                .child(look.icon_el(IconName::Monitor, 16.0, muted_ink)),
+        )
+        .child(copy);
+
+    row()
+        .key("settings-row-power-lid-close-action")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(14.0)
+        .flex_wrap()
+        .gaps(10.0, 20.0)
+        .items_center()
+        .child(leading)
+        .child(control)
 }
 
 fn effective_policy_row(state: &SettingsState, look: &KylverLook) -> El {
@@ -219,46 +302,45 @@ fn effective_policy_row(state: &SettingsState, look: &KylverLook) -> El {
     )
 }
 
-pub(super) fn section(
+pub(super) fn lid_rows(
     state: &SettingsState,
     look: &KylverLook,
     query: &SearchQuery,
     menu_layer: &mut Vec<El>,
+) -> Vec<El> {
+    if !LID_ACTION_META.matches(query) {
+        return Vec::new();
+    }
+    let mut rows = vec![lid_menu_row(state, look, menu_layer)];
+    if !query.is_empty() {
+        rows.push(effective_policy_row(state, look));
+    }
+    rows
+}
+
+pub(super) fn power_button_row(
+    state: &SettingsState,
+    query: &SearchQuery,
+    menu_layer: &mut Vec<El>,
 ) -> Option<El> {
-    let mut rows = Vec::new();
-
-    if LID_ACTION_META.matches(query) {
-        rows.push(Some(
-            ActionMenu {
-                spec: LID_ACTION_META.row_spec(),
-                current: state.shell_config.lock.lid_close_action,
-                choices: &LID_CHOICES,
-                label: lid_action_label,
-                apply: SettingsState::set_lid_close_action,
-            }
-            .row(state, menu_layer),
-        ));
-        rows.push(Some(effective_policy_row(state, look)));
+    if !POWER_BUTTON_META.matches(query) {
+        return None;
     }
-    if POWER_BUTTON_META.matches(query) {
-        rows.push(Some(
-            ActionMenu {
-                spec: POWER_BUTTON_META.row_spec(),
-                current: state.shell_config.power.power_button,
-                choices: &BUTTON_CHOICES,
-                label: trigger_label,
-                apply: |s, action| {
-                    s.update_shell_config(|cfg| {
-                        cfg.power.power_button = action;
-                        cfg.lock.power_button_action = trigger_to_power_button_action(action);
-                    });
-                },
-            }
-            .row(state, menu_layer),
-        ));
-    }
-
-    group_card(look, rows)
+    Some(
+        ActionMenu {
+            spec: POWER_BUTTON_META.row_spec(),
+            current: state.shell_config.power.power_button,
+            choices: &BUTTON_CHOICES,
+            label: trigger_label,
+            apply: |s, action| {
+                s.update_shell_config(|cfg| {
+                    cfg.power.power_button = action;
+                    cfg.lock.power_button_action = trigger_to_power_button_action(action);
+                });
+            },
+        }
+        .row(state, menu_layer),
+    )
 }
 
 #[cfg(test)]
@@ -418,10 +500,6 @@ mod tests {
         assert!(
             els.iter()
                 .any(|el| el.key.as_deref() == Some("settings-row-power-lid-close-action"))
-        );
-        assert!(
-            els.iter()
-                .any(|el| el.key.as_deref() == Some("settings-row-power-lid-close-effective"))
         );
 
         let option_labels: Vec<String> = els

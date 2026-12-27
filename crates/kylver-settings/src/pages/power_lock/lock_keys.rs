@@ -3,9 +3,11 @@
 use kylver_kit::KylverLook;
 use rune::El;
 
-use crate::controls::{group_card, switch_row};
+use crate::controls::group_card;
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
+
+use super::lock_appearance::compact_switch_row;
 
 const AUDIO_KEYS_META: SearchMeta = SearchMeta::new(
     "power-lock-allow-audio-keys",
@@ -37,7 +39,7 @@ pub(super) fn section(state: &SettingsState, look: &KylverLook, query: &SearchQu
     let mut rows = Vec::new();
 
     if AUDIO_KEYS_META.matches(query) {
-        rows.push(Some(switch_row(
+        rows.push(Some(compact_switch_row(
             look,
             AUDIO_KEYS_META
                 .row_spec()
@@ -48,7 +50,7 @@ pub(super) fn section(state: &SettingsState, look: &KylverLook, query: &SearchQu
     }
 
     if MEDIA_KEYS_META.matches(query) {
-        rows.push(Some(switch_row(
+        rows.push(Some(compact_switch_row(
             look,
             MEDIA_KEYS_META
                 .row_spec()
@@ -59,7 +61,7 @@ pub(super) fn section(state: &SettingsState, look: &KylverLook, query: &SearchQu
     }
 
     if BRIGHTNESS_KEYS_META.matches(query) {
-        rows.push(Some(switch_row(
+        rows.push(Some(compact_switch_row(
             look,
             BRIGHTNESS_KEYS_META
                 .row_spec()

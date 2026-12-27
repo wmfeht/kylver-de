@@ -139,8 +139,8 @@ pub const SETTINGS_DESTINATIONS: &[SettingsDestination] = &[
     },
     SettingsDestination {
         slug: "power-lock",
-        title: "Power & Lock",
-        description: "Profiles, battery, idle, locker",
+        title: "Power",
+        description: "Battery, lid, idle, lock screen",
         icon: "lock",
         aliases: &[
             "powerlock",
