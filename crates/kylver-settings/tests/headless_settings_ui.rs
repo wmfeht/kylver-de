@@ -51,6 +51,8 @@ mod input_audio;
 mod keybinds;
 #[path = "headless_settings_ui/keybinds_conflicts.rs"]
 mod keybinds_conflicts;
+#[path = "headless_settings_ui/launcher_settings.rs"]
+mod launcher_settings;
 #[path = "headless_settings_ui/notifications.rs"]
 mod notifications;
 #[path = "headless_settings_ui/observation.rs"]
