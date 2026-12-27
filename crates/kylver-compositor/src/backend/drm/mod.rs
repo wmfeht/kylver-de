@@ -18,6 +18,7 @@ mod explicit_sync;
 mod formats;
 mod frame_callbacks;
 mod gamma;
+mod gpu_discovery;
 mod hdr;
 mod input;
 mod modes;

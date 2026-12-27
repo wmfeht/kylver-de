@@ -173,6 +173,9 @@ impl TestConfig {
             frame_scheduling: Some(FrameSchedulingMode::Adaptive),
             render_margin_us: None,
             publish_activation_env: false,
+            primary_gpu: None,
+            drm_devices: Vec::new(),
+            env_drm_devices: None,
         }
     }
 

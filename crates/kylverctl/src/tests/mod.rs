@@ -664,6 +664,7 @@ fn offline_doctor_context(base: &Path) -> DoctorContext {
         xdg_session_type: None,
         dbus_session_bus_address: Some("unix:path=/run/user/1000/bus".to_owned()),
         dri_dir,
+        sys_dir: base.join("sys"),
         vulkan_icd_dirs: vec![icd_dir],
         vk_icd_filenames: None,
         systemd_seats_dir: seats_dir,

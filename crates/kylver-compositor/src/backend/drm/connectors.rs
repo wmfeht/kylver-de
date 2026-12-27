@@ -15,6 +15,7 @@ use smithay::{
 };
 use tracing::{debug, warn};
 
+pub(super) use super::gpu_discovery::choose_primary_drm_gpu;
 use super::modes::{DrmModeCandidate, build_mode_summaries, select_best_mode};
 use crate::edid::{EdidHdrCapabilities, ParsedEdid, parse_edid};
 
@@ -371,27 +372,39 @@ pub(super) fn probe_crtc_vrr_enabled_prop(
 pub(super) fn discover_connected_outputs(
     drm: &DrmDevice,
     probe: bool,
+    gpu_pci_slot: Option<&str>,
 ) -> anyhow::Result<Vec<DiscoveredConnector>> {
     let resources = drm
         .resource_handles()
         .context("failed to query DRM resource handles")?;
+    let probe_ctx = ConnectorProbeContext {
+        resources: &resources,
+        probe,
+        gpu_pci_slot,
+    };
 
     let discovered = resources
         .connectors()
         .iter()
-        .filter_map(|&conn_handle| probe_discovered_connector(drm, &resources, conn_handle, probe))
+        .filter_map(|&conn_handle| probe_discovered_connector(drm, conn_handle, probe_ctx))
         .collect();
 
     Ok(discovered)
 }
 
+#[derive(Clone, Copy)]
+struct ConnectorProbeContext<'a> {
+    resources: &'a ResourceHandles,
+    probe: bool,
+    gpu_pci_slot: Option<&'a str>,
+}
+
 fn probe_discovered_connector(
     drm: &DrmDevice,
-    resources: &ResourceHandles,
     conn_handle: connector::Handle,
-    probe: bool,
+    ctx: ConnectorProbeContext<'_>,
 ) -> Option<DiscoveredConnector> {
-    let conn = drm.get_connector(conn_handle, probe).ok()?;
+    let conn = drm.get_connector(conn_handle, ctx.probe).ok()?;
     if conn.state() != connector::State::Connected || conn.modes().is_empty() {
         return None;
     }
@@ -405,7 +418,7 @@ fn probe_discovered_connector(
         return None;
     }
     let preferred_mode = select_best_mode(conn.modes())?;
-    let possible_crtcs = collect_connector_possible_crtcs(drm, resources, &conn);
+    let possible_crtcs = collect_connector_possible_crtcs(drm, ctx.resources, &conn);
     if possible_crtcs.is_empty() {
         warn!(
             connector = ?conn_handle,
@@ -419,20 +432,22 @@ fn probe_discovered_connector(
         name,
         preferred_mode,
         possible_crtcs,
+        gpu_pci_slot: ctx.gpu_pci_slot,
     };
     Some(assemble_discovered_connector(drm, &conn, spec))
 }
 
-struct DiscoveredConnectorSpec {
+struct DiscoveredConnectorSpec<'a> {
     name: String,
     preferred_mode: Mode,
     possible_crtcs: Vec<crtc::Handle>,
+    gpu_pci_slot: Option<&'a str>,
 }
 
 fn assemble_discovered_connector(
     drm: &DrmDevice,
     conn: &connector::Info,
-    spec: DiscoveredConnectorSpec,
+    spec: DiscoveredConnectorSpec<'_>,
 ) -> DiscoveredConnector {
     let conn_handle = conn.handle();
     let edid = read_connector_edid(drm, conn_handle);
@@ -443,7 +458,8 @@ fn assemble_discovered_connector(
         .as_ref()
         .map(|parsed| parsed.hdr_caps.clone())
         .unwrap_or_default();
-    let monitor_identity = build_monitor_identity(&spec.name, edid.as_ref(), mst_path);
+    let monitor_identity =
+        build_monitor_identity(&spec.name, edid.as_ref(), mst_path, spec.gpu_pci_slot);
     let (make, model, serial, description) = resolve_connector_edid_strings(edid, &spec.name);
     let vrr_capable = connector_is_vrr_capable(drm, conn_handle);
 
@@ -469,7 +485,9 @@ fn build_monitor_identity(
     connector_name: &str,
     edid: Option<&ParsedEdid>,
     mst_path: Option<String>,
+    gpu_pci_slot: Option<&str>,
 ) -> kylver_tokens::MonitorIdentity {
+    let gpu_pci_slot = gpu_pci_slot.map(str::to_owned);
     match edid {
         Some(parsed) => kylver_tokens::MonitorIdentity {
             pnp_id: parsed.make.clone(),
@@ -479,11 +497,13 @@ fn build_monitor_identity(
             manufacture_year: parsed.manufacture_year,
             edid_hash: parsed.edid_hash,
             mst_path,
+            gpu_pci_slot,
             connector_name: connector_name.to_owned(),
             edid_valid: true,
         },
         None => kylver_tokens::MonitorIdentity {
             mst_path,
+            gpu_pci_slot,
             connector_name: connector_name.to_owned(),
             ..kylver_tokens::MonitorIdentity::default()
         },
@@ -513,5 +533,40 @@ fn resolve_connector_edid_strings(
             String::new(),
             connector_name.to_owned(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_monitor_identity_stamps_gpu_pci_slot_with_and_without_edid() {
+        let without_edid = build_monitor_identity("HDMI-A-1", None, None, Some("0000:01:00.0"));
+        assert_eq!(without_edid.gpu_pci_slot.as_deref(), Some("0000:01:00.0"));
+        assert_eq!(without_edid.connector_name, "HDMI-A-1");
+        assert!(!without_edid.edid_valid);
+
+        let parsed = ParsedEdid {
+            make: "DEL".to_owned(),
+            product_code: Some(0x1234),
+            serial: "ABC".to_owned(),
+            manufacture_week: Some(1),
+            manufacture_year: Some(2024),
+            edid_hash: Some(7),
+            model: "U2723QE".to_owned(),
+            description: "DEL U2723QE".to_owned(),
+            physical_mm: (600, 340),
+            hdr_caps: EdidHdrCapabilities::default(),
+        };
+        let with_edid = build_monitor_identity(
+            "DP-1",
+            Some(&parsed),
+            Some("mst-1".to_owned()),
+            Some("0000:00:02.0"),
+        );
+        assert_eq!(with_edid.gpu_pci_slot.as_deref(), Some("0000:00:02.0"));
+        assert_eq!(with_edid.mst_path.as_deref(), Some("mst-1"));
+        assert!(with_edid.edid_valid);
     }
 }

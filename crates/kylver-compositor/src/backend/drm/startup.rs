@@ -16,7 +16,7 @@ use smithay::{
     backend::{
         allocator::gbm::GbmDevice,
         drm::{
-            DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmNode, NodeType,
+            DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmNode,
             exporter::gbm::GbmFramebufferExporter,
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
@@ -40,8 +40,8 @@ use super::{
     MAX_CLIENT_FB_CACHE_ENTRIES,
     buffers::ClientFramebufferCache,
     connectors::{
-        DiscoveredConnector, allocate_connector_crtcs, discover_connected_outputs,
-        discover_primary_gpu,
+        DiscoveredConnector, allocate_connector_crtcs, choose_primary_drm_gpu,
+        discover_connected_outputs,
     },
     cursor_sync::sync_all_hw_cursors,
     dpms_lid::{load_power_button_action_default, poll_drm_logind},
@@ -97,6 +97,7 @@ struct OpenedDrmDevice {
     seat_name: String,
     primary_node: DrmNode,
     render_node: DrmNode,
+    pci_bus_id: Option<String>,
     async_flip_caps: DrmAsyncFlipCaps,
     presentation_clk_id: u32,
 }
@@ -183,35 +184,34 @@ pub(super) struct DrmSessionBundle {
     pub(super) session_env_published: bool,
 }
 
-fn open_drm_device_and_nodes() -> anyhow::Result<(OpenedDrmDevice, DrmStartupNotifiers)> {
+fn open_drm_device_and_nodes(
+    config: &CompositorConfig,
+    saved_monitors: &MonitorConfigStore,
+) -> anyhow::Result<(OpenedDrmDevice, DrmStartupNotifiers)> {
     let (mut session, session_notifier) = LibSeatSession::new().context(
         "failed to open libseat session (launch from a Linux VT with seatd or systemd-logind)",
     )?;
     let seat_name = session.seat();
-    let gpu_path = discover_primary_gpu(&seat_name)?;
-    info!(gpu = %gpu_path.display(), seat = %seat_name, "opening primary DRM device");
+    let selected = choose_primary_drm_gpu(&seat_name, config, saved_monitors)?;
+    let gpu_path = &selected.card_path;
+    info!(
+        gpu = %gpu_path.display(),
+        pci_bus_id = ?selected.pci_bus_id,
+        seat = %seat_name,
+        discovered_gpus = selected.discovered_gpus,
+        "opening primary DRM device"
+    );
 
     let fd = session
         .open(
-            &gpu_path,
+            gpu_path,
             OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
         )
         .map_err(|err| {
             anyhow::anyhow!("failed to open DRM device {}: {err}", gpu_path.display())
         })?;
     let drm_fd = DrmDeviceFd::new(DeviceFd::from(fd));
-
-    let primary_node = DrmNode::from_path(&gpu_path).map_err(|err| {
-        anyhow::anyhow!(
-            "failed to resolve DrmNode for {}: {err}",
-            gpu_path.display()
-        )
-    })?;
-    let render_node = primary_node
-        .node_with_type(NodeType::Render)
-        .and_then(Result::ok)
-        .unwrap_or(primary_node);
-
+    let (primary_node, render_node) = selected.resolve_drm_nodes()?;
     let (drm, drm_notifier) =
         DrmDevice::new(drm_fd.clone(), true).context("failed to initialize Smithay DRM device")?;
     let gbm = GbmDevice::new(drm_fd.clone()).context("failed to initialize GBM device")?;
@@ -231,6 +231,7 @@ fn open_drm_device_and_nodes() -> anyhow::Result<(OpenedDrmDevice, DrmStartupNot
             drm_fd,
             primary_node,
             render_node,
+            pci_bus_id: selected.pci_bus_id,
             drm,
             gbm,
             async_flip_caps,
@@ -243,10 +244,12 @@ fn open_drm_device_and_nodes() -> anyhow::Result<(OpenedDrmDevice, DrmStartupNot
     ))
 }
 
-fn open_drm_hardware() -> anyhow::Result<(DrmHardwareSetup, DrmStartupNotifiers)> {
-    let (dev, notifiers) = open_drm_device_and_nodes()?;
+fn open_drm_hardware(
+    config: &CompositorConfig,
+) -> anyhow::Result<(DrmHardwareSetup, DrmStartupNotifiers)> {
     let saved_monitors = MonitorConfigStore::load_default();
-    let discovered = discover_connected_outputs(&dev.drm, true)?;
+    let (dev, notifiers) = open_drm_device_and_nodes(config, &saved_monitors)?;
+    let discovered = discover_connected_outputs(&dev.drm, true, dev.pci_bus_id.as_deref())?;
     if discovered.is_empty() {
         bail!("no connected DRM output found");
     }
@@ -954,6 +957,7 @@ fn build_and_prime_drm_runtime(
         keyboard_leds: KeyboardLedTracker::new(),
         primary_node: inputs.hw.dev.primary_node,
         render_node: inputs.hw.dev.render_node,
+        gpu_pci_slot: inputs.hw.dev.pci_bus_id,
         async_flip_caps: inputs.hw.dev.async_flip_caps,
         frame_scheduling_mode_override: inputs.config.frame_scheduling,
         render_margin_us_override: inputs.config.render_margin_us,
@@ -1150,7 +1154,7 @@ pub(super) fn initialize_drm_session(config: CompositorConfig) -> anyhow::Result
     let signal_watcher = Arc::new(
         ShutdownSignalWatcher::new().context("failed to register POSIX shutdown signal watcher")?,
     );
-    let (mut hw, notifiers) = open_drm_hardware()?;
+    let (mut hw, notifiers) = open_drm_hardware(&config)?;
     let (mut display_ctx, initial_logical_size) = init_wayland_and_state(&config, &hw)?;
     let initial_outputs =
         init_startup_outputs(&mut hw, &mut display_ctx.state, initial_logical_size)?;

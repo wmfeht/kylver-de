@@ -5,6 +5,7 @@ pub mod astronomy;
 pub mod decoration;
 mod effect;
 mod geometry;
+pub mod gpu_policy;
 pub mod hdr;
 pub mod layout_contract;
 mod layout_engine;
@@ -42,8 +43,15 @@ pub use geometry::{
     Anchor, DEFAULT_WORKSPACE_COUNT, DecorationStyle, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT,
     Rect, Size, WindowId, WindowPose, WindowSizeHints, clamp_workspace_count,
 };
+pub use gpu_policy::{
+    CrossGpuPresentationTier, GpuCandidate, GpuClass, GpuPolicyOverrides, GpuSelectionPolicy,
+    candidate_matches_spec, card_suffix_for_path, classify_gpu_candidate,
+    disambiguate_connector_name, disambiguate_connector_names, is_internal_panel_connector,
+    parse_drm_devices_env, parse_hex_sysfs_u32, select_primary_render_gpu,
+};
 pub use kylver_tokens::{
-    EdidIdentifier, MonitorIdentity, MonitorKey, MonitorSelector, NormalizedRect,
+    DEFAULT_DORMANT_TEARDOWN_DELAY_MS, DEFAULT_PRIMARY_GPU, EdidIdentifier, GpuConfig,
+    MonitorIdentity, MonitorKey, MonitorSelector, NormalizedRect, SecondaryCopyMode,
     WorkspaceSwitchingMode,
 };
 pub use layout_contract::{

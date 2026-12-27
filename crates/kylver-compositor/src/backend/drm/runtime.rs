@@ -760,6 +760,7 @@ pub(super) struct DrmRuntime {
     pub(super) keyboard_leds: KeyboardLedTracker<LibinputDevice>,
     pub(super) primary_node: DrmNode,
     pub(super) render_node: DrmNode,
+    pub(super) gpu_pci_slot: Option<String>,
     pub(super) async_flip_caps: DrmAsyncFlipCaps,
     pub(super) frame_scheduling_mode_override: Option<FrameSchedulingMode>,
     pub(super) render_margin_us_override: Option<u32>,

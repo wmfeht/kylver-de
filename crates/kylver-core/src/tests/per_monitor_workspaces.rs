@@ -25,6 +25,7 @@ fn edid_identity(
         manufacture_year: Some(2024),
         edid_hash: Some(hash),
         mst_path: mst_path.map(ToOwned::to_owned),
+        gpu_pci_slot: None,
         connector_name: connector.to_owned(),
         edid_valid: true,
     }
@@ -127,6 +128,39 @@ fn monitor_key_cascade_uniqueness_gating_and_empty_edid_guard() {
     assert_eq!(
         monitor_selector_specificity(&conn_sel, &unique_a, None),
         Some(SELECTOR_RANK_CONNECTOR)
+    );
+}
+
+#[test]
+fn cross_gpu_connector_collision_does_not_alias_or_leak_edid() {
+    let gpu_a = MonitorIdentity {
+        gpu_pci_slot: Some("0000:00:02.0".to_owned()),
+        ..MonitorIdentity::connector_only("HDMI-A-1")
+    };
+    let gpu_b = MonitorIdentity {
+        gpu_pci_slot: Some("0000:01:00.0".to_owned()),
+        ..MonitorIdentity::connector_only("HDMI-A-1")
+    };
+    let gpu_keys = resolve_monitor_keys(&[gpu_a, gpu_b.clone()]);
+    assert_eq!(
+        gpu_keys[0],
+        MonitorKey::ConnectorName("HDMI-A-1@0000:00:02.0".to_owned())
+    );
+    assert_eq!(
+        gpu_keys[1],
+        MonitorKey::ConnectorName("HDMI-A-1@0000:01:00.0".to_owned())
+    );
+    assert_ne!(gpu_keys[0], gpu_keys[1]);
+
+    let prev_gpu_a = MonitorIdentity {
+        gpu_pci_slot: Some("0000:00:02.0".to_owned()),
+        ..edid_identity("HDMI-A-1", "DEL", 1, "SN-GPU-A", 0x44, None)
+    };
+    let cross_gpu_glitch = guard_empty_edid(Some(&prev_gpu_a), gpu_b);
+    assert!(!cross_gpu_glitch.edid_valid);
+    assert_eq!(
+        cross_gpu_glitch.gpu_pci_slot.as_deref(),
+        Some("0000:01:00.0")
     );
 }
 

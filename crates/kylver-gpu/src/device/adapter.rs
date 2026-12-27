@@ -55,35 +55,83 @@ impl DrmNodeId {
         AdapterDrmNodes::from_vk_properties(props).matches(*self)
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VulkanAdapterPolicy {
+    ExactDrmNode(DrmNodeId),
+    PreferDrmNode {
+        target: DrmNodeId,
+        prefer_integrated_fallback: bool,
+    },
+}
+
 const fn adapter_device_type_priority(device_type: wgpu::DeviceType) -> u8 {
     match device_type {
-        wgpu::DeviceType::DiscreteGpu => 0,
-        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::IntegratedGpu => 0,
+        wgpu::DeviceType::DiscreteGpu => 1,
         wgpu::DeviceType::VirtualGpu => 2,
         wgpu::DeviceType::Other => 3,
         wgpu::DeviceType::Cpu => 4,
     }
 }
 
-fn select_vulkan_adapter_index(
-    candidates: &[(wgpu::DeviceType, Option<AdapterDrmNodes>)],
-    target_node: Option<DrmNodeId>,
-) -> Option<(usize, bool)> {
-    if let Some(target) = target_node
-        && let Some((idx, _)) = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, drm))| drm.is_some_and(|nodes| nodes.matches(target)))
-            .min_by_key(|(_, (device_type, _))| adapter_device_type_priority(*device_type))
-    {
-        return Some((idx, true));
+const fn fallback_device_type_priority(
+    device_type: wgpu::DeviceType,
+    prefer_integrated: bool,
+) -> u8 {
+    if prefer_integrated {
+        adapter_device_type_priority(device_type)
+    } else {
+        match device_type {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Other => 3,
+            wgpu::DeviceType::Cpu => 4,
+        }
     }
+}
 
+fn find_matching_drm_adapter(
+    candidates: &[(wgpu::DeviceType, Option<AdapterDrmNodes>)],
+    target: DrmNodeId,
+) -> Option<usize> {
     candidates
         .iter()
         .enumerate()
+        .filter(|(_, (_, drm))| drm.is_some_and(|nodes| nodes.matches(target)))
         .min_by_key(|(_, (device_type, _))| adapter_device_type_priority(*device_type))
-        .map(|(idx, _)| (idx, false))
+        .map(|(idx, _)| idx)
+}
+
+fn select_vulkan_adapter_index(
+    candidates: &[(wgpu::DeviceType, Option<AdapterDrmNodes>)],
+    policy: Option<VulkanAdapterPolicy>,
+) -> Option<(usize, bool)> {
+    match policy {
+        Some(VulkanAdapterPolicy::ExactDrmNode(target)) => {
+            find_matching_drm_adapter(candidates, target).map(|idx| (idx, true))
+        }
+        Some(VulkanAdapterPolicy::PreferDrmNode {
+            target,
+            prefer_integrated_fallback,
+        }) => find_matching_drm_adapter(candidates, target)
+            .map(|idx| (idx, true))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (device_type, _))| {
+                        fallback_device_type_priority(*device_type, prefer_integrated_fallback)
+                    })
+                    .map(|(idx, _)| (idx, false))
+            }),
+        None => candidates
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (device_type, _))| adapter_device_type_priority(*device_type))
+            .map(|(idx, _)| (idx, false)),
+    }
 }
 
 #[expect(
@@ -115,9 +163,9 @@ fn probe_adapter_drm_nodes(adapter: &wgpu::Adapter) -> Option<AdapterDrmNodes> {
 
 pub(super) fn pick_vulkan_adapter_for_drm_node(
     adapters: &mut Vec<wgpu::Adapter>,
-    target_node: Option<DrmNodeId>,
+    policy: Option<VulkanAdapterPolicy>,
 ) -> Option<wgpu::Adapter> {
-    if target_node.is_none() {
+    if policy.is_none() {
         return pick_best_vulkan_adapter(std::mem::take(adapters));
     }
 
@@ -130,8 +178,8 @@ pub(super) fn pick_vulkan_adapter_for_drm_node(
             )
         })
         .collect();
-    let (idx, matched) = select_vulkan_adapter_index(&candidates, target_node)?;
-    if !matched && let Some(target) = target_node {
+    let (idx, matched) = select_vulkan_adapter_index(&candidates, policy)?;
+    if !matched && let Some(VulkanAdapterPolicy::PreferDrmNode { target, .. }) = policy {
         warn!(
             major = target.major,
             minor = target.minor,
@@ -151,7 +199,7 @@ fn pick_best_vulkan_adapter(adapters: Vec<wgpu::Adapter>) -> Option<wgpu::Adapte
 mod tests {
     use ash::vk;
 
-    use super::{AdapterDrmNodes, DrmNodeId, select_vulkan_adapter_index};
+    use super::{AdapterDrmNodes, DrmNodeId, VulkanAdapterPolicy, select_vulkan_adapter_index};
 
     #[test]
     fn drm_node_id_matches_primary_and_render_properties() {
@@ -186,8 +234,7 @@ mod tests {
         assert!(!DrmNodeId::new(226, 129).matches_vulkan_properties(&disabled));
     }
 
-    #[test]
-    fn select_vulkan_adapter_index_prefers_matching_drm_node_and_falls_back_cleanly() {
+    fn sample_candidates() -> [(wgpu::DeviceType, Option<AdapterDrmNodes>); 3] {
         let igpu_nodes = AdapterDrmNodes {
             primary: Some(DrmNodeId::new(226, 0)),
             render: Some(DrmNodeId::new(226, 128)),
@@ -196,43 +243,94 @@ mod tests {
             primary: Some(DrmNodeId::new(226, 1)),
             render: Some(DrmNodeId::new(226, 129)),
         };
-        let candidates = [
+        [
             (wgpu::DeviceType::Cpu, None),
             (wgpu::DeviceType::IntegratedGpu, Some(igpu_nodes)),
             (wgpu::DeviceType::DiscreteGpu, Some(dgpu_nodes)),
-        ];
+        ]
+    }
 
-        // None => highest-priority adapter (DiscreteGpu at index 2).
+    #[test]
+    fn select_vulkan_adapter_index_prefers_matching_drm_node_and_falls_back_cleanly() {
+        let candidates = sample_candidates();
+
+        // Unpinned None prefers IntegratedGpu (index 1) over DiscreteGpu (index 2).
         assert_eq!(
             select_vulkan_adapter_index(&candidates, None),
-            Some((2, false))
+            Some((1, false))
         );
 
-        // Explicit match on IntegratedGpu primary or render node beats DiscreteGpu priority.
+        let prefer_igpu = VulkanAdapterPolicy::PreferDrmNode {
+            target: DrmNodeId::new(226, 0),
+            prefer_integrated_fallback: true,
+        };
         assert_eq!(
-            select_vulkan_adapter_index(&candidates, Some(DrmNodeId::new(226, 0))),
+            select_vulkan_adapter_index(&candidates, Some(prefer_igpu)),
             Some((1, true))
         );
+        let prefer_igpu_render = VulkanAdapterPolicy::PreferDrmNode {
+            target: DrmNodeId::new(226, 128),
+            prefer_integrated_fallback: true,
+        };
         assert_eq!(
-            select_vulkan_adapter_index(&candidates, Some(DrmNodeId::new(226, 128))),
+            select_vulkan_adapter_index(&candidates, Some(prefer_igpu_render)),
             Some((1, true))
         );
 
-        // Explicit match on DiscreteGpu render node.
+        // Explicit match on DiscreteGpu render node beats IntegratedGpu priority.
+        let prefer_dgpu_render = VulkanAdapterPolicy::PreferDrmNode {
+            target: DrmNodeId::new(226, 129),
+            prefer_integrated_fallback: true,
+        };
         assert_eq!(
-            select_vulkan_adapter_index(&candidates, Some(DrmNodeId::new(226, 129))),
+            select_vulkan_adapter_index(&candidates, Some(prefer_dgpu_render)),
             Some((2, true))
         );
+    }
 
-        // Unmatched DRM node falls back gracefully to best Vulkan adapter.
+    #[test]
+    fn select_vulkan_adapter_index_enforces_exact_match_and_fallback_preference() {
+        let candidates = sample_candidates();
+
+        // Unmatched PreferDrmNode falls back according to `prefer_integrated_fallback`.
+        let unmatched_prefer_igpu = VulkanAdapterPolicy::PreferDrmNode {
+            target: DrmNodeId::new(226, 99),
+            prefer_integrated_fallback: true,
+        };
         assert_eq!(
-            select_vulkan_adapter_index(&candidates, Some(DrmNodeId::new(226, 99))),
+            select_vulkan_adapter_index(&candidates, Some(unmatched_prefer_igpu)),
+            Some((1, false))
+        );
+        let unmatched_prefer_dgpu = VulkanAdapterPolicy::PreferDrmNode {
+            target: DrmNodeId::new(226, 99),
+            prefer_integrated_fallback: false,
+        };
+        assert_eq!(
+            select_vulkan_adapter_index(&candidates, Some(unmatched_prefer_dgpu)),
             Some((2, false))
         );
 
-        // Empty adapter list returns None.
+        // ExactDrmNode matches when present and never falls back to a mismatched adapter.
         assert_eq!(
-            select_vulkan_adapter_index(&[], Some(DrmNodeId::new(226, 0))),
+            select_vulkan_adapter_index(
+                &candidates,
+                Some(VulkanAdapterPolicy::ExactDrmNode(DrmNodeId::new(226, 129)))
+            ),
+            Some((2, true))
+        );
+        assert_eq!(
+            select_vulkan_adapter_index(
+                &candidates,
+                Some(VulkanAdapterPolicy::ExactDrmNode(DrmNodeId::new(226, 99)))
+            ),
+            None
+        );
+
+        assert_eq!(
+            select_vulkan_adapter_index(
+                &[],
+                Some(VulkanAdapterPolicy::ExactDrmNode(DrmNodeId::new(226, 0)))
+            ),
             None
         );
     }
