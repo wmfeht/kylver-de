@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::{DISABLED_OPACITY, body_font, control_border, small_medium_font};
 use kylver_kit::{IconName, KylverLook};
-use rune::{Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
+use rune::{Color, Cursor, El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Placement, popover};
 
 use crate::state::SettingsState;
@@ -82,9 +82,13 @@ impl Menu<'_> {
             .focusable(!disabled)
             .disabled(disabled)
             .child(
-                el().grow(1.0)
-                    .center()
-                    .child(text(current).font(body_font(look)).color(ink).a11y_hidden()),
+                row().grow(1.0).min_w(0.0).items_center().child(
+                    text(current)
+                        .font(body_font(look))
+                        .color(ink)
+                        .truncate()
+                        .a11y_hidden(),
+                ),
             )
             .child(look.icon_el(IconName::ChevronDown, 14.0, ink));
 
@@ -142,7 +146,7 @@ impl Menu<'_> {
                     .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
                         s.open_choice = None;
                         on_pick(s, tx);
-                        tx.focus(anchor.clone(), true);
+                        tx.return_focus(anchor.clone(), true);
                     })
                     .child(
                         text(opt.label)

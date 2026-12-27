@@ -197,6 +197,266 @@ fn bar_widget_editor_keyboard_navigation_and_square_mode() {
     );
 }
 
+#[test]
+fn bar_preview_overflow_order_leading_edge_and_centered_clock() {
+    let (_host, state) = page_state(SettingsPage::Bar);
+    let mut wide = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (1440.0, 900.0), 1.0)
+        .expect("create wide bar panel");
+    step_expect_frame(&mut wide, "wide preview");
+    let strip = element_rect(&wide, "bar-layout-preview");
+    let clock = element_rect(&wide, "bar-preview-widget-kylver.clock");
+    let strip_cx = strip[0] + strip[2] * 0.5;
+    let clock_cx = clock[0] + clock[2] * 0.5;
+    assert!(
+        (clock_cx - strip_cx).abs() <= 1.5,
+        "clock must center in bar strip at 1440px: clock_cx={clock_cx}, strip_cx={strip_cx}"
+    );
+    assert_preview_chip_a11y(&mut wide);
+
+    let (_host, state) = page_state(SettingsPage::Bar);
+    let mut default_rt =
+        CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (960.0, 720.0), 1.0)
+            .expect("create default 960x720 bar panel");
+    step_expect_frame(&mut default_rt, "default 960x720 preview");
+    let strip_d = element_rect(&default_rt, "bar-layout-preview");
+    let clock_d = element_rect(&default_rt, "bar-preview-widget-kylver.clock");
+    assert!(
+        ((clock_d[0] + clock_d[2] * 0.5) - (strip_d[0] + strip_d[2] * 0.5)).abs() <= 1.5,
+        "clock must center in bar strip at 960px: clock={clock_d:?}, strip={strip_d:?}"
+    );
+    assert_present(&mut default_rt, &["bar-layout-preview-overflow"]);
+    assert_absent(
+        &mut default_rt,
+        &[
+            "bar-preview-widget-kylver.perf",
+            "bar-preview-widget-kylver.media",
+        ],
+    );
+    assert_present(
+        &mut default_rt,
+        &[
+            "bar-preview-widget-kylver.monitor",
+            "bar-preview-widget-kylver.power",
+        ],
+    );
+    let overflow = element_rect(&default_rt, "bar-layout-preview-overflow");
+    let monitor = element_rect(&default_rt, "bar-preview-widget-kylver.monitor");
+    assert!(
+        overflow[0] < monitor[0],
+        "overflow button must sit at the leading edge of Right: overflow={overflow:?}, monitor={monitor:?}"
+    );
+
+    check_workspace_count_and_font_scale_preview();
+}
+
+fn assert_preview_chip_a11y(rt: &mut Panel) {
+    let media_el = rt
+        .runtime()
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("bar-preview-widget-kylver.media"))
+        .expect("media preview chip")
+        .clone();
+    assert!(media_el.focusable, "preview chip must be focusable");
+    assert_eq!(
+        media_el.label.as_deref(),
+        Some("Select Media Player in preview")
+    );
+    let _ = rt.update_state(|_, tx| {
+        tx.focus("bar-preview-widget-kylver.media", true);
+        true
+    });
+    step_expect_frame(rt, "focus media preview chip");
+    let _ = rt.key_event(
+        KeyEvent {
+            key: Key::Enter,
+            mods: Mods::default(),
+        },
+        true,
+        false,
+    );
+    step_expect_frame(rt, "activate media preview chip with Enter");
+    assert_eq!(
+        rt.inspect_state(|s| s.bar_widget_drag.selected_widget_id.clone()),
+        Some("kylver.media".to_owned())
+    );
+}
+
+fn check_workspace_count_and_font_scale_preview() {
+    let (_host, mut state) = page_state(SettingsPage::Bar);
+    state.set_workspace_count(3);
+    let mut rt3 = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (1440.0, 900.0), 1.0)
+        .expect("ws3 preview");
+    step_expect_frame(&mut rt3, "ws3 preview");
+    let ws3_w = element_rect(&rt3, "bar-preview-widget-kylver.workspaces")[2];
+
+    let (_host, mut state) = page_state(SettingsPage::Bar);
+    state.set_workspace_count(7);
+    let mut rt7 = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (1440.0, 900.0), 1.0)
+        .expect("ws7 preview");
+    step_expect_frame(&mut rt7, "ws7 preview");
+    let ws7_w = element_rect(&rt7, "bar-preview-widget-kylver.workspaces")[2];
+    assert!(
+        ws7_w > ws3_w,
+        "workspace preview must reflect actual workspace_count: ws3={ws3_w}, ws7={ws7_w}"
+    );
+    assert!(
+        rt7.runtime()
+            .elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("+2")
+                || e.label.as_deref().is_some_and(|l| l.contains("+2"))),
+        "workspace_count=7 must show +2 overflow pill"
+    );
+
+    let (_host, mut state) = page_state(SettingsPage::Bar);
+    state.theme_snapshot.tokens.typography.base_size = 18.0;
+    state.rebuild_look();
+    let mut scaled =
+        CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (1150.0, 900.0), 1.0)
+            .expect("scaled preview");
+    step_expect_frame(&mut scaled, "scaled font preview");
+    assert_present(&mut scaled, &["bar-layout-preview-overflow"]);
+}
+
+#[test]
+fn bar_editor_no_truncation_header_align_and_compact_zones() {
+    for (w, h) in [(880.0, 900.0), (960.0, 720.0), (1440.0, 900.0)] {
+        let (_host, state) = page_state(SettingsPage::Bar);
+        let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (w, h), 1.0)
+            .expect("create wide bar panel");
+        step_expect_frame(&mut rt, &format!("bar layout {w}x{h}"));
+        let up = element_rect(&rt, "bar-selected-move-up");
+        let down = element_rect(&rt, "bar-selected-move-down");
+        assert!(
+            up[2] >= 110.0 && down[2] >= 110.0,
+            "at {w}x{h}, Move up/down must fit without truncation: up={up:?}, down={down:?}"
+        );
+        let header = element_rect(&rt, "bar-zone-header-right");
+        assert!(
+            header[3] <= 34.0,
+            "at {w}x{h}, active zone header must stay on one line: header={header:?}"
+        );
+        let zones_y = element_rect(&rt, "bar-zones-list")[1];
+        let list_y = element_rect(&rt, "bar-zone-active-list")[1];
+        let editor_y = element_rect(&rt, "bar-selected-widget-editor")[1];
+        assert!(
+            (zones_y - list_y).abs() <= 1.0 && (list_y - editor_y).abs() <= 1.0,
+            "at {w}x{h}, column cards must align vertically: zones={zones_y}, list={list_y}, editor={editor_y}"
+        );
+    }
+
+    let (_host, state) = page_state(SettingsPage::Bar);
+    let mut compact =
+        CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (760.0, 900.0), 1.0)
+            .expect("create compact 760 bar panel");
+    step_expect_frame(&mut compact, "compact 760 zones");
+    let zone_ys: Vec<f32> = BarZone::ALL
+        .into_iter()
+        .map(|z| element_rect(&compact, &format!("bar-zone-card-{}", z.key()))[1])
+        .collect();
+    let last_y = *zone_ys.last().expect("right zone y");
+    let same_row = zone_ys
+        .iter()
+        .filter(|&&y| (y - last_y).abs() <= 2.0)
+        .count();
+    assert!(
+        same_row >= 2,
+        "at 760px, Right zone must not be orphaned alone on row 2: ys={zone_ys:?}"
+    );
+}
+
+#[test]
+fn bar_editor_add_last_widget_focus_monitor_label_and_bounds_focus_transfer() {
+    let (_host, state) = page_state(SettingsPage::Bar);
+    assert_eq!(state.bar_widget_label("kylver.monitor"), "Monitor");
+    let mut rt = tall_bar_panel(state);
+    step_expect_frame(&mut rt, "monitor label initial");
+    assert!(
+        rt.runtime().elements().iter().any(|e| {
+            e.key.as_deref() == Some("bar-widget-drag-kylver.monitor")
+                && e.label
+                    .as_deref()
+                    .is_some_and(|l| l.contains("Monitor") && !l.contains("kylver.monitor"))
+        }),
+        "kylver.monitor must display friendly name Monitor"
+    );
+
+    let _ = rt.update_state(|s, _| s.remove_widget_from_zone(BarZone::Right, "kylver.perf"));
+    step_expect_frame(&mut rt, "one unplaced widget");
+    click_control(
+        &mut rt,
+        "settings-choice-bar-zone-add-right-toggle",
+        "open add widget menu",
+    );
+    click_control(
+        &mut rt,
+        "settings-choice-bar-zone-add-right-opt-0",
+        "add last unplaced widget",
+    );
+    assert_focused(
+        &mut rt,
+        "settings-choice-bar-selected-move-zone-toggle",
+        "adding last widget must focus Move to zone toggle instead of removed + Add widget",
+    );
+
+    // After removing and re-adding `kylver.perf`, it sits at the end: `kylver.tray` is index 1
+    // and `kylver.monitor` is second-to-last.
+    click_control(&mut rt, "bar-widget-drag-kylver.tray", "select index 1");
+    click_control(&mut rt, "bar-selected-move-up", "move to index 0");
+    assert_disabled(&mut rt, "bar-selected-move-up", true);
+    assert_focused(
+        &mut rt,
+        "bar-selected-move-down",
+        "hitting top bound must transfer focus to Move down",
+    );
+    assert!(
+        rt.runtime()
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("bar-layout-status") && e.role == "status"),
+        "inline status announcement must render near widget editor"
+    );
+
+    click_control(
+        &mut rt,
+        "bar-widget-drag-kylver.monitor",
+        "select penultimate",
+    );
+    click_control(&mut rt, "bar-selected-move-down", "move to last index");
+    assert_disabled(&mut rt, "bar-selected-move-down", true);
+    assert_focused(
+        &mut rt,
+        "bar-selected-move-up",
+        "hitting bottom bound must transfer focus to Move up",
+    );
+}
+
+fn element_rect(rt: &Panel, key: &str) -> [f32; 4] {
+    rt.runtime()
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("expected element `{key}` in runtime tree"))
+        .rect
+}
+
+#[test]
+fn bar_search_matches_friendly_widget_display_names() {
+    let (_host, state) = page_state(SettingsPage::Bar);
+    for query in [
+        "Media Player",
+        "Monitor",
+        "Performance",
+        "Status Indicators",
+    ] {
+        assert!(
+            kylver_settings::pages::bar::matches_search(&state, query),
+            "Bar page search must match friendly display name `{query}`"
+        );
+    }
+}
+
 fn assert_present(rt: &mut Panel, keys: &[&str]) {
     for &key in keys {
         assert!(

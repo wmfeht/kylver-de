@@ -43,6 +43,7 @@ struct EditorContext<'a> {
     target_slot: Option<usize>,
     dragging: bool,
     compact: bool,
+    content_width: f32,
 }
 
 pub(super) fn widget_layout_editor(
@@ -55,7 +56,7 @@ pub(super) fn widget_layout_editor(
     let layout = state.effective_bar_layout();
     let any_visible = BarZone::ALL
         .into_iter()
-        .any(|zone| zone_visible_for_query(zone, layout.zone(zone), query));
+        .any(|zone| zone_visible_for_query(zone, layout.zone(zone), &state.extensions, query));
     if !any_visible {
         return None;
     }
@@ -86,6 +87,7 @@ pub(super) fn widget_layout_editor(
         target_slot,
         dragging,
         compact: layout_spec.compact,
+        content_width: layout_spec.content_width,
     };
 
     let selected_id = ctx.selected_widget.as_ref().map(|(_, id)| id.as_str());
@@ -93,32 +95,36 @@ pub(super) fn widget_layout_editor(
     let body = if layout_spec.compact {
         build_compact_editor(&ctx, look, menu_layer)
     } else {
-        build_wide_editor(&ctx, look, layout_spec.content_width, menu_layer)
+        build_wide_editor(&ctx, look, menu_layer)
     };
     let footer = layout_footer(look);
 
-    Some(vec![preview, body, footer])
+    let mut out = vec![preview, body];
+    if let Some(msg) = state.visible_status_banner() {
+        out.push(inline_status_banner(look, msg));
+    }
+    out.push(footer);
+    Some(out)
 }
 
-fn build_wide_editor(
-    ctx: &EditorContext<'_>,
-    look: &KylverLook,
-    content_width: f32,
-    menu_layer: &mut Vec<El>,
-) -> El {
-    let col_gap = if content_width < 680.0 { 12.0 } else { 20.0 };
+fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let col_gap = if ctx.content_width < 680.0 {
+        10.0
+    } else {
+        20.0
+    };
     let zones_col = col()
         .key("bar-zones-column")
-        .min_w(128.0)
-        .max_w(210.0)
-        .grow(0.85)
+        .min_w(118.0)
+        .max_w(200.0)
+        .grow(0.8)
         .gap(8.0)
         .child(column_heading(look, "ZONES"))
         .child(zones_list(ctx, look, false));
 
     let list_col = col()
         .key("bar-widgets-column")
-        .min_w(180.0)
+        .min_w(206.0)
         .grow(1.8)
         .gap(8.0)
         .child(active_zone_header(ctx, look, menu_layer))
@@ -126,7 +132,7 @@ fn build_wide_editor(
 
     let editor_col = col()
         .key("bar-selected-column")
-        .min_w(224.0)
+        .min_w(198.0)
         .max_w(350.0)
         .grow(1.25)
         .gap(8.0)
@@ -182,21 +188,43 @@ fn column_heading(look: &KylverLook, title: impl Into<String>) -> El {
 }
 
 fn zones_list(ctx: &EditorContext<'_>, look: &KylverLook, compact: bool) -> El {
-    let mut container = if compact {
-        row()
+    if !compact {
+        return col()
             .key("bar-zones-list")
             .w_full()
             .min_w(0.0)
-            .flex_wrap()
-            .gap(6.0)
-    } else {
-        col().key("bar-zones-list").w_full().min_w(0.0).gap(4.0)
-    };
-
-    for zone in BarZone::ALL {
-        container = container.child(zone_selector_item(ctx, look, zone, compact));
+            .gap(4.0)
+            .children(
+                BarZone::ALL
+                    .into_iter()
+                    .map(|zone| zone_selector_item(ctx, look, zone, false)),
+            );
     }
-    container
+
+    if ctx.content_width >= 560.0 {
+        return compact_zones_row(ctx, look, &BarZone::ALL).key("bar-zones-list");
+    }
+
+    // Balance five zones into 3 + 2 equal-width rows so the last zone is never orphaned.
+    col()
+        .key("bar-zones-list")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(compact_zones_row(ctx, look, &BarZone::ALL[..3]))
+        .child(compact_zones_row(ctx, look, &BarZone::ALL[3..]))
+}
+
+fn compact_zones_row(ctx: &EditorContext<'_>, look: &KylverLook, zones: &[BarZone]) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .children(zones.iter().map(|&zone| {
+            zone_selector_item(ctx, look, zone, true)
+                .grow(1.0)
+                .min_w(0.0)
+        }))
 }
 
 struct ZoneItemStyle {
@@ -368,26 +396,33 @@ fn handle_zone_key(s: &mut SettingsState, zone: BarZone, ev: &KeyEvent, tx: &mut
 
 fn active_zone_header(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
     let entries = ctx.layout.zone(ctx.active_zone);
-    let count_word = if entries.len() == 1 {
-        "WIDGET"
+    let heading = if !ctx.compact && ctx.content_width < 620.0 {
+        format!(
+            "{} \u{00B7} {}",
+            ctx.active_zone.label().to_ascii_uppercase(),
+            entries.len()
+        )
     } else {
-        "WIDGETS"
+        let count_word = if entries.len() == 1 {
+            "WIDGET"
+        } else {
+            "WIDGETS"
+        };
+        format!(
+            "{} \u{00B7} {} {count_word}",
+            ctx.active_zone.label().to_ascii_uppercase(),
+            entries.len()
+        )
     };
-    let heading = format!(
-        "{} \u{00B7} {} {count_word}",
-        ctx.active_zone.label().to_ascii_uppercase(),
-        entries.len()
-    );
     row()
         .key(format!("bar-zone-header-{}", ctx.active_zone.key()))
         .w_full()
         .min_w(0.0)
-        .min_h(32.0)
-        .flex_wrap()
-        .gap(8.0)
+        .h(32.0)
+        .gap(6.0)
         .justify_between()
         .items_center()
-        .child(column_heading(look, heading))
+        .child(column_heading(look, heading).shrink().min_w(0.0))
         .child(add_widget_control(ctx, look, menu_layer))
 }
 
@@ -536,8 +571,8 @@ fn active_widget_list(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
     let active_drag = ctx.state.bar_widget_drag.active.as_ref();
     let selected_id = ctx.selected_widget.as_ref().map(|(_, id)| id.as_str());
     for (idx, widget_id) in entries.iter().enumerate() {
-        let ext = ctx.state.extensions.iter().find(|e| e.id == *widget_id);
-        let ext_label = ext.map_or(widget_id.as_str(), |e| e.name.as_str());
+        let has_ext = ctx.state.extensions.iter().any(|e| e.id == *widget_id);
+        let ext_label = ctx.state.bar_widget_label(widget_id);
         let selected = selected_id == Some(widget_id.as_str());
         let is_this_dragging =
             ctx.dragging && active_drag.is_some_and(|a| a.widget_id == *widget_id);
@@ -548,7 +583,7 @@ fn active_widget_list(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
                 zone,
                 idx,
                 widget_id,
-                ext_label,
+                ext_label: &ext_label,
                 total: entries.len(),
                 selected,
                 is_this_dragging,
@@ -564,9 +599,10 @@ fn active_widget_list(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
                 idx,
                 total: entries.len(),
                 widget_id,
-                ext_label,
-                has_ext: ext.is_some(),
+                ext_label: &ext_label,
+                has_ext,
                 inline: true,
+                stack_position: false,
             };
             card = card.child(selected_widget_editor(ctx.state, look, spec, menu_layer));
         }
@@ -593,8 +629,8 @@ fn build_editor_panel(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
     let Some((idx, widget_id)) = ctx.selected_widget.as_ref() else {
         return empty_selected_editor(look, zone);
     };
-    let ext = ctx.state.extensions.iter().find(|e| e.id == *widget_id);
-    let ext_label = ext.map_or(widget_id.as_str(), |e| e.name.as_str());
+    let has_ext = ctx.state.extensions.iter().any(|e| e.id == *widget_id);
+    let ext_label = ctx.state.bar_widget_label(widget_id);
     selected_widget_editor(
         ctx.state,
         look,
@@ -603,12 +639,40 @@ fn build_editor_panel(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
             idx: *idx,
             total,
             widget_id,
-            ext_label,
-            has_ext: ext.is_some(),
+            ext_label: &ext_label,
+            has_ext,
             inline: false,
+            stack_position: ctx.content_width < 760.0,
         },
         menu_layer,
     )
+}
+
+fn inline_status_banner(look: &KylverLook, message: &str) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let fill = kit.alpha(c.bg_accent, 0.12);
+    let ink = readable_accent_ink(look, c.bg_base, fill, c.text_accent);
+    row()
+        .key("bar-layout-status")
+        .role("status")
+        .w_full()
+        .min_w(0.0)
+        .mt(12.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(8.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(fill)
+        .border(1.0, kit.alpha(c.bg_accent, 0.45))
+        .child(look.icon_el(IconName::Info, 14.0, ink))
+        .child(
+            text(message.to_owned())
+                .font(row_desc_font(look))
+                .color(ink)
+                .wrap(),
+        )
 }
 
 fn layout_footer(look: &KylverLook) -> El {

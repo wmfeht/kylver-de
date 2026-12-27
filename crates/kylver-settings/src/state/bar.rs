@@ -101,18 +101,22 @@ impl SettingsState {
         self.extensions
             .iter()
             .find(|ext| ext.id == widget_id)
-            .map_or_else(|| widget_id.to_owned(), |ext| ext.name.clone())
+            .map(|ext| ext.name.clone())
+            .or_else(|| builtin_bar_widget_label(widget_id).map(str::to_owned))
+            .unwrap_or_else(|| widget_id.to_owned())
     }
 
     #[must_use]
     pub fn active_bar_zone(&self, layout: &BarLayoutConfig, query: &SearchQuery) -> BarZone {
         let current = self.bar_widget_drag.selected_zone;
-        if query.is_empty() || zone_visible_for_query(current, layout.zone(current), query) {
+        if query.is_empty()
+            || zone_visible_for_query(current, layout.zone(current), &self.extensions, query)
+        {
             return current;
         }
         BarZone::ALL
             .into_iter()
-            .find(|&zone| zone_visible_for_query(zone, layout.zone(zone), query))
+            .find(|&zone| zone_visible_for_query(zone, layout.zone(zone), &self.extensions, query))
             .unwrap_or(current)
     }
 
@@ -171,10 +175,12 @@ impl SettingsState {
     }
 
     fn widget_name_matches(&self, widget_id: &str, query: &SearchQuery) -> bool {
-        self.extensions
-            .iter()
-            .find(|ext| ext.id == widget_id)
-            .is_some_and(|ext| query.matches_text(&ext.name))
+        builtin_bar_widget_label(widget_id).is_some_and(|label| query.matches_text(label))
+            || self
+                .extensions
+                .iter()
+                .find(|ext| ext.id == widget_id)
+                .is_some_and(|ext| query.matches_text(&ext.name))
     }
 
     pub fn select_bar_zone(&mut self, zone: BarZone) {
@@ -292,6 +298,32 @@ impl SettingsState {
             ZoneEditMeta::new(zone, widget_id, LayoutEditVerb::Reordered),
             |layout, id| layout.move_in_zone(zone, id, delta),
         )
+    }
+
+    #[must_use]
+    pub fn move_widget_in_zone_with_focus(
+        &mut self,
+        zone: BarZone,
+        widget_id: &str,
+        delta: isize,
+    ) -> Option<&'static str> {
+        if !self.move_widget_in_zone(zone, widget_id, delta) {
+            return None;
+        }
+        let layout = self.effective_bar_layout();
+        let entries = layout.zone(zone);
+        if entries.len() <= 1 {
+            return None;
+        }
+        let trimmed = widget_id.trim();
+        let pos = entries.iter().position(|id| id == trimmed)?;
+        if delta < 0 && pos == 0 {
+            Some("bar-selected-move-down")
+        } else if delta > 0 && pos + 1 == entries.len() {
+            Some("bar-selected-move-up")
+        } else {
+            None
+        }
     }
 
     pub fn move_widget_to_zone(&mut self, widget_id: &str, target: BarZone) -> bool {
@@ -443,6 +475,28 @@ fn drag_activated(active: &ActiveBarWidgetDrag, pointer_window: [f32; 2]) -> boo
 
 fn ghost_moved(previous: [f32; 2], next: [f32; 2]) -> bool {
     (previous[0] - next[0]).abs() > 0.25 || (previous[1] - next[1]).abs() > 0.25
+}
+
+#[must_use]
+pub(crate) fn builtin_bar_widget_label(widget_id: &str) -> Option<&'static str> {
+    match widget_id {
+        "kylver.workspaces" => Some("Workspaces"),
+        "kylver.clock" => Some("Clock"),
+        "kylver.capture" => Some("Capture"),
+        "kylver.indicators" => Some("Status Indicators"),
+        "kylver.stay-awake" => Some("Stay Awake"),
+        "kylver.perf" => Some("Performance"),
+        "kylver.media" => Some("Media Player"),
+        "kylver.tray" => Some("System Tray"),
+        "kylver.keyboard-layout" => Some("Keyboard Layout"),
+        "kylver.bluetooth" => Some("Bluetooth"),
+        "kylver.audio" => Some("Audio"),
+        "kylver.network" => Some("Network"),
+        "kylver.notifications" => Some("Notifications"),
+        "kylver.power" => Some("Power"),
+        "kylver.monitor" => Some("Monitor"),
+        _ => None,
+    }
 }
 
 struct ZoneEditMeta<'a> {

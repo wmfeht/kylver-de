@@ -276,18 +276,27 @@ const RESET_BAR_META: SearchMeta = SearchMeta::new(
 
 #[must_use]
 pub(crate) fn zone_visible_for_search(zone: BarZone, entries: &[String], needle: &str) -> bool {
-    zone_visible_for_query(zone, entries, &SearchQuery::parse(needle))
+    zone_visible_for_query(zone, entries, &[], &SearchQuery::parse(needle))
 }
 
 #[must_use]
 pub(crate) fn zone_visible_for_query(
     zone: BarZone,
     entries: &[String],
+    extensions: &[crate::host::ExtensionSettingsDescriptor],
     query: &SearchQuery,
 ) -> bool {
     ZONE_META.matches(query)
         || query.matches_text(zone.label())
-        || entries.iter().any(|id| query.matches_text(id))
+        || entries.iter().any(|id| {
+            query.matches_text(id)
+                || crate::state::builtin_bar_widget_label(id)
+                    .is_some_and(|label| query.matches_text(label))
+                || extensions
+                    .iter()
+                    .find(|ext| ext.id == *id)
+                    .is_some_and(|ext| query.matches_text(&ext.name))
+        })
 }
 
 pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset defaults restore confirm cancel";
@@ -319,7 +328,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     let layout = state.effective_bar_layout();
     BarZone::ALL
         .into_iter()
-        .any(|zone| zone_visible_for_query(zone, layout.zone(zone), query))
+        .any(|zone| zone_visible_for_query(zone, layout.zone(zone), &state.extensions, query))
 }
 
 fn output_matches(state: &SettingsState, query: &SearchQuery) -> bool {

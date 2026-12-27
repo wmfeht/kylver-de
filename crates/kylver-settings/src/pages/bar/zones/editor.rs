@@ -24,6 +24,7 @@ pub(super) struct SelectedEditorSpec<'a> {
     pub ext_label: &'a str,
     pub has_ext: bool,
     pub inline: bool,
+    pub stack_position: bool,
 }
 
 pub(super) fn selected_widget_editor(
@@ -183,44 +184,26 @@ fn editor_move_zone_block(
 
 fn editor_position_block(look: &KylverLook, spec: &SelectedEditorSpec<'_>) -> El {
     let c = &look.kit.c;
-    let zone = spec.zone;
-    let idx = spec.idx;
     let total = spec.total;
-    let ext_label = spec.ext_label;
+    let idx = spec.idx;
+    let up_btn = position_move_button(look, spec, -1);
+    let down_btn = position_move_button(look, spec, 1);
 
-    let id_up = spec.widget_id.to_owned();
-    let up_btn = full_width_editor_button(
-        look,
-        EditorButtonSpec {
-            key: "bar-selected-move-up",
-            a11y_label: format!("Move {ext_label} up"),
-            text_label: "Move up",
-            icon: IconName::ChevronUp,
-            disabled: idx == 0,
-            danger: false,
-        },
-        move |s, _| {
-            let _ = s.move_widget_in_zone(zone, &id_up, -1);
-        },
-    )
-    .grow(1.0);
-
-    let id_down = spec.widget_id.to_owned();
-    let down_btn = full_width_editor_button(
-        look,
-        EditorButtonSpec {
-            key: "bar-selected-move-down",
-            a11y_label: format!("Move {ext_label} down"),
-            text_label: "Move down",
-            icon: IconName::ChevronDown,
-            disabled: idx + 1 >= total,
-            danger: false,
-        },
-        move |s, _| {
-            let _ = s.move_widget_in_zone(zone, &id_down, 1);
-        },
-    )
-    .grow(1.0);
+    let buttons = if spec.stack_position {
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(up_btn)
+            .child(down_btn)
+    } else {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(up_btn)
+            .child(down_btn)
+    };
 
     col()
         .w_full()
@@ -242,15 +225,44 @@ fn editor_position_block(look: &KylverLook, spec: &SelectedEditorSpec<'_>) -> El
                         .color(c.text_muted),
                 ),
         )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .flex_wrap()
-                .child(up_btn)
-                .child(down_btn),
-        )
+        .child(buttons)
+}
+
+fn position_move_button(look: &KylverLook, spec: &SelectedEditorSpec<'_>, delta: isize) -> El {
+    let zone = spec.zone;
+    let ext_label = spec.ext_label;
+    let is_up = delta < 0;
+    let btn_spec = EditorButtonSpec {
+        key: if is_up {
+            "bar-selected-move-up"
+        } else {
+            "bar-selected-move-down"
+        },
+        a11y_label: if is_up {
+            format!("Move {ext_label} up")
+        } else {
+            format!("Move {ext_label} down")
+        },
+        text_label: if is_up { "Move up" } else { "Move down" },
+        icon: if is_up {
+            IconName::ArrowUp
+        } else {
+            IconName::ArrowDown
+        },
+        disabled: if is_up {
+            spec.idx == 0
+        } else {
+            spec.idx + 1 >= spec.total
+        },
+        danger: false,
+    };
+    let id = spec.widget_id.to_owned();
+    full_width_editor_button(look, btn_spec, move |s, tx| {
+        if let Some(focus_key) = s.move_widget_in_zone_with_focus(zone, &id, delta) {
+            tx.focus(focus_key, true);
+        }
+    })
+    .grow(1.0)
 }
 
 fn editor_actions_block(look: &KylverLook, spec: &SelectedEditorSpec<'_>) -> El {
@@ -350,7 +362,7 @@ fn full_width_editor_button(
         .w_full()
         .min_w(0.0)
         .min_h(34.0)
-        .px(10.0)
+        .px(8.0)
         .py(6.0)
         .gap(6.0)
         .center()
