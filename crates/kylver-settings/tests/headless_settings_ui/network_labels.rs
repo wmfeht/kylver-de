@@ -201,6 +201,33 @@ fn network_qualifies_connect_and_disconnect_actions_by_target_and_restores_focus
     assert_passphrase_cancel_restores_focus(&mut rt);
 }
 
+fn rect_within(inner: [f32; 4], outer: [f32; 4]) -> bool {
+    let eps = 0.5;
+    inner[0] >= outer[0] - eps
+        && inner[0] + inner[2] <= outer[0] + outer[2] + eps
+        && inner[1] >= outer[1] - eps
+        && inner[1] + inner[3] <= outer[1] + outer[3] + eps
+}
+
+fn assert_details_trailing_chevron(els: &[rune::ElementInfo], details_btn: [f32; 4], ctx: &str) {
+    let details_label = els
+        .iter()
+        .find(|el| el.text.as_deref() == Some("Details") && rect_within(el.rect, details_btn))
+        .unwrap_or_else(|| panic!("{ctx}: missing Details label"))
+        .rect;
+    let trailing_icon = els.iter().find(|el| {
+        el.text.is_none()
+            && el.rect[2] > 0.0
+            && el.rect[2] < details_btn[2]
+            && el.rect[0] >= details_label[0] + details_label[2] - 0.5
+            && rect_within(el.rect, details_btn)
+    });
+    assert!(
+        trailing_icon.is_some(),
+        "{ctx}: expected trailing chevron to the right of Details label"
+    );
+}
+
 #[test]
 fn network_passphrase_layout_fits_wide_and_compact_viewports_and_both_corner_styles() {
     for roundness in [1.0_f32, 0.0_f32] {
@@ -243,6 +270,11 @@ fn network_passphrase_layout_fits_wide_and_compact_viewports_and_both_corner_sty
             assert_within_container(cancel_btn, pass_row, &format!("{ctx} cancel_btn"));
             assert_within_container(join_btn, pass_row, &format!("{ctx} join_btn"));
             assert_within_container(vpn_btn, vpn_card, &format!("{ctx} vpn_btn"));
+            assert_details_trailing_chevron(
+                &els,
+                rect_of("network-eth-details-toggle-0-enp4s0"),
+                &ctx,
+            );
 
             assert_eq!(
                 rt.inspect_state(|s| s.look.round(10.0)) == 0.0,

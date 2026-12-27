@@ -450,7 +450,7 @@ fn wifi_passphrase_field(state: &SettingsState, look: &KylverLook, ssid: &str) -
         .radius(look.round(8.0))
         .fill(look.fill.muted)
         .border(
-            if focused { 1.5 } else { 1.0 },
+            if focused { 2.0 } else { 1.0 },
             if focused {
                 c.border_focus
             } else {
@@ -610,30 +610,7 @@ pub(super) fn submit_wifi_passphrase(state: &mut SettingsState, ssid: &str) {
     }
 }
 
-fn connect_saved_wifi(state: &mut SettingsState, ssid: &str, uuid: &str, secured: bool) {
-    state.network_connect_profile(ssid, uuid, None);
-    let prompt_needed = secured
-        && state
-            .save_error
-            .as_deref()
-            .is_some_and(is_wifi_credentials_error);
-    if prompt_needed {
-        state.open_wifi_passphrase(ssid);
-    }
-}
-
-fn connect_wifi_network_tx(state: &mut SettingsState, ssid: &str, tx: &mut Tx) {
-    let was_open = state.wifi_passphrase_target_ssid.as_deref() == Some(ssid);
-    connect_wifi_network(state, ssid);
-    if !was_open && state.wifi_passphrase_target_ssid.as_deref() == Some(ssid) {
-        tx.focus(
-            format!("settings-text-{}", wifi_passphrase_draft_key(ssid)),
-            true,
-        );
-    }
-}
-
-pub(super) fn connect_wifi_network(state: &mut SettingsState, ssid: &str) {
+fn connect_wifi_network_with_focus(state: &mut SettingsState, ssid: &str, tx: Option<&mut Tx>) {
     let saved_uuid = saved_wifi_uuid(&state.network.saved_profiles, ssid).map(str::to_owned);
     let secured = state
         .network
@@ -642,13 +619,35 @@ pub(super) fn connect_wifi_network(state: &mut SettingsState, ssid: &str) {
         .iter()
         .filter(|ap| ap.ssid.trim() == ssid)
         .any(|ap| ap.secured);
-    if let Some(uuid) = saved_uuid {
-        connect_saved_wifi(state, ssid, &uuid, secured);
+    let needs_prompt = if let Some(uuid) = saved_uuid {
+        state.network_connect_profile(ssid, &uuid, None);
+        secured
+            && state
+                .save_error
+                .as_deref()
+                .is_some_and(is_wifi_credentials_error)
     } else if !secured {
         state.network_connect(ssid, None);
-    } else if state.wifi_passphrase_target_ssid.as_deref() != Some(ssid) {
-        state.open_wifi_passphrase(ssid);
+        false
+    } else {
+        state.wifi_passphrase_target_ssid.as_deref() != Some(ssid)
+    };
+    if needs_prompt {
+        if let Some(tx) = tx {
+            state.open_wifi_passphrase_with_focus(ssid, tx);
+        } else {
+            state.open_wifi_passphrase(ssid);
+        }
     }
+}
+
+fn connect_wifi_network_tx(state: &mut SettingsState, ssid: &str, tx: &mut Tx) {
+    connect_wifi_network_with_focus(state, ssid, Some(tx));
+}
+
+#[cfg(test)]
+pub(super) fn connect_wifi_network(state: &mut SettingsState, ssid: &str) {
+    connect_wifi_network_with_focus(state, ssid, None);
 }
 
 pub(super) fn disconnect_wifi_network(state: &mut SettingsState) {

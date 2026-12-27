@@ -716,7 +716,7 @@ fn ethernet_controls(look: &KylverLook, view: &EthernetRowView<'_>) -> El {
             "Details",
         )
         .a11y_label(format!("Details for {}", dev.iface))
-        .icon(chevron)
+        .trailing_icon(chevron)
         .build(look, move |s, _| s.toggle_disclosure(&disc_owned, expanded)),
     );
 
