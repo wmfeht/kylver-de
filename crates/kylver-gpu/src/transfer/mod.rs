@@ -6,6 +6,8 @@ mod context;
 mod context_images;
 mod context_init;
 mod damage;
+mod foreign_copy;
+mod image_caches;
 mod probe;
 mod staging;
 mod staging_alloc;
@@ -24,6 +26,9 @@ pub use context::{
     VulkanTransferContext,
 };
 pub use damage::{DamageAgeTracker, TransferRect};
+pub use foreign_copy::{
+    ForeignCopyError, ForeignCopyRequest, ForeignCopyResult, select_foreign_copy_linear_pitch,
+};
 pub use probe::{
     CrossGpuPresentationTier, CrossGpuProbeCaps, ZeroCopyVariant, choose_cross_gpu_tier,
 };
@@ -37,5 +42,7 @@ pub use staging::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_foreign_copy;
 #[cfg(test)]
 mod tests_hw;

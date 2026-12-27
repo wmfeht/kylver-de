@@ -4,6 +4,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
+use std::sync::Arc;
 
 use ash::vk;
 use tracing::debug;
@@ -138,7 +139,8 @@ impl ImportedClientTexture {
 
 #[derive(Debug)]
 pub struct DmabufImportCache {
-    entries: HashMap<ClientBufferId, ImportedClientTexture>,
+    entries: HashMap<ClientBufferId, Arc<ImportedClientTexture>>,
+    foreign_staging: HashMap<u64, Arc<ImportedClientTexture>>,
     next_generation: u64,
 }
 
@@ -153,6 +155,7 @@ impl DmabufImportCache {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            foreign_staging: HashMap::new(),
             next_generation: 1,
         }
     }
@@ -168,20 +171,54 @@ impl DmabufImportCache {
         }
 
         match self.entries.entry(id) {
-            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Occupied(entry) => Ok(&**entry.into_mut()),
             Entry::Vacant(slot) => {
                 let max_dim = ctx.device().limits().max_texture_dimension_2d;
                 let format_info = validate_dmabuf_desc(desc, max_dim)?;
                 let imported = import_dmabuf_texture(ctx, desc, format_info, self.next_generation)?;
                 self.next_generation = self.next_generation.wrapping_add(1).max(1);
-                Ok(slot.insert(imported))
+                Ok(&**slot.insert(Arc::new(imported)))
             }
         }
     }
 
+    pub fn bind_foreign_staging(
+        &mut self,
+        ctx: &VulkanHostContext,
+        (id, staging_gen_key): (ClientBufferId, u64),
+        desc: &ClientDmabufDesc<'_>,
+    ) -> Result<&ImportedClientTexture, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let tex = match self.foreign_staging.entry(staging_gen_key) {
+            Entry::Occupied(entry) => Arc::clone(entry.get()),
+            Entry::Vacant(slot) => {
+                let max_dim = ctx.device().limits().max_texture_dimension_2d;
+                let format_info = validate_dmabuf_desc(desc, max_dim)?;
+                let imported = import_dmabuf_texture(ctx, desc, format_info, self.next_generation)?;
+                self.next_generation = self.next_generation.wrapping_add(1).max(1);
+                Arc::clone(slot.insert(Arc::new(imported)))
+            }
+        };
+        let entry = self.entries.entry(id).insert_entry(tex);
+        Ok(&**entry.into_mut())
+    }
+
+    pub fn evict_foreign_staging(&mut self, staging_gen_keys: &[u64]) -> usize {
+        let mut evicted = 0;
+        for key in staging_gen_keys {
+            if let Some(removed) = self.foreign_staging.remove(key) {
+                self.entries.retain(|_, tex| !Arc::ptr_eq(tex, &removed));
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
     #[must_use]
     pub fn get(&self, id: ClientBufferId) -> Option<&ImportedClientTexture> {
-        self.entries.get(&id)
+        self.entries.get(&id).map(Arc::as_ref)
     }
 
     #[must_use]
@@ -197,11 +234,12 @@ impl DmabufImportCache {
     where
         F: FnMut(ClientBufferId, &ImportedClientTexture) -> bool,
     {
-        self.entries.retain(|&id, tex| predicate(id, tex));
+        self.entries.retain(|&id, tex| predicate(id, tex.as_ref()));
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.foreign_staging.clear();
     }
 
     #[must_use]

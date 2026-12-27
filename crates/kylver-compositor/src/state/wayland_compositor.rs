@@ -3,7 +3,10 @@
 use std::time::Instant;
 
 use smithay::{
-    backend::{allocator::dmabuf::Dmabuf, renderer::sync::Fence},
+    backend::{
+        allocator::{Buffer as _, dmabuf::Dmabuf},
+        renderer::sync::Fence,
+    },
     input::pointer::CursorImageStatus,
     reexports::wayland_server::{
         Client, DataInit, Dispatch, DisplayHandle, Resource,
@@ -260,9 +263,25 @@ impl DmabufHandler for KylverState {
     fn dmabuf_imported(
         &mut self,
         _global: &DmabufGlobal,
-        _dmabuf: Dmabuf,
+        dmabuf: Dmabuf,
         notifier: ImportNotifier,
     ) {
+        let fmt = dmabuf.format();
+        let allowed = crate::syncobj::dmabuf_format_allowed_for_import(
+            fmt.code as u32,
+            u64::from(fmt.modifier),
+            &self.render_sampleable_formats,
+            &self.allowed_secondary_scanout_formats,
+        );
+        if !allowed {
+            debug!(
+                fourcc = format_args!("{:#010x}", fmt.code as u32),
+                modifier = format_args!("{:#x}", u64::from(fmt.modifier)),
+                "rejecting dmabuf import outside R sampleable and active D scanout formats"
+            );
+            notifier.failed();
+            return;
+        }
         if notifier.successful::<Self>().is_err() {
             debug!("client disconnected before dmabuf import confirmation");
         }

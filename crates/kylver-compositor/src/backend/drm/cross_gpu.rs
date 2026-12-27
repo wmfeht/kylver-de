@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use std::{collections::HashMap, os::fd::OwnedFd, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    os::fd::{AsFd, OwnedFd},
+    sync::Arc,
+};
 
 use kylver_gpu::{
-    CrossGpuPresentationTier, CrossGpuStagingRing, DamageAgeTracker, TransferCopyMode,
-    VulkanTransferContext,
+    AcquireSyncHandle, ClientBufferId, CrossGpuPresentationTier, CrossGpuStagingRing,
+    DamageAgeTracker, ExplicitSyncPool, TransferCopyMode, VulkanTransferContext,
 };
 use smithay::backend::drm::{DrmNode, gbm::GbmFramebuffer};
 use tracing::{info, warn};
@@ -28,6 +32,11 @@ pub(super) struct CrossGpuOutputState<T = Arc<GbmFramebuffer>> {
     pub(super) damage_age: DamageAgeTracker,
     pub(super) last_copy_mode: Option<TransferCopyMode>,
     pub(super) pending_scanout_cache_clear: bool,
+    pub(super) pending_foreign_acquire_waits: Vec<AcquireSyncHandle>,
+    pub(super) pending_foreign_copy_sync_fds: Vec<OwnedFd>,
+    pub(super) pending_foreign_r_done_targets: Vec<(u64, usize)>,
+    pub(super) last_foreign_commits: HashMap<u64, (ClientBufferId, Option<u64>)>,
+    pub(super) logged_late_foreign_buffers: HashSet<ClientBufferId>,
 }
 
 impl<T> CrossGpuOutputState<T> {
@@ -38,6 +47,11 @@ impl<T> CrossGpuOutputState<T> {
             damage_age: DamageAgeTracker::new(),
             last_copy_mode: None,
             pending_scanout_cache_clear: false,
+            pending_foreign_acquire_waits: Vec::new(),
+            pending_foreign_copy_sync_fds: Vec::new(),
+            pending_foreign_r_done_targets: Vec::new(),
+            last_foreign_commits: HashMap::new(),
+            logged_late_foreign_buffers: HashSet::new(),
         }
     }
 
@@ -48,21 +62,69 @@ impl<T> CrossGpuOutputState<T> {
     }
 
     pub(super) fn clear(&mut self) {
-        self.clear_with_transfer(None);
+        let _ = self.clear_with_transfer(None);
     }
 
-    pub(super) fn clear_with_transfer(&mut self, transfer_ctx: Option<&mut VulkanTransferContext>) {
-        self.staging_ring.clear_with_transfer(transfer_ctx);
+    pub(super) fn clear_with_transfer(
+        &mut self,
+        transfer_ctx: Option<&mut VulkanTransferContext>,
+    ) -> Vec<u64> {
+        let evicted_foreign_keys = if let Some(tctx) = transfer_ctx {
+            let keys = tctx.clear_foreign_copy_pool();
+            self.staging_ring.clear_with_transfer(Some(tctx));
+            keys
+        } else {
+            self.staging_ring.clear_with_transfer(None);
+            Vec::new()
+        };
         self.render_fb_cache.clear();
         self.damage_age.invalidate_all();
         self.last_copy_mode = None;
         self.pending_scanout_cache_clear = true;
+        self.pending_foreign_acquire_waits.clear();
+        self.pending_foreign_copy_sync_fds.clear();
+        self.pending_foreign_r_done_targets.clear();
+        self.last_foreign_commits.clear();
+        self.logged_late_foreign_buffers.clear();
+        evicted_foreign_keys
+    }
+
+    pub(super) fn evict_foreign_surface_state(&mut self, pool_key: u64) {
+        self.last_foreign_commits.remove(&pool_key);
+        self.pending_foreign_r_done_targets
+            .retain(|&(k, _)| k != pool_key);
+    }
+
+    pub(super) fn prune_logged_late_foreign_buffers(&mut self, evicted: &[ClientBufferId]) {
+        for id in evicted {
+            self.logged_late_foreign_buffers.remove(id);
+        }
     }
 
     pub(super) fn prune_render_fb_cache(&mut self) {
         let ring = &self.staging_ring;
         self.render_fb_cache
             .retain(|&key, _| ring.contains_staging_key(key));
+    }
+}
+
+pub(super) fn cancel_pending_foreign_acquire_waits(
+    explicit_sync: &mut ExplicitSyncPool,
+    waits: &mut Vec<AcquireSyncHandle>,
+) {
+    for handle in waits.drain(..) {
+        explicit_sync.cancel_acquire(handle);
+    }
+}
+
+pub(super) fn drain_and_wait_foreign_copy_sync_fds(fds: &mut Vec<OwnedFd>) {
+    for fd in fds.drain(..) {
+        if let Err(err) = kylver_gpu::wait_sync_fd_blocking(fd.as_fd(), Some(500)) {
+            warn!(
+                error = %err,
+                "failed waiting on foreign copy completion sync_fd before render fallback"
+            );
+        }
     }
 }
 
@@ -175,6 +237,7 @@ pub(super) fn evict_secondary_staging_for_primary_gpu_lost(rt: &mut DrmRuntime) 
             }
         },
         |rt| {
+            let mut evicted_keys = Vec::new();
             let outputs = &mut rt.outputs;
             let gpus = &mut rt.gpus;
             for slot in outputs.values_mut().filter(|s| s.gpu_node != primary_node) {
@@ -182,22 +245,34 @@ pub(super) fn evict_secondary_staging_for_primary_gpu_lost(rt: &mut DrmRuntime) 
                     .get_mut(&slot.gpu_node)
                     .and_then(DrmGpuSlot::active_mut)
                     .and_then(|active| active.transfer_ctx.as_mut());
-                slot.cross_gpu.clear_with_transfer(tctx);
+                evicted_keys.extend(slot.cross_gpu.clear_with_transfer(tctx));
+            }
+            if !evicted_keys.is_empty() {
+                let _ = rt.scene.dmabuf_cache.evict_foreign_staging(&evicted_keys);
             }
         },
     );
 }
 
 fn clear_outputs_for_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
+    let mut evicted_keys = Vec::new();
     let outputs = &mut rt.outputs;
     let gpus = &mut rt.gpus;
+    let explicit_sync = &mut rt.explicit_sync;
     for slot in outputs.values_mut().filter(|s| s.gpu_node == gpu_node) {
+        cancel_pending_foreign_acquire_waits(
+            explicit_sync,
+            &mut slot.cross_gpu.pending_foreign_acquire_waits,
+        );
         let tctx = gpus
             .get_mut(&gpu_node)
             .and_then(DrmGpuSlot::active_mut)
             .and_then(|active| active.transfer_ctx.as_mut());
-        slot.cross_gpu.clear_with_transfer(tctx);
+        evicted_keys.extend(slot.cross_gpu.clear_with_transfer(tctx));
         slot.damage_tracker.invalidate_full();
+    }
+    if !evicted_keys.is_empty() {
+        let _ = rt.scene.dmabuf_cache.evict_foreign_staging(&evicted_keys);
     }
 }
 
@@ -218,9 +293,15 @@ pub(super) fn recover_secondary_gpu_device_lost(rt: &mut DrmRuntime, gpu_node: D
     };
     if let Some(mut old) = active.transfer_ctx.take() {
         old.mark_device_lost();
-        old.clear_imported_caches();
+        let evicted = old.clear_imported_caches();
         drop(old);
+        if !evicted.is_empty() {
+            let _ = rt.scene.dmabuf_cache.evict_foreign_staging(&evicted);
+        }
     }
+    let Some(active) = rt.gpu_active_mut(gpu_node) else {
+        return;
+    };
     let node_id = drm_node_id_from_drm_node(meta.render_node);
     match kylver_gpu::VulkanTransferContext::new_for_drm_node(node_id) {
         Ok(fresh) => {

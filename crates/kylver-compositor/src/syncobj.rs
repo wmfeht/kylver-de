@@ -1,14 +1,23 @@
 // SPDX-License-Identifier: MIT
 
 mod dmabuf;
+mod dmabuf_feedback;
 mod surface;
 pub use dmabuf::{
-    build_vulkan_dmabuf_feedback, vulkan_dmabuf_formats, vulkan_scanout_tranche_formats,
+    build_vulkan_dmabuf_feedback, default_feedback_fourccs, dmabuf_formats_to_pairs,
+    scanout_formats_to_pairs, vulkan_dmabuf_formats, vulkan_scanout_tranche_formats,
+};
+pub use dmabuf_feedback::{
+    SecondaryFeedbackContext, apply_surface_dmabuf_feedback,
+    apply_surface_dmabuf_feedback_to_states, apply_surface_feedback_plan, build_feedback_from_plan,
+    dmabuf_format_allowed_for_import, is_output_captured_for_feedback,
+    plan_secondary_scanout_feedback, revoke_surface_dmabuf_feedback,
 };
 pub use surface::{
-    clear_surface_sync_points, snapshot_surface_sync_points, surface_has_unsignaled_acquire_point,
-    surface_sync_points, take_release_point_preserving_acquire_from_states,
-    take_surface_sync_points, take_surface_sync_points_from_states,
+    DirectScanoutRelease, clear_surface_sync_points, snapshot_surface_sync_points,
+    surface_has_unsignaled_acquire_point, surface_sync_points,
+    take_release_point_preserving_acquire_from_states, take_surface_sync_points,
+    take_surface_sync_points_from_states,
 };
 mod release;
 pub use release::{PendingReleaseSync, PendingReleaseSyncQueue};

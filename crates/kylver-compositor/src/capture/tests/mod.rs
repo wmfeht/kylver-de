@@ -38,6 +38,7 @@ macro_rules! delegate_probe {
 
 mod clipboard;
 mod duplicate;
+mod encoder_selection;
 mod hdr;
 mod hdr_png_metadata;
 mod mirror;

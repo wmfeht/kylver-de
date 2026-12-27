@@ -101,6 +101,7 @@ pub(super) enum PresentedBuffer {
         _fb: Arc<GbmFramebuffer>,
         _overlay_fbs: Vec<Arc<GbmFramebuffer>>,
         _held_buffer: Option<RendererBuffer>,
+        release: crate::syncobj::DirectScanoutRelease,
     },
 }
 
@@ -156,6 +157,15 @@ impl PresentedFrame {
             PresentedBuffer::CompositedGbm { .. }
             | PresentedBuffer::CompositedDumb { .. }
             | PresentedBuffer::DirectScanout { .. } => None,
+        }
+    }
+
+    pub(super) fn drain_direct_scanout_release(&mut self) -> bool {
+        match &mut self.buffer {
+            PresentedBuffer::DirectScanout { release, .. } => release.signal_now(),
+            PresentedBuffer::CompositedGbm { .. }
+            | PresentedBuffer::CompositedRenderZeroCopy { .. }
+            | PresentedBuffer::CompositedDumb { .. } => false,
         }
     }
 }
@@ -474,6 +484,15 @@ impl DrmOutputSlot {
     pub(super) fn discard_pending_feedbacks(&mut self) {
         if let Some(frame) = self.pending_frame.as_mut() {
             let _ = frame.feedbacks.discard_in_place();
+        }
+    }
+
+    pub(super) fn drain_direct_scanout_releases(&mut self) {
+        if let Some(frame) = self.pending_frame.as_mut() {
+            let _ = frame.drain_direct_scanout_release();
+        }
+        if let Some(frame) = self.current_frame.as_mut() {
+            let _ = frame.drain_direct_scanout_release();
         }
     }
 
@@ -815,6 +834,10 @@ pub(super) struct DrmRuntime {
     pub(super) vt_switch_hdr_recovery_deadline: Option<Instant>,
     pub(super) last_empty_output_reprobe: Option<Instant>,
     pub(super) clamshell_disabled_outputs: HashSet<String>,
+    pub(super) surface_feedback_cache: HashMap<
+        smithay::reexports::wayland_server::backend::ObjectId,
+        super::dmabuf_feedback_sync::SurfaceFeedbackCacheKey,
+    >,
 }
 
 impl DrmRuntime {

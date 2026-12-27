@@ -273,6 +273,21 @@ pub(crate) fn query_transfer_format_features(
     TransferFormatFeatures::from_vk_features(features)
 }
 
+fn append_missing_linear_modifiers(
+    modifiers: &mut Vec<DrmFormatModifier>,
+    fourccs: &[u32],
+    linear_features: vk::FormatFeatureFlags,
+) {
+    for candidate in linear_drm_format_modifiers_from_features(fourccs, linear_features) {
+        let exists = modifiers.iter().any(|existing| {
+            existing.fourcc == candidate.fourcc && existing.modifier == DRM_FORMAT_MOD_LINEAR
+        });
+        if !exists {
+            modifiers.push(candidate);
+        }
+    }
+}
+
 #[expect(
     unsafe_code,
     reason = "querying Vulkan DRM format modifier properties requires unsafe vkGetPhysicalDeviceFormatProperties2 / vkGetPhysicalDeviceFormatProperties"
@@ -293,6 +308,19 @@ pub(super) fn query_drm_format_modifiers(
         for &(vk_format, fourccs) in PROBED_DRM_FORMATS {
             let raw_props = query_drm_modifier_properties(ash_instance, physical_device, vk_format);
             modifiers.extend(drm_format_modifiers_from_vk_props(fourccs, &raw_props));
+            // Ensure DRM_FORMAT_MOD_LINEAR is advertised whenever the driver supports linear
+            // sampling, so PRIME/offloaded clients can fall back to R-sampleable linear buffers.
+            if vk_format != vk::Format::R16G16B16A16_SFLOAT {
+                // SAFETY: `ash_instance` and `physical_device` are valid Vulkan handles.
+                let props = unsafe {
+                    ash_instance.get_physical_device_format_properties(physical_device, vk_format)
+                };
+                append_missing_linear_modifiers(
+                    &mut modifiers,
+                    fourccs,
+                    props.linear_tiling_features,
+                );
+            }
         }
     } else {
         for &(vk_format, fourccs) in PROBED_DRM_FORMATS {

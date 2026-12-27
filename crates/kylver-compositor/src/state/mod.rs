@@ -7,8 +7,10 @@ use std::{
     time::Instant,
 };
 
-use kylver_core::{CompositorState as CoreState, OutputId, Size, SpringReconciler, WindowId};
-use kylver_gpu::{CaptureDmabufFormat, ClientBufferId};
+use kylver_core::{
+    CompositorState as CoreState, DmabufFormatPair, OutputId, Size, SpringReconciler, WindowId,
+};
+use kylver_gpu::{CaptureDmabufFormat, ClientBufferId, ScanoutFormatModifier};
 use kylver_luau::{
     DecorationPluginRegistry, LayoutPluginRegistry, PluginWatcher, WorkflowRegistry,
 };
@@ -36,7 +38,7 @@ use smithay::{
         compositor::CompositorState,
         content_type::ContentTypeState,
         cursor_shape::CursorShapeManagerState,
-        dmabuf::{DmabufGlobal, DmabufState},
+        dmabuf::{DmabufFeedback, DmabufGlobal, DmabufState},
         drm_syncobj::{DrmSyncPointSource, DrmSyncobjState},
         foreign_toplevel_list::ForeignToplevelListState,
         fractional_scale::FractionalScaleManagerState,
@@ -320,6 +322,11 @@ pub struct KylverState {
     pub shm_state: ShmState,
     pub dmabuf_state: DmabufState,
     dmabuf_global: Option<DmabufGlobal>,
+    default_dmabuf_feedback: Option<DmabufFeedback>,
+    default_dmabuf_fourccs: HashSet<u32>,
+    render_sampleable_formats: Vec<DmabufFormatPair>,
+    allowed_secondary_scanout_formats: Vec<ScanoutFormatModifier>,
+    dmabuf_formats_gen: u64,
     capture_dmabuf_formats: Vec<CaptureDmabufFormat>,
     capture_dmabuf_dev_t: Option<u64>,
     pub drm_syncobj_state: Option<DrmSyncobjState>,
@@ -432,6 +439,7 @@ pub struct KylverState {
     next_client_buffer_id: u64,
     buffer_ids: HashMap<ObjectId, ClientBufferId>,
     evicted_client_buffers: Vec<ClientBufferId>,
+    evicted_foreign_copy_windows: Vec<u64>,
     pub terminal_cmd: String,
     overview_pan_drag: bool,
     pub(crate) overview_stash_hovered: bool,

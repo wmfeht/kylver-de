@@ -499,6 +499,7 @@ fn init_ipc_dmabuf_and_xwayland(
         Some(&initial_dmabuf_formats),
         Some(hw.dev.render_node.dev_id()),
     );
+    configure_recording_gpu_context(&mut display_ctx.state, &hw.dev, hw.panel_host.context());
     let primary_drm_fd = hw
         .dev
         .gpus
@@ -524,6 +525,28 @@ fn init_ipc_dmabuf_and_xwayland(
         dmabuf_advertised,
         syncobj_status,
     }
+}
+
+fn configure_recording_gpu_context(
+    state: &mut KylverState,
+    dev: &OpenedDrmDevice,
+    vulkan_ctx: &VulkanHostContext,
+) {
+    let is_nvidia = dev.gpus.get(&dev.primary_node).is_some_and(|slot| {
+        let driver = slot.meta.driver.as_str();
+        driver.eq_ignore_ascii_case("nvidia-drm") || driver.eq_ignore_ascii_case("nvidia")
+    });
+    let render_node_path = (dev.render_node != dev.primary_node)
+        .then(|| dev.render_node.dev_path())
+        .flatten();
+    state
+        .capture
+        .set_recording_gpu_context(crate::capture::RecordingGpuContext {
+            render_node_path,
+            is_nvidia,
+            is_software: vulkan_ctx.capabilities().is_software_rasterizer,
+            allow_nvenc: false,
+        });
 }
 
 fn init_libinput_for_seat(
@@ -788,13 +811,25 @@ fn build_and_prime_drm_runtime(
         vt_switch_hdr_recovery_deadline: None,
         last_empty_output_reprobe: None,
         clamshell_disabled_outputs: HashSet::new(),
+        surface_feedback_cache: HashMap::new(),
     };
-    disambiguate_all_connected_output_names(&mut rt);
-    super::cross_gpu::probe_all_active_secondary_gpu_tiers(&mut rt);
+    prime_drm_runtime(&mut rt, inputs.signal_watcher);
+
+    (
+        rt,
+        inputs.display_ctx.display,
+        inputs.display_ctx.listener,
+        inputs.display_ctx.socket_name,
+    )
+}
+
+fn prime_drm_runtime(rt: &mut DrmRuntime, signal_watcher: Arc<ShutdownSignalWatcher>) {
+    disambiguate_all_connected_output_names(rt);
+    super::cross_gpu::probe_all_active_secondary_gpu_tiers(rt);
     let validator_snapshot =
         std::rc::Rc::new(std::cell::RefCell::new(DrmValidatorSnapshot::default()));
     rt.validator_snapshot = Some(std::rc::Rc::clone(&validator_snapshot));
-    refresh_drm_validator_snapshot(&rt);
+    refresh_drm_validator_snapshot(rt);
     rt.state
         .output_management
         .set_validator(Some(build_drm_output_validator(std::rc::Rc::clone(
@@ -804,26 +839,19 @@ fn build_and_prime_drm_runtime(
         .set_hdr_capability_resolver(Some(build_drm_hdr_capability_resolver(std::rc::Rc::clone(
             &validator_snapshot,
         ))));
-    drain_pending_libinput_events(&mut rt);
-    let _ = poll_drm_logind(&mut rt, false, Instant::now());
-    flush_pending_drm_keyboard_leds(&mut rt);
-    sync_all_hw_cursors(&mut rt);
-    sync_drm_gamma_and_night_light(&mut rt);
+    drain_pending_libinput_events(rt);
+    let _ = poll_drm_logind(rt, false, Instant::now());
+    flush_pending_drm_keyboard_leds(rt);
+    sync_all_hw_cursors(rt);
+    sync_drm_gamma_and_night_light(rt);
 
-    if let Some(sig) = inputs.signal_watcher.drain_signal() {
+    if let Some(sig) = signal_watcher.drain_signal() {
         info!(
             signal = %sig,
             "received shutdown signal during startup; stopping DRM compositor"
         );
         rt.state.should_quit = true;
     }
-
-    (
-        rt,
-        inputs.display_ctx.display,
-        inputs.display_ctx.listener,
-        inputs.display_ctx.socket_name,
-    )
 }
 
 struct EventLoopInitOutcome {
@@ -1020,10 +1048,18 @@ pub(super) fn teardown_drm_session(mut bundle: DrmSessionBundle) {
     }
     bundle.rt.validator_snapshot = None;
     let loop_handle = bundle.rt.loop_handle.clone();
+    let mut evicted_staging_ids = Vec::new();
     for gpu_slot in bundle.rt.gpus.values_mut() {
         if let Some(active) = gpu_slot.active_mut() {
-            active.prepare_for_drop(&loop_handle);
+            evicted_staging_ids.extend(active.prepare_for_drop(&loop_handle));
         }
+    }
+    if !evicted_staging_ids.is_empty() {
+        let _ = bundle
+            .rt
+            .scene
+            .dmabuf_cache
+            .evict_foreign_staging(&evicted_staging_ids);
     }
     bundle.rt.pending_release_syncs.signal_all_and_clear();
     // 4. Drop control IPC server (flushes pending responses & removes socket) and Wayland listener.

@@ -377,10 +377,11 @@ fn import_dmabuf_fd_memory(
     unsafe_code,
     reason = "allocating a host-visible linear DMA-BUF exportable image on the display GPU requires unsafe ash calls"
 )]
-pub(super) fn allocate_exported_linear_image(
+pub(super) fn allocate_exported_linear_image_with_usage(
     ctx: &VulkanTransferContext,
     spec: LinearImageSpec,
     id: u64,
+    usage: vk::ImageUsageFlags,
 ) -> Result<(ExportedLinearImage, vk::Image, vk::DeviceMemory), GpuError> {
     let format_info = fourcc_to_client_format(spec.fourcc).ok_or_else(|| {
         GpuError::DmabufExport(format!("unsupported staging fourcc {:#x}", spec.fourcc))
@@ -403,13 +404,8 @@ pub(super) fn allocate_exported_linear_image(
         modifier: DRM_FORMAT_MOD_LINEAR,
         planes: &[],
     };
-    let mut info = base_image_info(
-        &desc,
-        format_info.vk_format,
-        tiling,
-        vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-    )
-    .push_next(&mut ext_mem);
+    let mut info =
+        base_image_info(&desc, format_info.vk_format, tiling, usage).push_next(&mut ext_mem);
     if tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
         info = info.push_next(&mut mod_info);
     }
@@ -439,6 +435,19 @@ pub(super) fn allocate_exported_linear_image(
         image,
         memory,
     ))
+}
+
+pub(super) fn allocate_exported_linear_image(
+    ctx: &VulkanTransferContext,
+    spec: LinearImageSpec,
+    id: u64,
+) -> Result<(ExportedLinearImage, vk::Image, vk::DeviceMemory), GpuError> {
+    allocate_exported_linear_image_with_usage(
+        ctx,
+        spec,
+        id,
+        vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT,
+    )
 }
 
 fn find_host_visible_memory_type(ctx: &VulkanTransferContext, bits: u32) -> Result<u32, GpuError> {

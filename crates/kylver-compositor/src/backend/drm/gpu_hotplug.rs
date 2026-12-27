@@ -546,14 +546,16 @@ fn teardown_secondary_gpu_to_dormant(
     if gpu_node == rt.primary_node {
         return;
     }
+    super::dmabuf_feedback_sync::revoke_all_surface_feedback_for_gpu(rt, gpu_node);
     teardown_gpu_outputs_for_removal(rt, gpu_node);
     if let Some(ref shared) = rt.validator_snapshot {
         let _ = evict_gpu_from_validator_snapshot(shared, gpu_node);
     }
     let loop_handle = rt.loop_handle.clone();
+    let mut evicted_staging_ids = Vec::new();
     if let Some(slot) = rt.gpus.get_mut(&gpu_node) {
         if let Some(active) = slot.active_mut() {
-            active.prepare_for_drop(&loop_handle);
+            evicted_staging_ids = active.prepare_for_drop(&loop_handle);
         }
         slot.state = DrmGpuLifecycle::Dormant {
             last_disconnected_at: Some(disconnected_at),
@@ -565,7 +567,14 @@ fn teardown_secondary_gpu_to_dormant(
             "secondary DRM GPU returned to Dormant state (zero open handles)"
         );
     }
+    if !evicted_staging_ids.is_empty() {
+        let _ = rt
+            .scene
+            .dmabuf_cache
+            .evict_foreign_staging(&evicted_staging_ids);
+    }
     refresh_drm_validator_snapshot(rt);
+    super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
 }
 
 fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
@@ -573,14 +582,16 @@ fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
         warn!(?gpu_node, "refusing to remove primary DRM GPU");
         return;
     }
+    super::dmabuf_feedback_sync::revoke_all_surface_feedback_for_gpu(rt, gpu_node);
     teardown_gpu_outputs_for_removal(rt, gpu_node);
     if let Some(ref shared) = rt.validator_snapshot {
         let _ = evict_gpu_from_validator_snapshot(shared, gpu_node);
     }
     let loop_handle = rt.loop_handle.clone();
+    let mut evicted_staging_ids = Vec::new();
     if let Some(mut slot) = rt.gpus.remove(&gpu_node) {
         if let Some(active) = slot.active_mut() {
-            active.prepare_for_drop(&loop_handle);
+            evicted_staging_ids = active.prepare_for_drop(&loop_handle);
         }
         info!(
             ?gpu_node,
@@ -588,7 +599,14 @@ fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
             "removed secondary DRM GPU cleanly"
         );
     }
+    if !evicted_staging_ids.is_empty() {
+        let _ = rt
+            .scene
+            .dmabuf_cache
+            .evict_foreign_staging(&evicted_staging_ids);
+    }
     refresh_drm_validator_snapshot(rt);
+    super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
 }
 
 fn handle_udev_changed(rt: &mut DrmRuntime, device_id: u64) {

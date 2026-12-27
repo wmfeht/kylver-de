@@ -52,6 +52,25 @@ pub(super) fn render_zero_copy_cross_gpu_frame(
     }
 }
 
+fn prepare_zero_copy_sync_handles(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    client_syncs: &[SurfaceSyncPoints],
+) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
+    let (mut acquire_waits, release_signal) = match prepare_sync_handles(rt, client_syncs) {
+        Ok(handles) => handles,
+        Err(err) => {
+            super::cross_gpu::cancel_pending_foreign_acquire_waits(
+                &mut rt.explicit_sync,
+                &mut slot.cross_gpu.pending_foreign_acquire_waits,
+            );
+            return Err(err);
+        }
+    };
+    acquire_waits.append(&mut slot.cross_gpu.pending_foreign_acquire_waits);
+    Ok((acquire_waits, release_signal))
+}
+
 fn render_zero_copy_display_allocated_frame(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -67,7 +86,7 @@ fn render_zero_copy_display_allocated_frame(
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
+    let (acquire_waits, release_signal) = prepare_zero_copy_sync_handles(rt, slot, &client_syncs)?;
     let (sync_outcome, damage_plan) = run_zero_copy_scene_pass(
         rt,
         slot,
@@ -81,6 +100,7 @@ fn render_zero_copy_display_allocated_frame(
         },
     )?;
     let r_done_fd = extract_r_done_fd(rt, sync_outcome, client_syncs);
+    super::foreign_surface_sync::flush_pending_foreign_r_done(rt, slot, r_done_fd.as_ref());
     submit_cross_gpu_display_flip(
         rt,
         slot,
@@ -204,7 +224,7 @@ fn render_zero_copy_render_allocated_frame(
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
+    let (acquire_waits, release_signal) = prepare_zero_copy_sync_handles(rt, slot, &client_syncs)?;
     let mut rendered = render_scene_into_staging_slot(
         rt,
         slot,
@@ -218,6 +238,11 @@ fn render_zero_copy_render_allocated_frame(
             wait_d_done_fd: lease.wait_d_done_fd,
         },
     )?;
+    super::foreign_surface_sync::flush_pending_foreign_r_done(
+        rt,
+        slot,
+        rendered.r_done_fd.as_ref(),
+    );
     let (staging_key, fb) =
         attach_render_zero_copy_fb(rt, slot, lease.slot_index, rendered.r_done_fd.as_ref())
             .inspect_err(|_| {

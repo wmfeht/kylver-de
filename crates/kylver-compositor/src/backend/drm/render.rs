@@ -42,11 +42,29 @@ fn take_all_removed_panel_ids(rt: &mut DrmRuntime) -> Vec<kylver_gpu::PanelId> {
         .collect()
 }
 
+fn prune_slot_foreign_state(
+    rt: &mut DrmRuntime,
+    evicted: &[ClientBufferId],
+    evicted_foreign_windows: &[u64],
+) {
+    if !evicted.is_empty() {
+        rt.scene.evict_client_buffers(evicted);
+    }
+    if evicted.is_empty() && evicted_foreign_windows.is_empty() {
+        return;
+    }
+    for slot in rt.outputs.values_mut() {
+        slot.cross_gpu.prune_logged_late_foreign_buffers(evicted);
+        for &pool_key in evicted_foreign_windows {
+            slot.cross_gpu.evict_foreign_surface_state(pool_key);
+        }
+    }
+}
+
 pub(super) fn drain_drm_evictions(rt: &mut DrmRuntime) -> bool {
     let evicted = rt.state.take_evicted_client_buffers();
-    if !evicted.is_empty() {
-        rt.scene.evict_client_buffers(&evicted);
-    }
+    let evicted_foreign_windows = rt.state.take_evicted_foreign_copy_windows();
+    prune_slot_foreign_state(rt, &evicted, &evicted_foreign_windows);
 
     let removed_panel_ids = take_all_removed_panel_ids(rt);
     for &removed_id in &removed_panel_ids {
@@ -58,18 +76,26 @@ pub(super) fn drain_drm_evictions(rt: &mut DrmRuntime) -> bool {
     }
 
     let panel_host = &rt.panel_host;
-    let (evicted_any, dead_ids) = super::gpu_state::drain_gpu_evictions(
-        &mut rt.gpus,
-        super::gpu_state::GpuEvictionBatch {
-            evicted_client_buffers: &evicted,
-            removed_panel_ids: &removed_panel_ids,
-        },
-        |panel_id| panel_host.panel(panel_id).is_some(),
-    );
+    let (evicted_any, dead_ids, evicted_foreign_staging_keys) =
+        super::gpu_state::drain_gpu_evictions(
+            &mut rt.gpus,
+            super::gpu_state::GpuEvictionBatch {
+                evicted_client_buffers: &evicted,
+                removed_panel_ids: &removed_panel_ids,
+                evicted_foreign_copy_windows: &evicted_foreign_windows,
+            },
+            |panel_id| panel_host.panel(panel_id).is_some(),
+        );
     if !dead_ids.is_empty() {
         rt.scene.evict_client_buffers(&dead_ids);
     }
-    evicted_any || !removed_panel_ids.is_empty()
+    if !evicted_foreign_staging_keys.is_empty() {
+        let _ = rt
+            .scene
+            .dmabuf_cache
+            .evict_foreign_staging(&evicted_foreign_staging_keys);
+    }
+    evicted_any || !removed_panel_ids.is_empty() || !evicted_foreign_windows.is_empty()
 }
 
 pub(super) fn maintain_drm_wgpu_and_sync(rt: &mut DrmRuntime) -> ReclaimReport {
@@ -115,6 +141,8 @@ pub(super) fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
         rt.mark_all_enabled_outputs_dirty();
     }
     sync_all_hw_cursors(rt);
+    super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
+    super::dmabuf_feedback_sync::sync_all_per_surface_dmabuf_feedback(rt);
 }
 
 pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
@@ -299,21 +327,20 @@ fn try_slot_direct_scanout_path(
     }
 }
 
-fn render_slot_composited_with_fallback(
+fn handle_cpu_fallback_frame(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
 ) -> bool {
+    super::cross_gpu::cancel_pending_foreign_acquire_waits(
+        &mut rt.explicit_sync,
+        &mut slot.cross_gpu.pending_foreign_acquire_waits,
+    );
+    super::cross_gpu::drain_and_wait_foreign_copy_sync_fds(
+        &mut slot.cross_gpu.pending_foreign_copy_sync_fds,
+    );
     let mut need_gpu_lost_recovery = false;
-    let mut handled = false;
-
-    if !rt.slot_uses_cpu_fallback(slot) {
-        let (dmabuf_handled, dmabuf_gpu_lost) = try_dmabuf_composited_path(rt, slot, ctx);
-        handled = dmabuf_handled;
-        need_gpu_lost_recovery = dmabuf_gpu_lost;
-    }
-
-    if !handled && let Err(err) = render_composited_cpu_fallback_frame_for_slot(rt, slot, ctx) {
+    if let Err(err) = render_composited_cpu_fallback_frame_for_slot(rt, slot, ctx) {
         if matches!(err, GpuError::DeviceLost) {
             need_gpu_lost_recovery = true;
         } else {
@@ -325,6 +352,28 @@ fn render_slot_composited_with_fallback(
             );
             schedule_modeset_retry_if_armed(slot, rt.session_active);
         }
+    }
+    super::foreign_surface_sync::flush_pending_foreign_r_done(rt, slot, None);
+    need_gpu_lost_recovery
+}
+
+fn render_slot_composited_with_fallback(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    ctx: CompositedRenderContext,
+) -> bool {
+    let mut need_gpu_lost_recovery = false;
+    let mut handled = false;
+
+    if !rt.slot_uses_cpu_fallback(slot) {
+        super::foreign_surface_sync::prepare_foreign_surfaces_for_slot(rt, slot);
+        let (dmabuf_handled, dmabuf_gpu_lost) = try_dmabuf_composited_path(rt, slot, ctx);
+        handled = dmabuf_handled;
+        need_gpu_lost_recovery = dmabuf_gpu_lost;
+    }
+
+    if !handled {
+        need_gpu_lost_recovery |= handle_cpu_fallback_frame(rt, slot, ctx);
     }
     need_gpu_lost_recovery
 }
@@ -448,6 +497,7 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
     let mut reset_vrr_ids: Vec<(OutputId, bool)> = Vec::new();
     for (&output_id, slot) in &mut rt.outputs {
         slot.discard_pending_feedbacks();
+        slot.drain_direct_scanout_releases();
         // Drop per-slot linear HDR scene target strictly BEFORE `rt.scene.reset_for_gpu_lost`
         // destroys the old `VkDevice`.
         slot.hdr_scene_target = None;

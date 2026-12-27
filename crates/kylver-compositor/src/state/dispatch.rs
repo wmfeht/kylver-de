@@ -648,6 +648,7 @@ impl KylverState {
 
     fn handle_post_dispatch_window_removed(&mut self, removed_id: WindowId) {
         self.unrouted_new_windows.remove(&removed_id);
+        self.evicted_foreign_copy_windows.push(removed_id.0);
         self.pending_compositor_resize_serial.remove(&removed_id);
         self.pending_resize_anchors.remove(&removed_id);
         self.image_capture.handle_window_removed(removed_id);

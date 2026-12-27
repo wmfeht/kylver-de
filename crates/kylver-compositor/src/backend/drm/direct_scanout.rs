@@ -850,8 +850,10 @@ fn finalize_direct_scanout_slot(
     done: FinalizedDirectScanout,
 ) {
     // Consume the snapshotted sync points now that Direct Scanout succeeded so they are never
-    // re-waited on a future composited frame.
-    let _ = take_surface_sync_points(&done.wl_surface);
+    // re-waited on a future composited frame. Move release_point into DirectScanoutRelease so
+    // it signals exactly once when the next VBlank retires this frame, on Drop, or on explicit drain.
+    let sync_points = take_surface_sync_points(&done.wl_surface);
+    let release = crate::syncobj::DirectScanoutRelease::new(sync_points.release_point);
 
     let feedbacks = PendingPresentationFeedbacks::collect_for_output(
         &rt.state,
@@ -887,6 +889,7 @@ fn finalize_direct_scanout_slot(
             _fb: done.fb,
             _overlay_fbs: done.held_overlay_fbs,
             _held_buffer: done.held_buffer,
+            release,
         },
         feedbacks,
         std::mem::take(&mut slot.rendered),

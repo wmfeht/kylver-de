@@ -310,34 +310,84 @@ fn hdr_png_modes_sdr_only_and_hdr_only() {
     assert!(!hdr_only_target.exists());
 }
 
+fn sample_ffmpeg_spec<'a>(
+    encoder: &'a str,
+    is_hdr10: bool,
+    display_min_nits: f32,
+    output_path: &'a Path,
+) -> FfmpegArgsSpec<'a> {
+    FfmpegArgsSpec {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        audio: CaptureAudioMode::None,
+        is_hdr10,
+        encoder,
+        vaapi_device: Some(Path::new("/dev/dri/renderD129")),
+        display_peak_nits: 1000.0,
+        display_min_nits,
+        max_fall_nits: 400.0,
+        output_path,
+    }
+}
+
+fn has_arg_pair(args: &[String], key: &str, value: &str) -> bool {
+    args.windows(2).any(|w| w == [key, value])
+}
+
+fn assert_hdr10_encoder_args(enc: &str, out: &Path) {
+    let args = build_ffmpeg_args(&sample_ffmpeg_spec(enc, true, 0.005, out), None);
+    let expected = [
+        ("-pixel_format", "x2bgr10le"),
+        ("-color_primaries", "bt2020"),
+        ("-color_trc", "smpte2084"),
+        ("-colorspace", "bt2020nc"),
+    ];
+    assert!(
+        expected.iter().all(|&(k, v)| has_arg_pair(&args, k, v))
+            && args.iter().any(|a| a.contains("out_color_matrix=bt2020")),
+        "{enc} missing HDR10 bt2020/x2bgr10le args"
+    );
+    if enc.ends_with("vaapi") {
+        assert!(args.iter().any(|a| a.contains("format=p010,hwupload")));
+    }
+    if enc == "libx265" {
+        let params = args
+            .iter()
+            .find(|a| a.contains("master-display="))
+            .expect("x265 master-display");
+        assert!(
+            params.contains("hdr-opt=1:repeat-headers=1")
+                && params.contains("max-cll=1000,400")
+                && params.contains("G(8500,39850)B(6550,2300)R(35400,14600)")
+        );
+    }
+}
+
 #[test]
-fn ffmpeg_args_build_sdr_bt709_and_hdr10_x2bgr10le_ladder() {
+fn ffmpeg_args_build_sdr_bt709_ladder() {
     let out = Path::new("/tmp/test.mp4");
     for enc in ["h264_nvenc", "h264_vaapi", "libx264"] {
-        let args = build_ffmpeg_args(
-            &FfmpegArgsSpec {
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                audio: CaptureAudioMode::None,
-                is_hdr10: false,
-                encoder: enc,
-                display_peak_nits: 1000.0,
-                display_min_nits: 0.0,
-                max_fall_nits: 400.0,
-                output_path: out,
-            },
-            None,
+        let args = build_ffmpeg_args(&sample_ffmpeg_spec(enc, false, 0.0, out), None);
+        let expected = [
+            ("-pixel_format", "rgba"),
+            ("-color_primaries", "bt709"),
+            ("-color_trc", "iec61966-2-1"),
+        ];
+        assert!(
+            expected.iter().all(|&(k, v)| has_arg_pair(&args, k, v))
+                && args.iter().any(|a| a.contains("out_color_matrix=bt709")),
+            "{enc} missing SDR bt709 args"
         );
-        assert!(args.windows(2).any(|w| w == ["-pixel_format", "rgba"]));
-        assert!(args.iter().any(|a| a.contains("out_color_matrix=bt709")));
-        assert!(args.windows(2).any(|w| w == ["-color_primaries", "bt709"]));
-        assert!(args.windows(2).any(|w| w == ["-color_trc", "iec61966-2-1"]));
         if enc == "h264_vaapi" {
             assert!(args.iter().any(|a| a.contains("format=nv12,hwupload")));
         }
     }
+}
 
+#[test]
+fn ffmpeg_args_build_hdr10_x2bgr10le_ladder() {
+    let out = Path::new("/tmp/test.mp4");
     for enc in [
         "hevc_nvenc",
         "hevc_vaapi",
@@ -345,64 +395,36 @@ fn ffmpeg_args_build_sdr_bt709_and_hdr10_x2bgr10le_ladder() {
         "av1_vaapi",
         "libx265",
     ] {
-        let args = build_ffmpeg_args(
-            &FfmpegArgsSpec {
-                width: 1920,
-                height: 1080,
-                fps: 60,
-                audio: CaptureAudioMode::None,
-                is_hdr10: true,
-                encoder: enc,
-                display_peak_nits: 1000.0,
-                display_min_nits: 0.005,
-                max_fall_nits: 400.0,
-                output_path: out,
-            },
-            None,
-        );
-        assert!(
-            args.windows(2).any(|w| w == ["-pixel_format", "x2bgr10le"]),
-            "{enc} must accept verbatim 4-bpp x2bgr10le"
-        );
-        assert!(args.iter().any(|a| a.contains("out_color_matrix=bt2020")));
-        assert!(args.windows(2).any(|w| w == ["-color_primaries", "bt2020"]));
-        assert!(args.windows(2).any(|w| w == ["-color_trc", "smpte2084"]));
-        assert!(args.windows(2).any(|w| w == ["-colorspace", "bt2020nc"]));
-        if enc.ends_with("vaapi") {
-            assert!(args.iter().any(|a| a.contains("format=p010,hwupload")));
-        }
-        if enc == "libx265" {
-            let params = args
-                .iter()
-                .find(|a| a.contains("master-display="))
-                .expect("x265 master-display");
-            assert!(params.contains("hdr-opt=1:repeat-headers=1"));
-            assert!(params.contains("max-cll=1000,400"));
-            assert!(params.contains("G(8500,39850)B(6550,2300)R(35400,14600)"));
-        }
+        assert_hdr10_encoder_args(enc, out);
     }
+}
 
-    assert_eq!(
-        select_hdr10_encoder_from_list("hevc_nvenc av1_nvenc libx265", true, true),
-        Some("hevc_nvenc")
-    );
-    assert_eq!(
-        select_hdr10_encoder_from_list("hevc_vaapi av1_vaapi libx265", false, true),
-        Some("hevc_vaapi")
-    );
-    assert_eq!(
-        select_hdr10_encoder_from_list("av1_nvenc libx265", true, false),
-        Some("av1_nvenc")
-    );
-    assert_eq!(
-        select_hdr10_encoder_from_list("av1_vaapi libx265", false, true),
-        Some("av1_vaapi")
-    );
-    assert_eq!(
-        select_hdr10_encoder_from_list("libx265", false, false),
-        Some("libx265")
-    );
-    assert_eq!(select_hdr10_encoder_from_list("libx264", true, true), None);
+#[test]
+fn hdr10_encoder_selection_ladder() {
+    let cases = [
+        (
+            "hevc_nvenc av1_nvenc libx265",
+            true,
+            true,
+            Some("hevc_nvenc"),
+        ),
+        (
+            "hevc_vaapi av1_vaapi libx265",
+            false,
+            true,
+            Some("hevc_vaapi"),
+        ),
+        ("av1_nvenc libx265", true, false, Some("av1_nvenc")),
+        ("av1_vaapi libx265", false, true, Some("av1_vaapi")),
+        ("libx265", false, false, Some("libx265")),
+        ("libx264", true, true, None),
+    ];
+    let actual: Vec<Option<&str>> = cases
+        .iter()
+        .map(|&(list, nv, va, _)| select_hdr10_encoder_from_list(list, nv, va))
+        .collect();
+    let expected: Vec<Option<&str>> = cases.iter().map(|&(_, _, _, exp)| exp).collect();
+    assert_eq!(actual, expected);
 }
 
 #[test]

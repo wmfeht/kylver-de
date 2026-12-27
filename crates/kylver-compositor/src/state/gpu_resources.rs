@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
-use kylver_core::{OutputId, WindowId};
+use kylver_core::{DmabufFormatPair, OutputId, WindowId};
 use kylver_gpu::{
     CaptureDmabufFormat, ClientBufferId, DrmFormatModifier, ScanoutFormatModifier,
     capture_dmabuf_formats_from_modifiers,
@@ -33,7 +33,10 @@ use crate::{
         GuardedSecurityContextSource, MAX_SECURITY_CONTEXT_LISTENERS,
         MAX_SECURITY_CONTEXT_LISTENERS_PER_CLIENT,
     },
-    syncobj::{SyncobjInitStatus, build_vulkan_dmabuf_feedback, evaluate_syncobj_readiness},
+    syncobj::{
+        SyncobjInitStatus, build_vulkan_dmabuf_feedback, default_feedback_fourccs,
+        dmabuf_formats_to_pairs, evaluate_syncobj_readiness,
+    },
     xwayland::ManagedWindow,
 };
 
@@ -232,6 +235,9 @@ impl KylverState {
         if formats.is_empty() {
             self.capture_dmabuf_formats.clear();
             self.capture_dmabuf_dev_t = None;
+            self.default_dmabuf_feedback = None;
+            self.default_dmabuf_fourccs.clear();
+            self.render_sampleable_formats.clear();
             if let Some(prev) = self.dmabuf_global.take() {
                 self.dmabuf_state
                     .destroy_global::<Self>(&self.display_handle, prev);
@@ -239,6 +245,10 @@ impl KylverState {
             debug!("skipping zwp_linux_dmabuf_v1 advertisement: no sampleable Vulkan formats");
             return false;
         }
+        self.default_dmabuf_fourccs = default_feedback_fourccs(&formats);
+        self.render_sampleable_formats = dmabuf_formats_to_pairs(&formats);
+        self.default_dmabuf_feedback = feedback.clone();
+        self.dmabuf_formats_gen = self.dmabuf_formats_gen.wrapping_add(1).max(1);
         self.capture_dmabuf_dev_t = main_device_rdev;
         info!(
             format_count = formats.len(),
@@ -249,6 +259,48 @@ impl KylverState {
         );
         self.init_dmabuf(formats, feedback.as_ref());
         true
+    }
+
+    #[must_use]
+    pub const fn default_dmabuf_feedback(&self) -> Option<&DmabufFeedback> {
+        self.default_dmabuf_feedback.as_ref()
+    }
+
+    #[must_use]
+    pub const fn default_dmabuf_fourccs(&self) -> &HashSet<u32> {
+        &self.default_dmabuf_fourccs
+    }
+
+    #[must_use]
+    pub fn render_sampleable_formats(&self) -> &[DmabufFormatPair] {
+        &self.render_sampleable_formats
+    }
+
+    #[must_use]
+    pub fn allowed_secondary_scanout_formats(&self) -> &[ScanoutFormatModifier] {
+        &self.allowed_secondary_scanout_formats
+    }
+
+    #[must_use]
+    pub const fn dmabuf_formats_gen(&self) -> u64 {
+        self.dmabuf_formats_gen
+    }
+
+    pub fn set_allowed_secondary_scanout_formats(&mut self, formats: Vec<ScanoutFormatModifier>) {
+        if self.allowed_secondary_scanout_formats != formats {
+            self.allowed_secondary_scanout_formats = formats;
+            self.dmabuf_formats_gen = self.dmabuf_formats_gen.wrapping_add(1).max(1);
+        }
+    }
+
+    pub fn set_dmabuf_validation_sets(
+        &mut self,
+        render_sampleable: Vec<DmabufFormatPair>,
+        secondary_scanout: Vec<ScanoutFormatModifier>,
+    ) {
+        self.render_sampleable_formats = render_sampleable;
+        self.allowed_secondary_scanout_formats = secondary_scanout;
+        self.dmabuf_formats_gen = self.dmabuf_formats_gen.wrapping_add(1).max(1);
     }
 
     #[must_use]
@@ -336,6 +388,10 @@ impl KylverState {
 
     pub fn take_evicted_client_buffers(&mut self) -> Vec<ClientBufferId> {
         std::mem::take(&mut self.evicted_client_buffers)
+    }
+
+    pub fn take_evicted_foreign_copy_windows(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.evicted_foreign_copy_windows)
     }
 
     #[must_use]

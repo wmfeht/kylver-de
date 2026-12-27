@@ -184,6 +184,25 @@ pub(super) fn execute_target_scene_pass(
     Ok((sync_outcome, damage_plan))
 }
 
+fn prepare_gpu_blit_sync_handles(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    client_syncs: &[SurfaceSyncPoints],
+) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
+    let (mut acquire_waits, release_signal) = match prepare_sync_handles(rt, client_syncs) {
+        Ok(handles) => handles,
+        Err(err) => {
+            super::cross_gpu::cancel_pending_foreign_acquire_waits(
+                &mut rt.explicit_sync,
+                &mut slot.cross_gpu.pending_foreign_acquire_waits,
+            );
+            return Err(err);
+        }
+    };
+    acquire_waits.append(&mut slot.cross_gpu.pending_foreign_acquire_waits);
+    Ok((acquire_waits, release_signal))
+}
+
 pub(super) fn render_gpu_blit_cross_gpu_frame(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -206,7 +225,7 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
+    let (acquire_waits, release_signal) = prepare_gpu_blit_sync_handles(rt, slot, &client_syncs)?;
 
     let rendered = render_scene_into_staging_slot(
         rt,
@@ -221,12 +240,47 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
             wait_d_done_fd: lease.wait_d_done_fd,
         },
     )?;
+    super::foreign_surface_sync::flush_pending_foreign_r_done(
+        rt,
+        slot,
+        rendered.r_done_fd.as_ref(),
+    );
+    copy_and_flip_gpu_blit_frame(
+        rt,
+        slot,
+        ctx,
+        (
+            (
+                (gpu_node, lease.slot_index),
+                (gbm_slot, fb_handle, slot_key),
+                output_u32,
+            ),
+            rendered,
+        ),
+    )
+}
+
+type GpuBlitFlipTarget = (
+    (DrmNode, usize),
+    (Slot<GbmBuffer>, framebuffer::Handle, u64),
+    (u32, u32),
+);
+
+fn copy_and_flip_gpu_blit_frame(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    ctx: CompositedRenderContext,
+    (((gpu_node, staging_idx), (gbm_slot, fb_handle, slot_key), output_u32), rendered): (
+        GpuBlitFlipTarget,
+        StagingRenderOutput,
+    ),
+) -> Result<(), CompositedFrameError> {
     let (d_done_fd, guard_fd) = execute_display_copy(
         rt,
         slot,
         DisplayCopyArgs {
             gpu_node,
-            staging_idx: lease.slot_index,
+            staging_idx,
             gbm_slot: &gbm_slot,
             slot_key,
             output_u32,
@@ -236,7 +290,7 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
     )?;
     slot.cross_gpu
         .staging_ring
-        .store_d_done_sync_fd(lease.slot_index, guard_fd);
+        .store_d_done_sync_fd(staging_idx, guard_fd);
     slot.cross_gpu
         .damage_age
         .record_write(slot_key, &rendered.frame_damage, output_u32);

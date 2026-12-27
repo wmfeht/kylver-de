@@ -104,12 +104,25 @@ pub struct CopyExecutionRequest<'a> {
     pub r_done_sync_fd: Option<OwnedFd>,
 }
 
-struct RecordedCopySpec<'a> {
-    src_image: vk::Image,
-    dst_image: vk::Image,
-    copy_mode: TransferCopyMode,
-    rects: &'a [TransferRect],
-    barriers: SlotCopyBarrierPlan,
+pub(super) struct RecordedCopySpec<'a> {
+    pub(super) src_image: vk::Image,
+    pub(super) dst_image: vk::Image,
+    pub(super) copy_mode: TransferCopyMode,
+    pub(super) rects: &'a [TransferRect],
+    pub(super) barriers: SlotCopyBarrierPlan,
+}
+
+pub(super) fn handle_unsubmitted_copy_cleanup<S, F>(
+    wait_sem: Option<S>,
+    export_fence: F,
+    destroy_sem: impl FnOnce(S),
+    return_fence: impl FnOnce(F),
+) {
+    // TEMPORARY SYNC_FD wait semaphore must be destroyed, never returned to the idle pool.
+    if let Some(sem) = wait_sem {
+        destroy_sem(sem);
+    }
+    return_fence(export_fence);
 }
 
 impl VulkanTransferContext {
@@ -138,17 +151,55 @@ impl VulkanTransferContext {
             external_qf,
             self.queue_family_index(),
         );
-        self.record_copy_commands(&RecordedCopySpec {
-            src_image,
-            dst_image,
-            copy_mode,
-            rects: req.damage_rects,
-            barriers,
-        })?;
+        self.record_copy_or_cleanup(
+            &RecordedCopySpec {
+                src_image,
+                dst_image,
+                copy_mode,
+                rects: req.damage_rects,
+                barriers,
+            },
+            wait_sem,
+            export_fence,
+        )?;
         self.finish_copy_submit(&req, wait_sem, export_fence)
     }
 
-    fn external_queue_family(&self) -> u32 {
+    pub(super) fn record_copy_or_cleanup(
+        &mut self,
+        spec: &RecordedCopySpec<'_>,
+        wait_sem: Option<vk::Semaphore>,
+        export_fence: vk::Fence,
+    ) -> Result<(), GpuError> {
+        if let Err(err) = self.record_copy_commands(spec) {
+            self.cleanup_unsubmitted_copy_sync(wait_sem, export_fence);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn cleanup_unsubmitted_copy_sync(
+        &mut self,
+        wait_sem: Option<vk::Semaphore>,
+        export_fence: vk::Fence,
+    ) {
+        let mut destroyed = None;
+        let mut returned = None;
+        handle_unsubmitted_copy_cleanup(
+            wait_sem,
+            export_fence,
+            |sem| destroyed = Some(sem),
+            |fence| returned = Some(fence),
+        );
+        if let Some(sem) = destroyed {
+            self.destroy_semaphore(sem);
+        }
+        if let Some(fence) = returned {
+            self.return_exportable_fence(fence);
+        }
+    }
+
+    pub(super) fn external_queue_family(&self) -> u32 {
         resolve_external_queue_family(self.supports_queue_family_foreign(), true)
     }
 
@@ -161,7 +212,7 @@ impl VulkanTransferContext {
         Ok((src_image, dst.raw_image(), dst.initialized))
     }
 
-    fn acquire_fence_or_cleanup_wait(
+    pub(super) fn acquire_fence_or_cleanup_wait(
         &mut self,
         wait_sem: Option<vk::Semaphore>,
     ) -> Result<vk::Fence, GpuError> {
@@ -182,22 +233,10 @@ impl VulkanTransferContext {
         wait_sem: Option<vk::Semaphore>,
         export_fence: vk::Fence,
     ) -> Result<(Option<OwnedFd>, Option<OwnedFd>), GpuError> {
-        let submit_res = self.submit_copy_command(wait_sem, export_fence);
-        if let Some(sem) = wait_sem {
-            let (res, outcome) = handle_temporary_sync_fd_submit(submit_res, sem, |_| {}, |_| {});
-            match outcome {
-                TemporarySemaphoreOutcome::ReturnedToPool => self.return_idle_semaphore(sem),
-                TemporarySemaphoreOutcome::DestroyedAfterSubmitFailure => {
-                    self.destroy_semaphore(sem);
-                }
-            }
-            res?;
-        } else {
-            submit_res?;
-        }
-        self.mark_scanout_initialized(req.scanout_slot_key);
-        let d_done_fd = self.export_fence_sync_fd(export_fence)?;
-        self.return_exportable_fence(export_fence);
+        let slot_key = req.scanout_slot_key;
+        let d_done_fd = finish_transfer_submit_and_export(self, wait_sem, export_fence, |ctx| {
+            ctx.mark_scanout_initialized(slot_key);
+        })?;
         let staging_dup = dup_optional_fd(d_done_fd.as_ref())?;
         Ok((d_done_fd, staging_dup))
     }
@@ -206,7 +245,7 @@ impl VulkanTransferContext {
         unsafe_code,
         reason = "importing a temporary SYNC_FD semaphore requires unsafe ash call"
     )]
-    fn import_temporary_wait_sync_fd(
+    pub(super) fn import_temporary_wait_sync_fd(
         &mut self,
         r_done_sync_fd: Option<OwnedFd>,
     ) -> Result<Option<vk::Semaphore>, GpuError> {
@@ -240,7 +279,7 @@ impl VulkanTransferContext {
         unsafe_code,
         reason = "recording transfer barriers and copy/blit commands requires unsafe ash calls"
     )]
-    fn record_copy_commands(&self, spec: &RecordedCopySpec<'_>) -> Result<(), GpuError> {
+    pub(super) fn record_copy_commands(&self, spec: &RecordedCopySpec<'_>) -> Result<(), GpuError> {
         let device = self.device();
         let cmd = self.command_buffer();
         // SAFETY: Command pool has RESET_COMMAND_BUFFER and previous submit completed.
@@ -287,7 +326,7 @@ impl VulkanTransferContext {
         unsafe_code,
         reason = "submitting transfer command buffer requires unsafe ash::Device::queue_submit"
     )]
-    fn submit_copy_command(
+    pub(super) fn submit_copy_command(
         &self,
         wait_sem: Option<vk::Semaphore>,
         export_fence: vk::Fence,
@@ -317,7 +356,10 @@ impl VulkanTransferContext {
         unsafe_code,
         reason = "exporting SYNC_FD from a Vulkan fence requires unsafe ash call"
     )]
-    fn export_fence_sync_fd(&self, fence: vk::Fence) -> Result<Option<OwnedFd>, GpuError> {
+    pub(super) fn export_fence_sync_fd(
+        &self,
+        fence: vk::Fence,
+    ) -> Result<Option<OwnedFd>, GpuError> {
         if !self.supports_sync_fd_fence() {
             // SAFETY: Fall back to waiting on fence when SYNC_FD fence export is unavailable.
             let _ = unsafe { self.device().wait_for_fences(&[fence], true, u64::MAX) };
@@ -343,7 +385,45 @@ impl VulkanTransferContext {
     }
 }
 
-fn dup_optional_fd(fd: Option<&OwnedFd>) -> Result<Option<OwnedFd>, GpuError> {
+pub(super) const fn should_return_export_fence(is_device_lost: bool) -> bool {
+    !is_device_lost
+}
+
+pub(super) fn finish_transfer_submit_and_export(
+    ctx: &mut VulkanTransferContext,
+    wait_sem: Option<vk::Semaphore>,
+    export_fence: vk::Fence,
+    on_submitted: impl FnOnce(&mut VulkanTransferContext),
+) -> Result<Option<OwnedFd>, GpuError> {
+    let submit_res = ctx.submit_copy_command(wait_sem, export_fence);
+    let res = if let Some(sem) = wait_sem {
+        let (res, outcome) = handle_temporary_sync_fd_submit(submit_res, sem, |_| {}, |_| {});
+        match outcome {
+            TemporarySemaphoreOutcome::ReturnedToPool => ctx.return_idle_semaphore(sem),
+            TemporarySemaphoreOutcome::DestroyedAfterSubmitFailure => ctx.destroy_semaphore(sem),
+        }
+        res
+    } else {
+        submit_res
+    };
+    if let Err(err) = res {
+        if should_return_export_fence(matches!(err, GpuError::DeviceLost)) {
+            ctx.return_exportable_fence(export_fence);
+        }
+        return Err(err);
+    }
+    on_submitted(ctx);
+    let d_done = ctx.export_fence_sync_fd(export_fence);
+    if d_done.is_err() && !matches!(d_done, Err(GpuError::DeviceLost)) {
+        ctx.wait_queue_idle_unless_lost();
+    }
+    if should_return_export_fence(ctx.is_device_lost()) {
+        ctx.return_exportable_fence(export_fence);
+    }
+    d_done
+}
+
+pub(super) fn dup_optional_fd(fd: Option<&OwnedFd>) -> Result<Option<OwnedFd>, GpuError> {
     let Some(fd) = fd else {
         return Ok(None);
     };
