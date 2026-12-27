@@ -211,11 +211,7 @@ impl OverviewSectionHeaderSpec {
         } else {
             rune::Color::WHITE
         };
-        if self.accent {
-            readable_foreground(look.text_accent, bg, extreme, MIN_CAPTION_TEXT_CONTRAST)
-        } else {
-            readable_foreground(look.text_strong, bg, extreme, MIN_CAPTION_TEXT_CONTRAST)
-        }
+        readable_foreground(look.text_strong, bg, extreme, MIN_CAPTION_TEXT_CONTRAST)
     }
 
     fn build_group(&self, look: &KylverLook) -> El {
@@ -248,7 +244,7 @@ impl OverviewSectionHeaderSpec {
     fn build_badge(&self, look: &KylverLook) -> Option<El> {
         let badge_text = format_section_badge_label(self.normalized_badge()?);
         let bg = opaque_color(look.bg_base);
-        if !self.accent {
+        if !self.accent && is_stash_count_badge(&badge_text) {
             let fg = readable_foreground(
                 look.text_base,
                 bg,
@@ -264,8 +260,13 @@ impl OverviewSectionHeaderSpec {
         }
         let (fill, border) = self.badge_colors(look);
         let badge_bg = composite_over(fill, bg);
+        let preferred_fg = if self.accent {
+            look.text_accent
+        } else {
+            look.text_base
+        };
         let fg = readable_foreground(
-            look.text_accent,
+            preferred_fg,
             badge_bg,
             look.text_strong,
             MIN_CAPTION_TEXT_CONTRAST,
@@ -281,6 +282,15 @@ impl OverviewSectionHeaderSpec {
             .child(text(badge_text).font(section_badge_style(look)).color(fg));
         Some(badge)
     }
+}
+
+fn is_stash_count_badge(badge: &str) -> bool {
+    let Some((count, unit)) = badge.trim().split_once(' ') else {
+        return false;
+    };
+    !count.is_empty()
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && (unit.eq_ignore_ascii_case("window") || unit.eq_ignore_ascii_case("windows"))
 }
 
 fn section_label_style(look: &KylverLook) -> TextStyle {

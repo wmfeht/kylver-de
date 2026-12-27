@@ -14,6 +14,8 @@ pub const MAX_OVERVIEW_CARD_SIZE: u32 = 400;
 pub const PROTECTED_PREVIEW_TITLE: &str = "Protected window";
 pub const FOCUSED_BADGE_LABEL: &str = "Focused";
 pub const MIN_CAPTION_TEXT_CONTRAST: f32 = 4.5;
+pub const CAPTION_AA_TARGET_CONTRAST: f32 = 5.5;
+pub const CAPTION_TITLE_TARGET_CONTRAST: f32 = 5.8;
 pub const MIN_CAPTION_NON_TEXT_CONTRAST: f32 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,9 +204,21 @@ pub fn caption_text_colors(look: &KylverLook, bg: Color) -> (Color, Color, Color
     } else {
         Color::WHITE
     };
-    let title_fg = readable_foreground(look.text_strong, bg, extreme, MIN_CAPTION_TEXT_CONTRAST);
-    let subtitle_fg = readable_foreground(look.text_base, bg, title_fg, MIN_CAPTION_TEXT_CONTRAST);
-    let focused_fg = readable_foreground(look.text_accent, bg, title_fg, MIN_CAPTION_TEXT_CONTRAST);
+    // Target extra headroom so 11 px regular AA pixels stay above 4.5:1 across fonts and presets.
+    let title_fg =
+        readable_foreground(look.text_strong, bg, extreme, CAPTION_TITLE_TARGET_CONTRAST);
+    let subtitle_fallback = if contrast_ratio(title_fg, bg) >= CAPTION_AA_TARGET_CONTRAST {
+        title_fg
+    } else {
+        extreme
+    };
+    let subtitle_fg = readable_foreground(
+        look.text_base,
+        bg,
+        subtitle_fallback,
+        CAPTION_AA_TARGET_CONTRAST,
+    );
+    let focused_fg = readable_foreground(look.text_accent, bg, extreme, CAPTION_AA_TARGET_CONTRAST);
     (title_fg, subtitle_fg, focused_fg)
 }
 
@@ -336,7 +350,7 @@ pub(crate) fn build_card_frame_el(
 
     if spec.protected {
         let (_, lock_color) = protected_preview_surface_and_icon(look);
-        let lock_size = (side * 0.14).clamp(24.0, 38.0);
+        let lock_size = (side * 0.11).clamp(20.0, 32.0);
         let lock_row = row().w_full().center().a11y_hidden().child(look.icon_el(
             IconName::Lock,
             lock_size,

@@ -50,18 +50,18 @@ fn opaque_caption_and_text_meet_wcag_aa_across_dark_light_and_all_presets() {
             let sub_cr = contrast_ratio(subtitle_fg, bg);
             let foc_cr = contrast_ratio(focused_fg, bg);
             assert!(
-                title_cr >= MIN_CAPTION_TEXT_CONTRAST,
-                "preset `{}` selected={selected} hovered={hovered} title contrast {title_cr:.2} < 4.5",
+                title_cr >= CAPTION_TITLE_TARGET_CONTRAST,
+                "preset `{}` selected={selected} hovered={hovered} title contrast {title_cr:.2} < {CAPTION_TITLE_TARGET_CONTRAST}",
                 preset.name
             );
             assert!(
-                sub_cr >= MIN_CAPTION_TEXT_CONTRAST,
-                "preset `{}` selected={selected} hovered={hovered} subtitle contrast {sub_cr:.2} < 4.5",
+                sub_cr >= CAPTION_AA_TARGET_CONTRAST,
+                "preset `{}` selected={selected} hovered={hovered} subtitle contrast {sub_cr:.2} < {CAPTION_AA_TARGET_CONTRAST}",
                 preset.name
             );
             assert!(
-                foc_cr >= MIN_CAPTION_TEXT_CONTRAST,
-                "preset `{}` selected={selected} hovered={hovered} focused contrast {foc_cr:.2} < 4.5",
+                foc_cr >= CAPTION_AA_TARGET_CONTRAST,
+                "preset `{}` selected={selected} hovered={hovered} focused contrast {foc_cr:.2} < {CAPTION_AA_TARGET_CONTRAST}",
                 preset.name
             );
             if selected {
@@ -306,4 +306,127 @@ fn square_mode_uses_zero_corner_radius_and_rounded_mode_uses_positive_radius() {
             }
         }
     }
+}
+
+fn has_badge_pill(instances: &[rune::render::Instance]) -> bool {
+    instances.iter().any(|inst| {
+        inst.params[1] == KIND_RECT
+            && (inst.rect[3] - 20.0).abs() < 0.5
+            && (inst.params[0] - 1.0).abs() < 0.25
+            && inst.border[3] > 0.2
+    })
+}
+
+fn color_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    (a[0] - b[0]).abs() < 1e-2 && (a[1] - b[1]).abs() < 1e-2 && (a[2] - b[2]).abs() < 1e-2
+}
+
+#[test]
+fn non_accent_origin_badge_stays_a_pill_and_active_title_uses_text_strong() {
+    let tokens = kylver_dark();
+    let look = KylverLook::from_tokens(&tokens);
+    let mut engine = SsdEngine::new(&tokens, 1);
+
+    let origin = OverviewSectionHeaderSpec {
+        label: "WORKSPACE 1".to_owned(),
+        badge: Some("ORIGIN".to_owned()),
+        width: 800,
+        accent: false,
+        is_empty_placeholder: false,
+    };
+    let stash = OverviewSectionHeaderSpec {
+        label: "STASH".to_owned(),
+        badge: Some("2 windows".to_owned()),
+        width: 800,
+        accent: false,
+        is_empty_placeholder: false,
+    };
+    let active = OverviewSectionHeaderSpec {
+        label: "WORKSPACE 2".to_owned(),
+        badge: Some("ACTIVE".to_owned()),
+        width: 800,
+        accent: true,
+        is_empty_placeholder: false,
+    };
+
+    let c_origin = engine.compile_overview_section(
+        OverviewSectionSpec::Header(&origin),
+        ThemeRef::new(&tokens, 1),
+    );
+    let c_stash = engine.compile_overview_section(
+        OverviewSectionSpec::Header(&stash),
+        ThemeRef::new(&tokens, 1),
+    );
+    let c_active = engine.compile_overview_section(
+        OverviewSectionSpec::Header(&active),
+        ThemeRef::new(&tokens, 1),
+    );
+
+    assert!(
+        has_badge_pill(&c_origin.instances),
+        "non-accent ORIGIN badge must render as a bordered 20 px pill"
+    );
+    assert!(
+        !has_badge_pill(&c_stash.instances),
+        "stash count badge must render as plain unboxed text"
+    );
+    assert!(
+        has_badge_pill(&c_active.instances),
+        "active badge must render as a bordered 20 px pill"
+    );
+
+    let strong_rgba = look.text_strong.premul_srgb(1.0);
+    let accent_rgba = look.text_accent.premul_srgb(1.0);
+    let active_heading_uses_strong = c_active.instances.iter().any(|inst| {
+        inst.params[1] != KIND_RECT && inst.rect[0] < 10.0 && color_eq(inst.fill, strong_rgba)
+    });
+    let active_heading_uses_accent = c_active.instances.iter().any(|inst| {
+        inst.params[1] != KIND_RECT && inst.rect[0] < 10.0 && color_eq(inst.fill, accent_rgba)
+    });
+    assert!(
+        active_heading_uses_strong,
+        "active section heading must use look.text_strong"
+    );
+    assert!(
+        !active_heading_uses_accent,
+        "active section heading must reserve accent strictly for the Active pill badge"
+    );
+}
+
+#[test]
+fn caption_width_quantization_aligns_with_272px_card_and_lock_icon_matches_mockup() {
+    assert_eq!(MIN_LABEL_WIDTH % LABEL_WIDTH_BUCKET_PX, 0);
+    assert_eq!(quantize_label_width(272), 272);
+    assert_eq!(quantize_label_width(256), 256);
+
+    let tokens = kylver_dark();
+    let mut engine = SsdEngine::new(&tokens, 1);
+    let protected = engine.compile_overview_card_frame(
+        &OverviewCardFrameSpec {
+            cell_size: 272,
+            protected: true,
+            ..OverviewCardFrameSpec::default()
+        },
+        ThemeRef::new(&tokens, 1),
+    );
+    let public = engine.compile_overview_card_frame(
+        &OverviewCardFrameSpec {
+            cell_size: 272,
+            protected: false,
+            ..OverviewCardFrameSpec::default()
+        },
+        ThemeRef::new(&tokens, 1),
+    );
+    let lock_inst = protected
+        .instances
+        .iter()
+        .find(|inst| inst.params[1] != KIND_RECT)
+        .expect("protected card must emit a lock icon glyph/image instance");
+    assert!(protected.instances.len() > public.instances.len());
+    assert!(
+        (26.0..=32.0).contains(&lock_inst.rect[2]) && (26.0..=32.0).contains(&lock_inst.rect[3]),
+        "272 px card lock icon should sit around 28-30 px, got {}x{}",
+        lock_inst.rect[2],
+        lock_inst.rect[3]
+    );
 }

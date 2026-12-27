@@ -41,7 +41,7 @@ use crate::overview_target::{
 pub const DEFAULT_LABEL_HEIGHT: u32 = 56;
 pub const MIN_LABEL_HEIGHT: u32 = 36;
 pub const MAX_LABEL_HEIGHT: u32 = 96;
-pub const MIN_LABEL_WIDTH: u32 = 120;
+pub const MIN_LABEL_WIDTH: u32 = 128;
 pub const MAX_LABEL_WIDTH: u32 = 420;
 pub const LABEL_WIDTH_BUCKET_PX: u32 = 16;
 

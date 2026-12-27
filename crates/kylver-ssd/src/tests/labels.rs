@@ -34,7 +34,7 @@ fn window_label_compiles_populates_atlas_buckets_width_and_invalidates_cache_key
 
     // Identical inputs and minor width jitter within the same 16px bucket stay cache-stable.
     let mut jittered = base_spec.clone();
-    jittered.max_width = 259; // still quantizes to 248
+    jittered.max_width = 259; // still quantizes to 256
     let second = engine.compile_window_label(&jittered, &tokens, 1);
     assert_eq!(second.width, first.width);
     assert_eq!(second.cache_key, first.cache_key);
@@ -68,7 +68,7 @@ fn window_label_compiles_populates_atlas_buckets_width_and_invalidates_cache_key
 
 fn assert_label_dimensions(first: &CompiledWindowLabel) {
     assert_eq!(first.width, quantize_label_width(263));
-    assert_eq!(first.width, 248);
+    assert_eq!(first.width, 256);
     assert_eq!(first.height, DEFAULT_LABEL_HEIGHT);
 }
 

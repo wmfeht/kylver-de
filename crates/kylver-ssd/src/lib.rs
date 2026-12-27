@@ -46,12 +46,12 @@ pub use label::{
     normalize_label_height, quantize_label_width,
 };
 pub use overview_card::{
-    CompiledOverviewCardFrame, DEFAULT_OVERVIEW_CARD_SIZE, FOCUSED_BADGE_LABEL,
-    MAX_OVERVIEW_CARD_SIZE, MIN_CAPTION_NON_TEXT_CONTRAST, MIN_CAPTION_TEXT_CONTRAST,
-    MIN_OVERVIEW_CARD_SIZE, OverviewCardFrameSpec, PROTECTED_PREVIEW_TITLE, blend_opaque,
-    caption_surface_and_border, caption_text_colors, composite_over, contrast_ratio,
-    normalize_card_frame_size, opaque_color, overview_card_frame_cache_key,
-    protected_preview_surface_and_icon, readable_foreground,
+    CAPTION_AA_TARGET_CONTRAST, CAPTION_TITLE_TARGET_CONTRAST, CompiledOverviewCardFrame,
+    DEFAULT_OVERVIEW_CARD_SIZE, FOCUSED_BADGE_LABEL, MAX_OVERVIEW_CARD_SIZE,
+    MIN_CAPTION_NON_TEXT_CONTRAST, MIN_CAPTION_TEXT_CONTRAST, MIN_OVERVIEW_CARD_SIZE,
+    OverviewCardFrameSpec, PROTECTED_PREVIEW_TITLE, blend_opaque, caption_surface_and_border,
+    caption_text_colors, composite_over, contrast_ratio, normalize_card_frame_size, opaque_color,
+    overview_card_frame_cache_key, protected_preview_surface_and_icon, readable_foreground,
 };
 pub use overview_filter::{
     CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_EMPTY_STATE_MAX_WIDTH,
