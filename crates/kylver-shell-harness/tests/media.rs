@@ -211,3 +211,104 @@ fn panel_names_and_centers_transport_controls_and_omits_empty_seek_header() {
     assert_eq!(track.rect[1], slider.rect[1]);
     assert_eq!(track.accessible_name.as_deref(), Some("Seek"));
 }
+
+fn v_center(el: &ElementInfo) -> f32 {
+    el.rect[1] + el.rect[3] / 2.0
+}
+
+#[test]
+fn bar_media_full_height_hit_area_accepts_edge_and_center_clicks() {
+    let mut h = media(FixtureProfile::Rich, BarEdge::Top, (1440.0, 900.0));
+    let elements = h.elements();
+    let anchor = element(&elements, "luau-bar-anchor:kylver.media");
+    let button = element(&elements, BUTTON);
+    assert_eq!(anchor.rect[1], 0.0);
+    assert_eq!(anchor.rect[3], 30.0);
+    assert_eq!(button.rect, anchor.rect);
+
+    let x = center(button);
+    for (y, expected_open) in [(2.0, true), (15.0, false), (28.0, true)] {
+        h.click_point(x, y);
+        let expected = if expected_open {
+            serde_json::json!("kylver.media")
+        } else {
+            serde_json::Value::Null
+        };
+        assert_eq!(
+            h.telemetry()["active_popout"],
+            expected,
+            "click at ({x}, {y}) expected active_popout={expected}"
+        );
+    }
+}
+
+#[test]
+fn panel_aligns_inline_seek_row_and_source_rows_and_falls_back_when_narrow() {
+    let mut h = media(FixtureProfile::Rich, BarEdge::Top, (1440.0, 900.0));
+    assert!(h.click_key(BUTTON));
+    h.settle();
+
+    let elements = h.elements();
+    let elapsed = element(&elements, "luau:kylver.media:media-seek-elapsed");
+    let slider = element(&elements, "luau:kylver.media:media-seek-slider");
+    let total = element(&elements, "luau:kylver.media:media-seek-total");
+    assert!(elapsed.rect[0] + elapsed.rect[2] <= slider.rect[0]);
+    assert!(slider.rect[0] + slider.rect[2] <= total.rect[0]);
+    assert!((v_center(elapsed) - v_center(slider)).abs() <= 0.5);
+    assert!((v_center(total) - v_center(slider)).abs() <= 0.5);
+
+    let spotify = element(&elements, "luau:kylver.media:media-source:spotify");
+    let firefox = element(&elements, "luau:kylver.media:media-source:firefox");
+    assert_eq!(spotify.rect[0], firefox.rect[0]);
+    assert_eq!(spotify.rect[2], firefox.rect[2]);
+    assert_eq!(spotify.rect[3], firefox.rect[3]);
+
+    h.hub()
+        .apply_theme_toml("[typography]\nbase_size = 22.0\n")
+        .expect("scale text");
+    h.settle();
+    let scaled = h.elements();
+    let scaled_elapsed = element(&scaled, "luau:kylver.media:media-seek-elapsed");
+    let scaled_slider = element(&scaled, "luau:kylver.media:media-seek-slider");
+    let scaled_total = element(&scaled, "luau:kylver.media:media-seek-total");
+    assert!(scaled_elapsed.rect[0] + scaled_elapsed.rect[2] <= scaled_slider.rect[0]);
+    assert!(scaled_slider.rect[0] + scaled_slider.rect[2] <= scaled_total.rect[0]);
+
+    let mut narrow = media(FixtureProfile::Rich, BarEdge::Top, (200.0, 720.0));
+    let mut config = narrow.hub().snapshot().config;
+    config.bar.layout = Some(BarLayoutConfig {
+        left: Vec::new(),
+        center_begin: Vec::new(),
+        center: vec!["kylver.media".to_owned()],
+        center_end: Vec::new(),
+        right: Vec::new(),
+    });
+    narrow.hub().set_config(config);
+    narrow.settle();
+    assert!(narrow.click_key(BUTTON));
+    narrow.settle();
+    let stacked = narrow.elements();
+    let stacked_slider = element(&stacked, "luau:kylver.media:media-seek-slider");
+    let stacked_elapsed = element(&stacked, "luau:kylver.media:media-seek-elapsed");
+    let stacked_total = element(&stacked, "luau:kylver.media:media-seek-total");
+    let _timestamps = element(&stacked, "luau:kylver.media:media-seek-timestamps");
+    assert!(stacked_slider.rect[1] + stacked_slider.rect[3] <= stacked_elapsed.rect[1]);
+    assert!((v_center(stacked_elapsed) - v_center(stacked_total)).abs() <= 0.5);
+    assert!(stacked_elapsed.rect[0] + stacked_elapsed.rect[2] <= stacked_total.rect[0]);
+}
+
+#[test]
+fn empty_media_ipc_open_does_not_mount_panel_and_clearing_players_closes_open_panel() {
+    let mut h = media(FixtureProfile::Rich, BarEdge::Top, (1440.0, 900.0));
+    assert!(h.click_key(BUTTON));
+    h.settle();
+    assert_eq!(h.telemetry()["active_popout"], "kylver.media");
+
+    h.trigger_event(
+        "media.changed",
+        serde_json::json!({ "players": [], "active": null }),
+    );
+    h.settle();
+    assert_eq!(h.telemetry()["active_popout"], serde_json::Value::Null);
+    assert!(h.element_rect(BUTTON).is_none());
+}

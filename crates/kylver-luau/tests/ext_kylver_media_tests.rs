@@ -286,7 +286,7 @@ fn ipc_commands_cover_status_transport_select_seek_validation_and_panel_toggle()
     ipc::check_transport(&mut mgr, &bridge);
     ipc::select_player(&mut mgr);
     ipc::check_seek_validation(&mut mgr, &bridge);
-    ipc::toggle_panel(&mut mgr);
+    ipc::toggle_panel(&mut mgr, &bridge);
 
     assert_clean(&mgr);
 }

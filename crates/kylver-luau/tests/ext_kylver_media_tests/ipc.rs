@@ -103,12 +103,25 @@ pub(super) fn check_seek_validation(mgr: &mut ExtensionManager, bridge: &MediaMo
     );
 }
 
-pub(super) fn toggle_panel(mgr: &mut ExtensionManager) {
-    // toggle IPC opens and closes panel cleanly.
+pub(super) fn toggle_panel(mgr: &mut ExtensionManager, bridge: &MediaMockBridge) {
     let tog1 = ipc_ok(mgr, "media", "toggle", vec![]);
     assert_eq!(tog1["ok"], json!(true));
     assert_eq!(tog1["open"], json!(true));
     let tog2 = ipc_ok(mgr, "media", "toggle", vec![]);
     assert_eq!(tog2["ok"], json!(true));
     assert_eq!(tog2["open"], json!(false));
+
+    {
+        let mut s = bridge.lock_state();
+        s.players.clear();
+        s.active_key = None;
+    }
+    let _ = mgr.deliver_event("media.changed", bridge.snapshot());
+    let empty_open = ipc_ok(mgr, "media", "open", vec![]);
+    assert_eq!(empty_open["ok"], json!(false));
+    assert_eq!(empty_open["open"], json!(false));
+    let empty_toggle = ipc_ok(mgr, "media", "toggle", vec![]);
+    assert_eq!(empty_toggle["ok"], json!(false));
+    assert_eq!(empty_toggle["open"], json!(false));
+    assert!(mgr.render_panel(EXT_ID, &dp1_panel()).is_none());
 }

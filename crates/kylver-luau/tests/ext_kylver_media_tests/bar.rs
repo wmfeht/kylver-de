@@ -65,7 +65,7 @@ pub(super) fn show_playing_track(mgr: &mut ExtensionManager, bridge: &MediaMockB
     else {
         panic!("expected media-marquee node in bar: {bar:?}");
     };
-    assert_eq!(text, "Midnight City  ·  M83");
+    assert_eq!(text, "Midnight City · M83");
     assert!(!paused, "marquee should run while playing normally");
     assert_eq!(*max_width, Some(180.0));
 }

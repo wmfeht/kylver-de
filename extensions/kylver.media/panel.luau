@@ -175,6 +175,20 @@ local function status_label(status: string?): string?
 	return nil
 end
 
+local function source_icon(player: MediaPlayer): string
+	local id = string.lower(table.concat({
+		player.key or "",
+		player.identity or "",
+		player.bus_name or "",
+	}, " "))
+	for _, needle in ipairs({ "firefox", "chromium", "chrome", "brave", "vivaldi", "zen", "librewolf", "edge" }) do
+		if string.find(id, needle, 1, true) ~= nil then
+			return "globe"
+		end
+	end
+	return "music"
+end
+
 local function render_album_art(art_url: string?): ViewNode
 	local source = Panel.sanitize_art_source(art_url)
 	if source ~= nil then
@@ -204,13 +218,17 @@ local function render_album_art(art_url: string?): ViewNode
 			key = "media-album-art-fallback-icon",
 			glyph = "󰝚",
 			size = 28,
-			color = "bar.fg",
-			opacity = 0.6,
+			color = "text.accent",
 		}),
 	})
 end
 
-local function render_seek_section(active: MediaPlayer, inner_w: number, opts: PanelRenderOpts?): ViewNode?
+local function render_seek_section(
+	active: MediaPlayer,
+	inner_w: number,
+	font_scale: number,
+	opts: PanelRenderOpts?
+): ViewNode?
 	local length_us = active.length_us
 	if length_us == nil or not is_finite_number(length_us) or length_us <= 0 then
 		return nil
@@ -226,6 +244,50 @@ local function render_seek_section(active: MediaPlayer, inner_w: number, opts: P
 		local now_ms = if opts ~= nil then opts.now_ms else nil
 		local pos_us = Panel.estimate_position_us(active, now_ms)
 		elapsed_s = math.clamp(math.floor(pos_us / 1000000), 0, length_s)
+	end
+
+	local time_gap = 8
+	local time_w = math.ceil((if length_s >= 3600 then 52 else 40) * font_scale)
+	local inline_slider_w = inner_w - 2 * time_w - 2 * time_gap
+	local elapsed_node = ui.text(Panel.format_duration(elapsed_s), {
+		key = "media-seek-elapsed",
+		width = if inline_slider_w >= 80 then time_w else nil,
+		align = "left",
+		font_family = "mono",
+		font_size = 11,
+		color = "text.base",
+	})
+	local total_node = ui.text(Panel.format_duration(length_s), {
+		key = "media-seek-total",
+		width = if inline_slider_w >= 80 then time_w else nil,
+		align = "right",
+		font_family = "mono",
+		font_size = 11,
+		color = "text.base",
+	})
+
+	if inline_slider_w >= 80 then
+		return ui.row({
+			key = "media-seek-section",
+			width = inner_w,
+			align = "center",
+			gap = time_gap,
+		}, {
+			elapsed_node,
+			ui.slider({
+				key = "media-seek-slider",
+				tooltip = "Seek",
+				width = inline_slider_w,
+				min = 0,
+				max = length_s,
+				step = 1,
+				value = elapsed_s,
+				disabled = not can_seek,
+				on_change = "seek_preview",
+				on_commit = "seek_commit",
+			}),
+			total_node,
+		})
 	end
 
 	return ui.col({
@@ -251,16 +313,8 @@ local function render_seek_section(active: MediaPlayer, inner_w: number, opts: P
 			align = "center",
 			justify = "space-between",
 		}, {
-			ui.text(Panel.format_duration(elapsed_s), {
-				key = "media-seek-elapsed",
-				font_size = 11,
-				opacity = 0.75,
-			}),
-			ui.text(Panel.format_duration(length_s), {
-				key = "media-seek-total",
-				font_size = 11,
-				opacity = 0.6,
-			}),
+			elapsed_node,
+			total_node,
 		}),
 	})
 end
@@ -286,6 +340,11 @@ function Panel.render(
 	local inner_w = if type(raw_ctx) == "table" and is_finite_number(raw_ctx.width) and raw_ctx.width > 0
 		then math.floor(raw_ctx.width)
 		else 290
+	local font_scale = if type(raw_ctx) == "table"
+			and is_finite_number(raw_ctx.font_scale)
+			and raw_ctx.font_scale > 0
+		then raw_ctx.font_scale
+		else 1.0
 
 	local playing = Panel.is_playing(active)
 	local toggle_label = if playing then "Pause" else "Play"
@@ -301,7 +360,9 @@ function Panel.render(
 			meta_children,
 			ui.text(title, {
 				key = "media-panel-title",
-				font_weight = "semibold",
+				font_size = 15,
+				font_weight = "bold",
+				color = "text.strong",
 				ellipsize = true,
 			})
 		)
@@ -311,7 +372,8 @@ function Panel.render(
 			meta_children,
 			ui.text(artist, {
 				key = "media-panel-artist",
-				opacity = 0.8,
+				font_size = 13,
+				color = "text.base",
 				ellipsize = true,
 			})
 		)
@@ -321,8 +383,8 @@ function Panel.render(
 			meta_children,
 			ui.text(album, {
 				key = "media-panel-album",
-				font_size = 11,
-				opacity = 0.6,
+				font_size = 12,
+				color = "text.base",
 				ellipsize = true,
 			})
 		)
@@ -346,7 +408,7 @@ function Panel.render(
 		}),
 	}
 
-	local seek_node = render_seek_section(active, inner_w, opts)
+	local seek_node = render_seek_section(active, inner_w, font_scale, opts)
 	if seek_node ~= nil then
 		table.insert(children, seek_node)
 	end
@@ -367,9 +429,10 @@ function Panel.render(
 				icon = "󰒮",
 				width = 36,
 				height = 36,
+				padding = 0,
+				font_size = 20,
 				variant = "ghost",
 				disabled = not can_prev,
-				opacity = if can_prev then 1.0 else 0.4,
 				tooltip = "Previous",
 				on_press = if can_prev then ui.action("previous") else nil,
 			}),
@@ -378,12 +441,14 @@ function Panel.render(
 				a11y_label = toggle_label,
 				label = "",
 				icon = if playing then "󰏤" else "󰐊",
-				width = 40,
+				width = 48,
 				height = 36,
+				font_size = 22,
 				variant = "primary",
+				bg = if can_toggle then "accent" else nil,
+				color = if can_toggle then "text.inverse" else nil,
 				active = playing,
 				disabled = not can_toggle,
-				opacity = if can_toggle then 1.0 else 0.4,
 				tooltip = toggle_label,
 				on_press = if can_toggle then ui.action("play_pause") else nil,
 			}),
@@ -394,9 +459,10 @@ function Panel.render(
 				icon = "󰒭",
 				width = 36,
 				height = 36,
+				padding = 0,
+				font_size = 20,
 				variant = "ghost",
 				disabled = not can_next,
-				opacity = if can_next then 1.0 else 0.4,
 				tooltip = "Next",
 				on_press = if can_next then ui.action("next") else nil,
 			}),
@@ -405,13 +471,6 @@ function Panel.render(
 
 	if #players > 1 then
 		table.insert(children, ui.separator({ key = "media-sources-sep" }))
-		table.insert(
-			children,
-			ui.section_header({
-				key = "media-sources-header",
-				title = "Sources",
-			})
-		)
 
 		local source_rows: { ViewNode } = {}
 		for _, player in ipairs(players) do
@@ -432,7 +491,7 @@ function Panel.render(
 					label = label,
 					subtitle = subtitle,
 					trailing_text = status_label(player.playback_status),
-					icon = if is_active then nil else "󰝚",
+					icon = source_icon(player),
 					checked = is_active,
 					on_press = ui.action("select_source", { key = player.key }),
 				})
@@ -442,10 +501,20 @@ function Panel.render(
 		table.insert(
 			children,
 			ui.col({
-				key = "media-sources",
+				key = "media-sources-section",
 				width = inner_w,
-				gap = 2,
-			}, source_rows)
+				gap = 4,
+			}, {
+				ui.section_header({
+					key = "media-sources-header",
+					title = "Sources",
+				}),
+				ui.col({
+					key = "media-sources",
+					width = inner_w,
+					gap = 2,
+				}, source_rows),
+			})
 		)
 	end
 
