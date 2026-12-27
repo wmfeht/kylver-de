@@ -1,69 +1,56 @@
 // SPDX-License-Identifier: MIT
 
-use std::borrow::Cow;
-
-use kylver_kit::{IconName, KylverLook};
+use kylver_kit::KylverLook;
 use kylver_services::{
-    DEFAULT_WORKSPACE_COUNT, EditorTarget, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT,
-    WorkspaceSwitchingMode, clamp_workspace_count,
+    DEFAULT_WORKSPACE_COUNT, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT, WorkspaceSwitchingMode,
+    clamp_workspace_count,
 };
 use kylver_tokens::{MAX_WINDOW_GAP, SpaceOverride};
-use rune::{El, Tx, col, row};
+use rune::{El, Tx, col, row, text};
 
 use crate::controls::{
-    ChoiceOption, ChoiceSpec, Range, RowSpec, action_button, choice_menu, group_card, icon_button,
-    keyed_number_stepper, option_row, section_heading, slider_field_el, switch_row,
+    Range, card_surface, group_card, keyed_number_stepper, option_row, readable_body_ink,
+    row_desc_font, row_title_font, section_heading, slider_field_el, switch_row,
 };
-use crate::pages::extensions::{format_layout_label, layout_target};
+use crate::pages::extensions::format_layout_label;
+use crate::pages::linked::trailing_icon_link_button;
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult, on_off, stepper_focus_key};
 use crate::state::{SettingsPage, SettingsState};
 
 mod preview;
 
-pub const SEARCH_KEYWORDS: &str = "windows workspaces tiling window layout layouts master dwindle scroll floating spacing gaps inner gap outer gap gapless margin padding workspace count slots number linked independent monitor switching sync advanced script edit folder extensions plugins bar widgets";
+pub const SEARCH_KEYWORDS: &str = "windows workspaces tiling window layout layouts master dwindle scroll floating spacing gaps inner gap outer gap gapless margin padding workspace count slots number linked independent monitor switching sync extensions";
 
 const WINDOW_LAYOUT_META: SearchMeta = SearchMeta::new(
     "windows-window-layout",
     "Window layout",
-    "Choose how tiled windows are arranged on the active workspace.",
-    "window layout layouts tiling active master dwindle scroll floating",
+    "Preview the active tiling layout and open its controls in Extensions.",
+    "window layout layouts tiling active current master dwindle scroll floating extensions",
 );
 const INNER_GAP_META: SearchMeta = SearchMeta::new(
     "window-inner-gap",
     "Inner gap",
-    "Spacing between adjacent tiled windows in pixels (0\u{2013}64 px; 0 px for gapless tiling).",
+    "Between tiled windows",
     "window spacing gaps inner gap gapless tiling padding pixels layout",
 );
 const OUTER_GAP_META: SearchMeta = SearchMeta::new(
     "window-outer-gap",
     "Outer gap",
-    "Spacing between tiled windows and screen edges in pixels (0\u{2013}64 px; 0 px for edge-to-edge tiling).",
+    "Between tiled windows and screen edges",
     "window spacing gaps outer gap gapless tiling margin edges pixels layout",
 );
 const WORKSPACE_COUNT_META: SearchMeta = SearchMeta::new(
     "windows-workspace-count",
-    "Workspaces",
-    "Number of persistent workspace slots (1\u{2013}10). Windows on higher workspaces remain accessible.",
+    "Workspace count",
+    "Keep 1\u{2013}10 persistent workspaces.",
     "workspaces workspace count slots number strip overview",
 );
 const WORKSPACE_SWITCH_META: SearchMeta = SearchMeta::new(
     "windows-workspace-switching",
     "Link workspaces across monitors",
-    "When enabled, switching workspaces moves all independent monitors to the same index together.",
+    "Switch all monitors to the same workspace number.",
     "workspaces workspace switching linked independent monitor per-monitor sync",
-);
-const ADVANCED_SCRIPTS_META: SearchMeta = SearchMeta::new(
-    "windows-advanced-scripts",
-    "Layout scripts & plugins",
-    "Manage installed layout plugins, per-workspace overrides, reload plugins, or edit layout.luau.",
-    "advanced scripts luau plugins extensions edit layout.luau layouts folder reload overrides layouts.toml",
-);
-const ADVANCED_BAR_META: SearchMeta = SearchMeta::new(
-    "windows-advanced-bar",
-    "Bar workspace widget",
-    "Place, reorder, or remove the Workspaces indicator in the status bar.",
-    "advanced bar widget widgets placement zones reorder",
 );
 
 const STATIC_METAS: &[SearchMeta] = &[
@@ -71,8 +58,6 @@ const STATIC_METAS: &[SearchMeta] = &[
     OUTER_GAP_META,
     WORKSPACE_COUNT_META,
     WORKSPACE_SWITCH_META,
-    ADVANCED_SCRIPTS_META,
-    ADVANCED_BAR_META,
 ];
 
 #[must_use]
@@ -100,9 +85,9 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             page: SettingsPage::Windows,
             destination: "Windows & Workspaces \u{00B7} Layout".into(),
             title: WINDOW_LAYOUT_META.label.to_owned(),
-            current_value: format_layout_label(&state.diagnostics.active_layout),
+            current_value: active_layout_label(state),
             scroll_key: format!("settings-row-{}", WINDOW_LAYOUT_META.id),
-            focus_key: "settings-choice-windows-active-layout-toggle".to_owned(),
+            focus_key: "windows-open-extensions".to_owned(),
         }));
     }
     if INNER_GAP_META.matches(query) {
@@ -162,9 +147,19 @@ fn gap_hit(meta: SearchMeta, value_px: f32, focus_key: &'static str) -> SearchRe
     })
 }
 
+fn active_layout_label(state: &SettingsState) -> String {
+    state
+        .resolve_active_layout_id()
+        .and_then(|id| state.layouts.iter().find(|l| l.id == id))
+        .map_or_else(
+            || format_layout_label(&state.diagnostics.active_layout),
+            |l| l.name.clone(),
+        )
+}
+
 fn layout_matches(state: &SettingsState, query: &SearchQuery) -> bool {
     let active_id = state.diagnostics.active_layout.as_str();
-    let active_label = format_layout_label(active_id);
+    let active_label = active_layout_label(state);
     if WINDOW_LAYOUT_META.matches_with(query, &[active_id, &active_label]) {
         return true;
     }
@@ -191,7 +186,7 @@ pub fn apply_window_outer_gap(state: &mut SettingsState, px: f64, _tx: &mut Tx) 
 }
 
 #[must_use]
-pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
+pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     let look = &state.look;
     let query = SearchQuery::parse(&state.search_query.text);
     let mut sections = SectionList {
@@ -202,7 +197,7 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     sections.push(
         "WINDOW LAYOUT",
         "windows-layout-section",
-        layout_section(state, &query, menu_layer),
+        layout_section(state, &query),
     );
     sections.push(
         "WINDOW SPACING",
@@ -213,11 +208,6 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         "WORKSPACES",
         "windows-workspaces-section",
         workspaces_section(state, &query),
-    );
-    sections.push(
-        "ADVANCED",
-        "windows-advanced-section",
-        advanced_section(state, &query),
     );
 
     sections.out
@@ -245,27 +235,16 @@ impl SectionList<'_> {
     }
 }
 
-fn layout_section(
-    state: &SettingsState,
-    query: &SearchQuery,
-    menu_layer: &mut Vec<El>,
-) -> Option<El> {
+fn layout_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
     if !layout_matches(state, query) {
         return None;
     }
     let look = &state.look;
-    let picker = layout_picker(state, menu_layer);
+    let c = &look.kit.c;
     let active_id = state.diagnostics.active_layout.as_str();
-    let active_label = format_layout_label(active_id);
+    let active_label = active_layout_label(state);
     let space = &state.theme_snapshot.tokens.space;
-    let gap_note = if space.inner_gap <= 0.0 && space.outer_gap <= 0.0 {
-        format!("{active_label} \u{00B7} Gapless")
-    } else {
-        format!(
-            "{active_label} \u{00B7} {:.0} px inner \u{00B7} {:.0} px outer",
-            space.inner_gap, space.outer_gap
-        )
-    };
+
     let preview_el = preview::layout_example(
         look,
         preview::LayoutPreviewSpec {
@@ -276,49 +255,58 @@ fn layout_section(
         },
     );
 
-    group_card(
+    let card_bg = card_surface(look);
+    let caption_ink = readable_body_ink(look, c.bg_base, card_bg, c.text_muted);
+    let title_ink = readable_body_ink(look, c.bg_base, card_bg, c.text_strong);
+
+    let label_block = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(120.0)
+        .gap(2.0)
+        .child(
+            text("Current layout")
+                .font(row_desc_font(look))
+                .color(caption_ink),
+        )
+        .child(
+            text(active_label)
+                .key("settings-row-title-windows-window-layout")
+                .font(row_title_font(look))
+                .color(title_ink)
+                .wrap(),
+        );
+
+    let leading = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(220.0)
+        .flex_wrap()
+        .gaps(12.0, look.space.xl)
+        .items_center()
+        .child(preview_el)
+        .child(label_block);
+
+    let open_btn = trailing_icon_link_button(
         look,
-        vec![
-            Some(option_row(look, WINDOW_LAYOUT_META.row_spec(), picker)),
-            Some(option_row(
-                look,
-                RowSpec::new("windows-layout-example", "Layout example", &gap_note),
-                preview_el,
-            )),
-        ],
-    )
-}
+        "windows-open-extensions".to_owned(),
+        "Open in Extensions",
+        |s, tx| s.open_active_layout_in_extensions(tx),
+    );
 
-fn layout_picker(state: &SettingsState, menu_layer: &mut Vec<El>) -> El {
-    let look = &state.look;
-    let active_layout = state.diagnostics.active_layout.clone();
-    let active_display = format_layout_label(&active_layout);
+    let content = row()
+        .key("settings-row-windows-window-layout")
+        .w_full()
+        .min_w(0.0)
+        .px(18.0)
+        .py(16.0)
+        .flex_wrap()
+        .gaps(12.0, look.space.xl)
+        .items_center()
+        .child(leading)
+        .child(open_btn);
 
-    let options: Vec<ChoiceOption> = state
-        .diagnostics
-        .available_layouts
-        .iter()
-        .map(|id| {
-            let layout_id = id.clone();
-            let selected = *id == active_layout;
-            ChoiceOption::new(format_layout_label(id), selected, move |s, _| {
-                s.set_layout(&layout_id);
-            })
-        })
-        .collect();
-
-    choice_menu(
-        state,
-        look,
-        ChoiceSpec {
-            id: Cow::Borrowed("windows-active-layout"),
-            title: Cow::Borrowed("Window layout"),
-            current: active_display,
-            disabled: options.is_empty(),
-            options,
-        },
-        menu_layer,
-    )
+    group_card(look, vec![Some(content)])
 }
 
 fn spacing_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
@@ -375,7 +363,7 @@ fn workspace_count_row(state: &SettingsState) -> El {
     let ctrl = keyed_number_stepper(
         look,
         "windows-workspace-count".to_owned(),
-        "Workspaces".to_owned(),
+        "Workspace count".to_owned(),
         f64::from(count),
         Range::new(
             f64::from(MIN_WORKSPACE_COUNT),
@@ -413,66 +401,4 @@ fn workspace_switching_row(state: &SettingsState) -> El {
             s.set_workspace_switching(mode);
         },
     )
-}
-
-fn advanced_section(state: &SettingsState, query: &SearchQuery) -> Option<El> {
-    let look = &state.look;
-    let mut rows = Vec::new();
-
-    if ADVANCED_SCRIPTS_META.matches(query) {
-        let edit_target = layout_target(state);
-        let folder_target = EditorTarget::Directory(state.diagnostics.layouts_dir.clone());
-        let controls = row()
-            .gaps(6.0, 8.0)
-            .flex_wrap()
-            .min_w(0.0)
-            .max_w_full()
-            .items_center()
-            .child(action_button(
-                look,
-                "windows-open-extensions".to_owned(),
-                "Open Extensions",
-                Some(IconName::ArrowRight),
-                false,
-                false,
-                |s, _| s.navigate_to(SettingsPage::Extensions),
-            ))
-            .child(action_button(
-                look,
-                "windows-edit-active-layout".to_owned(),
-                "Edit Active Layout",
-                Some(IconName::Code),
-                false,
-                false,
-                move |s, _| s.open_in_editor(&edit_target),
-            ))
-            .child(icon_button(
-                look,
-                "windows-open-layouts-folder".to_owned(),
-                "Open Layouts Folder",
-                IconName::FolderOpen,
-                false,
-                move |s, _| s.open_in_editor(&folder_target),
-            ));
-        rows.push(Some(option_row(
-            look,
-            ADVANCED_SCRIPTS_META.row_spec(),
-            controls,
-        )));
-    }
-
-    if ADVANCED_BAR_META.matches(query) {
-        let btn = action_button(
-            look,
-            "windows-open-bar".to_owned(),
-            "Open Bar",
-            Some(IconName::ArrowRight),
-            false,
-            false,
-            |s, _| s.navigate_to(SettingsPage::Bar),
-        );
-        rows.push(Some(option_row(look, ADVANCED_BAR_META.row_spec(), btn)));
-    }
-
-    group_card(look, rows)
 }

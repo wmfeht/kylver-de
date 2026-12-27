@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+use rune::Tx;
 use serde_json::Value;
 
-use super::SettingsState;
+use super::navigation::LinkReturnState;
+use super::{SettingRowLink, SettingsPage, SettingsState};
 use crate::host::ConfigFileKind;
 
 impl SettingsState {
@@ -50,6 +52,47 @@ impl SettingsState {
     pub fn select_layout_plugin(&mut self, id: &str) {
         self.collapsed_layout_search = None;
         self.selected_layout_id = Some(id.to_owned());
+    }
+
+    pub(crate) fn resolve_active_layout_id(&self) -> Option<String> {
+        let active = self.diagnostics.active_layout.as_str();
+        let slug = active.strip_prefix("kylver.").unwrap_or(active);
+        let prefixed = format!("kylver.{slug}");
+        self.layouts
+            .iter()
+            .find(|l| l.id == active || l.id == prefixed || l.id == slug)
+            .map(|l| l.id.clone())
+    }
+
+    pub fn open_active_layout_in_extensions(&mut self, tx: &mut Tx) {
+        let origin = SettingRowLink {
+            page: SettingsPage::Windows,
+            scroll_key: "settings-row-windows-window-layout",
+            focus_key: "windows-open-extensions",
+        };
+        let query = (!self.search_query.text.is_empty()).then(|| self.search_query.text.clone());
+        let scroll_offset = Some(self.page_bar.pos().offset[1].max(0.0));
+        if query.is_some() {
+            self.search_query.clear();
+        }
+        self.navigate_to(SettingsPage::Extensions);
+        self.nav.link_return = Some(LinkReturnState {
+            origin,
+            query,
+            scroll_offset,
+        });
+        if let Some(id) = self.resolve_active_layout_id() {
+            self.select_layout_plugin(&id);
+            let row_key = format!("layouts-row-{id}");
+            let focus_key = format!("layouts-select-{id}");
+            self.focus_revealed_row(row_key, focus_key, tx);
+        } else {
+            self.focus_revealed_row(
+                "layouts-reload-row".to_owned(),
+                "layouts-reload-button".to_owned(),
+                tx,
+            );
+        }
     }
 
     pub fn set_workspace_layout_assignment(&mut self, workspace: u32, layout_id: Option<&str>) {

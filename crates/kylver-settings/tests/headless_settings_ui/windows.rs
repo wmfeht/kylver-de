@@ -2,25 +2,107 @@
 
 use super::*;
 use kylver_services::WorkspaceSwitchingMode;
+use rune::Mods;
+
+fn element_by_key(rt: &Panel, key: &str) -> rune::ElementInfo {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element `{key}`"))
+}
+
+fn assert_has_keys(rt: &Panel, keys: &[&str]) {
+    for key in keys {
+        assert!(rt.runtime().find(key).is_some(), "missing key `{key}`");
+    }
+}
+
+fn assert_missing_keys(rt: &Panel, keys: &[&str]) {
+    for key in keys {
+        assert!(
+            rt.runtime().find(key).is_none(),
+            "unexpected key `{key}` must not render"
+        );
+    }
+}
+
+fn assert_has_texts(rt: &Panel, expected: &[&str]) {
+    let els = rt.runtime().elements();
+    for text in expected {
+        assert!(
+            els.iter().any(|e| e.text.as_deref() == Some(*text)),
+            "missing text `{text}`"
+        );
+    }
+}
+
+fn enabled_extensions_snapshot(rt: &mut Panel) -> Vec<(String, bool)> {
+    rt.inspect_state(|s| {
+        s.extensions
+            .iter()
+            .map(|e| (e.id.clone(), e.enabled))
+            .collect()
+    })
+}
+
+fn assert_master_drawer_expanded(rt: &mut Panel) {
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Extensions);
+    assert_eq!(
+        rt.inspect_state(|s| s.selected_layout_id.clone()),
+        Some("kylver.master".to_owned())
+    );
+    assert_has_keys(rt, &["layouts-drawer-kylver.master"]);
+    assert_missing_keys(rt, &["layouts-drawer-kylver.dwindle"]);
+    assert!(element_by_key(rt, "layouts-select-kylver.master").focused);
+}
+
+fn verify_return_shortcut(rt: &mut Panel, name: &str, ev: KeyEvent, saved_offset: f32) {
+    let _ = rt.key_event(ev, true, false);
+    step_expect_frame(rt, &format!("return via {name}"));
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Windows);
+    assert!(!rt.inspect_state(|s| s.should_close));
+    assert!(
+        element_by_key(rt, "windows-open-extensions").focused,
+        "{name} must restore focus to windows-open-extensions"
+    );
+    let restored_offset = rt.inspect_state(|s| s.page_bar.pos().offset[1]);
+    assert!(
+        (restored_offset - saved_offset).abs() <= 1.0,
+        "{name} must restore scroll offset {saved_offset}, got {restored_offset}"
+    );
+}
 
 #[test]
-fn windows_page_completes_all_four_tiling_tasks_without_editor_or_bar() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (SETTINGS_WIDTH, 1700.0));
+fn windows_page_shows_readonly_layout_preview_and_spacing_workspace_controls() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
     step_expect_frame(&mut rt, "windows initial");
 
-    click_control(
-        &mut rt,
-        "settings-choice-windows-active-layout-toggle",
-        "open window layout menu",
+    assert_has_keys(&rt, &["windows-layout-preview", "windows-open-extensions"]);
+    assert_has_texts(
+        &rt,
+        &[
+            "WINDOW LAYOUT",
+            "Current layout",
+            "Master Stack",
+            "WINDOW SPACING",
+            "Between tiled windows",
+            "Between tiled windows and screen edges",
+            "WORKSPACES",
+            "Workspace count",
+            "Keep 1\u{2013}10 persistent workspaces.",
+            "Switch all monitors to the same workspace number.",
+        ],
     );
-    click_control(
-        &mut rt,
-        "settings-choice-windows-active-layout-opt-1",
-        "select dwindle layout",
-    );
-    assert_eq!(
-        rt.inspect_state(|s| s.diagnostics.active_layout.clone()),
-        "kylver.dwindle"
+    assert_missing_keys(
+        &rt,
+        &[
+            "settings-choice-windows-active-layout-toggle",
+            "windows-edit-active-layout",
+            "windows-open-layouts-folder",
+            "windows-open-bar",
+            "windows-advanced-section",
+        ],
     );
 
     let _ = rt.update_state(|s, tx| {
@@ -37,63 +119,29 @@ fn windows_page_completes_all_four_tiling_tasks_without_editor_or_bar() {
         "windows-workspace-count-inc",
         "increase workspaces",
     );
-    assert_eq!(host.shell_config().workspace_count, 6);
-
     click_control(
         &mut rt,
         "settings-switch-windows-workspace-switching",
         "link workspaces across monitors",
     );
+    assert_eq!(host.shell_config().workspace_count, 6);
     assert_eq!(
         host.shell_config().workspace_switching,
         WorkspaceSwitchingMode::Linked
     );
-
-    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Windows);
     assert!(host.recorded_editor_opens().is_empty());
-    assert!(rt.runtime().live_only_warnings().is_empty());
 }
 
 #[test]
-fn windows_layout_example_updates_for_layouts_and_gaps() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (SETTINGS_WIDTH, 1200.0));
+fn windows_layout_preview_updates_for_layouts_and_gaps() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
 
-    for (layout_id, expected_label, inner, outer, expected_note) in [
-        (
-            "kylver.master",
-            "Master",
-            0.0,
-            0.0,
-            "Master \u{00B7} Gapless",
-        ),
-        (
-            "kylver.dwindle",
-            "Dwindle",
-            8.0,
-            16.0,
-            "Dwindle \u{00B7} 8 px inner \u{00B7} 16 px outer",
-        ),
-        (
-            "kylver.scroll",
-            "Scroll",
-            64.0,
-            64.0,
-            "Scroll \u{00B7} 64 px inner \u{00B7} 64 px outer",
-        ),
-        (
-            "kylver.floating",
-            "Floating",
-            10.0,
-            12.0,
-            "Floating \u{00B7} 10 px inner \u{00B7} 12 px outer",
-        ),
-        (
-            "custom.spiral",
-            "Custom.spiral",
-            4.0,
-            10.0,
-            "Custom.spiral \u{00B7} 4 px inner \u{00B7} 10 px outer",
-        ),
+    for (layout_id, expected_label, inner, outer) in [
+        ("kylver.master", "Master Stack", 0.0, 0.0),
+        ("kylver.dwindle", "Dwindle", 8.0, 16.0),
+        ("kylver.scroll", "Scroll", 64.0, 64.0),
+        ("kylver.floating", "Floating", 10.0, 12.0),
+        ("custom.spiral", "Custom.spiral", 4.0, 10.0),
     ] {
         let _ = rt.update_state(|s, tx| {
             pages::windows::apply_window_inner_gap(s, inner, tx);
@@ -102,66 +150,194 @@ fn windows_layout_example_updates_for_layouts_and_gaps() {
             true
         });
         step_expect_frame(&mut rt, &format!("preview {layout_id}"));
-        let els = rt.runtime().elements();
-        let preview = els
-            .iter()
-            .find(|e| e.key.as_deref() == Some("windows-layout-preview"))
-            .expect("layout preview element");
+        let preview = element_by_key(&rt, "windows-layout-preview");
         let label = preview.label.as_deref().unwrap_or("");
         assert!(
-            label.contains(expected_label),
-            "preview label `{label}` must contain `{expected_label}`"
+            label.contains(expected_label)
+                && label.contains(&format!("{inner:.0} px inner gap"))
+                && label.contains(&format!("{outer:.0} px outer gap")),
+            "unexpected preview label `{label}`"
         );
-        assert!(
-            els.iter().any(|e| e.text.as_deref() == Some(expected_note)),
-            "missing layout example caption `{expected_note}`"
+        assert_eq!(
+            element_by_key(&rt, "settings-row-title-windows-window-layout")
+                .text
+                .as_deref(),
+            Some(expected_label)
         );
     }
 }
 
 #[test]
-fn windows_advanced_links_and_bar_workspace_widget_link_cross_navigate() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (SETTINGS_WIDTH, 1700.0));
-    step_expect_frame(&mut rt, "windows advanced");
+fn open_in_extensions_expands_active_layout_and_returns_focus_and_scroll() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 520.0));
+    rt.runtime_mut().on_key = Some(SettingsState::handle_key);
+    step_expect_frame(&mut rt, "windows initial short viewport");
 
-    click_control(
-        &mut rt,
-        "windows-edit-active-layout",
-        "edit active layout link",
-    );
-    click_control(
-        &mut rt,
-        "windows-open-layouts-folder",
-        "open layouts folder link",
-    );
-    assert_eq!(host.recorded_editor_opens().len(), 2);
-    assert!(matches!(
-        host.recorded_editor_opens()[1],
-        EditorTarget::Directory(_)
-    ));
+    let initial_layout = rt.inspect_state(|s| s.diagnostics.active_layout.clone());
+    let initial_assignments = rt.inspect_state(|s| s.workspace_layouts.workspaces.clone());
+    let initial_enabled = enabled_extensions_snapshot(&mut rt);
 
-    click_control(&mut rt, "windows-open-extensions", "open extensions link");
-    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Extensions);
-    assert!(rt.runtime().find("layouts-open-folder-button").is_some());
-
-    let _ = rt.update_state(|s, _| {
-        s.navigate_to(SettingsPage::Windows);
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_to_y("settings-page-scroll", 24.0);
         true
     });
-    step_expect_frame(&mut rt, "back to windows");
-    click_control(&mut rt, "windows-open-bar", "open bar link");
-    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Bar);
-    assert!(
-        rt.runtime()
-            .find("settings-row-windows-workspace-count")
-            .is_none()
+    step_expect_frame(&mut rt, "windows scrolled before jump");
+    let saved_offset = rt.inspect_state(|s| s.page_bar.pos().offset[1]);
+
+    click_control(
+        &mut rt,
+        "windows-open-extensions",
+        "open active layout in extensions",
     );
-    assert!(
-        rt.runtime()
-            .find("settings-row-windows-workspace-switching")
-            .is_none()
+    settle_drawer(&mut rt);
+    assert_master_drawer_expanded(&mut rt);
+    assert_eq!(
+        rt.inspect_state(|s| s.diagnostics.active_layout.clone()),
+        initial_layout
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.workspace_layouts.workspaces.clone()),
+        initial_assignments
+    );
+    assert_eq!(enabled_extensions_snapshot(&mut rt), initial_enabled);
+
+    let alt_left = KeyEvent {
+        key: Key::Left,
+        mods: Mods {
+            alt: true,
+            ..Mods::default()
+        },
+    };
+    for (name, ev) in [
+        ("Escape", KeyEvent::from(Key::Escape)),
+        ("Alt+Left", alt_left),
+        ("BrowserBack", KeyEvent::from(Key::BrowserBack)),
+    ] {
+        verify_return_shortcut(&mut rt, name, ev, saved_offset);
+        click_control(
+            &mut rt,
+            "windows-open-extensions",
+            &format!("re-open after {name}"),
+        );
+        settle_drawer(&mut rt);
+        assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Extensions);
+    }
+
+    assert!(rt.update_state(|s, tx| s.return_to_link(tx)));
+    step_expect_frame(&mut rt, "return via return_to_link");
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Windows);
+    assert!(element_by_key(&rt, "windows-open-extensions").focused);
+}
+
+#[test]
+fn open_in_extensions_tracks_external_layout_switches_and_missing_layouts() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    rt.runtime_mut().on_key = Some(SettingsState::handle_key);
+
+    let _ = rt.update_state(|s, _| {
+        s.set_layout("kylver.dwindle");
+        true
+    });
+    step_expect_frame(&mut rt, "switched to dwindle outside settings");
+    assert_eq!(
+        element_by_key(&rt, "settings-row-title-windows-window-layout")
+            .text
+            .as_deref(),
+        Some("Dwindle")
     );
 
+    click_control(
+        &mut rt,
+        "windows-open-extensions",
+        "open dwindle in extensions",
+    );
+    settle_drawer(&mut rt);
+    assert_eq!(
+        rt.inspect_state(|s| s.selected_layout_id.clone()),
+        Some("kylver.dwindle".to_owned())
+    );
+    assert_has_keys(&rt, &["layouts-drawer-kylver.dwindle"]);
+    assert!(element_by_key(&rt, "layouts-select-kylver.dwindle").focused);
+
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    step_expect_frame(&mut rt, "return from dwindle");
+    assert!(element_by_key(&rt, "windows-open-extensions").focused);
+
+    let _ = rt.update_state(|s, _| {
+        s.diagnostics.active_layout = "custom.missing".to_owned();
+        true
+    });
+    step_expect_frame(&mut rt, "missing layout active");
+    click_control(
+        &mut rt,
+        "windows-open-extensions",
+        "open missing layout fallback",
+    );
+    step_expect_frame(&mut rt, "extensions fallback");
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Extensions);
+    assert!(element_by_key(&rt, "layouts-reload-button").focused);
+}
+
+#[test]
+fn windows_page_fits_1440_and_compact_widths_without_overlap() {
+    for (w, h, ctx) in [
+        (1440.0, 900.0, "windows 1440x900"),
+        (860.0, 640.0, "windows compact 860x640"),
+        (620.0, 560.0, "windows narrow 620x560"),
+    ] {
+        let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (w, h));
+        step_expect_frame(&mut rt, ctx);
+        let card = element_by_key(&rt, "windows-layout-section").rect;
+        let preview = element_by_key(&rt, "windows-layout-preview").rect;
+        let title = element_by_key(&rt, "settings-row-title-windows-window-layout").rect;
+        let open_btn = element_by_key(&rt, "windows-open-extensions").rect;
+
+        for (name, r) in [
+            ("preview", preview),
+            ("title", title),
+            ("open_btn", open_btn),
+        ] {
+            assert!(
+                r[0] >= card[0] - 0.5 && r[0] + r[2] <= card[0] + card[2] + 0.5,
+                "{ctx}: `{name}` ({r:?}) overflows card ({card:?})"
+            );
+        }
+        assert!(
+            preview[0] + preview[2] <= open_btn[0] + 0.5
+                || preview[1] + preview[3] <= open_btn[1] + 0.5,
+            "{ctx}: preview ({preview:?}) overlaps button ({open_btn:?})"
+        );
+        assert!(
+            title[0] + title[2] <= open_btn[0] + 0.5 || title[1] + title[3] <= open_btn[1] + 0.5,
+            "{ctx}: title ({title:?}) overlaps button ({open_btn:?})"
+        );
+    }
+}
+
+#[test]
+fn windows_page_respects_square_and_rounded_look_radii() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    let _ = rt.update_state(|s, _| {
+        s.look.roundness = 0.0;
+        true
+    });
+    step_expect_frame(&mut rt, "windows square mode");
+    assert_eq!(element_by_key(&rt, "windows-layout-preview").radius, 0.0);
+    assert_eq!(element_by_key(&rt, "windows-open-extensions").radius, 0.0);
+
+    let _ = rt.update_state(|s, _| {
+        s.look.roundness = 1.0;
+        true
+    });
+    step_expect_frame(&mut rt, "windows rounded mode");
+    assert!(element_by_key(&rt, "windows-layout-preview").radius > 0.0);
+    assert!(element_by_key(&rt, "windows-open-extensions").radius > 0.0);
+}
+
+#[test]
+fn bar_workspace_widget_gear_still_links_to_workspace_count() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Bar, (SETTINGS_WIDTH, 1700.0));
+    step_expect_frame(&mut rt, "bar initial");
     click_control(&mut rt, "bar-zone-card-left", "select Left zone");
     click_control(
         &mut rt,
@@ -169,42 +345,35 @@ fn windows_advanced_links_and_bar_workspace_widget_link_cross_navigate() {
         "workspaces widget gear links to Windows & Workspaces",
     );
     assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Windows);
-    assert!(
-        rt.runtime()
-            .find("settings-row-windows-workspace-count")
-            .is_some()
-    );
-    assert!(
-        rt.runtime()
-            .elements()
-            .iter()
-            .any(|e| { e.focused && e.key.as_deref() == Some("windows-workspace-count-inc") })
-    );
+    assert_has_keys(&rt, &["settings-row-windows-workspace-count"]);
+    assert!(element_by_key(&rt, "windows-workspace-count-inc").focused);
 }
 
 #[test]
 fn moved_controls_no_longer_duplicate_on_appearance_or_extensions() {
     let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (SETTINGS_WIDTH, 1600.0));
     step_expect_frame(&mut rt, "appearance without gaps");
-    assert!(rt.runtime().find("settings-row-window-inner-gap").is_none());
-    assert!(rt.runtime().find("settings-row-window-outer-gap").is_none());
-    assert!(rt.runtime().find("settings-row-decoration-pack").is_some());
+    assert_missing_keys(
+        &rt,
+        &[
+            "settings-row-window-inner-gap",
+            "settings-row-window-outer-gap",
+        ],
+    );
+    assert_has_keys(&rt, &["settings-row-decoration-pack"]);
 
     let _ = rt.update_state(|s, _| {
         s.navigate_to(SettingsPage::Extensions);
         true
     });
     step_expect_frame(&mut rt, "extensions without duplicate layout picker");
-    assert!(
-        rt.runtime()
-            .find("settings-choice-extensions-active-layout-toggle")
-            .is_none()
+    assert_missing_keys(&rt, &["settings-choice-extensions-active-layout-toggle"]);
+    assert_has_keys(
+        &rt,
+        &[
+            "settings-row-extensions-window-decorations",
+            "layouts-card",
+            "workspace-layouts-card",
+        ],
     );
-    assert!(
-        rt.runtime()
-            .find("settings-row-extensions-window-decorations")
-            .is_some()
-    );
-    assert!(rt.runtime().find("layouts-card").is_some());
-    assert!(rt.runtime().find("workspace-layouts-card").is_some());
 }

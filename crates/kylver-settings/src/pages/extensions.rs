@@ -261,32 +261,6 @@ fn scripts_section(
     group_card(&state.look, rows)
 }
 
-pub(crate) fn layout_target(state: &SettingsState) -> EditorTarget {
-    let active_layout = &state.diagnostics.active_layout;
-    let layout_slug = active_layout
-        .strip_prefix("kylver.")
-        .unwrap_or(active_layout);
-    state
-        .luau_configs
-        .iter()
-        .find(|cfg| {
-            cfg.kind == "layout"
-                && (cfg.id == *active_layout || cfg.id == format!("kylver.{layout_slug}"))
-        })
-        .map_or_else(
-            || {
-                EditorTarget::File(
-                    state
-                        .diagnostics
-                        .layouts_dir
-                        .join(layout_slug)
-                        .join("layout.luau"),
-                )
-            },
-            |cfg| cfg.target.clone(),
-        )
-}
-
 fn active_decoration_summary(state: &SettingsState) -> (String, EditorTarget) {
     let active_deco = state.diagnostics.active_decoration.clone();
     let active_pack = state.decorations.iter().find(|d| d.id == active_deco);

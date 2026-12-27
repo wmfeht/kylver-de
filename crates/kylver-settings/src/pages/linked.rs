@@ -236,7 +236,7 @@ fn effect_state_pair(look: &KylverLook, label: &str, on: bool) -> El {
         )
 }
 
-fn trailing_icon_link_button(
+pub(crate) fn trailing_icon_link_button(
     look: &KylverLook,
     key: String,
     label: &str,
