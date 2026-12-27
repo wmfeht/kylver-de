@@ -765,7 +765,7 @@ local function build_group_item_row(
 			ui.text(rel_time, {
 				key = "notif_time:" .. tostring(item.id),
 				font_size = 11,
-				color = "text.muted",
+				color = if is_critical then "text.strong" else "text.base",
 			})
 		)
 	end
@@ -810,7 +810,7 @@ local function build_group_item_row(
 					indented_w,
 					11.5,
 					nil,
-					"text.muted",
+					if is_critical then "text.strong" else "text.base",
 					font_scale,
 					3,
 					nil
@@ -861,7 +861,7 @@ local function build_flat_notification_card(
 				key = "notif_source:" .. tostring(item.id),
 				font_size = 11,
 				font_weight = "semibold",
-				color = if is_critical then "warning" else "accent.fg",
+				color = if is_critical then "text.strong" else "accent.fg",
 				ellipsize = true,
 			}),
 		}),
@@ -873,7 +873,7 @@ local function build_flat_notification_card(
 			ui.text(rel_time, {
 				key = "notif_time:" .. tostring(item.id),
 				font_size = 11,
-				color = "text.muted",
+				color = if is_critical then "text.strong" else "text.base",
 			})
 		)
 	end
@@ -958,7 +958,7 @@ local function build_flat_notification_card(
 					indented_w,
 					11.5,
 					nil,
-					"text.muted",
+					if is_critical then "text.strong" else "text.base",
 					font_scale,
 					3,
 					nil
@@ -1028,26 +1028,56 @@ function Panel.group_history(items: { NotificationEntry }): { AppGroup }
 	return groups
 end
 
+local function item_survives_mute(item: NotificationEntry, muted_key: string): boolean
+	if muted_key == "" then
+		return true
+	end
+	return normalize_mute_key(item.app_name) ~= muted_key
+		and normalize_mute_key(item.desktop_entry) ~= muted_key
+end
+
+local function has_surviving_item(items: { NotificationEntry }, muted_key: string): boolean
+	for _, item in ipairs(items) do
+		if item_survives_mute(item, muted_key) then
+			return true
+		end
+	end
+	return false
+end
+
 local function next_group_focus_target(groups: { AppGroup }, idx: number): string
-	if idx < #groups then
-		return "notif_group_header:" .. groups[idx + 1].key
-	elseif idx > 1 then
-		return "notif_group_header:" .. groups[idx - 1].key
+	local current_key = normalize_mute_key(groups[idx].mute_app)
+	for i = idx + 1, #groups do
+		if has_surviving_item(groups[i].items, current_key) then
+			return "notif_group_header:" .. groups[i].key
+		end
+	end
+	for i = idx - 1, 1, -1 do
+		if has_surviving_item(groups[i].items, current_key) then
+			return "notif_group_header:" .. groups[i].key
+		end
 	end
 	return "notif_send_test_btn"
 end
 
-local function next_flat_focus_target(items: { NotificationEntry }, idx: number): string
+local function next_flat_focus_target(
+	items: { NotificationEntry },
+	idx: number,
+	visible_items: { NotificationEntry }
+): string
 	local current_key = normalize_mute_key(Panel.mute_target_app(items[idx]))
 	for i = idx + 1, #items do
-		if normalize_mute_key(Panel.mute_target_app(items[i])) ~= current_key then
+		if item_survives_mute(items[i], current_key) then
 			return "notif_card:" .. tostring(items[i].id)
 		end
 	end
 	for i = idx - 1, 1, -1 do
-		if normalize_mute_key(Panel.mute_target_app(items[i])) ~= current_key then
+		if item_survives_mute(items[i], current_key) then
 			return "notif_card:" .. tostring(items[i].id)
 		end
+	end
+	if has_surviving_item(visible_items, current_key) then
+		return "notif_clear_btn"
 	end
 	return "notif_send_test_btn"
 end
@@ -1136,6 +1166,7 @@ local function build_group_header(
 		align = "center",
 		gap = 6,
 		padding = { v = 8, h = HISTORY_INSET },
+		corners = if collapsed then { 6, 6, 6, 6 } else { 6, 6, 0, 0 },
 		hover_bg = "hover",
 		a11y_label = (if collapsed then "Expand " else "Collapse ") .. count,
 		on_press = ui.action("toggle_group", { group = group.key }),
@@ -1462,7 +1493,7 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 					empty_inner_w,
 					11,
 					nil,
-					"text.muted",
+					"text.base",
 					font_scale,
 					2,
 					"center"
@@ -1548,7 +1579,7 @@ function Panel.render(state: NotificationsState, panel_ctx: PanelCtx, now_ms_ove
 						row_width,
 						now_ms,
 						font_scale,
-						next_flat_focus_target(filtered, idx)
+						next_flat_focus_target(filtered, idx, visible_items)
 					)
 				)
 			end

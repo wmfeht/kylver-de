@@ -121,6 +121,13 @@ export type ClipFade = number | { number } | {
 	bottom: number?,
 }
 
+export type CornerRadii = { number } | {
+	tl: number?,
+	tr: number?,
+	br: number?,
+	bl: number?,
+}
+
 export type NodeStyleBase = {
 	width: number?,
 	height: number?,
@@ -139,6 +146,7 @@ export type NodeStyleBase = {
 	border_color: string?,
 	border_width: number?,
 	radius: number?,
+	corners: CornerRadii?,
 	color: string?,
 	font_family: string?,
 	font_size: number?,

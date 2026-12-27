@@ -106,18 +106,37 @@ fn alignment(node_el: El, style: &NodeStyle) -> El {
     }
 }
 
-fn clipping(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>) -> El {
-    let effective_r =
-        resolve_panel_radius(style.radius.unwrap_or(0.0), ctx.panel_style.corner_radius);
+fn apply_radii_and_clip(mut node_el: El, style: &NodeStyle, corner_radius: f32) -> El {
+    if let Some(raw_corners) = style.corners {
+        let resolved = raw_corners.map(|c| {
+            let v = if valid_length(&c) { c } else { 0.0 };
+            resolve_panel_radius(v, corner_radius)
+        });
+        node_el = node_el.corners(resolved);
+        return if style.clip {
+            node_el.clip_corners(resolved)
+        } else {
+            node_el
+        };
+    }
+
+    let effective_r = resolve_panel_radius(style.radius.unwrap_or(0.0), corner_radius);
     if let Some(r) = style.radius.filter(valid_length) {
-        node_el = node_el.radius(resolve_panel_radius(r, ctx.panel_style.corner_radius));
+        node_el = node_el.radius(resolve_panel_radius(r, corner_radius));
     }
     if style.clip {
         node_el = node_el.clip_rounded(effective_r);
-        if let Some(fade) = style.clip_fade {
-            let [left, top, right, bottom] = fade.map(|v| finite_non_neg(v, 0.0));
-            node_el = node_el.clip_fade(left, top, right, bottom);
-        }
+    }
+    node_el
+}
+
+fn clipping(mut node_el: El, style: &NodeStyle, ctx: &RenderViewCtx<'_>) -> El {
+    node_el = apply_radii_and_clip(node_el, style, ctx.panel_style.corner_radius);
+    if style.clip
+        && let Some(fade) = style.clip_fade
+    {
+        let [left, top, right, bottom] = fade.map(|v| finite_non_neg(v, 0.0));
+        node_el = node_el.clip_fade(left, top, right, bottom);
     }
     if let Some(op) = style.opacity.filter(|v| v.is_finite()) {
         node_el = node_el.opacity(op.clamp(0.0, 1.0));

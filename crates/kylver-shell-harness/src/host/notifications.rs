@@ -498,3 +498,141 @@ fn closing_opened_panel_from_bar_marks_viewed_notifications_read() {
         Some("Notifications · All caught up")
     );
 }
+
+#[test]
+fn muting_last_unread_app_in_unread_view_focuses_clear_when_read_history_remains() {
+    let mut shell = panel();
+    shell.hub().notifications().mark_all_read();
+    let unread_id = shell
+        .hub()
+        .notifications()
+        .ingest(IncomingNotification {
+            app_name: "AlertApp".into(),
+            summary: "Unread alert".into(),
+            body: "Still waiting".into(),
+            ..IncomingNotification::default()
+        })
+        .id;
+    shell.settle();
+
+    assert!(shell.click_key("luau:kylver.notifications:notif_view_filter-unread"));
+    assert!(
+        shell
+            .element_rect(&format!("luau:kylver.notifications:notif_card:{unread_id}"))
+            .is_some()
+    );
+
+    assert!(shell.click_key(&format!(
+        "luau:kylver.notifications:notif_mute_app:{unread_id}"
+    )));
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_unread_empty")
+            .is_some()
+    );
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_send_test_btn")
+            .is_none()
+    );
+    assert!(
+        shell
+            .element_rect("luau:kylver.notifications:notif_clear_btn")
+            .is_some()
+    );
+    assert_eq!(
+        shell.runtime.presented_focus_key(),
+        Some("luau:kylver.notifications:notif_clear_btn")
+    );
+}
+
+fn find_header_focus_ring_radii(shell: &HeadlessHarness, header_key: &str) -> [f32; 4] {
+    let info = element(shell, header_key);
+    let rect = info.rect;
+    shell
+        .runtime
+        .instances
+        .iter()
+        .find(|inst| {
+            inst.fill[3] == 0.0
+                && inst.border[3] > 0.0
+                && (inst.params[0] - 2.0).abs() < 0.5
+                && (inst.rect[0] - rect[0]).abs() < 1.0
+                && (inst.rect[1] - rect[1]).abs() < 1.0
+                && (inst.rect[2] - rect[2]).abs() < 1.0
+                && (inst.rect[3] - rect[3]).abs() < 1.0
+        })
+        .map(|inst| inst.radii)
+        .unwrap_or_else(|| {
+            panic!(
+                "missing focus ring instance for {header_key} (focused={}, focus_visible={}, rect={rect:?})",
+                info.focused, info.focus_visible
+            )
+        })
+}
+
+fn focus_with_keyboard_ring(shell: &mut HeadlessHarness) {
+    shell.press_key(rune::Key::Tab);
+    let shift_tab = rune::KeyEvent {
+        key: rune::Key::Tab,
+        mods: rune::Mods {
+            shift: true,
+            ..rune::Mods::default()
+        },
+    };
+    shell.runtime.key(shift_tab.clone());
+    shell.step(0.016);
+    let _ = shell.runtime.key_up(shift_tab);
+    shell.settle();
+}
+
+#[test]
+fn group_header_focus_ring_matches_card_corners_in_rounded_and_square_modes() {
+    let mut shell = panel();
+    assert!(shell.click_key("luau:kylver.notifications:notif_group_mute:kylver capture"));
+    let header_key = shell
+        .runtime
+        .presented_focus_key()
+        .expect("focused group header")
+        .to_owned();
+    assert!(header_key.starts_with("luau:kylver.notifications:notif_group_header:"));
+
+    focus_with_keyboard_ring(&mut shell);
+    let expanded_rounded = find_header_focus_ring_radii(&shell, &header_key);
+    assert!(
+        element(&shell, &header_key)
+            .label
+            .as_deref()
+            .is_some_and(|l| l.starts_with("Collapse "))
+    );
+    assert!(expanded_rounded[0] > 0.0);
+    assert_eq!(expanded_rounded[0], expanded_rounded[1]);
+    assert_eq!(expanded_rounded[2], 0.0);
+    assert_eq!(expanded_rounded[3], 0.0);
+
+    assert!(shell.click_key(&header_key));
+    focus_with_keyboard_ring(&mut shell);
+    let collapsed_rounded = find_header_focus_ring_radii(&shell, &header_key);
+    assert!(
+        element(&shell, &header_key)
+            .label
+            .as_deref()
+            .is_some_and(|l| l.starts_with("Expand "))
+    );
+    assert!(collapsed_rounded.iter().all(|&r| r > 0.0));
+    assert_eq!(collapsed_rounded[0], expanded_rounded[0]);
+    assert_eq!(collapsed_rounded[1], expanded_rounded[1]);
+    assert_eq!(collapsed_rounded[2], collapsed_rounded[3]);
+
+    shell
+        .hub()
+        .apply_theme_toml("roundness = 0.0\n")
+        .expect("square mode");
+    shell.settle();
+    let collapsed_square = find_header_focus_ring_radii(&shell, &header_key);
+    assert_eq!(collapsed_square, [0.0; 4]);
+    assert!(shell.click_key(&header_key));
+    focus_with_keyboard_ring(&mut shell);
+    let expanded_square = find_header_focus_ring_radii(&shell, &header_key);
+    assert_eq!(expanded_square, [0.0; 4]);
+}

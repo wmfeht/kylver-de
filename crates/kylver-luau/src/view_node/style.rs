@@ -68,6 +68,7 @@ fn lower_style(s: &Table, path: &str, align: Option<Align>) -> Result<NodeStyle,
         border_color: field(s, "border_color", path).opt_string()?,
         border_width: field(s, "border_width", path).opt_f32()?,
         radius: field(s, "radius", path).opt_f32()?,
+        corners: lower_opt_corners(field(s, "corners", path))?,
         color: field(s, "color", path).opt_string()?,
         font_family: field(s, "font_family", path).opt_string()?,
         font_size: field(s, "font_size", path).opt_f32()?,
@@ -413,6 +414,51 @@ fn lower_opt_origin(input: Field<'_>) -> Result<Option<[f32; 2]>, LuauError> {
             &field_path,
             format!(
                 "expected {{ x, y }} or [x, y] origin table, got {}",
+                other.type_name()
+            ),
+        )),
+    }
+}
+
+fn lower_opt_corners(input: Field<'_>) -> Result<Option<[f32; 4]>, LuauError> {
+    let field_path = input.path();
+    match input.raw()? {
+        Value::Nil => Ok(None),
+        Value::Table(t) => {
+            let len = t.raw_len();
+            if len == 4 {
+                Ok(Some([
+                    get_pos_non_neg_f32(&t, 1, &field_path)?,
+                    get_pos_non_neg_f32(&t, 2, &field_path)?,
+                    get_pos_non_neg_f32(&t, 3, &field_path)?,
+                    get_pos_non_neg_f32(&t, 4, &field_path)?,
+                ]))
+            } else if len > 0 {
+                Err(err(
+                    &field_path,
+                    format!("corners array must have 4 elements, got {len}"),
+                ))
+            } else {
+                Ok(Some([
+                    field(&t, "tl", &field_path)
+                        .opt_non_neg_f32()?
+                        .unwrap_or(0.0),
+                    field(&t, "tr", &field_path)
+                        .opt_non_neg_f32()?
+                        .unwrap_or(0.0),
+                    field(&t, "br", &field_path)
+                        .opt_non_neg_f32()?
+                        .unwrap_or(0.0),
+                    field(&t, "bl", &field_path)
+                        .opt_non_neg_f32()?
+                        .unwrap_or(0.0),
+                ]))
+            }
+        }
+        other => Err(err(
+            &field_path,
+            format!(
+                "expected [tl, tr, br, bl] or {{ tl?, tr?, br?, bl? }} corners table, got {}",
                 other.type_name()
             ),
         )),
