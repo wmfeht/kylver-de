@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use super::{DISABLED_OPACITY, body_font, control_border, small_medium_font};
+use super::{DISABLED_OPACITY, body_font, control_border, readable_body_ink, small_medium_font};
 use kylver_kit::{IconName, KylverLook};
 use rune::{Color, Cursor, El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Placement, popover};
@@ -297,13 +297,18 @@ pub fn segmented_toggles_owned(
 
     for (idx, (label, active, on_pick)) in choices.into_iter().enumerate() {
         let (fill, border, ink) = if active {
+            let f = kit.alpha(c.bg_accent, 0.18);
             (
-                kit.alpha(c.bg_accent, 0.18),
+                f,
                 look.border_accent,
-                c.text_accent,
+                readable_body_ink(look, look.fill.muted, f, c.text_accent),
             )
         } else {
-            (Color::TRANSPARENT, Color::TRANSPARENT, c.text_muted)
+            (
+                Color::TRANSPARENT,
+                Color::TRANSPARENT,
+                readable_body_ink(look, look.fill.muted, Color::TRANSPARENT, c.text_muted),
+            )
         };
         let btn = row()
             .key(format!("{key_prefix}-{idx}"))

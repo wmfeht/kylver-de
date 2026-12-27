@@ -5,7 +5,7 @@ use kylver_kit::{IconName, KylverLook};
 use rune::{Color, El, el, row, text};
 
 pub(super) const MIN_WCAG_CONTRAST: f32 = 3.0;
-pub(super) const MIN_BODY_CONTRAST: f32 = 4.5;
+pub(crate) const MIN_BODY_CONTRAST: f32 = 4.5;
 const LEVEL_METER_WIDTH: f32 = 160.0;
 const LEVEL_METER_HEIGHT: f32 = 8.0;
 
@@ -17,7 +17,7 @@ fn clamp_unit(v: f32, fallback: f32) -> f32 {
     }
 }
 
-pub(super) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
+pub(crate) fn composite_srgb_over(fg: Color, bg: Color) -> Color {
     let a = clamp_unit(fg.a, 1.0);
     let blend = |f: f32, b: f32| {
         let out_srgb = rune::color::srgb_encode(clamp_unit(f, 0.0)) * a
@@ -36,7 +36,7 @@ fn linear_luminance(c: Color) -> f32 {
     0.2126 * clamp_unit(c.r, 0.0) + 0.7152 * clamp_unit(c.g, 0.0) + 0.0722 * clamp_unit(c.b, 0.0)
 }
 
-pub(super) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
+pub(crate) fn linear_contrast_ratio(a: Color, b: Color) -> f32 {
     let l1 = linear_luminance(a);
     let l2 = linear_luminance(b);
     let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
@@ -83,41 +83,73 @@ pub(crate) fn readable_danger_ink(look: &KylverLook, backdrop: Color, preferred:
     readable_body_ink(look, backdrop, Color::TRANSPARENT, preferred)
 }
 
+pub(crate) fn readable_body_ink_for_fills(
+    look: &KylverLook,
+    backdrop: Color,
+    fills: &[Color],
+    preferred: Color,
+) -> Color {
+    let base_surface = look.transparency.opaque(look.kit.c.bg_base);
+    let opaque_backdrop = composite_srgb_over(backdrop, base_surface);
+    let surfaces: Vec<Color> = fills
+        .iter()
+        .map(|&fill| composite_srgb_over(fill, opaque_backdrop))
+        .collect();
+    select_readable_ink(look, &surfaces, preferred, MIN_BODY_CONTRAST)
+}
+
 fn readable_ink_with_min(
     look: &KylverLook,
     backdrop: Color,
     fill: Color,
     (preferred, min_contrast): (Color, f32),
 ) -> Color {
-    let c = &look.kit.c;
-    let base_surface = look.transparency.opaque(c.bg_base);
+    let base_surface = look.transparency.opaque(look.kit.c.bg_base);
     let opaque_backdrop = composite_srgb_over(backdrop, base_surface);
     let surface = composite_srgb_over(fill, opaque_backdrop);
-    let contrast_of = |fg: Color| linear_contrast_ratio(composite_srgb_over(fg, surface), surface);
+    select_readable_ink(look, &[surface], preferred, min_contrast)
+}
 
-    if contrast_of(preferred) >= min_contrast {
+fn best_ink_by(candidates: &[Color], score: impl Fn(Color) -> f32) -> (Color, f32) {
+    let mut best = candidates[0];
+    let mut best_ratio = score(best);
+    for &candidate in &candidates[1..] {
+        let ratio = score(candidate);
+        if ratio > best_ratio {
+            best = candidate;
+            best_ratio = ratio;
+        }
+    }
+    (best, best_ratio)
+}
+
+fn select_readable_ink(
+    look: &KylverLook,
+    surfaces: &[Color],
+    preferred: Color,
+    min_contrast: f32,
+) -> Color {
+    if surfaces.is_empty() {
+        return preferred;
+    }
+    let c = &look.kit.c;
+    let min_ratio = |fg: Color| {
+        surfaces
+            .iter()
+            .map(|&surface| linear_contrast_ratio(composite_srgb_over(fg, surface), surface))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if min_ratio(preferred) >= min_contrast {
         return preferred;
     }
 
-    let best_of = |candidates: &[Color]| -> (Color, f32) {
-        let mut best = candidates[0];
-        let mut best_ratio = contrast_of(best);
-        for &candidate in &candidates[1..] {
-            let ratio = contrast_of(candidate);
-            if ratio > best_ratio {
-                best = candidate;
-                best_ratio = ratio;
-            }
-        }
-        (best, best_ratio)
-    };
-
-    let (theme_ink, theme_ratio) = best_of(&[c.text_strong, c.text_base, c.text_inverse]);
+    let (theme_ink, theme_ratio) =
+        best_ink_by(&[c.text_strong, c.text_base, c.text_inverse], min_ratio);
     if theme_ratio >= min_contrast {
         return theme_ink;
     }
 
-    let (extreme_ink, extreme_ratio) = best_of(&[Color::BLACK, Color::WHITE]);
+    let (extreme_ink, extreme_ratio) = best_ink_by(&[Color::BLACK, Color::WHITE], min_ratio);
     if extreme_ratio > theme_ratio {
         extreme_ink
     } else {

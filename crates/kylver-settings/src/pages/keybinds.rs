@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::fmt::Write as _;
-use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::{
@@ -9,13 +8,16 @@ use kylver_luau::{
     MIN_RESIZE_STEP_PX,
 };
 use kylver_services::EditorTarget;
-use rune::{Cursor, El, KeyEvent, Tx, col, row, text};
+use rune::{El, col, row, text};
+
+mod toolbar;
+pub use toolbar::{toolbar_bar, toolbar_bar_for};
 
 use crate::controls::{
-    BadgeTone, KeycapSpec, Range, RowSpec, action_button, badge_pill, conflict_link_pill,
-    control_border, group_card, icon_button, keybind_capture_keycap, keyed_number_stepper,
-    mono_font, option_row, row_desc_font, section_heading, segmented_toggles_owned,
-    small_medium_font, switch_row,
+    BadgeTone, KeycapSpec, Range, RowSpec, action_button, badge_pill, card_surface,
+    conflict_link_pill, control_border, group_card, icon_button, keybind_capture_keycap,
+    keyed_number_stepper, mono_font, option_row, readable_body_ink, row_desc_font, section_heading,
+    switch_row,
 };
 use crate::host::KeybindEntry;
 use crate::search::{SearchMeta, SearchQuery};
@@ -31,6 +33,10 @@ pub const SEARCH_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind resi
 const PAGE_WIDE_KEYWORDS: &str = "keybinds shortcuts hotkeys chords rebind conflict";
 
 const LOCKSCREEN_ROW_KEY: &str = "settings-row-keybinds-lockscreen-hardware-keys";
+const RESIZE_STEP_ROW_KEY: &str = "settings-row-keybinds-resize-step";
+const NUMBERED_WORKSPACES_ROW_KEY: &str = "settings-row-keybinds-numbered-workspaces";
+const UNIVERSAL_COPY_PASTE_ROW_KEY: &str = "settings-row-keybinds-universal-copy-paste";
+const WORKFLOWS_ROW_KEY: &str = "settings-row-keybinds-workflow-script";
 const WORKFLOWS_SECTION_KEY: &str = "keybinds-section-workflows";
 
 const RESIZE_STEP_META: SearchMeta = SearchMeta::new(
@@ -200,18 +206,6 @@ fn keybind_matches(kb: &KeybindEntry, query: &SearchQuery, any_conflicts: bool) 
     query.matches_fields(&fields)
 }
 
-struct ToolbarContext {
-    visible_categories: Vec<KeybindCategory>,
-    show_lock_jump: bool,
-    show_workflows_jump: bool,
-}
-
-impl ToolbarContext {
-    fn has_jumps(&self) -> bool {
-        !self.visible_categories.is_empty() || self.show_lock_jump || self.show_workflows_jump
-    }
-}
-
 fn make_view_filter<'a>(state: &'a SettingsState, query: &'a SearchQuery) -> ViewFilter<'a> {
     let any_conflicts = state.keybinds.iter().any(|kb| !kb.conflict_with.is_empty());
     let search = state.keybind_search_state();
@@ -273,38 +267,8 @@ fn category_has_rows(
     }
 }
 
-#[must_use]
-pub fn toolbar_bar(state: &SettingsState) -> Option<El> {
-    let look = &state.look;
-    let query = SearchQuery::parse(&state.search_query.text);
-    let view_filter = make_view_filter(state, &query);
-    if !view_filter.has_active_list_filter() && !has_visible_entries(state, &view_filter) {
-        return None;
-    }
-    let (is_wf_override, _) = workflow_script(state);
-    let toolbar_ctx = ToolbarContext {
-        visible_categories: KeybindCategory::ALL
-            .into_iter()
-            .filter(|&cat| category_has_rows(state, cat, &view_filter))
-            .collect(),
-        show_lock_jump: view_filter.matches_static(
-            LOCKSCREEN_KEYS_META,
-            !state.lockscreen_keybind_policy.is_default(),
-        ),
-        show_workflows_jump: view_filter.matches_static(WORKFLOWS_META, is_wf_override),
-    };
-    Some(
-        col()
-            .key("keybinds-toolbar-bar")
-            .w_full()
-            .min_w(0.0)
-            .px(look.space.xl)
-            .pt(look.space.sm)
-            .pb(look.space.sm)
-            .fill(look.kit.c.bg_base)
-            .border_sides([0.0, 0.0, 1.0, 0.0], crate::controls::panel_border(look))
-            .child(toolbar(state, look, &toolbar_ctx)),
-    )
+fn should_show_empty_state(section_count: usize, view_filter: &ViewFilter<'_>) -> bool {
+    section_count == 0 && view_filter.has_active_list_filter()
 }
 
 #[must_use]
@@ -325,8 +289,8 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         out.push(card);
     }
     let section_count = push_rendered_sections(&mut out, look, sections, workflows_card);
-    if section_count == 0 && view_filter.has_active_list_filter() {
-        out.push(empty_filter_card(look));
+    if should_show_empty_state(section_count, &view_filter) {
+        out.push(empty_filter_card(look, &view_filter));
     }
     if show_reset {
         out.push(reset_all_row(state));
@@ -370,229 +334,6 @@ fn push_rendered_sections(
         section_count += 1;
     }
     section_count
-}
-
-fn changed_entry_count(state: &SettingsState) -> usize {
-    let keybinds = state.keybinds.iter().filter(|kb| kb.overridden).count();
-    let (is_wf_override, _) = workflow_script(state);
-    let statics = usize::from(state.resize_step_px != DEFAULT_RESIZE_STEP_PX)
-        + usize::from(!state.lockscreen_keybind_policy.is_default())
-        + usize::from(!state.universal_copy_paste_policy.is_default())
-        + usize::from(is_wf_override);
-    keybinds + statics
-}
-
-fn toolbar(state: &SettingsState, look: &KylverLook, ctx: &ToolbarContext) -> El {
-    let changed_count = changed_entry_count(state);
-    let conflict_count = state
-        .keybinds
-        .iter()
-        .filter(|kb| !kb.conflict_with.is_empty())
-        .count();
-    let active_filter = state.keybind_search_state().filter;
-    let filter_strip = segmented_toggles_owned(
-        look,
-        "keybinds-filter",
-        vec![
-            (
-                "All".to_owned(),
-                active_filter == KeybindFilter::All,
-                Rc::new(|s: &mut SettingsState, _| s.set_keybind_filter(KeybindFilter::All)),
-            ),
-            (
-                format!("Changed ({changed_count})"),
-                active_filter == KeybindFilter::Changed,
-                Rc::new(|s: &mut SettingsState, _| s.set_keybind_filter(KeybindFilter::Changed)),
-            ),
-            (
-                format!("Conflicting ({conflict_count})"),
-                active_filter == KeybindFilter::Conflicting,
-                Rc::new(|s: &mut SettingsState, _| {
-                    s.set_keybind_filter(KeybindFilter::Conflicting);
-                }),
-            ),
-        ],
-    );
-
-    let filter_row = row()
-        .w_full()
-        .min_w(0.0)
-        .flex_wrap()
-        .gaps(8.0, 10.0)
-        .items_center()
-        .child(filter_strip)
-        .child(search_capture_control(state, look));
-
-    let mut container = col()
-        .key("keybinds-toolbar")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .child(filter_row);
-
-    if ctx.has_jumps() {
-        container = container.child(category_jump_row(look, ctx));
-    }
-    container
-}
-
-fn capture_button_label(recording: bool, active_chord: Option<&str>) -> String {
-    if recording {
-        "Press keys\u{2026}".to_owned()
-    } else if let Some(chord) = active_chord {
-        format!("Shortcut: {}", format_display_chord(chord))
-    } else {
-        "Find by shortcut".to_owned()
-    }
-}
-
-fn search_capture_style(
-    look: &KylverLook,
-    recording: bool,
-    has_chord: bool,
-) -> (rune::Color, rune::Color, rune::Color, rune::Color) {
-    let kit = &look.kit;
-    let c = &kit.c;
-    if recording || has_chord {
-        let hover = if recording {
-            kit.alpha(c.bg_accent, 0.28)
-        } else {
-            c.hover
-        };
-        (
-            kit.alpha(c.bg_accent, 0.18),
-            look.border_accent,
-            c.text_accent,
-            hover,
-        )
-    } else {
-        (look.fill.muted, control_border(look), c.text_base, c.hover)
-    }
-}
-
-fn search_capture_control(state: &SettingsState, look: &KylverLook) -> El {
-    let search = state.keybind_search_state();
-    let recording = search.recording;
-    let active_chord = search.chord.as_deref();
-    let has_chord = active_chord.is_some();
-    let display = capture_button_label(recording, active_chord);
-    let (fill, border, ink, hover) = search_capture_style(look, recording, has_chord);
-    let label_font = if has_chord && !recording {
-        mono_font(look)
-    } else {
-        small_medium_font(look)
-    };
-    let mut btn = row()
-        .key("keybinds-search-capture")
-        .role("button")
-        .label("Filter by shortcut")
-        .description(display.clone())
-        .min_h(30.0)
-        .px(10.0)
-        .py(4.0)
-        .gap(6.0)
-        .items_center()
-        .radius(look.round(8.0))
-        .fill(fill)
-        .border(if recording { 1.5 } else { 1.0 }, border)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, look.kit.c.border_focus)
-        .cursor(Cursor::Pointer)
-        .hover(hover)
-        .press(look.kit.c.pressed)
-        .on_press(|s: &mut SettingsState| s.start_recording_keybind_search())
-        .child(look.icon_el(IconName::Keyboard, 13.0, ink))
-        .child(text(display).font(label_font).color(ink).a11y_hidden());
-
-    btn = if recording {
-        btn.outline(2.0, -2.0, look.border_accent)
-            .on_key(|s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx))
-    } else {
-        btn.press_on_return()
-    };
-    if !has_chord || recording {
-        return btn;
-    }
-    row().gap(6.0).items_center().child(btn).child(icon_button(
-        look,
-        "keybinds-search-capture-clear".to_owned(),
-        "Clear shortcut filter",
-        IconName::Close,
-        false,
-        |s, _| s.set_keybind_search_chord(None),
-    ))
-}
-
-fn category_jump_row(look: &KylverLook, ctx: &ToolbarContext) -> El {
-    let mut jumps = row()
-        .key("keybinds-category-jumps")
-        .w_full()
-        .min_w(0.0)
-        .flex_wrap()
-        .gaps(6.0, 6.0)
-        .items_center();
-    for &category in &ctx.visible_categories {
-        let target_key = category_section_key(category);
-        jumps = jumps.child(jump_pill(
-            look,
-            category_jump_key(category),
-            category.label(),
-            target_key,
-        ));
-    }
-    if ctx.show_lock_jump {
-        jumps = jumps.child(jump_pill(
-            look,
-            "keybinds-jump-lockscreen-keys",
-            "Lock-screen keys",
-            LOCKSCREEN_ROW_KEY,
-        ));
-    }
-    if ctx.show_workflows_jump {
-        jumps = jumps.child(jump_pill(
-            look,
-            "keybinds-jump-workflows",
-            "Workflows",
-            WORKFLOWS_SECTION_KEY,
-        ));
-    }
-    jumps
-}
-
-fn jump_pill(
-    look: &KylverLook,
-    key: &'static str,
-    label: &'static str,
-    target_key: &'static str,
-) -> El {
-    let c = &look.kit.c;
-    row()
-        .key(key)
-        .role("button")
-        .label(format!("Jump to {label}"))
-        .min_h(24.0)
-        .px(9.0)
-        .py(3.0)
-        .items_center()
-        .radius(look.round(999.0).min(10.0))
-        .fill(look.fill.muted)
-        .border(1.0, control_border(look))
-        .hover(c.hover)
-        .press(c.pressed)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, c.border_focus)
-        .cursor(Cursor::Pointer)
-        .press_on_return()
-        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
-            s.cancel_recording_keybind();
-            tx.scroll_into_view_in("settings-page-scroll", target_key);
-        })
-        .child(
-            text(label.to_owned())
-                .font(small_medium_font(look))
-                .color(c.text_muted)
-                .a11y_hidden(),
-        )
 }
 
 fn should_show_layout_switch_card(
@@ -689,16 +430,36 @@ fn layout_switch_cross_page_card(
     )
 }
 
-fn empty_filter_card(look: &KylverLook) -> El {
+fn empty_filter_copy(view_filter: &ViewFilter<'_>) -> (String, &'static str) {
+    if let Some(chord) = view_filter.search_chord {
+        return (
+            format!("No shortcuts match {}", format_display_chord(chord)),
+            "Clear the active filter or captured shortcut to see all bindings.",
+        );
+    }
+    match view_filter.filter {
+        KeybindFilter::Changed => (
+            "No changed shortcuts".to_owned(),
+            "No keybinds or policies differ from defaults. Switch to All to customize shortcuts.",
+        ),
+        KeybindFilter::Conflicting => (
+            "No conflicting shortcuts".to_owned(),
+            "All active keybinds have unique chords.",
+        ),
+        KeybindFilter::All => (
+            "No shortcuts match these filters".to_owned(),
+            "Clear the active filter or captured shortcut to see all bindings.",
+        ),
+    }
+}
+
+fn empty_filter_card(look: &KylverLook, view_filter: &ViewFilter<'_>) -> El {
+    let (title, description) = empty_filter_copy(view_filter);
     group_card(
         look,
         vec![Some(option_row(
             look,
-            RowSpec::new(
-                "keybinds-empty-filters",
-                "No shortcuts match these filters",
-                "Clear the active filter or captured shortcut to see all bindings.",
-            ),
+            RowSpec::new("keybinds-empty-filters", &title, description),
             action_button(
                 look,
                 "keybinds-clear-filters".to_owned(),
@@ -712,6 +473,7 @@ fn empty_filter_card(look: &KylverLook) -> El {
     )
     .expect("empty filter card has one row")
     .key("keybinds-empty-filters-card")
+    .clip_rounded(look.round(10.0))
 }
 
 fn reset_all_row(state: &SettingsState) -> El {
@@ -768,7 +530,7 @@ fn category_section(
             .then(|| resize_step_row(state)),
         KeybindCategory::WorkspacesSession => view_filter
             .matches_static(NUMBERED_WORKSPACES_META, false)
-            .then(|| numbered_workspaces_row(look)),
+            .then(|| numbered_workspaces_row(state, look)),
         KeybindCategory::HardwareMedia => view_filter
             .matches_static(
                 LOCKSCREEN_KEYS_META,
@@ -786,7 +548,7 @@ fn category_section(
     if extra.is_some() {
         rows.push(extra);
     }
-    group_card(look, rows)
+    group_card(look, rows).map(|card| card.clip_rounded(look.round(10.0)))
 }
 
 fn resize_step_row(state: &SettingsState) -> El {
@@ -811,18 +573,27 @@ fn resize_step_row(state: &SettingsState) -> El {
     );
     option_row(
         look,
-        RESIZE_STEP_META.row_spec().overridden(overridden),
+        RESIZE_STEP_META
+            .row_spec()
+            .overridden(overridden)
+            .revealed(state.is_row_revealed(RESIZE_STEP_ROW_KEY)),
         stepper,
     )
 }
 
-fn numbered_workspaces_row(look: &KylverLook) -> El {
+fn numbered_workspaces_row(state: &SettingsState, look: &KylverLook) -> El {
     let summary = row()
         .gap(6.0)
         .items_center()
         .child(keycap_pill(look, "Mod + 1..9, 0"))
         .child(keycap_pill(look, "Mod + Shift + 1..9, 0"));
-    option_row(look, NUMBERED_WORKSPACES_META.row_spec(), summary)
+    option_row(
+        look,
+        NUMBERED_WORKSPACES_META
+            .row_spec()
+            .revealed(state.is_row_revealed(NUMBERED_WORKSPACES_ROW_KEY)),
+        summary,
+    )
 }
 
 #[must_use]
@@ -864,7 +635,8 @@ fn lockscreen_keys_row(state: &SettingsState) -> El {
         look,
         LOCKSCREEN_KEYS_META
             .row_spec()
-            .overridden(!policy.is_default()),
+            .overridden(!policy.is_default())
+            .revealed(state.is_row_revealed(LOCKSCREEN_ROW_KEY)),
         controls,
     )
 }
@@ -876,7 +648,8 @@ fn universal_copy_paste_row(state: &SettingsState) -> El {
         look,
         UNIVERSAL_COPY_PASTE_META
             .row_spec()
-            .overridden(!policy.is_default()),
+            .overridden(!policy.is_default())
+            .revealed(state.is_row_revealed(UNIVERSAL_COPY_PASTE_ROW_KEY)),
         policy.enabled,
         |s, enabled, _| {
             s.cancel_recording_keybind();
@@ -1004,9 +777,12 @@ fn keybind_row(state: &SettingsState, look: &KylverLook, entry: &KeybindEntry) -
     controls = controls.child(capture).child(reset_btn);
 
     let description = keybind_description(entry);
+    let row_key = format!("settings-row-{}", entry.id);
     let row_el = option_row(
         look,
-        RowSpec::new(&entry.id, &entry.label, &description).overridden(entry.overridden),
+        RowSpec::new(&entry.id, &entry.label, &description)
+            .overridden(entry.overridden)
+            .revealed(state.is_row_revealed(&row_key)),
         controls,
     );
     if targets.is_empty() {
@@ -1080,10 +856,14 @@ fn workflows_section(
         look,
         vec![Some(option_row(
             look,
-            WORKFLOWS_META.row_spec().overridden(is_override),
+            WORKFLOWS_META
+                .row_spec()
+                .overridden(is_override)
+                .revealed(state.is_row_revealed(WORKFLOWS_ROW_KEY)),
             controls,
         ))],
     )
+    .map(|card| card.clip_rounded(look.round(10.0)))
 }
 
 fn workflow_script(state: &SettingsState) -> (bool, EditorTarget) {
@@ -1148,17 +928,14 @@ fn workflow_controls(look: &KylverLook, is_override: bool, target: EditorTarget)
 }
 
 fn keycap_pill(look: &KylverLook, label: &str) -> El {
-    let c = &look.kit.c;
+    let fill = look.fill.muted;
+    let ink = readable_body_ink(look, card_surface(look), fill, look.kit.c.text_muted);
     row()
         .px(8.0)
         .py(3.0)
         .items_center()
         .radius(look.round(6.0))
-        .fill(look.fill.muted)
+        .fill(fill)
         .border(1.0, control_border(look))
-        .child(
-            text(label.to_owned())
-                .font(mono_font(look))
-                .color(c.text_muted),
-        )
+        .child(text(label.to_owned()).font(mono_font(look)).color(ink))
 }

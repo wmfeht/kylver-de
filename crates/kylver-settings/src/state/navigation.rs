@@ -619,6 +619,11 @@ impl SettingsState {
         }
     }
 
+    #[must_use]
+    pub fn revealed_row_key(&self) -> Option<&str> {
+        self.nav.revealed_row_key.as_deref()
+    }
+
     pub(crate) fn is_row_revealed(&self, key: &str) -> bool {
         self.nav.revealed_row_key.as_deref() == Some(key)
     }
