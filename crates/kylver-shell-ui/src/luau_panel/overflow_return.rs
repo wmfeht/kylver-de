@@ -11,7 +11,7 @@ use kylver_luau::ExtensionManager;
 use kylver_shell_core::{ComponentHost, PopupCoordinator, ShellAction, ShellDispatcher};
 use rune::{Cursor, El, Spring, TextStyle, col, el, row, text};
 
-use super::{CARD_INSET, PanelLayout};
+use super::PanelLayout;
 
 pub(super) struct ReturnLink<'a> {
     pub(super) label: &'a str,
@@ -56,7 +56,7 @@ pub(super) fn render_overflow_return_link(
         .w_full()
         .h(28.0 * scale)
         .mb(6.0)
-        .px(2.0)
+        .px(2.0 * scale)
         .gap(6.0)
         .items_center()
         .radius(radius)
@@ -86,6 +86,7 @@ pub(super) fn mount_panel_card(
     (look, panel_style): (&KylverLook, PanelStyle),
     card_children: Vec<El>,
 ) -> El {
+    let (pad_v, pad_l, pad_r) = layout.card_padding();
     let card = panel_card_frame_with_effects(
         &format!("luau-panel-card:{card_key}"),
         owner_id,
@@ -96,10 +97,10 @@ pub(super) fn mount_panel_card(
         Some(&look.effects),
         card_children,
     )
-    .pt(CARD_INSET)
-    .pr(CARD_INSET - crate::luau_scroll::PANEL_SCROLL_CLIP_GUTTER_PX)
-    .pb(CARD_INSET)
-    .pl(CARD_INSET)
+    .pt(pad_v)
+    .pr(pad_r)
+    .pb(pad_v)
+    .pl(pad_l)
     .motion(Spring::NONE)
     .max_h(layout.available_outer_height)
     .on_background_press(|_host: &mut ComponentHost| {});

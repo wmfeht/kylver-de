@@ -155,7 +155,10 @@ impl LuauPanelSurface {
         pop_overflow_return(&self.extensions, &self.popups, dispatcher)
     }
 
-    fn return_overflow_label(&self) -> Option<&'static str> {
+    fn return_overflow_label(&self, inner_max_height: f32) -> Option<&'static str> {
+        if inner_max_height < 340.0 {
+            return None;
+        }
         let popups = self
             .popups
             .lock()
@@ -460,7 +463,7 @@ impl ShellComponent for LuauPanelSurface {
         };
         let look = crate::look_from_snapshot(&ctx.snapshot);
         let panel_style = PanelStyle::from_look(&look);
-        let return_label = self.return_overflow_label();
+        let return_label = self.return_overflow_label(layout.inner_max_height);
         if return_label.is_some() {
             layout.inner_max_height =
                 (layout.inner_max_height - (28.0 * panel_style.font_scale + 6.0)).max(0.0);

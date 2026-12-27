@@ -1032,10 +1032,14 @@ function M.on_action(state: TrayState, action_id: string, payload: JsonValue): (
 		end
 	elseif action_id == "menu_click_item" then
 		local menu_id = p.menu_id
-		if type(menu_id) == "number" and type(state.menu_item_id) == "string" then
-			pcall(shell.tray.click_menu_item, state.menu_item_id, menu_id)
-			clear_menu_state(state)
-			pcall(shell.ui.close_popup, "dbusmenu")
+		if type(menu_id) == "number" then
+			local target = if type(state.menu_item_id) == "string" and state.menu_item_id ~= ""
+				then state.menu_item_id
+				else state.expanded_item_id
+			if type(target) == "string" and target ~= "" then
+				pcall(shell.tray.click_menu_item, target, menu_id)
+				close_active_popup(state)
+			end
 		end
 	elseif action_id == "menu_toggle_pin" then
 		local item_id = p.id

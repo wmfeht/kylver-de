@@ -382,63 +382,142 @@ fn measure_max_contrast(png: &[u8], rect: [f32; 4]) -> f32 {
     best
 }
 
-fn render_overflow_submenu(theme_toml: &str) -> (Vec<u8>, HeadlessHarness) {
+struct SubmenuTheme {
+    label: &'static str,
+    toml: &'static str,
+    sans: &'static str,
+    mono: &'static str,
+}
+
+fn render_overflow_submenu(theme: &SubmenuTheme) -> (Vec<u8>, HeadlessHarness) {
     let mut cfg = config(BarEdge::Top, 720.0);
     cfg.viewport_size = (800.0, 720.0);
+    cfg.embedded_fonts = false;
     let mut harness = HeadlessHarness::new(cfg).expect("overflow tray bar");
     harness
         .hub()
-        .apply_theme_toml(theme_toml)
+        .apply_theme_toml(theme.toml)
         .expect("apply theme");
+    harness.runtime.set_font_families(theme.sans, theme.mono);
     harness.settle();
     assert!(harness.click_key("bar-overflow-btn"));
     harness.settle();
     assert!(harness.click_key("bar-overflow-item:kylver.tray"));
     harness.settle();
     open_dropbox_pause_one_hour(&mut harness);
+    harness.runtime.pointer_move(10.0, 680.0);
+    harness.advance(Duration::from_millis(250));
     harness.settle();
     let png = harness.render_software_png().expect("render submenu png");
     (png, harness)
 }
 
+fn text_width(harness: &HeadlessHarness, needle: &str) -> f32 {
+    harness
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.text.as_deref() == Some(needle))
+        .unwrap_or_else(|| panic!("missing text element `{needle}`"))
+        .rect[2]
+}
+
+#[test]
+fn inline_submenu_pointer_click_triggers_callback_and_closes_popup() {
+    let mut harness = bar(BarEdge::Top, 720.0);
+    assert!(harness.click_key(CHEVRON));
+    harness.advance(Duration::from_millis(300));
+    open_dropbox_pause_one_hour(&mut harness);
+
+    let one_hour_key = keys(&harness, "tray-inline-menu-item:22")
+        .into_iter()
+        .find(|k| k.ends_with("tray-inline-menu-item:22"))
+        .expect("1 hour leaf item");
+    assert!(harness.click_key(&one_hour_key));
+    harness.settle();
+
+    let clicks = harness.hub().tray().take_offline_menu_clicks();
+    assert_eq!(
+        clicks.len(),
+        1,
+        "expected one DBusMenu click, got {clicks:?}"
+    );
+    assert_eq!(
+        clicks[0].1, 22,
+        "expected menu_id 22 (1 hour), got {clicks:?}"
+    );
+    assert!(
+        clicks[0].0.contains("dropbox"),
+        "expected dropbox target id, got {clicks:?}"
+    );
+    assert!(
+        harness.telemetry()["active_popout"].is_null(),
+        "popup must close after clicking inline leaf item"
+    );
+}
+
+fn assert_aa_contrast(h: &HeadlessHarness, png: &[u8], (contains, ends): (&str, &str), name: &str) {
+    let key = keys(h, contains)
+        .into_iter()
+        .find(|k| k.ends_with(ends))
+        .unwrap_or_else(|| panic!("missing element `{contains}`..`{ends}`"));
+    let rect = h.element_rect(&key).expect("element rect");
+    let ratio = measure_max_contrast(png, rect);
+    assert!(ratio >= 4.5, "{name}: contrast {ratio:.2}:1 < 4.5:1");
+}
+
+fn assert_submenu_style(label: &str, png: &[u8], h: &HeadlessHarness) {
+    assert_aa_contrast(
+        h,
+        png,
+        ("tray-manage-label:", "/dropbox"),
+        &format!("{label} Dropbox label"),
+    );
+    assert_aa_contrast(
+        h,
+        png,
+        ("tray-inline-menu-item:22", "tray-inline-menu-item:22"),
+        &format!("{label} focused item"),
+    );
+    assert_aa_contrast(
+        h,
+        png,
+        ("tray-manage-footer", "tray-manage-footer"),
+        &format!("{label} footer hint"),
+    );
+    if let Some(dir) = std::env::var_os("KYLVER_SNAP_DIR").map(PathBuf::from) {
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join(format!("submenu-{label}.png")), png).expect("write png");
+    }
+}
+
 #[test]
 fn nested_submenu_renders_rounded_and_square_styles_with_aa_contrast() {
-    let snap_dir = std::env::var_os("KYLVER_SNAP_DIR").map(PathBuf::from);
-    let rounded_toml =
-        "roundness = 1.0\n[typography]\nsans = \"Inter\"\nmono = \"JetBrainsMono Nerd Font\"\n";
-    let square_toml = "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\n";
+    let rounded = SubmenuTheme {
+        label: "rounded",
+        toml: "roundness = 1.0\n[typography]\nsans = \"Inter\"\nmono = \"JetBrainsMono Nerd Font\"\n",
+        sans: "Inter",
+        mono: "JetBrainsMono Nerd Font",
+    };
+    let square = SubmenuTheme {
+        label: "square",
+        toml: "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\n",
+        sans: "FiraCode Nerd Font Propo",
+        mono: "FiraCode Nerd Font Propo",
+    };
 
-    let (rounded_png, rounded_h) = render_overflow_submenu(rounded_toml);
-    let (square_png, square_h) = render_overflow_submenu(square_toml);
+    let (rounded_png, rounded_h) = render_overflow_submenu(&rounded);
+    let (square_png, square_h) = render_overflow_submenu(&square);
 
     assert_ne!(rounded_png, square_png, "rounded and square must differ");
-    for (label, png, h) in [
-        ("rounded", &rounded_png, &rounded_h),
-        ("square", &square_png, &square_h),
-    ] {
-        let item_key = keys(h, "tray-inline-menu-item:22")
-            .into_iter()
-            .find(|k| k.ends_with("tray-inline-menu-item:22"))
-            .expect("focused 1 hour item");
-        let item_rect = h.element_rect(&item_key).expect("focused item rect");
-        let contrast = measure_max_contrast(png, item_rect);
-        assert!(
-            contrast >= 4.5,
-            "{label}: focused submenu item contrast {contrast:.2}:1 < 4.5:1"
+    for sample in ["System Tray", "Open Dropbox folder"] {
+        let r_w = text_width(&rounded_h, sample);
+        let s_w = text_width(&square_h, sample);
+        assert_ne!(
+            r_w, s_w,
+            "expected different `{sample}` glyph widths (Inter={r_w}, FiraCode={s_w})"
         );
-        let footer_key = keys(h, "tray-manage-footer")
-            .into_iter()
-            .find(|k| k.ends_with("tray-manage-footer"))
-            .expect("footer row");
-        let footer_rect = h.element_rect(&footer_key).expect("footer rect");
-        let f_contrast = measure_max_contrast(png, footer_rect);
-        assert!(
-            f_contrast >= 4.5,
-            "{label}: footer hint contrast {f_contrast:.2}:1 < 4.5:1"
-        );
-        if let Some(dir) = &snap_dir {
-            let _ = std::fs::create_dir_all(dir);
-            std::fs::write(dir.join(format!("submenu-{label}.png")), png).expect("write png");
-        }
     }
+
+    assert_submenu_style(rounded.label, &rounded_png, &rounded_h);
+    assert_submenu_style(square.label, &square_png, &square_h);
 }

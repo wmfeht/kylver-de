@@ -246,6 +246,7 @@ mod watcher;
 struct TrayServiceInner {
     snapshot: RwLock<TraySnapshot>,
     offline_menus: RwLock<HashMap<String, TrayMenuItem>>,
+    offline_menu_clicks: RwLock<Vec<(String, i32)>>,
     connection: AsyncMutex<Option<Connection>>,
     icon_dirs: Vec<PathBuf>,
     icon_cache_dir: PathBuf,
@@ -268,6 +269,7 @@ impl TrayService {
             inner: Arc::new(TrayServiceInner {
                 snapshot: RwLock::new(TraySnapshot::default()),
                 offline_menus: RwLock::new(HashMap::new()),
+                offline_menu_clicks: RwLock::new(Vec::new()),
                 connection: AsyncMutex::new(None),
                 icon_dirs,
                 icon_cache_dir,
@@ -306,6 +308,17 @@ impl TrayService {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
+    }
+
+    #[must_use]
+    pub fn take_offline_menu_clicks(&self) -> Vec<(String, i32)> {
+        std::mem::take(
+            &mut *self
+                .inner
+                .offline_menu_clicks
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     fn find_offline_menu(&self, item: &TrayItem, requested: &str) -> Option<TrayMenuItem> {
@@ -439,6 +452,11 @@ impl TrayService {
         let maybe_conn = self.inner.connection.lock().await.clone();
         let Some(conn) = maybe_conn else {
             if self.find_offline_menu(&item, id).is_some() {
+                self.inner
+                    .offline_menu_clicks
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((id.to_owned(), menu_id));
                 return Ok(());
             }
             return Err(ServiceError::Dbus(

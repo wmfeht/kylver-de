@@ -409,12 +409,38 @@ local function render_return_footer(
 	})
 end
 
+local function find_menu_entry_label(entries: { TrayMenuEntry }, target_id: number): string?
+	for _, entry in ipairs(entries) do
+		if entry.id == target_id then
+			local label = Panel.clean_label(entry.label)
+			return if label ~= "" then label else nil
+		end
+		if type(entry.children) == "table" then
+			local found = find_menu_entry_label(entry.children :: { TrayMenuEntry }, target_id)
+			if found ~= nil then
+				return found
+			end
+		end
+	end
+	return nil
+end
+
 function Panel.footer_targets(inline: InlineMenuState?): (string, string?)
 	local esc_label = "Close"
 	local left_label: string? = nil
 	if inline ~= nil then
 		if type(inline.item_key) == "string" and inline.item_key ~= "" then
-			if #inline.expanded_submenu_ids > 0 then
+			local depth = #inline.expanded_submenu_ids
+			if depth > 1 then
+				local parent_id = inline.expanded_submenu_ids[depth - 1]
+				local parent_label = find_menu_entry_label(Panel.extract_children(inline.root), parent_id)
+				local fallback = if type(inline.item_title) == "string" and inline.item_title ~= ""
+					then inline.item_title
+					else "Menu"
+				local parent = parent_label or fallback
+				esc_label = parent
+				left_label = parent
+			elseif depth == 1 then
 				local parent = if type(inline.item_title) == "string" and inline.item_title ~= ""
 					then inline.item_title
 					else "Menu"
@@ -602,8 +628,8 @@ function Panel.render_dbusmenu(
 					has_submenu = has_submenu,
 					disabled = disabled,
 					bg = if focused then "accent.bg" else nil,
-					border_width = if focused then 2 else nil,
-					border_color = if focused then "border.focus" else nil,
+					border_width = 2,
+					border_color = if focused then "border.focus" else "transparent",
 					opacity = if disabled then 0.45 else 1.0,
 					on_press = press_action,
 				})
@@ -798,7 +824,7 @@ local function render_inline_menu_entries(
 						ui.row({
 							key = "tray-inline-submenu:" .. tostring(entry.id),
 							gap = 0,
-							padding = { left = (if depth == 0 then 28 else 12) * scale, right = (if depth == 0 then 11 else 0) * scale, top = 2, bottom = 2 },
+							padding = { left = (if depth == 0 then 32 else 12) * scale, right = (if depth == 0 then 11 else 0) * scale, top = 2, bottom = 2 },
 						}, {
 							ui.box({
 								width = 2,
@@ -900,7 +926,7 @@ function Panel.render_manage(
 			Panel.item_actions(app_props, item, if panel_ctx then panel_ctx.monitor_name else nil)
 
 			local icon_tint = if is_expanded then "text.accent" else "bar.fg"
-			local label_color = if is_expanded then "text.accent" else "text.strong"
+			local label_color = "text.strong"
 
 			local row_children: { ViewNode } = {
 				ui.row(app_props, {
@@ -977,20 +1003,38 @@ function Panel.render_manage(
 				)
 			end
 
+			local border_w = if is_focused then 2 else 0
+			local accent_w = if is_expanded and not is_focused then 3 else 0
+			local pad_v = math.max(0, 5 * scale - border_w)
+			local pad_l = math.max(0, 12 * scale - border_w - accent_w)
+			local pad_r = math.max(0, 8 * scale - border_w)
 			table.insert(
 				rows,
 				ui.row({
 					key = "tray-manage-row:" .. key,
 					min_height = 38 * scale,
-					align = "center",
-					gap = 4 * scale,
-					padding = { top = 3 * scale, bottom = 3 * scale, left = 10 * scale, right = 6 * scale },
+					align = "stretch",
+					gap = 0,
+					padding = { top = 0, bottom = 0, left = 0, right = 0 },
 					radius = if is_focused then 6 else 0,
 					bg = if is_expanded then "fill.highlight" else "transparent",
-					border_width = 2,
+					border_width = border_w,
 					border_color = if is_focused then "border.focus" else "transparent",
 					hover_bg = if is_expanded then nil else "bg.hover",
-				}, row_children)
+				}, {
+					ui.box({
+						key = "tray-manage-accent:" .. key,
+						width = accent_w,
+						bg = if accent_w > 0 then "border.focus" else "transparent",
+					}, {}),
+					ui.row({
+						flex = 1,
+						min_width = 0,
+						align = "center",
+						gap = 4 * scale,
+						padding = { top = pad_v, bottom = pad_v, left = pad_l, right = pad_r },
+					}, row_children),
+				})
 			)
 
 			if is_expanded and inline ~= nil then
