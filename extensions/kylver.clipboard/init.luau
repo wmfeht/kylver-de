@@ -923,42 +923,40 @@ function M.on_key(state: ClipboardState, ev: any): (boolean, string?)
 	return handled, nil
 end
 
+local function resolve_action_index(state: ClipboardState, payload: any): number?
+	if type(payload) == "table" then
+		if type(payload.id) == "string" and payload.id ~= "" then
+			for idx, entry in ipairs(state.filtered) do
+				if entry.id == payload.id then
+					return idx
+				end
+			end
+			return nil
+		elseif type(payload.index) == "number" then
+			local idx = math.floor(payload.index)
+			if idx >= 1 and idx <= #state.filtered then
+				return idx
+			end
+			return nil
+		end
+	elseif state.selected >= 1 and state.selected <= #state.filtered then
+		return state.selected
+	end
+	return nil
+end
+
 function M.on_action(state: ClipboardState, action_id: string, payload: any)
 	if action_id == "select_entry" or action_id == "paste_entry" then
-		if type(payload) == "table" and type(payload.index) == "number" then
-			local idx = math.floor(payload.index)
-			if idx >= 1 and idx <= #state.filtered then
-				state.selected = idx
-				paste_and_close(state, idx)
-			end
-		elseif type(payload) == "table" and type(payload.id) == "string" and payload.id ~= "" then
-			for idx, entry in ipairs(state.filtered) do
-				if entry.id == payload.id then
-					state.selected = idx
-					paste_and_close(state, idx)
-					break
-				end
-			end
-		elseif state.selected >= 1 and state.selected <= #state.filtered then
-			paste_and_close(state, state.selected)
+		local idx = resolve_action_index(state, payload)
+		if idx ~= nil then
+			state.selected = idx
+			paste_and_close(state, idx)
 		end
 	elseif action_id == "copy_selected" or action_id == "copy_entry" then
-		if type(payload) == "table" and type(payload.index) == "number" then
-			local idx = math.floor(payload.index)
-			if idx >= 1 and idx <= #state.filtered then
-				state.selected = idx
-				copy_only(state, idx)
-			end
-		elseif type(payload) == "table" and type(payload.id) == "string" and payload.id ~= "" then
-			for idx, entry in ipairs(state.filtered) do
-				if entry.id == payload.id then
-					state.selected = idx
-					copy_only(state, idx)
-					break
-				end
-			end
-		elseif state.selected >= 1 and state.selected <= #state.filtered then
-			copy_only(state, state.selected)
+		local idx = resolve_action_index(state, payload)
+		if idx ~= nil then
+			state.selected = idx
+			copy_only(state, idx)
 		end
 	elseif action_id == "focus_entry" then
 		disarm_clear(state)

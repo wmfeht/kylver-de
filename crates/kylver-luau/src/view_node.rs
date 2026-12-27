@@ -710,6 +710,8 @@ pub enum ViewNode {
         label: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon_color: Option<String>,
         #[serde(default)]
         variant: ButtonVariant,
         #[serde(default)]

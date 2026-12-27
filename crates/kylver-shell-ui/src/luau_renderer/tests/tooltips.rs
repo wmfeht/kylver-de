@@ -218,6 +218,7 @@ fn panel_runtime() -> CpuPanelRuntime<TestRuntimeState> {
         },
         label: "Lock".to_owned(),
         icon: None,
+        icon_color: None,
         variant: ButtonVariant::Default,
         disabled: false,
         active: false,

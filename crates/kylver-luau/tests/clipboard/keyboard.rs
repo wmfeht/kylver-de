@@ -335,3 +335,55 @@ fn one_click_paste_copy_only_target_gone_and_non_pasting_actions() {
         "paste must be cancelled cleanly when target window disappears"
     );
 }
+
+#[test]
+fn post_reorder_id_resolution_prefers_id_over_stale_index() {
+    let bridge = Arc::new(ClipboardMockBridge::new(vec![
+        text_entry("a1", "first item", false),
+        text_entry("b2", "second item", false),
+        text_entry("c3", "third item", false),
+    ]));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = open_modal(&mut mgr);
+    bridge.clear_logs();
+
+    // Reverse order so "a1" moves from index 1 to index 3 and "c3" moves to index 1.
+    let reordered = vec![
+        text_entry("c3", "third item", false),
+        text_entry("b2", "second item", false),
+        text_entry("a1", "first item", false),
+    ];
+    bridge.lock_state().entries = reordered.clone();
+    mgr.deliver_event("clipboard.changed", json!({ "entries": reordered }));
+    assert_eq!(
+        rendered_row_ids(&render_modal(&mut mgr, &ctx)),
+        vec!["c3", "b2", "a1"]
+    );
+
+    // copy_selected with stale index 1 must act on "a1", not "c3".
+    let _ = mgr.dispatch_action(
+        "kylver.clipboard",
+        "copy_selected",
+        json!({ "id": "a1", "index": 1 }),
+    );
+    assert_eq!(bridge.copied_entries(), vec!["a1"]);
+    assert!(bridge.pasted_entries().is_empty());
+
+    // select_entry with stale index 1 must paste "a1", not "c3".
+    let _ = mgr.dispatch_action(
+        "kylver.clipboard",
+        "select_entry",
+        json!({ "id": "a1", "index": 1 }),
+    );
+    assert_eq!(bridge.pasted_entries(), vec!["a1"]);
+
+    // Missing id must not fall back to stale index.
+    bridge.clear_logs();
+    let _ctx2 = open_modal(&mut mgr);
+    let _ = mgr.dispatch_action(
+        "kylver.clipboard",
+        "select_entry",
+        json!({ "id": "deleted-id", "index": 1 }),
+    );
+    assert!(bridge.pasted_entries().is_empty());
+}

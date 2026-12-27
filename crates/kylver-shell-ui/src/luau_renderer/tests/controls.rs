@@ -21,6 +21,7 @@ fn mute_button(width: f32, height: f32) -> ViewNode {
         },
         label: "Mute".to_owned(),
         icon: Some("volume-x".to_owned()),
+        icon_color: None,
         variant: ButtonVariant::Primary,
         disabled: false,
         active: false,

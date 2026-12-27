@@ -20,6 +20,7 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
     let ViewNode::Button {
         label,
         icon,
+        icon_color,
         variant,
         disabled,
         active,
@@ -37,6 +38,7 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
             key: &key,
             label,
             icon: icon.as_deref(),
+            icon_color: icon_color.as_deref().map(|tok| resolve_color(tok, look)),
             icon_size: render.props.style.font_size,
             variant: *variant,
             disabled: *disabled,
@@ -55,6 +57,7 @@ struct ButtonSpec<'a> {
     key: &'a str,
     label: &'a str,
     icon: Option<&'a str>,
+    icon_color: Option<Color>,
     icon_size: Option<f32>,
     variant: ButtonVariant,
     disabled: bool,
@@ -184,7 +187,7 @@ fn styled_action_button(
         .press_scale(0.98);
     if let Some(g) = spec.icon {
         let size = button_icon_size(spec.icon_size, icon_only, 15.0);
-        btn = btn.child(render_inline_glyph(g, size, fg));
+        btn = btn.child(render_inline_glyph(g, size, spec.icon_color.unwrap_or(fg)));
     }
     if !icon_only {
         btn = btn.child(

@@ -480,7 +480,7 @@ fn check_modal_policy(manifest: &kylver_luau::ExtensionManifest) {
     let Some(modal) = &manifest.modal else {
         panic!("kylver.clipboard must define [modal] spec");
     };
-    assert_eq!(modal.width, Some(680.0));
+    assert_eq!(modal.width, Some(760.0));
     assert!((modal.max_width_fraction - 0.90).abs() < 1e-6);
     assert!((modal.max_height_fraction - 0.85).abs() < 1e-6);
     assert_eq!(modal.keys, ModalKeyPolicy::Exclusive);
@@ -488,6 +488,7 @@ fn check_modal_policy(manifest: &kylver_luau::ExtensionManifest) {
     assert!(modal.dismiss_on_outside_click);
     assert!(!modal.dismiss_on_escape);
     assert_eq!(modal.chrome, ModalChrome::Card);
+    assert_eq!(modal.card_padding, Some(0.0));
     assert!(!modal.preload_on_start);
 }
 

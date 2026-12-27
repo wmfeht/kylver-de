@@ -13,6 +13,7 @@ fn check_action_layout(variant: ButtonVariant, width: Option<f32>, flex: Option<
         variant,
         label: if glyph { String::new() } else { "Mute".into() },
         icon: glyph.then(|| "󰒭".into()),
+        icon_color: None,
         active: false,
         disabled: false,
     };

@@ -406,6 +406,7 @@ export type DotProps = mergeProps<WidgetProps, {
 export type ButtonProps = mergeProps<WidgetProps, {
 	label: string,
 	icon: string?,
+	icon_color: string?,
 	variant: ButtonVariant?,
 	disabled: boolean?,
 	active: boolean?,

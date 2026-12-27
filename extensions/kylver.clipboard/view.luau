@@ -478,15 +478,15 @@ local function build_keycap_pair(id: string, key_label: string, action_label: st
 	return ui.row({
 		key = "clipboard-keycap-pair-" .. id,
 		align = "center",
-		gap = 6,
+		gap = 7,
 	}, {
 		ui.box({
 			key = "clipboard-keycap-" .. id,
 			bg = "surface.bar",
-			border_color = "border.base",
+			border_color = "text.muted",
 			border_width = 1,
 			radius = cap_radius,
-			padding = { v = 2, h = 6 },
+			padding = { v = 3, h = 7 },
 			align = "center",
 			justify = "center",
 		}, {
@@ -498,7 +498,7 @@ local function build_keycap_pair(id: string, key_label: string, action_label: st
 		}),
 		ui.text(action_label, {
 			font_size = 11,
-			color = "text.muted",
+			color = "text.base",
 		}),
 	})
 end
@@ -551,6 +551,7 @@ local function build_search_field(
 				label = "",
 				icon = "close",
 				variant = "ghost",
+				height = 24,
 				padding = { v = 2, h = 4 },
 				font_size = 12,
 				tooltip = "Clear search (Esc)",
@@ -562,12 +563,13 @@ local function build_search_field(
 	local search_inner = ui.row({
 		key = "clipboard-search-bar",
 		motion = "none",
-		width = math.max(80, field_width - 8),
+		width = math.max(80, field_width - 12),
+		height = 36,
 		bg = "surface.bar",
-		border_color = "border.base",
+		border_color = "text.muted",
 		border_width = 1,
 		radius = item_radius,
-		padding = { v = 7, h = 10 },
+		padding = { v = 3, h = 10 },
 		gap = 8,
 		align = "center",
 	}, search_children)
@@ -579,7 +581,7 @@ local function build_search_field(
 		padding = 2,
 		radius = focus_radius,
 		border_color = "border.focus",
-		border_width = 1.5,
+		border_width = 2,
 		align = "center",
 		justify = "center",
 	}, {
@@ -629,10 +631,11 @@ local function build_header(
 				motion = "none",
 				label = if stacked then "Clear" else "Clear history",
 				icon = "trash",
+				icon_color = "danger",
 				variant = "danger",
 				bg = "surface.base",
-				color = "danger",
-				padding = { v = 4, h = 8 },
+				color = "text.strong",
+				padding = { v = 4, h = 10 },
 				font_size = 12,
 				tooltip = if pinned_count > 0
 					then "Clear unpinned entries (Shift+Delete to clear all including pinned)"
@@ -656,9 +659,12 @@ local function build_header(
 		})
 	)
 
+	local pad_h = if stacked then 10 else 16
 	return ui.row({
 		key = "clipboard-header",
 		width = width,
+		bg = "surface.base",
+		padding = { top = 10, bottom = 10, left = pad_h, right = pad_h },
 		clip = true,
 		align = "center",
 		justify = "space-between",
@@ -796,11 +802,11 @@ local function build_row_node(
 		width = list_row_width,
 		align = "center",
 		gap = 8,
-		padding = { v = 8, h = 10 },
+		padding = { v = 10, h = 12 },
 		radius = item_radius,
 		bg = if is_sel then "accent.bg" else "transparent",
 		hover_bg = if is_sel then "accent.bg" else "hover",
-		on_press = ui.action("select_entry", { index = idx }),
+		on_press = ui.action("select_entry", { id = entry.id, index = idx }),
 	}, row_children)
 end
 
@@ -813,10 +819,10 @@ local function build_preview_pane(
 	item_radius: number,
 	decode_px: number
 ): ViewNode
-	local pad_h = if stacked or preview_width < 290 then 8 else 14
+	local pad_h = if stacked or preview_width < 290 then 10 else 16
 	local tight_v = pane_height < 120
 	local compact_v = pane_height < 160
-	local pad_v = if tight_v then 6 elseif compact_v then 8 else 12
+	local pad_v = if tight_v then 8 elseif compact_v then 10 else 12
 	local content_width = math.max(120, preview_width - pad_h * 2)
 	local detail_meta = build_detail_meta(active)
 	local meta_key = if active.entry_type == "image"
@@ -949,7 +955,7 @@ local function build_preview_pane(
 		variant = "primary",
 		bg = "accent",
 		color = "text.inverse",
-		padding = { v = 4, h = if stacked then 8 else 12 },
+		padding = { v = 6, h = if stacked then 10 else 16 },
 		font_size = 12,
 		tooltip = "Copy to clipboard without pasting",
 		on_press = ui.action("copy_selected", { id = active.id, index = sel }),
@@ -961,10 +967,10 @@ local function build_preview_pane(
 		variant = "default",
 		bg = if active.pinned then "accent.bg" else "surface.bar",
 		color = if active.pinned then "text.accent" else "text.strong",
-		border_color = if active.pinned then "border.accent" else "border.base",
+		border_color = if active.pinned then "border.accent" else "text.muted",
 		border_width = 1,
 		active = active.pinned,
-		padding = { v = 4, h = if stacked then 6 else 10 },
+		padding = { v = 6, h = if stacked then 8 else 14 },
 		font_size = 12,
 		tooltip = "Toggle pin (Ctrl+P)",
 		on_press = ui.action("toggle_pin", { id = active.id, index = sel }),
@@ -973,10 +979,11 @@ local function build_preview_pane(
 		key = "clipboard-preview-delete-btn",
 		label = "Remove",
 		icon = "trash",
+		icon_color = "danger",
 		variant = "danger",
 		bg = "surface.bar",
-		color = "danger",
-		padding = { v = 4, h = if stacked then 6 else 8 },
+		color = "text.strong",
+		padding = { v = 6, h = if stacked then 6 else 6 },
 		font_size = 12,
 		tooltip = "Delete entry (Delete)",
 		on_press = ui.action("delete_entry", { id = active.id, index = sel }),
@@ -1027,8 +1034,9 @@ local function build_preview_pane(
 		key = "clipboard-preview-pane",
 		width = preview_width,
 		max_height = pane_height,
+		bg = "surface.bar",
 		padding = { top = pad_v, bottom = pad_v, left = pad_h, right = pad_h },
-		gap = if tight_v then 4 elseif compact_v then 6 else 10,
+		gap = if tight_v then 6 elseif compact_v then 8 else 10,
 	}, preview_children)
 end
 
@@ -1042,6 +1050,7 @@ local function build_footer(
 	pinned_count: number,
 	clear_include_pinned: boolean
 ): ViewNode
+	local pad_h = if stacked then 10 else 16
 	if show_clear_confirm then
 		local footer_hint = clear_confirm_footer_hint(total_entries, pinned_count, clear_include_pinned)
 		local footer_hint_color = if clear_include_pinned or pinned_count == 0
@@ -1050,9 +1059,10 @@ local function build_footer(
 		return ui.row({
 			key = "clipboard-footer",
 			width = width,
+			bg = "surface.base",
 			align = "center",
 			justify = "space-between",
-			padding = { top = 2 },
+			padding = { top = 10, bottom = 10, left = pad_h, right = pad_h },
 			gap = 8,
 		}, {
 			ui.text(footer_hint, {
@@ -1091,9 +1101,10 @@ local function build_footer(
 	return ui.row({
 		key = "clipboard-footer",
 		width = width,
+		bg = "surface.base",
 		align = "center",
 		justify = "space-between",
-		padding = { top = 2 },
+		padding = { top = 10, bottom = 10, left = pad_h, right = pad_h },
 		gap = 8,
 		clip = true,
 	}, pairs)
@@ -1119,8 +1130,9 @@ end
 
 function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
-	local width = math.min(680, math.max(320, ctx.monitor_width or 1920) * 0.90) - 30
-	local height = math.max(240, ctx.monitor_height or 1080) * 0.85 - 30
+	local mon_w = math.max(320, ctx.monitor_width or 1920)
+	local width = math.min(760, math.max(240, mon_w * 0.90))
+	local height = math.max(240, ctx.monitor_height or 1080) * 0.85
 	local stacked = width < 490
 	local total_entries = #state.entries
 	local pinned_count = count_pinned(state.entries)
@@ -1129,12 +1141,11 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		then (if stacked and pinned_count > 0 then 86 else 52)
 		else 0
 	local pane_height = math.clamp(height - 150 - confirm_reserve, 96, 360)
-	local side_pad = if stacked then 8 else 12
+	local side_pad = if stacked then 10 else 16
 	local inner_width = width - side_pad * 2
-	local list_ratio = if inner_width < 580 then 0.42 else 0.48
-	local list_width = if stacked then inner_width else math.floor(inner_width * list_ratio)
-	local list_row_width = list_width - 10
-	local preview_width = if stacked then inner_width else inner_width - list_width - 25
+	local list_width = if stacked then width else math.floor((width - 1) * 0.5)
+	local list_row_width = if stacked then inner_width else list_width - side_pad * 2
+	local preview_width = if stacked then width else width - list_width - 1
 	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local item_radius = math.min(radius, 8)
@@ -1158,8 +1169,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		body = ui.col({
 			key = "clipboard-body-shell",
 			width = width,
-			bg = "surface.bar",
-			radius = item_radius,
+			bg = "surface.base",
 			padding = { top = 12, bottom = 12, left = side_pad, right = side_pad },
 			gap = 10,
 		}, {
@@ -1198,11 +1208,12 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		end
 
 		local row_nodes: { ViewNode } = {}
+		local scroll_row_width = if total_filtered > 4 then list_row_width - 8 else list_row_width
 		for idx = start_idx, end_idx do
 			local entry = state.filtered[idx]
 			table.insert(
 				row_nodes,
-				build_row_node(entry, idx, idx == sel, sel, list_row_width, item_radius, query_token)
+				build_row_node(entry, idx, idx == sel, sel, scroll_row_width, item_radius, query_token)
 			)
 		end
 
@@ -1210,17 +1221,24 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		local list_pane = ui.col({
 			key = "clipboard-left-pane",
 			width = list_width,
+			bg = "surface.base",
 			padding = { top = list_pad_v, bottom = list_pad_v },
 			gap = if pane_height < 160 then 6 else 10,
 		}, {
-			search_field,
+			ui.box({
+				key = "clipboard-search-wrap",
+				width = list_width,
+				padding = { left = side_pad, right = side_pad },
+			}, {
+				search_field,
+			}),
 			ui.scroll({
 				key = "clipboard-list-scroll",
 				width = list_width,
 				axis = "vertical",
 				max_height = if stacked then 148 else math.max(48, pane_height - (if pane_height < 160 then 54 else 62)),
 				clip = true,
-				padding = { right = 10, bottom = 4 },
+				padding = { left = side_pad, right = side_pad, bottom = 2 },
 				gap = 4,
 				on_wheel = ui.action("list_wheel"),
 			}, row_nodes),
@@ -1241,7 +1259,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		if stacked then
 			split_children = {
 				list_pane,
-				ui.separator({ key = "clipboard-split-divider", width = inner_width }),
+				ui.box({ key = "clipboard-split-divider", width = width, height = 1, bg = "border.base" }, {}),
 				preview_pane,
 			}
 		else
@@ -1250,7 +1268,7 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 				ui.box({
 					key = "clipboard-split-divider",
 					width = 1,
-					bg = "border.subtle",
+					bg = "border.base",
 				}, {}),
 				preview_pane,
 			}
@@ -1260,15 +1278,13 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		body = ui.box({
 			key = "clipboard-body-shell",
 			width = width,
-			bg = "surface.bar",
-			radius = item_radius,
-			padding = { left = side_pad, right = side_pad },
+			bg = "surface.base",
 			clip = true,
 		}, {
 			split({
 				key = "clipboard-split",
-				width = inner_width,
-				gap = if stacked then 0 else 12,
+				width = width,
+				gap = 0,
 				align = "stretch",
 			}, split_children),
 		})
@@ -1287,26 +1303,32 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 
 	local modal_children: { ViewNode } = {
 		header,
-		ui.separator({ key = "clipboard-header-sep", width = width }),
+		ui.box({ key = "clipboard-header-sep", width = width, height = 1, bg = "border.base" }, {}),
 	}
 	if show_clear_confirm then
 		table.insert(
 			modal_children,
-			build_clear_confirm_bar(
-				width,
-				stacked,
-				item_radius,
-				total_entries,
-				pinned_count,
-				state.clear_include_pinned
-			)
+			ui.box({
+				key = "clipboard-clear-confirm-wrap",
+				width = width,
+				bg = "surface.base",
+				padding = { top = 8, bottom = 0, left = side_pad, right = side_pad },
+			}, {
+				build_clear_confirm_bar(
+					inner_width,
+					stacked,
+					item_radius,
+					total_entries,
+					pinned_count,
+					state.clear_include_pinned
+				),
+			})
 		)
 	end
 	table.insert(modal_children, body)
-	table.insert(modal_children, ui.separator({ key = "clipboard-footer-sep", width = width }))
+	table.insert(modal_children, ui.box({ key = "clipboard-footer-sep", width = width, height = 1, bg = "border.base" }, {}))
 	table.insert(modal_children, footer)
 
-	local modal_gap = if height < 320 then 6 else 10
 	local container: typeof(ui.scroll) = if stacked
 			or height < 260
 			or (show_clear_confirm and height < 320)
@@ -1316,8 +1338,9 @@ function View.render_modal(state: ClipboardState, modal_ctx: any): ViewNode
 		key = "kylver-clipboard-modal",
 		width = width,
 		max_height = height,
+		bg = "surface.base",
 		clip = true,
-		gap = modal_gap,
+		gap = 0,
 	}, modal_children)
 end
 

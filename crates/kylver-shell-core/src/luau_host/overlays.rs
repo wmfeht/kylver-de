@@ -165,6 +165,13 @@ struct ModalRequest {
     toggle: bool,
 }
 
+struct ModalOpenNotice {
+    resolved_id: String,
+    prev_id: Option<String>,
+    args: Value,
+    monitor: Option<String>,
+}
+
 impl RealHostBridge {
     fn is_known_panel_extension(&self, id: &str) -> bool {
         self.modal_registry
@@ -394,7 +401,12 @@ impl RealHostBridge {
         let prev_id = previous
             .map(|p| p.ext_id)
             .filter(|prev| prev != &resolved_id);
-        self.notify_modal_opened(&resolved_id, prev_id, args, monitor);
+        self.notify_modal_opened(ModalOpenNotice {
+            resolved_id: resolved_id.clone(),
+            prev_id,
+            args,
+            monitor,
+        });
 
         self.dispatcher
             .dispatch(ShellAction::ShowPanel(LUAU_MODAL_SURFACE_ID.to_owned()));
@@ -406,16 +418,16 @@ impl RealHostBridge {
         }))
     }
 
-    fn notify_modal_opened(
-        &self,
-        resolved_id: &str,
-        prev_id: Option<String>,
-        args: Value,
-        monitor: Option<String>,
-    ) {
+    fn notify_modal_opened(&self, notice: ModalOpenNotice) {
         let Some(mgr_arc) = self.upgrade_extensions() else {
             return;
         };
+        let ModalOpenNotice {
+            resolved_id,
+            prev_id,
+            args,
+            monitor,
+        } = notice;
         let snap = self.hub.snapshot();
         let modal_ctx = overlay_modal_ctx(
             monitor.unwrap_or_default(),
@@ -425,14 +437,13 @@ impl RealHostBridge {
         );
         if let Ok(mgr) = mgr_arc.try_lock() {
             let prev_handle = prev_id.as_deref().and_then(|id| mgr.extension_handle(id));
-            let target_handle = mgr.extension_handle(resolved_id);
+            let target_handle = mgr.extension_handle(&resolved_id);
             drop(mgr);
             run_modal_transition(prev_handle, target_handle, args, &modal_ctx);
             return;
         }
         // Re-entrant call from inside a Luau extension turn: defer lifecycle hooks until
         // the outer `ExtensionManager` lock releases to avoid self-deadlock.
-        let deferred_id = resolved_id.to_owned();
         let dispatcher = self.dispatcher.clone();
         drop(self.hub.spawn_blocking(move || {
             let (prev_handle, target_handle) = {
@@ -441,7 +452,7 @@ impl RealHostBridge {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (
                     prev_id.as_deref().and_then(|id| mgr.extension_handle(id)),
-                    mgr.extension_handle(&deferred_id),
+                    mgr.extension_handle(&resolved_id),
                 )
             };
             run_modal_transition(prev_handle, target_handle, args, &modal_ctx);
