@@ -249,12 +249,20 @@ fn draft_persists_across_reselect_navigation_search_and_hide_until_discard_or_ad
     assert_eq!(
         (
             state.startup.add_open,
+            state.startup.add_mode,
             state.has_startup_draft(),
             toolbar_toggle_label(&state),
             state.draft_edits.contains_key(DRAFT_KEY_NAME),
             state.startup.draft_terminal,
         ),
-        (false, false, "+ Add Startup App", false, false)
+        (
+            false,
+            StartupAddMode::ManualCommand,
+            false,
+            "Add Startup App",
+            false,
+            false,
+        )
     );
 
     seed_work_calendar_draft(&mut state);
@@ -459,7 +467,7 @@ fn cleared_installed_app_draft_does_not_resurrect_after_clear_cached_editors() {
         ("", "", "", false)
     );
     state.hide_startup_add_form();
-    assert_eq!(toolbar_toggle_label(&state), "+ Add Startup App");
+    assert_eq!(toolbar_toggle_label(&state), "Add Startup App");
 }
 
 #[test]

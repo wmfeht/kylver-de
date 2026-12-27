@@ -159,9 +159,17 @@ impl PageScrollState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartupAddMode {
+    PickInstalledApp,
+    #[default]
+    ManualCommand,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StartupUiState {
     pub add_open: bool,
+    pub add_mode: StartupAddMode,
     pub draft_name: String,
     pub draft_exec: String,
     pub draft_comment: String,

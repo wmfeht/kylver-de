@@ -472,7 +472,7 @@ fn page_content(state: &SettingsState, chrome: ChromeMode, menu_layer: &mut Vec<
         SettingsPage::PowerLock => {
             pages::power_lock::build_with_layout(state, content_width, chrome.compact, menu_layer)
         }
-        SettingsPage::Startup => pages::startup::build(state, menu_layer),
+        SettingsPage::Startup => pages::startup::build_for_width(state, content_width, menu_layer),
         SettingsPage::System => pages::system::build(state),
     }
 }
