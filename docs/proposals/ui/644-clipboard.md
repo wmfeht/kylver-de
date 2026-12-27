@@ -6,17 +6,17 @@ The offline walkthrough exercised filtering and restoring ten fixture entries. P
 
 ## Design comparison
 
-The selected URL and its preview stay side by side. Esc clears the query. Clear history stays in the header, away from the selected item’s Copy and Remove actions.
+Click anywhere on a result in the left column to close the picker and immediately paste that entry into the previously focused app. Arrow keys preview entries; Enter pastes the selection. Copy in the preview only updates the clipboard.
 
-### Filtered clipboard with matching selection, preview and copy action
+### One-click paste from the results list and a separate Copy action in the preview
 
 | Rounded corners · Inter | Square corners · FiraCode Nerd Font |
 | :---: | :---: |
-| [![Filtered clipboard with matching selection, preview and copy action — rounded corners, Inter](./images/644-clipboard-rounded.webp)](./images/644-clipboard-rounded.webp) | [![Filtered clipboard with matching selection, preview and copy action — square corners, FiraCode Nerd Font](./images/644-clipboard-square.webp)](./images/644-clipboard-square.webp) |
+| [![One-click paste from the results list and a separate Copy action in the preview — rounded corners, Inter](./images/644-clipboard-rounded.webp)](./images/644-clipboard-rounded.webp) | [![One-click paste from the results list and a separate Copy action in the preview — square corners, FiraCode Nerd Font](./images/644-clipboard-square.webp)](./images/644-clipboard-square.webp) |
 
 ## Walkthrough and verification
 
-Search `http` in the clipboard fixture, move the selection, clear the query and return to the list. Confirm the preview and action refer to the same item. Use synthetic content and a mock clipboard for any activation.
+Filter the list, highlight one entry, then click a different row. The receiving field should get the clicked entry exactly once, without a second click or a manual paste. If the original target has disappeared, cancel the paste. Check that Copy, Pin, Remove and clearing the query never paste. Use synthetic entries and a mock receiving field.
 
 Start with the offline scene in a built checkout, then exercise the state described above:
 
