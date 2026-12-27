@@ -374,17 +374,23 @@ fn page_header(state: &SettingsState, look: &KylverLook, chrome: ChromeMode) -> 
         header = header.child(search_back_button(look));
     }
 
-    header
-        .child(
-            text(state.page.title().to_owned())
-                .font(page_title_font(look))
-                .color(look.kit.c.text_base)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(close_button(look))
+    let mut header = header.child(
+        text(state.page.title().to_owned())
+            .font(page_title_font(look))
+            .color(look.kit.c.text_base)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    );
+    if state.page == SettingsPage::Notifications {
+        header = header.child(pages::notifications::header_status_pill(
+            state,
+            look,
+            chrome.compact,
+        ));
+    }
+    header.child(close_button(look))
 }
 
 fn search_header(look: &KylverLook, is_compact: bool) -> El {
@@ -436,7 +442,9 @@ fn page_content(state: &SettingsState, chrome: ChromeMode, menu_layer: &mut Vec<
             pages::bar::build_for_width(state, content_width, chrome.compact, menu_layer)
         }
         SettingsPage::Launcher => pages::launcher::build(state, menu_layer),
-        SettingsPage::Notifications => pages::notifications::build(state, menu_layer),
+        SettingsPage::Notifications => {
+            pages::notifications::build_with_layout(state, menu_layer, chrome.compact)
+        }
         SettingsPage::Windows => pages::windows::build(state, menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(state),
         SettingsPage::Extensions => pages::extensions::build(state, menu_layer),
@@ -484,7 +492,9 @@ fn build_banners(state: &SettingsState, look: &KylverLook) -> Vec<El> {
             },
         ));
     }
-    if let Some(banner) = state.visible_status_banner() {
+    let inline_test_feedback = state.page == SettingsPage::Notifications
+        && pages::notifications::owns_status_banner(state);
+    if !inline_test_feedback && let Some(banner) = state.visible_status_banner() {
         banners.push(banner_row(
             look,
             BannerSpec {

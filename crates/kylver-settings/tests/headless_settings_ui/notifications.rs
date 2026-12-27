@@ -226,3 +226,255 @@ fn inline_preview_reflects_theme_and_stays_visible_under_suppressions() {
     assert_eq!(host.test_notifications_sent(), 0);
     assert!(rt.inspect_state(|s| s.diagnostics.notifications_status.dnd));
 }
+
+#[derive(Clone, Copy)]
+struct Target(&'static str);
+
+struct Probe<'a>(&'a Panel);
+
+impl Probe<'_> {
+    fn find_el(&self, target: Target) -> rune::ElementInfo {
+        self.0
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|el| !el.exiting && el.key.as_deref() == Some(target.0))
+            .unwrap_or_else(|| panic!("missing element `{}`", target.0))
+    }
+
+    fn has_key(&self, target: Target) -> bool {
+        self.0
+            .runtime()
+            .elements()
+            .iter()
+            .any(|el| !el.exiting && el.key.as_deref() == Some(target.0))
+    }
+
+    fn rect(&self, target: Target) -> [f32; 4] {
+        self.find_el(target).rect
+    }
+
+    fn text(&self, target: Target) -> String {
+        self.find_el(target).text.unwrap_or_default()
+    }
+
+    fn has_text(&self, needle: &str) -> bool {
+        self.0
+            .runtime()
+            .elements()
+            .iter()
+            .any(|el| !el.exiting && el.text.as_deref().is_some_and(|t| t.contains(needle)))
+    }
+}
+
+fn click_key(rt: &mut Panel, target: Target) {
+    let (x, y) = rt
+        .runtime()
+        .find(target.0)
+        .unwrap_or_else(|| panic!("missing clickable element `{}`", target.0));
+    rt.pointer_move(x, y);
+    rt.pointer_button(x, y, PointerButton::Primary, true);
+    rt.pointer_button(x, y, PointerButton::Primary, false);
+    step_settled(rt, "after click");
+}
+
+#[test]
+fn header_status_pill_reflects_active_and_standby_states() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Notifications, (1440.0, 900.0));
+    step_settled(&mut rt, "notifications active header");
+    let p = Probe(&rt);
+    assert!(p.has_key(Target("notifications-header-status")));
+    assert!(p.has_text("Desktop notification daemon active"));
+
+    let mut standby = host.notifications_status();
+    standby.dbus_owned = false;
+    standby.owner_name = None;
+    host.set_notifications_status(standby);
+    let _ = rt.update_state(|s, _| {
+        s.refresh_from_host();
+        true
+    });
+    step_settled(&mut rt, "notifications standby header");
+    assert!(Probe(&rt).has_text("Desktop notification daemon standby"));
+
+    let mut held = host.notifications_status();
+    held.owner_name = Some("mako".to_owned());
+    host.set_notifications_status(held);
+    let _ = rt.update_state(|s, _| {
+        s.refresh_from_host();
+        true
+    });
+    step_settled(&mut rt, "notifications held standby header");
+    assert!(Probe(&rt).has_text("Standby (held by mako)"));
+}
+
+#[test]
+fn delivery_feedback_row_distinguishes_dnd_and_queued_without_duplicate_banner() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Notifications, (1440.0, 900.0));
+    step_settled(&mut rt, "delivery initial");
+
+    click_key(&mut rt, Target("notifications-send-test-btn"));
+    let p = Probe(&rt);
+    assert!(!p.has_key(Target("settings-status-banner")));
+    assert_eq!(
+        p.text(Target("notifications-test-feedback-title")),
+        "Test notification queued"
+    );
+    let queued_detail = p.text(Target("notifications-test-feedback-detail"));
+    assert!(
+        queued_detail.contains("Normal urgency") && queued_detail.contains("ID 1"),
+        "unexpected queued detail: {queued_detail}"
+    );
+
+    click_key(&mut rt, Target("settings-switch-notifications-dnd"));
+    click_key(&mut rt, Target("notifications-send-test-btn"));
+    let p = Probe(&rt);
+    assert!(!p.has_key(Target("settings-status-banner")));
+    assert_eq!(
+        p.text(Target("notifications-test-feedback-title")),
+        "Test silenced by Do Not Disturb"
+    );
+    assert_eq!(
+        p.text(Target("notifications-test-feedback-detail")),
+        "Normal urgency \u{00B7} ID 2 saved to history. No toast was shown."
+    );
+    assert!(p.has_key(Target("notifications-toast-preview-card")));
+}
+
+#[test]
+fn history_limit_preserved_across_persistence_toggle_and_timeouts_update() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Notifications, (1440.0, 900.0));
+    let _ = rt.update_state(|s, _| {
+        let mut cfg = s.shell_config.notifications.clone();
+        cfg.persist_history = true;
+        cfg.history_limit = 160;
+        cfg.default_timeout_ms = 8_000;
+        cfg.low_timeout_ms = 5_000;
+        s.set_notifications_config(cfg);
+        true
+    });
+    step_settled(&mut rt, "history and timeouts initial");
+
+    click_key(&mut rt, Target("notifications-normal-timeout-inc"));
+    click_key(&mut rt, Target("notifications-low-timeout-dec"));
+    click_key(&mut rt, Target("notifications-history-limit-inc"));
+    assert_eq!(
+        rt.inspect_state(|s| {
+            let c = &s.shell_config.notifications;
+            (c.default_timeout_ms, c.low_timeout_ms, c.history_limit)
+        }),
+        (9_000, 4_000, 180)
+    );
+
+    click_key(
+        &mut rt,
+        Target("settings-switch-notifications-persist-history"),
+    );
+    assert!(!Probe(&rt).has_key(Target("settings-row-notifications-history-limit")));
+    assert_eq!(
+        rt.inspect_state(|s| s.shell_config.notifications.history_limit),
+        180
+    );
+
+    click_key(
+        &mut rt,
+        Target("settings-switch-notifications-persist-history"),
+    );
+    assert!(Probe(&rt).has_key(Target("settings-row-notifications-history-limit")));
+    assert_eq!(
+        rt.inspect_state(|s| s.shell_config.notifications.history_limit),
+        180
+    );
+}
+
+#[test]
+fn muted_apps_unmute_preserves_dnd_and_empty_state_navigates_to_notification_center() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Notifications, (1440.0, 900.0));
+    let _ = rt.update_state(|s, _| {
+        s.set_dnd(true);
+        let mut cfg = s.shell_config.notifications.clone();
+        cfg.muted_apps = vec!["Element".to_owned()];
+        s.set_notifications_config(cfg);
+        true
+    });
+    step_settled(&mut rt, "muted apps with Element");
+
+    let p = Probe(&rt);
+    assert!(p.has_text("Element"));
+    assert!(p.has_text("App notifications are muted."));
+    click_key(&mut rt, Target("notifications-unmute-element"));
+
+    assert!(rt.inspect_state(|s| s.diagnostics.notifications_status.dnd));
+    assert!(rt.inspect_state(|s| s.shell_config.notifications.muted_apps.is_empty()));
+    let p = Probe(&rt);
+    assert!(p.has_key(Target("notifications-muted-empty")));
+    assert!(p.has_text("No muted apps"));
+    assert!(p.has_text("Mute an app from its notification or in Notification Center."));
+
+    click_key(&mut rt, Target("notifications-open-center"));
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Extensions);
+    assert_eq!(
+        rt.inspect_state(|s| s.selected_extension_id.clone()),
+        Some("kylver.notifications".to_owned())
+    );
+}
+
+#[test]
+fn position_and_preview_side_by_side_at_1440_and_stacked_below_880_and_square_mode() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Notifications, (1440.0, 900.0));
+    let _ = rt.update_state(|s, _| {
+        s.set_dnd(true);
+        let mut cfg = s.shell_config.notifications.clone();
+        cfg.persist_history = true;
+        cfg.muted_apps = vec!["Element".to_owned()];
+        s.set_notifications_config(cfg);
+        true
+    });
+    step_settled(&mut rt, "1440x900 side-by-side");
+
+    let p = Probe(&rt);
+    let timing = p.rect(Target("notifications-position-timing-col"));
+    let preview = p.rect(Target("notifications-toast-preview-col"));
+    assert!(
+        preview[0] >= timing[0] + timing[2] - 0.5,
+        "expected preview ({preview:?}) right of timing ({timing:?}) at 1440x900"
+    );
+    assert!(
+        (timing[1] - preview[1]).abs() < 2.0,
+        "expected aligned top edges: timing={timing:?}, preview={preview:?}"
+    );
+    let muted_row = p.rect(Target("notifications-muted-row-element"));
+    assert!(
+        muted_row[1] + muted_row[3] <= 900.0,
+        "primary sections should fit within 1440x900 viewport, muted row ended at {}",
+        muted_row[1] + muted_row[3]
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.patch_theme(ThemeOverride {
+            roundness: Some(0.0),
+            ..ThemeOverride::default()
+        });
+        true
+    });
+    step_settled(&mut rt, "square mode roundness 0");
+    let send_rect = Probe(&rt).rect(Target("notifications-send-test-btn"));
+    assert_eq!(card_instance(&rt, send_rect).radii, [0.0; 4]);
+    let preview_rect = card_rect(&rt);
+    assert_eq!(card_instance(&rt, preview_rect).radii, [0.0; 4]);
+
+    rt.runtime_mut().set_viewport((760.0, 900.0), 1.0);
+    rt.mark_dirty();
+    step_settled(&mut rt, "compact stacked below 880");
+    let p = Probe(&rt);
+    let timing_compact = p.rect(Target("notifications-position-timing-col"));
+    let preview_compact = p.rect(Target("notifications-toast-preview-col"));
+    assert!(
+        preview_compact[1] >= timing_compact[1] + timing_compact[3] - 0.5,
+        "expected preview ({preview_compact:?}) stacked below timing ({timing_compact:?}) below 880px"
+    );
+    assert!(
+        preview_compact[0] + preview_compact[2] <= 760.0,
+        "preview overflows compact viewport: {preview_compact:?}"
+    );
+}
