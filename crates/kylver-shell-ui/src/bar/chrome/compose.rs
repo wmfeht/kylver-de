@@ -125,11 +125,18 @@ impl Tracks<'_> {
     }
 
     fn zone(&self, name: &str, children: impl IntoIterator<Item = El>) -> El {
-        self.track(format!("{}-zone-{name}", self.key))
+        let track = self
+            .track(format!("{}-zone-{name}", self.key))
             .gap(self.gap)
             .items_center()
-            .clip_rounded(0.0)
-            .children(children)
+            .children(children);
+        // `middle` already clips the cluster; clipping `zone-center` directly integer-snaps
+        // fractional clock edges inward by up to 0.5 px on each side.
+        if name == "center" {
+            track
+        } else {
+            track.clip_rounded(0.0)
+        }
     }
 
     fn compact_zone(&self, name: &str, children: Vec<El>) -> El {

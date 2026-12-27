@@ -391,17 +391,25 @@ fn leap_year_feb_29_and_non_leap_feb_28_calendar_layout() {
 }
 
 fn assert_leap_day_hero(panel: &ViewNode) {
-    let Some(ViewNode::PanelHero {
-        props: hero_props,
-        title: hero_title,
-        subtitle: hero_subtitle,
-        ..
+    let Some(ViewNode::Col {
+        props: hero_props, ..
     }) = find_node_by_key(panel, "clock-panel-hero")
     else {
-        panic!("expected PanelHero with key clock-panel-hero");
+        panic!("expected Col with key clock-panel-hero");
     };
-    assert_eq!(hero_title, "Thursday, 29 February 2024");
-    assert_eq!(hero_subtitle.as_deref(), Some("W09 · Day 60 of 366"));
+    let text_of = |k| find_node_by_key(panel, k).and_then(first_text);
+    assert_eq!(
+        [
+            text_of("clock-panel-hero-title"),
+            text_of("clock-panel-hero-subtitle"),
+            text_of("clock-year-progress-pct"),
+        ],
+        [
+            Some("Thursday, 29 February 2024".to_owned()),
+            Some("Week 9 · Day 60 of 366".to_owned()),
+            Some("16%".to_owned()),
+        ]
+    );
     assert_eq!(
         action_handler(hero_props.events.on_press.as_ref()),
         Some("jump_today")
@@ -409,7 +417,6 @@ fn assert_leap_day_hero(panel: &ViewNode) {
 }
 
 fn assert_leap_month_grid(panel: &ViewNode) {
-    // Grid must be 8 columns (W + 7 days) and contain 8 headers + 6*(1 week + 7 days) = 56 cells.
     let Some(ViewNode::Grid {
         columns,
         children: grid_cells,
@@ -418,10 +425,12 @@ fn assert_leap_month_grid(panel: &ViewNode) {
     else {
         panic!("expected clock-calendar-grid");
     };
-    assert_eq!(*columns, 8);
-    assert_eq!(grid_cells.len(), 56);
+    assert_eq!((*columns, grid_cells.len()), (7, 42));
+    assert!(
+        find_node_by_key(panel, "clock-week-header").is_some()
+            && find_node_by_key(panel, "clock-week-divider").is_some()
+    );
 
-    // Leap day 2024-02-29 must be present and highlighted as today with accent pill.
     let Some(ViewNode::Box {
         props: feb29_props,
         children: feb29_children,
@@ -429,11 +438,20 @@ fn assert_leap_month_grid(panel: &ViewNode) {
     else {
         panic!("leap day 2024-02-29 must exist in Feb 2024 calendar");
     };
-    assert_eq!(feb29_props.style.bg.as_deref(), Some("accent.bg"));
-    assert_eq!(feb29_props.style.border_color.as_deref(), Some("accent"));
+    assert_eq!(
+        (
+            feb29_props.style.bg.as_deref(),
+            feb29_props.style.border_color.as_deref()
+        ),
+        (Some("accent"), None)
+    );
+    if let ViewNode::Text { props, .. } = &feb29_children[0] {
+        assert_eq!(props.style.color.as_deref(), Some("text.inverse"));
+    } else {
+        panic!("expected Text child for today cell");
+    }
     assert_eq!(first_text(&feb29_children[0]).as_deref(), Some("29"));
 
-    // Overflow day from January (Mon 2024-01-29) must be muted.
     let Some(ViewNode::Box {
         children: jan29_children,
         ..
@@ -442,7 +460,10 @@ fn assert_leap_month_grid(panel: &ViewNode) {
         panic!("leading overflow day 2024-01-29 must exist in Monday-start Feb 2024");
     };
     if let ViewNode::Text { props, .. } = &jan29_children[0] {
-        assert_eq!(props.style.opacity, Some(0.35));
+        assert_eq!(
+            (props.style.color.as_deref(), props.style.opacity),
+            (Some("text.muted"), None)
+        );
     } else {
         panic!("expected Text child for day cell");
     }
@@ -470,28 +491,28 @@ fn iso_week_1_52_53_edge_cases_are_exact() {
             "2020-12-31",
             "Thu Dec 31",
             1_609_416_000_i64,
-            "W53 · Day 366 of 366",
+            "Week 53 · Day 366 of 366",
             "53",
         ),
         (
             "2021-01-01",
             "Fri Jan 1",
             1_609_502_400_i64,
-            "W53 · Day 1 of 365",
+            "Week 53 · Day 1 of 365",
             "53",
         ),
         (
             "2025-12-29",
             "Mon Dec 29",
             1_766_966_400_i64,
-            "W01 · Day 363 of 365",
+            "Week 1 · Day 363 of 365",
             "01",
         ),
         (
             "2026-01-01",
             "Thu Jan 1",
             1_767_225_600_i64,
-            "W01 · Day 1 of 365",
+            "Week 1 · Day 1 of 365",
             "01",
         ),
     ];
@@ -505,11 +526,7 @@ fn iso_week_1_52_53_edge_cases_are_exact() {
         let mut mgr = load_clock_manager(bridge);
         let panel = render_panel_ok(&mut mgr);
 
-        let Some(ViewNode::PanelHero { subtitle, .. }) =
-            find_node_by_key(&panel, "clock-panel-hero")
-        else {
-            panic!("expected PanelHero for {date_iso}");
-        };
+        let subtitle = find_node_by_key(&panel, "clock-panel-hero-subtitle").and_then(first_text);
         assert_eq!(
             subtitle.as_deref(),
             Some(expected_subtitle),
@@ -603,9 +620,18 @@ fn monday_vs_sunday_week_start_alignment_and_toggle_persists_config() {
         }),
     );
     let panel_minimal = render_panel_ok(&mut mgr);
-    assert!(find_node_by_key(&panel_minimal, "clock-year-progress").is_none());
-    assert!(find_node_by_key(&panel_minimal, "clock-week-header").is_none());
-    assert!(find_node_by_key(&panel_minimal, "clock-iso-w-0").is_none());
+    for hidden in [
+        "clock-year-progress",
+        "clock-year-progress-pct",
+        "clock-week-header",
+        "clock-week-divider",
+        "clock-iso-w-0",
+    ] {
+        assert!(
+            find_node_by_key(&panel_minimal, hidden).is_none(),
+            "expected {hidden} to be hidden"
+        );
+    }
     let Some(ViewNode::Grid {
         columns: minimal_columns,
         children: minimal_cells,
@@ -614,8 +640,7 @@ fn monday_vs_sunday_week_start_alignment_and_toggle_persists_config() {
     else {
         panic!("expected clock-calendar-grid");
     };
-    assert_eq!(*minimal_columns, 7);
-    assert_eq!(minimal_cells.len(), 49); // 7 headers + 42 days
+    assert_eq!((*minimal_columns, minimal_cells.len()), (7, 42));
 }
 
 #[test]
@@ -819,6 +844,50 @@ fn world_clock_day_badges_use_the_local_calendar_date() {
 }
 
 #[test]
+fn bar_spans_full_thickness_and_highlights_when_open() {
+    let bridge = Arc::new(ClockMockBridge::default());
+    let mut mgr = load_clock_manager(bridge);
+
+    let bar = render_bar_ok(&mut mgr, &default_monitor_ctx());
+    let ViewNode::Box { props, .. } = &bar else {
+        panic!("expected Box root for bar");
+    };
+    assert_eq!(
+        (
+            props.style.height,
+            props.style.radius,
+            props.style.bg.as_deref(),
+            props.style.hover_bg.as_deref(),
+        ),
+        (Some(32.0), Some(0.0), None, Some("hover"))
+    );
+
+    let mut open_ctx = default_monitor_ctx();
+    open_ctx.panel_open = true;
+    let bar_open = render_bar_ok(&mut mgr, &open_ctx);
+    let ViewNode::Box { props, .. } = &bar_open else {
+        panic!("expected Box root for open bar");
+    };
+    assert_eq!(
+        (
+            props.style.height,
+            props.style.bg.as_deref(),
+            props.style.hover_bg.as_deref(),
+        ),
+        (Some(32.0), Some("accent.bg"), Some("accent.bg"))
+    );
+
+    let mut vert_ctx = default_monitor_ctx();
+    vert_ctx.vertical = true;
+    vert_ctx.bar_position = "left".to_owned();
+    let bar_vert = render_bar_ok(&mut mgr, &vert_ctx);
+    let ViewNode::Box { props, .. } = &bar_vert else {
+        panic!("expected Box root for vertical bar");
+    };
+    assert_eq!((props.style.width, props.style.height), (Some(32.0), None));
+}
+
+#[test]
 fn toggle_panel_syncs_visible_from_host_and_resets_view_to_today() {
     let bridge = Arc::new(ClockMockBridge::default());
     bridge.with_state(|s| {
@@ -826,26 +895,26 @@ fn toggle_panel_syncs_visible_from_host_and_resets_view_to_today() {
     });
     let mut mgr = load_clock_manager(Arc::clone(&bridge));
 
-    // Bar left-click action must target toggle_panel with monitor name.
     let bar = render_bar_ok(&mut mgr, &default_monitor_ctx());
     if let ViewNode::Box { props, .. } = &bar {
-        assert_eq!(
-            action_handler(props.events.on_press.as_ref()),
-            Some("toggle_panel")
-        );
         let payload = props
             .events
             .on_press
             .as_ref()
             .and_then(|a| a.payload.as_ref());
-        assert_eq!(payload, Some(&json!({ "monitor": "DP-1" })));
         assert_eq!(
-            action_handler(props.events.on_secondary_press.as_ref()),
-            Some("cycle_mode")
-        );
-        assert_eq!(
-            action_handler(props.events.on_middle_press.as_ref()),
-            Some("toggle_seconds")
+            (
+                action_handler(props.events.on_press.as_ref()),
+                payload,
+                action_handler(props.events.on_secondary_press.as_ref()),
+                action_handler(props.events.on_middle_press.as_ref()),
+            ),
+            (
+                Some("toggle_panel"),
+                Some(&json!({ "monitor": "DP-1" })),
+                Some("cycle_mode"),
+                Some("toggle_seconds"),
+            )
         );
     } else {
         panic!("expected Box root for bar");
@@ -902,7 +971,7 @@ fn preserves_bar_format_cycling_vertical_rendering_and_toggle_seconds() {
 
     // Default mode: date_time
     let bar0 = render_bar_ok(&mut mgr, &mon);
-    assert_eq!(first_text(&bar0).as_deref(), Some("Wed Dec 10  09:42"));
+    assert_eq!(first_text(&bar0).as_deref(), Some("Wed Dec 10 09:42"));
 
     // Each vertical line is measured and centered independently.
     let mut mon_vert = mon.clone();
@@ -926,14 +995,14 @@ fn preserves_bar_format_cycling_vertical_rendering_and_toggle_seconds() {
     dispatch_ok(&mut mgr, "cycle_mode", Value::Null);
     assert_eq!(
         first_text(&render_bar_ok(&mut mgr, &mon)).as_deref(),
-        Some("Wed Dec 10  09:42")
+        Some("Wed Dec 10 09:42")
     );
 
     // Middle-click action `toggle_seconds` enables seconds and persists patch.
     dispatch_ok(&mut mgr, "toggle_seconds", Value::Null);
     assert_eq!(
         first_text(&render_bar_ok(&mut mgr, &mon)).as_deref(),
-        Some("Wed Dec 10  09:42:15")
+        Some("Wed Dec 10 09:42:15")
     );
     let patches = bridge.with_state(|s| s.config_patches.clone());
     assert!(patches.contains(&json!({ "show_seconds": true })));
@@ -941,7 +1010,7 @@ fn preserves_bar_format_cycling_vertical_rendering_and_toggle_seconds() {
     // Existing IPC actions `refresh`, `cycle_mode`, `status` preserved.
     let refreshed = ipc_ok(&mut mgr, "refresh", vec![]);
     assert_eq!(refreshed["ok"], json!(true));
-    assert_eq!(refreshed["text"], json!("Wed Dec 10  09:42:15"));
+    assert_eq!(refreshed["text"], json!("Wed Dec 10 09:42:15"));
 
     let cycled = ipc_ok(&mut mgr, "cycle_mode", vec![]);
     assert_eq!(cycled["ok"], json!(true));

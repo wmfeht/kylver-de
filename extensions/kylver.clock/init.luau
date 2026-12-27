@@ -184,7 +184,7 @@ local function format_display(state: ClockState, vertical: boolean): string
 	end
 
 	if snap.date_short ~= "" then
-		return snap.date_short .. "  " .. time_str
+		return snap.date_short .. " " .. time_str
 	end
 	return time_str
 end
@@ -422,6 +422,10 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 	end
 
 	state.last_rendered_fingerprint = display_fingerprint(state)
+	local bar_thickness = if type(monitor_ctx.bar_thickness) == "number" and monitor_ctx.bar_thickness > 0
+		then monitor_ctx.bar_thickness
+		else 30
+	local text_color: string = if mon_open then "text.accent" else "bar.fg"
 	local label = format_display(state, vertical)
 	-- A multiline text node centers the block, not the individual lines.
 	local lines: { ViewNode } = {}
@@ -429,7 +433,8 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 		table.insert(lines, ui.text(line, {
 			key = if i == 1 then EXT_ID .. ".text" else EXT_ID .. ".text-" .. tostring(i),
 			align = "center",
-			font_weight = "medium",
+			font_weight = if mon_open then "semibold" else "medium",
+			color = text_color,
 		}))
 	end
 	local tooltip = string.format(
@@ -438,19 +443,73 @@ function M.render_bar(state: ClockState, monitor_ctx: MonitorCtx): ViewNode
 		state.snapshot.time_seconds
 	)
 	local toggle_payload: JsonObject = if mon ~= nil then { monitor = mon } else {}
+	local bar_bg: string? = if mon_open then "accent.bg" else nil
+	local bar_hover_bg: string = if mon_open then "accent.bg" else "hover"
+
+	if vertical then
+		local indicator_on_start = monitor_ctx.bar_position == "right"
+		local edge_line = ui.box({
+			width = 2,
+			bg = if mon_open then "accent" else nil,
+		})
+		local balance_line = ui.box({ width = 2 })
+		local text_box = ui.box({
+			padding = { v = 0, h = 0 },
+			align = "center",
+			justify = "center",
+		}, lines)
+		local children: { ViewNode } = if indicator_on_start
+			then { edge_line, text_box, balance_line }
+			else { balance_line, text_box, edge_line }
+		return ui.box({
+			key = EXT_ID .. ".bar",
+			width = bar_thickness,
+			radius = 0,
+			bg = bar_bg,
+			hover_bg = bar_hover_bg,
+			align = "center",
+			justify = "center",
+			tooltip = tooltip,
+			on_press = ui.action("toggle_panel", toggle_payload),
+			on_secondary_press = "cycle_mode",
+			on_middle_press = "toggle_seconds",
+		}, {
+			ui.row({
+				width = bar_thickness,
+				align = "stretch",
+				justify = "space-between",
+			}, children),
+		})
+	end
+
+	local indicator_on_top = monitor_ctx.bar_position == "bottom"
+	local edge_line = ui.box({
+		height = 2,
+		bg = if mon_open then "accent" else nil,
+	})
+	local balance_line = ui.box({ height = 2 })
+	local text_box = ui.box({
+		padding = { v = 0, h = 10 },
+		align = "center",
+		justify = "center",
+	}, lines)
+	local children: { ViewNode } = if indicator_on_top
+		then { edge_line, text_box, balance_line }
+		else { balance_line, text_box, edge_line }
 
 	return ui.box({
 		key = EXT_ID .. ".bar",
-		padding = { v = 0, h = 8 },
-		radius = 6,
-		bg = if mon_open then "accent.bg" else nil,
-		align = "center",
-		justify = "center",
+		height = bar_thickness,
+		radius = 0,
+		bg = bar_bg,
+		hover_bg = bar_hover_bg,
+		align = "stretch",
+		justify = "space-between",
 		tooltip = tooltip,
 		on_press = ui.action("toggle_panel", toggle_payload),
 		on_secondary_press = "cycle_mode",
 		on_middle_press = "toggle_seconds",
-	}, lines)
+	}, children)
 end
 
 function M.render_panel(state: ClockState, panel_ctx: PanelCtx): ViewNode
