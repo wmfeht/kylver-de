@@ -8,7 +8,7 @@ use crate::controls::{
     DisclosureSpec, RowSpec, SliderFieldState, disclosure_row, focus_parent_if_collapsed,
     group_card, option_row, slider_field_el, switch_row,
 };
-use crate::pages::linked::{self, LinkTarget, SummaryBadge};
+use crate::pages::linked::{self, LinkNav, LinkTarget, SummaryBadge};
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
 use crate::state::{SettingRowLink, SettingsPage, SettingsState};
@@ -780,18 +780,29 @@ fn bar_effect_link_row(state: &SettingsState, spec: BarEffectLink) -> El {
     } else {
         (spec.scroll_key, spec.focus_key)
     };
-    linked::summary_row(
+    let origin_scroll = match spec.meta.id {
+        "bar-glow" => "settings-row-bar-glow",
+        _ => "settings-row-bar-shadow",
+    };
+    linked::summary_row_with_return(
         &state.look,
         spec.meta.row_spec().indented(),
         SummaryBadge::new(label, tone),
-        LinkTarget {
-            row: SettingRowLink {
-                page: SettingsPage::Bar,
-                scroll_key,
-                focus_key,
+        LinkNav {
+            target: LinkTarget {
+                row: SettingRowLink {
+                    page: SettingsPage::Bar,
+                    scroll_key,
+                    focus_key,
+                },
+                button_key: spec.button_key,
+                button_label: "Open in Bar",
             },
-            button_key: spec.button_key,
-            button_label: "Open in Bar",
+            return_to: SettingRowLink {
+                page: SettingsPage::Appearance,
+                scroll_key: origin_scroll,
+                focus_key: spec.button_key,
+            },
         },
     )
 }

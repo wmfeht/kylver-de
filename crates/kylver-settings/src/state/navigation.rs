@@ -587,6 +587,26 @@ impl SettingsState {
         self.focus_revealed_row(link.scroll_key.to_owned(), link.focus_key.to_owned(), tx);
     }
 
+    pub fn open_setting_row_from(
+        &mut self,
+        link: SettingRowLink,
+        origin: SettingRowLink,
+        tx: &mut Tx,
+    ) {
+        self.navigate_to(link.page);
+        self.nav.link_return = Some(origin);
+        self.focus_revealed_row(link.scroll_key.to_owned(), link.focus_key.to_owned(), tx);
+    }
+
+    pub fn return_to_link(&mut self, tx: &mut Tx) -> bool {
+        let Some(ret) = self.nav.link_return.take() else {
+            return false;
+        };
+        self.navigate_to(ret.page);
+        self.focus_revealed_row(ret.scroll_key.to_owned(), ret.focus_key.to_owned(), tx);
+        true
+    }
+
     fn focus_revealed_row(&mut self, scroll_key: String, focus_key: String, tx: &mut Tx) {
         self.nav.rail.pending_scroll = true;
         self.nav.page_scroll.pending_offset = None;
