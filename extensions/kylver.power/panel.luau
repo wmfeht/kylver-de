@@ -680,16 +680,20 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 	if has_profiles then
 		table.insert(
 			children,
-			ui.section_header({ key = "power_profile_header", width = panel_width, title = "Power Profile" })
-		)
-		table.insert(
-			children,
-			ui.segmented({
-				key = "power_profile_picker",
+			ui.col({
+				key = "power_profile_section",
 				width = panel_width,
-				selected = state.active_profile,
-				options = profile_options,
-				on_change = "set_power_profile",
+				padding = { top = 8 },
+				gap = 6,
+			}, {
+				ui.section_header({ key = "power_profile_header", width = panel_width, title = "Power Profile" }),
+				ui.segmented({
+					key = "power_profile_picker",
+					width = panel_width,
+					selected = state.active_profile,
+					options = profile_options,
+					on_change = "set_power_profile",
+				}),
 			})
 		)
 	end
@@ -697,9 +701,16 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 	if state.charge_limit_supported then
 		table.insert(
 			children,
-			ui.section_header({ key = "charging_header", width = panel_width, title = "Charging" })
+			ui.col({
+				key = "charging_section",
+				width = panel_width,
+				padding = { top = 8 },
+				gap = 6,
+			}, {
+				ui.section_header({ key = "charging_header", width = panel_width, title = "Charging" }),
+				build_charging_card(state, panel_width),
+			})
 		)
-		table.insert(children, build_charging_card(state, panel_width))
 	end
 
 	local status_msg = state.status_message
@@ -733,7 +744,7 @@ function Panel.render(state: PowerState, panel_ctx: PanelCtx): ViewNode
 	return ui.col({
 		key = "power_panel_root",
 		width = panel_width,
-		gap = 10,
+		gap = 8,
 		on_key = "panel_key",
 	}, children)
 end
