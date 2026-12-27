@@ -12,14 +12,6 @@ use rune_kit::headless::Disclosure;
 use serde_json::Value;
 
 use self::thumbnail::layout_thumbnail;
-
-const CARD_LEFT_INSET: f32 = 14.0;
-const CHEVRON_SIZE: f32 = 16.0;
-const TRIGGER_GAP: f32 = 14.0;
-const THUMB_LEFT_INSET: f32 = CARD_LEFT_INSET + CHEVRON_SIZE + TRIGGER_GAP;
-const CARD_RIGHT_INSET: f32 = 18.0;
-const SCHEMA_ROW_LEFT_INSET: f32 = 18.0;
-
 use crate::controls::{
     action_button, card_surface, icon_button, panel_border, readable_body_ink, row_desc_font,
     row_title_font, small_medium_font, switch_control,
@@ -31,6 +23,13 @@ use crate::schema_form::{
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
+
+const CARD_LEFT_INSET: f32 = 14.0;
+const CHEVRON_SIZE: f32 = 16.0;
+const TRIGGER_GAP: f32 = 14.0;
+const THUMB_LEFT_INSET: f32 = CARD_LEFT_INSET + CHEVRON_SIZE + TRIGGER_GAP;
+const CARD_RIGHT_INSET: f32 = 18.0;
+const SCHEMA_ROW_LEFT_INSET: f32 = 18.0;
 
 pub(super) const LAYOUTS_LIST_META: SearchMeta = SearchMeta::new(
     "extensions-layouts-list",

@@ -8,6 +8,8 @@ use crate::controls::{card_surface, composite_srgb_over, linear_contrast_ratio, 
 const THUMB_WIDTH: f32 = 72.0;
 const THUMB_HEIGHT: f32 = 44.0;
 const THUMB_GAP: f32 = 3.0;
+const THUMB_BORDER_WIDTH: f32 = 1.5;
+const THUMB_CORNER_RADIUS: f32 = 2.0;
 const MIN_DISABLED_PRIMARY_BORDER_CONTRAST: f32 = 3.0;
 const MIN_DISABLED_SECONDARY_BORDER_CONTRAST: f32 = 2.6;
 
@@ -48,6 +50,11 @@ pub(super) fn layout_thumbnail(look: &KylverLook, id: &str, enabled: bool) -> El
         .a11y_hidden()
 }
 
+fn opaque_card_surface(look: &KylverLook) -> Color {
+    let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+    composite_srgb_over(card_surface(look), base_bg)
+}
+
 fn pane_colors(look: &KylverLook, state: PaneState, role: PaneRole) -> (Color, Color) {
     let kit = &look.kit;
     let c = &kit.c;
@@ -62,8 +69,7 @@ fn pane_colors(look: &KylverLook, state: PaneState, role: PaneRole) -> (Color, C
         PaneRole::Secondary => (0.06, 0.68, MIN_DISABLED_SECONDARY_BORDER_CONTRAST),
     };
     let fill = kit.alpha(c.text_muted, fill_alpha);
-    let base_bg = look.transparency.opaque(c.bg_base);
-    let surface = composite_srgb_over(card_surface(look), base_bg);
+    let surface = opaque_card_surface(look);
     let goal = ContrastGoal { surface, min_ratio };
     let border = ensure_border_contrast(kit.alpha(c.text_muted, border_alpha), c.text_base, goal);
     (fill, border)
@@ -95,7 +101,36 @@ fn ensure_border_contrast(preferred: Color, text_base: Color, goal: ContrastGoal
 
 fn thumb_pane(look: &KylverLook, state: PaneState, role: PaneRole) -> El {
     let (fill, border) = pane_colors(look, state, role);
-    el().radius(look.round(2.0)).fill(fill).border(1.5, border)
+    el().radius(look.round(THUMB_CORNER_RADIUS))
+        .fill(fill)
+        .border(THUMB_BORDER_WIDTH, border)
+}
+
+fn thumb_scroll_edge_pane(look: &KylverLook, state: PaneState, open_left: bool) -> El {
+    let (fill, border) = pane_colors(look, state, PaneRole::Secondary);
+    let r = look.round(THUMB_CORNER_RADIUS);
+    let (corners, sides) = if open_left {
+        (
+            [0.0, r, r, 0.0],
+            [
+                THUMB_BORDER_WIDTH,
+                THUMB_BORDER_WIDTH,
+                THUMB_BORDER_WIDTH,
+                0.0,
+            ],
+        )
+    } else {
+        (
+            [r, 0.0, 0.0, r],
+            [
+                THUMB_BORDER_WIDTH,
+                0.0,
+                THUMB_BORDER_WIDTH,
+                THUMB_BORDER_WIDTH,
+            ],
+        )
+    };
+    el().corners(corners).fill(fill).border_sides(sides, border)
 }
 
 fn thumb_master(look: &KylverLook, state: PaneState) -> El {
@@ -167,24 +202,22 @@ fn thumb_scroll(look: &KylverLook, state: PaneState) -> El {
         .w_full()
         .h_full()
         .gap(THUMB_GAP)
-        .child(
-            thumb_pane(look, state, PaneRole::Secondary)
-                .w(10.0)
-                .h_full(),
-        )
+        .child(thumb_scroll_edge_pane(look, state, true).w(10.0).h_full())
         .child(
             thumb_pane(look, state, PaneRole::Primary)
                 .h_full()
                 .grow(1.0),
         )
-        .child(
-            thumb_pane(look, state, PaneRole::Secondary)
-                .w(10.0)
-                .h_full(),
-        )
+        .child(thumb_scroll_edge_pane(look, state, false).w(10.0).h_full())
 }
 
 fn thumb_floating(look: &KylverLook, state: PaneState) -> El {
+    let (front_fill, front_border) = pane_colors(look, state, PaneRole::Primary);
+    let opaque_front_fill = composite_srgb_over(front_fill, opaque_card_surface(look));
+    let front_pane = el()
+        .radius(look.round(THUMB_CORNER_RADIUS))
+        .fill(opaque_front_fill)
+        .border(THUMB_BORDER_WIDTH, front_border);
     el().w_full()
         .h_full()
         .child(thumb_pane(look, state, PaneRole::Secondary).pin(
@@ -193,12 +226,7 @@ fn thumb_floating(look: &KylverLook, state: PaneState) -> El {
             Some(24.0),
             Some(14.0),
         ))
-        .child(thumb_pane(look, state, PaneRole::Primary).pin(
-            Some(22.0),
-            Some(14.0),
-            Some(4.0),
-            Some(2.0),
-        ))
+        .child(front_pane.pin(Some(22.0), Some(14.0), Some(4.0), Some(2.0)))
 }
 
 fn thumb_generic(look: &KylverLook, state: PaneState) -> El {
@@ -228,8 +256,7 @@ mod tests {
     fn disabled_thumbnail_primary_border_meets_wcag_ui_contrast_across_themes() {
         for tokens in bundled_presets() {
             let look = KylverLook::from_tokens(&tokens);
-            let base_bg = look.transparency.opaque(look.kit.c.bg_base);
-            let surface = composite_srgb_over(card_surface(&look), base_bg);
+            let surface = opaque_card_surface(&look);
             let (_, primary_border) = pane_colors(&look, PaneState::Disabled, PaneRole::Primary);
             let (_, secondary_border) =
                 pane_colors(&look, PaneState::Disabled, PaneRole::Secondary);
