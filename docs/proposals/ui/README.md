@@ -4,7 +4,7 @@ These 47 proposals apply the [Kylver UI style guide](https://github.com/wmfeht/k
 
 Use the linked issues to track implementation and acceptance criteria. For a design revision, update the page and replace the matching WebP files under [images](./images/) in the same commit. Keep filenames stable so the issue links keep working. Some pages share a study, such as the bar overflow menu. Check other references before changing a shared image. Keep the [review captures](./images/review/) separate from proposed designs.
 
-The 51 comparisons are static studies. Each page describes the proposed change and how to verify it in Kylver. Expand **Review captures** to see the original UI or test fixture where available. The [Strata examples](./strata/README.md) and [reference captures](./strata/captures.md) hold typography constant to isolate corner shape.
+The 53 comparisons are static studies. Each page describes the proposed change and how to verify it in Kylver. Expand **Review captures** to see the original UI or test fixture where available. The [Strata examples](./strata/README.md) and [reference captures](./strata/captures.md) hold typography constant to isolate corner shape.
 
 ## Settings
 
