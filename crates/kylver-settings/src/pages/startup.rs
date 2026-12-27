@@ -62,6 +62,8 @@ const ADD_STARTUP_LABEL: &str = "Add Startup App";
 const DRAFT_KEY_NAME: &str = "startup-name";
 const DRAFT_KEY_EXEC: &str = "startup-exec";
 const DRAFT_KEY_COMMENT: &str = "startup-comment";
+const FIELD_BASE_WIDTH: f32 = 340.0;
+const FIELD_ROW_INSET: f32 = 38.0;
 
 pub(crate) fn is_draft_key(key: &str) -> bool {
     matches!(key, DRAFT_KEY_NAME | DRAFT_KEY_EXEC | DRAFT_KEY_COMMENT)
@@ -112,6 +114,15 @@ fn entry_matches_query(entry: &AutostartEntry, query: &SearchQuery) -> bool {
 
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
+    build_for_width(state, crate::SETTINGS_WIDTH - 314.0, menu_layer)
+}
+
+#[must_use]
+pub fn build_for_width(
+    state: &SettingsState,
+    content_width: f32,
+    menu_layer: &mut Vec<El>,
+) -> Vec<El> {
     let look = &state.look;
     let query = SearchQuery::parse(&state.search_query.text);
     if !matches_query(state, &query) {
@@ -123,7 +134,7 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
 
     let mut first_section = true;
     if state.startup.add_open
-        && let Some(add_card) = add_startup_app_card(state, look, menu_layer)
+        && let Some(add_card) = add_startup_app_card(state, look, content_width, menu_layer)
     {
         out.push(
             section_heading(look, "ADD STARTUP APPLICATION", first_section)
@@ -391,7 +402,6 @@ fn add_mode_selector_row(state: &SettingsState, look: &KylverLook) -> El {
 fn show_startup_fields(state: &SettingsState) -> bool {
     state.startup.add_mode == StartupAddMode::ManualCommand
         || state.has_startup_draft()
-        || state.startup_app_picker.selected_label.is_some()
         || state
             .draft_edits
             .iter()
@@ -420,51 +430,68 @@ fn picker_empty_row(look: &KylverLook) -> El {
         )
 }
 
+fn startup_field_width(look: &KylverLook, content_width: f32) -> f32 {
+    let available = (content_width - FIELD_ROW_INSET).max(0.0);
+    (FIELD_BASE_WIDTH * look.font_scale()).min(available)
+}
+
+fn picker_section_row(state: &SettingsState, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    if state.startup_app_picker.apps.is_empty() {
+        return picker_empty_row(look);
+    }
+    option_row(
+        look,
+        RowSpec::new(
+            "startup-pick-installed-app",
+            "Installed application",
+            "Prefill name, command, and description from an installed .desktop application.",
+        ),
+        picker::build(state, look, menu_layer),
+    )
+}
+
+fn terminal_switch_row(state: &SettingsState, look: &KylverLook) -> El {
+    switch_row(
+        look,
+        RowSpec::new(
+            "startup-add-terminal",
+            "Run in terminal",
+            "Set Terminal=true so the command launches inside your terminal emulator.",
+        ),
+        state.startup.draft_terminal,
+        |s, on, _| {
+            s.startup.draft_terminal = on;
+            if !on && !s.has_startup_draft() {
+                s.startup_app_picker.selected_label = None;
+            }
+        },
+    )
+}
+
 fn add_startup_app_card(
     state: &SettingsState,
     look: &KylverLook,
+    content_width: f32,
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows: Vec<Option<El>> = Vec::new();
     rows.push(Some(add_mode_selector_row(state, look)));
 
     if state.startup.add_mode == StartupAddMode::PickInstalledApp {
-        if state.startup_app_picker.apps.is_empty() {
-            rows.push(Some(picker_empty_row(look)));
-        } else {
-            rows.push(Some(option_row(
-                look,
-                RowSpec::new(
-                    "startup-pick-installed-app",
-                    "Installed application",
-                    "Prefill name, command, and description from an installed .desktop application.",
-                ),
-                picker::build(state, look, menu_layer),
-            )));
-        }
+        rows.push(Some(picker_section_row(state, look, menu_layer)));
     }
 
     if show_startup_fields(state) {
-        rows.extend(startup_fields(state, look).map(Some));
-        rows.push(Some(switch_row(
-            look,
-            RowSpec::new(
-                "startup-add-terminal",
-                "Run in terminal",
-                "Set Terminal=true so the command launches inside your terminal emulator.",
-            ),
-            state.startup.draft_terminal,
-            |s, on, _| {
-                s.startup.draft_terminal = on;
-            },
-        )));
+        let field_width = startup_field_width(look, content_width);
+        rows.extend(startup_fields(state, look, field_width).map(Some));
+        rows.push(Some(terminal_switch_row(state, look)));
     }
 
     rows.push(Some(startup_form_actions(state, look)));
     group_card(look, rows)
 }
 
-fn startup_fields(state: &SettingsState, look: &KylverLook) -> [El; 3] {
+fn startup_fields(state: &SettingsState, look: &KylverLook, field_width: f32) -> [El; 3] {
     let field = |key: &str, label: &str, placeholder: &str| {
         keyed_draft_text_field_submit(
             state,
@@ -472,7 +499,7 @@ fn startup_fields(state: &SettingsState, look: &KylverLook) -> [El; 3] {
             key.to_owned(),
             label.to_owned(),
             placeholder.to_owned(),
-            260.0,
+            field_width,
             |s, _, _| {
                 let _ = submit_startup_add_form(s);
             },
@@ -527,6 +554,18 @@ fn required_fields_filled(state: &SettingsState) -> bool {
     has_name && has_exec
 }
 
+fn startup_form_hint(state: &SettingsState) -> Option<&'static str> {
+    if required_fields_filled(state) {
+        return None;
+    }
+    if state.startup.add_mode == StartupAddMode::PickInstalledApp
+        && state.startup_app_picker.apps.is_empty()
+    {
+        return None;
+    }
+    Some("Name and command are required.")
+}
+
 fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
     let can_submit = required_fields_filled(state);
     let hint_ink = readable_body_ink(
@@ -574,16 +613,7 @@ fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
         .gaps(8.0, 12.0)
         .items_center();
 
-    if can_submit {
-        actions = actions.justify_end();
-    } else {
-        let hint = if state.startup.add_mode == StartupAddMode::PickInstalledApp
-            && state.startup_app_picker.apps.is_empty()
-        {
-            "No installed apps available. Use Manual Command."
-        } else {
-            "Name and command are required."
-        };
+    if let Some(hint) = startup_form_hint(state) {
         actions = actions.child(
             text(hint)
                 .key("startup-add-required-hint")
@@ -594,6 +624,8 @@ fn startup_form_actions(state: &SettingsState, look: &KylverLook) -> El {
                 .shrink()
                 .min_w(180.0),
         );
+    } else {
+        actions = actions.justify_end();
     }
 
     actions.child(buttons)

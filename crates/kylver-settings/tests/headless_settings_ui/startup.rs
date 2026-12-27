@@ -369,6 +369,7 @@ fn startup_mode_selector_supports_installed_app_pick_and_empty_catalog() {
         "switch to empty pick mode",
     );
     assert!(rt.runtime().find("startup-picker-empty").is_some());
+    assert!(rt.runtime().find("startup-add-required-hint").is_none());
     click_control(&mut rt, "startup-add-cancel", "discard empty pick mode");
     assert!(!rt.inspect_state(|s| s.startup.add_open));
 }
@@ -400,6 +401,30 @@ fn startup_add_form_layouts_cleanly_at_wide_and_compact_widths_in_both_shapes() 
             let manual = find_rect(&rt, "startup-add-mode-manual");
             let discard = find_rect(&rt, "startup-add-cancel");
             let submit = find_rect(&rt, "startup-add-submit");
+
+            let name_field = find_rect(&rt, "settings-text-startup-name");
+            let exec_field = find_rect(&rt, "settings-text-startup-exec");
+            let comment_field = find_rect(&rt, "settings-text-startup-comment");
+            for field in [name_field, exec_field, comment_field] {
+                rect_within(field, card);
+            }
+            assert!(
+                (name_field[0] - exec_field[0]).abs() <= 0.5
+                    && (exec_field[0] - comment_field[0]).abs() <= 0.5,
+                "{ctx}: startup fields must share left edge: {name_field:?} {exec_field:?} {comment_field:?}"
+            );
+            assert!(
+                (name_field[2] - exec_field[2]).abs() <= 0.5
+                    && (exec_field[2] - comment_field[2]).abs() <= 0.5,
+                "{ctx}: startup fields must share width: {name_field:?} {exec_field:?} {comment_field:?}"
+            );
+            if label == "1440x900" {
+                assert!(
+                    exec_field[2] >= 320.0,
+                    "{ctx}: command field width {} must fit placeholder in FiraCode Nerd Font",
+                    exec_field[2]
+                );
+            }
 
             rect_within(selector, card);
             rect_within(pick, selector);

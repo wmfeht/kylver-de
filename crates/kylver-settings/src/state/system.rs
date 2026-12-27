@@ -330,7 +330,6 @@ impl SettingsState {
     }
 
     pub(crate) fn clear_startup_draft_fallbacks(&mut self) {
-        self.startup.add_mode = StartupAddMode::ManualCommand;
         self.startup.draft_name.clear();
         self.startup.draft_exec.clear();
         self.startup.draft_comment.clear();
@@ -339,6 +338,7 @@ impl SettingsState {
     }
 
     fn clear_startup_draft(&mut self) {
+        self.startup.add_mode = StartupAddMode::ManualCommand;
         self.clear_startup_draft_fallbacks();
         self.draft_edits.remove("startup-name");
         self.draft_edits.remove("startup-exec");

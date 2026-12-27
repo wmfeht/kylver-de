@@ -149,3 +149,84 @@ fn labels_avoid_double_plus_and_mode_selector_meets_wcag_aa_contrast() {
         assert_mode_selector_contrast_and_radii(&tokens, 1.0);
     }
 }
+
+#[test]
+fn clear_cached_editors_preserves_add_mode_with_and_without_draft() {
+    let (host, mut state) = startup_state();
+    let sample_app = sample_foot_app();
+    host.set_installed_apps(vec![sample_app.clone()]);
+
+    state.open_startup_add_form();
+    state.set_startup_add_mode(StartupAddMode::PickInstalledApp);
+    assert!(!state.has_startup_draft());
+
+    state.clear_cached_editors();
+    assert_eq!(state.startup.add_mode, StartupAddMode::PickInstalledApp);
+
+    apply_installed_app_to_draft(&mut state, &sample_app);
+    state.clear_cached_editors();
+    assert_eq!(state.startup.add_mode, StartupAddMode::PickInstalledApp);
+    assert_eq!(
+        state.startup_app_picker.selected_label.as_deref(),
+        Some("Foot Terminal")
+    );
+}
+
+#[test]
+fn clearing_picked_draft_fields_hides_fields_and_clears_stale_selection() {
+    let (host, mut state) = startup_state();
+    let sample_app = sample_foot_app();
+    host.set_installed_apps(vec![sample_app.clone()]);
+
+    state.open_startup_add_form();
+    state.set_startup_add_mode(StartupAddMode::PickInstalledApp);
+    apply_installed_app_to_draft(&mut state, &sample_app);
+    assert!(show_startup_fields(&state));
+
+    for key in [DRAFT_KEY_NAME, DRAFT_KEY_EXEC, DRAFT_KEY_COMMENT] {
+        state.draft_edits.insert(key.to_owned(), TextEdit::new(""));
+    }
+    state.startup.draft_terminal = false;
+    assert!(!state.has_startup_draft());
+    assert!(!show_startup_fields(&state));
+
+    state.clear_cached_editors();
+    assert!(state.startup_app_picker.selected_label.is_none());
+    assert_eq!(state.startup.add_mode, StartupAddMode::PickInstalledApp);
+}
+
+#[test]
+fn startup_form_hint_omits_duplicate_copy_when_installed_catalog_is_empty() {
+    let (host, mut state) = startup_state();
+    host.set_installed_apps(Vec::new());
+
+    state.open_startup_add_form();
+    assert_eq!(
+        startup_form_hint(&state),
+        Some("Name and command are required.")
+    );
+
+    state.set_startup_add_mode(StartupAddMode::PickInstalledApp);
+    assert_eq!(startup_form_hint(&state), None);
+
+    host.set_installed_apps(vec![sample_foot_app()]);
+    state.refresh_startup_installed_apps();
+    assert_eq!(
+        startup_form_hint(&state),
+        Some("Name and command are required.")
+    );
+
+    apply_installed_app_to_draft(&mut state, &sample_foot_app());
+    assert_eq!(startup_form_hint(&state), None);
+}
+
+#[test]
+fn startup_field_width_fits_command_placeholder_and_clamps_narrow_layouts() {
+    let (_host, state) = startup_state();
+    assert_eq!(startup_field_width(&state.look, 1126.0), FIELD_BASE_WIDTH);
+    assert_eq!(startup_field_width(&state.look, 646.0), FIELD_BASE_WIDTH);
+    assert_eq!(
+        startup_field_width(&state.look, 330.0),
+        330.0 - FIELD_ROW_INSET
+    );
+}
