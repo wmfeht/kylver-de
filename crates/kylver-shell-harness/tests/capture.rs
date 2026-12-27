@@ -13,6 +13,8 @@ const PILL: &str = "luau-bar:kylver.capture:capture_rec_pill";
 const AREA: &str = "luau:kylver.capture:capture_btn_record_overlay";
 const RECORD_SCREEN: &str = "luau:kylver.capture:capture_btn_record_screen";
 const STOP: &str = "luau:kylver.capture:capture_stop_btn";
+const OVERLAY_SHOT: &str = "luau:kylver.capture:capture_btn_overlay";
+const FULLSCREEN_SHOT: &str = "luau:kylver.capture:capture_btn_fullscreen";
 const ACTIVE_HERO: &str = "luau:kylver.capture:capture_active_hero";
 const ACTIVE_ELAPSED: &str = "luau:kylver.capture:capture_active_elapsed";
 const ACTIVE_META: &str = "luau:kylver.capture:capture_active_meta";
@@ -304,41 +306,163 @@ fn stress_panel_stacks_active_metadata_inside_card_at_320px() {
     assert_next_recording_defaults(&mut h);
 }
 
-#[test]
-fn square_mode_and_scaled_text_keep_capture_metadata_inside_card() {
-    let mut h = harness_at(FixtureProfile::Stress, BarEdge::Top, true, (320.0, 540.0));
-    h.hub()
-        .apply_theme_toml(
-            "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\nbase_size = 15.0\n",
-        )
-        .expect("apply square theme");
-    h.settle();
+fn stress_with_fonts(theme_toml: &str, sans_family: &str, mono_family: &str) -> HeadlessHarness {
+    let mut harness = HeadlessHarness::new(HarnessConfig {
+        mode: HarnessMode::Offline(FixtureProfile::Stress),
+        edge: Some(BarEdge::Top),
+        viewport_size: (320.0, 540.0),
+        bar_mode: BarMode::LuauStatusBar,
+        extensions_dir: Some(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../extensions"),
+        ),
+        embedded_fonts: false,
+        open_panel: Some(CAPTURE.into()),
+        ..HarnessConfig::default()
+    })
+    .expect("capture fixture");
+    harness
+        .hub()
+        .apply_theme_toml(theme_toml)
+        .expect("apply theme override");
+    harness.set_font_families(sans_family, mono_family);
+    harness
+}
 
-    let hero = element(&h, ACTIVE_HERO).rect;
-    let card = element(&h, "luau-panel-card:kylver.capture").rect;
+fn assert_button_label_untruncated(h: &HeadlessHarness, key: &str, expected: &str) {
+    let btn = element(h, key);
+    assert_eq!(btn.accessible_name.as_deref(), Some(expected));
+    let lbl = h
+        .elements()
+        .into_iter()
+        .find(|el| {
+            !el.exiting
+                && el.text.is_some()
+                && el.path.contains(&format!("{key}/"))
+                && el.text.as_deref() != Some("")
+        })
+        .unwrap_or_else(|| panic!("missing label text for {key}"));
+    assert_eq!(
+        lbl.text.as_deref(),
+        Some(expected),
+        "{key} truncated to {:?}",
+        lbl.text
+    );
+    assert_contains_rect(btn.rect, lbl.rect);
+}
+
+fn assert_stacked_pair(h: &HeadlessHarness, first: (&str, &str), second: (&str, &str)) {
+    let first_rect = element(h, first.0).rect;
+    let second_rect = element(h, second.0).rect;
+    assert!(
+        first_rect[1] + first_rect[3] <= second_rect[1] + 1.0,
+        "scaled FiraCode buttons should stack: {first_rect:?} vs {second_rect:?}"
+    );
+    assert_button_label_untruncated(h, first.0, first.1);
+    assert_button_label_untruncated(h, second.0, second.1);
+}
+
+fn assert_scaled_active_and_options(h: &mut HeadlessHarness) {
+    let hero = element(h, ACTIVE_HERO).rect;
+    let card = element(h, "luau-panel-card:kylver.capture").rect;
     assert_contains_rect(card, hero);
     for key in [ACTIVE_ELAPSED, ACTIVE_META, ACTIVE_AUDIO, STOP] {
-        assert_contains_rect(hero, element(&h, key).rect);
+        assert_contains_rect(hero, element(h, key).rect);
     }
+    assert_stacked_pair(
+        h,
+        (OVERLAY_SHOT, "Select area"),
+        (FULLSCREEN_SHOT, "Full screen"),
+    );
+
     assert!(h.click_key(NEXT_TOGGLE));
-    assert_contains_rect(card, element(&h, NEXT_GROUP).rect);
+    assert_contains_rect(card, element(h, NEXT_GROUP).rect);
     for key in [OPT_AUDIO, OPT_FPS] {
-        assert_contains_rect(element(&h, NEXT_GROUP).rect, element(&h, key).rect);
+        assert_contains_rect(element(h, NEXT_GROUP).rect, element(h, key).rect);
     }
+    assert_button_label_untruncated(h, OPT_AUDIO, "Audio: No audio");
+    assert_button_label_untruncated(h, OPT_FPS, "60 FPS");
+    for _ in 0..3 {
+        assert!(h.click_key(OPT_AUDIO));
+    }
+    assert_eq!(
+        element(h, OPT_AUDIO).accessible_name.as_deref(),
+        Some("Audio: System + Microphone")
+    );
 }
 
 #[test]
-fn stress_panel_controls_are_keyboard_focusable_and_stop_is_reachable() {
-    let h = harness_at(FixtureProfile::Stress, BarEdge::Top, true, (320.0, 540.0));
-    let stop = element(&h, STOP);
-    assert_eq!(stop.role, "button");
-    assert_eq!(stop.accessible_name.as_deref(), Some("Stop recording"));
-    assert_eq!(stop.visible, stop.rect);
+fn square_mode_and_scaled_text_keep_capture_metadata_inside_card() {
+    let rounded = stress_with_fonts(
+        "roundness = 1.0\n[typography]\nsans = \"Inter\"\nmono = \"ui-monospace\"\nbase_size = 12.0\n",
+        "Inter",
+        "ui-monospace",
+    );
+    let square_12 = stress_with_fonts(
+        "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\nbase_size = 12.0\n",
+        "FiraCode Nerd Font Propo",
+        "FiraCode Nerd Font Propo",
+    );
+
+    let rounded_select = element(&rounded, OVERLAY_SHOT).rect;
+    let rounded_full = element(&rounded, FULLSCREEN_SHOT).rect;
+    assert!(
+        (rounded_select[1] - rounded_full[1]).abs() <= 1.0
+            && rounded_select[0] + rounded_select[2] <= rounded_full[0] + 1.0,
+        "resting 320px/12px action pair should remain side-by-side: {rounded_select:?} vs {rounded_full:?}"
+    );
+    assert_button_label_untruncated(&rounded, OVERLAY_SHOT, "Select area");
+    assert_button_label_untruncated(&rounded, FULLSCREEN_SHOT, "Full screen");
+
+    let inter_w = text_child(&rounded, ACTIVE_AUDIO).rect[2];
+    let fira_w = text_child(&square_12, ACTIVE_AUDIO).rect[2];
+    assert!(
+        (inter_w - fira_w).abs() > 1.0,
+        "expected glyph width difference between Inter ({inter_w}) and FiraCode ({fira_w})"
+    );
+
+    let mut h = stress_with_fonts(
+        "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\nbase_size = 15.0\n",
+        "FiraCode Nerd Font Propo",
+        "FiraCode Nerd Font Propo",
+    );
+    assert_scaled_active_and_options(&mut h);
+
+    h.trigger_event("capture.changed", json!({"recording": false}));
+    assert_stacked_pair(&h, (AREA, "Record area"), (RECORD_SCREEN, "Record screen"));
+}
+
+#[test]
+fn stress_panel_controls_are_focusable_with_accessible_names_and_bounds() {
+    let mut h = harness_at(FixtureProfile::Stress, BarEdge::Top, true, (320.0, 540.0));
+    for (key, expected_name) in [
+        (STOP, "Stop recording"),
+        (OVERLAY_SHOT, "Select area"),
+        (FULLSCREEN_SHOT, "Full screen"),
+        ("luau:kylver.capture:capture_open_folder_btn", "Folder"),
+    ] {
+        let el = element(&h, key);
+        assert_eq!(el.role, "button", "{key} role");
+        assert_eq!(
+            el.accessible_name.as_deref(),
+            Some(expected_name),
+            "{key} name"
+        );
+        assert!(el.focusable, "{key} must be focusable");
+        assert_eq!(el.visible, el.rect, "{key} clipped");
+    }
 
     let toggle = element(&h, NEXT_TOGGLE);
     assert_eq!(toggle.role, "button");
+    assert!(toggle.focusable, "Next recording toggle must be focusable");
     assert_contains_rect(toggle.visible, element(&h, NEXT_HEADER).rect);
     assert_contains_rect(toggle.visible, element(&h, NEXT_SUMMARY).rect);
+
+    assert!(h.click_key(NEXT_TOGGLE));
+    for key in [OPT_AUDIO, OPT_FPS] {
+        let el = element(&h, key);
+        assert_eq!(el.role, "button", "{key} role");
+        assert!(el.focusable, "{key} must be focusable");
+    }
 }
 
 #[test]
@@ -485,4 +609,36 @@ fn light_theme_idle_and_bar_labels_meet_text_contrast() {
         "luau-bar:kylver.capture:",
         &["REC 00:42"],
     );
+}
+
+fn hover_key(h: &mut HeadlessHarness, key: &str) {
+    let [x, y, w, height] = element(h, key).rect;
+    h.pointer_move(x + w / 2.0, y + height / 2.0);
+}
+
+#[test]
+fn hovered_next_recording_options_meet_text_contrast() {
+    let panel = "luau:kylver.capture:";
+    for preset in [None, Some("kylver-light")] {
+        let mut h = harness_at(FixtureProfile::Stress, BarEdge::Top, true, (320.0, 540.0));
+        if let Some(name) = preset {
+            h.hub().preview_theme_preset(Some(name)).expect("preset");
+            h.settle();
+        }
+        assert!(h.click_key(NEXT_TOGGLE));
+        h.advance(std::time::Duration::from_millis(500));
+        hover_key(&mut h, OPT_AUDIO);
+        h.advance(std::time::Duration::from_millis(300));
+        assert_contrast(&h, panel, &["Audio: No audio"]);
+        for _ in 0..3 {
+            assert!(h.click_key(OPT_AUDIO));
+        }
+        h.advance(std::time::Duration::from_millis(300));
+        hover_key(&mut h, OPT_AUDIO);
+        h.advance(std::time::Duration::from_millis(300));
+        assert_contrast(&h, panel, &["Audio: System + Microphone"]);
+        hover_key(&mut h, OPT_FPS);
+        h.advance(std::time::Duration::from_millis(300));
+        assert_contrast(&h, panel, &["60 FPS"]);
+    }
 }

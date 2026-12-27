@@ -691,6 +691,16 @@ impl HeadlessHarness {
         false
     }
 
+    pub fn pointer_move(&mut self, x: f32, y: f32) {
+        self.runtime.pointer_move(x, y);
+        self.settle();
+    }
+
+    pub fn set_font_families(&mut self, sans: &str, mono: &str) {
+        self.runtime.set_font_families(sans, mono);
+        self.settle();
+    }
+
     pub fn scroll_point(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
         self.runtime.pointer_move(x, y);
         self.step(0.016);

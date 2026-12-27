@@ -568,7 +568,10 @@ local function render_active_recording_card(state: CaptureState, row_w: number):
 	})
 end
 
-local function render_next_recording_card(state: CaptureState, row_w: number): ViewNode
+local function render_next_recording_card(state: CaptureState, row_w: number, font_scale: number): ViewNode
+	local scale = if font_scale > 0 then font_scale else 1
+	local stack_opts = row_w / scale < 300
+	local opt_h = math.max(28, math.ceil(28 * scale))
 	local summary = string.format("%s · %d FPS", audio_label(state.quick_audio), state.quick_fps)
 	local toggle_hint = if state.next_settings_open
 		then "Hide next recording defaults"
@@ -579,6 +582,7 @@ local function render_next_recording_card(state: CaptureState, row_w: number): V
 			a11y_label = "Next recording, " .. summary,
 			width = row_w,
 			padding = { v = 10, h = 12 },
+			corners = if state.next_settings_open then { 10, 10, 0, 0 } else { 10, 10, 10, 10 },
 			align = "center",
 			gap = 10,
 			hover_bg = "bg.hover",
@@ -621,26 +625,26 @@ local function render_next_recording_card(state: CaptureState, row_w: number): V
 			ui.button({
 				key = "capture_opt_audio",
 				label = "Audio: " .. audio_label(state.quick_audio),
-				variant = "pill",
-				width = if row_w < 300 then row_w - 24 else nil,
-				flex = if row_w < 300 then nil else 1,
+				variant = "default",
+				width = if stack_opts then row_w - 24 else nil,
+				flex = if stack_opts then nil else 1,
 				min_width = 0,
-				height = 28,
-				tooltip = "Cycle audio source for the next recording (No audio / System audio / Microphone / System + Microphone)",
+				height = opt_h,
+				tooltip = "Cycle next recording audio source",
 				on_press = "cycle_quick_audio",
 			}),
 			ui.button({
 				key = "capture_opt_fps",
 				label = string.format("%d FPS", state.quick_fps),
-				variant = "pill",
-				width = if row_w < 300 then row_w - 24 else nil,
-				height = 28,
-				tooltip = "Toggle frame rate for the next recording between 60 FPS and 30 FPS",
+				variant = "default",
+				width = if stack_opts then row_w - 24 else nil,
+				height = opt_h,
+				tooltip = "Toggle next recording FPS (60 / 30)",
 				on_press = "toggle_quick_fps",
 			}),
 		}
 		table.insert(card_children, ui.separator({ width = row_w }))
-		if row_w < 300 then
+		if stack_opts then
 			table.insert(
 				card_children,
 				ui.col({
@@ -674,21 +678,42 @@ local function render_next_recording_card(state: CaptureState, row_w: number): V
 	}, card_children)
 end
 
-local function render_action_pair(row_w: number, row_key: string, left: ButtonProps, right: ButtonProps): ViewNode
-	local half_w = math.floor((row_w - 8) / 2)
-	local half_w_right = row_w - 8 - half_w
-	left.width = half_w
-	left.height = 34
+local function render_action_pair(
+	row_w: number,
+	font_scale: number,
+	row_key: string,
+	left: ButtonProps,
+	right: ButtonProps
+): ViewNode
+	local scale = if font_scale > 0 then font_scale else 1
+	local stacked = row_w / scale < 260
+	local btn_h = math.max(34, math.ceil(34 * scale))
+	left.height = btn_h
 	left.padding = { v = 0, h = 6 }
 	left.gap = 6
 	left.justify = "center"
 	left.variant = "default"
-	right.width = half_w_right
-	right.height = 34
+	right.height = btn_h
 	right.padding = { v = 0, h = 6 }
 	right.gap = 6
 	right.justify = "center"
 	right.variant = "default"
+	if stacked then
+		left.width = row_w
+		right.width = row_w
+		return ui.col({
+			key = row_key,
+			width = row_w,
+			gap = 6,
+		}, {
+			ui.button(left),
+			ui.button(right),
+		})
+	end
+	local half_w = math.floor((row_w - 8) / 2)
+	local half_w_right = row_w - 8 - half_w
+	left.width = half_w
+	right.width = half_w_right
 	return ui.row({
 		key = row_key,
 		width = row_w,
@@ -744,6 +769,11 @@ local function render_recent_captures(state: CaptureState, row_w: number): { Vie
 			then format_mmss(item.duration_ms)
 			elseif item.copied_to_clipboard == true then "Copied"
 			else string.format("%d×%d", item.width, item.height)
+		local row_corners = if max_show == 1
+			then { 10, 10, 10, 10 }
+			elseif i == 1 then { 10, 10, 0, 0 }
+			elseif i == max_show then { 0, 0, 10, 10 }
+			else { 0, 0, 0, 0 }
 		table.insert(
 			recent_rows,
 			ui.row({
@@ -753,6 +783,7 @@ local function render_recent_captures(state: CaptureState, row_w: number): { Vie
 				align = "center",
 				gap = 8,
 				padding = { v = 9, h = 12 },
+				corners = row_corners,
 				hover_bg = "bg.hover",
 				tooltip = item.path,
 				on_press = ui.action("open_recent", { path = item.path }),
@@ -800,6 +831,9 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 	local panel_w = if type(panel_ctx.width) == "number" and panel_ctx.width > 0
 		then panel_ctx.width
 		else 330
+	local font_scale = if type(panel_ctx.font_scale) == "number" and panel_ctx.font_scale > 0
+		then panel_ctx.font_scale
+		else 1
 	local row_w = panel_w
 
 	local children: { ViewNode } = {
@@ -819,7 +853,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 		)
 		table.insert(
 			children,
-			render_action_pair(row_w, "capture_quick_row_2", {
+			render_action_pair(row_w, font_scale, "capture_quick_row_2", {
 				key = "capture_btn_record_overlay",
 				label = "Record area",
 				icon = "crop",
@@ -835,7 +869,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 		)
 	end
 
-	table.insert(children, render_next_recording_card(state, row_w))
+	table.insert(children, render_next_recording_card(state, row_w, font_scale))
 
 	table.insert(
 		children,
@@ -846,7 +880,7 @@ function M.render_panel(state: CaptureState, panel_ctx: PanelCtx): ViewNode?
 	)
 	table.insert(
 		children,
-		render_action_pair(row_w, "capture_quick_row_1", {
+		render_action_pair(row_w, font_scale, "capture_quick_row_1", {
 			key = "capture_btn_overlay",
 			label = "Select area",
 			icon = "crop",
