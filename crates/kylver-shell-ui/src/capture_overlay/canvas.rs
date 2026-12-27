@@ -2,10 +2,9 @@
 
 use super::{
     CaptureOverlayState, CaptureTargetKind, CornerHandle, HANDLE_SIZE, MIN_REGION_EXTENT_PX,
-    handle_hit_half, toolbar,
+    handle_hit_half, palette::OverlayPalette, toolbar,
 };
-use kylver_kit::look::KylverLook;
-use kylver_protocol::ipc::CaptureOverlayMode;
+use kylver_kit::panel_ui::{PanelStyle, resolve_panel_radius};
 use rune::{Color, Cursor, Cx, El, Family, TextStyle, el, row, text};
 
 const BADGE_MARGIN: f32 = 8.0;
@@ -24,10 +23,7 @@ struct BadgePlacement {
 }
 
 fn badge_char_width(ch: char) -> f32 {
-    if ch.is_ascii() {
-        return BADGE_EST_CHAR_WIDTH;
-    }
-    if matches!(ch, '×' | '•') {
+    if ch.is_ascii() || matches!(ch, '×' | '•') {
         BADGE_EST_CHAR_WIDTH
     } else {
         BADGE_EST_CHAR_WIDTH * 1.6
@@ -89,17 +85,16 @@ struct Canvas<'a> {
     state: &'a CaptureOverlayState,
     accent: Color,
     scrim: Color,
+    corner_radius: f32,
 }
 
 pub(super) fn render_overlay(state: &CaptureOverlayState, _cx: &mut Cx<CaptureOverlayState>) -> El {
     let look = &state.look;
     let (vw, vh) = state.viewport;
-    let scrim = look.kit.alpha(look.bg_scrim, 0.52);
-    let accent = if state.mode == CaptureOverlayMode::Video {
-        look.border_danger
-    } else {
-        look.accent
-    };
+    let scrim = look.kit.alpha(look.bg_scrim, 0.56);
+    let scale = look.font_scale().clamp(0.8, 2.0);
+    let pal = OverlayPalette::from_look(look, scale);
+    let corner_radius = PanelStyle::from_look(look).corner_radius;
 
     let root = el()
         .key("capture-overlay-root")
@@ -111,15 +106,16 @@ pub(super) fn render_overlay(state: &CaptureOverlayState, _cx: &mut Cx<CaptureOv
 
     let canvas = Canvas {
         state,
-        accent,
+        accent: pal.accent_fill,
         scrim,
+        corner_radius,
     };
     let root = match state.target_kind {
         CaptureTargetKind::Region => canvas.region(root),
         CaptureTargetKind::Window => canvas.window(root),
         CaptureTargetKind::FullScreen => canvas.full_screen(root),
     };
-    root.child(toolbar::render_toolbar(state, accent))
+    root.child(toolbar::render_panel(state, &pal, scale))
 }
 
 impl Canvas<'_> {
@@ -129,12 +125,7 @@ impl Canvas<'_> {
             .selection
             .filter(|&[_, _, w, h]| w >= 2.0 && h >= 2.0)
         else {
-            let hint = if self.state.region_too_small {
-                "Select at least 8 × 8  •  Esc to cancel"
-            } else {
-                "Drag to select region  •  Enter for full screen  •  Esc to cancel"
-            };
-            return self.empty(root, "capture-scrim-full", hint);
+            return self.full_scrim(root, "capture-scrim-full");
         };
         let root = push_cutout_scrim(root, self.state.viewport, rect, self.scrim);
         self.selection_frame(
@@ -146,65 +137,40 @@ impl Canvas<'_> {
 
     fn window(&self, root: El) -> El {
         let Some(win) = self.state.hovered_window() else {
-            return self.empty(
-                root,
-                "capture-scrim-window-empty",
-                "No windows on active workspace  •  Click or press Enter for full screen",
-            );
+            return self.full_scrim(root, "capture-scrim-window-empty");
         };
         let [wx, wy, ww, wh] = win.geometry;
-        let rx = wx as f32;
-        let ry = wy as f32;
-        let rw = ww as f32;
-        let rh = wh as f32;
+        let rect = [wx as f32, wy as f32, ww as f32, wh as f32];
         let label = if win.title.is_empty() {
             format!("{}  ({ww} × {wh})", win.app_id)
         } else {
             format!("{}  •  {}  ({ww} × {wh})", win.app_id, win.title)
         };
-        let rect = [rx, ry, rw, rh];
         let root = push_cutout_scrim(root, self.state.viewport, rect, self.scrim);
         self.selection_frame(root, rect, &label)
     }
 
-    fn empty(&self, root: El, key: &'static str, hint: &str) -> El {
+    fn full_layer(&self, root: El, key: &'static str, paint: impl FnOnce(El) -> El) -> El {
         let (vw, vh) = self.state.viewport;
-        root.child(
+        root.child(paint(
             el().key(key)
                 .absolute(0.0, 0.0)
                 .w(vw)
                 .h(vh)
-                .fill(self.scrim)
                 .instant_changes(),
-        )
-        .child(render_hint_pill(
-            self.state.viewport,
-            hint,
-            &self.state.look,
         ))
     }
 
+    fn full_scrim(&self, root: El, key: &'static str) -> El {
+        let scrim = self.scrim;
+        self.full_layer(root, key, |layer| layer.fill(scrim))
+    }
+
     fn full_screen(&self, root: El) -> El {
-        let (vw, vh) = self.state.viewport;
         let accent = self.accent;
-        let look = &self.state.look;
-        root.child(
-            el().key("capture-fullscreen-frame")
-                .absolute(0.0, 0.0)
-                .w(vw)
-                .h(vh)
-                .border(3.0, accent)
-                .instant_changes(),
-        )
-        .child(render_hint_pill(
-            self.state.viewport,
-            &format!(
-                "Full Screen ({} × {})  •  Click anywhere or press Enter",
-                vw.round() as u32,
-                vh.round() as u32
-            ),
-            look,
-        ))
+        self.full_layer(root, "capture-fullscreen-frame", |layer| {
+            layer.border(3.0, accent)
+        })
     }
 
     fn selection_frame(&self, root: El, rect @ [rx, ry, rw, rh]: [f32; 4], badge_text: &str) -> El {
@@ -214,6 +180,7 @@ impl Canvas<'_> {
             && rw >= MIN_REGION_EXTENT_PX
             && rh >= MIN_REGION_EXTENT_PX;
         let show_hover_cursors = resizable && !self.state.is_dragging();
+        let handle_r = resolve_panel_radius(look.round(2.0), self.corner_radius);
 
         let badge = self.render_badge(rect, badge_text);
         let border = el()
@@ -236,7 +203,7 @@ impl Canvas<'_> {
             let visual = el()
                 .key(format!("capture-handle-{}", corner.tag()))
                 .size(HANDLE_SIZE, HANDLE_SIZE)
-                .radius(2.0)
+                .radius(handle_r)
                 .fill(accent)
                 .border(1.0, look.bg_base)
                 .instant_changes();
@@ -269,14 +236,15 @@ impl Canvas<'_> {
             .unwrap_or(BADGE_HEIGHT_FALLBACK)
             .max(1.0);
         let placement = badge_placement(self.state.viewport, rect, (badge_w, badge_h));
+        let badge_r = resolve_panel_radius(look.round(6.0), self.corner_radius);
 
         let badge = el()
             .key("capture-dim-badge")
             .max_w(placement.anchor_w)
             .px(BADGE_PAD_X)
             .py(3.0)
-            .radius(6.0)
-            .fill(look.bg_overlay)
+            .radius(badge_r)
+            .fill(look.transparency.opaque(look.bg_overlay))
             .border(BADGE_BORDER, self.accent)
             .on_layout(|s: &mut CaptureOverlayState, measured: [f32; 4]| {
                 if measured[3] > 1.0
@@ -362,25 +330,4 @@ fn push_cutout_scrim(
         );
     }
     out
-}
-
-fn render_hint_pill((vw, vh): (f32, f32), message: &str, look: &KylverLook) -> El {
-    el().key("capture-hint-container")
-        .absolute(0.0, (vh * 0.44).max(48.0))
-        .w(vw)
-        .items_center()
-        .justify_center()
-        .instant_changes()
-        .child(
-            el().px(14.0)
-                .py(7.0)
-                .radius(999.0)
-                .fill(look.bg_overlay)
-                .border(1.0, look.border_base)
-                .child(
-                    text(message)
-                        .font(TextStyle::new(12.5, 500.0))
-                        .color(look.text_base),
-                ),
-        )
 }

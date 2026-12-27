@@ -1,197 +1,321 @@
 // SPDX-License-Identifier: MIT
 
-use super::{CaptureOverlayState, CaptureTargetKind, TOOLBAR_BOTTOM_MARGIN, TOOLBAR_HEIGHT};
+use super::guidance::{render_fullscreen_banner, render_guidance_card, render_keycap};
+use super::palette::OverlayPalette;
+use super::{CaptureOverlayState, CaptureTargetKind, TOOLBAR_BOTTOM_MARGIN};
 use kylver_kit::icons::{IconName, icon_el};
-use kylver_kit::look::KylverLook;
-use kylver_kit::panel_ui::{PanelStyle, resolve_pill_radius};
 use kylver_protocol::ipc::CaptureOverlayMode;
 use kylver_shell_core::ShellAction;
-use rune::{Color, Cursor, El, TextStyle, col, el, row, text};
+use rune::{Cursor, El, TextStyle, col, el, row, text};
 
-const TOOLBAR_STACKED_HEIGHT: f32 = 84.0;
-const SINGLE_ROW_MIN_WIDTH: f32 = 940.0;
-const CONTROL_GAP: f32 = 6.0;
+const PANEL_MAX_WIDTH: f32 = 720.0;
+const PANEL_EDGE_MARGIN: f32 = 16.0;
+const STACK_TABS_WIDTH: f32 = 580.0;
+const STACK_CONTROLS_WIDTH: f32 = 560.0;
+const TAB_HEIGHT: f32 = 30.0;
+const ACTION_HEIGHT: f32 = 34.0;
+const PANEL_PAD_X: f32 = 20.0;
 
-pub(super) fn toolbar_height(viewport_w: f32) -> f32 {
-    if viewport_w < SINGLE_ROW_MIN_WIDTH {
-        TOOLBAR_STACKED_HEIGHT
-    } else {
-        TOOLBAR_HEIGHT
-    }
-}
-
-struct Toolbar<'a> {
+struct PanelView<'a> {
     state: &'a CaptureOverlayState,
-    accent: Color,
-    btn_r: f32,
+    pal: &'a OverlayPalette,
+    scale: f32,
+    card_w: f32,
     is_video: bool,
 }
 
-struct Pill {
+struct TabSpec {
     key: &'static str,
     icon: IconName,
     label: &'static str,
+    keycap: Option<&'static str>,
     active: bool,
-    accent: Color,
 }
 
-pub(super) fn render_toolbar(state: &CaptureOverlayState, accent: Color) -> El {
-    let (vw, vh) = state.viewport;
-    let look = &state.look;
-    let corner_radius = PanelStyle::default().corner_radius;
-    let pill_r = resolve_pill_radius(10.0, corner_radius);
-    let btn_r = resolve_pill_radius(7.0, corner_radius);
-    let is_video = state.mode == CaptureOverlayMode::Video;
-    let stacked = vw < SINGLE_ROW_MIN_WIDTH;
-    let bar_h = toolbar_height(vw);
+struct SwitchSpec {
+    key: &'static str,
+    label: &'static str,
+    checked: bool,
+}
 
-    let bar = row()
-        .key("capture-toolbar-pill")
-        .h(bar_h)
-        .px(10.0)
-        .gap(CONTROL_GAP)
-        .items_center()
-        .radius(pill_r)
-        .fill(look.bg_overlay)
-        .border(1.0, look.border_base)
-        .cursor(Cursor::Default)
-        .on_layout(|s: &mut CaptureOverlayState, rect: [f32; 4]| {
-            s.toolbar_rect = Some(rect);
-        })
-        .instant_changes();
-
-    let toolbar = Toolbar {
+pub(super) fn render_panel(state: &CaptureOverlayState, pal: &OverlayPalette, scale: f32) -> El {
+    let available_w = (state.viewport.0 - PANEL_EDGE_MARGIN * 2.0).max(260.0);
+    let view = PanelView {
         state,
-        accent,
-        btn_r,
-        is_video,
+        pal,
+        scale,
+        card_w: (PANEL_MAX_WIDTH * scale.max(1.0)).min(available_w),
+        is_video: state.mode == CaptureOverlayMode::Video,
     };
-    let bar = if stacked {
-        let left = col()
-            .gap(CONTROL_GAP)
-            .child(toolbar.primary_controls())
-            .child(toolbar.option_controls());
-        bar.child(left)
-            .child(toolbar_divider(look, 52.0))
-            .child(toolbar.actions())
-    } else {
-        bar.child(toolbar.primary_controls())
-            .child(toolbar_divider(look, 20.0))
-            .child(toolbar.option_controls())
-            .child(toolbar_divider(look, 20.0))
-            .child(toolbar.actions())
-    };
-    // Full-width flex wrapper centering the floating toolbar near the bottom edge.
-    col()
-        .key("capture-toolbar-anchor")
-        .absolute(0.0, (vh - TOOLBAR_BOTTOM_MARGIN - bar_h).max(0.0))
-        .w(vw)
-        .items_center()
-        .instant_changes()
-        .child(bar)
+    view.render()
 }
 
-impl Toolbar<'_> {
-    fn primary_controls(&self) -> El {
-        let look = &self.state.look;
-        row()
-            .gap(CONTROL_GAP)
+impl PanelView<'_> {
+    fn render(&self) -> El {
+        let (vw, vh) = self.state.viewport;
+        let centered = self.state.shows_guidance_card();
+        let mut body = col()
+            .w_full()
+            .px(PANEL_PAD_X)
+            .pt(18.0)
+            .pb(16.0)
+            .gap(14.0)
+            .child(self.tabs_row());
+
+        if centered {
+            body = body.child(render_guidance_card(self.state, self.pal, self.scale));
+        } else if self.state.target_kind == CaptureTargetKind::FullScreen {
+            body = body.child(render_fullscreen_banner(self.state, self.pal, self.scale));
+        }
+        body = body.child(self.controls_row());
+
+        let card = col()
+            .key("capture-toolbar-pill")
+            .w(self.card_w)
+            .radius(self.pal.panel_r)
+            .fill(self.pal.panel_bg)
+            .border(1.0, self.pal.panel_border)
+            .clip_rounded(self.pal.panel_r)
+            .hit()
+            .cursor(Cursor::Default)
+            .on_layout(|s: &mut CaptureOverlayState, rect: [f32; 4]| {
+                s.toolbar_rect = Some(rect);
+            })
+            .instant_changes()
+            .child(body)
+            .child(el().w_full().h(1.0).fill(self.pal.divider))
+            .child(self.footer_row());
+
+        let anchor = col()
+            .key("capture-toolbar-anchor")
+            .absolute(0.0, 0.0)
+            .w(vw)
+            .h(vh)
             .items_center()
-            .child(self.modes())
-            .child(toolbar_divider(look, 20.0))
-            .child(self.targets())
+            .instant_changes();
+        let anchor = if centered {
+            anchor.justify_center()
+        } else {
+            anchor.justify_end().pb(TOOLBAR_BOTTOM_MARGIN)
+        };
+        anchor.child(card)
     }
 
-    fn modes(&self) -> El {
-        let look = &self.state.look;
-        let accent = self.accent;
-        let is_video = self.is_video;
+    fn tabs_row(&self) -> El {
+        let modes = self.mode_group();
+        let targets = self.target_group();
+        if self.card_w < STACK_TABS_WIDTH * self.scale {
+            col()
+                .key("cap-tabs-row")
+                .w_full()
+                .gap(8.0)
+                .items_start()
+                .child(modes)
+                .child(targets)
+        } else {
+            row()
+                .key("cap-tabs-row")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(10.0)
+                .child(modes)
+                .child(targets)
+        }
+    }
+
+    fn mode_group(&self) -> El {
         row()
-            .gap(CONTROL_GAP)
+            .key("cap-mode-group")
+            .px(3.0)
+            .py(3.0)
+            .gap(2.0)
             .items_center()
-            .child(self.button(
-                Pill {
+            .radius(self.pal.well_r)
+            .fill(self.pal.well_bg)
+            .child(self.tab(
+                TabSpec {
                     key: "cap-mode-shot",
                     icon: IconName::Camera,
                     label: "Photo",
-                    active: !is_video,
-                    accent,
+                    keycap: None,
+                    active: !self.is_video,
                 },
                 |s| s.set_mode(CaptureOverlayMode::Screenshot),
             ))
-            .child(self.button(
-                Pill {
+            .child(self.tab(
+                TabSpec {
                     key: "cap-mode-video",
                     icon: IconName::Video,
                     label: "Video",
-                    active: is_video,
-                    accent: look.border_danger,
+                    keycap: None,
+                    active: self.is_video,
                 },
                 |s| s.set_mode(CaptureOverlayMode::Video),
             ))
     }
 
-    fn targets(&self) -> El {
+    fn target_group(&self) -> El {
         let state = self.state;
-        let accent = self.accent;
-        let mut group = row().gap(CONTROL_GAP).items_center().child(self.button(
-            Pill {
-                key: "cap-target-region",
-                icon: IconName::Crop,
-                label: "Region",
-                active: state.target_kind == CaptureTargetKind::Region,
-                accent,
-            },
-            |s| s.set_target_kind(CaptureTargetKind::Region),
-        ));
+        let mut group = row()
+            .key("cap-target-group")
+            .px(3.0)
+            .py(3.0)
+            .gap(2.0)
+            .items_center()
+            .flex_wrap()
+            .radius(self.pal.well_r)
+            .fill(self.pal.well_bg)
+            .child(self.tab(
+                TabSpec {
+                    key: "cap-target-region",
+                    icon: IconName::SquareDashed,
+                    label: "Region",
+                    keycap: Some("1"),
+                    active: state.target_kind == CaptureTargetKind::Region,
+                },
+                |s| s.set_target_kind(CaptureTargetKind::Region),
+            ));
+
         if !state.overview_active {
-            group = group.child(self.button(
-                Pill {
+            group = group.child(self.tab(
+                TabSpec {
                     key: "cap-target-window",
                     icon: IconName::AppWindow,
                     label: "Window",
+                    keycap: Some("2"),
                     active: state.target_kind == CaptureTargetKind::Window,
-                    accent,
                 },
                 |s| s.set_target_kind(CaptureTargetKind::Window),
             ));
         }
-        group.child(self.button(
-            Pill {
+
+        group.child(self.tab(
+            TabSpec {
                 key: "cap-target-screen",
                 icon: IconName::Monitor,
                 label: "Screen",
+                keycap: Some("3"),
                 active: state.target_kind == CaptureTargetKind::FullScreen,
-                accent,
             },
             |s| s.set_target_kind(CaptureTargetKind::FullScreen),
         ))
     }
 
-    fn option_controls(&self) -> El {
+    fn tab(&self, spec: TabSpec, on_click: impl Fn(&mut CaptureOverlayState) + 'static) -> El {
+        let pal = self.pal;
+        let scale = self.scale;
+        let tab_h = (TAB_HEIGHT * scale).round();
+        let (fg, fill, border_w, border) = pal.tab_colors(spec.active);
+        let weight = if spec.active { 600.0 } else { 500.0 };
+
+        let mut btn = row()
+            .key(spec.key)
+            .role("button")
+            .label(spec.label)
+            .h(tab_h)
+            .px(12.0)
+            .gap(6.0)
+            .items_center()
+            .radius(pal.btn_r)
+            .fill(fill)
+            .border(border_w, border)
+            .hover_fill(pal.hover_fill)
+            .press_fill(pal.press_fill)
+            .focus_ring(2.0, -2.0, pal.focus_ring)
+            .cursor(Cursor::Pointer)
+            .on_press(on_click)
+            .child(icon_el(spec.icon, (14.0 * scale).round(), fg))
+            .child(
+                text(spec.label)
+                    .font(TextStyle::new(12.5 * scale, weight))
+                    .color(fg),
+            );
+
+        if let Some(cap) = spec.keycap {
+            btn = btn.child(render_keycap(pal, scale, cap));
+        }
+        // In square mode mirror the mockup's crisp 2px bottom edge indicator.
+        if spec.active && pal.btn_r <= 0.0 {
+            btn = btn.child(
+                el().absolute(0.0, tab_h - 2.0)
+                    .w_full()
+                    .h(2.0)
+                    .fill(pal.active_tab_border),
+            );
+        }
+        btn
+    }
+
+    fn controls_row(&self) -> El {
+        let switches = self.switch_group();
+        if !self.is_video {
+            return row()
+                .key("cap-controls-row")
+                .w_full()
+                .items_center()
+                .child(switches);
+        }
+        let fps = self.fps_dropdown();
+        if self.card_w < STACK_CONTROLS_WIDTH * self.scale {
+            col()
+                .key("cap-controls-row")
+                .w_full()
+                .gap(10.0)
+                .items_start()
+                .child(switches)
+                .child(fps)
+        } else {
+            row()
+                .key("cap-controls-row")
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(12.0)
+                .child(switches)
+                .child(fps)
+        }
+    }
+
+    fn switch_group(&self) -> El {
         let state = self.state;
-        let accent = self.accent;
-        let mut group = row().gap(CONTROL_GAP).items_center().child(self.button(
-            Pill {
-                key: "cap-toggle-cursor",
-                icon: IconName::Check,
-                label: "Cursor",
-                active: state.include_cursor,
-                accent,
-            },
-            |s| s.include_cursor = !s.include_cursor,
-        ));
+        let mut group = row()
+            .items_center()
+            .flex_wrap()
+            .gap(20.0)
+            .child(self.inline_switch(
+                SwitchSpec {
+                    key: "cap-toggle-cursor",
+                    label: "Cursor",
+                    checked: state.include_cursor,
+                },
+                |s| s.include_cursor = !s.include_cursor,
+            ));
 
         if self.is_video {
-            group = self.video_options(group);
+            group = group
+                .child(self.inline_switch(
+                    SwitchSpec {
+                        key: "cap-toggle-sys-audio",
+                        label: "System audio",
+                        checked: state.system_audio_enabled(),
+                    },
+                    CaptureOverlayState::toggle_system_audio,
+                ))
+                .child(self.inline_switch(
+                    SwitchSpec {
+                        key: "cap-toggle-mic",
+                        label: "Mic",
+                        checked: state.mic_audio_enabled(),
+                    },
+                    CaptureOverlayState::toggle_mic_audio,
+                ));
         } else {
-            group = group.child(self.button(
-                Pill {
+            group = group.child(self.inline_switch(
+                SwitchSpec {
                     key: "cap-toggle-clipboard",
-                    icon: IconName::Copy,
                     label: "Clipboard",
-                    active: state.copy_to_clipboard,
-                    accent,
+                    checked: state.copy_to_clipboard,
                 },
                 CaptureOverlayState::toggle_clipboard,
             ));
@@ -199,163 +323,192 @@ impl Toolbar<'_> {
         group
     }
 
-    fn actions(&self) -> El {
-        row()
-            .gap(CONTROL_GAP)
-            .items_center()
-            .child(self.capture_button())
-            .child(self.cancel_button())
-    }
-
-    fn video_options(&self, bar: El) -> El {
-        let state = self.state;
-        let accent = self.accent;
-        let sys_on = state.system_audio_enabled();
-        let mic_on = state.mic_audio_enabled();
-        bar.child(self.button(
-            Pill {
-                key: "cap-toggle-sys-audio",
-                icon: if sys_on {
-                    IconName::Volume
-                } else {
-                    IconName::VolumeMute
-                },
-                label: "System",
-                active: sys_on,
-                accent,
-            },
-            CaptureOverlayState::toggle_system_audio,
-        ))
-        .child(self.button(
-            Pill {
-                key: "cap-toggle-mic",
-                icon: if mic_on {
-                    IconName::Mic
-                } else {
-                    IconName::MicOff
-                },
-                label: "Mic",
-                active: mic_on,
-                accent,
-            },
-            CaptureOverlayState::toggle_mic_audio,
-        ))
-        .child(self.button(
-            Pill {
-                key: "cap-toggle-fps",
-                icon: IconName::Activity,
-                label: if state.fps >= 60 { "60 FPS" } else { "30 FPS" },
-                active: state.fps >= 60,
-                accent,
-            },
-            CaptureOverlayState::toggle_fps,
-        ))
-    }
-
-    fn capture_button(&self) -> El {
-        let is_video = self.is_video;
-        let look = &self.state.look;
-        // Primary CTA (Capture / Record)
-        let cta_label = if is_video { "Record" } else { "Capture" };
-        let cta_icon = if is_video {
-            IconName::Video
+    fn inline_switch(
+        &self,
+        spec: SwitchSpec,
+        on_toggle: impl Fn(&mut CaptureOverlayState) + 'static,
+    ) -> El {
+        let pal = self.pal;
+        let scale = self.scale;
+        let track_w = (36.0 * scale).round();
+        let track_h = (20.0 * scale).round();
+        let knob_d = (14.0 * scale).round();
+        let pad = (track_h - knob_d) * 0.5;
+        let knob_x = if spec.checked {
+            track_w - knob_d - pad
         } else {
-            IconName::Camera
+            pad
         };
-        let cta_fg = look.text_strong;
-        let btn = row()
-            .key("cap-cta-go")
-            .role("button")
-            .label(cta_label)
-            .h(32.0)
-            .px(12.0)
-            .gap(6.0)
-            .items_center()
-            .radius(self.btn_r)
-            .fill(self.accent)
-            .child(icon_el(cta_icon, 14.0, cta_fg))
+        let (track_fill, track_border, knob_fill) = pal.switch_colors(spec.checked);
+
+        let pill = el()
+            .size(track_w, track_h)
+            .radius(pal.switch_track_r)
+            .fill(track_fill)
+            .border(1.0, track_border)
             .child(
-                text(cta_label)
-                    .font(TextStyle::new(12.5, 600.0))
-                    .color(cta_fg),
+                el().absolute(knob_x, pad)
+                    .size(knob_d, knob_d)
+                    .radius(pal.switch_knob_r)
+                    .fill(knob_fill),
             );
-        if self.state.can_commit() {
-            btn.cursor(Cursor::Pointer)
-                .on_press(|s: &mut CaptureOverlayState| {
-                    s.commit_capture();
-                })
+
+        row()
+            .key(spec.key)
+            .role("switch")
+            .label(spec.label)
+            .checked(spec.checked)
+            .h((30.0 * scale).round())
+            .gap(10.0)
+            .items_center()
+            .radius(pal.btn_r)
+            .focus_ring(2.0, 2.0, pal.focus_ring)
+            .cursor(Cursor::Pointer)
+            .on_press(on_toggle)
+            .child(
+                text(spec.label)
+                    .font(TextStyle::new(12.5 * scale, 500.0))
+                    .color(pal.heading),
+            )
+            .child(pill)
+    }
+
+    fn fps_dropdown(&self) -> El {
+        let pal = self.pal;
+        let scale = self.scale;
+        let label = if self.state.fps >= 60 {
+            "60 FPS"
         } else {
-            btn.disabled(true).opacity(0.4).cursor(Cursor::Default)
-        }
+            "30 FPS"
+        };
+
+        row()
+            .key("cap-toggle-fps")
+            .role("button")
+            .label(label)
+            .h((32.0 * scale).round())
+            .px(12.0)
+            .gap(10.0)
+            .items_center()
+            .radius(pal.btn_r)
+            .fill(pal.dropdown_bg)
+            .border(1.0, pal.dropdown_border)
+            .hover_fill(pal.hover_fill)
+            .press_fill(pal.press_fill)
+            .focus_ring(2.0, -2.0, pal.focus_ring)
+            .cursor(Cursor::Pointer)
+            .on_press(CaptureOverlayState::toggle_fps)
+            .child(
+                text(label)
+                    .font(TextStyle::new(12.5 * scale, 500.0))
+                    .color(pal.dropdown_ink),
+            )
+            .child(icon_el(
+                IconName::ChevronDown,
+                (14.0 * scale).round(),
+                pal.dropdown_ink,
+            ))
+    }
+
+    fn footer_row(&self) -> El {
+        row()
+            .key("cap-footer-row")
+            .w_full()
+            .px(PANEL_PAD_X)
+            .py(12.0)
+            .gap(10.0)
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .fill(self.pal.footer_bg)
+            .child(self.cancel_button())
+            .child(self.cta_button())
     }
 
     fn cancel_button(&self) -> El {
-        let look = &self.state.look;
-        el().key("cap-cancel")
+        let pal = self.pal;
+        let scale = self.scale;
+
+        row()
+            .key("cap-cancel")
             .role("button")
             .label("Cancel capture")
-            .size(30.0, 30.0)
+            .h((ACTION_HEIGHT * scale).round())
+            .px(12.0)
+            .gap(8.0)
             .items_center()
-            .justify_center()
-            .radius(self.btn_r)
-            .hover_fill(look.kit.c.hover)
-            .press_fill(look.kit.c.pressed)
+            .radius(pal.btn_r)
+            .fill(pal.cancel_bg)
+            .border(1.0, pal.cancel_border)
+            .hover_fill(pal.hover_fill)
+            .press_fill(pal.press_fill)
+            .focus_ring(2.0, -2.0, pal.focus_ring)
             .cursor(Cursor::Pointer)
             .on_press(|s: &mut CaptureOverlayState| {
                 s.push_action(ShellAction::CloseCaptureOverlay);
             })
-            .child(icon_el(IconName::Close, 14.0, look.text_muted))
+            .child(
+                text("Cancel")
+                    .font(TextStyle::new(13.0 * scale, 600.0))
+                    .color(pal.cancel_ink),
+            )
+            .child(render_keycap(pal, scale, "Esc"))
     }
 
-    fn button(&self, pill: Pill, on_click: impl Fn(&mut CaptureOverlayState) + 'static) -> El {
-        let Pill {
-            key,
-            icon,
-            label,
-            active,
-            accent: active_accent,
-        } = pill;
-        let look = &self.state.look;
-        let fg = if active {
-            look.text_strong
+    fn cta_label(&self) -> &'static str {
+        match (self.is_video, self.state.target_kind) {
+            (true, CaptureTargetKind::Region) => "Record region",
+            (false, CaptureTargetKind::Region) => "Capture region",
+            (true, CaptureTargetKind::Window) => "Record window",
+            (false, CaptureTargetKind::Window) => "Capture window",
+            (true, CaptureTargetKind::FullScreen) => "Record screen",
+            (false, CaptureTargetKind::FullScreen) => "Capture screen",
+        }
+    }
+
+    fn cta_button(&self) -> El {
+        let pal = self.pal;
+        let scale = self.scale;
+        let label = self.cta_label();
+        let enabled = self.state.can_commit();
+
+        let (fill, border, fg) = if enabled {
+            (pal.cta_bg, pal.cta_bg, pal.cta_ink)
         } else {
-            look.text_muted
-        };
-        let fill = if active {
-            look.kit.alpha(active_accent, 0.22)
-        } else {
-            Color::TRANSPARENT
-        };
-        let border = if active {
-            look.kit.alpha(active_accent, 0.72)
-        } else {
-            Color::TRANSPARENT
+            (
+                pal.cta_disabled_bg,
+                pal.cta_disabled_border,
+                pal.cta_disabled_ink,
+            )
         };
 
-        row()
-            .key(key)
+        let btn = row()
+            .key("cap-cta-go")
             .role("button")
             .label(label)
-            .h(30.0)
-            .px(9.0)
-            .gap(5.0)
+            .h((ACTION_HEIGHT * scale).round())
+            .px(16.0)
             .items_center()
-            .radius(self.btn_r)
+            .justify_center()
+            .radius(pal.btn_r)
             .fill(fill)
             .border(1.0, border)
-            .hover_fill(look.kit.c.hover)
-            .press_fill(look.kit.c.pressed)
-            .cursor(Cursor::Pointer)
-            .on_press(on_click)
-            .child(icon_el(icon, 13.0, if active { active_accent } else { fg }))
-            .child(text(label).font(TextStyle::new(12.0, 500.0)).color(fg))
-    }
-}
+            .child(
+                text(label)
+                    .font(TextStyle::new(13.0 * scale, 600.0))
+                    .color(fg),
+            );
 
-fn toolbar_divider(look: &KylverLook, height: f32) -> El {
-    el().w(1.0)
-        .h(height)
-        .fill(look.kit.alpha(look.border_base, 0.75))
+        if enabled {
+            btn.focus_ring(2.0, 2.0, pal.focus_ring)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut CaptureOverlayState| {
+                    s.commit_capture();
+                })
+        } else {
+            btn.disabled(true).no_focus_ring().cursor(Cursor::Default)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -435,7 +588,7 @@ mod tests {
                 keys.extend(["cap-toggle-sys-audio", "cap-toggle-mic", "cap-toggle-fps"]);
             }
         }
-        keys.extend(["cap-cta-go", "cap-cancel"]);
+        keys.extend(["cap-cancel", "cap-cta-go"]);
         keys
     }
 
@@ -461,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_contains_every_control_across_viewports_modes_and_targets() {
+    fn panel_contains_every_control_across_viewports_modes_and_targets() {
         let viewports = [(1280.0, 720.0), (800.0, 600.0), (640.0, 480.0)];
         let modes = [CaptureOverlayMode::Screenshot, CaptureOverlayMode::Video];
         let targets = [
@@ -473,14 +626,14 @@ mod tests {
         for viewport in viewports {
             for mode in modes {
                 for target in targets {
-                    assert_toolbar_layout(mode, target, viewport, false);
-                    assert_toolbar_layout(mode, target, viewport, true);
+                    assert_panel_layout(mode, target, viewport, false);
+                    assert_panel_layout(mode, target, viewport, true);
                 }
             }
         }
     }
 
-    fn assert_toolbar_layout(
+    fn assert_panel_layout(
         mode: CaptureOverlayMode,
         target: CaptureTargetKind,
         (vw, vh): (f32, f32),
@@ -491,10 +644,20 @@ mod tests {
         let elems = render_at(mode, target, (vw, vh), overview);
         let pill = find_rect(&elems, "capture-toolbar-pill");
         assert_contained(vp, pill, &format!("pill ({ctx})"));
-        assert!(
-            (pill[1] + pill[3] - (vh - TOOLBAR_BOTTOM_MARGIN)).abs() < 0.5,
-            "pill bottom misaligned ({ctx}): {pill:?}"
-        );
+
+        let centered = target != CaptureTargetKind::FullScreen;
+        if centered {
+            let cy = pill[1] + pill[3] * 0.5;
+            assert!(
+                (cy - vh * 0.5).abs() < 2.0,
+                "guidance panel not vertically centered ({ctx}): {pill:?}"
+            );
+        } else {
+            assert!(
+                (pill[1] + pill[3] - (vh - TOOLBAR_BOTTOM_MARGIN)).abs() < 1.0,
+                "docked panel bottom misaligned ({ctx}): {pill:?}"
+            );
+        }
 
         let rects: Vec<(&str, [f32; 4])> = expected_keys(mode, overview)
             .into_iter()
@@ -505,7 +668,13 @@ mod tests {
             assert_contained(vp, rect, &format!("{key} in viewport ({ctx})"));
         }
         assert_no_overlaps(&rects, &ctx);
-        assert_row_arrangement(&elems, pill, vw, &ctx);
+
+        let cancel = find_rect(&elems, "cap-cancel");
+        let cta = find_rect(&elems, "cap-cta-go");
+        assert!(
+            cancel[0] + cancel[2] <= cta[0] + 0.1,
+            "cancel must precede primary action ({ctx})"
+        );
     }
 
     fn assert_no_overlaps(rects: &[(&str, [f32; 4])], ctx: &str) {
@@ -519,34 +688,8 @@ mod tests {
         }
     }
 
-    fn assert_row_arrangement(elems: &[ElementInfo], pill: [f32; 4], vw: f32, ctx: &str) {
-        let shot = find_rect(elems, "cap-mode-shot");
-        let cursor = find_rect(elems, "cap-toggle-cursor");
-        let cta = find_rect(elems, "cap-cta-go");
-        let cancel = find_rect(elems, "cap-cancel");
-        assert!(
-            cta[0] + cta[2] <= cancel[0] + 0.1,
-            "primary action must precede cancel ({ctx})"
-        );
-        if vw >= SINGLE_ROW_MIN_WIDTH {
-            assert!((pill[3] - TOOLBAR_HEIGHT).abs() < 0.5);
-            assert!((cursor[1] - shot[1]).abs() < 0.5);
-            return;
-        }
-        assert!((pill[3] - TOOLBAR_STACKED_HEIGHT).abs() < 0.5);
-        assert!(
-            cursor[1] >= shot[1] + shot[3] - 0.1,
-            "options must sit in second row below modes ({ctx})"
-        );
-        let screen = find_rect(elems, "cap-target-screen");
-        assert!(
-            cta[0] >= screen[0] + screen[2],
-            "actions must reserve trailing column ({ctx})"
-        );
-    }
-
     #[test]
-    fn narrow_toolbar_primary_and_cancel_buttons_are_clickable() {
+    fn narrow_panel_primary_and_cancel_buttons_are_clickable() {
         for (vw, vh) in [(800.0, 600.0), (640.0, 480.0)] {
             for mode in [CaptureOverlayMode::Screenshot, CaptureOverlayMode::Video] {
                 assert_primary_and_cancel_clicks(mode, (vw, vh));
@@ -575,19 +718,18 @@ mod tests {
     }
 
     #[test]
-    fn fallback_toolbar_hit_box_matches_stacked_and_single_row_heights() {
-        let mut narrow = CaptureOverlayState {
-            viewport: (640.0, 480.0),
+    fn fallback_toolbar_hit_box_covers_centered_and_docked_panels() {
+        let mut st = CaptureOverlayState {
+            viewport: (1280.0, 720.0),
+            target_kind: CaptureTargetKind::Region,
             ..CaptureOverlayState::default()
         };
-        assert_eq!(toolbar_height(narrow.viewport.0), TOOLBAR_STACKED_HEIGHT);
-        assert!(narrow.is_over_toolbar(320.0, 480.0 - TOOLBAR_BOTTOM_MARGIN - 76.0));
-        assert!(!narrow.is_over_toolbar(320.0, 480.0 - TOOLBAR_BOTTOM_MARGIN - 100.0));
+        assert!(st.is_over_toolbar(640.0, 360.0));
+        assert!(!st.is_over_toolbar(40.0, 40.0));
 
-        narrow.viewport = (1280.0, 720.0);
-        assert_eq!(toolbar_height(narrow.viewport.0), TOOLBAR_HEIGHT);
-        assert!(narrow.is_over_toolbar(640.0, 720.0 - TOOLBAR_BOTTOM_MARGIN - 24.0));
-        assert!(!narrow.is_over_toolbar(640.0, 720.0 - TOOLBAR_BOTTOM_MARGIN - 76.0));
+        st.target_kind = CaptureTargetKind::FullScreen;
+        assert!(st.is_over_toolbar(640.0, 720.0 - TOOLBAR_BOTTOM_MARGIN - 80.0));
+        assert!(!st.is_over_toolbar(640.0, 100.0));
     }
 
     fn assert_capture_action(shell_action: &ShellAction, mode: CaptureOverlayMode) {
@@ -615,6 +757,54 @@ mod tests {
             ) => {}
             other => panic!("unexpected capture action for {mode:?}: {other:?}"),
         }
+    }
+
+    #[test]
+    fn scaled_text_and_square_mode_preserve_containment_and_zero_overlap() {
+        let mut sizes_by_base = Vec::new();
+        for (base_size, roundness, family) in [
+            (12.0, 1.0, "Inter"),
+            (15.0, 0.0, "FiraCode Nerd Font Propo"),
+        ] {
+            for vp in [(1280.0, 720.0), (800.0, 600.0), (640.0, 480.0)] {
+                let (mut overlay, _rx) = open_overlay_at(
+                    CaptureOverlayMode::Video,
+                    CaptureTargetKind::Region,
+                    vp,
+                    false,
+                );
+                let mut tokens = kylver_tokens::preset_by_name("kylver").expect("kylver");
+                tokens.roundness = roundness;
+                tokens.typography.base_size = base_size;
+                tokens.typography.sans = family.to_owned();
+                tokens.typography.mono = family.to_owned();
+                let _ = overlay.inner.cpu_runtime_mut().update_state(|st, tx| {
+                    st.look = kylver_kit::look::KylverLook::from_tokens(&tokens);
+                    let (s_fam, m_fam) = crate::shell_font_families_for_look(&st.look, None);
+                    tx.set_font_families(s_fam, m_fam);
+                    true
+                });
+                step_overlay(&mut overlay);
+                step_overlay(&mut overlay);
+                let elems = overlay.inner.cpu_runtime().runtime().elements();
+                let pill = find_rect(&elems, "capture-toolbar-pill");
+                let vp_rect = [0.0, 0.0, vp.0, vp.1];
+                assert_contained(vp_rect, pill, "scaled pill");
+                let rects: Vec<(&str, [f32; 4])> = expected_keys(CaptureOverlayMode::Video, false)
+                    .into_iter()
+                    .map(|k| (k, find_rect(&elems, k)))
+                    .collect();
+                for &(key, rect) in &rects {
+                    assert_contained(pill, rect, key);
+                    assert_contained(vp_rect, rect, key);
+                }
+                assert_no_overlaps(&rects, &format!("base={base_size}@{vp:?}"));
+                if vp == (1280.0, 720.0) {
+                    sizes_by_base.push(find_rect(&elems, "cap-cta-go")[3]);
+                }
+            }
+        }
+        assert!(sizes_by_base[1] > sizes_by_base[0]);
     }
 
     fn click_rect(overlay: &mut CaptureOverlay, rect: [f32; 4]) {
