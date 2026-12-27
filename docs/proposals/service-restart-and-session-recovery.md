@@ -2,7 +2,7 @@
 
 - **Status:** Proposed (Design Draft)
 - **Scope:** `kylver-tokens`, `kylver-core`, `kylver-protocol`, `kylver-compositor`, `kylver-shell-core`, `kylver-services`, `kylver-settings`, `kylver-portal`, `kylverctl`, `xtask`, `systemd/`, `protocols/`
-- **Related:** [Workspace Architecture](../architecture/workspace.md), [Session Lifecycle, Security, Portals & Packaging](../architecture/session-and-portals.md), [Shell & Protocols](../architecture/shell-and-protocols.md), [Compositor & Rendering](../architecture/compositor-and-rendering.md), [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md)
+- **Related:** [Workspace Architecture](../architecture/workspace.md), [Session Lifecycle, Security, Portals & Packaging](../architecture/session-and-portals.md), [Shell & Protocols](../architecture/shell-and-protocols.md), [Compositor & Rendering](../architecture/compositor-and-rendering.md)
 
 ---
 
@@ -245,7 +245,7 @@ Define a versioned, pure serializable `SessionSnapshot` in Layer 0 (`kylver-toke
 }
 ```
 
-- **Keying by `MonitorKey`:** Reference outputs by the Layer-0 `MonitorKey` contract from [Multi-Monitor Identity & Topology](./multi-monitor-identity-and-topology.md) (falling back to connector name until `#292` lands) so window restoration survives DRM output re-enumeration.
+- **Keying by `MonitorKey`:** Reference outputs by the Layer-0 `MonitorKey` contract ([Compositor & Rendering](../architecture/compositor-and-rendering.md#1-pure-elm-core--three-geometry-window-model-kylver-core)) so window restoration survives DRM output re-enumeration.
 - **Persistence cadence:** Mark dirty on workspace switch, layout change, window placement/float/stash change, or session token mutation; flush with a 500 ms debounce timer plus an immediate synchronous flush on clean compositor shutdown (`SIGTERM` / `Action::Quit`).
 - **Retention bounds:** Prune stale session entries beyond a configurable cap (e.g., max 64 sessions / 30-day TTL) so abandoned sessions never grow unbounded on disk.
 

@@ -33,23 +33,20 @@ flowchart LR
 Read in order from workspace boundaries down through the runtime stack:
 
 1. **[Workspace & Crate Layering](./workspace.md)** — 20-crate virtual workspace, dependency DAG, `deny.toml` isolation rules, `unsafe_code` quarantine map, and repository layout.
-2. **[Compositor, Elm Core & GPU Pipeline](./compositor-and-rendering.md)** — Pure Elm reducer, three-geometry window model, spring reconciler & workspace slide strip, single-pass Vulkan/`wgpu`/Rune pipeline, in-compositor SSD, HDR & color management, Global Overview & Window Stash, and backends.
-3. **[Out-of-Process Shell, Settings App & Protocols](./shell-and-protocols.md)** — Zero-GPU `memfd` streaming bridge, `kylver_shell_v1` (manager v10) & `kylver_rune_surface_v1` (v2) trust model, `kylver-services` bus, `kylver-shell-ui`, headless harness, and the 15-page `kylver-settings` Control Center.
-4. **[Semantic Tokens, External Sync & Luau Platform](./theming-and-plugins.md)** — `kylver-tokens`, concentric roundness, sandboxed `mlua` Luau runtime, all five `--!strict` plugin families, and `kylver-sync` (16 bundled targets + SHA-256 ledger).
+2. **[Compositor, Elm Core & GPU Pipeline](./compositor-and-rendering.md)** — Pure Elm reducer, three-geometry window model, multi-monitor identity & contiguous topology, unified `rules/*.toml` & transparency/blur, spring reconciler & workspace slide strip, single-pass Vulkan/`wgpu`/Rune pipeline, multi-GPU / Optimus presentation, in-compositor SSD, HDR & 3D LUT calibration, Global Overview & Window Stash, and backends.
+3. **[Out-of-Process Shell, Settings App & Protocols](./shell-and-protocols.md)** — Zero-GPU `memfd` streaming bridge, `kylver_shell_v1` & `kylver_rune_surface_v1` (v2) trust model, `kylver-services` bus, `kylver-shell-ui`, headless harness, and the `kylver-settings` Control Center.
+4. **[Semantic Tokens, External Sync & Luau Platform](./theming-and-plugins.md)** — `kylver-tokens`, concentric roundness, sandboxed `mlua` Luau runtime, all six `--!strict` plugin families, and `kylver-sync` (16 bundled targets + SHA-256 ledger).
 5. **[Session Lifecycle, Security, Portals & Packaging](./session-and-portals.md)** — Shell ownership modes, `kylver --session` bootstrap, `ext-session-lock-v1` + `LockerSupervisor`, native PAM & PolicyKit1, PipeWire-quarantined `kylver-portal`, `kylverctl`, `xtask`, and Arch/QEMU packaging.
-6. **[Computer use](./computer-use.md)** — Broker and driver boundaries, JSONL sessions, headless checks, and release gates.
+6. **[Computer use](./computer-use.md)** — Broker and driver boundaries, JSONL sessions, headless checks, and verification workflows.
 
 ## Decisions & Historical Reference
 
 - **[ADR-001: Process Boundary, In-Compositor SSD, and `kylver_shell_v1`](./decisions/adr-001-shell-boundary-and-protocol.md)** — Foundational decisions separating compositor GPU ownership from the GPU-free shell process.
 - **[Embedding Rune Out-of-Process in a Smithay Compositor: PoC Findings](./decisions/poc-rune-out-of-process.md)** — Historical pre-implementation PoC benchmarks and Vulkan/`wgpu-hal` interop findings.
 
-## Active Proposals (`docs/proposals/`)
+## Active Proposals & Follow-Up Plans
 
-Design drafts and finalized proposals for review or implementation:
+Unimplemented proposals (`docs/proposals/`) and remaining follow-up plans (`docs/plans/`):
 
-- **[Computer Use for UI Testing and Desktop Automation](../proposals/computer-use-and-desktop-automation.md)** — Versioned JSONL automation protocol (`kylver-protocol::automation`), first-class `kylver-broker` daemon + `kylverctl drive` / `doctor --automation`, dev-only `kylver-dev-driver` offline/isolated scenario runner, compositor protected-surface & presentation guarantees, and staged live consent.
-- **[HDR Color Accuracy, 3D LUT Calibration & Profiling Utility](../proposals/hdr-color-accuracy-and-calibration.md)** (draft) — Output `.cube` 3D LUT + PQ shaper pass, compositor raw calibration patch protocol, ArgyllCMS orchestration, `moxcms` input ICC ingestion, Oklab gamut mapping, and guided `kylver-settings` calibration wizard ([technical spec](../proposals/hdr-color-calibration-spec.md)).
-- **[Multi-Monitor Identity, Contiguous Topology & Hotplug](../proposals/multi-monitor-identity-and-topology.md)** — Layer-0 KWin Plasma 6 identity cascade, contiguous `[[setups]]`, Model A hotplug migration, and contracts for per-monitor workspaces (`#292`) and wallpapers (`#294`).
-- **[Unified Window Rules (`rules/*.toml`), Dialog Floating & Window Transparency](../proposals/window-rules-and-transparency.md)** — One-file-per-rule `rules/*.toml` engine, explicit opt-in transparency + safe `wgpu`/WGSL blur (`#301`), protocol-first dialog auto-floating (`#279`), and Satty screenshot annotation (`#280`).
 - **[Service Restart Resilience & Session Recovery](../proposals/service-restart-and-session-recovery.md)** — Systemd socket activation (`LISTEN_FDS`), restart-aware `kylver --session` supervision, fail-closed crash-lock & stash-thaw recovery, `kylver-settings`/service reconnect, and `xdg-session-management-v1` restoration.
+- **[HDR Settings Calibration Wizard Follow-Up](../plans/hdr-color-accuracy-and-calibration.md)** — Live background `ArgyllTransport` worker wiring in `kylver-settings`, real-hardware wizard UX ergonomics, and WOLED `.ccss` / tetrahedral re-verification.

@@ -16,9 +16,9 @@ The 20-crate Cargo workspace builds the desktop, the development tools (`kylver-
 
 | Crate | Holds | Workspace Deps |
 | --- | --- | --- |
-| `kylver-tokens` | Semantic token schema (`surface.*`, `border.*`, `text.*`, `space.*`, `typography.*`, `motion.*`, `transparency.*`, `effects.*`), ANSI 16 derivation, `0–200%` parametric roundness + concentric inner-radius math, HDR & input config schemas, and atomic layered TOML reload. | none |
-| `kylver-protocol` | `kylver_shell_v1` (manager v10, panel v8), `kylver_rune_surface_v1` (v2), and server-only `frog_color_management_v1` bindings; double-buffered `#[repr(C)]` `memfd` ring layout; `kylverctl` JSON-line IPC schemas and the automation protocol; zero-dep `sd_notify`. | `kylver-tokens` |
-| `kylver-core` | Pure Elm reducer `(State, Action) -> (DesiredState, Vec<Effect>)`, three-geometry window model, inverse hit-testing, critically damped spring reconciler & workspace slide strip, Global Overview & Window Stash, HDR rule matcher/colorimetry, session lock state, and Rust fallback layouts. | `kylver-tokens` |
+| `kylver-tokens` | Semantic token schema (`surface.*`, `border.*`, `text.*`, `space.*`, `typography.*`, `motion.*`, `transparency.*`, `effects.*`), ANSI 16 derivation, `0–200%` parametric roundness + concentric inner-radius math, `MonitorIdentity`/`MonitorSelector`, `GpuConfig`, `rules/*.toml`, HDR & input config schemas, and atomic layered TOML reload. | none |
+| `kylver-protocol` | `kylver_shell_v1`, `kylver_rune_surface_v1` (v2), and server-only `frog_color_management_v1` bindings; double-buffered `#[repr(C)]` `memfd` ring layout; `kylverctl` JSON-line IPC schemas and the automation protocol; zero-dep `sd_notify`. | `kylver-tokens` |
+| `kylver-core` | Pure Elm reducer `(State, Action) -> (DesiredState, Vec<Effect>)`, three-geometry window model, inverse hit-testing, critically damped spring reconciler & workspace slide strip, Global Overview & Window Stash, monitor identity cascade & contiguous layout compactor, primary GPU selection policy (`gpu_policy`), window rule & transparency resolution, HDR colorimetry/`.cube` LUT/opt-in `moxcms` ICC (`icc` feature), session lock state, and Rust fallback layouts. | `kylver-tokens` |
 
 ### Layer 1 — Shared Scripting & Self-Contained UI Kit (`unsafe_code = "deny"`)
 
@@ -159,10 +159,12 @@ flowchart BT
 - `layouts/` — Bundled `--!strict` `.luau` compositor layouts (`dwindle`, `floating`, `master`, `scroll`)
 - `decorations/` — Bundled `--!strict` `.luau` window decoration packs (`default`, `minimal`, `neon`)
 - `workflows/` — Bundled `--!strict` `.luau` keybind & workflow scripts
+- `rules/` — Bundled composable window rules (`satty.toml`, GTK/portal dialog auto-float defaults) staged to `/usr/share/kylver/rules/`
+- `search_providers/` — Bundled `--!strict` `.luau` launcher search providers (`apps`, `menu`, `windows`, `files`, `calculator`, `command-runner`)
 - `sync/` — 16 bundled `--!strict` `.luau` external theme & settings sync targets
-- `types/` — `kylver-{shell,layout,decoration,workflow,sync}.d.luau` host API definitions checked by `mise run luau-check`
+- `types/` — `kylver-{shell,layout,decoration,workflow,sync,search}.d.luau` host API definitions checked by `mise run luau-check`
 - `data/` — Immutable `/usr/share/kylver/` defaults (themes, emojis, `input.toml`, portal configs, D-Bus activation templates, PAM policy, desktop entries, license notices)
-- `systemd/` — `kylver.service`, `kylver-shell.service`, `xdg-desktop-portal-kylver.service`, `kylver-session.target`
+- `systemd/` — `kylver.service`, `kylver-shell.service`, `kylver-broker.service`, `xdg-desktop-portal-kylver.service`, `kylver-session.target`
 - `packaging/` — Arch Linux `PKGBUILD`, container builder, and QEMU VM verification harness
 - `scripts/` — Developer scripts (`kylver-dev.sh`)
 - `tests/` — Tear model-based test hosts (`tear`, `tear-ui`, `tear-compositor`) run via `mise run test-tear-all`
