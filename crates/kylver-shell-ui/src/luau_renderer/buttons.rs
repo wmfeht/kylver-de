@@ -13,7 +13,7 @@ use std::sync::Arc;
 use super::events::ControlPress;
 use super::{
     LuauHostTarget, NodeRenderCtx, RenderViewCtx, merge_event_payload, render_inline_glyph,
-    resolve_named_icon,
+    resolve_color, resolve_named_icon,
 };
 
 pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El {
@@ -28,64 +28,162 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
     else {
         unreachable!("Button node")
     };
-    let ctx = render.ctx;
-    let icon = icon.as_deref();
-    let variant = *variant;
-    let disabled = *disabled;
-    let active = *active;
-
-    let look = ctx.look;
     let key = render.key();
+    let look = render.ctx.look;
+    let custom = custom_action_colors(render, *variant);
+    let btn = build_button(
+        render,
+        &ButtonSpec {
+            key: &key,
+            label,
+            icon: icon.as_deref(),
+            variant: *variant,
+            disabled: *disabled,
+            active: *active,
+        },
+        custom,
+    );
+    let btn = apply_button_label(btn, label, render.props.events.tooltip.as_deref());
+    let ring_offset = if custom.is_some() { 2.0 } else { -2.0 };
+    let btn = apply_button_state(btn, *disabled, ring_offset, look.kit.c.border_focus);
+    let btn = ControlPress::new(render).attach::<S>(btn, *disabled);
+    render.style_control::<S>(btn, &key)
+}
 
-    let glyph =
-        icon.map(|g| resolve_named_icon(g).map_or(PanelGlyph::NerdFont(g), PanelGlyph::Icon));
-    let btn = match variant {
+struct ButtonSpec<'a> {
+    key: &'a str,
+    label: &'a str,
+    icon: Option<&'a str>,
+    variant: ButtonVariant,
+    disabled: bool,
+    active: bool,
+}
+
+fn custom_action_colors(
+    render: NodeRenderCtx<'_>,
+    variant: ButtonVariant,
+) -> Option<(Color, Color)> {
+    let is_action = matches!(
+        variant,
+        ButtonVariant::Default | ButtonVariant::Primary | ButtonVariant::Danger
+    );
+    if !is_action {
+        return None;
+    }
+    let bg = resolve_color(render.props.style.bg.as_deref()?, render.ctx.look);
+    let fg = resolve_color(render.props.style.color.as_deref()?, render.ctx.look);
+    Some((bg, fg))
+}
+
+fn build_button(
+    render: NodeRenderCtx<'_>,
+    spec: &ButtonSpec<'_>,
+    custom: Option<(Color, Color)>,
+) -> El {
+    let ctx = render.ctx;
+    let look = ctx.look;
+    match spec.variant {
         ButtonVariant::Ghost | ButtonVariant::Pill => {
-            let spec = CompactButton {
+            let compact = CompactButton {
                 ctx,
-                key: &key,
-                label,
-                icon,
-                disabled,
-                active,
+                key: spec.key,
+                label: spec.label,
+                icon: spec.icon,
+                disabled: spec.disabled,
+                active: spec.active,
             };
-            if variant == ButtonVariant::Ghost {
-                spec.ghost()
-            } else {
-                spec.pill()
-            }
+            compact.build(spec.variant == ButtonVariant::Pill)
         }
-
         ButtonVariant::Default | ButtonVariant::Primary | ButtonVariant::Danger => {
-            // The kit's native panel row fills its container. Luau actions share rows
-            // with other controls; explicit widths and flex still apply in style_control.
-            let spec = PanelActionSpec {
-                key: &key,
-                label,
-                glyph,
-                tone: action_tone(variant, active),
-            };
-            panel_action_button_frame(spec, look, ctx.panel_style)
-                .w_fit()
-                .justify_center()
+            if let Some((bg, fg)) = custom {
+                return styled_action_button(ctx, spec, bg, fg);
+            }
+            let glyph = spec
+                .icon
+                .map(|g| resolve_named_icon(g).map_or(PanelGlyph::NerdFont(g), PanelGlyph::Icon));
+            panel_action_button_frame(
+                PanelActionSpec {
+                    key: spec.key,
+                    label: spec.label,
+                    glyph,
+                    tone: action_tone(spec.variant, spec.active),
+                },
+                look,
+                ctx.panel_style,
+            )
+            .w_fit()
+            .justify_center()
         }
-    };
+    }
+}
 
-    let btn = match &render.props.events.tooltip {
-        Some(tooltip) if !has_accessible_text(label) && has_accessible_text(tooltip) => {
-            btn.label(tooltip)
-        }
+fn apply_button_label(btn: El, label: &str, tooltip: Option<&str>) -> El {
+    match tooltip {
+        Some(tip) if !has_accessible_text(label) && has_accessible_text(tip) => btn.label(tip),
         _ => btn,
-    };
-    let btn = if disabled {
+    }
+}
+
+fn apply_button_state(btn: El, disabled: bool, ring_offset: f32, ring_color: Color) -> El {
+    if disabled {
         btn.opacity(0.5).cursor(Cursor::Default)
     } else {
         btn.cursor(Cursor::Pointer)
             .focusable(true)
-            .focus_ring(2.0, -2.0, look.kit.c.border_focus)
-    };
-    let btn = ControlPress::new(render).attach::<S>(btn, disabled);
-    render.style_control::<S>(btn, &key)
+            .focus_ring(2.0, ring_offset, ring_color)
+    }
+}
+
+fn mix_rgb(base: Color, target: Color, amt: f32) -> Color {
+    Color {
+        r: base.r + (target.r - base.r) * amt,
+        g: base.g + (target.g - base.g) * amt,
+        b: base.b + (target.b - base.b) * amt,
+        a: base.a,
+    }
+}
+
+fn styled_action_button(
+    ctx: &RenderViewCtx<'_>,
+    spec: &ButtonSpec<'_>,
+    bg: Color,
+    fg: Color,
+) -> El {
+    let look = ctx.look;
+    let icon_only = spec.label.is_empty() && spec.icon.is_some();
+    let mut btn = row()
+        .key(spec.key)
+        .role("button")
+        .label(spec.label)
+        .w_fit()
+        .h(32.0)
+        .px(if icon_only { 0.0 } else { 10.0 })
+        .gap(if icon_only { 0.0 } else { 8.0 })
+        .items_center()
+        .justify_center()
+        .radius(resolve_panel_radius(
+            look.round(6.0),
+            ctx.panel_style.corner_radius,
+        ))
+        .fill(bg)
+        .hover_fill(mix_rgb(bg, look.text_strong, 0.14))
+        .press_fill(mix_rgb(bg, look.bg_base, 0.18))
+        .press_scale(0.98);
+    if let Some(g) = spec.icon {
+        btn = btn.child(render_inline_glyph(g, 15.0, fg));
+    }
+    if !icon_only {
+        btn = btn.child(
+            panel_button_text(spec.label)
+                .font(scale_text_style(
+                    look.kit.ty.ui_compact,
+                    ctx.panel_style.font_scale,
+                ))
+                .color(fg)
+                .truncate(),
+        );
+    }
+    btn
 }
 
 fn action_tone(variant: ButtonVariant, active: bool) -> ActionTone {
@@ -125,99 +223,59 @@ impl CompactButton<'_> {
         }
     }
 
-    fn ghost(&self) -> El {
-        let Self {
-            ctx,
-            key,
-            label,
-            icon,
-            active,
-            ..
-        } = *self;
-        let look = ctx.look;
+    fn build(&self, is_pill: bool) -> El {
+        let look = self.ctx.look;
         let fg = self.foreground();
-
-        let mut ghost = row()
-            .key(key)
+        let (h, px, radius, icon_size, style) = if is_pill {
+            (
+                26.0,
+                10.0,
+                resolve_pill_radius(13.0, self.ctx.panel_style.corner_radius),
+                13.0,
+                look.kit.ty.small_medium,
+            )
+        } else {
+            (
+                30.0,
+                8.0,
+                resolve_panel_radius(look.round(6.0), self.ctx.panel_style.corner_radius),
+                14.0,
+                look.kit.ty.ui_compact,
+            )
+        };
+        let mut el = row()
+            .key(self.key)
             .role("button")
-            .label(label)
-            .h(30.0)
-            .px(8.0)
+            .label(self.label)
+            .h(h)
+            .px(px)
             .gap(6.0)
             .items_center()
             .justify_center()
-            .radius(resolve_panel_radius(
-                look.round(6.0),
-                ctx.panel_style.corner_radius,
-            ))
+            .radius(radius)
             .hover_fill(look.kit.c.hover)
             .press_fill(look.kit.c.pressed);
-        if active {
-            ghost = ghost.fill(look.fill.highlight);
+        if is_pill {
+            let bg = if self.active {
+                look.fill.highlight
+            } else {
+                look.fill.muted
+            };
+            el = el.fill(bg).border(1.0, look.border_subtle);
+        } else if self.active {
+            el = el.fill(look.fill.highlight);
         }
-        if let Some(g) = icon {
-            ghost = ghost.child(render_inline_glyph(g, 14.0, fg));
+        if let Some(g) = self.icon {
+            el = el.child(render_inline_glyph(g, icon_size, fg));
         }
-        if !label.is_empty() {
-            ghost = ghost.child(
-                panel_button_text(label)
-                    .font(scale_text_style(
-                        look.kit.ty.ui_compact,
-                        ctx.panel_style.font_scale,
-                    ))
+        if !self.label.is_empty() {
+            el = el.child(
+                panel_button_text(self.label)
+                    .font(scale_text_style(style, self.ctx.panel_style.font_scale))
                     .color(fg),
             );
         }
-
-        ghost
-    }
-
-    fn pill(&self) -> El {
-        let Self {
-            ctx,
-            key,
-            label,
-            icon,
-            active,
-            ..
-        } = *self;
-        let look = ctx.look;
-        let fg = self.foreground();
-
-        let bg = if active {
-            look.fill.highlight
-        } else {
-            look.fill.muted
-        };
-        let mut pill = row()
-            .key(key)
-            .role("button")
-            .label(label)
-            .h(26.0)
-            .px(10.0)
-            .gap(6.0)
-            .items_center()
-            .justify_center()
-            .radius(resolve_pill_radius(13.0, ctx.panel_style.corner_radius))
-            .fill(bg)
-            .hover_fill(look.kit.c.hover)
-            .press_fill(look.kit.c.pressed)
-            .border(1.0, look.border_subtle);
-        if let Some(g) = icon {
-            pill = pill.child(render_inline_glyph(g, 13.0, fg));
-        }
-        if !label.is_empty() {
-            pill = pill.child(
-                panel_button_text(label)
-                    .font(scale_text_style(
-                        look.kit.ty.small_medium,
-                        ctx.panel_style.font_scale,
-                    ))
-                    .color(fg),
-            );
-        }
-
-        pill
+        el
     }
 }
 

@@ -254,4 +254,13 @@ pub(super) fn restore_length_without_seeking(mgr: &mut ExtensionManager, bridge:
     collect_texts(&noseek_panel, &mut texts);
     assert!(texts.contains(&"Midnight City"));
     assert!(texts.contains(&"M83"));
+
+    let narrow = PanelCtx {
+        width: 170.0,
+        ..dp1_panel()
+    };
+    let Some(narrow_panel) = mgr.render_panel(EXT_ID, &narrow) else {
+        panic!("expected narrow panel");
+    };
+    assert!(find_by_key(&narrow_panel, "media-seek-timestamps").is_some());
 }

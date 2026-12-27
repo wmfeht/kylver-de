@@ -837,6 +837,7 @@ mod tests {
     mod accessibility;
     mod bar_layout;
     mod bar_overflow;
+    mod media;
     mod portal_picker;
     mod tray;
 

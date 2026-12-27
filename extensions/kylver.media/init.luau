@@ -608,11 +608,20 @@ function M.on_event(state: MediaState, topic: string, payload: JsonValue): boole
 			end
 			if updated then
 				clear_scrub_if_track_changed(state)
-				sync_timer(state)
+				if state.panel_open and resolve_active(state) == nil then
+					handle_panel_closed(state)
+					pcall(shell.ui.close_panel, EXT_ID)
+				else
+					sync_timer(state)
+				end
 				return true
 			end
 		end
 		refresh_media(state)
+		if state.panel_open and resolve_active(state) == nil then
+			handle_panel_closed(state)
+			pcall(shell.ui.close_panel, EXT_ID)
+		end
 		return true
 	elseif topic == "bar.visibility" then
 		local raw_payload: any = payload
@@ -719,16 +728,31 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 		and (not under_fullscreen)
 		and (not reduce_motion)
 
+	local bar_thickness = if type(raw_ctx) == "table"
+			and type(raw_ctx.bar_thickness) == "number"
+			and raw_ctx.bar_thickness > 0
+		then raw_ctx.bar_thickness
+		else 30
+	local fg_color = if mon_open then "text.accent" else "bar.fg"
+
 	-- Put spacing on the children so even a collapsed anchor can shrink the hit region to zero.
-	local props: ContainerProps = { flex = 1, min_width = 0, align = "center", gap = 6 }
+	local props: ContainerProps = {
+		flex = 1,
+		min_width = 0,
+		height = bar_thickness,
+		align = "center",
+		gap = 6,
+		radius = 4,
+		bg = if mon_open then "fill.highlight" elseif state.hovered then "hover" else nil,
+	}
 	set_bar_props(props, player, mon)
 	return ui.row(props, {
 		ui.icon({
 			key = "media-status-icon",
 			margin = { left = 6 },
 			glyph = glyph,
-			size = 12,
-			color = "bar.fg",
+			size = 14,
+			color = fg_color,
 			opacity = if playing then 1.0 else 0.55,
 		}),
 		ui.marquee({
@@ -739,6 +763,7 @@ function M.render_bar(state: MediaState, monitor_ctx: MonitorCtx): ViewNode?
 			speed_px_per_sec = 28,
 			paused = not running,
 			gap = 28,
+			color = fg_color,
 			opacity = if playing then 1.0 else 0.75,
 		}),
 	})
@@ -767,6 +792,10 @@ function M.render_panel(state: MediaState, panel_ctx: PanelCtx): ViewNode?
 	end
 
 	local player = resolve_active(state)
+	if player == nil then
+		handle_panel_closed(state)
+		return nil
+	end
 	clear_scrub_if_track_changed(state)
 	return Panel.render(player, state.players, panel_ctx, {
 		scrub_seconds = state.scrub_seconds,
@@ -937,6 +966,10 @@ function M.on_ipc(state: MediaState, action: string, args: { JsonValue }): JsonV
 	elseif action == "status" then
 		return build_status_payload(state)
 	elseif action == "open" or action == "show" then
+		refresh_media(state)
+		if resolve_active(state) == nil then
+			return { ok = false, open = false, error = "no active media player" }
+		end
 		local mon = extract_monitor(arg1)
 		local ok, res: any = pcall(shell.ui.open_panel, EXT_ID, mon)
 		if not ok then
@@ -957,6 +990,12 @@ function M.on_ipc(state: MediaState, action: string, args: { JsonValue }): JsonV
 		pcall(shell.ui.close_panel, EXT_ID)
 		return { ok = true, open = false }
 	elseif action == "toggle" then
+		if not state.panel_open then
+			refresh_media(state)
+			if resolve_active(state) == nil then
+				return { ok = false, open = false, error = "no active media player" }
+			end
+		end
 		local ok = toggle_panel_state(state, extract_monitor(arg1))
 		return { ok = ok, open = state.panel_open }
 	elseif action == "play-pause" or action == "play_pause" or action == "playPause" then
