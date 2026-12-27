@@ -243,15 +243,27 @@ fn ten_bit_and_eight_bit_channel_matching_and_opaque_blit_safety() {
 }
 
 #[test]
-fn imported_scanout_image_matches_rejects_recycled_handle_with_new_buffer_id() {
-    let img = ImportedScanoutImage {
+fn imported_scanout_image_matches_rejects_recycled_handle_and_disjoint_plane_swap() {
+    let single = ImportedScanoutImage {
         image: vk::Image::from_raw(0x1),
         memories: Vec::new(),
         width: 1920,
         height: 1080,
         fourcc: DRM_FORMAT_XRGB8888,
         modifier: 0,
-        buffer_id: Some((10, 100)),
+        plane_ids: [Some((10, 100)), None, None, None],
+        plane_count: 1,
+        initialized: true,
+    };
+    let disjoint = ImportedScanoutImage {
+        image: vk::Image::from_raw(0x2),
+        memories: Vec::new(),
+        width: 1920,
+        height: 1080,
+        fourcc: DRM_FORMAT_XRGB8888,
+        modifier: 0,
+        plane_ids: [Some((10, 100)), Some((10, 200)), None, None],
+        plane_count: 2,
         initialized: true,
     };
     let desc = TransferDmabufDesc {
@@ -263,11 +275,16 @@ fn imported_scanout_image_matches_rejects_recycled_handle_with_new_buffer_id() {
     };
     assert_eq!(
         [
-            img.matches(&desc, Some((10, 100))),
-            img.matches(&desc, Some((10, 101))),
-            img.matches(&desc, None),
+            single.matches(&desc, &[Some((10, 100))]),
+            single.matches(&desc, &[Some((10, 101))]),
+            single.matches(&desc, &[None]),
+            single.matches(&desc, &[]),
+            disjoint.matches(&desc, &[Some((10, 100)), Some((10, 200))]),
+            disjoint.matches(&desc, &[Some((10, 100)), Some((10, 201))]),
+            disjoint.matches(&desc, &[Some((10, 100)), None]),
+            disjoint.matches(&desc, &[Some((10, 100))]),
         ],
-        [true, false, false]
+        [true, false, false, false, true, false, false, false]
     );
 }
 

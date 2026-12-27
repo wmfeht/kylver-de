@@ -47,8 +47,18 @@ fn select_import_tiling(supports_drm_modifier: bool, modifier: u64) -> vk::Image
     }
 }
 
-pub(super) fn dmabuf_buffer_id(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
+fn dmabuf_buffer_id(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
     rustix::fs::fstat(fd).ok().map(|s| (s.st_dev, s.st_ino))
+}
+
+pub(super) fn dmabuf_plane_ids(
+    planes: &[crate::client_import::DmabufPlaneDesc<'_>],
+) -> [Option<(u64, u64)>; MAX_DMABUF_PLANES] {
+    let mut ids = [None; MAX_DMABUF_PLANES];
+    for (slot, plane) in ids.iter_mut().zip(planes.iter()) {
+        *slot = dmabuf_buffer_id(plane.fd);
+    }
+    ids
 }
 
 fn planes_are_disjoint(
@@ -165,7 +175,7 @@ fn create_import_image(
 pub(super) fn import_dmabuf_image(
     ctx: &VulkanTransferContext,
     params: DmabufImportParams<'_>,
-    buffer_id: Option<(u64, u64)>,
+    plane_ids: [Option<(u64, u64)>; MAX_DMABUF_PLANES],
 ) -> Result<ImportedScanoutImage, GpuError> {
     let spec = validate_dmabuf_import(ctx, &params)?;
     let image = create_import_image(ctx, &params, &spec)?;
@@ -188,7 +198,8 @@ pub(super) fn import_dmabuf_image(
         height: params.desc.height,
         fourcc: params.desc.fourcc,
         modifier: params.desc.modifier,
-        buffer_id,
+        plane_ids,
+        plane_count: params.desc.planes.len(),
         initialized: false,
     })
 }

@@ -22,15 +22,15 @@ pub(super) use super::cross_gpu_probe::{
     probe_all_active_secondary_gpu_tiers, probe_and_attach_secondary_gpu_tier,
 };
 
-pub(super) struct CrossGpuOutputState {
+pub(super) struct CrossGpuOutputState<T = Arc<GbmFramebuffer>> {
     pub(super) staging_ring: CrossGpuStagingRing,
-    pub(super) render_fb_cache: HashMap<u64, Arc<GbmFramebuffer>>,
+    pub(super) render_fb_cache: HashMap<u64, T>,
     pub(super) damage_age: DamageAgeTracker,
     pub(super) last_copy_mode: Option<TransferCopyMode>,
     pub(super) pending_scanout_cache_clear: bool,
 }
 
-impl CrossGpuOutputState {
+impl<T> CrossGpuOutputState<T> {
     pub(super) fn new() -> Self {
         Self {
             staging_ring: CrossGpuStagingRing::default(),
@@ -42,6 +42,7 @@ impl CrossGpuOutputState {
     }
 
     pub(super) fn mark_scanout_swapchain_reset(&mut self) {
+        self.render_fb_cache.clear();
         self.pending_scanout_cache_clear = true;
         self.damage_age.invalidate_all();
     }

@@ -393,6 +393,15 @@ fn import_or_wait_d_done_fd(
     }
 }
 
+fn cancel_staging_sync_handles(rt: &mut DrmRuntime, args: &mut StagingRenderArgs) {
+    for w in std::mem::take(&mut args.acquire_waits) {
+        rt.explicit_sync.cancel_acquire(w);
+    }
+    if let Some(sig) = args.release_signal.take() {
+        rt.explicit_sync.cancel_release(sig);
+    }
+}
+
 fn submit_staging_acquire_barrier(
     rt: &mut DrmRuntime,
     acq_cmd: Option<wgpu::CommandBuffer>,
@@ -410,12 +419,7 @@ fn submit_staging_acquire_barrier(
                 None,
             );
             if let Err(err) = res {
-                for w in std::mem::take(&mut args.acquire_waits) {
-                    rt.explicit_sync.cancel_acquire(w);
-                }
-                if let Some(sig) = args.release_signal.take() {
-                    rt.explicit_sync.cancel_release(sig);
-                }
+                cancel_staging_sync_handles(rt, args);
                 signal_all_client_releases(&args.client_syncs);
                 return Err(match err {
                     GpuError::DeviceLost => CompositedFrameError::DeviceLost,
@@ -440,17 +444,27 @@ pub(super) fn render_scene_into_staging_slot(
     ctx: CompositedRenderContext,
     mut args: StagingRenderArgs,
 ) -> Result<StagingRenderOutput, CompositedFrameError> {
-    let acq_cmd = slot
+    let Some(acq_cmd) = slot
         .cross_gpu
         .staging_ring
         .slot(args.staging_idx)
-        .ok_or_else(|| {
-            CompositedFrameError::FallbackToCpu("staging slot missing after acquire".to_owned())
-        })?
-        .encode_acquire_on_render(rt.panel_host.context());
+        .map(|s| s.encode_acquire_on_render(rt.panel_host.context()))
+    else {
+        cancel_staging_sync_handles(rt, &mut args);
+        signal_all_client_releases(&args.client_syncs);
+        return Err(CompositedFrameError::FallbackToCpu(
+            "staging slot missing after acquire".to_owned(),
+        ));
+    };
     let d_done_wait = import_or_wait_d_done_fd(rt, &slot.name, args.wait_d_done_fd.take());
     submit_staging_acquire_barrier(rt, acq_cmd, d_done_wait, &mut args)?;
-    let (sync_outcome, damage_plan) = run_staging_scene_pass(rt, slot, ctx, &mut args)?;
+    let (sync_outcome, damage_plan) = match run_staging_scene_pass(rt, slot, ctx, &mut args) {
+        Ok(res) => res,
+        Err(err) => {
+            cancel_staging_sync_handles(rt, &mut args);
+            return Err(err);
+        }
+    };
     let rel_cmd = slot
         .cross_gpu
         .staging_ring
@@ -480,28 +494,18 @@ fn run_staging_scene_pass(
     args: &mut StagingRenderArgs,
 ) -> Result<(StageBExplicitSyncOutcome, Option<OutputFrameDamagePlan>), CompositedFrameError> {
     let include_cursor = slot_include_software_cursor(slot, ctx.pointer_on_this_output);
-    let staging_swaps_rb = slot
-        .cross_gpu
-        .staging_ring
-        .slot(args.staging_idx)
-        .ok_or_else(|| {
-            CompositedFrameError::FallbackToCpu("staging slot missing during render".to_owned())
-        })?
-        .format_info()
-        .swaps_red_blue();
+    let Some(staging_slot) = slot.cross_gpu.staging_ring.slot(args.staging_idx) else {
+        signal_all_client_releases(&args.client_syncs);
+        return Err(CompositedFrameError::FallbackToCpu(
+            "staging slot missing during render".to_owned(),
+        ));
+    };
     let target_spec = build_slot_render_target_spec_with_swap_rb(
         slot,
         ctx.logical_rect,
         args.output_u32,
-        staging_swaps_rb,
+        staging_slot.format_info().swaps_red_blue(),
     );
-    let staging_slot = slot
-        .cross_gpu
-        .staging_ring
-        .slot(args.staging_idx)
-        .ok_or_else(|| {
-            CompositedFrameError::FallbackToCpu("staging slot missing during render".to_owned())
-        })?;
     let target = PassTarget {
         view: staging_slot.view(),
         texture: staging_slot.texture(),
@@ -585,6 +589,18 @@ struct DisplayCopyArgs<'a> {
     r_done_fd: Option<OwnedFd>,
 }
 
+fn extract_scanout_planes(
+    dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
+) -> Vec<kylver_gpu::DmabufPlaneDesc<'_>> {
+    dmabuf
+        .handles()
+        .zip(dmabuf.offsets())
+        .zip(dmabuf.strides())
+        .take(kylver_gpu::MAX_DMABUF_PLANES)
+        .map(|((fd, offset), stride)| kylver_gpu::DmabufPlaneDesc { fd, offset, stride })
+        .collect()
+}
+
 fn execute_display_copy(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -593,13 +609,7 @@ fn execute_display_copy(
     let scanout_dmabuf = args.gbm_slot.export().map_err(|err| {
         CompositedFrameError::FallbackToCpu(format!("display GBM export failed: {err}"))
     })?;
-    let scanout_planes: Vec<_> = scanout_dmabuf
-        .handles()
-        .zip(scanout_dmabuf.offsets())
-        .zip(scanout_dmabuf.strides())
-        .take(kylver_gpu::MAX_DMABUF_PLANES)
-        .map(|((fd, offset), stride)| kylver_gpu::DmabufPlaneDesc { fd, offset, stride })
-        .collect();
+    let scanout_planes = extract_scanout_planes(&scanout_dmabuf);
     let scanout_fmt = scanout_dmabuf.format();
     let scanout_desc = TransferDmabufDesc {
         width: args.output_u32.0,
@@ -626,7 +636,8 @@ fn execute_display_copy(
         args.frame_damage,
         args.output_u32,
     );
-    let clear_scanout_cache = std::mem::take(&mut slot.cross_gpu.pending_scanout_cache_clear);
+    let clear_scanout_cache = slot.cross_gpu.pending_scanout_cache_clear;
+    let mut cleared_scanout_cache = false;
     let copy_res = staging_slot.with_dmabuf_desc(|staging_desc| {
         let Some(tctx) = rt
             .gpus
@@ -640,6 +651,7 @@ fn execute_display_copy(
         };
         if clear_scanout_cache {
             tctx.clear_imported_scanout_images();
+            cleared_scanout_cache = true;
         }
         tctx.execute_copy(CopyExecutionRequest {
             staging_key,
@@ -650,6 +662,9 @@ fn execute_display_copy(
             r_done_sync_fd: args.r_done_fd,
         })
     });
+    if cleared_scanout_cache {
+        slot.cross_gpu.pending_scanout_cache_clear = false;
+    }
     handle_display_copy_result(rt, slot, (args.gpu_node, args.slot_key), copy_res)
 }
 

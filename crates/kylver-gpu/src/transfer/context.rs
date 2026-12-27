@@ -9,10 +9,10 @@ use tracing::info;
 
 use super::context_images::{
     DmabufImportParams, allocate_exported_linear_image, destroy_image_and_memories,
-    dmabuf_buffer_id, import_dmabuf_image,
+    dmabuf_plane_ids, import_dmabuf_image,
 };
 use super::context_init::init_transfer_handles;
-use crate::client_import::DmabufPlaneDesc;
+use crate::client_import::{DmabufPlaneDesc, MAX_DMABUF_PLANES};
 use crate::device::modifiers::{TransferFormatFeatures, query_transfer_format_features};
 use crate::device::{DrmNodeId, with_vulkan_init_lock};
 use crate::error::GpuError;
@@ -52,8 +52,19 @@ pub struct ImportedScanoutImage {
     pub(super) height: u32,
     pub(super) fourcc: u32,
     pub(super) modifier: u64,
-    pub(super) buffer_id: Option<(u64, u64)>,
+    pub(super) plane_ids: [Option<(u64, u64)>; MAX_DMABUF_PLANES],
+    pub(super) plane_count: usize,
     pub initialized: bool,
+}
+
+fn plane_ids_match(cached: &[Option<(u64, u64)>], incoming: &[Option<(u64, u64)>]) -> bool {
+    !incoming.is_empty()
+        && incoming.len() <= MAX_DMABUF_PLANES
+        && cached.len() == incoming.len()
+        && cached
+            .iter()
+            .zip(incoming.iter())
+            .all(|(a, b)| matches!((a, b), (Some(lhs), Some(rhs)) if lhs == rhs))
 }
 
 impl ImportedScanoutImage {
@@ -63,16 +74,12 @@ impl ImportedScanoutImage {
     }
 
     #[must_use]
-    pub const fn matches(
-        &self,
-        desc: &TransferDmabufDesc<'_>,
-        buffer_id: Option<(u64, u64)>,
-    ) -> bool {
-        let id_matches = match (self.buffer_id, buffer_id) {
-            (Some(a), Some(b)) => a.0 == b.0 && a.1 == b.1,
-            _ => false,
-        };
-        id_matches
+    pub fn matches(&self, desc: &TransferDmabufDesc<'_>, plane_ids: &[Option<(u64, u64)>]) -> bool {
+        let cached = self
+            .plane_ids
+            .get(..self.plane_count)
+            .unwrap_or(&self.plane_ids);
+        plane_ids_match(cached, plane_ids)
             && self.width == desc.width
             && self.height == desc.height
             && self.fourcc == desc.fourcc
@@ -368,19 +375,16 @@ impl VulkanTransferContext {
         key: u64,
         params: DmabufImportParams<'_>,
     ) -> Result<&mut ImportedScanoutImage, GpuError> {
-        let buffer_id = params
-            .desc
-            .planes
-            .first()
-            .and_then(|p| dmabuf_buffer_id(p.fd));
-        let matches = {
+        let plane_count = params.desc.planes.len();
+        let plane_ids = dmabuf_plane_ids(params.desc.planes);
+        let matches = plane_count <= MAX_DMABUF_PLANES && {
             let map = if scanout {
                 &self.imported_scanout_images
             } else {
                 &self.imported_staging_images
             };
             map.get(&key)
-                .is_some_and(|e| e.matches(params.desc, buffer_id))
+                .is_some_and(|e| e.matches(params.desc, &plane_ids[..plane_count]))
         };
         if !matches {
             let removed = if scanout {
@@ -392,7 +396,7 @@ impl VulkanTransferContext {
                 self.wait_queue_idle_unless_lost();
                 destroy_image_and_memories(self.device(), old.image, old.memories);
             }
-            let imported = import_dmabuf_image(self, params, buffer_id)?;
+            let imported = import_dmabuf_image(self, params, plane_ids)?;
             let map = if scanout {
                 &mut self.imported_scanout_images
             } else {

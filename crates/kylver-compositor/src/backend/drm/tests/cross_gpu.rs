@@ -68,7 +68,7 @@ fn non_in_fence_paths_wait_on_display_sync_fd_never_render_wgpu_idle() {
 
 #[test]
 fn cross_gpu_output_state_clear_resets_staging_and_damage_age() {
-    let mut state = CrossGpuOutputState::new();
+    let mut state: CrossGpuOutputState<u64> = CrossGpuOutputState::new();
     let r = TransferRect {
         x: 0,
         y: 0,
@@ -94,6 +94,28 @@ fn cross_gpu_output_state_clear_resets_staging_and_damage_age() {
         ),
         (false, None, true, true)
     );
+}
+
+#[test]
+fn mark_scanout_swapchain_reset_clears_render_fb_cache_and_invalidates_damage() {
+    let mut state: CrossGpuOutputState<u64> = CrossGpuOutputState::new();
+    let r = TransferRect {
+        x: 0,
+        y: 0,
+        width: 16,
+        height: 16,
+    };
+    state.render_fb_cache.insert(11, 99);
+    state.damage_age.record_write(7, &[r], (640, 480));
+    state.pending_scanout_cache_clear = false;
+
+    state.mark_scanout_swapchain_reset();
+    let (full_after, _) = state
+        .damage_age
+        .plan_copy_rects((7, true), &[r], (640, 480));
+    assert!(state.render_fb_cache.is_empty());
+    assert!(state.pending_scanout_cache_clear);
+    assert!(full_after);
 }
 
 #[test]

@@ -22,7 +22,9 @@ use super::{
         extract_r_done_fd, prepare_sync_handles, render_scene_into_staging_slot,
         submit_cross_gpu_display_flip,
     },
-    explicit_sync::collect_composited_explicit_sync_points_for_output,
+    explicit_sync::{
+        collect_composited_explicit_sync_points_for_output, signal_all_client_releases,
+    },
     formats::smithay_dmabuf_from_exported,
     render::CompositedRenderContext,
     render_composited::{
@@ -133,25 +135,24 @@ fn run_zero_copy_scene_pass(
     args: ZeroCopyPassArgs<'_>,
 ) -> Result<(StageBExplicitSyncOutcome, Option<OutputFrameDamagePlan>), CompositedFrameError> {
     let include_cursor = slot_include_software_cursor(slot, ctx.pointer_on_this_output);
-    let scanout_slot = slot
-        .scanout_swapchain
-        .get_slot(args.slot_key)
-        .ok_or_else(|| {
-            CompositedFrameError::FallbackToCpu("zero-copy slot missing after import".to_owned())
-        })?;
-    let swaps_rb = scanout_slot.swaps_red_blue();
+    let Some(scanout_slot) = slot.scanout_swapchain.get_slot(args.slot_key) else {
+        for w in args.acquire_waits {
+            rt.explicit_sync.cancel_acquire(w);
+        }
+        if let Some(sig) = args.release_signal {
+            rt.explicit_sync.cancel_release(sig);
+        }
+        signal_all_client_releases(args.client_syncs);
+        return Err(CompositedFrameError::FallbackToCpu(
+            "zero-copy slot missing after import".to_owned(),
+        ));
+    };
     let target_spec = build_slot_render_target_spec_with_swap_rb(
         slot,
         ctx.logical_rect,
         args.output_u32,
-        swaps_rb,
+        scanout_slot.swaps_red_blue(),
     );
-    let scanout_slot = slot
-        .scanout_swapchain
-        .get_slot(args.slot_key)
-        .ok_or_else(|| {
-            CompositedFrameError::FallbackToCpu("zero-copy slot missing after import".to_owned())
-        })?;
     let target = PassTarget {
         view: scanout_slot.view(),
         texture: scanout_slot.texture(),
@@ -204,7 +205,7 @@ fn render_zero_copy_render_allocated_frame(
         ctx.pointer_on_this_output,
     );
     let (acquire_waits, release_signal) = prepare_sync_handles(rt, &client_syncs)?;
-    let rendered = render_scene_into_staging_slot(
+    let mut rendered = render_scene_into_staging_slot(
         rt,
         slot,
         ctx,
@@ -217,13 +218,13 @@ fn render_zero_copy_render_allocated_frame(
             wait_d_done_fd: lease.wait_d_done_fd,
         },
     )?;
-    let (staging_key, fb) = ensure_render_staging_fb(rt, slot, lease.slot_index)?;
-    let guard_fd = dup_optional_fd(rendered.r_done_fd.as_ref()).map_err(|err| {
-        CompositedFrameError::FallbackToCpu(format!("dup r_done_fd failed: {err}"))
-    })?;
-    slot.cross_gpu
-        .staging_ring
-        .store_d_done_sync_fd(lease.slot_index, guard_fd);
+    let (staging_key, fb) =
+        attach_render_zero_copy_fb(rt, slot, lease.slot_index, rendered.r_done_fd.as_ref())
+            .inspect_err(|_| {
+                slot.cross_gpu
+                    .staging_ring
+                    .store_d_done_sync_fd(lease.slot_index, rendered.r_done_fd.take());
+            })?;
     let fb_handle = *(*fb).as_ref();
     submit_cross_gpu_display_flip(
         rt,
@@ -237,6 +238,22 @@ fn render_zero_copy_render_allocated_frame(
             damage_plan: rendered.damage_plan,
         },
     )
+}
+
+fn attach_render_zero_copy_fb(
+    rt: &DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    slot_index: usize,
+    r_done_fd: Option<&OwnedFd>,
+) -> Result<(u64, Arc<GbmFramebuffer>), CompositedFrameError> {
+    let fb_entry = ensure_render_staging_fb(rt, slot, slot_index)?;
+    let guard_fd = dup_optional_fd(r_done_fd).map_err(|err| {
+        CompositedFrameError::FallbackToCpu(format!("dup r_done_fd failed: {err}"))
+    })?;
+    slot.cross_gpu
+        .staging_ring
+        .store_d_done_sync_fd(slot_index, guard_fd);
+    Ok(fb_entry)
 }
 
 fn choose_render_zero_copy_format(
