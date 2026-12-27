@@ -39,51 +39,6 @@ local function extract_error_message(ok: boolean, res: any, fallback: string): s
 	return nil
 end
 
-local function apply_capabilities(state: PowerState, caps: any)
-	if type(caps) ~= "table" then
-		return
-	end
-	if type(caps.can_suspend) == "boolean" then
-		state.capabilities.can_suspend = caps.can_suspend
-	end
-	if type(caps.can_reboot) == "boolean" then
-		state.capabilities.can_reboot = caps.can_reboot
-	end
-	if type(caps.can_poweroff) == "boolean" then
-		state.capabilities.can_poweroff = caps.can_poweroff
-	end
-end
-
-local function normalize_session_action(raw: any): SessionPowerAction?
-	if type(raw) ~= "string" then
-		return nil
-	end
-	local lower = string.lower(raw)
-	if lower == "lock" then
-		return "lock"
-	elseif lower == "suspend" then
-		return "suspend"
-	elseif lower == "logout" then
-		return "logout"
-	elseif lower == "reboot" then
-		return "reboot"
-	elseif lower == "shutdown" then
-		return "shutdown"
-	end
-	return nil
-end
-
-local function is_session_action_allowed(state: PowerState, action: SessionPowerAction): boolean
-	if action == "suspend" then
-		return state.capabilities.can_suspend == true
-	elseif action == "reboot" then
-		return state.capabilities.can_reboot == true
-	elseif action == "shutdown" then
-		return state.capabilities.can_poweroff == true
-	end
-	return true
-end
-
 local function apply_charge_limit_snapshot(state: PowerState, cl: any)
 	if type(cl) ~= "table" then
 		return
@@ -227,16 +182,6 @@ local function apply_power_snapshot(state: PowerState, snap: any)
 			state.profiles = snap.power_profiles.profiles
 		end
 	end
-	if type(snap.capabilities) == "table" then
-		apply_capabilities(state, snap.capabilities)
-	end
-end
-
-local function refresh_capabilities(state: PowerState)
-	local ok_caps, caps = pcall(shell.power.capabilities)
-	if ok_caps and type(caps) == "table" then
-		apply_capabilities(state, caps)
-	end
 end
 
 local function refresh_power(state: PowerState)
@@ -260,8 +205,6 @@ local function refresh_power(state: PowerState)
 			state.profiles = {}
 		end
 	end
-
-	refresh_capabilities(state)
 end
 
 local function sync_toggle_panel(state: PowerState, monitor: string?)
@@ -275,10 +218,12 @@ local function sync_toggle_panel(state: PowerState, monitor: string?)
 	end
 	if next_open then
 		state.status_message = nil
+		state.history_expanded = false
 		state.panel_open = true
 		state.panel_open_by_monitor[monitor or "primary"] = true
 		refresh_power(state)
 	else
+		state.history_expanded = false
 		state.panel_open = false
 		state.panel_open_by_monitor = {}
 	end
@@ -398,11 +343,7 @@ function M.init(ctx: InitCtx): PowerState
 		status_message = nil,
 		usage_24h = {},
 		hovered_bucket_idx = nil,
-		capabilities = {
-			can_suspend = true,
-			can_reboot = true,
-			can_poweroff = true,
-		},
+		history_expanded = false,
 		panel_open = false,
 		panel_open_by_monitor = {},
 	}
@@ -430,11 +371,11 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 	state.panel_open = any_open
 	if any_open and not was_open then
 		state.status_message = nil
-		refresh_capabilities(state)
+		state.history_expanded = false
 	end
 
 	local tooltip = Panel.bar_tooltip(state)
-	local power_label = "Power & Session: " .. tooltip
+	local power_label = "Power: " .. tooltip
 	if not state.battery.is_present then
 		local has_profiles = state.profiles_available and #state.profiles > 0
 		local glyph = if has_profiles then Panel.profile_glyph(state.active_profile) else "󰐥"
@@ -514,7 +455,6 @@ function M.render_bar(state: PowerState, monitor_ctx: MonitorCtx): ViewNode?
 end
 
 function M.render_panel(state: PowerState, panel_ctx: PanelCtx): ViewNode
-	refresh_capabilities(state)
 	return Panel.render(state, panel_ctx)
 end
 
@@ -530,6 +470,8 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 		if ok and type(updated) == "table" then
 			state.config = updated
 		end
+	elseif action_id == "toggle_history" then
+		state.history_expanded = not state.history_expanded
 	elseif action_id == "toggle_charge_limit" then
 		local next_enabled = not state.charge_limit_enabled
 		if type(payload) == "boolean" then
@@ -558,15 +500,6 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 		if type(prof) == "string" and prof ~= "" then
 			set_profile(state, prof)
 		end
-	elseif action_id == "session_action" then
-		local raw_action: any = if type(payload) == "table" then (p.action or p.value) else payload
-		local action = normalize_session_action(raw_action)
-		if action ~= nil and is_session_action_allowed(state, action) then
-			state.panel_open = false
-			state.panel_open_by_monitor = {}
-			pcall(shell.ui.close_panel, EXT_ID)
-			pcall(shell.power.session_action, action, false)
-		end
 	elseif action_id == "chart_hover" then
 		if type(p.index) == "number" then
 			state.hovered_bucket_idx = p.index
@@ -576,6 +509,7 @@ function M.on_action(state: PowerState, action_id: string, payload: JsonValue)
 	elseif action_id == "panel_key" or action_id == "key" then
 		local key = if type(payload) == "table" then tostring(p.key or "") else tostring(payload or "")
 		if key == "Escape" then
+			state.history_expanded = false
 			state.panel_open = false
 			state.panel_open_by_monitor = {}
 			pcall(shell.ui.close_panel, EXT_ID)

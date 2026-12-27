@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use kylver_luau::{
-    ButtonVariant, ExtensionManager, HostBridge, HostError, HostResult, MonitorCtx, PanelCtx,
-    ProcessRunOutput, ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, UiCommand, ViewNode,
+    ExtensionManager, HostBridge, HostError, HostResult, MonitorCtx, PanelCtx, ProcessRunOutput,
+    ProcessRunRequest, ProcessSpawnRequest, ServiceDomain, UiCommand, ViewNode,
 };
 use serde_json::{Value, json};
 
@@ -112,7 +112,8 @@ fn find_node_by_key<'a>(node: &'a ViewNode, target_key: &str) -> Option<&'a View
         | ViewNode::Progress { props, .. }
         | ViewNode::SectionHeader { props, .. }
         | ViewNode::Separator { props, .. }
-        | ViewNode::Text { props, .. } => props.events.key.as_deref() == Some(target_key),
+        | ViewNode::Text { props, .. }
+        | ViewNode::Canvas { props, .. } => props.events.key.as_deref() == Some(target_key),
         _ => false,
     };
     if key_match {
@@ -136,8 +137,22 @@ fn find_node_by_key<'a>(node: &'a ViewNode, target_key: &str) -> Option<&'a View
     }
 }
 
-#[path = "ext_kylver_power_tests/session.rs"]
-mod session;
+fn assert_no_session_controls(panel: &ViewNode) {
+    for key in [
+        "power_session_header",
+        "power_session_strip",
+        "power_session_lock",
+        "power_session_suspend",
+        "power_session_logout",
+        "power_session_reboot",
+        "power_session_shutdown",
+    ] {
+        assert!(
+            find_node_by_key(panel, key).is_none(),
+            "Power panel must omit {key}"
+        );
+    }
+}
 
 #[path = "ext_kylver_power_tests/charge_limit.rs"]
 mod charge_limit;
@@ -146,230 +161,98 @@ mod charge_limit;
 mod desktop;
 
 #[test]
-fn kylver_power_panel_renders_session_footer_strip_with_all_five_actions_and_tooltips() {
-    let bridge = Arc::new(PowerMockBridge::default());
-    let mut mgr = load_manager(Arc::clone(&bridge));
-
-    // Verify capabilities were queried during init.
-    assert!(
-        bridge
-            .lock_state()
-            .service_calls
-            .iter()
-            .any(|(d, m, _)| *d == ServiceDomain::Power && m == "capabilities"),
-        "kylver.power init must query shell.power.capabilities()"
-    );
-
-    let panel = mgr
-        .render_panel("kylver.power", &default_panel_ctx())
-        .expect("kylver.power must render panel ViewNode");
-
-    // Verify "Session" section header exists.
-    let header =
-        find_node_by_key(&panel, "power_session_header").expect("Session section header present");
-    assert!(
-        matches!(header, ViewNode::SectionHeader { title, .. } if title == "Session"),
-        "expected SectionHeader titled 'Session', got {header:?}"
-    );
-
-    // Verify the Session strip row contains all 5 expected buttons in order.
-    let strip = find_node_by_key(&panel, "power_session_strip").expect("session strip row present");
-    let children = match strip {
-        ViewNode::Row { children, .. } => children,
-        other => panic!("expected Row for power_session_strip, got {other:?}"),
-    };
-    assert_eq!(
-        children.len(),
-        5,
-        "expected 5 session buttons in footer strip"
-    );
-
-    session::assert_footer_buttons(children);
-
-    // Verify desktop (AC-only, no battery) mode also renders the Session footer strip.
-    bridge.lock_state().battery_present = false;
-    let _ = mgr.deliver_event("power.changed", Value::Null);
-    let desktop_panel = mgr
-        .render_panel("kylver.power", &default_panel_ctx())
-        .expect("desktop panel must render");
-    assert!(
-        find_node_by_key(&desktop_panel, "power_session_strip").is_some(),
-        "desktop AC-only panel must still render Session footer strip"
-    );
-}
-
-#[test]
-fn kylver_power_capability_gating_disables_unavailable_buttons_and_blocks_dispatch() {
-    let bridge = Arc::new(PowerMockBridge::with_capabilities(MockCapabilities {
-        can_suspend: false,
-        can_reboot: true,
-        can_poweroff: false,
-    }));
-    let mut mgr = load_manager(Arc::clone(&bridge));
-    let panel = mgr
-        .render_panel("kylver.power", &default_panel_ctx())
-        .expect("render capability-gated panel");
-
-    session::assert_gated_buttons(&panel);
-    session::check_blocked_actions(&mut mgr, &bridge);
-
-    // Re-opening the panel refreshes capabilities dynamically.
-    bridge.lock_state().capabilities.can_suspend = true;
-    mgr.dispatch_action("kylver.power", "toggle_panel", json!({ "monitor": "DP-1" }))
-        .expect("toggle_panel open");
-    let refreshed = mgr
-        .render_panel("kylver.power", &default_panel_ctx())
-        .expect("render refreshed panel");
-    let suspend_btn =
-        find_node_by_key(&refreshed, "power_session_suspend").expect("suspend button present");
-    assert!(
-        matches!(
-            suspend_btn,
-            ViewNode::Button { props, disabled: false, .. }
-                if props.events.tooltip.as_deref() == Some("Suspend")
-                    && props.events.on_press.is_some()
-        ),
-        "opening panel must refresh capabilities and enable Suspend: {suspend_btn:?}"
-    );
-}
-
-#[test]
-fn kylver_power_session_action_closes_panel_and_delegates_without_subprocesses() {
-    let bridge = Arc::new(PowerMockBridge::default());
-    let mut mgr = load_manager(Arc::clone(&bridge));
-
-    for action in ["lock", "suspend", "logout", "reboot", "shutdown"] {
-        bridge.clear_records();
-
-        mgr.dispatch_action(
-            "kylver.power",
-            "session_action",
-            json!({ "action": action }),
-        )
-        .expect("dispatch session_action");
-
-        let s = bridge.lock_state();
-        assert_eq!(
-            s.ui_commands,
-            vec![UiCommand::ClosePanel {
-                panel_id: Some("kylver.power".to_owned()),
-            }],
-            "session_action '{action}' must close kylver.power popout panel"
-        );
-        assert_eq!(
-            s.service_calls,
-            vec![(
-                ServiceDomain::Power,
-                "session_action".to_owned(),
-                json!({ "action": action, "skip_confirm": false }),
-            )],
-            "session_action '{action}' must delegate to shell.power.session_action(action, false)"
-        );
-        assert!(
-            s.process_calls.is_empty(),
-            "session_action '{action}' must invoke zero subprocesses: {:?}",
-            s.process_calls
-        );
-    }
-}
-
-#[test]
-fn kylver_power_defaults_gracefully_when_capabilities_query_fails() {
-    let bridge = Arc::new(PowerMockBridge::with_failing_capabilities());
-    let mut mgr = load_manager(Arc::clone(&bridge));
-
-    let panel = mgr
-        .render_panel("kylver.power", &default_panel_ctx())
-        .expect("panel must still render when capabilities query fails");
-
-    for key in [
-        "power_session_lock",
-        "power_session_suspend",
-        "power_session_logout",
-        "power_session_reboot",
-        "power_session_shutdown",
-    ] {
-        let btn = find_node_by_key(&panel, key).expect("session button present");
-        assert!(
-            matches!(
-                btn,
-                ViewNode::Button {
-                    disabled: false,
-                    ..
-                }
-            ),
-            "fallback capabilities should keep {key} enabled when host capabilities() is unavailable"
-        );
-    }
-}
-
-#[test]
-fn kylver_power_direct_render_panel_and_toggle_visible_sync_refresh_capabilities() {
+fn kylver_power_panel_omits_session_controls_and_capabilities_queries() {
     let bridge = Arc::new(PowerMockBridge::with_capabilities(MockCapabilities {
         can_suspend: false,
         can_reboot: false,
         can_poweroff: false,
     }));
     let mut mgr = load_manager(Arc::clone(&bridge));
+    assert!(
+        !bridge
+            .lock_state()
+            .service_calls
+            .iter()
+            .any(|(d, m, _)| *d == ServiceDomain::Power && m == "capabilities"),
+        "kylver.power init must not query session capabilities"
+    );
 
-    // Mutate capabilities on the host and call render_panel directly (without toggle_panel,
-    // simulating Tab-cycling or external open_panel).
-    bridge.clear_records();
-    bridge.lock_state().capabilities = MockCapabilities {
-        can_suspend: true,
-        can_reboot: true,
-        can_poweroff: false,
-    };
     let panel = mgr
         .render_panel("kylver.power", &default_panel_ctx())
-        .expect("direct render_panel must succeed");
-
-    assert!(
-        bridge
-            .lock_state()
-            .service_calls
-            .iter()
-            .any(|(d, m, _)| *d == ServiceDomain::Power && m == "capabilities"),
-        "direct render_panel must refresh shell.power.capabilities()"
-    );
-    session::assert_refreshed_buttons(&panel);
-
-    // Verify toggle_panel syncs panel_open from host's `visible` response even if local
-    // `panel_open` was stale (e.g. after backdrop dismiss).
-    bridge.lock_state().toggle_panel_visible = Some(true);
-    mgr.dispatch_action("kylver.power", "toggle_panel", json!({ "monitor": "DP-1" }))
-        .expect("first toggle_panel open");
-
-    // Simulate backdrop dismiss without notifying Luau, then toggle again: host returns
-    // `visible: true`, so Luau must treat the panel as open and refresh power + capabilities.
-    bridge.clear_records();
-    bridge.lock_state().capabilities.can_poweroff = true;
-    let ipc_res = mgr
-        .on_ipc("kylver.power", "toggle", Vec::new())
-        .expect("ipc toggle synced with host visible=true");
-    assert_eq!(ipc_res["open"], Value::Bool(true));
-    assert!(
-        bridge
-            .lock_state()
-            .service_calls
-            .iter()
-            .any(|(d, m, _)| *d == ServiceDomain::Power && m == "capabilities"),
-        "synced toggle open must refresh capabilities"
-    );
-    let synced_panel = mgr
-        .render_panel("kylver.power", &default_panel_ctx())
-        .expect("render synced panel");
-    let synced_shutdown =
-        find_node_by_key(&synced_panel, "power_session_shutdown").expect("shutdown button");
+        .expect("kylver.power must render panel ViewNode");
     assert!(
         matches!(
-            synced_shutdown,
-            ViewNode::Button { props, disabled: false, .. }
-                if props.events.tooltip.as_deref() == Some("Shut Down")
-                    && props.events.on_press.is_some()
+            find_node_by_key(&panel, "power_panel_title"),
+            Some(ViewNode::Text { text, .. }) if text == "Power"
         ),
-        "synced toggle open must expose updated can_poweroff=true: {synced_shutdown:?}"
+        "Power panel title must be 'Power'"
     );
+    assert_no_session_controls(&panel);
+
+    bridge.clear_records();
+    for action in ["lock", "suspend", "logout", "reboot", "shutdown"] {
+        mgr.dispatch_action(
+            "kylver.power",
+            "session_action",
+            json!({ "action": action }),
+        )
+        .expect("removed session_action ignored safely");
+    }
+    let s = bridge.lock_state();
+    assert!(s.ui_commands.is_empty());
+    assert!(s.service_calls.is_empty());
+    assert!(s.process_calls.is_empty());
+}
+
+#[test]
+fn kylver_power_history_defaults_collapsed_and_toggles_cleanly() {
+    let bridge = Arc::new(PowerMockBridge::with_charge_limit(
+        MockChargeLimit::writable(),
+    ));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+
+    let initial = mgr
+        .render_panel("kylver.power", &default_panel_ctx())
+        .expect("initial panel");
+    assert!(find_node_by_key(&initial, "power_history_toggle").is_some());
+    assert!(find_node_by_key(&initial, "power_stats_grid").is_none());
+    assert!(find_node_by_key(&initial, "battery_usage_chart").is_none());
+
+    mgr.dispatch_action("kylver.power", "toggle_history", Value::Null)
+        .expect("expand history");
+    let expanded = mgr
+        .render_panel("kylver.power", &default_panel_ctx())
+        .expect("expanded panel");
+    assert!(find_node_by_key(&expanded, "power_stats_grid").is_some());
+    assert!(find_node_by_key(&expanded, "battery_usage_chart").is_some());
+
+    mgr.dispatch_action("kylver.power", "toggle_history", Value::Null)
+        .expect("collapse history");
+    let collapsed = mgr
+        .render_panel("kylver.power", &default_panel_ctx())
+        .expect("collapsed panel");
+    assert!(find_node_by_key(&collapsed, "power_stats_grid").is_none());
+    assert!(find_node_by_key(&collapsed, "battery_usage_chart").is_none());
+
+    mgr.dispatch_action("kylver.power", "toggle_history", Value::Null)
+        .expect("expand before close");
+    mgr.dispatch_action("kylver.power", "panel_key", json!({ "key": "Escape" }))
+        .expect("escape closes and resets disclosure");
+    let reopened = mgr
+        .render_panel("kylver.power", &default_panel_ctx())
+        .expect("reopened panel");
+    assert!(find_node_by_key(&reopened, "power_stats_grid").is_none());
+    assert!(find_node_by_key(&reopened, "battery_usage_chart").is_none());
+}
+
+#[test]
+fn kylver_power_works_when_capabilities_query_fails() {
+    let bridge = Arc::new(PowerMockBridge::with_failing_capabilities());
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let panel = mgr
+        .render_panel("kylver.power", &default_panel_ctx())
+        .expect("panel must render when capabilities query fails");
+    assert_no_session_controls(&panel);
 }
 
 #[test]
@@ -399,7 +282,6 @@ fn kylver_power_charge_limit_readonly_disables_controls_with_udev_hint_and_block
 
     charge_limit::assert_read_only_controls(&panel);
 
-    // Direct action & IPC write attempts must be blocked without invoking sysfs write calls.
     bridge.clear_records();
     if let Err(err) = mgr.dispatch_action(
         "kylver.power",
@@ -452,24 +334,12 @@ fn kylver_power_charge_limit_unsupported_omits_controls_completely() {
         panic!("panel must render when charge_limit.supported == false");
     };
 
-    assert!(
-        find_node_by_key(&panel, "charge_limit_toggle").is_none(),
-        "charge_limit_toggle must be omitted when charge_limit.supported == false"
-    );
-    assert!(
-        find_node_by_key(&panel, "charge_limit_presets").is_none(),
-        "charge_limit_presets must be omitted when charge_limit.supported == false"
-    );
-    assert!(
-        find_node_by_key(&panel, "top_up_once_toggle").is_none(),
-        "top_up_once_toggle must be omitted when charge_limit.supported == false"
-    );
-    assert!(
-        find_node_by_key(&panel, "power_session_strip").is_some(),
-        "Session footer strip must remain present when charge_limit is unsupported"
-    );
+    assert!(find_node_by_key(&panel, "charge_limit_toggle").is_none());
+    assert!(find_node_by_key(&panel, "charge_limit_presets").is_none());
+    assert!(find_node_by_key(&panel, "top_up_once_toggle").is_none());
+    assert!(find_node_by_key(&panel, "charging_card").is_none());
+    assert_no_session_controls(&panel);
 
-    // Direct action dispatches must never invoke backend charge-limit writes.
     bridge.clear_records();
     let _ = mgr.dispatch_action(
         "kylver.power",
@@ -502,7 +372,6 @@ fn kylver_power_charge_limit_error_surfaces_inline_status_banner_and_clears_on_r
     charge_limit::check_failed_enable(&mut mgr);
     charge_limit::retry_after_error(&mut mgr, &bridge);
 
-    // Reopening the panel also clears a stale status banner.
     bridge.lock_state().charge_limit_error = Some("sysfs I/O error".to_owned());
     let _ = mgr.dispatch_action("kylver.power", "top_up_once", json!({ "checked": true }));
     let Some(stale_err_panel) = mgr.render_panel("kylver.power", &default_panel_ctx()) else {
@@ -525,39 +394,25 @@ fn kylver_power_charge_limit_error_surfaces_inline_status_banner_and_clears_on_r
 }
 
 #[test]
-fn kylver_power_desktop_without_battery_or_profiles_renders_bar_icon_horizontal_and_vertical() {
+fn kylver_power_desktop_without_battery_or_profiles_renders_power_header_and_bar_icon() {
     let bridge = Arc::new(PowerMockBridge::desktop_without_battery_or_profiles());
     let mut mgr = load_manager(Arc::clone(&bridge));
 
     desktop::assert_horizontal_icon(&mut mgr);
     desktop::assert_vertical_icon(&mut mgr);
 
-    // Desktop panel without battery or PPD shows Power & Session hero + Session footer,
-    // omitting both charge limit controls and power profile picker.
     let Some(panel) = mgr.render_panel("kylver.power", &default_panel_ctx()) else {
         panic!("desktop panel without battery or PPD must render");
     };
     assert!(
         matches!(
-            find_node_by_key(&panel, "power_hero"),
-            Some(ViewNode::PanelHero {
-                icon: Some(icon),
-                title,
-                ..
-            }) if icon == "󰐥" && title == "Power & Session"
+            find_node_by_key(&panel, "power_panel_title"),
+            Some(ViewNode::Text { text, .. }) if text == "Power"
         ),
-        "expected Power & Session hero on desktop without PPD"
+        "expected Power header title on desktop without PPD"
     );
-    assert!(
-        find_node_by_key(&panel, "charge_limit_toggle").is_none(),
-        "desktop without battery must omit charge_limit_toggle"
-    );
-    assert!(
-        find_node_by_key(&panel, "power_profile_picker").is_none(),
-        "desktop without PPD must omit power_profile_picker"
-    );
-    assert!(
-        find_node_by_key(&panel, "power_session_strip").is_some(),
-        "desktop without battery or PPD must still render Session footer strip"
-    );
+    assert!(find_node_by_key(&panel, "power_history_disclosure").is_none());
+    assert!(find_node_by_key(&panel, "charge_limit_toggle").is_none());
+    assert!(find_node_by_key(&panel, "power_profile_picker").is_none());
+    assert_no_session_controls(&panel);
 }

@@ -183,22 +183,29 @@ fn check_charge_limit_and_lock(mgr: &mut ExtensionManager, bridge: &RealisticMoc
             .any(|t| t.contains("Battery Saver") || t.contains("Charge Limit")),
         "expected Battery Saver / Charge Limit controls when supported, got {supported_texts:?}"
     );
+    assert!(
+        !supported_texts
+            .iter()
+            .any(|t| *t == "Session" || *t == "Lock" || *t == "Shut Down"),
+        "Power panel must not include Session controls, got {supported_texts:?}"
+    );
 
+    bridge.lock_state().service_calls.clear();
     mgr.dispatch_action(
         "kylver.power",
         "session_action",
         json!({ "action": "lock" }),
     )
-    .expect("power session_action lock");
+    .expect("stale session_action ignored");
     assert!(
-        bridge
+        !bridge
             .lock_state()
             .service_calls
             .iter()
             .any(|(ext, dom, m, _)| {
                 ext == "kylver.power" && *dom == ServiceDomain::Power && m == "session_action"
             }),
-        "session_action must forward to shell.power.session_action"
+        "kylver.power must ignore removed session_action dispatches"
     );
 }
 
