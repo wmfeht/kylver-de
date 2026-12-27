@@ -47,6 +47,42 @@ impl ContextMenuState {
 
 impl StartMenuState {
     #[must_use]
+    pub fn has_discrete_gpu(&self) -> bool {
+        self.gpus.len() > 1 && kylver_protocol::ipc::select_secondary_gpu(&self.gpus).is_some()
+    }
+
+    pub fn launch_item_on_discrete_gpu(&mut self, item_id: &str, tx: Option<&mut Tx>) {
+        if !self.has_discrete_gpu() {
+            return;
+        }
+        let Some(entry) = self.launcher.menu_tree.get(item_id).cloned() else {
+            return;
+        };
+        let kylver_services::launcher::LauncherActionKind::LaunchApp {
+            app_id,
+            exec,
+            terminal,
+        } = entry.action_kind
+        else {
+            return;
+        };
+        let argv = kylver_services::launcher::actions::parse_exec_argv(&exec);
+        let Some((program, args)) = argv.split_first() else {
+            return;
+        };
+        let desktop_id = (!app_id.trim().is_empty()).then_some(app_id);
+        self.dispatch_and_dismiss(
+            ShellAction::LaunchAppOnDiscreteGpu {
+                program: program.clone(),
+                args: args.to_vec(),
+                terminal,
+                desktop_id,
+            },
+            tx,
+        );
+    }
+
+    #[must_use]
     pub fn has_valid_context_menu(&self) -> bool {
         self.context_menu
             .as_ref()

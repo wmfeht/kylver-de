@@ -87,6 +87,16 @@ pub(super) fn attach_context_menu(
     menu.build(&kit, layer)
 }
 
+fn can_launch_on_discrete_gpu(state: &StartMenuState, item_id: &str, is_container: bool) -> bool {
+    !is_container
+        && state.has_discrete_gpu()
+        && state
+            .launcher
+            .menu_tree
+            .get(item_id)
+            .is_some_and(|entry| entry.kind == MenuKind::App)
+}
+
 fn populate_context_menu(
     menu: rune_kit::Menu,
     state: &StartMenuState,
@@ -100,6 +110,7 @@ fn populate_context_menu(
         .menu_tree
         .get(&item_id)
         .is_some_and(|entry| entry.kind == MenuKind::App && !entry.app_id.trim().is_empty());
+    let show_discrete_gpu = can_launch_on_discrete_gpu(state, &item_id, ctx.is_container);
     let open_label = if ctx.is_container { "Open" } else { "Launch" };
 
     match ctx.origin {
@@ -108,15 +119,29 @@ fn populate_context_menu(
             if is_customizable_app {
                 m = m.item(customize_action(item_id.clone()));
             }
-            m.separator().item(launch_action(item_id, open_label))
+            add_launch_items(m.separator(), item_id, open_label, show_discrete_gpu)
         }
         ContextMenuOrigin::PinnedTile { .. } => {
-            let mut m = menu.item(launch_action(item_id.clone(), open_label));
+            let mut m = add_launch_items(menu, item_id.clone(), open_label, show_discrete_gpu);
             if is_customizable_app {
                 m = m.item(customize_action(item_id.clone()));
             }
             m.separator().item(pin_action(item_id, label, true))
         }
+    }
+}
+
+fn add_launch_items(
+    menu: rune_kit::Menu,
+    item_id: String,
+    open_label: &'static str,
+    show_discrete_gpu: bool,
+) -> rune_kit::Menu {
+    let m = menu.item(launch_action(item_id.clone(), open_label));
+    if show_discrete_gpu {
+        m.item(launch_discrete_gpu_action(item_id))
+    } else {
+        m
     }
 }
 
@@ -161,5 +186,15 @@ fn launch_action(launch_id: String, open_label: &'static str) -> KitMenuItem {
             let shift_held = tx.mods().shift;
             s.close_context_menu_with_tx(Some(tx));
             s.activate_item_by_id_with_shift(&launch_id, shift_held, Some(tx));
+        })
+}
+
+fn launch_discrete_gpu_action(launch_id: String) -> KitMenuItem {
+    KitMenuItem::new("Launch on Discrete GPU")
+        .key("ctx-launch-dgpu")
+        .icon(icons::icon(IconName::Zap))
+        .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            s.close_context_menu_with_tx(Some(tx));
+            s.launch_item_on_discrete_gpu(&launch_id, Some(tx));
         })
 }

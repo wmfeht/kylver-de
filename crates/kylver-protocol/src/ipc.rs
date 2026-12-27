@@ -10,16 +10,22 @@ use std::time::Duration;
 
 use kylver_tokens::{
     AccelProfile, ClickMethod, DEFAULT_CURSOR_SIZE, DEFAULT_REPEAT_DELAY_MS, DEFAULT_REPEAT_RATE,
-    ScrollMethod, TapButtonMap, ThemeTone,
+    GpuConfig, ScrollMethod, TapButtonMap, ThemeTone,
 };
 pub use kylver_tokens::{WallpaperFit, WallpaperMode, WorkspaceSwitchingMode};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod broker;
+mod gpu;
 mod hdr;
 mod listener;
 mod rules;
+
+pub use self::gpu::{
+    GpuRole, GpuSummary, build_gpu_offload_env, pci_bus_id_to_dri_prime,
+    resolve_discrete_gpu_offload_env, select_secondary_gpu,
+};
 
 pub use self::hdr::{
     CalibrationPatchEncoding, HdrCommand, HdrPopoverAction, HdrPopoverStateSnapshot,
@@ -1182,6 +1188,7 @@ pub enum ControlRequest {
     Rules {
         command: RuleCommand,
     },
+    SetGpuConfig(GpuConfig),
     Quit,
 }
 
@@ -1242,6 +1249,10 @@ pub struct WorkspaceSnapshot {
     pub active: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub urgent: bool,
+}
+
+const fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 const fn is_zero_usize(value: &usize) -> bool {
@@ -1399,6 +1410,10 @@ pub struct OutputSummary {
     pub exclusive_zones: Option<[i32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usable_bounds_logical: Option<[i32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_pci_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub direct_scanout_hits: u64,
 }
 
 impl Default for OutputSummary {
@@ -1446,6 +1461,8 @@ impl Default for OutputSummary {
             hdr_revert_remaining_secs: None,
             exclusive_zones: None,
             usable_bounds_logical: None,
+            gpu_pci_slot: None,
+            direct_scanout_hits: 0,
         }
     }
 }
@@ -1699,6 +1716,10 @@ pub struct CompositorSnapshot {
     pub keyboard_locks: KeyboardLockState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wayland_inhibitors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<GpuSummary>,
+    #[serde(default, skip_serializing_if = "GpuConfig::is_default")]
+    pub gpu_config: GpuConfig,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1785,6 +1806,8 @@ impl Default for CompositorSnapshot {
             input: InputSnapshot::default(),
             keyboard_locks: KeyboardLockState::default(),
             wayland_inhibitors: Vec::new(),
+            gpus: Vec::new(),
+            gpu_config: GpuConfig::default(),
         }
     }
 }

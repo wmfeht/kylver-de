@@ -91,6 +91,8 @@ pub(super) fn displays() -> DisplaysSnapshot {
             device: Some("amdgpu_bl0".to_owned()),
         },
         ddc_brightness,
+        gpus: Vec::new(),
+        gpu_config: kylver_tokens::GpuConfig::default(),
     }
 }
 

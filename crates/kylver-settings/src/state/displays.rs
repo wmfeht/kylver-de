@@ -800,6 +800,13 @@ impl SettingsState {
         });
         self.record_display_update(result, |displays, updated| displays.night_light = updated);
     }
+
+    pub fn set_gpu_config(&mut self, config: kylver_tokens::GpuConfig) {
+        let result = self.host.set_gpu_config(config).inspect_err(|err| {
+            tracing::warn!(error = %err, "kylver-settings GPU config update failed");
+        });
+        self.record_display_update(result, |displays, updated| displays.gpu_config = updated);
+    }
 }
 
 fn prune_settled_hdr_outputs(

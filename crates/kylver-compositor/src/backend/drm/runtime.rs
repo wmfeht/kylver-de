@@ -347,6 +347,7 @@ pub(super) struct DrmOutputSlot {
     pub(super) last_direct_scanout_format: Option<ScanoutFormatModifier>,
     pub(super) rejected_async_flip_formats: HashSet<ScanoutFormatModifier>,
     pub(super) scanout_stats: DirectScanoutStats,
+    pub(super) direct_scanout_hits: u64,
     pub(super) shader_ctm: Option<ColorTransformMatrix>,
     pub(super) has_ctm_color_override: bool,
     pub(super) last_night_light_sync: Option<(bool, u32)>,

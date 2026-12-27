@@ -321,6 +321,7 @@ pub(super) fn recover_secondary_gpu_device_lost(rt: &mut DrmRuntime, gpu_node: D
             active.presentation_tier = CrossGpuPresentationTier::CpuFallback;
         }
     }
+    super::gpu_telemetry::sync_gpu_telemetry(rt);
 }
 
 pub(super) fn render_composited_cross_gpu_frame_for_slot(

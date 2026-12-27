@@ -68,6 +68,7 @@ fn sample_app(desktop_id: &str, name: &str, exec: &str, keywords: &[&str]) -> De
         keywords: keywords.iter().map(|s| (*s).to_owned()).collect(),
         categories: vec!["Utility".to_owned()],
         terminal: false,
+        prefers_non_default_gpu: false,
         startup_wm_class: None,
         badge: AppBadge::None,
         desktop_file: PathBuf::from(format!("/usr/share/applications/{desktop_id}.desktop")),

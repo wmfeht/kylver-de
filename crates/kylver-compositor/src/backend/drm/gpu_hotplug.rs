@@ -498,6 +498,7 @@ fn register_and_activate_secondary_gpu(
         notify_secondary_gpu_outputs_reconciled(rt, gpu_node);
         refresh_drm_validator_snapshot(rt);
     }
+    super::gpu_telemetry::sync_gpu_telemetry(rt);
 }
 
 fn open_and_probe_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode, ctx: GpuEffectContext) {
@@ -517,6 +518,7 @@ fn open_and_probe_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode, ctx: Gpu
             if let Some(existing) = rt.gpus.get_mut(&gpu_node) {
                 existing.state = slot.state;
             }
+            super::gpu_telemetry::sync_gpu_telemetry(rt);
         }
         SecondaryOpenOutcome::Active {
             slot,
@@ -575,6 +577,7 @@ fn teardown_secondary_gpu_to_dormant(
     }
     refresh_drm_validator_snapshot(rt);
     super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
+    super::gpu_telemetry::sync_gpu_telemetry(rt);
 }
 
 fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
@@ -607,6 +610,7 @@ fn remove_secondary_gpu(rt: &mut DrmRuntime, gpu_node: DrmNode) {
     }
     refresh_drm_validator_snapshot(rt);
     super::dmabuf_feedback_sync::sync_allowed_secondary_scanout_formats(rt);
+    super::gpu_telemetry::sync_gpu_telemetry(rt);
 }
 
 fn handle_udev_changed(rt: &mut DrmRuntime, device_id: u64) {

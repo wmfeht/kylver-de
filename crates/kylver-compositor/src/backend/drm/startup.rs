@@ -844,6 +844,7 @@ fn prime_drm_runtime(rt: &mut DrmRuntime, signal_watcher: Arc<ShutdownSignalWatc
     flush_pending_drm_keyboard_leds(rt);
     sync_all_hw_cursors(rt);
     sync_drm_gamma_and_night_light(rt);
+    super::gpu_telemetry::sync_gpu_telemetry(rt);
 
     if let Some(sig) = signal_watcher.drain_signal() {
         info!(

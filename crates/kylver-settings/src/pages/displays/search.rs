@@ -3,7 +3,7 @@
 use kylver_protocol::ipc::OutputSummary;
 
 use super::{
-    arrangement, format_refresh_label, format_resolution_label, hdr, hdr_windows,
+    arrangement, format_refresh_label, format_resolution_label, gpu, hdr, hdr_windows,
     is_independent_output, lighting, selected, selected_display, wizard_active_on,
 };
 use crate::display_identity::{display_identities, format_display_label, output_matches_query};
@@ -19,6 +19,7 @@ fn always_visible_matches(
     arrangement::matches_query(state, sel, query)
         || lighting::brightness_matches_query(state, sel, query)
         || lighting::night_light_matches_query(state, query)
+        || gpu::matches_query(state, query)
         || hdr::capture_matches_query(query)
         || hdr_windows::matches_query(state, query)
 }

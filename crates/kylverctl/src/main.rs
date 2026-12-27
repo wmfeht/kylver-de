@@ -4,6 +4,7 @@ mod cli;
 mod doctor;
 mod drive;
 mod format;
+mod launch;
 #[cfg(test)]
 mod tests;
 
@@ -30,22 +31,7 @@ fn main() -> ExitCode {
 }
 
 fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
-    if let Command::Drive(options) = &cli.command {
-        return drive::execute(options, cli.socket.clone(), out, err);
-    }
-    if let Command::Doctor { strict, automation } = &cli.command {
-        let ctx = DoctorContext::from_env(cli.socket.clone());
-        let options = DoctorOptions {
-            strict: *strict,
-            automation: *automation,
-            json: cli.json,
-        };
-        return execute_doctor(&ctx, options, out, err);
-    }
-
-    if let Command::Hdr { command } = &cli.command
-        && let Some(code) = execute_hdr_calibration(command, cli, out, err)
-    {
+    if let Some(code) = execute_local_command(cli, out, err) {
         return code;
     }
 
@@ -75,6 +61,30 @@ fn execute(cli: &Cli, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
     }
 
     emit_ipc_response(&request, &response, cli.json, &mut IoStreams { out, err })
+}
+
+fn execute_local_command(
+    cli: &Cli,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Option<ExitCode> {
+    match &cli.command {
+        Command::Drive(options) => Some(drive::execute(options, cli.socket.clone(), out, err)),
+        Command::Launch(options) => {
+            Some(launch::execute(options, &cli.socket_path(), cli.json, err))
+        }
+        Command::Doctor { strict, automation } => {
+            let ctx = DoctorContext::from_env(cli.socket.clone());
+            let options = DoctorOptions {
+                strict: *strict,
+                automation: *automation,
+                json: cli.json,
+            };
+            Some(execute_doctor(&ctx, options, out, err))
+        }
+        Command::Hdr { command } => execute_hdr_calibration(command, cli, out, err),
+        _ => None,
+    }
 }
 
 struct IoStreams<'a, O: Write, E: Write> {

@@ -362,6 +362,7 @@ mod tests {
             keywords: vec!["workspace".to_owned()],
             categories: vec!["Development".to_owned()],
             terminal: false,
+            prefers_non_default_gpu: false,
             startup_wm_class: None,
             badge: AppBadge::None,
             desktop_file: PathBuf::from(format!("/usr/share/applications/{desktop_id}.desktop")),

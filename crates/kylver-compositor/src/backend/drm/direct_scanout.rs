@@ -896,6 +896,7 @@ fn finalize_direct_scanout_slot(
         receipts,
     ));
     slot.vblank_pending = true;
+    record_direct_scanout_hit(rt, slot);
     slot.last_frame_async_flip = done.was_async_flip;
     slot.async_flip_idle_cb.reset();
     slot.last_direct_scanout_format = Some(req.format);
@@ -914,4 +915,13 @@ fn finalize_direct_scanout_slot(
     slot.locked_frame_pending = false;
     slot.session_lock_frame_pending = false;
     slot.needs_redraw = false;
+}
+
+fn record_direct_scanout_hit(rt: &mut DrmRuntime, slot: &mut DrmOutputSlot) {
+    slot.direct_scanout_hits = slot.direct_scanout_hits.saturating_add(1);
+    super::gpu_telemetry::sync_output_direct_scanout_hits(
+        &mut rt.state,
+        slot.output_id,
+        slot.direct_scanout_hits,
+    );
 }

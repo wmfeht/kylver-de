@@ -195,6 +195,7 @@ fn sample_installed_app() -> kylver_services::DesktopApp {
         keywords: Vec::new(),
         categories: Vec::new(),
         terminal: true,
+        prefers_non_default_gpu: false,
         startup_wm_class: None,
         badge: kylver_services::AppBadge::None,
         desktop_file: std::path::PathBuf::from("/usr/share/applications/foot.desktop"),

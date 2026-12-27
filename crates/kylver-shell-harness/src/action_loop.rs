@@ -317,6 +317,7 @@ impl HarnessActionLoop {
             }
             SetKeyboardMode { .. }
             | LaunchApp { .. }
+            | LaunchAppOnDiscreteGpu { .. }
             | OpenFile(_)
             | RemoveRecentFile(_)
             | AnnotateScreenshot(_)
@@ -408,9 +409,11 @@ fn action_to_json(action: &ShellAction) -> Value {
         } => {
             json!({ "kind": "PasteToWindow", "window_id": window_id, "entry_id": entry_id })
         }
-        launch @ (LaunchApp { .. } | OpenFile(_) | RemoveRecentFile(_) | AnnotateScreenshot(_)) => {
-            file_action_json(launch)
-        }
+        launch @ (LaunchApp { .. }
+        | LaunchAppOnDiscreteGpu { .. }
+        | OpenFile(_)
+        | RemoveRecentFile(_)
+        | AnnotateScreenshot(_)) => file_action_json(launch),
         pin @ (PinItem(_)
         | UnpinItem(_)
         | RestorePin(_)
@@ -742,6 +745,14 @@ fn file_action_json(action: &ShellAction) -> Value {
             desktop_id,
         } => {
             json!({ "kind": "LaunchApp", "program": program, "args": args, "terminal": terminal, "desktop_id": desktop_id })
+        }
+        ShellAction::LaunchAppOnDiscreteGpu {
+            program,
+            args,
+            terminal,
+            desktop_id,
+        } => {
+            json!({ "kind": "LaunchAppOnDiscreteGpu", "program": program, "args": args, "terminal": terminal, "desktop_id": desktop_id })
         }
         ShellAction::OpenFile(path) => json!({ "kind": "OpenFile", "path": path }),
         ShellAction::RemoveRecentFile(path) => json!({ "kind": "RemoveRecentFile", "path": path }),

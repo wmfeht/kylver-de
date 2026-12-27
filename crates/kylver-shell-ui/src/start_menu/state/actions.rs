@@ -389,7 +389,7 @@ impl StartMenuState {
         }
     }
 
-    fn dispatch_and_dismiss(&mut self, action: ShellAction, tx: Option<&mut Tx>) {
+    pub(super) fn dispatch_and_dismiss(&mut self, action: ShellAction, tx: Option<&mut Tx>) {
         self.queue_action(action);
         self.dismiss(tx);
     }

@@ -2,7 +2,8 @@
 
 use kylver_luau::{DefaultValue, FocusPolicy, KeybindCategory, SettingFieldSchema, validate_chord};
 use kylver_protocol::ipc::{
-    CalibrationPatchEncoding, InputDeviceSummary, NightLightSnapshot, OutputSummary, WindowSummary,
+    CalibrationPatchEncoding, GpuSummary, InputDeviceSummary, NightLightSnapshot, OutputSummary,
+    WindowSummary,
 };
 use kylver_services::calibration::{ArgyllToolStatus, CcssEntry, SensorProbeResult};
 use kylver_services::{
@@ -13,7 +14,7 @@ use kylver_tokens::hdr::{
     CaptureHdrConfig, HdrDefaultsConfig, HdrPreset, OutputHdrConfig, ResolvedWindowHdr,
     WindowHdrRule, builtin_hdr_presets,
 };
-use kylver_tokens::{InputConfig, SemanticTokens, ThemeCatalogInfo};
+use kylver_tokens::{GpuConfig, InputConfig, SemanticTokens, ThemeCatalogInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -534,6 +535,10 @@ pub struct DisplaysSnapshot {
     pub backlight: BacklightStatus,
     #[serde(default)]
     pub ddc_brightness: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub gpus: Vec<GpuSummary>,
+    #[serde(default)]
+    pub gpu_config: GpuConfig,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

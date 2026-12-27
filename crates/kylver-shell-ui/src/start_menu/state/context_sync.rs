@@ -48,6 +48,7 @@ impl StartMenuState {
             snapshot.config.launcher.clone(),
         );
         state.active_theme_name = active_theme_slug_from_snapshot(snapshot);
+        state.gpus = snapshot.compositor.raw().gpus.clone();
         state.power_confirm_overrides =
             power_confirm_extension_overrides(&snapshot.config.extensions);
         state.bar_top_inset = compute_bar_top_inset(snapshot);
@@ -154,6 +155,12 @@ impl StartMenuState {
     }
 
     fn sync_launcher(&mut self, snap: &ShellSnapshot, changes: &mut Changes) {
+        let next_gpus = snap.compositor.raw().gpus.as_slice();
+        if self.gpus.as_slice() != next_gpus {
+            self.gpus = next_gpus.to_vec();
+            changes.dismiss_menu = true;
+            changes.redraw = true;
+        }
         let next_shortcut = resolve_launcher_shortcut(&snap.keybinds);
         if self.launcher_shortcut != next_shortcut {
             self.launcher_shortcut = next_shortcut;

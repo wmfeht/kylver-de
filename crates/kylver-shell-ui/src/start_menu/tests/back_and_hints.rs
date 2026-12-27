@@ -87,6 +87,7 @@ fn menu_item(id: &str, parent: &str, label: &str, kind: MenuKind) -> MenuItem {
         action_kind: LauncherActionKind::None,
         aliases: Vec::new(),
         search_terms: Vec::new(),
+        prefers_non_default_gpu: false,
         order: 0,
     }
 }

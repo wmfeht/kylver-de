@@ -31,6 +31,7 @@ fn sample_foot_app() -> DesktopApp {
         keywords: Vec::new(),
         categories: Vec::new(),
         terminal: true,
+        prefers_non_default_gpu: false,
         startup_wm_class: None,
         badge: AppBadge::None,
         desktop_file: PathBuf::from("/usr/share/applications/foot.desktop"),

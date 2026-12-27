@@ -418,6 +418,7 @@ fn make_test_app(id: &str, name: &str, exec: &str) -> crate::DesktopApp {
         keywords: Vec::new(),
         categories: Vec::new(),
         terminal: false,
+        prefers_non_default_gpu: false,
         startup_wm_class: None,
         badge: crate::AppBadge::None,
         desktop_file: PathBuf::from(format!("/usr/share/applications/{id}.desktop")),

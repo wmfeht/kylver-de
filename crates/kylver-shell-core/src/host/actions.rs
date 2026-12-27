@@ -29,17 +29,9 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.request_action_panel_visibility(&id, visible)
             }
             SetKeyboardMode { id, mode } => self.set_keyboard_mode(&id, mode),
-            LaunchApp {
-                program,
-                args,
-                terminal,
-                desktop_id,
-            } => self.launch_app(super::launcher::LaunchAppRequest {
-                program,
-                args,
-                terminal,
-                desktop_id,
-            }),
+            launch @ (LaunchApp { .. } | LaunchAppOnDiscreteGpu { .. }) => {
+                self.dispatch_launch_action(launch)
+            }
             file @ (OpenFile(_) | RemoveRecentFile(_)) => self.file_action(file),
             AnnotateScreenshot(path) => self.annotate_screenshot(path),
             pin @ (PinItem(_)
@@ -303,5 +295,32 @@ impl<T: HostTransport> HostRuntime<T> {
         self.notified_launcher_conflict_keys
             .retain(|key| active_keys.contains(key));
         self.launcher_provider_diagnostics = diagnostics;
+    }
+
+    fn dispatch_launch_action(&mut self, action: ShellAction) {
+        let (program, args, terminal, desktop_id, discrete_gpu) = match action {
+            ShellAction::LaunchApp {
+                program,
+                args,
+                terminal,
+                desktop_id,
+            } => (program, args, terminal, desktop_id, false),
+            ShellAction::LaunchAppOnDiscreteGpu {
+                program,
+                args,
+                terminal,
+                desktop_id,
+            } => (program, args, terminal, desktop_id, true),
+            _ => return,
+        };
+        self.launch_app_with_gpu(
+            super::launcher::LaunchAppRequest {
+                program,
+                args,
+                terminal,
+                desktop_id,
+            },
+            discrete_gpu,
+        );
     }
 }
