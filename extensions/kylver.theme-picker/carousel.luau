@@ -37,31 +37,38 @@ local function compute_metrics(modal_ctx: any)
 	local narrow = mon_w < 680
 	local show_footer = not (compact and font_scale > 1.8)
 
-	local pad_h = if narrow then 10 else 16
-	local pad_top = if compact then 8 else 16
-	local pad_bottom = if compact then 8 else 14
-	local layout_gap = if compact then 6 else 12
-	local filter_h = (if compact then 12 else 16) + math.ceil(20 * font_scale)
+	local pad_h = if narrow then 10 else 20
+	local pad_top = if compact then 8 else 18
+	local pad_bottom = if compact then 8 else 16
+	local layout_gap = if compact then 6 else 14
+	local nav_btn_w = if narrow then 28 else 48
+	local nav_btn_h = if narrow then 44 else 64
+	local nav_gap = if narrow then 6 else 12
+	local side_chrome = pad_h + nav_btn_w + nav_gap
+	local filter_h = (if compact then 12 else 22) + math.ceil(22 * font_scale)
 	local rail_h = math.max(DOT_TARGET_SIZE, math.ceil(16 * font_scale))
-	local footer_h = if show_footer then math.max(28, math.ceil(22 * font_scale) + 8) else 0
+	local footer_h = if show_footer then math.max(32, math.ceil(26 * font_scale) + 6) else 0
 	local sep_h = if show_footer then 1 else 0
 	local gap_count = if show_footer then 4 else 2
 	local chrome_h = pad_top + pad_bottom + filter_h + rail_h + sep_h + footer_h + gap_count * layout_gap
 
 	local stage_limit = math.floor(mon_h * 0.85) - chrome_h
-	local stage_w_max = math.floor(mon_w * 0.94)
-	local hero_w = math.min(math.clamp(math.floor(mon_w * 0.34), 400, 580), math.floor(stage_w_max * 0.8))
+	local panel_w_max = math.floor(mon_w * 0.94)
+	local stage_w_max = math.max(1, panel_w_max - 2 * side_chrome)
+	local hero_w = math.min(math.clamp(math.floor(mon_w * 0.34), 400, 580), math.floor(stage_w_max * 0.85))
 	local natural_h = math.floor(hero_w * 0.68)
-	local inset = math.clamp(math.floor((stage_limit - natural_h) / 3), 8, 24)
-	local hero_h = math.max(1, math.min(natural_h, stage_limit - 3 * inset))
-	local stage_w = math.min(stage_w_max, math.floor(hero_w * 2.55))
+	local inset = math.clamp(math.floor((stage_limit - natural_h) / 2), 10, 20)
+	local hero_h = math.max(1, math.min(natural_h, stage_limit - 2 * inset))
+	local stage_w = math.min(stage_w_max, math.floor(hero_w * 2.12))
+	local panel_w = stage_w + 2 * side_chrome
 
 	return {
 		hero_w = hero_w,
 		hero_h = hero_h,
+		panel_w = panel_w,
 		stage_w = stage_w,
-		stage_h = hero_h + 3 * inset,
-		inner_w = math.max(1, stage_w - 2 * pad_h),
+		stage_h = hero_h + 2 * inset,
+		inner_w = math.max(1, panel_w - 2 * pad_h),
 		inset = inset,
 		pad_h = pad_h,
 		pad_top = pad_top,
@@ -72,8 +79,10 @@ local function compute_metrics(modal_ctx: any)
 		footer_h = footer_h,
 		show_footer = show_footer,
 		font_scale = font_scale,
-		nav_btn_w = if narrow then 28 else 40,
-		nav_btn_h = if narrow then 44 else 56,
+		nav_btn_w = nav_btn_w,
+		nav_btn_h = nav_btn_h,
+		nav_gap = nav_gap,
+		nav_icon_size = if narrow then 16 else 20,
 	}
 end
 
@@ -86,9 +95,9 @@ local function card_transform(delta: number, metrics: Metrics): CardTransform
 
 	local tx = 0
 	if abs_d == 1 then
-		tx = sign * hero_w * 0.64
+		tx = sign * hero_w * 0.58
 	elseif abs_d >= 2 then
-		tx = sign * (hero_w * 0.64 + (abs_d - 1) * hero_w * 0.44)
+		tx = sign * (hero_w * 0.58 + (abs_d - 1) * hero_w * 0.32)
 	end
 
 	local ty = 0
@@ -185,7 +194,7 @@ local function render_search_bar(state: ThemePickerState, metrics: Metrics, moda
 					key = "theme-filter-text",
 					max_width = text_max_w,
 					ellipsize = true,
-					font_size = 13,
+					font_size = 14,
 					font_weight = "medium",
 					color = "text.strong",
 				}),
@@ -202,8 +211,8 @@ local function render_search_bar(state: ThemePickerState, metrics: Metrics, moda
 			children,
 			ui.box({
 				key = "theme-filter-clear",
-				width = 26,
-				height = 26,
+				width = 28,
+				height = 28,
 				radius = clear_radius,
 				align = "center",
 				justify = "center",
@@ -213,7 +222,7 @@ local function render_search_bar(state: ThemePickerState, metrics: Metrics, moda
 			}, {
 				ui.icon({
 					name = "close",
-					size = 14,
+					size = 15,
 					color = "text.base",
 				}),
 			})
@@ -226,7 +235,7 @@ local function render_search_bar(state: ThemePickerState, metrics: Metrics, moda
 				flex = 1,
 				min_width = 0,
 				ellipsize = true,
-				font_size = 13,
+				font_size = 14,
 				color = "text.muted",
 			})
 		)
@@ -236,7 +245,7 @@ local function render_search_bar(state: ThemePickerState, metrics: Metrics, moda
 		key = "theme-filter-pill",
 		width = metrics.inner_w,
 		height = metrics.filter_h,
-		padding = { v = 0, h = 14 },
+		padding = { v = 0, h = 16 },
 		gap = 10,
 		align = "center",
 		bg = "surface.deep",
@@ -252,15 +261,11 @@ local function render_nav_button(
 	tooltip: string,
 	action_id: string,
 	enabled: boolean,
-	x: number,
 	metrics: Metrics,
 	corner_radius: number
 ): ViewNode
-	local y = metrics.inset + math.floor((metrics.hero_h - metrics.nav_btn_h) * 0.5)
 	local props: ContainerProps = {
 		key = key,
-		x = x,
-		y = y,
 		width = metrics.nav_btn_w,
 		height = metrics.nav_btn_h,
 		radius = resolve_radius(corner_radius, 8),
@@ -270,7 +275,6 @@ local function render_nav_button(
 		opacity = if enabled then 1.0 else 0.45,
 		align = "center",
 		justify = "center",
-		z_index = 150,
 	}
 	if enabled then
 		props.hover_bg = "hover"
@@ -280,7 +284,7 @@ local function render_nav_button(
 	return ui.box(props, {
 		ui.icon({
 			name = icon_name,
-			size = 18,
+			size = metrics.nav_icon_size,
 			color = if enabled then "text.strong" else "text.muted",
 		}),
 	})
@@ -407,12 +411,12 @@ local function render_keycap(
 	if type(cap_icon) == "string" and cap_icon ~= "" then
 		child = ui.icon({
 			name = cap_icon,
-			size = math.min(16, math.ceil(12 * font_scale)),
+			size = math.min(18, math.ceil(14 * font_scale)),
 			color = "text.strong",
 		})
 	else
 		child = ui.text(cap_label or "", {
-			font_size = 11,
+			font_size = 12,
 			font_weight = "medium",
 			color = "text.strong",
 		})
@@ -422,10 +426,10 @@ local function render_keycap(
 		bg = "surface.deep",
 		border_width = 1,
 		border_color = "text.muted",
-		radius = resolve_radius(corner_radius, 4),
-		min_width = math.ceil(24 * font_scale),
-		height = math.ceil(22 * font_scale),
-		padding = { h = 7, v = 1 },
+		radius = resolve_radius(corner_radius, 5),
+		min_width = math.ceil(28 * font_scale),
+		height = math.ceil(26 * font_scale),
+		padding = { h = 8, v = 2 },
 		align = "center",
 		justify = "center",
 	}, { child })
@@ -490,7 +494,7 @@ end
 local function render_empty_state(state: ThemePickerState, metrics: Metrics, corner_radius: number): ViewNode
 	local has_query = state.filter ~= ""
 	local empty_msg = if has_query then "No matching themes" else "No themes found"
-	local empty_w = math.min(360, math.max(200, metrics.inner_w - 2 * metrics.nav_btn_w - 24))
+	local empty_w = math.min(360, math.max(200, metrics.stage_w - 24))
 	local empty_h = math.min(148, math.max(96, metrics.stage_h - 16))
 	local children: { ViewNode } = {
 		ui.text(empty_msg, {
@@ -519,6 +523,8 @@ local function render_empty_state(state: ThemePickerState, metrics: Metrics, cor
 				key = "theme-empty-clear",
 				label = "Clear search",
 				variant = "default",
+				border_width = 1,
+				border_color = "text.muted",
 				on_press = "clear_filter",
 			})
 		)
@@ -543,6 +549,7 @@ end
 function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 	local metrics = compute_metrics(modal_ctx)
 	local hero_w, hero_h = metrics.hero_w, metrics.hero_h
+	local panel_w = metrics.panel_w
 	local stage_w, stage_h = metrics.stage_w, metrics.stage_h
 	state.last_hero_w = hero_w
 
@@ -572,7 +579,7 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 		table.insert(stage_children, render_empty_state(state, metrics, corner_radius))
 	end
 
-	local fade = math.min(96, math.floor((stage_w - hero_w) / 2))
+	local fade = math.min(40, math.floor((stage_w - hero_w) / 2))
 	local stage_el = ui.stack({
 		key = "theme-carousel-stage",
 		width = stage_w,
@@ -584,45 +591,46 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 		on_drag = "carousel_drag",
 	}, stage_children)
 
-	local wrap_children: { ViewNode } = {}
+	local stage_wrap_children: { ViewNode } = {}
 	if state.diffuse_backdrop ~= false and total > 0 then
-		table.insert(wrap_children, render_diffuse_backdrop(metrics, modal_ctx))
+		table.insert(stage_wrap_children, render_diffuse_backdrop(metrics, modal_ctx))
 	end
-	table.insert(wrap_children, stage_el)
-	table.insert(
-		wrap_children,
-		render_nav_button(
-			"theme-nav-prev",
-			"chevron-left",
-			"Previous theme",
-			"prev_card",
-			total > 0 and selected > 1,
-			metrics.pad_h,
-			metrics,
-			corner_radius
-		)
-	)
-	table.insert(
-		wrap_children,
-		render_nav_button(
-			"theme-nav-next",
-			"chevron-right",
-			"Next theme",
-			"next_card",
-			total > 0 and selected < total,
-			stage_w - metrics.pad_h - metrics.nav_btn_w,
-			metrics,
-			corner_radius
-		)
-	)
+	table.insert(stage_wrap_children, stage_el)
 
 	local column_children: { ViewNode } = {
 		render_search_bar(state, metrics, modal_ctx),
-		ui.stack({
+		ui.row({
 			key = "theme-carousel-stage-wrap",
-			width = stage_w,
+			width = metrics.inner_w,
 			height = stage_h,
-		}, wrap_children),
+			gap = metrics.nav_gap,
+			align = "center",
+			justify = "space-between",
+		}, {
+			render_nav_button(
+				"theme-nav-prev",
+				"chevron-left",
+				"Previous theme",
+				"prev_card",
+				total > 0 and selected > 1,
+				metrics,
+				corner_radius
+			),
+			ui.stack({
+				key = "theme-carousel-viewport",
+				width = stage_w,
+				height = stage_h,
+			}, stage_wrap_children),
+			render_nav_button(
+				"theme-nav-next",
+				"chevron-right",
+				"Next theme",
+				"next_card",
+				total > 0 and selected < total,
+				metrics,
+				corner_radius
+			),
+		}),
 		render_dot_rail(state, metrics, modal_ctx),
 	}
 
@@ -642,8 +650,8 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 	local root_children: { ViewNode } = {
 		ui.col({
 			key = "theme-picker-layout",
-			width = stage_w,
-			padding = { top = metrics.pad_top, right = 0, bottom = metrics.pad_bottom, left = 0 },
+			width = panel_w,
+			padding = { top = metrics.pad_top, right = metrics.pad_h, bottom = metrics.pad_bottom, left = metrics.pad_h },
 			align = "center",
 			justify = "center",
 			gap = metrics.layout_gap,
@@ -661,7 +669,7 @@ function Carousel.render(state: ThemePickerState, modal_ctx: any): ViewNode
 			root_children,
 			ui.box({
 				key = "theme-delete-overlay",
-				width = stage_w,
+				width = panel_w,
 				height = stage_h,
 				align = "center",
 				justify = "center",

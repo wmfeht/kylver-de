@@ -19,12 +19,13 @@ struct TooltipAnchorCacheInner {
     tick: u64,
     entries: HashMap<String, (LogicalRect, u64)>,
     // The bar has one pointer. Retain only its surface-qualified key and last published text.
-    hovered: Option<BarHover>,
+    hovered: Option<ActiveHover>,
 }
 
 #[derive(Debug)]
-struct BarHover {
+struct ActiveHover {
     key: String,
+    owner: String,
     text: String,
     updates: ShellDispatcher,
 }
@@ -32,7 +33,8 @@ struct BarHover {
 #[derive(Debug)]
 pub struct TooltipAnchorCache {
     inner: Mutex<TooltipAnchorCacheInner>,
-    bar_dispatcher: Option<ShellDispatcher>,
+    dispatcher: Option<ShellDispatcher>,
+    sync_text_updates: bool,
 }
 
 impl Default for TooltipAnchorCache {
@@ -51,23 +53,48 @@ impl TooltipAnchorCache {
                 entries: HashMap::new(),
                 hovered: None,
             }),
-            bar_dispatcher: None,
+            dispatcher: None,
+            sync_text_updates: false,
         }
     }
 
     pub(crate) fn for_bar(dispatcher: ShellDispatcher) -> Self {
         Self {
-            bar_dispatcher: Some(dispatcher),
+            dispatcher: Some(dispatcher),
+            sync_text_updates: true,
             ..Self::default()
         }
     }
 
-    fn record_hover(&self, host: &mut impl LuauHostTarget, key: &str, tip: Option<&str>) {
-        let Some(dispatcher) = &self.bar_dispatcher else {
+    pub(crate) fn for_panel(dispatcher: ShellDispatcher) -> Self {
+        Self {
+            dispatcher: Some(dispatcher),
+            sync_text_updates: false,
+            ..Self::default()
+        }
+    }
+
+    fn has_hover(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .hovered
+            .is_some()
+    }
+
+    fn record_hover(
+        &self,
+        host: &mut impl LuauHostTarget,
+        target: (&str, &str),
+        tip: Option<&str>,
+    ) {
+        let (key, owner) = target;
+        let Some(dispatcher) = &self.dispatcher else {
             return;
         };
-        let entered = tip.map(|text| BarHover {
+        let entered = tip.map(|text| ActiveHover {
             key: key.to_owned(),
+            owner: owner.to_owned(),
             text: text.to_owned(),
             updates: host.bar_tooltip_updates(dispatcher.clone()),
         });
@@ -79,6 +106,25 @@ impl TooltipAnchorCache {
             inner.hovered = Some(entered);
         } else if inner.hovered.as_ref().is_some_and(|hover| hover.key == key) {
             inner.hovered = None;
+        }
+    }
+
+    fn clear_hovered_key(&self, key: &str) {
+        let expired = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.hovered.as_ref().is_some_and(|hover| hover.key == key) {
+                inner.hovered.take()
+            } else {
+                None
+            }
+        };
+        if let Some(hover) = expired {
+            hover.updates.dispatch(ShellAction::HideTooltip {
+                owner: Some(hover.owner),
+            });
         }
     }
 
@@ -106,6 +152,9 @@ impl TooltipAnchorCache {
         let (Some(hover), Some(text)) = (&mut inner.hovered, tip) else {
             return (rect, None);
         };
+        if !self.sync_text_updates {
+            return (rect, None);
+        }
         if hover.key != key || hover.text == text {
             return (rect, None);
         }
@@ -147,12 +196,19 @@ impl TooltipAnchorCache {
     }
 
     pub fn clear(&self) {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.entries.clear();
-        inner.hovered = None;
+        let expired = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.entries.clear();
+            inner.hovered.take()
+        };
+        if let Some(hover) = expired {
+            hover.updates.dispatch(ShellAction::HideTooltip {
+                owner: Some(hover.owner),
+            });
+        }
     }
 
     #[must_use]
@@ -323,6 +379,17 @@ impl TooltipAnchor {
     }
 }
 
+fn clear_lost_tooltip(ctx: &RenderViewCtx<'_>, node_owner_key: &str) {
+    let Some(cache) = &ctx.tooltip_anchors else {
+        return;
+    };
+    if !cache.has_hover() {
+        return;
+    }
+    let cache_key = ctx.anchor_transform().cache_key(node_owner_key);
+    cache.clear_hovered_key(&cache_key);
+}
+
 pub(super) fn attach_hover_and_tooltip<S: LuauHostTarget>(
     node_el: El,
     events: &ActionBinding,
@@ -336,6 +403,10 @@ pub(super) fn attach_hover_and_tooltip<S: LuauHostTarget>(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let hover_action = events.on_hover_change.clone();
+
+    if tooltip.is_none() {
+        clear_lost_tooltip(ctx, node_owner_key);
+    }
 
     if tooltip.is_none() && hover_action.is_none() {
         return node_el;
@@ -357,7 +428,7 @@ pub(super) fn attach_hover_and_tooltip<S: LuauHostTarget>(
         if let Some((tip, anchor)) = &tooltip {
             anchor
                 .cache
-                .record_hover(s, &anchor.cache_key, hovered.then_some(tip));
+                .record_hover(s, (&anchor.cache_key, &owner_key), hovered.then_some(tip));
             s.emit_shell_action(anchor.action(&owner_key, tip, hovered));
         }
 

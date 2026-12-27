@@ -38,6 +38,7 @@ enum Part {
     FilterClear,
     NavPrev,
     NavNext,
+    Stage,
     DotRail,
     CountLabel,
     FooterHints,
@@ -55,6 +56,7 @@ impl Part {
             Self::FilterClear => "filter-clear",
             Self::NavPrev => "nav-prev",
             Self::NavNext => "nav-next",
+            Self::Stage => "carousel-stage",
             Self::DotRail => "dot-rail",
             Self::CountLabel => "count-label",
             Self::FooterHints => "footer-hints",
@@ -175,6 +177,34 @@ fn assert_contained(outer: [f32; 4], inner: [f32; 4], part: Part) {
     );
 }
 
+fn assert_initial_layout(els: &[ElementInfo], frame: [f32; 4], spec: FontSpec) {
+    assert_eq!(
+        text_under(els, Part::FilterPlaceholder),
+        "Type to search themes"
+    );
+    assert!(!has_el(els, Part::FilterClear));
+    assert_eq!(text_under(els, Part::CountLabel), "1 of 7");
+    assert_eq!(text_under(els, Part::HintEscape), "EscCancel");
+    assert_eq!(dot_count(els), 7, "{}: expected 7 dots", spec.tag);
+    for part in [
+        Part::FilterPill,
+        Part::NavPrev,
+        Part::NavNext,
+        Part::Stage,
+        Part::DotRail,
+        Part::FooterHints,
+    ] {
+        assert_contained(frame, find_el(els, part).rect, part);
+    }
+    let prev = find_el(els, Part::NavPrev).rect;
+    let stage = find_el(els, Part::Stage).rect;
+    let next = find_el(els, Part::NavNext).rect;
+    assert!(
+        prev[0] + prev[2] <= stage[0] && stage[0] + stage[2] <= next[0],
+        "nav buttons must stay clear of carousel stage: prev={prev:?} stage={stage:?} next={next:?}"
+    );
+}
+
 fn verify_spec(spec: FontSpec) {
     let mut h = picker_harness((1440.0, 900.0), spec);
     h.hub()
@@ -187,23 +217,7 @@ fn verify_spec(spec: FontSpec) {
 
     let els = h.elements();
     let frame = h.element_rect(FRAME).expect("modal frame rect");
-    assert_eq!(
-        text_under(&els, Part::FilterPlaceholder),
-        "Type to search themes"
-    );
-    assert!(!has_el(&els, Part::FilterClear));
-    assert_eq!(text_under(&els, Part::CountLabel), "1 of 7");
-    assert_eq!(text_under(&els, Part::HintEscape), "EscCancel");
-    assert_eq!(dot_count(&els), 7, "{}: expected 7 dots", spec.tag);
-    for part in [
-        Part::FilterPill,
-        Part::NavPrev,
-        Part::NavNext,
-        Part::DotRail,
-        Part::FooterHints,
-    ] {
-        assert_contained(frame, find_el(&els, part).rect, part);
-    }
+    assert_initial_layout(&els, frame, spec);
     let default_img = render_image(&h);
     assert_no_default_focus_ring(&default_img);
     snap_if_requested(&default_img, &format!("{}-default.png", spec.tag));
@@ -211,7 +225,15 @@ fn verify_spec(spec: FontSpec) {
     click_part(&mut h, Part::NavNext);
     assert_eq!(text_under(&h.elements(), Part::CountLabel), "2 of 7");
     click_part(&mut h, Part::NavPrev);
-    assert_eq!(text_under(&h.elements(), Part::CountLabel), "1 of 7");
+    let after_prev = h.elements();
+    assert_eq!(text_under(&after_prev, Part::CountLabel), "1 of 7");
+    assert!(
+        !after_prev
+            .iter()
+            .any(|el| !el.exiting && el.key.as_deref() == Some("harness-tooltip")),
+        "{}: stale tooltip remained visible after nav-prev became disabled",
+        spec.tag
+    );
 
     type_query(&mut h, "dark");
     let filtered = h.elements();

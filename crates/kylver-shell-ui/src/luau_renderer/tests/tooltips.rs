@@ -453,3 +453,97 @@ fn tooltip_anchor_cache_lru_preserves_active_widgets_under_capacity_pressure() {
         assert_eq!(cache.get(key), expected);
     }
 }
+
+struct DisableTooltipState {
+    enabled: bool,
+    sink: Arc<RecordingSink>,
+    tooltip_anchors: Arc<TooltipAnchorCache>,
+    actions: Vec<ShellAction>,
+}
+
+impl LuauHostTarget for DisableTooltipState {
+    fn emit_shell_action(&mut self, action: ShellAction) {
+        self.actions.push(action);
+    }
+}
+
+fn disable_tooltip_runtime(
+    tooltip_anchors: Arc<TooltipAnchorCache>,
+) -> CpuPanelRuntime<DisableTooltipState> {
+    let state = DisableTooltipState {
+        enabled: true,
+        sink: Arc::new(RecordingSink::default()),
+        tooltip_anchors,
+        actions: Vec::new(),
+    };
+    CpuPanelRuntime::new(
+        "test-disable-tooltip",
+        state,
+        |s: &DisableTooltipState, _cx| {
+            let look = KylverLook::default();
+            let ctx = RenderViewCtx::panel(
+                &look,
+                "kylver.theme-picker",
+                Arc::clone(&s.sink) as Arc<dyn LuauActionSink>,
+            )
+            .with_tooltip_anchors(Arc::clone(&s.tooltip_anchors));
+            let tooltip = s.enabled.then(|| "Previous theme".to_owned());
+            let node = ViewNode::Box {
+                props: NodeProps {
+                    style: NodeStyle {
+                        width: Some(48.0),
+                        height: Some(64.0),
+                        ..NodeStyle::default()
+                    },
+                    events: ActionBinding {
+                        key: Some("theme-nav-prev".to_owned()),
+                        tooltip,
+                        ..ActionBinding::default()
+                    },
+                },
+                children: Vec::new(),
+            };
+            render_view_node_for::<DisableTooltipState>(&node, &ctx)
+        },
+        (160.0, 120.0),
+        1.0,
+    )
+    .expect("create disable tooltip runtime")
+}
+
+#[test]
+fn hovered_tooltip_clears_immediately_when_control_loses_tooltip_while_stationary() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cache = Arc::new(TooltipAnchorCache::for_panel(ShellDispatcher::from_mpsc(
+        tx,
+    )));
+    let mut rt = disable_tooltip_runtime(cache);
+    settle_layout(&mut rt);
+
+    rt.pointer_move(24.0, 32.0);
+    let _ = rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("hover frame");
+    let shown = tooltip(&rt.runtime().state.actions).expect("expected ShowTooltip");
+    assert_eq!(shown.owner, "luau:kylver.theme-picker:theme-nav-prev");
+    assert_eq!(shown.text, "Previous theme");
+    assert!(rx.try_recv().is_err());
+
+    let _ = rt.update_state(|s, _tx| {
+        s.actions.clear();
+        s.enabled = false;
+        true
+    });
+    let _ = rt
+        .step_frame(1.0 / 60.0, Default::default())
+        .expect("rebuild after disabling button");
+
+    let dispatched: Vec<ShellAction> = rx.try_iter().collect();
+    assert_eq!(
+        dispatched,
+        vec![ShellAction::HideTooltip {
+            owner: Some("luau:kylver.theme-picker:theme-nav-prev".to_owned()),
+        }],
+        "disabling a hovered button must immediately emit HideTooltip under a stationary pointer"
+    );
+}
