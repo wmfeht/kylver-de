@@ -143,6 +143,7 @@ define_icons! {
     Crop = "crop" => lucide_svg!(r#"<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>"#),
     Square = "square" => lucide_svg!(r#"<rect width="16" height="16" x="4" y="4" rx="2"/>"#),
     Image = "image" => lucide_svg!(r#"<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>"#),
+    ImagePlus = "image-plus" => lucide_svg!(r#"<path d="M16 5h6"/><path d="M19 2v6"/><path d="M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/><circle cx="9" cy="9" r="2"/>"#),
 
     // Window & chrome
     AppWindow = "app-window" => lucide_svg!(r#"<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M10 4v4"/><path d="M2 8h20"/><path d="M6 4v4"/>"#),
@@ -758,6 +759,7 @@ mod tests {
             (IconName::Blocks, "blocks"),
             (IconName::Puzzle, "puzzle"),
             (IconName::PackagePlus, "package-plus"),
+            (IconName::ImagePlus, "image-plus"),
             (IconName::Trash, "trash"),
             (IconName::Refresh, "refresh"),
             (IconName::Play, "play"),
@@ -782,6 +784,11 @@ mod tests {
         assert!(
             grip_cov.iter().any(|&px| px > 0),
             "grip-vertical icon must rasterize non-empty coverage"
+        );
+        let img_plus_cov = rune::text::icon_coverage(icon(IconName::ImagePlus), 24);
+        assert!(
+            img_plus_cov.iter().any(|&px| px > 0),
+            "image-plus icon must rasterize non-empty coverage"
         );
     }
 

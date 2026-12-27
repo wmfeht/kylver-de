@@ -442,91 +442,196 @@ local function render_mode_controls(state: WallpaperPickerState, modal_ctx: any,
 	}, rows)
 end
 
+local DEFAULT_WALLPAPER_DIR_HINT = "~/.config/kylver/wallpapers"
+
+local function empty_state_copy(can_choose: boolean, can_open: boolean): (string, string)
+	if not can_choose and not can_open then
+		return "No wallpaper folders configured",
+			"File actions unavailable. Add an image to this folder and reopen the picker."
+	elseif can_choose and can_open then
+		return "Wallpaper folder is empty", "Choose an image or add one to this folder."
+	elseif can_open then
+		return "Wallpaper folder is empty",
+			"Image picker unavailable. Open this folder to add an image, or add one and reopen the picker."
+	else
+		return "Wallpaper folder is empty",
+			"Folder opening unavailable. Choose an image to add it to your wallpaper folder."
+	end
+end
+
+local function build_empty_footer_buttons(can_choose: boolean, can_open: boolean): { any }
+	local buttons: { any } = {
+		ui.button({
+			key = "wp-empty-close",
+			label = "Close",
+			variant = "default",
+			bg = "surface.bar",
+			color = "text.strong",
+			border_width = 1,
+			border_color = "text.muted",
+			min_width = 76,
+			on_press = "close_picker",
+		}),
+	}
+	if can_open then
+		local open_primary = not can_choose
+		table.insert(
+			buttons,
+			ui.button({
+				key = "wp-empty-open-folder",
+				label = "Open Folder",
+				icon = "folder-open",
+				variant = if open_primary then "primary" else "default",
+				bg = if open_primary then "surface.accent" else "surface.bar",
+				color = if open_primary then "text.inverse" else "text.strong",
+				border_width = if open_primary then nil else 1,
+				border_color = if open_primary then nil else "text.muted",
+				on_press = "open_folder",
+			})
+		)
+	end
+	if can_choose then
+		table.insert(
+			buttons,
+			ui.button({
+				key = "wp-empty-choose",
+				label = "Choose Image",
+				icon = "image-plus",
+				variant = "primary",
+				bg = "surface.accent",
+				color = "text.inverse",
+				on_press = "choose_image",
+			})
+		)
+	end
+	return buttons
+end
+
+local function render_empty_state(state: WallpaperPickerState, modal_ctx: any, mon_w: number): any
+	local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
+		then modal_ctx.corner_radius
+		else 10
+	local font_scale = positive(modal_ctx.font_scale, 1.0)
+	local can_choose = state.can_choose_image
+	local can_open = state.can_open_folder
+	local title, copy = empty_state_copy(can_choose, can_open)
+	local hint_dirs = if #state.user_wallpaper_dirs > 0
+		then state.user_wallpaper_dirs
+		else state.wallpaper_dirs
+	local hint_text = if #hint_dirs > 0
+		then table.concat(hint_dirs, "\n")
+		else DEFAULT_WALLPAPER_DIR_HINT
+	local max_card_w = math.floor(mon_w * 0.94)
+	local card_w = math.min(math.round(440 * math.max(1.0, font_scale)), max_card_w)
+
+	local body = ui.col({
+		key = "wp-empty-body",
+		padding = { top = 20, right = 21, bottom = 20, left = 21 },
+		gap = 16,
+		align = "stretch",
+	}, {
+		ui.col({
+			key = "wp-empty-header",
+			gap = 6,
+			align = "stretch",
+		}, {
+			ui.text(title, {
+				key = "wp-empty-label",
+				font_size = 15,
+				font_weight = "bold",
+				color = "text.strong",
+				align = "left",
+				wrap = true,
+			}),
+			ui.text(copy, {
+				key = "wp-empty-copy",
+				wrap = true,
+				font_size = 13,
+				color = "text.base",
+				align = "left",
+			}),
+		}),
+		ui.row({
+			key = "wp-empty-path-box",
+			bg = "surface.deep",
+			border_width = 1,
+			border_color = "text.muted",
+			radius = resolve_radius(corner_radius, 8),
+			padding = { v = 10, h = 12 },
+			gap = 8,
+			align = "center",
+		}, {
+			ui.icon({
+				key = "wp-empty-path-icon",
+				name = "folder",
+				size = 16,
+				color = "text.muted",
+			}),
+			ui.text(hint_text, {
+				key = "wp-empty-hint",
+				wrap = true,
+				flex = 1,
+				min_width = 0,
+				font_size = 13,
+				color = "text.base",
+				align = "left",
+			}),
+		}),
+	})
+
+	local card_r = resolve_radius(corner_radius, 12)
+	local footer_r = math.max(0, card_r - 1)
+	local footer_buttons = build_empty_footer_buttons(can_choose, can_open)
+	local min_row_w = (if #footer_buttons == 3 then 390 elseif #footer_buttons == 2 then 250 else 110) * font_scale
+		+ 44
+	local footer = if card_w >= min_row_w
+		then ui.row({
+			key = "wp-empty-actions",
+			bg = "surface.bar",
+			corners = { 0, 0, footer_r, footer_r },
+			padding = { top = 14, right = 21, bottom = 13, left = 21 },
+			gap = 8,
+			align = "center",
+			justify = "end",
+		}, footer_buttons)
+		else ui.col({
+			key = "wp-empty-actions",
+			bg = "surface.bar",
+			corners = { 0, 0, footer_r, footer_r },
+			padding = { top = 14, right = 21, bottom = 13, left = 21 },
+			gap = 8,
+			align = "end",
+		}, footer_buttons)
+
+	return ui.col({
+		key = "wp-empty-state",
+		width = card_w,
+		max_width = max_card_w,
+		padding = 1,
+		align = "stretch",
+		bg = "surface.base",
+		border_width = 1,
+		border_color = "text.muted",
+		backdrop_blur = 14,
+		radius = card_r,
+		surface_effects = "panel",
+	}, {
+		body,
+		ui.box({
+			key = "wp-empty-divider",
+			height = 1,
+			bg = "border.base",
+		}),
+		footer,
+	})
+end
+
 function Carousel.render(state: WallpaperPickerState, modal_ctx: any): any
 	local mon_w = positive(modal_ctx.monitor_width, 1920)
 	local total = #state.wallpapers
 
 	if total == 0 then
-		local corner_radius: number = if type(modal_ctx.corner_radius) == "number"
-			then modal_ctx.corner_radius
-			else 10
-		local hint_dirs = if #state.user_wallpaper_dirs > 0
-			then state.user_wallpaper_dirs
-			else state.wallpaper_dirs
-		local hint_text = if #hint_dirs > 0
-			then "Add images to:\n" .. table.concat(hint_dirs, "\n")
-			else "No wallpaper folders configured."
-		local empty_children: { any } = {
-			ui.text("No wallpapers found", {
-				key = "wp-empty-label",
-				font_size = 15,
-				font_weight = "semibold",
-				color = "text.strong",
-				align = "center",
-			}),
-			ui.text(hint_text, {
-				key = "wp-empty-hint",
-				wrap = true,
-				font_size = 12,
-				color = "text.muted",
-				align = "center",
-			}),
-		}
-		local action_buttons: { any } = {}
-		if state.can_choose_image then
-			table.insert(
-				action_buttons,
-				ui.button({
-					key = "wp-empty-choose",
-					label = "Choose Image",
-					variant = "primary",
-					on_press = "choose_image",
-				})
-			)
-		end
-		if state.can_open_folder then
-			table.insert(
-				action_buttons,
-				ui.button({
-					key = "wp-empty-open-folder",
-					label = "Open Folder",
-					variant = if state.can_choose_image then "default" else "primary",
-					on_press = "open_folder",
-				})
-			)
-		end
-		if #action_buttons > 0 then
-			table.insert(
-				empty_children,
-				ui.row({
-					key = "wp-empty-actions",
-					gap = 8,
-					align = "center",
-					justify = "center",
-				}, action_buttons)
-			)
-		end
-		table.insert(
-			empty_children,
-			ui.button({
-				key = "wp-empty-close",
-				label = "Close",
-				variant = "ghost",
-				on_press = "close_picker",
-			})
-		)
-		return ui.col({
-			key = "wp-empty-state",
-			max_width = math.floor(mon_w * 0.94),
-			padding = { v = 22, h = 28 },
-			gap = 10,
-			align = "center",
-			justify = "center",
-			bg = "surface.base",
-			backdrop_blur = 14,
-			radius = resolve_radius(corner_radius, 12),
-			surface_effects = "panel",
-		}, empty_children)
+		return render_empty_state(state, modal_ctx, mon_w)
 	end
 
 	local output_extra_h = output_strip_extra_height(output_strip_kind(state))
