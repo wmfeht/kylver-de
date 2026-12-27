@@ -2,9 +2,9 @@
 -- SPDX-License-Identifier: MIT
 
 local MODAL_ID = "kylver.portal-picker"
-local BODY_PAD_V = 14
+local BODY_PAD_V = 12
 local BODY_PAD_H = 16
-local CHROME_PAD_V = 12
+local CHROME_PAD_V = 10
 local CHROME_PAD_H = 16
 local GRID_COLUMNS = 2
 local GRID_GAP = 12
@@ -864,13 +864,14 @@ local function render_tab_item(
 	label: string,
 	icon_name: string,
 	active: boolean,
-	tab_width: number
+	tab_width: number,
+	corners: { tl: number?, tr: number?, br: number?, bl: number? }
 ): ViewNode
 	local fg = if active then "text.accent" else "text.base"
 	local tab_inner = ui.row({
 		key = "portal-source-tabs-inner-" .. kind,
 		width = tab_width,
-		padding = { v = 8, h = 10 },
+		padding = { v = 5, h = 10 },
 		gap = 6,
 		align = "center",
 		justify = "center",
@@ -895,6 +896,8 @@ local function render_tab_item(
 		width = tab_width,
 		bg = if active then "accent.bg" else "transparent",
 		hover_bg = "hover",
+		corners = corners,
+		clip = true,
 		a11y_label = label,
 		on_press = ui.action("switch_tab", { value = kind }),
 	}, {
@@ -1041,8 +1044,8 @@ local function render_candidate_card(
 			key = "portal-thumb-fallback:" .. cand.id,
 			width = inner_w,
 			min_height = card_height,
-			padding = { v = 16, h = 12 },
-			gap = 8,
+			padding = { v = 12, h = 12 },
+			gap = 6,
 			align = "center",
 			justify = "center",
 		}, center_children)
@@ -1154,7 +1157,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 
 	local requester_id = if state.app_id ~= "" then state.app_id else "Unknown application"
 	local tabs = state.allow_monitors and state.allow_windows
-	local header_h = math.max(44, math.ceil(22 * scale) + 2 * CHROME_PAD_V)
+	local header_h = math.max(40, math.ceil(22 * scale) + 2 * CHROME_PAD_V)
 	local requester_h = estimate_requester_height(requester_id, content_width, scale)
 	local monitors, windows = selected_by_kind(state)
 	local show_summary = state.multiple and (#monitors + #windows > 0)
@@ -1165,16 +1168,16 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	end
 	local stack_footer = width < 420 * scale
 	local footer_h = if stack_footer
-		then math.max(88, 32 + math.ceil(20 * scale) + 10 + 2 * CHROME_PAD_V)
-		else math.max(52, 32 + 2 * CHROME_PAD_V)
+		then math.max(84, 32 + math.ceil(20 * scale) + 10 + 2 * CHROME_PAD_V)
+		else math.max(48, 32 + 2 * CHROME_PAD_V)
 	local fixed = header_h + 1 + 2 * BODY_PAD_V + requester_h + SECTION_GAP
-		+ (if tabs then math.ceil(18 * scale) + 18 + SECTION_GAP else 0)
+		+ (if tabs then math.ceil(18 * scale) + 14 + SECTION_GAP else 0)
 		+ (if show_summary then summary_height + SECTION_GAP else 0)
 		+ (if state.allow_persist then 30 + SECTION_GAP else 0)
 		+ 1 + footer_h
 	local grid_height = math.clamp(outer_h - fixed, 64, 420)
 	local card_width = math.floor((content_width - GRID_GAP) / GRID_COLUMNS)
-	local card_height = math.min(112, math.max(88, math.floor(grid_height)))
+	local card_height = math.min(90, math.max(80, math.floor(grid_height)))
 	local thumb_width = math.max(24, card_width - 2 * CARD_PAD - 2)
 	local thumb_height = math.min(math.ceil(thumb_width * 9 / 16), math.max(16, grid_height - 26 - math.ceil(28 * scale)))
 
@@ -1234,11 +1237,13 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		local tab_inner_w = math.max(80, content_width - 2)
 		local mon_tab_w = math.floor(tab_inner_w / 2)
 		local win_tab_w = tab_inner_w - mon_tab_w
+		local inner_tab_radius = math.max(0, tab_radius - 1)
 		table.insert(
 			body_children,
 			ui.row({
 				key = "portal-source-tabs",
 				width = content_width,
+				padding = 1,
 				bg = chrome_bg,
 				radius = tab_radius,
 				clip = true,
@@ -1250,14 +1255,16 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 					"Monitors (" .. tostring(mon_count) .. ")",
 					"monitor",
 					state.active_tab == "monitor",
-					mon_tab_w
+					mon_tab_w,
+					{ tl = inner_tab_radius, tr = 0, br = 0, bl = inner_tab_radius }
 				),
 				render_tab_item(
 					"window",
 					"Windows (" .. tostring(win_count) .. ")",
 					"app-window",
 					state.active_tab == "window",
-					win_tab_w
+					win_tab_w,
+					{ tl = 0, tr = inner_tab_radius, br = inner_tab_radius, bl = 0 }
 				),
 			})
 		)

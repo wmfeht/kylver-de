@@ -421,7 +421,7 @@ fn assert_card_offscreen(elements: &[ElementInfo], name: &str) {
 
 #[test]
 fn mixed_selection_summary_stays_visible_and_removes_offscreen_display() {
-    let mut h = picker();
+    let mut h = picker_at((1440.0, 680.0), 1.0);
     let mut reply = h.hub().portal_picker().enqueue_test_request(request(true));
     h.trigger_event("portal.changed", json!({}));
     h.press_key(Key::Text(" ".into()));
@@ -761,6 +761,68 @@ fn assert_case_layout_and_copy(
     }
 }
 
+fn color_dist(a: [u8; 3], b: [u8; 3]) -> u32 {
+    a.into_iter()
+        .zip(b)
+        .map(|(x, y)| u32::from(x.abs_diff(y)))
+        .sum()
+}
+
+fn assert_bar_span_unclipped(
+    image: &image::RgbImage,
+    bar_rect: [f32; 4],
+    accent: [u8; 3],
+    case: &LongRequesterCase<'_>,
+) {
+    let inset = if case.expect_square { 0 } else { 6 };
+    let y0 = bar_rect[1].round() as u32;
+    let y1 = y0 + 1;
+    let x_start = bar_rect[0].ceil() as u32 + inset;
+    let x_end = (bar_rect[0] + bar_rect[2]).floor() as u32 - inset;
+    for x in x_start..x_end {
+        let p0 = image.get_pixel(x, y0).0;
+        let p1 = image.get_pixel(x, y1).0;
+        let below = image.get_pixel(x, y1 + 1).0;
+        assert!(
+            color_dist(p0, accent) <= 8
+                && color_dist(p1, accent) <= 8
+                && color_dist(below, accent) >= 60,
+            "{}: active tab bar mismatch at x={x} (y0={p0:?}, y1={p1:?}, below={below:?}, expected {accent:?})",
+            case.tag
+        );
+    }
+}
+
+fn assert_active_tab_accent_bar(
+    image: &image::RgbImage,
+    elements: &[ElementInfo],
+    case: &LongRequesterCase<'_>,
+) {
+    let tab_kind = if case.windows_tab {
+        "window"
+    } else {
+        "monitor"
+    };
+    let bar = element(elements, &format!("source-tabs-bar-{tab_kind}"));
+    assert_inside(bar, element(elements, "source-tabs"));
+    assert!(
+        (bar.rect[3] - 2.0).abs() <= 0.5,
+        "{}: active tab bar height {:?} != 2.0",
+        case.tag,
+        bar.rect[3]
+    );
+    let y0 = bar.rect[1].round() as u32;
+    let mid_x = (bar.rect[0] + bar.rect[2] * 0.5) as u32;
+    let accent = image.get_pixel(mid_x, y0).0;
+    let above_bg = image.get_pixel(mid_x, y0.saturating_sub(6)).0;
+    assert!(
+        color_dist(accent, above_bg) >= 60,
+        "{}: active tab bar {accent:?} lacks contrast against {above_bg:?}",
+        case.tag
+    );
+    assert_bar_span_unclipped(image, bar.rect, accent, case);
+}
+
 fn assert_case_contrast_and_shape(
     image: &image::RgbImage,
     elements: &[ElementInfo],
@@ -768,6 +830,7 @@ fn assert_case_contrast_and_shape(
     case: &LongRequesterCase<'_>,
 ) {
     assert_no_rune_default_focus_blue(image, case.tag);
+    assert_active_tab_accent_bar(image, elements, case);
     for name in [
         "title",
         "requester-label",
@@ -872,4 +935,29 @@ fn long_requester_id_stays_separate_wraps_and_passes_shape_and_contrast() {
     for case in LONG_REQUESTER_CASES {
         verify_long_requester_case(case);
     }
+}
+
+#[test]
+fn check_badge_does_not_shift_when_keyboard_focus_moves() {
+    let mut h = picker();
+    h.trigger_event("portal.changed", json!(request(false)));
+    h.advance(SETTLE);
+    h.press_key(Key::Text(" ".into()));
+    h.advance(SETTLE);
+    let focused_els = h.elements();
+    let card_focused = element(&focused_els, "card:desktop").rect;
+    let check_focused = element(&focused_els, "card-check:desktop").rect;
+
+    h.press_key(Key::Right);
+    h.advance(SETTLE);
+    let unfocused_els = h.elements();
+    let card_unfocused = element(&unfocused_els, "card:desktop").rect;
+    let check_unfocused = element(&unfocused_els, "card-check:desktop").rect;
+
+    let dx_focused = check_focused[0] - card_focused[0];
+    let dx_unfocused = check_unfocused[0] - card_unfocused[0];
+    assert!(
+        (dx_focused - dx_unfocused).abs() <= 0.1,
+        "check badge shifted horizontally on focus change: focused={dx_focused} (card={card_focused:?}, check={check_focused:?}), unfocused={dx_unfocused} (card={card_unfocused:?}, check={check_unfocused:?})"
+    );
 }
