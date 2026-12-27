@@ -20,7 +20,11 @@ pub fn resolve_color(token: &str, look: &KylverLook) -> Color {
     }
 
     let c = &look.kit.c;
-    match trimmed.to_ascii_lowercase().as_str() {
+    let key = trimmed.to_ascii_lowercase();
+    if let Some(auth_color) = super::auth_palette::resolve_auth_color(&key, look) {
+        return auth_color;
+    }
+    match key.as_str() {
         "transparent" | "none" => Color::TRANSPARENT,
         "white" => Color::WHITE,
         "black" => Color::BLACK,

@@ -228,6 +228,8 @@ impl Leaf<'_> {
         Ok(ViewNode::Dropdown {
             props,
             label: self.field("label").opt_string()?,
+            icon: self.field("icon").opt_string()?,
+            icon_color: self.field("icon_color").opt_string()?,
             selected: self.field("selected").opt_string()?,
             options: lower_choice_options(self.table, self.node_path)?,
             placeholder: self.field("placeholder").opt_string()?,

@@ -10,7 +10,7 @@ use kylver_services::ServiceSlice;
 use kylver_shell_core::{
     ActiveModalState, ComponentHost, KeyboardMode, LUAU_MODAL_SURFACE_ID, LogicalRect,
     PanelBlurRect, PanelRole, ShellAction, ShellComponent, ShellDispatcher, SurfaceContext,
-    SurfaceLayer, SurfacePlacement, SurfaceSpec,
+    SurfaceLayer, SurfacePlacement, SurfaceSpec, resolve_modal_xkb_layout,
 };
 use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
 
@@ -36,6 +36,8 @@ struct CachedModalContext {
     corner_radius: f32,
     reduce_motion: bool,
     is_light: bool,
+    caps_lock: bool,
+    xkb_layout: String,
     focused_window_id: Option<u64>,
 }
 
@@ -50,9 +52,15 @@ impl Default for CachedModalContext {
             corner_radius: 10.0,
             reduce_motion: false,
             is_light: false,
+            caps_lock: false,
+            xkb_layout: "US".to_owned(),
             focused_window_id: None,
         }
     }
+}
+
+fn modal_xkb_layout(snap: &kylver_services::ShellSnapshot) -> String {
+    resolve_modal_xkb_layout(&snap.compositor.raw().input.keyboard)
 }
 
 pub struct LuauModalSurface {
@@ -147,6 +155,8 @@ impl LuauModalSurface {
         cached.corner_radius = panel_style.corner_radius;
         cached.reduce_motion = !look.animations;
         cached.is_light = ctx.snapshot.theme.tokens.is_light;
+        cached.caps_lock = ctx.snapshot.compositor.raw().keyboard_locks.caps_lock;
+        cached.xkb_layout = modal_xkb_layout(&ctx.snapshot);
         cached.focused_window_id = ctx.snapshot.compositor.raw().focused_window_id;
     }
 
@@ -381,6 +391,8 @@ impl ShellComponent for LuauModalSurface {
             reduce_motion: !look.animations,
             is_light: ctx.snapshot.theme.tokens.is_light,
             emoji_font: kylver_kit::fonts::has_emoji_font(),
+            caps_lock: ctx.snapshot.compositor.raw().keyboard_locks.caps_lock,
+            xkb_layout: modal_xkb_layout(&ctx.snapshot),
             args: modal.args.clone(),
             open_generation: self.open_generation,
         };

@@ -63,7 +63,7 @@ pub use hot_reload::{
 };
 use modal_cache::ModalRegistryCache;
 pub use notifications_bridge::dispatch_notification_invocation;
-pub use overlays::{ActiveModal, ActiveModalState};
+pub use overlays::{ActiveModal, ActiveModalState, resolve_modal_xkb_layout};
 use paths::resolve_host_xdg_paths;
 pub(crate) use service_events::fan_out_event as fan_out_bar_event;
 pub use service_events::{

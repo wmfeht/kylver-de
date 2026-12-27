@@ -18,6 +18,26 @@ use crate::surface::{
     DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, ShellAction, bar_edge_span, base_bar_thickness,
 };
 
+#[must_use]
+pub fn resolve_modal_xkb_layout(kb: &kylver_protocol::ipc::KeyboardLayoutSnapshot) -> String {
+    let short = kb.active_short_code.trim();
+    if !short.is_empty() {
+        return short.to_owned();
+    }
+    if let Some(entry) = kb
+        .layouts
+        .iter()
+        .find(|item| item.index == kb.active_index)
+        .or_else(|| kb.layouts.get(kb.active_index as usize))
+    {
+        let entry_short = entry.short_code.trim();
+        if !entry_short.is_empty() {
+            return entry_short.to_owned();
+        }
+    }
+    "US".to_owned()
+}
+
 fn popup_monitor_size(output: &kylver_protocol::ipc::OutputSummary) -> (f32, f32) {
     let scale = if output.scale_120 > 0 {
         output.scale_120 as f32 / 120.0

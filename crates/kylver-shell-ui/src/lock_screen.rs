@@ -24,6 +24,7 @@ pub use card::{AUTH_CARD_WIDTH, AVATAR_SIZE_PX, PASSWORD_FIELD_HEIGHT};
 pub use palette::{
     LockScreenPalette, MIN_LOCK_CONTRAST_RATIO, composite_srgb_over, linear_contrast_ratio,
 };
+pub(crate) use palette::{MIN_LOCK_TEXT_CONTRAST_RATIO, ensure_hue_contrast};
 
 use card::{AuthCardStyle, build_auth_card, xkb_layout_label};
 use palette::InkQuery;

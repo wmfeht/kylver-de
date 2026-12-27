@@ -585,7 +585,7 @@ fn card_modals_with_intrinsic_and_explicit_sizes_are_centered_vertically_and_hor
     // Explicit-width + auto-height bundled card modals must honor explicit widths and center
     // both horizontally and vertically according to their intrinsic content heights.
     for (modal_id, expected_w) in [
-        ("kylver.polkit", 420.0_f32),
+        ("kylver.polkit", 500.0_f32),
         ("kylver.emojis", 480.0),
         ("kylver.portal-picker", 560.0),
         ("kylver.clipboard", 760.0),

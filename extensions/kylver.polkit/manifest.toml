@@ -8,13 +8,14 @@ capabilities = ["polkit", "ui", "ipc"]
 
 [modal]
 placement = "center"
-width = 420.0
+width = 500.0
 max_width_fraction = 0.90
-max_height_fraction = 0.80
+max_height_fraction = 0.90
 keys = "exclusive"
 backdrop_dim = true
 dismiss_on_outside_click = false
 dismiss_on_escape = false
 chrome = "card"
+card_padding = 0.0
 preload_on_start = false
 commands = ["polkit"]

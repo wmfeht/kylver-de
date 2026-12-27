@@ -146,6 +146,10 @@ pub struct ModalCtx {
     pub is_light: bool,
     #[serde(default = "ModalCtx::default_emoji_font")]
     pub emoji_font: bool,
+    #[serde(default)]
+    pub caps_lock: bool,
+    #[serde(default)]
+    pub xkb_layout: String,
     pub open_generation: u64,
     #[serde(default)]
     pub args: serde_json::Value,
@@ -169,6 +173,8 @@ impl Default for ModalCtx {
             reduce_motion: false,
             is_light: false,
             emoji_font: Self::default_emoji_font(),
+            caps_lock: false,
+            xkb_layout: String::new(),
             open_generation: 0,
             args: serde_json::Value::Null,
         }

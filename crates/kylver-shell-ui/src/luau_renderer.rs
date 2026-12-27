@@ -13,6 +13,7 @@ use rune::{El, el, spacer, text};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+mod auth_palette;
 mod bar_button;
 mod buttons;
 mod canvas;
