@@ -430,7 +430,7 @@ function Panel.render(
 				width = 36,
 				height = 36,
 				padding = 0,
-				font_size = 17,
+				font_size = 20,
 				variant = "ghost",
 				disabled = not can_prev,
 				tooltip = "Previous",
@@ -441,9 +441,9 @@ function Panel.render(
 				a11y_label = toggle_label,
 				label = "",
 				icon = if playing then "󰏤" else "󰐊",
-				width = 44,
-				height = 38,
-				font_size = 19,
+				width = 48,
+				height = 36,
+				font_size = 22,
 				variant = "primary",
 				bg = if can_toggle then "accent" else nil,
 				color = if can_toggle then "text.inverse" else nil,
@@ -460,7 +460,7 @@ function Panel.render(
 				width = 36,
 				height = 36,
 				padding = 0,
-				font_size = 17,
+				font_size = 20,
 				variant = "ghost",
 				disabled = not can_next,
 				tooltip = "Next",
@@ -471,13 +471,6 @@ function Panel.render(
 
 	if #players > 1 then
 		table.insert(children, ui.separator({ key = "media-sources-sep" }))
-		table.insert(
-			children,
-			ui.section_header({
-				key = "media-sources-header",
-				title = "Sources",
-			})
-		)
 
 		local source_rows: { ViewNode } = {}
 		for _, player in ipairs(players) do
@@ -508,10 +501,20 @@ function Panel.render(
 		table.insert(
 			children,
 			ui.col({
-				key = "media-sources",
+				key = "media-sources-section",
 				width = inner_w,
-				gap = 2,
-			}, source_rows)
+				gap = 4,
+			}, {
+				ui.section_header({
+					key = "media-sources-header",
+					title = "Sources",
+				}),
+				ui.col({
+					key = "media-sources",
+					width = inner_w,
+					gap = 2,
+				}, source_rows),
+			})
 		)
 	end
 

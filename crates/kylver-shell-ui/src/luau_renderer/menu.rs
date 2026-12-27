@@ -221,11 +221,9 @@ impl DetailedRow<'_> {
             item = item.fill(look.fill.highlight);
         }
         if show_accent_bar {
-            item = item.child(
-                el().w(3.0)
-                    .corners([row_radius, 0.0, 0.0, row_radius])
-                    .fill(look.border_accent),
-            );
+            item = item
+                .clip_rounded(row_radius)
+                .child(el().w(3.0).fill(look.border_accent));
         }
         item.child(self.content(ctx, key, trailing_owned.as_deref()))
     }

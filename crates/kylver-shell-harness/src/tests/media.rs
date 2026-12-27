@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use kylver_shell_core::BarEdge;
 
@@ -51,6 +52,7 @@ fn media_panel_renders_distinct_rounded_inter_and_square_firacode_themes() {
         h.runtime.set_font_families(theme.sans, theme.mono);
         h.settle();
         assert!(h.click_key(BUTTON));
+        h.advance(Duration::from_millis(350));
         h.settle();
 
         let png = h.render_software_png().expect("render media panel png");
