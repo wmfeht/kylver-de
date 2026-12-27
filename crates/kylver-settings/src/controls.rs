@@ -450,6 +450,30 @@ impl FieldLabel {
     }
 }
 
+pub(crate) struct ApplyFieldSpec<'a> {
+    pub key: &'a str,
+    pub label: &'a str,
+    pub placeholder: &'a str,
+    pub current_value: &'a str,
+    pub min_width: f32,
+    pub trailing: Option<El>,
+}
+
+#[must_use]
+pub(crate) fn keyed_apply_text_field_flex(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: ApplyFieldSpec<'_>,
+    on_commit: impl Fn(&mut SettingsState, String, &mut Tx) + 'static,
+) -> El {
+    let fallback = TextEdit::new(spec.current_value);
+    let edit = state.text_edits.get(spec.key).unwrap_or(&fallback);
+    let field = FieldLabel::new(spec.key.to_owned(), spec.label.to_owned());
+    fields::TextField::flex(look, field, spec.placeholder.to_owned(), spec.min_width)
+        .trailing(spec.trailing)
+        .apply(edit, spec.current_value, on_commit)
+}
+
 #[must_use]
 #[expect(
     clippy::too_many_arguments,

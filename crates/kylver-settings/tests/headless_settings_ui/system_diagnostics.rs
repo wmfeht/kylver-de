@@ -223,3 +223,283 @@ fn assert_rendered_text(rt: &Panel, expected: &str) {
         "expected rendered text `{expected}`, got: {texts:?}"
     );
 }
+
+const EXPECTED_FALLBACK_HELP: &str = "Leave blank to use $VISUAL, then $EDITOR, then xdg-open.";
+const LONG_EDITOR_CMD: &str =
+    "/usr/local/bin/my-custom-editor --wait --reuse-window --profile=wayland-dev-environment";
+
+fn element_rect(rt: &Panel, key: &str, ctx: &str) -> [f32; 4] {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("{ctx}: missing element `{key}`"))
+        .rect
+}
+
+fn assert_contained_x(inner: [f32; 4], outer: [f32; 4], ctx: &str) {
+    let eps = 1.5;
+    assert!(
+        inner[0] >= outer[0] - eps && inner[0] + inner[2] <= outer[0] + outer[2] + eps,
+        "{ctx}: inner {inner:?} overflows outer {outer:?} horizontally"
+    );
+}
+
+fn assert_no_rect_overlap(a: [f32; 4], b: [f32; 4], ctx: &str) {
+    let eps = 1.0;
+    let sep = a[0] + a[2] <= b[0] + eps
+        || b[0] + b[2] <= a[0] + eps
+        || a[1] + a[3] <= b[1] + eps
+        || b[1] + b[3] <= a[1] + eps;
+    assert!(sep, "{ctx}: rects overlap: {a:?} vs {b:?}");
+}
+
+fn assert_below_rect(lower: [f32; 4], upper: [f32; 4], ctx: &str) {
+    assert!(
+        lower[1] >= upper[1] + upper[3] - 1.5,
+        "{ctx}: expected {lower:?} below {upper:?}"
+    );
+}
+
+fn assert_editor_row_layout(rt: &mut Panel, ctx: &str, expect_wide: bool, has_override: bool) {
+    let row = element_rect(rt, "settings-row-system-preferred-editor", ctx);
+    let title = element_rect(rt, "settings-row-title-system-preferred-editor", ctx);
+    let detected = element_rect(rt, "system-preferred-editor-detected", ctx);
+    let frame = element_rect(rt, "settings-text-system-preferred-editor-frame", ctx);
+    let apply = element_rect(rt, "settings-text-system-preferred-editor-apply", ctx);
+    let help = element_rect(rt, "system-preferred-editor-help", ctx);
+
+    for (name, rect) in [
+        ("title", title),
+        ("detected", detected),
+        ("frame", frame),
+        ("apply", apply),
+        ("help", help),
+    ] {
+        assert_contained_x(rect, row, &format!("{ctx} {name}"));
+    }
+    assert_no_rect_overlap(title, detected, &format!("{ctx} title vs detected"));
+    assert_below_rect(frame, title, &format!("{ctx} frame below title"));
+    assert_below_rect(frame, detected, &format!("{ctx} frame below detected"));
+    assert_below_rect(help, frame, &format!("{ctx} help below frame"));
+    assert_no_rect_overlap(frame, apply, &format!("{ctx} frame vs apply"));
+    assert_no_rect_overlap(help, frame, &format!("{ctx} help vs frame"));
+    assert_no_rect_overlap(help, apply, &format!("{ctx} help vs apply"));
+
+    let clear = has_override.then(|| {
+        let rect = element_rect(rt, "system-preferred-editor-clear", ctx);
+        assert_contained_x(rect, row, &format!("{ctx} clear"));
+        assert_no_rect_overlap(apply, rect, &format!("{ctx} apply vs clear"));
+        rect
+    });
+    if expect_wide {
+        assert_wide_editor_alignment(&[title, detected, frame, apply, help], clear, ctx);
+    } else if let Some(clear_rect) = clear {
+        assert_below_rect(help, clear_rect, &format!("{ctx} help below clear"));
+    }
+}
+
+fn assert_wide_editor_alignment(rects: &[[f32; 4]; 5], clear: Option<[f32; 4]>, ctx: &str) {
+    let [title, detected, frame, apply, help] = *rects;
+    assert!(
+        frame[2] > 600.0,
+        "{ctx}: expected expanded editor field > 600px, got {}",
+        frame[2]
+    );
+    assert!(
+        (title[0] - frame[0]).abs() <= 1.5,
+        "{ctx}: title left {} and frame left {} misaligned",
+        title[0],
+        frame[0]
+    );
+    assert!(
+        (help[0] - frame[0]).abs() <= 1.5,
+        "{ctx}: help left {} and frame left {} misaligned",
+        help[0],
+        frame[0]
+    );
+    let frame_cy = frame[1] + frame[3] * 0.5;
+    let apply_cy = apply[1] + apply[3] * 0.5;
+    assert!(
+        (frame_cy - apply_cy).abs() <= 1.5,
+        "{ctx}: frame center {frame_cy} and apply center {apply_cy} misaligned"
+    );
+    let right_edge = clear.map_or(apply[0] + apply[2], |c| {
+        let clear_cy = c[1] + c[3] * 0.5;
+        assert!(
+            (frame_cy - clear_cy).abs() <= 1.5,
+            "{ctx}: frame center {frame_cy} and clear center {clear_cy} misaligned"
+        );
+        c[0] + c[2]
+    });
+    assert!(
+        ((detected[0] + detected[2]) - right_edge).abs() <= 2.0,
+        "{ctx}: detected right {} misaligned with control right {right_edge}",
+        detected[0] + detected[2]
+    );
+}
+
+fn settle_frame(rt: &mut Panel, ctx: &str) {
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(rt, ctx);
+}
+
+#[test]
+fn issue_630_preferred_editor_empty_long_scaled_and_responsive() {
+    for (vp_label, size, expect_wide) in [
+        ("1440x900", (1440.0, 900.0), true),
+        ("879x640", (879.0, 640.0), false),
+        ("760x640", (760.0, 640.0), false),
+        ("620x560", (620.0, 560.0), false),
+    ] {
+        let (_host, mut rt) = open_page_at_size(SettingsPage::System, size);
+        let ctx = format!("{vp_label}/empty");
+        step_expect_frame(&mut rt, &ctx);
+        assert_rendered_text(&rt, "Detected: nvim (foot)");
+        assert_rendered_text(&rt, EXPECTED_FALLBACK_HELP);
+        let texts = rendered_texts(&rt);
+        assert!(
+            !texts.iter().any(|t| t.contains("Auto ($VISUAL")),
+            "{ctx}: old clipped placeholder must not render"
+        );
+        assert!(!has_element_key(&rt, "system-preferred-editor-clear"));
+        assert_editor_row_layout(&mut rt, &ctx, expect_wide, false);
+
+        let _ = rt.update_state(|s, _| {
+            s.set_preferred_editor(Some(LONG_EDITOR_CMD.to_owned()));
+            true
+        });
+        let long_ctx = format!("{vp_label}/long-cmd");
+        settle_frame(&mut rt, &long_ctx);
+        assert_rendered_text(&rt, &format!("Detected: {LONG_EDITOR_CMD}"));
+        assert_rendered_text(&rt, EXPECTED_FALLBACK_HELP);
+        assert!(has_element_key(&rt, "system-preferred-editor-clear"));
+        assert!(has_element_key(
+            &rt,
+            "settings-override-dot-system-preferred-editor"
+        ));
+        assert_editor_row_layout(&mut rt, &long_ctx, expect_wide, true);
+
+        let _ = rt.update_state(|_, tx| {
+            tx.scroll_into_view_in("settings-page-scroll", "system-preferred-editor-clear");
+            true
+        });
+        settle_frame(&mut rt, &format!("{long_ctx} scroll clear into view"));
+        click_control(&mut rt, "system-preferred-editor-clear", &long_ctx);
+        assert!(rt.inspect_state(|s| s.shell_config.general.editor.is_none()));
+        assert_rendered_text(&rt, "Detected: nvim (foot)");
+        assert!(!has_element_key(&rt, "system-preferred-editor-clear"));
+    }
+
+    for (vp_label, size) in [("760x640", (760.0, 640.0)), ("620x560", (620.0, 560.0))] {
+        let (_host, mut rt) = open_page_at_size(SettingsPage::System, size);
+        let _ = rt.update_state(|s, _| {
+            s.set_base_font_size(18.0);
+            true
+        });
+        let ctx = format!("{vp_label}/font-18");
+        settle_frame(&mut rt, &ctx);
+        assert_rendered_text(&rt, EXPECTED_FALLBACK_HELP);
+        assert_rendered_text(&rt, "Detected: nvim (foot)");
+        assert_editor_row_layout(&mut rt, &ctx, false, false);
+        let scaled_h = element_rect(&rt, "settings-text-system-preferred-editor-frame", &ctx)[3];
+        assert!(
+            scaled_h >= 32.0,
+            "{ctx}: scaled editor field must remain tall enough without clipping: {scaled_h}"
+        );
+    }
+}
+
+#[test]
+fn issue_630_preferred_editor_radii_and_contrast_across_presets() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::System, (1440.0, 900.0));
+    for (label, roundness, expected_r, sans, mono) in [
+        ("rounded-inter", 1.0_f32, 8.0_f32, "Inter", "Inter"),
+        (
+            "square-firacode",
+            0.0_f32,
+            0.0_f32,
+            "FiraCode Nerd Font",
+            "FiraCode Nerd Font",
+        ),
+        (
+            "sixty-percent",
+            0.6_f32,
+            4.8_f32,
+            "Inter",
+            "FiraCode Nerd Font",
+        ),
+    ] {
+        let _ = rt.update_state(|s, tx| {
+            s.patch_theme_tx(
+                ThemeOverride {
+                    roundness: Some(roundness),
+                    typography: Some(kylver_tokens::TypeOverride {
+                        sans: Some(sans.to_owned()),
+                        mono: Some(mono.to_owned()),
+                        ..kylver_tokens::TypeOverride::default()
+                    }),
+                    ..ThemeOverride::default()
+                },
+                tx,
+            );
+            true
+        });
+        step_expect_frame(&mut rt, label);
+        let actual_r = rt.inspect_state(|s| s.look.round(8.0));
+        assert!(
+            (actual_r - expected_r).abs() <= 0.01,
+            "{label}: expected look.round(8.0) == {expected_r}, got {actual_r}"
+        );
+        assert_editor_row_layout(&mut rt, label, true, false);
+    }
+
+    for preset in kylver_tokens::bundled_presets() {
+        let look = kylver_kit::KylverLook::from_tokens_with_focus(&preset, true);
+        let backdrop = kylver_settings::controls::card_surface(&look);
+        let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+        let surface = composite_over(backdrop, base_bg);
+        for preferred in [look.kit.c.text_muted, look.kit.c.text_strong] {
+            let ink = kylver_settings::controls::readable_body_ink(
+                &look,
+                backdrop,
+                rune::Color::TRANSPARENT,
+                preferred,
+            );
+            let ratio = contrast_ratio(composite_over(ink, surface), surface);
+            assert!(
+                ratio >= 4.5,
+                "{}: editor help/detected contrast {ratio:.2} < 4.5",
+                preset.name
+            );
+        }
+    }
+}
+
+fn composite_over(fg: rune::Color, bg: rune::Color) -> rune::Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    let blend = |f: f32, b: f32| {
+        let out = rune::color::srgb_encode(f.clamp(0.0, 1.0)) * a
+            + rune::color::srgb_encode(b.clamp(0.0, 1.0)) * (1.0 - a);
+        rune::color::srgb_decode(out)
+    };
+    rune::Color {
+        r: blend(fg.r, bg.r),
+        g: blend(fg.g, bg.g),
+        b: blend(fg.b, bg.b),
+        a: 1.0,
+    }
+}
+
+fn contrast_ratio(a: rune::Color, b: rune::Color) -> f32 {
+    let lum = |c: rune::Color| {
+        0.2126 * c.r.clamp(0.0, 1.0) + 0.7152 * c.g.clamp(0.0, 1.0) + 0.0722 * c.b.clamp(0.0, 1.0)
+    };
+    let (hi, lo) = {
+        let la = lum(a);
+        let lb = lum(b);
+        if la >= lb { (la, lb) } else { (lb, la) }
+    };
+    (hi + 0.05) / (lo + 0.05)
+}

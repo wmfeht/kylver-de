@@ -4,11 +4,12 @@ mod diagnostics;
 mod reset;
 
 use kylver_kit::{IconName, KylverLook};
-use rune::{El, col, el, row, text};
+use rune::{Color, El, Span, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, RowSpec, action_button, badge_pill, conflict_link_pill, group_card, icon_button,
-    keyed_apply_text_field, option_row, page_title_font, row_desc_font, section_heading,
+    ApplyFieldSpec, BadgeTone, action_button, badge_pill, card_surface, conflict_link_pill,
+    group_card, icon_button, keyed_apply_text_field_flex, option_row, page_title_font,
+    readable_body_ink, row_desc_font, row_title_font, section_heading,
 };
 use crate::host::{ExtensionHealth, ReloadAllReport, ReloadStatus};
 use crate::search::{SearchMeta, SearchQuery};
@@ -343,20 +344,130 @@ fn editor_reload_section(
     group_card(look, rows)
 }
 
+const PREFERRED_EDITOR_HELP: &str = "Leave blank to use $VISUAL, then $EDITOR, then xdg-open.";
+const PREFERRED_EDITOR_HELP_TOKENS: [&str; 3] = ["$VISUAL", "$EDITOR", "xdg-open"];
+
+fn emphasized_spans(body: &str, tokens: &[&str], color: Color) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut cursor = 0;
+    for token in tokens {
+        if let Some(rel) = body[cursor..].find(token) {
+            let start = cursor + rel;
+            let end = start + token.len();
+            let mut span = Span::new(start, end);
+            span.weight = Some(600.0);
+            span.color = Some(color);
+            spans.push(span);
+            cursor = end;
+        }
+    }
+    spans
+}
+
+fn preferred_editor_header(look: &KylverLook, detected: &str, has_override: bool) -> El {
+    let c = &look.kit.c;
+    let backdrop = card_surface(look);
+    let muted_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_muted);
+    let strong_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_strong);
+
+    let mut title_line = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(120.0)
+        .gap(look.space.xs)
+        .items_center()
+        .child(
+            text("Preferred text editor")
+                .key("settings-row-title-system-preferred-editor")
+                .font(row_title_font(look))
+                .color(c.text_base)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        );
+    if has_override {
+        title_line = title_line.child(
+            el().key("settings-override-dot-system-preferred-editor")
+                .size(6.0, 6.0)
+                .radius(3.0)
+                .fill(c.bg_accent)
+                .a11y_hidden(),
+        );
+    }
+
+    let detected_body = format!("Detected: {detected}");
+    let mut detected_span = Span::new(detected_body.len() - detected.len(), detected_body.len());
+    detected_span.weight = Some(600.0);
+    detected_span.color = Some(strong_ink);
+    let detected_label = text(detected_body)
+        .key("system-preferred-editor-detected")
+        .font(row_desc_font(look))
+        .color(muted_ink)
+        .spans(vec![detected_span])
+        .shrink()
+        .min_w(0.0)
+        .max_w_full()
+        .wrap();
+
+    row()
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .gaps(4.0, 12.0)
+        .items_center()
+        .child(title_line)
+        .child(detected_label)
+}
+
+fn preferred_editor_help(look: &KylverLook) -> El {
+    let c = &look.kit.c;
+    let backdrop = card_surface(look);
+    let muted_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_muted);
+    let strong_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_strong);
+    let spans = emphasized_spans(
+        PREFERRED_EDITOR_HELP,
+        &PREFERRED_EDITOR_HELP_TOKENS,
+        strong_ink,
+    );
+
+    text(PREFERRED_EDITOR_HELP)
+        .key("system-preferred-editor-help")
+        .font(row_desc_font(look))
+        .color(muted_ink)
+        .spans(spans)
+        .w_full()
+        .min_w(0.0)
+        .wrap()
+}
+
 fn preferred_editor_row(state: &SettingsState) -> El {
     let look = &state.look;
     let diag = &state.diagnostics;
     let current = state.shell_config.general.editor.as_deref().unwrap_or("");
     let has_override = !current.is_empty();
 
-    let field = keyed_apply_text_field(
+    let trailing = has_override.then(|| {
+        icon_button(
+            look,
+            "system-preferred-editor-clear".to_owned(),
+            "Clear preferred editor override",
+            IconName::Close,
+            false,
+            |s, _| s.set_preferred_editor(None),
+        )
+    });
+
+    let input_row = keyed_apply_text_field_flex(
         state,
         look,
-        "system-preferred-editor".to_owned(),
-        "Preferred text editor".to_owned(),
-        "Auto ($VISUAL / $EDITOR / xdg-open)".to_owned(),
-        current,
-        230.0,
+        ApplyFieldSpec {
+            key: "system-preferred-editor",
+            label: "Preferred text editor",
+            placeholder: "",
+            current_value: current,
+            min_width: 160.0,
+            trailing,
+        },
         |s, value, _| {
             let next = if value.trim().is_empty() {
                 None
@@ -367,46 +478,20 @@ fn preferred_editor_row(state: &SettingsState) -> El {
         },
     );
 
-    let mut input_row = row()
-        .gap(8.0)
-        .flex_wrap()
+    col()
+        .key("settings-row-system-preferred-editor")
+        .w_full()
         .min_w(0.0)
-        .max_w_full()
-        .items_center()
-        .child(field);
-    if has_override {
-        input_row = input_row.child(icon_button(
+        .px(18.0)
+        .py(15.0)
+        .gap(10.0)
+        .child(preferred_editor_header(
             look,
-            "system-preferred-editor-clear".to_owned(),
-            "Clear preferred editor override",
-            IconName::Close,
-            false,
-            |s, _| s.set_preferred_editor(None),
-        ));
-    }
-
-    let controls = col()
-        .gap(6.0)
-        .min_w(0.0)
-        .max_w_full()
-        .items_end()
+            &diag.detected_editor,
+            has_override,
+        ))
         .child(input_row)
-        .child(badge_pill(
-            look,
-            format!("Detected: {}", diag.detected_editor),
-            BadgeTone::Muted,
-        ));
-
-    option_row(
-            look,
-            RowSpec::new(
-                "system-preferred-editor",
-                "Preferred text editor",
-                "Command used when opening .toml or .luau files from Settings. Leave blank for automatic detection.",
-            )
-            .overridden(has_override),
-            controls,
-        )
+        .child(preferred_editor_help(look))
 }
 
 fn reload_row(look: &KylverLook) -> El {
