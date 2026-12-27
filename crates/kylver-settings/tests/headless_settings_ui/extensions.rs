@@ -318,12 +318,7 @@ fn bar_gear_opens_and_focuses_the_widget_drawer() {
         true
     });
     step_expect_frame(&mut rt, "filtered bar");
-    let _ = rt.update_state(|_, tx| {
-        tx.scroll_into_view_in("settings-page-scroll", "bar-zone-right-1-settings");
-        true
-    });
-    step_expect_frame(&mut rt, "scroll bar gear into view");
-    click_control(&mut rt, "bar-zone-right-1-settings", "Bar gear jump");
+    click_control(&mut rt, "bar-selected-settings", "Bar gear jump");
     settle_drawer(&mut rt);
     assert!(
         rt.runtime()

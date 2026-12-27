@@ -162,9 +162,10 @@ fn windows_advanced_links_and_bar_workspace_widget_link_cross_navigate() {
             .is_none()
     );
 
+    click_control(&mut rt, "bar-zone-card-left", "select Left zone");
     click_control(
         &mut rt,
-        "bar-zone-left-0-settings",
+        "bar-selected-settings",
         "workspaces widget gear links to Windows & Workspaces",
     );
     assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Windows);

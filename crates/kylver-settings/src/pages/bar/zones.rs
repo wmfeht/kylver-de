@@ -4,43 +4,70 @@ use std::borrow::Cow;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::{BarLayoutConfig, BarZone};
-use rune::{Color, El, Tx, col, row, text};
+use rune::{Color, Cursor, El, Key, KeyEvent, Tx, col, el, row, text};
 
 use crate::controls::{
-    BadgeTone, ChoiceOption, ChoiceSpec, action_button, badge_pill, body_font, card_surface,
-    choice_menu, panel_border, readable_accent_ink, row_desc_font, row_title_font,
-    small_medium_font,
+    BadgeTone, ChoiceOption, ChoiceSpec, badge_pill, body_font, card_surface, choice_menu,
+    control_border, panel_border, readable_accent_ink, row_desc_font, row_title_font,
+    section_heading_font, small_medium_font,
 };
 use crate::search::SearchQuery;
 use crate::state::SettingsState;
 
+use super::preview::bar_preview_strip;
 use super::{ActiveBarWidgetDrag, zone_visible_for_query};
 
+mod editor;
 mod widget;
+
+use editor::{
+    MOVE_ZONE_TOGGLE_KEY, SelectedEditorSpec, empty_selected_editor, selected_widget_editor,
+};
+use widget::{WidgetRowSpec, widget_row};
+
+pub(super) struct EditorLayoutSpec {
+    pub content_width: f32,
+    pub compact: bool,
+}
 
 const GHOST_MIN_WIDTH: f32 = 220.0;
 const GHOST_MAX_WIDTH: f32 = 360.0;
 
-struct ZoneView<'a> {
+struct EditorContext<'a> {
     state: &'a SettingsState,
     layout: &'a BarLayoutConfig,
     installed_widgets: &'a [(String, String)],
-    zone: BarZone,
+    active_zone: BarZone,
+    selected_widget: Option<(usize, String)>,
+    target_zone: Option<BarZone>,
     target_slot: Option<usize>,
     dragging: bool,
+    compact: bool,
 }
 
-pub(super) fn zone_builder_sections(
+pub(super) fn widget_layout_editor(
     state: &SettingsState,
-    look: &KylverLook,
     query: &SearchQuery,
+    layout_spec: EditorLayoutSpec,
     menu_layer: &mut Vec<El>,
-) -> Vec<El> {
+) -> Option<Vec<El>> {
+    let look = &state.look;
     let layout = state.effective_bar_layout();
+    let any_visible = BarZone::ALL
+        .into_iter()
+        .any(|zone| zone_visible_for_query(zone, layout.zone(zone), query));
+    if !any_visible {
+        return None;
+    }
+
+    let active_zone = state.active_bar_zone(&layout, query);
+    let selected_widget = state.active_bar_widget(&layout, active_zone, query);
     let active_drag = state.bar_widget_drag.active.as_ref();
-    let is_any_dragging = active_drag.is_some_and(|a| a.dragging);
+    let dragging = active_drag.is_some_and(|a| a.dragging);
     let effective_target =
         active_drag.and_then(|a| a.is_effective_drop().then_some(a.drop_target?));
+    let target_zone = effective_target.map(|t| t.zone);
+    let target_slot = effective_target.and_then(|t| (t.zone == active_zone).then_some(t.slot));
 
     let installed_widgets: Vec<(String, String)> = state
         .extensions
@@ -49,215 +76,618 @@ pub(super) fn zone_builder_sections(
         .map(|ext| (ext.id.clone(), ext.name.clone()))
         .collect();
 
-    let mut cards = Vec::new();
+    let ctx = EditorContext {
+        state,
+        layout: &layout,
+        installed_widgets: &installed_widgets,
+        active_zone,
+        selected_widget,
+        target_zone,
+        target_slot,
+        dragging,
+        compact: layout_spec.compact,
+    };
+
+    let selected_id = ctx.selected_widget.as_ref().map(|(_, id)| id.as_str());
+    let preview = bar_preview_strip(state, &layout, selected_id, layout_spec.content_width);
+    let body = if layout_spec.compact {
+        build_compact_editor(&ctx, look, menu_layer)
+    } else {
+        build_wide_editor(&ctx, look, layout_spec.content_width, menu_layer)
+    };
+    let footer = layout_footer(look);
+
+    Some(vec![preview, body, footer])
+}
+
+fn build_wide_editor(
+    ctx: &EditorContext<'_>,
+    look: &KylverLook,
+    content_width: f32,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let col_gap = if content_width < 680.0 { 12.0 } else { 20.0 };
+    let zones_col = col()
+        .key("bar-zones-column")
+        .min_w(128.0)
+        .max_w(210.0)
+        .grow(0.85)
+        .gap(8.0)
+        .child(column_heading(look, "ZONES"))
+        .child(zones_list(ctx, look, false));
+
+    let list_col = col()
+        .key("bar-widgets-column")
+        .min_w(180.0)
+        .grow(1.8)
+        .gap(8.0)
+        .child(active_zone_header(ctx, look, menu_layer))
+        .child(active_widget_list(ctx, look, menu_layer));
+
+    let editor_col = col()
+        .key("bar-selected-column")
+        .min_w(224.0)
+        .max_w(350.0)
+        .grow(1.25)
+        .gap(8.0)
+        .child(column_heading(look, "SELECTED WIDGET"))
+        .child(build_editor_panel(ctx, look, menu_layer));
+
+    row()
+        .key("bar-layout-columns")
+        .w_full()
+        .min_w(0.0)
+        .gap(col_gap)
+        .items_start()
+        .child(zones_col)
+        .child(list_col)
+        .child(editor_col)
+}
+
+fn build_compact_editor(
+    ctx: &EditorContext<'_>,
+    look: &KylverLook,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    col()
+        .key("bar-layout-compact")
+        .w_full()
+        .min_w(0.0)
+        .gap(14.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(column_heading(look, "ZONES"))
+                .child(zones_list(ctx, look, true)),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(active_zone_header(ctx, look, menu_layer))
+                .child(active_widget_list(ctx, look, menu_layer)),
+        )
+}
+
+fn column_heading(look: &KylverLook, title: impl Into<String>) -> El {
+    row().min_h(32.0).px(2.0).items_center().min_w(0.0).child(
+        text(title.into())
+            .font(section_heading_font(look))
+            .color(look.kit.c.text_muted)
+            .truncate(),
+    )
+}
+
+fn zones_list(ctx: &EditorContext<'_>, look: &KylverLook, compact: bool) -> El {
+    let mut container = if compact {
+        row()
+            .key("bar-zones-list")
+            .w_full()
+            .min_w(0.0)
+            .flex_wrap()
+            .gap(6.0)
+    } else {
+        col().key("bar-zones-list").w_full().min_w(0.0).gap(4.0)
+    };
 
     for zone in BarZone::ALL {
-        let entries = layout.zone(zone);
-        if !zone_visible_for_query(zone, entries, query) {
-            continue;
-        }
-
-        let target_slot_in_zone = effective_target.and_then(|t| (t.zone == zone).then_some(t.slot));
-        let view = ZoneView {
-            state,
-            layout: &layout,
-            installed_widgets: &installed_widgets,
-            zone,
-            target_slot: target_slot_in_zone,
-            dragging: is_any_dragging,
-        };
-        cards.push(view.card(menu_layer));
+        container = container.child(zone_selector_item(ctx, look, zone, compact));
     }
-    if !cards.is_empty() {
-        let reset_row = row()
-            .key("bar-layout-reset-row")
-            .w_full()
-            .pt(4.0)
-            .justify_end()
-            .child(action_button(
-                look,
-                "bar-layout-reset".to_owned(),
-                "Reset Widget Layout",
-                Some(IconName::Refresh),
-                false,
-                false,
-                |s, _| s.reset_defaults(Some("bar_layout")),
-            ));
-        cards.push(reset_row);
-    }
-
-    cards
+    container
 }
 
-impl ZoneView<'_> {
-    fn card(&self, menu_layer: &mut Vec<El>) -> El {
-        let look = &self.state.look;
-        let zone = self.zone;
-        let zone_key = zone.key();
-        let entries = self.layout.zone(zone);
-        let is_drop_zone = self.target_slot.is_some();
-        let mut zone_rows = vec![self.header(self.add_control(menu_layer))];
-        if entries.is_empty() {
-            zone_rows.push(empty_zone_drop_row(look, zone, self.dragging, is_drop_zone));
-        } else {
-            for (idx, widget_id) in entries.iter().enumerate() {
-                zone_rows.push(self.widget(idx, widget_id, menu_layer));
+struct ZoneItemStyle {
+    fill: Color,
+    border: Color,
+    border_w: f32,
+    ink: Color,
+    count_ink: Color,
+}
+
+fn zone_item_style(
+    look: &KylverLook,
+    is_selected: bool,
+    is_drop_zone: bool,
+    compact: bool,
+) -> ZoneItemStyle {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let (fill, border, border_w) = if is_drop_zone {
+        (kit.alpha(c.bg_accent, 0.14), look.border_accent, 1.5)
+    } else if is_selected {
+        (kit.alpha(c.bg_accent, 0.16), Color::TRANSPARENT, 0.0)
+    } else if compact {
+        (card_surface(look), panel_border(look), 1.0)
+    } else {
+        (Color::TRANSPARENT, Color::TRANSPARENT, 0.0)
+    };
+    let emphasized = is_selected || is_drop_zone;
+    let ink = if emphasized {
+        readable_accent_ink(look, c.bg_base, fill, c.text_accent)
+    } else {
+        c.text_base
+    };
+    let count_ink = if emphasized { ink } else { c.text_muted };
+    ZoneItemStyle {
+        fill,
+        border,
+        border_w,
+        ink,
+        count_ink,
+    }
+}
+
+fn zone_selector_item(
+    ctx: &EditorContext<'_>,
+    look: &KylverLook,
+    zone: BarZone,
+    compact: bool,
+) -> El {
+    let c = &look.kit.c;
+    let count = ctx.layout.zone(zone).len();
+    let is_selected = zone == ctx.active_zone;
+    let is_drop_zone = ctx.target_zone == Some(zone) && ctx.dragging;
+    let style = zone_item_style(look, is_selected, is_drop_zone, compact);
+    let hover = if is_selected {
+        look.kit.alpha(c.bg_accent, 0.22)
+    } else {
+        c.hover
+    };
+    let count_word = if count == 1 { "widget" } else { "widgets" };
+
+    let mut item = row()
+        .key(format!("bar-zone-card-{}", zone.key()))
+        .role("button")
+        .label(format!("{} zone, {count} {count_word}", zone.label()))
+        .checked(is_selected)
+        .min_h(if compact { 34.0 } else { 40.0 })
+        .px(12.0)
+        .py(6.0)
+        .gap(10.0)
+        .items_center()
+        .justify_between()
+        .radius(look.round(6.0))
+        .fill(style.fill)
+        .border(style.border_w, style.border)
+        .hover(hover)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .on_layout_tx(move |s: &mut SettingsState, rect: [f32; 4], tx: &mut Tx| {
+            if !s.record_bar_zone_rect(zone, rect) {
+                tx.live_only();
             }
-        }
-        let card = bar_zone_card(look, zone, is_drop_zone, zone_rows);
-        col()
-            .key(format!("bar-zone-slot-{zone_key}"))
-            .w_full()
-            .pb(12.0)
-            .child(card)
-    }
+        })
+        .on_press(move |s: &mut SettingsState| s.select_bar_zone(zone))
+        .on_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+            handle_zone_key(s, zone, ev, tx)
+        })
+        .child(zone_item_label(look, zone.label(), is_selected, style.ink))
+        .child(zone_item_count(look, count, is_selected, style.count_ink));
 
-    fn add_control(&self, menu_layer: &mut Vec<El>) -> El {
-        let state = self.state;
-        let look = &state.look;
-        let zone = self.zone;
-        let layout = self.layout;
-        let installed_widgets = self.installed_widgets;
-        let zone_label = zone.label();
-        let zone_key = zone.key();
-        let add_options: Vec<ChoiceOption> = installed_widgets
-            .iter()
-            .filter(|(ext_id, _)| layout.contains(ext_id).is_none())
-            .map(|(ext_id, ext_name)| {
-                let target_id = ext_id.clone();
-                ChoiceOption::new(format!("{ext_name} ({ext_id})"), false, move |s, _| {
-                    let _ = s.add_widget_to_zone(zone, &target_id);
-                })
-            })
-            .collect();
-
-        if installed_widgets.is_empty() {
-            badge_pill(look, "No bar widgets", BadgeTone::Muted)
-        } else if add_options.is_empty() {
-            badge_pill(look, "All placed", BadgeTone::Muted)
-        } else {
-            choice_menu(
-                state,
-                look,
-                ChoiceSpec {
-                    id: Cow::Owned(format!("bar-zone-add-{zone_key}")),
-                    title: Cow::Owned(format!("Add widget to {zone_label}")),
-                    current: "+ Add widget".to_owned(),
-                    disabled: false,
-                    options: add_options,
-                },
-                menu_layer,
-            )
+    if !compact {
+        item = item.w_full().min_w(0.0);
+        if is_selected {
+            item = item.child(selected_rail_bar(look));
         }
     }
+    item
+}
 
-    fn header(&self, add_control: El) -> El {
-        let look = &self.state.look;
-        let zone = self.zone;
-        let entries = self.layout.zone(zone);
-        let is_drop_zone = self.target_slot.is_some();
-        let kit = &look.kit;
-        let c = &kit.c;
-        let zone_label = zone.label();
-        let zone_key = zone.key();
-        let count_text = if entries.len() == 1 {
-            "1 widget".to_owned()
-        } else {
-            format!("{} widgets", entries.len())
-        };
+fn zone_item_label(look: &KylverLook, label: &str, selected: bool, color: Color) -> El {
+    let font = if selected {
+        row_title_font(look)
+    } else {
+        body_font(look)
+    };
+    text(label.to_owned())
+        .font(font)
+        .color(color)
+        .truncate()
+        .a11y_hidden()
+}
 
-        let header_fill = if is_drop_zone {
-            kit.alpha(c.bg_accent, 0.08)
-        } else {
-            Color::TRANSPARENT
-        };
-        row()
-            .key(format!("bar-zone-header-{zone_key}"))
-            .w_full()
-            .px(18.0)
-            .py(12.0)
-            .gap(look.space.md)
-            .items_center()
-            .fill(header_fill)
-            .child(
-                row()
-                    .grow(1.0)
-                    .gap(look.space.sm)
-                    .items_center()
-                    .child(
-                        text(zone_label.to_owned())
-                            .font(row_title_font(look))
-                            .color(if is_drop_zone {
-                                readable_accent_ink(
-                                    look,
-                                    card_surface(look),
-                                    header_fill,
-                                    c.text_accent,
-                                )
-                            } else {
-                                c.text_base
-                            }),
-                    )
-                    .child(badge_pill(
-                        look,
-                        count_text,
-                        if is_drop_zone {
-                            BadgeTone::Accent
-                        } else {
-                            BadgeTone::Muted
-                        },
-                    )),
-            )
-            .child(add_control)
+fn zone_item_count(look: &KylverLook, count: usize, selected: bool, color: Color) -> El {
+    let font = if selected {
+        row_title_font(look)
+    } else {
+        row_desc_font(look)
+    };
+    text(count.to_string())
+        .font(font)
+        .color(color)
+        .a11y_hidden()
+}
+
+fn selected_rail_bar(look: &KylverLook) -> El {
+    el().pin(Some(0.0), Some(0.0), None, Some(0.0))
+        .w(3.0)
+        .radius(look.round(1.5))
+        .fill(look.kit.c.bg_accent)
+        .a11y_hidden()
+}
+
+fn handle_zone_key(s: &mut SettingsState, zone: BarZone, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    match ev.key {
+        Key::Up => {
+            if let Some(next_zone) = s.step_selected_bar_zone(-1) {
+                tx.focus(format!("bar-zone-card-{}", next_zone.key()), true);
+            }
+            true
+        }
+        Key::Down => {
+            if let Some(next_zone) = s.step_selected_bar_zone(1) {
+                tx.focus(format!("bar-zone-card-{}", next_zone.key()), true);
+            }
+            true
+        }
+        Key::Right | Key::Enter => {
+            let layout = s.effective_bar_layout();
+            if let Some(first_id) = s
+                .bar_widget_drag
+                .selected_widget_id
+                .as_deref()
+                .filter(|id| layout.zone(zone).iter().any(|w| w == id))
+                .or_else(|| layout.zone(zone).first().map(String::as_str))
+            {
+                tx.focus(format!("bar-widget-drag-{first_id}"), true);
+            } else {
+                tx.focus(
+                    format!("settings-choice-bar-zone-add-{}-toggle", zone.key()),
+                    true,
+                );
+            }
+            true
+        }
+        _ => false,
     }
 }
 
-fn bar_zone_card(look: &KylverLook, zone: BarZone, is_drop_zone: bool, rows: Vec<El>) -> El {
+fn active_zone_header(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let entries = ctx.layout.zone(ctx.active_zone);
+    let count_word = if entries.len() == 1 {
+        "WIDGET"
+    } else {
+        "WIDGETS"
+    };
+    let heading = format!(
+        "{} \u{00B7} {} {count_word}",
+        ctx.active_zone.label().to_ascii_uppercase(),
+        entries.len()
+    );
+    row()
+        .key(format!("bar-zone-header-{}", ctx.active_zone.key()))
+        .w_full()
+        .min_w(0.0)
+        .min_h(32.0)
+        .flex_wrap()
+        .gap(8.0)
+        .justify_between()
+        .items_center()
+        .child(column_heading(look, heading))
+        .child(add_widget_control(ctx, look, menu_layer))
+}
+
+fn add_widget_control(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let zone = ctx.active_zone;
+    let zone_label = zone.label();
+    let zone_key = zone.key();
+    let add_options: Vec<ChoiceOption> = ctx
+        .installed_widgets
+        .iter()
+        .filter(|(ext_id, _)| ctx.layout.contains(ext_id).is_none())
+        .map(|(ext_id, ext_name)| {
+            let target_id = ext_id.clone();
+            ChoiceOption::new(format!("{ext_name} ({ext_id})"), false, move |s, tx| {
+                if s.add_widget_to_zone(zone, &target_id) {
+                    tx.focus(MOVE_ZONE_TOGGLE_KEY, true);
+                }
+            })
+        })
+        .collect();
+
+    if ctx.installed_widgets.is_empty() {
+        return badge_pill(look, "No bar widgets", BadgeTone::Muted);
+    }
+    if add_options.is_empty() {
+        return badge_pill(look, "All placed", BadgeTone::Muted);
+    }
+    compact_add_widget_menu(
+        ctx.state,
+        look,
+        AddWidgetMenuSpec {
+            id: format!("bar-zone-add-{zone_key}"),
+            title: format!("Add widget to {zone_label}"),
+            options: add_options,
+        },
+        menu_layer,
+    )
+}
+
+struct AddWidgetMenuSpec {
+    id: String,
+    title: String,
+    options: Vec<ChoiceOption>,
+}
+
+fn compact_add_widget_menu(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: AddWidgetMenuSpec,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let is_open = state.open_choice.as_deref() == Some(spec.id.as_str());
+    let toggle_key = format!("settings-choice-{}-toggle", spec.id);
+    let (fill, border, ink) = if is_open {
+        (look.fill.highlight, c.border_active, c.text_accent)
+    } else {
+        (look.fill.muted, control_border(look), c.text_base)
+    };
+    let id_toggle = spec.id.clone();
+    let toggle = row()
+        .key(toggle_key.clone())
+        .role("button")
+        .label(spec.title.clone())
+        .checked(is_open)
+        .min_h(30.0)
+        .px(10.0)
+        .py(5.0)
+        .gap(5.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(fill)
+        .border(1.0, border)
+        .hover(c.hover)
+        .press(look.fill.highlight)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState| {
+            s.close_font_pickers();
+            s.startup_app_picker.close();
+            s.open_choice = if s.open_choice.as_deref() == Some(id_toggle.as_str()) {
+                None
+            } else {
+                Some(id_toggle.clone())
+            };
+        })
+        .child(look.icon_el(IconName::Plus, 13.0, ink))
+        .child(
+            text("Add widget")
+                .font(small_medium_font(look))
+                .color(ink)
+                .a11y_hidden(),
+        );
+
+    if is_open {
+        let mut hidden_menu = Vec::new();
+        let _ = choice_menu(
+            state,
+            look,
+            ChoiceSpec {
+                id: Cow::Owned(spec.id),
+                title: Cow::Owned(spec.title),
+                current: "+ Add widget".to_owned(),
+                disabled: false,
+                options: spec.options,
+            },
+            &mut hidden_menu,
+        );
+        menu_layer.extend(hidden_menu);
+    }
+
+    toggle
+}
+
+fn active_widget_list(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let zone = ctx.active_zone;
+    let entries = ctx.layout.zone(zone);
     let divider = panel_border(look);
+    let is_drop_zone = ctx.target_slot.is_some();
     let border_color = if is_drop_zone {
         look.border_accent
     } else {
         divider
     };
+
     let mut card = col()
-        .key(format!("bar-zone-card-{}", zone.key()))
+        .key("bar-zone-active-list")
         .w_full()
         .min_w(0.0)
         .radius(look.round(10.0))
         .fill(card_surface(look))
         .border(1.0, border_color)
         .on_layout_tx(move |s: &mut SettingsState, rect: [f32; 4], tx: &mut Tx| {
-            if !s.record_bar_zone_rect(zone, rect) {
+            if !s.record_bar_active_list_rect(zone, rect) {
                 tx.live_only();
             }
         });
-    if is_drop_zone {
-        card = card.outline(2.0, -2.0, look.border_accent);
+
+    if entries.is_empty() {
+        return card.child(empty_zone_drop_row(look, zone, ctx.dragging, is_drop_zone));
     }
 
-    for (idx, item) in rows.into_iter().enumerate() {
-        card = card.child(wrap_zone_row(item, idx, divider));
+    let active_drag = ctx.state.bar_widget_drag.active.as_ref();
+    let selected_id = ctx.selected_widget.as_ref().map(|(_, id)| id.as_str());
+    for (idx, widget_id) in entries.iter().enumerate() {
+        let ext = ctx.state.extensions.iter().find(|e| e.id == *widget_id);
+        let ext_label = ext.map_or(widget_id.as_str(), |e| e.name.as_str());
+        let selected = selected_id == Some(widget_id.as_str());
+        let is_this_dragging =
+            ctx.dragging && active_drag.is_some_and(|a| a.widget_id == *widget_id);
+
+        let row_el = widget_row(
+            look,
+            WidgetRowSpec {
+                zone,
+                idx,
+                widget_id,
+                ext_label,
+                total: entries.len(),
+                selected,
+                is_this_dragging,
+                is_any_dragging: ctx.dragging,
+                target_slot: ctx.target_slot,
+            },
+        );
+        card = card.child(wrap_list_row(row_el, idx, divider));
+
+        if ctx.compact && selected {
+            let spec = SelectedEditorSpec {
+                zone,
+                idx,
+                total: entries.len(),
+                widget_id,
+                ext_label,
+                has_ext: ext.is_some(),
+                inline: true,
+            };
+            card = card.child(selected_widget_editor(ctx.state, look, spec, menu_layer));
+        }
     }
 
     card
 }
 
-fn wrap_zone_row(item: El, idx: usize, divider: Color) -> El {
+fn wrap_list_row(item: El, idx: usize, divider: Color) -> El {
     let row_key = item.key_ref().map(|k| format!("card-row-{k}"));
+    let mut slot = col().w_full().min_w(0.0);
     if idx > 0 {
-        let mut slot = col()
-            .w_full()
-            .min_w(0.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], divider);
-        if let Some(key) = row_key {
-            slot = slot.key(key);
-        }
-        slot.child(item)
-    } else if let Some(key) = row_key {
-        col().key(key).w_full().min_w(0.0).child(item)
-    } else {
-        item
+        slot = slot.border_sides([1.0, 0.0, 0.0, 0.0], divider);
     }
+    if let Some(key) = row_key {
+        slot = slot.key(key);
+    }
+    slot.child(item)
+}
+
+fn build_editor_panel(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
+    let zone = ctx.active_zone;
+    let total = ctx.layout.zone(zone).len();
+    let Some((idx, widget_id)) = ctx.selected_widget.as_ref() else {
+        return empty_selected_editor(look, zone);
+    };
+    let ext = ctx.state.extensions.iter().find(|e| e.id == *widget_id);
+    let ext_label = ext.map_or(widget_id.as_str(), |e| e.name.as_str());
+    selected_widget_editor(
+        ctx.state,
+        look,
+        SelectedEditorSpec {
+            zone,
+            idx: *idx,
+            total,
+            widget_id,
+            ext_label,
+            has_ext: ext.is_some(),
+            inline: false,
+        },
+        menu_layer,
+    )
+}
+
+fn layout_footer(look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let hints = row()
+        .gap(16.0)
+        .items_center()
+        .flex_wrap()
+        .child(key_hint(look, "\u{2191} \u{2193}", "Select widget"))
+        .child(key_hint(look, "Enter", "Edit"));
+
+    let reset_btn = row()
+        .key("bar-layout-reset")
+        .role("button")
+        .label("Reset widget layout")
+        .min_h(32.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(7.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(look.fill.muted)
+        .border(1.0, control_border(look))
+        .hover(c.hover)
+        .press(c.pressed)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(|s: &mut SettingsState| s.reset_defaults(Some("bar_layout")))
+        .child(look.icon_el(IconName::RotateCcw, 14.0, c.text_base))
+        .child(
+            text("Reset widget layout")
+                .font(small_medium_font(look))
+                .color(c.text_base)
+                .a11y_hidden(),
+        );
+
+    row()
+        .key("bar-layout-footer")
+        .w_full()
+        .min_w(0.0)
+        .mt(16.0)
+        .pt(12.0)
+        .pb(4.0)
+        .gap(12.0)
+        .flex_wrap()
+        .justify_between()
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], panel_border(look))
+        .child(hints)
+        .child(reset_btn)
+}
+
+fn key_hint(look: &KylverLook, chord: &str, action: &str) -> El {
+    let c = &look.kit.c;
+    row()
+        .gap(6.0)
+        .items_center()
+        .child(
+            row()
+                .px(6.0)
+                .py(2.0)
+                .center()
+                .radius(look.round(4.0))
+                .fill(look.fill.muted)
+                .border(1.0, control_border(look))
+                .child(
+                    text(chord.to_owned())
+                        .font(row_desc_font(look))
+                        .color(c.text_base),
+                ),
+        )
+        .child(
+            text(action.to_owned())
+                .font(row_desc_font(look))
+                .color(c.text_muted),
+        )
 }
 
 fn empty_zone_drop_row(
@@ -271,8 +701,6 @@ fn empty_zone_drop_row(
     let kit = &look.kit;
     let c = &kit.c;
 
-    // Keep an identical 56px height across idle, dragging, and hovered drop-target states so
-    // starting or moving a drag never shifts lower zone cards underneath the pointer.
     let slot = |key: String| row().key(key).w_full().h(56.0).px(18.0).items_center();
     let prompt = || {
         row()

@@ -4,10 +4,14 @@ use kylver_services::{
     BarBackgroundMode, BarDisplayMode, BarLayoutConfig, BarPosition, BarZone,
     primary_output_summary,
 };
+use rune::Tx;
 
 use super::SettingsState;
 use crate::host::default_bar_layout;
-use crate::pages::bar::{ActiveBarWidgetDrag, BAR_DRAG_ACTIVATE_THRESHOLD_PX};
+use crate::pages::bar::{
+    ActiveBarWidgetDrag, BAR_DRAG_ACTIVATE_THRESHOLD_PX, zone_visible_for_query,
+};
+use crate::search::SearchQuery;
 
 impl SettingsState {
     #[must_use]
@@ -92,21 +96,209 @@ impl SettingsState {
         });
     }
 
+    #[must_use]
+    pub fn bar_widget_label(&self, widget_id: &str) -> String {
+        self.extensions
+            .iter()
+            .find(|ext| ext.id == widget_id)
+            .map_or_else(|| widget_id.to_owned(), |ext| ext.name.clone())
+    }
+
+    #[must_use]
+    pub fn active_bar_zone(&self, layout: &BarLayoutConfig, query: &SearchQuery) -> BarZone {
+        let current = self.bar_widget_drag.selected_zone;
+        if query.is_empty() || zone_visible_for_query(current, layout.zone(current), query) {
+            return current;
+        }
+        BarZone::ALL
+            .into_iter()
+            .find(|&zone| zone_visible_for_query(zone, layout.zone(zone), query))
+            .unwrap_or(current)
+    }
+
+    #[must_use]
+    pub fn active_bar_widget(
+        &self,
+        layout: &BarLayoutConfig,
+        zone: BarZone,
+        query: &SearchQuery,
+    ) -> Option<(usize, String)> {
+        let entries = layout.zone(zone);
+        if entries.is_empty() {
+            return None;
+        }
+        if let Some(selected) = self.matching_selected_widget(entries, query) {
+            return Some(selected);
+        }
+        if let Some(matched) = self.first_matching_widget(entries, query) {
+            return Some(matched);
+        }
+        Some((0, entries[0].clone()))
+    }
+
+    fn matching_selected_widget(
+        &self,
+        entries: &[String],
+        query: &SearchQuery,
+    ) -> Option<(usize, String)> {
+        let id = self.bar_widget_drag.selected_widget_id.as_deref()?;
+        let idx = entries.iter().position(|entry| entry == id)?;
+        if !self.widget_matches_query(id, query) {
+            return None;
+        }
+        Some((idx, id.to_owned()))
+    }
+
+    fn first_matching_widget(
+        &self,
+        entries: &[String],
+        query: &SearchQuery,
+    ) -> Option<(usize, String)> {
+        if query.is_empty() {
+            return None;
+        }
+        entries
+            .iter()
+            .enumerate()
+            .find(|(_, id)| self.widget_matches_query(id, query))
+            .map(|(idx, id)| (idx, id.clone()))
+    }
+
+    fn widget_matches_query(&self, widget_id: &str, query: &SearchQuery) -> bool {
+        query.is_empty()
+            || query.matches_text(widget_id)
+            || self.widget_name_matches(widget_id, query)
+    }
+
+    fn widget_name_matches(&self, widget_id: &str, query: &SearchQuery) -> bool {
+        self.extensions
+            .iter()
+            .find(|ext| ext.id == widget_id)
+            .is_some_and(|ext| query.matches_text(&ext.name))
+    }
+
+    pub fn select_bar_zone(&mut self, zone: BarZone) {
+        self.bar_widget_drag.selected_zone = zone;
+        let layout = self.effective_bar_layout();
+        self.bar_widget_drag.selected_widget_id = layout.zone(zone).first().cloned();
+    }
+
+    pub fn select_bar_widget(&mut self, widget_id: &str) -> bool {
+        let layout = self.effective_bar_layout();
+        let Some(zone) = layout.contains(widget_id) else {
+            return false;
+        };
+        self.bar_widget_drag.selected_zone = zone;
+        self.bar_widget_drag.selected_widget_id = Some(widget_id.to_owned());
+        true
+    }
+
+    pub fn step_selected_bar_zone(&mut self, delta: isize) -> Option<BarZone> {
+        let current = BarZone::ALL
+            .iter()
+            .position(|&z| z == self.bar_widget_drag.selected_zone)?;
+        let next = current
+            .saturating_add_signed(delta)
+            .min(BarZone::ALL.len().saturating_sub(1));
+        if next == current {
+            return None;
+        }
+        let zone = BarZone::ALL[next];
+        self.select_bar_zone(zone);
+        Some(zone)
+    }
+
+    pub fn step_selected_bar_widget(&mut self, zone: BarZone, delta: isize) -> Option<String> {
+        let layout = self.effective_bar_layout();
+        let entries = layout.zone(zone);
+        if entries.is_empty() {
+            return None;
+        }
+        let current = self
+            .bar_widget_drag
+            .selected_widget_id
+            .as_deref()
+            .and_then(|id| entries.iter().position(|entry| entry == id))
+            .unwrap_or(0);
+        let next = current
+            .saturating_add_signed(delta)
+            .min(entries.len().saturating_sub(1));
+        if next == current {
+            return None;
+        }
+        let id = entries[next].clone();
+        self.bar_widget_drag.selected_zone = zone;
+        self.bar_widget_drag.selected_widget_id = Some(id.clone());
+        Some(id)
+    }
+
     pub fn add_widget_to_zone(&mut self, zone: BarZone, widget_id: &str) -> bool {
-        self.edit_bar_layout(|layout| layout.add_to_zone(zone, widget_id))
+        self.commit_zone_edit(
+            ZoneEditMeta::new(zone, widget_id, LayoutEditVerb::Added),
+            |layout, id| layout.add_to_zone(zone, id),
+        )
     }
 
     pub fn remove_widget_from_zone(&mut self, zone: BarZone, widget_id: &str) -> bool {
+        self.remove_widget_inner(zone, widget_id).is_some()
+    }
+
+    pub fn remove_widget_from_zone_with_focus(
+        &mut self,
+        zone: BarZone,
+        widget_id: &str,
+        tx: &mut Tx,
+    ) -> bool {
+        let Some(focus_key) = self.remove_widget_inner(zone, widget_id) else {
+            return false;
+        };
+        tx.focus(focus_key, true);
+        true
+    }
+
+    fn remove_widget_inner(&mut self, zone: BarZone, widget_id: &str) -> Option<String> {
         self.bar_widget_drag.cancel();
-        self.edit_bar_layout(|layout| layout.remove_from_zone(zone, widget_id))
+        let trimmed = widget_id.trim();
+        let mut layout = self.effective_bar_layout();
+        let removed_idx = layout.zone(zone).iter().position(|id| id == trimmed)?;
+        if !layout.remove_from_zone(zone, trimmed) {
+            return None;
+        }
+        let label = self.bar_widget_label(trimmed);
+        let remaining = layout.zone(zone);
+        let (focus_key, banner) = if remaining.is_empty() {
+            self.bar_widget_drag.selected_widget_id = None;
+            (
+                format!("settings-choice-bar-zone-add-{}-toggle", zone.key()),
+                format!("Removed {label} from {} (zone is now empty)", zone.label()),
+            )
+        } else {
+            let next_idx = removed_idx.min(remaining.len() - 1);
+            let next_id = remaining[next_idx].clone();
+            self.bar_widget_drag.selected_widget_id = Some(next_id.clone());
+            (
+                format!("bar-widget-drag-{next_id}"),
+                format!("Removed {label} from {}", zone.label()),
+            )
+        };
+        self.bar_widget_drag.selected_zone = zone;
+        self.update_shell_config(|cfg| cfg.bar.layout = Some(layout));
+        self.set_status_banner(banner);
+        Some(focus_key)
     }
 
     pub fn move_widget_in_zone(&mut self, zone: BarZone, widget_id: &str, delta: isize) -> bool {
-        self.edit_bar_layout(|layout| layout.move_in_zone(zone, widget_id, delta))
+        self.commit_zone_edit(
+            ZoneEditMeta::new(zone, widget_id, LayoutEditVerb::Reordered),
+            |layout, id| layout.move_in_zone(zone, id, delta),
+        )
     }
 
     pub fn move_widget_to_zone(&mut self, widget_id: &str, target: BarZone) -> bool {
-        self.edit_bar_layout(|layout| layout.move_to_zone(widget_id, target))
+        self.commit_zone_edit(
+            ZoneEditMeta::new(target, widget_id, LayoutEditVerb::Moved),
+            |layout, id| layout.move_to_zone(id, target),
+        )
     }
 
     pub fn move_widget_to_zone_at(
@@ -115,16 +307,39 @@ impl SettingsState {
         target_zone: BarZone,
         target_slot: usize,
     ) -> bool {
-        self.edit_bar_layout(|layout| layout.move_to_zone_at(widget_id, target_zone, target_slot))
+        self.commit_zone_edit(
+            ZoneEditMeta::new(target_zone, widget_id, LayoutEditVerb::Moved),
+            |layout, id| layout.move_to_zone_at(id, target_zone, target_slot),
+        )
     }
 
-    fn edit_bar_layout(&mut self, edit: impl FnOnce(&mut BarLayoutConfig) -> bool) -> bool {
+    fn commit_zone_edit(
+        &mut self,
+        meta: ZoneEditMeta<'_>,
+        edit: impl FnOnce(&mut BarLayoutConfig, &str) -> bool,
+    ) -> bool {
+        let trimmed = meta.widget_id.trim();
         let mut layout = self.effective_bar_layout();
-        if !edit(&mut layout) {
+        if !edit(&mut layout, trimmed) {
             return false;
         }
+        let entries = layout.zone(meta.target);
+        let total = entries.len();
+        let pos = entries
+            .iter()
+            .position(|id| id == trimmed)
+            .map_or(total, |idx| idx + 1);
+        let label = self.bar_widget_label(trimmed);
+        self.bar_widget_drag.selected_zone = meta.target;
+        self.bar_widget_drag.selected_widget_id = Some(trimmed.to_owned());
         self.update_shell_config(|cfg| cfg.bar.layout = Some(layout));
+        self.set_status_banner(meta.verb.format(&label, meta.target, (pos, total)));
         true
+    }
+
+    pub fn record_bar_active_list_rect(&mut self, zone: BarZone, rect: [f32; 4]) -> bool {
+        self.bar_widget_drag.record_active_list_rect(zone, rect);
+        self.refresh_active_bar_drag_target()
     }
 
     pub fn update_bar_widget_drag(&mut self, pointer_window: [f32; 2]) -> bool {
@@ -228,4 +443,40 @@ fn drag_activated(active: &ActiveBarWidgetDrag, pointer_window: [f32; 2]) -> boo
 
 fn ghost_moved(previous: [f32; 2], next: [f32; 2]) -> bool {
     (previous[0] - next[0]).abs() > 0.25 || (previous[1] - next[1]).abs() > 0.25
+}
+
+struct ZoneEditMeta<'a> {
+    target: BarZone,
+    widget_id: &'a str,
+    verb: LayoutEditVerb,
+}
+
+impl<'a> ZoneEditMeta<'a> {
+    const fn new(target: BarZone, widget_id: &'a str, verb: LayoutEditVerb) -> Self {
+        Self {
+            target,
+            widget_id,
+            verb,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LayoutEditVerb {
+    Added,
+    Reordered,
+    Moved,
+}
+
+impl LayoutEditVerb {
+    fn format(self, label: &str, target: BarZone, (pos, total): (usize, usize)) -> String {
+        match self {
+            Self::Added => format!("Added {label} to {} ({pos} of {total})", target.label()),
+            Self::Reordered => format!(
+                "Moved {label} to position {pos} of {total} in {}",
+                target.label()
+            ),
+            Self::Moved => format!("Moved {label} to {} ({pos} of {total})", target.label()),
+        }
+    }
 }

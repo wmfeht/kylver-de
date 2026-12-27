@@ -22,15 +22,17 @@ struct ChromeMode {
     compact: bool,
     searching: bool,
     show_rail: bool,
+    window_width: f32,
 }
 
 #[must_use]
 pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
     let look = &state.look;
     let kit = &look.kit;
+    let window_width = cx.window_width();
     let query = SearchQuery::parse(&state.search_query.text);
     let searching = !query.is_empty();
-    let compact = cx.window_width() < COMPACT_WINDOW_BREAKPOINT;
+    let compact = window_width < COMPACT_WINDOW_BREAKPOINT;
     let show_rail = if compact && searching {
         false
     } else {
@@ -40,6 +42,7 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         compact,
         searching,
         show_rail,
+        window_width,
     };
     let mut menu_layer = Vec::new();
 
@@ -418,11 +421,20 @@ fn search_header(look: &KylverLook, is_compact: bool) -> El {
         .child(close_button(look))
 }
 
-fn page_content(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
+fn page_content(state: &SettingsState, chrome: ChromeMode, menu_layer: &mut Vec<El>) -> Vec<El> {
+    let content_pad = if chrome.compact && chrome.show_rail {
+        40.0
+    } else {
+        64.0
+    };
+    let rail_w = if chrome.show_rail { RAIL_WIDTH } else { 0.0 };
+    let content_width = (chrome.window_width - rail_w - content_pad).max(240.0);
     match state.page {
         SettingsPage::Appearance => pages::appearance::build(state, menu_layer),
         SettingsPage::AppSync => pages::app_sync::build(state, menu_layer),
-        SettingsPage::Bar => pages::bar::build(state, menu_layer),
+        SettingsPage::Bar => {
+            pages::bar::build_for_width(state, content_width, chrome.compact, menu_layer)
+        }
         SettingsPage::Launcher => pages::launcher::build(state, menu_layer),
         SettingsPage::Notifications => pages::notifications::build(state, menu_layer),
         SettingsPage::Windows => pages::windows::build(state, menu_layer),
@@ -704,7 +716,7 @@ fn main_column_body(
         };
         return (search_body(state, look, data), Some(results.len()));
     }
-    let content = page_content(state, menu_layer);
+    let content = page_content(state, chrome, menu_layer);
     let compact_pad = chrome.compact && chrome.show_rail;
     (page_body(state, look, content, compact_pad), None)
 }

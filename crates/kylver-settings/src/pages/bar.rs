@@ -2,17 +2,17 @@
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::{BarLayoutConfig, BarZone};
-use rune::{El, Tx, row, text};
+use rune::{El, Tx, row};
 
 use crate::controls::{
-    RowSpec, action_button, danger_action_button, group_card, option_row, row_desc_font,
-    section_heading,
+    RowSpec, action_button, danger_action_button, group_card, option_row, section_heading,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::SearchResult;
 use crate::state::SettingsState;
 
 mod options;
+mod preview;
 mod zones;
 
 pub const BAR_DRAG_ACTIVATE_THRESHOLD_PX: f32 = 4.0;
@@ -49,12 +49,29 @@ impl ActiveBarWidgetDrag {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BarWidgetDragState {
     pub zone_rects: [Option<[f32; 4]>; 5],
     pub row_rects: [Vec<(String, [f32; 4])>; 5],
+    pub active_list: Option<(BarZone, [f32; 4])>,
     pub viewport_rect: Option<[f32; 4]>,
     pub active: Option<ActiveBarWidgetDrag>,
+    pub selected_zone: BarZone,
+    pub selected_widget_id: Option<String>,
+}
+
+impl Default for BarWidgetDragState {
+    fn default() -> Self {
+        Self {
+            zone_rects: [None; 5],
+            row_rects: std::array::from_fn(|_| Vec::new()),
+            active_list: None,
+            viewport_rect: None,
+            active: None,
+            selected_zone: BarZone::Right,
+            selected_widget_id: None,
+        }
+    }
 }
 
 impl BarWidgetDragState {
@@ -90,8 +107,15 @@ impl BarWidgetDragState {
 
     pub fn clear_geometry(&mut self) {
         self.zone_rects = [None; 5];
+        self.active_list = None;
         for rows in &mut self.row_rects {
             rows.clear();
+        }
+    }
+
+    pub fn record_active_list_rect(&mut self, zone: BarZone, rect: [f32; 4]) {
+        if rect_is_valid(rect) {
+            self.active_list = Some((zone, rect));
         }
     }
 
@@ -150,16 +174,43 @@ impl BarWidgetDragState {
         {
             return None;
         }
+        if let Some(target) = self.active_list_drop_target(pointer, layout, needle) {
+            return Some(target);
+        }
         let zone = self.closest_zone(pointer, layout, needle)?;
         let entries = layout.zone(zone);
-        let slot = entries
+        let slot = self.insertion_slot(zone, entries, py);
+        Some(BarDropTarget { zone, slot })
+    }
+
+    fn active_list_drop_target(
+        &self,
+        pointer: [f32; 2],
+        layout: &BarLayoutConfig,
+        needle: &str,
+    ) -> Option<BarDropTarget> {
+        let (active_zone, list_rect) = self.active_list?;
+        let entries = layout.zone(active_zone);
+        if !zone_visible_for_search(active_zone, entries, needle) {
+            return None;
+        }
+        if outside_viewport(pointer, list_rect) {
+            return None;
+        }
+        Some(BarDropTarget {
+            zone: active_zone,
+            slot: self.insertion_slot(active_zone, entries, pointer[1]),
+        })
+    }
+
+    fn insertion_slot(&self, zone: BarZone, entries: &[String], py: f32) -> usize {
+        entries
             .iter()
             .position(|id| {
                 self.row_rect(zone, id)
                     .is_some_and(|r| py < r[1] + r[3] * 0.5)
             })
-            .unwrap_or(entries.len());
-        Some(BarDropTarget { zone, slot })
+            .unwrap_or(entries.len())
     }
 
     fn closest_zone(
@@ -292,6 +343,16 @@ pub fn apply_bar_height_scale(state: &mut SettingsState, scale: f64, _tx: &mut T
 
 #[must_use]
 pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
+    build_for_width(state, crate::SETTINGS_WIDTH - 314.0, false, menu_layer)
+}
+
+#[must_use]
+pub fn build_for_width(
+    state: &SettingsState,
+    content_width: f32,
+    compact: bool,
+    menu_layer: &mut Vec<El>,
+) -> Vec<El> {
     let look = &state.look;
     let query = SearchQuery::parse(&state.search_query.text);
 
@@ -310,9 +371,18 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         out.push(card);
     }
 
-    let layout_cards = zones::zone_builder_sections(state, look, &query, menu_layer);
-    if !layout_cards.is_empty() {
-        push_layout_section(look, layout_cards, &mut first, &mut out);
+    if let Some(section) = zones::widget_layout_editor(
+        state,
+        &query,
+        zones::EditorLayoutSpec {
+            content_width,
+            compact,
+        },
+        menu_layer,
+    ) {
+        out.push(section_heading(look, "WIDGET LAYOUT", first));
+        first = false;
+        out.extend(section);
     }
 
     push_reset_section(state, &query, first, &mut out);
@@ -324,27 +394,6 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     }
 
     out
-}
-
-fn push_layout_section(
-    look: &KylverLook,
-    layout_cards: Vec<El>,
-    first: &mut bool,
-    out: &mut Vec<El>,
-) {
-    out.push(section_heading(look, "BAR LAYOUT (5 ZONES)", *first));
-    *first = false;
-    out.push(
-        text(
-            "Drag widgets by their grip handle to reorder within a zone or drop into any zone, including empty zones. Press Esc or right-click to cancel.",
-        )
-        .key("bar-layout-drag-hint")
-        .font(row_desc_font(look))
-        .color(look.kit.c.text_muted)
-        .pb(10.0)
-        .wrap(),
-    );
-    out.extend(layout_cards);
 }
 
 fn push_reset_section(state: &SettingsState, query: &SearchQuery, first: bool, out: &mut Vec<El>) {
