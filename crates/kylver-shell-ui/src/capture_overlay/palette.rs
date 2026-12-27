@@ -6,6 +6,10 @@ use rune::Color;
 
 use crate::{composite_srgb_over, linear_contrast_ratio, readable_ink_for_preferred};
 
+pub(super) const SWITCH_TRACK_W: f32 = 44.0;
+pub(super) const SWITCH_TRACK_H: f32 = 24.0;
+pub(super) const SWITCH_KNOB_D: f32 = 18.0;
+
 const MIN_TEXT_CONTRAST: f32 = 4.5;
 const MIN_UI_CONTRAST: f32 = 3.0;
 const MIN_DISABLED_TEXT_CONTRAST: f32 = 3.5;
@@ -162,15 +166,14 @@ impl OverlayPalette {
             return (
                 self.inactive_tab_ink,
                 Color::TRANSPARENT,
-                1.0,
+                0.0,
                 Color::TRANSPARENT,
             );
         }
-        let border_w = if self.btn_r > 0.0 { 1.5 } else { 1.0 };
         (
             self.active_tab_ink,
             self.active_tab_bg,
-            border_w,
+            2.0,
             self.active_tab_border,
         )
     }
@@ -266,27 +269,41 @@ fn build_actions(look: &KylverLook, panel_bg: Color, footer_bg: Color) -> Action
 
 fn build_controls(look: &KylverLook, panel_bg: Color) -> ControlColors {
     let kit = &look.kit;
-    let off_alpha = if look.is_light { 0.34 } else { 0.42 };
+    let off_alpha = if look.is_light { 0.68 } else { 0.64 };
     let dropdown_bg = surface_or_tint(look, panel_bg, panel_bg, 0.34);
     let switch_on_track = look.accent;
-    let switch_off_track = composite_srgb_over(kit.alpha(look.text_muted, off_alpha), panel_bg);
+    let switch_on_knob = pick_contrasting_knob(switch_on_track, look);
+    let base_off_track = composite_srgb_over(kit.alpha(look.text_muted, off_alpha), panel_bg);
+    let switch_off_track = ensure_contrast_against(base_off_track, switch_on_knob, look);
+    let switch_off_knob =
+        if linear_contrast_ratio(switch_on_knob, switch_off_track) >= MIN_UI_CONTRAST {
+            switch_on_knob
+        } else {
+            pick_contrasting_knob(switch_off_track, look)
+        };
+    let switch_off_border = if linear_contrast_ratio(switch_off_track, panel_bg) >= MIN_UI_CONTRAST
+    {
+        switch_off_track
+    } else {
+        ensure_contrast(look.border_base, panel_bg, MIN_UI_CONTRAST, look)
+    };
 
     ControlColors {
         dropdown_bg,
         dropdown_border: ensure_contrast(look.border_base, panel_bg, MIN_UI_CONTRAST, look),
         dropdown_ink: ensure_contrast(look.text_strong, dropdown_bg, MIN_TEXT_CONTRAST, look),
         switch_on_track,
-        switch_on_knob: pick_contrasting_knob(switch_on_track, look),
+        switch_on_knob,
         switch_off_track,
-        switch_off_knob: pick_contrasting_knob(switch_off_track, look),
-        switch_off_border: ensure_contrast(look.border_base, panel_bg, MIN_UI_CONTRAST, look),
+        switch_off_knob,
+        switch_off_border,
     }
 }
 
 fn build_radii(look: &KylverLook, scale: f32) -> Radii {
     let cr = PanelStyle::from_look(look).corner_radius;
-    let track_h = 20.0 * scale;
-    let knob_d = 14.0 * scale;
+    let track_h = (SWITCH_TRACK_H * scale).round();
+    let knob_d = (SWITCH_KNOB_D * scale).round();
     Radii {
         panel_r: resolve_panel_radius(look.round(12.0), cr),
         well_r: resolve_panel_radius(look.round(8.0), cr),
@@ -324,6 +341,32 @@ fn pick_contrasting_knob(track: Color, look: &KylverLook) -> Color {
         return look.text_strong;
     }
     highest_contrast(preferred, look.text_strong, track)
+}
+
+fn ensure_contrast_against(track: Color, knob: Color, look: &KylverLook) -> Color {
+    if linear_contrast_ratio(knob, track) >= MIN_UI_CONTRAST {
+        return track;
+    }
+    let anchor = if look.is_light {
+        look.text_muted
+    } else {
+        look.text_strong
+    };
+    let opaque_anchor = Color { a: 1.0, ..anchor };
+    for step in 1..=16 {
+        let alpha = step as f32 / 16.0;
+        let candidate = composite_srgb_over(
+            Color {
+                a: alpha,
+                ..opaque_anchor
+            },
+            track,
+        );
+        if linear_contrast_ratio(knob, candidate) >= MIN_UI_CONTRAST {
+            return candidate;
+        }
+    }
+    track
 }
 
 fn highest_contrast(preferred: Color, alt: Color, bg: Color) -> Color {
@@ -424,6 +467,10 @@ mod tests {
                     "{preset} {name} below {min}:1"
                 );
             }
+            assert_eq!(
+                p.switch_off_knob, p.switch_on_knob,
+                "{preset} OFF switch knob polarity must match ON switch knob"
+            );
         }
     }
 }
