@@ -115,7 +115,7 @@ fn overflow_header(look: &KylverLook, style: &PanelStyle) -> El {
         .child(spacer())
         .child(
             el().key("bar-overflow-esc-hint")
-                .min_h(24.0 * scale)
+                .min_h(20.0 * scale)
                 .px(8.0 * scale)
                 .py(3.0 * scale)
                 .radius(badge_radius)

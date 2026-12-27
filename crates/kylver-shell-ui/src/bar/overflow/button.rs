@@ -59,10 +59,12 @@ pub fn render_overflow_button<S: LuauHostTarget>(ctx: OverflowButtonCtx<'_>) -> 
         bar_edge: ctx.edge,
         bar_thickness: ctx.bar_thickness,
     };
-    let mut button = bar_icon_button_el(spec, ctx.look).focusable(true);
-    if !ctx.active {
-        button = button.focus_ring(2.0, -2.0, ctx.look.kit.c.border_focus);
-    }
+    let button = bar_icon_button_el(spec, ctx.look).focusable(true);
+    let button = if ctx.active {
+        button.no_focus_ring()
+    } else {
+        button.focus_ring(2.0, -2.0, ctx.look.kit.c.border_focus)
+    };
     let button = attach_toggle_handler::<S>(
         button,
         &target,

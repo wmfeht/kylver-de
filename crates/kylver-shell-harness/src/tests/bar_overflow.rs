@@ -415,6 +415,7 @@ fn bar_luau_full_stress_640_shows_compact_bar_and_all_eight_overflow_items() {
 
     assert!(harness.click_key(OVERFLOW_BTN));
     harness.settle();
+    assert_no_default_focus_ring_outside_overflow_btn(&harness);
     let menu_elements = harness.elements();
     assert_stress_widgets_accessible(&harness, &menu_elements);
     let has_text = |needle: &str| {
@@ -452,6 +453,34 @@ fn bar_luau_full_stress_640_shows_compact_bar_and_all_eight_overflow_items() {
         harness.runtime.presented_focus_key(),
         Some(OVERFLOW_BTN),
         "Escape must restore focus to bar-overflow-btn"
+    );
+}
+
+fn is_default_focus_ring_pixel([r, g, b]: [u8; 3]) -> bool {
+    r.abs_diff(0x15) <= 24 && g.abs_diff(0x57) <= 24 && b.abs_diff(0x9a) <= 24
+}
+
+fn assert_no_default_focus_ring_outside_overflow_btn(harness: &HeadlessHarness) {
+    assert_eq!(
+        harness.runtime.presented_focus_key(),
+        Some(OVERFLOW_BTN),
+        "bar-overflow-btn must stay focused while overflow menu is open"
+    );
+    let [x, y, w, h] = harness
+        .element_rect(OVERFLOW_BTN)
+        .expect("bar-overflow-btn rect");
+    let png = harness.render_software_png().expect("render overflow png");
+    let image = image::load_from_memory(&png).expect("decode PNG").to_rgb8();
+    let btn_right = (x + w).ceil() as u32;
+    let x_end = (btn_right + 3).min(image.width());
+    let y_start = y.floor().max(0.0) as u32;
+    let y_end = (y + h).ceil().min(image.height() as f32) as u32;
+    let stray = (y_start..y_end)
+        .flat_map(|py| (btn_right..x_end).map(move |px| (px, py)))
+        .find(|&(px, py)| is_default_focus_ring_pixel(image.get_pixel(px, py).0));
+    assert!(
+        stray.is_none(),
+        "stray #15579a focus-ring pixel outside {OVERFLOW_BTN} right edge at {stray:?}"
     );
 }
 
