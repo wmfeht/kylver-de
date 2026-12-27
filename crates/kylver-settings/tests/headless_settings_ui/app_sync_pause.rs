@@ -132,6 +132,7 @@ fn app_sync_global_pause_confirm_and_cancel_leave_global_sync_paused() {
         "app-sync-force-kylver.ghostty",
         "arm Overwrite Once",
     );
+    settle_drawer(&mut rt);
     assert_no_run_calls(&host, "arming Overwrite Once must not write");
     assert!(has_rendered_text(
         &rt,
@@ -147,6 +148,7 @@ fn app_sync_global_pause_confirm_and_cancel_leave_global_sync_paused() {
     assert_no_run_calls(&host, "Cancel button must not write");
 
     click_control(&mut rt, "app-sync-force-kylver.ghostty", "re-arm overwrite");
+    settle_drawer(&mut rt);
     click_control(
         &mut rt,
         "app-sync-write-confirm-btn-kylver.ghostty",
@@ -238,6 +240,7 @@ fn app_sync_active_conflict_requires_confirmation_before_force_overwrite() {
     );
 
     click_control(&mut rt, "app-sync-force-kylver.ghostty", "arm overwrite");
+    settle_drawer(&mut rt);
     assert_no_run_calls(&host, "Force Overwrite must wait for confirmation");
     assert!(has_rendered_text(
         &rt,
@@ -256,6 +259,7 @@ fn app_sync_active_conflict_requires_confirmation_before_force_overwrite() {
     );
 
     click_control(&mut rt, "app-sync-force-kylver.ghostty", "re-arm overwrite");
+    settle_drawer(&mut rt);
     click_control(
         &mut rt,
         "app-sync-write-confirm-btn-kylver.ghostty",

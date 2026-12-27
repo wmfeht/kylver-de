@@ -2,9 +2,9 @@
 
 use super::{category_matches, sync_editor_target, tone_label};
 use crate::controls::{
-    BadgeTone, OwnedSegmentChoice, PickHandler, RowSpec, action_button, badge_pill,
-    danger_action_button, group_card, mono_font, option_row, row_desc_font, row_title_font,
-    segmented_toggles_owned,
+    BadgeTone, ChoiceOption, ChoiceSpec, OwnedSegmentChoice, PickHandler, RowSpec, action_button,
+    badge_pill, choice_menu, danger_action_button, group_card, mix_srgb, mono_font, option_row,
+    panel_border, row_desc_font, row_title_font, segmented_toggles_owned, small_medium_font,
 };
 use crate::schema_form::{SchemaFormTarget, build_schema_rows, field_matches_query};
 use crate::search::SearchQuery;
@@ -13,7 +13,8 @@ use kylver_kit::{IconName, KylverLook};
 use kylver_luau::SettingFieldSchema;
 use kylver_protocol::ipc::{SyncTargetMode, SyncToneOverride};
 use kylver_services::SyncPluginDescriptor;
-use rune::{Color, El, Tx, col, row, text};
+use rune::{Color, Cursor, El, Tx, col, row, text};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 pub(super) fn card(
@@ -23,7 +24,6 @@ pub(super) fn card(
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let look = &state.look;
-    let mut rows: Vec<Option<El>> = Vec::new();
     let has_conflict = target_has_conflict(target);
     let pause_scope = SyncPauseScope::classify(state.sync_enabled, target);
     let pending_write = state
@@ -31,30 +31,58 @@ pub(super) fn card(
         .as_ref()
         .filter(|c| c.target_id == target.id);
 
+    let mut sections = col().w_full().min_w(0.0).gap(12.0);
+    sections = push_status_banners(sections, state, target, pause_scope);
+
+    let mut form_rows: Vec<Option<El>> = Vec::new();
+    form_rows.push(Some(mode_row(look, target)));
+    form_rows.push(Some(tone_row(state, look, target, menu_layer)));
+    form_rows.extend(schema_rows(state, target, query, menu_layer));
+    form_rows.push(Some(advanced_row(look, target)));
+    if let Some(form_card) = group_card(look, form_rows) {
+        sections = sections.child(form_card);
+    }
+
+    if let Some(confirm) = pending_write {
+        sections = sections.child(write_confirm_banner(look, confirm));
+    }
+    sections = sections.child(footer_actions(look, target, has_conflict, pause_scope));
+    Some(sections)
+}
+
+fn push_status_banners(
+    mut sections: El,
+    state: &SettingsState,
+    target: &SyncPluginDescriptor,
+    pause_scope: Option<SyncPauseScope>,
+) -> El {
+    let look = &state.look;
     if !target.conflict_paths.is_empty() {
-        rows.push(Some(issue_banner(look, target, Issue::Conflict)));
+        sections = sections.child(issue_banner(look, target, Issue::Conflict));
     }
     if let Some(conflict) = state
         .sync_revert_conflict
         .as_ref()
         .filter(|c| c.target_id == target.id)
     {
-        rows.push(Some(revert_conflict_banner(look, target, &conflict.paths)));
+        sections = sections.child(revert_conflict_banner(look, target, &conflict.paths));
     }
     if let Some(err) = &target.last_error {
-        rows.push(Some(issue_banner(look, target, Issue::Error(err))));
+        sections = sections.child(issue_banner(look, target, Issue::Error(err)));
     }
-    rows.push(Some(mode_row(look, target)));
-    rows.push(Some(tone_row(look, target)));
-    let actions_ctx = TargetActionsContext {
-        target,
-        has_conflict,
-        pause_scope,
-        pending_write,
-    };
-    rows.push(Some(target_actions(look, actions_ctx)));
-    rows.extend(schema_rows(state, target, query, menu_layer));
-    group_card(look, rows)
+    if let Some(scope) = pause_scope {
+        sections = sections.child(pause_notice(look, &target.id, scope));
+    }
+    sections
+}
+
+fn target_short_name(target: &SyncPluginDescriptor) -> &str {
+    target
+        .id
+        .rsplit('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&target.name)
 }
 
 fn revert_conflict_actions(look: &KylverLook, target_id: &str) -> El {
@@ -104,44 +132,36 @@ fn revert_conflict_banner(
         .key(format!("app-sync-revert-conflict-{}", target.id))
         .w_full()
         .min_w(0.0)
-        .px(18.0)
-        .py(14.0)
-        .gap(6.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(look.round(8.0))
+        .fill(c.warning.bg)
+        .border(1.0, c.warning.border)
         .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(10.0)
-                .gap(8.0)
-                .radius(look.round(8.0))
-                .fill(c.warning.bg)
-                .border(1.0, c.warning.border)
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(look.icon_el(IconName::Warning, 14.0, c.warning.fg))
                 .child(
-                    row()
-                        .gap(6.0)
-                        .items_center()
-                        .child(look.icon_el(IconName::Warning, 14.0, c.warning.fg))
-                        .child(
-                            text("Revert paused — post-sync edits detected")
-                                .font(row_title_font(look))
-                                .color(c.warning.fg),
-                        ),
-                )
-                .child(
-                    text("Choose whether to discard later edits, keep the files on disk and stop tracking them, or cancel.")
-                        .font(row_desc_font(look))
-                        .color(c.warning.fg)
-                        .wrap(),
-                )
-                .child(
-                    text(paths.join("\n"))
-                        .font(mono_font(look))
-                        .color(c.warning.fg)
-                        .wrap(),
-                )
-                .child(revert_conflict_actions(look, &target.id)),
+                    text("Revert paused — post-sync edits detected")
+                        .font(row_title_font(look))
+                        .color(c.warning.fg),
+                ),
         )
+        .child(
+            text("Choose whether to discard later edits, keep the files on disk and stop tracking them, or cancel.")
+                .font(row_desc_font(look))
+                .color(c.warning.fg)
+                .wrap(),
+        )
+        .child(
+            text(paths.join("\n"))
+                .font(mono_font(look))
+                .color(c.warning.fg)
+                .wrap(),
+        )
+        .child(revert_conflict_actions(look, &target.id))
 }
 
 enum Issue<'a> {
@@ -151,19 +171,25 @@ enum Issue<'a> {
 
 fn issue_banner(look: &KylverLook, target: &SyncPluginDescriptor, issue: Issue<'_>) -> El {
     let c = &look.kit.c;
-    let (key, colors, icon, title, message) = match issue {
+    let (key, fill, border, title_fg, msg_fg, icon, title, message) = match issue {
         Issue::Conflict => (
             format!("app-sync-conflict-banner-{}", target.id),
-            &c.warning,
+            c.warning.bg,
+            c.warning.border,
+            c.warning.fg,
+            c.warning.fg,
             IconName::Warning,
             "Manual edits detected — sync paused to protect your changes",
             target.conflict_paths.join("\n"),
         ),
         Issue::Error(err) => (
             format!("app-sync-error-banner-{}", target.id),
-            &c.danger,
-            IconName::Error,
-            "Last sync error",
+            look.bg_base,
+            look.kit.alpha(c.danger.border, 0.45),
+            c.danger.fg,
+            c.text_base,
+            IconName::Warning,
+            "Last sync failed",
             err.to_owned(),
         ),
     };
@@ -171,28 +197,20 @@ fn issue_banner(look: &KylverLook, target: &SyncPluginDescriptor, issue: Issue<'
         .key(key)
         .w_full()
         .min_w(0.0)
-        .px(18.0)
-        .py(14.0)
+        .px(14.0)
+        .py(12.0)
         .gap(6.0)
+        .radius(look.round(8.0))
+        .fill(fill)
+        .border(1.0, border)
         .child(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(10.0)
-                .gap(6.0)
-                .radius(look.round(8.0))
-                .fill(colors.bg)
-                .border(1.0, colors.border)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .items_center()
-                        .child(look.icon_el(icon, 14.0, colors.fg))
-                        .child(text(title).font(row_title_font(look)).color(colors.fg)),
-                )
-                .child(text(message).font(mono_font(look)).color(colors.fg).wrap()),
+            row()
+                .gap(8.0)
+                .items_center()
+                .child(look.icon_el(icon, 14.0, title_fg))
+                .child(text(title).font(row_title_font(look)).color(title_fg)),
         )
+        .child(text(message).font(mono_font(look)).color(msg_fg).wrap())
 }
 
 fn mode_row(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
@@ -225,25 +243,38 @@ fn mode_row(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
     ];
     let mode_strip = segmented_toggles_owned(look, &mode_key, mode_choices);
 
+    let short_name = target_short_name(target);
     let detect_note = if target.detected {
-        "Application detected on this host. Auto activates syncing automatically."
+        format!("Apply {short_name} settings during sync.")
     } else {
-        "Application not currently detected on this host. Choose Enabled to sync anyway."
+        format!("{short_name} not detected. Choose Enabled to sync anyway.")
     };
     option_row(
         look,
         RowSpec::new(
             &format!("app-sync-target-mode-{}", target.id),
-            "Activation mode",
-            detect_note,
+            "Activation",
+            &detect_note,
         ),
         mode_strip,
     )
 }
 
-fn tone_row(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
+fn tone_row(
+    state: &SettingsState,
+    look: &KylverLook,
+    target: &SyncPluginDescriptor,
+    menu_layer: &mut Vec<El>,
+) -> El {
     let current_override = SyncToneOverride::from_option(target.tone_override);
-    let choices: Vec<OwnedSegmentChoice> = [
+    let current_label = match current_override {
+        SyncToneOverride::Inherit => "Inherit".to_owned(),
+        SyncToneOverride::Default => "Default".to_owned(),
+        SyncToneOverride::Darker => "Darker".to_owned(),
+        SyncToneOverride::Lighter => "Lighter".to_owned(),
+        SyncToneOverride::Contrast => "Contrast".to_owned(),
+    };
+    let options: Vec<ChoiceOption> = [
         ("Inherit", SyncToneOverride::Inherit),
         ("Default", SyncToneOverride::Default),
         ("Darker", SyncToneOverride::Darker),
@@ -253,33 +284,60 @@ fn tone_row(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
     .into_iter()
     .map(|(label, ov)| {
         let id = target.id.clone();
-        let active = current_override == ov;
-        (
-            label.to_owned(),
-            active,
-            Rc::new(move |s: &mut SettingsState, _: &mut Tx| {
-                s.set_sync_target_tone(&id, ov);
-            }) as PickHandler,
-        )
+        let selected = current_override == ov;
+        ChoiceOption::new(label, selected, move |s, _| {
+            s.set_sync_target_tone(&id, ov);
+        })
     })
     .collect();
-    let tone_key = format!("app-sync-tone-{}", target.id);
-    let tone_strip = segmented_toggles_owned(look, &tone_key, choices);
+    let tone_menu = choice_menu(
+        state,
+        look,
+        ChoiceSpec {
+            id: Cow::Owned(format!("app-sync-tone-{}", target.id)),
+            title: Cow::Borrowed("Theme tone"),
+            current: current_label,
+            disabled: false,
+            options,
+        },
+        menu_layer,
+    );
     let tone_desc = match target.tone_override {
-        None => format!(
-            "Inheriting global theme tone ({}).",
-            tone_label(target.effective_tone)
-        ),
-        Some(ov) => format!("Overriding global theme tone with {}.", tone_label(ov)),
+        None => format!("Global tone: {}", tone_label(target.effective_tone)),
+        Some(ov) => format!("Overriding global tone: {}", tone_label(ov)),
     };
     option_row(
         look,
         RowSpec::new(
             &format!("app-sync-target-tone-{}", target.id),
-            "Theme tone override",
+            "Theme tone",
             &tone_desc,
         ),
-        tone_strip,
+        tone_menu,
+    )
+}
+
+fn advanced_row(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
+    let customize_id = target.id.clone();
+    let short_name = target_short_name(target);
+    let description =
+        format!("Edit the Luau script that generates the {short_name} configuration.");
+    option_row(
+        look,
+        RowSpec::new(
+            &format!("app-sync-advanced-{}", target.id),
+            "Advanced",
+            &description,
+        ),
+        action_button(
+            look,
+            format!("app-sync-customize-{}", target.id),
+            "Customize Reducer",
+            Some(IconName::Code),
+            false,
+            false,
+            move |s, _| s.customize_sync_reducer(&customize_id),
+        ),
     )
 }
 
@@ -470,145 +528,206 @@ fn write_confirm_banner(look: &KylverLook, confirm: &SyncWriteConfirm) -> El {
     banner.child(write_confirm_actions(look, confirm, confirm_label))
 }
 
-fn sync_actions(
-    look: &KylverLook,
-    target: &SyncPluginDescriptor,
-    has_conflict: bool,
-    pause_scope: Option<SyncPauseScope>,
-) -> El {
-    let preview_id = target.id.clone();
-    let sync_id = target.id.clone();
-    let force_id = target.id.clone();
-    let is_paused = pause_scope.is_some();
-    let run_label = if is_paused { "Sync Once" } else { "Sync Now" };
-    let force_label = if is_paused {
-        "Overwrite Once"
-    } else {
-        "Force Overwrite"
-    };
+enum FooterButtonTone {
+    Ghost,
+    Primary,
+}
 
-    let mut action_strip = row()
-        .w_full()
+struct FooterButton {
+    key: String,
+    label: &'static str,
+    icon: IconName,
+    tone: FooterButtonTone,
+}
+
+fn footer_button(
+    look: &KylverLook,
+    spec: FooterButton,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    let c = &look.kit.c;
+    let (fill, border, ink, hover, pressed, px, ring_offset) = match spec.tone {
+        FooterButtonTone::Ghost => (
+            Color::TRANSPARENT,
+            Color::TRANSPARENT,
+            c.text_base,
+            c.hover,
+            c.pressed,
+            10.0,
+            -2.0,
+        ),
+        FooterButtonTone::Primary => (
+            c.bg_accent,
+            look.border_accent,
+            c.text_inverse,
+            mix_srgb(c.bg_accent, c.text_inverse, 0.12),
+            mix_srgb(c.bg_accent, c.text_inverse, 0.20),
+            12.0,
+            2.0,
+        ),
+    };
+    row()
+        .key(spec.key)
+        .role("button")
+        .label(spec.label)
+        .min_h(30.0)
+        .px(px)
+        .py(5.0)
+        .gap(6.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(fill)
+        .border(1.0, border)
+        .focusable(true)
+        .focus_ring(2.0, ring_offset, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover(hover)
+        .press(pressed)
+        .press_on_return()
+        .on_press(on_press)
+        .child(look.icon_el(spec.icon, 14.0, ink))
+        .child(
+            text(spec.label)
+                .font(small_medium_font(look))
+                .color(ink)
+                .a11y_hidden(),
+        )
+}
+
+fn footer_left_actions(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
+    let revert_id = target.id.clone();
+    let mut left = row()
+        .grow(1.0)
+        .min_w(0.0)
         .flex_wrap()
         .gap(8.0)
         .items_center()
-        .child(action_button(
+        .child(footer_button(
             look,
-            format!("app-sync-preview-{}", target.id),
-            "Preview Diff",
-            Some(IconName::FileText),
-            false,
-            false,
-            move |s, _| s.preview_sync_target(Some(preview_id.clone())),
-        ))
-        .child(action_button(
-            look,
-            format!("app-sync-run-{}", target.id),
-            run_label,
-            Some(IconName::Refresh),
-            !is_paused,
-            false,
-            move |s, _| {
-                if is_paused {
-                    s.request_sync_write(&sync_id, false);
-                } else {
-                    s.run_sync_now(Some(sync_id.clone()), false);
-                }
+            FooterButton {
+                key: format!("app-sync-revert-{}", target.id),
+                label: "Revert",
+                icon: IconName::RotateCcw,
+                tone: FooterButtonTone::Ghost,
             },
+            move |s, _| s.revert_sync_target(&revert_id),
         ));
 
+    if !target.user_settings.is_empty() {
+        let reset_id = target.id.clone();
+        left = left.child(action_button(
+            look,
+            format!("app-sync-reset-{}", target.id),
+            "Reset Settings",
+            Some(IconName::Refresh),
+            false,
+            false,
+            move |s, _| s.reset_sync_target_settings(&reset_id),
+        ));
+    }
+    left
+}
+
+fn footer_right_actions(
+    look: &KylverLook,
+    target: &SyncPluginDescriptor,
+    has_conflict: bool,
+    is_paused: bool,
+) -> El {
+    let mut right = row().min_w(0.0).flex_wrap().gap(8.0).items_center();
+
     if has_conflict {
-        action_strip = action_strip.child(action_button(
+        let force_id = target.id.clone();
+        let force_label = if is_paused {
+            "Overwrite Once"
+        } else {
+            "Force Overwrite"
+        };
+        right = right.child(action_button(
             look,
             format!("app-sync-force-{}", target.id),
             force_label,
             Some(IconName::Warning),
             false,
             false,
-            move |s, _| s.request_sync_write(&force_id, true),
+            move |s, tx| {
+                s.request_sync_write(&force_id, true);
+                tx.scroll_into_view_in(
+                    "settings-page-scroll",
+                    format!("app-sync-write-confirm-{force_id}"),
+                );
+            },
         ));
     }
 
-    action_strip
+    let preview_id = target.id.clone();
+    right = right.child(action_button(
+        look,
+        format!("app-sync-preview-{}", target.id),
+        "Preview Diff",
+        None,
+        false,
+        false,
+        move |s, _| s.preview_sync_target(Some(preview_id.clone())),
+    ));
+
+    right.child(footer_sync_button(look, &target.id, is_paused))
 }
 
-struct TargetActionsContext<'a> {
-    target: &'a SyncPluginDescriptor,
-    has_conflict: bool,
-    pause_scope: Option<SyncPauseScope>,
-    pending_write: Option<&'a SyncWriteConfirm>,
-}
-
-fn target_actions_header(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
-    let c = &look.kit.c;
-    let files_meta = format!(
-        "{} managed file(s) \u{00B7} v{} \u{00B7} {}",
-        target.owned_file_count, target.version, target.id
-    );
-    col()
-        .gap(2.0)
-        .child(
-            text("Target actions")
-                .font(row_title_font(look))
-                .color(c.text_base),
-        )
-        .child(
-            text(files_meta)
-                .font(row_desc_font(look))
-                .color(c.text_muted),
-        )
-}
-
-fn target_actions(look: &KylverLook, ctx: TargetActionsContext<'_>) -> El {
-    let target = ctx.target;
-    let revert_id = target.id.clone();
-    let reset_id = target.id.clone();
-    let customize_id = target.id.clone();
-    let action_strip = sync_actions(look, target, ctx.has_conflict, ctx.pause_scope)
-        .child(action_button(
+fn footer_sync_button(look: &KylverLook, target_id: &str, is_paused: bool) -> El {
+    let sync_id = target_id.to_owned();
+    if is_paused {
+        action_button(
             look,
-            format!("app-sync-revert-{}", target.id),
-            "Revert",
-            Some(IconName::Trash),
-            false,
-            false,
-            move |s, _| s.revert_sync_target(&revert_id),
-        ))
-        .child(action_button(
-            look,
-            format!("app-sync-reset-{}", target.id),
-            "Reset Settings",
+            format!("app-sync-run-{target_id}"),
+            "Sync Once",
             Some(IconName::Refresh),
             false,
-            target.user_settings.is_empty(),
-            move |s, _| s.reset_sync_target_settings(&reset_id),
-        ))
-        .child(action_button(
+            false,
+            move |s, tx| {
+                s.request_sync_write(&sync_id, false);
+                tx.scroll_into_view_in(
+                    "settings-page-scroll",
+                    format!("app-sync-write-confirm-{sync_id}"),
+                );
+            },
+        )
+    } else {
+        footer_button(
             look,
-            format!("app-sync-customize-{}", target.id),
-            "Customize Reducer",
-            Some(IconName::Code),
-            false,
-            false,
-            move |s, _| s.customize_sync_reducer(&customize_id),
-        ));
+            FooterButton {
+                key: format!("app-sync-run-{target_id}"),
+                label: "Sync Now",
+                icon: IconName::Refresh,
+                tone: FooterButtonTone::Primary,
+            },
+            move |s, _| s.run_sync_now(Some(sync_id.clone()), false),
+        )
+    }
+}
 
-    let mut section = col()
+fn footer_actions(
+    look: &KylverLook,
+    target: &SyncPluginDescriptor,
+    has_conflict: bool,
+    pause_scope: Option<SyncPauseScope>,
+) -> El {
+    row()
         .key(format!("app-sync-actions-{}", target.id))
         .w_full()
         .min_w(0.0)
-        .px(18.0)
-        .py(15.0)
-        .gap(10.0)
-        .child(target_actions_header(look, target));
-    if let Some(scope) = ctx.pause_scope {
-        section = section.child(pause_notice(look, &target.id, scope));
-    }
-    section = section.child(action_strip);
-    if let Some(confirm) = ctx.pending_write {
-        section = section.child(write_confirm_banner(look, confirm));
-    }
-    section
+        .pt(12.0)
+        .flex_wrap()
+        .gaps(8.0, 12.0)
+        .items_center()
+        .border_sides([1.0, 0.0, 0.0, 0.0], panel_border(look))
+        .child(footer_left_actions(look, target))
+        .child(footer_right_actions(
+            look,
+            target,
+            has_conflict,
+            pause_scope.is_some(),
+        ))
 }
 
 fn schema_rows(
@@ -617,46 +736,28 @@ fn schema_rows(
     query: &SearchQuery,
     menu_layer: &mut Vec<El>,
 ) -> Vec<Option<El>> {
-    let look = &state.look;
     if target.settings_schema.is_empty() {
-        let customize_id = target.id.clone();
-        vec![Some(option_row(
-            look,
-            RowSpec::new(
-                &format!("app-sync-no-schema-{}", target.id),
-                "No declarative settings",
-                "This sync target exposes no settings_schema fields. Customize its Luau reducer directly to adjust behavior.",
-            ),
-            action_button(
-                look,
-                format!("app-sync-empty-schema-edit-{}", target.id),
-                "Customize Reducer",
-                Some(IconName::Code),
-                false,
-                false,
-                move |s, _| s.customize_sync_reducer(&customize_id),
-            ),
-        ))]
-    } else {
-        let target_matches_all = query.is_empty()
-            || query.matches_fields(&[&target.name, &target.id, &target.description])
-            || category_matches(target.category, query);
-        let visible_fields: Vec<&SettingFieldSchema> = target
-            .settings_schema
-            .iter()
-            .filter(|field| target_matches_all || field_matches_query(field, query))
-            .collect();
-
-        let schema_target = SchemaFormTarget::SyncTarget(target.id.clone());
-        let editor_target = sync_editor_target(state, target);
-        build_schema_rows(
-            state,
-            look,
-            &schema_target,
-            &visible_fields,
-            &|key| target.resolved_settings.get(key),
-            editor_target,
-            menu_layer,
-        )
+        return Vec::new();
     }
+    let look = &state.look;
+    let target_matches_all = query.is_empty()
+        || query.matches_fields(&[&target.name, &target.id, &target.description])
+        || category_matches(target.category, query);
+    let visible_fields: Vec<&SettingFieldSchema> = target
+        .settings_schema
+        .iter()
+        .filter(|field| target_matches_all || field_matches_query(field, query))
+        .collect();
+
+    let schema_target = SchemaFormTarget::SyncTarget(target.id.clone());
+    let editor_target = sync_editor_target(state, target);
+    build_schema_rows(
+        state,
+        look,
+        &schema_target,
+        &visible_fields,
+        &|key| target.resolved_settings.get(key),
+        editor_target,
+        menu_layer,
+    )
 }
