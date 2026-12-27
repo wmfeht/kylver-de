@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 mod canvas;
+mod guidance;
+mod palette;
 mod toolbar;
 
 use std::os::fd::BorrowedFd;
@@ -29,8 +31,7 @@ const MIN_REGION_EXTENT_PX: f32 = 8.0;
 pub(super) const HANDLE_SIZE: f32 = 8.0;
 const HANDLE_HIT_HALF: f32 = 6.0;
 const TOOLBAR_BOTTOM_MARGIN: f32 = 28.0;
-const TOOLBAR_HEIGHT: f32 = 48.0;
-const TOOLBAR_FALLBACK_HIT_WIDTH: f32 = 960.0;
+const TOOLBAR_FALLBACK_HIT_WIDTH: f32 = 720.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureTargetKind {
@@ -338,12 +339,22 @@ impl CaptureOverlayState {
 
     fn over_fallback_toolbar(&self, (x, y): (f32, f32)) -> bool {
         let (vw, vh) = self.viewport;
-        let bar_w = TOOLBAR_FALLBACK_HIT_WIDTH.min((vw - 24.0).max(200.0));
-        let bar_h = toolbar::toolbar_height(vw);
+        let bar_w = TOOLBAR_FALLBACK_HIT_WIDTH.min((vw - 32.0).max(260.0));
+        let bar_h = if self.shows_guidance_card() {
+            310.0
+        } else if self.target_kind == CaptureTargetKind::FullScreen {
+            220.0
+        } else {
+            175.0
+        };
         let left = (vw - bar_w) * 0.5;
-        let top = vh - TOOLBAR_BOTTOM_MARGIN - bar_h - 8.0;
-        let bottom = vh - TOOLBAR_BOTTOM_MARGIN + 8.0;
-        x >= left && x <= left + bar_w && y >= top && y <= bottom
+        let top = if self.shows_guidance_card() {
+            ((vh - bar_h) * 0.5).max(16.0)
+        } else {
+            (vh - TOOLBAR_BOTTOM_MARGIN - bar_h).max(16.0)
+        };
+        let bottom = top + bar_h;
+        x >= left - 4.0 && x <= left + bar_w + 4.0 && y >= top - 4.0 && y <= bottom + 4.0
     }
 
     pub fn on_canvas_pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -427,11 +438,25 @@ impl CaptureOverlayState {
 
     fn capture_hovered_window(&mut self) -> bool {
         self.refresh_hovered_window();
-        if self.hovered_window_id.is_none() {
+        if self.resolved_window_target().is_none() {
             return false;
         }
         self.commit_capture();
         true
+    }
+
+    pub(super) fn shows_guidance_card(&self) -> bool {
+        match self.target_kind {
+            CaptureTargetKind::Region => {
+                let dragging_visible = self.is_dragging()
+                    && self
+                        .selection
+                        .is_some_and(|[_, _, w, h]| w >= 2.0 && h >= 2.0);
+                !dragging_visible && self.capture_region().is_none()
+            }
+            CaptureTargetKind::Window => self.resolved_window_target().is_none(),
+            CaptureTargetKind::FullScreen => false,
+        }
     }
 
     fn capture_region(&self) -> Option<[f32; 4]> {
@@ -626,31 +651,26 @@ impl CaptureOverlayState {
     pub fn resolved_target(&self) -> Option<CaptureTarget> {
         match self.target_kind {
             CaptureTargetKind::Region => self.resolved_region_target(),
-            CaptureTargetKind::Window => Some(self.resolved_window_target()),
+            CaptureTargetKind::Window => self.resolved_window_target(),
             CaptureTargetKind::FullScreen => Some(CaptureTarget::FullScreen),
         }
     }
 
     fn resolved_region_target(&self) -> Option<CaptureTarget> {
-        if let Some([x, y, w, h]) = self.capture_region() {
-            return Some(CaptureTarget::Region {
+        self.capture_region()
+            .map(|[x, y, w, h]| CaptureTarget::Region {
                 x: x.round() as i32,
                 y: y.round() as i32,
                 width: (w.round() as u32).max(1),
                 height: (h.round() as u32).max(1),
-            });
-        }
-        if self.selection.is_some() || self.region_too_small {
-            None
-        } else {
-            Some(CaptureTarget::FullScreen)
-        }
+            })
     }
 
-    fn resolved_window_target(&self) -> CaptureTarget {
+    fn resolved_window_target(&self) -> Option<CaptureTarget> {
         self.hovered_window_id
+            .filter(|id| self.active_windows.iter().any(|w| w.id == *id))
             .or_else(|| self.active_windows.iter().find(|w| w.focused).map(|w| w.id))
-            .map_or(CaptureTarget::FullScreen, |id| CaptureTarget::Window { id })
+            .map(|id| CaptureTarget::Window { id })
     }
 
     fn refresh_hovered_window(&mut self) -> bool {
@@ -675,7 +695,9 @@ impl CaptureOverlayState {
     }
 
     fn hovered_window(&self) -> Option<&WindowSummary> {
-        let id = self.hovered_window_id?;
+        let Some(CaptureTarget::Window { id }) = self.resolved_window_target() else {
+            return None;
+        };
         self.active_windows.iter().find(|w| w.id == id)
     }
 
@@ -748,6 +770,33 @@ impl CaptureOverlay {
     pub const fn panel_id() -> &'static str {
         CAPTURE_OVERLAY_SURFACE_ID
     }
+
+    fn sync_toolbar_rect(&mut self) {
+        let rect = self
+            .inner
+            .cpu_runtime()
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("capture-toolbar-pill"))
+            .map(|e| e.rect);
+        if let Some(rect) = rect {
+            let _ = self.inner.cpu_runtime_mut().update_state(|state, _tx| {
+                state.toolbar_rect = Some(rect);
+                false
+            });
+        }
+    }
+
+    fn finish_canvas_pointer_button(&mut self, x: f32, y: f32, was_canvas_drag: bool) {
+        let disp = self.dispatcher.clone();
+        self.inner
+            .cpu_runtime_mut()
+            .inspect_state(|state| state.drain_actions(&disp));
+        if was_canvas_drag && !self.canvas_drag_active {
+            self.inner.on_pointer_move(x, y);
+        }
+    }
 }
 
 impl PanelDriver for CaptureOverlay {
@@ -799,6 +848,9 @@ impl PanelDriver for CaptureOverlay {
     }
 
     fn on_pointer_move(&mut self, x: f32, y: f32) {
+        if !self.canvas_drag_active {
+            self.sync_toolbar_rect();
+        }
         let mut sync_rune_pointer = false;
         let _ = self.inner.cpu_runtime_mut().update_state(|state, _tx| {
             sync_rune_pointer = !self.canvas_drag_active;
@@ -815,32 +867,26 @@ impl PanelDriver for CaptureOverlay {
     }
 
     fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        if !self.canvas_drag_active {
+            self.sync_toolbar_rect();
+        }
         let was_canvas_drag = self.canvas_drag_active;
         let mut route_to_toolbar = false;
         let _ = self.inner.cpu_runtime_mut().update_state(|state, _tx| {
             if !self.canvas_drag_active && state.is_over_toolbar(x, y) {
                 route_to_toolbar = true;
-                false
-            } else {
-                if button == PointerButton::Primary
-                    && state.target_kind == CaptureTargetKind::Region
-                {
-                    self.canvas_drag_active = pressed;
-                }
-                state.on_canvas_pointer_button(x, y, button, pressed)
+                return false;
             }
+            if button == PointerButton::Primary && state.target_kind == CaptureTargetKind::Region {
+                self.canvas_drag_active = pressed;
+            }
+            state.on_canvas_pointer_button(x, y, button, pressed)
         });
 
         if route_to_toolbar {
             self.inner.on_pointer_button(x, y, button, pressed);
         } else {
-            let disp = self.dispatcher.clone();
-            self.inner
-                .cpu_runtime_mut()
-                .inspect_state(|state| state.drain_actions(&disp));
-            if was_canvas_drag && !self.canvas_drag_active {
-                self.inner.on_pointer_move(x, y);
-            }
+            self.finish_canvas_pointer_button(x, y, was_canvas_drag);
         }
     }
 
@@ -1296,25 +1342,148 @@ mod tests {
     }
 
     #[test]
-    fn initial_region_mode_preserves_full_screen_shortcut() {
+    fn initial_region_mode_requires_explicit_screen_choice() {
         let (mut overlay, rx) = new_video_overlay();
         assert_eq!(
             region_snapshot(&mut overlay),
+            (CaptureTargetKind::Region, true, false, None, false)
+        );
+        assert!(cta_disabled(&overlay));
+        let texts = overlay_texts(&overlay);
+        assert!(texts.iter().any(|t| t == "Drag to select a region"));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "To record the full screen, press")
+        );
+        assert!(texts.iter().any(|t| t == "3"));
+        assert!(texts.iter().any(|t| t == "Enter"));
+        assert!(texts.iter().any(|t| t == "Record region"));
+
+        click_overlay_key(&mut overlay, "cap-cta-go");
+        press_overlay_key(&mut overlay, Key::Enter);
+        press_overlay_key(&mut overlay, Key::Text(" ".to_owned()));
+        assert!(rx.try_iter().next().is_none());
+
+        press_overlay_key(&mut overlay, Key::Text("3".to_owned()));
+        assert_eq!(
+            region_snapshot(&mut overlay),
             (
-                CaptureTargetKind::Region,
+                CaptureTargetKind::FullScreen,
                 true,
                 false,
                 Some(CaptureTarget::FullScreen),
                 true,
             )
         );
+        assert!(!cta_disabled(&overlay));
+        assert!(overlay_texts(&overlay).iter().any(|t| t == "Record screen"));
+
+        press_overlay_key(&mut overlay, Key::Enter);
+        assert_eq!(decode_record_target(&rx), CaptureTarget::FullScreen);
+    }
+
+    #[test]
+    fn photo_region_mode_blocks_silent_full_screen_and_updates_copy() {
+        let (mut overlay, rx) = new_video_overlay();
+        press_overlay_key(&mut overlay, Key::Text("s".to_owned()));
+        let disp = overlay.dispatcher.clone();
+        overlay
+            .inner
+            .cpu_runtime_mut()
+            .inspect_state(|st| st.drain_actions(&disp));
+        let _ = rx.try_iter().count();
+
+        let texts = overlay_texts(&overlay);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "To capture the full screen, press")
+        );
+        assert!(texts.iter().any(|t| t == "Capture region"));
+        assert!(cta_disabled(&overlay));
+
+        press_overlay_key(&mut overlay, Key::Enter);
+        assert!(rx.try_iter().next().is_none());
+
+        press_overlay_key(&mut overlay, Key::Text("3".to_owned()));
+        assert!(!cta_disabled(&overlay));
         assert!(
             overlay_texts(&overlay)
                 .iter()
-                .any(|t| t.contains("Enter for full screen"))
+                .any(|t| t == "Capture screen")
         );
         press_overlay_key(&mut overlay, Key::Enter);
-        assert_eq!(decode_record_target(&rx), CaptureTarget::FullScreen);
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        assert_eq!(actions.len(), 2);
+        let ShellAction::CaptureRequest { action, args_json } = &actions[1] else {
+            panic!("expected CaptureRequest, got {:?}", actions[1]);
+        };
+        assert_eq!(action, "screenshot");
+        let parsed: CaptureAction = serde_json::from_str(args_json).expect("decode CaptureAction");
+        assert!(matches!(
+            parsed,
+            CaptureAction::Screenshot {
+                target: CaptureTarget::FullScreen,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn window_mode_refuses_silent_full_screen_without_valid_target() {
+        let (mut overlay, rx) = new_video_overlay();
+        press_overlay_key(&mut overlay, Key::Text("2".to_owned()));
+        assert_eq!(
+            region_snapshot(&mut overlay),
+            (CaptureTargetKind::Window, true, false, None, false)
+        );
+        assert!(cta_disabled(&overlay));
+        let texts = overlay_texts(&overlay);
+        assert!(texts.iter().any(|t| t == "No windows on this workspace"));
+        assert!(texts.iter().any(|t| t == "Record window"));
+
+        click_overlay_key(&mut overlay, "cap-cta-go");
+        press_overlay_key(&mut overlay, Key::Enter);
+        overlay.on_pointer_button(100.0, 100.0, PointerButton::Primary, true);
+        overlay.on_pointer_button(100.0, 100.0, PointerButton::Primary, false);
+        assert!(rx.try_iter().next().is_none());
+
+        let _ = overlay.inner.cpu_runtime_mut().update_state(|st, _tx| {
+            st.hovered_window_id = Some(999);
+            st.active_windows = vec![WindowSummary {
+                id: 10,
+                app_id: "foot".to_owned(),
+                title: "Term".to_owned(),
+                workspace_id: 1,
+                focused: false,
+                geometry: [20, 40, 600, 500],
+                ..WindowSummary::default()
+            }];
+            true
+        });
+        step_overlay(&mut overlay);
+        assert_eq!(
+            region_snapshot(&mut overlay),
+            (CaptureTargetKind::Window, true, false, None, false)
+        );
+        assert!(cta_disabled(&overlay));
+
+        overlay.on_pointer_move(100.0, 100.0);
+        step_overlay(&mut overlay);
+        assert_eq!(
+            region_snapshot(&mut overlay),
+            (
+                CaptureTargetKind::Window,
+                true,
+                false,
+                Some(CaptureTarget::Window { id: 10 }),
+                true,
+            )
+        );
+        assert!(!cta_disabled(&overlay));
+        press_overlay_key(&mut overlay, Key::Enter);
+        assert_eq!(decode_record_target(&rx), CaptureTarget::Window { id: 10 });
     }
 
     #[test]
@@ -1423,7 +1592,7 @@ mod tests {
         st.open_with_mode(CaptureOverlayMode::Screenshot);
         assert_eq!(
             (st.region_too_small(), st.resolved_target(), st.can_commit()),
-            (false, Some(CaptureTarget::FullScreen), true)
+            (false, None, false)
         );
     }
 
