@@ -111,6 +111,7 @@ impl HdrPopoverState {
     }
 
     pub(super) fn emit_sdr_patch(&mut self, patch: SdrToHdrPatch) {
+        self.save_button_focused = false;
         let Some(window_id) = self.snapshot.target_window_id else {
             return;
         };
@@ -123,6 +124,7 @@ impl HdrPopoverState {
     }
 
     pub(super) fn emit_hdr_patch(&mut self, patch: HdrContentPatch) {
+        self.save_button_focused = false;
         let Some(window_id) = self.snapshot.target_window_id else {
             return;
         };
@@ -135,6 +137,7 @@ impl HdrPopoverState {
     }
 
     pub(super) fn emit_output_patch(&mut self, patch: OutputHdrPatch) {
+        self.save_button_focused = false;
         let output_name = self.snapshot.output_name.clone();
         if output_name.is_empty() {
             return;
@@ -148,6 +151,7 @@ impl HdrPopoverState {
     }
 
     pub(super) fn apply_preset(&mut self, preset: &HdrPreset) {
+        self.save_button_focused = false;
         let Some(window_id) = self.snapshot.target_window_id else {
             return;
         };
@@ -173,6 +177,7 @@ impl HdrPopoverState {
     }
 
     pub(super) fn toggle_output_hdr(&mut self, enabled: bool) {
+        self.save_button_focused = false;
         if enabled
             && !self.snapshot.output_hdr_capable
             && !self.snapshot.output_config.force_hdr_capable
@@ -231,7 +236,7 @@ impl HdrPopoverState {
         if delete_saved && !self.snapshot.can_delete_saved_rule {
             return false;
         }
-        self.save_menu_open = false;
+        self.clear_save_menu_state();
         self.push_action(ShellAction::ResetWindowHdr {
             window_id,
             delete_saved,
@@ -269,7 +274,8 @@ impl HdrPopoverState {
             }
             _ => self.snapshot.target_app_id.clone(),
         };
-        self.save_menu_open = false;
+        self.clear_save_menu_state();
+        self.measured_card_rect = None;
         self.push_action(ShellAction::SaveWindowHdr {
             window_id,
             scope: scope.to_owned(),
@@ -316,6 +322,7 @@ impl HdrPopoverState {
     }
 
     pub(super) fn clear_row(&mut self, row: HdrControlRow) -> bool {
+        self.save_button_focused = false;
         if let Some(field) = hdr_patch_field_for_row(row) {
             self.snapshot
                 .overridden_fields

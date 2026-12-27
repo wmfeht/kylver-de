@@ -15,13 +15,13 @@ use rune::{FontSmoothing, Key, KeyEvent, Mods, PointerButton};
 
 use super::*;
 
-struct TestPopover {
-    surface: HdrPopoverSurface,
+pub(super) struct TestPopover {
+    pub(super) surface: HdrPopoverSurface,
     actions: Arc<Mutex<Vec<ShellAction>>>,
 }
 
 impl TestPopover {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let actions = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&actions);
         let disp = ShellDispatcher::new(move |act| {
@@ -33,12 +33,12 @@ impl TestPopover {
         Self { surface, actions }
     }
 
-    fn take_actions(&self) -> Vec<ShellAction> {
+    pub(super) fn take_actions(&self) -> Vec<ShellAction> {
         let mut g = self.actions.lock().expect("actions lock");
         std::mem::take(&mut *g)
     }
 
-    fn send_snapshot(&mut self, snap: &HdrPopoverStateSnapshot) {
+    pub(super) fn send_snapshot(&mut self, snap: &HdrPopoverStateSnapshot) {
         let json = serde_json::to_string(snap).expect("serialize snap");
         let disp = self.surface.dispatcher.clone();
         self.surface
@@ -47,14 +47,14 @@ impl TestPopover {
         self.step();
     }
 
-    fn step(&mut self) {
+    pub(super) fn step(&mut self) {
         let disp = self.surface.dispatcher.clone();
         if let Some(meta) = self.surface.step_frame(0.016, &disp).expect("step_frame") {
             self.surface.on_frame_done(meta.slot_idx, meta.frame_seq);
         }
     }
 
-    fn press_key(&mut self, key: Key, mods: Mods) {
+    pub(super) fn press_key(&mut self, key: Key, mods: Mods) {
         let disp = self.surface.dispatcher.clone();
         let ev = KeyEvent { key, mods };
         let _ = self.surface.on_key(ev.clone(), true, false, &disp);
@@ -62,7 +62,7 @@ impl TestPopover {
         self.step();
     }
 
-    fn element_texts(&self) -> Vec<String> {
+    pub(super) fn element_texts(&self) -> Vec<String> {
         self.surface
             .inner
             .cpu_runtime()
@@ -73,7 +73,7 @@ impl TestPopover {
             .collect()
     }
 
-    fn element_rect(&self, key: &str) -> [f32; 4] {
+    pub(super) fn element_rect(&self, key: &str) -> [f32; 4] {
         self.surface
             .inner
             .cpu_runtime()
@@ -85,7 +85,7 @@ impl TestPopover {
             .rect
     }
 
-    fn state(&self) -> &HdrPopoverState {
+    pub(super) fn state(&self) -> &HdrPopoverState {
         &self.surface.inner.cpu_runtime().runtime().state
     }
 
@@ -106,7 +106,7 @@ impl TestPopover {
         self.step();
     }
 
-    fn click_key(&mut self, key: &str) {
+    pub(super) fn click_key(&mut self, key: &str) {
         let rect = self.element_rect(key);
         let x = rect[0] + rect[2] * 0.5;
         let y = rect[1] + rect[3] * 0.5;
@@ -119,7 +119,7 @@ impl TestPopover {
     }
 }
 
-fn sdr_snapshot(output_hdr_enabled: bool) -> HdrPopoverStateSnapshot {
+pub(super) fn sdr_snapshot(output_hdr_enabled: bool) -> HdrPopoverStateSnapshot {
     HdrPopoverStateSnapshot {
         target_window_id: Some(101),
         target_window_title: "Firefox".to_owned(),
@@ -691,11 +691,7 @@ fn multi_output_revert_clear_preserves_sibling_and_720p_body_scrolls_within_blur
         )
         .expect("DP-2 revert clear");
     assert_eq!(
-        p.surface
-            .inner
-            .cpu_runtime()
-            .runtime()
-            .state
+        p.state()
             .snapshot
             .revert_pending
             .as_ref()
@@ -703,7 +699,7 @@ fn multi_output_revert_clear_preserves_sibling_and_720p_body_scrolls_within_blur
         Some(("DP-1", 11))
     );
 
-    // Unverified incapable output disables the HDR toggle visually and emits no action.
+    p.press_key(Key::Escape, Mods::default());
     p.press_key(Key::Tab, Mods::default());
     p.take_actions();
     p.click_key("hdr-output-enabled");

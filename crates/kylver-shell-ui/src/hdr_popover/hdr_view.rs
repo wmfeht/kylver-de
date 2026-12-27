@@ -210,7 +210,7 @@ fn advanced_section(state: &HdrPopoverState, look: &KylverLook, style: PanelStyl
     let kit = &look.kit;
     let c = &kit.c;
     let hdr = state.snapshot.resolved_window.hdr;
-    let focused = state.focused_row == Some(HdrControlRow::AdvancedToggle);
+    let focused = state.row_is_focused(HdrControlRow::AdvancedToggle);
     let icon = if state.advanced_expanded {
         IconName::ChevronDown
     } else {

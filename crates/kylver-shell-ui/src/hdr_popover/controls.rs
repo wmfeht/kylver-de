@@ -469,7 +469,7 @@ pub(super) fn slider_row(
     on_change: impl Fn(&mut HdrPopoverState, f32, &mut Tx) + 'static,
 ) -> El {
     let overridden = state.is_row_overridden(spec.row_id);
-    let focused = state.focused_row == Some(spec.row_id);
+    let focused = state.row_is_focused(spec.row_id);
     let row_id = spec.row_id;
     let slider = panel_slider_styled(
         PanelSliderSpec {
@@ -520,7 +520,7 @@ pub(super) fn segment_row(
     on_select: impl Fn(&mut HdrPopoverState, usize) + Clone + 'static,
 ) -> El {
     let overridden = state.is_row_overridden(spec.row_id);
-    let focused = state.focused_row == Some(spec.row_id);
+    let focused = state.row_is_focused(spec.row_id);
     let seg = segmented_control_styled(
         spec.key,
         spec.options,
@@ -645,7 +645,7 @@ pub(super) fn focusable_toggle_row(
 ) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let focused = state.focused_row == Some(spec.row_id);
+    let focused = state.row_is_focused(spec.row_id);
     let inner = if spec.disabled {
         let track_w = 34.0;
         let track_h = 18.0;
