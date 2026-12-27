@@ -375,7 +375,7 @@ fn polkit_masks_password_never_leaks_plaintext_and_wipes_on_error_submit_cancel_
     let spec = mgr.modal_spec("kylver.polkit").expect("polkit modal spec");
     assert!(!spec.dismiss_on_escape);
     assert!(!spec.dismiss_on_outside_click);
-    assert_eq!(spec.width, Some(420.0));
+    assert_eq!(spec.width, Some(500.0));
 
     let ctx = default_modal_ctx(false);
     let open = mgr
@@ -459,17 +459,76 @@ fn check_details_disclosure(mgr: &mut ExtensionManager, ctx: &ModalCtx) {
 }
 
 fn check_identity_cycle(mgr: &mut ExtensionManager) {
+    assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "p", "text": "p" })));
     assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "Tab" })));
     let st_after_tab = mgr
         .on_ipc("kylver.polkit", "state", Vec::new())
         .expect("state");
     assert_eq!(st_after_tab["selected_identity"], json!("root"));
+    assert_eq!(st_after_tab["password_len"], json!(0));
 
     assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "Tab", "shift": true })));
     let st_after_shift_tab = mgr
         .on_ipc("kylver.polkit", "state", Vec::new())
         .expect("state");
     assert_eq!(st_after_shift_tab["selected_identity"], json!("alice"));
+}
+
+#[test]
+fn polkit_and_drive_unlock_render_caps_lock_and_keyboard_layout_cues() {
+    let bridge = Arc::new(PolkitMockBridge::default());
+    bridge.push_prompt(sample_polkit_prompt("cookie-cues"));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+
+    let ctx_caps_off = ModalCtx {
+        caps_lock: false,
+        xkb_layout: "DE".to_owned(),
+        ..default_modal_ctx(false)
+    };
+    let _ = mgr
+        .on_modal_open("kylver.polkit", json!({}), &ctx_caps_off)
+        .expect("open polkit");
+    let tree_off = mgr
+        .render_modal("kylver.polkit", &ctx_caps_off)
+        .expect("render off");
+    assert!(find_node_by_key(&tree_off, "polkit-xkb-badge").is_some());
+    assert!(find_node_by_key(&tree_off, "polkit-caps-lock-badge").is_none());
+    let mut texts_off = Vec::new();
+    collect_all_strings(&tree_off, &mut texts_off);
+    assert!(texts_off.contains(&"DE".to_owned()), "{texts_off:?}");
+    assert!(!texts_off.contains(&"Caps Lock is on".to_owned()));
+
+    let ctx_caps_on = ModalCtx {
+        caps_lock: true,
+        xkb_layout: "US".to_owned(),
+        ..default_modal_ctx(false)
+    };
+    let tree_on = mgr
+        .render_modal("kylver.polkit", &ctx_caps_on)
+        .expect("render on");
+    assert!(find_node_by_key(&tree_on, "polkit-xkb-badge").is_some());
+    assert!(find_node_by_key(&tree_on, "polkit-caps-lock-badge").is_some());
+    let mut texts_on = Vec::new();
+    collect_all_strings(&tree_on, &mut texts_on);
+    assert!(texts_on.contains(&"US".to_owned()), "{texts_on:?}");
+    assert!(
+        texts_on.contains(&"Caps Lock is on".to_owned()),
+        "{texts_on:?}"
+    );
+
+    let drive_args = json!({
+        "mode": "drive_unlock",
+        "device": "/dev/example",
+        "label": "Backup"
+    });
+    let _ = mgr
+        .on_modal_open("kylver.polkit", drive_args, &ctx_caps_on)
+        .expect("open drive unlock");
+    let drive_tree = mgr
+        .render_modal("kylver.polkit", &ctx_caps_on)
+        .expect("render drive unlock");
+    assert!(find_node_by_key(&drive_tree, "polkit-xkb-badge").is_some());
+    assert!(find_node_by_key(&drive_tree, "polkit-caps-lock-badge").is_some());
 }
 
 fn submit_successfully(mgr: &mut ExtensionManager, bridge: &PolkitMockBridge, key: &str) {

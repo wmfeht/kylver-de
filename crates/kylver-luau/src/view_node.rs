@@ -760,6 +760,8 @@ pub enum ViewNode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         selected: Option<String>,
         options: Vec<ChoiceOption>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -75,6 +75,7 @@ impl ShellHost {
 
 fn build_auto_modal_ctx(hub: &ServiceHub, args: serde_json::Value) -> ModalCtx {
     let snap = hub.snapshot();
+    let comp = snap.compositor.raw();
     ModalCtx {
         monitor_name: snap
             .compositor
@@ -88,6 +89,8 @@ fn build_auto_modal_ctx(hub: &ServiceHub, args: serde_json::Value) -> ModalCtx {
         corner_radius: snap.theme.tokens.base_radius,
         reduce_motion: false,
         is_light: snap.theme.tokens.is_light,
+        caps_lock: comp.keyboard_locks.caps_lock,
+        xkb_layout: comp.input.keyboard.active_short_code.clone(),
         args,
         open_generation: 1,
         ..ModalCtx::default()

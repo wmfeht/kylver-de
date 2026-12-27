@@ -58,6 +58,8 @@ fn build_modal_ctx(size: (f32, f32), scale: f32, is_light: bool) -> ModalCtx {
         reduce_motion: false,
         is_light,
         emoji_font: false,
+        caps_lock: false,
+        xkb_layout: "US".to_owned(),
         open_generation: 1,
         args: json!({}),
     }

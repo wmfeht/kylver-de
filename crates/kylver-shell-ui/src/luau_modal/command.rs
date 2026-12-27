@@ -135,6 +135,8 @@ impl LuauModalSurface {
             reduce_motion: cached.reduce_motion,
             is_light: cached.is_light,
             emoji_font: kylver_kit::fonts::has_emoji_font(),
+            caps_lock: cached.caps_lock,
+            xkb_layout: cached.xkb_layout,
             args: parsed_args.clone(),
             open_generation: self.open_generation,
         };

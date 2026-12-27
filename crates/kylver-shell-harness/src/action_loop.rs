@@ -208,6 +208,15 @@ impl HarnessActionLoop {
             reduce_motion: false,
             is_light: false,
             emoji_font: kylver_kit::fonts::has_emoji_font(),
+            caps_lock: self
+                .compositor_state
+                .as_ref()
+                .is_some_and(|c| c.keyboard_locks.caps_lock),
+            xkb_layout: self
+                .compositor_state
+                .as_ref()
+                .map(|c| c.input.keyboard.active_short_code.clone())
+                .unwrap_or_default(),
             open_generation: 1,
             args: args.clone(),
         };

@@ -9,11 +9,15 @@ use rune::{Cursor, El, col, row, spacer, text};
 use serde_json::json;
 use std::sync::Arc;
 
-use super::{LuauHostTarget, NodeRenderCtx, merge_event_payload};
+use super::{
+    LuauHostTarget, NodeRenderCtx, finite_clamped, merge_event_payload, resolve_color,
+    resolve_named_icon,
+};
 
 pub(super) fn dropdown<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El {
     let ViewNode::Dropdown {
         label,
+        icon,
         selected,
         options,
         placeholder,
@@ -26,6 +30,7 @@ pub(super) fn dropdown<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &View
     };
     let ctx = render.ctx;
     let label = label.as_deref();
+    let icon = icon.as_deref();
     let selected = selected.as_deref();
     let placeholder = placeholder.as_deref();
     let disabled = *disabled;
@@ -51,11 +56,14 @@ pub(super) fn dropdown<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &View
             .map(|o| (o.value.clone(), o.label.clone()))
     };
 
+    let custom_trigger_style =
+        render.props.style.bg.is_some() || render.props.style.border_color.is_some();
     let mut trigger = dropdown_trigger(
         render,
         &key,
         DropdownLabel {
             label,
+            icon,
             current_text,
             selected: selected_idx.is_some(),
             disabled,
@@ -76,7 +84,31 @@ pub(super) fn dropdown<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &View
     if disabled {
         container = container.opacity(0.5);
     }
-    render.style_control::<S>(container, &key)
+    style_dropdown_container::<S>(render, container, &key, custom_trigger_style)
+}
+
+fn style_dropdown_container<S: LuauHostTarget>(
+    render: NodeRenderCtx<'_>,
+    container: El,
+    key: &str,
+    custom_trigger_style: bool,
+) -> El {
+    if !custom_trigger_style {
+        return render.style_control::<S>(container, key);
+    }
+    // Trigger already painted custom fill, border, radius, and height directly.
+    let mut outer_props = render.props.clone();
+    outer_props.style.bg = None;
+    outer_props.style.border_color = None;
+    outer_props.style.border_width = None;
+    outer_props.style.radius = None;
+    outer_props.style.height = None;
+    let outer = NodeRenderCtx {
+        ctx: render.ctx,
+        props: &outer_props,
+        path: render.path,
+    };
+    outer.style_control::<S>(container, key)
 }
 
 fn labelled_dropdown(render: NodeRenderCtx<'_>, label: Option<&str>) -> El {
@@ -100,58 +132,105 @@ fn labelled_dropdown(render: NodeRenderCtx<'_>, label: Option<&str>) -> El {
 
 struct DropdownLabel<'a> {
     label: Option<&'a str>,
+    icon: Option<&'a str>,
     current_text: &'a str,
     selected: bool,
     disabled: bool,
 }
 
+struct TriggerColors {
+    fill: rune::Color,
+    border: rune::Color,
+    border_width: f32,
+    height: f32,
+    radius: f32,
+    value: rune::Color,
+    icon: rune::Color,
+}
+
+impl TriggerColors {
+    fn from_render(render: NodeRenderCtx<'_>, selected: bool) -> Self {
+        let ctx = render.ctx;
+        let look = ctx.look;
+        let style = &render.props.style;
+        Self {
+            fill: style
+                .bg
+                .as_deref()
+                .map_or(look.fill.muted, |tok| resolve_color(tok, look)),
+            border: style
+                .border_color
+                .as_deref()
+                .map_or(look.border_base, |tok| resolve_color(tok, look)),
+            border_width: finite_clamped(style.border_width.unwrap_or(1.0), 1.0, 0.5, 64.0),
+            height: style
+                .height
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .unwrap_or(30.0),
+            radius: resolve_panel_radius(
+                style.radius.unwrap_or_else(|| look.round(6.0)),
+                ctx.panel_style.corner_radius,
+            ),
+            value: style.color.as_deref().map_or(
+                if selected {
+                    look.text_base
+                } else {
+                    look.text_muted
+                },
+                |tok| resolve_color(tok, look),
+            ),
+            icon: if style.color.is_some() {
+                resolve_color("auth.muted", look)
+            } else {
+                look.text_muted
+            },
+        }
+    }
+}
+
 fn dropdown_trigger(render: NodeRenderCtx<'_>, key: &str, spec: DropdownLabel<'_>) -> El {
     let ctx = render.ctx;
     let look = ctx.look;
-    let DropdownLabel {
-        label,
-        current_text,
-        selected,
-        disabled,
-    } = spec;
-
-    row()
+    let colors = TriggerColors::from_render(render, spec.selected);
+    let mut trigger = row()
         .key(key)
         .role("combobox")
-        .label(label.unwrap_or(current_text))
+        .label(spec.label.unwrap_or(spec.current_text))
         .w_full()
-        .h(30.0)
-        .px(10.0)
+        .h(colors.height)
+        .px(12.0)
         .gap(8.0)
         .items_center()
-        .radius(resolve_panel_radius(
-            look.round(6.0),
-            ctx.panel_style.corner_radius,
-        ))
-        .fill(look.fill.muted)
+        .radius(colors.radius)
+        .fill(colors.fill)
         .hover_fill(look.kit.c.hover)
         .press_fill(look.kit.c.pressed)
-        .border(1.0, look.border_base)
-        .cursor(if disabled {
+        .border(colors.border_width, colors.border)
+        .cursor(if spec.disabled {
             Cursor::Default
         } else {
             Cursor::Pointer
-        })
+        });
+    if !spec.disabled {
+        trigger = trigger
+            .focusable(true)
+            .focus_ring(2.0, -2.0, look.kit.c.border_focus);
+    }
+    if let Some(icon_name) = spec.icon.and_then(resolve_named_icon) {
+        trigger = trigger.child(icon_el(icon_name, 15.0, colors.icon));
+    }
+    trigger
         .child(
-            text(current_text)
+            text(spec.current_text)
                 .font(scale_text_style(
                     look.kit.ty.ui_compact,
                     ctx.panel_style.font_scale,
                 ))
-                .color(if selected {
-                    look.text_base
-                } else {
-                    look.text_muted
-                })
+                .color(colors.value)
                 .truncate(),
         )
         .child(spacer())
-        .child(icon_el(IconName::ChevronDown, 14.0, look.text_muted))
+        .child(icon_el(IconName::ChevronDown, 14.0, colors.icon))
 }
 
 pub(super) fn segmented<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNode) -> El {

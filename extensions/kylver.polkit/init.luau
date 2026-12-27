@@ -176,7 +176,7 @@ local function parse_prompt_status(raw: any): (boolean, string)
 		if lower == "authenticating" then
 			return true, ""
 		elseif lower == "error" then
-			return false, "Authentication failed. Please try again."
+			return false, "Authentication failed. Try again."
 		end
 		return false, ""
 	elseif type(raw) == "table" then
@@ -190,7 +190,7 @@ local function parse_prompt_status(raw: any): (boolean, string)
 				if type(msg) == "string" and trim(msg) ~= "" then
 					return false, trim(msg)
 				end
-				return false, "Authentication failed. Please try again."
+				return false, "Authentication failed. Try again."
 			end
 		end
 	end
@@ -379,6 +379,10 @@ local function cycle_identity(state: PolkitState, delta: number)
 	local count = #state.identities
 	local next_idx = ((cur_idx - 1 + delta) % count) + 1
 	local next_user = state.identities[next_idx].username
+	if next_user ~= state.selected_identity then
+		wipe_password(state)
+		state.error_text = ""
+	end
 	state.selected_identity = next_user
 	if state.cookie ~= "" then
 		pcall(shell.polkit.select_identity, state.cookie, next_user)
@@ -578,7 +582,7 @@ local function submit_active(state: PolkitState)
 	else
 		state.authenticating = false
 		wipe_password(state)
-		set_error(state, extract_submit_error(ok, res, "Authentication failed. Please try again."))
+		set_error(state, extract_submit_error(ok, res, "Authentication failed. Try again."))
 	end
 end
 
@@ -816,6 +820,10 @@ function M.on_action(state: PolkitState, action_id: string, payload: any)
 		if not state.authenticating and state.mode == "polkit" and type(payload) == "table" then
 			local uname = if type(payload.username) == "string" then payload.username else payload.value
 			if type(uname) == "string" and has_identity(state.identities, uname) then
+				if uname ~= state.selected_identity then
+					wipe_password(state)
+					state.error_text = ""
+				end
 				state.selected_identity = uname
 				if state.cookie ~= "" then
 					pcall(shell.polkit.select_identity, state.cookie, uname)
@@ -884,25 +892,76 @@ end
 
 -- Declarative Modal Renderer
 
-function M.render_modal(state: PolkitState, modal_ctx: any): any
-	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
-	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
-	local reduce_motion = ctx.reduce_motion == true
-	local radius = math.min(math.max(0, corner_radius), 12)
-	local field_radius = math.min(radius, 8)
-	-- Match the manifest's logical width cap and the card frame's 14px padding.
-	local inner_width = math.min(420, math.max(320, ctx.monitor_width or 1920) * 0.90) - 2 * 14
-	local has_error = state.error_text ~= ""
-	local is_drive = state.mode == "drive_unlock"
+local function resolve_xkb_label(ctx: any): string
+	if type(ctx.xkb_layout) == "string" then
+		local trimmed = trim(ctx.xkb_layout)
+		if trimmed ~= "" then
+			return trimmed
+		end
+	end
+	return "US"
+end
 
-	local header_icon = if is_drive then "󰋊" else "󰌾"
+local function build_details_toggle(state: PolkitState, keycap_radius: number): any
+	local chevron = if state.details_expanded then "chevron-down" else "chevron-right"
+	return ui.row({
+		key = "polkit-details-toggle",
+		align = "center",
+		gap = 6,
+		padding = { v = 3, h = 4 },
+		a11y_label = if state.details_expanded then "Hide details" else "Show details",
+		on_press = ui.action("toggle_details"),
+	}, {
+		ui.icon({
+			key = "polkit-details-chevron",
+			name = chevron,
+			size = 13,
+			color = "auth.muted",
+		}),
+		ui.text("Details", {
+			key = "polkit-details-label",
+			color = "auth.muted",
+			font_size = 12,
+			font_weight = "medium",
+		}),
+		ui.box({
+			key = "polkit-details-shortcut",
+			bg = "auth.field.bg",
+			border_color = "auth.border",
+			border_width = 1,
+			radius = keycap_radius,
+			padding = { v = 2, h = 6 },
+			align = "center",
+			justify = "center",
+		}, {
+			ui.text("Ctrl+D", {
+				key = "polkit-details-shortcut-text",
+				color = "text.strong",
+				font_family = "mono",
+				font_size = 10.5,
+				font_weight = "medium",
+			}),
+		}),
+	})
+end
+
+local function build_header_band(
+	state: PolkitState,
+	is_drive: boolean,
+	card_width: number,
+	inner_width: number,
+	font_scale: number,
+	keycap_radius: number,
+	has_details: boolean
+): any
+	local header_icon = if is_drive then "hard-drive" else "lock"
 	local header_title = if state.message ~= ""
 		then state.message
 		elseif is_drive then ("Unlock " .. (if state.drive_label ~= "" then state.drive_label else "Encrypted Drive"))
 		else "Authentication is required"
 	local header_subtitle = if is_drive then state.drive_device else state.action_id
 
-	local header_children: { any } = {
+	local title_children: { any } = {
 		ui.text(header_title, {
 			key = "polkit-title",
 			color = "text.strong",
@@ -913,194 +972,274 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 	}
 	if header_subtitle ~= "" then
 		table.insert(
-			header_children,
+			title_children,
 			ui.text(header_subtitle, {
 				key = "polkit-subtitle",
-				color = "text.muted",
-				font_size = 11,
-				ellipsize = true,
+				color = "auth.muted",
+				font_family = "mono",
+				font_size = 11.5,
+				wrap = true,
 			})
 		)
 	end
 
-	local header = ui.row({
-		key = "polkit-header",
-		width = inner_width,
-		align = "center",
-		gap = 12,
-	}, {
-		ui.box({
-			key = "polkit-icon-badge",
-			width = 40,
-			height = 40,
-			radius = field_radius,
-			bg = if has_error then "urgent.bg" else "accent.bg",
-			border_color = if has_error then "danger" else "accent",
-			border_width = 1,
-			align = "center",
-			justify = "center",
-		}, {
-			ui.icon({
-				key = "polkit-icon",
-				glyph = header_icon,
-				size = 18,
-				color = if has_error then "danger" else "accent.fg",
-			}),
+	local identity_row_children: { any } = {
+		ui.icon({
+			key = "polkit-icon",
+			name = header_icon,
+			size = 20,
+			color = "auth.icon",
 		}),
 		ui.col({
 			key = "polkit-header-text",
 			flex = 1,
 			min_width = 0,
-			gap = 3,
-		}, header_children),
-	})
+			gap = 2,
+		}, title_children),
+	}
 
-	local body_children: { any } = { header }
+	local stack_details = has_details and (inner_width < 340 * font_scale)
+	if has_details and not stack_details then
+		table.insert(identity_row_children, build_details_toggle(state, keycap_radius))
+	end
 
-	-- Collapsible Vendor / Technical Details Disclosure (hidden by default)
-	local detail_entries = build_detail_entries(state)
-	if #detail_entries > 0 then
-		local details_label = if state.details_expanded then "Details ▾" else "Details ▸"
-		local details_col_children: { any } = {
-			ui.row({
-				key = "polkit-details-header",
-				width = inner_width,
-				align = "center",
-				justify = "space-between",
-				gap = 8,
-			}, {
-				ui.button({
-					key = "polkit-details-toggle",
-					label = details_label,
-					variant = "ghost",
-					padding = { v = 3, h = 8 },
-					font_size = 11,
-					on_press = ui.action("toggle_details"),
-				}),
-				ui.text("Ctrl+D", {
-					key = "polkit-details-shortcut",
-					color = "text.muted",
-					font_size = 10,
-				}),
-			}),
-		}
-
-		if state.details_expanded then
-			local detail_rows: { any } = {}
-			for idx, entry in ipairs(detail_entries) do
-				table.insert(
-					detail_rows,
-					ui.row({
-						key = "polkit-detail-row:" .. tostring(idx),
-						width = inner_width - 20,
-						align = "start",
-						gap = 8,
-					}, {
-						ui.text(entry.label .. ":", {
-							key = "polkit-detail-key:" .. tostring(idx),
-							color = "text.muted",
-							font_size = 11,
-							font_weight = "medium",
-						}),
-						ui.text(entry.value, {
-							key = "polkit-detail-val:" .. tostring(idx),
-							color = "text.strong",
-							font_size = 11,
-							flex = 1,
-							min_width = 0,
-							wrap = true,
-						}),
-					})
-				)
-			end
-			table.insert(
-				details_col_children,
-				ui.col({
-					key = "polkit-details-panel",
-					width = inner_width,
-					bg = "surface.raised",
-					border_color = "border",
-					border_width = 1,
-					radius = field_radius,
-					padding = { v = 8, h = 10 },
-					gap = 4,
-				}, detail_rows)
-			)
-		end
-
+	local band_children: { any } = {
+		ui.row({
+			key = "polkit-header-main",
+			width = inner_width,
+			align = "center",
+			gap = 12,
+		}, identity_row_children),
+	}
+	if stack_details then
 		table.insert(
-			body_children,
-			ui.col({
-				key = "polkit-details-section",
+			band_children,
+			ui.row({
+				key = "polkit-header-details-row",
 				width = inner_width,
-				gap = 6,
-			}, details_col_children)
+				justify = "end",
+				align = "center",
+			}, {
+				build_details_toggle(state, keycap_radius),
+			})
 		)
 	end
 
-	-- Identity selector (Polkit mode)
-	if not is_drive and #state.identities > 0 then
-		if #state.identities == 1 then
-			table.insert(
-				body_children,
-				ui.row({
-					key = "polkit-single-identity",
-					width = inner_width,
-					align = "center",
-					gap = 6,
-					padding = { v = 5, h = 10 },
-					radius = field_radius,
-					bg = "surface.raised",
-				}, {
-					ui.icon({
-						key = "polkit-user-icon",
-						glyph = "󰀄",
-						size = 13,
-						color = "text.muted",
-					}),
-					ui.text(state.selected_identity, {
-						key = "polkit-user-name",
-						color = "text.strong",
-						font_size = 12,
-						font_weight = "medium",
-					}),
-				})
-			)
-		else
-			local options: { ChoiceOption } = {}
-			for _, id in ipairs(state.identities) do
-				table.insert(options, id.username)
-			end
-			table.insert(
-				body_children,
-				ui.col({
-					key = "polkit-identity-selector",
-					width = inner_width,
-					gap = 4,
-				}, {
-					ui.dropdown({
-						key = "polkit-identity-dropdown",
-						width = inner_width,
-						label = "Account",
-						selected = state.selected_identity,
-						options = options,
-						disabled = state.authenticating,
-						on_change = ui.action("select_identity"),
-					}),
-					ui.text("Tab / Shift+Tab switch account", {
-						key = "polkit-identity-tab-hint",
-						color = "text.muted",
-						font_size = 10,
-						width = inner_width,
-						min_width = 0,
-						wrap = true,
-					}),
-				})
-			)
+	return ui.col({
+		key = "polkit-header",
+		width = card_width,
+		bg = "auth.band",
+		padding = { h = 20, v = 14 },
+		gap = 8,
+	}, band_children)
+end
+
+local function build_details_panel(
+	detail_entries: { DetailEntry },
+	inner_width: number,
+	field_radius: number
+): any
+	local detail_rows: { any } = {}
+	for idx, entry in ipairs(detail_entries) do
+		table.insert(
+			detail_rows,
+			ui.row({
+				key = "polkit-detail-row:" .. tostring(idx),
+				width = inner_width - 20,
+				align = "start",
+				gap = 8,
+			}, {
+				ui.text(entry.label .. ":", {
+					key = "polkit-detail-key:" .. tostring(idx),
+					color = "auth.muted",
+					font_size = 11,
+					font_weight = "medium",
+				}),
+				ui.text(entry.value, {
+					key = "polkit-detail-val:" .. tostring(idx),
+					color = "text.strong",
+					font_family = "mono",
+					font_size = 11,
+					flex = 1,
+					min_width = 0,
+					wrap = true,
+				}),
+			})
+		)
+	end
+	return ui.col({
+		key = "polkit-details-panel",
+		width = inner_width,
+		bg = "auth.field.bg",
+		border_color = "auth.border",
+		border_width = 1,
+		radius = field_radius,
+		padding = { v = 8, h = 10 },
+		gap = 4,
+	}, detail_rows)
+end
+
+local function build_identity_section(
+	state: PolkitState,
+	inner_width: number,
+	field_radius: number
+): any
+	local control: any
+	if #state.identities == 1 then
+		control = ui.row({
+			key = "polkit-single-identity",
+			width = inner_width,
+			height = 38,
+			align = "center",
+			gap = 8,
+			padding = { h = 12 },
+			radius = field_radius,
+			bg = "auth.field.bg",
+			border_color = "auth.border",
+			border_width = 1,
+		}, {
+			ui.icon({
+				key = "polkit-user-icon",
+				name = "user",
+				size = 15,
+				color = "auth.muted",
+			}),
+			ui.text(state.selected_identity, {
+				key = "polkit-user-name",
+				color = "text.strong",
+				font_size = 12.5,
+				font_weight = "medium",
+				flex = 1,
+				min_width = 0,
+				ellipsize = true,
+			}),
+		})
+	else
+		local options: { ChoiceOption } = {}
+		for _, id in ipairs(state.identities) do
+			table.insert(options, id.username)
 		end
+		control = ui.dropdown({
+			key = "polkit-identity-dropdown",
+			width = inner_width,
+			height = 38,
+			icon = "user",
+			bg = "auth.field.bg",
+			border_color = "auth.border",
+			border_width = 1,
+			radius = field_radius,
+			color = "text.strong",
+			selected = state.selected_identity,
+			options = options,
+			disabled = state.authenticating,
+			on_change = ui.action("select_identity"),
+		})
 	end
 
-	-- Masked password field (NEVER renders plaintext) with shake effect on error
+	return ui.col({
+		key = "polkit-identity-selector",
+		width = inner_width,
+		gap = 6,
+	}, {
+		ui.text("Account", {
+			key = "polkit-identity-label",
+			color = "text.strong",
+			font_size = 12.5,
+			font_weight = "bold",
+		}),
+		control,
+	})
+end
+
+local function build_cue_row(
+	is_drive: boolean,
+	caps_lock: boolean,
+	xkb_layout: string,
+	inner_width: number,
+	font_scale: number
+): any
+	local pw_label = ui.text(if is_drive then "Passphrase" else "Password", {
+		key = "polkit-password-label",
+		color = "text.strong",
+		font_size = 12.5,
+		font_weight = "bold",
+	})
+
+	local cues: { any } = {
+		ui.row({
+			key = "polkit-xkb-badge",
+			align = "center",
+			gap = 5,
+		}, {
+			ui.icon({
+				key = "polkit-xkb-icon",
+				name = "keyboard",
+				size = 14,
+				color = "auth.muted",
+			}),
+			ui.text(xkb_layout, {
+				key = "polkit-xkb-label",
+				color = "auth.muted",
+				font_family = "mono",
+				font_size = 12,
+				font_weight = "semibold",
+			}),
+		}),
+	}
+	if caps_lock then
+		table.insert(
+			cues,
+			ui.row({
+				key = "polkit-caps-lock-badge",
+				align = "center",
+				gap = 5,
+			}, {
+				ui.icon({
+					key = "polkit-caps-lock-icon",
+					name = "alert-triangle",
+					size = 14,
+					color = "auth.warning",
+				}),
+				ui.text("Caps Lock is on", {
+					key = "polkit-caps-lock-label",
+					color = "auth.warning",
+					font_size = 12,
+					font_weight = "semibold",
+				}),
+			})
+		)
+	end
+
+	local cue_cluster = ui.row({
+		key = "polkit-cues",
+		align = "center",
+		gap = 12,
+	}, cues)
+
+	local stack_cues = caps_lock and inner_width < 310 * font_scale
+	if stack_cues then
+		return ui.col({
+			key = "polkit-cue-row",
+			width = inner_width,
+			gap = 4,
+		}, { pw_label, cue_cluster })
+	end
+	return ui.row({
+		key = "polkit-cue-row",
+		width = inner_width,
+		align = "center",
+		justify = "space-between",
+		gap = 8,
+	}, { pw_label, cue_cluster })
+end
+
+local function build_password_field(
+	state: PolkitState,
+	is_drive: boolean,
+	inner_width: number,
+	field_radius: number,
+	reduce_motion: boolean
+): any
 	local masked = mask_password(state.password)
 	local has_input = #masked > 0
 	local placeholder = if state.authenticating
@@ -1109,44 +1248,125 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 		elseif is_drive then "Enter passphrase..."
 		else "Enter password..."
 
+	local caret_radius = if field_radius <= 0 then 0 else 1
+	local caret = ui.box({
+		key = "polkit-password-caret",
+		width = 2,
+		height = 18,
+		radius = caret_radius,
+		bg = "text.strong",
+	})
+
+	local content_children: { any } = {}
+	if state.authenticating then
+		table.insert(
+			content_children,
+			ui.text(placeholder, {
+				key = "polkit-password-display",
+				flex = 1,
+				min_width = 0,
+				color = "auth.muted",
+				font_size = 13,
+				ellipsize = true,
+			})
+		)
+	elseif has_input then
+		table.insert(
+			content_children,
+			ui.text(masked, {
+				key = "polkit-password-display",
+				min_width = 0,
+				color = "text.strong",
+				font_size = 16,
+				ellipsize = true,
+			})
+		)
+		table.insert(content_children, caret)
+	else
+		table.insert(content_children, caret)
+		table.insert(
+			content_children,
+			ui.text(placeholder, {
+				key = "polkit-password-display",
+				flex = 1,
+				min_width = 0,
+				color = "auth.muted",
+				font_size = 13,
+				ellipsize = true,
+			})
+		)
+	end
+
 	local shake_effect: EffectSequenceSpec? = if (not reduce_motion) and state.error_seq > 0
 		then { preset = "shake" :: EffectSequencePreset, amplitude = 8, trigger = state.error_seq }
 		else nil
 
-	local password_box = ui.row({
+	return ui.row({
 		key = "polkit-password-field",
 		width = inner_width,
 		height = 42,
-		bg = "surface.raised",
-		border_color = if has_error then "danger" elseif state.authenticating then "border" else "accent",
-		border_width = 1.5,
+		bg = "auth.field.bg",
+		border_color = if state.authenticating then "auth.border" else "auth.field.focus",
+		border_width = 2,
 		radius = field_radius,
 		padding = { h = 12 },
-		gap = 10,
+		gap = 8,
 		align = "center",
 		effect_sequence = shake_effect,
 	}, {
 		ui.icon({
 			key = "polkit-password-icon",
-			glyph = if is_drive then "󰌋" else "󰌆",
-			size = 14,
-			color = if has_error then "danger" elseif has_input then "accent" else "text.muted",
+			name = "key",
+			size = 16,
+			color = "text.strong",
 		}),
-		ui.text(if has_input then masked else placeholder, {
-			key = "polkit-password-display",
+		ui.row({
+			key = "polkit-password-content",
 			flex = 1,
 			min_width = 0,
-			color = if has_input then "text.strong" else "text.muted",
-			font_size = if has_input then 16 else 13,
-			ellipsize = true,
-		}),
+			align = "center",
+			gap = 6,
+			clip = true,
+		}, content_children),
 	})
-	table.insert(body_children, password_box)
+end
 
-	-- Authenticating / verifying progress banner
+function M.render_modal(state: PolkitState, modal_ctx: any): any
+	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
+	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
+	local font_scale: number = if type(ctx.font_scale) == "number" and ctx.font_scale > 0
+		then ctx.font_scale
+		else 1
+	local reduce_motion = ctx.reduce_motion == true
+	local caps_lock = ctx.caps_lock == true
+	local xkb_layout = resolve_xkb_label(ctx)
+
+	local radius = math.min(math.max(0, corner_radius), 12)
+	local field_radius = if radius <= 0 then 0 else math.min(radius, 6)
+	local keycap_radius = if radius <= 0 then 0 else 3
+	local card_width = math.min(500, math.max(320, (ctx.monitor_width or 1920) * 0.90))
+	local inner_width = card_width - 2 * 20
+	local has_error = state.error_text ~= ""
+	local is_drive = state.mode == "drive_unlock"
+	local detail_entries = build_detail_entries(state)
+	local has_details = #detail_entries > 0
+
+	local body_children: { any } = {}
+	if has_details and state.details_expanded then
+		table.insert(body_children, build_details_panel(detail_entries, inner_width, field_radius))
+	end
+	if not is_drive and #state.identities > 0 then
+		table.insert(body_children, build_identity_section(state, inner_width, field_radius))
+	end
+
+	local password_section_children: { any } = {
+		build_cue_row(is_drive, caps_lock, xkb_layout, inner_width, font_scale),
+		build_password_field(state, is_drive, inner_width, field_radius, reduce_motion),
+	}
+
 	if state.authenticating then
 		table.insert(
-			body_children,
+			password_section_children,
 			ui.col({
 				key = "polkit-verifying-banner",
 				width = inner_width,
@@ -1162,39 +1382,33 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 				}),
 				ui.text(if is_drive then "Unlocking encrypted drive..." else "Verifying credentials...", {
 					key = "polkit-verifying-label",
-					color = "text.muted",
+					color = "auth.muted",
 					font_size = 11,
 				}),
 			})
 		)
 	end
 
-	-- Error banner
 	if has_error then
 		table.insert(
-			body_children,
+			password_section_children,
 			ui.row({
 				key = "polkit-error-banner",
 				width = inner_width,
-				bg = "urgent.bg",
-				border_color = "danger",
-				border_width = 1,
-				radius = field_radius,
-				padding = { v = 8, h = 10 },
-				gap = 8,
+				gap = 7,
 				align = "center",
 			}, {
 				ui.icon({
 					key = "polkit-error-icon",
-					glyph = "󰀪",
-					size = 14,
-					color = "danger",
+					name = "shield-alert",
+					size = 15,
+					color = "auth.danger",
 				}),
 				ui.text(state.error_text, {
 					key = "polkit-error-text",
 					flex = 1,
 					min_width = 0,
-					color = "danger",
+					color = "auth.danger",
 					font_size = 12,
 					wrap = true,
 				}),
@@ -1202,69 +1416,83 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 		)
 	end
 
-	table.insert(body_children, ui.separator({ key = "polkit-footer-sep", width = inner_width }))
+	table.insert(
+		body_children,
+		ui.col({
+			key = "polkit-password-section",
+			width = inner_width,
+			gap = 8,
+		}, password_section_children)
+	)
 
-	-- Action buttons + keyboard hint
 	local submit_label = if state.authenticating
 		then (if is_drive then "Unlocking..." else "Verifying...")
 		elseif is_drive then "Unlock"
 		else "Authenticate"
 
-	local multi_user = not is_drive and #state.identities > 1
-	local hint_text = if multi_user
-		then "Enter submit · Tab switch user · Esc cancel"
-		else "Enter submit · Esc cancel"
-
-	-- Give shortcuts their own line when they would compete with the actions.
-	local stacked = multi_user or inner_width < 350 * (ctx.font_scale or 1)
-	local footer_container: typeof(ui.col) = if stacked then ui.col else ui.row
-	local footer = footer_container({
+	local footer = ui.row({
 		key = "polkit-footer",
-		width = inner_width,
-		align = if stacked then "end" else "center",
-		justify = "space-between",
-		gap = if stacked then 6 else 12,
+		width = card_width,
+		bg = "auth.band",
+		padding = { h = 20, v = 12 },
+		align = "center",
+		justify = "end",
 	}, {
-		ui.text(hint_text, {
-			key = "polkit-footer-hint",
-			color = "text.muted",
-			font_size = 11,
-			width = if stacked then inner_width else nil,
-			flex = if stacked then nil else 1,
-			min_width = 0,
-			wrap = true,
-		}),
 		ui.row({
 			key = "polkit-footer-actions",
 			align = "center",
-			gap = 8,
+			gap = 10,
 		}, {
 			ui.button({
 				key = "polkit-cancel-btn",
 				label = "Cancel",
-				variant = "ghost",
-				padding = { v = 6, h = 12 },
-				font_size = 12,
+				variant = "default",
+				bg = "auth.band",
+				color = "text.strong",
+				border_color = "auth.border",
+				border_width = 1,
+				radius = field_radius,
+				padding = { h = 14 },
+				font_size = 12.5,
+				font_weight = "medium",
 				on_press = ui.action("cancel"),
 			}),
 			ui.button({
 				key = "polkit-submit-btn",
 				label = submit_label,
 				variant = "primary",
+				bg = "auth.submit.bg",
+				color = "auth.submit.fg",
+				border_color = "auth.submit.border",
+				border_width = 1,
+				radius = field_radius,
 				disabled = state.authenticating,
-				padding = { v = 6, h = 14 },
-				font_size = 12,
+				padding = { h = 16 },
+				font_size = 12.5,
+				font_weight = "medium",
 				on_press = ui.action("submit"),
 			}),
 		}),
 	})
-	table.insert(body_children, footer)
 
 	return ui.col({
 		key = "kylver-polkit-modal",
-		width = inner_width,
-		gap = 12,
-	}, body_children)
+		width = card_width,
+		bg = "auth.surface",
+		gap = 0,
+	}, {
+		build_header_band(state, is_drive, card_width, inner_width, font_scale, keycap_radius, has_details),
+		ui.box({ key = "polkit-header-sep", width = card_width, height = 1, bg = "auth.divider" }),
+		ui.col({
+			key = "polkit-body",
+			width = card_width,
+			bg = "auth.surface",
+			padding = { h = 20, v = 16 },
+			gap = 14,
+		}, body_children),
+		ui.box({ key = "polkit-footer-sep", width = card_width, height = 1, bg = "auth.divider" }),
+		footer,
+	})
 end
 
 return M

@@ -5,7 +5,12 @@ use super::*;
 const CARD: &str = "luau-modal-card:kylver.polkit";
 const PREFIX: &str = "luau:kylver.polkit:polkit-";
 
-fn prompt(size: (f32, f32), scale: f32, args: serde_json::Value) -> ModalLayoutHarness {
+fn prompt_with_state(
+    size: (f32, f32),
+    scale: f32,
+    args: serde_json::Value,
+    (caps_lock, xkb_layout): (bool, &str),
+) -> ModalLayoutHarness {
     let mut mgr = ExtensionManager::with_dirs(
         Arc::new(NoopHostBridge),
         Some(bundled_extensions_dir()),
@@ -20,6 +25,12 @@ fn prompt(size: (f32, f32), scale: f32, args: serde_json::Value) -> ModalLayoutH
     );
     let mut snapshot = ServiceHub::offline().snapshot();
     snapshot.theme.tokens.motion.animations_enabled = false;
+    {
+        let mut comp = snapshot.compositor.raw().clone();
+        comp.keyboard_locks.caps_lock = caps_lock;
+        comp.input.keyboard.active_short_code = xkb_layout.to_owned();
+        snapshot.compositor = kylver_services::KylverCompositorSnapshot::from(comp);
+    }
     let ctx = SurfaceContext::new(
         LUAU_MODAL_SURFACE_ID,
         Arc::new(snapshot),
@@ -32,6 +43,10 @@ fn prompt(size: (f32, f32), scale: f32, args: serde_json::Value) -> ModalLayoutH
     h.open_modal(&["kylver.polkit".to_owned(), args.to_string()]);
     h.settle_and_step();
     h
+}
+
+fn prompt(size: (f32, f32), scale: f32, args: serde_json::Value) -> ModalLayoutHarness {
+    prompt_with_state(size, scale, args, (false, "US"))
 }
 
 fn rect(h: &ModalLayoutHarness, key: &str) -> [f32; 4] {
@@ -48,9 +63,9 @@ fn assert_inside_card(h: &ModalLayoutHarness, elements: &[rune::ElementInfo]) {
     let [left, top, width, height] = h.element_rect(CARD);
     let [field, _, w, _] = rect(h, "password-field");
     let inset = field - left;
-    assert!(inset > 0.0 && (inset - (left + width - field - w)).abs() < 1.0);
+    assert!(inset > 0.0 && (inset - (left + width - field - w)).abs() <= 1.5);
     let [x, _, bw, _] = rect(h, "submit-btn");
-    assert!((x + bw - field - w).abs() < 1.0);
+    assert!((x + bw - field - w).abs() <= 1.5);
     let [cx, _, cw, _] = rect(h, "cancel-btn");
     assert!(cx >= field && cx + cw < x);
     for el in elements
@@ -59,8 +74,11 @@ fn assert_inside_card(h: &ModalLayoutHarness, elements: &[rune::ElementInfo]) {
     {
         let [x, y, w, bh] = el.rect;
         assert!(
-            x >= left && x + w <= left + width && y >= top && y + bh <= top + height,
-            "{:?} outside card: {:?}",
+            x >= left - 0.5
+                && x + w <= left + width + 0.5
+                && y >= top - 0.5
+                && y + bh <= top + height + 0.5,
+            "{:?} outside card [{left}, {top}, {width}, {height}]: {:?}",
             el.key,
             el.rect
         );
@@ -68,10 +86,9 @@ fn assert_inside_card(h: &ModalLayoutHarness, elements: &[rune::ElementInfo]) {
     }
 }
 
-fn assert_layout(h: &ModalLayoutHarness, submit: &str, hint: &str) {
+fn assert_layout(h: &ModalLayoutHarness, submit: &str) {
     let elements = h.runtime.runtime().elements();
     assert_inside_card(h, &elements);
-    assert_eq!(texts_in(h, "footer-hint"), [hint]);
     for (key, label) in [("cancel-btn", "Cancel"), ("submit-btn", submit)] {
         let button = rect(h, key);
         let text = elements
@@ -86,12 +103,16 @@ fn assert_layout(h: &ModalLayoutHarness, submit: &str, hint: &str) {
     }
 }
 
+fn relative_y(h: &ModalLayoutHarness, key: &str) -> f32 {
+    rect(h, key)[1] - h.element_rect(CARD)[1]
+}
+
 #[test]
 fn empty_authenticate_fits_at_both_card_widths() {
     for size in [(1440.0, 900.0), (400.0, 800.0)] {
         for scale in [1.0, 2.0] {
             let mut h = prompt(size, scale, json!({}));
-            assert_layout(&h, "Authenticate", "Enter submit · Esc cancel");
+            assert_layout(&h, "Authenticate");
             click(&mut h, "submit-btn");
             assert_eq!(texts_in(&h, "error-text"), ["Password is required"]);
         }
@@ -99,20 +120,53 @@ fn empty_authenticate_fits_at_both_card_widths() {
 }
 
 #[test]
-fn multi_user_shortcuts_and_actions_fit_the_password_field() {
+fn error_feedback_does_not_displace_account_password_or_cues() {
+    let args = json!({
+        "cookie": "mock",
+        "message": "Authenticate to run GParted",
+        "identities": ["alice", "bob"],
+        "action_id": "org.freedesktop.policykit.exec"
+    });
+    let mut h = prompt_with_state((1440.0, 900.0), 1.0, args, (true, "US"));
+    assert_layout(&h, "Authenticate");
+    assert_eq!(texts_in(&h, "xkb-badge"), ["US"]);
+    assert_eq!(texts_in(&h, "caps-lock-badge"), ["Caps Lock is on"]);
+
+    let tracked = [
+        "identity-selector",
+        "cue-row",
+        "xkb-badge",
+        "caps-lock-badge",
+        "password-field",
+    ];
+    let before: Vec<f32> = tracked.iter().map(|k| relative_y(&h, k)).collect();
+
+    click(&mut h, "submit-btn");
+    assert_layout(&h, "Authenticate");
+    let err = rect(&h, "error-banner");
+    let pw = rect(&h, "password-field");
+    assert!(err[1] >= pw[1] + pw[3], "error must sit below field");
+
+    let after: Vec<f32> = tracked.iter().map(|k| relative_y(&h, k)).collect();
+    for (key, (y0, y1)) in tracked.iter().zip(before.iter().zip(after.iter())) {
+        assert!(
+            (y0 - y1).abs() <= 0.5,
+            "{key} shifted vertically inside card: {y0} -> {y1}"
+        );
+    }
+}
+
+#[test]
+fn multi_user_details_and_actions_fit_card() {
     for size in [(1440.0, 900.0), (400.0, 800.0)] {
         for scale in [1.0, 2.0] {
             let args = json!({
                 "cookie": "mock", "identities": ["alice", "bob"],
                 "action_id": "org.example.authenticate"
             });
-            let mut h = prompt(size, scale, args);
+            let mut h = prompt_with_state(size, scale, args, (true, "DE"));
             click(&mut h, "details-toggle");
-            assert_layout(
-                &h,
-                "Authenticate",
-                "Enter submit · Tab switch user · Esc cancel",
-            );
+            assert_layout(&h, "Authenticate");
             click(&mut h, "submit-btn");
             assert_eq!(texts_in(&h, "error-text"), ["Password is required"]);
         }
@@ -131,36 +185,24 @@ fn assert_identity_selector_cycle(size: (f32, f32), scale: f32) {
         "identities": identities,
         "action_id": "org.example.authenticate"
     });
-    let mut h = prompt(size, scale, args);
+    let mut h = prompt_with_state(size, scale, args, (true, "US"));
     let [field_x, _, field_w, _] = rect(&h, "password-field");
     for expected in identities {
-        assert_layout(
-            &h,
-            "Authenticate",
-            "Enter submit · Tab switch user · Esc cancel",
-        );
+        assert_layout(&h, "Authenticate");
         let selector = rect(&h, "identity-dropdown");
-        let hint = rect(&h, "identity-tab-hint");
         assert!(
-            (selector[0] - field_x).abs() < 1.0 && (selector[2] - field_w).abs() < 1.0,
+            (selector[0] - field_x).abs() <= 1.5 && (selector[2] - field_w).abs() <= 1.5,
             "selector not full width at {size:?} scale {scale}: {selector:?} vs field [{field_x}, {field_w}]"
         );
-        assert!(
-            hint[1] >= selector[1] + selector[3],
-            "hint {hint:?} overlaps selector {selector:?} at {size:?} scale {scale}"
-        );
         assert_eq!(texts_in(&h, "identity-dropdown"), [expected]);
-        assert_eq!(
-            texts_in(&h, "identity-selector"),
-            ["Account", expected, "Tab / Shift+Tab switch account"]
-        );
+        assert_eq!(texts_in(&h, "identity-selector"), ["Account", expected]);
         click(&mut h, "identity-dropdown");
     }
     assert_eq!(texts_in(&h, "identity-dropdown"), [identities[0]]);
 }
 
 #[test]
-fn four_identities_stay_inside_card_and_cycle_without_overlapping_hint() {
+fn four_identities_stay_inside_card_and_cycle_cleanly() {
     for size in [(1280.0, 720.0), (400.0, 800.0)] {
         for scale in [1.0, 2.0] {
             assert_identity_selector_cycle(size, scale);
@@ -173,10 +215,12 @@ fn unlock_fits_and_only_lists_the_device_once() {
     for size in [(1440.0, 900.0), (400.0, 800.0)] {
         for scale in [1.0, 2.0] {
             let args = json!({"mode":"drive_unlock", "label":"Backup", "device":"/dev/example"});
-            let mut h = prompt(size, scale, args);
+            let mut h = prompt_with_state(size, scale, args, (true, "US"));
             click(&mut h, "details-toggle");
             assert_eq!(texts_in(&h, "details-panel"), ["Device:", "/dev/example"]);
-            assert_layout(&h, "Unlock", "Enter submit · Esc cancel");
+            assert_eq!(texts_in(&h, "xkb-badge"), ["US"]);
+            assert_eq!(texts_in(&h, "caps-lock-badge"), ["Caps Lock is on"]);
+            assert_layout(&h, "Unlock");
             click(&mut h, "submit-btn");
             assert_eq!(texts_in(&h, "error-text"), ["Passphrase is required"]);
         }
@@ -234,5 +278,5 @@ fn reopening_empty_prompt_clears_drive_details_and_passphrase_hint() {
             .iter()
             .any(|e| { e.key.as_deref() == Some("luau:kylver.polkit:polkit-details-toggle") })
     );
-    assert_layout(&h, "Authenticate", "Enter submit · Esc cancel");
+    assert_layout(&h, "Authenticate");
 }

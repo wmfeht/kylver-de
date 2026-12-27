@@ -436,6 +436,7 @@ export type SliderProps = mergeProps<WidgetProps, {
 
 export type DropdownProps = mergeProps<WidgetProps, {
 	label: string?,
+	icon: string?,
 	selected: string?,
 	options: { ChoiceOption },
 	placeholder: string?,
@@ -677,6 +678,8 @@ export type ModalCtx = {
 	reduce_motion: boolean,
 	is_light: boolean,
 	emoji_font: boolean?,
+	caps_lock: boolean?,
+	xkb_layout: string?,
 	open_generation: number,
 	args: JsonValue,
 }
