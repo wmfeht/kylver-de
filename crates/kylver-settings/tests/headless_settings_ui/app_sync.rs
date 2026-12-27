@@ -933,6 +933,12 @@ fn pick_btop_darker_tone(rt: &mut Panel) {
             .find("settings-choice-app-sync-tone-kylver.btop-menu")
             .is_some()
     );
+    let toggle_rect = find_el_rect(rt, "settings-choice-app-sync-tone-kylver.btop-toggle");
+    let menu_rect = find_el_rect(rt, "settings-choice-app-sync-tone-kylver.btop-menu");
+    assert!(
+        menu_rect[0] + menu_rect[2] <= toggle_rect[0] + toggle_rect[2] + 1.5,
+        "tone menu {menu_rect:?} overhangs right of toggle {toggle_rect:?}"
+    );
     click_control(
         rt,
         "settings-choice-app-sync-tone-kylver.btop-opt-2",
@@ -995,6 +1001,29 @@ fn app_sync_schema_target_keeps_fields_single_customize_and_hides_clean_reset() 
     assert!(rt.runtime().find("app-sync-reset-kylver.kitty").is_none());
 }
 
+fn assert_preview_wrap_and_badges(rt: &Panel, ctx: &str) {
+    let panel = find_el_rect(rt, "app-sync-preview-panel");
+    let close = find_el_rect(rt, "app-sync-preview-close");
+    let toggle = find_el_rect(rt, "app-sync-diff-toggle-kylver.kitty-0");
+    assert_within_x_bounds(close, panel, &format!("{ctx} preview close"));
+    assert_within_x_bounds(toggle, panel, &format!("{ctx} preview diff toggle"));
+
+    let diff_box = find_el_rect(rt, "app-sync-diff-kylver.kitty-0");
+    let diff_path = find_el_rect(rt, "app-sync-diff-path-kylver.kitty-0");
+    let diff_op = find_el_rect(rt, "app-sync-diff-op-kylver.kitty-0");
+    let diff_status = find_el_rect(rt, "app-sync-diff-status-kylver.kitty-0");
+    for (name, rect) in [
+        ("path", diff_path),
+        ("op badge", diff_op),
+        ("status badge", diff_status),
+    ] {
+        assert_within_x_bounds(rect, diff_box, &format!("{ctx} diff {name}"));
+    }
+    assert_rects_disjoint(diff_path, diff_op, &format!("{ctx} path/op"));
+    assert_rects_disjoint(diff_path, diff_status, &format!("{ctx} path/status"));
+    assert_rects_disjoint(diff_op, diff_status, &format!("{ctx} op/status"));
+}
+
 #[test]
 fn app_sync_btop_and_preview_wrap_cleanly_at_narrow_width_and_both_roundness_modes() {
     for (size_label, size) in [("wide", (1440.0, 900.0)), ("narrow", (760.0, 900.0))] {
@@ -1054,11 +1083,7 @@ fn app_sync_btop_and_preview_wrap_cleanly_at_narrow_width_and_both_roundness_mod
             open_preview_report(&mut rt, report);
             settle_drawer(&mut rt);
 
-            let panel = find_el_rect(&rt, "app-sync-preview-panel");
-            let close = find_el_rect(&rt, "app-sync-preview-close");
-            let toggle = find_el_rect(&rt, "app-sync-diff-toggle-kylver.kitty-0");
-            assert_within_x_bounds(close, panel, &format!("{ctx} preview close"));
-            assert_within_x_bounds(toggle, panel, &format!("{ctx} preview diff toggle"));
+            assert_preview_wrap_and_badges(&rt, &ctx);
         }
     }
 }

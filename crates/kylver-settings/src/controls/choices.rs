@@ -178,7 +178,7 @@ impl Menu<'_> {
             .key(format!("settings-choice-{id_str}-menu"))
             .role("menu")
             .label(title_str)
-            .min_w(176.0)
+            .min_w(160.0)
             .max_h(280.0)
             .scroll(ScrollSpec {
                 stick_bottom: false,
@@ -190,19 +190,26 @@ impl Menu<'_> {
             .child(list);
 
         let mut surface = popover::raised(kit, body, kit.radius.md);
-        if look.transparency.enabled {
-            surface = surface
-                .fill(look.transparency.overlay_color(look.bg_overlay))
-                .border(
-                    1.0,
-                    look.transparency
-                        .frosted_border(kit.alpha(c.std_border, 0.5)),
-                );
+        // Keep the open menu opaque so underlying switches and button labels never ghost through.
+        let opaque_fill = Color {
+            a: 1.0,
+            ..look.transparency.opaque(c.surface_raised)
+        };
+        let border = if look.transparency.enabled {
+            look.transparency
+                .frosted_border(kit.alpha(c.std_border, 0.5))
         } else {
-            surface = surface.fill(look.bg_overlay).border(1.0, c.border_base);
-        }
+            c.border_base
+        };
+        surface = surface.fill(opaque_fill).border(1.0, border);
 
-        popover::anchored(kit, surface, &toggle_key, Placement::Bottom, look.space.xs)
+        popover::anchored(
+            kit,
+            surface,
+            &toggle_key,
+            Placement::BottomEnd,
+            look.space.xs,
+        )
     }
 }
 

@@ -34,11 +34,13 @@ pub(super) fn card(
     let mut sections = col().w_full().min_w(0.0).gap(12.0);
     sections = push_status_banners(sections, state, target, pause_scope);
 
+    let visible_fields = visible_schema_fields(target, query);
+    let has_advanced = has_advanced_section(&visible_fields);
     let mut form_rows: Vec<Option<El>> = Vec::new();
     form_rows.push(Some(mode_row(look, target)));
     form_rows.push(Some(tone_row(state, look, target, menu_layer)));
-    form_rows.extend(schema_rows(state, target, query, menu_layer));
-    form_rows.push(Some(advanced_row(look, target)));
+    form_rows.extend(schema_rows(state, target, &visible_fields, menu_layer));
+    form_rows.push(Some(advanced_row(look, target, has_advanced)));
     if let Some(form_card) = group_card(look, form_rows) {
         sections = sections.child(form_card);
     }
@@ -169,6 +171,31 @@ enum Issue<'a> {
     Error(&'a str),
 }
 
+fn error_banner_surface(look: &KylverLook) -> (Color, Color, Color) {
+    let c = &look.kit.c;
+    let base = look.transparency.opaque(c.bg_base);
+    let fill = if look.is_light {
+        mix_srgb(base, c.surface_raised, 0.60)
+    } else {
+        mix_srgb(base, Color::BLACK, 0.22)
+    };
+    let title_fg = ensure_text_contrast(c.danger.fg, fill, c.text_strong, 4.5);
+    (fill, panel_border(look), title_fg)
+}
+
+fn ensure_text_contrast(fg: Color, bg: Color, fallback: Color, min_ratio: f32) -> Color {
+    if contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    for step in 1..=20 {
+        let candidate = mix_srgb(fg, fallback, step as f32 / 20.0);
+        if contrast_ratio(candidate, bg) >= min_ratio {
+            return candidate;
+        }
+    }
+    fallback
+}
+
 fn issue_banner(look: &KylverLook, target: &SyncPluginDescriptor, issue: Issue<'_>) -> El {
     let c = &look.kit.c;
     let (key, fill, border, title_fg, msg_fg, icon, title, message) = match issue {
@@ -182,16 +209,19 @@ fn issue_banner(look: &KylverLook, target: &SyncPluginDescriptor, issue: Issue<'
             "Manual edits detected — sync paused to protect your changes",
             target.conflict_paths.join("\n"),
         ),
-        Issue::Error(err) => (
-            format!("app-sync-error-banner-{}", target.id),
-            look.bg_base,
-            look.kit.alpha(c.danger.border, 0.45),
-            c.danger.fg,
-            c.text_base,
-            IconName::Warning,
-            "Last sync failed",
-            err.to_owned(),
-        ),
+        Issue::Error(err) => {
+            let (err_fill, err_border, err_title_fg) = error_banner_surface(look);
+            (
+                format!("app-sync-error-banner-{}", target.id),
+                err_fill,
+                err_border,
+                err_title_fg,
+                c.text_base,
+                IconName::Warning,
+                "Last sync failed",
+                err.to_owned(),
+            )
+        }
     };
     col()
         .key(key)
@@ -317,25 +347,34 @@ fn tone_row(
     )
 }
 
-fn advanced_row(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
+fn advanced_row(
+    look: &KylverLook,
+    target: &SyncPluginDescriptor,
+    has_advanced_section: bool,
+) -> El {
     let customize_id = target.id.clone();
     let short_name = target_short_name(target);
+    let title = if has_advanced_section {
+        "Reducer script"
+    } else {
+        "Advanced"
+    };
     let description =
         format!("Edit the Luau script that generates the {short_name} configuration.");
     option_row(
         look,
         RowSpec::new(
             &format!("app-sync-advanced-{}", target.id),
-            "Advanced",
+            title,
             &description,
         ),
-        action_button(
+        crisp_outline_button(
             look,
-            format!("app-sync-customize-{}", target.id),
-            "Customize Reducer",
-            Some(IconName::Code),
-            false,
-            false,
+            ButtonSpec {
+                key: format!("app-sync-customize-{}", target.id),
+                label: "Customize Reducer",
+                icon: Some(IconName::Code),
+            },
             move |s, _| s.customize_sync_reducer(&customize_id),
         ),
     )
@@ -540,31 +579,121 @@ struct FooterButton {
     tone: FooterButtonTone,
 }
 
+fn relative_luminance(c: Color) -> f32 {
+    0.2126 * c.r.clamp(0.0, 1.0) + 0.7152 * c.g.clamp(0.0, 1.0) + 0.0722 * c.b.clamp(0.0, 1.0)
+}
+
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+struct ButtonPalette {
+    fill: Color,
+    border: Color,
+    ink: Color,
+    hover: Color,
+    pressed: Color,
+}
+
+fn primary_button_palette(look: &KylverLook) -> ButtonPalette {
+    let c = &look.kit.c;
+    // Shift hover and pressed away from text_inverse so contrast never drops below rest.
+    let away = if relative_luminance(c.bg_accent) >= relative_luminance(c.text_inverse) {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    ButtonPalette {
+        fill: c.bg_accent,
+        border: look.border_accent,
+        ink: c.text_inverse,
+        hover: mix_srgb(c.bg_accent, away, 0.12),
+        pressed: mix_srgb(c.bg_accent, away, 0.20),
+    }
+}
+
+fn outline_button_palette(look: &KylverLook) -> ButtonPalette {
+    let c = &look.kit.c;
+    let base = look.transparency.opaque(c.bg_base);
+    let fill = if look.is_light {
+        look.transparency.opaque(c.surface_raised)
+    } else {
+        mix_srgb(base, Color::BLACK, 0.14)
+    };
+    let border = mix_srgb(look.border_base, c.text_strong, 0.35);
+    ButtonPalette {
+        fill,
+        border,
+        ink: c.text_strong,
+        hover: mix_srgb(fill, c.text_strong, 0.08),
+        pressed: mix_srgb(fill, c.text_strong, 0.14),
+    }
+}
+
+struct ButtonSpec {
+    key: String,
+    label: &'static str,
+    icon: Option<IconName>,
+}
+
+fn crisp_outline_button(
+    look: &KylverLook,
+    spec: ButtonSpec,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    let p = outline_button_palette(look);
+    let mut btn = row()
+        .key(spec.key)
+        .role("button")
+        .label(spec.label)
+        .min_h(30.0)
+        .px(12.0)
+        .py(5.0)
+        .gap(6.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(p.fill)
+        .border(1.0, p.border)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, look.kit.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover(p.hover)
+        .press(p.pressed)
+        .press_on_return()
+        .on_press(on_press);
+    if let Some(icon_name) = spec.icon {
+        btn = btn.child(look.icon_el(icon_name, 14.0, p.ink));
+    }
+    btn.child(
+        text(spec.label)
+            .font(small_medium_font(look))
+            .color(p.ink)
+            .a11y_hidden(),
+    )
+}
+
 fn footer_button(
     look: &KylverLook,
     spec: FooterButton,
     on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
 ) -> El {
     let c = &look.kit.c;
-    let (fill, border, ink, hover, pressed, px, ring_offset) = match spec.tone {
+    let (p, px, ring_offset) = match spec.tone {
         FooterButtonTone::Ghost => (
-            Color::TRANSPARENT,
-            Color::TRANSPARENT,
-            c.text_base,
-            c.hover,
-            c.pressed,
+            ButtonPalette {
+                fill: Color::TRANSPARENT,
+                border: Color::TRANSPARENT,
+                ink: c.text_base,
+                hover: c.hover,
+                pressed: c.pressed,
+            },
             10.0,
             -2.0,
         ),
-        FooterButtonTone::Primary => (
-            c.bg_accent,
-            look.border_accent,
-            c.text_inverse,
-            mix_srgb(c.bg_accent, c.text_inverse, 0.12),
-            mix_srgb(c.bg_accent, c.text_inverse, 0.20),
-            12.0,
-            2.0,
-        ),
+        FooterButtonTone::Primary => (primary_button_palette(look), 12.0, 2.0),
     };
     row()
         .key(spec.key)
@@ -576,20 +705,20 @@ fn footer_button(
         .gap(6.0)
         .items_center()
         .radius(look.round(8.0))
-        .fill(fill)
-        .border(1.0, border)
+        .fill(p.fill)
+        .border(1.0, p.border)
         .focusable(true)
         .focus_ring(2.0, ring_offset, c.border_focus)
         .cursor(Cursor::Pointer)
-        .hover(hover)
-        .press(pressed)
+        .hover(p.hover)
+        .press(p.pressed)
         .press_on_return()
         .on_press(on_press)
-        .child(look.icon_el(spec.icon, 14.0, ink))
+        .child(look.icon_el(spec.icon, 14.0, p.ink))
         .child(
             text(spec.label)
                 .font(small_medium_font(look))
-                .color(ink)
+                .color(p.ink)
                 .a11y_hidden(),
         )
 }
@@ -661,13 +790,13 @@ fn footer_right_actions(
     }
 
     let preview_id = target.id.clone();
-    right = right.child(action_button(
+    right = right.child(crisp_outline_button(
         look,
-        format!("app-sync-preview-{}", target.id),
-        "Preview Diff",
-        None,
-        false,
-        false,
+        ButtonSpec {
+            key: format!("app-sync-preview-{}", target.id),
+            label: "Preview Diff",
+            icon: None,
+        },
         move |s, _| s.preview_sync_target(Some(preview_id.clone())),
     ));
 
@@ -730,34 +859,109 @@ fn footer_actions(
         ))
 }
 
-fn schema_rows(
-    state: &SettingsState,
-    target: &SyncPluginDescriptor,
+fn visible_schema_fields<'a>(
+    target: &'a SyncPluginDescriptor,
     query: &SearchQuery,
-    menu_layer: &mut Vec<El>,
-) -> Vec<Option<El>> {
+) -> Vec<&'a SettingFieldSchema> {
     if target.settings_schema.is_empty() {
         return Vec::new();
     }
-    let look = &state.look;
     let target_matches_all = query.is_empty()
         || query.matches_fields(&[&target.name, &target.id, &target.description])
         || category_matches(target.category, query);
-    let visible_fields: Vec<&SettingFieldSchema> = target
+    target
         .settings_schema
         .iter()
         .filter(|field| target_matches_all || field_matches_query(field, query))
-        .collect();
+        .collect()
+}
 
+fn has_advanced_section(fields: &[&SettingFieldSchema]) -> bool {
+    fields.iter().any(|field| {
+        field
+            .section
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|section| section.eq_ignore_ascii_case("Advanced"))
+    })
+}
+
+fn schema_rows(
+    state: &SettingsState,
+    target: &SyncPluginDescriptor,
+    visible_fields: &[&SettingFieldSchema],
+    menu_layer: &mut Vec<El>,
+) -> Vec<Option<El>> {
+    if visible_fields.is_empty() {
+        return Vec::new();
+    }
+    let look = &state.look;
     let schema_target = SchemaFormTarget::SyncTarget(target.id.clone());
     let editor_target = sync_editor_target(state, target);
     build_schema_rows(
         state,
         look,
         &schema_target,
-        &visible_fields,
+        visible_fields,
         &|key| target.resolved_settings.get(key),
         editor_target,
         menu_layer,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_tokens::bundled_presets;
+
+    #[test]
+    fn primary_button_keeps_wcag_aa_contrast_across_states_and_themes() {
+        for tokens in bundled_presets() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let p = primary_button_palette(&look);
+            for (state, bg) in [("rest", p.fill), ("hover", p.hover), ("pressed", p.pressed)] {
+                let ratio = contrast_ratio(p.ink, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{}/{state}: primary button contrast {ratio:.2} < 4.5",
+                    tokens.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn error_banner_and_outline_button_keep_readable_contrast_across_themes() {
+        for tokens in bundled_presets() {
+            let look = KylverLook::from_tokens_with_focus(&tokens, true);
+            let c = &look.kit.c;
+            let (err_fill, _, err_title_fg) = error_banner_surface(&look);
+            let title_ratio = contrast_ratio(err_title_fg, err_fill);
+            let msg_ratio = contrast_ratio(c.text_base, err_fill);
+            assert!(
+                title_ratio >= 4.5,
+                "{}: error banner title contrast {title_ratio:.2} < 4.5",
+                tokens.name
+            );
+            assert!(
+                msg_ratio >= 4.5,
+                "{}: error banner message contrast {msg_ratio:.2} < 4.5",
+                tokens.name
+            );
+
+            let outline = outline_button_palette(&look);
+            let label_ratio = contrast_ratio(outline.ink, outline.fill);
+            let border_ratio = contrast_ratio(outline.border, outline.fill);
+            assert!(
+                label_ratio >= 4.5,
+                "{}: outline button label contrast {label_ratio:.2} < 4.5",
+                tokens.name
+            );
+            assert!(
+                border_ratio >= 3.0,
+                "{}: outline button border contrast {border_ratio:.2} < 3.0",
+                tokens.name
+            );
+        }
+    }
 }

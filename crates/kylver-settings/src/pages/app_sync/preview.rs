@@ -279,30 +279,42 @@ fn planned_operations(
 
 fn preview_file_diff_block(look: &KylverLook, slot: DiffSlot<'_>, file: &SyncFileDiff) -> El {
     let c = &look.kit.c;
-    let mut header = row()
-        .w_full()
+    let (status_label, status_tone) = if file.conflict {
+        ("Conflict", BadgeTone::Danger)
+    } else if file.changed {
+        ("Changed", BadgeTone::Accent)
+    } else {
+        ("Unchanged", BadgeTone::Muted)
+    };
+
+    let badges = row()
+        .key(slot.key("app-sync-diff-badges"))
         .min_w(0.0)
         .flex_wrap()
-        .gaps(6.0, 6.0)
+        .gaps(4.0, 6.0)
         .items_center()
         .child(
-            text(file.path.clone())
-                .font(mono_font(look))
-                .color(c.text_base)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .wrap(),
+            badge_pill(look, file.op_kind.clone(), BadgeTone::Muted)
+                .key(slot.key("app-sync-diff-op")),
         )
-        .child(badge_pill(look, file.op_kind.clone(), BadgeTone::Muted));
+        .child(badge_pill(look, status_label, status_tone).key(slot.key("app-sync-diff-status")));
 
-    if file.conflict {
-        header = header.child(badge_pill(look, "Conflict", BadgeTone::Danger));
-    } else if file.changed {
-        header = header.child(badge_pill(look, "Changed", BadgeTone::Accent));
-    } else {
-        header = header.child(badge_pill(look, "Unchanged", BadgeTone::Muted));
-    }
+    let path_row = text(file.path.clone())
+        .key(slot.key("app-sync-diff-path"))
+        .font(mono_font(look))
+        .color(c.text_base)
+        .w_full()
+        .min_w(0.0)
+        .wrap();
+
+    // Stack badges above the path so long unbreakable paths can never overlap pills when wrapping.
+    let header = col()
+        .key(slot.key("app-sync-diff-header"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(badges)
+        .child(path_row);
 
     let mut box_col = col()
         .key(slot.key("app-sync-diff"))
