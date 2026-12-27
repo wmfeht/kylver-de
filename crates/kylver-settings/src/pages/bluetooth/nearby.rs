@@ -9,8 +9,8 @@ use super::{
     nearby_devices, pending_device_controls,
 };
 use crate::controls::{
-    BadgeTone, action_button, badge_pill, card_surface, mono_font, panel_border,
-    readable_accent_ink, row_desc_font, row_title_font, section_heading_font,
+    BadgeTone, action_button, badge_pill, card_surface, mono_font, readable_body_ink,
+    row_desc_font, row_title_font, section_heading_font,
 };
 use crate::search::SearchQuery;
 use crate::state::{BluetoothAdapterPendingOp, BluetoothDiscoveryFailure, SettingsState};
@@ -138,6 +138,7 @@ pub(super) fn nearby_section(
     state: &SettingsState,
     adapter: &BluetoothAdapter,
     query: &SearchQuery,
+    compact: bool,
 ) -> Option<El> {
     let look = &state.look;
     let static_match = NEARBY_META.matches(query) || DISCOVERY_META.matches(query);
@@ -172,7 +173,7 @@ pub(super) fn nearby_section(
     rows.extend(
         visible
             .into_iter()
-            .map(|dev| Some(nearby_device_row(state, dev, look))),
+            .map(|dev| Some(nearby_device_row(state, dev, look, compact))),
     );
     crate::controls::group_card(look, rows)
 }
@@ -203,19 +204,22 @@ fn nearby_empty_row(
     )
 }
 
-fn nearby_device_row(state: &SettingsState, dev: &BluetoothDevice, look: &KylverLook) -> El {
+fn nearby_device_row(
+    state: &SettingsState,
+    dev: &BluetoothDevice,
+    look: &KylverLook,
+    compact: bool,
+) -> El {
     let c = &look.kit.c;
     let key_suffix = device_key_suffix(dev);
     let icon_name = device_icon(dev.icon.as_deref());
 
-    let icon_tile = el()
+    let icon_slot = el()
         .key(format!("bt-nearby-icon-{key_suffix}"))
-        .size(34.0, 34.0)
+        .size(24.0, 24.0)
         .center()
-        .radius(look.round(8.0))
-        .fill(look.fill.muted)
-        .border(1.0, panel_border(look))
-        .child(look.icon_el(icon_name, 17.0, c.icon_muted));
+        .shrink()
+        .child(look.icon_el(icon_name, 18.0, c.icon_muted));
 
     let copy = col()
         .key(format!("bt-nearby-copy-{key_suffix}"))
@@ -234,23 +238,42 @@ fn nearby_device_row(state: &SettingsState, dev: &BluetoothDevice, look: &Kylver
             text(dev.address.clone())
                 .key(format!("bt-nearby-mac-{key_suffix}"))
                 .font(mono_font(look))
-                .color(c.text_muted)
-                .truncate(),
+                .color(c.text_muted),
         );
 
     let controls = nearby_device_actions(state, dev, look, &key_suffix);
-
-    row()
-        .key(format!("bt-nearby-row-{key_suffix}"))
-        .w_full()
-        .min_w(0.0)
-        .px(18.0)
-        .py(14.0)
+    let identity = row()
+        .grow(1.0)
+        .shrink()
+        .min_w(if compact { 0.0 } else { 180.0 })
         .gap(14.0)
         .items_center()
-        .child(icon_tile)
-        .child(copy)
-        .child(controls)
+        .child(icon_slot)
+        .child(copy);
+
+    if compact {
+        col()
+            .key(format!("bt-nearby-row-{key_suffix}"))
+            .w_full()
+            .min_w(0.0)
+            .px(18.0)
+            .py(14.0)
+            .gap(10.0)
+            .child(identity)
+            .child(row().w_full().justify_end().child(controls))
+    } else {
+        row()
+            .key(format!("bt-nearby-row-{key_suffix}"))
+            .w_full()
+            .min_w(0.0)
+            .px(18.0)
+            .py(14.0)
+            .flex_wrap()
+            .gaps(10.0, 14.0)
+            .items_center()
+            .child(identity)
+            .child(controls)
+    }
 }
 
 fn nearby_device_actions(
@@ -261,12 +284,13 @@ fn nearby_device_actions(
 ) -> El {
     let mut controls = row()
         .key(format!("bt-nearby-actions-{key_suffix}"))
-        .gap(8.0)
+        .gap(10.0)
+        .flex_wrap()
         .items_center();
 
     if let Some(rssi) = dev.rssi {
         controls =
-            controls.child(rssi_badge(look, rssi).key(format!("bt-nearby-rssi-{key_suffix}")));
+            controls.child(rssi_label(look, rssi).key(format!("bt-nearby-rssi-{key_suffix}")));
     }
     if let Some(op) = state.bluetooth_pending_op(&dev.address) {
         return controls.child(pending_device_controls(
@@ -282,40 +306,23 @@ fn nearby_device_actions(
         format!("bt-pair-{key_suffix}"),
         "Pair",
         Some(IconName::Bluetooth),
-        true,
+        false,
         false,
         move |s, _| s.bluetooth_pair(&addr_pair),
     ))
 }
 
-fn rssi_badge(look: &KylverLook, rssi_dbm: i16) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
-    let (fill, border, preferred_ink) = if rssi_dbm >= -60 {
-        (c.success.bg, c.success.border, c.success.fg)
-    } else if rssi_dbm >= -75 {
-        (
-            kit.alpha(c.bg_accent, 0.16),
-            kit.alpha(c.bg_accent, 0.45),
-            c.text_accent,
-        )
-    } else {
-        (look.fill.muted, panel_border(look), c.text_muted)
-    };
-    let ink = readable_accent_ink(look, card_surface(look), fill, preferred_ink);
-
-    row()
-        .px(8.0)
-        .py(2.0)
-        .items_center()
-        .radius(look.round(999.0).min(10.0))
-        .fill(fill)
-        .border(1.0, border)
-        .child(
-            text(format!("{rssi_dbm} dBm"))
-                .font(mono_font(look))
-                .color(ink),
-        )
+fn rssi_label(look: &KylverLook, rssi_dbm: i16) -> El {
+    let c = &look.kit.c;
+    let ink = readable_body_ink(
+        look,
+        card_surface(look),
+        rune::Color::TRANSPARENT,
+        c.text_muted,
+    );
+    text(format!("{rssi_dbm} dBm"))
+        .font(mono_font(look))
+        .color(ink)
 }
 
 fn empty_row(look: &KylverLook, key: &'static str, message: &str) -> El {

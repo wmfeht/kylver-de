@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
-use kylver_services::BluetoothSnapshot;
+use kylver_services::{BluetoothDevice, BluetoothSnapshot};
 
 use super::{SettingsPage, SettingsState};
 use crate::host::KylverSettingsHost;
@@ -85,6 +85,7 @@ pub(crate) struct BluetoothOpsState {
     pending_discovery_target: Option<bool>,
     pending_discovery_retry_focus: bool,
     discovery_failure: Option<BluetoothDiscoveryFailure>,
+    pub(crate) remove_confirm_path: Option<String>,
     tx: Sender<BluetoothOpEvent>,
     rx: Receiver<BluetoothOpEvent>,
     #[cfg(test)]
@@ -101,6 +102,7 @@ impl Default for BluetoothOpsState {
             pending_discovery_target: None,
             pending_discovery_retry_focus: false,
             discovery_failure: None,
+            remove_confirm_path: None,
             tx,
             rx,
             #[cfg(test)]
@@ -150,6 +152,19 @@ fn normalize_key(address: &str) -> String {
     address.trim().to_ascii_uppercase()
 }
 
+fn is_paired_or_trusted(dev: &BluetoothDevice) -> bool {
+    dev.paired || dev.trusted
+}
+
+fn matches_device_id(dev: &BluetoothDevice, path: &str, address: &str) -> bool {
+    let trimmed_path = path.trim();
+    if !trimmed_path.is_empty() {
+        return dev.path.trim() == trimmed_path;
+    }
+    let trimmed_addr = address.trim();
+    !trimmed_addr.is_empty() && dev.address.eq_ignore_ascii_case(trimmed_addr)
+}
+
 fn run_guarded(label: &str, work: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(format!("{label} panicked")))
 }
@@ -191,6 +206,137 @@ impl SettingsState {
     #[must_use]
     pub fn bluetooth_discovery_failure(&self) -> Option<&BluetoothDiscoveryFailure> {
         self.hardware_ops.bluetooth.discovery_failure.as_ref()
+    }
+
+    pub(crate) fn clear_bluetooth_remove_confirm(&mut self) {
+        self.bluetooth_remove_confirm_addr = None;
+        self.hardware_ops.bluetooth.remove_confirm_path = None;
+    }
+
+    #[must_use]
+    pub(crate) fn bluetooth_matches_remove_confirm(&self, dev: &BluetoothDevice) -> bool {
+        if let Some(path) = self.hardware_ops.bluetooth.remove_confirm_path.as_deref() {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                return dev.path.trim() == trimmed;
+            }
+        }
+        self.bluetooth_remove_confirm_addr
+            .as_deref()
+            .is_some_and(|addr| {
+                let trimmed = addr.trim();
+                !trimmed.is_empty() && dev.address.eq_ignore_ascii_case(trimmed)
+            })
+    }
+
+    fn find_confirmed_remove_device(&self) -> Option<&BluetoothDevice> {
+        if !self.bluetooth.available || !self.bluetooth_adapter_powered() {
+            return None;
+        }
+        self.bluetooth
+            .devices
+            .iter()
+            .find(|dev| is_paired_or_trusted(dev) && self.bluetooth_matches_remove_confirm(dev))
+    }
+
+    pub(crate) fn reconcile_bluetooth_remove_confirm(&mut self) -> bool {
+        if self.bluetooth_remove_confirm_addr.is_none()
+            && self.hardware_ops.bluetooth.remove_confirm_path.is_none()
+        {
+            return false;
+        }
+        let still_valid = self
+            .find_confirmed_remove_device()
+            .is_some_and(|dev| self.bluetooth_pending_op(&dev.address).is_none());
+        if still_valid {
+            return false;
+        }
+        self.clear_bluetooth_remove_confirm();
+        true
+    }
+
+    pub(crate) fn arm_bluetooth_remove_for(&mut self, path: &str, addr: &str) {
+        if !self.bluetooth.available || !self.bluetooth_adapter_powered() {
+            self.clear_bluetooth_remove_confirm();
+            return;
+        }
+        let Some(dev) = self
+            .bluetooth
+            .devices
+            .iter()
+            .find(|d| is_paired_or_trusted(d) && matches_device_id(d, path, addr))
+        else {
+            self.clear_bluetooth_remove_confirm();
+            return;
+        };
+        if self.bluetooth_pending_op(&dev.address).is_some() {
+            self.clear_bluetooth_remove_confirm();
+            return;
+        }
+        let dev_addr = dev.address.clone();
+        let dev_path = dev.path.trim().to_owned();
+        let suffix = crate::pages::bluetooth::device_key_suffix(dev);
+        self.bluetooth_remove_confirm_addr = Some(dev_addr);
+        self.hardware_ops.bluetooth.remove_confirm_path =
+            (!dev_path.is_empty()).then_some(dev_path);
+        if !self.has_focused_text_input() {
+            self.set_bluetooth_pending_focus(format!("bt-remove-cancel-{suffix}"));
+        }
+    }
+
+    pub(crate) fn cancel_bluetooth_remove_for(&mut self) {
+        let prev_addr = self.bluetooth_remove_confirm_addr.take();
+        let prev_path = self.hardware_ops.bluetooth.remove_confirm_path.take();
+        let had_confirm = prev_addr.is_some() || prev_path.is_some();
+        if !had_confirm || self.has_focused_text_input() {
+            return;
+        }
+        if !self.bluetooth.available || !self.bluetooth_adapter_powered() {
+            self.set_bluetooth_pending_focus("settings-switch-bluetooth-adapter-powered");
+            return;
+        }
+        let path_ref = prev_path.as_deref().unwrap_or("");
+        let addr_ref = prev_addr.as_deref().unwrap_or("");
+        let target = self
+            .bluetooth
+            .devices
+            .iter()
+            .find(|dev| is_paired_or_trusted(dev) && matches_device_id(dev, path_ref, addr_ref))
+            .map(crate::pages::bluetooth::device_key_suffix);
+        let focus_key = if let Some(suffix) = target {
+            format!("bt-remove-arm-{suffix}")
+        } else {
+            self.fallback_bluetooth_cancel_focus()
+        };
+        self.set_bluetooth_pending_focus(focus_key);
+    }
+
+    fn fallback_bluetooth_cancel_focus(&self) -> String {
+        let paired = crate::pages::bluetooth::paired_devices(&self.bluetooth.devices);
+        if let Some(dev) = paired
+            .into_iter()
+            .find(|d| self.bluetooth_pending_op(&d.address).is_none())
+        {
+            let suffix = crate::pages::bluetooth::device_key_suffix(dev);
+            format!("bt-remove-arm-{suffix}")
+        } else {
+            "bluetooth-discovery-toggle".to_owned()
+        }
+    }
+
+    pub(crate) fn confirm_bluetooth_remove_matches(&self, path: &str, address: &str) -> bool {
+        if let Some(confirm_path) = self.hardware_ops.bluetooth.remove_confirm_path.as_deref() {
+            let trimmed_confirm = confirm_path.trim();
+            if !trimmed_confirm.is_empty() && !path.trim().is_empty() {
+                return path.trim() == trimmed_confirm;
+            }
+        }
+        self.bluetooth_remove_confirm_addr
+            .as_deref()
+            .is_some_and(|confirm_addr| {
+                let trimmed = address.trim();
+                !trimmed.is_empty() && confirm_addr.trim().eq_ignore_ascii_case(trimmed)
+            })
     }
 
     pub(crate) fn set_bluetooth_pending_focus(&mut self, focus_key: impl Into<String>) {
@@ -508,6 +654,7 @@ impl SettingsState {
         self.hardware_ops
             .bluetooth
             .clear_resolved_discovery_failure(&self.bluetooth);
+        self.reconcile_bluetooth_remove_confirm();
         if op == BluetoothAdapterPendingOp::Discovery {
             self.restore_discovery_retry_focus();
         }
@@ -611,6 +758,7 @@ impl SettingsState {
         if let Some(snap) = snapshot {
             self.bluetooth = snap;
         }
+        self.reconcile_bluetooth_remove_confirm();
         let succeeded = result.is_ok();
         if is_cancelled_pair_failure(op, entry.cancel_requested, &result) {
             self.save_error = None;
