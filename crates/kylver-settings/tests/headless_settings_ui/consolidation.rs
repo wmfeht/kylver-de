@@ -236,9 +236,17 @@ fn assert_bar_effect_row_locked(
         texts.iter().any(|t| t == saved_text),
         "expected `{saved_text}` in `{row_key}`, got {texts:?}"
     );
+    let (prefix, value) = inherited_text
+        .split_once(": ")
+        .expect("inherited text should have `prefix: value` form");
+    let prefix_with_colon = format!("{prefix}:");
     assert!(
-        texts.iter().any(|t| t == inherited_text),
-        "expected `{inherited_text}` in `{row_key}`, got {texts:?}"
+        texts.iter().any(|t| t == &prefix_with_colon),
+        "expected `{prefix_with_colon}` in `{row_key}`, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == value),
+        "expected `{value}` in `{row_key}`, got {texts:?}"
     );
     assert!(
         rt.runtime()

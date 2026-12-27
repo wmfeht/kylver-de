@@ -79,7 +79,8 @@ fn assert_inherited_shadow_glow_copy(ctx: &CheckCtx<'_>) {
             texts: &[
                 "Apply glow to bar",
                 "Saved override: On",
-                "Inherited from Default: Off",
+                "Inherited from Default:",
+                "Off",
             ],
         },
     );
@@ -90,7 +91,8 @@ fn assert_inherited_shadow_glow_copy(ctx: &CheckCtx<'_>) {
             texts: &[
                 "Apply shadow to bar",
                 "Saved override: Off",
-                "Inherited from Default: On",
+                "Inherited from Default:",
+                "On",
             ],
         },
     );
@@ -120,6 +122,57 @@ fn assert_switch_right_edges_aligned(ctx: &CheckCtx<'_>) {
     );
 }
 
+fn assert_inherited_columns_and_gap(ctx: &CheckCtx<'_>) {
+    let CheckCtx { rt, label } = *ctx;
+    let glow_icon = live_rect(rt, "settings-inherit-icon-bar-glow");
+    let shadow_icon = live_rect(rt, "settings-inherit-icon-bar-shadow");
+    assert!(
+        (glow_icon[0] - shadow_icon[0]).abs() <= 0.5,
+        "{label}: lock icons must align on x (glow={}, shadow={})",
+        glow_icon[0],
+        shadow_icon[0]
+    );
+
+    let glow_prefix = live_rect(rt, "settings-inherit-prefix-bar-glow");
+    let shadow_prefix = live_rect(rt, "settings-inherit-prefix-bar-shadow");
+    assert!(
+        (glow_prefix[0] - shadow_prefix[0]).abs() <= 0.5,
+        "{label}: inherited prefix labels must align on x (glow={}, shadow={})",
+        glow_prefix[0],
+        shadow_prefix[0]
+    );
+
+    let glow_slot = live_rect(rt, "settings-inherit-value-slot-bar-glow");
+    let shadow_slot = live_rect(rt, "settings-inherit-value-slot-bar-shadow");
+    assert!(
+        (glow_slot[0] - shadow_slot[0]).abs() <= 0.5
+            && (glow_slot[2] - shadow_slot[2]).abs() <= 0.5,
+        "{label}: value slots must share x and width (glow={glow_slot:?}, shadow={shadow_slot:?})"
+    );
+
+    for (suffix, switch_key) in [
+        ("bar-glow", "settings-switch-bar-glow"),
+        ("bar-shadow", "settings-switch-bar-shadow"),
+    ] {
+        let slot = live_rect(rt, &format!("settings-inherit-value-slot-{suffix}"));
+        let value = live_rect(rt, &format!("settings-inherit-value-{suffix}"));
+        let switch = live_rect(rt, switch_key);
+        assert!(
+            value[0] + value[2] <= slot[0] + slot[2] + 0.5,
+            "{label}: `{suffix}` value overflows slot (value={value:?}, slot={slot:?})"
+        );
+        let slot_gap = switch[0] - (slot[0] + slot[2]);
+        assert!(
+            (slot_gap - 16.0).abs() <= 0.5,
+            "{label}: `{suffix}` gap before locked switch must be 16.0 px, got {slot_gap}"
+        );
+        assert!(
+            switch[0] - (value[0] + value[2]) >= 16.0 - 0.5,
+            "{label}: `{suffix}` text too close to switch (value={value:?}, switch={switch:?})"
+        );
+    }
+}
+
 fn assert_shadow_glow_within_viewport(ctx: &CheckCtx<'_>, width: f32) {
     let CheckCtx { rt, label } = *ctx;
     for key in [
@@ -130,6 +183,14 @@ fn assert_shadow_glow_within_viewport(ctx: &CheckCtx<'_>, width: f32) {
         "settings-switch-bar-decoration-effects",
         "settings-switch-bar-glow",
         "settings-switch-bar-shadow",
+        "settings-inherit-icon-bar-glow",
+        "settings-inherit-icon-bar-shadow",
+        "settings-inherit-prefix-bar-glow",
+        "settings-inherit-prefix-bar-shadow",
+        "settings-inherit-value-slot-bar-glow",
+        "settings-inherit-value-slot-bar-shadow",
+        "settings-inherit-value-bar-glow",
+        "settings-inherit-value-bar-shadow",
     ] {
         let [x, _, w, h] = live_rect(rt, key);
         assert!(
@@ -139,67 +200,148 @@ fn assert_shadow_glow_within_viewport(ctx: &CheckCtx<'_>, width: f32) {
     }
 }
 
+fn open_bar_with_look(size: (f32, f32), roundness: f32, font: &str, rail_collapsed: bool) -> Panel {
+    let (_host, mut state) = page_state(SettingsPage::Bar);
+    if rail_collapsed {
+        state.toggle_rail();
+    }
+    state.patch_theme(ThemeOverride {
+        roundness: Some(roundness),
+        typography: Some(TypeOverride {
+            sans: Some(font.to_owned()),
+            mono: Some(font.to_owned()),
+            base_size: None,
+        }),
+        ..ThemeOverride::default()
+    });
+    let families = state.look.families.clone();
+    let mut rt = CpuPanelRuntime::new("org.kylver.Settings.test", state, view, size, 1.0)
+        .expect("create GPU-free CpuPanelRuntime");
+    let _ = kylver_kit::register_shell_fonts_on_runtime(rt.runtime_mut(), Some(&families));
+    rt
+}
+
+#[derive(Clone, Copy)]
+struct LayoutVariant {
+    label: &'static str,
+    size: (f32, f32),
+    roundness: f32,
+    font: &'static str,
+    rail_collapsed: bool,
+    check_switch_edge: bool,
+}
+
+const LAYOUT_VARIANTS: &[LayoutVariant] = &[
+    LayoutVariant {
+        label: "wide-rounded-inter",
+        size: (1440.0, 900.0),
+        roundness: 1.0,
+        font: "Inter",
+        rail_collapsed: false,
+        check_switch_edge: true,
+    },
+    LayoutVariant {
+        label: "wide-square-firacode",
+        size: (1440.0, 900.0),
+        roundness: 0.0,
+        font: "FiraCode Nerd Font",
+        rail_collapsed: false,
+        check_switch_edge: true,
+    },
+    LayoutVariant {
+        label: "compact-rounded-inter",
+        size: (760.0, 900.0),
+        roundness: 1.0,
+        font: "Inter",
+        rail_collapsed: true,
+        check_switch_edge: true,
+    },
+    LayoutVariant {
+        label: "compact-square-firacode",
+        size: (760.0, 900.0),
+        roundness: 0.0,
+        font: "FiraCode Nerd Font",
+        rail_collapsed: true,
+        check_switch_edge: true,
+    },
+    LayoutVariant {
+        label: "compact-open-rail-firacode",
+        size: (760.0, 900.0),
+        roundness: 0.0,
+        font: "FiraCode Nerd Font",
+        rail_collapsed: false,
+        check_switch_edge: false,
+    },
+    LayoutVariant {
+        label: "narrow-square-firacode",
+        size: (620.0, 900.0),
+        roundness: 0.0,
+        font: "FiraCode Nerd Font",
+        rail_collapsed: true,
+        check_switch_edge: true,
+    },
+    LayoutVariant {
+        label: "narrow-rounded-inter",
+        size: (620.0, 900.0),
+        roundness: 1.0,
+        font: "Inter",
+        rail_collapsed: true,
+        check_switch_edge: true,
+    },
+];
+
+fn assert_layout_variant(variant: LayoutVariant) {
+    let LayoutVariant {
+        label,
+        size,
+        roundness,
+        font,
+        rail_collapsed,
+        check_switch_edge,
+    } = variant;
+    let mut rt = open_bar_with_look(size, roundness, font, rail_collapsed);
+    seed_inherited_bar_effects(&mut rt);
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "settings-row-bar-shadow");
+        true
+    });
+    step_expect_frame(&mut rt, label);
+    let ctx = CheckCtx { rt: &rt, label };
+    assert_inherited_shadow_glow_copy(&ctx);
+    assert_shadow_glow_within_viewport(&ctx, size.0);
+    assert_inherited_columns_and_gap(&ctx);
+    if check_switch_edge {
+        assert_switch_right_edges_aligned(&ctx);
+    }
+    if font == "FiraCode Nerd Font" {
+        let glow_val = live_rect(&rt, "settings-inherit-value-bar-glow");
+        let shadow_val = live_rect(&rt, "settings-inherit-value-bar-shadow");
+        assert!(
+            glow_val[2] > shadow_val[2] + 5.0,
+            "{label}: expected FiraCode mono Off > On width (glow={glow_val:?}, shadow={shadow_val:?})"
+        );
+    }
+    assert_eq!(
+        rt.inspect_state(|s| s.look.round(24.0) == 0.0),
+        roundness == 0.0,
+        "{label}: unexpected switch roundness resolution"
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.look.round(6.0) == 0.0),
+        roundness == 0.0,
+        "{label}: unexpected link roundness resolution"
+    );
+    assert!(
+        rt.runtime().live_only_warnings().is_empty(),
+        "{label}: unexpected live_only warnings: {:?}",
+        rt.runtime().live_only_warnings()
+    );
+}
+
 #[test]
 fn bar_shadow_glow_section_matches_mockup_across_widths_and_corner_modes() {
-    let variants = [
-        (
-            "wide-rounded-inter",
-            (1440.0, 900.0),
-            1.0_f32,
-            "Inter",
-            true,
-        ),
-        ("compact-rounded", (760.0, 900.0), 1.0_f32, "Inter", false),
-        (
-            "narrow-square-firacode",
-            (620.0, 900.0),
-            0.0_f32,
-            "FiraCode Nerd Font",
-            false,
-        ),
-    ];
-
-    for (label, (w, h), roundness, font, check_align) in variants {
-        let (_host, mut rt) = open_page_at_size(SettingsPage::Bar, (w, h));
-        let _ = rt.update_state(|s, _| {
-            s.patch_theme(ThemeOverride {
-                roundness: Some(roundness),
-                typography: Some(TypeOverride {
-                    sans: Some(font.to_owned()),
-                    mono: Some(font.to_owned()),
-                    base_size: None,
-                }),
-                ..ThemeOverride::default()
-            });
-            true
-        });
-        seed_inherited_bar_effects(&mut rt);
-        let _ = rt.update_state(|_, tx| {
-            tx.scroll_into_view_in("settings-page-scroll", "settings-row-bar-shadow");
-            true
-        });
-        step_expect_frame(&mut rt, label);
-        let ctx = CheckCtx { rt: &rt, label };
-        assert_inherited_shadow_glow_copy(&ctx);
-        assert_shadow_glow_within_viewport(&ctx, w);
-        if check_align {
-            assert_switch_right_edges_aligned(&ctx);
-        }
-        assert_eq!(
-            rt.inspect_state(|s| s.look.round(24.0) == 0.0),
-            roundness == 0.0,
-            "{label}: unexpected switch roundness resolution"
-        );
-        assert_eq!(
-            rt.inspect_state(|s| s.look.round(6.0) == 0.0),
-            roundness == 0.0,
-            "{label}: unexpected link roundness resolution"
-        );
-        assert!(
-            rt.runtime().live_only_warnings().is_empty(),
-            "{label}: unexpected live_only warnings: {:?}",
-            rt.runtime().live_only_warnings()
-        );
+    for &variant in LAYOUT_VARIANTS {
+        assert_layout_variant(variant);
     }
 }
 

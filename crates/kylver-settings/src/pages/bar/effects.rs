@@ -5,9 +5,8 @@ use kylver_tokens::SurfaceEffectsOverride;
 use rune::{Color, Cursor, El, Tx, col, el, row, text};
 
 use crate::controls::{
-    card_surface, control_border, group_card, mix_srgb, panel_border, readable_accent_ink,
-    readable_body_ink, row_desc_font, row_title_font, section_heading_font, small_medium_font,
-    switch_control, switch_row,
+    card_surface, group_card, mix_srgb, readable_accent_ink, readable_body_ink, row_desc_font,
+    row_title_font, scaled_font, section_heading_font, switch_control, switch_row,
 };
 use crate::pages::linked;
 use crate::search::{SearchMeta, SearchQuery};
@@ -36,9 +35,8 @@ pub(super) fn shadow_glow_section(
     let summary = linked::bar_shadow_glow_summary(state);
 
     let mut rows = vec![Some(bar_deco_row(state, inherits, overridden))];
-    let children = effect_children(look, query, &summary, overridden);
-    if !children.is_empty() {
-        rows.push(Some(inherited_effects_well(look, children)));
+    for child in effect_children(look, query, &summary, overridden) {
+        rows.push(Some(child));
     }
 
     let card = group_card(look, rows)?;
@@ -113,6 +111,55 @@ fn shadow_glow_heading(look: &KylverLook, first: bool) -> El {
         .child(appearance_effects_link(look))
 }
 
+fn appearance_link_font(look: &KylverLook) -> rune::TextStyle {
+    scaled_font(look, look.kit.ty.ui_medium)
+}
+
+fn inherited_source_font(look: &KylverLook) -> rune::TextStyle {
+    scaled_font(look, look.kit.ty.text_xsmall_medium)
+}
+
+fn inherited_value_slot_width(font_size: f32) -> f32 {
+    (font_size * 2.3).ceil()
+}
+
+fn composite_srgb(fg: Color, bg: Color) -> Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    let blend = |f: f32, b: f32| {
+        let s = rune::color::srgb_encode(f.clamp(0.0, 1.0)) * a
+            + rune::color::srgb_encode(b.clamp(0.0, 1.0)) * (1.0 - a);
+        rune::color::srgb_decode(s)
+    };
+    Color {
+        r: blend(fg.r, bg.r),
+        g: blend(fg.g, bg.g),
+        b: blend(fg.b, bg.b),
+        a: 1.0,
+    }
+}
+
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+    let (hi, lo) = if lum(a) >= lum(b) {
+        (lum(a), lum(b))
+    } else {
+        (lum(b), lum(a))
+    };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn locked_title_ink(look: &KylverLook, card_bg: Color) -> Color {
+    let c = &look.kit.c;
+    let surface = composite_srgb(card_bg, look.transparency.opaque(c.bg_base));
+    for step in (1..=5).rev() {
+        let candidate = mix_srgb(c.text_base, c.text_muted, step as f32 * 0.1);
+        if contrast_ratio(composite_srgb(candidate, surface), surface) >= 4.5 {
+            return candidate;
+        }
+    }
+    readable_body_ink(look, card_bg, Color::TRANSPARENT, c.text_base)
+}
+
 fn appearance_effects_link(look: &KylverLook) -> El {
     let c = &look.kit.c;
     let ink = readable_body_ink(look, c.bg_base, Color::TRANSPARENT, c.text_accent);
@@ -136,11 +183,11 @@ fn appearance_effects_link(look: &KylverLook) -> El {
         .on_press(open_appearance_effects)
         .child(
             text("Appearance")
-                .font(small_medium_font(look))
+                .font(appearance_link_font(look))
                 .color(ink)
                 .a11y_hidden(),
         )
-        .child(look.icon_el(IconName::ArrowRight, 13.0, ink))
+        .child(look.icon_el(IconName::ArrowRight, 14.0, ink))
 }
 
 fn open_appearance_effects(state: &mut SettingsState, tx: &mut Tx) {
@@ -230,55 +277,19 @@ fn resolve_effect_copy(
     }
 }
 
-fn effect_well_colors(look: &KylverLook) -> (Color, Color, Color) {
-    let card = card_surface(look);
-    let well = if look.is_light {
-        mix_srgb(card, look.fill.muted, 0.40)
-    } else {
-        mix_srgb(card, Color::BLACK, 0.16)
-    };
-    (card, well, control_border(look))
-}
-
-fn inherited_effects_well(look: &KylverLook, children: Vec<El>) -> El {
-    let (_, well_bg, guide) = effect_well_colors(look);
-    let divider = panel_border(look);
-    let mut inner = col()
-        .w_full()
-        .min_w(0.0)
-        .fill(well_bg)
-        .border_sides([0.0, 0.0, 0.0, 1.5], guide);
-    for (idx, item) in children.into_iter().enumerate() {
-        let wrapped = if idx > 0 {
-            col()
-                .w_full()
-                .min_w(0.0)
-                .border_sides([1.0, 0.0, 0.0, 0.0], divider)
-                .child(item)
-        } else {
-            item
-        };
-        inner = inner.child(wrapped);
-    }
-    col()
-        .w_full()
-        .min_w(0.0)
-        .pl(18.0)
-        .pr(10.0)
-        .pt(2.0)
-        .pb(12.0)
-        .child(inner)
-}
-
 fn bar_effect_child_row(
     look: &KylverLook,
     summary: &linked::BarShadowGlowSummary,
     spec: BarThemeEffectRow,
 ) -> El {
     let c = &look.kit.c;
-    let (card_bg, well_bg, _) = effect_well_colors(look);
-    let title_ink = readable_body_ink(look, card_bg, well_bg, c.text_base);
-    let secondary_ink = readable_body_ink(look, card_bg, well_bg, c.text_muted);
+    let card_bg = card_surface(look);
+    let title_ink = if spec.overridden {
+        locked_title_ink(look, card_bg)
+    } else {
+        readable_body_ink(look, card_bg, Color::TRANSPARENT, c.text_base)
+    };
+    let secondary_ink = readable_body_ink(look, card_bg, Color::TRANSPARENT, c.text_muted);
     let resolved = resolve_effect_copy(summary, &spec);
 
     let copy = col()
@@ -305,7 +316,7 @@ fn bar_effect_child_row(
     let trailing = bar_effect_trailing(
         look,
         TrailingSpec {
-            well_bg,
+            card_bg,
             secondary_ink,
             source: &summary.source,
             row: &spec,
@@ -317,9 +328,9 @@ fn bar_effect_child_row(
         .key(format!("settings-row-{}", spec.meta.id))
         .w_full()
         .min_w(0.0)
-        .pl(16.0)
-        .pr(8.0)
-        .py(12.0)
+        .pl(38.0)
+        .pr(18.0)
+        .py(13.0)
         .flex_wrap()
         .gaps(8.0, look.space.lg)
         .items_center()
@@ -328,49 +339,72 @@ fn bar_effect_child_row(
 }
 
 struct TrailingSpec<'a> {
-    well_bg: Color,
+    card_bg: Color,
     secondary_ink: Color,
     source: &'a str,
     row: &'a BarThemeEffectRow,
     copy: EffectCopy,
 }
 
+fn inherited_source_label(look: &KylverLook, spec: &TrailingSpec<'_>) -> El {
+    let lock_ink = readable_accent_ink(
+        look,
+        spec.card_bg,
+        Color::TRANSPARENT,
+        look.kit.c.text_muted,
+    );
+    let label_font = inherited_source_font(look);
+    let value_slot_w = inherited_value_slot_width(label_font.size);
+    let eff_label = linked::on_off_label(spec.row.effective);
+    let prefix = format!("{}:", spec.source);
+    let id = spec.row.meta.id;
+    row()
+        .gap(look.space.xs)
+        .items_center()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            look.icon_el(IconName::Lock, 13.0, lock_ink)
+                .key(format!("settings-inherit-icon-{id}")),
+        )
+        .child(
+            text(prefix)
+                .key(format!("settings-inherit-prefix-{id}"))
+                .font(label_font)
+                .color(spec.secondary_ink)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        )
+        .child(
+            row()
+                .key(format!("settings-inherit-value-slot-{id}"))
+                .min_w(value_slot_w)
+                .items_center()
+                .shrink()
+                .child(
+                    text(eff_label)
+                        .key(format!("settings-inherit-value-{id}"))
+                        .font(label_font)
+                        .color(spec.secondary_ink),
+                ),
+        )
+}
+
 fn bar_effect_trailing(look: &KylverLook, spec: TrailingSpec<'_>) -> El {
     let switch_key = format!("settings-switch-{}", spec.row.meta.id);
     if spec.row.overridden {
-        let lock_ink = readable_accent_ink(
-            look,
-            card_surface(look),
-            spec.well_bg,
-            look.kit.c.text_muted,
-        );
-        let eff_label = linked::on_off_label(spec.row.effective);
-        let source_note = format!("{}: {eff_label}", spec.source);
+        let source_label = inherited_source_label(look, &spec);
         return row()
-            .gap(look.space.sm)
+            .gap(look.space.lg)
             .items_center()
             .shrink()
             .min_w(0.0)
-            .child(
-                row()
-                    .gap(look.space.xs)
-                    .items_center()
-                    .shrink()
-                    .min_w(0.0)
-                    .child(look.icon_el(IconName::Lock, 13.0, lock_ink))
-                    .child(
-                        text(source_note)
-                            .font(small_medium_font(look))
-                            .color(spec.secondary_ink)
-                            .shrink()
-                            .min_w(0.0)
-                            .wrap(),
-                    ),
-            )
+            .child(source_label)
             .child(locked_effect_switch(
                 look,
                 LockedSwitchSpec {
-                    well_bg: spec.well_bg,
+                    card_bg: spec.card_bg,
                     key: switch_key,
                     label: spec.row.meta.label,
                     description: spec.copy.a11y_desc,
@@ -392,7 +426,7 @@ fn bar_effect_trailing(look: &KylverLook, spec: TrailingSpec<'_>) -> El {
 }
 
 struct LockedSwitchSpec<'a> {
-    well_bg: Color,
+    card_bg: Color,
     key: String,
     label: &'a str,
     description: String,
@@ -401,14 +435,14 @@ struct LockedSwitchSpec<'a> {
 
 fn locked_switch_colors(
     look: &KylverLook,
-    well_bg: Color,
+    card_bg: Color,
     effective: bool,
 ) -> (Color, Color, Color) {
     let c = &look.kit.c;
-    let track_fill = mix_srgb(well_bg, look.transparency.opaque(c.bg_base), 0.35);
-    let track_border = readable_accent_ink(look, card_surface(look), well_bg, c.border_strong);
+    let track_fill = mix_srgb(card_bg, look.transparency.opaque(c.bg_base), 0.35);
+    let track_border = readable_accent_ink(look, card_bg, Color::TRANSPARENT, c.border_strong);
     let preferred_knob = if effective { c.text_base } else { c.text_muted };
-    let knob_fill = readable_accent_ink(look, well_bg, track_fill, preferred_knob);
+    let knob_fill = readable_accent_ink(look, card_bg, track_fill, preferred_knob);
     (track_fill, track_border, knob_fill)
 }
 
@@ -420,7 +454,7 @@ fn locked_effect_switch(look: &KylverLook, spec: LockedSwitchSpec<'_>) -> El {
     let track_radius = look.round(24.0).min(track_h / 2.0);
     let knob_radius = look.round(20.0).min(knob_size / 2.0);
     let (track_fill, track_border, knob_fill) =
-        locked_switch_colors(look, spec.well_bg, spec.effective);
+        locked_switch_colors(look, spec.card_bg, spec.effective);
     let knob_x = if spec.effective {
         track_w - inset - knob_size
     } else {
@@ -452,31 +486,6 @@ fn locked_effect_switch(look: &KylverLook, spec: LockedSwitchSpec<'_>) -> El {
 mod tests {
     use super::*;
 
-    fn composite(fg: Color, bg: Color) -> Color {
-        let a = fg.a.clamp(0.0, 1.0);
-        let blend = |f: f32, b: f32| {
-            let s = rune::color::srgb_encode(f.clamp(0.0, 1.0)) * a
-                + rune::color::srgb_encode(b.clamp(0.0, 1.0)) * (1.0 - a);
-            rune::color::srgb_decode(s)
-        };
-        Color {
-            r: blend(fg.r, bg.r),
-            g: blend(fg.g, bg.g),
-            b: blend(fg.b, bg.b),
-            a: 1.0,
-        }
-    }
-
-    fn contrast(a: Color, b: Color) -> f32 {
-        let lum = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
-        let (hi, lo) = if lum(a) >= lum(b) {
-            (lum(a), lum(b))
-        } else {
-            (lum(b), lum(a))
-        };
-        (hi + 0.05) / (lo + 0.05)
-    }
-
     #[test]
     fn shadow_glow_colors_meet_wcag_contrast_across_bundled_presets() {
         for preset in kylver_tokens::bundled_presets() {
@@ -486,25 +495,41 @@ mod tests {
             let base_bg = look.transparency.opaque(c.bg_base);
             let link_ink = readable_body_ink(&look, c.bg_base, Color::TRANSPARENT, c.text_accent);
             assert!(
-                contrast(composite(link_ink, base_bg), base_bg) >= 4.5,
+                contrast_ratio(composite_srgb(link_ink, base_bg), base_bg) >= 4.5,
                 "{name}: Appearance link contrast < 4.5"
             );
 
-            let (card_bg, well_bg, _) = effect_well_colors(&look);
-            let opaque_well = composite(well_bg, composite(card_bg, base_bg));
-            let title_ink = readable_body_ink(&look, card_bg, well_bg, c.text_base);
-            let secondary_ink = readable_body_ink(&look, card_bg, well_bg, c.text_muted);
-            let lock_ink = readable_accent_ink(&look, card_bg, well_bg, c.text_muted);
-            assert!(contrast(composite(title_ink, opaque_well), opaque_well) >= 4.5);
-            assert!(contrast(composite(secondary_ink, opaque_well), opaque_well) >= 4.5);
-            assert!(contrast(composite(lock_ink, opaque_well), opaque_well) >= 3.0);
+            let card_bg = card_surface(&look);
+            let opaque_card = composite_srgb(card_bg, base_bg);
+            let active_title_ink =
+                readable_body_ink(&look, card_bg, Color::TRANSPARENT, c.text_base);
+            let title_ink = locked_title_ink(&look, card_bg);
+            let secondary_ink = readable_body_ink(&look, card_bg, Color::TRANSPARENT, c.text_muted);
+            let lock_ink = readable_accent_ink(&look, card_bg, Color::TRANSPARENT, c.text_muted);
+            let active_ratio =
+                contrast_ratio(composite_srgb(active_title_ink, opaque_card), opaque_card);
+            let locked_ratio = contrast_ratio(composite_srgb(title_ink, opaque_card), opaque_card);
+            assert!(
+                locked_ratio >= 4.5,
+                "{name}: locked title contrast {locked_ratio} < 4.5"
+            );
+            assert!(
+                locked_ratio <= active_ratio + 0.001,
+                "{name}: locked title contrast {locked_ratio} > active {active_ratio}"
+            );
+            assert!(contrast_ratio(composite_srgb(secondary_ink, opaque_card), opaque_card) >= 4.5);
+            assert!(contrast_ratio(composite_srgb(lock_ink, opaque_card), opaque_card) >= 3.0);
 
             for effective in [false, true] {
                 let (track_fill, track_border, knob_fill) =
-                    locked_switch_colors(&look, well_bg, effective);
-                let opaque_track = composite(track_fill, opaque_well);
-                assert!(contrast(composite(track_border, opaque_well), opaque_well) >= 3.0);
-                assert!(contrast(composite(knob_fill, opaque_track), opaque_track) >= 3.0);
+                    locked_switch_colors(&look, card_bg, effective);
+                let opaque_track = composite_srgb(track_fill, opaque_card);
+                assert!(
+                    contrast_ratio(composite_srgb(track_border, opaque_card), opaque_card) >= 3.0
+                );
+                assert!(
+                    contrast_ratio(composite_srgb(knob_fill, opaque_track), opaque_track) >= 3.0
+                );
             }
         }
     }
