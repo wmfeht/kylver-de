@@ -83,7 +83,11 @@ pub(super) fn render_composited_cpu_fallback_frame_for_slot(
         client_syncs,
     )?;
 
-    copy_xrgb_pixels_into_dumb_slot(rt, &dumb_slot, output_u32, &xrgb_pixels)?;
+    let gpu_drm_fd = rt
+        .gpu_active(slot.gpu_node)
+        .map(|gpu| gpu.drm_fd.clone())
+        .ok_or_else(|| GpuError::ScanoutTarget("owning DRM GPU is no longer active".to_owned()))?;
+    copy_xrgb_pixels_into_dumb_slot(&gpu_drm_fd, &dumb_slot, output_u32, &xrgb_pixels)?;
     submit_cpu_fallback_to_kms(
         rt,
         slot,
@@ -97,8 +101,11 @@ fn prepare_cpu_dumb_and_target(
     slot: &mut DrmOutputSlot,
     output_u32: (u32, u32),
 ) -> Result<(usize, Arc<CpuDumbSlot>, framebuffer::Handle), GpuError> {
+    let gpu = rt
+        .gpu_active(slot.gpu_node)
+        .ok_or_else(|| GpuError::ScanoutTarget("owning DRM GPU is no longer active".to_owned()))?;
     slot.cpu_dumb_ring
-        .ensure_allocated(&rt.drm_fd, output_u32)
+        .ensure_allocated(&gpu.drm_fd, output_u32)
         .map_err(|err| GpuError::ScanoutTarget(err.to_string()))?;
 
     let busy_a = slot
@@ -263,7 +270,7 @@ fn wait_if_not_device_lost(rt: &DrmRuntime, err: &GpuError) {
 }
 
 fn copy_xrgb_pixels_into_dumb_slot(
-    rt: &DrmRuntime,
+    drm_fd: &smithay::backend::drm::DrmDeviceFd,
     dumb_slot: &Arc<CpuDumbSlot>,
     output_u32: (u32, u32),
     xrgb_pixels: &[u8],
@@ -273,8 +280,7 @@ fn copy_xrgb_pixels_into_dumb_slot(
         GpuError::ScanoutTarget("CPU fallback dumb buffer mutex poisoned".to_owned())
     })?;
     let pitch = buffer_guard.pitch();
-    let mut mapping = rt
-        .drm_fd
+    let mut mapping = drm_fd
         .map_dumb_buffer(&mut buffer_guard)
         .map_err(|err| GpuError::ScanoutTarget(format!("map_dumb_buffer failed: {err}")))?;
     copy_packed_pixels_to_strided(xrgb_pixels, out_w, out_h, &mut mapping, pitch)?;

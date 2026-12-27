@@ -15,7 +15,7 @@ use smithay::{
 };
 use tracing::{debug, warn};
 
-pub(super) use super::gpu_discovery::choose_primary_drm_gpu;
+pub(super) use super::gpu_discovery::choose_seat_drm_gpus;
 use super::modes::{DrmModeCandidate, build_mode_summaries, select_best_mode};
 use crate::edid::{EdidHdrCapabilities, ParsedEdid, parse_edid};
 
@@ -367,6 +367,28 @@ pub(super) fn probe_crtc_vrr_enabled_prop(
         }
     }
     None
+}
+
+pub(super) fn probe_desktop_connectors_summary(drm: &DrmDevice, probe: bool) -> (usize, bool) {
+    let Ok(resources) = drm.resource_handles() else {
+        return (0, false);
+    };
+    let mut connected_total = 0_usize;
+    let mut desktop_count = 0_usize;
+    for &conn_handle in resources.connectors() {
+        let Ok(conn) = drm.get_connector(conn_handle, probe) else {
+            continue;
+        };
+        if conn.state() != connector::State::Connected {
+            continue;
+        }
+        connected_total += 1;
+        if !connector_is_non_desktop(drm, conn_handle) {
+            desktop_count += 1;
+        }
+    }
+    let non_desktop_only = connected_total > 0 && desktop_count == 0;
+    (desktop_count, non_desktop_only)
 }
 
 pub(super) fn discover_connected_outputs(

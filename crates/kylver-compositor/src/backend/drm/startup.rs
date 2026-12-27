@@ -7,18 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use kylver_core::{OutputId, Rect, Size};
-use kylver_gpu::{
-    ExplicitSyncPool, MemfdPanelHost, PanelTargetMode, TearingPolicy, VulkanHostContext,
-};
-use kylver_protocol::ipc::VrrMode;
+use kylver_core::{OutputId, Size};
+use kylver_gpu::{ExplicitSyncPool, MemfdPanelHost, PanelTargetMode, VulkanHostContext};
 use smithay::{
     backend::{
-        allocator::gbm::GbmDevice,
-        drm::{
-            DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmNode,
-            exporter::gbm::GbmFramebufferExporter,
-        },
+        drm::{DrmDevice, DrmDeviceFd, DrmDeviceNotifier, DrmNode},
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         session::{
             Session,
@@ -37,34 +30,31 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use super::{
-    MAX_CLIENT_FB_CACHE_ENTRIES,
-    buffers::ClientFramebufferCache,
     connectors::{
-        DiscoveredConnector, allocate_connector_crtcs, choose_primary_drm_gpu,
+        DiscoveredConnector, allocate_connector_crtcs, choose_seat_drm_gpus,
         discover_connected_outputs,
     },
     cursor_sync::sync_all_hw_cursors,
     dpms_lid::{load_power_button_action_default, poll_drm_logind},
     formats::drm_node_id_from_drm_node,
     gamma::sync_drm_gamma_and_night_light,
+    gpu_discovery::is_dumb_only_gpu,
+    gpu_hotplug::{build_active_drm_gpu, open_secondary_startup_gpu},
+    gpu_state::{DrmGpuLifecycle, DrmGpuMetadata, DrmGpuSlot},
     hdr::{
         clear_slot_crtc_atomic,
         validator::{
-            CrtcFreeHdrProbe, DrmValidatorSnapshot, build_drm_output_validator,
-            connector_is_hdr_capable_crtc_free, refresh_drm_validator_snapshot,
+            DrmValidatorSnapshot, build_drm_hdr_capability_resolver, build_drm_output_validator,
+            refresh_drm_validator_snapshot,
         },
     },
     input::{KeyboardLedTracker, drain_pending_libinput_events, flush_pending_drm_keyboard_leds},
-    modes::{
-        OutputSummarySpec, build_output_summary_for_connector, mode_refresh_mhz, non_empty_str,
-        resolve_connector_mode_and_scale,
-    },
-    outputs_reconcile::{
-        OutputSlotBuildSpec, OutputSlotDevices, create_drm_output_slot, select_crtc_candidates,
-        slot_is_hdr_capable,
-    },
+    modes::{non_empty_str, resolve_connector_mode_and_scale},
+    outputs_multi_gpu::disambiguate_all_connected_output_names,
+    outputs_reconcile::select_crtc_candidates,
     runtime::{DrmLoopReadiness, DrmOutputSlot, DrmRuntime, DrmWgpuMaintenance, LateLatchTimer},
     session_events::{DrmCalloopSources, register_all_calloop_sources},
+    startup_outputs::{InitialOutputsState, init_startup_outputs},
 };
 use crate::{
     CompositorConfig, LockerSupervisor, SdNotifyGuard, ShellOwnershipMode, ShellSupervisor,
@@ -77,7 +67,6 @@ use crate::{
     ipc::{IpcServer, resolve_control_socket_path},
     logind::LogindBridge,
     monitors::{MonitorConfigStore, logical_output_size},
-    presentation::{DrmAsyncFlipCaps, probe_drm_presentation_clock_id},
     session::{SessionEnv, SessionEnvSync},
     shell_protocol::ExternalShellTrustConfig,
     signals::ShutdownSignalWatcher,
@@ -87,45 +76,36 @@ use crate::{
     xwayland::XWaylandHost,
 };
 
-struct OpenedDrmDevice {
-    // Drop order is load-bearing on startup error unwind: GBM/DRM device handles must drop
+pub(super) struct OpenedDrmDevice {
+    // Drop order is load-bearing on startup error unwind: caches/GBM/DRM device handles drop
     // before closing the underlying DRM fd and releasing the libseat session.
-    gbm: GbmDevice<DrmDeviceFd>,
-    drm: DrmDevice,
-    drm_fd: DrmDeviceFd,
+    pub(super) gpus: HashMap<DrmNode, DrmGpuSlot>,
     session: LibSeatSession,
     seat_name: String,
-    primary_node: DrmNode,
+    pub(super) primary_node: DrmNode,
     render_node: DrmNode,
-    pci_bus_id: Option<String>,
-    async_flip_caps: DrmAsyncFlipCaps,
+    allow_dormant_secondary: bool,
+    dormant_teardown_delay: Duration,
     presentation_clk_id: u32,
 }
 
 struct DrmStartupNotifiers {
-    // Drop order mirrors `drm.rs` reverse declaration order: DRM notifier before session notifier.
-    drm_notifier: DrmDeviceNotifier,
+    // Drop order mirrors `drm.rs` reverse declaration order: DRM notifiers before session notifier.
+    drm_notifiers: Vec<(DrmNode, DrmDeviceNotifier)>,
     session_notifier: LibSeatSessionNotifier,
 }
 
-struct DrmHardwareSetup {
+pub(super) struct DrmHardwareSetup {
     // Drop order is load-bearing on startup error unwind: `explicit_sync` destroys Vulkan
     // semaphores/fences via `VkDevice` and must drop before `scene` and `panel_host`
     // (`VulkanHostContext`), which must drop before GBM/DRM/libseat (`dev`).
     explicit_sync: ExplicitSyncPool,
     scene: StageBSceneHost,
-    panel_host: MemfdPanelHost,
-    exporter: GbmFramebufferExporter<DrmDeviceFd>,
-    saved_monitors: MonitorConfigStore,
-    discovered: Vec<DiscoveredConnector>,
-    allocated_map: HashMap<connector::Handle, crtc::Handle>,
-    dev: OpenedDrmDevice,
-}
-
-struct InitialOutputsState {
-    outputs: BTreeMap<OutputId, DrmOutputSlot>,
-    crtc_to_output: HashMap<crtc::Handle, OutputId>,
-    overflow_connectors: BTreeMap<OutputId, DiscoveredConnector>,
+    pub(super) panel_host: MemfdPanelHost,
+    pub(super) saved_monitors: MonitorConfigStore,
+    pub(super) discovered: Vec<(DrmNode, DiscoveredConnector)>,
+    pub(super) allocated_map: HashMap<(DrmNode, connector::Handle), crtc::Handle>,
+    pub(super) dev: OpenedDrmDevice,
 }
 
 struct StartupSupervisors {
@@ -184,6 +164,57 @@ pub(super) struct DrmSessionBundle {
     pub(super) session_env_published: bool,
 }
 
+fn open_primary_gpu_slot(
+    session: &mut LibSeatSession,
+    selected: super::gpu_discovery::SelectedGpu,
+) -> anyhow::Result<(DrmNode, DrmNode, DrmGpuSlot, DrmDeviceNotifier, u32)> {
+    let gpu_path = selected.card_path.clone();
+    let fd = session
+        .open(
+            &gpu_path,
+            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+        )
+        .map_err(|err| {
+            anyhow::anyhow!("failed to open DRM device {}: {err}", gpu_path.display())
+        })?;
+    let drm_fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let (primary_node, render_node) = selected.resolve_drm_nodes()?;
+    let (drm, notifier) =
+        DrmDevice::new(drm_fd.clone(), true).context("failed to initialize Smithay DRM device")?;
+    let dumb_only = is_dumb_only_gpu(selected.render_node, &selected.driver);
+    let meta = DrmGpuMetadata {
+        primary_node,
+        render_node,
+        card_path: gpu_path.clone(),
+        pci_bus_id: selected.pci_bus_id,
+        driver: selected.driver,
+        boot_vga: selected.boot_vga,
+    };
+    let active = build_active_drm_gpu(&meta, drm, drm_fd, dumb_only);
+    if !dumb_only && active.gbm.is_none() {
+        bail!("failed to initialize GBM device for {}", gpu_path.display());
+    }
+    let clk_id = active.presentation_clk_id;
+    info!(
+        presentation_clk_id = clk_id,
+        dumb_only,
+        boot_vga = meta.boot_vga,
+        atomic_async_flip = active.async_flip_caps.atomic_async_flip,
+        legacy_async_flip = active.async_flip_caps.legacy_async_flip,
+        "probed primary DRM presentation clock and async page-flip capabilities"
+    );
+    Ok((
+        primary_node,
+        render_node,
+        DrmGpuSlot {
+            meta,
+            state: DrmGpuLifecycle::Active(Box::new(active)),
+        },
+        notifier,
+        clk_id,
+    ))
+}
+
 fn open_drm_device_and_nodes(
     config: &CompositorConfig,
     saved_monitors: &MonitorConfigStore,
@@ -192,56 +223,94 @@ fn open_drm_device_and_nodes(
         "failed to open libseat session (launch from a Linux VT with seatd or systemd-logind)",
     )?;
     let seat_name = session.seat();
-    let selected = choose_primary_drm_gpu(&seat_name, config, saved_monitors)?;
-    let gpu_path = &selected.card_path;
+    let seat_selection = choose_seat_drm_gpus(&seat_name, config, saved_monitors)?;
+    let selected = seat_selection.primary;
     info!(
-        gpu = %gpu_path.display(),
+        gpu = %selected.card_path.display(),
         pci_bus_id = ?selected.pci_bus_id,
         seat = %seat_name,
         discovered_gpus = selected.discovered_gpus,
         "opening primary DRM device"
     );
+    let (primary_node, render_node, primary_slot, primary_notifier, presentation_clk_id) =
+        open_primary_gpu_slot(&mut session, selected)?;
 
-    let fd = session
-        .open(
-            gpu_path,
-            OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
-        )
-        .map_err(|err| {
-            anyhow::anyhow!("failed to open DRM device {}: {err}", gpu_path.display())
-        })?;
-    let drm_fd = DrmDeviceFd::new(DeviceFd::from(fd));
-    let (primary_node, render_node) = selected.resolve_drm_nodes()?;
-    let (drm, drm_notifier) =
-        DrmDevice::new(drm_fd.clone(), true).context("failed to initialize Smithay DRM device")?;
-    let gbm = GbmDevice::new(drm_fd.clone()).context("failed to initialize GBM device")?;
-    let async_flip_caps = DrmAsyncFlipCaps::probe(&drm);
-    let presentation_clk_id = probe_drm_presentation_clock_id(&drm);
-    info!(
-        presentation_clk_id,
-        atomic_async_flip = async_flip_caps.atomic_async_flip,
-        legacy_async_flip = async_flip_caps.legacy_async_flip,
-        "probed DRM presentation clock and async page-flip capabilities"
-    );
+    let mut gpus = HashMap::from([(primary_node, primary_slot)]);
+    let mut drm_notifiers = vec![(primary_node, primary_notifier)];
+    for secondary in seat_selection.secondaries {
+        let Some((sec_node, slot, maybe_notifier)) = open_secondary_startup_gpu(
+            &mut session,
+            secondary,
+            seat_selection.allow_dormant_secondary,
+        ) else {
+            continue;
+        };
+        if let Some(notifier) = maybe_notifier {
+            drm_notifiers.push((sec_node, notifier));
+        }
+        gpus.insert(sec_node, slot);
+    }
 
     Ok((
         OpenedDrmDevice {
+            gpus,
             session,
             seat_name,
-            drm_fd,
             primary_node,
             render_node,
-            pci_bus_id: selected.pci_bus_id,
-            drm,
-            gbm,
-            async_flip_caps,
+            allow_dormant_secondary: seat_selection.allow_dormant_secondary,
+            dormant_teardown_delay: seat_selection.dormant_teardown_delay,
             presentation_clk_id,
         },
         DrmStartupNotifiers {
+            drm_notifiers,
             session_notifier,
-            drm_notifier,
         },
     ))
+}
+
+struct DiscoveredStartupOutputs {
+    discovered: Vec<(DrmNode, DiscoveredConnector)>,
+    allocated_map: HashMap<(DrmNode, connector::Handle), crtc::Handle>,
+}
+
+fn discover_startup_outputs(
+    dev: &OpenedDrmDevice,
+    saved_monitors: &MonitorConfigStore,
+) -> anyhow::Result<DiscoveredStartupOutputs> {
+    let mut discovered = Vec::new();
+    let mut allocated_map = HashMap::new();
+    for (&node, gpu_slot) in &dev.gpus {
+        let Some(active) = gpu_slot.active() else {
+            continue;
+        };
+        let gpu_discovered = match discover_connected_outputs(
+            &active.drm,
+            true,
+            gpu_slot.meta.pci_bus_id.as_deref(),
+        ) {
+            Ok(list) => list,
+            Err(err) if node == dev.primary_node => return Err(err),
+            Err(err) => {
+                warn!(?node, error = %err, "failed to probe connectors on secondary DRM GPU");
+                continue;
+            }
+        };
+        let candidates = select_crtc_candidates(
+            &gpu_discovered,
+            saved_monitors,
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        for (conn, crtc) in allocate_connector_crtcs(&candidates, &[]) {
+            allocated_map.insert((node, conn), crtc);
+        }
+        discovered.extend(gpu_discovered.into_iter().map(|disc| (node, disc)));
+    }
+    Ok(DiscoveredStartupOutputs {
+        discovered,
+        allocated_map,
+    })
 }
 
 fn open_drm_hardware(
@@ -249,23 +318,16 @@ fn open_drm_hardware(
 ) -> anyhow::Result<(DrmHardwareSetup, DrmStartupNotifiers)> {
     let saved_monitors = MonitorConfigStore::load_default();
     let (dev, notifiers) = open_drm_device_and_nodes(config, &saved_monitors)?;
-    let discovered = discover_connected_outputs(&dev.drm, true, dev.pci_bus_id.as_deref())?;
+    let DiscoveredStartupOutputs {
+        discovered,
+        allocated_map,
+    } = discover_startup_outputs(&dev, &saved_monitors)?;
     if discovered.is_empty() {
         bail!("no connected DRM output found");
     }
-
-    let enabled_candidates = select_crtc_candidates(
-        &discovered,
-        &saved_monitors,
-        &HashSet::new(),
-        &HashSet::new(),
-    );
-    let allocations = allocate_connector_crtcs(&enabled_candidates, &[]);
-    if allocations.is_empty() {
+    if allocated_map.is_empty() {
         bail!("no connected DRM output with an available CRTC found");
     }
-    let allocated_map: HashMap<connector::Handle, crtc::Handle> =
-        allocations.iter().copied().collect();
 
     let primary_node_id = drm_node_id_from_drm_node(dev.primary_node);
     let vulkan_ctx = VulkanHostContext::new_for_drm_node(Some(primary_node_id))
@@ -275,9 +337,11 @@ fn open_drm_hardware(
         primary_node = ?primary_node_id,
         dmabuf_export = vulkan_ctx.supports_dmabuf_export(),
         explicit_sync = vulkan_ctx.supports_explicit_sync(),
+        active_gpus = dev.gpus.values().filter(|g| g.is_active()).count(),
+        dormant_gpus = dev.gpus.values().filter(|g| g.is_dormant()).count(),
         connected_outputs = discovered.len(),
-        allocated_crtcs = allocations.len(),
-        "initialized Stage B VulkanHostContext for bare-metal multi-CRTC DRM backend"
+        allocated_crtcs = allocated_map.len(),
+        "initialized Stage B VulkanHostContext for bare-metal multi-GPU DRM backend"
     );
 
     // Prefer zero-copy Vulkan DMA-BUF panel targets on hardware Vulkan DRM so panels can both be
@@ -292,7 +356,6 @@ fn open_drm_hardware(
     let scene = StageBSceneHost::new(panel_host.context())
         .context("failed to initialize StageBSceneHost for DRM backend")?;
     let explicit_sync = ExplicitSyncPool::new(panel_host.context());
-    let exporter = GbmFramebufferExporter::new(dev.gbm.clone(), Some(dev.render_node));
 
     Ok((
         DrmHardwareSetup {
@@ -303,7 +366,6 @@ fn open_drm_hardware(
             panel_host,
             scene,
             explicit_sync,
-            exporter,
         },
         notifiers,
     ))
@@ -325,10 +387,17 @@ fn bind_wayland_listener(config: &CompositorConfig) -> anyhow::Result<(Listening
 }
 
 fn compute_initial_logical_size(hw: &DrmHardwareSetup) -> anyhow::Result<Size> {
-    let primary_disc = hw
+    let (_, primary_disc) = hw
         .discovered
         .iter()
-        .find(|d| hw.allocated_map.contains_key(&d.connector))
+        .find(|(node, d)| {
+            *node == hw.dev.primary_node && hw.allocated_map.contains_key(&(*node, d.connector))
+        })
+        .or_else(|| {
+            hw.discovered
+                .iter()
+                .find(|(node, d)| hw.allocated_map.contains_key(&(*node, d.connector)))
+        })
         .context("primary allocated DRM connector disappeared during startup")?;
     let primary_saved = hw
         .saved_monitors
@@ -381,312 +450,6 @@ fn init_wayland_and_state(
     ))
 }
 
-fn log_initialized_slot(
-    disc: &DiscoveredConnector,
-    slot: &DrmOutputSlot,
-    slot_async_capable: bool,
-) {
-    info!(
-        output_id = ?slot.output_id,
-        connector = %slot.name,
-        crtc_handle = ?slot.crtc,
-        width = slot.physical_size.width,
-        height = slot.physical_size.height,
-        refresh_hz = f64::from(mode_refresh_mhz(&slot.current_mode)) / 1000.0,
-        scale = f64::from(slot.scale_120) / 120.0,
-        transform = slot.transform,
-        in_fence_fd = slot.supports_in_fence,
-        primary_plane_formats = slot.primary_plane_formats.len(),
-        overlay_planes = slot.overlay_plane_caps.len(),
-        hw_cursor = slot.hw_cursor.is_available(),
-        hw_ctm = slot.ctm.supported(),
-        hw_content_type = slot.content_type.supported(),
-        async_flip_capable = slot_async_capable,
-        tearing = ?slot.tearing_policy,
-        vrr_mode = ?slot.vrr.mode(),
-        vrr_capable = slot.vrr.is_capable(),
-        gamma_size = slot.gamma.gamma_size(),
-        edid_make = %disc.make,
-        edid_model = %disc.model,
-        "initialized DRM output slot"
-    );
-}
-
-struct StartupConnectorPlan<'a> {
-    disc: &'a DiscoveredConnector,
-    summary_spec: OutputSummarySpec,
-    hdr_enabled: bool,
-    force_hdr_capable: bool,
-    explicitly_disabled: bool,
-}
-
-struct StartupOutputInitCtx<'a> {
-    hw: &'a mut DrmHardwareSetup,
-    state: &'a mut KylverState,
-    first_configured: bool,
-    out: InitialOutputsState,
-}
-
-fn build_startup_connector_plan<'a>(
-    disc: &'a DiscoveredConnector,
-    hw: &DrmHardwareSetup,
-    state: &KylverState,
-    first_configured: bool,
-) -> StartupConnectorPlan<'a> {
-    let serial = non_empty_str(&disc.serial);
-    let saved_cfg = hw
-        .saved_monitors
-        .get_for_output(&disc.name, serial)
-        .cloned();
-    let force_hdr_capable = state
-        .hdr_store
-        .output_config_for(&disc.name, serial)
-        .is_some_and(|c| c.force_hdr_capable);
-    let (mode, scale_120, transform) = resolve_connector_mode_and_scale(disc, saved_cfg.as_ref());
-    let (x, y) = match saved_cfg.as_ref().and_then(|c| c.x.zip(c.y)) {
-        Some(pos) => pos,
-        None if !first_configured => (0, 0),
-        None => state.outputs.auto_place_origin(),
-    };
-    let driver_async_capable = hw
-        .dev
-        .async_flip_caps
-        .supports_for_surface(!hw.dev.drm.is_atomic());
-    StartupConnectorPlan {
-        disc,
-        summary_spec: OutputSummarySpec {
-            mode,
-            scale_120,
-            transform,
-            x,
-            y,
-            enabled: true,
-            focused: !first_configured,
-            mirror_of: saved_cfg.as_ref().and_then(|c| c.mirror_of.clone()),
-            vrr: saved_cfg.as_ref().map_or(VrrMode::Off, |c| c.vrr),
-            tearing: saved_cfg.as_ref().map_or(TearingPolicy::Off, |c| c.tearing),
-            async_flip_capable: driver_async_capable,
-        },
-        hdr_enabled: saved_cfg.as_ref().is_some_and(|c| c.hdr),
-        force_hdr_capable,
-        explicitly_disabled: saved_cfg.as_ref().and_then(|c| c.enabled) == Some(false),
-    }
-}
-
-fn disable_failed_startup_slot(
-    ctx: &mut StartupOutputInitCtx<'_>,
-    target: (OutputId, crtc::Handle),
-    disc: &DiscoveredConnector,
-    err: &anyhow::Error,
-) {
-    let (output_id, crtc_handle) = target;
-    warn!(
-        ?output_id,
-        connector = %disc.name,
-        ?crtc_handle,
-        error = %err,
-        "failed to initialize DRM output slot; leaving disabled"
-    );
-    if let Some(mut info) = ctx.state.outputs.get(output_id).map(|m| m.info.clone()) {
-        info.enabled = false;
-        info.vrr_active = false;
-        let _ = ctx.state.reconfigure_output(output_id, info);
-    }
-    ctx.state.set_output_gamma_size(output_id, 0);
-    ctx.out.overflow_connectors.insert(output_id, disc.clone());
-}
-
-fn init_allocated_startup_output(
-    ctx: &mut StartupOutputInitCtx<'_>,
-    plan: StartupConnectorPlan<'_>,
-    crtc_handle: crtc::Handle,
-) {
-    let build_mode = plan.summary_spec.mode;
-    let build_scale_120 = plan.summary_spec.scale_120;
-    let build_transform = plan.summary_spec.transform;
-    let build_tearing = plan.summary_spec.tearing;
-    let build_vrr = plan.summary_spec.vrr;
-    let build_hdr = plan.hdr_enabled;
-    let build_force_hdr = plan.force_hdr_capable;
-    let summary = build_output_summary_for_connector(plan.disc, plan.summary_spec);
-    let output_id = if !ctx.first_configured {
-        ctx.state.configure_primary_output(summary);
-        ctx.first_configured = true;
-        let id = ctx
-            .state
-            .primary_output()
-            .map_or(OutputId::DEFAULT, |primary| primary.id);
-        ctx.state
-            .dispatch(kylver_core::Action::SetOutputMonitorIdentity {
-                output: id,
-                identity: Box::new(plan.disc.monitor_identity.clone()),
-            });
-        id
-    } else {
-        ctx.state
-            .add_output_with_identity(summary, plan.disc.monitor_identity.clone())
-    };
-
-    ctx.state
-        .color_management
-        .set_output_edid_primaries(output_id, plan.disc.edid_hdr_caps.chromaticity);
-    let build_spec = OutputSlotBuildSpec {
-        output_id,
-        disc: plan.disc,
-        crtc_handle,
-        mode: build_mode,
-        scale_120: build_scale_120,
-        transform: build_transform,
-        mirror_of: ctx.state.outputs.get(output_id).and_then(|m| m.mirror_of),
-        tearing_policy: build_tearing,
-        vrr_mode: build_vrr,
-        hdr_enabled: build_hdr,
-        force_hdr_capable: build_force_hdr,
-    };
-    let devices = OutputSlotDevices {
-        drm: &mut ctx.hw.dev.drm,
-        drm_fd: &ctx.hw.dev.drm_fd,
-        gbm: &ctx.hw.dev.gbm,
-        vulkan_ctx: ctx.hw.panel_host.context(),
-    };
-    match create_drm_output_slot(devices, build_spec, true) {
-        Ok(slot) => {
-            finalize_startup_slot_state(ctx, output_id, &slot, (plan.disc, build_force_hdr));
-            ctx.out.crtc_to_output.insert(crtc_handle, output_id);
-            ctx.out.outputs.insert(output_id, slot);
-        }
-        Err(err) => disable_failed_startup_slot(ctx, (output_id, crtc_handle), plan.disc, &err),
-    }
-}
-
-fn finalize_startup_slot_state(
-    ctx: &mut StartupOutputInitCtx<'_>,
-    output_id: OutputId,
-    slot: &DrmOutputSlot,
-    disc_and_force: (&DiscoveredConnector, bool),
-) {
-    let (disc, build_force_hdr) = disc_and_force;
-    let slot_async_capable = slot.async_flip_capable(ctx.hw.dev.async_flip_caps);
-    let can_hdr = slot_is_hdr_capable(
-        slot,
-        ctx.hw.dev.drm.is_atomic(),
-        ctx.hw.panel_host.context().supports_dmabuf_export(),
-        ctx.hw.panel_host.context().drm_format_modifiers(),
-        build_force_hdr,
-    );
-    if let Some(managed) = ctx.state.outputs.get_mut(output_id) {
-        managed.info.async_flip_capable = slot_async_capable;
-        managed.info.hdr_capable = can_hdr;
-        managed.info.hdr_enabled = slot.hdr_enabled;
-    }
-    ctx.state
-        .set_output_gamma_size(output_id, slot.gamma.gamma_size());
-    ctx.state.set_output_hdr_active(output_id, slot.hdr_enabled);
-    if let Some(info) = ctx.state.outputs.get(output_id).map(|m| m.info.clone()) {
-        let _ = ctx
-            .state
-            .reload_output_calibration_with_primaries(output_id, &info);
-    }
-    let _ = ctx
-        .state
-        .set_output_vrr_state(output_id, slot.vrr.is_capable(), slot.vrr.is_active());
-    log_initialized_slot(disc, slot, slot_async_capable);
-}
-
-fn init_overflow_startup_output(
-    ctx: &mut StartupOutputInitCtx<'_>,
-    mut plan: StartupConnectorPlan<'_>,
-) {
-    if !plan.explicitly_disabled {
-        warn!(
-            connector = %plan.disc.name,
-            connected_outputs = ctx.hw.discovered.len(),
-            allocated_crtcs = ctx.hw.allocated_map.len(),
-            "DRM CRTC starvation: no free CRTC for connected display; leaving disabled in OutputRegistry"
-        );
-    }
-    plan.summary_spec.enabled = false;
-    plan.summary_spec.focused = false;
-    let mut summary = build_output_summary_for_connector(plan.disc, plan.summary_spec);
-    let hdr_ctrl = super::hdr::DrmHdrController::probe(&ctx.hw.dev.drm, plan.disc.connector);
-    summary.hdr_capable = connector_is_hdr_capable_crtc_free(
-        &ctx.hw.dev.drm,
-        CrtcFreeHdrProbe {
-            is_atomic: ctx.hw.dev.drm.is_atomic(),
-            supports_dmabuf_export: ctx.hw.panel_host.context().supports_dmabuf_export(),
-            hdr_props_supported: hdr_ctrl.is_supported(),
-            edid_is_hdr_capable: plan.disc.edid_hdr_caps.is_hdr_capable(),
-            force_hdr_capable: plan.force_hdr_capable,
-            possible_crtcs: &plan.disc.possible_crtcs,
-            vulkan_modifiers: ctx.hw.panel_host.context().drm_format_modifiers(),
-        },
-    );
-    let output_id = ctx
-        .state
-        .add_output_with_identity(summary, plan.disc.monitor_identity.clone());
-    ctx.state
-        .color_management
-        .set_output_edid_primaries(output_id, plan.disc.edid_hdr_caps.chromaticity);
-    ctx.state.set_output_gamma_size(output_id, 0);
-    ctx.state.set_output_hdr_active(output_id, false);
-    ctx.out
-        .overflow_connectors
-        .insert(output_id, plan.disc.clone());
-}
-
-fn init_startup_outputs(
-    hw: &mut DrmHardwareSetup,
-    state: &mut KylverState,
-    initial_logical_size: Size,
-) -> anyhow::Result<InitialOutputsState> {
-    let discovered = hw.discovered.clone();
-    let mut ctx = StartupOutputInitCtx {
-        hw,
-        state,
-        first_configured: false,
-        out: InitialOutputsState {
-            outputs: BTreeMap::new(),
-            crtc_to_output: HashMap::new(),
-            overflow_connectors: BTreeMap::new(),
-        },
-    };
-
-    for disc in &discovered {
-        let plan = build_startup_connector_plan(disc, ctx.hw, ctx.state, ctx.first_configured);
-        if let Some(&crtc_handle) = ctx.hw.allocated_map.get(&disc.connector) {
-            init_allocated_startup_output(&mut ctx, plan, crtc_handle);
-        } else {
-            init_overflow_startup_output(&mut ctx, plan);
-        }
-    }
-
-    if ctx.out.outputs.is_empty() {
-        bail!("failed to initialize any active DRM output surface");
-    }
-
-    // Resolve any `mirror_of` targets after all startup outputs are registered.
-    for (&output_id, slot) in &mut ctx.out.outputs {
-        slot.mirror_of = ctx.state.outputs.get(output_id).and_then(|m| m.mirror_of);
-    }
-
-    ctx.state.reload_workspace_layouts();
-
-    let primary_rect = ctx
-        .state
-        .primary_output()
-        .map(|o| o.logical_rect)
-        .unwrap_or_else(|| {
-            Rect::new(
-                0.0,
-                0.0,
-                initial_logical_size.width as f32,
-                initial_logical_size.height as f32,
-            )
-        });
-    ctx.state.place_initial_pointer_at_rect_center(primary_rect);
-    Ok(ctx.out)
-}
-
 fn init_ipc_dmabuf_and_xwayland(
     config: &CompositorConfig,
     hw: &DrmHardwareSetup,
@@ -720,8 +483,14 @@ fn init_ipc_dmabuf_and_xwayland(
         Some(&initial_dmabuf_formats),
         Some(hw.dev.render_node.dev_id()),
     );
+    let primary_drm_fd = hw
+        .dev
+        .gpus
+        .get(&hw.dev.primary_node)
+        .and_then(DrmGpuSlot::active)
+        .map(|g| g.drm_fd.clone());
     let syncobj_status = display_ctx.state.init_drm_syncobj(
-        Some(hw.dev.drm_fd.clone()),
+        primary_drm_fd,
         hw.panel_host.context().supports_explicit_sync(),
     );
 
@@ -931,6 +700,7 @@ struct RuntimeBuildInputs {
     ipc_server: Option<IpcServer>,
     dbus_bridge: DbusBridge,
     logind: LogindBridge,
+    drm_notifier_tokens: Vec<(DrmNode, smithay::reexports::calloop::RegistrationToken)>,
     libinput_context: Libinput,
     loop_handle: LoopHandle<'static, DrmRuntime>,
     display_ctx: StartupDisplayContext,
@@ -947,6 +717,13 @@ fn build_and_prime_drm_runtime(
     let dpms = init_dpms_controller(&lock_policy, &inputs.initial_outputs.outputs);
     let last_core_dpms_on = inputs.display_ctx.state.core.is_dpms_on();
 
+    let mut gpus = inputs.hw.dev.gpus;
+    for (node, token) in inputs.drm_notifier_tokens {
+        if let Some(active) = gpus.get_mut(&node).and_then(DrmGpuSlot::active_mut) {
+            active.notifier_token = Some(token);
+        }
+    }
+
     let mut rt = DrmRuntime {
         state: inputs.display_ctx.state,
         display_handle: inputs.display_ctx.display.handle(),
@@ -957,8 +734,8 @@ fn build_and_prime_drm_runtime(
         keyboard_leds: KeyboardLedTracker::new(),
         primary_node: inputs.hw.dev.primary_node,
         render_node: inputs.hw.dev.render_node,
-        gpu_pci_slot: inputs.hw.dev.pci_bus_id,
-        async_flip_caps: inputs.hw.dev.async_flip_caps,
+        allow_dormant_secondary: inputs.hw.dev.allow_dormant_secondary,
+        dormant_teardown_delay: inputs.hw.dev.dormant_teardown_delay,
         frame_scheduling_mode_override: inputs.config.frame_scheduling,
         render_margin_us_override: inputs.config.render_margin_us,
         late_latch_timer: LateLatchTimer::new(),
@@ -971,12 +748,7 @@ fn build_and_prime_drm_runtime(
         loop_readiness: DrmLoopReadiness::initial(),
         scene: inputs.hw.scene,
         panel_host: inputs.hw.panel_host,
-        exporter: inputs.hw.exporter,
-        client_fb_cache: ClientFramebufferCache::new(MAX_CLIENT_FB_CACHE_ENTRIES),
-        overlay_fb_cache: HashMap::new(),
-        gbm: inputs.hw.dev.gbm,
-        drm: inputs.hw.dev.drm,
-        drm_fd: inputs.hw.dev.drm_fd,
+        gpus,
         ipc_server: inputs.ipc_server,
         dbus_bridge: inputs.dbus_bridge,
         logind: inputs.logind,
@@ -993,61 +765,20 @@ fn build_and_prime_drm_runtime(
         clamshell_disabled_outputs: HashSet::new(),
         validator_snapshot: None,
     };
+    disambiguate_all_connected_output_names(&mut rt);
     let validator_snapshot =
         std::rc::Rc::new(std::cell::RefCell::new(DrmValidatorSnapshot::default()));
     rt.validator_snapshot = Some(std::rc::Rc::clone(&validator_snapshot));
     refresh_drm_validator_snapshot(&rt);
     rt.state
         .output_management
-        .set_validator(Some(build_drm_output_validator(
-            rt.drm_fd.clone(),
-            rt.gbm.clone(),
-            std::rc::Rc::clone(&validator_snapshot),
-        )));
-    let resolver_snapshot = std::rc::Rc::clone(&validator_snapshot);
-    let resolver_drm_fd = rt.drm_fd.clone();
-    rt.state.set_hdr_capability_resolver(Some(Box::new(
-        move |output_id, _summary, force_hdr_capable| {
-            let snap = resolver_snapshot.borrow();
-            if let Some(active) = snap.active_slots.iter().find(|s| s.output_id == output_id) {
-                let has_10bit = super::formats::negotiate_scanout_format_for_hdr(
-                    &active.primary_plane_formats,
-                    &snap.vulkan_modifiers,
-                    snap.supports_dmabuf_export,
-                    true,
-                )
-                .is_some();
-                return super::hdr::HdrCapabilityInputs {
-                    is_atomic: snap.is_atomic,
-                    supports_dmabuf_export: snap.supports_dmabuf_export,
-                    hdr_props_supported: active.hdr_props.is_supported(),
-                    has_shared_10bit_pq_format: has_10bit,
-                    edid_is_hdr_capable: active.edid_is_hdr_capable,
-                    force_hdr_capable,
-                }
-                .is_hdr_capable();
-            }
-            if let Some(overflow) = snap
-                .overflow_connectors
-                .iter()
-                .find(|o| o.output_id == output_id)
-            {
-                return connector_is_hdr_capable_crtc_free(
-                    &resolver_drm_fd,
-                    CrtcFreeHdrProbe {
-                        is_atomic: snap.is_atomic,
-                        supports_dmabuf_export: snap.supports_dmabuf_export,
-                        hdr_props_supported: overflow.hdr_props.is_supported(),
-                        edid_is_hdr_capable: overflow.edid_is_hdr_capable,
-                        force_hdr_capable,
-                        possible_crtcs: &overflow.possible_crtcs,
-                        vulkan_modifiers: &snap.vulkan_modifiers,
-                    },
-                );
-            }
-            false
-        },
-    )));
+        .set_validator(Some(build_drm_output_validator(std::rc::Rc::clone(
+            &validator_snapshot,
+        ))));
+    rt.state
+        .set_hdr_capability_resolver(Some(build_drm_hdr_capability_resolver(std::rc::Rc::clone(
+            &validator_snapshot,
+        ))));
     drain_pending_libinput_events(&mut rt);
     let _ = poll_drm_logind(&mut rt, false, Instant::now());
     flush_pending_drm_keyboard_leds(&mut rt);
@@ -1076,6 +807,7 @@ struct EventLoopInitOutcome {
     libinput_context: Libinput,
     dbus_bridge: DbusBridge,
     logind: LogindBridge,
+    drm_notifier_tokens: Vec<(DrmNode, smithay::reexports::calloop::RegistrationToken)>,
 }
 
 struct CalloopSetupInputs<'a> {
@@ -1094,12 +826,12 @@ fn setup_calloop_and_bridges(
     let event_loop: EventLoop<DrmRuntime> =
         EventLoop::try_new().context("failed to create calloop EventLoop")?;
     let loop_handle = event_loop.handle();
-    let (dbus_bridge, logind) = register_all_calloop_sources(
+    let registered = register_all_calloop_sources(
         &loop_handle,
         DrmCalloopSources {
             seat_name: &inputs.hw.dev.seat_name,
             session_notifier: inputs.notifiers.session_notifier,
-            drm_notifier: inputs.notifiers.drm_notifier,
+            drm_notifiers: inputs.notifiers.drm_notifiers,
             libinput_backend,
             listener: &inputs.display_ctx.listener,
             display: &mut inputs.display_ctx.display,
@@ -1113,8 +845,9 @@ fn setup_calloop_and_bridges(
         event_loop,
         loop_handle,
         libinput_context,
-        dbus_bridge,
-        logind,
+        dbus_bridge: registered.dbus_bridge,
+        logind: registered.logind,
+        drm_notifier_tokens: registered.drm_notifier_tokens,
     })
 }
 
@@ -1205,6 +938,7 @@ pub(super) fn initialize_drm_session(config: CompositorConfig) -> anyhow::Result
         loop_handle: loop_init.loop_handle,
         dbus_bridge: loop_init.dbus_bridge,
         logind: loop_init.logind,
+        drm_notifier_tokens: loop_init.drm_notifier_tokens,
         signal_watcher: Arc::clone(&signal_watcher),
     });
 
@@ -1221,6 +955,24 @@ pub(super) fn initialize_drm_session(config: CompositorConfig) -> anyhow::Result
     }))
 }
 
+fn reset_slot_for_teardown(
+    slot: &mut DrmOutputSlot,
+    gpus: &HashMap<DrmNode, DrmGpuSlot>,
+    session_active: bool,
+) {
+    slot.hw_cursor.release();
+    let Some(gpu) = gpus.get(&slot.gpu_node).and_then(DrmGpuSlot::active) else {
+        return;
+    };
+    slot.ctm.reset(&gpu.drm, slot.crtc);
+    slot.gamma.reset(&gpu.drm, slot.crtc);
+    if session_active {
+        clear_slot_crtc_atomic(&gpu.drm, slot, true);
+    } else {
+        slot.hdr.destroy_active_blob(&gpu.drm);
+    }
+}
+
 pub(super) fn teardown_drm_session(mut bundle: DrmSessionBundle) {
     // 1. Stop XWayland first (suppresses automatic restarts during shutdown).
     if let Some(ref mut xw) = bundle.xwayland {
@@ -1232,13 +984,12 @@ pub(super) fn teardown_drm_session(mut bundle: DrmSessionBundle) {
     // 3. Revert unconfirmed HDR outputs, flush hdr.toml, release cursors, reset CTM/gamma/HDR.
     bundle.rt.state.shutdown_hdr_state();
     for slot in bundle.rt.outputs.values_mut() {
-        slot.hw_cursor.release();
-        slot.ctm.reset(&bundle.rt.drm, slot.crtc);
-        slot.gamma.reset(&bundle.rt.drm, slot.crtc);
-        if bundle.rt.session_active {
-            clear_slot_crtc_atomic(&bundle.rt.drm, slot, true);
-        } else {
-            slot.hdr.destroy_active_blob(&bundle.rt.drm);
+        reset_slot_for_teardown(slot, &bundle.rt.gpus, bundle.rt.session_active);
+    }
+    let loop_handle = bundle.rt.loop_handle.clone();
+    for gpu_slot in bundle.rt.gpus.values_mut() {
+        if let Some(active) = gpu_slot.active_mut() {
+            active.prepare_for_drop(&loop_handle);
         }
     }
     bundle.rt.pending_release_syncs.signal_all_and_clear();

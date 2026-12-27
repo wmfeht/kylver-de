@@ -391,7 +391,13 @@ pub(super) fn power_off_drm_slots(
         if !slot_matches_power_off_filter(slot, internal_only, target_output) {
             continue;
         }
-        power_off_single_slot(&rt.drm, slot, &mut pending_overlay_dones);
+        if let Some(gpu) = rt
+            .gpus
+            .get(&slot.gpu_node)
+            .and_then(super::gpu_state::DrmGpuSlot::active)
+        {
+            power_off_single_slot(&gpu.drm, slot, &mut pending_overlay_dones);
+        }
         rt.dpms
             .mark_output_state(&slot.name, OutputPowerState::Off, now);
         powered_off_ids.push(output_id);
@@ -486,7 +492,7 @@ fn finalize_powered_off_slots(
         rt.mark_all_enabled_outputs_dirty();
     }
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
-    rt.overlay_fb_cache.clear();
+    rt.clear_all_gpu_overlay_fb_caches();
     if !rt.outputs.values().any(DrmOutputSlot::is_active) {
         rt.state.shell.flush_frame_dones();
         rt.state.rune_surfaces.flush_frame_dones();
@@ -526,7 +532,13 @@ pub(super) fn wake_drm_slots(
             continue;
         }
         let active_lut = rt.state.gamma_control.active_lut(output_id).cloned();
-        wake_single_slot(&rt.drm, &mut rt.scene, slot, active_lut.as_ref());
+        if let Some(gpu) = rt
+            .gpus
+            .get(&slot.gpu_node)
+            .and_then(super::gpu_state::DrmGpuSlot::active)
+        {
+            wake_single_slot(&gpu.drm, &mut rt.scene, slot, active_lut.as_ref());
+        }
         rt.dpms
             .mark_output_state(&slot.name, OutputPowerState::On, now);
         woken_ids.push(output_id);

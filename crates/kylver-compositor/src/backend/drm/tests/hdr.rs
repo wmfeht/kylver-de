@@ -350,32 +350,32 @@ fn validator_precheck_and_disable_before_enable_ordering() {
     };
 
     let non_atomic = DrmValidatorSnapshot {
-        is_atomic: false,
         supports_dmabuf_export: true,
         session_active: true,
         ..DrmValidatorSnapshot::default()
     };
-    assert!(precheck_validator_changes(&non_atomic, std::slice::from_ref(&hdr_change)).is_err());
-    assert_eq!(
-        precheck_validator_changes(&non_atomic, std::slice::from_ref(&sdr_disable)),
-        Ok(false)
-    );
-
     let no_dmabuf = DrmValidatorSnapshot {
-        is_atomic: true,
         supports_dmabuf_export: false,
         session_active: true,
         ..DrmValidatorSnapshot::default()
     };
-    assert!(precheck_validator_changes(&no_dmabuf, std::slice::from_ref(&hdr_change)).is_err());
-
     let inactive_vt = DrmValidatorSnapshot {
-        is_atomic: true,
         supports_dmabuf_export: true,
         session_active: false,
         ..DrmValidatorSnapshot::default()
     };
-    assert!(precheck_validator_changes(&inactive_vt, std::slice::from_ref(&sdr_disable)).is_err());
+    let hdr_slice = std::slice::from_ref(&hdr_change);
+    let sdr_slice = std::slice::from_ref(&sdr_disable);
+    assert_eq!(
+        (
+            precheck_validator_changes(&non_atomic, false, false, hdr_slice).is_err(),
+            precheck_validator_changes(&non_atomic, false, false, sdr_slice),
+            precheck_validator_changes(&no_dmabuf, true, false, hdr_slice).is_err(),
+            precheck_validator_changes(&inactive_vt, true, false, sdr_slice).is_err(),
+            precheck_validator_changes(&non_atomic, true, true, hdr_slice).is_err(),
+        ),
+        (true, Ok(false), true, true, true)
+    );
 
     let mixed = [hdr_change, sdr_disable];
     let (disables, enables) = order_validation_changes(&mixed);

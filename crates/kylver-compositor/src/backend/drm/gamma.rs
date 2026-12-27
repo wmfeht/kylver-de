@@ -464,12 +464,19 @@ fn sync_slot_gamma_and_night_light(
     if !slot.is_active() {
         return false;
     }
+    let Some(gpu) = rt
+        .gpus
+        .get(&slot.gpu_node)
+        .and_then(super::gpu_state::DrmGpuSlot::active)
+    else {
+        return false;
+    };
 
-    let gamma_updated = apply_slot_pending_gamma(&rt.drm, slot, output_id, pending_gamma);
+    let gamma_updated = apply_slot_pending_gamma(&gpu.drm, slot, output_id, pending_gamma);
     let force_resync = resumed || gamma_updated;
     let sync_key = (gamma_owner_active, kelvin);
     if slot.hdr_enabled {
-        sync_slot_hdr_ctm_bypass(&rt.drm, slot, force_resync, sync_key);
+        sync_slot_hdr_ctm_bypass(&gpu.drm, slot, force_resync, sync_key);
         return false;
     }
     if !force_resync && slot.last_night_light_sync == Some(sync_key) {
@@ -482,7 +489,7 @@ fn sync_slot_gamma_and_night_light(
         kelvin,
         force_resync,
     };
-    sync_slot_night_light_ctm(&rt.drm, slot, sync)
+    sync_slot_night_light_ctm(&gpu.drm, slot, sync)
 }
 
 struct NightLightSyncInput {

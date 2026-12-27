@@ -33,42 +33,43 @@ pub(super) struct CompositedRenderContext {
     pub(super) render_started_at: Instant,
 }
 
-pub(super) fn drain_drm_evictions(rt: &mut DrmRuntime) -> bool {
-    let mut evicted_any = false;
-
-    let evicted = rt.state.take_evicted_client_buffers();
-    if !evicted.is_empty() {
-        rt.scene.evict_client_buffers(&evicted);
-        rt.client_fb_cache.evict(&evicted);
-        evicted_any = true;
-    }
-
-    let dead_ids = rt.client_fb_cache.prune_dead();
-    if !dead_ids.is_empty() {
-        rt.scene.evict_client_buffers(&dead_ids);
-        evicted_any = true;
-    }
-
-    for removed_id in rt
-        .state
+fn take_all_removed_panel_ids(rt: &mut DrmRuntime) -> Vec<kylver_gpu::PanelId> {
+    rt.state
         .shell
         .take_removed_panel_ids()
         .into_iter()
         .chain(rt.state.rune_surfaces.take_removed_panel_ids())
-    {
+        .collect()
+}
+
+pub(super) fn drain_drm_evictions(rt: &mut DrmRuntime) -> bool {
+    let evicted = rt.state.take_evicted_client_buffers();
+    if !evicted.is_empty() {
+        rt.scene.evict_client_buffers(&evicted);
+    }
+
+    let removed_panel_ids = take_all_removed_panel_ids(rt);
+    for &removed_id in &removed_panel_ids {
         let _ = rt.panel_host.unregister_panel(removed_id);
         let _ = rt
             .scene
             .compositor
             .evict_texture(SceneTextureKey::ShellPanel(removed_id));
-        rt.overlay_fb_cache.remove(&removed_id);
-        evicted_any = true;
     }
 
-    rt.overlay_fb_cache
-        .retain(|panel_id, _| rt.panel_host.panel(*panel_id).is_some());
-
-    evicted_any
+    let panel_host = &rt.panel_host;
+    let (evicted_any, dead_ids) = super::gpu_state::drain_gpu_evictions(
+        &mut rt.gpus,
+        super::gpu_state::GpuEvictionBatch {
+            evicted_client_buffers: &evicted,
+            removed_panel_ids: &removed_panel_ids,
+        },
+        |panel_id| panel_host.panel(panel_id).is_some(),
+    );
+    if !dead_ids.is_empty() {
+        rt.scene.evict_client_buffers(&dead_ids);
+    }
+    evicted_any || !removed_panel_ids.is_empty()
 }
 
 pub(super) fn maintain_drm_wgpu_and_sync(rt: &mut DrmRuntime) -> ReclaimReport {
@@ -172,14 +173,13 @@ pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) 
 }
 
 fn sync_slot_content_type(rt: &DrmRuntime, slot: &mut DrmOutputSlot) {
-    // Sync DRM connector "content type" InfoFrame property (deduplicated: 0 ioctls on steady
-    // frames; degrades cleanly to a no-op when unsupported).
     let content_type_output = slot.mirror_of.unwrap_or(slot.output_id);
     let active_content_type = rt.state.active_output_content_type(content_type_output);
-    if let Err(err) = slot
-        .content_type
-        .apply(&rt.drm, slot.connector, active_content_type)
-    {
+    let result = rt.gpu_active(slot.gpu_node).map(|gpu| {
+        slot.content_type
+            .apply(&gpu.drm, slot.connector, active_content_type)
+    });
+    if let Some(Err(err)) = result {
         debug!(
             output_id = ?slot.output_id,
             connector = %slot.name,
@@ -216,6 +216,12 @@ fn evaluate_slot_scanout_decision(
             reason: DirectScanoutFallbackReason::ColorSpaceOrHdrTransformRequiresComposite,
         };
     }
+    if rt.slot_uses_cpu_fallback(slot) {
+        return MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::UnsupportedFormatOrModifier,
+        };
+    }
+    let async_flip_caps = rt.slot_async_flip_caps(slot);
     let caps = OutputScanoutCaps {
         output_size: slot.physical_size,
         scale: slot.scale_f32(),
@@ -224,7 +230,7 @@ fn evaluate_slot_scanout_decision(
         supports_explicit_sync: slot.supports_in_fence && rt.explicit_sync.is_explicit(),
         has_hardware_cursor: slot.hw_cursor.is_active(),
         has_ctm_color_override: !slot.hdr_enabled && slot.has_ctm_color_override,
-        supports_async_flip: slot.async_flip_capable(rt.async_flip_caps),
+        supports_async_flip: slot.async_flip_capable(async_flip_caps),
         tearing_policy: slot.tearing_policy,
         hdr_enabled: slot.hdr_enabled,
         output_transfer: if slot.hdr_enabled {
@@ -301,7 +307,7 @@ fn render_slot_composited_with_fallback(
     let mut need_gpu_lost_recovery = false;
     let mut handled = false;
 
-    if rt.panel_host.context().supports_dmabuf_export() {
+    if !rt.slot_uses_cpu_fallback(slot) {
         let (dmabuf_handled, dmabuf_gpu_lost) = try_dmabuf_composited_path(rt, slot, ctx);
         handled = dmabuf_handled;
         need_gpu_lost_recovery = dmabuf_gpu_lost;
@@ -408,8 +414,7 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.pending_release_syncs.signal_all_and_clear();
     rt.explicit_sync.reset_for_gpu_lost();
     rt.state.image_capture.fail_pending_async_shm_for_gpu_lost();
-    rt.client_fb_cache.clear();
-    rt.overlay_fb_cache.clear();
+    rt.clear_all_gpu_fb_caches();
     reset_all_slots_for_gpu_lost(rt);
 
     if let Err(err) = rt.scene.reset_for_gpu_lost(&mut rt.panel_host) {
@@ -426,7 +431,9 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
         Some(rt.render_node.dev_id()),
     );
     super::hdr::validator::refresh_drm_validator_snapshot(rt);
-    let _ = rt.state.update_drm_syncobj_device(rt.drm_fd.clone());
+    let _ = rt
+        .state
+        .update_drm_syncobj_device(rt.primary_gpu().drm_fd.clone());
     rt.state.shell.send_gpu_reset();
     rt.state.rune_surfaces.send_gpu_reset();
     rt.mark_all_enabled_outputs_dirty();
@@ -446,7 +453,9 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
         // Preserve `slot.active_overlay_planes` and `slot.primary_plane_has_damage_clips` so the
         // next atomic commit disables any overlay planes still active on the CRTC and performs a
         // synchronous flip that explicitly clears any pre-`GPU_LOST` `FB_DAMAGE_CLIPS` to `0`.
-        slot.gbm_swapchain.reset_buffers();
+        if let Some(swapchain) = slot.gbm_swapchain.as_mut() {
+            swapchain.reset_buffers();
+        }
         slot.damage_tracker.invalidate_full();
         slot.last_frame_direct_scanout = false;
         slot.clear_async_flip_state();
