@@ -21,7 +21,7 @@ commands = ["emojis", "emoji-picker", "picker.emoji"]
 
 [defaults]
 emojis_path = ""
-columns = 8
+columns = 10
 max_recents = 32
 
 [[settings_schema]]

@@ -532,7 +532,7 @@ fn assert_workspace_catalog(st_disk: &Value) {
 }
 
 fn assert_windowed_grid(disk_mgr: &mut ExtensionManager, ctx: &ModalCtx) {
-    // Windowed grid must stay O(1) <= columns * 7 (56 cells) even with 1,500+ emojis.
+    // Windowed grid must stay O(1) <= columns * 5 (50 cells) even with 1,500+ emojis.
     let tree = match disk_mgr.render_modal("kylver.emojis", ctx) {
         Some(node) => node,
         None => panic!("render_modal returned None"),
@@ -542,15 +542,15 @@ fn assert_windowed_grid(disk_mgr: &mut ExtensionManager, ctx: &ModalCtx) {
     };
     assert_eq!(
         children.len(),
-        56,
-        "windowed 8x7 grid should render exactly 56 cells for large catalogs"
+        50,
+        "windowed 10x5 grid should render exactly 50 cells for large catalogs"
     );
 
-    // Footer shows focused emoji's glyph, full CLDR name, and cleanly formatted keywords.
+    // Footer shows focused emoji's glyph, sentence-cased CLDR name, and cleanly formatted keywords.
     assert_eq!(text_at_key(&tree, "emoji-footer-glyph"), Some("😀"));
     assert_eq!(
         text_at_key(&tree, "emoji-footer-name"),
-        Some("grinning face")
+        Some("Grinning face")
     );
     let footer_kw = text_at_key(&tree, "emoji-footer-keywords").unwrap_or("");
     assert!(
@@ -653,7 +653,7 @@ fn grid_2d_navigation_clamping_and_category_tab_switching() {
     let mut mgr = load_manager(Arc::clone(&bridge));
     let ctx = default_modal_ctx();
 
-    // Open offline fallback (36 emojis, default 8 columns => 5 rows: 8, 8, 8, 8, 4).
+    // Open offline fallback (36 emojis, default 10 columns => 4 rows: 10, 10, 10, 6).
     open_emojis_modal(&mut mgr, json!({}), &ctx);
     let st0 = ipc_state(&mut mgr);
     let total = st0["filtered"].as_u64().unwrap_or(0);
@@ -665,26 +665,26 @@ fn grid_2d_navigation_clamping_and_category_tab_switching() {
     press(&mut mgr, json!({ "key": "Right" }));
     step_to(&mut mgr, json!({ "key": "Right" }), 3);
     step_to(&mut mgr, json!({ "key": "Up" }), 3);
-    step_to(&mut mgr, json!({ "key": "Down" }), 11);
-    step_to(&mut mgr, json!({ "key": "j", "ctrl": true }), 19);
-    step_to(&mut mgr, json!({ "key": "k", "ctrl": true }), 11);
-    step_to(&mut mgr, json!({ "key": "l", "ctrl": true }), 12);
-    step_to(&mut mgr, json!({ "key": "h", "ctrl": true }), 11);
+    step_to(&mut mgr, json!({ "key": "Down" }), 13);
+    step_to(&mut mgr, json!({ "key": "j", "ctrl": true }), 23);
+    step_to(&mut mgr, json!({ "key": "k", "ctrl": true }), 13);
+    step_to(&mut mgr, json!({ "key": "l", "ctrl": true }), 14);
+    step_to(&mut mgr, json!({ "key": "h", "ctrl": true }), 13);
 
     // End jumps to 36; Right at 36 clamps at 36; Down on last row clamps without sliding.
     step_to(&mut mgr, json!({ "key": "End" }), 36);
     step_to(&mut mgr, json!({ "key": "Right" }), 36);
     step_to(&mut mgr, json!({ "key": "Down" }), 36);
 
-    // Down from ragged second-to-last row col 6 (index 31) clamps to last item (36).
+    // Down from ragged second-to-last row col 8 (index 29) clamps to last item (36).
     press(&mut mgr, json!({ "key": "Home" }));
-    for _ in 0..3 {
+    for _ in 0..2 {
         press(&mut mgr, json!({ "key": "Down" }));
     }
-    for _ in 0..6 {
+    for _ in 0..8 {
         press(&mut mgr, json!({ "key": "Right" }));
     }
-    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(31));
+    assert_eq!(ipc_state(&mut mgr)["selected"].as_u64(), Some(29));
     step_to(&mut mgr, json!({ "key": "Down" }), 36);
 
     // Tab / Shift+Tab switch categories cleanly.
@@ -1060,4 +1060,93 @@ fn missing_emoji_font_renders_readable_fallback_labels_and_hides_footer_glyph() 
     assert_eq!(text_at_key(&narrow_tree, "emoji-glyph:3"), Some("TJ"));
     assert_eq!(text_at_key(&narrow_tree, "emoji-glyph:4"), Some("éC"));
     assert_eq!(text_at_key(&narrow_tree, "emoji-glyph:5"), Some("ÅI"));
+}
+
+#[track_caller]
+fn assert_state_fields(state: &Value, expected: &[(&str, Value)]) {
+    for (field, want) in expected {
+        assert_eq!(&state[*field], want, "unexpected state field `{field}`");
+    }
+}
+
+#[track_caller]
+fn assert_texts(tree: &ViewNode, expected: &[(&str, &str)]) {
+    for (key, want) in expected {
+        assert_eq!(
+            text_at_key(tree, key),
+            Some(*want),
+            "unexpected text at `{key}`"
+        );
+    }
+}
+
+#[test]
+fn search_cat_context_underline_ratio_tab_and_zero_results() {
+    let bridge = Arc::new(EmojiMockBridge::new(true));
+    let mut mgr = load_manager(bridge);
+    let ctx = default_modal_ctx();
+
+    open_emojis_modal(&mut mgr, json!({ "category": "Animals & Nature" }), &ctx);
+    for ch in ["c", "a", "t"] {
+        press(&mut mgr, json!({ "key": ch, "text": ch }));
+    }
+    assert_state_fields(
+        &ipc_state(&mut mgr),
+        &[
+            ("query", json!("cat")),
+            ("filtered", json!(49)),
+            ("count", json!(1502)),
+            ("category", json!("Animals & Nature")),
+        ],
+    );
+
+    let tree = mgr
+        .render_modal("kylver.emojis", &ctx)
+        .expect("render cat search");
+    assert_texts(&tree, &[("emoji-match-count", "49 of 1,502")]);
+    let Some(ViewNode::Box { props, .. }) = find_node_by_key(&tree, "emoji-tab-underline:2") else {
+        panic!("expected underline bar on All tab");
+    };
+    assert_eq!(props.style.bg.as_deref(), Some("accent"));
+
+    press(&mut mgr, json!({ "key": "Right" }));
+    assert_state_fields(&ipc_state(&mut mgr), &[("selected", json!(2))]);
+    let right_tree = mgr
+        .render_modal("kylver.emojis", &ctx)
+        .expect("render cat search right");
+    assert_texts(
+        &right_tree,
+        &[
+            ("emoji-footer-name", "Grinning cat"),
+            (
+                "emoji-footer-keywords",
+                "animal · cat · face · grinning · mouth · open",
+            ),
+        ],
+    );
+
+    press(&mut mgr, json!({ "key": "Tab" }));
+    assert_state_fields(
+        &ipc_state(&mut mgr),
+        &[
+            ("query", json!("")),
+            ("category", json!("Smileys & Emotion")),
+        ],
+    );
+
+    for ch in ["z", "z", "z", "x"] {
+        press(&mut mgr, json!({ "key": ch, "text": ch }));
+    }
+    let empty_tree = mgr
+        .render_modal("kylver.emojis", &ctx)
+        .expect("render zero results");
+    assert_texts(
+        &empty_tree,
+        &[
+            ("emoji-match-count", "0 of 1,502"),
+            ("emoji-empty-label", "No matches for \"zzzx\""),
+        ],
+    );
+    assert!(find_node_by_key(&empty_tree, "emoji-footer-copy").is_none());
+    assert!(find_node_by_key(&empty_tree, "emoji-footer-glyph").is_none());
 }

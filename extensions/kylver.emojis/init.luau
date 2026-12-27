@@ -390,7 +390,7 @@ local function normalize_config(raw: any, base: EmojiConfig?): EmojiConfig
 	local cfg: any = if type(raw) == "table" then raw else {}
 	local b: EmojiConfig = base or {
 		emojis_path = "",
-		columns = 8,
+		columns = 10,
 		max_recents = 32,
 	}
 	local emojis_path = if type(cfg.emojis_path) == "string" then trim(cfg.emojis_path) else b.emojis_path
@@ -973,7 +973,8 @@ local function cycle_category(state: EmojiState, delta: number)
 	if count <= 1 then
 		return
 	end
-	local cur_idx = table.find(state.categories, state.active_category) or 1
+	local base_cat = if state.query ~= "" then "All" else state.active_category
+	local cur_idx = table.find(state.categories, base_cat) or 1
 	local next_idx = ((cur_idx - 1 + delta) % count) + 1
 	state.active_category = state.categories[next_idx]
 	state.query = ""

@@ -112,13 +112,13 @@ fn compact_grid_keeps_selection_and_footer_in_centered_card() {
     let mut harness = picker(viewport((1440.0, 900.0), 1.0), json!({"emojis": emojis}));
     press(&mut harness, Key::Text("cat".into()), false);
     let page_size = page_size_after_resize(&mut harness, 600.0);
-    assert!((8..56).contains(&page_size), "compact page: {page_size}");
+    assert!((10..=50).contains(&page_size), "compact page: {page_size}");
     press(&mut harness, Key::PageDown, false);
     let preview = text_in(&harness, "footer-glyph");
     assert_eq!(preview, emojis[page_size]["glyph"]);
     press(&mut harness, Key::End, false);
     let card = harness.element_rect(CARD);
-    for key in ["cell:80", "footer-preview", "footer-hint"] {
+    for key in ["cell:80", "footer-preview", "footer-hint", "footer-copy"] {
         assert_inside(&harness, key, card);
     }
     for key in ["search-bar", "category-tabs", "grid", "footer"] {
@@ -128,7 +128,7 @@ fn compact_grid_keeps_selection_and_footer_in_centered_card() {
         assert!((left - right).abs() <= 1.0, "{key}: {left} vs {right}");
     }
     let smaller_page = page_size_after_resize(&mut harness, 480.0);
-    assert!((8..page_size).contains(&smaller_page));
+    assert!((10..page_size).contains(&smaller_page));
     press(&mut harness, Key::PageUp, false);
     let preview = text_in(&harness, "footer-glyph");
     assert_eq!(preview, emojis[emojis.len() - 1 - smaller_page]["glyph"]);
@@ -138,17 +138,22 @@ fn compact_grid_keeps_selection_and_footer_in_centered_card() {
 fn narrow_card_keeps_scaled_glyphs_and_shortcuts_in_bounds() {
     let harness = picker(viewport((320.0, 600.0), 2.0), json!({}));
     let card = harness.element_rect(CARD);
-    for index in [1, 2, 8, 9] {
+    for index in [1, 2, 10, 11] {
         let cell = rect(&harness, &format!("cell:{index}"));
         assert_inside(&harness, &format!("glyph:{index}"), cell);
     }
-    for key in ["footer-preview", "footer-glyph", "footer-hint"] {
+    for key in [
+        "footer-preview",
+        "footer-glyph",
+        "footer-hint",
+        "footer-copy",
+    ] {
         assert_inside(&harness, key, card);
     }
     let [_, y, _, h] = rect(&harness, "footer-preview");
     assert!(rect(&harness, "footer-hint")[1] >= y + h);
-    let hint = text_in(&harness, "footer-hint");
-    assert!(hint.contains("Enter copy") && hint.contains("Esc close"));
+    assert!(texts_in(&harness, "footer-hint").contains("Close"));
+    assert!(texts_in(&harness, "footer-copy").contains("Copy"));
 }
 
 #[test]
@@ -156,14 +161,20 @@ fn short_landscape_card_fits_scaled_selection_preview_and_empty_search() {
     let mut harness = picker(viewport((600.0, 320.0), 2.0), json!({}));
     press(&mut harness, Key::Down, false);
     let card = harness.element_rect(CARD);
-    for key in ["cell:9", "footer-glyph", "footer-name", "footer-hint"] {
+    for key in [
+        "cell:11",
+        "footer-glyph",
+        "footer-name",
+        "footer-hint",
+        "footer-copy",
+    ] {
         assert_inside(&harness, key, card);
     }
     assert_eq!(
         text_in(&harness, "footer-glyph"),
-        text_in(&harness, "glyph:9")
+        text_in(&harness, "glyph:11")
     );
-    assert!(text_in(&harness, "footer-hint").contains("Enter copy"));
+    assert!(texts_in(&harness, "footer-copy").contains("Copy"));
 
     press(&mut harness, Key::Text("wwww".into()), false);
     let card = harness.element_rect(CARD);
@@ -171,11 +182,19 @@ fn short_landscape_card_fits_scaled_selection_preview_and_empty_search() {
         assert_inside(&harness, key, card);
     }
     assert_inside(&harness, "empty-label", rect(&harness, "empty"));
-    assert!(text_in(&harness, "footer-hint").contains("Esc clear"));
+    assert!(texts_in(&harness, "footer-hint").contains("Clear"));
+    assert!(
+        harness
+            .runtime
+            .runtime()
+            .elements()
+            .iter()
+            .all(|el| el.exiting
+                || el.key.as_deref() != Some("luau:kylver.emojis:emoji-footer-copy"))
+    );
 }
 
-// Luau keys the wrapper, while Rune exposes the actual string on its text child.
-fn text_in(harness: &ModalLayoutHarness, key: &str) -> String {
+fn text_items_in(harness: &ModalLayoutHarness, key: &str) -> Vec<String> {
     let [x, y, w, h] = rect(harness, key);
     harness
         .runtime
@@ -183,13 +202,25 @@ fn text_in(harness: &ModalLayoutHarness, key: &str) -> String {
         .elements()
         .into_iter()
         .filter(|el| !el.exiting)
-        .find_map(|el| {
+        .filter_map(|el| {
             let [left, top, width, height] = el.rect;
             let inside = (x..x + w).contains(&(left + width / 2.0))
                 && (y..y + h).contains(&(top + height / 2.0));
             el.text.filter(|_| inside)
         })
+        .collect()
+}
+
+// Luau keys the wrapper, while Rune exposes the actual string on its text child.
+fn text_in(harness: &ModalLayoutHarness, key: &str) -> String {
+    text_items_in(harness, key)
+        .into_iter()
+        .next()
         .unwrap_or_else(|| panic!("missing text in {key}"))
+}
+
+fn texts_in(harness: &ModalLayoutHarness, key: &str) -> String {
+    text_items_in(harness, key).join(" ")
 }
 
 #[test]
@@ -207,15 +238,15 @@ fn search_bounds_unmatched_text_and_advertises_only_available_actions() {
         .expect("rendered query text");
     let [x, _, w, _] = rect(&harness, "search-query");
     assert!(query.rect[0] >= x && query.rect[0] + query.rect[2] <= x + w);
-    let hint = text_in(&harness, "footer-hint");
-    assert!(hint.contains("Esc clear"));
-    assert!(!hint.contains("Enter"));
+    let hint = texts_in(&harness, "footer-hint");
+    assert!(hint.contains("Clear"));
+    assert!(!texts_in(&harness, "footer").contains("Enter"));
     press(&mut harness, Key::Escape, false);
-    assert!(text_in(&harness, "footer-hint").contains("Esc close"));
+    assert!(texts_in(&harness, "footer-hint").contains("Close"));
     press(&mut harness, Key::Text("cat".into()), false);
-    let hint = text_in(&harness, "footer-hint");
-    assert!(hint.contains("Enter copy"));
-    assert!(hint.contains("Esc clear"));
+    assert!(texts_in(&harness, "footer-copy").contains("Copy"));
+    assert!(texts_in(&harness, "footer-copy").contains("Enter"));
+    assert!(texts_in(&harness, "footer-hint").contains("Clear"));
 }
 
 #[test]
