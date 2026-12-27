@@ -56,6 +56,7 @@ export type MonitorState = {
 	details_expanded: boolean,
 	rotate_menu_open: boolean,
 	panel_open: boolean,
+	panel_open_by_monitor: { [string]: boolean },
 	canvas_width: number,
 	canvas_height: number,
 	drag_session: LayoutMap.DragSession?,
@@ -417,7 +418,7 @@ local function render_brightness_row(
 				key = "display_title:" .. mon.name,
 				font_size = 13,
 				font_weight = "semibold",
-				color = if is_selected then "accent.fg" else "text.strong",
+				color = "text.strong",
 				ellipsize = true,
 			}),
 			ui.text(meta, {
@@ -493,7 +494,7 @@ local function render_brightness_row(
 	return ui.col({
 		key = "brightness_row:" .. mon.name,
 		width = inner_width,
-		padding = { bottom = 5 },
+		padding = if avail then { bottom = 5 } else nil,
 		gap = 2,
 		bg = if is_selected then "accent.bg" else "surface.raised",
 	}, row_children)

@@ -262,6 +262,7 @@ fn maybe_snap(harness: &mut HeadlessHarness, filename: &str) {
 fn check_expanded_details(harness: &mut HeadlessHarness) {
     let before_outputs = harness.hub().snapshot().compositor.outputs().to_vec();
     expand_details(harness);
+    harness.advance(std::time::Duration::from_secs(1));
     harness.settle();
     for key in [
         "scale_pills",
@@ -274,6 +275,7 @@ fn check_expanded_details(harness: &mut HeadlessHarness) {
     if std::env::var_os("MONITOR_SNAP_DIR").is_some() {
         let [cx, cy, cw, ch] = card(harness);
         harness.scroll_point(cx + cw / 2.0, cy + ch / 2.0, 0.0, -520.0);
+        harness.advance(std::time::Duration::from_secs(1));
         harness.settle();
         maybe_snap(harness, "monitor-expanded.png");
     }
@@ -298,6 +300,7 @@ fn per_display_sliders_stay_bound_to_their_outputs_and_summary_tracks_selection(
     assert_output_readouts(&harness, "DP-1 · 320×540 · 144 Hz", "45%", &edp_after);
 
     assert!(harness.click_key("luau:kylver.monitor:select_monitor:eDP-1"));
+    harness.advance(std::time::Duration::from_secs(1));
     harness.settle();
     assert_selected(&harness, "eDP-1", "DP-1");
     maybe_snap(&mut harness, "monitor-edp-selected.png");
@@ -307,17 +310,15 @@ fn per_display_sliders_stay_bound_to_their_outputs_and_summary_tracks_selection(
 
 #[test]
 fn rounded_and_square_modes_keep_layout_stable_without_clipping() {
-    let mut rects_by_mode = Vec::new();
-    for (tag, theme_toml, embedded_fonts) in [
+    let mut metrics_by_mode = Vec::new();
+    for (tag, theme_toml) in [
         (
             "rounded-inter",
             "roundness = 1.0\n[typography]\nsans = \"Inter\"\n",
-            true,
         ),
         (
             "square-firacode",
-            "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\n",
-            false,
+            "roundness = 0.0\n[typography]\nsans = \"FiraCode Nerd Font Propo\"\nmono = \"FiraCode Nerd Font Propo\"\n",
         ),
     ] {
         let mut harness = HeadlessHarness::new(HarnessConfig {
@@ -326,7 +327,7 @@ fn rounded_and_square_modes_keep_layout_stable_without_clipping() {
             viewport_size: (320.0, 540.0),
             bar_mode: BarMode::LuauStatusBar,
             extensions_dir: Some(concat!(env!("CARGO_MANIFEST_DIR"), "/../../extensions").into()),
-            embedded_fonts,
+            embedded_fonts: false,
             open_panel: Some("kylver.monitor".into()),
             ..HarnessConfig::default()
         })
@@ -335,8 +336,11 @@ fn rounded_and_square_modes_keep_layout_stable_without_clipping() {
             .hub()
             .apply_theme_toml(theme_toml)
             .expect("apply theme override");
-        harness.step(1.0 / 60.0);
-        harness.step(1.0 / 60.0);
+        let snapshot = harness.hub().snapshot();
+        let typo = &snapshot.theme.tokens.typography;
+        harness.set_font_families(&typo.sans, &typo.mono);
+        harness.advance(std::time::Duration::from_secs(1));
+        harness.settle();
 
         for key in [
             "monitor_hero",
@@ -351,16 +355,23 @@ fn rounded_and_square_modes_keep_layout_stable_without_clipping() {
             let png = harness.render_software_png().expect("render monitor png");
             std::fs::write(&out, png).expect("write monitor png");
         }
-        rects_by_mode.push((
+        let readout_w = element(&harness, "brightness_value:DP-1").rect[2];
+        metrics_by_mode.push((
             tag,
             element(&harness, "brightness_group").rect,
             element(&harness, "all_displays_group").rect,
             element(&harness, "display_details_disclosure").rect,
+            readout_w,
         ));
     }
-    assert_eq!(rects_by_mode[0].1[2], rects_by_mode[1].1[2]);
-    assert_eq!(rects_by_mode[0].2[2], rects_by_mode[1].2[2]);
-    assert_eq!(rects_by_mode[0].3[2], rects_by_mode[1].3[2]);
+    assert_eq!(metrics_by_mode[0].1[2], metrics_by_mode[1].1[2]);
+    assert_eq!(metrics_by_mode[0].2[2], metrics_by_mode[1].2[2]);
+    assert_eq!(metrics_by_mode[0].3[2], metrics_by_mode[1].3[2]);
+    assert_ne!(
+        metrics_by_mode[0].4, metrics_by_mode[1].4,
+        "expected distinct glyph widths between Inter and FiraCode Nerd Font Propo: {} vs {}",
+        metrics_by_mode[0].4, metrics_by_mode[1].4
+    );
 }
 
 #[test]
@@ -426,8 +437,74 @@ fn everyday_controls_are_aligned_and_reachable_by_keyboard() {
         "display titles must align: {dp_title_x} vs {edp_title_x}"
     );
 
-    for _ in 0..8 {
+    let mut visited = Vec::new();
+    for _ in 0..24 {
         harness.press_key(Key::Tab);
+        if let Some(key) = harness.focused_key() {
+            visited.push(key.to_owned());
+        }
     }
-    assert_visible(&harness, "display_details_disclosure");
+    for expected in [
+        "monitor_settings_btn",
+        "select_monitor:DP-1",
+        "brightness_slider:DP-1-track",
+        "select_monitor:eDP-1",
+        "brightness_slider:eDP-1-track",
+        "night_light_temp_slider-track",
+        "text_size_slider-track",
+        "display_details_toggle",
+    ] {
+        let full = format!("luau:kylver.monitor:{expected}");
+        assert!(
+            visited.contains(&full),
+            "expected Tab traversal to focus {full}; visited={visited:?}"
+        );
+    }
+    let mut steps = 0;
+    while harness.focused_key() != Some("luau:kylver.monitor:display_details_toggle") {
+        harness.press_key(Key::Tab);
+        steps += 1;
+        assert!(steps < 32, "did not wrap back to display_details_toggle");
+    }
+    assert!(element(&harness, "display_details_toggle").focused);
+}
+
+#[test]
+fn escape_closes_rotation_menu_before_dismissing_panel_and_resets_details() {
+    let mut harness = arrangement(BarEdge::Top);
+    assert!(harness.secondary_click_key("luau:kylver.monitor:monitor_layout_box_2"));
+    assert!(has_element(&harness, "rotation_menu"));
+    assert!(
+        harness
+            .element_rect("luau-panel-card:kylver.monitor")
+            .is_some()
+    );
+
+    harness.press_key(Key::Escape);
+    assert!(!has_element(&harness, "rotation_menu"));
+    assert!(
+        harness
+            .element_rect("luau-panel-card:kylver.monitor")
+            .is_some(),
+        "first Escape should close rotation menu without dismissing the panel"
+    );
+
+    harness.press_key(Key::Escape);
+    assert!(
+        harness
+            .element_rect("luau-panel-card:kylver.monitor")
+            .is_none(),
+        "second Escape should dismiss the panel"
+    );
+
+    assert!(harness.click_extension("kylver.monitor"));
+    harness.settle();
+    assert!(
+        harness
+            .element_rect("luau-panel-card:kylver.monitor")
+            .is_some()
+    );
+    assert!(!has_element(&harness, "rotation_menu"));
+    assert!(!has_element(&harness, "rotate_btn"));
+    assert!(!has_element(&harness, "monitor_layout_canvas"));
 }

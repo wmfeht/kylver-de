@@ -253,7 +253,7 @@ impl ExtensionHandle {
                 self.wall_budget,
             );
             self.record_update_health(&ext, &format!("action '{action_id}' timed out"), &res);
-            res
+            res.map(|_| ())
         }));
         self.unwrap_runtime_result("on_action", result)
     }
@@ -337,7 +337,21 @@ impl ExtensionHandle {
             false,
             |ext, b, wb| {
                 apply_update_to_instance(ext, &self.id, Update::Action(action_id, payload), b, wb)
-                    .map(|()| true)
+                    .map(|_| true)
+            },
+        )
+    }
+
+    pub fn try_dispatch_action_handled(
+        &self,
+        action_id: &str,
+        payload: serde_json::Value,
+    ) -> Result<bool, LuauError> {
+        self.try_run_update(
+            &format!("action '{action_id}' timed out"),
+            false,
+            |ext, b, wb| {
+                apply_update_to_instance(ext, &self.id, Update::Action(action_id, payload), b, wb)
             },
         )
     }
@@ -362,7 +376,7 @@ impl ExtensionHandle {
                 self.wall_budget,
             );
             self.record_update_health(&ext, "config update timed out", &res);
-            res
+            res.map(|_| ())
         }));
         self.unwrap_runtime_result("on_config_changed", result)
     }

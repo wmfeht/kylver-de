@@ -210,6 +210,14 @@ fn existing_resolution_refresh_scale_rotation_and_layout_map_regression_free() {
             .any(|cmd| matches!(cmd, UiCommand::ClosePanel { .. })),
         "Escape when rotation menu is closed must close the monitor panel"
     );
+    drop(s);
+
+    let reopened = render_panel_or_panic(&mut mgr, "eDP-1");
+    assert!(
+        !has_key(&reopened, "monitor_layout_canvas"),
+        "reopening after Escape close must collapse Display details"
+    );
+    assert!(!has_key(&reopened, "rotation_menu"));
 }
 
 fn check_display_sections(mgr: &mut ExtensionManager) {

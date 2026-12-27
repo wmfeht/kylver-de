@@ -435,9 +435,12 @@ impl ShellComponent for LuauPanelSurface {
         if owner.as_deref() == Some(BAR_OVERFLOW_OWNER_ID) {
             return self.handle_overflow_key(ctx, key, (tx, dispatcher));
         }
-        if key.key == Key::Tab && self.cycle_panel(!key.mods.shift) {
-            dispatcher.dispatch(ShellAction::RequestRedraw);
-            return true;
+        if key.key == Key::Tab {
+            let cycled = self.cycle_panel(!key.mods.shift);
+            if cycled {
+                dispatcher.dispatch(ShellAction::RequestRedraw);
+            }
+            return cycled;
         }
         let dispatch = self.dispatch_panel_key(key);
         if let Some((ext_id, (true, reveal))) = dispatch {
