@@ -11,8 +11,10 @@ use rune::text::Atlas;
 use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, row, text};
 
 use crate::overview_card::{
-    CompiledOverviewCardFrame, OverviewCardFrameSpec, build_card_frame_el,
-    normalize_card_frame_size, overview_card_frame_cache_key,
+    CompiledOverviewCardFrame, MIN_CAPTION_NON_TEXT_CONTRAST, MIN_CAPTION_TEXT_CONTRAST,
+    OverviewCardFrameSpec, PROTECTED_PREVIEW_TITLE, build_card_frame_el,
+    caption_surface_and_border, caption_text_colors, composite_over, focused_indicator_el,
+    normalize_card_frame_size, overview_card_frame_cache_key, readable_foreground,
 };
 use crate::overview_filter::{
     CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_STASH_FILTER_KEY,
@@ -39,7 +41,7 @@ use crate::overview_target::{
 pub const DEFAULT_LABEL_HEIGHT: u32 = 56;
 pub const MIN_LABEL_HEIGHT: u32 = 36;
 pub const MAX_LABEL_HEIGHT: u32 = 96;
-pub const MIN_LABEL_WIDTH: u32 = 120;
+pub const MIN_LABEL_WIDTH: u32 = 128;
 pub const MAX_LABEL_WIDTH: u32 = 420;
 pub const LABEL_WIDTH_BUCKET_PX: u32 = 16;
 
@@ -61,6 +63,7 @@ pub struct WindowLabelSpec {
     pub height: u32,
     pub selected: bool,
     pub hovered: bool,
+    pub protected: bool,
 }
 
 impl Default for WindowLabelSpec {
@@ -76,6 +79,7 @@ impl Default for WindowLabelSpec {
             height: DEFAULT_LABEL_HEIGHT,
             selected: false,
             hovered: false,
+            protected: false,
         }
     }
 }
@@ -182,9 +186,11 @@ struct WindowLabelView {
     badge: Option<String>,
     origin_badge: Option<String>,
     stash_status: Option<StashSuspendState>,
+    width: u32,
     height: u32,
     selected: bool,
     hovered: bool,
+    protected: bool,
 }
 
 #[derive(Clone)]
@@ -235,9 +241,11 @@ impl Default for LabelViewState {
                 badge: None,
                 origin_badge: None,
                 stash_status: None,
+                width: 280,
                 height: DEFAULT_LABEL_HEIGHT,
                 selected: false,
                 hovered: false,
+                protected: false,
             }),
             look: KylverLook::default(),
         }
@@ -620,8 +628,13 @@ impl LabelCompiler {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let cache_key = label_cache_key(
-            &spec.title,
+        let effective_title = if spec.protected {
+            PROTECTED_PREVIEW_TITLE
+        } else {
+            spec.title.as_str()
+        };
+        let mut cache_key = label_cache_key(
+            effective_title,
             &spec.app_id,
             badge,
             origin_badge,
@@ -632,6 +645,9 @@ impl LabelCompiler {
             spec.hovered,
             theme_revision,
         );
+        if spec.protected {
+            cache_key ^= 0x5052_4f54_4543_5401;
+        }
 
         self.compile_cached(
             ViewKey {
@@ -642,14 +658,16 @@ impl LabelCompiler {
             look,
             || {
                 LabelViewKind::WindowLabel(WindowLabelView {
-                    title: spec.title.clone(),
+                    title: effective_title.to_owned(),
                     app_id: spec.app_id.clone(),
                     badge: badge.map(str::to_owned),
                     origin_badge: origin_badge.map(str::to_owned),
                     stash_status: spec.stash_status,
+                    width,
                     height,
                     selected: spec.selected,
                     hovered: spec.hovered,
+                    protected: spec.protected,
                 })
             },
         )
@@ -814,32 +832,32 @@ fn render_label_view(state: &LabelViewState, _cx: &mut Cx<LabelViewState>) -> El
     }
 }
 
+struct CaptionTheme<'a> {
+    look: &'a KylverLook,
+    bg: Color,
+    title: Color,
+    subtitle: Color,
+    focused: Color,
+}
+
 fn render_window_label_el(look: &KylverLook, label: &WindowLabelView) -> El {
     let pill_h = label.height as f32;
     let pill_radius = look.round(11.0).min(pill_h * 0.5);
-
-    let (bg_fill, border_width, border_color) = if label.selected {
-        (
-            look.transparency.panel_fill(look.bg_elevated),
-            2.0,
-            look.border_accent,
-        )
-    } else if label.hovered {
-        (
-            panel_translucent(look.bg_raised, 0.92),
-            1.0,
-            look.border_subtle,
-        )
-    } else {
-        (
-            panel_translucent(look.bg_raised, 0.84),
-            1.0,
-            look.border_subtle.alpha(0.55),
-        )
+    let (bg_fill, border_width, border_color) =
+        caption_surface_and_border(look, label.selected, label.hovered);
+    let (title_fg, subtitle_fg, focused_fg) = caption_text_colors(look, bg_fill);
+    let theme = CaptionTheme {
+        look,
+        bg: bg_fill,
+        title: title_fg,
+        subtitle: subtitle_fg,
+        focused: focused_fg,
     };
 
     let readable_app = icons::readable_app_name(&label.app_id);
-    let primary_title = if !label.title.trim().is_empty() {
+    let primary_title = if label.protected {
+        PROTECTED_PREVIEW_TITLE.to_owned()
+    } else if !label.title.trim().is_empty() {
         label.title.trim().to_owned()
     } else if !readable_app.is_empty() {
         readable_app.to_owned()
@@ -849,10 +867,9 @@ fn render_window_label_el(look: &KylverLook, label: &WindowLabelView) -> El {
     let show_app_subtitle =
         !readable_app.is_empty() && !readable_app.eq_ignore_ascii_case(&primary_title);
 
-    let icon_tile = build_icon_badge(look, &label.app_id, &primary_title, label.selected);
-
+    let icon_tile = build_icon_badge(&theme, (&label.app_id, &primary_title), label.selected);
     let text_col = build_label_text(
-        look,
+        &theme,
         label,
         primary_title,
         show_app_subtitle.then_some(readable_app),
@@ -872,19 +889,24 @@ fn render_window_label_el(look: &KylverLook, label: &WindowLabelView) -> El {
         .child(text_col);
 
     if let Some(badge_text) = label.badge.as_deref() {
-        pill = pill.child(build_badge_pill(look, badge_text, label.selected));
+        pill = pill.child(build_badge_pill(&theme, badge_text, label.selected));
+    }
+
+    if label.selected {
+        let show_text = label.badge.is_none() || label.width >= 240;
+        pill = pill.child(focused_indicator_el(look, theme.focused, show_text));
     }
 
     pill
 }
 
 fn build_label_text(
-    look: &KylverLook,
+    theme: &CaptionTheme<'_>,
     label: &WindowLabelView,
     primary_title: String,
     subtitle: Option<&str>,
 ) -> El {
-    let kit = &look.kit;
+    let kit = &theme.look.kit;
     let title_style = TextStyle {
         size: 13.0,
         weight: 600.0,
@@ -901,11 +923,11 @@ fn build_label_text(
     let mut text_col = col().grow(1.0).shrink().min_w(0.0).gap(2.0).child(
         text(primary_title)
             .font(title_style)
-            .color(look.text_strong)
+            .color(theme.title)
             .truncate(),
     );
 
-    if let Some(sub_row) = build_label_sub_row(look, label, subtitle_style, subtitle) {
+    if let Some(sub_row) = build_label_sub_row(theme, label, subtitle_style, subtitle) {
         text_col = text_col.child(sub_row);
     }
 
@@ -913,23 +935,23 @@ fn build_label_text(
 }
 
 fn build_label_sub_row(
-    look: &KylverLook,
+    theme: &CaptionTheme<'_>,
     label: &WindowLabelView,
     subtitle_style: TextStyle,
     subtitle: Option<&str>,
 ) -> Option<El> {
     let meta_row = build_label_meta_row(
-        look,
         subtitle_style,
         subtitle,
         label.origin_badge.as_deref(),
+        theme.subtitle,
     );
     if label.stash_status.is_none() && meta_row.is_none() {
         return None;
     }
     let mut sub_row = row().w_full().min_w(0.0).items_center().gap(6.0);
     if let Some(st) = label.stash_status {
-        sub_row = sub_row.child(build_stash_status_chip(look, st));
+        sub_row = sub_row.child(build_stash_status_chip(theme, st));
     }
     if let Some(meta) = meta_row {
         sub_row = sub_row.child(meta);
@@ -938,10 +960,10 @@ fn build_label_sub_row(
 }
 
 fn build_label_meta_row(
-    look: &KylverLook,
     subtitle_style: TextStyle,
     subtitle: Option<&str>,
     origin: Option<&str>,
+    fg: Color,
 ) -> Option<El> {
     if subtitle.is_none() && origin.is_none() {
         return None;
@@ -951,7 +973,7 @@ fn build_label_meta_row(
         meta_row = meta_row.child(
             text(sub.to_owned())
                 .font(subtitle_style)
-                .color(look.text_muted)
+                .color(fg)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),
@@ -959,24 +981,17 @@ fn build_label_meta_row(
     }
     if let Some(origin_text) = origin {
         if subtitle.is_some() {
-            meta_row = meta_row.child(
-                text("·".to_owned())
-                    .font(subtitle_style)
-                    .color(look.text_muted),
-            );
+            meta_row = meta_row.child(text("·".to_owned()).font(subtitle_style).color(fg));
         }
-        meta_row = meta_row.child(
-            text(origin_text.to_owned())
-                .font(subtitle_style)
-                .color(look.text_muted),
-        );
+        meta_row = meta_row.child(text(origin_text.to_owned()).font(subtitle_style).color(fg));
     }
     Some(meta_row)
 }
 
-fn build_stash_status_chip(look: &KylverLook, suspend_state: StashSuspendState) -> El {
+fn build_stash_status_chip(theme: &CaptionTheme<'_>, suspend_state: StashSuspendState) -> El {
+    let look = theme.look;
     let kit = &look.kit;
-    let (icon, label, fill, border, fg) = match suspend_state {
+    let (icon, label, fill, border, preferred_fg) = match suspend_state {
         StashSuspendState::ProcessFrozen => (
             IconName::Moon,
             "Frozen",
@@ -989,7 +1004,7 @@ fn build_stash_status_chip(look: &KylverLook, suspend_state: StashSuspendState) 
             "Suspended",
             look.fill.muted,
             look.border_subtle.alpha(0.75),
-            look.text_muted,
+            look.text_base,
         ),
         StashSuspendState::StashedExempt | StashSuspendState::Active => (
             IconName::Activity,
@@ -999,6 +1014,13 @@ fn build_stash_status_chip(look: &KylverLook, suspend_state: StashSuspendState) 
             look.text_success,
         ),
     };
+    let chip_bg = composite_over(fill, theme.bg);
+    let fg = readable_foreground(
+        preferred_fg,
+        chip_bg,
+        theme.title,
+        MIN_CAPTION_TEXT_CONTRAST,
+    );
 
     row()
         .h(16.0)
@@ -1021,7 +1043,8 @@ fn build_stash_status_chip(look: &KylverLook, suspend_state: StashSuspendState) 
         )
 }
 
-fn build_icon_badge(look: &KylverLook, app_id: &str, title: &str, selected: bool) -> El {
+fn build_icon_badge(theme: &CaptionTheme<'_>, (app_id, title): (&str, &str), selected: bool) -> El {
+    let look = theme.look;
     let kit = &look.kit;
     let icon_spec = icons::resolve_app_icon("", app_id, title, false, false, false);
     let tile_radius = look.round(6.0);
@@ -1042,13 +1065,18 @@ fn build_icon_badge(look: &KylverLook, app_id: &str, title: &str, selected: bool
     } else {
         look.fill.tile
     };
-    let icon_color = if selected {
+    let tile_bg = composite_over(tile_fill, theme.bg);
+    let preferred_icon = if selected {
         look.text_accent
-    } else if icon_spec.name == IconName::AppWindow {
-        look.text_muted
     } else {
         look.text_base
     };
+    let icon_color = readable_foreground(
+        preferred_icon,
+        tile_bg,
+        theme.title,
+        MIN_CAPTION_NON_TEXT_CONTRAST,
+    );
 
     row()
         .w(28.0)
@@ -1060,9 +1088,10 @@ fn build_icon_badge(look: &KylverLook, app_id: &str, title: &str, selected: bool
         .child(icons::render_icon(icon_spec.art, 16.0, icon_color))
 }
 
-fn build_badge_pill(look: &KylverLook, label: &str, selected: bool) -> El {
+fn build_badge_pill(theme: &CaptionTheme<'_>, label: &str, selected: bool) -> El {
+    let look = theme.look;
     let kit = &look.kit;
-    let (fill, border, fg) = if selected {
+    let (fill, border, preferred_fg) = if selected {
         (
             kit.alpha(look.accent, 0.18),
             kit.alpha(look.border_accent, 0.45),
@@ -1072,9 +1101,16 @@ fn build_badge_pill(look: &KylverLook, label: &str, selected: bool) -> El {
         (
             look.fill.muted,
             look.border_subtle.alpha(0.75),
-            look.text_muted,
+            look.text_base,
         )
     };
+    let pill_bg = composite_over(fill, theme.bg);
+    let fg = readable_foreground(
+        preferred_fg,
+        pill_bg,
+        theme.title,
+        MIN_CAPTION_TEXT_CONTRAST,
+    );
 
     row()
         .h(20.0)

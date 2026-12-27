@@ -5,6 +5,9 @@ use rune::render::Instance;
 use rune::{El, TextStyle, el, row, text};
 
 use crate::label::panel_translucent;
+use crate::overview_card::{
+    MIN_CAPTION_TEXT_CONTRAST, composite_over, opaque_color, readable_foreground,
+};
 
 pub const OVERVIEW_SECTION_HEADER_HEIGHT: u32 = 28;
 pub const OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT: u32 = 56;
@@ -141,11 +144,44 @@ pub(crate) fn build_section_header_el(
         .child(hairline)
 }
 
+#[must_use]
+pub fn format_section_header_label(label: &str) -> String {
+    label
+        .trim()
+        .split(' ')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            if part.eq_ignore_ascii_case("WORKSPACE") {
+                "Workspace"
+            } else if part.eq_ignore_ascii_case("STASH") {
+                "Stash"
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[must_use]
+pub fn format_section_badge_label(badge: &str) -> String {
+    let trimmed = badge.trim();
+    if trimmed.eq_ignore_ascii_case("ACTIVE") {
+        "Active".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("PREVIEW") {
+        "Preview".to_owned()
+    } else if trimmed.eq_ignore_ascii_case("ORIGIN") {
+        "Origin".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn section_hairline(look: &KylverLook) -> El {
     el().grow(1.0)
         .min_w(8.0)
         .h(1.0)
-        .fill(look.border_subtle.alpha(0.55))
+        .fill(look.border_base.alpha(0.65))
         .a11y_hidden()
 }
 
@@ -169,20 +205,22 @@ impl OverviewSectionHeaderSpec {
     }
 
     fn foreground(&self, look: &KylverLook) -> rune::Color {
-        if self.accent {
-            look.text_accent
+        let bg = opaque_color(look.bg_base);
+        let extreme = if look.is_light {
+            rune::Color::BLACK
         } else {
-            look.text_muted
-        }
+            rune::Color::WHITE
+        };
+        readable_foreground(look.text_strong, bg, extreme, MIN_CAPTION_TEXT_CONTRAST)
     }
 
     fn build_group(&self, look: &KylverLook) -> El {
-        let label = self.label.trim().to_uppercase();
+        let label = format_section_header_label(&self.label);
         let color = self.foreground(look);
         let style = section_label_style(look);
         let group = row()
             .items_center()
-            .gap(8.0)
+            .gap(10.0)
             .shrink()
             .min_w(0.0)
             .child(text(label).font(style).color(color));
@@ -196,7 +234,7 @@ impl OverviewSectionHeaderSpec {
         if self.accent {
             (
                 look.kit.alpha(look.accent, 0.16),
-                look.kit.alpha(look.border_accent, 0.45),
+                look.kit.alpha(look.border_accent, 0.50),
             )
         } else {
             (look.fill.muted, look.border_subtle.alpha(0.65))
@@ -204,43 +242,82 @@ impl OverviewSectionHeaderSpec {
     }
 
     fn build_badge(&self, look: &KylverLook) -> Option<El> {
-        let badge_text = self.normalized_badge()?;
+        let badge_text = format_section_badge_label(self.normalized_badge()?);
+        let bg = opaque_color(look.bg_base);
+        if !self.accent && is_stash_count_badge(&badge_text) {
+            let fg = readable_foreground(
+                look.text_base,
+                bg,
+                look.text_strong,
+                MIN_CAPTION_TEXT_CONTRAST,
+            );
+            return Some(
+                text(badge_text)
+                    .font(section_count_style(look))
+                    .color(fg)
+                    .a11y_hidden(),
+            );
+        }
         let (fill, border) = self.badge_colors(look);
-        let fg = self.foreground(look);
+        let badge_bg = composite_over(fill, bg);
+        let preferred_fg = if self.accent {
+            look.text_accent
+        } else {
+            look.text_base
+        };
+        let fg = readable_foreground(
+            preferred_fg,
+            badge_bg,
+            look.text_strong,
+            MIN_CAPTION_TEXT_CONTRAST,
+        );
         let badge = row()
-            .h(18.0)
-            .px(6.0)
+            .h(20.0)
+            .px(8.0)
             .center()
             .radius(look.round(5.0))
             .fill(fill)
             .border(1.0, border)
             .a11y_hidden()
-            .child(
-                text(badge_text.to_uppercase())
-                    .font(section_badge_style(look))
-                    .color(fg),
-            );
+            .child(text(badge_text).font(section_badge_style(look)).color(fg));
         Some(badge)
     }
 }
 
+fn is_stash_count_badge(badge: &str) -> bool {
+    let Some((count, unit)) = badge.trim().split_once(' ') else {
+        return false;
+    };
+    !count.is_empty()
+        && count.bytes().all(|b| b.is_ascii_digit())
+        && (unit.eq_ignore_ascii_case("window") || unit.eq_ignore_ascii_case("windows"))
+}
+
 fn section_label_style(look: &KylverLook) -> TextStyle {
+    TextStyle {
+        size: 15.0,
+        weight: 600.0,
+        ..look.kit.ty.ui_medium
+    }
+    .lh(20.0)
+}
+
+fn section_badge_style(look: &KylverLook) -> TextStyle {
     TextStyle {
         size: 11.0,
         weight: 600.0,
         ..look.kit.ty.small_medium
     }
-    .tracking(0.88)
-    .lh(16.0)
+    .lh(14.0)
 }
 
-fn section_badge_style(look: &KylverLook) -> TextStyle {
+fn section_count_style(look: &KylverLook) -> TextStyle {
     TextStyle {
-        size: 9.5,
-        weight: 600.0,
-        ..look.kit.ty.small_medium
+        size: 12.0,
+        weight: 400.0,
+        ..look.kit.ty.small
     }
-    .tracking(0.6)
+    .lh(16.0)
 }
 
 fn workspace_hint_style(look: &KylverLook) -> TextStyle {
@@ -259,9 +336,16 @@ pub(crate) fn build_empty_workspace_hint_el(
 ) -> El {
     let strip_h = height as f32;
     let radius = look.round(10.0).min(strip_h * 0.5);
-    let fill = panel_translucent(look.bg_raised, 0.48);
+    let fill = panel_translucent(look.bg_raised, 0.72);
     let border = kind.border_color(look);
     let hint_text = kind.text();
+    let hint_bg = composite_over(fill, opaque_color(look.bg_base));
+    let hint_fg = readable_foreground(
+        look.text_base,
+        hint_bg,
+        look.text_strong,
+        MIN_CAPTION_TEXT_CONTRAST,
+    );
 
     let hint_style = workspace_hint_style(look);
 
@@ -276,7 +360,7 @@ pub(crate) fn build_empty_workspace_hint_el(
         .child(
             text(hint_text)
                 .font(hint_style)
-                .color(look.text_muted)
+                .color(hint_fg)
                 .shrink()
                 .min_w(0.0)
                 .truncate(),

@@ -123,6 +123,7 @@ fn assert_section_headers(layout: &GlobalOverviewLayout) {
     assert_eq!(active.label, "WORKSPACE 2 · DP-2");
     assert_eq!(active.badge.as_deref(), Some("ACTIVE"));
     assert_eq!(layout.sections[2].label, "STASH");
+    assert_eq!(layout.sections[2].badge.as_deref(), Some("1 window"));
 }
 
 fn assert_square_previews(layout: &GlobalOverviewLayout) {
@@ -777,4 +778,39 @@ fn previewing_empty_workspace_distinguishes_origin_and_centers_preview() {
     });
     assert_eq!(same_origin.sections[0].badge.as_deref(), Some("ACTIVE"));
     assert!(!same_origin.sections[0].is_preview);
+}
+
+#[test]
+fn stash_section_header_badge_pluralizes_window_count() {
+    let one_stash = vec![GlobalOverviewSectionInput {
+        kind: OverviewSectionKind::Stash,
+        windows: vec![stashed(sample_window(
+            1,
+            1,
+            (1280.0, 720.0),
+            ("Friends List", "steam"),
+        ))],
+    }];
+    let two_stash = vec![GlobalOverviewSectionInput {
+        kind: OverviewSectionKind::Stash,
+        windows: vec![
+            stashed(sample_window(
+                1,
+                1,
+                (1280.0, 720.0),
+                ("Friends List", "steam"),
+            )),
+            stashed(sample_window(
+                2,
+                1,
+                (1280.0, 720.0),
+                ("Appearance", "org.kylver.Settings"),
+            )),
+        ],
+    }];
+    let layout_one = compute_global_overview_layout(&layout_input(one_stash));
+    let layout_two = compute_global_overview_layout(&layout_input(two_stash));
+    assert_eq!(layout_one.sections[0].badge.as_deref(), Some("1 window"));
+    assert_eq!(layout_two.sections[0].badge.as_deref(), Some("2 windows"));
+    assert_eq!(format_stash_window_count(0), "0 windows");
 }

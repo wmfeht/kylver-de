@@ -14,7 +14,7 @@ mod ranking;
 mod scoring;
 mod strip;
 
-pub use global::compute_global_overview_layout;
+pub use global::{compute_global_overview_layout, format_stash_window_count};
 pub use ranking::rank_global_overview_items;
 pub use scoring::{
     fuzzy_subsequence_score, match_overview_window, score_app_catalog_entry, score_fuzzy_candidate,

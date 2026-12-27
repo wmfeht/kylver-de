@@ -46,9 +46,12 @@ pub use label::{
     normalize_label_height, quantize_label_width,
 };
 pub use overview_card::{
-    CompiledOverviewCardFrame, DEFAULT_OVERVIEW_CARD_SIZE, MAX_OVERVIEW_CARD_SIZE,
-    MIN_OVERVIEW_CARD_SIZE, OverviewCardFrameSpec, normalize_card_frame_size,
-    overview_card_frame_cache_key,
+    CAPTION_AA_TARGET_CONTRAST, CAPTION_TITLE_TARGET_CONTRAST, CompiledOverviewCardFrame,
+    DEFAULT_OVERVIEW_CARD_SIZE, FOCUSED_BADGE_LABEL, MAX_OVERVIEW_CARD_SIZE,
+    MIN_CAPTION_NON_TEXT_CONTRAST, MIN_CAPTION_TEXT_CONTRAST, MIN_OVERVIEW_CARD_SIZE,
+    OverviewCardFrameSpec, PROTECTED_PREVIEW_TITLE, blend_opaque, caption_surface_and_border,
+    caption_text_colors, composite_over, contrast_ratio, normalize_card_frame_size, opaque_color,
+    overview_card_frame_cache_key, protected_preview_surface_and_icon, readable_foreground,
 };
 pub use overview_filter::{
     CompiledOverviewHud, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_EMPTY_STATE_MAX_WIDTH,
@@ -68,8 +71,9 @@ pub use overview_section::{
     OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT, OVERVIEW_EMPTY_WORKSPACE_HINT_TEXT,
     OVERVIEW_SECTION_HEADER_HEIGHT, OVERVIEW_SECTION_MAX_WIDTH, OVERVIEW_SECTION_MIN_WIDTH,
     OVERVIEW_SECTION_WIDTH_BUCKET_PX, OverviewEmptyHintKind, OverviewSectionHeaderSpec,
-    overview_empty_hint_cache_key, overview_empty_workspace_hint_cache_key,
-    overview_section_header_cache_key, quantize_section_header_width,
+    format_section_badge_label, format_section_header_label, overview_empty_hint_cache_key,
+    overview_empty_workspace_hint_cache_key, overview_section_header_cache_key,
+    quantize_section_header_width,
 };
 pub use overview_target::{
     OVERVIEW_LAUNCH_EDIT_KEY, OVERVIEW_LAUNCH_RETRY_KEY, OVERVIEW_STASH_TARGET_STRIP_HEIGHT,
@@ -365,6 +369,7 @@ mod tests {
     mod decoration;
     mod hud;
     mod labels;
+    mod overview_distinguish;
     mod stash_hud;
     mod tabs;
 

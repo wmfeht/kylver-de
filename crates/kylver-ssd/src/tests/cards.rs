@@ -151,6 +151,7 @@ fn overview_card_frame_shares_cache_key_across_cards_and_renders_stash_badges() 
         selected: false,
         hovered: false,
         stashed: false,
+        protected: false,
         suspend_state: StashSuspendState::Active,
     };
     let c1 = engine.compile_overview_card_frame(&normal, ThemeRef::new(&tokens, 1));
