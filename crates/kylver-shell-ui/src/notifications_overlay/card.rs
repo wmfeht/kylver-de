@@ -389,7 +389,7 @@ impl ToastRenderer<'_> {
             head_height +=
                 HEADER_GAP + self.preview_lines(SUMMARY_LINES) as f32 * self.headline().line_height;
         }
-        let mut height = (CLOSE_SIZE + 2.0).max(head_height);
+        let mut height = (CLOSE_SIZE + 4.0).max(head_height);
         if !rec.body_spans.is_empty() || !rec.body_plain.is_empty() {
             height += GAP + self.preview_lines(BODY_LINES) as f32 * self.small().line_height;
         }
@@ -529,7 +529,7 @@ impl ToastRenderer<'_> {
             .size(CLOSE_SIZE, CLOSE_SIZE)
             .min_w(CLOSE_SIZE)
             .min_h(CLOSE_SIZE)
-            .mt(2.0)
+            .mt(4.0)
             .items_center()
             .justify_center()
             .radius(resolve_panel_radius(

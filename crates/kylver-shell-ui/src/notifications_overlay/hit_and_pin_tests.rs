@@ -206,6 +206,34 @@ fn dismiss_is_32x32_and_all_padded_corners_dismiss_the_toast() {
 }
 
 #[test]
+fn dismiss_button_is_vertically_centered_with_app_icon_badge() {
+    let hub = ServiceHub::offline();
+    let id = hub
+        .notifications()
+        .ingest(sample_action_toast("Signal", "Alex Rivera"))
+        .id;
+    let (driver, _rx) = mount_driver(&hub, (1440.0, 900.0));
+    let close_rect = element_rect(&driver, &format!("toast-close-{id}"));
+    let badge_rect = driver
+        .cpu_runtime()
+        .instances()
+        .iter()
+        .find(|inst| {
+            inst.fill[3] > 0.0
+                && (inst.rect[2] - 36.0).abs() < 0.5
+                && (inst.rect[3] - 36.0).abs() < 0.5
+        })
+        .expect("app icon badge instance")
+        .rect;
+    let badge_center_y = badge_rect[1] + badge_rect[3] * 0.5;
+    let close_center_y = close_rect[1] + close_rect[3] * 0.5;
+    assert!(
+        (badge_center_y - close_center_y).abs() < 0.5,
+        "badge_rect={badge_rect:?} (center_y={badge_center_y}) vs close_rect={close_rect:?} (center_y={close_center_y})"
+    );
+}
+
+#[test]
 fn mark_read_is_at_least_32px_tall_and_all_padded_corners_invoke_action() {
     assert_all_padded_corners_trigger("toast-act-{id}-reply", (44.0, 32.0), false);
 }
