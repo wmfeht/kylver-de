@@ -279,7 +279,11 @@ pub(super) fn sync_all_per_surface_dmabuf_feedback(rt: &mut DrmRuntime) {
         cache: &mut cache,
         seen_surfaces: &mut seen_surfaces,
     };
-    for slot in rt.outputs.values().filter(|s| s.is_active()) {
+    for slot in rt
+        .outputs
+        .values()
+        .filter(|s| s.is_active() && s.mirror_of.is_none())
+    {
         sync_surface_feedback_for_slot(rt, slot, &mut sync);
     }
     cache.retain(|id, _| seen_surfaces.contains(id));

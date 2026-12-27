@@ -135,14 +135,19 @@ impl ActiveDrmGpu {
         }
     }
 
-    pub(super) fn prepare_for_drop<D: 'static>(&mut self, loop_handle: &LoopHandle<'static, D>) {
+    pub(super) fn prepare_for_drop<D: 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, D>,
+    ) -> Vec<u64> {
         self.disarm_debounce_timer(loop_handle);
         self.unregister_notifier(loop_handle);
-        if let Some(tctx) = self.transfer_ctx.as_mut() {
-            tctx.clear_imported_caches();
-        }
+        let evicted_staging_ids = self.transfer_ctx.as_mut().map_or_else(
+            Vec::new,
+            kylver_gpu::VulkanTransferContext::clear_imported_caches,
+        );
         self.transfer_ctx = None;
         self.clear_fb_caches();
+        evicted_staging_ids
     }
 }
 

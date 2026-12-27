@@ -336,6 +336,9 @@ fn handle_cpu_fallback_frame(
         &mut rt.explicit_sync,
         &mut slot.cross_gpu.pending_foreign_acquire_waits,
     );
+    super::cross_gpu::drain_and_wait_foreign_copy_sync_fds(
+        &mut slot.cross_gpu.pending_foreign_copy_sync_fds,
+    );
     let mut need_gpu_lost_recovery = false;
     if let Err(err) = render_composited_cpu_fallback_frame_for_slot(rt, slot, ctx) {
         if matches!(err, GpuError::DeviceLost) {
@@ -359,11 +362,11 @@ fn render_slot_composited_with_fallback(
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
 ) -> bool {
-    super::foreign_surface_sync::prepare_foreign_surfaces_for_slot(rt, slot);
     let mut need_gpu_lost_recovery = false;
     let mut handled = false;
 
     if !rt.slot_uses_cpu_fallback(slot) {
+        super::foreign_surface_sync::prepare_foreign_surfaces_for_slot(rt, slot);
         let (dmabuf_handled, dmabuf_gpu_lost) = try_dmabuf_composited_path(rt, slot, ctx);
         handled = dmabuf_handled;
         need_gpu_lost_recovery = dmabuf_gpu_lost;

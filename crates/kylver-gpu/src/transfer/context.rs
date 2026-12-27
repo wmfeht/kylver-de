@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ash::vk;
 use tracing::info;
@@ -89,6 +89,12 @@ impl ImportedScanoutImage {
     }
 }
 
+static NEXT_FOREIGN_COPY_GEN: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_foreign_copy_gen() -> u64 {
+    NEXT_FOREIGN_COPY_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 pub struct VulkanTransferContext {
     target_node: DrmNodeId,
     _entry: ash::Entry,
@@ -115,7 +121,6 @@ pub struct VulkanTransferContext {
     owned_linear_images: HashMap<u64, (vk::Image, vk::DeviceMemory)>,
     foreign_copy_pool: HashMap<u64, ForeignCopySurfacePool>,
     next_owned_linear_id: u64,
-    next_foreign_copy_gen: u64,
     device_lost: AtomicBool,
 }
 
@@ -185,7 +190,6 @@ impl VulkanTransferContext {
                 owned_linear_images: HashMap::new(),
                 foreign_copy_pool: HashMap::new(),
                 next_owned_linear_id: 1,
-                next_foreign_copy_gen: 1,
                 device_lost: AtomicBool::new(false),
             })
         })
@@ -318,12 +322,6 @@ impl VulkanTransferContext {
         self.drain_image_map(CachedImageKind::Staging);
         self.drain_image_map(CachedImageKind::ForeignClient);
         self.drain_foreign_copy_pool()
-    }
-
-    pub(super) fn next_foreign_copy_gen(&mut self) -> u64 {
-        let id = self.next_foreign_copy_gen;
-        self.next_foreign_copy_gen = self.next_foreign_copy_gen.saturating_add(1).max(1);
-        id
     }
 
     pub(super) fn foreign_copy_surface(&self, pool_key: u64) -> Option<&ForeignCopySurfacePool> {

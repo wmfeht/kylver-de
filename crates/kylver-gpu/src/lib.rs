@@ -121,7 +121,7 @@ pub use scanout_target::{
 pub use transfer::{
     CopyBarrierTargets, CopyExecutionRequest, CrossGpuPresentationTier, CrossGpuProbeCaps,
     CrossGpuStagingRing, CrossGpuStagingSlot, DamageAgeTracker, ExportedLinearImage,
-    ForeignCopyRequest, ForeignCopyResult, ImportedScanoutImage, LinearImageSpec,
+    ForeignCopyError, ForeignCopyRequest, ForeignCopyResult, ImportedScanoutImage, LinearImageSpec,
     STAGING_ROW_PITCH_ALIGN, SlotCopyBarrierPlan, StagingAcquireSpec, StagingAllocationSide,
     StagingFormatChoice, StagingFormatRequest, StagingReuseAction, StagingSlotLease,
     SyncFdPollStatus, TemporarySemaphoreOutcome, TransferCopyMode, TransferDmabufDesc,

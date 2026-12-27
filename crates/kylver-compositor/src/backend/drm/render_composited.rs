@@ -131,11 +131,24 @@ pub(super) fn render_composited_dmabuf_frame_for_slot(
     } else {
         render_primary_dmabuf_frame_for_slot(rt, slot, ctx)
     };
-    if res.is_err() {
-        super::cross_gpu::cancel_pending_foreign_acquire_waits(
-            &mut rt.explicit_sync,
-            &mut slot.cross_gpu.pending_foreign_acquire_waits,
-        );
+    match &res {
+        Ok(()) => slot.cross_gpu.pending_foreign_copy_sync_fds.clear(),
+        Err(CompositedFrameError::DeviceLost) => {
+            super::cross_gpu::cancel_pending_foreign_acquire_waits(
+                &mut rt.explicit_sync,
+                &mut slot.cross_gpu.pending_foreign_acquire_waits,
+            );
+            slot.cross_gpu.pending_foreign_copy_sync_fds.clear();
+        }
+        Err(_) => {
+            super::cross_gpu::cancel_pending_foreign_acquire_waits(
+                &mut rt.explicit_sync,
+                &mut slot.cross_gpu.pending_foreign_acquire_waits,
+            );
+            super::cross_gpu::drain_and_wait_foreign_copy_sync_fds(
+                &mut slot.cross_gpu.pending_foreign_copy_sync_fds,
+            );
+        }
     }
     res
 }

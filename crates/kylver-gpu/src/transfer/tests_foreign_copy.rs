@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use super::blit::handle_unsubmitted_copy_cleanup;
+use super::blit::{handle_unsubmitted_copy_cleanup, should_return_export_fence};
+use super::context::next_foreign_copy_gen;
 use super::foreign_copy::{
     FOREIGN_COPY_RING_SLOTS, RingSlotChoice, select_foreign_ring_slot_action,
 };
@@ -91,4 +92,18 @@ fn foreign_copy_ring_selects_free_slot_appends_up_to_cap_and_replaces_mismatch()
             ]
         )
     );
+}
+
+#[test]
+fn foreign_copy_gen_is_globally_unique_and_non_zero() {
+    let a = next_foreign_copy_gen();
+    let b = next_foreign_copy_gen();
+    let c = next_foreign_copy_gen();
+    assert!(a > 0 && b > a && c > b);
+}
+
+#[test]
+fn export_fence_returned_only_when_device_not_lost() {
+    assert!(should_return_export_fence(false));
+    assert!(!should_return_export_fence(true));
 }

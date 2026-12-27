@@ -233,22 +233,10 @@ impl VulkanTransferContext {
         wait_sem: Option<vk::Semaphore>,
         export_fence: vk::Fence,
     ) -> Result<(Option<OwnedFd>, Option<OwnedFd>), GpuError> {
-        let submit_res = self.submit_copy_command(wait_sem, export_fence);
-        if let Some(sem) = wait_sem {
-            let (res, outcome) = handle_temporary_sync_fd_submit(submit_res, sem, |_| {}, |_| {});
-            match outcome {
-                TemporarySemaphoreOutcome::ReturnedToPool => self.return_idle_semaphore(sem),
-                TemporarySemaphoreOutcome::DestroyedAfterSubmitFailure => {
-                    self.destroy_semaphore(sem);
-                }
-            }
-            res?;
-        } else {
-            submit_res?;
-        }
-        self.mark_scanout_initialized(req.scanout_slot_key);
-        let d_done_fd = self.export_fence_sync_fd(export_fence)?;
-        self.return_exportable_fence(export_fence);
+        let slot_key = req.scanout_slot_key;
+        let d_done_fd = finish_transfer_submit_and_export(self, wait_sem, export_fence, |ctx| {
+            ctx.mark_scanout_initialized(slot_key);
+        })?;
         let staging_dup = dup_optional_fd(d_done_fd.as_ref())?;
         Ok((d_done_fd, staging_dup))
     }
@@ -395,6 +383,44 @@ impl VulkanTransferContext {
         // SAFETY: `raw_fd` is a freshly exported non-negative caller-owned sync_file FD.
         Ok(Some(unsafe { OwnedFd::from_raw_fd(raw_fd) }))
     }
+}
+
+pub(super) const fn should_return_export_fence(is_device_lost: bool) -> bool {
+    !is_device_lost
+}
+
+pub(super) fn finish_transfer_submit_and_export(
+    ctx: &mut VulkanTransferContext,
+    wait_sem: Option<vk::Semaphore>,
+    export_fence: vk::Fence,
+    on_submitted: impl FnOnce(&mut VulkanTransferContext),
+) -> Result<Option<OwnedFd>, GpuError> {
+    let submit_res = ctx.submit_copy_command(wait_sem, export_fence);
+    let res = if let Some(sem) = wait_sem {
+        let (res, outcome) = handle_temporary_sync_fd_submit(submit_res, sem, |_| {}, |_| {});
+        match outcome {
+            TemporarySemaphoreOutcome::ReturnedToPool => ctx.return_idle_semaphore(sem),
+            TemporarySemaphoreOutcome::DestroyedAfterSubmitFailure => ctx.destroy_semaphore(sem),
+        }
+        res
+    } else {
+        submit_res
+    };
+    if let Err(err) = res {
+        if should_return_export_fence(matches!(err, GpuError::DeviceLost)) {
+            ctx.return_exportable_fence(export_fence);
+        }
+        return Err(err);
+    }
+    on_submitted(ctx);
+    let d_done = ctx.export_fence_sync_fd(export_fence);
+    if d_done.is_err() && !matches!(d_done, Err(GpuError::DeviceLost)) {
+        ctx.wait_queue_idle_unless_lost();
+    }
+    if should_return_export_fence(ctx.is_device_lost()) {
+        ctx.return_exportable_fence(export_fence);
+    }
+    d_done
 }
 
 pub(super) fn dup_optional_fd(fd: Option<&OwnedFd>) -> Result<Option<OwnedFd>, GpuError> {

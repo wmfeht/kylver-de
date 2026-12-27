@@ -1048,10 +1048,18 @@ pub(super) fn teardown_drm_session(mut bundle: DrmSessionBundle) {
     }
     bundle.rt.validator_snapshot = None;
     let loop_handle = bundle.rt.loop_handle.clone();
+    let mut evicted_staging_ids = Vec::new();
     for gpu_slot in bundle.rt.gpus.values_mut() {
         if let Some(active) = gpu_slot.active_mut() {
-            active.prepare_for_drop(&loop_handle);
+            evicted_staging_ids.extend(active.prepare_for_drop(&loop_handle));
         }
+    }
+    if !evicted_staging_ids.is_empty() {
+        let _ = bundle
+            .rt
+            .scene
+            .dmabuf_cache
+            .evict_foreign_staging(&evicted_staging_ids);
     }
     bundle.rt.pending_release_syncs.signal_all_and_clear();
     // 4. Drop control IPC server (flushes pending responses & removes socket) and Wayland listener.

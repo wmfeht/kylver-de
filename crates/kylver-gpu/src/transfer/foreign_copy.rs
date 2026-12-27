@@ -6,10 +6,12 @@ use ash::vk;
 
 use super::barriers::{CopyBarrierTargets, SlotCopyBarrierPlan};
 use super::blit::{
-    RecordedCopySpec, TemporarySemaphoreOutcome, TransferCopyMode, dup_optional_fd,
-    handle_temporary_sync_fd_submit, wait_sync_fd_blocking,
+    RecordedCopySpec, TransferCopyMode, dup_optional_fd, finish_transfer_submit_and_export,
+    wait_sync_fd_blocking,
 };
-use super::context::{LinearImageSpec, TransferDmabufDesc, VulkanTransferContext};
+use super::context::{
+    LinearImageSpec, TransferDmabufDesc, VulkanTransferContext, next_foreign_copy_gen,
+};
 use super::context_images::{
     allocate_exported_linear_image_with_usage, destroy_image_and_memories,
 };
@@ -136,6 +138,24 @@ pub struct ForeignCopyResult {
     pub offset: u64,
     pub d_copy_done_sync_fd: Option<OwnedFd>,
     pub client_release_sync_fd: Option<OwnedFd>,
+    pub evicted_staging_id: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct ForeignCopyError {
+    pub error: GpuError,
+    pub submitted_sync_fd: Option<OwnedFd>,
+    pub evicted_staging_id: Option<u64>,
+}
+
+impl ForeignCopyError {
+    const fn before_submit(error: GpuError, evicted_staging_id: Option<u64>) -> Self {
+        Self {
+            error,
+            submitted_sync_fd: None,
+            evicted_staging_id,
+        }
+    }
 }
 
 #[must_use]
@@ -149,25 +169,34 @@ impl VulkanTransferContext {
     pub fn copy_foreign_client_to_linear(
         &mut self,
         mut req: ForeignCopyRequest<'_>,
-    ) -> Result<ForeignCopyResult, GpuError> {
+    ) -> Result<ForeignCopyResult, ForeignCopyError> {
         if self.is_device_lost() {
-            return Err(GpuError::DeviceLost);
+            return Err(ForeignCopyError::before_submit(GpuError::DeviceLost, None));
         }
         let desc = req.client_desc;
-        let row_pitch = validate_foreign_copy_spec(desc)?;
+        let row_pitch = validate_foreign_copy_spec(desc)
+            .map_err(|err| ForeignCopyError::before_submit(err, None))?;
 
-        let src_image = self.import_or_get_foreign_client_image(req.client_key, desc)?;
-        let (slot_index, dst_image) = self.ensure_foreign_copy_staging(
-            req.pool_key,
-            LinearImageSpec {
-                width: desc.width,
-                height: desc.height,
-                fourcc: desc.fourcc,
-                row_pitch,
-            },
-        )?;
-        let wait_sem = self.import_temporary_wait_sync_fd(req.client_acquire_sync_fd.take())?;
-        let export_fence = self.acquire_fence_or_cleanup_wait(wait_sem)?;
+        let src_image = self
+            .import_or_get_foreign_client_image(req.client_key, desc)
+            .map_err(|err| ForeignCopyError::before_submit(err, None))?;
+        let (slot_index, dst_image, evicted_staging_id) = self
+            .ensure_foreign_copy_staging(
+                req.pool_key,
+                LinearImageSpec {
+                    width: desc.width,
+                    height: desc.height,
+                    fourcc: desc.fourcc,
+                    row_pitch,
+                },
+            )
+            .map_err(|err| ForeignCopyError::before_submit(err, None))?;
+        let wait_sem = self
+            .import_temporary_wait_sync_fd(req.client_acquire_sync_fd.take())
+            .map_err(|err| ForeignCopyError::before_submit(err, evicted_staging_id))?;
+        let export_fence = self
+            .acquire_fence_or_cleanup_wait(wait_sem)
+            .map_err(|err| ForeignCopyError::before_submit(err, evicted_staging_id))?;
         let barriers = SlotCopyBarrierPlan::build(
             CopyBarrierTargets {
                 src_image,
@@ -193,25 +222,50 @@ impl VulkanTransferContext {
             },
             wait_sem,
             export_fence,
-        )?;
-        let d_copy_done_sync_fd = self.finish_foreign_copy_submit(wait_sem, export_fence)?;
-        self.build_foreign_copy_result(req.pool_key, slot_index, d_copy_done_sync_fd)
+        )
+        .map_err(|err| ForeignCopyError::before_submit(err, evicted_staging_id))?;
+        let d_copy_done_sync_fd =
+            finish_transfer_submit_and_export(self, wait_sem, export_fence, |_| {})
+                .map_err(|err| ForeignCopyError::before_submit(err, evicted_staging_id))?;
+        self.build_foreign_copy_result(
+            (req.pool_key, slot_index),
+            d_copy_done_sync_fd,
+            evicted_staging_id,
+        )
     }
 
     fn build_foreign_copy_result(
         &self,
-        pool_key: u64,
-        slot_index: usize,
+        (pool_key, slot_index): (u64, usize),
         d_copy_done_sync_fd: Option<OwnedFd>,
-    ) -> Result<ForeignCopyResult, GpuError> {
-        let client_release_sync_fd = dup_optional_fd(d_copy_done_sync_fd.as_ref())?;
+        evicted_staging_id: Option<u64>,
+    ) -> Result<ForeignCopyResult, ForeignCopyError> {
+        let client_release_sync_fd = match dup_optional_fd(d_copy_done_sync_fd.as_ref()) {
+            Ok(fd) => fd,
+            Err(error) => {
+                return Err(ForeignCopyError {
+                    error,
+                    submitted_sync_fd: d_copy_done_sync_fd,
+                    evicted_staging_id,
+                });
+            }
+        };
         let entry = self
             .foreign_copy_surface(pool_key)
             .and_then(|pool| pool.entry(slot_index))
             .expect("foreign copy staging slot just ensured");
-        let dmabuf_fd = rustix::io::fcntl_dupfd_cloexec(entry.fd.as_fd(), 0).map_err(|err| {
-            GpuError::DmabufExport(format!("failed to dup foreign copy linear fd: {err}"))
-        })?;
+        let dmabuf_fd = match rustix::io::fcntl_dupfd_cloexec(entry.fd.as_fd(), 0) {
+            Ok(fd) => fd,
+            Err(err) => {
+                return Err(ForeignCopyError {
+                    error: GpuError::DmabufExport(format!(
+                        "failed to dup foreign copy linear fd: {err}"
+                    )),
+                    submitted_sync_fd: d_copy_done_sync_fd,
+                    evicted_staging_id,
+                });
+            }
+        };
         Ok(ForeignCopyResult {
             pool_key,
             slot_index,
@@ -225,6 +279,7 @@ impl VulkanTransferContext {
             offset: entry.offset,
             d_copy_done_sync_fd,
             client_release_sync_fd,
+            evicted_staging_id,
         })
     }
 
@@ -265,29 +320,6 @@ impl VulkanTransferContext {
         self.foreign_copy_count()
     }
 
-    fn finish_foreign_copy_submit(
-        &mut self,
-        wait_sem: Option<vk::Semaphore>,
-        export_fence: vk::Fence,
-    ) -> Result<Option<OwnedFd>, GpuError> {
-        let submit_res = self.submit_copy_command(wait_sem, export_fence);
-        if let Some(sem) = wait_sem {
-            let (res, outcome) = handle_temporary_sync_fd_submit(submit_res, sem, |_| {}, |_| {});
-            match outcome {
-                TemporarySemaphoreOutcome::ReturnedToPool => self.return_idle_semaphore(sem),
-                TemporarySemaphoreOutcome::DestroyedAfterSubmitFailure => {
-                    self.destroy_semaphore(sem);
-                }
-            }
-            res?;
-        } else {
-            submit_res?;
-        }
-        let d_done = self.export_fence_sync_fd(export_fence)?;
-        self.return_exportable_fence(export_fence);
-        Ok(d_done)
-    }
-
     fn slot_ready_without_wait(entry: &ForeignCopyStagingEntry) -> bool {
         let Some(fd) = entry.r_done_sync_fd.as_ref() else {
             return true;
@@ -318,7 +350,7 @@ impl VulkanTransferContext {
         &mut self,
         pool_key: u64,
         spec: LinearImageSpec,
-    ) -> Result<(usize, vk::Image), GpuError> {
+    ) -> Result<(usize, vk::Image, Option<u64>), GpuError> {
         let (slot_states, next_slot) = {
             let pool = self.foreign_copy_surface_mut(pool_key);
             let states: Vec<(bool, bool)> = pool
@@ -337,7 +369,7 @@ impl VulkanTransferContext {
         let slot_index = match choice {
             RingSlotChoice::Reuse(idx) => {
                 if let Some(image) = self.try_reuse_slot(pool_key, idx) {
-                    return Ok((idx, image));
+                    return Ok((idx, image, None));
                 }
                 idx
             }
@@ -351,8 +383,8 @@ impl VulkanTransferContext {
         pool_key: u64,
         slot_index: usize,
         spec: LinearImageSpec,
-    ) -> Result<(usize, vk::Image), GpuError> {
-        let id = self.next_foreign_copy_gen();
+    ) -> Result<(usize, vk::Image, Option<u64>), GpuError> {
+        let id = next_foreign_copy_gen();
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         let (exported, image, memory) =
             allocate_exported_linear_image_with_usage(self, spec, id, usage)?;
@@ -373,14 +405,15 @@ impl VulkanTransferContext {
             .replace_slot(slot_index, entry);
         self.foreign_copy_surface_mut(pool_key)
             .advance_after(slot_index);
-        if let Some(old_entry) = old {
+        let evicted_staging_id = old.map(|old_entry| {
             if let Some(fd) = old_entry.r_done_sync_fd.as_ref() {
                 let _ = wait_sync_fd_blocking(fd.as_fd(), Some(FOREIGN_COPY_WAIT_TIMEOUT_MS));
             }
             self.wait_queue_idle_unless_lost();
             destroy_image_and_memories(self.device(), old_entry.image, [old_entry.memory]);
-        }
-        Ok((slot_index, image))
+            old_entry.id
+        });
+        Ok((slot_index, image, evicted_staging_id))
     }
 }
 

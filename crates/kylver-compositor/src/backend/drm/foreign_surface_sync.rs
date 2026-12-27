@@ -164,12 +164,15 @@ pub(super) struct ReverseCopyOutput {
 pub(super) struct ReverseCopyExecution {
     pub(super) output: ReverseCopyOutput,
     pub(super) r_acquire_handle: Option<AcquireSyncHandle>,
+    pub(super) d_copy_wait_fd: Option<OwnedFd>,
     pub(super) client_release_sync_fd: Option<OwnedFd>,
+    pub(super) evicted_staging_id: Option<u64>,
 }
 
 pub(super) struct ReverseCopyError {
     pub(super) error: GpuError,
     pub(super) submitted_release_sync_fd: Option<OwnedFd>,
+    pub(super) evicted_staging_id: Option<u64>,
 }
 
 fn dmabuf_dimensions(dmabuf: &Dmabuf) -> Result<(u32, u32), GpuError> {
@@ -212,6 +215,57 @@ fn attach_reverse_copy_release_sync(
     }
 }
 
+fn import_reverse_copy_acquire(
+    explicit_sync: &mut ExplicitSyncPool,
+    d_copy_done_sync_fd: Option<OwnedFd>,
+) -> Result<(Option<AcquireSyncHandle>, Option<OwnedFd>), GpuError> {
+    let Some(fd) = d_copy_done_sync_fd else {
+        return Ok((None, None));
+    };
+    let wait_fd = smithay::reexports::rustix::io::fcntl_dupfd_cloexec(fd.as_fd(), 0).ok();
+    let handle = explicit_sync.import_acquire_sync_fd(fd)?;
+    Ok(((!handle.is_noop()).then_some(handle), wait_fd))
+}
+
+fn finish_reverse_copy_execution(
+    explicit_sync: &mut ExplicitSyncPool,
+    copied: kylver_gpu::ForeignCopyResult,
+) -> Result<ReverseCopyExecution, ReverseCopyError> {
+    // D already submitted the copy; return its release sync FD on acquire import failure
+    // so the caller never signals the client buffer prematurely.
+    let evicted_staging_id = copied.evicted_staging_id;
+    let client_release_sync_fd = copied.client_release_sync_fd;
+    let output = ReverseCopyOutput {
+        slot_index: copied.slot_index,
+        staging_id: copied.staging_id,
+        dmabuf_fd: copied.dmabuf_fd,
+        width: copied.width,
+        height: copied.height,
+        fourcc: copied.fourcc,
+        modifier: copied.modifier,
+        row_pitch: copied.row_pitch,
+        offset: copied.offset,
+    };
+    let (r_acquire_handle, d_copy_wait_fd) =
+        match import_reverse_copy_acquire(explicit_sync, copied.d_copy_done_sync_fd) {
+            Ok(pair) => pair,
+            Err(error) => {
+                return Err(ReverseCopyError {
+                    error,
+                    submitted_release_sync_fd: client_release_sync_fd,
+                    evicted_staging_id,
+                });
+            }
+        };
+    Ok(ReverseCopyExecution {
+        output,
+        r_acquire_handle,
+        d_copy_wait_fd,
+        client_release_sync_fd,
+        evicted_staging_id,
+    })
+}
+
 pub(super) fn execute_synced_reverse_copy(
     transfer_ctx: &mut VulkanTransferContext,
     explicit_sync: &mut ExplicitSyncPool,
@@ -220,6 +274,7 @@ pub(super) fn execute_synced_reverse_copy(
     let pre_err = |error| ReverseCopyError {
         error,
         submitted_release_sync_fd: None,
+        evicted_staging_id: None,
     };
     if !commit.render_supports_dmabuf {
         return Err(pre_err(GpuError::DmabufExport(
@@ -251,36 +306,12 @@ pub(super) fn execute_synced_reverse_copy(
             client_desc: &desc,
             client_acquire_sync_fd,
         })
-        .map_err(pre_err)?;
-    let r_acquire_handle = match copied.d_copy_done_sync_fd {
-        Some(fd) => match explicit_sync.import_acquire_sync_fd(fd) {
-            Ok(handle) => (!handle.is_noop()).then_some(handle),
-            Err(err) => {
-                // D already submitted the copy; return its release sync FD so the caller
-                // never signals the client buffer prematurely.
-                return Err(ReverseCopyError {
-                    error: err,
-                    submitted_release_sync_fd: copied.client_release_sync_fd,
-                });
-            }
-        },
-        None => None,
-    };
-    Ok(ReverseCopyExecution {
-        output: ReverseCopyOutput {
-            slot_index: copied.slot_index,
-            staging_id: copied.staging_id,
-            dmabuf_fd: copied.dmabuf_fd,
-            width: copied.width,
-            height: copied.height,
-            fourcc: copied.fourcc,
-            modifier: copied.modifier,
-            row_pitch: copied.row_pitch,
-            offset: copied.offset,
-        },
-        r_acquire_handle,
-        client_release_sync_fd: copied.client_release_sync_fd,
-    })
+        .map_err(|err| ReverseCopyError {
+            error: err.error,
+            submitted_release_sync_fd: err.submitted_sync_fd,
+            evicted_staging_id: err.evicted_staging_id,
+        })?;
+    finish_reverse_copy_execution(explicit_sync, copied)
 }
 
 struct ForeignWindowBuffer {
@@ -366,9 +397,13 @@ fn import_linear_copy_into_scene(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     entry: &ForeignWindowBuffer,
-    imported: (ReverseCopyOutput, Option<AcquireSyncHandle>),
+    imported: (
+        ReverseCopyOutput,
+        Option<AcquireSyncHandle>,
+        Option<OwnedFd>,
+    ),
 ) -> bool {
-    let (out, maybe_wait) = imported;
+    let (out, maybe_wait, wait_fd) = imported;
     let plane = [DmabufPlaneDesc {
         fd: out.dmabuf_fd.as_fd(),
         offset: u32::try_from(out.offset).unwrap_or(0),
@@ -394,6 +429,9 @@ fn import_linear_copy_into_scene(
     }
     if let Some(wait) = maybe_wait {
         slot.cross_gpu.pending_foreign_acquire_waits.push(wait);
+    }
+    if let Some(fd) = wait_fd {
+        slot.cross_gpu.pending_foreign_copy_sync_fds.push(fd);
     }
     slot.cross_gpu
         .pending_foreign_r_done_targets
@@ -422,35 +460,58 @@ fn revoke_and_log_late_foreign(
     revoke_surface_dmabuf_feedback(&entry.wl_surface, rt.state.default_dmabuf_feedback());
 }
 
-fn finalize_foreign_surface_result(
+fn evict_replaced_foreign_staging(rt: &mut DrmRuntime, evicted_staging_id: Option<u64>) {
+    if let Some(old_id) = evicted_staging_id {
+        let _ = rt.scene.dmabuf_cache.evict_foreign_staging(&[old_id]);
+    }
+}
+
+fn resolve_foreign_outcome(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
-    (entry, sync_points): (&ForeignWindowBuffer, &SurfaceSyncPoints),
+    entry: &ForeignWindowBuffer,
     outcome: Option<Result<ReverseCopyExecution, ReverseCopyError>>,
-) {
-    let (copy_submitted, import_ok, release_fd) = match outcome {
+) -> (bool, bool, Option<OwnedFd>) {
+    match outcome {
         Some(Ok(exec)) => {
+            evict_replaced_foreign_staging(rt, exec.evicted_staging_id);
             let ok = import_linear_copy_into_scene(
                 rt,
                 slot,
                 entry,
-                (exec.output, exec.r_acquire_handle),
+                (exec.output, exec.r_acquire_handle, exec.d_copy_wait_fd),
             );
             (true, ok, exec.client_release_sync_fd)
         }
         Some(Err(ReverseCopyError {
             error,
             submitted_release_sync_fd: Some(rel_fd),
+            evicted_staging_id,
         })) => {
-            debug!(buffer_id = ?entry.buffer_id, error = %error, "reverse D->R acquire import failed after submit; preserving release fence");
+            evict_replaced_foreign_staging(rt, evicted_staging_id);
+            debug!(buffer_id = ?entry.buffer_id, error = %error, "reverse D->R copy failed after submit; preserving release fence");
             (true, false, Some(rel_fd))
         }
-        Some(Err(ReverseCopyError { error, .. })) => {
+        Some(Err(ReverseCopyError {
+            error,
+            submitted_release_sync_fd: None,
+            evicted_staging_id,
+        })) => {
+            evict_replaced_foreign_staging(rt, evicted_staging_id);
             debug!(buffer_id = ?entry.buffer_id, error = %error, "reverse D->R copy failed before submit; retaining last good buffer");
             (false, false, None)
         }
         None => (false, false, None),
-    };
+    }
+}
+
+fn finalize_foreign_surface_result(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    (entry, sync_points): (&ForeignWindowBuffer, &SurfaceSyncPoints),
+    outcome: Option<Result<ReverseCopyExecution, ReverseCopyError>>,
+) {
+    let (copy_submitted, import_ok, release_fd) = resolve_foreign_outcome(rt, slot, entry, outcome);
     let plan = plan_reverse_copy_finalization(copy_submitted, import_ok);
     match (plan.revoke_feedback, plan.release_action) {
         (true, ReverseCopyReleaseAction::SignalImmediately) => {
@@ -519,6 +580,9 @@ fn process_foreign_surface(
 }
 
 pub(super) fn prepare_foreign_surfaces_for_slot(rt: &mut DrmRuntime, slot: &mut DrmOutputSlot) {
+    if slot.mirror_of.is_some() {
+        return;
+    }
     let foreign = find_foreign_window_buffers(rt, slot);
     if foreign.is_empty() {
         return;

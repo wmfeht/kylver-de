@@ -2,7 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    os::fd::OwnedFd,
+    os::fd::{AsFd, OwnedFd},
     sync::Arc,
 };
 
@@ -33,6 +33,7 @@ pub(super) struct CrossGpuOutputState<T = Arc<GbmFramebuffer>> {
     pub(super) last_copy_mode: Option<TransferCopyMode>,
     pub(super) pending_scanout_cache_clear: bool,
     pub(super) pending_foreign_acquire_waits: Vec<AcquireSyncHandle>,
+    pub(super) pending_foreign_copy_sync_fds: Vec<OwnedFd>,
     pub(super) pending_foreign_r_done_targets: Vec<(u64, usize)>,
     pub(super) last_foreign_commits: HashMap<u64, (ClientBufferId, Option<u64>)>,
     pub(super) logged_late_foreign_buffers: HashSet<ClientBufferId>,
@@ -47,6 +48,7 @@ impl<T> CrossGpuOutputState<T> {
             last_copy_mode: None,
             pending_scanout_cache_clear: false,
             pending_foreign_acquire_waits: Vec::new(),
+            pending_foreign_copy_sync_fds: Vec::new(),
             pending_foreign_r_done_targets: Vec::new(),
             last_foreign_commits: HashMap::new(),
             logged_late_foreign_buffers: HashSet::new(),
@@ -80,6 +82,7 @@ impl<T> CrossGpuOutputState<T> {
         self.last_copy_mode = None;
         self.pending_scanout_cache_clear = true;
         self.pending_foreign_acquire_waits.clear();
+        self.pending_foreign_copy_sync_fds.clear();
         self.pending_foreign_r_done_targets.clear();
         self.last_foreign_commits.clear();
         self.logged_late_foreign_buffers.clear();
@@ -111,6 +114,17 @@ pub(super) fn cancel_pending_foreign_acquire_waits(
 ) {
     for handle in waits.drain(..) {
         explicit_sync.cancel_acquire(handle);
+    }
+}
+
+pub(super) fn drain_and_wait_foreign_copy_sync_fds(fds: &mut Vec<OwnedFd>) {
+    for fd in fds.drain(..) {
+        if let Err(err) = kylver_gpu::wait_sync_fd_blocking(fd.as_fd(), Some(500)) {
+            warn!(
+                error = %err,
+                "failed waiting on foreign copy completion sync_fd before render fallback"
+            );
+        }
     }
 }
 
