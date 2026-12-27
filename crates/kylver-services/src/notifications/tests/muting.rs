@@ -46,7 +46,30 @@ fn runtime_and_configured_mutes_keep_distinct_desktop_stems() {
 }
 
 #[test]
-fn restoring_a_shorter_history_discards_muted_records_beyond_the_limit() {
+fn clear_and_mark_all_read_preserve_hidden_muted_history() {
+    let svc = NotificationService::in_memory(NotificationsConfig::default());
+    let hidden = svc.ingest(history_item("Element", "Hidden"));
+    assert!(svc.set_app_muted("Element", true));
+    let visible = svc.ingest(history_item("GitHub", "Visible"));
+    assert_eq!(svc.snapshot().unread_count, 1);
+    assert_eq!(svc.snapshot().history.len(), 1);
+    assert_eq!(svc.snapshot().history[0].id, visible.id);
+
+    svc.mark_all_read();
+    assert_eq!(svc.snapshot().unread_count, 0);
+    svc.clear_history();
+    assert!(svc.snapshot().history.is_empty());
+
+    assert!(svc.set_app_muted("Element", false));
+    let restored = svc.snapshot();
+    assert_eq!(restored.unread_count, 1);
+    assert_eq!(restored.history.len(), 1);
+    assert_eq!(restored.history[0].id, hidden.id);
+    assert!(!restored.history[0].read);
+}
+
+#[test]
+fn restoring_a_shorter_history_keeps_muted_records_within_limit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let svc = NotificationService::offline(NotificationsConfig::default(), dir.path());
     svc.ingest(history_item("Chat", "Old muted record"));
@@ -140,7 +163,7 @@ fn ordered_mute_rules_filter_restored_history_using_original_urgency() {
     let svc = NotificationService::offline(cfg, dir.path());
     svc.set_dnd(true);
     let keep = svc.ingest(history_item("Chat", "Keep"));
-    svc.ingest(history_item("Chat", "Drop"));
+    let hidden = svc.ingest(history_item("Chat", "Hidden"));
     svc.flush_persistence().expect("save history");
 
     let reloaded = NotificationService::offline(ordered_mutes(), dir.path());
@@ -152,7 +175,9 @@ fn ordered_mute_rules_filter_restored_history_using_original_urgency() {
     assert_eq!(record.id, keep.id);
     assert!(record.silenced);
     assert_eq!(record.urgency, NotificationUrgency::Low);
-    reloaded.flush_persistence().expect("save filtered history");
+    reloaded.flush_persistence().expect("save while muted");
     let unmuted = NotificationService::offline(NotificationsConfig::default(), dir.path());
-    assert_eq!(unmuted.snapshot().history, snap.history);
+    assert_eq!(unmuted.snapshot().history.len(), 2);
+    assert_eq!(unmuted.snapshot().history[0].id, hidden.id);
+    assert_eq!(unmuted.snapshot().history[1].id, keep.id);
 }

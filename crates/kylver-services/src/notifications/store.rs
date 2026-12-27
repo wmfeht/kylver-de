@@ -363,13 +363,14 @@ impl NotificationStore {
     }
 
     fn trim_history(&mut self) {
+        let mut trimmed = false;
         while self.history.len() > self.config.history_limit {
-            if let Some(dropped) = self.history.pop_back()
-                && !dropped.read
-            {
-                self.unread_count = self.unread_count.saturating_sub(1);
-            }
+            let _ = self.history.pop_back();
+            trimmed = true;
             self.history_dirty = true;
+        }
+        if trimmed {
+            self.recompute_unread_count();
         }
     }
 
@@ -624,7 +625,12 @@ impl NotificationStore {
             fullscreen_quiet_active: self.config.quiet_on_fullscreen && self.fullscreen_active,
             timers_paused: self.timers_paused,
             active_toasts: self.active.iter().map(|e| e.toast.clone()).collect(),
-            history: self.history.iter().cloned().collect(),
+            history: self
+                .history
+                .iter()
+                .filter(|r| !self.is_record_muted(r))
+                .cloned()
+                .collect(),
             unread_count: self.unread_count,
             muted_apps: self.muted_apps(),
             config: self.config.clone(),

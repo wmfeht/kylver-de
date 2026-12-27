@@ -11,14 +11,24 @@ use super::{LuauHostTarget, RenderViewCtx, finite_or, tooltip::attach_hover_and_
 
 pub(super) struct ControlPress {
     action: Option<ActionRef>,
+    focus_after_press: Option<String>,
     sink: Arc<dyn super::LuauActionSink>,
     ext_id: String,
 }
 
 impl ControlPress {
     pub(super) fn new(render: super::NodeRenderCtx<'_>) -> Self {
+        let focus_after_press = render
+            .props
+            .events
+            .focus_after_press
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| format!("{}:{k}", render.ctx.key_prefix));
         Self {
             action: render.props.events.on_press.clone(),
+            focus_after_press,
             sink: Arc::clone(&render.ctx.action_sink),
             ext_id: render.ctx.ext_id.clone(),
         }
@@ -34,11 +44,20 @@ impl ControlPress {
         }
     }
 
+    fn is_interactive(&self) -> bool {
+        self.action.is_some() || self.focus_after_press.is_some()
+    }
+
     pub(super) fn attach<S: LuauHostTarget>(self, node: El, disabled: bool) -> El {
-        if disabled || self.action.is_none() {
+        if disabled || !self.is_interactive() {
             return node;
         }
-        node.on_press(move |_s: &mut S| self.dispatch())
+        node.on_press(move |_s: &mut S, tx: &mut Tx| {
+            self.dispatch();
+            if let Some(target) = &self.focus_after_press {
+                tx.focus_when_shown(target, true);
+            }
+        })
     }
 }
 
@@ -246,13 +265,25 @@ fn attach_presses<S: LuauHostTarget>(
     if let Some(action) = events.on_press.clone() {
         let sink = Arc::clone(&ctx.action_sink);
         let ext_id = ctx.ext_id.clone();
-        node_el = node_el.on_press(move |_s: &mut S| {
-            sink.dispatch_action(
-                &ext_id,
-                &action.handler,
-                action.payload.clone().unwrap_or(Value::Null),
-            );
-        });
+        let focus_target = events
+            .focus_after_press
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(|k| format!("{}:{k}", ctx.key_prefix));
+        node_el = node_el
+            .focusable(true)
+            .focus_ring(2.0, -2.0, ctx.look.kit.c.border_focus)
+            .on_press(move |_s: &mut S, tx: &mut Tx| {
+                sink.dispatch_action(
+                    &ext_id,
+                    &action.handler,
+                    action.payload.clone().unwrap_or(Value::Null),
+                );
+                if let Some(target) = &focus_target {
+                    tx.focus_when_shown(target, true);
+                }
+            });
     }
 
     if let Some(action) = events.on_secondary_press.clone() {

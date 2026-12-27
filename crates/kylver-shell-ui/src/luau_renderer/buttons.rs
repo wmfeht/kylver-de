@@ -81,6 +81,8 @@ pub(super) fn button<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
         btn.opacity(0.5).cursor(Cursor::Default)
     } else {
         btn.cursor(Cursor::Pointer)
+            .focusable(true)
+            .focus_ring(2.0, -2.0, look.kit.c.border_focus)
     };
     let btn = ControlPress::new(render).attach::<S>(btn, disabled);
     render.style_control::<S>(btn, &key)

@@ -62,6 +62,8 @@ pub struct ActionBinding {
     pub on_drag: Option<ActionRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_key: Option<ActionRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_after_press: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -371,6 +373,8 @@ pub struct NodeStyle {
     pub border_width: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corners: Option<[f32; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

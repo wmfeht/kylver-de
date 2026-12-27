@@ -30,6 +30,20 @@ impl NotificationRecord {
 }
 
 impl NotificationStore {
+    pub(super) fn is_record_muted(&self, record: &NotificationRecord) -> bool {
+        record.app_muted(&self.config, &self.runtime_muted_apps)
+    }
+
+    pub(super) fn recompute_unread_count(&mut self) {
+        self.unread_count = self
+            .history
+            .iter()
+            .filter(|record| {
+                !record.read && !record.app_muted(&self.config, &self.runtime_muted_apps)
+            })
+            .count();
+    }
+
     pub fn set_app_muted(&mut self, app_name: &str, muted: bool) -> bool {
         self.apply_app_mute(app_name, muted).is_some()
     }
@@ -52,7 +66,7 @@ impl NotificationStore {
                 return None;
             }
             self.runtime_muted_apps.insert(key.to_owned());
-            return Some(self.prune_muted_apps());
+            return Some(self.hide_muted_apps());
         }
         let before = self.runtime_muted_apps.len() + self.config.muted_apps.len();
         self.runtime_muted_apps
@@ -61,7 +75,11 @@ impl NotificationStore {
             .muted_apps
             .retain(|app| !same_mute_key(app, key));
         let after = self.runtime_muted_apps.len() + self.config.muted_apps.len();
-        (before != after).then(Vec::new)
+        if before == after {
+            return None;
+        }
+        self.recompute_unread_count();
+        Some(Vec::new())
     }
 
     pub(super) fn reconcile_app_mutes(&mut self) -> Vec<u32> {
@@ -74,22 +92,18 @@ impl NotificationStore {
                 .iter()
                 .any(|app| same_mute_key(app, key))
         });
-        self.prune_muted_apps()
+        self.hide_muted_apps()
     }
 
-    fn prune_muted_apps(&mut self) -> Vec<u32> {
-        let keep =
-            |record: &NotificationRecord| !record.app_muted(&self.config, &self.runtime_muted_apps);
-        let before = self.history.len();
-        self.history.retain(keep);
-        if before != self.history.len() {
-            self.unread_count = self.history.iter().filter(|record| !record.read).count();
-            self.history_dirty = true;
-        }
-
+    fn hide_muted_apps(&mut self) -> Vec<u32> {
+        // Keep muted app history intact so unmuting restores prior entries.
+        self.recompute_unread_count();
         let mut dismissed = Vec::new();
         self.active.retain(|entry| {
-            let retain = keep(&entry.toast.record);
+            let retain = !entry
+                .toast
+                .record
+                .app_muted(&self.config, &self.runtime_muted_apps);
             if !retain {
                 dismissed.push(entry.toast.id());
             }

@@ -658,6 +658,11 @@ impl HeadlessHarness {
     }
 
     #[must_use]
+    pub fn focused_key(&self) -> Option<&str> {
+        self.runtime.presented_focus_key()
+    }
+
+    #[must_use]
     pub fn element_rect(&self, key: &str) -> Option<[f32; 4]> {
         self.runtime
             .elements()
