@@ -343,51 +343,64 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 		Panel.month_name(today.month),
 		today.year
 	)
-	local hero_subtitle = string.format("W%02d · Day %d of %d", today_iso_week, today_doy, year_total)
+	local hero_subtitle = string.format("Week %d · Day %d of %d", today_iso_week, today_doy, year_total)
 
-	local hero = ui.panel_hero({
-		key = "clock-panel-hero",
-		icon = "󰃭",
-		icon_size = 36,
-		title = hero_title,
-		subtitle = hero_subtitle,
-		tooltip = "Click to jump back to today (t)",
-		on_press = "jump_today",
-	})
-
-	local sections: { ViewNode } = { hero }
-
+	local subtitle_children: { ViewNode } = {
+		ui.text(hero_subtitle, {
+			key = "clock-panel-hero-subtitle",
+			font_size = 11.5,
+			color = "text.muted",
+			flex = 1,
+		}),
+	}
 	if state.config.show_year_progress then
-		table.insert(sections, ui.separator())
 		table.insert(
-			sections,
-			ui.col({
-				key = "clock-year-progress-block",
-				gap = 4,
-			}, {
-				ui.row({ key = "clock-year-progress-header", justify = "space-between", align = "center" }, {
-					ui.text(string.format("Year %04d", today.year), {
-						font_size = 11,
-						color = "text.muted",
-					}),
-					ui.text(string.format("%d%%", year_pct), {
-						key = "clock-year-progress-pct",
-						font_size = 11,
-						font_weight = "semibold",
-						color = "text.strong",
-					}),
-				}),
-				ui.progress({
-					key = "clock-year-progress",
-					fraction = year_fraction,
-					height = 6,
-					color = "accent",
-				}),
+			subtitle_children,
+			ui.text(string.format("%d%%", year_pct), {
+				key = "clock-year-progress-pct",
+				font_size = 11.5,
+				font_weight = "semibold",
+				color = "text.strong",
+				align = "right",
 			})
 		)
 	end
 
-	table.insert(sections, ui.separator())
+	local hero_children: { ViewNode } = {
+		ui.text(hero_title, {
+			key = "clock-panel-hero-title",
+			font_size = 16,
+			font_weight = "bold",
+			color = "text.strong",
+			wrap = true,
+		}),
+		ui.row({
+			key = "clock-year-progress-header",
+			justify = "space-between",
+			align = "center",
+			gap = 8,
+		}, subtitle_children),
+	}
+	if state.config.show_year_progress then
+		table.insert(
+			hero_children,
+			ui.progress({
+				key = "clock-year-progress",
+				fraction = year_fraction,
+				height = 5,
+				color = "accent",
+			})
+		)
+	end
+
+	local hero = ui.col({
+		key = "clock-panel-hero",
+		gap = 6,
+		tooltip = "Click to jump back to today (t)",
+		on_press = "jump_today",
+	}, hero_children)
+
+	local sections: { ViewNode } = { hero, ui.separator() }
 
 	-- Month navigation row
 	local month_title = string.format("%s %04d", Panel.month_name(state.view_month), state.view_year)
@@ -419,42 +432,19 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 	})
 	table.insert(sections, nav_row)
 
-	-- Fixed 6x7 month grid with optional leading ISO week column (8 cols with W, 7 cols without)
+	-- Fixed 6x7 month grid with optional leading ISO week column separated by a hairline
 	local start_sunday = state.config.week_start_day == "sunday"
 	local show_iso_weeks = state.config.show_iso_weeks
 	local day_headers = if start_sunday then WEEKDAY_SHORT_SUN else WEEKDAY_SHORT_MON
+	local font_scale = if type(panel_ctx.font_scale) == "number" and panel_ctx.font_scale > 0
+		then panel_ctx.font_scale
+		else 1.0
+	local week_col_w = math.max(32, math.floor(32 * font_scale + 0.5))
 
-	-- Let the painted boxes and hit targets fill their grid slots, regardless of digit width.
-	local grid_cells: { ViewNode } = {}
-
-	if show_iso_weeks then
-		table.insert(
-			grid_cells,
-			ui.box({
-				key = "clock-week-header",
-				flex = 1,
-				height = 24,
-				radius = 4,
-				hover_bg = "bg.hover",
-				align = "center",
-				justify = "center",
-				tooltip = "Toggle week start (Monday / Sunday)",
-				on_press = "toggle_week_start",
-			}, {
-				ui.text("W", {
-					font_size = 11,
-					font_weight = "bold",
-					color = "text.muted",
-					align = "center",
-				}),
-			})
-		)
-	end
-
+	local dow_cells: { ViewNode } = {}
 	for idx, label in ipairs(day_headers) do
-		local is_weekend_header = if start_sunday then (idx == 1 or idx == 7) else (idx == 6 or idx == 7)
 		table.insert(
-			grid_cells,
+			dow_cells,
 			ui.box({
 				key = "clock-dow-" .. tostring(idx),
 				flex = 1,
@@ -464,9 +454,8 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 			}, {
 				ui.text(label, {
 					font_size = 11,
-					font_weight = "medium",
-					color = "text.muted",
-					opacity = if is_weekend_header then 0.85 else 1.0,
+					font_weight = "semibold",
+					color = "text.base",
 					align = "center",
 				}),
 			})
@@ -477,6 +466,8 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 	local leading = if start_sunday then (first_z + 4) % 7 else (first_z + 3) % 7
 	local grid_start_z = first_z - leading
 
+	local week_cells: { ViewNode } = {}
+	local day_cells: { ViewNode } = {}
 	for row = 0, 5 do
 		local row_start_z = grid_start_z + row * 7
 		if show_iso_weeks then
@@ -486,18 +477,17 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 			local iso_w = Panel.iso_week_number(thu_y, thu_m, thu_d)
 
 			table.insert(
-				grid_cells,
+				week_cells,
 				ui.box({
 					key = "clock-iso-w-" .. tostring(row),
-					flex = 1,
+					width = week_col_w,
 					height = 30,
 					align = "center",
 					justify = "center",
 				}, {
 					ui.text(string.format("%02d", iso_w), {
-						font_size = 10,
+						font_size = 11,
 						color = "text.muted",
-						opacity = 0.7,
 						align = "center",
 					}),
 				})
@@ -509,44 +499,33 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 			local cy, cm, cd = Panel.civil_from_days(cell_z)
 			local is_current_month = (cm == state.view_month and cy == state.view_year)
 			local is_today = (cy == today.year and cm == today.month and cd == today.day)
-			local sun0_dow = (cell_z + 4) % 7
-			local is_weekend = (sun0_dow == 0 or sun0_dow == 6)
 
 			local cell_props: ContainerProps = {
 				key = string.format("clock-day-%04d-%02d-%02d", cy, cm, cd),
 				flex = 1,
 				height = 30,
-				radius = if is_today then 12 else 6,
+				radius = 6,
 				align = "center",
 				justify = "center",
 			}
 
-			local day_weight: FontWeight = if is_today then "bold" else "normal"
 			local text_props: TextProps = {
 				font_size = 12,
-				font_weight = day_weight,
+				font_weight = if is_today then "bold" else "normal",
 				align = "center",
 			}
 
 			if is_today then
-				cell_props.bg = "accent.bg"
-				cell_props.border_width = 1
-				cell_props.border_color = "accent"
-				text_props.color = "accent"
-				text_props.opacity = 1.0
+				cell_props.bg = "accent"
+				text_props.color = "text.inverse"
 			elseif not is_current_month then
 				text_props.color = "text.muted"
-				text_props.opacity = 0.35
-			elseif is_weekend then
-				cell_props.bg = "surface.raised"
-				text_props.color = "text.muted"
-				text_props.opacity = 0.9
 			else
-				text_props.opacity = 1.0
+				text_props.color = "text.strong"
 			end
 
 			table.insert(
-				grid_cells,
+				day_cells,
 				ui.box(cell_props, {
 					ui.text(tostring(cd), text_props),
 				})
@@ -554,13 +533,82 @@ function Panel.render(state: ClockState, panel_ctx: PanelCtx): ViewNode
 		end
 	end
 
-	local calendar_grid = ui.grid({
+	local day_grid = ui.grid({
 		key = "clock-calendar-grid",
-		columns = if show_iso_weeks then 8 else 7,
+		columns = 7,
 		row_gap = 4,
 		col_gap = 4,
-	}, grid_cells)
-	table.insert(sections, calendar_grid)
+		flex = 1,
+	}, day_cells)
+
+	local dow_row = ui.row({
+		key = "clock-dow-row",
+		gap = 4,
+		align = "center",
+		flex = 1,
+	}, dow_cells)
+
+	local calendar_block: ViewNode
+	if show_iso_weeks then
+		local week_header = ui.box({
+			key = "clock-week-header",
+			width = week_col_w,
+			height = 24,
+			radius = 4,
+			hover_bg = "bg.hover",
+			align = "center",
+			justify = "center",
+			tooltip = "Toggle week start (Monday / Sunday)",
+			on_press = "toggle_week_start",
+		}, {
+			ui.text("W", {
+				font_size = 11,
+				font_weight = "bold",
+				color = "text.base",
+				align = "center",
+			}),
+		})
+		calendar_block = ui.col({
+			key = "clock-calendar-block",
+			gap = 4,
+		}, {
+			ui.row({
+				key = "clock-calendar-header-row",
+				gap = 8,
+				align = "center",
+			}, {
+				week_header,
+				ui.box({ width = 1 }),
+				dow_row,
+			}),
+			ui.row({
+				key = "clock-calendar-body-row",
+				gap = 8,
+				align = "stretch",
+			}, {
+				ui.col({
+					key = "clock-week-col",
+					width = week_col_w,
+					gap = 4,
+				}, week_cells),
+				ui.box({
+					key = "clock-week-divider",
+					width = 1,
+					bg = "border.base",
+				}),
+				day_grid,
+			}),
+		})
+	else
+		calendar_block = ui.col({
+			key = "clock-calendar-block",
+			gap = 4,
+		}, {
+			dow_row,
+			day_grid,
+		})
+	end
+	table.insert(sections, calendar_block)
 
 	-- Optional World Clocks section (only when world_clocks is non-empty and at least one zone resolves)
 	if #state.config.world_clocks > 0 then
