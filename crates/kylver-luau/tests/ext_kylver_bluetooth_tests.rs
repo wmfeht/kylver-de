@@ -609,7 +609,14 @@ fn open_panel_ignores_invisible_ble_beacons_and_handles_async_error_and_daemon_r
         "expected rfkill error banner to survive plain bluetooth.changed, got {texts:?}"
     );
 
-    // Daemon loss clears adapters/devices and shows unavailable; restart recovers cleanly.
+    assert_daemon_recovery(&mut mgr, &bridge, &panel_ctx);
+}
+
+fn assert_daemon_recovery(
+    mgr: &mut ExtensionManager,
+    bridge: &BluetoothMockBridge,
+    panel_ctx: &PanelCtx,
+) {
     {
         let mut s = bridge.lock_state();
         s.available = false;
@@ -632,10 +639,14 @@ fn open_panel_ignores_invisible_ble_beacons_and_handles_async_error_and_daemon_r
     }
     let recovered = mgr.deliver_event("bluetooth.changed", bridge.snapshot());
     assert!(recovered.iter().any(|id| id == EXT_ID));
-    let recovered_panel = assert_some(mgr.render_panel(EXT_ID, &panel_ctx), "recovered panel");
+    let recovered_panel = assert_some(mgr.render_panel(EXT_ID, panel_ctx), "recovered panel");
     let mut rec_texts = Vec::new();
     collect_texts(&recovered_panel, &mut rec_texts);
-    assert!(rec_texts.contains(&"recovered-bt"));
+    assert!(rec_texts.contains(&"Bluetooth"));
+    assert_eq!(
+        node_tooltip(&recovered_panel, "bt_hero_identity"),
+        Some("recovered-bt")
+    );
     assert!(
         !rec_texts.iter().any(|t| t.contains("blocked by rfkill")),
         "stale error banner must clear on daemon recovery: {rec_texts:?}"
@@ -716,8 +727,8 @@ fn check_standalone_error_reverts_optimistic_power() {
     );
     let optimistic_texts = panel_texts(&mut mgr, &panel_ctx);
     assert!(
-        optimistic_texts.iter().any(|t| t == "Ready"),
-        "expected optimistic Ready state, got {optimistic_texts:?}"
+        optimistic_texts.iter().any(|t| t == "Discovery idle"),
+        "expected optimistic powered-on state, got {optimistic_texts:?}"
     );
     let err_notified = mgr.deliver_event(
         "bluetooth.error",
@@ -730,8 +741,8 @@ fn check_standalone_error_reverts_optimistic_power() {
 
     let reverted_texts = panel_texts(&mut mgr, &panel_ctx);
     assert!(
-        reverted_texts.iter().any(|t| t == "Off"),
-        "expected panel to revert to Off, got {reverted_texts:?}"
+        reverted_texts.iter().any(|t| t == "Bluetooth is off"),
+        "expected panel to revert to off state, got {reverted_texts:?}"
     );
     assert!(
         reverted_texts
@@ -867,14 +878,55 @@ fn check_standalone_error_survives_recovery_clear() {
     assert!(err_notified.iter().any(|id| id == EXT_ID));
 
     let texts = panel_texts(&mut mgr, &panel_ctx);
+    let panel = assert_some(
+        mgr.render_panel(EXT_ID, &panel_ctx),
+        "recovered error panel",
+    );
     assert!(
-        texts.iter().any(|t| t == "recovered-bt"),
-        "expected refreshed adapter alias, got {texts:?}"
+        texts.iter().any(|t| t == "Bluetooth"),
+        "expected Bluetooth title, got {texts:?}"
+    );
+    assert_eq!(
+        node_tooltip(&panel, "bt_hero_identity"),
+        Some("recovered-bt"),
+        "expected refreshed adapter alias in tooltip"
     );
     assert!(
         texts.iter().any(|t| t.contains("initial probe failed")),
         "recovery clear in apply_snapshot must not drop new bluetooth.error: {texts:?}"
     );
+}
+
+fn node_tooltip<'a>(node: &'a ViewNode, target_key: &str) -> Option<&'a str> {
+    let found = find_node_by_key(node, target_key)?;
+    match found {
+        ViewNode::Row { props, .. }
+        | ViewNode::Col { props, .. }
+        | ViewNode::Stack { props, .. }
+        | ViewNode::Scroll { props, .. }
+        | ViewNode::Grid { props, .. }
+        | ViewNode::Box { props, .. }
+        | ViewNode::Spacer { props, .. }
+        | ViewNode::BarIconButton { props, .. }
+        | ViewNode::Text { props, .. }
+        | ViewNode::Icon { props, .. }
+        | ViewNode::Marquee { props, .. }
+        | ViewNode::Image { props, .. }
+        | ViewNode::Dot { props, .. }
+        | ViewNode::Button { props, .. }
+        | ViewNode::Toggle { props, .. }
+        | ViewNode::Slider { props, .. }
+        | ViewNode::Dropdown { props, .. }
+        | ViewNode::Segmented { props, .. }
+        | ViewNode::TextField { props, .. }
+        | ViewNode::NumberField { props, .. }
+        | ViewNode::Progress { props, .. }
+        | ViewNode::PanelHero { props, .. }
+        | ViewNode::SectionHeader { props, .. }
+        | ViewNode::Separator { props, .. }
+        | ViewNode::MenuRow { props, .. }
+        | ViewNode::Canvas { props, .. } => props.events.tooltip.as_deref(),
+    }
 }
 
 #[path = "ext_kylver_bluetooth_tests/actions.rs"]

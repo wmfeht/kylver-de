@@ -15,6 +15,18 @@ fn bluetooth_action_names_resolve_to_explicit_buttons() {
         "id":3, "op":"ui.act", "request_id":"open", "ref":bar["ref"], "action":"click"
     }));
     assert_eq!(open["ok"], true, "{open}");
+    for key in [
+        "luau:kylver.bluetooth:bt_paired_disclosure",
+        "luau:kylver.bluetooth:bt_available_disclosure",
+    ] {
+        let disclosure = client.send(json!({
+            "id":4, "op":"ui.find", "within":{"surface":"bluetooth"}, "key":key
+        }));
+        let expanded = client.send(json!({
+            "id":4, "op":"ui.act", "request_id":key, "ref":disclosure["ref"], "action":"click"
+        }));
+        assert_eq!(expanded["ok"], true, "{expanded}");
+    }
     for (action, suffix, name) in [
         ("connect", "44", "Connect to Keychron K3"),
         ("disconnect", "33", "Disconnect Sony WH-1000XM5"),

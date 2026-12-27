@@ -60,7 +60,22 @@ fn assert_bluetooth_devices(mgr: &mut ExtensionManager) {
         .expect("kylver.bluetooth deterministic rerender");
     assert_eq!(count_nodes(&panel_node_again), initial_nodes);
 
-    let panel_texts = texts_in(&panel_node);
+    let collapsed_texts = texts_in(&panel_node);
+    for expected in ["Sony WH-1000XM5", "Keychron K3", "1 nearby"] {
+        assert!(
+            collapsed_texts.iter().any(|t| t.contains(expected)),
+            "expected '{expected}' in collapsed bluetooth panel, got {collapsed_texts:?}"
+        );
+    }
+
+    mgr.dispatch_action("kylver.bluetooth", "toggle_paired_section", Value::Null)
+        .expect("expand paired section");
+    mgr.dispatch_action("kylver.bluetooth", "toggle_available_section", Value::Null)
+        .expect("expand available section");
+    let expanded_node = mgr
+        .render_panel("kylver.bluetooth", &panel_ctx)
+        .expect("expanded bluetooth panel");
+    let panel_texts = texts_in(&expanded_node);
     for expected in ["Sony WH-1000XM5", "Keychron K3", "JBL Flip 6"] {
         assert!(
             panel_texts.iter().any(|t| t.contains(expected)),

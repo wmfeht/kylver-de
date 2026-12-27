@@ -34,6 +34,8 @@ export type BluetoothState = {
 	panel_open_by_monitor: { [string]: boolean },
 	owns_discovery: boolean,
 	discovery_confirmed: boolean,
+	paired_expanded: boolean,
+	available_expanded: boolean,
 	expanded_address: string?,
 	confirm_forget_address: string?,
 	status_message: string?,
@@ -139,21 +141,55 @@ function Panel.device_icon(dev: BluetoothDevice): string
 	return if dev.connected then "󰂱" else "󰂯"
 end
 
+function Panel.device_icon_name(dev: BluetoothDevice): string
+	local icon = string.lower(dev.icon or "")
+	local label = string.lower((dev.alias or "") .. " " .. (dev.name or ""))
+
+	if
+		icon == "audio-headphones"
+		or icon == "audio-headset"
+		or string.find(icon, "headphone", 1, true) ~= nil
+		or string.find(icon, "headset", 1, true) ~= nil
+		or string.find(label, "headphone", 1, true) ~= nil
+		or string.find(label, "headset", 1, true) ~= nil
+		or string.find(label, "airpod", 1, true) ~= nil
+		or string.find(label, "earbud", 1, true) ~= nil
+		or string.find(label, "buds", 1, true) ~= nil
+		or string.find(label, "wh-1000", 1, true) ~= nil
+		or string.find(label, "wf-1000", 1, true) ~= nil
+	then
+		return "headphones"
+	elseif
+		icon == "input-keyboard"
+		or string.find(icon, "keyboard", 1, true) ~= nil
+		or string.find(label, "keyboard", 1, true) ~= nil
+		or string.find(label, "keychron", 1, true) ~= nil
+		or string.find(label, "hhkb", 1, true) ~= nil
+	then
+		return "keyboard"
+	elseif
+		icon == "input-mouse"
+		or icon == "input-tablet"
+		or string.find(icon, "mouse", 1, true) ~= nil
+		or string.find(label, "mouse", 1, true) ~= nil
+		or string.find(label, "mx master", 1, true) ~= nil
+		or string.find(label, "trackpad", 1, true) ~= nil
+	then
+		return "mouse"
+	end
+
+	local fallback = Panel.device_icon(dev)
+	if fallback == "󰂱" or fallback == "󰂯" then
+		return "bluetooth"
+	end
+	return fallback
+end
+
 function Panel.rssi_label(rssi: number?): string?
 	if type(rssi) ~= "number" then
 		return nil
 	end
-	local glyph: string
-	if rssi >= -55 then
-		glyph = "󰤨"
-	elseif rssi >= -70 then
-		glyph = "󰤥"
-	elseif rssi >= -85 then
-		glyph = "󰤢"
-	else
-		glyph = "󰤟"
-	end
-	return string.format("%s %d dBm", glyph, math.floor(rssi + 0.5))
+	return string.format("%d dBm", math.floor(rssi + 0.5))
 end
 
 local function compare_by_name(a: BluetoothDevice, b: BluetoothDevice): boolean
@@ -357,93 +393,110 @@ function Panel.render_bar(state: BluetoothState, monitor_ctx: MonitorCtx): ViewN
 	})
 end
 
-local function battery_badge(dev: BluetoothDevice): ViewNode?
+local CARD_RADIUS = 8
+local DEVICE_ICON_SIZE = 18
+local DEVICE_ROW_PAD_X = 12
+local DEVICE_ROW_PAD_Y = 9
+local DEVICE_PRIMARY_PAD_X = 2
+local DEVICE_ICON_GAP = 10
+
+local function battery_inline(dev: BluetoothDevice): ViewNode?
 	if type(dev.battery_pct) ~= "number" then
 		return nil
 	end
 	local pct = math.clamp(math.floor(dev.battery_pct + 0.5), 0, 100)
 	local low = pct <= 20
-	return ui.box({
+	local icon_fg = if low then "warning" else "text.base"
+	local text_fg = if low then "text.strong" else "text.base"
+	return ui.row({
 		key = "bt_battery:" .. dev.address,
-		padding = { h = 6, v = 2 },
-		radius = 999,
-		bg = "surface.opaque",
-		border_color = if low then "urgent" else "border.muted",
-		border_width = 1,
+		align = "center",
+		gap = 5,
 	}, {
-		ui.text(string.format("󰁹 %d%%", pct), {
-			font_size = 10,
-			font_weight = "semibold",
-			color = "text.strong",
+		ui.icon({
+			glyph = if low then "battery-low" else "battery",
+			size = 15,
+			color = icon_fg,
+		}),
+		ui.text(string.format("%d%%", pct), {
+			font_size = 12,
+			font_weight = if low then "medium" else "normal",
+			color = text_fg,
 		}),
 	})
 end
 
-local function build_secondary_actions(state: BluetoothState, dev: BluetoothDevice, name: string): ViewNode
+local function build_secondary_actions(
+	state: BluetoothState,
+	dev: BluetoothDevice,
+	name: string,
+	actions_w: number
+): ViewNode
 	local confirming = state.confirm_forget_address == dev.address
 	local trust_label = if dev.trusted then "Untrust" else "Trust"
 	local trust_icon = if dev.trusted then "󰦝" else "󰦞"
-
-	local action_children: { ViewNode } = {
-		ui.button({
-			key = "bt_trust:" .. dev.address,
-			label = trust_label,
-			a11y_label = trust_label .. " " .. name,
-			icon = trust_icon,
-			variant = "ghost",
-			padding = { h = 8 },
-			tooltip = if dev.trusted then ("Remove trust from " .. name) else ("Trust " .. name),
-			on_press = ui.action("toggle_trust", { address = dev.address, trusted = not dev.trusted }),
-		}),
-		ui.spacer(1),
-	}
+	local trust_btn = ui.button({
+		key = "bt_trust:" .. dev.address,
+		label = trust_label,
+		a11y_label = trust_label .. " " .. name,
+		icon = trust_icon,
+		variant = "ghost",
+		padding = { h = 8 },
+		tooltip = if dev.trusted then ("Remove trust from " .. name) else ("Trust " .. name),
+		on_press = ui.action("toggle_trust", { address = dev.address, trusted = not dev.trusted }),
+	})
 
 	if confirming then
-		table.insert(
-			action_children,
-			ui.button({
-				key = "bt_forget_cancel:" .. dev.address,
-				label = "Cancel",
-				a11y_label = "Cancel forgetting " .. name,
-				variant = "ghost",
-				padding = { h = 8 },
-				on_press = "cancel_forget",
-			})
-		)
-		table.insert(
-			action_children,
-			ui.button({
-				key = "bt_forget_confirm:" .. dev.address,
-				label = "Confirm Forget",
-				a11y_label = "Confirm forgetting " .. name,
-				variant = "danger",
-				padding = { h = 8 },
-				tooltip = "Click again to unpair and remove " .. name,
-				on_press = ui.action("forget_device", { address = dev.address }),
-			})
-		)
-	else
-		table.insert(
-			action_children,
-			ui.button({
-				key = "bt_forget:" .. dev.address,
-				label = "Forget",
-				a11y_label = "Forget " .. name,
-				icon = "󰅙",
-				variant = "ghost",
-				padding = { h = 8 },
-				tooltip = "Forget " .. name,
-				on_press = ui.action("forget_device", { address = dev.address }),
-			})
-		)
+		return ui.col({
+			key = "bt_dev_actions:" .. dev.address,
+			width = actions_w,
+			gap = 6,
+			padding = { top = 6 },
+		}, {
+			ui.row({ width = actions_w, align = "center", gap = 4 }, { trust_btn }),
+			ui.row({ width = actions_w, align = "center", gap = 6 }, {
+				ui.spacer(1),
+				ui.button({
+					key = "bt_forget_cancel:" .. dev.address,
+					label = "Cancel",
+					a11y_label = "Cancel forgetting " .. name,
+					variant = "ghost",
+					padding = { h = 8 },
+					on_press = "cancel_forget",
+				}),
+				ui.button({
+					key = "bt_forget_confirm:" .. dev.address,
+					label = "Confirm Forget",
+					a11y_label = "Confirm forgetting " .. name,
+					variant = "danger",
+					padding = { h = 8 },
+					tooltip = "Confirm removing device",
+					on_press = ui.action("forget_device", { address = dev.address }),
+				}),
+			}),
+		})
 	end
 
 	return ui.row({
 		key = "bt_dev_actions:" .. dev.address,
+		width = actions_w,
 		align = "center",
-		gap = 6,
-		padding = { top = 4 },
-	}, action_children)
+		gap = 4,
+		padding = { top = 6 },
+	}, {
+		trust_btn,
+		ui.spacer(1),
+		ui.button({
+			key = "bt_forget:" .. dev.address,
+			label = "Forget",
+			a11y_label = "Forget " .. name,
+			icon = "󰅙",
+			variant = "ghost",
+			padding = { h = 8 },
+			tooltip = "Forget " .. name,
+			on_press = ui.action("forget_device", { address = dev.address }),
+		}),
+	})
 end
 
 local function options_button(dev: BluetoothDevice, name: string, expanded: boolean): ViewNode
@@ -452,7 +505,7 @@ local function options_button(dev: BluetoothDevice, name: string, expanded: bool
 		key = "bt_more:" .. dev.address,
 		label = "",
 		a11y_label = label,
-		icon = if expanded then "󰅃" else "󰅀",
+		icon = "more-horizontal",
 		variant = "ghost",
 		width = 26,
 		height = 26,
@@ -466,76 +519,74 @@ local function build_connected_row(state: BluetoothState, dev: BluetoothDevice, 
 	local name = Panel.device_display_name(dev)
 	local disconnect_label = "Disconnect " .. name
 	local is_expanded = state.expanded_address == dev.address or state.confirm_forget_address == dev.address
-	local subtitle = if dev.trusted then "Connected · Trusted" else "Connected"
 
-	local top_children: { ViewNode } = {
-		ui.row({
-			key = "bt_primary:" .. dev.address,
+	local identity_row = ui.row({
+		key = "bt_primary:" .. dev.address,
+		align = "center",
+		gap = DEVICE_ICON_GAP,
+		padding = { v = 2, h = DEVICE_PRIMARY_PAD_X },
+		radius = 4,
+		hover_bg = "hover",
+		a11y_label = name .. ", disconnect",
+		tooltip = disconnect_label,
+		on_press = ui.action("disconnect_device", { address = dev.address }),
+	}, {
+		ui.icon({
+			key = "bt_icon:" .. dev.address,
+			glyph = Panel.device_icon_name(dev),
+			size = DEVICE_ICON_SIZE,
+			color = "accent.fg",
+		}),
+		ui.text(name, {
+			key = "bt_name:" .. dev.address,
 			flex = 1,
 			min_width = 0,
-			align = "center",
-			gap = 8,
-			a11y_label = name .. ", disconnect",
-			tooltip = disconnect_label,
-			on_press = ui.action("disconnect_device", { address = dev.address }),
-		}, {
-			ui.icon({
-				key = "bt_icon:" .. dev.address,
-				glyph = Panel.device_icon(dev),
-				size = 15,
-				color = "accent.fg",
-			}),
-			ui.col({ flex = 1, min_width = 0, gap = 1 }, {
-				ui.text(name, {
-					font_size = 12,
-					font_weight = "semibold",
-					color = "accent.fg",
-					ellipsize = true,
-				}),
-				ui.text(subtitle, {
-					font_size = 10,
-					color = "text.muted",
-					ellipsize = true,
-				}),
-			}),
+			font_size = 13,
+			font_weight = "semibold",
+			color = "text.strong",
+			wrap = true,
 		}),
-	}
+	})
 
-	local batt = battery_badge(dev)
+	local action_children: { ViewNode } = {}
+	local batt = battery_inline(dev)
 	if batt ~= nil then
-		table.insert(top_children, batt)
+		table.insert(action_children, batt)
 	end
-
+	table.insert(action_children, ui.spacer(1))
 	table.insert(
-		top_children,
+		action_children,
 		ui.button({
 			key = "bt_disconnect:" .. dev.address,
 			label = "Disconnect",
 			a11y_label = disconnect_label,
-			variant = "ghost",
-			padding = { h = 8 },
+			variant = "default",
+			height = 30,
+			padding = { h = 10 },
 			on_press = ui.action("disconnect_device", { address = dev.address }),
 		})
 	)
-	table.insert(top_children, options_button(dev, name, is_expanded))
+	table.insert(action_children, options_button(dev, name, is_expanded))
 
+	local actions_w = math.max(120, row_w - 2 * DEVICE_ROW_PAD_X)
 	local col_children: { ViewNode } = {
-		ui.row({ align = "center", gap = 6 }, top_children),
+		identity_row,
+		ui.row({
+			align = "center",
+			gap = 6,
+			padding = { left = DEVICE_PRIMARY_PAD_X },
+		}, action_children),
 	}
 	if is_expanded then
 		table.insert(col_children, ui.separator({}))
-		table.insert(col_children, build_secondary_actions(state, dev, name))
+		table.insert(col_children, build_secondary_actions(state, dev, name, actions_w))
 	end
 
 	return ui.col({
 		key = "bt_dev_connected:" .. dev.address,
 		width = row_w,
-		gap = 4,
-		padding = { v = 7, h = 10 },
-		bg = "accent.bg",
-		border_color = "accent",
-		border_width = 1,
-		radius = 6,
+		gap = 6,
+		padding = { v = DEVICE_ROW_PAD_Y, h = DEVICE_ROW_PAD_X },
 	}, col_children)
 end
 
@@ -543,76 +594,82 @@ local function build_paired_row(state: BluetoothState, dev: BluetoothDevice, row
 	local name = Panel.device_display_name(dev)
 	local connect_label = "Connect to " .. name
 	local is_expanded = state.expanded_address == dev.address or state.confirm_forget_address == dev.address
-	local base_sub = if dev.address ~= "" and dev.address ~= name then dev.address else "Paired"
-	local subtitle = if dev.trusted then (base_sub .. " · Trusted") else base_sub
 
-	local top_children: { ViewNode } = {
-		ui.row({
-			key = "bt_primary:" .. dev.address,
+	local identity_row = ui.row({
+		key = "bt_primary:" .. dev.address,
+		align = "center",
+		gap = DEVICE_ICON_GAP,
+		padding = { v = 2, h = DEVICE_PRIMARY_PAD_X },
+		radius = 4,
+		hover_bg = "hover",
+		a11y_label = name .. ", connect",
+		tooltip = connect_label,
+		on_press = ui.action("connect_device", { address = dev.address }),
+	}, {
+		ui.icon({
+			key = "bt_icon:" .. dev.address,
+			glyph = Panel.device_icon_name(dev),
+			size = DEVICE_ICON_SIZE,
+			color = "text.base",
+		}),
+		ui.text(name, {
+			key = "bt_name:" .. dev.address,
 			flex = 1,
 			min_width = 0,
-			align = "center",
-			gap = 8,
-			a11y_label = name .. ", connect",
-			tooltip = connect_label,
-			on_press = ui.action("connect_device", { address = dev.address }),
-		}, {
-			ui.icon({
-				key = "bt_icon:" .. dev.address,
-				glyph = Panel.device_icon(dev),
-				size = 15,
-			}),
-			ui.col({ flex = 1, min_width = 0, gap = 1 }, {
-				ui.text(name, {
-					font_size = 12,
-					font_weight = "normal",
-					ellipsize = true,
-				}),
-				ui.text(subtitle, {
-					font_size = 10,
-					color = "text.muted",
-					ellipsize = true,
-				}),
-			}),
+			font_size = 13,
+			font_weight = "medium",
+			color = "text.strong",
+			wrap = true,
 		}),
-	}
+	})
 
-	local batt = battery_badge(dev)
+	local action_children: { ViewNode } = {}
+	local batt = battery_inline(dev)
 	if batt ~= nil then
-		table.insert(top_children, batt)
+		table.insert(action_children, batt)
+	elseif dev.trusted then
+		table.insert(
+			action_children,
+			ui.text("Trusted", {
+				font_size = 11.5,
+				color = "text.base",
+			})
+		)
 	end
-
+	table.insert(action_children, ui.spacer(1))
 	table.insert(
-		top_children,
+		action_children,
 		ui.button({
 			key = "bt_connect:" .. dev.address,
 			label = "Connect",
 			a11y_label = connect_label,
-			variant = "ghost",
-			padding = { h = 8 },
+			variant = "default",
+			height = 30,
+			padding = { h = 10 },
 			on_press = ui.action("connect_device", { address = dev.address }),
 		})
 	)
-	table.insert(top_children, options_button(dev, name, is_expanded))
+	table.insert(action_children, options_button(dev, name, is_expanded))
 
+	local actions_w = math.max(120, row_w - 2 * DEVICE_ROW_PAD_X)
 	local col_children: { ViewNode } = {
-		ui.row({ align = "center", gap = 6 }, top_children),
+		identity_row,
+		ui.row({
+			align = "center",
+			gap = 6,
+			padding = { left = DEVICE_PRIMARY_PAD_X },
+		}, action_children),
 	}
 	if is_expanded then
 		table.insert(col_children, ui.separator({}))
-		table.insert(col_children, build_secondary_actions(state, dev, name))
+		table.insert(col_children, build_secondary_actions(state, dev, name, actions_w))
 	end
 
 	return ui.col({
 		key = "bt_dev_paired:" .. dev.address,
 		width = row_w,
-		gap = 4,
-		padding = { v = 7, h = 10 },
-		bg = "surface.raised",
-		border_color = "border.muted",
-		border_width = 1,
-		radius = 6,
-		hover_bg = "hover",
+		gap = 6,
+		padding = { v = DEVICE_ROW_PAD_Y, h = DEVICE_ROW_PAD_X },
 	}, col_children)
 end
 
@@ -620,97 +677,192 @@ local function build_available_row(dev: BluetoothDevice, row_w: number): ViewNod
 	local name = Panel.device_display_name(dev)
 	local pair_label = "Pair and connect to " .. name
 	local rssi_text = Panel.rssi_label(dev.rssi)
-	local meta_parts: { string } = {}
-	if dev.address ~= "" and dev.address ~= name then
-		table.insert(meta_parts, dev.address)
+	local address_text = if dev.address ~= "" and dev.address ~= name then dev.address else ""
+
+	local meta_children: { ViewNode } = {}
+	if address_text ~= "" then
+		table.insert(
+			meta_children,
+			ui.text(address_text, {
+				key = "bt_meta:" .. dev.address,
+				min_width = 0,
+				font_size = 11,
+				color = "text.base",
+				ellipsize = true,
+			})
+		)
 	end
 	if rssi_text ~= nil then
-		table.insert(meta_parts, rssi_text)
+		if #meta_children > 0 then
+			table.insert(
+				meta_children,
+				ui.text("·", {
+					font_size = 11,
+					color = "text.base",
+				})
+			)
+		end
+		table.insert(
+			meta_children,
+			ui.icon({
+				key = "bt_rssi_icon:" .. dev.address,
+				glyph = "wifi",
+				size = 12,
+				color = "text.base",
+			})
+		)
+		table.insert(
+			meta_children,
+			ui.text(rssi_text, {
+				key = "bt_rssi:" .. dev.address,
+				font_size = 11,
+				color = "text.base",
+			})
+		)
 	end
-	local meta = if #meta_parts > 0 then table.concat(meta_parts, " · ") else "Nearby device"
+	if #meta_children == 0 then
+		table.insert(
+			meta_children,
+			ui.text("Nearby device", {
+				key = "bt_meta:" .. dev.address,
+				min_width = 0,
+				font_size = 11,
+				color = "text.base",
+				ellipsize = true,
+			})
+		)
+	end
 
-	return ui.row({
-		key = "bt_dev_available:" .. dev.address,
-		width = row_w,
+	local identity_row = ui.row({
+		key = "bt_primary:" .. dev.address,
 		align = "center",
-		gap = 8,
-		padding = { v = 7, h = 10 },
-		bg = "surface.raised",
-		border_color = "border.muted",
-		border_width = 1,
-		radius = 6,
+		gap = DEVICE_ICON_GAP,
+		padding = { v = 2, h = DEVICE_PRIMARY_PAD_X },
+		radius = 4,
 		hover_bg = "hover",
+		a11y_label = name .. ", pair and connect",
+		tooltip = pair_label,
+		on_press = ui.action("pair_device", { address = dev.address }),
 	}, {
-		ui.row({
-			key = "bt_primary:" .. dev.address,
+		ui.icon({
+			key = "bt_icon:" .. dev.address,
+			glyph = Panel.device_icon_name(dev),
+			size = DEVICE_ICON_SIZE,
+			color = "text.base",
+		}),
+		ui.text(name, {
+			key = "bt_name:" .. dev.address,
 			flex = 1,
 			min_width = 0,
+			font_size = 13,
+			font_weight = "medium",
+			color = "text.strong",
+			wrap = true,
+		}),
+	})
+
+	return ui.col({
+		key = "bt_dev_available:" .. dev.address,
+		width = row_w,
+		gap = 6,
+		padding = { v = DEVICE_ROW_PAD_Y, h = DEVICE_ROW_PAD_X },
+	}, {
+		identity_row,
+		ui.row({
 			align = "center",
 			gap = 8,
-			a11y_label = name .. ", pair and connect",
-			tooltip = pair_label,
-			on_press = ui.action("pair_device", { address = dev.address }),
+			padding = { left = DEVICE_PRIMARY_PAD_X },
 		}, {
-			ui.icon({
-				key = "bt_icon:" .. dev.address,
-				glyph = Panel.device_icon(dev),
-				size = 15,
-				color = "text.muted",
-			}),
-			ui.col({ flex = 1, min_width = 0, gap = 1 }, {
-				ui.text(name, {
-					font_size = 12,
-					font_weight = "normal",
-					ellipsize = true,
-				}),
-				ui.text(meta, {
-					key = "bt_meta:" .. dev.address,
-					font_size = 10,
-					color = "text.muted",
-					ellipsize = true,
-				}),
+			ui.row({
+				flex = 1,
+				min_width = 0,
+				align = "center",
+				gap = 4,
+			}, meta_children),
+			ui.button({
+				key = "bt_pair:" .. dev.address,
+				label = "Pair",
+				variant = "primary",
+				height = 30,
+				padding = { h = 10 },
+				a11y_label = pair_label,
+				tooltip = pair_label,
+				on_press = ui.action("pair_device", { address = dev.address }),
 			}),
 		}),
-		ui.button({
-			key = "bt_pair:" .. dev.address,
-			label = "Pair",
-			variant = "primary",
-			padding = { h = 8 },
-			a11y_label = pair_label,
-			tooltip = pair_label,
-			on_press = ui.action("pair_device", { address = dev.address }),
+	})
+end
+
+local function disclosure_header(
+	key: string,
+	width: number,
+	title: string,
+	summary: string,
+	expanded: boolean,
+	corners: { number },
+	action: string
+): ViewNode
+	return ui.row({
+		key = key,
+		width = width,
+		height = 38,
+		align = "center",
+		gap = 8,
+		padding = { v = 8, h = DEVICE_ROW_PAD_X },
+		corners = corners,
+		hover_bg = "hover",
+		a11y_label = string.format("%s %s, %s", if expanded then "Collapse" else "Expand", title, summary),
+		on_press = action,
+	}, {
+		ui.text(title, {
+			font_size = 13,
+			font_weight = "semibold",
+			color = "text.strong",
+		}),
+		ui.spacer(1),
+		ui.text(summary, {
+			key = key .. "_summary",
+			font_size = 12,
+			color = "text.base",
+			ellipsize = true,
+			min_width = 0,
+		}),
+		ui.icon({
+			key = key .. "_chevron",
+			glyph = if expanded then "chevron-down" else "chevron-right",
+			size = 14,
+			color = "text.base",
 		}),
 	})
 end
 
 function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
-	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 322
+	local raw_width = if type(panel_ctx.width) == "number" and panel_ctx.width > 0 then panel_ctx.width else 320
 	local inner_width = math.max(220, raw_width)
 	local raw_max_h = if type(panel_ctx.max_height) == "number" and panel_ctx.max_height > 0
 		then panel_ctx.max_height
 		else 520
+	local font_scale = if type(panel_ctx.font_scale) == "number" and panel_ctx.font_scale > 0
+		then panel_ctx.font_scale
+		else 1.0
 	local reduce_motion = panel_ctx.reduce_motion == true
-	local scroll_max_h = math.max(200, raw_max_h - 148)
-	local row_width = math.max(160, inner_width - 8)
+	local card_inner_w = math.max(160, inner_width - 2)
+	local hero_h = math.max(34, 4 + 19 * font_scale)
+	local discovery_h = math.max(34, 4 + 16 * font_scale)
+	local footer_btn_h = 12 + 17 * font_scale
+	local chrome_h = math.ceil(62 + hero_h + discovery_h + footer_btn_h + 4)
+	local scroll_max_h = math.max(160, raw_max_h - chrome_h)
 
 	local adapter = Panel.default_adapter(state)
 	local has_adapter = state.available and adapter ~= nil
 	local powered = has_adapter and adapter ~= nil and adapter.powered
 	local discovering = powered and adapter ~= nil and adapter.discovering
 	local connected, paired, available = Panel.categorize_devices(state)
-	local glyph, glyph_color = Panel.bar_glyph(state, #connected)
 
-	local hero_title = if adapter ~= nil and adapter.alias ~= "" then adapter.alias else "Bluetooth"
-	local hero_subtitle: string
-	if not has_adapter then
-		hero_subtitle = "Unavailable"
-	elseif not powered then
-		hero_subtitle = "Off"
-	elseif #connected > 0 then
-		hero_subtitle = string.format("%d connected", #connected)
-	else
-		hero_subtitle = "Ready"
-	end
+	local adapter_tooltip = if adapter ~= nil and adapter.alias ~= ""
+		then adapter.alias
+		elseif has_adapter then "Bluetooth"
+		else "Bluetooth · Unavailable"
 
 	local power_toggle: ViewNode? = nil
 	if has_adapter then
@@ -719,7 +871,7 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 			label = "",
 			a11y_label = "Bluetooth power",
 			width = 44,
-			padding = { h = 4 },
+			padding = { h = 0 },
 			gap = 0,
 			tooltip = if powered then "Turn Bluetooth off" else "Turn Bluetooth on",
 			checked = powered,
@@ -727,23 +879,51 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 		})
 	end
 
+	local header_children: { ViewNode } = {
+		ui.row({
+			key = "bt_hero_identity",
+			flex = 1,
+			min_width = 0,
+			align = "center",
+			gap = 10,
+			tooltip = adapter_tooltip,
+		}, {
+			ui.icon({
+				key = "bt_hero_icon",
+				glyph = if powered then "bluetooth" else "bluetooth-off",
+				size = 18,
+				color = if powered then "accent.fg" else "text.base",
+			}),
+			ui.text("Bluetooth", {
+				key = "bt_hero_title",
+				flex = 1,
+				min_width = 0,
+				font_size = 15,
+				font_weight = "semibold",
+				color = "text.strong",
+				ellipsize = true,
+			}),
+		}),
+	}
+	if power_toggle ~= nil then
+		table.insert(header_children, power_toggle)
+	end
+
 	local root_children: { ViewNode } = {
-		ui.panel_hero({
+		ui.row({
 			key = "bt_hero",
 			width = inner_width,
-			icon = glyph,
-			icon_size = 20,
-			title = hero_title,
-			subtitle = hero_subtitle,
-			color = if powered then glyph_color else nil,
-			trailing = power_toggle,
-		}),
+			align = "center",
+			justify = "space-between",
+			gap = 8,
+			padding = { v = 2, h = 0 },
+		}, header_children),
+		ui.separator({ width = inner_width }),
 	}
 
 	if powered then
-		local scan_variant: ButtonVariant = if discovering then "primary" else "ghost"
-		local scan_rotate: LoopRotateSpec? = if discovering and not reduce_motion
-			then { period = 1.4, fps = 30 }
+		local scan_pulse: LoopOpacitySpec? = if discovering and not reduce_motion
+			then { period = 1.4, low = 0.82, high = 1.0 }
 			else nil
 
 		table.insert(
@@ -754,54 +934,36 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 				align = "center",
 				justify = "space-between",
 				gap = 8,
-				padding = { v = 6, h = 10 },
-				bg = "surface.raised",
-				border_color = if discovering then "accent" else "border.muted",
-				border_width = 1,
-				radius = 6,
+				padding = { v = 2, h = 0 },
 			}, {
-				ui.row({ flex = 1, min_width = 0, align = "center", gap = 6 }, {
+				ui.row({ flex = 1, min_width = 0, align = "center", gap = 8 }, {
 					ui.icon({
 						key = "bt_scan_indicator",
-						glyph = if discovering then "󰑐" else "󰍉",
-						size = 14,
-						color = if discovering then "accent" else "text.muted",
-						loop_rotate = scan_rotate,
+						glyph = if discovering then "󰀂" else "search",
+						size = 16,
+						color = if discovering then "accent.fg" else "text.base",
+						loop_opacity = scan_pulse,
 					}),
-					ui.text(if discovering then "Scanning for nearby devices…" else "Discovery idle", {
+					ui.text(if discovering then "Scanning nearby..." else "Discovery idle", {
 						key = "bt_discovery_label",
-						font_size = 11,
-						color = if discovering then "text.strong" else "text.muted",
+						flex = 1,
+						min_width = 0,
+						font_size = 12.5,
+						color = "text.base",
 						ellipsize = true,
 					}),
 				}),
 				ui.button({
 					key = "bt_scan_btn",
 					label = if discovering then "Stop" else "Scan",
-					variant = scan_variant,
-					active = discovering,
-					padding = { h = 10 },
+					variant = "default",
+					height = 30,
+					padding = { h = 12 },
 					tooltip = if discovering then "Stop scanning" else "Scan for nearby devices",
 					on_press = "toggle_scan",
 				}),
 			})
 		)
-	end
-
-	if discovering then
-		table.insert(
-			root_children,
-			ui.progress({
-				key = "bt_scan_progress",
-				width = inner_width,
-				fraction = 0.35,
-				pulsing = not reduce_motion,
-				height = 3,
-				color = "accent",
-			})
-		)
-	else
-		table.insert(root_children, ui.separator({ width = inner_width }))
 	end
 
 	if type(state.status_message) == "string" and state.status_message ~= "" then
@@ -818,18 +980,49 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 				border_width = 1,
 				radius = 6,
 			}, {
-				ui.icon({ glyph = "󰀦", size = 13, color = "urgent" }),
+				ui.icon({ glyph = "warning", size = 14, color = "warning" }),
 				ui.text(state.status_message, {
 					key = "bt_status_message",
 					flex = 1,
 					min_width = 0,
-					font_size = 11,
+					font_size = 11.5,
 					color = "text.strong",
 					wrap = true,
 				}),
 			})
 		)
 	end
+
+	local footer = ui.col({
+		key = "bt_footer",
+		width = inner_width,
+		gap = 12,
+	}, {
+		ui.separator({ width = inner_width }),
+		ui.row({
+			key = "bt_settings_btn",
+			width = inner_width,
+			align = "center",
+			gap = 8,
+			padding = { v = 6, h = 2 },
+			radius = 6,
+			hover_bg = "hover",
+			a11y_label = "Bluetooth settings",
+			tooltip = "Open Bluetooth settings",
+			on_press = "open_settings",
+		}, {
+			ui.icon({
+				glyph = "settings",
+				size = 15,
+				color = "accent.fg",
+			}),
+			ui.text("Bluetooth settings", {
+				font_size = 13,
+				font_weight = "medium",
+				color = "accent.fg",
+			}),
+		}),
+	})
 
 	if not has_adapter then
 		table.insert(
@@ -842,28 +1035,29 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 				padding = { v = 24, h = 16 },
 				gap = 6,
 				bg = "surface.raised",
-				border_color = "border.muted",
+				border_color = "border.subtle",
 				border_width = 1,
-				radius = 6,
+				radius = CARD_RADIUS,
 			}, {
-				ui.icon({ glyph = "󰂲", size = 24, color = "text.muted" }),
+				ui.icon({ glyph = "bluetooth-off", size = 24, color = "text.base" }),
 				ui.text("Bluetooth unavailable", {
 					font_size = 13,
 					font_weight = "semibold",
 					color = "text.strong",
 				}),
 				ui.text("No Bluetooth adapter or BlueZ service detected.", {
-					font_size = 11,
-					color = "text.muted",
+					font_size = 11.5,
+					color = "text.base",
 					wrap = true,
 					align = "center",
 				}),
 			})
 		)
+		table.insert(root_children, footer)
 		return ui.col({
 			key = "bt_panel_root",
 			width = inner_width,
-			gap = 10,
+			gap = 12,
 			on_key = "panel_key",
 		}, root_children)
 	end
@@ -879,19 +1073,19 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 				padding = { v = 24, h = 16 },
 				gap = 8,
 				bg = "surface.raised",
-				border_color = "border.muted",
+				border_color = "border.subtle",
 				border_width = 1,
-				radius = 6,
+				radius = CARD_RADIUS,
 			}, {
-				ui.icon({ glyph = "󰂲", size = 24, color = "text.muted" }),
+				ui.icon({ glyph = "bluetooth-off", size = 24, color = "text.base" }),
 				ui.text("Bluetooth is off", {
 					font_size = 13,
 					font_weight = "semibold",
 					color = "text.strong",
 				}),
 				ui.text("Turn on Bluetooth to connect to paired or nearby devices.", {
-					font_size = 11,
-					color = "text.muted",
+					font_size = 11.5,
+					color = "text.base",
 					wrap = true,
 					align = "center",
 				}),
@@ -905,10 +1099,11 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 				}),
 			})
 		)
+		table.insert(root_children, footer)
 		return ui.col({
 			key = "bt_panel_root",
 			width = inner_width,
-			gap = 10,
+			gap = 12,
 			on_key = "panel_key",
 		}, root_children)
 	end
@@ -916,69 +1111,146 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 	local list_children: { ViewNode } = {}
 
 	if #connected > 0 then
-		local sec: { ViewNode } = {
-			ui.section_header({
-				width = row_width,
-				title = "Connected",
-				trailing = ui.text(tostring(#connected), { font_size = 11, color = "text.muted" }),
-			}),
-		}
-		for _, dev in ipairs(connected) do
-			table.insert(sec, build_connected_row(state, dev, row_width))
-		end
-		table.insert(list_children, ui.col({ key = "bt_connected_section", width = row_width, gap = 6 }, sec))
-	end
-
-	if #paired > 0 then
-		local sec: { ViewNode } = {}
-		if #connected > 0 then
-			table.insert(sec, ui.separator({ width = row_width }))
-		end
-		table.insert(
-			sec,
-			ui.section_header({
-				width = row_width,
-				title = "Paired",
-				trailing = ui.text(tostring(#paired), { font_size = 11, color = "text.muted" }),
-			})
-		)
-		for _, dev in ipairs(paired) do
-			table.insert(sec, build_paired_row(state, dev, row_width))
-		end
-		table.insert(list_children, ui.col({ key = "bt_paired_section", width = row_width, gap = 6 }, sec))
-	end
-
-	if discovering or #available > 0 then
-		local sec: { ViewNode } = {}
-		if #connected > 0 or #paired > 0 then
-			table.insert(sec, ui.separator({ width = row_width }))
-		end
-		table.insert(
-			sec,
-			ui.section_header({
-				width = row_width,
-				title = "Available",
-				trailing = ui.text(tostring(#available), {
-					font_size = 11,
-					color = "text.muted",
-				}),
-			})
-		)
-		if #available > 0 then
-			for _, dev in ipairs(available) do
-				table.insert(sec, build_available_row(dev, row_width))
+		local card_rows: { ViewNode } = {}
+		for idx, dev in ipairs(connected) do
+			if idx > 1 then
+				table.insert(card_rows, ui.separator({ width = card_inner_w }))
 			end
-		else
-			table.insert(
-				sec,
-				ui.text("No nearby devices yet", {
-					key = "bt_scanning_hint",
-					font_size = 11,
-					color = "text.muted",
-				})
-			)
+			table.insert(card_rows, build_connected_row(state, dev, card_inner_w))
 		end
-		table.insert(list_children, ui.col({ key = "bt_available_section", width = row_width, gap = 6 }, sec))
+		table.insert(
+			list_children,
+			ui.col({ width = inner_width, gap = 8 }, {
+				ui.text(string.format("CONNECTED · %d", #connected), {
+					key = "bt_connected_header",
+					font_size = 11,
+					font_weight = "bold",
+					color = "text.base",
+				}),
+				ui.col({
+					key = "bt_connected_section",
+					width = inner_width,
+					gap = 0,
+					padding = 1,
+					bg = "surface.raised",
+					border_color = "border.subtle",
+					border_width = 1,
+					radius = CARD_RADIUS,
+					clip = true,
+				}, card_rows),
+			})
+		)
+	end
+
+	local has_paired_row = #paired > 0
+	local has_available_row = discovering or #available > 0
+
+	if has_paired_row or has_available_row then
+		local disc_rows: { ViewNode } = {}
+
+		local inner_r = CARD_RADIUS - 1
+		if has_paired_row then
+			local paired_summary = if #paired == 1
+				then Panel.device_display_name(paired[1])
+				else string.format("%d paired", #paired)
+			local paired_bottom_r = if (not state.paired_expanded and not has_available_row) then inner_r else 0
+			table.insert(
+				disc_rows,
+				disclosure_header(
+					"bt_paired_disclosure",
+					card_inner_w,
+					"Paired",
+					paired_summary,
+					state.paired_expanded,
+					{ inner_r, inner_r, paired_bottom_r, paired_bottom_r },
+					"toggle_paired_section"
+				)
+			)
+			if state.paired_expanded then
+				local paired_content: { ViewNode } = {}
+				for idx, dev in ipairs(paired) do
+					if idx > 1 then
+						table.insert(paired_content, ui.separator({ width = card_inner_w }))
+					end
+					table.insert(paired_content, build_paired_row(state, dev, card_inner_w))
+				end
+				table.insert(disc_rows, ui.separator({ width = card_inner_w }))
+				table.insert(
+					disc_rows,
+					ui.col({ key = "bt_paired_section", width = card_inner_w, gap = 0 }, paired_content)
+				)
+			end
+		end
+
+		if has_paired_row and has_available_row then
+			table.insert(disc_rows, ui.separator({ width = card_inner_w }))
+		end
+
+		if has_available_row then
+			local available_summary = if #available == 0
+				then (if discovering then "Searching..." else "None")
+				else string.format("%d nearby", #available)
+			local avail_top_r = if has_paired_row then 0 else inner_r
+			local avail_bottom_r = if state.available_expanded then 0 else inner_r
+			table.insert(
+				disc_rows,
+				disclosure_header(
+					"bt_available_disclosure",
+					card_inner_w,
+					"Available",
+					available_summary,
+					state.available_expanded,
+					{ avail_top_r, avail_top_r, avail_bottom_r, avail_bottom_r },
+					"toggle_available_section"
+				)
+			)
+			if state.available_expanded then
+				table.insert(disc_rows, ui.separator({ width = card_inner_w }))
+				if #available > 0 then
+					local avail_content: { ViewNode } = {}
+					for idx, dev in ipairs(available) do
+						if idx > 1 then
+							table.insert(avail_content, ui.separator({ width = card_inner_w }))
+						end
+						table.insert(avail_content, build_available_row(dev, card_inner_w))
+					end
+					table.insert(
+						disc_rows,
+						ui.col({ key = "bt_available_section", width = card_inner_w, gap = 0 }, avail_content)
+					)
+				else
+					table.insert(
+						disc_rows,
+						ui.col({
+							key = "bt_available_section",
+							width = card_inner_w,
+							padding = { v = 10, h = DEVICE_ROW_PAD_X },
+						}, {
+							ui.text("No nearby devices yet", {
+								key = "bt_scanning_hint",
+								font_size = 11.5,
+								color = "text.base",
+							}),
+						})
+					)
+				end
+			end
+		end
+
+		table.insert(
+			list_children,
+			ui.col({
+				key = "bt_disclosures_card",
+				width = inner_width,
+				gap = 0,
+				padding = 1,
+				bg = "surface.raised",
+				border_color = "border.subtle",
+				border_width = 1,
+				radius = CARD_RADIUS,
+				clip = true,
+			}, disc_rows)
+		)
 	end
 
 	if #list_children == 0 then
@@ -986,8 +1258,8 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 			list_children,
 			ui.text("No Bluetooth devices found. Click Scan to search nearby.", {
 				key = "bt_empty_devices",
-				font_size = 11,
-				color = "text.muted",
+				font_size = 11.5,
+				color = "text.base",
 				wrap = true,
 			})
 		)
@@ -1001,15 +1273,15 @@ function Panel.render(state: BluetoothState, panel_ctx: PanelCtx): ViewNode
 			axis = "vertical",
 			max_height = scroll_max_h,
 			clip = true,
-			gap = 10,
-			padding = { right = 4 },
+			gap = 12,
 		}, list_children)
 	)
+	table.insert(root_children, footer)
 
 	return ui.col({
 		key = "bt_panel_root",
 		width = inner_width,
-		gap = 10,
+		gap = 12,
 		on_key = "panel_key",
 	}, root_children)
 end
