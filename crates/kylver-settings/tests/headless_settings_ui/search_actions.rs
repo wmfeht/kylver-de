@@ -54,9 +54,9 @@ fn verify_parent_flow(rt: &mut Panel, flow: ParentFlow) {
     let _ = step_expect_frame(rt, flow.query);
     assert!(
         has_key(rt, flow.result_key)
-            && has_key(rt, flow.parent_switch)
+            && !has_key(rt, flow.parent_switch)
             && has_text_containing(rt, flow.reason_needle),
-        "expected result, parent switch, and reason for `{}`",
+        "expected result without page body underneath, and prerequisite reason for `{}`",
         flow.query
     );
 
@@ -88,21 +88,21 @@ fn dependent_queries_expose_parent_and_focus_parent_without_enabling() {
             query: "drag",
             result_key: "settings-search-result-input-touchpad-tap-and-drag",
             parent_switch: "settings-switch-input-touchpad-tap",
-            reason_needle: "Requires Tap-to-Click (Off)",
+            reason_needle: "Requires Tap-to-Click",
         },
         ParentFlow {
             page: SettingsPage::Launcher,
             query: "custom",
             result_key: "settings-search-result-launcher-top-inset-custom",
             parent_switch: "settings-switch-launcher-top-inset-auto",
-            reason_needle: "Requires Automatic top inset from bar (On)",
+            reason_needle: "Requires Automatic top inset from bar",
         },
         ParentFlow {
             page: SettingsPage::Bar,
             query: "margin",
             result_key: "settings-search-result-bar-floating-mx",
             parent_switch: "settings-switch-bar-floating",
-            reason_needle: "Requires Floating bar (Off)",
+            reason_needle: "Requires Floating bar",
         },
     ];
     for flow in cases {
@@ -209,12 +209,16 @@ fn tiling_query_surfaces_windows_layout_picker_with_current_value() {
     let _ = step_expect_frame(&mut rt, "tiling query on Windows");
     assert!(
         has_key(&rt, "settings-search-result-windows-window-layout")
-            && has_text_containing(&rt, "Windows & Workspaces \u{00B7} Layout")
-            && has_key(&rt, "settings-row-windows-window-layout")
-            && has_key(&rt, "windows-layout-preview")
+            && has_text_containing(&rt, "Windows & Workspaces \u{203A} Layout")
+            && !has_key(&rt, "settings-row-windows-window-layout")
+            && !has_key(&rt, "windows-layout-preview")
     );
     click_key(&mut rt, "settings-search-result-windows-window-layout");
     assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Windows);
+    assert!(
+        has_key(&rt, "settings-row-windows-window-layout")
+            && has_key(&rt, "windows-layout-preview")
+    );
     assert_eq!(
         focused_key(&rt).as_deref(),
         Some("settings-choice-windows-active-layout-toggle")
@@ -258,8 +262,8 @@ fn peak_query_with_hdr_off_stays_discoverable_with_prerequisite_and_toml_guidanc
     let _ = step_expect_frame(&mut rt, "peak query on HDR-capable DP-1 with HDR off");
     assert!(
         has_key(&rt, "settings-search-result-hdr-open-config-DP-1")
-            && has_key(&rt, "settings-row-hdr-open-config-DP-1")
-            && has_key(&rt, "displays-hdr-toggle-DP-1")
+            && !has_key(&rt, "settings-row-hdr-open-config-DP-1")
+            && !has_key(&rt, "displays-hdr-toggle-DP-1")
     );
     assert!(has_text_containing(&rt, "hdr.toml"));
     assert!(rt.inspect_state(|s| !pages::displays::matches_search(s, "autohdr")));
@@ -278,8 +282,9 @@ fn peak_query_with_hdr_off_stays_discoverable_with_prerequisite_and_toml_guidanc
     });
     let _ = step_expect_frame(&mut rt, "peak query on non-HDR eDP-1");
     assert!(
-        has_key(&rt, "settings-row-hdr-open-config-eDP-1")
-            && has_key(&rt, "settings-row-hdr-force-capable-eDP-1")
+        has_key(&rt, "settings-search-result-hdr-open-config-eDP-1")
+            && !has_key(&rt, "settings-row-hdr-open-config-eDP-1")
+            && !has_key(&rt, "settings-row-hdr-force-capable-eDP-1")
             && has_text_containing(&rt, "EDID override")
     );
     let non_hdr_results =

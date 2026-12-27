@@ -263,6 +263,11 @@ fn setup_per_monitor_ui() -> (Arc<InMemorySettingsHost>, Panel) {
         s.search_query.replace_text("wallpaper");
         true
     });
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Appearance)));
+    let _ = rt.update_state(|s, _| {
+        s.search_query.clear();
+        true
+    });
     step_expect_frame(&mut rt, "per monitor default");
     (host, rt)
 }
@@ -437,9 +442,23 @@ fn appearance_per_monitor_uses_default_and_customize_preserves_other_displays() 
     assert!(has_text(&els, "Custom override"));
     assert!(!find_key(&els, "appearance-wallpaper-clear").disabled);
 
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "appearance-wallpaper-fit-3");
+        true
+    });
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(&mut rt, "scroll wallpaper fit into view");
     click_control(&mut rt, "appearance-wallpaper-fit-3", "eDP-1 Center");
     assert_after_edp_customize(&host);
 
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in("settings-page-scroll", "appearance-wallpaper-clear");
+        true
+    });
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(&mut rt, "scroll wallpaper clear into view");
     click_control(&mut rt, "appearance-wallpaper-clear", "revert eDP-1");
     assert!(has_text(&live_elements(&rt), "Uses default"));
     assert_eq!(host.theme_snapshot().wallpaper_config.outputs.len(), 1);

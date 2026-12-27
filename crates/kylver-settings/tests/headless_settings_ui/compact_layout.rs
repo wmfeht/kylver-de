@@ -451,3 +451,69 @@ fn issue_352_compact_sidebar_collapses_and_restores_with_active_nav_visible() {
         rt.runtime().live_only_warnings()
     );
 }
+
+#[test]
+fn issue_613_compact_and_desktop_search_breakpoints() {
+    for (w, h) in [(MIN_WIDTH, MIN_HEIGHT), (879.0, 640.0)] {
+        let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (w, h));
+        let _ = rt.update_state(|s, _| {
+            s.search_query.replace_text("drag");
+            true
+        });
+        let ctx = format!("compact search {w}x{h}");
+        step_expect_frame(&mut rt, &ctx);
+        let els = rt.runtime().elements();
+        assert!(rt.runtime().find("settings-rail").is_none(), "{ctx}");
+        assert!(
+            rt.runtime().find("settings-search-compact-back").is_some(),
+            "{ctx}"
+        );
+        assert!(
+            els.iter()
+                .any(|el| el.text.as_deref() == Some("Search settings")),
+            "{ctx}: expected `Search settings` header"
+        );
+        let search_rect = find_el(&els, "settings-search").rect;
+        let viewport_rect = find_el(&els, "settings-page-scroll").rect;
+        let footer_rect = find_el(&els, "settings-search-footer").rect;
+        assert_below(viewport_rect, search_rect, &ctx);
+        assert_no_overlap(viewport_rect, footer_rect, &ctx);
+        assert!(
+            rt.runtime().find("settings-page-body-appearance").is_none(),
+            "{ctx}: page body must not appear under results"
+        );
+
+        click_control(&mut rt, "settings-search-compact-back", "compact Back");
+        assert!(rt.inspect_state(|s| s.search_query.text.is_empty()));
+        assert!(rt.runtime().find("settings-search-results").is_none());
+    }
+
+    for (w, h) in [(880.0, 640.0), (1440.0, 900.0)] {
+        let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (w, h));
+        let _ = rt.update_state(|s, _| {
+            s.search_query.replace_text("drag");
+            true
+        });
+        let ctx = format!("desktop search {w}x{h}");
+        step_expect_frame(&mut rt, &ctx);
+        let els = rt.runtime().elements();
+        assert!(rt.runtime().find("settings-rail").is_some(), "{ctx}");
+        assert!(
+            rt.runtime().find("settings-search-compact-back").is_none(),
+            "{ctx}"
+        );
+        assert!(
+            els.iter()
+                .any(|el| el.text.as_deref() == Some("Search results")),
+            "{ctx}: expected `Search results` header"
+        );
+        assert!(
+            rt.runtime().find("settings-search-footer").is_some(),
+            "{ctx}"
+        );
+        assert!(
+            rt.runtime().find("settings-page-body-appearance").is_none(),
+            "{ctx}: page body must not appear under results"
+        );
+    }
+}

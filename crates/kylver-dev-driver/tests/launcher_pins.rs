@@ -304,6 +304,23 @@ fn seed_cross_surface_pins(pins_path: &Path) {
         .expect("save pins.toml");
 }
 
+fn assert_search_hides_pin_rows(rt: &mut SettingsPanel) {
+    for (query, hidden_id) in [
+        ("firefox", "apps.firefox"),
+        ("app-10", "apps.app-10"),
+        ("unavailable", "apps.missing-tool"),
+    ] {
+        set_search(rt, query);
+        assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Launcher)));
+        assert!(
+            rt.runtime()
+                .presented(&format!("launcher-pin-{hidden_id}"))
+                .is_none()
+        );
+    }
+    set_search(rt, "");
+}
+
 #[test]
 fn settings_badges_match_captured_launcher_shortcuts_across_filter_reorder_reload_and_remove() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -314,72 +331,79 @@ fn settings_badges_match_captured_launcher_shortcuts_across_filter_reorder_reloa
 
     let mut rt = open_settings(&paths, tmp.path());
     assert_badges_match_captured_actions(&mut rt, &paths);
-
-    set_search(&mut rt, "firefox");
+    assert_search_hides_pin_rows(&mut rt);
     assert_eq!(
         row_ctrl_badge(&rt, "apps.firefox").as_deref(),
         Some("Ctrl+2")
     );
-    set_search(&mut rt, "app-10");
     assert_eq!(
         row_ctrl_badge(&rt, "apps.app-10").as_deref(),
         Some("Ctrl+0")
     );
-    set_search(&mut rt, "unavailable");
     assert!(
         row_texts(&rt, "apps.missing-tool")
             .iter()
             .any(|t| t == "Unavailable")
     );
     assert_eq!(row_ctrl_badge(&rt, "apps.missing-tool"), None);
-    set_search(&mut rt, "");
 
-    click_settings_key(&mut rt, &pin_move_down_key("apps.app-9"));
+    verify_pin_reorder_reload_and_remove(&mut rt, &paths, &pins_path);
+}
+
+fn verify_pin_reorder_reload_and_remove(
+    rt: &mut SettingsPanel,
+    paths: &ServicePaths,
+    pins_path: &std::path::Path,
+) {
+    click_settings_key(rt, &pin_move_down_key("apps.app-9"));
     assert_eq!(
         rt.inspect_state(|s| s.status_banner.clone()),
         Some("Moved App 9 to slot 11 of 11 (Ctrl+0)".to_owned())
     );
-    assert_eq!(row_ctrl_badge(&rt, "apps.app-9").as_deref(), Some("Ctrl+0"));
-    assert_eq!(
-        row_ctrl_badge(&rt, "apps.app-10").as_deref(),
-        Some("Ctrl+9")
-    );
-    assert_badges_match_captured_actions(&mut rt, &paths);
+    assert_eq!(row_ctrl_badge(rt, "apps.app-9").as_deref(), Some("Ctrl+0"));
+    assert_eq!(row_ctrl_badge(rt, "apps.app-10").as_deref(), Some("Ctrl+9"));
+    assert_badges_match_captured_actions(rt, paths);
 
-    click_settings_key(&mut rt, &pin_move_up_key("apps.app-9"));
+    click_settings_key(rt, &pin_move_up_key("apps.app-9"));
     assert_eq!(
         rt.inspect_state(|s| s.status_banner.clone()),
         Some("Moved App 9 to slot 10 of 11 (Ctrl+9)".to_owned())
     );
-    assert_badges_match_captured_actions(&mut rt, &paths);
+    assert_badges_match_captured_actions(rt, paths);
 
-    let mut disk = PinStore::load(&pins_path).expect("load pins");
+    let mut disk = PinStore::load(pins_path).expect("load pins");
     assert!(disk.move_up("apps.missing-tool"));
     assert!(disk.move_up("apps.missing-tool"));
     assert!(disk.move_up("apps.missing-tool"));
-    disk.save(&pins_path).expect("save reordered pins");
-    reload_settings(&mut rt);
-    assert_eq!(row_ctrl_badge(&rt, "apps.missing-tool"), None);
-    assert_eq!(row_ctrl_badge(&rt, "apps.foot").as_deref(), Some("Ctrl+1"));
+    disk.save(pins_path).expect("save reordered pins");
+    reload_settings(rt);
+    assert_eq!(row_ctrl_badge(rt, "apps.missing-tool"), None);
+    assert_eq!(row_ctrl_badge(rt, "apps.foot").as_deref(), Some("Ctrl+1"));
     assert_eq!(
-        row_ctrl_badge(&rt, "apps.firefox").as_deref(),
+        row_ctrl_badge(rt, "apps.firefox").as_deref(),
         Some("Ctrl+2")
     );
-    assert_badges_match_captured_actions(&mut rt, &paths);
+    assert_badges_match_captured_actions(rt, paths);
 
-    set_search(&mut rt, "firefox");
+    set_search(rt, "firefox");
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Launcher)));
+    assert!(
+        rt.runtime()
+            .presented("launcher-pin-apps.firefox")
+            .is_none()
+    );
+    set_search(rt, "");
     assert_eq!(
-        row_ctrl_badge(&rt, "apps.firefox").as_deref(),
+        row_ctrl_badge(rt, "apps.firefox").as_deref(),
         Some("Ctrl+2")
     );
-    set_search(&mut rt, "");
 
-    click_settings_key(&mut rt, "launcher-unpin-apps.foot");
+    click_settings_key(rt, "launcher-unpin-apps.foot");
     assert_eq!(
-        row_ctrl_badge(&rt, "apps.firefox").as_deref(),
+        row_ctrl_badge(rt, "apps.firefox").as_deref(),
         Some("Ctrl+1")
     );
-    assert_badges_match_captured_actions(&mut rt, &paths);
+    assert_badges_match_captured_actions(rt, paths);
 }
 
 #[test]

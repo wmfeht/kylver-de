@@ -160,8 +160,7 @@ impl SettingsState {
             return;
         }
         if !self.search_query.text.is_empty() {
-            self.search_query.clear();
-            tx.focus("settings-search", true);
+            self.clear_search_and_refocus(tx);
             return;
         }
         if self.page == crate::state::SettingsPage::Startup && self.startup.add_open {

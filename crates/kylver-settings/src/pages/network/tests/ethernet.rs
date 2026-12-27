@@ -15,7 +15,7 @@ use kylver_shell_core::CpuPanelRuntime;
 use super::super::active::{
     EthernetAction, EthernetSpecInput, ethernet_details_disclosure_id, ethernet_row_spec,
 };
-use super::{make_runtime, make_state};
+use super::make_state;
 use crate::state::{NetworkDeviceFailure, NetworkDevicePendingOp, SettingsState};
 
 fn wired_dev(iface: &str, state: u32, connected: bool, carrier: Option<bool>) -> NetworkDeviceInfo {
@@ -30,6 +30,27 @@ fn wired_dev(iface: &str, state: u32, connected: bool, carrier: Option<bool>) ->
         speed_mbps: carrier.and_then(|c| c.then_some(1000)),
         carrier,
     }
+}
+
+fn network_page_view(state: &SettingsState, _cx: &mut rune::Cx<SettingsState>) -> rune::El {
+    let mut menu_layer = Vec::new();
+    let content = crate::pages::network::build(state, &mut menu_layer);
+    rune::col()
+        .w_full()
+        .h_full()
+        .children(content)
+        .children(menu_layer)
+}
+
+fn make_page_runtime(state: SettingsState) -> CpuPanelRuntime<SettingsState> {
+    CpuPanelRuntime::new(
+        crate::APP_ID,
+        state,
+        network_page_view,
+        (crate::SETTINGS_WIDTH, crate::SETTINGS_HEIGHT),
+        1.0,
+    )
+    .expect("create network page runtime")
 }
 
 fn step_and_done(rt: &mut CpuPanelRuntime<SettingsState>) {
@@ -163,7 +184,7 @@ fn ethernet_row_spec_covers_connect_disconnect_guidance_progress_and_retry() {
 fn active_ethernet_renders_once_and_expands_details() {
     let (_host, mut state) = make_state();
     state.search_query.replace_text("ethernet");
-    let mut rt = make_runtime(state);
+    let mut rt = make_page_runtime(state);
     step_and_done(&mut rt);
 
     assert_eq!(count_text(&rt, "enp4s0"), 1);
@@ -189,7 +210,7 @@ fn active_ethernet_renders_once_and_expands_details() {
 fn ethernet_disconnect_failed_reconnect_and_retry_round_trip() {
     let (host, mut state) = make_state();
     state.search_query.replace_text("ethernet");
-    let mut rt = make_runtime(state);
+    let mut rt = make_page_runtime(state);
 
     let _ = rt.update_state(|s, _| {
         s.network_disconnect(Some("enp4s0"));
@@ -253,7 +274,7 @@ fn multiple_ethernet_adapters_render_independently_with_no_cable_guidance() {
         Some(false),
     ));
     state.search_query.replace_text("ethernet");
-    let mut rt = make_runtime(state);
+    let mut rt = make_page_runtime(state);
     step_and_done(&mut rt);
 
     assert!(
@@ -301,7 +322,7 @@ fn active_ethernet_missing_device_falls_back_to_hero_and_link_details() {
     let (_host, mut state) = make_state();
     state.network.snapshot.devices.clear();
     state.search_query.replace_text("enp4s0");
-    let mut rt = make_runtime(state);
+    let mut rt = make_page_runtime(state);
     step_and_done(&mut rt);
 
     assert!(rt.runtime().find("network-active-hero").is_some());
@@ -318,7 +339,7 @@ fn active_ethernet_missing_device_falls_back_to_hero_and_link_details() {
         Some(true),
     )];
     state.search_query.replace_text("ethernet");
-    let mut rt = make_runtime(state);
+    let mut rt = make_page_runtime(state);
     step_and_done(&mut rt);
 
     assert!(rt.runtime().find("network-active-hero").is_some());
@@ -329,7 +350,7 @@ fn active_ethernet_missing_device_falls_back_to_hero_and_link_details() {
     state.network.snapshot.active_iface = None;
     state.network.snapshot.devices.clear();
     state.search_query.replace_text("active connection");
-    let mut rt = make_runtime(state);
+    let mut rt = make_page_runtime(state);
     step_and_done(&mut rt);
 
     assert!(rt.runtime().find("network-active-hero").is_some());
@@ -341,7 +362,7 @@ fn searching_active_vpn_expands_primary_ethernet_details_and_shows_vpn_pill() {
     let (_host, mut state) = make_state();
     state.network.snapshot.active_vpn = Some("Work WireGuard".to_owned());
     state.search_query.replace_text("Work WireGuard");
-    let mut rt = make_runtime(state);
+    let mut rt = make_page_runtime(state);
     step_and_done(&mut rt);
 
     assert!(rt.runtime().find("network-eth-row-0-enp4s0").is_some());

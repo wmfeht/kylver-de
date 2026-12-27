@@ -169,8 +169,13 @@ fn assert_filtered_prerequisite(rt: &mut Panel, expect: PrerequisiteExpect<'_>) 
     });
     let _ = step_expect_frame(rt, expect.query);
     assert!(
-        has_live_key(rt, expect.parent_key),
-        "expected `{}` for `{}`",
+        has_live_key(rt, "settings-search-results"),
+        "expected search results for `{}`",
+        expect.query
+    );
+    assert!(
+        !has_live_key(rt, expect.parent_key),
+        "page control `{}` must not render beneath search results for `{}`",
         expect.parent_key,
         expect.query
     );
@@ -180,10 +185,15 @@ fn assert_filtered_prerequisite(rt: &mut Panel, expect: PrerequisiteExpect<'_>) 
         expect.hidden_key,
         expect.query
     );
+    let trimmed_reason = expect
+        .reason
+        .strip_suffix(" (Off)")
+        .or_else(|| expect.reason.strip_suffix(" (On)"))
+        .unwrap_or(expect.reason);
     assert!(
-        has_live_text(rt, expect.reason),
+        has_live_text(rt, trimmed_reason),
         "expected `{}` for `{}`",
-        expect.reason,
+        trimmed_reason,
         expect.query
     );
 }
@@ -399,9 +409,10 @@ fn bar_and_launcher_hide_inactive_children_and_preserve_values() {
         true
     });
     let _ = step_expect_frame(&mut rt, "bar filtered floating margin");
-    assert!(has_live_key(&rt, "settings-switch-bar-floating"));
+    assert!(has_live_key(&rt, "settings-search-result-bar-floating-mx"));
+    assert!(!has_live_key(&rt, "settings-switch-bar-floating"));
     assert!(!has_live_key(&rt, "settings-row-bar-floating-mx"));
-    assert!(has_live_text(&rt, "Requires Floating bar (Off)"));
+    assert!(has_live_text(&rt, "Requires Floating bar"));
 
     let _ = rt.update_state(|s, _| {
         s.search_query.clear();
@@ -486,10 +497,7 @@ fn notifications_power_displays_and_input_hide_inactive_children() {
         &rt,
         "settings-row-notifications-history-limit"
     ));
-    assert!(has_live_text(
-        &rt,
-        "Requires Persist notification history (Off)"
-    ));
+    assert!(has_live_text(&rt, "Requires Persist notification history"));
 
     let _ = rt.update_state(|s, _| {
         s.search_query.clear();

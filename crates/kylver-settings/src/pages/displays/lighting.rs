@@ -102,7 +102,7 @@ const NIGHT_LIGHT_META: SearchMeta = SearchMeta::new(
     "displays-night-light-enabled",
     "Night Light",
     "Shift display colors warmer in the evening using hardware CRTC color-temperature matrices.",
-    "night light color temperature warm amber ctm filter eye strain hdr linear gpu color pipeline status",
+    "night light color temperature warm amber ctm filter eye strain linear gpu color pipeline status",
 );
 const SCHEDULE_META: SearchMeta = SearchMeta::new(
     "displays-night-light-schedule",

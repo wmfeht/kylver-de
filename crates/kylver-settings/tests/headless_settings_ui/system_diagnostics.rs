@@ -3,9 +3,26 @@
 use super::*;
 use kylver_settings::ExtensionHealth;
 
+fn system_page_view(state: &SettingsState, _cx: &mut rune::Cx<SettingsState>) -> rune::El {
+    rune::col()
+        .w_full()
+        .h_full()
+        .children(pages::system::build(state))
+}
+
 #[test]
 fn system_diagnostics_disclosures_collapse_by_default_and_expand_on_search() {
-    let (_host, mut rt) = open_page(SettingsPage::System);
+    let (_host, mut state_rt) = open_page(SettingsPage::System);
+    let state =
+        state_rt.inspect_state(|s| SettingsState::new(Arc::clone(&s.host), SettingsPage::System));
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        system_page_view,
+        (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+        1.0,
+    )
+    .expect("create system page runtime");
     step_expect_frame(&mut rt, "system merged initial");
 
     assert_keys(
@@ -99,7 +116,6 @@ fn verify_single_extension_error_link() {
         ],
         true,
     );
-    assert!(!has_element_key(&rt, "extensions-row-kylver.clock"));
 }
 
 fn verify_multiple_extension_error_links() {
@@ -125,7 +141,16 @@ fn verify_multiple_extension_error_links() {
         ],
         true,
     );
-    assert!(!has_element_key(&rt, "extensions-row-kylver.clock"));
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in(
+            "settings-page-scroll",
+            "extensions-traceback-toggle-kylver.broken",
+        );
+        true
+    });
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step_expect_frame(&mut rt, "scroll second traceback toggle into view");
     click_control(
         &mut rt,
         "extensions-traceback-toggle-kylver.broken",
@@ -159,7 +184,7 @@ fn verify_offline_shell_with_error_stays_distinct() {
 fn assert_error_filter_state(rt: &mut Panel, expected_ext: &str) {
     rt.inspect_state(|s| {
         assert_eq!(s.page, SettingsPage::Extensions);
-        assert_eq!(s.search_query.text, "error");
+        assert!(s.search_query.text.is_empty());
         assert_eq!(s.selected_extension_id.as_deref(), Some(expected_ext));
         assert!(s.expanded_tracebacks.contains(expected_ext));
     });

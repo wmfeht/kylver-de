@@ -396,9 +396,24 @@ fn changed_filter_count_includes_overridden_static_settings() {
     );
 }
 
+fn keybinds_page_view(state: &SettingsState, _cx: &mut rune::Cx<SettingsState>) -> rune::El {
+    let content = pages::keybinds::build(state);
+    rune::col().w_full().h_full().children(content)
+}
+
 #[test]
 fn keybinds_text_search_normalizes_super_and_mod_chords() {
-    let (_host, mut rt) = open_page_sized(SettingsPage::Keybinds, (760.0, 520.0));
+    let (_host, mut state_rt) = open_page_sized(SettingsPage::Keybinds, (760.0, 520.0));
+    let state =
+        state_rt.inspect_state(|s| SettingsState::new(Arc::clone(&s.host), SettingsPage::Keybinds));
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        keybinds_page_view,
+        (760.0, 520.0),
+        1.0,
+    )
+    .expect("create keybinds page runtime");
     for needle in ["Super+Space", "Super + Space", "Mod + Space"] {
         let _ = rt.update_state(|state, _| {
             state.search_query.replace_text(needle.to_owned());

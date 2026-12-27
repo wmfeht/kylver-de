@@ -87,6 +87,8 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     let mut hits = search::output_search_hits(state, query);
     if let Some(sel) = selected {
         hits.extend(hdr::search_hits(state, sel, query));
+    } else {
+        hits.extend(hdr::no_display_search_hits(query));
     }
     hits.extend(lighting::search_hits(state, selected, query));
     hits

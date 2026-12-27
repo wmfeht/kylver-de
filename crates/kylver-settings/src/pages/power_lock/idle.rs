@@ -584,7 +584,7 @@ mod tests {
     use super::*;
     use crate::host::{InMemorySettingsHost, KylverSettingsHost};
     use crate::state::SettingsPage;
-    use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH, view};
+    use crate::{APP_ID, SETTINGS_HEIGHT, SETTINGS_WIDTH};
 
     fn sample_inhibitors(count: usize) -> Vec<AppInhibitor> {
         let presets = [
@@ -687,15 +687,30 @@ mod tests {
         assert_eq!(toggle_label(&small, true), None);
     }
 
+    fn power_lock_page_view(state: &SettingsState, _cx: &mut rune::Cx<SettingsState>) -> rune::El {
+        let mut menu_layer = Vec::new();
+        let content = crate::pages::power_lock::build(state, &mut menu_layer);
+        rune::col()
+            .w_full()
+            .h_full()
+            .children(content)
+            .children(menu_layer)
+    }
+
     #[test]
     fn fifth_inhibitor_is_visible_on_search_and_via_expand_toggle() {
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let mut state = SettingsState::new(host, SettingsPage::PowerLock);
         state.power_lock.active_inhibitors = sample_inhibitors(5);
 
-        let mut rt =
-            CpuPanelRuntime::new(APP_ID, state, view, (SETTINGS_WIDTH, SETTINGS_HEIGHT), 1.0)
-                .expect("create CpuPanelRuntime for inhibitor test");
+        let mut rt = CpuPanelRuntime::new(
+            APP_ID,
+            state,
+            power_lock_page_view,
+            (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+            1.0,
+        )
+        .expect("create CpuPanelRuntime for inhibitor test");
 
         let commit = rt
             .step_frame(0.0, PanelGlassSpec::default())

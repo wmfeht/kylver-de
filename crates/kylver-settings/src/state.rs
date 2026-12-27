@@ -87,6 +87,7 @@ pub enum ThemeFilter {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RailState {
     pub(crate) collapsed: bool,
+    pub(crate) compact: bool,
     pub(crate) pending_scroll: bool,
 }
 
@@ -97,6 +98,12 @@ pub(crate) struct PageScrollState {
     awaiting_sync: Rc<Cell<bool>>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SearchUiState {
+    pub(crate) selected_index: usize,
+    pub(crate) last_query: String,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct NavState {
     pub(crate) rail: RailState,
@@ -105,6 +112,7 @@ pub(crate) struct NavState {
     pub(crate) pending_focus_target: Option<String>,
     pub(crate) link_return: Option<navigation::LinkReturnState>,
     pub(crate) search_return: Option<crate::search_results::SearchReturnState>,
+    pub(crate) search_ui: SearchUiState,
     pub(crate) revealed_row_key: Option<String>,
     pub(crate) expanded_disclosures: BTreeSet<String>,
     pub(crate) collapsed_search_disclosures: BTreeMap<String, u64>,
@@ -594,7 +602,6 @@ impl SettingsState {
             .map(|ext| ext.id.clone())?;
         self.clear_search_return();
         self.open_extension_settings(&first_id);
-        self.search_query.replace_text("error");
         self.expanded_tracebacks.insert(first_id.clone());
         Some(first_id)
     }
