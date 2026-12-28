@@ -11,11 +11,15 @@ use crate::state::{SettingsPage, SettingsState};
 impl SettingsState {
     #[must_use]
     pub fn has_active_drag(&self) -> bool {
-        self.bar_widget_drag.is_active() || self.pinned_item_drag.is_active()
+        self.bar_widget_drag.is_active()
+            || self.pinned_item_drag.is_active()
+            || self.audio_routing.has_active_drag()
     }
 
     pub fn cancel_active_drag(&mut self) -> bool {
-        self.bar_widget_drag.cancel() | self.pinned_item_drag.cancel()
+        self.bar_widget_drag.cancel()
+            | self.pinned_item_drag.cancel()
+            | self.audio_routing.cancel_drag().is_some()
     }
 
     #[must_use]

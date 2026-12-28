@@ -20,6 +20,8 @@ pub(in crate::controls) struct SliderStyle {
     pub gap: f32,
     pub plain: bool,
     pub commit_on_release: bool,
+    pub mark_frac: Option<f32>,
+    pub backdrop: Option<rune::Color>,
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +38,8 @@ impl SliderStyle {
             gap: look.space.md,
             plain: false,
             commit_on_release,
+            mark_frac: None,
+            backdrop: None,
         }
     }
 }
@@ -185,7 +189,7 @@ impl<'a> KeyedNumber<'a> {
         }
         .attach(slider, style.commit_on_release, on_change);
         let slider = if style.plain {
-            plain_slider_track(slider, look, frac, track_w)
+            plain_slider_track(slider, look, frac, style)
         } else {
             slider_track(slider, look, frac)
         };
@@ -344,17 +348,38 @@ fn slider_track(slider: El, look: &KylverLook, frac: f32) -> El {
         )
 }
 
-fn plain_slider_track(slider: El, look: &KylverLook, frac: f32, track_w: f32) -> El {
+fn slider_unfilled_track_color(look: &KylverLook, backdrop: Option<rune::Color>) -> rune::Color {
+    let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+    let card = super::super::composite_srgb_over(card_surface(look), base_bg);
+    let surface = backdrop.map_or(card, |b| super::super::composite_srgb_over(b, card));
+    let toward = if super::super::linear_luminance(surface) < 0.5 {
+        rune::Color::WHITE
+    } else {
+        rune::Color::BLACK
+    };
+    let start = mix_srgb(surface, look.kit.c.text_muted, 0.45);
+    for step in 0..=20 {
+        let candidate = mix_srgb(start, toward, (step as f32) * 0.05);
+        if super::super::linear_contrast_ratio(candidate, surface) >= 3.25 {
+            return candidate;
+        }
+    }
+    look.kit.c.text_muted
+}
+
+fn plain_slider_track(slider: El, look: &KylverLook, frac: f32, style: SliderStyle) -> El {
     let c = &look.kit.c;
+    let track_w = style.track_width;
     let knob = PLAIN_KNOB;
     let track_h = PLAIN_TRACK_HEIGHT;
     let track_radius = look.round(999.0).min(track_h / 2.0);
     let knob_radius = look.round(999.0).min(knob / 2.0);
     let fill_w = (frac * (track_w - knob) + knob / 2.0).clamp(0.0, track_w);
     let knob_x = frac * (track_w - knob);
-    let track_fill = mix_srgb(card_surface(look), c.text_muted, 0.38);
+    let track_fill = slider_unfilled_track_color(look, style.backdrop);
+    let mark_color = c.text_strong;
 
-    slider
+    let mut out = slider
         .child(
             el().key("track")
                 .absolute(0.0, (24.0 - track_h) / 2.0)
@@ -370,15 +395,26 @@ fn plain_slider_track(slider: El, look: &KylverLook, frac: f32, track_w: f32) ->
                 .radius(track_radius)
                 .fill(c.bg_accent)
                 .a11y_hidden(),
-        )
-        .child(
-            el().key("thumb")
-                .absolute(knob_x, (24.0 - knob) / 2.0)
-                .size(knob, knob)
-                .radius(knob_radius)
-                .fill(c.text_strong)
+        );
+    if let Some(mf) = style.mark_frac {
+        let mark_x = (mf * (track_w - knob) + knob / 2.0 - 1.0).clamp(0.0, track_w - 2.0);
+        out = out.child(
+            el().key("mark-nominal")
+                .absolute(mark_x, 7.0)
+                .size(2.0, 10.0)
+                .radius(1.0)
+                .fill(mark_color)
                 .a11y_hidden(),
-        )
+        );
+    }
+    out.child(
+        el().key("thumb")
+            .absolute(knob_x, (24.0 - knob) / 2.0)
+            .size(knob, knob)
+            .radius(knob_radius)
+            .fill(c.text_strong)
+            .a11y_hidden(),
+    )
 }
 
 #[cfg(test)]

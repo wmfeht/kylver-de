@@ -212,6 +212,21 @@ impl ServiceHub {
 
 impl ServiceHubInner {
     fn update_audio(&self, next: PipeWireSnapshot) {
+        let restores = self.pipewire.plan_saved_route_restores(&next);
+        if !restores.is_empty() {
+            let pw = self.pipewire.clone();
+            self.runtime_handle.spawn(async move {
+                for req in restores {
+                    let outcome = pw.move_stream(&req).await;
+                    tracing::debug!(
+                        target: "kylver_services",
+                        request_id = %outcome.request_id,
+                        status = ?outcome.status,
+                        "applied saved audio route restore"
+                    );
+                }
+            });
+        }
         let active_apps: Vec<String> = next
             .playback_streams()
             .into_iter()

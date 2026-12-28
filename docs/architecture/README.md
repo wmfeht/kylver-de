@@ -48,5 +48,6 @@ Read in order from workspace boundaries down through the runtime stack:
 
 Unimplemented proposals (`docs/proposals/`) and remaining follow-up plans (`docs/plans/`):
 
+- **[Audio routing in Kylver Settings (#721)](../proposals/721-audio-routing.md)** — Per-stream routing, drag and keyboard interactions, PipeWire confirmation, saved choices and acceptance tests.
 - **[Service Restart Resilience & Session Recovery](../proposals/service-restart-and-session-recovery.md)** — Systemd socket activation (`LISTEN_FDS`), restart-aware `kylver --session` supervision, fail-closed crash-lock & stash-thaw recovery, `kylver-settings`/service reconnect, and `xdg-session-management-v1` restoration.
 - **[HDR Settings Calibration Wizard Follow-Up](../plans/hdr-color-accuracy-and-calibration.md)** — Live background `ArgyllTransport` worker wiring in `kylver-settings`, real-hardware wizard UX ergonomics, and WOLED `.ccss` / tetrahedral re-verification.

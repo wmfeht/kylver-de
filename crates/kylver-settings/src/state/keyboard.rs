@@ -91,6 +91,9 @@ impl SettingsState {
     }
 
     fn dismiss_topmost(&mut self, tx: &mut Tx) {
+        if self.dismiss_audio_routing(tx) {
+            return;
+        }
         if self.cancel_active_drag() || self.dismiss_popover(tx) {
             return;
         }

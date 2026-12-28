@@ -1,19 +1,157 @@
 // SPDX-License-Identifier: MIT
 
-use crate::host::{HostResult, InMemorySettingsHost};
-use kylver_services::pipewire::volume_to_percent;
-use kylver_services::{AudioDevice, AudioStream, PipeWireSnapshot};
-
 use crate::host::audio::{AudioTarget, DefaultDevice};
+use crate::host::{HostResult, InMemorySettingsHost};
+use kylver_services::pipewire::{
+    AudioRouteStore, ValidatedMovePlan, validate_move_request, volume_to_percent,
+};
+use kylver_services::{
+    AudioDevice, AudioMoveOutcome, AudioMoveRequest, AudioMoveStatus, AudioStream,
+    AudioStreamDirection, ObservedAudioLink, ObservedRoute, PipeWireSnapshot, RememberRouteRequest,
+    SavedAudioRoute,
+};
 
 pub(in crate::host) fn load_audio(host: &InMemorySettingsHost) -> PipeWireSnapshot {
     host.lock().audio.clone()
 }
 
 pub(in crate::host) fn audio_test_sound(host: &InMemorySettingsHost) -> HostResult {
-    let mut g = host.lock();
-    g.audio_test_sounds = g.audio_test_sounds.saturating_add(1);
+    host.lock().audio_mock.test_sound_targets.push(None);
     Ok(())
+}
+
+pub(in crate::host) fn audio_test_sound_device(host: &InMemorySettingsHost, id: u32) -> HostResult {
+    let mut g = host.lock();
+    if !g.audio.sinks.iter().any(|s| s.id == id) {
+        return Err(format!("Unknown audio output `{id}`"));
+    }
+    g.audio_mock.test_sound_targets.push(Some(id));
+    Ok(())
+}
+
+pub(in crate::host) fn audio_move_stream(
+    host: &InMemorySettingsHost,
+    request: &AudioMoveRequest,
+) -> HostResult<AudioMoveOutcome> {
+    let mut g = host.lock();
+    if let Some(prev) = g.audio_mock.seen_moves.get(&request.request_id).cloned() {
+        return Ok(prev);
+    }
+    g.audio_mock.move_requests.push(request.clone());
+
+    if let Some((code, message)) = g.audio_mock.fail_next_move.take() {
+        let outcome = AudioMoveOutcome {
+            request_id: request.request_id.clone(),
+            status: AudioMoveStatus::Failed { code, message },
+            observed_route: g.audio.stream_route(request.stream.node_id),
+        };
+        g.audio_mock
+            .seen_moves
+            .insert(request.request_id.clone(), outcome.clone());
+        return Ok(outcome);
+    }
+
+    let outcome = match validate_move_request(&g.audio, request) {
+        Ok(ValidatedMovePlan::AlreadyAtTarget { observed_route }) => AudioMoveOutcome {
+            request_id: request.request_id.clone(),
+            status: AudioMoveStatus::Unchanged,
+            observed_route,
+        },
+        Ok(ValidatedMovePlan::Dispatch { observed_route, .. }) => {
+            if g.audio_mock.defer_move_confirmation {
+                AudioMoveOutcome {
+                    request_id: request.request_id.clone(),
+                    status: AudioMoveStatus::Accepted,
+                    observed_route,
+                }
+            } else {
+                let new_route = apply_mock_move(&mut g.audio, request);
+                AudioMoveOutcome {
+                    request_id: request.request_id.clone(),
+                    status: AudioMoveStatus::Accepted,
+                    observed_route: new_route,
+                }
+            }
+        }
+        Err((code, message, observed_route)) => AudioMoveOutcome {
+            request_id: request.request_id.clone(),
+            status: AudioMoveStatus::Failed { code, message },
+            observed_route,
+        },
+    };
+    g.audio_mock
+        .seen_moves
+        .insert(request.request_id.clone(), outcome.clone());
+    Ok(outcome)
+}
+
+pub(in crate::host) fn audio_set_remember_route(
+    host: &InMemorySettingsHost,
+    request: &RememberRouteRequest,
+) -> HostResult<Vec<SavedAudioRoute>> {
+    let mut g = host.lock();
+    if let Some(err) = g.audio_mock.fail_next_remember.take() {
+        return Err(err);
+    }
+    let mut store = AudioRouteStore::in_memory();
+    let seed = RememberRouteRequest {
+        updates: g
+            .audio
+            .routing
+            .saved_routes
+            .iter()
+            .map(|r| kylver_services::RememberRouteUpdate {
+                key: r.key.clone(),
+                target: Some(r.target.clone()),
+            })
+            .collect(),
+    };
+    let _ = store.apply_request(&seed);
+    let saved = store.apply_request(request).map_err(|e| e.to_string())?;
+    g.audio.routing.saved_routes = saved.clone();
+    Ok(saved)
+}
+
+pub(in crate::host) fn audio_forget_device_routes(
+    host: &InMemorySettingsHost,
+    device_key: &str,
+) -> HostResult<Vec<SavedAudioRoute>> {
+    let mut g = host.lock();
+    let needle = device_key.trim();
+    g.audio
+        .routing
+        .saved_routes
+        .retain(|r| r.target.device_key != needle);
+    Ok(g.audio.routing.saved_routes.clone())
+}
+
+fn apply_mock_move(audio: &mut PipeWireSnapshot, req: &AudioMoveRequest) -> ObservedRoute {
+    let target_serial = audio
+        .routing
+        .device_meta
+        .get(&req.target_device.node_id)
+        .and_then(|m| m.object_serial);
+    let new_route = ObservedRoute::Direct {
+        device_id: req.target_device.node_id,
+        device_serial: target_serial,
+    };
+    if let Some(meta) = audio.routing.stream_meta.get_mut(&req.stream.node_id) {
+        meta.observed_route = new_route.clone();
+    }
+    audio.routing.links.retain(|l| match req.direction {
+        AudioStreamDirection::Playback => l.output_node_id != req.stream.node_id,
+        AudioStreamDirection::Record => l.input_node_id != req.stream.node_id,
+    });
+    let (out_id, in_id) = match req.direction {
+        AudioStreamDirection::Playback => (req.stream.node_id, req.target_device.node_id),
+        AudioStreamDirection::Record => (req.target_device.node_id, req.stream.node_id),
+    };
+    audio.routing.links.push(ObservedAudioLink {
+        output_node_id: out_id,
+        input_node_id: in_id,
+        channel_count: 2,
+    });
+    new_route
 }
 
 pub(in crate::host) fn set_volume(
@@ -72,6 +210,7 @@ pub(in crate::host) fn set_default(
     }
     Ok(())
 }
+
 fn update_device(
     audio: &mut PipeWireSnapshot,
     id: u32,

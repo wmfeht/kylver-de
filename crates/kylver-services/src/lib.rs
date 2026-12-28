@@ -174,8 +174,12 @@ pub use pam::{
     zeroize_bytes,
 };
 pub use pipewire::{
-    AudioDevice, AudioStream, AudioStreamDirection, MicPeakSnapshot, PipeWireNode, PipeWireService,
-    PipeWireSnapshot,
+    AudioDevice, AudioDeviceIdentity, AudioMoveErrorCode, AudioMoveOutcome, AudioMoveRequest,
+    AudioMoveStatus, AudioObjectHandle, AudioRouteStore, AudioRoutingCapabilities,
+    AudioRoutingSnapshot, AudioStream, AudioStreamDirection, AudioStreamRouting,
+    DeviceTargetResolution, MicPeakSnapshot, ObservedAudioLink, ObservedRoute, PipeWireNode,
+    PipeWireService, PipeWireSnapshot, RememberRouteRequest, RememberRouteUpdate,
+    SavedAudioDeviceTarget, SavedAudioRoute, SavedAudioRouteKey,
 };
 pub use polkit::{
     DEFAULT_POLKIT_HELPER_PATH, DEFAULT_POLKIT_HELPER_SOCKET, DEFAULT_UDISKSCTL_PROGRAM,

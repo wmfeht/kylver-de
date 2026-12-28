@@ -562,3 +562,142 @@ fn audio_edits_bind_to_existing_nodes_and_preserve_unrelated_state() {
     expected.sinks[0].muted = true;
     assert_eq!(hub.pipewire().snapshot(), expected);
 }
+
+fn seed_routable_audio_snapshot(hub: &ServiceHub) -> kylver_services::PipeWireSnapshot {
+    use kylver_services::{
+        AudioDeviceIdentity, AudioRoutingCapabilities, AudioRoutingSnapshot, AudioStreamRouting,
+        ObservedRoute,
+    };
+
+    seed_audio(hub);
+    let mut snap = hub.pipewire().snapshot();
+    snap.routing = AudioRoutingSnapshot {
+        generation: 1,
+        capabilities: AudioRoutingCapabilities {
+            stream_routing: true,
+            targeted_test_sound: true,
+            remember_routes: true,
+            wireplumber_active: true,
+            unavailable_reason: None,
+        },
+        has_link_topology: true,
+        links: Vec::new(),
+        device_meta: [
+            (
+                42,
+                AudioDeviceIdentity {
+                    object_serial: Some(420),
+                    device_key: "alsa_output.speakers".to_owned(),
+                    port_key: Some("Speakers".to_owned()),
+                    can_test_sound: true,
+                },
+            ),
+            (
+                43,
+                AudioDeviceIdentity {
+                    object_serial: Some(430),
+                    device_key: "bluez_output.sony".to_owned(),
+                    port_key: Some("Headphones".to_owned()),
+                    can_test_sound: true,
+                },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        stream_meta: [(
+            61,
+            AudioStreamRouting {
+                object_serial: Some(610),
+                app_id: Some("org.mozilla.firefox".to_owned()),
+                media_role: Some("Video".to_owned()),
+                stream_discriminator: Some("Video".to_owned()),
+                explicit_target: false,
+                immovable_reason: None,
+                observed_route: ObservedRoute::Direct {
+                    device_id: 42,
+                    device_serial: Some(420),
+                },
+            },
+        )]
+        .into_iter()
+        .collect(),
+        saved_routes: Vec::new(),
+    };
+    hub.pipewire().set_snapshot(snap.clone());
+    snap
+}
+
+#[test]
+fn audio_routing_commands_move_remember_and_forget_with_validation() {
+    use kylver_services::{
+        AudioMoveOutcome, AudioMoveRequest, AudioMoveStatus, AudioStreamDirection, ObservedRoute,
+        RememberRouteRequest, RememberRouteUpdate, SavedAudioDeviceTarget, SavedAudioRouteKey,
+    };
+
+    let tmp = tempfile::tempdir().expect("private state");
+    let hub = ServiceHub::offline();
+    hub.pipewire()
+        .set_route_store_path(tmp.path().join("audio-routes.toml"));
+    let snap = seed_routable_audio_snapshot(&hub);
+
+    let (mut host, _) = new_test_host_with_hub(
+        hub.clone(),
+        DisplayCutouts::empty(),
+        tmp.path().join("stay-awake"),
+    );
+
+    let req = AudioMoveRequest {
+        request_id: "shell-move-1".to_owned(),
+        direction: AudioStreamDirection::Playback,
+        stream: snap.stream_handle(61).expect("stream handle"),
+        expected_device: snap.device_handle(42),
+        target_device: snap.device_handle(43).expect("target handle"),
+    };
+    let req_json = serde_json::to_string(&req).expect("serialize move req");
+    let raw_outcome = host
+        .handle_settings_command("audio-move-stream", &args(&[&req_json]))
+        .expect("audio-move-stream");
+    let outcome: AudioMoveOutcome = serde_json::from_value(raw_outcome).expect("outcome");
+    assert_eq!(outcome.status, AudioMoveStatus::Accepted);
+    assert_eq!(
+        outcome.observed_route,
+        ObservedRoute::Direct {
+            device_id: 43,
+            device_serial: Some(430),
+        }
+    );
+    assert_eq!(hub.pipewire().snapshot().default_sink_id, Some(42));
+
+    let remember_req = RememberRouteRequest {
+        updates: vec![RememberRouteUpdate {
+            key: SavedAudioRouteKey {
+                app_id: "org.mozilla.firefox".to_owned(),
+                direction: AudioStreamDirection::Playback,
+                role_discriminator: "Video".to_owned(),
+            },
+            target: Some(SavedAudioDeviceTarget {
+                device_key: "bluez_output.sony".to_owned(),
+                port: Some("Headphones".to_owned()),
+                last_known_label: "Sony WH-1000XM5".to_owned(),
+            }),
+        }],
+    };
+    let rem_json = serde_json::to_string(&remember_req).expect("serialize remember");
+    let rem_resp = host
+        .handle_settings_command("audio-set-remember-route", &args(&[&rem_json]))
+        .expect("remember route");
+    assert_eq!(rem_resp["ok"], true);
+    assert_eq!(hub.pipewire().saved_routes().len(), 1);
+
+    let forget_resp = host
+        .handle_settings_command("audio-forget-device-routes", &args(&["bluez_output.sony"]))
+        .expect("forget device routes");
+    assert_eq!(forget_resp["ok"], true);
+    assert!(hub.pipewire().saved_routes().is_empty());
+
+    let bad_target = host
+        .handle_settings_command("audio-test-sound", &args(&["999"]))
+        .expect("unknown target json");
+    assert_eq!(bad_target["played"], false);
+    assert_eq!(bad_target["reason"], "playback_failed");
+}

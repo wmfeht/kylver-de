@@ -122,7 +122,11 @@ impl<T: HostTransport> HostRuntime<T> {
             return true;
         }
         if route.action == "audio-test-sound" {
-            self.dispatch_deferred_audio_test_sound(route);
+            self.dispatch_deferred_audio_test_sound(route, args);
+            return true;
+        }
+        if route.action == "audio-move-stream" {
+            self.dispatch_deferred_audio_move(route, args);
             return true;
         }
         false

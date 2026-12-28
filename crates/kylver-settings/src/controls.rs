@@ -254,8 +254,26 @@ pub fn panel_border(look: &KylverLook) -> Color {
 
 #[must_use]
 pub fn control_border(look: &KylverLook) -> Color {
+    let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+    let surface = composite_srgb_over(card_surface(look), base_bg);
     let border = look.border_base;
-    look.kit.alpha(border, border.a * 0.90)
+    let start = look.kit.alpha(border, border.a * 0.90);
+    if linear_contrast_ratio(composite_srgb_over(start, surface), surface) >= 3.25 {
+        return start;
+    }
+    let toward = if linear_luminance(surface) < 0.5 {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    let opaque_start = composite_srgb_over(start, surface);
+    for step in 1..=20 {
+        let candidate = mix_srgb(opaque_start, toward, (step as f32) * 0.05);
+        if linear_contrast_ratio(candidate, surface) >= 3.25 {
+            return candidate;
+        }
+    }
+    look.kit.c.text_muted
 }
 
 #[must_use]
@@ -669,6 +687,8 @@ pub(crate) struct PlainSliderSpec {
     pub track_width: f32,
     pub readout_width: f32,
     pub gap: f32,
+    pub mark_value: Option<f64>,
+    pub backdrop: Option<Color>,
 }
 
 #[must_use]
@@ -688,12 +708,19 @@ pub(crate) fn keyed_plain_slider(
         Some(sf) if sf.slider.dragging() => sf.slider.value(),
         _ => field.clamped,
     };
+    let span = spec.range.max() - spec.range.min();
+    let mark_frac = spec
+        .mark_value
+        .filter(|_| span > 0.0)
+        .map(|v| ((spec.range.clamp(v) - spec.range.min()) / span) as f32);
     let style = numeric::SliderStyle {
         track_width: spec.track_width,
         readout_width: spec.readout_width,
         gap: spec.gap,
         plain: true,
         commit_on_release: false,
+        mark_frac,
+        backdrop: spec.backdrop,
     };
     field.slider(look, numeric::SliderInput { current, style }, on_change)
 }

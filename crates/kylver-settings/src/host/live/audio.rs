@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::{HostResult, LiveSettingsHost};
-use kylver_services::PipeWireSnapshot;
+use kylver_services::{
+    AudioMoveOutcome, AudioMoveRequest, PipeWireSnapshot, RememberRouteRequest, SavedAudioRoute,
+};
 
 use crate::host::audio::{AudioTarget, DefaultDevice};
 
@@ -10,8 +12,61 @@ pub(in crate::host) fn load_audio(host: &LiveSettingsHost) -> PipeWireSnapshot {
 }
 
 pub(in crate::host) fn audio_test_sound(host: &LiveSettingsHost) -> HostResult {
-    let data = host.dispatch_shell_settings("audio-test-sound", Vec::new())?;
+    audio_test_sound_inner(host, None)
+}
+
+pub(in crate::host) fn audio_test_sound_device(host: &LiveSettingsHost, id: u32) -> HostResult {
+    audio_test_sound_inner(host, Some(id))
+}
+
+fn audio_test_sound_inner(host: &LiveSettingsHost, device_id: Option<u32>) -> HostResult {
+    let args = device_id.map(|id| vec![id.to_string()]).unwrap_or_default();
+    let data = host.dispatch_shell_settings("audio-test-sound", args)?;
     parse_test_sound_response(data)
+}
+
+pub(in crate::host) fn audio_move_stream(
+    host: &LiveSettingsHost,
+    request: &AudioMoveRequest,
+) -> HostResult<AudioMoveOutcome> {
+    let payload = serde_json::to_string(request)
+        .map_err(|err| format!("Failed to encode audio route request: {err}"))?;
+    let data = host
+        .dispatch_shell_settings("audio-move-stream", vec![payload])?
+        .ok_or_else(|| "Empty reply from audio routing service".to_owned())?;
+    serde_json::from_value::<AudioMoveOutcome>(data)
+        .map_err(|err| format!("Invalid reply from audio routing service: {err}"))
+}
+
+pub(in crate::host) fn audio_set_remember_route(
+    host: &LiveSettingsHost,
+    request: &RememberRouteRequest,
+) -> HostResult<Vec<SavedAudioRoute>> {
+    let payload = serde_json::to_string(request)
+        .map_err(|err| format!("Failed to encode saved audio route request: {err}"))?;
+    let data = host.dispatch_shell_settings("audio-set-remember-route", vec![payload])?;
+    parse_saved_routes_response(data)
+}
+
+pub(in crate::host) fn audio_forget_device_routes(
+    host: &LiveSettingsHost,
+    device_key: &str,
+) -> HostResult<Vec<SavedAudioRoute>> {
+    let data =
+        host.dispatch_shell_settings("audio-forget-device-routes", vec![device_key.to_owned()])?;
+    parse_saved_routes_response(data)
+}
+
+fn parse_saved_routes_response(
+    data: Option<serde_json::Value>,
+) -> HostResult<Vec<SavedAudioRoute>> {
+    let value = data.ok_or_else(|| "Empty reply when updating saved audio routes".to_owned())?;
+    let raw = value
+        .get("saved_routes")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    serde_json::from_value::<Vec<SavedAudioRoute>>(raw)
+        .map_err(|err| format!("Invalid saved audio routes response: {err}"))
 }
 
 fn parse_test_sound_response(data: Option<serde_json::Value>) -> HostResult {

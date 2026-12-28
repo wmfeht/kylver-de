@@ -676,6 +676,22 @@ impl SettingsState {
         if let Some(layout_id) = target.layout_id.as_deref() {
             self.select_layout_plugin(layout_id);
         }
+        if target.page == SettingsPage::Audio {
+            match target.id.as_str() {
+                "audio-default-output"
+                | "audio-default-input"
+                | "audio-output-volume"
+                | "audio-input-volume"
+                | "audio-mic-meter-row"
+                | "audio-test-sound" => {
+                    self.audio_select_view(super::AudioViewMode::Devices);
+                }
+                "audio-mixer-empty" => {
+                    self.audio_routing.user_view = None;
+                }
+                _ => {}
+            }
+        }
         self.expand_disclosure_for_focus(&target.focus_key);
         let reveal_key = target
             .reveal_key

@@ -1,342 +1,36 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use kylver_services::MicPeakSnapshot;
-use kylver_settings::MIC_METER_SEGMENTS;
+use kylver_services::{AudioStreamDirection, MicPeakSnapshot, ObservedRoute};
+use kylver_settings::state::{AudioMoveIntent, AudioViewMode};
+use kylver_settings::{APP_ID, MIC_METER_SEGMENTS};
 
-#[test]
-fn audio_page_sinks_sources_overboost_mute_streams_and_live_mic_peak_meter() {
-    let (host, mut rt) = open_page(SettingsPage::Audio);
-    let _ = step_expect_frame(&mut rt, "audio initial");
-
-    // 1. Switch default sink (42 -> 43) and default source (52 -> 53).
-    let _ = rt.update_state(|state, _| {
-        state.audio_set_default_sink(43);
-        state.audio_set_default_source(53);
-        true
-    });
-    let audio = host.load_audio();
-    assert_eq!(audio.default_sink_id, Some(43));
-    assert_eq!(audio.default_source_id, Some(53));
-    let _ = step_expect_frame(&mut rt, "audio after sink/source switch");
-
-    toggle_muted_boosted_sink(&mut rt, &host);
-    adjust_streams_and_test_sound(&mut rt, &host);
-
-    let clipping_lit = active_meter_lit_segments(&mut rt, "clipping", -16.0, 0.92);
-    let nominal_lit = active_meter_lit_segments(&mut rt, "nominal", -30.0, 0.50);
-    assert!(
-        clipping_lit > nominal_lit && nominal_lit > 0,
-        "expected clipping lit count ({clipping_lit}) > nominal lit count ({nominal_lit}) > 0"
-    );
-    let clipping_recheck = active_meter_lit_segments(&mut rt, "clipping-recheck", -16.0, 0.92);
-    assert_eq!(clipping_recheck, clipping_lit);
-    for idx in 0..nominal_lit {
-        let key = format!("audio-mic-meter-seg-{idx}-lit");
-        assert!(
-            find_layout_width(&rt, &key).is_some(),
-            "lower band segment {idx} must remain lit as peak rises"
-        );
-    }
-    check_idle_meter(&mut rt);
+fn open_fixture_runtime(
+    snapshot: kylver_services::PipeWireSnapshot,
+    size: (f32, f32),
+) -> (Arc<InMemorySettingsHost>, Panel) {
+    let host = Arc::new(InMemorySettingsHost::new());
+    host.set_audio_snapshot(snapshot);
+    let dyn_host: Arc<dyn KylverSettingsHost> = host.clone();
+    let state = SettingsState::new(dyn_host, SettingsPage::Audio);
+    let mut rt =
+        CpuPanelRuntime::new(APP_ID, state, view, size, 1.0).expect("create Audio CpuPanelRuntime");
+    rt.runtime_mut().on_key = Some(SettingsState::handle_key);
+    (host, rt)
 }
 
-#[test]
-fn audio_page_distinguishes_muted_saved_level_across_output_switches() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Audio, (1440.0, 900.0));
-    step_expect_frame(&mut rt, "audio muted initial");
-
-    let _ = rt.update_state(|state, _| {
-        state.audio_set_muted(42, true);
-        true
-    });
-    step_expect_frame(&mut rt, "speakers muted at 65%");
-    assert_muted_output_visible(&rt, "Built-in Speakers muted", "65%");
-
-    let _ = rt.update_state(|state, _| {
-        state.audio_set_volume(42, 0.55);
-        true
-    });
-    step_expect_frame(&mut rt, "speakers volume adjusted while muted");
-    assert_muted_output_visible(&rt, "Built-in Speakers muted", "55%");
-
-    let _ = rt.update_state(|state, _| {
-        state.audio_set_default_sink(43);
-        true
-    });
-    step_expect_frame(&mut rt, "switched to unmuted headphones");
-    let texts_headphones = visible_texts(&rt);
-    assert!(
-        texts_headphones.iter().any(|t| t == "Output volume"),
-        "unmuted headphones must show Output volume heading"
-    );
-    assert!(
-        texts_headphones.iter().any(|t| t == "80%"),
-        "unmuted headphones must show 80%"
-    );
-    assert!(
-        !texts_headphones
-            .iter()
-            .any(|t| t == "Built-in Speakers muted"),
-        "stale muted speaker title must not remain after switching output"
-    );
-
-    let _ = rt.update_state(|state, _| {
-        state.audio_set_default_sink(42);
-        true
-    });
-    step_expect_frame(&mut rt, "returned to muted speakers");
-    assert_muted_output_visible(&rt, "Built-in Speakers muted", "55%");
+fn open_graph_fixture(size: (f32, f32)) -> (Arc<InMemorySettingsHost>, Panel) {
+    open_fixture_runtime(InMemorySettingsHost::routing_graph_fixture(), size)
 }
 
-#[test]
-fn audio_page_shows_live_mic_meter_while_input_is_muted() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Audio, (1440.0, 900.0));
-    let _ = rt.update_state(|state, _| {
-        state.audio_set_muted(52, true);
-        state.audio.mic_peak = MicPeakSnapshot {
-            active: true,
-            dbfs: -16.0,
-            normalized: 0.92,
-            node_id: Some(71),
-            recorder_app: Some("OBS Studio".to_owned()),
-        };
-        true
-    });
-    step_expect_frame(&mut rt, "mic muted with active live signal");
-    let texts = visible_texts(&rt);
-    assert!(texts.iter().any(|t| t == "Built-in Microphone muted"));
-    assert!(texts.iter().any(|t| t == "Saved gain"));
-    assert!(texts.iter().any(|t| t == "75%"));
-    assert!(texts.iter().any(|t| t == "-16 dB"));
-    assert!(texts.iter().any(|t| t == "OBS Studio \u{00B7} Input muted"));
-    assert!(count_segments(&rt, "lit") > 0);
-}
-
-#[test]
-fn audio_page_aligns_columns_and_handles_rounded_square_and_compact_widths() {
-    for (label, width, height) in [
-        ("wide-1440", 1440.0, 900.0),
-        ("default-960", 960.0, 720.0),
-        ("compact-760", 760.0, 520.0),
-        ("narrow-620", 620.0, 560.0),
-    ] {
-        let (_host, mut rt) = open_page_at_size(SettingsPage::Audio, (width, height));
-        let _ = rt.update_state(|state, _| {
-            state.audio_set_muted(42, true);
-            true
-        });
-        step_expect_frame(&mut rt, label);
-        let els = rt.runtime().elements();
-        let card = find_rect(&els, "audio-card-output");
-        assert_audio_viewport_alignment(label, width, card, &els);
-    }
-
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Audio, (1440.0, 900.0));
-    let _ = rt.update_state(|state, tx| {
-        state.theme_snapshot.tokens.roundness = 0.0;
-        state.look.roundness = 0.0;
-        state.look.families.sans = "FiraCode Nerd Font".to_owned();
-        state.audio_set_muted(42, true);
-        tx.live_only();
-        true
-    });
-    step_expect_frame(&mut rt, "audio square mode with FiraCode Nerd Font");
-    assert_eq!(rt.inspect_state(|s| s.look.round(6.0)), 0.0);
-}
-
-fn assert_audio_viewport_alignment(
-    label: &str,
-    width: f32,
-    card: [f32; 4],
-    els: &[rune::ElementInfo],
-) {
-    let out_slider = find_rect(els, "audio-output-volume-42-slider");
-    let in_slider = find_rect(els, "audio-input-volume-52-slider");
-    let meter = find_rect(els, "audio-mic-meter");
-    let stream_slider = find_rect(els, "audio-stream-61-volume-slider");
-    let out_picker = find_rect(els, "settings-choice-audio-default-output-toggle");
-    let in_picker = find_rect(els, "settings-choice-audio-default-input-toggle");
-
-    for (name, rect) in [
-        ("output picker", out_picker),
-        ("input picker", in_picker),
-        ("output slider", out_slider),
-        ("input slider", in_slider),
-        ("mic meter", meter),
-        ("stream slider", stream_slider),
-    ] {
-        assert!(
-            rect[0] >= card[0] - 1.5 && rect[0] + rect[2] <= card[0] + card[2] + 1.5,
-            "{label}: {name} {rect:?} overflowed card {card:?}"
-        );
-    }
-    assert_aligned_x(label, "output vs input slider", in_slider[0], out_slider[0]);
-    assert_aligned_x(
-        label,
-        "output vs stream slider",
-        stream_slider[0],
-        out_slider[0],
-    );
-    if width >= 1440.0 {
-        assert_wide_column_alignment(label, els);
-    } else if width >= 760.0 {
-        assert_aligned_x(label, "mic meter vs slider", meter[0], out_slider[0]);
-    }
-    if width <= 760.0 {
-        assert_compact_left_alignment(label, width, card[0] + 18.0, els);
-    }
-}
-
-fn assert_wide_column_alignment(label: &str, els: &[rune::ElementInfo]) {
-    let out_slider = find_rect(els, "audio-output-volume-42-slider");
-    let in_slider = find_rect(els, "audio-input-volume-52-slider");
-    let meter = find_rect(els, "audio-mic-meter");
-    let out_picker = find_rect(els, "settings-choice-audio-default-output-toggle");
-    let in_picker = find_rect(els, "settings-choice-audio-default-input-toggle");
-    let test_btn = find_rect(els, "audio-test-sound-btn");
-    let out_mute = find_rect(els, "audio-output-mute-42");
-    let stream_61_mute = find_rect(els, "audio-stream-61-mute");
-    let stream_71_mute = find_rect(els, "audio-stream-71-mute");
-    let action_right = out_mute[0] + out_mute[2];
-
-    assert_aligned_x(
-        label,
-        "output picker vs slider",
-        out_picker[0],
-        out_slider[0],
-    );
-    assert_aligned_x(label, "input picker vs slider", in_picker[0], in_slider[0]);
-    assert_aligned_x(label, "mic meter vs slider", meter[0], out_slider[0]);
-    assert_aligned_x(
-        label,
-        "test sound vs unmute right edge",
-        test_btn[0] + test_btn[2],
-        action_right,
-    );
-    assert_aligned_x(
-        label,
-        "playback vs unmute right edge",
-        stream_61_mute[0] + stream_61_mute[2],
-        action_right,
-    );
-    assert_aligned_x(
-        label,
-        "recording vs unmute right edge",
-        stream_71_mute[0] + stream_71_mute[2],
-        action_right,
-    );
-}
-
-fn assert_compact_left_alignment(
-    label: &str,
-    width: f32,
-    row_left: f32,
-    els: &[rune::ElementInfo],
-) {
-    for (name, key) in [
-        ("test sound", "audio-test-sound-btn"),
-        ("output unmute", "audio-output-mute-42"),
-        ("input mute", "audio-input-mute-52"),
-        ("playback", "audio-stream-61-mute"),
-        ("recording", "audio-stream-71-mute"),
-    ] {
-        let rect = find_rect(els, key);
-        assert_aligned_x(label, &format!("{name} left edge"), rect[0], row_left);
-    }
-    if width <= 620.0 {
-        for (name, key) in [
-            ("mic meter", "audio-mic-meter"),
-            ("output slider", "audio-output-volume-42-slider"),
-            (
-                "output picker",
-                "settings-choice-audio-default-output-toggle",
-            ),
-        ] {
-            let rect = find_rect(els, key);
-            assert_aligned_x(label, &format!("{name} left edge"), rect[0], row_left);
-        }
-    }
-}
-
-fn toggle_muted_boosted_sink(rt: &mut Panel, host: &InMemorySettingsHost) {
-    let _ = rt.update_state(|state, _| {
-        state.audio_set_volume(43, 1.25);
-        state.audio_set_muted(43, true);
-        true
-    });
-    let sink43 = host
-        .load_audio()
-        .sinks
-        .into_iter()
-        .find(|s| s.id == 43)
-        .expect("sink 43");
-    assert_eq!(sink43.volume_pct, 125);
-    assert!(sink43.muted);
-    step_expect_frame(rt, "audio 125% muted");
-
-    let _ = rt.update_state(|state, _| {
-        state.audio_set_muted(43, false);
-        true
-    });
-    assert!(
-        !host
-            .load_audio()
-            .sinks
-            .iter()
-            .find(|s| s.id == 43)
-            .expect("sink 43")
-            .muted
-    );
-}
-
-fn adjust_streams_and_test_sound(rt: &mut Panel, host: &InMemorySettingsHost) {
-    let _ = rt.update_state(|state, _| {
-        state.audio_set_stream_volume(61, 0.45);
-        state.audio_set_stream_muted(62, true);
-        state.audio_test_sound();
-        true
-    });
-    let audio_streams = host.load_audio().streams;
-    assert_eq!(
-        audio_streams
-            .iter()
-            .find(|s| s.id == 61)
-            .expect("stream 61")
-            .volume_pct,
-        45
-    );
-    assert!(
-        audio_streams
-            .iter()
-            .find(|s| s.id == 62)
-            .expect("stream 62")
-            .muted
-    );
-    assert_eq!(host.audio_test_sounds(), 1);
-    step_expect_frame(rt, "audio after per-app streams");
-}
-
-fn find_layout_width(rt: &Panel, key: &str) -> Option<f32> {
-    rt.runtime()
-        .elements()
-        .into_iter()
+fn find_rect_opt(els: &[rune::ElementInfo], key: &str) -> Option<[f32; 4]> {
+    els.iter()
         .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-        .map(|e| e.target[2])
+        .map(|e| e.rect)
 }
 
 fn find_rect(els: &[rune::ElementInfo], key: &str) -> [f32; 4] {
-    els.iter()
-        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
-        .unwrap_or_else(|| panic!("missing element `{key}`"))
-        .rect
-}
-
-fn assert_aligned_x(label: &str, check: &str, actual: f32, expected: f32) {
-    assert!(
-        (actual - expected).abs() <= 1.0,
-        "{label}: {check} misaligned: actual={actual}, expected={expected}"
-    );
+    find_rect_opt(els, key).unwrap_or_else(|| panic!("missing element `{key}`"))
 }
 
 fn visible_texts(rt: &Panel) -> Vec<String> {
@@ -346,26 +40,6 @@ fn visible_texts(rt: &Panel) -> Vec<String> {
         .filter(|e| !e.exiting)
         .filter_map(|e| e.text)
         .collect()
-}
-
-fn assert_muted_output_visible(rt: &Panel, title: &str, saved_pct: &str) {
-    let texts = visible_texts(rt);
-    assert!(
-        texts.iter().any(|t| t == title),
-        "expected muted title `{title}` in {texts:?}"
-    );
-    assert!(
-        texts.iter().any(|t| t == "Saved volume"),
-        "expected `Saved volume` label"
-    );
-    assert!(
-        texts.iter().any(|t| t == "Unmute"),
-        "expected `Unmute` button"
-    );
-    assert!(
-        texts.iter().any(|t| t == saved_pct),
-        "expected saved volume `{saved_pct}` to remain visible while muted"
-    );
 }
 
 fn count_segments(rt: &Panel, state_tag: &str) -> usize {
@@ -382,54 +56,621 @@ fn count_segments(rt: &Panel, state_tag: &str) -> usize {
         .count()
 }
 
-fn active_meter_lit_segments(rt: &mut Panel, level: &str, dbfs: f64, normalized: f64) -> usize {
-    let _ = rt.update_state(|state, _| {
-        state.audio.mic_peak = MicPeakSnapshot {
-            active: true,
-            dbfs,
-            normalized,
-            node_id: Some(71),
-            recorder_app: Some("OBS Studio".to_owned()),
-        };
-        true
-    });
-    step_expect_frame(rt, &format!("audio mic peak {level}"));
-    let width = find_layout_width(rt, "audio-mic-meter")
-        .unwrap_or_else(|| panic!("{level} audio-mic-meter track must be laid out"));
-    assert!(
-        width > 120.0,
-        "expected {level} audio-mic-meter track width > 120.0, got {width}"
-    );
-    let lit = count_segments(rt, "lit");
-    let unlit = count_segments(rt, "unlit");
-    assert_eq!(
-        lit + unlit,
-        MIC_METER_SEGMENTS,
-        "{level}: expected {MIC_METER_SEGMENTS} total segments, got {lit} lit + {unlit} unlit"
-    );
-    lit
+fn click_key(rt: &mut Panel, key: &str) {
+    let (x, y) = rt
+        .runtime()
+        .find(key)
+        .unwrap_or_else(|| panic!("missing clickable element `{key}`"));
+    rt.pointer_move(x, y);
+    rt.pointer_button(x, y, PointerButton::Primary, true);
+    rt.pointer_button(x, y, PointerButton::Primary, false);
 }
 
-fn check_idle_meter(rt: &mut Panel) {
-    let _ = rt.update_state(|state, _| {
-        state.audio.mic_peak = MicPeakSnapshot::default();
+fn assert_discord_moved_to_desk(host: &InMemorySettingsHost) {
+    let reqs = host.audio_move_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        (
+            reqs[0].stream.node_id,
+            reqs[0].target_device.node_id,
+            reqs[0].direction,
+        ),
+        (61, 42, AudioStreamDirection::Playback)
+    );
+    let snap = host.load_audio();
+    assert_eq!(
+        (
+            snap.connected_apps_for_device(41, AudioStreamDirection::Playback)
+                .len(),
+            snap.connected_apps_for_device(42, AudioStreamDirection::Playback)
+                .len(),
+            snap.default_sink_id,
+            snap.default_source_id,
+        ),
+        (1, 2, Some(41), Some(51))
+    );
+    assert_eq!(
+        (
+            snap.stream_route(72).direct_device_id(),
+            snap.stream_route(62).direct_device_id(),
+            snap.stream_route(63).direct_device_id(),
+        ),
+        (Some(51), Some(41), Some(42))
+    );
+}
+
+#[test]
+fn move_discord_playback_via_device_button_and_undo_restores_graph() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    step_expect_frame(&mut rt, "graph initial");
+    click_key(&mut rt, "audio-graph-app-call-72-61");
+    step_expect_frame(&mut rt, "discord selected");
+    click_key(&mut rt, "audio-use-device-42");
+    step_expect_frame(&mut rt, "moved via button");
+
+    assert_discord_moved_to_desk(&host);
+
+    click_key(&mut rt, "audio-undo-route-btn");
+    step_expect_frame(&mut rt, "after undo");
+    assert_eq!(
+        host.load_audio().stream_route(61).direct_device_id(),
+        Some(41)
+    );
+}
+
+#[test]
+fn move_discord_playback_via_socket_drag_respects_threshold_and_snap() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    step_expect_frame(&mut rt, "drag initial 1");
+    step_expect_frame(&mut rt, "drag initial 2");
+    let (sx, sy) = rt
+        .runtime()
+        .find("audio-socket-out-61")
+        .expect("discord playback socket");
+    let desk_rect = find_rect(&rt.runtime().elements(), "audio-graph-device-42");
+    let tx = desk_rect[0] + desk_rect[2] * 0.5;
+    let ty = desk_rect[1] + desk_rect[3] * 0.5;
+
+    rt.pointer_move(sx, sy);
+    rt.pointer_button(sx, sy, PointerButton::Primary, true);
+    rt.pointer_move(sx + 3.0, sy);
+    step_expect_frame(&mut rt, "drag 3px");
+    assert!(!rt.inspect_state(|s| s.audio_routing.is_dragging()));
+
+    rt.pointer_move(sx + 5.0, sy);
+    step_expect_frame(&mut rt, "drag 5px");
+    assert!(rt.inspect_state(|s| s.audio_routing.is_dragging()));
+
+    rt.pointer_move(tx, ty);
+    step_expect_frame(&mut rt, "drag snapped");
+    assert_eq!(
+        rt.inspect_state(|s| s
+            .audio_routing
+            .drag
+            .as_ref()
+            .and_then(|d| d.snapped_device_id)),
+        Some(42)
+    );
+    let desk_vol_before = host.load_audio().sinks[1].volume_pct;
+    rt.pointer_button(tx, ty, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "drag released");
+    assert_discord_moved_to_desk(&host);
+    assert_eq!(host.load_audio().sinks[1].volume_pct, desk_vol_before);
+}
+
+#[test]
+fn move_discord_playback_via_list_matches_button_and_drag() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    let _ = rt.update_state(|s, _| {
+        s.audio_select_view(AudioViewMode::List);
         true
     });
-    step_expect_frame(rt, "audio mic peak idle");
-    let idle_track_w = find_layout_width(rt, "audio-mic-meter")
-        .expect("idle audio-mic-meter track must remain laid out");
+    step_expect_frame(&mut rt, "list view");
+    let _ = rt.update_state(|s, _| {
+        s.audio_move_stream(AudioMoveIntent {
+            stream_id: 61,
+            direction: AudioStreamDirection::Playback,
+            target_device_id: 42,
+        });
+        true
+    });
+    assert_discord_moved_to_desk(&host);
+}
+
+#[test]
+fn move_discord_capture_then_playback_preserves_obs_and_leaves_spotify_playback_only() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    step_expect_frame(&mut rt, "initial");
+    let els = rt.runtime().elements();
+    assert!(find_rect_opt(&els, "audio-socket-out-62").is_some());
+    assert!(find_rect_opt(&els, "audio-socket-in-62").is_none());
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_move_stream(AudioMoveIntent {
+            stream_id: 72,
+            direction: AudioStreamDirection::Record,
+            target_device_id: 52,
+        });
+        s.audio_move_stream(AudioMoveIntent {
+            stream_id: 61,
+            direction: AudioStreamDirection::Playback,
+            target_device_id: 42,
+        });
+        true
+    });
+    step_expect_frame(&mut rt, "both moved");
+    let snap = host.load_audio();
+    assert_eq!(
+        (
+            snap.stream_route(71).direct_device_id(),
+            snap.stream_route(72).direct_device_id(),
+            snap.stream_route(61).direct_device_id(),
+            snap.stream_route(62).direct_device_id(),
+        ),
+        (Some(51), Some(52), Some(42), Some(41))
+    );
+}
+
+#[test]
+fn drag_cancel_invalid_drop_and_device_disappearance_write_nothing() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    step_expect_frame(&mut rt, "init 1");
+    step_expect_frame(&mut rt, "init 2");
+    let (sx, sy) = rt
+        .runtime()
+        .find("audio-socket-out-61")
+        .expect("discord playback socket");
+
+    rt.pointer_move(sx, sy);
+    rt.pointer_button(sx, sy, PointerButton::Primary, true);
+    rt.pointer_move(sx + 25.0, sy + 20.0);
+    step_expect_frame(&mut rt, "dragging in empty space");
+    rt.pointer_button(sx + 25.0, sy + 20.0, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "released in empty space");
+    assert!(host.audio_move_requests().is_empty());
+
+    let desk_rect = find_rect(&rt.runtime().elements(), "audio-graph-device-42");
+    rt.pointer_move(sx, sy);
+    rt.pointer_button(sx, sy, PointerButton::Primary, true);
+    rt.pointer_move(desk_rect[0] + 40.0, desk_rect[1] + 40.0);
+    step_expect_frame(&mut rt, "snapped before disconnect");
+    assert_eq!(
+        rt.inspect_state(|s| s
+            .audio_routing
+            .drag
+            .as_ref()
+            .and_then(|d| d.snapped_device_id)),
+        Some(42)
+    );
+    host.mutate_audio_snapshot(|a| a.sinks.retain(|s| s.id != 42));
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        true
+    });
+    step_expect_frame(&mut rt, "after disconnect mid-drag");
+    assert_eq!(
+        rt.inspect_state(|s| s
+            .audio_routing
+            .drag
+            .as_ref()
+            .and_then(|d| d.snapped_device_id)),
+        None
+    );
+    assert!(rt.inspect_state(|s| {
+        s.audio_routing
+            .feedback
+            .as_ref()
+            .is_some_and(|f| f.is_error)
+    }));
+    rt.pointer_button(
+        desk_rect[0] + 40.0,
+        desk_rect[1] + 40.0,
+        PointerButton::Primary,
+        false,
+    );
+    assert!(host.audio_move_requests().is_empty());
+}
+
+#[test]
+fn list_filter_empty_disconnected_and_unavailable_states_remain_distinct() {
+    let (host, mut rt) =
+        open_fixture_runtime(InMemorySettingsHost::routing_list_fixture(), (860.0, 640.0));
+    step_expect_frame(&mut rt, "auto list on 8 streams");
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_routing.selected_entry_id = Some("call-72-61".to_owned());
+        s.audio_routing.filter_query.replace_text("nonexistent-app");
+        true
+    });
+    step_expect_frame(&mut rt, "filtered to zero");
+    let texts = visible_texts(&rt);
+    assert!(texts.iter().any(|t| t.contains("No streams match")));
+    assert!(!texts.iter().any(|t| t == "No active apps"));
+
+    click_key(&mut rt, "audio-filter-empty-clear");
+    step_expect_frame(&mut rt, "cleared filter");
+    assert_eq!(
+        rt.inspect_state(|s| s.audio_routing.selected_entry_id.clone()),
+        Some("call-72-61".to_owned())
+    );
+
+    host.mutate_audio_snapshot(|a| {
+        a.streams.clear();
+        a.mic_peak = MicPeakSnapshot::default();
+    });
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        true
+    });
+    step_expect_frame(&mut rt, "no active apps");
+    assert!(visible_texts(&rt).iter().any(|t| t == "No active apps"));
+
+    host.mutate_audio_snapshot(|a| a.available = false);
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        true
+    });
+    step_expect_frame(&mut rt, "service unavailable");
+    let els = rt.runtime().elements();
+    assert!(find_rect_opt(&els, "audio-retry-btn").is_some());
+    assert!(find_rect_opt(&els, "audio-card-system").is_some());
+}
+
+#[test]
+fn audio_devices_view_meters_muted_saved_levels_and_responsive_widths() {
+    let (_host, mut rt) = open_fixture_runtime(
+        InMemorySettingsHost::routing_devices_muted_fixture(),
+        (1440.0, 940.0),
+    );
+    let _ = rt.update_state(|s, _| {
+        s.audio_select_view(AudioViewMode::Devices);
+        true
+    });
+    step_expect_frame(&mut rt, "devices initial");
+    let texts = visible_texts(&rt);
+    for expected in [
+        "Default input",
+        "Default output",
+        "Muted \u{00B7} 60% saved",
+        "-6 dB",
+    ] {
+        assert!(texts.iter().any(|t| t == expected), "missing `{expected}`");
+    }
+    let lit = count_segments(&rt, "lit");
+    assert!(lit > 0);
+    assert_eq!(lit + count_segments(&rt, "unlit"), MIC_METER_SEGMENTS);
+
+    for (label, width, height) in [
+        ("1440x940", 1440.0, 940.0),
+        ("1200x760", 1200.0, 760.0),
+        ("860x640", 860.0, 640.0),
+        ("620x560", 620.0, 560.0),
+    ] {
+        let (_h, mut r) = open_graph_fixture((width, height));
+        step_expect_frame(&mut r, label);
+    }
+
+    let (_h, mut sq) = open_graph_fixture((1280.0, 824.0));
+    let _ = sq.update_state(|s, tx| {
+        s.theme_snapshot.tokens.roundness = 0.0;
+        s.look.roundness = 0.0;
+        s.look.families.sans = "FiraCode Nerd Font".to_owned();
+        tx.live_only();
+        true
+    });
+    step_expect_frame(&mut sq, "square mode FiraCode");
+    assert_eq!(sq.inspect_state(|s| s.look.round(6.0)), 0.0);
+
+    let mut old_snap = InMemorySettingsHost::routing_graph_fixture();
+    old_snap.routing.capabilities.stream_routing = false;
+    old_snap.routing.capabilities.unavailable_reason =
+        Some("WirePlumber session manager is not running".to_owned());
+    for m in old_snap.routing.stream_meta.values_mut() {
+        m.observed_route = ObservedRoute::Unknown;
+    }
+    let (_oh, mut old_rt) = open_fixture_runtime(old_snap, (1200.0, 760.0));
+    step_expect_frame(&mut old_rt, "older backend");
+    assert!(find_rect_opt(&old_rt.runtime().elements(), "audio-routing-limitation").is_some());
+}
+
+#[test]
+fn keyboard_socket_wiring_and_escape_cancel_restore_socket_focus() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    rt.set_keyboard_focus(true);
+    step_expect_frame(&mut rt, "kbd init");
+
+    let _ = rt.update_state(|_, tx| {
+        tx.focus("audio-socket-out-61", true);
+        true
+    });
+    step_expect_frame(&mut rt, "socket focused");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-socket-out-61")
+    );
+
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
+    step_expect_frame(&mut rt, "enter socket");
+    step_expect_frame(&mut rt, "device button focused");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-use-device-42")
+    );
+
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    step_expect_frame(&mut rt, "escape back to socket");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-socket-out-61")
+    );
+    assert!(host.audio_move_requests().is_empty());
+
+    let _ = rt.key_event(KeyEvent::from(Key::Text(" ".to_owned())), true, false);
+    step_expect_frame(&mut rt, "space socket");
+    step_expect_frame(&mut rt, "device button focused again");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-use-device-42")
+    );
+
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
+    step_expect_frame(&mut rt, "confirm keyboard wire");
+    assert_discord_moved_to_desk(&host);
+}
+
+#[test]
+fn escape_cancels_active_drag_and_slider_drag_does_not_start_wiring() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    rt.set_keyboard_focus(true);
+    step_expect_frame(&mut rt, "esc drag init 1");
+    step_expect_frame(&mut rt, "esc drag init 2");
+
+    let (sx, sy) = rt
+        .runtime()
+        .find("audio-socket-out-61")
+        .expect("discord playback socket");
+    rt.pointer_move(sx, sy);
+    rt.pointer_button(sx, sy, PointerButton::Primary, true);
+    rt.pointer_move(sx + 30.0, sy + 10.0);
+    step_expect_frame(&mut rt, "dragging");
+    assert!(rt.inspect_state(|s| s.audio_routing.is_dragging()));
+
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    step_expect_frame(&mut rt, "escape cancels drag");
+    assert!(!rt.inspect_state(|s| s.audio_routing.is_dragging()));
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-socket-out-61")
+    );
+    rt.pointer_button(sx + 30.0, sy + 10.0, PointerButton::Primary, false);
+    assert!(host.audio_move_requests().is_empty());
+
+    let slider_rect = find_rect(&rt.runtime().elements(), "audio-output-volume-42-slider");
+    let before = host.load_audio().sinks[1].volume_pct;
+    let y = slider_rect[1] + slider_rect[3] * 0.5;
+    let x0 = slider_rect[0] + slider_rect[2] * 0.25;
+    let x1 = slider_rect[0] + slider_rect[2] * 0.75;
+    rt.pointer_move(x0, y);
+    rt.pointer_button(x0, y, PointerButton::Primary, true);
+    rt.pointer_move(x1, y);
+    step_expect_frame(&mut rt, "slider dragged");
+    assert!(!rt.inspect_state(|s| s.audio_routing.is_dragging()));
+    rt.pointer_button(x1, y, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "slider released");
+    assert_ne!(host.load_audio().sinks[1].volume_pct, before);
+    assert!(host.audio_move_requests().is_empty());
+}
+
+#[test]
+fn pending_move_remember_error_retry_and_forget_disconnected_device() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    host.set_audio_defer_move_confirmation(true);
+    step_expect_frame(&mut rt, "pending init");
+    click_key(&mut rt, "audio-graph-app-call-72-61");
+    step_expect_frame(&mut rt, "select discord");
+    click_key(&mut rt, "audio-use-device-42");
+    step_expect_frame(&mut rt, "move pending");
+
+    assert!(visible_texts(&rt).iter().any(|t| t.contains("Connecting")));
+    assert!(find_rect_opt(&rt.runtime().elements(), "audio-connecting-42").is_some());
+
+    host.mutate_audio_snapshot(|a| {
+        if let Some(m) = a.routing.stream_meta.get_mut(&61) {
+            m.observed_route = ObservedRoute::Direct {
+                device_id: 42,
+                device_serial: Some(420),
+            };
+        }
+    });
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        true
+    });
+    step_expect_frame(&mut rt, "move confirmed");
+    assert!(find_rect_opt(&rt.runtime().elements(), "audio-undo-route-btn").is_some());
+
+    host.set_audio_fail_next_remember(Some("disk full".to_owned()));
+    click_key(&mut rt, "audio-remember-route-switch");
+    step_expect_frame(&mut rt, "remember failed");
+    assert!(find_rect_opt(&rt.runtime().elements(), "audio-retry-remember-btn").is_some());
+    assert_eq!(
+        host.load_audio().stream_route(61).direct_device_id(),
+        Some(42)
+    );
+
+    click_key(&mut rt, "audio-retry-remember-btn");
+    step_expect_frame(&mut rt, "remember retried");
+    assert!(find_rect_opt(&rt.runtime().elements(), "audio-retry-remember-btn").is_none());
+    assert!(!host.load_audio().routing.saved_routes.is_empty());
+
+    host.mutate_audio_snapshot(|a| a.sinks.retain(|s| s.id != 42));
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        s.audio_select_view(AudioViewMode::Devices);
+        true
+    });
+    step_expect_frame(&mut rt, "disconnected saved route in devices");
+    let forget_key = "audio-forget-device-alsa_output.pci-0000_00_1f.3.analog-stereo";
+    assert!(find_rect_opt(&rt.runtime().elements(), forget_key).is_some());
+    click_key(&mut rt, forget_key);
+    step_expect_frame(&mut rt, "forgot disconnected saved route");
+    assert!(find_rect_opt(&rt.runtime().elements(), forget_key).is_none());
+}
+
+#[test]
+fn muted_devices_and_streams_can_unmute_and_sliders_show_nominal_mark() {
+    let (host, mut rt) = open_fixture_runtime(
+        InMemorySettingsHost::routing_devices_muted_fixture(),
+        (1280.0, 824.0),
+    );
+    step_expect_frame(&mut rt, "muted graph init");
+
+    assert!(host.load_audio().sources[1].muted);
+    let marks = rt
+        .runtime()
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.key.as_deref() == Some("mark-nominal"))
+        .count();
+    assert!(marks >= 4, "expected 100% nominal marks on audio sliders");
+
+    click_key(&mut rt, "audio-input-mute-52");
+    step_expect_frame(&mut rt, "unmuted mic 52");
+    assert!(!host.load_audio().sources[1].muted);
+
+    click_key(&mut rt, "audio-stream-61-mute");
+    step_expect_frame(&mut rt, "muted stream 61");
     assert!(
-        idle_track_w > 120.0,
-        "expected idle audio-mic-meter track width > 120.0, got {idle_track_w}"
+        host.load_audio()
+            .streams
+            .iter()
+            .find(|s| s.id == 61)
+            .expect("stream 61")
+            .muted
+    );
+
+    click_key(&mut rt, "audio-stream-61-mute");
+    step_expect_frame(&mut rt, "unmuted stream 61");
+    assert!(
+        !host
+            .load_audio()
+            .streams
+            .iter()
+            .find(|s| s.id == 61)
+            .expect("stream 61")
+            .muted
+    );
+}
+
+#[test]
+fn keyboard_socket_wiring_cycles_multiple_compatible_devices_with_arrow_keys() {
+    let mut snap = InMemorySettingsHost::routing_graph_fixture();
+    let mut third_sink = snap.sinks[1].clone();
+    third_sink.id = 43;
+    third_sink.name = "alsa_output.hdmi".to_owned();
+    third_sink.description = "Studio HDMI".to_owned();
+    snap.sinks.push(third_sink);
+    snap.routing.device_meta.insert(
+        43,
+        kylver_services::AudioDeviceIdentity {
+            object_serial: Some(430),
+            device_key: "alsa_output.hdmi".to_owned(),
+            port_key: Some("HDMI".to_owned()),
+            can_test_sound: true,
+        },
+    );
+
+    let (host, mut rt) = open_fixture_runtime(snap, (1280.0, 824.0));
+    rt.set_keyboard_focus(true);
+    step_expect_frame(&mut rt, "arrow kbd init");
+
+    let _ = rt.update_state(|_, tx| {
+        tx.focus("audio-socket-out-61", true);
+        true
+    });
+    step_expect_frame(&mut rt, "socket focused");
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
+    step_expect_frame(&mut rt, "enter socket");
+    step_expect_frame(&mut rt, "first alt focused");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-use-device-42")
+    );
+
+    let _ = rt.key_event(KeyEvent::from(Key::Down), true, false);
+    step_expect_frame(&mut rt, "arrow down to second alt");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-use-device-43")
+    );
+
+    let _ = rt.key_event(KeyEvent::from(Key::Up), true, false);
+    step_expect_frame(&mut rt, "arrow up back to first alt");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-use-device-42")
+    );
+
+    let _ = rt.key_event(KeyEvent::from(Key::Down), true, false);
+    step_expect_frame(&mut rt, "arrow down again");
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
+    step_expect_frame(&mut rt, "activate third sink");
+    assert_eq!(
+        host.load_audio().stream_route(61).direct_device_id(),
+        Some(43)
+    );
+}
+
+#[test]
+fn list_keeps_dual_streams_distinct_and_feedback_and_mic_meter_stay_scoped() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    step_expect_frame(&mut rt, "init");
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_routing.selected_entry_id = Some("call-72-61".to_owned());
+        s.audio_routing.selected_direction = Some(AudioStreamDirection::Record);
+        s.audio_select_view(AudioViewMode::List);
+        true
+    });
+    step_expect_frame(&mut rt, "list with record direction selected");
+    let els = rt.runtime().elements();
+    let rec_mute_count = els
+        .iter()
+        .filter(|e| !e.exiting && e.key.as_deref() == Some("audio-stream-72-mute"))
+        .count();
+    let play_mute_count = els
+        .iter()
+        .filter(|e| !e.exiting && e.key.as_deref() == Some("audio-stream-61-mute"))
+        .count();
+    assert_eq!((rec_mute_count, play_mute_count), (1, 1));
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_move_stream(AudioMoveIntent {
+            stream_id: 71,
+            direction: AudioStreamDirection::Record,
+            target_device_id: 52,
+        });
+        s.audio_select_view(AudioViewMode::Graph);
+        true
+    });
+    step_expect_frame(&mut rt, "obs moved to non-default mic");
+    let meter_count = rt
+        .runtime()
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.key.as_deref() == Some("audio-mic-meter"))
+        .count();
+    assert_eq!(meter_count, 1);
+
+    click_key(&mut rt, "audio-graph-app-stream-62");
+    step_expect_frame(&mut rt, "selected spotify after obs move");
+    assert!(
+        !visible_texts(&rt)
+            .iter()
+            .any(|t| t.contains("Route changed"))
     );
     assert_eq!(
-        count_segments(rt, "lit"),
-        0,
-        "idle MicPeakSnapshot must have zero lit segments"
-    );
-    assert_eq!(
-        count_segments(rt, "unlit"),
-        MIC_METER_SEGMENTS,
-        "idle MicPeakSnapshot must keep all segments neutral unlit"
+        host.load_audio().stream_route(71).direct_device_id(),
+        Some(52)
     );
 }

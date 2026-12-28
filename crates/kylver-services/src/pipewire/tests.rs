@@ -263,13 +263,19 @@ fn accumulator_merges_updates_and_removes_deleted_objects() {
 
     let irrelevant_update: Vec<serde_json::Value> = serde_json::from_str(
         r#"[
-            {"id":99,"type":"PipeWire:Interface:Link","info":{"state":"paused"}},
             {"id":100,"type":"PipeWire:Interface:Port","info":null},
-            {"id":101,"type":"PipeWire:Interface:Module","info":{}}
+            {"id":101,"type":"PipeWire:Interface:Module","info":{}},
+            {"id":102,"type":"PipeWire:Interface:Factory","info":{}}
         ]"#,
     )
     .expect("irrelevant");
     assert!(!acc.apply_batch(irrelevant_update));
+
+    let link_update: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[{"id":99,"type":"PipeWire:Interface:Link","info":{"state":"paused"}}]"#,
+    )
+    .expect("link update");
+    assert!(acc.apply_batch(link_update));
 
     let partial_update: Vec<serde_json::Value> = serde_json::from_str(
         r#"[{"id":42,"type":"PipeWire:Interface:Node","info":{"params":{"Props":[{"mute":true,"channelVolumes":[0.125]}]}}}]"#,

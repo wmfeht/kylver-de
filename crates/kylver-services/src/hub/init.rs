@@ -158,7 +158,11 @@ impl Startup {
                 .as_ref()
                 .map(|d| PowerService::with_usage_path(d.join("battery/usage.json")))
                 .unwrap_or_else(PowerService::offline),
-            pipewire: PipeWireService::offline(),
+            pipewire: paths
+                .state_dir
+                .as_ref()
+                .map(|d| PipeWireService::offline_with_route_store(d.join("audio-routes.toml")))
+                .unwrap_or_else(PipeWireService::offline),
             bluetooth: BluetoothService::offline(),
             idle: paths
                 .state_dir
