@@ -411,3 +411,73 @@ fn settings_edit_on_empty_base_dual_glow_preserves_both_layers() {
         StyleColorRef::hex_rgb(0xff, 0x00, 0x00)
     );
 }
+
+fn element_bounds(rt: &Panel, key: &str) -> [f32; 4] {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key}"))
+        .rect
+}
+
+fn settle_window_styles(rt: &mut Panel) {
+    rt.runtime_mut().settle_all();
+    rt.mark_dirty();
+    step(rt);
+}
+
+#[test]
+fn preview_border_and_inner_glow_overlays_match_edges_and_placement() {
+    use kylver_tokens::BorderPlacement::{Center, Inside, Outside};
+
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    let _ = rt.update_state(|s, _| {
+        s.open_window_styles_editor(WindowStyleState::Focused);
+        s.set_window_style_border_enabled(true);
+        s.set_window_style_border_thickness(3.0);
+        true
+    });
+    settle_window_styles(&mut rt);
+
+    let cases = [
+        (Outside, BorderEdges::Top, [0.0_f32, -3.0, 0.0, 3.0]),
+        (Outside, BorderEdges::Bottom, [0.0, 0.0, 0.0, 3.0]),
+        (Outside, BorderEdges::Left, [-3.0, 0.0, 3.0, 0.0]),
+        (Outside, BorderEdges::Right, [0.0, 0.0, 3.0, 0.0]),
+        (Center, BorderEdges::Top, [0.0, -1.5, 0.0, 1.5]),
+        (Inside, BorderEdges::Top, [0.0, 0.0, 0.0, 0.0]),
+        (Outside, BorderEdges::All, [-3.0, -3.0, 6.0, 6.0]),
+    ];
+    for (placement, edges, [dx, dy, dw, dh]) in cases {
+        let _ = rt.update_state(|s, _| {
+            s.set_window_style_border_placement(placement);
+            s.set_window_style_border_edges(edges);
+            true
+        });
+        step(&mut rt);
+        settle_window_styles(&mut rt);
+
+        let frame = element_bounds(&rt, "editor-preview-focused-frame");
+        let border = element_bounds(&rt, "editor-preview-focused-border");
+        assert!(
+            (border[0] - (frame[0] + dx)).abs() < 0.05
+                && (border[1] - (frame[1] + dy)).abs() < 0.05
+                && (border[2] - (frame[2] + dw)).abs() < 0.05
+                && (border[3] - (frame[3] + dh)).abs() < 0.05,
+            "placement={placement:?} edges={edges:?}: frame={frame:?} border={border:?}"
+        );
+    }
+
+    let _ = rt.update_state(|s, _| {
+        s.set_window_style_glow_enabled(true);
+        s.set_window_style_glow_placement(0, kylver_tokens::GlowPlacement::Inner);
+        true
+    });
+    step(&mut rt);
+    settle_window_styles(&mut rt);
+    assert_eq!(
+        element_bounds(&rt, "editor-preview-focused-inner-glow"),
+        element_bounds(&rt, "editor-preview-focused-frame")
+    );
+}
