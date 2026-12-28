@@ -254,17 +254,14 @@ impl Frame<'_> {
         let resolved = self.resolved;
         let max_r = max_radius(self.client_radii);
 
-        let all_solid_undashed = resolved.borders.iter().all(|b| {
-            b.opacity <= 1e-4
-                || (matches!(b.paint, ResolvedBorderPaint::Solid(_)) && b.dash.is_none())
-        });
+        let all_solid_undashed = resolved
+            .visible_overlay_borders()
+            .all(|b| matches!(b.paint, ResolvedBorderPaint::Solid(_)) && b.dash.is_none());
 
         let mut inner_margin = max_r.ceil() as u32 + 2;
-        for b in &resolved.borders {
-            if b.opacity > 1e-4 {
-                let inset_reach = (b.max_width() + b.inset.max(0.0)).ceil() as u32;
-                inner_margin = inner_margin.max(max_r.ceil() as u32 + inset_reach + 2);
-            }
+        for b in resolved.visible_overlay_borders() {
+            let inset_reach = (b.max_width() + b.inset.max(0.0)).ceil() as u32;
+            inner_margin = inner_margin.max(max_r.ceil() as u32 + inset_reach + 2);
         }
         for g in self.glows(GlowPlacement::Inner) {
             let reach = (g.blur * 1.5 + g.spread.max(0.0) + g.x.abs().max(g.y.abs())).ceil() as u32;

@@ -223,6 +223,26 @@ fn fire_border_compiles_into_underlay_with_top_bleed_and_animates() {
     assert_eq!(f_un_a.plasma_effects.len(), 1);
     assert_eq!(f_un_a.plasma_effects[0].kind, crate::BorderFxKind::Fire);
     assert_ne!(f_un_a.mode.cache_key(), f_un_b.mode.cache_key());
+
+    let fire_with_inner_glow = DecorationSpec {
+        glows: vec![kylver_core::GlowLayerSpec {
+            placement: kylver_core::GlowPlacement::Inner,
+            blur: 8.0,
+            opacity: 0.4,
+            ..kylver_core::GlowLayerSpec::default()
+        }],
+        ..fire
+    };
+    let fg_res = resolve_spec(&fire_with_inner_glow, &tokens, &look);
+    let fg_comp = compile_window_decoration(&fg_res, 640, 480, 0.25, true);
+    assert!(matches!(
+        fg_comp.underlay.expect("underlay").mode,
+        RenderMode::FullFrame { .. }
+    ));
+    assert!(matches!(
+        fg_comp.overlay.expect("inner glow overlay").mode,
+        RenderMode::NineSlice { .. }
+    ));
 }
 
 fn gradient_border(width: f32, gradient: BorderGradientSpec) -> DecorationSpec {

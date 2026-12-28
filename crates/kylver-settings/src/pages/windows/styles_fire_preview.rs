@@ -254,19 +254,18 @@ fn cached_fire_pixels(field: &FireField, spec: &FirePreviewSpec<'_>) -> Pixels {
     })
 }
 
-pub(super) fn apply_fire_preview_border(frame: El, spec: FirePreviewSpec<'_>) -> El {
+pub(super) fn apply_fire_preview_border(wrapper: El, frame: El, spec: FirePreviewSpec<'_>) -> El {
     let field = FireField::from_spec(&spec);
     let px = cached_fire_pixels(&field, &spec);
-    let (win_w, win_h) = spec.win_size;
-    let lit_frame = frame.box_shadow(Shadow {
-        x: 0.0,
-        y: -4.0,
-        blur: 12.0,
-        spread: 0.0,
-        color: FireColors::color(field.pal.mid, 0.55 * field.opacity),
-        inset: false,
-    });
-    el().size(win_w, win_h)
+    wrapper
+        .box_shadow(Shadow {
+            x: 0.0,
+            y: -4.0,
+            blur: 12.0,
+            spread: 0.0,
+            color: FireColors::color(field.pal.mid, 0.55 * field.opacity),
+            inset: false,
+        })
         .child(
             el().pin(
                 Some(-FIRE_SIDE_PAD),
@@ -278,7 +277,7 @@ pub(super) fn apply_fire_preview_border(frame: El, spec: FirePreviewSpec<'_>) ->
             .pixels_fit(&px, SurfaceFit::Fill)
             .a11y_hidden(),
         )
-        .child(lit_frame)
+        .child(frame)
 }
 
 fn smoothstep([edge0, edge1, x]: [f32; 3]) -> f32 {

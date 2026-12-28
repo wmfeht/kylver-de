@@ -321,4 +321,15 @@ fn decoration_host_renders_fire_top_border_only_above_top_edge_and_animates() {
         frame_a, frame_b,
         "fire flames must animate across timestamps"
     );
+
+    let plasma_after_fire = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (12, 1, 0x3003),
+        fx_draw(crate::BorderFxKind::PlasmaLightning, 0.25),
+    );
+    assert!(
+        count_lit_rect(&plasma_after_fire, 60..196, 20..42) > 200,
+        "switching from 1-layer Fire to 2-layer PlasmaLightning must update slot ranges cleanly"
+    );
 }
