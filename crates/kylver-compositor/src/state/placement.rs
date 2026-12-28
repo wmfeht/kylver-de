@@ -177,7 +177,13 @@ impl KylverState {
         raw_hints: WindowSizeHints,
     ) -> DialogSignals {
         let wl_id = surface.wl_surface().id();
-        let has_parent = surface.parent().is_some_and(|parent| parent.id() != wl_id);
+        let has_parent = surface.parent().is_some_and(|parent| {
+            parent.id() != wl_id
+                && self
+                    .surface_to_window
+                    .get(&parent.id())
+                    .is_some_and(|&pid| self.core.window(pid).is_some())
+        });
         DialogSignals {
             cross_client_parent: surface_has_cross_client_parent(surface),
             has_parent,

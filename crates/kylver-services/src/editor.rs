@@ -632,10 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn tui_editor_wrapping_uses_configured_terminal_when_dev_env_unset() {
-        if std::env::var_os(kylver_core::KYLVER_DEV_TERMINAL_ENV).is_some_and(|v| !v.is_empty()) {
-            return;
-        }
+    fn tui_editor_wrapping_uses_configured_terminal() {
         let target = Path::new("/tmp/kylver/shell.toml");
         let resolved = resolve_editor_command_with_terminal(
             Some("nvim"),

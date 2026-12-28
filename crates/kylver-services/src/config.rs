@@ -388,6 +388,15 @@ impl ShellConfig {
         patch::save_shell_diff_atomic(path, base, next)
     }
 
+    pub fn save_diff_atomic_layered(
+        path: &Path,
+        base: &Self,
+        next: &Self,
+        system_base: Option<&Self>,
+    ) -> Result<(), ServiceError> {
+        patch::save_shell_diff_atomic_layered(path, base, next, system_base)
+    }
+
     #[must_use]
     pub fn normalized(self) -> Self {
         Self {

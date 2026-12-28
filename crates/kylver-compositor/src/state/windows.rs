@@ -55,6 +55,16 @@ fn is_surface_modal(wl_surface: &WlSurface) -> bool {
     })
 }
 
+const fn should_preserve_obstructing(
+    is_modal: bool,
+    floating: bool,
+    signals: kylver_core::rules::DialogSignals,
+    has_parent: bool,
+) -> bool {
+    is_modal
+        || (floating && (signals.cross_client_parent || (signals.has_dialog_role && has_parent)))
+}
+
 impl KylverState {
     pub(super) const MAX_SURFACE_PARENT_DEPTH: usize = 64;
 
@@ -377,6 +387,26 @@ impl KylverState {
         expand_size_hints_with_insets(raw_hints, insets)
     }
 
+    fn initial_wayland_should_focus(
+        &self,
+        id: WindowId,
+        target_key: WorkspaceKey,
+        same_ws_parent: Option<WindowId>,
+        is_modal: bool,
+    ) -> bool {
+        if is_modal {
+            self.modal_can_take_focus(&ModalFocusCheck {
+                id,
+                win_key: target_key,
+                same_ws_parent,
+                focused: self.core.focused_window(),
+                was_focused_before_restore: false,
+            })
+        } else {
+            target_key == self.core.focused_workspace_key() && !self.core.is_locked()
+        }
+    }
+
     pub(super) fn register_wayland_toplevel(
         &mut self,
         surface: ToplevelSurface,
@@ -397,20 +427,8 @@ impl KylverState {
             self.resolve_initial_wayland_target(&surface, id, &app_id, pre.initial_workspace);
         let same_ws_parent =
             raw_parent.filter(|&pid| self.window_is_on_workspace_key(pid, target_key));
-        let should_focus = if is_modal {
-            self.modal_can_take_focus(&ModalFocusCheck {
-                id,
-                win_key: target_key,
-                same_ws_parent,
-                focused: self.core.focused_window(),
-                was_focused_before_restore: false,
-            })
-        } else {
-            target_key == self.core.focused_workspace_key() && !self.core.is_locked()
-        };
-        let preserve_obstructing = is_modal
-            || signals.cross_client_parent
-            || (signals.has_dialog_role && raw_parent.is_some());
+        let should_focus =
+            self.initial_wayland_should_focus(id, target_key, same_ws_parent, is_modal);
         let placement_decision =
             self.resolve_surface_placement(&surface, target_key.output, is_modal);
         let managed = ManagedWindow::Wayland(surface);
@@ -421,6 +439,12 @@ impl KylverState {
             placement_decision,
             raw_hints,
             should_focus,
+        );
+        let preserve_obstructing = should_preserve_obstructing(
+            is_modal,
+            floating_rect.is_some(),
+            signals,
+            raw_parent.is_some(),
         );
         let size_hints =
             self.initial_wayland_size_hints(&managed, raw_hints, target_key, should_focus);

@@ -29,10 +29,6 @@ pub const DEFAULT_NEVER_FREEZE_APPS: &[&str] = &[
     "st",
 ];
 
-const SYSTEM_SHELL_CONFIG_PATH: &str = "/usr/share/kylver/shell.toml";
-const USER_SHELL_CONFIG_REL: &str = "kylver/shell.toml";
-const FALLBACK_COMPOSITOR_CONFIG_REL: &str = "kylver/kylver.toml";
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StashConfig {
@@ -535,21 +531,7 @@ fn apply_layers<T: serde::de::DeserializeOwned>(
 }
 
 fn default_layers() -> Vec<PathBuf> {
-    let mut layers = vec![PathBuf::from(SYSTEM_SHELL_CONFIG_PATH)];
-    if let Some(cfg_dir) = user_config_root() {
-        layers.push(cfg_dir.join(USER_SHELL_CONFIG_REL));
-        layers.push(cfg_dir.join(FALLBACK_COMPOSITOR_CONFIG_REL));
-    }
-    layers
-}
-
-fn user_config_root() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".config"))
+    crate::frame_scheduling::FrameSchedulingConfig::default_config_paths()
 }
 
 #[must_use]

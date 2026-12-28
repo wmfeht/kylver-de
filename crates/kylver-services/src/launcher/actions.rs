@@ -620,10 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn configured_terminal_wraps_exec_and_command_line_when_dev_env_unset() {
-        if std::env::var_os(kylver_core::KYLVER_DEV_TERMINAL_ENV).is_some_and(|v| !v.is_empty()) {
-            return;
-        }
+    fn configured_terminal_wraps_exec_and_command_line() {
         let exec_cmd = build_exec_command_with_terminal(
             "btop --utf-force",
             true,

@@ -177,9 +177,6 @@ fn workspace_count_hot_reload_updates_snapshot_and_preserves_occupied_workspaces
 
 #[test]
 fn terminal_cmd_hot_reload_updates_live_and_clears_back_to_detected() {
-    if std::env::var_os(kylver_core::KYLVER_DEV_TERMINAL_ENV).is_some_and(|v| !v.is_empty()) {
-        return;
-    }
     let (_display, mut state) = test_state("wayland-terminal-reload", Size::new(1920, 1080));
     let detected = kylver_core::detect_terminal_spec();
     let dir = tempfile::tempdir().expect("tempdir");

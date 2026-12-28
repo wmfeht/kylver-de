@@ -205,10 +205,8 @@ fn page_search_hits(
         SettingsPage::Audio => pages::audio::search_hits(state, query),
         SettingsPage::Bluetooth => pages::bluetooth::search_hits(state, query),
         SettingsPage::PowerLock => pages::power_lock::search_hits(state, query),
-        SettingsPage::Keybinds
-        | SettingsPage::Network
-        | SettingsPage::Startup
-        | SettingsPage::System => Vec::new(),
+        SettingsPage::System => pages::system::search_hits(state, query),
+        SettingsPage::Keybinds | SettingsPage::Network | SettingsPage::Startup => Vec::new(),
     }
 }
 

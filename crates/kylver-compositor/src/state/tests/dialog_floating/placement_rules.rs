@@ -93,3 +93,64 @@ floating = false
         "modal xdg_dialog_v1 must still float even with floating = false rule"
     );
 }
+
+#[test]
+fn explicit_floating_false_on_parented_non_modal_dialog_does_not_elevate_over_fullscreen() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let user_rules = tmp.path().join("rules");
+    std::fs::create_dir_all(&user_rules).expect("mkdir user rules");
+    std::fs::write(
+        user_rules.join("force-tile-child.toml"),
+        r#"
+[match]
+app_id = { mode = "exact", value = "org.example.ForceTiledChild" }
+
+[placement]
+floating = false
+"#,
+    )
+    .expect("write rule");
+
+    let (mut display, mut state, mut client) =
+        desktop("kylver-force-tile-fs-test", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    state.reload_rules_from_dirs(vec![user_rules.clone()], Some(user_rules));
+
+    let shell = client.shell(6, 6);
+    let parent = shell.window();
+    let parent_id = client.map(&mut display, &mut state, &parent);
+    state.dispatch(Action::SetFullscreen {
+        id: parent_id,
+        fullscreen: true,
+    });
+    client.pump(&mut display, &mut state);
+    assert!(state.core.window(parent_id).expect("parent").fullscreen);
+
+    let wm_dialog: XdgWmDialogV1 = client.bind(1);
+    let child = shell.window();
+    child
+        .top
+        .set_app_id("org.example.ForceTiledChild".to_owned());
+    child.top.set_parent(Some(&parent.top));
+    let _role: XdgDialogV1 = wm_dialog.get_xdg_dialog(&child.top, &shell.qh, ());
+    let child_id = client.map(&mut display, &mut state, &child);
+
+    let child_win = state.core.window(child_id).expect("child");
+    assert!(
+        !child_win.floating,
+        "explicit floating = false must tile parented non-modal xdg_dialog_v1"
+    );
+    assert!(
+        !state
+            .core
+            .window(parent_id)
+            .expect("parent after")
+            .fullscreen,
+        "tiled child forced by floating = false must not preserve parent fullscreen"
+    );
+    assert!(
+        !state.is_elevated_dialog(child_id),
+        "tiled non-modal child must not be treated as an elevated floating dialog"
+    );
+}

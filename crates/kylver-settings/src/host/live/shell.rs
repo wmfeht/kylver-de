@@ -25,8 +25,11 @@ pub(in crate::host) fn save_shell_config(host: &LiveSettingsHost, cfg: &ShellCon
         }
         ShellConfig::load_layered(&layers).ok()
     });
+    let system_base = (!host.service_paths.system_shell_configs.is_empty())
+        .then(|| ShellConfig::load_layered(&host.service_paths.system_shell_configs).ok())
+        .flatten();
     let write_res = match base {
-        Some(base) => ShellConfig::save_diff_atomic(path, &base, cfg),
+        Some(base) => ShellConfig::save_diff_atomic_layered(path, &base, cfg, system_base.as_ref()),
         None => cfg.save_atomic(path),
     };
     write_res.map_err(|err| format!("Failed to save shell.toml: {err}"))?;

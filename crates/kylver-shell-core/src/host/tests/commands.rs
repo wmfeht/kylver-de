@@ -68,12 +68,7 @@ fn detached_app_command_strips_private_wayland_socket_and_exports_xwayland_displ
 }
 
 #[test]
-fn terminal_app_commands_honor_configured_terminal_when_dev_env_unset() {
-    if std::env::var_os(kylver_services::launcher::actions::KYLVER_DEV_TERMINAL_ENV)
-        .is_some_and(|v| !v.is_empty())
-    {
-        return;
-    }
+fn terminal_app_commands_honor_configured_terminal() {
     let displays = Displays {
         wayland_display: Some("wayland-1".into()),
         xwayland_display: None,

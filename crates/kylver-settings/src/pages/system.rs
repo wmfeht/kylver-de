@@ -3,6 +3,8 @@
 mod diagnostics;
 mod reset;
 
+use std::borrow::Cow;
+
 use kylver_kit::{IconName, KylverLook};
 use rune::{Color, El, Span, col, el, row, text};
 
@@ -13,7 +15,8 @@ use crate::controls::{
 };
 use crate::host::{ExtensionHealth, ReloadAllReport, ReloadStatus};
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, SearchResult};
+use crate::state::{SettingsPage, SettingsState};
 
 pub use diagnostics::{format_session_env_value, read_session_environment};
 pub(crate) use reset::reset_confirmation_modal;
@@ -113,6 +116,40 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
 fn matches_preferred_apps(diag: &crate::host::SettingsDiagnostics, query: &SearchQuery) -> bool {
     PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor])
         || PREFERRED_TERMINAL_META.matches_with(query, &[&diag.detected_terminal])
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let diag = &state.diagnostics;
+    let mut hits = Vec::new();
+    if PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor]) {
+        hits.push(preferred_command_hit(
+            PREFERRED_EDITOR_META,
+            &diag.detected_editor,
+        ));
+    }
+    if PREFERRED_TERMINAL_META.matches_with(query, &[&diag.detected_terminal]) {
+        hits.push(preferred_command_hit(
+            PREFERRED_TERMINAL_META,
+            &diag.detected_terminal,
+        ));
+    }
+    hits
+}
+
+fn preferred_command_hit(meta: SearchMeta, detected: &str) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::System,
+        destination: Cow::Borrowed("System \u{00B7} Defaults"),
+        title: meta.label.to_owned(),
+        current_value: detected.to_owned(),
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: format!("settings-text-{}", meta.id),
+    })
 }
 
 #[must_use]
@@ -647,7 +684,7 @@ mod tests {
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let mut state = SettingsState::new(host, SettingsPage::System);
 
-        // Identity card + 4 sections (Health & Services, Editor & Reload, Diagnostics & Paths, Reset).
+        // Identity card + 4 sections (Health & Services, Defaults & Reload, Diagnostics & Paths, Reset).
         let els = build(&state);
         assert_eq!(els.len(), 9);
 

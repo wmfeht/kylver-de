@@ -115,12 +115,23 @@ pub(in crate::host) fn diagnostics(host: &InMemorySettingsHost) -> SettingsDiagn
         .terminal
         .clone()
         .unwrap_or_else(|| "foot".to_owned());
+    let terminal_label = kylver_services::launcher::actions::parse_exec_argv(&detected_terminal)
+        .into_iter()
+        .next()
+        .map(|program| {
+            Path::new(&program)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&program)
+                .to_owned()
+        })
+        .unwrap_or_else(|| detected_terminal.clone());
     let detected_editor = g
         .shell_config
         .general
         .editor
         .clone()
-        .unwrap_or_else(|| format!("nvim ({detected_terminal})"));
+        .unwrap_or_else(|| format!("nvim ({terminal_label})"));
     SettingsDiagnostics {
         compositor_connected: true,
         socket_path: "/virtual/runtime/kylver-wayland-0.sock".to_owned(),

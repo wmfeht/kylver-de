@@ -1043,9 +1043,6 @@ mod tests {
 
     #[test]
     fn runner_resolves_terminal_from_shell_toml_general_terminal() {
-        if std::env::var_os(kylver_core::KYLVER_DEV_TERMINAL_ENV).is_some_and(|v| !v.is_empty()) {
-            return;
-        }
         let dir = tempfile::tempdir().expect("tempdir");
         let shell_toml = dir.path().join("shell.toml");
         fs::write(

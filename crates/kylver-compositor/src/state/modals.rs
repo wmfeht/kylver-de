@@ -183,10 +183,17 @@ impl KylverState {
         Some((parent_id, parent_z))
     }
 
-    pub(crate) fn is_elevated_dialog(&self, win_id: WindowId) -> bool {
-        self.modal_windows.contains(&win_id)
-            || self.has_cross_client_parent(win_id)
+    pub(crate) fn has_non_modal_dialog_parent(&self, win_id: WindowId) -> bool {
+        self.has_cross_client_parent(win_id)
             || (self.has_xdg_dialog_role(win_id) && self.modal_parent_window(win_id).is_some())
+    }
+
+    pub(crate) fn is_elevated_dialog(&self, win_id: WindowId) -> bool {
+        if self.modal_windows.contains(&win_id) {
+            return true;
+        }
+        self.core.window(win_id).is_some_and(|w| w.floating)
+            && self.has_non_modal_dialog_parent(win_id)
     }
 
     pub(crate) fn has_elevated_dialogs(&self) -> bool {
@@ -326,12 +333,19 @@ impl KylverState {
         {
             self.apply_modal_presentation(id, &toplevel, was_focused);
         } else {
-            let is_pending = self.pending_toplevel_placement.contains_key(&id);
-            if self.is_elevated_dialog(id) || is_pending {
-                let _ = self.apply_auto_float_placement(id, is_pending);
-            }
+            self.maybe_auto_float_child(id);
         }
         self.reconcile_initial_maximize(id);
+    }
+
+    fn maybe_auto_float_child(&mut self, id: WindowId) {
+        let is_pending = self.pending_toplevel_placement.contains_key(&id);
+        if !is_pending && !self.has_non_modal_dialog_parent(id) {
+            return;
+        }
+        if self.apply_auto_float_placement(id, is_pending) {
+            self.sync_core_modal_parents();
+        }
     }
 
     fn position_modal(

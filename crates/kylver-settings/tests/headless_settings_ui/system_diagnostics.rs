@@ -534,6 +534,17 @@ fn assert_terminal_search_matches() {
     let state =
         state_rt.inspect_state(|s| SettingsState::new(Arc::clone(&s.host), SettingsPage::System));
     assert!(pages::system::matches_search(&state, "terminal"));
+    let results = kylver_settings::search_results::collect_search_results(
+        &state,
+        &kylver_settings::search::SearchQuery::parse("terminal"),
+    );
+    let hit = results
+        .iter()
+        .find(|item| item.id == "system-preferred-terminal")
+        .expect("global search must surface direct Preferred terminal hit");
+    assert!(!hit.is_fallback);
+    assert_eq!(hit.page, SettingsPage::System);
+    assert_eq!(hit.focus_key, "settings-text-system-preferred-terminal");
     let mut rt = CpuPanelRuntime::new(
         kylver_settings::APP_ID,
         state,

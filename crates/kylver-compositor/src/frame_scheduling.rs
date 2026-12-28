@@ -10,7 +10,6 @@ use kylver_gpu::TearingPolicy;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-const SYSTEM_SHELL_CONFIG_PATH: &str = "/usr/share/kylver/shell.toml";
 const USER_SHELL_CONFIG_REL: &str = "kylver/shell.toml";
 const USER_COMPOSITOR_CONFIG_REL: &str = "kylver/kylver.toml";
 
@@ -174,10 +173,15 @@ impl FrameSchedulingConfig {
 
     #[must_use]
     pub fn default_config_paths() -> Vec<PathBuf> {
-        let mut layers = vec![PathBuf::from(SYSTEM_SHELL_CONFIG_PATH)];
-        if let Some(cfg_dir) = user_config_root() {
-            layers.push(cfg_dir.join(USER_SHELL_CONFIG_REL));
-            layers.push(cfg_dir.join(USER_COMPOSITOR_CONFIG_REL));
+        let env = kylver_tokens::XdgEnv::from_env();
+        let mut layers = kylver_tokens::kylver_data_file_candidates(&env, "shell.toml");
+        if let Some(cfg_dir) = env.kylver_config_dir() {
+            let user_shell = cfg_dir.join("shell.toml");
+            if let Some(pos) = layers.iter().position(|existing| existing == &user_shell) {
+                layers.remove(pos);
+            }
+            layers.push(user_shell);
+            layers.push(cfg_dir.join("kylver.toml"));
         }
         layers
     }
