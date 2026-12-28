@@ -335,7 +335,7 @@ impl StageBSceneHost {
     fn sync_frame_assets(
         &mut self,
         ctx: &VulkanHostContext,
-        state: &mut KylverState,
+        state_and_enc: (&mut KylverState, wgpu::CommandEncoder),
         asset_args: (
             u64,
             f32,
@@ -343,12 +343,14 @@ impl StageBSceneHost {
             Instant,
             kylver_core::OutputId,
         ),
-    ) -> Result<SyncedFrameAssets, GpuError> {
+    ) -> Result<(SyncedFrameAssets, wgpu::CommandEncoder), GpuError> {
+        let (state, encoder) = state_and_enc;
         let (ctx_gen, scene_scale, options, now, output) = asset_args;
         let software_cursor_metrics =
             self.upload_frame_software_cursor(ctx, state, (options.include_cursor, scene_scale))?;
         self.ssd_builder.set_scale(scene_scale);
-        let _ = self.sync_window_decorations(ctx, ctx_gen, state);
+        let (_, encoder) =
+            self.sync_window_decorations_into_encoder((ctx, ctx_gen), state, encoder);
         let wallpaper_draws = if options.only_window.is_none() {
             self.upload_active_wallpaper_layers(ctx, state, output)
         } else {
@@ -357,11 +359,14 @@ impl StageBSceneHost {
         let synced = self.sync_surface_buffers_with_extra(ctx, state, options.only_window);
         self.update_window_snapshots(state, &synced, now);
         self.prune_expired_crossfades(now);
-        Ok(SyncedFrameAssets {
-            software_cursor_metrics,
-            wallpaper_draws,
-            synced,
-        })
+        Ok((
+            SyncedFrameAssets {
+                software_cursor_metrics,
+                wallpaper_draws,
+                synced,
+            },
+            encoder,
+        ))
     }
 
     fn collect_prepared_windows(
@@ -507,13 +512,13 @@ impl StageBSceneHost {
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
         encoder_and_req: (
-            &mut wgpu::CommandEncoder,
+            wgpu::CommandEncoder,
             OutputRenderTargetSpec,
             StageBRenderOptions,
             bool,
         ),
-    ) -> Result<PreparedFrameScene, GpuError> {
-        let (encoder, spec, options, is_offscreen_capture) = encoder_and_req;
+    ) -> Result<(PreparedFrameScene, wgpu::CommandEncoder), GpuError> {
+        let (mut encoder, spec, options, is_offscreen_capture) = encoder_and_req;
         let now = Instant::now();
         let theme_revision = self.refresh_cached_theme(state);
         let hdr_ctx = OutputHdrFrameState::resolve(
@@ -521,21 +526,18 @@ impl StageBSceneHost {
             spec,
             is_offscreen_capture || options.exclude_capture_ui,
         );
-        self.compositor.begin_frame();
-        self.backdrop_blur.begin_frame();
-        self.backdrop_blur
-            .set_color_target(hdr_ctx.blur_color_target());
-        self.prune_live_windows_scratch(state);
+        self.begin_frame_scene_prep(state, hdr_ctx.blur_color_target());
 
-        let dirty_panels_encoded = self.sync_and_encode_shell_panels(state, panel_host, encoder)?;
+        let dirty_panels_encoded =
+            self.sync_and_encode_shell_panels(state, panel_host, &mut encoder)?;
         let panel_host_ref: &MemfdPanelHost = &*panel_host;
         let ctx = panel_host_ref.context();
         let max_tex_dim = ctx.device().limits().max_texture_dimension_2d.max(1);
         let viewport = OutputSceneViewport::resolve(state, spec, max_tex_dim);
 
-        let assets = self.sync_frame_assets(
+        let (assets, encoder) = self.sync_frame_assets(
             ctx,
-            state,
+            (state, encoder),
             (
                 panel_host_ref.context_generation(),
                 viewport.scene_scale,
@@ -544,15 +546,7 @@ impl StageBSceneHost {
                 viewport.scene_output_id,
             ),
         )?;
-
-        let (
-            target_workspace,
-            has_fullscreen,
-            overview_active,
-            ordered_windows,
-            style,
-            active_fades,
-        ) = self.build_prepared_scene_tail(
+        let tail = self.build_prepared_scene_tail(
             (ctx, state),
             panel_host_ref,
             (spec, &viewport, theme_revision, options, now),
@@ -562,27 +556,50 @@ impl StageBSceneHost {
             &hdr_ctx,
             (viewport.scene_output_id, options.only_window),
         );
+        let prepared = assemble_prepared_frame_scene(
+            (
+                now,
+                theme_revision,
+                dirty_panels_encoded,
+                scene_hdr_peak_nits,
+            ),
+            (viewport, hdr_ctx),
+            assets,
+            tail,
+        );
+        Ok((prepared, encoder))
+    }
 
-        Ok(PreparedFrameScene {
-            now,
-            theme_revision,
-            viewport,
-            hdr_ctx,
-            scene_hdr_peak_nits,
-            dirty_panels_encoded,
-            software_cursor_metrics: assets.software_cursor_metrics,
-            wallpaper_draws: assets.wallpaper_draws,
-            synced: assets.synced,
-            target_workspace,
-            has_fullscreen,
-            overview_active,
-            colors: style.colors,
-            panel_specs: style.panel_specs,
-            ordered_windows,
-            window_ssd_specs: style.window_ssd_specs,
-            ssd_instances: style.ssd_instances,
-            active_fades,
-        })
+    fn begin_frame_scene_prep(
+        &mut self,
+        state: &KylverState,
+        blur_color_target: kylver_gpu::BlurColorTarget,
+    ) {
+        self.compositor.begin_frame();
+        self.backdrop_blur.begin_frame();
+        self.backdrop_blur.set_color_target(blur_color_target);
+        self.prune_live_windows_scratch(state);
+    }
+
+    pub(super) fn sync_window_decorations_into_encoder(
+        &mut self,
+        ctx_and_gen: (&VulkanHostContext, u64),
+        state: &mut KylverState,
+        encoder: wgpu::CommandEncoder,
+    ) -> (bool, wgpu::CommandEncoder) {
+        let (ctx, ctx_gen) = ctx_and_gen;
+        self.decoration_host.install_batch_encoder(encoder);
+        let updated = self.sync_window_decorations(ctx, ctx_gen, state);
+        let encoder = self
+            .decoration_host
+            .take_batch_encoder()
+            .unwrap_or_else(|| {
+                ctx.device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("kylver-stage-b-frame-encoder"),
+                    })
+            });
+        (updated, encoder)
     }
 
     pub(super) fn restore_prepared_scratch(
@@ -596,6 +613,47 @@ impl StageBSceneHost {
         self.window_ssd_specs_scratch = prepared.window_ssd_specs;
         self.ssd_instance_scratch = prepared.ssd_instances;
         self.active_fades_scratch = prepared.active_fades;
+    }
+}
+
+type PreparedSceneTail = (
+    u32,
+    bool,
+    bool,
+    Vec<OrderedVisibleWindow>,
+    SyncedFrameStyle,
+    HashMap<WindowId, ActiveCrossfadeDraw>,
+);
+
+fn assemble_prepared_frame_scene(
+    meta: (Instant, u64, usize, f32),
+    view: (OutputSceneViewport, OutputHdrFrameState),
+    assets: SyncedFrameAssets,
+    tail: PreparedSceneTail,
+) -> PreparedFrameScene {
+    let (now, theme_revision, dirty_panels_encoded, scene_hdr_peak_nits) = meta;
+    let (viewport, hdr_ctx) = view;
+    let (target_workspace, has_fullscreen, overview_active, ordered_windows, style, active_fades) =
+        tail;
+    PreparedFrameScene {
+        now,
+        theme_revision,
+        viewport,
+        hdr_ctx,
+        scene_hdr_peak_nits,
+        dirty_panels_encoded,
+        software_cursor_metrics: assets.software_cursor_metrics,
+        wallpaper_draws: assets.wallpaper_draws,
+        synced: assets.synced,
+        target_workspace,
+        has_fullscreen,
+        overview_active,
+        colors: style.colors,
+        panel_specs: style.panel_specs,
+        ordered_windows,
+        window_ssd_specs: style.window_ssd_specs,
+        ssd_instances: style.ssd_instances,
+        active_fades,
     }
 }
 

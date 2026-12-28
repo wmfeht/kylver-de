@@ -1258,4 +1258,74 @@ mod tests {
         let p5 = tracker.plan_frame(1, snap(2, None, 3, Some(vec![popup_btn])));
         assert_eq!(p5.render_damage_rects, Some(vec![popup_btn]));
     }
+
+    #[test]
+    fn window_chrome_nine_slice_ring_damage_excludes_interior_and_handles_bleed_growth() {
+        let mut tracker = OutputDamageTracker::new();
+        let global = base_global(3840, 2160);
+        let content = PhysicalRect::new(100, 100, 1800, 1900);
+        let interior = PhysicalRect::new(300, 300, 1400, 1500);
+
+        let make_strips = |bleed: u32| -> (PhysicalRect, Vec<PhysicalRect>) {
+            let x0 = content.x - bleed;
+            let y0 = content.y - bleed;
+            let x1 = content.right() + bleed;
+            let y1 = content.bottom() + bleed;
+            let visual = PhysicalRect::new(x0, y0, x1 - x0, y1 - y0);
+            let band = bleed + 40;
+            let strips = vec![
+                PhysicalRect::new(x0, y0, x1 - x0, band),
+                PhysicalRect::new(x0, y1 - band, x1 - x0, band),
+                PhysicalRect::new(x0, y0 + band, band, (y1 - y0) - band * 2),
+                PhysicalRect::new(x1 - band, y0 + band, band, (y1 - y0) - band * 2),
+            ];
+            (visual, strips)
+        };
+
+        let make_snap = |bleed: u32, commit: u64, state_hash: u64, ring: bool| {
+            let (visual, strips) = make_strips(bleed);
+            OutputSceneSnapshot {
+                global: global.clone(),
+                elements: vec![TrackedDamageElement {
+                    key: DamageElementKey::WindowChrome(7),
+                    visual_bounds: visual,
+                    content_bounds: Some(content),
+                    blur_halo_bounds: None,
+                    state_hash,
+                    surface_commit: ring.then_some(commit),
+                    committed_damage: ring.then_some(strips),
+                }],
+            }
+        };
+
+        // Prime double-buffered slots.
+        let p1 = tracker.plan_frame(1, make_snap(40, 1, 100, true));
+        tracker.commit(p1.pending_commit);
+        let p2 = tracker.plan_frame(2, make_snap(40, 1, 100, true));
+        tracker.commit(p2.pending_commit);
+
+        // Focus transition bumps decoration commit AND expands shadow bleed 40 -> 45 px:
+        // damage must cover the union of old & new ring strips while leaving the interior untouched.
+        let p3 = tracker.plan_frame(1, make_snap(45, 2, 100, true));
+        let render3 = p3
+            .render_damage_rects
+            .as_ref()
+            .expect("ring transition must stay partial");
+        assert!(!render3.is_empty());
+        assert!(
+            render3.iter().all(|r| !r.intersects(interior)),
+            "window interior must not be damaged by 9-slice decoration transition: {render3:?}"
+        );
+        let top_edge_expanded = PhysicalRect::new(55, 55, 1890, 5);
+        assert!(render3.iter().any(|r| r.intersects(top_edge_expanded)));
+        tracker.commit(p3.pending_commit);
+
+        // Structural state_hash change (e.g. move/opacity/radius) still falls back to full bounds.
+        let p4 = tracker.plan_frame(2, make_snap(45, 3, 200, true));
+        let render4 = p4
+            .render_damage_rects
+            .as_ref()
+            .expect("bounded full window");
+        assert!(render4.iter().any(|r| r.contains(interior)));
+    }
 }

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use kylver_gpu::PhysicalRect;
 
-use super::{OutputSceneSnapshot, TrackedDamageElement};
+use super::{DamageElementKey, OutputSceneSnapshot, TrackedDamageElement};
 
 pub(super) struct ChangedRegions {
     pub(super) rects: Vec<PhysicalRect>,
@@ -78,17 +78,59 @@ impl Regions {
         self.add_halo(z_layer, element);
     }
 
+    fn can_diff_chrome_ring(prev: &TrackedDamageElement, current: &TrackedDamageElement) -> bool {
+        matches!(current.key, DamageElementKey::WindowChrome(_))
+            && prev.state_hash == current.state_hash
+            && prev.content_bounds == current.content_bounds
+            && prev.blur_halo_bounds.is_none()
+            && current.blur_halo_bounds.is_none()
+            && prev.committed_damage.is_some()
+            && current.committed_damage.is_some()
+    }
+
+    fn is_structure_changed(prev: &TrackedDamageElement, current: &TrackedDamageElement) -> bool {
+        prev.visual_bounds != current.visual_bounds
+            || prev.content_bounds != current.content_bounds
+            || prev.blur_halo_bounds != current.blur_halo_bounds
+            || prev.state_hash != current.state_hash
+    }
+
+    fn add_ring_strips(&mut self, z_layer: usize, element: &TrackedDamageElement) {
+        if let Some(rects) = &element.committed_damage {
+            for &rect in rects {
+                self.add(z_layer, rect);
+            }
+        }
+    }
+
+    fn try_add_chrome_ring_changes(
+        &mut self,
+        idx: usize,
+        prev: &TrackedDamageElement,
+        current: &TrackedDamageElement,
+    ) -> bool {
+        if !Self::can_diff_chrome_ring(prev, current) {
+            return false;
+        }
+        if prev.surface_commit != current.surface_commit
+            || prev.visual_bounds != current.visual_bounds
+        {
+            self.add_ring_strips(idx, prev);
+            self.add_ring_strips(idx, current);
+        }
+        true
+    }
+
     fn add_changes(
         &mut self,
         idx: usize,
         prev: &TrackedDamageElement,
         current: &TrackedDamageElement,
     ) {
-        let structure_changed = prev.visual_bounds != current.visual_bounds
-            || prev.content_bounds != current.content_bounds
-            || prev.blur_halo_bounds != current.blur_halo_bounds
-            || prev.state_hash != current.state_hash;
-        if structure_changed {
+        if self.try_add_chrome_ring_changes(idx, prev, current) {
+            return;
+        }
+        if Self::is_structure_changed(prev, current) {
             // Preserve insertion order for tie-breaking during clip coalescing.
             self.add(idx, prev.visual_bounds);
             self.add(idx, current.visual_bounds);

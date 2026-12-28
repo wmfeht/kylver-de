@@ -617,23 +617,30 @@ fn advance_scene_animations(rt: &mut DrmRuntime, animating: &mut bool) {
     }
 }
 
+fn mark_composited_outputs_dirty(rt: &mut DrmRuntime) -> bool {
+    let mut marked_any = false;
+    for slot in rt.outputs.values_mut() {
+        if slot.is_active() && !slot.last_frame_direct_scanout {
+            slot.needs_redraw = true;
+            marked_any = true;
+        }
+    }
+    marked_any
+}
+
 fn sync_scene_assets(rt: &mut DrmRuntime) -> bool {
-    let deco_updated = rt.scene.sync_window_decorations(
-        rt.panel_host.context(),
-        rt.panel_host.context_generation(),
-        &mut rt.state,
-    );
-    if deco_updated {
-        rt.wgpu_maintenance.mark_dirty();
-    }
+    let deco_pending = rt
+        .scene
+        .needs_window_decorations_sync(rt.panel_host.context_generation(), &mut rt.state);
     let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
-    let assets_changed = deco_updated || wallpaper_updated;
-    if assets_changed {
-        // Persist one-shot dirty flags onto every active output slot so deferred late-latch
-        // renders never drop decoration or wallpaper updates.
+    if wallpaper_updated {
         rt.mark_all_enabled_outputs_dirty();
+        return true;
     }
-    assets_changed
+    // Defer GPU decoration rasterization until an output is actually ready to render,
+    // avoiding wasted per-event GPU submits during late-latch wait windows while still
+    // waking composited (non-Direct-Scanout) outputs.
+    deco_pending && mark_composited_outputs_dirty(rt)
 }
 
 fn prepare_scene_for_render(rt: &mut DrmRuntime, animating: &mut bool) -> RenderPassFlags {

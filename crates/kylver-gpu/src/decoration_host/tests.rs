@@ -950,3 +950,101 @@ fn decoration_host_renders_caches_prunes_and_clears_overview_sections_and_card_f
     overview::prune_variants(&mut host);
     overview::clear_variants(&mut host, &hdr);
 }
+
+fn make_solid_gradient_ring(rgba: [f32; 4]) -> super::GradientRingDraw {
+    let mut stops = [(0.0_f32, [0.0_f32; 4]); kylver_core::MAX_DECORATION_GRADIENT_STOPS];
+    stops[0] = (0.0, rgba);
+    stops[1] = (1.0, rgba);
+    super::GradientRingDraw {
+        rect: [4.0, 4.0, 56.0, 56.0],
+        radii: [0.0; 4],
+        widths: [4.0; 4],
+        is_conic: false,
+        angle_rad: 0.0,
+        stop_count: 2,
+        stops,
+    }
+}
+
+fn read_internal_deco_rgba(
+    ctx: &VulkanHostContext,
+    host: &DecorationRenderHost,
+    id: DecorationSurfaceId,
+) -> Vec<u8> {
+    let super::SurfaceKey::Window(key) = super::SurfaceKey::from(id) else {
+        panic!("expected window key");
+    };
+    let surf = host.window_surfaces.get(&key).expect("window surface");
+    let super::DecorationBackingTarget::InternalTexture { _texture, .. } = &surf.target else {
+        panic!("expected internal texture");
+    };
+    crate::readback_texture_rgba(ctx, _texture, surf.target_width, surf.target_height)
+        .expect("readback")
+}
+
+#[test]
+fn decoration_host_batches_multiple_internal_textures_and_gradients_into_one_encoder() {
+    use rune::render::{Instance, KIND_EFFECT, NO_CLIP};
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut host =
+        DecorationRenderHost::new_internal_texture(&ctx).expect("internal texture deco host");
+    host.begin_frame();
+
+    let effect_inst = vec![Instance {
+        rect: [4.0, 4.0, 56.0, 56.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    }];
+    let enc = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-deco-batch"),
+        });
+    host.install_batch_encoder(enc);
+
+    let m_red = host
+        .render_window_nine_slice(
+            &ctx,
+            WindowId(10),
+            1,
+            0xA001,
+            64,
+            64,
+            &effect_inst,
+            &[make_solid_gradient_ring([1.0, 0.0, 0.0, 1.0])],
+        )
+        .expect("encode red gradient ring");
+    let m_blue = host
+        .render_window_nine_slice(
+            &ctx,
+            WindowId(11),
+            1,
+            0xA002,
+            64,
+            64,
+            &effect_inst,
+            &[make_solid_gradient_ring([0.0, 0.0, 1.0, 1.0])],
+        )
+        .expect("encode blue gradient ring");
+
+    let enc = host.take_batch_encoder().expect("shared encoder returned");
+    ctx.queue().submit(std::iter::once(enc.finish()));
+    let _ = ctx.device().poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+
+    assert!(m_red.rendered && m_blue.rendered);
+    assert_eq!(host.render_count(), 2);
+    let px_red = read_internal_deco_rgba(&ctx, &host, m_red.surface_id);
+    let px_blue = read_internal_deco_rgba(&ctx, &host, m_blue.surface_id);
+    let idx = (6 * 64 + 32) * 4;
+    assert!(px_red[idx] > 200 && px_red[idx + 2] < 30);
+    assert!(px_blue[idx + 2] > 200 && px_blue[idx] < 30);
+}

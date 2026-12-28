@@ -3,9 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use kylver_core::{
-    OVERVIEW_FILTER_HUD_INSET, OutputId, OverviewCardGeometry, OverviewSectionHeaderGeometry,
-    OverviewSectionKind, StashSuspendState, TabStripSpec, WindowDecorationContext, WindowId,
-    WindowPose,
+    OVERVIEW_FILTER_HUD_INSET, OutputId, OverviewCardGeometry, StashSuspendState, TabStripSpec,
+    WindowDecorationContext, WindowId, WindowPose,
 };
 use kylver_gpu::{
     BorderFxKind as GpuBorderFxKind, BorderOverlayEffects, DecorationDrawOutput,
@@ -34,6 +33,8 @@ use super::{
     types::{DecorationSyncKey, FROZEN_CAPTURE_VIEW_ID, WindowDecorationPlan},
 };
 
+pub(super) use super::decorations_overview::compute_overview_sections_hash;
+
 struct SyncWindowEntry {
     id: WindowId,
     vis_w: u32,
@@ -56,43 +57,6 @@ struct WindowPlanBuildCtx<'a> {
     overview_hovered: Option<WindowId>,
     overview_cards: &'a [OverviewCardGeometry],
     overview_card_by_win: &'a HashMap<WindowId, usize>,
-}
-
-pub(super) fn compute_overview_sections_hash(
-    overview_active: bool,
-    sections: &[OverviewSectionHeaderGeometry],
-    can_confirm_empty_preview: bool,
-) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    if !overview_active {
-        return hash;
-    }
-    fnv1a_mix_u64(&mut hash, u64::from(can_confirm_empty_preview));
-    for sec in sections {
-        fnv1a_mix_str(&mut hash, &sec.label);
-        if let Some(ref b) = sec.badge {
-            fnv1a_mix_u64(&mut hash, 1);
-            fnv1a_mix_str(&mut hash, b);
-        } else {
-            fnv1a_mix_u64(&mut hash, 0);
-        }
-        let is_active = matches!(
-            sec.kind,
-            OverviewSectionKind::Workspace {
-                is_active: true,
-                ..
-            }
-        );
-        fnv1a_mix_u64(
-            &mut hash,
-            u64::from(is_active)
-                | (u64::from(sec.is_empty_placeholder) << 1)
-                | (u64::from(sec.is_preview) << 2),
-        );
-        fnv1a_mix_u64(&mut hash, u64::from(sec.rect.width.to_bits()));
-        fnv1a_mix_u64(&mut hash, u64::from(sec.rect.y.to_bits()));
-    }
-    hash
 }
 
 fn compute_overview_cards_hash(overview_active: bool, cards: &[OverviewCardGeometry]) -> u64 {
@@ -866,6 +830,45 @@ impl StageBSceneHost {
         updated
     }
 
+    fn compute_decoration_sync_key(
+        ctx_gen: u64,
+        state: &mut KylverState,
+    ) -> (
+        std::sync::Arc<kylver_tokens::ThemeSnapshot>,
+        u64,
+        OverviewViewport,
+        DecorationSyncKey,
+    ) {
+        let snap = state.theme_store.snapshot();
+        let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
+        let animations_enabled = snap.tokens.motion.animations_enabled;
+        let viewport = resolve_overview_viewport(state, state.core.is_overview_active());
+        let overview_shortcuts_hash = if viewport.active {
+            hash_overview_shortcuts(state.refresh_overview_target_shortcuts())
+        } else {
+            0
+        };
+        let sync_key = build_decoration_sync_key(
+            state,
+            ctx_gen,
+            (theme_rev, animations_enabled),
+            (&viewport, overview_shortcuts_hash),
+        );
+        (snap, theme_rev, viewport, sync_key)
+    }
+
+    #[must_use]
+    pub fn needs_window_decorations_sync(&self, ctx_gen: u64, state: &mut KylverState) -> bool {
+        if self.deco_ctx_generation != 0 && self.deco_ctx_generation != ctx_gen {
+            return true;
+        }
+        if state.decorations_dirty {
+            return true;
+        }
+        let (_, _, _, sync_key) = Self::compute_decoration_sync_key(ctx_gen, state);
+        self.last_deco_sync_key != Some(sync_key)
+    }
+
     pub fn sync_window_decorations(
         &mut self,
         ctx: &VulkanHostContext,
@@ -876,21 +879,8 @@ impl StageBSceneHost {
             return false;
         }
 
-        let snap = state.theme_store.snapshot();
-        let theme_rev = snap.revision ^ state.decoration_registry.revision().rotate_left(32);
-        let animations_enabled = snap.tokens.motion.animations_enabled;
-        let viewport = resolve_overview_viewport(state, state.core.is_overview_active());
-        let overview_shortcuts_hash = if viewport.active {
-            hash_overview_shortcuts(state.refresh_overview_target_shortcuts())
-        } else {
-            0
-        };
-        let mut sync_key = build_decoration_sync_key(
-            state,
-            ctx_gen,
-            (theme_rev, animations_enabled),
-            (&viewport, overview_shortcuts_hash),
-        );
+        let (snap, theme_rev, viewport, mut sync_key) =
+            Self::compute_decoration_sync_key(ctx_gen, state);
 
         if !state.decorations_dirty && self.last_deco_sync_key == Some(sync_key) {
             return false;

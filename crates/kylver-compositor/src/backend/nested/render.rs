@@ -108,8 +108,7 @@ impl NestedBackend {
         if self.state.take_needs_redraw() {
             self.needs_redraw = true;
         }
-        let deco_updated = self.graphics.scene.sync_window_decorations(
-            self.graphics.panel_host.context(),
+        let deco_pending = self.graphics.scene.needs_window_decorations_sync(
             self.graphics.panel_host.context_generation(),
             &mut self.state,
         );
@@ -117,7 +116,7 @@ impl NestedBackend {
 
         let animating_or_dirty =
             self.needs_redraw || animating || self.state.night_light.is_toggle_ramping();
-        animating_or_dirty || deco_updated || wallpaper_updated || self.scene_has_pending_work()
+        animating_or_dirty || deco_pending || wallpaper_updated || self.scene_has_pending_work()
     }
 
     fn scene_has_pending_work(&self) -> bool {

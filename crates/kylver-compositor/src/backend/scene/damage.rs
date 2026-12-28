@@ -316,3 +316,242 @@ pub(super) fn build_surface_damage_element(
         committed_damage,
     })
 }
+
+pub(super) fn mix_render_mode_geometry(mode: RenderMode, hash: &mut u64) {
+    match mode {
+        RenderMode::NineSlice {
+            patch_width,
+            patch_height,
+            slice_left,
+            slice_top,
+            slice_right,
+            slice_bottom,
+            bleed,
+            ..
+        } => {
+            for v in [
+                1_u32,
+                patch_width,
+                patch_height,
+                slice_left,
+                slice_top,
+                slice_right,
+                slice_bottom,
+                bleed.left,
+                bleed.top,
+                bleed.right,
+                bleed.bottom,
+            ] {
+                fnv1a_mix_u64(hash, u64::from(v));
+            }
+        }
+        RenderMode::FullFrame {
+            width,
+            height,
+            bleed,
+            ..
+        } => {
+            for v in [
+                2_u32,
+                width,
+                height,
+                bleed.left,
+                bleed.top,
+                bleed.right,
+                bleed.bottom,
+            ] {
+                fnv1a_mix_u64(hash, u64::from(v));
+            }
+        }
+    }
+}
+
+struct RingPerimeter {
+    outer_x0: f32,
+    outer_y0: f32,
+    outer_x1: f32,
+    outer_y1: f32,
+    hole_x0: f32,
+    hole_y0: f32,
+    hole_x1: f32,
+    hole_y1: f32,
+}
+
+impl RingPerimeter {
+    fn from_anchor(anchor: Rect) -> Self {
+        let x1 = anchor.x + anchor.width;
+        let y1 = anchor.y + anchor.height;
+        Self {
+            outer_x0: anchor.x,
+            outer_y0: anchor.y,
+            outer_x1: x1,
+            outer_y1: y1,
+            hole_x0: anchor.x,
+            hole_y0: anchor.y,
+            hole_x1: x1,
+            hole_y1: y1,
+        }
+    }
+
+    fn absorb_pass(&mut self, anchor: Rect, mode: RenderMode) -> bool {
+        let RenderMode::NineSlice {
+            slice_left,
+            slice_top,
+            slice_right,
+            slice_bottom,
+            bleed,
+            ..
+        } = mode
+        else {
+            return false;
+        };
+        let ox0 = anchor.x - bleed.left as f32;
+        let oy0 = anchor.y - bleed.top as f32;
+        let ox1 = anchor.x + anchor.width + bleed.right as f32;
+        let oy1 = anchor.y + anchor.height + bleed.bottom as f32;
+        self.outer_x0 = self.outer_x0.min(ox0);
+        self.outer_y0 = self.outer_y0.min(oy0);
+        self.outer_x1 = self.outer_x1.max(ox1);
+        self.outer_y1 = self.outer_y1.max(oy1);
+        self.hole_x0 = self.hole_x0.max(ox0 + slice_left as f32);
+        self.hole_y0 = self.hole_y0.max(oy0 + slice_top as f32);
+        self.hole_x1 = self.hole_x1.min(ox1 - slice_right as f32);
+        self.hole_y1 = self.hole_y1.min(oy1 - slice_bottom as f32);
+        true
+    }
+
+    fn logical_strips(&self) -> Option<[Rect; 4]> {
+        if self.hole_x1 <= self.hole_x0 + 1.0 || self.hole_y1 <= self.hole_y0 + 1.0 {
+            return None;
+        }
+        let ow = self.outer_x1 - self.outer_x0;
+        let hh = self.hole_y1 - self.hole_y0;
+        Some([
+            Rect::new(
+                self.outer_x0,
+                self.outer_y0,
+                ow,
+                (self.hole_y0 - self.outer_y0).max(0.0),
+            ),
+            Rect::new(
+                self.outer_x0,
+                self.hole_y1,
+                ow,
+                (self.outer_y1 - self.hole_y1).max(0.0),
+            ),
+            Rect::new(
+                self.outer_x0,
+                self.hole_y0,
+                (self.hole_x0 - self.outer_x0).max(0.0),
+                hh,
+            ),
+            Rect::new(
+                self.hole_x1,
+                self.hole_y0,
+                (self.outer_x1 - self.hole_x1).max(0.0),
+                hh,
+            ),
+        ])
+    }
+}
+
+pub(super) fn project_nine_slice_ring_strips(
+    proj: DamageProjection,
+    anchor: Rect,
+    plan: super::types::WindowDecorationPlan,
+) -> Option<Vec<PhysicalRect>> {
+    if plan.tab_indicator.is_some() || plan.label.is_some() {
+        return None;
+    }
+    let passes = [plan.underlay, plan.overlay];
+    if passes.iter().all(Option::is_none) {
+        return Some(Vec::new());
+    }
+    let mut perimeter = RingPerimeter::from_anchor(anchor);
+    for (_, mode, _, _) in passes.into_iter().flatten() {
+        if !perimeter.absorb_pass(anchor, mode) {
+            return None;
+        }
+    }
+    let strips = perimeter.logical_strips()?;
+    Some(
+        strips
+            .into_iter()
+            .filter(|r| r.width > 0.0 && r.height > 0.0)
+            .filter_map(|r| proj.project_rect(r))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_gpu::DecorationSurfaceId;
+
+    fn sample_nine_slice_mode(bleed: (u32, u32, u32, u32), slice: u32) -> RenderMode {
+        RenderMode::NineSlice {
+            patch_width: 200,
+            patch_height: 200,
+            slice_left: slice,
+            slice_top: slice,
+            slice_right: slice,
+            slice_bottom: slice,
+            bleed: kylver_ssd::BleedInsets {
+                left: bleed.0,
+                top: bleed.1,
+                right: bleed.2,
+                bottom: bleed.3,
+            },
+            cache_key: 1,
+        }
+    }
+
+    #[test]
+    fn nine_slice_ring_strips_cover_bleed_and_leave_window_interior_untouched() {
+        let proj = DamageProjection {
+            src_logical_size: [3840.0, 2160.0],
+            scene_phys_size: (3840, 2160),
+            scene_scale: 1.0,
+            scene_transform: OutputTransform::Normal,
+        };
+        let anchor = Rect::new(100.0, 100.0, 1800.0, 1900.0);
+        let plan = super::super::types::WindowDecorationPlan {
+            client_radii: [0.0; 4],
+            underlay: Some((
+                DecorationSurfaceId::NineSlicePatch(1),
+                sample_nine_slice_mode((40, 40, 40, 45), 85),
+                200,
+                200,
+            )),
+            overlay: Some((
+                DecorationSurfaceId::NineSlicePatch(2),
+                sample_nine_slice_mode((3, 3, 3, 3), 10),
+                64,
+                64,
+            )),
+            label: None,
+            tab_indicator: None,
+        };
+
+        let strips = project_nine_slice_ring_strips(proj, anchor, plan).expect("ring strips");
+        assert_eq!(strips.len(), 4);
+        let interior = PhysicalRect::new(200, 200, 1600, 1700);
+        assert!(strips.iter().all(|s| !s.intersects(interior)));
+
+        let full_frame = super::super::types::WindowDecorationPlan {
+            overlay: Some((
+                DecorationSurfaceId::NineSlicePatch(3),
+                RenderMode::FullFrame {
+                    width: 1806,
+                    height: 1906,
+                    bleed: kylver_ssd::BleedInsets::default(),
+                    cache_key: 3,
+                },
+                1806,
+                1906,
+            )),
+            ..plan
+        };
+        assert!(project_nine_slice_ring_strips(proj, anchor, full_frame).is_none());
+    }
+}

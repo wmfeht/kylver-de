@@ -940,22 +940,17 @@ impl StageBSceneHost {
             );
         }
 
-        let mut encoder =
+        let encoder =
             panel_host
                 .context()
                 .device()
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kylver-stage-b-frame-encoder"),
                 });
-        let prepared = self.prepare_frame_scene(
+        let (prepared, mut encoder) = self.prepare_frame_scene(
             state,
             panel_host,
-            (
-                &mut encoder,
-                req.spec,
-                req.options,
-                req.is_offscreen_capture,
-            ),
+            (encoder, req.spec, req.options, req.is_offscreen_capture),
         )?;
         let panel_host_ref: &MemfdPanelHost = &*panel_host;
         let (drawn_dmabuf_ids, scene_passes, blur_stats, use_intermediate, dirty_panels) = self
