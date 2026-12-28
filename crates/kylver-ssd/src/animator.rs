@@ -49,6 +49,7 @@ struct WindowAnimState {
     spring: Option<DecorationSpring>,
     fade: Option<FocusFade>,
     focus: Option<bool>,
+    visible: bool,
 }
 
 impl WindowAnimState {
@@ -59,7 +60,12 @@ impl WindowAnimState {
             spring: None,
             fade: None,
             focus,
+            visible: true,
         }
+    }
+
+    fn is_continuously_animated(&self) -> bool {
+        self.visible && self.last_resolved.has_continuous_animation()
     }
 
     fn set_target(
@@ -192,7 +198,20 @@ impl DecorationAnimator {
             && self
                 .windows
                 .values()
-                .any(|w| w.last_resolved.has_continuous_animation());
+                .any(WindowAnimState::is_continuously_animated);
+    }
+
+    pub fn set_visible_windows(
+        &mut self,
+        visible: &HashSet<WindowId>,
+        animations_enabled: bool,
+    ) -> bool {
+        let prev = self.any_continuous;
+        for (&id, entry) in &mut self.windows {
+            entry.visible = visible.contains(&id);
+        }
+        self.refresh_any_continuous(animations_enabled);
+        self.any_continuous != prev
     }
 
     pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) -> bool {
@@ -238,6 +257,7 @@ impl DecorationAnimator {
     ) -> bool {
         let prev_any_continuous = self.any_continuous;
         let changed = if let Some(entry) = self.windows.get_mut(&window_id) {
+            entry.visible = true;
             entry.set_target(target, animations_enabled, focus)
         } else {
             self.windows
@@ -267,9 +287,7 @@ impl DecorationAnimator {
             let outcome = entry.step(dt);
             any_transition |= outcome.still_moving;
             changed |= outcome.changed;
-            if animations_enabled && entry.last_resolved.has_continuous_animation() {
-                any_continuous = true;
-            }
+            any_continuous |= animations_enabled && entry.is_continuously_animated();
         }
         self.any_continuous = any_continuous;
         changed |= any_continuous != prev_any_continuous;
@@ -566,7 +584,9 @@ fn blend_border(
     b: &ResolvedBorderLayer,
     t: f32,
 ) -> Option<ResolvedBorderLayer> {
-    if a.placement != b.placement {
+    if a.placement != b.placement
+        || std::mem::discriminant(&a.paint) != std::mem::discriminant(&b.paint)
+    {
         return None;
     }
     let widths = [

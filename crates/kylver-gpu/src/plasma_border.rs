@@ -6,6 +6,9 @@ use rune_fx::{
     ElectricParams, ElectricStyle, FireParams, Fx, FxFrame, FxOptions, FxRenderer, FxSlot, Rgb,
     Shape,
 };
+use tracing::warn;
+
+const MIN_FX_STORAGE_BUFFERS: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlasmaBorderDraw {
@@ -31,6 +34,7 @@ pub struct PlasmaPrepare<'a> {
 pub struct PlasmaBorderPipeline {
     renderer: Option<FxRenderer>,
     layer_count: usize,
+    unsupported: bool,
 }
 
 impl std::fmt::Debug for PlasmaBorderPipeline {
@@ -38,6 +42,7 @@ impl std::fmt::Debug for PlasmaBorderPipeline {
         f.debug_struct("PlasmaBorderPipeline")
             .field("initialized", &self.renderer.is_some())
             .field("layer_count", &self.layer_count)
+            .field("unsupported", &self.unsupported)
             .finish()
     }
 }
@@ -48,12 +53,40 @@ impl PlasmaBorderPipeline {
         Self {
             renderer: None,
             layer_count: 0,
+            unsupported: false,
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.layer_count = 0;
     }
 
     pub fn reset(&mut self) {
         self.renderer = None;
         self.layer_count = 0;
+        self.unsupported = false;
+    }
+
+    fn ensure_renderer(&mut self, device: &wgpu::Device) -> Option<&mut FxRenderer> {
+        if self.unsupported {
+            return None;
+        }
+        if self.renderer.is_none() {
+            let max_sb = device.limits().max_storage_buffers_per_shader_stage;
+            if max_sb < MIN_FX_STORAGE_BUFFERS {
+                self.unsupported = true;
+                warn!(
+                    max_storage_buffers = max_sb,
+                    required = MIN_FX_STORAGE_BUFFERS,
+                    "skipping plasma lightning border: adapter lacks fragment storage buffers"
+                );
+                return None;
+            }
+            let mut fx = FxRenderer::new(device, OFFSCREEN_FORMAT, FxOptions { dither: true });
+            fx.set_srgb_blend(true);
+            self.renderer = Some(fx);
+        }
+        self.renderer.as_mut()
     }
 
     pub fn prepare(&mut self, req: PlasmaPrepare<'_>) {
@@ -63,36 +96,36 @@ impl PlasmaBorderPipeline {
         }
         let device = req.ctx.device();
         let queue = req.ctx.queue();
-        let renderer = self.renderer.get_or_insert_with(|| {
-            let mut fx = FxRenderer::new(device, OFFSCREEN_FORMAT, FxOptions { dither: true });
-            fx.set_srgb_blend(true);
-            fx
-        });
+        let Some(renderer) = self.ensure_renderer(device) else {
+            self.layer_count = 0;
+            return;
+        };
 
         let mut layers = Vec::with_capacity(req.effects.len() * 2);
         let mut slots = Vec::with_capacity(req.effects.len() * 2);
         for eff in req.effects {
             let shape = border_shape(eff.rect, eff.radii);
-            let opacity = eff.opacity.clamp(0.0, 1.0);
+            let opacity = (finite_unit(eff.opacity) * finite_unit(eff.color[3])).clamp(0.0, 1.0);
+            let time = finite_or(eff.time, 0.0).max(0.0);
             let seed = eff.seed.max(1);
             layers.push(
                 Fx::fire(plasma_params(eff))
                     .on(shape)
-                    .at(eff.time)
+                    .at(time)
                     .seed(seed.wrapping_add(37))
                     .opacity(opacity),
             );
             layers.push(
                 Fx::electric(electric_params(eff))
                     .on(shape)
-                    .at(eff.time)
+                    .at(time)
                     .seed(seed.wrapping_add(41))
                     .opacity(opacity),
             );
             slots.push(FxSlot::default());
             slots.push(FxSlot::default());
         }
-        self.layer_count = layers.len();
+        let layer_count = layers.len();
         renderer.prepare_with_encoder(
             device,
             queue,
@@ -106,6 +139,7 @@ impl PlasmaBorderPipeline {
             },
             &slots,
         );
+        self.layer_count = layer_count;
     }
 
     pub fn draw_slot(&self, pass: &mut wgpu::RenderPass<'_>, slot: usize) {
@@ -121,62 +155,101 @@ impl PlasmaBorderPipeline {
     }
 }
 
-fn border_shape([x, y, w, h]: [f32; 4], radii: [f32; 4]) -> Shape {
-    let w = w.max(1.0);
-    let h = h.max(1.0);
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+fn finite_unit(v: f32) -> f32 {
+    finite_or(v, 0.0).clamp(0.0, 1.0)
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    let c = finite_unit(c);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_rgb(srgb: [f32; 3]) -> Rgb {
+    Rgb([
+        srgb_to_linear(srgb[0]),
+        srgb_to_linear(srgb[1]),
+        srgb_to_linear(srgb[2]),
+    ])
+}
+
+fn border_shape(rect: [f32; 4], radii: [f32; 4]) -> Shape {
+    let x = finite_or(rect[0], 0.0);
+    let y = finite_or(rect[1], 0.0);
+    let w = finite_or(rect[2], 1.0).max(1.0);
+    let h = finite_or(rect[3], 1.0).max(1.0);
     let max_r = (w.min(h) * 0.5).max(1.0);
-    let raw_r = radii.into_iter().fold(0.0_f32, |a, v| a.max(v.abs()));
+    let raw_r = radii
+        .into_iter()
+        .fold(0.0_f32, |a, v| a.max(finite_or(v, 0.0).abs()));
     // Keep a small minimum corner radius so perimeter filament tangents stay smooth.
     let safe_r = raw_r.clamp(2.0_f32.min(max_r), max_r);
     Shape::rounded(x, y, w, h, safe_r)
 }
 
-fn mix_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> Rgb {
+fn mix_srgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
-    Rgb([
+    [
         a[0] + (b[0] - a[0]) * t,
         a[1] + (b[1] - a[1]) * t,
         a[2] + (b[2] - a[2]) * t,
-    ])
+    ]
 }
 
 fn plasma_palette(color: [f32; 4], is_light: bool) -> (Rgb, Rgb, Rgb, Rgb) {
     let c = [
-        color[0].clamp(0.0, 1.0),
-        color[1].clamp(0.0, 1.0),
-        color[2].clamp(0.0, 1.0),
+        finite_unit(color[0]),
+        finite_unit(color[1]),
+        finite_unit(color[2]),
     ];
-    let low = Rgb([
-        (c[0] * 0.34 + 0.10).clamp(0.0, 1.0),
-        (c[1] * 0.24 + 0.05).clamp(0.0, 1.0),
-        (c[2] * 0.55 + 0.24).clamp(0.0, 1.0),
-    ]);
-    let mid = Rgb(c);
-    let hot = mix_rgb(c, [1.0, 1.0, 1.0], if is_light { 0.68 } else { 0.80 });
-    let cool = Rgb([
-        (c[0] * 0.55 + 0.14).clamp(0.0, 1.0),
-        (c[1] * 0.42 + 0.08).clamp(0.0, 1.0),
-        (c[2] * 0.80 + 0.20).clamp(0.0, 1.0),
-    ]);
-    (low, mid, hot, cool)
+    let low = [
+        (c[0] * 0.42).clamp(0.0, 1.0),
+        (c[1] * 0.34).clamp(0.0, 1.0),
+        (c[2] * 0.54 + 0.06).clamp(0.0, 1.0),
+    ];
+    let hot = mix_srgb(c, [1.0, 1.0, 1.0], if is_light { 0.68 } else { 0.82 });
+    let cool = [
+        (c[0] * 0.66).clamp(0.0, 1.0),
+        (c[1] * 0.58).clamp(0.0, 1.0),
+        (c[2] * 0.82 + 0.08).clamp(0.0, 1.0),
+    ];
+    (
+        linear_rgb(low),
+        linear_rgb(c),
+        linear_rgb(hot),
+        linear_rgb(cool),
+    )
+}
+
+fn thickness_factor(thickness: f32) -> f32 {
+    let clamped = finite_or(thickness, 2.0).clamp(2.0, 16.0);
+    ((clamped - 2.0) / 14.0).clamp(0.0, 1.0)
 }
 
 fn plasma_params(eff: &PlasmaBorderDraw) -> FireParams {
     let (low, mid, hot, _) = plasma_palette(eff.color, eff.is_light);
     let base = FireParams::plasma();
-    let thickness = eff.thickness.clamp(0.5, 16.0);
+    let t = thickness_factor(eff.thickness);
+    let intensity = finite_or(eff.intensity, 1.0).clamp(0.0, 3.0);
     FireParams {
         low,
         mid,
         hot,
-        height: (26.0 + thickness * 2.2).clamp(24.0, 44.0),
+        height: 24.0 + t * 22.0,
         scale: 18.0,
         speed: 1.45,
-        intensity: (if eff.is_light { 1.25 } else { 1.08 }) * eff.intensity.max(0.0),
+        intensity: (if eff.is_light { 1.25 } else { 1.15 }) * intensity,
         warp: 1.1,
         sides: 0.62,
         base_glow: 0.72,
-        occlusion: if eff.is_light { 0.88 } else { 0.28 },
+        occlusion: if eff.is_light { 0.90 } else { 0.55 },
         swirl: 0.95,
         ..base
     }
@@ -184,24 +257,25 @@ fn plasma_params(eff: &PlasmaBorderDraw) -> FireParams {
 
 fn electric_params(eff: &PlasmaBorderDraw) -> ElectricParams {
     let (_, mid, hot, cool) = plasma_palette(eff.color, eff.is_light);
-    let thickness = eff.thickness.clamp(0.5, 16.0);
+    let t = thickness_factor(eff.thickness);
+    let intensity = finite_or(eff.intensity, 1.0).clamp(0.0, 3.0);
     ElectricParams {
         style: ElectricStyle::Border,
         color: mid,
         core: hot,
         cool,
-        amplitude: (4.8 + thickness * 0.65).clamp(4.0, 10.0),
+        amplitude: 4.5 + t * 5.0,
         frequency: 2.6,
         speed: 3.8,
-        core_width: (0.55 + thickness * 0.12).clamp(0.55, 1.5),
-        intensity: (if eff.is_light { 1.25 } else { 1.12 }) * eff.intensity.max(0.0),
-        glow: (5.5 + thickness * 0.55).clamp(5.0, 10.0),
+        core_width: 0.55 + t * 0.95,
+        intensity: (if eff.is_light { 1.25 } else { 1.18 }) * intensity,
+        glow: 5.0 + t * 4.5,
         forks: 0.72,
         flicker: 0.55,
         strands: 2,
-        gap: 2.5,
-        fork_len: (20.0 + thickness * 1.4).clamp(18.0, 30.0),
-        occlusion: if eff.is_light { 0.85 } else { 0.18 },
+        gap: 2.5 + t * 1.5,
+        fork_len: 16.0 + t * 12.0,
+        occlusion: if eff.is_light { 0.88 } else { 0.50 },
         zap: None,
     }
 }

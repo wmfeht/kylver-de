@@ -110,6 +110,12 @@ fn merge_border(state_table: &mut Table, border: &BorderStyleOverride) {
     if let Some(edges) = border.edges {
         sub.insert("edges".to_owned(), Value::String(edges.as_str().to_owned()));
     }
+    if let Some(effect) = border.effect {
+        sub.insert(
+            "effect".to_owned(),
+            Value::String(effect.as_str().to_owned()),
+        );
+    }
 }
 
 fn merge_glow(state_table: &mut Table, glow: &GlowStyleOverride) {

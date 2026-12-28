@@ -879,7 +879,9 @@ impl DecorationRenderHost {
             self.renderer.draw(encoder, target.render_view(), clear);
             return;
         }
-        if !draw.plasma_effects.is_empty() {
+        if draw.plasma_effects.is_empty() {
+            self.plasma_pipeline.clear();
+        } else {
             let viewport = (target.width(), target.height());
             self.plasma_pipeline.prepare(PlasmaPrepare {
                 ctx: draw.ctx,

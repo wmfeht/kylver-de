@@ -181,6 +181,15 @@ impl SsdEngine {
         self.prune_closed_with(|id| live.contains(&id));
     }
 
+    pub fn set_visible_windows(&mut self, visible: &HashSet<WindowId>, animations_enabled: bool) {
+        if self
+            .animator
+            .set_visible_windows(visible, animations_enabled)
+        {
+            self.bump_revision();
+        }
+    }
+
     pub fn update_window(
         &mut self,
         provider: &mut impl DecorationProvider,

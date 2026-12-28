@@ -12,8 +12,8 @@ use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 
 use crate::controls::{
     ChoiceOption, ChoiceSpec, Range, body_font, card_surface, choice_menu_sized,
-    keyed_number_stepper, panel_border, row_desc_font, row_title_font, scaled_font,
-    small_medium_font, switch_control,
+    keyed_number_stepper, panel_border, readable_body_ink, row_desc_font, row_title_font,
+    scaled_font, small_medium_font, switch_control,
 };
 use crate::state::{ColorLayerTarget, SettingsState};
 
@@ -64,7 +64,15 @@ pub(super) fn build_styles_editor(
     let selected = state.window_styles_ui.selected_state;
     let resolved = resolve_window_style(selected, tokens);
     let theme_name = active_theme_label(state);
-    let overridden = tokens.window_styles.overridden_fields(selected);
+    let mut overridden = tokens.window_styles.overridden_fields(selected);
+    if resolved.border.effect == BorderEffect::PlasmaLightning {
+        overridden.retain(|f| {
+            !matches!(
+                f,
+                WindowStyleField::BorderPlacement | WindowStyleField::BorderEdges
+            )
+        });
+    }
     let ctx = EditorCtx {
         state,
         resolved: &resolved,
@@ -498,7 +506,7 @@ fn border_editable_rows(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<El
                 field: WindowStyleField::BorderEffect,
                 id: "window-styles-border-effect",
                 title: "Border effect",
-                width: 148.0,
+                width: 162.0,
                 current: b.effect,
                 values: &BorderEffect::ALL,
                 label: BorderEffect::label,
@@ -546,16 +554,24 @@ fn border_editable_rows(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<El
     if b.effect == BorderEffect::Solid {
         rows.extend(border_choice_rows(ctx, b, menu_layer));
     } else {
-        rows.push(
-            text("Swirling plasma and crackling lightning around the outside edge.")
-                .font(row_desc_font(ctx.look()))
-                .color(ctx.look().kit.c.text_muted)
-                .w_full()
-                .min_w(0.0)
-                .wrap(),
-        );
+        rows.push(plasma_effect_note(ctx.look()));
     }
     rows
+}
+
+fn plasma_effect_note(look: &KylverLook) -> El {
+    let note_ink = readable_body_ink(
+        look,
+        look.kit.c.bg_base,
+        card_surface(look),
+        look.kit.c.text_muted,
+    );
+    text("Swirling plasma and crackling lightning around the outside edge.")
+        .font(row_desc_font(look))
+        .color(note_ink)
+        .w_full()
+        .min_w(0.0)
+        .wrap()
 }
 
 fn border_choice_rows(
@@ -978,7 +994,7 @@ fn layer_card_shell(look: &KylverLook, key: &'static str, header: El, body: El) 
         .key(key)
         .grow(1.0)
         .flex_basis(280.0)
-        .min_w(260.0)
+        .min_w(280.0)
         .padding(18.0)
         .radius(look.round(12.0))
         .fill(card_surface(look))

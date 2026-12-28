@@ -230,6 +230,11 @@ impl KylverState {
             self.update_single_window_decoration(entry, &pass);
         }
 
+        let visible_ids: std::collections::HashSet<WindowId> =
+            visible_windows.iter().map(|entry| entry.id).collect();
+        self.ssd_engine
+            .set_visible_windows(&visible_ids, snap.tokens.motion.animations_enabled);
+
         self.decorations_dirty = false;
     }
 

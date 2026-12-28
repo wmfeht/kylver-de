@@ -254,3 +254,32 @@ fn persist_user_wallpaper_update_leaves_wallpapers_toml_untouched_when_theme_tom
     let after = fs::read_to_string(&state_path).expect("read wallpapers.toml");
     assert_eq!(after, initial_wallpapers);
 }
+
+#[test]
+fn persist_user_override_roundtrips_window_style_border_effect() {
+    let dir = TempDir::new().expect("tempdir");
+    let theme_path = dir.path().join("theme.toml");
+    let store = ThemeStore::load_from_paths(None, Some(theme_path.clone()));
+
+    let mut patch = ThemeOverride::default();
+    patch
+        .window_styles
+        .get_or_insert_with(crate::WindowStylesOverride::default)
+        .for_state_mut(crate::WindowStyleState::Focused)
+        .border = Some(crate::BorderStyleOverride {
+        enabled: Some(true),
+        effect: Some(crate::BorderEffect::PlasmaLightning),
+        ..crate::BorderStyleOverride::default()
+    });
+    store
+        .persist_user_override(&patch)
+        .expect("persist plasma border effect");
+
+    let reloaded = ThemeStore::load_from_paths(None, Some(theme_path));
+    let resolved = crate::resolve_window_style(
+        crate::WindowStyleState::Focused,
+        &reloaded.snapshot().tokens,
+    );
+    assert_eq!(resolved.border.effect, crate::BorderEffect::PlasmaLightning);
+    assert!(resolved.border.is_visible());
+}

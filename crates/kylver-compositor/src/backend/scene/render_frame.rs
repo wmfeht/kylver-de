@@ -165,6 +165,7 @@ fn compute_partial_damage_plan(
         window_ssd_specs: &prepared.window_ssd_specs,
         window_decorations: &host.window_decorations,
         deco_view_ids: &host.deco_view_ids,
+        deco_content_revs: &host.deco_content_revs,
         panel_specs: &prepared.panel_specs,
         ssd_metrics: &prepared.colors.ssd_metrics,
         spec: vp.spec,

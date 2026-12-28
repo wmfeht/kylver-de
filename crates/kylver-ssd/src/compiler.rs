@@ -41,7 +41,6 @@ pub struct PlasmaBorderEffect {
     pub thickness: f32,
     pub opacity: f32,
     pub intensity: f32,
-    pub speed: f32,
     pub time: f32,
     pub is_light: bool,
 }
@@ -599,7 +598,6 @@ impl BorderRing<'_> {
                     thickness: self.max_width,
                     opacity: border.opacity,
                     intensity: *intensity,
-                    speed: *speed,
                     time: time * *speed,
                     is_light: *is_light,
                 });
@@ -821,7 +819,6 @@ impl PassHash {
         self.float(eff.thickness);
         self.float(eff.opacity);
         self.float(eff.intensity);
-        self.float(eff.speed);
         self.float(eff.time);
         self.word(u32::from(eff.is_light));
     }

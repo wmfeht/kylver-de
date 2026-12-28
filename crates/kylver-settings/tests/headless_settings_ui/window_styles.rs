@@ -432,7 +432,17 @@ fn plasma_lightning_border_effect_toggles_updates_subtitle_and_resets() {
 
     let has_desc = has_text_containing(&rt, "Swirling plasma and crackling lightning");
     let has_reset = has_key(&rt, "window-styles-reset-border-effect");
-    assert!(has_desc && has_reset);
+    let hides_solid_controls =
+        !has_key(&rt, "settings-choice-window-styles-border-placement-toggle")
+            && !has_key(&rt, "settings-choice-window-styles-border-edges-toggle");
+    assert!(has_desc && has_reset && hides_solid_controls);
+
+    let _ = rt.update_state(|s, _| {
+        s.set_window_style_border_edges(BorderEdges::Top);
+        true
+    });
+    step(&mut rt);
+    assert!(has_text_containing(&rt, "2 values are overridden"));
 
     let _ = rt.update_state(|s, _| {
         s.reset_window_style_field(WindowStyleField::BorderEffect);
@@ -445,4 +455,8 @@ fn plasma_lightning_border_effect_toggles_updates_subtitle_and_resets() {
             .effect,
         kylver_tokens::BorderEffect::Solid
     );
+    assert!(has_key(
+        &rt,
+        "settings-choice-window-styles-border-edges-toggle"
+    ));
 }

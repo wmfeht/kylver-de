@@ -218,4 +218,78 @@ fn decoration_host_renders_plasma_lightning_border_via_rune_fx_and_animates() {
         frame_a, frame_b,
         "plasma lightning animation must vary across timestamps"
     );
+
+    host.handle_gpu_reset(&ctx).expect("gpu reset");
+    let frame_after_reset = render_plasma_test_frame(&mut host, &ctx, 0x2003, 0.25);
+    let lit_after_reset: usize = (20..42)
+        .flat_map(|y| (60..196).map(move |x| (y * 256 + x) * 4))
+        .filter(|&idx| is_lit_plasma_pixel(&frame_after_reset[idx..idx + 4]))
+        .count();
+    assert!(
+        lit_after_reset > 200,
+        "plasma pipeline must recover cleanly after GPU reset, got {lit_after_reset}"
+    );
+}
+
+#[test]
+fn plasma_border_respects_color_alpha_and_sanitizes_non_finite_inputs() {
+    use kylver_core::{PLASMA_EFFECT_MARK_BASE, WindowId};
+    use rune::render::{KIND_EFFECT, NO_CLIP};
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut host = crate::DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+    let plasma = [crate::PlasmaBorderDraw {
+        rect: [44.0, 44.0, 168.0, 168.0],
+        radii: [f32::NAN; 4],
+        color: [0.45, 0.78, 0.96, 0.0],
+        thickness: f32::INFINITY,
+        opacity: 1.0,
+        intensity: f32::NAN,
+        time: f32::NEG_INFINITY,
+        seed: 0,
+        is_light: false,
+    }];
+    let mark = PLASMA_EFFECT_MARK_BASE;
+    let instances = [Instance {
+        rect: [44.0, 44.0, 168.0, 168.0],
+        radii: [10.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [
+            (mark & 0xffff) as f32,
+            ((mark >> 16) & 0xffff) as f32,
+            0.0,
+            0.0,
+        ],
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    }];
+    let meta = host
+        .render_window_full_frame_with_effects(
+            &ctx,
+            crate::WindowFullFrameDraw {
+                window_id: WindowId(10),
+                pass_tag: 1,
+                cache_key: 0x2010,
+                size: (256, 256),
+                instances: &instances,
+                effects: crate::BorderOverlayEffects {
+                    gradients: &[],
+                    plasma: &plasma,
+                },
+            },
+        )
+        .expect("render zero-alpha plasma frame");
+    let pixels = host
+        .output(meta.surface_id)
+        .and_then(PanelRenderOutput::as_pixels)
+        .expect("pixels");
+    let lit = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| is_lit_plasma_pixel(*px))
+        .count();
+    assert_eq!(lit, 0, "zero color alpha must produce no lit plasma pixels");
 }

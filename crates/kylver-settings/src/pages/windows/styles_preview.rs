@@ -146,7 +146,7 @@ fn overview_preview_tile(
     let c = &look.kit.c;
     let resolved = resolve_window_style(style_state, tokens);
     let subtitle = resolved.overview_subtitle();
-    let tile_w = if content_width >= 940.0 { 224.0 } else { 208.0 };
+    let tile_w = if content_width >= 940.0 { 228.0 } else { 220.0 };
 
     col()
         .key(format!("windows-style-card-{}", style_state.as_str()))
@@ -156,10 +156,10 @@ fn overview_preview_tile(
             style_state.label()
         ))
         .w(tile_w)
-        .min_w(196.0)
-        .px(10.0)
-        .py(8.0)
-        .gap(20.0)
+        .min_w(218.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(24.0)
         .items_center()
         .radius(look.round(10.0))
         .hover(look.kit.alpha(c.bg_accent, 0.06))
@@ -202,7 +202,7 @@ fn editor_state_tab(look: &KylverLook, tokens: &SemanticTokens, spec: EditorTabS
         .role("button")
         .label(format!("{} ({})", style_state.label(), spec.status))
         .checked(spec.selected)
-        .min_w(212.0)
+        .min_w(224.0)
         .hover(look.kit.alpha(c.bg_accent, 0.06))
         .press(look.kit.alpha(c.bg_accent, 0.12))
         .cursor(Cursor::Pointer)
@@ -214,7 +214,7 @@ fn editor_state_tab(look: &KylverLook, tokens: &SemanticTokens, spec: EditorTabS
         })
         .child(
             el().w_full()
-                .px(14.0)
+                .px(18.0)
                 .pt(28.0)
                 .pb(24.0)
                 .center()
@@ -225,7 +225,7 @@ fn editor_state_tab(look: &KylverLook, tokens: &SemanticTokens, spec: EditorTabS
     if spec.compact {
         tile = tile.grow(1.0);
     } else {
-        tile = tile.grow(1.0).flex_basis(220.0);
+        tile = tile.grow(1.0).flex_basis(228.0);
     }
     tile
 }

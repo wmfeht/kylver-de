@@ -87,8 +87,9 @@ impl ResolvedBorderLayer {
 
     #[must_use]
     pub fn outward_extent(&self) -> [f32; 4] {
-        if matches!(self.paint, ResolvedBorderPaint::PlasmaLightning { .. }) {
-            let reach = (38.0 + self.max_width() * 2.0).clamp(40.0, 64.0);
+        if self.dash.is_none() && matches!(self.paint, ResolvedBorderPaint::PlasmaLightning { .. })
+        {
+            let reach = (56.0 + self.max_width() * 2.2).clamp(60.0, 92.0);
             return [reach; 4];
         }
         let [t, r, b, l] = self.widths;
@@ -467,16 +468,19 @@ fn lookup_token_color(name: &str, look: &KylverLook) -> Color {
 }
 
 fn border_layer_is_animated(layer: &ResolvedBorderLayer) -> bool {
-    if layer.opacity <= 1e-4 {
+    if layer.opacity <= 1e-4 || layer.max_width() <= 0.01 {
         return false;
     }
-    let dash_anim = layer.dash.is_some_and(|d| d.speed.abs() > 1e-3);
-    let paint_anim = match layer.paint {
+    if let Some(dash) = layer.dash {
+        return dash.speed.abs() > 1e-3;
+    }
+    match layer.paint {
         ResolvedBorderPaint::Gradient {
             speed_deg_per_sec, ..
         } => speed_deg_per_sec.abs() > 1e-3,
-        ResolvedBorderPaint::PlasmaLightning { speed, .. } => speed.abs() > 1e-3,
+        ResolvedBorderPaint::PlasmaLightning {
+            intensity, speed, ..
+        } => intensity > 1e-4 && speed.abs() > 1e-3,
         ResolvedBorderPaint::Solid(_) => false,
-    };
-    dash_anim || paint_anim
+    }
 }
