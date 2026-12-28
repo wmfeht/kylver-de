@@ -65,13 +65,19 @@ pub(super) fn build_styles_editor(
     let resolved = resolve_window_style(selected, tokens);
     let theme_name = active_theme_label(state);
     let mut overridden = tokens.window_styles.overridden_fields(selected);
-    if resolved.border.effect != BorderEffect::Solid {
-        overridden.retain(|f| {
-            !matches!(
-                f,
-                WindowStyleField::BorderPlacement | WindowStyleField::BorderEdges
-            )
-        });
+    match resolved.border.effect {
+        BorderEffect::Solid => {}
+        BorderEffect::LiquidMetal => {
+            overridden.retain(|f| *f != WindowStyleField::BorderEdges);
+        }
+        BorderEffect::PlasmaLightning | BorderEffect::Fire => {
+            overridden.retain(|f| {
+                !matches!(
+                    f,
+                    WindowStyleField::BorderPlacement | WindowStyleField::BorderEdges
+                )
+            });
+        }
     }
     let ctx = EditorCtx {
         state,
@@ -481,12 +487,14 @@ fn border_readonly_rows(look: &KylverLook, b: &kylver_tokens::ResolvedBorderStyl
         readonly_value_row(look, "Thickness", px_label(b.thickness)),
         readonly_value_row(look, "Opacity", pct_label(b.opacity)),
     ];
-    if b.effect == BorderEffect::Solid {
+    if matches!(b.effect, BorderEffect::Solid | BorderEffect::LiquidMetal) {
         rows.push(readonly_value_row(
             look,
             "Placement",
             b.placement.label().to_owned(),
         ));
+    }
+    if b.effect == BorderEffect::Solid {
         rows.push(readonly_value_row(
             look,
             "Edges",
@@ -499,21 +507,7 @@ fn border_readonly_rows(look: &KylverLook, b: &kylver_tokens::ResolvedBorderStyl
 fn border_editable_rows(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<El> {
     let b = &ctx.resolved.border;
     let mut rows = vec![
-        enum_choice_row(
-            ctx,
-            EnumChoiceSpec {
-                row_label: "Effect",
-                field: WindowStyleField::BorderEffect,
-                id: "window-styles-border-effect",
-                title: "Border effect",
-                width: 162.0,
-                current: b.effect,
-                values: &BorderEffect::ALL,
-                label: BorderEffect::label,
-                on_select: SettingsState::set_window_style_border_effect,
-            },
-            menu_layer,
-        ),
+        border_effect_row(ctx, b.effect, menu_layer),
         color_field_row(
             ctx,
             ColorFieldRowSpec {
@@ -551,12 +545,38 @@ fn border_editable_rows(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<El
             SettingsState::set_window_style_border_opacity,
         ),
     ];
-    if b.effect == BorderEffect::Solid {
-        rows.extend(border_choice_rows(ctx, b, menu_layer));
-    } else {
-        rows.push(border_effect_note(ctx.look(), b.effect));
+    match b.effect {
+        BorderEffect::Solid => {
+            rows.push(border_placement_row(ctx, b.placement, menu_layer));
+            rows.push(border_edges_row(ctx, b.edges, menu_layer));
+        }
+        BorderEffect::LiquidMetal => {
+            rows.push(border_placement_row(ctx, b.placement, menu_layer));
+            rows.push(border_effect_note(ctx.look(), b.effect));
+        }
+        BorderEffect::PlasmaLightning | BorderEffect::Fire => {
+            rows.push(border_effect_note(ctx.look(), b.effect));
+        }
     }
     rows
+}
+
+fn border_effect_row(ctx: &EditorCtx<'_>, current: BorderEffect, menu_layer: &mut Vec<El>) -> El {
+    enum_choice_row(
+        ctx,
+        EnumChoiceSpec {
+            row_label: "Effect",
+            field: WindowStyleField::BorderEffect,
+            id: "window-styles-border-effect",
+            title: "Border effect",
+            width: 162.0,
+            current,
+            values: &BorderEffect::ALL,
+            label: BorderEffect::label,
+            on_select: SettingsState::set_window_style_border_effect,
+        },
+        menu_layer,
+    )
 }
 
 fn border_effect_note(look: &KylverLook, effect: BorderEffect) -> El {
@@ -568,6 +588,7 @@ fn border_effect_note(look: &KylverLook, effect: BorderEffect) -> El {
     );
     let copy = match effect {
         BorderEffect::Fire => "Rising flames and glowing embers along the top edge.",
+        BorderEffect::LiquidMetal => "Flowing polished metal tube along the window border.",
         BorderEffect::PlasmaLightning | BorderEffect::Solid => {
             "Swirling plasma and crackling lightning around the outside edge."
         }
@@ -580,43 +601,44 @@ fn border_effect_note(look: &KylverLook, effect: BorderEffect) -> El {
         .wrap()
 }
 
-fn border_choice_rows(
+fn border_placement_row(
     ctx: &EditorCtx<'_>,
-    b: &kylver_tokens::ResolvedBorderStyle,
+    current: BorderPlacement,
     menu_layer: &mut Vec<El>,
-) -> [El; 2] {
-    [
-        enum_choice_row(
-            ctx,
-            EnumChoiceSpec {
-                row_label: "Placement",
-                field: WindowStyleField::BorderPlacement,
-                id: "window-styles-border-placement",
-                title: "Border placement",
-                width: 124.0,
-                current: b.placement,
-                values: &BorderPlacement::ALL,
-                label: BorderPlacement::label,
-                on_select: SettingsState::set_window_style_border_placement,
-            },
-            menu_layer,
-        ),
-        enum_choice_row(
-            ctx,
-            EnumChoiceSpec {
-                row_label: "Edges",
-                field: WindowStyleField::BorderEdges,
-                id: "window-styles-border-edges",
-                title: "Border edges",
-                width: 136.0,
-                current: b.edges,
-                values: &BorderEdges::ALL,
-                label: BorderEdges::label,
-                on_select: SettingsState::set_window_style_border_edges,
-            },
-            menu_layer,
-        ),
-    ]
+) -> El {
+    enum_choice_row(
+        ctx,
+        EnumChoiceSpec {
+            row_label: "Placement",
+            field: WindowStyleField::BorderPlacement,
+            id: "window-styles-border-placement",
+            title: "Border placement",
+            width: 124.0,
+            current,
+            values: &BorderPlacement::ALL,
+            label: BorderPlacement::label,
+            on_select: SettingsState::set_window_style_border_placement,
+        },
+        menu_layer,
+    )
+}
+
+fn border_edges_row(ctx: &EditorCtx<'_>, current: BorderEdges, menu_layer: &mut Vec<El>) -> El {
+    enum_choice_row(
+        ctx,
+        EnumChoiceSpec {
+            row_label: "Edges",
+            field: WindowStyleField::BorderEdges,
+            id: "window-styles-border-edges",
+            title: "Border edges",
+            width: 136.0,
+            current,
+            values: &BorderEdges::ALL,
+            label: BorderEdges::label,
+            on_select: SettingsState::set_window_style_border_edges,
+        },
+        menu_layer,
+    )
 }
 
 fn enum_choice_row<T: Copy + PartialEq + 'static>(

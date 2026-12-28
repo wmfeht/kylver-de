@@ -231,10 +231,16 @@ pub enum BorderEffect {
     Solid,
     PlasmaLightning,
     Fire,
+    LiquidMetal,
 }
 
 impl BorderEffect {
-    pub const ALL: [Self; 3] = [Self::Solid, Self::PlasmaLightning, Self::Fire];
+    pub const ALL: [Self; 4] = [
+        Self::Solid,
+        Self::PlasmaLightning,
+        Self::Fire,
+        Self::LiquidMetal,
+    ];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -242,6 +248,7 @@ impl BorderEffect {
             Self::Solid => "solid",
             Self::PlasmaLightning => "plasma_lightning",
             Self::Fire => "fire",
+            Self::LiquidMetal => "liquid_metal",
         }
     }
 
@@ -251,6 +258,7 @@ impl BorderEffect {
             Self::Solid => "Solid",
             Self::PlasmaLightning => "Plasma lightning",
             Self::Fire => "Fire",
+            Self::LiquidMetal => "Liquid metal",
         }
     }
 
@@ -260,6 +268,7 @@ impl BorderEffect {
             Self::Solid => "Solid",
             Self::PlasmaLightning => "Plasma",
             Self::Fire => "Fire",
+            Self::LiquidMetal => "Metal",
         }
     }
 }

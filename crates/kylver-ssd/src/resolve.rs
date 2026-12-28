@@ -61,6 +61,12 @@ pub enum ResolvedBorderPaint {
         speed: f32,
         is_light: bool,
     },
+    LiquidMetal {
+        color: Color,
+        intensity: f32,
+        speed: f32,
+        is_light: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +108,17 @@ impl ResolvedBorderLayer {
     }
 
     #[must_use]
+    pub(crate) fn effective_widths(&self) -> [f32; 4] {
+        if self.dash.is_none() && matches!(self.paint, ResolvedBorderPaint::LiquidMetal { .. }) {
+            let w = self.max_width();
+            if w > 0.01 {
+                return [w.clamp(3.0, 16.0); 4];
+            }
+        }
+        self.widths
+    }
+
+    #[must_use]
     pub fn outward_extent(&self) -> [f32; 4] {
         if self.dash.is_none() {
             match self.paint {
@@ -116,7 +133,7 @@ impl ResolvedBorderLayer {
                 _ => {}
             }
         }
-        let [t, r, b, l] = self.widths;
+        let [t, r, b, l] = self.effective_widths();
         let factor = match self.placement {
             BorderPlacement::Outside => 1.0,
             BorderPlacement::Center => 0.5,
@@ -396,6 +413,12 @@ fn resolve_border(spec: &BorderLayerSpec, look: &KylverLook) -> ResolvedBorderLa
             speed: f.speed,
             is_light: look.is_light,
         },
+        BorderPaint::LiquidMetal(m) => ResolvedBorderPaint::LiquidMetal {
+            color: resolve_color(&m.color, look),
+            intensity: m.intensity,
+            speed: m.speed,
+            is_light: look.is_light,
+        },
         BorderPaint::Gradient(g) => ResolvedBorderPaint::Gradient {
             kind: g.kind,
             angle_deg: g.angle_deg,
@@ -531,6 +554,9 @@ fn border_layer_is_animated(layer: &ResolvedBorderLayer) -> bool {
             intensity, speed, ..
         }
         | ResolvedBorderPaint::Fire {
+            intensity, speed, ..
+        }
+        | ResolvedBorderPaint::LiquidMetal {
             intensity, speed, ..
         } => intensity > 1e-4 && speed.abs() > 1e-3,
         ResolvedBorderPaint::Solid(_) => false,

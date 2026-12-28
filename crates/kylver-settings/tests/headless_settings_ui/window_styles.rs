@@ -6,7 +6,7 @@ use kylver_tokens::{
     BorderEdges, StyleColorRef, WindowStyleField, WindowStyleState, resolve_window_style,
 };
 
-use super::{Panel, open_page_at_size, step_expect_frame};
+use super::{Arc, InMemorySettingsHost, Panel, open_page_at_size, step_expect_frame};
 
 fn has_key(rt: &Panel, key: &str) -> bool {
     rt.runtime()
@@ -412,43 +412,41 @@ fn settings_edit_on_empty_base_dual_glow_preserves_both_layers() {
     );
 }
 
-#[test]
-fn plasma_lightning_border_effect_toggles_updates_subtitle_and_resets() {
+fn open_focused_border_effect(
+    effect: kylver_tokens::BorderEffect,
+    expected_subtitle: &str,
+    expected_copy: &str,
+    keeps_placement: bool,
+) -> (Arc<InMemorySettingsHost>, Panel) {
     let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
     let _ = rt.update_state(|s, _| {
         s.open_window_styles_editor(WindowStyleState::Focused);
         s.set_window_style_border_enabled(true);
-        s.set_window_style_border_effect(kylver_tokens::BorderEffect::PlasmaLightning);
+        s.set_window_style_border_effect(effect);
         true
     });
     step(&mut rt);
 
     let resolved = resolve_window_style(WindowStyleState::Focused, &host.theme_snapshot().tokens);
     assert_eq!(
-        resolved.border.effect,
-        kylver_tokens::BorderEffect::PlasmaLightning
+        (resolved.border.effect, resolved.overview_subtitle()),
+        (effect, expected_subtitle.to_owned())
     );
-    assert_eq!(resolved.overview_subtitle(), "Plasma · Accent");
+    assert!(
+        has_text_containing(&rt, expected_copy)
+            && has_key(&rt, "settings-choice-window-styles-border-placement-toggle")
+                == keeps_placement
+            && !has_key(&rt, "settings-choice-window-styles-border-edges-toggle")
+    );
+    (host, rt)
+}
 
-    let has_desc = has_text_containing(&rt, "Swirling plasma and crackling lightning");
-    let has_reset = has_key(&rt, "window-styles-reset-border-effect");
-    let hides_solid_controls =
-        !has_key(&rt, "settings-choice-window-styles-border-placement-toggle")
-            && !has_key(&rt, "settings-choice-window-styles-border-edges-toggle");
-    assert!(has_desc && has_reset && hides_solid_controls);
-
-    let _ = rt.update_state(|s, _| {
-        s.set_window_style_border_edges(BorderEdges::Top);
-        true
-    });
-    step(&mut rt);
-    assert!(has_text_containing(&rt, "2 values are overridden"));
-
+fn reset_border_effect_and_verify_solid(host: &InMemorySettingsHost, rt: &mut Panel) {
     let _ = rt.update_state(|s, _| {
         s.reset_window_style_field(WindowStyleField::BorderEffect);
         true
     });
-    step(&mut rt);
+    step(rt);
     assert_eq!(
         resolve_window_style(WindowStyleState::Focused, &host.theme_snapshot().tokens)
             .border
@@ -456,41 +454,56 @@ fn plasma_lightning_border_effect_toggles_updates_subtitle_and_resets() {
         kylver_tokens::BorderEffect::Solid
     );
     assert!(has_key(
-        &rt,
+        rt,
         "settings-choice-window-styles-border-edges-toggle"
     ));
 }
 
 #[test]
-fn fire_border_effect_toggles_updates_subtitle_and_resets() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
-    let _ = rt.update_state(|s, _| {
-        s.open_window_styles_editor(WindowStyleState::Focused);
-        s.set_window_style_border_enabled(true);
-        s.set_window_style_border_effect(kylver_tokens::BorderEffect::Fire);
-        true
-    });
-    step(&mut rt);
-
-    let resolved = resolve_window_style(WindowStyleState::Focused, &host.theme_snapshot().tokens);
-    assert_eq!(resolved.border.effect, kylver_tokens::BorderEffect::Fire);
-    assert_eq!(resolved.overview_subtitle(), "Fire · Accent");
-
-    let has_desc = has_text_containing(&rt, "Rising flames and glowing embers");
-    let hides_solid_controls =
-        !has_key(&rt, "settings-choice-window-styles-border-placement-toggle")
-            && !has_key(&rt, "settings-choice-window-styles-border-edges-toggle");
-    assert!(has_desc && hides_solid_controls);
-
-    let _ = rt.update_state(|s, _| {
-        s.reset_window_style_field(WindowStyleField::BorderEffect);
-        true
-    });
-    step(&mut rt);
-    assert_eq!(
-        resolve_window_style(WindowStyleState::Focused, &host.theme_snapshot().tokens)
-            .border
-            .effect,
-        kylver_tokens::BorderEffect::Solid
+fn plasma_lightning_border_effect_toggles_updates_subtitle_and_resets() {
+    let (host, mut rt) = open_focused_border_effect(
+        kylver_tokens::BorderEffect::PlasmaLightning,
+        "Plasma · Accent",
+        "Swirling plasma and crackling lightning",
+        false,
     );
+    assert!(has_key(&rt, "window-styles-reset-border-effect"));
+
+    let _ = rt.update_state(|s, _| {
+        s.set_window_style_border_edges(BorderEdges::Top);
+        true
+    });
+    step(&mut rt);
+    assert!(has_text_containing(&rt, "2 values are overridden"));
+    reset_border_effect_and_verify_solid(&host, &mut rt);
+}
+
+#[test]
+fn fire_border_effect_toggles_updates_subtitle_and_resets() {
+    let (host, mut rt) = open_focused_border_effect(
+        kylver_tokens::BorderEffect::Fire,
+        "Fire · Accent",
+        "Rising flames and glowing embers",
+        false,
+    );
+    reset_border_effect_and_verify_solid(&host, &mut rt);
+}
+
+#[test]
+fn liquid_metal_border_effect_keeps_placement_hides_edges_and_resets() {
+    let (host, mut rt) = open_focused_border_effect(
+        kylver_tokens::BorderEffect::LiquidMetal,
+        "Metal · Accent",
+        "Flowing polished metal tube",
+        true,
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.set_window_style_border_placement(kylver_tokens::BorderPlacement::Inside);
+        s.set_window_style_border_edges(BorderEdges::Top);
+        true
+    });
+    step(&mut rt);
+    assert!(has_text_containing(&rt, "3 values are overridden"));
+    reset_border_effect_and_verify_solid(&host, &mut rt);
 }

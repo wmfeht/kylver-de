@@ -221,6 +221,18 @@ fn fx_draw(kind: crate::BorderFxKind, time: f32) -> crate::PlasmaBorderDraw {
             seed: 29,
             is_light: false,
         },
+        crate::BorderFxKind::LiquidMetal => crate::PlasmaBorderDraw {
+            kind,
+            rect: [36.0, 44.0, 184.0, 168.0],
+            radii: [14.0; 4],
+            color: [0.84, 0.88, 0.94, 1.0],
+            thickness: 8.0,
+            opacity: 1.0,
+            intensity: 1.0,
+            time,
+            seed: 37,
+            is_light: false,
+        },
     }
 }
 
@@ -331,5 +343,81 @@ fn decoration_host_renders_fire_top_border_only_above_top_edge_and_animates() {
     assert!(
         count_lit_rect(&plasma_after_fire, 60..196, 20..42) > 200,
         "switching from 1-layer Fire to 2-layer PlasmaLightning must update slot ranges cleanly"
+    );
+}
+
+#[test]
+fn decoration_host_renders_liquid_metal_border_via_rune_fx_and_animates() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut host = crate::DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+
+    let frame_a = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (13, 1, 0x4001),
+        fx_draw(crate::BorderFxKind::LiquidMetal, 0.25),
+    );
+    let lit_top = count_lit_rect(&frame_a, 60..196, 44..54);
+    let lit_bottom = count_lit_rect(&frame_a, 60..196, 202..212);
+    let lit_interior = count_lit_rect(&frame_a, 72..184, 80..176);
+    assert!(
+        lit_top > 300 && lit_bottom > 300,
+        "expected bright metallic tube pixels on top ({lit_top}) and bottom ({lit_bottom}) edges"
+    );
+    assert_eq!(
+        lit_interior, 0,
+        "liquid metal border must leave the window interior clear, got {lit_interior}"
+    );
+
+    let frame_b = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (13, 1, 0x4002),
+        fx_draw(crate::BorderFxKind::LiquidMetal, 1.45),
+    );
+    assert_ne!(
+        frame_a, frame_b,
+        "liquid metal specular flow must animate across timestamps"
+    );
+
+    let square = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (13, 1, 0x4003),
+        crate::PlasmaBorderDraw {
+            radii: [0.0; 4],
+            ..fx_draw(crate::BorderFxKind::LiquidMetal, 0.25)
+        },
+    );
+    let corner_lit = count_lit_rect(&square, 36..44, 44..52);
+    assert!(
+        corner_lit > 20,
+        "square-corner liquid metal must light the 90-degree corner, got {corner_lit}"
+    );
+
+    let zero_alpha = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (13, 1, 0x4004),
+        crate::PlasmaBorderDraw {
+            radii: [f32::NAN; 4],
+            color: [0.84, 0.88, 0.94, 0.0],
+            thickness: f32::INFINITY,
+            time: f32::NAN,
+            ..fx_draw(crate::BorderFxKind::LiquidMetal, 0.0)
+        },
+    );
+    assert_eq!(count_lit_rect(&zero_alpha, 0..256, 0..256), 0);
+
+    host.handle_gpu_reset(&ctx).expect("gpu reset");
+    let after_reset = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (13, 1, 0x4005),
+        fx_draw(crate::BorderFxKind::PlasmaLightning, 0.25),
+    );
+    assert!(
+        count_lit_rect(&after_reset, 60..196, 20..42) > 200,
+        "switching from 1-layer LiquidMetal to 2-layer PlasmaLightning after GPU reset must render"
     );
 }

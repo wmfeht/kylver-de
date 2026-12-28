@@ -595,6 +595,7 @@ fn build_plasma_draws(window_id: WindowId, pass: &CompiledPass) -> Vec<PlasmaBor
             kind: match eff.kind {
                 SsdBorderFxKind::PlasmaLightning => GpuBorderFxKind::PlasmaLightning,
                 SsdBorderFxKind::Fire => GpuBorderFxKind::Fire,
+                SsdBorderFxKind::LiquidMetal => GpuBorderFxKind::LiquidMetal,
             },
             rect: eff.rect,
             radii: eff.radii,

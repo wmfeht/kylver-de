@@ -3,8 +3,8 @@
 use crate::device::VulkanHostContext;
 use rune::render::OFFSCREEN_FORMAT;
 use rune_fx::{
-    ElectricParams, ElectricStyle, FireParams, FireStyle, Fx, FxFrame, FxLayer, FxOptions,
-    FxRenderer, FxSlot, Rgb, Shape,
+    ElectricParams, ElectricStyle, FillAnchor, FillParams, FireParams, FireStyle, Fx, FxFrame,
+    FxLayer, FxOptions, FxRenderer, FxSlot, LiquidMetalParams, Rgb, Shape,
 };
 use tracing::warn;
 
@@ -15,6 +15,7 @@ pub enum BorderFxKind {
     #[default]
     PlasmaLightning,
     Fire,
+    LiquidMetal,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -147,7 +148,7 @@ impl PlasmaBorderPipeline {
 }
 
 fn push_effect_layers(eff: &PlasmaBorderDraw, layers: &mut Vec<FxLayer>, slots: &mut Vec<FxSlot>) {
-    let shape = border_shape(eff.rect, eff.radii);
+    let shape = border_shape(eff.kind, eff.rect, eff.radii);
     let opacity = (finite_unit(eff.opacity) * finite_unit(eff.color[3])).clamp(0.0, 1.0);
     let time = finite_or(eff.time, 0.0).max(0.0);
     let seed = eff.seed.max(1);
@@ -180,6 +181,16 @@ fn push_effect_layers(eff: &PlasmaBorderDraw, layers: &mut Vec<FxLayer>, slots: 
             );
             slots.push(FxSlot::default());
         }
+        BorderFxKind::LiquidMetal => {
+            layers.push(
+                Fx::fill(liquid_metal_params(eff))
+                    .on(shape)
+                    .at(time)
+                    .seed(seed.wrapping_add(67))
+                    .opacity(opacity),
+            );
+            slots.push(FxSlot::default());
+        }
     }
 }
 
@@ -208,7 +219,7 @@ fn linear_rgb(srgb: [f32; 3]) -> Rgb {
     ])
 }
 
-fn border_shape(rect: [f32; 4], radii: [f32; 4]) -> Shape {
+fn border_shape(kind: BorderFxKind, rect: [f32; 4], radii: [f32; 4]) -> Shape {
     let x = finite_or(rect[0], 0.0);
     let y = finite_or(rect[1], 0.0);
     let w = finite_or(rect[2], 1.0).max(1.0);
@@ -217,8 +228,13 @@ fn border_shape(rect: [f32; 4], radii: [f32; 4]) -> Shape {
     let raw_r = radii
         .into_iter()
         .fold(0.0_f32, |a, v| a.max(finite_or(v, 0.0).abs()));
-    // Keep a small minimum corner radius so perimeter filament tangents stay smooth.
-    let safe_r = raw_r.clamp(2.0_f32.min(max_r), max_r);
+    let min_r = if kind == BorderFxKind::LiquidMetal {
+        0.0
+    } else {
+        2.0_f32.min(max_r)
+    };
+    // Keep a small minimum corner radius on plasma/fire so perimeter filament tangents stay smooth.
+    let safe_r = raw_r.clamp(min_r, max_r);
     Shape::rounded(x, y, w, h, safe_r)
 }
 
@@ -269,6 +285,39 @@ fn fire_palette(color: [f32; 4], is_light: bool) -> (Rgb, Rgb, Rgb) {
     ];
     let hot = mix_srgb(c, [1.0, 0.96, 0.84], if is_light { 0.56 } else { 0.72 });
     (linear_rgb(low), linear_rgb(c), linear_rgb(hot))
+}
+
+fn liquid_metal_palette(color: [f32; 4]) -> (Rgb, Rgb) {
+    let c = [
+        finite_unit(color[0]),
+        finite_unit(color[1]),
+        finite_unit(color[2]),
+    ];
+    let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let lift = ((0.52 - luma) / 0.52).clamp(0.0, 1.0) * 0.35;
+    let tint = mix_srgb(c, [0.92, 0.94, 0.96], lift);
+    let light = mix_srgb(c, [1.0, 1.0, 1.0], 0.80);
+    (linear_rgb(tint), linear_rgb(light))
+}
+
+fn liquid_metal_params(eff: &PlasmaBorderDraw) -> FillParams {
+    let (tint, light) = liquid_metal_palette(eff.color);
+    let tube_w = finite_or(eff.thickness, 3.0).clamp(3.0, 16.0);
+    let intensity = finite_or(eff.intensity, 1.0).clamp(0.0, 1.0);
+    let style = LiquidMetalParams {
+        tint,
+        light,
+        flow: 0.72,
+        scale: 110.0,
+        speed: 0.45,
+        bevel: 10.0,
+        dome: 0.55,
+        angle: -0.18,
+        iridescence: 0.10,
+        contrast: if eff.is_light { 1.25 } else { 1.15 },
+        anchor: FillAnchor::Element,
+    };
+    FillParams::from(style).border(tube_w).intensity(intensity)
 }
 
 fn thickness_factor(thickness: f32) -> f32 {

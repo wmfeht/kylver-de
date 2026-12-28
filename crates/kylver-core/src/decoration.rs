@@ -281,6 +281,7 @@ impl BorderPlasmaSpec {
 }
 
 pub type BorderFireSpec = BorderPlasmaSpec;
+pub type BorderLiquidMetalSpec = BorderPlasmaSpec;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum BorderPaint {
@@ -288,6 +289,7 @@ pub enum BorderPaint {
     Gradient(BorderGradientSpec),
     PlasmaLightning(BorderPlasmaSpec),
     Fire(BorderFireSpec),
+    LiquidMetal(BorderLiquidMetalSpec),
 }
 
 impl BorderPaint {
@@ -310,6 +312,7 @@ impl BorderPaint {
             }
             Self::PlasmaLightning(p) => Self::PlasmaLightning(p.sanitized()),
             Self::Fire(f) => Self::Fire(f.sanitized()),
+            Self::LiquidMetal(m) => Self::LiquidMetal(m.sanitized()),
         }
     }
 }

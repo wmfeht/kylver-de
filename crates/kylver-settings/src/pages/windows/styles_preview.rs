@@ -8,6 +8,9 @@ use kylver_tokens::{
 use rune::{Color, Cursor, El, Shadow, TextStyle, col, el, row, text};
 
 use super::styles_fire_preview::{FirePreviewSpec, apply_fire_preview_border};
+use super::styles_liquid_metal_preview::{
+    LiquidMetalPreviewSpec, apply_liquid_metal_preview_border,
+};
 use super::styles_plasma_preview::{PlasmaPreviewSpec, apply_plasma_preview_border};
 
 use crate::controls::{
@@ -482,6 +485,17 @@ fn apply_preview_border(
         return apply_plasma_preview_border(
             frame,
             PlasmaPreviewSpec {
+                win_size: (MINI_WIN_W, MINI_WIN_H),
+                radius,
+                border: &style.border,
+                is_light: look.is_light,
+            },
+        );
+    }
+    if style.border.effect == BorderEffect::LiquidMetal {
+        return apply_liquid_metal_preview_border(
+            frame,
+            LiquidMetalPreviewSpec {
                 win_size: (MINI_WIN_W, MINI_WIN_H),
                 radius,
                 border: &style.border,
