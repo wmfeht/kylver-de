@@ -178,11 +178,13 @@ impl KylverState {
     ) -> DialogSignals {
         let wl_id = surface.wl_surface().id();
         let has_parent = surface.parent().is_some_and(|parent| {
-            parent.id() != wl_id
-                && self
+            let parent_id = parent.id();
+            parent_id != wl_id
+                && (self
                     .surface_to_window
-                    .get(&parent.id())
+                    .get(&parent_id)
                     .is_some_and(|&pid| self.core.window(pid).is_some())
+                    || self.unmapped_wayland_toplevels.contains_key(&parent_id))
         });
         DialogSignals {
             cross_client_parent: surface_has_cross_client_parent(surface),

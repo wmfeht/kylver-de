@@ -257,6 +257,54 @@ impl KylverState {
         }
     }
 
+    pub(super) fn sync_dialog_parents_after_floating_change(&mut self) {
+        let had_dialog_parents = self.core.has_dialog_parents();
+        if !had_dialog_parents
+            && !self
+                .windows
+                .keys()
+                .any(|&id| self.has_non_modal_dialog_parent(id))
+        {
+            return;
+        }
+        self.sync_core_modal_parents();
+        if had_dialog_parents {
+            self.exit_fullscreen_obstructing_newly_tiled_focus();
+        }
+    }
+
+    fn exit_fullscreen_obstructing_newly_tiled_focus(&mut self) {
+        let Some(focused) = self.core.focused_window() else {
+            return;
+        };
+        if self.is_elevated_dialog(focused) {
+            return;
+        }
+        let Some(focused_win) = self.core.window(focused).filter(|w| !w.floating) else {
+            return;
+        };
+        let key = focused_win.workspace_key();
+        let obstructing: Vec<WindowId> = self
+            .core
+            .window_order()
+            .iter()
+            .filter_map(|&id| self.core.window(id))
+            .filter(|w| w.workspace_key() == key && w.id != focused && w.fullscreen)
+            .map(|w| w.id)
+            .collect();
+        for fs_id in obstructing {
+            let effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::SetFullscreen {
+                    id: fs_id,
+                    fullscreen: false,
+                },
+                Some(&mut self.layout_registry),
+            );
+            self.execute_effects(effects);
+        }
+    }
+
     pub(super) fn modal_anchor_rect(&self, same_ws_parent: Option<WindowId>, usable: Rect) -> Rect {
         same_ws_parent
             .and_then(|pid| {

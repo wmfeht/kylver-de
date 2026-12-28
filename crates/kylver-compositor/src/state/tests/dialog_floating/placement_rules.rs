@@ -154,3 +154,94 @@ floating = false
         "tiled non-modal child must not be treated as an elevated floating dialog"
     );
 }
+
+#[test]
+fn toggle_floating_syncs_dialog_parents_and_fullscreen_obstruction_both_ways() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-dialog-toggle-float-sync", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+
+    let shell = client.shell(6, 6);
+    let parent = shell.window();
+    let parent_id = client.map(&mut display, &mut state, &parent);
+    state.dispatch(Action::SetFullscreen {
+        id: parent_id,
+        fullscreen: true,
+    });
+    client.pump(&mut display, &mut state);
+
+    let wm_dialog: XdgWmDialogV1 = client.bind(1);
+    let child = shell.window();
+    child.top.set_parent(Some(&parent.top));
+    let _role: XdgDialogV1 = wm_dialog.get_xdg_dialog(&child.top, &shell.qh, ());
+    let child_id = client.map(&mut display, &mut state, &child);
+    assert!(state.core.window(child_id).expect("child").floating);
+    assert!(state.core.window(parent_id).expect("parent").fullscreen);
+    assert!(state.has_elevated_dialogs());
+
+    // Floating -> Tiled clears dialog_parents and exits obstructing parent fullscreen.
+    state.dispatch(Action::ToggleFloating { id: child_id });
+    assert!(!state.core.window(child_id).expect("child tiled").floating);
+    assert!(!state.has_elevated_dialogs());
+    assert!(
+        !state
+            .core
+            .window(parent_id)
+            .expect("parent unfullscreen")
+            .fullscreen,
+        "tiling focused dialog over fullscreen parent must exit parent fullscreen"
+    );
+
+    // Tiled -> Floating restores dialog_parents so focusing floating dialog preserves fullscreen.
+    state.dispatch(Action::ToggleFloating { id: child_id });
+    assert!(
+        state
+            .core
+            .window(child_id)
+            .expect("child re-floated")
+            .floating
+    );
+    assert!(state.has_elevated_dialogs());
+    state.dispatch(Action::SetFullscreen {
+        id: parent_id,
+        fullscreen: true,
+    });
+    state.dispatch(Action::FocusWindow { id: child_id });
+    assert!(
+        state
+            .core
+            .window(parent_id)
+            .expect("parent preserved")
+            .fullscreen,
+        "refocusing re-floated parented dialog must preserve parent fullscreen"
+    );
+}
+
+#[test]
+fn same_batch_child_committed_before_parent_auto_floats_and_links_parent() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-same-batch-child-first", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+
+    let shell = client.shell(6, 6);
+    let wm_dialog: XdgWmDialogV1 = client.bind(1);
+
+    // Create parent and child in one batch; commit child BEFORE parent has committed.
+    let parent = shell.window();
+    let child = shell.window();
+    child.top.set_parent(Some(&parent.top));
+    let _role: XdgDialogV1 = wm_dialog.get_xdg_dialog(&child.top, &shell.qh, ());
+
+    let child_id = client.map(&mut display, &mut state, &child);
+    assert!(
+        state.core.window(child_id).expect("child").floating,
+        "parented xdg_dialog_v1 committed before unmapped parent must still float"
+    );
+
+    let parent_id = client.map(&mut display, &mut state, &parent);
+    assert_eq!(state.modal_parent_window(child_id), Some(parent_id));
+    assert!(state.is_elevated_dialog(child_id));
+    assert!(state.has_elevated_dialogs());
+}

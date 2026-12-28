@@ -272,3 +272,78 @@ fn assert_merged_sleep_alias(lock: &LockConfig) {
     assert!(!lock.lock_on_sleep);
     assert!(!lock.lock_before_suspend());
 }
+
+#[test]
+fn save_diff_atomic_layered_preserves_terminal_tombstone_and_ignores_blank_system_value() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sys_path = dir.path().join("sys/shell.toml");
+    let user_path = dir.path().join("user/shell.toml");
+    fs::create_dir_all(sys_path.parent().expect("sys parent")).expect("mkdir sys");
+    fs::write(&sys_path, "[general]\nterminal = \"foot\"\n").expect("write sys");
+
+    let sys_cfg = ShellConfig::load_from_path(&sys_path).expect("load sys");
+    let mut cleared = sys_cfg.clone();
+    cleared.general.terminal = None;
+    ShellConfig::save_diff_atomic_layered(&user_path, &sys_cfg, &cleared, Some(&sys_cfg))
+        .expect("clear terminal");
+    let after_clear = fs::read_to_string(&user_path).expect("read after clear");
+    assert!(after_clear.contains("terminal = \"\""), "{after_clear}");
+    assert_eq!(
+        ShellConfig::load_layered(&[sys_path.clone(), user_path.clone()])
+            .expect("merged after clear")
+            .general
+            .terminal,
+        None
+    );
+
+    // No-op save does not rewrite the file.
+    let mtime_before = fs::metadata(&user_path)
+        .expect("stat")
+        .modified()
+        .expect("mtime");
+    ShellConfig::save_diff_atomic_layered(&user_path, &cleared, &cleared, Some(&sys_cfg))
+        .expect("no-op save");
+    assert_eq!(
+        fs::metadata(&user_path)
+            .expect("stat after")
+            .modified()
+            .expect("mtime after"),
+        mtime_before
+    );
+
+    // Unrelated edit preserves the terminal = "" tombstone.
+    let mut unrelated = cleared.clone();
+    unrelated.bar.floating = true;
+    ShellConfig::save_diff_atomic_layered(&user_path, &cleared, &unrelated, Some(&sys_cfg))
+        .expect("unrelated save");
+    let after_unrelated = fs::read_to_string(&user_path).expect("read after unrelated");
+    assert!(
+        after_unrelated.contains("terminal = \"\""),
+        "{after_unrelated}"
+    );
+    assert!(
+        ShellConfig::load_layered(&[sys_path, user_path])
+            .expect("merged after unrelated")
+            .bar
+            .floating
+    );
+
+    // Unnormalized whitespace in system_base must not emit spurious tombstones.
+    let clean_user = dir.path().join("clean-user/shell.toml");
+    let mut blank_sys = ShellConfig::default();
+    blank_sys.general.terminal = Some("   ".to_owned());
+    let mut edited = ShellConfig::default();
+    edited.bar.floating = true;
+    ShellConfig::save_diff_atomic_layered(
+        &clean_user,
+        &ShellConfig::default(),
+        &edited,
+        Some(&blank_sys),
+    )
+    .expect("save with whitespace system_base");
+    let clean_raw = fs::read_to_string(&clean_user).expect("read clean user");
+    assert!(
+        !clean_raw.contains("terminal"),
+        "whitespace system_base must not emit tombstone: {clean_raw}"
+    );
+}

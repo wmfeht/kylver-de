@@ -10,9 +10,6 @@ use kylver_gpu::TearingPolicy;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-const USER_SHELL_CONFIG_REL: &str = "kylver/shell.toml";
-const USER_COMPOSITOR_CONFIG_REL: &str = "kylver/kylver.toml";
-
 pub const MIN_RENDER_MARGIN_US: u32 = 500;
 pub const MAX_RENDER_MARGIN_US: u32 = 3_000;
 pub const DEFAULT_INITIAL_RENDER_MARGIN_US: u32 = 1_500;
@@ -188,11 +185,8 @@ impl FrameSchedulingConfig {
 
     #[must_use]
     pub fn user_watch_paths() -> Vec<PathBuf> {
-        match user_config_root() {
-            Some(cfg_dir) => vec![
-                cfg_dir.join(USER_SHELL_CONFIG_REL),
-                cfg_dir.join(USER_COMPOSITOR_CONFIG_REL),
-            ],
+        match kylver_tokens::XdgEnv::from_env().kylver_config_dir() {
+            Some(cfg_dir) => vec![cfg_dir.join("shell.toml"), cfg_dir.join("kylver.toml")],
             None => Vec::new(),
         }
     }
@@ -201,17 +195,6 @@ impl FrameSchedulingConfig {
     pub fn load_default() -> Self {
         Self::load_layered(&Self::default_config_paths())
     }
-}
-
-fn user_config_root() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Some(PathBuf::from(xdg));
-    }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".config"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

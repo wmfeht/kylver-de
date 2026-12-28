@@ -257,6 +257,31 @@ impl KylverState {
         }
     }
 
+    fn reconcile_existing_children_of_parent(
+        &mut self,
+        parent_wl_id: &smithay::reexports::wayland_server::backend::ObjectId,
+    ) {
+        let children: Vec<WindowId> = self
+            .windows
+            .iter()
+            .filter_map(|(&win_id, managed)| {
+                let ManagedWindow::Wayland(tl) = managed else {
+                    return None;
+                };
+                tl.parent()
+                    .is_some_and(|p| p.id() == *parent_wl_id)
+                    .then_some(win_id)
+            })
+            .collect();
+        if children.is_empty() {
+            return;
+        }
+        for child_id in children {
+            self.finish_child_placement(child_id, false);
+        }
+        self.sync_core_modal_parents();
+    }
+
     fn finalize_registered_toplevel_modal_state(
         &mut self,
         id: WindowId,
@@ -387,23 +412,11 @@ impl KylverState {
         expand_size_hints_with_insets(raw_hints, insets)
     }
 
-    fn initial_wayland_should_focus(
-        &self,
-        id: WindowId,
-        target_key: WorkspaceKey,
-        same_ws_parent: Option<WindowId>,
-        is_modal: bool,
-    ) -> bool {
+    fn initial_wayland_should_focus(&self, is_modal: bool, check: &ModalFocusCheck) -> bool {
         if is_modal {
-            self.modal_can_take_focus(&ModalFocusCheck {
-                id,
-                win_key: target_key,
-                same_ws_parent,
-                focused: self.core.focused_window(),
-                was_focused_before_restore: false,
-            })
+            self.modal_can_take_focus(check)
         } else {
-            target_key == self.core.focused_workspace_key() && !self.core.is_locked()
+            check.win_key == self.core.focused_workspace_key() && !self.core.is_locked()
         }
     }
 
@@ -427,8 +440,14 @@ impl KylverState {
             self.resolve_initial_wayland_target(&surface, id, &app_id, pre.initial_workspace);
         let same_ws_parent =
             raw_parent.filter(|&pid| self.window_is_on_workspace_key(pid, target_key));
-        let should_focus =
-            self.initial_wayland_should_focus(id, target_key, same_ws_parent, is_modal);
+        let focus_check = ModalFocusCheck {
+            id,
+            win_key: target_key,
+            same_ws_parent,
+            focused: self.core.focused_window(),
+            was_focused_before_restore: false,
+        };
+        let should_focus = self.initial_wayland_should_focus(is_modal, &focus_check);
         let placement_decision =
             self.resolve_surface_placement(&surface, target_key.output, is_modal);
         let managed = ManagedWindow::Wayland(surface);
@@ -451,7 +470,7 @@ impl KylverState {
 
         self.enter_surface_on_focused_output(&wl_surface);
         self.windows.insert(id, managed);
-        self.surface_to_window.insert(wl_id, id);
+        self.surface_to_window.insert(wl_id.clone(), id);
         info!(
             ?id,
             floating = floating_rect.is_some(),
@@ -495,7 +514,18 @@ impl KylverState {
         self.capture_wayland_window_pidfd(id);
         self.thaw_frozen_unit_for_new_wayland_window(id);
         self.finalize_registered_toplevel_modal_state(id, has_parent, is_modal, should_focus);
+        self.reconcile_existing_children_of_parent(&wl_id);
 
+        self.apply_initial_wayland_state_requests(id, requested_maximized, requested_fullscreen);
+        id
+    }
+
+    fn apply_initial_wayland_state_requests(
+        &mut self,
+        id: WindowId,
+        requested_maximized: Option<bool>,
+        requested_fullscreen: Option<bool>,
+    ) {
         if requested_maximized == Some(true) {
             self.apply_wayland_client_maximize(id, true);
         }
@@ -508,7 +538,6 @@ impl KylverState {
         if requested_maximized.is_some() || requested_fullscreen.is_some() {
             self.configure_xdg_placement(id, false);
         }
-        id
     }
 
     fn dismiss_popups_for_window(&mut self, id: WindowId) {

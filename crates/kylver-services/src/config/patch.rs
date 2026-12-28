@@ -43,10 +43,12 @@ pub(super) fn save_shell_diff_atomic_layered(
 ) -> Result<(), ServiceError> {
     let base_norm = base.clone().normalized();
     let next_norm = next.clone().normalized();
-    let base_table = config_to_toml_table(&base_norm)?;
+    let mut base_table = config_to_toml_table(&base_norm)?;
     let mut next_table = config_to_toml_table(&next_norm)?;
     if let Some(sys) = system_base {
-        apply_general_clear_tombstones(&mut next_table, &next_norm.general, &sys.general);
+        let sys_general = sys.general.clone().normalized();
+        apply_general_clear_tombstones(&mut base_table, &base_norm.general, &sys_general);
+        apply_general_clear_tombstones(&mut next_table, &next_norm.general, &sys_general);
     }
     update_shell_toml_atomic(path, |doc, existing| {
         if let Some(raw) = existing {

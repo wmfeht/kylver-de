@@ -79,7 +79,10 @@ impl ServiceHub {
         mutate(&mut next);
         let next = next.normalized();
         if let Some(path) = self.inner.paths.shell_config.as_deref() {
-            ShellConfig::save_diff_atomic(path, &base, &next)?;
+            let system_base = (!self.inner.paths.system_shell_configs.is_empty())
+                .then(|| ShellConfig::load_layered(&self.inner.paths.system_shell_configs).ok())
+                .flatten();
+            ShellConfig::save_diff_atomic_layered(path, &base, &next, system_base.as_ref())?;
             return Ok(self.inner.reload_config());
         }
         self.inner.apply_config(&next);
