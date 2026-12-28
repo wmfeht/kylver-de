@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::{AudioDevice, AudioStreamDirection};
 use rune::{Color, Cursor, El, Tx, col, el, row, text};
 
 use crate::controls::{
-    action_button, card_surface, icon_button, readable_status_ink, row_desc_font, row_title_font,
-    small_medium_font,
+    card_surface, compact_font, composite_srgb_over, control_border, linear_contrast_ratio,
+    linear_luminance, mix_srgb, readable_body_ink, readable_status_ink, row_desc_font,
+    row_title_font, small_medium_font,
 };
 use crate::state::SettingsState;
 
 pub(super) const AUDIO_SLIDER_WIDTH: f32 = 200.0;
 pub(super) const AUDIO_SLIDER_NARROW_WIDTH: f32 = 160.0;
 pub(super) const AUDIO_READOUT_WIDTH: f32 = 54.0;
-pub(super) const AUDIO_ACTION_SLOT_WIDTH: f32 = 104.0;
 pub(super) const AUDIO_CONTROL_GAP: f32 = 12.0;
-pub(super) const AUDIO_SLOT_GAP: f32 = 14.0;
 pub(super) const AUDIO_NARROW_BREAKPOINT: f32 = 460.0;
 pub(super) const AUDIO_ROW_PAD_X: f32 = 18.0;
 const AUDIO_ROW_GAP_X: f32 = 24.0;
@@ -26,9 +24,6 @@ const AUDIO_ROW_MIN_COPY_COMPACT: f32 = 160.0;
 pub(super) struct AudioLayout {
     pub compact: bool,
     pub slider_width: f32,
-    pub picker_width: f32,
-    pub align_meter_slot: bool,
-    pub wrap_rows: bool,
 }
 
 impl AudioLayout {
@@ -39,36 +34,14 @@ impl AudioLayout {
         } else {
             default_col_w * 3.0
         };
-        let align_meter_slot = safe_w >= AUDIO_NARROW_BREAKPOINT;
-        let slider_width = if align_meter_slot {
+        let slider_width = if safe_w >= AUDIO_NARROW_BREAKPOINT {
             AUDIO_SLIDER_WIDTH
         } else {
             AUDIO_SLIDER_NARROW_WIDTH
         };
-        let control_col_width = slider_width + AUDIO_CONTROL_GAP + AUDIO_READOUT_WIDTH;
-        let inner_w = (safe_w - AUDIO_ROW_PAD_X * 2.0).max(0.0);
-        let min_copy = if compact {
-            AUDIO_ROW_MIN_COPY_COMPACT
-        } else {
-            AUDIO_ROW_MIN_COPY_WIDE
-        };
-        let unwrapped_needed = min_copy
-            + AUDIO_ROW_GAP_X
-            + AUDIO_ACTION_SLOT_WIDTH
-            + AUDIO_SLOT_GAP
-            + control_col_width;
-        let wrap_rows = compact || !align_meter_slot || inner_w < unwrapped_needed;
-        let picker_width = if compact {
-            inner_w.clamp(160.0, control_col_width)
-        } else {
-            control_col_width
-        };
         Self {
             compact,
             slider_width,
-            picker_width,
-            align_meter_slot,
-            wrap_rows,
         }
     }
 }
@@ -84,11 +57,114 @@ pub(super) struct AudioRowSpec<'a> {
 }
 
 pub(super) fn warning_ink(look: &KylverLook) -> Color {
-    readable_status_ink(look, card_surface(look), look.kit.c.warning.fg)
+    ensure_contrast(look, card_surface(look), look.kit.c.warning.fg, 5.0)
 }
 
 pub(super) fn danger_ink(look: &KylverLook) -> Color {
     readable_status_ink(look, card_surface(look), look.kit.c.danger.fg)
+}
+
+fn ensure_contrast(look: &KylverLook, backdrop: Color, preferred: Color, min_ratio: f32) -> Color {
+    let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+    let surface = composite_srgb_over(backdrop, base_bg);
+    if linear_contrast_ratio(composite_srgb_over(preferred, surface), surface) >= min_ratio {
+        return preferred;
+    }
+    let toward = if linear_luminance(surface) < 0.5 {
+        Color::WHITE
+    } else {
+        Color::BLACK
+    };
+    for step in 1..=20 {
+        let candidate = mix_srgb(preferred, toward, (step as f32) * 0.05);
+        if linear_contrast_ratio(composite_srgb_over(candidate, surface), surface) >= min_ratio {
+            return candidate;
+        }
+    }
+    readable_status_ink(look, backdrop, preferred)
+}
+
+pub(super) struct MuteToggleSpec {
+    pub key: String,
+    pub label: String,
+    pub icon: IconName,
+    pub muted: bool,
+}
+
+pub(super) fn mute_toggle_button(
+    look: &KylverLook,
+    spec: MuteToggleSpec,
+    on_press: impl Fn(&mut SettingsState, &mut Tx) + 'static,
+) -> El {
+    let c = &look.kit.c;
+    let (fill, border, ink) = if spec.muted {
+        let warn = warning_ink(look);
+        (look.kit.alpha(c.warning.fg, 0.14), warn, warn)
+    } else {
+        (
+            Color::TRANSPARENT,
+            control_border(look),
+            readable_body_ink(look, c.bg_base, card_surface(look), c.text_base),
+        )
+    };
+    el().key(spec.key)
+        .role("button")
+        .label(spec.label)
+        .size(26.0, 26.0)
+        .center()
+        .radius(look.round(6.0))
+        .fill(fill)
+        .border(1.0, border)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover(c.hover)
+        .press(c.pressed)
+        .press_on_return()
+        .on_press(on_press)
+        .child(look.icon_el(spec.icon, 13.0, ink))
+}
+
+pub(super) fn app_monogram_badge(
+    look: &KylverLook,
+    app_name: &str,
+    icon: IconName,
+    card_bg: Color,
+) -> El {
+    let initial = app_name
+        .trim()
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_ascii_uppercase().to_string());
+    let hue = app_badge_color(look, app_name);
+    let fill = look.kit.alpha(hue, 0.16);
+    let border = look.kit.alpha(hue, 0.55);
+    let base_bg = look.transparency.opaque(look.kit.c.bg_base);
+    let surface = composite_srgb_over(fill, composite_srgb_over(card_bg, base_bg));
+    let ink = ensure_contrast(look, surface, hue, 5.0);
+    let inner = match initial {
+        Some(ch) => text(ch)
+            .font(small_medium_font(look))
+            .color(ink)
+            .a11y_hidden(),
+        None => look.icon_el(icon, 13.0, ink),
+    };
+    el().size(24.0, 24.0)
+        .center()
+        .radius(look.round(6.0))
+        .fill(fill)
+        .border(1.0, border)
+        .a11y_hidden()
+        .child(inner)
+}
+
+fn app_badge_color(look: &KylverLook, app_name: &str) -> Color {
+    let c = &look.kit.c;
+    let palette = [c.text_accent, c.success.fg, c.warning.fg, c.danger.fg];
+    let hash = app_name.bytes().fold(0usize, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(usize::from(b))
+    });
+    palette[hash % palette.len()]
 }
 
 pub(super) fn audio_row(look: &KylverLook, spec: AudioRowSpec<'_>, control: El) -> El {
@@ -151,153 +227,34 @@ pub(super) fn audio_row(look: &KylverLook, spec: AudioRowSpec<'_>, control: El) 
         .child(control)
 }
 
-pub(super) fn control_pair(layout: AudioLayout, first: El, second: El) -> El {
-    if layout.align_meter_slot {
-        row()
-            .gap(AUDIO_SLOT_GAP)
-            .flex_wrap()
-            .max_w_full()
-            .items_center()
-            .child(first)
-            .child(second)
-    } else {
-        col()
-            .gap(10.0)
-            .max_w_full()
-            .items_start()
-            .child(first)
-            .child(second)
+pub(super) fn device_mute_icon(is_input: bool, muted: bool) -> IconName {
+    match (is_input, muted) {
+        (true, true) => IconName::MicOff,
+        (true, false) => IconName::Mic,
+        (false, true) => IconName::VolumeMute,
+        (false, false) => IconName::Volume,
     }
 }
 
-pub(super) fn action_slot(control: El, layout: AudioLayout) -> El {
-    let slot = row().items_center().child(control);
-    if !layout.align_meter_slot {
-        slot.justify_start()
-    } else if layout.wrap_rows {
-        slot.w(AUDIO_ACTION_SLOT_WIDTH).justify_start()
+pub(super) fn mic_meter_key(
+    active_peak_src: Option<u32>,
+    device: &kylver_services::AudioDevice,
+) -> String {
+    let primary = active_peak_src.map_or(device.is_default, |id| id == device.id);
+    if primary {
+        "audio-mic-meter".to_owned()
     } else {
-        slot.w(AUDIO_ACTION_SLOT_WIDTH).justify_end()
+        format!("audio-mic-meter-{}", device.id)
     }
 }
 
-pub(super) fn action_slot_spacer() -> El {
-    el().w(AUDIO_ACTION_SLOT_WIDTH).h(1.0).a11y_hidden()
-}
-
-pub(super) struct DeviceMuteSpec<'a> {
-    pub device: &'a AudioDevice,
-    pub is_output: bool,
-    pub layout: AudioLayout,
-}
-
-pub(super) fn device_mute_slot(
-    look: &KylverLook,
-    spec: DeviceMuteSpec<'_>,
-    on_toggle: impl Fn(&mut SettingsState, &mut Tx) + 'static,
-) -> El {
-    let key = if spec.is_output {
-        format!("audio-output-mute-{}", spec.device.id)
-    } else {
-        format!("audio-input-mute-{}", spec.device.id)
-    };
-    let btn = if spec.device.muted {
-        let icon = if spec.is_output {
-            IconName::Volume
-        } else {
-            IconName::Mic
-        };
-        action_button(look, key, "Unmute", Some(icon), true, false, on_toggle)
-    } else if spec.is_output {
-        action_button(
-            look,
-            key,
-            "Mute",
-            Some(IconName::VolumeMute),
-            false,
-            false,
-            on_toggle,
-        )
-    } else {
-        icon_button(
-            look,
-            key,
-            "Mute microphone",
-            IconName::Mic,
-            false,
-            on_toggle,
-        )
-    };
-    action_slot(btn, spec.layout)
-}
-
-pub(super) struct StreamRoleSpec {
-    pub stream_id: u32,
-    pub direction: AudioStreamDirection,
-    pub muted: bool,
-    pub accessible_label: String,
-}
-
-pub(super) fn stream_mute_slot(
-    look: &KylverLook,
-    spec: StreamRoleSpec,
-    layout: AudioLayout,
-    on_toggle: impl Fn(&mut SettingsState, &mut Tx) + 'static,
-) -> El {
-    let key = format!("audio-stream-{}-mute", spec.stream_id);
-    if spec.muted {
-        let icon = match spec.direction {
-            AudioStreamDirection::Playback => IconName::Volume,
-            AudioStreamDirection::Record => IconName::Mic,
-        };
-        let btn = action_button(look, key, "Unmute", Some(icon), true, false, on_toggle);
-        return action_slot(btn, layout);
-    }
-
-    let c = &look.kit.c;
-    let (icon, label, ink) = match spec.direction {
-        AudioStreamDirection::Playback => (IconName::Volume, "Playback", c.text_muted),
-        AudioStreamDirection::Record => (IconName::Mic, "Recording", danger_ink(look)),
-    };
-    let btn = row()
-        .key(key)
-        .role("button")
-        .label(spec.accessible_label)
-        .min_h(28.0)
-        .px(8.0)
-        .py(4.0)
-        .gap(6.0)
-        .items_center()
-        .radius(look.round(6.0))
-        .fill(Color::TRANSPARENT)
-        .hover(c.hover)
-        .press(c.pressed)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, c.border_focus)
-        .cursor(Cursor::Pointer)
-        .press_on_return()
-        .on_press(on_toggle)
-        .child(look.icon_el(icon, 14.0, ink))
-        .child(
-            text(label)
-                .font(small_medium_font(look))
-                .color(ink)
-                .a11y_hidden(),
-        );
-    action_slot(btn, layout)
-}
-
-pub(super) fn meter_readout(look: &KylverLook, label: String, color: Color) -> El {
+pub(super) fn meter_readout(look: &KylverLook, key: String, label: String, color: Color) -> El {
     row()
-        .key("audio-mic-meter-readout")
+        .key(key)
         .w(AUDIO_READOUT_WIDTH)
         .justify_end()
         .items_center()
-        .child(
-            text(label)
-                .font(crate::controls::compact_font(look))
-                .color(color),
-        )
+        .child(text(label).font(compact_font(look)).color(color))
 }
 
 pub(super) fn plain_status_label(look: &KylverLook, label: &str, color: Color) -> El {

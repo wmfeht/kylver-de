@@ -33,7 +33,15 @@ use crate::pages::startup::StartupAppPickerState;
 use crate::watcher::ConfigChange;
 
 mod appearance;
+pub(crate) mod audio_routing;
 mod bar;
+pub use audio_routing::{
+    ActiveAudioWireDrag, AudioGraphGeometry, AudioMoveIntent, AudioRoutingUiState, AudioUndoEntry,
+    AudioViewMode, CONFIRM_PULSE_DURATION, ConfirmPulse, DEVICE_SNAP_MARGIN_PX,
+    GRAPH_AUTO_MAX_ROWS, GRAPH_MIN_CONTENT_WIDTH, KeyboardWireOrigin, PENDING_MOVE_TIMEOUT,
+    PendingAudioMove, PendingMoveStage, ReconcileEffects, RoutePrefError, RoutingFeedback,
+    WIRE_DRAG_THRESHOLD_PX,
+};
 pub(crate) use bar::builtin_bar_widget_label;
 mod bluetooth;
 mod color_picker;
@@ -229,6 +237,7 @@ pub struct SettingsState {
     pub network: NetworkSettingsSnapshot,
     pub bluetooth: BluetoothSnapshot,
     pub audio: PipeWireSnapshot,
+    pub audio_routing: AudioRoutingUiState,
     pub power_lock: PowerLockSnapshot,
     pub power_inhibitors_expanded: bool,
     pub autostart_entries: Vec<AutostartEntry>,
@@ -373,6 +382,7 @@ impl SettingsState {
             network: host.load_network(),
             bluetooth: host.load_bluetooth(),
             audio: host.load_audio(),
+            audio_routing: AudioRoutingUiState::default(),
             power_lock: host.load_power_lock(),
             power_inhibitors_expanded: false,
             autostart_entries: host.list_autostart(),
@@ -443,6 +453,7 @@ impl SettingsState {
     }
 
     fn finalized(mut self, initial_target: &PageTarget) -> Self {
+        self.audio_routing.last_generation = self.audio.routing.generation;
         self.finalize_init(initial_target);
         self
     }

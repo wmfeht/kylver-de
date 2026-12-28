@@ -9,7 +9,7 @@ use crate::host::{
     ConfigHealth, HdrSettingsSnapshot, NotificationsRuntimeStatus, default_bar_layout,
 };
 
-mod audio;
+pub(super) mod audio;
 mod desktop;
 mod hardware;
 mod network;
@@ -99,7 +99,7 @@ pub(super) fn initial_state() -> InMemoryInner {
         reload_all_calls: 0,
         reload_all_report_override: None,
         network_mock: super::NetworkMockState::default(),
-        audio_test_sounds: 0,
+        audio_mock: super::AudioMockState::default(),
         command_history_clears: 0,
         sync_reload_calls: 0,
         hdr_reload_calls: 0,

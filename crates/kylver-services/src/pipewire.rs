@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -12,19 +12,33 @@ use crate::io_host::{ProcessRunResult, ProcessRunSpec, process_run};
 
 const PW_DUMP_TIMEOUT_MS: u64 = 5_000;
 const WPCTL_TIMEOUT_MS: u64 = 5_000;
+const PW_METADATA_TIMEOUT_MS: u64 = 5_000;
 
 mod dump;
 pub use dump::DefaultOutputInfo;
 mod monitor;
 mod pactl;
+mod preferences;
+mod route_ops;
+mod routing;
 mod snapshot;
 mod volume;
 
 #[cfg(test)]
 mod private_tests;
+#[cfg(test)]
+mod routing_tests;
 
 pub use dump::parse_pw_dump_audio;
 pub use pactl::{parse_pactl_devices_json, parse_pactl_streams_json};
+pub use preferences::{AudioRouteStore, DeviceTargetResolution, resolve_saved_device_target};
+pub use routing::{
+    AudioDeviceIdentity, AudioMoveErrorCode, AudioMoveOutcome, AudioMoveRequest, AudioMoveStatus,
+    AudioObjectHandle, AudioRoutingCapabilities, AudioRoutingSnapshot, AudioStreamRouting,
+    ObservedAudioLink, ObservedRoute, RememberRouteRequest, RememberRouteUpdate,
+    SavedAudioDeviceTarget, SavedAudioRoute, SavedAudioRouteKey, ValidatedMovePlan,
+    connected_apps_for_device, validate_move_request,
+};
 pub use snapshot::*;
 
 pub fn parse_pw_dump_json(raw: &str) -> Result<Vec<PipeWireNode>, ServiceError> {
@@ -47,11 +61,16 @@ struct PipeWireServiceInner {
     stop_wake: Notify,
     pw_dump_program: String,
     wpctl_program: String,
+    pw_metadata_program: String,
     live: AtomicBool,
     monitor_active: AtomicBool,
+    generation: AtomicU64,
     pending_volumes: Mutex<HashMap<u32, f64>>,
     volume_holds: Mutex<HashMap<u32, (f64, Instant)>>,
     volume_writer_active: AtomicBool,
+    route_store: Mutex<AudioRouteStore>,
+    seen_moves: Mutex<route_ops::MoveRequestLedger>,
+    evaluated_restore_streams: Mutex<HashSet<AudioObjectHandle>>,
 }
 
 #[derive(Clone)]
@@ -62,13 +81,22 @@ pub struct PipeWireService {
 impl PipeWireService {
     #[must_use]
     pub fn offline() -> Self {
-        Self::offline_with_programs("pw-dump", "wpctl")
+        Self::offline_with_all_programs("pw-dump", "wpctl", "pw-metadata")
     }
 
     #[must_use]
     pub fn offline_with_programs(
         pw_dump_program: impl Into<String>,
         wpctl_program: impl Into<String>,
+    ) -> Self {
+        Self::offline_with_all_programs(pw_dump_program, wpctl_program, "pw-metadata")
+    }
+
+    #[must_use]
+    pub fn offline_with_all_programs(
+        pw_dump_program: impl Into<String>,
+        wpctl_program: impl Into<String>,
+        pw_metadata_program: impl Into<String>,
     ) -> Self {
         Self {
             inner: Arc::new(PipeWireServiceInner {
@@ -78,13 +106,27 @@ impl PipeWireService {
                 stop_wake: Notify::new(),
                 pw_dump_program: pw_dump_program.into(),
                 wpctl_program: wpctl_program.into(),
+                pw_metadata_program: pw_metadata_program.into(),
                 live: AtomicBool::new(false),
                 monitor_active: AtomicBool::new(false),
+                generation: AtomicU64::new(1),
                 pending_volumes: Mutex::new(HashMap::new()),
                 volume_holds: Mutex::new(HashMap::new()),
                 volume_writer_active: AtomicBool::new(false),
+                route_store: Mutex::new(AudioRouteStore::in_memory()),
+                seen_moves: Mutex::new(route_ops::MoveRequestLedger::default()),
+                evaluated_restore_streams: Mutex::new(HashSet::new()),
             }),
         }
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_generation(&self) -> u64 {
+        self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     #[must_use]
@@ -144,7 +186,16 @@ impl PipeWireService {
 
     fn apply_dump(&self, parsed: ParsedPwDump) -> (PipeWireSnapshot, bool) {
         let current_peak = self.snapshot().mic_peak;
-        self.cache_snapshot(build_snapshot_from_pw_dump(parsed, current_peak, true))
+        let next = self.enrich_snapshot(build_snapshot_from_pw_dump(parsed, current_peak, true));
+        self.cache_snapshot(next)
+    }
+
+    fn enrich_snapshot(&self, mut snap: PipeWireSnapshot) -> PipeWireSnapshot {
+        snap.routing.generation = self.generation();
+        snap.routing.saved_routes = self.saved_routes();
+        snap.routing.capabilities.remember_routes = true;
+        snap.routing.capabilities.targeted_test_sound = true;
+        snap
     }
 
     fn cache_snapshot(&self, mut next: PipeWireSnapshot) -> (PipeWireSnapshot, bool) {
@@ -167,7 +218,11 @@ impl PipeWireService {
 
     pub async fn refresh_now(&self) -> Result<PipeWireSnapshot, ServiceError> {
         let parsed = query_pw_dump_audio(&self.inner.pw_dump_program).await?;
-        let next = build_snapshot_from_pw_dump(parsed, self.snapshot().mic_peak, true);
+        let next = self.enrich_snapshot(build_snapshot_from_pw_dump(
+            parsed,
+            self.snapshot().mic_peak,
+            true,
+        ));
         Ok(self.publish_snapshot(next))
     }
 
@@ -190,7 +245,11 @@ impl PipeWireService {
     ) -> Result<(PipeWireSnapshot, bool), ServiceError> {
         let raw = query_pw_dump(&self.inner.pw_dump_program).await?;
         let (parsed, observed) = dump::parse_setting(&raw, node_id, change)?;
-        let snapshot = build_snapshot_from_pw_dump(parsed, self.snapshot().mic_peak, true);
+        let snapshot = self.enrich_snapshot(build_snapshot_from_pw_dump(
+            parsed,
+            self.snapshot().mic_peak,
+            true,
+        ));
         // Only the UI cache may include optimistic slider holds.
         self.publish_snapshot(snapshot.clone());
         Ok((snapshot, observed))
@@ -323,6 +382,7 @@ impl PipeWireService {
 enum AudioTool {
     Dump,
     Control,
+    Metadata,
 }
 
 async fn run_audio_tool(
@@ -333,6 +393,7 @@ async fn run_audio_tool(
     let (name, timeout_ms) = match tool {
         AudioTool::Dump => ("pw-dump", PW_DUMP_TIMEOUT_MS),
         AudioTool::Control => ("wpctl", WPCTL_TIMEOUT_MS),
+        AudioTool::Metadata => ("pw-metadata", PW_METADATA_TIMEOUT_MS),
     };
     let res = process_run(ProcessRunSpec {
         program: program.to_owned(),
@@ -367,10 +428,23 @@ async fn query_pw_dump(program: &str) -> Result<String, ServiceError> {
 }
 
 async fn run_wpctl(program: &str, args: &[&str]) -> Result<(), ServiceError> {
-    let res = run_audio_tool(AudioTool::Control, program, args).await?;
+    run_audio_tool_checked(AudioTool::Control, program, args).await
+}
+
+async fn run_audio_tool_checked(
+    tool: AudioTool,
+    program: &str,
+    args: &[&str],
+) -> Result<(), ServiceError> {
+    let name = match tool {
+        AudioTool::Dump => "pw-dump",
+        AudioTool::Control => "wpctl",
+        AudioTool::Metadata => "pw-metadata",
+    };
+    let res = run_audio_tool(tool, program, args).await?;
     if res.exit_code != 0 {
         return Err(ServiceError::Dbus(format!(
-            "wpctl exited with {}: {}",
+            "{name} exited with {}: {}",
             res.exit_code,
             res.stderr.trim()
         )));

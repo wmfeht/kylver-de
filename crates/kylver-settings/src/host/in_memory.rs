@@ -5,8 +5,8 @@ use kylver_protocol::ipc::{
     HdrCommand, MonitorCommand, OutputSummary, WindowRuleSummary, WindowSummary,
 };
 use kylver_services::{
-    AutostartEntry, BluetoothSnapshot, DesktopApp, EditorTarget, PipeWireSnapshot, ShellConfig,
-    SyncPluginDescriptor,
+    AudioMoveErrorCode, AudioMoveOutcome, AudioMoveRequest, AutostartEntry, BluetoothSnapshot,
+    DesktopApp, EditorTarget, PipeWireSnapshot, ShellConfig, SyncPluginDescriptor,
 };
 use kylver_tokens::hdr::{HdrContentPatch, SdrToHdrPatch};
 use kylver_tokens::{ThemeSnapshot, ThemeTone};
@@ -68,6 +68,16 @@ impl Default for LauncherMockState {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct AudioMockState {
+    pub(super) move_requests: Vec<AudioMoveRequest>,
+    pub(super) test_sound_targets: Vec<Option<u32>>,
+    pub(super) defer_move_confirmation: bool,
+    pub(super) fail_next_move: Option<(AudioMoveErrorCode, String)>,
+    pub(super) fail_next_remember: Option<String>,
+    pub(super) seen_moves: BTreeMap<String, AudioMoveOutcome>,
+}
+
 #[derive(Clone, Debug)]
 struct InMemoryInner {
     theme_snapshot: ThemeSnapshot,
@@ -109,7 +119,7 @@ struct InMemoryInner {
     reload_all_calls: u32,
     reload_all_report_override: Option<ReloadAllReport>,
     network_mock: NetworkMockState,
-    audio_test_sounds: u32,
+    audio_mock: AudioMockState,
     command_history_clears: u32,
     sync_reload_calls: u32,
     hdr_reload_calls: u32,
@@ -297,7 +307,7 @@ impl InMemorySettingsHost {
 
     #[must_use]
     pub fn audio_test_sounds(&self) -> u32 {
-        self.lock().audio_test_sounds
+        self.lock().audio_mock.test_sound_targets.len() as u32
     }
 
     #[must_use]
@@ -478,6 +488,51 @@ impl InMemorySettingsHost {
 
     pub fn set_bluetooth_devices(&self, devices: Vec<kylver_services::BluetoothDevice>) {
         self.lock().bluetooth.devices = devices;
+    }
+
+    pub fn set_audio_snapshot(&self, audio: PipeWireSnapshot) {
+        self.lock().audio = audio;
+    }
+
+    pub fn mutate_audio_snapshot(&self, mutate: impl FnOnce(&mut PipeWireSnapshot)) {
+        mutate(&mut self.lock().audio);
+    }
+
+    pub fn set_audio_defer_move_confirmation(&self, defer: bool) {
+        self.lock().audio_mock.defer_move_confirmation = defer;
+    }
+
+    pub fn set_audio_fail_next_move(&self, err: Option<(AudioMoveErrorCode, String)>) {
+        self.lock().audio_mock.fail_next_move = err;
+    }
+
+    pub fn set_audio_fail_next_remember(&self, err: Option<String>) {
+        self.lock().audio_mock.fail_next_remember = err;
+    }
+
+    #[must_use]
+    pub fn audio_move_requests(&self) -> Vec<AudioMoveRequest> {
+        self.lock().audio_mock.move_requests.clone()
+    }
+
+    #[must_use]
+    pub fn audio_test_sound_targets(&self) -> Vec<Option<u32>> {
+        self.lock().audio_mock.test_sound_targets.clone()
+    }
+
+    #[must_use]
+    pub fn routing_graph_fixture() -> PipeWireSnapshot {
+        fixtures::audio::routing_graph_fixture()
+    }
+
+    #[must_use]
+    pub fn routing_list_fixture() -> PipeWireSnapshot {
+        fixtures::audio::routing_list_fixture()
+    }
+
+    #[must_use]
+    pub fn routing_devices_muted_fixture() -> PipeWireSnapshot {
+        fixtures::audio::routing_devices_muted_fixture()
     }
 }
 

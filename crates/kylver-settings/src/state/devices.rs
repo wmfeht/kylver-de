@@ -30,6 +30,7 @@ impl SettingsState {
 
     pub fn refresh_audio(&mut self) {
         self.audio = self.host.load_audio();
+        self.reconcile_audio_routing();
     }
 
     pub fn refresh_power_lock(&mut self) {
@@ -42,7 +43,17 @@ impl SettingsState {
 
     pub fn refresh_active_hardware_page(&mut self) -> bool {
         match self.page {
-            SettingsPage::Audio => replace_changed(&mut self.audio, self.host.load_audio()),
+            SettingsPage::Audio => {
+                let changed = replace_changed(&mut self.audio, self.host.load_audio());
+                let pulse_expired = self
+                    .audio_routing
+                    .prune_expired_pulse(std::time::Instant::now());
+                let had_pending = !self.audio_routing.pending_moves.is_empty();
+                if changed || had_pending {
+                    self.reconcile_audio_routing();
+                }
+                changed || pulse_expired || had_pending
+            }
             SettingsPage::Bluetooth => {
                 let changed = replace_changed(&mut self.bluetooth, self.host.load_bluetooth());
                 if changed {
@@ -351,6 +362,132 @@ impl SettingsState {
         );
     }
 
+    pub fn audio_test_sound_device(&mut self, id: u32) {
+        let label = crate::state::audio_routing::device_label(&self.audio, id);
+        self.record_host_result(
+            self.host.audio_test_sound_device(id),
+            Some(format!("Played test sound on {label}")),
+        );
+    }
+
+    pub fn reconcile_audio_routing(&mut self) {
+        let effects = self
+            .audio_routing
+            .reconcile_snapshot(&self.audio, std::time::Instant::now());
+        if !effects.remember_updates.is_empty() {
+            let req = kylver_services::RememberRouteRequest {
+                updates: effects.remember_updates,
+            };
+            self.apply_audio_remember_request(req);
+        }
+    }
+
+    pub fn audio_select_view(&mut self, view: super::AudioViewMode) {
+        self.audio_routing.user_view = Some(view);
+        self.audio_routing.drag = None;
+        self.audio_routing.keyboard_wire_origin = None;
+    }
+
+    pub fn audio_move_stream(&mut self, intent: super::AudioMoveIntent) {
+        let Some((req, pending)) = self.audio_routing.build_move_request(&self.audio, intent)
+        else {
+            return;
+        };
+        self.dispatch_audio_move(req, pending);
+    }
+
+    pub fn audio_undo_last_move(&mut self) {
+        let Some(undo) = self.audio_routing.undo_entry.clone() else {
+            return;
+        };
+        let intent = super::AudioMoveIntent {
+            stream_id: undo.stream.node_id,
+            direction: undo.direction,
+            target_device_id: undo.previous_device.node_id,
+        };
+        let Some((req, mut pending)) = self.audio_routing.build_move_request(&self.audio, intent)
+        else {
+            self.audio_routing.undo_entry = None;
+            return;
+        };
+        pending.was_undo = true;
+        pending.restore_saved_route = undo.previous_saved_route;
+        self.dispatch_audio_move(req, pending);
+    }
+
+    fn dispatch_audio_move(
+        &mut self,
+        req: kylver_services::AudioMoveRequest,
+        pending: super::PendingAudioMove,
+    ) {
+        let stream_id = pending.stream.node_id;
+        self.audio_routing.feedback = None;
+        self.audio_routing.pending_moves.insert(stream_id, pending);
+        match self.host.audio_move_stream(&req) {
+            Ok(outcome) => {
+                self.audio_routing.apply_move_outcome(stream_id, &outcome);
+                self.refresh_audio();
+            }
+            Err(err) => {
+                let to_id = self
+                    .audio_routing
+                    .pending_moves
+                    .remove(&stream_id)
+                    .map(|p| (p.direction, p.to_device.node_id));
+                self.audio_routing.feedback = Some(super::RoutingFeedback {
+                    stream_id: Some(stream_id),
+                    is_error: true,
+                    message: err,
+                    retry_move: to_id.map(|(direction, target_device_id)| super::AudioMoveIntent {
+                        stream_id,
+                        direction,
+                        target_device_id,
+                    }),
+                });
+                self.refresh_audio();
+            }
+        }
+    }
+
+    pub fn audio_set_remember_routes(&mut self, request: kylver_services::RememberRouteRequest) {
+        self.apply_audio_remember_request(request);
+    }
+
+    pub fn audio_retry_remember_routes(&mut self) {
+        let Some(err) = self.audio_routing.pref_error.take() else {
+            return;
+        };
+        self.apply_audio_remember_request(err.retry_request);
+    }
+
+    fn apply_audio_remember_request(&mut self, request: kylver_services::RememberRouteRequest) {
+        match self.host.audio_set_remember_route(&request) {
+            Ok(saved) => {
+                self.audio_routing.pref_error = None;
+                self.audio.routing.saved_routes = saved;
+            }
+            Err(message) => {
+                self.audio_routing.pref_error = Some(super::RoutePrefError {
+                    message,
+                    retry_request: request,
+                });
+            }
+        }
+    }
+
+    pub fn audio_forget_device_routes(&mut self, device_key: &str) {
+        match self.host.audio_forget_device_routes(device_key) {
+            Ok(saved) => {
+                self.audio_routing.pref_error = None;
+                self.audio.routing.saved_routes = saved;
+                self.set_status_banner("Forgot saved routes for disconnected device".to_owned());
+            }
+            Err(err) => {
+                self.save_error = Some(err);
+            }
+        }
+    }
+
     // ── Power Page Mutations ──────────────────────────────────────────────────
 
     pub fn power_set_profile(&mut self, profile: &str) {
@@ -370,6 +507,47 @@ impl SettingsState {
 
     pub fn toggle_power_inhibitors_expanded(&mut self) {
         self.power_inhibitors_expanded = !self.power_inhibitors_expanded;
+    }
+
+    pub(super) fn dismiss_audio_routing(&mut self, tx: &mut rune::Tx) -> bool {
+        if let Some(socket_key) = self.audio_routing.cancel_drag().or_else(|| {
+            self.audio_routing
+                .keyboard_wire_origin
+                .take()
+                .map(|o| o.socket_key)
+        }) {
+            tx.focus(socket_key, true);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn step_keyboard_wire_focus(&mut self, key: &rune::Key, tx: &mut rune::Tx) -> bool {
+        let delta: isize = match key {
+            rune::Key::Down | rune::Key::Right => 1,
+            rune::Key::Up | rune::Key::Left => -1,
+            _ => return false,
+        };
+        let Some(origin) = self.audio_routing.keyboard_wire_origin.as_mut() else {
+            return false;
+        };
+        let current_id = self.audio.stream_route(origin.stream_id).direct_device_id();
+        let candidates: Vec<u32> = match origin.direction {
+            kylver_services::AudioStreamDirection::Playback => &self.audio.sinks,
+            kylver_services::AudioStreamDirection::Record => &self.audio.sources,
+        }
+        .iter()
+        .filter(|d| Some(d.id) != current_id)
+        .map(|d| d.id)
+        .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        let len = candidates.len() as isize;
+        let next_idx = (origin.focused_index as isize + delta).rem_euclid(len) as usize;
+        origin.focused_index = next_idx;
+        tx.focus(format!("audio-use-device-{}", candidates[next_idx]), true);
+        true
     }
 }
 

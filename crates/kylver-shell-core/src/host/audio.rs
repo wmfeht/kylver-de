@@ -9,6 +9,7 @@ use calloop::channel::Sender;
 use kylver_services::ServiceHub;
 
 mod change;
+mod routing;
 pub(super) use change::{Edit, NOT_DEFAULT_ERROR, UNKNOWN_DEVICE_ERROR};
 
 use super::commands::encode_shell_command_reply;
@@ -38,11 +39,25 @@ fn start_configured_audio_test_sound(
 }
 
 impl<T: HostTransport> HostRuntime<T> {
-    pub(super) fn dispatch_deferred_audio_test_sound(&self, route: CommandRoute<'_>) {
+    pub(super) fn dispatch_deferred_audio_test_sound(
+        &self,
+        route: CommandRoute<'_>,
+        args: &[String],
+    ) {
         if !self.hub.pipewire().is_live() {
             self.finish_shell_command_reply(route, Ok(TestSoundOutcome::Offline.to_json()));
             return;
         }
+        let target = match routing::resolve_test_sound_target(&self.hub, args) {
+            Ok(target) => target,
+            Err(detail) => {
+                self.finish_shell_command_reply(
+                    route,
+                    Ok(TestSoundOutcome::PlaybackFailed { detail }.to_json()),
+                );
+                return;
+            }
+        };
         let Some(reply_tx) = self.sync_reply_tx.clone() else {
             return;
         };
@@ -51,12 +66,11 @@ impl<T: HostTransport> HostRuntime<T> {
         spawn_deferred_audio_test_sound(&self.hub, reply_tx, route.seq, move || {
             #[cfg(test)]
             {
-                start_configured_audio_test_sound(override_candidates)
+                if target.is_none() {
+                    return start_configured_audio_test_sound(override_candidates);
+                }
             }
-            #[cfg(not(test))]
-            {
-                start_audio_test_sound(CANDIDATE_SOUNDS, CANDIDATE_PLAYERS)
-            }
+            start_audio_test_sound_targeted(CANDIDATE_SOUNDS, CANDIDATE_PLAYERS, target.as_ref())
         });
     }
 
@@ -72,9 +86,19 @@ impl<T: HostTransport> HostRuntime<T> {
             "audio-status" => serde_json::to_value(self.hub.pipewire().snapshot())
                 .map_err(|err| format!("failed to serialize audio snapshot: {err}")),
 
+            "audio-move-stream" => self.handle_audio_move_sync(args),
+            "audio-set-remember-route" => self.handle_audio_remember_route(args),
+            "audio-forget-device-routes" => self.handle_audio_forget_device_routes(args),
+
             "audio-test-sound" => {
+                let target = match routing::resolve_test_sound_target(&self.hub, args) {
+                    Ok(target) => target,
+                    Err(detail) => {
+                        return Ok(TestSoundOutcome::PlaybackFailed { detail }.to_json());
+                    }
+                };
                 let outcome = if live {
-                    play_audio_test_sound_detached(&self.hub)
+                    play_audio_test_sound_detached(&self.hub, target.as_ref())
                 } else {
                     TestSoundOutcome::Offline
                 };
@@ -161,8 +185,12 @@ enum PlayerStart {
     Failed(String),
 }
 
-fn play_audio_test_sound_detached(hub: &ServiceHub) -> TestSoundOutcome {
-    let (outcome, running) = start_audio_test_sound(CANDIDATE_SOUNDS, CANDIDATE_PLAYERS);
+fn play_audio_test_sound_detached(
+    hub: &ServiceHub,
+    target: Option<&(String, String)>,
+) -> TestSoundOutcome {
+    let (outcome, running) =
+        start_audio_test_sound_targeted(CANDIDATE_SOUNDS, CANDIDATE_PLAYERS, target);
     if let Some(mut child) = running {
         drop(hub.spawn_blocking(move || wait_for_sound(&mut child)));
     }
@@ -205,9 +233,18 @@ fn send_deferred_audio_reply(
     }
 }
 
+#[cfg(test)]
 fn start_audio_test_sound(
     sound_candidates: &[&str],
     player_candidates: &[&str],
+) -> (TestSoundOutcome, Option<Child>) {
+    start_audio_test_sound_targeted(sound_candidates, player_candidates, None)
+}
+
+fn start_audio_test_sound_targeted(
+    sound_candidates: &[&str],
+    player_candidates: &[&str],
+    target: Option<&(String, String)>,
 ) -> (TestSoundOutcome, Option<Child>) {
     let Some(sound_path) = sound_candidates
         .iter()
@@ -218,7 +255,7 @@ fn start_audio_test_sound(
     };
     let mut last_failure = None;
     for &program in player_candidates {
-        match try_start_player(program, sound_path) {
+        match try_start_player(program, sound_path, target) {
             PlayerStart::Started(running) => {
                 return (
                     TestSoundOutcome::Started {
@@ -243,8 +280,23 @@ fn start_audio_test_sound(
     (outcome, None)
 }
 
-fn try_start_player(program: &str, sound_path: &Path) -> PlayerStart {
+fn try_start_player(
+    program: &str,
+    sound_path: &Path,
+    target: Option<&(String, String)>,
+) -> PlayerStart {
     let mut cmd = Command::new(program);
+    if let Some((pw_target, sink_name)) = target {
+        let base = Path::new(program)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(program);
+        if base == "paplay" {
+            cmd.arg(format!("--device={sink_name}"));
+        } else {
+            cmd.arg(format!("--target={pw_target}"));
+        }
+    }
     cmd.arg(sound_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

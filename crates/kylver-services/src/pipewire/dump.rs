@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: MIT
 
+use super::routing::{
+    AudioDeviceIdentity, AudioRoutingCapabilities, AudioStreamRouting, ObservedAudioLink,
+    ObservedRoute,
+};
 use super::{
     AudioDevice, AudioStream, AudioStreamDirection, ParsedPwDump, PipeWireChange, PipeWireNode,
     ServiceError, clamp_volume, is_screen_recorder_app, volume_to_percent,
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Default)]
 struct DeviceRouteMeta {
     profile: Option<String>,
     output_port: Option<String>,
     input_port: Option<String>,
+    device_name: Option<String>,
 }
 
 #[derive(Default)]
@@ -20,8 +25,13 @@ struct DumpIndex {
     configured_sink: Option<String>,
     default_source: Option<String>,
     configured_source: Option<String>,
+    has_default_metadata: bool,
+    wireplumber_active: bool,
     devices: HashMap<u32, DeviceRouteMeta>,
     client_sec_pids: HashMap<u32, u32>,
+    client_app_ids: HashMap<u32, String>,
+    links: BTreeMap<(u32, u32), u16>,
+    node_names: HashMap<u32, String>,
 }
 
 fn entry_id(entry: &Value) -> Option<u32> {
@@ -51,6 +61,12 @@ impl DeviceRouteMeta {
         };
         let mut meta = Self {
             profile: list("Profile").first().and_then(description),
+            device_name: entry
+                .get("info")
+                .and_then(|i| i.get("props"))
+                .and_then(|p| p.get("device.name"))
+                .and_then(Value::as_str)
+                .and_then(nonempty),
             ..Self::default()
         };
         for route in list("Route") {
@@ -76,9 +92,20 @@ impl DumpIndex {
             match entry.get("type").and_then(Value::as_str) {
                 Some("PipeWire:Interface:Client") => index.client(entry),
                 Some("PipeWire:Interface:Metadata") => index.metadata(entry),
+                Some("PipeWire:Interface:Link") => index.link(entry),
                 Some("PipeWire:Interface:Device") => {
                     if let Some(id) = entry_id(entry) {
                         index.devices.insert(id, DeviceRouteMeta::parse(entry));
+                    }
+                }
+                Some("PipeWire:Interface:Node") => {
+                    if let Some(id) = entry_id(entry) {
+                        let props = NodeProperties(entry.get("info").and_then(|i| i.get("props")));
+                        let label = props
+                            .text("node.description")
+                            .or_else(|| props.text("node.name"))
+                            .unwrap_or_else(|| format!("Node {id}"));
+                        index.node_names.insert(id, label);
                     }
                 }
                 _ => {}
@@ -93,12 +120,13 @@ impl DumpIndex {
         let Some(client_id) = entry_id(entry) else {
             return;
         };
-        // Strictly trust kernel socket credentials (`pipewire.sec.pid`), never client-supplied
-        // `application.process.id`.
-        let sec_pid = entry
+        let props = entry
             .get("info")
             .and_then(|i| i.get("props"))
-            .or_else(|| entry.get("props"))
+            .or_else(|| entry.get("props"));
+        // Strictly trust kernel socket credentials (`pipewire.sec.pid`), never client-supplied
+        // `application.process.id`.
+        let sec_pid = props
             .and_then(|p| p.get("pipewire.sec.pid"))
             .and_then(|v| {
                 v.as_u64()
@@ -108,6 +136,45 @@ impl DumpIndex {
             .filter(|&pid| pid > 0);
         if let Some(pid) = sec_pid {
             self.client_sec_pids.insert(client_id, pid);
+        }
+        let client_props = NodeProperties(props);
+        if let Some(app_id) = client_props
+            .text("pipewire.access.portal.app_id")
+            .or_else(|| client_props.text("application.id"))
+            .or_else(|| client_props.text("application.process.binary"))
+        {
+            self.client_app_ids.insert(client_id, app_id);
+        }
+        let app_name = client_props.text("application.name");
+        let binary = client_props.text("application.process.binary");
+        if app_name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("wireplumber"))
+            || binary
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case("wireplumber"))
+        {
+            self.wireplumber_active = true;
+        }
+    }
+
+    fn link(&mut self, entry: &Value) {
+        let Some(info) = entry.get("info") else {
+            return;
+        };
+        if info
+            .get("state")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        {
+            return;
+        }
+        let props = NodeProperties(info.get("props"));
+        let out_id = json_u32(info.get("output-node-id")).or_else(|| props.id("link.output.node"));
+        let in_id = json_u32(info.get("input-node-id")).or_else(|| props.id("link.input.node"));
+        if let (Some(out_node), Some(in_node)) = (out_id, in_id) {
+            let count = self.links.entry((out_node, in_node)).or_insert(0);
+            *count = count.saturating_add(1);
         }
     }
 
@@ -120,6 +187,7 @@ impl DumpIndex {
         if !is_default_meta {
             return;
         }
+        self.has_default_metadata = true;
         let Some(items) = entry.get("metadata").and_then(Value::as_array) else {
             return;
         };
@@ -280,7 +348,36 @@ pub(super) fn parse_pw_dump_audio_values<'a>(
     dump.streams.sort_by_key(|s| s.id);
     dump.default_sink_id = dump.sinks.iter().find(|s| s.is_default).map(|s| s.id);
     dump.default_source_id = dump.sources.iter().find(|s| s.is_default).map(|s| s.id);
+    index.finalize_routing(&mut dump);
     dump
+}
+
+fn json_u32(val: Option<&Value>) -> Option<u32> {
+    val.and_then(|v| {
+        v.as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u32>().ok()))
+    })
+}
+
+fn json_u64(val: Option<&Value>) -> Option<u64> {
+    val.and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+    })
+}
+
+fn json_bool(val: Option<&Value>) -> Option<bool> {
+    val.and_then(|v| {
+        v.as_bool().or_else(|| {
+            v.as_str()
+                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => Some(true),
+                    "false" | "0" | "no" => Some(false),
+                    _ => None,
+                })
+        })
+    })
 }
 
 fn parse_pw_dump_audio_entries(entries: &[Value]) -> ParsedPwDump {
@@ -294,11 +391,15 @@ impl NodeProperties<'_> {
     }
 
     fn id(&self, k: &str) -> Option<u32> {
-        self.0.and_then(|p| p.get(k)).and_then(|v| {
-            v.as_u64()
-                .and_then(|n| u32::try_from(n).ok())
-                .or_else(|| v.as_str().and_then(|s| s.parse::<u32>().ok()))
-        })
+        json_u32(self.0.and_then(|p| p.get(k)))
+    }
+
+    fn serial(&self, k: &str) -> Option<u64> {
+        json_u64(self.0.and_then(|p| p.get(k)))
+    }
+
+    fn flag(&self, k: &str) -> bool {
+        json_bool(self.0.and_then(|p| p.get(k))).unwrap_or(false)
     }
 }
 
@@ -379,69 +480,323 @@ impl DumpIndex {
     }
 
     fn add_audio(&self, dump: &mut ParsedPwDump, node: PipeWireNode, audio: NodeAudio<'_>) {
-        let NodeAudio {
-            info,
-            props,
-            direction,
-        } = audio;
-        let PipeWireNode {
-            id,
-            name,
-            description,
-            media_class,
-            app_name,
-            sec_pid,
-            state,
-            ..
-        } = node;
-        let (volume, muted) = extract_node_volume_and_mute(info);
+        let (volume, muted) = extract_node_volume_and_mute(audio.info);
         let volume = volume.unwrap_or(1.0);
         let muted = muted.unwrap_or(false);
         let volume_pct = volume_to_percent(volume);
-        let dev_meta = props.id("device.id").and_then(|did| self.devices.get(&did));
-        let profile = props
-            .text("device.profile.description")
-            .or_else(|| dev_meta.and_then(|m| m.profile.clone()));
+        let object_serial = audio.props.serial("object.serial");
 
-        let (devices, default, active_port) = if is_sink_class(&media_class) {
-            let port = props
-                .text("port.alias")
-                .or_else(|| dev_meta.and_then(|m| m.output_port.clone()));
-            (&mut dump.sinks, self.default_sink.as_deref(), port)
-        } else if is_source_class(&media_class) && !name.ends_with(".monitor") {
-            let port = props
-                .text("port.alias")
-                .or_else(|| dev_meta.and_then(|m| m.input_port.clone()));
-            (&mut dump.sources, self.default_source.as_deref(), port)
-        } else {
-            let Some(direction) = direction else { return };
+        if is_sink_class(&node.media_class) {
+            self.push_device(
+                dump,
+                DeviceNodeInput {
+                    node,
+                    props: audio.props,
+                    slot: DeviceSlot::Sink,
+                    volume,
+                    volume_pct,
+                    muted,
+                    object_serial,
+                },
+            );
+        } else if is_source_class(&node.media_class) && !node.name.ends_with(".monitor") {
+            self.push_device(
+                dump,
+                DeviceNodeInput {
+                    node,
+                    props: audio.props,
+                    slot: DeviceSlot::Source,
+                    volume,
+                    volume_pct,
+                    muted,
+                    object_serial,
+                },
+            );
+        } else if let Some(direction) = audio.direction {
+            let stream_routing = self.build_stream_routing(&audio.props, object_serial, &node.name);
+            dump.routing.stream_meta.insert(node.id, stream_routing);
             dump.streams.push(AudioStream {
-                id,
-                name,
-                description,
-                app_name,
-                sec_pid,
+                id: node.id,
+                name: node.name,
+                description: node.description,
+                app_name: node.app_name,
+                sec_pid: node.sec_pid,
                 direction,
                 volume,
                 volume_pct,
                 muted,
-                state,
+                state: node.state,
             });
-            return;
+        }
+    }
+
+    fn push_device(&self, dump: &mut ParsedPwDump, input: DeviceNodeInput<'_>) {
+        let DeviceNodeInput {
+            node,
+            props,
+            slot,
+            volume,
+            volume_pct,
+            muted,
+            object_serial,
+        } = input;
+        let dev_meta = props.id("device.id").and_then(|did| self.devices.get(&did));
+        let profile = props
+            .text("device.profile.description")
+            .or_else(|| dev_meta.and_then(|m| m.profile.clone()));
+        let (devices, default, active_port, can_test_sound) = match slot {
+            DeviceSlot::Sink => (
+                &mut dump.sinks,
+                self.default_sink.as_deref(),
+                props
+                    .text("port.alias")
+                    .or_else(|| dev_meta.and_then(|m| m.output_port.clone())),
+                true,
+            ),
+            DeviceSlot::Source => (
+                &mut dump.sources,
+                self.default_source.as_deref(),
+                props
+                    .text("port.alias")
+                    .or_else(|| dev_meta.and_then(|m| m.input_port.clone())),
+                false,
+            ),
         };
+        dump.routing.device_meta.insert(
+            node.id,
+            AudioDeviceIdentity {
+                object_serial,
+                device_key: build_device_key(&props, dev_meta, &node.name),
+                port_key: active_port.clone(),
+                can_test_sound,
+            },
+        );
         devices.push(AudioDevice {
-            is_default: default == Some(name.as_str()),
-            id,
-            name,
-            description,
+            is_default: default == Some(node.name.as_str()),
+            id: node.id,
+            name: node.name,
+            description: node.description,
             volume,
             volume_pct,
             muted,
             active_port,
             profile,
-            state,
+            state: node.state,
         });
     }
+
+    fn build_stream_routing(
+        &self,
+        props: &NodeProperties<'_>,
+        object_serial: Option<u64>,
+        node_name: &str,
+    ) -> AudioStreamRouting {
+        let client_app_id = props
+            .id("client.id")
+            .and_then(|cid| self.client_app_ids.get(&cid).cloned());
+        let app_id = props
+            .text("pipewire.access.portal.app_id")
+            .or_else(|| props.text("application.id"))
+            .or(client_app_id)
+            .or_else(|| props.text("application.process.binary"));
+        let media_role = props.text("media.role");
+        let stream_discriminator = media_role.clone().or_else(|| {
+            let candidate = node_name.trim();
+            (!candidate.is_empty() && !candidate.chars().all(|c| c.is_ascii_digit()))
+                .then(|| candidate.to_owned())
+        });
+        let explicit_target =
+            props.text("target.object").is_some() || props.text("node.target").is_some();
+        let immovable_reason = if props.flag("node.dont-reconnect") {
+            Some("This stream prevents reconnection (node.dont-reconnect)".to_owned())
+        } else {
+            None
+        };
+        AudioStreamRouting {
+            object_serial,
+            app_id,
+            media_role,
+            stream_discriminator,
+            explicit_target,
+            immovable_reason,
+            observed_route: ObservedRoute::Unknown,
+        }
+    }
+
+    fn finalize_routing(&self, dump: &mut ParsedPwDump) {
+        dump.routing.has_link_topology = true;
+        dump.routing.links = self
+            .links
+            .iter()
+            .map(
+                |(&(output_node_id, input_node_id), &channel_count)| ObservedAudioLink {
+                    output_node_id,
+                    input_node_id,
+                    channel_count,
+                },
+            )
+            .collect();
+
+        let sink_ids: HashMap<u32, Option<u64>> = dump
+            .sinks
+            .iter()
+            .map(|s| {
+                let serial = dump
+                    .routing
+                    .device_meta
+                    .get(&s.id)
+                    .and_then(|m| m.object_serial);
+                (s.id, serial)
+            })
+            .collect();
+        let source_ids: HashMap<u32, Option<u64>> = dump
+            .sources
+            .iter()
+            .map(|s| {
+                let serial = dump
+                    .routing
+                    .device_meta
+                    .get(&s.id)
+                    .and_then(|m| m.object_serial);
+                (s.id, serial)
+            })
+            .collect();
+
+        for stream in &dump.streams {
+            let route = self.derive_stream_route(stream, &sink_ids, &source_ids);
+            dump.routing
+                .stream_meta
+                .entry(stream.id)
+                .or_default()
+                .observed_route = route;
+        }
+
+        let unavailable_reason = if !self.has_default_metadata {
+            Some("PipeWire default metadata store is unavailable".to_owned())
+        } else if !self.wireplumber_active {
+            Some("WirePlumber session manager is not running".to_owned())
+        } else {
+            None
+        };
+        dump.routing.capabilities = AudioRoutingCapabilities {
+            stream_routing: unavailable_reason.is_none(),
+            targeted_test_sound: false,
+            remember_routes: false,
+            wireplumber_active: self.wireplumber_active,
+            unavailable_reason,
+        };
+    }
+
+    fn derive_stream_route(
+        &self,
+        stream: &AudioStream,
+        sink_ids: &HashMap<u32, Option<u64>>,
+        source_ids: &HashMap<u32, Option<u64>>,
+    ) -> ObservedRoute {
+        let known_devices = match stream.direction {
+            AudioStreamDirection::Playback => sink_ids,
+            AudioStreamDirection::Record => source_ids,
+        };
+        let (matched_devices, external_target) =
+            self.collect_stream_peers(stream.id, stream.direction, known_devices);
+        self.classify_stream_route(matched_devices, external_target, known_devices)
+    }
+
+    fn collect_stream_peers(
+        &self,
+        stream_id: u32,
+        direction: AudioStreamDirection,
+        known_devices: &HashMap<u32, Option<u64>>,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let mut matched_devices = Vec::new();
+        let mut external_targets = Vec::new();
+        for peer_id in self.linked_peer_ids(stream_id, direction) {
+            if known_devices.contains_key(&peer_id) {
+                if !matched_devices.contains(&peer_id) {
+                    matched_devices.push(peer_id);
+                }
+            } else if !external_targets.contains(&peer_id) {
+                external_targets.push(peer_id);
+            }
+        }
+        (matched_devices, external_targets)
+    }
+
+    fn linked_peer_ids(&self, stream_id: u32, direction: AudioStreamDirection) -> Vec<u32> {
+        self.links
+            .keys()
+            .filter_map(|&(out_id, in_id)| match direction {
+                AudioStreamDirection::Playback if out_id == stream_id => Some(in_id),
+                AudioStreamDirection::Record if in_id == stream_id => Some(out_id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn classify_stream_route(
+        &self,
+        mut matched_devices: Vec<u32>,
+        external_targets: Vec<u32>,
+        known_devices: &HashMap<u32, Option<u64>>,
+    ) -> ObservedRoute {
+        match (matched_devices.as_slice(), external_targets.as_slice()) {
+            ([single], []) => ObservedRoute::Direct {
+                device_id: *single,
+                device_serial: known_devices.get(single).copied().flatten(),
+            },
+            ([], []) => ObservedRoute::Unlinked,
+            ([], [ext_id]) => ObservedRoute::External {
+                target_node_id: *ext_id,
+                target_name: self
+                    .node_names
+                    .get(ext_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("Node {ext_id}")),
+            },
+            _ => {
+                for ext_id in external_targets {
+                    if !matched_devices.contains(&ext_id) {
+                        matched_devices.push(ext_id);
+                    }
+                }
+                matched_devices.sort_unstable();
+                ObservedRoute::Multiple {
+                    device_ids: matched_devices,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DeviceSlot {
+    Sink,
+    Source,
+}
+
+struct DeviceNodeInput<'a> {
+    node: PipeWireNode,
+    props: NodeProperties<'a>,
+    slot: DeviceSlot,
+    volume: f64,
+    volume_pct: u16,
+    muted: bool,
+    object_serial: Option<u64>,
+}
+
+fn build_device_key(
+    props: &NodeProperties<'_>,
+    dev_meta: Option<&DeviceRouteMeta>,
+    node_name: &str,
+) -> String {
+    if !node_name.trim().is_empty() {
+        return node_name.trim().to_owned();
+    }
+    props
+        .text("device.bus-path")
+        .or_else(|| props.text("device.serial"))
+        .or_else(|| dev_meta.and_then(|m| m.device_name.clone()))
+        .unwrap_or_default()
 }
 
 struct NodeAudio<'a> {

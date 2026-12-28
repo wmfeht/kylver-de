@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use super::routing::AudioRoutingSnapshot;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -36,7 +37,7 @@ impl PipeWireNode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AudioStreamDirection {
     Playback,
@@ -114,6 +115,8 @@ pub struct PipeWireSnapshot {
     pub default_sink_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_source_id: Option<u32>,
+    #[serde(default)]
+    pub routing: AudioRoutingSnapshot,
 }
 
 impl PipeWireSnapshot {
@@ -156,6 +159,7 @@ pub struct ParsedPwDump {
     pub streams: Vec<AudioStream>,
     pub default_sink_id: Option<u32>,
     pub default_source_id: Option<u32>,
+    pub routing: AudioRoutingSnapshot,
 }
 
 #[must_use]
@@ -267,5 +271,6 @@ pub fn build_snapshot_from_pw_dump(
         streams: parsed.streams,
         default_sink_id: parsed.default_sink_id,
         default_source_id: parsed.default_source_id,
+        routing: parsed.routing,
     }
 }

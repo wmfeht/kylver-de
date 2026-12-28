@@ -11,9 +11,9 @@ use kylver_protocol::ipc::{
 };
 use kylver_services::bluetooth::validate_bluetooth_address;
 use kylver_services::{
-    AutostartEntry, BacklightStatus, BluetoothSnapshot, DesktopApp, EditorTarget,
-    MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, NewAutostartSpec, PipeWireSnapshot,
-    ShellConfig, SyncPluginDescriptor,
+    AudioMoveOutcome, AudioMoveRequest, AutostartEntry, BacklightStatus, BluetoothSnapshot,
+    DesktopApp, EditorTarget, MAX_CHARGE_LIMIT_PERCENT, MIN_CHARGE_LIMIT_PERCENT, NewAutostartSpec,
+    PipeWireSnapshot, RememberRouteRequest, SavedAudioRoute, ShellConfig, SyncPluginDescriptor,
 };
 use kylver_tokens::hdr::{
     CaptureHdrConfig, CaptureHdrPatch, HdrContentPatch, OutputHdrConfig, OutputHdrPatch,
@@ -407,6 +407,17 @@ settings_host! {
             => set_muted(AudioTarget::Stream(id), muted);
 
         fn audio_test_sound(&self) -> Result<(), String>;
+
+        fn audio_test_sound_device(&self, id: u32) -> Result<(), String>;
+
+        fn audio_move_stream(&self, request: &AudioMoveRequest) -> Result<AudioMoveOutcome, String>;
+
+        fn audio_set_remember_route(
+            &self,
+            request: &RememberRouteRequest,
+        ) -> Result<Vec<SavedAudioRoute>, String>;
+
+        fn audio_forget_device_routes(&self, device_key: &str) -> Result<Vec<SavedAudioRoute>, String>;
     }
 
     power {

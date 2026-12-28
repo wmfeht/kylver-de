@@ -26,6 +26,7 @@ const TRACKED_INTERFACE_TYPES: &[&str] = &[
     "PipeWire:Interface:Client",
     "PipeWire:Interface:Metadata",
     "PipeWire:Interface:Device",
+    "PipeWire:Interface:Link",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +301,7 @@ pub(super) async fn run_monitor_session(
         .take()
         .map(|stderr| tokio::spawn(read_bounded_stderr(stderr)));
 
+    service.bump_generation();
     service.inner.monitor_active.store(true, Ordering::Release);
     let mut state = MonitorSessionState::default();
     let mut buf = vec![0_u8; MONITOR_READ_BUF_BYTES];

@@ -17,6 +17,7 @@ pub(super) fn build_pipewire_snapshot(profile: FixtureProfile) -> PipeWireSnapsh
             streams: Vec::new(),
             default_sink_id: Some(40),
             default_source_id: None,
+            ..PipeWireSnapshot::default()
         },
         FixtureProfile::Stress => studio_audio(),
         FixtureProfile::Rich | FixtureProfile::Recording => desktop_audio(profile),
@@ -55,6 +56,7 @@ fn studio_audio() -> PipeWireSnapshot {
         streams: playback_streams(true),
         default_sink_id: Some(40),
         default_source_id: Some(51),
+        ..PipeWireSnapshot::default()
     }
 }
 
@@ -116,6 +118,7 @@ fn desktop_audio(profile: FixtureProfile) -> PipeWireSnapshot {
         streams: playback_streams(false),
         default_sink_id: Some(40),
         default_source_id: Some(51),
+        ..PipeWireSnapshot::default()
     }
 }
 
