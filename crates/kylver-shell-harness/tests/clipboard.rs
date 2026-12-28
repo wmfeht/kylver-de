@@ -546,6 +546,10 @@ fn disappeared_target_window_cancels_paste_cleanly() {
 #[test]
 fn rounded_inter_and_square_firacode_keep_controls_aligned_without_clipping() {
     let mut h = clipboard(FixtureProfile::Rich, 1.0, (1440.0, 900.0));
+    h.hub()
+        .apply_theme_toml("roundness = 1.0\n")
+        .expect("rounded mode");
+    h.advance(std::time::Duration::from_millis(50));
     h.press_key(Key::Text("http".to_owned()));
     let card = h.element_rect(CARD).expect("card");
     for name in [

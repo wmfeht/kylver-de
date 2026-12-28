@@ -1,0 +1,238 @@
+# SPDX-License-Identifier: MIT
+name = "osaka-jade"
+is_light = false
+base_radius = 3.0
+roundness = 1.0
+decoration = "kylver.default"
+
+[surface]
+base = "#111c18"
+raised = "#1a2921"
+bar = "#0c1512f8"
+elevated = "#23372b"
+overlay = "#111c18f2"
+accent = "#509475"
+scrim = "#070e0b94"
+
+[border]
+subtle = "#314638"
+base = "#53685b"
+accent = "#71cead"
+danger = "#ff5345"
+
+[text]
+strong = "#d6d5bc"
+base = "#c1c497"
+muted = "#9aa98e"
+accent = "#75bbb3"
+danger = "#db9f9c"
+warning = "#e5c736"
+success = "#63b07a"
+
+[space]
+xs = 4.0
+sm = 8.0
+md = 12.0
+lg = 16.0
+xl = 24.0
+bar_height = 30.0
+inner_gap = 10.0
+outer_gap = 12.0
+
+[typography]
+sans = "Inter"
+mono = "JetBrainsMono Nerd Font"
+base_size = 12.0
+
+[motion]
+spring_stiffness = 420.0
+spring_damping = 34.0
+animations_enabled = true
+workspace_slide_gap = 24.0
+
+[transparency]
+enabled = true
+surface_opacity = 0.94
+raised_opacity = 0.96
+frosted_glass = true
+backdrop_blur = 20.0
+unfocused_multiplier = 1.0
+
+[effects]
+shadow_blur = 16.0
+shadow_spread = 0.0
+shadow_offset_y = 5.0
+glow_blur = 0.0
+glow_spread = 0.0
+glow_enabled = true
+bar_glow = false
+shadow_enabled = true
+bar_shadow = true
+panel_border = true
+bar_border = true
+bar_decoration_effects = true
+shell_inherit_decorations = true
+
+[ansi]
+black = "#111c18"
+red = "#ff5345"
+green = "#549e6a"
+yellow = "#459451"
+blue = "#509475"
+magenta = "#d2689c"
+cyan = "#2dd5b7"
+white = "#c1c497"
+bright_black = "#53685b"
+bright_red = "#db9f9c"
+bright_green = "#63b07a"
+bright_yellow = "#e5c736"
+bright_blue = "#acd4cf"
+bright_magenta = "#75bbb3"
+bright_cyan = "#8cd3cb"
+bright_white = "#f7e8b2"
+
+[external.neovim]
+colorscheme = "bamboo"
+background = "dark"
+
+[external.zed]
+theme = "Everforest Dark"
+
+[external.vscode]
+theme = "Ocean Green: Dark"
+
+[window_styles_defaults.at_rest]
+use_at_rest = false
+
+[window_styles_defaults.at_rest.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = "#708779"
+
+[window_styles_defaults.at_rest.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.at_rest.shadow]
+enabled = true
+
+[[window_styles_defaults.at_rest.shadow.layers]]
+color = "#090F0D"
+opacity = 0.32
+blur = 12.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 4.0
+
+[window_styles_defaults.focused]
+use_at_rest = false
+
+[window_styles_defaults.focused.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = { token = "border.accent" }
+
+[window_styles_defaults.focused.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.focused.shadow]
+enabled = true
+
+[[window_styles_defaults.focused.shadow.layers]]
+color = "#090F0D"
+opacity = 0.4
+blur = 16.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 5.0
+
+[[window_styles_defaults.focused.shadow.layers]]
+color = "#090F0D"
+opacity = 0.24
+blur = 4.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 1.0
+
+[window_styles_defaults.dragging]
+use_at_rest = false
+
+[window_styles_defaults.dragging.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = "#8CD3CB"
+
+[window_styles_defaults.dragging.glow]
+enabled = true
+
+[[window_styles_defaults.dragging.glow.layers]]
+color = { token = "surface.accent" }
+opacity = 0.18
+blur = 8.0
+spread = 0.0
+placement = "outer"
+
+[window_styles_defaults.dragging.shadow]
+enabled = true
+
+[[window_styles_defaults.dragging.shadow.layers]]
+color = "#090F0D"
+opacity = 0.48
+blur = 26.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 10.0
+
+[[window_styles_defaults.dragging.shadow.layers]]
+color = "#090F0D"
+opacity = 0.28
+blur = 6.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 2.0
+
+[window_styles_defaults.moving]
+use_at_rest = false
+
+[window_styles_defaults.moving.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = "#2DD5B7"
+
+[window_styles_defaults.moving.glow]
+enabled = true
+
+[[window_styles_defaults.moving.glow.layers]]
+color = { token = "surface.accent" }
+opacity = 0.22
+blur = 10.0
+spread = 0.0
+placement = "outer"
+
+[window_styles_defaults.moving.shadow]
+enabled = true
+
+[[window_styles_defaults.moving.shadow.layers]]
+color = "#090F0D"
+opacity = 0.44
+blur = 20.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 7.0
+
+[[window_styles_defaults.moving.shadow.layers]]
+color = "#090F0D"
+opacity = 0.24
+blur = 5.0
+spread = 0.0
+offset_x = 0.0
+offset_y = 2.0

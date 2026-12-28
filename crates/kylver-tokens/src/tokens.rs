@@ -441,6 +441,12 @@ pub struct SemanticTokens {
     pub motion: MotionTokens,
     pub transparency: TransparencyTokens,
     pub effects: SurfaceEffectsTokens,
+    #[serde(default)]
+    pub window_styles: crate::window_styles::WindowStylesTokens,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_stock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloned_from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ansi: Option<AnsiPalette>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -449,7 +455,7 @@ pub struct SemanticTokens {
 
 impl Default for SemanticTokens {
     fn default() -> Self {
-        crate::presets::kylver()
+        crate::presets::everfjord()
     }
 }
 
@@ -472,6 +478,9 @@ impl SemanticTokens {
             motion: MotionTokens::dark_default(),
             transparency: TransparencyTokens::dark_default(),
             effects: SurfaceEffectsTokens::dark_default(),
+            window_styles: crate::window_styles::WindowStylesTokens::default(),
+            origin_stock: None,
+            cloned_from: None,
             ansi: Some(AnsiPalette {
                 black: Rgba::from_rgb8(0x14, 0x17, 0x1e),
                 red: Rgba::from_rgb8(0xf7, 0x76, 0x8e),
@@ -547,6 +556,9 @@ impl SemanticTokens {
             motion: self.motion.normalized(),
             transparency: self.transparency.normalized(),
             effects: self.effects.normalized(),
+            window_styles: self.window_styles.normalized(),
+            origin_stock: self.origin_stock.and_then(normalize_optional_slug),
+            cloned_from: self.cloned_from.and_then(normalize_optional_slug),
             ansi: self.ansi,
             external,
         }
@@ -594,6 +606,11 @@ fn normalize_external_hints(hints: ExternalHints) -> ExternalHints {
         }
     }
     normalized
+}
+
+fn normalize_optional_slug(raw: String) -> Option<String> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn normalize_hint((key, value): (String, String)) -> Option<(String, String)> {

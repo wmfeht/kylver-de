@@ -12,6 +12,10 @@ use crate::error::TokenError;
 use crate::loader::normalize_theme_slug;
 use crate::monitor::{MonitorSelector, NormalizedRect};
 use crate::paths::{XdgEnv, kylver_data_dirs};
+use crate::presets::{
+    DEFAULT_PRESET_NAME, LEGACY_DEFAULT_PRESET_NAME, canonical_stock_slug,
+    starting_wallpaper_filename,
+};
 
 pub const SYSTEM_WALLPAPERS_DIR: &str = "/usr/share/kylver/wallpapers";
 
@@ -59,6 +63,77 @@ pub fn is_supported_wallpaper_path(path: &Path) -> bool {
     SUPPORTED_WALLPAPER_EXTENSIONS
         .iter()
         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
+#[must_use]
+pub fn is_readable_wallpaper_file(path: &Path) -> bool {
+    is_supported_wallpaper_path(path)
+        && fs::File::open(path)
+            .and_then(|file| file.metadata())
+            .is_ok_and(|meta| meta.is_file())
+}
+
+#[must_use]
+pub fn theme_wallpaper_lookup_slugs(theme_slug: &str) -> Vec<String> {
+    let normalized = normalize_theme_slug(theme_slug);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let canonical = canonical_stock_slug(&normalized);
+    if canonical == DEFAULT_PRESET_NAME {
+        vec![
+            DEFAULT_PRESET_NAME.to_owned(),
+            LEGACY_DEFAULT_PRESET_NAME.to_owned(),
+        ]
+    } else {
+        vec![normalized]
+    }
+}
+
+#[must_use]
+pub fn resolve_theme_wallpaper_fallback(
+    roots: &[PathBuf],
+    theme_slug: &str,
+    selected: Option<&str>,
+    cleared: bool,
+) -> Option<String> {
+    if let Some(raw) = selected.map(str::trim).filter(|s| !s.is_empty())
+        && is_readable_wallpaper_file(Path::new(raw))
+    {
+        return Some(raw.to_owned());
+    }
+    if selected.is_none() && cleared {
+        return None;
+    }
+
+    let entries = discover_theme_only_wallpapers(roots, theme_slug);
+    if let Some(preferred) = starting_wallpaper_filename(theme_slug)
+        && let Some(matched) = entries
+            .iter()
+            .find(|entry| entry.filename.eq_ignore_ascii_case(preferred))
+    {
+        return Some(matched.path.to_string_lossy().into_owned());
+    }
+    entries
+        .into_iter()
+        .next()
+        .map(|entry| entry.path.to_string_lossy().into_owned())
+}
+
+fn discover_theme_only_wallpapers(roots: &[PathBuf], theme_slug: &str) -> Vec<WallpaperEntry> {
+    let slugs = theme_wallpaper_lookup_slugs(theme_slug);
+    if slugs.is_empty() {
+        return Vec::new();
+    }
+    let mut collection = WallpaperCollection::default();
+    for target in &slugs {
+        collection.collect_themes(roots, |slug| slug == target);
+    }
+    collection
+        .entries
+        .into_iter()
+        .filter(|entry| is_readable_wallpaper_file(&entry.path))
+        .collect()
 }
 
 #[must_use]
@@ -145,12 +220,12 @@ pub fn discover_wallpapers_in_dirs(
     active_theme: Option<&str>,
     include_all_themes: bool,
 ) -> Vec<WallpaperEntry> {
-    let active_slug = active_theme
-        .map(normalize_theme_slug)
-        .filter(|s| !s.is_empty());
+    let active_slugs = active_theme
+        .map(theme_wallpaper_lookup_slugs)
+        .unwrap_or_default();
     let mut wallpapers = WallpaperCollection::default();
 
-    if let Some(active) = active_slug.as_deref() {
+    for active in &active_slugs {
         wallpapers.collect_themes(roots, |slug| slug == active);
     }
     for root in roots {
@@ -159,7 +234,7 @@ pub fn discover_wallpapers_in_dirs(
         }
     }
     if include_all_themes {
-        wallpapers.collect_themes(roots, |slug| active_slug.as_deref() != Some(slug));
+        wallpapers.collect_themes(roots, |slug| !active_slugs.iter().any(|a| a == slug));
     }
 
     wallpapers.entries
@@ -452,6 +527,8 @@ pub struct ThemeWallpaperSelection {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub path: String,
     pub fit: WallpaperFit,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleared: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<WallpaperImage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -463,6 +540,7 @@ impl ThemeWallpaperSelection {
     pub fn is_empty(&self) -> bool {
         self.mode == WallpaperMode::Same
             && self.path.trim().is_empty()
+            && !self.cleared
             && self.span.is_none()
             && self.outputs.is_empty()
     }
@@ -551,7 +629,16 @@ impl WallpaperState {
     #[must_use]
     pub fn get(&self, theme_slug: &str) -> Option<&ThemeWallpaperSelection> {
         let slug = normalize_theme_slug(theme_slug);
-        self.themes.get(&slug)
+        if let Some(entry) = self.themes.get(&slug) {
+            return Some(entry);
+        }
+        if canonical_stock_slug(&slug) == DEFAULT_PRESET_NAME {
+            self.themes
+                .get(DEFAULT_PRESET_NAME)
+                .or_else(|| self.themes.get(LEGACY_DEFAULT_PRESET_NAME))
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -566,6 +653,7 @@ impl WallpaperState {
             let entry = self.themes.entry(slug).or_default();
             entry.path = path;
             entry.fit = fit;
+            entry.cleared = false;
         }
     }
 
@@ -958,6 +1046,7 @@ mod tests {
         store
             .persist_user_wallpaper_entry("nord", |e| {
                 e.mode = WallpaperMode::Same;
+                e.cleared = false;
                 e.span = None;
                 e.outputs.clear();
             })

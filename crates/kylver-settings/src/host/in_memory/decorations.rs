@@ -7,8 +7,13 @@ pub(in crate::host) fn list_decorations(host: &InMemorySettingsHost) -> Vec<Deco
 
 pub(in crate::host) fn set_decoration(host: &InMemorySettingsHost, id: &str) -> HostResult {
     let mut g = host.lock();
-    g.theme_snapshot.tokens.decoration = id.to_owned();
-    g.advance_theme_revision();
+    let mut next = g.theme_snapshot.tokens.clone();
+    next.decoration = id.to_owned();
+    let next = next.normalized();
+    if next == g.theme_snapshot.tokens {
+        return Ok(());
+    }
+    super::themes::commit_in_memory_theme_edit(&mut g, next);
     Ok(())
 }
 

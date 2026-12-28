@@ -10,6 +10,16 @@ impl ThemeStore {
             table.remove("decoration");
             table.remove("wallpaper");
             table.remove("wallpaper_fit");
+            table.remove("window_styles");
+            table.remove("window_styles_defaults");
+        })
+    }
+
+    pub fn persist_active_theme_clean(&self, preset_name: &str) -> Result<(), TokenError> {
+        let slug = normalize_theme_slug(preset_name);
+        self.update_user_toml_table(|table| {
+            table.clear();
+            table.insert("preset".to_owned(), toml::Value::String(slug));
         })
     }
 
@@ -137,10 +147,12 @@ impl ThemeStore {
                 Some(p) => {
                     entry.path = p.to_owned();
                     entry.fit = fit.unwrap_or(entry.fit);
+                    entry.cleared = false;
                 }
                 None => {
                     entry.path.clear();
                     entry.fit = WallpaperFit::default();
+                    entry.cleared = true;
                 }
             }
         })
@@ -185,6 +197,30 @@ impl ThemeStore {
         })
     }
 
+    pub fn persist_user_window_styles(
+        &self,
+        styles: &crate::window_styles::WindowStylesOverride,
+    ) -> Result<(), TokenError> {
+        self.update_user_toml_table(|table| {
+            persistence_window_styles::replace_window_styles_in_table(table, styles);
+        })
+    }
+
+    pub fn write_theme_override_file(
+        path: &Path,
+        override_doc: &ThemeOverride,
+    ) -> Result<(), TokenError> {
+        let mut table = toml::Table::new();
+        merge_override_into_toml_table(&mut table, override_doc);
+        if let Some(ref defaults) = override_doc.window_styles_defaults {
+            persistence_window_styles::write_window_styles_defaults(&mut table, defaults);
+        }
+        if let Some(ref styles) = override_doc.window_styles {
+            persistence_window_styles::replace_window_styles_in_table(&mut table, styles);
+        }
+        write_toml_table_atomic(path, &table)
+    }
+
     pub fn persist_user_override(&self, patch: &ThemeOverride) -> Result<(), TokenError> {
         self.update_user_toml_table(|table| {
             merge_override_into_toml_table(table, patch);
@@ -193,8 +229,9 @@ impl ThemeStore {
 
     pub fn reset_user_overrides(&self) -> Result<(), TokenError> {
         let fallback_preset = normalize_theme_slug(&self.snapshot().active_preset);
+        let themes_dirs = self.themes_dirs.clone();
         self.update_user_toml_table(|table| {
-            let preset = table
+            let raw_preset = table
                 .get("preset")
                 .and_then(toml::Value::as_str)
                 .map(normalize_theme_slug)
@@ -206,6 +243,8 @@ impl ThemeStore {
                         fallback_preset
                     }
                 });
+            let preset = resolve_theme_in_dirs(&raw_preset, &themes_dirs)
+                .map_or(raw_preset, |(resolved, _)| resolved);
             table.clear();
             table.insert("preset".to_owned(), toml::Value::String(preset));
         })
@@ -231,29 +270,40 @@ impl ThemeStore {
 
         mutate(&mut table);
 
-        let serialized = toml::to_string_pretty(&table)
-            .map_err(|err| TokenError::InvalidToml(err.to_string()))?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| TokenError::Io {
-                path: parent.display().to_string(),
-                message: err.to_string(),
-            })?;
-        }
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("theme.toml");
-        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-        fs::write(&tmp_path, serialized).map_err(|err| TokenError::Io {
-            path: tmp_path.display().to_string(),
+        write_toml_table_atomic(path, &table)
+    }
+}
+
+fn write_toml_table_atomic(path: &Path, table: &toml::Table) -> Result<(), TokenError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let serialized =
+        toml::to_string_pretty(table).map_err(|err| TokenError::InvalidToml(err.to_string()))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|err| TokenError::Io {
+            path: parent.display().to_string(),
             message: err.to_string(),
         })?;
-        fs::rename(&tmp_path, path).map_err(|err| TokenError::Io {
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("theme.toml");
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+    fs::write(&tmp_path, serialized).map_err(|err| TokenError::Io {
+        path: tmp_path.display().to_string(),
+        message: err.to_string(),
+    })?;
+    fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        TokenError::Io {
             path: path.display().to_string(),
             message: err.to_string(),
-        })?;
-        Ok(())
-    }
+        }
+    })?;
+    Ok(())
 }
 
 fn insert_opt_rgba(table: &mut toml::Table, key: &str, value: Option<Rgba>) {
@@ -315,6 +365,12 @@ fn merge_override_into_toml_table(table: &mut toml::Table, patch: &ThemeOverride
     merge_colors(table, patch);
     merge_layout(table, patch);
     merge_effects(table, patch);
+    if let Some(ref defaults) = patch.window_styles_defaults {
+        persistence_window_styles::write_window_styles_defaults(table, defaults);
+    }
+    if let Some(ref styles) = patch.window_styles {
+        persistence_window_styles::merge_window_styles(table, styles);
+    }
     merge_ansi(table, patch);
     merge_external(table, patch);
 }
@@ -336,6 +392,8 @@ fn merge_root(table: &mut toml::Table, patch: &ThemeOverride) {
         );
     }
     insert_opt_trimmed_or_remove(table, "decoration", patch.decoration.as_deref());
+    insert_opt_trimmed_or_remove(table, "origin_stock", patch.origin_stock.as_deref());
+    insert_opt_trimmed_or_remove(table, "cloned_from", patch.cloned_from.as_deref());
     insert_opt_trimmed_or_remove(table, "wallpaper", patch.wallpaper.as_deref());
     if let Some(fit) = patch.wallpaper_fit {
         table.insert(

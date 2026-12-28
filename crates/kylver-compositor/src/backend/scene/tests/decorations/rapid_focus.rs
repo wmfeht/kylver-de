@@ -144,7 +144,7 @@ fn master_rapid_focus_after_layout_stress() {
     let _gpu = scene_gpu_guard();
     let (panel, scene) = init_headless_host_pair().expect("headless fallback");
     let mut display = Display::new().expect("display");
-    let mut state = make_master_layout_state(&display, "master-rapid-focus");
+    let mut state = make_bordered_master_layout_state(&display, "master-rapid-focus");
     let mut clients = [0, 1].map(|_| {
         let (conn, mut queue, mut client) = connect_basic_xdg_client(&mut display, &mut state);
         let window =

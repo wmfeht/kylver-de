@@ -24,11 +24,16 @@ use crate::ServiceError;
 use crate::thumbnails::{ThumbnailManager, read_image_dimensions};
 
 mod catalog;
+mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
+mod lifecycle_wallpapers;
 mod outputs;
 mod portal;
 mod removal;
 mod wallpapers;
 
+pub use lifecycle::{slug_from_theme_name, validate_clone_theme_name};
 pub use outputs::{WallpaperOutputTarget, WallpaperOutputsInfo, resolve_wallpaper_outputs};
 
 pub use portal::{
@@ -114,6 +119,7 @@ fn apply_service_wallpaper_write(
         (true, _, WallpaperMode::Span) => {
             entry.path = canon_str.to_owned();
             entry.fit = fit.unwrap_or(entry.fit);
+            entry.cleared = false;
             let span_fit = fit
                 .or_else(|| entry.span.as_ref().map(|s| s.fit))
                 .unwrap_or(entry.fit);
@@ -125,6 +131,7 @@ fn apply_service_wallpaper_write(
         (true, _, _) | (false, None, WallpaperMode::Same | WallpaperMode::PerMonitor) => {
             entry.path = canon_str.to_owned();
             entry.fit = fit.unwrap_or(entry.fit);
+            entry.cleared = false;
         }
         (false, None, WallpaperMode::Span) => {
             let span_fit = fit
@@ -170,6 +177,26 @@ pub struct ThemePaletteSummary {
     pub magenta: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeOwnership {
+    #[default]
+    Stock,
+    Modified,
+    Custom,
+}
+
+impl ThemeOwnership {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stock => "Stock",
+            Self::Modified => "Modified",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemeCatalogEntry {
     pub slug: String,
@@ -177,6 +204,12 @@ pub struct ThemeCatalogEntry {
     pub dir: String,
     pub is_user: bool,
     pub is_stock: bool,
+    #[serde(default)]
+    pub ownership: ThemeOwnership,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_stock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloned_from: Option<String>,
     pub deletable: bool,
     pub is_active: bool,
     pub is_light: bool,
@@ -252,6 +285,11 @@ impl ThemeService {
             watched_paths,
             preview_state: Arc::new(Mutex::new(ThemePreviewState::new(initial_revision))),
         }
+    }
+
+    #[must_use]
+    pub fn from_store_direct(store: ThemeStore) -> Self {
+        Self::from_store(store, Vec::new())
     }
 
     #[must_use]
@@ -419,7 +457,7 @@ impl ThemeService {
             )));
         };
         if self.store.user_path().is_some() {
-            match self.store.persist_user_preset(&slug) {
+            match self.store.persist_active_theme_clean(&slug) {
                 Ok(()) => {
                     let next = (*self.store.reload()).clone();
                     return Ok(self.finish_committed_update(next));
@@ -445,7 +483,7 @@ impl ThemeService {
         match slug {
             Some(raw_slug) => {
                 let valid = validate_theme_slug(raw_slug)?;
-                let Some((resolved_slug, tokens)) = self.store.resolve_theme(valid) else {
+                let Some((resolved_slug, mut tokens)) = self.store.resolve_theme(valid) else {
                     return Err(ServiceError::Config(format!(
                         "unknown theme preset `{raw_slug}`"
                     )));
@@ -462,6 +500,28 @@ impl ThemeService {
                     .get(&resolved_slug)
                     .cloned()
                     .unwrap_or_default();
+                if let Some((path, fit)) = wallpaper_config.default_image() {
+                    tokens.wallpaper = Some(path.to_owned());
+                    tokens.wallpaper_fit = fit;
+                }
+                if self.store.wallpaper_dirs().iter().any(|dir| dir.is_dir()) {
+                    match kylver_tokens::resolve_theme_wallpaper_fallback(
+                        self.store.wallpaper_dirs(),
+                        &resolved_slug,
+                        tokens.wallpaper.as_deref(),
+                        wallpaper_config.cleared,
+                    ) {
+                        Some(resolved) => {
+                            if tokens.wallpaper.as_deref() != Some(resolved.as_str()) {
+                                tokens.wallpaper = Some(resolved);
+                                tokens.wallpaper_fit = WallpaperFit::Cover;
+                            }
+                        }
+                        None => {
+                            tokens.wallpaper = None;
+                        }
+                    }
+                }
                 let preview = ThemeSnapshot {
                     tokens,
                     revision,
@@ -698,12 +758,16 @@ impl ThemeService {
             ));
         }
         let clamped = px.clamp(8.0, 28.0);
+        let patch = ThemeOverride {
+            typography: Some(kylver_tokens::TypeOverride {
+                base_size: Some(clamped),
+                ..kylver_tokens::TypeOverride::default()
+            }),
+            ..ThemeOverride::default()
+        };
         if self.store.user_path().is_some() {
-            match self.store.persist_user_base_size(clamped) {
-                Ok(()) => {
-                    let next = (*self.store.reload()).clone();
-                    return Ok(self.finish_committed_update(next));
-                }
+            match self.save_theme_patch(&patch) {
+                Ok(next) => return Ok(next),
                 Err(err) => {
                     tracing::warn!(
                         base_size = clamped,
@@ -713,14 +777,7 @@ impl ThemeService {
                 }
             }
         }
-        let next = (*self.store.apply_override(&ThemeOverride {
-            typography: Some(kylver_tokens::TypeOverride {
-                base_size: Some(clamped),
-                ..kylver_tokens::TypeOverride::default()
-            }),
-            ..ThemeOverride::default()
-        }))
-        .clone();
+        let next = (*self.store.apply_override(&patch)).clone();
         Ok(self.finish_committed_update(next))
     }
 

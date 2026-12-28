@@ -254,6 +254,7 @@ fn launcher_settings_sections_copy_inset_preservation_and_roundness() {
         true
     });
     let _ = step_expect_frame(&mut rt, "launcher 1440x900 manual inset");
+    set_roundness_and_step(&mut rt, 1.0);
 
     assert_launcher_mockup_copy(&rt);
     assert_custom_inset_indented(&rt);
@@ -355,6 +356,7 @@ fn launcher_pin_filter_preserves_full_shortcuts_keyboard_reorder_and_empty_state
 fn launcher_unpin_under_active_filter_shows_filter_empty_and_clear_restores_slot() {
     let (_host, mut rt) = open_page_at_size(SettingsPage::Launcher, (1440.0, 900.0));
     let _ = step_expect_frame(&mut rt, "launcher pins initial");
+    set_roundness_and_step(&mut rt, 1.0);
     set_pin_filter(&mut rt, "firefox");
 
     let els = rt.runtime().elements();

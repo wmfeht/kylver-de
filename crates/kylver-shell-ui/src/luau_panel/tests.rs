@@ -563,6 +563,8 @@ fn luau_panel_blur_rect_tracks_active_card_and_clears_when_empty() {
     let anchors = Arc::new(BarAnchorRegistry::new());
     let dispatcher = ShellDispatcher::noop();
     let hub = ServiceHub::offline();
+    hub.apply_theme_toml("roundness = 1.0\n")
+        .expect("rounded theme");
     let snap = Arc::new(hub.snapshot());
 
     let surface = LuauPanelSurface::new(mgr, Arc::clone(&popups), anchors, dispatcher.clone());
@@ -642,6 +644,8 @@ fn luau_panel_switch_invalidates_input_region_blur_and_isolates_subpanel_keys() 
     let anchors = Arc::new(BarAnchorRegistry::new());
     let dispatcher = ShellDispatcher::noop();
     let hub = ServiceHub::offline();
+    hub.apply_theme_toml("roundness = 1.0\n")
+        .expect("rounded theme");
     let snap = Arc::new(hub.snapshot());
 
     let surface = LuauPanelSurface::new(mgr, Arc::clone(&popups), anchors, dispatcher.clone());

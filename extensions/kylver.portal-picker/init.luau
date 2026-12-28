@@ -1150,11 +1150,14 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local thumb_radius = math.max(0, card_radius - 2)
 	local is_light = ctx.is_light == true
 
-	-- Match manifest width inside the host card's 1px border so dividers span edge to edge.
+	local border_w: number = if type(ctx.card_border_width) == "number" and ctx.card_border_width >= 0
+		then math.ceil(ctx.card_border_width)
+		else 1
+	-- Match manifest width inside the host card's border so dividers span edge to edge.
 	local outer_w = math.floor(math.min(560, math.max(320, ctx.monitor_width or 1920) * 0.90))
 	local outer_h = math.floor(math.max(240, ctx.monitor_height or 1080) * 0.82)
-	local width = math.max(160, outer_w - 2)
-	local inner_radius = math.max(0, radius - 1)
+	local width = math.max(160, outer_w - 2 * border_w)
+	local inner_radius = math.max(0, radius - border_w)
 	local content_width = math.max(160, width - 2 * BODY_PAD_H)
 	local scale = math.max(1, ctx.font_scale or 1)
 	local chrome_bg = if is_light then "surface.opaque" else "surface.deep"
@@ -1429,7 +1432,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	return ui.col({
 		key = "kylver-portal-picker-modal",
 		width = outer_w,
-		padding = 1,
+		padding = border_w,
 		gap = 0,
 	}, {
 		header,

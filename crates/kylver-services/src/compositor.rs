@@ -41,7 +41,7 @@ impl KylverCompositorSnapshot {
                 ],
                 focused_window_id: Some(1),
                 shell_connected: true,
-                theme_name: "kylver".to_owned(),
+                theme_name: kylver_tokens::DEFAULT_PRESET_NAME.to_owned(),
                 roundness_percent: 100,
                 windows: vec![WindowSummary {
                     id: 1,

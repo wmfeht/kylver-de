@@ -65,6 +65,7 @@ impl PredicateParser<'_> {
         let workspaces = self.parse_workspaces(tbl)?;
         Ok(RulePredicate {
             focused: tbl.get("focused")?,
+            moving: tbl.get("moving")?,
             grabbed: tbl.get("grabbed")?,
             drop_target: tbl.get("drop_target")?,
             floating: tbl.get("floating")?,

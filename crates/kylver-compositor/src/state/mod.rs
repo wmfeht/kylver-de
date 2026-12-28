@@ -212,6 +212,7 @@ pub struct KylverState {
     pub decoration_registry: DecorationPluginRegistry,
     pub ssd_engine: SsdEngine,
     pub(crate) decorations_dirty: bool,
+    pub(crate) moving_drag_windows: HashSet<WindowId>,
     preferred_scale_sync_pending: bool,
     metadata_revision: u64,
     overview_shortcuts_cache: Option<((u64, bool), kylver_ssd::OverviewTargetShortcuts)>,

@@ -83,6 +83,8 @@ mod startup;
 mod system;
 #[path = "headless_settings_ui/system_diagnostics.rs"]
 mod system_diagnostics;
+#[path = "headless_settings_ui/window_styles.rs"]
+mod window_styles;
 #[path = "headless_settings_ui/windows.rs"]
 mod windows;
 

@@ -144,15 +144,15 @@ pub(super) fn compare_roundness(
         .expect("render 200% pill roundness frame");
     let rgba_200 = gpu.read(target).expect("readback 200% roundness frame");
 
-    let corner_0 = pixel_at(&rgba_0, width, 18, 18);
-    let corner_100 = pixel_at(rgba_100, width, 18, 18);
+    let corner_0 = pixel_at(&rgba_0, width, 17, 17);
+    let corner_100 = pixel_at(rgba_100, width, 17, 17);
     assert!(
         corner_0[0] > 180,
-        "at 0% roundness, tiled top-left corner (18, 18) must be square orange, got {corner_0:?}"
+        "at 0% roundness, tiled top-left corner (17, 17) must be square orange, got {corner_0:?}"
     );
     assert!(
         corner_100[0] < 100,
-        "at 100% roundness, tiled top-left corner (18, 18) must be SDF-clipped to background, got {corner_100:?}"
+        "at 100% roundness, tiled top-left corner (17, 17) must be SDF-clipped to background, got {corner_100:?}"
     );
 
     // Unclipped tiled orange pixels have red > 160; clipped corners expose dark background.

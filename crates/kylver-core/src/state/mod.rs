@@ -413,6 +413,41 @@ impl CompositorState {
     }
 
     #[must_use]
+    pub const fn move_grabbed_window(&self) -> Option<WindowId> {
+        match &self.active_grab {
+            Some(ActiveGrab::Move { window, .. }) => Some(*window),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn tiled_move_displaced_windows(&self) -> Vec<WindowId> {
+        let Some(ActiveGrab::Move {
+            window: grabbed_id,
+            was_floating: false,
+            ..
+        }) = &self.active_grab
+        else {
+            return Vec::new();
+        };
+        let Some(grabbed_ws) = self.windows.get(grabbed_id).map(|w| w.workspace_key()) else {
+            return Vec::new();
+        };
+        self.windows
+            .values()
+            .filter(|win| {
+                win.id != *grabbed_id
+                    && !win.floating
+                    && !win.fullscreen
+                    && !win.stashed
+                    && win.workspace_key() == grabbed_ws
+                    && win.desired_pose.rect != win.tiled_rect
+            })
+            .map(|win| win.id)
+            .collect()
+    }
+
+    #[must_use]
     pub const fn active_drop_target(&self) -> Option<WindowId> {
         match &self.active_grab {
             Some(ActiveGrab::Move { hovered_target, .. }) => *hovered_target,

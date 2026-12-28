@@ -82,7 +82,7 @@ fn luminance_is_light_and_contrast_ratio_follow_wcag() {
 #[test]
 fn bundled_presets_lookup_polarity_and_readability() {
     let presets = bundled_presets();
-    assert_eq!(presets.len(), 7);
+    assert_eq!(presets.len(), 9);
     assert_eq!(presets.len(), bundled_preset_names().len());
 
     for name in bundled_preset_names() {
@@ -97,12 +97,13 @@ fn bundled_presets_lookup_polarity_and_readability() {
         Some("tokyo-night".to_owned())
     );
     assert!(preset_by_name("does-not-exist").is_none());
+    assert_eq!(preset_by_name("everfjord"), Some(SemanticTokens::default()));
     assert_eq!(preset_by_name("kylver"), Some(SemanticTokens::default()));
     assert_kylver_polarity();
 
-    // Verify `kylver` (Arctic Dusk) preserves Everforest Dark Medium's luminance ramp
+    // Verify `everfjord` (Arctic Dusk) preserves Everforest Dark Medium's luminance ramp
     // and low-glare high-legibility contrast across surfaces, text, and maritime accent.
-    let k = kylver();
+    let k = everfjord();
     assert_surface_luminance(&k);
     assert_elevated_and_text_luminance(&k);
     assert_base_contrast(&k);

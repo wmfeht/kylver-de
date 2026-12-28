@@ -251,8 +251,9 @@ fn bundled_decoration_packs_discover_and_resolve_cleanly() {
 
 fn assert_default(default_spec: &DecorationSpec) {
     assert!(default_spec.enabled);
-    assert_eq!(default_spec.borders.len(), 1);
-    assert_eq!(default_spec.glows.len(), 2);
+    assert!(default_spec.borders.is_empty());
+    assert!(default_spec.glows.is_empty());
+    assert_eq!(default_spec.shadows.len(), 2);
 }
 
 fn assert_single_solid(spec: &DecorationSpec) {

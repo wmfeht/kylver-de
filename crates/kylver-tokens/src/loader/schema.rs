@@ -255,6 +255,14 @@ pub struct ThemeOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effects: Option<SurfaceEffectsOverride>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_styles: Option<crate::window_styles::WindowStylesOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_styles_defaults: Option<crate::window_styles::WindowStyleDefaults>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_stock: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cloned_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub ansi: Option<AnsiOverride>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub external: BTreeMap<String, BTreeMap<String, String>>,

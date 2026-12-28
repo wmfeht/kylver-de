@@ -142,6 +142,8 @@ pub struct ModalCtx {
     pub scale: f64,
     pub font_scale: f32,
     pub corner_radius: f32,
+    #[serde(default = "ModalCtx::default_card_border_width")]
+    pub card_border_width: f32,
     pub reduce_motion: bool,
     pub is_light: bool,
     #[serde(default = "ModalCtx::default_emoji_font")]
@@ -159,6 +161,10 @@ impl ModalCtx {
     const fn default_emoji_font() -> bool {
         true
     }
+
+    const fn default_card_border_width() -> f32 {
+        1.0
+    }
 }
 
 impl Default for ModalCtx {
@@ -170,6 +176,7 @@ impl Default for ModalCtx {
             scale: 1.0,
             font_scale: 1.0,
             corner_radius: 12.0,
+            card_border_width: Self::default_card_border_width(),
             reduce_motion: false,
             is_light: false,
             emoji_font: Self::default_emoji_font(),

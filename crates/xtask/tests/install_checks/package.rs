@@ -33,6 +33,30 @@ pub(crate) fn assets(pkgdir: &Path) {
             .is_file()
     );
     assert!(
+        pkgdir
+            .join("usr/share/kylver/wallpapers/CREDITS.md")
+            .is_file(),
+        "missing staged wallpaper credits"
+    );
+    assert!(
+        pkgdir
+            .join("usr/share/kylver/wallpapers/sources.json")
+            .is_file(),
+        "missing staged wallpaper manifest"
+    );
+    assert!(
+        pkgdir
+            .join("usr/share/kylver/wallpapers/everfjord/01-fjord-in-fog-c4sHywSrPes.webp")
+            .is_file(),
+        "missing staged Everfjord starting wallpaper"
+    );
+    assert!(
+        pkgdir
+            .join("usr/share/kylver/wallpapers/osaka-jade/01-mossbound-steps-A5GmtHW3O9k.webp")
+            .is_file(),
+        "missing staged Osaka Jade starting wallpaper"
+    );
+    assert!(
         pkgdir.join("usr/share/kylver/emojis/emojis.json").is_file(),
         "missing staged emoji dataset /usr/share/kylver/emojis/emojis.json"
     );

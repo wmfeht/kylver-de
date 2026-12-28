@@ -552,6 +552,7 @@ fn floating_bar_applies_cutout_before_margin_and_rounds_once() {
 #[test]
 fn status_bar_honors_floating_margins_and_scrollbar_hover_width_config() {
     let mut snap = (*demo_snapshot(1, true, BarBackgroundMode::Opaque)).clone();
+    snap.theme.tokens.effects.shell_inherit_decorations = false;
     snap.config.bar.floating = true;
     snap.config.bar.floating_margin_x = 24.0;
     snap.config.bar.floating_margin_y = 14.0;

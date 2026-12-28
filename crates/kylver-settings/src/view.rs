@@ -93,13 +93,33 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
         .child(root)
         .children(menu_layer);
 
-    if let Some(pending) = &state.display_revert_pending {
-        shell = shell.child(pages::displays::revert_confirmation_modal(look, pending));
-    } else if state.confirm_reset_all {
-        shell = shell.child(pages::system::reset_confirmation_modal(state, look));
+    if let Some(modal) = active_overlay_modal(state, look) {
+        shell = shell.child(modal);
     }
 
     shell
+}
+
+fn active_overlay_modal(state: &SettingsState, look: &KylverLook) -> Option<El> {
+    if let Some(pending) = &state.display_revert_pending {
+        return Some(pages::displays::revert_confirmation_modal(look, pending));
+    }
+    if let Some(color_modal) = &state.window_styles_ui.custom_color_modal {
+        return Some(pages::windows::custom_color_modal(state, look, color_modal));
+    }
+    if let Some(reset_modal) = &state.theme_ownership_ui.reset_modal {
+        return Some(pages::appearance::reset_stock_modal(look, reset_modal));
+    }
+    if let Some(clone_modal) = &state.theme_ownership_ui.clone_modal {
+        return Some(pages::appearance::clone_theme_modal(
+            state,
+            look,
+            clone_modal,
+        ));
+    }
+    state
+        .confirm_reset_all
+        .then(|| pages::system::reset_confirmation_modal(state, look))
 }
 
 fn rail_section_font(look: &KylverLook) -> TextStyle {

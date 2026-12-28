@@ -458,11 +458,14 @@ fn update_secondary_window_ssd(
     let (tokens, theme_rev) = tokens_and_rev;
     let (window_count, output_in_overview) = output_meta;
     let overview = state.core.overview();
+    let grabbed = state.core.move_grabbed_window() == Some(win.id);
+    let moving = !grabbed && state.moving_drag_windows.contains(&win.id);
     let deco_ctx = WindowDecorationContext {
         window_id: win.id,
         focused: state.core.focused_window() == Some(win.id),
-        grabbed: state.core.grabbed_window() == Some(win.id),
-        drop_target: state.core.active_drop_target() == Some(win.id),
+        moving,
+        grabbed,
+        drop_target: !moving && state.core.active_drop_target() == Some(win.id),
         floating: win.floating,
         fullscreen: win.fullscreen,
         urgent: false,

@@ -51,10 +51,18 @@ fn default_hdr_snapshot() -> HdrSettingsSnapshot {
     }
 }
 
+fn stock_tokens_from_desktop() -> BTreeMap<String, SemanticTokens> {
+    desktop::catalog()
+        .into_iter()
+        .map(|e| (e.slug, e.tokens))
+        .collect()
+}
+
 pub(super) fn initial_state() -> InMemoryInner {
     InMemoryInner {
         theme_snapshot: default_theme_snapshot(),
         catalog: desktop::catalog(),
+        stock_tokens: stock_tokens_from_desktop(),
         shell_config: default_shell_config(),
         pinned_items: desktop::pinned_items(),
         launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics::default(),

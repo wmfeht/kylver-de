@@ -277,8 +277,9 @@ impl Frame<'_> {
             continuous: resolved.continuous_corners,
         };
         let mut instances = Vec::with_capacity(resolved.shadows.len() + resolved.glows.len());
-        // Outer glows sit above the shadows.
-        for shadow in &resolved.shadows {
+        // Emit shadows back-to-front so layer 0 (contact shadow / hard accent lip) paints on top
+        // of deeper cast shadows, matching CSS box-shadow ordering. Outer glows sit above shadows.
+        for shadow in resolved.shadows.iter().rev() {
             if shadow.opacity > 1e-4 {
                 shape.push_shadow(&mut instances, shadow);
             }

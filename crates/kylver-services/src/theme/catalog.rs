@@ -74,6 +74,31 @@ impl From<&SemanticTokens> for ThemePaletteSummary {
     }
 }
 
+struct CatalogBuildContext<'a> {
+    committed_slug: String,
+    preview_slug: Option<String>,
+    user_dir: Option<PathBuf>,
+    stock_file_slugs: HashSet<String>,
+    thumbnails: Option<&'a ThumbnailManager>,
+}
+
+fn classify_theme_ownership(
+    is_stock: bool,
+    is_user: bool,
+    has_origin_stock: bool,
+) -> ThemeOwnership {
+    let backed_by_stock = is_stock || has_origin_stock;
+    match (is_user, backed_by_stock) {
+        (true, true) => ThemeOwnership::Modified,
+        (false, true) => ThemeOwnership::Stock,
+        (_, false) => ThemeOwnership::Custom,
+    }
+}
+
+fn is_regular_file(path: Option<&Path>) -> bool {
+    path.is_some_and(|p| std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_file()))
+}
+
 impl ThemeService {
     #[must_use]
     pub fn available_theme_palettes(&self) -> Vec<(String, ThemePaletteSummary)> {
@@ -94,72 +119,84 @@ impl ThemeService {
         &self,
         thumbnails: Option<&ThumbnailManager>,
     ) -> Vec<ThemeCatalogEntry> {
-        let committed_slug = self.committed_snapshot().active_preset;
-        let preview_slug = self.preview_slug();
-        let user_dir = self.user_themes_dir();
-        let stock_file_slugs = self.stock_file_slugs();
-
+        let ctx = CatalogBuildContext {
+            committed_slug: self.committed_snapshot().active_preset,
+            preview_slug: self.preview_slug(),
+            user_dir: self.user_themes_dir(),
+            stock_file_slugs: self.stock_file_slugs(),
+            thumbnails,
+        };
         self.store
             .available_theme_catalog()
             .into_iter()
-            .map(|info| {
-                let is_user = match (info.path.as_deref(), user_dir.as_deref()) {
-                    (Some(path), Some(dir)) => path_is_inside_dir(path, dir),
-                    _ => false,
-                };
-                let is_regular_user_file = info.path.as_deref().is_some_and(|p| {
-                    std::fs::symlink_metadata(p).is_ok_and(|meta| meta.file_type().is_file())
-                });
-                let is_stock = BUNDLED_PRESET_NAMES.contains(&info.slug.as_str())
-                    || stock_file_slugs.contains(&info.slug);
-                let is_active = info.slug == committed_slug;
-                let is_previewed = preview_slug.as_deref() == Some(info.slug.as_str());
-                let deletable = is_user
-                    && is_regular_user_file
-                    && validate_theme_slug(&info.slug).is_ok()
-                    && !is_stock
-                    && !is_active
-                    && !is_previewed;
-
-                let dir = info
-                    .path
-                    .as_deref()
-                    .and_then(Path::parent)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let name = display_name_for_theme(&info.slug, &info.tokens.name);
-                let is_light = info.tokens.is_light;
-                let palette = ThemePaletteSummary::from_tokens(&info.tokens);
-
-                let wallpapers = self.theme_matched_wallpaper_paths(&info);
-                let background_count = wallpapers.len();
-                let first_wallpaper = wallpapers.first();
-                let preview_path = first_wallpaper.map(|p| p.to_string_lossy().into_owned());
-                let preview_file_size =
-                    first_wallpaper.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
-                let thumbnail_path = first_wallpaper.and_then(|p| {
-                    thumbnails
-                        .and_then(|mgr| mgr.cached_path_for(p))
-                        .map(|cached| cached.to_string_lossy().into_owned())
-                });
-
-                ThemeCatalogEntry {
-                    slug: info.slug,
-                    name,
-                    dir,
-                    is_user,
-                    is_stock,
-                    deletable,
-                    is_active,
-                    is_light,
-                    preview_path,
-                    preview_file_size,
-                    thumbnail_path,
-                    background_count,
-                    palette,
-                }
-            })
+            .map(|info| self.build_catalog_entry(info, &ctx))
             .collect()
+    }
+
+    fn build_catalog_entry(
+        &self,
+        info: kylver_tokens::ThemeCatalogInfo,
+        ctx: &CatalogBuildContext<'_>,
+    ) -> ThemeCatalogEntry {
+        let is_user = info
+            .path
+            .as_deref()
+            .zip(ctx.user_dir.as_deref())
+            .is_some_and(|(path, dir)| path_is_inside_dir(path, dir));
+        let is_stock = BUNDLED_PRESET_NAMES.contains(&info.slug.as_str())
+            || ctx.stock_file_slugs.contains(&info.slug);
+        let is_active = info.slug == ctx.committed_slug;
+        let is_previewed = ctx.preview_slug.as_deref() == Some(info.slug.as_str());
+        let deletable = is_user
+            && is_regular_file(info.path.as_deref())
+            && validate_theme_slug(&info.slug).is_ok()
+            && !is_stock
+            && !is_active
+            && !is_previewed;
+
+        let dir = info
+            .path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let wallpapers = self.theme_matched_wallpaper_paths(&info);
+        let first_wallpaper = wallpapers.first();
+        let preview_path = first_wallpaper.map(|p| p.to_string_lossy().into_owned());
+        let preview_file_size =
+            first_wallpaper.and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
+        let thumbnail_path = first_wallpaper.and_then(|p| {
+            ctx.thumbnails
+                .and_then(|mgr| mgr.cached_path_for(p))
+                .map(|cached| cached.to_string_lossy().into_owned())
+        });
+
+        let name = display_name_for_theme(&info.slug, &info.tokens.name);
+        let is_light = info.tokens.is_light;
+        let palette = ThemePaletteSummary::from_tokens(&info.tokens);
+
+        ThemeCatalogEntry {
+            name,
+            slug: info.slug,
+            dir,
+            is_user,
+            is_stock,
+            ownership: classify_theme_ownership(
+                is_stock,
+                is_user,
+                info.tokens.origin_stock.is_some(),
+            ),
+            origin_stock: info.tokens.origin_stock,
+            cloned_from: info.tokens.cloned_from,
+            deletable,
+            is_active,
+            is_light,
+            preview_path,
+            preview_file_size,
+            thumbnail_path,
+            background_count: wallpapers.len(),
+            palette,
+        }
     }
 
     fn stock_file_slugs(&self) -> HashSet<String> {

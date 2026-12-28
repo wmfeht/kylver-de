@@ -679,6 +679,8 @@ mod tests {
     fn tooltip_surface_blur_rect_tracks_visible_pill_and_clears_when_idle() {
         let mgr = Arc::new(TooltipManager::new());
         let hub = ServiceHub::offline();
+        hub.apply_theme_toml("roundness = 1.0\n")
+            .expect("rounded theme");
         let snap = Arc::new(hub.snapshot());
         let dispatcher = ShellDispatcher::noop();
 

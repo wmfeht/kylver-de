@@ -4,13 +4,16 @@ mod apply;
 mod catalog;
 mod layers;
 mod persistence;
+mod persistence_window_styles;
 mod schema;
 
 pub use catalog::{
     ThemeCatalogInfo, available_theme_catalog_in_dirs, available_theme_names_in_dirs,
-    discover_themes_in_dirs, normalize_theme_slug, resolve_theme_default, resolve_theme_in_dirs,
+    discover_themes_in_dirs, normalize_theme_slug, resolve_stock_theme_in_dirs,
+    resolve_theme_default, resolve_theme_in_dirs,
 };
 use catalog::{discover_themes_map_in_dirs, resolve_theme_from_parsed, resolve_theme_recursive};
+pub use persistence_window_styles::tokens_to_full_override;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -21,18 +24,20 @@ use crate::color::Rgba;
 use crate::error::TokenError;
 use crate::monitor::MonitorSelector;
 use crate::paths::{XdgEnv, kylver_data_dirs, kylver_data_file_candidates};
-use crate::presets::{BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, preset_by_name};
+use crate::presets::{
+    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, canonical_stock_slug, preset_by_name,
+};
 use crate::tokens::{MAX_WINDOW_GAP, SemanticTokens, clamp_roundness};
 use crate::wallpaper::{
     ThemeWallpaperSelection, WallpaperFit, WallpaperMode, WallpaperState, default_wallpaper_dirs,
-    default_wallpaper_dirs_with_env, user_wallpaper_state_path,
+    default_wallpaper_dirs_with_env, resolve_theme_wallpaper_fallback, user_wallpaper_state_path,
 };
 
 pub use layers::{
-    SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, default_themes_dirs, default_themes_dirs_with_env,
-    load_merged_from_layers_with_state, load_merged_from_paths, load_merged_from_paths_with_dirs,
-    load_merged_from_paths_with_state, themes_dirs_for_layers, themes_dirs_for_paths,
-    user_theme_path, user_themes_dir,
+    SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, ThemeLayerPaths, default_themes_dirs,
+    default_themes_dirs_with_env, load_merged_from_layer_paths, load_merged_from_layers_with_state,
+    load_merged_from_paths, load_merged_from_paths_with_dirs, load_merged_from_paths_with_state,
+    themes_dirs_for_layers, themes_dirs_for_paths, user_theme_path, user_themes_dir,
 };
 pub use schema::{
     AnsiOverride, BorderOverride, MotionOverride, SpaceOverride, SurfaceEffectsOverride,
@@ -248,12 +253,13 @@ impl ThemeStore {
         wallpaper_state_path: Option<PathBuf>,
         wallpaper_dirs: Vec<PathBuf>,
     ) -> Self {
-        let initial = Arc::new(load_merged_from_layers_with_state(
-            &system_paths,
-            user_path.as_deref(),
-            &themes_dirs,
-            wallpaper_state_path.as_deref(),
-        ));
+        let initial = Arc::new(load_merged_from_layer_paths(&ThemeLayerPaths {
+            system_paths: &system_paths,
+            user_path: user_path.as_deref(),
+            themes_dirs: &themes_dirs,
+            wallpaper_state_path: wallpaper_state_path.as_deref(),
+            wallpaper_dirs: &wallpaper_dirs,
+        }));
         Self {
             snapshot: Arc::new(RwLock::new(initial)),
             system_paths,
@@ -325,12 +331,13 @@ impl ThemeStore {
 
     #[must_use]
     pub fn reload(&self) -> Arc<ThemeSnapshot> {
-        let loaded = load_merged_from_layers_with_state(
-            &self.system_paths,
-            self.user_path.as_deref(),
-            &self.themes_dirs,
-            self.wallpaper_state_path.as_deref(),
-        );
+        let loaded = load_merged_from_layer_paths(&ThemeLayerPaths {
+            system_paths: &self.system_paths,
+            user_path: self.user_path.as_deref(),
+            themes_dirs: &self.themes_dirs,
+            wallpaper_state_path: self.wallpaper_state_path.as_deref(),
+            wallpaper_dirs: &self.wallpaper_dirs,
+        });
         let mut guard = self
             .snapshot
             .write()
@@ -376,17 +383,7 @@ impl ThemeStore {
         let Some((slug, mut tokens)) = self.resolve_theme(name) else {
             return Err(TokenError::UnknownPreset(name.to_owned()));
         };
-        let mut wallpaper_config = ThemeWallpaperSelection::default();
-        if let Some(state_path) = self.wallpaper_state_path.as_deref() {
-            let state = WallpaperState::load_from_file(state_path);
-            if let Some(entry) = state.get(&slug) {
-                wallpaper_config = entry.clone();
-                if let Some((path, fit)) = entry.default_image() {
-                    tokens.wallpaper = Some(path.to_owned());
-                    tokens.wallpaper_fit = fit;
-                }
-            }
-        }
+        let wallpaper_config = self.apply_theme_wallpaper_for_slug(&slug, &mut tokens);
         let mut guard = self
             .snapshot
             .write()
@@ -399,6 +396,39 @@ impl ThemeStore {
         });
         *guard = Arc::clone(&next);
         Ok(next)
+    }
+
+    fn apply_theme_wallpaper_for_slug(
+        &self,
+        slug: &str,
+        tokens: &mut SemanticTokens,
+    ) -> ThemeWallpaperSelection {
+        let wallpaper_config = self
+            .wallpaper_state_path
+            .as_deref()
+            .and_then(|path| WallpaperState::load_from_file(path).get(slug).cloned())
+            .unwrap_or_default();
+        if let Some((path, fit)) = wallpaper_config.default_image() {
+            tokens.wallpaper = Some(path.to_owned());
+            tokens.wallpaper_fit = fit;
+        }
+        if !self.wallpaper_dirs.iter().any(|dir| dir.is_dir()) {
+            return wallpaper_config;
+        }
+        match resolve_theme_wallpaper_fallback(
+            &self.wallpaper_dirs,
+            slug,
+            tokens.wallpaper.as_deref(),
+            wallpaper_config.cleared,
+        ) {
+            Some(resolved_wp) if tokens.wallpaper.as_deref() != Some(resolved_wp.as_str()) => {
+                tokens.wallpaper = Some(resolved_wp);
+                tokens.wallpaper_fit = WallpaperFit::Cover;
+            }
+            Some(_) => {}
+            None => tokens.wallpaper = None,
+        }
+        wallpaper_config
     }
 
     #[must_use]

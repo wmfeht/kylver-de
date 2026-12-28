@@ -55,6 +55,7 @@ pub const BUNDLED_ASSET_DIRS: &[(&str, &str)] = &[
     ("rules", "rules"),
     ("types", "types"),
     ("data/themes", "themes"),
+    ("data/wallpapers", "wallpapers"),
     ("data/emojis", "emojis"),
 ];
 

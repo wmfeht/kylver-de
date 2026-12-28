@@ -185,7 +185,7 @@ pub(super) fn layouts_list_section(
         visible.iter().map(|layout| layout.id.as_str()),
         state.selected_layout_id.as_deref(),
         &state.search_query,
-        state.collapsed_layout_search,
+        state.nav.collapsed_layout_search,
     );
     let empty_query = SearchQuery::default();
     let filter = if list_matches { &empty_query } else { query };
@@ -228,7 +228,7 @@ fn layout_card(state: &SettingsState, spec: LayoutCardSpec<'_>, menu_layer: &mut
             s.open_choice = None;
             if open {
                 s.selected_layout_id = None;
-                s.collapsed_layout_search = Some(s.search_query.content_revision());
+                s.nav.collapsed_layout_search = Some(s.search_query.content_revision());
             } else {
                 s.select_layout_plugin(&id);
                 tx.scroll_into_view_in("settings-page-scroll", &drawer_key);

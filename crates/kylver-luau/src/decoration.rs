@@ -433,6 +433,7 @@ fn build_decoration_ctx(
     let tbl = lua.create_table()?;
     tbl.set("id", ctx.window_id.0)?;
     tbl.set("focused", ctx.focused)?;
+    tbl.set("moving", ctx.moving)?;
     tbl.set("grabbed", ctx.grabbed)?;
     tbl.set("drop_target", ctx.drop_target)?;
     tbl.set("floating", ctx.floating)?;

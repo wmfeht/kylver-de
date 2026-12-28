@@ -88,7 +88,7 @@ impl KylverState {
         if self.theme_store.user_path().is_none() {
             return false;
         }
-        match self.theme_store.persist_user_preset(slug) {
+        match self.theme_store.persist_active_theme_clean(slug) {
             Ok(()) => {
                 if let Some(watcher) = &self.theme_watcher {
                     watcher.drain();
@@ -932,6 +932,7 @@ fn apply_wallpaper_write(
         WallpaperWriteTarget::DefaultAndSpan => {
             entry.path = path.to_owned();
             entry.fit = fit.unwrap_or(entry.fit);
+            entry.cleared = false;
             let span_fit = fit
                 .or_else(|| entry.span.as_ref().map(|s| s.fit))
                 .unwrap_or(entry.fit);
@@ -943,6 +944,7 @@ fn apply_wallpaper_write(
         WallpaperWriteTarget::Default => {
             entry.path = path.to_owned();
             entry.fit = fit.unwrap_or(entry.fit);
+            entry.cleared = false;
         }
         WallpaperWriteTarget::Span => {
             let span_fit = fit

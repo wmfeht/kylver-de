@@ -1,107 +1,45 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::BTreeMap;
-
 use crate::ansi::AnsiPalette;
 use crate::color::Rgba;
 use crate::tokens::{
-    BorderTokens, DEFAULT_DECORATION_ID, MotionTokens, SemanticTokens, SpaceTokens,
-    SurfaceEffectsTokens, SurfaceTokens, TextTokens, TransparencyTokens, TypeTokens,
+    BorderTokens, SurfaceEffectsTokens, SurfaceTokens, TextTokens, TransparencyTokens,
 };
-use crate::wallpaper::WallpaperFit;
 
-pub const DEFAULT_PRESET_NAME: &str = "kylver";
+use super::Preset;
 
-pub const BUNDLED_PRESET_NAMES: &[&str] = &[
-    "kylver",
-    "kylver-dark",
-    "kylver-light",
-    "tokyo-night",
-    "catppuccin-mocha",
-    "nord",
-    "gruvbox-dark",
-];
-
-#[must_use]
-pub const fn bundled_preset_names() -> &'static [&'static str] {
-    BUNDLED_PRESET_NAMES
+struct EffectsSpec {
+    shadow_blur: f32,
+    shadow_spread: f32,
+    shadow_offset_y: f32,
+    glow_blur: f32,
+    glow_spread: f32,
+    glow_enabled: bool,
 }
 
-#[must_use]
-pub fn bundled_presets() -> Vec<SemanticTokens> {
-    vec![
-        kylver(),
-        kylver_dark(),
-        kylver_light(),
-        tokyo_night(),
-        catppuccin_mocha(),
-        nord(),
-        gruvbox_dark(),
-    ]
-}
-
-#[must_use]
-pub fn preset_by_name(name: &str) -> Option<SemanticTokens> {
-    let normalized = name.trim().to_ascii_lowercase().replace('_', "-");
-    match normalized.as_str() {
-        "kylver" => Some(kylver()),
-        "kylver-dark" => Some(kylver_dark()),
-        "kylver-light" => Some(kylver_light()),
-        "tokyo-night" => Some(tokyo_night()),
-        "catppuccin-mocha" => Some(catppuccin_mocha()),
-        "nord" => Some(nord()),
-        "gruvbox-dark" => Some(gruvbox_dark()),
-        _ => None,
+const fn stock_effects(spec: EffectsSpec) -> SurfaceEffectsTokens {
+    SurfaceEffectsTokens {
+        shadow_blur: spec.shadow_blur,
+        shadow_spread: spec.shadow_spread,
+        shadow_offset_y: spec.shadow_offset_y,
+        glow_blur: spec.glow_blur,
+        glow_spread: spec.glow_spread,
+        glow_enabled: Some(spec.glow_enabled),
+        bar_glow: false,
+        shadow_enabled: Some(true),
+        bar_shadow: false,
+        panel_border: true,
+        bar_border: true,
+        bar_decoration_effects: false,
+        shell_inherit_decorations: true,
     }
 }
 
-struct Preset {
-    name: &'static str,
-    is_light: bool,
-    surface: SurfaceTokens,
-    border: BorderTokens,
-    text: TextTokens,
-    effects: SurfaceEffectsTokens,
-    ansi: AnsiPalette,
-}
-
-impl Preset {
-    fn tokens(self, external: BTreeMap<String, BTreeMap<String, String>>) -> SemanticTokens {
-        SemanticTokens {
-            name: self.name.to_owned(),
-            is_light: self.is_light,
-            base_radius: 4.0,
-            roundness: 1.0,
-            decoration: DEFAULT_DECORATION_ID.to_owned(),
-            wallpaper: None,
-            wallpaper_fit: WallpaperFit::Cover,
-            surface: self.surface,
-            border: self.border,
-            text: self.text,
-            space: SpaceTokens::dark_default(),
-            typography: TypeTokens::default(),
-            motion: MotionTokens::dark_default(),
-            transparency: TransparencyTokens::dark_default(),
-            effects: self.effects,
-            ansi: Some(self.ansi),
-            external,
-        }
-    }
-}
-
-#[must_use]
-pub fn kylver() -> SemanticTokens {
-    KYLVER.tokens(external_hints(
-        "everforest",
-        "dark",
-        "Everforest Dark",
-        "Everforest Dark",
-    ))
-}
-
-const KYLVER: Preset = Preset {
-    name: "kylver",
+pub(super) const EVERFJORD: Preset = Preset {
+    name: "everfjord",
     is_light: false,
+    base_radius: 4.0,
+    roundness: 0.0,
     surface: SurfaceTokens {
         base: Rgba::from_rgb8(0x28, 0x36, 0x41),
         raised: Rgba::from_rgb8(0x30, 0x3f, 0x4b),
@@ -126,35 +64,81 @@ const KYLVER: Preset = Preset {
         warning: Rgba::from_rgb8(0xdc, 0xbb, 0x7f),
         success: Rgba::from_rgb8(0x8b, 0xc5, 0x9a),
     },
-    effects: SurfaceEffectsTokens {
+    transparency: TransparencyTokens::dark_default(),
+    effects: stock_effects(EffectsSpec {
         shadow_blur: 22.0,
         shadow_spread: -1.0,
         shadow_offset_y: 7.0,
         glow_blur: 0.0,
         glow_spread: 0.0,
-        ..SurfaceEffectsTokens::dark_default()
-    },
+        glow_enabled: false,
+    }),
     ansi: AnsiPalette::kylver_default(),
 };
 
-#[must_use]
-pub fn kylver_dark() -> SemanticTokens {
-    SemanticTokens::dark_default()
-}
+pub(super) const EVERFOREST: Preset = Preset {
+    name: "everforest",
+    is_light: false,
+    base_radius: 0.0,
+    roundness: 1.0,
+    surface: SurfaceTokens {
+        base: Rgba::from_rgb8(0x2d, 0x35, 0x3b),
+        raised: Rgba::from_rgb8(0x34, 0x3f, 0x44),
+        bar: Rgba::from_rgba8(0x21, 0x27, 0x2c, 0xf8),
+        elevated: Rgba::from_rgb8(0x3d, 0x48, 0x4d),
+        overlay: Rgba::from_rgba8(0x2d, 0x35, 0x3b, 0xf2),
+        accent: Rgba::from_rgb8(0x7f, 0xbb, 0xb3),
+        scrim: Rgba::from_rgba8(0x18, 0x1d, 0x20, 0x5c),
+    },
+    border: BorderTokens {
+        subtle: Rgba::from_rgb8(0x3d, 0x48, 0x4d),
+        base: Rgba::from_rgb8(0x47, 0x52, 0x58),
+        accent: Rgba::from_rgb8(0x7f, 0xbb, 0xb3),
+        danger: Rgba::from_rgb8(0xe6, 0x7e, 0x80),
+    },
+    text: TextTokens {
+        strong: Rgba::from_rgb8(0xe0, 0xd5, 0xbc),
+        base: Rgba::from_rgb8(0xd3, 0xc6, 0xaa),
+        muted: Rgba::from_rgb8(0x9d, 0xa9, 0xa0),
+        accent: Rgba::from_rgb8(0x7f, 0xbb, 0xb3),
+        danger: Rgba::from_rgb8(0xe6, 0x7e, 0x80),
+        warning: Rgba::from_rgb8(0xdb, 0xbc, 0x7f),
+        success: Rgba::from_rgb8(0xa7, 0xc0, 0x80),
+    },
+    transparency: TransparencyTokens::dark_default(),
+    effects: stock_effects(EffectsSpec {
+        shadow_blur: 16.0,
+        shadow_spread: -1.0,
+        shadow_offset_y: 5.0,
+        glow_blur: 0.0,
+        glow_spread: 0.0,
+        glow_enabled: false,
+    }),
+    ansi: AnsiPalette {
+        black: Rgba::from_rgb8(0x23, 0x2a, 0x2e),
+        red: Rgba::from_rgb8(0xe6, 0x7e, 0x80),
+        green: Rgba::from_rgb8(0xa7, 0xc0, 0x80),
+        yellow: Rgba::from_rgb8(0xdb, 0xbc, 0x7f),
+        blue: Rgba::from_rgb8(0x7f, 0xbb, 0xb3),
+        magenta: Rgba::from_rgb8(0xd6, 0x99, 0xb6),
+        cyan: Rgba::from_rgb8(0x83, 0xc0, 0x92),
+        white: Rgba::from_rgb8(0xd3, 0xc6, 0xaa),
+        bright_black: Rgba::from_rgb8(0x7a, 0x84, 0x78),
+        bright_red: Rgba::from_rgb8(0xf0, 0x90, 0x92),
+        bright_green: Rgba::from_rgb8(0xb8, 0xd0, 0x94),
+        bright_yellow: Rgba::from_rgb8(0xe8, 0xcb, 0x92),
+        bright_blue: Rgba::from_rgb8(0x94, 0xcc, 0xc4),
+        bright_magenta: Rgba::from_rgb8(0xe3, 0xac, 0xc6),
+        bright_cyan: Rgba::from_rgb8(0x97, 0xd0, 0xa5),
+        bright_white: Rgba::from_rgb8(0xe0, 0xd5, 0xbc),
+    },
+};
 
-#[must_use]
-pub fn tokyo_night() -> SemanticTokens {
-    TOKYO_NIGHT.tokens(external_hints(
-        "tokyonight-night",
-        "dark",
-        "Tokyo Night",
-        "Tokyo Night",
-    ))
-}
-
-const TOKYO_NIGHT: Preset = Preset {
+pub(super) const TOKYO_NIGHT: Preset = Preset {
     name: "tokyo-night",
     is_light: false,
+    base_radius: 7.0,
+    roundness: 1.0,
     surface: SurfaceTokens {
         base: Rgba::from_rgb8(0x1a, 0x1b, 0x26),
         raised: Rgba::from_rgb8(0x24, 0x28, 0x3b),
@@ -179,14 +163,15 @@ const TOKYO_NIGHT: Preset = Preset {
         warning: Rgba::from_rgb8(0xe0, 0xaf, 0x68),
         success: Rgba::from_rgb8(0x9e, 0xce, 0x6a),
     },
-    effects: SurfaceEffectsTokens {
+    transparency: TransparencyTokens::dark_default(),
+    effects: stock_effects(EffectsSpec {
         shadow_blur: 22.0,
         shadow_spread: -1.0,
         shadow_offset_y: 7.0,
         glow_blur: 20.0,
         glow_spread: 0.0,
-        ..SurfaceEffectsTokens::dark_default()
-    },
+        glow_enabled: true,
+    }),
     ansi: AnsiPalette {
         black: Rgba::from_rgb8(0x15, 0x16, 0x1e),
         red: Rgba::from_rgb8(0xf7, 0x76, 0x8e),
@@ -207,19 +192,48 @@ const TOKYO_NIGHT: Preset = Preset {
     },
 };
 
-#[must_use]
-pub fn catppuccin_mocha() -> SemanticTokens {
-    CATPPUCCIN_MOCHA.tokens(external_hints(
-        "catppuccin-mocha",
-        "dark",
-        "Catppuccin Mocha",
-        "Catppuccin Mocha",
-    ))
-}
+pub(super) const KYLVER_DARK: Preset = Preset {
+    name: "kylver-dark",
+    is_light: false,
+    base_radius: 7.0,
+    roundness: 1.0,
+    surface: SurfaceTokens::dark_default(),
+    border: BorderTokens::dark_default(),
+    text: TextTokens::dark_default(),
+    transparency: TransparencyTokens::dark_default(),
+    effects: stock_effects(EffectsSpec {
+        shadow_blur: 20.0,
+        shadow_spread: 0.0,
+        shadow_offset_y: 6.0,
+        glow_blur: 7.0,
+        glow_spread: 1.0,
+        glow_enabled: true,
+    }),
+    ansi: AnsiPalette {
+        black: Rgba::from_rgb8(0x14, 0x17, 0x1e),
+        red: Rgba::from_rgb8(0xf7, 0x76, 0x8e),
+        green: Rgba::from_rgb8(0x9e, 0xce, 0x6a),
+        yellow: Rgba::from_rgb8(0xe0, 0xaf, 0x68),
+        blue: Rgba::from_rgb8(0x5e, 0x9c, 0xff),
+        magenta: Rgba::from_rgb8(0xc0, 0x99, 0xff),
+        cyan: Rgba::from_rgb8(0x67, 0xd4, 0xf1),
+        white: Rgba::from_rgb8(0xcc, 0xd3, 0xe0),
+        bright_black: Rgba::from_rgb8(0x5a, 0x65, 0x7d),
+        bright_red: Rgba::from_rgb8(0xff, 0x92, 0xa6),
+        bright_green: Rgba::from_rgb8(0xb7, 0xe2, 0x87),
+        bright_yellow: Rgba::from_rgb8(0xf2, 0xc6, 0x85),
+        bright_blue: Rgba::from_rgb8(0x7e, 0xb4, 0xff),
+        bright_magenta: Rgba::from_rgb8(0xd4, 0xb5, 0xff),
+        bright_cyan: Rgba::from_rgb8(0x8b, 0xe3, 0xfa),
+        bright_white: Rgba::from_rgb8(0xe8, 0xec, 0xf4),
+    },
+};
 
-const CATPPUCCIN_MOCHA: Preset = Preset {
+pub(super) const CATPPUCCIN_MOCHA: Preset = Preset {
     name: "catppuccin-mocha",
     is_light: false,
+    base_radius: 7.0,
+    roundness: 1.0,
     surface: SurfaceTokens {
         base: Rgba::from_rgb8(0x1e, 0x1e, 0x2e),
         raised: Rgba::from_rgb8(0x26, 0x26, 0x37),
@@ -244,14 +258,15 @@ const CATPPUCCIN_MOCHA: Preset = Preset {
         warning: Rgba::from_rgb8(0xf9, 0xe2, 0xaf),
         success: Rgba::from_rgb8(0xa6, 0xe3, 0xa1),
     },
-    effects: SurfaceEffectsTokens {
-        shadow_blur: 22.0,
+    transparency: TransparencyTokens::dark_default(),
+    effects: stock_effects(EffectsSpec {
+        shadow_blur: 26.0,
         shadow_spread: -1.0,
-        shadow_offset_y: 7.0,
+        shadow_offset_y: 8.0,
         glow_blur: 18.0,
         glow_spread: 0.0,
-        ..SurfaceEffectsTokens::dark_default()
-    },
+        glow_enabled: true,
+    }),
     ansi: AnsiPalette {
         black: Rgba::from_rgb8(0x45, 0x47, 0x5a),
         red: Rgba::from_rgb8(0xf3, 0x8b, 0xa8),
@@ -272,14 +287,11 @@ const CATPPUCCIN_MOCHA: Preset = Preset {
     },
 };
 
-#[must_use]
-pub fn nord() -> SemanticTokens {
-    NORD.tokens(external_hints("nord", "dark", "Nord", "Nord"))
-}
-
-const NORD: Preset = Preset {
+pub(super) const NORD: Preset = Preset {
     name: "nord",
     is_light: false,
+    base_radius: 3.0,
+    roundness: 1.0,
     surface: SurfaceTokens {
         base: Rgba::from_rgb8(0x2e, 0x34, 0x40),
         raised: Rgba::from_rgb8(0x35, 0x3c, 0x4a),
@@ -304,14 +316,15 @@ const NORD: Preset = Preset {
         warning: Rgba::from_rgb8(0xeb, 0xcb, 0x8b),
         success: Rgba::from_rgb8(0xa3, 0xbe, 0x8c),
     },
-    effects: SurfaceEffectsTokens {
+    transparency: TransparencyTokens::dark_default(),
+    effects: stock_effects(EffectsSpec {
         shadow_blur: 22.0,
         shadow_spread: -1.0,
         shadow_offset_y: 7.0,
         glow_blur: 0.0,
         glow_spread: 0.0,
-        ..SurfaceEffectsTokens::dark_default()
-    },
+        glow_enabled: false,
+    }),
     ansi: AnsiPalette {
         black: Rgba::from_rgb8(0x3b, 0x42, 0x52),
         red: Rgba::from_rgb8(0xd0, 0x6f, 0x79),
@@ -332,19 +345,11 @@ const NORD: Preset = Preset {
     },
 };
 
-#[must_use]
-pub fn gruvbox_dark() -> SemanticTokens {
-    GRUVBOX_DARK.tokens(external_hints(
-        "gruvbox",
-        "dark",
-        "Gruvbox Dark",
-        "Gruvbox Dark Medium",
-    ))
-}
-
-const GRUVBOX_DARK: Preset = Preset {
+pub(super) const GRUVBOX_DARK: Preset = Preset {
     name: "gruvbox-dark",
     is_light: false,
+    base_radius: 0.0,
+    roundness: 1.0,
     surface: SurfaceTokens {
         base: Rgba::from_rgb8(0x28, 0x28, 0x28),
         raised: Rgba::from_rgb8(0x32, 0x30, 0x2f),
@@ -369,14 +374,15 @@ const GRUVBOX_DARK: Preset = Preset {
         warning: Rgba::from_rgb8(0xfe, 0x80, 0x19),
         success: Rgba::from_rgb8(0xb8, 0xbb, 0x26),
     },
-    effects: SurfaceEffectsTokens {
-        shadow_blur: 24.0,
-        shadow_spread: -2.0,
-        shadow_offset_y: 8.0,
+    transparency: TransparencyTokens::dark_default(),
+    effects: stock_effects(EffectsSpec {
+        shadow_blur: 0.0,
+        shadow_spread: 0.0,
+        shadow_offset_y: 3.0,
         glow_blur: 0.0,
         glow_spread: 0.0,
-        ..SurfaceEffectsTokens::dark_default()
-    },
+        glow_enabled: false,
+    }),
     ansi: AnsiPalette {
         black: Rgba::from_rgb8(0x1d, 0x20, 0x21),
         red: Rgba::from_rgb8(0xe0, 0x51, 0x41),
@@ -397,19 +403,11 @@ const GRUVBOX_DARK: Preset = Preset {
     },
 };
 
-#[must_use]
-pub fn kylver_light() -> SemanticTokens {
-    KYLVER_LIGHT.tokens(external_hints(
-        "shine",
-        "light",
-        "One Light",
-        "Default Light Modern",
-    ))
-}
-
-const KYLVER_LIGHT: Preset = Preset {
+pub(super) const KYLVER_LIGHT: Preset = Preset {
     name: "kylver-light",
     is_light: true,
+    base_radius: 7.0,
+    roundness: 1.0,
     surface: SurfaceTokens {
         base: Rgba::from_rgb8(0xf4, 0xf6, 0xfa),
         raised: Rgba::from_rgb8(0xff, 0xff, 0xff),
@@ -434,14 +432,15 @@ const KYLVER_LIGHT: Preset = Preset {
         warning: Rgba::from_rgb8(0xb4, 0x53, 0x09),
         success: Rgba::from_rgb8(0x15, 0x80, 0x3d),
     },
-    effects: SurfaceEffectsTokens {
+    transparency: TransparencyTokens::dark_default(),
+    effects: stock_effects(EffectsSpec {
         shadow_blur: 18.0,
         shadow_spread: -2.0,
-        shadow_offset_y: 6.0,
+        shadow_offset_y: 5.0,
         glow_blur: 0.0,
         glow_spread: 0.0,
-        ..SurfaceEffectsTokens::dark_default()
-    },
+        glow_enabled: false,
+    }),
     ansi: AnsiPalette {
         black: Rgba::from_rgb8(0xdc, 0xe2, 0xee),
         red: Rgba::from_rgb8(0xdc, 0x26, 0x26),
@@ -462,27 +461,67 @@ const KYLVER_LIGHT: Preset = Preset {
     },
 };
 
-fn external_hints(
-    neovim_colorscheme: &str,
-    neovim_background: &str,
-    zed_theme: &str,
-    vscode_theme: &str,
-) -> BTreeMap<String, BTreeMap<String, String>> {
-    BTreeMap::from([
-        (
-            "neovim".to_owned(),
-            BTreeMap::from([
-                ("colorscheme".to_owned(), neovim_colorscheme.to_owned()),
-                ("background".to_owned(), neovim_background.to_owned()),
-            ]),
-        ),
-        (
-            "zed".to_owned(),
-            BTreeMap::from([("theme".to_owned(), zed_theme.to_owned())]),
-        ),
-        (
-            "vscode".to_owned(),
-            BTreeMap::from([("theme".to_owned(), vscode_theme.to_owned())]),
-        ),
-    ])
-}
+pub(super) const OSAKA_JADE: Preset = Preset {
+    name: "osaka-jade",
+    is_light: false,
+    base_radius: 3.0,
+    roundness: 1.0,
+    surface: SurfaceTokens {
+        base: Rgba::from_rgb8(0x11, 0x1c, 0x18),
+        raised: Rgba::from_rgb8(0x1a, 0x29, 0x21),
+        bar: Rgba::from_rgba8(0x0c, 0x15, 0x12, 0xf8),
+        elevated: Rgba::from_rgb8(0x23, 0x37, 0x2b),
+        overlay: Rgba::from_rgba8(0x11, 0x1c, 0x18, 0xf2),
+        accent: Rgba::from_rgb8(0x50, 0x94, 0x75),
+        scrim: Rgba::from_rgba8(0x07, 0x0e, 0x0b, 0x94),
+    },
+    border: BorderTokens {
+        subtle: Rgba::from_rgb8(0x31, 0x46, 0x38),
+        base: Rgba::from_rgb8(0x53, 0x68, 0x5b),
+        accent: Rgba::from_rgb8(0x71, 0xce, 0xad),
+        danger: Rgba::from_rgb8(0xff, 0x53, 0x45),
+    },
+    text: TextTokens {
+        strong: Rgba::from_rgb8(0xd6, 0xd5, 0xbc),
+        base: Rgba::from_rgb8(0xc1, 0xc4, 0x97),
+        muted: Rgba::from_rgb8(0x9a, 0xa9, 0x8e),
+        accent: Rgba::from_rgb8(0x75, 0xbb, 0xb3),
+        danger: Rgba::from_rgb8(0xdb, 0x9f, 0x9c),
+        warning: Rgba::from_rgb8(0xe5, 0xc7, 0x36),
+        success: Rgba::from_rgb8(0x63, 0xb0, 0x7a),
+    },
+    transparency: TransparencyTokens {
+        enabled: Some(true),
+        ..TransparencyTokens::dark_default()
+    },
+    effects: SurfaceEffectsTokens {
+        bar_shadow: true,
+        bar_decoration_effects: true,
+        ..stock_effects(EffectsSpec {
+            shadow_blur: 16.0,
+            shadow_spread: 0.0,
+            shadow_offset_y: 5.0,
+            glow_blur: 0.0,
+            glow_spread: 0.0,
+            glow_enabled: true,
+        })
+    },
+    ansi: AnsiPalette {
+        black: Rgba::from_rgb8(0x11, 0x1c, 0x18),
+        red: Rgba::from_rgb8(0xff, 0x53, 0x45),
+        green: Rgba::from_rgb8(0x54, 0x9e, 0x6a),
+        yellow: Rgba::from_rgb8(0x45, 0x94, 0x51),
+        blue: Rgba::from_rgb8(0x50, 0x94, 0x75),
+        magenta: Rgba::from_rgb8(0xd2, 0x68, 0x9c),
+        cyan: Rgba::from_rgb8(0x2d, 0xd5, 0xb7),
+        white: Rgba::from_rgb8(0xc1, 0xc4, 0x97),
+        bright_black: Rgba::from_rgb8(0x53, 0x68, 0x5b),
+        bright_red: Rgba::from_rgb8(0xdb, 0x9f, 0x9c),
+        bright_green: Rgba::from_rgb8(0x63, 0xb0, 0x7a),
+        bright_yellow: Rgba::from_rgb8(0xe5, 0xc7, 0x36),
+        bright_blue: Rgba::from_rgb8(0xac, 0xd4, 0xcf),
+        bright_magenta: Rgba::from_rgb8(0x75, 0xbb, 0xb3),
+        bright_cyan: Rgba::from_rgb8(0x8c, 0xd3, 0xcb),
+        bright_white: Rgba::from_rgb8(0xf7, 0xe8, 0xb2),
+    },
+};

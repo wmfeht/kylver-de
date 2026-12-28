@@ -15,6 +15,16 @@ for the Arch package or `$XDG_DATA_HOME/kylver/licenses/` for a local install.
   from [Unicode CLDR](https://github.com/unicode-org/cldr).
   [Unicode License v3](data/licenses/Unicode-3.0.txt).
 
+## Themes and wallpapers
+
+- [Osaka Jade](https://github.com/omacom/omarchy-osaka-jade-theme/tree/bc18781cdd0102f86cbc3e82c6bd6d420c8025b9)
+  supplies the palette for the stock Osaka Jade theme (`data/themes/osaka-jade.toml`).
+  [Justin Lowry and David Heinemeier Hansson, MIT](data/licenses/Osaka-Jade-MIT.txt).
+- The bundled theme photographs under `data/wallpapers/` retain the
+  [Unsplash License](https://unsplash.com/license). Photographer credits,
+  source links, dimensions, and SHA-256 digests are packaged alongside the
+  assets in `data/wallpapers/CREDITS.md` and `data/wallpapers/sources.json`.
+
 ## Luau
 
 Kylver enables `luau` and `vendored` on [mlua](https://github.com/mlua-rs/mlua)

@@ -411,7 +411,7 @@ impl ShellDecorationChrome {
 
     #[must_use]
     pub fn apply_effects_to(&self, mut el: El) -> El {
-        for layer in self.shadows.iter().chain(self.glows.iter()) {
+        for layer in self.shadows.iter().rev().chain(self.glows.iter().rev()) {
             if clamp_unit(layer.color.a, 0.0) > 1e-4 {
                 el = el.box_shadow(layer.to_rune_shadow());
             }
@@ -687,6 +687,25 @@ impl KylverLook {
             return finite_non_neg(r);
         }
         fallback
+    }
+
+    #[must_use]
+    pub fn panel_card_border_width(&self, default_width: f32) -> f32 {
+        if let Some(dec) = self.active_panel_decoration() {
+            if self.effects.panel_border
+                && let Some(border) = dec.border.as_ref()
+            {
+                return border.max_width();
+            }
+            return 0.0;
+        }
+        if !self.effects.panel_border {
+            return 0.0;
+        }
+        self.effects
+            .panel_border_width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .unwrap_or_else(|| finite_non_neg(default_width))
     }
 
     #[must_use]

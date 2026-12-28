@@ -380,7 +380,7 @@ fn extensions_list_section(
         extensions.iter().map(|ext| ext.id.as_str()),
         state.selected_extension_id.as_deref(),
         &state.search_query,
-        state.collapsed_extension_search,
+        state.nav.collapsed_extension_search,
     );
     let empty_query = SearchQuery::default();
     let filter = if list_matches { &empty_query } else { query };

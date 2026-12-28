@@ -319,6 +319,9 @@ impl SemanticTokens {
             motion: self.motion,
             transparency: self.transparency,
             effects: self.effects,
+            window_styles: self.window_styles.clone(),
+            origin_stock: self.origin_stock.clone(),
+            cloned_from: self.cloned_from.clone(),
             ansi: None,
             external: self.external.clone(),
         };

@@ -191,7 +191,7 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
     let (host, mut rt) = open_page(SettingsPage::Appearance);
     let _ = step_expect_frame(&mut rt, "initial appearance frame");
 
-    assert!(!rt.inspect_state(|s| s.theme_snapshot.tokens.effects.shell_inherit_decorations));
+    assert!(rt.inspect_state(|s| s.theme_snapshot.tokens.effects.shell_inherit_decorations));
     assert!(!rt.inspect_state(|s| s.theme_snapshot.tokens.effects.bar_decoration_effects));
     assert!(
         rt.runtime()
@@ -206,11 +206,12 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
         "shell inherit",
     );
     assert!(
-        rt.inspect_state(|s| s.theme_snapshot.tokens.effects.shell_inherit_decorations),
+        !rt.inspect_state(|s| s.theme_snapshot.tokens.effects.shell_inherit_decorations),
         "toggling shell-inherit-decorations must persist and update state live"
     );
     assert!(
-        host.theme_snapshot()
+        !host
+            .theme_snapshot()
             .tokens
             .effects
             .shell_inherit_decorations
@@ -246,7 +247,8 @@ fn decoration_inheritance_toggles_persist_and_sync_across_appearance_and_bar_pag
     );
     assert!(!host.theme_snapshot().tokens.effects.bar_decoration_effects);
     assert!(
-        host.theme_snapshot()
+        !host
+            .theme_snapshot()
             .tokens
             .effects
             .shell_inherit_decorations

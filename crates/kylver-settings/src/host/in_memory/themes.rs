@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 
 use crate::host::{HostResult, InMemorySettingsHost, ThemeCatalogEntry};
+use kylver_services::{ThemeOwnership, validate_clone_theme_name};
 use kylver_tokens::{
     MonitorSelector, SemanticTokens, ThemeOverride, ThemeSnapshot, WallpaperFit, WallpaperMode,
+    WindowStylesOverride, normalize_theme_slug,
 };
+use std::path::PathBuf;
 
 pub(in crate::host) fn theme_snapshot(host: &InMemorySettingsHost) -> ThemeSnapshot {
     host.lock().theme_snapshot.clone()
@@ -33,21 +36,155 @@ pub(in crate::host) fn patch_theme(
     if let Some(preset) = patch.apply_to(&mut tokens) {
         g.theme_snapshot.active_preset = preset;
     }
-    g.theme_snapshot.tokens = tokens.normalized();
-    g.advance_theme_revision();
+    let next = tokens.normalized();
+    if next == g.theme_snapshot.tokens {
+        return Ok(());
+    }
+    commit_in_memory_theme_edit(&mut g, next);
     Ok(())
+}
+
+pub(in crate::host) fn save_window_styles(
+    host: &InMemorySettingsHost,
+    styles: &WindowStylesOverride,
+) -> HostResult {
+    let mut g = host.lock();
+    let mut tokens = g.theme_snapshot.tokens.clone();
+    let mut normalized = styles.clone().normalized();
+    normalized.prune_matching_defaults(&tokens.window_styles.defaults);
+    tokens.window_styles.overrides = normalized;
+    let next = tokens.normalized();
+    if next == g.theme_snapshot.tokens {
+        return Ok(());
+    }
+    commit_in_memory_theme_edit(&mut g, next);
+    Ok(())
+}
+
+pub(super) fn commit_in_memory_theme_edit(g: &mut super::InMemoryInner, mut next: SemanticTokens) {
+    let active = g.theme_snapshot.active_preset.clone();
+    if let Some(entry) = g.catalog.iter_mut().find(|e| e.slug == active) {
+        if entry.ownership == ThemeOwnership::Stock {
+            entry.ownership = ThemeOwnership::Modified;
+            entry.is_custom = true;
+            entry.origin_stock = Some(active.clone());
+            entry.path = Some(PathBuf::from(format!(
+                "/virtual/config/kylver/themes/{active}.toml"
+            )));
+            next.origin_stock = Some(active.clone());
+        }
+        entry.tokens = next.clone();
+    }
+    g.theme_snapshot.tokens = next;
+    g.advance_theme_revision();
 }
 
 pub(in crate::host) fn reset_theme_overrides(host: &InMemorySettingsHost) -> HostResult {
     let mut g = host.lock();
     let active = g.theme_snapshot.active_preset.clone();
-    if let Some(entry) = g.catalog.iter().find(|e| e.slug == active).cloned() {
+    if let Some(stock) = g.stock_tokens.get(&active).cloned() {
+        if let Some(entry) = g.catalog.iter_mut().find(|e| e.slug == active)
+            && entry.ownership == ThemeOwnership::Modified
+        {
+            entry.ownership = ThemeOwnership::Stock;
+            entry.is_custom = false;
+            entry.origin_stock = None;
+            entry.path = None;
+            entry.tokens = stock.clone();
+        }
+        g.theme_snapshot.tokens = stock;
+    } else if let Some(entry) = g.catalog.iter().find(|e| e.slug == active).cloned() {
         g.theme_snapshot.tokens = entry.tokens;
     } else {
         g.theme_snapshot.tokens = SemanticTokens::default();
     }
     g.advance_theme_revision();
     Ok(())
+}
+
+pub(in crate::host) fn reset_theme_to_stock(host: &InMemorySettingsHost, slug: &str) -> HostResult {
+    let mut g = host.lock();
+    let norm = normalize_theme_slug(slug);
+    let is_stock_available = g
+        .catalog
+        .iter()
+        .find(|e| e.slug == norm)
+        .is_some_and(|e| e.stock_available);
+    if !is_stock_available {
+        return Err(format!(
+            "Stock theme `{norm}` is no longer available; keeping your configuration intact."
+        ));
+    }
+    let Some(stock_tokens) = g.stock_tokens.get(&norm).cloned() else {
+        return Err(format!(
+            "Stock theme `{norm}` is no longer available; keeping your configuration intact."
+        ));
+    };
+    let Some(entry) = g.catalog.iter_mut().find(|e| e.slug == norm) else {
+        return Err(format!("Theme `{norm}` not found."));
+    };
+    if entry.ownership != ThemeOwnership::Modified {
+        return Err(format!("Theme `{norm}` has no user copy to reset."));
+    }
+    entry.ownership = ThemeOwnership::Stock;
+    entry.is_custom = false;
+    entry.origin_stock = None;
+    entry.path = None;
+    entry.tokens = stock_tokens.clone();
+    if g.theme_snapshot.active_preset == norm {
+        g.theme_snapshot.tokens = stock_tokens;
+    }
+    g.advance_theme_revision();
+    Ok(())
+}
+
+pub(in crate::host) fn clone_theme(
+    host: &InMemorySettingsHost,
+    source_slug: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    let mut g = host.lock();
+    let source_norm = normalize_theme_slug(source_slug);
+    let existing: Vec<String> = g.catalog.iter().map(|e| e.slug.clone()).collect();
+    let target_slug = validate_clone_theme_name(new_name, existing.iter().map(String::as_str))?;
+
+    let (source_name, source_tokens) = if g.theme_snapshot.active_preset == source_norm {
+        let name = g
+            .catalog
+            .iter()
+            .find(|e| e.slug == source_norm)
+            .map_or_else(|| source_norm.clone(), |e| e.name.clone());
+        (name, g.theme_snapshot.tokens.clone())
+    } else if let Some(entry) = g.catalog.iter().find(|e| e.slug == source_norm) {
+        (entry.name.clone(), entry.tokens.clone())
+    } else {
+        return Err(format!("Unknown theme `{source_norm}`"));
+    };
+
+    let mut cloned = source_tokens;
+    cloned.name = new_name.trim().to_owned();
+    cloned.origin_stock = None;
+    cloned.cloned_from = Some(source_name.clone());
+
+    let new_entry = ThemeCatalogEntry {
+        slug: target_slug.clone(),
+        name: new_name.trim().to_owned(),
+        is_light: cloned.is_light,
+        is_custom: true,
+        ownership: ThemeOwnership::Custom,
+        origin_stock: None,
+        cloned_from: Some(source_name),
+        stock_available: false,
+        path: Some(PathBuf::from(format!(
+            "/virtual/config/kylver/themes/{target_slug}.toml"
+        ))),
+        tokens: cloned.clone(),
+    };
+    g.catalog.insert(0, new_entry);
+    g.theme_snapshot.active_preset = target_slug.clone();
+    g.theme_snapshot.tokens = cloned;
+    g.advance_theme_revision();
+    Ok(target_slug)
 }
 
 pub(in crate::host) fn set_wallpaper_fit(

@@ -8,7 +8,7 @@ use kylver_kit::{
     KylverLook, ShellBorderDash, ShellBorderPaint, ShellBorderSpec, ShellDecorationChrome,
     ShellShadowSpec, to_rune_color,
 };
-use kylver_tokens::SemanticTokens;
+use kylver_tokens::{GlowPlacement as TokenGlowPlacement, SemanticTokens, WindowStyleState};
 use rune::Color;
 
 #[must_use]
@@ -51,13 +51,220 @@ pub fn resolve_shell_decoration_chrome(
         })
         .collect();
 
-    Some(ShellDecorationChrome {
+    let mut chrome = ShellDecorationChrome {
         pack_id: pack_id.to_owned(),
         corner_radius,
         border,
         shadows,
         glows,
         reduced_motion,
+    };
+    apply_focused_window_style_overrides(pack_id, tokens, &mut chrome);
+    Some(chrome)
+}
+
+fn apply_focused_window_style_overrides(
+    pack_id: &str,
+    tokens: &SemanticTokens,
+    chrome: &mut ShellDecorationChrome,
+) {
+    let using_at_rest = tokens
+        .window_styles
+        .is_using_at_rest(WindowStyleState::Focused);
+    let has_custom_defaults = pack_id == kylver_tokens::DEFAULT_DECORATION_ID
+        && tokens.window_styles.defaults != kylver_tokens::WindowStyleDefaults::default();
+    let effective_state = if using_at_rest {
+        WindowStyleState::AtRest
+    } else {
+        WindowStyleState::Focused
+    };
+    let ov = tokens.window_styles.overrides.for_state(effective_state);
+    let has_overrides = ov.is_some_and(|o| !o.is_empty());
+    if !has_custom_defaults && !has_overrides {
+        return;
+    }
+
+    let resolved = if has_custom_defaults {
+        kylver_tokens::resolve_window_style(WindowStyleState::Focused, tokens)
+    } else {
+        let pack_defaults =
+            shell_pack_defaults(effective_state, chrome, &tokens.window_styles.defaults);
+        kylver_tokens::resolve_window_style_with_defaults(effective_state, tokens, &pack_defaults)
+    };
+    apply_shell_override_layers(has_custom_defaults, ov, &resolved, chrome);
+}
+
+fn apply_shell_override_layers(
+    apply_all: bool,
+    ov: Option<&kylver_tokens::WindowStateStyleOverride>,
+    resolved: &kylver_tokens::ResolvedWindowStyle,
+    chrome: &mut ShellDecorationChrome,
+) {
+    if apply_all || ov.is_some_and(|o| o.border.as_ref().is_some_and(|b| !b.is_empty())) {
+        chrome.border = build_shell_border_override(resolved);
+    }
+    if apply_all || ov.is_some_and(|o| o.glow.as_ref().is_some_and(|g| !g.is_empty())) {
+        chrome.glows = build_shell_glow_overrides(resolved);
+    }
+    if apply_all || ov.is_some_and(|o| o.shadow.as_ref().is_some_and(|s| !s.is_empty())) {
+        chrome.shadows = build_shell_shadow_overrides(resolved);
+    }
+}
+
+fn build_shell_glow_overrides(
+    resolved: &kylver_tokens::ResolvedWindowStyle,
+) -> Vec<ShellShadowSpec> {
+    map_visible_shell_layers(resolved.glow_enabled, &resolved.glows, |g| {
+        (g.opacity > 1e-4).then(|| ShellShadowSpec {
+            x: 0.0,
+            y: 0.0,
+            blur: g.blur.max(0.0),
+            spread: g.spread,
+            color: to_rune_color(g.effective_rgba()),
+            inset: g.placement == TokenGlowPlacement::Inner,
+        })
+    })
+}
+
+fn build_shell_shadow_overrides(
+    resolved: &kylver_tokens::ResolvedWindowStyle,
+) -> Vec<ShellShadowSpec> {
+    map_visible_shell_layers(resolved.shadow_enabled, &resolved.shadows, |s| {
+        (s.opacity > 1e-4).then(|| ShellShadowSpec {
+            x: s.offset_x,
+            y: s.offset_y,
+            blur: s.blur.max(0.0),
+            spread: s.spread,
+            color: to_rune_color(s.effective_rgba()),
+            inset: false,
+        })
+    })
+}
+
+fn shell_pack_defaults(
+    state: WindowStyleState,
+    chrome: &ShellDecorationChrome,
+    base: &kylver_tokens::WindowStyleDefaults,
+) -> kylver_tokens::WindowStyleDefaults {
+    let mut defaults = base.clone();
+    let slot = match state {
+        WindowStyleState::AtRest => &mut defaults.at_rest,
+        WindowStyleState::Focused => &mut defaults.focused,
+        WindowStyleState::Dragging => &mut defaults.dragging,
+        WindowStyleState::Moving => &mut defaults.moving,
+    };
+    apply_shell_border_to_defaults(chrome.border.as_ref(), &mut slot.border);
+    apply_shell_glows_to_defaults(&chrome.glows, &mut slot.glow);
+    apply_shell_shadows_to_defaults(&chrome.shadows, &mut slot.shadow);
+    defaults
+}
+
+fn apply_shell_border_to_defaults(
+    border: Option<&ShellBorderSpec>,
+    target: &mut kylver_tokens::BorderStyleConfig,
+) {
+    let Some(border) = border else {
+        return;
+    };
+    let max_w = border.max_width();
+    if max_w <= 1e-4 {
+        return;
+    }
+    target.enabled = true;
+    target.thickness = max_w;
+    target.edges = infer_shell_border_edges(border.widths);
+    if let ShellBorderPaint::Solid(c) = border.paint {
+        target.color = kylver_tokens::StyleColorRef::Hex(rune_color_rgb(c));
+        target.opacity = c.a.clamp(0.0, 1.0);
+    }
+}
+
+fn apply_shell_glows_to_defaults(
+    glows: &[ShellShadowSpec],
+    target: &mut kylver_tokens::GlowStyleConfig,
+) {
+    if glows.is_empty() {
+        return;
+    }
+    target.enabled = true;
+    target.layers = glows
+        .iter()
+        .map(|g| kylver_tokens::GlowLayerConfig {
+            color: kylver_tokens::StyleColorRef::Hex(rune_color_rgb(g.color)),
+            placement: if g.inset {
+                TokenGlowPlacement::Inner
+            } else {
+                TokenGlowPlacement::Outer
+            },
+            opacity: g.color.a.clamp(0.0, 1.0),
+            blur: g.blur.max(0.0),
+            spread: g.spread,
+        })
+        .collect();
+}
+
+fn apply_shell_shadows_to_defaults(
+    shadows: &[ShellShadowSpec],
+    target: &mut kylver_tokens::ShadowStyleConfig,
+) {
+    if shadows.is_empty() {
+        return;
+    }
+    target.enabled = true;
+    target.layers = shadows
+        .iter()
+        .map(|s| kylver_tokens::ShadowLayerConfig {
+            color: kylver_tokens::StyleColorRef::Hex(rune_color_rgb(s.color)),
+            opacity: s.color.a.clamp(0.0, 1.0),
+            blur: s.blur.max(0.0),
+            spread: s.spread,
+            offset_x: s.x,
+            offset_y: s.y,
+        })
+        .collect();
+}
+
+fn rune_color_rgb(c: Color) -> kylver_tokens::Rgba {
+    kylver_tokens::Rgba {
+        r: c.r.clamp(0.0, 1.0),
+        g: c.g.clamp(0.0, 1.0),
+        b: c.b.clamp(0.0, 1.0),
+        a: 1.0,
+    }
+}
+
+fn infer_shell_border_edges(widths: [f32; 4]) -> kylver_tokens::BorderEdges {
+    match widths.map(|w| w > 1e-4) {
+        [true, false, false, false] => kylver_tokens::BorderEdges::Top,
+        [false, true, false, false] => kylver_tokens::BorderEdges::Right,
+        [false, false, true, false] => kylver_tokens::BorderEdges::Bottom,
+        [false, false, false, true] => kylver_tokens::BorderEdges::Left,
+        _ => kylver_tokens::BorderEdges::All,
+    }
+}
+
+fn map_visible_shell_layers<T>(
+    enabled: bool,
+    layers: &[T],
+    convert: impl Fn(&T) -> Option<ShellShadowSpec>,
+) -> Vec<ShellShadowSpec> {
+    if !enabled {
+        return Vec::new();
+    }
+    layers.iter().filter_map(convert).collect()
+}
+
+fn build_shell_border_override(
+    resolved: &kylver_tokens::ResolvedWindowStyle,
+) -> Option<ShellBorderSpec> {
+    if !resolved.border.is_visible() {
+        return None;
+    }
+    let rgba = resolved.border.effective_rgba();
+    Some(ShellBorderSpec {
+        widths: resolved.border.edges.widths(resolved.border.thickness),
+        paint: ShellBorderPaint::Solid(to_rune_color(rgba)),
+        dash: None,
     })
 }
 
@@ -254,7 +461,7 @@ mod tests {
 
     use kylver_core::{DecorationProvider, DecorationStyle, WindowDecorationContext};
     use kylver_luau::DecorationPluginRegistry;
-    use kylver_tokens::SemanticTokens;
+    use kylver_tokens::{SemanticTokens, WindowStyleState};
 
     use super::*;
 
@@ -276,24 +483,17 @@ mod tests {
         let tokens = SemanticTokens::dark_default();
         let look = KylverLook::from_tokens(&tokens);
 
-        // 1. `kylver.default`: 2px solid accent border, drop shadow, outer & inner glow.
+        // 1. `kylver.default` (Everfjord): borderless focused lift with dual drop shadows.
         let default_spec = load_bundled_spec("kylver.default");
         let default_chrome =
             resolve_shell_decoration_chrome("kylver.default", &default_spec, &tokens, &look)
                 .expect("default pack resolves");
         assert_eq!(default_chrome.pack_id, "kylver.default");
-        let def_border = default_chrome.border.expect("default border");
-        assert_eq!(def_border.max_width(), 2.0);
-        assert_eq!(
-            def_border.paint,
-            ShellBorderPaint::Solid(look.border_accent)
-        );
-        assert_eq!(default_chrome.shadows.len(), 1);
-        assert!(!default_chrome.shadows[0].inset);
-        assert_eq!(default_chrome.glows.len(), 2);
-        assert!(default_chrome.glows.iter().any(|g| !g.inset));
-        assert!(default_chrome.glows.iter().any(|g| g.inset));
-        assert!(default_chrome.max_bleed_px() >= 38.0);
+        assert!(default_chrome.border.is_none());
+        assert_eq!(default_chrome.shadows.len(), 2);
+        assert!(default_chrome.shadows.iter().all(|s| !s.inset));
+        assert!(default_chrome.glows.is_empty());
+        assert!(default_chrome.max_bleed_px() >= 32.0);
 
         // 2. `kylver.neon`: 2.5px gradient border (non-degenerate top != bottom), drop shadow,
         //    outer pulsed glow + inner rim glow.
@@ -365,5 +565,69 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn focused_window_style_override_and_use_at_rest_propagate_to_shell_chrome() {
+        let mut tokens = SemanticTokens::dark_default();
+        tokens
+            .window_styles
+            .overrides
+            .for_state_mut(WindowStyleState::Focused)
+            .border = Some(kylver_tokens::BorderStyleOverride {
+            color: Some(kylver_tokens::StyleColorRef::hex_rgb(0xc5, 0xa3, 0xff)),
+            thickness: Some(4.0),
+            ..kylver_tokens::BorderStyleOverride::default()
+        });
+        let look = KylverLook::from_tokens(&tokens);
+        let default_spec = load_bundled_spec("kylver.default");
+        let chrome =
+            resolve_shell_decoration_chrome("kylver.default", &default_spec, &tokens, &look)
+                .expect("focused override resolves");
+        let border = chrome.border.expect("border present");
+        assert_eq!(border.max_width(), 4.0);
+        assert_eq!(
+            border.paint,
+            ShellBorderPaint::Solid(to_rune_color(kylver_tokens::Rgba::from_rgb8(
+                0xc5, 0xa3, 0xff
+            )))
+        );
+    }
+
+    #[test]
+    fn minimal_pack_preserves_hairline_and_zero_effects_under_use_at_rest_and_partial_override() {
+        let mut tokens = SemanticTokens::dark_default();
+        tokens
+            .window_styles
+            .overrides
+            .for_state_mut(WindowStyleState::Focused)
+            .use_at_rest = Some(true);
+        let look = KylverLook::from_tokens(&tokens);
+        let minimal_spec = load_bundled_spec("kylver.minimal");
+        let linked =
+            resolve_shell_decoration_chrome("kylver.minimal", &minimal_spec, &tokens, &look)
+                .expect("minimal linked resolves");
+        assert_eq!(linked.border.expect("border").max_width(), 1.0);
+        assert!(linked.shadows.is_empty());
+        assert!(linked.glows.is_empty());
+
+        let mut partial = SemanticTokens::dark_default();
+        partial
+            .window_styles
+            .overrides
+            .for_state_mut(WindowStyleState::Focused)
+            .border = Some(kylver_tokens::BorderStyleOverride {
+            edges: Some(kylver_tokens::BorderEdges::Top),
+            ..kylver_tokens::BorderStyleOverride::default()
+        });
+        let partial_chrome =
+            resolve_shell_decoration_chrome("kylver.minimal", &minimal_spec, &partial, &look)
+                .expect("minimal partial resolves");
+        assert_eq!(
+            partial_chrome.border.expect("border").widths,
+            [1.0, 0.0, 0.0, 0.0]
+        );
+        assert!(partial_chrome.shadows.is_empty());
+        assert!(partial_chrome.glows.is_empty());
     }
 }

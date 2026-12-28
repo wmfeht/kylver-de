@@ -38,7 +38,7 @@ fn seed_catalog(dir: &Path) -> PathBuf {
     let wallpapers_root = dir.join("config/wallpapers");
     fs::create_dir_all(&sys_themes).expect("mkdir sys themes");
     fs::create_dir_all(&user_themes).expect("mkdir user themes");
-    fs::create_dir_all(wallpapers_root.join("everforest")).expect("mkdir theme wallpapers");
+    fs::create_dir_all(wallpapers_root.join("moss-studio")).expect("mkdir theme wallpapers");
 
     // System-provided theme (non-bundled, non-user -> is_stock=true, deletable=false).
     fs::write(
@@ -49,10 +49,10 @@ fn seed_catalog(dir: &Path) -> PathBuf {
 
     // Active user theme -> is_user=true, is_stock=false, is_active=true, deletable=false.
     fs::write(
-        user_themes.join("everforest.toml"),
-        "name = \"Everforest\"\n[surface]\nbase = \"#2b3339\"\naccent = \"#a7c080\"\n",
+        user_themes.join("moss-studio.toml"),
+        "name = \"Moss Studio\"\n[surface]\nbase = \"#2b3339\"\naccent = \"#a7c080\"\n",
     )
-    .expect("write everforest");
+    .expect("write moss-studio");
 
     // Inactive user theme -> is_user=true, is_stock=false, is_active=false, deletable=true.
     fs::write(
@@ -68,14 +68,14 @@ fn seed_catalog(dir: &Path) -> PathBuf {
     )
     .expect("write tokyo-night override");
 
-    // Active persisted theme is `everforest`.
-    fs::write(dir.join("config/theme.toml"), "preset = \"everforest\"\n")
+    // Active persisted theme is `moss-studio`.
+    fs::write(dir.join("config/theme.toml"), "preset = \"moss-studio\"\n")
         .expect("write user theme.toml");
 
-    // Theme-matched wallpapers for `everforest` + one global wallpaper that must not pollute
+    // Theme-matched wallpapers for `moss-studio` + one global wallpaper that must not pollute
     // themes without their own subdir.
-    let wp_a = wallpapers_root.join("everforest/01-pine.png");
-    let wp_b = wallpapers_root.join("everforest/02-mist.jpg");
+    let wp_a = wallpapers_root.join("moss-studio/01-pine.png");
+    let wp_b = wallpapers_root.join("moss-studio/02-mist.jpg");
     let wp_global = wallpapers_root.join("global-sky.png");
     fs::write(&wp_a, b"fake-png-bytes-1234").expect("write wp_a");
     fs::write(&wp_b, b"fake-jpg-bytes").expect("write wp_b");
@@ -192,8 +192,8 @@ fn assert_palette_json(everforest: &ThemeCatalogEntry) {
 }
 
 fn assert_current_theme(current: &ThemeCurrentInfo) {
-    assert_eq!(current.slug, "everforest");
-    assert_eq!(current.name, "Everforest");
+    assert_eq!(current.slug, "moss-studio");
+    assert_eq!(current.name, "Moss Studio");
     assert!(!current.is_light);
 }
 
@@ -212,18 +212,18 @@ fn list_theme_entries_populates_palette_flags_and_theme_wallpapers() {
 
     assert_stock_entries(&entries);
     // Active user theme: is_user=true, is_stock=false, is_active=true, deletable=false.
-    let everforest = entries
+    let moss_studio = entries
         .iter()
-        .find(|e| e.slug == "everforest")
-        .expect("everforest entry");
-    assert_eq!(everforest.name, "Everforest");
-    assert_user_theme(everforest);
-    assert!(everforest.is_active);
-    assert!(!everforest.deletable);
-    assert_everforest_preview(everforest, &wp_a);
-    assert!(everforest.thumbnail_path.is_none());
-    assert_eq!(everforest.palette.background, "#2b3339");
-    assert_eq!(everforest.palette.accent, "#a7c080");
+        .find(|e| e.slug == "moss-studio")
+        .expect("moss-studio entry");
+    assert_eq!(moss_studio.name, "Moss Studio");
+    assert_user_theme(moss_studio);
+    assert!(moss_studio.is_active);
+    assert!(!moss_studio.deletable);
+    assert_everforest_preview(moss_studio, &wp_a);
+    assert!(moss_studio.thumbnail_path.is_none());
+    assert_eq!(moss_studio.palette.background, "#2b3339");
+    assert_eq!(moss_studio.palette.accent, "#a7c080");
 
     // Inactive user theme: is_user=true, is_stock=false, is_active=false, deletable=true.
     let sunset = entries
@@ -236,16 +236,22 @@ fn list_theme_entries_populates_palette_flags_and_theme_wallpapers() {
     assert!(sunset.deletable);
     assert!(sunset.is_light);
 
-    assert_palette_json(everforest);
+    assert_palette_json(moss_studio);
 
-    // Current theme info reflects persisted active theme and omits `background` when unset.
+    // Current theme info reflects persisted active theme and resolves its first readable wallpaper.
     let current = hub.current_theme_info();
     assert_current_theme(&current);
-    assert_eq!(current.background, None);
-    let current_json = serde_json::to_value(&current).expect("serialize ThemeCurrentInfo");
-    assert!(current_json.get("background").is_none());
+    assert_eq!(
+        current.background.as_deref(),
+        Some(
+            fs::canonicalize(&wp_a)
+                .expect("canon wp_a")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
 
-    // Setting a wallpaper populates `ThemeCurrentInfo.background` with `Some(canonical_path)`.
+    // Setting a wallpaper explicitly preserves `ThemeCurrentInfo.background`.
     let _ = hub
         .set_wallpaper(&wp_a.to_string_lossy(), None)
         .expect("set wallpaper");
@@ -369,4 +375,48 @@ strong = "#fff2e0"
     assert_eq!(updated_custom.background, "#241920");
     assert_eq!(updated_custom.accent, "#ff8c69");
     assert_eq!(updated_custom.foreground, "#fff2e0");
+}
+
+#[test]
+fn stock_catalog_preview_wallpaper_matches_compositor_starting_image_for_all_nine_themes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data");
+    let store = ThemeStore::load_from_layers_full(
+        Vec::new(),
+        Some(dir.path().join("theme.toml")),
+        vec![data_dir.join("themes")],
+        Some(dir.path().join("wallpapers.toml")),
+        vec![data_dir.join("wallpapers")],
+    );
+    let service = ThemeService::from_store_direct(store);
+    let catalog = service.list_theme_entries();
+    assert_eq!(catalog.len(), 9);
+
+    for entry in &catalog {
+        assert_eq!(
+            entry.background_count, 4,
+            "stock theme `{}` must report 4 wallpapers",
+            entry.slug
+        );
+        let preview_wp = entry
+            .preview_path
+            .as_deref()
+            .expect("stock theme must have a preview wallpaper");
+        let expected_file =
+            kylver_tokens::starting_wallpaper_filename(&entry.slug).expect("starting image");
+        assert!(
+            preview_wp.ends_with(expected_file),
+            "catalog preview for `{}` expected `{expected_file}`, got `{preview_wp}`",
+            entry.slug
+        );
+        let preview_snap = service
+            .preview_theme_preset(Some(&entry.slug))
+            .expect("preview stock preset");
+        assert_eq!(
+            preview_snap.tokens.wallpaper.as_deref(),
+            Some(preview_wp),
+            "preview snapshot wallpaper must match catalog preview for `{}`",
+            entry.slug
+        );
+    }
 }

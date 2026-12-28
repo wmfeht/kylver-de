@@ -87,13 +87,15 @@ impl KylverState {
             self.refresh_overview_hover_from_pointer();
         }
         let slide_state_changed = slide_was_active != self.reconciler.is_workspace_sliding();
+        let moving_changed = self.refresh_moving_drag_windows();
         // The elapsed interval belongs to the previous scene. A new focus fade must
         // start on this frame, even when the previous frame was before a long idle.
         let previous_ssd_revision = self.ssd_engine.revision();
         let mut ssd_anim = self
             .ssd_engine
             .tick(dt, snap.tokens.motion.animations_enabled);
-        if self.needs_decoration_resync(scale_was_animating, slide_state_changed) {
+        if self.needs_decoration_resync(scale_was_animating, slide_state_changed || moving_changed)
+        {
             self.sync_window_decorations_state(&snap);
             ssd_anim = self.ssd_engine.is_animating();
         }
@@ -125,6 +127,38 @@ impl KylverState {
         )
     }
 
+    fn allow_moving_drag_state(&self) -> bool {
+        let is_resize = matches!(
+            self.core.active_grab(),
+            Some(kylver_core::ActiveGrab::Resize { .. })
+        );
+        !self.core.is_overview_active() && !self.reconciler.is_workspace_sliding() && !is_resize
+    }
+
+    fn is_settling_moving_window(&self, id: WindowId, grabbed_move: Option<WindowId>) -> bool {
+        grabbed_move != Some(id)
+            && self.core.window(id).is_some()
+            && self.reconciler.is_window_geometry_animating(id)
+    }
+
+    fn refresh_moving_drag_windows(&mut self) -> bool {
+        let mut next = std::collections::HashSet::new();
+        if self.allow_moving_drag_state() {
+            let grabbed_move = self.core.move_grabbed_window();
+            next.extend(self.core.tiled_move_displaced_windows());
+            for &prev in &self.moving_drag_windows {
+                if self.is_settling_moving_window(prev, grabbed_move) {
+                    next.insert(prev);
+                }
+            }
+        }
+        let changed = next != self.moving_drag_windows;
+        if changed {
+            self.moving_drag_windows = next;
+        }
+        changed
+    }
+
     fn update_single_window_decoration(
         &mut self,
         entry: &kylver_core::ReconciledWindow,
@@ -135,11 +169,16 @@ impl KylverState {
         };
         let active_entry = !entry.outgoing;
         let (overview_selected, overview_hovered) = self.overview_item_flags(entry);
+        let grabbed = active_entry && self.core.move_grabbed_window() == Some(entry.id);
+        let moving = active_entry && !grabbed && self.moving_drag_windows.contains(&entry.id);
         let ctx = WindowDecorationContext {
             window_id: entry.id,
             focused: active_entry && self.core.focused_window() == Some(entry.id),
-            grabbed: active_entry && self.core.grabbed_window() == Some(entry.id),
-            drop_target: active_entry && self.core.active_drop_target() == Some(entry.id),
+            moving,
+            grabbed,
+            drop_target: active_entry
+                && !moving
+                && self.core.active_drop_target() == Some(entry.id),
             floating: win.floating,
             fullscreen: win.fullscreen,
             urgent: win.urgent,

@@ -18,6 +18,7 @@ fn tiled_move_drag_swaps_stack_window_into_master_slot() {
             pointer: (700.0, 300.0),
         },
     );
+    assert_eq!(state.move_grabbed_window(), Some(w2));
     let _ = reduce(
         &mut state,
         Action::UpdateGrab {
@@ -25,12 +26,16 @@ fn tiled_move_drag_swaps_stack_window_into_master_slot() {
         },
     );
     assert_eq!(state.active_drop_target(), Some(w1));
+    assert!(state.tiled_move_displaced_windows().contains(&w1));
+    assert!(!state.tiled_move_displaced_windows().contains(&w2));
     assert_eq!(
         state.window(w2).expect("w2").desired_pose.z_index,
         DRAG_ACTIVE_Z
     );
 
     let effects = reduce(&mut state, Action::EndGrab);
+    assert_eq!(state.move_grabbed_window(), None);
+    assert!(state.tiled_move_displaced_windows().is_empty());
     assert_eq!(state.window_order(), &[w2, w1]);
     assert_eq!(state.active_drop_target(), None);
     assert!(effects.contains(&Effect::ConfigureWindow {
@@ -57,12 +62,16 @@ fn tiled_resize_drag_adjusts_master_ratio_one_to_one() {
             edges: None,
         },
     );
+    assert_eq!(state.move_grabbed_window(), None);
+    assert!(state.tiled_move_displaced_windows().is_empty());
     let effects = reduce(
         &mut state,
         Action::UpdateGrab {
             pointer: (500.0, 300.0),
         },
     );
+    assert_eq!(state.move_grabbed_window(), None);
+    assert!(state.tiled_move_displaced_windows().is_empty());
     let end_w = state.window(w1).expect("w1").desired_pose.rect.width;
     assert!((end_w - (start_w + 100.0)).abs() <= 1.0);
     assert!(

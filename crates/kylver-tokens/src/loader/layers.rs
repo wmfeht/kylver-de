@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wallpaper::is_readable_wallpaper_file;
+
 use super::*;
 
 pub const SYSTEM_THEME_PATH: &str = "/usr/share/kylver/theme.toml";
@@ -84,6 +86,15 @@ pub fn load_merged_from_paths_with_state(
     load_merged_from_layers_with_state(&system_paths, user_path, themes_dirs, wallpaper_state_path)
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ThemeLayerPaths<'a> {
+    pub system_paths: &'a [PathBuf],
+    pub user_path: Option<&'a Path>,
+    pub themes_dirs: &'a [PathBuf],
+    pub wallpaper_state_path: Option<&'a Path>,
+    pub wallpaper_dirs: &'a [PathBuf],
+}
+
 #[must_use]
 pub fn load_merged_from_layers_with_state(
     system_paths: &[PathBuf],
@@ -91,35 +102,103 @@ pub fn load_merged_from_layers_with_state(
     themes_dirs: &[PathBuf],
     wallpaper_state_path: Option<&Path>,
 ) -> ThemeSnapshot {
+    load_merged_from_layer_paths(&ThemeLayerPaths {
+        system_paths,
+        user_path,
+        themes_dirs,
+        wallpaper_state_path,
+        wallpaper_dirs: &[],
+    })
+}
+
+#[must_use]
+pub fn load_merged_from_layer_paths(paths: &ThemeLayerPaths<'_>) -> ThemeSnapshot {
     let mut tokens = SemanticTokens::default();
     let mut active_preset = DEFAULT_PRESET_NAME.to_owned();
-    for path in system_paths {
-        apply_layer(path, themes_dirs, &mut tokens, &mut active_preset);
+    for path in paths.system_paths {
+        apply_layer(path, paths.themes_dirs, &mut tokens, &mut active_preset);
     }
-    let user_overrode_wallpaper = user_path
-        .is_some_and(|path| apply_layer(path, themes_dirs, &mut tokens, &mut active_preset));
-    let mut wallpaper_config = ThemeWallpaperSelection::default();
-    if let Some(path) = wallpaper_state_path {
-        let state = WallpaperState::load_from_file(path);
-        if let Some(entry) = state.get(&active_preset) {
-            wallpaper_config = entry.clone();
-            if user_overrode_wallpaper {
-                wallpaper_config.path.clear();
-                wallpaper_config.fit = tokens.wallpaper_fit;
-            } else if let Some((wp_path, fit)) = entry.default_image() {
-                tokens.wallpaper = Some(wp_path.to_owned());
-                tokens.wallpaper_fit = fit;
-            }
-        }
-    }
-    if user_overrode_wallpaper {
-        wallpaper_config.fit = tokens.wallpaper_fit;
-    }
+    let user_overrode_wallpaper = paths
+        .user_path
+        .is_some_and(|path| apply_layer(path, paths.themes_dirs, &mut tokens, &mut active_preset));
+    let mut wallpaper_config = load_theme_wallpaper_selection(
+        paths.wallpaper_state_path,
+        &active_preset,
+        user_overrode_wallpaper,
+        &mut tokens,
+    );
+    apply_wallpaper_fallback(
+        paths.wallpaper_dirs,
+        &active_preset,
+        &mut tokens,
+        &mut wallpaper_config,
+    );
     ThemeSnapshot {
         tokens: tokens.normalized(),
         revision: 1,
         active_preset,
         wallpaper_config,
+    }
+}
+
+fn load_theme_wallpaper_selection(
+    wallpaper_state_path: Option<&Path>,
+    active_preset: &str,
+    user_overrode_wallpaper: bool,
+    tokens: &mut SemanticTokens,
+) -> ThemeWallpaperSelection {
+    let mut wallpaper_config = wallpaper_state_path
+        .and_then(|path| {
+            WallpaperState::load_from_file(path)
+                .get(active_preset)
+                .cloned()
+        })
+        .unwrap_or_default();
+    if user_overrode_wallpaper {
+        wallpaper_config.path.clear();
+        wallpaper_config.fit = tokens.wallpaper_fit;
+        if tokens.wallpaper.is_none() {
+            wallpaper_config.cleared = true;
+        }
+    } else if let Some((wp_path, fit)) = wallpaper_config.default_image() {
+        tokens.wallpaper = Some(wp_path.to_owned());
+        tokens.wallpaper_fit = fit;
+    }
+    wallpaper_config
+}
+
+fn apply_wallpaper_fallback(
+    wallpaper_dirs: &[PathBuf],
+    active_preset: &str,
+    tokens: &mut SemanticTokens,
+    wallpaper_config: &mut ThemeWallpaperSelection,
+) {
+    if !wallpaper_dirs.iter().any(|dir| dir.is_dir()) {
+        return;
+    }
+    if wallpaper_config.span.as_ref().is_some_and(|span| {
+        !span.path.trim().is_empty() && !is_readable_wallpaper_file(Path::new(&span.path))
+    }) {
+        wallpaper_config.span = None;
+    }
+    wallpaper_config.outputs.retain(|entry| {
+        entry.path.trim().is_empty() || is_readable_wallpaper_file(Path::new(&entry.path))
+    });
+    match resolve_theme_wallpaper_fallback(
+        wallpaper_dirs,
+        active_preset,
+        tokens.wallpaper.as_deref(),
+        wallpaper_config.cleared,
+    ) {
+        Some(resolved) => {
+            if tokens.wallpaper.as_deref() != Some(resolved.as_str()) {
+                tokens.wallpaper = Some(resolved);
+                tokens.wallpaper_fit = WallpaperFit::Cover;
+            }
+        }
+        None => {
+            tokens.wallpaper = None;
+        }
     }
 }
 

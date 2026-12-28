@@ -2,8 +2,8 @@
 
 use crate::host::{DecorationPackSummary, HostResult, LiveSettingsHost, format_theme_display_name};
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, DecorationCommand};
-use kylver_services::EditorTarget;
-use kylver_tokens::{DEFAULT_DECORATION_ID, XdgEnv, kylver_data_dirs};
+use kylver_services::{EditorTarget, ThemeService};
+use kylver_tokens::{DEFAULT_DECORATION_ID, ThemeOverride, XdgEnv, kylver_data_dirs};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -26,12 +26,14 @@ pub(in crate::host) fn list_decorations(host: &LiveSettingsHost) -> Vec<Decorati
 }
 
 pub(in crate::host) fn set_decoration(host: &LiveSettingsHost, id: &str) -> HostResult {
-    host.theme_store
-        .persist_user_decoration(id)
+    let service = ThemeService::from_store_direct(host.theme_store.clone());
+    service
+        .save_theme_patch(&ThemeOverride {
+            decoration: Some(id.to_owned()),
+            ..ThemeOverride::default()
+        })
         .map_err(|err| format!("Failed to persist decoration pack `{id}`: {err}"))?;
-    host.reload_theme_and_notify(|| ControlRequest::Decoration {
-        command: DecorationCommand::Set { id: id.to_owned() },
-    });
+    host.reload_theme();
     Ok(())
 }
 

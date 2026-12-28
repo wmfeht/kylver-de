@@ -50,7 +50,7 @@ impl SettingsState {
     }
 
     pub fn select_layout_plugin(&mut self, id: &str) {
-        self.collapsed_layout_search = None;
+        self.nav.collapsed_layout_search = None;
         self.selected_layout_id = Some(id.to_owned());
     }
 
@@ -117,7 +117,7 @@ impl SettingsState {
     }
 
     pub fn select_extension(&mut self, id: &str) {
-        self.collapsed_extension_search = None;
+        self.nav.collapsed_extension_search = None;
         self.selected_extension_id = Some(id.to_owned());
     }
 

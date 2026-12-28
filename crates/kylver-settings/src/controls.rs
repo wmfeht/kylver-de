@@ -360,7 +360,11 @@ pub fn icon_button(
 ) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let ink = if disabled { c.text_weak } else { c.text_muted };
+    let ink = if disabled {
+        c.text_weak
+    } else {
+        readable_body_ink(look, c.bg_base, card_surface(look), c.text_base)
+    };
     let btn = el()
         .key(key)
         .role("button")

@@ -142,15 +142,15 @@ fn toggle(state: &mut SettingsState, target: &SchemaFormTarget, expanded: bool) 
         (SchemaFormTarget::Layout(id), false) => state.select_layout_plugin(id),
         (SchemaFormTarget::Extension(_), true) => {
             state.selected_extension_id = None;
-            state.collapsed_extension_search = Some(state.search_query.content_revision());
+            state.nav.collapsed_extension_search = Some(state.search_query.content_revision());
         }
         (SchemaFormTarget::SyncTarget(_), true) => {
             state.selected_sync_target = None;
-            state.collapsed_sync_search = Some(state.search_query.content_revision());
+            state.nav.collapsed_sync_search = Some(state.search_query.content_revision());
         }
         (SchemaFormTarget::Layout(_), true) => {
             state.selected_layout_id = None;
-            state.collapsed_layout_search = Some(state.search_query.content_revision());
+            state.nav.collapsed_layout_search = Some(state.search_query.content_revision());
         }
     }
 }

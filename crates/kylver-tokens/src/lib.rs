@@ -16,6 +16,7 @@ pub mod tokens;
 pub mod tone;
 pub mod wallpaper;
 pub mod wallpaper_hdr;
+pub mod window_styles;
 
 pub use ansi::AnsiPalette;
 pub use audio::SystemBellMode;
@@ -39,11 +40,12 @@ pub use input::{
 pub use loader::{
     AnsiOverride, BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR,
     SpaceOverride, SurfaceEffectsOverride, SurfaceOverride, TextOverride, ThemeCatalogInfo,
-    ThemeOverride, ThemeSnapshot, ThemeStore, TransparencyOverride, TypeOverride,
+    ThemeLayerPaths, ThemeOverride, ThemeSnapshot, ThemeStore, TransparencyOverride, TypeOverride,
     available_theme_catalog_in_dirs, available_theme_names_in_dirs, default_themes_dirs,
-    discover_themes_in_dirs, load_merged_from_paths, load_merged_from_paths_with_dirs,
-    load_merged_from_paths_with_state, normalize_theme_slug, resolve_theme_default,
-    resolve_theme_in_dirs, themes_dirs_for_paths, user_theme_path, user_themes_dir,
+    discover_themes_in_dirs, load_merged_from_layer_paths, load_merged_from_paths,
+    load_merged_from_paths_with_dirs, load_merged_from_paths_with_state, normalize_theme_slug,
+    resolve_stock_theme_in_dirs, resolve_theme_default, resolve_theme_in_dirs,
+    themes_dirs_for_paths, tokens_to_full_override, user_theme_path, user_themes_dir,
 };
 pub use monitor::{
     EdidIdentifier, MonitorIdentity, MonitorKey, MonitorSelector, NormalizedRect,
@@ -56,9 +58,10 @@ pub use paths::{
     kylver_data_file_candidates, kylver_layered_asset_dirs, user_rules_dir, user_sync_dir,
 };
 pub use presets::{
-    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, bundled_preset_names, bundled_presets,
-    catppuccin_mocha, gruvbox_dark, kylver, kylver_dark, kylver_light, nord, preset_by_name,
-    tokyo_night,
+    BUNDLED_PRESET_NAMES, DEFAULT_PRESET_NAME, LEGACY_DEFAULT_PRESET_NAME, bundled_preset_names,
+    bundled_presets, canonical_stock_slug, catppuccin_mocha, everfjord, everforest, gruvbox_dark,
+    kylver, kylver_dark, kylver_light, nord, osaka_jade, preset_by_name,
+    starting_wallpaper_filename, tokyo_night,
 };
 pub use rules::{
     HdrRuleSection, PlacementRuleSection, RuleLoadError, RuleMeta, RuleMutationKind,
@@ -78,13 +81,25 @@ pub use wallpaper::{
     OutputWallpaperEntry, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_WALLPAPERS_DIR, SpanSlice,
     ThemeWallpaperSelection, WallpaperEntry, WallpaperFit, WallpaperImage, WallpaperMode,
     WallpaperState, compute_span_slice_from_crop, default_wallpaper_dirs,
-    discover_wallpapers_in_dirs, format_wallpaper_label, is_supported_wallpaper_path,
-    normalized_to_pixel_rect, pictures_wallpapers_dir, user_wallpaper_state_path,
+    discover_wallpapers_in_dirs, format_wallpaper_label, is_readable_wallpaper_file,
+    is_supported_wallpaper_path, normalized_to_pixel_rect, pictures_wallpapers_dir,
+    resolve_theme_wallpaper_fallback, theme_wallpaper_lookup_slugs, user_wallpaper_state_path,
     user_wallpapers_dir,
 };
 pub use wallpaper_hdr::{
     AvifColorMetadata, is_avif_header, is_hdr_image_bytes, is_hdr_wallpaper_path,
     parse_avif_color_metadata,
+};
+pub use window_styles::{
+    BorderEdges, BorderPlacement, BorderStyleConfig, BorderStyleOverride, GlowLayerConfig,
+    GlowLayerOverride, GlowPlacement, GlowStyleConfig, GlowStyleOverride, ResolvedBorderStyle,
+    ResolvedGlowLayer, ResolvedShadowLayer, ResolvedStyleColor, ResolvedWindowStyle,
+    ShadowLayerConfig, ShadowLayerOverride, ShadowStyleConfig, ShadowStyleOverride,
+    StyleColorGroup, StyleColorRef, StyleColorTokenEntry, WINDOW_STYLE_COLOR_TOKENS,
+    WindowStateStyleConfig, WindowStateStyleOverride, WindowStyleDefaults, WindowStyleField,
+    WindowStyleState, WindowStylesOverride, WindowStylesTokens, resolve_style_color,
+    resolve_token_color, resolve_window_style, resolve_window_style_with_defaults,
+    token_display_label,
 };
 
 #[cfg(test)]
@@ -99,6 +114,7 @@ mod tests {
     mod layers;
     mod persistence;
     mod precision;
+    mod stock_themes;
 
     fn assert_enabled_shadow(explicit: &SurfaceEffectsTokens) {
         assert_eq!(explicit.shadow_enabled, Some(true));

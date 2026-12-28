@@ -19,7 +19,10 @@ use crate::state::{SettingsPage, SettingsState};
 
 mod effects;
 mod theme;
+mod theme_modals;
 mod transparency_rules;
+
+pub use theme_modals::{clone_theme_modal, reset_stock_modal};
 
 pub(crate) use theme::{active_wallpaper_fit, active_wallpaper_path};
 
@@ -277,7 +280,13 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         theme::bar_shadow_glow_section(state, look, &query),
     );
 
-    if RESET_OVERRIDES_META.matches(&query) {
+    let active_is_modified = state
+        .theme_catalog
+        .iter()
+        .find(|e| e.slug == state.theme_snapshot.active_preset)
+        .is_some_and(|e| e.ownership == kylver_services::ThemeOwnership::Modified);
+    if active_is_modified && RESET_OVERRIDES_META.matches(&query) {
+        let active_slug = state.theme_snapshot.active_preset.clone();
         out.push(
             row()
                 .w_full()
@@ -286,11 +295,17 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
                 .child(action_button(
                     look,
                     "appearance-reset-theme-overrides".to_owned(),
-                    "Reset theme overrides",
+                    "Reset to stock...",
                     Some(IconName::Refresh),
                     false,
                     false,
-                    |s, tx| s.reset_theme_overrides(tx),
+                    move |s, tx| {
+                        s.open_reset_stock_modal_from(
+                            &active_slug,
+                            "appearance-reset-theme-overrides",
+                            tx,
+                        );
+                    },
                 )),
         );
     }

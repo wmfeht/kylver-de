@@ -381,7 +381,7 @@ fn stage_b_scene_host_renders_ssd_frosted_panel_capture_exclusion_and_wgpu_captu
         true,
         None,
         None,
-        None,
+        Some("kylver.floating"),
     )
     .expect("init KylverState");
 

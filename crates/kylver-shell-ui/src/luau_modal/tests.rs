@@ -832,43 +832,57 @@ return ext
     load_modals(tmp)
 }
 
-#[test]
-fn luau_modal_blur_rect_tracks_card_modal_and_is_none_for_frameless_modal() {
-    let tmp = TempDir::new().expect("tempdir");
-    let card_mgr = theme_picker(&tmp, "Card modal body");
-    let card_spec = card_mgr.modal_spec("test.picker").expect("card spec");
-
+fn step_modal_driver(
+    mgr: ExtensionManager,
+    ext_id: &str,
+    ctx: SurfaceContext,
+    dispatcher: &ShellDispatcher,
+) -> ComponentPanelDriver {
+    let spec = mgr.modal_spec(ext_id).expect("modal spec");
     let active_modal = ActiveModalState::new();
     active_modal.set(ActiveModal {
-        ext_id: "test.picker".to_owned(),
+        ext_id: ext_id.to_owned(),
         args: json!({}),
         monitor: None,
-        spec: card_spec,
+        spec,
     });
-    let dispatcher = ShellDispatcher::noop();
+    let mut driver = ComponentPanelDriver::new(
+        Box::new(LuauModalSurface::new(
+            Arc::new(Mutex::new(mgr)),
+            active_modal,
+            dispatcher.clone(),
+        )),
+        ctx,
+        dispatcher.clone(),
+    )
+    .expect("modal driver");
+    let _ = driver.step_frame(0.0, dispatcher).expect("step modal");
+    driver
+}
+
+fn rounded_modal_context() -> (ServiceHub, SurfaceContext) {
     let hub = ServiceHub::offline();
+    hub.apply_theme_toml("roundness = 1.0\n")
+        .expect("rounded theme");
     let snap = Arc::new(hub.snapshot());
     let ctx = SurfaceContext::new(
         LUAU_MODAL_SURFACE_ID,
-        Arc::clone(&snap),
+        snap,
         None,
         (1440.0, 900.0),
         1.0,
         true,
     );
-    let mut card_driver = ComponentPanelDriver::new(
-        Box::new(LuauModalSurface::new(
-            Arc::new(Mutex::new(card_mgr)),
-            active_modal,
-            dispatcher.clone(),
-        )),
-        ctx.clone(),
-        dispatcher.clone(),
-    )
-    .expect("card modal driver");
-    let _ = card_driver
-        .step_frame(0.0, &dispatcher)
-        .expect("step card modal");
+    (hub, ctx)
+}
+
+#[test]
+fn luau_modal_blur_rect_tracks_card_modal_and_is_none_for_frameless_modal() {
+    let tmp = TempDir::new().expect("tempdir");
+    let card_mgr = theme_picker(&tmp, "Card modal body");
+    let dispatcher = ShellDispatcher::noop();
+    let (_hub, ctx) = rounded_modal_context();
+    let card_driver = step_modal_driver(card_mgr, "test.picker", ctx.clone(), &dispatcher);
 
     let blur = card_driver
         .blur_rect()
@@ -880,29 +894,7 @@ fn luau_modal_blur_rect_tracks_card_modal_and_is_none_for_frameless_modal() {
 
     let frameless_tmp = TempDir::new().expect("frameless tempdir");
     let frameless_mgr = frameless_carousel(&frameless_tmp);
-    let frameless_spec = frameless_mgr
-        .modal_spec("test.carousel")
-        .expect("frameless spec");
-    let frameless_state = ActiveModalState::new();
-    frameless_state.set(ActiveModal {
-        ext_id: "test.carousel".to_owned(),
-        args: json!({}),
-        monitor: None,
-        spec: frameless_spec,
-    });
-    let mut frameless_driver = ComponentPanelDriver::new(
-        Box::new(LuauModalSurface::new(
-            Arc::new(Mutex::new(frameless_mgr)),
-            frameless_state,
-            dispatcher.clone(),
-        )),
-        ctx,
-        dispatcher.clone(),
-    )
-    .expect("frameless modal driver");
-    let _ = frameless_driver
-        .step_frame(0.0, &dispatcher)
-        .expect("step frameless modal");
+    let frameless_driver = step_modal_driver(frameless_mgr, "test.carousel", ctx, &dispatcher);
     assert_eq!(
         frameless_driver.blur_rect(),
         None,
@@ -950,37 +942,9 @@ return ext
     assert_eq!(spec.placement, kylver_luau::ModalPlacement::Fullscreen);
     assert_eq!(spec.chrome, kylver_luau::ModalChrome::Card);
 
-    let active_modal = ActiveModalState::new();
-    active_modal.set(ActiveModal {
-        ext_id: "test.fullscreen_card".to_owned(),
-        args: json!({}),
-        monitor: None,
-        spec,
-    });
     let dispatcher = ShellDispatcher::noop();
-    let hub = ServiceHub::offline();
-    let snap = Arc::new(hub.snapshot());
-    let ctx = SurfaceContext::new(
-        LUAU_MODAL_SURFACE_ID,
-        snap,
-        None,
-        (1440.0, 900.0),
-        1.0,
-        true,
-    );
-    let mut driver = ComponentPanelDriver::new(
-        Box::new(LuauModalSurface::new(
-            Arc::new(Mutex::new(mgr)),
-            active_modal,
-            dispatcher.clone(),
-        )),
-        ctx,
-        dispatcher.clone(),
-    )
-    .expect("fullscreen card driver");
-    let _ = driver
-        .step_frame(0.0, &dispatcher)
-        .expect("step fullscreen card modal");
+    let (_hub, ctx) = rounded_modal_context();
+    let driver = step_modal_driver(mgr, "test.fullscreen_card", ctx, &dispatcher);
     assert_eq!(
         driver.blur_rect(),
         None,

@@ -438,6 +438,8 @@ fn start_menu_rune_panel_handles_ime_preedit_commit_and_touch() {
 #[test]
 fn start_menu_blur_rect_tracks_launcher_card_when_visible_and_clears_when_hidden() {
     let hub = ServiceHub::offline();
+    hub.apply_theme_toml("roundness = 1.0\n")
+        .expect("rounded theme");
     let snap = hub.snapshot();
     let mut panel = StartMenu::from_snapshot(&snap)
         .into_rune_panel()

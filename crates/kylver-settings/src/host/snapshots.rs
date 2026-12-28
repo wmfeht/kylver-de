@@ -8,7 +8,7 @@ use kylver_protocol::ipc::{
 use kylver_services::calibration::{ArgyllToolStatus, CcssEntry, SensorProbeResult};
 use kylver_services::{
     AppInhibitor, BacklightStatus, BarLayoutConfig, DEFAULT_CHARGE_LIMIT_PERCENT, EditorTarget,
-    IdleMonitorStatus, NetworkSnapshot, PowerSnapshot,
+    IdleMonitorStatus, NetworkSnapshot, PowerSnapshot, ThemeOwnership,
 };
 use kylver_tokens::hdr::{
     CaptureHdrConfig, HdrDefaultsConfig, HdrPreset, OutputHdrConfig, ResolvedWindowHdr,
@@ -27,19 +27,41 @@ pub struct ThemeCatalogEntry {
     pub name: String,
     pub is_light: bool,
     pub is_custom: bool,
+    pub ownership: ThemeOwnership,
+    pub origin_stock: Option<String>,
+    pub cloned_from: Option<String>,
+    pub stock_available: bool,
     pub path: Option<PathBuf>,
     pub tokens: SemanticTokens,
 }
 
 impl From<ThemeCatalogInfo> for ThemeCatalogEntry {
     fn from(info: ThemeCatalogInfo) -> Self {
-        let name = format_theme_display_name(&info.slug);
+        let name = if info.tokens.name.trim().is_empty()
+            || kylver_tokens::normalize_theme_slug(&info.tokens.name) == info.slug
+        {
+            format_theme_display_name(&info.slug)
+        } else {
+            info.tokens.name.trim().to_owned()
+        };
         let is_light = info.tokens.is_light;
+        let is_bundled = kylver_tokens::BUNDLED_PRESET_NAMES.contains(&info.slug.as_str());
+        let ownership = match (is_bundled, info.is_custom) {
+            (true, false) => ThemeOwnership::Stock,
+            (true, true) => ThemeOwnership::Modified,
+            (false, _) => ThemeOwnership::Custom,
+        };
+        let origin_stock = info.tokens.origin_stock.clone();
+        let cloned_from = info.tokens.cloned_from.clone();
         Self {
             slug: info.slug,
             name,
             is_light,
             is_custom: info.is_custom,
+            ownership,
+            origin_stock,
+            cloned_from,
+            stock_available: is_bundled,
             path: info.path,
             tokens: info.tokens,
         }

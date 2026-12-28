@@ -34,6 +34,7 @@ struct CachedModalContext {
     scale: f64,
     font_scale: f32,
     corner_radius: f32,
+    card_border_width: f32,
     reduce_motion: bool,
     is_light: bool,
     caps_lock: bool,
@@ -50,6 +51,7 @@ impl Default for CachedModalContext {
             scale: 1.0,
             font_scale: 1.0,
             corner_radius: 10.0,
+            card_border_width: 1.0,
             reduce_motion: false,
             is_light: false,
             caps_lock: false,
@@ -153,6 +155,7 @@ impl LuauModalSurface {
         };
         cached.font_scale = panel_style.font_scale;
         cached.corner_radius = panel_style.corner_radius;
+        cached.card_border_width = look.panel_card_border_width(1.0);
         cached.reduce_motion = !look.animations;
         cached.is_light = ctx.snapshot.theme.tokens.is_light;
         cached.caps_lock = ctx.snapshot.compositor.raw().keyboard_locks.caps_lock;
@@ -388,6 +391,7 @@ impl ShellComponent for LuauModalSurface {
             scale: f64::from(ctx.scale),
             font_scale: panel_style.font_scale,
             corner_radius: panel_style.corner_radius,
+            card_border_width: look.panel_card_border_width(1.0),
             reduce_motion: !look.animations,
             is_light: ctx.snapshot.theme.tokens.is_light,
             emoji_font: kylver_kit::fonts::has_emoji_font(),

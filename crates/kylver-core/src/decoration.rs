@@ -662,6 +662,7 @@ impl StringMatcher {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RulePredicate {
     pub focused: Option<bool>,
+    pub moving: Option<bool>,
     pub grabbed: Option<bool>,
     pub drop_target: Option<bool>,
     pub floating: Option<bool>,
@@ -689,6 +690,7 @@ impl RulePredicate {
 
     fn matches_interaction(&self, ctx: &WindowDecorationContext<'_>) -> bool {
         self.focused.is_none_or(|v| v == ctx.focused)
+            && self.moving.is_none_or(|v| v == ctx.moving)
             && self.grabbed.is_none_or(|v| v == ctx.grabbed)
             && self.drop_target.is_none_or(|v| v == ctx.drop_target)
     }
@@ -781,13 +783,31 @@ impl CompiledDecorationSet {
                     continuous: true,
                     scale_with_roundness: true,
                 },
-                borders: vec![BorderLayerSpec::default()],
-                shadows: vec![ShadowLayerSpec::default()],
+                borders: vec![BorderLayerSpec::solid(1.0, "border.base")],
+                shadows: vec![
+                    ShadowLayerSpec {
+                        y: 2.0,
+                        blur: 5.0,
+                        spread: -1.0,
+                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
+                        opacity: 0.24,
+                        ..ShadowLayerSpec::default()
+                    },
+                    ShadowLayerSpec {
+                        y: 7.0,
+                        blur: 22.0,
+                        spread: -1.0,
+                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
+                        opacity: 0.26,
+                        ..ShadowLayerSpec::default()
+                    },
+                ],
                 glows: Vec::new(),
                 transition: DecorationTransitionSpec::default(),
             },
             rules: vec![
                 DecorationRule::focused(),
+                DecorationRule::moving(),
                 DecorationRule::grabbed(),
                 DecorationRule::drop_target(),
                 DecorationRule::floating(),
@@ -826,11 +846,58 @@ impl DecorationRule {
                 ..RulePredicate::default()
             },
             patch: DecorationPatch {
-                borders: Some(vec![BorderLayerSpec::solid(2.0, "border.accent")]),
-                glows: Some(vec![
-                    GlowLayerSpec::default(),
-                    Self::inner_glow("border.accent", 4.0, 0.14),
+                borders: Some(Vec::new()),
+                shadows: Some(vec![
+                    ShadowLayerSpec {
+                        y: 2.0,
+                        blur: 5.0,
+                        spread: 1.0,
+                        color: ColorRef::rgba(Rgba::from_rgb8(0x10, 0x1c, 0x26)),
+                        opacity: 0.65,
+                        ..ShadowLayerSpec::default()
+                    },
+                    ShadowLayerSpec {
+                        y: 8.0,
+                        blur: 22.0,
+                        spread: 2.0,
+                        color: ColorRef::rgba(Rgba::from_rgb8(0x10, 0x1c, 0x26)),
+                        opacity: 0.45,
+                        ..ShadowLayerSpec::default()
+                    },
                 ]),
+                glows: Some(Vec::new()),
+                ..DecorationPatch::default()
+            },
+        }
+    }
+
+    fn moving() -> Self {
+        DecorationRule {
+            when: RulePredicate {
+                moving: Some(true),
+                ..RulePredicate::default()
+            },
+            patch: DecorationPatch {
+                borders: Some(vec![BorderLayerSpec::solid(1.0, "text.muted")]),
+                shadows: Some(vec![
+                    ShadowLayerSpec {
+                        y: 1.0,
+                        blur: 4.0,
+                        spread: -1.0,
+                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
+                        opacity: 0.18,
+                        ..ShadowLayerSpec::default()
+                    },
+                    ShadowLayerSpec {
+                        y: 4.0,
+                        blur: 12.0,
+                        spread: -1.0,
+                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
+                        opacity: 0.18,
+                        ..ShadowLayerSpec::default()
+                    },
+                ]),
+                glows: Some(Vec::new()),
                 ..DecorationPatch::default()
             },
         }
@@ -843,25 +910,26 @@ impl DecorationRule {
                 ..RulePredicate::default()
             },
             patch: DecorationPatch {
-                borders: Some(vec![BorderLayerSpec::solid(3.0, "text.warning")]),
-                shadows: Some(vec![ShadowLayerSpec {
-                    y: 16.0,
-                    blur: 32.0,
-                    spread: 2.0,
-                    opacity: 0.55,
-                    ..ShadowLayerSpec::default()
-                }]),
-                glows: Some(vec![GlowLayerSpec {
-                    enabled: true,
-                    placement: GlowPlacement::Outer,
-                    x: 0.0,
-                    y: 0.0,
-                    blur: 22.0,
-                    spread: 2.0,
-                    color: ColorRef::token("text.warning"),
-                    opacity: 0.32,
-                    pulse: None,
-                }]),
+                borders: Some(vec![BorderLayerSpec::solid(2.0, "text.warning")]),
+                shadows: Some(vec![
+                    ShadowLayerSpec {
+                        y: 4.0,
+                        blur: 9.0,
+                        spread: -1.0,
+                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
+                        opacity: 0.30,
+                        ..ShadowLayerSpec::default()
+                    },
+                    ShadowLayerSpec {
+                        y: 14.0,
+                        blur: 32.0,
+                        spread: -3.0,
+                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
+                        opacity: 0.38,
+                        ..ShadowLayerSpec::default()
+                    },
+                ]),
+                glows: Some(Vec::new()),
                 ..DecorationPatch::default()
             },
         }
@@ -939,6 +1007,7 @@ impl DecorationRule {
 pub struct WindowDecorationContext<'a> {
     pub window_id: WindowId,
     pub focused: bool,
+    pub moving: bool,
     pub grabbed: bool,
     pub drop_target: bool,
     pub floating: bool,
@@ -964,6 +1033,7 @@ impl Default for WindowDecorationContext<'_> {
         Self {
             window_id: WindowId(0),
             focused: false,
+            moving: false,
             grabbed: false,
             drop_target: false,
             floating: false,
@@ -1000,6 +1070,7 @@ impl WindowDecorationContext<'_> {
             | (u64::from(self.in_overview) << 9)
             | (u64::from(self.overview_selected) << 10)
             | (u64::from(self.overview_hovered) << 11)
+            | (u64::from(self.moving) << 12)
     }
 
     #[must_use]
@@ -1146,7 +1217,7 @@ mod tests {
     fn builtin_default_cascade_resolves_window_states() {
         let set = CompiledDecorationSet::builtin_default();
 
-        // Unfocused tiled window gets subtle border + default shadow + no glow
+        // Unfocused tiled window gets 1px base border + dual shadow + no glow
         let unfocused = WindowDecorationContext {
             window_id: WindowId(1),
             focused: false,
@@ -1155,19 +1226,19 @@ mod tests {
         let u_spec = set.evaluate(&unfocused);
         assert!(u_spec.enabled);
         assert_eq!(u_spec.borders.len(), 1);
-        assert_solid_paint(&u_spec, "border.subtle");
+        assert_solid_paint(&u_spec, "border.base");
+        assert_eq!(u_spec.shadows.len(), 2);
         assert!(u_spec.glows.is_empty());
 
-        // Focused window gains accent border + outer & inner glow
+        // Focused window (Everfjord default) is borderless with deeper dual shadow
         let focused = WindowDecorationContext {
             focused: true,
             ..unfocused.clone()
         };
         let f_spec = set.evaluate(&focused);
-        assert_solid_paint(&f_spec, "border.accent");
-        assert_eq!(f_spec.glows.len(), 2);
-        assert_eq!(f_spec.glows[0].placement, GlowPlacement::Outer);
-        assert_eq!(f_spec.glows[1].placement, GlowPlacement::Inner);
+        assert!(f_spec.borders.is_empty());
+        assert_eq!(f_spec.shadows.len(), 2);
+        assert!(f_spec.glows.is_empty());
 
         // Drop target gets solid undashed accent border + breathing outer glow + inner rim glow
         let drop = WindowDecorationContext {

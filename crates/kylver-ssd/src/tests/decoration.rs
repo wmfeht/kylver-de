@@ -20,7 +20,7 @@ fn default_focused_window_compiles_nine_slice_underlay_and_overlay_with_punch_ou
     assert_eq!(compiled.client_radii, [8.0; 4]);
     assert!(compiled.continuous_corners);
 
-    // Underlay: 1 drop shadow + 1 outer glow -> both KIND_SHADOW with interior hole punch-out
+    // Everfjord focused default: dual drop shadows (KIND_SHADOW with interior punch-out) and no border.
     let underlay = compiled.underlay.expect("underlay present");
     assert!(matches!(underlay.mode, RenderMode::NineSlice { .. }));
     assert_eq!(underlay.instances.len(), 2);
@@ -31,9 +31,28 @@ fn default_focused_window_compiles_nine_slice_underlay_and_overlay_with_punch_ou
             "punch-out hole must be set"
         );
     }
+    assert!(compiled.overlay.is_none());
 
-    // Overlay: 1 inner glow (KIND_INSET) + 1 solid border (KIND_RECT), 9-slice eligible
-    let overlay = compiled.overlay.expect("overlay present");
+    // Border + inner glow spec compiles into a 9-slice overlay with KIND_INSET + KIND_RECT.
+    let look = KylverLook::from_tokens(&tokens);
+    let bordered = DecorationSpec {
+        borders: vec![BorderLayerSpec {
+            widths: BorderWidths::Uniform(2.0),
+            paint: BorderPaint::Solid(ColorRef::token("border.accent")),
+            ..BorderLayerSpec::default()
+        }],
+        glows: vec![kylver_core::GlowLayerSpec {
+            placement: kylver_core::GlowPlacement::Inner,
+            blur: 6.0,
+            color: ColorRef::token("border.accent"),
+            opacity: 0.20,
+            ..kylver_core::GlowLayerSpec::default()
+        }],
+        ..DecorationSpec::default()
+    };
+    let resolved = resolve_spec(&bordered, &tokens, &look);
+    let compiled_overlay = compile_window_decoration(&resolved, 800, 600, 0.0, true);
+    let overlay = compiled_overlay.overlay.expect("overlay present");
     assert!(matches!(overlay.mode, RenderMode::NineSlice { .. }));
     assert_eq!(overlay.instances.len(), 2);
     assert_overlay_layers(&overlay);

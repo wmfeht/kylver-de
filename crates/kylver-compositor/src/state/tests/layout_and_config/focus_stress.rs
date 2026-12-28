@@ -80,9 +80,11 @@ fn focus_frames(state: &mut KylverState, windows: &[WindowId]) -> Vec<(u64, u64)
 #[test]
 fn master_focus_after_layout_stress_matches_fresh_border_and_glow() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
+    let theme_path = tmp.path().join("theme.toml");
+    std::fs::write(&theme_path, "preset = \"tokyo-night\"\n").expect("write bordered theme");
     let (_display, mut state) = layout_state(
         "master-focus-stress",
-        Some(tmp.path().join("theme.toml")),
+        Some(theme_path),
         Some("kylver.master"),
     );
     let windows = std::array::from_fn::<_, 6, _>(|_| state.core.allocate_window_id());

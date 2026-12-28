@@ -205,6 +205,7 @@ impl HarnessActionLoop {
             scale: 1.0,
             font_scale: 1.0,
             corner_radius: 12.0,
+            card_border_width: 1.0,
             reduce_motion: false,
             is_light: false,
             emoji_font: kylver_kit::fonts::has_emoji_font(),

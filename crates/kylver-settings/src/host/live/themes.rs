@@ -2,23 +2,38 @@
 
 use crate::host::{HostResult, KylverSettingsHost, LiveSettingsHost, ThemeCatalogEntry};
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, ThemeCommand, WallpaperCommand};
-use kylver_tokens::{ThemeOverride, ThemeSnapshot, WallpaperFit, WallpaperMode};
+use kylver_services::{ThemeOwnership, ThemeService};
+use kylver_tokens::{
+    ThemeOverride, ThemeSnapshot, WallpaperFit, WallpaperMode, WindowStylesOverride,
+};
 
 pub(in crate::host) fn theme_snapshot(host: &LiveSettingsHost) -> ThemeSnapshot {
     (*host.theme_store.reload()).clone()
 }
 
 pub(in crate::host) fn theme_catalog(host: &LiveSettingsHost) -> Vec<ThemeCatalogEntry> {
+    let service = ThemeService::from_store_direct(host.theme_store.clone());
+    let service_entries = service.list_theme_entries();
     host.theme_store
         .available_theme_catalog()
         .into_iter()
-        .map(ThemeCatalogEntry::from)
+        .map(|info| {
+            let mut entry = ThemeCatalogEntry::from(info);
+            if let Some(svc) = service_entries.iter().find(|s| s.slug == entry.slug) {
+                entry.ownership = svc.ownership;
+                entry.is_custom = svc.ownership != ThemeOwnership::Stock;
+                entry.stock_available = svc.is_stock;
+                entry.origin_stock.clone_from(&svc.origin_stock);
+                entry.cloned_from.clone_from(&svc.cloned_from);
+            }
+            entry
+        })
         .collect()
 }
 
 pub(in crate::host) fn set_theme_preset(host: &LiveSettingsHost, slug: &str) -> HostResult {
     host.theme_store
-        .persist_user_preset(slug)
+        .persist_active_theme_clean(slug)
         .map_err(|err| format!("Failed to persist theme preset `{slug}`: {err}"))?;
     host.reload_theme_and_notify(|| ControlRequest::Theme {
         command: ThemeCommand::Set {
@@ -29,19 +44,66 @@ pub(in crate::host) fn set_theme_preset(host: &LiveSettingsHost, slug: &str) -> 
 }
 
 pub(in crate::host) fn patch_theme(host: &LiveSettingsHost, patch: &ThemeOverride) -> HostResult {
-    host.theme_store
-        .persist_user_override(patch)
-        .map_err(|err| format!("Failed to save theme override: {err}"))?;
+    let service = ThemeService::from_store_direct(host.theme_store.clone());
+    service
+        .save_theme_patch(patch)
+        .map_err(|err| format!("Failed to save theme change: {err}"))?;
+    host.reload_theme();
+    Ok(())
+}
+
+pub(in crate::host) fn save_window_styles(
+    host: &LiveSettingsHost,
+    styles: &WindowStylesOverride,
+) -> HostResult {
+    let service = ThemeService::from_store_direct(host.theme_store.clone());
+    service
+        .save_window_styles(styles)
+        .map_err(|err| format!("Failed to save window styles: {err}"))?;
     host.reload_theme();
     Ok(())
 }
 
 pub(in crate::host) fn reset_theme_overrides(host: &LiveSettingsHost) -> HostResult {
-    host.theme_store
-        .reset_user_overrides()
-        .map_err(|err| format!("Failed to reset theme overrides: {err}"))?;
+    let service = ThemeService::from_store_direct(host.theme_store.clone());
+    let active = host.theme_store.snapshot().active_preset.clone();
+    if service.is_modified_stock_alias(&active) {
+        service
+            .reset_theme_to_stock(&active)
+            .map_err(|err| format!("Failed to reset theme overrides: {err}"))?;
+    } else {
+        host.theme_store
+            .reset_user_overrides()
+            .map_err(|err| format!("Failed to reset theme overrides: {err}"))?;
+    }
     host.reload_theme();
     Ok(())
+}
+
+pub(in crate::host) fn reset_theme_to_stock(host: &LiveSettingsHost, slug: &str) -> HostResult {
+    let service = ThemeService::from_store_direct(host.theme_store.clone());
+    service
+        .reset_theme_to_stock(slug)
+        .map_err(|err| err.to_string())?;
+    host.reload_theme();
+    Ok(())
+}
+
+pub(in crate::host) fn clone_theme(
+    host: &LiveSettingsHost,
+    source_slug: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    let service = ThemeService::from_store_direct(host.theme_store.clone());
+    let (new_slug, _) = service
+        .clone_theme(source_slug, new_name)
+        .map_err(|err| err.to_string())?;
+    host.reload_theme_and_notify(|| ControlRequest::Theme {
+        command: ThemeCommand::Set {
+            name: new_slug.clone(),
+        },
+    });
+    Ok(new_slug)
 }
 
 pub(in crate::host) fn set_wallpaper_fit(
@@ -316,7 +378,7 @@ pub(in crate::host) fn open_wallpaper_picker(host: &LiveSettingsHost) -> HostRes
 }
 
 impl LiveSettingsHost {
-    fn reload_theme(&self) {
+    pub(super) fn reload_theme(&self) {
         self.reload_theme_and_notify(|| ControlRequest::Theme {
             command: ThemeCommand::Reload,
         });

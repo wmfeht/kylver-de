@@ -91,7 +91,13 @@ settings_host! {
 
         fn patch_theme(&self, patch: &ThemeOverride) -> Result<(), String>;
 
+        fn save_window_styles(&self, styles: &kylver_tokens::WindowStylesOverride) -> Result<(), String>;
+
         fn reset_theme_overrides(&self) -> Result<(), String>;
+
+        fn reset_theme_to_stock(&self, slug: &str) -> Result<(), String>;
+
+        fn clone_theme(&self, source_slug: &str, new_name: &str) -> Result<String, String>;
 
         fn set_wallpaper_fit(
             &self,

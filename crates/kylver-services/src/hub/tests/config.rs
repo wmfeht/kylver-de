@@ -379,9 +379,9 @@ fn check_bundled_packs(hub: &ServiceHub) -> ShellSnapshot {
     let initial = hub.snapshot();
     assert_eq!(initial.decoration.pack_id, "kylver.default");
     assert!(initial.decoration.spec.enabled);
-    assert!(!initial.decoration.spec.borders.is_empty());
-    assert!(!initial.decoration.spec.shadows.is_empty());
-    assert!(!initial.decoration.spec.glows.is_empty());
+    assert!(initial.decoration.spec.borders.is_empty());
+    assert_eq!(initial.decoration.spec.shadows.len(), 2);
+    assert!(initial.decoration.spec.glows.is_empty());
     let rev_before = initial.slices.theme;
 
     // Switching to `kylver.neon` via `apply_theme_toml` updates decoration spec and bumps

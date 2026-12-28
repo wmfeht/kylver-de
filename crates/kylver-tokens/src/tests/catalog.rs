@@ -145,17 +145,17 @@ fn theme_store_available_theme_catalog_lists_builtins_and_custom_themes() {
     fs::create_dir_all(&themes_dir).expect("mkdir themes");
     let user_path = dir.path().join("theme.toml");
 
-    let everforest_path = themes_dir.join("everforest.toml");
+    let custom_studio_path = themes_dir.join("moss-studio.toml");
     fs::write(
-        &everforest_path,
+        &custom_studio_path,
         r##"
-name = "everforest"
+name = "moss-studio"
 [surface]
 base = "#2d353b"
 accent = "#7fbbb3"
 "##,
     )
-    .expect("write everforest.toml");
+    .expect("write moss-studio.toml");
 
     let custom_nord_path = themes_dir.join("nord.toml");
     fs::write(
@@ -174,7 +174,7 @@ accent = "#bf616a"
     let store = ThemeStore::load_from_paths(None, Some(user_path));
     let catalog = store.available_theme_catalog();
 
-    // 6 bundled presets + 1 valid custom theme (`everforest`).
+    // 9 bundled presets + 1 valid custom theme (`moss-studio`).
     assert_eq!(catalog.len(), BUNDLED_PRESET_NAMES.len() + 1);
     assert!(!catalog.iter().any(|entry| entry.slug == "broken"));
 
@@ -196,10 +196,10 @@ accent = "#bf616a"
 
     let ef = catalog
         .iter()
-        .find(|entry| entry.slug == "everforest")
-        .expect("everforest must be present");
+        .find(|entry| entry.slug == "moss-studio")
+        .expect("moss-studio must be present");
     assert!(ef.is_custom);
-    assert_eq!(ef.path.as_deref(), Some(everforest_path.as_path()));
+    assert_eq!(ef.path.as_deref(), Some(custom_studio_path.as_path()));
     assert_everforest_colors(&ef.tokens);
 
     let custom_nord = catalog

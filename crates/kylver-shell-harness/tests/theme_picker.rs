@@ -183,9 +183,9 @@ fn assert_initial_layout(els: &[ElementInfo], frame: [f32; 4], spec: FontSpec) {
         "Type to search themes"
     );
     assert!(!has_el(els, Part::FilterClear));
-    assert_eq!(text_under(els, Part::CountLabel), "1 of 7");
+    assert_eq!(text_under(els, Part::CountLabel), "1 of 9");
     assert_eq!(text_under(els, Part::HintEscape), "EscCancel");
-    assert_eq!(dot_count(els), 7, "{}: expected 7 dots", spec.tag);
+    assert_eq!(dot_count(els), 9, "{}: expected 9 dots", spec.tag);
     for part in [
         Part::FilterPill,
         Part::NavPrev,
@@ -223,10 +223,10 @@ fn verify_spec(spec: FontSpec) {
     snap_if_requested(&default_img, &format!("{}-default.png", spec.tag));
 
     click_part(&mut h, Part::NavNext);
-    assert_eq!(text_under(&h.elements(), Part::CountLabel), "2 of 7");
+    assert_eq!(text_under(&h.elements(), Part::CountLabel), "2 of 9");
     click_part(&mut h, Part::NavPrev);
     let after_prev = h.elements();
-    assert_eq!(text_under(&after_prev, Part::CountLabel), "1 of 7");
+    assert_eq!(text_under(&after_prev, Part::CountLabel), "1 of 9");
     assert!(
         !after_prev
             .iter()
@@ -248,7 +248,7 @@ fn verify_spec(spec: FontSpec) {
 
     h.press_key(Key::Escape);
     let cleared = h.elements();
-    assert_eq!(text_under(&cleared, Part::CountLabel), "2 of 7");
+    assert_eq!(text_under(&cleared, Part::CountLabel), "4 of 9");
     assert_eq!(text_under(&cleared, Part::HintEscape), "EscCancel");
     assert!(
         h.element_rect(FRAME).is_some(),
@@ -287,7 +287,7 @@ fn zero_match_and_narrow_scaled_layout_stay_clean() {
         "Enter on zero matches must not close modal"
     );
     click_part(&mut h, Part::EmptyClear);
-    assert_eq!(text_under(&h.elements(), Part::CountLabel), "1 of 7");
+    assert_eq!(text_under(&h.elements(), Part::CountLabel), "1 of 9");
 
     let mut narrow = picker_harness((640.0, 640.0), ROUNDED_INTER);
     narrow

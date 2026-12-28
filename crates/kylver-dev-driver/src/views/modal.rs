@@ -55,6 +55,7 @@ fn build_modal_ctx(size: (f32, f32), scale: f32, is_light: bool) -> ModalCtx {
         scale: f64::from(scale),
         font_scale: 1.0,
         corner_radius: 12.0,
+        card_border_width: 1.0,
         reduce_motion: false,
         is_light,
         emoji_font: false,

@@ -126,7 +126,11 @@ fn compare_files_equal(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-fn copy_file_atomic(src: &Path, dst_dir: &Path, dest: &Path) -> Result<(), ServiceError> {
+pub(super) fn copy_file_atomic(
+    src: &Path,
+    dst_dir: &Path,
+    dest: &Path,
+) -> Result<(), ServiceError> {
     let src_file = File::open(src)?;
     let (tmp_path, tmp_file) = create_temp_file(dst_dir)?;
     let copy_res = (|| -> Result<(), ServiceError> {
@@ -187,12 +191,18 @@ impl ThemeService {
         let mut seen = HashSet::new();
         let mut paths = Vec::new();
         if validate_theme_slug(&info.slug).is_ok() {
-            for root in self.store.wallpaper_dirs() {
-                paths.extend(
-                    themed_wallpapers(root, &info.slug).filter(|file| seen.insert(file.clone())),
-                );
+            let slugs = kylver_tokens::theme_wallpaper_lookup_slugs(&info.slug);
+            for lookup_slug in &slugs {
+                for root in self.store.wallpaper_dirs() {
+                    paths.extend(
+                        themed_wallpapers(root, lookup_slug)
+                            .filter(|file| seen.insert(file.clone())),
+                    );
+                }
             }
         }
+
+        promote_starting_wallpaper(&mut paths, &info.slug);
 
         // An explicit wallpaper may live outside the roots. Don't reorder a duplicate.
         if let Some(file) = info
@@ -205,6 +215,22 @@ impl ThemeService {
             paths.insert(0, file);
         }
         paths
+    }
+}
+
+fn promote_starting_wallpaper(paths: &mut [PathBuf], slug: &str) {
+    let Some(preferred) = kylver_tokens::starting_wallpaper_filename(slug) else {
+        return;
+    };
+    let Some(idx) = paths.iter().position(|path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(preferred))
+    }) else {
+        return;
+    };
+    if idx > 0 {
+        paths[..=idx].rotate_right(1);
     }
 }
 

@@ -72,6 +72,7 @@ impl Default for LauncherMockState {
 struct InMemoryInner {
     theme_snapshot: ThemeSnapshot,
     catalog: Vec<ThemeCatalogEntry>,
+    stock_tokens: BTreeMap<String, kylver_tokens::SemanticTokens>,
     shell_config: ShellConfig,
     pinned_items: Vec<PinnedItemSummary>,
     launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics,

@@ -201,6 +201,7 @@ pub(crate) fn scroll_key_for_section(section: &str) -> Option<String> {
         "hdr" => Some("displays-hdr-section".to_owned()),
         "lock-keys" | "lockscreen-keys" => Some("power-lock-keys-section".to_owned()),
         "workspaces" | "workspace" => Some("windows-workspaces-section".to_owned()),
+        "styles" | "window-styles" => Some("windows-styles-section".to_owned()),
         "spacing" | "gaps" => Some("windows-spacing-section".to_owned()),
         "layout" | "tiling" => Some("windows-layout-section".to_owned()),
         _ => None,

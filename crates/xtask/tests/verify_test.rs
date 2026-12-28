@@ -203,7 +203,7 @@ fn verify_staging_passes_for_valid_destdir_install_with_all_real_assets() {
         .expect("valid staged FHS tree must pass verification");
     for expected in [
         "6 binaries",
-        "9 asset dirs",
+        "10 asset dirs",
         "23 extensions",
         "16 sync targets",
         "5 systemd units",

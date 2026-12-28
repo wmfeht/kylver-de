@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_luau::{DefaultValue, EnumOption, FocusPolicy, SettingFieldKind, SettingFieldSchema};
-use kylver_services::EditorTarget;
+use kylver_services::{EditorTarget, ThemeOwnership};
 use kylver_tokens::{DEFAULT_DECORATION_ID, SemanticTokens, bundled_presets};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -23,6 +23,10 @@ pub(super) fn catalog() -> Vec<ThemeCatalogEntry> {
                 name,
                 is_light,
                 is_custom: false,
+                ownership: ThemeOwnership::Stock,
+                origin_stock: None,
+                cloned_from: None,
+                stock_available: true,
                 path: None,
                 tokens,
             }
@@ -39,6 +43,10 @@ pub(super) fn catalog() -> Vec<ThemeCatalogEntry> {
         name: "Everforest".to_owned(),
         is_light: false,
         is_custom: true,
+        ownership: ThemeOwnership::Custom,
+        origin_stock: None,
+        cloned_from: None,
+        stock_available: false,
         path: Some(PathBuf::from(
             "/virtual/config/kylver/themes/everforest.toml",
         )),

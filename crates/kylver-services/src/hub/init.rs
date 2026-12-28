@@ -206,9 +206,8 @@ impl Startup {
         );
         let initial_decoration = evaluate_shell_decoration(
             &mut decorations,
-            &initial_theme.tokens.decoration,
+            &initial_theme.tokens,
             initial_theme.revision,
-            initial_theme.tokens.is_light,
         );
 
         let initial = ShellSnapshot {

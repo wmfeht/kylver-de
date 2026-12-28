@@ -224,8 +224,9 @@ impl DecorationAnimator {
         target: ResolvedDecoration,
         animations_enabled: bool,
     ) -> bool {
-        // Overview, grab and drop indicators have their own transition rules.
-        let focus = (!ctx.in_overview && !ctx.grabbed && !ctx.drop_target).then_some(ctx.focused);
+        // Overview, grab, moving and drop indicators have their own spring transition rules.
+        let focus = (!ctx.in_overview && !ctx.grabbed && !ctx.moving && !ctx.drop_target)
+            .then_some(ctx.focused);
         self.update_target((ctx.window_id, focus), target, animations_enabled)
     }
 
@@ -314,12 +315,115 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+fn srgb_to_linear(c: f32) -> f32 {
+    let v = c.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let v = c.clamp(0.0, 1.0);
+    if v >= 1.0 {
+        return 1.0;
+    }
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        (1.055 * v.powf(1.0 / 2.4) - 0.055).clamp(0.0, 1.0)
+    }
+}
+
 fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    if t <= 0.0 || a == b {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    let aa = a.a.clamp(0.0, 1.0);
+    let ba = b.a.clamp(0.0, 1.0);
+    let out_a = lerp(aa, ba, t).clamp(0.0, 1.0);
+    if out_a <= 1e-6 {
+        return Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+    }
+    let pr = lerp(srgb_to_linear(a.r) * aa, srgb_to_linear(b.r) * ba, t);
+    let pg = lerp(srgb_to_linear(a.g) * aa, srgb_to_linear(b.g) * ba, t);
+    let pb = lerp(srgb_to_linear(a.b) * aa, srgb_to_linear(b.b) * ba, t);
     Color {
-        r: lerp(a.r, b.r, t).clamp(0.0, 1.0),
-        g: lerp(a.g, b.g, t).clamp(0.0, 1.0),
-        b: lerp(a.b, b.b, t).clamp(0.0, 1.0),
-        a: lerp(a.a, b.a, t).clamp(0.0, 1.0),
+        r: linear_to_srgb(pr / out_a),
+        g: linear_to_srgb(pg / out_a),
+        b: linear_to_srgb(pb / out_a),
+        a: out_a,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ColorOpacity {
+    color: Color,
+    opacity: f32,
+}
+
+fn lerp_color_with_opacity(a: ColorOpacity, b: ColorOpacity, t: f32) -> ColorOpacity {
+    let out_opacity = lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return ColorOpacity {
+            color: a.color,
+            opacity: a.opacity.clamp(0.0, 1.0),
+        };
+    }
+    if t >= 1.0 {
+        return ColorOpacity {
+            color: b.color,
+            opacity: b.opacity.clamp(0.0, 1.0),
+        };
+    }
+    if a.color == b.color {
+        return ColorOpacity {
+            color: a.color,
+            opacity: out_opacity,
+        };
+    }
+    let wa = (a.color.a * a.opacity).clamp(0.0, 1.0);
+    let wb = (b.color.a * b.opacity).clamp(0.0, 1.0);
+    let w_out = lerp(wa, wb, t).clamp(0.0, 1.0);
+    if w_out <= 1e-6 {
+        return ColorOpacity {
+            color: lerp_color(a.color, b.color, t),
+            opacity: out_opacity,
+        };
+    }
+    let pr = lerp(
+        srgb_to_linear(a.color.r) * wa,
+        srgb_to_linear(b.color.r) * wb,
+        t,
+    );
+    let pg = lerp(
+        srgb_to_linear(a.color.g) * wa,
+        srgb_to_linear(b.color.g) * wb,
+        t,
+    );
+    let pb = lerp(
+        srgb_to_linear(a.color.b) * wa,
+        srgb_to_linear(b.color.b) * wb,
+        t,
+    );
+    let out_a = lerp(a.color.a.clamp(0.0, 1.0), b.color.a.clamp(0.0, 1.0), t).clamp(0.0, 1.0);
+    ColorOpacity {
+        color: Color {
+            r: linear_to_srgb(pr / w_out),
+            g: linear_to_srgb(pg / w_out),
+            b: linear_to_srgb(pb / w_out),
+            a: out_a,
+        },
+        opacity: out_opacity,
     }
 }
 
@@ -334,7 +438,7 @@ fn blend_decoration(a: &ResolvedDecoration, b: &ResolvedDecoration, t: f32) -> R
     let blend = Blend(t);
     let borders = blend.layers(
         (&a.borders, &b.borders),
-        |x, y| Some(blend_border(x, y, t)),
+        |x, y| blend_border(x, y, t),
         |b| &mut b.opacity,
     );
     let shadows = blend.layers(
@@ -393,13 +497,24 @@ impl Blend {
 
     fn shadow(self, a: &ResolvedShadowLayer, b: &ResolvedShadowLayer) -> ResolvedShadowLayer {
         let t = self.0;
+        let blended = lerp_color_with_opacity(
+            ColorOpacity {
+                color: a.color,
+                opacity: a.opacity,
+            },
+            ColorOpacity {
+                color: b.color,
+                opacity: b.opacity,
+            },
+            t,
+        );
         ResolvedShadowLayer {
             x: lerp(a.x, b.x, t),
             y: lerp(a.y, b.y, t),
             blur: lerp(a.blur, b.blur, t).max(0.0),
             spread: lerp(a.spread, b.spread, t),
-            color: lerp_color(a.color, b.color, t),
-            opacity: lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
+            color: blended.color,
+            opacity: blended.opacity,
             punch_out: b.punch_out,
         }
     }
@@ -409,14 +524,25 @@ impl Blend {
             return None;
         }
         let t = self.0;
+        let blended = lerp_color_with_opacity(
+            ColorOpacity {
+                color: a.color,
+                opacity: a.opacity,
+            },
+            ColorOpacity {
+                color: b.color,
+                opacity: b.opacity,
+            },
+            t,
+        );
         Some(ResolvedGlowLayer {
             placement: b.placement,
             x: lerp(a.x, b.x, t),
             y: lerp(a.y, b.y, t),
             blur: lerp(a.blur, b.blur, t).max(0.0),
             spread: lerp(a.spread, b.spread, t),
-            color: lerp_color(a.color, b.color, t),
-            opacity: lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
+            color: blended.color,
+            opacity: blended.opacity,
             pulse: b.pulse,
         })
     }
@@ -435,16 +561,36 @@ fn push_faded<L>(
     }
 }
 
-fn blend_border(a: &ResolvedBorderLayer, b: &ResolvedBorderLayer, t: f32) -> ResolvedBorderLayer {
+fn blend_border(
+    a: &ResolvedBorderLayer,
+    b: &ResolvedBorderLayer,
+    t: f32,
+) -> Option<ResolvedBorderLayer> {
+    if a.placement != b.placement {
+        return None;
+    }
     let widths = [
         lerp(a.widths[0], b.widths[0], t).max(0.0),
         lerp(a.widths[1], b.widths[1], t).max(0.0),
         lerp(a.widths[2], b.widths[2], t).max(0.0),
         lerp(a.widths[3], b.widths[3], t).max(0.0),
     ];
+    let mut opacity = lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0);
     let paint = match (&a.paint, &b.paint) {
         (ResolvedBorderPaint::Solid(ca), ResolvedBorderPaint::Solid(cb)) => {
-            ResolvedBorderPaint::Solid(lerp_color(*ca, *cb, t))
+            let blended = lerp_color_with_opacity(
+                ColorOpacity {
+                    color: *ca,
+                    opacity: a.opacity,
+                },
+                ColorOpacity {
+                    color: *cb,
+                    opacity: b.opacity,
+                },
+                t,
+            );
+            opacity = blended.opacity;
+            ResolvedBorderPaint::Solid(blended.color)
         }
         (
             ResolvedBorderPaint::Gradient {
@@ -475,14 +621,14 @@ fn blend_border(a: &ResolvedBorderLayer, b: &ResolvedBorderLayer, t: f32) -> Res
         _ => b.paint.clone(),
     };
 
-    ResolvedBorderLayer {
+    Some(ResolvedBorderLayer {
         widths,
         placement: b.placement,
         inset: lerp(a.inset, b.inset, t),
         paint,
         dash: b.dash,
-        opacity: lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
-    }
+        opacity,
+    })
 }
 
 #[cfg(test)]
@@ -801,5 +947,96 @@ mod tests {
         assert!(!animator.any_continuous);
         assert!(animator.prune_closed_with(|id| id == w_conic));
         assert_idle(animator);
+    }
+
+    #[test]
+    fn premultiplied_linear_lerp_blends_linear_midpoint_without_alpha_fringing() {
+        let black = Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let white = Color {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        };
+        let mid = lerp_color(black, white, 0.5);
+        assert!(
+            (mid.r - 0.735).abs() < 0.01,
+            "expected linear-light midpoint ~0.735 sRGB, got {}",
+            mid.r
+        );
+
+        let clear_black = Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.0,
+        };
+        let opaque_blue = Color {
+            r: 0.2,
+            g: 0.6,
+            b: 1.0,
+            a: 1.0,
+        };
+        let half = lerp_color(clear_black, opaque_blue, 0.5);
+        assert!((half.a - 0.5).abs() < 1e-4);
+        assert!(
+            (half.b - 1.0).abs() < 1e-3,
+            "transparent black must not darken RGB"
+        );
+    }
+
+    #[test]
+    fn border_placement_mismatch_crossfades_then_settles_to_target() {
+        let mut from = static_decoration(true);
+        from.borders[0].placement = kylver_core::BorderPlacement::Outside;
+        let mut to = static_decoration(true);
+        to.borders[0].placement = kylver_core::BorderPlacement::Inside;
+
+        let mut animator = DecorationAnimator::new();
+        let w = WindowId(42);
+        assert!(animator.set_target(w, from, true));
+        assert!(animator.set_target(w, to.clone(), true));
+        assert!(animator.step(0.05, true));
+
+        let mid = animator.current(w).expect("mid decoration");
+        assert_eq!(
+            mid.borders.len(),
+            2,
+            "placement mismatch should crossfade two layers"
+        );
+
+        for _ in 0..240 {
+            if !animator.step(1.0 / 60.0, true) {
+                break;
+            }
+        }
+        let settled = animator.current(w).expect("settled decoration");
+        assert_eq!(settled.borders.len(), 1);
+        assert_eq!(
+            settled.borders[0].placement,
+            kylver_core::BorderPlacement::Inside
+        );
+    }
+
+    #[test]
+    fn reduced_motion_applies_window_style_target_immediately() {
+        let from = static_decoration(true);
+        let mut to = static_decoration(true);
+        to.borders[0].widths = [6.0; 4];
+
+        let mut animator = DecorationAnimator::new();
+        let w = WindowId(43);
+        assert!(animator.set_target(w, from, false));
+        assert!(animator.set_target(w, to, false));
+        assert!(!animator.is_animating());
+        assert_eq!(
+            animator.current(w).expect("current").borders[0].widths,
+            [6.0; 4]
+        );
     }
 }

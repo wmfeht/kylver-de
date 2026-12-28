@@ -597,6 +597,11 @@ fn focus_with_keyboard_ring(shell: &mut HeadlessHarness) {
 #[test]
 fn group_header_focus_ring_matches_card_corners_in_rounded_and_square_modes() {
     let mut shell = panel();
+    shell
+        .hub()
+        .apply_theme_toml("roundness = 1.0\n")
+        .expect("rounded mode");
+    shell.settle();
     assert!(shell.click_key("luau:kylver.notifications:notif_group_mute:kylver capture"));
     let header_key = shell
         .runtime

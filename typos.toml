@@ -1,3 +1,7 @@
+[default]
+# Photographer credited in the bundled wallpaper credits.
+extend-ignore-re = ['\bFinge Holden\b']
+
 [default.extend-words]
 kylver = "kylver"
 Kylver = "Kylver"

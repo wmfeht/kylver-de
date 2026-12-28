@@ -320,6 +320,7 @@ fn stage_b_subsurfaces_clip_to_window_rounded_corners_without_rounding_interior_
     )
     .expect("init KylverState");
     let mut tokens = state.theme_store.snapshot().tokens.clone();
+    tokens.roundness = 1.0;
     tokens.surface.base = Rgba::from_rgb8(10, 20, 200);
     let _ = state.theme_store.replace(tokens);
 

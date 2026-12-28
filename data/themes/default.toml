@@ -1,4 +1,5 @@
-# Canonical default theme for kylver-de ("kylver" — Arctic Dusk).
+# SPDX-License-Identifier: MIT
+# Canonical default theme for kylver-de ("everfjord" — Arctic Dusk).
 #
 # Modeled on Everforest Dark Medium's low-glare luminosity and contrast ramp,
 # hue-shifted into calm maritime blue-slate tones with arctic twilight accents.
@@ -8,17 +9,17 @@
 # Any subset of keys may be overridden; omitted fields inherit from the active preset.
 
 # Built-in presets:
-#   "kylver" (default), "kylver-dark", "kylver-light",
-#   "tokyo-night", "catppuccin-mocha", "nord", "gruvbox-dark"
-preset = "kylver"
-name = "kylver"
+#   "everfjord" (default), "everforest", "tokyo-night", "kylver-dark",
+#   "catppuccin-mocha", "nord", "gruvbox-dark", "kylver-light", "osaka-jade"
+preset = "everfjord"
+name = "everfjord"
 is_light = false
 
 # Base corner radius (logical px) and parametric roundness multiplier.
 # `roundness` accepts either a float multiplier (0.0..=2.0) or an integer
 # percentage (0..=200), e.g. 0 = square, 1.0 or 100 = default, 2.0 or 200 = pill.
 base_radius = 4.0
-roundness = 1.0
+roundness = 0.0
 
 # Active Luau window decoration pack (e.g. "kylver.default", "kylver.neon", "kylver.minimal").
 decoration = "kylver.default"
@@ -54,6 +55,8 @@ md = 12.0
 lg = 16.0
 xl = 24.0
 bar_height = 30.0
+inner_gap = 10.0
+outer_gap = 12.0
 
 [typography]
 sans = "Inter"
@@ -79,3 +82,143 @@ shadow_spread = -1.0
 shadow_offset_y = 7.0
 glow_blur = 0.0
 glow_spread = 0.0
+glow_enabled = false
+bar_glow = false
+shadow_enabled = true
+bar_shadow = false
+panel_border = true
+bar_border = true
+bar_decoration_effects = false
+shell_inherit_decorations = true
+
+[window_styles_defaults.at_rest]
+use_at_rest = false
+
+[window_styles_defaults.at_rest.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = { token = "border.base" }
+
+[window_styles_defaults.at_rest.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.at_rest.shadow]
+enabled = true
+
+[[window_styles_defaults.at_rest.shadow.layers]]
+color = "#0F1821"
+opacity = 0.24
+blur = 5.0
+spread = -1.0
+offset_x = 0.0
+offset_y = 2.0
+
+[[window_styles_defaults.at_rest.shadow.layers]]
+color = "#0F1821"
+opacity = 0.26
+blur = 22.0
+spread = -1.0
+offset_x = 0.0
+offset_y = 7.0
+
+[window_styles_defaults.focused]
+use_at_rest = false
+
+[window_styles_defaults.focused.border]
+enabled = false
+placement = "outside"
+thickness = 0.0
+opacity = 1.0
+color = { token = "border.accent" }
+
+[window_styles_defaults.focused.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.focused.shadow]
+enabled = true
+
+[[window_styles_defaults.focused.shadow.layers]]
+color = "#101C26"
+opacity = 0.65
+blur = 5.0
+spread = 1.0
+offset_x = 0.0
+offset_y = 2.0
+
+[[window_styles_defaults.focused.shadow.layers]]
+color = "#101C26"
+opacity = 0.45
+blur = 22.0
+spread = 2.0
+offset_x = 0.0
+offset_y = 8.0
+
+[window_styles_defaults.dragging]
+use_at_rest = false
+
+[window_styles_defaults.dragging.border]
+enabled = true
+placement = "outside"
+thickness = 2.0
+opacity = 1.0
+color = { token = "text.warning" }
+
+[window_styles_defaults.dragging.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.dragging.shadow]
+enabled = true
+
+[[window_styles_defaults.dragging.shadow.layers]]
+color = "#0F1821"
+opacity = 0.3
+blur = 9.0
+spread = -1.0
+offset_x = 0.0
+offset_y = 4.0
+
+[[window_styles_defaults.dragging.shadow.layers]]
+color = "#0F1821"
+opacity = 0.38
+blur = 32.0
+spread = -3.0
+offset_x = 0.0
+offset_y = 14.0
+
+[window_styles_defaults.moving]
+use_at_rest = false
+
+[window_styles_defaults.moving.border]
+enabled = true
+placement = "outside"
+thickness = 1.0
+opacity = 1.0
+color = { token = "text.muted" }
+
+[window_styles_defaults.moving.glow]
+enabled = false
+layers = []
+
+[window_styles_defaults.moving.shadow]
+enabled = true
+
+[[window_styles_defaults.moving.shadow.layers]]
+color = "#0F1821"
+opacity = 0.18
+blur = 4.0
+spread = -1.0
+offset_x = 0.0
+offset_y = 1.0
+
+[[window_styles_defaults.moving.shadow.layers]]
+color = "#0F1821"
+opacity = 0.18
+blur = 12.0
+spread = -1.0
+offset_x = 0.0
+offset_y = 4.0

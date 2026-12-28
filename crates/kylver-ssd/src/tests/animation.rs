@@ -6,7 +6,7 @@ use kylver_core::{GlowLayerSpec, GlowPlacement, GlowPulseSpec};
 #[test]
 fn focus_swaps_borders_immediately_and_reverses_the_visible_glow() {
     let tokens = SemanticTokens::dark_default();
-    let mut set = CompiledDecorationSet::builtin_default();
+    let mut set = glow_focus_decoration_set();
     let mut engine = SsdEngine::new(&tokens, 1);
 
     let mut ctx = WindowDecorationContext {
@@ -15,7 +15,7 @@ fn focus_swaps_borders_immediately_and_reverses_the_visible_glow() {
         ..WindowDecorationContext::default()
     };
     engine.update_window(&mut set, &ctx, &tokens, 1);
-    let (idle, active) = focus_targets();
+    let (idle, active) = focus_targets_for(&set);
     let id = ctx.window_id;
 
     ctx.focused = true;
@@ -46,7 +46,7 @@ fn focus_swaps_borders_immediately_and_reverses_the_visible_glow() {
 #[test]
 fn focus_fade_finishes_while_the_floating_shadow_keeps_moving() {
     let tokens = SemanticTokens::dark_default();
-    let mut set = CompiledDecorationSet::builtin_default();
+    let mut set = glow_focus_decoration_set();
     let mut engine = SsdEngine::new(&tokens, 1);
     let mut ctx = WindowDecorationContext::default();
     let id = ctx.window_id;
@@ -63,7 +63,7 @@ fn focus_fade_finishes_while_the_floating_shadow_keeps_moving() {
 
     ctx.focused = true;
     engine.update_window(&mut set, &ctx, &tokens, 1);
-    let active = focus_targets().1;
+    let active = focus_targets_for(&set).1;
     assert!(engine.tick(0.090, true));
     let current = engine.animator.current(id).expect("focused");
     assert_eq!(current.borders, active.borders);
@@ -83,7 +83,7 @@ fn focus_fade_finishes_while_the_floating_shadow_keeps_moving() {
 #[test]
 fn border_only_focus_settles_immediately_but_grabbing_still_uses_the_spring() {
     let tokens = SemanticTokens::dark_default();
-    let mut set = CompiledDecorationSet::builtin_default();
+    let mut set = glow_focus_decoration_set();
     let mut engine = SsdEngine::new(&tokens, 1);
     let mut ctx = WindowDecorationContext::default();
     for rule in &mut set.rules {
@@ -93,7 +93,7 @@ fn border_only_focus_settles_immediately_but_grabbing_still_uses_the_spring() {
     ctx.focused = true;
     engine.update_window(&mut set, &ctx, &tokens, 1);
     assert!(!engine.is_animating());
-    let border = focus_targets().1.borders;
+    let border = focus_targets_for(&set).1.borders;
     let current = engine.animator.current(ctx.window_id).expect("focused");
     assert_eq!(current.borders, border);
 
@@ -221,10 +221,46 @@ fn assert_pruning(animator: &mut DecorationAnimator) {
     assert!(animator.current(WindowId(2)).is_none());
 }
 
+fn glow_focus_decoration_set() -> CompiledDecorationSet {
+    let mut set = CompiledDecorationSet::builtin_default();
+    for rule in &mut set.rules {
+        if rule.when.focused == Some(true) {
+            rule.patch.borders = Some(vec![BorderLayerSpec {
+                widths: BorderWidths::Uniform(2.0),
+                paint: BorderPaint::Solid(ColorRef::token("border.accent")),
+                ..BorderLayerSpec::default()
+            }]);
+            rule.patch.shadows = None;
+            rule.patch.glows = Some(vec![
+                GlowLayerSpec {
+                    placement: GlowPlacement::Outer,
+                    blur: 14.0,
+                    spread: 1.0,
+                    color: ColorRef::token("border.accent"),
+                    opacity: 0.28,
+                    ..GlowLayerSpec::default()
+                },
+                GlowLayerSpec {
+                    placement: GlowPlacement::Inner,
+                    blur: 6.0,
+                    spread: 0.0,
+                    color: ColorRef::token("border.accent"),
+                    opacity: 0.16,
+                    ..GlowLayerSpec::default()
+                },
+            ]);
+        }
+    }
+    set
+}
+
 fn focus_targets() -> (ResolvedDecoration, ResolvedDecoration) {
+    focus_targets_for(&CompiledDecorationSet::builtin_default())
+}
+
+fn focus_targets_for(set: &CompiledDecorationSet) -> (ResolvedDecoration, ResolvedDecoration) {
     let tokens = SemanticTokens::dark_default();
     let look = KylverLook::from_tokens(&tokens);
-    let set = CompiledDecorationSet::builtin_default();
 
     let unfocused = resolve_spec(
         &set.evaluate(&WindowDecorationContext {

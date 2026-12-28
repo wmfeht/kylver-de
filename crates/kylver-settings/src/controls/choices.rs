@@ -60,7 +60,13 @@ impl Menu<'_> {
         let (fill, border, ink) = if disabled {
             (c.surface_disabled, c.border_disabled, c.text_muted)
         } else if is_open {
-            (look.fill.highlight, c.border_active, c.text_accent)
+            let open_ink = crate::controls::readable_body_ink(
+                look,
+                c.bg_base,
+                look.fill.highlight,
+                c.text_strong,
+            );
+            (look.fill.highlight, c.border_active, open_ink)
         } else {
             (look.fill.muted, control_border(look), c.text_base)
         };
@@ -71,7 +77,7 @@ impl Menu<'_> {
             .label(self.title.clone())
             .description(current.clone())
             .checked(is_open)
-            .min_w(160.0)
+            .min_w(self.width.unwrap_or(160.0))
             .min_h(32.0)
             .px(12.0)
             .py(6.0)

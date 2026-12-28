@@ -36,6 +36,7 @@ mod appearance;
 mod bar;
 pub(crate) use bar::builtin_bar_widget_label;
 mod bluetooth;
+mod color_picker;
 mod devices;
 mod displays;
 mod extensions;
@@ -48,6 +49,11 @@ mod network;
 mod poll;
 mod rules;
 mod sync;
+mod theme_ownership;
+mod window_styles;
+pub use color_picker::{ColorLayerTarget, CustomColorPickerState, hsv_to_rgb, rgb_to_hsv};
+pub use theme_ownership::{CloneThemeModalState, ResetStockModalState, ThemeOwnershipUiState};
+pub use window_styles::WindowStylesUiState;
 mod system;
 
 pub use bluetooth::{
@@ -122,6 +128,9 @@ pub(crate) struct NavState {
     pub(crate) revealed_row_key: Option<String>,
     pub(crate) expanded_disclosures: BTreeSet<String>,
     pub(crate) collapsed_search_disclosures: BTreeMap<String, u64>,
+    pub(crate) collapsed_sync_search: Option<u64>,
+    pub(crate) collapsed_extension_search: Option<u64>,
+    pub(crate) collapsed_layout_search: Option<u64>,
     pub(crate) keybind_search: KeybindSearchState,
 }
 
@@ -228,7 +237,6 @@ pub struct SettingsState {
     pub sync_global_tone: ThemeTone,
     pub sync_targets: Vec<SyncPluginDescriptor>,
     pub selected_sync_target: Option<String>,
-    pub(crate) collapsed_sync_search: Option<u64>,
     pub sync_preview: Option<SyncPreviewReport>,
     pub sync_preview_modal_open: bool,
     pub expanded_sync_diffs: BTreeSet<(String, usize)>,
@@ -248,13 +256,13 @@ pub struct SettingsState {
     pub(crate) recording_generation: u64,
     pub(crate) pending_recording_cancel: Option<u64>,
     pub selected_extension_id: Option<String>,
-    pub(crate) collapsed_extension_search: Option<u64>,
     pub selected_layout_id: Option<String>,
-    pub(crate) collapsed_layout_search: Option<u64>,
     pub expanded_tracebacks: BTreeSet<String>,
     pub confirm_reset_all: bool,
     pub reset_selection: ResetSelection,
     pub confirm_reset_bar: bool,
+    pub window_styles_ui: WindowStylesUiState,
+    pub theme_ownership_ui: ThemeOwnershipUiState,
 
     pub selected_display_connector: Option<String>,
     pub display_draft_outputs: Vec<OutputSummary>,
@@ -373,7 +381,6 @@ impl SettingsState {
             sync_global_tone: ThemeTone::Default,
             sync_targets: Vec::new(),
             selected_sync_target: None,
-            collapsed_sync_search: None,
             sync_preview: None,
             sync_preview_modal_open: false,
             expanded_sync_diffs: BTreeSet::new(),
@@ -392,13 +399,13 @@ impl SettingsState {
             recording_generation: 0,
             pending_recording_cancel: None,
             selected_extension_id: None,
-            collapsed_extension_search: None,
             selected_layout_id: None,
-            collapsed_layout_search: None,
             expanded_tracebacks: BTreeSet::new(),
             confirm_reset_all: false,
             reset_selection: ResetSelection::default(),
             confirm_reset_bar: false,
+            window_styles_ui: WindowStylesUiState::default(),
+            theme_ownership_ui: ThemeOwnershipUiState::default(),
             selected_display_connector: None,
             display_draft_outputs: Vec::new(),
             display_revert_pending: None,
@@ -469,28 +476,52 @@ impl SettingsState {
         }
         self.navigate_to(target.page);
         self.nav.rail.pending_scroll = true;
-        if target.page == SettingsPage::Displays {
-            if let Some(conn) = target.connector.as_deref()
-                && self.displays.outputs.iter().any(|o| o.name == conn)
-            {
-                self.select_display(conn);
-            } else if target.section.as_deref() == Some("hdr")
-                && let Some(first_hdr) = self
-                    .displays
-                    .outputs
-                    .iter()
-                    .find(|o| o.hdr_capable)
-                    .map(|o| o.name.clone())
-            {
-                self.select_display(&first_hdr);
-            }
+        if target.page == SettingsPage::Windows {
+            self.apply_windows_page_target(target);
+        } else if target.page == SettingsPage::Displays {
+            self.apply_displays_page_target(target);
         }
-        self.pending_scroll_target = target
-            .section
-            .as_deref()
-            .and_then(navigation::scroll_key_for_section);
+        self.pending_scroll_target =
+            if self.page == SettingsPage::Windows && self.window_styles_ui.editor_open {
+                None
+            } else {
+                target
+                    .section
+                    .as_deref()
+                    .and_then(navigation::scroll_key_for_section)
+            };
         if self.pending_scroll_target.is_some() {
             self.nav.page_scroll.pending_offset = None;
+        }
+    }
+
+    fn apply_windows_page_target(&mut self, target: &PageTarget) {
+        if matches!(target.section.as_deref(), Some("styles" | "window-styles")) {
+            let style_state = target
+                .connector
+                .as_deref()
+                .and_then(kylver_tokens::WindowStyleState::from_slug)
+                .unwrap_or(kylver_tokens::WindowStyleState::Dragging);
+            self.open_window_styles_editor(style_state);
+        } else {
+            self.window_styles_ui.editor_open = false;
+        }
+    }
+
+    fn apply_displays_page_target(&mut self, target: &PageTarget) {
+        if let Some(conn) = target.connector.as_deref()
+            && self.displays.outputs.iter().any(|o| o.name == conn)
+        {
+            self.select_display(conn);
+        } else if target.section.as_deref() == Some("hdr")
+            && let Some(first_hdr) = self
+                .displays
+                .outputs
+                .iter()
+                .find(|o| o.hdr_capable)
+                .map(|o| o.name.clone())
+        {
+            self.select_display(&first_hdr);
         }
     }
 
@@ -576,6 +607,10 @@ impl SettingsState {
             self.nav.rail.pending_scroll = true;
         }
         self.open_choice = None;
+        self.window_styles_ui.editor_open = false;
+        self.window_styles_ui.custom_color_modal = None;
+        self.theme_ownership_ui.reset_modal = None;
+        self.theme_ownership_ui.clone_modal = None;
         self.recording_keybind = None;
         self.nav.keybind_search.recording = false;
         self.confirm_reset_all = false;
@@ -764,6 +799,10 @@ impl SettingsState {
 
     pub fn close(&mut self, tx: &mut Tx) {
         self.open_choice = None;
+        self.window_styles_ui.editor_open = false;
+        self.window_styles_ui.custom_color_modal = None;
+        self.theme_ownership_ui.reset_modal = None;
+        self.theme_ownership_ui.clone_modal = None;
         self.recording_keybind = None;
         self.nav.keybind_search.recording = false;
         let _ = self.cancel_active_drag();

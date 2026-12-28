@@ -176,6 +176,46 @@ impl ServiceHub {
         self.inner.remove_user_theme(slug)
     }
 
+    pub fn save_theme_patch(
+        &self,
+        patch: &kylver_tokens::ThemeOverride,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.inner.theme.save_theme_patch(patch)?;
+        let published = self.inner.apply_theme(next);
+        self.inner.refresh_launcher_themes();
+        Ok(published)
+    }
+
+    pub fn save_window_styles(
+        &self,
+        styles: &kylver_tokens::WindowStylesOverride,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.inner.theme.save_window_styles(styles)?;
+        let published = self.inner.apply_theme(next);
+        self.inner.refresh_launcher_themes();
+        Ok(published)
+    }
+
+    pub fn reset_theme_to_stock(&self, slug: &str) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.inner.theme.reset_theme_to_stock(slug)?;
+        let published = self.inner.apply_theme(next);
+        self.inner.refresh_launcher_themes();
+        let _ = self.inner.refresh_wallpaper_catalog();
+        Ok(published)
+    }
+
+    pub fn clone_theme(
+        &self,
+        source_slug: &str,
+        new_name: &str,
+    ) -> Result<(String, ThemeSnapshot), ServiceError> {
+        let (slug, next) = self.inner.theme.clone_theme(source_slug, new_name)?;
+        let published = self.inner.apply_theme(next);
+        self.inner.refresh_launcher_themes();
+        let _ = self.inner.refresh_wallpaper_catalog();
+        Ok((slug, published))
+    }
+
     #[must_use]
     pub fn list_wallpapers(
         &self,

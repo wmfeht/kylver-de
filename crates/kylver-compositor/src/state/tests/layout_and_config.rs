@@ -4,6 +4,7 @@ use super::*;
 
 mod focus_stress;
 mod fractional_scale;
+mod moving_state;
 mod session;
 mod snapshots;
 

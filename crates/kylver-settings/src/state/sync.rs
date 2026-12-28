@@ -54,7 +54,7 @@ impl SettingsState {
     }
 
     pub fn select_sync_target(&mut self, id: &str) {
-        self.collapsed_sync_search = None;
+        self.nav.collapsed_sync_search = None;
         if self.selected_sync_target.as_deref() != Some(id) {
             self.sync_write_confirm = None;
         }

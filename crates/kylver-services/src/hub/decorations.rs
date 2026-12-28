@@ -14,7 +14,7 @@ pub struct ShellDecorationSnapshot {
 
 impl Default for ShellDecorationSnapshot {
     fn default() -> Self {
-        let ctx = shell_decoration_context(false);
+        let ctx = shell_decoration_context(false, true);
         let spec = kylver_core::CompiledDecorationSet::builtin_default().evaluate(&ctx);
         Self {
             pack_id: kylver_tokens::DEFAULT_DECORATION_ID.to_owned(),
@@ -24,9 +24,12 @@ impl Default for ShellDecorationSnapshot {
     }
 }
 
-fn shell_decoration_context(is_light: bool) -> kylver_core::WindowDecorationContext<'static> {
+fn shell_decoration_context(
+    is_light: bool,
+    focused: bool,
+) -> kylver_core::WindowDecorationContext<'static> {
     kylver_core::WindowDecorationContext {
-        focused: true,
+        focused,
         is_light,
         decoration_style: kylver_core::DecorationStyle::TilingBorder,
         app_id: "kylver-shell",
@@ -37,19 +40,22 @@ fn shell_decoration_context(is_light: bool) -> kylver_core::WindowDecorationCont
 
 pub(super) fn evaluate_shell_decoration(
     registry: &mut kylver_luau::DecorationPluginRegistry,
-    requested_id: &str,
+    tokens: &SemanticTokens,
     theme_revision: u64,
-    is_light: bool,
 ) -> ShellDecorationSnapshot {
     use kylver_core::DecorationProvider as _;
 
+    let requested_id = tokens.decoration.as_str();
     let missing =
         requested_id != registry.active_id() && registry.resolve_id(requested_id).is_none();
     if missing && !registry.roots().is_empty() {
         registry.rescan_and_reload();
     }
     let _ = registry.sync_from_theme(requested_id);
-    let ctx = shell_decoration_context(is_light);
+    let focused = !tokens
+        .window_styles
+        .is_using_at_rest(kylver_tokens::WindowStyleState::Focused);
+    let ctx = shell_decoration_context(tokens.is_light, focused);
     let spec = registry.resolve(&ctx, theme_revision);
     ShellDecorationSnapshot {
         pack_id: registry.active_id().to_owned(),
@@ -72,7 +78,7 @@ pub fn resolve_shell_decoration_from_roots(
 ) -> ShellDecorationSnapshot {
     let mut registry =
         kylver_luau::DecorationPluginRegistry::discover(roots, Some(tokens.decoration.as_str()));
-    evaluate_shell_decoration(&mut registry, &tokens.decoration, 1, tokens.is_light)
+    evaluate_shell_decoration(&mut registry, tokens, 1)
 }
 
 impl ServiceHubInner {
@@ -84,12 +90,7 @@ impl ServiceHubInner {
             .decorations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        evaluate_shell_decoration(
-            &mut reg,
-            &theme.tokens.decoration,
-            theme.revision,
-            theme.tokens.is_light,
-        )
+        evaluate_shell_decoration(&mut reg, &theme.tokens, theme.revision)
     }
 
     pub(super) fn reload_decorations(&self) -> ShellDecorationSnapshot {
@@ -100,12 +101,7 @@ impl ServiceHubInner {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             reg.rescan_and_reload();
-            evaluate_shell_decoration(
-                &mut reg,
-                &theme.tokens.decoration,
-                theme.revision,
-                theme.tokens.is_light,
-            )
+            evaluate_shell_decoration(&mut reg, &theme.tokens, theme.revision)
         };
         self.mutate_slice(ServiceSlice::Theme, |snap| {
             if decoration_content_changed(&snap.decoration, &next_dec) {

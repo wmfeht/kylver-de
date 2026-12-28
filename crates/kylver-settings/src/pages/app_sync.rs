@@ -297,7 +297,7 @@ impl Sections<'_> {
             targets.iter().map(|target| target.id.as_str()),
             state.selected_sync_target.as_deref(),
             &state.search_query,
-            state.collapsed_sync_search,
+            state.nav.collapsed_sync_search,
         );
         for category in CATEGORY_ORDER {
             let rows = targets

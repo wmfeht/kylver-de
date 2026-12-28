@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook, bounded_scroll_with_bar, to_rune_color};
-use kylver_services::EditorTarget;
+use kylver_services::{EditorTarget, ThemeOwnership};
 use kylver_tokens::{
     SemanticTokens, SurfaceEffectsOverride, WallpaperFit, WallpaperMode, format_wallpaper_label,
 };
@@ -13,8 +13,8 @@ use rune::{Align, Color, Cursor, El, ScrollSpec, Tx, col, el, row, text};
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, RowSpec, action_button, badge_pill,
     body_font, card_surface, choice_menu, group_card, icon_button, option_row, panel_border,
-    row_desc_font, row_title_font, search_field, section_heading_font, segmented_toggles,
-    segmented_toggles_owned, settings_bar_look, switch_row,
+    readable_body_ink, row_desc_font, row_title_font, search_field, section_heading_font,
+    segmented_toggles, segmented_toggles_owned, settings_bar_look, switch_row,
 };
 
 use crate::host::{ThemeCatalogEntry, format_theme_display_name};
@@ -51,8 +51,8 @@ const DECORATION_META: SearchMeta = SearchMeta::new(
 const SHELL_INHERIT_META: SearchMeta = SearchMeta::new(
     "shell-inherit-decorations",
     "Apply decorations to shell surfaces",
-    "Inherit borders, glow, and drop shadow from the active window decoration pack on Start Menu, plugin popups, modals, HUDs, notifications, and floating bars.",
-    "window decoration pack inherit shell surfaces panels popups modals hud start menu notifications floating bar borders glow shadow",
+    "Use the Focused border, glow and shadow for bar widgets, panels, menus and notifications.",
+    "window decoration pack inherit shell surfaces panels popups modals hud start menu notifications floating bar borders glow shadow focused",
 );
 const BAR_DECORATION_META: SearchMeta = SearchMeta::new(
     "appearance-bar-decoration-effects",
@@ -206,31 +206,146 @@ fn theme_variant(state: &SettingsState, look: &KylverLook) -> El {
 
 fn current_theme(state: &SettingsState, look: &KylverLook) -> El {
     let tokens = &state.theme_snapshot.tokens;
-    let display_name = format_theme_display_name(&state.theme_snapshot.active_preset);
-    let theme_path = state.diagnostics.theme_path.clone();
-    let preview = row()
-        .gap(look.space.md)
-        .flex_wrap()
+    let active_slug = state.theme_snapshot.active_preset.clone();
+    let entry = state.theme_catalog.iter().find(|e| e.slug == active_slug);
+    let display_name = entry
+        .map(|e| e.name.clone())
+        .unwrap_or_else(|| format_theme_display_name(&active_slug));
+    let ownership = entry.map_or(ThemeOwnership::Stock, |e| e.ownership);
+    let cloned_from = entry.and_then(|e| e.cloned_from.as_deref());
+    let subtitle = current_theme_subtitle(ownership, &display_name, cloned_from);
+    let theme_path = entry
+        .and_then(|e| e.path.clone())
+        .unwrap_or_else(|| state.diagnostics.theme_path.clone());
+
+    row()
+        .key("settings-row-current-theme")
+        .w_full()
         .min_w(0.0)
-        .max_w_full()
+        .px(18.0)
+        .py(18.0)
+        .gap(14.0)
+        .flex_wrap()
         .items_center()
-        .child(tokens_swatch(look, tokens, false))
+        .child(current_theme_identity(
+            look,
+            tokens,
+            (&display_name, ownership, &subtitle),
+        ))
+        .child(current_theme_actions(
+            look,
+            &active_slug,
+            ownership,
+            theme_path,
+        ))
+}
+
+fn current_theme_subtitle(
+    ownership: ThemeOwnership,
+    display_name: &str,
+    cloned_from: Option<&str>,
+) -> String {
+    match ownership {
+        ThemeOwnership::Stock => {
+            "Your first edit saves a complete personal copy. The original stays unchanged."
+                .to_owned()
+        }
+        ThemeOwnership::Modified => {
+            format!("You're using your copy of {display_name}. Future edits are saved here.")
+        }
+        ThemeOwnership::Custom => match cloned_from {
+            Some(src) => format!("Your independent copy of {src} includes all bundled wallpapers."),
+            None => "Your custom theme configuration.".to_owned(),
+        },
+    }
+}
+
+fn current_theme_identity(
+    look: &KylverLook,
+    tokens: &SemanticTokens,
+    meta: (&str, ThemeOwnership, &str),
+) -> El {
+    let (display_name, ownership, subtitle) = meta;
+    let c = &look.kit.c;
+    let name_font = crate::controls::scaled_font(
+        look,
+        rune::TextStyle {
+            size: 16.5,
+            weight: 700.0,
+            ..body_font(look)
+        },
+    );
+    let title_row = row()
+        .gap(10.0)
+        .items_center()
+        .flex_wrap()
         .child(
-            text(display_name)
-                .font(body_font(look))
-                .color(look.kit.c.text_base),
+            text(display_name.to_owned())
+                .font(name_font)
+                .color(c.text_strong),
         )
+        .child(
+            text(ownership.label())
+                .font(row_title_font(look))
+                .color(c.text_accent),
+        );
+
+    row()
+        .grow(1.0)
+        .min_w(220.0)
+        .gap(16.0)
+        .items_center()
+        .child(tokens_swatch(look, tokens, true))
+        .child(
+            col().grow(1.0).min_w(0.0).gap(4.0).child(title_row).child(
+                text(subtitle.to_owned())
+                    .font(row_desc_font(look))
+                    .color(c.text_base)
+                    .wrap(),
+            ),
+        )
+}
+
+fn current_theme_actions(
+    look: &KylverLook,
+    active_slug: &str,
+    ownership: ThemeOwnership,
+    theme_path: std::path::PathBuf,
+) -> El {
+    let mut actions = row().gap(8.0).items_center().flex_wrap();
+    if ownership == ThemeOwnership::Modified {
+        let slug_reset = active_slug.to_owned();
+        actions = actions.child(action_button(
+            look,
+            "appearance-reset-to-stock".to_owned(),
+            "Reset to stock...",
+            None,
+            false,
+            false,
+            move |s, tx| s.open_reset_stock_modal(&slug_reset, tx),
+        ));
+    }
+    let slug_clone = active_slug.to_owned();
+    actions
+        .child(action_button(
+            look,
+            "appearance-clone-theme".to_owned(),
+            "Clone theme...",
+            None,
+            false,
+            false,
+            move |s, tx| s.open_clone_theme_modal(&slug_clone, tx),
+        ))
         .child(icon_button(
             look,
             "appearance-edit-theme-toml".to_owned(),
-            "Edit theme.toml",
+            "Open theme file",
             IconName::ExternalLink,
             false,
             move |s, _| {
                 s.open_in_editor(&EditorTarget::File(theme_path.clone()));
             },
-        ));
-    option_row(look, CURRENT_THEME_META.row_spec(), preview)
+        ))
 }
 
 fn wallpaper_fit(look: &KylverLook, fit: WallpaperFit) -> El {
@@ -824,43 +939,21 @@ fn theme_card(look: &KylverLook, entry: &ThemeCatalogEntry, selected: bool) -> E
     let kit = &look.kit;
     let c = &kit.c;
     let slug = entry.slug.clone();
-    let kind_text = if entry.is_light { "LIGHT" } else { "DARK" };
     let fill = if selected {
         kit.alpha(c.bg_accent, 0.10)
     } else {
         Color::TRANSPARENT
     };
 
-    let mut right = row().gap(10.0).items_center();
-    if entry.is_custom {
-        right = right.child(badge_pill(look, "Custom", BadgeTone::Accent));
-        if let Some(custom_path) = entry.path.clone() {
-            right = right.child(icon_button(
-                look,
-                format!("settings-theme-edit-{}", entry.slug),
-                format!("Edit {}", entry.name),
-                IconName::ExternalLink,
-                false,
-                move |s, _| {
-                    s.open_theme_in_editor(&custom_path);
-                },
-            ));
-        }
-    }
-    right = right.child(
-        text(kind_text)
-            .font(row_desc_font(look))
-            .color(c.text_muted)
-            .a11y_hidden(),
-    );
-    if selected {
-        right = right.child(look.icon_el(IconName::Check, 14.0, c.icon_accent));
-    }
-
+    let tone_label = if entry.is_light { "Light" } else { "Dark" };
     row()
         .key(format!("settings-theme-card-{}", entry.slug))
         .role("button")
-        .label(entry.name.clone())
+        .label(format!(
+            "{}, {}, {tone_label}",
+            entry.name,
+            entry.ownership.label()
+        ))
         .checked(selected)
         .w_full()
         .px(18.0)
@@ -878,14 +971,63 @@ fn theme_card(look: &KylverLook, entry: &ThemeCatalogEntry, selected: bool) -> E
             s.set_theme_preset(&slug, tx);
         })
         .child(tokens_swatch(look, &entry.tokens, selected))
-        .child(
-            text(entry.name.clone())
-                .font(row_title_font(look))
-                .color(c.text_base)
-                .grow(1.0)
+        .child(theme_card_title_group(look, entry, selected))
+        .child(theme_card_trailing(look, entry, selected))
+}
+
+fn theme_card_title_group(look: &KylverLook, entry: &ThemeCatalogEntry, selected: bool) -> El {
+    let c = &look.kit.c;
+    let ownership_label = match entry.ownership {
+        ThemeOwnership::Stock if selected => Some("Stock"),
+        ThemeOwnership::Modified => Some("Modified"),
+        ThemeOwnership::Custom => Some("Custom"),
+        ThemeOwnership::Stock => None,
+    };
+    let mut title_group = row().grow(1.0).min_w(0.0).gap(10.0).items_center().child(
+        text(entry.name.clone())
+            .font(row_title_font(look))
+            .color(if selected { c.text_strong } else { c.text_base })
+            .a11y_hidden(),
+    );
+    if let Some(tag) = ownership_label {
+        let preferred = if selected { c.text_base } else { c.text_muted };
+        let tag_ink = readable_body_ink(look, c.bg_base, card_surface(look), preferred);
+        title_group = title_group.child(
+            text(tag)
+                .font(row_desc_font(look))
+                .color(tag_ink)
                 .a11y_hidden(),
-        )
-        .child(right)
+        );
+    }
+    title_group
+}
+
+fn theme_card_trailing(look: &KylverLook, entry: &ThemeCatalogEntry, selected: bool) -> El {
+    let c = &look.kit.c;
+    let kind_text = if entry.is_light { "LIGHT" } else { "DARK" };
+    let mut right = row().gap(10.0).items_center();
+    if entry.ownership != ThemeOwnership::Stock
+        && let Some(custom_path) = entry.path.clone()
+    {
+        right = right.child(icon_button(
+            look,
+            format!("settings-theme-edit-{}", entry.slug),
+            format!("Edit {}", entry.name),
+            IconName::ExternalLink,
+            false,
+            move |s, _| s.open_theme_in_editor(&custom_path),
+        ));
+    }
+    right = right.child(
+        text(kind_text)
+            .font(row_desc_font(look))
+            .color(c.text_muted)
+            .a11y_hidden(),
+    );
+    if selected {
+        right = right.child(look.icon_el(IconName::Check, 14.0, c.icon_accent));
+    }
+    right
 }
 
 fn tokens_swatch(look: &KylverLook, tokens: &SemanticTokens, selected: bool) -> El {

@@ -267,7 +267,8 @@ fn inline_preview_reflects_anchor_positions_and_card_width() {
 #[test]
 fn inline_preview_reflects_theme_and_stays_visible_under_suppressions() {
     let (host, mut rt) = open_page_at_size(SettingsPage::Notifications, (SETTINGS_WIDTH, 1200.0));
-    let _ = rt.update_state(|s, _| {
+    let _ = rt.update_state(|s, tx| {
+        s.set_theme_preset("tokyo-night", tx);
         s.set_dnd(true);
         let mut cfg = s.shell_config.notifications.clone();
         cfg.muted_apps.push("Kylver".to_owned());
@@ -488,7 +489,8 @@ fn history_limit_preserved_across_persistence_toggle_and_timeouts_update() {
 #[test]
 fn muted_apps_unmute_preserves_dnd_and_empty_state_navigates_to_notification_center() {
     let (_host, mut rt) = open_page_at_size(SettingsPage::Notifications, (1440.0, 900.0));
-    let _ = rt.update_state(|s, _| {
+    let _ = rt.update_state(|s, tx| {
+        s.set_theme_preset("tokyo-night", tx);
         s.set_dnd(true);
         let mut cfg = s.shell_config.notifications.clone();
         cfg.muted_apps = vec!["Element".to_owned()];
@@ -520,7 +522,8 @@ fn muted_apps_unmute_preserves_dnd_and_empty_state_navigates_to_notification_cen
 #[test]
 fn position_and_preview_side_by_side_at_1440_and_stacked_below_880_and_square_mode() {
     let (_host, mut rt) = open_page_at_size(SettingsPage::Notifications, (1440.0, 900.0));
-    let _ = rt.update_state(|s, _| {
+    let _ = rt.update_state(|s, tx| {
+        s.set_theme_preset("tokyo-night", tx);
         s.set_dnd(true);
         let mut cfg = s.shell_config.notifications.clone();
         cfg.persist_history = true;

@@ -94,8 +94,7 @@ impl SettingsState {
         if self.cancel_active_drag() || self.dismiss_popover(tx) {
             return;
         }
-        if self.display_revert_pending.is_some() {
-            self.revert_display_changes();
+        if self.dismiss_modal_dialog(tx) {
             return;
         }
         if self.open_choice.is_some() {
@@ -106,6 +105,26 @@ impl SettingsState {
             return;
         }
         self.dismiss_inline_form_or_close(tx);
+    }
+
+    fn dismiss_modal_dialog(&mut self, tx: &mut Tx) -> bool {
+        if self.display_revert_pending.is_some() {
+            self.revert_display_changes();
+            return true;
+        }
+        if self.window_styles_ui.custom_color_modal.is_some() {
+            self.close_custom_color_picker(tx);
+            return true;
+        }
+        if self.theme_ownership_ui.reset_modal.is_some() {
+            self.cancel_reset_stock_modal(tx);
+            return true;
+        }
+        if self.theme_ownership_ui.clone_modal.is_some() {
+            self.cancel_clone_theme_modal(tx);
+            return true;
+        }
+        false
     }
 
     fn dismiss_sync_prompt(&mut self) -> bool {
@@ -164,17 +183,26 @@ impl SettingsState {
             self.clear_search_and_refocus(tx);
             return;
         }
-        if self.page == crate::state::SettingsPage::Startup && self.startup.add_open {
-            self.hide_startup_add_form();
+        if self.dismiss_open_subview(tx) {
             return;
         }
-        if self.return_to_link(tx) {
-            return;
-        }
-        if self.return_to_search(tx) {
+        if self.return_to_link(tx) || self.return_to_search(tx) {
             return;
         }
         self.close(tx);
+    }
+
+    fn dismiss_open_subview(&mut self, tx: &mut Tx) -> bool {
+        if self.page == crate::state::SettingsPage::Startup && self.startup.add_open {
+            self.hide_startup_add_form();
+            return true;
+        }
+        if self.page == crate::state::SettingsPage::Windows && self.window_styles_ui.editor_open {
+            self.close_window_styles_editor();
+            tx.focus("windows-open-styles-editor", true);
+            return true;
+        }
+        false
     }
 
     fn dismiss_popover(&mut self, tx: &mut Tx) -> bool {

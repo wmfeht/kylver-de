@@ -18,6 +18,7 @@ impl ThemeOverride {
         self.apply_wallpaper(tokens);
         self.apply_colors(tokens);
         self.apply_layout_and_effects(tokens);
+        self.apply_window_styles_and_origin(tokens);
         if let Some(ansi) = &self.ansi
             && ansi.has_any()
         {
@@ -77,6 +78,17 @@ impl ThemeOverride {
         }
     }
 
+    fn apply_window_styles_and_origin(&self, tokens: &mut SemanticTokens) {
+        if let Some(defaults) = &self.window_styles_defaults {
+            tokens.window_styles.defaults = defaults.clone().normalized();
+        }
+        if let Some(patch) = &self.window_styles {
+            tokens.window_styles.overrides.merge_from(patch);
+        }
+        set_optional_nonempty(&mut tokens.origin_stock, self.origin_stock.as_deref());
+        set_optional_nonempty(&mut tokens.cloned_from, self.cloned_from.as_deref());
+    }
+
     fn apply_external(&self, tokens: &mut SemanticTokens) {
         for (target, hints) in &self.external {
             let target_key = target.trim();
@@ -95,6 +107,13 @@ impl ThemeOverride {
 fn set_nonempty(field: &mut String, value: Option<&str>) {
     if let Some(trimmed) = value.map(str::trim).filter(|v| !v.is_empty()) {
         *field = trimmed.to_owned();
+    }
+}
+
+fn set_optional_nonempty(field: &mut Option<String>, value: Option<&str>) {
+    if let Some(raw) = value {
+        let trimmed = raw.trim();
+        *field = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     }
 }
 

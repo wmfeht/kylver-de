@@ -19,8 +19,13 @@ use crate::search_results::{HitSpec, SearchResult, on_off, stepper_focus_key};
 use crate::state::{SettingsPage, SettingsState};
 
 mod preview;
+mod styles_color_picker;
+mod styles_editor;
+mod styles_preview;
 
-pub const SEARCH_KEYWORDS: &str = "windows workspaces tiling window layout layouts master dwindle scroll floating spacing gaps inner gap outer gap gapless margin padding workspace count slots number linked independent monitor switching sync extensions";
+pub use styles_color_picker::custom_color_modal;
+
+pub const SEARCH_KEYWORDS: &str = "windows workspaces tiling window layout layouts master dwindle scroll floating spacing gaps inner gap outer gap gapless margin padding workspace count slots number linked independent monitor switching sync extensions window styles border glow shadow at rest focused dragging moving";
 
 const WINDOW_LAYOUT_META: SearchMeta = SearchMeta::new(
     "windows-window-layout",
@@ -52,13 +57,31 @@ const WORKSPACE_SWITCH_META: SearchMeta = SearchMeta::new(
     "Switch all monitors to the same workspace number.",
     "workspaces workspace switching linked independent monitor per-monitor sync",
 );
+const WINDOW_STYLES_META: SearchMeta = SearchMeta::new(
+    "windows-styles",
+    "Window styles",
+    "Edit border, glow and shadow for each window state.",
+    "window styles borders glow shadow at rest focused moving outline color",
+);
 
 const STATIC_METAS: &[SearchMeta] = &[
     INNER_GAP_META,
     OUTER_GAP_META,
     WORKSPACE_COUNT_META,
     WORKSPACE_SWITCH_META,
+    WINDOW_STYLES_META,
 ];
+
+fn window_styles_matches_query(query: &SearchQuery) -> bool {
+    if WINDOW_STYLES_META.matches(query) {
+        return true;
+    }
+    query
+        .tokens()
+        .iter()
+        .any(|tok| tok.len() >= 5 && "dragging".contains(tok.as_str()))
+        && WINDOW_STYLES_META.matches_with(query, &["dragging"])
+}
 
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
@@ -69,6 +92,7 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
 pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     query.is_empty()
         || layout_matches(state, query)
+        || window_styles_matches_query(query)
         || STATIC_METAS.iter().any(|meta| meta.matches(query))
 }
 
@@ -80,15 +104,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     let mut hits = Vec::new();
     let t = &state.theme_snapshot.tokens;
     if layout_matches(state, query) {
-        hits.push(SearchResult::from_spec(HitSpec {
-            id: WINDOW_LAYOUT_META.id.to_owned(),
-            page: SettingsPage::Windows,
-            destination: "Windows & Workspaces \u{00B7} Layout".into(),
-            title: WINDOW_LAYOUT_META.label.to_owned(),
-            current_value: active_layout_label(state),
-            scroll_key: format!("settings-row-{}", WINDOW_LAYOUT_META.id),
-            focus_key: "windows-open-extensions".to_owned(),
-        }));
+        hits.push(layout_hit(state));
     }
     if INNER_GAP_META.matches(query) {
         hits.push(gap_hit(
@@ -105,34 +121,78 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
         ));
     }
     if WORKSPACE_COUNT_META.matches(query) {
-        let count = clamp_workspace_count(state.shell_config.workspace_count);
-        hits.push(SearchResult::from_spec(HitSpec {
-            id: WORKSPACE_COUNT_META.id.to_owned(),
-            page: SettingsPage::Windows,
-            destination: "Windows & Workspaces \u{00B7} Workspaces".into(),
-            title: WORKSPACE_COUNT_META.label.to_owned(),
-            current_value: count.to_string(),
-            scroll_key: format!("settings-row-{}", WORKSPACE_COUNT_META.id),
-            focus_key: stepper_focus_key(
-                "windows-workspace-count",
-                f64::from(count),
-                f64::from(MAX_WORKSPACE_COUNT),
-            ),
-        }));
+        hits.push(workspace_count_hit(state));
     }
     if WORKSPACE_SWITCH_META.matches(query) {
-        let linked = state.shell_config.workspace_switching == WorkspaceSwitchingMode::Linked;
-        hits.push(SearchResult::from_spec(HitSpec {
-            id: WORKSPACE_SWITCH_META.id.to_owned(),
-            page: SettingsPage::Windows,
-            destination: "Windows & Workspaces \u{00B7} Workspaces".into(),
-            title: WORKSPACE_SWITCH_META.label.to_owned(),
-            current_value: on_off(linked).to_owned(),
-            scroll_key: format!("settings-row-{}", WORKSPACE_SWITCH_META.id),
-            focus_key: format!("settings-switch-{}", WORKSPACE_SWITCH_META.id),
-        }));
+        hits.push(workspace_switch_hit(state));
+    }
+    if window_styles_matches_query(query) {
+        hits.push(window_styles_hit(t));
     }
     hits
+}
+
+fn layout_hit(state: &SettingsState) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: WINDOW_LAYOUT_META.id.to_owned(),
+        page: SettingsPage::Windows,
+        destination: "Windows & Workspaces \u{00B7} Layout".into(),
+        title: WINDOW_LAYOUT_META.label.to_owned(),
+        current_value: active_layout_label(state),
+        scroll_key: format!("settings-row-{}", WINDOW_LAYOUT_META.id),
+        focus_key: "windows-open-extensions".to_owned(),
+    })
+}
+
+fn workspace_count_hit(state: &SettingsState) -> SearchResult {
+    let count = clamp_workspace_count(state.shell_config.workspace_count);
+    SearchResult::from_spec(HitSpec {
+        id: WORKSPACE_COUNT_META.id.to_owned(),
+        page: SettingsPage::Windows,
+        destination: "Windows & Workspaces \u{00B7} Workspaces".into(),
+        title: WORKSPACE_COUNT_META.label.to_owned(),
+        current_value: count.to_string(),
+        scroll_key: format!("settings-row-{}", WORKSPACE_COUNT_META.id),
+        focus_key: stepper_focus_key(
+            "windows-workspace-count",
+            f64::from(count),
+            f64::from(MAX_WORKSPACE_COUNT),
+        ),
+    })
+}
+
+fn workspace_switch_hit(state: &SettingsState) -> SearchResult {
+    let linked = state.shell_config.workspace_switching == WorkspaceSwitchingMode::Linked;
+    SearchResult::from_spec(HitSpec {
+        id: WORKSPACE_SWITCH_META.id.to_owned(),
+        page: SettingsPage::Windows,
+        destination: "Windows & Workspaces \u{00B7} Workspaces".into(),
+        title: WORKSPACE_SWITCH_META.label.to_owned(),
+        current_value: on_off(linked).to_owned(),
+        scroll_key: format!("settings-row-{}", WORKSPACE_SWITCH_META.id),
+        focus_key: format!("settings-switch-{}", WORKSPACE_SWITCH_META.id),
+    })
+}
+
+fn window_styles_hit(tokens: &kylver_tokens::SemanticTokens) -> SearchResult {
+    let modified_count = kylver_tokens::WindowStyleState::ALL
+        .into_iter()
+        .filter(|&st| tokens.window_styles.has_state_overrides(st))
+        .count();
+    let current_value = if modified_count == 0 {
+        "Theme defaults".to_owned()
+    } else {
+        format!("{modified_count} modified")
+    };
+    SearchResult::from_spec(HitSpec {
+        id: WINDOW_STYLES_META.id.to_owned(),
+        page: SettingsPage::Windows,
+        destination: "Windows & Workspaces \u{00B7} Window styles".into(),
+        title: WINDOW_STYLES_META.label.to_owned(),
+        current_value,
+        scroll_key: "windows-styles-section".to_owned(),
+        focus_key: "windows-open-styles-editor".to_owned(),
+    })
 }
 
 fn gap_hit(meta: SearchMeta, value_px: f32, focus_key: &'static str) -> SearchResult {
@@ -199,8 +259,12 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
 pub fn build_for_width(
     state: &SettingsState,
     content_width: f32,
-    _menu_layer: &mut Vec<El>,
+    menu_layer: &mut Vec<El>,
 ) -> Vec<El> {
+    if state.window_styles_ui.editor_open && state.search_query.text.trim().is_empty() {
+        return styles_editor::build_styles_editor(state, content_width, menu_layer);
+    }
+
     let look = &state.look;
     let query = SearchQuery::parse(&state.search_query.text);
     let mut sections = SectionList {
@@ -223,6 +287,12 @@ pub fn build_for_width(
         "windows-workspaces-section",
         workspaces_section(state, &query),
     );
+    if query.is_empty() || window_styles_matches_query(&query) {
+        sections.out.push(styles_preview::overview_styles_section(
+            state,
+            content_width,
+        ));
+    }
 
     sections.out
 }

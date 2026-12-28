@@ -13,6 +13,7 @@ pub mod policy;
 pub mod renderer;
 pub mod resolve;
 pub mod tab_strip;
+mod window_style_bridge;
 
 pub use hit_test::{
     ResizeEdge, SsdHitGeometry, SsdHitZone, TabSlotLayout, TitlebarLayout,
@@ -196,8 +197,12 @@ impl SsdEngine {
         {
             return;
         }
-        let spec = provider.resolve(ctx, theme_revision);
-        let resolved = resolve_spec(&spec, tokens, &self.look);
+        let resolved = window_style_bridge::resolve_window_decoration(
+            provider,
+            ctx,
+            ThemeRef::new(tokens, theme_revision),
+            &self.look,
+        );
         if self
             .animator
             .set_window_target(ctx, resolved, animations_enabled)

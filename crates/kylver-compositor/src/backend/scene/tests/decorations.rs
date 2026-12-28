@@ -19,6 +19,24 @@ fn init_headless_host_pair() -> Option<(MemfdPanelHost, StageBSceneHost)> {
 }
 
 fn make_master_layout_state(display: &Display<KylverState>, name: &str) -> KylverState {
+    make_master_layout_state_with_store(display, name, ThemeStore::load_from_paths(None, None))
+}
+
+fn make_bordered_master_layout_state(display: &Display<KylverState>, name: &str) -> KylverState {
+    let store = ThemeStore::load_from_paths(None, None);
+    let mut tokens = kylver_tokens::presets::catppuccin_mocha();
+    tokens.window_styles.defaults.at_rest.border.thickness = 2.0;
+    tokens.window_styles.defaults.focused.shadow =
+        tokens.window_styles.defaults.at_rest.shadow.clone();
+    let _ = store.replace(tokens);
+    make_master_layout_state_with_store(display, name, store)
+}
+
+fn make_master_layout_state_with_store(
+    display: &Display<KylverState>,
+    name: &str,
+    store: ThemeStore,
+) -> KylverState {
     let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
     KylverState::new_with_theme_store(
         display.handle(),
@@ -28,7 +46,7 @@ fn make_master_layout_state(display: &Display<KylverState>, name: &str) -> Kylve
         Some(&layouts_dir),
         None,
         Some("kylver.master"),
-        ThemeStore::load_from_paths(None, None),
+        store,
     )
     .expect("init KylverState")
 }
@@ -178,7 +196,7 @@ fn stage_b_sync_window_decorations_fast_path_skip_and_transient_nine_slice_routi
         return;
     };
     let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
-    let mut state = make_master_layout_state(&display, "kylver-stage-b-deco-fastpath");
+    let mut state = make_bordered_master_layout_state(&display, "kylver-stage-b-deco-fastpath");
     let (mut pair, w1, w2) = spawn_two_deco_windows(&mut display, &mut state);
 
     settle_16ms(&mut state, 200);

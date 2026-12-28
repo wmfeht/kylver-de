@@ -15,22 +15,43 @@ pub(super) fn discover_themes_map_in_dirs(dirs: &[PathBuf]) -> BTreeMap<String, 
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let slug = normalize_theme_slug(stem);
-            if !slug.is_empty() {
+            if let Some(slug) = theme_slug_for_path(&path) {
                 discovered.insert(slug, path);
             }
         }
     }
     discovered
+}
+
+fn theme_slug_for_path(path: &Path) -> Option<String> {
+    if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("toml") {
+        return None;
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str())?;
+    let slug = normalize_theme_slug(stem);
+    if slug.is_empty() || is_skipped_default_reference(&slug, path) {
+        return None;
+    }
+    Some(slug)
+}
+
+fn is_skipped_default_reference(slug: &str, path: &Path) -> bool {
+    slug == "default" && is_default_reference_theme(path)
+}
+
+fn is_default_reference_theme(path: &Path) -> bool {
+    let Ok(ov) = ThemeOverride::from_toml_file(path) else {
+        return false;
+    };
+    let preset_matches = ov
+        .preset
+        .as_deref()
+        .is_some_and(|p| canonical_stock_slug(p) == DEFAULT_PRESET_NAME);
+    let name_matches = ov
+        .name
+        .as_deref()
+        .is_some_and(|n| canonical_stock_slug(n) == DEFAULT_PRESET_NAME);
+    preset_matches || name_matches
 }
 
 #[must_use]
@@ -109,8 +130,33 @@ pub fn resolve_theme_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<(String, Se
 }
 
 #[must_use]
+pub fn resolve_stock_theme_in_dirs(
+    name: &str,
+    stock_dirs: &[PathBuf],
+) -> Option<(String, SemanticTokens)> {
+    let slug = normalize_theme_slug(name);
+    if slug.is_empty() {
+        return None;
+    }
+    let discovered = discover_themes_map_in_dirs(stock_dirs);
+    if discovered.contains_key(&slug) {
+        let mut visited = HashSet::new();
+        return resolve_theme_recursive(&slug, &discovered, &mut visited);
+    }
+    if BUNDLED_PRESET_NAMES.contains(&slug.as_str()) {
+        return preset_by_name(&slug).map(|preset| (preset.name.clone(), preset));
+    }
+    None
+}
+
+#[must_use]
 pub fn resolve_theme_default(name: &str) -> Option<(String, SemanticTokens)> {
     resolve_theme_in_dirs(name, &default_themes_dirs())
+}
+
+fn canonical_alias_slug(slug: &str, visited: &HashSet<String>) -> Option<String> {
+    let canonical = canonical_stock_slug(slug);
+    (canonical != slug && !visited.contains(&canonical)).then_some(canonical)
 }
 
 pub(super) fn resolve_theme_recursive(
@@ -128,23 +174,42 @@ pub(super) fn resolve_theme_recursive(
             .get(&slug)
             .and_then(|path| ThemeOverride::from_toml_file(path).ok())
     {
-        visited.insert(slug.clone());
-        let mut tokens = SemanticTokens::default();
-        if ov.preset.is_none() {
-            // Standalone custom themes without a base preset should derive their own ANSI palette
-            // from their authored colors and never inherit Arctic Dusk's [external] editor hints.
-            tokens.ansi = None;
-            tokens.external.clear();
-        }
-        let _ = ov.apply_to_with_discovered(&mut tokens, discovered, visited);
-        if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
-            tokens.name = slug.clone();
-        }
-        visited.remove(&slug);
-        return Some((slug, tokens.normalized()));
+        return Some(apply_discovered_override(slug, &ov, discovered, visited));
+    }
+
+    if let Some(canonical) = canonical_alias_slug(&slug, visited)
+        && let Some(ov) = discovered
+            .get(&canonical)
+            .and_then(|path| ThemeOverride::from_toml_file(path).ok())
+    {
+        return Some(apply_discovered_override(
+            canonical, &ov, discovered, visited,
+        ));
     }
 
     preset_by_name(&slug).map(|preset| (preset.name.clone(), preset))
+}
+
+fn apply_discovered_override(
+    slug: String,
+    ov: &ThemeOverride,
+    discovered: &BTreeMap<String, PathBuf>,
+    visited: &mut HashSet<String>,
+) -> (String, SemanticTokens) {
+    visited.insert(slug.clone());
+    let mut tokens = SemanticTokens::default();
+    if ov.preset.is_none() {
+        // Standalone custom themes without a base preset should derive their own ANSI palette
+        // from their authored colors and never inherit Everfjord's [external] editor hints.
+        tokens.ansi = None;
+        tokens.external.clear();
+    }
+    let _ = ov.apply_to_with_discovered(&mut tokens, discovered, visited);
+    if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+        tokens.name = slug.clone();
+    }
+    visited.remove(&slug);
+    (slug, tokens.normalized())
 }
 
 pub(super) fn resolve_theme_from_parsed(
@@ -160,19 +225,34 @@ pub(super) fn resolve_theme_from_parsed(
     if !visited.contains(&slug)
         && let Some(ov) = parsed.get(&slug)
     {
-        visited.insert(slug.clone());
-        let mut tokens = SemanticTokens::default();
-        if ov.preset.is_none() {
-            tokens.ansi = None;
-            tokens.external.clear();
-        }
-        let _ = ov.apply_to_with_parsed(&mut tokens, parsed, visited);
-        if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
-            tokens.name = slug.clone();
-        }
-        visited.remove(&slug);
-        return Some((slug, tokens.normalized()));
+        return Some(apply_parsed_override(slug, ov, parsed, visited));
+    }
+
+    if let Some(canonical) = canonical_alias_slug(&slug, visited)
+        && let Some(ov) = parsed.get(&canonical)
+    {
+        return Some(apply_parsed_override(canonical, ov, parsed, visited));
     }
 
     preset_by_name(&slug).map(|preset| (preset.name.clone(), preset))
+}
+
+fn apply_parsed_override(
+    slug: String,
+    ov: &ThemeOverride,
+    parsed: &BTreeMap<String, ThemeOverride>,
+    visited: &mut HashSet<String>,
+) -> (String, SemanticTokens) {
+    visited.insert(slug.clone());
+    let mut tokens = SemanticTokens::default();
+    if ov.preset.is_none() {
+        tokens.ansi = None;
+        tokens.external.clear();
+    }
+    let _ = ov.apply_to_with_parsed(&mut tokens, parsed, visited);
+    if ov.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+        tokens.name = slug.clone();
+    }
+    visited.remove(&slug);
+    (slug, tokens.normalized())
 }

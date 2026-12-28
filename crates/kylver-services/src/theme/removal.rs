@@ -82,7 +82,7 @@ impl ThemeService {
     }
 }
 
-fn validate_target(
+pub(super) fn validate_target(
     candidate: &Path,
     canonical_user_dir: &Path,
     normalized: &str,
@@ -127,7 +127,10 @@ fn validate_target(
     Ok(canonical_user_dir.join(file_name))
 }
 
-fn find_user_theme_files(canonical_user_dir: &Path, normalized_slug: &str) -> Vec<PathBuf> {
+pub(super) fn find_user_theme_files(
+    canonical_user_dir: &Path,
+    normalized_slug: &str,
+) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(canonical_user_dir) else {
         return Vec::new();
     };

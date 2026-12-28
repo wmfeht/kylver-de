@@ -171,14 +171,13 @@ impl StageBSceneHost {
         else {
             return;
         };
-        let has_luau_overlay = self
-            .window_decorations
-            .get(&win_id)
-            .and_then(|p| p.overlay)
-            .is_some();
+        // When `SsdEngine` already produced a decoration plan for this window, respect an
+        // intentionally borderless state (`plan.overlay == None`, e.g. Everfjord Focused) rather
+        // than falling back to the legacy `TilingBorder` stroke.
+        let has_luau_decoration = self.window_decorations.contains_key(&win_id);
         let use_ssd_builder = match spec.style {
             DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => !item.in_overview,
-            DecorationStyle::TilingBorder => !has_luau_overlay && !item.in_overview,
+            DecorationStyle::TilingBorder => !has_luau_decoration && !item.in_overview,
             DecorationStyle::None => false,
         };
         let Some((_, ref tokens, _)) = self.cached_theme else {

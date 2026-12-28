@@ -676,6 +676,7 @@ export type ModalCtx = {
 	scale: number,
 	font_scale: number,
 	corner_radius: number,
+	card_border_width: number?,
 	reduce_motion: boolean,
 	is_light: boolean,
 	emoji_font: boolean?,

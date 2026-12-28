@@ -30,6 +30,10 @@ pub(crate) fn assets(sb: &Sandbox) {
             "types/kylver-workflow.d.luau",
             "types/kylver-decoration.d.luau",
             "themes/default.toml",
+            "wallpapers/CREDITS.md",
+            "wallpapers/sources.json",
+            "wallpapers/everfjord/01-fjord-in-fog-c4sHywSrPes.webp",
+            "wallpapers/osaka-jade/01-mossbound-steps-A5GmtHW3O9k.webp",
             "emojis/emojis.json",
         ],
     );
