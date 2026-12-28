@@ -190,7 +190,7 @@ impl PhysicalRect {
     }
 
     #[must_use]
-    pub(super) fn intersect(self, other: Self) -> Option<Self> {
+    pub fn intersect(self, other: Self) -> Option<Self> {
         let x0 = self.x.max(other.x);
         let y0 = self.y.max(other.y);
         let x1 = self.right().min(other.right());

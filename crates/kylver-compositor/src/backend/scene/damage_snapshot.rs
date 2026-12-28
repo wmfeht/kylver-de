@@ -32,6 +32,7 @@ use super::{
     damage::{
         DamageProjection, SurfaceDamageSpec, build_surface_damage_element,
         expand_rect_by_render_mode_bleed, hash_object_id, hash_window_pose_transform,
+        mix_render_mode_geometry, project_nine_slice_ring_hole,
     },
     ghost_icons::fnv1a_mix_u64,
     hdr_resolve::{
@@ -232,6 +233,7 @@ fn push_panel_layer_elements(
             visual_bounds,
             content_bounds: Some(visual_bounds),
             blur_halo_bounds,
+            chrome_ring_hole: None,
             state_hash: hash_panel_state(panel, input.panel_host),
             surface_commit,
             committed_damage,
@@ -299,9 +301,12 @@ fn mix_deco_plan_chrome(
     input: &DamageSnapshotInput<'_>,
     pose_and_visual: (&WindowPose, Rect),
     chrome_state: (&mut Rect, &mut u64),
-) {
+) -> u64 {
     let (pose, visual_rect) = pose_and_visual;
     let (chrome_logical, chrome_hash) = chrome_state;
+    for r in deco_plan.client_radii {
+        fnv1a_mix_u64(chrome_hash, u64::from(r.to_bits()));
+    }
     let transformed = pose_is_rotated_or_tilted(pose) || pose.has_non_uniform_or_3d_transform();
     let anchor_rect = if transformed { pose.rect } else { visual_rect };
     let project_deco = |r: Rect| -> Rect {
@@ -313,19 +318,26 @@ fn mix_deco_plan_chrome(
             r
         }
     };
-    for (surf_id, mode, _, _) in [deco_plan.underlay, deco_plan.overlay]
+    let mut deco_commit_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for (pass_tag, pass) in [deco_plan.underlay, deco_plan.overlay]
         .into_iter()
-        .flatten()
+        .enumerate()
     {
+        fnv1a_mix_u64(&mut deco_commit_hash, pass_tag as u64);
+        let Some((surf_id, mode, _, _)) = pass else {
+            fnv1a_mix_u64(&mut deco_commit_hash, 0);
+            continue;
+        };
         *chrome_logical = union_rect(
             *chrome_logical,
             project_deco(expand_rect_by_render_mode_bleed(anchor_rect, mode)),
         );
+        mix_render_mode_geometry(mode, &mut deco_commit_hash);
         mix_deco_view_id(
             input.deco_view_ids,
             input.deco_content_revs,
             surf_id,
-            chrome_hash,
+            &mut deco_commit_hash,
         );
     }
     if let Some((tab_id, off_x, off_y, cw, ch, _, _)) = deco_plan.tab_indicator {
@@ -343,6 +355,7 @@ fn mix_deco_plan_chrome(
             chrome_hash,
         );
     }
+    deco_commit_hash
 }
 
 fn hash_window_chrome_pose(hash: &mut u64, pose: &WindowPose, content_radius_px: f32) {
@@ -383,6 +396,29 @@ fn project_chrome_content_and_halo(
     (content_bounds, blur_halo_bounds)
 }
 
+fn hash_window_chrome_base(
+    input: &DamageSnapshotInput<'_>,
+    item: &OrderedVisibleWindow,
+    pose: &WindowPose,
+    content_radius_px: f32,
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_window_chrome_pose(&mut hash, pose, content_radius_px);
+    for v in [
+        u64::from(item.committed_size.width as u32),
+        u64::from(item.committed_size.height as u32),
+        u64::from(input.state.has_active_modal_child(item.id)),
+        u64::from(item.transparency.opacity_multiplier.to_bits()),
+        u64::from(item.transparency.blur_enabled),
+        u64::from(item.transparency.blur_px),
+        u64::from(item.floating),
+        u64::from(item.fullscreen),
+    ] {
+        fnv1a_mix_u64(&mut hash, v);
+    }
+    hash
+}
+
 fn build_window_chrome_element(
     input: &DamageSnapshotInput<'_>,
     item: &OrderedVisibleWindow,
@@ -392,28 +428,7 @@ fn build_window_chrome_element(
     let (pose, visual_rect, content_rect, content_radius_px) = pose_and_rects;
     let (pending_ssd, deco_plan) = chrome_extras;
     let mut chrome_logical = visual_rect;
-    let mut chrome_hash: u64 = 0xcbf2_9ce4_8422_2325;
-    hash_window_chrome_pose(&mut chrome_hash, pose, content_radius_px);
-    fnv1a_mix_u64(
-        &mut chrome_hash,
-        u64::from(item.committed_size.width as u32),
-    );
-    fnv1a_mix_u64(
-        &mut chrome_hash,
-        u64::from(item.committed_size.height as u32),
-    );
-    fnv1a_mix_u64(
-        &mut chrome_hash,
-        u64::from(input.state.has_active_modal_child(item.id)),
-    );
-    fnv1a_mix_u64(
-        &mut chrome_hash,
-        u64::from(item.transparency.opacity_multiplier.to_bits()),
-    );
-    fnv1a_mix_u64(&mut chrome_hash, u64::from(item.transparency.blur_enabled));
-    fnv1a_mix_u64(&mut chrome_hash, u64::from(item.transparency.blur_px));
-    fnv1a_mix_u64(&mut chrome_hash, u64::from(item.floating));
-    fnv1a_mix_u64(&mut chrome_hash, u64::from(item.fullscreen));
+    let mut chrome_hash = hash_window_chrome_base(input, item, pose, content_radius_px);
     if let Some(ssd) = pending_ssd {
         fnv1a_mix_u64(&mut chrome_hash, ssd.content_revision);
         let win_is_hdr = window_is_native_hdr(input.state, ssd.window_id, input.hdr_ctx.output_id);
@@ -424,28 +439,57 @@ fn build_window_chrome_element(
                 .ssd_color_uniforms(input.state, ssd.window_id, win_is_hdr),
         );
     }
-    if let Some(plan) = deco_plan {
+    let deco_commit_hash = deco_plan.map(|plan| {
         mix_deco_plan_chrome(
             plan,
             input,
             (pose, visual_rect),
             (&mut chrome_logical, &mut chrome_hash),
-        );
-    }
+        )
+    });
 
     let proj = input.projection();
     let chrome_bounds = proj.project_rect(chrome_logical)?;
     let (content_bounds, blur_halo_bounds) =
         project_chrome_content_and_halo(proj, item, pose, content_rect);
+    let ring_eligible =
+        pending_ssd.is_none() && blur_halo_bounds.is_none() && pose.is_identity_transform();
+    let (surface_commit, chrome_ring_hole) = resolve_chrome_ring_damage(
+        (proj, visual_rect, chrome_bounds, ring_eligible),
+        (deco_plan, deco_commit_hash),
+        &mut chrome_hash,
+    );
+
     Some(TrackedDamageElement {
         key: DamageElementKey::WindowChrome(item.id.0),
         visual_bounds: chrome_bounds,
         content_bounds,
         blur_halo_bounds,
+        chrome_ring_hole,
         state_hash: chrome_hash,
-        surface_commit: None,
+        surface_commit,
         committed_damage: None,
     })
+}
+
+fn resolve_chrome_ring_damage(
+    geom: (DamageProjection, Rect, PhysicalRect, bool),
+    deco: (Option<WindowDecorationPlan>, Option<u64>),
+    chrome_hash: &mut u64,
+) -> (Option<u64>, Option<PhysicalRect>) {
+    let (proj, visual_rect, chrome_bounds, ring_eligible) = geom;
+    let (deco_plan, deco_commit_hash) = deco;
+    let ring_hole = deco_plan
+        .filter(|_| ring_eligible)
+        .and_then(|plan| project_nine_slice_ring_hole(proj, visual_rect, chrome_bounds, plan));
+    match (ring_hole, deco_commit_hash) {
+        (Some(hole), Some(commit_hash)) => (Some(commit_hash), Some(hole)),
+        (_, Some(commit_hash)) => {
+            fnv1a_mix_u64(chrome_hash, commit_hash);
+            (None, None)
+        }
+        _ => (None, None),
+    }
 }
 
 fn push_rune_window_damage_element(
@@ -492,6 +536,7 @@ fn push_rune_window_damage_element(
         visual_bounds: rune_bounds,
         content_bounds: Some(rune_bounds),
         blur_halo_bounds: None,
+        chrome_ring_hole: None,
         state_hash: rune_hash,
         surface_commit: None,
         committed_damage: None,
@@ -874,6 +919,7 @@ fn push_software_cursor_damage_element(
         visual_bounds: bounds,
         content_bounds: Some(bounds),
         blur_halo_bounds: None,
+        chrome_ring_hole: None,
         state_hash: cur_hash,
         surface_commit: None,
         committed_damage: None,

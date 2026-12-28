@@ -196,6 +196,7 @@ pub struct DecorationRenderHost {
     next_generation: u64,
     tick: u64,
     render_count: u64,
+    batch_encoder: Option<wgpu::CommandEncoder>,
 }
 
 impl std::fmt::Debug for DecorationRenderHost {
@@ -252,7 +253,16 @@ impl DecorationRenderHost {
             next_generation: 1,
             tick: 0,
             render_count: 0,
+            batch_encoder: None,
         })
+    }
+
+    pub fn install_batch_encoder(&mut self, encoder: wgpu::CommandEncoder) {
+        self.batch_encoder = Some(encoder);
+    }
+
+    pub fn take_batch_encoder(&mut self) -> Option<wgpu::CommandEncoder> {
+        self.batch_encoder.take()
     }
 
     #[must_use]
@@ -282,11 +292,20 @@ impl DecorationRenderHost {
 
     pub fn begin_frame(&mut self) {
         self.tick = self.tick.saturating_add(1);
+        self.gradient_pipeline.begin_frame();
     }
 
     pub fn clear(&mut self) {
         self.patches.clear();
         self.window_surfaces.clear();
+    }
+
+    pub fn discard_unsubmitted_batch(&mut self) {
+        self.batch_encoder = None;
+        self.gradient_pipeline.begin_frame();
+        self.clear();
+        self.glyph_sync.invalidate();
+        self.plasma_pipeline.reset();
     }
 
     pub fn prune_windows(&mut self, live: &HashSet<WindowId>) -> Vec<DecorationSurfaceId> {
@@ -808,57 +827,76 @@ impl DecorationRenderHost {
             }
         }
     }
+    fn prepare_and_encode_into(
+        &mut self,
+        target: &DecorationBackingTarget,
+        draw: &Draw<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let viewport = (target.width(), target.height());
+        let gradient_base =
+            self.gradient_pipeline
+                .upload(draw.ctx, viewport, draw.gradient_effects);
+        let _ranges = self.renderer.prepare_lists(
+            draw.ctx.device(),
+            draw.ctx.queue(),
+            self.glyph_sync.atlas_mut(),
+            &[draw.instances],
+            viewport,
+        );
+        self.encode_decoration_draw((target, gradient_base), draw, encoder);
+    }
+
     fn draw_into_target(
         &mut self,
         target: &DecorationBackingTarget,
         draw: &Draw<'_>,
         export_output: bool,
     ) -> Result<Option<PanelRenderOutput>, GpuError> {
-        let Draw {
-            ctx,
-            instances,
-            gradient_effects,
-            glyph_atlas,
-            ..
-        } = *draw;
-        let device = ctx.device();
-        let queue = ctx.queue();
-        let viewport = (target.width(), target.height());
-
-        if let Some(atlas) = glyph_atlas {
+        if let Some(atlas) = draw.glyph_atlas {
             self.glyph_sync.sync_from(atlas);
         }
 
-        if !gradient_effects.is_empty() {
-            self.gradient_pipeline
-                .upload(queue, viewport, gradient_effects);
+        if matches!(target, DecorationBackingTarget::InternalTexture { .. })
+            && let Some(mut shared_encoder) = self.batch_encoder.take()
+        {
+            // `rune::render::Renderer::before_submit` is crate-private; `draw`/`draw_with`
+            // flushes per-pass uploads directly into the shared encoder before submission.
+            self.prepare_and_encode_into(target, draw, &mut shared_encoder);
+            self.batch_encoder = Some(shared_encoder);
+            return Ok(None);
         }
 
-        let _ranges = self.renderer.prepare_lists(
-            device,
-            queue,
-            self.glyph_sync.atlas_mut(),
-            &[instances],
-            viewport,
-        );
+        if self.batch_encoder.is_none() {
+            self.gradient_pipeline.begin_frame();
+        }
+        let mut encoder =
+            draw.ctx
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("kylver-ssd-decoration-pass"),
+                });
+        self.prepare_and_encode_into(target, draw, &mut encoder);
+        self.submit_standalone_target((target, export_output), draw.ctx, encoder)
+    }
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("kylver-ssd-decoration-pass"),
-        });
-
-        self.encode_decoration_draw(target, draw, &mut encoder);
-
+    fn submit_standalone_target(
+        &self,
+        target_and_export: (&DecorationBackingTarget, bool),
+        ctx: &VulkanHostContext,
+        mut encoder: wgpu::CommandEncoder,
+    ) -> Result<Option<PanelRenderOutput>, GpuError> {
+        let (target, export_output) = target_and_export;
+        let queue = ctx.queue();
         match target {
             DecorationBackingTarget::Legacy(legacy) => {
                 legacy.encode_post_draw(&mut encoder);
                 let submission = self.renderer.submit(queue, encoder);
-
                 if !export_output && legacy.is_dmabuf() {
                     legacy.wait_for_submission(ctx, submission)?;
                     Ok(None)
                 } else {
-                    let output = legacy.finish_output(ctx, submission)?;
-                    Ok(Some(output))
+                    legacy.finish_output(ctx, submission).map(Some)
                 }
             }
             DecorationBackingTarget::InternalTexture { .. } => {
@@ -870,10 +908,11 @@ impl DecorationRenderHost {
 
     fn encode_decoration_draw(
         &mut self,
-        target: &DecorationBackingTarget,
+        target_and_base: (&DecorationBackingTarget, usize),
         draw: &Draw<'_>,
         encoder: &mut wgpu::CommandEncoder,
     ) {
+        let (target, gradient_base) = target_and_base;
         let clear = [0.0_f32, 0.0, 0.0, 0.0];
         if draw.gradient_effects.is_empty() && draw.plasma_effects.is_empty() {
             self.renderer.draw(encoder, target.render_view(), clear);
@@ -896,7 +935,7 @@ impl DecorationRenderHost {
             if let Some(slot) = site.mark.checked_sub(PLASMA_EFFECT_MARK_BASE) {
                 plasma_pipeline.draw_slot(pass, slot as usize);
             } else {
-                gradient_pipeline.draw_slot(pass, site.mark as usize);
+                gradient_pipeline.draw_slot(pass, gradient_base.saturating_add(site.mark as usize));
             }
         };
         self.renderer

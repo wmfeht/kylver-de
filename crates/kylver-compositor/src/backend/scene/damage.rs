@@ -12,7 +12,7 @@ use smithay::{
 
 use crate::backend::damage::{
     DamageElementKey, OutputDamageTracker, TrackedDamageElement, project_buffer_damage_to_logical,
-    project_logical_rect_to_physical,
+    project_logical_rect_to_physical, project_logical_rect_to_physical_inward,
 };
 
 use super::{ghost_icons::fnv1a_mix_u64, types::ResolvedSurfaceBuffer};
@@ -33,6 +33,19 @@ impl DamageProjection {
             self.scene_phys_size,
             self.scene_scale,
             self.scene_transform,
+            1,
+        )
+    }
+
+    pub(super) fn project_rect_inward(self, logical: Rect) -> Option<PhysicalRect> {
+        project_logical_rect_to_physical_inward(
+            logical,
+            (
+                self.src_logical_size,
+                self.scene_phys_size,
+                self.scene_scale,
+                self.scene_transform,
+            ),
             1,
         )
     }
@@ -311,8 +324,463 @@ pub(super) fn build_surface_damage_element(
         visual_bounds,
         content_bounds: Some(visual_bounds),
         blur_halo_bounds: None,
+        chrome_ring_hole: None,
         state_hash,
         surface_commit,
         committed_damage,
     })
+}
+
+pub(super) fn mix_render_mode_geometry(mode: RenderMode, hash: &mut u64) {
+    match mode {
+        RenderMode::NineSlice {
+            patch_width,
+            patch_height,
+            slice_left,
+            slice_top,
+            slice_right,
+            slice_bottom,
+            bleed,
+            ..
+        } => {
+            for v in [
+                1_u32,
+                patch_width,
+                patch_height,
+                slice_left,
+                slice_top,
+                slice_right,
+                slice_bottom,
+                bleed.left,
+                bleed.top,
+                bleed.right,
+                bleed.bottom,
+            ] {
+                fnv1a_mix_u64(hash, u64::from(v));
+            }
+        }
+        RenderMode::FullFrame {
+            width,
+            height,
+            bleed,
+            ..
+        } => {
+            for v in [
+                2_u32,
+                width,
+                height,
+                bleed.left,
+                bleed.top,
+                bleed.right,
+                bleed.bottom,
+            ] {
+                fnv1a_mix_u64(hash, u64::from(v));
+            }
+        }
+    }
+}
+
+struct RingHole {
+    hole_x0: f32,
+    hole_y0: f32,
+    hole_x1: f32,
+    hole_y1: f32,
+}
+
+impl RingHole {
+    fn from_anchor(anchor: Rect) -> Self {
+        Self {
+            hole_x0: anchor.x,
+            hole_y0: anchor.y,
+            hole_x1: anchor.x + anchor.width,
+            hole_y1: anchor.y + anchor.height,
+        }
+    }
+
+    fn absorb_pass(&mut self, anchor: Rect, mode: RenderMode) -> bool {
+        let RenderMode::NineSlice {
+            slice_left,
+            slice_top,
+            slice_right,
+            slice_bottom,
+            bleed,
+            ..
+        } = mode
+        else {
+            return false;
+        };
+        let ox0 = anchor.x - bleed.left as f32;
+        let oy0 = anchor.y - bleed.top as f32;
+        let ox1 = anchor.x + anchor.width + bleed.right as f32;
+        let oy1 = anchor.y + anchor.height + bleed.bottom as f32;
+        self.hole_x0 = self.hole_x0.max(ox0 + slice_left as f32);
+        self.hole_y0 = self.hole_y0.max(oy0 + slice_top as f32);
+        self.hole_x1 = self.hole_x1.min(ox1 - slice_right as f32);
+        self.hole_y1 = self.hole_y1.min(oy1 - slice_bottom as f32);
+        true
+    }
+
+    fn logical_rect(&self) -> Option<Rect> {
+        let w = self.hole_x1 - self.hole_x0;
+        let h = self.hole_y1 - self.hole_y0;
+        (w > 1.0 && h > 1.0).then(|| Rect::new(self.hole_x0, self.hole_y0, w, h))
+    }
+}
+
+pub(super) fn project_nine_slice_ring_hole(
+    proj: DamageProjection,
+    anchor: Rect,
+    outer_bounds: PhysicalRect,
+    plan: super::types::WindowDecorationPlan,
+) -> Option<PhysicalRect> {
+    if plan.tab_indicator.is_some() || plan.label.is_some() {
+        return None;
+    }
+    let passes = [plan.underlay, plan.overlay];
+    if passes.iter().all(Option::is_none) {
+        return Some(outer_bounds);
+    }
+    let mut ring = RingHole::from_anchor(anchor);
+    for (_, mode, _, _) in passes.into_iter().flatten() {
+        if !ring.absorb_pass(anchor, mode) {
+            return None;
+        }
+    }
+    let hole = proj.project_rect_inward(ring.logical_rect()?)?;
+    hole.intersect(outer_bounds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::damage::subtract_rect;
+    use kylver_gpu::DecorationSurfaceId;
+
+    fn sample_nine_slice_mode(bleed: (u32, u32, u32, u32), slice: u32) -> RenderMode {
+        RenderMode::NineSlice {
+            patch_width: 200,
+            patch_height: 200,
+            slice_left: slice,
+            slice_top: slice,
+            slice_right: slice,
+            slice_bottom: slice,
+            bleed: kylver_ssd::BleedInsets {
+                left: bleed.0,
+                top: bleed.1,
+                right: bleed.2,
+                bottom: bleed.3,
+            },
+            cache_key: 1,
+        }
+    }
+
+    #[test]
+    fn nine_slice_ring_hole_yields_disjoint_strips_and_excludes_window_interior() {
+        let proj = DamageProjection {
+            src_logical_size: [3840.0, 2160.0],
+            scene_phys_size: (3840, 2160),
+            scene_scale: 1.0,
+            scene_transform: OutputTransform::Normal,
+        };
+        let anchor = Rect::new(100.0, 100.0, 1800.0, 1900.0);
+        let outer = proj
+            .project_rect(Rect::new(60.0, 60.0, 1880.0, 1985.0))
+            .expect("outer bounds");
+        let plan = super::super::types::WindowDecorationPlan {
+            client_radii: [0.0; 4],
+            underlay: Some((
+                DecorationSurfaceId::NineSlicePatch(1),
+                sample_nine_slice_mode((40, 40, 40, 45), 85),
+                200,
+                200,
+            )),
+            overlay: Some((
+                DecorationSurfaceId::NineSlicePatch(2),
+                sample_nine_slice_mode((3, 3, 3, 3), 10),
+                64,
+                64,
+            )),
+            label: None,
+            tab_indicator: None,
+        };
+
+        let hole = project_nine_slice_ring_hole(proj, anchor, outer, plan).expect("ring hole");
+        let strips = subtract_rect(outer, hole);
+        assert_eq!(strips.len(), 4);
+        let interior = PhysicalRect::new(200, 200, 1600, 1700);
+        assert!(strips.iter().all(|s| !s.intersects(interior)));
+        for i in 0..strips.len() {
+            for j in (i + 1)..strips.len() {
+                assert!(!strips[i].intersects(strips[j]));
+            }
+        }
+
+        let full_frame = super::super::types::WindowDecorationPlan {
+            overlay: Some((
+                DecorationSurfaceId::NineSlicePatch(3),
+                RenderMode::FullFrame {
+                    width: 1806,
+                    height: 1906,
+                    bleed: kylver_ssd::BleedInsets::default(),
+                    cache_key: 3,
+                },
+                1806,
+                1906,
+            )),
+            ..plan
+        };
+        assert!(project_nine_slice_ring_hole(proj, anchor, outer, full_frame).is_none());
+    }
+
+    fn test_global(
+        phys: (u32, u32),
+        scale_120: u32,
+        transform: OutputTransform,
+    ) -> crate::backend::damage::OutputSceneGlobalState {
+        crate::backend::damage::OutputSceneGlobalState {
+            physical_size: phys,
+            scale_120,
+            transform: transform as u8,
+            mirror_of: None,
+            theme_revision: 1,
+            wallpaper_generations: [None, None],
+            active_workspace: 1,
+            has_fullscreen: false,
+            shader_ctm_bits: None,
+            force_full_frame: false,
+        }
+    }
+
+    fn build_ring_chrome_element(
+        proj: DamageProjection,
+        win_and_commit: (u64, u64),
+        anchor: Rect,
+        plan: super::super::types::WindowDecorationPlan,
+    ) -> TrackedDamageElement {
+        let (win_id, commit) = win_and_commit;
+        let mut chrome_logical = anchor;
+        for (_, mode, _, _) in [plan.underlay, plan.overlay].into_iter().flatten() {
+            let expanded = expand_rect_by_render_mode_bleed(anchor, mode);
+            let x0 = chrome_logical.x.min(expanded.x);
+            let y0 = chrome_logical.y.min(expanded.y);
+            let x1 = (chrome_logical.x + chrome_logical.width).max(expanded.x + expanded.width);
+            let y1 = (chrome_logical.y + chrome_logical.height).max(expanded.y + expanded.height);
+            chrome_logical = Rect::new(x0, y0, x1 - x0, y1 - y0);
+        }
+        let visual_bounds = proj.project_rect(chrome_logical).expect("visual bounds");
+        let content_bounds = proj.project_rect(anchor);
+        let chrome_ring_hole = project_nine_slice_ring_hole(proj, anchor, visual_bounds, plan);
+        TrackedDamageElement {
+            key: DamageElementKey::WindowChrome(win_id),
+            visual_bounds,
+            content_bounds,
+            blur_halo_bounds: None,
+            chrome_ring_hole,
+            state_hash: 42,
+            surface_commit: Some(commit),
+            committed_damage: None,
+        }
+    }
+
+    fn assert_pairwise_disjoint(rects: &[PhysicalRect]) {
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects[i].intersects(rects[j]),
+                    "damage rects must be pairwise disjoint: {:?} vs {:?}",
+                    rects[i],
+                    rects[j]
+                );
+            }
+        }
+    }
+
+    fn plan_for_bleed(bleed: u32, slice: u32) -> super::super::types::WindowDecorationPlan {
+        super::super::types::WindowDecorationPlan {
+            client_radii: [0.0; 4],
+            underlay: Some((
+                DecorationSurfaceId::NineSlicePatch(1),
+                sample_nine_slice_mode((bleed, bleed, bleed, bleed), slice),
+                256,
+                256,
+            )),
+            overlay: Some((
+                DecorationSurfaceId::NineSlicePatch(2),
+                sample_nine_slice_mode((3, 3, 3, 3), 10),
+                64,
+                64,
+            )),
+            label: None,
+            tab_indicator: None,
+        }
+    }
+
+    #[test]
+    fn nine_slice_ring_hole_end_to_end_double_buffered_bleed_shift_shrink_and_empty_transition() {
+        let proj = DamageProjection {
+            src_logical_size: [3840.0, 2160.0],
+            scene_phys_size: (3840, 2160),
+            scene_scale: 1.0,
+            scene_transform: OutputTransform::Normal,
+        };
+        let global = test_global((3840, 2160), 120, OutputTransform::Normal);
+        let anchor = Rect::new(100.0, 100.0, 1800.0, 1900.0);
+        let deep_interior = PhysicalRect::new(260, 260, 1480, 1580);
+        let mut tracker = OutputDamageTracker::new();
+
+        let make_snap = |plan, commit| crate::backend::damage::OutputSceneSnapshot {
+            global: global.clone(),
+            elements: vec![build_ring_chrome_element(proj, (7, commit), anchor, plan)],
+        };
+
+        // Prime double-buffered swapchain (slots 1 and 2).
+        let p1 = tracker.plan_frame(1, make_snap(plan_for_bleed(40, 85), 1));
+        tracker.commit(p1.pending_commit);
+        let p2 = tracker.plan_frame(2, make_snap(plan_for_bleed(40, 85), 1));
+        tracker.commit(p2.pending_commit);
+
+        // 1. Steady-state commit bump + bleed growth (40 -> 45) on slot 1.
+        let p3 = tracker.plan_frame(1, make_snap(plan_for_bleed(45, 85), 2));
+        let r3 = p3.render_damage_rects.as_ref().expect("partial growth");
+        assert_pairwise_disjoint(r3);
+        assert!(r3.iter().all(|r| !r.intersects(deep_interior)));
+        assert!(
+            r3.iter()
+                .any(|r| r.intersects(PhysicalRect::new(55, 55, 1890, 5)))
+        );
+        tracker.commit(p3.pending_commit);
+
+        // 2. Bleed shrinkage (45 -> 40) + slice shift (85 -> 95) on slot 2 (buffer_age == 2):
+        //    history union combines shifting outer & inner boundaries without swallowing interior.
+        let p4 = tracker.plan_frame(2, make_snap(plan_for_bleed(40, 95), 3));
+        assert_eq!(p4.buffer_age, 2);
+        let r4 = p4.render_damage_rects.as_ref().expect("partial shrink");
+        assert_pairwise_disjoint(r4);
+        assert!(r4.iter().all(|r| !r.intersects(deep_interior)));
+        assert!(
+            r4.iter()
+                .any(|r| r.intersects(PhysicalRect::new(55, 55, 1890, 5)))
+        );
+        tracker.commit(p4.pending_commit);
+
+        // 3. Transition active NineSlice -> empty decoration (e.g. Everfjord focused borderless).
+        let empty_plan = super::super::types::WindowDecorationPlan {
+            client_radii: [0.0; 4],
+            underlay: None,
+            overlay: None,
+            label: None,
+            tab_indicator: None,
+        };
+        let p5 = tracker.plan_frame(1, make_snap(empty_plan, 4));
+        let r5 = p5.render_damage_rects.as_ref().expect("partial to empty");
+        assert_pairwise_disjoint(r5);
+        assert!(r5.iter().all(|r| !r.intersects(deep_interior)));
+        assert!(
+            r5.iter()
+                .any(|r| r.intersects(PhysicalRect::new(60, 60, 1880, 10)))
+        );
+        tracker.commit(p5.pending_commit);
+
+        // 4. Transition empty -> active NineSlice again.
+        let p6 = tracker.plan_frame(2, make_snap(plan_for_bleed(40, 85), 5));
+        let r6 = p6.render_damage_rects.as_ref().expect("partial from empty");
+        assert_pairwise_disjoint(r6);
+        assert!(r6.iter().all(|r| !r.intersects(deep_interior)));
+    }
+
+    #[test]
+    fn adjacent_tiled_windows_with_overlapping_shadow_bleeds_keep_interiors_undamaged() {
+        let proj = DamageProjection {
+            src_logical_size: [3840.0, 2160.0],
+            scene_phys_size: (3840, 2160),
+            scene_scale: 1.0,
+            scene_transform: OutputTransform::Normal,
+        };
+        let global = test_global((3840, 2160), 120, OutputTransform::Normal);
+        let left_win = Rect::new(16.0, 16.0, 1896.0, 2128.0);
+        let right_win = Rect::new(1928.0, 16.0, 1896.0, 2128.0);
+        let left_interior = PhysicalRect::new(200, 200, 1520, 1760);
+        let right_interior = PhysicalRect::new(2120, 200, 1520, 1760);
+        let mut tracker = OutputDamageTracker::new();
+
+        let make_snap = |l_bleed, r_bleed, commit| crate::backend::damage::OutputSceneSnapshot {
+            global: global.clone(),
+            elements: vec![
+                build_ring_chrome_element(proj, (1, commit), left_win, plan_for_bleed(l_bleed, 85)),
+                build_ring_chrome_element(
+                    proj,
+                    (2, commit),
+                    right_win,
+                    plan_for_bleed(r_bleed, 85),
+                ),
+            ],
+        };
+
+        let p1 = tracker.plan_frame(1, make_snap(45, 40, 1));
+        tracker.commit(p1.pending_commit);
+        let p2 = tracker.plan_frame(2, make_snap(45, 40, 1));
+        tracker.commit(p2.pending_commit);
+
+        // Hover switches focus left -> right and back across double-buffered slots.
+        let p3 = tracker.plan_frame(1, make_snap(40, 45, 2));
+        let r3 = p3.render_damage_rects.as_ref().expect("partial swap 1");
+        assert_pairwise_disjoint(r3);
+        assert!(r3.iter().all(|r| !r.intersects(left_interior)));
+        assert!(r3.iter().all(|r| !r.intersects(right_interior)));
+        tracker.commit(p3.pending_commit);
+
+        let p4 = tracker.plan_frame(2, make_snap(45, 40, 3));
+        let r4 = p4.render_damage_rects.as_ref().expect("partial swap 2");
+        assert_pairwise_disjoint(r4);
+        assert!(r4.iter().all(|r| !r.intersects(left_interior)));
+        assert!(r4.iter().all(|r| !r.intersects(right_interior)));
+        let total_damage_px: u64 = r4.iter().map(|r| r.area()).sum();
+        assert!(
+            total_damage_px < 2_500_000,
+            "two-window ring damage should stay far below full 4K frame (8.3M px), got {total_damage_px}"
+        );
+    }
+
+    #[test]
+    fn nine_slice_ring_hole_handles_fractional_scale_and_rotate90_transform() {
+        let proj = DamageProjection {
+            src_logical_size: [720.0, 1280.0],
+            scene_phys_size: (1920, 1080),
+            scene_scale: 1.5,
+            scene_transform: OutputTransform::Rotate90,
+        };
+        let global = test_global((1920, 1080), 180, OutputTransform::Rotate90);
+        let anchor = Rect::new(80.0, 80.0, 560.0, 1120.0);
+        let mut tracker = OutputDamageTracker::new();
+
+        let make_snap = |bleed, commit| crate::backend::damage::OutputSceneSnapshot {
+            global: global.clone(),
+            elements: vec![build_ring_chrome_element(
+                proj,
+                (9, commit),
+                anchor,
+                plan_for_bleed(bleed, 60),
+            )],
+        };
+
+        let p1 = tracker.plan_frame(1, make_snap(20, 1));
+        tracker.commit(p1.pending_commit);
+        let p2 = tracker.plan_frame(2, make_snap(20, 1));
+        tracker.commit(p2.pending_commit);
+
+        let p3 = tracker.plan_frame(1, make_snap(24, 2));
+        let r3 = p3
+            .render_damage_rects
+            .as_ref()
+            .expect("rotated ring partial");
+        assert_pairwise_disjoint(r3);
+        let rotated_interior = proj
+            .project_rect_inward(Rect::new(150.0, 150.0, 420.0, 980.0))
+            .expect("rotated interior");
+        assert!(
+            r3.iter().all(|r| !r.intersects(rotated_interior)),
+            "rotated fractional-scale interior must stay undamaged: {r3:?} vs {rotated_interior:?}"
+        );
+        assert!(r3.iter().all(|r| r.right() <= 1920 && r.bottom() <= 1080));
+    }
 }

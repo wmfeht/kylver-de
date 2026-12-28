@@ -23,9 +23,46 @@ use crate::state::KylverState;
 
 use super::{
     StageBSceneHost,
-    ghost_icons::GHOST_LABEL_KEY_SALT,
+    ghost_icons::{GHOST_LABEL_KEY_SALT, fnv1a_mix_str, fnv1a_mix_u64},
     types::{OverviewCardRenderPlan, OverviewSectionRenderPlan, WindowDecorationPlan},
 };
+
+pub(super) fn compute_overview_sections_hash(
+    overview_active: bool,
+    sections: &[OverviewSectionHeaderGeometry],
+    can_confirm_empty_preview: bool,
+) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    if !overview_active {
+        return hash;
+    }
+    fnv1a_mix_u64(&mut hash, u64::from(can_confirm_empty_preview));
+    for sec in sections {
+        fnv1a_mix_str(&mut hash, &sec.label);
+        if let Some(ref b) = sec.badge {
+            fnv1a_mix_u64(&mut hash, 1);
+            fnv1a_mix_str(&mut hash, b);
+        } else {
+            fnv1a_mix_u64(&mut hash, 0);
+        }
+        let is_active = matches!(
+            sec.kind,
+            OverviewSectionKind::Workspace {
+                is_active: true,
+                ..
+            }
+        );
+        fnv1a_mix_u64(
+            &mut hash,
+            u64::from(is_active)
+                | (u64::from(sec.is_empty_placeholder) << 1)
+                | (u64::from(sec.is_preview) << 2),
+        );
+        fnv1a_mix_u64(&mut hash, u64::from(sec.rect.width.to_bits()));
+        fnv1a_mix_u64(&mut hash, u64::from(sec.rect.y.to_bits()));
+    }
+    hash
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct OverviewViewport {

@@ -13,6 +13,7 @@ use crate::atlas_mirror::ATLAS_START_ROWS;
 use crate::device::VulkanHostContext;
 use crate::dmabuf_bridge::PanelRenderOutput;
 
+mod batching;
 mod overview;
 use overview::{Hud, OverviewScene};
 

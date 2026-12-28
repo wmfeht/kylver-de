@@ -4,9 +4,10 @@ use bytemuck::{Pod, Zeroable};
 use kylver_core::MAX_DECORATION_GRADIENT_STOPS;
 use rune::render::OFFSCREEN_FORMAT;
 
+use crate::device::VulkanHostContext;
 use crate::error::GpuError;
 
-const MAX_EFFECTS_PER_PASS: usize = 8;
+const INITIAL_GRADIENT_SLOTS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GradientRingDraw {
@@ -154,14 +155,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
 pub struct GradientRingPipeline {
     pipeline: wgpu::RenderPipeline,
-    uniform_buffers: Vec<wgpu::Buffer>,
-    bind_groups: Vec<wgpu::BindGroup>,
+    bind_group_layout: wgpu::BindGroupLayout,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    stride: u64,
+    capacity: usize,
+    slot_cursor: usize,
 }
 
 impl std::fmt::Debug for GradientRingPipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GradientRingPipeline")
-            .field("slots", &self.bind_groups.len())
+            .field("capacity", &self.capacity)
+            .field("slot_cursor", &self.slot_cursor)
             .finish_non_exhaustive()
     }
 }
@@ -173,6 +179,7 @@ impl GradientRingPipeline {
             source: wgpu::ShaderSource::Wgsl(GRADIENT_RING_WGSL.into()),
         });
 
+        let uniform_size = std::mem::size_of::<GradientRingUniform>() as u64;
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("kylver-gradient-ring-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -180,8 +187,8 @@ impl GradientRingPipeline {
                 visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(uniform_size),
                 },
                 count: None,
             }],
@@ -222,79 +229,130 @@ impl GradientRingPipeline {
             cache: None,
         });
 
-        let (uniform_buffers, bind_groups) = Self::create_slots(device, &bind_group_layout);
+        let align = u64::from(device.limits().min_uniform_buffer_offset_alignment.max(256));
+        let stride = uniform_size.div_ceil(align).saturating_mul(align);
+        let (uniform_buffer, bind_group) =
+            Self::create_slab(device, &bind_group_layout, stride, INITIAL_GRADIENT_SLOTS);
         Ok(Self {
             pipeline,
-            uniform_buffers,
-            bind_groups,
+            bind_group_layout,
+            uniform_buffer,
+            bind_group,
+            stride,
+            capacity: INITIAL_GRADIENT_SLOTS,
+            slot_cursor: 0,
         })
     }
 
-    fn create_slots(
-        device: &wgpu::Device,
-        layout: &wgpu::BindGroupLayout,
-    ) -> (Vec<wgpu::Buffer>, Vec<wgpu::BindGroup>) {
-        let mut uniform_buffers = Vec::with_capacity(MAX_EFFECTS_PER_PASS);
-        let mut bind_groups = Vec::with_capacity(MAX_EFFECTS_PER_PASS);
-        let buf_size = std::mem::size_of::<GradientRingUniform>() as u64;
-
-        for _ in 0..MAX_EFFECTS_PER_PASS {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kylver-gradient-ring-uniform"),
-                size: buf_size,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("kylver-gradient-ring-bg"),
-                layout,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                }],
-            });
-            uniform_buffers.push(buffer);
-            bind_groups.push(bg);
-        }
-
-        (uniform_buffers, bind_groups)
+    pub fn begin_frame(&mut self) {
+        self.slot_cursor = 0;
     }
 
-    pub fn upload(&self, queue: &wgpu::Queue, viewport: (u32, u32), effects: &[GradientRingDraw]) {
-        let count = effects.len().min(self.uniform_buffers.len());
-        for (slot, eff) in effects.iter().take(count).enumerate() {
-            let mut stop_pos = [[0.0_f32; 4]; 2];
-            let mut stop_colors = [[0.0_f32; 4]; MAX_DECORATION_GRADIENT_STOPS];
-            let stop_count = eff
-                .stop_count
-                .clamp(2, MAX_DECORATION_GRADIENT_STOPS as u32);
-            for i in 0..(stop_count as usize) {
-                stop_pos[i / 4][i % 4] = eff.stops[i].0;
-                stop_colors[i] = eff.stops[i].1;
-            }
-            let uniform = GradientRingUniform {
-                viewport: [
-                    viewport.0 as f32,
-                    viewport.1 as f32,
-                    if eff.is_conic { 1.0 } else { 0.0 },
-                    eff.angle_rad,
-                ],
-                rect: eff.rect,
-                radii: eff.radii,
-                widths: eff.widths,
-                stop_meta: [stop_count as f32, 0.0, 0.0, 0.0],
-                stop_pos,
-                stop_colors,
-            };
-            queue.write_buffer(&self.uniform_buffers[slot], 0, bytemuck::bytes_of(&uniform));
+    fn create_slab(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        stride: u64,
+        capacity: usize,
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let uniform_size = std::mem::size_of::<GradientRingUniform>() as u64;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kylver-gradient-ring-uniform-slab"),
+            size: stride.saturating_mul(capacity as u64),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("kylver-gradient-ring-bg"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &buffer,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(uniform_size),
+                }),
+            }],
+        });
+        (buffer, bg)
+    }
+
+    fn ensure_capacity(&mut self, device: &wgpu::Device, needed: usize) -> bool {
+        if needed <= self.capacity {
+            return false;
         }
+        let next_cap = needed.next_power_of_two().max(INITIAL_GRADIENT_SLOTS);
+        let (buffer, bg) =
+            Self::create_slab(device, &self.bind_group_layout, self.stride, next_cap);
+        self.uniform_buffer = buffer;
+        self.bind_group = bg;
+        self.capacity = next_cap;
+        true
+    }
+
+    pub fn upload(
+        &mut self,
+        ctx: &VulkanHostContext,
+        viewport: (u32, u32),
+        effects: &[GradientRingDraw],
+    ) -> usize {
+        if effects.is_empty() {
+            return self.slot_cursor;
+        }
+        let needed = self.slot_cursor.saturating_add(effects.len());
+        let base_slot = if self.ensure_capacity(ctx.device(), needed) {
+            0
+        } else {
+            self.slot_cursor
+        };
+        let queue = ctx.queue();
+        for (i, eff) in effects.iter().enumerate() {
+            let uniform = build_gradient_uniform(viewport, eff);
+            let byte_offset = ((base_slot + i) as u64).saturating_mul(self.stride);
+            queue.write_buffer(
+                &self.uniform_buffer,
+                byte_offset,
+                bytemuck::bytes_of(&uniform),
+            );
+        }
+        self.slot_cursor = base_slot.saturating_add(effects.len());
+        base_slot
     }
 
     pub fn draw_slot(&self, pass: &mut wgpu::RenderPass<'_>, slot: usize) {
-        if let Some(bg) = self.bind_groups.get(slot) {
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, bg, &[]);
-            pass.draw(0..4, 0..1);
+        if slot >= self.capacity {
+            return;
         }
+        let Ok(offset) = u32::try_from((slot as u64).saturating_mul(self.stride)) else {
+            return;
+        };
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[offset]);
+        pass.draw(0..4, 0..1);
+    }
+}
+
+fn build_gradient_uniform(viewport: (u32, u32), eff: &GradientRingDraw) -> GradientRingUniform {
+    let mut stop_pos = [[0.0_f32; 4]; 2];
+    let mut stop_colors = [[0.0_f32; 4]; MAX_DECORATION_GRADIENT_STOPS];
+    let stop_count = eff
+        .stop_count
+        .clamp(2, MAX_DECORATION_GRADIENT_STOPS as u32);
+    for s in 0..(stop_count as usize) {
+        stop_pos[s / 4][s % 4] = eff.stops[s].0;
+        stop_colors[s] = eff.stops[s].1;
+    }
+    GradientRingUniform {
+        viewport: [
+            viewport.0 as f32,
+            viewport.1 as f32,
+            if eff.is_conic { 1.0 } else { 0.0 },
+            eff.angle_rad,
+        ],
+        rect: eff.rect,
+        radii: eff.radii,
+        widths: eff.widths,
+        stop_meta: [stop_count as f32, 0.0, 0.0, 0.0],
+        stop_pos,
+        stop_colors,
     }
 }
