@@ -4,6 +4,7 @@ use super::{
     ClientFormatInfo, GpuError, ScanoutDmabufDesc, ScanoutSlot, VulkanHostContext,
     import::import_scanout_slot, validate_scanout_desc,
 };
+use crate::wgpu;
 use ash::vk;
 use std::fmt;
 use std::sync::atomic::Ordering;

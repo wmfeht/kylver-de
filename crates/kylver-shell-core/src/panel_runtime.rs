@@ -100,9 +100,11 @@ impl<S: 'static> CpuPanelRuntime<S> {
         let viewport = Viewport::INITIAL.updated(logical_size, scale);
         let env = Env::new(true, viewport.scale);
         let mut runtime = Box::new(Runtime::new(state, view, viewport.logical_size, env));
-        // Keep glyph rasterization 100% CPU-side (`rt.text.atlas.data`), zero GPU init.
+        // Keep glyph rasterization 100% CPU-side (`rt.text.atlas.data`), zero GPU init, and
+        // emit self-contained window-space instances compatible with the 128B memfd ring ABI.
         runtime.set_font_smoothing(FontSmoothing::Off);
         runtime.set_transparent(true);
+        runtime.set_spatial_nodes_enabled(false);
 
         let ring = frame::create_ring(&panel_id, layout)?;
         let last_atlas_resets = runtime.text.atlas.resets();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use ash::vk;
 
 use crate::device::VulkanHostContext;
@@ -104,81 +105,63 @@ fn render_release_barrier(
 #[must_use]
 pub fn encode_staging_acquire_on_render(
     ctx: &VulkanHostContext,
-    raw_image: vk::Image,
+    texture: &wgpu::Texture,
 ) -> Option<wgpu::CommandBuffer> {
-    encode_render_staging_barrier(ctx, raw_image, false)
+    encode_render_staging_barrier(ctx, texture, false)
 }
 
 #[must_use]
 pub fn encode_staging_release_on_render(
     ctx: &VulkanHostContext,
-    raw_image: vk::Image,
+    texture: &wgpu::Texture,
 ) -> Option<wgpu::CommandBuffer> {
-    encode_render_staging_barrier(ctx, raw_image, true)
+    encode_render_staging_barrier(ctx, texture, true)
 }
 
 #[expect(
     unsafe_code,
-    reason = "recording foreign-queue staging barrier into a wgpu CommandEncoder requires unsafe as_hal_mut and vkCmdPipelineBarrier"
+    reason = "recording tracked foreign-queue staging barrier into Rune's CommandEncoder requires unsafe FFI"
 )]
 fn encode_render_staging_barrier(
     ctx: &VulkanHostContext,
-    raw_image: vk::Image,
+    texture: &wgpu::Texture,
     is_release: bool,
 ) -> Option<wgpu::CommandBuffer> {
-    if ctx.gpu_lost() || raw_image == vk::Image::null() {
+    if ctx.gpu_lost() || ctx.interop().is_none() {
         return None;
     }
-    let interop = ctx.interop()?;
-    let local_qf = interop.queue_family_index();
-    let external_qf = resolve_external_queue_family(
-        ctx.capabilities().supports_queue_family_foreign,
-        ctx.capabilities().supports_dmabuf_export,
-    );
-    let (barrier, src_stage, dst_stage, label) = if is_release {
+    let external_qf = crate::device::external_image::resolve_external_queue_family(ctx);
+    let (op, label) = if is_release {
         (
-            staging_release_barrier_on_render(raw_image, local_qf, external_qf),
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            wgpu::ExternalBarrierOp::Release {
+                dst_queue: external_qf,
+                new_layout: vk::ImageLayout::GENERAL.as_raw() as u32,
+            },
             "kylver-cross-gpu-staging-release",
         )
     } else {
         (
-            staging_acquire_barrier_on_render(raw_image, external_qf, local_qf),
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            wgpu::ExternalBarrierOp::Acquire {
+                src_queue: external_qf,
+                old_layout: vk::ImageLayout::UNDEFINED.as_raw() as u32,
+                new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
+                dst_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT.as_raw(),
+                dst_access: (vk::AccessFlags::COLOR_ATTACHMENT_READ
+                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .as_raw(),
+            },
             "kylver-cross-gpu-staging-acquire",
         )
     };
     let mut encoder = ctx
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
-        let Some(hal_enc) = hal_enc else {
-            return false;
-        };
-        // SAFETY: `hal_enc` is open in recording state; we never destroy the command buffer.
-        let cmd_buf = unsafe { hal_enc.raw_handle() };
-        if cmd_buf == vk::CommandBuffer::null() {
-            return false;
-        }
-        // SAFETY: `cmd_buf` is live on `interop.device()` and `raw_image` stays alive for borrow.
-        unsafe {
-            interop.device().cmd_pipeline_barrier(
-                cmd_buf,
-                src_stage,
-                dst_stage,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                std::slice::from_ref(&barrier),
-            );
-        }
-        true
-    };
-    // SAFETY: `encoder` belongs to `ctx.device()` and is open for recording.
-    let recorded = unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) };
-    recorded.then(|| encoder.finish())
+    // SAFETY: `texture` is an imported external staging texture on `ctx.device()` and `op` matches
+    // its cross-GPU ownership state.
+    unsafe {
+        encoder.record_external_image_barrier(texture, op);
+    }
+    Some(encoder.finish())
 }
 
 #[derive(Debug, Clone, Copy)]

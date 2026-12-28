@@ -128,7 +128,7 @@ pub(super) fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
     }
 
     // Evict destroyed client buffers and closed panels BEFORE running the tick's single
-    // non-blocking `wgpu::Device::poll(PollType::Poll)` so deferred `wgpu-core` drops are
+    // non-blocking `wgpu::Device::poll(PollType::Poll)` so deferred resource drops are
     // reclaimed immediately on the same tick.
     let _ = drain_drm_evictions(rt);
     let _ = maintain_drm_wgpu_and_sync(rt);

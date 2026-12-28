@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::OutputId;
+use kylver_gpu::wgpu;
 use kylver_gpu::{
     CaptureBlitReport, CaptureCropRect, CaptureReadbackF16Result, CaptureReadbackResult,
     CaptureSlotTicket, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR2101010, GpuError,

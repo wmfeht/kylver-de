@@ -2,6 +2,7 @@
 
 use super::super::{CaptureReadbackResult, CaptureSlotTicket};
 use super::{AsyncCaptureReadback, CaptureCropRect, GpuError, VulkanHostContext};
+use crate::wgpu;
 use std::thread;
 use std::time::{Duration, Instant};
 

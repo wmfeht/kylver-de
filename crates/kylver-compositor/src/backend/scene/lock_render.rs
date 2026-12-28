@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::{Rect, SessionLockPhase};
+use kylver_gpu::wgpu;
 use kylver_gpu::{
     BlurPassStats, GpuError, ImportedClientTexture, MemfdPanelHost, PanelId, SceneFrame, SceneItem,
     SceneLoadOp, SceneQuad, SceneResources, SceneTextureKey, VulkanHostContext,
@@ -42,7 +43,6 @@ const LOCK_CLEAR_COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 pub(super) struct SpecialFrameTarget<'a> {
     pub(super) view: &'a wgpu::TextureView,
-    pub(super) texture: Option<&'a wgpu::Texture>,
     pub(super) format: wgpu::TextureFormat,
     pub(super) spec: OutputRenderTargetSpec,
     pub(super) options: StageBRenderOptions,
@@ -538,7 +538,7 @@ impl StageBSceneHost {
             .collect();
         let active_dmabuf_count = active_dmabuf_textures.len();
         let submitted_command_buffers =
-            submit_stage_b_commands(ctx, encoder.finish(), &active_dmabuf_textures, hooks)?;
+            submit_stage_b_commands(ctx, encoder, &active_dmabuf_textures, hooks)?;
         Ok(StageBFrameReport {
             dirty_panels_encoded,
             scene_passes_encoded,
@@ -621,7 +621,7 @@ impl StageBSceneHost {
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
-        mut target: SpecialFrameTarget<'_>,
+        target: SpecialFrameTarget<'_>,
     ) -> Result<StageBFrameReport, GpuError> {
         let max_tex_dim = panel_host
             .context()
@@ -641,6 +641,38 @@ impl StageBSceneHost {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kylver-stage-b-locked-frame-encoder"),
                 });
+        if let super::types::StageBSubmitHooks::Scanout(ref scanout) = target.hooks
+            && let Some(acquire_slot) = scanout.acquire_slot
+        {
+            let _ = kylver_gpu::record_scanout_acquire(
+                panel_host.context(),
+                &mut encoder,
+                acquire_slot,
+            );
+        }
+        let result =
+            self.encode_and_submit_locked_frame(state, panel_host, (encoder, viewport, target));
+        let panel_guards = panel_host.take_pending_submit_guards();
+        let ssd_guards = self.compositor.take_pending_submit_guards();
+        if result.is_ok() {
+            for guard in panel_guards.into_iter().chain(ssd_guards) {
+                guard.settle_submitted();
+            }
+        }
+        result
+    }
+
+    fn encode_and_submit_locked_frame(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        frame: (
+            wgpu::CommandEncoder,
+            OutputSceneViewport,
+            SpecialFrameTarget<'_>,
+        ),
+    ) -> Result<StageBFrameReport, GpuError> {
+        let (mut encoder, viewport, mut target) = frame;
         let (committed_lock_surface, dirty_panels_encoded, lock_rune_panel_id) = self
             .sync_lock_frame_surfaces(
                 state,
@@ -662,12 +694,6 @@ impl StageBSceneHost {
                     lock_rune_panel_id,
                 ),
             )?;
-        if let super::types::StageBSubmitHooks::Scanout(ref scanout) = target.hooks
-            && (scanout.acquire_slot.is_some() || scanout.release_slot.is_some())
-            && let Some(target_tex) = target.texture
-        {
-            kylver_gpu::transition_texture_to_color_target(&mut encoder, target_tex);
-        }
         self.finish_and_submit_locked_frame(
             (panel_host_ref.context(), encoder),
             &synced,

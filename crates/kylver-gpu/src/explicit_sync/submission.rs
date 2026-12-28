@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 
+use std::fmt;
+use std::os::fd::OwnedFd;
+
+use ash::vk::{self, Handle};
+
 use super::{
     AcquireSyncHandle, BatchCompletion, ExplicitSyncPool, GpuError, ReleaseSyncHandle, SlotToken,
-    VulkanHostContext, WGPU_ACQUIRE_WAIT_STAGE_MASK, WgpuSyncSubmitResult,
+    VulkanHostContext, WgpuSyncSubmitResult,
 };
-use ash::vk;
-use std::os::fd::OwnedFd;
+use crate::wgpu;
 
 type Signal = (SlotToken, vk::Semaphore);
 
@@ -15,10 +19,58 @@ pub(super) struct SyncBatch {
     pub(super) signal: Option<Signal>,
 }
 
-impl SyncBatch {
-    pub(super) fn signal_sem(&self) -> Option<vk::Semaphore> {
-        self.signal.map(|(_, sem)| sem)
+pub(super) struct FenceSubmitErr(wgpu::VkSubmitError);
+
+impl FenceSubmitErr {
+    pub(super) const fn is_device_lost(&self) -> bool {
+        matches!(self.0, wgpu::VkSubmitError::DeviceLost { .. })
     }
+
+    pub(super) const fn submitted(&self) -> bool {
+        matches!(
+            self.0,
+            wgpu::VkSubmitError::DeviceLost { submitted: true }
+                | wgpu::VkSubmitError::QueueSubmitFailed(_)
+        )
+    }
+
+    pub(super) fn into_gpu_error(self, ctx: &VulkanHostContext) -> GpuError {
+        match self.0 {
+            wgpu::VkSubmitError::DeviceLost { .. } => {
+                ctx.mark_lost();
+                GpuError::DeviceLost
+            }
+            wgpu::VkSubmitError::PreSubmitRejected(msg) => {
+                GpuError::SyncObj(format!("Vulkan fence submit rejected: {msg}"))
+            }
+            wgpu::VkSubmitError::QueueSubmitFailed(code) => {
+                GpuError::SyncObj(format!("vkQueueSubmit (fence) failed with VkResult {code}"))
+            }
+        }
+    }
+}
+
+impl fmt::Display for FenceSubmitErr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "submitting an external VkFence through Rune's Queue::submit_with_vk_sync requires unsafe FFI"
+)]
+pub(super) fn submit_fence_only(
+    ctx: &VulkanHostContext,
+    fence: vk::Fence,
+) -> Result<wgpu::SubmissionIndex, FenceSubmitErr> {
+    // SAFETY: `fence` belongs to `ctx.device()`'s underlying `VkDevice`, is unsignaled, and stays
+    // alive until completion or device-idle drain.
+    unsafe {
+        ctx.queue()
+            .submit_with_vk_sync(std::iter::empty(), &[], &[], Some(fence.as_raw()))
+    }
+    .map_err(FenceSubmitErr)
 }
 
 impl ExplicitSyncPool {
@@ -76,6 +128,7 @@ impl ExplicitSyncPool {
 
     pub(super) fn export_signal(
         &mut self,
+        ctx: &VulkanHostContext,
         signal: Option<Signal>,
     ) -> Result<Option<OwnedFd>, GpuError> {
         let Some((token, sem)) = signal else {
@@ -85,11 +138,30 @@ impl ExplicitSyncPool {
             return Ok(None);
         };
         // A failed export leaves the binary semaphore signaled. Never reuse it.
-        backend.export_semaphore_sync_fd(sem).inspect_err(|_| {
+        backend.export_semaphore_sync_fd(sem).inspect_err(|err| {
+            if matches!(err, GpuError::DeviceLost) {
+                ctx.mark_lost();
+            }
             self.tracker.mark_in_flight_slot_for_destruction(token);
         })
     }
+}
 
+pub(super) struct VkSyncSubmitRequest<'a> {
+    pub(super) command_buffers: Vec<wgpu::CommandBuffer>,
+    pub(super) batch: &'a SyncBatch,
+    pub(super) wait_stage_mask: vk::PipelineStageFlags,
+    pub(super) cancel_on_pre_submit_reject: bool,
+}
+
+struct SubmitFailure<'a> {
+    batch: &'a SyncBatch,
+    completion_fence: Option<vk::Fence>,
+    err: wgpu::VkSubmitError,
+    cancel_on_pre_submit_reject: bool,
+}
+
+impl ExplicitSyncPool {
     pub(super) fn cancel_handles(
         &mut self,
         waits: Vec<AcquireSyncHandle>,
@@ -103,115 +175,176 @@ impl ExplicitSyncPool {
         }
     }
 
-    pub(super) fn submit_staged(
+    #[expect(
+        unsafe_code,
+        reason = "submitting explicit-sync external semaphores and completion fence via Rune's Queue::submit_with_vk_sync requires unsafe FFI"
+    )]
+    pub(super) fn submit_vk_sync_batch(
         &mut self,
         ctx: &VulkanHostContext,
-        command_buffers: impl IntoIterator<Item = wgpu::CommandBuffer>,
-        batch: &SyncBatch,
+        req: VkSyncSubmitRequest<'_>,
     ) -> Result<WgpuSyncSubmitResult, GpuError> {
-        let submission = {
-            let mut guard = StagedQueueSemaphoresGuard::new(self, ctx.queue(), batch);
-            let submission = ctx.queue().submit(command_buffers);
-            guard.disarm();
-            submission
-        };
-        let (consumed_signal, any_unconsumed) =
-            self.finish_staged(ctx.queue(), batch, Some(&submission));
-        if any_unconsumed {
-            self.discard_signal(consumed_signal);
-            return Err(if ctx.gpu_lost() {
-                GpuError::DeviceLost
-            } else {
-                GpuError::SyncObj(
-                    "wgpu::Queue::submit did not consume staged explicit-sync semaphores"
-                        .to_owned(),
-                )
-            });
+        let VkSyncSubmitRequest {
+            command_buffers,
+            batch,
+            wait_stage_mask,
+            cancel_on_pre_submit_reject,
+        } = req;
+        if self.backend.is_none() {
+            return Ok(submit_plain(ctx, command_buffers));
         }
+        let completion_fence =
+            self.acquire_batch_completion_fence(ctx, batch, cancel_on_pre_submit_reject)?;
 
-        if ctx.gpu_lost() {
-            self.discard_signal(consumed_signal);
-            return Err(GpuError::DeviceLost);
+        let ext_waits: Vec<wgpu::VkExternalWait> = batch
+            .wait_sems
+            .iter()
+            .map(|&sem| wgpu::VkExternalWait {
+                semaphore_raw: sem.as_raw(),
+                value: None,
+                stage_mask: wait_stage_mask.as_raw(),
+            })
+            .collect();
+        let ext_signal = batch.signal.map(|(_, sem)| wgpu::VkExternalSignal {
+            semaphore_raw: sem.as_raw(),
+            value: None,
+        });
+        let fence_raw = completion_fence.map(Handle::as_raw);
+
+        // SAFETY: All semaphores and optional `completion_fence` belong to `ctx.device()`'s
+        // underlying `VkDevice`, obey Vulkan binary wait/signal/fence rules, and are retained in
+        // `self.tracker` until GPU completion or queue-idle drain.
+        let submit_res = unsafe {
+            ctx.queue().submit_with_vk_sync(
+                command_buffers,
+                &ext_waits,
+                ext_signal.as_slice(),
+                fence_raw,
+            )
+        };
+
+        match submit_res {
+            Ok(submission) => {
+                let completion = match completion_fence {
+                    Some(fence) => BatchCompletion::VulkanFence(fence),
+                    None => BatchCompletion::WgpuSubmission(submission.clone()),
+                };
+                let _ = self.tracker.mark_in_flight(&batch.tokens, completion);
+                let release_sync_fd = self.export_signal(ctx, batch.signal)?;
+                Ok(WgpuSyncSubmitResult {
+                    submission,
+                    release_sync_fd,
+                })
+            }
+            Err(err) => Err(self.handle_submit_error(
+                ctx,
+                SubmitFailure {
+                    batch,
+                    completion_fence,
+                    err,
+                    cancel_on_pre_submit_reject,
+                },
+            )),
         }
-        let release_sync_fd = self.export_signal(consumed_signal)?;
-        Ok(WgpuSyncSubmitResult {
-            submission,
-            release_sync_fd,
-        })
     }
 
-    pub(super) fn submit_raw_signal(
+    fn acquire_batch_completion_fence(
         &mut self,
         ctx: &VulkanHostContext,
-        signal: Option<ReleaseSyncHandle>,
-    ) -> Result<Option<OwnedFd>, GpuError> {
-        let Some(handle) = signal else {
+        batch: &SyncBatch,
+        cancel_on_pre_submit_reject: bool,
+    ) -> Result<Option<vk::Fence>, GpuError> {
+        // On timeline-semaphore devices, sibling `pSignalSemaphores` are unordered with respect to
+        // each other, whereas `vkQueueSubmit`'s fence parameter is strictly ordered after all
+        // `pSignalSemaphores` (`VUID-vkDestroySemaphore-semaphore-05149`).
+        let Some(backend) = self.backend.as_mut() else {
             return Ok(None);
         };
-        self.submit_wait_and_signal_batch(ctx, &[], Some(&handle))
-            .inspect_err(|_| self.cancel_release(handle))
-    }
-
-    fn discard_signal(&mut self, signal: Option<Signal>) {
-        if let Some((token, _)) = signal {
-            self.tracker.mark_in_flight_slot_for_destruction(token);
+        if batch.signal.is_none() || !backend.uses_timeline_semaphore {
+            return Ok(None);
+        }
+        match backend.acquire_completion_fence() {
+            Ok(fence) => Ok(Some(fence)),
+            Err(err) => {
+                if matches!(err, GpuError::DeviceLost) {
+                    ctx.mark_lost();
+                }
+                if cancel_on_pre_submit_reject {
+                    self.cancel_batch_tokens(batch);
+                }
+                Err(err)
+            }
         }
     }
 
-    fn finish_staged(
+    fn handle_submit_error(
         &mut self,
-        queue: &wgpu::Queue,
-        batch: &SyncBatch,
-        submission: Option<&wgpu::SubmissionIndex>,
-    ) -> (Option<Signal>, bool) {
-        let (removed_waits, removed_signal) =
-            remove_unconsumed_wgpu_queue_semaphores(queue, &batch.wait_sems, batch.signal_sem());
-        let (mut consumed, mut any_unconsumed) = self.finish_waits(batch, removed_waits);
-        let signal = match batch.signal {
-            Some((token, _)) if removed_signal => {
-                any_unconsumed = true;
+        ctx: &VulkanHostContext,
+        failure: SubmitFailure<'_>,
+    ) -> GpuError {
+        let SubmitFailure {
+            batch,
+            completion_fence,
+            err,
+            cancel_on_pre_submit_reject,
+        } = failure;
+        match err {
+            wgpu::VkSubmitError::PreSubmitRejected(msg) => {
+                self.return_unused_fence(completion_fence);
+                if cancel_on_pre_submit_reject {
+                    self.cancel_batch_tokens(batch);
+                }
+                GpuError::SyncObj(format!("Vulkan submit rejected before submit: {msg}"))
+            }
+            wgpu::VkSubmitError::DeviceLost { submitted: false } => {
+                ctx.mark_lost();
+                self.return_unused_fence(completion_fence);
+                if cancel_on_pre_submit_reject {
+                    self.cancel_batch_tokens(batch);
+                }
+                GpuError::DeviceLost
+            }
+            wgpu::VkSubmitError::DeviceLost { submitted: true } => {
+                ctx.mark_lost();
+                self.track_failed_submitted_batch(batch, completion_fence);
+                GpuError::DeviceLost
+            }
+            wgpu::VkSubmitError::QueueSubmitFailed(code) => {
+                self.track_failed_submitted_batch(batch, completion_fence);
+                GpuError::SyncObj(format!("vkQueueSubmit failed with VkResult {code}"))
+            }
+        }
+    }
+
+    fn return_unused_fence(&mut self, fence: Option<vk::Fence>) {
+        if let (Some(fence), Some(backend)) = (fence, self.backend.as_mut()) {
+            backend.idle_fences.push(fence);
+        }
+    }
+
+    fn cancel_batch_tokens(&mut self, batch: &SyncBatch) {
+        let signal_token = batch.signal.map(|(token, _)| token);
+        for &token in &batch.tokens {
+            if signal_token == Some(token) {
                 self.cancel_release_token(token);
-                None
-            }
-            Some((token, _)) => {
-                consumed.push(token);
-                batch.signal
-            }
-            None => None,
-        };
-        self.track_consumed(&consumed, submission);
-        (signal, any_unconsumed)
-    }
-
-    fn finish_waits(
-        &mut self,
-        batch: &SyncBatch,
-        removed_waits: Vec<bool>,
-    ) -> (Vec<SlotToken>, bool) {
-        let mut consumed = Vec::with_capacity(batch.tokens.len());
-        let mut any_unconsumed = false;
-        for (&token, removed) in batch.tokens.iter().zip(removed_waits) {
-            if removed {
-                any_unconsumed = true;
-                self.cancel_acquire_token(token);
             } else {
-                consumed.push(token);
+                self.cancel_acquire_token(token);
             }
         }
-        (consumed, any_unconsumed)
     }
 
-    fn track_consumed(
+    fn track_failed_submitted_batch(
         &mut self,
-        consumed: &[SlotToken],
-        submission: Option<&wgpu::SubmissionIndex>,
+        batch: &SyncBatch,
+        completion_fence: Option<vk::Fence>,
     ) {
-        if !consumed.is_empty() {
-            let completion = match submission {
-                Some(index) => BatchCompletion::WgpuSubmission(index.clone()),
-                None => BatchCompletion::Unfenced,
-            };
-            self.tracker.mark_in_flight(consumed, completion);
+        let completion = match completion_fence {
+            Some(fence) => BatchCompletion::UnfencedFence(fence),
+            None => BatchCompletion::Unfenced,
+        };
+        let _ = self.tracker.mark_in_flight(&batch.tokens, completion);
+        if let Some((token, _)) = batch.signal {
+            self.tracker.mark_in_flight_slot_for_destruction(token);
         }
     }
 }
@@ -226,23 +359,23 @@ pub(super) fn submit_plain(
     }
 }
 
-pub(super) struct StagedQueueSemaphoresGuard<'a> {
+pub(super) struct PendingHandlesGuard<'a> {
     pool: &'a mut ExplicitSyncPool,
-    queue: &'a wgpu::Queue,
-    batch: &'a SyncBatch,
+    waits: Vec<AcquireSyncHandle>,
+    signal: Option<ReleaseSyncHandle>,
     armed: bool,
 }
 
-impl<'a> StagedQueueSemaphoresGuard<'a> {
+impl<'a> PendingHandlesGuard<'a> {
     pub(super) const fn new(
         pool: &'a mut ExplicitSyncPool,
-        queue: &'a wgpu::Queue,
-        batch: &'a SyncBatch,
+        waits: Vec<AcquireSyncHandle>,
+        signal: Option<ReleaseSyncHandle>,
     ) -> Self {
         Self {
             pool,
-            queue,
-            batch,
+            waits,
+            signal,
             armed: true,
         }
     }
@@ -252,57 +385,13 @@ impl<'a> StagedQueueSemaphoresGuard<'a> {
     }
 }
 
-impl Drop for StagedQueueSemaphoresGuard<'_> {
+impl Drop for PendingHandlesGuard<'_> {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        let (signal, _) = self.pool.finish_staged(self.queue, self.batch, None);
-        self.pool.discard_signal(signal);
+        let waits = std::mem::take(&mut self.waits);
+        let signal = self.signal.take();
+        self.pool.cancel_handles(waits, signal);
     }
-}
-
-#[expect(
-    unsafe_code,
-    reason = "staging explicit-sync wait/signal semaphores onto wgpu_hal::vulkan::Queue requires unsafe wgpu::Queue::as_hal"
-)]
-pub(super) fn stage_wgpu_queue_semaphores(
-    queue: &wgpu::Queue,
-    wait_sems: &[vk::Semaphore],
-    signal_sem: Option<vk::Semaphore>,
-) -> bool {
-    // SAFETY: `queue` is a live `wgpu::Queue` owned by `VulkanHostContext`; we never destroy
-    // the underlying HAL queue and only call its mutex-protected semaphore staging methods.
-    let Some(hal_queue) = (unsafe { queue.as_hal::<wgpu_hal::api::Vulkan>() }) else {
-        return false;
-    };
-    for &sem in wait_sems {
-        hal_queue.add_wait_semaphore(sem, None, WGPU_ACQUIRE_WAIT_STAGE_MASK);
-    }
-    if let Some(sem) = signal_sem {
-        hal_queue.add_signal_semaphore(sem, None);
-    }
-    true
-}
-
-#[expect(
-    unsafe_code,
-    reason = "checking and removing unconsumed explicit-sync semaphores from wgpu_hal::vulkan::Queue requires unsafe wgpu::Queue::as_hal"
-)]
-pub(super) fn remove_unconsumed_wgpu_queue_semaphores(
-    queue: &wgpu::Queue,
-    wait_sems: &[vk::Semaphore],
-    signal_sem: Option<vk::Semaphore>,
-) -> (Vec<bool>, bool) {
-    // SAFETY: `queue` is a live `wgpu::Queue` owned by `VulkanHostContext`; we never destroy
-    // the underlying HAL queue and only call its mutex-protected semaphore removal methods.
-    let Some(hal_queue) = (unsafe { queue.as_hal::<wgpu_hal::api::Vulkan>() }) else {
-        return (vec![false; wait_sems.len()], false);
-    };
-    let removed_waits = wait_sems
-        .iter()
-        .map(|&sem| hal_queue.remove_wait_semaphore(sem))
-        .collect();
-    let removed_signal = signal_sem.is_some_and(|sem| hal_queue.remove_signal_semaphore(sem));
-    (removed_waits, removed_signal)
 }

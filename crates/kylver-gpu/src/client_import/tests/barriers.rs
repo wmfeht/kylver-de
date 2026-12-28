@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 
 pub(super) fn check_descriptors() {
     let fake_image = vk::Image::null();
@@ -83,15 +84,11 @@ pub(super) fn check_live_barriers(
         .expect("poll live barrier submission");
 }
 
-#[expect(
-    unsafe_code,
-    reason = "extracting a real non-owning vk::Image handle from a wgpu::Texture for live Vulkan barrier testing requires unsafe as_hal and raw_handle"
-)]
 pub(crate) fn make_live_vulkan_test_dmabuf_tex(
     ctx: &VulkanHostContext,
     generation: u64,
 ) -> ImportedClientTexture {
-    let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+    let desc = wgpu::TextureDescriptor {
         label: Some("kylver-test-vk-barrier-tex"),
         size: wgpu::Extent3d {
             width: 4,
@@ -104,8 +101,12 @@ pub(crate) fn make_live_vulkan_test_dmabuf_tex(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
-    });
-    // Initialize texture contents so its layout starts in a valid Vulkan state on llvmpipe.
+    };
+    let (texture, raw_image) = crate::device::external_image::create_test_external_texture(
+        ctx,
+        &desc,
+        vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+    );
     ctx.queue().write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
@@ -126,15 +127,6 @@ pub(crate) fn make_live_vulkan_test_dmabuf_tex(
         },
     );
 
-    // SAFETY: `texture` was created on `ctx.device()` and stays alive inside the returned
-    // `ImportedClientTexture`; we never manually destroy the HAL texture.
-    let hal_tex_guard = unsafe { texture.as_hal::<wgpu_hal::api::Vulkan>() };
-    let raw_image = hal_tex_guard.as_ref().map(|hal_tex| {
-        // SAFETY: `hal_tex` belongs to the live `texture`; we never manually destroy the
-        // returned `vk::Image`.
-        unsafe { hal_tex.raw_handle() }
-    });
-    drop(hal_tex_guard);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     ImportedClientTexture {
         view,

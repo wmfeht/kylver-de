@@ -74,11 +74,10 @@ moxcms = "0.8"
 notify = "8.2"
 pipewire = "0.9"
 png = "0.18"
-# Rune is pinned to one git rev across the workspace alongside its required [patch.crates-io] below.
-# Last revision before Rune #7994 replaced the Linux renderer's shared wgpu device types.
-rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e", default-features = false, features = ["embedded-fonts", "png", "svg"] }
-rune-fx = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e", default-features = false }
-rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e", default-features = false }
+# Rune is pinned to one git rev across the workspace (direct Vulkan backend via `rune::wgpu`).
+rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false, features = ["embedded-fonts", "png", "svg", "wgsl-compiler", "retained-paint"] }
+rune-fx = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false }
+rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false, features = ["menu"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "net", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -107,8 +106,6 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-scanner = "0.31"
 wayland-server = { version = "0.31", features = ["libwayland_1_23"] }
-wgpu = { version = "30.0", default-features = false }
-wgpu-hal = { version = "30.0", default-features = false }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 xkbcommon = "0.8"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
@@ -149,10 +146,3 @@ opt-level = 3
 opt-level = 3
 lto = true
 codegen-units = 1
-
-# Patches Rune's root Cargo.toml carries. Cargo does not inherit a dependency's [patch] table;
-# keep these revs in lockstep with `rune` above.
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }

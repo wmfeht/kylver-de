@@ -5,6 +5,7 @@ use super::pixels::{self, read_raw_texture_bytes};
 use super::{CaptureCropRect, VulkanHostContext};
 use crate::dmabuf_bridge::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888};
 use crate::format_table::{ClientFormatInfo, DRM_FORMAT_XRGB8888, fourcc_to_client_format};
+use crate::wgpu;
 
 pub(super) struct RgbaBlits<'a> {
     ctx: &'a VulkanHostContext,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use kylver_tokens::{SemanticTokens, ThemeStore};
 
 use super::backdrop_blur::render_no_cursor_frame;

@@ -31,7 +31,7 @@ The 20-crate Cargo workspace builds the desktop, the development tools (`kylver-
 
 | Crate | Holds | Workspace Deps |
 | --- | --- | --- |
-| `kylver-gpu` | **Only crate owning GPU `unsafe`**. `ash` + `wgpu-hal` `VulkanHostContext`, `rune::render::Gpu::try_from_wgpu`, DMA-BUF/SHM/single-pixel texture caches, `ExplicitSyncPool`, `ScanoutSwapchain`, `SceneCompositor` (single-`vkQueueSubmit` pass, linear HDR pipeline, concentric SDF clipping), `BackdropBlurPipeline`, `AsyncCaptureReadback`, `MemfdPanelHost`, `evaluate_direct_scanout`, and `GPU_LOST` recovery. | `kylver-core`, `kylver-protocol`, `kylver-tokens` |
+| `kylver-gpu` | **Only crate owning GPU `unsafe`**. Rune direct Vulkan (`rune::wgpu`) + `ash` Linux interop `VulkanHostContext`, `rune::render::Gpu::try_from_wgpu`, DMA-BUF/SHM/single-pixel texture caches, `ExplicitSyncPool` (`Queue::submit_with_vk_sync`), `ScanoutSwapchain`, `SceneCompositor` (single-`vkQueueSubmit` pass, linear HDR pipeline, concentric SDF clipping), `BackdropBlurPipeline`, `AsyncCaptureReadback`, `MemfdPanelHost`, `evaluate_direct_scanout`, and `GPU_LOST` recovery. | `kylver-core`, `kylver-protocol`, `kylver-tokens` |
 | `kylver-ssd` | 100% safe CPU-side Rune Server-Side Decorations (floating titlebars, tab strips, tiling borders, overview cards/labels/filter HUD, inverse hit-testing, CSD/SSD negotiation). | `kylver-core`, `kylver-kit`, `kylver-tokens` |
 | `kylver-compositor` | Smithay Wayland/DRM/KMS/GBM/libinput + nested `winit`/`wgpu::Surface` + headless backends (zero GLES/EGL), color management (`wp_color_manager_v1` + `frog_color_management_v1`), DRM HDR/VRR, `ext-session-lock-v1` + `LockerSupervisor`, `StashSuspendManager`, `ShellSupervisor`, `--session` bootstrap, capture/recording, and `zbus` control. | `kylver-core`, `kylver-gpu`, `kylver-luau`, `kylver-protocol` (`server`), `kylver-ssd`, `kylver-tokens` |
 
@@ -146,11 +146,11 @@ flowchart BT
 3. **Strict PipeWire & GTK quarantine (`deny.toml`):** `gtk4` and `gdk4` are banned workspace-wide. `pipewire` (`wrappers = ["kylver-portal"]`) and `libspa` (`wrappers = ["kylver-portal", "pipewire"]`) are quarantined strictly to `kylver-portal`, so ScreenCast consumers can never stall DRM VSync or bloat the shell.
 4. **`kylverctl` stays tiny:** Depends only on `kylver-protocol`, `kylver-tokens`, and lightweight CLI/serialization crates—never `tokio`, `zbus`, Rune, Smithay, `mlua`, PipeWire, or GPU crates.
 5. **Quarantined `unsafe` & zero GLES/EGL:** Workspace lints set `unsafe_code = "deny"` and `multiple_unsafe_ops_per_block = "deny"`. All `unsafe` is confined to minimal FFI/buffer boundaries with `#[expect(unsafe_code, reason = "...")]` and `// SAFETY:` comments:
-   - Vulkan/DMA-BUF/explicit-sync/`wgpu-hal` in `crates/kylver-gpu/src/{device,transfer,client_import,dmabuf_bridge,explicit_sync,scanout_target}/`
+   - Vulkan/DMA-BUF/explicit-sync interop in `crates/kylver-gpu/src/{device,transfer,client_import,dmabuf_bridge,explicit_sync,scanout_target}/`
    - `wl_shm` raw-pointer buffer helpers (`crates/kylver-compositor/src/backend/scene/surface_extract.rs`, `crates/kylver-compositor/src/capture/shm.rs`) and async-signal-safe `pre_exec` `RLIMIT_NOFILE` restoration (`crates/kylver-compositor/src/rlimit.rs`); DRM and nested backends remain 100% safe Rust with zero `GlesRenderer`/EGL
    - PipeWire/`libspa` C-FFI in `crates/kylver-portal/src/pw_stream/ffi.rs`
    - PAM C-FFI in `crates/kylver-services/src/pam/{linux_pam.rs,identity.rs}`
-6. **Self-contained Rune pin:** `anomalyco/rune`, `rune-kit`, and their mirrored `[patch.crates-io]` entries (`wgpu`, `wgpu-hal`, `naga`) stay locked to one git revision in the root `Cargo.toml`.
+6. **Self-contained Rune pin:** `anomalyco/rune`, `rune-fx`, and `rune-kit` stay locked to one git revision in the root `Cargo.toml`; external `wgpu` and `wgpu-hal` crates are banned via `deny.toml`.
 
 ## Repository Layout (Non-Crate Directories)
 

@@ -190,9 +190,11 @@ impl SsdSceneBuilder {
             (1.0, 1.0),
             Env::new(true, safe_scale),
         );
-        // Enforce 100% CPU-side rasterization with transparent root backdrop.
+        // Enforce 100% CPU-side rasterization with transparent root backdrop and pre-flattened
+        // window-space instances for the compositor SSD renderer.
         runtime.set_font_smoothing(FontSmoothing::Off);
         runtime.set_transparent(true);
+        runtime.set_spatial_nodes_enabled(false);
         let last_atlas_resets = runtime.text.atlas.resets();
 
         Self {

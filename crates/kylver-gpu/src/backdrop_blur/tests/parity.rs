@@ -5,6 +5,7 @@ use crate::compositor::{
     SceneCompositor, SceneFrame, SceneItem, SceneLoadOp, SceneResources, SceneTextureKey,
     readback_texture_rgba,
 };
+use crate::wgpu;
 use kylver_core::WindowPose;
 struct Case {
     label: &'static str,

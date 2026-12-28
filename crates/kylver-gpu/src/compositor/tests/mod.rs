@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::f32::consts::FRAC_PI_2;
 
 use kylver_core::{Anchor, Rect, WindowId, WindowPose};

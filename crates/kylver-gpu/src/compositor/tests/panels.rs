@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 
 #[derive(Clone)]
 struct TestPanelModel {
@@ -162,6 +163,9 @@ fn internal_texture_panel_host_composites_in_single_encoder_and_reuses_bind_grou
         frame,
     };
     scene.composite(&panel_host, encoder, "encode scene pass 1");
+    for guard in panel_host.take_pending_submit_guards() {
+        guard.settle_submitted();
+    }
     scene.check_first_frame(&panel_host, panel_id);
     let rgba_1 = readback_texture_rgba(panel_host.context(), &target, out_w, out_h)
         .expect("readback frame 1");
@@ -450,6 +454,9 @@ fn coalesced_queue_commit_preserves_superseded_dirty_atlas_rows() {
         frame,
     }
     .composite(&panel_host, encoder, "encode scene pass");
+    for guard in panel_host.take_pending_submit_guards() {
+        guard.settle_submitted();
+    }
     let rgba = readback_texture_rgba(panel_host.context(), &target, panel_w, panel_h)
         .expect("readback coalesced panel");
     let lit = count_white_glyph_pixels(&rgba, panel_w, 0..panel_w, 20..panel_h);

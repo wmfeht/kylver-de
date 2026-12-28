@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use kylver_gpu::wgpu;
 
 #[derive(Clone)]
 pub(super) struct FrostedPanelModel {

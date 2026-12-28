@@ -30,7 +30,6 @@ smithay = { version = "0.7", default-features = false, features = [
 ] }
 tear-host = { git = "https://github.com/anomalyco/tear", tag = "v0.3.1" }
 tempfile = "3"
-wgpu = { version = "30.0", default-features = false, features = ["std", "vulkan", "wgsl"] }
 
 [profile.dev]
 debug = 0
@@ -58,8 +57,3 @@ opt-level = 0
 
 [profile.dev.package.kylver-ssd]
 opt-level = 0
-
-[patch.crates-io]
-wgpu = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "77fbc5b60c2aaeffe11997446d6e6f74f6de1b6e" }

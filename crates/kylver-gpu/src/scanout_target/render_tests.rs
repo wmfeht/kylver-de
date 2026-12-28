@@ -2,10 +2,11 @@
 
 use super::{
     DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, ScanoutSlot, VulkanHostContext,
-    encode_scanout_acquire, encode_scanout_release, encode_scanout_restore_color_target,
+    encode_scanout_acquire, encode_scanout_release,
 };
 use crate::compositor::readback_texture_rgba;
 use crate::format_table::fourcc_to_client_format;
+use crate::wgpu;
 use ash::vk;
 use std::sync::atomic::AtomicBool;
 
@@ -58,19 +59,17 @@ pub(super) fn make_live_vulkan_test_scanout_slot(ctx: &VulkanHostContext) -> Sca
     make_live_vulkan_test_scanout_slot_with_sampling(ctx, false)
 }
 
-#[expect(
-    unsafe_code,
-    reason = "extracting a real non-owning vk::Image handle from a wgpu::Texture for live merged scanout+DMA-BUF barrier testing requires unsafe as_hal and raw_handle"
-)]
 pub(super) fn make_live_vulkan_test_scanout_slot_with_sampling(
     ctx: &VulkanHostContext,
     supports_sampling: bool,
 ) -> ScanoutSlot {
     let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC;
+    let mut vk_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
     if supports_sampling {
         usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+        vk_usage |= vk::ImageUsageFlags::SAMPLED;
     }
-    let texture = ctx.device().create_texture(&wgpu::TextureDescriptor {
+    let desc = wgpu::TextureDescriptor {
         label: Some("kylver-test-merged-scanout-slot"),
         size: wgpu::Extent3d {
             width: 8,
@@ -83,18 +82,9 @@ pub(super) fn make_live_vulkan_test_scanout_slot_with_sampling(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage,
         view_formats: &[],
-    });
-    // SAFETY: `texture` belongs to `ctx.device()` and lives inside the returned `ScanoutSlot`;
-    // we never destroy the underlying HAL texture.
-    let hal_tex_guard = unsafe { texture.as_hal::<wgpu_hal::api::Vulkan>() };
-    let raw_image = hal_tex_guard
-        .as_ref()
-        .map(|hal_tex| {
-            // SAFETY: `hal_tex` belongs to the live `texture`; we never destroy `vk::Image`.
-            unsafe { hal_tex.raw_handle() }
-        })
-        .unwrap_or(vk::Image::null());
-    drop(hal_tex_guard);
+    };
+    let (texture, raw_image) =
+        crate::device::external_image::create_test_external_texture(ctx, &desc, vk_usage);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     ScanoutSlot {
         view,
@@ -104,7 +94,7 @@ pub(super) fn make_live_vulkan_test_scanout_slot_with_sampling(
         height: 8,
         format_info: fourcc_to_client_format(DRM_FORMAT_ABGR8888).expect("ABGR8888 format"),
         modifier: DRM_FORMAT_MOD_LINEAR,
-        raw_image,
+        raw_image: raw_image.unwrap_or(vk::Image::null()),
         supports_sampling,
         supports_copy_src: true,
         swaps_red_blue: false,
@@ -161,17 +151,14 @@ pub(super) fn render_loopback(
         assert_rgb(&pixels, [204, 51, 102]);
         assert_eq!(pixels[3], 255);
 
-        let restore = encode_scanout_restore_color_target(ctx, slot);
-        let release = encode_scanout_release(ctx, slot);
-        let cmds: Vec<wgpu::CommandBuffer> = [restore, release].into_iter().flatten().collect();
-        if !cmds.is_empty() {
-            let rel_sub = ctx.queue().submit(cmds);
+        if let Some(release) = encode_scanout_release(ctx, slot) {
+            let rel_sub = ctx.queue().submit([release]);
             ctx.device()
                 .poll(wgpu::PollType::Wait {
                     submission_index: Some(rel_sub),
                     timeout: None,
                 })
-                .expect("wait for scanout restore and release barrier");
+                .expect("wait for scanout release barrier");
         }
         return;
     }
@@ -185,13 +172,4 @@ pub(super) fn render_loopback(
             })
             .expect("wait for scanout release barrier");
     }
-}
-
-pub(super) fn merged_clear(ctx: &VulkanHostContext, slot: &ScanoutSlot) -> wgpu::CommandBuffer {
-    color_pass(
-        ctx,
-        slot.view(),
-        wgpu::LoadOp::Clear(wgpu::Color::GREEN),
-        ("kylver-test-merged-scene", "kylver-test-merged-clear"),
-    )
 }

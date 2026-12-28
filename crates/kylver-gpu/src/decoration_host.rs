@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::collections::{HashMap, HashSet};
 
 use kylver_core::{PLASMA_EFFECT_MARK_BASE, WindowId};
@@ -197,6 +198,7 @@ pub struct DecorationRenderHost {
     tick: u64,
     render_count: u64,
     batch_encoder: Option<wgpu::CommandEncoder>,
+    batch_submit_guards: Vec<rune::render::ExternalSubmitGuard>,
 }
 
 impl std::fmt::Debug for DecorationRenderHost {
@@ -254,15 +256,21 @@ impl DecorationRenderHost {
             tick: 0,
             render_count: 0,
             batch_encoder: None,
+            batch_submit_guards: Vec::new(),
         })
     }
 
     pub fn install_batch_encoder(&mut self, encoder: wgpu::CommandEncoder) {
+        self.batch_submit_guards.clear();
         self.batch_encoder = Some(encoder);
     }
 
     pub fn take_batch_encoder(&mut self) -> Option<wgpu::CommandEncoder> {
         self.batch_encoder.take()
+    }
+
+    pub fn take_batch_submit_guards(&mut self) -> Vec<rune::render::ExternalSubmitGuard> {
+        std::mem::take(&mut self.batch_submit_guards)
     }
 
     #[must_use]
@@ -302,6 +310,7 @@ impl DecorationRenderHost {
 
     pub fn discard_unsubmitted_batch(&mut self) {
         self.batch_encoder = None;
+        self.batch_submit_guards.clear();
         self.gradient_pipeline.begin_frame();
         self.clear();
         self.glyph_sync.invalidate();
@@ -860,9 +869,9 @@ impl DecorationRenderHost {
         if matches!(target, DecorationBackingTarget::InternalTexture { .. })
             && let Some(mut shared_encoder) = self.batch_encoder.take()
         {
-            // `rune::render::Renderer::before_submit` is crate-private; `draw`/`draw_with`
-            // flushes per-pass uploads directly into the shared encoder before submission.
             self.prepare_and_encode_into(target, draw, &mut shared_encoder);
+            let guard = self.renderer.prepare_external_submit(&mut shared_encoder);
+            self.batch_submit_guards.push(guard);
             self.batch_encoder = Some(shared_encoder);
             return Ok(None);
         }

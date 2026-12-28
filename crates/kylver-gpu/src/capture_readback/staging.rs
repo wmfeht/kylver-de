@@ -4,6 +4,7 @@ use super::{
     BYTES_PER_PIXEL, CaptureCropRect, CapturePixelFormat, CaptureReadbackResult, CopyMetadata,
     GpuError, MapOutcomeSlot, MappedCaptureFrame, StagingSlot, VulkanHostContext,
 };
+use crate::wgpu;
 use std::sync::{Arc, Mutex};
 
 impl StagingSlot {

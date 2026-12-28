@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 
 pub(super) fn reject_invalid_geometry(
     fallback_ctx: &VulkanHostContext,

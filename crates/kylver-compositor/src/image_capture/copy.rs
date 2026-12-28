@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use kylver_gpu::wgpu;
 
 pub(super) struct RenderPass<'a> {
     pub(super) scene: &'a mut StageBSceneHost,

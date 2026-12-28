@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 
 use crate::compositor::{PhysicalRect, sanitize_scissor_rects};
 

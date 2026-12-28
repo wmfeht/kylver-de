@@ -6,6 +6,7 @@ use crate::compositor::{
     ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, ALPHA_MODE_PREMULTIPLIED_OPTICAL, ALPHA_MODE_STRAIGHT,
     INPUT_KIND_HLG, QuadColorUniforms, readback_texture_rgba_f32,
 };
+use crate::wgpu;
 use kylver_core::hdr::{display_p3_to_bt2020_matrix, identity_mat3, rec709_to_bt2020_matrix};
 use kylver_tokens::hdr::{HdrContentConfig, SdrEotfMode, SdrToHdrConfig, ToneMapOperator};
 

@@ -13,6 +13,7 @@ use crate::compositor::{
     HdrQuadUniforms, INPUT_KIND_PQ, OutputTargetEncoding, PhysicalRect, QuadColorUniforms,
     SCENE_HDR_WGSL, ScenePipelineMode, readback_texture_rgb10a2, readback_texture_rgba_f32,
 };
+use crate::wgpu;
 use kylver_core::hdr::{
     LuminanceRange, PQ_MAX_NITS, bt1886_k, bt2020_to_rec709_matrix, decode_bt1886_scalar,
     identity_mat3, linear_to_pq, rec709_to_bt2020_matrix,

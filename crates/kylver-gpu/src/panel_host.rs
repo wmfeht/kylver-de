@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::mem::size_of;
 
-use bytemuck::Zeroable;
 use kylver_protocol::shm_ring::{
-    FrameCommitMeta, INSTANCE_BYTE_SIZE, PanelGlassSpec, ShmRingError, ShmRingReader,
+    FrameCommitMeta, INSTANCE_BYTE_SIZE, PanelGlassSpec, ShmRingReader,
 };
 use kylver_tokens::Rgba;
-use rune::render::{Instance, OFFSCREEN_FORMAT, Renderer};
-use tracing::{debug, info};
+use rune::render::{Instance, Renderer};
+use tracing::info;
 
 use crate::atlas_mirror::MirrorAtlas;
 use crate::device::VulkanHostContext;
@@ -20,10 +20,12 @@ use crate::image_atlas_mirror::MirrorImageAtlas;
 
 mod backing;
 mod damage;
+mod frame;
 mod surface;
 
 use backing::PanelBackingTarget;
 use damage::PanelDamageHistory;
+use frame::PanelFrame;
 
 // Compile-time ABI guard: the `memfd` ring wire format packs 128-byte `rune::render::Instance`
 // records directly with zero per-field marshaling.
@@ -87,11 +89,12 @@ pub struct MemfdPanelSurface {
 }
 
 pub struct MemfdPanelHost {
-    // Field order is load-bearing: `panels` and `idle_renderers` hold GPU resources backed by
-    // `ctx` and must drop before `ctx` tears down the `wgpu::Device` / `VkDevice`.
+    // Field order is load-bearing: `panels`, `idle_renderers`, and `pending_submit_guards` hold
+    // GPU resources backed by `ctx` and must drop before `ctx` tears down the `VkDevice`.
     panels: BTreeMap<PanelId, MemfdPanelSurface>,
     keys: BTreeMap<String, PanelId>,
     idle_renderers: Vec<Renderer>,
+    pending_submit_guards: Vec<rune::render::ExternalSubmitGuard>,
     max_idle_renderers: usize,
     frame_counter: u64,
     target_mode: PanelTargetMode,
@@ -144,12 +147,17 @@ impl MemfdPanelHost {
             panels: BTreeMap::new(),
             keys: BTreeMap::new(),
             idle_renderers: Vec::new(),
+            pending_submit_guards: Vec::new(),
             max_idle_renderers: DEFAULT_MAX_IDLE_RENDERERS,
             frame_counter: 0,
             target_mode,
             ctx_generation: 1,
             ctx,
         }
+    }
+
+    pub fn take_pending_submit_guards(&mut self) -> Vec<rune::render::ExternalSubmitGuard> {
+        std::mem::take(&mut self.pending_submit_guards)
     }
 
     #[must_use]
@@ -438,7 +446,8 @@ impl MemfdPanelHost {
             let Some(commit) = panel.pending_commit.take() else {
                 continue;
             };
-            if frame.encode_panel_commit(panel, &commit, encoder)? {
+            if let Some(guard) = frame.encode_panel_commit(panel, &commit, encoder)? {
+                self.pending_submit_guards.push(guard);
                 encoded += 1;
             }
         }
@@ -460,12 +469,18 @@ impl MemfdPanelHost {
             .get_mut(&panel_id)
             .ok_or(GpuError::PanelNotFound(panel_id))?;
         sync_superseded_pending_commit(panel)?;
-        PanelFrame {
+        let guard = PanelFrame {
             ctx: &self.ctx,
             idle_renderers: &mut self.idle_renderers,
             frame_counter: self.frame_counter,
         }
-        .encode_panel_commit(panel, commit, encoder)
+        .encode_panel_commit(panel, commit, encoder)?;
+        if let Some(guard) = guard {
+            self.pending_submit_guards.push(guard);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     pub fn ingest_commit(
@@ -493,17 +508,18 @@ impl MemfdPanelHost {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kylver-memfd-panel-pass"),
                 });
-        let encoded = PanelFrame {
+        let Some(guard) = PanelFrame {
             ctx: &self.ctx,
             idle_renderers: &mut self.idle_renderers,
             frame_counter: self.frame_counter,
         }
-        .encode_panel_commit(panel, commit, &mut encoder)?;
-        if !encoded {
+        .encode_panel_commit(panel, commit, &mut encoder)?
+        else {
             return Ok(false);
-        }
+        };
 
         panel.submit_frame(&self.ctx, encoder)?;
+        guard.settle_submitted();
         Ok(true)
     }
 
@@ -514,6 +530,7 @@ impl MemfdPanelHost {
             mode = ?self.target_mode,
             "recreating VulkanHostContext and panel targets after GPU_LOST"
         );
+        self.pending_submit_guards.clear();
         // Clear pooled idle renderers before recreating VulkanHostContext so their GPU resources
         // release cleanly on the old VkDevice ahead of device teardown.
         self.idle_renderers.clear();
@@ -563,128 +580,6 @@ fn sync_superseded_pending_commit(panel: &mut MemfdPanelSurface) -> Result<(), G
         return Ok(());
     };
     panel.sync_commit_atlases(&prev)
-}
-
-struct PanelFrame<'a> {
-    ctx: &'a VulkanHostContext,
-    idle_renderers: &'a mut Vec<Renderer>,
-    frame_counter: u64,
-}
-
-impl PanelFrame<'_> {
-    fn checkout_renderer(&mut self) -> Result<Renderer, GpuError> {
-        if let Some(warm) = self.idle_renderers.pop() {
-            return Ok(warm);
-        }
-        Renderer::try_new(self.ctx.device(), OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)
-    }
-
-    fn encode_panel_commit(
-        &mut self,
-        panel: &mut MemfdPanelSurface,
-        commit: &FrameCommitMeta,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<bool, GpuError> {
-        if panel.reuse_frame(commit) {
-            return Ok(false);
-        }
-
-        self.ensure_panel_renderer(panel)?;
-        let ring = panel
-            .ring
-            .as_ref()
-            .ok_or(GpuError::RingNotAttached(panel.id))?;
-
-        std::mem::swap(&mut panel.prev_instances, &mut panel.instances);
-        if let Err(err) = read_instances(ring, commit, &mut panel.instances) {
-            std::mem::swap(&mut panel.prev_instances, &mut panel.instances);
-            return Err(err);
-        }
-
-        panel.sync_commit_atlases(commit)?;
-        panel.record_commit_damage(commit.frame_seq);
-
-        self.encode_panel_draw(panel, encoder)?;
-
-        panel.last_frame_seq = Some(commit.frame_seq);
-        panel.last_glass = commit.glass;
-        panel.last_wants_next_frame = commit.wants_next_frame;
-        panel.last_active_frame = self.frame_counter;
-        panel.render_count = panel.render_count.saturating_add(1);
-        panel.needs_rerender = false;
-
-        debug!(
-            panel = %panel.id,
-            key = %panel.key,
-            frame_seq = commit.frame_seq,
-            instances = commit.instance_count,
-            atlas_height = panel.atlas.gpu_atlas_height(),
-            dmabuf = panel.target.is_dmabuf(),
-            internal_texture = panel.target.is_internal_texture(),
-            "encoded out-of-process memfd panel frame"
-        );
-
-        Ok(true)
-    }
-
-    fn ensure_panel_renderer(&mut self, panel: &mut MemfdPanelSurface) -> Result<(), GpuError> {
-        if panel.renderer.is_some() {
-            return Ok(());
-        }
-        let renderer = self.checkout_renderer()?;
-        // A recycled or freshly created Renderer does not hold this panel's cached R8 glyph atlas
-        // rows or RGBA8 image atlas pages. Invalidating both mirrors before sync forces a full
-        // re-upload into the checked-out Renderer even when `commit` carries zero incremental diffs.
-        panel.atlas.invalidate();
-        panel.image_atlas.invalidate();
-        panel.renderer = Some(renderer);
-        Ok(())
-    }
-
-    fn encode_panel_draw(
-        &self,
-        panel: &mut MemfdPanelSurface,
-        encoder: &mut wgpu::CommandEncoder,
-    ) -> Result<(), GpuError> {
-        let device = self.ctx.device();
-        let queue = self.ctx.queue();
-        let viewport = (panel.width, panel.height);
-        let clear_color = panel.clear_color;
-        let Some(renderer) = panel.renderer.as_mut() else {
-            return Err(GpuError::RendererInit(
-                "panel renderer unexpectedly absent after checkout".to_owned(),
-            ));
-        };
-        let _ranges = renderer.prepare_lists(
-            device,
-            queue,
-            panel.atlas.atlas_mut(),
-            &[panel.instances.as_slice()],
-            viewport,
-        );
-        renderer.upload_images(device, queue, panel.image_atlas.prepare_for_upload());
-        renderer.draw(encoder, panel.target.render_view(), clear_color);
-        panel.has_rendered_instances = true;
-        Ok(())
-    }
-}
-
-fn read_instances(
-    ring: &ShmRingReader,
-    commit: &FrameCommitMeta,
-    instances: &mut Vec<Instance>,
-) -> Result<(), GpuError> {
-    ring.layout().validate_commit(commit)?;
-
-    let slot_idx = usize::try_from(commit.slot_idx).map_err(|_| ShmRingError::Overflow)?;
-    let instance_count =
-        usize::try_from(commit.instance_count).map_err(|_| ShmRingError::Overflow)?;
-    instances.resize(instance_count, Instance::zeroed());
-    if instance_count > 0 {
-        let raw_bytes: &mut [u8] = bytemuck::cast_slice_mut(instances.as_mut_slice());
-        ring.read_slot_instances_into(slot_idx, commit.instance_count, raw_bytes)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

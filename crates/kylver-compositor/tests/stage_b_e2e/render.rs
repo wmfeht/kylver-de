@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::ops::Range;
 
 use kylver_compositor::backend::scene::{StageBFrameReport, StageBRenderOptions, StageBSceneHost};

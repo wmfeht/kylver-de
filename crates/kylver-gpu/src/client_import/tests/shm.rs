@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 
 pub(super) struct PaddedBuffer {
     pub(super) id: ClientBufferId,

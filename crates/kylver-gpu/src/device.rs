@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 mod adapter;
 pub(crate) mod extensions;
+pub(crate) mod external_image;
 mod init;
 pub(crate) mod modifiers;
 
@@ -122,6 +124,7 @@ pub struct VulkanHostCapabilities {
     pub supports_drm_format_modifier: bool,
     pub supports_queue_family_foreign: bool,
     pub supports_explicit_sync: bool,
+    pub supports_external_fence_export: bool,
     pub supports_drm_node_match: bool,
 }
 
@@ -130,7 +133,6 @@ pub struct VulkanInteropHandles {
     device: ash::Device,
     physical_device: vk::PhysicalDevice,
     queue_family_index: u32,
-    raw_queue: vk::Queue,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     enabled_extensions: Vec<&'static CStr>,
 }
@@ -140,7 +142,6 @@ impl std::fmt::Debug for VulkanInteropHandles {
         f.debug_struct("VulkanInteropHandles")
             .field("physical_device", &self.physical_device)
             .field("queue_family_index", &self.queue_family_index)
-            .field("raw_queue", &self.raw_queue)
             .field(
                 "memory_type_count",
                 &self.memory_properties.memory_type_count,
@@ -169,11 +170,6 @@ impl VulkanInteropHandles {
     #[must_use]
     pub const fn queue_family_index(&self) -> u32 {
         self.queue_family_index
-    }
-
-    #[must_use]
-    pub const fn raw_queue(&self) -> vk::Queue {
-        self.raw_queue
     }
 
     #[must_use]
@@ -266,7 +262,8 @@ impl VulkanHostContext {
                     drm_modifier_count = ctx.drm_format_modifiers.len(),
                     drm_node_match = ctx.capabilities.supports_drm_node_match,
                     explicit_sync = ctx.capabilities.supports_explicit_sync,
-                    "initialized VulkanHostContext via wgpu-hal interop bridge"
+                    external_fence_export = ctx.capabilities.supports_external_fence_export,
+                    "initialized VulkanHostContext via Rune direct Vulkan backend"
                 );
                 Ok(ctx)
             }
@@ -307,11 +304,6 @@ impl VulkanHostContext {
     #[must_use]
     pub const fn adapter(&self) -> &wgpu::Adapter {
         &self.gpu().adapter
-    }
-
-    #[must_use]
-    pub fn raw_queue(&self) -> Option<vk::Queue> {
-        self.interop.as_ref().map(VulkanInteropHandles::raw_queue)
     }
 
     #[must_use]
@@ -364,6 +356,11 @@ impl VulkanHostContext {
     }
 
     #[must_use]
+    pub const fn supports_external_fence_export(&self) -> bool {
+        self.capabilities.supports_external_fence_export
+    }
+
+    #[must_use]
     pub const fn supports_drm_node_match(&self) -> bool {
         self.capabilities.supports_drm_node_match
     }
@@ -375,7 +372,9 @@ impl VulkanHostContext {
 
     #[must_use]
     pub fn gpu_lost(&self) -> bool {
-        self.forced_lost.load(Ordering::Acquire) || self.gpu().is_lost()
+        self.forced_lost.load(Ordering::Acquire)
+            || self.gpu().is_lost()
+            || self.device().is_hardware_lost()
     }
 
     pub fn mark_lost(&self) {
@@ -392,6 +391,7 @@ impl VulkanHostContext {
     }
 
     fn try_init_headless_fallback_locked(target_node: Option<DrmNodeId>) -> Result<Self, GpuError> {
+        init::ensure_wgsl_compiler_registered();
         let gpu = Gpu::try_new(Gpu::instance(), None)
             .map_err(|err| GpuError::DeviceInit(format!("headless Gpu fallback failed: {err}")))?;
         let info = gpu.adapter.get_info();
@@ -403,6 +403,7 @@ impl VulkanHostContext {
             supports_drm_format_modifier: false,
             supports_queue_family_foreign: false,
             supports_explicit_sync: false,
+            supports_external_fence_export: false,
             supports_drm_node_match: false,
         };
         Ok(Self {
@@ -418,9 +419,8 @@ impl VulkanHostContext {
 
 #[cfg(test)]
 mod tests {
-    use ash::vk;
-
     use super::{DrmNodeId, VulkanHostContext};
+    use crate::wgpu;
 
     #[test]
     fn new_for_drm_node_none_and_unmatched_fallback_expose_stage_b_accessors() {
@@ -437,13 +437,10 @@ mod tests {
             ctx.supports_drm_node_match(),
             ctx.capabilities().supports_drm_node_match
         );
-
-        if let Some(interop) = ctx.interop() {
-            assert_eq!(ctx.raw_queue(), Some(interop.raw_queue()));
-            assert_ne!(interop.raw_queue(), vk::Queue::null());
-        } else {
-            assert_eq!(ctx.raw_queue(), None);
-        }
+        assert_eq!(
+            ctx.supports_external_fence_export(),
+            ctx.capabilities().supports_external_fence_export
+        );
 
         // Software rasterizer / llvmpipe must gracefully report an empty DRM modifier list, while
         // hardware Vulkan drivers with DRM format modifier support must only report valid entries.
@@ -472,7 +469,7 @@ mod tests {
         let headless = VulkanHostContext::new_headless_fallback().expect("headless fallback");
         assert!(headless.drm_format_modifiers().is_empty());
         assert!(!headless.supports_drm_node_match());
-        assert_eq!(headless.raw_queue(), None);
+        assert!(!headless.supports_external_fence_export());
     }
 
     #[test]

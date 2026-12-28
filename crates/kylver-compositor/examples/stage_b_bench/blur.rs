@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use kylver_gpu::wgpu;
 
 // Suite 4: `BackdropBlurPipeline` Scissor-Clipped Frosted Glass (1920×1080)
 

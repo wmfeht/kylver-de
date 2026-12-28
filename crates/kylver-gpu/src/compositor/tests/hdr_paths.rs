@@ -9,6 +9,7 @@ use crate::compositor::{
     INPUT_KIND_HLG, INPUT_KIND_PQ, OutputTargetEncoding, PhysicalRect, QuadColorUniforms,
     readback_texture_rgb10a2, readback_texture_rgba_f32,
 };
+use crate::wgpu;
 use kylver_core::hdr::{
     bt2390_eetf_nits, identity_mat3, linear_to_pq, night_light_bt2020_matrix, pq_to_linear,
     rec709_to_bt2020_matrix,

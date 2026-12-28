@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd};
 use std::sync::atomic::AtomicBool;
 
@@ -354,7 +355,6 @@ pub(super) fn import_scanout_slot(
 }
 
 struct TextureDescriptors {
-    hal: wgpu_hal::TextureDescriptor<'static>,
     wgpu: wgpu::TextureDescriptor<'static>,
 }
 
@@ -370,28 +370,14 @@ fn texture_descriptors(
         depth_or_array_layers: 1,
     };
 
-    let mut hal_usage = wgpu::TextureUses::COLOR_TARGET;
     let mut wgpu_usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
     if supports_copy_src {
-        hal_usage |= wgpu::TextureUses::COPY_SRC;
         wgpu_usage |= wgpu::TextureUsages::COPY_SRC;
     }
     if supports_sampling {
-        hal_usage |= wgpu::TextureUses::RESOURCE;
         wgpu_usage |= wgpu::TextureUsages::TEXTURE_BINDING;
     }
 
-    let hal_desc = wgpu_hal::TextureDescriptor {
-        label: Some("kylver-drm-scanout-slot"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: format_info.wgpu_format,
-        usage: hal_usage,
-        memory_flags: wgpu_hal::MemoryFlags::empty(),
-        view_formats: Vec::new(),
-    };
     let wgpu_desc = wgpu::TextureDescriptor {
         label: Some("kylver-drm-scanout-slot"),
         size: extent,
@@ -403,10 +389,7 @@ fn texture_descriptors(
         view_formats: &[],
     };
 
-    TextureDescriptors {
-        hal: hal_desc,
-        wgpu: wgpu_desc,
-    }
+    TextureDescriptors { wgpu: wgpu_desc }
 }
 
 struct MemoryImporter<'a> {
@@ -513,7 +496,7 @@ impl<'a> MemoryImporter<'a> {
 
 #[expect(
     unsafe_code,
-    reason = "importing a GBM scanout DMA-BUF into Vulkan external memory and wrapping it as a renderable wgpu::Texture requires unsafe ash and wgpu-hal calls"
+    reason = "importing a GBM scanout DMA-BUF into Vulkan external memory and wrapping it as a renderable wgpu::Texture requires unsafe ash and Rune interop calls"
 )]
 impl MemoryImporter<'_> {
     fn allocate_planes(
@@ -617,84 +600,24 @@ impl MemoryImporter<'_> {
         Ok(())
     }
 
-    fn texture_memory(
-        &self,
-        owned_image: vk::Image,
-        owned_memories: Vec<vk::DeviceMemory>,
-    ) -> (
-        Option<wgpu_hal::DropCallback>,
-        wgpu_hal::vulkan::TextureMemory,
-    ) {
-        if owned_memories.len() == 1 {
-            (
-                None,
-                wgpu_hal::vulkan::TextureMemory::Dedicated(owned_memories[0]),
-            )
-        } else {
-            let drop_device = self.interop.device().clone();
-            let callback: wgpu_hal::DropCallback = Box::new(move || {
-                // SAFETY: `wgpu-hal` invokes `DropCallback` only after all GPU commands referencing
-                // `owned_image` have completed. Destroy the image before freeing bound plane memories.
-                unsafe { drop_device.destroy_image(owned_image, None) };
-                for memory in owned_memories {
-                    // SAFETY: `owned_image` was just destroyed and `memory` was bound exclusively to
-                    // it on `drop_device`.
-                    unsafe { drop_device.free_memory(memory, None) };
-                }
-            });
-            (Some(callback), wgpu_hal::vulkan::TextureMemory::External)
-        }
-    }
-
     fn wrap_texture(
         &self,
         image_guard: &mut VkImageGuard<'_>,
         memory_guard: &mut VkMemoryListGuard<'_>,
         descriptors: &TextureDescriptors,
     ) -> Result<wgpu::Texture, GpuError> {
-        let ctx = self.ctx;
-        // SAFETY: `ctx.device()` is live and backed by Vulkan; we never destroy the guard's
-        // underlying `wgpu_hal::vulkan::Device`.
-        let hal_device_guard = unsafe { ctx.device().as_hal::<wgpu_hal::api::Vulkan>() }
-            .ok_or_else(|| {
-                GpuError::ScanoutTarget("wgpu device is not backed by wgpu-hal Vulkan".to_owned())
-            })?;
-
-        // Disarm RAII guards strictly after `as_hal` succeeds: subsequent ownership transfer to
-        // `wgpu-hal` is infallible.
         let owned_image = image_guard.disarm();
         let owned_memories = memory_guard.disarm();
-
-        let (drop_callback, texture_memory) = self.texture_memory(owned_image, owned_memories);
-        // SAFETY:
-        // - `owned_image` and its bound memory were created on this exact Vulkan device with format
-        //   and usages compatible with `hal_desc`.
-        // - Either `TextureMemory::Dedicated` (with `drop_callback = None`) or `TextureMemory::External`
-        //   (with a `DropCallback` freeing image + all plane memories) hands complete lifecycle
-        //   ownership to `wgpu-hal::vulkan::Device::destroy_texture`.
-        let hal_texture = unsafe {
-            hal_device_guard.texture_from_raw(
-                owned_image,
-                &descriptors.hal,
-                drop_callback,
-                texture_memory,
-            )
-        };
-        drop(hal_device_guard);
-
-        // SAFETY: `hal_texture` was constructed on `ctx.device()` with `hal_desc` matching
-        // `wgpu_desc`. Callers submit `encode_scanout_acquire` before rendering (transitioning to
-        // `COLOR_ATTACHMENT_OPTIMAL`, matching `TextureUses::COLOR_TARGET`) and `encode_scanout_release`
-        // afterward for DRM/KMS scanout handoff.
-        let texture = unsafe {
-            ctx.device()
-                .create_texture_from_hal::<wgpu_hal::api::Vulkan>(
-                    hal_texture,
-                    &descriptors.wgpu,
-                    wgpu::TextureUses::COLOR_TARGET,
-                )
-        };
-        Ok(texture)
+        Ok(crate::device::external_image::wrap_external_vk_image(
+            self.ctx,
+            crate::device::external_image::ExternalVkImage {
+                drop_device: self.interop.device().clone(),
+                image: owned_image,
+                memories: owned_memories,
+                desc: &descriptors.wgpu,
+                initial_layout: vk::ImageLayout::UNDEFINED,
+            },
+        ))
     }
 }
 
@@ -932,7 +855,7 @@ impl Drop for VkImageGuard<'_> {
     )]
     fn drop(&mut self) {
         if let Some(image) = self.image.take() {
-            // SAFETY: `image` was created on `self.device`, was never transferred to `wgpu-hal`,
+            // SAFETY: `image` was created on `self.device`, was never handed to Rune's backend,
             // and is not referenced by any submitted command buffer.
             unsafe { self.device.destroy_image(image, None) };
         }
@@ -972,9 +895,8 @@ impl Drop for VkMemoryListGuard<'_> {
     )]
     fn drop(&mut self) {
         for memory in self.memories.drain(..) {
-            // SAFETY: `memory` was allocated on `self.device`, was never transferred to
-            // `wgpu-hal`, and `VkImageGuard` (declared after this guard) has already destroyed any
-            // bound image.
+            // SAFETY: `memory` was allocated on `self.device`, was never handed to Rune's backend,
+            // and `VkImageGuard` (declared after this guard) has already destroyed any bound image.
             unsafe { self.device.free_memory(memory, None) };
         }
     }

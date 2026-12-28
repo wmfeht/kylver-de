@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::sync::mpsc;
 
 use super::geometry::PhysicalSize;
@@ -36,17 +37,24 @@ impl SceneCompositor {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kylver-scene-offscreen-encoder"),
             });
-        self.encode_scene_pass(
+        if let Err(err) = self.encode_scene_pass(
             ctx,
             &mut encoder,
             &view,
             wgpu::TextureFormat::Rgba8Unorm,
             frame,
             resources,
-        )?;
+        ) {
+            drop(self.take_pending_submit_guards());
+            return Err(err);
+        }
 
         let copy = Readback::encode(ctx.device(), &mut encoder, &target, size, 4);
+        let guards = self.take_pending_submit_guards();
         let submission = ctx.queue().submit([encoder.finish()]);
+        for guard in guards {
+            guard.settle_submitted();
+        }
         drop(view);
         drop(target);
 
@@ -277,6 +285,7 @@ impl Readback {
 mod tests {
     use super::{f16_to_f32, readback_texture_rgb10a2, readback_texture_rgba_f32, unpack_rgb10a2};
     use crate::VulkanHostContext;
+    use crate::wgpu;
 
     fn pack_rgb10a2(r: u16, g: u16, b: u16, a: u16) -> u32 {
         u32::from(r & 0x03ff)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::device::VulkanHostContext;
+use crate::wgpu;
 use rune::render::OFFSCREEN_FORMAT;
 use rune_fx::{
     ElectricParams, ElectricStyle, FillAnchor, FillParams, FireParams, FireStyle, Fx, FxFrame,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{CaptureTargetAccessMode, ImportedCaptureTarget, VulkanHostContext, vk};
+use crate::wgpu;
 
 pub fn capture_dst_acquire_barrier(
     image: vk::Image,
@@ -23,7 +24,6 @@ struct CaptureBarrier {
     local: u32,
     access: vk::AccessFlags,
     layout: vk::ImageLayout,
-    stage: vk::PipelineStageFlags,
 }
 
 impl CaptureBarrier {
@@ -37,17 +37,15 @@ impl CaptureBarrier {
         } else {
             local
         };
-        let (access, layout, stage) = if for_copy_dst {
+        let (access, layout) = if for_copy_dst {
             (
                 vk::AccessFlags::TRANSFER_WRITE,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags::TRANSFER,
             )
         } else {
             (
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
             )
         };
         Self {
@@ -55,7 +53,6 @@ impl CaptureBarrier {
             local,
             access,
             layout,
-            stage,
         }
     }
 
@@ -92,32 +89,22 @@ impl CaptureBarrier {
     }
 }
 
-fn select_capture_external_queue_family(ctx: &VulkanHostContext) -> u32 {
-    if ctx.supports_dmabuf_export() {
-        if ctx.capabilities().supports_queue_family_foreign {
-            vk::QUEUE_FAMILY_FOREIGN_EXT
-        } else {
-            vk::QUEUE_FAMILY_EXTERNAL
-        }
-    } else {
-        vk::QUEUE_FAMILY_IGNORED
-    }
+#[must_use]
+pub(crate) fn record_capture_target_acquire(
+    ctx: &VulkanHostContext,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &ImportedCaptureTarget,
+) -> bool {
+    record_capture_barrier(ctx, encoder, target, Transfer::Acquire)
 }
 
 #[must_use]
-pub(crate) fn encode_capture_target_acquire(
+pub(crate) fn record_capture_target_release(
     ctx: &VulkanHostContext,
+    encoder: &mut wgpu::CommandEncoder,
     target: &ImportedCaptureTarget,
-) -> Option<wgpu::CommandBuffer> {
-    encode_capture_barrier(ctx, target, Transfer::Acquire)
-}
-
-#[must_use]
-pub(crate) fn encode_capture_target_release(
-    ctx: &VulkanHostContext,
-    target: &ImportedCaptureTarget,
-) -> Option<wgpu::CommandBuffer> {
-    encode_capture_barrier(ctx, target, Transfer::Release)
+) -> bool {
+    record_capture_barrier(ctx, encoder, target, Transfer::Release)
 }
 
 enum Transfer {
@@ -127,68 +114,54 @@ enum Transfer {
 
 #[expect(
     unsafe_code,
-    reason = "recording a capture destination barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
+    reason = "recording a tracked capture destination barrier into Rune's CommandEncoder requires unsafe FFI"
 )]
-fn encode_capture_barrier(
+fn record_capture_barrier(
     ctx: &VulkanHostContext,
+    encoder: &mut wgpu::CommandEncoder,
     target: &ImportedCaptureTarget,
     transfer: Transfer,
-) -> Option<wgpu::CommandBuffer> {
+) -> bool {
     if ctx.gpu_lost() || target.raw_image == vk::Image::null() {
-        return None;
+        return false;
     }
-    let interop = ctx.interop()?;
+    if ctx.interop().is_none() {
+        return false;
+    }
     let for_copy_dst = matches!(target.access_mode, CaptureTargetAccessMode::CopyDst);
-    let external_qf = select_capture_external_queue_family(ctx);
-    let local_qf = interop.queue_family_index();
-    let sync = CaptureBarrier::new(external_qf, local_qf, for_copy_dst);
-    let (barrier, src_stage, dst_stage, label) = match transfer {
-        Transfer::Acquire => (
-            [sync.acquire(target.raw_image)],
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            sync.stage,
-            "kylver-capture-dst-acquire-barrier",
-        ),
-        Transfer::Release => (
-            [sync.release(target.raw_image)],
-            sync.stage,
-            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-            "kylver-capture-dst-release-barrier",
-        ),
-    };
-    let mut encoder = ctx
-        .device()
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-
-    let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
-        let Some(hal_enc) = hal_enc else {
-            return false;
-        };
-        // SAFETY: `hal_enc` is open in recording state via `wgpu-core`'s `as_hal_mut`; we never
-        // manually destroy the returned command buffer.
-        let cmd_buf = unsafe { hal_enc.raw_handle() };
-        if cmd_buf == vk::CommandBuffer::null() {
-            return false;
+    let external_qf = crate::device::external_image::resolve_external_queue_family(ctx);
+    let op = match transfer {
+        Transfer::Acquire => {
+            let (new_layout, dst_stage, dst_access) = if for_copy_dst {
+                (
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::AccessFlags::TRANSFER_WRITE,
+                )
+            } else {
+                (
+                    vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                )
+            };
+            wgpu::ExternalBarrierOp::Acquire {
+                src_queue: external_qf,
+                old_layout: vk::ImageLayout::UNDEFINED.as_raw() as u32,
+                new_layout: new_layout.as_raw() as u32,
+                dst_stage: dst_stage.as_raw(),
+                dst_access: dst_access.as_raw(),
+            }
         }
-        // SAFETY: `cmd_buf` is a live recording command buffer on `interop.device()`,
-        // `external_qf` was selected against `ctx.capabilities()`, and `target.raw_image` is alive
-        // for the duration of this borrow.
-        unsafe {
-            interop.device().cmd_pipeline_barrier(
-                cmd_buf,
-                src_stage,
-                dst_stage,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barrier,
-            );
-        }
-        true
+        Transfer::Release => wgpu::ExternalBarrierOp::Release {
+            dst_queue: external_qf,
+            new_layout: vk::ImageLayout::GENERAL.as_raw() as u32,
+        },
     };
-
-    // SAFETY: `encoder` was created on `ctx.device()` and is open for recording. `record` does not
-    // destroy or reset the underlying Vulkan command encoder or command buffer.
-    let recorded = unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) };
-    recorded.then(|| encoder.finish())
+    // SAFETY: `target.texture()` is an imported external DMA-BUF texture on `ctx.device()` and
+    // `op` matches its foreign-queue ownership state.
+    unsafe {
+        encoder.record_external_image_barrier(target.texture(), op);
+    }
+    true
 }

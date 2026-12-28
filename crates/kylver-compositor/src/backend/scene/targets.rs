@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use kylver_gpu::{
     CapturePixelFormat, GpuError, ImportedClientTexture, VulkanHostContext,
-    encode_composited_acquire_barriers, encode_composited_release_barriers,
-    encode_foreign_queue_acquire, encode_foreign_queue_release, fourcc_to_client_format,
-    select_capture_blit_plan,
+    encode_foreign_queue_acquire, fourcc_to_client_format, record_composited_release_barriers,
+    record_foreign_queue_release, select_capture_blit_plan,
 };
 
 use crate::{
@@ -358,7 +358,7 @@ pub(super) fn encode_hdr_resolve_pass_inner(
 
 fn submit_with_explicit_sync(
     ctx: &VulkanHostContext,
-    submit_cmds: [Option<wgpu::CommandBuffer>; 3],
+    submit_cmds: [Option<wgpu::CommandBuffer>; 2],
     mut sync: StageBExplicitSyncBatch<'_>,
 ) -> Result<(), GpuError> {
     let waits = std::mem::take(&mut sync.waits);
@@ -377,34 +377,36 @@ fn submit_with_explicit_sync(
 
 pub(super) fn submit_stage_b_commands(
     ctx: &VulkanHostContext,
-    scene_cmd: wgpu::CommandBuffer,
+    mut scene_encoder: wgpu::CommandEncoder,
     active_dmabuf_textures: &[&ImportedClientTexture],
     hooks: StageBSubmitHooks<'_>,
 ) -> Result<usize, GpuError> {
     match hooks {
         StageBSubmitHooks::CommandBuffers { pre, post } => {
             let acquire_cmd = encode_foreign_queue_acquire(ctx, active_dmabuf_textures);
-            let release_cmd = encode_foreign_queue_release(ctx, active_dmabuf_textures);
-            let submit_cmds = [pre, acquire_cmd, Some(scene_cmd), release_cmd, post];
+            let _ = record_foreign_queue_release(ctx, &mut scene_encoder, active_dmabuf_textures);
+            let submit_cmds = [
+                pre.map(|cmd| *cmd),
+                acquire_cmd,
+                Some(scene_encoder.finish()),
+                post.map(|cmd| *cmd),
+            ];
             let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
             let _submission = ctx.queue().submit(submit_cmds.into_iter().flatten());
             Ok(submitted_count)
         }
         StageBSubmitHooks::Scanout(mut scanout) => {
-            let pre_barrier_cmd = encode_composited_acquire_barriers(
-                ctx,
-                scanout.acquire_slot,
-                active_dmabuf_textures,
-            );
+            let pre_barrier_cmd = encode_foreign_queue_acquire(ctx, active_dmabuf_textures);
             let release_was_defined = scanout
                 .release_slot
                 .map(kylver_gpu::ScanoutSlot::has_defined_contents);
-            let post_barrier_cmd = encode_composited_release_barriers(
+            let _ = record_composited_release_barriers(
                 ctx,
+                &mut scene_encoder,
                 scanout.release_slot,
                 active_dmabuf_textures,
             );
-            let submit_cmds = [pre_barrier_cmd, Some(scene_cmd), post_barrier_cmd];
+            let submit_cmds = [pre_barrier_cmd, Some(scene_encoder.finish())];
             let submitted_count = submit_cmds.iter().filter(|cmd| cmd.is_some()).count();
 
             if let Some(sync) = scanout.explicit_sync.take() {

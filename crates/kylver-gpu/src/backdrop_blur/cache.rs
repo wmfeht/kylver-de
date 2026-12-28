@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::passes::Destination;

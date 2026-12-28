@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{
     os::fd::{AsFd, OwnedFd},
     time::Instant,
@@ -8,7 +9,7 @@ use std::{
 use kylver_core::Rect;
 use kylver_gpu::{
     AcquireSyncHandle, GpuError, OutputTransform, ReleaseSyncHandle, ScanoutSlot,
-    encode_scanout_release, encode_scanout_restore_color_target,
+    encode_scanout_release,
 };
 use smithay::{
     backend::{
@@ -483,7 +484,7 @@ fn run_post_capture_dmabuf_release(
                 "ScanoutSwapchain slot missing before post-capture release".to_owned(),
             )
         })?;
-    let restore_cmd = run_slot_wgpu_capture_pass(rt, slot, scanout_slot, &args);
+    run_slot_wgpu_capture_pass(rt, slot, scanout_slot, &args);
     let post_capture_signal =
         prepare_post_capture_release_signal(rt, client_syncs, args.need_release_sync)?;
     let was_defined = scanout_slot.has_defined_contents();
@@ -492,7 +493,7 @@ fn run_post_capture_dmabuf_release(
         rt,
         slot,
         client_syncs,
-        ([restore_cmd, post_capture_release], post_capture_signal),
+        (post_capture_release, post_capture_signal),
     );
     if res.is_err()
         && let Some(s) = slot.scanout_swapchain.get_slot(args.slot_key)
@@ -507,7 +508,7 @@ fn run_slot_wgpu_capture_pass(
     slot: &DrmOutputSlot,
     scanout_slot: &ScanoutSlot,
     args: &PostCaptureArgs,
-) -> Option<wgpu::CommandBuffer> {
+) {
     let sdr_has_cal_override = !slot.hdr_enabled
         && has_calibration_shader_override(&rt.state, slot.output_id, slot.hdr_enabled);
     let used_scanout_target = !slot.hdr_enabled
@@ -538,9 +539,6 @@ fn run_slot_wgpu_capture_pass(
         args.include_cursor,
         args.is_primary_capture_slot,
     );
-    used_scanout_target
-        .then(|| encode_scanout_restore_color_target(rt.panel_host.context(), scanout_slot))
-        .flatten()
 }
 
 fn prepare_post_capture_release_signal(
@@ -571,13 +569,12 @@ fn submit_post_capture_release(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     client_syncs: &[SurfaceSyncPoints],
-    work: ([Option<wgpu::CommandBuffer>; 2], Option<ReleaseSyncHandle>),
+    work: (Option<wgpu::CommandBuffer>, Option<ReleaseSyncHandle>),
 ) -> Result<StageBExplicitSyncOutcome, CompositedFrameError> {
-    let (cmds, post_capture_signal) = work;
+    let (cmd, post_capture_signal) = work;
     let Some(sig_handle) = post_capture_signal else {
-        let batch: Vec<wgpu::CommandBuffer> = cmds.into_iter().flatten().collect();
-        if !batch.is_empty() {
-            let _ = rt.panel_host.context().queue().submit(batch);
+        if let Some(cmd) = cmd {
+            let _ = rt.panel_host.context().queue().submit([cmd]);
         }
         return Ok(StageBExplicitSyncOutcome::NotSignaled);
     };
@@ -585,7 +582,7 @@ fn submit_post_capture_release(
     let requested_signal = !sig_handle.is_noop();
     match rt.explicit_sync.submit_wgpu_with_sync(
         rt.panel_host.context(),
-        cmds.into_iter().flatten(),
+        cmd,
         Vec::new(),
         Some(sig_handle),
     ) {

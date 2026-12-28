@@ -3,26 +3,33 @@
 use std::ffi::CStr;
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Once;
 use std::sync::atomic::AtomicBool;
 use std::task::{Context, Poll, Waker};
 
-use super::adapter::{VulkanAdapterPolicy, drm_support, pick_vulkan_adapter_for_drm_node};
-use super::extensions::collect_supported_interop_extensions;
-use super::modifiers::query_drm_format_modifiers;
-use super::{DrmNodeId, GpuError, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles};
+use ash::vk::{self, Handle};
 use rune::render::Gpu;
 use tracing::debug;
+
+use super::adapter::{VulkanAdapterPolicy, pick_vulkan_adapter_for_drm_node};
+use super::modifiers::query_drm_format_modifiers;
+use super::{DrmNodeId, GpuError, VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles};
+use crate::wgpu;
+
 const MAX_VIEWS: u32 = 16_384;
 
+pub(super) fn ensure_wgsl_compiler_registered() {
+    static WGSL_INIT: Once = Once::new();
+    WGSL_INIT.call_once(wgpu::register_wgsl_compiler);
+}
+
 impl VulkanHostContext {
-    #[expect(
-        unsafe_code,
-        reason = "wgpu-hal Vulkan interop requires unsafe open_with_callback, create_device_from_hal, and ash memory property queries"
-    )]
     pub(super) fn try_init_vulkan_interop(
         target_node: Option<DrmNodeId>,
     ) -> Result<Self, GpuError> {
-        // Reuse Rune's process-wide cached `wgpu::Instance` (serialized by Rune's own loader lock)
+        ensure_wgsl_compiler_registered();
+
+        // Reuse Rune's process-wide cached `Instance` (serialized by Rune's own loader lock)
         // so concurrent callers never race `vkCreateInstance` inside `libvulkan.so`.
         let instance = Gpu::instance();
 
@@ -35,76 +42,28 @@ impl VulkanHostContext {
             .ok_or_else(|| GpuError::DeviceInit("no Vulkan adapter enumerated".to_owned()))?;
 
         let adapter_info = adapter.get_info();
+        let supports_drm_node_match = adapter.drm_node_ids().is_some();
         let device_desc = device_descriptor(&adapter);
-        // SAFETY: `adapter` is alive for the duration of this guard and belongs to `instance`.
-        // We never destroy the underlying `wgpu_hal::vulkan::Adapter`.
-        let hal_adapter_guard =
-            unsafe { adapter.as_hal::<wgpu_hal::api::Vulkan>() }.ok_or_else(|| {
-                GpuError::DeviceInit("adapter is not backed by wgpu-hal Vulkan".to_owned())
-            })?;
-        let hal_adapter: &wgpu_hal::vulkan::Adapter = &hal_adapter_guard;
-        let (has_vk_1_1_props2, supports_drm_node_match) = drm_support(hal_adapter);
 
-        let extra_extensions = device_extensions(hal_adapter, &adapter_info);
-
-        let callback_exts = extra_extensions.clone();
-        // SAFETY:
-        // - `required_features` is masked against `adapter.features()` and `required_limits` is
-        //   clamped to `adapter.limits()`.
-        // - Every extension appended in the callback was checked with
-        //   `hal_adapter.supports_extension(...)` (including dependency extensions), and the
-        //   callback never removes any extension or feature requested by `wgpu-hal`.
-        let open_device = unsafe {
-            hal_adapter.open_with_callback(
-                device_desc.required_features,
-                &device_desc.required_limits,
-                &device_desc.memory_hints,
-                Some(Box::new(move |args| {
-                    append_extensions(args.extensions, &callback_exts);
-                })),
-            )
-        }
-        .map_err(|err| GpuError::DeviceInit(format!("open_with_callback failed: {err}")))?;
-
-        let ash_instance = open_device.device.shared_instance().raw_instance().clone();
-        let ash_device = open_device.device.raw_device().clone();
-        let physical_device = open_device.device.raw_physical_device();
-        let queue_family_index = open_device.device.queue_family_index();
-        let raw_queue = open_device.device.raw_queue();
-        let enabled_extensions = open_device.device.enabled_device_extensions().to_vec();
-
-        // SAFETY: `ash_instance` and `physical_device` are valid Vulkan handles owned by the live
-        // `wgpu::Instance` / `wgpu_hal::vulkan::Device`.
-        let memory_properties =
-            unsafe { ash_instance.get_physical_device_memory_properties(physical_device) };
-
-        drop(hal_adapter_guard);
-
-        // SAFETY: `open_device` was opened directly from `adapter`'s internal Vulkan HAL adapter
-        // with the exact `required_features`, `required_limits`, and `memory_hints` passed in
-        // `device_desc`.
-        let (device, queue) = unsafe {
-            adapter.create_device_from_hal::<wgpu_hal::api::Vulkan>(open_device, &device_desc)
-        }
-        .map_err(|err| GpuError::DeviceInit(format!("create_device_from_hal failed: {err}")))?;
+        debug!(
+            adapter = %adapter_info.name,
+            drm_node_match = supports_drm_node_match,
+            "opening direct Vulkan device via Rune Adapter::request_device"
+        );
+        let (device, queue) = block_on_ready(adapter.request_device(&device_desc))
+            .map_err(|err| GpuError::DeviceInit(format!("request_device failed: {err}")))?;
 
         let gpu = Gpu::try_from_wgpu(instance, adapter, device, queue).map_err(|err| {
             GpuError::DeviceInit(format!("Rune Gpu::try_from_wgpu failed: {err}"))
         })?;
 
-        let interop = VulkanInteropHandles {
-            instance: ash_instance,
-            device: ash_device,
-            physical_device,
-            queue_family_index,
-            raw_queue,
-            memory_properties,
-            enabled_extensions,
-        };
-
-        let capabilities = host_capabilities(adapter_info, &interop, supports_drm_node_match);
+        let interop = bind_ash_interop(&gpu.device);
+        let has_vk_1_1_props2 = gpu.device.instance_api_version() >= vk::API_VERSION_1_1
+            && gpu.device.raw_vk_device_api_version() >= vk::API_VERSION_1_1;
+        let capabilities = host_capabilities(adapter_info, &gpu.device, supports_drm_node_match);
         let drm_format_modifiers =
             query_drm_format_modifiers(&interop, &capabilities, has_vk_1_1_props2);
+
         Ok(Self {
             interop: Some(interop),
             gpu: Some(gpu),
@@ -115,28 +74,68 @@ impl VulkanHostContext {
         })
     }
 }
-fn device_extensions(
-    adapter: &wgpu_hal::vulkan::Adapter,
-    info: &wgpu::AdapterInfo,
-) -> Vec<&'static CStr> {
-    let extensions = collect_supported_interop_extensions(adapter);
-    debug!(
-        adapter = %info.name,
-        extensions = ?extensions,
-        "opening Vulkan device via wgpu-hal open_with_callback"
-    );
-    extensions
-}
 
-fn append_extensions(enabled: &mut Vec<&'static CStr>, extensions: &[&'static CStr]) {
-    for ext in extensions {
-        if !enabled.contains(ext) {
-            enabled.push(ext);
-        }
+#[expect(
+    unsafe_code,
+    reason = "binding non-owning ash Instance/Device handles to Rune's live Vulkan device via vkGetInstanceProcAddr requires unsafe FFI calls"
+)]
+fn bind_ash_interop(device: &wgpu::Device) -> VulkanInteropHandles {
+    let gipa = device.raw_vk_get_instance_proc_addr();
+    // SAFETY: `rune_vk_ffi::PFN_vkGetInstanceProcAddr` and `ash::vk::PFN_vkGetInstanceProcAddr`
+    // share the exact Vulkan C ABI (`extern "system" fn(VkInstance, *const c_char) -> PFN_vkVoidFunction`).
+    let ash_gipa: vk::PFN_vkGetInstanceProcAddr = unsafe { std::mem::transmute(gipa) };
+    let static_fn = ash::StaticFn {
+        get_instance_proc_addr: ash_gipa,
+    };
+    let raw_instance = vk::Instance::from_raw(device.raw_vk_instance().handle().as_raw());
+    let raw_device = vk::Device::from_raw(device.raw_vk_device().handle().as_raw());
+    let physical_device = vk::PhysicalDevice::from_raw(device.raw_physical_device().as_raw());
+    let queue_family_index = device.graphics_queue_family();
+
+    // SAFETY: `raw_instance` and `ash_gipa` belong to Rune's live `Device` / `Instance`, which
+    // outlives `VulkanInteropHandles` per `VulkanHostContext`'s field drop order.
+    let ash_instance = unsafe { ash::Instance::load(&static_fn, raw_instance) };
+    // SAFETY: `raw_device` is a live `VkDevice` created on `raw_instance` and outlives this handle.
+    let ash_device = unsafe { ash::Device::load(ash_instance.fp_v1_0(), raw_device) };
+    // SAFETY: `ash_instance` and `physical_device` are valid Vulkan handles owned by Rune.
+    let memory_properties =
+        unsafe { ash_instance.get_physical_device_memory_properties(physical_device) };
+
+    VulkanInteropHandles {
+        instance: ash_instance,
+        device: ash_device,
+        physical_device,
+        queue_family_index,
+        memory_properties,
+        enabled_extensions: enabled_interop_extensions(device),
     }
 }
 
-fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> {
+fn enabled_interop_extensions(device: &wgpu::Device) -> Vec<&'static CStr> {
+    let mut exts = Vec::with_capacity(6);
+    if device.has_external_memory_dma_buf() {
+        exts.push(ash::khr::external_memory_fd::NAME);
+        exts.push(ash::ext::external_memory_dma_buf::NAME);
+    }
+    if device.has_image_drm_format_modifier() {
+        exts.push(ash::ext::image_drm_format_modifier::NAME);
+        if device.raw_vk_device_api_version() < vk::API_VERSION_1_2 {
+            exts.push(ash::khr::image_format_list::NAME);
+        }
+    }
+    if device.has_queue_family_foreign() {
+        exts.push(ash::ext::queue_family_foreign::NAME);
+    }
+    if device.has_external_semaphore_fd() {
+        exts.push(ash::khr::external_semaphore_fd::NAME);
+    }
+    if device.has_external_fence_fd() {
+        exts.push(ash::khr::external_fence_fd::NAME);
+    }
+    exts
+}
+
+fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<wgpu::Label<'static>> {
     let adapter_features = adapter.features();
     let wanted_features = wgpu::Features::DUAL_SOURCE_BLENDING
         | wgpu::Features::TIMESTAMP_QUERY
@@ -157,28 +156,26 @@ fn device_descriptor(adapter: &wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>
 
 fn host_capabilities(
     adapter_info: wgpu::AdapterInfo,
-    interop: &VulkanInteropHandles,
+    device: &wgpu::Device,
     supports_drm_node_match: bool,
 ) -> VulkanHostCapabilities {
-    let has_ext = |name: &CStr| interop.has_extension(name);
     let is_software_rasterizer = adapter_info.device_type == wgpu::DeviceType::Cpu;
-    let has_dmabuf_exts = has_ext(ash::khr::external_memory_fd::NAME)
-        && has_ext(ash::ext::external_memory_dma_buf::NAME);
-    let supports_drm_format_modifier = has_ext(ash::ext::image_drm_format_modifier::NAME);
-    let supports_queue_family_foreign = has_ext(ash::ext::queue_family_foreign::NAME);
-    let supports_explicit_sync = has_ext(ash::khr::external_semaphore_fd::NAME)
-        && has_ext(ash::khr::external_fence_fd::NAME);
+    let supports_dmabuf_export = device.has_external_memory_dma_buf() && !is_software_rasterizer;
+    let supports_drm_format_modifier = device.has_image_drm_format_modifier();
+    let supports_queue_family_foreign = device.has_queue_family_foreign();
+    let supports_explicit_sync = device.has_external_semaphore_fd();
+    let supports_external_fence_export =
+        device.has_external_fence_fd() && device.uses_timeline_semaphore();
 
     VulkanHostCapabilities {
         adapter_name: adapter_info.name,
         backend: adapter_info.backend,
         is_software_rasterizer,
-        // Software Vulkan drivers (e.g. llvmpipe) do not back images with DRM/GEM DMA-BUFs
-        // importable by a GLES display backend; route them through the Offscreen pixel path.
-        supports_dmabuf_export: has_dmabuf_exts && !is_software_rasterizer,
+        supports_dmabuf_export,
         supports_drm_format_modifier,
         supports_queue_family_foreign,
         supports_explicit_sync,
+        supports_external_fence_export,
         supports_drm_node_match,
     }
 }

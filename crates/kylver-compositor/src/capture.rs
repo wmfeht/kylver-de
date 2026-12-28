@@ -2,6 +2,7 @@
 
 use crate::{backend::scene::StageBSceneHost, state::KylverState};
 use kylver_core::{OutputId, Size as CoreSize, WindowId};
+use kylver_gpu::wgpu;
 use kylver_gpu::{MemfdPanelHost, OutputTransform};
 use kylver_protocol::ipc::{
     CaptureAction, CaptureAudioMode, CaptureEventPayload, CaptureOverlayMode, CaptureTarget,

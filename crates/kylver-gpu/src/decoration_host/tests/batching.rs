@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use kylver_core::WindowId;
 use rune::render::{Instance, KIND_EFFECT, NO_CLIP};
 use rune::{Env, FontSmoothing, Runtime};

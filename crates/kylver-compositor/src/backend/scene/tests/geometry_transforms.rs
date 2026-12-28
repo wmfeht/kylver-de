@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::ctm::ColorTransformMatrix;
+use kylver_gpu::wgpu;
 
 use super::*;
 

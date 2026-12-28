@@ -83,11 +83,3 @@ pub(crate) fn collect_supported_interop_extension_names(
     );
     exts.names
 }
-
-pub(super) fn collect_supported_interop_extensions(
-    hal_adapter: &wgpu_hal::vulkan::Adapter,
-) -> Vec<&'static CStr> {
-    let caps = hal_adapter.physical_device_capabilities();
-    let api_version = caps.properties().api_version;
-    collect_supported_interop_extension_names(api_version, |name| caps.supports_extension(name))
-}

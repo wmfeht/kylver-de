@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use kylver_gpu::{GpuError, VulkanHostContext};
 use std::sync::Arc;
 use winit::window::Window;

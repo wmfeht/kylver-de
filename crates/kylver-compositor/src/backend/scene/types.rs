@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{
     collections::HashMap,
     os::fd::OwnedFd,
@@ -238,8 +239,8 @@ pub struct StageBScanoutSubmission<'a> {
 
 pub(super) enum StageBSubmitHooks<'a> {
     CommandBuffers {
-        pre: Option<wgpu::CommandBuffer>,
-        post: Option<wgpu::CommandBuffer>,
+        pre: Option<Box<wgpu::CommandBuffer>>,
+        post: Option<Box<wgpu::CommandBuffer>>,
     },
     Scanout(StageBScanoutSubmission<'a>),
 }

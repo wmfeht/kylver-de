@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,7 +15,7 @@ mod reclaim;
 mod submission;
 mod tracker;
 
-use submission::{SyncBatch, stage_wgpu_queue_semaphores, submit_plain};
+use submission::submit_plain;
 use tracker::{AcquireOutcome, InFlightBatch, SemaphorePoolTracker, SlotToken};
 
 pub const DEFAULT_MAX_SYNC_POOL_SIZE: usize = 64;
@@ -143,6 +144,7 @@ enum BatchCompletion {
         completion: vk::Fence,
     },
     ExportedFenceUnfenced(vk::Fence),
+    UnfencedFence(vk::Fence),
     Unfenced,
 }
 
@@ -153,9 +155,11 @@ enum TeardownMode {
 }
 
 struct VulkanSyncBackend {
+    queue: wgpu::Queue,
     device: ash::Device,
     ext_sem_fd: ash::khr::external_semaphore_fd::Device,
     ext_fence_fd: ash::khr::external_fence_fd::Device,
+    uses_timeline_semaphore: bool,
     supports_fence_sync_fd_export: bool,
     semaphores: Vec<Option<vk::Semaphore>>,
     idle_fences: Vec<vk::Fence>,
@@ -296,47 +300,20 @@ impl ExplicitSyncPool {
         if self.mode != SyncMode::ExplicitSync {
             return Ok(None);
         }
-
-        let interop = ctx.interop().ok_or_else(|| {
-            GpuError::SyncObj("Vulkan interop handles unavailable for explicit sync".to_owned())
-        })?;
-
-        let SyncBatch {
-            tokens,
-            wait_sems,
-            signal: signal_entry,
-        } = self.validate_batch(waits, signal)?;
-        if wait_sems.is_empty() && signal_entry.is_none() {
+        let batch = self.validate_batch(waits, signal)?;
+        if batch.tokens.is_empty() {
             return Ok(None);
         }
-
-        let wait_stages = vec![ACQUIRE_WAIT_STAGE_MASK; wait_sems.len()];
-        let signal_sem = signal_entry.map(|(_, sem)| sem);
-        let signal_slice = signal_sem.as_slice();
-
-        let Some(backend) = self.backend.as_mut() else {
-            return Ok(None);
-        };
-        let fence = backend.acquire_completion_fence()?;
-
-        let submit_info = vk::SubmitInfo::default()
-            .wait_semaphores(&wait_sems)
-            .wait_dst_stage_mask(&wait_stages)
-            .signal_semaphores(signal_slice);
-
-        if let Err(err) = backend.queue_submit(interop.raw_queue(), &[submit_info], fence) {
-            // Submission failed; the fence was not submitted and can return to the idle pool.
-            backend.idle_fences.push(fence);
-            return Err(err);
-        }
-
-        // Track immediately after `vkQueueSubmit` succeeds so the fence and semaphores are
-        // guaranteed to remain in-flight even if `vkGetSemaphoreFdKHR` fails below.
-        let _ = self
-            .tracker
-            .mark_in_flight(&tokens, BatchCompletion::VulkanFence(fence));
-
-        self.export_signal(signal_entry)
+        self.submit_vk_sync_batch(
+            ctx,
+            submission::VkSyncSubmitRequest {
+                command_buffers: Vec::new(),
+                batch: &batch,
+                wait_stage_mask: ACQUIRE_WAIT_STAGE_MASK,
+                cancel_on_pre_submit_reject: false,
+            },
+        )
+        .map(|res| res.release_sync_fd)
     }
 
     pub fn submit_wgpu_with_sync<I>(
@@ -366,22 +343,21 @@ impl ExplicitSyncPool {
         if batch.tokens.is_empty() {
             return Ok(submit_plain(ctx, command_buffers));
         }
-        if !stage_wgpu_queue_semaphores(ctx.queue(), &batch.wait_sems, batch.signal_sem()) {
-            // Non-Vulkan HAL: bracket the wgpu submission with raw queue submits.
-            if !batch.wait_sems.is_empty()
-                && let Err(err) = self.submit_wait_and_signal_batch(ctx, &waits, None)
-            {
-                self.cancel_handles(waits, signal);
-                return Err(err);
-            }
-            let submission = ctx.queue().submit(command_buffers);
-            let release_sync_fd = self.submit_raw_signal(ctx, signal)?;
-            return Ok(WgpuSyncSubmitResult {
-                submission,
-                release_sync_fd,
-            });
-        }
-        self.submit_staged(ctx, command_buffers, &batch)
+        let cbs = {
+            let mut guard = submission::PendingHandlesGuard::new(self, waits, signal);
+            let collected: Vec<wgpu::CommandBuffer> = command_buffers.into_iter().collect();
+            guard.disarm();
+            collected
+        };
+        self.submit_vk_sync_batch(
+            ctx,
+            submission::VkSyncSubmitRequest {
+                command_buffers: cbs,
+                batch: &batch,
+                wait_stage_mask: WGPU_ACQUIRE_WAIT_STAGE_MASK,
+                cancel_on_pre_submit_reject: true,
+            },
+        )
     }
 
     pub fn export_fence_sync_fd(
@@ -394,59 +370,96 @@ impl ExplicitSyncPool {
         if self.mode != SyncMode::ExplicitSync {
             return Ok(None);
         }
-
-        let interop = ctx.interop().ok_or_else(|| {
-            GpuError::SyncObj("Vulkan interop handles unavailable for fence export".to_owned())
-        })?;
-        let Some(backend) = self.backend.as_mut() else {
+        let Some((export_fence, completion_fence)) = self.acquire_export_fence_pair()? else {
             return Ok(None);
         };
-        if !backend.supports_fence_sync_fd_export {
-            return Err(GpuError::SyncObj(
-                "Vulkan physical device does not support SYNC_FD fence export".to_owned(),
-            ));
-        }
-
-        let export_fence = backend.acquire_exportable_fence()?;
-        let completion_fence = match backend.acquire_completion_fence() {
-            Ok(fence) => fence,
-            Err(err) => {
-                backend.idle_exportable_fences.push(export_fence);
-                return Err(err);
-            }
-        };
-
-        if let Err(err) = backend.queue_submit(interop.raw_queue(), &[], export_fence) {
-            backend.idle_exportable_fences.push(export_fence);
-            backend.idle_fences.push(completion_fence);
-            return Err(err);
+        if let Err(err) = submission::submit_fence_only(ctx, export_fence) {
+            self.recover_failed_export_fence(export_fence, completion_fence, err.submitted());
+            return Err(err.into_gpu_error(ctx));
         }
 
         // Export `SYNC_FD` immediately after queue submission (copy transference resets
         // `export_fence`'s payload, so we track completion with `completion_fence`).
-        let exported_res = backend.export_fence_sync_fd(export_fence);
+        let exported_res = self
+            .backend
+            .as_ref()
+            .expect("explicit-sync backend checked in acquire_export_fence_pair")
+            .export_fence_sync_fd(export_fence);
+        if matches!(exported_res, Err(GpuError::DeviceLost)) {
+            ctx.mark_lost();
+        }
 
-        // Submit companion completion fence on the same FIFO queue so we know when `export_fence`
-        // is safe to reuse or destroy. If this fails, hold `export_fence` as unfenced (never
-        // relying on `wgpu::PollStatus::QueueEmpty`) and retry on `reclaim_completed` or drain on
-        // teardown.
-        if let Err(err) = backend.queue_submit(interop.raw_queue(), &[], completion_fence) {
-            warn!(
-                error = %err,
-                "companion completion fence submit failed; deferring exported fence reclamation"
-            );
+        self.submit_companion_completion_fence(ctx, export_fence, completion_fence);
+        exported_res
+    }
+
+    fn acquire_export_fence_pair(&mut self) -> Result<Option<(vk::Fence, vk::Fence)>, GpuError> {
+        let Some(backend) = self.backend.as_mut() else {
+            return Ok(None);
+        };
+        if !backend.supports_fence_sync_fd_export || !backend.uses_timeline_semaphore {
+            return Err(GpuError::SyncObj(
+                "Vulkan device does not support SYNC_FD fence export".to_owned(),
+            ));
+        }
+        let export_fence = backend.acquire_exportable_fence()?;
+        match backend.acquire_completion_fence() {
+            Ok(completion_fence) => Ok(Some((export_fence, completion_fence))),
+            Err(err) => {
+                backend.idle_exportable_fences.push(export_fence);
+                Err(err)
+            }
+        }
+    }
+
+    fn recover_failed_export_fence(
+        &mut self,
+        export_fence: vk::Fence,
+        completion_fence: vk::Fence,
+        submitted: bool,
+    ) {
+        if let Some(backend) = self.backend.as_mut() {
             backend.idle_fences.push(completion_fence);
-            self.tracker
-                .push_auxiliary_batch(BatchCompletion::ExportedFenceUnfenced(export_fence));
-        } else {
+            if !submitted {
+                backend.idle_exportable_fences.push(export_fence);
+                return;
+            }
+        }
+        self.tracker
+            .push_auxiliary_batch(BatchCompletion::ExportedFenceUnfenced(export_fence));
+    }
+
+    fn submit_companion_completion_fence(
+        &mut self,
+        ctx: &VulkanHostContext,
+        export_fence: vk::Fence,
+        completion_fence: vk::Fence,
+    ) {
+        // Submit companion completion fence on the same FIFO queue so we know when `export_fence`
+        // is safe to reuse or destroy.
+        let Err(err) = submission::submit_fence_only(ctx, completion_fence) else {
             self.tracker
                 .push_auxiliary_batch(BatchCompletion::ExportedFencePair {
                     exported: export_fence,
                     completion: completion_fence,
                 });
+            return;
+        };
+        warn!(
+            error = %err,
+            "companion completion fence submit failed; deferring exported fence reclamation"
+        );
+        if err.is_device_lost() {
+            ctx.mark_lost();
         }
-
-        exported_res
+        if err.submitted() {
+            self.tracker
+                .push_auxiliary_batch(BatchCompletion::UnfencedFence(completion_fence));
+        } else if let Some(backend) = self.backend.as_mut() {
+            backend.idle_fences.push(completion_fence);
+        }
+        self.tracker
+            .push_auxiliary_batch(BatchCompletion::ExportedFenceUnfenced(export_fence));
     }
 
     pub fn retire_in_flight(
@@ -600,7 +613,7 @@ fn init_backend_for_context(ctx: &VulkanHostContext) -> (SyncMode, Option<Vulkan
         return (SyncMode::ImplicitFallback, None);
     };
 
-    let (sem_import_export, fence_export) = probe_sync_fd_capabilities(ctx.adapter(), interop);
+    let (sem_import_export, fence_export) = probe_sync_fd_capabilities(ctx, interop);
     if !sem_import_export {
         warn!(
             adapter = %ctx.capabilities().adapter_name,
@@ -612,14 +625,19 @@ fn init_backend_for_context(ctx: &VulkanHostContext) -> (SyncMode, Option<Vulkan
     let device = interop.device().clone();
     let ext_sem_fd = ash::khr::external_semaphore_fd::Device::new(interop.instance(), &device);
     let ext_fence_fd = ash::khr::external_fence_fd::Device::new(interop.instance(), &device);
+    let uses_timeline_semaphore = ctx.device().uses_timeline_semaphore();
+    let supports_fence_sync_fd_export =
+        fence_export && ctx.supports_external_fence_export() && uses_timeline_semaphore;
 
     (
         SyncMode::ExplicitSync,
         Some(VulkanSyncBackend {
+            queue: ctx.queue().clone(),
             device,
             ext_sem_fd,
             ext_fence_fd,
-            supports_fence_sync_fd_export: fence_export,
+            uses_timeline_semaphore,
+            supports_fence_sync_fd_export,
             semaphores: Vec::new(),
             idle_fences: Vec::new(),
             idle_exportable_fences: Vec::new(),
@@ -629,24 +647,14 @@ fn init_backend_for_context(ctx: &VulkanHostContext) -> (SyncMode, Option<Vulkan
 
 #[expect(
     unsafe_code,
-    reason = "probing Vulkan 1.1 SYNC_FD external semaphore/fence capabilities requires unsafe adapter.as_hal and vkGetPhysicalDeviceExternalSemaphoreProperties / vkGetPhysicalDeviceExternalFenceProperties"
+    reason = "probing Vulkan 1.1 SYNC_FD external semaphore/fence capabilities requires unsafe vkGetPhysicalDeviceExternalSemaphoreProperties / vkGetPhysicalDeviceExternalFenceProperties"
 )]
 fn probe_sync_fd_capabilities(
-    adapter: &wgpu::Adapter,
+    ctx: &VulkanHostContext,
     interop: &VulkanInteropHandles,
 ) -> (bool, bool) {
-    // SAFETY: `adapter` is alive for the duration of this guard and belongs to `VulkanHostContext`.
-    let Some(hal_adapter_guard) = (unsafe { adapter.as_hal::<wgpu_hal::api::Vulkan>() }) else {
-        return (false, false);
-    };
-    let hal_adapter: &wgpu_hal::vulkan::Adapter = &hal_adapter_guard;
-    let instance_version = hal_adapter.shared_instance().instance_api_version();
-    let device_version = hal_adapter
-        .physical_device_capabilities()
-        .properties()
-        .api_version;
-    drop(hal_adapter_guard);
-
+    let instance_version = ctx.device().instance_api_version();
+    let device_version = ctx.device().raw_vk_device_api_version();
     if instance_version < vk::API_VERSION_1_1 || device_version < vk::API_VERSION_1_1 {
         return (false, false);
     }

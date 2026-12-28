@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::num::NonZeroU64;
 
 use super::hdr_output::HDR_OUTPUT_WGSL;

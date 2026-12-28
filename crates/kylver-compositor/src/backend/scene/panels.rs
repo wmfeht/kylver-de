@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::{OutputCoreState, OutputId, Rect};
+use kylver_gpu::wgpu;
 use kylver_gpu::{BackdropBlurRegion, GpuError, MemfdPanelHost, PanelId, SceneTextureKey};
 use kylver_protocol::{
     shm_ring::{FrameCommitMeta, PanelGlassSpec, ShmRingReader},

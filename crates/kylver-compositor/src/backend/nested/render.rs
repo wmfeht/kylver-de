@@ -15,6 +15,7 @@ use crate::{
     },
 };
 use kylver_gpu::GpuError;
+use kylver_gpu::wgpu;
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};

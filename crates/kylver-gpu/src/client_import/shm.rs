@@ -4,6 +4,7 @@ use super::{
     ClientBufferId, ClientFormatInfo, Entry, GpuError, ImportedClientTexture, ShmPixelFormat,
     ShmTextureCache, VulkanHostContext, validate_dimensions,
 };
+use crate::wgpu;
 
 pub(super) struct ShmUpload<'a> {
     width: u32,

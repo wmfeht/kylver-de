@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use kylver_gpu::wgpu;
 #[path = "clients.rs"]
 mod clients;
 use clients::{Peer, WindowGlobals};
@@ -467,11 +468,15 @@ impl<'a> FrameBench<'a> {
         message: &str,
         mut before_frame: impl FnMut(&mut KylverState),
         validate: impl Fn(&StageBFrameReport),
-    ) -> (StageBFrameReport, usize, Vec<f64>) {
+    ) -> (StageBFrameReport, usize, u64, Vec<f64>) {
         let mut last = StageBFrameReport::default();
         let mut max_bg = 0_usize;
         let mut samples = Vec::with_capacity(MEASURED_ITERS);
+        let mut submits_before = 0_u64;
         for iter in 0..(WARMUP_ITERS + MEASURED_ITERS) {
+            if iter == WARMUP_ITERS {
+                submits_before = self.panel_host.context().queue().submitted_batch_count();
+            }
             before_frame(self.state);
             let t0 = Instant::now();
             let rep = self.render(message);
@@ -483,14 +488,20 @@ impl<'a> FrameBench<'a> {
                 samples.push(elapsed_ns);
             }
         }
+        let submits_delta = self
+            .panel_host
+            .context()
+            .queue()
+            .submitted_batch_count()
+            .saturating_sub(submits_before);
         drain_gpu(self.panel_host.context());
-        (last, max_bg, samples)
+        (last, max_bg, submits_delta, samples)
     }
 
     fn idle(&mut self, rows: &mut Vec<BenchRow>) {
         let res_tag = self.res_tag;
         // 5c. render_frame_into_view steady-state (blur enabled, idle panels, CPU-to-submit).
-        let (last_5c, max_bg_5c, samples_5c) =
+        let (last_5c, max_bg_5c, submits_5c, samples_5c) =
             self.measure_to_submit("5c render_frame_into_view", |_| {}, |_| {});
         rows.push(BenchRow::from_samples(
             (
@@ -500,7 +511,7 @@ impl<'a> FrameBench<'a> {
             format!("{WARMUP_ITERS}w + {MEASURED_ITERS}"),
             samples_5c,
             format!(
-                "scene_passes={}, blur_passes={}, bg_created={}, src_bg_allocs={}, dirty_panels={}",
+                "submits={submits_5c}/{MEASURED_ITERS}, scene_passes={}, blur_passes={}, bg_created={}, src_bg_allocs={}, dirty_panels={}",
                 last_5c.scene_passes_encoded,
                 last_5c.blur_stats.blur_passes_executed,
                 max_bg_5c,
@@ -514,7 +525,7 @@ impl<'a> FrameBench<'a> {
 
     fn zero_blur(&mut self, rows: &mut Vec<BenchRow>) {
         let res_tag = self.res_tag;
-        let (last_5d, max_bg_5d, samples_5d) = self.measure_to_submit(
+        let (last_5d, max_bg_5d, submits_5d, samples_5d) = self.measure_to_submit(
             "5d render_frame_into_view zero-blur",
             |_| {},
             |rep| {
@@ -532,7 +543,7 @@ impl<'a> FrameBench<'a> {
             format!("{WARMUP_ITERS}w + {MEASURED_ITERS}"),
             samples_5d,
             format!(
-                "scene_passes={}, blur_passes={}, bg_created={}, dirty_panels={}",
+                "submits={submits_5d}/{MEASURED_ITERS}, scene_passes={}, blur_passes={}, bg_created={}, dirty_panels={}",
                 last_5d.scene_passes_encoded,
                 last_5d.blur_stats.blur_passes_executed,
                 max_bg_5d,
@@ -545,7 +556,7 @@ impl<'a> FrameBench<'a> {
         let res_tag = self.res_tag;
         // 5e. render_frame_into_view active panel animation (wants_next_frame=true, 1 panel committing
         //     new memfd frame every tick).
-        let (last_5e, max_bg_5e, samples_5e) = self.measure_to_submit(
+        let (last_5e, max_bg_5e, submits_5e, samples_5e) = self.measure_to_submit(
             "5e render_frame_into_view active animation",
             advance,
             |rep| {
@@ -563,7 +574,7 @@ impl<'a> FrameBench<'a> {
             format!("{WARMUP_ITERS}w + {MEASURED_ITERS}"),
             samples_5e,
             format!(
-                "dirty_panels={}, scene_passes={}, blur_passes={}, bg_created={}",
+                "submits={submits_5e}/{MEASURED_ITERS}, dirty_panels={}, scene_passes={}, blur_passes={}, bg_created={}",
                 last_5e.dirty_panels_encoded,
                 last_5e.scene_passes_encoded,
                 last_5e.blur_stats.blur_passes_executed,
@@ -577,7 +588,11 @@ impl<'a> FrameBench<'a> {
         // 5f. render_frame_into_view with poll(Wait) (llvmpipe end-to-end, 30 iterations).
         let mut last_5f = StageBFrameReport::default();
         let mut samples_5f = Vec::with_capacity(E2E_GPU_ITERS);
+        let mut submits_before = 0_u64;
         for iter in 0..(WARMUP_ITERS + E2E_GPU_ITERS) {
+            if iter == WARMUP_ITERS {
+                submits_before = self.panel_host.context().queue().submitted_batch_count();
+            }
             let t0 = Instant::now();
             let rep = self.render("5f render_frame_into_view");
             drain_gpu(self.panel_host.context());
@@ -587,6 +602,12 @@ impl<'a> FrameBench<'a> {
                 samples_5f.push(elapsed_ns);
             }
         }
+        let submits_5f = self
+            .panel_host
+            .context()
+            .queue()
+            .submitted_batch_count()
+            .saturating_sub(submits_before);
         assert_eq!(
             self.scene_host
                 .backdrop_blur
@@ -602,7 +623,7 @@ impl<'a> FrameBench<'a> {
             format!("{WARMUP_ITERS}w + {E2E_GPU_ITERS}"),
             samples_5f,
             format!(
-                "scene_passes={}, blur_passes={}, coverage={:.2}%",
+                "submits={submits_5f}/{E2E_GPU_ITERS}, scene_passes={}, blur_passes={}, coverage={:.2}%",
                 last_5f.scene_passes_encoded,
                 last_5f.blur_stats.blur_passes_executed,
                 last_5f.blur_stats.blur_coverage_ratio() * 100.0

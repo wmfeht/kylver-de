@@ -722,3 +722,59 @@ fn force_resync_clears_image_flag_on_image_free_panel_and_help_hover_marks_dirty
         "entering a non-interactive .help(...) region must mark dirty"
     );
 }
+
+fn scrollable_spatial_opt_out_view(_state: &TestState, _cx: &mut Cx<TestState>) -> El {
+    let mut list = col().w_full().gap(4.0);
+    for idx in 0..24 {
+        list = list.child(
+            el().w_full()
+                .h(32.0)
+                .fill(Color {
+                    r: 0.18,
+                    g: 0.22,
+                    b: 0.30,
+                    a: 1.0,
+                })
+                .child(text(format!("Row {idx}")).color(Color::WHITE)),
+        );
+    }
+    el().w_full()
+        .h_full()
+        .fill(Color {
+            r: 0.08,
+            g: 0.10,
+            b: 0.14,
+            a: 1.0,
+        })
+        .child(
+            col()
+                .key("scroll-viewport")
+                .w_full()
+                .h(120.0)
+                .scroll(ScrollSpec::default())
+                .child(list),
+        )
+}
+
+#[test]
+fn cpu_panel_runtime_opts_out_of_spatial_nodes_for_scrollable_content() {
+    let glass = PanelGlassSpec::default();
+    let mut rt = CpuPanelRuntime::new(
+        "spatial-opt-out-test",
+        TestState::default(),
+        scrollable_spatial_opt_out_view,
+        (240.0, 120.0),
+        1.0,
+    )
+    .expect("create runtime");
+
+    let meta = rt
+        .step_frame(0.0, glass)
+        .expect("step initial frame")
+        .expect("initial frame commits");
+    assert!(meta.instance_count > 0);
+    assert!(
+        rt.instances().iter().all(|inst| inst.spatial_id() == 0),
+        "CpuPanelRuntime must disable SpatialNode emission so all instances stay self-contained"
+    );
+}

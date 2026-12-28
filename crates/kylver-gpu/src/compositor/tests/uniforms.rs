@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 
 #[test]
 fn multi_pass_single_encoder_preserves_distinct_uniform_slots() {

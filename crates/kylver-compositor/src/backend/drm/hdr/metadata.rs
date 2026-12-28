@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::hdr::EffectiveOutputCalibration;
+use kylver_gpu::wgpu;
 use kylver_tokens::hdr::HdrMetadataMode;
 use smithay::backend::allocator::Fourcc;
 

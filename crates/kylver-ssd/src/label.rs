@@ -473,9 +473,11 @@ impl LabelCompiler {
             (280.0, DEFAULT_LABEL_HEIGHT as f32),
             Env::new(true, 1.0),
         );
-        // Keep glyph and SVG icon rasterization 100% CPU-side into `runtime.text.atlas.data`.
+        // Keep glyph and SVG icon rasterization 100% CPU-side into `runtime.text.atlas.data`
+        // with pre-flattened window-space instances.
         runtime.set_font_smoothing(FontSmoothing::Off);
         runtime.set_transparent(true);
+        runtime.set_spatial_nodes_enabled(false);
         let last_atlas_resets = runtime.text.atlas.resets();
 
         Self {

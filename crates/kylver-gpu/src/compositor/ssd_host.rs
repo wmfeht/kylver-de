@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
@@ -133,10 +134,14 @@ impl SsdSurfaceTarget {
         self.pending_atlas_dirty.clear();
     }
 
-    fn encode(&mut self, pass: &mut SsdPass<'_>, item: &SsdDrawItem<'_>) -> bool {
+    fn encode(
+        &mut self,
+        pass: &mut SsdPass<'_>,
+        item: &SsdDrawItem<'_>,
+    ) -> Option<rune::render::ExternalSubmitGuard> {
         let content = SurfaceContent::from_item(item);
         if !self.needs_render && content.matches(self) {
-            return false;
+            return None;
         }
         // Stage only this surface’s dirty rows immediately before prepare_lists consumes them.
         self.stage_atlas(pass.atlas);
@@ -148,9 +153,10 @@ impl SsdSurfaceTarget {
             (self.width, self.height),
         );
         self.renderer.draw(pass.encoder, &self.view, [0.0; 4]);
+        let guard = self.renderer.prepare_external_submit(pass.encoder);
         content.record(self);
         self.needs_render = false;
-        true
+        Some(guard)
     }
 }
 
@@ -228,6 +234,7 @@ pub(super) struct SsdGpuHost {
     next_generation: u64,
     last_atlas_resets: Option<u64>,
     rendered_this_frame: HashSet<WindowId>,
+    pending_submit_guards: Vec<rune::render::ExternalSubmitGuard>,
 }
 
 impl SsdGpuHost {
@@ -237,7 +244,12 @@ impl SsdGpuHost {
             next_generation: 1,
             last_atlas_resets: None,
             rendered_this_frame: HashSet::new(),
+            pending_submit_guards: Vec::new(),
         }
+    }
+
+    pub(super) fn take_pending_submit_guards(&mut self) -> Vec<rune::render::ExternalSubmitGuard> {
+        std::mem::take(&mut self.pending_submit_guards)
     }
 
     pub(super) fn begin_frame(&mut self) {
@@ -245,6 +257,7 @@ impl SsdGpuHost {
     }
 
     pub(super) fn reset(&mut self) {
+        self.pending_submit_guards.clear();
         self.surfaces.clear();
         self.last_atlas_resets = None;
         self.rendered_this_frame.clear();
@@ -321,9 +334,10 @@ impl SsdGpuHost {
         );
 
         let slot = self.surface(ctx.device(), item.window_id, (width, height))?;
-        if !slot.encode(&mut pass, item) {
+        let Some(guard) = slot.encode(&mut pass, item) else {
             return Ok(false);
-        }
+        };
+        self.pending_submit_guards.push(guard);
         self.rendered_this_frame.insert(item.window_id);
         Ok(true)
     }

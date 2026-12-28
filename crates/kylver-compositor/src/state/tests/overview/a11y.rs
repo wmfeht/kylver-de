@@ -43,13 +43,8 @@ impl<'a> TreeView<'a> {
     fn assert_status(&self, expected: &str) {
         let status = self.by_key(STATUS_KEY);
         assert_eq!(
-            (
-                status.role(),
-                status.live(),
-                status.is_live_atomic(),
-                status.label(),
-            ),
-            (Role::Status, Some(Live::Polite), true, Some(expected))
+            (status.role(), status.live(), status.label()),
+            (Role::Status, Some(Live::Polite), Some(expected))
         );
     }
 

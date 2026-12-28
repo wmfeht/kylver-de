@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use super::{ScanoutSlot, VulkanHostContext, VulkanInteropHandles};
+use super::{ScanoutSlot, VulkanHostContext};
+use crate::client_import::ImportedClientTexture;
+#[cfg(test)]
 use crate::client_import::{
-    ImportedClientTexture, build_external_queue_acquire_barrier,
-    build_external_queue_release_barrier, collect_unique_dmabuf_images,
+    build_external_queue_acquire_barrier, build_external_queue_release_barrier,
 };
+use crate::device::external_image::resolve_external_queue_family;
+use crate::wgpu;
 use ash::vk;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,18 +104,7 @@ pub(super) fn build_scanout_release_barrier(
         .new_layout(vk::ImageLayout::GENERAL)
 }
 
-fn select_external_queue_family(ctx: &VulkanHostContext) -> u32 {
-    if ctx.supports_dmabuf_export() {
-        if ctx.capabilities().supports_queue_family_foreign {
-            vk::QUEUE_FAMILY_FOREIGN_EXT
-        } else {
-            vk::QUEUE_FAMILY_EXTERNAL
-        }
-    } else {
-        vk::QUEUE_FAMILY_IGNORED
-    }
-}
-
+#[cfg(test)]
 #[derive(Debug)]
 pub(super) struct CompositedBarrierBatch {
     pub(super) src_stage_mask: vk::PipelineStageFlags,
@@ -124,6 +116,7 @@ fn skip_client(img: vk::Image, scanout_img: Option<vk::Image>, seen_client: &[vk
     img == vk::Image::null() || scanout_img == Some(img) || seen_client.contains(&img)
 }
 
+#[cfg(test)]
 pub(super) fn build_composited_acquire_barriers(
     scanout: Option<(vk::Image, ScanoutContents)>,
     client_images: &[vk::Image],
@@ -171,6 +164,7 @@ pub(super) fn build_composited_acquire_barriers(
     })
 }
 
+#[cfg(test)]
 pub(super) fn build_composited_release_barriers(
     scanout_image: Option<vk::Image>,
     client_images: &[vk::Image],
@@ -214,47 +208,18 @@ pub(super) fn build_composited_release_barriers(
 
 #[expect(
     unsafe_code,
-    reason = "recording a batched Vulkan image memory barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
+    reason = "recording tracked external/foreign queue-family barriers into Rune's CommandEncoder requires unsafe FFI"
 )]
-fn record_barrier_batch(
-    interop: &VulkanInteropHandles,
+fn record_tracked_barrier(
     encoder: &mut wgpu::CommandEncoder,
-    batch: &CompositedBarrierBatch,
-) -> bool {
-    if batch.barriers.is_empty() {
-        return false;
+    texture: &wgpu::Texture,
+    op: wgpu::ExternalBarrierOp,
+) {
+    // SAFETY: `texture` belongs to `encoder`'s device, is single-mip/single-layer color, and
+    // `op` uses valid Vulkan layout/stage/access flags matching its ownership state.
+    unsafe {
+        encoder.record_external_image_barrier(texture, op);
     }
-
-    let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
-        let Some(hal_enc) = hal_enc else {
-            return false;
-        };
-        // SAFETY: `hal_enc` is open in recording state via `wgpu-core`'s `as_hal_mut`; we never
-        // manually destroy the returned command buffer.
-        let cmd_buf = unsafe { hal_enc.raw_handle() };
-        if cmd_buf == vk::CommandBuffer::null() {
-            return false;
-        }
-        // SAFETY: `cmd_buf` is a live recording command buffer on `interop.device()`, all stage
-        // masks match the access masks of `batch.barriers`, and every `VkImage` in `batch.barriers`
-        // is alive for the duration of this borrow.
-        unsafe {
-            interop.device().cmd_pipeline_barrier(
-                cmd_buf,
-                batch.src_stage_mask,
-                batch.dst_stage_mask,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &batch.barriers,
-            );
-        }
-        true
-    };
-
-    // SAFETY: `encoder` was created on `ctx.device()` and is open for recording. `record` does not
-    // destroy or reset the underlying Vulkan command encoder or command buffer.
-    unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) }
 }
 
 pub fn record_scanout_acquire(
@@ -316,13 +281,76 @@ pub fn encode_composited_release_barriers(
 }
 
 struct PreparedBarriers<'a> {
-    interop: &'a VulkanInteropHandles,
-    batch: CompositedBarrierBatch,
+    phase: BarrierPhase,
+    external_qf: wgpu::ExternalQueueFamily,
+    scanout: Option<(&'a wgpu::Texture, ScanoutContents)>,
+    clients: Vec<&'a wgpu::Texture>,
 }
 
 impl PreparedBarriers<'_> {
     fn record(&self, encoder: &mut wgpu::CommandEncoder) -> bool {
-        record_barrier_batch(self.interop, encoder, &self.batch)
+        if self.scanout.is_none() && self.clients.is_empty() {
+            return false;
+        }
+        match self.phase {
+            BarrierPhase::Acquire => {
+                if let Some((tex, contents)) = self.scanout {
+                    record_tracked_barrier(
+                        encoder,
+                        tex,
+                        wgpu::ExternalBarrierOp::Acquire {
+                            src_queue: self.external_qf,
+                            old_layout: contents.old_layout().as_raw() as u32,
+                            new_layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL.as_raw() as u32,
+                            dst_stage: vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT.as_raw(),
+                            dst_access: (vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                                .as_raw(),
+                        },
+                    );
+                }
+                let shader_stages = (vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::COMPUTE_SHADER)
+                    .as_raw();
+                for &tex in &self.clients {
+                    record_tracked_barrier(
+                        encoder,
+                        tex,
+                        wgpu::ExternalBarrierOp::Acquire {
+                            src_queue: self.external_qf,
+                            old_layout: vk::ImageLayout::GENERAL.as_raw() as u32,
+                            new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw() as u32,
+                            dst_stage: shader_stages,
+                            dst_access: vk::AccessFlags::SHADER_READ.as_raw(),
+                        },
+                    );
+                }
+            }
+            BarrierPhase::Release => {
+                let general = vk::ImageLayout::GENERAL.as_raw() as u32;
+                for &tex in &self.clients {
+                    record_tracked_barrier(
+                        encoder,
+                        tex,
+                        wgpu::ExternalBarrierOp::Release {
+                            dst_queue: self.external_qf,
+                            new_layout: general,
+                        },
+                    );
+                }
+                if let Some((tex, _)) = self.scanout {
+                    record_tracked_barrier(
+                        encoder,
+                        tex,
+                        wgpu::ExternalBarrierOp::Release {
+                            dst_queue: self.external_qf,
+                            new_layout: general,
+                        },
+                    );
+                }
+            }
+        }
+        true
     }
 }
 
@@ -332,35 +360,53 @@ enum BarrierPhase {
     Release,
 }
 
+fn collect_unique_client_textures<'a>(
+    client_textures: &[&'a ImportedClientTexture],
+    scanout_img: Option<vk::Image>,
+) -> Vec<&'a wgpu::Texture> {
+    let mut seen_client: Vec<vk::Image> = Vec::with_capacity(client_textures.len());
+    let mut clients: Vec<&'a wgpu::Texture> = Vec::with_capacity(client_textures.len());
+    for &client in client_textures {
+        if !client.is_dmabuf() {
+            continue;
+        }
+        let Some(img) = client.raw_image() else {
+            continue;
+        };
+        if skip_client(img, scanout_img, &seen_client) {
+            continue;
+        }
+        seen_client.push(img);
+        clients.push(client.texture());
+    }
+    clients
+}
+
 impl BarrierPhase {
     fn prepare<'a>(
         self,
         ctx: &'a VulkanHostContext,
-        slot: Option<&ScanoutSlot>,
-        client_textures: &[&ImportedClientTexture],
+        slot: Option<&'a ScanoutSlot>,
+        client_textures: &[&'a ImportedClientTexture],
     ) -> Option<PreparedBarriers<'a>> {
-        if ctx.gpu_lost() {
+        if ctx.gpu_lost() || ctx.interop().is_none() {
             return None;
         }
-        let interop = ctx.interop()?;
-        let client_images = collect_unique_dmabuf_images(client_textures);
-        let external_qf = select_external_queue_family(ctx);
-        let local_qf = interop.queue_family_index();
-        let batch = match self {
-            Self::Acquire => build_composited_acquire_barriers(
-                slot.map(|s| (s.raw_image(), ScanoutContents::of_slot(s))),
-                &client_images,
-                external_qf,
-                local_qf,
-            ),
-            Self::Release => build_composited_release_barriers(
-                slot.map(ScanoutSlot::raw_image),
-                &client_images,
-                external_qf,
-                local_qf,
-            ),
-        }?;
-        Some(PreparedBarriers { interop, batch })
+        let scanout_slot = slot.filter(|s| s.raw_image() != vk::Image::null());
+        let clients = collect_unique_client_textures(
+            client_textures,
+            scanout_slot.map(ScanoutSlot::raw_image),
+        );
+        let scanout = scanout_slot.map(|s| (s.texture(), ScanoutContents::of_slot(s)));
+        if scanout.is_none() && clients.is_empty() {
+            return None;
+        }
+        Some(PreparedBarriers {
+            phase: self,
+            external_qf: resolve_external_queue_family(ctx),
+            scanout,
+            clients,
+        })
     }
 
     fn finish(self, slot: Option<&ScanoutSlot>, recorded: bool) {

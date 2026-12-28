@@ -14,7 +14,7 @@ flowchart LR
     Reducer --> Effects["Async Rust Effect Host"]
     Reducer --> Spring["Critically Damped\nSpring Reconciler"]
 
-    Spring --> Pipeline["Single-Pass GPU Pipeline\nash + wgpu-hal -> wgpu + Rune Renderer\n(Direct Scanout Bypass when Unobstructed)"]
+    Spring --> Pipeline["Single-Pass GPU Pipeline\nRune Direct Vulkan + ash Linux Interop\n(Direct Scanout Bypass when Unobstructed)"]
     Tokens["Semantic Tokens &\nParametric Roundness (SDF)"] --> Pipeline
     Pipeline --> Output["Client Surfaces + Kylver Shell + Rune SSD"]
 ```
@@ -22,7 +22,7 @@ flowchart LR
 ## Guiding Principles
 
 1. **Unified Vertical Stack:** Own both the compositor and desktop shell without `wlr-layer-shell`. The shell and Settings app run GPU-free out-of-process for crash isolation and stream `rune::render::Instance` + incremental `R8` glyph atlas rows over `memfd` into the compositor's single Vulkan/`wgpu` pass.
-2. **Rust + Smithay + Vulkan / `wgpu`:** Smithay handles Wayland, DRM/KMS, and input; Vulkan via `ash` handles DMA-BUF imports, format modifiers, and explicit sync (`linux-drm-syncobj-v1`); `wgpu-hal` shares that exact `VkDevice` with `wgpu` and Rune for zero-copy single-pass rendering.
+2. **Rust + Smithay + Rune Direct Vulkan:** Smithay handles Wayland, DRM/KMS, and input; Rune's direct Vulkan backend (`rune::wgpu`) owns one DRM-node-matched `VkDevice` and graphics `VkQueue`; `ash` binds directly to Rune's loader for Linux DMA-BUF imports, format modifiers, and explicit sync (`linux-drm-syncobj-v1`) routed through `Queue::submit_with_vk_sync`.
 3. **Elm-Style Reducer & Spring Reconciler:** Core state transitions stay pure and deterministic (`(State, Action) -> (DesiredState, Vec<Effect>)`) while critically damped springs reconcile visual state smoothly (snapping 1:1 during live drags and resizes).
 4. **Transform-Rich `WindowPose` & Sandboxed Luau:** `--!strict` Luau plugins emit `WindowPose` layouts, decoration recipes, declarative `ViewNode` shell UI, workflows, and external theme sync plans under strict budgets and static allowlists.
 5. **Layout-Aware Rune SSD & Semantic Tokens:** In-compositor Rune decorations and GPU-free shell surfaces share one dark-first semantic token schema and `0–200%` concentric roundness multiplier.

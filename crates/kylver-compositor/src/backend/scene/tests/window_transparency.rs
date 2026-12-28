@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{io::Write as _, os::fd::AsFd as _};
 
 use kylver_core::rules::NativeTransparencySource;

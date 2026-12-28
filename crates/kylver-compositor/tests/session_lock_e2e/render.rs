@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{
     ops::Range,
     sync::{Mutex, MutexGuard, PoisonError},

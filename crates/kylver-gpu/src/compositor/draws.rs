@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use bytemuck::{Pod, Zeroable};
 use kylver_core::WindowPose;
 use tracing::trace;
