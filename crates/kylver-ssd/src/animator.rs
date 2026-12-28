@@ -635,7 +635,8 @@ fn blend_border_paint(
             ResolvedBorderPaint::PlasmaLightning { .. },
             ResolvedBorderPaint::PlasmaLightning { .. },
         )
-        | (ResolvedBorderPaint::Fire { .. }, ResolvedBorderPaint::Fire { .. }) => {
+        | (ResolvedBorderPaint::Fire { .. }, ResolvedBorderPaint::Fire { .. })
+        | (ResolvedBorderPaint::LiquidMetal { .. }, ResolvedBorderPaint::LiquidMetal { .. }) => {
             blend_fx_paint(a, b, t)
         }
         _ => (b.paint.clone(), fallback_opacity),
@@ -687,20 +688,33 @@ fn blend_gradient_paint(
     )
 }
 
-fn extract_fx_fields(paint: &ResolvedBorderPaint) -> Option<(Color, f32, f32, bool, bool)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FxPaintTag {
+    Plasma,
+    Fire,
+    LiquidMetal,
+}
+
+fn extract_fx_fields(paint: &ResolvedBorderPaint) -> Option<(Color, f32, f32, bool, FxPaintTag)> {
     match *paint {
         ResolvedBorderPaint::PlasmaLightning {
             color,
             intensity,
             speed,
             is_light,
-        } => Some((color, intensity, speed, is_light, false)),
+        } => Some((color, intensity, speed, is_light, FxPaintTag::Plasma)),
         ResolvedBorderPaint::Fire {
             color,
             intensity,
             speed,
             is_light,
-        } => Some((color, intensity, speed, is_light, true)),
+        } => Some((color, intensity, speed, is_light, FxPaintTag::Fire)),
+        ResolvedBorderPaint::LiquidMetal {
+            color,
+            intensity,
+            speed,
+            is_light,
+        } => Some((color, intensity, speed, is_light, FxPaintTag::LiquidMetal)),
         _ => None,
     }
 }
@@ -710,7 +724,7 @@ fn blend_fx_paint(
     b: &ResolvedBorderLayer,
     t: f32,
 ) -> (ResolvedBorderPaint, f32) {
-    let (Some((ca, ia, sa, _, is_fire_a)), Some((cb, ib, sb, is_light, is_fire_b))) =
+    let (Some((ca, ia, sa, _, tag_a)), Some((cb, ib, sb, is_light, tag_b))) =
         (extract_fx_fields(&a.paint), extract_fx_fields(&b.paint))
     else {
         return (
@@ -718,7 +732,7 @@ fn blend_fx_paint(
             lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
         );
     };
-    if is_fire_a != is_fire_b {
+    if tag_a != tag_b {
         return (
             b.paint.clone(),
             lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
@@ -737,20 +751,25 @@ fn blend_fx_paint(
     );
     let intensity = lerp(ia, ib, t).max(0.0);
     let speed = lerp(sa, sb, t).max(0.0);
-    let paint = if is_fire_b {
-        ResolvedBorderPaint::Fire {
+    let paint = match tag_b {
+        FxPaintTag::Plasma => ResolvedBorderPaint::PlasmaLightning {
             color: blended.color,
             intensity,
             speed,
             is_light,
-        }
-    } else {
-        ResolvedBorderPaint::PlasmaLightning {
+        },
+        FxPaintTag::Fire => ResolvedBorderPaint::Fire {
             color: blended.color,
             intensity,
             speed,
             is_light,
-        }
+        },
+        FxPaintTag::LiquidMetal => ResolvedBorderPaint::LiquidMetal {
+            color: blended.color,
+            intensity,
+            speed,
+            is_light,
+        },
     };
     (paint, blended.opacity)
 }

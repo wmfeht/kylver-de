@@ -293,6 +293,11 @@ fn border_effects_roundtrip_resolve_and_reset() {
             "Plasma · Accent",
         ),
         (BorderEffect::Fire, "effect = \"fire\"", "Fire · Accent"),
+        (
+            BorderEffect::LiquidMetal,
+            "effect = \"liquid_metal\"",
+            "Metal · Accent",
+        ),
     ];
     for (effect, expected_toml, expected_subtitle) in cases {
         let resolved = verify_focused_border_roundtrip(

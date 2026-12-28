@@ -29,8 +29,8 @@ pub use astronomy::{
     DaylightKind, DaylightTimes, SolarPosition, daylight_times, solar_position, subsolar_point,
 };
 pub use decoration::{
-    BorderDashSpec, BorderFireSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint,
-    BorderPlacement, BorderPlasmaSpec, BorderWidths, ColorRef, CompiledDecorationSet,
+    BorderDashSpec, BorderFireSpec, BorderGradientSpec, BorderLayerSpec, BorderLiquidMetalSpec,
+    BorderPaint, BorderPlacement, BorderPlasmaSpec, BorderWidths, ColorRef, CompiledDecorationSet,
     CornerRadiusSpec, DecorationPatch, DecorationProvider, DecorationRule, DecorationSpec,
     DecorationTransitionSpec, GlowLayerSpec, GlowPlacement, GlowPulseSpec, GradientKind,
     GradientStopSpec, MAX_BLEED_PX, MAX_BLUR_PX, MAX_BORDER_WIDTH_PX, MAX_DECORATION_BORDERS,

@@ -108,6 +108,7 @@ impl ResolvedWindowStyle {
         match self.border.effect {
             BorderEffect::PlasmaLightning => return format!("Plasma · {color}"),
             BorderEffect::Fire => return format!("Fire · {color}"),
+            BorderEffect::LiquidMetal => return format!("Metal · {color}"),
             BorderEffect::Solid => {}
         }
         match self.border.edges {

@@ -179,10 +179,7 @@ fn plasma_lightning_border_compiles_effect_slot_and_animates() {
     let p_ov_b = compile_window_decoration(&p_res, 640, 480, 0.75, true)
         .overlay
         .expect("plasma overlay t=0.75");
-    assert!(matches!(p_ov_a.mode, RenderMode::FullFrame { .. }));
-    assert_eq!(p_ov_a.instances[0].params[1], KIND_EFFECT);
-    assert_eq!(p_ov_a.plasma_effects.len(), 1);
-    assert_ne!(p_ov_a.mode.cache_key(), p_ov_b.mode.cache_key());
+    assert_animated_fx_pass(&p_ov_a, &p_ov_b, crate::BorderFxKind::PlasmaLightning);
 }
 
 #[test]
@@ -208,9 +205,13 @@ fn fire_border_compiles_into_underlay_with_top_bleed_and_animates() {
         ..DecorationSpec::default()
     };
     let f_res = resolve_spec(&fire, &tokens, &look);
-    assert!(f_res.has_continuous_animation());
-    assert!(f_res.has_underlay() && !f_res.has_overlay());
-    assert!(f_res.underlay_bleed().top >= 64 && f_res.underlay_bleed().bottom == 0);
+    assert!(
+        f_res.has_continuous_animation()
+            && f_res.has_underlay()
+            && !f_res.has_overlay()
+            && f_res.underlay_bleed().top >= 64
+            && f_res.underlay_bleed().bottom == 0
+    );
 
     let f_un_a = compile_window_decoration(&f_res, 640, 480, 0.25, true)
         .underlay
@@ -218,11 +219,7 @@ fn fire_border_compiles_into_underlay_with_top_bleed_and_animates() {
     let f_un_b = compile_window_decoration(&f_res, 640, 480, 0.75, true)
         .underlay
         .expect("fire underlay t=0.75");
-    assert!(matches!(f_un_a.mode, RenderMode::FullFrame { .. }));
-    assert_eq!(f_un_a.instances[0].params[1], KIND_EFFECT);
-    assert_eq!(f_un_a.plasma_effects.len(), 1);
-    assert_eq!(f_un_a.plasma_effects[0].kind, crate::BorderFxKind::Fire);
-    assert_ne!(f_un_a.mode.cache_key(), f_un_b.mode.cache_key());
+    assert_animated_fx_pass(&f_un_a, &f_un_b, crate::BorderFxKind::Fire);
 
     let fire_with_inner_glow = DecorationSpec {
         glows: vec![kylver_core::GlowLayerSpec {
@@ -235,14 +232,84 @@ fn fire_border_compiles_into_underlay_with_top_bleed_and_animates() {
     };
     let fg_res = resolve_spec(&fire_with_inner_glow, &tokens, &look);
     let fg_comp = compile_window_decoration(&fg_res, 640, 480, 0.25, true);
-    assert!(matches!(
-        fg_comp.underlay.expect("underlay").mode,
-        RenderMode::FullFrame { .. }
-    ));
-    assert!(matches!(
-        fg_comp.overlay.expect("inner glow overlay").mode,
-        RenderMode::NineSlice { .. }
-    ));
+    assert!(
+        matches!(
+            fg_comp.underlay.expect("underlay").mode,
+            RenderMode::FullFrame { .. }
+        ) && matches!(
+            fg_comp.overlay.expect("inner glow overlay").mode,
+            RenderMode::NineSlice { .. }
+        )
+    );
+}
+
+#[test]
+fn liquid_metal_border_compiles_in_overlay_respecting_placement_and_animates() {
+    let tokens = SemanticTokens::dark_default();
+    let look = KylverLook::from_tokens(&tokens);
+    let metal_spec = |placement| DecorationSpec {
+        borders: vec![BorderLayerSpec {
+            widths: BorderWidths::Uniform(6.0),
+            placement,
+            paint: BorderPaint::LiquidMetal(kylver_core::BorderLiquidMetalSpec {
+                color: ColorRef::token("border.accent"),
+                intensity: 1.0,
+                speed: 1.0,
+            }),
+            ..BorderLayerSpec::default()
+        }],
+        shadows: Vec::new(),
+        ..DecorationSpec::default()
+    };
+    let out_res = resolve_spec(
+        &metal_spec(kylver_core::BorderPlacement::Outside),
+        &tokens,
+        &look,
+    );
+    let in_res = resolve_spec(
+        &metal_spec(kylver_core::BorderPlacement::Inside),
+        &tokens,
+        &look,
+    );
+    assert!(
+        out_res.has_continuous_animation()
+            && out_res.has_overlay()
+            && !out_res.has_underlay()
+            && out_res.overlay_bleed().top >= 7
+            && in_res.overlay_bleed().top <= 1
+    );
+
+    let m_out_a = compile_window_decoration(&out_res, 640, 480, 0.25, true)
+        .overlay
+        .expect("metal outside t=0.25");
+    let m_out_b = compile_window_decoration(&out_res, 640, 480, 0.75, true)
+        .overlay
+        .expect("metal outside t=0.75");
+    let m_in = compile_window_decoration(&in_res, 640, 480, 0.25, true)
+        .overlay
+        .expect("metal inside");
+    assert_animated_fx_pass(&m_out_a, &m_out_b, crate::BorderFxKind::LiquidMetal);
+    assert!(
+        m_out_a.plasma_effects[0].rect[2] > m_in.plasma_effects[0].rect[2] + 10.0,
+        "Outside placement must expand the liquid metal outer shape concentrically beyond Inside"
+    );
+}
+
+fn assert_animated_fx_pass(
+    pass_a: &crate::CompiledPass,
+    pass_b: &crate::CompiledPass,
+    expected_kind: crate::BorderFxKind,
+) {
+    assert!(matches!(pass_a.mode, RenderMode::FullFrame { .. }));
+    assert_eq!(
+        (
+            pass_a.instances[0].params[1],
+            pass_a.plasma_effects.len(),
+            pass_a.plasma_effects[0].kind
+        ),
+        (KIND_EFFECT, 1, expected_kind)
+    );
+    assert_ne!(pass_a.mode.cache_key(), pass_b.mode.cache_key());
 }
 
 fn gradient_border(width: f32, gradient: BorderGradientSpec) -> DecorationSpec {

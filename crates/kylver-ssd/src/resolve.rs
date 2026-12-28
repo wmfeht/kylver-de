@@ -61,6 +61,12 @@ pub enum ResolvedBorderPaint {
         speed: f32,
         is_light: bool,
     },
+    LiquidMetal {
+        color: Color,
+        intensity: f32,
+        speed: f32,
+        is_light: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -396,6 +402,12 @@ fn resolve_border(spec: &BorderLayerSpec, look: &KylverLook) -> ResolvedBorderLa
             speed: f.speed,
             is_light: look.is_light,
         },
+        BorderPaint::LiquidMetal(m) => ResolvedBorderPaint::LiquidMetal {
+            color: resolve_color(&m.color, look),
+            intensity: m.intensity,
+            speed: m.speed,
+            is_light: look.is_light,
+        },
         BorderPaint::Gradient(g) => ResolvedBorderPaint::Gradient {
             kind: g.kind,
             angle_deg: g.angle_deg,
@@ -531,6 +543,9 @@ fn border_layer_is_animated(layer: &ResolvedBorderLayer) -> bool {
             intensity, speed, ..
         }
         | ResolvedBorderPaint::Fire {
+            intensity, speed, ..
+        }
+        | ResolvedBorderPaint::LiquidMetal {
             intensity, speed, ..
         } => intensity > 1e-4 && speed.abs() > 1e-3,
         ResolvedBorderPaint::Solid(_) => false,

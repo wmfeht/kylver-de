@@ -38,6 +38,7 @@ pub enum BorderFxKind {
     #[default]
     PlasmaLightning,
     Fire,
+    LiquidMetal,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -517,7 +518,8 @@ impl BorderRing<'_> {
                 (p, p)
             }
             ResolvedBorderPaint::PlasmaLightning { color, .. }
-            | ResolvedBorderPaint::Fire { color, .. } => {
+            | ResolvedBorderPaint::Fire { color, .. }
+            | ResolvedBorderPaint::LiquidMetal { color, .. } => {
                 let p = color.premul_srgb(border.opacity);
                 (p, p)
             }
@@ -557,25 +559,15 @@ impl BorderRing<'_> {
         if let Some(dash) = border.dash {
             return self.dashed(dash, time);
         }
+        if let Some((kind, color, intensity, speed, is_light)) = Self::fx_params(&border.paint) {
+            return self.fx_marker(
+                kind,
+                (color, intensity, time * speed, is_light),
+                plasma_effects,
+            );
+        }
         match &border.paint {
-            ResolvedBorderPaint::Solid(color) => {
-                let edge = color.premul_srgb(border.opacity);
-                let uv = if border.is_uniform_width() {
-                    [0.0; 4]
-                } else {
-                    border.widths
-                };
-                Instance {
-                    rect: self.rect,
-                    radii: self.radii,
-                    fill: [0.0; 4],
-                    border: edge,
-                    params: [self.max_width, KIND_RECT, 0.5, border.opacity.max(1e-4)],
-                    uv,
-                    clip: NO_CLIP,
-                    fade: [0; 4],
-                }
-            }
+            ResolvedBorderPaint::Solid(color) => self.solid_instance(*color),
             ResolvedBorderPaint::Gradient {
                 kind,
                 angle_deg,
@@ -592,26 +584,59 @@ impl BorderRing<'_> {
                     self.marker(index)
                 }
             }
+            ResolvedBorderPaint::PlasmaLightning { .. }
+            | ResolvedBorderPaint::Fire { .. }
+            | ResolvedBorderPaint::LiquidMetal { .. } => unreachable!("handled above"),
+        }
+    }
+
+    fn solid_instance(&self, color: Color) -> Instance {
+        let border = self.border;
+        let edge = color.premul_srgb(border.opacity);
+        let uv = if border.is_uniform_width() {
+            [0.0; 4]
+        } else {
+            border.widths
+        };
+        Instance {
+            rect: self.rect,
+            radii: self.radii,
+            fill: [0.0; 4],
+            border: edge,
+            params: [self.max_width, KIND_RECT, 0.5, border.opacity.max(1e-4)],
+            uv,
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }
+    }
+
+    fn fx_params(paint: &ResolvedBorderPaint) -> Option<(BorderFxKind, Color, f32, f32, bool)> {
+        match *paint {
             ResolvedBorderPaint::PlasmaLightning {
                 color,
                 intensity,
                 speed,
                 is_light,
-            } => self.fx_marker(
+            } => Some((
                 BorderFxKind::PlasmaLightning,
-                (*color, *intensity, time * *speed, *is_light),
-                plasma_effects,
-            ),
+                color,
+                intensity,
+                speed,
+                is_light,
+            )),
             ResolvedBorderPaint::Fire {
                 color,
                 intensity,
                 speed,
                 is_light,
-            } => self.fx_marker(
-                BorderFxKind::Fire,
-                (*color, *intensity, time * *speed, *is_light),
-                plasma_effects,
-            ),
+            } => Some((BorderFxKind::Fire, color, intensity, speed, is_light)),
+            ResolvedBorderPaint::LiquidMetal {
+                color,
+                intensity,
+                speed,
+                is_light,
+            } => Some((BorderFxKind::LiquidMetal, color, intensity, speed, is_light)),
+            ResolvedBorderPaint::Solid(_) | ResolvedBorderPaint::Gradient { .. } => None,
         }
     }
 
@@ -622,10 +647,15 @@ impl BorderRing<'_> {
         plasma_effects: &mut Vec<PlasmaBorderEffect>,
     ) -> Instance {
         let index = plasma_effects.len() as u32;
+        let (rect, radii) = if kind == BorderFxKind::LiquidMetal {
+            (self.rect, self.radii.map(f32::abs))
+        } else {
+            (self.window_rect, self.window_radii)
+        };
         plasma_effects.push(PlasmaBorderEffect {
             kind,
-            rect: self.window_rect,
-            radii: self.window_radii,
+            rect,
+            radii,
             color: [color.r, color.g, color.b, color.a],
             thickness: self.max_width,
             opacity: self.border.opacity,
