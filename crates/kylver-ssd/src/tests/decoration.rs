@@ -152,6 +152,39 @@ fn gradient_and_dashed_borders_emit_expected_rune_primitives() {
     assert_eq!(d_ov.instances[0].params[1], KIND_DASHED);
 }
 
+#[test]
+fn plasma_lightning_border_compiles_effect_slot_and_animates() {
+    let tokens = SemanticTokens::dark_default();
+    let look = KylverLook::from_tokens(&tokens);
+    let plasma = DecorationSpec {
+        borders: vec![BorderLayerSpec {
+            widths: BorderWidths::Uniform(3.0),
+            paint: BorderPaint::PlasmaLightning(kylver_core::BorderPlasmaSpec {
+                color: ColorRef::token("border.accent"),
+                intensity: 1.0,
+                speed: 1.0,
+            }),
+            ..BorderLayerSpec::default()
+        }],
+        shadows: Vec::new(),
+        ..DecorationSpec::default()
+    };
+    let p_res = resolve_spec(&plasma, &tokens, &look);
+    assert!(p_res.has_continuous_animation());
+    assert!(p_res.overlay_bleed().left >= 40);
+
+    let p_ov_a = compile_window_decoration(&p_res, 640, 480, 0.25, true)
+        .overlay
+        .expect("plasma overlay t=0.25");
+    let p_ov_b = compile_window_decoration(&p_res, 640, 480, 0.75, true)
+        .overlay
+        .expect("plasma overlay t=0.75");
+    assert!(matches!(p_ov_a.mode, RenderMode::FullFrame { .. }));
+    assert_eq!(p_ov_a.instances[0].params[1], KIND_EFFECT);
+    assert_eq!(p_ov_a.plasma_effects.len(), 1);
+    assert_ne!(p_ov_a.mode.cache_key(), p_ov_b.mode.cache_key());
+}
+
 fn gradient_border(width: f32, gradient: BorderGradientSpec) -> DecorationSpec {
     DecorationSpec {
         borders: vec![BorderLayerSpec {

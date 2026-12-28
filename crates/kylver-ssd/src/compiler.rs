@@ -2,7 +2,10 @@
 
 use std::f32::consts::TAU;
 
-use kylver_core::{BorderPlacement, GlowPlacement, GradientKind, MAX_DECORATION_GRADIENT_STOPS};
+use kylver_core::{
+    BorderPlacement, GlowPlacement, GradientKind, MAX_DECORATION_GRADIENT_STOPS,
+    PLASMA_EFFECT_MARK_BASE,
+};
 use rune::Color;
 use rune::render::{
     Instance, KIND_DASHED, KIND_EFFECT, KIND_GRADIENT, KIND_INSET, KIND_RECT, KIND_SHADOW, NO_CLIP,
@@ -28,6 +31,19 @@ pub struct GradientRingEffect {
     pub angle_rad: f32,
     pub stop_count: u32,
     pub stops: [(f32, [f32; 4]); MAX_DECORATION_GRADIENT_STOPS],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlasmaBorderEffect {
+    pub rect: [f32; 4],
+    pub radii: [f32; 4],
+    pub color: [f32; 4],
+    pub thickness: f32,
+    pub opacity: f32,
+    pub intensity: f32,
+    pub speed: f32,
+    pub time: f32,
+    pub is_light: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,6 +100,7 @@ pub struct CompiledPass {
     pub mode: RenderMode,
     pub instances: Vec<Instance>,
     pub gradient_effects: Vec<GradientRingEffect>,
+    pub plasma_effects: Vec<PlasmaBorderEffect>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,7 +313,12 @@ impl Frame<'_> {
             };
             shape.push_shadow(&mut instances, &as_shadow);
         }
-        CompiledPass::finish(DecorationPass::Underlay, mode, instances, Vec::new())
+        CompiledPass::finish(
+            DecorationPass::Underlay,
+            mode,
+            instances,
+            PassEffects::default(),
+        )
     }
 
     fn overlay(&self) -> CompiledPass {
@@ -310,18 +332,28 @@ impl Frame<'_> {
             continuous: resolved.continuous_corners,
         };
         let mut instances = Vec::with_capacity(resolved.borders.len() + resolved.glows.len());
-        let mut effects = Vec::new();
+        let mut effects = PassEffects::default();
         // Borders cover the inner rim glow.
         for (glow, opacity) in self.animated_glows(GlowPlacement::Inner) {
             shape.push_inset_glow(&mut instances, glow, opacity);
         }
         for border in &resolved.borders {
             if border.opacity > 1e-4 && border.max_width() > 0.01 {
-                instances.push(shape.ring(border).instance(self.time, &mut effects));
+                instances.push(shape.ring(border).instance(
+                    self.time,
+                    &mut effects.gradients,
+                    &mut effects.plasma,
+                ));
             }
         }
         CompiledPass::finish(DecorationPass::Overlay, mode, instances, effects)
     }
+}
+
+#[derive(Default)]
+struct PassEffects {
+    gradients: Vec<GradientRingEffect>,
+    plasma: Vec<PlasmaBorderEffect>,
 }
 
 impl CompiledPass {
@@ -329,14 +361,15 @@ impl CompiledPass {
         pass: DecorationPass,
         mode: RenderMode,
         instances: Vec<Instance>,
-        gradient_effects: Vec<GradientRingEffect>,
+        effects: PassEffects,
     ) -> Self {
-        let key = hash_compiled_pass(pass, mode, &instances, &gradient_effects);
+        let key = hash_compiled_pass(pass, mode, &instances, &effects);
         Self {
             pass,
             mode: with_cache_key(mode, key),
             instances,
-            gradient_effects,
+            gradient_effects: effects.gradients,
+            plasma_effects: effects.plasma,
         }
     }
 }
@@ -452,6 +485,8 @@ impl WindowShape {
         BorderRing {
             border,
             rect,
+            window_rect: win_rect,
+            window_radii: client_radii,
             radii: signed_radii,
             max_width: border.max_width(),
         }
@@ -461,6 +496,8 @@ impl WindowShape {
 struct BorderRing<'a> {
     border: &'a ResolvedBorderLayer,
     rect: [f32; 4],
+    window_rect: [f32; 4],
+    window_radii: [f32; 4],
     radii: [f32; 4],
     max_width: f32,
 }
@@ -471,6 +508,10 @@ impl BorderRing<'_> {
         let (top_c, bot_c) = match &border.paint {
             ResolvedBorderPaint::Solid(c) => {
                 let p = c.premul_srgb(border.opacity);
+                (p, p)
+            }
+            ResolvedBorderPaint::PlasmaLightning { color, .. } => {
+                let p = color.premul_srgb(border.opacity);
                 (p, p)
             }
             ResolvedBorderPaint::Gradient { stops, .. } => {
@@ -499,7 +540,12 @@ impl BorderRing<'_> {
         }
     }
 
-    fn instance(&self, time: f32, gradient_effects: &mut Vec<GradientRingEffect>) -> Instance {
+    fn instance(
+        &self,
+        time: f32,
+        gradient_effects: &mut Vec<GradientRingEffect>,
+        plasma_effects: &mut Vec<PlasmaBorderEffect>,
+    ) -> Instance {
         let border = self.border;
         if let Some(dash) = border.dash {
             return self.dashed(dash, time);
@@ -538,6 +584,26 @@ impl BorderRing<'_> {
                     gradient_effects.push(effect);
                     self.marker(index)
                 }
+            }
+            ResolvedBorderPaint::PlasmaLightning {
+                color,
+                intensity,
+                speed,
+                is_light,
+            } => {
+                let index = plasma_effects.len() as u32;
+                plasma_effects.push(PlasmaBorderEffect {
+                    rect: self.window_rect,
+                    radii: self.window_radii,
+                    color: [color.r, color.g, color.b, color.a],
+                    thickness: self.max_width,
+                    opacity: border.opacity,
+                    intensity: *intensity,
+                    speed: *speed,
+                    time: time * *speed,
+                    is_light: *is_light,
+                });
+                self.marker(PLASMA_EFFECT_MARK_BASE + index)
             }
         }
     }
@@ -689,7 +755,7 @@ fn hash_compiled_pass(
     pass: DecorationPass,
     mode: RenderMode,
     instances: &[Instance],
-    gradient_effects: &[GradientRingEffect],
+    effects: &PassEffects,
 ) -> u64 {
     let mut hash = PassHash(0xcbf2_9ce4_8422_2325);
     hash.word(pass as u32);
@@ -701,8 +767,11 @@ fn hash_compiled_pass(
         RenderMode::FullFrame { .. } => 2,
     });
     hash.bytes(bytemuck::cast_slice(instances));
-    for effect in gradient_effects {
+    for effect in &effects.gradients {
         hash.effect(effect);
+    }
+    for plasma in &effects.plasma {
+        hash.plasma_effect(plasma);
     }
     hash.0
 }
@@ -743,5 +812,17 @@ impl PassHash {
             self.float(*pos);
             self.vector(*rgba);
         }
+    }
+
+    fn plasma_effect(&mut self, eff: &PlasmaBorderEffect) {
+        self.vector(eff.rect);
+        self.vector(eff.radii);
+        self.vector(eff.color);
+        self.float(eff.thickness);
+        self.float(eff.opacity);
+        self.float(eff.intensity);
+        self.float(eff.speed);
+        self.float(eff.time);
+        self.word(u32::from(eff.is_light));
     }
 }

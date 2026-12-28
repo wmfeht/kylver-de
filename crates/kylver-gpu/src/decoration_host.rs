@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kylver_core::WindowId;
+use kylver_core::{PLASMA_EFFECT_MARK_BASE, WindowId};
 use rune::render::{Instance, OFFSCREEN_FORMAT, Renderer};
 use rune::text::Atlas;
 use tracing::{debug, info};
@@ -12,6 +12,7 @@ use crate::dmabuf_bridge::{PanelRenderOutput, PanelRenderTarget};
 use crate::error::GpuError;
 use crate::gradient_ring::{GradientRingDraw, GradientRingPipeline};
 use crate::panel_host::PanelTargetMode;
+use crate::plasma_border::{PlasmaBorderDraw, PlasmaBorderPipeline, PlasmaPrepare};
 
 mod atlas;
 mod cache;
@@ -34,6 +35,21 @@ pub enum DecorationSurfaceId {
     OverviewSectionHeader(u64),
     OverviewCardFrame(u64),
     OverviewGhostCard(u64),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BorderOverlayEffects<'a> {
+    pub gradients: &'a [GradientRingDraw],
+    pub plasma: &'a [PlasmaBorderDraw],
+}
+
+pub struct WindowFullFrameDraw<'a> {
+    pub window_id: WindowId,
+    pub pass_tag: u8,
+    pub cache_key: u64,
+    pub size: (u32, u32),
+    pub instances: &'a [Instance],
+    pub effects: BorderOverlayEffects<'a>,
 }
 
 pub struct OverviewTextSurface<'a> {
@@ -173,6 +189,7 @@ pub struct DecorationRenderHost {
     renderer: Renderer,
     glyph_sync: LocalAtlasSync,
     gradient_pipeline: GradientRingPipeline,
+    plasma_pipeline: PlasmaBorderPipeline,
     target_mode: PanelTargetMode,
     patches: HashMap<u64, CachedPatch>,
     window_surfaces: HashMap<WindowSurfaceKey, BucketedSurface>,
@@ -228,6 +245,7 @@ impl DecorationRenderHost {
             renderer,
             glyph_sync: LocalAtlasSync::new(),
             gradient_pipeline,
+            plasma_pipeline: PlasmaBorderPipeline::new(),
             target_mode,
             patches: HashMap::new(),
             window_surfaces: HashMap::new(),
@@ -425,18 +443,34 @@ impl DecorationRenderHost {
         instances: &[Instance],
         gradient_effects: &[GradientRingDraw],
     ) -> Result<DecorationDrawOutput, GpuError> {
-        let draw = Draw::shapes(
+        self.render_window_full_frame_with_effects(
             ctx,
-            (content_width, content_height),
-            instances,
-            gradient_effects,
-        );
-        self.render_bucket(
-            WindowSurfaceKey::FullFrame {
+            WindowFullFrameDraw {
                 window_id,
                 pass_tag,
+                cache_key,
+                size: (content_width, content_height),
+                instances,
+                effects: BorderOverlayEffects {
+                    gradients: gradient_effects,
+                    plasma: &[],
+                },
             },
-            cache_key,
+        )
+    }
+
+    pub fn render_window_full_frame_with_effects(
+        &mut self,
+        ctx: &VulkanHostContext,
+        frame: WindowFullFrameDraw<'_>,
+    ) -> Result<DecorationDrawOutput, GpuError> {
+        let draw = Draw::with_effects(ctx, frame.size, frame.instances, frame.effects);
+        self.render_bucket(
+            WindowSurfaceKey::FullFrame {
+                window_id: frame.window_id,
+                pass_tag: frame.pass_tag,
+            },
+            frame.cache_key,
             &draw,
         )
     }
@@ -587,6 +621,7 @@ impl DecorationRenderHost {
             height: content_height,
             instances,
             gradient_effects,
+            plasma_effects: &[],
             glyph_atlas,
         };
         match SurfaceKey::from(surface_id) {
@@ -610,6 +645,7 @@ impl DecorationRenderHost {
         self.clear();
         self.renderer = next_renderer;
         self.gradient_pipeline = next_gradient_pipeline;
+        self.plasma_pipeline.reset();
         self.glyph_sync.invalidate();
         Ok(())
     }
@@ -810,19 +846,7 @@ impl DecorationRenderHost {
             label: Some("kylver-ssd-decoration-pass"),
         });
 
-        let clear = [0.0_f32, 0.0, 0.0, 0.0];
-        if gradient_effects.is_empty() {
-            self.renderer
-                .draw(&mut encoder, target.render_view(), clear);
-        } else {
-            let pipeline = &self.gradient_pipeline;
-            let mut hook = |pass: &mut wgpu::RenderPass<'_>,
-                            site: &rune::render::EffectSite<'_>| {
-                pipeline.draw_slot(pass, site.mark as usize);
-            };
-            self.renderer
-                .draw_with(&mut encoder, target.render_view(), clear, &mut hook);
-        }
+        self.encode_decoration_draw(target, draw, &mut encoder);
 
         match target {
             DecorationBackingTarget::Legacy(legacy) => {
@@ -842,6 +866,39 @@ impl DecorationRenderHost {
                 Ok(None)
             }
         }
+    }
+
+    fn encode_decoration_draw(
+        &mut self,
+        target: &DecorationBackingTarget,
+        draw: &Draw<'_>,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let clear = [0.0_f32, 0.0, 0.0, 0.0];
+        if draw.gradient_effects.is_empty() && draw.plasma_effects.is_empty() {
+            self.renderer.draw(encoder, target.render_view(), clear);
+            return;
+        }
+        if !draw.plasma_effects.is_empty() {
+            let viewport = (target.width(), target.height());
+            self.plasma_pipeline.prepare(PlasmaPrepare {
+                ctx: draw.ctx,
+                encoder,
+                viewport,
+                effects: draw.plasma_effects,
+            });
+        }
+        let gradient_pipeline = &self.gradient_pipeline;
+        let plasma_pipeline = &self.plasma_pipeline;
+        let mut hook = |pass: &mut wgpu::RenderPass<'_>, site: &rune::render::EffectSite<'_>| {
+            if let Some(slot) = site.mark.checked_sub(PLASMA_EFFECT_MARK_BASE) {
+                plasma_pipeline.draw_slot(pass, slot as usize);
+            } else {
+                gradient_pipeline.draw_slot(pass, site.mark as usize);
+            }
+        };
+        self.renderer
+            .draw_with(encoder, target.render_view(), clear, &mut hook);
     }
 }
 

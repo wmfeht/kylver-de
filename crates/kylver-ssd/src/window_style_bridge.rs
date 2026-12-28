@@ -6,7 +6,7 @@ use kylver_core::{
 };
 use kylver_kit::{KylverLook, to_rune_color};
 use kylver_tokens::{
-    BorderEdges, BorderPlacement, BorderStyleConfig, GlowLayerConfig, GlowPlacement,
+    BorderEdges, BorderEffect, BorderPlacement, BorderStyleConfig, GlowLayerConfig, GlowPlacement,
     GlowStyleConfig, ResolvedWindowStyle, Rgba, SemanticTokens, ShadowLayerConfig,
     ShadowStyleConfig, StyleColorRef, WindowStateStyleConfig, WindowStyleDefaults,
     WindowStyleState, resolve_window_style, resolve_window_style_with_defaults,
@@ -92,7 +92,7 @@ pub(crate) fn apply_state_overrides(
 
     if has_custom_defaults {
         let style = resolve_window_style(state, tokens);
-        apply_all_resolved_layers(&style, resolved);
+        apply_all_resolved_layers(&style, tokens.is_light, resolved);
         return;
     }
 
@@ -101,11 +101,15 @@ pub(crate) fn apply_state_overrides(
     };
     let pack_defaults = derive_pack_defaults(state, resolved, &tokens.window_styles.defaults);
     let style = resolve_window_style_with_defaults(state, tokens, &pack_defaults);
-    apply_resolved_layers(&style, ov, resolved);
+    apply_resolved_layers(&style, ov, tokens.is_light, resolved);
 }
 
-fn apply_all_resolved_layers(style: &ResolvedWindowStyle, resolved: &mut ResolvedDecoration) {
-    resolved.borders = build_border_override(style);
+fn apply_all_resolved_layers(
+    style: &ResolvedWindowStyle,
+    is_light: bool,
+    resolved: &mut ResolvedDecoration,
+) {
+    resolved.borders = build_border_override(style, is_light);
     resolved.glows = collect_ssd_glows(style);
     resolved.shadows = collect_ssd_shadows(style);
 }
@@ -113,10 +117,11 @@ fn apply_all_resolved_layers(style: &ResolvedWindowStyle, resolved: &mut Resolve
 fn apply_resolved_layers(
     style: &ResolvedWindowStyle,
     ov: &kylver_tokens::WindowStateStyleOverride,
+    is_light: bool,
     resolved: &mut ResolvedDecoration,
 ) {
     if ov.border.as_ref().is_some_and(|b| !b.is_empty()) {
-        resolved.borders = build_border_override(style);
+        resolved.borders = build_border_override(style, is_light);
     }
     if ov.glow.as_ref().is_some_and(|g| !g.is_empty()) {
         resolved.glows = collect_ssd_glows(style);
@@ -239,9 +244,16 @@ fn pack_border_config(
     if max_w <= 1e-4 {
         return fallback.clone();
     }
-    let color = match &layer.paint {
-        ResolvedBorderPaint::Solid(c) => StyleColorRef::Hex(rune_color_to_rgba(*c)),
-        ResolvedBorderPaint::Gradient { .. } => fallback.color.clone(),
+    let (color, effect) = match &layer.paint {
+        ResolvedBorderPaint::Solid(c) => (
+            StyleColorRef::Hex(rune_color_to_rgba(*c)),
+            BorderEffect::Solid,
+        ),
+        ResolvedBorderPaint::PlasmaLightning { color, .. } => (
+            StyleColorRef::Hex(rune_color_to_rgba(*color)),
+            BorderEffect::PlasmaLightning,
+        ),
+        ResolvedBorderPaint::Gradient { .. } => (fallback.color.clone(), BorderEffect::Solid),
     };
     BorderStyleConfig {
         enabled: true,
@@ -250,6 +262,7 @@ fn pack_border_config(
         opacity: layer.opacity.clamp(0.0, 1.0),
         placement: unmap_border_placement(layer.placement),
         edges: infer_border_edges(layer.widths),
+        effect,
     }
 }
 
@@ -288,15 +301,35 @@ const fn unmap_glow_placement(placement: CoreGlowPlacement) -> GlowPlacement {
     }
 }
 
-fn build_border_override(style: &ResolvedWindowStyle) -> Vec<ResolvedBorderLayer> {
+fn build_border_override(style: &ResolvedWindowStyle, is_light: bool) -> Vec<ResolvedBorderLayer> {
     if !style.border.is_visible() {
         return Vec::new();
     }
+    let color = to_rune_color(style.border.color);
+    let paint = match style.border.effect {
+        BorderEffect::Solid => ResolvedBorderPaint::Solid(color),
+        BorderEffect::PlasmaLightning => ResolvedBorderPaint::PlasmaLightning {
+            color,
+            intensity: 1.0,
+            speed: 1.0,
+            is_light,
+        },
+    };
+    let (widths, placement) = match style.border.effect {
+        BorderEffect::Solid => (
+            style.border.edges.widths(style.border.thickness),
+            map_border_placement(style.border.placement),
+        ),
+        BorderEffect::PlasmaLightning => (
+            [style.border.thickness.max(2.0); 4],
+            CoreBorderPlacement::Outside,
+        ),
+    };
     vec![ResolvedBorderLayer {
-        widths: style.border.edges.widths(style.border.thickness),
-        placement: map_border_placement(style.border.placement),
+        widths,
+        placement,
         inset: 0.0,
-        paint: ResolvedBorderPaint::Solid(to_rune_color(style.border.color)),
+        paint,
         dash: None,
         opacity: style.border.opacity.clamp(0.0, 1.0),
     }]

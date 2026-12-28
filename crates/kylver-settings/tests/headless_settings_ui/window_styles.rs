@@ -411,3 +411,38 @@ fn settings_edit_on_empty_base_dual_glow_preserves_both_layers() {
         StyleColorRef::hex_rgb(0xff, 0x00, 0x00)
     );
 }
+
+#[test]
+fn plasma_lightning_border_effect_toggles_updates_subtitle_and_resets() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    let _ = rt.update_state(|s, _| {
+        s.open_window_styles_editor(WindowStyleState::Focused);
+        s.set_window_style_border_enabled(true);
+        s.set_window_style_border_effect(kylver_tokens::BorderEffect::PlasmaLightning);
+        true
+    });
+    step(&mut rt);
+
+    let resolved = resolve_window_style(WindowStyleState::Focused, &host.theme_snapshot().tokens);
+    assert_eq!(
+        resolved.border.effect,
+        kylver_tokens::BorderEffect::PlasmaLightning
+    );
+    assert_eq!(resolved.overview_subtitle(), "Plasma · Accent");
+
+    let has_desc = has_text_containing(&rt, "Swirling plasma and crackling lightning");
+    let has_reset = has_key(&rt, "window-styles-reset-border-effect");
+    assert!(has_desc && has_reset);
+
+    let _ = rt.update_state(|s, _| {
+        s.reset_window_style_field(WindowStyleField::BorderEffect);
+        true
+    });
+    step(&mut rt);
+    assert_eq!(
+        resolve_window_style(WindowStyleState::Focused, &host.theme_snapshot().tokens)
+            .border
+            .effect,
+        kylver_tokens::BorderEffect::Solid
+    );
+}

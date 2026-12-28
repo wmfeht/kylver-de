@@ -304,6 +304,9 @@ fn resolve_border_layer(spec: &BorderLayerSpec, look: &KylverLook) -> ShellBorde
 
     let paint = match &spec.paint {
         BorderPaint::Solid(c) => ShellBorderPaint::Solid(apply_opacity(resolve_color_ref(c, look))),
+        BorderPaint::PlasmaLightning(p) => {
+            ShellBorderPaint::Solid(apply_opacity(resolve_color_ref(&p.color, look)))
+        }
         BorderPaint::Gradient(g) => {
             let resolved_stops: Vec<Color> = g
                 .stops

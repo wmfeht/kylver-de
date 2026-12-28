@@ -575,8 +575,25 @@ fn blend_border(
         lerp(a.widths[2], b.widths[2], t).max(0.0),
         lerp(a.widths[3], b.widths[3], t).max(0.0),
     ];
-    let mut opacity = lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0);
-    let paint = match (&a.paint, &b.paint) {
+    let (paint, opacity) = blend_border_paint(a, b, t);
+
+    Some(ResolvedBorderLayer {
+        widths,
+        placement: b.placement,
+        inset: lerp(a.inset, b.inset, t),
+        paint,
+        dash: b.dash,
+        opacity,
+    })
+}
+
+fn blend_border_paint(
+    a: &ResolvedBorderLayer,
+    b: &ResolvedBorderLayer,
+    t: f32,
+) -> (ResolvedBorderPaint, f32) {
+    let fallback_opacity = lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0);
+    match (&a.paint, &b.paint) {
         (ResolvedBorderPaint::Solid(ca), ResolvedBorderPaint::Solid(cb)) => {
             let blended = lerp_color_with_opacity(
                 ColorOpacity {
@@ -589,46 +606,109 @@ fn blend_border(
                 },
                 t,
             );
-            opacity = blended.opacity;
-            ResolvedBorderPaint::Solid(blended.color)
+            (ResolvedBorderPaint::Solid(blended.color), blended.opacity)
+        }
+        (ResolvedBorderPaint::Gradient { .. }, ResolvedBorderPaint::Gradient { .. }) => {
+            blend_gradient_paint(&a.paint, &b.paint, t, fallback_opacity)
         }
         (
-            ResolvedBorderPaint::Gradient {
-                kind: ka,
-                angle_deg: aa,
-                stops: sa,
-                ..
-            },
-            ResolvedBorderPaint::Gradient {
-                kind: kb,
-                angle_deg: ab,
-                speed_deg_per_sec,
-                stops: sb,
-            },
-        ) if ka == kb && sa.len() == sb.len() => ResolvedBorderPaint::Gradient {
+            ResolvedBorderPaint::PlasmaLightning { .. },
+            ResolvedBorderPaint::PlasmaLightning { .. },
+        ) => blend_plasma_paint(a, b, t),
+        _ => (b.paint.clone(), fallback_opacity),
+    }
+}
+
+fn blend_gradient_paint(
+    a: &ResolvedBorderPaint,
+    b: &ResolvedBorderPaint,
+    t: f32,
+    opacity: f32,
+) -> (ResolvedBorderPaint, f32) {
+    let (
+        ResolvedBorderPaint::Gradient {
+            kind: ka,
+            angle_deg: aa,
+            stops: sa,
+            ..
+        },
+        ResolvedBorderPaint::Gradient {
+            kind: kb,
+            angle_deg: ab,
+            speed_deg_per_sec,
+            stops: sb,
+        },
+    ) = (a, b)
+    else {
+        return (b.clone(), opacity);
+    };
+    if ka != kb || sa.len() != sb.len() {
+        return (b.clone(), opacity);
+    }
+    let stops = sa
+        .iter()
+        .zip(sb.iter())
+        .map(|(x, y)| ResolvedGradientStop {
+            pos: lerp(x.pos, y.pos, t),
+            color: lerp_color(x.color, y.color, t),
+        })
+        .collect();
+    (
+        ResolvedBorderPaint::Gradient {
             kind: *kb,
             angle_deg: lerp(*aa, *ab, t),
             speed_deg_per_sec: *speed_deg_per_sec,
-            stops: sa
-                .iter()
-                .zip(sb.iter())
-                .map(|(x, y)| ResolvedGradientStop {
-                    pos: lerp(x.pos, y.pos, t),
-                    color: lerp_color(x.color, y.color, t),
-                })
-                .collect(),
+            stops,
         },
-        _ => b.paint.clone(),
-    };
-
-    Some(ResolvedBorderLayer {
-        widths,
-        placement: b.placement,
-        inset: lerp(a.inset, b.inset, t),
-        paint,
-        dash: b.dash,
         opacity,
-    })
+    )
+}
+
+fn blend_plasma_paint(
+    a: &ResolvedBorderLayer,
+    b: &ResolvedBorderLayer,
+    t: f32,
+) -> (ResolvedBorderPaint, f32) {
+    let (
+        ResolvedBorderPaint::PlasmaLightning {
+            color: ca,
+            intensity: ia,
+            speed: sa,
+            ..
+        },
+        ResolvedBorderPaint::PlasmaLightning {
+            color: cb,
+            intensity: ib,
+            speed: sb,
+            is_light,
+        },
+    ) = (&a.paint, &b.paint)
+    else {
+        return (
+            b.paint.clone(),
+            lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
+        );
+    };
+    let blended = lerp_color_with_opacity(
+        ColorOpacity {
+            color: *ca,
+            opacity: a.opacity,
+        },
+        ColorOpacity {
+            color: *cb,
+            opacity: b.opacity,
+        },
+        t,
+    );
+    (
+        ResolvedBorderPaint::PlasmaLightning {
+            color: blended.color,
+            intensity: lerp(*ia, *ib, t).max(0.0),
+            speed: lerp(*sa, *sb, t).max(0.0),
+            is_light: *is_light,
+        },
+        blended.opacity,
+    )
 }
 
 #[cfg(test)]

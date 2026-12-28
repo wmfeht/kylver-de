@@ -2,10 +2,12 @@
 
 use kylver_kit::{IconName, KylverLook, to_rune_color};
 use kylver_tokens::{
-    BorderEdges, BorderPlacement, GlowPlacement, ResolvedWindowStyle, SemanticTokens,
+    BorderEdges, BorderEffect, BorderPlacement, GlowPlacement, ResolvedWindowStyle, SemanticTokens,
     WindowStyleState, resolve_window_style,
 };
 use rune::{Color, Cursor, El, Shadow, TextStyle, col, el, row, text};
+
+use super::styles_plasma_preview::{PlasmaPreviewSpec, apply_plasma_preview_border};
 
 use crate::controls::{
     body_font, card_surface, mono_font, panel_border, row_desc_font, row_title_font, scaled_font,
@@ -286,7 +288,7 @@ pub(super) fn mini_terminal_window(
         .fill(win_bg)
         .child(content);
     let frame = apply_preview_effects(frame, style);
-    apply_preview_border(frame, look, style)
+    apply_preview_border(frame, look, radius, style)
 }
 
 fn terminal_body_bg(tokens: &SemanticTokens) -> Color {
@@ -430,9 +432,25 @@ fn apply_preview_effects(mut frame: El, style: &ResolvedWindowStyle) -> El {
     frame
 }
 
-fn apply_preview_border(frame: El, look: &KylverLook, style: &ResolvedWindowStyle) -> El {
+fn apply_preview_border(
+    frame: El,
+    look: &KylverLook,
+    radius: f32,
+    style: &ResolvedWindowStyle,
+) -> El {
     if !style.border.is_visible() {
         return frame;
+    }
+    if style.border.effect == BorderEffect::PlasmaLightning {
+        return apply_plasma_preview_border(
+            frame,
+            PlasmaPreviewSpec {
+                win_size: (MINI_WIN_W, MINI_WIN_H),
+                radius,
+                border: &style.border,
+                is_light: look.is_light,
+            },
+        );
     }
     let border_color = to_rune_color(style.border.effective_rgba());
     let w = style.border.thickness;

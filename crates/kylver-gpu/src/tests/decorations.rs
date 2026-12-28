@@ -135,3 +135,87 @@ fn decoration_host_renders_conic_gradient_ring_via_effect_hook_with_clear_interi
         &rgba[edge_idx..edge_idx + 4]
     );
 }
+
+fn render_plasma_test_frame(
+    host: &mut crate::DecorationRenderHost,
+    ctx: &VulkanHostContext,
+    cache_key: u64,
+    time: f32,
+) -> Vec<u8> {
+    use kylver_core::{PLASMA_EFFECT_MARK_BASE, WindowId};
+    use rune::render::{KIND_EFFECT, NO_CLIP};
+
+    let plasma = [crate::PlasmaBorderDraw {
+        rect: [44.0, 44.0, 168.0, 168.0],
+        radii: [10.0; 4],
+        color: [0.45, 0.78, 0.96, 1.0],
+        thickness: 3.0,
+        opacity: 1.0,
+        intensity: 1.0,
+        time,
+        seed: 19,
+        is_light: false,
+    }];
+    let mark = PLASMA_EFFECT_MARK_BASE;
+    let instances = [Instance {
+        rect: [44.0, 44.0, 168.0, 168.0],
+        radii: [10.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [
+            (mark & 0xffff) as f32,
+            ((mark >> 16) & 0xffff) as f32,
+            0.0,
+            0.0,
+        ],
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    }];
+    let meta = host
+        .render_window_full_frame_with_effects(
+            ctx,
+            crate::WindowFullFrameDraw {
+                window_id: WindowId(9),
+                pass_tag: 1,
+                cache_key,
+                size: (256, 256),
+                instances: &instances,
+                effects: crate::BorderOverlayEffects {
+                    gradients: &[],
+                    plasma: &plasma,
+                },
+            },
+        )
+        .expect("render plasma frame");
+    host.output(meta.surface_id)
+        .and_then(PanelRenderOutput::as_pixels)
+        .expect("plasma pixels")
+        .to_vec()
+}
+
+fn is_lit_plasma_pixel(rgba: &[u8]) -> bool {
+    rgba[3] > 20 && rgba[..3].iter().any(|&c| c > 30)
+}
+
+#[test]
+fn decoration_host_renders_plasma_lightning_border_via_rune_fx_and_animates() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut host = crate::DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+
+    let frame_a = render_plasma_test_frame(&mut host, &ctx, 0x2001, 0.25);
+    let lit_outer: usize = (20..42)
+        .flat_map(|y| (60..196).map(move |x| (y * 256 + x) * 4))
+        .filter(|&idx| is_lit_plasma_pixel(&frame_a[idx..idx + 4]))
+        .count();
+    assert!(
+        lit_outer > 200,
+        "expected luminous plasma/lightning pixels outside top edge, got {lit_outer}"
+    );
+
+    let frame_b = render_plasma_test_frame(&mut host, &ctx, 0x2002, 1.15);
+    assert_ne!(
+        frame_a, frame_b,
+        "plasma lightning animation must vary across timestamps"
+    );
+}

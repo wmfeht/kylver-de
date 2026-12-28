@@ -16,6 +16,7 @@ pub const MIN_SPREAD_PX: f32 = -24.0;
 pub const MAX_OFFSET_PX: f32 = 64.0;
 pub const MAX_RADIUS_PX: f32 = 64.0;
 pub const MAX_BLEED_PX: f32 = 96.0;
+pub const PLASMA_EFFECT_MARK_BASE: u32 = 0x1000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ColorRef {
@@ -262,9 +263,28 @@ impl BorderGradientSpec {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct BorderPlasmaSpec {
+    pub color: ColorRef,
+    pub intensity: f32,
+    pub speed: f32,
+}
+
+impl BorderPlasmaSpec {
+    #[must_use]
+    pub fn sanitized(self) -> Self {
+        Self {
+            color: self.color.sanitized(),
+            intensity: clamp_finite(self.intensity, 0.0, 3.0, 1.0),
+            speed: clamp_finite(self.speed, 0.0, 5.0, 1.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum BorderPaint {
     Solid(ColorRef),
     Gradient(BorderGradientSpec),
+    PlasmaLightning(BorderPlasmaSpec),
 }
 
 impl BorderPaint {
@@ -285,6 +305,7 @@ impl BorderPaint {
                     Self::Gradient(g)
                 }
             }
+            Self::PlasmaLightning(p) => Self::PlasmaLightning(p.sanitized()),
         }
     }
 }

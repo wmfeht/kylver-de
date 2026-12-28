@@ -15,6 +15,7 @@ pub mod format_table;
 pub mod gradient_ring;
 pub mod image_atlas_mirror;
 pub mod panel_host;
+pub mod plasma_border;
 pub mod scanout_target;
 pub mod transfer;
 
@@ -69,7 +70,8 @@ pub use compositor::{
     sanitize_scissor_rects, unpack_rgb10a2,
 };
 pub use decoration_host::{
-    DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId, OverviewTextSurface,
+    BorderOverlayEffects, DecorationDrawOutput, DecorationRenderHost, DecorationSurfaceId,
+    OverviewTextSurface, WindowFullFrameDraw,
 };
 pub use device::{
     AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, DrmFormatModifier, DrmNodeId,
@@ -109,6 +111,7 @@ pub use panel_host::{
     DEFAULT_MAX_IDLE_RENDERERS, MemfdPanelHost, MemfdPanelSurface, PanelHostMemoryStats, PanelId,
     PanelTargetMode,
 };
+pub use plasma_border::PlasmaBorderDraw;
 pub use scanout_target::{
     ScanoutContents, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot,
     ScanoutSwapchain, copy_packed_pixels_to_strided, encode_composited_acquire_barriers,
