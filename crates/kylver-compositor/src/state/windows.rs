@@ -277,7 +277,9 @@ impl KylverState {
             return;
         }
         for child_id in children {
-            self.finish_child_placement(child_id, false);
+            if !self.relocate_unmapped_child_to_parent_workspace(child_id) {
+                self.finish_child_placement(child_id, false);
+            }
         }
         self.sync_core_modal_parents();
     }

@@ -58,6 +58,7 @@ fn action_may_change_floating(action: &Action) -> bool {
             | Action::BeginMove { .. }
             | Action::BeginResize { .. }
             | Action::UpdateGrab { .. }
+            | Action::EndGrab
     )
 }
 

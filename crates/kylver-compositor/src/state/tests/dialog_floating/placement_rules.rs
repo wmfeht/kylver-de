@@ -245,3 +245,68 @@ fn same_batch_child_committed_before_parent_auto_floats_and_links_parent() {
     assert!(state.is_elevated_dialog(child_id));
     assert!(state.has_elevated_dialogs());
 }
+
+#[test]
+fn end_grab_drag_detach_syncs_dialog_parents_and_overview_toggle_keeps_fullscreen() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-dialog-end-grab-and-overview", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+
+    let shell = client.shell(6, 6);
+    let parent = shell.window();
+    let parent_id = client.map(&mut display, &mut state, &parent);
+    state.dispatch(Action::SetFloatingRect {
+        id: parent_id,
+        rect: Rect::new(100.0, 100.0, 700.0, 500.0),
+    });
+
+    let wm_dialog: XdgWmDialogV1 = client.bind(1);
+    let child = shell.window();
+    child.top.set_parent(Some(&parent.top));
+    let _role: XdgDialogV1 = wm_dialog.get_xdg_dialog(&child.top, &shell.qh, ());
+    let child_id = client.map(&mut display, &mut state, &child);
+
+    // Tile child so it is the sole tiled window, then drag-detach it via BeginMove/UpdateGrab/EndGrab.
+    state.dispatch(Action::ToggleFloating { id: child_id });
+    assert!(!state.core.window(child_id).expect("child tiled").floating);
+    assert!(!state.has_elevated_dialogs());
+
+    state.dispatch(Action::BeginMove {
+        window: child_id,
+        pointer: (400.0, 400.0),
+    });
+    state.dispatch(Action::UpdateGrab {
+        pointer: (520.0, 460.0),
+    });
+    state.dispatch(Action::EndGrab);
+    assert!(
+        state
+            .core
+            .window(child_id)
+            .expect("child detached")
+            .floating
+    );
+    assert!(
+        state.has_elevated_dialogs(),
+        "drag-detaching sole tiled parented dialog on EndGrab must restore dialog_parents"
+    );
+
+    // Toggling floating during overview must not exit parent fullscreen.
+    state.dispatch(Action::SetFullscreen {
+        id: parent_id,
+        fullscreen: true,
+    });
+    state.dispatch(Action::FocusWindow { id: child_id });
+    assert!(state.core.window(parent_id).expect("parent fs").fullscreen);
+    state.dispatch(Action::OpenOverview);
+    state.dispatch(Action::ToggleFloating { id: child_id });
+    assert!(
+        state
+            .core
+            .window(parent_id)
+            .expect("parent fs preserved in overview")
+            .fullscreen,
+        "ToggleFloating during overview must not clear fullscreen on parent"
+    );
+}

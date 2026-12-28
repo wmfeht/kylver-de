@@ -274,22 +274,18 @@ impl KylverState {
     }
 
     fn exit_fullscreen_obstructing_newly_tiled_focus(&mut self) {
-        let Some(focused) = self.core.focused_window() else {
-            return;
-        };
-        if self.is_elevated_dialog(focused) {
+        if self.core.is_overview_active() || self.core.is_locked() {
             return;
         }
-        let Some(focused_win) = self.core.window(focused).filter(|w| !w.floating) else {
+        let Some((focused, key)) = self.newly_tiled_visible_focus_workspace() else {
             return;
         };
-        let key = focused_win.workspace_key();
         let obstructing: Vec<WindowId> = self
             .core
             .window_order()
             .iter()
             .filter_map(|&id| self.core.window(id))
-            .filter(|w| w.workspace_key() == key && w.id != focused && w.fullscreen)
+            .filter(|w| w.workspace_key() == key && w.id != focused && !w.stashed && w.fullscreen)
             .map(|w| w.id)
             .collect();
         for fs_id in obstructing {
@@ -303,6 +299,21 @@ impl KylverState {
             );
             self.execute_effects(effects);
         }
+    }
+
+    fn newly_tiled_visible_focus_workspace(&self) -> Option<(WindowId, WorkspaceKey)> {
+        let focused = self.core.focused_window()?;
+        if self.is_elevated_dialog(focused) {
+            return None;
+        }
+        let win = self
+            .core
+            .window(focused)
+            .filter(|w| !w.floating && !w.stashed)?;
+        let key = win.workspace_key();
+        self.core
+            .is_workspace_key_visible(key)
+            .then_some((focused, key))
     }
 
     pub(super) fn modal_anchor_rect(&self, same_ws_parent: Option<WindowId>, usable: Rect) -> Rect {
