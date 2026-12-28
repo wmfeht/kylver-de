@@ -108,9 +108,11 @@ pub use state::{
 };
 pub use terminal::{
     FALLBACK_TERMINALS, KYLVER_DEV_TERMINAL_ENV, ResolvedTerminal, TERMINAL_ENV,
-    configured_terminal, default_terminal_exec_flags, detect_terminal, detect_terminal_spec,
-    missing_terminal_message, parse_exec_argv, resolve_terminal_spec_with_env,
-    resolve_terminal_with_env,
+    configured_terminal, default_terminal_exec_flags, detect_terminal,
+    detect_terminal_display_name, detect_terminal_spec, detect_terminal_spec_with_config,
+    detect_terminal_with_config, missing_terminal_message, parse_exec_argv,
+    resolve_terminal_spec_with_config_and_env, resolve_terminal_spec_with_env,
+    resolve_terminal_with_config_and_env, resolve_terminal_with_env,
 };
 pub use wallpaper::{
     OutputWallpaperInput, ResolvedWallpaper, SpanSlice, WallpaperSource, compute_span_bbox,

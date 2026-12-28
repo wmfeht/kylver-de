@@ -9,7 +9,9 @@ use kylver_core::{
 
 use kylver_tokens::SystemBellMode;
 
-use crate::stash::{OverviewConfig, StashConfig, SystemBellConfig, WorkspaceConfig};
+use crate::stash::{
+    OverviewConfig, StashConfig, SystemBellConfig, TerminalConfig, WorkspaceConfig,
+};
 
 #[test]
 fn overview_config_toml_loads_layered_and_clamps_bounds() {
@@ -209,4 +211,42 @@ fn system_bell_config_loads_layered_and_skips_invalid_values() {
         SystemBellConfig::load_layered(&[sys, user]).system_bell_mode,
         SystemBellMode::Visual
     );
+}
+
+#[test]
+fn terminal_config_loads_layered_and_normalizes() {
+    assert_eq!(TerminalConfig::default().terminal, None);
+    assert_eq!(
+        TerminalConfig::from_toml_str("").expect("empty").terminal,
+        None
+    );
+    assert_eq!(
+        TerminalConfig::from_toml_str("[general]\nterminal = \"  ghostty -e  \"\n")
+            .expect("trimmed")
+            .terminal
+            .as_deref(),
+        Some("ghostty -e")
+    );
+    assert_eq!(
+        TerminalConfig::from_toml_str("[general]\nterminal = \"   \"\n")
+            .expect("blank")
+            .terminal,
+        None
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sys = dir.path().join("sys.toml");
+    let user = dir.path().join("user.toml");
+    fs::write(&sys, "[general]\nterminal = \"foot\"\n").expect("write sys");
+    fs::write(&user, "[general]\nterminal = \"ghostty\"\n").expect("write user");
+    assert_eq!(
+        TerminalConfig::load_layered(&[sys.clone(), user.clone()])
+            .terminal
+            .as_deref(),
+        Some("ghostty")
+    );
+
+    // Blank user override clears system default back to auto-detection.
+    fs::write(&user, "[general]\nterminal = \"\"\n").expect("write blank user");
+    assert_eq!(TerminalConfig::load_layered(&[sys, user]).terminal, None);
 }

@@ -176,6 +176,33 @@ fn workspace_count_hot_reload_updates_snapshot_and_preserves_occupied_workspaces
 }
 
 #[test]
+fn terminal_cmd_hot_reload_updates_live_and_clears_back_to_detected() {
+    if std::env::var_os(kylver_core::KYLVER_DEV_TERMINAL_ENV).is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    let (_display, mut state) = test_state("wayland-terminal-reload", Size::new(1920, 1080));
+    let detected = kylver_core::detect_terminal_spec();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let shell_toml = dir.path().join("shell.toml");
+
+    std::fs::write(
+        &shell_toml,
+        "[general]\nterminal = \"  ghostty --gtk-single-instance=false  \"\n",
+    )
+    .expect("write shell.toml");
+    state.reload_shell_toml_from_paths(std::slice::from_ref(&shell_toml));
+    assert_eq!(state.terminal_cmd, "ghostty --gtk-single-instance=false");
+
+    std::fs::write(&shell_toml, "[general]\nterminal = \"kitty\"\n").expect("update shell.toml");
+    state.reload_shell_toml_from_paths(std::slice::from_ref(&shell_toml));
+    assert_eq!(state.terminal_cmd, "kitty");
+
+    std::fs::write(&shell_toml, "").expect("clear shell.toml");
+    state.reload_shell_toml_from_paths(std::slice::from_ref(&shell_toml));
+    assert_eq!(state.terminal_cmd, detected);
+}
+
+#[test]
 fn snapshot_reports_independent_per_output_workspaces_and_layouts() {
     let (_display, mut state) = test_state("kylver-snap-multi-out", Size::new(1920, 1080));
     let out1 = state.primary_output().expect("primary").id;

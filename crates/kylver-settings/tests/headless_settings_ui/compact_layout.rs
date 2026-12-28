@@ -249,6 +249,17 @@ fn check_system(rt: &mut Panel, compact: bool, ctx: &str) {
     assert_no_overlap(editor_title, editor_field, &format!("{ctx} system editor"));
     assert_within_x(editor_field, editor_row, &format!("{ctx} system editor"));
 
+    let term_row = find_el(&els, "settings-row-system-preferred-terminal").rect;
+    let term_title = find_el(&els, "settings-row-title-system-preferred-terminal").rect;
+    let term_field = find_el(&els, "settings-text-system-preferred-terminal").rect;
+    assert!(
+        term_title[2] >= 110.0,
+        "{ctx}: Preferred terminal title too narrow ({}px)",
+        term_title[2]
+    );
+    assert_no_overlap(term_title, term_field, &format!("{ctx} system terminal"));
+    assert_within_x(term_field, term_row, &format!("{ctx} system terminal"));
+
     let ipc_trigger = find_el(&els, "settings-disclosure-system-advanced-env");
     let _ = ipc_trigger;
     let _ = rt.update_state(|state, _| {

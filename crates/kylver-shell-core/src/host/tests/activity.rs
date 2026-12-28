@@ -404,6 +404,7 @@ fn check_command_builders() {
             program: "/usr/bin/firefox",
             args: &["--new-window".to_owned()],
             terminal: false,
+            configured_terminal: None,
         },
         &Displays {
             wayland_display: Some("wayland-1".into()),
@@ -437,6 +438,7 @@ fn check_command_builders() {
             program: "/usr/bin/firefox",
             args: &["--new-window".to_owned()],
             terminal: false,
+            configured_terminal: None,
         },
         &Displays {
             wayland_display: Some("wayland-1".into()),

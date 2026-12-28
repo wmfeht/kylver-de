@@ -7,7 +7,9 @@ use std::process::Command;
 
 use crate::ServiceError;
 use crate::config::write_file_atomic;
-use crate::launcher::actions::{detect_terminal_command, parse_exec_argv, spawn_detached_tracked};
+use crate::launcher::actions::{
+    detect_terminal_command_with_config, parse_exec_argv, spawn_detached_tracked,
+};
 
 const TUI_EDITORS: &[&str] = &[
     "nvim", "vim", "vi", "nano", "hx", "helix", "micro", "kak", "joe", "jed",
@@ -54,10 +56,19 @@ pub fn resolve_editor_command(
     configured_editor: Option<&str>,
     target_path: &Path,
 ) -> Option<ResolvedEditor> {
+    resolve_editor_command_with_terminal(configured_editor, None, target_path)
+}
+
+#[must_use]
+pub fn resolve_editor_command_with_terminal(
+    configured_editor: Option<&str>,
+    configured_terminal: Option<&str>,
+    target_path: &Path,
+) -> Option<ResolvedEditor> {
     let visual = std::env::var("VISUAL").ok();
     let editor = std::env::var("EDITOR").ok();
     let path_var = std::env::var_os("PATH");
-    let detected_terminal = detect_terminal_command();
+    let detected_terminal = detect_terminal_command_with_config(configured_terminal);
     let terminal_ref = detected_terminal
         .as_ref()
         .map(|(bin, args)| (bin.as_str(), args.as_slice()));
@@ -160,7 +171,15 @@ fn editor_candidate(
 
 #[must_use]
 pub fn detect_editor_display_name(configured_editor: Option<&str>) -> String {
-    resolve_editor_command(configured_editor, Path::new("."))
+    detect_editor_display_name_with_terminal(configured_editor, None)
+}
+
+#[must_use]
+pub fn detect_editor_display_name_with_terminal(
+    configured_editor: Option<&str>,
+    configured_terminal: Option<&str>,
+) -> String {
+    resolve_editor_command_with_terminal(configured_editor, configured_terminal, Path::new("."))
         .map_or_else(|| "xdg-open".to_owned(), |resolved| resolved.display_name)
 }
 
@@ -243,13 +262,23 @@ pub fn open_in_editor(
     target: &EditorTarget,
     configured_editor: Option<&str>,
 ) -> Result<OpenEditorOutcome, ServiceError> {
+    open_in_editor_with_terminal(target, configured_editor, None)
+}
+
+pub fn open_in_editor_with_terminal(
+    target: &EditorTarget,
+    configured_editor: Option<&str>,
+    configured_terminal: Option<&str>,
+) -> Result<OpenEditorOutcome, ServiceError> {
     let (path, created_user_copy) = prepare_editor_target(target)?;
-    let editor = resolve_editor_command(configured_editor, &path).ok_or_else(|| {
-        ServiceError::Launcher(format!(
-            "failed to resolve text editor for {}",
-            path.display()
-        ))
-    })?;
+    let editor =
+        resolve_editor_command_with_terminal(configured_editor, configured_terminal, &path)
+            .ok_or_else(|| {
+                ServiceError::Launcher(format!(
+                    "failed to resolve text editor for {}",
+                    path.display()
+                ))
+            })?;
 
     let mut cmd = Command::new(&editor.program);
     cmd.args(&editor.args);
@@ -599,6 +628,35 @@ mod tests {
         // Empty target returns None.
         assert!(
             resolve_editor_command_with_env(None, Path::new(""), None, None, None, None).is_none()
+        );
+    }
+
+    #[test]
+    fn tui_editor_wrapping_uses_configured_terminal_when_dev_env_unset() {
+        if std::env::var_os(kylver_core::KYLVER_DEV_TERMINAL_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let target = Path::new("/tmp/kylver/shell.toml");
+        let resolved = resolve_editor_command_with_terminal(
+            Some("nvim"),
+            Some("ghostty --gtk-single-instance=false"),
+            target,
+        )
+        .expect("tui editor resolves with configured terminal");
+        assert_eq!(resolved.program, "ghostty");
+        assert_eq!(
+            resolved.args,
+            vec![
+                "--gtk-single-instance=false",
+                "-e",
+                "nvim",
+                "/tmp/kylver/shell.toml",
+            ]
+        );
+        assert_editor_label(&resolved, "nvim (ghostty)", true);
+        assert_eq!(
+            detect_editor_display_name_with_terminal(Some("nvim"), Some("kitty")),
+            "nvim (kitty)"
         );
     }
 

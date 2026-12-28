@@ -5,9 +5,12 @@ use super::*;
 #[test]
 fn detached_app_command_strips_private_wayland_socket_and_exports_xwayland_display() {
     let cmd = build_detached_app_command(
-        "steam",
-        &[],
-        false,
+        AppCommand {
+            program: "steam",
+            args: &[],
+            terminal: false,
+            configured_terminal: None,
+        },
         &Displays {
             wayland_display: Some("wayland-1".into()),
             xwayland_display: Some(":0".into()),
@@ -44,9 +47,12 @@ fn detached_app_command_strips_private_wayland_socket_and_exports_xwayland_displ
     );
 
     let cmd_no_x = build_detached_app_command(
-        "kylver-settings",
-        &["appearance".to_owned()],
-        false,
+        AppCommand {
+            program: "kylver-settings",
+            args: &["appearance".to_owned()],
+            terminal: false,
+            configured_terminal: None,
+        },
         &Displays {
             wayland_display: Some("wayland-1".into()),
             xwayland_display: None,
@@ -59,6 +65,59 @@ fn detached_app_command_strips_private_wayland_socket_and_exports_xwayland_displ
             .any(|(k, v)| k == std::ffi::OsStr::new("DISPLAY") && v.is_none()),
         "when XWayland is unavailable, DISPLAY must be cleared instead of leaking a host DISPLAY"
     );
+}
+
+#[test]
+fn terminal_app_commands_honor_configured_terminal_when_dev_env_unset() {
+    if std::env::var_os(kylver_services::launcher::actions::KYLVER_DEV_TERMINAL_ENV)
+        .is_some_and(|v| !v.is_empty())
+    {
+        return;
+    }
+    let displays = Displays {
+        wayland_display: Some("wayland-1".into()),
+        xwayland_display: None,
+    };
+    let direct = build_detached_app_command(
+        AppCommand {
+            program: "btop",
+            args: &["--utf-force".to_owned()],
+            terminal: true,
+            configured_terminal: Some("ghostty --gtk-single-instance=false"),
+        },
+        &displays,
+    )
+    .expect("build direct terminal command");
+    assert_eq!(direct.get_program(), "ghostty");
+    let direct_args: Vec<_> = direct.get_args().collect();
+    assert_eq!(
+        direct_args,
+        vec!["--gtk-single-instance=false", "-e", "btop", "--utf-force"]
+    );
+
+    let scoped = build_scoped_desktop_app_command(
+        "btop",
+        AppCommand {
+            program: "btop",
+            args: &[],
+            terminal: true,
+            configured_terminal: Some("kitty"),
+        },
+        &displays,
+        true,
+    )
+    .expect("build scoped terminal command");
+    assert_eq!(scoped.get_program(), "systemd-run");
+    let scoped_args: Vec<String> = scoped
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(scoped_args.ends_with(&[
+        "--".to_owned(),
+        "kitty".to_owned(),
+        "--".to_owned(),
+        "btop".to_owned(),
+    ]));
 }
 
 #[test]

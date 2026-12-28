@@ -18,6 +18,7 @@ fn parses_defaults_and_partial_toml_overrides() {
     let defaults = ShellConfig::from_toml_str("").expect("empty toml parses");
     assert_eq!(defaults, ShellConfig::default());
     assert_eq!(defaults.general.editor, None);
+    assert_eq!(defaults.general.terminal, None);
     assert_default_bar_position(&defaults.bar);
     assert_eq!(defaults.bar.background, BarBackgroundMode::Opaque);
     assert_default_bar_floating_margins(&defaults.bar);
@@ -44,6 +45,7 @@ fn parses_partial_shell_overrides() {
         r#"
 [general]
 editor = "  zed --wait  "
+terminal = "  ghostty --gtk-single-instance=false  "
 
 [bar]
 position = "left"
@@ -99,7 +101,7 @@ show_seconds = false
     )
     .expect("custom toml parses");
 
-    assert_eq!(custom.general.editor.as_deref(), Some("zed --wait"));
+    assert_custom_general(&custom.general);
     assert_custom_bar_appearance(&custom.bar);
     assert_custom_bar_margins(&custom.bar);
     assert_custom_bar_contents(&custom.bar);
@@ -123,6 +125,7 @@ fn clamps_numeric_bounds_and_round_trips_atomically() {
         r#"
 [general]
 editor = "   "
+terminal = "  \t  "
 
 [bar]
 bar_height_scale = 9.0
@@ -152,6 +155,7 @@ lock_secs = 999999
     .expect("clamped parse");
 
     assert_eq!(clamped.general.editor, None);
+    assert_eq!(clamped.general.terminal, None);
     assert_bar_bounds(&clamped.bar);
     assert_eq!(clamped.bar.background, BarBackgroundMode::Transparent);
     assert_launcher_limits(&clamped.launcher);
@@ -301,6 +305,14 @@ fn assert_default_notifications_and_idle(defaults: &ShellConfig) {
     assert_eq!(defaults.notifications, NotificationsConfig::default());
     assert_eq!(defaults.idle.screensaver_secs, DEFAULT_SCREENSAVER_SECS);
     assert_eq!(defaults.idle.lock_secs, DEFAULT_LOCK_SECS);
+}
+
+fn assert_custom_general(general: &GeneralConfig) {
+    assert_eq!(general.editor.as_deref(), Some("zed --wait"));
+    assert_eq!(
+        general.terminal.as_deref(),
+        Some("ghostty --gtk-single-instance=false")
+    );
 }
 
 fn assert_custom_bar_appearance(bar: &BarConfig) {

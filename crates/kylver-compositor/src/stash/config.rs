@@ -458,6 +458,64 @@ impl SystemBellConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalConfig {
+    pub terminal: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct TerminalConfigEnvelope {
+    general: Option<PartialGeneralTerminalConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PartialGeneralTerminalConfig {
+    terminal: Option<String>,
+}
+
+impl TerminalConfig {
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        let env: TerminalConfigEnvelope = toml::from_str(raw)?;
+        let mut cfg = Self::default();
+        apply_terminal_layer(&mut cfg, env);
+        Ok(cfg)
+    }
+
+    #[must_use]
+    pub fn load_layered(paths: &[PathBuf]) -> Self {
+        let mut cfg = Self::default();
+        apply_layers(paths, "general", |env: TerminalConfigEnvelope| {
+            apply_terminal_layer(&mut cfg, env);
+        });
+        cfg
+    }
+
+    #[must_use]
+    pub fn load_default() -> Self {
+        Self::load_layered(&default_layers())
+    }
+
+    #[must_use]
+    pub fn resolve(&self) -> Option<kylver_core::ResolvedTerminal> {
+        kylver_core::detect_terminal_with_config(self.terminal.as_deref())
+    }
+
+    #[must_use]
+    pub fn resolve_spec(&self) -> String {
+        kylver_core::detect_terminal_spec_with_config(self.terminal.as_deref())
+    }
+}
+
+fn apply_terminal_layer(cfg: &mut TerminalConfig, env: TerminalConfigEnvelope) {
+    if let Some(raw) = env.general.and_then(|general| general.terminal) {
+        let trimmed = raw.trim().to_owned();
+        cfg.terminal = (!trimmed.is_empty()).then_some(trimmed);
+    }
+}
+
 fn apply_layers<T: serde::de::DeserializeOwned>(
     paths: &[PathBuf],
     section: &str,

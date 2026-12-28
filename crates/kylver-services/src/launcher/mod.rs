@@ -32,10 +32,11 @@ use crate::icon_lookup::XdgIconCache;
 use crate::theme::{ThemePaletteSummary, bundled_preset_names, bundled_presets, preset_by_name};
 
 pub use actions::{
-    build_command_line_with_env, build_desktop_app_command, build_exec_command,
-    build_open_file_command, detect_terminal_command, open_recent_file, parse_exec_argv,
-    reap_exited_children, spawn_command_line_with_env, spawn_desktop_app,
-    spawn_desktop_app_with_env, spawn_exec, spawn_exec_with_env,
+    CommandLaunchEnv, build_command_line, build_command_line_with_env, build_desktop_app_command,
+    build_exec_command, build_exec_command_with_terminal, build_open_file_command,
+    detect_terminal_command, detect_terminal_command_with_config, open_recent_file,
+    parse_exec_argv, reap_exited_children, spawn_command_line, spawn_command_line_with_env,
+    spawn_desktop_app, spawn_desktop_app_with_env, spawn_exec, spawn_exec_with_env,
 };
 pub use app_overrides::{
     APP_OVERRIDES_VERSION, AppColorPreset, AppColorValue, AppIconOverride, AppOverride,

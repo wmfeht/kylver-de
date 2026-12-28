@@ -44,18 +44,49 @@ pub(crate) fn spawn_detached_tracked(
     Ok(())
 }
 
-pub use kylver_core::parse_exec_argv;
+pub use kylver_core::{KYLVER_DEV_TERMINAL_ENV, missing_terminal_message, parse_exec_argv};
 
 #[must_use]
 pub fn detect_terminal_command() -> Option<(String, Vec<String>)> {
-    kylver_core::detect_terminal().map(kylver_core::ResolvedTerminal::into_exec_command)
+    detect_terminal_command_with_config(None)
 }
 
-pub fn build_exec_command(
+#[must_use]
+pub fn detect_terminal_command_with_config(
+    configured_terminal: Option<&str>,
+) -> Option<(String, Vec<String>)> {
+    kylver_core::detect_terminal_with_config(configured_terminal)
+        .map(kylver_core::ResolvedTerminal::into_exec_command)
+}
+
+enum TerminalChoice<'a> {
+    Override(&'a str, &'a [&'a str]),
+    Configured(Option<&'a str>),
+}
+
+fn resolve_terminal_for_exec(
+    choice: TerminalChoice<'_>,
+) -> Result<(String, Vec<String>), ServiceError> {
+    match choice {
+        TerminalChoice::Override(bin, flags) => Ok((
+            bin.to_owned(),
+            flags.iter().map(|s| (*s).to_owned()).collect(),
+        )),
+        TerminalChoice::Configured(configured) => detect_terminal_command_with_config(configured)
+            .ok_or_else(|| {
+                ServiceError::Launcher(format!(
+                    "no terminal emulator found for Terminal=true entry. {}",
+                    missing_terminal_message()
+                ))
+            }),
+    }
+}
+
+fn build_exec_command_inner(
     exec: &str,
     terminal: bool,
     activation_token: Option<&str>,
-    terminal_override: Option<(&str, &[&str])>,
+    terminal_choice: TerminalChoice<'_>,
 ) -> Result<Command, ServiceError> {
     let argv = parse_exec_argv(exec);
     let Some((program, args)) = argv.split_first() else {
@@ -70,18 +101,7 @@ pub fn build_exec_command(
     }
 
     let mut cmd = if terminal {
-        let (term_bin, term_args) = match terminal_override {
-            Some((bin, flags)) => (
-                bin.to_owned(),
-                flags.iter().map(|s| (*s).to_owned()).collect(),
-            ),
-            None => detect_terminal_command().ok_or_else(|| {
-                ServiceError::Launcher(
-                    "no terminal emulator found in $TERMINAL or $PATH for Terminal=true entry"
-                        .to_owned(),
-                )
-            })?,
-        };
+        let (term_bin, term_args) = resolve_terminal_for_exec(terminal_choice)?;
         let mut c = Command::new(term_bin);
         c.args(term_args).arg(program).args(args);
         c
@@ -105,6 +125,33 @@ pub fn build_exec_command(
     }
 
     Ok(cmd)
+}
+
+pub fn build_exec_command(
+    exec: &str,
+    terminal: bool,
+    activation_token: Option<&str>,
+    terminal_override: Option<(&str, &[&str])>,
+) -> Result<Command, ServiceError> {
+    let choice = match terminal_override {
+        Some((bin, flags)) => TerminalChoice::Override(bin, flags),
+        None => TerminalChoice::Configured(None),
+    };
+    build_exec_command_inner(exec, terminal, activation_token, choice)
+}
+
+pub fn build_exec_command_with_terminal(
+    exec: &str,
+    terminal: bool,
+    activation_token: Option<&str>,
+    configured_terminal: Option<&str>,
+) -> Result<Command, ServiceError> {
+    build_exec_command_inner(
+        exec,
+        terminal,
+        activation_token,
+        TerminalChoice::Configured(configured_terminal),
+    )
 }
 
 pub fn build_desktop_app_command(
@@ -203,23 +250,29 @@ pub fn open_recent_file_with_env(
     Ok(())
 }
 
-struct CompositorEnv<'a> {
-    activation_token: Option<&'a str>,
-    wayland_display: Option<&'a str>,
-    xwayland_display: Option<&'a str>,
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CommandLaunchEnv<'a> {
+    pub activation_token: Option<&'a str>,
+    pub wayland_display: Option<&'a str>,
+    pub xwayland_display: Option<&'a str>,
+    pub configured_terminal: Option<&'a str>,
 }
 
 fn build_command_line_with_env_inner(
     command: &str,
     terminal: bool,
-    env: CompositorEnv<'_>,
+    env: CommandLaunchEnv<'_>,
     terminal_override: Option<(&str, &[&str])>,
 ) -> Result<Command, ServiceError> {
     let clean_token = env
         .activation_token
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let mut cmd = build_exec_command(command, terminal, clean_token, terminal_override)?;
+    let terminal_choice = match terminal_override {
+        Some((bin, flags)) => TerminalChoice::Override(bin, flags),
+        None => TerminalChoice::Configured(env.configured_terminal),
+    };
+    let mut cmd = build_exec_command_inner(command, terminal, clean_token, terminal_choice)?;
     if let Some(wd) = env.wayland_display.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.env("WAYLAND_DISPLAY", wd);
     }
@@ -233,6 +286,23 @@ fn build_command_line_with_env_inner(
     Ok(cmd)
 }
 
+pub fn build_command_line(
+    command: &str,
+    terminal: bool,
+    env: CommandLaunchEnv<'_>,
+) -> Result<Command, ServiceError> {
+    build_command_line_with_env_inner(command, terminal, env, None)
+}
+
+pub fn spawn_command_line(
+    command: &str,
+    terminal: bool,
+    env: CommandLaunchEnv<'_>,
+) -> Result<(), ServiceError> {
+    let cmd = build_command_line(command, terminal, env)?;
+    spawn_detached_tracked(cmd, command.trim())
+}
+
 pub fn build_command_line_with_env(
     command: &str,
     terminal: bool,
@@ -240,12 +310,16 @@ pub fn build_command_line_with_env(
     wayland_display: Option<&str>,
     xwayland_display: Option<&str>,
 ) -> Result<Command, ServiceError> {
-    let env = CompositorEnv {
-        activation_token,
-        wayland_display,
-        xwayland_display,
-    };
-    build_command_line_with_env_inner(command, terminal, env, None)
+    build_command_line(
+        command,
+        terminal,
+        CommandLaunchEnv {
+            activation_token,
+            wayland_display,
+            xwayland_display,
+            configured_terminal: None,
+        },
+    )
 }
 
 pub fn spawn_command_line_with_env(
@@ -255,14 +329,16 @@ pub fn spawn_command_line_with_env(
     wayland_display: Option<&str>,
     xwayland_display: Option<&str>,
 ) -> Result<(), ServiceError> {
-    let cmd = build_command_line_with_env(
+    spawn_command_line(
         command,
         terminal,
-        activation_token,
-        wayland_display,
-        xwayland_display,
-    )?;
-    spawn_detached_tracked(cmd, command.trim())
+        CommandLaunchEnv {
+            activation_token,
+            wayland_display,
+            xwayland_display,
+            configured_terminal: None,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -468,10 +544,11 @@ mod tests {
         let term_cmd = build_command_line_with_env_inner(
             "htop -d 10",
             true,
-            CompositorEnv {
+            CommandLaunchEnv {
                 activation_token: Some("tok-term"),
                 wayland_display: Some("wayland-2"),
                 xwayland_display: None,
+                configured_terminal: None,
             },
             Some(("ghostty", &["-e"])),
         )
@@ -540,5 +617,51 @@ mod tests {
         );
         let recorded = std::fs::read_to_string(&out_path).expect("read child env output");
         assert_eq!(recorded, "unset|wayland-9|:9|tok-e2e");
+    }
+
+    #[test]
+    fn configured_terminal_wraps_exec_and_command_line_when_dev_env_unset() {
+        if std::env::var_os(kylver_core::KYLVER_DEV_TERMINAL_ENV).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        let exec_cmd = build_exec_command_with_terminal(
+            "btop --utf-force",
+            true,
+            None,
+            Some("ghostty --gtk-single-instance=false"),
+        )
+        .expect("build exec with configured terminal");
+        assert_eq!(exec_cmd.get_program(), OsStr::new("ghostty"));
+        let exec_args: Vec<_> = exec_cmd.get_args().collect();
+        assert_eq!(
+            exec_args,
+            vec![
+                OsStr::new("--gtk-single-instance=false"),
+                OsStr::new("-e"),
+                OsStr::new("btop"),
+                OsStr::new("--utf-force"),
+            ]
+        );
+
+        let cli_cmd = build_command_line(
+            "htop -d 5",
+            true,
+            CommandLaunchEnv {
+                configured_terminal: Some("kitty"),
+                ..CommandLaunchEnv::default()
+            },
+        )
+        .expect("build command line with configured terminal");
+        assert_eq!(cli_cmd.get_program(), OsStr::new("kitty"));
+        let cli_args: Vec<_> = cli_cmd.get_args().collect();
+        assert_eq!(
+            cli_args,
+            vec![
+                OsStr::new("--"),
+                OsStr::new("htop"),
+                OsStr::new("-d"),
+                OsStr::new("5"),
+            ]
+        );
     }
 }

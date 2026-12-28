@@ -12,8 +12,8 @@ use kylver_protocol::ipc::{
     InputCommand, IpcError, ThemeCommand, send_request,
 };
 use kylver_services::{
-    EditorTarget, ShellConfig, detect_editor_display_name,
-    open_in_editor as services_open_in_editor,
+    EditorTarget, ShellConfig, detect_editor_display_name_with_terminal,
+    detect_terminal_display_name, open_in_editor_with_terminal as services_open_in_editor,
 };
 use kylver_tokens::{user_theme_path, user_themes_dir};
 use serde_json::Value;
@@ -67,9 +67,13 @@ pub(in crate::host) fn open_in_editor(
     host: &LiveSettingsHost,
     target: &EditorTarget,
 ) -> HostResult<String> {
-    let configured = host.shell_config().general.editor;
-    let outcome = services_open_in_editor(target, configured.as_deref())
-        .map_err(|err| format!("Could not open editor: {err}"))?;
+    let general = host.shell_config().general;
+    let outcome = services_open_in_editor(
+        target,
+        general.editor.as_deref(),
+        general.terminal.as_deref(),
+    )
+    .map_err(|err| format!("Could not open editor: {err}"))?;
     if outcome.created_user_copy {
         Ok(format!(
             "Created user override at {} (opened in {})",
@@ -91,9 +95,13 @@ pub(in crate::host) fn open_theme_in_editor(
 ) -> HostResult<String> {
     let user_dir = user_themes_dir().unwrap_or_else(|| host.config_root().join("themes"));
     let (dest, created) = copy_theme_file_on_edit(source_path, &user_dir)?;
-    let configured = host.shell_config().general.editor;
-    let outcome = services_open_in_editor(&EditorTarget::File(dest), configured.as_deref())
-        .map_err(|err| format!("Could not open editor: {err}"))?;
+    let general = host.shell_config().general;
+    let outcome = services_open_in_editor(
+        &EditorTarget::File(dest),
+        general.editor.as_deref(),
+        general.terminal.as_deref(),
+    )
+    .map_err(|err| format!("Could not open editor: {err}"))?;
     if created {
         Ok(format!(
             "Created user theme override at {} (opened in {})",
@@ -109,50 +117,64 @@ pub(in crate::host) fn open_theme_in_editor(
     }
 }
 
+struct DiagnosticPaths {
+    config_dir: PathBuf,
+    theme_path: PathBuf,
+    themes_dir: PathBuf,
+    shell_config_path: PathBuf,
+    keybinds_path: PathBuf,
+    layouts_config_path: PathBuf,
+    pins_path: PathBuf,
+    sync_config_path: PathBuf,
+    sync_dir: PathBuf,
+    hdr_config_path: PathBuf,
+}
+
+fn diagnostic_paths(host: &LiveSettingsHost) -> DiagnosticPaths {
+    let config_dir = host.config_root();
+    DiagnosticPaths {
+        theme_path: host
+            .service_paths
+            .user_theme
+            .clone()
+            .or_else(user_theme_path)
+            .unwrap_or_else(|| config_dir.join("theme.toml")),
+        themes_dir: user_themes_dir().unwrap_or_else(|| config_dir.join("themes")),
+        shell_config_path: host
+            .service_paths
+            .shell_config
+            .clone()
+            .unwrap_or_else(|| config_dir.join("shell.toml")),
+        keybinds_path: host
+            .keybinds_path
+            .clone()
+            .unwrap_or_else(|| config_dir.join("keybinds.toml")),
+        layouts_config_path: host
+            .layouts_config_path
+            .clone()
+            .unwrap_or_else(|| config_dir.join("layouts.toml")),
+        pins_path: host
+            .service_paths
+            .pins
+            .clone()
+            .unwrap_or_else(|| config_dir.join("pins.toml")),
+        sync_config_path: host
+            .sync_config_path
+            .clone()
+            .unwrap_or_else(|| config_dir.join("sync.toml")),
+        sync_dir: config_dir.join("sync"),
+        hdr_config_path: config_dir.join("hdr.toml"),
+        config_dir,
+    }
+}
+
 pub(in crate::host) fn diagnostics(host: &LiveSettingsHost) -> SettingsDiagnostics {
     let snap = host.theme_snapshot();
     let cfg = host.shell_config();
     let comp = host.query_compositor_status();
     let notifications_status = host.notifications_status();
-
-    let bar_hidden = bar_hidden(host);
-    let stay_awake = stay_awake(host);
-
-    let config_dir = host.config_root();
-    let theme_path = host
-        .service_paths
-        .user_theme
-        .clone()
-        .or_else(user_theme_path)
-        .unwrap_or_else(|| config_dir.join("theme.toml"));
-    let themes_dir = user_themes_dir().unwrap_or_else(|| config_dir.join("themes"));
-    let shell_config_path = host
-        .service_paths
-        .shell_config
-        .clone()
-        .unwrap_or_else(|| config_dir.join("shell.toml"));
-    let keybinds_path = host
-        .keybinds_path
-        .clone()
-        .unwrap_or_else(|| config_dir.join("keybinds.toml"));
-    let layouts_config_path = host
-        .layouts_config_path
-        .clone()
-        .unwrap_or_else(|| config_dir.join("layouts.toml"));
-    let pins_path = host
-        .service_paths
-        .pins
-        .clone()
-        .unwrap_or_else(|| config_dir.join("pins.toml"));
-
     let (compositor_connected, active_layout, available_layouts) = layouts(comp);
-
-    let sync_config_path = host
-        .sync_config_path
-        .clone()
-        .unwrap_or_else(|| config_dir.join("sync.toml"));
-    let sync_dir = config_dir.join("sync");
-    let hdr_config_path = config_dir.join("hdr.toml");
+    let paths = diagnostic_paths(host);
 
     SettingsDiagnostics {
         compositor_connected,
@@ -160,26 +182,30 @@ pub(in crate::host) fn diagnostics(host: &LiveSettingsHost) -> SettingsDiagnosti
         active_layout,
         available_layouts,
         active_decoration: snap.tokens.decoration.clone(),
-        bar_hidden,
-        stay_awake,
+        bar_hidden: bar_hidden(host),
+        stay_awake: stay_awake(host),
         portal_is_light: snap.tokens.is_light,
         portal_accent_hex: snap.tokens.surface.accent.to_hex_rgb(),
-        detected_editor: detect_editor_display_name(cfg.general.editor.as_deref()),
+        detected_editor: detect_editor_display_name_with_terminal(
+            cfg.general.editor.as_deref(),
+            cfg.general.terminal.as_deref(),
+        ),
+        detected_terminal: detect_terminal_display_name(cfg.general.terminal.as_deref()),
         notifications_status,
-        workflows_dir: config_dir.join("workflows"),
-        layouts_dir: config_dir.join("layouts"),
-        decorations_dir: config_dir.join("decorations"),
-        extensions_dir: config_dir.join("extensions"),
-        sync_config_path,
-        sync_dir,
-        hdr_config_path,
-        config_dir,
-        theme_path,
-        themes_dir,
-        shell_config_path,
-        keybinds_path,
-        layouts_config_path,
-        pins_path,
+        workflows_dir: paths.config_dir.join("workflows"),
+        layouts_dir: paths.config_dir.join("layouts"),
+        decorations_dir: paths.config_dir.join("decorations"),
+        extensions_dir: paths.config_dir.join("extensions"),
+        sync_config_path: paths.sync_config_path,
+        sync_dir: paths.sync_dir,
+        hdr_config_path: paths.hdr_config_path,
+        config_dir: paths.config_dir,
+        theme_path: paths.theme_path,
+        themes_dir: paths.themes_dir,
+        shell_config_path: paths.shell_config_path,
+        keybinds_path: paths.keybinds_path,
+        layouts_config_path: paths.layouts_config_path,
+        pins_path: paths.pins_path,
     }
 }
 

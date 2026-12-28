@@ -7,7 +7,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kylver_services::ShellSnapshot;
-use kylver_services::launcher::actions::{detect_terminal_command, parse_exec_argv};
+use kylver_services::launcher::actions::{
+    detect_terminal_command_with_config, missing_terminal_message, parse_exec_argv,
+};
 use kylver_services::launcher::{LauncherActionKind, MenuItem, MenuKind};
 
 use super::transport::HostTransport;
@@ -34,11 +36,13 @@ impl<T: HostTransport> HostRuntime<T> {
         #[cfg(test)]
         let launch_override = self.launch_override.clone();
         let displays = self.displays();
+        let configured_terminal = self.latest_snapshot.config.general.terminal.clone();
         drop(self.hub.spawn_blocking(move || {
             let app = AppCommand {
                 program: &program,
                 args: &args,
                 terminal,
+                configured_terminal: configured_terminal.as_deref(),
             };
             #[cfg(test)]
             let result = match launch_override {
@@ -96,6 +100,7 @@ impl<T: HostTransport> HostRuntime<T> {
             Vec::new()
         };
         let displays = self.displays();
+        let configured_terminal = self.latest_snapshot.config.general.terminal.clone();
         let reply_tx = self.launch_reply_tx.clone();
         tracing::info!(
             target: super::LOG_TARGET,
@@ -110,6 +115,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 program: &program,
                 args: &args,
                 terminal,
+                configured_terminal: configured_terminal.as_deref(),
             };
             let error = match spawn_desktop_app_scoped_with_env(
                 &resolved_id,
@@ -196,6 +202,7 @@ pub(super) struct AppCommand<'a> {
     pub(super) program: &'a str,
     pub(super) args: &'a [String],
     pub(super) terminal: bool,
+    pub(super) configured_terminal: Option<&'a str>,
 }
 
 static HOST_SPAWNED_CHILDREN: Mutex<Vec<Child>> = Mutex::new(Vec::new());
@@ -207,23 +214,21 @@ pub(super) fn reap_host_children() {
 }
 
 pub(super) fn build_detached_app_command(
-    program: &str,
-    args: &[String],
-    terminal: bool,
+    app: AppCommand<'_>,
     displays: &Displays,
 ) -> Result<Command, String> {
-    if program.trim().is_empty() {
+    if app.program.trim().is_empty() {
         return Err("empty program name".to_owned());
     }
-    let cmd = if terminal {
-        let (term_bin, term_args) = detect_terminal_command()
-            .ok_or_else(|| "no terminal emulator found in $TERMINAL or $PATH".to_owned())?;
+    let cmd = if app.terminal {
+        let (term_bin, term_args) = detect_terminal_command_with_config(app.configured_terminal)
+            .ok_or_else(|| format!("no terminal emulator found. {}", missing_terminal_message()))?;
         let mut c = Command::new(term_bin);
-        c.args(term_args).arg(program).args(args);
+        c.args(term_args).arg(app.program).args(app.args);
         c
     } else {
-        let mut c = Command::new(program);
-        c.args(args);
+        let mut c = Command::new(app.program);
+        c.args(app.args);
         c
     };
     Ok(configure_command(cmd, displays))
@@ -425,9 +430,10 @@ pub(super) fn build_scoped_desktop_app_command(
         program,
         args,
         terminal,
+        configured_terminal,
     } = app;
     if !use_systemd_scope {
-        return build_detached_app_command(program, args, terminal, displays);
+        return build_detached_app_command(app, displays);
     }
     if program.trim().is_empty() {
         return Err("empty program name".to_owned());
@@ -447,8 +453,8 @@ pub(super) fn build_scoped_desktop_app_command(
     ]);
 
     if terminal {
-        let (term_bin, term_args) = detect_terminal_command()
-            .ok_or_else(|| "no terminal emulator found in $TERMINAL or $PATH".to_owned())?;
+        let (term_bin, term_args) = detect_terminal_command_with_config(configured_terminal)
+            .ok_or_else(|| format!("no terminal emulator found. {}", missing_terminal_message()))?;
         cmd.arg(term_bin).args(term_args).arg(program).args(args);
     } else {
         cmd.arg(program).args(args);
@@ -471,11 +477,7 @@ pub(super) fn spawn_desktop_app_scoped_with_env(
     displays: &Displays,
     env_overrides: &[(String, String)],
 ) -> Result<(), String> {
-    let AppCommand {
-        program,
-        args,
-        terminal,
-    } = app;
+    let program = app.program;
     // Validate before invoking systemd-run so missing targets report failure instead of succeeding via the wrapper.
     kylver_protocol::exec::validate_executable(program)?;
     if is_systemd_user_active()
@@ -501,15 +503,7 @@ pub(super) fn spawn_desktop_app_scoped_with_env(
             }
         }
     }
-    spawn_detached_app_with_env(
-        AppCommand {
-            program,
-            args,
-            terminal,
-        },
-        displays,
-        env_overrides,
-    )
+    spawn_detached_app_with_env(app, displays, env_overrides)
 }
 
 pub(super) fn spawn_detached_app(
@@ -523,6 +517,7 @@ pub(super) fn spawn_detached_app(
             program,
             args,
             terminal,
+            configured_terminal: None,
         },
         displays,
         &[],
@@ -534,7 +529,7 @@ pub(super) fn spawn_detached_app_with_env(
     displays: &Displays,
     env_overrides: &[(String, String)],
 ) -> Result<(), String> {
-    let mut cmd = build_detached_app_command(app.program, app.args, app.terminal, displays)?;
+    let mut cmd = build_detached_app_command(app, displays)?;
     for (key, value) in env_overrides {
         cmd.env(key, value);
     }
@@ -551,7 +546,15 @@ pub(super) fn spawn_annotator(
     args: &[String],
     displays: &Displays,
 ) -> Result<(), String> {
-    let mut cmd = build_detached_app_command(program, args, false, displays)?;
+    let mut cmd = build_detached_app_command(
+        AppCommand {
+            program,
+            args,
+            terminal: false,
+            configured_terminal: None,
+        },
+        displays,
+    )?;
     match cmd.spawn() {
         Ok(child) => {
             track_child(child);

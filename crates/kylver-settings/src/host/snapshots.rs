@@ -293,6 +293,7 @@ pub struct SettingsDiagnostics {
     pub portal_is_light: bool,
     pub portal_accent_hex: String,
     pub detected_editor: String,
+    pub detected_terminal: String,
     pub notifications_status: NotificationsRuntimeStatus,
     pub config_dir: PathBuf,
     pub theme_path: PathBuf,
