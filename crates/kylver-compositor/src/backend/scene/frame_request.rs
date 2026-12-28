@@ -4,6 +4,7 @@ use super::{
     OutputRenderTargetSpec, StageBRenderOptions, StageBScanoutSubmission,
     lock_render::SpecialFrameTarget, targets::PooledRenderTarget, types::StageBSubmitHooks,
 };
+use kylver_gpu::wgpu;
 
 #[derive(Clone, Copy)]
 pub struct FrameRenderTarget<'a> {
@@ -65,7 +66,10 @@ impl<'a> FrameRenderRequest<'a> {
         pre: Option<wgpu::CommandBuffer>,
         post: Option<wgpu::CommandBuffer>,
     ) -> Self {
-        self.hooks = StageBSubmitHooks::CommandBuffers { pre, post };
+        self.hooks = StageBSubmitHooks::CommandBuffers {
+            pre: pre.map(Box::new),
+            post: post.map(Box::new),
+        };
         self
     }
 
@@ -93,7 +97,6 @@ impl<'a> FrameRenderRequest<'a> {
     pub(super) fn into_special_target(self) -> SpecialFrameTarget<'a> {
         SpecialFrameTarget {
             view: self.target.view,
-            texture: self.target.texture,
             format: self.target.format,
             spec: self.spec,
             options: self.options,

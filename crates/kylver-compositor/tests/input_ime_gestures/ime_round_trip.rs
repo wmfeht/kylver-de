@@ -7,6 +7,7 @@ use kylver_compositor::{
     state::ClientState,
 };
 use kylver_core::{Rect, Size, WindowId};
+use kylver_gpu::wgpu;
 use kylver_gpu::{
     DirectScanoutDecision, DirectScanoutFallbackReason, MemfdPanelHost, OutputScanoutCaps,
     OutputTransform, OverlayBlockerKind, TearingPolicy, VulkanHostContext, readback_texture_rgba,

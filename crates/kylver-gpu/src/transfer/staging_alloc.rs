@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -438,35 +439,22 @@ fn export_memory_dmabuf_fd(
     Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) })
 }
 
-#[expect(
-    unsafe_code,
-    reason = "wrapping staging VkImage into wgpu::Texture requires unsafe wgpu-hal calls"
-)]
 fn wrap_staging_texture(
     render_ctx: &VulkanHostContext,
     geom: &SlotGeometry,
     image_guard: &mut StagingImageGuard<'_>,
     memory_guard: &mut StagingMemoryGuard<'_>,
 ) -> Result<wgpu::Texture, GpuError> {
-    let extent = wgpu::Extent3d {
-        width: geom.width,
-        height: geom.height,
-        depth_or_array_layers: 1,
-    };
-    let hal_desc = wgpu_hal::TextureDescriptor {
-        label: Some("kylver-cross-gpu-staging"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: geom.format_info.wgpu_format,
-        usage: wgpu::TextureUses::COLOR_TARGET | wgpu::TextureUses::COPY_SRC,
-        memory_flags: wgpu_hal::MemoryFlags::empty(),
-        view_formats: Vec::new(),
-    };
+    let interop = render_ctx.interop().ok_or_else(|| {
+        GpuError::DmabufExport("Vulkan interop handles unavailable for staging texture".to_owned())
+    })?;
     let wgpu_desc = wgpu::TextureDescriptor {
         label: Some("kylver-cross-gpu-staging"),
-        size: extent,
+        size: wgpu::Extent3d {
+            width: geom.width,
+            height: geom.height,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -474,34 +462,18 @@ fn wrap_staging_texture(
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     };
-    // SAFETY: `render_ctx.device()` is live and backed by Vulkan.
-    let hal_device =
-        unsafe { render_ctx.device().as_hal::<wgpu_hal::api::Vulkan>() }.ok_or_else(|| {
-            GpuError::DmabufExport("render wgpu device is not backed by Vulkan".to_owned())
-        })?;
     let owned_image = image_guard.image.take().expect("live image guard");
     let owned_memory = memory_guard.memory.take().expect("live memory guard");
-    // SAFETY: `owned_image` and `owned_memory` belong to this exact Vulkan device and match
-    // `hal_desc`; ownership transfers completely to `wgpu-hal`.
-    let hal_texture = unsafe {
-        hal_device.texture_from_raw(
-            owned_image,
-            &hal_desc,
-            None,
-            wgpu_hal::vulkan::TextureMemory::Dedicated(owned_memory),
-        )
-    };
-    drop(hal_device);
-    // SAFETY: `hal_texture` matches `wgpu_desc` and starts in `UNINITIALIZED` (`UNDEFINED`).
-    Ok(unsafe {
-        render_ctx
-            .device()
-            .create_texture_from_hal::<wgpu_hal::api::Vulkan>(
-                hal_texture,
-                &wgpu_desc,
-                wgpu::TextureUses::UNINITIALIZED,
-            )
-    })
+    Ok(crate::device::external_image::wrap_external_vk_image(
+        render_ctx,
+        crate::device::external_image::ExternalVkImage {
+            drop_device: interop.device().clone(),
+            image: owned_image,
+            memories: vec![owned_memory],
+            desc: &wgpu_desc,
+            initial_layout: vk::ImageLayout::UNDEFINED,
+        },
+    ))
 }
 
 struct StagingImageGuard<'a> {
@@ -516,7 +488,7 @@ impl Drop for StagingImageGuard<'_> {
     )]
     fn drop(&mut self) {
         if let Some(image) = self.image.take() {
-            // SAFETY: `image` was created on `self.device` and not handed to `wgpu-hal`.
+            // SAFETY: `image` was created on `self.device` and was never handed to Rune's backend.
             unsafe { self.device.destroy_image(image, None) };
         }
     }
@@ -534,7 +506,8 @@ impl Drop for StagingMemoryGuard<'_> {
     )]
     fn drop(&mut self) {
         if let Some(memory) = self.memory.take() {
-            // SAFETY: `StagingImageGuard` drops after this guard so bound image is destroyed first.
+            // SAFETY: `StagingImageGuard` (declared after this guard) drops before this guard,
+            // destroying the bound image before freeing its memory.
             unsafe { self.device.free_memory(memory, None) };
         }
     }

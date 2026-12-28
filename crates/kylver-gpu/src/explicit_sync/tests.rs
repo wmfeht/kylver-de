@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 mod driver;
 mod queue;
 use queue::{
-    PanickingCmdIter, check_headless_retirement, check_staged_unwind, submit_fence_batches,
+    PanickingCmdIter, check_headless_retirement, check_intervening_upload_does_not_steal_wait,
+    check_pre_submit_rejection_and_batch_count, submit_fence_batches,
 };
 mod slots;
 
@@ -12,7 +14,6 @@ use std::os::fd::OwnedFd;
 use rustix::fs::MemfdFlags;
 use std::sync::atomic::Ordering;
 
-use super::submission::remove_unconsumed_wgpu_queue_semaphores;
 use super::{
     AcquireOutcome, AcquireSyncHandle, DEFAULT_MAX_SYNC_POOL_SIZE, ExplicitSyncPool,
     ExportedSyncFd, SemaphorePoolTracker, SlotToken, SyncMode, SyncPoolStats,
@@ -316,21 +317,17 @@ fn submit_wgpu_with_sync_handles_fallback_explicit_sync_validation_and_reclaim()
 fn submit_wgpu_with_sync_unwinds_safely_on_panicking_command_buffer_iterator() {
     let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
 
-    // 1. On any Vulkan queue (including `llvmpipe`), verify `StagedQueueSemaphoresGuard`
-    //    removes staged raw `vk::Semaphore` handles on unwind so the queue is never poisoned
-    //    with dangling handles (a subsequent real `queue.submit` + `poll(Wait)` would fail if
-    //    any dummy semaphore remained staged on `wgpu_hal::vulkan::Queue`).
     if ctx.interop().is_some() {
-        check_staged_unwind(&ctx);
+        check_pre_submit_rejection_and_batch_count(&ctx);
+        check_intervening_upload_does_not_steal_wait(&ctx);
     }
 
-    // 2. End-to-end `ExplicitSyncPool::submit_wgpu_with_sync` under `catch_unwind` with real
-    //    pooled semaphores when hardware explicit sync is available.
     let mut pool = ExplicitSyncPool::with_max_pool_size(&ctx, 4);
     let rel = pool
         .prepare_release_sync()
         .expect("prepare release sync before panicking submit");
-    let raw_rel = rel.raw_semaphore();
+    let had_raw_rel = rel.raw_semaphore().is_some();
+    let batches_before = ctx.queue().submitted_batch_count();
     let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = pool.submit_wgpu_with_sync(&ctx, PanickingCmdIter, Vec::new(), Some(rel));
     }));
@@ -338,14 +335,13 @@ fn submit_wgpu_with_sync_unwinds_safely_on_panicking_command_buffer_iterator() {
         unwind_res.is_err(),
         "submit_wgpu_with_sync must propagate panic"
     );
+    assert_eq!(
+        ctx.queue().submitted_batch_count(),
+        batches_before,
+        "panicking command buffer iterator must not submit any Vulkan batch"
+    );
 
-    if let Some(raw_sem) = raw_rel {
-        let (_, still_staged) =
-            remove_unconsumed_wgpu_queue_semaphores(ctx.queue(), &[], Some(raw_sem));
-        assert!(
-            !still_staged,
-            "staged release VkSemaphore must be removed from wgpu_hal::vulkan::Queue on unwind"
-        );
+    if had_raw_rel {
         assert_eq!(pool.stats().in_flight_semaphores, 0);
         assert_eq!(pool.stats().idle_semaphores, 1);
     }

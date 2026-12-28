@@ -1,6 +1,6 @@
 [package]
 name = "kylver-gpu"
-description = "Vulkan (ash) + wgpu-hal device bridge, Rune renderer host, and Direct Scanout"
+description = "Rune direct Vulkan + ash Linux interop bridge, renderer host, and Direct Scanout"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,5 +22,3 @@ rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-wgpu = { workspace = true, features = ["std", "vulkan", "wgsl"] }
-wgpu-hal = { workspace = true, features = ["vulkan"] }

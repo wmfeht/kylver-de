@@ -610,6 +610,7 @@ fn resolve_layer_draws(
 #[cfg(test)]
 mod tests {
     use kylver_core::Size;
+    use kylver_gpu::wgpu;
 
     use super::*;
 

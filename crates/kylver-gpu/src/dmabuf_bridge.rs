@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
 
 use ash::vk;
@@ -16,7 +17,7 @@ mod barriers;
 mod capture;
 mod panel;
 pub use barriers::{capture_dst_acquire_barrier, capture_dst_release_barrier};
-pub(crate) use barriers::{encode_capture_target_acquire, encode_capture_target_release};
+pub(crate) use barriers::{record_capture_target_acquire, record_capture_target_release};
 pub(crate) use capture::import_capture_dmabuf_target;
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 

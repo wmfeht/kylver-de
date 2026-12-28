@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,7 +14,7 @@ mod staging;
 
 use crate::device::VulkanHostContext;
 use crate::dmabuf_bridge::{
-    encode_capture_target_acquire, encode_capture_target_release, import_capture_dmabuf_target,
+    import_capture_dmabuf_target, record_capture_target_acquire, record_capture_target_release,
 };
 use crate::error::GpuError;
 use crate::format_table::ClientFormatInfo;
@@ -838,9 +839,7 @@ impl DmabufCaptureBlitter {
         )?;
 
         validate_target_layout(&target, plan)?;
-        let acquire_cmd = encode_capture_target_acquire(ctx, &target)
-            .ok_or_else(|| barrier_error(ctx, "acquire"))?;
-        let blit_cmd = BlitCommands {
+        let blit = BlitCommands {
             src_texture,
             src_size,
             crop,
@@ -849,12 +848,9 @@ impl DmabufCaptureBlitter {
             dst_wgpu_format: dst_format.wgpu_format,
             plan,
             hdr_tonemap,
-        }
-        .encode(ctx, &mut self.pipelines)?;
-        let release_cmd = encode_capture_target_release(ctx, &target)
-            .ok_or_else(|| barrier_error(ctx, "release"))?;
-
-        let submission = ctx.queue().submit([acquire_cmd, blit_cmd, release_cmd]);
+        };
+        let cmd = self.encode_dmabuf_blit_batch(ctx, &target, &blit)?;
+        let submission = ctx.queue().submit([cmd]);
         ctx.device()
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
@@ -873,6 +869,27 @@ impl DmabufCaptureBlitter {
             dst_fourcc: dst.fourcc,
             dst_modifier: dst.modifier,
         })
+    }
+
+    fn encode_dmabuf_blit_batch(
+        &mut self,
+        ctx: &VulkanHostContext,
+        target: &crate::dmabuf_bridge::ImportedCaptureTarget,
+        blit: &BlitCommands<'_>,
+    ) -> Result<wgpu::CommandBuffer, GpuError> {
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-capture-dmabuf-blit"),
+            });
+        if !record_capture_target_acquire(ctx, &mut encoder, target) {
+            return Err(barrier_error(ctx, "acquire"));
+        }
+        blit.encode_into(ctx, &mut encoder, &mut self.pipelines, false)?;
+        if !record_capture_target_release(ctx, &mut encoder, target) {
+            return Err(barrier_error(ctx, "release"));
+        }
+        Ok(encoder.finish())
     }
 
     #[expect(

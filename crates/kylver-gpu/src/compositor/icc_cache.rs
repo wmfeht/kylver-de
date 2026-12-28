@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::collections::HashMap;
 use std::fmt;
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use ash::vk;
@@ -354,7 +355,7 @@ impl CrossGpuStagingSlot {
         &self,
         render_ctx: &VulkanHostContext,
     ) -> Option<wgpu::CommandBuffer> {
-        super::barriers::encode_staging_acquire_on_render(render_ctx, self.raw_image)
+        super::barriers::encode_staging_acquire_on_render(render_ctx, &self.texture)
     }
 
     #[must_use]
@@ -362,7 +363,7 @@ impl CrossGpuStagingSlot {
         &self,
         render_ctx: &VulkanHostContext,
     ) -> Option<wgpu::CommandBuffer> {
-        super::barriers::encode_staging_release_on_render(render_ctx, self.raw_image)
+        super::barriers::encode_staging_release_on_render(render_ctx, &self.texture)
     }
 
     pub fn with_dmabuf_desc<R>(&self, f: impl FnOnce(&TransferDmabufDesc<'_>) -> R) -> R {

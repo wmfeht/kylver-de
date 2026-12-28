@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use kylver_protocol::shm_ring::{
     FrameCommitMeta, ImagePageUpdate, PanelGlassSpec, RingLayout, ShmRingReader, ShmRingWriter,
 };
@@ -296,7 +297,11 @@ fn drain_pending_panel(host: &mut MemfdPanelHost) {
             .expect("encode pending #1"),
         1
     );
+    let guards = host.take_pending_submit_guards();
     host.context().queue().submit(Some(enc.finish()));
+    for guard in guards {
+        guard.settle_submitted();
+    }
     // Still on the current frame -> must not reclaim yet.
     assert_eq!(host.reclaim_idle_renderers(1), 0);
     host.advance_frame();
@@ -987,6 +992,7 @@ fn superseded_image_commit_and_glyph_overwrite_force_full_panel_damage() {
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
     host.encode_dirty_panels(&mut encoder).expect("encode 3");
+    drop(host.take_pending_submit_guards());
     assert_eq!(host.panel(id).expect("panel").damage_since(1), None);
 
     // A glyph atlas overwrite (`y0 < prev_max_seen_row`) must also fail closed to full damage.

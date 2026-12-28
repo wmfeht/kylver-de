@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 mod common;
 
 use std::{

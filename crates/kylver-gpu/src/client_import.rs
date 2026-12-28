@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -20,6 +21,7 @@ mod barriers;
 mod dmabuf;
 mod shm;
 
+#[cfg(test)]
 pub(crate) use barriers::{
     build_external_queue_acquire_barrier, build_external_queue_release_barrier,
     collect_unique_dmabuf_images,

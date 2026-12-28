@@ -2,7 +2,7 @@
 
 use super::*;
 use kylver_kit::panel_ui::has_accessible_text;
-use serde_json::Value;
+use rune::rune_json::Value;
 
 #[derive(Default)]
 struct Audit {
@@ -13,18 +13,18 @@ struct Audit {
 
 impl Audit {
     fn inspect(&mut self, scene: &str, node: &Value) {
-        let actions = node["actions"].as_array().map_or(&[][..], Vec::as_slice);
-        let supports = |action: &str| actions.iter().any(|v| v == action);
+        let actions = node["actions"].as_array().map_or(&[][..], |a| a);
+        let supports = |action: &str| actions.iter().any(|v| v.as_str() == Some(action));
         let key = node["key"].as_str().unwrap_or_default();
         let name = node["name"].as_str().unwrap_or_default();
-        if node["role"] == "button" && supports("click") {
+        if node["role"].as_str() == Some("button") && supports("click") {
             self.buttons.insert(key.to_owned());
             if !has_accessible_text(name) {
                 self.violations
                     .push(format!("{scene}: {key} has name {name:?}"));
             }
         }
-        if node["role"] == "slider" {
+        if node["role"].as_str() == Some("slider") {
             self.sliders.insert(key.to_owned());
             for action in ["increment", "decrement", "set-value"] {
                 if !supports(action) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use kylver_gpu::wgpu;
 
 // Suite 6: `MemfdPanelHost` Idle Renderer Pool & `DrmCtmController` Encoding
 
@@ -98,7 +99,11 @@ fn seed_renderers(host: &mut MemfdPanelHost) -> Vec<DirectPanelRing> {
             .encode_dirty_panels(&mut enc)
             .expect("encode 12 initial panels");
         assert_eq!(encoded, 12);
+        let guards = host.take_pending_submit_guards();
         host.context().queue().submit(std::iter::once(enc.finish()));
+        for guard in guards {
+            guard.settle_submitted();
+        }
         drain_gpu(host.context());
     }
     assert_eq!(host.memory_stats().attached_renderers, 12);
@@ -160,5 +165,6 @@ fn reattach_renderers(host: &mut MemfdPanelHost, rings: &mut [DirectPanelRing]) 
     let _ = host
         .encode_dirty_panels(&mut enc)
         .expect("re-attach 12 renderers");
+    drop(host.take_pending_submit_guards());
     drop(enc.finish());
 }

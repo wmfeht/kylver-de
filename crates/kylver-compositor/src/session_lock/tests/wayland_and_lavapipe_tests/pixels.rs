@@ -3,6 +3,7 @@
 use super::*;
 use crate::backend::scene::{StageBRenderOptions, StageBSceneHost};
 use kylver_core::Size;
+use kylver_gpu::wgpu;
 use kylver_gpu::{
     DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888, DirectScanoutDecision, DirectScanoutFallbackReason,
     MemfdPanelHost, OutputScanoutCaps, OutputTransform, ScanoutFormatModifier, VulkanHostContext,

@@ -200,7 +200,6 @@ fn build_status_node(announcement: &str) -> Node {
     let mut node = Node::new(Role::Status);
     node.set_author_id(STATUS_KEY);
     node.set_live(Live::Polite);
-    node.set_live_atomic();
     node.set_label(announcement.to_owned());
     node
 }

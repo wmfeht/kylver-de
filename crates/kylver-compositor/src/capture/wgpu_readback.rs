@@ -10,6 +10,7 @@ use crate::backend::scene::{
     window_is_native_hdr,
 };
 use kylver_core::OutputId;
+use kylver_gpu::wgpu;
 use kylver_gpu::{
     CaptureCropRect, CaptureReadbackF16Result, CaptureReadbackResult, GpuError, MemfdPanelHost,
 };

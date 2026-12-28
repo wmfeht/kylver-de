@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{AsyncCaptureReadback, CapturePixelFormat, VulkanHostContext, create_staging_buffer};
+use crate::wgpu;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

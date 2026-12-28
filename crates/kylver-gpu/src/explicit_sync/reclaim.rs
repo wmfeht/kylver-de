@@ -3,6 +3,7 @@
 use super::{
     BatchCompletion, ExplicitSyncPool, ReclaimReport, VulkanHostContext, VulkanSyncBackend,
 };
+use crate::wgpu;
 use ash::vk;
 use std::time::Duration;
 use tracing::warn;
@@ -12,8 +13,9 @@ impl ExplicitSyncPool {
         let gpu_lost = ctx.gpu_lost();
 
         // Always execute one non-blocking `wgpu::Device::poll(PollType::Poll)` when the device is
-        // live so `wgpu-core` retires completed submissions and frees deferred resource drops even
-        // when `in_flight_batches` is empty or only contains `VulkanFence` / `ExportedFencePair`.
+        // live so Rune's Vulkan backend retires completed submissions and frees deferred resource
+        // drops even when `in_flight_batches` is empty or only contains `VulkanFence` /
+        // `ExportedFencePair`.
         let (polled_wgpu, queue_empty) = if gpu_lost {
             (false, false)
         } else {
@@ -65,39 +67,82 @@ impl ExplicitSyncPool {
     }
 
     fn retry_companion_fences(&mut self, ctx: &VulkanHostContext) {
-        let Some(interop) = ctx.interop() else {
-            return;
-        };
         let Some(backend) = self.backend.as_mut() else {
             return;
         };
+        let mut unfenced_fences = Vec::new();
         for batch in &mut self.tracker.in_flight_batches {
             let BatchCompletion::ExportedFenceUnfenced(exported) = batch.completion else {
                 continue;
             };
-            let completion = match backend.acquire_completion_fence() {
-                Ok(fence) => fence,
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "failed to allocate companion completion fence during reclaim retry"
-                    );
-                    break;
+            match retry_single_companion_fence(ctx, backend, exported) {
+                CompanionRetry::Paired(completion) => {
+                    batch.completion = BatchCompletion::ExportedFencePair {
+                        exported,
+                        completion,
+                    };
                 }
-            };
-            if let Err(err) = backend.queue_submit(interop.raw_queue(), &[], completion) {
-                backend.idle_fences.push(completion);
-                warn!(
-                    error = %err,
-                    "retry of companion completion fence submit failed; keeping exported fence deferred"
-                );
-            } else {
-                batch.completion = BatchCompletion::ExportedFencePair {
-                    exported,
-                    completion,
-                };
+                CompanionRetry::DeferredSubmitted(fence) => unfenced_fences.push(fence),
+                CompanionRetry::DeferredUnsent => {}
+                CompanionRetry::AllocFailed => break,
             }
         }
+        for fence in unfenced_fences {
+            self.tracker
+                .push_auxiliary_batch(BatchCompletion::UnfencedFence(fence));
+        }
+    }
+}
+
+enum CompanionRetry {
+    Paired(vk::Fence),
+    DeferredSubmitted(vk::Fence),
+    DeferredUnsent,
+    AllocFailed,
+}
+
+fn acquire_companion_fence_for_retry(
+    ctx: &VulkanHostContext,
+    backend: &mut VulkanSyncBackend,
+) -> Option<vk::Fence> {
+    match backend.acquire_completion_fence() {
+        Ok(fence) => Some(fence),
+        Err(err) => {
+            if matches!(err, crate::error::GpuError::DeviceLost) {
+                ctx.mark_lost();
+            }
+            warn!(
+                error = %err,
+                "failed to allocate companion completion fence during reclaim retry"
+            );
+            None
+        }
+    }
+}
+
+fn retry_single_companion_fence(
+    ctx: &VulkanHostContext,
+    backend: &mut VulkanSyncBackend,
+    _exported: vk::Fence,
+) -> CompanionRetry {
+    let Some(completion) = acquire_companion_fence_for_retry(ctx, backend) else {
+        return CompanionRetry::AllocFailed;
+    };
+    let Err(err) = super::submission::submit_fence_only(ctx, completion) else {
+        return CompanionRetry::Paired(completion);
+    };
+    if err.is_device_lost() {
+        ctx.mark_lost();
+    }
+    warn!(
+        error = %err,
+        "retry of companion completion fence submit failed; keeping exported fence deferred"
+    );
+    if err.submitted() {
+        CompanionRetry::DeferredSubmitted(completion)
+    } else {
+        backend.idle_fences.push(completion);
+        CompanionRetry::DeferredUnsent
     }
 }
 
@@ -107,6 +152,7 @@ impl VulkanSyncBackend {
             BatchCompletion::Immediate
             | BatchCompletion::WgpuSubmission(_)
             | BatchCompletion::ExportedFenceUnfenced(_)
+            | BatchCompletion::UnfencedFence(_)
             | BatchCompletion::Unfenced => {}
             BatchCompletion::VulkanFence(fence) => {
                 self.recycle_completion_fence(fence);
@@ -137,7 +183,9 @@ impl BatchCompletion {
             BatchCompletion::ExportedFencePair { completion, .. } => backend_ref
                 .map(|backend| poll_fence_nonblocking(backend, *completion))
                 .unwrap_or(true),
-            BatchCompletion::ExportedFenceUnfenced(_) | BatchCompletion::Unfenced => false,
+            BatchCompletion::ExportedFenceUnfenced(_)
+            | BatchCompletion::UnfencedFence(_)
+            | BatchCompletion::Unfenced => false,
             BatchCompletion::WgpuSubmission(submission_idx) => {
                 queue_empty
                     || live_ctx.is_some_and(|ctx| {

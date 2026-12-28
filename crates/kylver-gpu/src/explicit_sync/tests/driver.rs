@@ -4,6 +4,7 @@ use super::{
     AcquireSyncHandle, ExplicitSyncPool, GpuError, OwnedFd, SyncMode, VulkanHostContext,
     assert_reclaimed, dummy_fd,
 };
+use crate::wgpu;
 
 pub(super) fn exercise_implicit_driver(pool: &mut ExplicitSyncPool, ctx: &VulkanHostContext) {
     assert_eq!(pool.mode(), SyncMode::ImplicitFallback);

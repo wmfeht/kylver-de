@@ -4,6 +4,7 @@ use super::plan::BlurUniforms;
 use super::{
     BLUR_SHADER_WGSL, HashMap, MAX_CACHED_SOURCE_BIND_GROUPS, UNIFORM_RING_SLOTS, VulkanHostContext,
 };
+use crate::wgpu;
 
 pub(super) struct FormatPipelines {
     pub(super) blur_pipeline: wgpu::RenderPipeline,

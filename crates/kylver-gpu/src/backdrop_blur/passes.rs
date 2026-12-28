@@ -6,6 +6,7 @@ use super::{
     BackdropBlurPipeline, BackdropBlurRegion, BackdropCacheKey, BlurPassStats, CachedBackdropQuad,
     GpuError, RenderInput, ScratchTargets, SharedResources, geometry,
 };
+use crate::wgpu;
 
 pub(super) struct FullscreenPass<'a> {
     pub(super) label: &'static str,

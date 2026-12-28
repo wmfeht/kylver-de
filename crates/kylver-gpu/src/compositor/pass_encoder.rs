@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use tracing::trace;
 
 use super::color_matrix::ColorMatrixScratch;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::fmt;
 
 use kylver_core::Size;
@@ -92,16 +93,10 @@ impl MemfdPanelSurface {
         ctx: &VulkanHostContext,
         mut encoder: wgpu::CommandEncoder,
     ) -> Result<(), GpuError> {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return Err(GpuError::RendererInit(
-                "panel renderer unexpectedly absent after encode_panel_commit".to_owned(),
-            ));
-        };
-
         match &self.target {
             PanelBackingTarget::Legacy(legacy) => {
                 legacy.encode_post_draw(&mut encoder);
-                let submission = renderer.submit(ctx.queue(), encoder);
+                let submission = ctx.queue().submit([encoder.finish()]);
                 if legacy.is_dmabuf() && self.last_output.is_some() {
                     // The backing Vulkan DMA-BUF image is unchanged for this `target_generation`;
                     // wait for GPU completion without duplicating the DMA-BUF FD on every frame.
@@ -112,7 +107,7 @@ impl MemfdPanelSurface {
                 }
             }
             PanelBackingTarget::InternalTexture(_) => {
-                let _submission = renderer.submit(ctx.queue(), encoder);
+                let _submission = ctx.queue().submit([encoder.finish()]);
             }
         }
         Ok(())

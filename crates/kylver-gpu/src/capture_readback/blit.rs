@@ -6,6 +6,7 @@ use super::{
     HdrCaptureTonemapParams, VulkanHostContext,
 };
 use crate::dmabuf_bridge::{CaptureTargetAccessMode, ImportedCaptureTarget};
+use crate::wgpu;
 use bytemuck::{Pod, Zeroable};
 use std::fmt;
 
@@ -198,20 +199,6 @@ pub(super) struct BlitCommands<'a> {
 }
 
 impl BlitCommands<'_> {
-    pub(super) fn encode(
-        &self,
-        ctx: &VulkanHostContext,
-        cache: &mut Option<CaptureBlitPipelines>,
-    ) -> Result<wgpu::CommandBuffer, GpuError> {
-        let mut encoder = ctx
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("kylver-capture-dmabuf-blit"),
-            });
-        self.encode_into(ctx, &mut encoder, cache, false)?;
-        Ok(encoder.finish())
-    }
-
     pub(super) fn encode_into(
         &self,
         ctx: &VulkanHostContext,

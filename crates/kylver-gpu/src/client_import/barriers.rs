@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use super::{ImportedClientTexture, VulkanHostContext, VulkanInteropHandles, vk};
+use super::{ImportedClientTexture, VulkanHostContext, vk};
+use crate::device::external_image::resolve_external_queue_family;
+use crate::wgpu;
 
 pub fn foreign_queue_acquire_barrier(
     image: vk::Image,
@@ -72,18 +74,7 @@ impl Transfer {
     }
 }
 
-fn select_external_queue_family(ctx: &VulkanHostContext) -> u32 {
-    if ctx.supports_dmabuf_export() {
-        if ctx.capabilities().supports_queue_family_foreign {
-            vk::QUEUE_FAMILY_FOREIGN_EXT
-        } else {
-            vk::QUEUE_FAMILY_EXTERNAL
-        }
-    } else {
-        vk::QUEUE_FAMILY_IGNORED
-    }
-}
-
+#[cfg(test)]
 pub(crate) fn collect_unique_dmabuf_images(textures: &[&ImportedClientTexture]) -> Vec<vk::Image> {
     let mut unique = Vec::with_capacity(textures.len());
     for tex in textures {
@@ -100,6 +91,26 @@ pub(crate) fn collect_unique_dmabuf_images(textures: &[&ImportedClientTexture]) 
     unique
 }
 
+fn collect_unique_dmabuf_textures<'a>(
+    textures: &[&'a ImportedClientTexture],
+) -> Vec<&'a wgpu::Texture> {
+    let mut seen: Vec<vk::Image> = Vec::with_capacity(textures.len());
+    let mut unique: Vec<&'a wgpu::Texture> = Vec::with_capacity(textures.len());
+    for &tex in textures {
+        if !tex.is_dmabuf() {
+            continue;
+        }
+        let Some(image) = tex.raw_image() else {
+            continue;
+        };
+        if image != vk::Image::null() && !seen.contains(&image) {
+            seen.push(image);
+            unique.push(tex.texture());
+        }
+    }
+    unique
+}
+
 enum Transfer {
     Acquire,
     Release,
@@ -107,20 +118,15 @@ enum Transfer {
 
 struct QueueTransfer<'a> {
     ctx: &'a VulkanHostContext,
-    interop: &'a VulkanInteropHandles,
     direction: Transfer,
 }
 
 impl<'a> QueueTransfer<'a> {
     fn new(ctx: &'a VulkanHostContext, direction: Transfer) -> Option<Self> {
-        if ctx.gpu_lost() {
+        if ctx.gpu_lost() || ctx.interop().is_none() {
             return None;
         }
-        Some(Self {
-            ctx,
-            interop: ctx.interop()?,
-            direction,
-        })
+        Some(Self { ctx, direction })
     }
 
     fn record(
@@ -128,25 +134,25 @@ impl<'a> QueueTransfer<'a> {
         encoder: &mut wgpu::CommandEncoder,
         textures: &[&ImportedClientTexture],
     ) -> bool {
-        let unique_images = collect_unique_dmabuf_images(textures);
-        self.record_images(encoder, &unique_images)
+        let unique = collect_unique_dmabuf_textures(textures);
+        self.record_textures(encoder, &unique)
     }
 
     fn encode(&self, textures: &[&ImportedClientTexture]) -> Option<wgpu::CommandBuffer> {
-        let ctx = self.ctx;
-        let unique_images = collect_unique_dmabuf_images(textures);
-        if unique_images.is_empty() {
+        let unique = collect_unique_dmabuf_textures(textures);
+        if unique.is_empty() {
             return None;
         }
-        let mut encoder = ctx
-            .device()
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(match self.direction {
-                    Transfer::Acquire => "kylver-dmabuf-acquire-barriers",
-                    Transfer::Release => "kylver-dmabuf-release-barriers",
-                }),
-            });
-        if self.record_images(&mut encoder, &unique_images) {
+        let mut encoder =
+            self.ctx
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some(match self.direction {
+                        Transfer::Acquire => "kylver-dmabuf-acquire-barriers",
+                        Transfer::Release => "kylver-dmabuf-release-barriers",
+                    }),
+                });
+        if self.record_textures(&mut encoder, &unique) {
             Some(encoder.finish())
         } else {
             None
@@ -155,62 +161,41 @@ impl<'a> QueueTransfer<'a> {
 
     #[expect(
         unsafe_code,
-        reason = "recording a DMA-BUF barrier into a wgpu CommandEncoder requires unsafe as_hal_mut, raw_handle, and vkCmdPipelineBarrier"
+        reason = "recording tracked DMA-BUF acquire/release barriers into Rune's CommandEncoder requires unsafe FFI"
     )]
-    fn record_images(
+    fn record_textures(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        unique_images: &[vk::Image],
+        unique: &[&wgpu::Texture],
     ) -> bool {
-        let ctx = self.ctx;
-        let interop = self.interop;
-        if unique_images.is_empty() {
+        if unique.is_empty() {
             return false;
         }
-
-        let external_qf = select_external_queue_family(ctx);
-        let local_qf = interop.queue_family_index();
-        let shader_stages =
-            vk::PipelineStageFlags::FRAGMENT_SHADER | vk::PipelineStageFlags::COMPUTE_SHADER;
-        let (src_stage, dst_stage) = match self.direction {
-            Transfer::Acquire => (vk::PipelineStageFlags::TOP_OF_PIPE, shader_stages),
-            Transfer::Release => (shader_stages, vk::PipelineStageFlags::BOTTOM_OF_PIPE),
+        let external_qf = resolve_external_queue_family(self.ctx);
+        let shader_stages = (vk::PipelineStageFlags::FRAGMENT_SHADER
+            | vk::PipelineStageFlags::COMPUTE_SHADER)
+            .as_raw();
+        let op = match self.direction {
+            Transfer::Acquire => wgpu::ExternalBarrierOp::Acquire {
+                src_queue: external_qf,
+                old_layout: vk::ImageLayout::GENERAL.as_raw() as u32,
+                new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw() as u32,
+                dst_stage: shader_stages,
+                dst_access: vk::AccessFlags::SHADER_READ.as_raw(),
+            },
+            Transfer::Release => wgpu::ExternalBarrierOp::Release {
+                dst_queue: external_qf,
+                new_layout: vk::ImageLayout::GENERAL.as_raw() as u32,
+            },
         };
-        let barriers: Vec<vk::ImageMemoryBarrier<'_>> = unique_images
-            .iter()
-            .map(|&image| self.direction.barrier(image, external_qf, local_qf))
-            .collect();
-
-        let record = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
-            let Some(hal_enc) = hal_enc else {
-                return false;
-            };
-            // SAFETY: `hal_enc` is open in recording state via `wgpu-core`'s `as_hal_mut`; we never
-            // manually destroy the returned command buffer.
-            let cmd_buf = unsafe { hal_enc.raw_handle() };
-            if cmd_buf == vk::CommandBuffer::null() {
-                return false;
-            }
-            // SAFETY: `cmd_buf` is a live recording command buffer on `interop.device()`,
-            // `external_qf` was selected against `ctx.capabilities()`, and every unique `VkImage` in
-            // `barriers` is alive for the duration of this borrow.
+        for &texture in unique {
+            // SAFETY: Each `texture` is a live imported external DMA-BUF texture on `ctx.device()`
+            // and `op` matches its foreign-queue ownership state.
             unsafe {
-                interop.device().cmd_pipeline_barrier(
-                    cmd_buf,
-                    src_stage,
-                    dst_stage,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &barriers,
-                );
+                encoder.record_external_image_barrier(texture, op);
             }
-            true
-        };
-
-        // SAFETY: `encoder` was created on `ctx.device()` and is open for recording. `record` does not
-        // destroy or reset the underlying Vulkan command encoder or command buffer.
-        unsafe { encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(record) }
+        }
+        true
     }
 }
 

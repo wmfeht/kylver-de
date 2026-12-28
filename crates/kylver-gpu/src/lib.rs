@@ -19,6 +19,8 @@ pub mod plasma_border;
 pub mod scanout_target;
 pub mod transfer;
 
+pub use rune::wgpu;
+
 pub use atlas_mirror::{ATLAS_PAGE_MAX_HEIGHT, ATLAS_PAGE_WIDTH, ATLAS_START_ROWS, MirrorAtlas};
 pub use backdrop_blur::{
     BackdropBlurPipeline, BackdropBlurRegion, BackdropCacheKey, BackdropContentFingerprint,
@@ -139,6 +141,7 @@ pub use transfer::{
 
 #[cfg(test)]
 mod tests {
+    use crate::wgpu;
     mod atlas;
     mod decorations;
     mod panel;

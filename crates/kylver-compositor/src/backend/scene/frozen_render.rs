@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::collections::HashMap;
 
 use kylver_core::{OutputId, Rect};
@@ -429,7 +430,7 @@ impl StageBSceneHost {
         &mut self,
         state: &mut KylverState,
         panel_host: &mut MemfdPanelHost,
-        mut target: SpecialFrameTarget<'_>,
+        target: SpecialFrameTarget<'_>,
     ) -> Result<StageBFrameReport, GpuError> {
         let max_tex_dim = panel_host
             .context()
@@ -450,6 +451,42 @@ impl StageBSceneHost {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kylver-stage-b-frozen-frame-encoder"),
                 });
+        if let super::types::StageBSubmitHooks::Scanout(ref scanout) = target.hooks
+            && let Some(acquire_slot) = scanout.acquire_slot
+        {
+            let _ = kylver_gpu::record_scanout_acquire(
+                panel_host.context(),
+                &mut encoder,
+                acquire_slot,
+            );
+        }
+        let result = self.encode_and_submit_frozen_frame(
+            state,
+            panel_host,
+            (encoder, &viewport, &hdr_ctx, target),
+        );
+        let panel_guards = panel_host.take_pending_submit_guards();
+        let ssd_guards = self.compositor.take_pending_submit_guards();
+        if result.is_ok() {
+            for guard in panel_guards.into_iter().chain(ssd_guards) {
+                guard.settle_submitted();
+            }
+        }
+        result
+    }
+
+    fn encode_and_submit_frozen_frame(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        frame: (
+            wgpu::CommandEncoder,
+            &OutputSceneViewport,
+            &OutputHdrFrameState,
+            SpecialFrameTarget<'_>,
+        ),
+    ) -> Result<StageBFrameReport, GpuError> {
+        let (mut encoder, viewport, hdr_ctx, mut target) = frame;
         let dirty_panels_encoded =
             self.sync_and_encode_shell_panels(state, panel_host, &mut encoder)?;
 
@@ -481,7 +518,7 @@ impl StageBSceneHost {
         let pending_items = Self::build_frozen_scene_items(
             state,
             panel_host_ref,
-            &viewport,
+            viewport,
             backdrop_uniforms,
             software_cursor_metrics,
         );
@@ -489,10 +526,9 @@ impl StageBSceneHost {
         let (scene_passes_encoded, used_intermediate_blur_target) = self.encode_frozen_passes(
             panel_host_ref,
             &mut encoder,
-            (&viewport, &hdr_ctx, &mut target, &pending_items),
+            (viewport, hdr_ctx, &mut target, &pending_items),
         )?;
-        let submitted_command_buffers =
-            submit_stage_b_commands(ctx, encoder.finish(), &[], target.hooks)?;
+        let submitted_command_buffers = submit_stage_b_commands(ctx, encoder, &[], target.hooks)?;
 
         Ok(StageBFrameReport {
             dirty_panels_encoded,

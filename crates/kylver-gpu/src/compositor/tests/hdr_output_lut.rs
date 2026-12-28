@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::fmt::Write as _;
 
 use kylver_core::hdr::{

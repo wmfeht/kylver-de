@@ -290,10 +290,10 @@ pub(super) fn check_initial_text(server: &mut Server, renderer: &mut Renderer, t
         power_pills_lit > 120,
         "bottom power action pills (Suspend/Reboot/Shutdown) must render visible text/icons, got {power_pills_lit}"
     );
-    let top_badge_lit = frame.bright_pixels(1140..1265, 15..70, 140);
+    let auth_card_lit = frame.bright_pixels(440..840, 320..560, 140);
     assert!(
-        top_badge_lit > 20,
-        "top-right XKB status strip must render visible badge text/icon, got {top_badge_lit}"
+        auth_card_lit > 120,
+        "center auth card (identity + XKB cue badge) must render visible text/icons, got {auth_card_lit}"
     );
 }
 

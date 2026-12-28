@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::DrmNodeId;
+use crate::wgpu;
 use ash::vk;
 use tracing::warn;
 
@@ -25,6 +26,18 @@ impl AdapterDrmNodes {
         Self { primary, render }
     }
 
+    const fn from_rune_drm_node_ids(ids: wgpu::DrmNodeIds) -> Self {
+        let primary = match ids.primary {
+            Some((major, minor)) => Some(DrmNodeId::new(major, minor)),
+            None => None,
+        };
+        let render = match ids.render {
+            Some((major, minor)) => Some(DrmNodeId::new(major, minor)),
+            None => None,
+        };
+        Self { primary, render }
+    }
+
     const fn matches(&self, target: DrmNodeId) -> bool {
         let primary_matches = match self.primary {
             Some(node) => node.major == target.major && node.minor == target.minor,
@@ -36,14 +49,6 @@ impl AdapterDrmNodes {
         };
         primary_matches || render_matches
     }
-}
-
-pub(super) fn drm_support(adapter: &wgpu_hal::vulkan::Adapter) -> (bool, bool) {
-    let caps = adapter.physical_device_capabilities();
-    let properties2 = adapter.shared_instance().instance_api_version() >= vk::API_VERSION_1_1
-        && caps.properties().api_version >= vk::API_VERSION_1_1;
-    let node_match = properties2 && caps.supports_extension(ash::ext::physical_device_drm::NAME);
-    (properties2, node_match)
 }
 
 impl DrmNodeId {
@@ -134,31 +139,10 @@ fn select_vulkan_adapter_index(
     }
 }
 
-#[expect(
-    unsafe_code,
-    reason = "probing VK_EXT_physical_device_drm requires unsafe adapter.as_hal and vkGetPhysicalDeviceProperties2"
-)]
 fn probe_adapter_drm_nodes(adapter: &wgpu::Adapter) -> Option<AdapterDrmNodes> {
-    // SAFETY: `adapter` is alive for the duration of this guard; we never destroy the HAL adapter.
-    let hal_adapter_guard = unsafe { adapter.as_hal::<wgpu_hal::api::Vulkan>() }?;
-    let hal_adapter: &wgpu_hal::vulkan::Adapter = &hal_adapter_guard;
-    let (_, supports_node_match) = drm_support(hal_adapter);
-    if !supports_node_match {
-        return None;
-    }
-
-    let ash_instance = hal_adapter.shared_instance().raw_instance();
-    let physical_device = hal_adapter.raw_physical_device();
-    let mut drm_props = vk::PhysicalDeviceDrmPropertiesEXT::default();
-    {
-        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut drm_props);
-        // SAFETY: Both Vulkan instance and physical device are >= 1.1, `VK_EXT_physical_device_drm`
-        // is verified supported on `physical_device`, and `drm_props` outlives `props2`.
-        unsafe {
-            ash_instance.get_physical_device_properties2(physical_device, &mut props2);
-        }
-    }
-    Some(AdapterDrmNodes::from_vk_properties(&drm_props))
+    adapter
+        .drm_node_ids()
+        .map(AdapterDrmNodes::from_rune_drm_node_ids)
 }
 
 pub(super) fn pick_vulkan_adapter_for_drm_node(
@@ -197,6 +181,7 @@ fn pick_best_vulkan_adapter(adapters: Vec<wgpu::Adapter>) -> Option<wgpu::Adapte
 
 #[cfg(test)]
 mod tests {
+    use crate::wgpu;
     use ash::vk;
 
     use super::{AdapterDrmNodes, DrmNodeId, VulkanAdapterPolicy, select_vulkan_adapter_index};
@@ -333,5 +318,27 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn adapter_drm_nodes_from_rune_drm_node_ids_preserves_primary_and_render() {
+        let both = AdapterDrmNodes::from_rune_drm_node_ids(wgpu::DrmNodeIds {
+            primary: Some((226, 1)),
+            render: Some((226, 128)),
+        });
+        assert_eq!(both.primary, Some(DrmNodeId::new(226, 1)));
+        assert_eq!(both.render, Some(DrmNodeId::new(226, 128)));
+        assert!(both.matches(DrmNodeId::new(226, 1)));
+        assert!(both.matches(DrmNodeId::new(226, 128)));
+        assert!(!both.matches(DrmNodeId::new(226, 0)));
+
+        let render_only = AdapterDrmNodes::from_rune_drm_node_ids(wgpu::DrmNodeIds {
+            primary: None,
+            render: Some((226, 129)),
+        });
+        assert_eq!(render_only.primary, None);
+        assert_eq!(render_only.render, Some(DrmNodeId::new(226, 129)));
+        assert!(render_only.matches(DrmNodeId::new(226, 129)));
+        assert!(!render_only.matches(DrmNodeId::new(226, 1)));
     }
 }

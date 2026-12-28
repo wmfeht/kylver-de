@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use kylver_gpu::wgpu;
 
 // Suite 3: `SceneCompositor` Steady-State CPU Prepare + Encode (1920×1080)
 
@@ -139,10 +140,14 @@ fn seed_panels(panel_host: &mut MemfdPanelHost) {
         .encode_dirty_panels(&mut init_enc)
         .expect("encode initial bench panels");
     assert_eq!(encoded, 2);
+    let guards = panel_host.take_pending_submit_guards();
     panel_host
         .context()
         .queue()
         .submit(std::iter::once(init_enc.finish()));
+    for guard in guards {
+        guard.settle_submitted();
+    }
     drain_gpu(panel_host.context());
 }
 
@@ -277,11 +282,15 @@ impl SceneBench<'_> {
                 SceneLoadOp::Clear,
             )
             .expect("SceneCompositor::encode_pass");
+        let guards = self.compositor.take_pending_submit_guards();
         let cmd = encoder.finish();
         let enc_ns = t_enc.elapsed().as_nanos() as f64;
 
         let t_sub = Instant::now();
         ctx_ref.queue().submit(std::iter::once(cmd));
+        for guard in guards {
+            guard.settle_submitted();
+        }
         let sub_ns = t_sub.elapsed().as_nanos() as f64;
         (enc_ns, sub_ns)
     }

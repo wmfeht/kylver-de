@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use bytemuck::{Pod, Zeroable};
 use kylver_core::hdr::{decode_sdr_eotf_rgb, mul_mat3_vec3, rec709_to_bt2020_matrix};
 

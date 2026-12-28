@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{CaptureCropRect, VulkanHostContext, aligned_bytes_per_row};
+use crate::wgpu;
 
 pub(super) fn destination(
     ctx: &VulkanHostContext,

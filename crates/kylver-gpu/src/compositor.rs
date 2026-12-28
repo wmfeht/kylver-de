@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 mod color_matrix;
 mod draws;
 mod geometry;
@@ -247,6 +248,10 @@ impl SceneCompositor {
                 self.stats.color_matrix_passes_last_frame.saturating_add(1);
         }
         Ok(encoded)
+    }
+
+    pub fn take_pending_submit_guards(&mut self) -> Vec<rune::render::ExternalSubmitGuard> {
+        self.ssd.take_pending_submit_guards()
     }
 
     pub fn encode_scene_pass(

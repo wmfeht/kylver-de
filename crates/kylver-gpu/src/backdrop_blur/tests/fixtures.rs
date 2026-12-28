@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 pub(super) fn create_scene_texture(
     ctx: &VulkanHostContext,
     width: u32,

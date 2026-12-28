@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,

@@ -495,9 +495,16 @@ pub fn build_app(
 
     if install_tree_hook {
         let live_for_hook = Arc::new(live_state);
-        rune::tooling::set_tree_hook(move |tree: &mut Value| {
-            if let Value::Object(map) = tree {
-                map.insert("kylver".to_owned(), live_for_hook.snapshot_json());
+        rune::tooling::set_tree_hook(move |tree: &mut rune::rune_json::Value| {
+            if let rune::rune_json::Value::Object(entries) = tree
+                && let Ok(snapshot) =
+                    rune::rune_json::parse_owned(&live_for_hook.snapshot_json().to_string())
+            {
+                if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == "kylver") {
+                    *existing = snapshot;
+                } else {
+                    entries.push(("kylver".to_owned(), snapshot));
+                }
             }
         });
     }

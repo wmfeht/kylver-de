@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 
 impl DmabufPanelTarget {
     pub fn new(ctx: &VulkanHostContext, width: u32, height: u32) -> Result<Self, GpuError> {
@@ -203,29 +204,15 @@ fn export_panel_fd(
     Ok(fd)
 }
 
-#[expect(
-    unsafe_code,
-    reason = "transferring a bound Vulkan image to wgpu-hal requires unsafe calls"
-)]
 fn wrap_panel_texture(
     ctx: &VulkanHostContext,
     extent: wgpu::Extent3d,
     image_guard: &mut VkImageGuard<'_>,
     memory_guard: &mut VkMemoryGuard<'_>,
 ) -> Result<wgpu::Texture, GpuError> {
-    let hal_desc = wgpu_hal::TextureDescriptor {
-        label: Some("kylver-panel-dmabuf"),
-        size: extent,
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: OFFSCREEN_FORMAT,
-        usage: wgpu::TextureUses::COLOR_TARGET
-            | wgpu::TextureUses::COPY_SRC
-            | wgpu::TextureUses::RESOURCE,
-        memory_flags: wgpu_hal::MemoryFlags::empty(),
-        view_formats: Vec::new(),
-    };
+    let interop = ctx.interop().ok_or_else(|| {
+        GpuError::DmabufExport("Vulkan interop handles unavailable for panel texture".to_owned())
+    })?;
     let wgpu_desc = wgpu::TextureDescriptor {
         label: Some("kylver-panel-dmabuf"),
         size: extent,
@@ -238,46 +225,18 @@ fn wrap_panel_texture(
             | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     };
-
-    // SAFETY: `ctx.device()` is live and backed by Vulkan; we never destroy the guard's
-    // underlying `wgpu_hal::vulkan::Device`.
-    let hal_device_guard =
-        unsafe { ctx.device().as_hal::<wgpu_hal::api::Vulkan>() }.ok_or_else(|| {
-            GpuError::DmabufExport("wgpu device is not backed by wgpu-hal Vulkan".to_owned())
-        })?;
-
-    // Disarm RAII guards only after `as_hal` succeeds: the next two operations are infallible
-    // and transfer full ownership of `(vk_image, vk_memory)` to `wgpu-hal`.
     let owned_image = image_guard.disarm();
     let owned_memory = memory_guard.disarm();
-
-    // SAFETY:
-    // - `owned_image` and `owned_memory` were created on this exact Vulkan device and bound
-    //   together with `vk_format` (derived directly from `OFFSCREEN_FORMAT`) and usages
-    //   matching `hal_desc`.
-    // - Passing `None` for `drop_callback` and `TextureMemory::Dedicated(owned_memory)` hands
-    //   cleanup ownership of both `vk_image` and `vk_memory` to `wgpu-hal::vulkan::Device::destroy_texture`.
-    let hal_texture = unsafe {
-        hal_device_guard.texture_from_raw(
-            owned_image,
-            &hal_desc,
-            None,
-            wgpu_hal::vulkan::TextureMemory::Dedicated(owned_memory),
-        )
-    };
-    drop(hal_device_guard);
-
-    // SAFETY: `hal_texture` was just constructed on `ctx.device()` with `hal_desc` matching
-    // `wgpu_desc`, and the Vulkan image starts in `VK_IMAGE_LAYOUT_UNDEFINED` (`UNINITIALIZED`).
-    let texture = unsafe {
-        ctx.device()
-            .create_texture_from_hal::<wgpu_hal::api::Vulkan>(
-                hal_texture,
-                &wgpu_desc,
-                wgpu::TextureUses::UNINITIALIZED,
-            )
-    };
-    Ok(texture)
+    Ok(crate::device::external_image::wrap_external_vk_image(
+        ctx,
+        crate::device::external_image::ExternalVkImage {
+            drop_device: interop.device().clone(),
+            image: owned_image,
+            memories: vec![owned_memory],
+            desc: &wgpu_desc,
+            initial_layout: vk::ImageLayout::UNDEFINED,
+        },
+    ))
 }
 
 #[expect(
@@ -375,7 +334,7 @@ impl Drop for VkImageGuard<'_> {
     )]
     fn drop(&mut self) {
         if let Some(image) = self.image.take() {
-            // SAFETY: `image` was created on `self.device`, was never transferred to `wgpu-hal`,
+            // SAFETY: `image` was created on `self.device`, was never handed to Rune's backend,
             // and is not referenced by any submitted GPU command buffer.
             unsafe { self.device.destroy_image(image, None) };
         }
@@ -413,7 +372,7 @@ impl Drop for VkMemoryGuard<'_> {
     )]
     fn drop(&mut self) {
         if let Some(memory) = self.memory.take() {
-            // SAFETY: `memory` was allocated on `self.device`, was never transferred to `wgpu-hal`,
+            // SAFETY: `memory` was allocated on `self.device`, was never handed to Rune's backend,
             // and `VkImageGuard` (declared after this guard) has already destroyed any bound image.
             unsafe { self.device.free_memory(memory, None) };
         }

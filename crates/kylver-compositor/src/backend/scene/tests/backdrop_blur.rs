@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{
     io::{Seek as _, Write as _},
     os::fd::AsFd as _,

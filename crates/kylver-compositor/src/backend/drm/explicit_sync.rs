@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{collections::HashSet, os::fd::OwnedFd};
 
 use kylver_core::OutputId;

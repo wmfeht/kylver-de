@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 pub(super) struct PixelComparison<'a> {
     pub(super) size: (u32, u32),
     pub(super) rgba: &'a [u8],

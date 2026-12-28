@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use kylver_gpu::{GpuError, MemfdPanelHost};
 
 #[cfg(doc)]

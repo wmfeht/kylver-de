@@ -9,6 +9,7 @@ use crate::compositor::{
     readback_texture_rgba_f32,
 };
 use crate::format_table::{DRM_FORMAT_ABGR8888, fourcc_to_client_format};
+use crate::wgpu;
 use kylver_core::hdr::{
     Bt2390Range, GamutCompressionTarget, GamutMappingIntent, HlgDisplayRange, LuminanceRange,
     PQ_MAX_NITS, bt2020_to_oklab, bt2020_to_rec709_matrix, bt2390_eetf_nits_with_black,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{
     os::fd::{AsFd, OwnedFd},
     sync::Arc,

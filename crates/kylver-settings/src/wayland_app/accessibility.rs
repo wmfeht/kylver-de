@@ -164,7 +164,6 @@ mod private_qa {
 
     fn prepare_node(node: &mut Node) {
         node.clear_actions();
-        node.clear_child_actions();
         node.clear_custom_actions();
         if let Some(name) = node.label().and_then(shortened) {
             node.set_label(name);

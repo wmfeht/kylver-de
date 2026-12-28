@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::{OutputCoreState, OutputId, Rect};
+use kylver_gpu::wgpu;
 use kylver_gpu::{
     ExternalTextureRef, GpuError, OutputTransform, SceneCompositor, SceneFrame, SceneItem,
     SceneLoadOp, SceneQuad, SceneResources, SceneTextureKey, VulkanHostContext,

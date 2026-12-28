@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use ash::vk;
 
 pub use crate::dmabuf_bridge::{DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888};
@@ -317,6 +318,7 @@ impl ShmPixelFormat {
 
 #[cfg(test)]
 mod tests {
+    use crate::wgpu;
     use ash::vk;
 
     use super::{

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::wgpu;
 
 pub(super) fn sample_imported_texture_via_shader(
     ctx: &VulkanHostContext,

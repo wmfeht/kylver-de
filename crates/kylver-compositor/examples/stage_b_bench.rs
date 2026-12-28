@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 #[path = "stage_b_bench/blur.rs"]
 mod blur;
 #[path = "stage_b_bench/cpu.rs"]
@@ -244,6 +245,7 @@ fn panel_runtime(
     );
     runtime.set_font_smoothing(FontSmoothing::Off);
     runtime.set_transparent(true);
+    runtime.set_spatial_nodes_enabled(false);
     // Pre-warm digits 0..9 in the glyph atlas during setup so animations stay within rows < 256.
     for d in 0..10_u32 {
         runtime.state.tick = d * 11;

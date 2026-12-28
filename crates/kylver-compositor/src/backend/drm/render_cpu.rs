@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{sync::Arc, time::Instant};
 
 use kylver_gpu::{

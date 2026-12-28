@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use kylver_gpu::wgpu;
 
 #[test]
 fn drm_wgpu_maintenance_polls_once_per_active_tick_and_on_vblank_to_idle() {
@@ -31,7 +32,7 @@ fn drm_wgpu_maintenance_polls_once_per_active_tick_and_on_vblank_to_idle() {
     );
 
     // Turn 2: final VBlank arrives and desktop goes IDLE (no `prepare_drm_render_tick`).
-    // Post-turn maintenance MUST poll ONCE so the final frame's `wgpu-core` submission and
+    // Post-turn maintenance MUST poll ONCE so the final frame's GPU submission and
     // any dropped window/panel GPU textures are reclaimed immediately.
     maint.begin_turn();
     maint.mark_dirty(); // DrmEvent::VBlank fired for final frame
@@ -47,7 +48,7 @@ fn drm_wgpu_maintenance_polls_once_per_active_tick_and_on_vblank_to_idle() {
     assert_eq!(maint.poll_count(), 2);
 
     // Turn 4: idle turn where a background client disconnects and evicts buffers marks dirty
-    // and triggers exactly one non-blocking poll to free deferred `wgpu-core` drops.
+    // and triggers exactly one non-blocking poll to free deferred GPU drops.
     maint.begin_turn();
     maint.mark_dirty();
     assert!(maint.should_poll_post_turn(explicit_sync.in_flight_batch_count() > 0));

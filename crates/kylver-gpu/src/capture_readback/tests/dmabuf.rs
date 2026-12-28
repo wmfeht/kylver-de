@@ -2,6 +2,7 @@
 
 use super::super::validate_capture_dmabuf_desc;
 use super::{CaptureCropRect, GpuError};
+use crate::wgpu;
 
 pub(super) fn assert_capture_strides(
     dummy_file: &std::fs::File,

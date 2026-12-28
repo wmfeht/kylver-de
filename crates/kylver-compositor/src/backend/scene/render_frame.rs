@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::{collections::HashSet, time::Instant};
 
 use kylver_core::{OVERVIEW_FILTER_HUD_INSET, Rect};
@@ -527,7 +528,7 @@ impl StageBSceneHost {
             .collect();
         let active_dmabuf_count = active_dmabuf_textures.len();
         let submitted_command_buffers =
-            submit_stage_b_commands(ctx, encoder.finish(), &active_dmabuf_textures, hooks)?;
+            submit_stage_b_commands(ctx, encoder, &active_dmabuf_textures, hooks)?;
 
         Ok(StageBFrameReport {
             dirty_panels_encoded,
@@ -940,29 +941,75 @@ impl StageBSceneHost {
             );
         }
 
-        let encoder =
+        let mut encoder =
             panel_host
                 .context()
                 .device()
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("kylver-stage-b-frame-encoder"),
                 });
+        if let StageBSubmitHooks::Scanout(ref scanout) = req.hooks
+            && let Some(acquire_slot) = scanout.acquire_slot
+        {
+            let _ = kylver_gpu::record_scanout_acquire(
+                panel_host.context(),
+                &mut encoder,
+                acquire_slot,
+            );
+        }
+        let mut deco_updated = false;
+        let result =
+            self.prepare_and_submit_frame(state, panel_host, (encoder, req, &mut deco_updated));
+        self.settle_frame_submit_guards(panel_host, result.is_ok(), deco_updated);
+        result
+    }
+
+    fn prepare_and_submit_frame(
+        &mut self,
+        state: &mut KylverState,
+        panel_host: &mut MemfdPanelHost,
+        frame: (wgpu::CommandEncoder, FrameRenderRequest<'_>, &mut bool),
+    ) -> Result<StageBFrameReport, GpuError> {
+        let (encoder, req, deco_updated) = frame;
         let (prepared, encoder) = self.prepare_frame_scene(
             state,
             panel_host,
             (encoder, req.spec, req.options, req.is_offscreen_capture),
         )?;
-        let deco_updated = prepared.deco_updated;
-        let result =
-            self.encode_and_submit_prepared_frame(state, panel_host, (prepared, encoder, req));
-        if result.is_err() && deco_updated {
+        *deco_updated = prepared.deco_updated;
+        self.encode_and_submit_prepared_frame(state, panel_host, (prepared, encoder, req))
+    }
+
+    fn settle_frame_submit_guards(
+        &mut self,
+        panel_host: &mut MemfdPanelHost,
+        submitted: bool,
+        deco_updated: bool,
+    ) {
+        let panel_guards = panel_host.take_pending_submit_guards();
+        let deco_guards = self.decoration_host.take_batch_submit_guards();
+        let ssd_guards = self.compositor.take_pending_submit_guards();
+        if submitted {
+            for guard in panel_guards
+                .into_iter()
+                .chain(deco_guards)
+                .chain(ssd_guards)
+            {
+                guard.settle_submitted();
+            }
+            return;
+        }
+        let had_deco_guards = !deco_guards.is_empty();
+        drop(panel_guards);
+        drop(deco_guards);
+        drop(ssd_guards);
+        if deco_updated || had_deco_guards {
             // Decoration passes recorded into the unsubmitted encoder never ran on the GPU;
             // drop cached decoration keys/targets and reset staged glyph/FX state so the next
             // frame re-uploads and re-rasterizes them cleanly.
             self.clear_decorations();
             self.decoration_host.discard_unsubmitted_batch();
         }
-        result
     }
 
     fn encode_and_submit_prepared_frame(
@@ -978,15 +1025,6 @@ impl StageBSceneHost {
         let (prepared, mut encoder, mut req) = frame;
         let (drawn_dmabuf_ids, scene_passes, blur_stats, use_intermediate, dirty_panels) = self
             .encode_stage2_and_resolve((state, panel_host), (&mut encoder, &mut req), prepared)?;
-
-        if let StageBSubmitHooks::Scanout(ref scanout) = req.hooks
-            && (scanout.acquire_slot.is_some() || scanout.release_slot.is_some())
-            && let Some(target_tex) = req.target.texture
-        {
-            // Keep wgpu's tracker and VkImageLayout at COLOR_ATTACHMENT_OPTIMAL before any raw
-            // foreign-queue release barrier (no-op when already in COLOR_TARGET).
-            kylver_gpu::transition_texture_to_color_target(&mut encoder, target_tex);
-        }
 
         let report = self.finish_stage2_and_submit(
             (panel_host.context(), encoder),

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 mod barriers;
 mod import;
 #[cfg(test)]

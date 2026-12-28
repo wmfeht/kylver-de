@@ -1,16 +1,13 @@
 // SPDX-License-Identifier: MIT
 
-use super::super::reclaim::poll_wgpu_submission_nonblocking;
-use super::super::submission::{
-    StagedQueueSemaphoresGuard, SyncBatch, remove_unconsumed_wgpu_queue_semaphores,
-    stage_wgpu_queue_semaphores,
-};
-use super::{ExplicitSyncPool, SlotToken, VulkanHostContext, dummy_fd};
-use ash::vk;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+
+use super::super::reclaim::poll_wgpu_submission_nonblocking;
+use super::{ExplicitSyncPool, VulkanHostContext, dummy_fd};
+use crate::wgpu;
 
 pub(super) fn schedule_readback(
     ctx: &VulkanHostContext,
@@ -43,7 +40,6 @@ pub(super) fn schedule_readback(
 }
 
 pub(super) fn check_headless_retirement(pool: &mut ExplicitSyncPool, ctx: &VulkanHostContext) {
-    // Exercise real non-blocking wgpu::SubmissionIndex polling on the headless context.
     let submission = ctx.queue().submit(std::iter::empty());
     let acquire_2 = pool
         .import_acquire_sync_fd(dummy_fd("kylver-sync-fallback-retire"))
@@ -66,50 +62,92 @@ pub(super) fn check_headless_retirement(pool: &mut ExplicitSyncPool, ctx: &Vulka
     );
 }
 
-pub(super) fn check_staged_unwind(ctx: &VulkanHostContext) {
-    use ash::vk::Handle;
-    let mut pool = ExplicitSyncPool::with_max_pool_size(ctx, 2);
-    let dummy_wait = vk::Semaphore::from_raw(0x1111_2222);
-    let dummy_signal = vk::Semaphore::from_raw(0x3333_4444);
-    let wait_sems = vec![dummy_wait];
-    assert!(stage_wgpu_queue_semaphores(
-        ctx.queue(),
-        &[dummy_wait],
-        Some(dummy_signal),
-    ));
-    let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let batch = SyncBatch {
-            tokens: Vec::new(),
-            wait_sems,
-            signal: Some((
-                SlotToken {
-                    pool_id: 0,
-                    index: 0,
-                    generation: 0,
-                },
-                dummy_signal,
-            )),
-        };
-        let mut guard = StagedQueueSemaphoresGuard::new(&mut pool, ctx.queue(), &batch);
-        let _ = ctx.queue().submit(PanickingCmdIter);
-        guard.disarm();
-    }));
-    assert!(unwind_res.is_err(), "PanickingCmdIter must unwind");
+#[expect(
+    unsafe_code,
+    reason = "verifying Rune's Queue::submit_with_vk_sync pre-submit rejection requires unsafe call"
+)]
+pub(super) fn check_pre_submit_rejection_and_batch_count(ctx: &VulkanHostContext) {
+    let before = ctx.queue().submitted_batch_count();
+    let bad_wait = wgpu::VkExternalWait {
+        semaphore_raw: 0,
+        value: None,
+        stage_mask: ash::vk::PipelineStageFlags::ALL_COMMANDS.as_raw(),
+    };
+    // SAFETY: Passing a null semaphore handle exercises pre-submit validation before vkQueueSubmit.
+    let err = unsafe {
+        ctx.queue()
+            .submit_with_vk_sync(std::iter::empty(), &[bad_wait], &[], None)
+    }
+    .expect_err("null external wait semaphore must be rejected pre-submit");
+    assert!(matches!(err, wgpu::VkSubmitError::PreSubmitRejected(_)));
+    assert_eq!(
+        ctx.queue().submitted_batch_count(),
+        before,
+        "pre-submit rejection must not increment submitted_batch_count"
+    );
 
-    // Guard must already have removed both staged semaphores from `wgpu_hal::vulkan::Queue`.
-    let (still_wait, still_signal) =
-        remove_unconsumed_wgpu_queue_semaphores(ctx.queue(), &[dummy_wait], Some(dummy_signal));
-    assert_eq!(still_wait, vec![false]);
-    assert!(!still_signal);
-
-    // Real empty submit on the same queue must succeed cleanly with no lingering handles.
     let sub = ctx.queue().submit(std::iter::empty());
+    assert_eq!(ctx.queue().submitted_batch_count(), before + 1);
     ctx.device()
         .poll(wgpu::PollType::Wait {
             submission_index: Some(sub),
             timeout: None,
         })
-        .expect("queue submit after unwind cleanup must succeed");
+        .expect("empty queue submit after pre-submit rejection must succeed");
+}
+
+pub(super) fn check_intervening_upload_does_not_steal_wait(ctx: &VulkanHostContext) {
+    let mut pool = ExplicitSyncPool::with_max_pool_size(ctx, 4);
+    if !pool.is_explicit() {
+        return;
+    }
+
+    let rel_1 = pool.prepare_release_sync().expect("prepare release 1");
+    let res_1 = pool
+        .submit_wgpu_with_sync(ctx, std::iter::empty(), Vec::new(), Some(rel_1))
+        .expect("first sync-only submit");
+    let Some(sync_fd) = res_1.release_sync_fd else {
+        return;
+    };
+    let acq = pool
+        .import_acquire_sync_fd(sync_fd)
+        .expect("import acquire sync fd");
+    let rel_2 = pool.prepare_release_sync().expect("prepare release 2");
+
+    // Stage an intervening buffer write before `submit_wgpu_with_sync`; Rune must bind the
+    // external wait/signal strictly to the explicit batch without stealing it on upload flush.
+    let upload_buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("kylver-sync-intervening-upload"),
+        size: 256,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    ctx.queue().write_buffer(&upload_buf, 0, &[7u8; 256]);
+
+    let enc = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("kylver-sync-after-upload"),
+        });
+    let batches_before = ctx.queue().submitted_batch_count();
+    let res_2 = pool
+        .submit_wgpu_with_sync(ctx, [enc.finish()], vec![acq], Some(rel_2))
+        .expect("submit after intervening upload must succeed");
+    assert!(
+        ctx.queue().submitted_batch_count() > batches_before,
+        "submit_wgpu_with_sync must record a Vulkan batch"
+    );
+    drop(res_2.release_sync_fd);
+
+    ctx.device()
+        .poll(wgpu::PollType::Wait {
+            submission_index: Some(res_2.submission),
+            timeout: None,
+        })
+        .expect("wait for second explicit sync batch");
+    ctx.queue().wait_idle().expect("Queue::wait_idle");
+    let _ = pool.reclaim_completed(ctx);
+    pool.destroy();
 }
 
 pub(super) struct PanickingCmdIter;

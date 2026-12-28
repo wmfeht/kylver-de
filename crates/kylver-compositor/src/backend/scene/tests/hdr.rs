@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_core::hdr::identity_mat3;
+use kylver_gpu::wgpu;
 use kylver_gpu::{
     ALPHA_MODE_PREMULTIPLIED_ELECTRICAL, CaptureCropRect, INPUT_KIND_DESKTOP_CHROME_SDR,
     INPUT_KIND_PQ, OutputTargetEncoding, PhysicalRect, QuadColorUniforms,

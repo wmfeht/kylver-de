@@ -16,6 +16,7 @@ use crate::format_table::{
     DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB2101010,
     fourcc_to_client_format,
 };
+use crate::wgpu;
 use kylver_core::hdr::{decode_sdr_eotf_scalar, linear_to_pq};
 use kylver_tokens::hdr::SdrEotfMode;
 

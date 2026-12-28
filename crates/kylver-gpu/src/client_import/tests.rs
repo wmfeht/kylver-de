@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::os::fd::AsFd;
 use std::sync::mpsc;
 
@@ -230,7 +231,7 @@ fn foreign_queue_barrier_descriptors_and_noop_behavior() {
 #[test]
 #[expect(
     unsafe_code,
-    reason = "verifying wgpu CommandEncoder::as_hal_mut opens a non-null vk::CommandBuffer on a fresh encoder requires unsafe as_hal_mut and raw_handle"
+    reason = "verifying Rune CommandEncoder::with_raw_vk_cmd opens a non-null VkCommandBuffer on a fresh encoder requires unsafe FFI"
 )]
 fn foreign_queue_barriers_record_on_fresh_vulkan_encoder_and_deduplicate() {
     let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
@@ -238,27 +239,19 @@ fn foreign_queue_barriers_record_on_fresh_vulkan_encoder_and_deduplicate() {
         return;
     }
 
-    // Verify a brand-new wgpu::CommandEncoder yields a live non-null vk::CommandBuffer via
-    // `as_hal_mut` without needing any prior wgpu commands.
     let mut fresh_encoder = ctx
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("fresh-encoder-check"),
         });
-    let check_non_null = |hal_enc: Option<&mut wgpu_hal::vulkan::CommandEncoder>| -> bool {
-        let Some(hal_enc) = hal_enc else {
-            return false;
-        };
-        // SAFETY: `hal_enc` is open in recording state via `wgpu-core`'s `as_hal_mut`.
-        let cmd_buf = unsafe { hal_enc.raw_handle() };
-        cmd_buf != vk::CommandBuffer::null()
-    };
-    // SAFETY: `fresh_encoder` is open for recording on `ctx.device()`.
-    let opened_non_null =
-        unsafe { fresh_encoder.as_hal_mut::<wgpu_hal::api::Vulkan, _, _>(check_non_null) };
+    // SAFETY: `fresh_encoder` is open for recording on `ctx.device()` and we only inspect the handle.
+    let opened_non_null = unsafe {
+        fresh_encoder.with_raw_vk_cmd(|_dev, cmd| cmd != wgpu::vk::CommandBuffer::null())
+    }
+    .unwrap_or(false);
     assert!(
         opened_non_null,
-        "CommandEncoder::as_hal_mut must open a valid non-null vk::CommandBuffer on a fresh encoder"
+        "CommandEncoder::with_raw_vk_cmd must open a valid non-null VkCommandBuffer on a fresh encoder"
     );
     let _ = ctx.queue().submit(Some(fresh_encoder.finish()));
 

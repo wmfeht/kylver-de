@@ -138,14 +138,8 @@ impl VulkanSyncBackend {
         }
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "draining un-fenced in-flight batches during pool teardown requires unsafe ash::Device::device_wait_idle"
-    )]
-    fn device_wait_idle_for_teardown(&self) -> Result<(), vk::Result> {
-        // SAFETY: `self.device` is a live `VkDevice` handle owned by `VulkanHostContext` (which
-        // outlives `ExplicitSyncPool` per the drop-order invariant).
-        unsafe { self.device.device_wait_idle() }
+    fn wait_queue_idle_for_teardown(&self) -> Result<(), crate::wgpu::VkSubmitError> {
+        self.queue.wait_idle()
     }
 
     #[expect(
@@ -238,23 +232,6 @@ impl VulkanSyncBackend {
         }
     }
 
-    #[expect(
-        unsafe_code,
-        reason = "submitting explicit sync wait/signal semaphores and fences requires unsafe ash::Device::queue_submit"
-    )]
-    pub(super) fn queue_submit(
-        &self,
-        raw_queue: vk::Queue,
-        submits: &[vk::SubmitInfo<'_>],
-        fence: vk::Fence,
-    ) -> Result<(), GpuError> {
-        // SAFETY: `raw_queue` belongs to `self.device`, all semaphores in `submits` and `fence`
-        // are valid handles created on `self.device`, and callers externally synchronize queue
-        // submissions on the compositor render thread.
-        unsafe { self.device.queue_submit(raw_queue, submits, fence) }
-            .map_err(|err| sync_error("vkQueueSubmit", err))
-    }
-
     pub(super) fn destroy_slot(&mut self, index: usize) {
         if let Some(sem) = self.semaphores.get_mut(index).and_then(Option::take) {
             self.destroy_semaphore(sem);
@@ -276,8 +253,9 @@ impl VulkanSyncBackend {
                 self.destroy_fence(exported);
                 self.destroy_fence(completion);
             }
-            BatchCompletion::ExportedFenceUnfenced(exported) => {
-                self.destroy_fence(exported);
+            BatchCompletion::ExportedFenceUnfenced(fence)
+            | BatchCompletion::UnfencedFence(fence) => {
+                self.destroy_fence(fence);
             }
         }
         for entry in &batch.slots {
@@ -331,13 +309,15 @@ impl VulkanSyncBackend {
             .iter()
             .any(|batch| batch.completion.requires_device_wait())
         {
-            match self.device_wait_idle_for_teardown() {
-                Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => self.destroy_batches(batches),
+            match self.wait_queue_idle_for_teardown() {
+                Ok(()) | Err(crate::wgpu::VkSubmitError::DeviceLost { .. }) => {
+                    self.destroy_batches(batches);
+                }
                 Err(err) => {
                     warn!(
                         error = %err,
                         batch_count = batches.len(),
-                        "vkDeviceWaitIdle failed during ExplicitSyncPool teardown; skipping destruction of still-in-flight handles"
+                        "Queue::wait_idle failed during ExplicitSyncPool teardown; skipping destruction of still-in-flight handles"
                     );
                 }
             }
@@ -390,6 +370,7 @@ impl BatchCompletion {
             self,
             BatchCompletion::WgpuSubmission(_)
                 | BatchCompletion::ExportedFenceUnfenced(_)
+                | BatchCompletion::UnfencedFence(_)
                 | BatchCompletion::Unfenced
         )
     }
@@ -401,6 +382,7 @@ impl BatchCompletion {
             BatchCompletion::Immediate
             | BatchCompletion::WgpuSubmission(_)
             | BatchCompletion::ExportedFenceUnfenced(_)
+            | BatchCompletion::UnfencedFence(_)
             | BatchCompletion::Unfenced => None,
         }
     }

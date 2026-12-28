@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::wgpu;
 use std::os::fd::AsFd;
 
 use ash::vk;
@@ -9,7 +10,7 @@ use super::barriers::{
     build_scanout_acquire_barrier, build_scanout_release_barrier,
 };
 use super::render_tests::{
-    assert_rgb, clear_cpu_target, make_live_vulkan_test_scanout_slot, merged_clear, render_loopback,
+    assert_rgb, clear_cpu_target, make_live_vulkan_test_scanout_slot, render_loopback,
 };
 use super::{
     ScanoutContents, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSwapchain,
@@ -544,32 +545,32 @@ fn encode_composited_barriers_live_vulkan_records_merged_pre_and_post_encoders()
 
     if !ctx.supports_dmabuf_export() {
         // Software Vulkan (`llvmpipe`) executes QUEUE_FAMILY_IGNORED barriers live on regular
-        // Vulkan images: verify 3 merged command buffers ([pre, scene, post]) execute cleanly.
-        let pre_cmd = encode_composited_acquire_barriers(
-            &ctx,
-            Some(&slot),
-            &[&client_a, &client_a, &client_b],
-        );
+        // Vulkan images: verify acquire -> clear -> release in a single encoder executes cleanly.
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("kylver-test-merged-frame"),
+            });
         assert!(
-            pre_cmd.is_some(),
-            "merged pre-scene acquire encoder must be produced"
+            record_composited_acquire_barriers(
+                &ctx,
+                &mut enc,
+                Some(&slot),
+                &[&client_a, &client_a, &client_b],
+            ),
+            "merged pre-scene acquire barrier must be recorded"
         );
-
-        let scene_cmd = merged_clear(&ctx, &slot);
-
-        let post_cmd = encode_composited_release_barriers(
-            &ctx,
-            Some(&slot),
-            &[&client_a, &client_a, &client_b],
-        );
+        record_merged_clear(&mut enc, slot.view());
         assert!(
-            post_cmd.is_some(),
-            "merged post-scene release encoder must be produced"
+            record_composited_release_barriers(
+                &ctx,
+                &mut enc,
+                Some(&slot),
+                &[&client_a, &client_a, &client_b],
+            ),
+            "merged post-scene release barrier must be recorded"
         );
-
-        let cmds = [pre_cmd, Some(scene_cmd), post_cmd];
-        assert_eq!(cmds.iter().filter(|c| c.is_some()).count(), 3);
-        let sub = ctx.queue().submit(cmds.into_iter().flatten());
+        let sub = ctx.queue().submit([enc.finish()]);
         ctx.device()
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(sub),
@@ -811,6 +812,27 @@ fn scanout_slot_holds_defined_contents_only_after_a_release_is_encoded() {
     );
 }
 
+fn record_merged_clear(enc: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("kylver-test-merged-clear"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(wgpu::Color {
+                    r: 0.1,
+                    g: 0.5,
+                    b: 0.9,
+                    a: 1.0,
+                }),
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
+}
+
 fn wait_submission(ctx: &VulkanHostContext, sub: wgpu::SubmissionIndex, label: &str) {
     ctx.device()
         .poll(wgpu::PollType::Wait {
@@ -822,9 +844,7 @@ fn wait_submission(ctx: &VulkanHostContext, sub: wgpu::SubmissionIndex, label: &
 
 #[test]
 fn restore_color_target_bridges_sampling_and_copy_src_before_release_barrier() {
-    use super::barriers::{
-        encode_scanout_restore_color_target, transition_texture_to_color_target,
-    };
+    use super::barriers::transition_texture_to_color_target;
     use crate::compositor::readback_texture_rgba;
 
     let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
@@ -866,8 +886,11 @@ fn restore_color_target_bridges_sampling_and_copy_src_before_release_barrier() {
         }),
     );
     transition_texture_to_color_target(&mut enc1, slot.texture());
-    let rel1 = encode_scanout_release(&ctx, &slot).expect("frame 1 release");
-    let sub1 = ctx.queue().submit([acq1, enc1.finish(), rel1]);
+    assert!(
+        super::barriers::record_scanout_release(&ctx, &mut enc1, &slot),
+        "frame 1 release"
+    );
+    let sub1 = ctx.queue().submit([acq1, enc1.finish()]);
     wait_submission(&ctx, sub1, "wait frame 1");
     assert!(slot.has_defined_contents());
 
@@ -875,10 +898,8 @@ fn restore_color_target_bridges_sampling_and_copy_src_before_release_barrier() {
     let _sub2 = ctx.queue().submit([acq2]);
     let pixels = readback_texture_rgba(&ctx, slot.texture(), 8, 8).expect("capture readback");
     assert_rgb(&pixels, [255, 0, 0]);
-    let restore2 =
-        encode_scanout_restore_color_target(&ctx, &slot).expect("restore color target cmd");
     let rel2 = encode_scanout_release(&ctx, &slot).expect("frame 2 release");
-    let sub3 = ctx.queue().submit([restore2, rel2]);
+    let sub3 = ctx.queue().submit([rel2]);
     wait_submission(&ctx, sub3, "wait frame 2");
 
     let copy_only = ctx.device().create_texture(&wgpu::TextureDescriptor {

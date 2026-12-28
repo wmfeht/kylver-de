@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_gpu::wgpu;
 use std::collections::HashMap;
 
 use kylver_core::OutputId;
@@ -691,6 +692,7 @@ fn max_tiled_blur_px(ordered_windows: &[OrderedVisibleWindow]) -> Option<u32> {
 mod tests {
     use super::*;
     use crate::color_management::SurfaceTransferFunction;
+    use kylver_gpu::wgpu;
 
     #[test]
     fn active_wallpaper_draws_skips_near_zero_and_retains_newest_layers() {
