@@ -111,7 +111,7 @@ pub use panel_host::{
     DEFAULT_MAX_IDLE_RENDERERS, MemfdPanelHost, MemfdPanelSurface, PanelHostMemoryStats, PanelId,
     PanelTargetMode,
 };
-pub use plasma_border::PlasmaBorderDraw;
+pub use plasma_border::{BorderFxKind, PlasmaBorderDraw};
 pub use scanout_target::{
     ScanoutContents, ScanoutCpuFallback, ScanoutDmabufDesc, ScanoutModifierCaps, ScanoutSlot,
     ScanoutSwapchain, copy_packed_pixels_to_strided, encode_composited_acquire_barriers,

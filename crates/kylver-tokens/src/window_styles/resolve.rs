@@ -36,7 +36,7 @@ impl ResolvedBorderStyle {
     pub fn is_visible(&self) -> bool {
         self.enabled
             && self.opacity > 0.0
-            && (self.thickness > 0.0 || self.effect == BorderEffect::PlasmaLightning)
+            && (self.thickness > 0.0 || self.effect != BorderEffect::Solid)
     }
 }
 
@@ -105,8 +105,10 @@ impl ResolvedWindowStyle {
         }
         let px = self.border.thickness.round() as u32;
         let color = self.border.color_ref.short_label();
-        if self.border.effect == BorderEffect::PlasmaLightning {
-            return format!("Plasma · {color}");
+        match self.border.effect {
+            BorderEffect::PlasmaLightning => return format!("Plasma · {color}"),
+            BorderEffect::Fire => return format!("Fire · {color}"),
+            BorderEffect::Solid => {}
         }
         match self.border.edges {
             BorderEdges::All => format!("{px} px · {color}"),

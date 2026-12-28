@@ -266,6 +266,7 @@ fn build_shell_border_override(
             resolved.border.edges.widths(resolved.border.thickness)
         }
         kylver_tokens::BorderEffect::PlasmaLightning => [resolved.border.thickness.max(2.0); 4],
+        kylver_tokens::BorderEffect::Fire => [resolved.border.thickness.max(2.0), 0.0, 0.0, 0.0],
     };
     Some(ShellBorderSpec {
         widths,
@@ -310,7 +311,7 @@ fn resolve_border_layer(spec: &BorderLayerSpec, look: &KylverLook) -> ShellBorde
 
     let paint = match &spec.paint {
         BorderPaint::Solid(c) => ShellBorderPaint::Solid(apply_opacity(resolve_color_ref(c, look))),
-        BorderPaint::PlasmaLightning(p) => {
+        BorderPaint::PlasmaLightning(p) | BorderPaint::Fire(p) => {
             ShellBorderPaint::Solid(apply_opacity(resolve_color_ref(&p.color, look)))
         }
         BorderPaint::Gradient(g) => {
@@ -641,24 +642,30 @@ mod tests {
     }
 
     #[test]
-    fn plasma_lightning_border_inherits_uniform_two_px_floor_when_zero_thickness_or_single_edge() {
-        let mut tokens = SemanticTokens::dark_default();
-        tokens
-            .window_styles
-            .overrides
-            .for_state_mut(WindowStyleState::Focused)
-            .border = Some(kylver_tokens::BorderStyleOverride {
-            enabled: Some(true),
-            thickness: Some(0.0),
-            edges: Some(kylver_tokens::BorderEdges::Top),
-            effect: Some(kylver_tokens::BorderEffect::PlasmaLightning),
-            ..kylver_tokens::BorderStyleOverride::default()
-        });
-        let look = KylverLook::from_tokens(&tokens);
+    fn animated_border_effects_inherit_two_px_floor() {
+        let cases = [
+            (kylver_tokens::BorderEffect::PlasmaLightning, [2.0; 4]),
+            (kylver_tokens::BorderEffect::Fire, [2.0, 0.0, 0.0, 0.0]),
+        ];
         let default_spec = load_bundled_spec("kylver.default");
-        let chrome =
-            resolve_shell_decoration_chrome("kylver.default", &default_spec, &tokens, &look)
-                .expect("plasma shell chrome");
-        assert_eq!(chrome.border.expect("border").widths, [2.0; 4]);
+        for (effect, expected_widths) in cases {
+            let mut tokens = SemanticTokens::dark_default();
+            tokens
+                .window_styles
+                .overrides
+                .for_state_mut(WindowStyleState::Focused)
+                .border = Some(kylver_tokens::BorderStyleOverride {
+                enabled: Some(true),
+                thickness: Some(0.0),
+                edges: Some(kylver_tokens::BorderEdges::Top),
+                effect: Some(effect),
+                ..kylver_tokens::BorderStyleOverride::default()
+            });
+            let look = KylverLook::from_tokens(&tokens);
+            let chrome =
+                resolve_shell_decoration_chrome("kylver.default", &default_spec, &tokens, &look)
+                    .expect("animated effect shell chrome");
+            assert_eq!(chrome.border.expect("border").widths, expected_widths);
+        }
     }
 }

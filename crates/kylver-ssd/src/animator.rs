@@ -634,7 +634,10 @@ fn blend_border_paint(
         (
             ResolvedBorderPaint::PlasmaLightning { .. },
             ResolvedBorderPaint::PlasmaLightning { .. },
-        ) => blend_plasma_paint(a, b, t),
+        )
+        | (ResolvedBorderPaint::Fire { .. }, ResolvedBorderPaint::Fire { .. }) => {
+            blend_fx_paint(a, b, t)
+        }
         _ => (b.paint.clone(), fallback_opacity),
     }
 }
@@ -684,51 +687,72 @@ fn blend_gradient_paint(
     )
 }
 
-fn blend_plasma_paint(
+fn extract_fx_fields(paint: &ResolvedBorderPaint) -> Option<(Color, f32, f32, bool, bool)> {
+    match *paint {
+        ResolvedBorderPaint::PlasmaLightning {
+            color,
+            intensity,
+            speed,
+            is_light,
+        } => Some((color, intensity, speed, is_light, false)),
+        ResolvedBorderPaint::Fire {
+            color,
+            intensity,
+            speed,
+            is_light,
+        } => Some((color, intensity, speed, is_light, true)),
+        _ => None,
+    }
+}
+
+fn blend_fx_paint(
     a: &ResolvedBorderLayer,
     b: &ResolvedBorderLayer,
     t: f32,
 ) -> (ResolvedBorderPaint, f32) {
-    let (
-        ResolvedBorderPaint::PlasmaLightning {
-            color: ca,
-            intensity: ia,
-            speed: sa,
-            ..
-        },
-        ResolvedBorderPaint::PlasmaLightning {
-            color: cb,
-            intensity: ib,
-            speed: sb,
-            is_light,
-        },
-    ) = (&a.paint, &b.paint)
+    let (Some((ca, ia, sa, _, is_fire_a)), Some((cb, ib, sb, is_light, is_fire_b))) =
+        (extract_fx_fields(&a.paint), extract_fx_fields(&b.paint))
     else {
         return (
             b.paint.clone(),
             lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
         );
     };
+    if is_fire_a != is_fire_b {
+        return (
+            b.paint.clone(),
+            lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
+        );
+    }
     let blended = lerp_color_with_opacity(
         ColorOpacity {
-            color: *ca,
+            color: ca,
             opacity: a.opacity,
         },
         ColorOpacity {
-            color: *cb,
+            color: cb,
             opacity: b.opacity,
         },
         t,
     );
-    (
+    let intensity = lerp(ia, ib, t).max(0.0);
+    let speed = lerp(sa, sb, t).max(0.0);
+    let paint = if is_fire_b {
+        ResolvedBorderPaint::Fire {
+            color: blended.color,
+            intensity,
+            speed,
+            is_light,
+        }
+    } else {
         ResolvedBorderPaint::PlasmaLightning {
             color: blended.color,
-            intensity: lerp(*ia, *ib, t).max(0.0),
-            speed: lerp(*sa, *sb, t).max(0.0),
-            is_light: *is_light,
-        },
-        blended.opacity,
-    )
+            intensity,
+            speed,
+            is_light,
+        }
+    };
+    (paint, blended.opacity)
 }
 
 #[cfg(test)]

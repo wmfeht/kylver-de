@@ -285,16 +285,26 @@ fn border_edges_single_edge_roundtrips_resolves_and_resets() {
 }
 
 #[test]
-fn border_effect_plasma_lightning_roundtrips_resolves_and_resets() {
-    let resolved = verify_focused_border_roundtrip(
-        BorderStyleOverride {
-            effect: Some(BorderEffect::PlasmaLightning),
-            ..BorderStyleOverride::default()
-        },
-        WindowStyleField::BorderEffect,
-        "effect = \"plasma_lightning\"",
-        "Plasma · Accent",
-    );
-    assert_eq!(resolved.border.effect, BorderEffect::PlasmaLightning);
-    assert!(resolved.border.is_visible());
+fn border_effects_roundtrip_resolve_and_reset() {
+    let cases = [
+        (
+            BorderEffect::PlasmaLightning,
+            "effect = \"plasma_lightning\"",
+            "Plasma · Accent",
+        ),
+        (BorderEffect::Fire, "effect = \"fire\"", "Fire · Accent"),
+    ];
+    for (effect, expected_toml, expected_subtitle) in cases {
+        let resolved = verify_focused_border_roundtrip(
+            BorderStyleOverride {
+                effect: Some(effect),
+                ..BorderStyleOverride::default()
+            },
+            WindowStyleField::BorderEffect,
+            expected_toml,
+            expected_subtitle,
+        );
+        assert_eq!(resolved.border.effect, effect);
+        assert!(resolved.border.is_visible());
+    }
 }

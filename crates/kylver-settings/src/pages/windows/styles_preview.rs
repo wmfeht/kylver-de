@@ -7,6 +7,7 @@ use kylver_tokens::{
 };
 use rune::{Color, Cursor, El, Shadow, TextStyle, col, el, row, text};
 
+use super::styles_fire_preview::{FirePreviewSpec, apply_fire_preview_border};
 use super::styles_plasma_preview::{PlasmaPreviewSpec, apply_plasma_preview_border};
 
 use crate::controls::{
@@ -441,16 +442,30 @@ fn apply_preview_border(
     if !style.border.is_visible() {
         return frame;
     }
-    if style.border.effect == BorderEffect::PlasmaLightning {
-        return apply_plasma_preview_border(
-            frame,
-            PlasmaPreviewSpec {
-                win_size: (MINI_WIN_W, MINI_WIN_H),
-                radius,
-                border: &style.border,
-                is_light: look.is_light,
-            },
-        );
+    match style.border.effect {
+        BorderEffect::PlasmaLightning => {
+            return apply_plasma_preview_border(
+                frame,
+                PlasmaPreviewSpec {
+                    win_size: (MINI_WIN_W, MINI_WIN_H),
+                    radius,
+                    border: &style.border,
+                    is_light: look.is_light,
+                },
+            );
+        }
+        BorderEffect::Fire => {
+            return apply_fire_preview_border(
+                frame,
+                FirePreviewSpec {
+                    win_size: (MINI_WIN_W, MINI_WIN_H),
+                    radius,
+                    border: &style.border,
+                    is_light: look.is_light,
+                },
+            );
+        }
+        BorderEffect::Solid => {}
     }
     let border_color = to_rune_color(style.border.effective_rgba());
     let w = style.border.thickness;
