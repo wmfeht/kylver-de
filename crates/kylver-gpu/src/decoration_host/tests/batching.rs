@@ -2,8 +2,12 @@
 
 use kylver_core::WindowId;
 use rune::render::{Instance, KIND_EFFECT, NO_CLIP};
+use rune::{Env, FontSmoothing, Runtime};
 
-use super::{DecorationRenderHost, DecorationSurfaceId, rect_instance};
+use super::{
+    DecorationRenderHost, DecorationSurfaceId, LABEL_H, LABEL_W, LabelTestState,
+    count_bright_pixels, label_test_view, rect_instance,
+};
 use crate::device::VulkanHostContext;
 use crate::gradient_ring::GradientRingDraw;
 use crate::plasma_border::{BorderFxKind, PlasmaBorderDraw};
@@ -304,6 +308,102 @@ fn decoration_host_batches_multiple_plasma_border_passes_into_one_encoder() {
         assert!(
             r2 > b2,
             "pass 2 fire should stay red-dominant: r={r2} b={b2}"
+        );
+    }
+}
+
+fn build_test_label_runtime() -> Runtime<LabelTestState> {
+    let mut rt = Runtime::new(
+        LabelTestState {
+            text: "KYLVER BATCH".to_owned(),
+        },
+        label_test_view,
+        (LABEL_W as f32, LABEL_H as f32),
+        Env::new(true, 1.0),
+    );
+    rt.set_font_smoothing(FontSmoothing::Off);
+    let _ = rt.frame(0.0);
+    assert!(rt.text.atlas.rasterized() > 0);
+    rt
+}
+
+fn install_fresh_batch_encoder(ctx: &VulkanHostContext, host: &mut DecorationRenderHost) {
+    host.begin_frame();
+    let enc = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-deco-batch-retry"),
+        });
+    host.install_batch_encoder(enc);
+}
+
+#[test]
+fn decoration_host_discard_unsubmitted_batch_recovers_glyph_atlas_and_plasma_uniforms() {
+    let (ctx, mut host) = start_batched_host();
+    let rt = build_test_label_runtime();
+    let effect_inst = vec![effect_instance(
+        [4.0, 4.0, 120.0, 88.0],
+        kylver_core::PLASMA_EFFECT_MARK_BASE,
+    )];
+    let plasma = sample_plasma_draw(BorderFxKind::PlasmaLightning, [0.2, 0.6, 1.0, 1.0], 7);
+
+    // 1. Encode both a text label (glyph atlas upload) and a plasma border (FxRenderer globals)
+    //    into a batched encoder, then drop the encoder WITHOUT submitting it.
+    let _ = host
+        .render_window_label(
+            &ctx,
+            WindowId(50),
+            0xE001,
+            LABEL_W,
+            LABEL_H,
+            &rt.instances,
+            &rt.text.atlas,
+        )
+        .expect("encode unsubmitted label");
+    let _ = encode_plasma_pass(
+        &mut host,
+        &ctx,
+        (WindowId(51), 0xE002),
+        (&effect_inst, &plasma),
+    );
+    drop(host.take_batch_encoder().expect("unsubmitted encoder"));
+
+    // 2. Recover from the dropped batch and re-encode the exact same label + plasma passes.
+    host.discard_unsubmitted_batch();
+    install_fresh_batch_encoder(&ctx, &mut host);
+
+    let label_meta = host
+        .render_window_label(
+            &ctx,
+            WindowId(50),
+            0xE001,
+            LABEL_W,
+            LABEL_H,
+            &rt.instances,
+            &rt.text.atlas,
+        )
+        .expect("re-encode label after recovery");
+    let plasma_meta = encode_plasma_pass(
+        &mut host,
+        &ctx,
+        (WindowId(51), 0xE002),
+        (&effect_inst, &plasma),
+    );
+    submit_batched_encoder(&ctx, &mut host);
+
+    assert!(label_meta.rendered && plasma_meta.rendered);
+    let label_px = read_internal_deco_rgba(&ctx, &host, label_meta.surface_id);
+    let lit = count_bright_pixels(&label_px, label_meta.target_width, LABEL_W, LABEL_H);
+    assert!(
+        lit > 30,
+        "glyph atlas must re-upload after unsubmitted batch recovery, got {lit} bright px"
+    );
+    if ctx.device().limits().max_storage_buffers_per_shader_stage >= 2 {
+        let plasma_px = read_internal_deco_rgba(&ctx, &host, plasma_meta.surface_id);
+        let (r, b) = sum_rb_channels(&plasma_px);
+        assert!(
+            b > r && b > 0,
+            "plasma globals must re-upload after unsubmitted batch recovery: r={r} b={b}"
         );
     }
 }

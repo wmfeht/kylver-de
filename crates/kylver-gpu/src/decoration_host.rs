@@ -300,6 +300,14 @@ impl DecorationRenderHost {
         self.window_surfaces.clear();
     }
 
+    pub fn discard_unsubmitted_batch(&mut self) {
+        self.batch_encoder = None;
+        self.gradient_pipeline.begin_frame();
+        self.clear();
+        self.glyph_sync.invalidate();
+        self.plasma_pipeline.reset();
+    }
+
     pub fn prune_windows(&mut self, live: &HashSet<WindowId>) -> Vec<DecorationSurfaceId> {
         let mut removed = Vec::new();
         self.window_surfaces.retain(|&key, _| {

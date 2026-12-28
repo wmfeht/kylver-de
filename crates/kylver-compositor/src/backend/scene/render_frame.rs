@@ -957,9 +957,10 @@ impl StageBSceneHost {
             self.encode_and_submit_prepared_frame(state, panel_host, (prepared, encoder, req));
         if result.is_err() && deco_updated {
             // Decoration passes recorded into the unsubmitted encoder never ran on the GPU;
-            // drop cached decoration keys/targets so the next frame re-rasterizes them cleanly.
+            // drop cached decoration keys/targets and reset staged glyph/FX state so the next
+            // frame re-uploads and re-rasterizes them cleanly.
             self.clear_decorations();
-            self.decoration_host.clear();
+            self.decoration_host.discard_unsubmitted_batch();
         }
         result
     }

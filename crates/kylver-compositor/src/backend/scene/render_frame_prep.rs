@@ -591,8 +591,10 @@ impl StageBSceneHost {
         encoder: wgpu::CommandEncoder,
     ) -> (bool, wgpu::CommandEncoder) {
         let (ctx, ctx_gen) = ctx_and_gen;
+        let renders_before = self.decoration_host.render_count();
         self.decoration_host.install_batch_encoder(encoder);
         let updated = self.sync_window_decorations(ctx, ctx_gen, state);
+        let encoded_any = self.decoration_host.render_count() != renders_before;
         let encoder = self
             .decoration_host
             .take_batch_encoder()
@@ -602,7 +604,7 @@ impl StageBSceneHost {
                         label: Some("kylver-stage-b-frame-encoder"),
                     })
             });
-        (updated, encoder)
+        (updated || encoded_any, encoder)
     }
 
     pub(super) fn restore_prepared_scratch(
