@@ -136,19 +136,7 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-#[must_use]
-pub fn resolve_terminal_with_env(
-    dev_terminal_env: Option<&str>,
-    terminal_env: Option<&str>,
-    path_var: Option<&OsStr>,
-) -> Option<ResolvedTerminal> {
-    if let Some(terminal) = dev_terminal_env.and_then(configured_terminal) {
-        return Some(terminal);
-    }
-    if let Some(terminal) = terminal_env.and_then(configured_terminal) {
-        return Some(terminal);
-    }
-
+fn detect_terminal_on_path(path_var: Option<&OsStr>) -> Option<ResolvedTerminal> {
     let path_var = path_var?;
     for &(bin, flags) in FALLBACK_TERMINALS {
         if std::env::split_paths(path_var)
@@ -166,24 +154,60 @@ pub fn resolve_terminal_with_env(
 }
 
 #[must_use]
+pub fn resolve_terminal_with_config_and_env(
+    dev_terminal_env: Option<&str>,
+    configured_terminal_spec: Option<&str>,
+    terminal_env: Option<&str>,
+    path_var: Option<&OsStr>,
+) -> Option<ResolvedTerminal> {
+    if let Some(terminal) = dev_terminal_env.and_then(configured_terminal) {
+        return Some(terminal);
+    }
+    if let Some(terminal) = configured_terminal_spec.and_then(configured_terminal) {
+        return Some(terminal);
+    }
+    if let Some(terminal) = terminal_env.and_then(configured_terminal) {
+        return Some(terminal);
+    }
+    detect_terminal_on_path(path_var)
+}
+
+#[must_use]
+pub fn resolve_terminal_with_env(
+    dev_terminal_env: Option<&str>,
+    terminal_env: Option<&str>,
+    path_var: Option<&OsStr>,
+) -> Option<ResolvedTerminal> {
+    resolve_terminal_with_config_and_env(dev_terminal_env, None, terminal_env, path_var)
+}
+
+#[must_use]
+pub fn resolve_terminal_spec_with_config_and_env(
+    dev_terminal_env: Option<&str>,
+    configured_terminal_spec: Option<&str>,
+    terminal_env: Option<&str>,
+    path_var: Option<&OsStr>,
+) -> String {
+    for raw in [dev_terminal_env, configured_terminal_spec, terminal_env]
+        .into_iter()
+        .flatten()
+    {
+        if configured_terminal(raw).is_some() {
+            return raw.trim().to_owned();
+        }
+    }
+    detect_terminal_on_path(path_var)
+        .map(|term| term.program)
+        .unwrap_or_default()
+}
+
+#[must_use]
 pub fn resolve_terminal_spec_with_env(
     dev_terminal_env: Option<&str>,
     terminal_env: Option<&str>,
     path_var: Option<&OsStr>,
 ) -> String {
-    if let Some(raw) = dev_terminal_env
-        && configured_terminal(raw).is_some()
-    {
-        return raw.trim().to_owned();
-    }
-    if let Some(raw) = terminal_env
-        && configured_terminal(raw).is_some()
-    {
-        return raw.trim().to_owned();
-    }
-    resolve_terminal_with_env(None, None, path_var)
-        .map(|term| term.program)
-        .unwrap_or_default()
+    resolve_terminal_spec_with_config_and_env(dev_terminal_env, None, terminal_env, path_var)
 }
 
 fn with_terminal_env<T>(f: impl FnOnce(Option<&str>, Option<&str>, Option<&OsStr>) -> T) -> T {
@@ -199,12 +223,36 @@ fn with_terminal_env<T>(f: impl FnOnce(Option<&str>, Option<&str>, Option<&OsStr
 
 #[must_use]
 pub fn detect_terminal() -> Option<ResolvedTerminal> {
-    with_terminal_env(resolve_terminal_with_env)
+    detect_terminal_with_config(None)
+}
+
+#[must_use]
+pub fn detect_terminal_with_config(configured: Option<&str>) -> Option<ResolvedTerminal> {
+    with_terminal_env(|dev, term_env, path| {
+        resolve_terminal_with_config_and_env(dev, configured, term_env, path)
+    })
 }
 
 #[must_use]
 pub fn detect_terminal_spec() -> String {
-    with_terminal_env(resolve_terminal_spec_with_env)
+    detect_terminal_spec_with_config(None)
+}
+
+#[must_use]
+pub fn detect_terminal_spec_with_config(configured: Option<&str>) -> String {
+    with_terminal_env(|dev, term_env, path| {
+        resolve_terminal_spec_with_config_and_env(dev, configured, term_env, path)
+    })
+}
+
+#[must_use]
+pub fn detect_terminal_display_name(configured: Option<&str>) -> String {
+    let spec = detect_terminal_spec_with_config(configured);
+    if spec.is_empty() {
+        "Not found".to_owned()
+    } else {
+        spec
+    }
 }
 
 #[must_use]
@@ -214,7 +262,9 @@ pub fn missing_terminal_message() -> String {
         .map(|&(bin, _)| bin)
         .collect::<Vec<_>>()
         .join(", ");
-    format!("Install one of ({supported}) or set ${TERMINAL_ENV} or ${KYLVER_DEV_TERMINAL_ENV}.")
+    format!(
+        "Install one of ({supported}), configure [general].terminal in shell.toml, or set ${TERMINAL_ENV} or ${KYLVER_DEV_TERMINAL_ENV}."
+    )
 }
 
 #[cfg(test)]
@@ -310,6 +360,64 @@ mod tests {
             resolve_terminal_with_env(None, Some(""), Some(path)).expect("path fallback");
         assert_eq!(path_term.program, "foot");
         assert!(path_term.exec_args.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configured_terminal_precedence_sits_between_dev_and_terminal_env() {
+        let dir = make_temp_dir("configured-precedence");
+        write_bin(&dir, "foot", 0o755);
+        let path = dir.as_os_str();
+
+        let dev_wins = resolve_terminal_with_config_and_env(
+            Some("alacritty --class dev"),
+            Some("ghostty"),
+            Some("kitty"),
+            Some(path),
+        )
+        .expect("dev wins over configured");
+        assert_eq!(dev_wins.program, "alacritty");
+        assert_eq!(
+            resolve_terminal_spec_with_config_and_env(
+                Some("alacritty --class dev"),
+                Some("ghostty"),
+                Some("kitty"),
+                Some(path),
+            ),
+            "alacritty --class dev"
+        );
+
+        let configured_wins = resolve_terminal_with_config_and_env(
+            None,
+            Some("  ghostty --gtk-single-instance=false  "),
+            Some("kitty"),
+            Some(path),
+        )
+        .expect("configured wins over $TERMINAL and $PATH");
+        assert_eq!(configured_wins.program, "ghostty");
+        assert_eq!(
+            configured_wins.launch_args,
+            vec!["--gtk-single-instance=false"]
+        );
+        assert_eq!(
+            configured_wins.exec_args,
+            vec!["--gtk-single-instance=false", "-e"]
+        );
+        assert_eq!(
+            resolve_terminal_spec_with_config_and_env(
+                None,
+                Some("  ghostty --gtk-single-instance=false  "),
+                Some("kitty"),
+                Some(path),
+            ),
+            "ghostty --gtk-single-instance=false"
+        );
+
+        let blank_configured =
+            resolve_terminal_with_config_and_env(None, Some("   "), Some("kitty"), Some(path))
+                .expect("blank configured falls back to $TERMINAL");
+        assert_eq!(blank_configured.program, "kitty");
 
         let _ = fs::remove_dir_all(&dir);
     }

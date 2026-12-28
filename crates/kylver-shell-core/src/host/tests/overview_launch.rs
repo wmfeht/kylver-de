@@ -132,6 +132,7 @@ fn assert_scoped_launch_err(desktop_id: &str, program: &str, displays: &Displays
             program,
             args: &[],
             terminal: false,
+            configured_terminal: None,
         },
         displays,
     )

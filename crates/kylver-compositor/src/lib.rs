@@ -73,8 +73,8 @@ pub use shell_supervisor::{
     ShellOwnershipMode, ShellSupervisor, SupervisorPolicy, SupervisorPollOutcome, SupervisorStatus,
 };
 pub use stash::{
-    OverviewConfig, StashConfig, StashSuspendManager, StashWindowContext, UnitFreezer,
-    WorkspaceConfig,
+    OverviewConfig, StashConfig, StashSuspendManager, StashWindowContext, TerminalConfig,
+    UnitFreezer, WorkspaceConfig,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

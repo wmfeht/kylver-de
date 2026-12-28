@@ -183,10 +183,17 @@ impl KylverState {
         Some((parent_id, parent_z))
     }
 
-    pub(crate) fn is_elevated_dialog(&self, win_id: WindowId) -> bool {
-        self.modal_windows.contains(&win_id)
-            || self.has_cross_client_parent(win_id)
+    pub(crate) fn has_non_modal_dialog_parent(&self, win_id: WindowId) -> bool {
+        self.has_cross_client_parent(win_id)
             || (self.has_xdg_dialog_role(win_id) && self.modal_parent_window(win_id).is_some())
+    }
+
+    pub(crate) fn is_elevated_dialog(&self, win_id: WindowId) -> bool {
+        if self.modal_windows.contains(&win_id) {
+            return true;
+        }
+        self.core.window(win_id).is_some_and(|w| w.floating)
+            && self.has_non_modal_dialog_parent(win_id)
     }
 
     pub(crate) fn has_elevated_dialogs(&self) -> bool {
@@ -248,6 +255,65 @@ impl KylverState {
         for (dialog_id, parent_id) in dialog_links {
             self.core.set_dialog_parent(dialog_id, Some(parent_id));
         }
+    }
+
+    pub(super) fn sync_dialog_parents_after_floating_change(&mut self) {
+        let had_dialog_parents = self.core.has_dialog_parents();
+        if !had_dialog_parents
+            && !self
+                .windows
+                .keys()
+                .any(|&id| self.has_non_modal_dialog_parent(id))
+        {
+            return;
+        }
+        self.sync_core_modal_parents();
+        if had_dialog_parents {
+            self.exit_fullscreen_obstructing_newly_tiled_focus();
+        }
+    }
+
+    fn exit_fullscreen_obstructing_newly_tiled_focus(&mut self) {
+        if self.core.is_overview_active() || self.core.is_locked() {
+            return;
+        }
+        let Some((focused, key)) = self.newly_tiled_visible_focus_workspace() else {
+            return;
+        };
+        let obstructing: Vec<WindowId> = self
+            .core
+            .window_order()
+            .iter()
+            .filter_map(|&id| self.core.window(id))
+            .filter(|w| w.workspace_key() == key && w.id != focused && !w.stashed && w.fullscreen)
+            .map(|w| w.id)
+            .collect();
+        for fs_id in obstructing {
+            let effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::SetFullscreen {
+                    id: fs_id,
+                    fullscreen: false,
+                },
+                Some(&mut self.layout_registry),
+            );
+            self.execute_effects(effects);
+        }
+    }
+
+    fn newly_tiled_visible_focus_workspace(&self) -> Option<(WindowId, WorkspaceKey)> {
+        let focused = self.core.focused_window()?;
+        if self.is_elevated_dialog(focused) {
+            return None;
+        }
+        let win = self
+            .core
+            .window(focused)
+            .filter(|w| !w.floating && !w.stashed)?;
+        let key = win.workspace_key();
+        self.core
+            .is_workspace_key_visible(key)
+            .then_some((focused, key))
     }
 
     pub(super) fn modal_anchor_rect(&self, same_ws_parent: Option<WindowId>, usable: Rect) -> Rect {
@@ -326,12 +392,19 @@ impl KylverState {
         {
             self.apply_modal_presentation(id, &toplevel, was_focused);
         } else {
-            let is_pending = self.pending_toplevel_placement.contains_key(&id);
-            if self.has_cross_client_parent(id) || is_pending {
-                let _ = self.apply_auto_float_placement(id, is_pending);
-            }
+            self.maybe_auto_float_child(id);
         }
         self.reconcile_initial_maximize(id);
+    }
+
+    fn maybe_auto_float_child(&mut self, id: WindowId) {
+        let is_pending = self.pending_toplevel_placement.contains_key(&id);
+        if !is_pending && !self.has_non_modal_dialog_parent(id) {
+            return;
+        }
+        if self.apply_auto_float_placement(id, is_pending) {
+            self.sync_core_modal_parents();
+        }
     }
 
     fn position_modal(

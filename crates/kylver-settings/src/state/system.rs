@@ -101,6 +101,18 @@ impl SettingsState {
         );
     }
 
+    pub fn set_preferred_terminal(&mut self, terminal: Option<String>) {
+        let cleaned = terminal
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let edit_text = cleaned.clone().unwrap_or_default();
+        self.update_shell_config(|cfg| cfg.general.terminal = cleaned);
+        self.text_edits.insert(
+            "system-preferred-terminal".to_owned(),
+            TextEdit::new(edit_text),
+        );
+    }
+
     pub fn reload_all(&mut self) {
         let report = self.host.reload_all_report();
         let summary = report.summary_message();

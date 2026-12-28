@@ -59,17 +59,23 @@ pub const MAX_SCROLLBAR_HOVER_WIDTH: u32 = 24;
 pub struct GeneralConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminal: Option<String>,
 }
 
 impl GeneralConfig {
     #[must_use]
     pub fn normalized(mut self) -> Self {
-        self.editor = self
-            .editor
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty());
+        self.editor = normalize_optional_command(self.editor);
+        self.terminal = normalize_optional_command(self.terminal);
         self
     }
+}
+
+fn normalize_optional_command(value: Option<String>) -> Option<String> {
+    value
+        .map(|raw| raw.trim().to_owned())
+        .filter(|trimmed| !trimmed.is_empty())
 }
 
 fn normalize_ids(list: &mut Vec<String>, seen: &mut HashSet<String>) {
@@ -380,6 +386,15 @@ impl ShellConfig {
 
     pub fn save_diff_atomic(path: &Path, base: &Self, next: &Self) -> Result<(), ServiceError> {
         patch::save_shell_diff_atomic(path, base, next)
+    }
+
+    pub fn save_diff_atomic_layered(
+        path: &Path,
+        base: &Self,
+        next: &Self,
+        system_base: Option<&Self>,
+    ) -> Result<(), ServiceError> {
+        patch::save_shell_diff_atomic_layered(path, base, next, system_base)
     }
 
     #[must_use]

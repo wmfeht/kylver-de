@@ -139,3 +139,50 @@ fn live_host_partial_reload_reports_unreachable_shell() {
     assert!(summary.contains("shell"));
     assert!(summary.contains("unreachable"));
 }
+
+#[test]
+fn live_host_preferred_terminal_updates_diagnostics_and_clears_system_layer() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let paths = ServicePaths::in_dir(tmp.path());
+    let sys_cfg = paths.system_shell_configs[0].clone();
+    fs::create_dir_all(sys_cfg.parent().expect("sys parent")).expect("mkdir sys");
+    fs::write(&sys_cfg, "[general]\nterminal = \"foot\"\n").expect("write system shell.toml");
+
+    let host = LiveSettingsHost::with_service_paths(
+        paths.clone(),
+        None,
+        tmp.path().join("missing-compositor.sock"),
+        None,
+    );
+    assert_eq!(
+        host.shell_config().general.terminal.as_deref(),
+        Some("foot")
+    );
+    assert_eq!(host.diagnostics().detected_terminal, "foot");
+
+    // Clearing a system-layered default writes an empty tombstone so it does not snap back.
+    let mut cleared = host.shell_config();
+    cleared.general.terminal = None;
+    host.save_shell_config(&cleared)
+        .expect("save cleared terminal");
+    assert_eq!(host.shell_config().general.terminal, None);
+    let user_raw = fs::read_to_string(paths.shell_config.as_deref().expect("user shell.toml"))
+        .expect("read user shell.toml");
+    assert!(
+        user_raw.contains("terminal = \"\""),
+        "user shell.toml must persist empty tombstone when clearing system layer: {user_raw}"
+    );
+
+    // Custom override updates both detected_terminal and TUI detected_editor cleanly.
+    let mut custom = host.shell_config();
+    custom.general.editor = Some("nvim".to_owned());
+    custom.general.terminal = Some("ghostty --gtk-single-instance=false".to_owned());
+    host.save_shell_config(&custom)
+        .expect("save custom terminal");
+    let diag = host.diagnostics();
+    assert_eq!(
+        diag.detected_terminal,
+        "ghostty --gtk-single-instance=false"
+    );
+    assert_eq!(diag.detected_editor, "nvim (ghostty)");
+}

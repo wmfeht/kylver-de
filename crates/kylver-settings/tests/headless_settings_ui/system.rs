@@ -120,6 +120,22 @@ fn check_editor_fallback(state: &mut SettingsState) {
     state.set_preferred_editor(Some("   ".to_owned()));
     assert_eq!(state.shell_config.general.editor, None);
     assert_eq!(state.diagnostics.detected_editor, "nvim (foot)");
+
+    state.set_preferred_terminal(Some("  ghostty --gtk-single-instance=false  ".to_owned()));
+    assert_eq!(
+        state.shell_config.general.terminal.as_deref(),
+        Some("ghostty --gtk-single-instance=false")
+    );
+    assert_eq!(
+        state.diagnostics.detected_terminal,
+        "ghostty --gtk-single-instance=false"
+    );
+    assert_eq!(state.diagnostics.detected_editor, "nvim (ghostty)");
+
+    state.set_preferred_terminal(Some("   ".to_owned()));
+    assert_eq!(state.shell_config.general.terminal, None);
+    assert_eq!(state.diagnostics.detected_terminal, "foot");
+    assert_eq!(state.diagnostics.detected_editor, "nvim (foot)");
 }
 
 #[test]

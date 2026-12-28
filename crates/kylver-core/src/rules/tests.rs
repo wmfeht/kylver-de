@@ -332,7 +332,35 @@ fn dialog_and_modal_flags_filter_matches() {
 }
 
 #[test]
-fn protocol_signals_take_precedence_over_rules() {
+fn parentless_and_parented_xdg_dialog_signals_resolve_placement() {
+    let parentless_gtk_window = DialogSignals {
+        has_dialog_role: true,
+        ..DialogSignals::default()
+    };
+    assert!(!parentless_gtk_window.is_dialog());
+    assert_eq!(
+        resolve_initial_placement(parentless_gtk_window, None),
+        InitialPlacement::Tiled
+    );
+
+    let parented_dialog = DialogSignals {
+        has_dialog_role: true,
+        has_parent: true,
+        ..DialogSignals::default()
+    };
+    assert!(parented_dialog.is_dialog());
+    assert_eq!(
+        resolve_initial_placement(parented_dialog, None),
+        InitialPlacement::Float {
+            centered: true,
+            center_on_parent: true,
+            initial_size: None,
+        }
+    );
+}
+
+#[test]
+fn explicit_floating_false_overrides_heuristics_but_not_modal() {
     let deny_float = PlacementRuleSection {
         floating: Some(false),
         centered: Some(false),
@@ -349,7 +377,7 @@ fn protocol_signals_take_precedence_over_rules() {
     assert_eq!(
         resolve_initial_placement(
             DialogSignals {
-                cross_client_parent: true,
+                is_modal: true,
                 ..DialogSignals::default()
             },
             Some(&deny_float)
@@ -360,20 +388,36 @@ fn protocol_signals_take_precedence_over_rules() {
             initial_size: Some(Size::new(640, 480)),
         }
     );
-    assert_eq!(
-        resolve_initial_placement(
-            DialogSignals {
-                fixed_size: true,
-                ..DialogSignals::default()
-            },
-            None
-        ),
-        InitialPlacement::Float {
-            centered: true,
-            center_on_parent: true,
-            initial_size: None,
-        }
-    );
+
+    for heuristic in [
+        DialogSignals {
+            cross_client_parent: true,
+            ..DialogSignals::default()
+        },
+        DialogSignals {
+            has_dialog_role: true,
+            has_parent: true,
+            ..DialogSignals::default()
+        },
+        DialogSignals {
+            fixed_size: true,
+            ..DialogSignals::default()
+        },
+    ] {
+        assert_eq!(
+            resolve_initial_placement(heuristic, None),
+            InitialPlacement::Float {
+                centered: true,
+                center_on_parent: true,
+                initial_size: None,
+            }
+        );
+        assert_eq!(
+            resolve_initial_placement(heuristic, Some(&deny_float)),
+            InitialPlacement::Tiled
+        );
+    }
+
     assert_eq!(
         resolve_initial_placement(DialogSignals::default(), Some(&allow_float)),
         InitialPlacement::Float {

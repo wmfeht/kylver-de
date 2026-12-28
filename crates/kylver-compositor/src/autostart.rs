@@ -9,7 +9,9 @@ use std::{
     time::Duration,
 };
 
-use kylver_core::{ResolvedTerminal, detect_terminal, missing_terminal_message};
+use kylver_core::{
+    ResolvedTerminal, detect_terminal, detect_terminal_with_config, missing_terminal_message,
+};
 use kylver_tokens::paths::XdgEnv;
 use tracing::{debug, error, info, warn};
 
@@ -407,11 +409,16 @@ impl AutostartRunner {
         }
 
         let entries = discover_autostart_entries_from_env();
-        Self::launch_entries_if_not_systemd_managed(
+        let configured_terminal = crate::stash::TerminalConfig::load_default().terminal;
+        Self::launch_entries_with_hooks(
             entries,
             env,
-            false,
-            spawn_detached_autostart_entry,
+            LaunchHooks {
+                resolve_terminal: move || {
+                    detect_terminal_with_config(configured_terminal.as_deref())
+                },
+                spawn_fn: spawn_detached_autostart_entry,
+            },
         )
     }
 
@@ -1032,5 +1039,58 @@ mod tests {
         assert!(report.launched_immediate.is_empty());
         assert_eq!(report.failed, vec!["missing-term.desktop"]);
         assert!(spawned.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn runner_resolves_terminal_from_shell_toml_general_terminal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shell_toml = dir.path().join("shell.toml");
+        fs::write(
+            &shell_toml,
+            "[general]\nterminal = \"ghostty --title=Auto\"\n",
+        )
+        .expect("write shell.toml");
+        let term_cfg =
+            crate::stash::TerminalConfig::load_layered(std::slice::from_ref(&shell_toml));
+        let env = SessionEnv::for_compositor("wayland-0", None, "default", 24, []);
+        let entry = AutostartEntry {
+            id: "btop.desktop".to_owned(),
+            name: "btop".to_owned(),
+            source_path: "/tmp/btop.desktop".into(),
+            program: "btop".to_owned(),
+            args: vec!["--utf-force".to_owned()],
+            working_dir: None,
+            delay: Duration::ZERO,
+            terminal: true,
+        };
+        let captured = Arc::new(Mutex::new(Vec::<(String, Vec<String>)>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let report = AutostartRunner::launch_entries_with_hooks(
+            vec![entry],
+            &env,
+            LaunchHooks {
+                resolve_terminal: move || term_cfg.resolve(),
+                spawn_fn: move |item: &AutostartEntry, _: &SessionEnv| {
+                    captured_clone
+                        .lock()
+                        .expect("lock")
+                        .push((item.program.clone(), item.args.clone()));
+                    Ok(())
+                },
+            },
+        );
+        assert_eq!(report.launched_immediate, vec!["btop.desktop"]);
+        assert_eq!(
+            *captured.lock().expect("lock"),
+            vec![(
+                "ghostty".to_owned(),
+                vec![
+                    "--title=Auto".to_owned(),
+                    "-e".to_owned(),
+                    "btop".to_owned(),
+                    "--utf-force".to_owned(),
+                ],
+            )]
+        );
     }
 }

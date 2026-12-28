@@ -710,7 +710,10 @@ fn init_runtime(
     let reconciler = SpringReconciler::new(spring_config);
     let output_management = OutputManagementState::from_registry(outputs);
     let xwayland_output_space = XWaylandOutputSpace::from_registry(outputs);
+    #[cfg(test)]
     let terminal_cmd = kylver_core::detect_terminal_spec();
+    #[cfg(not(test))]
+    let terminal_cmd = crate::stash::TerminalConfig::load_default().resolve_spec();
     let start_time = Instant::now();
     RuntimeBundle {
         reconciler,

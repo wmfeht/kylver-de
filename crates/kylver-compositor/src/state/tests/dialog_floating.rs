@@ -16,6 +16,7 @@ use wayland_protocols::xdg::{
 
 use super::*;
 
+mod placement_rules;
 mod snap;
 
 #[derive(Default)]
@@ -390,6 +391,7 @@ fn non_modal_xdg_dialog_v1_floats_centered_without_modal_scrim_or_reflow() {
     let base_hist_before = toplevel_configure_len(&client, &base);
 
     let dlg_win = shell.window();
+    dlg_win.top.set_parent(Some(&base.top));
     let wm_dialog: XdgWmDialogV1 = client.bind(1);
     let dlg: XdgDialogV1 = wm_dialog.get_xdg_dialog(&dlg_win.top, &shell.qh, ());
     let dlg_id = client.map(&mut display, &mut state, &dlg_win);
@@ -406,10 +408,12 @@ fn non_modal_xdg_dialog_v1_floats_centered_without_modal_scrim_or_reflow() {
     assert!(state.has_xdg_dialog_role(dlg_id));
     assert!(!state.modal_windows.contains(&dlg_id));
 
-    let usable = Rect::new(0.0, 36.0, 1600.0, 864.0);
     let win = state.core.window(dlg_id).expect("dialog");
-    assert!(win.floating, "non-modal xdg_dialog_v1 must auto-float");
-    assert_centered_over(win.desired_pose.rect, usable, "non-modal dialog");
+    assert!(
+        win.floating,
+        "parented non-modal xdg_dialog_v1 must auto-float"
+    );
+    assert_centered_over(win.desired_pose.rect, base_rect_before, "non-modal dialog");
     assert_eq!(
         state
             .core

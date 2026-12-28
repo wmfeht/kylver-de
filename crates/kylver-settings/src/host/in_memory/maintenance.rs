@@ -109,6 +109,29 @@ pub(in crate::host) fn open_theme_in_editor(
 pub(in crate::host) fn diagnostics(host: &InMemorySettingsHost) -> SettingsDiagnostics {
     let g = host.lock();
     let root = PathBuf::from("/virtual/config/kylver");
+    let detected_terminal = g
+        .shell_config
+        .general
+        .terminal
+        .clone()
+        .unwrap_or_else(|| "foot".to_owned());
+    let terminal_label = kylver_services::launcher::actions::parse_exec_argv(&detected_terminal)
+        .into_iter()
+        .next()
+        .map(|program| {
+            Path::new(&program)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&program)
+                .to_owned()
+        })
+        .unwrap_or_else(|| detected_terminal.clone());
+    let detected_editor = g
+        .shell_config
+        .general
+        .editor
+        .clone()
+        .unwrap_or_else(|| format!("nvim ({terminal_label})"));
     SettingsDiagnostics {
         compositor_connected: true,
         socket_path: "/virtual/runtime/kylver-wayland-0.sock".to_owned(),
@@ -119,12 +142,8 @@ pub(in crate::host) fn diagnostics(host: &InMemorySettingsHost) -> SettingsDiagn
         stay_awake: g.stay_awake,
         portal_is_light: g.theme_snapshot.tokens.is_light,
         portal_accent_hex: g.theme_snapshot.tokens.surface.accent.to_hex_rgb(),
-        detected_editor: g
-            .shell_config
-            .general
-            .editor
-            .clone()
-            .unwrap_or_else(|| "nvim (foot)".to_owned()),
+        detected_editor,
+        detected_terminal,
         notifications_status: g.notifications_status.clone(),
         theme_path: root.join("theme.toml"),
         themes_dir: root.join("themes"),

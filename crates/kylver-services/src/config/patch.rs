@@ -32,14 +32,53 @@ pub(super) fn save_shell_diff_atomic(
     base: &ShellConfig,
     next: &ShellConfig,
 ) -> Result<(), ServiceError> {
-    let base_table = config_to_toml_table(&base.clone().normalized())?;
-    let next_table = config_to_toml_table(&next.clone().normalized())?;
+    save_shell_diff_atomic_layered(path, base, next, None)
+}
+
+pub(super) fn save_shell_diff_atomic_layered(
+    path: &Path,
+    base: &ShellConfig,
+    next: &ShellConfig,
+    system_base: Option<&ShellConfig>,
+) -> Result<(), ServiceError> {
+    let base_norm = base.clone().normalized();
+    let next_norm = next.clone().normalized();
+    let mut base_table = config_to_toml_table(&base_norm)?;
+    let mut next_table = config_to_toml_table(&next_norm)?;
+    if let Some(sys) = system_base {
+        let sys_general = sys.general.clone().normalized();
+        apply_general_clear_tombstones(&mut base_table, &base_norm.general, &sys_general);
+        apply_general_clear_tombstones(&mut next_table, &next_norm.general, &sys_general);
+    }
     update_shell_toml_atomic(path, |doc, existing| {
         if let Some(raw) = existing {
             let _ = parse_canonical_shell_config(raw)?;
         }
         Ok(apply_document_diff(doc, &base_table, &next_table))
     })
+}
+
+fn apply_general_clear_tombstones(
+    next_table: &mut toml::Table,
+    next_general: &super::GeneralConfig,
+    system_general: &super::GeneralConfig,
+) {
+    let clear_editor = system_general.editor.is_some() && next_general.editor.is_none();
+    let clear_terminal = system_general.terminal.is_some() && next_general.terminal.is_none();
+    if !clear_editor && !clear_terminal {
+        return;
+    }
+    let general_entry = next_table
+        .entry("general")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if let toml::Value::Table(general_table) = general_entry {
+        if clear_editor {
+            general_table.insert("editor".to_owned(), toml::Value::String(String::new()));
+        }
+        if clear_terminal {
+            general_table.insert("terminal".to_owned(), toml::Value::String(String::new()));
+        }
+    }
 }
 
 fn apply_document_diff(doc: &mut DocumentMut, base: &toml::Table, next: &toml::Table) -> bool {

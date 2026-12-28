@@ -176,12 +176,21 @@ impl KylverState {
         is_modal: bool,
         raw_hints: WindowSizeHints,
     ) -> DialogSignals {
+        let wl_id = surface.wl_surface().id();
+        let has_parent = surface.parent().is_some_and(|parent| {
+            let parent_id = parent.id();
+            parent_id != wl_id
+                && (self
+                    .surface_to_window
+                    .get(&parent_id)
+                    .is_some_and(|&pid| self.core.window(pid).is_some())
+                    || self.unmapped_wayland_toplevels.contains_key(&parent_id))
+        });
         DialogSignals {
             cross_client_parent: surface_has_cross_client_parent(surface),
+            has_parent,
             is_modal,
-            has_dialog_role: self
-                .xdg_dialog_surfaces
-                .contains(&surface.wl_surface().id()),
+            has_dialog_role: self.xdg_dialog_surfaces.contains(&wl_id),
             fixed_size: raw_hints.is_fixed_size(),
         }
     }
@@ -190,6 +199,7 @@ impl KylverState {
     pub(super) fn window_dialog_signals(&self, id: WindowId) -> DialogSignals {
         DialogSignals {
             cross_client_parent: self.has_cross_client_parent(id),
+            has_parent: self.modal_parent_window(id).is_some(),
             is_modal: self.modal_windows.contains(&id),
             has_dialog_role: self.has_xdg_dialog_role(id),
             fixed_size: self.window_has_fixed_size_hints(id),

@@ -29,6 +29,7 @@ fn system_diagnostics_disclosures_collapse_by_default_and_expand_on_search() {
         &rt,
         &[
             "settings-row-system-preferred-editor",
+            "settings-row-system-preferred-terminal",
             "about-reload-all",
             "about-reset-defaults",
             "settings-disclosure-system-config-paths",
@@ -475,6 +476,92 @@ fn issue_630_preferred_editor_radii_and_contrast_across_presets() {
             );
         }
     }
+}
+
+#[test]
+fn issue_734_preferred_terminal_override_clear_search_and_responsive_layout() {
+    const TERMINAL_HELP: &str = "Leave blank to use $TERMINAL, then installed terminals on $PATH.";
+    const LONG_TERM_CMD: &str = "ghostty --gtk-single-instance=false --window-decoration=auto";
+
+    for (vp_label, size) in [("1440x900", (1440.0, 900.0)), ("620x560", (620.0, 560.0))] {
+        let (_host, mut rt) = open_page_at_size(SettingsPage::System, size);
+        let ctx = format!("{vp_label}/terminal-empty");
+        step_expect_frame(&mut rt, &ctx);
+        assert_rendered_text(&rt, "Detected: foot");
+        assert_rendered_text(&rt, TERMINAL_HELP);
+        assert!(!has_element_key(&rt, "system-preferred-terminal-clear"));
+
+        let _ = rt.update_state(|s, _| {
+            s.set_preferred_terminal(Some(LONG_TERM_CMD.to_owned()));
+            true
+        });
+        let custom_ctx = format!("{vp_label}/terminal-custom");
+        settle_frame(&mut rt, &custom_ctx);
+        assert_rendered_text(&rt, &format!("Detected: {LONG_TERM_CMD}"));
+        assert!(has_element_key(&rt, "system-preferred-terminal-clear"));
+        assert!(has_element_key(
+            &rt,
+            "settings-override-dot-system-preferred-terminal"
+        ));
+
+        let row = element_rect(&rt, "settings-row-system-preferred-terminal", &custom_ctx);
+        let frame = element_rect(
+            &rt,
+            "settings-text-system-preferred-terminal-frame",
+            &custom_ctx,
+        );
+        assert!(
+            frame[0] >= row[0] - 0.5 && frame[0] + frame[2] <= row[0] + row[2] + 0.5,
+            "{custom_ctx}: terminal input must stay inside row bounds"
+        );
+
+        let _ = rt.update_state(|_, tx| {
+            tx.scroll_into_view_in("settings-page-scroll", "system-preferred-terminal-clear");
+            true
+        });
+        settle_frame(&mut rt, &format!("{custom_ctx} scroll clear into view"));
+        click_control(&mut rt, "system-preferred-terminal-clear", &custom_ctx);
+        assert!(rt.inspect_state(|s| s.shell_config.general.terminal.is_none()));
+        assert_rendered_text(&rt, "Detected: foot");
+        assert!(!has_element_key(&rt, "system-preferred-terminal-clear"));
+    }
+
+    assert_terminal_search_matches();
+}
+
+fn assert_terminal_search_matches() {
+    let (_host, mut state_rt) = open_page(SettingsPage::System);
+    let state =
+        state_rt.inspect_state(|s| SettingsState::new(Arc::clone(&s.host), SettingsPage::System));
+    assert!(pages::system::matches_search(&state, "terminal"));
+    let results = kylver_settings::search_results::collect_search_results(
+        &state,
+        &kylver_settings::search::SearchQuery::parse("terminal"),
+    );
+    let hit = results
+        .iter()
+        .find(|item| item.id == "system-preferred-terminal")
+        .expect("global search must surface direct Preferred terminal hit");
+    assert!(!hit.is_fallback);
+    assert_eq!(hit.page, SettingsPage::System);
+    assert_eq!(hit.focus_key, "settings-text-system-preferred-terminal");
+    let mut rt = CpuPanelRuntime::new(
+        kylver_settings::APP_ID,
+        state,
+        system_page_view,
+        (SETTINGS_WIDTH, SETTINGS_HEIGHT),
+        1.0,
+    )
+    .expect("create system page runtime for terminal search");
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("terminal".to_owned());
+        true
+    });
+    step_expect_frame(&mut rt, "search preferred terminal");
+    assert!(has_element_key(
+        &rt,
+        "settings-row-system-preferred-terminal"
+    ));
 }
 
 fn composite_over(fg: rune::Color, bg: rune::Color) -> rune::Color {

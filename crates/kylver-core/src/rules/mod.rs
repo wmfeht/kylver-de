@@ -47,6 +47,7 @@ pub struct ResolvedWindowRules<'a> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DialogSignals {
     pub cross_client_parent: bool,
+    pub has_parent: bool,
     pub is_modal: bool,
     pub has_dialog_role: bool,
     pub fixed_size: bool,
@@ -55,7 +56,10 @@ pub struct DialogSignals {
 impl DialogSignals {
     #[must_use]
     pub const fn is_dialog(self) -> bool {
-        self.cross_client_parent || self.is_modal || self.has_dialog_role || self.fixed_size
+        self.cross_client_parent
+            || self.is_modal
+            || (self.has_dialog_role && self.has_parent)
+            || self.fixed_size
     }
 }
 
@@ -236,14 +240,25 @@ pub fn resolve_initial_placement(
     placement_rule: Option<&PlacementRuleSection>,
 ) -> InitialPlacement {
     let initial_size = rule_initial_size(placement_rule);
-    if signals.is_dialog() {
+    if signals.is_modal {
         return InitialPlacement::Float {
             centered: true,
             center_on_parent: true,
             initial_size,
         };
     }
-    if placement_rule.and_then(|r| r.floating) == Some(true) {
+    if let Some(floating) = placement_rule.and_then(|r| r.floating) {
+        if !floating {
+            return InitialPlacement::Tiled;
+        }
+        let centered = placement_rule.and_then(|r| r.centered).unwrap_or(true);
+        return InitialPlacement::Float {
+            centered,
+            center_on_parent: centered,
+            initial_size,
+        };
+    }
+    if signals.is_dialog() {
         let centered = placement_rule.and_then(|r| r.centered).unwrap_or(true);
         return InitialPlacement::Float {
             centered,

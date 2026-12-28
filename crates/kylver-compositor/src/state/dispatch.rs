@@ -37,6 +37,7 @@ struct DispatchContext {
     skip_tab_badge_refresh: bool,
     should_broadcast: bool,
     post_sync_size_hints: bool,
+    sync_dialog_parents: bool,
     prev_workspace_layouts: Option<BTreeMap<WorkspaceKey, String>>,
     persist_target_output: Option<OutputId>,
     post_sync_key: WorkspaceKey,
@@ -46,6 +47,19 @@ struct DispatchContext {
     ending_resize_grab: Option<(WindowId, ContentResizeAnchor)>,
     clear_anchor: ClearResizeAnchor,
     removed_window_id: Option<WindowId>,
+}
+
+fn action_may_change_floating(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::ToggleFloating { .. }
+            | Action::ToggleFocusedFloating
+            | Action::SetFloatingRect { .. }
+            | Action::BeginMove { .. }
+            | Action::BeginResize { .. }
+            | Action::UpdateGrab { .. }
+            | Action::EndGrab
+    )
 }
 
 fn action_mutates_metadata_revision(action: &Action) -> bool {
@@ -478,6 +492,7 @@ impl KylverState {
             skip_tab_badge_refresh: action_skips_tab_badge_refresh(action),
             should_broadcast: action_should_broadcast(action),
             post_sync_size_hints: action_needs_post_size_hints_sync(action),
+            sync_dialog_parents: action_may_change_floating(action),
             prev_workspace_layouts: snap
                 .persist_layout_change
                 .then(|| self.core.all_workspace_layouts().clone()),
@@ -682,6 +697,13 @@ impl KylverState {
         if let Some(removed_id) = ctx.removed_window_id {
             self.handle_post_dispatch_window_removed(removed_id);
         }
+        if ctx.sync_dialog_parents {
+            self.sync_dialog_parents_after_floating_change();
+        }
+        self.mark_post_dispatch_capture_damage();
+    }
+
+    fn mark_post_dispatch_capture_damage(&mut self) {
         if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
             self.image_capture.mark_all_content_dirty();
             self.sync_image_copy_constraints();

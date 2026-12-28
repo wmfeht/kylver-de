@@ -42,7 +42,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/runtime"
 chmod 700 "$tmp/runtime"
-env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET \
+env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET -u TERMINAL -u KYLVER_DEV_TERMINAL \
   WAYLAND_DISPLAY=kylver-test-no-wayland \
   DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-test-no-bus \
   NO_AT_BRIDGE=1 \
@@ -73,7 +73,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/runtime"
 chmod 700 "$tmp/runtime"
-env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET \
+env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET -u TERMINAL -u KYLVER_DEV_TERMINAL \
   WAYLAND_DISPLAY=kylver-test-no-wayland \
   DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-test-no-bus \
   NO_AT_BRIDGE=1 \
@@ -292,7 +292,7 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/runtime"
 chmod 700 "$tmp/runtime"
-env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET \
+env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u KYLVER_SOCKET -u TERMINAL -u KYLVER_DEV_TERMINAL \
   WAYLAND_DISPLAY=kylver-test-no-wayland \
   DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/kylver-test-no-bus \
   NO_AT_BRIDGE=1 \

@@ -297,9 +297,11 @@ impl Dispatch<XdgWmDialogV1, ()> for KylverState {
         );
         if !had_dialog && let Some(wl_id) = dialog_target {
             state.xdg_dialog_surfaces.insert(wl_id.clone());
-            if let Some(&win_id) = state.surface_to_window.get(&wl_id) {
-                state.sync_core_modal_parents();
+            if let Some(&win_id) = state.surface_to_window.get(&wl_id)
+                && state.has_non_modal_dialog_parent(win_id)
+            {
                 let _ = state.apply_auto_float_placement(win_id, true);
+                state.sync_core_modal_parents();
             }
         }
     }

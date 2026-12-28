@@ -3,6 +3,8 @@
 mod diagnostics;
 mod reset;
 
+use std::borrow::Cow;
+
 use kylver_kit::{IconName, KylverLook};
 use rune::{Color, El, Span, col, el, row, text};
 
@@ -13,12 +15,13 @@ use crate::controls::{
 };
 use crate::host::{ExtensionHealth, ReloadAllReport, ReloadStatus};
 use crate::search::{SearchMeta, SearchQuery};
-use crate::state::SettingsState;
+use crate::search_results::{HitSpec, SearchResult};
+use crate::state::{SettingsPage, SettingsState};
 
 pub use diagnostics::{format_session_env_value, read_session_environment};
 pub(crate) use reset::reset_confirmation_modal;
 
-pub const SEARCH_KEYWORDS: &str = "system diagnostics about integrations editor visual xdg-open compositor ipc socket connected offline portal desktop dark light accent session wayland env advanced environment version kylver smithay vulkan wgpu rune memfd luau extensions active configured unavailable disabled error errors paths theme.toml themes shell.toml input.toml keybinds.toml layouts.toml pins.toml hdr.toml workflows layouts decorations shortcut kylverctl reload all retry reset defaults maintenance";
+pub const SEARCH_KEYWORDS: &str = "system diagnostics about integrations editor terminal emulator foot ghostty kitty alacritty wezterm visual xdg-open compositor ipc socket connected offline portal desktop dark light accent session wayland env advanced environment version kylver smithay vulkan wgpu rune memfd luau extensions active configured unavailable disabled error errors paths theme.toml themes shell.toml input.toml keybinds.toml layouts.toml pins.toml hdr.toml workflows layouts decorations shortcut kylverctl reload all retry reset defaults maintenance";
 
 const IDENTITY_META: SearchMeta = SearchMeta::new(
     "about-identity-card",
@@ -50,6 +53,12 @@ const PREFERRED_EDITOR_META: SearchMeta = SearchMeta::new(
     "Preferred text editor",
     "Command used when opening .toml or .luau files from Settings. Leave blank for automatic detection.",
     "system integrations preferred text editor visual xdg-open code nvim zed detected",
+);
+const PREFERRED_TERMINAL_META: SearchMeta = SearchMeta::new(
+    "system-preferred-terminal",
+    "Preferred terminal",
+    "Terminal emulator used for shortcuts, Terminal=true apps, and TUI editors. Leave blank for automatic detection.",
+    "system integrations preferred terminal emulator foot ghostty kitty alacritty wezterm detected",
 );
 const RELOAD_ALL_META: SearchMeta = SearchMeta::new(
     "about-reload-all",
@@ -92,14 +101,55 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         return true;
     }
     let ext_meta = ext_diag_meta(&ExtensionHealthCounts::from_extensions(&state.extensions));
-    let diag = &state.diagnostics;
-    IDENTITY_META.matches(query)
-        || ext_meta.matches(query)
-        || RUNTIME_DIAG_META.matches(query)
-        || PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor])
-        || RELOAD_ALL_META.matches(query)
-        || reset::RESET_DEFAULTS_META.matches(query)
+    let static_metas = [
+        IDENTITY_META,
+        ext_meta,
+        RUNTIME_DIAG_META,
+        RELOAD_ALL_META,
+        reset::RESET_DEFAULTS_META,
+    ];
+    static_metas.iter().any(|meta| meta.matches(query))
+        || matches_preferred_apps(&state.diagnostics, query)
         || diagnostics::matches_query(state, query)
+}
+
+fn matches_preferred_apps(diag: &crate::host::SettingsDiagnostics, query: &SearchQuery) -> bool {
+    PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor])
+        || PREFERRED_TERMINAL_META.matches_with(query, &[&diag.detected_terminal])
+}
+
+#[must_use]
+pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResult> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let diag = &state.diagnostics;
+    let mut hits = Vec::new();
+    if PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor]) {
+        hits.push(preferred_command_hit(
+            PREFERRED_EDITOR_META,
+            &diag.detected_editor,
+        ));
+    }
+    if PREFERRED_TERMINAL_META.matches_with(query, &[&diag.detected_terminal]) {
+        hits.push(preferred_command_hit(
+            PREFERRED_TERMINAL_META,
+            &diag.detected_terminal,
+        ));
+    }
+    hits
+}
+
+fn preferred_command_hit(meta: SearchMeta, detected: &str) -> SearchResult {
+    SearchResult::from_spec(HitSpec {
+        id: meta.id.to_owned(),
+        page: SettingsPage::System,
+        destination: Cow::Borrowed("System \u{00B7} Defaults"),
+        title: meta.label.to_owned(),
+        current_value: detected.to_owned(),
+        scroll_key: format!("settings-row-{}", meta.id),
+        focus_key: format!("settings-text-{}", meta.id),
+    })
 }
 
 #[must_use]
@@ -120,7 +170,7 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         out.push(card);
     }
     if let Some(card) = editor_reload_section(state, look, &query) {
-        out.push(section_heading(look, "EDITOR & RELOAD", first));
+        out.push(section_heading(look, "DEFAULTS & RELOAD", first));
         first = false;
         out.push(card);
     }
@@ -333,6 +383,9 @@ fn editor_reload_section(
     if PREFERRED_EDITOR_META.matches_with(query, &[&diag.detected_editor]) {
         rows.push(Some(preferred_editor_row(state)));
     }
+    if PREFERRED_TERMINAL_META.matches_with(query, &[&diag.detected_terminal]) {
+        rows.push(Some(preferred_terminal_row(state)));
+    }
     if RELOAD_ALL_META.matches(query) {
         rows.push(Some(reload_row(look)));
         if let Some(report) = &state.last_reload_report
@@ -346,6 +399,20 @@ fn editor_reload_section(
 
 const PREFERRED_EDITOR_HELP: &str = "Leave blank to use $VISUAL, then $EDITOR, then xdg-open.";
 const PREFERRED_EDITOR_HELP_TOKENS: [&str; 3] = ["$VISUAL", "$EDITOR", "xdg-open"];
+const PREFERRED_TERMINAL_HELP: &str =
+    "Leave blank to use $TERMINAL, then installed terminals on $PATH.";
+const PREFERRED_TERMINAL_HELP_TOKENS: [&str; 2] = ["$TERMINAL", "$PATH"];
+
+struct PreferredCommandRowSpec<'a> {
+    key: &'static str,
+    title: &'static str,
+    clear_label: &'static str,
+    current: &'a str,
+    detected: &'a str,
+    help: &'static str,
+    help_tokens: &'static [&'static str],
+    on_set: fn(&mut SettingsState, Option<String>),
+}
 
 fn emphasized_spans(body: &str, tokens: &[&str], color: Color) -> Vec<Span> {
     let mut spans = Vec::new();
@@ -364,7 +431,11 @@ fn emphasized_spans(body: &str, tokens: &[&str], color: Color) -> Vec<Span> {
     spans
 }
 
-fn preferred_editor_header(look: &KylverLook, detected: &str, has_override: bool) -> El {
+fn preferred_command_header(
+    look: &KylverLook,
+    spec: &PreferredCommandRowSpec<'_>,
+    has_override: bool,
+) -> El {
     let c = &look.kit.c;
     let backdrop = card_surface(look);
     let muted_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_muted);
@@ -377,8 +448,8 @@ fn preferred_editor_header(look: &KylverLook, detected: &str, has_override: bool
         .gap(look.space.xs)
         .items_center()
         .child(
-            text("Preferred text editor")
-                .key("settings-row-title-system-preferred-editor")
+            text(spec.title)
+                .key(format!("settings-row-title-{}", spec.key))
                 .font(row_title_font(look))
                 .color(c.text_base)
                 .shrink()
@@ -387,7 +458,7 @@ fn preferred_editor_header(look: &KylverLook, detected: &str, has_override: bool
         );
     if has_override {
         title_line = title_line.child(
-            el().key("settings-override-dot-system-preferred-editor")
+            el().key(format!("settings-override-dot-{}", spec.key))
                 .size(6.0, 6.0)
                 .radius(3.0)
                 .fill(c.bg_accent)
@@ -395,12 +466,15 @@ fn preferred_editor_header(look: &KylverLook, detected: &str, has_override: bool
         );
     }
 
-    let detected_body = format!("Detected: {detected}");
-    let mut detected_span = Span::new(detected_body.len() - detected.len(), detected_body.len());
+    let detected_body = format!("Detected: {}", spec.detected);
+    let mut detected_span = Span::new(
+        detected_body.len() - spec.detected.len(),
+        detected_body.len(),
+    );
     detected_span.weight = Some(600.0);
     detected_span.color = Some(strong_ink);
     let detected_label = text(detected_body)
-        .key("system-preferred-editor-detected")
+        .key(format!("{}-detected", spec.key))
         .font(row_desc_font(look))
         .color(muted_ink)
         .spans(vec![detected_span])
@@ -419,19 +493,15 @@ fn preferred_editor_header(look: &KylverLook, detected: &str, has_override: bool
         .child(detected_label)
 }
 
-fn preferred_editor_help(look: &KylverLook) -> El {
+fn preferred_command_help(look: &KylverLook, spec: &PreferredCommandRowSpec<'_>) -> El {
     let c = &look.kit.c;
     let backdrop = card_surface(look);
     let muted_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_muted);
     let strong_ink = readable_body_ink(look, backdrop, Color::TRANSPARENT, c.text_strong);
-    let spans = emphasized_spans(
-        PREFERRED_EDITOR_HELP,
-        &PREFERRED_EDITOR_HELP_TOKENS,
-        strong_ink,
-    );
+    let spans = emphasized_spans(spec.help, spec.help_tokens, strong_ink);
 
-    text(PREFERRED_EDITOR_HELP)
-        .key("system-preferred-editor-help")
+    text(spec.help)
+        .key(format!("{}-help", spec.key))
         .font(row_desc_font(look))
         .color(muted_ink)
         .spans(spans)
@@ -440,20 +510,19 @@ fn preferred_editor_help(look: &KylverLook) -> El {
         .wrap()
 }
 
-fn preferred_editor_row(state: &SettingsState) -> El {
+fn preferred_command_row(state: &SettingsState, spec: PreferredCommandRowSpec<'_>) -> El {
     let look = &state.look;
-    let diag = &state.diagnostics;
-    let current = state.shell_config.general.editor.as_deref().unwrap_or("");
-    let has_override = !current.is_empty();
+    let has_override = !spec.current.is_empty();
+    let on_set = spec.on_set;
 
     let trailing = has_override.then(|| {
         icon_button(
             look,
-            "system-preferred-editor-clear".to_owned(),
-            "Clear preferred editor override",
+            format!("{}-clear", spec.key),
+            spec.clear_label,
             IconName::Close,
             false,
-            |s, _| s.set_preferred_editor(None),
+            move |s, _| on_set(s, None),
         )
     });
 
@@ -461,37 +530,65 @@ fn preferred_editor_row(state: &SettingsState) -> El {
         state,
         look,
         ApplyFieldSpec {
-            key: "system-preferred-editor",
-            label: "Preferred text editor",
+            key: spec.key,
+            label: spec.title,
             placeholder: "",
-            current_value: current,
+            current_value: spec.current,
             min_width: 160.0,
             trailing,
         },
-        |s, value, _| {
+        move |s, value, _| {
             let next = if value.trim().is_empty() {
                 None
             } else {
                 Some(value)
             };
-            s.set_preferred_editor(next);
+            on_set(s, next);
         },
     );
 
     col()
-        .key("settings-row-system-preferred-editor")
+        .key(format!("settings-row-{}", spec.key))
         .w_full()
         .min_w(0.0)
         .px(18.0)
         .py(15.0)
         .gap(10.0)
-        .child(preferred_editor_header(
-            look,
-            &diag.detected_editor,
-            has_override,
-        ))
+        .child(preferred_command_header(look, &spec, has_override))
         .child(input_row)
-        .child(preferred_editor_help(look))
+        .child(preferred_command_help(look, &spec))
+}
+
+fn preferred_editor_row(state: &SettingsState) -> El {
+    preferred_command_row(
+        state,
+        PreferredCommandRowSpec {
+            key: "system-preferred-editor",
+            title: "Preferred text editor",
+            clear_label: "Clear preferred editor override",
+            current: state.shell_config.general.editor.as_deref().unwrap_or(""),
+            detected: &state.diagnostics.detected_editor,
+            help: PREFERRED_EDITOR_HELP,
+            help_tokens: &PREFERRED_EDITOR_HELP_TOKENS,
+            on_set: SettingsState::set_preferred_editor,
+        },
+    )
+}
+
+fn preferred_terminal_row(state: &SettingsState) -> El {
+    preferred_command_row(
+        state,
+        PreferredCommandRowSpec {
+            key: "system-preferred-terminal",
+            title: "Preferred terminal",
+            clear_label: "Clear preferred terminal override",
+            current: state.shell_config.general.terminal.as_deref().unwrap_or(""),
+            detected: &state.diagnostics.detected_terminal,
+            help: PREFERRED_TERMINAL_HELP,
+            help_tokens: &PREFERRED_TERMINAL_HELP_TOKENS,
+            on_set: SettingsState::set_preferred_terminal,
+        },
+    )
 }
 
 fn reload_row(look: &KylverLook) -> El {
@@ -587,7 +684,7 @@ mod tests {
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let mut state = SettingsState::new(host, SettingsPage::System);
 
-        // Identity card + 4 sections (Health & Services, Editor & Reload, Diagnostics & Paths, Reset).
+        // Identity card + 4 sections (Health & Services, Defaults & Reload, Diagnostics & Paths, Reset).
         let els = build(&state);
         assert_eq!(els.len(), 9);
 

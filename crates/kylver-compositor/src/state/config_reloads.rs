@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use crate::{
     frame_scheduling::FrameSchedulingConfig,
-    stash::{OverviewConfig, StashConfig, SystemBellConfig, WorkspaceConfig},
+    stash::{OverviewConfig, StashConfig, SystemBellConfig, TerminalConfig, WorkspaceConfig},
     theme_watch::ThemeWatcher,
 };
 
@@ -134,6 +134,7 @@ impl KylverState {
         self.set_system_bell_mode(SystemBellConfig::load_layered(paths).system_bell_mode);
         self.perf_telemetry_enabled =
             crate::stash::PerfTelemetryConfig::load_layered(paths).enabled;
+        self.terminal_cmd = TerminalConfig::load_layered(paths).resolve_spec();
     }
 
     pub fn reload_layouts(&mut self) {
@@ -312,7 +313,7 @@ impl KylverState {
             .is_some_and(ThemeWatcher::poll_changed)
         {
             info!(
-                "detected shell.toml/kylver.toml change; reloading [stash], [overview], and [compositor] config"
+                "detected shell.toml/kylver.toml change; reloading [general], [stash], [overview], and [compositor] config"
             );
             self.reload_shell_toml_config();
         }
