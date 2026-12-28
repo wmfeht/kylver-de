@@ -253,6 +253,10 @@ fn pack_border_config(
             StyleColorRef::Hex(rune_color_to_rgba(*color)),
             BorderEffect::PlasmaLightning,
         ),
+        ResolvedBorderPaint::Fire { color, .. } => (
+            StyleColorRef::Hex(rune_color_to_rgba(*color)),
+            BorderEffect::Fire,
+        ),
         ResolvedBorderPaint::Gradient { .. } => (fallback.color.clone(), BorderEffect::Solid),
     };
     BorderStyleConfig {
@@ -314,6 +318,12 @@ fn build_border_override(style: &ResolvedWindowStyle, is_light: bool) -> Vec<Res
             speed: 1.0,
             is_light,
         },
+        BorderEffect::Fire => ResolvedBorderPaint::Fire {
+            color,
+            intensity: 1.0,
+            speed: 1.0,
+            is_light,
+        },
     };
     let (widths, placement) = match style.border.effect {
         BorderEffect::Solid => (
@@ -322,6 +332,10 @@ fn build_border_override(style: &ResolvedWindowStyle, is_light: bool) -> Vec<Res
         ),
         BorderEffect::PlasmaLightning => (
             [style.border.thickness.max(2.0); 4],
+            CoreBorderPlacement::Outside,
+        ),
+        BorderEffect::Fire => (
+            [style.border.thickness.max(2.0), 0.0, 0.0, 0.0],
             CoreBorderPlacement::Outside,
         ),
     };

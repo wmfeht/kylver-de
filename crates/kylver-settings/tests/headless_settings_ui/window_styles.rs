@@ -460,3 +460,37 @@ fn plasma_lightning_border_effect_toggles_updates_subtitle_and_resets() {
         "settings-choice-window-styles-border-edges-toggle"
     ));
 }
+
+#[test]
+fn fire_border_effect_toggles_updates_subtitle_and_resets() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    let _ = rt.update_state(|s, _| {
+        s.open_window_styles_editor(WindowStyleState::Focused);
+        s.set_window_style_border_enabled(true);
+        s.set_window_style_border_effect(kylver_tokens::BorderEffect::Fire);
+        true
+    });
+    step(&mut rt);
+
+    let resolved = resolve_window_style(WindowStyleState::Focused, &host.theme_snapshot().tokens);
+    assert_eq!(resolved.border.effect, kylver_tokens::BorderEffect::Fire);
+    assert_eq!(resolved.overview_subtitle(), "Fire · Accent");
+
+    let has_desc = has_text_containing(&rt, "Rising flames and glowing embers");
+    let hides_solid_controls =
+        !has_key(&rt, "settings-choice-window-styles-border-placement-toggle")
+            && !has_key(&rt, "settings-choice-window-styles-border-edges-toggle");
+    assert!(has_desc && hides_solid_controls);
+
+    let _ = rt.update_state(|s, _| {
+        s.reset_window_style_field(WindowStyleField::BorderEffect);
+        true
+    });
+    step(&mut rt);
+    assert_eq!(
+        resolve_window_style(WindowStyleState::Focused, &host.theme_snapshot().tokens)
+            .border
+            .effect,
+        kylver_tokens::BorderEffect::Solid
+    );
+}

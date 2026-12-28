@@ -33,8 +33,16 @@ pub struct GradientRingEffect {
     pub stops: [(f32, [f32; 4]); MAX_DECORATION_GRADIENT_STOPS],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BorderFxKind {
+    #[default]
+    PlasmaLightning,
+    Fire,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlasmaBorderEffect {
+    pub kind: BorderFxKind,
     pub rect: [f32; 4],
     pub radii: [f32; 4],
     pub color: [f32; 4],
@@ -234,28 +242,26 @@ impl Frame<'_> {
         }
         let inner_margin = corner_in.clamp(2, 64);
 
+        let has_underlay_fx = resolved.visible_underlay_borders().next().is_some();
         let all_punch_out = resolved
             .shadows
             .iter()
             .all(|s| s.opacity <= 1e-4 || s.punch_out);
-        all_punch_out.then_some(inner_margin)
+        (all_punch_out && !has_underlay_fx).then_some(inner_margin)
     }
 
     fn overlay_margin(&self) -> Option<u32> {
         let resolved = self.resolved;
         let max_r = max_radius(self.client_radii);
 
-        let all_solid_undashed = resolved.borders.iter().all(|b| {
-            b.opacity <= 1e-4
-                || (matches!(b.paint, ResolvedBorderPaint::Solid(_)) && b.dash.is_none())
-        });
+        let all_solid_undashed = resolved
+            .visible_overlay_borders()
+            .all(|b| matches!(b.paint, ResolvedBorderPaint::Solid(_)) && b.dash.is_none());
 
         let mut inner_margin = max_r.ceil() as u32 + 2;
-        for b in &resolved.borders {
-            if b.opacity > 1e-4 {
-                let inset_reach = (b.max_width() + b.inset.max(0.0)).ceil() as u32;
-                inner_margin = inner_margin.max(max_r.ceil() as u32 + inset_reach + 2);
-            }
+        for b in resolved.visible_overlay_borders() {
+            let inset_reach = (b.max_width() + b.inset.max(0.0)).ceil() as u32;
+            inner_margin = inner_margin.max(max_r.ceil() as u32 + inset_reach + 2);
         }
         for g in self.glows(GlowPlacement::Inner) {
             let reach = (g.blur * 1.5 + g.spread.max(0.0) + g.x.abs().max(g.y.abs())).ceil() as u32;
@@ -292,13 +298,14 @@ impl Frame<'_> {
             client_radii: self.client_radii,
             continuous: resolved.continuous_corners,
         };
-        let mut instances = Vec::with_capacity(resolved.shadows.len() + resolved.glows.len());
+        let mut instances = Vec::with_capacity(
+            resolved.shadows.len() + resolved.glows.len() + resolved.borders.len(),
+        );
+        let mut effects = PassEffects::default();
         // Emit shadows back-to-front so layer 0 (contact shadow / hard accent lip) paints on top
         // of deeper cast shadows, matching CSS box-shadow ordering. Outer glows sit above shadows.
-        for shadow in resolved.shadows.iter().rev() {
-            if shadow.opacity > 1e-4 {
-                shape.push_shadow(&mut instances, shadow);
-            }
+        for shadow in resolved.shadows.iter().rev().filter(|s| s.opacity > 1e-4) {
+            shape.push_shadow(&mut instances, shadow);
         }
         for (glow, eff_opacity) in self.animated_glows(GlowPlacement::Outer) {
             let as_shadow = ResolvedShadowLayer {
@@ -312,12 +319,14 @@ impl Frame<'_> {
             };
             shape.push_shadow(&mut instances, &as_shadow);
         }
-        CompiledPass::finish(
-            DecorationPass::Underlay,
-            mode,
-            instances,
-            PassEffects::default(),
-        )
+        for border in resolved.visible_underlay_borders() {
+            instances.push(shape.ring(border).instance(
+                self.time,
+                &mut effects.gradients,
+                &mut effects.plasma,
+            ));
+        }
+        CompiledPass::finish(DecorationPass::Underlay, mode, instances, effects)
     }
 
     fn overlay(&self) -> CompiledPass {
@@ -336,14 +345,12 @@ impl Frame<'_> {
         for (glow, opacity) in self.animated_glows(GlowPlacement::Inner) {
             shape.push_inset_glow(&mut instances, glow, opacity);
         }
-        for border in &resolved.borders {
-            if border.opacity > 1e-4 && border.max_width() > 0.01 {
-                instances.push(shape.ring(border).instance(
-                    self.time,
-                    &mut effects.gradients,
-                    &mut effects.plasma,
-                ));
-            }
+        for border in resolved.visible_overlay_borders() {
+            instances.push(shape.ring(border).instance(
+                self.time,
+                &mut effects.gradients,
+                &mut effects.plasma,
+            ));
         }
         CompiledPass::finish(DecorationPass::Overlay, mode, instances, effects)
     }
@@ -509,7 +516,8 @@ impl BorderRing<'_> {
                 let p = c.premul_srgb(border.opacity);
                 (p, p)
             }
-            ResolvedBorderPaint::PlasmaLightning { color, .. } => {
+            ResolvedBorderPaint::PlasmaLightning { color, .. }
+            | ResolvedBorderPaint::Fire { color, .. } => {
                 let p = color.premul_srgb(border.opacity);
                 (p, p)
             }
@@ -589,21 +597,43 @@ impl BorderRing<'_> {
                 intensity,
                 speed,
                 is_light,
-            } => {
-                let index = plasma_effects.len() as u32;
-                plasma_effects.push(PlasmaBorderEffect {
-                    rect: self.window_rect,
-                    radii: self.window_radii,
-                    color: [color.r, color.g, color.b, color.a],
-                    thickness: self.max_width,
-                    opacity: border.opacity,
-                    intensity: *intensity,
-                    time: time * *speed,
-                    is_light: *is_light,
-                });
-                self.marker(PLASMA_EFFECT_MARK_BASE + index)
-            }
+            } => self.fx_marker(
+                BorderFxKind::PlasmaLightning,
+                (*color, *intensity, time * *speed, *is_light),
+                plasma_effects,
+            ),
+            ResolvedBorderPaint::Fire {
+                color,
+                intensity,
+                speed,
+                is_light,
+            } => self.fx_marker(
+                BorderFxKind::Fire,
+                (*color, *intensity, time * *speed, *is_light),
+                plasma_effects,
+            ),
         }
+    }
+
+    fn fx_marker(
+        &self,
+        kind: BorderFxKind,
+        (color, intensity, time, is_light): (Color, f32, f32, bool),
+        plasma_effects: &mut Vec<PlasmaBorderEffect>,
+    ) -> Instance {
+        let index = plasma_effects.len() as u32;
+        plasma_effects.push(PlasmaBorderEffect {
+            kind,
+            rect: self.window_rect,
+            radii: self.window_radii,
+            color: [color.r, color.g, color.b, color.a],
+            thickness: self.max_width,
+            opacity: self.border.opacity,
+            intensity,
+            time,
+            is_light,
+        });
+        self.marker(PLASMA_EFFECT_MARK_BASE + index)
     }
 
     fn vertical_colors(
@@ -813,6 +843,7 @@ impl PassHash {
     }
 
     fn plasma_effect(&mut self, eff: &PlasmaBorderEffect) {
+        self.word(eff.kind as u32);
         self.vector(eff.rect);
         self.vector(eff.radii);
         self.vector(eff.color);

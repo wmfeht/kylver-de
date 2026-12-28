@@ -3,15 +3,23 @@
 use crate::device::VulkanHostContext;
 use rune::render::OFFSCREEN_FORMAT;
 use rune_fx::{
-    ElectricParams, ElectricStyle, FireParams, Fx, FxFrame, FxOptions, FxRenderer, FxSlot, Rgb,
-    Shape,
+    ElectricParams, ElectricStyle, FireParams, FireStyle, Fx, FxFrame, FxLayer, FxOptions,
+    FxRenderer, FxSlot, Rgb, Shape,
 };
 use tracing::warn;
 
 const MIN_FX_STORAGE_BUFFERS: u32 = 2;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderFxKind {
+    #[default]
+    PlasmaLightning,
+    Fire,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlasmaBorderDraw {
+    pub kind: BorderFxKind,
     pub rect: [f32; 4],
     pub radii: [f32; 4],
     pub color: [f32; 4],
@@ -33,7 +41,7 @@ pub struct PlasmaPrepare<'a> {
 #[derive(Default)]
 pub struct PlasmaBorderPipeline {
     renderer: Option<FxRenderer>,
-    layer_count: usize,
+    slot_ranges: Vec<(usize, usize)>,
     unsupported: bool,
 }
 
@@ -41,7 +49,7 @@ impl std::fmt::Debug for PlasmaBorderPipeline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PlasmaBorderPipeline")
             .field("initialized", &self.renderer.is_some())
-            .field("layer_count", &self.layer_count)
+            .field("slot_count", &self.slot_ranges.len())
             .field("unsupported", &self.unsupported)
             .finish()
     }
@@ -52,18 +60,18 @@ impl PlasmaBorderPipeline {
     pub const fn new() -> Self {
         Self {
             renderer: None,
-            layer_count: 0,
+            slot_ranges: Vec::new(),
             unsupported: false,
         }
     }
 
     pub fn clear(&mut self) {
-        self.layer_count = 0;
+        self.slot_ranges.clear();
     }
 
     pub fn reset(&mut self) {
         self.renderer = None;
-        self.layer_count = 0;
+        self.slot_ranges.clear();
         self.unsupported = false;
     }
 
@@ -78,7 +86,7 @@ impl PlasmaBorderPipeline {
                 warn!(
                     max_storage_buffers = max_sb,
                     required = MIN_FX_STORAGE_BUFFERS,
-                    "skipping plasma lightning border: adapter lacks fragment storage buffers"
+                    "skipping GPU border fx: adapter lacks fragment storage buffers"
                 );
                 return None;
             }
@@ -91,23 +99,60 @@ impl PlasmaBorderPipeline {
 
     pub fn prepare(&mut self, req: PlasmaPrepare<'_>) {
         if req.effects.is_empty() {
-            self.layer_count = 0;
+            self.slot_ranges.clear();
             return;
         }
         let device = req.ctx.device();
         let queue = req.ctx.queue();
         let Some(renderer) = self.ensure_renderer(device) else {
-            self.layer_count = 0;
+            self.slot_ranges.clear();
             return;
         };
 
         let mut layers = Vec::with_capacity(req.effects.len() * 2);
         let mut slots = Vec::with_capacity(req.effects.len() * 2);
+        let mut ranges = Vec::with_capacity(req.effects.len());
         for eff in req.effects {
-            let shape = border_shape(eff.rect, eff.radii);
-            let opacity = (finite_unit(eff.opacity) * finite_unit(eff.color[3])).clamp(0.0, 1.0);
-            let time = finite_or(eff.time, 0.0).max(0.0);
-            let seed = eff.seed.max(1);
+            let start = layers.len();
+            push_effect_layers(eff, &mut layers, &mut slots);
+            ranges.push((start, layers.len()));
+        }
+        renderer.prepare_with_encoder(
+            device,
+            queue,
+            req.encoder,
+            &FxFrame {
+                viewport: [req.viewport.0.max(1), req.viewport.1.max(1)],
+                scale: 1.0,
+                layers: &layers,
+                backdrop: None,
+                sources: &[],
+            },
+            &slots,
+        );
+        self.slot_ranges = ranges;
+    }
+
+    pub fn draw_slot(&self, pass: &mut wgpu::RenderPass<'_>, slot: usize) {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        let Some(&(start, end)) = self.slot_ranges.get(slot) else {
+            return;
+        };
+        for idx in start..end {
+            renderer.draw_layer_in(pass, OFFSCREEN_FORMAT, [0.0, 0.0], idx);
+        }
+    }
+}
+
+fn push_effect_layers(eff: &PlasmaBorderDraw, layers: &mut Vec<FxLayer>, slots: &mut Vec<FxSlot>) {
+    let shape = border_shape(eff.rect, eff.radii);
+    let opacity = (finite_unit(eff.opacity) * finite_unit(eff.color[3])).clamp(0.0, 1.0);
+    let time = finite_or(eff.time, 0.0).max(0.0);
+    let seed = eff.seed.max(1);
+    match eff.kind {
+        BorderFxKind::PlasmaLightning => {
             layers.push(
                 Fx::fire(plasma_params(eff))
                     .on(shape)
@@ -125,33 +170,16 @@ impl PlasmaBorderPipeline {
             slots.push(FxSlot::default());
             slots.push(FxSlot::default());
         }
-        let layer_count = layers.len();
-        renderer.prepare_with_encoder(
-            device,
-            queue,
-            req.encoder,
-            &FxFrame {
-                viewport: [req.viewport.0.max(1), req.viewport.1.max(1)],
-                scale: 1.0,
-                layers: &layers,
-                backdrop: None,
-                sources: &[],
-            },
-            &slots,
-        );
-        self.layer_count = layer_count;
-    }
-
-    pub fn draw_slot(&self, pass: &mut wgpu::RenderPass<'_>, slot: usize) {
-        let Some(renderer) = self.renderer.as_ref() else {
-            return;
-        };
-        let first = slot.saturating_mul(2);
-        if first + 1 >= self.layer_count {
-            return;
+        BorderFxKind::Fire => {
+            layers.push(
+                Fx::fire(fire_top_params(eff))
+                    .on(shape)
+                    .at(time)
+                    .seed(seed.wrapping_add(53))
+                    .opacity(opacity),
+            );
+            slots.push(FxSlot::default());
         }
-        renderer.draw_layer_in(pass, OFFSCREEN_FORMAT, [0.0, 0.0], first);
-        renderer.draw_layer_in(pass, OFFSCREEN_FORMAT, [0.0, 0.0], first + 1);
     }
 }
 
@@ -228,9 +256,49 @@ fn plasma_palette(color: [f32; 4], is_light: bool) -> (Rgb, Rgb, Rgb, Rgb) {
     )
 }
 
+fn fire_palette(color: [f32; 4], is_light: bool) -> (Rgb, Rgb, Rgb) {
+    let c = [
+        finite_unit(color[0]),
+        finite_unit(color[1]),
+        finite_unit(color[2]),
+    ];
+    let low = [
+        (c[0] * 0.45).clamp(0.0, 1.0),
+        (c[1] * 0.30).clamp(0.0, 1.0),
+        (c[2] * 0.32).clamp(0.0, 1.0),
+    ];
+    let hot = mix_srgb(c, [1.0, 0.96, 0.84], if is_light { 0.56 } else { 0.72 });
+    (linear_rgb(low), linear_rgb(c), linear_rgb(hot))
+}
+
 fn thickness_factor(thickness: f32) -> f32 {
     let clamped = finite_or(thickness, 2.0).clamp(2.0, 16.0);
     ((clamped - 2.0) / 14.0).clamp(0.0, 1.0)
+}
+
+fn fire_top_params(eff: &PlasmaBorderDraw) -> FireParams {
+    let (low, mid, hot) = fire_palette(eff.color, eff.is_light);
+    let t = thickness_factor(eff.thickness);
+    let intensity = finite_or(eff.intensity, 1.0).clamp(0.0, 3.0);
+    FireParams {
+        style: FireStyle::Top,
+        low,
+        mid,
+        hot,
+        height: 34.0 + t * 24.0,
+        scale: 18.0 + t * 6.0,
+        speed: 1.55,
+        intensity: (if eff.is_light { 1.35 } else { 1.15 }) * intensity,
+        embers: (14.0 + t * 12.0).round() as u32,
+        ember_rise: 28.0 + t * 18.0,
+        ember_size: 0.75 + t * 0.35,
+        ember_life: 1.1,
+        warp: 1.05,
+        base_glow: 0.60,
+        occlusion: if eff.is_light { 0.92 } else { 0.55 },
+        swirl: 0.25,
+        ..FireParams::default()
+    }
 }
 
 fn plasma_params(eff: &PlasmaBorderDraw) -> FireParams {

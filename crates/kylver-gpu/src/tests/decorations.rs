@@ -136,29 +136,19 @@ fn decoration_host_renders_conic_gradient_ring_via_effect_hook_with_clear_interi
     );
 }
 
-fn render_plasma_test_frame(
+fn render_fx_test_frame(
     host: &mut crate::DecorationRenderHost,
     ctx: &VulkanHostContext,
-    cache_key: u64,
-    time: f32,
+    window_and_cache: (u64, u8, u64),
+    draw: crate::PlasmaBorderDraw,
 ) -> Vec<u8> {
     use kylver_core::{PLASMA_EFFECT_MARK_BASE, WindowId};
     use rune::render::{KIND_EFFECT, NO_CLIP};
 
-    let plasma = [crate::PlasmaBorderDraw {
-        rect: [44.0, 44.0, 168.0, 168.0],
-        radii: [10.0; 4],
-        color: [0.45, 0.78, 0.96, 1.0],
-        thickness: 3.0,
-        opacity: 1.0,
-        intensity: 1.0,
-        time,
-        seed: 19,
-        is_light: false,
-    }];
+    let (win_id, pass_tag, cache_key) = window_and_cache;
     let mark = PLASMA_EFFECT_MARK_BASE;
     let instances = [Instance {
-        rect: [44.0, 44.0, 168.0, 168.0],
+        rect: draw.rect,
         radii: [10.0; 4],
         fill: [0.0, 0.0, 0.0, 1.0],
         border: [
@@ -172,30 +162,66 @@ fn render_plasma_test_frame(
         clip: NO_CLIP,
         fade: [0; 4],
     }];
+    let effects = [draw];
     let meta = host
         .render_window_full_frame_with_effects(
             ctx,
             crate::WindowFullFrameDraw {
-                window_id: WindowId(9),
-                pass_tag: 1,
+                window_id: WindowId(win_id),
+                pass_tag,
                 cache_key,
                 size: (256, 256),
                 instances: &instances,
                 effects: crate::BorderOverlayEffects {
                     gradients: &[],
-                    plasma: &plasma,
+                    plasma: &effects,
                 },
             },
         )
-        .expect("render plasma frame");
+        .expect("render border fx frame");
     host.output(meta.surface_id)
         .and_then(PanelRenderOutput::as_pixels)
-        .expect("plasma pixels")
+        .expect("fx pixels")
         .to_vec()
+}
+
+fn count_lit_rect(rgba: &[u8], xs: std::ops::Range<usize>, ys: std::ops::Range<usize>) -> usize {
+    ys.flat_map(|y| xs.clone().map(move |x| (y * 256 + x) * 4))
+        .filter(|&idx| is_lit_plasma_pixel(&rgba[idx..idx + 4]))
+        .count()
 }
 
 fn is_lit_plasma_pixel(rgba: &[u8]) -> bool {
     rgba[3] > 20 && rgba[..3].iter().any(|&c| c > 30)
+}
+
+fn fx_draw(kind: crate::BorderFxKind, time: f32) -> crate::PlasmaBorderDraw {
+    match kind {
+        crate::BorderFxKind::PlasmaLightning => crate::PlasmaBorderDraw {
+            kind,
+            rect: [44.0, 44.0, 168.0, 168.0],
+            radii: [10.0; 4],
+            color: [0.45, 0.78, 0.96, 1.0],
+            thickness: 3.0,
+            opacity: 1.0,
+            intensity: 1.0,
+            time,
+            seed: 19,
+            is_light: false,
+        },
+        crate::BorderFxKind::Fire => crate::PlasmaBorderDraw {
+            kind,
+            rect: [40.0, 88.0, 176.0, 128.0],
+            radii: [12.0; 4],
+            color: [0.98, 0.42, 0.12, 1.0],
+            thickness: 4.0,
+            opacity: 1.0,
+            intensity: 1.0,
+            time,
+            seed: 29,
+            is_light: false,
+        },
+    }
 }
 
 #[test]
@@ -203,28 +229,37 @@ fn decoration_host_renders_plasma_lightning_border_via_rune_fx_and_animates() {
     let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
     let mut host = crate::DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
 
-    let frame_a = render_plasma_test_frame(&mut host, &ctx, 0x2001, 0.25);
-    let lit_outer: usize = (20..42)
-        .flat_map(|y| (60..196).map(move |x| (y * 256 + x) * 4))
-        .filter(|&idx| is_lit_plasma_pixel(&frame_a[idx..idx + 4]))
-        .count();
+    let frame_a = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (9, 1, 0x2001),
+        fx_draw(crate::BorderFxKind::PlasmaLightning, 0.25),
+    );
+    let lit_outer = count_lit_rect(&frame_a, 60..196, 20..42);
     assert!(
         lit_outer > 200,
         "expected luminous plasma/lightning pixels outside top edge, got {lit_outer}"
     );
 
-    let frame_b = render_plasma_test_frame(&mut host, &ctx, 0x2002, 1.15);
+    let frame_b = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (9, 1, 0x2002),
+        fx_draw(crate::BorderFxKind::PlasmaLightning, 1.15),
+    );
     assert_ne!(
         frame_a, frame_b,
         "plasma lightning animation must vary across timestamps"
     );
 
     host.handle_gpu_reset(&ctx).expect("gpu reset");
-    let frame_after_reset = render_plasma_test_frame(&mut host, &ctx, 0x2003, 0.25);
-    let lit_after_reset: usize = (20..42)
-        .flat_map(|y| (60..196).map(move |x| (y * 256 + x) * 4))
-        .filter(|&idx| is_lit_plasma_pixel(&frame_after_reset[idx..idx + 4]))
-        .count();
+    let frame_after_reset = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (9, 1, 0x2003),
+        fx_draw(crate::BorderFxKind::PlasmaLightning, 0.25),
+    );
+    let lit_after_reset = count_lit_rect(&frame_after_reset, 60..196, 20..42);
     assert!(
         lit_after_reset > 200,
         "plasma pipeline must recover cleanly after GPU reset, got {lit_after_reset}"
@@ -233,58 +268,18 @@ fn decoration_host_renders_plasma_lightning_border_via_rune_fx_and_animates() {
 
 #[test]
 fn plasma_border_respects_color_alpha_and_sanitizes_non_finite_inputs() {
-    use kylver_core::{PLASMA_EFFECT_MARK_BASE, WindowId};
-    use rune::render::{KIND_EFFECT, NO_CLIP};
-
     let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
     let mut host = crate::DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
-    let plasma = [crate::PlasmaBorderDraw {
-        rect: [44.0, 44.0, 168.0, 168.0],
+    let draw = crate::PlasmaBorderDraw {
         radii: [f32::NAN; 4],
         color: [0.45, 0.78, 0.96, 0.0],
         thickness: f32::INFINITY,
-        opacity: 1.0,
         intensity: f32::NAN,
         time: f32::NEG_INFINITY,
         seed: 0,
-        is_light: false,
-    }];
-    let mark = PLASMA_EFFECT_MARK_BASE;
-    let instances = [Instance {
-        rect: [44.0, 44.0, 168.0, 168.0],
-        radii: [10.0; 4],
-        fill: [0.0, 0.0, 0.0, 1.0],
-        border: [
-            (mark & 0xffff) as f32,
-            ((mark >> 16) & 0xffff) as f32,
-            0.0,
-            0.0,
-        ],
-        params: [0.0, KIND_EFFECT, 0.0, 1.0],
-        uv: [0.0; 4],
-        clip: NO_CLIP,
-        fade: [0; 4],
-    }];
-    let meta = host
-        .render_window_full_frame_with_effects(
-            &ctx,
-            crate::WindowFullFrameDraw {
-                window_id: WindowId(10),
-                pass_tag: 1,
-                cache_key: 0x2010,
-                size: (256, 256),
-                instances: &instances,
-                effects: crate::BorderOverlayEffects {
-                    gradients: &[],
-                    plasma: &plasma,
-                },
-            },
-        )
-        .expect("render zero-alpha plasma frame");
-    let pixels = host
-        .output(meta.surface_id)
-        .and_then(PanelRenderOutput::as_pixels)
-        .expect("pixels");
+        ..fx_draw(crate::BorderFxKind::PlasmaLightning, 0.0)
+    };
+    let pixels = render_fx_test_frame(&mut host, &ctx, (10, 1, 0x2010), draw);
     let lit = pixels
         .as_chunks::<4>()
         .0
@@ -292,4 +287,49 @@ fn plasma_border_respects_color_alpha_and_sanitizes_non_finite_inputs() {
         .filter(|px| is_lit_plasma_pixel(*px))
         .count();
     assert_eq!(lit, 0, "zero color alpha must produce no lit plasma pixels");
+}
+
+#[test]
+fn decoration_host_renders_fire_top_border_only_above_top_edge_and_animates() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut host = crate::DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+
+    let frame_a = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (11, 0, 0x3001),
+        fx_draw(crate::BorderFxKind::Fire, 0.35),
+    );
+    let lit_above_top = count_lit_rect(&frame_a, 64..192, 46..86);
+    let lit_below_bottom = count_lit_rect(&frame_a, 64..192, 220..250);
+    assert!(
+        lit_above_top > 300,
+        "expected luminous fire pixels above top edge, got {lit_above_top}"
+    );
+    assert_eq!(
+        lit_below_bottom, 0,
+        "fire border must burn only along the top edge, got {lit_below_bottom} pixels below bottom"
+    );
+
+    let frame_b = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (11, 0, 0x3002),
+        fx_draw(crate::BorderFxKind::Fire, 1.25),
+    );
+    assert_ne!(
+        frame_a, frame_b,
+        "fire flames must animate across timestamps"
+    );
+
+    let plasma_after_fire = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (12, 1, 0x3003),
+        fx_draw(crate::BorderFxKind::PlasmaLightning, 0.25),
+    );
+    assert!(
+        count_lit_rect(&plasma_after_fire, 60..196, 20..42) > 200,
+        "switching from 1-layer Fire to 2-layer PlasmaLightning must update slot ranges cleanly"
+    );
 }

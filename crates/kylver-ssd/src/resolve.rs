@@ -55,6 +55,12 @@ pub enum ResolvedBorderPaint {
         speed: f32,
         is_light: bool,
     },
+    Fire {
+        color: Color,
+        intensity: f32,
+        speed: f32,
+        is_light: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -86,11 +92,29 @@ impl ResolvedBorderLayer {
     }
 
     #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.opacity > 1e-4 && self.max_width() > 0.01
+    }
+
+    #[must_use]
+    pub fn is_underlay_fx(&self) -> bool {
+        self.dash.is_none() && matches!(self.paint, ResolvedBorderPaint::Fire { .. })
+    }
+
+    #[must_use]
     pub fn outward_extent(&self) -> [f32; 4] {
-        if self.dash.is_none() && matches!(self.paint, ResolvedBorderPaint::PlasmaLightning { .. })
-        {
-            let reach = (56.0 + self.max_width() * 2.2).clamp(60.0, 92.0);
-            return [reach; 4];
+        if self.dash.is_none() {
+            match self.paint {
+                ResolvedBorderPaint::PlasmaLightning { .. } => {
+                    let reach = (56.0 + self.max_width() * 2.2).clamp(60.0, 92.0);
+                    return [reach; 4];
+                }
+                ResolvedBorderPaint::Fire { .. } => {
+                    let top = (62.0 + self.max_width() * 2.0).clamp(64.0, 94.0);
+                    return [24.0, top, 24.0, 0.0];
+                }
+                _ => {}
+            }
         }
         let [t, r, b, l] = self.widths;
         let factor = match self.placement {
@@ -201,6 +225,13 @@ impl ResolvedDecoration {
         for g in self.visible_glows(GlowPlacement::Outer) {
             grow(g.x, g.y, g.blur, g.spread);
         }
+        for border in self.visible_underlay_borders() {
+            let [el, et, er, eb] = border.outward_extent();
+            l = l.max(pad_nonzero(el));
+            t = t.max(pad_nonzero(et));
+            r = r.max(pad_nonzero(er));
+            b = b.max(pad_nonzero(eb));
+        }
 
         BleedInsets {
             left: l.clamp(0.0, MAX_BLEED_PX).ceil() as u32,
@@ -220,10 +251,7 @@ impl ResolvedDecoration {
         let mut r = 0.0_f32;
         let mut b = 0.0_f32;
 
-        for border in &self.borders {
-            if border.opacity <= 1e-4 || border.max_width() <= 0.0 {
-                continue;
-            }
+        for border in self.visible_overlay_borders() {
             let [el, et, er, eb] = border.outward_extent();
             // +1px anti-aliasing guard around outer border rings
             l = l.max(el + 1.0);
@@ -250,6 +278,18 @@ impl ResolvedDecoration {
             .filter(move |g| g.placement == placement && g.opacity > 1e-4)
     }
 
+    pub(crate) fn visible_underlay_borders(&self) -> impl Iterator<Item = &ResolvedBorderLayer> {
+        self.borders
+            .iter()
+            .filter(|b| b.is_visible() && b.is_underlay_fx())
+    }
+
+    pub(crate) fn visible_overlay_borders(&self) -> impl Iterator<Item = &ResolvedBorderLayer> {
+        self.borders
+            .iter()
+            .filter(|b| b.is_visible() && !b.is_underlay_fx())
+    }
+
     #[must_use]
     pub fn has_underlay(&self) -> bool {
         if !self.enabled {
@@ -257,6 +297,7 @@ impl ResolvedDecoration {
         }
         self.visible_shadows().next().is_some()
             || self.visible_glows(GlowPlacement::Outer).next().is_some()
+            || self.visible_underlay_borders().next().is_some()
     }
 
     #[must_use]
@@ -264,9 +305,7 @@ impl ResolvedDecoration {
         if !self.enabled {
             return false;
         }
-        self.borders
-            .iter()
-            .any(|b| b.opacity > 1e-4 && b.max_width() > 0.01)
+        self.visible_overlay_borders().next().is_some()
             || self.visible_glows(GlowPlacement::Inner).next().is_some()
     }
 }
@@ -349,6 +388,12 @@ fn resolve_border(spec: &BorderLayerSpec, look: &KylverLook) -> ResolvedBorderLa
             color: resolve_color(&p.color, look),
             intensity: p.intensity,
             speed: p.speed,
+            is_light: look.is_light,
+        },
+        BorderPaint::Fire(f) => ResolvedBorderPaint::Fire {
+            color: resolve_color(&f.color, look),
+            intensity: f.intensity,
+            speed: f.speed,
             is_light: look.is_light,
         },
         BorderPaint::Gradient(g) => ResolvedBorderPaint::Gradient {
@@ -467,6 +512,10 @@ fn lookup_token_color(name: &str, look: &KylverLook) -> Color {
     }
 }
 
+fn pad_nonzero(v: f32) -> f32 {
+    if v > 0.0 { v + 1.0 } else { 0.0 }
+}
+
 fn border_layer_is_animated(layer: &ResolvedBorderLayer) -> bool {
     if layer.opacity <= 1e-4 || layer.max_width() <= 0.01 {
         return false;
@@ -479,6 +528,9 @@ fn border_layer_is_animated(layer: &ResolvedBorderLayer) -> bool {
             speed_deg_per_sec, ..
         } => speed_deg_per_sec.abs() > 1e-3,
         ResolvedBorderPaint::PlasmaLightning {
+            intensity, speed, ..
+        }
+        | ResolvedBorderPaint::Fire {
             intensity, speed, ..
         } => intensity > 1e-4 && speed.abs() > 1e-3,
         ResolvedBorderPaint::Solid(_) => false,

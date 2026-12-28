@@ -8,12 +8,13 @@ use kylver_core::{
     WindowPose,
 };
 use kylver_gpu::{
-    BorderOverlayEffects, DecorationDrawOutput, DecorationSurfaceId, GradientRingDraw,
-    PlasmaBorderDraw, SceneTextureKey, VulkanHostContext, WindowFullFrameDraw,
+    BorderFxKind as GpuBorderFxKind, BorderOverlayEffects, DecorationDrawOutput,
+    DecorationSurfaceId, GradientRingDraw, PlasmaBorderDraw, SceneTextureKey, VulkanHostContext,
+    WindowFullFrameDraw,
 };
 use kylver_ssd::{
-    CompiledPass, CompiledTabIndicator, CompiledWindowLabel, DEFAULT_LABEL_HEIGHT, DecorationPass,
-    RenderMode, SsdEngine, WindowLabelSpec,
+    BorderFxKind as SsdBorderFxKind, CompiledPass, CompiledTabIndicator, CompiledWindowLabel,
+    DEFAULT_LABEL_HEIGHT, DecorationPass, RenderMode, SsdEngine, WindowLabelSpec,
 };
 use kylver_tokens::SemanticTokens;
 use tracing::warn;
@@ -591,6 +592,10 @@ fn build_plasma_draws(window_id: WindowId, pass: &CompiledPass) -> Vec<PlasmaBor
         .iter()
         .enumerate()
         .map(|(idx, eff)| PlasmaBorderDraw {
+            kind: match eff.kind {
+                SsdBorderFxKind::PlasmaLightning => GpuBorderFxKind::PlasmaLightning,
+                SsdBorderFxKind::Fire => GpuBorderFxKind::Fire,
+            },
             rect: eff.rect,
             radii: eff.radii,
             color: eff.color,

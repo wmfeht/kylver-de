@@ -7,6 +7,7 @@ use kylver_tokens::{
 };
 use rune::{Color, Cursor, El, Shadow, TextStyle, col, el, row, text};
 
+use super::styles_fire_preview::{FirePreviewSpec, apply_fire_preview_border};
 use super::styles_plasma_preview::{PlasmaPreviewSpec, apply_plasma_preview_border};
 
 use crate::controls::{
@@ -287,7 +288,22 @@ pub(super) fn mini_terminal_window(
         .radius(radius)
         .fill(win_bg)
         .child(content);
-    let frame = apply_preview_effects(frame, style);
+    let frame = apply_inner_preview_effects(frame, style);
+    if style.border.is_visible() && style.border.effect == BorderEffect::Fire {
+        let wrapper =
+            apply_outer_preview_effects(el().size(MINI_WIN_W, MINI_WIN_H).radius(radius), style);
+        return apply_fire_preview_border(
+            wrapper,
+            frame,
+            FirePreviewSpec {
+                win_size: (MINI_WIN_W, MINI_WIN_H),
+                radius,
+                border: &style.border,
+                is_light: look.is_light,
+            },
+        );
+    }
+    let frame = apply_outer_preview_effects(frame, style);
     apply_preview_border(frame, look, radius, style)
 }
 
@@ -397,7 +413,7 @@ fn mini_terminal_body(look: &KylverLook, tokens: &SemanticTokens, win_bg: Color)
         )
 }
 
-fn apply_preview_effects(mut frame: El, style: &ResolvedWindowStyle) -> El {
+fn apply_outer_preview_effects(mut target: El, style: &ResolvedWindowStyle) -> El {
     let shadows = style
         .shadow_enabled
         .then_some(style.shadows.as_slice())
@@ -412,22 +428,43 @@ fn apply_preview_effects(mut frame: El, style: &ResolvedWindowStyle) -> El {
             color: to_rune_color(s.effective_rgba()),
             inset: false,
         });
-    let glows = style
+    let outer_glows = style
         .glow_enabled
         .then_some(style.glows.as_slice())
         .into_iter()
         .flatten()
-        .filter(|g| g.opacity > 1e-4)
+        .filter(|g| g.opacity > 1e-4 && g.placement == GlowPlacement::Outer)
         .map(|g| Shadow {
             x: 0.0,
             y: 0.0,
             blur: g.blur,
             spread: g.spread,
             color: to_rune_color(g.effective_rgba()),
-            inset: g.placement == GlowPlacement::Inner,
+            inset: false,
         });
-    for shadow in shadows.chain(glows) {
-        frame = frame.box_shadow(shadow);
+    for shadow in shadows.chain(outer_glows) {
+        target = target.box_shadow(shadow);
+    }
+    target
+}
+
+fn apply_inner_preview_effects(mut frame: El, style: &ResolvedWindowStyle) -> El {
+    let inner_glows = style
+        .glow_enabled
+        .then_some(style.glows.as_slice())
+        .into_iter()
+        .flatten()
+        .filter(|g| g.opacity > 1e-4 && g.placement == GlowPlacement::Inner)
+        .map(|g| Shadow {
+            x: 0.0,
+            y: 0.0,
+            blur: g.blur,
+            spread: g.spread,
+            color: to_rune_color(g.effective_rgba()),
+            inset: true,
+        });
+    for glow in inner_glows {
+        frame = frame.box_shadow(glow);
     }
     frame
 }

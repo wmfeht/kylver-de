@@ -65,7 +65,7 @@ pub(super) fn build_styles_editor(
     let resolved = resolve_window_style(selected, tokens);
     let theme_name = active_theme_label(state);
     let mut overridden = tokens.window_styles.overridden_fields(selected);
-    if resolved.border.effect == BorderEffect::PlasmaLightning {
+    if resolved.border.effect != BorderEffect::Solid {
         overridden.retain(|f| {
             !matches!(
                 f,
@@ -554,19 +554,25 @@ fn border_editable_rows(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<El
     if b.effect == BorderEffect::Solid {
         rows.extend(border_choice_rows(ctx, b, menu_layer));
     } else {
-        rows.push(plasma_effect_note(ctx.look()));
+        rows.push(border_effect_note(ctx.look(), b.effect));
     }
     rows
 }
 
-fn plasma_effect_note(look: &KylverLook) -> El {
+fn border_effect_note(look: &KylverLook, effect: BorderEffect) -> El {
     let note_ink = readable_body_ink(
         look,
         look.kit.c.bg_base,
         card_surface(look),
         look.kit.c.text_muted,
     );
-    text("Swirling plasma and crackling lightning around the outside edge.")
+    let copy = match effect {
+        BorderEffect::Fire => "Rising flames and glowing embers along the top edge.",
+        BorderEffect::PlasmaLightning | BorderEffect::Solid => {
+            "Swirling plasma and crackling lightning around the outside edge."
+        }
+    };
+    text(copy)
         .font(row_desc_font(look))
         .color(note_ink)
         .w_full()

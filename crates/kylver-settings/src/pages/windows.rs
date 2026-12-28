@@ -22,12 +22,13 @@ mod preview;
 mod styles_color_picker;
 mod styles_editor;
 mod styles_editor_footer;
+mod styles_fire_preview;
 mod styles_plasma_preview;
 mod styles_preview;
 
 pub use styles_color_picker::custom_color_modal;
 
-pub const SEARCH_KEYWORDS: &str = "windows workspaces tiling window layout layouts master dwindle scroll floating spacing gaps inner gap outer gap gapless margin padding workspace count slots number linked independent monitor switching sync extensions window styles border effect glow shadow plasma lightning electric at rest focused dragging moving";
+pub const SEARCH_KEYWORDS: &str = "windows workspaces tiling window layout layouts master dwindle scroll floating spacing gaps inner gap outer gap gapless margin padding workspace count slots number linked independent monitor switching sync extensions window styles border effect glow shadow plasma lightning electric fire flames embers at rest focused dragging moving";
 
 const WINDOW_LAYOUT_META: SearchMeta = SearchMeta::new(
     "windows-window-layout",
@@ -63,7 +64,7 @@ const WINDOW_STYLES_META: SearchMeta = SearchMeta::new(
     "windows-styles",
     "Window styles",
     "Edit border, glow and shadow for each window state.",
-    "window styles borders effect glow shadow plasma lightning electric at rest focused moving outline color",
+    "window styles borders effect glow shadow plasma lightning electric fire flames embers at rest focused moving outline color",
 );
 
 const STATIC_METAS: &[SearchMeta] = &[

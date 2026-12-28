@@ -185,6 +185,66 @@ fn plasma_lightning_border_compiles_effect_slot_and_animates() {
     assert_ne!(p_ov_a.mode.cache_key(), p_ov_b.mode.cache_key());
 }
 
+#[test]
+fn fire_border_compiles_into_underlay_with_top_bleed_and_animates() {
+    let tokens = SemanticTokens::dark_default();
+    let look = KylverLook::from_tokens(&tokens);
+    let fire = DecorationSpec {
+        borders: vec![BorderLayerSpec {
+            widths: BorderWidths::Sides {
+                top: 4.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            },
+            paint: BorderPaint::Fire(kylver_core::BorderFireSpec {
+                color: ColorRef::token("text.warning"),
+                intensity: 1.0,
+                speed: 1.0,
+            }),
+            ..BorderLayerSpec::default()
+        }],
+        shadows: Vec::new(),
+        ..DecorationSpec::default()
+    };
+    let f_res = resolve_spec(&fire, &tokens, &look);
+    assert!(f_res.has_continuous_animation());
+    assert!(f_res.has_underlay() && !f_res.has_overlay());
+    assert!(f_res.underlay_bleed().top >= 64 && f_res.underlay_bleed().bottom == 0);
+
+    let f_un_a = compile_window_decoration(&f_res, 640, 480, 0.25, true)
+        .underlay
+        .expect("fire underlay t=0.25");
+    let f_un_b = compile_window_decoration(&f_res, 640, 480, 0.75, true)
+        .underlay
+        .expect("fire underlay t=0.75");
+    assert!(matches!(f_un_a.mode, RenderMode::FullFrame { .. }));
+    assert_eq!(f_un_a.instances[0].params[1], KIND_EFFECT);
+    assert_eq!(f_un_a.plasma_effects.len(), 1);
+    assert_eq!(f_un_a.plasma_effects[0].kind, crate::BorderFxKind::Fire);
+    assert_ne!(f_un_a.mode.cache_key(), f_un_b.mode.cache_key());
+
+    let fire_with_inner_glow = DecorationSpec {
+        glows: vec![kylver_core::GlowLayerSpec {
+            placement: kylver_core::GlowPlacement::Inner,
+            blur: 8.0,
+            opacity: 0.4,
+            ..kylver_core::GlowLayerSpec::default()
+        }],
+        ..fire
+    };
+    let fg_res = resolve_spec(&fire_with_inner_glow, &tokens, &look);
+    let fg_comp = compile_window_decoration(&fg_res, 640, 480, 0.25, true);
+    assert!(matches!(
+        fg_comp.underlay.expect("underlay").mode,
+        RenderMode::FullFrame { .. }
+    ));
+    assert!(matches!(
+        fg_comp.overlay.expect("inner glow overlay").mode,
+        RenderMode::NineSlice { .. }
+    ));
+}
+
 fn gradient_border(width: f32, gradient: BorderGradientSpec) -> DecorationSpec {
     DecorationSpec {
         borders: vec![BorderLayerSpec {

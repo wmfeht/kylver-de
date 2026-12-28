@@ -280,11 +280,14 @@ impl BorderPlasmaSpec {
     }
 }
 
+pub type BorderFireSpec = BorderPlasmaSpec;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BorderPaint {
     Solid(ColorRef),
     Gradient(BorderGradientSpec),
     PlasmaLightning(BorderPlasmaSpec),
+    Fire(BorderFireSpec),
 }
 
 impl BorderPaint {
@@ -306,6 +309,7 @@ impl BorderPaint {
                 }
             }
             Self::PlasmaLightning(p) => Self::PlasmaLightning(p.sanitized()),
+            Self::Fire(f) => Self::Fire(f.sanitized()),
         }
     }
 }
