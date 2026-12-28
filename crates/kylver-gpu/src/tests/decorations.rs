@@ -379,4 +379,45 @@ fn decoration_host_renders_liquid_metal_border_via_rune_fx_and_animates() {
         frame_a, frame_b,
         "liquid metal specular flow must animate across timestamps"
     );
+
+    let square = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (13, 1, 0x4003),
+        crate::PlasmaBorderDraw {
+            radii: [0.0; 4],
+            ..fx_draw(crate::BorderFxKind::LiquidMetal, 0.25)
+        },
+    );
+    let corner_lit = count_lit_rect(&square, 36..44, 44..52);
+    assert!(
+        corner_lit > 20,
+        "square-corner liquid metal must light the 90-degree corner, got {corner_lit}"
+    );
+
+    let zero_alpha = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (13, 1, 0x4004),
+        crate::PlasmaBorderDraw {
+            radii: [f32::NAN; 4],
+            color: [0.84, 0.88, 0.94, 0.0],
+            thickness: f32::INFINITY,
+            time: f32::NAN,
+            ..fx_draw(crate::BorderFxKind::LiquidMetal, 0.0)
+        },
+    );
+    assert_eq!(count_lit_rect(&zero_alpha, 0..256, 0..256), 0);
+
+    host.handle_gpu_reset(&ctx).expect("gpu reset");
+    let after_reset = render_fx_test_frame(
+        &mut host,
+        &ctx,
+        (13, 1, 0x4005),
+        fx_draw(crate::BorderFxKind::PlasmaLightning, 0.25),
+    );
+    assert!(
+        count_lit_rect(&after_reset, 60..196, 20..42) > 200,
+        "switching from 1-layer LiquidMetal to 2-layer PlasmaLightning after GPU reset must render"
+    );
 }

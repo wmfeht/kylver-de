@@ -108,6 +108,17 @@ impl ResolvedBorderLayer {
     }
 
     #[must_use]
+    pub(crate) fn effective_widths(&self) -> [f32; 4] {
+        if self.dash.is_none() && matches!(self.paint, ResolvedBorderPaint::LiquidMetal { .. }) {
+            let w = self.max_width();
+            if w > 0.01 {
+                return [w.clamp(3.0, 16.0); 4];
+            }
+        }
+        self.widths
+    }
+
+    #[must_use]
     pub fn outward_extent(&self) -> [f32; 4] {
         if self.dash.is_none() {
             match self.paint {
@@ -122,7 +133,7 @@ impl ResolvedBorderLayer {
                 _ => {}
             }
         }
-        let [t, r, b, l] = self.widths;
+        let [t, r, b, l] = self.effective_widths();
         let factor = match self.placement {
             BorderPlacement::Outside => 1.0,
             BorderPlacement::Center => 0.5,

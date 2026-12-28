@@ -463,7 +463,9 @@ impl WindowShape {
             continuous,
         } = *self;
         let [x, y, w, h] = win_rect;
-        let [t, r, b, l] = border.widths;
+        let widths = border.effective_widths();
+        let [t, r, b, l] = widths;
+        let max_width = widths.into_iter().fold(0.0_f32, f32::max);
         let factor = match border.placement {
             BorderPlacement::Outside => 1.0,
             BorderPlacement::Center => 0.5,
@@ -495,7 +497,7 @@ impl WindowShape {
             window_rect: win_rect,
             window_radii: client_radii,
             radii: signed_radii,
-            max_width: border.max_width(),
+            max_width,
         }
     }
 }

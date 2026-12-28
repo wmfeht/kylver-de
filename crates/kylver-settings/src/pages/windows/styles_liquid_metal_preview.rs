@@ -38,10 +38,15 @@ impl MetalCacheKey {
             BorderPlacement::Center => 1,
             BorderPlacement::Inside => 2,
         };
+        let radius_q = if spec.radius > 0.0 {
+            ((spec.radius.clamp(0.0, 64.0) * 4.0).round() as u16).max(1)
+        } else {
+            0
+        };
         Self {
             win_w_q: (spec.win_size.0.max(1.0) * 4.0).round() as u16,
             win_h_q: (spec.win_size.1.max(1.0) * 4.0).round() as u16,
-            radius_q: (spec.radius.clamp(0.0, 64.0) * 4.0).round() as u16,
+            radius_q,
             thickness_q: (eff_thickness * 10.0).round() as u16,
             opacity_q: (spec.border.opacity.clamp(0.0, 1.0) * 255.0).round() as u16,
             placement,
@@ -223,15 +228,18 @@ pub(super) fn apply_liquid_metal_preview_border(frame: El, spec: LiquidMetalPrev
 
 fn metal_palette(rgba: Rgba) -> ([f32; 3], [f32; 3]) {
     let c = [
-        srgb_to_linear(rgba.r),
-        srgb_to_linear(rgba.g),
-        srgb_to_linear(rgba.b),
+        rgba.r.clamp(0.0, 1.0),
+        rgba.g.clamp(0.0, 1.0),
+        rgba.b.clamp(0.0, 1.0),
     ];
     let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
-    let lift = ((0.42 - luma) / 0.42).clamp(0.0, 1.0) * 0.35;
-    let tint = std::array::from_fn(|ch| c[ch] + ([0.88, 0.91, 0.94][ch] - c[ch]) * lift);
-    let light = std::array::from_fn(|ch| c[ch] + (1.0 - c[ch]) * 0.80);
-    (tint, light)
+    let lift = ((0.52 - luma) / 0.52).clamp(0.0, 1.0) * 0.35;
+    let tint_srgb = std::array::from_fn(|ch| c[ch] + ([0.92, 0.94, 0.96][ch] - c[ch]) * lift);
+    let light_srgb = std::array::from_fn(|ch| c[ch] + (1.0 - c[ch]) * 0.80);
+    (
+        tint_srgb.map(srgb_to_linear),
+        light_srgb.map(srgb_to_linear),
+    )
 }
 
 fn srgb_to_linear(c: f32) -> f32 {
@@ -374,5 +382,51 @@ mod tests {
         let p1 = cached_metal_pixels(&field, &s0);
         let p2 = cached_metal_pixels(&MetalField::from_spec(&s3).0, &s3);
         assert_eq!(p1.signature(), p2.signature());
+    }
+
+    #[test]
+    fn liquid_metal_preview_distinguishes_placements_square_corners_and_straight_alpha() {
+        let out_b = test_metal_border(6.0, BorderPlacement::Outside);
+        let ctr_b = test_metal_border(6.0, BorderPlacement::Center);
+        let in_b = test_metal_border(6.0, BorderPlacement::Inside);
+        let half_b = ResolvedBorderStyle {
+            opacity: 0.5,
+            ..out_b.clone()
+        };
+        let make = |border, radius| LiquidMetalPreviewSpec {
+            win_size: (184.0, 96.0),
+            radius,
+            border,
+            is_light: false,
+        };
+        let k_out = MetalCacheKey::from_spec(&make(&out_b, 0.0));
+        let k_tiny_r = MetalCacheKey::from_spec(&make(&out_b, 0.05));
+        let k_ctr = MetalCacheKey::from_spec(&make(&ctr_b, 0.0));
+        let k_in = MetalCacheKey::from_spec(&make(&in_b, 0.0));
+        assert_ne!(k_out, k_tiny_r);
+        assert_ne!(k_out, k_ctr);
+        assert_ne!(k_ctr, k_in);
+
+        let (f_full, pad_out) = MetalField::from_spec(&make(&out_b, 0.0));
+        let (_, pad_ctr) = MetalField::from_spec(&make(&ctr_b, 0.0));
+        let (_, pad_in) = MetalField::from_spec(&make(&in_b, 0.0));
+        assert_eq!(
+            (pad_out > pad_ctr, pad_ctr > pad_in, f_full.outer_radius),
+            (true, true, 0.0)
+        );
+
+        let (_, _, rgba_full) = f_full.rasterize_bytes();
+        let (_, _, rgba_half) = MetalField::from_spec(&make(&half_b, 0.0))
+            .0
+            .rasterize_bytes();
+        let (a, b) = rgba_full
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba_half.as_chunks::<4>().0.iter())
+            .find(|(p, _)| p[3] == 255)
+            .expect("opaque tube pixel");
+        assert_eq!(&a[..3], &b[..3]);
+        assert!((126..=129).contains(&b[3]));
     }
 }
