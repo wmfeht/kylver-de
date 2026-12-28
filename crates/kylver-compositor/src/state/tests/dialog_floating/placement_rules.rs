@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT
+
+use super::*;
+
+#[test]
+fn parentless_non_modal_xdg_dialog_v1_gtk4_launches_tiled() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-gtk4-parentless-dialog-test", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    let shell = client.shell(6, 6);
+    let wm_dialog: XdgWmDialogV1 = client.bind(1);
+
+    // Reproduce GTK4 / Ghostty startup sequence: set_parent(nil) + get_xdg_dialog + unset_modal.
+    let ghostty = shell.window();
+    ghostty.top.set_parent(None);
+    ghostty.top.set_title("Ghostty".to_owned());
+    ghostty.top.set_app_id("com.mitchellh.ghostty".to_owned());
+    let ghostty_dlg: XdgDialogV1 = wm_dialog.get_xdg_dialog(&ghostty.top, &shell.qh, ());
+    ghostty_dlg.unset_modal();
+    let ghostty_id = client.map(&mut display, &mut state, &ghostty);
+
+    let ghostty_win = state.core.window(ghostty_id).expect("ghostty");
+    assert!(
+        !ghostty_win.floating,
+        "parentless non-modal GTK4 toplevel must launch tiled"
+    );
+    let ghostty_top_id = ghostty.top.id().protocol_id();
+    let (_, first_states) = client
+        .events
+        .toplevel_configure_history
+        .get(&ghostty_top_id)
+        .and_then(|h| h.first())
+        .expect("initial configure for ghostty");
+    assert!(
+        is_tiled_state(first_states),
+        "first configure for parentless GTK4 toplevel must include tiled state, got {first_states:?}"
+    );
+
+    // Also verify parentless get_xdg_dialog without explicit unset_modal launches tiled.
+    let second = shell.window();
+    let _second_dlg: XdgDialogV1 = wm_dialog.get_xdg_dialog(&second.top, &shell.qh, ());
+    let second_id = client.map(&mut display, &mut state, &second);
+    assert!(
+        !state.core.window(second_id).expect("second").floating,
+        "parentless non-modal xdg_dialog_v1 without unset_modal must launch tiled"
+    );
+}
+
+#[test]
+fn explicit_floating_false_rule_overrides_heuristic_auto_float_but_not_modal() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let user_rules = tmp.path().join("rules");
+    std::fs::create_dir_all(&user_rules).expect("mkdir user rules");
+    std::fs::write(
+        user_rules.join("force-tile.toml"),
+        r#"
+[match]
+app_id = { mode = "exact", value = "org.example.ForceTiled" }
+
+[placement]
+floating = false
+"#,
+    )
+    .expect("write rule");
+
+    let (mut display, mut state, mut client) =
+        desktop("kylver-force-tile-rule-test", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    state.reload_rules_from_dirs(vec![user_rules.clone()], Some(user_rules));
+
+    let shell = client.shell(6, 6);
+    let fixed = shell.window();
+    fixed.top.set_app_id("org.example.ForceTiled".to_owned());
+    fixed.top.set_min_size(420, 300);
+    fixed.top.set_max_size(420, 300);
+    let fixed_id = client.map(&mut display, &mut state, &fixed);
+    assert!(
+        !state.core.window(fixed_id).expect("fixed").floating,
+        "explicit floating = false rule must override fixed-size auto-float heuristic"
+    );
+
+    let wm_dialog: XdgWmDialogV1 = client.bind(1);
+    let modal = shell.window();
+    modal.top.set_app_id("org.example.ForceTiled".to_owned());
+    modal.top.set_parent(Some(&fixed.top));
+    let role: XdgDialogV1 = wm_dialog.get_xdg_dialog(&modal.top, &shell.qh, ());
+    role.set_modal();
+    let modal_id = client.map(&mut display, &mut state, &modal);
+    assert!(
+        state.core.window(modal_id).expect("modal").floating,
+        "modal xdg_dialog_v1 must still float even with floating = false rule"
+    );
+}

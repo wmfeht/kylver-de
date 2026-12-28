@@ -327,7 +327,7 @@ impl KylverState {
             self.apply_modal_presentation(id, &toplevel, was_focused);
         } else {
             let is_pending = self.pending_toplevel_placement.contains_key(&id);
-            if self.has_cross_client_parent(id) || is_pending {
+            if self.is_elevated_dialog(id) || is_pending {
                 let _ = self.apply_auto_float_placement(id, is_pending);
             }
         }

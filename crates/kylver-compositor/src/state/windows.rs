@@ -24,8 +24,8 @@ use crate::{focus::FocusTarget, xwayland::ManagedWindow};
 
 use super::{
     KylverState, PendingToplevelPlacement, UnmappedWaylandToplevel, effects::set_xdg_modes,
-    expand_size_hints_with_insets, modals::ModalFocusCheck,
-    placement::surface_has_cross_client_parent, raw_wayland_size_hints, wayland_toplevel_metadata,
+    expand_size_hints_with_insets, modals::ModalFocusCheck, raw_wayland_size_hints,
+    wayland_toplevel_metadata,
 };
 
 struct PreAddWorkspaceSnapshot {
@@ -294,10 +294,6 @@ impl KylverState {
             parent_win.map_or_else(|| self.core.focused_workspace_key(), |p| p.workspace_key());
         let is_modal = is_surface_modal(wl_surface);
         self.core.is_workspace_key_floating_layout(key)
-            || is_modal
-            || surface_has_cross_client_parent(surface)
-            || self.xdg_dialog_surfaces.contains(&wl_surface.id())
-            || raw_wayland_size_hints(wl_surface).is_fixed_size()
             || matches!(
                 self.resolve_surface_placement(surface, key.output, is_modal),
                 InitialPlacement::Float { .. }
