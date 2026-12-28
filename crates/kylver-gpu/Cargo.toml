@@ -17,6 +17,7 @@ kylver-core.workspace = true
 kylver-protocol.workspace = true
 kylver-tokens.workspace = true
 rune.workspace = true
+rune-fx.workspace = true
 rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 thiserror.workspace = true

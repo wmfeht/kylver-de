@@ -49,6 +49,12 @@ pub enum ResolvedBorderPaint {
         speed_deg_per_sec: f32,
         stops: Vec<ResolvedGradientStop>,
     },
+    PlasmaLightning {
+        color: Color,
+        intensity: f32,
+        speed: f32,
+        is_light: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -81,6 +87,11 @@ impl ResolvedBorderLayer {
 
     #[must_use]
     pub fn outward_extent(&self) -> [f32; 4] {
+        if self.dash.is_none() && matches!(self.paint, ResolvedBorderPaint::PlasmaLightning { .. })
+        {
+            let reach = (56.0 + self.max_width() * 2.2).clamp(60.0, 92.0);
+            return [reach; 4];
+        }
         let [t, r, b, l] = self.widths;
         let factor = match self.placement {
             BorderPlacement::Outside => 1.0,
@@ -158,17 +169,7 @@ impl ResolvedDecoration {
         if !self.enabled {
             return false;
         }
-        let border_anim = self.borders.iter().any(|b| {
-            let dash_anim = b.dash.is_some_and(|d| d.speed.abs() > 1e-3);
-            let grad_anim = matches!(
-                b.paint,
-                ResolvedBorderPaint::Gradient {
-                    speed_deg_per_sec,
-                    ..
-                } if speed_deg_per_sec.abs() > 1e-3
-            );
-            b.opacity > 1e-4 && (dash_anim || grad_anim)
-        });
+        let border_anim = self.borders.iter().any(border_layer_is_animated);
         let glow_anim = self
             .glows
             .iter()
@@ -344,6 +345,12 @@ fn resolve_border(spec: &BorderLayerSpec, look: &KylverLook) -> ResolvedBorderLa
 
     let paint = match &spec.paint {
         BorderPaint::Solid(c) => ResolvedBorderPaint::Solid(resolve_color(c, look)),
+        BorderPaint::PlasmaLightning(p) => ResolvedBorderPaint::PlasmaLightning {
+            color: resolve_color(&p.color, look),
+            intensity: p.intensity,
+            speed: p.speed,
+            is_light: look.is_light,
+        },
         BorderPaint::Gradient(g) => ResolvedBorderPaint::Gradient {
             kind: g.kind,
             angle_deg: g.angle_deg,
@@ -457,5 +464,23 @@ fn lookup_token_color(name: &str, look: &KylverLook) -> Color {
         "white" => Color::WHITE,
         "black" => Color::BLACK,
         _ => look.border_base,
+    }
+}
+
+fn border_layer_is_animated(layer: &ResolvedBorderLayer) -> bool {
+    if layer.opacity <= 1e-4 || layer.max_width() <= 0.01 {
+        return false;
+    }
+    if let Some(dash) = layer.dash {
+        return dash.speed.abs() > 1e-3;
+    }
+    match layer.paint {
+        ResolvedBorderPaint::Gradient {
+            speed_deg_per_sec, ..
+        } => speed_deg_per_sec.abs() > 1e-3,
+        ResolvedBorderPaint::PlasmaLightning {
+            intensity, speed, ..
+        } => intensity > 1e-4 && speed.abs() > 1e-3,
+        ResolvedBorderPaint::Solid(_) => false,
     }
 }

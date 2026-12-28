@@ -195,3 +195,42 @@ fn assert_live_updates(
     engine.prune_closed(&live);
     assert!(!engine.is_animating());
 }
+
+#[test]
+fn plasma_lightning_pauses_continuous_animation_when_window_is_off_workspace() {
+    let tokens = SemanticTokens::dark_default();
+    let plasma_spec = DecorationSpec {
+        borders: vec![BorderLayerSpec {
+            widths: BorderWidths::Uniform(3.0),
+            paint: BorderPaint::PlasmaLightning(kylver_core::BorderPlasmaSpec {
+                color: ColorRef::token("border.accent"),
+                intensity: 1.0,
+                speed: 1.0,
+            }),
+            ..BorderLayerSpec::default()
+        }],
+        shadows: Vec::new(),
+        ..DecorationSpec::default()
+    };
+    let win = WindowId(77);
+    let mut provider = MapProvider(HashMap::from([(win, plasma_spec)]));
+    let mut engine = SsdEngine::new(&tokens, 1);
+    let ctx = WindowDecorationContext {
+        window_id: win,
+        focused: true,
+        ..WindowDecorationContext::default()
+    };
+
+    engine.update_window(&mut provider, &ctx, &tokens, 1);
+    assert!(engine.is_animating());
+    assert!(engine.tick(0.016, true));
+
+    let empty_visible: HashSet<WindowId> = HashSet::new();
+    engine.set_visible_windows(&empty_visible, true);
+    assert!(!engine.is_animating());
+    assert!(!engine.tick(0.016, true));
+
+    let restored_visible: HashSet<WindowId> = [win].into_iter().collect();
+    engine.set_visible_windows(&restored_visible, true);
+    assert!(engine.is_animating());
+}

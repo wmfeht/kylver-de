@@ -2,10 +2,12 @@
 
 use kylver_kit::{IconName, KylverLook, to_rune_color};
 use kylver_tokens::{
-    BorderEdges, BorderPlacement, GlowPlacement, ResolvedWindowStyle, SemanticTokens,
+    BorderEdges, BorderEffect, BorderPlacement, GlowPlacement, ResolvedWindowStyle, SemanticTokens,
     WindowStyleState, resolve_window_style,
 };
 use rune::{Color, Cursor, El, Shadow, TextStyle, col, el, row, text};
+
+use super::styles_plasma_preview::{PlasmaPreviewSpec, apply_plasma_preview_border};
 
 use crate::controls::{
     body_font, card_surface, mono_font, panel_border, row_desc_font, row_title_font, scaled_font,
@@ -144,7 +146,7 @@ fn overview_preview_tile(
     let c = &look.kit.c;
     let resolved = resolve_window_style(style_state, tokens);
     let subtitle = resolved.overview_subtitle();
-    let tile_w = if content_width >= 940.0 { 224.0 } else { 208.0 };
+    let tile_w = if content_width >= 940.0 { 228.0 } else { 220.0 };
 
     col()
         .key(format!("windows-style-card-{}", style_state.as_str()))
@@ -154,10 +156,10 @@ fn overview_preview_tile(
             style_state.label()
         ))
         .w(tile_w)
-        .min_w(196.0)
-        .px(10.0)
-        .py(8.0)
-        .gap(20.0)
+        .min_w(218.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(24.0)
         .items_center()
         .radius(look.round(10.0))
         .hover(look.kit.alpha(c.bg_accent, 0.06))
@@ -200,7 +202,7 @@ fn editor_state_tab(look: &KylverLook, tokens: &SemanticTokens, spec: EditorTabS
         .role("button")
         .label(format!("{} ({})", style_state.label(), spec.status))
         .checked(spec.selected)
-        .min_w(212.0)
+        .min_w(224.0)
         .hover(look.kit.alpha(c.bg_accent, 0.06))
         .press(look.kit.alpha(c.bg_accent, 0.12))
         .cursor(Cursor::Pointer)
@@ -212,7 +214,7 @@ fn editor_state_tab(look: &KylverLook, tokens: &SemanticTokens, spec: EditorTabS
         })
         .child(
             el().w_full()
-                .px(14.0)
+                .px(18.0)
                 .pt(28.0)
                 .pb(24.0)
                 .center()
@@ -223,7 +225,7 @@ fn editor_state_tab(look: &KylverLook, tokens: &SemanticTokens, spec: EditorTabS
     if spec.compact {
         tile = tile.grow(1.0);
     } else {
-        tile = tile.grow(1.0).flex_basis(220.0);
+        tile = tile.grow(1.0).flex_basis(228.0);
     }
     tile
 }
@@ -286,7 +288,7 @@ pub(super) fn mini_terminal_window(
         .fill(win_bg)
         .child(content);
     let frame = apply_preview_effects(frame, style);
-    apply_preview_border(frame, look, style)
+    apply_preview_border(frame, look, radius, style)
 }
 
 fn terminal_body_bg(tokens: &SemanticTokens) -> Color {
@@ -430,9 +432,25 @@ fn apply_preview_effects(mut frame: El, style: &ResolvedWindowStyle) -> El {
     frame
 }
 
-fn apply_preview_border(frame: El, look: &KylverLook, style: &ResolvedWindowStyle) -> El {
+fn apply_preview_border(
+    frame: El,
+    look: &KylverLook,
+    radius: f32,
+    style: &ResolvedWindowStyle,
+) -> El {
     if !style.border.is_visible() {
         return frame;
+    }
+    if style.border.effect == BorderEffect::PlasmaLightning {
+        return apply_plasma_preview_border(
+            frame,
+            PlasmaPreviewSpec {
+                win_size: (MINI_WIN_W, MINI_WIN_H),
+                radius,
+                border: &style.border,
+                is_light: look.is_light,
+            },
+        );
     }
     let border_color = to_rune_color(style.border.effective_rgba());
     let w = style.border.thickness;

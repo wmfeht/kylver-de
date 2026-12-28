@@ -230,7 +230,30 @@ impl KylverState {
             self.update_single_window_decoration(entry, &pass);
         }
 
+        let visible_ids = self.collect_visible_decoration_ids(&visible_windows);
+        self.ssd_engine
+            .set_visible_windows(&visible_ids, snap.tokens.motion.animations_enabled);
+
         self.decorations_dirty = false;
+    }
+
+    fn collect_visible_decoration_ids(
+        &self,
+        primary_visible: &[kylver_core::ReconciledWindow],
+    ) -> std::collections::HashSet<WindowId> {
+        let focused_output = self.core.focused_output();
+        let secondary = self
+            .core
+            .outputs()
+            .values()
+            .filter(|out| out.is_independent() && out.id != focused_output)
+            .flat_map(|out| self.core.windows_back_to_front_on_output(out.id))
+            .map(|w| w.id);
+        primary_visible
+            .iter()
+            .map(|entry| entry.id)
+            .chain(secondary)
+            .collect()
     }
 
     #[must_use]

@@ -8,7 +8,8 @@ use kylver_core::{
     WindowPose,
 };
 use kylver_gpu::{
-    DecorationDrawOutput, DecorationSurfaceId, GradientRingDraw, SceneTextureKey, VulkanHostContext,
+    BorderOverlayEffects, DecorationDrawOutput, DecorationSurfaceId, GradientRingDraw,
+    PlasmaBorderDraw, SceneTextureKey, VulkanHostContext, WindowFullFrameDraw,
 };
 use kylver_ssd::{
     CompiledPass, CompiledTabIndicator, CompiledWindowLabel, DEFAULT_LABEL_HEIGHT, DecorationPass,
@@ -584,6 +585,25 @@ fn build_gradient_draws(pass: &CompiledPass) -> Vec<GradientRingDraw> {
         .collect()
 }
 
+fn build_plasma_draws(window_id: WindowId, pass: &CompiledPass) -> Vec<PlasmaBorderDraw> {
+    let base_seed = (window_id.0 as u32).wrapping_mul(2654435761).max(1);
+    pass.plasma_effects
+        .iter()
+        .enumerate()
+        .map(|(idx, eff)| PlasmaBorderDraw {
+            rect: eff.rect,
+            radii: eff.radii,
+            color: eff.color,
+            thickness: eff.thickness,
+            opacity: eff.opacity,
+            intensity: eff.intensity,
+            time: eff.time,
+            seed: base_seed.wrapping_add(idx as u32).max(1),
+            is_light: eff.is_light,
+        })
+        .collect()
+}
+
 fn is_stale_decoration_surface(
     host: &StageBSceneHost,
     surf_id: DecorationSurfaceId,
@@ -980,7 +1000,7 @@ impl StageBSceneHost {
         &mut self,
         ctx: &VulkanHostContext,
         pass_info: (WindowId, &CompiledPass, bool),
-        gradient_draws: &[GradientRingDraw],
+        effects: BorderOverlayEffects<'_>,
     ) -> Option<DecorationDrawOutput> {
         let (window_id, pass, is_transitioning) = pass_info;
         let pass_tag = match pass.pass {
@@ -991,7 +1011,7 @@ impl StageBSceneHost {
             RenderMode::NineSlice { .. } => self.render_nine_slice_pass(
                 ctx,
                 (window_id, pass_tag, pass, is_transitioning),
-                gradient_draws,
+                effects.gradients,
             ),
             RenderMode::FullFrame {
                 width,
@@ -1000,15 +1020,16 @@ impl StageBSceneHost {
                 ..
             } => self
                 .decoration_host
-                .render_window_full_frame(
+                .render_window_full_frame_with_effects(
                     ctx,
-                    window_id,
-                    pass_tag,
-                    cache_key,
-                    width,
-                    height,
-                    &pass.instances,
-                    gradient_draws,
+                    WindowFullFrameDraw {
+                        window_id,
+                        pass_tag,
+                        cache_key,
+                        size: (width, height),
+                        instances: &pass.instances,
+                        effects,
+                    },
                 )
                 .map_err(|err| {
                     warn!(error = %err, "failed to render full-frame Rune window decoration");
@@ -1024,7 +1045,12 @@ impl StageBSceneHost {
         updated: &mut bool,
     ) -> Option<DecorationDrawOutput> {
         let gradient_draws = build_gradient_draws(pass_info.1);
-        let meta = self.render_decoration_pass_mode(ctx, pass_info, &gradient_draws)?;
+        let plasma_draws = build_plasma_draws(pass_info.0, pass_info.1);
+        let effects = BorderOverlayEffects {
+            gradients: &gradient_draws,
+            plasma: &plasma_draws,
+        };
+        let meta = self.render_decoration_pass_mode(ctx, pass_info, effects)?;
         self.register_decoration_output(meta, updated);
         Some(meta)
     }

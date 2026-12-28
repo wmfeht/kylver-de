@@ -38,8 +38,8 @@ use rune::text::Atlas;
 
 pub use animator::DecorationAnimator;
 pub use compiler::{
-    CompiledPass, CompiledWindowDecoration, DecorationPass, GradientRingEffect, RenderMode,
-    compile_window_decoration,
+    CompiledPass, CompiledWindowDecoration, DecorationPass, GradientRingEffect, PlasmaBorderEffect,
+    RenderMode, compile_window_decoration,
 };
 pub use label::{
     CompiledWindowLabel, DEFAULT_LABEL_HEIGHT, LABEL_WIDTH_BUCKET_PX, MAX_LABEL_HEIGHT,
@@ -179,6 +179,15 @@ impl SsdEngine {
 
     pub fn prune_closed(&mut self, live: &HashSet<WindowId>) {
         self.prune_closed_with(|id| live.contains(&id));
+    }
+
+    pub fn set_visible_windows(&mut self, visible: &HashSet<WindowId>, animations_enabled: bool) {
+        if self
+            .animator
+            .set_visible_windows(visible, animations_enabled)
+        {
+            self.bump_revision();
+        }
     }
 
     pub fn update_window(

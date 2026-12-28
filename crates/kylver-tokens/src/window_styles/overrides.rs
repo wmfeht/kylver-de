@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    BorderEdges, BorderPlacement, BorderStyleConfig, GlowLayerConfig, GlowPlacement,
+    BorderEdges, BorderEffect, BorderPlacement, BorderStyleConfig, GlowLayerConfig, GlowPlacement,
     GlowStyleConfig, ShadowLayerConfig, ShadowStyleConfig, StyleColorRef, WindowStateStyleConfig,
     WindowStyleState, clamp_finite,
 };
@@ -17,6 +17,7 @@ pub enum WindowStyleField {
     BorderOpacity,
     BorderPlacement,
     BorderEdges,
+    BorderEffect,
     GlowEnabled,
     GlowColor(usize),
     GlowPlacement(usize),
@@ -43,6 +44,7 @@ impl WindowStyleField {
             Self::BorderOpacity => "border opacity",
             Self::BorderPlacement => "border placement",
             Self::BorderEdges => "border edges",
+            Self::BorderEffect => "border effect",
             Self::GlowEnabled => "glow toggle",
             Self::GlowColor(_) => "glow color",
             Self::GlowPlacement(_) => "glow placement",
@@ -69,6 +71,7 @@ impl WindowStyleField {
             Self::BorderOpacity => "border-opacity".to_owned(),
             Self::BorderPlacement => "border-placement".to_owned(),
             Self::BorderEdges => "border-edges".to_owned(),
+            Self::BorderEffect => "border-effect".to_owned(),
             Self::GlowEnabled => "glow-enabled".to_owned(),
             Self::GlowColor(i) => format!("glow-color-{i}"),
             Self::GlowPlacement(i) => format!("glow-placement-{i}"),
@@ -101,6 +104,8 @@ pub struct BorderStyleOverride {
     pub placement: Option<BorderPlacement>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edges: Option<BorderEdges>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effect: Option<BorderEffect>,
 }
 
 fn merge_opt<T: Clone>(dst: &mut Option<T>, src: &Option<T>) {
@@ -191,6 +196,7 @@ impl BorderStyleOverride {
             && self.opacity.is_none()
             && self.placement.is_none()
             && self.edges.is_none()
+            && self.effect.is_none()
     }
 
     #[must_use]
@@ -202,6 +208,7 @@ impl BorderStyleOverride {
             opacity: self.opacity.map(|v| clamp_finite(v, 0.0, 1.0, 1.0)),
             placement: self.placement,
             edges: self.edges,
+            effect: self.effect,
         }
     }
 
@@ -212,6 +219,7 @@ impl BorderStyleOverride {
         merge_opt(&mut self.opacity, &other.opacity);
         merge_opt(&mut self.placement, &other.placement);
         merge_opt(&mut self.edges, &other.edges);
+        merge_opt(&mut self.effect, &other.effect);
     }
 
     #[must_use]
@@ -223,6 +231,7 @@ impl BorderStyleOverride {
             opacity: self.opacity.unwrap_or(base.opacity),
             placement: self.placement.unwrap_or(base.placement),
             edges: self.edges.unwrap_or(base.edges),
+            effect: self.effect.unwrap_or(base.effect),
         }
         .normalized()
     }
@@ -258,6 +267,12 @@ impl BorderStyleOverride {
             out,
         );
         push_diff(&self.edges, &base.edges, WindowStyleField::BorderEdges, out);
+        push_diff(
+            &self.effect,
+            &base.effect,
+            WindowStyleField::BorderEffect,
+            out,
+        );
     }
 
     pub fn prune_matching_defaults(&mut self, base: &BorderStyleConfig) {
@@ -267,6 +282,7 @@ impl BorderStyleOverride {
         prune_f32(&mut self.opacity, base.opacity);
         prune_eq(&mut self.placement, &base.placement);
         prune_eq(&mut self.edges, &base.edges);
+        prune_eq(&mut self.effect, &base.effect);
     }
 }
 
@@ -927,7 +943,8 @@ impl WindowStateStyleOverride {
             | WindowStyleField::BorderThickness
             | WindowStyleField::BorderOpacity
             | WindowStyleField::BorderPlacement
-            | WindowStyleField::BorderEdges => self.reset_border_field(field),
+            | WindowStyleField::BorderEdges
+            | WindowStyleField::BorderEffect => self.reset_border_field(field),
             WindowStyleField::GlowEnabled
             | WindowStyleField::GlowColor(_)
             | WindowStyleField::GlowPlacement(_)
@@ -955,6 +972,7 @@ impl WindowStateStyleOverride {
             WindowStyleField::BorderOpacity => border.opacity = None,
             WindowStyleField::BorderPlacement => border.placement = None,
             WindowStyleField::BorderEdges => border.edges = None,
+            WindowStyleField::BorderEffect => border.effect = None,
             _ => {}
         }
         if border.is_empty() {

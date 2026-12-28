@@ -91,15 +91,15 @@ pub use wallpaper_hdr::{
     parse_avif_color_metadata,
 };
 pub use window_styles::{
-    BorderEdges, BorderPlacement, BorderStyleConfig, BorderStyleOverride, GlowLayerConfig,
-    GlowLayerOverride, GlowPlacement, GlowStyleConfig, GlowStyleOverride, ResolvedBorderStyle,
-    ResolvedGlowLayer, ResolvedShadowLayer, ResolvedStyleColor, ResolvedWindowStyle,
-    ShadowLayerConfig, ShadowLayerOverride, ShadowStyleConfig, ShadowStyleOverride,
-    StyleColorGroup, StyleColorRef, StyleColorTokenEntry, WINDOW_STYLE_COLOR_TOKENS,
-    WindowStateStyleConfig, WindowStateStyleOverride, WindowStyleDefaults, WindowStyleField,
-    WindowStyleState, WindowStylesOverride, WindowStylesTokens, resolve_style_color,
-    resolve_token_color, resolve_window_style, resolve_window_style_with_defaults,
-    token_display_label,
+    BorderEdges, BorderEffect, BorderPlacement, BorderStyleConfig, BorderStyleOverride,
+    GlowLayerConfig, GlowLayerOverride, GlowPlacement, GlowStyleConfig, GlowStyleOverride,
+    ResolvedBorderStyle, ResolvedGlowLayer, ResolvedShadowLayer, ResolvedStyleColor,
+    ResolvedWindowStyle, ShadowLayerConfig, ShadowLayerOverride, ShadowStyleConfig,
+    ShadowStyleOverride, StyleColorGroup, StyleColorRef, StyleColorTokenEntry,
+    WINDOW_STYLE_COLOR_TOKENS, WindowStateStyleConfig, WindowStateStyleOverride,
+    WindowStyleDefaults, WindowStyleField, WindowStyleState, WindowStylesOverride,
+    WindowStylesTokens, resolve_style_color, resolve_token_color, resolve_window_style,
+    resolve_window_style_with_defaults, token_display_label,
 };
 
 #[cfg(test)]

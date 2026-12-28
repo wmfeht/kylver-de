@@ -4,8 +4,9 @@ use crate::color::Rgba;
 use crate::tokens::SemanticTokens;
 
 use super::{
-    BorderEdges, BorderPlacement, GlowLayerConfig, GlowPlacement, ShadowLayerConfig, StyleColorRef,
-    WindowStateStyleConfig, WindowStyleDefaults, WindowStyleState, resolve_style_color,
+    BorderEdges, BorderEffect, BorderPlacement, GlowLayerConfig, GlowPlacement, ShadowLayerConfig,
+    StyleColorRef, WindowStateStyleConfig, WindowStyleDefaults, WindowStyleState,
+    resolve_style_color,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,6 +18,7 @@ pub struct ResolvedBorderStyle {
     pub opacity: f32,
     pub placement: BorderPlacement,
     pub edges: BorderEdges,
+    pub effect: BorderEffect,
 }
 
 impl ResolvedBorderStyle {
@@ -32,7 +34,9 @@ impl ResolvedBorderStyle {
 
     #[must_use]
     pub fn is_visible(&self) -> bool {
-        self.enabled && self.thickness > 0.0 && self.opacity > 0.0
+        self.enabled
+            && self.opacity > 0.0
+            && (self.thickness > 0.0 || self.effect == BorderEffect::PlasmaLightning)
     }
 }
 
@@ -101,6 +105,9 @@ impl ResolvedWindowStyle {
         }
         let px = self.border.thickness.round() as u32;
         let color = self.border.color_ref.short_label();
+        if self.border.effect == BorderEffect::PlasmaLightning {
+            return format!("Plasma · {color}");
+        }
         match self.border.edges {
             BorderEdges::All => format!("{px} px · {color}"),
             edge => format!("{px} px {} · {color}", edge.short_label()),
@@ -176,6 +183,7 @@ fn resolve_border_style(
         opacity: cfg.opacity,
         placement: cfg.placement,
         edges: cfg.edges,
+        effect: cfg.effect,
     }
 }
 

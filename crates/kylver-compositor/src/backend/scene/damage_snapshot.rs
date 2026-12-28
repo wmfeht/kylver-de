@@ -58,6 +58,7 @@ pub(super) struct DamageSnapshotInput<'a> {
     pub(super) window_ssd_specs: &'a HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
     pub(super) window_decorations: &'a HashMap<WindowId, WindowDecorationPlan>,
     pub(super) deco_view_ids: &'a HashMap<DecorationSurfaceId, (u64, u64)>,
+    pub(super) deco_content_revs: &'a HashMap<u64, u64>,
     pub(super) panel_specs: &'a [PanelDrawSpec],
     pub(super) ssd_metrics: &'a SsdMetrics,
     pub(super) spec: OutputRenderTargetSpec,
@@ -281,18 +282,21 @@ fn compute_window_deco_radius(
 
 fn mix_deco_view_id(
     deco_view_ids: &HashMap<DecorationSurfaceId, (u64, u64)>,
+    deco_content_revs: &HashMap<u64, u64>,
     surf_id: DecorationSurfaceId,
     chrome_hash: &mut u64,
 ) {
     if let Some(&(ext_id, generation)) = deco_view_ids.get(&surf_id) {
         fnv1a_mix_u64(chrome_hash, ext_id);
         fnv1a_mix_u64(chrome_hash, generation);
+        let content_rev = deco_content_revs.get(&ext_id).copied().unwrap_or(0);
+        fnv1a_mix_u64(chrome_hash, content_rev);
     }
 }
 
 fn mix_deco_plan_chrome(
     deco_plan: WindowDecorationPlan,
-    deco_view_ids: &HashMap<DecorationSurfaceId, (u64, u64)>,
+    input: &DamageSnapshotInput<'_>,
     pose_and_visual: (&WindowPose, Rect),
     chrome_state: (&mut Rect, &mut u64),
 ) {
@@ -317,7 +321,12 @@ fn mix_deco_plan_chrome(
             *chrome_logical,
             project_deco(expand_rect_by_render_mode_bleed(anchor_rect, mode)),
         );
-        mix_deco_view_id(deco_view_ids, surf_id, chrome_hash);
+        mix_deco_view_id(
+            input.deco_view_ids,
+            input.deco_content_revs,
+            surf_id,
+            chrome_hash,
+        );
     }
     if let Some((tab_id, off_x, off_y, cw, ch, _, _)) = deco_plan.tab_indicator {
         let tab_rect = Rect::new(
@@ -327,7 +336,12 @@ fn mix_deco_plan_chrome(
             ch.max(1) as f32,
         );
         *chrome_logical = union_rect(*chrome_logical, project_deco(tab_rect));
-        mix_deco_view_id(deco_view_ids, tab_id, chrome_hash);
+        mix_deco_view_id(
+            input.deco_view_ids,
+            input.deco_content_revs,
+            tab_id,
+            chrome_hash,
+        );
     }
 }
 
@@ -413,7 +427,7 @@ fn build_window_chrome_element(
     if let Some(plan) = deco_plan {
         mix_deco_plan_chrome(
             plan,
-            input.deco_view_ids,
+            input,
             (pose, visual_rect),
             (&mut chrome_logical, &mut chrome_hash),
         );
@@ -1022,4 +1036,23 @@ pub(super) fn build_output_damage_snapshot(input: &DamageSnapshotInput<'_>) -> O
     push_pointer_and_dnd_elements(input, &mut elements);
 
     OutputSceneSnapshot { global, elements }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_place_decoration_content_rev_bump_changes_chrome_hash() {
+        let surf_id = DecorationSurfaceId::NineSlicePatch(42);
+        let deco_view_ids = HashMap::from([(surf_id, (700_u64, 1_u64))]);
+        let rev_a = HashMap::from([(700_u64, 1_u64)]);
+        let rev_b = HashMap::from([(700_u64, 2_u64)]);
+
+        let mut hash_a = 0xcbf2_9ce4_8422_2325_u64;
+        let mut hash_b = 0xcbf2_9ce4_8422_2325_u64;
+        mix_deco_view_id(&deco_view_ids, &rev_a, surf_id, &mut hash_a);
+        mix_deco_view_id(&deco_view_ids, &rev_b, surf_id, &mut hash_b);
+        assert_ne!(hash_a, hash_b);
+    }
 }

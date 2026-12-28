@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_tokens::{
-    BorderEdges, BorderPlacement, BorderStyleOverride, GlowLayerOverride, GlowPlacement,
-    GlowStyleOverride, ShadowLayerOverride, ShadowStyleOverride, StyleColorRef, WindowStyleField,
-    WindowStyleState, WindowStylesOverride,
+    BorderEdges, BorderEffect, BorderPlacement, BorderStyleOverride, GlowLayerOverride,
+    GlowPlacement, GlowStyleOverride, ShadowLayerOverride, ShadowStyleOverride, StyleColorRef,
+    WindowStyleField, WindowStyleState, WindowStylesOverride,
 };
 
 use super::{CustomColorPickerState, SettingsState};
@@ -92,6 +92,11 @@ impl SettingsState {
     pub fn set_window_style_border_edges(&mut self, edges: BorderEdges) {
         self.open_choice = None;
         self.edit_border(|b| b.edges = Some(edges));
+    }
+
+    pub fn set_window_style_border_effect(&mut self, effect: BorderEffect) {
+        self.open_choice = None;
+        self.edit_border(|b| b.effect = Some(effect));
     }
 
     pub fn set_window_style_glow_enabled(&mut self, enabled: bool) {

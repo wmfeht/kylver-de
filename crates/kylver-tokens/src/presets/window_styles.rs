@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::window_styles::{
-    BorderEdges, BorderPlacement, BorderStyleConfig, GlowLayerConfig, GlowPlacement,
+    BorderEdges, BorderEffect, BorderPlacement, BorderStyleConfig, GlowLayerConfig, GlowPlacement,
     GlowStyleConfig, ShadowLayerConfig, ShadowStyleConfig, StyleColorRef, WindowStateStyleConfig,
     WindowStyleDefaults,
 };
@@ -53,6 +53,7 @@ impl BorderSpec {
             opacity: 1.0,
             placement: BorderPlacement::Outside,
             edges: BorderEdges::All,
+            effect: BorderEffect::Solid,
         }
     }
 }

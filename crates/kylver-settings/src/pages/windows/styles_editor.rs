@@ -4,20 +4,21 @@ use std::borrow::Cow;
 
 use kylver_kit::{IconName, KylverLook, to_rune_color};
 use kylver_tokens::{
-    BorderEdges, BorderPlacement, GlowPlacement, ResolvedGlowLayer, ResolvedShadowLayer,
-    ResolvedWindowStyle, WindowStyleField, WindowStyleState, resolve_window_style,
+    BorderEdges, BorderEffect, BorderPlacement, GlowPlacement, ResolvedGlowLayer,
+    ResolvedShadowLayer, ResolvedWindowStyle, WindowStyleField, WindowStyleState,
+    resolve_window_style,
 };
 use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 
 use crate::controls::{
-    ChoiceOption, ChoiceSpec, Range, action_button, body_font, card_surface, choice_menu_sized,
-    keyed_number_stepper, panel_border, row_desc_font, row_title_font, scaled_font,
-    small_medium_font, switch_control,
+    ChoiceOption, ChoiceSpec, Range, body_font, card_surface, choice_menu_sized,
+    keyed_number_stepper, panel_border, readable_body_ink, row_desc_font, row_title_font,
+    scaled_font, small_medium_font, switch_control,
 };
-use crate::host::format_theme_display_name;
 use crate::state::{ColorLayerTarget, SettingsState};
 
 use super::styles_color_picker::{ColorTriggerSpec, color_menu_trigger};
+use super::styles_editor_footer::{FooterSpec, active_theme_label, editor_footer};
 use super::styles_preview::editor_preview_strip;
 
 struct EditorCtx<'a> {
@@ -63,7 +64,15 @@ pub(super) fn build_styles_editor(
     let selected = state.window_styles_ui.selected_state;
     let resolved = resolve_window_style(selected, tokens);
     let theme_name = active_theme_label(state);
-    let overridden = tokens.window_styles.overridden_fields(selected);
+    let mut overridden = tokens.window_styles.overridden_fields(selected);
+    if resolved.border.effect == BorderEffect::PlasmaLightning {
+        overridden.retain(|f| {
+            !matches!(
+                f,
+                WindowStyleField::BorderPlacement | WindowStyleField::BorderEdges
+            )
+        });
+    }
     let ctx = EditorCtx {
         state,
         resolved: &resolved,
@@ -82,7 +91,13 @@ pub(super) fn build_styles_editor(
     }
 
     out.push(layer_cards_row(&ctx, menu_layer));
-    out.push(editor_footer(&ctx));
+    out.push(editor_footer(FooterSpec {
+        look: ctx.look(),
+        linked: ctx.linked,
+        selected: ctx.selected(),
+        overridden: ctx.overridden,
+        theme_name: ctx.theme_name,
+    }));
     out
 }
 
@@ -460,18 +475,45 @@ fn pct_label(v: f32) -> String {
 }
 
 fn border_readonly_rows(look: &KylverLook, b: &kylver_tokens::ResolvedBorderStyle) -> Vec<El> {
-    vec![
+    let mut rows = vec![
+        readonly_value_row(look, "Effect", b.effect.label().to_owned()),
         readonly_color_row(look, "Color", &b.color_ref.display_label(), b.color),
         readonly_value_row(look, "Thickness", px_label(b.thickness)),
         readonly_value_row(look, "Opacity", pct_label(b.opacity)),
-        readonly_value_row(look, "Placement", b.placement.label().to_owned()),
-        readonly_value_row(look, "Edges", b.edges.label().to_owned()),
-    ]
+    ];
+    if b.effect == BorderEffect::Solid {
+        rows.push(readonly_value_row(
+            look,
+            "Placement",
+            b.placement.label().to_owned(),
+        ));
+        rows.push(readonly_value_row(
+            look,
+            "Edges",
+            b.edges.label().to_owned(),
+        ));
+    }
+    rows
 }
 
 fn border_editable_rows(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<El> {
     let b = &ctx.resolved.border;
     let mut rows = vec![
+        enum_choice_row(
+            ctx,
+            EnumChoiceSpec {
+                row_label: "Effect",
+                field: WindowStyleField::BorderEffect,
+                id: "window-styles-border-effect",
+                title: "Border effect",
+                width: 162.0,
+                current: b.effect,
+                values: &BorderEffect::ALL,
+                label: BorderEffect::label,
+                on_select: SettingsState::set_window_style_border_effect,
+            },
+            menu_layer,
+        ),
         color_field_row(
             ctx,
             ColorFieldRowSpec {
@@ -509,8 +551,27 @@ fn border_editable_rows(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<El
             SettingsState::set_window_style_border_opacity,
         ),
     ];
-    rows.extend(border_choice_rows(ctx, b, menu_layer));
+    if b.effect == BorderEffect::Solid {
+        rows.extend(border_choice_rows(ctx, b, menu_layer));
+    } else {
+        rows.push(plasma_effect_note(ctx.look()));
+    }
     rows
+}
+
+fn plasma_effect_note(look: &KylverLook) -> El {
+    let note_ink = readable_body_ink(
+        look,
+        look.kit.c.bg_base,
+        card_surface(look),
+        look.kit.c.text_muted,
+    );
+    text("Swirling plasma and crackling lightning around the outside edge.")
+        .font(row_desc_font(look))
+        .color(note_ink)
+        .w_full()
+        .min_w(0.0)
+        .wrap()
 }
 
 fn border_choice_rows(
@@ -518,53 +579,61 @@ fn border_choice_rows(
     b: &kylver_tokens::ResolvedBorderStyle,
     menu_layer: &mut Vec<El>,
 ) -> [El; 2] {
-    let placement_ctrl = enum_choice_control(
-        ctx.state,
-        EnumChoiceSpec {
-            id: "window-styles-border-placement",
-            title: "Border placement",
-            width: 124.0,
-            current: b.placement,
-            values: &BorderPlacement::ALL,
-            label: BorderPlacement::label,
-            on_select: SettingsState::set_window_style_border_placement,
-        },
-        menu_layer,
-    );
-    let edges_ctrl = enum_choice_control(
-        ctx.state,
-        EnumChoiceSpec {
-            id: "window-styles-border-edges",
-            title: "Border edges",
-            width: 136.0,
-            current: b.edges,
-            values: &BorderEdges::ALL,
-            label: BorderEdges::label,
-            on_select: SettingsState::set_window_style_border_edges,
-        },
-        menu_layer,
-    );
     [
-        editable_field_row(
+        enum_choice_row(
             ctx,
-            FieldRowSpec {
-                label: "Placement",
+            EnumChoiceSpec {
+                row_label: "Placement",
                 field: WindowStyleField::BorderPlacement,
-                control: placement_ctrl,
+                id: "window-styles-border-placement",
+                title: "Border placement",
+                width: 124.0,
+                current: b.placement,
+                values: &BorderPlacement::ALL,
+                label: BorderPlacement::label,
+                on_select: SettingsState::set_window_style_border_placement,
             },
+            menu_layer,
         ),
-        editable_field_row(
+        enum_choice_row(
             ctx,
-            FieldRowSpec {
-                label: "Edges",
+            EnumChoiceSpec {
+                row_label: "Edges",
                 field: WindowStyleField::BorderEdges,
-                control: edges_ctrl,
+                id: "window-styles-border-edges",
+                title: "Border edges",
+                width: 136.0,
+                current: b.edges,
+                values: &BorderEdges::ALL,
+                label: BorderEdges::label,
+                on_select: SettingsState::set_window_style_border_edges,
             },
+            menu_layer,
         ),
     ]
 }
 
+fn enum_choice_row<T: Copy + PartialEq + 'static>(
+    ctx: &EditorCtx<'_>,
+    spec: EnumChoiceSpec<T>,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let label = spec.row_label;
+    let field = spec.field;
+    let control = enum_choice_control(ctx.state, spec, menu_layer);
+    editable_field_row(
+        ctx,
+        FieldRowSpec {
+            label,
+            field,
+            control,
+        },
+    )
+}
+
 struct EnumChoiceSpec<T: Copy + 'static> {
+    row_label: &'static str,
+    field: WindowStyleField,
     id: &'static str,
     title: &'static str,
     width: f32,
@@ -925,7 +994,7 @@ fn layer_card_shell(look: &KylverLook, key: &'static str, header: El, body: El) 
         .key(key)
         .grow(1.0)
         .flex_basis(280.0)
-        .min_w(260.0)
+        .min_w(280.0)
         .padding(18.0)
         .radius(look.round(12.0))
         .fill(card_surface(look))
@@ -1025,96 +1094,4 @@ fn readonly_color_row(
                 .color(c.text_strong),
         );
     readonly_row(look, label, swatch_val)
-}
-
-fn editor_footer(ctx: &EditorCtx<'_>) -> El {
-    if ctx.linked {
-        return linked_editor_footer(ctx.look());
-    }
-    let look = ctx.look();
-    let summary = override_summary_text(ctx.overridden, ctx.theme_name);
-    let mut footer = footer_row_base(look, IconName::Check, summary);
-    if !ctx.overridden.is_empty() {
-        let reset_label = format!("Reset {} to theme", ctx.selected().label());
-        footer = footer.child(action_button(
-            look,
-            "window-styles-reset-state".to_owned(),
-            reset_label,
-            None,
-            false,
-            false,
-            |s, _| s.reset_selected_window_style(),
-        ));
-    }
-    footer
-}
-
-fn linked_editor_footer(look: &KylverLook) -> El {
-    footer_row_base(
-        look,
-        IconName::GitBranch,
-        "Changes to At rest apply here. Turn off inheritance to restore your previous settings."
-            .to_owned(),
-    )
-    .child(action_button(
-        look,
-        "window-styles-edit-at-rest".to_owned(),
-        "Edit At rest",
-        None,
-        false,
-        false,
-        |s, tx| {
-            s.edit_at_rest_style();
-            tx.focus("window-styles-tab-at_rest", true);
-        },
-    ))
-}
-
-fn footer_row_base(look: &KylverLook, icon: IconName, message: String) -> El {
-    let c = &look.kit.c;
-    row()
-        .key("window-styles-footer")
-        .w_full()
-        .pt(16.0)
-        .gap(12.0)
-        .items_center()
-        .flex_wrap()
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(220.0)
-                .gap(8.0)
-                .items_center()
-                .child(look.icon_el(icon, 14.0, c.text_muted))
-                .child(
-                    text(message)
-                        .font(row_desc_font(look))
-                        .color(c.text_muted)
-                        .wrap()
-                        .grow(1.0),
-                ),
-        )
-}
-
-fn override_summary_text(overridden: &[WindowStyleField], theme_name: &str) -> String {
-    match overridden.len() {
-        0 => {
-            format!("All values follow {theme_name}. Editing a value overrides it for this state.")
-        }
-        1 => format!(
-            "Only the {} is overridden. Other values follow {theme_name}.",
-            overridden[0].label()
-        ),
-        n => format!("{n} values are overridden. Other values follow {theme_name}."),
-    }
-}
-
-fn active_theme_label(state: &SettingsState) -> String {
-    let slug = &state.theme_snapshot.active_preset;
-    state
-        .theme_catalog
-        .iter()
-        .find(|e| e.slug == *slug)
-        .map(|e| e.name.clone())
-        .unwrap_or_else(|| format_theme_display_name(slug))
 }

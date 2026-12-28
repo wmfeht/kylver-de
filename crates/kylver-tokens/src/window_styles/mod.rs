@@ -224,6 +224,42 @@ impl BorderEdges {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderEffect {
+    #[default]
+    Solid,
+    PlasmaLightning,
+}
+
+impl BorderEffect {
+    pub const ALL: [Self; 2] = [Self::Solid, Self::PlasmaLightning];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Solid => "solid",
+            Self::PlasmaLightning => "plasma_lightning",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::PlasmaLightning => "Plasma lightning",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::PlasmaLightning => "Plasma",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BorderStyleConfig {
@@ -233,6 +269,7 @@ pub struct BorderStyleConfig {
     pub opacity: f32,
     pub placement: BorderPlacement,
     pub edges: BorderEdges,
+    pub effect: BorderEffect,
 }
 
 impl Default for BorderStyleConfig {
@@ -244,6 +281,7 @@ impl Default for BorderStyleConfig {
             opacity: 1.0,
             placement: BorderPlacement::Outside,
             edges: BorderEdges::All,
+            effect: BorderEffect::Solid,
         }
     }
 }
@@ -258,6 +296,7 @@ impl BorderStyleConfig {
             opacity: clamp_finite(self.opacity, 0.0, 1.0, 1.0),
             placement: self.placement,
             edges: self.edges,
+            effect: self.effect,
         }
     }
 }
@@ -418,6 +457,7 @@ fn state_style_preset(
             opacity: 1.0,
             placement: BorderPlacement::Outside,
             edges: BorderEdges::All,
+            effect: BorderEffect::Solid,
         },
         glow: GlowStyleConfig {
             enabled: !glow_layers.is_empty(),

@@ -49,6 +49,7 @@ struct WindowAnimState {
     spring: Option<DecorationSpring>,
     fade: Option<FocusFade>,
     focus: Option<bool>,
+    visible: bool,
 }
 
 impl WindowAnimState {
@@ -59,7 +60,12 @@ impl WindowAnimState {
             spring: None,
             fade: None,
             focus,
+            visible: true,
         }
+    }
+
+    fn is_continuously_animated(&self) -> bool {
+        self.visible && self.last_resolved.has_continuous_animation()
     }
 
     fn set_target(
@@ -192,7 +198,20 @@ impl DecorationAnimator {
             && self
                 .windows
                 .values()
-                .any(|w| w.last_resolved.has_continuous_animation());
+                .any(WindowAnimState::is_continuously_animated);
+    }
+
+    pub fn set_visible_windows(
+        &mut self,
+        visible: &HashSet<WindowId>,
+        animations_enabled: bool,
+    ) -> bool {
+        let prev = self.any_continuous;
+        for (&id, entry) in &mut self.windows {
+            entry.visible = visible.contains(&id);
+        }
+        self.refresh_any_continuous(animations_enabled);
+        self.any_continuous != prev
     }
 
     pub fn prune_closed_with(&mut self, mut is_live: impl FnMut(WindowId) -> bool) -> bool {
@@ -238,6 +257,7 @@ impl DecorationAnimator {
     ) -> bool {
         let prev_any_continuous = self.any_continuous;
         let changed = if let Some(entry) = self.windows.get_mut(&window_id) {
+            entry.visible = true;
             entry.set_target(target, animations_enabled, focus)
         } else {
             self.windows
@@ -267,9 +287,7 @@ impl DecorationAnimator {
             let outcome = entry.step(dt);
             any_transition |= outcome.still_moving;
             changed |= outcome.changed;
-            if animations_enabled && entry.last_resolved.has_continuous_animation() {
-                any_continuous = true;
-            }
+            any_continuous |= animations_enabled && entry.is_continuously_animated();
         }
         self.any_continuous = any_continuous;
         changed |= any_continuous != prev_any_continuous;
@@ -566,7 +584,9 @@ fn blend_border(
     b: &ResolvedBorderLayer,
     t: f32,
 ) -> Option<ResolvedBorderLayer> {
-    if a.placement != b.placement {
+    if a.placement != b.placement
+        || std::mem::discriminant(&a.paint) != std::mem::discriminant(&b.paint)
+    {
         return None;
     }
     let widths = [
@@ -575,8 +595,25 @@ fn blend_border(
         lerp(a.widths[2], b.widths[2], t).max(0.0),
         lerp(a.widths[3], b.widths[3], t).max(0.0),
     ];
-    let mut opacity = lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0);
-    let paint = match (&a.paint, &b.paint) {
+    let (paint, opacity) = blend_border_paint(a, b, t);
+
+    Some(ResolvedBorderLayer {
+        widths,
+        placement: b.placement,
+        inset: lerp(a.inset, b.inset, t),
+        paint,
+        dash: b.dash,
+        opacity,
+    })
+}
+
+fn blend_border_paint(
+    a: &ResolvedBorderLayer,
+    b: &ResolvedBorderLayer,
+    t: f32,
+) -> (ResolvedBorderPaint, f32) {
+    let fallback_opacity = lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0);
+    match (&a.paint, &b.paint) {
         (ResolvedBorderPaint::Solid(ca), ResolvedBorderPaint::Solid(cb)) => {
             let blended = lerp_color_with_opacity(
                 ColorOpacity {
@@ -589,46 +626,109 @@ fn blend_border(
                 },
                 t,
             );
-            opacity = blended.opacity;
-            ResolvedBorderPaint::Solid(blended.color)
+            (ResolvedBorderPaint::Solid(blended.color), blended.opacity)
+        }
+        (ResolvedBorderPaint::Gradient { .. }, ResolvedBorderPaint::Gradient { .. }) => {
+            blend_gradient_paint(&a.paint, &b.paint, t, fallback_opacity)
         }
         (
-            ResolvedBorderPaint::Gradient {
-                kind: ka,
-                angle_deg: aa,
-                stops: sa,
-                ..
-            },
-            ResolvedBorderPaint::Gradient {
-                kind: kb,
-                angle_deg: ab,
-                speed_deg_per_sec,
-                stops: sb,
-            },
-        ) if ka == kb && sa.len() == sb.len() => ResolvedBorderPaint::Gradient {
+            ResolvedBorderPaint::PlasmaLightning { .. },
+            ResolvedBorderPaint::PlasmaLightning { .. },
+        ) => blend_plasma_paint(a, b, t),
+        _ => (b.paint.clone(), fallback_opacity),
+    }
+}
+
+fn blend_gradient_paint(
+    a: &ResolvedBorderPaint,
+    b: &ResolvedBorderPaint,
+    t: f32,
+    opacity: f32,
+) -> (ResolvedBorderPaint, f32) {
+    let (
+        ResolvedBorderPaint::Gradient {
+            kind: ka,
+            angle_deg: aa,
+            stops: sa,
+            ..
+        },
+        ResolvedBorderPaint::Gradient {
+            kind: kb,
+            angle_deg: ab,
+            speed_deg_per_sec,
+            stops: sb,
+        },
+    ) = (a, b)
+    else {
+        return (b.clone(), opacity);
+    };
+    if ka != kb || sa.len() != sb.len() {
+        return (b.clone(), opacity);
+    }
+    let stops = sa
+        .iter()
+        .zip(sb.iter())
+        .map(|(x, y)| ResolvedGradientStop {
+            pos: lerp(x.pos, y.pos, t),
+            color: lerp_color(x.color, y.color, t),
+        })
+        .collect();
+    (
+        ResolvedBorderPaint::Gradient {
             kind: *kb,
             angle_deg: lerp(*aa, *ab, t),
             speed_deg_per_sec: *speed_deg_per_sec,
-            stops: sa
-                .iter()
-                .zip(sb.iter())
-                .map(|(x, y)| ResolvedGradientStop {
-                    pos: lerp(x.pos, y.pos, t),
-                    color: lerp_color(x.color, y.color, t),
-                })
-                .collect(),
+            stops,
         },
-        _ => b.paint.clone(),
-    };
-
-    Some(ResolvedBorderLayer {
-        widths,
-        placement: b.placement,
-        inset: lerp(a.inset, b.inset, t),
-        paint,
-        dash: b.dash,
         opacity,
-    })
+    )
+}
+
+fn blend_plasma_paint(
+    a: &ResolvedBorderLayer,
+    b: &ResolvedBorderLayer,
+    t: f32,
+) -> (ResolvedBorderPaint, f32) {
+    let (
+        ResolvedBorderPaint::PlasmaLightning {
+            color: ca,
+            intensity: ia,
+            speed: sa,
+            ..
+        },
+        ResolvedBorderPaint::PlasmaLightning {
+            color: cb,
+            intensity: ib,
+            speed: sb,
+            is_light,
+        },
+    ) = (&a.paint, &b.paint)
+    else {
+        return (
+            b.paint.clone(),
+            lerp(a.opacity, b.opacity, t).clamp(0.0, 1.0),
+        );
+    };
+    let blended = lerp_color_with_opacity(
+        ColorOpacity {
+            color: *ca,
+            opacity: a.opacity,
+        },
+        ColorOpacity {
+            color: *cb,
+            opacity: b.opacity,
+        },
+        t,
+    );
+    (
+        ResolvedBorderPaint::PlasmaLightning {
+            color: blended.color,
+            intensity: lerp(*ia, *ib, t).max(0.0),
+            speed: lerp(*sa, *sb, t).max(0.0),
+            is_light: *is_light,
+        },
+        blended.opacity,
+    )
 }
 
 #[cfg(test)]

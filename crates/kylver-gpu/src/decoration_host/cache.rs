@@ -5,8 +5,8 @@ use rune::render::Instance;
 use rune::text::Atlas;
 
 use super::{
-    BucketedSurface, CachedPatch, DecorationDrawOutput, DecorationSurfaceId, GpuError,
-    GradientRingDraw, VulkanHostContext,
+    BorderOverlayEffects, BucketedSurface, CachedPatch, DecorationDrawOutput, DecorationSurfaceId,
+    GpuError, GradientRingDraw, PlasmaBorderDraw, VulkanHostContext,
 };
 
 const BUCKET_STEP_PX: u32 = 128;
@@ -139,6 +139,7 @@ pub(super) struct Draw<'a> {
     pub(super) height: u32,
     pub(super) instances: &'a [Instance],
     pub(super) gradient_effects: &'a [GradientRingDraw],
+    pub(super) plasma_effects: &'a [PlasmaBorderDraw],
     pub(super) glyph_atlas: Option<&'a Atlas>,
 }
 
@@ -161,12 +162,30 @@ impl<'a> Draw<'a> {
         instances: &'a [Instance],
         gradient_effects: &'a [GradientRingDraw],
     ) -> Self {
+        Self::with_effects(
+            ctx,
+            (width, height),
+            instances,
+            BorderOverlayEffects {
+                gradients: gradient_effects,
+                plasma: &[],
+            },
+        )
+    }
+
+    pub(super) fn with_effects(
+        ctx: &'a VulkanHostContext,
+        (width, height): (u32, u32),
+        instances: &'a [Instance],
+        effects: BorderOverlayEffects<'a>,
+    ) -> Self {
         Self {
             ctx,
             width,
             height,
             instances,
-            gradient_effects,
+            gradient_effects: effects.gradients,
+            plasma_effects: effects.plasma,
             glyph_atlas: None,
         }
     }

@@ -6,85 +6,130 @@ use crate::loader::ThemeOverride;
 use crate::presets::kylver;
 use crate::tokens::SemanticTokens;
 
+fn assert_close(actual: f32, expected: f32) {
+    assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
+}
+
+fn verify_arctic_dusk_base_states(tokens: &SemanticTokens) {
+    let at_rest = resolve_window_style(WindowStyleState::AtRest, tokens);
+    assert_eq!(
+        (
+            at_rest.border.enabled,
+            at_rest.border.thickness,
+            &at_rest.border.color_ref,
+            at_rest.border.color,
+        ),
+        (
+            true,
+            2.0,
+            &StyleColorRef::token("border.subtle"),
+            tokens.border.subtle,
+        )
+    );
+    assert_eq!(
+        (
+            at_rest.glow_enabled,
+            at_rest.shadow_enabled,
+            at_rest.shadows.len(),
+            at_rest.overview_subtitle(),
+        ),
+        (false, true, 1, "2 px · Subtle".to_owned())
+    );
+    assert_close(at_rest.shadows[0].opacity, 0.38);
+    assert_eq!(
+        (at_rest.shadows[0].blur, at_rest.shadows[0].offset_y),
+        (20.0, 8.0)
+    );
+
+    let focused = resolve_window_style(WindowStyleState::Focused, tokens);
+    assert_eq!(
+        (
+            focused.border.thickness,
+            &focused.border.color_ref,
+            focused.glow_enabled,
+            focused.glows.len(),
+        ),
+        (2.0, &StyleColorRef::token("border.accent"), true, 2)
+    );
+    assert_close(focused.glows[0].opacity, 0.26);
+    assert_eq!(
+        (
+            focused.glows[0].placement,
+            focused.glows[0].blur,
+            focused.glows[0].spread,
+        ),
+        (GlowPlacement::Outer, 18.0, 1.0)
+    );
+    assert_close(focused.glows[1].opacity, 0.14);
+    assert_eq!(
+        (focused.glows[1].placement, focused.glows[1].blur),
+        (GlowPlacement::Inner, 4.0)
+    );
+}
+
+fn verify_arctic_dusk_motion_states(tokens: &SemanticTokens) {
+    let dragging = resolve_window_style(WindowStyleState::Dragging, tokens);
+    assert_eq!(
+        (
+            dragging.border.thickness,
+            &dragging.border.color_ref,
+            dragging.glow_enabled,
+            dragging.glows.len(),
+        ),
+        (3.0, &StyleColorRef::token("text.warning"), true, 1)
+    );
+    assert_close(dragging.glows[0].opacity, 0.32);
+    assert_eq!(
+        (dragging.glows[0].blur, dragging.glows[0].spread),
+        (22.0, 2.0)
+    );
+    assert_close(dragging.shadows[0].opacity, 0.55);
+    assert_eq!(
+        (
+            dragging.shadows[0].blur,
+            dragging.shadows[0].offset_y,
+            dragging.shadows[0].spread,
+        ),
+        (32.0, 16.0, 2.0)
+    );
+
+    let moving = resolve_window_style(WindowStyleState::Moving, tokens);
+    assert_eq!(
+        (
+            moving.border.thickness,
+            &moving.border.color_ref,
+            moving.glow_enabled,
+        ),
+        (1.0, &StyleColorRef::token("text.muted"), false)
+    );
+    assert_close(moving.shadows[0].opacity, 0.24);
+    assert_eq!(
+        (moving.shadows[0].blur, moving.shadows[0].offset_y),
+        (10.0, 4.0)
+    );
+}
+
 #[test]
 fn arctic_dusk_defaults_match_specification() {
     let tokens = SemanticTokens::dark_default();
-
-    let at_rest = resolve_window_style(WindowStyleState::AtRest, &tokens);
-    assert!(at_rest.border.enabled);
-    assert_eq!(at_rest.border.thickness, 2.0);
-    assert_eq!(
-        at_rest.border.color_ref,
-        StyleColorRef::token("border.subtle")
-    );
-    assert_eq!(at_rest.border.color, tokens.border.subtle);
-    assert!(!at_rest.glow_enabled);
-    assert!(at_rest.shadow_enabled);
-    assert_eq!(at_rest.shadows.len(), 1);
-    assert!((at_rest.shadows[0].opacity - 0.38).abs() < 1e-4);
-    assert_eq!(at_rest.shadows[0].blur, 20.0);
-    assert_eq!(at_rest.shadows[0].offset_y, 8.0);
-    assert_eq!(at_rest.overview_subtitle(), "2 px · Subtle");
-
-    let focused = resolve_window_style(WindowStyleState::Focused, &tokens);
-    assert_eq!(focused.border.thickness, 2.0);
-    assert_eq!(
-        focused.border.color_ref,
-        StyleColorRef::token("border.accent")
-    );
-    assert!(focused.glow_enabled);
-    assert_eq!(focused.glows.len(), 2);
-    assert_eq!(focused.glows[0].placement, GlowPlacement::Outer);
-    assert!((focused.glows[0].opacity - 0.26).abs() < 1e-4);
-    assert_eq!(focused.glows[0].blur, 18.0);
-    assert_eq!(focused.glows[0].spread, 1.0);
-    assert_eq!(focused.glows[1].placement, GlowPlacement::Inner);
-    assert!((focused.glows[1].opacity - 0.14).abs() < 1e-4);
-    assert_eq!(focused.glows[1].blur, 4.0);
-
-    let dragging = resolve_window_style(WindowStyleState::Dragging, &tokens);
-    assert_eq!(dragging.border.thickness, 3.0);
-    assert_eq!(
-        dragging.border.color_ref,
-        StyleColorRef::token("text.warning")
-    );
-    assert!(dragging.glow_enabled);
-    assert_eq!(dragging.glows.len(), 1);
-    assert!((dragging.glows[0].opacity - 0.32).abs() < 1e-4);
-    assert_eq!(dragging.glows[0].blur, 22.0);
-    assert_eq!(dragging.glows[0].spread, 2.0);
-    assert!((dragging.shadows[0].opacity - 0.55).abs() < 1e-4);
-    assert_eq!(dragging.shadows[0].blur, 32.0);
-    assert_eq!(dragging.shadows[0].offset_y, 16.0);
-    assert_eq!(dragging.shadows[0].spread, 2.0);
-
-    let moving = resolve_window_style(WindowStyleState::Moving, &tokens);
-    assert_eq!(moving.border.thickness, 1.0);
-    assert_eq!(moving.border.color_ref, StyleColorRef::token("text.muted"));
-    assert!(!moving.glow_enabled);
-    assert!((moving.shadows[0].opacity - 0.24).abs() < 1e-4);
-    assert_eq!(moving.shadows[0].blur, 10.0);
-    assert_eq!(moving.shadows[0].offset_y, 4.0);
+    verify_arctic_dusk_base_states(&tokens);
+    verify_arctic_dusk_motion_states(&tokens);
 }
 
 #[test]
 fn state_priority_dragging_over_moving_over_focused_over_at_rest() {
-    assert_eq!(
-        WindowStyleState::from_flags(true, true, true),
-        WindowStyleState::Dragging
-    );
-    assert_eq!(
-        WindowStyleState::from_flags(false, true, true),
-        WindowStyleState::Moving
-    );
-    assert_eq!(
-        WindowStyleState::from_flags(false, false, true),
-        WindowStyleState::Focused
-    );
-    assert_eq!(
-        WindowStyleState::from_flags(false, false, false),
-        WindowStyleState::AtRest
-    );
+    let cases = [
+        ((true, true, true), WindowStyleState::Dragging),
+        ((false, true, true), WindowStyleState::Moving),
+        ((false, false, true), WindowStyleState::Focused),
+        ((false, false, false), WindowStyleState::AtRest),
+    ];
+    for ((grabbed, moving, focused), expected) in cases {
+        assert_eq!(
+            WindowStyleState::from_flags(grabbed, moving, focused),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -109,9 +154,14 @@ fn use_at_rest_inherits_at_rest_edits_and_preserves_dormant_state_edits() {
     dragging.use_at_rest = Some(true);
 
     let linked = resolve_window_style(WindowStyleState::Dragging, &tokens);
-    assert!(linked.inherited_from_at_rest);
-    assert_eq!(linked.border.thickness, 4.0);
-    assert!(!linked.glow_enabled);
+    assert_eq!(
+        (
+            linked.inherited_from_at_rest,
+            linked.border.thickness,
+            linked.glow_enabled
+        ),
+        (true, 4.0, false)
+    );
 
     tokens
         .window_styles
@@ -119,13 +169,20 @@ fn use_at_rest_inherits_at_rest_edits_and_preserves_dormant_state_edits() {
         .for_state_mut(WindowStyleState::Dragging)
         .use_at_rest = Some(false);
     let unlinked = resolve_window_style(WindowStyleState::Dragging, &tokens);
-    assert!(!unlinked.inherited_from_at_rest);
     assert_eq!(
-        unlinked.border.color_ref,
-        StyleColorRef::Hex(Rgba::from_rgb8(0xc5, 0xa3, 0xff))
+        (
+            unlinked.inherited_from_at_rest,
+            &unlinked.border.color_ref,
+            unlinked.border.thickness,
+            unlinked.glow_enabled,
+        ),
+        (
+            false,
+            &StyleColorRef::Hex(Rgba::from_rgb8(0xc5, 0xa3, 0xff)),
+            3.0,
+            true,
+        )
     );
-    assert_eq!(unlinked.border.thickness, 3.0);
-    assert!(unlinked.glow_enabled);
 }
 
 #[test]
@@ -176,31 +233,30 @@ fn missing_token_retains_reference_warns_and_falls_back() {
     );
 }
 
-#[test]
-fn border_edges_single_edge_roundtrips_resolves_and_resets() {
+fn verify_focused_border_roundtrip(
+    border: BorderStyleOverride,
+    field: WindowStyleField,
+    expected_toml: &str,
+    expected_subtitle: &str,
+) -> ResolvedWindowStyle {
     let mut tokens = crate::SemanticTokens::dark_default();
     tokens
         .window_styles
         .overrides
         .for_state_mut(WindowStyleState::Focused)
-        .border = Some(BorderStyleOverride {
-        edges: Some(BorderEdges::Bottom),
-        ..BorderStyleOverride::default()
-    });
+        .border = Some(border);
 
     let resolved = resolve_window_style(WindowStyleState::Focused, &tokens);
-    assert_eq!(resolved.border.edges, BorderEdges::Bottom);
-    assert_eq!(resolved.border.edges.widths(2.0), [0.0, 0.0, 2.0, 0.0]);
-    assert_eq!(resolved.overview_subtitle(), "2 px Bottom · Accent");
+    assert_eq!(resolved.overview_subtitle(), expected_subtitle);
     assert_eq!(
         tokens
             .window_styles
             .overridden_fields(WindowStyleState::Focused),
-        vec![WindowStyleField::BorderEdges]
+        vec![field]
     );
 
     let toml_str = toml::to_string(&tokens.window_styles.overrides).expect("serialize overrides");
-    assert!(toml_str.contains("edges = \"bottom\""));
+    assert!(toml_str.contains(expected_toml));
     let parsed: WindowStylesOverride = toml::from_str(&toml_str).expect("deserialize overrides");
     assert_eq!(parsed, tokens.window_styles.overrides);
 
@@ -208,6 +264,37 @@ fn border_edges_single_edge_roundtrips_resolves_and_resets() {
         .window_styles
         .overrides
         .for_state_mut(WindowStyleState::Focused)
-        .reset_field(WindowStyleField::BorderEdges);
+        .reset_field(field);
     assert!(tokens.window_styles.overrides.is_empty());
+    resolved
+}
+
+#[test]
+fn border_edges_single_edge_roundtrips_resolves_and_resets() {
+    let resolved = verify_focused_border_roundtrip(
+        BorderStyleOverride {
+            edges: Some(BorderEdges::Bottom),
+            ..BorderStyleOverride::default()
+        },
+        WindowStyleField::BorderEdges,
+        "edges = \"bottom\"",
+        "2 px Bottom · Accent",
+    );
+    assert_eq!(resolved.border.edges, BorderEdges::Bottom);
+    assert_eq!(resolved.border.edges.widths(2.0), [0.0, 0.0, 2.0, 0.0]);
+}
+
+#[test]
+fn border_effect_plasma_lightning_roundtrips_resolves_and_resets() {
+    let resolved = verify_focused_border_roundtrip(
+        BorderStyleOverride {
+            effect: Some(BorderEffect::PlasmaLightning),
+            ..BorderStyleOverride::default()
+        },
+        WindowStyleField::BorderEffect,
+        "effect = \"plasma_lightning\"",
+        "Plasma · Accent",
+    );
+    assert_eq!(resolved.border.effect, BorderEffect::PlasmaLightning);
+    assert!(resolved.border.is_visible());
 }
