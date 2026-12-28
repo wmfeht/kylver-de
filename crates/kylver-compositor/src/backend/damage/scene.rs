@@ -84,8 +84,8 @@ impl Regions {
             && prev.content_bounds == current.content_bounds
             && prev.blur_halo_bounds.is_none()
             && current.blur_halo_bounds.is_none()
-            && prev.committed_damage.is_some()
-            && current.committed_damage.is_some()
+            && prev.chrome_ring_hole.is_some()
+            && current.chrome_ring_hole.is_some()
     }
 
     fn is_structure_changed(prev: &TrackedDamageElement, current: &TrackedDamageElement) -> bool {
@@ -95,11 +95,24 @@ impl Regions {
             || prev.state_hash != current.state_hash
     }
 
-    fn add_ring_strips(&mut self, z_layer: usize, element: &TrackedDamageElement) {
-        if let Some(rects) = &element.committed_damage {
-            for &rect in rects {
-                self.add(z_layer, rect);
-            }
+    fn chrome_ring_changed(prev: &TrackedDamageElement, current: &TrackedDamageElement) -> bool {
+        prev.surface_commit != current.surface_commit
+            || prev.visual_bounds != current.visual_bounds
+            || prev.chrome_ring_hole != current.chrome_ring_hole
+    }
+
+    fn add_chrome_ring_damage(
+        &mut self,
+        idx: usize,
+        outer: PhysicalRect,
+        hole: Option<PhysicalRect>,
+    ) {
+        let Some(inner) = hole else {
+            self.add(idx, outer);
+            return;
+        };
+        for strip in super::subtract_rect(outer, inner) {
+            self.add(idx, strip);
         }
     }
 
@@ -112,11 +125,13 @@ impl Regions {
         if !Self::can_diff_chrome_ring(prev, current) {
             return false;
         }
-        if prev.surface_commit != current.surface_commit
-            || prev.visual_bounds != current.visual_bounds
-        {
-            self.add_ring_strips(idx, prev);
-            self.add_ring_strips(idx, current);
+        if Self::chrome_ring_changed(prev, current) {
+            let outer = prev.visual_bounds.union(current.visual_bounds);
+            let hole = prev
+                .chrome_ring_hole
+                .zip(current.chrome_ring_hole)
+                .and_then(|(a, b)| a.intersect(b));
+            self.add_chrome_ring_damage(idx, outer, hole);
         }
         true
     }

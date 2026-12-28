@@ -852,12 +852,16 @@ impl DecorationRenderHost {
         if matches!(target, DecorationBackingTarget::InternalTexture { .. })
             && let Some(mut shared_encoder) = self.batch_encoder.take()
         {
+            // `rune::render::Renderer::before_submit` is crate-private; `draw`/`draw_with`
+            // flushes per-pass uploads directly into the shared encoder before submission.
             self.prepare_and_encode_into(target, draw, &mut shared_encoder);
             self.batch_encoder = Some(shared_encoder);
             return Ok(None);
         }
 
-        self.gradient_pipeline.begin_frame();
+        if self.batch_encoder.is_none() {
+            self.gradient_pipeline.begin_frame();
+        }
         let mut encoder =
             draw.ctx
                 .device()

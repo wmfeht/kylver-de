@@ -56,6 +56,7 @@ struct SyncedFrameStyle {
 
 struct SyncedFrameAssets {
     software_cursor_metrics: Option<(u32, u32, i32, i32)>,
+    deco_updated: bool,
     wallpaper_draws: Vec<WallpaperDrawLayer>,
     synced: SyncedSurfaceBuffers,
 }
@@ -67,6 +68,7 @@ pub(super) struct PreparedFrameScene {
     pub(super) hdr_ctx: OutputHdrFrameState,
     pub(super) scene_hdr_peak_nits: f32,
     pub(super) dirty_panels_encoded: usize,
+    pub(super) deco_updated: bool,
     pub(super) software_cursor_metrics: Option<(u32, u32, i32, i32)>,
     pub(super) wallpaper_draws: Vec<WallpaperDrawLayer>,
     pub(super) synced: SyncedSurfaceBuffers,
@@ -349,7 +351,7 @@ impl StageBSceneHost {
         let software_cursor_metrics =
             self.upload_frame_software_cursor(ctx, state, (options.include_cursor, scene_scale))?;
         self.ssd_builder.set_scale(scene_scale);
-        let (_, encoder) =
+        let (deco_updated, encoder) =
             self.sync_window_decorations_into_encoder((ctx, ctx_gen), state, encoder);
         let wallpaper_draws = if options.only_window.is_none() {
             self.upload_active_wallpaper_layers(ctx, state, output)
@@ -362,6 +364,7 @@ impl StageBSceneHost {
         Ok((
             SyncedFrameAssets {
                 software_cursor_metrics,
+                deco_updated,
                 wallpaper_draws,
                 synced,
             },
@@ -642,6 +645,7 @@ fn assemble_prepared_frame_scene(
         hdr_ctx,
         scene_hdr_peak_nits,
         dirty_panels_encoded,
+        deco_updated: assets.deco_updated,
         software_cursor_metrics: assets.software_cursor_metrics,
         wallpaper_draws: assets.wallpaper_draws,
         synced: assets.synced,

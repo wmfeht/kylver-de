@@ -95,6 +95,103 @@ pub fn project_logical_rect_to_physical(
     }
 }
 
+#[must_use]
+pub fn project_logical_rect_to_physical_inward(
+    rect: Rect,
+    geom: ([f32; 2], (u32, u32), f32, OutputTransform),
+    inset_px: u32,
+) -> Option<PhysicalRect> {
+    let (logical_size, phys_size, output_scale, transform) = geom;
+    if empty_size(phys_size) {
+        return None;
+    }
+    let phys = logical_rect_to_physical_transformed(
+        rect,
+        logical_size,
+        phys_size,
+        output_scale,
+        transform,
+    );
+    if !phys.x.is_finite() || !phys.y.is_finite() {
+        return None;
+    }
+    if !valid_extent(phys) {
+        return None;
+    }
+    clipped_pixels_inward(phys, phys_size, inset_px)
+}
+
+fn clipped_pixels_inward(phys: Rect, phys_size: (u32, u32), inset_px: u32) -> Option<PhysicalRect> {
+    let pw = phys_size.0 as f32;
+    let ph = phys_size.1 as f32;
+    let inset = inset_px as f32;
+    let x0_f = phys.x.ceil() + inset;
+    let y0_f = phys.y.ceil() + inset;
+    let x1_f = (phys.x + phys.width).floor() - inset;
+    let y1_f = (phys.y + phys.height).floor() - inset;
+    if x1_f <= x0_f || y1_f <= y0_f {
+        return None;
+    }
+    if x1_f <= 0.0 || y1_f <= 0.0 {
+        return None;
+    }
+    if x0_f >= pw || y0_f >= ph {
+        return None;
+    }
+    let x0 = x0_f.clamp(0.0, pw) as u32;
+    let y0 = y0_f.clamp(0.0, ph) as u32;
+    let x1 = x1_f.clamp(0.0, pw) as u32;
+    let y1 = y1_f.clamp(0.0, ph) as u32;
+    (x1 > x0 && y1 > y0).then(|| PhysicalRect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+#[must_use]
+pub fn subtract_rect(target: PhysicalRect, cut: PhysicalRect) -> Vec<PhysicalRect> {
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let Some(inter) = target.intersect(cut) else {
+        return vec![target];
+    };
+    if inter == target {
+        return Vec::new();
+    }
+    let mut strips = Vec::with_capacity(4);
+    if inter.y > target.y {
+        strips.push(PhysicalRect::new(
+            target.x,
+            target.y,
+            target.width,
+            inter.y - target.y,
+        ));
+    }
+    if inter.bottom() < target.bottom() {
+        strips.push(PhysicalRect::new(
+            target.x,
+            inter.bottom(),
+            target.width,
+            target.bottom() - inter.bottom(),
+        ));
+    }
+    if inter.x > target.x {
+        strips.push(PhysicalRect::new(
+            target.x,
+            inter.y,
+            inter.x - target.x,
+            inter.height,
+        ));
+    }
+    if inter.right() < target.right() {
+        strips.push(PhysicalRect::new(
+            inter.right(),
+            inter.y,
+            target.right() - inter.right(),
+            inter.height,
+        ));
+    }
+    strips
+}
+
 fn valid_extent(rect: Rect) -> bool {
     rect.width.is_finite() && rect.height.is_finite() && rect.width > 0.0 && rect.height > 0.0
 }
@@ -262,11 +359,7 @@ pub fn coalesce_damage_rects(
     }
 
     let size = (output_width, output_height);
-    if merge_overlaps_in_place(&mut work, size) {
-        return FrameDamage::Full;
-    }
-
-    if reduce_to_cap(&mut work, size, cap) {
+    if coalesce_work(&mut work, size, cap) {
         return FrameDamage::Full;
     }
 
@@ -277,6 +370,12 @@ pub fn coalesce_damage_rects(
     } else {
         FrameDamage::Rects(work)
     }
+}
+
+fn coalesce_work(work: &mut Vec<PhysicalRect>, size: (u32, u32), cap: usize) -> bool {
+    split_overlaps_in_place(work, size, cap.saturating_mul(2))
+        || merge_overlaps_in_place(work, size)
+        || reduce_to_cap(work, size, cap)
 }
 
 fn reduce_to_cap(work: &mut Vec<PhysicalRect>, size: (u32, u32), cap: usize) -> bool {
@@ -336,6 +435,91 @@ fn merge_pair(rects: &mut Vec<PhysicalRect>, (i, j): (usize, usize), size: (u32,
     false
 }
 
+enum OverlapStep {
+    Unchanged,
+    Resolved,
+    CoveredOutput,
+}
+
+fn replace_with_split(rects: &mut Vec<PhysicalRect>, idx: usize, parts: &[PhysicalRect]) {
+    if let Some((&first, rest)) = parts.split_first() {
+        rects[idx] = first;
+        rects.extend_from_slice(rest);
+    } else {
+        let _ = rects.swap_remove(idx);
+    }
+}
+
+fn try_resolve_overlap_without_bloat(
+    rects: &mut Vec<PhysicalRect>,
+    (i, j): (usize, usize),
+    budget: ((u32, u32), usize),
+) -> OverlapStep {
+    let (size, split_cap) = budget;
+    let (a, b) = (rects[i], rects[j]);
+    if a.contains(b) {
+        let _ = rects.swap_remove(j);
+        return OverlapStep::Resolved;
+    }
+    if b.contains(a) {
+        rects[i] = b;
+        let _ = rects.swap_remove(j);
+        return OverlapStep::Resolved;
+    }
+    if a.union(b).area() <= a.area().saturating_add(b.area()) {
+        return if merge_pair(rects, (i, j), size) {
+            OverlapStep::CoveredOutput
+        } else {
+            OverlapStep::Resolved
+        };
+    }
+    let parts_b = subtract_rect(b, a);
+    let parts_a = subtract_rect(a, b);
+    let (victim, parts) = if parts_b.len() <= parts_a.len() {
+        (j, parts_b)
+    } else {
+        (i, parts_a)
+    };
+    if rects.len().saturating_sub(1).saturating_add(parts.len()) > split_cap {
+        return OverlapStep::Unchanged;
+    }
+    replace_with_split(rects, victim, &parts);
+    OverlapStep::Resolved
+}
+
+fn step_split_overlaps(
+    rects: &mut Vec<PhysicalRect>,
+    size: (u32, u32),
+    split_cap: usize,
+) -> OverlapStep {
+    let candidates: Vec<_> = pairs(rects.len())
+        .filter(|&(i, j)| mergeable(rects[i], rects[j]))
+        .collect();
+    for pair in candidates {
+        let step = try_resolve_overlap_without_bloat(rects, pair, (size, split_cap));
+        if !matches!(step, OverlapStep::Unchanged) {
+            return step;
+        }
+    }
+    OverlapStep::Unchanged
+}
+
+// Splitting L/T corner overlaps preserves hollow ring damage (e.g. adjacent window chrome
+// strips or double-buffered shifting shadow bleeds) instead of unioning across interiors.
+fn split_overlaps_in_place(
+    rects: &mut Vec<PhysicalRect>,
+    size: (u32, u32),
+    split_cap: usize,
+) -> bool {
+    loop {
+        match step_split_overlaps(rects, size, split_cap) {
+            OverlapStep::CoveredOutput => return true,
+            OverlapStep::Resolved => {}
+            OverlapStep::Unchanged => return false,
+        }
+    }
+}
+
 fn merge_overlaps_in_place(rects: &mut Vec<PhysicalRect>, size: (u32, u32)) -> bool {
     while let Some(pair) = pairs(rects.len()).find(|&(i, j)| mergeable(rects[i], rects[j])) {
         if merge_pair(rects, pair, size) {
@@ -364,6 +548,7 @@ pub struct TrackedDamageElement {
     pub visual_bounds: PhysicalRect,
     pub content_bounds: Option<PhysicalRect>,
     pub blur_halo_bounds: Option<PhysicalRect>,
+    pub chrome_ring_hole: Option<PhysicalRect>,
     pub state_hash: u64,
     pub surface_commit: Option<u64>,
     pub committed_damage: Option<Vec<PhysicalRect>>,
@@ -674,6 +859,7 @@ mod tests {
             visual_bounds: bounds,
             content_bounds: Some(bounds),
             blur_halo_bounds: None,
+            chrome_ring_hole: None,
             state_hash: 1,
             surface_commit: Some(commit),
             committed_damage: damage,
@@ -1076,6 +1262,7 @@ mod tests {
                     visual_bounds: bar_bounds,
                     content_bounds: Some(bar_bounds),
                     blur_halo_bounds: Some(bar_halo),
+                    chrome_ring_hole: None,
                     state_hash: 99,
                     surface_commit: None,
                     committed_damage: None,
@@ -1103,9 +1290,20 @@ mod tests {
             .scanout_damage_clips
             .as_ref()
             .expect("expanded partial scanout clips");
-        assert!(scanout.iter().any(|r| r.contains(bar_bounds)));
-        assert!(scanout.iter().any(|r| r.contains(near_bar)));
+        assert!(rect_covered_by(bar_bounds, scanout));
+        assert!(rect_covered_by(near_bar, scanout));
         assert_eq!(p3.render_damage_rects, None);
+    }
+
+    fn rect_covered_by(rect: PhysicalRect, clips: &[PhysicalRect]) -> bool {
+        let mut remaining = vec![rect];
+        for &clip in clips {
+            remaining = remaining
+                .into_iter()
+                .flat_map(|r| super::subtract_rect(r, clip))
+                .collect();
+        }
+        remaining.is_empty()
     }
 
     #[test]
@@ -1173,6 +1371,7 @@ mod tests {
                         visual_bounds: full,
                         content_bounds: Some(full),
                         blur_halo_bounds: Some(card_halo),
+                        chrome_ring_hole: None,
                         state_hash: 77,
                         surface_commit: Some(panel_commit),
                         committed_damage: panel_dmg,
@@ -1223,6 +1422,7 @@ mod tests {
                     visual_bounds: bar_rect,
                     content_bounds: Some(bar_rect),
                     blur_halo_bounds: Some(bar_rect),
+                    chrome_ring_hole: None,
                     state_hash: 1,
                     surface_commit: Some(bar_seq),
                     committed_damage: bar_dmg,
@@ -1232,6 +1432,7 @@ mod tests {
                     visual_bounds: popup_rect,
                     content_bounds: Some(popup_rect),
                     blur_halo_bounds: Some(popup_halo),
+                    chrome_ring_hole: None,
                     state_hash: 2,
                     surface_commit: Some(pop_seq),
                     committed_damage: pop_dmg,
@@ -1266,24 +1467,24 @@ mod tests {
         let content = PhysicalRect::new(100, 100, 1800, 1900);
         let interior = PhysicalRect::new(300, 300, 1400, 1500);
 
-        let make_strips = |bleed: u32| -> (PhysicalRect, Vec<PhysicalRect>) {
+        let make_ring = |bleed: u32| -> (PhysicalRect, PhysicalRect) {
             let x0 = content.x - bleed;
             let y0 = content.y - bleed;
             let x1 = content.right() + bleed;
             let y1 = content.bottom() + bleed;
             let visual = PhysicalRect::new(x0, y0, x1 - x0, y1 - y0);
             let band = bleed + 40;
-            let strips = vec![
-                PhysicalRect::new(x0, y0, x1 - x0, band),
-                PhysicalRect::new(x0, y1 - band, x1 - x0, band),
-                PhysicalRect::new(x0, y0 + band, band, (y1 - y0) - band * 2),
-                PhysicalRect::new(x1 - band, y0 + band, band, (y1 - y0) - band * 2),
-            ];
-            (visual, strips)
+            let hole = PhysicalRect::new(
+                x0 + band,
+                y0 + band,
+                (x1 - x0) - band * 2,
+                (y1 - y0) - band * 2,
+            );
+            (visual, hole)
         };
 
         let make_snap = |bleed: u32, commit: u64, state_hash: u64, ring: bool| {
-            let (visual, strips) = make_strips(bleed);
+            let (visual, hole) = make_ring(bleed);
             OutputSceneSnapshot {
                 global: global.clone(),
                 elements: vec![TrackedDamageElement {
@@ -1291,9 +1492,10 @@ mod tests {
                     visual_bounds: visual,
                     content_bounds: Some(content),
                     blur_halo_bounds: None,
+                    chrome_ring_hole: ring.then_some(hole),
                     state_hash,
                     surface_commit: ring.then_some(commit),
-                    committed_damage: ring.then_some(strips),
+                    committed_damage: None,
                 }],
             }
         };

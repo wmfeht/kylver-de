@@ -617,15 +617,39 @@ fn advance_scene_animations(rt: &mut DrmRuntime, animating: &mut bool) {
     }
 }
 
-fn mark_composited_outputs_dirty(rt: &mut DrmRuntime) -> bool {
-    let mut marked_any = false;
-    for slot in rt.outputs.values_mut() {
-        if slot.is_active() && !slot.last_frame_direct_scanout {
-            slot.needs_redraw = true;
-            marked_any = true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SceneAssetSyncPlan {
+    mark_all_outputs_dirty: bool,
+    mark_composited_outputs_dirty: bool,
+    global_scene_work: bool,
+}
+
+fn plan_scene_asset_sync(deco_pending: bool, wallpaper_updated: bool) -> SceneAssetSyncPlan {
+    if wallpaper_updated {
+        SceneAssetSyncPlan {
+            mark_all_outputs_dirty: true,
+            mark_composited_outputs_dirty: false,
+            global_scene_work: true,
+        }
+    } else {
+        SceneAssetSyncPlan {
+            mark_all_outputs_dirty: false,
+            mark_composited_outputs_dirty: deco_pending,
+            global_scene_work: false,
         }
     }
-    marked_any
+}
+
+fn slot_needs_decoration_redraw(is_active: bool, last_frame_direct_scanout: bool) -> bool {
+    is_active && !last_frame_direct_scanout
+}
+
+fn mark_composited_outputs_dirty(rt: &mut DrmRuntime) {
+    for slot in rt.outputs.values_mut() {
+        if slot_needs_decoration_redraw(slot.is_active(), slot.last_frame_direct_scanout) {
+            slot.needs_redraw = true;
+        }
+    }
 }
 
 fn sync_scene_assets(rt: &mut DrmRuntime) -> bool {
@@ -633,14 +657,13 @@ fn sync_scene_assets(rt: &mut DrmRuntime) -> bool {
         .scene
         .needs_window_decorations_sync(rt.panel_host.context_generation(), &mut rt.state);
     let wallpaper_updated = rt.scene.sync_wallpaper(&rt.state);
-    if wallpaper_updated {
+    let plan = plan_scene_asset_sync(deco_pending, wallpaper_updated);
+    if plan.mark_all_outputs_dirty {
         rt.mark_all_enabled_outputs_dirty();
-        return true;
+    } else if plan.mark_composited_outputs_dirty {
+        mark_composited_outputs_dirty(rt);
     }
-    // Defer GPU decoration rasterization until an output is actually ready to render,
-    // avoiding wasted per-event GPU submits during late-latch wait windows while still
-    // waking composited (non-Direct-Scanout) outputs.
-    deco_pending && mark_composited_outputs_dirty(rt)
+    plan.global_scene_work
 }
 
 fn prepare_scene_for_render(rt: &mut DrmRuntime, animating: &mut bool) -> RenderPassFlags {
@@ -1017,5 +1040,27 @@ mod tests {
             compute_drm_wait_timeout(base, &[pending]),
             Duration::from_millis(12)
         );
+    }
+
+    #[test]
+    fn scene_asset_sync_plan_wakes_only_composited_outputs_for_decorations_not_direct_scanout() {
+        let deco_only = plan_scene_asset_sync(true, false);
+        assert!(!deco_only.mark_all_outputs_dirty);
+        assert!(deco_only.mark_composited_outputs_dirty);
+        assert!(!deco_only.global_scene_work);
+
+        assert!(slot_needs_decoration_redraw(true, false));
+        assert!(!slot_needs_decoration_redraw(true, true));
+        assert!(!slot_needs_decoration_redraw(false, false));
+
+        let wallpaper = plan_scene_asset_sync(false, true);
+        assert!(wallpaper.mark_all_outputs_dirty);
+        assert!(!wallpaper.mark_composited_outputs_dirty);
+        assert!(wallpaper.global_scene_work);
+
+        let idle = plan_scene_asset_sync(false, false);
+        assert!(!idle.mark_all_outputs_dirty);
+        assert!(!idle.mark_composited_outputs_dirty);
+        assert!(!idle.global_scene_work);
     }
 }

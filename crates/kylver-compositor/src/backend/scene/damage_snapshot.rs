@@ -32,7 +32,7 @@ use super::{
     damage::{
         DamageProjection, SurfaceDamageSpec, build_surface_damage_element,
         expand_rect_by_render_mode_bleed, hash_object_id, hash_window_pose_transform,
-        mix_render_mode_geometry, project_nine_slice_ring_strips,
+        mix_render_mode_geometry, project_nine_slice_ring_hole,
     },
     ghost_icons::fnv1a_mix_u64,
     hdr_resolve::{
@@ -233,6 +233,7 @@ fn push_panel_layer_elements(
             visual_bounds,
             content_bounds: Some(visual_bounds),
             blur_halo_bounds,
+            chrome_ring_hole: None,
             state_hash: hash_panel_state(panel, input.panel_host),
             surface_commit,
             committed_damage,
@@ -453,8 +454,8 @@ fn build_window_chrome_element(
         project_chrome_content_and_halo(proj, item, pose, content_rect);
     let ring_eligible =
         pending_ssd.is_none() && blur_halo_bounds.is_none() && pose.is_identity_transform();
-    let (surface_commit, committed_damage) = resolve_chrome_ring_damage(
-        (proj, visual_rect, ring_eligible),
+    let (surface_commit, chrome_ring_hole) = resolve_chrome_ring_damage(
+        (proj, visual_rect, chrome_bounds, ring_eligible),
         (deco_plan, deco_commit_hash),
         &mut chrome_hash,
     );
@@ -464,24 +465,25 @@ fn build_window_chrome_element(
         visual_bounds: chrome_bounds,
         content_bounds,
         blur_halo_bounds,
+        chrome_ring_hole,
         state_hash: chrome_hash,
         surface_commit,
-        committed_damage,
+        committed_damage: None,
     })
 }
 
 fn resolve_chrome_ring_damage(
-    geom: (DamageProjection, Rect, bool),
+    geom: (DamageProjection, Rect, PhysicalRect, bool),
     deco: (Option<WindowDecorationPlan>, Option<u64>),
     chrome_hash: &mut u64,
-) -> (Option<u64>, Option<Vec<PhysicalRect>>) {
-    let (proj, visual_rect, ring_eligible) = geom;
+) -> (Option<u64>, Option<PhysicalRect>) {
+    let (proj, visual_rect, chrome_bounds, ring_eligible) = geom;
     let (deco_plan, deco_commit_hash) = deco;
-    let ring_strips = deco_plan
+    let ring_hole = deco_plan
         .filter(|_| ring_eligible)
-        .and_then(|plan| project_nine_slice_ring_strips(proj, visual_rect, plan));
-    match (ring_strips, deco_commit_hash) {
-        (Some(strips), Some(commit_hash)) => (Some(commit_hash), Some(strips)),
+        .and_then(|plan| project_nine_slice_ring_hole(proj, visual_rect, chrome_bounds, plan));
+    match (ring_hole, deco_commit_hash) {
+        (Some(hole), Some(commit_hash)) => (Some(commit_hash), Some(hole)),
         (_, Some(commit_hash)) => {
             fnv1a_mix_u64(chrome_hash, commit_hash);
             (None, None)
@@ -534,6 +536,7 @@ fn push_rune_window_damage_element(
         visual_bounds: rune_bounds,
         content_bounds: Some(rune_bounds),
         blur_halo_bounds: None,
+        chrome_ring_hole: None,
         state_hash: rune_hash,
         surface_commit: None,
         committed_damage: None,
@@ -916,6 +919,7 @@ fn push_software_cursor_damage_element(
         visual_bounds: bounds,
         content_bounds: Some(bounds),
         blur_halo_bounds: None,
+        chrome_ring_hole: None,
         state_hash: cur_hash,
         surface_commit: None,
         committed_damage: None,

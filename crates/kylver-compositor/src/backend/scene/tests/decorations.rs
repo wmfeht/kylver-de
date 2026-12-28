@@ -650,3 +650,38 @@ fn stage_b_needs_window_decorations_sync_tracks_dirty_without_gpu_work_and_batch
     assert!(host.needs_window_decorations_sync(ctx_gen, &mut state));
     assert_eq!(host.decoration_host.render_count(), renders_before);
 }
+
+#[test]
+fn stage_b_needs_window_decorations_sync_suppressed_while_locked_or_frozen() {
+    let _gpu = scene_gpu_guard();
+    let Some((mut panel_host, mut host)) = init_headless_host_pair() else {
+        return;
+    };
+    let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+    let mut state = make_bordered_master_layout_state(&display, "kylver-stage-b-deco-lock-freeze");
+    let (_pair, _w1, _w2) = spawn_two_deco_windows(&mut display, &mut state);
+    settle_16ms(&mut state, 200);
+    let ctx_gen = panel_host.context_generation();
+
+    // Dirty before lock -> suppressed while session is locked -> resumes on unlock.
+    assert!(host.needs_window_decorations_sync(ctx_gen, &mut state));
+    state.dispatch(Action::LockSession);
+    assert!(state.core.is_locked());
+    assert!(!host.needs_window_decorations_sync(ctx_gen, &mut state));
+    state.dispatch(Action::SessionUnlocked);
+    assert!(!state.core.is_locked());
+    assert!(host.needs_window_decorations_sync(ctx_gen, &mut state));
+
+    // Frozen screenshot overlay suppresses decoration scheduling while frozen frames exist,
+    // then resumes as soon as freeze ends.
+    state.capture.request_frozen_overlay();
+    host.capture_frozen_frames_for_state(&mut state, &mut panel_host)
+        .expect("capture frozen frames");
+    state.capture.mark_frozen(true, std::time::Instant::now());
+    state.decorations_dirty = true;
+    assert!(!host.needs_window_decorations_sync(ctx_gen, &mut state));
+
+    state.capture.clear_freeze_immediately();
+    assert!(!state.capture.is_frozen());
+    assert!(host.needs_window_decorations_sync(ctx_gen, &mut state));
+}

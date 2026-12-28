@@ -859,6 +859,14 @@ impl StageBSceneHost {
 
     #[must_use]
     pub fn needs_window_decorations_sync(&self, ctx_gen: u64, state: &mut KylverState) -> bool {
+        // Locked and frozen-capture frames return early from `render_frame` before syncing
+        // window decorations; suppress scheduling until normal compositing resumes.
+        if state.core.is_locked() {
+            return false;
+        }
+        if state.capture.is_frozen() && self.has_frozen_frames() {
+            return false;
+        }
         if self.deco_ctx_generation != 0 && self.deco_ctx_generation != ctx_gen {
             return true;
         }
