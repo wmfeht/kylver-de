@@ -1310,7 +1310,7 @@ local function update_camera_for_focus(
 			end
 		end
 	else
-		-- "never" (Niri default): minimal scroll to bring focused column fully into view.
+		-- "never" (default): minimal scroll to bring focused column fully into view.
 		apply_minimal_scroll(state, span.left, span.right, span.width, vp.w, total_strip_w)
 	end
 end
