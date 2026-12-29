@@ -25,7 +25,8 @@ impl SyncService {
 
         self.reload_ledger_from_disk()?;
         let (config, mut ledger, selected_plugins) = self.select_plugins(target_filter)?;
-        let context_hash = inputs.context_hash(config.tone);
+        let default_tone = self.effective_default_tone(inputs);
+        let context_hash = inputs.context_hash(default_tone);
         let now_unix = now_unix_secs();
         let mut outcomes = Vec::new();
         let mut ledger_dirty = false;

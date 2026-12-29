@@ -455,8 +455,6 @@ settings_host! {
 
         fn sync_set_auto(&self, auto_sync: bool) -> Result<(), String>;
 
-        fn sync_set_global_tone(&self, tone: ThemeTone) -> Result<(), String>;
-
         fn sync_set_target_mode(&self, id: &str, mode: SyncTargetMode) -> Result<(), String>;
 
         fn sync_set_target_tone(&self, id: &str, tone: SyncToneOverride) -> Result<(), String>;

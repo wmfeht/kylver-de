@@ -23,6 +23,7 @@ pub(in crate::host) fn set_theme_preset(host: &InMemorySettingsHost, slug: &str)
     };
     g.theme_snapshot.tokens = entry.tokens;
     g.theme_snapshot.active_preset = entry.slug;
+    g.refresh_sync_tone_from_appearance();
     g.advance_theme_revision();
     Ok(())
 }
@@ -33,8 +34,11 @@ pub(in crate::host) fn patch_theme(
 ) -> HostResult {
     let mut g = host.lock();
     let mut tokens = g.theme_snapshot.tokens.clone();
-    if let Some(preset) = patch.apply_to(&mut tokens) {
+    if let Some(preset) = patch.apply_to(&mut tokens)
+        && g.theme_snapshot.active_preset != preset
+    {
         g.theme_snapshot.active_preset = preset;
+        g.refresh_sync_tone_from_appearance();
     }
     let next = tokens.normalized();
     if next == g.theme_snapshot.tokens {
@@ -183,6 +187,7 @@ pub(in crate::host) fn clone_theme(
     g.catalog.insert(0, new_entry);
     g.theme_snapshot.active_preset = target_slug.clone();
     g.theme_snapshot.tokens = cloned;
+    g.refresh_sync_tone_from_appearance();
     g.advance_theme_revision();
     Ok(target_slug)
 }

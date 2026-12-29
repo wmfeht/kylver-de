@@ -18,6 +18,7 @@ mod config;
 mod launcher;
 mod reload;
 mod session;
+mod sync_tone;
 
 fn count_wakeups(hub: &ServiceHub, slices: &'static [ServiceSlice]) -> Arc<AtomicUsize> {
     let hits = Arc::new(AtomicUsize::new(0));

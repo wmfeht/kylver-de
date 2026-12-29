@@ -93,9 +93,9 @@ fn untrusted_user_plugin_command_reload_is_blocked_unless_trusted() {
     // Mark trusted in sync.toml and change tone -> now command executes!
     let mut cfg = svc.config();
     cfg.trusted_exec_targets.push("user.tmux".to_owned());
-    cfg.tone = ThemeTone::Darker;
     cfg.save_to_path(&fx.config_path).expect("save trusted");
     svc.reload_config().expect("reload config");
+    svc.set_default_tone(ThemeTone::Darker);
 
     let r2 = svc.run(None, false, &inputs).expect("trusted run");
     assert_eq!(r2.targets[0].files_written, 1);

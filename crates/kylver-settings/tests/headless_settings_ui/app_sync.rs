@@ -10,10 +10,9 @@ use kylver_tokens::ThemeTone;
 use std::path::PathBuf;
 
 #[test]
-fn app_sync_page_renders_across_dark_and_light_themes_and_global_tones() {
+fn app_sync_page_follows_appearance_variant_and_omits_global_tone_selector() {
     let (_host, mut rt) = open_page(SettingsPage::Appearance);
 
-    // Navigate to AppSync from sidebar state and verify dark + light rendering across all 4 tones.
     let _ = rt.update_state(|state, _| {
         state.navigate_to(SettingsPage::AppSync);
         true
@@ -26,53 +25,58 @@ fn app_sync_page_renders_across_dark_and_light_themes_and_global_tones() {
             true
         });
 
-        let default_swatches = rt.inspect_state(|s| {
-            pages::app_sync::tone_preview_swatches(&s.theme_snapshot.tokens, ThemeTone::Default)
-        });
-
         for tone in ThemeTone::ALL {
             let _ = rt.update_state(|state, _| {
-                state.set_sync_global_tone(tone);
+                state.set_theme_variant(tone);
                 true
             });
             assert_eq!(rt.inspect_state(|s| s.sync_global_tone), tone);
-
-            let current_swatches = rt.inspect_state(|s| {
-                pages::app_sync::tone_preview_swatches(&s.theme_snapshot.tokens, s.sync_global_tone)
-            });
-            if tone != ThemeTone::Default {
-                assert_ne!(
-                    current_swatches, default_swatches,
-                    "{preset}/{tone:?}: live 5-swatch preview must reflect OKLab tone shift"
-                );
-            }
+            assert_eq!(
+                rt.inspect_state(|s| {
+                    s.sync_targets
+                        .iter()
+                        .find(|t| t.id == "kylver.kitty")
+                        .map(|t| t.effective_tone)
+                }),
+                Some(tone)
+            );
 
             let ctx = format!("app-sync/{preset}/{tone:?}");
             let _ = step_expect_frame(&mut rt, &ctx);
             assert!(
-                rt.runtime().find("app-sync-tone-swatches").is_some(),
-                "{ctx}: 5-swatch tone preview strip must be mounted"
+                rt.runtime()
+                    .find("settings-row-app-sync-global-tone-row")
+                    .is_none(),
+                "{ctx}: separate Global Theme Tone selector must be removed"
             );
-            for slug in ["base", "raised", "border", "text", "accent"] {
-                assert!(
-                    rt.runtime()
-                        .find(&format!("app-sync-swatch-{slug}"))
-                        .is_some(),
-                    "{ctx}: swatch `{slug}` must be mounted"
-                );
-            }
+            assert!(
+                rt.runtime().find("app-sync-tone-swatches").is_none(),
+                "{ctx}: separate global tone swatch strip must be removed"
+            );
         }
     }
 
-    // Master sync enabled + auto-sync toggles update cleanly and redraw without panics.
+    assert_removed_global_tone_search_and_toggles(&mut rt);
+}
+
+fn assert_removed_global_tone_search_and_toggles(rt: &mut Panel) {
     let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("Global Theme Tone");
+        true
+    });
+    assert!(
+        !rt.inspect_state(|s| s.page_matches_search(SettingsPage::AppSync)),
+        "removed Global Theme Tone setting must not match App Sync search"
+    );
+    let _ = rt.update_state(|state, _| {
+        state.search_query.clear();
         state.set_sync_auto(false);
         state.set_sync_enabled(false);
         true
     });
     assert!(!rt.inspect_state(|s| s.sync_auto));
     assert!(!rt.inspect_state(|s| s.sync_enabled));
-    let _ = step_expect_frame(&mut rt, "app-sync disabled state");
+    let _ = step_expect_frame(rt, "app-sync disabled state");
 
     let _ = rt.update_state(|state, _| {
         state.set_sync_enabled(true);
@@ -81,7 +85,7 @@ fn app_sync_page_renders_across_dark_and_light_themes_and_global_tones() {
     });
     assert!(rt.inspect_state(|s| s.sync_enabled));
     assert!(rt.inspect_state(|s| s.sync_auto));
-    let _ = step_expect_frame(&mut rt, "app-sync re-enabled state");
+    let _ = step_expect_frame(rt, "app-sync re-enabled state");
 }
 
 #[test]
@@ -578,14 +582,6 @@ fn app_sync_feedback_marks_changes_pending_when_auto_sync_is_disabled() {
             .is_some_and(|msg| !msg.contains("pending Sync Now"))
     );
 
-    state.set_sync_global_tone(ThemeTone::Darker);
-    assert!(
-        state
-            .sync_feedback
-            .as_deref()
-            .is_some_and(|msg| msg.contains("pending Sync Now"))
-    );
-
     state.set_sync_target_tone("kylver.zed", SyncToneOverride::Darker);
     assert!(
         state
@@ -887,7 +883,7 @@ fn assert_btop_copy_and_banner(rt: &Panel) {
     for copy in [
         "Last sync failed",
         "Apply btop settings during sync.",
-        "Global tone: Default",
+        "Following Appearance variant: Default",
         "Edit the Luau script that generates the btop configuration.",
     ] {
         assert!(has_rendered_text(rt, copy), "missing `{copy}`");
@@ -951,7 +947,10 @@ fn pick_btop_darker_tone(rt: &mut Panel) {
             .and_then(|t| t.tone_override)
     });
     assert_eq!(tone, Some(ThemeTone::Darker));
-    assert!(has_rendered_text(rt, "Overriding global tone: Darker"));
+    assert!(has_rendered_text(
+        rt,
+        "Overriding Appearance variant: Darker"
+    ));
 }
 
 #[test]

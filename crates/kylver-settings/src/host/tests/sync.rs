@@ -4,7 +4,6 @@ use std::fs;
 
 use kylver_protocol::ipc::{SyncTargetMode, SyncToneOverride};
 use kylver_services::{ServicePaths, SyncLedger};
-use kylver_tokens::ThemeTone;
 use serde_json::json;
 
 use crate::host::{KylverSettingsHost, LiveSettingsHost};
@@ -99,15 +98,6 @@ fn offline_fallback_defers_writes_and_tracks_pending_until_sync_now() {
         .expect("set target tone");
     assert_eq!(fs::read_to_string(&target_file).expect("read"), sentinel);
 
-    host.sync_set_global_tone(ThemeTone::Lighter)
-        .expect("set global tone");
-    assert_eq!(fs::read_to_string(&target_file).expect("read"), sentinel);
-    assert!(
-        SyncLedger::load_from_path(&ledger_path)
-            .expect("load ledger")
-            .pending_global
-    );
-
     host.sync_set_target_setting("kylver.demo", "label", json!("custom"))
         .expect("set setting");
     assert_eq!(fs::read_to_string(&target_file).expect("read"), sentinel);
@@ -125,4 +115,51 @@ fn offline_fallback_defers_writes_and_tracks_pending_until_sync_now() {
     let cleared = SyncLedger::load_from_path(&ledger_path).expect("load ledger");
     assert!(!cleared.pending_global);
     assert!(cleared.pending_targets.is_empty());
+}
+
+#[test]
+fn in_memory_patch_and_clone_theme_refresh_sync_default_tone() {
+    use crate::host::InMemorySettingsHost;
+    use kylver_tokens::{ThemeOverride, ThemeTone};
+
+    let host = InMemorySettingsHost::new();
+    let initial_slug = host.theme_snapshot().active_preset;
+    host.save_theme_variant(&initial_slug, ThemeTone::Contrast)
+        .expect("set initial variant");
+    host.save_theme_variant("kylver-light", ThemeTone::Darker)
+        .expect("set light variant");
+    assert_eq!(host.sync_status().global_tone, ThemeTone::Contrast);
+
+    host.patch_theme(&ThemeOverride {
+        preset: Some("kylver-light".to_owned()),
+        ..ThemeOverride::default()
+    })
+    .expect("patch preset");
+    let after_patch = host.sync_status();
+    assert_eq!(
+        (
+            after_patch.global_tone,
+            after_patch
+                .targets
+                .iter()
+                .find(|t| t.id == "kylver.kitty")
+                .map(|t| t.effective_tone),
+        ),
+        (ThemeTone::Darker, Some(ThemeTone::Darker))
+    );
+
+    host.clone_theme("kylver-light", "Custom Clone")
+        .expect("clone theme");
+    let after_clone = host.sync_status();
+    assert_eq!(
+        (
+            after_clone.global_tone,
+            after_clone
+                .targets
+                .iter()
+                .find(|t| t.id == "kylver.kitty")
+                .map(|t| t.effective_tone),
+        ),
+        (ThemeTone::Default, Some(ThemeTone::Default))
+    );
 }

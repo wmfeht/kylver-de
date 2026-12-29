@@ -37,7 +37,7 @@ fn panel_header(look: &KylverLook, report: &SyncPreviewReport, sync_enabled: boo
     trailing = trailing
         .child(badge_pill(
             look,
-            format!("Global tone: {}", tone_label(report.global_tone)),
+            format!("Appearance variant: {}", tone_label(report.global_tone)),
             BadgeTone::Accent,
         ))
         .child(action_button(

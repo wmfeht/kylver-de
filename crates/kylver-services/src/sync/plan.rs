@@ -38,7 +38,8 @@ impl SyncService {
         if !request.explicit && !enabled {
             return None;
         }
-        let effective_tone = user_cfg.and_then(|u| u.tone).unwrap_or(config.tone);
+        let default_tone = self.effective_default_tone(request.inputs);
+        let effective_tone = user_cfg.and_then(|u| u.tone).unwrap_or(default_tone);
         let user_settings = user_cfg.map(|u| u.settings.clone()).unwrap_or_default();
         let files = read_allowed_sync_files(&plugin.manifest().permissions.reads, &self.inner.xdg);
         let ctx =

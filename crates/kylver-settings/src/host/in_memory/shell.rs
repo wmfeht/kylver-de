@@ -8,14 +8,22 @@ pub(in crate::host) fn shell_config(host: &InMemorySettingsHost) -> ShellConfig 
     host.lock().shell_config.clone()
 }
 
+fn update_shell_config(
+    host: &InMemorySettingsHost,
+    mutate: impl FnOnce(&mut ShellConfig),
+) -> HostResult {
+    let mut g = host.lock();
+    g.guard_config_write(ConfigFileKind::Shell)?;
+    mutate(&mut g.shell_config);
+    g.refresh_sync_tone_from_appearance();
+    Ok(())
+}
+
 pub(in crate::host) fn save_shell_config(
     host: &InMemorySettingsHost,
     cfg: &ShellConfig,
 ) -> HostResult {
-    let mut g = host.lock();
-    g.guard_config_write(ConfigFileKind::Shell)?;
-    g.shell_config = cfg.clone().normalized();
-    Ok(())
+    update_shell_config(host, |slot| *slot = cfg.clone().normalized())
 }
 
 pub(in crate::host) fn save_theme_variant(
@@ -23,10 +31,9 @@ pub(in crate::host) fn save_theme_variant(
     slug: &str,
     tone: ThemeTone,
 ) -> HostResult {
-    let mut g = host.lock();
-    g.guard_config_write(ConfigFileKind::Shell)?;
-    g.shell_config.theme_variants.insert(slug.to_owned(), tone);
-    Ok(())
+    update_shell_config(host, |slot| {
+        slot.theme_variants.insert(slug.to_owned(), tone);
+    })
 }
 
 pub(in crate::host) fn pinned_items(host: &InMemorySettingsHost) -> Vec<PinnedItemSummary> {

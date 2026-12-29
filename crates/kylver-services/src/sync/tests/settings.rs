@@ -24,15 +24,14 @@ fn tone_global_and_per_target_overrides_produce_distinct_outputs() {
     assert!(default_content.contains("# tone=default"));
 
     // Global darker tone
-    svc.set_global_tone(ThemeTone::Darker).expect("set darker");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("darker sync");
     let darker_content = fs::read_to_string(&theme_file).expect("read darker");
     assert!(darker_content.contains("# tone=darker"));
     assert_ne!(default_content, darker_content);
 
     // Global lighter tone
-    svc.set_global_tone(ThemeTone::Lighter)
-        .expect("set lighter");
+    svc.set_default_tone(ThemeTone::Lighter);
     svc.run(None, false, &inputs).expect("lighter sync");
     let lighter_content = fs::read_to_string(&theme_file).expect("read lighter");
     assert!(lighter_content.contains("# tone=lighter"));
@@ -46,13 +45,17 @@ fn tone_global_and_per_target_overrides_produce_distinct_outputs() {
     assert!(contrast_content.contains("# tone=contrast"));
     assert_ne!(lighter_content, contrast_content);
 
-    // Verify persisted sync.toml round-trips tone settings cleanly
+    // Verify legacy global tone field is ignored and per-target override persists cleanly
     let persisted = SyncConfig::load_from_path(&fx.config_path).expect("load sync.toml");
-    assert_eq!(persisted.tone, ThemeTone::Lighter);
     assert_eq!(
         persisted.targets.get("kylver.kitty").and_then(|t| t.tone),
         Some(ThemeTone::Contrast)
     );
+    let legacy = SyncConfig::from_toml_str("enabled = true\ntone = \"darker\"\n")
+        .expect("legacy sync.toml with global tone must load cleanly");
+    assert!(legacy.enabled);
+    let saved_toml = legacy.to_toml_string_pretty().expect("serialize sync.toml");
+    assert!(!saved_toml.contains("tone ="));
 }
 
 #[test]
@@ -140,6 +143,21 @@ fn handle_ipc_command_rejects_global_inherit_tone() {
         )
         .expect_err("global inherit tone must be rejected");
     assert!(matches!(err, ServiceError::InvalidArgs(_)));
+
+    let global_err = svc
+        .handle_ipc_command(
+            &SyncCommand::SetTone {
+                target: None,
+                tone: SyncToneOverride::Darker,
+            },
+            &inputs,
+        )
+        .expect_err("global tone mutation must be rejected");
+    assert!(
+        matches!(global_err, ServiceError::InvalidArgs(ref msg) if msg.contains("Appearance")),
+        "unexpected error: {global_err:?}"
+    );
+    assert_eq!(svc.default_tone(), ThemeTone::Default);
 }
 
 #[test]
@@ -306,7 +324,6 @@ fn mutate_config_refuses_malformed_sync_toml_and_preserves_values_after_repair()
     fs::write(&fx.config_path, "tone = \"contrast\"\ndebounce_ms = 250\n").expect("repair");
     let updated = svc.set_enabled(false).expect("save after repair");
     assert!(!updated.enabled);
-    assert_eq!(updated.tone, ThemeTone::Contrast);
     assert_eq!(updated.debounce_ms, 250);
 }
 
@@ -398,7 +415,6 @@ fn hot_reload_malformed_sync_toml_retains_last_good_and_pauses_auto_sync() {
     assert!(svc.reload_config().is_err());
 
     assert_config_flags(&svc, true, true);
-    assert_eq!(svc.config().tone, ThemeTone::Contrast);
     assert_config_error_path(&svc, &fx.config_path);
     assert!(!svc.should_auto_sync(None));
     let paused = svc.run_if_auto_sync(None, &inputs).expect("paused");
@@ -409,8 +425,7 @@ fn hot_reload_malformed_sync_toml_retains_last_good_and_pauses_auto_sync() {
         "enabled = false\nauto_sync_on_change = false\ntone = \"contrast\"\n",
     )
     .expect("repair sync.toml");
-    let repaired = svc.reload_config().expect("reload repaired");
-    assert_eq!(repaired.tone, ThemeTone::Contrast);
+    let _repaired = svc.reload_config().expect("reload repaired");
     assert_config_flags(&svc, false, false);
     assert!(svc.config_error().is_none());
 }
@@ -421,4 +436,46 @@ fn load_from_path_errors_when_sync_toml_is_a_directory() {
     let dir_path = tmp.path().join("sync.toml");
     fs::create_dir(&dir_path).expect("mkdir sync.toml");
     assert!(SyncConfig::load_from_path(&dir_path).is_err());
+}
+
+#[test]
+fn legacy_global_tone_field_is_ignored_and_runtime_tone_yields_to_override() {
+    let legacy = SyncConfig::from_toml_str("enabled = true\ntone = \"obsolete-value\"\n")
+        .expect("legacy global tone must be ignored");
+    assert!(legacy.enabled);
+    assert!(
+        !legacy
+            .to_toml_string_pretty()
+            .expect("serialize")
+            .contains("tone =")
+    );
+
+    let fx = TestFixture::new();
+    fx.write_plugin(&KITTY);
+    let kitty_dir = fx.xdg.config_home().expect("cfg").join("kitty");
+    fs::create_dir_all(&kitty_dir).expect("mkdir kitty");
+    let theme_file = kitty_dir.join("kylver-theme.conf");
+    let svc = fx.build_service(
+        MockDetectEnv::default().with_binary("kitty"),
+        Arc::new(MockReloadRunner::new()),
+    );
+
+    let darker_inputs = SyncRuntimeInputs::default().with_tone(ThemeTone::Darker);
+    svc.run(None, false, &darker_inputs)
+        .expect("sync with darker appearance tone");
+    assert!(
+        fs::read_to_string(&theme_file)
+            .expect("read")
+            .contains("# tone=darker")
+    );
+
+    svc.set_target_tone("kylver.kitty", SyncToneOverride::Contrast)
+        .expect("override kitty tone");
+    svc.run(None, false, &darker_inputs)
+        .expect("sync with override");
+    assert!(
+        fs::read_to_string(&theme_file)
+            .expect("read")
+            .contains("# tone=contrast")
+    );
 }

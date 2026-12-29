@@ -49,45 +49,49 @@ pub struct SyncPluginDescriptor {
     pub trusted_for_commands: bool,
 }
 
+struct StatusInputs {
+    config: SyncConfig,
+    default_tone: ThemeTone,
+    ledger: SyncLedger,
+    plugins: Vec<SyncPlugin>,
+}
+
 impl SyncService {
-    fn status_inputs(&self) -> (SyncConfig, SyncLedger, Vec<SyncPlugin>) {
+    fn status_inputs(&self) -> StatusInputs {
         self.try_reload_ledger();
         let state = self
             .inner
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        (
-            state.config.clone(),
-            state.ledger.clone(),
-            state.plugins.values().cloned().collect::<Vec<_>>(),
-        )
+        StatusInputs {
+            config: state.config.clone(),
+            default_tone: state.default_tone,
+            ledger: state.ledger.clone(),
+            plugins: state.plugins.values().cloned().collect(),
+        }
     }
 
     #[must_use]
     pub fn status_snapshot(&self) -> SyncStatusSnapshot {
-        let (config, ledger, plugins) = self.status_inputs();
-        let targets = plugins
+        let inputs = self.status_inputs();
+        let targets = inputs
+            .plugins
             .iter()
-            .map(|plugin| self.target_summary(plugin, &config, &ledger))
+            .map(|plugin| self.target_summary(plugin, &inputs))
             .collect();
         SyncStatusSnapshot {
-            enabled: config.enabled,
-            auto_sync_on_change: config.auto_sync_on_change,
-            global_tone: config.tone,
-            last_context_hash: ledger.last_context_hash,
+            enabled: inputs.config.enabled,
+            auto_sync_on_change: inputs.config.auto_sync_on_change,
+            global_tone: inputs.default_tone,
+            last_context_hash: inputs.ledger.last_context_hash,
             targets,
         }
     }
 
-    fn target_summary(
-        &self,
-        plugin: &SyncPlugin,
-        config: &SyncConfig,
-        ledger: &SyncLedger,
-    ) -> SyncTargetSummary {
+    fn target_summary(&self, plugin: &SyncPlugin, inputs: &StatusInputs) -> SyncTargetSummary {
         let id = &plugin.manifest().id;
-        let user_cfg = config.targets.get(id);
+        let user_cfg = inputs.config.targets.get(id);
         let detected = detect_target(
             &plugin.manifest().detect,
             self.inner.detector.as_ref(),
@@ -99,8 +103,8 @@ impl SyncService {
             detected,
         );
         let tone_override = user_cfg.and_then(|u| u.tone);
-        let effective_tone = tone_override.unwrap_or(config.tone);
-        let ledger_entry = ledger.targets.get(id);
+        let effective_tone = tone_override.unwrap_or(inputs.default_tone);
+        let ledger_entry = inputs.ledger.targets.get(id);
         let status = effective_target_status(mode, detected, ledger_entry);
 
         SyncTargetSummary {
@@ -125,20 +129,21 @@ impl SyncService {
 
     #[must_use]
     pub fn plugin_descriptors(&self) -> Vec<SyncPluginDescriptor> {
-        let (config, ledger, plugins) = self.status_inputs();
-        plugins
+        let inputs = self.status_inputs();
+        inputs
+            .plugins
             .iter()
             .map(|plugin| {
-                let summary = self.target_summary(plugin, &config, &ledger);
+                let summary = self.target_summary(plugin, &inputs);
                 let manifest = plugin.manifest();
                 let id = &manifest.id;
-                let user_cfg = config.targets.get(id);
+                let user_cfg = inputs.config.targets.get(id);
                 let user_settings = user_cfg.map(|u| u.settings.clone()).unwrap_or_default();
                 let resolved_settings = manifest.resolve_settings(&user_settings);
                 let uses_commands = !manifest.permissions.commands.is_empty()
                     || !manifest.permissions.dbus.is_empty();
-                let trusted_for_commands =
-                    plugin.source() == ManifestSource::Bundled || config.is_trusted_exec_target(id);
+                let trusted_for_commands = plugin.source() == ManifestSource::Bundled
+                    || inputs.config.is_trusted_exec_target(id);
 
                 SyncPluginDescriptor {
                     id: summary.id,

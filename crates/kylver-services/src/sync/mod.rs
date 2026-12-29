@@ -72,6 +72,7 @@ const DEFAULT_SYNC_FILE_MODE: u32 = 0o644;
 pub struct SyncRuntimeInputs {
     pub tokens: SemanticTokens,
     pub theme_slug: String,
+    pub tone: Option<ThemeTone>,
     pub input: InputConfig,
     pub icon_theme: Option<String>,
     pub font_dpi: f64,
@@ -82,6 +83,7 @@ impl Default for SyncRuntimeInputs {
         Self {
             tokens: SemanticTokens::default(),
             theme_slug: DEFAULT_PRESET_NAME.to_owned(),
+            tone: None,
             input: InputConfig::default(),
             icon_theme: None,
             font_dpi: 96.0,
@@ -95,10 +97,17 @@ impl SyncRuntimeInputs {
         Self {
             tokens: theme.tokens.clone(),
             theme_slug: theme.active_preset.clone(),
+            tone: None,
             input,
             icon_theme: None,
             font_dpi: 96.0,
         }
+    }
+
+    #[must_use]
+    pub fn with_tone(mut self, tone: ThemeTone) -> Self {
+        self.tone = Some(tone);
+        self
     }
 
     #[must_use]
@@ -140,6 +149,7 @@ impl SyncRuntimeInputs {
 struct SyncInnerState {
     config: SyncConfig,
     config_error: Option<(PathBuf, String)>,
+    default_tone: ThemeTone,
     ledger: SyncLedger,
     plugins: BTreeMap<String, SyncPlugin>,
     load_errors: Vec<(PathBuf, String)>,
@@ -241,6 +251,7 @@ impl SyncService {
                 state: RwLock::new(SyncInnerState {
                     config,
                     config_error,
+                    default_tone: ThemeTone::Default,
                     ledger,
                     plugins,
                     load_errors,
@@ -282,6 +293,32 @@ impl SyncService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .config
             .clone()
+    }
+
+    #[must_use]
+    pub fn default_tone(&self) -> ThemeTone {
+        self.inner
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .default_tone
+    }
+
+    pub fn set_default_tone(&self, tone: ThemeTone) -> bool {
+        let mut state = self
+            .inner
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.default_tone == tone {
+            return false;
+        }
+        state.default_tone = tone;
+        true
+    }
+
+    pub(super) fn effective_default_tone(&self, inputs: &SyncRuntimeInputs) -> ThemeTone {
+        inputs.tone.unwrap_or_else(|| self.default_tone())
     }
 
     #[must_use]

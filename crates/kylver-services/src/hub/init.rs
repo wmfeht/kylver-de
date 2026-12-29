@@ -144,6 +144,11 @@ impl Startup {
             paths.icon_themes.clone(),
         ));
         let seed = paths.load_shell_seed(&theme, &icon_cache);
+        let initial_variant = seed
+            .config
+            .theme_variant(&theme.committed_snapshot().active_preset);
+        let sync = paths.load_sync();
+        sync.set_default_tone(initial_variant);
         let services = Self {
             theme,
             icon_cache,
@@ -191,7 +196,7 @@ impl Startup {
             thumbnails: ThumbnailManager::new(paths.cache_path("thumbnails")),
             polkit: PolkitAgent::offline(),
             portal_picker: PortalPickerService::offline(),
-            sync: paths.load_sync(),
+            sync,
             input_store: paths.load_input_store(),
             monitors,
         };
@@ -440,6 +445,26 @@ impl ServiceHubInner {
             .subscribe(self.on_change(ServiceSlice::PortalPicker, |s| &mut s.portal_picker));
         self.fcitx5
             .subscribe(self.on_change(ServiceSlice::Fcitx5, |s| &mut s.fcitx5));
+        let weak = Arc::downgrade(self);
+        self.subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(super::SubscriberEntry {
+                interest: Some(&[ServiceSlice::Config, ServiceSlice::Theme]),
+                listener: Arc::new(move |snap| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.on_appearance_variant_update(snap);
+                    }
+                }),
+            });
+    }
+
+    fn on_appearance_variant_update(&self, snap: &ShellSnapshot) {
+        let committed_slug = self.theme.committed_snapshot().active_preset;
+        let next_tone = snap.config.theme_variant(&committed_slug);
+        if self.sync.set_default_tone(next_tone) {
+            self.request_sync(false);
+        }
     }
 
     fn on_notifications_change(
