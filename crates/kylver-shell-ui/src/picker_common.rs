@@ -163,7 +163,7 @@ pub(crate) fn dot_window(spec: DotWindowSpec) -> (usize, usize) {
     (start, start + limit)
 }
 
-fn has_valid_image_prefix(path: &str) -> bool {
+fn has_valid_local_prefix(path: &str) -> bool {
     if path.len() < 2 {
         return false;
     }
@@ -178,10 +178,10 @@ fn has_invalid_path_byte(byte: u8) -> bool {
 }
 
 #[must_use]
-pub(crate) fn sanitize_local_image_path(raw: Option<&str>) -> Option<&str> {
-    // Lexical check preserves valid user symlinks inside allowed wallpaper/theme directories.
+pub(crate) fn sanitize_local_path(raw: Option<&str>) -> Option<&str> {
+    // Lexical check preserves valid user symlinks inside allowed local directories.
     let path = raw?;
-    if !has_valid_image_prefix(path) {
+    if !has_valid_local_prefix(path) {
         return None;
     }
     if path.bytes().any(has_invalid_path_byte) {
@@ -191,6 +191,11 @@ pub(crate) fn sanitize_local_image_path(raw: Option<&str>) -> Option<&str> {
         return None;
     }
     Some(path)
+}
+
+#[must_use]
+pub(crate) fn sanitize_local_image_path(raw: Option<&str>) -> Option<&str> {
+    sanitize_local_path(raw)
 }
 
 #[must_use]

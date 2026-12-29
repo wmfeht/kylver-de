@@ -37,40 +37,7 @@ fn theme_picker_bar_announces_its_tooltip_instead_of_the_palette_glyph() {
 
 #[test]
 fn overflow_open_modal_action_opens_theme_picker() {
-    let hub = kylver_services::ServiceHub::offline();
-    let (tx, rx) = std::sync::mpsc::channel();
-    let dispatcher = ShellDispatcher::from_mpsc(tx);
-    let bridge = Arc::new(kylver_luau::NoopHostBridge);
-    let exts = Arc::new(Mutex::new(kylver_luau::ExtensionManager::with_dirs(
-        bridge, None, None,
-    )));
-    let item = crate::bar::overflow::OverflowItem {
-        id: crate::theme_picker::THEME_PICKER_MODAL_ID.to_owned(),
-        label: "Theme Picker".to_owned(),
-        detail: None,
-        action: crate::bar::overflow::OverflowActionKind::OpenModal,
-    };
-    crate::bar::overflow::activate_overflow_menu_item(
-        &item,
-        crate::bar::overflow::OverflowActivateCtx {
-            monitor_name: "DP-1".to_owned(),
-            monitor_gid: None,
-            output_size: (1280.0, 720.0),
-            bar_edge: BarEdge::Top,
-            bar_thickness: 30.0,
-            extensions: exts,
-            popups: Arc::new(Mutex::new(kylver_shell_core::PopupCoordinator::new())),
-            anchors: Arc::new(kylver_shell_core::BarAnchorRegistry::new()),
-            dispatcher,
-        },
-    );
-    let actions: Vec<ShellAction> = rx.try_iter().collect();
-    assert!(actions.contains(&ShellAction::DismissPopout));
-    assert!(actions.contains(&ShellAction::open_modal_with_args(
-        crate::theme_picker::THEME_PICKER_MODAL_ID,
-        serde_json::json!({}),
-    )));
-    hub.stop();
+    assert_overflow_opens_modal(crate::theme_picker::THEME_PICKER_MODAL_ID, "Theme Picker");
 }
 
 #[test]
@@ -117,15 +84,124 @@ fn theme_picker_bar_widget_reflects_modal_open_state() {
         rune::Env::default(),
     );
     rt_open.frame(0.0);
-    let fill_of = |rt: &rune::Runtime<BarState>| {
-        rt.instances
-            .iter()
-            .find(|i| i.params[1] == rune::render::KIND_RECT)
-            .map(|i| i.fill)
-            .expect("bar widget rect")
-    };
-    assert_ne!(fill_of(&rt_closed), fill_of(&rt_open));
+    assert_ne!(first_rect_fill(&rt_closed), first_rect_fill(&rt_open));
     hub.stop();
+}
+
+#[test]
+fn clipboard_and_emoji_bar_widgets_reflect_open_state_and_overflow_action() {
+    for (emoji, label, modal_id) in [
+        (
+            false,
+            "Clipboard History",
+            crate::clipboard_modal::CLIPBOARD_MODAL_ID,
+        ),
+        (
+            true,
+            "Emoji Picker",
+            crate::emoji_picker::EMOJI_PICKER_MODAL_ID,
+        ),
+    ] {
+        assert_icon_bar_widget_and_overflow(emoji, label, modal_id);
+    }
+}
+
+fn first_rect_fill<S: 'static>(rt: &rune::Runtime<S>) -> Option<[f32; 4]> {
+    rt.instances
+        .iter()
+        .find(|i| i.params[1] == rune::render::KIND_RECT)
+        .map(|i| i.fill)
+}
+
+fn assert_icon_bar_widget_and_overflow(emoji: bool, label: &str, modal_id: &str) {
+    struct BarState {
+        ctx: kylver_shell_core::SurfaceContext,
+        look: KylverLook,
+        open: bool,
+        emoji: bool,
+    }
+    fn render_bar(s: &BarState, _cx: &mut rune::Cx<BarState>) -> El {
+        if s.emoji {
+            crate::emoji_picker::emoji_bar_widget(&s.ctx, &s.look, false, s.open)
+        } else {
+            crate::clipboard_modal::clipboard_bar_widget(&s.ctx, &s.look, false, s.open)
+        }
+    }
+    let hub = kylver_services::ServiceHub::offline();
+    let snap = Arc::new(hub.snapshot());
+    let ctx = kylver_shell_core::SurfaceContext::new(
+        "status-bar",
+        snap.clone(),
+        None,
+        (240.0, 32.0),
+        1.0,
+        true,
+    );
+    let look = crate::look_from_snapshot(&snap);
+    let mut rt_closed = rune::Runtime::new(
+        BarState {
+            ctx: ctx.clone(),
+            look: look.clone(),
+            open: false,
+            emoji,
+        },
+        render_bar,
+        (240.0, 32.0),
+        rune::Env::default(),
+    );
+    rt_closed.frame(0.0);
+    assert!(rt_closed.a11y_json().contains(label));
+    let mut rt_open = rune::Runtime::new(
+        BarState {
+            ctx,
+            look,
+            open: true,
+            emoji,
+        },
+        render_bar,
+        (240.0, 32.0),
+        rune::Env::default(),
+    );
+    rt_open.frame(0.0);
+    assert_eq!(first_rect_fill(&rt_closed), None);
+    assert!(first_rect_fill(&rt_open).is_some());
+    assert_overflow_opens_modal(modal_id, label);
+    hub.stop();
+}
+
+fn assert_overflow_opens_modal(modal_id: &str, label: &str) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let bridge = Arc::new(kylver_luau::NoopHostBridge);
+    let exts = Arc::new(Mutex::new(kylver_luau::ExtensionManager::with_dirs(
+        bridge, None, None,
+    )));
+    let item = crate::bar::overflow::OverflowItem {
+        id: modal_id.to_owned(),
+        label: label.to_owned(),
+        detail: None,
+        action: crate::bar::overflow::OverflowActionKind::OpenModal,
+    };
+    crate::bar::overflow::activate_overflow_menu_item(
+        &item,
+        crate::bar::overflow::OverflowActivateCtx {
+            monitor_name: "DP-1".to_owned(),
+            monitor_gid: None,
+            output_size: (1280.0, 720.0),
+            bar_edge: BarEdge::Top,
+            bar_thickness: 30.0,
+            extensions: exts,
+            popups: Arc::new(Mutex::new(kylver_shell_core::PopupCoordinator::new())),
+            anchors: Arc::new(kylver_shell_core::BarAnchorRegistry::new()),
+            dispatcher,
+        },
+    );
+    let actions: Vec<ShellAction> = rx.try_iter().collect();
+    assert!(actions.contains(&ShellAction::DismissPopout));
+    assert!(actions.contains(&ShellAction::open_modal_with_args(
+        modal_id,
+        serde_json::json!({}),
+    )));
 }
 
 #[test]

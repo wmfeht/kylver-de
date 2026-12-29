@@ -28,8 +28,8 @@ All scripting runs inside a vendored `mlua` Luau VM (`sandbox.rs`) enforcing str
 | **Layouts** | `layouts/` (`dwindle`, `floating`, `master`, `scroll`) | `types/kylver-layout.d.luau` | Pure layout calculation returning transform-rich `WindowPose` tables; falls back to Rust layouts on error. |
 | **Decorations** | `decorations/` (`default`, `minimal`, `neon`) | `types/kylver-decoration.d.luau` | Declarative border, gradient, glow, shadow, and titlebar style recipes consumed by `kylver-ssd`. |
 | **Workflows & Keybinds** | `workflows/` (`keybinds`) | `types/kylver-workflow.d.luau` | Registers `kylver.chord(id, default_keys)` bindings merged with declarative `~/.config/kylver/keybinds.toml` overrides and `[lockscreen]` policy, allowing GUI chord rebinding while preserving scripted workflow logic. |
-| **Shell Extensions** | `extensions/` (20 bundled) | `types/kylver-shell.d.luau` | Emit declarative `ViewNode` UI trees (bar widgets, popups, carousels, modals) rendered by `kylver-shell-ui` against `ShellSnapshot` and `HostBridge`. Includes system modals (`kylver.polkit`, `kylver.portal-picker`, `kylver.menu-dialog`) and daily-driver widgets (`audio`, `bluetooth`, `capture`, `clipboard`, `clock`, `emojis`, `indicators`, `keyboard-layout`, `media`, `monitor`, `network`, `notifications`, `perf`, `power`, `stay-awake`, `tray`, `workspaces`). Theme Picker, Wallpaper Picker, and On-Screen Display (OSD) are native Rust/Rune overlays in `kylver-shell-ui` (`kylver.theme-picker`, `kylver.wallpaper-picker`, `osd-hud`). |
-| **External Theme Sync** | `sync/` (16 bundled) | `types/kylver-sync.d.luau` | Pure reducers emitting declarative `SyncPlan` IR executed by Rust (`kylver-services::sync`). |
+| **Shell Extensions** | `extensions/` (18 bundled) | `types/kylver-shell.d.luau` | Emit declarative `ViewNode` UI trees (bar widgets, popups, carousels, modals) rendered by `kylver-shell-ui` against `ShellSnapshot` and `HostBridge`. Includes system modals (`kylver.polkit`, `kylver.portal-picker`, `kylver.menu-dialog`) and daily-driver widgets (`audio`, `bluetooth`, `capture`, `clock`, `indicators`, `keyboard-layout`, `media`, `monitor`, `network`, `notifications`, `perf`, `power`, `stay-awake`, `tray`, `workspaces`). Theme Picker, Wallpaper Picker, On-Screen Display (OSD), Clipboard History, and Emoji Picker are native Rust/Rune overlays in `kylver-shell-ui` (`kylver.theme-picker`, `kylver.wallpaper-picker`, `osd-hud`, `kylver.clipboard`, `kylver.emojis`). |
+| **External Theme Sync** | `sync/` (17 bundled) | `types/kylver-sync.d.luau` | Pure reducers emitting declarative `SyncPlan` IR executed by Rust (`kylver-services::sync`). |
 | **Launcher Search Providers** | `search_providers/` (`kylver.apps`, `kylver.menu`, `kylver.windows`, `kylver.files`, `kylver.calculator`, `kylver.command-runner`) | `types/kylver-search.d.luau` | Pure query handlers returning bounded, validated rows and typed actions; see §3.1 below. |
 
 ### 3.1 Launcher Search Providers
@@ -62,9 +62,9 @@ flowchart LR
   - `debounce_ms` (default 150 ms) coalesces rapid theme/slider edits; unchanged content hashes make startup reconciliation and repeat runs zero-write no-ops.
   - `managed_block` and `merge_*` preserve user edits; full `write` files detect SHA-256 drift and pause in `conflict` state rather than overwriting manual changes.
   - Supports dry-run diffs (`kylverctl sync preview`), immediate runs, and clean revert (`kylverctl sync revert`), plus auto-rendered controls and "Edit Reducer" copy-on-edit inside `kylver-settings`.
-- **16 bundled first-party targets (all `default_mode = "opt-in"`; plugins stay disabled until explicitly enabled by the user):**
+- **17 bundled first-party targets (all `default_mode = "opt-in"`; plugins stay disabled until explicitly enabled by the user):**
   - **Toolkits:** `kylver.gtk` (GSettings + `settings.ini` + `kylver-colors.css`), `kylver.qt` (`qt5ct`/`qt6ct`/`kdeglobals`), `kylver.xresources`.
-  - **Terminals & CLI:** `kylver.ghostty` (`SIGUSR2`), `kylver.kitty` (`SIGUSR1`), `kylver.alacritty`, `kylver.foot`, `kylver.btop` (`SIGUSR2`), `kylver.tmux`, `kylver.opencode-cli`.
+  - **Terminals & CLI:** `kylver.ghostty` (`SIGUSR2`), `kylver.kitty` (`SIGUSR1`), `kylver.alacritty`, `kylver.foot`, `kylver.btop` (`SIGUSR2`), `kylver.fastfetch`, `kylver.tmux`, `kylver.opencode-cli`.
   - **Editors:** `kylver.neovim`, `kylver.zed`, `kylver.vscode`.
   - **Desktop apps:** `kylver.obsidian`, `kylver.opencode-desktop`, `kylver.strata`.
 

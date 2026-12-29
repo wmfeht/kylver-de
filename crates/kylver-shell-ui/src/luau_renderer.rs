@@ -34,6 +34,7 @@ mod tooltip;
 
 pub use canvas::{CanvasLayer, build_canvas_shape, partition_canvas_layers};
 pub use content::build_marquee_loop_spec;
+pub(crate) use decode::decode_image_file;
 pub use events::{
     DEFAULT_WHEEL_STEP_PX, WheelAccumulator, WheelState, describe_key, key_event_to_json,
     key_event_to_json_with_repeat, merge_event_payload,

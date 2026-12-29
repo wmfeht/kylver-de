@@ -14,6 +14,8 @@ use kylver_shell_core::{
 };
 use rune::{Color, Cx, El, Key, KeyEvent, Tx, el};
 
+use crate::clipboard_modal::ClipboardModalOverlay;
+use crate::emoji_picker::EmojiPickerOverlay;
 use crate::luau_renderer::{
     ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, TooltipAnchorCache,
     WheelState, default_image_cache, key_event_to_json, render_view_node,
@@ -28,6 +30,7 @@ mod layout;
 mod native;
 pub use layout::resolve_modal_rect;
 use layout::{dock_bounds, frame_modal, position_modal, resolve_modal_constraints};
+pub use native::resolve_native_modal;
 
 #[derive(Clone, Debug)]
 struct CachedModalContext {
@@ -83,6 +86,8 @@ pub struct LuauModalSurface {
     hub: Option<kylver_services::ServiceHub>,
     native_theme_picker: ThemePickerOverlay,
     native_wallpaper_picker: WallpaperPickerOverlay,
+    native_clipboard_modal: ClipboardModalOverlay,
+    native_emoji_picker: EmojiPickerOverlay,
 }
 
 impl std::fmt::Debug for LuauModalSurface {
@@ -113,6 +118,9 @@ impl LuauModalSurface {
             ThemePickerOverlay::new(None, Arc::clone(&image_pool), dispatcher.clone());
         let native_wallpaper_picker =
             WallpaperPickerOverlay::new(None, Arc::clone(&image_pool), dispatcher.clone());
+        let native_clipboard_modal =
+            ClipboardModalOverlay::new(None, active_modal.clone(), dispatcher.clone());
+        let native_emoji_picker = EmojiPickerOverlay::new(None, dispatcher.clone());
         Self {
             extensions,
             active_modal,
@@ -128,6 +136,8 @@ impl LuauModalSurface {
             hub: None,
             native_theme_picker,
             native_wallpaper_picker,
+            native_clipboard_modal,
+            native_emoji_picker,
         }
     }
 
@@ -145,7 +155,16 @@ impl LuauModalSurface {
             Arc::clone(&self.image_pool),
             self.dispatcher.clone(),
         )
-        .with_on_close(on_close);
+        .with_on_close(Arc::clone(&on_close));
+        self.native_clipboard_modal = ClipboardModalOverlay::new(
+            Some(hub.clone()),
+            self.active_modal.clone(),
+            self.dispatcher.clone(),
+        )
+        .with_on_close(Arc::clone(&on_close));
+        self.native_emoji_picker =
+            EmojiPickerOverlay::new(Some(hub.clone()), self.dispatcher.clone())
+                .with_on_close(on_close);
         self.hub = Some(hub);
         self
     }
@@ -304,6 +323,9 @@ impl LuauModalSurface {
             let last_ext = Arc::clone(&self.last_active_ext);
             let theme_state = self.native_theme_picker.state_handle();
             let wallpaper_state = self.native_wallpaper_picker.state_handle();
+            let clipboard_state = self.native_clipboard_modal.state_handle();
+            let clipboard_cache = self.native_clipboard_modal.preview_cache();
+            let emoji_state = self.native_emoji_picker.state_handle();
             let hub = self.hub.clone();
             backdrop = backdrop.label("Dismiss dialog");
             backdrop = backdrop.on_press(move |host: &mut ComponentHost| {
@@ -313,6 +335,9 @@ impl LuauModalSurface {
                             ext_id: &closed.ext_id,
                             theme_state: &theme_state,
                             wallpaper_state: &wallpaper_state,
+                            clipboard_state: &clipboard_state,
+                            clipboard_cache: &clipboard_cache,
+                            emoji_state: &emoji_state,
                             hub: hub.as_ref(),
                         },
                         host,
@@ -456,7 +481,7 @@ impl ShellComponent for LuauModalSurface {
         };
         self.sync_image_pool_for_modal(Some(&modal.ext_id));
 
-        if let Some(handled) = native::handle_native_key(self, &modal.ext_id, key) {
+        if let Some(handled) = native::handle_native_key(self, &modal.ext_id, key, tx) {
             if handled {
                 dispatcher.dispatch(ShellAction::RequestRedraw);
                 return true;

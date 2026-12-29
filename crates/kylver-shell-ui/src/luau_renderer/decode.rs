@@ -184,7 +184,7 @@ fn read_image(path: &Path) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-pub(super) fn decode_image_file(path: &Path, size: (u32, u32)) -> Option<CachedPixels> {
+pub(crate) fn decode_image_file(path: &Path, size: (u32, u32)) -> Option<CachedPixels> {
     let bytes = read_image(path)?;
     let target = DecodeTarget::new(size);
 

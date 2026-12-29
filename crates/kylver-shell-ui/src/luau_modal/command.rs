@@ -123,7 +123,7 @@ impl LuauModalSurface {
         parsed_args: serde_json::Value,
         modal_ctx: &ModalCtx,
     ) {
-        if open_native_target(self, resolved_id, &parsed_args, &modal_ctx.monitor_name) {
+        if open_native_target(self, resolved_id, &parsed_args, modal_ctx) {
             return;
         }
         let target_handle = self

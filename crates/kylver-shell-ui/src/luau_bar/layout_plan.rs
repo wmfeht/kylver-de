@@ -250,11 +250,11 @@ impl FrameResolver<'_> {
         self.composer
             .bar_anchors
             .remove_for_owner(&self.base.monitor_name, &candidate.ext_id);
-        if candidate.ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID {
+        if let Some(label) = native_bar_overflow_label(&candidate.ext_id) {
             self.state.record_presence(candidate);
             self.state.overflow.push(OverflowItem {
                 id: candidate.ext_id.clone(),
-                label: "Theme Picker".to_owned(),
+                label: label.to_owned(),
                 detail: None,
                 action: crate::bar::overflow::OverflowActionKind::OpenModal,
             });
@@ -279,7 +279,7 @@ impl FrameResolver<'_> {
     }
 
     fn resolve_visible(&mut self, candidate: PlannedCandidate) {
-        if candidate.ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID {
+        if super::is_native_bar_widget(&candidate.ext_id) {
             self.state.record_presence(&candidate);
             self.state
                 .items
@@ -394,12 +394,16 @@ impl LuauBarExtensions {
                         filter_section: Some(sec),
                         ..base.clone()
                     };
-                    let rendered = crate::theme_picker::theme_picker_bar_widget(
-                        base.ctx,
-                        base.look,
-                        base.edge.is_vertical(),
-                        self.is_theme_picker_open(),
-                    );
+                    let rendered = self
+                        .render_native_bar_widget(
+                            &placement.ext_id,
+                            super::NativeBarCtx {
+                                ctx: base.ctx,
+                                look: base.look,
+                                vertical: base.edge.is_vertical(),
+                            },
+                        )
+                        .unwrap_or_else(rune::el);
                     sec_render.anchor::<S>(placement.ext_id, placement.order_idx, rendered)
                 }
             };
@@ -630,6 +634,52 @@ fn horizontal_bleed_side(base: &SectionRender<'_>) -> f32 {
         base.bleed_px,
     )
     .side
+}
+
+pub(super) struct NativeBarCtx<'a> {
+    pub(super) ctx: &'a SurfaceContext,
+    pub(super) look: &'a KylverLook,
+    pub(super) vertical: bool,
+}
+
+pub(super) fn is_native_bar_widget(id: &str) -> bool {
+    matches!(
+        id,
+        crate::theme_picker::THEME_PICKER_MODAL_ID
+            | crate::clipboard_modal::CLIPBOARD_MODAL_ID
+            | crate::emoji_picker::EMOJI_PICKER_MODAL_ID
+    )
+}
+
+pub(super) fn native_bar_overflow_label(id: &str) -> Option<&'static str> {
+    match id {
+        crate::theme_picker::THEME_PICKER_MODAL_ID => Some("Theme Picker"),
+        crate::clipboard_modal::CLIPBOARD_MODAL_ID => Some("Clipboard History"),
+        crate::emoji_picker::EMOJI_PICKER_MODAL_ID => Some("Emoji Picker"),
+        _ => None,
+    }
+}
+
+impl LuauBarExtensions {
+    pub(super) fn render_native_bar_widget(
+        &self,
+        ext_id: &str,
+        bar: NativeBarCtx<'_>,
+    ) -> Option<El> {
+        let open = self.is_native_modal_open(ext_id);
+        match ext_id {
+            crate::theme_picker::THEME_PICKER_MODAL_ID => Some(
+                crate::theme_picker::theme_picker_bar_widget(bar.ctx, bar.look, bar.vertical, open),
+            ),
+            crate::clipboard_modal::CLIPBOARD_MODAL_ID => Some(
+                crate::clipboard_modal::clipboard_bar_widget(bar.ctx, bar.look, bar.vertical, open),
+            ),
+            crate::emoji_picker::EMOJI_PICKER_MODAL_ID => Some(
+                crate::emoji_picker::emoji_bar_widget(bar.ctx, bar.look, bar.vertical, open),
+            ),
+            _ => None,
+        }
+    }
 }
 
 fn is_crushed_capture(ext_id: &str, width: f32, query: WidthQuery) -> bool {

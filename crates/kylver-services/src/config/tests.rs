@@ -2,6 +2,7 @@
 
 mod appearance;
 mod bar;
+mod clipboard;
 mod hidden_apps;
 mod layers;
 mod osd;

@@ -37,7 +37,7 @@ fn emoji_picker(case: &ThemeCase<'_>, size: (f32, f32)) -> HeadlessHarness {
 }
 
 fn key(suffix: &str) -> String {
-    format!("luau:kylver.emojis:emoji-{suffix}")
+    format!("emoji-{suffix}")
 }
 
 fn rect(h: &HeadlessHarness, suffix: &str) -> [f32; 4] {
@@ -129,7 +129,7 @@ fn assert_five_rows_of_ten(h: &HeadlessHarness, tag: &str) {
         .into_iter()
         .filter(|el| !el.exiting)
         .filter_map(|el| el.key)
-        .filter(|k| k.starts_with("luau:kylver.emojis:emoji-cell:"))
+        .filter(|k| k.starts_with("emoji-cell:"))
         .collect();
     assert_eq!(cells.len(), 49, "{tag}: expected 49 cat matches");
     let r1 = rect(h, "cell:1");
@@ -243,8 +243,8 @@ fn emoji_picker_zero_results_tab_and_escape_flow() {
 }
 
 fn pixel_rgba(img: &image::RgbaImage, x: f32, y: f32) -> Rgba {
-    let px = x.round().clamp(0.0, (img.width() - 1) as f32) as u32;
-    let py = y.round().clamp(0.0, (img.height() - 1) as f32) as u32;
+    let px = x.floor().clamp(0.0, (img.width() - 1) as f32) as u32;
+    let py = y.floor().clamp(0.0, (img.height() - 1) as f32) as u32;
     let [r, g, b, a] = img.get_pixel(px, py).0;
     Rgba::from_rgba8(r, g, b, a)
 }
@@ -277,7 +277,7 @@ fn visible_category_tabs(h: &HeadlessHarness) -> Vec<[f32; 4]> {
         .filter(|el| {
             el.key
                 .as_deref()
-                .is_some_and(|k| k.starts_with("luau:kylver.emojis:emoji-tab:"))
+                .is_some_and(|k| k.starts_with("emoji-tab:"))
         })
         .map(|el| el.rect)
         .collect()

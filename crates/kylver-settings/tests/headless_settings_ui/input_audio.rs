@@ -338,3 +338,44 @@ fn input_page_respects_square_and_rounded_corner_radii() {
         );
     }
 }
+
+#[test]
+fn input_page_exposes_clipboard_and_emoji_picker_settings_and_search_metadata() {
+    let (_host, mut rt) = open_page(SettingsPage::Input);
+    let _ = step_expect_frame(&mut rt, "input with clipboard and emoji sections");
+
+    assert!(has_exact_text(&rt, "CLIPBOARD HISTORY"));
+    assert!(has_exact_text(&rt, "EMOJI PICKER"));
+    assert!(has_exact_text(&rt, "Maximum visible entries"));
+    assert!(has_exact_text(&rt, "Preview decode size"));
+    assert!(has_exact_text(&rt, "Grid columns"));
+    assert!(has_exact_text(&rt, "Recent history size"));
+
+    let _ = rt.update_state(|s, _| {
+        s.update_shell_config(|cfg| {
+            cfg.clipboard.max_visible = 120;
+            cfg.clipboard.decode_max_px = 448;
+            cfg.emoji.columns = 8;
+            cfg.emoji.max_recents = 48;
+        });
+        true
+    });
+    let _ = step_expect_frame(&mut rt, "input after clipboard/emoji config update");
+    rt.inspect_state(|s| {
+        assert_eq!(s.shell_config.clipboard.max_visible, 120);
+        assert_eq!(s.shell_config.clipboard.decode_max_px, 448);
+        assert_eq!(s.shell_config.emoji.columns, 8);
+        assert_eq!(s.shell_config.emoji.max_recents, 48);
+    });
+
+    for query in ["clipboard", "decode size", "emoji", "recent history"] {
+        let _ = rt.update_state(|s, _| {
+            s.search_query.replace_text(query);
+            true
+        });
+        assert!(
+            rt.inspect_state(|s| s.page_matches_search(SettingsPage::Input)),
+            "expected Input page to match query `{query}`"
+        );
+    }
+}

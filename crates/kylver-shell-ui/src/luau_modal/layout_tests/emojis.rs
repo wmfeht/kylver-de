@@ -55,7 +55,7 @@ fn press(harness: &mut ModalLayoutHarness, key: Key, shift: bool) {
 }
 
 fn rect(harness: &ModalLayoutHarness, key: &str) -> [f32; 4] {
-    harness.element_rect(&format!("luau:kylver.emojis:emoji-{key}"))
+    harness.element_rect(&format!("emoji-{key}"))
 }
 
 fn assert_inside(harness: &ModalLayoutHarness, key: &str, bounds: [f32; 4]) {
@@ -100,7 +100,7 @@ fn page_size_after_resize(harness: &mut ModalLayoutHarness, height: f32) -> usiz
         .iter()
         .filter(|el| !el.exiting)
         .filter_map(|el| el.key.as_deref())
-        .filter(|key| key.starts_with("luau:kylver.emojis:emoji-cell:"))
+        .filter(|key| key.starts_with("emoji-cell:"))
         .count()
 }
 
@@ -189,8 +189,7 @@ fn short_landscape_card_fits_scaled_selection_preview_and_empty_search() {
             .runtime()
             .elements()
             .iter()
-            .all(|el| el.exiting
-                || el.key.as_deref() != Some("luau:kylver.emojis:emoji-footer-copy"))
+            .all(|el| el.exiting || el.key.as_deref() != Some("emoji-footer-copy"))
     );
 }
 
@@ -277,7 +276,7 @@ fn emoji_picker_transports_color_glyphs_into_shm_image_atlas() {
             .runtime()
             .elements()
             .iter()
-            .any(|el| el.key.as_deref() == Some("luau:kylver.emojis:emoji-footer-glyph"));
+            .any(|el| el.key.as_deref() == Some("emoji-footer-glyph"));
         assert!(!has_footer_glyph);
         let label = text_in(&harness, "glyph:1");
         assert!(
@@ -293,7 +292,7 @@ fn emoji_picker_transports_color_glyphs_into_shm_image_atlas() {
             .runtime()
             .elements()
             .iter()
-            .any(|el| el.key.as_deref() == Some("luau:kylver.emojis:emoji-footer-glyph"));
+            .any(|el| el.key.as_deref() == Some("emoji-footer-glyph"));
         assert!(has_footer_glyph);
         assert_eq!(text_in(&harness, "glyph:1"), "😀");
         return;
