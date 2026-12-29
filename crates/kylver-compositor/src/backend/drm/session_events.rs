@@ -713,7 +713,7 @@ fn record_vblank_contents(rt: &mut DrmRuntime, result: &mut VBlankPromotionResul
     let Some(contents) = result.contents.take() else {
         return;
     };
-    rt.state.record_presented_frame();
+    rt.state.record_presented_frame_for_output(result.output_id);
     if result
         .evidence
         .take()

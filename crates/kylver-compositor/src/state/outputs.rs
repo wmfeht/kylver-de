@@ -155,6 +155,7 @@ impl KylverState {
         self.last_force_hdr_capable.remove(&id);
         self.prune_pending_confirmation_for(id, &removed.info.name);
         self.clear_output_vblank(id);
+        self.perf.remove_output(id);
         self.image_capture.handle_output_removed(&removed.info.name);
 
         for other_id in unmirrored {

@@ -370,7 +370,7 @@ impl NestedBackend {
             meta.rendered_locked_frame,
             meta.contents,
         );
-        self.finish_scene(confirmed, meta.suboptimal);
+        self.finish_scene(meta.target_spec.output_id, confirmed, meta.suboptimal);
         FrameResult::PresentedScene(swap)
     }
 
@@ -416,10 +416,15 @@ impl NestedBackend {
         confirmed_session_lock
     }
 
-    fn finish_scene(&mut self, confirmed_session_lock: bool, suboptimal: bool) {
+    fn finish_scene(
+        &mut self,
+        output_id: kylver_core::OutputId,
+        confirmed_session_lock: bool,
+        suboptimal: bool,
+    ) {
         self.graphics.panel_host.advance_frame();
         let _ = self.graphics.panel_host.reclaim_idle_renderers(120);
-        self.state.record_presented_frame();
+        self.state.record_presented_frame_for_output(output_id);
         self.locked_frame_submitted = self.state.is_session_lock_secure();
         if self.locked_frame_submitted
             && matches!(

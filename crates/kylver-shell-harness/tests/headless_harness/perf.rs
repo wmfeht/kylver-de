@@ -203,3 +203,82 @@ fn perf_on_event_skips_redraw_when_visible_metrics_are_unchanged() {
     );
     assert_eq!(cpu_changed, vec!["kylver.perf".to_owned()]);
 }
+
+fn collect_node_texts(node: &kylver_luau::ViewNode, out: &mut Vec<String>) {
+    match node {
+        kylver_luau::ViewNode::Text { text, .. } => out.push(text.clone()),
+        kylver_luau::ViewNode::Row { children, .. }
+        | kylver_luau::ViewNode::Col { children, .. }
+        | kylver_luau::ViewNode::Stack { children, .. }
+        | kylver_luau::ViewNode::Scroll { children, .. } => {
+            for child in children {
+                collect_node_texts(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn perf_renders_per_output_fps_and_shared_cpu_across_multiple_monitors() {
+    let ext_dir =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions/kylver.perf");
+    let mut mgr =
+        kylver_luau::ExtensionManager::new(std::sync::Arc::new(kylver_luau::NoopHostBridge));
+    mgr.load_extension_dir(&ext_dir, kylver_luau::ManifestSource::Bundled)
+        .expect("load kylver.perf");
+
+    let changed = mgr.deliver_event(
+        "compositor.changed",
+        json!({
+            "compositor_fps": 144,
+            "compositor_cpu_tenths": 23,
+            "outputs": [
+                { "name": "DP-1", "fps": 144 },
+                { "name": "HDMI-A-1", "fps": 60 },
+                { "name": "DP-2", "fps": 0 },
+                { "name": "DP-3" }
+            ]
+        }),
+    );
+    assert_eq!(changed, vec!["kylver.perf".to_owned()]);
+
+    let render_texts = |mgr: &mut kylver_luau::ExtensionManager, name: &str| {
+        let ctx = kylver_luau::MonitorCtx {
+            monitor_name: name.to_owned(),
+            ..kylver_luau::MonitorCtx::default()
+        };
+        let node = mgr.render_bar("kylver.perf", &ctx).expect("bar node");
+        let mut texts = Vec::new();
+        collect_node_texts(&node, &mut texts);
+        texts
+    };
+
+    assert_eq!(render_texts(&mut mgr, "DP-1"), ["144 FPS", "·", "CPU 2.3%"]);
+    assert_eq!(
+        render_texts(&mut mgr, "HDMI-A-1"),
+        ["60 FPS", "·", "CPU 2.3%"]
+    );
+    assert_eq!(render_texts(&mut mgr, "DP-2"), ["0 FPS", "·", "CPU 2.3%"]);
+    assert_eq!(render_texts(&mut mgr, "DP-3"), ["144 FPS", "·", "CPU 2.3%"]);
+
+    // Updating only one monitor's FPS keeps other monitors accurate and preserves single CPU reading.
+    let secondary_delta = mgr.deliver_event(
+        "compositor.changed",
+        json!({
+            "compositor_fps": 144,
+            "compositor_cpu_tenths": 23,
+            "outputs": [
+                { "name": "DP-1", "fps": 144 },
+                { "name": "HDMI-A-1", "fps": 30 },
+                { "name": "DP-2", "fps": 0 }
+            ]
+        }),
+    );
+    assert_eq!(secondary_delta, vec!["kylver.perf".to_owned()]);
+    assert_eq!(render_texts(&mut mgr, "DP-1"), ["144 FPS", "·", "CPU 2.3%"]);
+    assert_eq!(
+        render_texts(&mut mgr, "HDMI-A-1"),
+        ["30 FPS", "·", "CPU 2.3%"]
+    );
+}

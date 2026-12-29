@@ -7,6 +7,7 @@ use kylver_shell_core::{
 mod button;
 mod panel;
 mod registry;
+mod summary;
 
 pub use button::{OverflowButtonCtx, render_overflow_button};
 pub use panel::{
@@ -15,8 +16,9 @@ pub use panel::{
 };
 pub use registry::{
     BarOverflowRegistry, OverflowActionKind, OverflowItem, OverflowMenuEffect, OverflowMenuInput,
-    OverflowMenuState, overflow_item_from_node, reduce_overflow_menu,
+    OverflowMenuState, reduce_overflow_menu,
 };
+pub use summary::{OverflowItemContext, overflow_item_from_node};
 
 pub const BAR_OVERFLOW_OWNER_ID: &str = "kylver.bar-overflow";
 pub const BAR_OVERFLOW_BUTTON_KEY: &str = "bar-overflow-btn";

@@ -14,8 +14,8 @@ use crate::bar::chrome::{
     compute_pressure_plan, estimate_widget_width,
 };
 use crate::bar::overflow::{
-    BAR_OVERFLOW_OWNER_ID, OverflowButtonCtx, OverflowItem, overflow_item_from_node,
-    render_overflow_button,
+    BAR_OVERFLOW_OWNER_ID, OverflowButtonCtx, OverflowItem, OverflowItemContext,
+    overflow_item_from_node, render_overflow_button,
 };
 use crate::bar::status_bar::ZoneIndicatorsBatch;
 use crate::luau_renderer::{
@@ -259,7 +259,10 @@ impl FrameResolver<'_> {
         self.state.overflow.push(overflow_item_from_node(
             &candidate.ext_id,
             &node,
-            &self.base.ctx.snapshot,
+            OverflowItemContext {
+                snapshot: &self.base.ctx.snapshot,
+                monitor_name: &self.base.monitor_name,
+            },
         ));
         self.state.modified.insert(candidate.ext_id.clone());
     }
