@@ -30,6 +30,7 @@ pub mod output_registry;
 pub mod perf;
 pub mod presentation;
 pub mod rlimit;
+pub mod rtkit;
 pub mod rune_surface;
 pub mod security_context;
 pub mod session;

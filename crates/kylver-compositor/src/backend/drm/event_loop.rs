@@ -915,6 +915,9 @@ pub(super) fn cancel_gpu_debounce_timer(
 }
 
 pub(super) fn run_drm_event_loop(bundle: &mut DrmSessionBundle) -> anyhow::Result<()> {
+    if !bundle.rt.state.should_quit {
+        crate::rtkit::request_drm_thread_high_priority();
+    }
     let mut clients: Vec<Client> = Vec::new();
     let mut animating = false;
 
