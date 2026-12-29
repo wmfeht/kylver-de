@@ -24,6 +24,10 @@ fn check_bar_reservations(edge: BarEdge, plain: u32, raised: u32) {
         notch_floor: None,
     });
     let (mut host, records) = new_test_host(cutouts);
+    let mut config = host.hub.snapshot().config;
+    config.bar.display_cutouts_enabled = true;
+    host.hub.set_config(config.clone());
+    host.apply_service_snapshot(Arc::new(host.hub.snapshot()));
     host.bar_factory = Some(Box::new(move |_, _| {
         let mut spec = SurfaceSpec::bar("bar:DP-1", edge, 30.25);
         spec.placement = crate::SurfacePlacement::Bar {
@@ -37,7 +41,6 @@ fn check_bar_reservations(edge: BarEdge, plain: u32, raised: u32) {
     host.handle_output_change(OutputChangeEvent::Added(OutputInfo::new(
         1, "DP-1", 1920.0, 1080.0, 1.0, 60_000,
     )));
-    let mut config = host.hub.snapshot().config;
     config.bar.position = edge;
     config.bar.floating = true;
     host.hub.set_config(config.clone());
@@ -91,7 +94,11 @@ fn compute_panel_rect_preserves_floating_margins_on_bottom_and_right_bars_with_c
         edge: BarEdge::Right,
         notch_floor: None,
     });
-    let (host, _records) = new_test_host(cutouts);
+    let (mut host, _records) = new_test_host(cutouts);
+    let mut config = host.hub.snapshot().config;
+    config.bar.display_cutouts_enabled = true;
+    host.hub.set_config(config);
+    host.apply_service_snapshot(Arc::new(host.hub.snapshot()));
 
     // Floating bottom bar on an output WITHOUT cutout keeps its outer floating_margin_y (6px).
     let dp1 = OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);

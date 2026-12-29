@@ -70,6 +70,7 @@ impl ShellHarnessComponent {
         };
         cfg.bar.floating = name == "bar-floating";
         if name == "bar-notch" {
+            cfg.bar.display_cutouts_enabled = true;
             cfg.bar.layout = Some(kylver_services::BarLayoutConfig {
                 right: kylver_services::BarLayoutConfig::default_bundled().right,
                 ..kylver_services::BarLayoutConfig::default()

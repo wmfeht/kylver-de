@@ -24,7 +24,7 @@ fn parses_defaults_and_partial_toml_overrides() {
     assert_default_bar_floating_margins(&defaults.bar);
     assert_default_bar_contents(&defaults.bar);
     assert!(defaults.bar.fullscreen_passthrough);
-    assert!(defaults.bar.display_cutouts_enabled);
+    assert!(!defaults.bar.display_cutouts_enabled);
     assert_default_bar_outputs(&defaults.bar);
     assert_launcher_layout(&defaults.launcher);
     assert!(defaults.launcher.show_open_windows);
@@ -56,7 +56,7 @@ floating_margin_y = 12.0
 show_clock = false
 bar_height_scale = 1.25
 fullscreen_passthrough = false
-display_cutouts_enabled = false
+display_cutouts_enabled = true
 
 [bar.layout]
 left = ["kylver.workspaces"]
@@ -335,7 +335,7 @@ fn assert_custom_bar_contents(bar: &BarConfig) {
 
 fn assert_custom_bar_layout(bar: &BarConfig) {
     assert!(!bar.fullscreen_passthrough);
-    assert!(!bar.display_cutouts_enabled);
+    assert!(bar.display_cutouts_enabled);
     let layout = bar.layout.as_ref().expect("bar layout parsed");
     assert_eq!(layout.contains("kylver.clock"), Some(BarZone::Center));
     assert_eq!(layout.contains("kylver.power"), Some(BarZone::Right));

@@ -31,7 +31,7 @@ fn reset_widget_layout_preserves_floating_position_margins_and_appearance_on_rel
         cfg.bar.show_clock = false;
         cfg.bar.show_window_title = false;
         cfg.bar.fullscreen_passthrough = false;
-        cfg.bar.display_cutouts_enabled = false;
+        cfg.bar.display_cutouts_enabled = true;
         cfg.bar.display_mode = BarDisplayMode::Primary;
         cfg.bar.display_output = Some("HDMI-A-1".to_owned());
         cfg.bar.layout = Some(BarLayoutConfig {
@@ -61,7 +61,7 @@ fn reset_widget_layout_preserves_floating_position_margins_and_appearance_on_rel
     assert!(!reloaded.bar.show_clock);
     assert!(!reloaded.bar.show_window_title);
     assert!(!reloaded.bar.fullscreen_passthrough);
-    assert!(!reloaded.bar.display_cutouts_enabled);
+    assert!(reloaded.bar.display_cutouts_enabled);
     assert_eq!(reloaded.bar.display_mode, BarDisplayMode::Primary);
     assert_eq!(reloaded.bar.display_output.as_deref(), Some("HDMI-A-1"));
     assert_eq!(

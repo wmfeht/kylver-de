@@ -279,7 +279,8 @@ fn notched_status_bar_raises_exclusive_zone_and_shifts_clock_clear_of_cutout() {
         edge: BarEdge::Top,
         notch_floor: None,
     };
-    let snap = demo_snapshot(1, false, BarBackgroundMode::Opaque);
+    let mut snap = demo_snapshot(1, false, BarBackgroundMode::Opaque);
+    Arc::make_mut(&mut snap).config.bar.display_cutouts_enabled = true;
     let ctx = SurfaceContext::new(
         bar_panel_id(&output.connector_name),
         snap,
@@ -522,6 +523,7 @@ fn floating_bar_applies_cutout_before_margin_and_rounds_once() {
     config.position = BarEdge::Right;
     config.floating = true;
     config.floating_margin_x = 11.25;
+    config.display_cutouts_enabled = true;
     let mut ctx = SurfaceContext::new("bar", snap, None, (1440.0, 900.0), 1.0, true);
     let bar = StatusBar::new().with_notch(Some(NotchSpec {
         connector: "eDP-1".to_owned(),
