@@ -75,7 +75,7 @@ notify = "8.2"
 pipewire = "0.9"
 png = "0.18"
 # Rune is pinned to one git rev across the workspace (direct Vulkan backend via `rune::wgpu`).
-rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false, features = ["embedded-fonts", "png", "svg", "wgsl-compiler", "retained-paint"] }
+rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false, features = ["embedded-fonts", "png", "svg", "wgsl-compiler", "retained-paint", "uber-shaders"] }
 rune-fx = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false }
 rune-kit = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false, features = ["menu"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "net", "process"] }
