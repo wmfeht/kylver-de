@@ -14,8 +14,8 @@ pub use panel::{
     handle_overflow_panel_key, render_overflow_panel,
 };
 pub use registry::{
-    BarOverflowRegistry, OverflowActionKind, OverflowItem, OverflowMenuEffect, OverflowMenuInput,
-    OverflowMenuState, overflow_item_from_node, reduce_overflow_menu,
+    BarOverflowRegistry, OverflowActionKind, OverflowItem, OverflowItemContext, OverflowMenuEffect,
+    OverflowMenuInput, OverflowMenuState, overflow_item_from_node, reduce_overflow_menu,
 };
 
 pub const BAR_OVERFLOW_OWNER_ID: &str = "kylver.bar-overflow";

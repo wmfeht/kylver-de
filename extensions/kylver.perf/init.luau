@@ -9,6 +9,7 @@ type PerfConfig = {
 type PerfState = {
 	config: PerfConfig,
 	fps: number,
+	output_fps: { [string]: number },
 	cpu_tenths: number,
 }
 
@@ -20,6 +21,36 @@ local function normalize_config(raw: any): PerfConfig
 		show_fps = cfg.show_fps ~= false,
 		show_cpu = cfg.show_cpu ~= false,
 	}
+end
+
+local function apply_output_fps(state: PerfState, outputs: any): boolean
+	if type(outputs) ~= "table" then
+		return false
+	end
+	local next_output_fps: { [string]: number } = {}
+	local changed = false
+	for _, out in outputs do
+		if
+			type(out) == "table"
+			and type(out.name) == "string"
+			and out.name ~= ""
+			and type(out.fps) == "number"
+		then
+			local value = math.max(0, math.floor(out.fps + 0.5))
+			next_output_fps[out.name] = value
+			if state.output_fps[out.name] ~= value then
+				changed = true
+			end
+		end
+	end
+	for name in state.output_fps do
+		if next_output_fps[name] == nil then
+			changed = true
+			break
+		end
+	end
+	state.output_fps = next_output_fps
+	return changed
 end
 
 local function apply_snapshot(state: PerfState, snap: any): boolean
@@ -34,9 +65,20 @@ local function apply_snapshot(state: PerfState, snap: any): boolean
 	if type(snap.compositor_cpu_tenths) == "number" then
 		state.cpu_tenths = math.max(0, math.floor(snap.compositor_cpu_tenths + 0.5))
 	end
-	local fps_changed = state.config.show_fps and state.fps ~= prev_fps
+	local output_fps_changed = apply_output_fps(state, snap.outputs)
+	local fps_changed = state.config.show_fps and (state.fps ~= prev_fps or output_fps_changed)
 	local cpu_changed = state.config.show_cpu and state.cpu_tenths ~= prev_cpu
 	return fps_changed or cpu_changed
+end
+
+local function resolve_fps(state: PerfState, ctx: any): number
+	local monitor_name = if type(ctx) == "table" and type(ctx.monitor_name) == "string"
+		then ctx.monitor_name
+		else nil
+	if monitor_name ~= nil and state.output_fps[monitor_name] ~= nil then
+		return state.output_fps[monitor_name]
+	end
+	return state.fps
 end
 
 local function format_cpu(tenths: number): string
@@ -49,6 +91,7 @@ function M.init(): PerfState
 	local state: PerfState = {
 		config = normalize_config(shell.config.get()),
 		fps = 0,
+		output_fps = {},
 		cpu_tenths = 0,
 	}
 
@@ -115,7 +158,8 @@ function M.render_bar(state: PerfState, ctx: any): any
 		return nil
 	end
 
-	local fps_str = string.format("%d FPS", state.fps)
+	local fps = resolve_fps(state, ctx)
+	local fps_str = string.format("%d FPS", fps)
 	local cpu_str = format_cpu(state.cpu_tenths)
 	local details: { string } = {}
 	if show_fps then
@@ -133,7 +177,7 @@ function M.render_bar(state: PerfState, ctx: any): any
 		local width = (thickness - 1) / font_scale
 		local rows: { any } = {}
 		if show_fps then
-			table.insert(rows, vertical_metric("perf_fps_v", tostring(state.fps), "FPS", width, font_scale))
+			table.insert(rows, vertical_metric("perf_fps_v", tostring(fps), "FPS", width, font_scale))
 		end
 		if show_cpu then
 			local cpu = if vertical_size(width, #cpu_str) < 8

@@ -1414,6 +1414,8 @@ pub struct OutputSummary {
     pub gpu_pci_slot: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub direct_scanout_hits: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u32>,
 }
 
 impl Default for OutputSummary {
@@ -1463,6 +1465,7 @@ impl Default for OutputSummary {
             usable_bounds_logical: None,
             gpu_pci_slot: None,
             direct_scanout_hits: 0,
+            fps: None,
         }
     }
 }

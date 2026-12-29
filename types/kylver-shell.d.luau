@@ -1081,6 +1081,7 @@ export type OutputSummary = {
 	active_layout: string?,
 	workspaces: { WorkspaceSnapshot }?,
 	gamma_controlled: boolean?,
+	fps: number?,
 }
 
 export type NightLightMode = "off" | "manual" | "schedule" | "auto-solar" | string

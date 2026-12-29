@@ -251,15 +251,28 @@ impl EventState {
 }
 
 fn compositor_perf_only_delta(prev: &CompositorSnapshot, next: &CompositorSnapshot) -> bool {
-    if prev.compositor_fps == next.compositor_fps
-        && prev.compositor_cpu_tenths == next.compositor_cpu_tenths
-    {
+    let fps_or_cpu_changed = prev.compositor_fps != next.compositor_fps
+        || prev.compositor_cpu_tenths != next.compositor_cpu_tenths
+        || outputs_fps_changed(&prev.outputs, &next.outputs);
+    if !fps_or_cpu_changed {
         return false;
     }
     let mut normalized = prev.clone();
     normalized.compositor_fps = next.compositor_fps;
     normalized.compositor_cpu_tenths = next.compositor_cpu_tenths;
+    if normalized.outputs.len() == next.outputs.len() {
+        for (prev_out, next_out) in normalized.outputs.iter_mut().zip(&next.outputs) {
+            prev_out.fps = next_out.fps;
+        }
+    }
     normalized == *next
+}
+
+fn outputs_fps_changed(
+    prev: &[kylver_protocol::ipc::OutputSummary],
+    next: &[kylver_protocol::ipc::OutputSummary],
+) -> bool {
+    prev.len() == next.len() && prev.iter().zip(next).any(|(a, b)| a.fps != b.fps)
 }
 
 fn is_unmounted_bar_only(handle: &ExtensionHandle, bar_layout: Option<&BarLayoutConfig>) -> bool {
@@ -488,6 +501,30 @@ mod tests {
             ..kylver_protocol::ipc::OutputSummary::default()
         });
         assert!(!compositor_perf_only_delta(&base, &mixed));
+
+        let mut with_outputs = base;
+        with_outputs.outputs = vec![
+            kylver_protocol::ipc::OutputSummary {
+                name: "DP-1".to_owned(),
+                fps: Some(144),
+                ..kylver_protocol::ipc::OutputSummary::default()
+            },
+            kylver_protocol::ipc::OutputSummary {
+                name: "HDMI-A-1".to_owned(),
+                fps: Some(60),
+                ..kylver_protocol::ipc::OutputSummary::default()
+            },
+        ];
+        let mut secondary_fps_changed = with_outputs.clone();
+        secondary_fps_changed.outputs[1].fps = Some(30);
+        assert!(compositor_perf_only_delta(
+            &with_outputs,
+            &secondary_fps_changed
+        ));
+
+        let mut output_renamed = secondary_fps_changed.clone();
+        output_renamed.outputs[1].name = "HDMI-A-2".to_owned();
+        assert!(!compositor_perf_only_delta(&with_outputs, &output_renamed));
     }
 
     fn write_compositor_counter_ext(

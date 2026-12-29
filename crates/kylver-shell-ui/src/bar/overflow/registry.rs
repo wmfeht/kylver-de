@@ -194,17 +194,23 @@ impl BarOverflowRegistry {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct OverflowItemContext<'a> {
+    pub snapshot: &'a ShellSnapshot,
+    pub monitor_name: &'a str,
+}
+
 #[must_use]
 pub fn overflow_item_from_node(
     ext_id: &str,
     node: &ViewNode,
-    snapshot: &ShellSnapshot,
+    ctx: OverflowItemContext<'_>,
 ) -> OverflowItem {
     OverflowItem {
         id: ext_id.to_owned(),
         label: widget_display_name(ext_id),
-        detail: summarize_widget(ext_id, node, snapshot),
-        action: widget_action_kind(ext_id, snapshot),
+        detail: summarize_widget(ext_id, node, ctx),
+        action: widget_action_kind(ext_id, ctx.snapshot),
     }
 }
 
@@ -239,17 +245,19 @@ fn widget_action_kind(ext_id: &str, snapshot: &ShellSnapshot) -> OverflowActionK
     }
 }
 
-fn summarize_widget(ext_id: &str, node: &ViewNode, snapshot: &ShellSnapshot) -> Option<String> {
+fn summarize_widget(ext_id: &str, node: &ViewNode, ctx: OverflowItemContext<'_>) -> Option<String> {
+    let snapshot = ctx.snapshot;
     match ext_id {
         "kylver.perf" => {
             let raw = snapshot.compositor.raw();
+            let fps = raw
+                .outputs
+                .iter()
+                .find(|o| o.name == ctx.monitor_name)
+                .and_then(|o| o.fps)
+                .unwrap_or(raw.compositor_fps);
             let cpu = raw.compositor_cpu_tenths;
-            Some(format!(
-                "{} FPS · CPU {}.{}%",
-                raw.compositor_fps,
-                cpu / 10,
-                cpu % 10
-            ))
+            Some(format!("{fps} FPS · CPU {}.{}%", cpu / 10, cpu % 10))
         }
         "kylver.media" => summarize_media(snapshot),
         "kylver.capture" if snapshot.capture.status.recording => {
@@ -574,5 +582,67 @@ mod tests {
             },
         ];
         assert_eq!(summarize_bluetooth(&snap).as_deref(), Some("2 connected"));
+    }
+
+    #[test]
+    fn perf_overflow_summary_uses_per_output_fps_and_shared_cpu() {
+        let mut snap = ServiceHub::offline().snapshot();
+        let comp = kylver_protocol::ipc::CompositorSnapshot {
+            compositor_fps: 144,
+            compositor_cpu_tenths: 23,
+            outputs: vec![
+                OutputSummary {
+                    name: "DP-1".to_owned(),
+                    fps: Some(144),
+                    ..OutputSummary::default()
+                },
+                OutputSummary {
+                    name: "HDMI-A-1".to_owned(),
+                    fps: Some(60),
+                    ..OutputSummary::default()
+                },
+                OutputSummary {
+                    name: "DP-2".to_owned(),
+                    fps: Some(0),
+                    ..OutputSummary::default()
+                },
+            ],
+            ..kylver_protocol::ipc::CompositorSnapshot::default()
+        };
+        snap.compositor = kylver_services::KylverCompositorSnapshot::from_protocol(comp);
+        let node = ViewNode::Text {
+            text: String::new(),
+            props: Default::default(),
+            align: Default::default(),
+        };
+
+        let ctx_for = |monitor_name| OverflowItemContext {
+            snapshot: &snap,
+            monitor_name,
+        };
+        assert_eq!(
+            overflow_item_from_node("kylver.perf", &node, ctx_for("DP-1"))
+                .detail
+                .as_deref(),
+            Some("144 FPS · CPU 2.3%")
+        );
+        assert_eq!(
+            overflow_item_from_node("kylver.perf", &node, ctx_for("HDMI-A-1"))
+                .detail
+                .as_deref(),
+            Some("60 FPS · CPU 2.3%")
+        );
+        assert_eq!(
+            overflow_item_from_node("kylver.perf", &node, ctx_for("DP-2"))
+                .detail
+                .as_deref(),
+            Some("0 FPS · CPU 2.3%")
+        );
+        assert_eq!(
+            overflow_item_from_node("kylver.perf", &node, ctx_for("unknown"))
+                .detail
+                .as_deref(),
+            Some("144 FPS · CPU 2.3%")
+        );
     }
 }

@@ -65,6 +65,7 @@ impl KylverState {
                     .effective_calibration(&out.name, serial, edid);
                 out.effective_peak_nits = cal.effective_peak_nits.round() as u32;
                 out.hdr_revert_remaining_secs = self.hdr_revert_remaining_secs(managed.id, now);
+                out.fps = Some(self.perf.output_fps(managed.id).unwrap_or(0));
                 if out.enabled {
                     let resolved = self.resolved_output_wallpaper(managed.id);
                     out.wallpaper = resolved.path;
@@ -114,6 +115,10 @@ impl KylverState {
         let theme = self.theme_store.snapshot();
         let roundness_percent = (theme.tokens.roundness * 100.0).round().clamp(0.0, 200.0) as u16;
         let perf_snap = self.perf.snapshot();
+        let compositor_fps = self
+            .perf
+            .output_fps(self.core.focused_output())
+            .unwrap_or(perf_snap.fps);
         let outputs = self.enriched_output_summaries();
         let windows = self.window_summaries();
         let blocked = self.capture_blocked();
@@ -141,7 +146,7 @@ impl KylverState {
             capture: self.capture.status_snapshot(),
             overview: self.build_overview_snapshot(),
             night_light: Some(self.night_light_snapshot()),
-            compositor_fps: perf_snap.fps,
+            compositor_fps,
             compositor_cpu_tenths: perf_snap.cpu_tenths,
             shell_ownership_mode: Some(self.shell_ownership_mode.as_str().to_owned()),
             shell_supervisor_state: Some(self.shell_supervisor_status.as_str().to_owned()),
@@ -250,8 +255,8 @@ impl KylverState {
         }
     }
 
-    pub fn record_presented_frame(&mut self) {
-        self.perf.record_frame();
+    pub fn record_presented_frame_for_output(&mut self, output_id: kylver_core::OutputId) {
+        self.perf.record_frame_for_output(output_id);
     }
 
     fn window_output_info(
