@@ -7,7 +7,8 @@ use crate::notifications::rules::{RuleMatchContext, is_app_muted, strip_desktop_
 
 // Keep the original key for display and round trips. Stripping a suffix twice
 // would collapse distinct names such as `Mail.desktop.desktop` and `Mail`.
-fn same_mute_key(left: &str, right: &str) -> bool {
+#[must_use]
+pub fn same_mute_key(left: &str, right: &str) -> bool {
     strip_desktop_suffix(left).eq_ignore_ascii_case(strip_desktop_suffix(right))
 }
 
@@ -58,26 +59,57 @@ impl NotificationStore {
             return None;
         }
         if muted {
-            if self
-                .runtime_muted_apps
+            let already_configured = self
+                .config
+                .muted_apps
                 .iter()
-                .any(|app| same_mute_key(app, key))
+                .any(|app| !app.contains(['*', '?']) && same_mute_key(app, key));
+            if already_configured
+                || self
+                    .runtime_muted_apps
+                    .iter()
+                    .any(|app| same_mute_key(app, key))
             {
                 return None;
             }
             self.runtime_muted_apps.insert(key.to_owned());
+            self.state_dirty = true;
             return Some(self.hide_muted_apps());
         }
-        let before = self.runtime_muted_apps.len() + self.config.muted_apps.len();
+        let before_runtime = self.runtime_muted_apps.len();
+        let before = before_runtime + self.config.muted_apps.len();
         self.runtime_muted_apps
             .retain(|app| !same_mute_key(app, key));
         self.config
             .muted_apps
             .retain(|app| !same_mute_key(app, key));
-        let after = self.runtime_muted_apps.len() + self.config.muted_apps.len();
+        let after_runtime = self.runtime_muted_apps.len();
+        let after = after_runtime + self.config.muted_apps.len();
         if before == after {
             return None;
         }
+        if after_runtime != before_runtime {
+            self.state_dirty = true;
+        }
+        self.recompute_unread_count();
+        Some(Vec::new())
+    }
+
+    pub(in crate::notifications) fn clear_runtime_app_mute(
+        &mut self,
+        app_name: &str,
+    ) -> Option<Vec<u32>> {
+        let key = app_name.trim();
+        if strip_desktop_suffix(key).is_empty() {
+            return None;
+        }
+        let before = self.runtime_muted_apps.len();
+        self.runtime_muted_apps
+            .retain(|app| !same_mute_key(app, key));
+        if self.runtime_muted_apps.len() == before {
+            return None;
+        }
+        self.state_dirty = true;
         self.recompute_unread_count();
         Some(Vec::new())
     }
@@ -85,6 +117,7 @@ impl NotificationStore {
     pub(super) fn reconcile_app_mutes(&mut self) -> Vec<u32> {
         // An explicit configuration entry takes over the same runtime key.
         // Editing another app's mute must not silently unmute this one.
+        let before = self.runtime_muted_apps.len();
         self.runtime_muted_apps.retain(|key| {
             !self
                 .config
@@ -92,6 +125,9 @@ impl NotificationStore {
                 .iter()
                 .any(|app| same_mute_key(app, key))
         });
+        if self.runtime_muted_apps.len() != before {
+            self.state_dirty = true;
+        }
         self.hide_muted_apps()
     }
 

@@ -34,8 +34,9 @@ use crate::wallpaper::{
 };
 
 pub use layers::{
-    SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, ThemeLayerPaths, default_themes_dirs,
-    default_themes_dirs_with_env, load_merged_from_layer_paths, load_merged_from_layers_with_state,
+    SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR, ThemeLayerPaths, ThemeLayerWarning, default_themes_dirs,
+    default_themes_dirs_with_env, load_merged_from_layer_paths,
+    load_merged_from_layer_paths_with_warnings, load_merged_from_layers_with_state,
     load_merged_from_paths, load_merged_from_paths_with_dirs, load_merged_from_paths_with_state,
     themes_dirs_for_layers, themes_dirs_for_paths, user_theme_path, user_themes_dir,
 };
@@ -111,6 +112,7 @@ pub struct ThemeSnapshot {
 #[derive(Debug, Clone)]
 pub struct ThemeStore {
     snapshot: Arc<RwLock<Arc<ThemeSnapshot>>>,
+    last_warnings: Arc<RwLock<Vec<ThemeLayerWarning>>>,
     system_paths: Vec<PathBuf>,
     user_path: Option<PathBuf>,
     themes_dirs: Vec<PathBuf>,
@@ -142,6 +144,7 @@ impl ThemeStore {
         let themes_dirs = default_themes_dirs_with_env(&env);
         Self {
             snapshot: Arc::new(RwLock::new(initial)),
+            last_warnings: Arc::new(RwLock::new(Vec::new())),
             system_paths,
             user_path,
             themes_dirs,
@@ -253,15 +256,16 @@ impl ThemeStore {
         wallpaper_state_path: Option<PathBuf>,
         wallpaper_dirs: Vec<PathBuf>,
     ) -> Self {
-        let initial = Arc::new(load_merged_from_layer_paths(&ThemeLayerPaths {
+        let (initial, warnings) = load_merged_from_layer_paths_with_warnings(&ThemeLayerPaths {
             system_paths: &system_paths,
             user_path: user_path.as_deref(),
             themes_dirs: &themes_dirs,
             wallpaper_state_path: wallpaper_state_path.as_deref(),
             wallpaper_dirs: &wallpaper_dirs,
-        }));
+        });
         Self {
-            snapshot: Arc::new(RwLock::new(initial)),
+            snapshot: Arc::new(RwLock::new(Arc::new(initial))),
+            last_warnings: Arc::new(RwLock::new(warnings)),
             system_paths,
             user_path,
             themes_dirs,
@@ -330,14 +334,26 @@ impl ThemeStore {
     }
 
     #[must_use]
+    pub fn load_warnings(&self) -> Vec<ThemeLayerWarning> {
+        self.last_warnings
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    #[must_use]
     pub fn reload(&self) -> Arc<ThemeSnapshot> {
-        let loaded = load_merged_from_layer_paths(&ThemeLayerPaths {
+        let (loaded, warnings) = load_merged_from_layer_paths_with_warnings(&ThemeLayerPaths {
             system_paths: &self.system_paths,
             user_path: self.user_path.as_deref(),
             themes_dirs: &self.themes_dirs,
             wallpaper_state_path: self.wallpaper_state_path.as_deref(),
             wallpaper_dirs: &self.wallpaper_dirs,
         });
+        *self
+            .last_warnings
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = warnings;
         let mut guard = self
             .snapshot
             .write()

@@ -111,16 +111,43 @@ pub fn load_merged_from_layers_with_state(
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeLayerWarning {
+    pub path: PathBuf,
+    pub message: String,
+}
+
 #[must_use]
 pub fn load_merged_from_layer_paths(paths: &ThemeLayerPaths<'_>) -> ThemeSnapshot {
+    load_merged_from_layer_paths_with_warnings(paths).0
+}
+
+struct LayerAccumulator<'a> {
+    themes_dirs: &'a [PathBuf],
+    tokens: &'a mut SemanticTokens,
+    active_preset: &'a mut String,
+    warnings: &'a mut Vec<ThemeLayerWarning>,
+}
+
+#[must_use]
+pub fn load_merged_from_layer_paths_with_warnings(
+    paths: &ThemeLayerPaths<'_>,
+) -> (ThemeSnapshot, Vec<ThemeLayerWarning>) {
     let mut tokens = SemanticTokens::default();
     let mut active_preset = DEFAULT_PRESET_NAME.to_owned();
+    let mut warnings = Vec::new();
+    let mut acc = LayerAccumulator {
+        themes_dirs: paths.themes_dirs,
+        tokens: &mut tokens,
+        active_preset: &mut active_preset,
+        warnings: &mut warnings,
+    };
     for path in paths.system_paths {
-        apply_layer(path, paths.themes_dirs, &mut tokens, &mut active_preset);
+        apply_layer(path, &mut acc);
     }
     let user_overrode_wallpaper = paths
         .user_path
-        .is_some_and(|path| apply_layer(path, paths.themes_dirs, &mut tokens, &mut active_preset));
+        .is_some_and(|path| apply_layer(path, &mut acc));
     let mut wallpaper_config = load_theme_wallpaper_selection(
         paths.wallpaper_state_path,
         &active_preset,
@@ -133,12 +160,15 @@ pub fn load_merged_from_layer_paths(paths: &ThemeLayerPaths<'_>) -> ThemeSnapsho
         &mut tokens,
         &mut wallpaper_config,
     );
-    ThemeSnapshot {
-        tokens: tokens.normalized(),
-        revision: 1,
-        active_preset,
-        wallpaper_config,
-    }
+    (
+        ThemeSnapshot {
+            tokens: tokens.normalized(),
+            revision: 1,
+            active_preset,
+            wallpaper_config,
+        },
+        warnings,
+    )
 }
 
 fn load_theme_wallpaper_selection(
@@ -202,20 +232,117 @@ fn apply_wallpaper_fallback(
     }
 }
 
-fn apply_layer(
-    path: &Path,
-    themes_dirs: &[PathBuf],
-    tokens: &mut SemanticTokens,
-    active_preset: &mut String,
-) -> bool {
-    let Ok(ov) = ThemeOverride::from_toml_file(path) else {
+fn apply_layer(path: &Path, acc: &mut LayerAccumulator<'_>) -> bool {
+    let (maybe_ov, warning) = parse_theme_layer_lenient(path);
+    if let Some(warning) = warning {
+        acc.warnings.push(warning);
+    }
+    let Some(ov) = maybe_ov else {
         return false;
     };
     let overrides_wallpaper = ov.wallpaper.is_some();
-    if let Some(preset) = ov.apply_to_with_dirs(tokens, themes_dirs) {
-        *active_preset = preset;
+    if let Some(preset) = ov.apply_to_with_dirs(acc.tokens, acc.themes_dirs) {
+        *acc.active_preset = preset;
     }
     overrides_wallpaper
+}
+
+fn parse_theme_layer_lenient(path: &Path) -> (Option<ThemeOverride>, Option<ThemeLayerWarning>) {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, None),
+        Err(err) => {
+            return (
+                None,
+                Some(ThemeLayerWarning {
+                    path: path.to_path_buf(),
+                    message: format!("failed to read theme file: {err}"),
+                }),
+            );
+        }
+    };
+    let strict_err = match ThemeOverride::from_toml_str(&raw) {
+        Ok(ov) => return (Some(ov), None),
+        Err(err) => err.to_string(),
+    };
+    let table = match toml::from_str::<toml::Table>(&raw) {
+        Ok(table) => table,
+        Err(_) => {
+            return (
+                None,
+                Some(ThemeLayerWarning {
+                    path: path.to_path_buf(),
+                    message: format!("invalid theme TOML syntax: {strict_err}"),
+                }),
+            );
+        }
+    };
+    let mut kept = toml::Table::new();
+    let mut prefix = Vec::new();
+    merge_valid_theme_fields(&mut kept, &mut prefix, table);
+    let salvaged = toml::Value::Table(kept).try_into::<ThemeOverride>().ok();
+    (
+        salvaged,
+        Some(ThemeLayerWarning {
+            path: path.to_path_buf(),
+            message: format!("salvaged valid fields after schema error: {strict_err}"),
+        }),
+    )
+}
+
+fn theme_table_at_path_mut<'a>(
+    mut table: &'a mut toml::Table,
+    path: &[String],
+) -> &'a mut toml::Table {
+    for segment in path {
+        if !table.get(segment).is_some_and(toml::Value::is_table) {
+            table.insert(segment.clone(), toml::Value::Table(toml::Table::new()));
+        }
+        table = table
+            .get_mut(segment)
+            .and_then(toml::Value::as_table_mut)
+            .expect("inserted theme table at segment");
+    }
+    table
+}
+
+fn try_insert_valid_theme_value(
+    root: &mut toml::Table,
+    path: &[String],
+    key: &str,
+    value: &toml::Value,
+) {
+    let mut candidate = root.clone();
+    theme_table_at_path_mut(&mut candidate, path).insert(key.to_owned(), value.clone());
+    if toml::Value::Table(candidate.clone())
+        .try_into::<ThemeOverride>()
+        .is_ok()
+    {
+        *root = candidate;
+    }
+}
+
+fn merge_valid_theme_fields(root: &mut toml::Table, path: &mut Vec<String>, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match value {
+            toml::Value::Table(sub) => {
+                let mut candidate = root.clone();
+                theme_table_at_path_mut(&mut candidate, path)
+                    .insert(key.clone(), toml::Value::Table(sub.clone()));
+                if toml::Value::Table(candidate.clone())
+                    .try_into::<ThemeOverride>()
+                    .is_ok()
+                {
+                    *root = candidate;
+                } else {
+                    path.push(key);
+                    merge_valid_theme_fields(root, path, sub);
+                    path.pop();
+                }
+            }
+            other => try_insert_valid_theme_value(root, path, &key, &other),
+        }
+    }
 }
 
 fn prioritize_user_dir(dirs: &mut Vec<PathBuf>, user_dir: PathBuf) {

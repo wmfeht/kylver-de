@@ -58,6 +58,83 @@ pub(super) fn save_shell_diff_atomic_layered(
     })
 }
 
+pub(super) fn update_muted_apps_atomic(
+    path: &Path,
+    key: &str,
+    muted: bool,
+    fallback_base: &[String],
+) -> Result<(), ServiceError> {
+    update_shell_toml_atomic(path, |doc, existing| {
+        if let Some(raw) = existing {
+            let _ = parse_canonical_shell_config(raw)?;
+        }
+        let target_key = existing_muted_apps_key(doc);
+        let mut current = read_muted_apps_from_doc(doc, target_key, fallback_base);
+        if !apply_muted_app_mutation(&mut current, key, muted) {
+            return Ok(false);
+        }
+        let write_key = target_key.unwrap_or("mutedApps");
+        let notifications = doc
+            .entry("notifications")
+            .or_insert(toml_edit::table())
+            .as_table_like_mut()
+            .ok_or_else(|| ServiceError::Config("notifications must be a table".to_owned()))?;
+        let mut arr = Array::new();
+        for item in current {
+            arr.push(item);
+        }
+        notifications.insert(write_key, Item::Value(EditValue::Array(arr)));
+        Ok(true)
+    })
+}
+
+fn existing_muted_apps_key(doc: &DocumentMut) -> Option<&'static str> {
+    let notif = doc.get("notifications")?.as_table_like()?;
+    if notif.contains_key("mutedApps") {
+        Some("mutedApps")
+    } else if notif.contains_key("muted_apps") {
+        Some("muted_apps")
+    } else {
+        None
+    }
+}
+
+fn read_muted_apps_from_doc(
+    doc: &DocumentMut,
+    target_key: Option<&str>,
+    fallback_base: &[String],
+) -> Vec<String> {
+    let Some(key) = target_key else {
+        return fallback_base.to_vec();
+    };
+    doc.get("notifications")
+        .and_then(|item| item.as_table_like())
+        .and_then(|notif| notif.get(key))
+        .and_then(|item| item.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn apply_muted_app_mutation(current: &mut Vec<String>, key: &str, muted: bool) -> bool {
+    if !muted {
+        let before = current.len();
+        current.retain(|entry| !crate::notifications::same_mute_key(entry, key));
+        return current.len() != before;
+    }
+    if current
+        .iter()
+        .any(|entry| !entry.contains(['*', '?']) && crate::notifications::same_mute_key(entry, key))
+    {
+        return false;
+    }
+    current.push(key.to_owned());
+    true
+}
+
 fn apply_general_clear_tombstones(
     next_table: &mut toml::Table,
     next_general: &super::GeneralConfig,

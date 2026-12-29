@@ -40,12 +40,14 @@ pub use input::{
 pub use loader::{
     AnsiOverride, BorderOverride, MotionOverride, SYSTEM_THEME_PATH, SYSTEM_THEMES_DIR,
     SpaceOverride, SurfaceEffectsOverride, SurfaceOverride, TextOverride, ThemeCatalogInfo,
-    ThemeLayerPaths, ThemeOverride, ThemeSnapshot, ThemeStore, TransparencyOverride, TypeOverride,
-    available_theme_catalog_in_dirs, available_theme_names_in_dirs, default_themes_dirs,
-    discover_themes_in_dirs, load_merged_from_layer_paths, load_merged_from_paths,
-    load_merged_from_paths_with_dirs, load_merged_from_paths_with_state, normalize_theme_slug,
-    resolve_stock_theme_in_dirs, resolve_theme_default, resolve_theme_in_dirs,
-    themes_dirs_for_paths, tokens_to_full_override, user_theme_path, user_themes_dir,
+    ThemeLayerPaths, ThemeLayerWarning, ThemeOverride, ThemeSnapshot, ThemeStore,
+    TransparencyOverride, TypeOverride, available_theme_catalog_in_dirs,
+    available_theme_names_in_dirs, default_themes_dirs, discover_themes_in_dirs,
+    load_merged_from_layer_paths, load_merged_from_layer_paths_with_warnings,
+    load_merged_from_paths, load_merged_from_paths_with_dirs, load_merged_from_paths_with_state,
+    normalize_theme_slug, resolve_stock_theme_in_dirs, resolve_theme_default,
+    resolve_theme_in_dirs, themes_dirs_for_paths, tokens_to_full_override, user_theme_path,
+    user_themes_dir,
 };
 pub use monitor::{
     EdidIdentifier, MonitorIdentity, MonitorKey, MonitorSelector, NormalizedRect,

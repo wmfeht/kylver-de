@@ -185,6 +185,7 @@ fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
 pub struct LayeredShellConfigError {
     pub path: PathBuf,
     pub message: String,
+    pub unparseable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,12 +332,13 @@ impl ShellConfig {
                     errors.push(LayeredShellConfigError {
                         path: path.clone(),
                         message,
+                        unparseable: true,
                     });
                     continue;
                 }
             };
             let mut candidate = merged.clone();
-            merge_toml_tables(&mut candidate, table);
+            merge_toml_tables(&mut candidate, table.clone());
             match toml::Value::Table(candidate.clone()).try_into::<Self>() {
                 Ok(_) => merged = candidate,
                 Err(err) => {
@@ -344,12 +346,15 @@ impl ShellConfig {
                     tracing::warn!(
                         path = %path.display(),
                         error = %message,
-                        "ignoring invalid shell.toml layer"
+                        "shell.toml layer contains invalid fields; keeping valid overrides"
                     );
                     errors.push(LayeredShellConfigError {
                         path: path.clone(),
                         message,
+                        unparseable: false,
                     });
+                    let mut prefix = Vec::new();
+                    merge_valid_shell_fields(&mut merged, &mut prefix, table);
                 }
             }
         }
@@ -395,6 +400,15 @@ impl ShellConfig {
         system_base: Option<&Self>,
     ) -> Result<(), ServiceError> {
         patch::save_shell_diff_atomic_layered(path, base, next, system_base)
+    }
+
+    pub fn update_muted_apps_atomic(
+        path: &Path,
+        key: &str,
+        muted: bool,
+        fallback_base: &[String],
+    ) -> Result<(), ServiceError> {
+        patch::update_muted_apps_atomic(path, key, muted, fallback_base)
     }
 
     #[must_use]
@@ -447,6 +461,59 @@ fn read_shell_layer_if_exists(path: &Path) -> Result<Option<toml::Table>, Servic
     Ok(Some(table))
 }
 
+fn table_at_path_mut<'a>(mut table: &'a mut toml::Table, path: &[String]) -> &'a mut toml::Table {
+    for segment in path {
+        if !table.get(segment).is_some_and(toml::Value::is_table) {
+            table.insert(segment.clone(), toml::Value::Table(toml::Table::new()));
+        }
+        table = table
+            .get_mut(segment)
+            .and_then(toml::Value::as_table_mut)
+            .expect("inserted table at segment");
+    }
+    table
+}
+
+fn try_insert_valid_value(root: &mut toml::Table, path: &[String], key: &str, value: &toml::Value) {
+    let mut candidate = root.clone();
+    let target = table_at_path_mut(&mut candidate, path);
+    target.insert(key.to_owned(), value.clone());
+    if toml::Value::Table(candidate.clone())
+        .try_into::<ShellConfig>()
+        .is_ok()
+    {
+        *root = candidate;
+    }
+}
+
+fn merge_valid_shell_fields(root: &mut toml::Table, path: &mut Vec<String>, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match value {
+            toml::Value::Table(sub) => {
+                let mut candidate = root.clone();
+                let target = table_at_path_mut(&mut candidate, path);
+                match target.get_mut(&key) {
+                    Some(toml::Value::Table(existing)) => merge_toml_tables(existing, sub.clone()),
+                    _ => {
+                        target.insert(key.clone(), toml::Value::Table(sub.clone()));
+                    }
+                }
+                if toml::Value::Table(candidate.clone())
+                    .try_into::<ShellConfig>()
+                    .is_ok()
+                {
+                    *root = candidate;
+                } else {
+                    path.push(key);
+                    merge_valid_shell_fields(root, path, sub);
+                    path.pop();
+                }
+            }
+            other => try_insert_valid_value(root, path, &key, &other),
+        }
+    }
+}
+
 fn canonicalize_shell_toml_aliases(table: &mut toml::Table) {
     if let Some(toml::Value::Table(idle)) = table.get_mut("idle") {
         rename_alias_key(idle, "dim_secs", "screensaver_secs");
@@ -456,12 +523,72 @@ fn canonicalize_shell_toml_aliases(table: &mut toml::Table) {
         rename_alias_key(lock, "show_media", "show_media_widget");
         rename_alias_key(lock, "lock_before_suspend", "lock_on_sleep");
     }
+    if let Some(toml::Value::Table(bar)) = table.get_mut("bar")
+        && let Some(toml::Value::Table(layout)) = bar.get_mut("layout")
+    {
+        rename_alias_key(layout, "center-begin", "center_begin");
+        rename_alias_key(layout, "center-end", "center_end");
+    }
+    if let Some(toml::Value::Table(notif)) = table.get_mut("notifications") {
+        canonicalize_notification_aliases(notif);
+    }
+}
+
+fn canonicalize_notification_aliases(notif: &mut toml::Table) {
+    for (alias, canonical) in [
+        ("max_visible", "maxVisible"),
+        ("default_timeout_ms", "defaultTimeoutMs"),
+        ("low_timeout_ms", "lowTimeoutMs"),
+        ("critical_timeout_ms", "criticalTimeoutMs"),
+        ("pause_on_hover", "pauseOnHover"),
+        ("quiet_on_fullscreen", "quietOnFullscreen"),
+        ("critical_bypasses_dnd", "criticalBypassesDnd"),
+        ("group_by_app", "groupByApp"),
+        ("sound_enabled", "soundEnabled"),
+        ("history_limit", "historyLimit"),
+        ("persist_history", "persistHistory"),
+        ("muted_apps", "mutedApps"),
+    ] {
+        rename_alias_key(notif, alias, canonical);
+    }
+    if let Some(toml::Value::Array(rules)) = notif.get_mut("rules") {
+        canonicalize_notification_rules(rules);
+    }
+}
+
+fn canonicalize_notification_rules(rules: &mut [toml::Value]) {
+    for rule in rules {
+        if let toml::Value::Table(rule_tbl) = rule {
+            canonicalize_rule_aliases(rule_tbl);
+        }
+    }
+}
+
+fn canonicalize_rule_aliases(rule_tbl: &mut toml::Table) {
+    for (alias, canonical) in [
+        ("app_name", "appName"),
+        ("desktop_entry", "desktopEntry"),
+        ("summary_contains", "summaryContains"),
+        ("bypass_dnd", "bypassDnd"),
+        ("timeout_ms", "timeoutMs"),
+        ("urgency_override", "urgencyOverride"),
+    ] {
+        rename_alias_key(rule_tbl, alias, canonical);
+    }
 }
 
 fn rename_alias_key(section: &mut toml::Table, alias: &str, canonical: &str) {
-    if !section.contains_key(canonical)
-        && let Some(val) = section.remove(alias)
-    {
+    if section.contains_key(canonical) {
+        if section.remove(alias).is_some() {
+            tracing::warn!(
+                alias,
+                canonical,
+                "ignoring redundant shell.toml alias because canonical key is already set"
+            );
+        }
+        return;
+    }
+    if let Some(val) = section.remove(alias) {
         section.insert(canonical.to_owned(), val);
     }
 }

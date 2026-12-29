@@ -35,7 +35,7 @@ pub use markup::{
 };
 pub use rules::{
     RuleDecision, RuleMatchContext, SuppressionReason, evaluate_rules, glob_matches_ci,
-    is_app_muted,
+    is_app_muted, strip_desktop_suffix,
 };
 
 pub const TEST_NOTIFICATION_APP_NAME: &str = "Kylver";
@@ -52,7 +52,8 @@ pub use store::{
     ActiveToast, IncomingNotification, InvokeTarget, MAX_ACTION_PAIRS, MAX_APP_NAME_BYTES,
     MAX_BODY_BYTES, MAX_LIVE_TOASTS, MAX_SUMMARY_BYTES, NotificationAction,
     NotificationCloseReason, NotificationOverlayHint, NotificationPaths, NotificationRecord,
-    NotificationSnapshot, NotificationStore, NotifyOutcome, PersistenceBatch, truncate_utf8,
+    NotificationSnapshot, NotificationStore, NotifyOutcome, PersistenceBatch, same_mute_key,
+    truncate_utf8,
 };
 pub use windows::match_notification_window_id;
 
@@ -332,6 +333,10 @@ impl NotificationService {
         self.update_policy(|store| store.apply_app_mute(app_name, muted))
     }
 
+    pub fn clear_runtime_app_mute(&self, app_name: &str) -> bool {
+        self.update_policy(|store| store.clear_runtime_app_mute(app_name))
+    }
+
     pub fn set_fullscreen_active(&self, active: bool) {
         self.update_store(|store| store.set_fullscreen_active(active), None);
     }
@@ -357,7 +362,7 @@ impl NotificationService {
         };
         self.inner.timer_wakeup.notify_one();
         if dirty {
-            self.inner.persist_wakeup.notify_one();
+            let _ = self.flush_persistence();
         }
         self.spawn_emit_closed(dismissed, NotificationCloseReason::DismissedByUser);
         self.emit_snapshot(&snap);

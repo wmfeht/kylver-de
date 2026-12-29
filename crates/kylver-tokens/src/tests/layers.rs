@@ -220,3 +220,38 @@ fn assert_reloaded_style(second: &ThemeSnapshot) {
         Rgba::from_hex("#fabd2f").expect("valid hex")
     );
 }
+
+#[test]
+fn theme_layer_salvages_valid_fields_when_one_field_is_invalid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let user_path = dir.path().join("theme.toml");
+    fs::write(
+        &user_path,
+        r#"
+preset = "nord"
+wallpaper_fit = "tiled"
+roundness = 1.4
+
+[space]
+bar_height = 42.0
+"#,
+    )
+    .expect("write theme.toml");
+
+    let (snap, warnings) = load_merged_from_layer_paths_with_warnings(&ThemeLayerPaths {
+        system_paths: &[],
+        user_path: Some(&user_path),
+        themes_dirs: &[],
+        wallpaper_state_path: None,
+        wallpaper_dirs: &[],
+    });
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].path, user_path);
+    assert_eq!(snap.active_preset, "nord");
+    assert!((snap.tokens.roundness - 1.4).abs() < 1e-6);
+    assert_eq!(snap.tokens.space.bar_height, 42.0);
+    assert_eq!(snap.tokens.wallpaper_fit, WallpaperFit::Cover);
+
+    let store = ThemeStore::load_from_paths(None, Some(user_path));
+    assert_eq!(store.load_warnings().len(), 1);
+}

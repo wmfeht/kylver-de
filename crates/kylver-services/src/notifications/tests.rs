@@ -264,6 +264,9 @@ fn app_mute_hides_history_and_toasts_without_deleting_until_unmuted() {
 
     svc.flush_persistence().expect("save after mute");
     let reloaded = NotificationService::offline(NotificationsConfig::default(), dir.path());
+    assert_eq!(reloaded.snapshot().muted_apps, vec!["chat.desktop"]);
+    assert_eq!(reloaded.snapshot().unread_count, 0);
+    assert!(reloaded.set_app_muted("Chat", false));
     assert_eq!(reloaded.snapshot().history.len(), 2);
     assert_eq!(reloaded.snapshot().unread_count, 1);
 

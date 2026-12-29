@@ -9,18 +9,8 @@ impl ServiceHubInner {
         if layers.is_empty() {
             return self.snapshot().config;
         }
-        if let Some(user_path) = self.paths.shell_config.as_deref().filter(|p| p.is_file())
-            && let Err(err) = ShellConfig::load_from_path(user_path)
-        {
-            tracing::warn!(target: "kylver_services",
-                path = %user_path.display(),
-                error = %err,
-                "ignoring invalid shell.toml during reload"
-            );
-            return self.snapshot().config;
-        }
-        let next = match ShellConfig::load_layered(&layers) {
-            Ok(cfg) => cfg,
+        let loaded = match ShellConfig::load_layered_with_errors(&layers) {
+            Ok(loaded) => loaded,
             Err(err) => {
                 tracing::warn!(target: "kylver_services",
                     error = %err,
@@ -29,8 +19,19 @@ impl ServiceHubInner {
                 return self.snapshot().config;
             }
         };
-        self.apply_config(&next);
-        next
+        for err in &loaded.errors {
+            tracing::warn!(target: "kylver_services",
+                path = %err.path.display(),
+                error = %err.message,
+                unparseable = err.unparseable,
+                "shell.toml layer contains errors during reload"
+            );
+        }
+        if loaded.errors.iter().any(|err| err.unparseable) {
+            return self.snapshot().config;
+        }
+        self.apply_config(&loaded.config);
+        loaded.config
     }
 
     fn apply_config(&self, next: &ShellConfig) {
@@ -62,12 +63,31 @@ impl ServiceHubInner {
 }
 
 impl ServiceHub {
+    #[must_use]
+    pub fn has_shell_config_path(&self) -> bool {
+        self.inner.paths.shell_config.is_some()
+    }
+
     pub fn reload_config(&self) -> ShellConfig {
         self.inner.reload_config()
     }
 
     pub fn set_config(&self, config: ShellConfig) {
         self.inner.apply_config(&config);
+    }
+
+    pub fn update_muted_app(&self, key: &str, muted: bool) -> Result<ShellConfig, ServiceError> {
+        if let Some(path) = self.inner.paths.shell_config.as_deref() {
+            let system_muted: Vec<String> = (!self.inner.paths.system_shell_configs.is_empty())
+                .then(|| ShellConfig::load_layered(&self.inner.paths.system_shell_configs).ok())
+                .flatten()
+                .map(|cfg| cfg.notifications.muted_apps)
+                .unwrap_or_default();
+            ShellConfig::update_muted_apps_atomic(path, key, muted, &system_muted)?;
+            return Ok(self.inner.reload_config());
+        }
+        let _ = self.inner.notifications.set_app_muted(key, muted);
+        Ok(self.snapshot().config)
     }
 
     pub fn update_config<F>(&self, mutate: F) -> Result<ShellConfig, ServiceError>

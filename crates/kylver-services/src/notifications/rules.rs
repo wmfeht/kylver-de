@@ -74,7 +74,7 @@ pub fn glob_matches_ci(pattern: &str, text: &str) -> bool {
 }
 
 #[must_use]
-pub(super) fn strip_desktop_suffix(raw: &str) -> &str {
+pub fn strip_desktop_suffix(raw: &str) -> &str {
     let trimmed = raw.trim();
     const SUFFIX: &str = ".desktop";
     if trimmed.len() >= SUFFIX.len() {

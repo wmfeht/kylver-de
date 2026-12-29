@@ -593,12 +593,23 @@ pub struct WallpaperState {
 }
 
 impl WallpaperState {
+    pub fn try_load_from_file(path: &Path) -> Result<Self, TokenError> {
+        let raw = match fs::read_to_string(path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(TokenError::Io {
+                    path: path.display().to_string(),
+                    message: err.to_string(),
+                });
+            }
+        };
+        toml::from_str(&raw).map_err(|err| TokenError::InvalidToml(err.to_string()))
+    }
+
     #[must_use]
     pub fn load_from_file(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
-        };
-        toml::from_str(&raw).unwrap_or_default()
+        Self::try_load_from_file(path).unwrap_or_default()
     }
 
     pub fn save_to_file(&self, path: &Path) -> Result<(), TokenError> {
@@ -1094,5 +1105,27 @@ mod tests {
         );
         assert_eq!(cleared.tokens.wallpaper, None);
         assert_eq!(cleared.wallpaper_config.default_image(), None);
+    }
+
+    #[test]
+    fn persist_user_wallpaper_entry_refuses_to_overwrite_malformed_wallpapers_toml() {
+        let dir = TempDir::new().expect("tempdir");
+        let theme_path = dir.path().join("theme.toml");
+        let state_path = dir.path().join("wallpapers.toml");
+        let broken = "[themes.nord\npath = \"/wp/old.png\"\n";
+        fs::write(&state_path, broken).expect("write malformed wallpapers.toml");
+
+        let store = crate::ThemeStore::load_from_paths_full(
+            None,
+            Some(theme_path),
+            Vec::new(),
+            Some(state_path.clone()),
+            Vec::new(),
+        );
+        let err = store
+            .persist_user_wallpaper_mode("nord", WallpaperMode::Span)
+            .expect_err("must refuse overwriting malformed wallpapers.toml");
+        assert!(matches!(err, TokenError::InvalidToml(_)));
+        assert_eq!(fs::read_to_string(&state_path).expect("read"), broken);
     }
 }

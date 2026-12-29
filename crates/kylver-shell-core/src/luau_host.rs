@@ -684,8 +684,7 @@ impl HostBridge for RealHostBridge {
         app_name: &str,
         muted: bool,
     ) -> HostResult<()> {
-        let _ = self.hub.notifications().set_app_muted(app_name, muted);
-        Ok(())
+        notifications_bridge::persist_app_muted(&self.hub, app_name, muted)
     }
 
     fn notifications_send_test(&self, _ext_id: &str) -> HostResult<u32> {

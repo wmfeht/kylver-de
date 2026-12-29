@@ -233,3 +233,134 @@ fn wave8_media_seek_set_position_and_refresh_position_bridge() {
 
     hub.stop();
 }
+
+fn bridge_for_hub(hub: &ServiceHub) -> RealHostBridge {
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    RealHostBridge::new(hub.clone(), dispatcher, popups).with_offline_io_sandbox(true)
+}
+
+#[test]
+fn notifications_set_app_muted_persists_to_shell_toml_and_state_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = kylver_services::ServicePaths::in_dir(dir.path());
+    let shell_toml = paths.shell_config.clone().expect("shell config path");
+
+    let hub = ServiceHub::with_paths(paths.clone());
+    let bridge = bridge_for_hub(&hub);
+    bridge
+        .notifications_call(
+            "kylver.notifications",
+            "set_app_muted",
+            json!(["Slack", true]),
+        )
+        .expect("mute Slack");
+    hub.stop();
+
+    let raw = std::fs::read_to_string(&shell_toml).expect("read shell.toml");
+    assert!(
+        raw.contains("Slack"),
+        "expected Slack in shell.toml:\n{raw}"
+    );
+
+    let reopened = ServiceHub::with_paths(paths.clone());
+    assert_eq!(
+        reopened.snapshot().config.notifications.muted_apps,
+        vec!["Slack".to_owned()]
+    );
+    assert_eq!(
+        reopened.notifications().snapshot().muted_apps,
+        vec!["Slack".to_owned()]
+    );
+    let reopened_bridge = bridge_for_hub(&reopened);
+    reopened_bridge
+        .notifications_call(
+            "kylver.notifications",
+            "set_app_muted",
+            json!(["Slack", false]),
+        )
+        .expect("unmute Slack");
+    reopened.stop();
+
+    let after_unmute = ServiceHub::with_paths(paths);
+    assert!(
+        after_unmute
+            .snapshot()
+            .config
+            .notifications
+            .muted_apps
+            .is_empty()
+    );
+    assert!(
+        after_unmute
+            .notifications()
+            .snapshot()
+            .muted_apps
+            .is_empty()
+    );
+    after_unmute.stop();
+}
+
+#[test]
+fn notifications_set_app_muted_falls_back_to_state_on_corrupt_shell_toml() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = kylver_services::ServicePaths::in_dir(dir.path());
+    let shell_toml = paths.shell_config.clone().expect("shell config path");
+    std::fs::create_dir_all(shell_toml.parent().expect("parent")).expect("mkdir");
+    let corrupt = "[bar\nbroken = true\n";
+    std::fs::write(&shell_toml, corrupt).expect("write corrupt shell.toml");
+
+    let hub = ServiceHub::with_paths(paths.clone());
+    let bridge = bridge_for_hub(&hub);
+    bridge
+        .notifications_call(
+            "kylver.notifications",
+            "set_app_muted",
+            json!(["Discord", true]),
+        )
+        .expect("fallback mute Discord");
+    hub.stop();
+    assert_eq!(
+        std::fs::read_to_string(&shell_toml).expect("read corrupt shell.toml"),
+        corrupt
+    );
+
+    let reopened = ServiceHub::with_paths(paths);
+    assert_eq!(
+        reopened.notifications().snapshot().muted_apps,
+        vec!["Discord".to_owned()]
+    );
+    reopened.stop();
+}
+
+#[test]
+fn notifications_unmute_config_owned_app_errors_when_shell_toml_is_invalid() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = kylver_services::ServicePaths::in_dir(dir.path());
+    let shell_toml = paths.shell_config.clone().expect("shell config path");
+    std::fs::create_dir_all(shell_toml.parent().expect("parent")).expect("mkdir");
+    let invalid = "[bar]\nposition = \"diagonal\"\n[notifications]\nmuted_apps = [\"Slack\"]\n";
+    std::fs::write(&shell_toml, invalid).expect("write invalid shell.toml");
+
+    let hub = ServiceHub::with_paths(paths);
+    assert_eq!(
+        hub.snapshot().config.notifications.muted_apps,
+        vec!["Slack".to_owned()]
+    );
+    let bridge = bridge_for_hub(&hub);
+    let err = bridge
+        .notifications_call(
+            "kylver.notifications",
+            "set_app_muted",
+            json!(["Slack", false]),
+        )
+        .expect_err("unmuting config-owned app must error when shell.toml cannot be saved");
+    assert!(err.to_string().contains("shell.toml"), "{err}");
+    assert_eq!(std::fs::read_to_string(&shell_toml).expect("read"), invalid);
+    assert_eq!(
+        hub.snapshot().config.notifications.muted_apps,
+        vec!["Slack".to_owned()]
+    );
+    hub.stop();
+}

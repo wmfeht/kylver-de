@@ -197,3 +197,37 @@ fn assert_clone_survives_source_reset(
         StyleColorRef::token("text.warning")
     );
 }
+
+#[test]
+fn persist_active_theme_copy_refuses_to_overwrite_invalid_theme_toml() {
+    let (tmp, service) = setup_test_service();
+    let user_theme = tmp.path().join("config/kylver/theme.toml");
+    let invalid = "preset = \"everfjord\"\nwallpaper_fit = \"tiled\"\n";
+    fs::write(&user_theme, invalid).expect("write invalid theme.toml");
+    let _ = service.reload();
+
+    let err = service
+        .save_theme_patch(&ThemeOverride {
+            roundness: Some(1.6),
+            ..ThemeOverride::default()
+        })
+        .expect_err("must refuse overwriting invalid theme.toml");
+    assert!(err.to_string().contains("theme.toml"), "{err}");
+    assert_eq!(fs::read_to_string(&user_theme).expect("read"), invalid);
+
+    fs::remove_file(&user_theme).expect("remove invalid user theme.toml");
+    let alias_path = tmp.path().join("config/kylver/themes/everfjord.toml");
+    let invalid_alias = "roundness = \"invalid\"\n";
+    fs::write(&alias_path, invalid_alias).expect("write invalid alias");
+    let alias_err = service
+        .save_theme_patch(&ThemeOverride {
+            roundness: Some(1.6),
+            ..ThemeOverride::default()
+        })
+        .expect_err("must refuse overwriting invalid alias file");
+    assert!(alias_err.to_string().contains("everfjord.toml"));
+    assert_eq!(
+        fs::read_to_string(&alias_path).expect("read alias"),
+        invalid_alias
+    );
+}
