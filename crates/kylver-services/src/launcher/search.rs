@@ -763,25 +763,40 @@ struct DetailSlice<'a> {
     ranges: &'a [(usize, usize)],
 }
 
+fn shift_ranges_at_offset(slice: &DetailSlice<'_>, offset: usize) -> Option<Vec<(usize, usize)>> {
+    let mut shifted = Vec::with_capacity(slice.ranges.len());
+    for &(s, e) in slice.ranges {
+        if s > e || e > slice.sub.len() {
+            return None;
+        }
+        let start = offset.checked_add(s)?;
+        let end = offset.checked_add(e)?;
+        slice.detail.get(start..end)?;
+        shifted.push((start, end));
+    }
+    Some(shifted)
+}
+
 fn shift_ranges_in_detail(slice: &DetailSlice<'_>) -> Option<Vec<(usize, usize)>> {
     if slice.ranges.is_empty() {
         return None;
     }
     let offset = slice.detail.find(slice.sub)?;
-    let in_bounds = slice
-        .ranges
-        .iter()
-        .all(|&(_, e)| offset + e <= slice.detail.len());
-    if !in_bounds {
+    shift_ranges_at_offset(slice, offset)
+}
+
+fn shift_ranges_in_detail_suffix(slice: &DetailSlice<'_>) -> Option<Vec<(usize, usize)>> {
+    if slice.ranges.is_empty() || slice.sub.is_empty() {
         return None;
     }
-    Some(
-        slice
-            .ranges
-            .iter()
-            .map(|&(s, e)| (offset + s, offset + e))
-            .collect(),
-    )
+    let offset = slice.detail.len().checked_sub(slice.sub.len())?;
+    if !slice.detail.ends_with(slice.sub) {
+        return None;
+    }
+    if offset > 0 && !slice.detail[..offset].ends_with(" · ") {
+        return None;
+    }
+    shift_ranges_at_offset(slice, offset)
 }
 
 pub(super) fn search_open_window_rows(
@@ -878,7 +893,7 @@ pub(super) fn search_recent_file_rows(
         let score = combined_rank_score(tier, quality, 0.0);
         let mut row = recent_to_row(file, score);
         row.match_ranges = hit.match_ranges;
-        row.detail_match_ranges = shift_ranges_in_detail(&DetailSlice {
+        row.detail_match_ranges = shift_ranges_in_detail_suffix(&DetailSlice {
             detail: &row.detail,
             sub: &file.parent_display,
             ranges: &hit.detail_match_ranges,
@@ -1897,5 +1912,38 @@ mod tests {
             search_recent_file_rows(&recent, "root", "projects/road").len(),
             2
         );
+    }
+
+    #[test]
+    fn detail_suffix_highlight_anchors_to_parent_display_with_utf8_and_duplicate_substring() {
+        let recent = vec![RecentFile {
+            path: PathBuf::from("/home/alice/café/roadmap.md"),
+            name: "roadmap.md".to_owned(),
+            parent_display: "~/café".to_owned(),
+            is_dir: false,
+            modified_unix: 100,
+            relative_time: "edited ~/café ago".to_owned(),
+        }];
+
+        let rows = search_recent_file_rows(&recent, "root", "café");
+        assert_eq!(rows.len(), 1);
+        let (ds, de) = rows[0].detail_match_ranges[0];
+        let suffix_start = rows[0].detail.len() - "~/café".len();
+        assert!(ds >= suffix_start && rows[0].detail.is_char_boundary(ds));
+        assert_eq!(&rows[0].detail[ds..de], "café");
+
+        let invalid_cases = [
+            ("edited ~/café ago · ~/café", "~/café", &[(5, 6)][..]),
+            ("edited ~/café", "~/café", &[(2, 7)][..]),
+            ("edited · ~/café", "~/café", &[(6, 2)][..]),
+        ];
+        assert!(invalid_cases.into_iter().all(|(detail, sub, ranges)| {
+            shift_ranges_in_detail_suffix(&DetailSlice {
+                detail,
+                sub,
+                ranges,
+            })
+            .is_none()
+        }));
     }
 }
