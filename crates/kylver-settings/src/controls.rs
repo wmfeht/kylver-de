@@ -46,6 +46,9 @@ pub use indicators::{
     MIC_METER_SEGMENTS, battery_pill, level_meter_bar, readable_accent_ink, readable_body_ink,
     signal_badge,
 };
+pub(crate) use numeric::{
+    FrameState, KeyedNumberBox, KeyedStep, apply_keyed_step, keyed_number_box, style_number_frame,
+};
 pub use numeric::{NumberFieldState, SliderFieldState, SliderState};
 pub(crate) use reflow::reflow_outputs_after_resize;
 pub use rows::{RowSpec, group_card, option_row, section_heading, switch_row};
@@ -617,6 +620,7 @@ pub fn slider_field_el(
     reason = "reusable numeric stepper mirroring number_field_el with disabled support"
 )]
 pub fn keyed_number_stepper(
+    state: &SettingsState,
     look: &KylverLook,
     key: String,
     label: String,
@@ -626,8 +630,11 @@ pub fn keyed_number_stepper(
     disabled: bool,
     on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
 ) -> El {
-    numeric::KeyedNumber::new(FieldLabel::new(key, label), value, range, unit)
-        .stepper(look, disabled, on_change)
+    numeric::KeyedNumber::new(FieldLabel::new(key, label), value, range, unit).stepper(
+        numeric::KeyedHost { state, look },
+        disabled,
+        on_change,
+    )
 }
 
 #[must_use]
@@ -649,7 +656,32 @@ pub fn keyed_slider_control(
         state,
         look,
         (key, label, value, range, unit),
-        false,
+        (false, false),
+        on_change,
+    )
+}
+
+pub(crate) struct LockedSliderSpec<'a> {
+    pub key: String,
+    pub label: String,
+    pub value: f64,
+    pub range: Range,
+    pub unit: &'a str,
+    pub disabled: bool,
+}
+
+#[must_use]
+pub(crate) fn keyed_slider_with_lock(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: LockedSliderSpec<'_>,
+    on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
+) -> El {
+    keyed_slider_with_mode(
+        state,
+        look,
+        (spec.key, spec.label, spec.value, spec.range, spec.unit),
+        (false, spec.disabled),
         on_change,
     )
 }
@@ -673,7 +705,7 @@ pub fn keyed_slider_commit_control(
         state,
         look,
         (key, label, value, range, unit),
-        true,
+        (true, false),
         on_commit,
     )
 }
@@ -725,29 +757,33 @@ pub(crate) fn keyed_plain_slider(
         gap: spec.gap,
         plain: true,
         commit_on_release: false,
+        disabled: false,
         mark_frac,
         snap_mark,
         backdrop: spec.backdrop,
     };
-    field.slider(look, numeric::SliderInput { current, style }, on_change)
+    field.slider(
+        numeric::KeyedHost { state, look },
+        numeric::SliderInput { current, style },
+        on_change,
+    )
 }
 
 fn keyed_slider_with_mode(
     state: &SettingsState,
     look: &KylverLook,
     spec: (String, String, f64, Range, &str),
-    commit_on_release: bool,
+    (commit_on_release, disabled): (bool, bool),
     on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
 ) -> El {
     let (key, label, value, range, unit) = spec;
     let field = numeric::KeyedNumber::new(FieldLabel::new(key, label), value, range, unit);
     let current = resolved_slider_value(state, &field.key, field.clamped);
+    let mut style = numeric::SliderStyle::standard(look, commit_on_release);
+    style.disabled = disabled;
     field.slider(
-        look,
-        numeric::SliderInput {
-            current,
-            style: numeric::SliderStyle::standard(look, commit_on_release),
-        },
+        numeric::KeyedHost { state, look },
+        numeric::SliderInput { current, style },
         on_change,
     )
 }

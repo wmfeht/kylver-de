@@ -128,6 +128,7 @@ fn stack_layout_row(state: &SettingsState, look: &KylverLook) -> El {
 fn max_visible_row(state: &SettingsState, look: &KylverLook) -> El {
     let cfg = &state.shell_config.notifications;
     let ctrl = keyed_number_stepper(
+        state,
         look,
         "notifications-max-visible".to_owned(),
         "Max visible toasts".to_owned(),
@@ -160,6 +161,7 @@ fn max_visible_row(state: &SettingsState, look: &KylverLook) -> El {
 fn card_width_row(state: &SettingsState, look: &KylverLook) -> El {
     let cfg = &state.shell_config.notifications;
     let ctrl = keyed_number_stepper(
+        state,
         look,
         "notifications-card-width".to_owned(),
         "Card width".to_owned(),

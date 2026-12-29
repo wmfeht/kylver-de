@@ -213,15 +213,22 @@ pub(crate) struct HardwareOps {
 }
 
 pub(crate) type SliderFlushFn = Rc<dyn Fn(&mut SettingsState, Instant, &mut Tx)>;
+pub(crate) type KeyedNumberCommitFn = Rc<dyn Fn(&mut SettingsState, f64, &mut Tx)>;
 
 pub(crate) struct PendingSliderCommit {
     pub(crate) due_at: Instant,
     pub(crate) flush: SliderFlushFn,
 }
 
+pub(crate) struct PendingBlurCommit {
+    pub(crate) is_slider: bool,
+    pub(crate) on_change: KeyedNumberCommitFn,
+}
+
 #[derive(Default)]
 pub(crate) struct SliderSyncState {
     pub(crate) pending_commits: HashMap<String, PendingSliderCommit>,
+    pub(crate) pending_blurs: HashMap<String, PendingBlurCommit>,
     pub(crate) audio_volume_holds: BTreeMap<AudioTarget, audio_volume::AudioVolumeHold>,
 }
 
@@ -864,6 +871,14 @@ impl SettingsState {
         }
     }
 
+    fn should_keep_slider_field(&self, key: &str, sf: &SliderFieldState, now: Instant) -> bool {
+        let sync = &self.hardware_ops.slider_sync;
+        sf.focused()
+            || sf.is_drag_or_hold_active(now)
+            || sync.pending_commits.contains_key(key)
+            || sync.pending_blurs.contains_key(key)
+    }
+
     pub fn clear_cached_editors(&mut self) {
         let now = Instant::now();
         let keep_startup_draft = self.has_startup_draft();
@@ -874,27 +889,17 @@ impl SettingsState {
         if !keep_startup_draft {
             self.clear_startup_draft_fallbacks();
         }
-        self.slider_fields.retain(|key, sf| {
-            sf.is_drag_or_hold_active(now)
-                || self
-                    .hardware_ops
-                    .slider_sync
-                    .pending_commits
-                    .contains_key(key)
-        });
+        let mut fields = std::mem::take(&mut self.slider_fields);
+        fields.retain(|key, sf| self.should_keep_slider_field(key, sf, now));
+        self.slider_fields = fields;
     }
 
     pub fn refresh_unfocused_editors(&mut self) {
         let now = Instant::now();
         self.text_edits.retain(|_, ed| ed.focused);
-        self.slider_fields.retain(|key, sf| {
-            sf.is_drag_or_hold_active(now)
-                || self
-                    .hardware_ops
-                    .slider_sync
-                    .pending_commits
-                    .contains_key(key)
-        });
+        let mut fields = std::mem::take(&mut self.slider_fields);
+        fields.retain(|key, sf| self.should_keep_slider_field(key, sf, now));
+        self.slider_fields = fields;
     }
 
     pub fn close(&mut self, tx: &mut Tx) {

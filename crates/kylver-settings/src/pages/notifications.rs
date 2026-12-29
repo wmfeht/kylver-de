@@ -379,6 +379,7 @@ fn position_timing_card(
     }
     if NORMAL_TIMEOUT_META.matches(query) {
         let ctrl = timeout_stepper(
+            state,
             look,
             TimeoutSpec {
                 key: "notifications-normal-timeout",
@@ -397,6 +398,7 @@ fn position_timing_card(
     }
     if LOW_TIMEOUT_META.matches(query) {
         let ctrl = timeout_stepper(
+            state,
             look,
             TimeoutSpec {
                 key: "notifications-low-timeout",
@@ -417,9 +419,10 @@ fn position_timing_card(
     group_card(look, rows).map(|card| card.grow(1.0))
 }
 
-fn timeout_stepper(look: &KylverLook, spec: TimeoutSpec) -> El {
+fn timeout_stepper(state: &SettingsState, look: &KylverLook, spec: TimeoutSpec) -> El {
     let assign = spec.assign;
     keyed_number_stepper(
+        state,
         look,
         spec.key.to_owned(),
         spec.label.to_owned(),
@@ -532,6 +535,7 @@ fn history_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery
 fn history_limit_row(state: &SettingsState, look: &KylverLook) -> El {
     let cfg = &state.shell_config.notifications;
     let ctrl = keyed_number_stepper(
+        state,
         look,
         "notifications-history-limit".to_owned(),
         "History limit".to_owned(),

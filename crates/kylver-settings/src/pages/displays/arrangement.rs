@@ -292,10 +292,10 @@ fn append_arrangement_controls(
         });
     }
     ctx.push_if(rows, ctx.matches(POSITION_X_META), || {
-        position_row(look, sel, POSITION_X_META, true)
+        position_row(ctx.state, sel, POSITION_X_META, true)
     });
     ctx.push_if(rows, ctx.matches(POSITION_Y_META), || {
-        position_row(look, sel, POSITION_Y_META, false)
+        position_row(ctx.state, sel, POSITION_Y_META, false)
     });
 }
 
@@ -506,11 +506,13 @@ fn quick_align_toolbar(look: &KylverLook, sel: &OutputSummary, description: &str
         .child(strip)
 }
 
-fn position_row(look: &KylverLook, sel: &OutputSummary, meta: SearchMeta, is_x: bool) -> El {
+fn position_row(state: &SettingsState, sel: &OutputSummary, meta: SearchMeta, is_x: bool) -> El {
+    let look = &state.look;
     let conn = sel.name.clone();
     let (axis, value) = if is_x { ("x", sel.x) } else { ("y", sel.y) };
     let label = format!("{} {} position", sel.name, axis.to_ascii_uppercase());
     let stepper = keyed_number_stepper(
+        state,
         look,
         format!("displays-pos-{axis}-{}", sel.name),
         label,

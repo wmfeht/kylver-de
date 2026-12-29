@@ -26,10 +26,10 @@ pub(super) fn osd_section(
     let mut rows = Vec::new();
 
     if OSD_TIMEOUT_META.matches(query) {
-        rows.push(Some(timeout_row(look, cfg)));
+        rows.push(Some(timeout_row(state, look, cfg)));
     }
     if OSD_BOTTOM_MARGIN_META.matches(query) {
-        rows.push(Some(bottom_margin_row(look, cfg)));
+        rows.push(Some(bottom_margin_row(state, look, cfg)));
     }
 
     let toggles: [OsdToggleSpec; 8] = [
@@ -69,8 +69,9 @@ pub(super) fn osd_section(
     group_card(look, rows)
 }
 
-fn timeout_row(look: &KylverLook, cfg: &OsdConfig) -> El {
+fn timeout_row(state: &SettingsState, look: &KylverLook, cfg: &OsdConfig) -> El {
     let ctrl = keyed_number_stepper(
+        state,
         look,
         "notifications-osd-timeout".to_owned(),
         "OSD auto-dismiss timeout".to_owned(),
@@ -90,8 +91,9 @@ fn timeout_row(look: &KylverLook, cfg: &OsdConfig) -> El {
     option_row(look, OSD_TIMEOUT_META.row_spec(), ctrl)
 }
 
-fn bottom_margin_row(look: &KylverLook, cfg: &OsdConfig) -> El {
+fn bottom_margin_row(state: &SettingsState, look: &KylverLook, cfg: &OsdConfig) -> El {
     let ctrl = keyed_number_stepper(
+        state,
         look,
         "notifications-osd-bottom-margin".to_owned(),
         "OSD bottom margin".to_owned(),

@@ -134,13 +134,13 @@ impl KeyedSlider {
         self,
         slider: El,
         commit_on_release: bool,
-        on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
+        on_change: SliderCallback,
     ) -> El {
         let layout = Rc::new(self);
         let dispatch = Rc::new(KeyedSliderDispatch {
             slider: Rc::clone(&layout),
             commit_on_release,
-            on_change: Rc::new(on_change),
+            on_change,
         });
         let drag = Rc::clone(&dispatch);
         let step = Rc::clone(&dispatch);

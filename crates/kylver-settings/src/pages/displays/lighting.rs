@@ -701,7 +701,7 @@ fn append_enabled_night_light_rows(
         rows.push(Some(schedule_row(look, nl, schedule)));
     }
     if schedule == NightLightSchedule::Custom {
-        push_custom_hours(look, nl, query, rows);
+        push_custom_hours(state, nl, query, rows);
     }
     if TEMPERATURE_META.matches(query) {
         rows.push(Some(temperature_row(state)));
@@ -717,16 +717,17 @@ fn has_active_hdr_output(state: &SettingsState) -> bool {
 }
 
 fn push_custom_hours(
-    look: &KylverLook,
+    state: &SettingsState,
     nl: &NightLightSettings,
     query: &SearchQuery,
     rows: &mut Vec<Option<El>>,
 ) {
+    let look = &state.look;
     if START_HOUR_META.matches(query) {
-        rows.push(Some(start_hour_row(look, nl)));
+        rows.push(Some(start_hour_row(state, look, nl)));
     }
     if END_HOUR_META.matches(query) {
-        rows.push(Some(end_hour_row(look, nl)));
+        rows.push(Some(end_hour_row(state, look, nl)));
     }
 }
 
@@ -865,9 +866,10 @@ fn schedule_row(look: &KylverLook, nl: &NightLightSettings, schedule: NightLight
     option_row(look, spec, control)
 }
 
-fn start_hour_row(look: &KylverLook, nl: &NightLightSettings) -> El {
+fn start_hour_row(state: &SettingsState, look: &KylverLook, nl: &NightLightSettings) -> El {
     let start_hour = (nl.start_minute / 60).min(23);
     let start_stepper = keyed_number_stepper(
+        state,
         look,
         "displays-night-light-start-hour".to_owned(),
         "Night Light start hour".to_owned(),
@@ -885,9 +887,10 @@ fn start_hour_row(look: &KylverLook, nl: &NightLightSettings) -> El {
     option_row(look, START_HOUR_META.row_spec().indented(), start_stepper)
 }
 
-fn end_hour_row(look: &KylverLook, nl: &NightLightSettings) -> El {
+fn end_hour_row(state: &SettingsState, look: &KylverLook, nl: &NightLightSettings) -> El {
     let end_hour = (nl.end_minute / 60).min(23);
     let end_stepper = keyed_number_stepper(
+        state,
         look,
         "displays-night-light-end-hour".to_owned(),
         "Night Light end hour".to_owned(),

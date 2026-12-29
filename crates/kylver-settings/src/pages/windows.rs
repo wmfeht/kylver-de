@@ -450,6 +450,7 @@ fn workspace_count_row(state: &SettingsState) -> El {
     let look = &state.look;
     let count = clamp_workspace_count(state.shell_config.workspace_count);
     let ctrl = keyed_number_stepper(
+        state,
         look,
         "windows-workspace-count".to_owned(),
         "Workspace count".to_owned(),

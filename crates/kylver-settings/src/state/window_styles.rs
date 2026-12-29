@@ -32,6 +32,7 @@ impl SettingsState {
     }
 
     pub fn select_window_style_state(&mut self, state: WindowStyleState) {
+        self.unfocus_keyed_blurs_for_prefix("window-styles-");
         self.window_styles_ui.selected_state = state;
         self.window_styles_ui.selected_glow_layer = 0;
         self.window_styles_ui.custom_color_modal = None;
