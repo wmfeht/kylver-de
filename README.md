@@ -77,6 +77,16 @@ Start a local session from a Linux TTY with `kylver --session` (ensure `~/.local
 
 Display managers discover sessions from `/usr/share/wayland-sessions/kylver.desktop`. That entry (along with `/etc/pam.d/kylver-lock`) is present only after installing a system package or deploying a staged FHS tree into `/`.
 
+#### Arch Linux and Omarchy installer
+
+For an automated, idempotent install (or clean revert) on **Vanilla Arch Linux** or **Omarchy**, use [`install.sh`](install.sh). It auto-detects the distro, prints a preflight plan before running `sudo`, verifies release SHA-256 checksums (or builds locally with `--from-source`), handles Omarchy SDDM session handoff with reversible backups (`--session-mode=autologin|picker|keep`), and runs `kylverctl doctor`:
+
+```bash
+./install.sh --dry-run            # preview planned actions without modifying the system
+./install.sh                      # install (or pass --from-source, --minimal, --yes)
+./install.sh --uninstall          # restore SDDM backups and remove kylver-de (add --purge-config to delete ~/.config/kylver)
+```
+
 #### Arch Linux package
 
 These commands **build and verify** the package archive and a local `pacman` repository database under `${CARGO_TARGET_DIR:-target}/arch-pkg/`—they do **not** install the package:
