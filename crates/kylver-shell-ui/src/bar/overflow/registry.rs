@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverflowActionKind {
     OpenPanel,
+    OpenModal,
     ToggleStayAwake,
     StopRecording,
     ReadOnly,

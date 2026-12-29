@@ -265,15 +265,26 @@ fn run_apply(slug: String, keep_open: bool, ectx: &EffectCtx<'_>) {
     };
     if let Err(err) = hub.apply_theme_preset(&slug) {
         tracing::warn!(error = %err, "theme picker apply failed");
+        let _ = ectx
+            .state_ref
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reduce(ThemePickerAction::ApplyFailed {
+                error: err.to_string(),
+            });
         return;
     }
-    let _ = ectx
+    let follow = ectx
         .state_ref
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .reduce(ThemePickerAction::ApplySucceeded(slug.clone()));
+        .reduce(ThemePickerAction::ApplySucceeded {
+            slug: slug.clone(),
+            keep_open,
+        });
     ectx.dispatcher
         .dispatch(ShellAction::ApplyThemePreset(slug));
+    execute_effects(follow, ectx);
     if keep_open {
         ectx.dispatcher.dispatch(ShellAction::RequestRedraw);
     }

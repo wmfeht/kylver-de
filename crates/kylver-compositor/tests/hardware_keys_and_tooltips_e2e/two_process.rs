@@ -385,19 +385,20 @@ fn dismiss_modal(handle: &HeadlessHandle, guard: &mut ShellChildGuard, label: &s
 
 fn assert_no_extension_panels(handle: &HeadlessHandle, guard: &mut ShellChildGuard) {
     let no_ext_panels = poll_until_alive(
-        "kylver-shell --no-extensions mounts bar:* and bar-tooltip",
+        "kylver-shell --no-extensions mounts bar:*, bar-tooltip, and native luau-modal",
         guard,
         || {
             let panels = handle.shell_panels().ok()?;
             let bar_ok = panels.iter().any(bar_ready);
             let tooltip_ok = hidden_panel(&panels, "bar-tooltip", "hud");
-            (bar_ok && tooltip_ok).then_some(panels)
+            let modal_ok = hidden_panel(&panels, "luau-modal", "modal");
+            (bar_ok && tooltip_ok && modal_ok).then_some(panels)
         },
     );
     assert!(
         !no_ext_panels
             .iter()
-            .any(|p| p.panel_id == "luau-modal" || p.panel_id == "luau-hud"),
-        "--no-extensions must not mount Luau overlay surfaces"
+            .any(|p| p.panel_id == "luau-panel" || p.panel_id == "luau-hud"),
+        "--no-extensions must not mount Luau panel/hud overlay surfaces"
     );
 }

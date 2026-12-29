@@ -275,6 +275,22 @@ fn execute_one_effect(effect: WallpaperPickerEffect, ectx: &EffectCtx<'_>) {
         WallpaperPickerEffect::SetWallpaper { path, output, mode } => {
             run_set_wallpaper(&path, output.as_deref(), mode, ectx);
         }
+        WallpaperPickerEffect::ApplyWallpaper {
+            path,
+            output,
+            mode,
+            keep_open,
+        } => {
+            run_apply_wallpaper(
+                ApplyWallpaperRequest {
+                    path: &path,
+                    output: output.as_deref(),
+                    mode,
+                    keep_open,
+                },
+                ectx,
+            );
+        }
         WallpaperPickerEffect::ClearWallpaper { output } => {
             run_clear_wallpaper(output.as_deref(), ectx);
         }
@@ -315,8 +331,43 @@ fn run_set_wallpaper(
     };
     match hub.set_wallpaper_targeted(path, None, output, mode) {
         Ok(_) => ectx.dispatcher.dispatch(ShellAction::ReloadTheme),
-        Err(err) => tracing::warn!(error = %err, "wallpaper picker apply failed"),
+        Err(err) => tracing::warn!(error = %err, "wallpaper picker preview failed"),
     }
+}
+
+struct ApplyWallpaperRequest<'a> {
+    path: &'a str,
+    output: Option<&'a str>,
+    mode: Option<WallpaperMode>,
+    keep_open: bool,
+}
+
+fn run_apply_wallpaper(req: ApplyWallpaperRequest<'_>, ectx: &EffectCtx<'_>) {
+    let Some(hub) = ectx.hub else {
+        return;
+    };
+    let result = hub.set_wallpaper_targeted(req.path, None, req.output, req.mode);
+    let follow = match result {
+        Ok(_) => {
+            ectx.dispatcher.dispatch(ShellAction::ReloadTheme);
+            ectx.state_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reduce(WallpaperPickerAction::ApplySucceeded {
+                    keep_open: req.keep_open,
+                })
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "wallpaper picker apply failed");
+            ectx.state_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .reduce(WallpaperPickerAction::ApplyFailed {
+                    error: err.to_string(),
+                })
+        }
+    };
+    execute_effects(follow, ectx);
 }
 
 fn run_clear_wallpaper(output: Option<&str>, ectx: &EffectCtx<'_>) {

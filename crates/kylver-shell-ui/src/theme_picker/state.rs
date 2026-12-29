@@ -51,7 +51,13 @@ pub enum ThemePickerAction {
         cancelled: bool,
     },
     SyncThemes(Vec<ThemeCatalogEntry>),
-    ApplySucceeded(String),
+    ApplySucceeded {
+        slug: String,
+        keep_open: bool,
+    },
+    ApplyFailed {
+        error: String,
+    },
     PreviewSucceeded(Option<String>),
     RemoveSucceeded(String),
     RemoveFailed(String),
@@ -92,6 +98,7 @@ pub struct ThemePickerState {
     pub diffuse_backdrop: bool,
     pub live_preview_on_navigate: bool,
     pub allow_direct_fallback: HashSet<String>,
+    pub last_error: Option<String>,
     pub opened: bool,
     pub open_generation: u64,
 }
@@ -113,6 +120,7 @@ impl Default for ThemePickerState {
             diffuse_backdrop: true,
             live_preview_on_navigate: true,
             allow_direct_fallback: HashSet::new(),
+            last_error: None,
             opened: false,
             open_generation: 0,
         }
@@ -197,7 +205,10 @@ impl ThemePickerState {
                 thumbnail_path,
             } => self.on_thumbnail_ready(&source_path, &thumbnail_path),
             ThemePickerAction::AllowDirectFallback => self.mark_visible_direct_fallback(),
-            ThemePickerAction::ApplySucceeded(slug) => self.on_apply_succeeded(&slug),
+            ThemePickerAction::ApplySucceeded { slug, keep_open } => {
+                self.on_apply_succeeded(&slug, keep_open, &mut effects);
+            }
+            ThemePickerAction::ApplyFailed { error } => self.last_error = Some(error),
             ThemePickerAction::PreviewSucceeded(slug) => {
                 self.preview_active = slug.is_some();
                 self.preview_slug = slug;
@@ -375,6 +386,7 @@ impl ThemePickerState {
         self.clear_confirm();
         self.preview_active = false;
         self.preview_slug = None;
+        self.last_error = None;
         self.drag_start_index = None;
         self.update_deletable_slugs(true);
         self.rebuild_filtered(None, true);
@@ -434,11 +446,21 @@ impl ThemePickerState {
         update_entry_thumb(&mut self.filtered, safe_source, safe_thumb);
     }
 
-    fn on_apply_succeeded(&mut self, slug: &str) {
+    fn on_apply_succeeded(
+        &mut self,
+        slug: &str,
+        keep_open: bool,
+        effects: &mut Vec<ThemePickerEffect>,
+    ) {
         self.preview_active = false;
         self.preview_slug = None;
+        self.last_error = None;
         set_active_slug(&mut self.themes, slug);
         set_active_slug(&mut self.filtered, slug);
+        if !keep_open {
+            self.opened = false;
+            effects.push(ThemePickerEffect::CloseModal { reason: "apply" });
+        }
     }
 
     fn on_remove_succeeded(&mut self, slug: &str, effects: &mut Vec<ThemePickerEffect>) {
@@ -482,11 +504,8 @@ impl ThemePickerState {
         let Some(slug) = self.current_entry().map(|e| e.slug.clone()) else {
             return;
         };
+        self.last_error = None;
         effects.push(ThemePickerEffect::ApplyTheme { slug, keep_open });
-        if !keep_open {
-            self.opened = false;
-            effects.push(ThemePickerEffect::CloseModal { reason: "apply" });
-        }
     }
 
     fn toggle_preview(&mut self, effects: &mut Vec<ThemePickerEffect>) {

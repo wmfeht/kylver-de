@@ -697,12 +697,24 @@ fn build_carousel_stage(state: &WallpaperPickerState, metrics: &Metrics, vctx: &
     let selected = state.selected.min(total - 1);
     let fade = 96.0_f32.min(((metrics.stage_w - metrics.hero_w) * 0.5).floor().max(0.0));
     let wheel_dispatch = Arc::clone(&vctx.dispatch);
+    let drag_dispatch = Arc::clone(&vctx.dispatch);
     let mut stage = el()
         .key("wp-carousel-stage")
         .size(metrics.stage_w, metrics.stage_h)
         .clip_rounded(0.0)
         .clip_fade(fade, 0.0, fade, 0.0)
         .paint_order(10)
+        .on_drag(
+            move |host: &mut ComponentHost, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
+                let action = match drag.phase {
+                    rune::Phase::Down => WallpaperPickerAction::DragDown,
+                    rune::Phase::Move => WallpaperPickerAction::DragMove(drag.dx),
+                    rune::Phase::Up => WallpaperPickerAction::DragUp { cancelled: false },
+                };
+                drag_dispatch(action, host);
+                host.dispatch(ShellAction::RequestRedraw);
+            },
+        )
         .on_wheel(
             move |host: &mut ComponentHost, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
                 let dir = wheel_direction(&ev);

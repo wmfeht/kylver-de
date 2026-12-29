@@ -256,7 +256,7 @@ impl FrameResolver<'_> {
                 id: candidate.ext_id.clone(),
                 label: "Theme Picker".to_owned(),
                 detail: None,
-                action: crate::bar::overflow::OverflowActionKind::ReadOnly,
+                action: crate::bar::overflow::OverflowActionKind::OpenModal,
             });
             self.state.modified.insert(candidate.ext_id.clone());
             return;
@@ -398,7 +398,7 @@ impl LuauBarExtensions {
                         base.ctx,
                         base.look,
                         base.edge.is_vertical(),
-                        false,
+                        self.is_theme_picker_open(),
                     );
                     sec_render.anchor::<S>(placement.ext_id, placement.order_idx, rendered)
                 }

@@ -211,7 +211,10 @@ fn poster_mini_window(entry: &ThemeCatalogEntry, look: &KylverLook, spec: &Poste
     let pal = &entry.palette;
     let light = entry.is_light;
     let dot_r = pill_radius(spec.corner_radius);
-    let window_w = (spec.width * 0.66).floor().max(160.0);
+    let window_w = (spec.width * 0.66)
+        .floor()
+        .max(120.0)
+        .min((spec.width - 36.0).max(40.0));
     let bg = palette_color(pal, "background", light);
     let accent = palette_color(pal, "accent", light);
     let monogram = el()
@@ -281,19 +284,33 @@ fn render_swatch_strip(entry: &ThemeCatalogEntry, spec: SwatchStripSpec<'_>) -> 
     strip
 }
 
-fn poster_ansi_bars(entry: &ThemeCatalogEntry, corner_radius: f32) -> El {
+fn scaled_strip_dims(avail_w: f32, count: usize, max_w: f32, max_gap: f32) -> (f32, f32) {
+    let count_f = count.max(1) as f32;
+    let gaps = (count.saturating_sub(1)) as f32;
+    let natural = count_f * max_w + gaps * max_gap;
+    if natural <= avail_w || avail_w <= 0.0 {
+        return (max_w, max_gap);
+    }
+    let gap = (max_gap * (avail_w / natural)).max(2.0);
+    let item_w = ((avail_w - gaps * gap) / count_f).floor().max(4.0);
+    (item_w, gap)
+}
+
+fn poster_ansi_bars(entry: &ThemeCatalogEntry, spec: &PosterSpec) -> El {
+    const KEYS: [&str; 7] = [
+        "accent", "red", "orange", "yellow", "green", "cyan", "magenta",
+    ];
+    let (width, gap) = scaled_strip_dims((spec.width - 36.0).max(28.0), KEYS.len(), 28.0, 8.0);
     render_swatch_strip(
         entry,
         SwatchStripSpec {
             row_key: format!("theme-poster-bars:{}", entry.slug),
             item_prefix: "theme-poster-bar",
-            keys: &[
-                "accent", "red", "orange", "yellow", "green", "cyan", "magenta",
-            ],
-            width: 28.0,
+            keys: &KEYS,
+            width,
             height: 9.0,
-            gap: 8.0,
-            radius: resolve_radius(corner_radius, 4.0),
+            gap,
+            radius: resolve_radius(spec.corner_radius, 4.0),
             border_alpha: 0x22,
         },
     )
@@ -314,7 +331,7 @@ fn render_palette_poster(entry: &ThemeCatalogEntry, look: &KylverLook, spec: &Po
         .linear_gradient(135.0_f32.to_radians(), [(0.0, bg), (1.0, lighter)])
         .child(poster_mini_bar(entry, spec))
         .child(poster_mini_window(entry, look, spec))
-        .child(poster_ansi_bars(entry, spec.corner_radius))
+        .child(poster_ansi_bars(entry, spec))
 }
 
 fn resolve_preview_source<'a>(
@@ -469,25 +486,27 @@ fn render_card_media(
 }
 
 fn render_footer_swatches(entry: &ThemeCatalogEntry, ctx: &ThemeCardCtx<'_>, swatch_h: f32) -> El {
+    const KEYS: [&str; 9] = [
+        "background",
+        "lighter_background",
+        "foreground",
+        "accent",
+        "red",
+        "yellow",
+        "green",
+        "cyan",
+        "magenta",
+    ];
+    let (width, gap) = scaled_strip_dims((ctx.hero_w - 36.0).max(36.0), KEYS.len(), 22.0, 6.0);
     render_swatch_strip(
         entry,
         SwatchStripSpec {
             row_key: format!("theme-swatches:{}", entry.slug),
             item_prefix: "theme-swatch",
-            keys: &[
-                "background",
-                "lighter_background",
-                "foreground",
-                "accent",
-                "red",
-                "yellow",
-                "green",
-                "cyan",
-                "magenta",
-            ],
-            width: 22.0,
+            keys: &KEYS,
+            width,
             height: swatch_h,
-            gap: 6.0,
+            gap,
             radius: resolve_radius(ctx.corner_radius, 4.0),
             border_alpha: 0x28,
         },

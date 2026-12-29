@@ -9,7 +9,16 @@ use kylver_tokens::WallpaperMode;
 
 use crate::picker_common::{
     CarouselDrag, LARGE_IMAGE_BYTES, PREFETCH_MAX_PX, PREFETCH_RADIUS, carousel_drag_target,
+    sanitize_local_image_path,
 };
+
+fn mode_sort_key(mode: WallpaperMode) -> u8 {
+    match mode {
+        WallpaperMode::Same => 0,
+        WallpaperMode::PerMonitor => 1,
+        WallpaperMode::Span => 2,
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WallpaperRevertSnapshot {
@@ -34,6 +43,12 @@ pub enum WallpaperPickerAction {
     End,
     ApplySelected {
         keep_open: bool,
+    },
+    ApplySucceeded {
+        keep_open: bool,
+    },
+    ApplyFailed {
+        error: String,
     },
     ClickCard(usize),
     Wheel(isize),
@@ -84,6 +99,12 @@ pub enum WallpaperPickerEffect {
         output: Option<String>,
         mode: Option<WallpaperMode>,
     },
+    ApplyWallpaper {
+        path: String,
+        output: Option<String>,
+        mode: Option<WallpaperMode>,
+        keep_open: bool,
+    },
     ClearWallpaper {
         output: Option<String>,
     },
@@ -109,7 +130,9 @@ pub struct WallpaperPickerState {
     pub last_hero_w: f32,
     pub diffuse_backdrop: bool,
     pub live_preview_on_navigate: bool,
-    pub preview_revert: Option<WallpaperRevertSnapshot>,
+    pub preview_reverts: BTreeMap<(u8, Option<String>), WallpaperRevertSnapshot>,
+    pub original_mode: Option<WallpaperMode>,
+    pub last_error: Option<String>,
     pub allow_direct_fallback: HashSet<String>,
     pub opened: bool,
     pub mode: WallpaperMode,
@@ -136,7 +159,9 @@ impl Default for WallpaperPickerState {
             last_hero_w: 640.0,
             diffuse_backdrop: true,
             live_preview_on_navigate: true,
-            preview_revert: None,
+            preview_reverts: BTreeMap::new(),
+            original_mode: None,
+            last_error: None,
             allow_direct_fallback: HashSet::new(),
             opened: false,
             mode: WallpaperMode::Same,
@@ -354,6 +379,12 @@ impl WallpaperPickerState {
             WallpaperPickerAction::ApplySelected { keep_open } => {
                 self.apply_selected(keep_open, effects);
             }
+            WallpaperPickerAction::ApplySucceeded { keep_open } => {
+                self.on_apply_succeeded(keep_open, effects);
+            }
+            WallpaperPickerAction::ApplyFailed { ref error } => {
+                self.last_error = Some(error.clone());
+            }
             WallpaperPickerAction::Home | WallpaperPickerAction::End => {}
             _ => return false,
         }
@@ -386,6 +417,9 @@ impl WallpaperPickerState {
     ) {
         match action {
             WallpaperPickerAction::SetMode(mode) => {
+                if self.original_mode.is_none() && self.mode != mode {
+                    self.original_mode = Some(self.mode);
+                }
                 self.mode = mode;
                 effects.push(WallpaperPickerEffect::SetMode(mode));
                 effects.push(WallpaperPickerEffect::RefreshOutputs);
@@ -432,9 +466,15 @@ impl WallpaperPickerState {
     }
 
     fn on_thumbnail_ready(&mut self, source_path: &str, thumbnail_path: &str) {
+        let Some(safe_source) = sanitize_local_image_path(Some(source_path)) else {
+            return;
+        };
+        let Some(safe_thumb) = sanitize_local_image_path(Some(thumbnail_path)) else {
+            return;
+        };
         for entry in &mut self.wallpapers {
-            if entry.path == source_path {
-                entry.thumbnail_path = Some(thumbnail_path.to_owned());
+            if entry.path == safe_source {
+                entry.thumbnail_path = Some(safe_thumb.to_owned());
             }
         }
     }
@@ -480,7 +520,9 @@ impl WallpaperPickerState {
         self.opened = true;
         self.allow_direct_fallback.clear();
         self.drag_start_index = None;
-        self.preview_revert = None;
+        self.preview_reverts.clear();
+        self.original_mode = None;
+        self.last_error = None;
         let (target, fallback) = self.resolve_initial_target(opened_monitor);
         self.target_output = target;
         self.fallback_output = fallback;
@@ -495,63 +537,93 @@ impl WallpaperPickerState {
         if reason != "apply" {
             self.revert_preview(effects);
         } else {
-            self.preview_revert = None;
+            self.preview_reverts.clear();
+            self.original_mode = None;
         }
     }
 
     fn capture_revert_if_needed(&mut self) {
-        if self.preview_revert.is_some() {
-            return;
-        }
-        let (_, current_path) = self.target_wallpaper();
         let output = (self.mode == WallpaperMode::PerMonitor)
             .then(|| concrete_target(self.target_output.as_deref()).map(str::to_owned))
             .flatten();
-        self.preview_revert = Some(WallpaperRevertSnapshot {
-            path: current_path.map(str::to_owned),
-            output,
-            mode: self.mode,
-        });
+        let key = (mode_sort_key(self.mode), output.clone());
+        if self.preview_reverts.contains_key(&key) {
+            return;
+        }
+        let (_, current_path) = self.target_wallpaper();
+        self.preview_reverts.insert(
+            key,
+            WallpaperRevertSnapshot {
+                path: current_path.map(str::to_owned),
+                output,
+                mode: self.mode,
+            },
+        );
     }
 
     fn revert_preview(&mut self, effects: &mut Vec<WallpaperPickerEffect>) {
-        let Some(snapshot) = self.preview_revert.take() else {
-            return;
-        };
-        let effect = match snapshot.path {
-            Some(path) => WallpaperPickerEffect::SetWallpaper {
-                path,
-                output: snapshot.output,
-                mode: (snapshot.mode != WallpaperMode::Same).then_some(snapshot.mode),
-            },
-            None => WallpaperPickerEffect::ClearWallpaper {
-                output: snapshot.output,
-            },
-        };
-        effects.push(effect);
+        let snapshots: Vec<WallpaperRevertSnapshot> =
+            self.preview_reverts.values().cloned().collect();
+        self.preview_reverts.clear();
+        for snapshot in snapshots {
+            let effect = match snapshot.path {
+                Some(path) => WallpaperPickerEffect::SetWallpaper {
+                    path,
+                    output: snapshot.output,
+                    mode: (snapshot.mode != WallpaperMode::Same).then_some(snapshot.mode),
+                },
+                None => WallpaperPickerEffect::ClearWallpaper {
+                    output: snapshot.output,
+                },
+            };
+            effects.push(effect);
+        }
+        if let Some(orig_mode) = self.original_mode.take()
+            && orig_mode != self.mode
+        {
+            self.mode = orig_mode;
+            effects.push(WallpaperPickerEffect::SetMode(orig_mode));
+            effects.push(WallpaperPickerEffect::RefreshOutputs);
+        }
     }
 
-    fn emit_apply_current(&self, effects: &mut Vec<WallpaperPickerEffect>) {
-        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
-            return;
-        };
-        let (output, mode) = match self.mode {
+    fn current_apply_target(&self) -> (Option<String>, Option<WallpaperMode>) {
+        match self.mode {
             WallpaperMode::PerMonitor => (
                 concrete_target(self.target_output.as_deref()).map(str::to_owned),
                 Some(WallpaperMode::PerMonitor),
             ),
             WallpaperMode::Span => (None, Some(WallpaperMode::Span)),
             WallpaperMode::Same => (None, None),
+        }
+    }
+
+    fn emit_apply_current(&self, effects: &mut Vec<WallpaperPickerEffect>) {
+        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
+            return;
         };
+        let (output, mode) = self.current_apply_target();
         effects.push(WallpaperPickerEffect::SetWallpaper { path, output, mode });
     }
 
     fn apply_selected(&mut self, keep_open: bool, effects: &mut Vec<WallpaperPickerEffect>) {
-        if self.current_entry().is_none() {
+        let Some(path) = self.current_entry().map(|e| e.path.clone()) else {
             return;
-        }
-        self.preview_revert = None;
-        self.emit_apply_current(effects);
+        };
+        self.last_error = None;
+        let (output, mode) = self.current_apply_target();
+        effects.push(WallpaperPickerEffect::ApplyWallpaper {
+            path,
+            output,
+            mode,
+            keep_open,
+        });
+    }
+
+    fn on_apply_succeeded(&mut self, keep_open: bool, effects: &mut Vec<WallpaperPickerEffect>) {
+        self.preview_reverts.clear();
+        self.original_mode = None;
+        self.last_error = None;
         if keep_open {
             effects.push(WallpaperPickerEffect::RefreshOutputs);
         } else {
@@ -684,11 +756,11 @@ impl WallpaperPickerState {
             let Some(entry) = self.wallpapers.get(idx) else {
                 continue;
             };
-            if entry.path.is_empty() {
+            let Some(safe_path) = sanitize_local_image_path(Some(&entry.path)) else {
                 continue;
-            }
-            if seen.insert(entry.path.as_str()) {
-                paths.push(PathBuf::from(&entry.path));
+            };
+            if seen.insert(safe_path) {
+                paths.push(PathBuf::from(safe_path));
                 needs_fallback |= entry_needs_fallback(entry, &self.allow_direct_fallback);
             }
         }

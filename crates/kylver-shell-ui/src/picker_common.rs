@@ -179,6 +179,7 @@ fn has_invalid_path_byte(byte: u8) -> bool {
 
 #[must_use]
 pub(crate) fn sanitize_local_image_path(raw: Option<&str>) -> Option<&str> {
+    // Lexical check preserves valid user symlinks inside allowed wallpaper/theme directories.
     let path = raw?;
     if !has_valid_image_prefix(path) {
         return None;

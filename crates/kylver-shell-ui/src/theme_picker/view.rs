@@ -504,13 +504,14 @@ fn render_footer_hints(state: &ThemePickerState, metrics: &Metrics, vctx: &ViewC
         },
         vctx,
     );
-    row()
+    let mut hints = row()
         .key("theme-footer-hints")
         .size(metrics.inner_w, metrics.footer_h)
         .items_center()
         .justify_between()
-        .gap(12.0)
-        .child(hint_group(
+        .gap(if metrics.inner_w < 380.0 { 6.0 } else { 12.0 });
+    if metrics.inner_w >= 380.0 {
+        hints = hints.child(hint_group(
             HintGroupSpec {
                 key: "theme-hint-browse",
                 label: "Browse",
@@ -518,7 +519,9 @@ fn render_footer_hints(state: &ThemePickerState, metrics: &Metrics, vctx: &ViewC
             },
             browse_caps,
             vctx.look,
-        ))
+        ));
+    }
+    hints
         .child(hint_group(
             HintGroupSpec {
                 key: "theme-hint-apply",
@@ -722,6 +725,7 @@ fn render_delete_confirm(
         .border(1.0, look.border_base)
         .radius(resolve_radius(vctx.corner_radius, 12.0))
         .paint_order(200)
+        .on_press(|_: &mut ComponentHost| {})
         .child(
             text(format!("Remove \"{}\"?", target.name))
                 .key("theme-delete-title")
@@ -748,12 +752,24 @@ fn build_carousel_stage(state: &ThemePickerState, metrics: &Metrics, vctx: &View
     };
     let fade = 40.0_f32.min(((metrics.stage_w - metrics.hero_w) * 0.5).floor().max(0.0));
     let wheel_dispatch = Arc::clone(&vctx.dispatch);
+    let drag_dispatch = Arc::clone(&vctx.dispatch);
     let mut stage = el()
         .key("theme-carousel-stage")
         .size(metrics.stage_w, metrics.stage_h)
         .clip_rounded(0.0)
         .clip_fade(fade, 0.0, fade, 0.0)
         .paint_order(10)
+        .on_drag(
+            move |host: &mut ComponentHost, drag: &mut rune::Drag, _tx: &mut rune::Tx| {
+                let action = match drag.phase {
+                    rune::Phase::Down => ThemePickerAction::DragDown,
+                    rune::Phase::Move => ThemePickerAction::DragMove(drag.dx),
+                    rune::Phase::Up => ThemePickerAction::DragUp { cancelled: false },
+                };
+                drag_dispatch(action, host);
+                host.dispatch(ShellAction::RequestRedraw);
+            },
+        )
         .on_wheel(
             move |host: &mut ComponentHost, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
                 let dir = wheel_direction(&ev);
@@ -886,12 +902,17 @@ pub(super) fn render_theme_picker(vctx: &ViewCtx<'_>) -> El {
         .center()
         .child(apply_panel_surface_effects(layout, vctx.look));
     if let Some(target) = state.confirm_delete.as_ref() {
+        let dismiss_dispatch = Arc::clone(&vctx.dispatch);
         root = root.child(
             el().key("theme-delete-overlay")
-                .absolute(0.0, 0.0)
-                .size(metrics.panel_w, metrics.stage_h)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(resolve_radius(vctx.corner_radius, 14.0))
+                .fill(vctx.look.fill.panel_scrim)
                 .center()
                 .paint_order(190)
+                .on_press(move |host: &mut ComponentHost| {
+                    dismiss_dispatch(ThemePickerAction::ConfirmDeleteCancel, host);
+                })
                 .child(render_delete_confirm(target, state.confirm_choice, vctx)),
         );
     }

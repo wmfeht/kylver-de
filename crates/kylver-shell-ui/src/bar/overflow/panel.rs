@@ -215,16 +215,29 @@ fn overflow_row_content(
         None => content.child(spacer()),
     };
 
-    match item.action {
+    overflow_trailing_indicator(content, item.action, look, scale)
+}
+
+fn overflow_trailing_indicator(
+    content: El,
+    action: OverflowActionKind,
+    look: &KylverLook,
+    scale: f32,
+) -> El {
+    match action {
         OverflowActionKind::StopRecording => content.child(
             text("Stop")
                 .font(TextStyle::new(11.0 * scale, 600.0))
                 .color(look.text_strong),
         ),
         OverflowActionKind::ReadOnly => content.child(el().w(13.0 * scale)),
-        OverflowActionKind::OpenPanel | OverflowActionKind::ToggleStayAwake => content.child(
-            icon_el(IconName::ChevronRight, 13.0 * scale, look.text_base),
-        ),
+        OverflowActionKind::OpenPanel
+        | OverflowActionKind::OpenModal
+        | OverflowActionKind::ToggleStayAwake => content.child(icon_el(
+            IconName::ChevronRight,
+            13.0 * scale,
+            look.text_base,
+        )),
     }
 }
 
@@ -407,6 +420,13 @@ fn activate_overflow_item(
 ) {
     match action {
         OverflowActionKind::ReadOnly => {}
+        OverflowActionKind::OpenModal => {
+            host.dispatcher.dispatch(ShellAction::DismissPopout);
+            host.dispatcher.dispatch(ShellAction::open_modal_with_args(
+                ext_id,
+                serde_json::json!({}),
+            ));
+        }
         OverflowActionKind::ToggleStayAwake => {
             dispatch_ext_action(&host.extensions, ext_id, "toggle");
             host.dispatcher.dispatch(ShellAction::DismissPopout);

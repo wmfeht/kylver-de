@@ -9,7 +9,7 @@ use super::state::WallpaperPickerState;
 use crate::luau_renderer::{ScaledImagePool, ScaledImageStatus};
 use crate::picker_common::{
     CardScrim, CardTransform, FontSpec, LARGE_IMAGE_BYTES, body_font, card_inactive_shadow,
-    card_motion, card_scrim_opacity, pill_radius, resolve_radius,
+    card_motion, card_scrim_opacity, pill_radius, resolve_radius, sanitize_local_image_path,
 };
 
 pub(super) struct WallpaperCardCtx<'a> {
@@ -54,18 +54,19 @@ pub(super) fn entry_description(desc: CardDescription<'_>) -> String {
     )
 }
 
-fn resolve_image_source<'a>(
+pub(super) fn resolve_image_source<'a>(
     state: &WallpaperPickerState,
     entry: &'a WallpaperCatalogEntry,
 ) -> Option<&'a str> {
-    if let Some(thumb) = entry.thumbnail_path.as_deref().filter(|t| !t.is_empty()) {
+    if let Some(thumb) = sanitize_local_image_path(entry.thumbnail_path.as_deref()) {
         return Some(thumb);
     }
     if entry.is_video {
         return None;
     }
+    let path = sanitize_local_image_path(Some(&entry.path))?;
     let small_enough = entry.file_size.is_none_or(|s| s <= LARGE_IMAGE_BYTES);
-    (small_enough || state.allow_direct_fallback.contains(&entry.path)).then_some(&entry.path)
+    (small_enough || state.allow_direct_fallback.contains(path)).then_some(path)
 }
 
 fn render_card_media(

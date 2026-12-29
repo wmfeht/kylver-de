@@ -162,7 +162,15 @@ impl HostSetup {
 
     fn load_extensions(&self) -> Extensions {
         let Some((bundled_dir, user_dir)) = self.extension_dirs() else {
-            return Extensions::default();
+            let empty_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+                Arc::new(kylver_luau::NoopHostBridge),
+                None,
+                None,
+            )));
+            return Extensions {
+                modal: Some(self.build_luau_modal(&empty_mgr)),
+                ..Extensions::default()
+            };
         };
         let is_live = matches!(self.config.mode, HarnessMode::Live);
         let real_bridge = Arc::new(
@@ -190,7 +198,8 @@ impl HostSetup {
             self.dispatcher.clone(),
         )
         .with_output_local_layout()
-        .with_popups(Arc::clone(&self.popups));
+        .with_popups(Arc::clone(&self.popups))
+        .with_active_modal(self.active_modal.clone());
         let overflow = composer.overflow_registry();
         let right_indicators = Some(composer.right_indicators_hook_for::<ComponentHost>());
         let status_bar = Some(self.build_luau_status_bar(composer));

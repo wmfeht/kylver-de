@@ -171,8 +171,10 @@ fn revert_theme_on_outside_click(
         return;
     };
     for eff in effects {
-        if let ThemePickerEffect::PreviewColors(None) = eff {
-            let _ = hub.preview_theme_preset(None);
+        if let ThemePickerEffect::PreviewColors(None) = eff
+            && let Err(err) = hub.preview_theme_preset(None)
+        {
+            tracing::warn!(error = %err, "theme picker outside-click revert failed");
         }
     }
 }
@@ -203,13 +205,27 @@ fn apply_wallpaper_revert_effect(
 ) {
     match eff {
         WallpaperPickerEffect::SetWallpaper { path, output, mode } => {
-            let _ = hub.set_wallpaper_targeted(&path, None, output.as_deref(), mode);
-            host.dispatch(ShellAction::ReloadTheme);
+            match hub.set_wallpaper_targeted(&path, None, output.as_deref(), mode) {
+                Ok(_) => host.dispatch(ShellAction::ReloadTheme),
+                Err(err) => {
+                    tracing::warn!(error = %err, "wallpaper picker outside-click revert failed");
+                }
+            }
         }
         WallpaperPickerEffect::ClearWallpaper { output } => {
-            let _ = hub.clear_wallpaper_targeted(output.as_deref());
-            host.dispatch(ShellAction::ReloadTheme);
+            match hub.clear_wallpaper_targeted(output.as_deref()) {
+                Ok(_) => host.dispatch(ShellAction::ReloadTheme),
+                Err(err) => {
+                    tracing::warn!(error = %err, "wallpaper picker outside-click clear failed");
+                }
+            }
         }
+        WallpaperPickerEffect::SetMode(mode) => match hub.set_wallpaper_mode(mode) {
+            Ok(_) => host.dispatch(ShellAction::ReloadTheme),
+            Err(err) => {
+                tracing::warn!(error = %err, "wallpaper picker outside-click mode revert failed");
+            }
+        },
         _ => {}
     }
 }

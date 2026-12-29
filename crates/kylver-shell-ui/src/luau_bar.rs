@@ -49,6 +49,7 @@ pub struct LuauBarExtensions {
     bar_meta_cache: Arc<Mutex<Vec<CachedBarExtMeta>>>,
     bar_anchors: Arc<BarAnchorRegistry>,
     popups: Arc<Mutex<Option<Arc<Mutex<PopupCoordinator>>>>>,
+    active_modal: Arc<Mutex<Option<kylver_shell_core::ActiveModalState>>>,
     overflow: BarOverflowRegistry,
     layout_state: Arc<Mutex<LayoutPlanState>>,
     tooltip_anchors: Arc<TooltipAnchorCache>,
@@ -84,6 +85,7 @@ impl LuauBarExtensions {
             bar_meta_cache: Arc::new(Mutex::new(Vec::new())),
             bar_anchors,
             popups: Arc::new(Mutex::new(None)),
+            active_modal: Arc::new(Mutex::new(None)),
             overflow: BarOverflowRegistry::new(),
             layout_state: Arc::new(Mutex::new(LayoutPlanState::default())),
             tooltip_anchors: Arc::new(TooltipAnchorCache::for_bar(dispatcher.clone())),
@@ -104,6 +106,24 @@ impl LuauBarExtensions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(popups);
         self
+    }
+
+    #[must_use]
+    pub fn with_active_modal(self, active_modal: kylver_shell_core::ActiveModalState) -> Self {
+        *self
+            .active_modal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active_modal);
+        self
+    }
+
+    pub(crate) fn is_theme_picker_open(&self) -> bool {
+        self.active_modal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(kylver_shell_core::ActiveModalState::get)
+            .is_some_and(|m| m.ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID)
     }
 
     #[must_use]
@@ -462,7 +482,7 @@ impl SectionRender<'_> {
                 self.ctx,
                 self.look,
                 self.edge.is_vertical(),
-                false,
+                self.composer.is_theme_picker_open(),
             );
             return Some(self.anchor::<S>(ext_id, order_idx, rendered));
         }

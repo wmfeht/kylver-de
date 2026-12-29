@@ -122,12 +122,19 @@ fn live_preview_disabled_does_not_apply_until_enter() {
     );
 
     let eff = state.reduce(WallpaperPickerAction::ApplySelected { keep_open: false });
-    assert!(eff.contains(&WallpaperPickerEffect::SetWallpaper {
+    assert!(eff.contains(&WallpaperPickerEffect::ApplyWallpaper {
         path: "/nonexistent/wp-4.png".to_owned(),
         output: None,
         mode: None,
+        keep_open: false,
     }));
-    assert!(eff.contains(&WallpaperPickerEffect::CloseModal { reason: "apply" }));
+    assert!(
+        !eff.iter()
+            .any(|e| matches!(e, WallpaperPickerEffect::CloseModal { .. }))
+    );
+
+    let ok_eff = state.reduce(WallpaperPickerAction::ApplySucceeded { keep_open: false });
+    assert!(ok_eff.contains(&WallpaperPickerEffect::CloseModal { reason: "apply" }));
 }
 
 #[test]
@@ -161,12 +168,14 @@ fn per_monitor_resolves_mirrored_output_and_targets_apply() {
     assert_eq!(state.selected, 1);
 
     let eff = state.reduce(WallpaperPickerAction::ApplySelected { keep_open: true });
-    assert!(eff.contains(&WallpaperPickerEffect::SetWallpaper {
+    assert!(eff.contains(&WallpaperPickerEffect::ApplyWallpaper {
         path: "/nonexistent/wp-2.png".to_owned(),
         output: Some("DP-1".to_owned()),
         mode: Some(WallpaperMode::PerMonitor),
+        keep_open: true,
     }));
-    assert!(eff.contains(&WallpaperPickerEffect::RefreshOutputs));
+    let ok_eff = state.reduce(WallpaperPickerAction::ApplySucceeded { keep_open: true });
+    assert!(ok_eff.contains(&WallpaperPickerEffect::RefreshOutputs));
 }
 
 #[test]
@@ -198,4 +207,122 @@ fn overlay_renders_empty_and_populated_and_handles_keys() {
         mods: rune::Mods::default(),
     }));
     let _populated = overlay.render(&ctx, &look);
+}
+
+#[test]
+fn multi_target_preview_reverts_every_touched_output_and_mode() {
+    let mut state = populated_state(true, true);
+    let _ = state.reduce(WallpaperPickerAction::SyncOutputs {
+        available: true,
+        mode: Some(WallpaperMode::PerMonitor),
+        outputs: vec![
+            WallpaperOutputTarget {
+                name: "DP-1".to_owned(),
+                wallpaper: Some("/nonexistent/wp-1.png".to_owned()),
+                source: "override".to_owned(),
+            },
+            WallpaperOutputTarget {
+                name: "DP-2".to_owned(),
+                wallpaper: Some("/nonexistent/wp-2.png".to_owned()),
+                source: "override".to_owned(),
+            },
+        ],
+        mirrored: BTreeMap::new(),
+        default_wallpaper: Some("/nonexistent/wp-1.png".to_owned()),
+        span_wallpaper: None,
+    });
+    let _ = state.reduce(WallpaperPickerAction::Open {
+        opened_monitor: Some("DP-1".to_owned()),
+    });
+    let _ = state.reduce(WallpaperPickerAction::Step(2));
+    let _ = state.reduce(WallpaperPickerAction::SetTargetOutput("DP-2".to_owned()));
+    let _ = state.reduce(WallpaperPickerAction::SelectIndex(3));
+    let _ = state.reduce(WallpaperPickerAction::SetMode(WallpaperMode::Span));
+    let _ = state.reduce(WallpaperPickerAction::SelectIndex(0));
+
+    let eff = state.reduce(WallpaperPickerAction::Escape);
+    assert!(eff.contains(&WallpaperPickerEffect::SetWallpaper {
+        path: "/nonexistent/wp-1.png".to_owned(),
+        output: Some("DP-1".to_owned()),
+        mode: Some(WallpaperMode::PerMonitor),
+    }));
+    assert!(eff.contains(&WallpaperPickerEffect::SetWallpaper {
+        path: "/nonexistent/wp-2.png".to_owned(),
+        output: Some("DP-2".to_owned()),
+        mode: Some(WallpaperMode::PerMonitor),
+    }));
+    assert!(eff.contains(&WallpaperPickerEffect::SetMode(WallpaperMode::PerMonitor)));
+}
+
+#[test]
+fn failed_apply_keeps_modal_open_and_preserves_preview_revert() {
+    let mut state = populated_state(true, true);
+    let _ = state.reduce(WallpaperPickerAction::SyncOutputs {
+        available: true,
+        mode: Some(WallpaperMode::Same),
+        outputs: vec![],
+        mirrored: BTreeMap::new(),
+        default_wallpaper: Some("/nonexistent/wp-3.png".to_owned()),
+        span_wallpaper: None,
+    });
+    let _ = state.reduce(WallpaperPickerAction::Step(1));
+    let apply_eff = state.reduce(WallpaperPickerAction::ApplySelected { keep_open: false });
+    assert!(apply_eff.iter().any(|e| matches!(
+        e,
+        WallpaperPickerEffect::ApplyWallpaper {
+            keep_open: false,
+            ..
+        }
+    )));
+    assert!(state.opened);
+    assert!(!state.preview_reverts.is_empty());
+
+    let _ = state.reduce(WallpaperPickerAction::ApplyFailed {
+        error: "disk full".to_owned(),
+    });
+    assert!(state.opened);
+    assert_eq!(state.last_error.as_deref(), Some("disk full"));
+
+    let esc_eff = state.reduce(WallpaperPickerAction::Escape);
+    assert!(esc_eff.contains(&WallpaperPickerEffect::SetWallpaper {
+        path: "/nonexistent/wp-3.png".to_owned(),
+        output: None,
+        mode: None,
+    }));
+}
+
+#[test]
+fn unsafe_wallpaper_paths_rejected_across_thumb_prefetch_and_resolve() {
+    let mut state = WallpaperPickerState::default();
+    let bad_entry = WallpaperCatalogEntry {
+        path: "relative/../../etc/passwd".to_owned(),
+        thumbnail_path: Some("file:///etc/passwd".to_owned()),
+        ..sample_wp(9, false)
+    };
+    let good_entry = sample_wp(1, false);
+    let eff = state.reduce(WallpaperPickerAction::SyncWallpapers(vec![
+        bad_entry.clone(),
+        good_entry.clone(),
+    ]));
+    assert!(crate::wallpaper_picker::card::resolve_image_source(&state, &bad_entry).is_none());
+    let _ = state.reduce(WallpaperPickerAction::ThumbnailReady {
+        source_path: "/nonexistent/wp-1.png".to_owned(),
+        thumbnail_path: "../escape.png".to_owned(),
+    });
+    assert!(state.wallpapers[1].thumbnail_path.is_none());
+    let _ = state.reduce(WallpaperPickerAction::Open {
+        opened_monitor: None,
+    });
+    let open_eff = state.reduce(WallpaperPickerAction::SelectIndex(0));
+    for list in [eff, open_eff] {
+        for e in list {
+            if let WallpaperPickerEffect::PrefetchThumbnails { paths, .. } = e {
+                assert!(paths.iter().all(|p| !p.to_string_lossy().contains("..")));
+            }
+        }
+    }
+    assert_eq!(
+        crate::wallpaper_picker::card::resolve_image_source(&state, &good_entry),
+        Some("/nonexistent/wp-1.png")
+    );
 }

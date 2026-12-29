@@ -994,6 +994,138 @@ fn reopening_same_modal_on_another_monitor_snaps_centered_on_first_frame() {
     hub.stop();
 }
 
+fn make_test_theme_entry(
+    slug: &str,
+    name: &str,
+    active: bool,
+    user: bool,
+) -> kylver_services::ThemeCatalogEntry {
+    kylver_services::ThemeCatalogEntry {
+        slug: slug.to_owned(),
+        name: name.to_owned(),
+        dir: format!("/nonexistent/themes/{slug}"),
+        is_user: user,
+        is_stock: !user,
+        ownership: if user {
+            kylver_services::ThemeOwnership::Custom
+        } else {
+            kylver_services::ThemeOwnership::Stock
+        },
+        origin_stock: None,
+        cloned_from: None,
+        deletable: user,
+        is_active: active,
+        is_light: false,
+        preview_path: None,
+        preview_file_size: None,
+        thumbnail_path: None,
+        background_count: 1,
+        palette: kylver_services::ThemePaletteSummary::from_tokens(
+            &kylver_tokens::SemanticTokens::dark_default(),
+        ),
+    }
+}
+
+fn open_delete_confirm_harness(
+    hub: &ServiceHub,
+) -> (
+    ModalLayoutHarness,
+    Arc<Mutex<crate::theme_picker::ThemePickerState>>,
+) {
+    let bridge = Arc::new(PickerMockBridge::populated());
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+    assert!(mgr.discover_and_load().is_empty());
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let surface = LuauModalSurface::new(
+        Arc::new(Mutex::new(mgr)),
+        ActiveModalState::new(),
+        dispatcher.clone(),
+    );
+    let theme_state = surface.native_theme_picker.state_handle();
+    let _ = theme_state.lock().expect("theme state").reduce(
+        crate::theme_picker::ThemePickerAction::SyncThemes(vec![
+            make_test_theme_entry("nord", "Nord", true, false),
+            make_test_theme_entry("custom-test", "Custom Test", false, true),
+        ]),
+    );
+    let output = kylver_shell_core::OutputInfo::new(1, "DP-1", 1280.0, 720.0, 1.0, 60_000);
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::new(hub.snapshot()),
+        Some(output),
+        (1280.0, 720.0),
+        1.0,
+        true,
+    );
+    let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
+    harness.open_modal(&["kylver.theme-picker".into()]);
+    let _ = theme_state
+        .lock()
+        .expect("theme state")
+        .reduce(crate::theme_picker::ThemePickerAction::End);
+    let _ = theme_state
+        .lock()
+        .expect("theme state")
+        .reduce(crate::theme_picker::ThemePickerAction::RequestDelete);
+    harness.step(1.0 / 60.0);
+    harness.settle_and_step();
+    (harness, theme_state)
+}
+
+#[test]
+fn theme_delete_overlay_covers_layout_and_swallows_background_clicks() {
+    let hub = ServiceHub::offline();
+    let (mut harness, theme_state) = open_delete_confirm_harness(&hub);
+
+    let layout_rect = harness.element_rect("theme-picker-layout");
+    let overlay_rect = harness.element_rect("theme-delete-overlay");
+    assert!((overlay_rect[0] - layout_rect[0]).abs() <= 1.0);
+    assert!((overlay_rect[1] - layout_rect[1]).abs() <= 1.0);
+    assert!((overlay_rect[2] - layout_rect[2]).abs() <= 1.0);
+    assert!((overlay_rect[3] - layout_rect[3]).abs() <= 1.0);
+
+    // Clicking the scrim corner dismisses confirm without changing selection.
+    harness.click(overlay_rect[0] + 6.0, overlay_rect[1] + 6.0);
+    let st = theme_state.lock().expect("theme state");
+    assert!(st.confirm_delete.is_none());
+    assert_eq!(st.selected, 1);
+    drop(st);
+    hub.stop();
+}
+
+#[test]
+fn compact_320x240_theme_picker_keeps_footer_and_swatches_inside_bounds() {
+    let hub = ServiceHub::offline();
+    let harness = compact_picker(&hub, (320.0, 240.0), &["kylver.theme-picker".into()]);
+    let layout_rect = harness.element_rect("theme-picker-layout");
+    assert!(layout_rect[2] <= 320.0 * 0.94 + 1.0 && layout_rect[3] <= 240.0 * 0.85 + 1.0);
+    let card_rect = harness.element_rect("theme-card:gruvbox");
+    for key in ["theme-swatches:gruvbox", "theme-poster-bars:gruvbox"] {
+        let r = harness.element_rect(key);
+        assert!(
+            r[0] >= card_rect[0] - 1.0 && r[0] + r[2] <= card_rect[0] + card_rect[2] + 1.0,
+            "{key} {r:?} overflows card {card_rect:?}"
+        );
+    }
+    let footer = harness.element_rect("theme-footer-hints");
+    assert!(
+        footer[0] >= layout_rect[0] - 1.0
+            && footer[0] + footer[2] <= layout_rect[0] + layout_rect[2] + 1.0,
+        "footer {footer:?} overflows layout {layout_rect:?}"
+    );
+    assert!(
+        !harness
+            .runtime
+            .runtime()
+            .elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("theme-hint-browse") && !el.exiting),
+        "secondary Browse hint must hide at 320px width"
+    );
+    hub.stop();
+}
+
 mod carousel_dots;
 mod emojis;
 mod wallpaper;

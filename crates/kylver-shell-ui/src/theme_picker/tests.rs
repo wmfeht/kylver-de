@@ -168,10 +168,38 @@ fn apply_commits_without_revert_on_close() {
         slug: "gruvbox-dark".to_owned(),
         keep_open: false,
     }));
-    assert!(eff.contains(&ThemePickerEffect::CloseModal { reason: "apply" }));
+    assert!(
+        !eff.iter()
+            .any(|e| matches!(e, ThemePickerEffect::CloseModal { .. }))
+    );
+    assert!(state.opened);
+
+    let ok_eff = state.reduce(ThemePickerAction::ApplySucceeded {
+        slug: "gruvbox-dark".to_owned(),
+        keep_open: false,
+    });
+    assert!(ok_eff.contains(&ThemePickerEffect::CloseModal { reason: "apply" }));
+    assert!(!state.opened);
 
     let close_eff = state.reduce(ThemePickerAction::Close { reason: "apply" });
     assert!(!close_eff.contains(&ThemePickerEffect::PreviewColors(None)));
+}
+
+#[test]
+fn failed_apply_keeps_modal_open_and_preserves_preview_revert() {
+    let mut state = populated_state(true, true);
+    let _ = state.reduce(ThemePickerAction::Step(1));
+    let _ = state.reduce(ThemePickerAction::ApplySelected { keep_open: false });
+    let _ = state.reduce(ThemePickerAction::ApplyFailed {
+        error: "write denied".to_owned(),
+    });
+    assert!(state.opened);
+    assert!(state.preview_active);
+    assert_eq!(state.last_error.as_deref(), Some("write denied"));
+
+    let esc_eff = state.reduce(ThemePickerAction::Escape);
+    assert!(esc_eff.contains(&ThemePickerEffect::PreviewColors(None)));
+    assert!(esc_eff.contains(&ThemePickerEffect::CloseModal { reason: "escape" }));
 }
 
 #[test]
