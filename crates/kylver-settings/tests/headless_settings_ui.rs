@@ -224,6 +224,10 @@ fn renders_all_fifteen_pages_cpu_only_with_instances_and_r8_atlas() {
 
     // Verify PanelGlassSpec reflects transparency settings cleanly.
     let (_host, mut rt) = open_page(SettingsPage::Appearance);
+    let _ = rt.update_state(|state, _| {
+        state.set_transparency_enabled(true);
+        true
+    });
     let glass_active = rt.inspect_state(|s| s.glass_spec());
     assert!(glass_active.blur_px > 0);
     assert!(glass_active.opacity_u8 < 255);

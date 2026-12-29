@@ -4,7 +4,7 @@ use super::*;
 use kylver_shell_core::{
     BarEdge, LogicalRect, OutputInfo, RunePanelComponent, TOOLTIP_INITIAL_DELAY, TOOLTIP_OFFSET_PX,
     TOOLTIP_SURFACE_ID, TOOLTIP_WATCHDOG_INTERVAL, TooltipCommand, TooltipManager, TooltipRequest,
-    compute_request_tooltip_rect, estimate_tooltip_size,
+    TooltipStyle, compute_request_tooltip_rect, estimate_tooltip_size_with_style,
 };
 use kylver_shell_ui::bar::status_bar::embedded_shell_fonts;
 use kylver_shell_ui::{
@@ -333,7 +333,10 @@ impl TooltipHarness {
             .expect("active tooltip rect at 400ms");
         let expected_ws1_tt = compute_request_tooltip_rect(
             &ws1_req,
-            estimate_tooltip_size(&ws1_text),
+            estimate_tooltip_size_with_style(
+                &ws1_text,
+                &TooltipStyle::from_tokens(&self.snap.theme.tokens),
+            ),
             TOOLTIP_OFFSET_PX,
         );
         assert_eq!(ws1_tt_rect, expected_ws1_tt);

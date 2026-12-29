@@ -44,7 +44,7 @@ fn apply_pack_and_flags(
     shell_inherit_decorations: bool,
 ) -> ShellSnapshot {
     let payload = format!(
-        "decoration = \"{pack_id}\"\n\n[effects]\nbar_decoration_effects = {bar_decoration_effects}\nshell_inherit_decorations = {shell_inherit_decorations}\n"
+        "decoration = \"{pack_id}\"\n\n[effects]\nbar_border = true\nbar_decoration_effects = {bar_decoration_effects}\nshell_inherit_decorations = {shell_inherit_decorations}\n"
     );
     hub.apply_theme_toml(&payload).expect("apply theme toml");
     hub.snapshot()

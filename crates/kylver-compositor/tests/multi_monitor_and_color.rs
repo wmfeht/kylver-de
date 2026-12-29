@@ -523,6 +523,15 @@ fn stage_b_llvmpipe_rotated_scaled_blur_and_shader_ctm_pixels() {
     //   px = ly * 1.5
     //   py = 720 - lx * 1.5
     let (mut display, mut state, _tmp) = create_headless_compositor(Size::new(960, 720), "test5");
+    let _ = state
+        .theme_store
+        .apply_override(&kylver_tokens::ThemeOverride {
+            transparency: Some(kylver_tokens::TransparencyOverride {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
     let output_id = configure_portrait(&mut state);
     // 1. Connect a Wayland app client with two floating windows in portrait logical 480x640 space:
     //    - Top window:    logical (20, 20, 440, 260)  cool blue-white RGBA [200, 210, 255, 255]

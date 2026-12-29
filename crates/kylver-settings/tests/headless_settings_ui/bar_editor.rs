@@ -213,7 +213,9 @@ fn bar_preview_overflow_order_leading_edge_and_centered_clock() {
     );
     assert_preview_chip_a11y(&mut wide);
 
-    let (_host, state) = page_state(SettingsPage::Bar);
+    let (_host, mut state) = page_state(SettingsPage::Bar);
+    state.theme_snapshot.tokens.typography.sans = "Inter".to_owned();
+    state.rebuild_look();
     let mut default_rt =
         CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (960.0, 720.0), 1.0)
             .expect("create default 960x720 bar panel");
@@ -265,9 +267,7 @@ fn bar_preview_overflow_order_leading_edge_and_centered_clock() {
 }
 
 fn assert_eviction_order_at_880() {
-    let (_host, state) = page_state(SettingsPage::Bar);
-    let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (880.0, 900.0), 1.0)
-        .expect("create 880x900 bar panel");
+    let mut rt = bar_panel_with_font((880.0, 900.0), "Inter");
     step_expect_frame(&mut rt, "880x900 overflow order");
     assert_absent(
         &mut rt,
