@@ -186,6 +186,15 @@ struct BucketedSurface {
     target_height: u32,
 }
 
+fn create_decoration_renderer(device: &wgpu::Device) -> Result<Renderer, GpuError> {
+    let mut renderer =
+        Renderer::try_new(device, OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?;
+    // Disable Rune's default 8-bit TPDF dithering so stretched 9-slice shadow spans stay uniform
+    // and monotonic; compositor output encoding applies final display dithering.
+    renderer.set_dither(false);
+    Ok(renderer)
+}
+
 pub struct DecorationRenderHost {
     renderer: Renderer,
     glyph_sync: LocalAtlasSync,
@@ -241,8 +250,7 @@ impl DecorationRenderHost {
         ctx: &VulkanHostContext,
         target_mode: PanelTargetMode,
     ) -> Result<Self, GpuError> {
-        let renderer =
-            Renderer::try_new(ctx.device(), OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?;
+        let renderer = create_decoration_renderer(ctx.device())?;
         let gradient_pipeline = GradientRingPipeline::new(ctx.device())?;
         Ok(Self {
             renderer,
@@ -667,8 +675,7 @@ impl DecorationRenderHost {
             window_surfaces = self.window_surfaces.len(),
             "rebuilding DecorationRenderHost after GPU_LOST"
         );
-        let next_renderer =
-            Renderer::try_new(ctx.device(), OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?;
+        let next_renderer = create_decoration_renderer(ctx.device())?;
         let next_gradient_pipeline = GradientRingPipeline::new(ctx.device())?;
         self.clear();
         self.renderer = next_renderer;

@@ -146,6 +146,7 @@ mod tests {
     mod decorations;
     mod panel;
     mod panel_host;
+    mod shadows;
 
     use std::mem::size_of;
 
