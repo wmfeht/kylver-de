@@ -81,6 +81,7 @@ pub(crate) const fn adaptive_poll_interval(
         | SettingsPage::Bar
         | SettingsPage::Launcher
         | SettingsPage::Notifications
+        | SettingsPage::WindowStyles
         | SettingsPage::Windows
         | SettingsPage::Keybinds
         | SettingsPage::Extensions

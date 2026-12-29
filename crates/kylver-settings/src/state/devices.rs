@@ -79,6 +79,7 @@ impl SettingsState {
             | SettingsPage::Bar
             | SettingsPage::Launcher
             | SettingsPage::Notifications
+            | SettingsPage::WindowStyles
             | SettingsPage::Windows
             | SettingsPage::Keybinds
             | SettingsPage::Extensions

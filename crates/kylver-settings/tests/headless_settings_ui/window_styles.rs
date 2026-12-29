@@ -26,28 +26,35 @@ fn step(rt: &mut Panel) {
     step_expect_frame(rt, "window_styles");
 }
 
+fn assert_cross_link_opens_window_styles(rt: &mut Panel) {
+    let cross_link_keys = [
+        "windows-styles-section",
+        "settings-row-windows-window-styles",
+        "windows-open-window-styles",
+    ];
+    assert!(cross_link_keys.iter().all(|k| has_key(rt, k)));
+    assert!(has_text_containing(rt, "Theme defaults"));
+    super::click_control(rt, "windows-open-window-styles", "open window styles");
+    step(rt);
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::WindowStyles);
+    let page_keys = [
+        "window-styles-header-theme",
+        "window-styles-states-section",
+        "window-styles-preview-strip",
+        "window-styles-border-card",
+        "window-styles-glow-card",
+        "window-styles-shadow-card",
+    ];
+    assert!(page_keys.iter().all(|k| has_key(rt, k)));
+    assert!(!has_key(rt, "window-styles-back-overview"));
+    assert!(has_text_containing(rt, "All values follow"));
+}
+
 #[test]
-fn window_styles_overview_and_dragging_override_preserve_other_layers() {
+fn window_styles_page_and_cross_link_preserve_other_layers() {
     let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
     step(&mut rt);
-
-    assert!(has_key(&rt, "windows-styles-section"));
-    assert!(has_key(&rt, "windows-open-styles-editor"));
-    for st in WindowStyleState::ALL {
-        assert!(has_key(&rt, &format!("windows-style-card-{}", st.as_str())));
-    }
-
-    let _ = rt.update_state(|s, _| {
-        s.open_window_styles_editor(WindowStyleState::Dragging);
-        true
-    });
-    step(&mut rt);
-    assert!(has_key(&rt, "window-styles-header"));
-    assert!(has_key(&rt, "window-styles-preview-strip"));
-    assert!(has_key(&rt, "window-styles-border-card"));
-    assert!(has_key(&rt, "window-styles-glow-card"));
-    assert!(has_key(&rt, "window-styles-shadow-card"));
-    assert!(has_text_containing(&rt, "All values follow"));
+    assert_cross_link_opens_window_styles(&mut rt);
 
     let _ = rt.update_state(|s, _| {
         s.set_window_style_border_color(StyleColorRef::token("border.accent"));
@@ -55,21 +62,24 @@ fn window_styles_overview_and_dragging_override_preserve_other_layers() {
         true
     });
     step(&mut rt);
-    let snap = host.theme_snapshot();
-    let dragging = resolve_window_style(WindowStyleState::Dragging, &snap.tokens);
+    let dragging = resolve_window_style(WindowStyleState::Dragging, &host.theme_snapshot().tokens);
     assert_eq!(
         dragging.border.color_ref,
         StyleColorRef::token("border.accent")
     );
-    assert_eq!(dragging.border.edges, BorderEdges::Top);
     assert_eq!(
-        dragging.border.edges.widths(dragging.border.thickness),
-        [2.0, 0.0, 0.0, 0.0]
+        (
+            dragging.border.edges,
+            dragging.border.edges.widths(dragging.border.thickness),
+            dragging.glow_enabled,
+        ),
+        (BorderEdges::Top, [2.0, 0.0, 0.0, 0.0], false)
     );
-    assert!(!dragging.glow_enabled);
-    assert!((dragging.shadows[0].opacity - 0.30).abs() < 1e-4);
-    assert!(has_text_containing(&rt, "2 values are overridden"));
-    assert!(has_key(&rt, "window-styles-reset-state"));
+    assert!(
+        (dragging.shadows[0].opacity - 0.30).abs() < 1e-4
+            && has_text_containing(&rt, "2 values are overridden")
+            && has_key(&rt, "window-styles-reset-state")
+    );
 
     let _ = rt.update_state(|s, _| {
         s.reset_window_style_field(WindowStyleField::BorderEdges);
@@ -86,20 +96,32 @@ fn window_styles_overview_and_dragging_override_preserve_other_layers() {
         &rt,
         "Only the border color is overridden"
     ));
-
-    let catalog = host.theme_catalog();
-    let everfjord_entry = catalog
-        .iter()
+    let everfjord = host
+        .theme_catalog()
+        .into_iter()
         .find(|e| e.slug == "everfjord")
         .expect("everfjord");
-    assert_eq!(everfjord_entry.ownership, ThemeOwnership::Modified);
+    assert_eq!(everfjord.ownership, ThemeOwnership::Modified);
+
+    let _ = rt.update_state(|s, tx| {
+        let ev = rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: rune::Mods::default(),
+        };
+        let _ = s.handle_key(&ev, tx);
+        true
+    });
+    step(&mut rt);
+    assert!(!rt.inspect_state(|s| s.should_close));
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Windows);
+    assert!(has_text_containing(&rt, "1 modified"));
 }
 
 #[test]
 fn window_styles_inheritance_custom_color_and_field_reset_preserve_ownership() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    let (host, mut rt) = open_page_at_size(SettingsPage::WindowStyles, (1440.0, 900.0));
     let _ = rt.update_state(|s, _| {
-        s.open_window_styles_editor(WindowStyleState::Dragging);
+        s.select_window_style_state(WindowStyleState::Dragging);
         s.set_window_style_border_color(StyleColorRef::token("border.accent"));
         s.set_window_style_use_at_rest(true);
         true
@@ -249,10 +271,10 @@ fn appearance_reset_to_stock_modal_cancels_safely_and_preserves_clones() {
 }
 
 #[test]
-fn noop_window_style_edit_keeps_stock_and_editor_escape_returns_to_overview() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1200.0, 820.0));
+fn noop_window_style_edit_keeps_stock_and_distinct_reset_keys() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::WindowStyles, (1200.0, 820.0));
     let _ = rt.update_state(|s, _| {
-        s.open_window_styles_editor(WindowStyleState::Dragging);
+        s.select_window_style_state(WindowStyleState::Dragging);
         s.set_window_style_border_color(StyleColorRef::token("text.warning"));
         s.set_window_style_border_edges(BorderEdges::All);
         s.set_window_style_border_thickness(2.0);
@@ -282,20 +304,91 @@ fn noop_window_style_edit_keeps_stock_and_editor_escape_returns_to_overview() {
     assert!(has_key(&rt, "window-styles-reset-border-color"));
     assert!(has_key(&rt, "window-styles-reset-glow-color-0"));
     assert!(has_key(&rt, "window-styles-reset-shadow-color-0"));
+}
 
-    // Pressing Escape inside the Window styles editor closes the editor without quitting Settings.
-    let _ = rt.update_state(|s, tx| {
-        let ev = rune::KeyEvent {
-            key: rune::Key::Escape,
-            mods: rune::Mods::default(),
-        };
-        let _ = s.handle_key(&ev, tx);
-        true
-    });
+#[test]
+fn window_styles_search_and_deep_links_route_directly() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (1440.0, 900.0));
     step(&mut rt);
-    assert!(!rt.inspect_state(|s| s.should_close));
-    assert!(!rt.inspect_state(|s| s.window_styles_ui.editor_open));
-    assert!(has_key(&rt, "windows-styles-section"));
+
+    for query in ["window styles", "border", "plasma", "dragging"] {
+        let q = kylver_settings::search::SearchQuery::parse(query);
+        let _ = rt.update_state(|s, _| {
+            s.search_query.replace_text(query);
+            true
+        });
+        let hits =
+            rt.inspect_state(|s| kylver_settings::search_results::collect_search_results(s, &q));
+        assert!(
+            hits.iter().any(|h| h.page == SettingsPage::WindowStyles),
+            "query `{query}` must surface WindowStyles hit, got {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|h| h.page == SettingsPage::Windows),
+            "query `{query}` must not duplicate on Windows page, got {hits:?}"
+        );
+    }
+
+    for (raw, expected_state) in [
+        ("window-styles", WindowStyleState::Dragging),
+        ("window-styles#focused", WindowStyleState::Focused),
+        ("windows#styles:at_rest", WindowStyleState::AtRest),
+        ("windows#window-styles:moving", WindowStyleState::Moving),
+    ] {
+        let target = kylver_settings::parse_page_target(raw).expect("parse target");
+        let _ = rt.update_state(|s, _| {
+            s.apply_page_target(&target);
+            true
+        });
+        assert_eq!(
+            rt.inspect_state(|s| (s.page, s.window_styles_ui.selected_state)),
+            (SettingsPage::WindowStyles, expected_state),
+            "target `{raw}` must route to WindowStyles/{expected_state:?}"
+        );
+    }
+}
+
+#[test]
+fn window_styles_nav_subtitle_fits_without_truncation() {
+    let nav_entry = kylver_settings::NAV_ENTRIES
+        .iter()
+        .find(|e| e.page == SettingsPage::WindowStyles)
+        .expect("WindowStyles nav entry");
+    assert_eq!(
+        nav_entry.page.section(),
+        kylver_settings::NavSection::Personalization
+    );
+
+    for font_name in ["Inter", "FiraCode Nerd Font"] {
+        let (_h, mut state) = super::page_state(SettingsPage::WindowStyles);
+        state.theme_snapshot.tokens.typography.sans = font_name.to_owned();
+        state.theme_snapshot.tokens.typography.mono = "FiraCode Nerd Font".to_owned();
+        state.rebuild_look();
+        let families = state.look.families.clone();
+        let mut font_rt = super::CpuPanelRuntime::new(
+            kylver_settings::APP_ID,
+            state,
+            super::view,
+            (1440.0, 900.0),
+            1.0,
+        )
+        .expect("create panel");
+        let _ = kylver_kit::register_shell_fonts_on_runtime(font_rt.runtime_mut(), Some(&families));
+        step(&mut font_rt);
+        let subtitle_el = font_rt
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|el| !el.exiting && el.text.as_deref() == Some(nav_entry.subtitle))
+            .unwrap_or_else(|| {
+                panic!("{font_name}: missing nav subtitle `{}`", nav_entry.subtitle)
+            });
+        assert!(
+            !subtitle_el.text_cut,
+            "{font_name}: nav subtitle `{}` truncated: rect={:?} text_size={:?}",
+            nav_entry.subtitle, subtitle_el.rect, subtitle_el.text_size
+        );
+    }
 }
 
 #[test]
@@ -329,7 +422,7 @@ fn theme_ownership_status_banner_clears_on_navigation_and_decoration_marks_modif
 
 #[test]
 fn settings_edits_materialize_toml_glow_outer_and_shadow_layers_overrides() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    let (host, mut rt) = open_page_at_size(SettingsPage::WindowStyles, (1440.0, 900.0));
     let _ = host.set_theme_preset("tokyo-night");
     let mut seed = kylver_tokens::WindowStylesOverride::default();
     let focused = seed.for_state_mut(WindowStyleState::Focused);
@@ -352,7 +445,7 @@ fn settings_edits_materialize_toml_glow_outer_and_shadow_layers_overrides() {
 
     let _ = rt.update_state(|s, _| {
         s.refresh_from_host();
-        s.open_window_styles_editor(WindowStyleState::Focused);
+        s.select_window_style_state(WindowStyleState::Focused);
         s.set_window_style_glow_color(0, StyleColorRef::token("surface.accent"));
         s.set_window_style_shadow_blur(24.0);
         true
@@ -369,7 +462,7 @@ fn settings_edits_materialize_toml_glow_outer_and_shadow_layers_overrides() {
 
 #[test]
 fn settings_edit_on_empty_base_dual_glow_preserves_both_layers() {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    let (host, mut rt) = open_page_at_size(SettingsPage::WindowStyles, (1440.0, 900.0));
     let mut dual = kylver_tokens::WindowStylesOverride::default();
     dual.for_state_mut(WindowStyleState::AtRest).glow = Some(kylver_tokens::GlowStyleOverride {
         enabled: Some(true),
@@ -386,7 +479,7 @@ fn settings_edit_on_empty_base_dual_glow_preserves_both_layers() {
     host.save_window_styles(&dual).expect("seed dual glow");
     let _ = rt.update_state(|s, _| {
         s.refresh_from_host();
-        s.open_window_styles_editor(WindowStyleState::AtRest);
+        s.select_window_style_state(WindowStyleState::AtRest);
         s.set_window_style_glow_blur(0, 24.0);
         true
     });
@@ -418,9 +511,9 @@ fn open_focused_border_effect(
     expected_copy: &str,
     keeps_placement: bool,
 ) -> (Arc<InMemorySettingsHost>, Panel) {
-    let (host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    let (host, mut rt) = open_page_at_size(SettingsPage::WindowStyles, (1440.0, 900.0));
     let _ = rt.update_state(|s, _| {
-        s.open_window_styles_editor(WindowStyleState::Focused);
+        s.select_window_style_state(WindowStyleState::Focused);
         s.set_window_style_border_enabled(true);
         s.set_window_style_border_effect(effect);
         true
@@ -527,9 +620,9 @@ fn settle_window_styles(rt: &mut Panel) {
 fn preview_border_and_inner_glow_overlays_match_edges_and_placement() {
     use kylver_tokens::BorderPlacement::{Center, Inside, Outside};
 
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Windows, (1440.0, 900.0));
+    let (_host, mut rt) = open_page_at_size(SettingsPage::WindowStyles, (1440.0, 900.0));
     let _ = rt.update_state(|s, _| {
-        s.open_window_styles_editor(WindowStyleState::Focused);
+        s.select_window_style_state(WindowStyleState::Focused);
         s.set_window_style_border_enabled(true);
         s.set_window_style_border_thickness(3.0);
         true

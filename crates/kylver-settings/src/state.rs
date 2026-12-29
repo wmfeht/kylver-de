@@ -487,22 +487,34 @@ impl SettingsState {
         }
         self.navigate_to(target.page);
         self.nav.rail.pending_scroll = true;
-        if target.page == SettingsPage::Windows {
+        if target.page == SettingsPage::WindowStyles {
+            self.apply_window_styles_page_target(target);
+        } else if target.page == SettingsPage::Windows {
             self.apply_windows_page_target(target);
         } else if target.page == SettingsPage::Displays {
             self.apply_displays_page_target(target);
         }
-        self.pending_scroll_target =
-            if self.page == SettingsPage::Windows && self.window_styles_ui.editor_open {
-                None
-            } else {
-                target
-                    .section
-                    .as_deref()
-                    .and_then(navigation::scroll_key_for_section)
-            };
+        self.pending_scroll_target = if self.page == SettingsPage::WindowStyles {
+            None
+        } else {
+            target
+                .section
+                .as_deref()
+                .and_then(navigation::scroll_key_for_section)
+        };
         if self.pending_scroll_target.is_some() {
             self.nav.page_scroll.pending_offset = None;
+        }
+    }
+
+    fn apply_window_styles_page_target(&mut self, target: &PageTarget) {
+        let style_state = target
+            .connector
+            .as_deref()
+            .or(target.section.as_deref())
+            .and_then(kylver_tokens::WindowStyleState::from_slug);
+        if let Some(state) = style_state {
+            self.select_window_style_state(state);
         }
     }
 
@@ -513,9 +525,7 @@ impl SettingsState {
                 .as_deref()
                 .and_then(kylver_tokens::WindowStyleState::from_slug)
                 .unwrap_or(kylver_tokens::WindowStyleState::Dragging);
-            self.open_window_styles_editor(style_state);
-        } else {
-            self.window_styles_ui.editor_open = false;
+            self.open_window_styles(style_state);
         }
     }
 
@@ -618,7 +628,6 @@ impl SettingsState {
             self.nav.rail.pending_scroll = true;
         }
         self.open_choice = None;
-        self.window_styles_ui.editor_open = false;
         self.window_styles_ui.custom_color_modal = None;
         self.theme_ownership_ui.reset_modal = None;
         self.theme_ownership_ui.clone_modal = None;
@@ -810,7 +819,6 @@ impl SettingsState {
 
     pub fn close(&mut self, tx: &mut Tx) {
         self.open_choice = None;
-        self.window_styles_ui.editor_open = false;
         self.window_styles_ui.custom_color_modal = None;
         self.theme_ownership_ui.reset_modal = None;
         self.theme_ownership_ui.clone_modal = None;

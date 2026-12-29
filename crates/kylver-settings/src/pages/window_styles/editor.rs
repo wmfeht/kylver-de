@@ -13,13 +13,13 @@ use rune::{Cursor, El, TextStyle, Tx, col, el, row, text};
 use crate::controls::{
     ChoiceOption, ChoiceSpec, Range, body_font, card_surface, choice_menu_sized,
     keyed_number_stepper, panel_border, readable_body_ink, row_desc_font, row_title_font,
-    scaled_font, small_medium_font, switch_control,
+    scaled_font, section_heading, switch_control,
 };
 use crate::state::{ColorLayerTarget, SettingsState};
 
-use super::styles_color_picker::{ColorTriggerSpec, color_menu_trigger};
-use super::styles_editor_footer::{FooterSpec, active_theme_label, editor_footer};
-use super::styles_preview::editor_preview_strip;
+use super::color_picker::{ColorTriggerSpec, color_menu_trigger};
+use super::editor_footer::{FooterSpec, active_theme_label, editor_footer};
+use super::preview::editor_preview_strip;
 
 struct EditorCtx<'a> {
     state: &'a SettingsState,
@@ -87,9 +87,15 @@ pub(super) fn build_styles_editor(
         theme_name: &theme_name,
     };
 
+    let states_section = col()
+        .key("window-styles-states-section")
+        .w_full()
+        .min_w(0.0)
+        .child(section_heading(look, "WINDOW STATES", true))
+        .child(editor_preview_strip(state, content_width));
+
     let mut out = vec![
-        editor_header_bar(look, &theme_name),
-        editor_preview_strip(state, content_width),
+        states_section,
         selected_state_header(look, selected, ctx.linked),
     ];
     if !resolved.missing_tokens.is_empty() {
@@ -147,7 +153,7 @@ fn layer_cards_row(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> El {
         .key("window-styles-layer-cards")
         .w_full()
         .min_w(0.0)
-        .gap(14.0)
+        .gap(look.space.lg)
         .flex_wrap()
         .items_stretch()
         .child(layer_card_with_mode(
@@ -163,76 +169,6 @@ fn layer_cards_row(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> El {
             || shadow_readonly_rows(look, &ctx.resolved.shadows[0]),
             || shadow_editable_rows(ctx, &ctx.resolved.shadows[0], menu_layer),
         ))
-}
-
-fn editor_header_bar(look: &KylverLook, theme_name: &str) -> El {
-    let c = &look.kit.c;
-    let back_btn = row()
-        .key("window-styles-back-overview")
-        .role("button")
-        .label("Back to Windows & Workspaces overview")
-        .px(6.0)
-        .py(4.0)
-        .gap(6.0)
-        .items_center()
-        .radius(look.round(6.0))
-        .hover(look.kit.alpha(c.bg_accent, 0.10))
-        .press(c.pressed)
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .focus_ring(2.0, -1.0, c.border_focus)
-        .press_on_return()
-        .on_press(|s: &mut SettingsState, tx: &mut Tx| {
-            s.close_window_styles_editor();
-            tx.focus("windows-open-styles-editor", true);
-        })
-        .child(look.icon_el(IconName::ArrowLeft, 14.0, c.text_accent))
-        .child(
-            text("Overview")
-                .font(small_medium_font(look))
-                .color(c.text_accent)
-                .a11y_hidden(),
-        );
-
-    let title_font = scaled_font(
-        look,
-        TextStyle {
-            size: 20.0,
-            weight: 700.0,
-            ..body_font(look)
-        },
-    );
-
-    row()
-        .key("window-styles-header")
-        .w_full()
-        .min_w(0.0)
-        .pt(6.0)
-        .pb(16.0)
-        .gap(12.0)
-        .items_center()
-        .flex_wrap()
-        .child(
-            row()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(12.0)
-                .items_center()
-                .child(back_btn)
-                .child(el().w(1.0).h(18.0).fill(panel_border(look)).a11y_hidden())
-                .child(text("Window styles").font(title_font).color(c.text_strong)),
-        )
-        .child(
-            row()
-                .gap(6.0)
-                .items_center()
-                .child(text("Theme").font(row_desc_font(look)).color(c.text_muted))
-                .child(
-                    text(theme_name.to_owned())
-                        .font(row_title_font(look))
-                        .color(c.text_strong),
-                ),
-        )
 }
 
 fn selected_state_header(look: &KylverLook, selected: WindowStyleState, linked: bool) -> El {
@@ -256,9 +192,9 @@ fn selected_state_header(look: &KylverLook, selected: WindowStyleState, linked: 
         .key("window-styles-state-header")
         .w_full()
         .min_w(0.0)
-        .pt(20.0)
-        .pb(12.0)
-        .gap(12.0)
+        .pt(look.space.xl)
+        .pb(look.space.md)
+        .gap(look.space.md)
         .items_center()
         .flex_wrap()
         .child(
@@ -346,10 +282,9 @@ fn layer_body_key(prefix: &str, active: bool, linked: bool) -> String {
 }
 
 fn disabled_layer_note(look: &KylverLook, msg: &'static str) -> El {
-    text(msg)
-        .font(row_desc_font(look))
-        .color(look.kit.c.text_muted)
-        .wrap()
+    let c = &look.kit.c;
+    let ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_muted);
+    text(msg).font(row_desc_font(look)).color(ink).wrap()
 }
 
 struct StepperRowSpec {
@@ -986,9 +921,10 @@ fn layer_card_header(
 ) -> El {
     let c = &look.kit.c;
     let right = if spec.linked {
+        let ink = readable_body_ink(look, c.bg_base, card_surface(look), c.text_muted);
         text(if spec.enabled { "On" } else { "Off" })
             .font(row_desc_font(look))
-            .color(c.text_muted)
+            .color(ink)
     } else {
         let a11y_label = format!("Enable {}", spec.title);
         switch_control(

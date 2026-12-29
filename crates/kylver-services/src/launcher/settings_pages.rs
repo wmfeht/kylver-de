@@ -52,6 +52,14 @@ pub const SETTINGS_DESTINATIONS: &[SettingsDestination] = &[
         direct_in_launcher: true,
     },
     SettingsDestination {
+        slug: "window-styles",
+        title: "Window styles",
+        description: "Borders, glow, shadows",
+        icon: "app-window",
+        aliases: &["windowstyles", "window-style", "styles", "borders"],
+        direct_in_launcher: false,
+    },
+    SettingsDestination {
         slug: "windows",
         title: "Windows & Workspaces",
         description: "Layout, gaps, workspace behavior",

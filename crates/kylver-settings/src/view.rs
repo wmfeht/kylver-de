@@ -23,12 +23,10 @@ pub const WIDE_CONTENT_MAX_WIDTH: f32 = 1180.0;
 #[must_use]
 pub fn page_content_max_width(state: &SettingsState) -> f32 {
     match state.page {
-        SettingsPage::Displays | SettingsPage::Bar | SettingsPage::Audio => WIDE_CONTENT_MAX_WIDTH,
-        SettingsPage::Windows
-            if state.window_styles_ui.editor_open && state.search_query.text.trim().is_empty() =>
-        {
-            WIDE_CONTENT_MAX_WIDTH
-        }
+        SettingsPage::Displays
+        | SettingsPage::Bar
+        | SettingsPage::Audio
+        | SettingsPage::WindowStyles => WIDE_CONTENT_MAX_WIDTH,
         _ => STANDARD_CONTENT_MAX_WIDTH,
     }
 }
@@ -120,7 +118,11 @@ fn active_overlay_modal(state: &SettingsState, look: &KylverLook) -> Option<El> 
         return Some(pages::displays::revert_confirmation_modal(look, pending));
     }
     if let Some(color_modal) = &state.window_styles_ui.custom_color_modal {
-        return Some(pages::windows::custom_color_modal(state, look, color_modal));
+        return Some(pages::window_styles::custom_color_modal(
+            state,
+            look,
+            color_modal,
+        ));
     }
     if let Some(reset_modal) = &state.theme_ownership_ui.reset_modal {
         return Some(pages::appearance::reset_stock_modal(look, reset_modal));
@@ -428,6 +430,12 @@ fn page_header(state: &SettingsState, look: &KylverLook, chrome: ChromeMode) -> 
             look,
             chrome.compact,
         ));
+    } else if state.page == SettingsPage::WindowStyles {
+        header = header.child(pages::window_styles::header_theme_pill(
+            state,
+            look,
+            chrome.compact,
+        ));
     } else if state.page == SettingsPage::Extensions {
         header = header.child(pages::extensions::header_actions(
             state,
@@ -492,6 +500,9 @@ fn page_content(state: &SettingsState, chrome: ChromeMode, menu_layer: &mut Vec<
         SettingsPage::Launcher => pages::launcher::build(state, menu_layer),
         SettingsPage::Notifications => {
             pages::notifications::build_with_layout(state, menu_layer, chrome.compact)
+        }
+        SettingsPage::WindowStyles => {
+            pages::window_styles::build_for_width(state, content_width, menu_layer)
         }
         SettingsPage::Windows => pages::windows::build_for_width(state, content_width, menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(state),

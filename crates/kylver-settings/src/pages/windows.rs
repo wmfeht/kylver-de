@@ -9,27 +9,18 @@ use kylver_tokens::{MAX_WINDOW_GAP, SpaceOverride};
 use rune::{El, Tx, col, row, text};
 
 use crate::controls::{
-    Range, card_surface, group_card, keyed_number_stepper, mix_srgb, option_row, readable_body_ink,
-    row_desc_font, row_title_font, section_heading, slider_field_el, switch_row,
+    BadgeTone, Range, card_surface, group_card, keyed_number_stepper, mix_srgb, option_row,
+    readable_body_ink, row_desc_font, row_title_font, section_heading, slider_field_el, switch_row,
 };
 use crate::pages::extensions::format_layout_label;
-use crate::pages::linked::trailing_icon_link_button;
+use crate::pages::linked::{self, LinkNav, LinkTarget, SummaryBadge, trailing_icon_link_button};
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult, on_off, stepper_focus_key};
-use crate::state::{SettingsPage, SettingsState};
+use crate::state::{SettingRowLink, SettingsPage, SettingsState};
 
 mod preview;
-mod styles_color_picker;
-mod styles_editor;
-mod styles_editor_footer;
-mod styles_fire_preview;
-mod styles_liquid_metal_preview;
-mod styles_plasma_preview;
-mod styles_preview;
 
-pub use styles_color_picker::custom_color_modal;
-
-pub const SEARCH_KEYWORDS: &str = "windows workspaces tiling window layout layouts master dwindle scroll floating spacing gaps inner gap outer gap gapless margin padding workspace count slots number linked independent monitor switching sync extensions window styles border effect glow shadow plasma lightning electric fire flames embers liquid metal chrome gold metallic at rest focused dragging moving";
+pub const SEARCH_KEYWORDS: &str = "windows workspaces tiling window layout layouts master dwindle scroll floating spacing gaps inner gap outer gap gapless margin padding workspace count slots number linked independent monitor switching sync extensions";
 
 const WINDOW_LAYOUT_META: SearchMeta = SearchMeta::new(
     "windows-window-layout",
@@ -61,31 +52,12 @@ const WORKSPACE_SWITCH_META: SearchMeta = SearchMeta::new(
     "Switch all monitors to the same workspace number.",
     "workspaces workspace switching linked independent monitor per-monitor sync",
 );
-const WINDOW_STYLES_META: SearchMeta = SearchMeta::new(
-    "windows-styles",
-    "Window styles",
-    "Edit border, glow and shadow for each window state.",
-    "window styles borders effect glow shadow plasma lightning electric fire flames embers liquid metal chrome gold metallic at rest focused moving outline color",
-);
-
 const STATIC_METAS: &[SearchMeta] = &[
     INNER_GAP_META,
     OUTER_GAP_META,
     WORKSPACE_COUNT_META,
     WORKSPACE_SWITCH_META,
-    WINDOW_STYLES_META,
 ];
-
-fn window_styles_matches_query(query: &SearchQuery) -> bool {
-    if WINDOW_STYLES_META.matches(query) {
-        return true;
-    }
-    query
-        .tokens()
-        .iter()
-        .any(|tok| tok.len() >= 5 && "dragging".contains(tok.as_str()))
-        && WINDOW_STYLES_META.matches_with(query, &["dragging"])
-}
 
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
@@ -96,7 +68,6 @@ pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
 pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     query.is_empty()
         || layout_matches(state, query)
-        || window_styles_matches_query(query)
         || STATIC_METAS.iter().any(|meta| meta.matches(query))
 }
 
@@ -129,9 +100,6 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     }
     if WORKSPACE_SWITCH_META.matches(query) {
         hits.push(workspace_switch_hit(state));
-    }
-    if window_styles_matches_query(query) {
-        hits.push(window_styles_hit(t));
     }
     hits
 }
@@ -175,27 +143,6 @@ fn workspace_switch_hit(state: &SettingsState) -> SearchResult {
         current_value: on_off(linked).to_owned(),
         scroll_key: format!("settings-row-{}", WORKSPACE_SWITCH_META.id),
         focus_key: format!("settings-switch-{}", WORKSPACE_SWITCH_META.id),
-    })
-}
-
-fn window_styles_hit(tokens: &kylver_tokens::SemanticTokens) -> SearchResult {
-    let modified_count = kylver_tokens::WindowStyleState::ALL
-        .into_iter()
-        .filter(|&st| tokens.window_styles.has_state_overrides(st))
-        .count();
-    let current_value = if modified_count == 0 {
-        "Theme defaults".to_owned()
-    } else {
-        format!("{modified_count} modified")
-    };
-    SearchResult::from_spec(HitSpec {
-        id: WINDOW_STYLES_META.id.to_owned(),
-        page: SettingsPage::Windows,
-        destination: "Windows & Workspaces \u{00B7} Window styles".into(),
-        title: WINDOW_STYLES_META.label.to_owned(),
-        current_value,
-        scroll_key: "windows-styles-section".to_owned(),
-        focus_key: "windows-open-styles-editor".to_owned(),
     })
 }
 
@@ -263,12 +210,8 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
 pub fn build_for_width(
     state: &SettingsState,
     content_width: f32,
-    menu_layer: &mut Vec<El>,
+    _menu_layer: &mut Vec<El>,
 ) -> Vec<El> {
-    if state.window_styles_ui.editor_open && state.search_query.text.trim().is_empty() {
-        return styles_editor::build_styles_editor(state, content_width, menu_layer);
-    }
-
     let look = &state.look;
     let query = SearchQuery::parse(&state.search_query.text);
     let mut sections = SectionList {
@@ -291,14 +234,53 @@ pub fn build_for_width(
         "windows-workspaces-section",
         workspaces_section(state, &query),
     );
-    if query.is_empty() || window_styles_matches_query(&query) {
-        sections.out.push(styles_preview::overview_styles_section(
-            state,
-            content_width,
-        ));
+    if query.is_empty() {
+        sections.push(
+            "WINDOW STYLES",
+            "windows-styles-section",
+            window_styles_link_section(state),
+        );
     }
 
     sections.out
+}
+
+fn window_styles_link_section(state: &SettingsState) -> Option<El> {
+    let tokens = &state.theme_snapshot.tokens;
+    let modified = super::window_styles::modified_state_count(tokens);
+    let tone = if modified == 0 {
+        BadgeTone::Muted
+    } else {
+        BadgeTone::Accent
+    };
+    let badge = SummaryBadge::new(super::window_styles::modified_summary_label(tokens), tone);
+    let spec = crate::controls::RowSpec::new(
+        "windows-window-styles",
+        "Window styles",
+        "Borders, glow, and shadows for each window state.",
+    );
+    let row_el = linked::summary_row_with_return(
+        &state.look,
+        spec,
+        badge,
+        LinkNav {
+            target: LinkTarget {
+                row: SettingRowLink {
+                    page: SettingsPage::WindowStyles,
+                    scroll_key: "window-styles-preview-strip",
+                    focus_key: "window-styles-tab-dragging",
+                },
+                button_key: "windows-open-window-styles",
+                button_label: "Open Window styles",
+            },
+            return_to: SettingRowLink {
+                page: SettingsPage::Windows,
+                scroll_key: "settings-row-windows-window-styles",
+                focus_key: "windows-open-window-styles",
+            },
+        },
+    );
+    group_card(&state.look, vec![Some(row_el)])
 }
 
 struct SectionList<'a> {
