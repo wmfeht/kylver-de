@@ -9,6 +9,10 @@ pub(super) struct RenderPass<'a> {
     pub(super) rendered_output_id: Option<OutputId>,
     pub(super) rendered_output: Option<(&'a wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
     pub(super) include_software_cursor: bool,
+    pub(super) explicit_sync: Option<&'a mut kylver_gpu::ExplicitSyncPool>,
+    pub(super) source_surface: Option<kylver_gpu::CaptureSourceSurface<'a>>,
+    pub(super) source_pin: Option<CaptureSourcePin>,
+    pub(super) pinned_slots: Option<&'a mut OutputSlotPinRegistry>,
 }
 
 enum AsyncShmPollOutcome {
@@ -17,14 +21,14 @@ enum AsyncShmPollOutcome {
     Finished(Result<(), FailureReason>),
 }
 
-struct PendingCopy {
-    resource: ExtImageCopyCaptureFrameV1,
-    session_id: ImageCopySessionId,
-    buffer: WlBuffer,
+pub(super) struct PendingCopy {
+    pub(super) resource: ExtImageCopyCaptureFrameV1,
+    pub(super) session_id: ImageCopySessionId,
+    pub(super) buffer: WlBuffer,
     kind: SessionKind,
     current_size: (u32, u32),
     current_is_hdr: bool,
-    geom: ResolvedTargetGeometry,
+    pub(super) geom: ResolvedTargetGeometry,
 }
 
 impl KylverState {
@@ -50,12 +54,36 @@ impl KylverState {
         rendered_output_id: Option<OutputId>,
         process_primary_work: bool,
     ) -> Vec<ImageCopyFrameId> {
+        self.collect_due_frame_ids_with_policy(
+            rendered_output_id,
+            process_primary_work,
+            None,
+            None,
+            None,
+        )
+    }
+
+    pub(super) fn collect_due_frame_ids_with_policy(
+        &self,
+        rendered_output_id: Option<OutputId>,
+        process_primary_work: bool,
+        pinned_slots: Option<&OutputSlotPinRegistry>,
+        source_pin: Option<&CaptureSourcePin>,
+        skip_outputs: Option<&std::collections::HashSet<OutputId>>,
+    ) -> Vec<ImageCopyFrameId> {
         self.image_capture
             .frames
             .iter()
             .filter_map(|(&id, frame)| {
-                self.frame_due(frame, rendered_output_id, process_primary_work)
-                    .then_some(id)
+                self.frame_due(
+                    frame,
+                    rendered_output_id,
+                    process_primary_work,
+                    pinned_slots,
+                    source_pin,
+                    skip_outputs,
+                )
+                .then_some(id)
             })
             .collect()
     }
@@ -65,8 +93,11 @@ impl KylverState {
         frame: &ImageCopyFrame,
         rendered_output_id: Option<OutputId>,
         process_primary_work: bool,
+        pinned_slots: Option<&OutputSlotPinRegistry>,
+        source_pin: Option<&CaptureSourcePin>,
+        skip_outputs: Option<&std::collections::HashSet<OutputId>>,
     ) -> bool {
-        if !frame.pending_capture || frame.completed {
+        if !frame.pending_capture || frame.completed || frame.waiting_on_dst_fence {
             return false;
         }
         let Some(session) = self.image_capture.sessions.get(&frame.session_id) else {
@@ -78,7 +109,49 @@ impl KylverState {
         if !session.dirty && session.has_delivered_frame {
             return false;
         }
-        self.matches_render_pass(session, rendered_output_id, process_primary_work)
+        if !self.matches_render_pass(session, rendered_output_id, process_primary_work) {
+            return false;
+        }
+        self.frame_passes_output_and_pin_gates(
+            frame,
+            session,
+            pinned_slots,
+            source_pin,
+            skip_outputs,
+        )
+    }
+
+    fn frame_passes_output_and_pin_gates(
+        &self,
+        frame: &ImageCopyFrame,
+        session: &ImageCopySession,
+        pinned_slots: Option<&OutputSlotPinRegistry>,
+        source_pin: Option<&CaptureSourcePin>,
+        skip_outputs: Option<&std::collections::HashSet<OutputId>>,
+    ) -> bool {
+        if session.is_cursor() {
+            return true;
+        }
+        let Some(geom) = resolve_target_geometry(self, &session.target) else {
+            return true;
+        };
+        if skip_outputs.is_some_and(|skipped| skipped.contains(&geom.output_id)) {
+            return false;
+        }
+        let is_dmabuf = frame
+            .attached_buffer
+            .as_ref()
+            .is_some_and(|buf| get_dmabuf(buf).is_ok());
+        if !is_dmabuf {
+            return true;
+        }
+        let Some(registry) = pinned_slots else {
+            return true;
+        };
+        match source_pin.filter(|pin| pin.output_id() == geom.output_id) {
+            Some(pin) => registry.can_pin_slot(pin.output_id(), pin.slot_key()),
+            None => registry.can_accept_new_pin(geom.output_id),
+        }
     }
 
     fn matches_render_pass(
@@ -178,7 +251,11 @@ impl KylverState {
             SessionKind::Cursor => self.copy_to_shm(&copy, false),
             SessionKind::Content { paint_cursors } => {
                 if get_dmabuf(&copy.buffer).is_ok() {
-                    self.copy_content(&copy, pass, paint_cursors);
+                    if pass.explicit_sync.is_some() {
+                        self.enqueue_content_dmabuf_async(frame_id, &copy, pass, paint_cursors);
+                    } else {
+                        self.copy_content(&copy, pass, paint_cursors);
+                    }
                 } else {
                     self.enqueue_content_shm_async(frame_id, &copy, pass, paint_cursors);
                 }
@@ -395,7 +472,12 @@ impl KylverState {
         }
     }
 
-    fn copy_content(&mut self, copy: &PendingCopy, pass: &mut RenderPass<'_>, paint_cursors: bool) {
+    pub(super) fn copy_content(
+        &mut self,
+        copy: &PendingCopy,
+        pass: &mut RenderPass<'_>,
+        paint_cursors: bool,
+    ) {
         let geom = &copy.geom;
         let live_size = (geom.crop.width, geom.crop.height);
         if !self.validate_copy(copy, live_size, true, geom.output_is_hdr) {
@@ -481,7 +563,7 @@ impl KylverState {
         }
     }
 
-    fn validate_copy(
+    pub(super) fn validate_copy(
         &mut self,
         copy: &PendingCopy,
         live_size: (u32, u32),
@@ -524,7 +606,10 @@ impl KylverState {
     }
 }
 
-fn mark_session_delivered(mgr: &mut ImageCopyCaptureManager, session_id: ImageCopySessionId) {
+pub(super) fn mark_session_delivered(
+    mgr: &mut ImageCopyCaptureManager,
+    session_id: ImageCopySessionId,
+) {
     if let Some(session) = mgr.sessions.get_mut(&session_id) {
         session.dirty = false;
         session.has_delivered_frame = true;
@@ -538,7 +623,8 @@ fn copy_rendered(
     live_size: (u32, u32),
 ) -> Result<(u32, u32), FailureReason> {
     if let Ok(dmabuf) = get_dmabuf(buffer) {
-        blit_dmabuf_for_image_copy(scene, request, dmabuf)?;
+        let dst_buffer_id = request.state.client_buffer_id(buffer);
+        blit_dmabuf_for_image_copy(scene, request, dmabuf, Some(dst_buffer_id))?;
         return Ok(live_size);
     }
     let result = scene
@@ -560,6 +646,7 @@ fn blit_dmabuf_for_image_copy(
     scene: &mut StageBSceneHost,
     request: CaptureRequest<'_>,
     dmabuf: &Dmabuf,
+    dst_buffer_id: Option<kylver_gpu::ClientBufferId>,
 ) -> Result<(), FailureReason> {
     let crop = request.target.crop;
     let allow_hdr =
@@ -589,7 +676,7 @@ fn blit_dmabuf_for_image_copy(
     };
 
     scene
-        .capture_dmabuf_for_output(request, &dst_desc)
+        .capture_dmabuf_for_output_with_id(request, &dst_desc, dst_buffer_id)
         .map(|_report| ())
         .map_err(|err| {
             warn!(error = %err, "ext-image-copy-capture zero-copy DMA-BUF blit failed");
@@ -597,7 +684,10 @@ fn blit_dmabuf_for_image_copy(
         })
 }
 
-fn presentation_timestamp_for_output(state: &KylverState, output_id: OutputId) -> Duration {
+pub(super) fn presentation_timestamp_for_output(
+    state: &KylverState,
+    output_id: OutputId,
+) -> Duration {
     // `ext_image_copy_capture_frame_v1::presentation_time` is strictly defined in system monotonic
     // time (`CLOCK_MONOTONIC`). Reuse the recorded hardware VBlank sample whenever the active
     // presentation clock is monotonic, falling back to `CLOCK_MONOTONIC` otherwise.
@@ -609,7 +699,7 @@ fn presentation_timestamp_for_output(state: &KylverState, output_id: OutputId) -
     current_clock_duration(CLOCK_MONOTONIC_ID)
 }
 
-fn emit_frame_ready(
+pub(super) fn emit_frame_ready(
     resource: &ExtImageCopyCaptureFrameV1,
     transform: wl_output::Transform,
     (width, height): (u32, u32),

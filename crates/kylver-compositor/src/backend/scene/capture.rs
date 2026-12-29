@@ -3,11 +3,12 @@
 use kylver_core::OutputId;
 use kylver_gpu::wgpu;
 use kylver_gpu::{
-    CaptureBlitReport, CaptureCropRect, CaptureReadbackF16Result, CaptureReadbackResult,
-    CaptureSlotTicket, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR2101010, GpuError,
-    HdrCaptureTonemapParams, MappedCaptureFrame, MemfdPanelHost, OutputTargetEncoding,
-    ScanoutDmabufDesc, SceneFrame, SceneItem, SceneLoadOp, SceneResources, fourcc_to_client_format,
-    is_hdr_capture_dmabuf_fourcc,
+    AsyncDmabufBlitSubmission, CaptureBlitReport, CaptureCropRect, CaptureReadbackF16Result,
+    CaptureReadbackResult, CaptureSlotTicket, CaptureSourceSurface, CaptureTargetContents,
+    ClientBufferId, DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR2101010, DmabufBlitRequest,
+    ExplicitSyncPool, GpuError, HdrCaptureTonemapParams, MappedCaptureFrame, MemfdPanelHost,
+    OutputTargetEncoding, ScanoutDmabufDesc, SceneFrame, SceneItem, SceneLoadOp, SceneResources,
+    fourcc_to_client_format, is_hdr_capture_dmabuf_fourcc, submit_dmabuf_blit_async,
 };
 use smithay::{
     input::pointer::{CursorImageStatus, CursorImageSurfaceData},
@@ -112,6 +113,12 @@ pub(crate) struct CaptureRequest<'a> {
 }
 
 impl CaptureRequest<'_> {
+    #[must_use]
+    pub(crate) fn source_surface(&self) -> Option<CaptureSourceSurface<'_>> {
+        self.rendered_output
+            .map(|(tex, fmt, size)| CaptureSourceSurface::from_wgpu(tex, fmt, size))
+    }
+
     fn reuse_query(&self) -> CaptureReuseQuery<'_> {
         CaptureReuseQuery {
             state: self.state,
@@ -352,25 +359,41 @@ impl StageBSceneHost {
         res
     }
 
-    pub(crate) fn capture_dmabuf_for_output(
+    pub(crate) fn capture_dmabuf_for_output_with_id(
         &mut self,
         request: CaptureRequest<'_>,
         dst: &ScanoutDmabufDesc<'_>,
+        dst_buffer_id: Option<ClientBufferId>,
     ) -> Result<CaptureBlitReport, GpuError> {
         let crop = request.target.crop;
         let tonemap = request.tonemap_params();
-        let blit =
-            |host: &mut Self, panels: &MemfdPanelHost, (tex, fmt, size): CaptureTexture<'_>| {
-                host.dmabuf_capture_blitter.blit_to_dmabuf(
-                    panels.context(),
-                    tex,
-                    fmt,
-                    size,
-                    crop,
-                    dst,
-                    tonemap,
-                )
+        let blit = |host: &mut Self,
+                    panels: &MemfdPanelHost,
+                    (tex, fmt, size): CaptureTexture<'_>| {
+            let req = DmabufBlitRequest {
+                source: CaptureSourceSurface::from_wgpu(tex, fmt, size),
+                crop,
+                dst_buffer_id,
+                dst: *dst,
+                contents: CaptureTargetContents::Discard,
+                hdr_tonemap: tonemap,
             };
+            let encoded = host
+                .dmabuf_capture_blitter
+                .encode_dmabuf_blit(panels.context(), &req)?;
+            let report = encoded.report();
+            let mut sync_pool = ExplicitSyncPool::new(panels.context());
+            let submission =
+                submit_dmabuf_blit_async(panels.context(), &mut sync_pool, encoded, Vec::new())?;
+            if let Some(sub_idx) = submission.submission.as_ref() {
+                let _ = panels.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: Some(sub_idx.clone()),
+                    timeout: None,
+                });
+            }
+            drop(submission);
+            Ok(report)
+        };
         let is_hdr_dst = is_hdr_capture_dmabuf_fourcc(dst.fourcc);
         let query = request.reuse_query();
         if !(!is_hdr_dst && request.should_bypass_sdr_window())
@@ -384,27 +407,108 @@ impl StageBSceneHost {
                 Err(err) => return Err(err),
             }
         }
-        let offscreen_cfg = if is_hdr_dst {
-            (
-                wgpu::TextureFormat::Rgba16Float,
-                OutputTargetEncoding::HdrLinearBt2020,
-            )
-        } else if request.should_bypass_sdr_window() {
-            (
-                wgpu::TextureFormat::Rgba8Unorm,
-                OutputTargetEncoding::SdrDirectBypass,
-            )
-        } else {
-            (
-                wgpu::TextureFormat::Rgba8Unorm,
-                OutputTargetEncoding::SdrSrgb,
-            )
-        };
+        let offscreen_cfg = dmabuf_offscreen_config(is_hdr_dst, request.should_bypass_sdr_window());
         self.with_offscreen_capture(
             request,
             StageBSubmitHooks::Scanout(Default::default()),
             offscreen_cfg,
             blit,
+        )
+    }
+
+    pub(crate) fn capture_dmabuf_async_for_output(
+        &mut self,
+        request: CaptureRequest<'_>,
+        source_surface: Option<CaptureSourceSurface<'_>>,
+        dst: &ScanoutDmabufDesc<'_>,
+        dst_buffer_id: Option<ClientBufferId>,
+        explicit_sync: &mut ExplicitSyncPool,
+    ) -> Result<(AsyncDmabufBlitSubmission, bool), GpuError> {
+        let crop = request.target.crop;
+        let tonemap = request.tonemap_params();
+        let override_wgpu = match source_surface {
+            Some(ext) if ext.external_dmabuf.is_some() => {
+                let req = DmabufBlitRequest {
+                    source: ext,
+                    crop,
+                    dst_buffer_id,
+                    dst: *dst,
+                    contents: CaptureTargetContents::Discard,
+                    hdr_tonemap: tonemap,
+                };
+                let encoded = self
+                    .dmabuf_capture_blitter
+                    .encode_dmabuf_blit(request.panel_host.context(), &req)?;
+                let sub = submit_dmabuf_blit_async(
+                    request.panel_host.context(),
+                    explicit_sync,
+                    encoded,
+                    Vec::new(),
+                )?;
+                return Ok((sub, false));
+            }
+            other => other.and_then(|src| src.wgpu_texture),
+        };
+        let is_hdr_dst = is_hdr_capture_dmabuf_fourcc(dst.fourcc);
+        let candidate_src = override_wgpu.or_else(|| {
+            let query = request.reuse_query();
+            (!(!is_hdr_dst && request.should_bypass_sdr_window())
+                && can_reuse_rendered_output_for_dmabuf(&query, dst.fourcc))
+            .then(|| request.source_surface().and_then(|s| s.wgpu_texture))
+            .flatten()
+        });
+        if let Some(src) = candidate_src {
+            let req = DmabufBlitRequest {
+                source: CaptureSourceSurface::from_wgpu(src.0, src.1, src.2),
+                crop,
+                dst_buffer_id,
+                dst: *dst,
+                contents: CaptureTargetContents::Discard,
+                hdr_tonemap: tonemap,
+            };
+            match self
+                .dmabuf_capture_blitter
+                .encode_dmabuf_blit(request.panel_host.context(), &req)
+            {
+                Ok(encoded) => {
+                    let sub = submit_dmabuf_blit_async(
+                        request.panel_host.context(),
+                        explicit_sync,
+                        encoded,
+                        Vec::new(),
+                    )?;
+                    return Ok((sub, true));
+                }
+                Err(GpuError::DeviceLost) => return Err(GpuError::DeviceLost),
+                Err(_) if !src.0.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        let offscreen_cfg = dmabuf_offscreen_config(is_hdr_dst, request.should_bypass_sdr_window());
+        self.with_offscreen_capture(
+            request,
+            StageBSubmitHooks::CommandBuffers {
+                pre: None,
+                post: None,
+            },
+            offscreen_cfg,
+            |host, panels, (tex, fmt, size)| {
+                let req = DmabufBlitRequest {
+                    source: CaptureSourceSurface::from_wgpu(tex, fmt, size),
+                    crop,
+                    dst_buffer_id,
+                    dst: *dst,
+                    contents: CaptureTargetContents::Discard,
+                    hdr_tonemap: tonemap,
+                };
+                let encoded = host
+                    .dmabuf_capture_blitter
+                    .encode_dmabuf_blit(panels.context(), &req)?;
+                let sub =
+                    submit_dmabuf_blit_async(panels.context(), explicit_sync, encoded, Vec::new())?;
+                Ok((sub, false))
+            },
         )
     }
 
@@ -1043,5 +1147,46 @@ impl StageBSceneHost {
         let _submission = ctx.queue().submit([encoder.finish()]);
         self.shm_capture_readback.begin_map(ticket);
         Ok(ticket)
+    }
+}
+
+const fn dmabuf_offscreen_config(
+    is_hdr_dst: bool,
+    bypass_sdr_window: bool,
+) -> (wgpu::TextureFormat, OutputTargetEncoding) {
+    if is_hdr_dst {
+        (
+            wgpu::TextureFormat::Rgba16Float,
+            OutputTargetEncoding::HdrLinearBt2020,
+        )
+    } else if bypass_sdr_window {
+        (
+            wgpu::TextureFormat::Rgba8Unorm,
+            OutputTargetEncoding::SdrDirectBypass,
+        )
+    } else {
+        (
+            wgpu::TextureFormat::Rgba8Unorm,
+            OutputTargetEncoding::SdrSrgb,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evict_client_buffers_runs_dmabuf_capture_blitter_eviction_hook() {
+        let Ok(ctx) = kylver_gpu::VulkanHostContext::new_headless_fallback() else {
+            return;
+        };
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let mut scene =
+            crate::backend::scene::StageBSceneHost::new(panel_host.context()).expect("scene host");
+        let id = ClientBufferId(9001);
+        assert_eq!(scene.dmabuf_capture_blitter.cache_stats().len, 0);
+        scene.evict_client_buffers(&[id]);
+        assert_eq!(scene.dmabuf_capture_blitter.cache_stats().len, 0);
     }
 }

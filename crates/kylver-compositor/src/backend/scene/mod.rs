@@ -375,6 +375,8 @@ impl StageBSceneHost {
                 .compositor
                 .evict_texture(SceneTextureKey::ShmBuffer(id));
         }
+        let _ = self.dmabuf_capture_blitter.evict_targets(ids);
+        // Extension point for evicting targets from alternate capture contexts.
         self.retired_surface_buffers
             .retain(|_, (_, cid)| !id_set.contains(cid));
         self.shm_commits.retain(|(_, cid), _| !id_set.contains(cid));

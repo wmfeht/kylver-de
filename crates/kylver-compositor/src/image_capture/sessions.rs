@@ -46,16 +46,18 @@ impl ImageCopySession {
 }
 
 impl ImageCopyFrame {
-    pub(super) fn fail_pending(&mut self, reason: FailureReason) {
+    pub(super) fn fail_pending(&mut self, reason: FailureReason) -> bool {
         if !self.pending_capture || self.completed {
-            return;
+            return false;
         }
+        let was_waiting_dst = std::mem::take(&mut self.waiting_on_dst_fence);
         self.pending_capture = false;
         self.completed = true;
         self.attached_buffer = None;
         if self.resource.is_alive() {
             self.resource.failed(reason);
         }
+        was_waiting_dst
     }
 }
 
@@ -72,9 +74,15 @@ impl ImageCopyCaptureManager {
             next_session_id: 1,
             next_frame_id: 1,
             next_cursor_session_id: 1,
+            next_dmabuf_job_id: 1,
             sessions: HashMap::new(),
             frames: HashMap::new(),
             pending_async_shm: VecDeque::new(),
+            pending_async_dmabuf: HashMap::new(),
+            pending_dst_fence_waits: Vec::new(),
+            cancelled_dst_wait_frames: Vec::new(),
+            pending_dmabuf_sync_registrations: Vec::new(),
+            cancelled_async_dmabuf_jobs: Vec::new(),
             cursor_sessions: HashMap::new(),
             last_cursor_signature: None,
             last_pointer_location: None,
@@ -127,6 +135,7 @@ impl ImageCopyCaptureManager {
     #[must_use]
     pub fn has_in_flight_frames(&self) -> bool {
         !self.pending_async_shm.is_empty()
+            || !self.pending_async_dmabuf.is_empty()
             || self
                 .frames
                 .values()
@@ -149,7 +158,7 @@ impl ImageCopyCaptureManager {
     #[must_use]
     pub fn has_due_frames(&self) -> bool {
         self.frames.values().any(|frame| {
-            if !frame.pending_capture || frame.completed {
+            if !frame.pending_capture || frame.completed || frame.waiting_on_dst_fence {
                 return false;
             }
             self.sessions
@@ -216,14 +225,19 @@ impl ImageCopyCaptureManager {
     }
 
     pub fn abort_all_for_session_lock(&mut self) {
-        for frame in self.frames.values_mut() {
-            frame.fail_pending(FailureReason::Unknown);
+        let mut cancelled_dst = Vec::new();
+        for (&frame_id, frame) in &mut self.frames {
+            if frame.fail_pending(FailureReason::Unknown) {
+                cancelled_dst.push(frame_id);
+            }
         }
+        self.cancelled_dst_wait_frames.extend(cancelled_dst);
         for pending in self.pending_async_shm.drain(..) {
             if pending.resource.is_alive() {
                 pending.resource.failed(FailureReason::Unknown);
             }
         }
+        self.cancel_all_dmabuf_jobs_for_session_lock();
         for cursor in self.cursor_sessions.values_mut() {
             cursor.leave_on_lock();
         }
@@ -255,8 +269,11 @@ impl ImageCopyCaptureManager {
         if let Some(id) = session.live_frame {
             if let Some(frame) = self.frames.get_mut(&id) {
                 frame.session_stopped = true;
-                frame.fail_pending(FailureReason::Stopped);
+                if frame.fail_pending(FailureReason::Stopped) {
+                    self.cancelled_dst_wait_frames.push(id);
+                }
             }
+            self.cancel_dmabuf_jobs_for_frame(id);
         } else {
             self.sessions.remove(&session_id);
         }
@@ -304,10 +321,17 @@ impl ImageCopyCaptureManager {
         if data.id.0 == 0 {
             return;
         }
+        self.cancel_dmabuf_jobs_for_frame(data.id);
         if let Some(frame) = self.frames.remove(&data.id) {
+            if frame.waiting_on_dst_fence {
+                self.cancelled_dst_wait_frames.push(data.id);
+            }
             let remove_session = if let Some(session) = self.sessions.get_mut(&frame.session_id) {
                 if session.live_frame == Some(data.id) {
                     session.live_frame = None;
+                }
+                if frame.waiting_on_dst_fence && !session.stopped {
+                    session.dirty = true;
                 }
                 (session.resource_destroyed || session.stopped) && session.live_frame.is_none()
             } else {
@@ -338,6 +362,33 @@ impl KylverState {
     #[must_use]
     pub fn has_due_image_copy_captures(&self) -> bool {
         self.image_capture.has_due_frames()
+    }
+
+    #[must_use]
+    pub fn has_due_image_copy_captures_with_pin_check(
+        &self,
+        can_capture_output: impl Fn(OutputId) -> bool,
+    ) -> bool {
+        self.image_capture.frames.values().any(|frame| {
+            if !frame.pending_capture || frame.completed || frame.waiting_on_dst_fence {
+                return false;
+            }
+            let Some(session) = self.image_capture.sessions.get(&frame.session_id) else {
+                return true;
+            };
+            if !session.dirty && session.has_delivered_frame {
+                return false;
+            }
+            let is_dmabuf = frame
+                .attached_buffer
+                .as_ref()
+                .is_some_and(|buf| get_dmabuf(buf).is_ok());
+            if !is_dmabuf || session.is_cursor() {
+                return true;
+            }
+            resolve_target_geometry(self, &session.target)
+                .is_none_or(|geom| can_capture_output(geom.output_id))
+        })
     }
 
     #[must_use]
@@ -379,7 +430,7 @@ impl KylverState {
             return false;
         };
         self.image_capture.frames.values().any(|frame| {
-            if !frame.pending_capture || frame.completed {
+            if !frame.pending_capture || frame.completed || frame.waiting_on_dst_fence {
                 return false;
             }
             let Some(session) = self.image_capture.sessions.get(&frame.session_id) else {
@@ -403,7 +454,7 @@ impl KylverState {
             return false;
         };
         self.image_capture.frames.values().any(|frame| {
-            if !frame.pending_capture || frame.completed {
+            if !frame.pending_capture || frame.completed || frame.waiting_on_dst_fence {
                 return false;
             }
             let Some(session) = self.image_capture.sessions.get(&frame.session_id) else {

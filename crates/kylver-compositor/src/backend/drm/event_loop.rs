@@ -251,6 +251,7 @@ const ASYNC_CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 fn has_in_flight_async_shm(rt: &DrmRuntime) -> bool {
     rt.scene.shm_capture_readback.in_flight_count() > 0
         || rt.state.image_capture.has_async_shm_in_flight()
+        || rt.state.image_capture.has_polling_async_dmabuf_in_flight()
 }
 
 fn has_in_flight_async_captures(rt: &DrmRuntime) -> bool {
@@ -472,6 +473,112 @@ fn poll_ready_ipc(rt: &mut DrmRuntime, readiness: super::runtime::DrmLoopReadine
     }
 }
 
+pub(super) fn register_pending_async_capture_sources(rt: &mut DrmRuntime) {
+    let pending_waits = rt.state.image_capture.take_pending_dst_fence_waits();
+    for wait in pending_waits {
+        let frame_id = wait.frame_id;
+        let source = smithay::reexports::calloop::generic::Generic::new(
+            wait.fence_fd,
+            smithay::reexports::calloop::Interest::READ,
+            smithay::reexports::calloop::Mode::Level,
+        );
+        match rt
+            .loop_handle
+            .insert_source(source, move |_, _, rt: &mut DrmRuntime| {
+                rt.dst_wait_tokens.remove(&frame_id);
+                if rt.state.image_capture.mark_dst_fence_ready(frame_id) {
+                    rt.mark_all_enabled_outputs_dirty();
+                }
+                Ok(smithay::reexports::calloop::PostAction::Remove)
+            }) {
+            Ok(token) => {
+                if let Some(prev) = rt.dst_wait_tokens.insert(frame_id, token) {
+                    rt.loop_handle.remove(prev);
+                }
+            }
+            Err(err) => {
+                warn!(
+                    ?frame_id,
+                    error = %err.error,
+                    "failed to register destination DMA-BUF write fence in calloop"
+                );
+                rt.state.image_capture.fail_dst_fence_wait(frame_id);
+            }
+        }
+    }
+
+    let pending_syncs = rt
+        .state
+        .image_capture
+        .take_pending_dmabuf_sync_registrations();
+    for (job_id, sync_fd) in pending_syncs {
+        let source = smithay::reexports::calloop::generic::Generic::new(
+            sync_fd,
+            smithay::reexports::calloop::Interest::READ,
+            smithay::reexports::calloop::Mode::Level,
+        );
+        match rt
+            .loop_handle
+            .insert_source(source, move |_, _, rt: &mut DrmRuntime| {
+                complete_async_dmabuf_job(rt, job_id);
+                Ok(smithay::reexports::calloop::PostAction::Remove)
+            }) {
+            Ok(token) => {
+                if let Some(prev) = rt.async_dmabuf_tokens.insert(job_id, token) {
+                    rt.loop_handle.remove(prev);
+                }
+            }
+            Err(err) => {
+                warn!(
+                    ?job_id,
+                    error = %err.error,
+                    "failed to register async DMA-BUF release sync_file in calloop; falling back to polling"
+                );
+                rt.state
+                    .image_capture
+                    .mark_dmabuf_job_polling_fallback(job_id);
+            }
+        }
+    }
+}
+
+pub(super) fn complete_async_dmabuf_job(
+    rt: &mut DrmRuntime,
+    job_id: crate::image_capture::AsyncDmabufJobId,
+) {
+    rt.async_dmabuf_tokens.remove(&job_id);
+    if let Some(pin) = rt.state.finish_async_dmabuf_job(job_id) {
+        rt.pinned_slots
+            .release_slot(pin.output_id(), pin.slot_key());
+    }
+}
+
+pub(super) fn drain_cancelled_async_capture_sources(rt: &mut DrmRuntime) {
+    for frame_id in rt.state.image_capture.take_cancelled_dst_wait_frames() {
+        if let Some(token) = rt.dst_wait_tokens.remove(&frame_id) {
+            rt.loop_handle.remove(token);
+        }
+    }
+    for job_id in rt.state.image_capture.take_cancelled_async_dmabuf_jobs() {
+        let Some(mut job) = rt.state.image_capture.take_async_dmabuf_job(job_id) else {
+            continue;
+        };
+        if let Some(sync_fd) = job.submission.release_sync_fd.take() {
+            if let Some(token) = rt.async_dmabuf_tokens.remove(&job_id) {
+                rt.loop_handle.remove(token);
+            }
+            rt.defer_gpu_pin(super::runtime::DeferredGpuPin::from_async_dmabuf(
+                sync_fd,
+                job.source_pin,
+                job.submission,
+            ));
+        } else {
+            // Keep jobs without a separate deferred fd alive until their calloop or poll completion.
+            rt.state.image_capture.restore_cancelled_dmabuf_job(job);
+        }
+    }
+}
+
 fn dispatch_ready_clients_and_bridges(
     bundle: &mut DrmSessionBundle,
     clients: &mut Vec<Client>,
@@ -491,6 +598,7 @@ fn dispatch_ready_clients_and_bridges(
         bundle.rt.state.color_management.flush_pending_info_done();
         register_pending_syncobj_sources(&mut bundle.rt);
         register_pending_security_contexts(&mut bundle.rt);
+        drain_cancelled_async_capture_sources(&mut bundle.rt);
     }
 
     let poll_now = Instant::now();
@@ -528,6 +636,7 @@ fn poll_supervisors_and_timers(bundle: &mut DrmSessionBundle, poll_now: Instant)
     sync_drm_locked_frame_submitted(&mut bundle.rt);
     let locked_frame_submitted = bundle.rt.locked_frame_submitted;
     dirty |= poll_drm_logind(&mut bundle.rt, locked_frame_submitted, poll_now);
+    drain_cancelled_async_capture_sources(&mut bundle.rt);
     dirty |= !matches!(
         bundle.locker_supervisor.poll(
             &mut bundle.rt.state,
@@ -717,13 +826,19 @@ fn slot_is_ready_to_render(
     )
 }
 
-fn render_ready_outputs(rt: &mut DrmRuntime, ready_output_ids: Vec<OutputId>) -> bool {
+fn render_ready_outputs(
+    rt: &mut DrmRuntime,
+    ready_output_ids: &[OutputId],
+) -> std::collections::HashSet<OutputId> {
+    let mut outputs_handled_this_turn = std::collections::HashSet::new();
     if ready_output_ids.is_empty() {
-        return false;
+        return outputs_handled_this_turn;
     }
     prepare_drm_render_tick(rt);
-    for output_id in ready_output_ids {
-        render_drm_output_frame(rt, output_id);
+    for &output_id in ready_output_ids {
+        if render_drm_output_frame(rt, output_id) {
+            outputs_handled_this_turn.insert(output_id);
+        }
     }
     rt.panel_host.advance_frame();
     if rt
@@ -734,18 +849,43 @@ fn render_ready_outputs(rt: &mut DrmRuntime, ready_output_ids: Vec<OutputId>) ->
         rt.wgpu_maintenance.mark_dirty();
     }
     sync_locked_frame_and_notify_logind(rt);
-    true
+    outputs_handled_this_turn
+}
+
+fn has_post_render_capture_work_for_turn(
+    rt: &DrmRuntime,
+    skip_outputs: &std::collections::HashSet<OutputId>,
+) -> bool {
+    let pinned_slots = &rt.pinned_slots;
+    rt.state.capture.has_work_due()
+        || rt
+            .state
+            .has_due_image_copy_captures_with_pin_check(|output_id| {
+                !skip_outputs.contains(&output_id) && pinned_slots.can_accept_new_pin(output_id)
+            })
 }
 
 fn has_post_render_capture_work(rt: &DrmRuntime) -> bool {
-    rt.state.capture.has_work_due() || rt.state.has_due_image_copy_captures()
+    let pinned_slots = &rt.pinned_slots;
+    rt.state.capture.has_work_due()
+        || rt
+            .state
+            .has_due_image_copy_captures_with_pin_check(|output_id| {
+                pinned_slots.can_accept_new_pin(output_id)
+            })
 }
 
-fn run_post_render_captures_and_sync(rt: &mut DrmRuntime, rendered_any_output: bool) {
+fn run_post_render_captures_and_sync(
+    rt: &mut DrmRuntime,
+    rendered_any_output: bool,
+    outputs_handled_this_turn: &std::collections::HashSet<OutputId>,
+) {
     // Drain any remaining capture work bypassed by Direct Scanout, `RetryLater`, isolated window
     // captures, cursor-only moves, or multi-output VBlank skew (O(1) no-op when idle).
     let mut ran_post_render_captures = false;
-    if has_post_render_capture_work(rt) || has_in_flight_async_captures(rt) {
+    if has_post_render_capture_work_for_turn(rt, outputs_handled_this_turn)
+        || has_in_flight_async_captures(rt)
+    {
         let any_hw_cursor_active = rt
             .outputs
             .values()
@@ -757,7 +897,15 @@ fn run_post_render_captures_and_sync(rt: &mut DrmRuntime, rendered_any_output: b
             None,
             !any_hw_cursor_active,
             true,
+            crate::image_capture::AsyncCaptureContext {
+                explicit_sync: Some(&mut rt.explicit_sync),
+                source_surface: None,
+                source_pin: None,
+                pinned_slots: Some(&mut rt.pinned_slots),
+                skip_outputs: Some(outputs_handled_this_turn),
+            },
         );
+        register_pending_async_capture_sources(rt);
         rt.wgpu_maintenance.mark_dirty();
         ran_post_render_captures = true;
     }
@@ -842,13 +990,24 @@ fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
             .filter(|slot| slot_is_ready_to_render(rt, slot, &flags, sched))
             .map(|slot| slot.output_id)
             .collect();
-        let rendered_any_output = render_ready_outputs(rt, ready_output_ids);
-        run_post_render_captures_and_sync(rt, rendered_any_output);
+        let rendered_any_output = !ready_output_ids.is_empty();
+        let outputs_handled_this_turn = render_ready_outputs(rt, &ready_output_ids);
+        run_post_render_captures_and_sync(rt, rendered_any_output, &outputs_handled_this_turn);
     } else {
         if has_in_flight_async_shm(rt) {
             rt.state
                 .poll_async_image_copy_captures(&mut rt.scene, &rt.panel_host);
+            if rt.state.image_capture.has_polling_async_dmabuf_in_flight() {
+                let released = rt
+                    .state
+                    .poll_async_dmabuf_jobs(rt.panel_host.context().device());
+                for pin in released {
+                    rt.pinned_slots
+                        .release_slot(pin.output_id(), pin.slot_key());
+                }
+            }
         }
+        rt.poll_deferred_gpu_pins();
         if rt.state.has_inactive_sync_commit() {
             // While all outputs are awaiting VBlank, offscreen capture has not run yet: signal only
             // uncaptured inactive windows now and preserve `inactive_sync_commit` when a toplevel
@@ -1069,5 +1228,123 @@ mod tests {
         assert!(!idle.mark_all_outputs_dirty);
         assert!(!idle.mark_composited_outputs_dirty);
         assert!(!idle.global_scene_work);
+    }
+
+    #[test]
+    fn capture_wait_timeout_skips_poll_clamp_for_sync_fd_and_avoids_spin_when_pinned() {
+        let base = Duration::from_millis(32);
+        let output_a = OutputId(1);
+        let mut pinned_slots = crate::image_capture::OutputSlotPinRegistry::new();
+        let mut outputs_handled_this_turn = std::collections::HashSet::new();
+
+        // Output already handled this turn -> not eligible for duplicate offscreen pass.
+        outputs_handled_this_turn.insert(output_a);
+        let can_capture_handled =
+            |oid| !outputs_handled_this_turn.contains(&oid) && pinned_slots.can_accept_new_pin(oid);
+        assert!(!can_capture_handled(output_a));
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: true,
+                    in_flight_shm: false,
+                    in_flight_capture: false,
+                    post_render_due: can_capture_handled(output_a),
+                },
+            ),
+            base
+        );
+
+        // Next turn with 1 distinct pinned slot -> still gated (no Duration::ZERO spin).
+        outputs_handled_this_turn.clear();
+        assert!(pinned_slots.pin_slot(output_a, 100));
+        let can_capture_pinned =
+            |oid| !outputs_handled_this_turn.contains(&oid) && pinned_slots.can_accept_new_pin(oid);
+        assert!(!can_capture_pinned(output_a));
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: true,
+                    in_flight_shm: false,
+                    in_flight_capture: false,
+                    post_render_due: can_capture_pinned(output_a),
+                },
+            ),
+            base
+        );
+
+        // SyncFd-backed jobs are omitted from the 2 ms poll clamp; ImplicitFallback uses it.
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: false,
+                    in_flight_shm: false,
+                    in_flight_capture: false,
+                    post_render_due: false,
+                },
+            ),
+            base
+        );
+        assert_eq!(
+            apply_capture_wait_timeout(
+                base,
+                CaptureWaitFlags {
+                    any_slot_available: false,
+                    in_flight_shm: true,
+                    in_flight_capture: false,
+                    post_render_due: false,
+                },
+            ),
+            ASYNC_CAPTURE_POLL_INTERVAL
+        );
+    }
+
+    #[test]
+    fn sync_fd_calloop_completion_fires_while_vblank_pending() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        struct MockLoopState {
+            vblank_pending: bool,
+            completed_job: Option<crate::image_capture::AsyncDmabufJobId>,
+            pinned_slots: crate::image_capture::OutputSlotPinRegistry,
+        }
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<MockLoopState>::try_new().expect("EventLoop");
+        let output_id = OutputId(5);
+        let slot_key = 77;
+        let job_id = crate::image_capture::AsyncDmabufJobId(11);
+        let (read_sock, mut write_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut st = MockLoopState {
+            vblank_pending: true,
+            completed_job: None,
+            pinned_slots: crate::image_capture::OutputSlotPinRegistry::new(),
+        };
+        assert!(st.pinned_slots.pin_slot(output_id, slot_key));
+
+        let source = smithay::reexports::calloop::generic::Generic::new(
+            std::os::fd::OwnedFd::from(read_sock),
+            smithay::reexports::calloop::Interest::READ,
+            smithay::reexports::calloop::Mode::Level,
+        );
+        event_loop
+            .handle()
+            .insert_source(source, move |_, _, state: &mut MockLoopState| {
+                state.completed_job = Some(job_id);
+                state.pinned_slots.release_slot(output_id, slot_key);
+                Ok(smithay::reexports::calloop::PostAction::Remove)
+            })
+            .expect("insert sync_fd source");
+
+        write_sock.write_all(&[1]).expect("signal sync_fd");
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut st)
+            .expect("dispatch");
+        assert!(st.vblank_pending);
+        assert_eq!(st.completed_job, Some(job_id));
+        assert!(st.pinned_slots.can_accept_new_pin(output_id));
     }
 }
