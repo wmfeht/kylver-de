@@ -218,7 +218,7 @@ fn verify_staging_passes_for_valid_destdir_install_with_all_real_assets() {
         "6 binaries",
         "10 asset dirs",
         "23 extensions",
-        "16 sync targets",
+        "17 sync targets",
         "5 systemd units",
         "3 D-Bus services",
     ] {

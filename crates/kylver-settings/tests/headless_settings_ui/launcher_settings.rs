@@ -348,8 +348,8 @@ fn launcher_pin_filter_preserves_full_shortcuts_keyboard_reorder_and_empty_state
     UiStep::new("launcher-unpin-apps.firefox", "unpin final pin").click(&mut rt);
     assert!(rt.inspect_state(|s| s.pinned_items.is_empty()));
     assert!(rt.runtime().find("launcher-pins-empty").is_some());
+    assert!(rt.runtime().find("launcher-pins-filter-empty").is_none());
     assert!(has_text_containing(&rt, "No pinned items yet."));
-    assert!(!has_text_containing(&rt, "hidden items"));
 }
 
 #[test]

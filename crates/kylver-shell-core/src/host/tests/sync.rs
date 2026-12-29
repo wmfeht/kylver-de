@@ -26,7 +26,7 @@ fn shell_command_sync_handles_list_status_tone_preview_and_invalid_inherit() {
     assert_eq!(list_snap.global_tone, ThemeTone::Default);
     assert_eq!(list_snap.targets.len(), 1);
     assert_eq!(list_snap.targets[0].id, "kylver.test-app");
-    assert!(list_snap.targets[0].active);
+    assert!(!list_snap.targets[0].active);
 
     // 2. Preview produces unified diff with ZERO disk writes.
     let target_file = tmp.path().join("config/test-app/theme.conf");
@@ -51,6 +51,18 @@ fn shell_command_sync_handles_list_status_tone_preview_and_invalid_inherit() {
             .contains("+tone=default")
     );
     assert!(!target_file.exists(), "Preview must not write to disk");
+
+    // Enable the target explicitly before testing tone/reconciliation (plugins start disabled).
+    let (ok, payload) = send_sync(
+        &mut runtime,
+        &records,
+        3,
+        &SyncCommand::SetMode {
+            target: "kylver.test-app".to_owned(),
+            mode: kylver_protocol::ipc::SyncTargetMode::Enabled,
+        },
+    );
+    assert!(ok, "SetMode(Enabled) must succeed: {payload}");
 
     set_tone(&mut runtime, &records, &target_file);
     check_invalid_and_revert(&mut runtime, &records, &target_file);
