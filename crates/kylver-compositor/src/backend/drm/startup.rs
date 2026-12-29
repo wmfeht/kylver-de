@@ -495,8 +495,19 @@ fn init_ipc_dmabuf_and_xwayland(
         })
         .map(|slot| slot.primary_plane_formats.clone())
         .unwrap_or_default();
-    let dmabuf_advertised = display_ctx.state.init_dmabuf_from_vulkan(
+    let capture_modifiers = if hw
+        .panel_host
+        .context()
+        .capabilities()
+        .supports_dmabuf_export
+    {
+        hw.panel_host.context().capture_format_modifiers()
+    } else {
+        &[]
+    };
+    let dmabuf_advertised = display_ctx.state.init_dmabuf_from_vulkan_with_capture(
         hw.panel_host.context().drm_format_modifiers(),
+        capture_modifiers,
         Some(&initial_dmabuf_formats),
         Some(hw.dev.render_node.dev_id()),
     );

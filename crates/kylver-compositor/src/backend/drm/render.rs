@@ -524,8 +524,19 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.wgpu_maintenance.reset();
     super::cross_gpu::probe_all_active_secondary_gpu_tiers(rt);
     let primary_formats = rt.primary_plane_formats_for_dmabuf();
-    let _ = rt.state.init_dmabuf_from_vulkan(
+    let capture_modifiers = if rt
+        .panel_host
+        .context()
+        .capabilities()
+        .supports_dmabuf_export
+    {
+        rt.panel_host.context().capture_format_modifiers()
+    } else {
+        &[]
+    };
+    let _ = rt.state.init_dmabuf_from_vulkan_with_capture(
         rt.panel_host.context().drm_format_modifiers(),
+        capture_modifiers,
         Some(&primary_formats),
         Some(rt.render_node.dev_id()),
     );
