@@ -292,22 +292,23 @@ fn execute_paste(id: &str, ectx: &EffectCtx<'_>) {
             ));
         return;
     }
-    if let Some(target_id) = ectx.active_modal.target_window_id() {
-        let alive = hub
-            .snapshot()
+    let target_id = ectx.active_modal.target_window_id();
+    let target_alive = target_id.is_some_and(|tid| {
+        hub.snapshot()
             .compositor
             .raw()
             .windows
             .iter()
-            .any(|w| w.id == target_id);
-        if alive {
-            ectx.dispatcher.dispatch(ShellAction::PasteToWindow {
-                window_id: target_id,
-                entry_id: id.to_owned(),
-            });
-        }
-    }
+            .any(|w| w.id == tid && !w.stashed)
+    });
+    // `wl-copy` exits after roundtripping `set_selection`; close modal first to drop keyboard grab.
     dispatch_paste_succeeded(ectx);
+    if let Some(window_id) = target_id.filter(|_| target_alive) {
+        ectx.dispatcher.dispatch(ShellAction::PasteToWindow {
+            window_id,
+            entry_id: id.to_owned(),
+        });
+    }
 }
 
 fn dispatch_paste_succeeded(ectx: &EffectCtx<'_>) {

@@ -168,8 +168,8 @@ fn assert_unbound_power_requests(state: &WaylandShellState) {
 
 #[test]
 fn registry_dispatch_negotiates_shell_manager_version_and_gates_quit_session() {
-    for advertised_version in 1_u32..=21 {
-        let expected_bound = advertised_version.min(20);
+    for advertised_version in 1_u32..=22 {
+        let expected_bound = advertised_version.min(21);
         let expected_quit_session = advertised_version >= 2;
         let expected_night_light = advertised_version >= 3;
         let expected_v4 = advertised_version >= 4;
@@ -226,6 +226,12 @@ fn assert_hdr_support(state: &WaylandShellState, advertised_version: u32, expect
         advertised_version >= 20,
         "advertised version {advertised_version} should return retry_resume_window={}",
         advertised_version >= 20
+    );
+    assert_eq!(
+        state.paste_window(42),
+        advertised_version >= 21,
+        "advertised version {advertised_version} should return paste_window={}",
+        advertised_version >= 21
     );
     assert_eq!(
         state.set_window_hdr(42, "{}"),

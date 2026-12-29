@@ -63,7 +63,10 @@ delegate_noop!(KbdTestClient: ignore client_toplevel::XdgToplevel);
 
 macro_rules! kbd_dispatch {
     ($proxy:ty => $handler:ident) => {
-        impl Dispatch<$proxy, ()> for KbdTestClient {
+        kbd_dispatch!(KbdTestClient: $proxy => $handler);
+    };
+    ($client:ty: $proxy:ty => $handler:ident) => {
+        impl Dispatch<$proxy, ()> for $client {
             fn event(
                 state: &mut Self,
                 proxy: &$proxy,
@@ -385,4 +388,271 @@ fn super_shift_v_remains_workflow_chord() {
         "Super+Shift+V must remain a workflow chord, got {:?}",
         env.data.events
     );
+}
+
+fn expected_paste_events(mods: u32) -> Vec<KbdEvent> {
+    vec![
+        KbdEvent::Modifiers { depressed: mods },
+        KbdEvent::Key {
+            evdev: EV_V,
+            pressed: true,
+        },
+        KbdEvent::Key {
+            evdev: EV_V,
+            pressed: false,
+        },
+        KbdEvent::Modifiers { depressed: 0 },
+    ]
+}
+
+fn first_window_id(env: &TestEnv) -> kylver_core::WindowId {
+    env.state
+        .windows
+        .keys()
+        .next()
+        .copied()
+        .expect("registered window id")
+}
+
+fn assert_paste_shortcut(
+    env: &mut TestEnv,
+    win_id: kylver_core::WindowId,
+    app_id: &str,
+    expected_mods: u32,
+) {
+    env.set_app_id(app_id);
+    env.data.events.clear();
+    assert!(env.state.paste_window(win_id));
+    env.sync();
+    assert_eq!(env.data.events, expected_paste_events(expected_mods));
+}
+
+#[test]
+fn paste_window_sends_ctrl_v_for_gui_and_ctrl_shift_v_for_terminals_even_when_ucp_disabled() {
+    let mut env = TestEnv::new("kylver-paste-window-shortcuts", false);
+    let win_id = first_window_id(&env);
+
+    assert_paste_shortcut(&mut env, win_id, "firefox", CTRL_MASK);
+    assert_paste_shortcut(&mut env, win_id, "foot", CTRL_MASK | SHIFT_MASK);
+
+    env.state.workflow_registry.set_overrides(KeybindOverrides {
+        universal_copy_paste: UniversalCopyPastePolicy {
+            enabled: false,
+            terminals: vec![MatchPattern::Glob("my-custom-term-*".to_owned())],
+            exclusions: Vec::new(),
+        },
+        ..KeybindOverrides::default()
+    });
+    assert_paste_shortcut(
+        &mut env,
+        win_id,
+        "my-custom-term-dev",
+        CTRL_MASK | SHIFT_MASK,
+    );
+}
+
+#[derive(Default)]
+struct TestShellClient {
+    compositor: Option<WlCompositor>,
+    manager:
+        Option<kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1>,
+}
+
+impl TestShellClient {
+    fn on_registry(
+        &mut self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    self.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                }
+                "kylver_shell_manager_v1" => {
+                    self.manager = Some(reg.bind(name, version.min(21), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+kbd_dispatch!(TestShellClient: wl_registry::WlRegistry => on_registry);
+
+delegate_noop!(TestShellClient: ignore WlCompositor);
+delegate_noop!(TestShellClient: ignore ClientSurface);
+delegate_noop!(
+    TestShellClient: ignore kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1
+);
+delegate_noop!(
+    TestShellClient: ignore kylver_protocol::wayland::client::kylver_shell_panel_v1::KylverShellPanelV1
+);
+
+struct ConnectedShellPanel {
+    conn: Connection,
+    manager: kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1,
+    panel: kylver_protocol::wayland::client::kylver_shell_panel_v1::KylverShellPanelV1,
+}
+
+impl ConnectedShellPanel {
+    fn flush_into(&self, env: &mut TestEnv) {
+        let _ = self.conn.flush();
+        let _ = env.display.dispatch_clients(&mut env.state);
+        let _ = env.display.flush_clients();
+        env.sync();
+    }
+}
+
+fn attach_exclusive_shell_panel(env: &mut TestEnv) -> ConnectedShellPanel {
+    use kylver_protocol::wayland::client::kylver_shell_manager_v1::{
+        KeyboardInteractivity, PanelLayer, PanelRole,
+    };
+
+    let (shell_srv, shell_cli) = UnixStream::pair().expect("shell socket pair");
+    env.display
+        .handle()
+        .insert_client(shell_srv, Arc::new(ClientState::trusted_shell()))
+        .expect("insert trusted shell");
+    let conn = Connection::from_socket(shell_cli).expect("shell conn");
+    let mut queue = conn.new_event_queue::<TestShellClient>();
+    let qh = queue.handle();
+    let mut data = TestShellClient::default();
+    let _ = conn.display().get_registry(&qh, ());
+    for _ in 0..4 {
+        let _ = conn.flush();
+        let _ = env.display.dispatch_clients(&mut env.state);
+        let _ = env.display.flush_clients();
+        let _ = queue.dispatch_pending(&mut data);
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = queue.dispatch_pending(&mut data);
+    }
+    let manager = data.manager.expect("shell manager");
+    let surf = data
+        .compositor
+        .expect("shell compositor")
+        .create_surface(&qh, ());
+    let panel = manager.create_panel(
+        &surf,
+        None,
+        PanelRole::Modal,
+        PanelLayer::Overlay,
+        "luau-modal".to_owned(),
+        &qh,
+        (),
+    );
+    panel.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    panel.set_visible(1);
+    let connected = ConnectedShellPanel {
+        conn,
+        manager,
+        panel,
+    };
+    connected.flush_into(env);
+    connected
+}
+
+#[test]
+fn paste_window_refuses_missing_locked_and_exclusive_shell_targets() {
+    let mut env = TestEnv::new("kylver-paste-window-guards", false);
+    let win_id = first_window_id(&env);
+    env.set_app_id("firefox");
+
+    env.data.events.clear();
+    assert!(!env.state.paste_window(kylver_core::WindowId(99_999)));
+    env.sync();
+    assert!(env.data.events.is_empty());
+
+    env.state.dispatch(kylver_core::Action::LockSession);
+    env.data.events.clear();
+    assert!(!env.state.paste_window(win_id));
+    env.sync();
+    assert!(env.data.events.is_empty());
+    env.state.dispatch(kylver_core::Action::SessionUnlocked);
+
+    let shell = attach_exclusive_shell_panel(&mut env);
+    env.data.events.clear();
+    assert!(!env.state.paste_window(win_id));
+    env.sync();
+    assert!(
+        env.data.events.is_empty(),
+        "must not inject paste while exclusive shell panel is visible"
+    );
+
+    shell.panel.set_visible(0);
+    let (lo, hi) = kylver_protocol::wayland::pack_u64(win_id.0);
+    shell.manager.paste_window(lo, hi);
+    shell.flush_into(&mut env);
+
+    // Focus restoration after hiding the exclusive modal sends initial modifier state.
+    let mut expected = vec![KbdEvent::Modifiers { depressed: 0 }];
+    expected.extend(expected_paste_events(CTRL_MASK));
+    assert_eq!(env.data.events, expected);
+
+    env.state.dispatch(kylver_core::Action::StashWindow(win_id));
+    assert!(env.state.core.is_window_stashed(win_id));
+    env.data.events.clear();
+    assert!(!env.state.paste_window(win_id));
+    env.sync();
+    assert!(
+        env.data.events.is_empty(),
+        "must not inject paste into a stashed window"
+    );
+}
+
+#[test]
+fn paste_window_clears_logo_and_alt_and_restores_previous_modifiers() {
+    const EV_LEFTALT: u32 = 56;
+    const ALT_MASK: u32 = 1 << 3;
+
+    let mut env = TestEnv::new("kylver-paste-window-mods", false);
+    let win_id = first_window_id(&env);
+
+    env.press(EV_LEFTMETA);
+    env.press(EV_LEFTALT);
+    env.press(EV_LEFTSHIFT);
+    env.sync();
+    let held_mask = LOGO_MASK | ALT_MASK | SHIFT_MASK;
+    let saved_mods = env.state.modifiers;
+    assert!(saved_mods.logo && saved_mods.alt && saved_mods.shift);
+
+    for (app_id, expected_synth) in [("firefox", CTRL_MASK), ("foot", CTRL_MASK | SHIFT_MASK)] {
+        env.set_app_id(app_id);
+        env.data.events.clear();
+        assert!(env.state.paste_window(win_id));
+        env.sync();
+        assert_eq!(
+            env.data.events,
+            vec![
+                KbdEvent::Modifiers {
+                    depressed: expected_synth,
+                },
+                KbdEvent::Key {
+                    evdev: EV_V,
+                    pressed: true,
+                },
+                KbdEvent::Key {
+                    evdev: EV_V,
+                    pressed: false,
+                },
+                KbdEvent::Modifiers {
+                    depressed: held_mask,
+                },
+            ],
+            "paste_window must clear logo/alt and restore modifiers for {app_id}"
+        );
+        assert_eq!(env.state.modifiers, saved_mods);
+    }
+
+    env.release(EV_LEFTSHIFT);
+    env.release(EV_LEFTALT);
+    env.release(EV_LEFTMETA);
 }

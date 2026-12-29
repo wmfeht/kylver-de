@@ -142,6 +142,14 @@ impl WaylandShellState {
         )
     }
 
+    #[must_use]
+    pub fn paste_window(&self, window_id: u64) -> bool {
+        let (lo, hi) = pack_u64(window_id);
+        self.send_versioned(RequestVersion::Required(21), "paste_window", |manager| {
+            manager.paste_window(lo, hi);
+        })
+    }
+
     pub fn close_window(&self, window_id: u64) {
         if let Some(manager) = &self.manager {
             let (lo, hi) = pack_u64(window_id);

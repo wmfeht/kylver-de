@@ -338,3 +338,116 @@ fn clipboard_bar_widget_renders_open_and_closed_states() {
     let _mutex_check = Mutex::new(());
     hub.stop();
 }
+
+fn seed_modal_with_target(
+    window_id: Option<u64>,
+) -> (
+    ServiceHub,
+    ActiveModalState,
+    ClipboardModalOverlay,
+    std::sync::mpsc::Receiver<ShellAction>,
+    Arc<AtomicUsize>,
+    String,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let active = ActiveModalState::new();
+    let hub = ServiceHub::offline();
+    let entry = hub
+        .clipboard()
+        .record_text("hello world", &["text/plain"])
+        .expect("record entry")
+        .expect("entry created");
+    if let Some(id) = window_id {
+        let mut raw = hub.snapshot().compositor.raw().clone();
+        raw.windows = vec![kylver_protocol::ipc::WindowSummary {
+            id,
+            title: "Target".to_owned(),
+            app_id: "foot".to_owned(),
+            workspace_id: 1,
+            focused: true,
+            geometry: [0, 0, 800, 600],
+            ..kylver_protocol::ipc::WindowSummary::default()
+        }];
+        hub.update_compositor_snapshot(raw);
+    }
+    let (_, spec) = crate::resolve_native_modal(CLIPBOARD_MODAL_ID).expect("clipboard spec");
+    let _ = active.set_with_target(
+        ActiveModal {
+            ext_id: CLIPBOARD_MODAL_ID.to_owned(),
+            spec,
+            args: json!({}),
+            monitor: None,
+        },
+        window_id,
+    );
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let close_counter = Arc::clone(&close_calls);
+    let close_active = active.clone();
+    let overlay = ClipboardModalOverlay::new(Some(hub.clone()), active.clone(), dispatcher)
+        .with_on_close(Arc::new(move |_, disp| {
+            close_counter.fetch_add(1, Ordering::Relaxed);
+            let _ = close_active.clear();
+            disp.dispatch(ShellAction::HidePanel("luau-modal".to_owned()));
+        }));
+    overlay.open(&json!({}));
+    (hub, active, overlay, rx, close_calls, entry.id)
+}
+
+#[test]
+fn click_and_enter_close_modal_before_dispatching_paste_to_window() {
+    for via_enter in [false, true] {
+        let (hub, active, overlay, rx, close_calls, entry_id) = seed_modal_with_target(Some(42));
+        if via_enter {
+            let handled = overlay.handle_key(&rune::KeyEvent::from(rune::Key::Enter));
+            assert!(handled.is_some());
+        } else {
+            overlay.dispatch_action(ClipboardModalAction::SelectEntry {
+                id: entry_id.clone(),
+            });
+        }
+
+        assert!(!active.is_open());
+        assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+        let actions: Vec<ShellAction> = rx.try_iter().collect();
+        let hide_pos = actions
+            .iter()
+            .position(|a| matches!(a, ShellAction::HidePanel(id) if id == "luau-modal"))
+            .expect("HidePanel dispatched");
+        let paste_pos = actions
+            .iter()
+            .position(|a| {
+                matches!(
+                    a,
+                    ShellAction::PasteToWindow { window_id: 42, entry_id: eid } if eid == &entry_id
+                )
+            })
+            .expect("PasteToWindow dispatched");
+        assert!(
+            hide_pos < paste_pos,
+            "modal must close before PasteToWindow is dispatched: {actions:?}"
+        );
+        hub.stop();
+    }
+}
+
+#[test]
+fn paste_without_live_target_closes_modal_without_paste_action() {
+    let (hub, active, overlay, rx, close_calls, entry_id) = seed_modal_with_target(None);
+    overlay.dispatch_action(ClipboardModalAction::SelectEntry { id: entry_id });
+
+    assert!(!active.is_open());
+    assert_eq!(close_calls.load(Ordering::Relaxed), 1);
+    let actions: Vec<ShellAction> = rx.try_iter().collect();
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, ShellAction::HidePanel(id) if id == "luau-modal"))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, ShellAction::PasteToWindow { .. }))
+    );
+    hub.stop();
+}

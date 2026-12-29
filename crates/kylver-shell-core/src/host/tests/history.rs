@@ -208,3 +208,63 @@ fn run_command_records_history_and_clear_command_history_clears_it() {
         "clear-command-history must persist cleared store"
     );
 }
+
+#[test]
+fn paste_to_window_invokes_paste_window_skips_missing_and_falls_back_to_focus() {
+    let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+    let mut raw = runtime.hub.snapshot().compositor.raw().clone();
+    raw.windows = vec![
+        kylver_protocol::ipc::WindowSummary {
+            id: 77,
+            title: "Editor".to_owned(),
+            app_id: "code".to_owned(),
+            workspace_id: 1,
+            focused: true,
+            geometry: [0, 0, 800, 600],
+            ..kylver_protocol::ipc::WindowSummary::default()
+        },
+        kylver_protocol::ipc::WindowSummary {
+            id: 88,
+            title: "Stashed".to_owned(),
+            app_id: "foot".to_owned(),
+            workspace_id: 1,
+            stashed: true,
+            geometry: [0, 0, 800, 600],
+            ..kylver_protocol::ipc::WindowSummary::default()
+        },
+    ];
+    runtime.hub.update_compositor_snapshot(raw);
+
+    runtime.handle_action(ShellAction::PasteToWindow {
+        window_id: 999,
+        entry_id: "e1".to_owned(),
+    });
+    runtime.handle_action(ShellAction::PasteToWindow {
+        window_id: 88,
+        entry_id: "e1".to_owned(),
+    });
+    {
+        let rec = records.lock().expect("records lock");
+        assert!(rec.paste_windows.is_empty());
+        assert!(rec.focused_windows.is_empty());
+    }
+
+    runtime.handle_action(ShellAction::PasteToWindow {
+        window_id: 77,
+        entry_id: "e1".to_owned(),
+    });
+    {
+        let rec = records.lock().expect("records lock");
+        assert_eq!(rec.paste_windows, vec![77]);
+        assert!(rec.focused_windows.is_empty());
+    }
+
+    records.lock().expect("records lock").fail_paste_window = true;
+    runtime.handle_action(ShellAction::PasteToWindow {
+        window_id: 77,
+        entry_id: "e2".to_owned(),
+    });
+    let rec = records.lock().expect("records lock");
+    assert_eq!(rec.paste_windows, vec![77, 77]);
+    assert_eq!(rec.focused_windows, vec![77]);
+}
