@@ -101,10 +101,14 @@ pub(crate) fn muted_pill_fill(look: &KylverLook) -> Color {
     surface_fill(look, look.fill.muted, look.bg_elevated, 0.55)
 }
 
+pub(crate) fn startmenu_help_fill(look: &KylverLook) -> Color {
+    look.transparency.panel_fill(look.bg_elevated)
+}
+
 #[must_use]
 pub(crate) fn startmenu_help_look(look: &KylverLook) -> HelpLook {
     let kit = &look.kit;
-    let fill = look.transparency.panel_fill(look.bg_elevated);
+    let fill = startmenu_help_fill(look);
     let border = look.transparency.frosted_border(look.border_base);
     TooltipStyle::from_kit(kit, TooltipAppearance::Compact)
         .fill(fill)
@@ -179,7 +183,11 @@ fn should_use_snapshot_look(state: &StartMenuState, ctx: &SurfaceContext) -> boo
     if ctx.snapshot.theme.revision > 0 || ctx.snapshot.decoration.revision > 0 {
         return true;
     }
-    ctx.snapshot.config.launcher.transparency != state.config.transparency
+    let next_transparency = ctx.snapshot.config.launcher.transparency;
+    if next_transparency != state.config.transparency {
+        return true;
+    }
+    !next_transparency && state.look.transparency.enabled
 }
 
 pub fn component_view(

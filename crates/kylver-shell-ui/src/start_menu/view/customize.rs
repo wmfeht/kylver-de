@@ -49,7 +49,10 @@ pub(super) fn customize_dialog(state: &StartMenuState, look: &KylverLook) -> Opt
         .w(DIALOG_WIDTH.min(state.viewport_width() - 24.0).max(320.0))
         .max_h(card_max_h)
         .radius(look.panel_corner_radius(radius_px(look, 12.0)))
-        .fill(look.transparency.opaque(look.bg_overlay))
+        .fill(Color {
+            a: 1.0,
+            ..look.bg_overlay
+        })
         .border(1.0, look.border_base)
         .box_shadow(Shadow {
             y: 12.0,
