@@ -127,8 +127,7 @@ fn send_sync(
     (last.1, last.2.clone())
 }
 
-fn set_tone(runtime: &mut TestHost, records: &Records, target_file: &Path) {
-    // 3. Global SetTone(Darker) updates global tone and reconciles the active target.
+fn assert_global_tone_rejected(runtime: &mut TestHost, records: &Records) {
     let (ok, payload) = send_sync(
         runtime,
         records,
@@ -138,22 +137,61 @@ fn set_tone(runtime: &mut TestHost, records: &Records, target_file: &Path) {
             tone: SyncToneOverride::Darker,
         },
     );
-    assert!(ok, "SetTone(Darker) must succeed: {payload}");
+    assert!(!ok, "global SetTone(Darker) must be rejected: {payload}");
+    let err_val: serde_json::Value = serde_json::from_str(&payload).expect("decode error JSON");
+    assert!(
+        err_val["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("Appearance")),
+        "expected Appearance diagnostic, got {err_val}"
+    );
+}
+
+fn set_tone(runtime: &mut TestHost, records: &Records, target_file: &Path) {
+    assert_global_tone_rejected(runtime, records);
+
+    // 3b. Per-target SetTone(Darker) overrides only that target and reconciles it.
+    let (ok, payload) = send_sync(
+        runtime,
+        records,
+        4,
+        &SyncCommand::SetTone {
+            target: Some("kylver.test-app".to_owned()),
+            tone: SyncToneOverride::Darker,
+        },
+    );
+    assert!(ok, "per-target SetTone(Darker) must succeed: {payload}");
     let run_report: SyncRunReport = serde_json::from_str(&payload).expect("decode SyncRunReport");
-    assert_eq!(run_report.targets.len(), 1);
-    assert_eq!(run_report.targets[0].status, SyncTargetState::Ok);
-    assert_eq!(run_report.targets[0].files_written, 1);
+    assert_eq!(
+        (
+            run_report.targets.len(),
+            run_report.targets[0].status,
+            run_report.targets[0].files_written,
+        ),
+        (1, SyncTargetState::Ok, 1)
+    );
     let written = std::fs::read_to_string(target_file).expect("read synced file");
     assert!(written.contains("tone=darker"));
 
-    // 4. Status reflects updated global tone and synced target status.
-    let (ok, payload) = send_sync(runtime, records, 4, &SyncCommand::Status);
+    // 4. Status keeps global_tone at Appearance's Default while showing the target override.
+    let (ok, payload) = send_sync(runtime, records, 5, &SyncCommand::Status);
     assert!(ok, "Status must succeed: {payload}");
     let status_snap: SyncStatusSnapshot =
         serde_json::from_str(&payload).expect("decode SyncStatusSnapshot");
-    assert_eq!(status_snap.global_tone, ThemeTone::Darker);
-    assert_eq!(status_snap.targets[0].effective_tone, ThemeTone::Darker);
-    assert_eq!(status_snap.targets[0].status, SyncTargetState::Ok);
+    assert_eq!(
+        (
+            status_snap.global_tone,
+            status_snap.targets[0].tone_override,
+            status_snap.targets[0].effective_tone,
+            status_snap.targets[0].status,
+        ),
+        (
+            ThemeTone::Default,
+            Some(ThemeTone::Darker),
+            ThemeTone::Darker,
+            SyncTargetState::Ok,
+        )
+    );
 }
 
 fn check_invalid_and_revert(runtime: &mut TestHost, records: &Records, target_file: &Path) {

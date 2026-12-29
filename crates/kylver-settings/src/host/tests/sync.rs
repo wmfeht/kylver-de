@@ -116,3 +116,50 @@ fn offline_fallback_defers_writes_and_tracks_pending_until_sync_now() {
     assert!(!cleared.pending_global);
     assert!(cleared.pending_targets.is_empty());
 }
+
+#[test]
+fn in_memory_patch_and_clone_theme_refresh_sync_default_tone() {
+    use crate::host::InMemorySettingsHost;
+    use kylver_tokens::{ThemeOverride, ThemeTone};
+
+    let host = InMemorySettingsHost::new();
+    let initial_slug = host.theme_snapshot().active_preset;
+    host.save_theme_variant(&initial_slug, ThemeTone::Contrast)
+        .expect("set initial variant");
+    host.save_theme_variant("kylver-light", ThemeTone::Darker)
+        .expect("set light variant");
+    assert_eq!(host.sync_status().global_tone, ThemeTone::Contrast);
+
+    host.patch_theme(&ThemeOverride {
+        preset: Some("kylver-light".to_owned()),
+        ..ThemeOverride::default()
+    })
+    .expect("patch preset");
+    let after_patch = host.sync_status();
+    assert_eq!(
+        (
+            after_patch.global_tone,
+            after_patch
+                .targets
+                .iter()
+                .find(|t| t.id == "kylver.kitty")
+                .map(|t| t.effective_tone),
+        ),
+        (ThemeTone::Darker, Some(ThemeTone::Darker))
+    );
+
+    host.clone_theme("kylver-light", "Custom Clone")
+        .expect("clone theme");
+    let after_clone = host.sync_status();
+    assert_eq!(
+        (
+            after_clone.global_tone,
+            after_clone
+                .targets
+                .iter()
+                .find(|t| t.id == "kylver.kitty")
+                .map(|t| t.effective_tone),
+        ),
+        (ThemeTone::Default, Some(ThemeTone::Default))
+    );
+}

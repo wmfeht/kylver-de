@@ -119,9 +119,7 @@ fn wave4_blocker1_cross_process_ledger_stays_in_sync_across_instances() {
 
     // Instance B preview & run with updated tone succeed with ZERO false conflicts
     // because Instance B reloads Instance A's recorded file hashes before running!
-    svc_b
-        .set_global_tone(ThemeTone::Darker)
-        .expect("set darker");
+    svc_b.set_default_tone(ThemeTone::Darker);
     let prev_b = svc_b.preview(None, &inputs).expect("preview B");
     assert!(prev_b.targets[0].files.iter().any(|f| f.changed));
     assert!(prev_b.targets[0].files.iter().all(|f| !f.conflict));

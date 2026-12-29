@@ -125,15 +125,10 @@ impl SyncService {
             self.set_target_tone(target, tone)?;
             return self.run_if_auto_sync(Some(target), inputs);
         }
-        let Some(resolved) = tone.as_tone() else {
-            return Err(ServiceError::InvalidArgs(
-                "tone \"inherit\" is only valid for a specific target, not the global tone"
-                    .to_owned(),
-            ));
-        };
-        self.set_default_tone(resolved);
-        let next_inputs = inputs.clone().with_tone(resolved);
-        self.run_if_auto_sync(None, &next_inputs)
+        Err(ServiceError::InvalidArgs(
+            "global sync tone now follows Appearance's theme variant; set a theme variant in Appearance or pass a target to override one app"
+                .to_owned(),
+        ))
     }
 
     fn auto_sync_decision(&self, target_id: Option<&str>) -> AutoSyncDecision {

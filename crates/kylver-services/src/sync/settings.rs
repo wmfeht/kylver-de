@@ -2,7 +2,6 @@
 
 use crate::ServiceError;
 use kylver_protocol::ipc::{SyncTargetMode, SyncToneOverride};
-use kylver_tokens::ThemeTone;
 
 use super::{SyncConfig, SyncService, TargetUserConfig, validation};
 
@@ -19,11 +18,6 @@ impl SyncService {
             cfg.auto_sync_on_change = auto_sync_on_change;
             Ok(())
         })
-    }
-
-    pub fn set_global_tone(&self, tone: ThemeTone) -> Result<SyncConfig, ServiceError> {
-        self.set_default_tone(tone);
-        Ok(self.config())
     }
 
     pub fn set_target_mode(

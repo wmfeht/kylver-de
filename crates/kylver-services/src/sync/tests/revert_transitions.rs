@@ -127,7 +127,7 @@ fn revert_toml_create_then_append_and_empty_array_preserve_expected_state() {
     let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
-    svc.set_global_tone(ThemeTone::Darker).expect("tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("sync 2");
 
     let outcome = svc.revert("kylver.toml-append").expect("revert");
@@ -136,9 +136,9 @@ fn revert_toml_create_then_append_and_empty_array_preserve_expected_state() {
     assert_eq!(after.trim(), "[window]\nopacity = 0.85");
 
     fs::write(&toml_path, "[general]\nimport = []\n").expect("write empty arr");
-    svc.set_global_tone(ThemeTone::Default).expect("tone");
+    svc.set_default_tone(ThemeTone::Default);
     svc.run(None, false, &inputs).expect("sync 1 empty");
-    svc.set_global_tone(ThemeTone::Darker).expect("tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("sync 2 empty");
 
     let outcome_empty = svc.revert("kylver.toml-append").expect("revert empty");
@@ -158,7 +158,7 @@ fn revert_toml_create_then_append_preserves_user_added_items() {
     let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
-    svc.set_global_tone(ThemeTone::Darker).expect("tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("sync 2");
 
     let edited = fs::read_to_string(&toml_path)
@@ -185,7 +185,7 @@ fn revert_toml_scalar_replaced_by_array_then_append_restores_scalar_or_conflicts
     let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
-    svc.set_global_tone(ThemeTone::Darker).expect("tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("sync 2");
 
     let edited = fs::read_to_string(&toml_path)
@@ -225,7 +225,7 @@ fn revert_handles_scalar_object_and_object_scalar_transitions_across_resyncs() {
     let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
-    svc.set_global_tone(ThemeTone::Darker).expect("tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("sync 2");
 
     let mut cur: serde_json::Value =
@@ -278,7 +278,7 @@ fn revert_object_to_scalar_restores_pre_first_sync_value_and_removes_created_obj
     let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
-    svc.set_global_tone(ThemeTone::Darker).expect("tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("sync 2");
 
     let mut cur: serde_json::Value =
@@ -300,9 +300,9 @@ fn revert_object_to_scalar_restores_pre_first_sync_value_and_removes_created_obj
     );
 
     fs::write(&settings_path, "{\n  \"editor.wordWrap\": \"off\"\n}\n").expect("write created");
-    svc.set_global_tone(ThemeTone::Default).expect("tone");
+    svc.set_default_tone(ThemeTone::Default);
     svc.run(None, false, &inputs).expect("sync 1 created");
-    svc.set_global_tone(ThemeTone::Darker).expect("tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("sync 2 created");
 
     let reverted_created = svc.revert("kylver.obj-scalar").expect("revert created");
@@ -592,7 +592,7 @@ fn revert_toml_append_then_replace_preserves_preexisting_array() {
     let (_fx, toml_path, svc) = setup_append_fixture(&TOML_APPEND_TO_REPLACE);
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
-    svc.set_global_tone(ThemeTone::Darker).expect("tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("sync 2");
 
     let outcome = svc.revert("kylver.toml-append-rep").expect("revert");

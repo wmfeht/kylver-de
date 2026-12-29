@@ -181,7 +181,7 @@ fn revert_preserves_post_sync_vscode_word_wrap_across_resync() {
     let inputs = SyncRuntimeInputs::default();
 
     svc.run(None, false, &inputs).expect("first sync");
-    svc.set_global_tone(ThemeTone::Darker).expect("switch tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("second sync");
 
     let mut current: serde_json::Value =
@@ -471,7 +471,7 @@ fn resync_with_ledger_mutation(
     mutate(record);
     ledger.save_to_path(&fx.ledger_path).expect("save ledger");
 
-    svc.set_global_tone(ThemeTone::Darker).expect("switch tone");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("second sync");
     (fx, svc, settings_path, key, original)
 }

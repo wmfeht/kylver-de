@@ -24,15 +24,14 @@ fn tone_global_and_per_target_overrides_produce_distinct_outputs() {
     assert!(default_content.contains("# tone=default"));
 
     // Global darker tone
-    svc.set_global_tone(ThemeTone::Darker).expect("set darker");
+    svc.set_default_tone(ThemeTone::Darker);
     svc.run(None, false, &inputs).expect("darker sync");
     let darker_content = fs::read_to_string(&theme_file).expect("read darker");
     assert!(darker_content.contains("# tone=darker"));
     assert_ne!(default_content, darker_content);
 
     // Global lighter tone
-    svc.set_global_tone(ThemeTone::Lighter)
-        .expect("set lighter");
+    svc.set_default_tone(ThemeTone::Lighter);
     svc.run(None, false, &inputs).expect("lighter sync");
     let lighter_content = fs::read_to_string(&theme_file).expect("read lighter");
     assert!(lighter_content.contains("# tone=lighter"));
@@ -144,6 +143,21 @@ fn handle_ipc_command_rejects_global_inherit_tone() {
         )
         .expect_err("global inherit tone must be rejected");
     assert!(matches!(err, ServiceError::InvalidArgs(_)));
+
+    let global_err = svc
+        .handle_ipc_command(
+            &SyncCommand::SetTone {
+                target: None,
+                tone: SyncToneOverride::Darker,
+            },
+            &inputs,
+        )
+        .expect_err("global tone mutation must be rejected");
+    assert!(
+        matches!(global_err, ServiceError::InvalidArgs(ref msg) if msg.contains("Appearance")),
+        "unexpected error: {global_err:?}"
+    );
+    assert_eq!(svc.default_tone(), ThemeTone::Default);
 }
 
 #[test]

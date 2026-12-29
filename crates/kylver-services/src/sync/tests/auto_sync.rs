@@ -25,7 +25,7 @@ fn assert_empty_sync_report(svc: &SyncService, cmd: &SyncCommand, inputs: &SyncR
     );
 }
 
-fn deferred_kitty_commands() -> [SyncCommand; 4] {
+fn deferred_kitty_commands() -> [SyncCommand; 3] {
     [
         SyncCommand::SetTone {
             target: Some("kylver.kitty".to_owned()),
@@ -38,10 +38,6 @@ fn deferred_kitty_commands() -> [SyncCommand; 4] {
         },
         SyncCommand::ResetSettings {
             target: "kylver.kitty".to_owned(),
-        },
-        SyncCommand::SetTone {
-            target: None,
-            tone: SyncToneOverride::Lighter,
         },
     ]
 }
@@ -103,6 +99,13 @@ fn ipc_commands_defer_writes_and_track_pending_until_run_when_auto_sync_disabled
             "# sentinel\n"
         );
     }
+    let deferred_global = svc
+        .run_if_auto_sync(
+            None,
+            &inputs.clone().with_tone(kylver_tokens::ThemeTone::Lighter),
+        )
+        .expect("deferred global sync");
+    assert!(deferred_global.targets.is_empty());
     assert!(reloader.recorded_signals().is_empty());
 
     let run_target = SyncCommand::Run {
@@ -280,14 +283,13 @@ fn conflict_run_retains_pending_until_force_synced() {
         },
         &inputs,
     );
-    assert_empty_sync_report(
-        &svc,
-        &SyncCommand::SetTone {
-            target: None,
-            tone: SyncToneOverride::Darker,
-        },
-        &inputs,
-    );
+    let deferred_global = svc
+        .run_if_auto_sync(
+            None,
+            &inputs.clone().with_tone(kylver_tokens::ThemeTone::Darker),
+        )
+        .expect("deferred global sync");
+    assert!(deferred_global.targets.is_empty());
 
     let single = svc
         .run(Some("kylver.kitty"), false, &inputs)
@@ -344,14 +346,13 @@ fn error_run_retains_pending_state() {
         &inputs,
     )
     .expect("queue failing target");
-    assert_empty_sync_report(
-        &svc,
-        &SyncCommand::SetTone {
-            target: None,
-            tone: SyncToneOverride::Lighter,
-        },
-        &inputs,
-    );
+    let deferred_global = svc
+        .run_if_auto_sync(
+            None,
+            &inputs.clone().with_tone(kylver_tokens::ThemeTone::Lighter),
+        )
+        .expect("deferred global sync");
+    assert!(deferred_global.targets.is_empty());
 
     let single_err = svc
         .run(Some("user.failing"), false, &inputs)
