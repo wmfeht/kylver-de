@@ -235,7 +235,7 @@ fn spawn_trusted_shell_with_args_passes_extra_env_without_clobbering_wayland_soc
     let dir = TempDir::new().expect("create tempdir");
     let out_file = dir.path().join("env.txt");
     let script = format!(
-        "printf 'DESKTOP=%s\\nSOCK=%s\\nWL=%s\\n' \"$XDG_CURRENT_DESKTOP\" \"$KYLVER_SOCKET\" \"$WAYLAND_SOCKET\" > '{}'",
+        "printf 'DESKTOP=%s\\nSOCK=%s\\nWL=%s\\nNV=%s\\n' \"$XDG_CURRENT_DESKTOP\" \"$KYLVER_SOCKET\" \"$WAYLAND_SOCKET\" \"${{__GL_4718a5-unset}}\" > '{}'",
         out_file.display()
     );
 
@@ -247,6 +247,7 @@ fn spawn_trusted_shell_with_args_passes_extra_env_without_clobbering_wayland_soc
             "/run/user/1000/kylver-wayland-1.sock".to_owned(),
         ),
         ("WAYLAND_SOCKET".to_owned(), "999999".to_owned()),
+        ("__GL_4718a5".to_owned(), "0".to_owned()),
     ];
 
     let (_client, mut child) = spawn_trusted_shell_with_args(
@@ -262,11 +263,16 @@ fn spawn_trusted_shell_with_args_passes_extra_env_without_clobbering_wayland_soc
     assert!(status.success(), "helper script failed: {status}");
 
     let contents = fs::read_to_string(&out_file).expect("read dumped env");
-    assert!(contents.contains("DESKTOP=kylver\n"), "got: {contents}");
-    assert!(
-        contents.contains("SOCK=/run/user/1000/kylver-wayland-1.sock\n"),
-        "got: {contents}"
-    );
+    for expected in [
+        "DESKTOP=kylver\n",
+        "SOCK=/run/user/1000/kylver-wayland-1.sock\n",
+        "NV=unset\n",
+    ] {
+        assert!(
+            contents.contains(expected),
+            "missing {expected:?} in: {contents}"
+        );
+    }
     assert!(
         !contents.contains("WL=999999\n"),
         "extra_env must never overwrite pre-authenticated WAYLAND_SOCKET: {contents}"

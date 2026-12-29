@@ -597,12 +597,12 @@ impl Drop for LockerSupervisor {
     }
 }
 
-fn spawn_locker_process(
+fn build_locker_command(
     binary_hint: Option<&Path>,
     extra_args: &[String],
     socket_name: &str,
     extra_env: &[(String, String)],
-) -> std::io::Result<Child> {
+) -> std::process::Command {
     let binary = resolve_shell_binary(binary_hint);
     let xcursor_size = crate::cursor_theme::effective_cursor_size().to_string();
     let xcursor_theme = crate::cursor_theme::effective_cursor_theme_name();
@@ -616,20 +616,32 @@ fn spawn_locker_process(
         .env("XCURSOR_SIZE", xcursor_size)
         .env("XCURSOR_THEME", xcursor_theme)
         .env_remove("WAYLAND_SOCKET")
-        .env_remove("DISPLAY");
+        .env_remove("DISPLAY")
+        .env_remove("__GL_4718a5");
 
     for (key, value) in extra_env {
         if !matches!(
             key.as_str(),
-            "WAYLAND_SOCKET" | "WAYLAND_DISPLAY" | "DISPLAY"
+            "WAYLAND_SOCKET" | "WAYLAND_DISPLAY" | "DISPLAY" | "__GL_4718a5"
         ) {
             cmd.env(key, value);
         }
     }
 
+    cmd
+}
+
+fn spawn_locker_process(
+    binary_hint: Option<&Path>,
+    extra_args: &[String],
+    socket_name: &str,
+    extra_env: &[(String, String)],
+) -> std::io::Result<Child> {
+    let mut cmd = build_locker_command(binary_hint, extra_args, socket_name, extra_env);
+    let binary = cmd.get_program().to_owned();
     let child = cmd.spawn()?;
     info!(
-        binary = %binary.display(),
+        binary = %Path::new(&binary).display(),
         pid = child.id(),
         wayland_display = socket_name,
         extra_args = ?extra_args,
@@ -1314,5 +1326,37 @@ mod tests {
             assert!(supervisor.child_pid().is_none());
             supervisor.shutdown(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn locker_command_scrubs_nvidia_workaround_and_keeps_malloc_tuning() {
+        let extra_env = vec![
+            ("__GL_4718a5".to_owned(), "0".to_owned()),
+            ("MALLOC_ARENA_MAX".to_owned(), "2".to_owned()),
+        ];
+        let cmd = super::build_locker_command(
+            Some(std::path::Path::new("/usr/bin/kylver-shell")),
+            &[],
+            "wayland-locker-env-test",
+            &extra_env,
+        );
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == std::ffi::OsStr::new("__GL_4718a5") && v.is_none()),
+            "locker spawn must strip __GL_4718a5 and ignore extra_env override"
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, v)| { *k == std::ffi::OsStr::new("MALLOC_ARENA_MAX") && v.is_none() }),
+            "locker spawn must preserve MALLOC_ARENA_MAX"
+        );
+        assert!(
+            !envs.iter().any(|(k, v)| {
+                *k == std::ffi::OsStr::new("MALLOC_MMAP_THRESHOLD_") && v.is_none()
+            }),
+            "locker spawn must preserve MALLOC_MMAP_THRESHOLD_"
+        );
     }
 }

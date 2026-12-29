@@ -144,7 +144,7 @@ pub async fn process_run(spec: ProcessRunSpec) -> Result<ProcessRunResult, Servi
     })
 }
 
-fn spawn_piped(spec: &ProcessRunSpec) -> std::io::Result<tokio::process::Child> {
+fn build_piped_command(spec: &ProcessRunSpec) -> Command {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .stdout(Stdio::piped())
@@ -155,6 +155,7 @@ fn spawn_piped(spec: &ProcessRunSpec) -> std::io::Result<tokio::process::Child> 
             Stdio::null()
         })
         .env_remove("WAYLAND_SOCKET")
+        .env_remove("__GL_4718a5")
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
@@ -168,7 +169,11 @@ fn spawn_piped(spec: &ProcessRunSpec) -> std::io::Result<tokio::process::Child> 
         cmd.envs(&spec.env);
     }
 
-    cmd.spawn()
+    cmd
+}
+
+fn spawn_piped(spec: &ProcessRunSpec) -> std::io::Result<tokio::process::Child> {
+    build_piped_command(spec).spawn()
 }
 
 async fn capture_pipe(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> Vec<u8> {
@@ -255,13 +260,14 @@ fn track_detached_child(child: Child) {
     guard.push(child);
 }
 
-pub fn process_spawn_detached(spec: &ProcessSpawnSpec) -> Result<u32, ServiceError> {
+fn build_detached_command(spec: &ProcessSpawnSpec) -> std::process::Command {
     let mut cmd = std::process::Command::new(&spec.program);
     cmd.args(&spec.args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env_remove("WAYLAND_SOCKET");
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("__GL_4718a5");
     if let Some(cwd) = &spec.cwd
         && !cwd.trim().is_empty()
     {
@@ -270,7 +276,11 @@ pub fn process_spawn_detached(spec: &ProcessSpawnSpec) -> Result<u32, ServiceErr
     if !spec.env.is_empty() {
         cmd.envs(&spec.env);
     }
-    let child = cmd.spawn()?;
+    cmd
+}
+
+pub fn process_spawn_detached(spec: &ProcessSpawnSpec) -> Result<u32, ServiceError> {
+    let child = build_detached_command(spec).spawn()?;
     let pid = child.id();
     track_detached_child(child);
     Ok(pid)
@@ -308,4 +318,42 @@ async fn run_clipboard(
         )));
     }
     Ok(res.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn io_host_commands_strip_nvidia_workaround_before_spec_env() {
+        let piped = build_piped_command(&ProcessRunSpec {
+            program: "true".to_owned(),
+            args: Vec::new(),
+            stdin: None,
+            cwd: None,
+            env: BTreeMap::new(),
+            timeout_ms: None,
+        });
+        assert!(
+            piped
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("__GL_4718a5") && v.is_none()),
+            "spawn_piped must strip inherited __GL_4718a5"
+        );
+
+        let detached = build_detached_command(&ProcessSpawnSpec {
+            program: "true".to_owned(),
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+        });
+        assert!(
+            detached
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("__GL_4718a5") && v.is_none()),
+            "process_spawn_detached must strip inherited __GL_4718a5"
+        );
+    }
 }
