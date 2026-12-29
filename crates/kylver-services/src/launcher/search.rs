@@ -851,27 +851,40 @@ pub(super) fn search_recent_file_rows(
     if active != "root" && active != "recent" {
         return Vec::new();
     }
+    let normalized = crate::launcher::file_index::fold_for_search(trimmed_query);
+    let query = crate::launcher::file_index::PathQuery::parse(&normalized);
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matcher = crate::launcher::file_index::PathMatcher::new(&query);
     let mut results = Vec::new();
     for file in recent_files {
-        let extra = &file.parent_display;
-        if let Some((score, match_ranges, detail_ranges)) =
-            score_text_fzf(trimmed_query, &file.name, extra)
-        {
-            let mut row = recent_to_row(file, score);
-            if match_ranges.is_empty() {
-                row.detail_match_ranges = shift_ranges_in_detail(&DetailSlice {
-                    detail: &row.detail,
-                    sub: extra,
-                    ranges: &detail_ranges,
-                })
-                .or_else(|| {
-                    fzf_score(trimmed_query, &row.detail).map(|m| m.byte_ranges(&row.detail))
-                })
-                .unwrap_or_default();
-            }
-            row.match_ranges = match_ranges;
-            results.push(row);
-        }
+        let Some(hit) = crate::launcher::file_index::match_file_display(
+            &mut matcher,
+            &file.parent_display,
+            &file.name,
+        ) else {
+            continue;
+        };
+        let is_exact = crate::launcher::file_index::fold_for_search(&file.name) == normalized;
+        let tier = if is_exact {
+            TIER_EXACT
+        } else if hit.score.name_terms() > 0 {
+            TIER_NAME
+        } else {
+            TIER_SECONDARY
+        };
+        let quality = i32::try_from(hit.score.quality()).unwrap_or(i32::MAX);
+        let score = combined_rank_score(tier, quality, 0.0);
+        let mut row = recent_to_row(file, score);
+        row.match_ranges = hit.match_ranges;
+        row.detail_match_ranges = shift_ranges_in_detail(&DetailSlice {
+            detail: &row.detail,
+            sub: &file.parent_display,
+            ranges: &hit.detail_match_ranges,
+        })
+        .unwrap_or_default();
+        results.push(row);
     }
     results
 }
@@ -1820,5 +1833,69 @@ mod tests {
         assert!(!rec_rows[0].detail_match_ranges.is_empty());
         let (s, e) = rec_rows[0].detail_match_ranges[0];
         assert_eq!(&rec_rows[0].detail[s..e], "projects");
+    }
+
+    #[test]
+    fn recent_file_search_uses_path_matcher_semantics() {
+        let recent = vec![
+            RecentFile {
+                path: PathBuf::from("/home/alice/projects/roadmap.md"),
+                name: "roadmap.md".to_owned(),
+                parent_display: "~/projects".to_owned(),
+                is_dir: false,
+                modified_unix: 100,
+                relative_time: "5 min ago".to_owned(),
+            },
+            RecentFile {
+                path: PathBuf::from("/home/alice/projects/roadmap-draft.md"),
+                name: "roadmap-draft.md".to_owned(),
+                parent_display: "~/projects".to_owned(),
+                is_dir: false,
+                modified_unix: 90,
+                relative_time: "10 min ago".to_owned(),
+            },
+            RecentFile {
+                path: PathBuf::from("/home/alice/notes/istanbul.txt"),
+                name: "istanbul.txt".to_owned(),
+                parent_display: "~/notes".to_owned(),
+                is_dir: false,
+                modified_unix: 80,
+                relative_time: "15 min ago".to_owned(),
+            },
+        ];
+
+        let multi = search_recent_file_rows(&recent, "root", "projects roadmap !draft");
+        assert_eq!(multi.len(), 1);
+        let (ns, ne) = multi[0].match_ranges[0];
+        let (ds, de) = multi[0].detail_match_ranges[0];
+        assert_eq!(
+            (
+                multi[0].label.as_str(),
+                &multi[0].label[ns..ne],
+                &multi[0].detail[ds..de],
+            ),
+            ("roadmap.md", "roadmap", "projects")
+        );
+
+        let exact = search_recent_file_rows(&recent, "root", "roadmap.md");
+        let exact_hit = exact
+            .iter()
+            .find(|r| r.label == "roadmap.md")
+            .expect("exact");
+        let fuzzy_hit = exact.iter().find(|r| r.label == "roadmap-draft.md");
+        assert!(
+            exact_hit.score < multi[0].score && fuzzy_hit.is_none_or(|f| exact_hit.score < f.score)
+        );
+
+        let folded = search_recent_file_rows(&recent, "root", "İSTANBUL");
+        assert_eq!(
+            folded.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            vec!["istanbul.txt"]
+        );
+
+        assert_eq!(
+            search_recent_file_rows(&recent, "root", "projects/road").len(),
+            2
+        );
     }
 }

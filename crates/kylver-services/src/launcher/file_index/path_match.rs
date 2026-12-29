@@ -58,6 +58,18 @@ pub struct TextScore {
     quality: u32,
 }
 
+impl TextScore {
+    #[must_use]
+    pub const fn name_terms(self) -> u32 {
+        self.name_terms
+    }
+
+    #[must_use]
+    pub const fn quality(self) -> u32 {
+        self.quality
+    }
+}
+
 #[must_use]
 pub fn rank(text: TextScore, frecency_bias: i64) -> i64 {
     i64::from(text.name_terms) * NAME_TERM_TIER + i64::from(text.quality) + frecency_bias

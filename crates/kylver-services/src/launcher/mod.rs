@@ -112,9 +112,10 @@ pub use search::{
     name_search_text, search_launcher, search_score, searchable_token,
 };
 pub use search_providers::{
-    APPS_PROVIDER_ID, APPS_PROVIDER_PRIORITY, AppsProvider, MENU_PROVIDER_ID,
-    MENU_PROVIDER_PRIORITY, MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuProvider,
-    MenuTreeProvider, OPEN_WINDOW_PROVIDER_ID, OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider,
+    APPS_PROVIDER_ID, APPS_PROVIDER_PRIORITY, AppsProvider, FILES_PROVIDER_ID,
+    FILES_PROVIDER_PRIORITY, FilesProvider, MENU_PROVIDER_ID, MENU_PROVIDER_PRIORITY,
+    MENU_TREE_PROVIDER_ID, MENU_TREE_PROVIDER_PRIORITY, MenuProvider, MenuTreeProvider,
+    OPEN_WINDOW_PROVIDER_ID, OPEN_WINDOW_PROVIDER_PRIORITY, OpenWindowProvider,
     RECENT_FILE_PROVIDER_ID, RECENT_FILE_PROVIDER_PRIORITY, RecentFileProvider, built_in_registry,
 };
 pub use settings_pages::{

@@ -231,12 +231,15 @@ fn all_bundled_search_providers_load_and_execute_strict_contracts() {
         "kylver.apps",
         "kylver.menu",
         "kylver.windows",
-        "kylver.files",
         "kylver.calculator",
         "kylver.command-runner",
     ] {
         assert!(plugins.contains_key(expected), "missing {expected}");
     }
+    assert!(
+        !plugins.contains_key("kylver.files"),
+        "kylver.files is now a native Rust provider"
+    );
 
     let host: Arc<dyn SearchHostData> = Arc::new(StubHost);
 
@@ -260,13 +263,6 @@ fn all_bundled_search_providers_load_and_execute_strict_contracts() {
         .expect("windows query");
     assert_eq!(win_res.rows.len(), 1);
     assert_eq!(win_res.rows[0].id, "window.42");
-
-    // Files provider handles / prefix via host index
-    let files_res = plugins["kylver.files"]
-        .query(&req("report", Some("prefix:/")), Arc::clone(&host))
-        .expect("files query");
-    assert_eq!(files_res.rows.len(), 1);
-    assert_eq!(files_res.rows[0].label, "report.pdf");
 
     // Calculator handles implicit & explicit =
     let calc_match = plugins["kylver.calculator"]
