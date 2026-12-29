@@ -285,10 +285,6 @@ fn check_dpms_and_request_lock(session: &mut Session<'_>, v4_mgr: &ClientManager
     session.pump(None);
     assert!(!session.state.core.is_dpms_on());
     assert_eq!(
-        session.state.take_pending_dpms_apply(),
-        Some((false, Some("DP-1".to_owned())))
-    );
-    assert_eq!(
         session.v4.client.dpms_events,
         vec![("DP-1".to_owned(), false)]
     );
@@ -301,7 +297,6 @@ fn check_dpms_and_request_lock(session: &mut Session<'_>, v4_mgr: &ClientManager
     v4_mgr.set_dpms(ClientDpmsMode::Toggle, String::new());
     session.pump(None);
     assert!(session.state.core.is_dpms_on());
-    assert_eq!(session.state.take_pending_dpms_apply(), Some((true, None)));
     assert_eq!(
         session.v4.client.dpms_events,
         vec![("DP-1".to_owned(), false), ("kylver-0".to_owned(), true)]

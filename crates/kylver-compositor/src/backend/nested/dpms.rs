@@ -157,10 +157,6 @@ impl Standby {
         state: &mut KylverState,
         needs_redraw: &mut bool,
     ) -> NestedDpmsRenderAction {
-        if let Some((powered, _)) = state.take_pending_dpms_apply() {
-            self.last_core_on = state.core.is_dpms_on();
-            self.apply(powered);
-        }
         let on = state.core.is_dpms_on();
         if on != self.last_core_on {
             self.last_core_on = on;

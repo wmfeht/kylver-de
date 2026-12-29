@@ -172,10 +172,8 @@ impl OutputRegistry {
             .transpose()?;
 
         let will_be_independent = normalized.enabled && mirror_of.is_none();
-        if !will_be_independent && !self.has_other_independent_output(id) {
-            if !normalized.enabled {
-                return Err("cannot disable the last active monitor".to_owned());
-            }
+        let mirroring_enabled = normalized.enabled && mirror_of.is_some();
+        if mirroring_enabled && !self.has_other_independent_output(id) {
             return Err("cannot mirror the last independent monitor".to_owned());
         }
 
@@ -942,15 +940,19 @@ mod tests {
             .expect("C mirroring B must succeed");
         assert!(reg.validate_mirror_target(a, "HDMI-A-1").is_err());
 
-        // Cannot disable A while B and C are mirroring A (no other independent outputs left).
+        // Disabling A detaches B (making B independent and active) while preserving C -> B.
         assert!(!reg.can_disable_output(a));
         let mut a_disabled = reg.get(a).expect("a").info.clone();
         a_disabled.enabled = false;
-        assert!(reg.update_output(&dh, a, a_disabled).is_err());
+        let (_, unmirrored_on_disable) = reg
+            .update_output(&dh, a, a_disabled)
+            .expect("disabling A detaches B");
+        assert_eq!(unmirrored_on_disable, vec![b]);
+        assert_eq!(reg.get(b).expect("b").mirror_of, None);
 
-        // Removing A clears mirror_of on B.
+        // Removing A leaves B independent without duplicates.
         let (_, unmirrored) = reg.remove_output(&dh, a).expect("remove a");
-        assert_eq!(unmirrored, vec![b]);
+        assert!(unmirrored.is_empty());
         assert_eq!(reg.get(b).expect("b").mirror_of, None);
     }
 

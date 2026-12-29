@@ -3,7 +3,7 @@
 use std::{os::fd::AsFd, sync::Arc, time::Instant};
 
 use anyhow::Context;
-use kylver_core::{Action, DpmsMode, OutputId};
+use kylver_core::{Action, OutputId};
 use smithay::{
     backend::{
         drm::{DrmDeviceNotifier, DrmEvent, DrmEventMetadata, DrmNode},
@@ -39,16 +39,15 @@ use super::{
         drain_pending_libinput_events, handle_drm_input, reapply_drm_keyboard_leds_on_resume,
         sync_drm_device_registry,
     },
-    outputs_reconcile::reconcile_drm_outputs_for_resume,
+    outputs_reconcile::reconcile_drm_outputs,
     runtime::{DrmOutputSlot, DrmRuntime, slot_frame_interval},
 };
 use crate::{
     dbus::DbusBridge,
-    dpms::{OutputPowerState, has_external_connected_display, should_keep_internal_clamshell_off},
+    dpms::OutputPowerState,
     frame_scheduling::vblank_instant_from_clock,
     ipc::IpcServer,
     logind::{LogindBridge, LogindConfig, SleepInhibitState},
-    monitors::is_internal_connector,
     presentation::{
         LastVBlankSample, PendingPresentationFeedbacks, compute_presentation_refresh,
         current_clock_duration, drm_event_metadata_to_timestamp,
@@ -230,6 +229,8 @@ fn handle_session_pause(rt: &mut DrmRuntime) {
     let _ = rt.state.night_light.set_hardware_ctm_active(false);
     rt.libinput_context.suspend();
     pause_active_gpus(rt);
+    rt.state.dispatch(Action::SetPowerSessionActive(false));
+    rt.suspend_barrier_deadline = None;
     rt.session_active = false;
     super::hdr::validator::refresh_drm_validator_snapshot(rt);
     let _ = rt.state.set_session_lock_presentation_paused(true);
@@ -248,6 +249,7 @@ fn reapply_input_and_lock_on_activate(rt: &mut DrmRuntime) {
         }
     }
     rt.session_active = true;
+    rt.state.dispatch(Action::SetPowerSessionActive(true));
     let _ = rt.state.set_session_lock_presentation_paused(false);
     rt.dpms.clear_wake_key_swallow();
     if should_lock_on_vt_return(rt.lock_policy.lock_on_vt_return, rt.state.core.is_locked()) {
@@ -260,11 +262,7 @@ fn reapply_input_and_lock_on_activate(rt: &mut DrmRuntime) {
     let time_ms = rt.state.elapsed_ms();
     xkb_runtime.verify_clean_on_resume(&mut rt.state, &keyboard, serial, time_ms);
     rt.state.xkb_runtime = xkb_runtime;
-    if !rt.state.core.is_dpms_on() {
-        rt.state.dispatch(Action::SetDpms(DpmsMode::On));
-    }
-    let _ = rt.state.take_pending_dpms_apply();
-    rt.last_core_dpms_on = rt.state.core.is_dpms_on();
+    rt.state.dispatch(Action::PowerSleepResume);
     rt.state.notify_user_activity(Instant::now());
 
     // Resume and drain libinput only after DRM is active so queued `Switch::Lid` events never
@@ -357,35 +355,18 @@ fn reset_slot_for_resume(
     slot.kms_error_escalation.reset();
 }
 
-pub(super) fn should_keep_slot_off_on_resume(
-    preserve_dpms_off: bool,
-    keep_internal_clamshell_off: bool,
-    connector_name: &str,
-) -> bool {
-    preserve_dpms_off || (keep_internal_clamshell_off && is_internal_connector(connector_name))
-}
-
-struct ResumePowerContext {
-    preserve_dpms_off: bool,
-    keep_internal_clamshell_off: bool,
-    now: Instant,
-}
-
 fn restore_resumed_slot_power(
     rt: &mut DrmRuntime,
     output_id: OutputId,
-    ctx: &ResumePowerContext,
+    now: Instant,
 ) -> Option<bool> {
     let active_lut = rt.state.gamma_control.active_lut(output_id).cloned();
+    let desired = rt.state.core.desired_output_power(output_id)?;
     let slot = rt.outputs.get_mut(&output_id)?;
     if !slot.enabled {
         return None;
     }
-    let keep_off = should_keep_slot_off_on_resume(
-        ctx.preserve_dpms_off,
-        ctx.keep_internal_clamshell_off,
-        &slot.name,
-    );
+    let keep_off = !desired.is_on();
     let gpu = rt.gpus.get(&slot.gpu_node).and_then(DrmGpuSlot::active)?;
     if keep_off {
         super::hdr::clear_slot_crtc_atomic(&gpu.drm, slot, false);
@@ -395,7 +376,7 @@ fn restore_resumed_slot_power(
         slot.dpms_off = true;
         slot.needs_redraw = false;
         rt.dpms
-            .mark_output_state(&slot.name, OutputPowerState::Off, ctx.now);
+            .mark_output_state(&slot.name, OutputPowerState::Off, now);
         return Some(false);
     }
     let _ = slot
@@ -420,7 +401,7 @@ fn restore_resumed_slot_power(
     slot.needs_redraw = true;
     slot.first_frame = true;
     rt.dpms
-        .mark_output_state(&slot.name, OutputPowerState::On, ctx.now);
+        .mark_output_state(&slot.name, OutputPowerState::On, now);
     Some(true)
 }
 
@@ -434,24 +415,9 @@ fn reset_all_slots_for_resume(rt: &mut DrmRuntime) -> Vec<(kylver_gpu::PanelId, 
     pending_overlay_dones
 }
 
-fn restore_session_outputs_on_activate(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
+fn restore_session_outputs_on_activate(rt: &mut DrmRuntime) {
     let _ = rt.logind.request_lid_state_refresh();
     let now = Instant::now();
-    let has_external = has_external_connected_display(
-        rt.outputs
-            .values()
-            .filter(|s| s.enabled)
-            .map(|s| s.name.as_str()),
-    );
-    let power_ctx = ResumePowerContext {
-        preserve_dpms_off,
-        keep_internal_clamshell_off: should_keep_internal_clamshell_off(
-            rt.dpms.is_lid_closed(),
-            rt.lock_policy.lid_close_action,
-            has_external,
-        ),
-        now,
-    };
 
     rt.consumed_ssd_buttons.clear();
     rt.clear_all_gpu_fb_caches();
@@ -461,7 +427,7 @@ fn restore_session_outputs_on_activate(rt: &mut DrmRuntime, preserve_dpms_off: b
     let output_ids: Vec<OutputId> = rt.outputs.keys().copied().collect();
     let mut resumed_output_power: Vec<(OutputId, bool)> = Vec::new();
     for output_id in output_ids {
-        if let Some(powered) = restore_resumed_slot_power(rt, output_id, &power_ctx) {
+        if let Some(powered) = restore_resumed_slot_power(rt, output_id, now) {
             resumed_output_power.push((output_id, powered));
         }
     }
@@ -480,9 +446,9 @@ fn restore_session_outputs_on_activate(rt: &mut DrmRuntime, preserve_dpms_off: b
     flush_overlay_frame_dones(&rt.state, pending_overlay_dones);
 }
 
-pub(super) fn restore_outputs_on_resume(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
-    restore_session_outputs_on_activate(rt, preserve_dpms_off);
-    if !preserve_dpms_off && rt.outputs.values().any(DrmOutputSlot::is_active) {
+pub(super) fn restore_outputs_on_resume(rt: &mut DrmRuntime) {
+    restore_session_outputs_on_activate(rt);
+    if rt.outputs.values().any(DrmOutputSlot::is_active) {
         let _ = rt.state.flush_pending_atlas_resync();
     }
     super::hdr::validator::refresh_drm_validator_snapshot(rt);
@@ -490,12 +456,9 @@ pub(super) fn restore_outputs_on_resume(rt: &mut DrmRuntime, preserve_dpms_off: 
     sync_drm_gamma_and_night_light(rt);
 }
 
-pub(super) fn reconcile_and_restore_outputs_on_resume(
-    rt: &mut DrmRuntime,
-    preserve_dpms_off: bool,
-) {
-    reconcile_drm_outputs_for_resume(rt, preserve_dpms_off);
-    restore_outputs_on_resume(rt, preserve_dpms_off);
+pub(super) fn reconcile_and_restore_outputs_on_resume(rt: &mut DrmRuntime) {
+    reconcile_drm_outputs(rt, true);
+    restore_outputs_on_resume(rt);
 }
 
 fn handle_session_activate(rt: &mut DrmRuntime) {
@@ -513,10 +476,8 @@ fn handle_session_activate(rt: &mut DrmRuntime) {
     reapply_input_and_lock_on_activate(rt);
     // Re-scan sysfs status on Dormant secondary GPUs in case a display was attached while away.
     wake_dormant_gpus_on_activate(rt);
-    // Preserve DPMS-off when a drained `Switch::Lid` close policy (`LockOnly` / `LockAndSuspend`)
-    // just turned `core.is_dpms_on()` off during this activation turn.
-    let preserve_dpms_off = !rt.state.core.is_dpms_on();
-    reconcile_and_restore_outputs_on_resume(rt, preserve_dpms_off);
+    reconcile_and_restore_outputs_on_resume(rt);
+    let _ = super::dpms_lid::reconcile_power_state(rt, Instant::now());
     // Feed already-Active secondary GPUs through lifecycle reducer so unplugs during S3 start
     // the dormant teardown debounce immediately.
     for gpu_node in rt.active_gpu_nodes() {

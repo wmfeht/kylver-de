@@ -387,13 +387,7 @@ fn find_output_mut<'a>(
 fn editable_output<'a>(
     outputs: &'a mut [OutputSummary],
     target: &str,
-    enabled: Option<bool>,
+    _enabled: Option<bool>,
 ) -> HostResult<&'a mut OutputSummary> {
-    let enabled_count = outputs.iter().filter(|o| o.enabled).count();
-    let out = find_output_mut(outputs, target)?;
-    let disabling = out.enabled && enabled == Some(false);
-    if disabling && enabled_count <= 1 {
-        return Err("Cannot disable the last active display".to_owned());
-    }
-    Ok(out)
+    find_output_mut(outputs, target)
 }

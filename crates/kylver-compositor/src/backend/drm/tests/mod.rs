@@ -51,11 +51,10 @@ use super::{
         record_overlay_commit_outcome, should_blacklist_async_flip_format,
     },
     dpms_lid::{
-        DrmPowerKeyAction, EMPTY_OUTPUT_REPROBE_COOLDOWN, SleepResumeDpmsInput,
-        SleepResumeLidUpdateInput, apply_lid_opened_empty_output_recovery,
-        apply_sleep_resume_dpms_state, apply_sleep_resume_with_lid_update,
-        classify_drm_power_key_action, compute_drm_wait_timeout, compute_locked_frame_submitted,
-        maybe_run_empty_output_reprobe, promote_locked_frame_on_vblank, should_lock_on_vt_return,
+        DrmPowerKeyAction, EMPTY_OUTPUT_REPROBE_COOLDOWN, apply_lid_opened_empty_output_recovery,
+        apply_logind_lid_update, classify_drm_power_key_action, compute_drm_wait_timeout,
+        compute_locked_frame_submitted, maybe_run_empty_output_reprobe,
+        promote_locked_frame_on_vblank, should_lock_on_vt_return,
         should_reprobe_empty_outputs_on_input,
     },
     explicit_sync::{
@@ -106,7 +105,6 @@ use super::{
         MultiPlaneScanoutEvalInput, evaluate_drm_multi_plane_scanout,
         has_potential_direct_scanout_candidate_for_output,
     },
-    session_events::should_keep_slot_off_on_resume,
     transforms::{
         BufferHotspotTransform, LogicalPointTransform, PlaneTransformPlan,
         map_buffer_hotspot_for_transform, map_point_logical_to_physical,

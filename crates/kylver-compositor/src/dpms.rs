@@ -9,7 +9,10 @@ use std::{
 
 use anyhow::Context;
 use kylver_core::{DpmsMode, LidCloseAction};
-pub use kylver_core::{LidCloseOutcome, evaluate_lid_close_policy};
+pub use kylver_core::{
+    InputWakeKind, LidCloseOutcome, LidStateSource, LidStateTransition, OutputPowerState,
+    evaluate_lid_close_policy,
+};
 use serde::Deserialize;
 use smithay::reexports::drm::control::{Device as ControlDevice, connector, property};
 use tracing::{debug, warn};
@@ -30,31 +33,12 @@ const EVDEV_KEY_SUSPEND: u32 = 205;
 
 const SHELL_CONFIG_REL: &str = "kylver/shell.toml";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum OutputPowerState {
-    #[default]
-    On,
-    Off,
+pub trait OutputPowerStateDrmExt {
+    fn to_drm_dpms_value(self) -> u64;
 }
 
-impl OutputPowerState {
-    #[must_use]
-    pub const fn is_on(self) -> bool {
-        matches!(self, Self::On)
-    }
-
-    #[must_use]
-    pub const fn is_off(self) -> bool {
-        matches!(self, Self::Off)
-    }
-
-    #[must_use]
-    pub const fn from_powered(powered: bool) -> Self {
-        if powered { Self::On } else { Self::Off }
-    }
-
-    #[must_use]
-    pub const fn to_drm_dpms_value(self) -> u64 {
+impl OutputPowerStateDrmExt for OutputPowerState {
+    fn to_drm_dpms_value(self) -> u64 {
         match self {
             Self::On => DRM_MODE_DPMS_ON,
             Self::Off => DRM_MODE_DPMS_OFF,
@@ -62,28 +46,9 @@ impl OutputPowerState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InputWakeKind {
-    Keyboard,
-    Pointer,
-    Touch,
-    Tablet,
-    LidOpen,
-    LidClose,
-    PowerOffKey,
-    Other,
-}
-
 #[must_use]
 pub const fn should_wake_on_input(event_kind: InputWakeKind) -> bool {
-    matches!(
-        event_kind,
-        InputWakeKind::Keyboard
-            | InputWakeKind::Pointer
-            | InputWakeKind::Touch
-            | InputWakeKind::Tablet
-            | InputWakeKind::LidOpen
-    )
+    event_kind.is_qualifying_wake()
 }
 
 #[must_use]
@@ -147,21 +112,6 @@ pub const fn should_keep_internal_clamshell_off(
     has_external_display: bool,
 ) -> bool {
     lid_closed && has_external_display && !matches!(lid_close_action, LidCloseAction::Ignore)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LidStateSource {
-    LogindSignal,
-    LogindSync,
-    LibinputFallback,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LidStateTransition {
-    Unchanged,
-    Opened,
-    Closed,
-    SyncedClosed,
 }
 
 #[derive(Debug, Clone)]

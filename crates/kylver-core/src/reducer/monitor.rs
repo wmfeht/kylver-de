@@ -170,6 +170,7 @@ pub(crate) fn handle_output_added(
     if is_indep {
         floating::reconcile_output_floating_rects(ctx.state, added_id, None);
     }
+    ctx.state.sync_power_outputs();
     ctx.layout_dirty = true;
 }
 
@@ -218,6 +219,7 @@ pub(crate) fn handle_output_updated(ctx: &mut ReduceCtx<'_, '_>, mut spec: Outpu
     if now_independent {
         reconcile_updated_output_rects(ctx.state, &prev, (new_logical, new_insets));
     }
+    ctx.state.sync_power_outputs();
     ctx.layout_dirty = true;
 }
 
@@ -256,6 +258,7 @@ pub(crate) fn handle_output_removed(ctx: &mut ReduceCtx<'_, '_>, id: OutputId) {
 
     ctx.state.refresh_monitor_keys();
     ctx.state.sync_focused_output_cache();
+    ctx.state.sync_power_outputs();
     reconcile_focus_after_topology_change(ctx);
     ctx.layout_dirty = true;
 }

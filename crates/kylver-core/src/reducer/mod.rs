@@ -463,7 +463,31 @@ fn try_dispatch_session_action(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> R
         Action::SessionLockConfirmed => lock_policy::handle_session_lock_confirmed(ctx),
         Action::SessionLockCrashed => lock_policy::handle_session_lock_crashed(ctx),
         Action::SessionUnlocked => lock_policy::handle_session_unlocked(ctx),
-        Action::SetDpms(mode) => lock_policy::handle_set_dpms(ctx, mode),
+        Action::SetDpms(mode) => {
+            lock_policy::handle_set_dpms(ctx, mode, crate::power::DpmsOffSource::Explicit);
+        }
+        Action::SetDpmsWithSource { mode, source } => {
+            lock_policy::handle_set_dpms(ctx, mode, source);
+        }
+        Action::SetOutputDpms { output, mode } => {
+            lock_policy::handle_set_output_dpms(ctx, output, mode);
+        }
+        Action::SetPowerSessionActive(active) => {
+            lock_policy::handle_set_power_session_active(ctx, active);
+        }
+        Action::SetLidPolicy(policy) => lock_policy::handle_set_lid_policy(ctx, policy),
+        Action::UpdateLidState { source, closed } => {
+            lock_policy::handle_update_lid_state(ctx, source, closed);
+        }
+        Action::ClearLogindLidAuthority => lock_policy::handle_clear_logind_lid_authority(ctx),
+        Action::PowerSleepResume => lock_policy::handle_power_sleep_resume(ctx),
+        Action::PowerUserInput(kind) => lock_policy::handle_power_user_input(ctx, kind),
+        Action::AdvanceSuspendBarrier {
+            locked_frame_submitted,
+            timed_out,
+        } => {
+            lock_policy::handle_advance_suspend_barrier(ctx, locked_frame_submitted, timed_out);
+        }
         Action::Spawn { program, args } => lock_policy::handle_spawn(ctx, program, args),
         Action::Quit => ctx.effects.push(Effect::QuitCompositor),
         other => return Err(other),

@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use kylver_core::{Action, DpmsMode, OutputId, WindowId};
+use kylver_core::{Action, OutputId, WindowId};
 use smithay::{
     backend::{
         input::{
@@ -35,7 +35,7 @@ use super::{
     },
     dpms_lid::{
         DrmPowerKeyAction, classify_drm_power_key_action, handle_lid_switch_toggle,
-        sync_core_dpms_mode, try_reprobe_empty_outputs_on_wake, wake_drm_slots,
+        reconcile_power_state, try_reprobe_empty_outputs_on_wake,
     },
     runtime::DrmRuntime,
 };
@@ -497,12 +497,13 @@ fn process_dpms_wake_and_swallow(
         return (false, true);
     }
 
-    // Wake sleeping wake-eligible outputs on qualifying user input.
+    // Wake wake-eligible outputs on qualifying user input via the pure core solver.
     let mut woke_dpms = false;
-    if rt.dpms.should_wake_on_input(wake_kind) {
-        woke_dpms = wake_drm_slots(rt, Some(wake_kind), None, now);
-        if woke_dpms {
-            sync_core_dpms_mode(rt, DpmsMode::On);
+    if wake_kind.is_user_input() {
+        rt.state.dispatch(Action::PowerUserInput(wake_kind));
+        woke_dpms = reconcile_power_state(rt, now).woke;
+        if rt.state.take_pending_wake_key_swallow() {
+            rt.dpms.record_wake(now, rt.state.core.is_locked());
         }
     }
     if !woke_dpms && try_reprobe_empty_outputs_on_wake(rt, wake_kind, now) {

@@ -291,8 +291,8 @@ fn shell_restart_deferred_ipc_reports_failure_and_timeout() {
 }
 
 #[test]
-fn dpms_ipc_forwards_target_output_to_pending_dpms_apply() {
-    use kylver_core::Size;
+fn dpms_ipc_updates_core_power_state_for_target_output() {
+    use kylver_core::{DesiredOutputPower, OutputCoreState, OutputId, Rect, Size};
     use smithay::reexports::wayland_server::Display;
 
     let display: Display<KylverState> = Display::new().expect("create Wayland display");
@@ -306,6 +306,19 @@ fn dpms_ipc_forwards_target_output_to_pending_dpms_apply() {
         None,
     )
     .expect("init KylverState");
+    let dp1 = OutputId(2);
+    state.dispatch(kylver_core::Action::OutputAdded(OutputCoreState {
+        id: dp1,
+        name: "DP-1".to_owned(),
+        logical_rect: Rect::new(1280.0, 0.0, 1280.0, 720.0),
+        scale_120: 120,
+        transform: 0,
+        insets: kylver_core::OutputInsets::default(),
+        active_workspace: 1,
+        prev_workspace: 1,
+        mirror_of: None,
+        enabled: true,
+    }));
 
     let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
         &mut state,
@@ -317,36 +330,37 @@ fn dpms_ipc_forwards_target_output_to_pending_dpms_apply() {
         panic!("expected Ok response for DpmsAction::Off");
     };
     assert_eq!(
-        state.take_pending_dpms_apply(),
-        Some((false, Some("DP-1".to_owned())))
+        state.core.desired_output_power(dp1),
+        Some(DesiredOutputPower::DpmsOff)
     );
+    assert!(state.core.is_dpms_on());
 
     let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
         &mut state,
         ControlRequest::Dpms {
             action: DpmsAction::On,
-            output: Some("eDP-1".to_owned()),
+            output: Some("DP-1".to_owned()),
         },
     ) else {
         panic!("expected Ok response for DpmsAction::On");
     };
     assert_eq!(
-        state.take_pending_dpms_apply(),
-        Some((true, Some("eDP-1".to_owned())))
+        state.core.desired_output_power(dp1),
+        Some(DesiredOutputPower::On)
     );
 
     let DispatchOutcome::Immediate(ControlResponse::Ok { .. }) = handle_request(
         &mut state,
         ControlRequest::Dpms {
             action: DpmsAction::Toggle,
-            output: Some("HDMI-A-1".to_owned()),
+            output: Some("DP-1".to_owned()),
         },
     ) else {
         panic!("expected Ok response for DpmsAction::Toggle");
     };
     assert_eq!(
-        state.take_pending_dpms_apply(),
-        Some((false, Some("HDMI-A-1".to_owned())))
+        state.core.desired_output_power(dp1),
+        Some(DesiredOutputPower::DpmsOff)
     );
 }
 

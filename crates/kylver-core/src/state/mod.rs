@@ -16,6 +16,7 @@ use crate::overview::{
     MIN_OVERVIEW_CELL_SIZE, OVERVIEW_BOTTOM_MARGIN, OVERVIEW_FILTER_HUD_INSET, OverviewItemId,
     OverviewState, is_overview_card_in_viewport,
 };
+use crate::power::{DesiredOutputPower, PowerOutputInput, PowerState, resolve_output_power};
 use crate::session_lock::SessionLockPhase;
 use kylver_tokens::{MonitorIdentity, MonitorKey, WorkspaceSwitchingMode};
 
@@ -135,7 +136,7 @@ pub struct CompositorState {
     pub(crate) app_catalog: Vec<AppCatalogEntry>,
     pub(crate) session_lock: SessionLockPhase,
     pub(crate) pre_lock_focus: Option<WindowId>,
-    pub(crate) dpms_on: bool,
+    pub(crate) power: PowerState,
 }
 
 impl CompositorState {
@@ -196,7 +197,7 @@ impl CompositorState {
             app_catalog: Vec::new(),
             session_lock: SessionLockPhase::Unlocked,
             pre_lock_focus: None,
-            dpms_on: true,
+            power: PowerState::new(),
         }
     }
 
@@ -211,8 +212,46 @@ impl CompositorState {
     }
 
     #[must_use]
-    pub const fn is_dpms_on(&self) -> bool {
-        self.dpms_on
+    pub fn is_dpms_on(&self) -> bool {
+        let outputs = self.power_output_inputs();
+        self.power.any_powered(&outputs)
+    }
+
+    #[must_use]
+    pub const fn power(&self) -> &PowerState {
+        &self.power
+    }
+
+    #[must_use]
+    pub fn power_output_inputs(&self) -> Vec<PowerOutputInput> {
+        self.outputs
+            .values()
+            .map(PowerOutputInput::from_core)
+            .collect()
+    }
+
+    #[must_use]
+    pub fn desired_output_power(&self, id: OutputId) -> Option<DesiredOutputPower> {
+        let out = self.outputs.get(&id)?;
+        let all = self.power_output_inputs();
+        Some(resolve_output_power(
+            PowerOutputInput::from_core(out),
+            &self.power,
+            &all,
+        ))
+    }
+
+    #[must_use]
+    pub fn output_id_by_name(&self, name: &str) -> Option<OutputId> {
+        self.outputs
+            .iter()
+            .find(|(_, out)| out.name == name)
+            .map(|(&id, _)| id)
+    }
+
+    pub(crate) fn sync_power_outputs(&mut self) {
+        let outputs = self.power_output_inputs();
+        self.power.on_outputs_changed(&outputs);
     }
 
     #[must_use]

@@ -295,7 +295,7 @@ impl LogindBridge {
             }
             SleepInhibitAction::ReacquireInhibitorAndWake => {
                 let _ = self.send_control(LogindControl::ReacquireSleepInhibitor);
-                state.dispatch(Action::SetDpms(DpmsMode::On));
+                state.dispatch(Action::PowerSleepResume);
                 state.needs_redraw = true;
                 outcome.resumed_from_sleep = true;
             }

@@ -13,6 +13,7 @@ pub mod monitor_identity;
 pub mod night_light;
 pub mod output;
 pub mod overview;
+pub mod power;
 mod reducer;
 pub mod rules;
 pub mod session_lock;
@@ -93,6 +94,11 @@ pub use overview::{
     hit_test_card_or_label, hit_test_card_or_label_scrolled, is_overview_card_in_viewport,
     match_overview_window, rank_global_overview_items, score_app_catalog_entry,
     score_fuzzy_candidate, score_overview_window_fuzzy,
+};
+pub use power::{
+    DesiredOutputPower, DpmsOffSource, InputWakeKind, LidStateSource, LidStateTransition,
+    LidUpdateOutcome, OutputPowerState, PowerOutputInput, PowerState, SuspendBarrierInput,
+    SuspendBarrierPhase, UserInputOutcome, resolve_output_power,
 };
 pub use reducer::{reduce, reduce_with_layout};
 pub use session_lock::{

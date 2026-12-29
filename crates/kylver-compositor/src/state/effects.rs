@@ -552,32 +552,40 @@ impl KylverState {
         self.send_window_close_now(id);
     }
 
-    fn execute_apply_dpms(&mut self, powered: bool) {
-        let target_output = self.pending_dpms_target_output.take();
-        self.pending_dpms_apply = Some((powered, target_output.clone()));
-        if let Some(ref output_name) = target_output {
-            self.broadcast_dpms_if_changed(output_name, powered);
-        } else {
-            let output_names: Vec<String> = self
-                .outputs
-                .iter()
-                .filter(|out| out.enabled)
-                .map(|out| out.info.name.clone())
-                .collect();
-            if output_names.is_empty() {
-                self.broadcast_dpms_if_changed("", powered);
-            } else {
-                for output_name in output_names {
+    fn execute_apply_dpms(&mut self, powered: bool, target: Option<OutputId>) {
+        if !self.suppress_dpms_broadcast {
+            if let Some(output_id) = target {
+                if let Some(output_name) =
+                    self.outputs.get(output_id).map(|out| out.info.name.clone())
+                {
                     self.broadcast_dpms_if_changed(&output_name, powered);
                 }
+            } else {
+                self.broadcast_untargeted_dpms(powered);
             }
         }
         debug!(
             powered,
-            target_output = ?target_output,
+            ?target,
             "applied Effect::ApplyDpms and synced v4 dpms_changed"
         );
         self.needs_redraw = true;
+    }
+
+    fn broadcast_untargeted_dpms(&mut self, powered: bool) {
+        let output_names: Vec<String> = self
+            .outputs
+            .iter()
+            .filter(|out| out.enabled)
+            .map(|out| out.info.name.clone())
+            .collect();
+        if output_names.is_empty() {
+            self.broadcast_dpms_if_changed("", powered);
+        } else {
+            for output_name in output_names {
+                self.broadcast_dpms_if_changed(&output_name, powered);
+            }
+        }
     }
 
     fn execute_audio_effect(&mut self, cmd: AudioAction) {
@@ -773,12 +781,16 @@ impl KylverState {
                 self.enforce_lock_entry_lockdown();
             }
             Effect::RespawnBuiltInLocker => {
-                debug!(
-                    "received Effect::RespawnBuiltInLocker (locker supervisor wired in WP-02-8)"
-                );
+                debug!("received Effect::RespawnBuiltInLocker");
                 self.needs_redraw = true;
             }
-            Effect::ApplyDpms { powered } => self.execute_apply_dpms(powered),
+            Effect::ApplyDpms { powered, target } => self.execute_apply_dpms(powered, target),
+            Effect::ArmWakeKeySwallow => {
+                self.pending_wake_key_swallow = true;
+            }
+            Effect::RequestSuspend => {
+                self.pending_suspend_request = true;
+            }
             Effect::CycleKeyboardLayout { delta } => {
                 let snap = self.cycle_keyboard_layout(delta);
                 debug!(
@@ -887,6 +899,8 @@ impl KylverState {
             | Effect::LockSession
             | Effect::RespawnBuiltInLocker
             | Effect::ApplyDpms { .. }
+            | Effect::ArmWakeKeySwallow
+            | Effect::RequestSuspend
             | Effect::CycleKeyboardLayout { .. }
             | Effect::SetKeyboardLayoutIndex(_)) => {
                 self.execute_session_or_capture_effect(effect);

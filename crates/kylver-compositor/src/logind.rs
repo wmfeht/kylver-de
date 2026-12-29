@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_core::{Action, DpmsMode};
+use kylver_core::Action;
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 use tracing::{debug, info, warn};
 use zbus::{

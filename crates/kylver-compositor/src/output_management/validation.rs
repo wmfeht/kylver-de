@@ -71,16 +71,6 @@ fn validate_heads(
             "configuration referenced a head belonging to another manager".to_owned(),
         ));
     }
-    let enabled_count = config
-        .heads
-        .values()
-        .filter(|head| matches!(head, ConfiguredHead::Enabled(_)))
-        .count();
-    if enabled_count == 0 {
-        return Err(ValidationError::Failed(
-            "cannot disable all outputs".to_owned(),
-        ));
-    }
     Ok(())
 }
 
@@ -273,12 +263,13 @@ fn pending_change(next: &OutputSummary) -> PendingOutputChange {
 }
 
 fn validate_plan(state: &KylverState, planned: &[PlannedHeadUpdate]) -> Result<(), String> {
-    // Ensure at least one independent (enabled and non-mirrored) output remains.
+    // Allow disabling every output, while still rejecting enabled-but-all-mirrored layouts.
+    let any_enabled = planned.iter().any(|p| p.next_summary.enabled);
     let independent_count = planned
         .iter()
         .filter(|p| p.next_summary.enabled && p.next_summary.mirror_of.is_none())
         .count();
-    if independent_count == 0 {
+    if any_enabled && independent_count == 0 {
         return Err("configuration leaves zero independent enabled outputs".to_owned());
     }
 

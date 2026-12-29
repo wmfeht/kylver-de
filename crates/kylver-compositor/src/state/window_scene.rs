@@ -157,7 +157,6 @@ impl KylverState {
         let id = self.core.focused_window()?;
         if self.core.is_locked()
             || self.core.is_overview_active()
-            || self.pending_dpms_apply.is_some()
             || self.core.output_for_window(id)? != output
             || !self.core.is_window_visible(id)
         {
@@ -171,10 +170,6 @@ impl KylverState {
             binding,
         };
         (target.kind() == kind).then_some(target)
-    }
-
-    pub(crate) fn has_pending_dpms_apply(&self) -> bool {
-        self.pending_dpms_apply.is_some()
     }
 
     pub(super) fn window_content_geometry(
@@ -209,7 +204,6 @@ impl KylverState {
         if !self.shell.supports_protection()
             || self.capture_blocked()
             || !self.core.is_dpms_on()
-            || self.pending_dpms_apply.is_some()
             || !self.core.is_window_visible(id)
         {
             return None;
