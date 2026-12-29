@@ -13,6 +13,7 @@ use tempfile::TempDir;
 
 mod auto_sync;
 mod commands;
+mod fastfetch;
 mod lifecycle;
 mod opt_in;
 mod ownership;

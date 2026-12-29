@@ -1,0 +1,36 @@
+id = "kylver.fastfetch"
+name = "Fastfetch"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "cli"
+description = "Syncs Kylver's gradient mountain logo and theme colors to Fastfetch, with an optional matching layout preset."
+default_mode = "opt-in"
+
+templates = []
+
+[detect]
+binaries = ["fastfetch"]
+paths = [
+    "$XDG_CONFIG_HOME/fastfetch",
+]
+
+[permissions]
+writes = [
+    "$XDG_CONFIG_HOME/fastfetch/config.jsonc",
+]
+reads = []
+gsettings_schemas = []
+signals = []
+commands = []
+dbus = []
+
+[defaults]
+use_layout_preset = false
+
+[[settings_schema]]
+key = "use_layout_preset"
+label = "Apply Kylver Layout Preset"
+description = "Replace Fastfetch's module list with the matching OS, Desktop, Session, Shell, Terminal, Font, Theme, and palette strip layout."
+section = "Layout"
+type = "bool"
