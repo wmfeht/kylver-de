@@ -208,9 +208,10 @@ fn panel_rows_and_sections_keep_breathing_room() {
             .unwrap_or_else(|| panic!("missing heading {label}"));
         card.rect[1] - (heading.rect[1] + heading.rect[3])
     };
-    assert!(header_gap("OUTPUT", out_card) >= 6.0);
-    assert!(header_gap("INPUT", in_card) >= 6.0);
-    assert!(header_gap("APP STREAMS", st_card) >= 6.0);
+    let mute_btn = element(&panel, "audio_hero_mute_btn");
+    assert!(out_card.rect[1] - (mute_btn.rect[1] + mute_btn.rect[3]) >= 7.5);
+    assert!(header_gap("INPUT", in_card) >= 7.5);
+    assert!(header_gap("APP STREAMS", st_card) >= 7.5);
 
     let out_slider_row = element(&panel, "output_slider_row");
     let out_label = element(&panel, "output_volume_label");

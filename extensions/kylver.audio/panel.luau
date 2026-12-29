@@ -562,7 +562,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			out_card_children,
 			ui.box({
 				width = row_width,
-				padding = { v = 8, h = 12 },
+				padding = { v = ROW_PAD_V, h = ROW_PAD_H },
 				bg = "surface.raised",
 			}, {
 				ui.text("No output devices detected", { font_size = 11, color = "text.muted" }),
@@ -665,7 +665,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			in_card_children,
 			ui.box({
 				width = row_width,
-				padding = { v = 8, h = 12 },
+				padding = { v = ROW_PAD_V, h = ROW_PAD_H },
 				bg = "surface.raised",
 			}, {
 				ui.text("No input devices detected", { font_size = 11, color = "text.muted" }),
