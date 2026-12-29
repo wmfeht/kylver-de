@@ -35,6 +35,11 @@ const fn stock_effects(spec: EffectsSpec) -> SurfaceEffectsTokens {
     }
 }
 
+const OPAQUE_DARK_TRANSPARENCY: TransparencyTokens = TransparencyTokens {
+    enabled: Some(false),
+    ..TransparencyTokens::dark_default()
+};
+
 pub(super) const EVERFJORD: Preset = Preset {
     name: "everfjord",
     is_light: false,
@@ -64,15 +69,20 @@ pub(super) const EVERFJORD: Preset = Preset {
         warning: Rgba::from_rgb8(0xdc, 0xbb, 0x7f),
         success: Rgba::from_rgb8(0x8b, 0xc5, 0x9a),
     },
-    transparency: TransparencyTokens::dark_default(),
-    effects: stock_effects(EffectsSpec {
-        shadow_blur: 22.0,
-        shadow_spread: -1.0,
-        shadow_offset_y: 7.0,
-        glow_blur: 0.0,
-        glow_spread: 0.0,
-        glow_enabled: false,
-    }),
+    sans_font: "FiraCode Nerd Font",
+    mono_font: "JetBrainsMono Nerd Font",
+    transparency: OPAQUE_DARK_TRANSPARENCY,
+    effects: SurfaceEffectsTokens {
+        bar_border: false,
+        ..stock_effects(EffectsSpec {
+            shadow_blur: 22.0,
+            shadow_spread: -1.0,
+            shadow_offset_y: 7.0,
+            glow_blur: 0.0,
+            glow_spread: 0.0,
+            glow_enabled: false,
+        })
+    },
     ansi: AnsiPalette::kylver_default(),
 };
 
@@ -80,7 +90,7 @@ pub(super) const EVERFOREST: Preset = Preset {
     name: "everforest",
     is_light: false,
     base_radius: 0.0,
-    roundness: 1.0,
+    roundness: 0.0,
     surface: SurfaceTokens {
         base: Rgba::from_rgb8(0x2d, 0x35, 0x3b),
         raised: Rgba::from_rgb8(0x34, 0x3f, 0x44),
@@ -105,7 +115,9 @@ pub(super) const EVERFOREST: Preset = Preset {
         warning: Rgba::from_rgb8(0xdb, 0xbc, 0x7f),
         success: Rgba::from_rgb8(0xa7, 0xc0, 0x80),
     },
-    transparency: TransparencyTokens::dark_default(),
+    sans_font: "JetBrainsMono Nerd Font",
+    mono_font: "JetBrainsMono Nerd Font",
+    transparency: OPAQUE_DARK_TRANSPARENCY,
     effects: stock_effects(EffectsSpec {
         shadow_blur: 16.0,
         shadow_spread: -1.0,
@@ -163,7 +175,9 @@ pub(super) const TOKYO_NIGHT: Preset = Preset {
         warning: Rgba::from_rgb8(0xe0, 0xaf, 0x68),
         success: Rgba::from_rgb8(0x9e, 0xce, 0x6a),
     },
-    transparency: TransparencyTokens::dark_default(),
+    sans_font: "JetBrainsMono Nerd Font",
+    mono_font: "JetBrainsMono Nerd Font",
+    transparency: OPAQUE_DARK_TRANSPARENCY,
     effects: stock_effects(EffectsSpec {
         shadow_blur: 22.0,
         shadow_spread: -1.0,
@@ -200,6 +214,8 @@ pub(super) const KYLVER_DARK: Preset = Preset {
     surface: SurfaceTokens::dark_default(),
     border: BorderTokens::dark_default(),
     text: TextTokens::dark_default(),
+    sans_font: "Inter",
+    mono_font: "FiraCode Nerd Font",
     transparency: TransparencyTokens::dark_default(),
     effects: stock_effects(EffectsSpec {
         shadow_blur: 20.0,
@@ -258,6 +274,8 @@ pub(super) const CATPPUCCIN_MOCHA: Preset = Preset {
         warning: Rgba::from_rgb8(0xf9, 0xe2, 0xaf),
         success: Rgba::from_rgb8(0xa6, 0xe3, 0xa1),
     },
+    sans_font: "Inter",
+    mono_font: "FiraCode Nerd Font",
     transparency: TransparencyTokens::dark_default(),
     effects: stock_effects(EffectsSpec {
         shadow_blur: 26.0,
@@ -291,7 +309,7 @@ pub(super) const NORD: Preset = Preset {
     name: "nord",
     is_light: false,
     base_radius: 3.0,
-    roundness: 1.0,
+    roundness: 0.0,
     surface: SurfaceTokens {
         base: Rgba::from_rgb8(0x2e, 0x34, 0x40),
         raised: Rgba::from_rgb8(0x35, 0x3c, 0x4a),
@@ -316,7 +334,9 @@ pub(super) const NORD: Preset = Preset {
         warning: Rgba::from_rgb8(0xeb, 0xcb, 0x8b),
         success: Rgba::from_rgb8(0xa3, 0xbe, 0x8c),
     },
-    transparency: TransparencyTokens::dark_default(),
+    sans_font: "FiraCode Nerd Font",
+    mono_font: "FiraCode Nerd Font Mono",
+    transparency: OPAQUE_DARK_TRANSPARENCY,
     effects: stock_effects(EffectsSpec {
         shadow_blur: 22.0,
         shadow_spread: -1.0,
@@ -349,7 +369,7 @@ pub(super) const GRUVBOX_DARK: Preset = Preset {
     name: "gruvbox-dark",
     is_light: false,
     base_radius: 0.0,
-    roundness: 1.0,
+    roundness: 0.0,
     surface: SurfaceTokens {
         base: Rgba::from_rgb8(0x28, 0x28, 0x28),
         raised: Rgba::from_rgb8(0x32, 0x30, 0x2f),
@@ -374,15 +394,20 @@ pub(super) const GRUVBOX_DARK: Preset = Preset {
         warning: Rgba::from_rgb8(0xfe, 0x80, 0x19),
         success: Rgba::from_rgb8(0xb8, 0xbb, 0x26),
     },
-    transparency: TransparencyTokens::dark_default(),
-    effects: stock_effects(EffectsSpec {
-        shadow_blur: 0.0,
-        shadow_spread: 0.0,
-        shadow_offset_y: 3.0,
-        glow_blur: 0.0,
-        glow_spread: 0.0,
-        glow_enabled: false,
-    }),
+    sans_font: "JetBrainsMono Nerd Font",
+    mono_font: "JetBrainsMono Nerd Font",
+    transparency: OPAQUE_DARK_TRANSPARENCY,
+    effects: SurfaceEffectsTokens {
+        bar_border: false,
+        ..stock_effects(EffectsSpec {
+            shadow_blur: 0.0,
+            shadow_spread: 0.0,
+            shadow_offset_y: 3.0,
+            glow_blur: 0.0,
+            glow_spread: 0.0,
+            glow_enabled: false,
+        })
+    },
     ansi: AnsiPalette {
         black: Rgba::from_rgb8(0x1d, 0x20, 0x21),
         red: Rgba::from_rgb8(0xe0, 0x51, 0x41),
@@ -432,6 +457,8 @@ pub(super) const KYLVER_LIGHT: Preset = Preset {
         warning: Rgba::from_rgb8(0xb4, 0x53, 0x09),
         success: Rgba::from_rgb8(0x15, 0x80, 0x3d),
     },
+    sans_font: "Inter",
+    mono_font: "FiraCode Nerd Font",
     transparency: TransparencyTokens::dark_default(),
     effects: stock_effects(EffectsSpec {
         shadow_blur: 18.0,
@@ -490,13 +517,12 @@ pub(super) const OSAKA_JADE: Preset = Preset {
         warning: Rgba::from_rgb8(0xe5, 0xc7, 0x36),
         success: Rgba::from_rgb8(0x63, 0xb0, 0x7a),
     },
-    transparency: TransparencyTokens {
-        enabled: Some(true),
-        ..TransparencyTokens::dark_default()
-    },
+    sans_font: "FiraCode Nerd Font",
+    mono_font: "JetBrainsMono Nerd Font",
+    transparency: OPAQUE_DARK_TRANSPARENCY,
     effects: SurfaceEffectsTokens {
         bar_shadow: true,
-        bar_decoration_effects: true,
+        bar_decoration_effects: false,
         ..stock_effects(EffectsSpec {
             shadow_blur: 16.0,
             shadow_spread: 0.0,

@@ -40,8 +40,8 @@ inner_gap = 10.0
 outer_gap = 12.0
 
 [typography]
-sans = "Inter"
-mono = "FiraCode Nerd Font"
+sans = "FiraCode Nerd Font"
+mono = "JetBrainsMono Nerd Font"
 base_size = 12.0
 
 [motion]
@@ -51,7 +51,7 @@ animations_enabled = true
 workspace_slide_gap = 24.0
 
 [transparency]
-enabled = true
+enabled = false
 surface_opacity = 0.94
 raised_opacity = 0.96
 frosted_glass = true
@@ -70,7 +70,7 @@ shadow_enabled = true
 bar_shadow = true
 panel_border = true
 bar_border = true
-bar_decoration_effects = true
+bar_decoration_effects = false
 shell_inherit_decorations = true
 
 [ansi]
@@ -132,13 +132,20 @@ use_at_rest = false
 [window_styles_defaults.focused.border]
 enabled = true
 placement = "outside"
-thickness = 1.0
+thickness = 2.0
 opacity = 1.0
+edges = "left"
 color = { token = "border.accent" }
 
 [window_styles_defaults.focused.glow]
-enabled = false
-layers = []
+enabled = true
+
+[[window_styles_defaults.focused.glow.layers]]
+color = { token = "border.accent" }
+opacity = 0.4
+blur = 4.0
+spread = 1.0
+placement = "outer"
 
 [window_styles_defaults.focused.shadow]
 enabled = true

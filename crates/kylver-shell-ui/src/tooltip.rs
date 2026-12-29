@@ -634,6 +634,7 @@ mod tests {
         assert_eq!(driver.glass_spec(), PanelGlassSpec::default());
 
         let mut glass_snap = opaque_snap;
+        glass_snap.theme.tokens.transparency.enabled = Some(true);
         glass_snap.theme.tokens.transparency.surface_opacity = 0.50;
         glass_snap.theme.tokens.transparency.frosted_glass = true;
         glass_snap.theme.tokens.transparency.backdrop_blur = 14.0;

@@ -50,7 +50,13 @@ fn assert_launcher_surface(spec: &SurfaceSpec) {
 
 #[test]
 fn cpu_panel_runtime_renders_home_view_instances_and_r8_glyph_atlas_into_memfd() {
-    let state = fixture_state();
+    let mut tokens = kylver_tokens::SemanticTokens::default();
+    tokens.transparency.enabled = Some(true);
+    let state = StartMenuState::new(
+        KylverLook::from_tokens(&tokens),
+        fixture_launcher(),
+        LauncherConfig::default(),
+    );
     let mut rt = CpuPanelRuntime::new(START_MENU_ID, state, view::view, (1440.0, 900.0), 1.0)
         .expect("create cpu runtime");
     assert_eq!(rt.font_smoothing(), FontSmoothing::Off);

@@ -576,6 +576,7 @@ mod tests {
         assert_eq!(meta_disabled.glass, PanelGlassSpec::default());
 
         let mut glass_snap = disabled_snap;
+        glass_snap.theme.tokens.transparency.enabled = Some(true);
         glass_snap.theme.tokens.transparency.surface_opacity = 0.65;
         glass_snap.theme.tokens.transparency.frosted_glass = true;
         glass_snap.theme.tokens.transparency.backdrop_blur = 16.0;

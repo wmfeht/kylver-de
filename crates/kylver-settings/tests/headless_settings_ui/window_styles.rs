@@ -58,7 +58,7 @@ fn window_styles_page_and_cross_link_preserve_other_layers() {
 
     let _ = rt.update_state(|s, _| {
         s.set_window_style_border_color(StyleColorRef::token("border.accent"));
-        s.set_window_style_border_edges(BorderEdges::Top);
+        s.set_window_style_border_edges(BorderEdges::Bottom);
         true
     });
     step(&mut rt);
@@ -73,7 +73,7 @@ fn window_styles_page_and_cross_link_preserve_other_layers() {
             dragging.border.edges.widths(dragging.border.thickness),
             dragging.glow_enabled,
         ),
-        (BorderEdges::Top, [2.0, 0.0, 0.0, 0.0], false)
+        (BorderEdges::Bottom, [0.0, 0.0, 3.0, 0.0], false)
     );
     assert!(
         (dragging.shadows[0].opacity - 0.30).abs() < 1e-4
@@ -90,7 +90,7 @@ fn window_styles_page_and_cross_link_preserve_other_layers() {
         resolve_window_style(WindowStyleState::Dragging, &host.theme_snapshot().tokens)
             .border
             .edges,
-        BorderEdges::All
+        BorderEdges::Top
     );
     assert!(has_text_containing(
         &rt,
@@ -276,8 +276,8 @@ fn noop_window_style_edit_keeps_stock_and_distinct_reset_keys() {
     let _ = rt.update_state(|s, _| {
         s.select_window_style_state(WindowStyleState::Dragging);
         s.set_window_style_border_color(StyleColorRef::token("text.warning"));
-        s.set_window_style_border_edges(BorderEdges::All);
-        s.set_window_style_border_thickness(2.0);
+        s.set_window_style_border_edges(BorderEdges::Top);
+        s.set_window_style_border_thickness(3.0);
         true
     });
     step(&mut rt);
@@ -563,11 +563,14 @@ fn plasma_lightning_border_effect_toggles_updates_subtitle_and_resets() {
     assert!(has_key(&rt, "window-styles-reset-border-effect"));
 
     let _ = rt.update_state(|s, _| {
-        s.set_window_style_border_edges(BorderEdges::Top);
+        s.set_window_style_border_edges(BorderEdges::Bottom);
         true
     });
     step(&mut rt);
-    assert!(has_text_containing(&rt, "2 values are overridden"));
+    assert!(has_text_containing(
+        &rt,
+        "Only the border effect is overridden"
+    ));
     reset_border_effect_and_verify_solid(&host, &mut rt);
 }
 
@@ -593,11 +596,11 @@ fn liquid_metal_border_effect_keeps_placement_hides_edges_and_resets() {
 
     let _ = rt.update_state(|s, _| {
         s.set_window_style_border_placement(kylver_tokens::BorderPlacement::Inside);
-        s.set_window_style_border_edges(BorderEdges::Top);
+        s.set_window_style_border_edges(BorderEdges::Bottom);
         true
     });
     step(&mut rt);
-    assert!(has_text_containing(&rt, "3 values are overridden"));
+    assert!(has_text_containing(&rt, "2 values are overridden"));
     reset_border_effect_and_verify_solid(&host, &mut rt);
 }
 

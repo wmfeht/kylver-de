@@ -386,6 +386,15 @@ fn stage_b_scene_host_renders_ssd_frosted_panel_capture_exclusion_and_wgpu_captu
     )
     .expect("init KylverState");
 
+    let _ = state
+        .theme_store
+        .apply_override(&kylver_tokens::ThemeOverride {
+            transparency: Some(kylver_tokens::TransparencyOverride {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
     let win_id = state.core.allocate_window_id();
     state.dispatch(Action::WindowAdded { id: win_id });
     state.dispatch(Action::SetFloatingRect {

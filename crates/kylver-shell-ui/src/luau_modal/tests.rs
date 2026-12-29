@@ -761,6 +761,7 @@ fn luau_modal_dynamically_inherits_transparency_glass_and_live_fonts() {
     assert_eq!(meta_disabled.glass, PanelGlassSpec::default());
 
     let mut frosted_snap = disabled_snap;
+    frosted_snap.theme.tokens.transparency.enabled = Some(true);
     frosted_snap.theme.tokens.transparency.surface_opacity = 0.55;
     frosted_snap.theme.tokens.transparency.frosted_glass = true;
     frosted_snap.theme.tokens.transparency.backdrop_blur = 20.0;

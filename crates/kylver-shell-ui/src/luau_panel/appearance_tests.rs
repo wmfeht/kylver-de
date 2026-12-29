@@ -13,6 +13,7 @@ fn theme_context(
     let (sans, mono) = fonts;
     let hub = kylver_services::ServiceHub::offline();
     let mut snap = hub.snapshot();
+    snap.theme.tokens.transparency.enabled = Some(surface_opacity < 1.0);
     snap.theme.tokens.transparency.surface_opacity = surface_opacity;
     snap.theme.tokens.transparency.raised_opacity = if surface_opacity >= 1.0 { 1.0 } else { 0.96 };
     snap.theme.tokens.transparency.frosted_glass = frosted_glass;

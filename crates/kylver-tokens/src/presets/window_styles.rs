@@ -26,6 +26,7 @@ struct BorderSpec {
     enabled: bool,
     color: ColorSpec,
     thickness: f32,
+    edges: BorderEdges,
 }
 
 impl BorderSpec {
@@ -34,15 +35,18 @@ impl BorderSpec {
             enabled: true,
             color,
             thickness,
+            edges: BorderEdges::All,
         }
     }
 
-    const fn none(color: ColorSpec) -> Self {
-        Self {
-            enabled: false,
-            color,
-            thickness: 0.0,
-        }
+    const fn disabled(mut self) -> Self {
+        self.enabled = false;
+        self
+    }
+
+    const fn with_edges(mut self, edges: BorderEdges) -> Self {
+        self.edges = edges;
+        self
     }
 
     fn build(self) -> BorderStyleConfig {
@@ -52,7 +56,7 @@ impl BorderSpec {
             thickness: self.thickness,
             opacity: 1.0,
             placement: BorderPlacement::Outside,
-            edges: BorderEdges::All,
+            edges: self.edges,
             effect: BorderEffect::Solid,
         }
     }
@@ -173,7 +177,8 @@ const EVERFJORD_SPEC: ThemeStyleSpec = ThemeStyleSpec {
         ],
     },
     focused: StateSpec {
-        border: BorderSpec::none(ColorSpec::Tok("border.accent")),
+        border: BorderSpec::solid(ColorSpec::Tok("border.accent"), 3.0)
+            .with_edges(BorderEdges::Top),
         glows: &[],
         shadows: &[
             ShadowSpec {
@@ -193,7 +198,7 @@ const EVERFJORD_SPEC: ThemeStyleSpec = ThemeStyleSpec {
         ],
     },
     dragging: StateSpec {
-        border: BorderSpec::solid(ColorSpec::Tok("text.warning"), 2.0),
+        border: BorderSpec::solid(ColorSpec::Tok("text.warning"), 3.0).with_edges(BorderEdges::Top),
         glows: &[],
         shadows: &[
             ShadowSpec {
@@ -237,7 +242,7 @@ const EVERFJORD_SPEC: ThemeStyleSpec = ThemeStyleSpec {
 const EVERFOREST_SH: ColorSpec = ColorSpec::Rgb(0x00, 0x00, 0x00);
 const EVERFOREST_SPEC: ThemeStyleSpec = ThemeStyleSpec {
     at_rest: StateSpec {
-        border: BorderSpec::solid(ColorSpec::Rgb(0x7a, 0x84, 0x78), 1.0),
+        border: BorderSpec::solid(ColorSpec::Rgb(0x7a, 0x84, 0x78), 1.0).disabled(),
         glows: &[],
         shadows: &[
             ShadowSpec {
@@ -257,14 +262,15 @@ const EVERFOREST_SPEC: ThemeStyleSpec = ThemeStyleSpec {
         ],
     },
     focused: StateSpec {
-        border: BorderSpec::solid(ColorSpec::Tok("text.success"), 2.0),
+        border: BorderSpec::solid(ColorSpec::Tok("border.accent"), 2.0)
+            .with_edges(BorderEdges::Bottom),
         glows: &[],
         shadows: &[
             ShadowSpec {
                 color: EVERFOREST_SH,
-                opacity: 0.22,
-                blur: 5.0,
-                spread: 0.0,
+                opacity: 0.65,
+                blur: 2.0,
+                spread: 1.0,
                 offset_y: 1.0,
             },
             ShadowSpec {
@@ -395,7 +401,8 @@ const KYLVER_DARK_SPEC: ThemeStyleSpec = ThemeStyleSpec {
         }],
     },
     focused: StateSpec {
-        border: BorderSpec::solid(ColorSpec::Tok("border.accent"), 2.0),
+        border: BorderSpec::solid(ColorSpec::Tok("border.accent"), 2.0)
+            .with_edges(BorderEdges::Top),
         glows: &[GlowSpec {
             color: ColorSpec::Tok("border.accent"),
             opacity: 0.45,
@@ -411,7 +418,8 @@ const KYLVER_DARK_SPEC: ThemeStyleSpec = ThemeStyleSpec {
         }],
     },
     dragging: StateSpec {
-        border: BorderSpec::solid(ColorSpec::Rgb(0x7e, 0xb4, 0xff), 2.0),
+        border: BorderSpec::solid(ColorSpec::Rgb(0x7e, 0xb4, 0xff), 2.0)
+            .with_edges(BorderEdges::Top),
         glows: &[GlowSpec {
             color: ColorSpec::Tok("border.accent"),
             opacity: 0.66,
@@ -671,15 +679,21 @@ const KYLVER_LIGHT_SPEC: ThemeStyleSpec = ThemeStyleSpec {
         }],
     },
     focused: StateSpec {
-        border: BorderSpec::solid(ColorSpec::Tok("border.accent"), 2.0),
-        glows: &[],
+        border: BorderSpec::solid(ColorSpec::Tok("border.accent"), 3.0)
+            .with_edges(BorderEdges::Top),
+        glows: &[GlowSpec {
+            color: ColorSpec::Tok("surface.accent"),
+            opacity: 1.0,
+            blur: 0.0,
+            spread: 1.0,
+        }],
         shadows: &[
             ShadowSpec {
                 color: KYLVER_LIGHT_SH,
-                opacity: 0.12,
-                blur: 18.0,
-                spread: -2.0,
-                offset_y: 5.0,
+                opacity: 0.54,
+                blur: 6.0,
+                spread: 1.0,
+                offset_y: 3.0,
             },
             ShadowSpec {
                 color: KYLVER_LIGHT_SH,
@@ -746,8 +760,14 @@ const OSAKA_JADE_SPEC: ThemeStyleSpec = ThemeStyleSpec {
         }],
     },
     focused: StateSpec {
-        border: BorderSpec::solid(ColorSpec::Tok("border.accent"), 1.0),
-        glows: &[],
+        border: BorderSpec::solid(ColorSpec::Tok("border.accent"), 2.0)
+            .with_edges(BorderEdges::Left),
+        glows: &[GlowSpec {
+            color: ColorSpec::Tok("border.accent"),
+            opacity: 0.40,
+            blur: 4.0,
+            spread: 1.0,
+        }],
         shadows: &[
             ShadowSpec {
                 color: OSAKA_SH,
@@ -822,15 +842,26 @@ pub(super) fn everfjord() -> WindowStyleDefaults {
 }
 
 pub(super) fn everforest() -> WindowStyleDefaults {
-    EVERFOREST_SPEC.build()
+    let mut styles = EVERFOREST_SPEC.build();
+    styles.at_rest.shadow.enabled = false;
+    styles.focused.shadow.layers[0].offset_x = 1.0;
+    styles.dragging.use_at_rest = true;
+    styles.moving.use_at_rest = true;
+    styles
 }
 
 pub(super) fn tokyo_night() -> WindowStyleDefaults {
-    TOKYO_NIGHT_SPEC.build()
+    let mut styles = TOKYO_NIGHT_SPEC.build();
+    styles.focused.shadow.enabled = false;
+    styles.dragging.shadow.enabled = false;
+    styles.moving.shadow.enabled = false;
+    styles
 }
 
 pub(super) fn kylver_dark() -> WindowStyleDefaults {
-    KYLVER_DARK_SPEC.build()
+    let mut styles = KYLVER_DARK_SPEC.build();
+    styles.moving.use_at_rest = true;
+    styles
 }
 
 pub(super) fn catppuccin_mocha() -> WindowStyleDefaults {
@@ -846,7 +877,9 @@ pub(super) fn gruvbox_dark() -> WindowStyleDefaults {
 }
 
 pub(super) fn kylver_light() -> WindowStyleDefaults {
-    KYLVER_LIGHT_SPEC.build()
+    let mut styles = KYLVER_LIGHT_SPEC.build();
+    styles.focused.shadow.layers[0].offset_x = 3.0;
+    styles
 }
 
 pub(super) fn osaka_jade() -> WindowStyleDefaults {

@@ -50,8 +50,8 @@ fn first_edit_creates_complete_personal_alias_and_noop_creates_nothing() {
     let mut noop_ws = WindowStylesOverride::default();
     noop_ws.for_state_mut(WindowStyleState::Dragging).border = Some(BorderStyleOverride {
         color: Some(StyleColorRef::token("text.warning")),
-        thickness: Some(2.0),
-        edges: Some(kylver_tokens::BorderEdges::All),
+        thickness: Some(3.0),
+        edges: Some(kylver_tokens::BorderEdges::Top),
         ..BorderStyleOverride::default()
     });
     service

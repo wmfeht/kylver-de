@@ -47,6 +47,7 @@ fn enable_all_appearance_effects(rt: &mut Panel) {
             ..MotionOverride::default()
         });
         s.patch_transparency(TransparencyOverride {
+            enabled: Some(true),
             surface_opacity: Some(0.85),
             raised_opacity: Some(0.88),
             frosted_glass: Some(true),

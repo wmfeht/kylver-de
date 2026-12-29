@@ -39,7 +39,13 @@ fn row_a11y_label_at(menu: &MenuPanel, idx: usize) -> Option<String> {
 fn menu_with_completions(history: CommandHistoryStore, bins: &[&str]) -> MenuPanel {
     let launcher = fixture_launcher()
         .with_command_runner_data(history, bins.iter().map(|s| (*s).to_owned()).collect());
-    let state = StartMenuState::new(KylverLook::default(), launcher, LauncherConfig::default());
+    let mut tokens = kylver_tokens::SemanticTokens::default();
+    tokens.typography.sans = "Inter".to_owned();
+    let state = StartMenuState::new(
+        KylverLook::from_tokens(&tokens),
+        launcher,
+        LauncherConfig::default(),
+    );
     let mut menu = MenuPanel::visible(state);
     menu.panel.on_keyboard_enter();
     menu
