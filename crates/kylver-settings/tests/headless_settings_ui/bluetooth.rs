@@ -16,6 +16,15 @@ fn has_key(rt: &Panel, key: &str) -> bool {
     find_el(&rt.runtime().elements(), key).is_some()
 }
 
+fn keys_with_label(rt: &Panel, label: &str) -> Vec<String> {
+    rt.runtime()
+        .elements()
+        .into_iter()
+        .filter(|el| !el.exiting && el.label.as_deref() == Some(label))
+        .filter_map(|el| el.key)
+        .collect()
+}
+
 fn focused_key(rt: &Panel) -> Option<String> {
     rt.runtime()
         .elements()
@@ -161,13 +170,14 @@ fn bluetooth_search_pair_keeps_scan_and_retry_controls_at_compact_size() {
     settle_frames(&mut rt);
     assert_no_directional_copy(&rt);
     assert!(has_key(&rt, "bluetooth-paired-empty-scan"));
-    assert!(has_key(&rt, "bluetooth-nearby-empty-scan"));
-    assert_eq!(
-        find_el(&rt.runtime().elements(), "bluetooth-nearby-empty-scan")
-            .and_then(|e| e.label.as_deref()),
-        Some("Start scan")
-    );
+    assert!(has_key(&rt, "bluetooth-nearby-empty"));
+    assert!(!has_key(&rt, "bluetooth-nearby-empty-scan"));
     assert!(has_key(&rt, "bluetooth-discovery-toggle"));
+    let nearby_scan_keys: Vec<String> = keys_with_label(&rt, "Start scan")
+        .into_iter()
+        .filter(|k| k != "bluetooth-paired-empty-scan")
+        .collect();
+    assert_eq!(nearby_scan_keys, vec!["bluetooth-discovery-toggle"]);
 
     click_key(&mut rt, "bluetooth-discovery-toggle");
     step_expect_frame(&mut rt, "bt scanning empty lists");
@@ -289,37 +299,42 @@ fn bluetooth_discovery_search_hit_targets_nearby_heading() {
 }
 
 #[test]
-fn bluetooth_nearby_empty_scan_transfers_focus_to_heading_toggle() {
+fn bluetooth_nearby_empty_shows_only_header_scan_button() {
     let (host, mut rt) = open_bt_page_at_size((760.0, 520.0));
-    let _ = rt.update_state(|state, _| {
-        state.search_query.replace_text("pair");
-        true
-    });
-    clear_all_devices(&mut rt, &host);
-    step_expect_frame(&mut rt, "bt empty lists before inline scan");
-    settle_frames(&mut rt);
-    assert!(has_key(&rt, "bluetooth-nearby-empty-scan"));
-
-    let _ = rt.update_state(|_state, tx| {
-        tx.focus_when_shown("bluetooth-nearby-empty-scan", true);
-        true
-    });
-    step_expect_frame(&mut rt, "bt inline scan focused");
-    settle_frames(&mut rt);
-    assert_eq!(
-        focused_key(&rt).as_deref(),
-        Some("bluetooth-nearby-empty-scan")
+    let nearby_addrs: Vec<String> = host
+        .load_bluetooth()
+        .devices
+        .into_iter()
+        .filter(|d| !d.paired)
+        .map(|d| d.address)
+        .collect();
+    assert!(
+        !nearby_addrs.is_empty(),
+        "fixture must start with nearby devices"
     );
-
-    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
-    let _ = rt.key_event(KeyEvent::from(Key::Enter), false, false);
-    step_expect_frame(&mut rt, "bt scanning after keyboard inline scan");
+    let _ = rt.update_state(|state, _| {
+        for addr in &nearby_addrs {
+            state.bluetooth_remove(addr);
+        }
+        true
+    });
+    step_expect_frame(&mut rt, "bt nearby empty with paired devices");
     settle_frames(&mut rt);
-    assert!(host.load_bluetooth().adapters[0].discovering);
+
+    assert!(has_key(&rt, "bluetooth-nearby-empty"));
     assert!(!has_key(&rt, "bluetooth-nearby-empty-scan"));
     assert_eq!(
-        focused_key(&rt).as_deref(),
-        Some("bluetooth-discovery-toggle")
+        keys_with_label(&rt, "Start scan"),
+        vec!["bluetooth-discovery-toggle"]
+    );
+
+    click_key(&mut rt, "bluetooth-discovery-toggle");
+    step_expect_frame(&mut rt, "bt nearby empty scanning");
+    settle_frames(&mut rt);
+    assert!(host.load_bluetooth().adapters[0].discovering);
+    assert_eq!(
+        keys_with_label(&rt, "Stop Scan"),
+        vec!["bluetooth-discovery-toggle"]
     );
 }
 
