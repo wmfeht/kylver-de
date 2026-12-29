@@ -189,8 +189,8 @@ struct BucketedSurface {
 fn create_decoration_renderer(device: &wgpu::Device) -> Result<Renderer, GpuError> {
     let mut renderer =
         Renderer::try_new(device, OFFSCREEN_FORMAT).map_err(GpuError::RendererInit)?;
-    // Disable Rune's default 8-bit TPDF dithering so stretched 9-slice shadow spans stay uniform
-    // and monotonic; compositor output encoding applies final display dithering.
+    // Disable Rune's default 8-bit ±3/255 TPDF dithering so stretched 9-slice shadow spans stay
+    // uniform and monotonic (compositor output dithering applies only to HDR PQ and calibrated SDR).
     renderer.set_dither(false);
     Ok(renderer)
 }
