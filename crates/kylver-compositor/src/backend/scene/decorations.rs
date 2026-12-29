@@ -727,8 +727,10 @@ impl StageBSceneHost {
             win_id,
             WindowDecorationPlan {
                 client_radii: compiled.client_radii,
+                continuous_corners: compiled.continuous_corners,
                 underlay,
                 overlay,
+                brushed_metal_border: compiled.brushed_metal_border,
                 label,
                 tab_indicator,
             },

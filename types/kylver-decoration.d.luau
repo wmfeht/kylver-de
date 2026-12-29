@@ -78,6 +78,8 @@ export type BorderLayerSpec = {
 	color: ColorRef?,
 	gradient: BorderGradientSpec?,
 	style: ("solid" | "dashed")?,
+	effect: ("solid" | "plasma_lightning" | "fire" | "liquid_metal" | "brushed_metal")?,
+	intensity: number?,
 	dash: number?,
 	gap: number?,
 	phase: number?,

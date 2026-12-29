@@ -383,6 +383,78 @@ fn liquid_metal_clamps_widths_preserves_center_square_corners_reduced_motion_and
     ));
 }
 
+#[test]
+fn brushed_metal_compiles_compositor_border_clamps_widths_and_blends() {
+    use kylver_core::{BorderBrushedMetalSpec, BorderPlacement, CornerRadiusSpec};
+    let tokens = SemanticTokens::dark_default();
+    let look = KylverLook::from_tokens(&tokens);
+    let make_spec = |widths, placement, radius| DecorationSpec {
+        radius,
+        borders: vec![BorderLayerSpec {
+            widths,
+            placement,
+            paint: BorderPaint::BrushedMetal(BorderBrushedMetalSpec {
+                color: ColorRef::token("border.accent"),
+                intensity: 1.0,
+                speed: 1.0,
+            }),
+            ..BorderLayerSpec::default()
+        }],
+        shadows: Vec::new(),
+        ..DecorationSpec::default()
+    };
+
+    let thin = resolve_spec(
+        &make_spec(
+            BorderWidths::Uniform(0.5),
+            BorderPlacement::Outside,
+            CornerRadiusSpec::zero(),
+        ),
+        &tokens,
+        &look,
+    );
+    let huge = resolve_spec(
+        &make_spec(
+            BorderWidths::Uniform(24.0),
+            BorderPlacement::Inside,
+            CornerRadiusSpec::uniform(8.0),
+        ),
+        &tokens,
+        &look,
+    );
+    assert!(!thin.has_continuous_animation());
+    assert!(!thin.has_overlay());
+    assert!(!thin.has_underlay());
+    assert!(thin.visible_brushed_metal_borders().next().is_some());
+
+    let compiled_thin = compile_window_decoration(&thin, 640, 480, 0.25, true);
+    assert!(compiled_thin.overlay.is_none());
+    let bm_thin = compiled_thin
+        .brushed_metal_border
+        .expect("brushed metal border compiled");
+    assert_eq!(bm_thin.widths, [2.0; 4]);
+    assert_eq!(bm_thin.outset, [2.0; 4]);
+    assert_eq!(bm_thin.radii, [0.0; 4]);
+
+    let compiled_huge = compile_window_decoration(&huge, 640, 480, 0.25, true);
+    let bm_huge = compiled_huge
+        .brushed_metal_border
+        .expect("huge brushed metal border");
+    assert_eq!(bm_huge.widths, [16.0; 4]);
+    assert_eq!(bm_huge.outset, [0.0; 4]);
+
+    let mut anim = crate::DecorationAnimator::new();
+    let win = WindowId(8);
+    anim.set_target(win, thin, true);
+    anim.set_target(win, huge, true);
+    anim.step(0.05, true);
+    let cur = anim.current(win).expect("blended brushed metal");
+    assert!(matches!(
+        cur.borders[0].paint,
+        crate::ResolvedBorderPaint::BrushedMetal { .. }
+    ));
+}
+
 fn assert_animated_fx_pass(
     pass_a: &crate::CompiledPass,
     pass_b: &crate::CompiledPass,

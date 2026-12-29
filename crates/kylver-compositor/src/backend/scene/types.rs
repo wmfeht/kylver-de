@@ -322,13 +322,16 @@ pub(super) struct PendingSsdDraw {
     pub(super) end: usize,
     pub(super) content_revision: u64,
     pub(super) draw_border: bool,
+    pub(super) transparent_header_bg: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WindowDecorationPlan {
     pub(super) client_radii: [f32; 4],
+    pub(super) continuous_corners: bool,
     pub(super) underlay: Option<(DecorationSurfaceId, RenderMode, u32, u32)>,
     pub(super) overlay: Option<(DecorationSurfaceId, RenderMode, u32, u32)>,
+    pub(super) brushed_metal_border: Option<kylver_ssd::BrushedMetalBorderEffect>,
     pub(super) label: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     pub(super) tab_indicator: Option<(DecorationSurfaceId, i32, i32, u32, u32, u32, u32)>,
 }

@@ -38,8 +38,8 @@ use rune::text::Atlas;
 
 pub use animator::DecorationAnimator;
 pub use compiler::{
-    BorderFxKind, CompiledPass, CompiledWindowDecoration, DecorationPass, GradientRingEffect,
-    PlasmaBorderEffect, RenderMode, compile_window_decoration,
+    BorderFxKind, BrushedMetalBorderEffect, CompiledPass, CompiledWindowDecoration, DecorationPass,
+    GradientRingEffect, PlasmaBorderEffect, RenderMode, compile_window_decoration,
 };
 pub use label::{
     CompiledWindowLabel, DEFAULT_LABEL_HEIGHT, LABEL_WIDTH_BUCKET_PX, MAX_LABEL_HEIGHT,

@@ -67,6 +67,7 @@ fn create_rgba_texture(
     (view, texture)
 }
 
+mod brushed_metal;
 mod clipping;
 mod damage;
 mod hdr;

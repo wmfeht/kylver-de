@@ -268,6 +268,7 @@ fn build_shell_border_override(
         kylver_tokens::BorderEffect::PlasmaLightning => [resolved.border.thickness.max(2.0); 4],
         kylver_tokens::BorderEffect::Fire => [resolved.border.thickness.max(2.0), 0.0, 0.0, 0.0],
         kylver_tokens::BorderEffect::LiquidMetal => [resolved.border.thickness.max(3.0); 4],
+        kylver_tokens::BorderEffect::BrushedMetal => [resolved.border.thickness.max(2.0); 4],
     };
     Some(ShellBorderSpec {
         widths,
@@ -312,7 +313,10 @@ fn resolve_border_layer(spec: &BorderLayerSpec, look: &KylverLook) -> ShellBorde
 
     let paint = match &spec.paint {
         BorderPaint::Solid(c) => ShellBorderPaint::Solid(apply_opacity(resolve_color_ref(c, look))),
-        BorderPaint::PlasmaLightning(p) | BorderPaint::Fire(p) | BorderPaint::LiquidMetal(p) => {
+        BorderPaint::PlasmaLightning(p)
+        | BorderPaint::Fire(p)
+        | BorderPaint::LiquidMetal(p)
+        | BorderPaint::BrushedMetal(p) => {
             ShellBorderPaint::Solid(apply_opacity(resolve_color_ref(&p.color, look)))
         }
         BorderPaint::Gradient(g) => {
@@ -648,6 +652,7 @@ mod tests {
             (kylver_tokens::BorderEffect::PlasmaLightning, [2.0; 4]),
             (kylver_tokens::BorderEffect::Fire, [2.0, 0.0, 0.0, 0.0]),
             (kylver_tokens::BorderEffect::LiquidMetal, [3.0; 4]),
+            (kylver_tokens::BorderEffect::BrushedMetal, [2.0; 4]),
         ];
         let default_spec = load_bundled_spec("kylver.default");
         for (effect, expected_widths) in cases {

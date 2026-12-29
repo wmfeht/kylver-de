@@ -190,11 +190,13 @@ fn ensure_used_pipelines(
     let mut seen_sdr_fast = false;
     let mut seen_hdr_scene = false;
     let mut seen_sdr_tonemap = false;
+    let mut seen_brushed_metal = false;
     for draw in draws {
         match draw.pipeline_mode {
             ScenePipelineMode::SdrFast => seen_sdr_fast = true,
             ScenePipelineMode::HdrScene => seen_hdr_scene = true,
             ScenePipelineMode::SdrWithHdrTonemap => seen_sdr_tonemap = true,
+            ScenePipelineMode::BrushedMetal => seen_brushed_metal = true,
         }
     }
     if seen_sdr_fast {
@@ -205,6 +207,9 @@ fn ensure_used_pipelines(
     }
     if seen_sdr_tonemap {
         gpu.ensure_pipeline_mode(device, format, ScenePipelineMode::SdrWithHdrTonemap, false);
+    }
+    if seen_brushed_metal {
+        gpu.ensure_pipeline_mode(device, format, ScenePipelineMode::BrushedMetal, false);
     }
     if let Some(mode) = clear_mode {
         gpu.ensure_pipeline_mode(device, format, mode, true);

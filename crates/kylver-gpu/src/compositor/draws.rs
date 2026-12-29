@@ -32,7 +32,7 @@ const FLAG_EDGE_AA: u32 = 32;
 
 const FLAG_SCREEN_SPACE_UV: u32 = 64;
 
-const fn output_transform_code(transform: crate::OutputTransform) -> u32 {
+pub(super) const fn output_transform_code(transform: crate::OutputTransform) -> u32 {
     match transform {
         crate::OutputTransform::Normal => 0,
         crate::OutputTransform::Rotate90 => 1,
@@ -43,6 +43,13 @@ const fn output_transform_code(transform: crate::OutputTransform) -> u32 {
         crate::OutputTransform::Flipped180 => 6,
         crate::OutputTransform::Flipped270 => 7,
     }
+}
+
+pub(super) struct LogicalBasis {
+    pub(super) clip_row0: [f32; 4],
+    pub(super) clip_row1: [f32; 4],
+    pub(super) clip_row2: [f32; 4],
+    pub(super) edge_aa: bool,
 }
 
 #[repr(C)]
@@ -89,7 +96,7 @@ impl SceneQuadFlags {
 }
 
 impl QuadUniforms {
-    fn logical(pose: &WindowPose, basis: &OutputNdcBasis) -> Option<Self> {
+    pub(super) fn logical_basis(pose: &WindowPose, basis: &OutputNdcBasis) -> Option<LogicalBasis> {
         let [lx, ly, lw] = pose.projection_basis_rows()?;
         let nx = basis.ndc_x_axis;
         let ny = basis.ndc_y_axis;
@@ -112,8 +119,7 @@ impl QuadUniforms {
         } else {
             0.0
         };
-        let flags = if non_axis_aligned { FLAG_EDGE_AA } else { 0 };
-        Some(Self {
+        Some(LogicalBasis {
             clip_row0: [
                 no[0] * lw[0] + lx[0] * nx[0] + ly[0] * ny[0],
                 no[0] * lw[1] + lx[1] * nx[0] + ly[1] * ny[0],
@@ -127,6 +133,17 @@ impl QuadUniforms {
                 pad_y,
             ],
             clip_row2: [lw[0], lw[1], lw[2], aa_scale],
+            edge_aa: non_axis_aligned,
+        })
+    }
+
+    fn logical(pose: &WindowPose, basis: &OutputNdcBasis) -> Option<Self> {
+        let lb = Self::logical_basis(pose, basis)?;
+        let flags = if lb.edge_aa { FLAG_EDGE_AA } else { 0 };
+        Some(Self {
+            clip_row0: lb.clip_row0,
+            clip_row1: lb.clip_row1,
+            clip_row2: lb.clip_row2,
             rect_size: [pose.rect.width, pose.rect.height],
             corner_radius_px: 0.0,
             opacity: clamp_opacity(pose.opacity),
@@ -302,8 +319,7 @@ impl SceneCompositor {
             None
         };
         let Some(StagedDrawResolved {
-            uniforms,
-            color_uniforms,
+            payload,
             pipeline_mode,
             binding,
             icc_digest,
@@ -320,11 +336,18 @@ impl SceneCompositor {
             }
             index
         });
-        let icc_bind_group_index = is_icc_input_kind(color_uniforms.input_kind)
-            .then_some(icc_digest)
-            .flatten()
-            .and_then(|digest| self.gpu.touch_icc_digest(digest));
-        self.push_uniform(&uniforms, color_uniforms);
+        let icc_bind_group_index = match &payload {
+            StagedUniformPayload::Quad(_, color) if is_icc_input_kind(color.input_kind) => {
+                icc_digest.and_then(|digest| self.gpu.touch_icc_digest(digest))
+            }
+            _ => None,
+        };
+        match payload {
+            StagedUniformPayload::Quad(uniforms, color) => self.push_uniform(&uniforms, color),
+            StagedUniformPayload::BrushedMetal(metal) => {
+                self.push_uniform_bytes(bytemuck::bytes_of(&metal));
+            }
+        }
         self.prepared_draws.push(PreparedDraw {
             slot_index: self.prepared_draws.len(),
             bind_group_index,
@@ -336,12 +359,15 @@ impl SceneCompositor {
     }
 
     fn push_uniform(&mut self, uniforms: &QuadUniforms, color: QuadColorUniforms) {
+        let packed = HdrQuadUniforms::new(*uniforms, color);
+        self.push_uniform_bytes(bytemuck::bytes_of(&packed));
+    }
+
+    fn push_uniform_bytes(&mut self, bytes: &[u8]) {
         let stride = self.gpu.uniform_stride() as usize;
         let dst = &mut self.uniform_staging;
         let start = dst.len();
         dst.resize(start + stride, 0);
-        let packed = HdrQuadUniforms::new(*uniforms, color);
-        let bytes = bytemuck::bytes_of(&packed);
         dst[start..start + bytes.len()].copy_from_slice(bytes);
     }
 }
@@ -362,9 +388,13 @@ const fn is_icc_input_kind(input_kind: u32) -> bool {
     )
 }
 
+enum StagedUniformPayload {
+    Quad(QuadUniforms, QuadColorUniforms),
+    BrushedMetal(super::brushed_metal::BrushedMetalUniforms),
+}
+
 struct StagedDrawResolved<'a> {
-    uniforms: QuadUniforms,
-    color_uniforms: QuadColorUniforms,
+    payload: StagedUniformPayload,
     pipeline_mode: ScenePipelineMode,
     binding: Option<TextureBinding<'a>>,
     icc_digest: Option<[u8; 32]>,
@@ -436,8 +466,7 @@ impl DrawInputs<'_> {
             false,
         );
         Some(StagedDrawResolved {
-            uniforms,
-            color_uniforms,
+            payload: StagedUniformPayload::Quad(uniforms, color_uniforms),
             pipeline_mode,
             binding: Some(binding),
             icc_digest: quad.icc_digest,
@@ -465,10 +494,33 @@ impl DrawInputs<'_> {
             false,
         );
         Some(StagedDrawResolved {
-            uniforms: QuadUniforms::logical(&item.pose, &self.geometry.basis)?,
-            color_uniforms,
+            payload: StagedUniformPayload::Quad(
+                QuadUniforms::logical(&item.pose, &self.geometry.basis)?,
+                color_uniforms,
+            ),
             pipeline_mode,
             binding: Some(binding),
+            icc_digest: None,
+        })
+    }
+
+    fn resolve_brushed_metal<'a>(
+        &'a self,
+        item: &super::BrushedMetalDrawItem,
+    ) -> Option<StagedDrawResolved<'a>> {
+        let binding = item
+            .env_texture
+            .and_then(|key| self.texture(key).map(|(b, _)| b));
+        let uniforms = super::brushed_metal::BrushedMetalUniforms::from_item(
+            item,
+            self.geometry,
+            self.target_format,
+            binding.is_some(),
+        )?;
+        Some(StagedDrawResolved {
+            payload: StagedUniformPayload::BrushedMetal(uniforms),
+            pipeline_mode: ScenePipelineMode::BrushedMetal,
+            binding,
             icc_digest: None,
         })
     }
@@ -497,8 +549,10 @@ impl DrawInputs<'_> {
             true,
         );
         Some(StagedDrawResolved {
-            uniforms: QuadUniforms::physical(phys_rect, self.geometry.size, flags),
-            color_uniforms: resolved_color,
+            payload: StagedUniformPayload::Quad(
+                QuadUniforms::physical(phys_rect, self.geometry.size, flags),
+                resolved_color,
+            ),
             pipeline_mode,
             binding: Some(binding),
             icc_digest: None,
@@ -524,8 +578,7 @@ impl DrawInputs<'_> {
                     (*clip_rect, *color_uniforms),
                 )?;
                 Some(StagedDrawResolved {
-                    uniforms,
-                    color_uniforms,
+                    payload: StagedUniformPayload::Quad(uniforms, color_uniforms),
                     pipeline_mode,
                     binding: None,
                     icc_digest: None,
@@ -533,6 +586,7 @@ impl DrawInputs<'_> {
             }
             SceneItem::TexturedQuad { texture, quad } => self.resolve_textured_quad(*texture, quad),
             SceneItem::SsdOverlay(item) => self.resolve_ssd_overlay(item, ssd),
+            SceneItem::BrushedMetal(item) => self.resolve_brushed_metal(item),
             SceneItem::PhysicalTexturedQuad {
                 texture,
                 phys_rect,

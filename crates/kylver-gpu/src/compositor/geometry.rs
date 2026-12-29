@@ -405,6 +405,10 @@ impl SceneItem<'_> {
             Self::SolidRect { pose, .. } => pose_is_drawable(pose, None),
             Self::TexturedQuad { quad, .. } => pose_is_drawable(&quad.pose, quad.opacity_override),
             Self::SsdOverlay(item) => item.is_drawable(),
+            Self::BrushedMetal(item) => {
+                let effective = item.opacity * item.pose.opacity;
+                pose_is_drawable(&item.pose, Some(effective))
+            }
             Self::PhysicalTexturedQuad {
                 phys_rect: [_, _, width, height],
                 ..
@@ -470,6 +474,7 @@ impl PassGeometry {
             SceneItem::SolidRect { pose, .. } => pose,
             SceneItem::TexturedQuad { quad, .. } => &quad.pose,
             SceneItem::SsdOverlay(ssd) => &ssd.pose,
+            SceneItem::BrushedMetal(metal) => &metal.pose,
             SceneItem::PhysicalTexturedQuad { phys_rect, .. } => {
                 let [x, y, width, height] = *phys_rect;
                 return self.size.clamp(PhysicalRect::new(x, y, width, height));

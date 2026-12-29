@@ -37,6 +37,7 @@ mod surface_sync;
 mod targets;
 mod types;
 mod wallpaper_blur;
+mod wallpaper_light;
 mod window_layout;
 
 #[cfg(test)]
@@ -88,6 +89,7 @@ use self::types::{
     WindowDecorationPlan,
 };
 use self::wallpaper_blur::OutputWallpaperBlurs;
+use self::wallpaper_light::OutputWallpaperLights;
 use self::window_layout::OrderedVisibleWindow;
 
 pub(crate) use self::capture::{CaptureRequest, CaptureTarget as SceneCaptureTarget};
@@ -115,6 +117,7 @@ pub struct StageBSceneHost {
     pub decoration_host: DecorationRenderHost,
     wallpapers: OutputWallpapers,
     wallpaper_blurs: OutputWallpaperBlurs,
+    wallpaper_lights: OutputWallpaperLights,
     pub dmabuf_cache: DmabufImportCache,
     pub shm_cache: ShmTextureCache,
     pub single_pixel_cache: SinglePixelTextureCache,
@@ -187,6 +190,7 @@ impl StageBSceneHost {
             decoration_host: DecorationRenderHost::new_internal_texture(ctx)?,
             wallpapers: OutputWallpapers::default(),
             wallpaper_blurs: OutputWallpaperBlurs::default(),
+            wallpaper_lights: OutputWallpaperLights::default(),
             dmabuf_cache: DmabufImportCache::new(),
             shm_cache: ShmTextureCache::new(),
             single_pixel_cache: SinglePixelTextureCache::new(),
@@ -275,7 +279,10 @@ impl StageBSceneHost {
         let evicted_blurs = self
             .wallpaper_blurs
             .retain_outputs(|oid| state.outputs.get(oid).is_some_and(|out| out.enabled));
-        for view_id in evicted_blurs {
+        let evicted_lights = self
+            .wallpaper_lights
+            .retain_outputs(|oid| state.outputs.get(oid).is_some_and(|out| out.enabled));
+        for view_id in evicted_blurs.into_iter().chain(evicted_lights) {
             let _ = self
                 .compositor
                 .evict_texture(SceneTextureKey::ExternalView(view_id));
@@ -422,6 +429,7 @@ impl StageBSceneHost {
         self.uploaded_cursor = None;
         self.wallpapers.invalidate_gpu_slots();
         self.wallpaper_blurs.clear();
+        self.wallpaper_lights.clear();
         self.clear_decorations();
         // Drop all GPU backing textures owned by `decoration_host` BEFORE `panel_host` tears down
         // the old `VulkanHostContext` / `VkDevice`.

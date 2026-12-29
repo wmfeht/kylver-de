@@ -115,7 +115,7 @@ impl BackdropBlurPipeline {
             });
         }
         let clamped_blur = blur_px.min(MAX_BLUR_RADIUS_PX);
-        let mut stats = BlurPassStats {
+        let stats = BlurPassStats {
             output_pixels: u64::from(out_w) * u64::from(out_h),
             ..BlurPassStats::default()
         };
@@ -125,34 +125,105 @@ impl BackdropBlurPipeline {
 
         let half_w = out_w.div_ceil(2).max(1);
         let half_h = out_h.div_ceil(2).max(1);
+        self.encode_blur_into_size(
+            ctx,
+            encoder,
+            source_view,
+            target_format,
+            (half_w, half_h),
+            clamped_blur,
+            destination,
+            stats,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "encodes a two-pass separable blur at exact target dimensions into caller's CommandEncoder"
+    )]
+    pub fn encode_exact_texture_blur(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        source_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        target_size: (u32, u32),
+        blur_px: u32,
+        destination: &mut Option<CachedBlurredTexture>,
+    ) -> Result<BlurPassStats, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let (target_w, target_h) = target_size;
+        if target_w == 0 || target_h == 0 {
+            return Err(GpuError::InvalidDimensions {
+                width: target_w,
+                height: target_h,
+            });
+        }
+        let clamped_blur = blur_px.min(MAX_BLUR_RADIUS_PX);
+        let stats = BlurPassStats {
+            output_pixels: u64::from(target_w) * u64::from(target_h),
+            ..BlurPassStats::default()
+        };
+        if clamped_blur == 0 {
+            return Ok(stats);
+        }
+        self.encode_blur_into_size(
+            ctx,
+            encoder,
+            source_view,
+            target_format,
+            (target_w, target_h),
+            clamped_blur,
+            destination,
+            stats,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared separable two-pass blur helper for full-output and light-map targets"
+    )]
+    fn encode_blur_into_size(
+        &mut self,
+        ctx: &VulkanHostContext,
+        encoder: &mut wgpu::CommandEncoder,
+        source_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        (blur_w, blur_h): (u32, u32),
+        clamped_blur: u32,
+        destination: &mut Option<CachedBlurredTexture>,
+        mut stats: BlurPassStats,
+    ) -> Result<BlurPassStats, GpuError> {
         let color_target = self.color_target;
         let shared = self.shared.get_or_insert_with(|| SharedResources::new(ctx));
         shared.ensure_format_pipelines(ctx.device(), target_format);
         let need_scratch = self
             .scratch
             .as_ref()
-            .is_none_or(|s| !s.matches(half_w, half_h, target_format));
+            .is_none_or(|s| !s.matches(blur_w, blur_h, target_format));
         if need_scratch {
             self.scratch = Some(ScratchTargets::new(
                 ctx.device(),
                 shared,
-                (half_w, half_h),
+                (blur_w, blur_h),
                 target_format,
             ));
             self.scratch_allocation_count = self.scratch_allocation_count.saturating_add(1);
         }
         let need_dest = destination
             .as_ref()
-            .is_none_or(|d| !d.matches(half_w, half_h, target_format));
+            .is_none_or(|d| !d.matches(blur_w, blur_h, target_format));
         if need_dest {
             *destination = Some(CachedBlurredTexture::new(
                 ctx.device(),
-                (half_w, half_h),
+                (blur_w, blur_h),
                 target_format,
             ));
         }
 
-        let uniforms = BlurUniforms::separable_pair((half_w, half_h), clamped_blur, color_target);
+        let uniforms = BlurUniforms::separable_pair((blur_w, blur_h), clamped_blur, color_target);
         let base_offset = shared.write_uniform_batch(ctx.device(), ctx.queue(), &uniforms);
         let source_bg =
             shared.create_texture_bind_group(ctx.device(), source_view, "kylver-wallpaper-src-bg");
@@ -173,7 +244,7 @@ impl BackdropBlurPipeline {
                 "blurred wallpaper target missing after allocation".to_owned(),
             ));
         };
-        let scissor = [0, 0, half_w, half_h];
+        let scissor = [0, 0, blur_w, blur_h];
         FullscreenPass {
             label: "kylver-wallpaper-blur-h",
             color_view: &scratch.view_a,
@@ -198,7 +269,7 @@ impl BackdropBlurPipeline {
         .encode(encoder);
 
         stats.blur_passes_executed = 2;
-        stats.total_blur_pixels = u64::from(half_w) * u64::from(half_h);
+        stats.total_blur_pixels = u64::from(blur_w) * u64::from(blur_h);
         Ok(stats)
     }
 }

@@ -162,6 +162,9 @@ pub(super) fn scene_item_logical_aabb(item: &SceneItem<'_>) -> Option<Rect> {
                 pose_logical_aabb(&ssd.pose, None)
             }
         }
+        SceneItem::BrushedMetal(metal) => {
+            pose_logical_aabb(&metal.pose, Some(metal.opacity * metal.pose.opacity))
+        }
         SceneItem::PhysicalTexturedQuad { .. } | SceneItem::SetScreenClip(_) => None,
     }
 }
@@ -464,6 +467,46 @@ fn mix_ssd_overlay_item(h: &mut BackdropFingerprintHasher, ssd: &SsdDrawItem<'_>
     }
 }
 
+fn mix_brushed_metal_item(
+    h: &mut BackdropFingerprintHasher,
+    metal: &kylver_gpu::BrushedMetalDrawItem,
+    caches: &BackdropFingerprintCaches<'_>,
+) {
+    h.mix_u64(5);
+    h.mix_u64(match metal.kind {
+        kylver_gpu::BrushedMetalKind::BorderRing => 0,
+        kylver_gpu::BrushedMetalKind::SsdPlate => 1,
+    });
+    h.mix_pose(&metal.pose);
+    h.mix_f32_slice(&metal.radii);
+    h.mix_f32_slice(&metal.widths);
+    h.mix_f32_slice(&metal.base_color);
+    h.mix_f32_slice(&metal.accent_color);
+    h.mix_f32(metal.opacity);
+    h.mix_f32(metal.intensity);
+    h.mix_u64(
+        u64::from(metal.is_light)
+            | (u64::from(metal.focused) << 1)
+            | (u64::from(metal.env_is_linear_bt2020) << 2)
+            | (u64::from(metal.env_is_srgb_tex) << 3),
+    );
+    h.mix_f32(metal.sdr_white_nits);
+    h.mix_f32(metal.hdr_peak_nits);
+    if let Some(clip) = metal.clip_rect {
+        h.mix_u64(1);
+        h.mix_rect(clip.rect);
+        h.mix_f32(clip.corner_radius_px);
+    } else {
+        h.mix_u64(0);
+    }
+    if let Some(env_key) = metal.env_texture {
+        h.mix_u64(1);
+        mix_texture_key(h, env_key, caches);
+    } else {
+        h.mix_u64(0);
+    }
+}
+
 fn mix_scene_item(
     h: &mut BackdropFingerprintHasher,
     item: &SceneItem<'_>,
@@ -494,6 +537,7 @@ fn mix_scene_item(
             mix_textured_quad_item(h, *texture, quad, caches);
         }
         SceneItem::SsdOverlay(ssd) => mix_ssd_overlay_item(h, ssd),
+        SceneItem::BrushedMetal(metal) => mix_brushed_metal_item(h, metal, caches),
         SceneItem::PhysicalTexturedQuad { .. } => {}
         SceneItem::SetScreenClip(clip) => {
             h.mix_u64(4);

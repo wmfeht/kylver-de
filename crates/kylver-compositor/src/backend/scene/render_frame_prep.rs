@@ -45,6 +45,8 @@ pub(super) struct ThemeFrameColors {
     pub(super) clear_color: [f32; 4],
     pub(super) drop_preview_color: [f32; 4],
     pub(super) pad_color: [f32; 4],
+    pub(super) ssd_bar_color: [f32; 4],
+    pub(super) ssd_raised_color: [f32; 4],
     pub(super) ssd_metrics: SsdMetrics,
 }
 
@@ -124,6 +126,18 @@ fn theme_colors_from_tokens(
             tokens.surface.base.b,
             tokens.surface.base.a,
         ],
+        ssd_bar_color: [
+            tokens.surface.bar.r,
+            tokens.surface.bar.g,
+            tokens.surface.bar.b,
+            1.0,
+        ],
+        ssd_raised_color: [
+            tokens.surface.raised.r,
+            tokens.surface.raised.g,
+            tokens.surface.raised.b,
+            1.0,
+        ],
         ssd_metrics,
     }
 }
@@ -176,9 +190,16 @@ impl StageBSceneHost {
         };
         // Match `ssd_input::legacy_ssd_owns_border` so inset, hit-testing, and rendering never
         // diverge; also fall back to the legacy SSD border if no decoration plan exists.
-        let decoration_owns_border =
-            !legacy_ssd_owns_border(state) && self.window_decorations.contains_key(&win_id);
+        let deco_plan = self.window_decorations.get(&win_id);
+        let decoration_owns_border = !legacy_ssd_owns_border(state) && deco_plan.is_some();
         let draw_border = !decoration_owns_border;
+        let has_brushed_metal = deco_plan.is_some_and(|p| p.brushed_metal_border.is_some());
+        let transparent_header_bg = decoration_owns_border
+            && has_brushed_metal
+            && matches!(
+                spec.style,
+                DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip
+            );
         let use_ssd_builder = match spec.style {
             DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => !item.in_overview,
             DecorationStyle::TilingBorder => draw_border && !item.in_overview,
@@ -191,6 +212,7 @@ impl StageBSceneHost {
             let options = kylver_ssd::SsdSyncOptions {
                 theme_revision,
                 draw_border,
+                transparent_header_bg,
             };
             let (instances, content_revision) = self
                 .ssd_builder
@@ -206,6 +228,7 @@ impl StageBSceneHost {
                     end: self.ssd_instance_scratch.len(),
                     content_revision,
                     draw_border,
+                    transparent_header_bg,
                 })
             }
         } else {

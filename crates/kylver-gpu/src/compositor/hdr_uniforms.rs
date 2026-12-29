@@ -62,6 +62,7 @@ pub enum ScenePipelineMode {
     SdrFast,
     HdrScene,
     SdrWithHdrTonemap,
+    BrushedMetal,
 }
 
 impl ScenePipelineMode {

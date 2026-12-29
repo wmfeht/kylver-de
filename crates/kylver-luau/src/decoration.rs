@@ -7,11 +7,11 @@ use std::{
 };
 
 use kylver_core::{
-    BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderPlacement,
-    BorderWidths, ColorRef, CompiledDecorationSet, CornerRadiusSpec, DecorationPatch,
-    DecorationProvider, DecorationRule, DecorationSpec, DecorationStyle, DecorationTransitionSpec,
-    GlowLayerSpec, GlowPlacement, GlowPulseSpec, GradientKind, GradientStopSpec,
-    MAX_DECORATION_BORDERS, MAX_DECORATION_GLOWS, MAX_DECORATION_GRADIENT_STOPS,
+    BorderBrushedMetalSpec, BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint,
+    BorderPlacement, BorderWidths, ColorRef, CompiledDecorationSet, CornerRadiusSpec,
+    DecorationPatch, DecorationProvider, DecorationRule, DecorationSpec, DecorationStyle,
+    DecorationTransitionSpec, GlowLayerSpec, GlowPlacement, GlowPulseSpec, GradientKind,
+    GradientStopSpec, MAX_DECORATION_BORDERS, MAX_DECORATION_GLOWS, MAX_DECORATION_GRADIENT_STOPS,
     MAX_DECORATION_RULES, MAX_DECORATION_SHADOWS, RadiusKind, RulePredicate, ShadowLayerSpec,
     StringMatcher, WindowDecorationContext, WindowId,
 };

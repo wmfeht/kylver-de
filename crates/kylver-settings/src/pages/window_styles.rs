@@ -9,6 +9,7 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, SearchResult, on_off};
 use crate::state::{SettingsPage, SettingsState};
 
+mod brushed_metal_preview;
 mod color_picker;
 mod editor;
 mod editor_footer;
@@ -20,19 +21,19 @@ mod preview;
 pub use color_picker::custom_color_modal;
 pub(crate) use color_picker::{ColorDefaultOption, ColorTriggerSpec, color_menu_trigger};
 
-pub const SEARCH_KEYWORDS: &str = "window styles border borders effect glow shadow shadows plasma lightning electric fire flames embers liquid metal chrome gold metallic at rest focused dragging moving outline color";
+pub const SEARCH_KEYWORDS: &str = "window styles border borders effect glow shadow shadows plasma lightning electric fire flames embers liquid metal brushed aluminum steel wallpaper chrome gold metallic at rest focused dragging moving outline color";
 
 const WINDOW_STYLES_META: SearchMeta = SearchMeta::new(
     "window-styles",
     "Window styles",
     "Edit border, glow and shadow for each window state.",
-    "window styles borders effect glow shadow shadows plasma lightning electric fire flames embers liquid metal chrome gold metallic at rest focused moving outline color",
+    "window styles borders effect glow shadow shadows plasma lightning electric fire flames embers liquid metal brushed aluminum steel wallpaper chrome gold metallic at rest focused moving outline color",
 );
 const BORDER_META: SearchMeta = SearchMeta::new(
     "window-styles-border",
     "Window border",
     "Configure border effect, color, thickness, opacity, placement, and edges.",
-    "border borders outline effect plasma lightning electric fire flames embers liquid metal chrome gold metallic thickness placement edges",
+    "border borders outline effect plasma lightning electric fire flames embers liquid metal brushed aluminum steel wallpaper chrome gold metallic thickness placement edges",
 );
 const GLOW_META: SearchMeta = SearchMeta::new(
     "window-styles-glow",

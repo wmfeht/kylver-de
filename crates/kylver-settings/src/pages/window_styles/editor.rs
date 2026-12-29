@@ -67,7 +67,7 @@ pub(super) fn build_styles_editor(
     let mut overridden = tokens.window_styles.overridden_fields(selected);
     match resolved.border.effect {
         BorderEffect::Solid => {}
-        BorderEffect::LiquidMetal => {
+        BorderEffect::LiquidMetal | BorderEffect::BrushedMetal => {
             overridden.retain(|f| *f != WindowStyleField::BorderEdges);
         }
         BorderEffect::PlasmaLightning | BorderEffect::Fire => {
@@ -435,7 +435,10 @@ fn border_readonly_rows(look: &KylverLook, b: &kylver_tokens::ResolvedBorderStyl
         readonly_value_row(look, "Thickness", px_label(b.thickness)),
         readonly_value_row(look, "Opacity", pct_label(b.opacity)),
     ];
-    if matches!(b.effect, BorderEffect::Solid | BorderEffect::LiquidMetal) {
+    if matches!(
+        b.effect,
+        BorderEffect::Solid | BorderEffect::LiquidMetal | BorderEffect::BrushedMetal
+    ) {
         rows.push(readonly_value_row(
             look,
             "Placement",
@@ -498,7 +501,7 @@ fn border_editable_rows(ctx: &EditorCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<El
             rows.push(border_placement_row(ctx, b.placement, menu_layer));
             rows.push(border_edges_row(ctx, b.edges, menu_layer));
         }
-        BorderEffect::LiquidMetal => {
+        BorderEffect::LiquidMetal | BorderEffect::BrushedMetal => {
             rows.push(border_placement_row(ctx, b.placement, menu_layer));
             rows.push(border_effect_note(ctx.look(), b.effect));
         }
@@ -537,6 +540,9 @@ fn border_effect_note(look: &KylverLook, effect: BorderEffect) -> El {
     let copy = match effect {
         BorderEffect::Fire => "Rising flames and glowing embers along the top edge.",
         BorderEffect::LiquidMetal => "Flowing polished metal tube along the window border.",
+        BorderEffect::BrushedMetal => {
+            "Brushed metal frame and titlebar lit by the current wallpaper."
+        }
         BorderEffect::PlasmaLightning | BorderEffect::Solid => {
             "Swirling plasma and crackling lightning around the outside edge."
         }

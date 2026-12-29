@@ -30,15 +30,15 @@ pub use astronomy::{
     DaylightKind, DaylightTimes, SolarPosition, daylight_times, solar_position, subsolar_point,
 };
 pub use decoration::{
-    BorderDashSpec, BorderFireSpec, BorderGradientSpec, BorderLayerSpec, BorderLiquidMetalSpec,
-    BorderPaint, BorderPlacement, BorderPlasmaSpec, BorderWidths, ColorRef, CompiledDecorationSet,
-    CornerRadiusSpec, DecorationPatch, DecorationProvider, DecorationRule, DecorationSpec,
-    DecorationTransitionSpec, GlowLayerSpec, GlowPlacement, GlowPulseSpec, GradientKind,
-    GradientStopSpec, MAX_BLEED_PX, MAX_BLUR_PX, MAX_BORDER_WIDTH_PX, MAX_DECORATION_BORDERS,
-    MAX_DECORATION_GLOWS, MAX_DECORATION_GRADIENT_STOPS, MAX_DECORATION_RULES,
-    MAX_DECORATION_SHADOWS, MAX_OFFSET_PX, MAX_RADIUS_PX, MAX_SPREAD_PX, MIN_SPREAD_PX,
-    PLASMA_EFFECT_MARK_BASE, RadiusKind, RulePredicate, ShadowLayerSpec, StringMatcher,
-    WindowDecorationContext,
+    BorderBrushedMetalSpec, BorderDashSpec, BorderFireSpec, BorderGradientSpec, BorderLayerSpec,
+    BorderLiquidMetalSpec, BorderPaint, BorderPlacement, BorderPlasmaSpec, BorderWidths, ColorRef,
+    CompiledDecorationSet, CornerRadiusSpec, DecorationPatch, DecorationProvider, DecorationRule,
+    DecorationSpec, DecorationTransitionSpec, GlowLayerSpec, GlowPlacement, GlowPulseSpec,
+    GradientKind, GradientStopSpec, MAX_BLEED_PX, MAX_BLUR_PX, MAX_BORDER_WIDTH_PX,
+    MAX_DECORATION_BORDERS, MAX_DECORATION_GLOWS, MAX_DECORATION_GRADIENT_STOPS,
+    MAX_DECORATION_RULES, MAX_DECORATION_SHADOWS, MAX_OFFSET_PX, MAX_RADIUS_PX, MAX_SPREAD_PX,
+    MIN_SPREAD_PX, PLASMA_EFFECT_MARK_BASE, RadiusKind, RulePredicate, ShadowLayerSpec,
+    StringMatcher, WindowDecorationContext,
 };
 pub use effect::Effect;
 pub use geometry::{

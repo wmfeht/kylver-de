@@ -233,14 +233,16 @@ pub enum BorderEffect {
     PlasmaLightning,
     Fire,
     LiquidMetal,
+    BrushedMetal,
 }
 
 impl BorderEffect {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Solid,
         Self::PlasmaLightning,
         Self::Fire,
         Self::LiquidMetal,
+        Self::BrushedMetal,
     ];
 
     #[must_use]
@@ -250,6 +252,7 @@ impl BorderEffect {
             Self::PlasmaLightning => "plasma_lightning",
             Self::Fire => "fire",
             Self::LiquidMetal => "liquid_metal",
+            Self::BrushedMetal => "brushed_metal",
         }
     }
 
@@ -260,6 +263,7 @@ impl BorderEffect {
             Self::PlasmaLightning => "Plasma lightning",
             Self::Fire => "Fire",
             Self::LiquidMetal => "Liquid metal",
+            Self::BrushedMetal => "Brushed metal",
         }
     }
 
@@ -270,6 +274,7 @@ impl BorderEffect {
             Self::PlasmaLightning => "Plasma",
             Self::Fire => "Fire",
             Self::LiquidMetal => "Metal",
+            Self::BrushedMetal => "Brushed",
         }
     }
 }

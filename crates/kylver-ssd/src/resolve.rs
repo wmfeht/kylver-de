@@ -67,6 +67,11 @@ pub enum ResolvedBorderPaint {
         speed: f32,
         is_light: bool,
     },
+    BrushedMetal {
+        color: Color,
+        intensity: f32,
+        is_light: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -108,11 +113,21 @@ impl ResolvedBorderLayer {
     }
 
     #[must_use]
+    pub fn is_compositor_brushed_metal(&self) -> bool {
+        self.dash.is_none() && matches!(self.paint, ResolvedBorderPaint::BrushedMetal { .. })
+    }
+
+    #[must_use]
     pub(crate) fn effective_widths(&self) -> [f32; 4] {
-        if self.dash.is_none() && matches!(self.paint, ResolvedBorderPaint::LiquidMetal { .. }) {
+        if self.dash.is_none() {
             let w = self.max_width();
             if w > 0.01 {
-                return [w.clamp(3.0, 16.0); 4];
+                if matches!(self.paint, ResolvedBorderPaint::LiquidMetal { .. }) {
+                    return [w.clamp(3.0, 16.0); 4];
+                }
+                if matches!(self.paint, ResolvedBorderPaint::BrushedMetal { .. }) {
+                    return [w.clamp(2.0, 16.0); 4];
+                }
             }
         }
         self.widths
@@ -304,7 +319,15 @@ impl ResolvedDecoration {
     pub(crate) fn visible_overlay_borders(&self) -> impl Iterator<Item = &ResolvedBorderLayer> {
         self.borders
             .iter()
-            .filter(|b| b.is_visible() && !b.is_underlay_fx())
+            .filter(|b| b.is_visible() && !b.is_underlay_fx() && !b.is_compositor_brushed_metal())
+    }
+
+    pub(crate) fn visible_brushed_metal_borders(
+        &self,
+    ) -> impl Iterator<Item = &ResolvedBorderLayer> {
+        self.borders
+            .iter()
+            .filter(|b| b.is_visible() && b.is_compositor_brushed_metal())
     }
 
     #[must_use]
@@ -417,6 +440,11 @@ fn resolve_border(spec: &BorderLayerSpec, look: &KylverLook) -> ResolvedBorderLa
             color: resolve_color(&m.color, look),
             intensity: m.intensity,
             speed: m.speed,
+            is_light: look.is_light,
+        },
+        BorderPaint::BrushedMetal(b) => ResolvedBorderPaint::BrushedMetal {
+            color: resolve_color(&b.color, look),
+            intensity: b.intensity,
             is_light: look.is_light,
         },
         BorderPaint::Gradient(g) => ResolvedBorderPaint::Gradient {
@@ -559,6 +587,6 @@ fn border_layer_is_animated(layer: &ResolvedBorderLayer) -> bool {
         | ResolvedBorderPaint::LiquidMetal {
             intensity, speed, ..
         } => intensity > 1e-4 && speed.abs() > 1e-3,
-        ResolvedBorderPaint::Solid(_) => false,
+        ResolvedBorderPaint::Solid(_) | ResolvedBorderPaint::BrushedMetal { .. } => false,
     }
 }

@@ -121,6 +121,32 @@ impl fmt::Debug for SsdDrawItem<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BrushedMetalKind {
+    BorderRing,
+    SsdPlate,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrushedMetalDrawItem {
+    pub kind: BrushedMetalKind,
+    pub pose: WindowPose,
+    pub radii: [f32; 4],
+    pub widths: [f32; 4],
+    pub base_color: [f32; 4],
+    pub accent_color: [f32; 4],
+    pub opacity: f32,
+    pub intensity: f32,
+    pub is_light: bool,
+    pub focused: bool,
+    pub env_texture: Option<SceneTextureKey>,
+    pub env_is_linear_bt2020: bool,
+    pub env_is_srgb_tex: bool,
+    pub clip_rect: Option<RoundedClipRect>,
+    pub sdr_white_nits: f32,
+    pub hdr_peak_nits: f32,
+}
+
 #[derive(Debug, Clone)]
 pub enum SceneItem<'a> {
     SolidRect {
@@ -135,6 +161,7 @@ pub enum SceneItem<'a> {
         quad: SceneQuad,
     },
     SsdOverlay(SsdDrawItem<'a>),
+    BrushedMetal(BrushedMetalDrawItem),
     PhysicalTexturedQuad {
         texture: SceneTextureKey,
         phys_rect: [u32; 4],

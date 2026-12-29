@@ -99,6 +99,7 @@ pub(super) struct GpuState {
     icc_bind_layout: wgpu::BindGroupLayout,
     icc_sampler: wgpu::Sampler,
     hdr_shader: Option<wgpu::ShaderModule>,
+    brushed_metal_shader: Option<wgpu::ShaderModule>,
     pub(super) uniform_bind_group: wgpu::BindGroup,
     pub(super) uniform_buffer: wgpu::Buffer,
     pub(super) uniform_capacity: usize,
@@ -142,6 +143,7 @@ impl GpuState {
             icc_bind_layout,
             icc_sampler,
             hdr_shader: None,
+            brushed_metal_shader: None,
             uniform_bind_group,
             uniform_buffer,
             uniform_capacity,
@@ -199,6 +201,26 @@ impl GpuState {
         let needs_scene = !self.pipelines.contains_key(&key);
         let needs_clear = scissored_clear && !self.clear_pipelines.contains_key(&key);
         if !needs_scene && !needs_clear {
+            return;
+        }
+        if mode == ScenePipelineMode::BrushedMetal {
+            let shader = self.brushed_metal_shader.get_or_insert_with(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("kylver-brushed-metal-wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(
+                        super::brushed_metal::BRUSHED_METAL_WGSL.into(),
+                    ),
+                })
+            });
+            if needs_scene {
+                let pipeline = self.bindings.create_pipeline_with_shader(
+                    device,
+                    shader,
+                    format,
+                    PipelineKind::Scene,
+                );
+                self.pipelines.insert(key, pipeline);
+            }
             return;
         }
         if mode.uses_hdr_shader() {

@@ -4,10 +4,11 @@ use std::collections::HashMap;
 
 use kylver_core::{Rect, Size, WindowId, WindowPose};
 use kylver_gpu::{
-    BackdropBlurRegion, BackdropCacheKey, DecorationSurfaceId, MemfdPanelHost, RoundedClipRect,
-    SceneItem, SceneQuad, SceneTextureKey, SsdDrawItem,
+    BackdropBlurRegion, BackdropCacheKey, BrushedMetalDrawItem, BrushedMetalKind,
+    DecorationSurfaceId, MemfdPanelHost, RoundedClipRect, SceneItem, SceneQuad, SceneTextureKey,
+    SsdDrawItem,
 };
-use kylver_ssd::{SsdInsets, SsdMetrics, SsdWindowSpec};
+use kylver_ssd::{BrushedMetalBorderEffect, SsdInsets, SsdMetrics, SsdWindowSpec};
 use rune::render::Instance;
 use smithay::{
     desktop::PopupManager,
@@ -62,6 +63,8 @@ pub(super) struct WindowEmitCtx<'a, 's> {
     pub(super) window_ssd_specs: &'s HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
     pub(super) ssd_instances: &'a [Instance],
     pub(super) ssd_metrics: SsdMetrics,
+    pub(super) ssd_bar_color: [f32; 4],
+    pub(super) ssd_raised_color: [f32; 4],
     pub(super) window_decorations: &'s HashMap<WindowId, WindowDecorationPlan>,
     pub(super) deco_view_ids: &'s HashMap<DecorationSurfaceId, (u64, u64)>,
     pub(super) active_fades: &'s HashMap<WindowId, ActiveCrossfadeDraw>,
@@ -76,6 +79,7 @@ pub(super) struct WindowEmitCtx<'a, 's> {
     pub(super) drop_preview_color: [f32; 4],
     pub(super) grabbed_id: Option<WindowId>,
     pub(super) wallpaper_blur_layers: &'s [super::wallpaper_blur::BlurredWallpaperLayer],
+    pub(super) wallpaper_light_env: Option<super::wallpaper_light::WallpaperLightEnv>,
     pub(super) clear_color: [f32; 4],
 }
 
@@ -468,6 +472,132 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         }
     }
 
+    fn brushed_metal_env_fields(&self) -> (Option<SceneTextureKey>, bool, bool) {
+        self.wallpaper_light_env
+            .map_or((None, false, false), |env| {
+                (
+                    Some(SceneTextureKey::ExternalView(env.view_id)),
+                    env.is_linear_bt2020,
+                    env.is_srgb_tex,
+                )
+            })
+    }
+
+    fn push_brushed_metal_ssd_plate(
+        &self,
+        items: &mut Vec<SceneItem<'a>>,
+        ssd: &PendingSsdDraw,
+        prep: &WindowGeometryPrep<'s>,
+        metal: BrushedMetalBorderEffect,
+        continuous_corners: bool,
+        content_viewport_clip: Option<Rect>,
+    ) {
+        let Some((spec, _)) = self.window_ssd_specs.get(&ssd.window_id) else {
+            return;
+        };
+        let metrics = resolve_window_ssd_metrics(self.ssd_metrics, ssd);
+        let header_h = match spec.style {
+            kylver_core::DecorationStyle::FloatingTitlebar => metrics.titlebar_height,
+            kylver_core::DecorationStyle::TabStrip => metrics.tab_strip_height,
+            _ => return,
+        };
+        let plate_h = header_h.min(prep.pose.rect.height);
+        if plate_h <= 0.0 || prep.pose.rect.width <= 0.0 {
+            return;
+        }
+        let plate_rect = Rect::new(
+            prep.pose.rect.x,
+            prep.pose.rect.y,
+            prep.pose.rect.width,
+            plate_h,
+        );
+        let top_r = prep.content_radius_px.max(0.0);
+        let signed_r = if continuous_corners && top_r > 0.0 {
+            -top_r
+        } else {
+            top_r
+        };
+        let (env_texture, env_is_linear_bt2020, env_is_srgb_tex) = self.brushed_metal_env_fields();
+        let active = spec.state.is_active();
+        let base_color = if active {
+            self.ssd_bar_color
+        } else {
+            self.ssd_raised_color
+        };
+        let clip_rect = content_viewport_clip.map(|vp| RoundedClipRect::new(vp, 0.0));
+        items.push(SceneItem::BrushedMetal(BrushedMetalDrawItem {
+            kind: BrushedMetalKind::SsdPlate,
+            pose: child_pose_sharing_pivot(&prep.pose, plate_rect),
+            radii: [signed_r, signed_r, 0.0, 0.0],
+            widths: [0.0; 4],
+            base_color,
+            accent_color: metal.color,
+            opacity: 1.0,
+            intensity: metal.intensity,
+            is_light: metal.is_light,
+            focused: active,
+            env_texture,
+            env_is_linear_bt2020,
+            env_is_srgb_tex,
+            clip_rect,
+            sdr_white_nits: self.hdr_ctx.desktop_sdr_white_nits,
+            hdr_peak_nits: self.hdr_ctx.effective_peak_nits,
+        }));
+    }
+
+    fn push_brushed_metal_border(
+        &self,
+        items: &mut Vec<SceneItem<'a>>,
+        item: &OrderedVisibleWindow,
+        prep: &WindowGeometryPrep<'s>,
+        metal: BrushedMetalBorderEffect,
+        deco_viewport_clip: Option<Rect>,
+    ) {
+        let anchor = self.deco_anchor_rect(prep);
+        let [ex_l, ex_t, ex_r, ex_b] = metal.outset;
+        let border_rect = Rect::new(
+            anchor.x - ex_l,
+            anchor.y - ex_t,
+            (anchor.width + ex_l + ex_r).max(1.0),
+            (anchor.height + ex_t + ex_b).max(1.0),
+        );
+        let non_uniform_or_3d =
+            prep.pose.has_non_uniform_or_3d_transform() || prep.pose.rotation.abs() > 1e-4;
+        let pose = if non_uniform_or_3d {
+            child_pose_sharing_pivot(&prep.pose, border_rect)
+        } else {
+            screen_pose(border_rect, prep.pose.opacity)
+        };
+        let (env_texture, env_is_linear_bt2020, env_is_srgb_tex) = self.brushed_metal_env_fields();
+        let focused = self.state.core.focused_window() == Some(item.id);
+        let needs_local_clip =
+            deco_viewport_clip.is_some() && !pose_is_rotated_or_tilted(&prep.pose);
+        if needs_local_clip {
+            items.push(SceneItem::SetScreenClip(deco_viewport_clip));
+        }
+        items.push(SceneItem::BrushedMetal(BrushedMetalDrawItem {
+            kind: BrushedMetalKind::BorderRing,
+            pose,
+            radii: metal.radii,
+            widths: metal.widths,
+            base_color: metal.color,
+            accent_color: metal.color,
+            opacity: metal.opacity,
+            intensity: metal.intensity,
+            is_light: metal.is_light,
+            focused,
+            env_texture,
+            env_is_linear_bt2020,
+            env_is_srgb_tex,
+            clip_rect: None,
+            sdr_white_nits: self.hdr_ctx.desktop_sdr_white_nits,
+            hdr_peak_nits: self.hdr_ctx.effective_peak_nits,
+        }));
+        if needs_local_clip {
+            items.push(SceneItem::SetScreenClip(None));
+        }
+    }
+
     fn push_window_chrome_and_modal_scrim(
         &self,
         items: &mut Vec<SceneItem<'a>>,
@@ -476,6 +606,19 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
     ) {
         let (prep, content_viewport_clip, deco_viewport_clip) = prep_and_clips;
         if let Some(ssd) = prep.pending_ssd {
+            if ssd.transparent_header_bg
+                && let Some(plan) = prep.deco_plan
+                && let Some(metal) = plan.brushed_metal_border
+            {
+                self.push_brushed_metal_ssd_plate(
+                    items,
+                    ssd,
+                    prep,
+                    metal,
+                    plan.continuous_corners,
+                    content_viewport_clip,
+                );
+            }
             let win_is_hdr =
                 window_is_native_hdr(self.state, ssd.window_id, self.hdr_ctx.output_id);
             items.push(SceneItem::SsdOverlay(SsdDrawItem {
@@ -502,6 +645,9 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                     deco_viewport_clip,
                 ),
             );
+            if let Some(metal) = plan.brushed_metal_border {
+                self.push_brushed_metal_border(items, item, prep, metal, deco_viewport_clip);
+            }
         }
         self.push_window_tab_indicator(items, item.in_overview, (prep, deco_viewport_clip));
         self.push_modal_parent_scrim(items, item, (prep, content_viewport_clip));

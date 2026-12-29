@@ -73,7 +73,8 @@ fn prepare_and_emit_window_items(
     });
     let (ssd_draws, deco_ext_ids) = {
         let ov_ctx = build_overview_emit_ctx(host, state, &prepared, false);
-        let win_ctx = build_window_emit_ctx(host, (state, &*panel_host), &prepared, &ov_ctx, &[]);
+        let win_ctx =
+            build_window_emit_ctx(host, (state, &*panel_host), &prepared, &ov_ctx, &[], None);
         let deco_gens: Vec<(u64, u64)> = host.deco_view_ids.values().copied().collect();
         let panel_ctx = host.build_panel_layer_plan_ctx(
             &*panel_host,
@@ -568,4 +569,114 @@ fn tiling_border_with_deco_plan_uses_deco_radius_not_ssd_content_radius() {
         true,
     );
     assert_eq!((insets, radius), (kylver_ssd::SsdInsets::ZERO, 0.0));
+}
+
+#[test]
+fn floating_brushed_metal_emits_ssd_plate_before_overlay_and_border_ring() {
+    let _gpu = scene_gpu_guard();
+    let Some((mut panel_host, mut host)) = init_headless_host_pair() else {
+        return;
+    };
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = make_styled_layout_state(
+        &display,
+        "kylver-floating-brushed-metal",
+        "kylver.floating",
+        border_override(
+            BorderEdges::All,
+            BorderEffect::BrushedMetal,
+            BorderPlacement::Outside,
+        ),
+    );
+    let (_pair, _w1, w2) = spawn_two_shm_windows(&mut display, &mut state);
+    settle_16ms(&mut state, 200);
+
+    let enc =
+        panel_host
+            .context()
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-brushed-metal-scene"),
+            });
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (1280, 720));
+    let (prepared, enc) = host
+        .prepare_frame_scene(
+            &mut state,
+            &mut panel_host,
+            (enc, spec, StageBRenderOptions::default(), false),
+        )
+        .expect("prepare_frame_scene");
+    let ctx = panel_host.context();
+    ctx.queue().submit(std::iter::once(enc.finish()));
+    let _ = ctx.device().poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+
+    let (ssd_spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
+    assert_eq!(ssd_spec.style, DecorationStyle::FloatingTitlebar);
+    let pending = pending.as_ref().expect("floating chrome");
+    assert!(
+        pending.transparent_header_bg,
+        "brushed metal floating window must request transparent SSD header backing"
+    );
+    assert!(
+        host.window_decorations
+            .get(&w2)
+            .and_then(|p| p.brushed_metal_border)
+            .is_some(),
+        "brushed metal border plan must be populated"
+    );
+
+    let ov_ctx = build_overview_emit_ctx(&host, &state, &prepared, false);
+    let win_ctx =
+        build_window_emit_ctx(&host, (&state, &panel_host), &prepared, &ov_ctx, &[], None);
+    let deco_gens: Vec<(u64, u64)> = host.deco_view_ids.values().copied().collect();
+    let panel_ctx = host.build_panel_layer_plan_ctx(
+        &panel_host,
+        &prepared,
+        (wgpu::TextureFormat::Bgra8UnormSrgb, &deco_gens),
+    );
+    let mut items = Vec::new();
+    let mut backdrops = Vec::new();
+    let _ = emit_managed_windows_layer(
+        None,
+        &mut items,
+        &win_ctx,
+        &prepared.ordered_windows,
+        &panel_ctx,
+        &mut backdrops,
+    );
+
+    let mut plate_idx = None;
+    let mut ssd_idx = None;
+    let mut ring_idx = None;
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            SceneItem::BrushedMetal(draw)
+                if draw.kind == kylver_gpu::BrushedMetalKind::SsdPlate
+                    && (draw.pose.rect.x - ssd_spec.pose.rect.x).abs() < 1.0 =>
+            {
+                plate_idx = Some(idx);
+            }
+            SceneItem::SsdOverlay(draw) if draw.window_id == w2 => {
+                ssd_idx = Some(idx);
+            }
+            SceneItem::BrushedMetal(draw)
+                if draw.kind == kylver_gpu::BrushedMetalKind::BorderRing =>
+            {
+                ring_idx = Some(idx);
+            }
+            _ => {}
+        }
+    }
+    let (p_i, s_i, r_i) = (
+        plate_idx.expect("SsdPlate emitted"),
+        ssd_idx.expect("SsdOverlay emitted"),
+        ring_idx.expect("BorderRing emitted"),
+    );
+    assert!(
+        p_i < s_i && s_i < r_i,
+        "SsdPlate ({p_i}) must render behind SsdOverlay ({s_i}) and BorderRing ({r_i}) on top"
+    );
 }

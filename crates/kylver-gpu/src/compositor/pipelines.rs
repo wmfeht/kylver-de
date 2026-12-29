@@ -214,6 +214,16 @@ impl PipelineBindings {
         self.create_pipeline_with_layout(device, &self.shader, &self.pipeline_layout, format, kind)
     }
 
+    pub(super) fn create_pipeline_with_shader(
+        &self,
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        format: wgpu::TextureFormat,
+        kind: PipelineKind,
+    ) -> wgpu::RenderPipeline {
+        self.create_pipeline_with_layout(device, shader, &self.pipeline_layout, format, kind)
+    }
+
     pub(super) fn create_pipeline_with_layout(
         &self,
         device: &wgpu::Device,

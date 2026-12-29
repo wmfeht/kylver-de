@@ -636,7 +636,8 @@ fn blend_border_paint(
             ResolvedBorderPaint::PlasmaLightning { .. },
         )
         | (ResolvedBorderPaint::Fire { .. }, ResolvedBorderPaint::Fire { .. })
-        | (ResolvedBorderPaint::LiquidMetal { .. }, ResolvedBorderPaint::LiquidMetal { .. }) => {
+        | (ResolvedBorderPaint::LiquidMetal { .. }, ResolvedBorderPaint::LiquidMetal { .. })
+        | (ResolvedBorderPaint::BrushedMetal { .. }, ResolvedBorderPaint::BrushedMetal { .. }) => {
             blend_fx_paint(a, b, t)
         }
         _ => (b.paint.clone(), fallback_opacity),
@@ -693,6 +694,7 @@ enum FxPaintTag {
     Plasma,
     Fire,
     LiquidMetal,
+    BrushedMetal,
 }
 
 fn extract_fx_fields(paint: &ResolvedBorderPaint) -> Option<(Color, f32, f32, bool, FxPaintTag)> {
@@ -715,6 +717,11 @@ fn extract_fx_fields(paint: &ResolvedBorderPaint) -> Option<(Color, f32, f32, bo
             speed,
             is_light,
         } => Some((color, intensity, speed, is_light, FxPaintTag::LiquidMetal)),
+        ResolvedBorderPaint::BrushedMetal {
+            color,
+            intensity,
+            is_light,
+        } => Some((color, intensity, 0.0, is_light, FxPaintTag::BrushedMetal)),
         _ => None,
     }
 }
@@ -768,6 +775,11 @@ fn blend_fx_paint(
             color: blended.color,
             intensity,
             speed,
+            is_light,
+        },
+        FxPaintTag::BrushedMetal => ResolvedBorderPaint::BrushedMetal {
+            color: blended.color,
+            intensity,
             is_light,
         },
     };

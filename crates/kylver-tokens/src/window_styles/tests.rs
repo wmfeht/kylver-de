@@ -298,6 +298,11 @@ fn border_effects_roundtrip_resolve_and_reset() {
             "effect = \"liquid_metal\"",
             "Metal · Accent",
         ),
+        (
+            BorderEffect::BrushedMetal,
+            "effect = \"brushed_metal\"",
+            "Brushed · Accent",
+        ),
     ];
     for (effect, expected_toml, expected_subtitle) in cases {
         let resolved = verify_focused_border_roundtrip(

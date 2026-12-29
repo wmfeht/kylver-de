@@ -111,12 +111,24 @@ pub struct CompiledPass {
     pub plasma_effects: Vec<PlasmaBorderEffect>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BrushedMetalBorderEffect {
+    pub outset: [f32; 4],
+    pub radii: [f32; 4],
+    pub widths: [f32; 4],
+    pub color: [f32; 4],
+    pub opacity: f32,
+    pub intensity: f32,
+    pub is_light: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledWindowDecoration {
     pub client_radii: [f32; 4],
     pub continuous_corners: bool,
     pub underlay: Option<CompiledPass>,
     pub overlay: Option<CompiledPass>,
+    pub brushed_metal_border: Option<BrushedMetalBorderEffect>,
 }
 
 impl CompiledWindowDecoration {
@@ -127,6 +139,7 @@ impl CompiledWindowDecoration {
             continuous_corners: false,
             underlay: None,
             overlay: None,
+            brushed_metal_border: None,
         }
     }
 }
@@ -165,6 +178,7 @@ pub fn compile_window_decoration(
         continuous_corners: resolved.continuous_corners,
         underlay: resolved.has_underlay().then(|| frame.underlay()),
         overlay: resolved.has_overlay().then(|| frame.overlay()),
+        brushed_metal_border: frame.brushed_metal_border(),
     }
 }
 
@@ -355,6 +369,44 @@ impl Frame<'_> {
         }
         CompiledPass::finish(DecorationPass::Overlay, mode, instances, effects)
     }
+
+    fn brushed_metal_border(&self) -> Option<BrushedMetalBorderEffect> {
+        let border = self.resolved.visible_brushed_metal_borders().next()?;
+        let ResolvedBorderPaint::BrushedMetal {
+            color,
+            intensity,
+            is_light,
+        } = border.paint
+        else {
+            return None;
+        };
+        let widths = border.effective_widths();
+        let [t, r, b, l] = widths;
+        let factor = match border.placement {
+            BorderPlacement::Outside => 1.0,
+            BorderPlacement::Center => 0.5,
+            BorderPlacement::Inside => 0.0,
+        };
+        let ex_l = l * factor - border.inset;
+        let ex_t = t * factor - border.inset;
+        let ex_r = r * factor - border.inset;
+        let ex_b = b * factor - border.inset;
+        let outer_radii = [
+            grow_corner_radius(self.client_radii[0], ex_t.max(ex_l)),
+            grow_corner_radius(self.client_radii[1], ex_t.max(ex_r)),
+            grow_corner_radius(self.client_radii[2], ex_b.max(ex_r)),
+            grow_corner_radius(self.client_radii[3], ex_b.max(ex_l)),
+        ];
+        Some(BrushedMetalBorderEffect {
+            outset: [ex_l, ex_t, ex_r, ex_b],
+            radii: signed_corner_radii(outer_radii, self.resolved.continuous_corners),
+            widths,
+            color: [color.r, color.g, color.b, color.a],
+            opacity: border.opacity.clamp(0.0, 1.0),
+            intensity,
+            is_light,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -521,7 +573,8 @@ impl BorderRing<'_> {
             }
             ResolvedBorderPaint::PlasmaLightning { color, .. }
             | ResolvedBorderPaint::Fire { color, .. }
-            | ResolvedBorderPaint::LiquidMetal { color, .. } => {
+            | ResolvedBorderPaint::LiquidMetal { color, .. }
+            | ResolvedBorderPaint::BrushedMetal { color, .. } => {
                 let p = color.premul_srgb(border.opacity);
                 (p, p)
             }
@@ -586,6 +639,7 @@ impl BorderRing<'_> {
                     self.marker(index)
                 }
             }
+            ResolvedBorderPaint::BrushedMetal { color, .. } => self.solid_instance(*color),
             ResolvedBorderPaint::PlasmaLightning { .. }
             | ResolvedBorderPaint::Fire { .. }
             | ResolvedBorderPaint::LiquidMetal { .. } => unreachable!("handled above"),
@@ -638,7 +692,9 @@ impl BorderRing<'_> {
                 speed,
                 is_light,
             } => Some((BorderFxKind::LiquidMetal, color, intensity, speed, is_light)),
-            ResolvedBorderPaint::Solid(_) | ResolvedBorderPaint::Gradient { .. } => None,
+            ResolvedBorderPaint::Solid(_)
+            | ResolvedBorderPaint::Gradient { .. }
+            | ResolvedBorderPaint::BrushedMetal { .. } => None,
         }
     }
 

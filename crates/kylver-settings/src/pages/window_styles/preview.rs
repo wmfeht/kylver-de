@@ -7,6 +7,10 @@ use kylver_tokens::{
 };
 use rune::{Color, Cursor, El, Shadow, TextStyle, col, el, row, text};
 
+use super::brushed_metal_preview::{
+    BrushedMetalPlateSpec, BrushedMetalPreviewSpec, apply_brushed_metal_preview_border,
+    brushed_metal_preview_titlebar_plate,
+};
 use super::fire_preview::{FirePreviewSpec, apply_fire_preview_border};
 use super::liquid_metal_preview::{LiquidMetalPreviewSpec, apply_liquid_metal_preview_border};
 use super::plasma_preview::{PlasmaPreviewSpec, apply_plasma_preview_border};
@@ -164,7 +168,7 @@ pub(super) fn mini_terminal_window(
         .w_full()
         .h_full()
         .clip_rounded(radius)
-        .child(mini_terminal_titlebar(look, tokens))
+        .child(mini_terminal_titlebar(look, tokens, style))
         .child(mini_terminal_body(look, tokens, win_bg));
     let mut frame = el()
         .key(format!("{key_prefix}-frame"))
@@ -213,7 +217,11 @@ fn terminal_body_bg(tokens: &SemanticTokens) -> Color {
     }
 }
 
-fn mini_terminal_titlebar(look: &KylverLook, tokens: &SemanticTokens) -> El {
+fn mini_terminal_titlebar(
+    look: &KylverLook,
+    tokens: &SemanticTokens,
+    style: &ResolvedWindowStyle,
+) -> El {
     let ink_strong = to_rune_color(tokens.text.strong);
     let ink_base = to_rune_color(tokens.text.base);
     let title_font = scaled_font(
@@ -225,15 +233,26 @@ fn mini_terminal_titlebar(look: &KylverLook, tokens: &SemanticTokens) -> El {
             ..body_font(look)
         },
     );
-    row()
+    let mut bar = row()
         .w_full()
         .h(28.0)
         .px(10.0)
         .gap(6.0)
         .items_center()
-        .fill(to_rune_color(tokens.surface.raised))
-        .border_sides([0.0, 0.0, 1.0, 0.0], to_rune_color(tokens.border.subtle))
-        .child(look.icon_el(IconName::Terminal, 11.0, ink_base))
+        .border_sides([0.0, 0.0, 1.0, 0.0], to_rune_color(tokens.border.subtle));
+    if style.border.is_visible() && style.border.effect == BorderEffect::BrushedMetal {
+        bar = bar.child(brushed_metal_preview_titlebar_plate(
+            BrushedMetalPlateSpec {
+                size: (MINI_WIN_W, 28.0),
+                base_color: tokens.surface.raised,
+                border: &style.border,
+                is_light: look.is_light,
+            },
+        ));
+    } else {
+        bar = bar.fill(to_rune_color(tokens.surface.raised));
+    }
+    bar.child(look.icon_el(IconName::Terminal, 11.0, ink_base))
         .child(
             text("Terminal")
                 .font(title_font)
@@ -390,6 +409,15 @@ fn apply_preview_border(frame: El, ctx: &PreviewBorderCtx<'_>) -> El {
         BorderEffect::LiquidMetal => apply_liquid_metal_preview_border(
             frame,
             LiquidMetalPreviewSpec {
+                win_size: (MINI_WIN_W, MINI_WIN_H),
+                radius: ctx.radius,
+                border: &ctx.style.border,
+                is_light: ctx.is_light,
+            },
+        ),
+        BorderEffect::BrushedMetal => apply_brushed_metal_preview_border(
+            frame,
+            BrushedMetalPreviewSpec {
                 win_size: (MINI_WIN_W, MINI_WIN_H),
                 radius: ctx.radius,
                 border: &ctx.style.border,

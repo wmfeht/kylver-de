@@ -261,6 +261,10 @@ fn pack_border_config(
             StyleColorRef::Hex(rune_color_to_rgba(*color)),
             BorderEffect::LiquidMetal,
         ),
+        ResolvedBorderPaint::BrushedMetal { color, .. } => (
+            StyleColorRef::Hex(rune_color_to_rgba(*color)),
+            BorderEffect::BrushedMetal,
+        ),
         ResolvedBorderPaint::Gradient { .. } => (fallback.color.clone(), BorderEffect::Solid),
     };
     BorderStyleConfig {
@@ -334,6 +338,11 @@ fn build_border_override(style: &ResolvedWindowStyle, is_light: bool) -> Vec<Res
             speed: 1.0,
             is_light,
         },
+        BorderEffect::BrushedMetal => ResolvedBorderPaint::BrushedMetal {
+            color,
+            intensity: 1.0,
+            is_light,
+        },
     };
     let (widths, placement) = match style.border.effect {
         BorderEffect::Solid => (
@@ -350,6 +359,10 @@ fn build_border_override(style: &ResolvedWindowStyle, is_light: bool) -> Vec<Res
         ),
         BorderEffect::LiquidMetal => (
             [style.border.thickness.max(3.0); 4],
+            map_border_placement(style.border.placement),
+        ),
+        BorderEffect::BrushedMetal => (
+            [style.border.thickness.max(2.0); 4],
             map_border_placement(style.border.placement),
         ),
     };

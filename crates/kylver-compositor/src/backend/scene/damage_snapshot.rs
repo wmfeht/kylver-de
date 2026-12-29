@@ -335,6 +335,30 @@ fn mix_deco_plan_chrome(
             &mut deco_commit_hash,
         );
     }
+    if let Some(metal) = deco_plan.brushed_metal_border {
+        let [ex_l, ex_t, ex_r, ex_b] = metal.outset;
+        let metal_rect = Rect::new(
+            anchor_rect.x - ex_l - 1.0,
+            anchor_rect.y - ex_t - 1.0,
+            (anchor_rect.width + ex_l + ex_r + 2.0).max(1.0),
+            (anchor_rect.height + ex_t + ex_b + 2.0).max(1.0),
+        );
+        *chrome_logical = union_rect(*chrome_logical, project_deco(metal_rect));
+        fnv1a_mix_u64(&mut deco_commit_hash, 1);
+        for v in metal
+            .outset
+            .into_iter()
+            .chain(metal.radii)
+            .chain(metal.widths)
+            .chain(metal.color)
+            .chain([metal.opacity, metal.intensity])
+        {
+            fnv1a_mix_u64(&mut deco_commit_hash, u64::from(v.to_bits()));
+        }
+        fnv1a_mix_u64(&mut deco_commit_hash, u64::from(metal.is_light));
+    } else {
+        fnv1a_mix_u64(&mut deco_commit_hash, 0);
+    }
     if let Some((tab_id, off_x, off_y, cw, ch, _, _)) = deco_plan.tab_indicator {
         let tab_rect = Rect::new(
             anchor_rect.x + off_x as f32,
@@ -426,12 +450,19 @@ fn build_window_chrome_element(
     let mut chrome_hash = hash_window_chrome_base(input, item, pose, content_radius_px);
     if let Some(ssd) = pending_ssd {
         fnv1a_mix_u64(&mut chrome_hash, ssd.content_revision);
+        fnv1a_mix_u64(&mut chrome_hash, u64::from(ssd.transparent_header_bg));
         let win_is_hdr = window_is_native_hdr(input.state, ssd.window_id, input.hdr_ctx.output_id);
         hash_quad_color_uniforms(
             &mut chrome_hash,
             input
                 .hdr_ctx
                 .ssd_color_uniforms(input.state, ssd.window_id, win_is_hdr),
+        );
+    }
+    if deco_plan.is_some_and(|plan| plan.brushed_metal_border.is_some()) {
+        fnv1a_mix_u64(
+            &mut chrome_hash,
+            u64::from(input.state.core.focused_window() == Some(item.id)),
         );
     }
     let deco_commit_hash = deco_plan.map(|plan| {

@@ -604,6 +604,25 @@ fn liquid_metal_border_effect_keeps_placement_hides_edges_and_resets() {
     reset_border_effect_and_verify_solid(&host, &mut rt);
 }
 
+#[test]
+fn brushed_metal_border_effect_keeps_placement_hides_edges_and_resets() {
+    let (host, mut rt) = open_focused_border_effect(
+        kylver_tokens::BorderEffect::BrushedMetal,
+        "Brushed · Accent",
+        "Brushed metal frame and titlebar lit by the current wallpaper",
+        true,
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.set_window_style_border_placement(kylver_tokens::BorderPlacement::Inside);
+        s.set_window_style_border_edges(BorderEdges::Bottom);
+        true
+    });
+    step(&mut rt);
+    assert!(has_text_containing(&rt, "2 values are overridden"));
+    reset_border_effect_and_verify_solid(&host, &mut rt);
+}
+
 fn element_bounds(rt: &Panel, key: &str) -> [f32; 4] {
     rt.runtime()
         .elements()

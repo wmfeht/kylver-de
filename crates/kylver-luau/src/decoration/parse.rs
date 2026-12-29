@@ -364,9 +364,22 @@ fn parse_border_layer(plugin_id: &str, tbl: &Table) -> mlua::Result<BorderLayerS
     let paint = if let Some(grad_tbl) = tbl.get::<Option<Table>>("gradient")? {
         BorderPaint::Gradient(parse_gradient(plugin_id, &grad_tbl)?)
     } else {
-        match tbl.get::<Value>("color")? {
-            Value::Nil => BorderPaint::Solid(ColorRef::token("border.subtle")),
-            v => BorderPaint::Solid(parse_color_ref(plugin_id, v)?),
+        let color_ref = match tbl.get::<Value>("color")? {
+            Value::Nil => ColorRef::token("border.subtle"),
+            v => parse_color_ref(plugin_id, v)?,
+        };
+        match tbl.get::<Option<String>>("effect")?.as_deref() {
+            None | Some("solid") => BorderPaint::Solid(color_ref),
+            Some("brushed_metal") => BorderPaint::BrushedMetal(BorderBrushedMetalSpec {
+                color: color_ref,
+                intensity: opt_f32(tbl, "intensity")?.unwrap_or(1.0),
+                speed: 0.0,
+            }),
+            Some(other) => {
+                return Err(mlua::Error::RuntimeError(format!(
+                    "plugin `{plugin_id}`: unknown border.effect `{other}`"
+                )));
+            }
         }
     };
 

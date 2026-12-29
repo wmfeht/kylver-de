@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::wgpu;
+mod brushed_metal;
 mod color_matrix;
 mod draws;
 mod geometry;
@@ -30,6 +31,7 @@ use gpu_state::{BindGroupKey, GpuState};
 use pass_encoder::EncodePassCtx;
 use ssd_host::SsdGpuHost;
 
+pub use brushed_metal::BRUSHED_METAL_WGSL;
 pub use color_matrix::{
     COLOR_MATRIX_WGSL, ColorMatrixPass, ColorMatrixUniforms, is_identity_color_matrix,
 };
@@ -65,8 +67,9 @@ pub use readback::{
     unpack_rgb10a2,
 };
 pub use scene::{
-    ExternalTextureRef, RoundedClipRect, SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp,
-    SceneQuad, SceneQuadFlags, SceneResources, SceneTextureKey, SsdDrawItem,
+    BrushedMetalDrawItem, BrushedMetalKind, ExternalTextureRef, RoundedClipRect,
+    SceneCompositorStats, SceneFrame, SceneItem, SceneLoadOp, SceneQuad, SceneQuadFlags,
+    SceneResources, SceneTextureKey, SsdDrawItem,
 };
 
 pub const SCENE_WGSL: &str = include_str!("shaders/scene.wgsl");

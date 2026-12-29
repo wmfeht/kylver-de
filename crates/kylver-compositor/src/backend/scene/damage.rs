@@ -488,6 +488,7 @@ mod tests {
             .expect("outer bounds");
         let plan = super::super::types::WindowDecorationPlan {
             client_radii: [0.0; 4],
+            continuous_corners: false,
             underlay: Some((
                 DecorationSurfaceId::NineSlicePatch(1),
                 sample_nine_slice_mode((40, 40, 40, 45), 85),
@@ -500,6 +501,7 @@ mod tests {
                 64,
                 64,
             )),
+            brushed_metal_border: None,
             label: None,
             tab_indicator: None,
         };
@@ -598,6 +600,7 @@ mod tests {
     fn plan_for_bleed(bleed: u32, slice: u32) -> super::super::types::WindowDecorationPlan {
         super::super::types::WindowDecorationPlan {
             client_radii: [0.0; 4],
+            continuous_corners: false,
             underlay: Some((
                 DecorationSurfaceId::NineSlicePatch(1),
                 sample_nine_slice_mode((bleed, bleed, bleed, bleed), slice),
@@ -610,6 +613,7 @@ mod tests {
                 64,
                 64,
             )),
+            brushed_metal_border: None,
             label: None,
             tab_indicator: None,
         }
@@ -666,8 +670,10 @@ mod tests {
         // 3. Transition active NineSlice -> empty decoration (e.g. Everfjord focused borderless).
         let empty_plan = super::super::types::WindowDecorationPlan {
             client_radii: [0.0; 4],
+            continuous_corners: false,
             underlay: None,
             overlay: None,
+            brushed_metal_border: None,
             label: None,
             tab_indicator: None,
         };

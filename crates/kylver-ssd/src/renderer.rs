@@ -23,6 +23,7 @@ use crate::policy::{
 pub struct SsdSyncOptions {
     pub theme_revision: u64,
     pub draw_border: bool,
+    pub transparent_header_bg: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -62,6 +63,7 @@ struct DecorationSignature {
     is_floating: bool,
     is_maximized: bool,
     draw_border: bool,
+    transparent_header_bg: bool,
     hovered_zone: Option<SsdHitZone>,
     theme_revision: u64,
     scale_bits: u32,
@@ -79,6 +81,7 @@ impl DecorationSignature {
             is_floating: spec.is_floating,
             is_maximized: spec.is_maximized,
             draw_border: options.draw_border,
+            transparent_header_bg: options.transparent_header_bg,
             hovered_zone: spec.hovered_zone,
             theme_revision: options.theme_revision,
             scale_bits: scale.to_bits(),
@@ -127,6 +130,7 @@ struct SsdViewState {
     is_floating: bool,
     is_maximized: bool,
     draw_border: bool,
+    transparent_header_bg: bool,
     tabs: Vec<SsdTabItem>,
     hovered_zone: Option<SsdHitZone>,
     metrics: SsdMetrics,
@@ -146,6 +150,7 @@ impl Default for SsdViewState {
             is_floating: false,
             is_maximized: false,
             draw_border: true,
+            transparent_header_bg: false,
             tabs: Vec::new(),
             hovered_zone: None,
             metrics: SsdMetrics::from_tokens(&tokens),
@@ -314,6 +319,7 @@ impl SsdSceneBuilder {
             SsdSyncOptions {
                 theme_revision,
                 draw_border: true,
+                transparent_header_bg: false,
             },
         )
     }
@@ -349,7 +355,15 @@ impl SsdSceneBuilder {
             let instances = if skip {
                 Vec::new()
             } else {
-                self.render_window_instances(spec, tokens, (signature.size, options.draw_border))
+                self.render_window_instances(
+                    spec,
+                    tokens,
+                    (
+                        signature.size,
+                        options.draw_border,
+                        options.transparent_header_bg,
+                    ),
+                )
             };
             let key = SsdCacheKey::from_spec(spec, signature);
             let revision = self.next_revision;
@@ -404,9 +418,9 @@ impl SsdSceneBuilder {
         &mut self,
         spec: &SsdWindowSpec,
         tokens: &SemanticTokens,
-        target: (WindowSize, bool),
+        target: (WindowSize, bool, bool),
     ) -> Vec<Instance> {
-        let (size, draw_border) = target;
+        let (size, draw_border, transparent_header_bg) = target;
         let width = size.width_px as f32;
         let height = size.height_px as f32;
         let metrics = SsdMetrics::from_tokens(tokens);
@@ -424,6 +438,7 @@ impl SsdSceneBuilder {
             state.is_floating = spec.is_floating;
             state.is_maximized = spec.is_maximized;
             state.draw_border = draw_border;
+            state.transparent_header_bg = transparent_header_bg;
             state.tabs.clone_from(&spec.tabs);
             state.hovered_zone = spec.hovered_zone;
             state.metrics = metrics;
@@ -524,7 +539,9 @@ fn build_floating_titlebar_view(state: &SsdViewState) -> El {
     let bw = metrics.border_width(state.state);
     let layout = compute_titlebar_layout(state.width, state.state, &metrics);
 
-    let header_bg = if state.state.is_active() {
+    let header_bg = if state.transparent_header_bg {
+        Color::TRANSPARENT
+    } else if state.state.is_active() {
         look.bg_bar
     } else {
         look.bg_raised
@@ -799,10 +816,15 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
         tabs_row = tabs_row.child(build_tab_pill(state, tab, slot, &fonts));
     }
 
+    let strip_bg = if state.transparent_header_bg {
+        Color::TRANSPARENT
+    } else {
+        look.bg_bar
+    };
     let strip_block = col()
         .w_full()
         .h(metrics.tab_strip_height)
-        .fill(look.bg_bar)
+        .fill(strip_bg)
         .child(tabs_row)
         .child(el().w_full().h(1.0).fill(look.border_subtle));
 
@@ -1704,6 +1726,7 @@ mod tests {
             is_floating: spec.is_floating,
             is_maximized: spec.is_maximized,
             draw_border: true,
+            transparent_header_bg: false,
             width: 480.0,
             height: 320.0,
             tabs: vec![SsdTabItem {
@@ -2082,6 +2105,7 @@ mod tests {
             SsdSyncOptions {
                 theme_revision: 1,
                 draw_border: false,
+                transparent_header_bg: false,
             },
         );
         assert!(!no_border_float.is_empty());
@@ -2103,6 +2127,7 @@ mod tests {
             SsdSyncOptions {
                 theme_revision: 1,
                 draw_border: true,
+                transparent_header_bg: false,
             },
         );
         assert!(rev2 > rev1);
@@ -2118,10 +2143,12 @@ mod tests {
         let no_border = SsdSyncOptions {
             theme_revision: 1,
             draw_border: false,
+            transparent_header_bg: false,
         };
         let with_border = SsdSyncOptions {
             theme_revision: 1,
             draw_border: true,
+            transparent_header_bg: false,
         };
 
         let mut tab_spec = tab_strip_spec(1002, 480.0, 2);
@@ -2156,5 +2183,57 @@ mod tests {
             with_border_tiled,
             tiled_spec.pose.rect
         ));
+    }
+
+    #[test]
+    fn transparent_header_bg_omits_solid_header_fill_and_invalidates_revision() {
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let mut builder = SsdSceneBuilder::new();
+        let float_spec = floating_spec(1004, "Brushed Window");
+        let header_rect = Rect::new(
+            0.0,
+            0.0,
+            float_spec.pose.rect.width,
+            metrics.titlebar_height,
+        );
+
+        let (opaque_float, rev1) = builder.sync_window_with_options(
+            &float_spec,
+            &tokens,
+            SsdSyncOptions {
+                theme_revision: 1,
+                draw_border: false,
+                transparent_header_bg: false,
+            },
+        );
+        assert!(has_flush_header_bg(opaque_float, header_rect));
+
+        let (trans_float, rev2) = builder.sync_window_with_options(
+            &float_spec,
+            &tokens,
+            SsdSyncOptions {
+                theme_revision: 1,
+                draw_border: false,
+                transparent_header_bg: true,
+            },
+        );
+        assert!(rev2 > rev1);
+        assert!(!trans_float.is_empty());
+        assert!(!has_flush_header_bg(trans_float, header_rect));
+
+        let tab_spec = tab_strip_spec(1005, 480.0, 2);
+        let strip_rect = Rect::new(0.0, 0.0, tab_spec.pose.rect.width, metrics.tab_strip_height);
+        let (trans_tab, _) = builder.sync_window_with_options(
+            &tab_spec,
+            &tokens,
+            SsdSyncOptions {
+                theme_revision: 1,
+                draw_border: false,
+                transparent_header_bg: true,
+            },
+        );
+        assert!(!trans_tab.is_empty());
+        assert!(!has_flush_header_bg(trans_tab, strip_rect));
     }
 }
