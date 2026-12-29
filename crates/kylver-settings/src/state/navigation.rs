@@ -299,19 +299,19 @@ const PERSONALIZATION_ENTRIES: [NavEntry; 6] = [
     NavEntry {
         page: SettingsPage::Appearance,
         label: "Appearance",
-        subtitle: "Theme, font, roundness, glow",
+        subtitle: "Theme, font, roundness",
         icon: IconName::Palette,
     },
     NavEntry {
         page: SettingsPage::AppSync,
         label: "App Sync",
-        subtitle: "External themes, tone, reducers",
+        subtitle: "Themes, tone, reducers",
         icon: IconName::Refresh,
     },
     NavEntry {
         page: SettingsPage::Bar,
         label: "Bar",
-        subtitle: "Edge, background, 5-zone layout",
+        subtitle: "Edge, background, zones",
         icon: IconName::Monitor,
     },
     NavEntry {
@@ -323,7 +323,7 @@ const PERSONALIZATION_ENTRIES: [NavEntry; 6] = [
     NavEntry {
         page: SettingsPage::Notifications,
         label: "Notifications",
-        subtitle: "Anchor, decks, timeouts, rules",
+        subtitle: "Anchor, timeouts, rules",
         icon: IconName::Bell,
     },
     NavEntry {
@@ -338,19 +338,19 @@ const WORKSPACE_ENTRIES: [NavEntry; 3] = [
     NavEntry {
         page: SettingsPage::Windows,
         label: "Windows & Workspaces",
-        subtitle: "Layout, gaps, workspace behavior",
+        subtitle: "Layout, gaps, workspaces",
         icon: IconName::LayoutMaster,
     },
     NavEntry {
         page: SettingsPage::Keybinds,
         label: "Keybinds",
-        subtitle: "Shortcut chords & keybinds.luau",
+        subtitle: "Shortcuts, keybinds.luau",
         icon: IconName::Keyboard,
     },
     NavEntry {
         page: SettingsPage::Extensions,
         label: "Extensions",
-        subtitle: "Luau plugins, layouts, chrome",
+        subtitle: "Plugins, layouts, chrome",
         icon: IconName::Code,
     },
 ];
@@ -359,31 +359,31 @@ const DEVICES_ENTRIES: [NavEntry; 5] = [
     NavEntry {
         page: SettingsPage::Displays,
         label: "Displays & Color",
-        subtitle: "Arrangement, scale, Night Light",
+        subtitle: "Scale, HDR, Night Light",
         icon: IconName::Monitor,
     },
     NavEntry {
         page: SettingsPage::Input,
         label: "Input",
-        subtitle: "Keyboard, mouse, touchpad, cursor",
+        subtitle: "Keys, mouse, touchpad",
         icon: IconName::Keyboard,
     },
     NavEntry {
         page: SettingsPage::Audio,
         label: "Audio",
-        subtitle: "Output, mic meter, app mixer",
+        subtitle: "Output, mic, app mixer",
         icon: IconName::Volume,
     },
     NavEntry {
         page: SettingsPage::Network,
         label: "Network",
-        subtitle: "Ethernet, Wi-Fi, saved, VPN",
+        subtitle: "Ethernet, Wi-Fi, VPN",
         icon: IconName::Wifi,
     },
     NavEntry {
         page: SettingsPage::Bluetooth,
         label: "Bluetooth",
-        subtitle: "Adapter, paired & nearby devices",
+        subtitle: "Adapter & paired devices",
         icon: IconName::Bluetooth,
     },
 ];
@@ -392,19 +392,19 @@ const SYSTEM_ENTRIES: [NavEntry; 3] = [
     NavEntry {
         page: SettingsPage::PowerLock,
         label: "Power",
-        subtitle: "Battery, lid, idle, lock screen",
+        subtitle: "Battery, lid, idle, lock",
         icon: IconName::Lock,
     },
     NavEntry {
         page: SettingsPage::Startup,
         label: "Startup Apps",
-        subtitle: "XDG autostart applications",
+        subtitle: "XDG autostart apps",
         icon: IconName::Rocket,
     },
     NavEntry {
         page: SettingsPage::System,
         label: "System & Diagnostics",
-        subtitle: "Health, editor, reload, paths",
+        subtitle: "Health, editor, reload",
         icon: IconName::Sliders,
     },
 ];

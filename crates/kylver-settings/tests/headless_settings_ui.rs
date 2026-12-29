@@ -83,6 +83,8 @@ mod search_banners;
 mod search_ranking;
 #[path = "headless_settings_ui/shell.rs"]
 mod shell;
+#[path = "headless_settings_ui/sidebar_subtitles.rs"]
+mod sidebar_subtitles;
 #[path = "headless_settings_ui/startup.rs"]
 mod startup;
 #[path = "headless_settings_ui/system.rs"]
