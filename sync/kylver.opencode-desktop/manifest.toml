@@ -5,7 +5,7 @@ kind = "sync"
 entry = "sync.luau"
 category = "desktop"
 description = "Generates a live-reloaded Kylver theme payload for OpenCode Desktop (Rune) at ~/.config/opencode/kylver-desktop-theme.json."
-default_mode = "auto"
+default_mode = "opt-in"
 
 templates = [
     "templates/kylver-desktop-theme.json.tmpl",

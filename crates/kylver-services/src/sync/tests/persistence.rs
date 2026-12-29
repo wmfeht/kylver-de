@@ -46,12 +46,18 @@ return Sync
 
     // Configure fast debounce (25ms) in isolated sync.toml
     let sync_cfg_path = paths.sync_config.as_ref().expect("sync_config");
-    SyncConfig {
+    let mut cfg = SyncConfig {
         debounce_ms: MIN_SYNC_DEBOUNCE_MS,
         ..SyncConfig::default()
-    }
-    .save_to_path(sync_cfg_path)
-    .expect("save sync.toml");
+    };
+    cfg.targets.insert(
+        "kylver.demo".to_owned(),
+        TargetUserConfig {
+            mode: Some(SyncTargetMode::Enabled),
+            ..TargetUserConfig::default()
+        },
+    );
+    cfg.save_to_path(sync_cfg_path).expect("save sync.toml");
 
     let hub = crate::ServiceHub::with_paths(paths);
     hub.start_background_watchers();
@@ -83,7 +89,7 @@ fn wave4_blocker1_cross_process_ledger_stays_in_sync_across_instances() {
 
     // Two completely separate SyncService instances sharing the same XDG dirs & ledger path
     // (simulating kylver-shell-core + kylver-settings or kylverctl in separate processes).
-    let svc_a = fx.build_service(
+    let svc_a = fx.build_opted_in_service(
         MockDetectEnv::default().with_binary("kitty"),
         Arc::new(MockReloadRunner::new()),
     );

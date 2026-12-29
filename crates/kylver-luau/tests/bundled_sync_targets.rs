@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use kylver_luau::{
-    ManagedBlockPlacement, ManifestSource, ReloadAction, SyncContextInput, SyncOp, SyncPathsInput,
-    SyncPlan, SyncPlugin, discover_sync_plugins_with_sources,
+    ManagedBlockPlacement, ManifestSource, ReloadAction, SyncContextInput, SyncDefaultMode, SyncOp,
+    SyncPathsInput, SyncPlan, SyncPlugin, discover_sync_plugins_with_sources,
 };
 use kylver_tokens::{InputConfig, SemanticTokens, ThemeTone, preset_by_name};
 
@@ -194,6 +194,11 @@ fn assert_manifest_metadata(id: &str, manifest: &kylver_luau::SyncManifest) {
     assert!(
         !manifest.description.trim().is_empty(),
         "{id}: empty description"
+    );
+    assert_eq!(
+        manifest.default_mode,
+        SyncDefaultMode::OptIn,
+        "{id}: bundled sync plugins must declare default_mode = \"opt-in\""
     );
 }
 

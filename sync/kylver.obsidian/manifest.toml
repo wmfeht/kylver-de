@@ -5,7 +5,7 @@ kind = "sync"
 entry = "sync.luau"
 category = "desktop"
 description = "Generates a native Kylver Obsidian theme (manifest.json + theme.css) under ~/.config/obsidian/themes/Kylver for symlinking into your vaults."
-default_mode = "auto"
+default_mode = "opt-in"
 
 templates = [
     "templates/theme.css.tmpl",

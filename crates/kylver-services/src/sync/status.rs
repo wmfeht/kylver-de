@@ -97,11 +97,7 @@ impl SyncService {
             self.inner.detector.as_ref(),
             &self.inner.xdg,
         );
-        let (mode, active) = resolve_mode_and_active(
-            plugin.manifest().default_mode,
-            user_cfg.and_then(|u| u.mode),
-            detected,
-        );
+        let (mode, active) = resolve_mode_and_active(user_cfg.and_then(|u| u.mode), detected);
         let tone_override = user_cfg.and_then(|u| u.tone);
         let effective_tone = tone_override.unwrap_or(inputs.default_tone);
         let ledger_entry = inputs.ledger.targets.get(id);

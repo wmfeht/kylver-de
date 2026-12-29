@@ -158,8 +158,7 @@ impl SyncService {
             self.inner.detector.as_ref(),
             &self.inner.xdg,
         );
-        let (_mode, active) =
-            resolve_mode_and_active(plugin.manifest().default_mode, user_mode, detected);
+        let (_mode, active) = resolve_mode_and_active(user_mode, detected);
         decision_for(enabled, auto_sync_on_change, active)
     }
 

@@ -26,7 +26,7 @@ fn symlink_escape_outside_home_and_into_ssh_are_rejected_before_touching_files()
     std::os::unix::fs::symlink(&outside_file, &theme_link).expect("symlink outside");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default().with_binary("kitty"),
         Arc::clone(&reloader),
     );
@@ -202,7 +202,7 @@ fn bug10_fifo_at_target_path_is_rejected_without_blocking() {
     assert!(matches!(backup_err, ServiceError::PermissionDenied(_)));
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(MockDetectEnv::default().with_binary("kitty"), reloader);
+    let svc = fx.build_opted_in_service(MockDetectEnv::default().with_binary("kitty"), reloader);
     let run_start = Instant::now();
     let report = svc
         .run(None, true, &SyncRuntimeInputs::default())

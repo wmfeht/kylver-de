@@ -5,7 +5,7 @@ kind = "sync"
 entry = "sync.luau"
 category = "toolkit"
 description = "Syncs Kylver color scheme, GTK3/GTK4 CSS palette, typography, cursor, and motion preferences."
-default_mode = "auto"
+default_mode = "opt-in"
 
 templates = [
     "templates/gtk-colors.css.tmpl",

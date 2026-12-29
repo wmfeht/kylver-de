@@ -274,10 +274,15 @@ fn mode_row(look: &KylverLook, target: &SyncPluginDescriptor) -> El {
     let mode_strip = segmented_toggles_owned(look, &mode_key, mode_choices);
 
     let short_name = target_short_name(target);
-    let detect_note = if target.detected {
-        format!("Apply {short_name} settings during sync.")
-    } else {
-        format!("{short_name} not detected. Choose Enabled to sync anyway.")
+    let detect_note = match (target.mode == SyncTargetMode::Disabled, target.detected) {
+        (true, true) => {
+            format!("Opt-in required. Choose Auto or Enabled to sync {short_name}.")
+        }
+        (true, false) => {
+            format!("{short_name} not detected. Opt-in required; choose Enabled to sync anyway.")
+        }
+        (false, true) => format!("Apply {short_name} settings during sync."),
+        (false, false) => format!("{short_name} not detected. Choose Enabled to sync anyway."),
     };
     option_row(
         look,

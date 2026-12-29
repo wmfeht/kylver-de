@@ -164,7 +164,7 @@ fn symlink_and_remove_ops_respect_ownership_and_revert_cleanly() {
     fx.write_plugin(&LINKS);
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(MockDetectEnv::default(), reloader);
+    let svc = fx.build_opted_in_service(MockDetectEnv::default(), reloader);
     let inputs = SyncRuntimeInputs::default();
 
     let cfg_dir = fx.xdg.config_home().expect("cfg").join("linkapp");
@@ -228,7 +228,7 @@ fn bug11_and_edge18_preserves_0600_mode_and_tightens_looser_write_mode() {
     fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(MockDetectEnv::default(), reloader);
+    let svc = fx.build_opted_in_service(MockDetectEnv::default(), reloader);
     let inputs = SyncRuntimeInputs::default();
 
     // Preview flags secret.conf as changed because its mode needs tightening from 0o644 -> 0o600.
@@ -274,7 +274,7 @@ fn bug12_and_edge17_symlink_remove_conflicts_and_tampered_backup_rejection() {
     fs::write(&preexisting, "original-user-content\n").expect("write preexisting");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(MockDetectEnv::default(), reloader);
+    let svc = fx.build_opted_in_service(MockDetectEnv::default(), reloader);
     let inputs = SyncRuntimeInputs::default();
 
     svc.run(None, false, &inputs).expect("initial sync");

@@ -10,7 +10,7 @@ fn manual_edits_survive_managed_block_jsonc_toml_and_ini_merges() {
 
     let (kitty_conf, zed_json, alacritty_toml, gtk_ini) = write_user_files(&fx);
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default()
             .with_binary("kitty")
             .with_binary("zed"),
@@ -253,7 +253,7 @@ fn blocker2_and_4_css_block_comments_top_placement_and_malformed_marker_protecti
     fs::write(&kitty_conf, corrupted).expect("write corrupted");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(MockDetectEnv::default().with_binary("kitty"), reloader);
+    let svc = fx.build_opted_in_service(MockDetectEnv::default().with_binary("kitty"), reloader);
     let report = svc
         .run(None, true, &SyncRuntimeInputs::default())
         .expect("run");
@@ -499,7 +499,7 @@ fn jsonc_merge_and_sync_fail_loudly_on_invalid_jsonc_without_modifying_file() {
     fs::write(&zed_json, broken).expect("write broken jsonc");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(MockDetectEnv::default().with_binary("zed"), reloader);
+    let svc = fx.build_opted_in_service(MockDetectEnv::default().with_binary("zed"), reloader);
     let report = svc
         .run(None, true, &SyncRuntimeInputs::default())
         .expect("run");

@@ -177,7 +177,8 @@ fn revert_preserves_post_sync_vscode_word_wrap_across_resync() {
     )
     .expect("write settings.json");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
 
     svc.run(None, false, &inputs).expect("first sync");
@@ -219,7 +220,8 @@ fn revert_conflicts_on_owned_key_edit_or_invalid_json_and_supports_keep_and_forc
     let orig = "{\n  \"editor.wordWrap\": \"off\",\n  \"workbench.colorTheme\": \"Default Dark Modern\"\n}\n";
     fs::write(&settings_path, orig).expect("write orig");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync");
 
@@ -282,7 +284,8 @@ fn revert_handles_newly_created_files_and_managed_blocks_with_post_sync_edits() 
     let write_path = dir.join("theme.conf");
     let link_path = dir.join("current.conf");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     svc.run(None, false, &SyncRuntimeInputs::default())
         .expect("sync");
 
@@ -356,7 +359,8 @@ fn revert_preserves_toml_append_arrays_comments_and_ini_user_edits() {
     )
     .expect("write ini");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     svc.run(None, false, &SyncRuntimeInputs::default())
         .expect("sync");
 
@@ -411,7 +415,8 @@ fn legacy_ledger_without_owned_keys_conflicts_when_merged_file_drifted() {
     fs::create_dir_all(settings_path.parent().expect("parent")).expect("mkdir");
     fs::write(&settings_path, "{\n  \"editor.wordWrap\": \"off\"\n}\n").expect("write");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     svc.run(None, false, &SyncRuntimeInputs::default())
         .expect("sync");
 
@@ -455,7 +460,8 @@ fn resync_with_ledger_mutation(
             .to_owned();
     fs::write(&settings_path, &original).expect("write");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("first sync");
 
@@ -552,7 +558,8 @@ fn drifted_symlink_conflicts_on_safe_revert_and_deletes_on_force() {
     let dir = fx.xdg.config_home().expect("cfg").join("created");
     let link_path = dir.join("current.conf");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     svc.run(None, false, &SyncRuntimeInputs::default())
         .expect("sync");
 
@@ -593,7 +600,8 @@ fn revert_conflicts_on_duplicate_owned_ini_keys_and_sections_but_keeps_unrelated
     )
     .expect("write ini");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     svc.run(None, false, &SyncRuntimeInputs::default())
         .expect("sync");
     let synced_ini = fs::read_to_string(&ini_path).expect("read synced ini");

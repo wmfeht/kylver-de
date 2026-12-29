@@ -1086,3 +1086,36 @@ fn app_sync_btop_and_preview_wrap_cleanly_at_narrow_width_and_both_roundness_mod
         }
     }
 }
+
+#[test]
+fn app_sync_opt_in_copy_distinguishes_detected_and_undetected_disabled_targets() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::AppSync, (1200.0, 900.0));
+    let _ = step_expect_frame(&mut rt, "app-sync initial frame");
+    assert!(has_rendered_text(
+        &rt,
+        "Mirror active Kylver theme colors, typography, opacity, and cursor settings to enabled external apps."
+    ));
+
+    // Detected target in Disabled mode shows opt-in requirement.
+    let _ = rt.update_state(|state, _| {
+        state.select_sync_target("kylver.neovim");
+        true
+    });
+    settle_drawer(&mut rt);
+    assert!(has_rendered_text(
+        &rt,
+        "Opt-in required. Choose Auto or Enabled to sync neovim."
+    ));
+
+    // Undetected target in Disabled mode shows both undetected and opt-in note.
+    let _ = rt.update_state(|state, _| {
+        state.set_sync_target_mode("kylver.zed", SyncTargetMode::Disabled);
+        state.select_sync_target("kylver.zed");
+        true
+    });
+    settle_drawer(&mut rt);
+    assert!(has_rendered_text(
+        &rt,
+        "zed not detected. Opt-in required; choose Enabled to sync anyway."
+    ));
+}

@@ -12,7 +12,7 @@ fn tone_global_and_per_target_overrides_produce_distinct_outputs() {
     let theme_file = kitty_dir.join("kylver-theme.conf");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default().with_binary("kitty"),
         Arc::clone(&reloader),
     );
@@ -70,7 +70,7 @@ fn changing_plugin_setting_updates_ctx_settings_and_resyncs_only_affected_target
     fs::write(cfg.join("zed/settings.json"), "{}\n").expect("write zed");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default()
             .with_binary("kitty")
             .with_binary("zed"),
@@ -455,7 +455,7 @@ fn legacy_global_tone_field_is_ignored_and_runtime_tone_yields_to_override() {
     let kitty_dir = fx.xdg.config_home().expect("cfg").join("kitty");
     fs::create_dir_all(&kitty_dir).expect("mkdir kitty");
     let theme_file = kitty_dir.join("kylver-theme.conf");
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default().with_binary("kitty"),
         Arc::new(MockReloadRunner::new()),
     );

@@ -130,8 +130,8 @@ impl fmt::Display for SyncCategory {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SyncDefaultMode {
-    #[default]
     Auto,
+    #[default]
     OptIn,
     Always,
 }

@@ -5,7 +5,7 @@ kind = "sync"
 entry = "sync.luau"
 category = "cli"
 description = "Syncs Kylver theme colors and graph gradients into btop++ and triggers live reload."
-default_mode = "auto"
+default_mode = "opt-in"
 
 templates = [
     "templates/kylver.theme.tmpl",

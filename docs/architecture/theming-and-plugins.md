@@ -62,7 +62,7 @@ flowchart LR
   - `debounce_ms` (default 150 ms) coalesces rapid theme/slider edits; unchanged content hashes make startup reconciliation and repeat runs zero-write no-ops.
   - `managed_block` and `merge_*` preserve user edits; full `write` files detect SHA-256 drift and pause in `conflict` state rather than overwriting manual changes.
   - Supports dry-run diffs (`kylverctl sync preview`), immediate runs, and clean revert (`kylverctl sync revert`), plus auto-rendered controls and "Edit Reducer" copy-on-edit inside `kylver-settings`.
-- **16 bundled first-party targets (`default_mode = "auto"` skips apps not detected on the machine):**
+- **16 bundled first-party targets (all `default_mode = "opt-in"`; plugins stay disabled until explicitly enabled by the user):**
   - **Toolkits:** `kylver.gtk` (GSettings + `settings.ini` + `kylver-colors.css`), `kylver.qt` (`qt5ct`/`qt6ct`/`kdeglobals`), `kylver.xresources`.
   - **Terminals & CLI:** `kylver.ghostty` (`SIGUSR2`), `kylver.kitty` (`SIGUSR1`), `kylver.alacritty`, `kylver.foot`, `kylver.btop` (`SIGUSR2`), `kylver.tmux`, `kylver.opencode-cli`.
   - **Editors:** `kylver.neovim`, `kylver.zed`, `kylver.vscode`.

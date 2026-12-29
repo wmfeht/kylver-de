@@ -5,7 +5,7 @@ kind = "sync"
 entry = "sync.luau"
 category = "toolkit"
 description = "Syncs cursor theme, cursor size, DPI, and ANSI 16 colors into ~/.Xresources for XWayland apps."
-default_mode = "auto"
+default_mode = "opt-in"
 
 templates = []
 

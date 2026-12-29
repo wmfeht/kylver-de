@@ -5,7 +5,7 @@ kind = "sync"
 entry = "sync.luau"
 category = "desktop"
 description = "Generates a live-reloaded Kylver theme in ~/.config/strata/themes/kylver.toml and merges theme, font, roundness, and motion preferences into settings.toml."
-default_mode = "auto"
+default_mode = "opt-in"
 
 templates = [
     "templates/kylver.toml.tmpl",

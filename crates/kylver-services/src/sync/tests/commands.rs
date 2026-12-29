@@ -81,7 +81,7 @@ fn untrusted_user_plugin_command_reload_is_blocked_unless_trusted() {
     fx.write_plugin(&COMMAND);
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::clone(&reloader));
+    let svc = fx.build_opted_in_service(MockDetectEnv::default(), Arc::clone(&reloader));
     let inputs = SyncRuntimeInputs::default();
 
     // Untrusted user plugin writes file, but command reload hook is skipped!
