@@ -181,3 +181,62 @@ fn ordered_mute_rules_filter_restored_history_using_original_urgency() {
     assert_eq!(unmuted.snapshot().history[0].id, hidden.id);
     assert_eq!(unmuted.snapshot().history[1].id, keep.id);
 }
+
+#[test]
+fn runtime_muted_apps_persist_across_restart_and_reconcile_with_config() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = NotificationService::offline(NotificationsConfig::default(), dir.path());
+    assert!(svc.set_app_muted("Slack", true));
+    assert!(svc.set_app_muted("Mail*", true));
+    drop(svc);
+
+    let reloaded = NotificationService::offline(NotificationsConfig::default(), dir.path());
+    assert_eq!(
+        reloaded.snapshot().muted_apps,
+        vec!["Mail*".to_owned(), "Slack".to_owned()]
+    );
+    assert!(reloaded.ingest(history_item("Slack", "Blocked")).ignored);
+    assert!(reloaded.ingest(history_item("Mail*", "Blocked")).ignored);
+    assert!(
+        reloaded
+            .ingest(history_item("Mail2", "Allowed"))
+            .shown_toast
+    );
+
+    assert!(reloaded.set_app_muted("Mail*", false));
+    drop(reloaded);
+
+    let after_unmute = NotificationService::offline(NotificationsConfig::default(), dir.path());
+    assert_eq!(after_unmute.snapshot().muted_apps, vec!["Slack".to_owned()]);
+    assert!(
+        after_unmute
+            .ingest(history_item("Mail*", "Allowed"))
+            .shown_toast
+    );
+
+    after_unmute.update_config(NotificationsConfig {
+        muted_apps: vec!["Slack".to_owned()],
+        ..NotificationsConfig::default()
+    });
+    after_unmute.flush_persistence().expect("flush reconciled");
+    let state_json = std::fs::read_to_string(dir.path().join("notifications-state.json"))
+        .expect("read notifications-state.json");
+    assert!(
+        !state_json.contains("Slack"),
+        "expected config-owned Slack to be cleared from runtime state:\n{state_json}"
+    );
+}
+
+#[test]
+fn corrupt_notifications_state_json_is_preserved_on_load() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("notifications-state.json");
+    let corrupt = "{not valid json";
+    std::fs::write(&state_path, corrupt).expect("write corrupt state");
+
+    let svc = NotificationService::offline(NotificationsConfig::default(), dir.path());
+    assert!(!svc.is_dnd());
+    assert!(svc.snapshot().muted_apps.is_empty());
+    svc.flush_persistence().expect("flush no-op");
+    assert_eq!(std::fs::read_to_string(&state_path).expect("read"), corrupt);
+}

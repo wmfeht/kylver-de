@@ -124,6 +124,50 @@ impl RealHostBridge {
     }
 }
 
+pub(super) fn persist_app_muted(hub: &ServiceHub, app_name: &str, muted: bool) {
+    let key = app_name.trim();
+    if kylver_services::notifications::strip_desktop_suffix(key).is_empty() {
+        return;
+    }
+    // Keep wildcard app names out of config.muted_apps where they act as globs.
+    let can_persist_to_config = !key.contains(['*', '?']) && hub.has_shell_config_path();
+    if can_persist_to_config && save_muted_app_to_shell_config(hub, key, muted) {
+        if !muted {
+            let _ = hub.notifications().set_app_muted(key, false);
+        }
+        return;
+    }
+    let _ = hub.notifications().set_app_muted(app_name, muted);
+}
+
+fn save_muted_app_to_shell_config(hub: &ServiceHub, key: &str, muted: bool) -> bool {
+    let res = hub.update_config(|cfg| {
+        let mutes = &mut cfg.notifications.muted_apps;
+        if !muted {
+            mutes.retain(|entry| !kylver_services::notifications::same_mute_key(entry, key));
+            return;
+        }
+        if !mutes
+            .iter()
+            .any(|entry| kylver_services::notifications::same_mute_key(entry, key))
+        {
+            mutes.push(key.to_owned());
+        }
+    });
+    match res {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::warn!(
+                target: "kylver_shell_core",
+                app = %key,
+                error = %err,
+                "failed to persist muted app to shell.toml; falling back to notification state"
+            );
+            false
+        }
+    }
+}
+
 pub fn dispatch_notification_invocation(
     hub: &ServiceHub,
     target: &InvokeTarget,

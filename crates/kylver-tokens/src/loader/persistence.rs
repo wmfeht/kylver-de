@@ -43,7 +43,7 @@ impl ThemeStore {
         if slug.is_empty() {
             return Ok(());
         }
-        let mut state = WallpaperState::load_from_file(state_path);
+        let mut state = WallpaperState::try_load_from_file(state_path)?;
         let entry = state.themes.entry(slug.clone()).or_default();
         mutate(entry);
         if entry.is_empty() {

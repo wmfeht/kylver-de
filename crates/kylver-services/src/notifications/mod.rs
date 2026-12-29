@@ -35,7 +35,7 @@ pub use markup::{
 };
 pub use rules::{
     RuleDecision, RuleMatchContext, SuppressionReason, evaluate_rules, glob_matches_ci,
-    is_app_muted,
+    is_app_muted, strip_desktop_suffix,
 };
 
 pub const TEST_NOTIFICATION_APP_NAME: &str = "Kylver";
@@ -52,7 +52,8 @@ pub use store::{
     ActiveToast, IncomingNotification, InvokeTarget, MAX_ACTION_PAIRS, MAX_APP_NAME_BYTES,
     MAX_BODY_BYTES, MAX_LIVE_TOASTS, MAX_SUMMARY_BYTES, NotificationAction,
     NotificationCloseReason, NotificationOverlayHint, NotificationPaths, NotificationRecord,
-    NotificationSnapshot, NotificationStore, NotifyOutcome, PersistenceBatch, truncate_utf8,
+    NotificationSnapshot, NotificationStore, NotifyOutcome, PersistenceBatch, same_mute_key,
+    truncate_utf8,
 };
 pub use windows::match_notification_window_id;
 
@@ -329,7 +330,11 @@ impl NotificationService {
     }
 
     pub fn set_app_muted(&self, app_name: &str, muted: bool) -> bool {
-        self.update_policy(|store| store.apply_app_mute(app_name, muted))
+        let changed = self.update_policy(|store| store.apply_app_mute(app_name, muted));
+        if changed && self.store().has_pending_persistence() {
+            let _ = self.flush_persistence();
+        }
+        changed
     }
 
     pub fn set_fullscreen_active(&self, active: bool) {

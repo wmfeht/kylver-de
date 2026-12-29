@@ -15,6 +15,8 @@ mod ingest;
 mod muting;
 mod persistence;
 
+pub use muting::same_mute_key;
+
 pub use persistence::{NotificationPaths, PersistenceBatch};
 
 pub const MAX_APP_NAME_BYTES: usize = 256;

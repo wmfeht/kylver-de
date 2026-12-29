@@ -208,7 +208,7 @@ fn apply_layer(
     tokens: &mut SemanticTokens,
     active_preset: &mut String,
 ) -> bool {
-    let Ok(ov) = ThemeOverride::from_toml_file(path) else {
+    let Some(ov) = parse_theme_layer_lenient(path) else {
         return false;
     };
     let overrides_wallpaper = ov.wallpaper.is_some();
@@ -216,6 +216,73 @@ fn apply_layer(
         *active_preset = preset;
     }
     overrides_wallpaper
+}
+
+fn parse_theme_layer_lenient(path: &Path) -> Option<ThemeOverride> {
+    let raw = fs::read_to_string(path).ok()?;
+    if let Ok(ov) = ThemeOverride::from_toml_str(&raw) {
+        return Some(ov);
+    }
+    let table = toml::from_str::<toml::Table>(&raw).ok()?;
+    let mut kept = toml::Table::new();
+    let mut prefix = Vec::new();
+    merge_valid_theme_fields(&mut kept, &mut prefix, table);
+    toml::Value::Table(kept).try_into::<ThemeOverride>().ok()
+}
+
+fn theme_table_at_path_mut<'a>(
+    mut table: &'a mut toml::Table,
+    path: &[String],
+) -> &'a mut toml::Table {
+    for segment in path {
+        if !table.get(segment).is_some_and(toml::Value::is_table) {
+            table.insert(segment.clone(), toml::Value::Table(toml::Table::new()));
+        }
+        table = table
+            .get_mut(segment)
+            .and_then(toml::Value::as_table_mut)
+            .expect("inserted theme table at segment");
+    }
+    table
+}
+
+fn try_insert_valid_theme_value(
+    root: &mut toml::Table,
+    path: &[String],
+    key: &str,
+    value: &toml::Value,
+) {
+    let mut candidate = root.clone();
+    theme_table_at_path_mut(&mut candidate, path).insert(key.to_owned(), value.clone());
+    if toml::Value::Table(candidate.clone())
+        .try_into::<ThemeOverride>()
+        .is_ok()
+    {
+        *root = candidate;
+    }
+}
+
+fn merge_valid_theme_fields(root: &mut toml::Table, path: &mut Vec<String>, overlay: toml::Table) {
+    for (key, value) in overlay {
+        match value {
+            toml::Value::Table(sub) => {
+                let mut candidate = root.clone();
+                theme_table_at_path_mut(&mut candidate, path)
+                    .insert(key.clone(), toml::Value::Table(sub.clone()));
+                if toml::Value::Table(candidate.clone())
+                    .try_into::<ThemeOverride>()
+                    .is_ok()
+                {
+                    *root = candidate;
+                } else {
+                    path.push(key);
+                    merge_valid_theme_fields(root, path, sub);
+                    path.pop();
+                }
+            }
+            other => try_insert_valid_theme_value(root, path, &key, &other),
+        }
+    }
 }
 
 fn prioritize_user_dir(dirs: &mut Vec<PathBuf>, user_dir: PathBuf) {

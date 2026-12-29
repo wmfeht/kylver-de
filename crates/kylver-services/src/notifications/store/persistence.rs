@@ -9,6 +9,8 @@ use crate::ServiceError;
 use crate::config::{kylver_state_dir, write_file_atomic_private};
 
 use super::{NotificationRecord, NotificationStore};
+use crate::notifications::rules::strip_desktop_suffix;
+use crate::notifications::store::muting::same_mute_key;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotificationPaths {
@@ -46,11 +48,35 @@ impl NotificationPaths {
 struct PersistedState {
     #[serde(default)]
     dnd: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    muted_apps: Vec<String>,
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: Option<&std::path::Path>) -> Option<T> {
-    let raw = fs::read_to_string(path?).ok()?;
-    serde_json::from_str(&raw).ok()
+    let path = path?;
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to read notification persistence file"
+            );
+            return None;
+        }
+    };
+    match serde_json::from_str(&raw) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to parse notification persistence file; keeping file untouched"
+            );
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -82,9 +108,31 @@ impl PersistenceBatch {
 }
 
 impl NotificationStore {
+    fn restore_muted_apps(&mut self, apps: Vec<String>) {
+        for raw_app in apps {
+            let key = raw_app.trim();
+            if strip_desktop_suffix(key).is_empty() || self.is_app_already_muted(key) {
+                continue;
+            }
+            self.runtime_muted_apps.insert(key.to_owned());
+        }
+    }
+
+    fn is_app_already_muted(&self, key: &str) -> bool {
+        self.config
+            .muted_apps
+            .iter()
+            .any(|cfg| same_mute_key(cfg, key))
+            || self
+                .runtime_muted_apps
+                .iter()
+                .any(|rt| same_mute_key(rt, key))
+    }
+
     pub(super) fn load_persisted(&mut self) {
         if let Some(state) = read_json::<PersistedState>(self.paths.state_path.as_deref()) {
             self.dnd = state.dnd;
+            self.restore_muted_apps(state.muted_apps);
         }
         if !self.config.persist_history {
             return;
@@ -124,7 +172,10 @@ impl NotificationStore {
         if self.state_dirty
             && let Some(state_path) = self.paths.state_path.clone()
         {
-            let payload = serde_json::to_vec_pretty(&PersistedState { dnd: self.dnd })?;
+            let payload = serde_json::to_vec_pretty(&PersistedState {
+                dnd: self.dnd,
+                muted_apps: self.runtime_muted_apps.iter().cloned().collect(),
+            })?;
             batch.state = Some((state_path, payload));
         }
         let save_history = self.history_dirty && self.config.persist_history;

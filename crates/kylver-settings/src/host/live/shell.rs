@@ -136,8 +136,16 @@ fn update_pins(host: &LiveSettingsHost, mutate: impl FnOnce(&mut PinStore) -> bo
     let Some(path) = host.service_paths.pins.as_deref() else {
         return Err("Could not determine pins.toml path".to_owned());
     };
-    let apps = super::autostart::list_installed_apps(host);
-    let mut store = PinStore::load_effective(Some(path), &apps);
+    let mut store = PinStore::load(path).map_err(|err| {
+        format!(
+            "Refusing to overwrite unreadable or invalid pins.toml ({}): {err}",
+            path.display()
+        )
+    })?;
+    if !store.was_loaded_from_disk() && store.entries().is_empty() {
+        let apps = super::autostart::list_installed_apps(host);
+        store.seed_defaults_from_apps(&apps);
+    }
     if mutate(&mut store) {
         store
             .save(path)
@@ -326,6 +334,30 @@ mod tests {
         assert!(
             parse_launcher_reload_response(ControlResponse::err("kylver-shell is not connected"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn update_pins_refuses_to_overwrite_malformed_pins_toml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = kylver_services::ServicePaths::in_dir(dir.path());
+        let pins_path = paths.pins.clone().expect("pins path");
+        std::fs::create_dir_all(pins_path.parent().expect("parent")).expect("mkdir");
+        let broken = "entries = [{\n";
+        std::fs::write(&pins_path, broken).expect("write malformed pins.toml");
+
+        let host = LiveSettingsHost::with_service_paths(
+            paths,
+            None,
+            dir.path().join("missing.sock"),
+            None,
+        );
+        let err = unpin_item(&host, "foo.desktop")
+            .expect_err("must refuse overwriting malformed pins.toml");
+        assert!(err.contains("pins.toml"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&pins_path).expect("read pins.toml"),
+            broken
         );
     }
 }

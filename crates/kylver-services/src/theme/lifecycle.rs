@@ -199,7 +199,7 @@ impl ThemeService {
             remove_private_theme_wallpaper_dir(&wp_root, normalized)?;
         }
         if let Some(state_path) = self.store.wallpaper_state_path() {
-            let mut wp_state = WallpaperState::load_from_file(state_path);
+            let mut wp_state = WallpaperState::try_load_from_file(state_path)?;
             let before = wp_state.themes.len();
             wp_state
                 .themes
@@ -243,7 +243,8 @@ impl ThemeService {
         let previous_wp_state = self
             .store
             .wallpaper_state_path()
-            .map(WallpaperState::load_from_file);
+            .map(WallpaperState::try_load_from_file)
+            .transpose()?;
         let source_wp_selection = previous_wp_state
             .as_ref()
             .and_then(|st| st.get(source_norm));
@@ -391,12 +392,22 @@ impl ThemeService {
         }
 
         let rewrite_wp = copy.is_new_alias && !path_map.is_empty();
+        let previous_wp_state = if rewrite_wp {
+            match self.existing_wallpaper_state() {
+                Ok(state) => state,
+                Err(err) => {
+                    let _ = fs::remove_file(copy.target_path);
+                    committed_wp.rollback();
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
         let mut rollback = AliasRollbackState {
             target_path: copy.target_path,
             committed_wp: Some(committed_wp),
-            previous_wp_state: rewrite_wp
-                .then(|| self.existing_wallpaper_state())
-                .flatten(),
+            previous_wp_state,
             rewrote_wp: rewrite_wp,
         };
         if rewrite_wp && let Err(err) = self.rewrite_alias_wallpaper_state(copy.slug, &path_map) {
@@ -407,11 +418,13 @@ impl ThemeService {
         self.finalize_theme_toml_for_copy(copy.slug, copy.is_new_alias, rollback)
     }
 
-    fn existing_wallpaper_state(&self) -> Option<WallpaperState> {
+    fn existing_wallpaper_state(&self) -> Result<Option<WallpaperState>, ServiceError> {
         self.store
             .wallpaper_state_path()
             .filter(|p| p.exists())
-            .map(WallpaperState::load_from_file)
+            .map(WallpaperState::try_load_from_file)
+            .transpose()
+            .map_err(ServiceError::from)
     }
 
     fn finalize_theme_toml_for_copy(
@@ -473,7 +486,7 @@ impl ThemeService {
         let Some(state_path) = self.store.wallpaper_state_path() else {
             return Ok(());
         };
-        let mut wp_state = WallpaperState::load_from_file(state_path);
+        let mut wp_state = WallpaperState::try_load_from_file(state_path)?;
         let Some(entry) = wp_state
             .get(slug)
             .or_else(|| {

@@ -62,6 +62,11 @@ impl ServiceHubInner {
 }
 
 impl ServiceHub {
+    #[must_use]
+    pub fn has_shell_config_path(&self) -> bool {
+        self.inner.paths.shell_config.is_some()
+    }
+
     pub fn reload_config(&self) -> ShellConfig {
         self.inner.reload_config()
     }
