@@ -96,11 +96,17 @@ fn open_selected_modal(
     modal_id: &str,
     ctx: &ModalCtx,
 ) -> Result<String> {
-    let mut mgr = extensions
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = mgr.discover_and_load();
-    let (ext_id, spec) = find_modal(&mgr, modal_id)?;
+    let (ext_id, spec, is_native) =
+        if let Some((id, spec)) = kylver_shell_ui::resolve_native_modal(modal_id) {
+            (id.to_owned(), spec, true)
+        } else {
+            let mut mgr = extensions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = mgr.discover_and_load();
+            let (id, spec) = find_modal(&mgr, modal_id)?;
+            (id, spec, false)
+        };
     let candidate = ActiveModal {
         ext_id: ext_id.clone(),
         args: json!({}),
@@ -111,7 +117,12 @@ fn open_selected_modal(
         !candidate.is_protected() && is_ordinary_modal_id(&ext_id),
         "protected modal `{ext_id}` cannot be opened in driver views"
     );
-    let _ = mgr.on_modal_open(&ext_id, json!({}), ctx);
+    if !is_native {
+        let mut mgr = extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = mgr.on_modal_open(&ext_id, json!({}), ctx);
+    }
     active_modal.set(candidate);
     Ok(ext_id)
 }
@@ -139,7 +150,8 @@ impl ModalView {
             Arc::clone(&extensions),
             active_modal.clone(),
             dispatcher.clone(),
-        );
+        )
+        .with_service_hub(hub.clone());
         let ctx = SurfaceContext::new(
             LUAU_MODAL_SURFACE_ID,
             Arc::new(hub.snapshot()),
