@@ -2,7 +2,7 @@
 
 use kylver_kit::{IconName, KylverLook, to_rune_color};
 use kylver_tokens::{
-    BorderEdges, BorderEffect, BorderPlacement, GlowPlacement, ResolvedWindowStyle, SemanticTokens,
+    BorderEffect, BorderPlacement, GlowPlacement, ResolvedWindowStyle, SemanticTokens,
     WindowStyleState, resolve_window_style,
 };
 use rune::{Color, Cursor, El, Shadow, TextStyle, col, el, row, text};
@@ -27,6 +27,13 @@ struct EditorTabSpec {
     selected: bool,
     status: &'static str,
     compact: bool,
+}
+
+struct PreviewBorderCtx<'a> {
+    radius: f32,
+    is_light: bool,
+    style: &'a ResolvedWindowStyle,
+    key_prefix: &'a str,
 }
 
 #[must_use]
@@ -175,7 +182,12 @@ fn overview_preview_tile(
         .on_press(move |s: &mut SettingsState| {
             s.open_window_styles_editor(style_state);
         })
-        .child(mini_terminal_window(look, tokens, &resolved))
+        .child(mini_terminal_window(
+            look,
+            tokens,
+            &resolved,
+            &format!("overview-preview-{}", style_state.as_str()),
+        ))
         .child(
             col()
                 .items_center()
@@ -222,7 +234,12 @@ fn editor_state_tab(look: &KylverLook, tokens: &SemanticTokens, spec: EditorTabS
                 .pt(28.0)
                 .pb(24.0)
                 .center()
-                .child(mini_terminal_window(look, tokens, &resolved)),
+                .child(mini_terminal_window(
+                    look,
+                    tokens,
+                    &resolved,
+                    &format!("editor-preview-{}", style_state.as_str()),
+                )),
         )
         .child(footer);
 
@@ -277,6 +294,7 @@ pub(super) fn mini_terminal_window(
     look: &KylverLook,
     tokens: &SemanticTokens,
     style: &ResolvedWindowStyle,
+    key_prefix: &str,
 ) -> El {
     let radius = tokens.scaled_radius(tokens.base_radius * 2.0).min(16.0);
     let win_bg = terminal_body_bg(tokens);
@@ -286,12 +304,21 @@ pub(super) fn mini_terminal_window(
         .clip_rounded(radius)
         .child(mini_terminal_titlebar(look, tokens))
         .child(mini_terminal_body(look, tokens, win_bg));
-    let frame = el()
+    let mut frame = el()
+        .key(format!("{key_prefix}-frame"))
         .size(MINI_WIN_W, MINI_WIN_H)
         .radius(radius)
         .fill(win_bg)
         .child(content);
-    let frame = apply_inner_preview_effects(frame, style);
+    let ctx = PreviewBorderCtx {
+        radius,
+        is_light: look.is_light,
+        style,
+        key_prefix,
+    };
+    if let Some(inner_glow) = preview_inner_glow_overlay(radius, style, key_prefix) {
+        frame = frame.child(inner_glow);
+    }
     if style.border.is_visible() && style.border.effect == BorderEffect::Fire {
         let wrapper =
             apply_outer_preview_effects(el().size(MINI_WIN_W, MINI_WIN_H).radius(radius), style);
@@ -307,7 +334,7 @@ pub(super) fn mini_terminal_window(
         );
     }
     let frame = apply_outer_preview_effects(frame, style);
-    apply_preview_border(frame, look, radius, style)
+    apply_preview_border(frame, &ctx)
 }
 
 fn terminal_body_bg(tokens: &SemanticTokens) -> Color {
@@ -451,12 +478,17 @@ fn apply_outer_preview_effects(mut target: El, style: &ResolvedWindowStyle) -> E
     target
 }
 
-fn apply_inner_preview_effects(mut frame: El, style: &ResolvedWindowStyle) -> El {
-    let inner_glows = style
-        .glow_enabled
-        .then_some(style.glows.as_slice())
-        .into_iter()
-        .flatten()
+fn preview_inner_glow_overlay(
+    radius: f32,
+    style: &ResolvedWindowStyle,
+    key_prefix: &str,
+) -> Option<El> {
+    if !style.glow_enabled {
+        return None;
+    }
+    let mut inner_glows = style
+        .glows
+        .iter()
         .filter(|g| g.opacity > 1e-4 && g.placement == GlowPlacement::Inner)
         .map(|g| Shadow {
             x: 0.0,
@@ -465,94 +497,97 @@ fn apply_inner_preview_effects(mut frame: El, style: &ResolvedWindowStyle) -> El
             spread: g.spread,
             color: to_rune_color(g.effective_rgba()),
             inset: true,
-        });
-    for glow in inner_glows {
-        frame = frame.box_shadow(glow);
+        })
+        .peekable();
+    inner_glows.peek()?;
+    let mut overlay = el()
+        .key(format!("{key_prefix}-inner-glow"))
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(radius)
+        .a11y_hidden();
+    for shadow in inner_glows {
+        overlay = overlay.box_shadow(shadow);
     }
-    frame
+    Some(overlay)
 }
 
-fn apply_preview_border(
-    frame: El,
-    look: &KylverLook,
-    radius: f32,
-    style: &ResolvedWindowStyle,
-) -> El {
-    if !style.border.is_visible() {
+fn apply_preview_border(frame: El, ctx: &PreviewBorderCtx<'_>) -> El {
+    if !ctx.style.border.is_visible() {
         return frame;
     }
-    if style.border.effect == BorderEffect::PlasmaLightning {
-        return apply_plasma_preview_border(
+    match ctx.style.border.effect {
+        BorderEffect::PlasmaLightning => apply_plasma_preview_border(
             frame,
             PlasmaPreviewSpec {
                 win_size: (MINI_WIN_W, MINI_WIN_H),
-                radius,
-                border: &style.border,
-                is_light: look.is_light,
+                radius: ctx.radius,
+                border: &ctx.style.border,
+                is_light: ctx.is_light,
             },
-        );
-    }
-    if style.border.effect == BorderEffect::LiquidMetal {
-        return apply_liquid_metal_preview_border(
+        ),
+        BorderEffect::LiquidMetal => apply_liquid_metal_preview_border(
             frame,
             LiquidMetalPreviewSpec {
                 win_size: (MINI_WIN_W, MINI_WIN_H),
-                radius,
-                border: &style.border,
-                is_light: look.is_light,
+                radius: ctx.radius,
+                border: &ctx.style.border,
+                is_light: ctx.is_light,
             },
-        );
-    }
-    let border_color = to_rune_color(style.border.effective_rgba());
-    let w = style.border.thickness;
-    if style.border.edges != BorderEdges::All {
-        return apply_single_edge_preview_border(frame, look, &style.border, border_color);
-    }
-    match style.border.placement {
-        BorderPlacement::Inside => frame.border(w, border_color),
-        BorderPlacement::Center => frame.border(w * 0.5, border_color).box_shadow(Shadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: w * 0.5,
-            color: border_color,
-            inset: false,
-        }),
-        BorderPlacement::Outside => frame.box_shadow(Shadow {
-            x: 0.0,
-            y: 0.0,
-            blur: 0.0,
-            spread: w,
-            color: border_color,
-            inset: false,
-        }),
+        ),
+        BorderEffect::Solid => {
+            match preview_border_overlay(ctx.radius, ctx.style, ctx.key_prefix) {
+                Some(border) => frame.child(border),
+                None => frame,
+            }
+        }
+        BorderEffect::Fire => frame,
     }
 }
 
-fn apply_single_edge_preview_border(
-    frame: El,
-    look: &KylverLook,
-    border: &kylver_tokens::ResolvedBorderStyle,
-    color: Color,
-) -> El {
-    let w = border.thickness;
-    if border.placement == BorderPlacement::Inside {
-        return frame.border_sides(border.edges.widths(w), color);
+fn grow_preview_corner_radius(inner_r: f32, expansion: f32) -> f32 {
+    if inner_r > 0.0 {
+        (inner_r + expansion).max(0.0)
+    } else {
+        0.0
     }
-    let out = match border.placement {
-        BorderPlacement::Outside => -w,
-        BorderPlacement::Center => -(w * 0.5),
+}
+
+fn preview_border_overlay(
+    radius: f32,
+    style: &ResolvedWindowStyle,
+    key_prefix: &str,
+) -> Option<El> {
+    if !style.border.is_visible() {
+        return None;
+    }
+    let border_color = to_rune_color(style.border.effective_rgba());
+    let widths = style.border.edges.widths(style.border.thickness);
+    let [t, r, b, l] = widths;
+    let factor = match style.border.placement {
+        BorderPlacement::Outside => 1.0,
+        BorderPlacement::Center => 0.5,
         BorderPlacement::Inside => 0.0,
     };
-    let cap = look.round((w * 0.5).min(4.0));
-    let strip = match border.edges {
-        BorderEdges::Top => el().pin(Some(out), Some(0.0), None, Some(0.0)).h(w),
-        BorderEdges::Bottom => el().pin(None, Some(0.0), Some(out), Some(0.0)).h(w),
-        BorderEdges::Left => el().pin(Some(0.0), None, Some(0.0), Some(out)).w(w),
-        BorderEdges::Right => el().pin(Some(0.0), Some(out), Some(0.0), None).w(w),
-        BorderEdges::All => return frame,
-    };
-    frame.child(strip.radius(cap).fill(color).a11y_hidden())
+    let ex_t = t * factor;
+    let ex_r = r * factor;
+    let ex_b = b * factor;
+    let ex_l = l * factor;
+    let outer_radii = [
+        grow_preview_corner_radius(radius, ex_t.max(ex_l)),
+        grow_preview_corner_radius(radius, ex_t.max(ex_r)),
+        grow_preview_corner_radius(radius, ex_b.max(ex_r)),
+        grow_preview_corner_radius(radius, ex_b.max(ex_l)),
+    ];
+    // Rune pins `(left, top, right, bottom)`; rendering as a sibling after content
+    // keeps Inside/Center borders visible over opaque titlebar/body fills and matches
+    // `kylver-ssd`'s concentric ring expansion for single-edge and all-edge borders.
+    Some(
+        el().key(format!("{key_prefix}-border"))
+            .pin(Some(-ex_l), Some(-ex_t), Some(-ex_r), Some(-ex_b))
+            .corners(outer_radii)
+            .border_sides(widths, border_color)
+            .a11y_hidden(),
+    )
 }
 
 fn state_status_label(tokens: &SemanticTokens, state: WindowStyleState) -> &'static str {
