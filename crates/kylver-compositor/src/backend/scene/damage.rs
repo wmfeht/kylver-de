@@ -18,15 +18,15 @@ use crate::backend::damage::{
 use super::{ghost_icons::fnv1a_mix_u64, types::ResolvedSurfaceBuffer};
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct DamageProjection {
-    pub(super) src_logical_size: [f32; 2],
-    pub(super) scene_phys_size: (u32, u32),
-    pub(super) scene_scale: f32,
-    pub(super) scene_transform: OutputTransform,
+pub(crate) struct DamageProjection {
+    pub(crate) src_logical_size: [f32; 2],
+    pub(crate) scene_phys_size: (u32, u32),
+    pub(crate) scene_scale: f32,
+    pub(crate) scene_transform: OutputTransform,
 }
 
 impl DamageProjection {
-    pub(super) fn project_rect(self, logical: Rect) -> Option<PhysicalRect> {
+    pub(crate) fn project_rect(self, logical: Rect) -> Option<PhysicalRect> {
         project_logical_rect_to_physical(
             logical,
             self.src_logical_size,

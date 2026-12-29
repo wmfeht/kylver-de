@@ -9,8 +9,8 @@ use std::{
 
 use kylver_core::OutputId;
 use kylver_gpu::{
-    AsyncDmabufBlitSubmission, CaptureSourceSurface, DmabufPlaneDesc, ExplicitSyncPool,
-    ScanoutDmabufDesc, ScanoutSlot, wgpu,
+    AsyncDmabufBlitSubmission, CaptureContextSubmission, CaptureSourceSurface, DmabufPlaneDesc,
+    ExplicitSyncPool, ExportedHdrSceneSlot, PhysicalRect, ScanoutDmabufDesc, ScanoutSlot, wgpu,
 };
 use smithay::{
     backend::allocator::{Buffer as AllocatorBuffer, Slot, dmabuf::Dmabuf, gbm::GbmBuffer},
@@ -25,13 +25,13 @@ use smithay::{
 use tracing::{debug, warn};
 
 use super::{
-    ImageCopyCaptureManager, ImageCopyFrameId, ImageCopySessionId,
+    ImageCopyCaptureManager, ImageCopyFrameId, ImageCopySessionId, SessionDamage,
     buffer::validate_dmabuf_constraints,
     copy::{
         PendingCopy, RenderPass, emit_frame_ready, mark_session_delivered,
         presentation_timestamp_for_output,
     },
-    output_transform_to_wl,
+    output_transform_to_wl, union_session_and_client_damage,
 };
 use crate::{
     backend::scene::{CaptureRequest, SceneCaptureTarget, StageBRenderOptions},
@@ -47,11 +47,49 @@ pub const MAX_PINNED_SLOTS_PER_OUTPUT: usize = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AsyncDmabufJobId(pub u64);
 
+#[derive(Debug)]
+pub enum AsyncCaptureSubmission {
+    Wgpu(AsyncDmabufBlitSubmission),
+    CaptureContext(CaptureContextSubmission),
+}
+
+impl AsyncCaptureSubmission {
+    #[must_use]
+    pub const fn release_sync_fd(&self) -> Option<&OwnedFd> {
+        match self {
+            Self::Wgpu(sub) => sub.release_sync_fd.as_ref(),
+            Self::CaptureContext(sub) => sub.release_sync_fd.as_ref(),
+        }
+    }
+
+    pub fn take_release_sync_fd(&mut self) -> Option<OwnedFd> {
+        match self {
+            Self::Wgpu(sub) => sub.release_sync_fd.take(),
+            Self::CaptureContext(sub) => sub.release_sync_fd.take(),
+        }
+    }
+
+    #[must_use]
+    pub const fn wgpu_submission(&self) -> Option<&wgpu::SubmissionIndex> {
+        match self {
+            Self::Wgpu(sub) => sub.submission.as_ref(),
+            Self::CaptureContext(_) => None,
+        }
+    }
+}
+
+enum PinnedCaptureSource {
+    Scanout {
+        scanout_slot: Arc<ScanoutSlot>,
+        _gbm_slot: Arc<Slot<GbmBuffer>>,
+    },
+    HdrScene(Arc<ExportedHdrSceneSlot>),
+}
+
 pub struct CaptureSourcePin {
     output_id: OutputId,
     slot_key: u64,
-    scanout_slot: Arc<ScanoutSlot>,
-    _gbm_slot: Arc<Slot<GbmBuffer>>,
+    source: PinnedCaptureSource,
 }
 
 impl std::fmt::Debug for CaptureSourcePin {
@@ -74,8 +112,23 @@ impl CaptureSourcePin {
         Self {
             output_id,
             slot_key,
-            scanout_slot,
-            _gbm_slot: gbm_slot,
+            source: PinnedCaptureSource::Scanout {
+                scanout_slot,
+                _gbm_slot: gbm_slot,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn new_hdr(
+        output_id: OutputId,
+        slot_key: u64,
+        hdr_slot: Arc<ExportedHdrSceneSlot>,
+    ) -> Self {
+        Self {
+            output_id,
+            slot_key,
+            source: PinnedCaptureSource::HdrScene(hdr_slot),
         }
     }
 
@@ -90,17 +143,37 @@ impl CaptureSourcePin {
     }
 
     #[must_use]
-    pub const fn scanout_slot(&self) -> &Arc<ScanoutSlot> {
-        &self.scanout_slot
+    pub const fn scanout_slot(&self) -> Option<&Arc<ScanoutSlot>> {
+        match &self.source {
+            PinnedCaptureSource::Scanout { scanout_slot, .. } => Some(scanout_slot),
+            PinnedCaptureSource::HdrScene(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn hdr_slot(&self) -> Option<&Arc<ExportedHdrSceneSlot>> {
+        match &self.source {
+            PinnedCaptureSource::Scanout { .. } => None,
+            PinnedCaptureSource::HdrScene(slot) => Some(slot),
+        }
     }
 
     #[must_use]
     pub fn duplicate(&self) -> Self {
+        let source = match &self.source {
+            PinnedCaptureSource::Scanout {
+                scanout_slot,
+                _gbm_slot,
+            } => PinnedCaptureSource::Scanout {
+                scanout_slot: Arc::clone(scanout_slot),
+                _gbm_slot: Arc::clone(_gbm_slot),
+            },
+            PinnedCaptureSource::HdrScene(slot) => PinnedCaptureSource::HdrScene(Arc::clone(slot)),
+        };
         Self {
             output_id: self.output_id,
             slot_key: self.slot_key,
-            scanout_slot: Arc::clone(&self.scanout_slot),
-            _gbm_slot: Arc::clone(&self._gbm_slot),
+            source,
         }
     }
 }
@@ -206,7 +279,9 @@ pub struct PendingAsyncDmabufFrame {
     pub is_sync_fd_backed: bool,
     pub cancelled: bool,
     pub source_pin: Option<CaptureSourcePin>,
-    pub submission: AsyncDmabufBlitSubmission,
+    pub submitted_damage: SessionDamage,
+    pub damage_rects: Vec<PhysicalRect>,
+    pub submission: AsyncCaptureSubmission,
 }
 
 enum DstFenceCheck {
@@ -262,11 +337,20 @@ fn restore_pending_frame(
     copy: &PendingCopy,
     waiting_on_dst_fence: bool,
 ) {
+    state
+        .image_capture
+        .restore_session_damage(copy.session_id, &copy.submitted_damage);
     if let Some(frame) = state.image_capture.frames.get_mut(&frame_id) {
         frame.pending_capture = true;
         frame.completed = false;
         frame.waiting_on_dst_fence = waiting_on_dst_fence;
         frame.attached_buffer = Some(copy.buffer.clone());
+        frame.damage_rects = copy.client_damage_rects.clone();
+        frame.submitted_damage = if waiting_on_dst_fence {
+            copy.submitted_damage.clone()
+        } else {
+            SessionDamage::None
+        };
     }
 }
 
@@ -312,13 +396,32 @@ fn duplicate_sync_fd_for_calloop(sync_fd: &OwnedFd) -> Option<OwnedFd> {
     }
 }
 
+fn clone_source_surface<'a>(src: &CaptureSourceSurface<'a>) -> CaptureSourceSurface<'a> {
+    CaptureSourceSurface {
+        wgpu_texture: src.wgpu_texture,
+        external_dmabuf: src.external_dmabuf.as_ref().map(|dmabuf| {
+            kylver_gpu::CaptureSourceDmabuf {
+                desc: dmabuf.desc,
+                cache_key: dmabuf.cache_key,
+                ready_sync_fd: dmabuf
+                    .ready_sync_fd
+                    .as_ref()
+                    .and_then(|fd| fcntl_dupfd_cloexec(fd.as_fd(), 0).ok()),
+                source_transform: dmabuf.source_transform,
+                transfer: dmabuf.transfer,
+            }
+        }),
+        src_swap_rb: src.src_swap_rb,
+    }
+}
+
 fn submit_async_dmabuf_blit(
     state: &mut KylverState,
     copy: &PendingCopy,
     pass: &mut RenderPass<'_>,
     dmabuf: &Dmabuf,
     paint_cursors: bool,
-) -> Result<(AsyncDmabufBlitSubmission, bool), Option<FailureReason>> {
+) -> Result<(AsyncCaptureSubmission, bool), Option<FailureReason>> {
     let geom = &copy.geom;
     let live_size = (geom.crop.width, geom.crop.height);
     let planes =
@@ -332,6 +435,12 @@ fn submit_async_dmabuf_blit(
         planes: &planes,
     };
     let dst_buffer_id = state.client_buffer_id(&copy.buffer);
+    let (write_rects, target_contents) = union_session_and_client_damage(
+        &copy.submitted_damage,
+        &copy.client_damage_rects,
+        live_size,
+        copy.has_delivered_frame,
+    );
     let opts = StageBRenderOptions {
         include_cursor: paint_cursors,
         exclude_capture_ui: true,
@@ -341,7 +450,13 @@ fn submit_async_dmabuf_blit(
     let Some(explicit_sync) = pass.explicit_sync.as_deref_mut() else {
         return Err(None);
     };
-    let source_surface = pass.source_surface.take();
+    let source_surface = pass.source_surface.as_ref().map(clone_source_surface);
+    let hdr_pin = pass
+        .source_pin
+        .as_ref()
+        .filter(|pin| pin.output_id() == geom.output_id)
+        .and_then(CaptureSourcePin::hdr_slot)
+        .cloned();
     let request = CaptureRequest {
         state,
         panel_host: pass.panel_host,
@@ -355,11 +470,13 @@ fn submit_async_dmabuf_blit(
         },
     };
     pass.scene
-        .capture_dmabuf_async_for_output(
+        .capture_dmabuf_async_for_output_with_damage(
             request,
             source_surface,
+            hdr_pin.as_deref(),
             &dst_desc,
             Some(dst_buffer_id),
+            (target_contents, &write_rects),
             explicit_sync,
         )
         .map_err(|err| {
@@ -374,23 +491,32 @@ fn finish_or_track_async_dmabuf_submission(
     copy: &PendingCopy,
     pass: &mut RenderPass<'_>,
     dmabuf: &Dmabuf,
-    (mut submission, used_rendered_source): (AsyncDmabufBlitSubmission, bool),
+    (mut submission, used_rendered_source): (AsyncCaptureSubmission, bool),
 ) {
     let geom = &copy.geom;
     let live_size = (geom.crop.width, geom.crop.height);
     let transform = output_transform_to_wl(geom.target_spec.transform);
     let timestamp = presentation_timestamp_for_output(state, geom.output_id);
+    let protocol_damage = copy
+        .submitted_damage
+        .to_protocol_rects(live_size, copy.has_delivered_frame);
 
-    let (is_sync_fd_backed, calloop_fd) = if let Some(ref sync_fd) = submission.release_sync_fd {
+    let (is_sync_fd_backed, calloop_fd) = if let Some(sync_fd) = submission.release_sync_fd() {
         attach_release_sync_fd_to_dst_dmabuf(dmabuf, sync_fd);
         if matches!(poll_fd_ready(sync_fd.as_fd(), Some(0)), Ok(true)) {
-            emit_frame_ready(&copy.resource, transform, live_size, timestamp);
+            emit_frame_ready(
+                &copy.resource,
+                transform,
+                live_size,
+                &protocol_damage,
+                timestamp,
+            );
             mark_session_delivered(&mut state.image_capture, copy.session_id);
             drop(submission);
             return;
         }
         let dup =
-            duplicate_sync_fd_for_calloop(sync_fd).or_else(|| submission.release_sync_fd.take());
+            duplicate_sync_fd_for_calloop(sync_fd).or_else(|| submission.take_release_sync_fd());
         (true, dup)
     } else {
         (false, None)
@@ -425,6 +551,8 @@ fn finish_or_track_async_dmabuf_submission(
             is_sync_fd_backed,
             cancelled: false,
             source_pin,
+            submitted_damage: copy.submitted_damage.clone(),
+            damage_rects: protocol_damage,
             submission,
         },
     );
@@ -450,6 +578,8 @@ impl KylverState {
             return;
         }
         let Ok(dmabuf) = smithay::wayland::dmabuf::get_dmabuf(&copy.buffer).cloned() else {
+            self.image_capture
+                .restore_session_damage(copy.session_id, &copy.submitted_damage);
             copy.resource.failed(FailureReason::BufferConstraints);
             return;
         };
@@ -471,6 +601,8 @@ impl KylverState {
                 return;
             }
             DstFenceCheck::Failed => {
+                self.image_capture
+                    .restore_session_damage(copy.session_id, &copy.submitted_damage);
                 copy.resource.failed(FailureReason::Unknown);
                 return;
             }
@@ -479,7 +611,11 @@ impl KylverState {
             Ok(outcome) => finish_or_track_async_dmabuf_submission(
                 self, frame_id, copy, pass, &dmabuf, outcome,
             ),
-            Err(Some(reason)) => copy.resource.failed(reason),
+            Err(Some(reason)) => {
+                self.image_capture
+                    .restore_session_damage(copy.session_id, &copy.submitted_damage);
+                copy.resource.failed(reason);
+            }
             Err(None) => self.copy_content(copy, pass, paint_cursors),
         }
     }
@@ -503,15 +639,25 @@ impl KylverState {
             } else {
                 pending.timestamp
             };
-            emit_frame_ready(&pending.resource, pending.transform, pending.size, ts);
+            emit_frame_ready(
+                &pending.resource,
+                pending.transform,
+                pending.size,
+                &pending.damage_rects,
+                ts,
+            );
             mark_session_delivered(&mut self.image_capture, pending.session_id);
-        } else if !pending.cancelled && pending.resource.is_alive() {
-            let reason = if self.capture_blocked() {
-                FailureReason::Unknown
-            } else {
-                FailureReason::Stopped
-            };
-            pending.resource.failed(reason);
+        } else {
+            self.image_capture
+                .restore_session_damage(pending.session_id, &pending.submitted_damage);
+            if !pending.cancelled && pending.resource.is_alive() {
+                let reason = if self.capture_blocked() {
+                    FailureReason::Unknown
+                } else {
+                    FailureReason::Stopped
+                };
+                pending.resource.failed(reason);
+            }
         }
         drop(pending.submission);
         pending.source_pin
@@ -523,7 +669,7 @@ impl KylverState {
             .pending_async_dmabuf
             .values()
             .filter(|job| !job.is_sync_fd_backed)
-            .filter(|job| match job.submission.submission.as_ref() {
+            .filter(|job| match job.submission.wgpu_submission() {
                 Some(idx) => poll_dmabuf_submission_nonblocking(device, idx),
                 None => true,
             })
@@ -624,6 +770,7 @@ impl ImageCopyCaptureManager {
     }
 
     pub fn fail_dst_fence_wait(&mut self, frame_id: ImageCopyFrameId) {
+        let mut restore = None;
         if let Some(frame) = self.frames.get_mut(&frame_id) {
             let was_active =
                 frame.waiting_on_dst_fence && frame.pending_capture && !frame.completed;
@@ -631,9 +778,16 @@ impl ImageCopyCaptureManager {
             frame.pending_capture = false;
             frame.completed = true;
             frame.attached_buffer = None;
+            let prior = frame.submitted_damage.take();
+            if !prior.is_empty() {
+                restore = Some((frame.session_id, prior));
+            }
             if was_active && frame.resource.is_alive() {
                 frame.resource.failed(FailureReason::Unknown);
             }
+        }
+        if let Some((session_id, prior)) = restore {
+            self.restore_session_damage(session_id, &prior);
         }
     }
 
@@ -671,16 +825,18 @@ impl ImageCopyCaptureManager {
             return;
         };
         job.cancelled = true;
+        let prior = job.submitted_damage.clone();
         if let Some(reason) = fail_reason
             && job.resource.is_alive()
         {
             job.resource.failed(reason);
         }
-        // Restore session dirtiness so the next live frame re-captures once the client retries.
-        if let Some(session) = self.sessions.get_mut(&session_id)
+        if !prior.is_empty() {
+            self.restore_session_damage(session_id, &prior);
+        } else if let Some(session) = self.sessions.get_mut(&session_id)
             && !session.stopped
         {
-            session.dirty = true;
+            session.damage.mark_full();
         }
         self.cancelled_async_dmabuf_jobs.push(job_id);
     }
@@ -690,15 +846,24 @@ impl ImageCopyCaptureManager {
         self.cancelled_dst_wait_frames.clear();
         self.pending_dmabuf_sync_registrations.clear();
         self.cancelled_async_dmabuf_jobs.clear();
+        let mut restored = Vec::new();
         for frame in self.frames.values_mut() {
             frame.waiting_on_dst_fence = false;
+            let prior = frame.submitted_damage.take();
+            if !prior.is_empty() {
+                restored.push((frame.session_id, prior));
+            }
         }
         for (_, job) in self.pending_async_dmabuf.drain() {
+            restored.push((job.session_id, job.submitted_damage));
             if !job.cancelled && job.resource.is_alive() {
                 job.resource.failed(FailureReason::Unknown);
             }
             drop(job.submission);
             drop(job.source_pin);
+        }
+        for (session_id, prior) in restored {
+            self.restore_session_damage(session_id, &prior);
         }
     }
 }
@@ -757,9 +922,10 @@ mod tests {
                 },
                 current_size: (64, 64),
                 current_is_hdr: false,
-                dirty: true,
+                damage: SessionDamage::Full,
                 has_delivered_frame: true,
                 last_cursor_inside: false,
+                last_cursor_rect: None,
                 live_frame: Some(frame_id),
                 stopped: false,
                 resource_destroyed: false,
@@ -773,6 +939,7 @@ mod tests {
                 session_stopped: false,
                 attached_buffer: None,
                 damage_rects: Vec::new(),
+                submitted_damage: SessionDamage::None,
                 captured: true,
                 completed: false,
                 pending_capture: true,
@@ -879,7 +1046,7 @@ mod tests {
         let (session_id, frame_id, frame_data) =
             test_session_and_frame(&mut display, &mut state.manager);
         if let Some(session) = state.manager.sessions.get_mut(&session_id) {
-            session.dirty = false;
+            session.damage = SessionDamage::None;
         }
 
         let (read_sock, mut write_sock) = UnixStream::pair().expect("UnixStream::pair");
@@ -903,7 +1070,7 @@ mod tests {
                 .manager
                 .sessions
                 .get(&session_id)
-                .is_some_and(|s| s.dirty)
+                .is_some_and(|s| !s.damage.is_empty())
         );
         for id in cancelled {
             if let Some(tok) = state.tokens.remove(&id) {

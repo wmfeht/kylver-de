@@ -167,6 +167,11 @@ impl VulkanCaptureContext {
         self.source_cache.evict_keys(cache_keys)
     }
 
+    #[must_use]
+    pub fn cache_counts(&self) -> (usize, usize) {
+        (self.source_cache.len(), self.dest_cache.len())
+    }
+
     pub fn reclaim_completed(&mut self) -> usize {
         let Some(device) = self.device.as_ref() else {
             return 0;

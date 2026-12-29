@@ -34,8 +34,9 @@ use super::{
         emit_xdg_popups_layer,
     },
     targets::{
-        encode_hdr_resolve_pass_inner, return_stage2_hdr_target, select_stage2_hdr_target,
-        submit_stage_b_commands, take_or_create_intermediate_target_fields,
+        HdrSceneSlot, TakenStage2Target, encode_hdr_resolve_pass_inner, return_stage2_hdr_target,
+        select_stage2_hdr_target, submit_stage_b_commands_with_hdr,
+        take_or_create_intermediate_target_fields,
     },
     types::{
         BLUR_HDR_SCENE_SOURCE_ID, BLUR_INTERMEDIATE_SOURCE_ID, OutputRenderTargetSpec,
@@ -144,10 +145,24 @@ fn compute_partial_damage_plan(
     host: &StageBSceneHost,
     state_and_panels: (&KylverState, &MemfdPanelHost),
     prepared: &PreparedFrameScene,
-    damage_args: (&mut StageBSubmitHooks<'_>, bool, bool, bool),
+    damage_args: (
+        &mut StageBSubmitHooks<'_>,
+        bool,
+        bool,
+        bool,
+        Option<u64>,
+        bool,
+    ),
 ) -> Option<Vec<PhysicalRect>> {
     let (state, panel_host_ref) = state_and_panels;
-    let (hooks, isolating_window, use_intermediate, any_dirty_backdrop) = damage_args;
+    let (
+        hooks,
+        isolating_window,
+        use_intermediate,
+        any_dirty_backdrop,
+        hdr_slot_key,
+        hdr_contents_defined,
+    ) = damage_args;
     let StageBSubmitHooks::Scanout(scanout) = hooks else {
         return None;
     };
@@ -193,13 +208,16 @@ fn compute_partial_damage_plan(
         is_workspace_sliding: state.reconciler.is_workspace_sliding(),
         hdr_ctx: &prepared.hdr_ctx,
     });
-    let plan = damage_hook
-        .tracker
-        .plan_frame(damage_hook.slot_key, snapshot);
+    let plan = damage_hook.tracker.plan_frame_with_hdr(
+        crate::backend::damage::DamageSlotKey::Scanout(damage_hook.slot_key),
+        hdr_slot_key.map(crate::backend::damage::DamageSlotKey::HdrRing),
+        snapshot,
+    );
     // Never run a partial LoadOp::Load pass after an UNDEFINED->COLOR_ATTACHMENT_OPTIMAL acquire.
     let slot_contents_defined = scanout
         .acquire_slot
-        .is_none_or(kylver_gpu::ScanoutSlot::has_defined_contents);
+        .is_none_or(kylver_gpu::ScanoutSlot::has_defined_contents)
+        && (hdr_slot_key.is_none() || hdr_contents_defined);
     let render_rects = select_partial_render_rects(
         plan.render_damage_rects.as_deref(),
         use_intermediate,
@@ -325,6 +343,15 @@ where
         wallpaper_blur_layers,
         clear_color: prepared.colors.clear_color,
     }
+}
+
+struct Stage2EncodeOutput {
+    drawn_dmabuf_ids: Vec<ClientBufferId>,
+    scene_passes_encoded: usize,
+    blur_stats: BlurPassStats,
+    use_intermediate: bool,
+    dirty_panels_encoded: usize,
+    released_hdr_slot: Option<HdrSceneSlot>,
 }
 
 impl StageBSceneHost {
@@ -517,6 +544,7 @@ impl StageBSceneHost {
         &mut self,
         ctx_and_enc: (&VulkanHostContext, wgpu::CommandEncoder),
         drawn_dmabuf_ids: &[ClientBufferId],
+        release_hdr_slot: Option<&kylver_gpu::ExportedHdrSceneSlot>,
         meta: (StageBSubmitHooks<'_>, usize, usize, BlurPassStats, bool),
     ) -> Result<StageBFrameReport, GpuError> {
         let (ctx, encoder) = ctx_and_enc;
@@ -527,8 +555,13 @@ impl StageBSceneHost {
             .filter_map(|&id| self.dmabuf_cache.get(id))
             .collect();
         let active_dmabuf_count = active_dmabuf_textures.len();
-        let submitted_command_buffers =
-            submit_stage_b_commands(ctx, encoder, &active_dmabuf_textures, hooks)?;
+        let submitted_command_buffers = submit_stage_b_commands_with_hdr(
+            ctx,
+            encoder,
+            &active_dmabuf_textures,
+            release_hdr_slot,
+            hooks,
+        )?;
 
         Ok(StageBFrameReport {
             dirty_panels_encoded,
@@ -545,19 +578,16 @@ impl StageBSceneHost {
         &mut self,
         ctx_and_enc: (&VulkanHostContext, &mut wgpu::CommandEncoder),
         vp_and_target: (&OutputSceneViewport, &IntermediateResolveTarget<'_>),
-        stage2_and_inter: (
-            Result<(), GpuError>,
-            Option<super::targets::PooledRenderTarget>,
-        ),
+        stage2_and_inter: (Result<(), GpuError>, Option<TakenStage2Target>),
     ) -> Result<usize, GpuError> {
         let (stage2_res, taken_intermediate) = stage2_and_inter;
         match (stage2_res, taken_intermediate) {
-            (Err(err), Some(inter)) => {
+            (Err(err), Some(TakenStage2Target::Pooled(inter))) => {
                 self.intermediate_target = Some(inter);
                 Err(err)
             }
-            (Err(err), None) => Err(err),
-            (Ok(()), Some(inter)) => {
+            (Err(err), _) => Err(err),
+            (Ok(()), Some(TakenStage2Target::Pooled(inter))) => {
                 let res = encode_intermediate_to_target_pass(
                     &mut self.compositor,
                     ctx_and_enc,
@@ -567,7 +597,7 @@ impl StageBSceneHost {
                 self.intermediate_target = Some(inter);
                 res.map(|()| 1)
             }
-            (Ok(()), None) => Ok(0),
+            (Ok(()), Some(TakenStage2Target::HdrRing(_)) | None) => Ok(0),
         }
     }
 
@@ -581,7 +611,7 @@ impl StageBSceneHost {
         bool,
         bool,
         bool,
-        Option<super::targets::PooledRenderTarget>,
+        Option<TakenStage2Target>,
         Option<(u64, u64)>,
     ) {
         let (req, planned_backdrops) = req_and_backdrops;
@@ -610,7 +640,7 @@ impl StageBSceneHost {
                             && source_id != BLUR_HDR_SCENE_SOURCE_ID
                     })
                 },
-                |inter| Some((BLUR_HDR_SCENE_SOURCE_ID, inter.generation)),
+                |inter| Some((BLUR_HDR_SCENE_SOURCE_ID, inter.generation())),
             );
             return (
                 sel.use_intermediate,
@@ -625,7 +655,7 @@ impl StageBSceneHost {
             || vp.active_color_matrix.is_some()
             || (any_dirty_blur && !target_supports_sampling);
         let taken_intermediate = use_intermediate.then(|| {
-            take_or_create_intermediate_target_fields(
+            TakenStage2Target::Pooled(take_or_create_intermediate_target_fields(
                 &mut self.intermediate_target,
                 &mut self.next_target_generation,
                 ctx,
@@ -634,7 +664,7 @@ impl StageBSceneHost {
                     vp.scene_phys_size.1,
                     req.target.format,
                 ),
-            )
+            ))
         });
         let blur_source_key = taken_intermediate.as_ref().map_or_else(
             || {
@@ -643,7 +673,7 @@ impl StageBSceneHost {
                         && source_id != BLUR_HDR_SCENE_SOURCE_ID
                 })
             },
-            |inter| Some((BLUR_INTERMEDIATE_SOURCE_ID, inter.generation)),
+            |inter| Some((BLUR_INTERMEDIATE_SOURCE_ID, inter.generation())),
         );
         (
             use_intermediate,
@@ -661,7 +691,7 @@ impl StageBSceneHost {
         pending_and_inter: (
             Vec<SceneItem<'a>>,
             Vec<PlannedPanelBackdrop>,
-            Option<super::targets::PooledRenderTarget>,
+            Option<TakenStage2Target>,
         ),
     ) -> (
         HashSet<ClientBufferId>,
@@ -684,7 +714,7 @@ impl StageBSceneHost {
             let active_cfg = Stage2PassConfig {
                 active_view: taken_intermediate
                     .as_ref()
-                    .map_or(resolve_target.view, |t| &t.view),
+                    .map_or(resolve_target.view, TakenStage2Target::view),
                 ..pass_cfg
             };
             self.encode_stage2_scene_and_backdrops(
@@ -751,7 +781,7 @@ impl StageBSceneHost {
         state_and_panels: (&KylverState, &MemfdPanelHost),
         encoder_and_req: (&mut wgpu::CommandEncoder, &mut FrameRenderRequest<'_>),
         prepared: PreparedFrameScene,
-    ) -> Result<(Vec<ClientBufferId>, usize, BlurPassStats, bool, usize), GpuError> {
+    ) -> Result<Stage2EncodeOutput, GpuError> {
         let (state, panel_host_ref) = state_and_panels;
         let (encoder, req) = encoder_and_req;
         let ctx = panel_host_ref.context();
@@ -796,6 +826,24 @@ impl StageBSceneHost {
             &prepared.hdr_ctx,
             (req, &planned_backdrops),
         );
+        let hdr_slot_key = use_slot_hdr_target
+            .then(|| {
+                taken_intermediate
+                    .as_ref()
+                    .and_then(TakenStage2Target::hdr_slot_key)
+            })
+            .flatten();
+        let hdr_contents_defined = taken_intermediate
+            .as_ref()
+            .is_some_and(TakenStage2Target::hdr_contents_defined);
+        let released_hdr_slot = use_slot_hdr_target
+            .then(|| {
+                taken_intermediate
+                    .as_ref()
+                    .and_then(TakenStage2Target::hdr_slot)
+                    .cloned()
+            })
+            .flatten();
         let partial_damage_blocked = use_intermediate || hdr_target_just_allocated;
         let partial_render_damage = compute_partial_damage_plan(
             self,
@@ -806,8 +854,13 @@ impl StageBSceneHost {
                 req.options.only_window.is_some(),
                 partial_damage_blocked,
                 any_dirty_backdrop,
+                hdr_slot_key,
+                hdr_contents_defined,
             ),
         );
+        if let Some(exported) = released_hdr_slot.as_ref().and_then(HdrSceneSlot::exported) {
+            let _ = kylver_gpu::record_hdr_scene_acquire(ctx, encoder, exported);
+        }
         let pass_cfg = Stage2PassConfig {
             ctx,
             panel_host: panel_host_ref,
@@ -838,7 +891,7 @@ impl StageBSceneHost {
                     let active_cfg = Stage2PassConfig {
                         active_view: taken_intermediate
                             .as_ref()
-                            .map_or(resolve_target.view, |t| &t.view),
+                            .map_or(resolve_target.view, TakenStage2Target::view),
                         ..pass_cfg
                     };
                     self.encode_stage2_scene_and_backdrops(
@@ -856,7 +909,7 @@ impl StageBSceneHost {
                                 (ctx, stage2.encoder),
                                 (&prepared.hdr_ctx, vp, prepared.scene_hdr_peak_nits),
                                 (
-                                    &inter.view,
+                                    inter.view(),
                                     resolve_target.view,
                                     resolve_target.format,
                                     use_slot_hdr_target
@@ -893,13 +946,14 @@ impl StageBSceneHost {
         combined_blur_stats.accumulate(total_blur_stats);
         self.restore_prepared_scratch(prepared, drawn_dmabuf_set);
         let scene_passes_encoded = base_passes + extra_passes?;
-        Ok((
+        Ok(Stage2EncodeOutput {
             drawn_dmabuf_ids,
             scene_passes_encoded,
-            combined_blur_stats,
+            blur_stats: combined_blur_stats,
             use_intermediate,
             dirty_panels_encoded,
-        ))
+            released_hdr_slot,
+        })
     }
 
     pub fn render_frame(
@@ -1023,12 +1077,27 @@ impl StageBSceneHost {
         ),
     ) -> Result<StageBFrameReport, GpuError> {
         let (prepared, mut encoder, mut req) = frame;
-        let (drawn_dmabuf_ids, scene_passes, blur_stats, use_intermediate, dirty_panels) = self
-            .encode_stage2_and_resolve((state, panel_host), (&mut encoder, &mut req), prepared)?;
+        let Stage2EncodeOutput {
+            drawn_dmabuf_ids,
+            scene_passes_encoded: scene_passes,
+            blur_stats,
+            use_intermediate,
+            dirty_panels_encoded: dirty_panels,
+            released_hdr_slot,
+        } = self.encode_stage2_and_resolve(
+            (state, panel_host),
+            (&mut encoder, &mut req),
+            prepared,
+        )?;
 
+        let exported_hdr = released_hdr_slot
+            .as_ref()
+            .and_then(HdrSceneSlot::exported)
+            .map(std::sync::Arc::as_ref);
         let report = self.finish_stage2_and_submit(
             (panel_host.context(), encoder),
             &drawn_dmabuf_ids,
+            exported_hdr,
             (
                 req.hooks,
                 dirty_panels,

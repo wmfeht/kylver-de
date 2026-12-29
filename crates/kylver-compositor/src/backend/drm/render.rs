@@ -316,6 +316,7 @@ fn evaluate_slot_scanout_decision(
         CaptureTapEvalCaps {
             rejected_capture_tap_formats: Some(&slot.rejected_capture_tap_formats),
             secondary_reverse_copy_available,
+            supports_rotated_tap: rt.scene.has_capture_context(),
         },
     )
 }

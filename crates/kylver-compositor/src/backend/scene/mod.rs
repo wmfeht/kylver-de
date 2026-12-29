@@ -65,7 +65,7 @@ use kylver_gpu::{
     DecorationSurfaceId, DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
     DmabufCaptureBlitter, DmabufImportCache, GpuError, HdrOutputEncodePass, MemfdPanelHost,
     OverlayBlocker, ScanoutCandidateSurface, SceneCompositor, SceneTextureKey, ShmTextureCache,
-    SinglePixelTextureCache, VulkanHostContext,
+    SinglePixelTextureCache, VulkanCaptureContext, VulkanHostContext,
 };
 use kylver_ssd::{SsdMetrics, SsdNegotiationPolicy, SsdSceneBuilder, SsdWindowSpec};
 use kylver_tokens::SemanticTokens;
@@ -78,10 +78,11 @@ use smithay::{
 use crate::{cursor_theme::CursorThemeCache, ssd_input::SsdHoverState, state::KylverState};
 
 use self::cursor::UploadedSoftwareCursor;
+pub(crate) use self::damage::DamageProjection;
 use self::ghost_icons::GhostIconCache;
 use self::output_wallpapers::OutputWallpapers;
 use self::targets::FrozenOutputFrame;
-pub(crate) use self::targets::PooledRenderTarget;
+pub(crate) use self::targets::{HdrSceneRing, HdrSceneSlot, PooledRenderTarget};
 use self::types::{
     ActiveCrossfadeDraw, DecorationSyncKey, FROZEN_CAPTURE_VIEW_ID, OverviewCardRenderPlan,
     OverviewSectionRenderPlan, PendingSsdDraw, StageBResizeCrossfade, StageBWindowSnapshot,
@@ -117,6 +118,8 @@ pub struct StageBSceneHost {
     pub compositor: SceneCompositor,
     pub backdrop_blur: BackdropBlurPipeline,
     pub decoration_host: DecorationRenderHost,
+    capture_ctx: Option<VulkanCaptureContext>,
+    capture_ctx_init_attempted: bool,
     wallpapers: OutputWallpapers,
     wallpaper_blurs: OutputWallpaperBlurs,
     pub dmabuf_cache: DmabufImportCache,
@@ -190,6 +193,8 @@ impl StageBSceneHost {
             compositor: SceneCompositor::new(ctx)?,
             backdrop_blur: BackdropBlurPipeline::new(),
             decoration_host: DecorationRenderHost::new_internal_texture(ctx)?,
+            capture_ctx: None,
+            capture_ctx_init_attempted: false,
             wallpapers: OutputWallpapers::default(),
             wallpaper_blurs: OutputWallpaperBlurs::default(),
             dmabuf_cache: DmabufImportCache::new(),
@@ -254,6 +259,55 @@ impl StageBSceneHost {
             active_fades_scratch: HashMap::new(),
             queued_tap_acquire_fd: None,
         })
+    }
+
+    #[must_use]
+    pub fn has_capture_context(&self) -> bool {
+        self.capture_ctx
+            .as_ref()
+            .is_some_and(|ctx| !ctx.is_device_lost())
+    }
+
+    pub fn ensure_capture_context(&mut self, host: &VulkanHostContext) -> bool {
+        if self.has_capture_context() {
+            return true;
+        }
+        if self.capture_ctx_init_attempted {
+            return false;
+        }
+        self.capture_ctx_init_attempted = true;
+        match VulkanCaptureContext::from_host_lazy(host) {
+            Ok(ctx) => {
+                self.capture_ctx = Some(ctx);
+                true
+            }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "VulkanCaptureContext unavailable; falling back to host capture path"
+                );
+                false
+            }
+        }
+    }
+
+    pub fn reclaim_capture_context(&mut self) -> usize {
+        self.capture_ctx
+            .as_mut()
+            .map_or(0, VulkanCaptureContext::reclaim_completed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_capture_context_for_test(&mut self, ctx: Option<VulkanCaptureContext>) {
+        self.capture_ctx = ctx;
+        self.capture_ctx_init_attempted = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_context_cache_counts(&self) -> Option<(usize, usize)> {
+        self.capture_ctx
+            .as_ref()
+            .map(VulkanCaptureContext::cache_counts)
     }
 
     pub(crate) fn set_pending_tap_acquire_fd(&mut self, fd: Option<std::os::fd::OwnedFd>) {
@@ -397,7 +451,11 @@ impl StageBSceneHost {
                 .evict_texture(SceneTextureKey::ShmBuffer(id));
         }
         let _ = self.dmabuf_capture_blitter.evict_targets(ids);
-        // Extension point for evicting targets from alternate capture contexts.
+        if let Some(capture_ctx) = self.capture_ctx.as_mut() {
+            let _ = capture_ctx.evict_client_buffers(ids);
+            let source_keys: Vec<u64> = ids.iter().map(|id| id.0).collect();
+            let _ = capture_ctx.evict_sources(&source_keys);
+        }
         self.retired_surface_buffers
             .retain(|_, (_, cid)| !id_set.contains(cid));
         self.shm_commits.retain(|(_, cid), _| !id_set.contains(cid));
@@ -432,6 +490,12 @@ impl StageBSceneHost {
         self.capture_readback.reset_for_gpu_lost();
         self.shm_capture_readback.reset_for_gpu_lost();
         self.dmabuf_capture_blitter.reset_for_gpu_lost();
+        // Tear down `VulkanCaptureContext` strictly before `panel_host.handle_gpu_reset()` drops
+        // the old `VulkanHostContext` / `VkDevice`.
+        if let Some(mut capture_ctx) = self.capture_ctx.take() {
+            capture_ctx.reset_for_gpu_lost();
+        }
+        self.capture_ctx_init_attempted = false;
         self.ssd_builder.invalidate_all();
         self.scanout_stats.reset();
         self.retired_surface_buffers.clear();

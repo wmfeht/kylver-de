@@ -480,7 +480,7 @@ impl StageBSceneHost {
             has_non_tap_capture_blocker,
             primary_transform_is_normal: ctx.caps.transform == OutputTransform::Normal
                 && top_candidate.is_some_and(|c| c.buffer_transform == OutputTransform::Normal),
-            supports_rotated_tap: false,
+            supports_rotated_tap: self.has_capture_context(),
             output_is_sdr_uncalibrated_or_hdr_pq10: (ctx.caps.hdr_enabled
                 || !ctx.caps.has_ctm_color_override)
                 && !ctx.caps.has_output_hdr_shader_override,

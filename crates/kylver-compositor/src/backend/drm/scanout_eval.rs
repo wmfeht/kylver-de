@@ -130,6 +130,7 @@ pub(super) struct CaptureTapEvalCaps<'a> {
     pub(super) rejected_capture_tap_formats:
         Option<&'a std::collections::HashSet<ScanoutFormatModifier>>,
     pub(super) secondary_reverse_copy_available: bool,
+    pub(super) supports_rotated_tap: bool,
 }
 
 #[cfg(test)]
@@ -224,7 +225,7 @@ fn push_capture_scanout_blocker(
         has_non_tap_capture_blocker,
         primary_transform_is_normal: input.caps.transform == OutputTransform::Normal
             && top_candidate.is_some_and(|c| c.buffer_transform == OutputTransform::Normal),
-        supports_rotated_tap: false,
+        supports_rotated_tap: tap_caps.supports_rotated_tap,
         output_is_sdr_uncalibrated_or_hdr_pq10: (input.caps.hdr_enabled
             || !input.caps.has_ctm_color_override)
             && !input.caps.has_output_hdr_shader_override,

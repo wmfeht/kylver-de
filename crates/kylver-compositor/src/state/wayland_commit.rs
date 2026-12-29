@@ -4,16 +4,20 @@ use std::{cell::Cell, time::Instant};
 
 use kylver_core::{Action, Rect, Size, WindowId, WindowSizeHints};
 use smithay::{
-    backend::renderer::utils::{on_commit_buffer_handler, with_renderer_surface_state},
+    backend::renderer::utils::{
+        CommitCounter, on_commit_buffer_handler, with_renderer_surface_state,
+    },
     desktop::PopupKind,
     input::pointer::CursorImageStatus,
     reexports::wayland_server::{
         Resource,
         protocol::{wl_buffer, wl_output, wl_surface::WlSurface},
     },
-    utils::{Logical, Point, Rectangle, Serial},
+    utils::{Logical, Point, Rectangle, Serial, Transform},
     wayland::{
-        compositor::{BufferAssignment, SurfaceAttributes, SurfaceData, get_parent, with_states},
+        compositor::{
+            self, BufferAssignment, SurfaceAttributes, SurfaceData, get_parent, with_states,
+        },
         shell::xdg::{SurfaceCachedState, XdgPopupSurfaceData, XdgToplevelSurfaceData},
         single_pixel_buffer::get_single_pixel_buffer,
     },
@@ -30,6 +34,23 @@ use super::{
     CachedSurfaceBufferSize, KylverState, PendingBufferCommitKind, PendingCommitInfo,
     SurfaceContentCommitSeq, raw_managed_window_size_hints, resolve_committed_surface_size,
 };
+
+struct LastCaptureSurfaceCommit(Cell<Option<CommitCounter>>);
+
+type OutputCommitDamage = (String, Option<Vec<kylver_gpu::PhysicalRect>>);
+
+const fn smithay_transform_to_output(transform: Transform) -> kylver_gpu::OutputTransform {
+    match transform {
+        Transform::Normal => kylver_gpu::OutputTransform::Normal,
+        Transform::_90 => kylver_gpu::OutputTransform::Rotate90,
+        Transform::_180 => kylver_gpu::OutputTransform::Rotate180,
+        Transform::_270 => kylver_gpu::OutputTransform::Rotate270,
+        Transform::Flipped => kylver_gpu::OutputTransform::Flipped,
+        Transform::Flipped90 => kylver_gpu::OutputTransform::Flipped90,
+        Transform::Flipped180 => kylver_gpu::OutputTransform::Flipped180,
+        Transform::Flipped270 => kylver_gpu::OutputTransform::Flipped270,
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct PopupGeometry {
@@ -242,17 +263,26 @@ impl KylverState {
         surface_visible: bool,
     ) {
         if let Some(win_id) = owning_window {
-            self.image_capture.mark_window_dirty(win_id);
+            let (win_damage, out_target) = self.compute_capture_commit_damage(surface, win_id);
+            match win_damage {
+                crate::image_capture::SessionDamage::Full => {
+                    self.image_capture.mark_window_dirty(win_id);
+                }
+                crate::image_capture::SessionDamage::Rects(ref rects) => {
+                    self.image_capture.mark_window_damage_rects(win_id, rects);
+                }
+                crate::image_capture::SessionDamage::None => {}
+            }
             if !surface_visible {
                 return;
             }
-            if let Some(out_name) = self
-                .core
-                .output_for_window(win_id)
-                .and_then(|oid| self.outputs.get(oid))
-                .map(|out| out.info.name.clone())
-            {
-                self.image_capture.mark_output_dirty(&out_name);
+            if let Some((out_name, out_rects)) = out_target {
+                match out_rects {
+                    Some(rects) => self
+                        .image_capture
+                        .mark_output_damage_rects(&out_name, &rects),
+                    None => self.image_capture.mark_output_dirty(&out_name),
+                }
             } else {
                 self.image_capture.mark_all_outputs_dirty();
             }
@@ -265,6 +295,155 @@ impl KylverState {
         } else if surface_visible {
             self.image_capture.mark_all_outputs_dirty();
         }
+    }
+
+    fn compute_capture_commit_damage(
+        &self,
+        surface: &WlSurface,
+        win_id: WindowId,
+    ) -> (
+        crate::image_capture::SessionDamage,
+        Option<OutputCommitDamage>,
+    ) {
+        use crate::image_capture::SessionDamage;
+
+        let out_info = self
+            .core
+            .output_for_window(win_id)
+            .and_then(|oid| self.outputs.get(oid))
+            .map(|out| {
+                let spec = crate::capture::output_render_target_spec(out);
+                (
+                    out.info.name.clone(),
+                    spec.logical_rect,
+                    spec.physical_size,
+                    spec.effective_scale(),
+                    spec.transform,
+                )
+            });
+
+        // Headless mode disables renderer surface tracking; conservatively mark full damage.
+        if !self.track_renderer_buffers {
+            return (SessionDamage::Full, out_info.map(|(name, ..)| (name, None)));
+        }
+
+        let Some(win) = self.core.window(win_id) else {
+            return (SessionDamage::Full, out_info.map(|(name, ..)| (name, None)));
+        };
+        let is_root = self.surface_to_window.get(&surface.id()) == Some(&win_id)
+            && get_parent(surface).is_none();
+        let has_pose_transform = !win.desired_pose.is_identity_transform();
+        if !is_root || has_pose_transform {
+            return (SessionDamage::Full, out_info.map(|(name, ..)| (name, None)));
+        }
+
+        let prev_commit = compositor::with_states(surface, |states| {
+            states
+                .data_map
+                .get_or_insert(|| LastCaptureSurfaceCommit(std::cell::Cell::new(None)))
+                .0
+                .get()
+        });
+        let raw_damage = with_renderer_surface_state(surface, |rs| {
+            let next_commit = rs.current_commit();
+            let buf_size = rs
+                .buffer_size()
+                .map(|s| (s.w.max(0) as u32, s.h.max(0) as u32));
+            let buf_transform = smithay_transform_to_output(rs.buffer_transform());
+            let rects: Vec<(u32, u32, u32, u32)> = rs
+                .damage_since(prev_commit)
+                .into_iter()
+                .filter_map(|r| {
+                    let x = u32::try_from(r.loc.x.max(0)).ok()?;
+                    let y = u32::try_from(r.loc.y.max(0)).ok()?;
+                    let w = u32::try_from(r.size.w).ok()?;
+                    let h = u32::try_from(r.size.h).ok()?;
+                    (w > 0 && h > 0).then_some((x, y, w, h))
+                })
+                .collect();
+            (next_commit, buf_size, buf_transform, rects)
+        });
+        let Some((next_commit, Some(buf_size), buf_transform, rects)) = raw_damage else {
+            return (SessionDamage::Full, out_info.map(|(name, ..)| (name, None)));
+        };
+        compositor::with_states(surface, |states| {
+            if let Some(cell) = states.data_map.get::<LastCaptureSurfaceCommit>() {
+                cell.0.set(Some(next_commit));
+            }
+        });
+        let Some(_prev_cc) = prev_commit else {
+            return (SessionDamage::Full, out_info.map(|(name, ..)| (name, None)));
+        };
+        if rects.is_empty() || buf_size.0 == 0 || buf_size.1 == 0 {
+            return (SessionDamage::Full, out_info.map(|(name, ..)| (name, None)));
+        }
+
+        let draw_rect = win.floating_rect.unwrap_or(win.desired_pose.rect);
+        let uv_rect = kylver_core::Rect::new(0.0, 0.0, 1.0, 1.0);
+        let Some((out_name, out_rect, out_phys, out_scale, out_transform)) = out_info else {
+            return (SessionDamage::Full, None);
+        };
+        let projection = crate::backend::scene::DamageProjection {
+            src_logical_size: [out_rect.width.max(1.0), out_rect.height.max(1.0)],
+            scene_phys_size: (out_phys.0.max(1), out_phys.1.max(1)),
+            scene_scale: out_scale.max(0.5),
+            scene_transform: out_transform,
+        };
+        let mut win_phys_rects = Vec::with_capacity(rects.len());
+        let mut out_phys_rects = Vec::with_capacity(rects.len());
+        let local_draw = kylver_core::Rect::new(0.0, 0.0, draw_rect.width, draw_rect.height);
+        let out_draw = kylver_core::Rect::new(
+            draw_rect.x - out_rect.x,
+            draw_rect.y - out_rect.y,
+            draw_rect.width,
+            draw_rect.height,
+        );
+        let win_proj = crate::backend::scene::DamageProjection {
+            src_logical_size: [draw_rect.width.max(1.0), draw_rect.height.max(1.0)],
+            scene_phys_size: (
+                (draw_rect.width * out_scale.max(0.5)).round().max(1.0) as u32,
+                (draw_rect.height * out_scale.max(0.5)).round().max(1.0) as u32,
+            ),
+            scene_scale: out_scale.max(0.5),
+            scene_transform: kylver_gpu::OutputTransform::Normal,
+        };
+        for buf_rect in rects {
+            let Some(logical_win) = crate::backend::damage::project_buffer_damage_to_logical(
+                buf_rect,
+                buf_size,
+                uv_rect,
+                buf_transform,
+                local_draw,
+            ) else {
+                continue;
+            };
+            if let Some(p) = win_proj.project_rect(logical_win) {
+                win_phys_rects.push(p);
+            }
+            let Some(logical_out) = crate::backend::damage::project_buffer_damage_to_logical(
+                buf_rect,
+                buf_size,
+                uv_rect,
+                buf_transform,
+                out_draw,
+            ) else {
+                continue;
+            };
+            if let Some(p) = projection.project_rect(logical_out) {
+                out_phys_rects.push(p);
+            }
+        }
+        let win_damage = if win_phys_rects.is_empty() {
+            SessionDamage::Full
+        } else {
+            SessionDamage::Rects(win_phys_rects)
+        };
+        let out_damage = if out_phys_rects.is_empty() {
+            None
+        } else {
+            Some(out_phys_rects)
+        };
+        (win_damage, Some((out_name, out_damage)))
     }
 
     fn apply_dnd_icon_buffer_delta(
@@ -323,13 +502,13 @@ impl KylverState {
         let owning_window = self.window_id_for_surface(surface);
         let surface_visible = owning_window.is_none_or(|id| self.is_window_visible(id));
         self.update_redraw_flag_for_commit(surface_visible, snap.commit_info);
+        self.track_commit_buffer_and_syncobj(surface, snap);
         let track_capture = snap.commit_info.visual_dirty
             && !self.core.is_locked()
             && self.image_capture.has_damage_tracking_sessions();
         if track_capture {
             self.mark_commit_damage_for_capture(surface, owning_window, surface_visible);
         }
-        self.track_commit_buffer_and_syncobj(surface, snap);
     }
 
     fn surface_has_live_buffer(&self, surface: &WlSurface, snap: &SurfaceCommitSnapshot) -> bool {

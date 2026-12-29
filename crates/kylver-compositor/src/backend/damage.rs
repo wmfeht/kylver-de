@@ -586,9 +586,16 @@ impl DamageHistoryEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DamageSlotKey {
+    Scanout(u64),
+    HdrRing(u64),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDamageCommit {
-    slot_key: u64,
+    slot_key: DamageSlotKey,
+    hdr_slot_key: Option<DamageSlotKey>,
     current_frame_damage: FrameDamage,
     blur_halo_hit: bool,
     snapshot: OutputSceneSnapshot,
@@ -608,7 +615,7 @@ pub struct OutputDamageTracker {
     max_history: usize,
     max_clips: usize,
     history: VecDeque<DamageHistoryEntry>,
-    slot_ages: HashMap<u64, u32>,
+    slot_ages: HashMap<DamageSlotKey, u32>,
     prev_snapshot: Option<OutputSceneSnapshot>,
     scanout_synced: bool,
 }
@@ -639,8 +646,13 @@ impl OutputDamageTracker {
     }
 
     #[must_use]
-    pub fn buffer_age(&self, slot_key: u64) -> u32 {
+    pub fn buffer_age_key(&self, slot_key: DamageSlotKey) -> u32 {
         self.slot_ages.get(&slot_key).copied().unwrap_or(0)
+    }
+
+    #[must_use]
+    pub fn buffer_age(&self, slot_key: u64) -> u32 {
+        self.buffer_age_key(DamageSlotKey::Scanout(slot_key))
     }
 
     #[must_use]
@@ -669,8 +681,12 @@ impl OutputDamageTracker {
         self.scanout_synced = false;
     }
 
-    pub fn invalidate_slot(&mut self, slot_key: u64) {
+    pub fn invalidate_slot_key(&mut self, slot_key: DamageSlotKey) {
         let _ = self.slot_ages.remove(&slot_key);
+    }
+
+    pub fn invalidate_slot(&mut self, slot_key: u64) {
+        self.invalidate_slot_key(DamageSlotKey::Scanout(slot_key));
     }
 
     pub fn reset_buffer_ages(&mut self) {
@@ -678,9 +694,10 @@ impl OutputDamageTracker {
     }
 
     #[must_use]
-    pub fn plan_frame(
+    pub fn plan_frame_with_hdr(
         &self,
-        slot_key: u64,
+        slot_key: DamageSlotKey,
+        hdr_slot_key: Option<DamageSlotKey>,
         snapshot: OutputSceneSnapshot,
     ) -> OutputFrameDamagePlan {
         let size = snapshot.global.physical_size;
@@ -700,8 +717,19 @@ impl OutputDamageTracker {
         };
 
         // Render GPU damage: union of the last `buffer_age` frames (`age - 1` past frames plus
-        // current frame) so every pixel stale in `slot_key` is re-rendered cleanly.
-        let buffer_age = self.buffer_age(slot_key);
+        // current frame) so every pixel stale in either the scanout slot or HDR ring slot is re-rendered.
+        let primary_age = self.buffer_age_key(slot_key);
+        let buffer_age = match hdr_slot_key {
+            None => primary_age,
+            Some(hdr_key) => {
+                let hdr_age = self.buffer_age_key(hdr_key);
+                if primary_age == 0 || hdr_age == 0 {
+                    0
+                } else {
+                    primary_age.max(hdr_age)
+                }
+            }
+        };
         let render_damage = self.compute_render_damage(buffer_age, &current, size);
 
         let render_damage_rects = match render_damage {
@@ -716,11 +744,21 @@ impl OutputDamageTracker {
             render_damage_rects,
             pending_commit: PendingDamageCommit {
                 slot_key,
+                hdr_slot_key,
                 current_frame_damage: current.damage,
                 blur_halo_hit: current.blur_halo_hit,
                 snapshot,
             },
         }
+    }
+
+    #[must_use]
+    pub fn plan_frame(
+        &self,
+        slot_key: u64,
+        snapshot: OutputSceneSnapshot,
+    ) -> OutputFrameDamagePlan {
+        self.plan_frame_with_hdr(DamageSlotKey::Scanout(slot_key), None, snapshot)
     }
 
     pub fn commit(&mut self, pending: PendingDamageCommit) {
@@ -733,11 +771,14 @@ impl OutputDamageTracker {
         });
 
         for (&key, age) in &mut self.slot_ages {
-            if key != pending.slot_key {
+            if key != pending.slot_key && Some(key) != pending.hdr_slot_key {
                 *age = age.saturating_add(1);
             }
         }
         self.slot_ages.insert(pending.slot_key, 1);
+        if let Some(hdr_key) = pending.hdr_slot_key {
+            self.slot_ages.insert(hdr_key, 1);
+        }
         self.prev_snapshot = Some(pending.snapshot);
         self.scanout_synced = true;
     }
@@ -1529,5 +1570,54 @@ mod tests {
             .as_ref()
             .expect("bounded full window");
         assert!(render4.iter().any(|r| r.contains(interior)));
+    }
+
+    #[test]
+    fn damage_slot_key_namespaces_isolate_scanout_and_hdr_ring_and_commit_atomically() {
+        use super::DamageSlotKey;
+
+        let mut tracker = OutputDamageTracker::new();
+        let make_snap = |commit: u64, rect: PhysicalRect| OutputSceneSnapshot {
+            global: base_global(1920, 1080),
+            elements: vec![TrackedDamageElement {
+                key: DamageElementKey::WindowChrome(1),
+                visual_bounds: rect,
+                content_bounds: Some(rect),
+                blur_halo_bounds: None,
+                chrome_ring_hole: None,
+                state_hash: 1,
+                surface_commit: Some(commit),
+                committed_damage: None,
+            }],
+        };
+
+        let r1 = PhysicalRect::new(0, 0, 100, 100);
+        let r2 = PhysicalRect::new(200, 200, 50, 50);
+        let p1 = tracker.plan_frame_with_hdr(
+            DamageSlotKey::Scanout(1),
+            Some(DamageSlotKey::HdrRing(1)),
+            make_snap(1, r1),
+        );
+        assert!(p1.render_damage_rects.is_none());
+        tracker.commit(p1.pending_commit);
+        assert_eq!(tracker.buffer_age_key(DamageSlotKey::Scanout(1)), 1);
+        assert_eq!(tracker.buffer_age_key(DamageSlotKey::HdrRing(1)), 1);
+        assert_eq!(tracker.buffer_age_key(DamageSlotKey::HdrRing(2)), 0);
+
+        let p2 = tracker.plan_frame_with_hdr(
+            DamageSlotKey::Scanout(1),
+            Some(DamageSlotKey::HdrRing(2)),
+            make_snap(2, r2),
+        );
+        // Scanout(1) is known, HdrRing(2) is brand new -> conservative full render.
+        assert!(p2.render_damage_rects.is_none());
+        tracker.commit(p2.pending_commit);
+        assert_eq!(tracker.buffer_age_key(DamageSlotKey::Scanout(1)), 1);
+        assert_eq!(tracker.buffer_age_key(DamageSlotKey::HdrRing(2)), 1);
+        assert_eq!(tracker.buffer_age_key(DamageSlotKey::HdrRing(1)), 2);
+
+        tracker.invalidate_slot_key(DamageSlotKey::HdrRing(2));
+        assert_eq!(tracker.buffer_age_key(DamageSlotKey::Scanout(1)), 1);
+        assert_eq!(tracker.buffer_age_key(DamageSlotKey::HdrRing(2)), 0);
     }
 }

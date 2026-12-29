@@ -344,7 +344,8 @@ impl NestedBackend {
             self.graphics
                 .hdr_scene_target
                 .as_ref()
-                .map(|t| (&t.texture, t.format, (t.width, t.height)))
+                .and_then(crate::backend::scene::HdrSceneRing::current)
+                .map(|t| (t.texture(), t.format(), (t.width(), t.height())))
         } else {
             Some((
                 &frame.texture,
