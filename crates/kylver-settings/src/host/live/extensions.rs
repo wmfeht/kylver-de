@@ -30,12 +30,17 @@ pub(in crate::host) fn list_extensions(
         .map(|id| {
             let enabled = !cfg.extensions.is_disabled(&id);
             let short = id.strip_prefix("kylver.").unwrap_or(&id);
+            let bundled_dir = LiveSettingsHost::find_bundled_subdir("extensions", &id);
+            let core =
+                kylver_luau::ExtensionManifest::from_file(&bundled_dir.join("manifest.toml"))
+                    .is_ok_and(|manifest| manifest.core);
             ExtensionSettingsDescriptor {
                 name: format_theme_display_name(short),
                 version: "0.1.0".to_owned(),
                 description: "Kylver shell extension".to_owned(),
                 enabled,
                 is_bar_widget: true,
+                core,
                 health: if enabled {
                     ExtensionHealth::Configured
                 } else {
@@ -43,7 +48,7 @@ pub(in crate::host) fn list_extensions(
                 },
                 settings_schema: Vec::new(),
                 values: cfg.extensions.extension_settings_json(&id),
-                bundled_dir: Some(LiveSettingsHost::find_bundled_subdir("extensions", &id)),
+                bundled_dir: Some(bundled_dir),
                 user_dir: Some(host.config_root().join("extensions").join(&id)),
                 entry_file: "init.luau".to_owned(),
                 id,

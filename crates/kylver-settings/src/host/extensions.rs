@@ -28,6 +28,8 @@ pub struct ExtensionSettingsDescriptor {
     #[serde(default)]
     pub is_bar_widget: bool,
     #[serde(default)]
+    pub core: bool,
+    #[serde(default)]
     pub health: ExtensionHealth,
     #[serde(default)]
     pub settings_schema: Vec<SettingFieldSchema>,
@@ -61,6 +63,8 @@ struct ShellExtensionWire {
     enabled: bool,
     #[serde(default)]
     is_bar_widget: bool,
+    #[serde(default)]
+    core: bool,
     #[serde(default)]
     status: Option<String>,
     #[serde(default)]
@@ -133,6 +137,7 @@ impl ShellExtensionWire {
             description: self.description,
             enabled: self.enabled,
             is_bar_widget: self.is_bar_widget,
+            core: self.core,
             health,
             settings_schema: self.schema,
             values,

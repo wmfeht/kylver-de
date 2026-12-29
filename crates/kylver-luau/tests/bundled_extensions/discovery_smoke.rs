@@ -484,3 +484,49 @@ fn disable_all_and_check_timers(mgr: &mut ExtensionManager) {
         "no timers may survive extension destroy, got: {fired_after_destroy:?}"
     );
 }
+
+#[test]
+fn bundled_manifests_mark_exact_core_set() {
+    let core_ids = [
+        "kylver.audio",
+        "kylver.bluetooth",
+        "kylver.capture",
+        "kylver.clock",
+        "kylver.indicators",
+        "kylver.keyboard-layout",
+        "kylver.media",
+        "kylver.menu-dialog",
+        "kylver.monitor",
+        "kylver.network",
+        "kylver.notifications",
+        "kylver.perf",
+        "kylver.polkit",
+        "kylver.portal-picker",
+        "kylver.power",
+        "kylver.stay-awake",
+        "kylver.tray",
+        "kylver.workspaces",
+    ];
+    let non_core_ids = [
+        "kylver.clipboard",
+        "kylver.emojis",
+        "kylver.osd",
+        "kylver.theme-picker",
+        "kylver.wallpaper-picker",
+    ];
+    assert_eq!(core_ids.len(), 18);
+    assert_eq!(non_core_ids.len(), 5);
+
+    let root = bundled_extensions_dir();
+    for id in BUNDLED_EXTENSION_IDS {
+        let manifest =
+            kylver_luau::ExtensionManifest::from_file(&root.join(id).join("manifest.toml"))
+                .unwrap_or_else(|e| panic!("failed to parse {id}/manifest.toml: {e}"));
+        let expected_core = core_ids.contains(id);
+        assert_eq!(
+            manifest.core, expected_core,
+            "unexpected core flag for bundled extension `{id}`"
+        );
+        assert_eq!(non_core_ids.contains(id), !expected_core);
+    }
+}

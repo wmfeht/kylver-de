@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Status bar capture trigger, live recording pill with PipeWire mic meter and elapsed timer, quick actions, and recent captures panel"
 entry = "init.luau"
 kinds = ["bar", "panel"]
+core = true
 capabilities = ["capture", "pipewire", "timer", "ui", "ipc"]
 
 [defaults]

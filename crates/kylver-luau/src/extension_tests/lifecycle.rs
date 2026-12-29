@@ -358,3 +358,41 @@ commands = ["picker"]
         .expect_err("duplicate modal command must be rejected");
     assert!(matches!(collision, LuauError::ManifestValidation { .. }));
 }
+
+#[test]
+fn manifest_core_flag_defaults_false_and_parses_explicit_booleans() {
+    let omitted = ExtensionManifest::from_toml_str(
+        r#"
+id = "user.sample"
+name = "Sample"
+version = "0.1.0"
+"#,
+        Path::new("manifest.toml"),
+    )
+    .expect("omitted core flag must parse");
+    assert!(!omitted.core);
+
+    let explicit_true = ExtensionManifest::from_toml_str(
+        r#"
+id = "kylver.sample"
+name = "Sample"
+version = "0.1.0"
+core = true
+"#,
+        Path::new("manifest.toml"),
+    )
+    .expect("core = true must parse");
+    assert!(explicit_true.core);
+
+    let explicit_false = ExtensionManifest::from_toml_str(
+        r#"
+id = "kylver.optional"
+name = "Optional"
+version = "0.1.0"
+core = false
+"#,
+        Path::new("manifest.toml"),
+    )
+    .expect("core = false must parse");
+    assert!(!explicit_false.core);
+}

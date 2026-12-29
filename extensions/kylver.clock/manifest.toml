@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Formatted wall-clock readout with interactive calendar popup and optional world clocks"
 entry = "init.luau"
 kinds = ["bar", "panel"]
+core = true
 capabilities = ["clock", "config", "timer", "tz", "ui", "ipc"]
 
 [panel]

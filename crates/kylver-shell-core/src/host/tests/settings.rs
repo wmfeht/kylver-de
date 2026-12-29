@@ -73,6 +73,7 @@ name = "Test Clock"
 version = "1.2.3"
 description = "Clock widget"
 kinds = ["bar"]
+core = true
 
 [defaults]
 format = "24h"
@@ -206,6 +207,7 @@ fn check_extensions(host: &mut TestHost, dispatch: &Dispatch<'_>, tmp: &tempfile
     assert_eq!(clock["version"], "1.2.3");
     assert_eq!(clock["description"], "Clock widget");
     assert_eq!(clock["is_bar_widget"], true);
+    assert_eq!(clock["core"], true);
     assert_eq!(clock["source"], "bundled");
     assert_eq!(clock["entry_file"], "init.luau");
     assert_eq!(clock["enabled"], true);
@@ -219,6 +221,7 @@ fn check_extensions(host: &mut TestHost, dispatch: &Dispatch<'_>, tmp: &tempfile
         .find(|e| e["id"] == "test.broken")
         .expect("test.broken entry");
     assert_eq!(broken["status"], "error");
+    assert_eq!(broken["core"], false);
     assert!(broken["error_message"].as_str().is_some());
 
     // 2. update-extension-setting -> persists to shell.toml + calls on_config_changed

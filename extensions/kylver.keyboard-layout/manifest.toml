@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Compact XKB keyboard layout and Fcitx5 input method indicator with click cycling and quick switcher popup"
 entry = "init.luau"
 kinds = ["bar", "panel"]
+core = true
 capabilities = ["compositor", "fcitx5", "ui", "ipc"]
 
 [panel]

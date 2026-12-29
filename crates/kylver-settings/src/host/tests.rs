@@ -91,6 +91,7 @@ fn parse_shell_extensions_payload_matches_shell_core_wire_contract() {
 
     let clock = &parsed[0];
     assert_eq!(clock.id, "kylver.clock");
+    assert!(clock.core);
     assert_eq!(clock.health, ExtensionHealth::Active);
 
     let schema = &clock.settings_schema;
@@ -101,6 +102,7 @@ fn parse_shell_extensions_payload_matches_shell_core_wire_contract() {
     check_clock_paths(clock);
     let broken = &parsed[1];
     assert_eq!(broken.id, "user.broken");
+    assert!(!broken.core);
     assert_eq!(
         broken.health,
         ExtensionHealth::Error("syntax error\n\nmain.luau:3: expected '='".to_owned())
@@ -109,6 +111,7 @@ fn parse_shell_extensions_payload_matches_shell_core_wire_contract() {
     check_broken_paths(broken);
 
     assert_eq!(parsed[2].id, "kylver.perf");
+    assert!(!parsed[2].core);
     assert!(!parsed[2].enabled);
     assert_eq!(parsed[2].health, ExtensionHealth::Disabled);
 }
@@ -143,6 +146,7 @@ fn shell_extension_payload() -> Value {
             "version": "1.2.0",
             "description": "Bar clock widget",
             "is_bar_widget": true,
+            "core": true,
             "source": "bundled",
             "dir_path": "/usr/share/kylver/extensions/kylver.clock",
             "entry_file": "init.luau",
@@ -168,6 +172,7 @@ fn shell_extension_payload() -> Value {
             "version": "0.1.0",
             "description": "Fails on load",
             "is_bar_widget": false,
+            "core": false,
             "source": "user",
             "dir_path": "/home/test/.config/kylver/extensions/user.broken",
             "entry_file": "main.luau",

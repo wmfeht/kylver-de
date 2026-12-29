@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Framed Rune utility modal for option selection, text input, keybind cheatsheet, power menu, and action confirmation"
 entry = "init.luau"
 kinds = ["modal"]
+core = true
 capabilities = ["fs", "process", "ui", "ipc", "compositor", "power", "timer"]
 
 [modal]

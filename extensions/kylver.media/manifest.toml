@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "MPRIS2 media player bar marquee, album-art popup panel with seek slider, and multi-player switcher"
 entry = "init.luau"
 kinds = ["bar", "panel"]
+core = true
 capabilities = ["media", "ui", "timer", "ipc"]
 
 [panel]
