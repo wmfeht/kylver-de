@@ -484,6 +484,13 @@ fn execute_drm_power_key_action(
     }
 }
 
+pub(super) fn should_dispatch_power_user_input(
+    power: &kylver_core::PowerState,
+    wake_kind: InputWakeKind,
+) -> bool {
+    wake_kind.is_user_input() && power.has_user_input_dpms_state()
+}
+
 fn process_dpms_wake_and_swallow(
     rt: &mut DrmRuntime,
     wake_kind: InputWakeKind,
@@ -499,7 +506,7 @@ fn process_dpms_wake_and_swallow(
 
     // Wake wake-eligible outputs on qualifying user input via the pure core solver.
     let mut woke_dpms = false;
-    if wake_kind.is_user_input() {
+    if should_dispatch_power_user_input(rt.state.core.power(), wake_kind) {
         rt.state.dispatch(Action::PowerUserInput(wake_kind));
         woke_dpms = reconcile_power_state(rt, now).woke;
         if rt.state.take_pending_wake_key_swallow() {
@@ -722,16 +729,29 @@ fn refresh_ssd_hover_after_input(rt: &mut DrmRuntime) -> bool {
     }
 }
 
+fn parse_tty_vt(raw: &str) -> Option<i32> {
+    raw.trim().strip_prefix("tty")?.parse::<i32>().ok()
+}
+
 fn read_current_active_vt() -> Option<i32> {
-    if let Ok(raw) = std::fs::read_to_string("/sys/class/tty/tty0/active")
-        && let Some(num) = raw.trim().strip_prefix("tty")
-        && let Ok(vt) = num.parse::<i32>()
-    {
-        return Some(vt);
-    }
-    std::env::var("XDG_VTNR")
+    std::fs::read_to_string("/sys/class/tty/tty0/active")
         .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
+        .as_deref()
+        .and_then(parse_tty_vt)
+        .or_else(|| {
+            std::env::var("XDG_VTNR")
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+        })
+}
+
+fn mark_active_hdr_slots_for_modeset(rt: &mut DrmRuntime) {
+    for slot in rt.outputs.values_mut() {
+        if slot.is_active() && slot.hdr_enabled {
+            slot.hdr_needs_modeset_commit = true;
+            slot.needs_redraw = true;
+        }
+    }
 }
 
 fn reset_hdr_slots_for_vt_switch(rt: &mut DrmRuntime) -> bool {
@@ -770,19 +790,18 @@ fn apply_pending_vt_switch(rt: &mut DrmRuntime) -> bool {
     let reset_any_hdr = reset_hdr_slots_for_vt_switch(rt);
 
     info!(vt, "switching virtual terminal via libseat");
-    if let Err(err) = rt.session.change_vt(vt) {
-        warn!(vt, error = %err, "failed to switch virtual terminal");
-        if reset_any_hdr {
-            for slot in rt.outputs.values_mut() {
-                if slot.is_active() && slot.hdr_enabled {
-                    slot.hdr_needs_modeset_commit = true;
-                    slot.needs_redraw = true;
-                }
+    match rt.session.change_vt(vt) {
+        Ok(()) if reset_any_hdr => {
+            rt.vt_switch_hdr_recovery_deadline =
+                Some(std::time::Instant::now() + super::hdr::VT_SWITCH_HDR_RECOVERY_TIMEOUT);
+        }
+        Ok(()) => {}
+        Err(err) => {
+            warn!(vt, error = %err, "failed to switch virtual terminal");
+            if reset_any_hdr {
+                mark_active_hdr_slots_for_modeset(rt);
             }
         }
-    } else if reset_any_hdr {
-        rt.vt_switch_hdr_recovery_deadline =
-            Some(std::time::Instant::now() + super::hdr::VT_SWITCH_HDR_RECOVERY_TIMEOUT);
     }
     true
 }
