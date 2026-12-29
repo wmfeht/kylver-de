@@ -8,7 +8,8 @@ use crate::geometry::{Rect, Size, WindowId, WindowSizeHints};
 use crate::layout_contract::{Direction, GesturePhase, LayoutValue};
 use crate::output::{OutputCoreState, OutputId, OutputInsets};
 use crate::overview::{AppCatalogEntry, OverviewDirection, OverviewItemId, OverviewTargetAction};
-use crate::session_lock::DpmsMode;
+use crate::power::{DpmsOffSource, InputWakeKind, LidStateSource};
+use crate::session_lock::{DpmsMode, LidCloseAction};
 use crate::{CloseOverviewMode, ResizeEdges, StashSuspendState};
 use kylver_tokens::{MonitorIdentity, WorkspaceSwitchingMode};
 
@@ -410,6 +411,27 @@ pub enum Action {
     SessionLockCrashed,
     SessionUnlocked,
     SetDpms(DpmsMode),
+    SetDpmsWithSource {
+        mode: DpmsMode,
+        source: DpmsOffSource,
+    },
+    SetOutputDpms {
+        output: OutputId,
+        mode: DpmsMode,
+    },
+    SetPowerSessionActive(bool),
+    SetLidPolicy(LidCloseAction),
+    UpdateLidState {
+        source: LidStateSource,
+        closed: bool,
+    },
+    ClearLogindLidAuthority,
+    PowerSleepResume,
+    PowerUserInput(InputWakeKind),
+    AdvanceSuspendBarrier {
+        locked_frame_submitted: bool,
+        timed_out: bool,
+    },
     SetMaximized {
         id: WindowId,
         maximized: bool,

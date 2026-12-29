@@ -174,9 +174,25 @@ impl KylverState {
     }
 
     pub fn request_dpms(&mut self, mode: DpmsMode, target_output: Option<String>) {
-        self.pending_dpms_target_output = target_output;
+        if let Some(output_name) = target_output {
+            self.suppress_dpms_broadcast = true;
+            let powered = if let Some(output_id) = self.core.output_id_by_name(&output_name) {
+                self.dispatch(Action::SetOutputDpms {
+                    output: output_id,
+                    mode,
+                });
+                self.core
+                    .desired_output_power(output_id)
+                    .is_some_and(kylver_core::DesiredOutputPower::is_on)
+            } else {
+                self.dispatch(Action::SetDpms(mode));
+                self.core.is_dpms_on()
+            };
+            self.suppress_dpms_broadcast = false;
+            self.broadcast_dpms_if_changed(&output_name, powered);
+            return;
+        }
         self.dispatch(Action::SetDpms(mode));
-        self.pending_dpms_target_output = None;
     }
 
     pub(super) fn broadcast_dpms_if_changed(&mut self, output_name: &str, powered: bool) {
@@ -189,8 +205,17 @@ impl KylverState {
     }
 
     #[must_use]
-    pub fn take_pending_dpms_apply(&mut self) -> Option<(bool, Option<String>)> {
-        self.pending_dpms_apply.take()
+    pub const fn take_pending_wake_key_swallow(&mut self) -> bool {
+        let armed = self.pending_wake_key_swallow;
+        self.pending_wake_key_swallow = false;
+        armed
+    }
+
+    #[must_use]
+    pub const fn take_pending_suspend_request(&mut self) -> bool {
+        let pending = self.pending_suspend_request;
+        self.pending_suspend_request = false;
+        pending
     }
 
     pub(crate) fn sync_lock_state_broadcast(&mut self) {

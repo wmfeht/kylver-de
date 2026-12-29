@@ -3,6 +3,7 @@
 use kylver_core::SessionLockPhase;
 
 use super::*;
+use kylver_core::DpmsMode;
 
 pub(super) struct MockBridge {
     control_rx: tokio_mpsc::UnboundedReceiver<LogindControl>,

@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 use super::{
     PANEL_RENDERER_IDLE_RECLAIM_FRAMES,
     dpms_lid::{
-        compute_drm_wait_timeout, poll_drm_logind, sync_drm_dpms_from_core,
+        compute_drm_wait_timeout, poll_drm_logind, reconcile_power_state,
         sync_drm_locked_frame_submitted,
     },
     explicit_sync::{
@@ -389,6 +389,10 @@ fn plan_event_loop_wait(bundle: &mut DrmSessionBundle, animating: bool) -> Durat
             summary.next_busy_retry,
             fallback_late_latch_wait,
             bundle.shell_supervisor.next_wakeup(now),
+            bundle
+                .rt
+                .suspend_barrier_deadline
+                .map(|deadline| deadline.saturating_duration_since(now)),
             bundle.xwayland.as_ref().and_then(|xw| xw.next_wakeup(now)),
             bundle.rt.state.night_light.next_wakeup(now),
             bundle.rt.state.next_idle_deadline(now),
@@ -595,7 +599,7 @@ fn poll_runtime_reloads_and_outputs(rt: &mut DrmRuntime) {
     }
     if rt.session_active {
         flush_pending_drm_keyboard_leds(rt);
-        sync_drm_dpms_from_core(rt);
+        let _ = reconcile_power_state(rt, Instant::now());
         sync_drm_gamma_and_night_light(rt);
         drain_pending_output_changes(rt);
     }

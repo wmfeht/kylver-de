@@ -533,4 +533,6 @@ mod hdr_parity_tests;
 #[cfg(test)]
 mod hdr_tests;
 #[cfg(test)]
+mod last_display_tests;
+#[cfg(test)]
 mod tests;

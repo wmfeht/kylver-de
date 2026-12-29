@@ -15,10 +15,7 @@ fn session_ready(state: &KylverState) -> bool {
     if state.capture_blocked() {
         return false;
     }
-    if !state.core.is_dpms_on() {
-        return false;
-    }
-    !state.has_pending_dpms_apply()
+    state.core.is_dpms_on()
 }
 
 fn output_ready(managed: &ManagedOutput, core: &OutputCoreState) -> bool {

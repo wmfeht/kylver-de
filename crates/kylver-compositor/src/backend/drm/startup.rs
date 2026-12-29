@@ -761,12 +761,21 @@ fn attach_drm_notifier_tokens(
 }
 
 fn build_and_prime_drm_runtime(
-    inputs: RuntimeBuildInputs,
+    mut inputs: RuntimeBuildInputs,
 ) -> (DrmRuntime, Display<KylverState>, ListeningSocket, String) {
     let lock_policy = DrmLockPowerPolicy::load_default();
     let power_button_action = load_power_button_action_default();
     let dpms = init_dpms_controller(&lock_policy, &inputs.initial_outputs.outputs);
-    let last_core_dpms_on = inputs.display_ctx.state.core.is_dpms_on();
+    inputs
+        .display_ctx
+        .state
+        .dispatch(kylver_core::Action::SetLidPolicy(
+            lock_policy.lid_close_action,
+        ));
+    inputs
+        .display_ctx
+        .state
+        .dispatch(kylver_core::Action::SetPowerSessionActive(true));
     let mut gpus = inputs.hw.dev.gpus;
     attach_drm_notifier_tokens(&mut gpus, inputs.drm_notifier_tokens);
 
@@ -804,14 +813,13 @@ fn build_and_prime_drm_runtime(
         dpms,
         lock_policy,
         power_button_action,
-        last_core_dpms_on,
+        suspend_barrier_deadline: None,
         locked_frame_submitted: false,
         consumed_ssd_buttons: HashSet::new(),
         session_active: true,
         last_inactive_frame_cb: Instant::now(),
         vt_switch_hdr_recovery_deadline: None,
         last_empty_output_reprobe: None,
-        clamshell_disabled_outputs: HashSet::new(),
         surface_feedback_cache: HashMap::new(),
     };
     prime_drm_runtime(&mut rt, inputs.signal_watcher);

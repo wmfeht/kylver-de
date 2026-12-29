@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Context;
-use kylver_core::{DpmsMode, OutputId, Size};
+use kylver_core::{OutputId, Size};
 use kylver_gpu::{
     BackdropBlurPipeline, DirectScanoutStats, OutputTransform, OverlayPlaneCaps, PanelId,
     ScanoutCpuFallback, ScanoutSwapchain, TearingPolicy, VulkanHostContext,
@@ -33,10 +33,7 @@ use super::{
     cursor_hw::{DrmHardwareCursor, DrmHardwareCursorConfig},
     cursor_plan::DrmCursorPlaneAtomicProps,
     cursor_sync::sync_all_hw_cursors,
-    dpms_lid::{
-        disable_internal_panels_for_clamshell, has_enabled_external_display, power_off_drm_slots,
-        restore_clamshell_disabled_panels, sync_core_dpms_mode,
-    },
+    dpms_lid::reconcile_power_state,
     formats::{
         collect_primary_plane_formats, extract_overlay_planes, log_selected_scanout_config,
         negotiate_scanout_format, negotiate_scanout_format_for_hdr,
@@ -67,7 +64,7 @@ use super::{
 use crate::{
     backend::damage::OutputDamageTracker,
     ctm::DrmCtmController,
-    dpms::{DrmConnectorDpms, OutputPowerState, should_keep_internal_clamshell_off},
+    dpms::{DrmConnectorDpms, OutputPowerState},
     edid::EdidHdrCapabilities,
     frame_scheduling::OutputFrameScheduler,
     monitors::MonitorConfigStore,
@@ -523,7 +520,7 @@ pub(super) fn classify_disabled_slot_reconcile_action(
 pub(super) fn reconcile_drm_outputs(rt: &mut DrmRuntime, force_probe: bool) {
     let nodes = rt.active_gpu_nodes();
     for gpu_node in nodes {
-        reconcile_drm_outputs_inner(rt, gpu_node, force_probe, false);
+        reconcile_drm_outputs_inner(rt, gpu_node, force_probe);
     }
 }
 
@@ -532,22 +529,10 @@ pub(super) fn reconcile_drm_outputs_for_gpu(
     gpu_node: DrmNode,
     force_probe: bool,
 ) {
-    reconcile_drm_outputs_inner(rt, gpu_node, force_probe, false);
+    reconcile_drm_outputs_inner(rt, gpu_node, force_probe);
 }
 
-pub(super) fn reconcile_drm_outputs_for_resume(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
-    let nodes = rt.active_gpu_nodes();
-    for gpu_node in nodes {
-        reconcile_drm_outputs_inner(rt, gpu_node, true, preserve_dpms_off);
-    }
-}
-
-fn reconcile_drm_outputs_inner(
-    rt: &mut DrmRuntime,
-    gpu_node: DrmNode,
-    force_probe: bool,
-    preserve_dpms_off: bool,
-) {
+fn reconcile_drm_outputs_inner(rt: &mut DrmRuntime, gpu_node: DrmNode, force_probe: bool) {
     let pci_slot = rt.gpu_meta(gpu_node).and_then(|m| m.pci_bus_id.clone());
     let discovered = {
         let Some(gpu) = rt.gpu_active(gpu_node) else {
@@ -591,7 +576,7 @@ fn reconcile_drm_outputs_inner(
         &allocated_map,
     ));
     disambiguate_all_connected_output_names(rt);
-    finalize_reconciled_outputs(rt, &activated_slot_ids, preserve_dpms_off);
+    finalize_reconciled_outputs(rt, &activated_slot_ids);
 }
 
 fn compute_reconcile_crtc_allocations(
@@ -1454,23 +1439,16 @@ fn finalize_rescued_slot_registry(
     reload_slot_calibration(rt, slot_id);
 }
 
-fn finalize_reconciled_outputs(
-    rt: &mut DrmRuntime,
-    activated_slot_ids: &[OutputId],
-    preserve_dpms_off: bool,
-) {
+fn finalize_reconciled_outputs(rt: &mut DrmRuntime, activated_slot_ids: &[OutputId]) {
     if !rt.outputs.is_empty() {
         rt.last_empty_output_reprobe = None;
     }
     sync_reconciled_slot_dpms_and_mirrors(rt);
-    apply_reconciled_clamshell_policy(rt, preserve_dpms_off);
-    power_on_non_suppressed_reconciled_slots(rt, activated_slot_ids, preserve_dpms_off);
-    if !preserve_dpms_off
-        && !activated_slot_ids.is_empty()
-        && rt.outputs.values().any(DrmOutputSlot::is_active)
-        && !rt.state.core.is_dpms_on()
-    {
-        sync_core_dpms_mode(rt, DpmsMode::On);
+    if rt.session_active {
+        let _ = reconcile_power_state(rt, Instant::now());
+        for &output_id in activated_slot_ids {
+            power_on_reconciled_slot(rt, output_id);
+        }
     }
     refresh_drm_validator_snapshot(rt);
     rt.state.pointer_location = rt.state.clamp_pointer(rt.state.pointer_location);
@@ -1511,31 +1489,6 @@ fn power_on_reconciled_slot(rt: &mut DrmRuntime, output_id: OutputId) {
     }
 }
 
-fn power_on_non_suppressed_reconciled_slots(
-    rt: &mut DrmRuntime,
-    activated_slot_ids: &[OutputId],
-    preserve_dpms_off: bool,
-) {
-    if preserve_dpms_off {
-        let now = Instant::now();
-        for &output_id in activated_slot_ids {
-            if let Some(slot) = rt.outputs.get_mut(&output_id) {
-                slot.dpms_off = true;
-                slot.needs_redraw = false;
-                rt.dpms
-                    .mark_output_state(&slot.name, OutputPowerState::Off, now);
-            }
-        }
-        return;
-    }
-    if !rt.session_active {
-        return;
-    }
-    for &output_id in activated_slot_ids {
-        power_on_reconciled_slot(rt, output_id);
-    }
-}
-
 fn sync_reconciled_slot_dpms_and_mirrors(rt: &mut DrmRuntime) {
     let mut unmirrored_hdr_ids: Vec<(OutputId, bool)> = Vec::new();
     for (&output_id, slot) in &mut rt.outputs {
@@ -1562,23 +1515,6 @@ fn sync_reconciled_slot_dpms_and_mirrors(rt: &mut DrmRuntime) {
     }
     for (output_id, hdr_enabled) in unmirrored_hdr_ids {
         rt.state.set_output_hdr_active(output_id, hdr_enabled);
-    }
-}
-
-fn apply_reconciled_clamshell_policy(rt: &mut DrmRuntime, preserve_dpms_off: bool) {
-    if preserve_dpms_off || !rt.session_active {
-        return;
-    }
-    let has_external = has_enabled_external_display(rt);
-    if should_keep_internal_clamshell_off(
-        rt.dpms.is_lid_closed(),
-        rt.lock_policy.lid_close_action,
-        has_external,
-    ) {
-        let _ = power_off_drm_slots(rt, true, None, Instant::now());
-        disable_internal_panels_for_clamshell(rt);
-    } else if !rt.dpms.is_lid_closed() || !has_external {
-        restore_clamshell_disabled_panels(rt);
     }
 }
 

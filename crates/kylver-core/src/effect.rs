@@ -61,6 +61,8 @@ pub enum Effect {
     ApplyDpms {
         powered: bool,
     },
+    ArmWakeKeySwallow,
+    RequestSuspend,
     CycleKeyboardLayout {
         delta: i32,
     },

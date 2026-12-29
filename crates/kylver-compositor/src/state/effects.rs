@@ -553,11 +553,7 @@ impl KylverState {
     }
 
     fn execute_apply_dpms(&mut self, powered: bool) {
-        let target_output = self.pending_dpms_target_output.take();
-        self.pending_dpms_apply = Some((powered, target_output.clone()));
-        if let Some(ref output_name) = target_output {
-            self.broadcast_dpms_if_changed(output_name, powered);
-        } else {
+        if !self.suppress_dpms_broadcast {
             let output_names: Vec<String> = self
                 .outputs
                 .iter()
@@ -574,7 +570,6 @@ impl KylverState {
         }
         debug!(
             powered,
-            target_output = ?target_output,
             "applied Effect::ApplyDpms and synced v4 dpms_changed"
         );
         self.needs_redraw = true;
@@ -779,6 +774,12 @@ impl KylverState {
                 self.needs_redraw = true;
             }
             Effect::ApplyDpms { powered } => self.execute_apply_dpms(powered),
+            Effect::ArmWakeKeySwallow => {
+                self.pending_wake_key_swallow = true;
+            }
+            Effect::RequestSuspend => {
+                self.pending_suspend_request = true;
+            }
             Effect::CycleKeyboardLayout { delta } => {
                 let snap = self.cycle_keyboard_layout(delta);
                 debug!(
@@ -887,6 +888,8 @@ impl KylverState {
             | Effect::LockSession
             | Effect::RespawnBuiltInLocker
             | Effect::ApplyDpms { .. }
+            | Effect::ArmWakeKeySwallow
+            | Effect::RequestSuspend
             | Effect::CycleKeyboardLayout { .. }
             | Effect::SetKeyboardLayoutIndex(_)) => {
                 self.execute_session_or_capture_effect(effect);
