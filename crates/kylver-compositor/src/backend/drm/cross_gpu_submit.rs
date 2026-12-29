@@ -24,13 +24,17 @@ use super::{
         CrossGpuWaitTarget, recover_secondary_gpu_device_lost, select_cross_gpu_wait_target,
     },
     explicit_sync::{
-        attach_release_sync_fd_to_clients, collect_composited_explicit_sync_points_for_output,
-        prepare_composited_acquire_waits, signal_all_client_releases,
+        attach_release_sync_fd_to_clients, collect_composited_sync_batch_for_output,
+        signal_all_client_releases,
     },
     gpu_state::DrmGpuSlot,
     hdr::commit::{
         UnifiedModesetCommitParams, UnifiedModesetError, UnifiedModesetFailureAction,
         handle_unified_modeset_failure, submit_unified_modeset_commit,
+    },
+    implicit_sync::{
+        CompositedSyncBatch, attach_release_sync_fd_to_implicit_dmabufs,
+        prepare_batch_acquire_waits,
     },
     render::CompositedRenderContext,
     render_composited::{
@@ -188,9 +192,9 @@ pub(super) fn execute_target_scene_pass(
 fn prepare_gpu_blit_sync_handles(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
-    client_syncs: &[SurfaceSyncPoints],
+    sync_batch: &CompositedSyncBatch,
 ) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
-    let (mut acquire_waits, release_signal) = match prepare_sync_handles(rt, client_syncs) {
+    let (mut acquire_waits, release_signal) = match prepare_sync_handles(rt, sync_batch) {
         Ok(handles) => handles,
         Err(err) => {
             super::cross_gpu::cancel_pending_foreign_acquire_waits(
@@ -221,12 +225,12 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
     )?;
 
     let scene_output_id = slot.mirror_of.unwrap_or(slot.output_id);
-    let client_syncs = collect_composited_explicit_sync_points_for_output(
+    let sync_batch = collect_composited_sync_batch_for_output(
         &rt.state,
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (acquire_waits, release_signal) = prepare_gpu_blit_sync_handles(rt, slot, &client_syncs)?;
+    let (acquire_waits, release_signal) = prepare_gpu_blit_sync_handles(rt, slot, &sync_batch)?;
 
     let rendered = render_scene_into_staging_slot(
         rt,
@@ -235,7 +239,7 @@ pub(super) fn render_gpu_blit_cross_gpu_frame(
         StagingRenderArgs {
             staging_idx: lease.slot_index,
             output_u32,
-            client_syncs,
+            sync_batch,
             acquire_waits,
             release_signal,
             wait_d_done_fd: lease.wait_d_done_fd,
@@ -409,7 +413,7 @@ fn damage_rects_from_plan(plan: Option<&OutputFrameDamagePlan>) -> Vec<TransferR
 pub(super) struct StagingRenderArgs {
     pub(super) staging_idx: usize,
     pub(super) output_u32: (u32, u32),
-    pub(super) client_syncs: Vec<SurfaceSyncPoints>,
+    pub(super) sync_batch: CompositedSyncBatch,
     pub(super) acquire_waits: Vec<AcquireSyncHandle>,
     pub(super) release_signal: Option<ReleaseSyncHandle>,
     pub(super) wait_d_done_fd: Option<OwnedFd>,
@@ -475,7 +479,7 @@ fn submit_staging_acquire_barrier(
             );
             if let Err(err) = res {
                 cancel_staging_sync_handles(rt, args);
-                signal_all_client_releases(&args.client_syncs);
+                signal_all_client_releases(&args.sync_batch.explicit);
                 return Err(match err {
                     GpuError::DeviceLost => CompositedFrameError::DeviceLost,
                     other => CompositedFrameError::RetryLater(format!(
@@ -506,7 +510,7 @@ pub(super) fn render_scene_into_staging_slot(
         .map(|s| s.encode_acquire_on_render(rt.panel_host.context()))
     else {
         cancel_staging_sync_handles(rt, &mut args);
-        signal_all_client_releases(&args.client_syncs);
+        signal_all_client_releases(&args.sync_batch.explicit);
         return Err(CompositedFrameError::FallbackToCpu(
             "staging slot missing after acquire".to_owned(),
         ));
@@ -529,14 +533,14 @@ pub(super) fn render_scene_into_staging_slot(
         rt,
         rel_cmd,
         (args.release_signal, sync_outcome),
-        &args.client_syncs,
+        &args.sync_batch.explicit,
     )?;
     if let Some(s) = slot.cross_gpu.staging_ring.slot_mut(args.staging_idx) {
         s.mark_contents_defined();
     }
     let frame_damage = damage_rects_from_plan(damage_plan.as_ref());
     Ok(StagingRenderOutput {
-        r_done_fd: extract_r_done_fd(rt, r_done_outcome, args.client_syncs),
+        r_done_fd: extract_r_done_fd(rt, r_done_outcome, args.sync_batch),
         damage_plan,
         frame_damage,
     })
@@ -550,7 +554,7 @@ fn run_staging_scene_pass(
 ) -> Result<(StageBExplicitSyncOutcome, Option<OutputFrameDamagePlan>), CompositedFrameError> {
     let include_cursor = slot_include_software_cursor(slot, ctx.pointer_on_this_output);
     let Some(staging_slot) = slot.cross_gpu.staging_ring.slot(args.staging_idx) else {
-        signal_all_client_releases(&args.client_syncs);
+        signal_all_client_releases(&args.sync_batch.explicit);
         return Err(CompositedFrameError::FallbackToCpu(
             "staging slot missing during render".to_owned(),
         ));
@@ -571,7 +575,7 @@ fn run_staging_scene_pass(
         target_source_key: None,
     };
     let req = PassRequest {
-        client_syncs: &args.client_syncs,
+        client_syncs: &args.sync_batch.explicit,
         waits: std::mem::take(&mut args.acquire_waits),
         signal: None,
         label: "staging scene render",
@@ -749,10 +753,10 @@ fn handle_display_copy_result(
 
 pub(super) fn prepare_sync_handles(
     rt: &mut DrmRuntime,
-    client_syncs: &[SurfaceSyncPoints],
+    sync_batch: &CompositedSyncBatch,
 ) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
-    let acquire_waits = match prepare_composited_acquire_waits(&mut rt.explicit_sync, client_syncs)
-    {
+    let client_syncs = &sync_batch.explicit;
+    let acquire_waits = match prepare_batch_acquire_waits(&mut rt.explicit_sync, sync_batch) {
         Ok(waits) => waits,
         Err(GpuError::DeviceLost) => {
             signal_all_client_releases(client_syncs);
@@ -779,8 +783,12 @@ pub(super) fn prepare_sync_handles(
 pub(super) fn extract_r_done_fd(
     rt: &mut DrmRuntime,
     sync_outcome: StageBExplicitSyncOutcome,
-    client_syncs: Vec<SurfaceSyncPoints>,
+    sync_batch: CompositedSyncBatch,
 ) -> Option<OwnedFd> {
+    let CompositedSyncBatch {
+        explicit: client_syncs,
+        implicit: implicit_dmabufs,
+    } = sync_batch;
     match sync_outcome {
         StageBExplicitSyncOutcome::SyncFd(master_fd) => {
             attach_release_sync_fd_to_clients(
@@ -788,10 +796,28 @@ pub(super) fn extract_r_done_fd(
                 client_syncs,
                 &master_fd,
             );
+            attach_release_sync_fd_to_implicit_dmabufs(
+                &rt.loop_handle,
+                &mut rt.pending_release_syncs,
+                implicit_dmabufs,
+                &master_fd,
+            );
             Some(master_fd)
         }
-        StageBExplicitSyncOutcome::AlreadySignaled | StageBExplicitSyncOutcome::NotSignaled => {
+        StageBExplicitSyncOutcome::AlreadySignaled => {
             signal_all_client_releases(&client_syncs);
+            drop(implicit_dmabufs);
+            None
+        }
+        StageBExplicitSyncOutcome::NotSignaled => {
+            if !implicit_dmabufs.is_empty() {
+                let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                });
+            }
+            signal_all_client_releases(&client_syncs);
+            drop(implicit_dmabufs);
             None
         }
     }

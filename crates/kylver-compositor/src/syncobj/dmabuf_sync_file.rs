@@ -117,6 +117,18 @@ fn sys_fd_identity(fd: BorrowedFd<'_>) -> Option<(u64, u64)> {
     Some((stat.st_dev, stat.st_ino))
 }
 
+fn retry_eintr(mut call: impl FnMut() -> c_int) -> io::Result<()> {
+    loop {
+        if call() >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
+    }
+}
+
 #[expect(
     unsafe_code,
     reason = "DMA_BUF_IOCTL_EXPORT_SYNC_FILE requires unsafe libc::ioctl and OwnedFd::from_raw_fd for the returned sync_file fd"
@@ -128,16 +140,13 @@ fn sys_export_dmabuf_sync_file(
     let mut req = DmaBufSyncFile { flags, fd: -1 };
     // SAFETY: `dmabuf_fd` is a valid borrowed descriptor and `req` matches the kernel ABI for
     // `struct dma_buf_export_sync_file` on stack for the duration of the ioctl.
-    let rc = unsafe {
+    retry_eintr(|| unsafe {
         libc::ioctl(
             dmabuf_fd.as_raw_fd(),
             DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
             &mut req,
         )
-    };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    })?;
     classify_exported_fd(req.fd)
 }
 
@@ -174,11 +183,9 @@ fn sys_import_dmabuf_sync_file(
     };
     // SAFETY: `dmabuf_fd` and `sync_fd` are valid borrowed descriptors; `IMPORT_SYNC_FILE` only
     // reads `req` without taking ownership of `sync_fd`.
-    let rc = unsafe { libc::ioctl(dmabuf_fd.as_raw_fd(), DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &req) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    retry_eintr(|| unsafe {
+        libc::ioctl(dmabuf_fd.as_raw_fd(), DMA_BUF_IOCTL_IMPORT_SYNC_FILE, &req)
+    })
 }
 
 #[expect(
@@ -198,10 +205,7 @@ fn sys_merge_sync_files(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> io::Result<Owne
     };
     // SAFETY: `a` and `b` are valid borrowed descriptors and `req` matches the kernel ABI for
     // `struct sync_merge_data` on stack for the duration of the ioctl.
-    let rc = unsafe { libc::ioctl(a.as_raw_fd(), SYNC_IOC_MERGE, &mut req) };
-    if rc < 0 {
-        return Err(io::Error::last_os_error());
-    }
+    retry_eintr(|| unsafe { libc::ioctl(a.as_raw_fd(), SYNC_IOC_MERGE, &mut req) })?;
     if req.fence < 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -243,7 +247,10 @@ fn export_planes_with_ops(
             Ok(opt) => opt,
             Err(err) if is_sync_file_ioctl_unsupported(&err) => {
                 warn_export_unsupported_once(&err);
-                return Ok(DmabufSyncFileExport::Unsupported);
+                return Ok(merged.map_or(
+                    DmabufSyncFileExport::Unsupported,
+                    DmabufSyncFileExport::SyncFile,
+                ));
             }
             Err(err) => return Err(err),
         };
@@ -256,10 +263,10 @@ fn export_planes_with_ops(
         };
     }
 
-    Ok(match merged {
-        Some(fd) => DmabufSyncFileExport::SyncFile(fd),
-        None => DmabufSyncFileExport::Signaled,
-    })
+    Ok(merged.map_or(
+        DmabufSyncFileExport::Signaled,
+        DmabufSyncFileExport::SyncFile,
+    ))
 }
 
 fn import_planes_with_ops(
@@ -552,6 +559,63 @@ mod tests {
             .expect("deduplicated import")
         );
         assert_eq!(ops.imported_calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn export_preserves_prior_fence_when_later_plane_returns_unsupported() {
+        let p0 = dummy_fd();
+        let p1 = dummy_fd();
+
+        for errno in [libc::ENOTTY, libc::ENOSYS] {
+            let mut ops = MockSyncFileOps::new();
+            ops.identities.insert(p0.as_raw_fd(), Some((3, 1)));
+            ops.identities.insert(p1.as_raw_fd(), Some((3, 2)));
+            ops.export_results
+                .borrow_mut()
+                .push_back(Ok(Some(dummy_fd())));
+            ops.export_results
+                .borrow_mut()
+                .push_back(Err(io::Error::from_raw_os_error(errno)));
+
+            let res = export_planes_with_ops(&ops, &[p0.as_fd(), p1.as_fd()], DMA_BUF_SYNC_READ)
+                .expect("later unsupported plane must preserve earlier fence");
+            assert!(matches!(res, DmabufSyncFileExport::SyncFile(_)));
+            assert_eq!(*ops.merge_calls.borrow(), 0);
+        }
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "simulating EINTR/EINVAL errno in unit test requires unsafe libc::__errno_location"
+    )]
+    fn set_test_errno(errno: c_int) {
+        // SAFETY: libc::__errno_location returns a valid thread-local mutable pointer on Linux.
+        let ptr = unsafe { libc::__errno_location() };
+        // SAFETY: `ptr` points to this thread's writable `c_int` errno slot.
+        unsafe { *ptr = errno };
+    }
+
+    #[test]
+    fn retry_eintr_retries_until_success_or_non_eintr_error() {
+        let mut attempts = 0_usize;
+        retry_eintr(|| {
+            attempts += 1;
+            if attempts < 3 {
+                set_test_errno(libc::EINTR);
+                -1
+            } else {
+                0
+            }
+        })
+        .expect("should retry EINTR and succeed");
+        assert_eq!(attempts, 3);
+
+        let err = retry_eintr(|| {
+            set_test_errno(libc::EINVAL);
+            -1
+        })
+        .expect_err("non-EINTR must return error immediately");
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
     }
 
     #[test]

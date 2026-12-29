@@ -22,10 +22,9 @@ use super::{
         extract_r_done_fd, prepare_sync_handles, render_scene_into_staging_slot,
         submit_cross_gpu_display_flip,
     },
-    explicit_sync::{
-        collect_composited_explicit_sync_points_for_output, signal_all_client_releases,
-    },
+    explicit_sync::{collect_composited_sync_batch_for_output, signal_all_client_releases},
     formats::smithay_dmabuf_from_exported,
+    implicit_sync::CompositedSyncBatch,
     render::CompositedRenderContext,
     render_composited::{
         acquire_gbm_slot_and_fb, build_slot_render_target_spec_with_swap_rb,
@@ -55,9 +54,9 @@ pub(super) fn render_zero_copy_cross_gpu_frame(
 fn prepare_zero_copy_sync_handles(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
-    client_syncs: &[SurfaceSyncPoints],
+    sync_batch: &CompositedSyncBatch,
 ) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
-    let (mut acquire_waits, release_signal) = match prepare_sync_handles(rt, client_syncs) {
+    let (mut acquire_waits, release_signal) = match prepare_sync_handles(rt, sync_batch) {
         Ok(handles) => handles,
         Err(err) => {
             super::cross_gpu::cancel_pending_foreign_acquire_waits(
@@ -81,12 +80,12 @@ fn render_zero_copy_display_allocated_frame(
     import_zero_copy_slot(rt, slot, &gbm_slot, slot_key)?;
 
     let scene_output_id = slot.mirror_of.unwrap_or(slot.output_id);
-    let client_syncs = collect_composited_explicit_sync_points_for_output(
+    let sync_batch = collect_composited_sync_batch_for_output(
         &rt.state,
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (acquire_waits, release_signal) = prepare_zero_copy_sync_handles(rt, slot, &client_syncs)?;
+    let (acquire_waits, release_signal) = prepare_zero_copy_sync_handles(rt, slot, &sync_batch)?;
     let (sync_outcome, damage_plan) = run_zero_copy_scene_pass(
         rt,
         slot,
@@ -94,12 +93,12 @@ fn render_zero_copy_display_allocated_frame(
         ZeroCopyPassArgs {
             slot_key,
             output_u32,
-            client_syncs: &client_syncs,
+            client_syncs: &sync_batch.explicit,
             acquire_waits,
             release_signal,
         },
     )?;
-    let r_done_fd = extract_r_done_fd(rt, sync_outcome, client_syncs);
+    let r_done_fd = extract_r_done_fd(rt, sync_outcome, sync_batch);
     super::foreign_surface_sync::flush_pending_foreign_r_done(rt, slot, r_done_fd.as_ref());
     submit_cross_gpu_display_flip(
         rt,
@@ -219,12 +218,12 @@ fn render_zero_copy_render_allocated_frame(
         ((output_u32, render_fourcc), busy_keys),
     )?;
     let scene_output_id = slot.mirror_of.unwrap_or(slot.output_id);
-    let client_syncs = collect_composited_explicit_sync_points_for_output(
+    let sync_batch = collect_composited_sync_batch_for_output(
         &rt.state,
         scene_output_id,
         ctx.pointer_on_this_output,
     );
-    let (acquire_waits, release_signal) = prepare_zero_copy_sync_handles(rt, slot, &client_syncs)?;
+    let (acquire_waits, release_signal) = prepare_zero_copy_sync_handles(rt, slot, &sync_batch)?;
     let mut rendered = render_scene_into_staging_slot(
         rt,
         slot,
@@ -232,7 +231,7 @@ fn render_zero_copy_render_allocated_frame(
         StagingRenderArgs {
             staging_idx: lease.slot_index,
             output_u32,
-            client_syncs,
+            sync_batch,
             acquire_waits,
             release_signal,
             wait_d_done_fd: lease.wait_d_done_fd,

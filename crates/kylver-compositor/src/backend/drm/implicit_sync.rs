@@ -113,11 +113,17 @@ pub(super) fn append_implicit_dmabuf_acquire_waits(
         match explicit_sync.import_acquire_sync_fd(acquire_fd) {
             Ok(handle) if !handle.is_noop() => waits.push(handle),
             Ok(_) => {}
-            Err(err) => {
+            Err(GpuError::DeviceLost) => {
                 for handle in waits.drain(..) {
                     explicit_sync.cancel_acquire(handle);
                 }
-                return Err(err);
+                return Err(GpuError::DeviceLost);
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to import implicit DMA-BUF acquire sync_file; skipping surface wait"
+                );
             }
         }
     }
@@ -137,10 +143,20 @@ fn hold_until_sync_fd_signals<D: 'static, T: Send + 'static>(
                 error = %err,
                 "failed to dup release SYNC_FD for implicit DMA-BUF fallback; polling before release"
             );
-            let _ = poll_fd_ready(
+            match poll_fd_ready(
                 master_fd.as_fd(),
                 Some(IMPLICIT_RELEASE_DUP_FALLBACK_WAIT_MS),
-            );
+            ) {
+                Ok(true) => {}
+                Ok(false) => warn!(
+                    timeout_ms = IMPLICIT_RELEASE_DUP_FALLBACK_WAIT_MS,
+                    "timed out polling release SYNC_FD after dup failure; releasing deferred buffer(s)"
+                ),
+                Err(poll_err) => warn!(
+                    error = %poll_err,
+                    "error polling release SYNC_FD after dup failure; releasing deferred buffer(s)"
+                ),
+            }
             drop(held);
             return;
         }
@@ -168,32 +184,31 @@ pub(super) fn attach_release_sync_fd_to_implicit_dmabufs(
     implicit_dmabufs: Vec<ImplicitDmabufSync>,
     master_fd: &OwnedFd,
 ) {
-    for implicit in implicit_dmabufs {
+    let mut deferred = Vec::new();
+    let mut iter = implicit_dmabufs.into_iter();
+    while let Some(implicit) = iter.next() {
         let imported = {
             let plane_fds: Vec<_> = implicit.dmabuf.handles().collect();
             import_dmabuf_planes_sync_file(&plane_fds, master_fd.as_fd(), DMA_BUF_SYNC_READ)
         };
         match imported {
             Ok(true) => drop(implicit.held_buffer),
-            Ok(false) => hold_until_sync_fd_signals(
-                loop_handle,
-                pending_release_syncs,
-                implicit.held_buffer,
-                master_fd,
-            ),
+            Ok(false) => {
+                deferred.push(implicit.held_buffer);
+                deferred.extend(iter.map(|item| item.held_buffer));
+                break;
+            }
             Err(err) => {
                 warn!(
                     error = %err,
                     "failed to import read release sync_file into client DMA-BUF; holding wl_buffer.release until fence signals"
                 );
-                hold_until_sync_fd_signals(
-                    loop_handle,
-                    pending_release_syncs,
-                    implicit.held_buffer,
-                    master_fd,
-                );
+                deferred.push(implicit.held_buffer);
             }
         }
+    }
+    if !deferred.is_empty() {
+        hold_until_sync_fd_signals(loop_handle, pending_release_syncs, deferred, master_fd);
     }
 }
 
@@ -299,5 +314,32 @@ mod tests {
             "already-signaled sync_file must release immediately without registering calloop watch"
         );
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn hold_until_sync_fd_signals_batches_multiple_deferred_buffers_in_one_watch() {
+        let mut event_loop: EventLoop<'static, ()> = EventLoop::try_new().expect("calloop");
+        let mut queue = PendingReleaseSyncQueue::new();
+        let (read_fd, write_fd) = pipe().expect("create pipe");
+        let dropped_a = Arc::new(AtomicBool::new(false));
+        let dropped_b = Arc::new(AtomicBool::new(false));
+        let deferred = vec![
+            DropFlag(Arc::clone(&dropped_a)),
+            DropFlag(Arc::clone(&dropped_b)),
+        ];
+
+        hold_until_sync_fd_signals(&event_loop.handle(), &mut queue, deferred, &read_fd);
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut ())
+            .expect("dispatch before signal");
+        assert!(!dropped_a.load(Ordering::SeqCst));
+        assert!(!dropped_b.load(Ordering::SeqCst));
+
+        assert_eq!(rustix_write(&write_fd, &[1_u8]).expect("signal pipe"), 1);
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut ())
+            .expect("dispatch after signal");
+        assert!(dropped_a.load(Ordering::SeqCst));
+        assert!(dropped_b.load(Ordering::SeqCst));
     }
 }

@@ -713,6 +713,84 @@ struct DmabufCommitArgs {
     damage_plan: Option<OutputFrameDamagePlan>,
 }
 
+fn map_unified_modeset_error(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    err: UnifiedModesetError,
+) -> CompositedFrameError {
+    match err {
+        UnifiedModesetError::Detached => {
+            // Escape hatch left `slot.drm_surface = None`; `render_drm_output_frame` will run
+            // full detached-slot teardown without a redundant HDR->SDR revert.
+            CompositedFrameError::HdrRevertedToSdr
+        }
+        UnifiedModesetError::Busy => {
+            slot.damage_tracker.invalidate_full();
+            CompositedFrameError::Busy
+        }
+        UnifiedModesetError::Inactive => {
+            slot.damage_tracker.invalidate_full();
+            CompositedFrameError::Inactive
+        }
+        UnifiedModesetError::Failed(msg) => {
+            slot.damage_tracker.invalidate_full();
+            match handle_unified_modeset_failure(rt, slot, Instant::now()) {
+                UnifiedModesetFailureAction::Inactive => CompositedFrameError::Inactive,
+                UnifiedModesetFailureAction::RetryLater => CompositedFrameError::RetryLater(msg),
+                UnifiedModesetFailureAction::RevertHdrToSdr => {
+                    CompositedFrameError::HdrRevertedToSdr
+                }
+            }
+        }
+    }
+}
+
+fn submit_dmabuf_modeset_commit(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    ctx: CompositedRenderContext,
+    (args, primary_transform, feedbacks): (
+        DmabufCommitArgs,
+        smithay::utils::Transform,
+        PendingPresentationFeedbacks,
+    ),
+) -> Result<(), CompositedFrameError> {
+    wait_dmabuf_in_fence_before_modeset(rt, &slot.name, args.in_fence);
+    let outcome = submit_unified_modeset_commit(
+        rt,
+        slot,
+        UnifiedModesetCommitParams {
+            fb: args.fb_handle,
+            output_size: args.output_u32,
+            primary_transform,
+        },
+    )
+    .map_err(|err| map_unified_modeset_error(rt, slot, err))?;
+
+    record_composited_dmabuf_submitted(
+        rt,
+        slot,
+        ctx,
+        SubmittedDmabufFrame {
+            gbm_slot: args.gbm_slot,
+            feedbacks,
+            damage_clips_blob: None,
+            damage_plan: args.damage_plan,
+            cursor_failed: outcome.cursor_failed,
+        },
+    );
+    if outcome.rearmed_recovery {
+        slot.needs_redraw = true;
+        slot.first_frame = true;
+    } else {
+        slot.hdr_needs_modeset_commit = false;
+        if slot.desired_vrr(&rt.state) {
+            slot.needs_redraw = true;
+        }
+    }
+    Ok(())
+}
+
 fn submit_and_finalize_dmabuf_slot(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
@@ -735,68 +813,12 @@ fn submit_and_finalize_dmabuf_slot(
     );
 
     if slot.hdr_needs_modeset_commit {
-        wait_dmabuf_in_fence_before_modeset(rt, &slot.name, args.in_fence);
-        let outcome = match submit_unified_modeset_commit(
-            rt,
-            slot,
-            UnifiedModesetCommitParams {
-                fb: args.fb_handle,
-                output_size: args.output_u32,
-                primary_transform: primary_plan.kms_transform,
-            },
-        ) {
-            Ok(outcome) => outcome,
-            Err(UnifiedModesetError::Detached) => {
-                // Escape hatch left `slot.drm_surface = None`; `render_drm_output_frame` will run
-                // full detached-slot teardown without a redundant HDR->SDR revert.
-                return Err(CompositedFrameError::HdrRevertedToSdr);
-            }
-            Err(UnifiedModesetError::Busy) => {
-                slot.damage_tracker.invalidate_full();
-                return Err(CompositedFrameError::Busy);
-            }
-            Err(UnifiedModesetError::Inactive) => {
-                slot.damage_tracker.invalidate_full();
-                return Err(CompositedFrameError::Inactive);
-            }
-            Err(UnifiedModesetError::Failed(msg)) => {
-                slot.damage_tracker.invalidate_full();
-                return Err(
-                    match handle_unified_modeset_failure(rt, slot, Instant::now()) {
-                        UnifiedModesetFailureAction::Inactive => CompositedFrameError::Inactive,
-                        UnifiedModesetFailureAction::RetryLater => {
-                            CompositedFrameError::RetryLater(msg)
-                        }
-                        UnifiedModesetFailureAction::RevertHdrToSdr => {
-                            CompositedFrameError::HdrRevertedToSdr
-                        }
-                    },
-                );
-            }
-        };
-
-        record_composited_dmabuf_submitted(
+        return submit_dmabuf_modeset_commit(
             rt,
             slot,
             ctx,
-            SubmittedDmabufFrame {
-                gbm_slot: args.gbm_slot,
-                feedbacks,
-                damage_clips_blob: None,
-                damage_plan: args.damage_plan,
-                cursor_failed: outcome.cursor_failed,
-            },
+            (args, primary_plan.kms_transform, feedbacks),
         );
-        if outcome.rearmed_recovery {
-            slot.needs_redraw = true;
-            slot.first_frame = true;
-        } else {
-            slot.hdr_needs_modeset_commit = false;
-            if slot.desired_vrr(&rt.state) {
-                slot.needs_redraw = true;
-            }
-        }
-        return Ok(());
     }
 
     let Some(gpu) = rt.gpu_active(slot.gpu_node) else {

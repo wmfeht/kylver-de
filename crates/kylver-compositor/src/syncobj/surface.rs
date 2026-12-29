@@ -117,6 +117,10 @@ impl StoredSurfaceSyncPoints {
         self.owns_release = false;
         (std::mem::take(&mut self.points), was_owned)
     }
+
+    const fn set_explicit_from_taken(&mut self, is_explicit: bool) {
+        self.commit_is_explicit = is_explicit;
+    }
 }
 
 impl Drop for StoredSurfaceSyncPoints {
@@ -300,6 +304,16 @@ pub fn take_release_point_preserving_acquire_from_states(
     }
 }
 
+fn record_explicit_flag(data_map: &smithay::utils::user_data::UserDataMap, is_explicit: bool) {
+    data_map.insert_if_missing_threadsafe(|| Mutex::new(StoredSurfaceSyncPoints::default()));
+    if let Some(slot) = data_map.get::<Mutex<StoredSurfaceSyncPoints>>() {
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.set_explicit_from_taken(is_explicit);
+    }
+}
+
 #[must_use]
 pub fn take_surface_sync_points_from_states(states: &SurfaceData) -> SurfaceSyncPoints {
     let from_cached = {
@@ -322,6 +336,7 @@ pub fn take_surface_sync_points_from_states(states: &SurfaceData) -> SurfaceSync
         .unwrap_or_default();
 
     if !from_cached.is_empty() {
+        record_explicit_flag(&states.data_map, from_cached.is_explicit());
         if snapshot_owned {
             signal_superseded(
                 from_snapshot.release_point,
@@ -397,6 +412,35 @@ mod tests {
         assert!(
             !stored.commit_is_explicit,
             "replacing with an implicit commit must clear commit_is_explicit"
+        );
+    }
+
+    #[test]
+    fn take_surface_sync_points_from_states_records_commit_is_explicit() {
+        use smithay::utils::user_data::UserDataMap;
+
+        let data_map = UserDataMap::new();
+        assert!(data_map.get::<Mutex<StoredSurfaceSyncPoints>>().is_none());
+
+        // Missing slot is created on demand and marked explicit when cached points are explicit.
+        record_explicit_flag(&data_map, true);
+        let stored = data_map
+            .get::<Mutex<StoredSurfaceSyncPoints>>()
+            .expect("slot must be inserted when missing");
+        assert!(
+            stored
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_is_explicit
+        );
+
+        // Taking non-explicit cached points clears commit_is_explicit.
+        record_explicit_flag(&data_map, false);
+        assert!(
+            !stored
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_is_explicit
         );
     }
 
