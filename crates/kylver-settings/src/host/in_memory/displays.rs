@@ -88,6 +88,9 @@ pub(in crate::host) fn show_display_identify(
         .display_identify
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(err) = g.fail_next.take() {
+        return Err(err);
+    }
     g.active = Some(request.clone());
     g.calls.push(Some(request.clone()));
     Ok(())

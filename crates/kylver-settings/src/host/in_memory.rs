@@ -96,6 +96,7 @@ use crate::host::DisplayIdentifyRequest;
 pub(super) struct DisplayIdentifyMockState {
     pub(super) calls: Vec<Option<DisplayIdentifyRequest>>,
     pub(super) active: Option<DisplayIdentifyRequest>,
+    pub(super) fail_next: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -236,6 +237,13 @@ impl InMemorySettingsHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .active
             .clone()
+    }
+
+    pub fn set_fail_next_display_identify(&self, err: Option<String>) {
+        self.display_identify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fail_next = err;
     }
 
     #[must_use]

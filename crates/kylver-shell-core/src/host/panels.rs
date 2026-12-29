@@ -185,12 +185,6 @@ impl<T: HostTransport> HostRuntime<T> {
                     error = %err,
                     "failed to rebind panel to target wl_output"
                 );
-                if let Some(out) = target_output {
-                    panel.scale = out.scale;
-                    panel.output = Some(out);
-                } else {
-                    panel.output = None;
-                }
                 false
             }
         }
@@ -207,24 +201,29 @@ impl<T: HostTransport> HostRuntime<T> {
         self.panels.insert(panel_id.to_owned(), panel);
     }
 
+    fn unpin_panel_output(&mut self, panel_id: &str) -> bool {
+        if !self
+            .panels
+            .get(panel_id)
+            .is_some_and(|p| p.output_global_name.is_some())
+        {
+            return true;
+        }
+        let Some(mut panel) = self.panels.remove(panel_id) else {
+            return true;
+        };
+        let rebound = self.rebind_panel_output(&mut panel, None, None);
+        self.panels.insert(panel_id.to_owned(), panel);
+        rebound
+    }
+
     pub(super) fn sync_panel_target_output(
         &mut self,
         panel_id: &str,
         target_connector: Option<&str>,
     ) -> bool {
         let Some(target_name) = target_connector else {
-            if self
-                .panels
-                .get(panel_id)
-                .is_some_and(|p| p.output_global_name.is_some())
-            {
-                let Some(mut panel) = self.panels.remove(panel_id) else {
-                    return true;
-                };
-                let _ = self.rebind_panel_output(&mut panel, None, None);
-                self.panels.insert(panel_id.to_owned(), panel);
-            }
-            return true;
+            return self.unpin_panel_output(panel_id);
         };
         let Some(target_output) = self
             .outputs
@@ -238,13 +237,14 @@ impl<T: HostTransport> HostRuntime<T> {
         let Some(mut panel) = self.panels.remove(panel_id) else {
             return false;
         };
-        if panel.output_global_name != Some(target_gid) {
-            let _ = self.rebind_panel_output(&mut panel, Some(target_gid), Some(target_output));
+        let rebound = if panel.output_global_name != Some(target_gid) {
+            self.rebind_panel_output(&mut panel, Some(target_gid), Some(target_output))
         } else {
             panel.scale = target_output.scale;
             panel.output = Some(target_output);
-        }
-        if let Some(out) = &panel.output {
+            true
+        };
+        if rebound && let Some(out) = &panel.output {
             let next_size = out.logical_size();
             panel.logical_size = next_size;
             let _ = guard_panel_call(panel_id, "set_viewport", || {
@@ -252,10 +252,11 @@ impl<T: HostTransport> HostRuntime<T> {
             });
         }
         self.panels.insert(panel_id.to_owned(), panel);
-        true
+        rebound
     }
 
-    fn clear_missing_panel_output(&mut self, panel_id: &str, missing: &str) -> Result<(), String> {
+    fn clear_missing_panel_output(&mut self, panel_id: &str, target: &str) -> Result<(), String> {
+        let known = self.outputs.values().any(|o| o.connector_name == target);
         if let Some(panel) = self.panels.get_mut(panel_id) {
             let _ = guard_panel_call(panel_id, "on_command(identify-clear)", || {
                 let _ = panel
@@ -268,7 +269,11 @@ impl<T: HostTransport> HostRuntime<T> {
         }
         self.set_panel_visibility(panel_id, false);
         let _ = self.sync_panel_target_output(panel_id, None);
-        Err(format!("unknown output `{missing}`"))
+        if known {
+            Err(format!("failed to bind panel to output `{target}`"))
+        } else {
+            Err(format!("unknown output `{target}`"))
+        }
     }
 
     pub(super) fn apply_panel_output_and_visibility(

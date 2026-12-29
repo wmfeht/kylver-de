@@ -86,3 +86,42 @@ fn identify_display_clears_on_disconnect_and_on_drop() {
     assert_eq!(host2.active_display_identify(), None);
     assert_eq!(state2.display_canvas_state.identify_target, None);
 }
+
+#[test]
+fn identify_display_clears_on_client_timeout_and_does_not_arm_on_ipc_error() {
+    use std::time::{Duration, Instant};
+
+    let host = Arc::new(InMemorySettingsHost::new());
+    let mut state = SettingsState::new(host.clone(), SettingsPage::Displays);
+
+    // Failed IPC must not leave identify_target active or arm the lease.
+    host.set_fail_next_display_identify(Some("shell offline".to_owned()));
+    state.identify_display("DP-1");
+    assert_eq!(state.display_canvas_state.identify_target, None);
+    assert_eq!(host.active_display_identify(), None);
+    let calls_before_drop = host.display_identify_calls().len();
+    drop(state);
+    assert_eq!(
+        host.display_identify_calls().len(),
+        calls_before_drop,
+        "failed show_display_identify must not arm a lease that clears on drop"
+    );
+
+    // Successful identify stays active before timeout and clears once expired.
+    let mut state2 = SettingsState::new(host.clone(), SettingsPage::Displays);
+    state2.identify_display("DP-1");
+    assert!(host.active_display_identify().is_some());
+    assert_eq!(
+        state2.display_canvas_state.identify_target.as_deref(),
+        Some("DP-1")
+    );
+    let started = Instant::now();
+    assert!(!state2.tick_display_identify_expiry(started + Duration::from_millis(2_000)));
+    assert_eq!(
+        state2.display_canvas_state.identify_target.as_deref(),
+        Some("DP-1")
+    );
+    assert!(state2.tick_display_identify_expiry(started + Duration::from_millis(4_010)));
+    assert_eq!(state2.display_canvas_state.identify_target, None);
+    assert_eq!(host.active_display_identify(), None);
+}

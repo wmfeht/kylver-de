@@ -94,6 +94,7 @@ impl SettingsState {
         if self.tick_display_revert_countdown(now) {
             changed = true;
         }
+        changed |= self.tick_display_identify_expiry(now);
 
         if self.is_recording_shortcut() && self.has_focused_text_input() {
             self.cancel_recording_keybind();

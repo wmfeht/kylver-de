@@ -280,10 +280,15 @@ impl<T: HostTransport> HostRuntime<T> {
         prefs: (Option<bool>, Option<String>),
     ) {
         let (desired_visible, desired_output) = prefs;
-        if desired_visible.is_some_and(|vis| vis != current) {
-            let _ = self.apply_panel_output_and_visibility(id, desired_visible, desired_output);
-        } else if desired_output.is_none() && id == crate::surface::OSD_HUD_SURFACE_ID {
-            let _ = self.sync_panel_target_output(id, None);
+        let unpin_osd = id == crate::surface::OSD_HUD_SURFACE_ID
+            && desired_output.is_none()
+            && self
+                .panels
+                .get(id)
+                .is_some_and(|p| p.output_global_name.is_some());
+        if desired_visible.is_some_and(|vis| vis != current) || unpin_osd {
+            let next_vis = desired_visible.or(Some(current));
+            let _ = self.apply_panel_output_and_visibility(id, next_vis, desired_output);
         }
     }
 

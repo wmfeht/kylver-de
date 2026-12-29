@@ -13,17 +13,30 @@ use crate::controls::{LogicalMonitorRect, reflow_outputs_after_resize};
 use crate::display_identity::display_identity_for;
 use crate::host::{DisplaysSnapshot, NightLightSettings, build_monitor_set_command};
 
+pub(crate) const DISPLAY_IDENTIFY_TIMEOUT: Duration = Duration::from_millis(4_000);
+
 #[derive(Default)]
 pub(crate) struct DisplayIdentifyLease {
     host: Option<std::sync::Arc<dyn crate::host::KylverSettingsHost>>,
+    expires_at: Option<Instant>,
 }
 
 impl DisplayIdentifyLease {
-    pub(crate) fn arm(&mut self, host: &std::sync::Arc<dyn crate::host::KylverSettingsHost>) {
+    pub(crate) fn arm(
+        &mut self,
+        host: &std::sync::Arc<dyn crate::host::KylverSettingsHost>,
+        now: Instant,
+    ) {
         self.host = Some(std::sync::Arc::clone(host));
+        self.expires_at = Some(now + DISPLAY_IDENTIFY_TIMEOUT);
+    }
+
+    pub(crate) fn is_expired(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|due| now >= due)
     }
 
     pub(crate) fn clear(&mut self) {
+        self.expires_at = None;
         if let Some(host) = self.host.take()
             && let Err(err) = host.clear_display_identify()
         {
@@ -195,14 +208,16 @@ impl SettingsState {
     }
 
     pub(crate) fn poll_displays(&mut self) -> bool {
+        let now = Instant::now();
+        let identify_expired = self.tick_display_identify_expiry(now);
         let prev_live = self.displays.outputs.clone();
         let mut next = self.host.load_displays();
         let had_error = self.drain_async_brightness_errors();
-        self.apply_brightness_holds(&mut next, Instant::now());
+        self.apply_brightness_holds(&mut next, now);
         if !had_error && next == self.displays {
             let revert_changed = self.sync_compositor_hdr_revert_state(&prev_live);
             let cal_changed = self.reconcile_calibration_with_live_outputs();
-            return revert_changed || cal_changed;
+            return identify_expired || revert_changed || cal_changed;
         }
         let had_unsaved_draft = self.display_draft_has_changes();
         self.displays = next;
@@ -472,11 +487,26 @@ impl SettingsState {
             output: identity.connector,
             detail,
         };
-        self.display_canvas_state.identify_target = Some(connector.to_owned());
-        self.hardware_ops.display_identify_lease.arm(&self.host);
-        if let Err(err) = self.host.show_display_identify(&request) {
-            tracing::debug!(error = %err, connector, "failed to show display identify overlay");
+        match self.host.show_display_identify(&request) {
+            Ok(()) => {
+                self.display_canvas_state.identify_target = Some(connector.to_owned());
+                self.hardware_ops
+                    .display_identify_lease
+                    .arm(&self.host, Instant::now());
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, connector, "failed to show display identify overlay");
+                self.clear_display_identify();
+            }
         }
+    }
+
+    pub(crate) fn tick_display_identify_expiry(&mut self, now: Instant) -> bool {
+        if self.hardware_ops.display_identify_lease.is_expired(now) {
+            self.clear_display_identify();
+            return true;
+        }
+        false
     }
 
     pub(crate) fn clear_display_identify(&mut self) {
