@@ -17,6 +17,21 @@ use crate::state::{NAV_GROUPS, NavEntry, SettingsPage, SettingsState};
 const RAIL_WIDTH: f32 = 250.0;
 const COMPACT_WINDOW_BREAKPOINT: f32 = 880.0;
 const WIDE_JUMPS_BREAKPOINT: f32 = 1040.0;
+pub const STANDARD_CONTENT_MAX_WIDTH: f32 = 900.0;
+pub const WIDE_CONTENT_MAX_WIDTH: f32 = 1180.0;
+
+#[must_use]
+pub fn page_content_max_width(state: &SettingsState) -> f32 {
+    match state.page {
+        SettingsPage::Displays | SettingsPage::Bar | SettingsPage::Audio => WIDE_CONTENT_MAX_WIDTH,
+        SettingsPage::Windows
+            if state.window_styles_ui.editor_open && state.search_query.text.trim().is_empty() =>
+        {
+            WIDE_CONTENT_MAX_WIDTH
+        }
+        _ => STANDARD_CONTENT_MAX_WIDTH,
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ChromeMode {
@@ -464,7 +479,10 @@ fn page_content(state: &SettingsState, chrome: ChromeMode, menu_layer: &mut Vec<
         64.0
     };
     let rail_w = if chrome.show_rail { RAIL_WIDTH } else { 0.0 };
-    let content_width = (chrome.window_width - rail_w - content_pad).max(240.0);
+    let max_width = page_content_max_width(state);
+    let content_width = (chrome.window_width - rail_w - content_pad)
+        .min(max_width)
+        .max(240.0);
     match state.page {
         SettingsPage::Appearance => pages::appearance::build(state, menu_layer),
         SettingsPage::AppSync => pages::app_sync::build(state, menu_layer),
@@ -662,17 +680,41 @@ fn config_error_actions(
     actions
 }
 
+struct CenteredColumnSpec {
+    max_width: f32,
+    h_pad: f32,
+    pt: f32,
+    pb: f32,
+}
+
+fn centered_column(inner: El, spec: CenteredColumnSpec) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .px(spec.h_pad)
+        .pt(spec.pt)
+        .pb(spec.pb)
+        .items_center()
+        .child(inner.max_w(spec.max_width))
+}
+
 fn page_body(state: &SettingsState, look: &KylverLook, content: Vec<El>, compact_pad: bool) -> El {
     let banners = build_banners(state, look);
-    col()
+    let inner = col()
         .key(format!("settings-page-body-{}", state.page.key()))
         .w_full()
         .min_w(0.0)
-        .px(if compact_pad { 20.0 } else { 32.0 })
-        .pt(24.0)
-        .pb(40.0)
         .children(banners)
-        .children(content)
+        .children(content);
+    centered_column(
+        inner,
+        CenteredColumnSpec {
+            max_width: page_content_max_width(state),
+            h_pad: if compact_pad { 20.0 } else { 32.0 },
+            pt: 24.0,
+            pb: 40.0,
+        },
+    )
 }
 
 struct SearchBodyData<'a> {
@@ -682,23 +724,35 @@ struct SearchBodyData<'a> {
 }
 
 fn search_body(state: &SettingsState, look: &KylverLook, data: SearchBodyData<'_>) -> El {
-    let body = col()
+    let inner = col()
         .key("settings-search-body")
         .w_full()
         .min_w(0.0)
-        .px(if data.compact { 16.0 } else { 24.0 })
-        .pt(if data.compact { 4.0 } else { 20.0 })
-        .pb(24.0)
         .children(build_banners(state, look));
-    if data.results.is_empty() {
-        return body.child(empty_search_state(state, look));
-    }
-    body.children(search_results::results_panel_for(
-        state,
-        look,
-        data.query,
-        data.results,
-    ))
+    let inner = if data.results.is_empty() {
+        inner.child(empty_search_state(state, look))
+    } else {
+        inner.children(search_results::results_panel_for(
+            state,
+            look,
+            data.query,
+            data.results,
+        ))
+    };
+    let (h_pad, pt) = if data.compact {
+        (16.0, 4.0)
+    } else {
+        (24.0, 20.0)
+    };
+    centered_column(
+        inner,
+        CenteredColumnSpec {
+            max_width: STANDARD_CONTENT_MAX_WIDTH,
+            h_pad,
+            pt,
+            pb: 24.0,
+        },
+    )
 }
 
 fn empty_search_state(state: &SettingsState, look: &KylverLook) -> El {
