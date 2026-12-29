@@ -450,7 +450,20 @@ impl SurfaceTarget<'_> {
 }
 
 fn mark_capture_damage(state: &mut KylverState, win_id: kylver_core::WindowId) {
-    if !state.core.is_locked() && state.image_capture.has_damage_tracking_sessions() {
+    if state.core.is_locked() {
+        return;
+    }
+    if state.capture.is_recording() {
+        state.capture.mark_recording_window_dirty(win_id);
+        if state.is_window_visible(win_id) {
+            if let Some(oid) = state.core.output_for_window(win_id) {
+                state.capture.mark_recording_output_dirty(oid);
+            } else {
+                state.capture.mark_recording_all_dirty();
+            }
+        }
+    }
+    if state.image_capture.has_damage_tracking_sessions() {
         state.image_capture.mark_window_dirty(win_id);
         if state.is_window_visible(win_id) {
             if let Some(out_name) = state

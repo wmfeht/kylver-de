@@ -17,6 +17,7 @@ mod barriers;
 mod capture;
 mod hdr_scene;
 mod panel;
+mod recording_ring;
 pub use barriers::{
     CaptureTargetContents, capture_dst_acquire_barrier, capture_dst_acquire_barrier_with_contents,
     capture_dst_release_barrier,
@@ -27,6 +28,7 @@ pub use hdr_scene::{
     ExportedHdrSceneSlot, HDR_SCENE_SLOT_FORMAT, encode_hdr_scene_acquire,
     encode_hdr_scene_release, record_hdr_scene_acquire, record_hdr_scene_release,
 };
+pub use recording_ring::{PackedRecordingRingPool, PackedRecordingRingSlot};
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 
 pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");

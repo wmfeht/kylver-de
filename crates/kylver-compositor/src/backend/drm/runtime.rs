@@ -853,6 +853,8 @@ pub struct DeferredGpuPin {
     sync_fd: std::os::fd::OwnedFd,
     _source_pin: Option<crate::image_capture::CaptureSourcePin>,
     _submission: Option<crate::image_capture::AsyncCaptureSubmission>,
+    _recording_planar_pin: Option<Arc<kylver_gpu::RecordingRingSlot>>,
+    _recording_packed_pin: Option<Arc<kylver_gpu::PackedRecordingRingSlot>>,
     #[cfg(test)]
     _test_guard: Option<Box<dyn std::any::Any>>,
 }
@@ -876,6 +878,31 @@ impl DeferredGpuPin {
             sync_fd,
             _source_pin: source_pin,
             _submission: Some(submission),
+            _recording_planar_pin: None,
+            _recording_packed_pin: None,
+            #[cfg(test)]
+            _test_guard: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn from_recording_pin(pin: crate::capture::RetiredRecordingPin) -> Self {
+        let output_id = pin
+            .source_pin
+            .as_ref()
+            .map(crate::image_capture::CaptureSourcePin::output_id);
+        let slot_key = pin
+            .source_pin
+            .as_ref()
+            .map(crate::image_capture::CaptureSourcePin::slot_key);
+        Self {
+            output_id,
+            slot_key,
+            sync_fd: pin.sync_fd,
+            _source_pin: pin.source_pin,
+            _submission: pin.submission,
+            _recording_planar_pin: pin.planar_pin,
+            _recording_packed_pin: pin.packed_pin,
             #[cfg(test)]
             _test_guard: None,
         }
@@ -894,6 +921,8 @@ impl DeferredGpuPin {
             sync_fd,
             _source_pin: None,
             _submission: None,
+            _recording_planar_pin: None,
+            _recording_packed_pin: None,
             _test_guard: Some(Box::new(guard)),
         }
     }
@@ -914,6 +943,8 @@ struct DeferredGpuPinEntry {
     token: Option<RegistrationToken>,
     _source_pin: Option<crate::image_capture::CaptureSourcePin>,
     _submission: Option<crate::image_capture::AsyncCaptureSubmission>,
+    _recording_planar_pin: Option<Arc<kylver_gpu::RecordingRingSlot>>,
+    _recording_packed_pin: Option<Arc<kylver_gpu::PackedRecordingRingSlot>>,
     #[cfg(test)]
     _test_guard: Option<Box<dyn std::any::Any>>,
 }
@@ -979,6 +1010,8 @@ impl DeferredGpuPinReleaser {
                         token: Some(token),
                         _source_pin: pin._source_pin,
                         _submission: pin._submission,
+                        _recording_planar_pin: pin._recording_planar_pin,
+                        _recording_packed_pin: pin._recording_packed_pin,
                         #[cfg(test)]
                         _test_guard: pin._test_guard,
                     },
@@ -999,6 +1032,8 @@ impl DeferredGpuPinReleaser {
                         token: None,
                         _source_pin: pin._source_pin,
                         _submission: pin._submission,
+                        _recording_planar_pin: pin._recording_planar_pin,
+                        _recording_packed_pin: pin._recording_packed_pin,
                         #[cfg(test)]
                         _test_guard: pin._test_guard,
                     },
@@ -1068,6 +1103,7 @@ pub(super) struct DrmRuntime {
     pub(super) dst_wait_tokens: HashMap<crate::image_capture::ImageCopyFrameId, RegistrationToken>,
     pub(super) async_dmabuf_tokens:
         HashMap<crate::image_capture::AsyncDmabufJobId, RegistrationToken>,
+    pub(super) recorder_ipc_token: Option<(u64, RegistrationToken)>,
     pub(super) outputs: BTreeMap<OutputId, DrmOutputSlot>,
     pub(super) explicit_sync: ExplicitSyncPool,
     pub(super) pending_release_syncs: PendingReleaseSyncQueue,
@@ -1112,6 +1148,12 @@ impl DrmRuntime {
         }
     }
 
+    pub(super) fn drain_retired_recording_pins(&mut self) {
+        for pin in self.state.capture.take_retired_recording_pins() {
+            self.defer_gpu_pin(DeferredGpuPin::from_recording_pin(pin));
+        }
+    }
+
     pub(super) fn poll_deferred_gpu_pins(&mut self) {
         if self.deferred_pin_releaser.is_empty() {
             return;
@@ -1130,6 +1172,11 @@ impl DrmRuntime {
         for (_, token) in self.async_dmabuf_tokens.drain() {
             self.loop_handle.remove(token);
         }
+        if let Some((_, token)) = self.recorder_ipc_token.take() {
+            self.loop_handle.remove(token);
+        }
+        let evicted = self.state.capture.reset_recording_for_gpu_lost();
+        self.scene.evict_recording_targets(&evicted);
         self.state
             .image_capture
             .fail_pending_async_dmabuf_for_gpu_lost();

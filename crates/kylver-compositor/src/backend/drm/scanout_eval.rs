@@ -198,6 +198,14 @@ fn push_capture_scanout_blocker(
         input.output_id,
         input.scene.has_frozen_frames(),
     );
+    let is_primary = input
+        .state
+        .primary_output()
+        .is_some_and(|p| p.id == input.output_id);
+    let has_recording = input
+        .state
+        .capture
+        .is_recording_output(input.output_id, is_primary);
     let has_image_copy_active = input
         .state
         .has_active_output_image_copy_captures_for_output(input.output_id);
@@ -220,7 +228,9 @@ fn push_capture_scanout_blocker(
             ) || tap_caps.secondary_reverse_copy_available)
     });
     let mode = classify_output_capture_scanout_mode(OutputCaptureScanoutInput {
-        has_capture_or_recording: has_non_tap_capture_blocker || has_image_copy_active,
+        has_capture_or_recording: has_non_tap_capture_blocker
+            || has_image_copy_active
+            || has_recording,
         is_output_or_fullscreen_window_target,
         has_non_tap_capture_blocker,
         primary_transform_is_normal: input.caps.transform == OutputTransform::Normal

@@ -44,6 +44,8 @@ mod render;
 mod render_composited;
 mod render_cpu;
 mod runtime;
+#[cfg(test)]
+pub(crate) use runtime::{DeferredGpuPin, DeferredGpuPinReleaser};
 mod scanout_eval;
 mod session_events;
 mod startup;

@@ -267,9 +267,13 @@ impl KylverState {
             match win_damage {
                 crate::image_capture::SessionDamage::Full => {
                     self.image_capture.mark_window_dirty(win_id);
+                    self.capture.mark_recording_window_dirty(win_id);
                 }
                 crate::image_capture::SessionDamage::Rects(ref rects) => {
                     self.image_capture.mark_window_damage_rects(win_id, rects);
+                    if !rects.is_empty() {
+                        self.capture.mark_recording_window_dirty(win_id);
+                    }
                 }
                 crate::image_capture::SessionDamage::None => {}
             }
@@ -277,14 +281,29 @@ impl KylverState {
                 return;
             }
             if let Some((out_name, out_rects)) = out_target {
+                let target_oid = self
+                    .outputs
+                    .iter()
+                    .find(|o| o.info.name == out_name)
+                    .map(|o| o.id);
                 match out_rects {
-                    Some(rects) => self
-                        .image_capture
-                        .mark_output_damage_rects(&out_name, &rects),
-                    None => self.image_capture.mark_output_dirty(&out_name),
+                    Some(rects) => {
+                        self.image_capture
+                            .mark_output_damage_rects(&out_name, &rects);
+                        if let Some(oid) = target_oid {
+                            self.capture.mark_recording_output_damage_rects(oid, &rects);
+                        }
+                    }
+                    None => {
+                        self.image_capture.mark_output_dirty(&out_name);
+                        if let Some(oid) = target_oid {
+                            self.capture.mark_recording_output_dirty(oid);
+                        }
+                    }
                 }
             } else {
                 self.image_capture.mark_all_outputs_dirty();
+                self.capture.mark_recording_all_dirty();
             }
             return;
         }
@@ -505,7 +524,7 @@ impl KylverState {
         self.track_commit_buffer_and_syncobj(surface, snap);
         let track_capture = snap.commit_info.visual_dirty
             && !self.core.is_locked()
-            && self.image_capture.has_damage_tracking_sessions();
+            && (self.image_capture.has_damage_tracking_sessions() || self.capture.is_recording());
         if track_capture {
             self.mark_commit_damage_for_capture(surface, owning_window, surface_visible);
         }

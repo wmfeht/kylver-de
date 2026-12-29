@@ -512,6 +512,68 @@ pub(super) fn register_pending_async_capture_sources(rt: &mut DrmRuntime) {
         .image_capture
         .take_pending_dmabuf_sync_registrations();
     register_dmabuf_sync_jobs(rt, pending_syncs);
+    sync_recorder_calloop_source(rt);
+    rt.drain_retired_recording_pins();
+}
+
+pub(super) fn sync_recorder_calloop_source(rt: &mut DrmRuntime) {
+    let active_session = rt.state.capture.active_recording_session_id();
+    if let Some((token_session, _)) = rt.recorder_ipc_token
+        && active_session != Some(token_session)
+        && let Some((_, token)) = rt.recorder_ipc_token.take()
+    {
+        rt.loop_handle.remove(token);
+    }
+    let Some((session_id, ipc_fd)) = rt.state.capture.take_recorder_ipc_registration() else {
+        return;
+    };
+    if let Some((_, prev)) = rt.recorder_ipc_token.take() {
+        rt.loop_handle.remove(prev);
+    }
+    let source = smithay::reexports::calloop::generic::Generic::new(
+        ipc_fd,
+        smithay::reexports::calloop::Interest::READ,
+        smithay::reexports::calloop::Mode::Level,
+    );
+    match rt
+        .loop_handle
+        .insert_source(source, move |_, _, rt: &mut DrmRuntime| {
+            let host = rt.panel_host.context();
+            let (keep, events, needs_snapshot) = {
+                let capture_ctx = rt.scene.capture_context_ref();
+                rt.state
+                    .capture
+                    .poll_recorder_ipc(Some(session_id), capture_ctx, Some(host))
+            };
+            for ev in &events {
+                rt.state.shell.send_capture_event(ev);
+            }
+            if !events.is_empty() || needs_snapshot {
+                rt.state.sync_x11_hidden_states();
+                rt.state.push_shell_state_snapshot();
+                rt.mark_all_enabled_outputs_dirty();
+            }
+            rt.drain_retired_recording_pins();
+            let evicted = rt.state.capture.take_evicted_recording_buffer_ids();
+            rt.scene.evict_recording_targets(&evicted);
+            if keep {
+                Ok(smithay::reexports::calloop::PostAction::Continue)
+            } else {
+                rt.recorder_ipc_token = None;
+                Ok(smithay::reexports::calloop::PostAction::Remove)
+            }
+        }) {
+        Ok(token) => {
+            rt.recorder_ipc_token = Some((session_id, token));
+        }
+        Err(err) => {
+            warn!(
+                session_id,
+                error = %err.error,
+                "failed to register kylver-recorder IPC fd in calloop"
+            );
+        }
+    }
 }
 
 pub(super) fn register_dmabuf_sync_jobs(
@@ -585,6 +647,8 @@ pub(super) fn drain_cancelled_async_capture_sources(rt: &mut DrmRuntime) {
             rt.state.image_capture.restore_cancelled_dmabuf_job(job);
         }
     }
+    sync_recorder_calloop_source(rt);
+    rt.drain_retired_recording_pins();
 }
 
 fn dispatch_ready_clients_and_bridges(
@@ -709,6 +773,10 @@ fn poll_runtime_reloads_and_outputs(rt: &mut DrmRuntime) {
     expire_vt_switch_hdr_recovery_if_due(rt, Instant::now());
     reapply_pending_device_config(rt);
     let _ = rt.state.poll_capture_completions();
+    sync_recorder_calloop_source(rt);
+    rt.drain_retired_recording_pins();
+    let evicted = rt.state.capture.take_evicted_recording_buffer_ids();
+    rt.scene.evict_recording_targets(&evicted);
     let stash_changed = rt.state.tick_stash_suspend(Instant::now());
     let night_light_changed = rt.state.tick_night_light();
     if stash_changed || night_light_changed {
@@ -866,6 +934,7 @@ fn has_post_render_capture_work_for_turn(
 ) -> bool {
     let pinned_slots = &rt.pinned_slots;
     rt.state.capture.has_work_due()
+        || rt.state.capture.has_pending_recording_attach()
         || rt
             .state
             .has_due_image_copy_captures_with_pin_check(|output_id| {
@@ -876,6 +945,7 @@ fn has_post_render_capture_work_for_turn(
 fn has_post_render_capture_work(rt: &DrmRuntime) -> bool {
     let pinned_slots = &rt.pinned_slots;
     rt.state.capture.has_work_due()
+        || rt.state.capture.has_pending_recording_attach()
         || rt
             .state
             .has_due_image_copy_captures_with_pin_check(|output_id| {
