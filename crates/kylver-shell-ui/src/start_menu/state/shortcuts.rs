@@ -70,6 +70,11 @@ impl StartMenuState {
                     self.toggle_pin_selected(Some(tx));
                 }
             }
+            Some('h') if ev.mods.shift => {
+                if !tx.key_repeat() {
+                    return self.hide_selected_app(Some(tx));
+                }
+            }
             Some('u') => self.clear_query(Some(tx)),
             Some('w') => self.delete_query_word(Some(tx)),
             Some('r' | ',') if tx.key_repeat() => {}
@@ -180,7 +185,9 @@ fn ctrl_shortcut(key: &Key, tx: &Tx) -> Option<char> {
         match char::from(byte.to_ascii_lowercase()) {
             '\u{3}' => return Some('c'),
             '\u{1a}' => return Some('z'),
-            ch @ ('c' | 'n' | 'j' | 'p' | 'k' | 'u' | 'w' | 'r' | ',' | 'z') => return Some(ch),
+            ch @ ('c' | 'n' | 'j' | 'p' | 'h' | 'k' | 'u' | 'w' | 'r' | ',' | 'z') => {
+                return Some(ch);
+            }
             _ => {}
         }
     }
@@ -192,6 +199,7 @@ fn ctrl_shortcut_fallback(tx: &Tx) -> Option<char> {
     let physical = tx.physical_key();
     [
         ('c', PhysicalKeyCode::KeyC),
+        ('h', PhysicalKeyCode::KeyH),
         ('p', PhysicalKeyCode::KeyP),
         ('z', PhysicalKeyCode::KeyZ),
         (',', PhysicalKeyCode::Comma),

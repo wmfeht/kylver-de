@@ -27,7 +27,6 @@ use crate::host::{
     ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
-use crate::pages::launcher::PinnedItemDragState;
 use crate::pages::power_lock::{IdleStage, SavedIdleDelays};
 use crate::pages::startup::StartupAppPickerState;
 use crate::watcher::ConfigChange;
@@ -79,6 +78,7 @@ pub use network::{NetworkDeviceFailure, NetworkDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
 pub use keyboard::{KeybindFilter, KeybindSearchState, key_event_to_chord};
+pub use launcher::{HiddenLauncherItemSummary, LauncherUiState, resolve_hidden_launcher_items};
 pub use navigation::{
     NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingRowLink,
     SettingsPage, parse_page_target,
@@ -298,7 +298,7 @@ pub struct SettingsState {
     pub display_revert_pending: Option<DisplayRevertPending>,
     pub display_canvas_state: MonitorCanvasState,
     pub bar_widget_drag: BarWidgetDragState,
-    pub pinned_item_drag: PinnedItemDragState,
+    pub launcher_ui: LauncherUiState,
     pub selected_xkb_layout_add: Option<String>,
     pub wifi_passphrase_target_ssid: Option<String>,
     pub wifi_passphrase_draft: String,
@@ -440,7 +440,7 @@ impl SettingsState {
             display_revert_pending: None,
             display_canvas_state: MonitorCanvasState::default(),
             bar_widget_drag: BarWidgetDragState::default(),
-            pinned_item_drag: PinnedItemDragState::default(),
+            launcher_ui: LauncherUiState::default(),
             selected_xkb_layout_add: None,
             wifi_passphrase_target_ssid: None,
             wifi_passphrase_draft: String::new(),
@@ -472,6 +472,7 @@ impl SettingsState {
     }
 
     fn finalized(mut self, initial_target: &PageTarget) -> Self {
+        self.refresh_hidden_launcher_items();
         self.audio_routing.last_generation = self.audio.routing.generation;
         self.finalize_init(initial_target);
         self
@@ -668,7 +669,7 @@ impl SettingsState {
             self.startup.remove_confirm_id = None;
             self.startup_app_picker.close();
             self.bar_widget_drag.clear_geometry();
-            self.pinned_item_drag.clear_geometry();
+            self.launcher_ui.pinned_item_drag.clear_geometry();
             if self
                 .nav
                 .status_banner_page
@@ -735,6 +736,7 @@ impl SettingsState {
         self.theme_catalog = self.host.theme_catalog();
         self.shell_config = self.host.shell_config();
         self.pinned_items = self.host.pinned_items();
+        self.refresh_hidden_launcher_items();
         self.decorations = self.host.list_decorations();
         self.layouts = self.host.list_layouts();
         self.workspace_layouts = self.host.workspace_layouts();

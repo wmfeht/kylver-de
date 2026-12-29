@@ -20,8 +20,8 @@ pub(crate) const fn is_pinnable_kind(kind: MenuKind) -> bool {
     )
 }
 
-struct ContextMenuTarget {
-    item_id: String,
+pub(super) struct ContextMenuTarget {
+    pub(super) item_id: String,
     label: String,
     is_container: bool,
     origin: ContextMenuOrigin,
@@ -346,7 +346,7 @@ impl StartMenuState {
         true
     }
 
-    fn rebuild_after_selected_unpin(&mut self, prev_pinned_idx: usize) {
+    pub(super) fn rebuild_after_selected_unpin(&mut self, prev_pinned_idx: usize) {
         self.rebuild_all();
         self.clear_selection_missing(Pane::Pinned);
         self.clear_selection_missing(Pane::Menu);
@@ -485,7 +485,7 @@ impl StartMenuState {
         true
     }
 
-    fn selected_context_menu_target(&self) -> Option<ContextMenuTarget> {
+    pub(super) fn selected_context_menu_target(&self) -> Option<ContextMenuTarget> {
         match self.active_pane() {
             Pane::Pinned => {
                 let idx = self.pane_selection(Pane::Pinned)?;

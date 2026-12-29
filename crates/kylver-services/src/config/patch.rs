@@ -135,6 +135,66 @@ fn apply_muted_app_mutation(current: &mut Vec<String>, key: &str, muted: bool) -
     true
 }
 
+pub(super) fn update_hidden_apps_atomic(
+    path: &Path,
+    desktop_id: &str,
+    hidden: bool,
+    fallback_base: &[String],
+) -> Result<(), ServiceError> {
+    let target = desktop_id.trim();
+    if target.is_empty() {
+        return Ok(());
+    }
+    update_shell_toml_atomic(path, |doc, existing| {
+        if let Some(raw) = existing {
+            let _ = parse_canonical_shell_config(raw)?;
+        }
+        let mut current = read_hidden_apps_from_doc(doc, fallback_base);
+        if !apply_hidden_app_mutation(&mut current, target, hidden) {
+            return Ok(false);
+        }
+        let launcher = doc
+            .entry("launcher")
+            .or_insert(toml_edit::table())
+            .as_table_like_mut()
+            .ok_or_else(|| ServiceError::Config("launcher must be a table".to_owned()))?;
+        let mut arr = Array::new();
+        for item in current {
+            arr.push(item);
+        }
+        launcher.insert("hidden_apps", Item::Value(EditValue::Array(arr)));
+        Ok(true)
+    })
+}
+
+fn read_hidden_apps_from_doc(doc: &DocumentMut, fallback_base: &[String]) -> Vec<String> {
+    doc.get("launcher")
+        .and_then(|item| item.as_table_like())
+        .and_then(|launcher| launcher.get("hidden_apps"))
+        .and_then(|item| item.as_array())
+        .map_or_else(
+            || fallback_base.to_vec(),
+            |arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            },
+        )
+}
+
+fn apply_hidden_app_mutation(current: &mut Vec<String>, desktop_id: &str, hidden: bool) -> bool {
+    if !hidden {
+        let before = current.len();
+        current.retain(|entry| entry.trim() != desktop_id);
+        return current.len() != before;
+    }
+    if current.iter().any(|entry| entry.trim() == desktop_id) {
+        return false;
+    }
+    current.push(desktop_id.to_owned());
+    true
+}
+
 fn apply_general_clear_tombstones(
     next_table: &mut toml::Table,
     next_general: &super::GeneralConfig,

@@ -30,6 +30,7 @@ mod customize;
 mod filtering;
 mod geometry;
 mod guidance;
+mod hidden_apps;
 mod history;
 mod home;
 mod key_nav;
@@ -66,6 +67,7 @@ pub(crate) use guidance::{
     DisabledProvider, NoticeCopy, PrefixScope, recent_notice_copy, recent_scoped_empty_copy,
     windows_disabled_copy,
 };
+pub(crate) use hidden_apps::is_hideable_app;
 use home::augment_menu_tree;
 pub use home::{ReorderRequest, ShelfDragFinish};
 pub use launch_recovery::{LaunchAttempt, LaunchRecoveryState, LaunchTarget};
@@ -476,9 +478,11 @@ impl StartMenuState {
     #[must_use]
     pub fn new(look: KylverLook, mut launcher: LauncherSnapshot, config: LauncherConfig) -> Self {
         let active_theme_name = look.name.clone();
+        let config = config.normalized();
         launcher.apply_app_overrides();
+        launcher.apply_hidden_apps(&config.hidden_apps);
         augment_menu_tree(&mut launcher.menu_tree);
-        let mut state = Self::empty_with(look, active_theme_name, launcher, config.normalized());
+        let mut state = Self::empty_with(look, active_theme_name, launcher, config);
         state.last_history_rev = state.launcher.launcher_history.revision();
         state.rebuild_all();
         state

@@ -445,6 +445,12 @@ impl MenuTree {
         self.items.insert(id, item);
     }
 
+    pub fn remove(&mut self, id: &str) -> Option<MenuItem> {
+        let removed = self.items.remove(id)?;
+        self.order.retain(|existing| existing != id);
+        Some(removed)
+    }
+
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&MenuItem> {
         self.items.get(id)

@@ -190,7 +190,7 @@ impl StartMenuState {
         json!({
             "panel_id": START_MENU_ID,
             "refreshed": true,
-            "apps": self.launcher.apps.len(),
+            "apps": self.launcher.menu_tree.child_count("apps"),
             "windows": self.launcher.open_windows.len(),
             "recent": self.launcher.recent_files.len(),
         })

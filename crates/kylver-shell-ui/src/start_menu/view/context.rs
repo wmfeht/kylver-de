@@ -8,7 +8,9 @@ use rune::{El, Tx};
 use rune_kit::{Kit, MenuItem as KitMenuItem, Radius, context_menu};
 
 use super::radius_px;
-use crate::start_menu::state::{ContextMenuOrigin, QUERY_FIELD_KEY, StartMenuState};
+use crate::start_menu::state::{
+    ContextMenuOrigin, QUERY_FIELD_KEY, StartMenuState, is_hideable_app,
+};
 
 #[must_use]
 fn context_menu_kit(look: &KylverLook) -> Kit {
@@ -105,28 +107,41 @@ fn populate_context_menu(
     let item_id = ctx.item_id.clone();
     let label = ctx.label.clone();
     let is_pinned = state.launcher.pins.is_pinned(&item_id);
-    let is_customizable_app = state
+    let is_app = state
         .launcher
         .menu_tree
         .get(&item_id)
-        .is_some_and(|entry| entry.kind == MenuKind::App && !entry.app_id.trim().is_empty());
+        .is_some_and(|entry| is_hideable_app(entry.kind, &entry.app_id));
     let show_discrete_gpu = can_launch_on_discrete_gpu(state, &item_id, ctx.is_container);
     let open_label = if ctx.is_container { "Open" } else { "Launch" };
 
     match ctx.origin {
         ContextMenuOrigin::MenuItem => {
             let mut m = menu.item(pin_action(item_id.clone(), label, is_pinned));
-            if is_customizable_app {
+            if is_app {
                 m = m.item(customize_action(item_id.clone()));
             }
-            add_launch_items(m.separator(), item_id, open_label, show_discrete_gpu)
+            let mut m = add_launch_items(
+                m.separator(),
+                item_id.clone(),
+                open_label,
+                show_discrete_gpu,
+            );
+            if is_app {
+                m = m.separator().item(hide_action(item_id));
+            }
+            m
         }
         ContextMenuOrigin::PinnedTile { .. } => {
             let mut m = add_launch_items(menu, item_id.clone(), open_label, show_discrete_gpu);
-            if is_customizable_app {
+            if is_app {
                 m = m.item(customize_action(item_id.clone()));
             }
-            m.separator().item(pin_action(item_id, label, true))
+            m = m.separator().item(pin_action(item_id.clone(), label, true));
+            if is_app {
+                m = m.item(hide_action(item_id));
+            }
+            m
         }
     }
 }
@@ -175,6 +190,16 @@ fn customize_action(item_id: String) -> KitMenuItem {
         .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
             s.close_context_menu_with_tx(Some(tx));
             s.open_customize_for_app(&item_id, Some(tx));
+        })
+}
+
+fn hide_action(item_id: String) -> KitMenuItem {
+    KitMenuItem::new("Hide from launcher")
+        .key("ctx-hide")
+        .icon(icons::icon(IconName::EyeOff))
+        .on_select_tx(move |s: &mut StartMenuState, tx: &mut Tx| {
+            s.close_context_menu_with_tx(Some(tx));
+            s.hide_item_with_feedback(&item_id, Some(tx));
         })
 }
 

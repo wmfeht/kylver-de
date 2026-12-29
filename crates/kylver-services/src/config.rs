@@ -100,6 +100,8 @@ pub struct LauncherConfig {
     pub enable_calculator: bool,
     pub enable_command_runner: bool,
     pub confirm_power_actions: bool,
+    #[serde(default)]
+    pub hidden_apps: Vec<String>,
 }
 
 impl Default for LauncherConfig {
@@ -113,6 +115,7 @@ impl Default for LauncherConfig {
             enable_calculator: true,
             enable_command_runner: true,
             confirm_power_actions: true,
+            hidden_apps: Vec::new(),
         }
     }
 }
@@ -128,7 +131,14 @@ impl LauncherConfig {
             MAX_LAUNCHER_TOP_INSET_PX,
         );
         self.backdrop_dim = self.backdrop_dim.min(MAX_LAUNCHER_BACKDROP_DIM);
+        normalize_ids(&mut self.hidden_apps, &mut HashSet::new());
         self
+    }
+
+    #[must_use]
+    pub fn is_app_hidden(&self, desktop_id: &str) -> bool {
+        let target = desktop_id.trim();
+        !target.is_empty() && self.hidden_apps.iter().any(|entry| entry.trim() == target)
     }
 }
 
@@ -409,6 +419,15 @@ impl ShellConfig {
         fallback_base: &[String],
     ) -> Result<(), ServiceError> {
         patch::update_muted_apps_atomic(path, key, muted, fallback_base)
+    }
+
+    pub fn update_hidden_apps_atomic(
+        path: &Path,
+        desktop_id: &str,
+        hidden: bool,
+        fallback_base: &[String],
+    ) -> Result<(), ServiceError> {
+        patch::update_hidden_apps_atomic(path, desktop_id, hidden, fallback_base)
     }
 
     #[must_use]

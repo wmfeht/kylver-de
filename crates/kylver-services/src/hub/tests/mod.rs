@@ -17,6 +17,7 @@ mod compositor;
 mod config;
 mod launcher;
 mod launcher_cold_start;
+mod launcher_hidden;
 mod reload;
 mod session;
 mod sync_tone;

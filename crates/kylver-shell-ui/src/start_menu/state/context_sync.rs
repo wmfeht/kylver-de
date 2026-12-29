@@ -134,10 +134,15 @@ impl StartMenuState {
     fn sync_config(&mut self, snap: &ShellSnapshot, changes: &mut Changes) {
         let next = snap.config.launcher.clone().normalized();
         if self.config != next {
+            let hidden_changed = self.config.hidden_apps != next.hidden_apps;
             changes.dismiss_menu |= self.layout_changed(&next);
             if search_config_changed(&self.config, &next) {
                 self.query_generation = self.query_generation.wrapping_add(1);
                 self.runtime_extras.search_rows_gen = None;
+            }
+            if hidden_changed {
+                self.launcher.apply_hidden_apps(&next.hidden_apps);
+                self.runtime_extras.launcher_arc = None;
             }
             self.config = next;
             changes.redraw = true;
@@ -151,7 +156,9 @@ impl StartMenuState {
 
     fn layout_changed(&self, next: &LauncherConfig) -> bool {
         let recent_resized = self.recent_expanded && self.config.max_recent != next.max_recent;
-        self.config.show_open_windows != next.show_open_windows || recent_resized
+        self.config.show_open_windows != next.show_open_windows
+            || self.config.hidden_apps != next.hidden_apps
+            || recent_resized
     }
 
     fn sync_launcher(&mut self, snap: &ShellSnapshot, changes: &mut Changes) {
@@ -166,7 +173,8 @@ impl StartMenuState {
             self.launcher_shortcut = next_shortcut;
             changes.redraw = true;
         }
-        let next = launcher_from_snapshot(snap);
+        let mut next = launcher_from_snapshot(snap);
+        next.apply_hidden_apps(&self.config.hidden_apps);
         let next_history_rev = next.launcher_history.revision();
         let history_changed = self.last_history_rev != next_history_rev;
         if self.launcher != next || history_changed {
@@ -274,11 +282,12 @@ fn needs_override_sync(launcher: &LauncherSnapshot) -> bool {
             .any(|app| launcher.pins.label_for(&app.id).is_some())
 }
 
-const fn search_config_changed(prev: &LauncherConfig, next: &LauncherConfig) -> bool {
+fn search_config_changed(prev: &LauncherConfig, next: &LauncherConfig) -> bool {
     prev.show_open_windows != next.show_open_windows
         || prev.enable_calculator != next.enable_calculator
         || prev.enable_command_runner != next.enable_command_runner
         || prev.max_recent != next.max_recent
+        || prev.hidden_apps != next.hidden_apps
 }
 
 fn compute_bar_top_inset(snapshot: &ShellSnapshot) -> f32 {
