@@ -259,6 +259,8 @@ pub struct ThemeOverride {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_styles_defaults: Option<crate::window_styles::WindowStyleDefaults>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub bar_background_color: Option<crate::window_styles::StyleColorRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_stock: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cloned_from: Option<String>,

@@ -313,3 +313,70 @@ fn border_effects_roundtrip_resolve_and_reset() {
         assert!(resolved.border.is_visible());
     }
 }
+
+#[test]
+fn bar_background_color_resolves_roundtrips_and_survives_tone_changes() {
+    let mut tokens = crate::SemanticTokens::dark_default();
+    assert_eq!(resolve_bar_background_color(&tokens), None);
+
+    let token_ref = StyleColorRef::token("surface.elevated");
+    tokens.bar_background_color = Some(token_ref.clone());
+    assert_eq!(
+        resolve_bar_background_color(&tokens),
+        Some(tokens.surface.elevated.with_alpha(1.0))
+    );
+    assert_eq!(token_ref.display_label(), "Surface · Elevated");
+    assert_eq!(token_ref.short_label(), "Elevated");
+
+    let toned = tokens.with_tone(crate::ThemeTone::Contrast);
+    assert_eq!(toned.bar_background_color, Some(token_ref.clone()));
+    assert_eq!(
+        resolve_bar_background_color(&toned),
+        Some(toned.surface.elevated.with_alpha(1.0))
+    );
+
+    let hex_ref = StyleColorRef::hex_rgb(0x18, 0x28, 0x38);
+    tokens.bar_background_color = Some(hex_ref.clone());
+    assert_eq!(
+        resolve_bar_background_color(&tokens),
+        Some(crate::Rgba::from_rgb8(0x18, 0x28, 0x38))
+    );
+    assert_eq!(
+        tokens
+            .with_tone(crate::ThemeTone::Lighter)
+            .bar_background_color,
+        Some(hex_ref.clone())
+    );
+
+    tokens.bar_background_color = Some(StyleColorRef::token("surface.nonexistent"));
+    assert_eq!(
+        resolve_bar_background_color(&tokens),
+        Some(tokens.surface.bar.with_alpha(1.0))
+    );
+
+    let legacy = crate::ThemeOverride::from_toml_str("preset = \"everfjord\"\n")
+        .expect("parse legacy theme.toml");
+    assert_eq!(legacy.bar_background_color, None);
+
+    let token_toml = crate::ThemeOverride::from_toml_str(
+        "bar_background_color = { token = \"surface.raised\" }\n",
+    )
+    .expect("parse token bar bg");
+    assert_eq!(
+        token_toml.bar_background_color,
+        Some(StyleColorRef::token("surface.raised"))
+    );
+
+    let hex_toml = crate::ThemeOverride::from_toml_str("bar_background_color = \"#224466\"\n")
+        .expect("parse hex bar bg");
+    assert_eq!(
+        hex_toml.bar_background_color,
+        Some(StyleColorRef::hex_rgb(0x22, 0x44, 0x66))
+    );
+
+    let full = crate::tokens_to_full_override(&tokens);
+    assert_eq!(
+        full.bar_background_color,
+        Some(StyleColorRef::token("surface.nonexistent"))
+    );
+}

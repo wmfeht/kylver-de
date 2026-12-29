@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kylver_tokens::{
-    ThemeOverride, ThemeStore, WallpaperState, WindowStylesOverride, resolve_stock_theme_in_dirs,
-    tokens_to_full_override,
+    StyleColorRef, ThemeOverride, ThemeStore, WallpaperState, WindowStylesOverride,
+    resolve_stock_theme_in_dirs, tokens_to_full_override,
 };
 
 use super::lifecycle_wallpapers::{
@@ -156,6 +156,19 @@ impl ThemeService {
         self.commit_active_tokens_edit(|tokens| {
             normalized.prune_matching_defaults(&tokens.window_styles.defaults);
             tokens.window_styles.overrides = normalized;
+        })
+    }
+
+    pub fn save_bar_background_color(
+        &self,
+        color: Option<&StyleColorRef>,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let normalized = color
+            .cloned()
+            .map(StyleColorRef::normalized)
+            .filter(|c| c.token_name().is_none_or(|t| !t.is_empty()));
+        self.commit_active_tokens_edit(|tokens| {
+            tokens.bar_background_color = normalized;
         })
     }
 

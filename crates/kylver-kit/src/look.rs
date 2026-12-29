@@ -7,6 +7,7 @@ use rune_kit::{Kit, Radius};
 use crate::clamp_unit;
 use crate::icons::{self, IconName};
 
+mod bar_bg;
 mod palette;
 
 #[inline]

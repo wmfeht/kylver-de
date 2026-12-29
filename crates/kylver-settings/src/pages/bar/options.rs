@@ -8,6 +8,7 @@ use kylver_services::{BarBackgroundMode, BarDisplayMode, BarPosition, primary_ou
 use kylver_tokens::SurfaceEffectsOverride;
 use rune::El;
 
+use super::background_color::{self, BAR_BACKGROUND_COLOR_META};
 use crate::controls::{
     BadgeTone, ChoiceOption, ChoiceSpec, PickHandler, Range, RowSpec, badge_pill, choice_menu,
     focus_parent_if_collapsed, group_card, keyed_number_stepper, option_row, segmented_toggles,
@@ -118,6 +119,7 @@ const DISPLAY_CUTOUTS_META: SearchMeta = SearchMeta::new(
 const OPTION_METAS: &[SearchMeta] = &[
     BAR_POSITION_META,
     BAR_BACKGROUND_META,
+    BAR_BACKGROUND_COLOR_META,
     BAR_HEIGHT_SCALE_META,
     BAR_FLOATING_META,
     BAR_MARGIN_X_META,
@@ -211,6 +213,7 @@ pub(super) fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<Sea
             reason: "Turn on Floating bar to edit vertical margin.",
         }));
     }
+    background_color::push_search_hit(state, query, &mut hits);
     push_chrome_hits(state, query, &mut hits);
     push_other_bar_hits(state, query, &mut hits);
     hits
@@ -381,6 +384,7 @@ pub(super) fn placement_section(
     state: &SettingsState,
     look: &KylverLook,
     query: &SearchQuery,
+    menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let mut rows = Vec::new();
     let bar = &state.shell_config.bar;
@@ -408,26 +412,31 @@ pub(super) fn placement_section(
         )));
     }
 
-    if BAR_BACKGROUND_META.matches(query) {
+    if BAR_BACKGROUND_META.matches(query) || BAR_BACKGROUND_COLOR_META.matches(query) {
         let bg = bar.background;
-        let control = segmented_toggles(
-            look,
-            "settings-bar-background",
-            choices(
-                bg,
-                &[
-                    ("Opaque", BarBackgroundMode::Opaque),
-                    ("Glassy", BarBackgroundMode::Glassy),
-                    ("Transparent", BarBackgroundMode::Transparent),
-                ],
-                SettingsState::set_bar_background,
-            ),
-        );
-        rows.push(Some(option_row(
-            look,
-            BAR_BACKGROUND_META.row_spec(),
-            control,
-        )));
+        if BAR_BACKGROUND_META.matches(query) {
+            let control = segmented_toggles(
+                look,
+                "settings-bar-background",
+                choices(
+                    bg,
+                    &[
+                        ("Opaque", BarBackgroundMode::Opaque),
+                        ("Glassy", BarBackgroundMode::Glassy),
+                        ("Transparent", BarBackgroundMode::Transparent),
+                    ],
+                    SettingsState::set_bar_background,
+                ),
+            );
+            rows.push(Some(option_row(
+                look,
+                BAR_BACKGROUND_META.row_spec(),
+                control,
+            )));
+        }
+        if BAR_BACKGROUND_COLOR_META.matches(query) {
+            rows.push(Some(background_color::row_el(state, menu_layer)));
+        }
     }
 
     size_rows(state, query, &mut rows);

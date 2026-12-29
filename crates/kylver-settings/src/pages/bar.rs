@@ -11,6 +11,7 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::SearchResult;
 use crate::state::SettingsState;
 
+mod background_color;
 mod effects;
 mod options;
 mod preview;
@@ -300,7 +301,7 @@ pub(crate) fn zone_visible_for_query(
         })
 }
 
-pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset defaults restore confirm cancel";
+pub const SEARCH_KEYWORDS: &str = "bar position edge top bottom left right background opaque glassy transparent color colour tint hex height scale floating margin border decoration shadow glow inherit show status bar monitors monitor display displays single primary specific output target screen multi-monitor clock window title fullscreen passthrough display cutouts notch layout zones left center begin end right widgets add remove reorder move drag drop rearrange reset defaults restore confirm cancel";
 
 #[must_use]
 pub fn matches_search(state: &SettingsState, needle: &str) -> bool {
@@ -369,7 +370,7 @@ pub fn build_for_width(
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = options::placement_section(state, look, &query) {
+    if let Some(card) = options::placement_section(state, look, &query, menu_layer) {
         out.push(section_heading(look, "PLACEMENT & CHROME", first));
         first = false;
         out.push(card);

@@ -93,6 +93,11 @@ settings_host! {
 
         fn save_window_styles(&self, styles: &kylver_tokens::WindowStylesOverride) -> Result<(), String>;
 
+        fn save_bar_background_color(
+            &self,
+            color: Option<&kylver_tokens::StyleColorRef>,
+        ) -> Result<(), String>;
+
         fn reset_theme_overrides(&self) -> Result<(), String>;
 
         fn reset_theme_to_stock(&self, slug: &str) -> Result<(), String>;

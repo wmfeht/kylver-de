@@ -93,6 +93,69 @@ pub const WINDOW_STYLE_COLOR_TOKENS: &[StyleColorTokenEntry] = &[
     },
 ];
 
+pub const BAR_BG_COLOR_TOKENS: &[StyleColorTokenEntry] = &[
+    StyleColorTokenEntry {
+        key: "surface.base",
+        group: StyleColorGroup::Surface,
+        short_name: "Base",
+    },
+    StyleColorTokenEntry {
+        key: "surface.raised",
+        group: StyleColorGroup::Surface,
+        short_name: "Raised",
+    },
+    StyleColorTokenEntry {
+        key: "surface.elevated",
+        group: StyleColorGroup::Surface,
+        short_name: "Elevated",
+    },
+    StyleColorTokenEntry {
+        key: "surface.overlay",
+        group: StyleColorGroup::Surface,
+        short_name: "Overlay",
+    },
+    StyleColorTokenEntry {
+        key: "surface.accent",
+        group: StyleColorGroup::Surface,
+        short_name: "Accent",
+    },
+    StyleColorTokenEntry {
+        key: "border.subtle",
+        group: StyleColorGroup::Border,
+        short_name: "Subtle",
+    },
+    StyleColorTokenEntry {
+        key: "border.base",
+        group: StyleColorGroup::Border,
+        short_name: "Base",
+    },
+    StyleColorTokenEntry {
+        key: "border.accent",
+        group: StyleColorGroup::Border,
+        short_name: "Accent",
+    },
+    StyleColorTokenEntry {
+        key: "border.danger",
+        group: StyleColorGroup::Border,
+        short_name: "Danger",
+    },
+    StyleColorTokenEntry {
+        key: "text.muted",
+        group: StyleColorGroup::Text,
+        short_name: "Muted",
+    },
+    StyleColorTokenEntry {
+        key: "text.success",
+        group: StyleColorGroup::Text,
+        short_name: "Success",
+    },
+    StyleColorTokenEntry {
+        key: "text.warning",
+        group: StyleColorGroup::Text,
+        short_name: "Warning",
+    },
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StyleColorRef {
     Token(String),
@@ -142,6 +205,7 @@ impl StyleColorRef {
         match self {
             Self::Token(name) => WINDOW_STYLE_COLOR_TOKENS
                 .iter()
+                .chain(BAR_BG_COLOR_TOKENS.iter())
                 .find(|entry| entry.key == name)
                 .map_or_else(|| name.clone(), |entry| entry.short_name.to_owned()),
             Self::Hex(rgba) => rgba.to_hex_rgb().to_ascii_uppercase(),
@@ -159,7 +223,11 @@ impl StyleColorRef {
 
 #[must_use]
 pub fn token_display_label(key: &str) -> String {
-    if let Some(entry) = WINDOW_STYLE_COLOR_TOKENS.iter().find(|e| e.key == key) {
+    if let Some(entry) = WINDOW_STYLE_COLOR_TOKENS
+        .iter()
+        .chain(BAR_BG_COLOR_TOKENS.iter())
+        .find(|e| e.key == key)
+    {
         return format!("{} · {}", entry.group.prefix(), entry.short_name);
     }
     if let Some((group, name)) = key.split_once('.') {
@@ -199,6 +267,13 @@ pub fn resolve_token_color(key: &str, tokens: &SemanticTokens) -> Option<Rgba> {
         "text.success" => Some(tokens.text.success),
         _ => None,
     }
+}
+
+#[must_use]
+pub fn resolve_bar_background_color(tokens: &SemanticTokens) -> Option<Rgba> {
+    let color_ref = tokens.bar_background_color.as_ref()?;
+    let fallback = StyleColorRef::token("surface.bar");
+    Some(resolve_style_color(color_ref, tokens, &fallback).color)
 }
 
 #[derive(Debug, Clone, PartialEq)]

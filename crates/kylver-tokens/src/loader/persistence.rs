@@ -12,6 +12,7 @@ impl ThemeStore {
             table.remove("wallpaper_fit");
             table.remove("window_styles");
             table.remove("window_styles_defaults");
+            table.remove("bar_background_color");
         })
     }
 
@@ -206,6 +207,15 @@ impl ThemeStore {
         })
     }
 
+    pub fn persist_user_bar_background_color(
+        &self,
+        color: Option<&crate::window_styles::StyleColorRef>,
+    ) -> Result<(), TokenError> {
+        self.update_user_toml_table(|table| {
+            persistence_window_styles::write_bar_background_color(table, color);
+        })
+    }
+
     pub fn write_theme_override_file(
         path: &Path,
         override_doc: &ThemeOverride,
@@ -370,6 +380,9 @@ fn merge_override_into_toml_table(table: &mut toml::Table, patch: &ThemeOverride
     }
     if let Some(ref styles) = patch.window_styles {
         persistence_window_styles::merge_window_styles(table, styles);
+    }
+    if let Some(ref bar_bg) = patch.bar_background_color {
+        persistence_window_styles::write_bar_background_color(table, Some(bar_bg));
     }
     merge_ansi(table, patch);
     merge_external(table, patch);

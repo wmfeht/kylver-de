@@ -373,8 +373,12 @@ fn color_field_row(
         ColorTriggerSpec {
             target: spec.target,
             current_ref: spec.color_ref,
+            current_label: None,
             resolved_rgba: spec.rgba,
             theme_display_name: ctx.theme_name,
+            token_entries: kylver_tokens::WINDOW_STYLE_COLOR_TOKENS,
+            default_option: None,
+            disabled: false,
         },
         menu_layer,
     );

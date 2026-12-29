@@ -344,7 +344,11 @@ pub(in crate::host) fn reset_defaults(host: &LiveSettingsHost, scope: Option<&st
         Some("bar") => {
             let mut cfg = host.shell_config();
             cfg.bar = kylver_services::BarConfig::default();
-            host.save_shell_config(&cfg)
+            host.save_shell_config(&cfg)?;
+            if host.theme_snapshot().tokens.bar_background_color.is_some() {
+                host.save_bar_background_color(None)?;
+            }
+            Ok(())
         }
         Some("bar_layout") => {
             let mut cfg = host.shell_config();

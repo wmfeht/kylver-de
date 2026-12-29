@@ -4,7 +4,7 @@ use crate::host::{HostResult, KylverSettingsHost, LiveSettingsHost, ThemeCatalog
 use kylver_protocol::ipc::{ControlRequest, ControlResponse, ThemeCommand, WallpaperCommand};
 use kylver_services::{ThemeOwnership, ThemeService};
 use kylver_tokens::{
-    ThemeOverride, ThemeSnapshot, WallpaperFit, WallpaperMode, WindowStylesOverride,
+    StyleColorRef, ThemeOverride, ThemeSnapshot, WallpaperFit, WallpaperMode, WindowStylesOverride,
 };
 
 pub(in crate::host) fn theme_snapshot(host: &LiveSettingsHost) -> ThemeSnapshot {
@@ -43,25 +43,39 @@ pub(in crate::host) fn set_theme_preset(host: &LiveSettingsHost, slug: &str) -> 
     Ok(())
 }
 
-pub(in crate::host) fn patch_theme(host: &LiveSettingsHost, patch: &ThemeOverride) -> HostResult {
+fn save_theme_service_edit(
+    host: &LiveSettingsHost,
+    label: &str,
+    edit: impl FnOnce(&ThemeService) -> Result<ThemeSnapshot, kylver_services::ServiceError>,
+) -> HostResult {
     let service = ThemeService::from_store_direct(host.theme_store.clone());
-    service
-        .save_theme_patch(patch)
-        .map_err(|err| format!("Failed to save theme change: {err}"))?;
+    edit(&service).map_err(|err| format!("Failed to save {label}: {err}"))?;
     host.reload_theme();
     Ok(())
+}
+
+pub(in crate::host) fn patch_theme(host: &LiveSettingsHost, patch: &ThemeOverride) -> HostResult {
+    save_theme_service_edit(host, "theme change", |service| {
+        service.save_theme_patch(patch)
+    })
 }
 
 pub(in crate::host) fn save_window_styles(
     host: &LiveSettingsHost,
     styles: &WindowStylesOverride,
 ) -> HostResult {
-    let service = ThemeService::from_store_direct(host.theme_store.clone());
-    service
-        .save_window_styles(styles)
-        .map_err(|err| format!("Failed to save window styles: {err}"))?;
-    host.reload_theme();
-    Ok(())
+    save_theme_service_edit(host, "window styles", |service| {
+        service.save_window_styles(styles)
+    })
+}
+
+pub(in crate::host) fn save_bar_background_color(
+    host: &LiveSettingsHost,
+    color: Option<&StyleColorRef>,
+) -> HostResult {
+    save_theme_service_edit(host, "bar background color", |service| {
+        service.save_bar_background_color(color)
+    })
 }
 
 pub(in crate::host) fn reset_theme_overrides(host: &LiveSettingsHost) -> HostResult {

@@ -18,6 +18,7 @@ mod plasma_preview;
 mod preview;
 
 pub use color_picker::custom_color_modal;
+pub(crate) use color_picker::{ColorDefaultOption, ColorTriggerSpec, color_menu_trigger};
 
 pub const SEARCH_KEYWORDS: &str = "window styles border borders effect glow shadow shadows plasma lightning electric fire flames embers liquid metal chrome gold metallic at rest focused dragging moving outline color";
 

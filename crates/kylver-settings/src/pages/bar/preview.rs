@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_kit::{IconName, KylverLook};
-use kylver_services::{BarLayoutConfig, BarZone};
+use kylver_services::{BarBackgroundMode, BarLayoutConfig, BarZone};
+use kylver_tokens::resolve_bar_background_color;
 use rune::{Color, Cursor, El, el, row, spacer, text};
 
 use crate::controls::{
@@ -318,6 +319,8 @@ fn cluster_width(metrics: PreviewMetrics, items: &[&str], extra: f32) -> f32 {
 
 struct PreviewRender<'a> {
     state: &'a SettingsState,
+    look: &'a KylverLook,
+    bg_fill: Color,
     metrics: PreviewMetrics,
     selected_widget_id: Option<&'a str>,
 }
@@ -329,17 +332,142 @@ impl PreviewRender<'_> {
         if let Some(count) = overflow_count
             && count > 0
         {
-            r = r.child(overflow_chip(&self.state.look, count));
+            r = r.child(overflow_chip(self.look, self.bg_fill, count));
         }
         for &id in items {
             let selected = self.selected_widget_id == Some(id);
-            r = r.child(preview_widget_chip(self.state, self.metrics, id, selected));
+            r = r.child(self.widget_chip(id, selected));
+        }
+        r
+    }
+
+    fn widget_chip(&self, widget_id: &str, selected: bool) -> El {
+        let look = self.look;
+        let kit = &look.kit;
+        let c = &kit.c;
+        let fill = if selected {
+            kit.alpha(c.bg_accent, 0.20)
+        } else {
+            Color::TRANSPARENT
+        };
+        let border = if selected {
+            kit.alpha(c.bg_accent, 0.65)
+        } else {
+            Color::TRANSPARENT
+        };
+        let ink = if selected {
+            readable_accent_ink(look, self.bg_fill, fill, c.text_accent)
+        } else {
+            c.text_base
+        };
+        let friendly = self.state.bar_widget_label(widget_id);
+        let target_id = widget_id.to_owned();
+        let chip = row()
+            .key(format!("bar-preview-widget-{widget_id}"))
+            .role("button")
+            .label(format!("Select {friendly} in preview"))
+            .h(26.0)
+            .px(5.0)
+            .gap(5.0)
+            .items_center()
+            .radius(look.round(5.0))
+            .fill(fill)
+            .border(1.0, border)
+            .hover(if selected {
+                kit.alpha(c.bg_accent, 0.26)
+            } else {
+                c.hover
+            })
+            .focusable(true)
+            .focus_ring(2.0, -2.0, c.border_focus)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut SettingsState| {
+                let _ = s.select_bar_widget(&target_id);
+            });
+
+        match widget_id {
+            "kylver.workspaces" => chip.child(self.workspaces(selected)),
+            "kylver.clock" => chip.child(
+                text("Thu 10 \u{00B7} 10:42")
+                    .font(small_medium_font(look))
+                    .color(ink)
+                    .a11y_hidden(),
+            ),
+            "kylver.keyboard-layout" => chip.child(
+                text("US")
+                    .font(small_medium_font(look))
+                    .color(ink)
+                    .a11y_hidden(),
+            ),
+            _ => chip.child(look.icon_el(widget_icon(widget_id), 14.0, ink)),
+        }
+    }
+
+    fn workspaces(&self, selected: bool) -> El {
+        let look = self.look;
+        let kit = &look.kit;
+        let c = &kit.c;
+        let (shown, extra) = self.metrics.workspaces_counts();
+        let icon_ink = if selected { c.icon_accent } else { c.text_base };
+        let pill_w = 22.0 * self.metrics.font_scale.max(1.0);
+        let mut r = row()
+            .gap(ITEM_GAP)
+            .items_center()
+            .a11y_hidden()
+            .child(look.icon_el(IconName::Launcher, 14.0, icon_ink));
+        for ws in 1..=shown {
+            let active = ws == 1;
+            let pill_fill = if active {
+                kit.alpha(c.bg_accent, 0.28)
+            } else {
+                Color::TRANSPARENT
+            };
+            let pill_border = if active {
+                kit.alpha(c.bg_accent, 0.65)
+            } else {
+                control_border(look)
+            };
+            let pill_ink = if active {
+                readable_accent_ink(look, self.bg_fill, pill_fill, c.text_base)
+            } else {
+                c.text_muted
+            };
+            r = r.child(
+                row()
+                    .w(pill_w)
+                    .h(22.0)
+                    .center()
+                    .radius(look.round(4.0))
+                    .fill(pill_fill)
+                    .border(if active { 1.0 } else { 0.0 }, pill_border)
+                    .child(
+                        text(ws.to_string())
+                            .font(small_medium_font(look))
+                            .color(pill_ink),
+                    ),
+            );
+        }
+        if extra > 0 {
+            r = r.child(
+                row()
+                    .min_w(24.0 * self.metrics.text_scale.max(1.0))
+                    .h(22.0)
+                    .px(4.0)
+                    .center()
+                    .radius(look.round(4.0))
+                    .child(
+                        text(format!("+{extra}"))
+                            .font(small_medium_font(look))
+                            .color(c.text_muted),
+                    ),
+            );
         }
         r
     }
 
     fn divider_tick(&self, key: &'static str) -> El {
-        let look = &self.state.look;
+        let look = self.look;
         let color = look.kit.alpha(look.border_base, look.border_base.a * 0.65);
         el().key(key)
             .w(ZONE_DIVIDER_WIDTH)
@@ -401,17 +529,65 @@ impl PreviewRender<'_> {
     }
 }
 
+pub(super) fn resolve_preview_surface(state: &SettingsState) -> (Option<KylverLook>, Color, Color) {
+    let base_look = &state.look;
+    let mode = state.shell_config.bar.background;
+    if mode == BarBackgroundMode::Transparent {
+        return (None, Color::TRANSPARENT, panel_border(base_look));
+    }
+    let custom_bg = resolve_bar_background_color(&state.theme_snapshot.tokens);
+    let override_look = custom_bg.map(|bg| base_look.clone().with_bar_background(bg));
+    let active_look = override_look.as_ref().unwrap_or(base_look);
+    let fill = match mode {
+        BarBackgroundMode::Opaque => {
+            if custom_bg.is_some() {
+                Color {
+                    a: 1.0,
+                    ..active_look.bg_bar
+                }
+            } else {
+                card_surface(base_look)
+            }
+        }
+        BarBackgroundMode::Glassy => {
+            let glass_alpha = if active_look.transparency.enabled
+                && active_look.transparency.surface_opacity.is_finite()
+            {
+                active_look.transparency.surface_opacity.clamp(0.45, 0.90)
+            } else {
+                0.72
+            };
+            let base = if custom_bg.is_some() {
+                active_look.bg_bar
+            } else {
+                card_surface(base_look)
+            };
+            active_look.kit.alpha(base, glass_alpha)
+        }
+        BarBackgroundMode::Transparent => Color::TRANSPARENT,
+    };
+    let border = if custom_bg.is_some() {
+        active_look.border_base
+    } else {
+        panel_border(base_look)
+    };
+    (override_look, fill, border)
+}
+
 pub(super) fn bar_preview_strip(
     state: &SettingsState,
     layout: &BarLayoutConfig,
     selected_widget_id: Option<&str>,
     available_width: f32,
 ) -> El {
-    let look = &state.look;
+    let (override_look, bg_fill, border_color) = resolve_preview_surface(state);
+    let look = override_look.as_ref().unwrap_or(&state.look);
     let metrics = PreviewMetrics::from_state(state);
     let plan = compute_overflow_plan(layout, available_width, metrics);
     let renderer = PreviewRender {
         state,
+        look,
+        bg_fill,
         metrics,
         selected_widget_id,
     };
@@ -438,8 +614,8 @@ pub(super) fn bar_preview_strip(
         .px(PREVIEW_PAD_X)
         .items_center()
         .radius(look.round(8.0))
-        .fill(card_surface(look))
-        .border(1.0, panel_border(look))
+        .fill(bg_fill)
+        .border(1.0, border_color)
         .mb(16.0);
 
     if plan.center_pinned {
@@ -463,11 +639,11 @@ pub(super) fn bar_preview_strip(
     }
 }
 
-fn overflow_chip(look: &KylverLook, count: usize) -> El {
+fn overflow_chip(look: &KylverLook, bg_fill: Color, count: usize) -> El {
     let kit = &look.kit;
     let c = &kit.c;
     let fill = kit.alpha(c.bg_accent, 0.22);
-    let ink = readable_accent_ink(look, card_surface(look), fill, c.text_accent);
+    let ink = readable_accent_ink(look, bg_fill, fill, c.text_accent);
     row()
         .key("bar-layout-preview-overflow")
         .role("img")
@@ -480,133 +656,4 @@ fn overflow_chip(look: &KylverLook, count: usize) -> El {
         .fill(fill)
         .border(1.0, kit.alpha(c.bg_accent, 0.55))
         .child(look.icon_el(IconName::MoreHorizontal, 14.0, ink))
-}
-
-fn preview_widget_chip(
-    state: &SettingsState,
-    metrics: PreviewMetrics,
-    widget_id: &str,
-    selected: bool,
-) -> El {
-    let look = &state.look;
-    let kit = &look.kit;
-    let c = &kit.c;
-    let fill = if selected {
-        kit.alpha(c.bg_accent, 0.20)
-    } else {
-        Color::TRANSPARENT
-    };
-    let border = if selected {
-        kit.alpha(c.bg_accent, 0.65)
-    } else {
-        Color::TRANSPARENT
-    };
-    let ink = if selected {
-        readable_accent_ink(look, card_surface(look), fill, c.text_accent)
-    } else {
-        c.text_base
-    };
-    let friendly = state.bar_widget_label(widget_id);
-    let target_id = widget_id.to_owned();
-    let chip = row()
-        .key(format!("bar-preview-widget-{widget_id}"))
-        .role("button")
-        .label(format!("Select {friendly} in preview"))
-        .h(26.0)
-        .px(5.0)
-        .gap(5.0)
-        .items_center()
-        .radius(look.round(5.0))
-        .fill(fill)
-        .border(1.0, border)
-        .hover(if selected {
-            kit.alpha(c.bg_accent, 0.26)
-        } else {
-            c.hover
-        })
-        .focusable(true)
-        .focus_ring(2.0, -2.0, c.border_focus)
-        .press_on_return()
-        .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut SettingsState| {
-            let _ = s.select_bar_widget(&target_id);
-        });
-
-    match widget_id {
-        "kylver.workspaces" => chip.child(workspaces_preview(look, metrics, selected)),
-        "kylver.clock" => chip.child(
-            text("Thu 10 \u{00B7} 10:42")
-                .font(small_medium_font(look))
-                .color(ink)
-                .a11y_hidden(),
-        ),
-        "kylver.keyboard-layout" => chip.child(
-            text("US")
-                .font(small_medium_font(look))
-                .color(ink)
-                .a11y_hidden(),
-        ),
-        _ => chip.child(look.icon_el(widget_icon(widget_id), 14.0, ink)),
-    }
-}
-
-fn workspaces_preview(look: &KylverLook, metrics: PreviewMetrics, selected: bool) -> El {
-    let kit = &look.kit;
-    let c = &kit.c;
-    let (shown, extra) = metrics.workspaces_counts();
-    let icon_ink = if selected { c.icon_accent } else { c.text_base };
-    let pill_w = 22.0 * metrics.font_scale.max(1.0);
-    let mut r = row()
-        .gap(ITEM_GAP)
-        .items_center()
-        .a11y_hidden()
-        .child(look.icon_el(IconName::Launcher, 14.0, icon_ink));
-    for ws in 1..=shown {
-        let active = ws == 1;
-        let pill_fill = if active {
-            kit.alpha(c.bg_accent, 0.28)
-        } else {
-            Color::TRANSPARENT
-        };
-        let pill_border = if active {
-            kit.alpha(c.bg_accent, 0.65)
-        } else {
-            control_border(look)
-        };
-        let pill_ink = if active {
-            readable_accent_ink(look, card_surface(look), pill_fill, c.text_base)
-        } else {
-            c.text_muted
-        };
-        r = r.child(
-            row()
-                .w(pill_w)
-                .h(22.0)
-                .center()
-                .radius(look.round(4.0))
-                .fill(pill_fill)
-                .border(if active { 1.0 } else { 0.0 }, pill_border)
-                .child(
-                    text(ws.to_string())
-                        .font(small_medium_font(look))
-                        .color(pill_ink),
-                ),
-        );
-    }
-    if extra > 0 {
-        r = r.child(
-            row()
-                .min_w(24.0 * metrics.text_scale.max(1.0))
-                .h(22.0)
-                .px(4.0)
-                .center()
-                .radius(look.round(4.0))
-                .child(
-                    text(format!("+{extra}"))
-                        .font(small_medium_font(look))
-                        .color(c.text_muted),
-                ),
-        );
-    }
-    r
 }

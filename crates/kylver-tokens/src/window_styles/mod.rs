@@ -10,8 +10,9 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub use color_ref::{
-    ResolvedStyleColor, StyleColorGroup, StyleColorRef, StyleColorTokenEntry,
-    WINDOW_STYLE_COLOR_TOKENS, resolve_style_color, resolve_token_color, token_display_label,
+    BAR_BG_COLOR_TOKENS, ResolvedStyleColor, StyleColorGroup, StyleColorRef, StyleColorTokenEntry,
+    WINDOW_STYLE_COLOR_TOKENS, resolve_bar_background_color, resolve_style_color,
+    resolve_token_color, token_display_label,
 };
 pub use overrides::{
     BorderStyleOverride, GlowLayerOverride, GlowStyleOverride, ShadowLayerOverride,
