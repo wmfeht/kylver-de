@@ -114,6 +114,10 @@ impl ContinuousCaptureSession {
         if let Some(frame) = self.in_flight.take() {
             frame.destroy();
         }
+        self.leased_queue.clear();
+        self.slot_damage.clear();
+        self.external_slot_meta.clear();
+        self.external_slots.clear();
         if let Some(mut pool) = self.pool.take() {
             pool.destroy_wayland();
         }

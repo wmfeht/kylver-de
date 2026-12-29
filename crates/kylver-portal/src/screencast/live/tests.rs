@@ -22,6 +22,25 @@ async fn wait_for_node_id_retains_early_format_negotiated_and_constraints_update
         allocation: BufferAllocationKind::MemFd,
     })
     .expect("send format");
+    tx.send(PwStreamEvent::BufferAdded {
+        stream_id: 1,
+        pool_generation: 2,
+        slot_id: 10,
+        buffer: crate::pw_stream::PwBufferExport::Dmabuf(crate::dmabuf_pool::DmabufDescriptor {
+            width: 1280,
+            height: 720,
+            format: PixelFormat::Argb8888,
+            modifier: crate::dmabuf_pool::DRM_FORMAT_MOD_LINEAR,
+            planes: Vec::new(),
+        }),
+    })
+    .expect("send BufferAdded");
+    tx.send(PwStreamEvent::SlotLeased {
+        stream_id: 1,
+        pool_generation: 2,
+        slot_id: 10,
+    })
+    .expect("send SlotLeased");
     tx.send(PwStreamEvent::PacingChanged {
         stream_id: 1,
         pacing: CapturePacing::Active,
@@ -34,7 +53,7 @@ async fn wait_for_node_id_retains_early_format_negotiated_and_constraints_update
     .expect("send node_id");
 
     let cancel = RequestCancelToken::new();
-    let (node_id, pacing, negotiated) = wait_for_node_id(&mut rx, &cancel)
+    let (node_id, pacing, negotiated, early_events) = wait_for_node_id(&mut rx, &cancel)
         .await
         .expect("node id assigned");
     assert_eq!(node_id, 77);
@@ -43,6 +62,23 @@ async fn wait_for_node_id_retains_early_format_negotiated_and_constraints_update
     assert_eq!(neg.format, PixelFormat::Argb8888);
     assert_eq!(neg.geometry.width, 1280);
     assert_eq!(neg.geometry.height, 720);
+    assert_eq!(early_events.len(), 2);
+    assert!(matches!(
+        early_events[0],
+        PwStreamEvent::BufferAdded {
+            pool_generation: 2,
+            slot_id: 10,
+            ..
+        }
+    ));
+    assert!(matches!(
+        early_events[1],
+        PwStreamEvent::SlotLeased {
+            pool_generation: 2,
+            slot_id: 10,
+            ..
+        }
+    ));
 
     assert_constraint_updates();
 }
@@ -51,8 +87,10 @@ fn assert_constraint_updates() {
     use crate::dmabuf_pool::{DRM_FORMAT_MOD_LINEAR, DmabufFormatOffer};
     use wayland_client::protocol::wl_shm;
 
-    // ConstraintsChanged updates dimensions and shm_formats while keeping dmabuf_formats
-    // empty (matching the SHM-only capture backend and MAP_BUFFERS PipeWire stream).
+    let offer = DmabufFormatOffer {
+        fourcc: PixelFormat::Argb8888.to_fourcc(),
+        modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+    };
     let mut cfg = StreamConfig {
         stream_id: 1,
         session_label: "s".to_owned(),
@@ -62,6 +100,7 @@ fn assert_constraint_updates() {
         height: 1,
         max_refresh_hz: 60,
         cursor_mode: CursorMode::Hidden,
+        dmabuf_device: None,
         dmabuf_formats: Vec::new(),
         shm_formats: vec![PixelFormat::Xrgb8888],
     };
@@ -69,25 +108,25 @@ fn assert_constraint_updates() {
         width: 800,
         height: 600,
         shm_formats: vec![wl_shm::Format::Argb8888],
-        dmabuf_device: None,
-        dmabuf_formats: vec![DmabufFormatOffer {
-            fourcc: PixelFormat::Argb8888.to_fourcc(),
-            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
-        }],
+        dmabuf_device: Some(0xe280),
+        dmabuf_formats: vec![offer.clone()],
     };
     assert!(apply_session_constraints(&mut cfg, &constraints));
     assert_eq!(cfg.width, 800);
     assert_eq!(cfg.height, 600);
-    assert_shm_formats(&cfg);
-    assert!(!apply_session_constraints(&mut cfg, &constraints));
-}
-
-fn assert_shm_formats(cfg: &StreamConfig) {
     assert_eq!(cfg.shm_formats, vec![PixelFormat::Argb8888]);
-    assert!(
-        cfg.dmabuf_formats.is_empty(),
-        "SHM capture streams must not advertise compositor DMA-BUF formats under MAP_BUFFERS"
-    );
+    assert_eq!(cfg.dmabuf_device, Some(0xe280));
+    assert_eq!(cfg.dmabuf_formats, vec![offer]);
+    assert!(!apply_session_constraints(&mut cfg, &constraints));
+
+    let shm_only = SessionConstraints {
+        dmabuf_device: None,
+        dmabuf_formats: Vec::new(),
+        ..constraints
+    };
+    assert!(apply_session_constraints(&mut cfg, &shm_only));
+    assert_eq!(cfg.dmabuf_device, None);
+    assert!(cfg.dmabuf_formats.is_empty());
 }
 
 #[tokio::test]

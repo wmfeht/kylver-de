@@ -138,6 +138,7 @@ impl CaptureClientState {
         let Some(frame) = session.in_flight.take() else {
             return;
         };
+        let slot = frame.slot;
         frame.discard(&mut session.pool);
         match reason {
             WEnum::Value(FailureReason::Stopped) => {
@@ -146,10 +147,12 @@ impl CaptureClientState {
                 }
             }
             WEnum::Value(FailureReason::BufferConstraints) => {
+                session.on_external_frame_failed(slot);
                 session.retry_deadline = None;
                 self.maybe_schedule_continuous_frame(session_id, qh);
             }
             other => {
+                session.on_external_frame_failed(slot);
                 // Unknown or future failure reason (e.g. session locked): schedule
                 // a bounded backoff retry so capture resumes automatically on
                 // unlock without tight-spinning.
@@ -209,9 +212,9 @@ impl CaptureClientState {
 
 impl InFlightFrame {
     fn discard(self, pool: &mut Option<ShmBufferPool>) {
-        let slot_idx = self.slot_index;
+        let slot = self.slot;
         self.destroy();
-        if let Some(pool) = pool {
+        if let (InFlightSlot::Pool(slot_idx), Some(pool)) = (slot, pool) {
             let _ = pool.release_slot(slot_idx);
         }
     }
@@ -222,7 +225,12 @@ impl SnapshotCapture {
         let frame = self.in_flight.take().ok_or_else(|| {
             CaptureError::CaptureFailed("snapshot frame ready with no active frame".to_owned())
         })?;
-        let slot_idx = frame.slot_index;
+        let InFlightSlot::Pool(slot_idx) = frame.slot else {
+            frame.destroy();
+            return Err(CaptureError::CaptureFailed(
+                "unexpected external slot in snapshot capture".to_owned(),
+            ));
+        };
         frame.destroy();
         let pool = self.pool.as_ref().ok_or_else(|| {
             CaptureError::CaptureFailed("missing snapshot buffer pool".to_owned())
@@ -235,18 +243,115 @@ impl SnapshotCapture {
     }
 }
 
+pub(super) fn accumulate_other_slot_damage(
+    slot_damage: &mut HashMap<u64, SlotDamage>,
+    ready_slot_id: u64,
+    damage: &[DamageRect],
+) {
+    for (&other_id, entry) in slot_damage.iter_mut() {
+        if other_id == ready_slot_id {
+            continue;
+        }
+        if damage.is_empty() {
+            *entry = SlotDamage::UnknownFull;
+            continue;
+        }
+        if let SlotDamage::Rects(rects) = entry {
+            rects.extend_from_slice(damage);
+            if rects.len() > crate::pw_stream::MAX_DAMAGE_RECTS {
+                *entry = SlotDamage::UnknownFull;
+            }
+        }
+    }
+    slot_damage.insert(ready_slot_id, SlotDamage::Rects(Vec::new()));
+}
+
 impl ContinuousCaptureSession {
+    fn on_external_frame_failed(&mut self, slot: InFlightSlot) {
+        let InFlightSlot::External {
+            pool_generation,
+            slot_id,
+        } = slot
+        else {
+            return;
+        };
+        sessions::reset_all_slot_damage(&mut self.slot_damage);
+        if pool_generation == self.external_pool_generation
+            && self.external_slots.get(slot_id).is_some()
+        {
+            self.return_slot_unused(pool_generation, slot_id, true);
+        }
+    }
+
     fn deliver_frame(&mut self) -> bool {
         let Some(mut frame) = self.in_flight.take() else {
             return true;
         };
         self.retry_deadline = None;
-        let slot_idx = frame.slot_index;
+        let slot = frame.slot;
         let transform = frame.transform;
         let damage = std::mem::take(&mut frame.damage);
         let pts = frame.presentation_time_ns;
         frame.destroy();
 
+        match slot {
+            InFlightSlot::External {
+                pool_generation,
+                slot_id,
+            } => self.deliver_external_frame(pool_generation, slot_id, transform, damage, pts),
+            InFlightSlot::Pool(slot_idx) => {
+                self.deliver_pool_frame(slot_idx, transform, damage, pts)
+            }
+        }
+    }
+
+    fn deliver_external_frame(
+        &mut self,
+        pool_generation: u64,
+        slot_id: u64,
+        transform: wl_output::Transform,
+        damage: Vec<DamageRect>,
+        presentation_time_ns: Option<u64>,
+    ) -> bool {
+        if !self.active() {
+            sessions::reset_all_slot_damage(&mut self.slot_damage);
+            self.return_slot_unused(pool_generation, slot_id, false);
+            return false;
+        }
+        let meta = (pool_generation == self.external_pool_generation)
+            .then(|| self.external_slot_meta.get(&slot_id).copied())
+            .flatten();
+        let Some(meta) = meta.filter(|_| self.external_slots.get(slot_id).is_some()) else {
+            self.return_slot_unused(pool_generation, slot_id, false);
+            return true;
+        };
+        accumulate_other_slot_damage(&mut self.slot_damage, slot_id, &damage);
+        let cursor = self.cursor.as_ref().map(|c| c.state.clone());
+        let _ = self
+            .event_tx
+            .send(CaptureSessionEvent::SlotFrameReady(SlotCapturedFrame {
+                session_id: self.session_id,
+                width: meta.width,
+                height: meta.height,
+                stride: meta.stride,
+                format: meta.format,
+                pool_generation,
+                slot_id,
+                transform,
+                damage,
+                presentation_time_ns,
+                cursor,
+            }));
+        true
+    }
+
+    fn deliver_pool_frame(
+        &mut self,
+        slot_idx: usize,
+        transform: wl_output::Transform,
+        damage: Vec<DamageRect>,
+        pts: Option<u64>,
+    ) -> bool {
         if !self.active() {
             if let Some(ref mut pool) = self.pool {
                 let _ = pool.release_slot(slot_idx);
@@ -295,8 +400,11 @@ impl CursorCaptureSubsession {
             return;
         };
         self.retry_deadline = None;
-        let slot_idx = frame.slot_index;
+        let slot = frame.slot;
         frame.destroy();
+        let InFlightSlot::Pool(slot_idx) = slot else {
+            return;
+        };
         if let Some(ref mut pool) = self.pool {
             if let Some(slot) = pool.slot(slot_idx)
                 && self.state.read_bitmap(slot)
@@ -323,5 +431,49 @@ impl CursorState {
         } else {
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_damage_accumulates_onto_other_slots_and_clears_ready_slot() {
+        let mut map = HashMap::from([
+            (1_u64, SlotDamage::Rects(Vec::new())),
+            (2_u64, SlotDamage::Rects(Vec::new())),
+            (3_u64, SlotDamage::UnknownFull),
+        ]);
+        let r1 = DamageRect {
+            x: 10,
+            y: 20,
+            width: 30,
+            height: 40,
+        };
+        accumulate_other_slot_damage(&mut map, 1, &[r1]);
+        assert_eq!(map.get(&1), Some(&SlotDamage::Rects(Vec::new())));
+        assert_eq!(map.get(&2), Some(&SlotDamage::Rects(vec![r1])));
+        assert_eq!(map.get(&3), Some(&SlotDamage::UnknownFull));
+
+        let many: Vec<DamageRect> = (0..=crate::pw_stream::MAX_DAMAGE_RECTS)
+            .map(|i| DamageRect {
+                x: i32::try_from(i).unwrap_or(0),
+                y: 0,
+                width: 4,
+                height: 4,
+            })
+            .collect();
+        accumulate_other_slot_damage(&mut map, 1, &many);
+        assert_eq!(map.get(&1), Some(&SlotDamage::Rects(Vec::new())));
+        assert_eq!(map.get(&2), Some(&SlotDamage::UnknownFull));
+
+        map.insert(2, SlotDamage::Rects(vec![r1]));
+        accumulate_other_slot_damage(&mut map, 1, &[]);
+        assert_eq!(map.get(&2), Some(&SlotDamage::UnknownFull));
+
+        map.insert(1, SlotDamage::Rects(vec![r1]));
+        sessions::reset_all_slot_damage(&mut map);
+        assert!(map.values().all(|v| *v == SlotDamage::UnknownFull));
     }
 }
