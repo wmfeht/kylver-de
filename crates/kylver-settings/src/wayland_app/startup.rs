@@ -58,7 +58,7 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
     let runtime = create_runtime(initial_target, initial_w, initial_h, &rune_surface)?;
     let (_instance_guard, instance_rx) = start_instance_server();
     let (_watcher_guard, watcher_rx) = start_watcher();
-    let mut event_loop: EventLoop<'static, LoopData> =
+    let event_loop: EventLoop<'static, LoopData> =
         EventLoop::try_new().context("failed to create calloop event loop")?;
     let loop_handle = event_loop.handle();
     let loop_signal = event_loop.get_signal();
@@ -70,8 +70,9 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
         instance_rx,
         watcher_rx,
     )?;
-    let mut data = LoopData {
+    let data = LoopData {
         conn,
+        qh,
         wayland,
         wl_surface,
         xdg_surface,
@@ -93,6 +94,14 @@ pub fn run_wayland_settings(initial_target: PageTarget) -> Result<()> {
         loop_signal,
     };
 
+    run_settings_loop(event_loop, data, xdg_toplevel)
+}
+
+fn run_settings_loop(
+    mut event_loop: EventLoop<'static, LoopData>,
+    mut data: LoopData,
+    xdg_toplevel: xdg_toplevel::XdgToplevel,
+) -> Result<()> {
     // Process any events captured during initial roundtrip, render the opening frame, and arm
     // the adaptive hardware-polling timer only if the opening page requires it.
     data.dispatch_and_render();

@@ -595,3 +595,172 @@ fn settings_page_scrolls_full_detent_per_wheel_click_and_numeric_accumulates_hir
         Some(2.0)
     );
 }
+
+fn clipboard_fixture() -> (WaylandFixture, wl_data_device::WlDataDevice) {
+    let mut fixture = WaylandFixture::new(&[
+        ("wl_compositor", 1, 4),
+        ("wl_seat", 2, 7),
+        ("wl_data_device_manager", 3, 3),
+    ]);
+    let seat = fixture.state.seat.clone().expect("seat");
+    let ddm = fixture
+        .state
+        .data_device_manager
+        .clone()
+        .expect("data_device_manager");
+    let device = ddm.get_data_device(&seat, &fixture.qh, ());
+    fixture.state.data_device = Some(device.clone());
+    (fixture, device)
+}
+
+fn read_source_send(
+    fixture: &mut WaylandFixture,
+    source: &wl_data_source::WlDataSource,
+    mime_type: &str,
+) -> Vec<u8> {
+    use std::io::Read;
+
+    let (mut read_fd, write_fd) = std::io::pipe().expect("pipe");
+    fixture.send(
+        source,
+        wl_data_source::Event::Send {
+            mime_type: mime_type.to_owned(),
+            fd: write_fd.into(),
+        },
+    );
+    let mut out = Vec::new();
+    read_fd.read_to_end(&mut out).expect("read clipboard pipe");
+    out
+}
+
+#[test]
+fn write_clipboard_utf8_requires_manager_device_and_press_serial() {
+    let mut no_mgr = WaylandFixture::new(&[("wl_compositor", 1, 4), ("wl_seat", 2, 7)]);
+    assert!(
+        !no_mgr
+            .state
+            .write_clipboard_utf8(&no_mgr.conn, &no_mgr.qh, "192.168.1.1".into())
+    );
+
+    let (mut fixture, _device) = clipboard_fixture();
+    assert!(
+        !fixture
+            .state
+            .write_clipboard_utf8(&fixture.conn, &fixture.qh, "192.168.1.1".into())
+    );
+
+    let seat = fixture.state.seat.clone().expect("seat");
+    let caps =
+        wl_seat::Capability::Pointer | wl_seat::Capability::Keyboard | wl_seat::Capability::Touch;
+    fixture.send(
+        &seat,
+        wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        },
+    );
+
+    let pointer = fixture.state.pointer.clone().expect("pointer");
+    for (serial, st) in [
+        (41, wl_pointer::ButtonState::Pressed),
+        (42, wl_pointer::ButtonState::Released),
+    ] {
+        fixture.send(
+            &pointer,
+            wl_pointer::Event::Button {
+                serial,
+                time: serial,
+                button: 0x110,
+                state: WEnum::Value(st),
+            },
+        );
+    }
+    assert_eq!(fixture.state.last_input_serial, Some(41));
+
+    let keyboard = fixture.state.keyboard.clone().expect("keyboard");
+    for (serial, st) in [
+        (51, wl_keyboard::KeyState::Pressed),
+        (52, wl_keyboard::KeyState::Released),
+    ] {
+        fixture.send(
+            &keyboard,
+            wl_keyboard::Event::Key {
+                serial,
+                time: serial,
+                key: 28,
+                state: WEnum::Value(st),
+            },
+        );
+    }
+    assert_eq!(fixture.state.last_input_serial, Some(51));
+
+    let surface = fixture.surface();
+    let touch = fixture.state.touch.clone().expect("touch");
+    fixture.send(
+        &touch,
+        wl_touch::Event::Down {
+            serial: 61,
+            time: 5,
+            surface,
+            id: 0,
+            x: 1.0,
+            y: 1.0,
+        },
+    );
+    assert_eq!(fixture.state.last_input_serial, Some(61));
+}
+
+#[test]
+fn write_clipboard_utf8_serves_utf8_mimes_and_ignores_stale_cancel() {
+    let (mut fixture, _device) = clipboard_fixture();
+    fixture.state.last_input_serial = Some(77);
+
+    assert!(fixture.state.write_clipboard_utf8(
+        &fixture.conn,
+        &fixture.qh,
+        "192.168.1.42".to_owned()
+    ));
+    let first = fixture
+        .state
+        .clipboard_source
+        .clone()
+        .expect("first source");
+
+    for mime in [MIME_UTF8, MIME_TEXT_PLAIN, MIME_UTF8_LEGACY] {
+        assert_eq!(
+            read_source_send(&mut fixture, &first, mime),
+            b"192.168.1.42",
+            "mime {mime}"
+        );
+    }
+    assert!(read_source_send(&mut fixture, &first, "image/png").is_empty());
+
+    assert!(
+        fixture
+            .state
+            .write_clipboard_utf8(&fixture.conn, &fixture.qh, "10.0.0.1".to_owned())
+    );
+    let second = fixture
+        .state
+        .clipboard_source
+        .clone()
+        .expect("second source");
+    assert_ne!(first.id(), second.id());
+
+    fixture.send(&first, wl_data_source::Event::Cancelled);
+    assert_eq!(
+        fixture.state.clipboard_source.as_ref().map(Proxy::id),
+        Some(second.id())
+    );
+    assert_eq!(
+        fixture.state.clipboard_source_text.as_deref(),
+        Some("10.0.0.1")
+    );
+    assert_eq!(
+        read_source_send(&mut fixture, &second, MIME_UTF8),
+        b"10.0.0.1"
+    );
+
+    fixture.send(&second, wl_data_source::Event::Cancelled);
+    assert!(fixture.state.clipboard_source.is_none());
+    assert!(fixture.state.clipboard_source_text.is_none());
+}

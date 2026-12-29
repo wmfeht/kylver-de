@@ -5,9 +5,16 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use super::{SettingsPage, SettingsState};
 use crate::host::{KylverSettingsHost, NetworkSettingsSnapshot};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CopiedDetail {
+    key: String,
+    expires_at: Instant,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetworkDevicePendingOp {
@@ -53,6 +60,8 @@ pub(crate) struct NetworkDeviceOpsState {
     next_generation: u64,
     pending: BTreeMap<String, PendingEntry>,
     failures: BTreeMap<String, NetworkDeviceFailure>,
+    pending_clipboard_copy: Option<String>,
+    copied_detail: Option<CopiedDetail>,
     tx: Sender<DeviceOpCompletion>,
     rx: Receiver<DeviceOpCompletion>,
     #[cfg(test)]
@@ -66,6 +75,8 @@ impl Default for NetworkDeviceOpsState {
             next_generation: 0,
             pending: BTreeMap::new(),
             failures: BTreeMap::new(),
+            pending_clipboard_copy: None,
+            copied_detail: None,
             tx,
             rx,
             #[cfg(test)]
@@ -102,6 +113,8 @@ fn run_guarded(label: &str, work: impl FnOnce() -> Result<(), String>) -> Result
 }
 
 impl SettingsState {
+    pub(crate) const COPY_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
+
     #[must_use]
     pub fn network_device_pending_op(&self, iface: &str) -> Option<NetworkDevicePendingOp> {
         let key = normalize_iface_key(iface);
@@ -121,6 +134,54 @@ impl SettingsState {
     #[must_use]
     pub fn has_pending_network_ops(&self) -> bool {
         !self.hardware_ops.network.pending.is_empty()
+    }
+
+    pub fn copy_network_detail(&mut self, key: &str, value: &str) {
+        self.copy_network_detail_at(key, value, Instant::now());
+    }
+
+    pub(crate) fn copy_network_detail_at(&mut self, key: &str, value: &str, now: Instant) {
+        if value.trim().is_empty() {
+            return;
+        }
+        let ops = &mut self.hardware_ops.network;
+        ops.pending_clipboard_copy = Some(value.to_owned());
+        ops.copied_detail = Some(CopiedDetail {
+            key: key.to_owned(),
+            expires_at: now + Self::COPY_FEEDBACK_DURATION,
+        });
+    }
+
+    #[must_use]
+    pub fn is_network_detail_copied(&self, key: &str) -> bool {
+        self.hardware_ops
+            .network
+            .copied_detail
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+    }
+
+    pub(crate) fn take_pending_clipboard_copy(&mut self) -> Option<String> {
+        self.hardware_ops.network.pending_clipboard_copy.take()
+    }
+
+    pub(crate) fn report_clipboard_copy_failed(&mut self) {
+        self.hardware_ops.network.copied_detail = None;
+        self.save_error = Some("Could not copy value to clipboard.".to_owned());
+        self.clear_status_banner();
+    }
+
+    pub(crate) fn tick_copied_network_detail(&mut self, now: Instant) -> bool {
+        let expired = self
+            .hardware_ops
+            .network
+            .copied_detail
+            .as_ref()
+            .is_some_and(|c| now >= c.expires_at);
+        if expired {
+            self.hardware_ops.network.copied_detail = None;
+        }
+        expired
     }
 
     fn dispatch_network_async(&self) -> bool {
