@@ -66,7 +66,12 @@ pub use conflicts::{
 };
 pub use file_index::{
     DEFAULT_FILE_INDEX_BUDGET, DEFAULT_FILE_INDEX_MAX_DEPTH, DEFAULT_FILE_INDEX_MAX_ENTRIES,
-    FileIndex, FileIndexLimits, IndexedFile, IndexedFileMatch,
+    FileIndex, FileIndexLimits, Frecency, GENERATED_TREE_GLOBS, INDEX_TIME_BUDGET,
+    INITIAL_DIRECTORY_BATCH, IndexOptions, IndexedFile, IndexedFileMatch, MAX_INDEX_DEPTH,
+    MAX_INDEX_ENTRIES, MAX_PENDING_DIRECTORIES, MIN_REFRESH_INTERVAL, PUBLISH_INTERVAL,
+    PathMatcher, PathQuery, RESULT_LIMIT, SearchCoverage, SearchEvent, SearchExclusions,
+    SearchHandle, SearchItem, SearchLimits, SharedIndex, SplitHighlights, TextScore,
+    fold_for_search, index_paths, index_paths_with_options, refresh_search_indexes_for_directory,
 };
 pub use fzf::{FzfMatch, compare_match_score, fzf_score, fzf_score_token};
 pub use history::{

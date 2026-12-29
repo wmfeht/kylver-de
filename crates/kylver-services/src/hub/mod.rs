@@ -17,6 +17,7 @@ mod brightness;
 mod capture;
 mod configuration;
 mod decorations;
+mod file_index;
 mod init;
 mod launch;
 mod paths;
