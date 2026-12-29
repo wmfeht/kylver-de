@@ -478,9 +478,9 @@ fn assert_keybind_search(state: &mut SettingsState) {
 }
 
 fn assert_nav_counts() {
-    // NAV_GROUPS, NAV_ENTRIES, and SettingsPage::ALL stay 1:1 synchronized across all 16 pages.
-    assert_eq!(SettingsPage::ALL.len(), 16);
-    assert_eq!(NAV_ENTRIES.len(), 16);
+    // NAV_GROUPS, NAV_ENTRIES, and SettingsPage::ALL stay 1:1 synchronized across all 17 pages.
+    assert_eq!(SettingsPage::ALL.len(), 17);
+    assert_eq!(NAV_ENTRIES.len(), 17);
     assert_eq!(NAV_GROUPS.len(), 4);
 }
 
@@ -517,6 +517,11 @@ const PAGE_ALIASES: &[(&str, SettingsPage)] = &[
     ("notif", SettingsPage::Notifications),
     ("toasts", SettingsPage::Notifications),
     ("dnd", SettingsPage::Notifications),
+    ("window-styles", SettingsPage::WindowStyles),
+    ("windowstyles", SettingsPage::WindowStyles),
+    ("window-style", SettingsPage::WindowStyles),
+    ("styles", SettingsPage::WindowStyles),
+    ("borders", SettingsPage::WindowStyles),
     ("windows", SettingsPage::Windows),
     ("windows-workspaces", SettingsPage::Windows),
     ("workspaces", SettingsPage::Windows),

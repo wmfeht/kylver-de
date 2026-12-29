@@ -7,15 +7,12 @@ use kylver_tokens::{
 };
 use rune::{Color, Cursor, El, Shadow, TextStyle, col, el, row, text};
 
-use super::styles_fire_preview::{FirePreviewSpec, apply_fire_preview_border};
-use super::styles_liquid_metal_preview::{
-    LiquidMetalPreviewSpec, apply_liquid_metal_preview_border,
-};
-use super::styles_plasma_preview::{PlasmaPreviewSpec, apply_plasma_preview_border};
+use super::fire_preview::{FirePreviewSpec, apply_fire_preview_border};
+use super::liquid_metal_preview::{LiquidMetalPreviewSpec, apply_liquid_metal_preview_border};
+use super::plasma_preview::{PlasmaPreviewSpec, apply_plasma_preview_border};
 
 use crate::controls::{
     body_font, card_surface, mono_font, panel_border, row_desc_font, row_title_font, scaled_font,
-    section_heading_font,
 };
 use crate::state::SettingsState;
 
@@ -34,82 +31,6 @@ struct PreviewBorderCtx<'a> {
     is_light: bool,
     style: &'a ResolvedWindowStyle,
     key_prefix: &'a str,
-}
-
-#[must_use]
-pub(super) fn overview_styles_section(state: &SettingsState, content_width: f32) -> El {
-    let look = &state.look;
-    let tokens = &state.theme_snapshot.tokens;
-    let tiles = WindowStyleState::ALL
-        .into_iter()
-        .map(|st| overview_preview_tile(look, tokens, st, content_width));
-    let content = row()
-        .w_full()
-        .min_w(0.0)
-        .px(20.0)
-        .pt(26.0)
-        .pb(20.0)
-        .gap(16.0)
-        .flex_wrap()
-        .justify_around()
-        .items_start()
-        .children(tiles);
-
-    col()
-        .key("windows-styles-section")
-        .w_full()
-        .min_w(0.0)
-        .child(overview_heading_row(look))
-        .child(preview_stage_container(
-            look,
-            "windows-styles-overview-stage",
-            content,
-        ))
-}
-
-fn overview_heading_row(look: &KylverLook) -> El {
-    let c = &look.kit.c;
-    row()
-        .w_full()
-        .min_w(0.0)
-        .pt(24.0)
-        .pb(12.0)
-        .items_center()
-        .gap(12.0)
-        .child(
-            text("WINDOW STYLES")
-                .font(section_heading_font(look))
-                .color(c.text_muted)
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            row()
-                .key("windows-open-styles-editor")
-                .role("button")
-                .label("Edit borders, glow and shadows")
-                .px(8.0)
-                .py(4.0)
-                .gap(4.0)
-                .items_center()
-                .radius(look.round(6.0))
-                .hover(look.kit.alpha(c.bg_accent, 0.10))
-                .press(c.pressed)
-                .cursor(Cursor::Pointer)
-                .focusable(true)
-                .focus_ring(2.0, -1.0, c.border_focus)
-                .press_on_return()
-                .on_press(|s: &mut SettingsState| {
-                    s.open_window_styles_editor(WindowStyleState::Dragging);
-                })
-                .child(
-                    text("Edit borders, glow and shadows")
-                        .font(row_title_font(look))
-                        .color(c.text_accent)
-                        .a11y_hidden(),
-                )
-                .child(look.icon_el(IconName::ChevronRight, 14.0, c.text_accent)),
-        )
 }
 
 #[must_use]
@@ -146,65 +67,6 @@ fn preview_stage_container(look: &KylverLook, key: &'static str, content: El) ->
                 .a11y_hidden(),
         )
         .child(content)
-}
-
-fn overview_preview_tile(
-    look: &KylverLook,
-    tokens: &SemanticTokens,
-    style_state: WindowStyleState,
-    content_width: f32,
-) -> El {
-    let c = &look.kit.c;
-    let resolved = resolve_window_style(style_state, tokens);
-    let subtitle = resolved.overview_subtitle();
-    let tile_w = if content_width >= 940.0 { 228.0 } else { 220.0 };
-
-    col()
-        .key(format!("windows-style-card-{}", style_state.as_str()))
-        .role("button")
-        .label(format!(
-            "Edit {} window style: {subtitle}",
-            style_state.label()
-        ))
-        .w(tile_w)
-        .min_w(218.0)
-        .px(12.0)
-        .py(10.0)
-        .gap(24.0)
-        .items_center()
-        .radius(look.round(10.0))
-        .hover(look.kit.alpha(c.bg_accent, 0.06))
-        .press(look.kit.alpha(c.bg_accent, 0.12))
-        .cursor(Cursor::Pointer)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, c.border_focus)
-        .press_on_return()
-        .on_press(move |s: &mut SettingsState| {
-            s.open_window_styles_editor(style_state);
-        })
-        .child(mini_terminal_window(
-            look,
-            tokens,
-            &resolved,
-            &format!("overview-preview-{}", style_state.as_str()),
-        ))
-        .child(
-            col()
-                .items_center()
-                .gap(3.0)
-                .child(
-                    text(style_state.label())
-                        .font(row_title_font(look))
-                        .color(c.text_strong)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(subtitle)
-                        .font(row_desc_font(look))
-                        .color(c.text_muted)
-                        .a11y_hidden(),
-                ),
-        )
 }
 
 fn editor_state_tab(look: &KylverLook, tokens: &SemanticTokens, spec: EditorTabSpec) -> El {

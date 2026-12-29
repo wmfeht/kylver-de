@@ -57,6 +57,7 @@ pub enum SettingsPage {
     Bar,
     Launcher,
     Notifications,
+    WindowStyles,
     Windows,
     Keybinds,
     Extensions,
@@ -71,12 +72,13 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Appearance,
         Self::AppSync,
         Self::Bar,
         Self::Launcher,
         Self::Notifications,
+        Self::WindowStyles,
         Self::Windows,
         Self::Keybinds,
         Self::Extensions,
@@ -99,6 +101,7 @@ impl SettingsPage {
             "bar" => Some(Self::Bar),
             "launcher" => Some(Self::Launcher),
             "notifications" => Some(Self::Notifications),
+            "window-styles" => Some(Self::WindowStyles),
             "windows" => Some(Self::Windows),
             "keybinds" => Some(Self::Keybinds),
             "extensions" => Some(Self::Extensions),
@@ -201,7 +204,6 @@ pub(crate) fn scroll_key_for_section(section: &str) -> Option<String> {
         "hdr" => Some("displays-hdr-section".to_owned()),
         "lock-keys" | "lockscreen-keys" => Some("power-lock-keys-section".to_owned()),
         "workspaces" | "workspace" => Some("windows-workspaces-section".to_owned()),
-        "styles" | "window-styles" => Some("windows-styles-section".to_owned()),
         "spacing" | "gaps" => Some("windows-spacing-section".to_owned()),
         "layout" | "tiling" => Some("windows-layout-section".to_owned()),
         _ => None,
@@ -212,9 +214,12 @@ impl SettingsPage {
     #[must_use]
     pub const fn section(self) -> NavSection {
         match self {
-            Self::Appearance | Self::AppSync | Self::Bar | Self::Launcher | Self::Notifications => {
-                NavSection::Personalization
-            }
+            Self::Appearance
+            | Self::AppSync
+            | Self::Bar
+            | Self::Launcher
+            | Self::Notifications
+            | Self::WindowStyles => NavSection::Personalization,
             Self::Windows | Self::Keybinds | Self::Extensions => NavSection::Workspace,
             Self::Displays | Self::Input | Self::Audio | Self::Network | Self::Bluetooth => {
                 NavSection::Devices
@@ -235,6 +240,7 @@ impl SettingsPage {
             | Self::Bar
             | Self::Launcher
             | Self::Notifications
+            | Self::WindowStyles
             | Self::Windows
             | Self::Extensions
             | Self::Audio => &[ConfigFileKind::Shell],
@@ -258,6 +264,7 @@ impl SettingsPage {
             Self::Bar => ("Bar", "bar"),
             Self::Launcher => ("Launcher", "launcher"),
             Self::Notifications => ("Notifications", "notifications"),
+            Self::WindowStyles => ("Window styles", "window-styles"),
             Self::Windows => ("Windows & Workspaces", "windows"),
             Self::Keybinds => ("Keybinds", "keybinds"),
             Self::Extensions => ("Extensions & Scripts", "extensions"),
@@ -288,7 +295,7 @@ pub struct NavGroup {
     pub entries: &'static [NavEntry],
 }
 
-const PERSONALIZATION_ENTRIES: [NavEntry; 5] = [
+const PERSONALIZATION_ENTRIES: [NavEntry; 6] = [
     NavEntry {
         page: SettingsPage::Appearance,
         label: "Appearance",
@@ -318,6 +325,12 @@ const PERSONALIZATION_ENTRIES: [NavEntry; 5] = [
         label: "Notifications",
         subtitle: "Anchor, decks, timeouts, rules",
         icon: IconName::Bell,
+    },
+    NavEntry {
+        page: SettingsPage::WindowStyles,
+        label: "Window styles",
+        subtitle: "Borders, glow, shadows",
+        icon: IconName::AppWindow,
     },
 ];
 
@@ -419,12 +432,13 @@ pub const NAV_GROUPS: &[NavGroup] = &[
     },
 ];
 
-pub const NAV_ENTRIES: [NavEntry; 16] = [
+pub const NAV_ENTRIES: [NavEntry; 17] = [
     PERSONALIZATION_ENTRIES[0],
     PERSONALIZATION_ENTRIES[1],
     PERSONALIZATION_ENTRIES[2],
     PERSONALIZATION_ENTRIES[3],
     PERSONALIZATION_ENTRIES[4],
+    PERSONALIZATION_ENTRIES[5],
     WORKSPACE_ENTRIES[0],
     WORKSPACE_ENTRIES[1],
     WORKSPACE_ENTRIES[2],
@@ -451,6 +465,7 @@ impl SettingsState {
             SettingsPage::Bar => pages::bar::matches_query(self, &query),
             SettingsPage::Launcher => pages::launcher::matches_query(self, &query),
             SettingsPage::Notifications => pages::notifications::matches_query(self, &query),
+            SettingsPage::WindowStyles => pages::window_styles::matches_query(self, &query),
             SettingsPage::Windows => pages::windows::matches_query(self, &query),
             SettingsPage::Keybinds => pages::keybinds::matches_query(self, &query),
             SettingsPage::Extensions => pages::extensions::matches_query(self, &query),

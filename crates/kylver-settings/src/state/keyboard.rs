@@ -195,14 +195,9 @@ impl SettingsState {
         self.close(tx);
     }
 
-    fn dismiss_open_subview(&mut self, tx: &mut Tx) -> bool {
+    fn dismiss_open_subview(&mut self, _tx: &mut Tx) -> bool {
         if self.page == crate::state::SettingsPage::Startup && self.startup.add_open {
             self.hide_startup_add_form();
-            return true;
-        }
-        if self.page == crate::state::SettingsPage::Windows && self.window_styles_ui.editor_open {
-            self.close_window_styles_editor();
-            tx.focus("windows-open-styles-editor", true);
             return true;
         }
         false

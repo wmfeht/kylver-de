@@ -166,7 +166,7 @@ fn click_control(rt: &mut Panel, key: &str, context: &str) {
 
 #[test]
 fn renders_all_fifteen_pages_cpu_only_with_instances_and_r8_atlas() {
-    assert_eq!(SettingsPage::ALL.len(), 16);
+    assert_eq!(SettingsPage::ALL.len(), 17);
     assert_eq!(NAV_GROUPS.len(), 4);
 
     let viewports = [
@@ -296,6 +296,10 @@ fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
 
     // Every keyword in SEARCH_KEYWORDS must produce non-empty build() output.
     let cases: &[(SettingsPage, &str)] = &[
+        (
+            SettingsPage::WindowStyles,
+            pages::window_styles::SEARCH_KEYWORDS,
+        ),
         (SettingsPage::Windows, pages::windows::SEARCH_KEYWORDS),
         (SettingsPage::Keybinds, pages::keybinds::SEARCH_KEYWORDS),
         (SettingsPage::Extensions, pages::extensions::SEARCH_KEYWORDS),
@@ -312,6 +316,7 @@ fn pages_five_through_eight_search_keywords_always_render_matching_sections() {
             );
             let mut menu_layer = Vec::new();
             let built = match page {
+                SettingsPage::WindowStyles => pages::window_styles::build(&state, &mut menu_layer),
                 SettingsPage::Windows => pages::windows::build(&state, &mut menu_layer),
                 SettingsPage::Keybinds => pages::keybinds::build(&state),
                 SettingsPage::Extensions => pages::extensions::build(&state, &mut menu_layer),
@@ -510,6 +515,7 @@ fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::E
         SettingsPage::Bar => pages::bar::build(probe, &mut menu_layer),
         SettingsPage::Launcher => pages::launcher::build(probe, &mut menu_layer),
         SettingsPage::Notifications => pages::notifications::build(probe, &mut menu_layer),
+        SettingsPage::WindowStyles => pages::window_styles::build(probe, &mut menu_layer),
         SettingsPage::Windows => pages::windows::build(probe, &mut menu_layer),
         SettingsPage::Keybinds => pages::keybinds::build(probe),
         SettingsPage::Extensions => pages::extensions::build(probe, &mut menu_layer),

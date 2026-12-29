@@ -6,11 +6,10 @@ use kylver_tokens::{
     WindowStyleField, WindowStyleState, WindowStylesOverride,
 };
 
-use super::{CustomColorPickerState, SettingsState};
+use super::{CustomColorPickerState, SettingsPage, SettingsState};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowStylesUiState {
-    pub editor_open: bool,
     pub selected_state: WindowStyleState,
     pub selected_glow_layer: usize,
     pub custom_color_modal: Option<CustomColorPickerState>,
@@ -19,7 +18,6 @@ pub struct WindowStylesUiState {
 impl Default for WindowStylesUiState {
     fn default() -> Self {
         Self {
-            editor_open: false,
             selected_state: WindowStyleState::Dragging,
             selected_glow_layer: 0,
             custom_color_modal: None,
@@ -28,20 +26,9 @@ impl Default for WindowStylesUiState {
 }
 
 impl SettingsState {
-    pub fn open_window_styles_editor(&mut self, state: WindowStyleState) {
-        self.window_styles_ui.editor_open = true;
-        self.window_styles_ui.selected_state = state;
-        self.window_styles_ui.selected_glow_layer = 0;
-        self.window_styles_ui.custom_color_modal = None;
-        self.open_choice = None;
-        self.nav.page_scroll.pending_offset = Some(0.0);
-    }
-
-    pub fn close_window_styles_editor(&mut self) {
-        self.window_styles_ui.editor_open = false;
-        self.window_styles_ui.custom_color_modal = None;
-        self.open_choice = None;
-        self.nav.page_scroll.pending_offset = Some(0.0);
+    pub fn open_window_styles(&mut self, state: WindowStyleState) {
+        self.navigate_to(SettingsPage::WindowStyles);
+        self.select_window_style_state(state);
     }
 
     pub fn select_window_style_state(&mut self, state: WindowStyleState) {

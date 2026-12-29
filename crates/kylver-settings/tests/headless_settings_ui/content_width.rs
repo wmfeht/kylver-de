@@ -73,6 +73,7 @@ fn issue_731_wide_viewports_cap_and_center_both_content_tiers() {
         SettingsPage::Displays,
         SettingsPage::Bar,
         SettingsPage::Audio,
+        SettingsPage::WindowStyles,
     ];
 
     for size in [(1920.0, 1080.0), (2560.0, 1080.0)] {
@@ -102,7 +103,7 @@ fn issue_731_window_styles_editor_and_search_tier_switching() {
     );
 
     let _ = rt.update_state(|s, _| {
-        s.open_window_styles_editor(kylver_tokens::WindowStyleState::Focused);
+        s.open_window_styles(kylver_tokens::WindowStyleState::Focused);
         true
     });
     settle_drawer(&mut rt);
@@ -111,10 +112,14 @@ fn issue_731_window_styles_editor_and_search_tier_switching() {
         WIDE_CONTENT_MAX_WIDTH
     );
     assert_centered_in_pane(
-        element_rect(&rt, "settings-page-body-windows", "window styles editor"),
+        element_rect(
+            &rt,
+            "settings-page-body-window-styles",
+            "window styles page",
+        ),
         pane,
         WIDE_CONTENT_MAX_WIDTH,
-        "window styles editor",
+        "window styles page",
     );
 
     let _ = rt.update_state(|s, _| {
