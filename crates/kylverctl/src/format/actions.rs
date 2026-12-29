@@ -85,6 +85,7 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::Dpms { action, .. } => dpms_confirmation(action),
         ControlRequest::Input { command } => input_confirmation(command),
         ControlRequest::Sync { command } => default_sync_confirmation(command),
+        ControlRequest::Diagnostics => "Diagnostics completed".to_owned(),
         ControlRequest::Hdr { command } => default_hdr_confirmation(command),
         ControlRequest::Rules { command } => super::rules::default_rules_confirmation(command),
         ControlRequest::SetGpuConfig(_) => "GPU configuration saved".to_owned(),

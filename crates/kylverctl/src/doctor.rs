@@ -5,6 +5,7 @@ pub mod automation;
 mod binaries;
 mod compositor_ipc;
 mod hardware_seat;
+mod live_diagnostics;
 mod multi_gpu;
 mod runtime_env;
 mod systemd_dbus;
@@ -88,6 +89,7 @@ impl DoctorCheck {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DoctorReport {
     automation: Option<Box<kylver_protocol::automation::DoctorAutomationReport>>,
+    pub live_diagnostics: Option<kylver_protocol::ipc::DiagnosticReport>,
     pub overall: CheckStatus,
     pub checks: Vec<DoctorCheck>,
 }
@@ -104,7 +106,23 @@ impl DoctorReport {
             overall,
             checks,
             automation: None,
+            live_diagnostics: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_live_diagnostics(
+        mut self,
+        report: Option<kylver_protocol::ipc::DiagnosticReport>,
+    ) -> Self {
+        if let Some(ref diag) = report {
+            let live_overall = live_diagnostics::worst_status(diag);
+            if live_overall > self.overall {
+                self.overall = live_overall;
+            }
+        }
+        self.live_diagnostics = report;
+        self
     }
 
     #[must_use = "propagate the doctor exit code to the process"]
@@ -121,6 +139,9 @@ impl DoctorReport {
         let mut obj = Map::new();
         if let Some(report) = &self.automation {
             obj.insert("automation".into(), serde_json::json!(report));
+        }
+        if let Some(diag) = &self.live_diagnostics {
+            obj.insert("diagnostics".into(), serde_json::json!(diag));
         }
         obj.insert(
             "overall".to_owned(),
@@ -268,7 +289,13 @@ pub fn run_doctor(ctx: &DoctorContext) -> DoctorReport {
     checks.extend(check_assets_config(ctx));
     checks.extend(check_systemd_dbus(ctx));
 
-    DoctorReport::from_checks(checks)
+    let live_diag = if live_session {
+        live_diagnostics::try_live_diagnostics(&ctx.socket_path)
+    } else {
+        None
+    };
+
+    DoctorReport::from_checks(checks).with_live_diagnostics(live_diag)
 }
 
 fn read_non_empty_path(var: &str) -> Option<PathBuf> {

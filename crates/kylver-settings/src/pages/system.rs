@@ -169,6 +169,11 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         first = false;
         out.push(card);
     }
+    if let Some(card) = diagnostics::dependency_diagnostics_section(state, look, &query) {
+        out.push(section_heading(look, "DIAGNOSTICS", first));
+        first = false;
+        out.push(card);
+    }
     if let Some(card) = editor_reload_section(state, look, &query) {
         out.push(section_heading(look, "DEFAULTS & RELOAD", first));
         first = false;
@@ -684,9 +689,9 @@ mod tests {
         let host: Arc<dyn KylverSettingsHost> = Arc::new(InMemorySettingsHost::new());
         let mut state = SettingsState::new(host, SettingsPage::System);
 
-        // Identity card + 4 sections (Health & Services, Defaults & Reload, Diagnostics & Paths, Reset).
+        // Identity card + 5 sections (Health & Services, Diagnostics, Defaults & Reload, Diagnostics & Paths, Reset).
         let els = build(&state);
-        assert_eq!(els.len(), 9);
+        assert_eq!(els.len(), 11);
 
         for word in [
             "session", "wayland", "desktop", "hdr.toml", "reload", "reset",

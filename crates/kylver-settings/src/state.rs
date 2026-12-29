@@ -46,6 +46,7 @@ pub(crate) use bar::builtin_bar_widget_label;
 mod bluetooth;
 mod color_picker;
 mod devices;
+mod diagnostics;
 mod displays;
 mod extensions;
 mod fields;
@@ -68,6 +69,7 @@ mod system;
 pub use bluetooth::{
     BluetoothAdapterPendingOp, BluetoothDevicePendingOp, BluetoothDiscoveryFailure,
 };
+pub use diagnostics::{DIAGNOSTICS_COPY_KEY, DiagnosticsRunState};
 pub use hdr::{
     HDR_DRAFT_APP_ID_EDIT_KEY, HDR_DRAFT_APP_ID_ERROR, HDR_DRAFT_APP_ID_FIELD_KEY,
     HDR_DRAFT_APP_ID_INPUT_KEY,
@@ -199,6 +201,7 @@ pub struct StartupUiState {
 #[derive(Default)]
 pub(crate) struct HardwareOps {
     pub(crate) bluetooth: bluetooth::BluetoothOpsState,
+    pub(crate) diagnostics: diagnostics::SystemDiagnosticsState,
     pub(crate) network: network::NetworkDeviceOpsState,
     pub(crate) saved_idle_delays: SavedIdleDelays,
 }

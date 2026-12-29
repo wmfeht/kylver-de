@@ -31,6 +31,7 @@ use crate::{
     shell_protocol::ShellCommandReply, shell_supervisor::ShellOwnershipMode, state::KylverState,
 };
 
+mod diagnostics;
 mod gpu;
 mod input;
 mod layouts;

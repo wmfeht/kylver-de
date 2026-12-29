@@ -259,3 +259,28 @@ pub(in crate::host) fn resolve_font_families(
             .to_owned(),
     ))
 }
+
+pub(in crate::host) fn run_system_diagnostics(
+    host: &InMemorySettingsHost,
+) -> kylver_protocol::ipc::DiagnosticReport {
+    let mut g = host.lock_diagnostics();
+    g.run_calls += 1;
+    if let Some(report) = g.report_override.clone() {
+        return report;
+    }
+    kylver_protocol::ipc::DiagnosticReport::from_checks(
+        vec![kylver_protocol::ipc::DiagnosticCheck {
+            id: "audio.pipewire".to_owned(),
+            category: "audio".to_owned(),
+            name: "PipeWire".to_owned(),
+            requirement: kylver_protocol::ipc::DiagnosticRequirement::Required,
+            status: kylver_protocol::ipc::DiagnosticStatus::Ok,
+            version: Some("1.2.0".to_owned()),
+            summary: "PipeWire reachable (1 sink(s), 1 source(s))".to_owned(),
+            detail: None,
+            remediation: None,
+            duration_ms: 8,
+        }],
+        8,
+    )
+}

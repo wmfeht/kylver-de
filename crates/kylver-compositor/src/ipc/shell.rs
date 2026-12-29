@@ -21,6 +21,12 @@ pub(super) const SYNC_SHELL_COMMAND_TARGET: &str = "__kylver_sync__";
 
 pub(super) const SYNC_SHELL_COMMAND_ACTION: &str = "sync";
 
+pub(super) const DIAGNOSTICS_SHELL_COMMAND_TARGET: &str = "__kylver_diagnostics__";
+
+pub(super) const DIAGNOSTICS_SHELL_COMMAND_ACTION: &str = "run";
+
+pub(super) const DIAGNOSTICS_SHELL_REPLY_TIMEOUT: Duration = Duration::from_secs(12);
+
 fn is_control_response_envelope(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
     let Some(status) = obj.get("status").and_then(serde_json::Value::as_str) else {
         return false;
@@ -88,7 +94,10 @@ pub(super) fn relay(
     }) {
         return DispatchOutcome::Immediate(ControlResponse::err("protected shell panel"));
     }
-    if target.trim() == SYNC_SHELL_COMMAND_TARGET {
+    if matches!(
+        target.trim(),
+        SYNC_SHELL_COMMAND_TARGET | DIAGNOSTICS_SHELL_COMMAND_TARGET
+    ) {
         return DispatchOutcome::Immediate(ControlResponse::err("reserved internal shell target"));
     }
     if !state.shell.is_connected() {
@@ -143,6 +152,21 @@ pub(super) fn sync(state: &mut KylverState, command: SyncCommand) -> DispatchOut
         SYNC_SHELL_COMMAND_ACTION,
         &args_json,
         SYNC_SHELL_REPLY_TIMEOUT,
+    )
+}
+
+pub(super) fn diagnostics(state: &mut KylverState) -> DispatchOutcome {
+    if !state.shell.is_connected() {
+        return DispatchOutcome::Immediate(ControlResponse::err(
+            "kylver-shell is not connected; start kylver-shell to run live diagnostics",
+        ));
+    }
+    send_command(
+        state,
+        DIAGNOSTICS_SHELL_COMMAND_TARGET,
+        DIAGNOSTICS_SHELL_COMMAND_ACTION,
+        "{}",
+        DIAGNOSTICS_SHELL_REPLY_TIMEOUT,
     )
 }
 

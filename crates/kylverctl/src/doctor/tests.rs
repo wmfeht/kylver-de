@@ -555,3 +555,136 @@ fn theme_and_shell_toml_fail_on_dangling_symlinks_and_pass_on_valid_symlinks() {
         CheckStatus::Pass
     );
 }
+
+fn sample_live_diagnostic_report() -> kylver_protocol::ipc::DiagnosticReport {
+    use kylver_protocol::ipc::{
+        DiagnosticCheck, DiagnosticReport, DiagnosticRequirement, DiagnosticStatus,
+    };
+    DiagnosticReport::from_checks(
+        vec![
+            DiagnosticCheck {
+                id: "audio.pipewire".to_owned(),
+                category: "audio".to_owned(),
+                name: "PipeWire".to_owned(),
+                requirement: DiagnosticRequirement::Required,
+                status: DiagnosticStatus::Ok,
+                version: Some("1.2.0".to_owned()),
+                summary: "PipeWire reachable".to_owned(),
+                detail: None,
+                remediation: None,
+                duration_ms: 5,
+            },
+            DiagnosticCheck {
+                id: "bluetooth.bluez".to_owned(),
+                category: "bluetooth".to_owned(),
+                name: "BlueZ".to_owned(),
+                requirement: DiagnosticRequirement::Optional,
+                status: DiagnosticStatus::Missing,
+                version: None,
+                summary: "BlueZ not running".to_owned(),
+                detail: None,
+                remediation: Some("Start BlueZ via your service manager.".to_owned()),
+                duration_ms: 3,
+            },
+        ],
+        8,
+    )
+}
+
+fn spawn_mock_diagnostics_server(
+    socket_path: &std::path::Path,
+    report_json: serde_json::Value,
+) -> std::thread::JoinHandle<()> {
+    use kylver_protocol::ipc::{ControlRequest, ControlResponse, read_request, write_response};
+    let listener = std::os::unix::net::UnixListener::bind(socket_path).expect("bind mock socket");
+    std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let req = read_request(&stream).expect("read request");
+            let resp = match req {
+                ControlRequest::Status => ControlResponse::ok_data(
+                    "ok",
+                    serde_json::json!({
+                        "wayland_display": "wayland-1",
+                        "outputs": [],
+                        "windows": [],
+                        "panels": [],
+                        "shell_connected": true,
+                        "shell_ownership_mode": "compositor-owned",
+                        "shell_supervisor_state": "running",
+                        "shell_restart_count": 0
+                    }),
+                ),
+                ControlRequest::Diagnostics => ControlResponse::ok_data("ok", report_json.clone()),
+                other => panic!("unexpected request: {other:?}"),
+            };
+            write_response(&mut stream, &resp).expect("write response");
+        }
+    })
+}
+
+#[test]
+fn doctor_queries_live_diagnostics_and_maps_optional_vs_required_exit_codes() {
+    use kylver_protocol::ipc::{
+        DiagnosticCheck, DiagnosticReport, DiagnosticRequirement, DiagnosticStatus,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let socket_path = tmp.path().join("kylver.sock");
+    let live_report = sample_live_diagnostic_report();
+    let report_json = serde_json::to_value(&live_report).expect("serialize report");
+    let server = spawn_mock_diagnostics_server(&socket_path, report_json);
+
+    let (_fixture, mut ctx) = build_healthy_fixture();
+    ctx.socket_path = socket_path;
+    let report = run_doctor(&ctx);
+    server.join().expect("server thread");
+
+    assert_eq!(report.live_diagnostics, Some(live_report));
+    assert_eq!(report.overall, CheckStatus::Warn);
+    assert_eq!(report.exit_code(false), ExitCode::SUCCESS);
+    assert_eq!(report.exit_code(true), ExitCode::FAILURE);
+
+    let json = report.to_json_value();
+    assert_eq!(
+        json.get("diagnostics")
+            .and_then(|v| v.get("outcome"))
+            .and_then(|v| v.as_str()),
+        Some("issues")
+    );
+    let human = crate::format::format_doctor_report(&report, false).expect("human format");
+    assert!(human.contains("[dependencies]"), "{human}");
+    assert!(human.contains("MISSING"), "{human}");
+
+    let required_fail = DoctorReport::from_checks(Vec::new()).with_live_diagnostics(Some(
+        DiagnosticReport::from_checks(
+            vec![DiagnosticCheck {
+                id: "audio.pipewire".to_owned(),
+                category: "audio".to_owned(),
+                name: "PipeWire".to_owned(),
+                requirement: DiagnosticRequirement::Required,
+                status: DiagnosticStatus::TimedOut,
+                version: None,
+                summary: "timed out".to_owned(),
+                detail: None,
+                remediation: None,
+                duration_ms: 1800,
+            }],
+            1800,
+        ),
+    ));
+    assert_eq!(required_fail.overall, CheckStatus::Fail);
+    assert_eq!(required_fail.exit_code(false), ExitCode::FAILURE);
+    assert_eq!(required_fail.exit_code(true), ExitCode::FAILURE);
+}
+
+#[test]
+fn doctor_falls_back_to_offline_checks_when_socket_unavailable() {
+    let (_fixture, ctx) = build_healthy_fixture();
+    let report = run_doctor(&ctx);
+    assert!(report.live_diagnostics.is_none());
+    assert_eq!(
+        find_check(&report, "compositor_ipc.status").status,
+        CheckStatus::Warn
+    );
+}

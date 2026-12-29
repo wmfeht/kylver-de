@@ -19,6 +19,9 @@ pub fn format_doctor_report(report: &DoctorReport, json: bool) -> Result<String>
             append_check(&mut out, check);
         }
     }
+    if let Some(ref diag) = report.live_diagnostics {
+        append_live_diagnostics(&mut out, diag);
+    }
     Ok(out.trim_end().to_owned())
 }
 
@@ -32,6 +35,12 @@ fn append_summary(out: &mut String, report: &DoctorReport) {
             CheckStatus::Warn => warn_count += 1,
             CheckStatus::Fail => fail_count += 1,
         }
+    }
+    if let Some(ref diag) = report.live_diagnostics {
+        let counts = diag.counts();
+        pass_count += counts.ok;
+        warn_count += counts.optional_issues;
+        fail_count += counts.required_issues;
     }
 
     let _ = writeln!(
@@ -60,5 +69,31 @@ fn append_check(out: &mut String, check: &DoctorCheck) {
 fn append_note(out: &mut String, label: &str, note: Option<&str>) {
     if let Some(text) = note.map(str::trim).filter(|s| !s.is_empty()) {
         let _ = writeln!(out, "        {label}{text}");
+    }
+}
+
+fn append_live_diagnostics(out: &mut String, diag: &kylver_protocol::ipc::DiagnosticReport) {
+    let _ = writeln!(out, "\n[dependencies]");
+    let _ = writeln!(out, "  {}", diag.summary_line());
+    for check in &diag.checks {
+        let req = match check.requirement {
+            kylver_protocol::ipc::DiagnosticRequirement::Required => "req",
+            kylver_protocol::ipc::DiagnosticRequirement::Optional => "opt",
+        };
+        let status = check.status.label().to_ascii_uppercase();
+        let ver = check
+            .version
+            .as_deref()
+            .map(|v| format!(" ({v})"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  {status:<11} [{req}]  {:<32}  {}{ver}",
+            check.id, check.summary
+        );
+        if !check.status.is_healthy() {
+            append_note(out, "detail: ", check.detail.as_deref());
+            append_note(out, "fix:    ", check.remediation.as_deref());
+        }
     }
 }

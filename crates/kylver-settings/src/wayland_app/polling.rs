@@ -9,6 +9,9 @@ use super::{LoopData, SettingsPage, adaptive_poll_interval};
 impl LoopData {
     fn hardware_schedule(&mut self) -> Option<(SettingsPage, Duration)> {
         self.runtime.inspect_state(|s| {
+            if s.has_pending_diagnostics_run() {
+                return Some((s.page, Duration::from_millis(100)));
+            }
             let discovering = s.bluetooth.default_adapter().is_some_and(|a| a.discovering);
             let interval = adaptive_poll_interval(
                 s.page,

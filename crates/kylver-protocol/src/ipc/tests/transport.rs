@@ -288,6 +288,10 @@ fn sync_requests_use_extended_client_read_timeout() {
         }),
         SYNC_IO_TIMEOUT
     );
+    assert_eq!(
+        request_read_timeout(&ControlRequest::Diagnostics),
+        SYNC_IO_TIMEOUT
+    );
     assert_eq!(SYNC_IO_TIMEOUT, Duration::from_secs(15));
     for action in [
         "bluetooth-pair",

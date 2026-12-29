@@ -94,6 +94,10 @@ pub const SYNC_SHELL_COMMAND_TARGET: &str = "__kylver_sync__";
 
 pub const SYNC_SHELL_COMMAND_ACTION: &str = "sync";
 
+pub const DIAGNOSTICS_SHELL_COMMAND_TARGET: &str = "__kylver_diagnostics__";
+
+pub const DIAGNOSTICS_SHELL_COMMAND_ACTION: &str = "run";
+
 const DEFAULT_SESSION_CONFIRM_COUNTDOWN_SECS: u64 = 0;
 
 const MAX_SESSION_CONFIRM_COUNTDOWN_SECS: u64 = 300;

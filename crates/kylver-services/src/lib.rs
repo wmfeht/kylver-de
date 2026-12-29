@@ -7,6 +7,7 @@ pub mod clipboard_history;
 pub mod clock;
 pub mod compositor;
 pub mod config;
+pub mod diagnostics;
 pub mod editor;
 pub mod fcitx5;
 pub mod fs_watch;
