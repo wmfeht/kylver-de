@@ -131,8 +131,9 @@ impl SyncService {
                     .to_owned(),
             ));
         };
-        self.set_global_tone(resolved)?;
-        self.run_if_auto_sync(None, inputs)
+        self.set_default_tone(resolved);
+        let next_inputs = inputs.clone().with_tone(resolved);
+        self.run_if_auto_sync(None, &next_inputs)
     }
 
     fn auto_sync_decision(&self, target_id: Option<&str>) -> AutoSyncDecision {

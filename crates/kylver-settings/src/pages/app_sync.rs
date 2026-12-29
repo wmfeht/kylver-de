@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_kit::{IconName, KylverLook, to_rune_color};
+use kylver_kit::{IconName, KylverLook};
 use kylver_luau::{ManifestSource, SyncCategory};
 use kylver_protocol::ipc::SyncTargetState;
 use kylver_services::{EditorTarget, SyncPluginDescriptor};
-use kylver_tokens::{Rgba, SemanticTokens, ThemeTone};
-use rune::{El, col, el, row, text};
+use rune::{El, row, text};
 
 use super::plugin_drawer::{PluginRow, expanded_id};
-use super::tone::{tone_label, tone_selector};
+use super::tone::tone_label;
 use crate::controls::{
-    BadgeTone, RowSpec, action_button, badge_pill, control_border, group_card, icon_button,
-    option_row, panel_border, row_desc_font, row_title_font, section_heading, small_medium_font,
-    switch_row,
+    BadgeTone, RowSpec, action_button, badge_pill, group_card, icon_button, option_row,
+    row_desc_font, row_title_font, section_heading, switch_row,
 };
 use crate::schema_form::{SchemaFormTarget, schema_matches_query};
 use crate::search::{SearchMeta, SearchQuery};
@@ -36,12 +34,6 @@ const SYNC_AUTO_META: SearchMeta = SearchMeta::new(
     "Automatically reconcile active targets whenever theme, input, wallpaper, or sync settings change.",
     "auto sync theme setting changes automatic reconcile",
 );
-const GLOBAL_TONE_META: SearchMeta = SearchMeta::new(
-    "app-sync-global-tone-row",
-    "Global Theme Tone",
-    "Perceptual OKLab luminance and WCAG contrast transform applied to synced app palettes.",
-    "global theme tone default darker lighter contrast swatch palette oklab",
-);
 const SYNC_SUMMARY_META: SearchMeta = SearchMeta::new(
     "app-sync-actions-summary",
     "Synchronization",
@@ -55,12 +47,7 @@ const TARGETS_LIST_META: SearchMeta = SearchMeta::new(
     "targets apps toolkits terminals editors cli browsers desktop bundled custom synced conflict error disabled",
 );
 
-const OVERVIEW_METAS: &[SearchMeta] = &[
-    SYNC_ENABLED_META,
-    SYNC_AUTO_META,
-    GLOBAL_TONE_META,
-    SYNC_SUMMARY_META,
-];
+const OVERVIEW_METAS: &[SearchMeta] = &[SYNC_ENABLED_META, SYNC_AUTO_META, SYNC_SUMMARY_META];
 
 const CATEGORY_ORDER: [SyncCategory; 6] = [
     SyncCategory::Toolkit,
@@ -70,18 +57,6 @@ const CATEGORY_ORDER: [SyncCategory; 6] = [
     SyncCategory::Browser,
     SyncCategory::Desktop,
 ];
-
-#[must_use]
-pub fn tone_preview_swatches(tokens: &SemanticTokens, tone: ThemeTone) -> [Rgba; 5] {
-    let toned = tokens.with_tone(tone);
-    [
-        toned.surface.base,
-        toned.surface.raised,
-        toned.border.base,
-        toned.text.base,
-        toned.surface.accent,
-    ]
-}
 
 #[must_use]
 pub fn summarize_sync_targets(targets: &[SyncPluginDescriptor]) -> (usize, usize, usize) {
@@ -411,36 +386,11 @@ fn top_controls_card(state: &SettingsState, look: &KylverLook, query: &SearchQue
         )));
     }
 
-    if GLOBAL_TONE_META.matches(query) {
-        rows.push(Some(global_tone_row(state, look)));
-    }
-
     if SYNC_SUMMARY_META.matches(query) {
         rows.push(Some(sync_summary_row(state, look)));
     }
 
     group_card(look, rows)
-}
-
-fn global_tone_row(state: &SettingsState, look: &KylverLook) -> El {
-    let tone = state.sync_global_tone;
-    let tone_strip = tone_selector(
-        look,
-        "app-sync-global-tone",
-        tone,
-        SettingsState::set_sync_global_tone,
-    );
-
-    let swatch_strip = tone_swatch_strip(look, &state.theme_snapshot.tokens, tone);
-    let controls = col()
-        .gap(8.0)
-        .min_w(0.0)
-        .max_w_full()
-        .items_end()
-        .child(tone_strip)
-        .child(swatch_strip);
-
-    option_row(look, GLOBAL_TONE_META.row_spec(), controls)
 }
 
 fn sync_summary_row(state: &SettingsState, look: &KylverLook) -> El {
@@ -506,50 +456,6 @@ fn sync_summary_row(state: &SettingsState, look: &KylverLook) -> El {
         },
         controls,
     )
-}
-
-fn tone_swatch_strip(look: &KylverLook, tokens: &SemanticTokens, tone: ThemeTone) -> El {
-    let swatches = tone_preview_swatches(tokens, tone);
-    let specs: [(&str, &str, Rgba); 5] = [
-        ("base", "Base", swatches[0]),
-        ("raised", "Raised", swatches[1]),
-        ("border", "Border", swatches[2]),
-        ("text", "Text", swatches[3]),
-        ("accent", "Accent", swatches[4]),
-    ];
-
-    let mut strip = row()
-        .key("app-sync-tone-swatches")
-        .px(10.0)
-        .py(6.0)
-        .gaps(6.0, 10.0)
-        .flex_wrap()
-        .max_w_full()
-        .items_center()
-        .radius(look.round(8.0))
-        .fill(look.fill.muted)
-        .border(1.0, panel_border(look));
-
-    for (slug, label, color) in specs {
-        let chip = row()
-            .key(format!("app-sync-swatch-{slug}"))
-            .gap(5.0)
-            .items_center()
-            .child(
-                el().size(14.0, 14.0)
-                    .radius(look.round(4.0))
-                    .fill(to_rune_color(color))
-                    .border(1.0, control_border(look)),
-            )
-            .child(
-                text(label.to_owned())
-                    .font(small_medium_font(look))
-                    .color(look.kit.c.text_muted),
-            );
-        strip = strip.child(chip);
-    }
-
-    strip
 }
 
 #[derive(Clone, Copy)]

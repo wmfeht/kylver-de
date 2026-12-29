@@ -18,6 +18,7 @@ impl SettingsState {
         self.record_host_result(self.host.save_theme_variant(slug, tone), None);
         self.shell_config = self.host.shell_config();
         self.config_health = self.host.config_health();
+        self.refresh_sync();
         self.rebuild_look();
     }
 

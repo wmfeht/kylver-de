@@ -22,10 +22,8 @@ impl SyncService {
     }
 
     pub fn set_global_tone(&self, tone: ThemeTone) -> Result<SyncConfig, ServiceError> {
-        self.mutate_config(|cfg| {
-            cfg.tone = tone;
-            Ok(())
-        })
+        self.set_default_tone(tone);
+        Ok(self.config())
     }
 
     pub fn set_target_mode(

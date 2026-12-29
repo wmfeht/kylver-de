@@ -23,6 +23,7 @@ pub(in crate::host) fn set_theme_preset(host: &InMemorySettingsHost, slug: &str)
     };
     g.theme_snapshot.tokens = entry.tokens;
     g.theme_snapshot.active_preset = entry.slug;
+    g.refresh_sync_tone_from_appearance();
     g.advance_theme_revision();
     Ok(())
 }

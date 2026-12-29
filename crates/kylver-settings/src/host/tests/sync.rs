@@ -4,7 +4,6 @@ use std::fs;
 
 use kylver_protocol::ipc::{SyncTargetMode, SyncToneOverride};
 use kylver_services::{ServicePaths, SyncLedger};
-use kylver_tokens::ThemeTone;
 use serde_json::json;
 
 use crate::host::{KylverSettingsHost, LiveSettingsHost};
@@ -98,15 +97,6 @@ fn offline_fallback_defers_writes_and_tracks_pending_until_sync_now() {
     host.sync_set_target_tone("kylver.demo", SyncToneOverride::Darker)
         .expect("set target tone");
     assert_eq!(fs::read_to_string(&target_file).expect("read"), sentinel);
-
-    host.sync_set_global_tone(ThemeTone::Lighter)
-        .expect("set global tone");
-    assert_eq!(fs::read_to_string(&target_file).expect("read"), sentinel);
-    assert!(
-        SyncLedger::load_from_path(&ledger_path)
-            .expect("load ledger")
-            .pending_global
-    );
 
     host.sync_set_target_setting("kylver.demo", "label", json!("custom"))
         .expect("set setting");

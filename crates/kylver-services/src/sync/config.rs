@@ -90,8 +90,6 @@ pub struct SyncConfig {
     #[serde(default = "default_debounce_ms")]
     pub debounce_ms: u64,
     #[serde(default)]
-    pub tone: ThemeTone,
-    #[serde(default)]
     pub trusted_exec_targets: Vec<String>,
     #[serde(default)]
     pub targets: BTreeMap<String, TargetUserConfig>,
@@ -103,7 +101,6 @@ impl Default for SyncConfig {
             enabled: true,
             auto_sync_on_change: true,
             debounce_ms: DEFAULT_SYNC_DEBOUNCE_MS,
-            tone: ThemeTone::Default,
             trusted_exec_targets: Vec::new(),
             targets: BTreeMap::new(),
         }

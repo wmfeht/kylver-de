@@ -218,19 +218,25 @@ fn check_app_sync(rt: &mut Panel, compact: bool, ctx: &str) {
     navigate(rt, SettingsPage::AppSync);
     step_expect_frame(rt, ctx);
     let els = rt.runtime().elements();
-    let row = find_el(&els, "settings-row-app-sync-global-tone-row").rect;
-    let title = find_el(&els, "settings-row-title-app-sync-global-tone-row").rect;
-    let swatches = find_el(&els, "app-sync-tone-swatches").rect;
+    assert!(
+        rt.runtime()
+            .find("settings-row-app-sync-global-tone-row")
+            .is_none(),
+        "{ctx}: Global Theme Tone row must be removed"
+    );
+    let row = find_el(&els, "settings-row-app-sync-actions-summary").rect;
+    let title = find_el(&els, "settings-row-title-app-sync-actions-summary").rect;
+    let run_all = find_el(&els, "app-sync-run-all").rect;
 
     assert!(
-        title[2] >= 115.0,
-        "{ctx}: Global Theme Tone title too narrow ({}px)",
+        title[2] >= 100.0,
+        "{ctx}: Synchronization title too narrow ({}px)",
         title[2]
     );
-    assert_no_overlap(title, swatches, &format!("{ctx} app sync tone"));
-    assert_within_x(swatches, row, &format!("{ctx} app sync swatches"));
+    assert_no_overlap(title, run_all, &format!("{ctx} app sync actions"));
+    assert_within_x(run_all, row, &format!("{ctx} app sync run all"));
     if compact {
-        assert_below(swatches, title, &format!("{ctx} app sync swatches"));
+        assert_below(run_all, title, &format!("{ctx} app sync run all"));
     }
 }
 

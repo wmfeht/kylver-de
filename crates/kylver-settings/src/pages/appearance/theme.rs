@@ -33,7 +33,7 @@ const CURRENT_THEME_META: SearchMeta = SearchMeta::new(
 const THEME_VARIANT_META: SearchMeta = SearchMeta::new(
     "shell-theme-variant",
     "Shell theme variant",
-    "Adjust the shell and Settings for this theme. Synced apps use their own tone.",
+    "Adjust the shell, Settings, and synced apps for this theme unless an app sets its own override.",
     "shell theme variant default darker lighter contrast tone settings",
 );
 const WALLPAPER_META: SearchMeta = SearchMeta::new(

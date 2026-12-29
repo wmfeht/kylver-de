@@ -8,7 +8,7 @@ use kylver_protocol::ipc::{
     SyncToneOverride,
 };
 use kylver_services::SyncPluginDescriptor;
-use kylver_tokens::{SemanticTokens, ThemeTone};
+use kylver_tokens::SemanticTokens;
 use serde_json::Value;
 
 pub(in crate::host) fn sync_status(host: &InMemorySettingsHost) -> SyncStatusSnapshot {
@@ -62,21 +62,6 @@ pub(in crate::host) fn sync_set_auto(host: &InMemorySettingsHost, auto_sync: boo
     let mut g = host.lock();
     g.guard_config_write(ConfigFileKind::Sync)?;
     g.sync_auto = auto_sync;
-    Ok(())
-}
-
-pub(in crate::host) fn sync_set_global_tone(
-    host: &InMemorySettingsHost,
-    tone: ThemeTone,
-) -> HostResult {
-    let mut g = host.lock();
-    g.guard_config_write(ConfigFileKind::Sync)?;
-    g.sync_global_tone = tone;
-    for target in &mut g.sync_targets {
-        if target.tone_override.is_none() {
-            target.effective_tone = tone;
-        }
-    }
     Ok(())
 }
 
@@ -237,6 +222,18 @@ pub(in crate::host) fn sync_reload_plugins(host: &InMemorySettingsHost) -> HostR
 }
 
 impl super::InMemoryInner {
+    pub(in crate::host) fn refresh_sync_tone_from_appearance(&mut self) {
+        let tone = self
+            .shell_config
+            .theme_variant(&self.theme_snapshot.active_preset);
+        self.sync_global_tone = tone;
+        for target in &mut self.sync_targets {
+            if target.tone_override.is_none() {
+                target.effective_tone = tone;
+            }
+        }
+    }
+
     fn sync_target(&mut self, id: &str) -> HostResult<&mut SyncPluginDescriptor> {
         self.sync_targets
             .iter_mut()

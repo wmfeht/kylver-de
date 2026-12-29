@@ -4,11 +4,14 @@ use super::*;
 use kylver_tokens::{ThemeTone, TypeOverride, WallpaperFit};
 
 #[test]
-fn shell_theme_variant_is_live_per_preset_and_independent_of_app_sync() {
+fn shell_theme_variant_is_live_per_preset_and_drives_app_sync_default_tone() {
     let (host, mut rt) = open_page_at_size(SettingsPage::Appearance, (MIN_WIDTH, MIN_HEIGHT));
     let _ = rt.update_state(|s, tx| {
         s.set_theme_preset("kylver-dark", tx);
-        s.set_sync_global_tone(ThemeTone::Lighter);
+        s.set_sync_target_tone(
+            "kylver.ghostty",
+            kylver_protocol::ipc::SyncToneOverride::Darker,
+        );
         s.search_query.replace_text("theme variant");
         true
     });
@@ -29,7 +32,21 @@ fn shell_theme_variant_is_live_per_preset_and_independent_of_app_sync() {
         rt.inspect_state(|s| {
             assert_eq!(s.look.bg_base, expected.bg_base);
             assert_eq!(s.look.text_base, expected.text_base);
-            assert_eq!(s.sync_global_tone, ThemeTone::Lighter);
+            assert_eq!(s.sync_global_tone, tone);
+            assert_eq!(
+                s.sync_targets
+                    .iter()
+                    .find(|t| t.id == "kylver.kitty")
+                    .map(|t| t.effective_tone),
+                Some(tone)
+            );
+            assert_eq!(
+                s.sync_targets
+                    .iter()
+                    .find(|t| t.id == "kylver.ghostty")
+                    .map(|t| t.effective_tone),
+                Some(ThemeTone::Darker)
+            );
             assert_eq!(s.theme_snapshot, original);
         });
     }
@@ -40,7 +57,9 @@ fn shell_theme_variant_is_live_per_preset_and_independent_of_app_sync() {
             s.look.bg_base,
             kylver_kit::KylverLook::from_tokens(&s.theme_snapshot.tokens).bg_base
         );
+        assert_eq!(s.sync_global_tone, ThemeTone::Default);
         s.set_theme_preset("kylver-dark", tx);
+        assert_eq!(s.sync_global_tone, ThemeTone::Contrast);
         true
     });
     assert_eq!(rt.inspect_state(|s| s.look.bg_base), contrast);
@@ -50,6 +69,7 @@ fn shell_theme_variant_is_live_per_preset_and_independent_of_app_sync() {
         rt.inspect_state(|s| s.look.bg_base),
         kylver_kit::KylverLook::from_tokens(&original.tokens).bg_base
     );
+    assert_eq!(rt.inspect_state(|s| s.sync_global_tone), ThemeTone::Default);
 }
 
 #[test]

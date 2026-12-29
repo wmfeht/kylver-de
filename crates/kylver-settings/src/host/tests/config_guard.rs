@@ -208,7 +208,6 @@ fn malformed_sync_toml_blocks_writes_and_preserves_after_repair() {
     host.sync_set_enabled(false).expect("save after repair");
     let reloaded = SyncConfig::load_from_path(&sync_path).expect("reload repaired");
     assert!(!reloaded.enabled);
-    assert_eq!(reloaded.tone, ThemeTone::Contrast);
     assert_eq!(reloaded.debounce_ms, 250);
 }
 
@@ -263,7 +262,6 @@ fn hot_reload_malformed_sync_toml_retains_last_good_status_and_surfaces_error() 
     let initial = host.sync_status();
     assert!(initial.enabled);
     assert!(!initial.auto_sync_on_change);
-    assert_eq!(initial.global_tone, ThemeTone::Contrast);
     assert_eq!(host.config_health().sync, ConfigFileStatus::Ok);
 
     fs::write(
@@ -274,7 +272,6 @@ fn hot_reload_malformed_sync_toml_retains_last_good_status_and_surfaces_error() 
     let while_broken = host.sync_status();
     assert!(while_broken.enabled);
     assert!(!while_broken.auto_sync_on_change);
-    assert_eq!(while_broken.global_tone, ThemeTone::Contrast);
     let health = host.config_health();
     let (err_path, _) = health
         .error_for(ConfigFileKind::Sync)

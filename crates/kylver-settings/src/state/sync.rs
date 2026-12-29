@@ -10,7 +10,6 @@ pub use pause::{SyncPauseScope, SyncWriteConfirm, target_has_conflict};
 use kylver_luau::ManifestSource;
 use kylver_protocol::ipc::{SyncRevertMode, SyncTargetMode, SyncTargetState, SyncToneOverride};
 use kylver_services::EditorTarget;
-use kylver_tokens::ThemeTone;
 use serde_json::Value;
 
 use super::SettingsState;
@@ -140,19 +139,6 @@ impl SettingsState {
                 .find(|t| t.id == id)
                 .is_some_and(|t| t.detected),
         }
-    }
-
-    pub fn set_sync_global_tone(&mut self, tone: ThemeTone) {
-        if !self.guard_config_write(ConfigFileKind::Sync) {
-            return;
-        }
-        let suffix = self.sync_pending_suffix(true);
-        self.finish_sync_change(self.host.sync_set_global_tone(tone), || {
-            Some(format!(
-                "Global theme tone set to {}{suffix}",
-                tone.as_str()
-            ))
-        });
     }
 
     pub fn set_sync_target_mode(&mut self, id: &str, mode: SyncTargetMode) {

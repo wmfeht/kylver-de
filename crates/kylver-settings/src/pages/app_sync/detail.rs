@@ -333,8 +333,11 @@ fn tone_row(
         menu_layer,
     );
     let tone_desc = match target.tone_override {
-        None => format!("Global tone: {}", tone_label(target.effective_tone)),
-        Some(ov) => format!("Overriding global tone: {}", tone_label(ov)),
+        None => format!(
+            "Following Appearance variant: {}",
+            tone_label(target.effective_tone)
+        ),
+        Some(ov) => format!("Overriding Appearance variant: {}", tone_label(ov)),
     };
     option_row(
         look,

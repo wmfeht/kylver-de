@@ -63,7 +63,7 @@ impl SyncService {
         }
 
         Ok(SyncPreviewReport {
-            global_tone: config.tone,
+            global_tone: self.effective_default_tone(inputs),
             targets: previews,
         })
     }

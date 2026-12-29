@@ -7,8 +7,15 @@ use kylver_protocol::ipc::{
     SyncStatusSnapshot, SyncTargetMode, SyncTargetRunOutcome, SyncTargetState, SyncToneOverride,
 };
 use kylver_services::{SyncPluginDescriptor, SyncRuntimeInputs};
-use kylver_tokens::ThemeTone;
 use serde_json::Value;
+
+fn refresh_offline_default_tone(host: &LiveSettingsHost) {
+    let theme = host.theme_snapshot();
+    let variant = host
+        .load_shell_config_tracked()
+        .theme_variant(&theme.active_preset);
+    host.sync_service.set_default_tone(variant);
+}
 
 pub(in crate::host) fn sync_status(host: &LiveSettingsHost) -> SyncStatusSnapshot {
     host.refresh_sync_config_health();
@@ -16,6 +23,7 @@ pub(in crate::host) fn sync_status(host: &LiveSettingsHost) -> SyncStatusSnapsho
         return snapshot;
     }
     let _ = host.sync_service.reload_config();
+    refresh_offline_default_tone(host);
     host.sync_service.status_snapshot()
 }
 
@@ -24,6 +32,7 @@ pub(in crate::host) fn sync_plugin_descriptors(
 ) -> Vec<SyncPluginDescriptor> {
     host.refresh_sync_config_health();
     let _ = host.sync_service.reload_config();
+    refresh_offline_default_tone(host);
     let mut descriptors = host.sync_service.plugin_descriptors();
     if let Some(snapshot) = shell_sync_status(host) {
         for desc in &mut descriptors {
@@ -58,13 +67,6 @@ pub(in crate::host) fn sync_set_auto(host: &LiveSettingsHost, auto_sync: bool) -
         host.sync_service.set_auto_sync(auto_sync),
         "Failed to update auto-sync setting",
     )
-}
-
-pub(in crate::host) fn sync_set_global_tone(
-    host: &LiveSettingsHost,
-    tone: ThemeTone,
-) -> HostResult {
-    host.update_sync(Change::GlobalTone(tone))
 }
 
 pub(in crate::host) fn sync_set_target_mode(
@@ -177,8 +179,11 @@ impl LiveSettingsHost {
 
     fn sync_runtime_inputs(&self) -> SyncRuntimeInputs {
         let theme = self.theme_snapshot();
+        let variant = self
+            .load_shell_config_tracked()
+            .theme_variant(&theme.active_preset);
         let input = self.input_config_store().snapshot().config;
-        SyncRuntimeInputs::from_theme_and_input(&theme, input)
+        SyncRuntimeInputs::from_theme_and_input(&theme, input).with_tone(variant)
     }
 
     fn try_sync_ipc(&self, command: SyncCommand) -> SyncIpcOutcome {
@@ -257,7 +262,6 @@ impl LiveSettingsHost {
 // A change is sent to the shell first. Only an unavailable shell permits a local
 // write; a shell-reported error must be returned to the caller as-is.
 enum Change<'a> {
-    GlobalTone(ThemeTone),
     Mode(&'a str, SyncTargetMode),
     Tone(&'a str, SyncToneOverride),
     Setting(&'a str, &'a str, Value),
@@ -267,10 +271,6 @@ enum Change<'a> {
 impl<'a> Change<'a> {
     fn command(&self) -> SyncCommand {
         match *self {
-            Self::GlobalTone(tone) => SyncCommand::SetTone {
-                target: None,
-                tone: tone.into(),
-            },
             Self::Mode(id, mode) => SyncCommand::SetMode {
                 target: id.to_owned(),
                 mode,
@@ -293,13 +293,6 @@ impl<'a> Change<'a> {
     fn persist(self, host: &LiveSettingsHost) -> HostResult<Option<&'a str>> {
         let service = &host.sync_service;
         match self {
-            Self::GlobalTone(tone) => service
-                .set_global_tone(tone)
-                .map(|cfg| {
-                    host.record_saved(crate::host::live::config_guard::SavedConfig::Sync(&cfg));
-                    None
-                })
-                .map_err(|err| format!("Failed to update global theme tone: {err}")),
             Self::Mode(id, mode) => service
                 .set_target_mode(id, mode)
                 .map(|cfg| {

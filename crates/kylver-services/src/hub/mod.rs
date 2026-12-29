@@ -178,8 +178,12 @@ impl ServiceHubInner {
 
     fn sync_runtime_inputs(&self) -> SyncRuntimeInputs {
         let committed_theme = self.theme.committed_snapshot();
+        let variant = self
+            .snapshot()
+            .config
+            .theme_variant(&committed_theme.active_preset);
         let input = self.input_store.snapshot().config;
-        SyncRuntimeInputs::from_theme_and_input(&committed_theme, input)
+        SyncRuntimeInputs::from_theme_and_input(&committed_theme, input).with_tone(variant)
     }
 
     fn request_sync(&self, reload_plugins: bool) {
