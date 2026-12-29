@@ -511,6 +511,13 @@ pub(super) fn register_pending_async_capture_sources(rt: &mut DrmRuntime) {
         .state
         .image_capture
         .take_pending_dmabuf_sync_registrations();
+    register_dmabuf_sync_jobs(rt, pending_syncs);
+}
+
+pub(super) fn register_dmabuf_sync_jobs(
+    rt: &mut DrmRuntime,
+    pending_syncs: Vec<(crate::image_capture::AsyncDmabufJobId, std::os::fd::OwnedFd)>,
+) {
     for (job_id, sync_fd) in pending_syncs {
         let source = smithay::reexports::calloop::generic::Generic::new(
             sync_fd,
@@ -882,8 +889,22 @@ fn run_post_render_captures_and_sync(
 ) {
     // Drain any remaining capture work bypassed by Direct Scanout, `RetryLater`, isolated window
     // captures, cursor-only moves, or multi-output VBlank skew (O(1) no-op when idle).
+    let mut handled_owned = None;
     let mut ran_post_render_captures = false;
-    if has_post_render_capture_work_for_turn(rt, outputs_handled_this_turn)
+    let has_idle_direct_scanout_tap = rt.outputs.iter().any(|(oid, slot)| {
+        !outputs_handled_this_turn.contains(oid)
+            && slot.is_active()
+            && slot.last_frame_direct_scanout
+            && super::direct_scanout_tap::output_has_capture_due_for_tap(&rt.state, *oid)
+    });
+    if has_idle_direct_scanout_tap {
+        let mut handled = outputs_handled_this_turn.clone();
+        ran_post_render_captures |=
+            super::direct_scanout_tap::tap_idle_direct_scanout_outputs(rt, &mut handled);
+        handled_owned = Some(handled);
+    }
+    let effective_handled = handled_owned.as_ref().unwrap_or(outputs_handled_this_turn);
+    if has_post_render_capture_work_for_turn(rt, effective_handled)
         || has_in_flight_async_captures(rt)
     {
         let any_hw_cursor_active = rt
@@ -902,7 +923,7 @@ fn run_post_render_captures_and_sync(
                 source_surface: None,
                 source_pin: None,
                 pinned_slots: Some(&mut rt.pinned_slots),
-                skip_outputs: Some(outputs_handled_this_turn),
+                skip_outputs: Some(effective_handled),
             },
         );
         register_pending_async_capture_sources(rt);

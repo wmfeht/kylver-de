@@ -20,7 +20,7 @@ use super::{
     render_cpu::render_composited_cpu_fallback_frame_for_slot,
     runtime::{CompositedFrameError, DrmOutputSlot, DrmRuntime},
     scanout_eval::{
-        MultiPlaneScanoutEvalInput, evaluate_drm_multi_plane_scanout,
+        CaptureTapEvalCaps, MultiPlaneScanoutEvalInput, evaluate_drm_multi_plane_scanout_with_tap,
         has_potential_direct_scanout_candidate_for_output,
     },
 };
@@ -183,9 +183,11 @@ pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) 
     slot.scanout_stats.record_multi_plane(&decision);
     rt.scene.scanout_stats.record_multi_plane(&decision);
 
-    if try_slot_direct_scanout_path(rt, &mut slot, decision, &render_ctx) {
+    if let Some(handled_capture) =
+        try_slot_direct_scanout_path(rt, &mut slot, decision, &render_ctx)
+    {
         reinsert_slot_and_sync_vrr(rt, output_id, slot);
-        return false;
+        return handled_capture;
     }
 
     // Either Direct Scanout was not eligible or the fast path fell back at runtime; ensure shell
@@ -263,6 +265,19 @@ fn evaluate_slot_scanout_decision(
         };
     }
     let async_flip_caps = rt.slot_async_flip_caps(slot);
+    let disallow_overlays_for_capture_tap =
+        super::direct_scanout_tap::output_has_capture_due_for_tap(&rt.state, slot.output_id);
+    let secondary_reverse_copy_available = slot.gpu_node != rt.primary_node
+        && rt
+            .gpu_active(slot.gpu_node)
+            .and_then(|g| g.transfer_ctx.as_ref())
+            .is_some_and(|t| !t.is_device_lost())
+        && rt.panel_host.context().supports_dmabuf_export()
+        && !rt
+            .panel_host
+            .context()
+            .capabilities()
+            .is_software_rasterizer;
     let caps = OutputScanoutCaps {
         output_size: slot.physical_size,
         scale: slot.scale_f32(),
@@ -285,18 +300,24 @@ fn evaluate_slot_scanout_decision(
             kylver_gpu::ScanoutPrimaries::Rec709
         },
         has_output_hdr_shader_override: slot.output_hdr_shader_override_active(&rt.state),
-        disallow_overlays_for_capture_tap: false,
+        disallow_overlays_for_capture_tap,
     };
-    evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
-        state: &rt.state,
-        scene: &rt.scene,
-        panel_host: &rt.panel_host,
-        output_id: slot.output_id,
-        logical_rect: ctx.logical_rect,
-        pointer_on_this_output: ctx.pointer_on_this_output,
-        caps: &caps,
-        overlay_planes: &slot.overlay_plane_caps,
-    })
+    evaluate_drm_multi_plane_scanout_with_tap(
+        MultiPlaneScanoutEvalInput {
+            state: &rt.state,
+            scene: &rt.scene,
+            panel_host: &rt.panel_host,
+            output_id: slot.output_id,
+            logical_rect: ctx.logical_rect,
+            pointer_on_this_output: ctx.pointer_on_this_output,
+            caps: &caps,
+            overlay_planes: &slot.overlay_plane_caps,
+        },
+        CaptureTapEvalCaps {
+            rejected_capture_tap_formats: Some(&slot.rejected_capture_tap_formats),
+            secondary_reverse_copy_available,
+        },
+    )
 }
 
 fn try_slot_direct_scanout_path(
@@ -304,9 +325,9 @@ fn try_slot_direct_scanout_path(
     slot: &mut DrmOutputSlot,
     decision: MultiPlaneScanoutDecision,
     ctx: &CompositedRenderContext,
-) -> bool {
+) -> Option<bool> {
     if rt.state.core.is_locked() {
-        return false;
+        return None;
     }
     let MultiPlaneScanoutDecision::DirectScanout {
         window_id,
@@ -316,7 +337,7 @@ fn try_slot_direct_scanout_path(
         allow_async_flip,
     } = decision
     else {
-        return false;
+        return None;
     };
     let req = DirectScanoutRequest {
         window_id,
@@ -329,14 +350,14 @@ fn try_slot_direct_scanout_path(
         render_started_at: ctx.render_started_at,
     };
     match try_direct_scanout_frame_for_slot(rt, slot, req) {
-        Ok(()) => {
+        Ok(handled_capture) => {
             slot.last_frame_direct_scanout = true;
-            true
+            Some(handled_capture)
         }
         Err(fallback_reason) => {
             slot.scanout_stats.record_fallback(fallback_reason);
             rt.scene.scanout_stats.record_fallback(fallback_reason);
-            false
+            None
         }
     }
 }
@@ -540,6 +561,7 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
         slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
         slot.rejected_async_flip_formats.clear();
+        slot.rejected_capture_tap_formats.clear();
         slot.scheduler.reset_vblank_phase();
         slot.vrr.reset_committed_state();
         if slot.hdr_enabled {

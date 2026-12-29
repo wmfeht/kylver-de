@@ -659,6 +659,33 @@ mod tests {
             p_xb4h.shader_flags(),
             BLIT_FLAG_SRC_PQ10 | BLIT_FLAG_FORCE_OPAQUE
         );
+
+        let p_ab30_swap = super::super::select_capture_blit_plan_with_src_swap(
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            usages,
+            ab30,
+            true,
+            true,
+            true,
+        )
+        .expect("pq10 RB-swapped -> AB30");
+        assert_eq!(p_ab30_swap.strategy, CaptureBlitStrategy::ShaderBlit);
+        assert_eq!(
+            p_ab30_swap.color_transform,
+            CaptureColorTransform::PassThrough
+        );
+
+        assert!(
+            super::super::select_capture_blit_plan_with_src_swap(
+                wgpu::TextureFormat::Rgb10a2Unorm,
+                wgpu::TextureUsages::COPY_SRC,
+                ab30,
+                true,
+                true,
+                true,
+            )
+            .is_err()
+        );
     }
 
     #[test]

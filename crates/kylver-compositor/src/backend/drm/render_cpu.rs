@@ -443,16 +443,22 @@ fn record_cpu_fallback_submitted(
     slot.damage_tracker.invalidate_full();
     slot.active_overlay_planes.clear();
     let receipts = slot.take_receipts(rt);
-    slot.pending_frame = Some(PresentedFrame::composited(
-        PresentedBuffer::CompositedDumb {
-            slot_index,
-            _slot: dumb_slot,
-        },
-        feedbacks,
-        std::mem::take(&mut slot.rendered),
-        receipts,
-        None,
-    ));
+    let rendered = std::mem::take(&mut slot.rendered);
+    super::runtime::replace_slot_pending_frame(
+        slot,
+        PresentedFrame::composited(
+            PresentedBuffer::CompositedDumb {
+                slot_index,
+                _slot: dumb_slot,
+            },
+            feedbacks,
+            rendered,
+            receipts,
+            None,
+        ),
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     slot.vblank_pending = true;
     slot.clear_async_flip_state();
     let frame_interval = slot_frame_interval(slot);

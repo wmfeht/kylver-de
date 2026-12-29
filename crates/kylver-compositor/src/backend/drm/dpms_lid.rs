@@ -353,7 +353,13 @@ fn apply_slot_power_off(
         .get(&slot.gpu_node)
         .and_then(super::gpu_state::DrmGpuSlot::active)
     {
-        power_off_single_slot(&gpu.drm, slot, pending_overlay_dones);
+        power_off_single_slot(
+            &gpu.drm,
+            slot,
+            &rt.loop_handle,
+            &mut rt.pending_release_syncs,
+            pending_overlay_dones,
+        );
     }
     rt.dpms
         .mark_output_state(&slot.name, OutputPowerState::Off, now);
@@ -377,7 +383,14 @@ fn apply_slot_power_on(rt: &mut DrmRuntime, output_id: OutputId, now: Instant) -
         .get(&slot.gpu_node)
         .and_then(super::gpu_state::DrmGpuSlot::active)
     {
-        wake_single_slot(&gpu.drm, &mut rt.scene, slot, active_lut.as_ref());
+        wake_single_slot(
+            &gpu.drm,
+            &mut rt.scene,
+            slot,
+            &rt.loop_handle,
+            &mut rt.pending_release_syncs,
+            active_lut.as_ref(),
+        );
     }
     rt.dpms
         .mark_output_state(&slot.name, OutputPowerState::On, now);
@@ -392,12 +405,13 @@ fn apply_slot_power_on(rt: &mut DrmRuntime, output_id: OutputId, now: Instant) -
 fn power_off_single_slot(
     drm: &smithay::backend::drm::DrmDevice,
     slot: &mut DrmOutputSlot,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, DrmRuntime>,
+    pending_release_syncs: &mut crate::syncobj::PendingReleaseSyncQueue,
     pending_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
 ) {
     slot.hw_cursor.release();
     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
-    slot.current_frame = None;
-    slot.pending_frame = None;
+    super::runtime::retire_slot_presented_frames(slot, loop_handle, pending_release_syncs);
     slot.active_overlay_planes.clear();
     slot.last_frame_direct_scanout = false;
     super::hdr::clear_slot_crtc_atomic(drm, slot, false);
@@ -461,6 +475,8 @@ fn wake_single_slot(
     drm: &smithay::backend::drm::DrmDevice,
     scene: &mut crate::backend::scene::StageBSceneHost,
     slot: &mut DrmOutputSlot,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, DrmRuntime>,
+    pending_release_syncs: &mut crate::syncobj::PendingReleaseSyncQueue,
     active_lut: Option<&crate::gamma_control::GammaLut>,
 ) {
     if let Err(err) = slot
@@ -493,13 +509,13 @@ fn wake_single_slot(
     slot.locked_frame_pending = false;
     slot.locked_frame_presented = false;
     slot.session_lock_frame_pending = false;
-    slot.current_frame = None;
-    slot.pending_frame = None;
+    super::runtime::retire_slot_presented_frames(slot, loop_handle, pending_release_syncs);
     slot.active_overlay_planes.clear();
     slot.last_frame_direct_scanout = false;
     slot.clear_async_flip_state();
     slot.last_direct_scanout_format = None;
     slot.rejected_async_flip_formats.clear();
+    slot.rejected_capture_tap_formats.clear();
     slot.primary_plane_has_damage_clips = false;
     super::session_events::invalidate_slot_scanout_and_caches(scene, slot);
     slot.hw_cursor.reinitialize();

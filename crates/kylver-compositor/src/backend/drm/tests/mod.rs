@@ -126,6 +126,7 @@ mod connectors_and_modes;
 mod cross_gpu;
 mod cursor_motion;
 mod cursor_policy;
+mod direct_scanout_tap;
 mod dmabuf_feedback;
 mod explicit_sync;
 mod formats_and_buffers;

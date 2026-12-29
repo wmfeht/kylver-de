@@ -1067,15 +1067,21 @@ pub(super) fn record_composited_dmabuf_submitted(
         swapchain.submitted(&frame.gbm_slot);
     }
     let receipts = slot.take_receipts(rt);
-    slot.pending_frame = Some(PresentedFrame::composited(
-        PresentedBuffer::CompositedGbmShared {
-            _slot: frame.gbm_slot,
-        },
-        frame.feedbacks,
-        std::mem::take(&mut slot.rendered),
-        receipts,
-        frame.damage_clips_blob,
-    ));
+    let rendered = std::mem::take(&mut slot.rendered);
+    super::runtime::replace_slot_pending_frame(
+        slot,
+        PresentedFrame::composited(
+            PresentedBuffer::CompositedGbmShared {
+                _slot: frame.gbm_slot,
+            },
+            frame.feedbacks,
+            rendered,
+            receipts,
+            frame.damage_clips_blob,
+        ),
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     slot.vblank_pending = true;
     slot.clear_async_flip_state();
     let frame_interval = slot_frame_interval(slot);

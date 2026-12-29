@@ -54,7 +54,7 @@ use super::{
         edid_hdr_luminance_summary, mode_refresh_mhz, non_empty_str,
         resolve_connector_mode_and_scale,
     },
-    output_changes::reset_slot_buffers_after_modeset,
+    output_changes::{ModesetFramePolicy, reset_slot_buffers_after_modeset},
     outputs_attach::{initialize_new_connectors, promote_overflow_connectors},
     outputs_multi_gpu::disambiguate_all_connected_output_names,
     planes::probe_plane_fb_damage_clips_prop,
@@ -477,6 +477,7 @@ fn assemble_drm_output_slot(
         async_flip_idle_cb: DrmAsyncFlipIdleCbState::default(),
         last_direct_scanout_format: None,
         rejected_async_flip_formats: HashSet::new(),
+        rejected_capture_tap_formats: HashSet::new(),
         scanout_stats: DirectScanoutStats::new(),
         direct_scanout_hits: 0,
         shader_ctm: None,
@@ -708,6 +709,11 @@ pub(super) fn teardown_detached_slot_after_escape_failure(
         .scene
         .compositor
         .evict_cached_backdrops_for_output(output_id.0);
+    super::runtime::retire_slot_presented_frames(
+        &mut slot,
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     drop(slot);
     flush_overlay_frame_dones(&rt.state, overlay_dones);
     rt.state.clear_output_vblank(output_id);
@@ -1097,7 +1103,13 @@ fn downgrade_slot_hdr_to_sdr(
         false,
     );
     if needs_buffer_reset {
-        reset_slot_buffers_after_modeset(slot, slot.physical_size, compositor, overlay_dones, true);
+        reset_slot_buffers_after_modeset(
+            slot,
+            slot.physical_size,
+            compositor,
+            overlay_dones,
+            ModesetFramePolicy::PreserveInFlightVBlank,
+        );
     }
     slot.needs_redraw = slot.is_active();
 }
@@ -1176,7 +1188,7 @@ fn apply_replacement_mode_to_slot(
         Size::new(i32::from(w), i32::from(h)),
         compositor,
         overlay_dones,
-        true,
+        ModesetFramePolicy::PreserveInFlightVBlank,
     );
     slot.last_frame_direct_scanout = false;
     slot.clear_async_flip_state();
@@ -1314,6 +1326,11 @@ fn demote_disabled_slot_to_overflow(
     }
     rt.dpms.unregister_output(&slot.name);
     rt.crtc_to_output.remove(&(gpu_node, slot.crtc));
+    super::runtime::retire_slot_presented_frames(
+        &mut slot,
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     drop(slot);
     flush_overlay_frame_dones(&rt.state, overlay_dones);
     rt.state.set_output_gamma_size(slot_id, 0);
@@ -1393,8 +1410,11 @@ fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
         rescued_hdr = next_hdr;
 
         slot.hw_cursor.reinitialize();
-        slot.current_frame = None;
-        slot.pending_frame = None;
+        super::runtime::retire_slot_presented_frames(
+            slot,
+            &rt.loop_handle,
+            &mut rt.pending_release_syncs,
+        );
         slot.vblank_pending = false;
         slot.scheduler.reset_vblank_phase();
         slot.vrr.reset_committed_state();
@@ -1402,6 +1422,7 @@ fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
         slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
         slot.rejected_async_flip_formats.clear();
+        slot.rejected_capture_tap_formats.clear();
         slot.primary_plane_has_damage_clips = false;
         slot.damage_tracker.invalidate_full();
         slot.busy_retry_at = None;
