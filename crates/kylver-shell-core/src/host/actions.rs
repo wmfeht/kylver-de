@@ -98,7 +98,7 @@ impl<T: HostTransport> HostRuntime<T> {
                     .raw()
                     .windows
                     .iter()
-                    .any(|w| w.id == window_id);
+                    .any(|w| w.id == window_id && !w.stashed);
                 if alive && !self.wayland.paste_window(window_id) {
                     self.wayland.focus_window(window_id);
                 }

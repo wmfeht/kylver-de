@@ -757,7 +757,10 @@ impl KylverState {
     }
 
     pub fn paste_window(&mut self, id: WindowId) -> bool {
-        if self.core.is_locked() || !self.focus_window(id) {
+        if self.core.is_locked() || self.core.is_window_stashed(id) {
+            return false;
+        }
+        if !self.focus_window(id) {
             return false;
         }
         let (Some(target), Some(focus)) =

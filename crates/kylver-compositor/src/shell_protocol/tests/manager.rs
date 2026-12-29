@@ -395,7 +395,7 @@ fn v9_per_output_workspace_and_layout_requests_target_specific_output() {
         (&conn, &mut queue, &mut client),
         4,
     );
-    assert_eq!(client.advertised_version, Some(20));
+    assert_eq!(client.advertised_version, Some(21));
     let manager = client.manager.clone().expect("bound v9 manager");
     assert_eq!(wayland_client::Proxy::version(&manager), 9);
 

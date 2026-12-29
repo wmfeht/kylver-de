@@ -596,4 +596,63 @@ fn paste_window_refuses_missing_locked_and_exclusive_shell_targets() {
     let mut expected = vec![KbdEvent::Modifiers { depressed: 0 }];
     expected.extend(expected_paste_events(CTRL_MASK));
     assert_eq!(env.data.events, expected);
+
+    env.state.dispatch(kylver_core::Action::StashWindow(win_id));
+    assert!(env.state.core.is_window_stashed(win_id));
+    env.data.events.clear();
+    assert!(!env.state.paste_window(win_id));
+    env.sync();
+    assert!(
+        env.data.events.is_empty(),
+        "must not inject paste into a stashed window"
+    );
+}
+
+#[test]
+fn paste_window_clears_logo_and_alt_and_restores_previous_modifiers() {
+    const EV_LEFTALT: u32 = 56;
+    const ALT_MASK: u32 = 1 << 3;
+
+    let mut env = TestEnv::new("kylver-paste-window-mods", false);
+    let win_id = first_window_id(&env);
+
+    env.press(EV_LEFTMETA);
+    env.press(EV_LEFTALT);
+    env.press(EV_LEFTSHIFT);
+    env.sync();
+    let held_mask = LOGO_MASK | ALT_MASK | SHIFT_MASK;
+    let saved_mods = env.state.modifiers;
+    assert!(saved_mods.logo && saved_mods.alt && saved_mods.shift);
+
+    for (app_id, expected_synth) in [("firefox", CTRL_MASK), ("foot", CTRL_MASK | SHIFT_MASK)] {
+        env.set_app_id(app_id);
+        env.data.events.clear();
+        assert!(env.state.paste_window(win_id));
+        env.sync();
+        assert_eq!(
+            env.data.events,
+            vec![
+                KbdEvent::Modifiers {
+                    depressed: expected_synth,
+                },
+                KbdEvent::Key {
+                    evdev: EV_V,
+                    pressed: true,
+                },
+                KbdEvent::Key {
+                    evdev: EV_V,
+                    pressed: false,
+                },
+                KbdEvent::Modifiers {
+                    depressed: held_mask,
+                },
+            ],
+            "paste_window must clear logo/alt and restore modifiers for {app_id}"
+        );
+        assert_eq!(env.state.modifiers, saved_mods);
+    }
+
+    env.release(EV_LEFTSHIFT);
+    env.release(EV_LEFTALT);
+    env.release(EV_LEFTMETA);
 }

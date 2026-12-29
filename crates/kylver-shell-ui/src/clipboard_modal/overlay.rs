@@ -299,9 +299,9 @@ fn execute_paste(id: &str, ectx: &EffectCtx<'_>) {
             .raw()
             .windows
             .iter()
-            .any(|w| w.id == tid)
+            .any(|w| w.id == tid && !w.stashed)
     });
-    // Close the modal before dispatching PasteToWindow so HidePanel releases keyboard grab first.
+    // `wl-copy` exits after roundtripping `set_selection`; close modal first to drop keyboard grab.
     dispatch_paste_succeeded(ectx);
     if let Some(window_id) = target_id.filter(|_| target_alive) {
         ectx.dispatcher.dispatch(ShellAction::PasteToWindow {
