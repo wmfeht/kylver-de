@@ -41,10 +41,10 @@ jobs:
             /usr/local/lib/android \
             /opt/ghc \
             /opt/hostedtoolcache/CodeQL
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          sudo fallocate -l 8G /kylver-ci.swap
+          sudo chmod 600 /kylver-ci.swap
+          sudo mkswap /kylver-ci.swap
+          sudo swapon /kylver-ci.swap
           free -h
           df -h /
 
