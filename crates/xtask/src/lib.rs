@@ -49,6 +49,7 @@ pub const BINARIES: &[&str] = &[
     "kylver",
     "kylver-broker",
     "kylver-portal",
+    "kylver-recorder",
     "kylver-shell",
     "kylver-settings",
     "kylverctl",

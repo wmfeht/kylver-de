@@ -80,6 +80,7 @@ BINARIES=(
   kylver
   kylver-broker
   kylver-portal
+  kylver-recorder
   kylver-shell
   kylver-settings
   kylverctl
@@ -103,7 +104,7 @@ MIN_EXTENSIONS=23
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] Would verify pacman database (`pacman -Q kylver-de` and `pacman -Qk kylver-de`)\n'
-  printf '[dry-run] Would verify 6 binaries in /usr/bin and zero missing ldd libraries: %s\n' "${BINARIES[*]}"
+  printf '[dry-run] Would verify 7 binaries in /usr/bin and zero missing ldd libraries: %s\n' "${BINARIES[*]}"
   printf '[dry-run] Would verify PAM policy, Wayland session, desktop entry, portal descriptors, 3 D-Bus services, 5 systemd units, emojis.json, input.toml, and >= %d bundled extensions\n' "${MIN_EXTENSIONS}"
   printf '[dry-run] Would verify systemd user unit syntax via `systemd-analyze`\n'
   printf '[dry-run] Would verify `kylver --version` and `kylverctl --help`\n'
@@ -132,7 +133,7 @@ else
   fail "pacman -Qk kylver-de reported missing/corrupted files: ${check_out}"
 fi
 
-# 2. All 6 binaries exist, are executable, on PATH, and have zero missing shared libs
+# 2. All 7 binaries exist, are executable, on PATH, and have zero missing shared libs
 for bin in "${BINARIES[@]}"; do
   bin_path="/usr/bin/${bin}"
   if [[ -x "${bin_path}" ]]; then

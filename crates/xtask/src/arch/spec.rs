@@ -26,6 +26,7 @@ pub const ARCH_PROVIDES: &[&str] = &[
     "kylver",
     "kylver-broker",
     "kylver-portal",
+    "kylver-recorder",
     "kylver-shell",
     "kylver-settings",
     "kylverctl",
@@ -49,6 +50,7 @@ pub const ARCH_DEPENDS: &[&str] = &[
     "pam",
     "pipewire",
     "pipewire-audio",
+    "ffmpeg",
     "wireplumber",
     "xdg-desktop-portal",
     "xorg-xwayland",
@@ -62,6 +64,7 @@ pub const ARCH_MAKEDEPENDS: &[&str] = &[
     "cargo",
     "clang",
     "pkgconf",
+    "ffmpeg",
     "wayland-protocols",
     "vulkan-headers",
     "systemd",
@@ -75,7 +78,6 @@ pub const ARCH_OPTDEPENDS: &[&str] = &[
     "upower: battery telemetry and keyboard backlight control",
     "power-profiles-daemon: power profile switching (Power Saver / Balanced / Performance)",
     "ddcutil: external monitor DDC/CI brightness control",
-    "ffmpeg: screen recording and video capture",
     "fcitx5: input method editor (IME) support",
     "gnome-keyring: secret service and keyring integration",
     "udisks2: encrypted volume unlock via native Polkit agent",
@@ -296,11 +298,13 @@ build() {
     export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   fi
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
+  export KYLVER_RECORDER_REQUIRE_LIBAV=1
   local profile="${KYLVER_CARGO_PROFILE:-release}"
   cargo build --profile "$profile" --locked --offline \
     -p kylver \
     -p kylver-broker \
     -p kylver-portal \
+    -p kylver-recorder \
     -p kylver-shell \
     -p kylver-settings \
     -p kylverctl
