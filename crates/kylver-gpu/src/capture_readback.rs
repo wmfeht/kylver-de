@@ -23,15 +23,16 @@ use crate::dmabuf_bridge::{
 };
 use crate::error::GpuError;
 use crate::explicit_sync::{AcquireSyncHandle, ExplicitSyncPool};
-use crate::format_table::ClientFormatInfo;
+use crate::format_table::{ClientFormatInfo, is_planar_capture_fourcc};
 use crate::scanout_target::ScanoutDmabufDesc;
 use blit::{
     BlitCommands, CaptureBlitPipelines, UniformRingLease, barrier_error,
     validate_source_texture_for_blit, validate_target_layout,
 };
 pub use formats::{
-    capture_dmabuf_formats_from_modifiers, is_hdr_capture_dmabuf_fourcc,
-    is_supported_capture_dmabuf_fourcc, validate_capture_dmabuf_desc,
+    capture_dmabuf_formats_from_modifiers, capture_dmabuf_formats_from_storage_modifiers,
+    is_hdr_capture_dmabuf_fourcc, is_supported_capture_dmabuf_fourcc, validate_capture_dmabuf_desc,
+    validate_capture_dmabuf_desc_scalable, validate_planar_capture_dmabuf_desc,
 };
 use slots::{CopyMetadata, MapOutcomeSlot, SlotState, StagingSlot};
 use staging::{CroppedTexture, create_staging_buffer, validate_source_texture};
@@ -930,6 +931,29 @@ fn prefers_copy_dst(
         && src_usage.contains(wgpu::TextureUsages::COPY_SRC)
 }
 
+#[must_use]
+pub fn should_use_fused_capture_context(
+    req: &DmabufBlitRequest<'_>,
+    dst_storage_writable: bool,
+) -> bool {
+    if is_planar_capture_fourcc(req.dst.fourcc) {
+        return true;
+    }
+    if !dst_storage_writable {
+        // Keep the graphics render pass for DCC/CCS-compressed non-storage-writable RGB targets.
+        return false;
+    }
+    if req.dst.width != req.crop.width || req.dst.height != req.crop.height {
+        return true;
+    }
+    if let Some(ext) = req.source.external_dmabuf.as_ref() {
+        return req.source.wgpu_texture.is_none()
+            || ext.source_transform != OutputTransform::Normal
+            || ext.transfer == ScanoutTransfer::St2084Pq;
+    }
+    false
+}
+
 #[derive(Debug, Default)]
 pub struct DmabufCaptureBlitter {
     pipelines: Option<CaptureBlitPipelines>,
@@ -957,6 +981,61 @@ impl DmabufCaptureBlitter {
     pub fn reset_for_gpu_lost(&mut self) {
         self.pipelines = None;
         self.target_cache.clear();
+    }
+
+    pub fn route_via_capture_context(
+        &mut self,
+        capture_ctx: &mut crate::capture_context::VulkanCaptureContext,
+        req: &DmabufBlitRequest<'_>,
+        params: crate::capture_context::FusedBlitParams,
+        dst_storage_writable: bool,
+        max_texture_dimension_2d: u32,
+        wait_sync_fds: Vec<OwnedFd>,
+    ) -> Result<Option<crate::capture_context::CaptureContextSubmission>, GpuError> {
+        if !should_use_fused_capture_context(req, dst_storage_writable) {
+            return Ok(None);
+        }
+        let src = req.source.external_dmabuf.as_ref().ok_or_else(|| {
+            GpuError::DmabufImport(
+                "fused VulkanCaptureContext routing requires an external DMA-BUF source".to_owned(),
+            )
+        })?;
+        req.crop.validate((src.desc.width, src.desc.height))?;
+        if is_planar_capture_fourcc(req.dst.fourcc) {
+            let _ = validate_planar_capture_dmabuf_desc(
+                &req.dst,
+                max_texture_dimension_2d,
+                capture_ctx.capabilities().p010_storage_kind,
+            )?;
+        } else if !dst_storage_writable {
+            return Err(GpuError::DmabufImport(format!(
+                "capture destination FourCC {:#010x} requires storage write access for fused compute",
+                req.dst.fourcc
+            )));
+        } else {
+            let _ = validate_capture_dmabuf_desc_scalable(
+                &req.dst,
+                req.crop,
+                max_texture_dimension_2d,
+                true,
+            )?;
+        }
+        let dst_buffer_id = req.dst_buffer_id.ok_or_else(|| {
+            GpuError::DmabufImport(
+                "fused VulkanCaptureContext routing requires a destination ClientBufferId"
+                    .to_owned(),
+            )
+        })?;
+        capture_ctx
+            .submit_fused_dmabuf_blit(
+                src.cache_key,
+                &src.desc,
+                dst_buffer_id,
+                &req.dst,
+                params,
+                wait_sync_fds,
+            )
+            .map(Some)
     }
 
     pub fn encode_dmabuf_blit(

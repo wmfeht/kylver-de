@@ -2,6 +2,7 @@
 
 pub mod atlas_mirror;
 pub mod backdrop_blur;
+pub mod capture_context;
 pub mod capture_readback;
 pub mod client_import;
 pub mod compositor;
@@ -28,6 +29,18 @@ pub use backdrop_blur::{
     MAX_SHADOW_RADIUS_PX, backdrop_blur_halo_px, compute_scissor_rect,
     logical_rect_to_physical_transformed,
 };
+pub use capture_context::{
+    CAPTURE_FUSED_WGSL, CaptureContextCapabilities, CaptureContextSubmission,
+    DEFAULT_CAPTURE_CONTEXT_CACHE_CAPACITY, DEFAULT_RECORDING_RING_SLOTS, ExportedPlanarDmabuf,
+    FUSED_COLOR_HDR_TO_PQ10, FUSED_COLOR_HDR_TO_SDR, FUSED_COLOR_PASSTHROUGH,
+    FUSED_FILTER_AREA_DOWNSCALE, FUSED_FILTER_BILINEAR, FUSED_FILTER_NEAREST_1TO1,
+    FUSED_FLAG_CURSOR_PREMULTIPLIED, FUSED_FLAG_CURSOR_SDR_TO_LINEAR, FUSED_FLAG_ENCODE_SRGB,
+    FUSED_FLAG_FORCE_OPAQUE, FUSED_FLAG_FULL_RANGE_YUV, FUSED_FLAG_HAS_CURSOR,
+    FUSED_FLAG_PRESERVE_CONTENTS, FUSED_FLAG_SRC_PQ10, FUSED_FLAG_SRC_SWAP_RB, FUSED_FLAG_SWAP_RB,
+    FusedBlitParams, FusedBlitReport, FusedCaptureUniforms, FusedShaderVariant, HDR_COMMON_WGSL,
+    ImportedCaptureImage, RecordingRingPool, RecordingRingSlot, VulkanCaptureContext,
+    build_fused_capture_wgsl, compile_fused_capture_spv,
+};
 pub use capture_readback::{
     AsyncCaptureReadback, AsyncDmabufBlitSubmission, CAPTURE_BLIT_WGSL, CaptureBlitCacheStats,
     CaptureBlitPlan, CaptureBlitReport, CaptureBlitStrategy, CaptureColorTransform,
@@ -37,8 +50,10 @@ pub use capture_readback::{
     DEFAULT_CAPTURE_SLOT_COUNT, DmabufBlitRequest, DmabufCaptureBlitter, EncodedDmabufBlit,
     HdrCaptureTonemapParams, MappedCaptureFrame, aligned_bytes_per_row,
     aligned_bytes_per_row_for_bpp, capture_dmabuf_formats_from_modifiers,
-    is_hdr_capture_dmabuf_fourcc, is_supported_capture_dmabuf_fourcc, select_capture_blit_plan,
-    submit_dmabuf_blit_async, validate_capture_dmabuf_desc,
+    capture_dmabuf_formats_from_storage_modifiers, is_hdr_capture_dmabuf_fourcc,
+    is_supported_capture_dmabuf_fourcc, select_capture_blit_plan, should_use_fused_capture_context,
+    submit_dmabuf_blit_async, validate_capture_dmabuf_desc, validate_capture_dmabuf_desc_scalable,
+    validate_planar_capture_dmabuf_desc,
 };
 pub use client_import::{
     ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
@@ -79,9 +94,10 @@ pub use decoration_host::{
     OverviewTextSurface, WindowFullFrameDraw,
 };
 pub use device::{
-    AmdModifierInfo, DRM_FORMAT_MOD_VENDOR_AMD, DrmFormatModifier, DrmNodeId,
-    TransferFormatFeatures, VulkanAdapterPolicy, VulkanHostCapabilities, VulkanHostContext,
-    VulkanInteropHandles, decode_amd_modifier, describe_drm_modifier,
+    AmdModifierInfo, CaptureFormatModifier, CompositorQueuePriority, DRM_FORMAT_MOD_VENDOR_AMD,
+    DrmFormatModifier, DrmNodeId, TransferFormatFeatures, VulkanAdapterPolicy,
+    VulkanHostCapabilities, VulkanHostContext, VulkanInteropHandles, decode_amd_modifier,
+    describe_drm_modifier,
 };
 pub use direct_scanout::{
     DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
@@ -105,11 +121,15 @@ pub use explicit_sync::{
 };
 pub use format_table::{
     CLIENT_FORMAT_TABLE, ClientFormatInfo, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ABGR16161616F,
-    DRM_FORMAT_ARGB2101010, DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F,
-    DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010, ShmPixelFormat, WL_SHM_FORMAT_ARGB8888,
-    WL_SHM_FORMAT_XRGB8888, fourcc_is_10bit, fourcc_is_opaque, fourcc_to_client_format,
-    opaque_companion_fourcc, vk_format_to_client_format, wgpu_format_to_client_format,
-    wgpu_format_to_fourcc,
+    DRM_FORMAT_ARGB2101010, DRM_FORMAT_NV12, DRM_FORMAT_P010, DRM_FORMAT_XBGR8888,
+    DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
+    NV12_CAPTURE_FORMAT_INFO, P010_UINT_CAPTURE_FORMAT_INFO, P010_UNORM_CAPTURE_FORMAT_INFO,
+    P010StorageKind, PLANAR_LINEAR_PITCH_ALIGN, PlanarBufferLayout, PlanarCaptureFormatInfo,
+    PlanarPlaneLayout, ShmPixelFormat, WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888,
+    align_up_u32, compute_aliased_linear_planar_layout, fourcc_is_10bit, fourcc_is_opaque,
+    fourcc_to_client_format, fourcc_to_planar_capture_format, is_planar_capture_fourcc,
+    opaque_companion_fourcc, planar_capture_plane_dimensions, vk_format_to_client_format,
+    wgpu_format_to_client_format, wgpu_format_to_fourcc,
 };
 pub use gradient_ring::GradientRingDraw;
 pub use image_atlas_mirror::MirrorImageAtlas;
