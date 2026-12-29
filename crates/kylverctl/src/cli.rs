@@ -143,18 +143,6 @@ pub enum Command {
         command: ShellSubcommand,
     },
 
-    #[command(about = "Dispatch an action to a shell extension or panel")]
-    Ext {
-        #[arg(value_name = "ID", value_parser = parse_non_empty)]
-        id: String,
-
-        #[arg(value_name = "ACTION", value_parser = parse_non_empty)]
-        action: String,
-
-        #[arg(value_name = "ARGS")]
-        args: Vec<String>,
-    },
-
     Settings {
         #[arg(value_name = "PAGE", value_parser = parse_non_empty)]
         page: Option<String>,
@@ -236,11 +224,6 @@ impl Command {
             Self::Hdr { command } => return command.to_request(),
             Self::Rules { command } => command.to_request(),
             Self::Shell { command } => command.to_request(),
-            Self::Ext { id, action, args } => ControlRequest::ShellDispatch {
-                target: id.clone(),
-                action: action.clone(),
-                args: args.clone(),
-            },
             Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
             Self::Workflow { command } => command.to_request(),
             Self::Capture { command } => command.to_request(),

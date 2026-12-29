@@ -72,42 +72,54 @@ pub(super) fn classify_pipewire_no_nodes(state: PipewireNoNodeState) -> (String,
             "Install `pipewire-audio` (providing `libspa-alsa.so`) and restart PipeWire and WirePlumber so ALSA sound cards are exposed.".to_owned(),
         );
     }
-    if !state.has_wireplumber {
-        return (
+    let (mut summary, mut fix) = if state.has_wireplumber {
+        (
+            "PipeWire reachable (0 sink(s), 0 source(s))".to_owned(),
+            "Check that audio hardware is available and WirePlumber has exposed sinks or sources."
+                .to_owned(),
+        )
+    } else {
+        (
             "PipeWire reachable (0 sink(s), 0 source(s); WirePlumber not detected)".to_owned(),
             "Check that WirePlumber or a PipeWire session manager is running and audio hardware is available.".to_owned(),
-        );
-    }
-    let conf_hint = if state.alsa_pipewire_conf {
-        ""
-    } else {
-        " Also verify ALSA-to-PipeWire routing (`99-pipewire-default.conf`)."
+        )
     };
-    (
-        "PipeWire reachable (0 sink(s), 0 source(s))".to_owned(),
-        format!(
-            "Check that audio hardware is available and WirePlumber has exposed sinks or sources.{conf_hint}"
-        ),
-    )
+    if !state.alsa_pipewire_conf {
+        summary.push_str("; 99-pipewire-default.conf missing");
+        fix.push_str(" Also verify ALSA-to-PipeWire routing (`99-pipewire-default.conf`).");
+    }
+    (summary, fix)
 }
 
-pub(super) fn classify_rtkit(bus_owned: Result<bool, String>, activatable: bool) -> ProbeOutcome {
-    match bus_owned {
-        Ok(true) => ProbeOutcome::ok("RTKit (org.freedesktop.RealtimeKit1) is running on the system bus")
-            .detail(Some("owned=true, activatable=true".to_owned())),
-        Ok(false) if activatable => ProbeOutcome::ok(
+pub(super) fn classify_rtkit(
+    bus_owned: Result<bool, String>,
+    activatable: Option<bool>,
+) -> ProbeOutcome {
+    match (bus_owned, activatable) {
+        (Ok(true), known) => {
+            let detail = match known {
+                Some(flag) => format!("owned=true, activatable={flag}"),
+                None => "owned=true, activatable=unknown".to_owned(),
+            };
+            ProbeOutcome::ok("RTKit (org.freedesktop.RealtimeKit1) is running on the system bus")
+                .detail(Some(detail))
+        }
+        (Ok(false), Some(true)) => ProbeOutcome::ok(
             "RTKit (org.freedesktop.RealtimeKit1) is D-Bus activatable on the system bus",
         )
         .detail(Some("owned=false, activatable=true".to_owned())),
-        Ok(false) => ProbeOutcome::with_status(
+        (Ok(false), Some(false) | None) => ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
             "RTKit (`rtkit` / org.freedesktop.RealtimeKit1) is not running or activatable on the system bus",
         )
-        .detail(Some("owned=false, activatable=false".to_owned()))
+        .detail(Some(format!(
+            "owned=false, activatable={}",
+            activatable.map_or("unknown", |v| if v { "true" } else { "false" })
+        )))
         .remediation(
             "Install and enable `rtkit` (`org.freedesktop.RealtimeKit1`) for real-time PipeWire audio scheduling.",
         ),
-        Err(err) => ProbeOutcome::with_status(
+        (Err(err), _) => ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
             "System D-Bus unavailable while checking RTKit",
         )
@@ -215,7 +227,7 @@ pub(super) fn classify_brightness(input: &BrightnessProbeInput) -> ProbeOutcome 
         input.backlight_count, input.external_connected, input.ddcutil_found
     ));
 
-    if input.external_connected > 0 || input.ddcutil_found {
+    if input.external_connected > 0 {
         return classify_ddc_brightness(
             input,
             DdcReadiness {
@@ -225,6 +237,15 @@ pub(super) fn classify_brightness(input: &BrightnessProbeInput) -> ProbeOutcome 
             },
             detail,
         );
+    }
+
+    if input.ddcutil_found {
+        return ProbeOutcome::ok(format!(
+            "{} backlight interface(s), no external outputs connected, ddcutil installed",
+            input.backlight_count
+        ))
+        .version(input.version.clone())
+        .detail(detail);
     }
 
     if input.backlight_count > 0 {
@@ -416,47 +437,42 @@ pub(super) fn classify_bluez_with_spa(
     let detail_opt = (!detail.is_empty()).then_some(detail);
     let spa_missing = bluez_spa == Some(false);
     let spa_summary = "; libspa-bluez5.so (Bluetooth audio) is missing";
-    let spa_fix = " Install `pipewire-audio` for `libspa-bluez5.so`.";
 
     match (adapter_count, rfkill.filter(|f| f.is_blocked())) {
-        (Some(0), _) => {
-            let mut summary =
-                "BlueZ is running, but no Bluetooth adapters were detected".to_owned();
-            let mut fix = "Check Bluetooth hardware presence and rfkill state.".to_owned();
-            if spa_missing {
-                summary.push_str(spa_summary);
-                fix.push_str(spa_fix);
-            }
-            ProbeOutcome::with_status(DiagnosticStatus::Degraded, summary)
-                .detail(detail_opt)
-                .remediation(fix)
+        (Some(0), Some(flags)) => {
+            let (reason, hint) = flags.block_reason_and_hint();
+            degraded_bluez_outcome(
+                format!("BlueZ is running (0 adapter(s)), and Bluetooth is {reason} by rfkill"),
+                hint,
+                spa_missing,
+                detail_opt,
+            )
         }
+        (Some(0), None) => degraded_bluez_outcome(
+            "BlueZ is running, but no Bluetooth adapters were detected".to_owned(),
+            "Check Bluetooth hardware presence and rfkill state.",
+            spa_missing,
+            detail_opt,
+        ),
         (Some(n), Some(flags)) => {
             let (reason, hint) = flags.block_reason_and_hint();
-            let mut summary =
-                format!("BlueZ is running ({n} adapter(s)), but Bluetooth is {reason} by rfkill");
-            let mut fix = hint.to_owned();
-            if spa_missing {
-                summary.push_str(spa_summary);
-                fix.push_str(spa_fix);
-            }
-            ProbeOutcome::with_status(DiagnosticStatus::Degraded, summary)
-                .detail(detail_opt)
-                .remediation(fix)
+            degraded_bluez_outcome(
+                format!("BlueZ is running ({n} adapter(s)), but Bluetooth is {reason} by rfkill"),
+                hint,
+                spa_missing,
+                detail_opt,
+            )
         }
         (None, Some(flags)) => {
             let (reason, hint) = flags.block_reason_and_hint();
-            let mut summary = format!(
-                "BlueZ is running (adapter count unavailable), but Bluetooth is {reason} by rfkill"
-            );
-            let mut fix = hint.to_owned();
-            if spa_missing {
-                summary.push_str(spa_summary);
-                fix.push_str(spa_fix);
-            }
-            ProbeOutcome::with_status(DiagnosticStatus::Degraded, summary)
-                .detail(detail_opt)
-                .remediation(fix)
+            degraded_bluez_outcome(
+                format!(
+                    "BlueZ is running (adapter count unavailable), but Bluetooth is {reason} by rfkill"
+                ),
+                hint,
+                spa_missing,
+                detail_opt,
+            )
         }
         (Some(n), None) if spa_missing => ProbeOutcome::with_status(
             DiagnosticStatus::Degraded,
@@ -474,4 +490,20 @@ pub(super) fn classify_bluez_with_spa(
             .detail(detail_opt),
         (None, None) => ProbeOutcome::ok("BlueZ is running on the system bus").detail(detail_opt),
     }
+}
+
+fn degraded_bluez_outcome(
+    mut summary: String,
+    hint: &str,
+    spa_missing: bool,
+    detail: Option<String>,
+) -> ProbeOutcome {
+    let mut fix = hint.to_owned();
+    if spa_missing {
+        summary.push_str("; libspa-bluez5.so (Bluetooth audio) is missing");
+        fix.push_str(" Install `pipewire-audio` for `libspa-bluez5.so`.");
+    }
+    ProbeOutcome::with_status(DiagnosticStatus::Degraded, summary)
+        .detail(detail)
+        .remediation(fix)
 }

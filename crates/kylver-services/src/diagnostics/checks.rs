@@ -529,13 +529,13 @@ async fn probe_system_daemon(spec: &'static SystemDaemonProbe) -> ProbeOutcome {
 async fn probe_rtkit() -> ProbeOutcome {
     let (conn, owned) = match dbus_owner_check(BusKind::System, RTKIT_BUS_NAME).await {
         Ok(res) => res,
-        Err(err) => return classify_rtkit(Err(err), false),
+        Err(err) => return classify_rtkit(Err(err), None),
     };
     if owned {
-        return classify_rtkit(Ok(true), true);
+        return classify_rtkit(Ok(true), None);
     }
     let activatable = dbus_name_activatable(&conn, RTKIT_BUS_NAME).await;
-    classify_rtkit(Ok(false), activatable)
+    classify_rtkit(Ok(false), Some(activatable))
 }
 
 async fn probe_network_manager(opts: &DiagnosticsOptions) -> ProbeOutcome {

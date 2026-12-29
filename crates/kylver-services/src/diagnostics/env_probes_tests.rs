@@ -77,21 +77,22 @@ fn pipewire_detects_missing_alsa_spa_plugin_and_conf_routing() {
         },
     );
     assert_eq!(wp_no_conf.status, DiagnosticStatus::Degraded);
-    assert!(
-        wp_no_conf
-            .remediation
-            .as_deref()
-            .expect("remediation")
-            .contains("99-pipewire-default.conf")
-    );
+    assert_names_in_summary_and_remediation(&wp_no_conf, &["99-pipewire-default.conf"]);
 }
 
 #[test]
 fn rtkit_classifies_all_states() {
-    let rtkit_owned = classify_rtkit(Ok(true), true);
+    let rtkit_owned = classify_rtkit(Ok(true), None);
     assert_eq!(rtkit_owned.status, DiagnosticStatus::Ok);
+    assert!(
+        rtkit_owned
+            .detail
+            .as_deref()
+            .expect("detail")
+            .contains("activatable=unknown")
+    );
 
-    let rtkit_activatable = classify_rtkit(Ok(false), true);
+    let rtkit_activatable = classify_rtkit(Ok(false), Some(true));
     assert_eq!(rtkit_activatable.status, DiagnosticStatus::Ok);
     assert!(
         rtkit_activatable
@@ -101,14 +102,14 @@ fn rtkit_classifies_all_states() {
             .contains("activatable=true")
     );
 
-    let rtkit_missing = classify_rtkit(Ok(false), false);
+    let rtkit_missing = classify_rtkit(Ok(false), Some(false));
     assert_eq!(rtkit_missing.status, DiagnosticStatus::NotRunning);
     assert_names_in_summary_and_remediation(
         &rtkit_missing,
         &["rtkit", "org.freedesktop.RealtimeKit1"],
     );
 
-    let rtkit_err = classify_rtkit(Err("no bus".to_owned()), false);
+    let rtkit_err = classify_rtkit(Err("no bus".to_owned()), None);
     assert_eq!(rtkit_err.status, DiagnosticStatus::NotRunning);
     assert_names_in_summary_and_remediation(&rtkit_err, &["RTKit"]);
 }
@@ -237,6 +238,21 @@ fn brightness_handles_laptop_only_and_missing_interfaces() {
     });
     assert_eq!(laptop_only.status, DiagnosticStatus::Ok);
 
+    let pre_hotplug_ddc = classify_brightness(&BrightnessProbeInput {
+        backlight_count: 1,
+        external_connected: 0,
+        ddcutil_found: true,
+        i2c_device_count: 0,
+        i2c_accessible_count: 0,
+        version: Some("ddcutil 2.1.4".to_owned()),
+    });
+    assert_eq!(pre_hotplug_ddc.status, DiagnosticStatus::Ok);
+    let pre_detail = pre_hotplug_ddc.detail.as_deref().expect("detail");
+    assert!(
+        pre_detail.contains("ddcutil=true, i2c_dev=false, i2c_rw=false"),
+        "{pre_detail}"
+    );
+
     let none = classify_brightness(&BrightnessProbeInput {
         backlight_count: 0,
         external_connected: 0,
@@ -313,6 +329,29 @@ fn bluez_differentiates_install_state_fixes_unknown_adapters_and_checks_spa() {
             .as_deref()
             .expect("remediation")
             .contains("Enable/start `bluetooth.service`")
+    );
+}
+
+#[test]
+fn bluez_handles_rfkill_blocks_and_missing_spa() {
+    let zero_blocked = classify_bluez_with_spa(
+        Some(0),
+        Some(RfkillBluetoothFlags {
+            soft_blocked: true,
+            hard_blocked: false,
+        }),
+        Some(true),
+        String::new(),
+    );
+    assert_eq!(zero_blocked.status, DiagnosticStatus::Degraded);
+    assert!(zero_blocked.summary.contains("soft-blocked"));
+    assert_names_in_summary_and_remediation(&zero_blocked, &["Bluetooth"]);
+    assert!(
+        zero_blocked
+            .remediation
+            .as_deref()
+            .expect("remediation")
+            .contains("rfkill unblock bluetooth")
     );
 
     let unknown_blocked = classify_bluez_with_spa(

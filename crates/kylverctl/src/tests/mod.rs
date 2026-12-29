@@ -261,14 +261,6 @@ fn shell_and_theme_actions() -> Vec<Exchange> {
             },
             ControlResponse::ok("dispatched"),
         ),
-        (
-            ControlRequest::ShellDispatch {
-                target: "kylver.audio".to_owned(),
-                action: "toggle".to_owned(),
-                args: vec!["mute".to_owned()],
-            },
-            ControlResponse::ok("toggled"),
-        ),
     ]
 }
 
@@ -302,11 +294,6 @@ fn mock_socket_lists_theme_and_action_commands() {
         &sock_path,
         &["shell", "dispatch", "launcher", "refresh", "all"],
         "dispatched",
-    );
-    assert_message(
-        &sock_path,
-        &["ext", "kylver.audio", "toggle", "mute"],
-        "toggled",
     );
 
     server.join().expect("server thread finished");
