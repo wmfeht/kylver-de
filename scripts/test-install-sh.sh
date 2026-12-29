@@ -649,6 +649,136 @@ EOF
   assert_contains "interactive fallback prints TTY next step" "${out}" "kylver --session"
 }
 
+test_review_regressions() {
+  local box rel_dir no_jq_bin out log rc target_dir
+
+  # (a) fetch_latest_version_tag with compact multi-key JSON and no jq on PATH.
+  box="$(new_sandbox latest-no-jq)"
+  setup_os_release "${box}" 'ID=arch'
+  rel_dir="$(setup_fake_release "${box}" "v0.1.0" "x86_64" 0)"
+  printf '{"url":"https://api.github.com/repos/wmfeht/kylver-de/releases/1","tag_name":"v0.1.0","name":"Release"}\n' > "${rel_dir}/latest.json"
+
+  no_jq_bin="${box}/no-jq-bin"
+  mkdir -p "${no_jq_bin}"
+  local cmd tool_path
+  for cmd in awk bash basename cat cp cut dirname env find grep head id install ln ls mkdir mktemp mv printf readlink rm rmdir sed sha256sum sort tail tee tr uname wc; do
+    tool_path="$(command -v "${cmd}" || true)"
+    [[ -n "${tool_path}" ]] && ln -sf "${tool_path}" "${no_jq_bin}/${cmd}"
+  done
+
+  out="$(env \
+    PATH="${box}/bin:${no_jq_bin}" \
+    HOME="${box}/home" \
+    KYLVER_ROOT_PREFIX="${box}/root" \
+    KYLVER_USER_HOME="${box}/home" \
+    KYLVER_CONFIG_DIR="${box}/home/.config/kylver" \
+    KYLVER_STATE_DIR="${box}/state" \
+    KYLVER_TARGET_USER="tester" \
+    KYLVER_ARCH="x86_64" \
+    KYLVER_SKIP_SUDO=1 \
+    KYLVER_REPO_ROOT="${REPO_ROOT}" \
+    KYLVER_RELEASE_BASE_URL="https://mock.local/releases" \
+    KYLVER_API_URL="https://mock.local/releases/latest" \
+    MOCK_LOG="${box}/commands.log" \
+    MOCK_INSTALLED_PKGS="${box}/installed-pkgs.txt" \
+    MOCK_CURL_DIR="${rel_dir}" \
+    bash "${INSTALLER}" --yes --minimal)"
+  assert_contains "compact JSON without jq resolves tag_name v0.1.0" "${out}" "(v0.1.0)"
+  assert_contains "compact JSON without jq verifies checksum" "${out}" "Checksum verified."
+
+  printf '{"url":"https://example.test","tag_name":"../evil"}\n' > "${rel_dir}/latest.json"
+  set +e
+  out="$(env \
+    PATH="${box}/bin:${no_jq_bin}" \
+    HOME="${box}/home" \
+    KYLVER_ROOT_PREFIX="${box}/root" \
+    KYLVER_USER_HOME="${box}/home" \
+    KYLVER_CONFIG_DIR="${box}/home/.config/kylver" \
+    KYLVER_STATE_DIR="${box}/state" \
+    KYLVER_TARGET_USER="tester" \
+    KYLVER_ARCH="x86_64" \
+    KYLVER_SKIP_SUDO=1 \
+    KYLVER_REPO_ROOT="${REPO_ROOT}" \
+    KYLVER_RELEASE_BASE_URL="https://mock.local/releases" \
+    KYLVER_API_URL="https://mock.local/releases/latest" \
+    MOCK_LOG="${box}/commands.log" \
+    MOCK_INSTALLED_PKGS="${box}/installed-pkgs.txt" \
+    MOCK_CURL_DIR="${rel_dir}" \
+    bash "${INSTALLER}" --yes --minimal 2>&1)"; rc=$?
+  set -e
+  assert_eq "invalid tag_name rejected without jq" "1" "${rc}"
+  assert_contains "invalid tag_name reports unavailable release" "${out}" "Could not determine latest prebuilt release"
+
+  # (b) --from-source picks r10 (newer) over r9 and ignores .sig and debug packages.
+  box="$(new_sandbox from-source-r10)"
+  setup_os_release "${box}" 'ID=arch'
+  target_dir="${box}/cargo-target"
+  mkdir -p "${target_dir}/arch-pkg"
+  printf 'old\n' > "${target_dir}/arch-pkg/kylver-de-0.1.0-r9-x86_64.pkg.tar.zst"
+  touch -t 202601010000 "${target_dir}/arch-pkg/kylver-de-0.1.0-r9-x86_64.pkg.tar.zst"
+  printf 'new\n' > "${target_dir}/arch-pkg/kylver-de-0.1.0-r10-x86_64.pkg.tar.zst"
+  touch -t 202601020000 "${target_dir}/arch-pkg/kylver-de-0.1.0-r10-x86_64.pkg.tar.zst"
+  printf 'sig\n' > "${target_dir}/arch-pkg/kylver-de-0.1.0-r10-x86_64.pkg.tar.zst.sig"
+  touch -t 202601030000 "${target_dir}/arch-pkg/kylver-de-0.1.0-r10-x86_64.pkg.tar.zst.sig"
+  printf 'dbg\n' > "${target_dir}/arch-pkg/kylver-de-debug-0.1.0-r10-x86_64.pkg.tar.zst"
+  touch -t 202601030000 "${target_dir}/arch-pkg/kylver-de-debug-0.1.0-r10-x86_64.pkg.tar.zst"
+
+  cat > "${box}/bin/makepkg" <<'EOF'
+#!/usr/bin/env bash
+echo "makepkg $*" >> "${MOCK_LOG}"
+EOF
+  cat > "${box}/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+echo "cargo $*" >> "${MOCK_LOG}"
+EOF
+  chmod +x "${box}/bin/makepkg" "${box}/bin/cargo"
+
+  CARGO_TARGET_DIR="${target_dir}" run_in_box "${box}" --yes --from-source --minimal >/dev/null
+  log="$(cat "${box}/commands.log")"
+  assert_contains "--from-source selects r10 over r9 (ignoring .sig and debug)" "${log}" "pacman -U --needed --noconfirm ${target_dir}/arch-pkg/kylver-de-0.1.0-r10-x86_64.pkg.tar.zst"
+  assert_not_contains "--from-source does not install r9" "${log}" "kylver-de-0.1.0-r9-"
+
+  # (c) --purge-config refuses trailing-slash USER_HOME and honors KYLVER_USER_HOME over XDG_CONFIG_HOME.
+  box="$(new_sandbox purge-safety)"
+  setup_os_release "${box}" 'ID=arch'
+  mkdir -p "${box}/alt-home/.config/kylver" "${box}/inherited-xdg/kylver"
+  : > "${box}/alt-home/.config/kylver/theme.toml"
+  : > "${box}/inherited-xdg/kylver/keep-me.toml"
+
+  set +e
+  out="$(env \
+    PATH="${box}/bin:/usr/bin:/bin" \
+    HOME="${box}/home" \
+    KYLVER_ROOT_PREFIX="${box}/root" \
+    KYLVER_USER_HOME="${box}/home" \
+    KYLVER_CONFIG_DIR="${box}/home/" \
+    KYLVER_STATE_DIR="${box}/state" \
+    KYLVER_TARGET_USER="tester" \
+    KYLVER_SKIP_SUDO=1 \
+    MOCK_LOG="${box}/commands.log" \
+    MOCK_INSTALLED_PKGS="${box}/installed-pkgs.txt" \
+    bash "${INSTALLER}" --uninstall --purge-config --yes 2>&1)"; rc=$?
+  set -e
+  assert_eq "--purge-config refuses USER_HOME with trailing slash" "1" "${rc}"
+  assert_contains "--purge-config prints unsafe path refusal" "${out}" "refusing to purge unsafe config path"
+  assert_file_exists "USER_HOME was not deleted" "${box}/home"
+
+  env \
+    PATH="${box}/bin:/usr/bin:/bin" \
+    HOME="${box}/home" \
+    XDG_CONFIG_HOME="${box}/inherited-xdg" \
+    KYLVER_ROOT_PREFIX="${box}/root" \
+    KYLVER_USER_HOME="${box}/alt-home" \
+    KYLVER_STATE_DIR="${box}/state" \
+    KYLVER_TARGET_USER="tester" \
+    KYLVER_SKIP_SUDO=1 \
+    MOCK_LOG="${box}/commands.log" \
+    MOCK_INSTALLED_PKGS="${box}/installed-pkgs.txt" \
+    bash "${INSTALLER}" --uninstall --purge-config --yes >/dev/null
+  assert_file_missing "KYLVER_USER_HOME config dir was purged" "${box}/alt-home/.config/kylver"
+  assert_file_exists "inherited XDG_CONFIG_HOME/kylver was left untouched" "${box}/inherited-xdg/kylver/keep-me.toml"
+}
+
 test_curl_pipe_mode() {
   local box out
   box="$(new_sandbox curl-pipe)"
@@ -676,6 +806,7 @@ main() {
   test_omarchy_sddm_idempotency_and_uninstall
   test_omarchy_precedence_and_created_dropin
   test_from_source_and_fallback
+  test_review_regressions
   test_curl_pipe_mode
 
   printf '\nSummary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"

@@ -198,6 +198,18 @@ parse_args() {
   done
 }
 
+is_valid_version_tag() {
+  [[ "$1" =~ ^v?[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+strip_trailing_slashes() {
+  local val="$1"
+  while [[ "${val}" != "/" && "${val}" == */ ]]; do
+    val="${val%/}"
+  done
+  printf '%s\n' "${val}"
+}
+
 validate_args() {
   if [[ -n "${TARGET_OVERRIDE}" ]]; then
     case "${TARGET_OVERRIDE}" in
@@ -221,7 +233,7 @@ validate_args() {
     die "--from-source cannot be combined with --uninstall"
   fi
 
-  if [[ -n "${REQ_VERSION}" ]] && ! [[ "${REQ_VERSION}" =~ ^v?[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  if [[ -n "${REQ_VERSION}" ]] && ! is_valid_version_tag "${REQ_VERSION}"; then
     die "invalid --version '${REQ_VERSION}'"
   fi
 }
@@ -231,12 +243,17 @@ init_paths() {
   ROOT_PREFIX="${ROOT_PREFIX%/}"
   OS_RELEASE_PATH="${KYLVER_OS_RELEASE:-${ROOT_PREFIX}/etc/os-release}"
   USER_HOME="${KYLVER_USER_HOME:-${HOME:-}}"
+  if [[ -n "${USER_HOME}" ]]; then
+    USER_HOME="$(strip_trailing_slashes "${USER_HOME}")"
+  fi
   if [[ -n "${KYLVER_CONFIG_DIR:-}" ]]; then
-    CONFIG_DIR="${KYLVER_CONFIG_DIR}"
+    CONFIG_DIR="$(strip_trailing_slashes "${KYLVER_CONFIG_DIR}")"
+  elif [[ -n "${KYLVER_USER_HOME:-}" ]]; then
+    CONFIG_DIR="${USER_HOME%/}/.config/kylver"
   elif [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
-    CONFIG_DIR="${XDG_CONFIG_HOME}/kylver"
+    CONFIG_DIR="$(strip_trailing_slashes "${XDG_CONFIG_HOME}")/kylver"
   elif [[ -n "${USER_HOME}" ]]; then
-    CONFIG_DIR="${USER_HOME}/.config/kylver"
+    CONFIG_DIR="${USER_HOME%/}/.config/kylver"
   else
     CONFIG_DIR=""
   fi
@@ -1075,10 +1092,10 @@ fetch_latest_version_tag() {
     if command -v jq >/dev/null 2>&1; then
       tag="$(printf '%s' "${json}" | jq -r '.tag_name // empty' 2>/dev/null || true)"
     else
-      tag="$(printf '%s' "${json}" | awk -F'"' '/"tag_name"[[:space:]]*:/ { print $4; exit }')"
+      tag="$(printf '%s' "${json}" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p')"
     fi
   fi
-  if [[ -z "${tag}" || "${tag}" == "null" ]]; then
+  if [[ -z "${tag}" || "${tag}" == "null" ]] || ! is_valid_version_tag "${tag}"; then
     return 1
   fi
   printf '%s\n' "${tag}"
@@ -1203,7 +1220,16 @@ build_from_source_pkg() {
   fi
 
   local built_pkg
-  built_pkg="$(find "${out_dir}" -maxdepth 1 -type f -name "kylver-de-*-${HOST_ARCH}.pkg.tar.zst" ! -name 'kylver-de-debug-*' | LC_ALL=C sort | tail -n 1)"
+  built_pkg="$(
+    find "${out_dir}" -maxdepth 1 -type f \
+      -name "kylver-de-*-${HOST_ARCH}.pkg.tar.*" \
+      ! -name '*.sig' \
+      ! -name 'kylver-de-debug-*' \
+      -printf '%T@ %p\n' \
+    | sort -k1,1n -k2,2V \
+    | tail -n 1 \
+    | cut -d' ' -f2-
+  )"
   [[ -n "${built_pkg}" ]] || die "expected built package in ${out_dir} for ${HOST_ARCH}, found none"
   ACQUIRED_PKG_PATH="${built_pkg}"
 }
@@ -1430,15 +1456,22 @@ purge_user_config() {
     return 0
   fi
 
-  if [[ -z "${CONFIG_DIR}" || "${CONFIG_DIR}" == "/" || "${CONFIG_DIR}" == "${USER_HOME}" ]]; then
+  local norm_config norm_home norm_xdg=""
+  norm_config="$(strip_trailing_slashes "${CONFIG_DIR}")"
+  norm_home="$(strip_trailing_slashes "${USER_HOME}")"
+  if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+    norm_xdg="$(strip_trailing_slashes "${XDG_CONFIG_HOME}")"
+  fi
+
+  if [[ -z "${norm_config}" || "${norm_config}" == "/" || "${norm_config}" == "${norm_home}" || ( -n "${norm_xdg}" && "${norm_config}" == "${norm_xdg}" ) ]]; then
     die "refusing to purge unsafe config path '${CONFIG_DIR}'"
   fi
 
-  if [[ -d "${CONFIG_DIR}" ]]; then
-    rm -rf "${CONFIG_DIR}"
-    info "Removed user config directory ${CONFIG_DIR}."
+  if [[ -d "${norm_config}" ]]; then
+    rm -rf "${norm_config}"
+    info "Removed user config directory ${norm_config}."
   else
-    info "User config directory ${CONFIG_DIR} does not exist."
+    info "User config directory ${norm_config} does not exist."
   fi
 }
 
