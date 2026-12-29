@@ -526,10 +526,16 @@ fn empty_local_search_copy(
 
 fn empty_filter_card(look: &KylverLook, view_filter: &ViewFilter<'_>) -> El {
     let (title, description) = empty_filter_copy(view_filter);
-    let clear_label = if view_filter.only_local_search_active() {
+    let only_local = view_filter.only_local_search_active();
+    let clear_label = if only_local {
         "Clear search"
     } else {
         "Clear filters"
+    };
+    let focus_target = if only_local {
+        KEYBIND_SEARCH_KEY
+    } else {
+        "keybinds-filter-0"
     };
     group_card(
         look,
@@ -543,7 +549,10 @@ fn empty_filter_card(look: &KylverLook, view_filter: &ViewFilter<'_>) -> El {
                 Some(IconName::Close),
                 false,
                 false,
-                |s, _| s.clear_keybind_filters(),
+                move |s, tx| {
+                    s.clear_keybind_filters();
+                    tx.focus(focus_target, true);
+                },
             ),
         ))],
     )

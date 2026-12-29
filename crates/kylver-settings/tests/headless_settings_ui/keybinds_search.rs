@@ -213,7 +213,21 @@ fn clear_actions_escape_and_recording_yield_work_with_local_search() {
     assert!(!kv.has("keybinds-layout-switch-card"));
     kv.click("keybinds-clear-filters");
     assert!(kv.rt.inspect_state(|s| s.keybind_query().text.is_empty()));
+    assert!(kv.rt.inspect_state(|s| s.keybind_query().focused));
     assert!(kv.has("settings-row-terminal_open"));
+
+    kv.click("keybinds-filter-1");
+    kv.set_query("zzzz-no-match");
+    kv.click("keybinds-clear-filters");
+    assert!(kv.rt.inspect_state(|s| s.keybind_query().text.is_empty()));
+    assert!(
+        kv.rt
+            .runtime()
+            .elements()
+            .iter()
+            .any(|el| !el.exiting && el.key.as_deref() == Some("keybinds-filter-0") && el.focused),
+        "clearing combined filters must focus keybinds-filter-0"
+    );
 
     kv.set_query("terminal");
     kv.click("keybinds-search-clear");
@@ -285,10 +299,11 @@ fn local_search_fits_inside_toolbar_across_settings_widths() {
         (620.0, 560.0),
     ] {
         let mut kv = KeybindsView::open(size);
-        kv.settle();
+        kv.set_query("terminal");
         let elements = kv.rt.runtime().elements();
         let bar = find_rect_el(&elements, "keybinds-toolbar-bar").rect;
         let search = find_rect_el(&elements, "keybinds-search-box").rect;
+        let clear = find_rect_el(&elements, "keybinds-search-clear").rect;
         let capture = find_rect_el(&elements, "keybinds-search-capture").rect;
         assert!(
             search[0] >= bar[0] - 0.5 && search[0] + search[2] <= bar[0] + bar[2] + 0.5,
@@ -297,6 +312,10 @@ fn local_search_fits_inside_toolbar_across_settings_widths() {
         assert!(
             search[1] >= bar[1] - 0.5 && search[1] + search[3] <= bar[1] + bar[3] + 0.5,
             "{size:?}: search box {search:?} vertically clips toolbar {bar:?}"
+        );
+        assert!(
+            clear[0] >= search[0] - 0.5 && clear[0] + clear[2] <= search[0] + search[2] + 0.5,
+            "{size:?}: clear button {clear:?} overflows search box {search:?}"
         );
         assert!(
             !rects_overlap(search, capture),
