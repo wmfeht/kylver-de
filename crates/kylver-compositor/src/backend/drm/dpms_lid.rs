@@ -70,10 +70,16 @@ pub(super) fn apply_lid_opened_empty_output_recovery(
     reprobed
 }
 
-fn reprobe_outputs_and_record_wake(rt: &mut DrmRuntime, now: Instant) -> bool {
+fn reprobe_outputs_and_record_wake(
+    rt: &mut DrmRuntime,
+    wake_kind: InputWakeKind,
+    now: Instant,
+) -> bool {
     super::outputs_reconcile::reconcile_drm_outputs(rt, true);
     if rt.outputs.values().any(DrmOutputSlot::is_active) {
-        rt.dpms.record_wake(now, rt.state.core.is_locked());
+        if wake_kind.is_user_input() {
+            rt.dpms.record_wake(now, rt.state.core.is_locked());
+        }
         return true;
     }
     false
@@ -96,7 +102,7 @@ pub(super) fn try_reprobe_empty_outputs_on_wake(
     if !ran {
         return false;
     }
-    if reprobe_outputs_and_record_wake(rt, now) {
+    if reprobe_outputs_and_record_wake(rt, wake_kind, now) {
         rt.state.dispatch(Action::SetDpms(DpmsMode::On));
         let _ = reconcile_power_state(rt, now);
         return true;
@@ -282,9 +288,15 @@ fn reconcile_single_output(
     }
 }
 
-pub(super) fn reconcile_power_state(rt: &mut DrmRuntime, now: Instant) -> bool {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PowerReconcileOutcome {
+    pub(super) powered_off: bool,
+    pub(super) woke: bool,
+}
+
+pub(super) fn reconcile_power_state(rt: &mut DrmRuntime, now: Instant) -> PowerReconcileOutcome {
     if !rt.session_active {
-        return false;
+        return PowerReconcileOutcome::default();
     }
     let output_ids: Vec<OutputId> = rt.outputs.keys().copied().collect();
     let mut powered_off_ids = Vec::new();
@@ -299,16 +311,19 @@ pub(super) fn reconcile_power_state(rt: &mut DrmRuntime, now: Instant) -> bool {
         }
     }
 
-    let changed = !powered_off_ids.is_empty() || !woken_ids.is_empty();
-    if !powered_off_ids.is_empty() {
+    let outcome = PowerReconcileOutcome {
+        powered_off: !powered_off_ids.is_empty(),
+        woke: !woken_ids.is_empty(),
+    };
+    if outcome.powered_off {
         finalize_power_off_batch(rt, powered_off_ids, pending_overlay_dones);
     }
-    if !woken_ids.is_empty() {
+    if outcome.woke {
         finalize_woken_slots(rt, woken_ids, now);
     }
     // Advance after slot power updates so newly blanked internal panels settle lock confirmation.
     advance_drm_suspend_barrier(rt, now);
-    changed
+    outcome
 }
 
 fn finalize_power_off_batch(
@@ -549,10 +564,10 @@ fn apply_resume_after_sleep(
     );
     rt.dpms.clear_wake_key_swallow();
     rt.vt_switch_hdr_recovery_deadline = None;
-    super::outputs_reconcile::reconcile_drm_outputs(rt, true);
     if let Some(update) = lid_update {
         apply_logind_lid_update(&mut rt.state, update);
     }
+    super::outputs_reconcile::reconcile_drm_outputs(rt, true);
     super::session_events::restore_outputs_on_resume(rt);
     let _ = reconcile_power_state(rt, now);
     if rt.state.core.is_dpms_on() {
@@ -594,9 +609,9 @@ pub(super) fn handle_lid_switch_toggle(rt: &mut DrmRuntime, lid_closed: bool, no
 
 fn apply_post_lid_update(rt: &mut DrmRuntime, was_closed: bool, now: Instant) {
     let now_closed = rt.state.core.power().lid_closed;
-    let woke = reconcile_power_state(rt, now);
+    let outcome = reconcile_power_state(rt, now);
     if was_closed && !now_closed {
-        if !woke {
+        if !outcome.woke {
             let mut should_reprobe = false;
             let _ = apply_lid_opened_empty_output_recovery(
                 &mut rt.state,
@@ -607,7 +622,7 @@ fn apply_post_lid_update(rt: &mut DrmRuntime, was_closed: bool, now: Instant) {
                 || should_reprobe = true,
             );
             if should_reprobe {
-                let _ = reprobe_outputs_and_record_wake(rt, now);
+                let _ = reprobe_outputs_and_record_wake(rt, InputWakeKind::LidOpen, now);
             }
         } else {
             rt.state.notify_user_activity(now);

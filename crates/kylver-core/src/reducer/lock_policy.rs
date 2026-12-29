@@ -183,7 +183,10 @@ pub(crate) fn handle_set_dpms(
 ) {
     let outputs = ctx.state.power_output_inputs();
     let powered = ctx.state.power.set_global_dpms(mode, source, &outputs);
-    ctx.effects.push(Effect::ApplyDpms { powered });
+    ctx.effects.push(Effect::ApplyDpms {
+        powered,
+        target: None,
+    });
 }
 
 pub(crate) fn handle_set_output_dpms(
@@ -195,11 +198,16 @@ pub(crate) fn handle_set_output_dpms(
     let target = ctx.state.power.set_output_dpms(output, mode, &outputs);
     ctx.effects.push(Effect::ApplyDpms {
         powered: target.is_on(),
+        target: Some(output),
     });
 }
 
 pub(crate) fn handle_set_power_session_active(ctx: &mut ReduceCtx<'_, '_>, active: bool) {
+    let was_active = ctx.state.power.session_active;
     ctx.state.power.session_active = active;
+    if was_active && !active {
+        ctx.state.power.cancel_pending_suspend();
+    }
 }
 
 pub(crate) fn handle_set_lid_policy(
@@ -224,6 +232,7 @@ pub(crate) fn handle_update_lid_state(
     if now_powered != was_powered {
         ctx.effects.push(Effect::ApplyDpms {
             powered: now_powered,
+            target: None,
         });
     }
 }
@@ -247,7 +256,10 @@ pub(crate) fn handle_power_user_input(
         ctx.effects.push(Effect::ArmWakeKeySwallow);
     }
     if outcome.woke_any_output {
-        ctx.effects.push(Effect::ApplyDpms { powered: true });
+        ctx.effects.push(Effect::ApplyDpms {
+            powered: true,
+            target: None,
+        });
     }
 }
 

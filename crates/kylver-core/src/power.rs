@@ -239,6 +239,7 @@ impl PowerState {
             self.lid_blanked = false;
         } else {
             self.dpms_global_off = Some(source);
+            self.clear_on_overrides();
         }
         powered
     }
@@ -334,11 +335,17 @@ impl PowerState {
         let outcome = evaluate_lid_close_policy(self.lid_policy, has_external);
         let mut lock_session = false;
         match outcome {
-            LidCloseOutcome::DisableInternalPanel | LidCloseOutcome::Ignore => {
+            LidCloseOutcome::DisableInternalPanel => {
+                self.clear_on_overrides();
+                self.handled_suspend_gen = self.lid_close_gen;
+                self.suspend_barrier = SuspendBarrierPhase::Idle;
+            }
+            LidCloseOutcome::Ignore => {
                 self.handled_suspend_gen = self.lid_close_gen;
                 self.suspend_barrier = SuspendBarrierPhase::Idle;
             }
             LidCloseOutcome::LockOnly => {
+                self.clear_on_overrides();
                 lock_session = true;
                 if !has_external {
                     self.lid_blanked = true;
@@ -347,6 +354,7 @@ impl PowerState {
                 self.suspend_barrier = SuspendBarrierPhase::Idle;
             }
             LidCloseOutcome::LockAndSuspend => {
+                self.clear_on_overrides();
                 lock_session = true;
                 self.lid_blanked = true;
                 self.suspend_barrier = SuspendBarrierPhase::Locking;
@@ -357,6 +365,11 @@ impl PowerState {
             lock_session,
             suspend_pending: self.has_pending_suspend(),
         }
+    }
+
+    fn clear_on_overrides(&mut self) {
+        self.dpms_output_override
+            .retain(|_, state| *state != OutputPowerState::On);
     }
 
     pub fn cancel_pending_suspend(&mut self) {
@@ -400,8 +413,7 @@ impl PowerState {
             .map(|&out| resolve_output_power(out, self, outputs))
             .collect();
         self.dpms_global_off = None;
-        self.dpms_output_override
-            .retain(|_, state| *state != OutputPowerState::Off);
+        self.dpms_output_override.clear();
         let woke_any_output = outputs.iter().zip(before).any(|(&out, prev)| {
             prev.is_dpms_off() && resolve_output_power(out, self, outputs).is_on()
         });

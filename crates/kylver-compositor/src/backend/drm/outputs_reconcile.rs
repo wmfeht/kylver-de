@@ -185,7 +185,13 @@ pub(super) fn select_crtc_candidates(
         .map(DiscoveredConnector::to_candidate)
         .collect();
     if candidates.is_empty()
-        && let Some(first) = discovered.first()
+        && let Some(first) = discovered.iter().find(|disc| {
+            !currently_disabled_connectors.contains(&disc.connector)
+                && monitor_store
+                    .get_for_output(&disc.name, non_empty_str(&disc.serial))
+                    .and_then(|c| c.enabled)
+                    != Some(false)
+        })
     {
         candidates.push(first.to_candidate());
     }

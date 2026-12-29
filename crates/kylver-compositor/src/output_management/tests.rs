@@ -318,8 +318,8 @@ fn wayland_output_management_enumerates_tests_applies_persists_and_rejects_stale
     send(&backend, disable_all_cfg, (3, "test disable all"), []);
     client.pump(&mut display, &mut comp);
     assert!(
-        disable_all_res.lock().expect("lock").failed,
-        "disabling all outputs must emit failed"
+        disable_all_res.lock().expect("lock").succeeded,
+        "disabling all outputs must succeed"
     );
 
     // 5. Optional backend dry-run validator rejection causes `test` to emit `failed`.

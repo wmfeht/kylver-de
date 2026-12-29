@@ -161,11 +161,23 @@ fn set_dpms_updates_state_and_emits_apply_dpms_while_unlocked_and_locked() {
 
     let off_fx = reduce(&mut state, Action::SetDpms(DpmsMode::Off));
     assert!(!state.is_dpms_on());
-    assert_eq!(off_fx, vec![Effect::ApplyDpms { powered: false }]);
+    assert_eq!(
+        off_fx,
+        vec![Effect::ApplyDpms {
+            powered: false,
+            target: None,
+        }]
+    );
 
     let toggle_on_fx = reduce(&mut state, Action::SetDpms(DpmsMode::Toggle));
     assert!(state.is_dpms_on());
-    assert_eq!(toggle_on_fx, vec![Effect::ApplyDpms { powered: true }]);
+    assert_eq!(
+        toggle_on_fx,
+        vec![Effect::ApplyDpms {
+            powered: true,
+            target: None,
+        }]
+    );
 
     // DPMS control continues working while session is locked (e.g. idle screen-off & wake).
     let _ = reduce(&mut state, Action::LockSession);
@@ -173,11 +185,23 @@ fn set_dpms_updates_state_and_emits_apply_dpms_while_unlocked_and_locked() {
 
     let locked_off_fx = reduce(&mut state, Action::SetDpms(DpmsMode::Off));
     assert!(!state.is_dpms_on());
-    assert_eq!(locked_off_fx, vec![Effect::ApplyDpms { powered: false }]);
+    assert_eq!(
+        locked_off_fx,
+        vec![Effect::ApplyDpms {
+            powered: false,
+            target: None,
+        }]
+    );
 
     let locked_on_fx = reduce(&mut state, Action::SetDpms(DpmsMode::On));
     assert!(state.is_dpms_on());
-    assert_eq!(locked_on_fx, vec![Effect::ApplyDpms { powered: true }]);
+    assert_eq!(
+        locked_on_fx,
+        vec![Effect::ApplyDpms {
+            powered: true,
+            target: None,
+        }]
+    );
 }
 
 struct AdversarialLayout {

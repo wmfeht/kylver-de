@@ -60,6 +60,7 @@ pub enum Effect {
     RespawnBuiltInLocker,
     ApplyDpms {
         powered: bool,
+        target: Option<OutputId>,
     },
     ArmWakeKeySwallow,
     RequestSuspend,

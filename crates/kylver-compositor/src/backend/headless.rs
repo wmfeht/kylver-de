@@ -1152,16 +1152,44 @@ mod tests {
             "disabling secondary head must succeed: {disable_dp2:?}"
         );
 
-        // Refusing to disable kylver-0 while DP-2 is disabled (last active head).
+        // Disabling kylver-0 while DP-2 is disabled (last active head) is now permitted.
         let disable_last =
             send_request(control_sock, &disable_output("kylver-0")).expect("disable last head");
         assert!(
             matches!(
                 disable_last,
-                kylver_protocol::ipc::ControlResponse::Err { .. }
+                kylver_protocol::ipc::ControlResponse::Ok { .. }
             ),
-            "disabling the last active head must be refused"
+            "disabling the last active head must succeed: {disable_last:?}"
         );
+        // Re-enable kylver-0 so subsequent migration assertions observe it as the surviving head.
+        let reenable_primary = send_request(
+            control_sock,
+            &ControlRequest::Monitor {
+                command: MonitorCommand::Set {
+                    name: "kylver-0".to_owned(),
+                    width: None,
+                    height: None,
+                    refresh_mhz: None,
+                    scale_120: None,
+                    x: None,
+                    y: None,
+                    transform: None,
+                    mirror_of: None,
+                    enabled: Some(true),
+                    vrr: None,
+                    tearing: None,
+                    hdr: None,
+                    confirm: false,
+                    suppress_confirm_popover: false,
+                },
+            },
+        )
+        .expect("re-enable primary head");
+        assert!(matches!(
+            reenable_primary,
+            kylver_protocol::ipc::ControlResponse::Ok { .. }
+        ));
     }
 
     fn reenable_and_remove(handle: &HeadlessHandle, out2_id: OutputId) {

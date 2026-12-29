@@ -216,7 +216,7 @@ fn row_metas(state: &SettingsState, selected: &OutputSummary) -> Vec<(SearchMeta
     let mut items = vec![
         (
             ENABLE_META,
-            enable_description(constraints.is_sole_independent),
+            enable_description(will_disable_last_enabled_output(outputs, selected)),
         ),
         (MODE_META, MODE_META.description),
         (VRR_META, vrr_description(selected)),
@@ -262,16 +262,16 @@ pub(super) fn selected_display_section(
     let constraints = MirrorConstraints::new(outputs, selected);
     let descs = dynamic_descriptions(state, selected, &constraints);
     let all_disabled = !outputs.iter().any(|o| o.enabled);
+    let will_blank_all = will_disable_last_enabled_output(outputs, selected);
 
     ctx.push_if(
         &mut rows,
         ctx.matches_with(ENABLE_META, &[descs.enable]),
-        || enable_row(look, selected, constraints.is_sole_independent),
+        || enable_row(look, selected, will_blank_all),
     );
     ctx.push_if(
         &mut rows,
-        ctx.matches_with(ENABLE_META, &[descs.enable])
-            && (all_disabled || (selected.enabled && constraints.is_sole_independent)),
+        ctx.matches_with(ENABLE_META, &[descs.enable]) && (all_disabled || will_blank_all),
         || last_display_warning_row(look, &selected.name, all_disabled),
     );
     append_primary_rows(ctx, selected, menu_layer, &mut rows);
@@ -328,7 +328,7 @@ fn dynamic_descriptions(
         .map(|o| o.name.clone())
         .collect();
     DynamicDescriptions {
-        enable: enable_description(constraints.is_sole_independent),
+        enable: enable_description(will_disable_last_enabled_output(outputs, selected)),
         mirror: constraints.description(&mirror_targets, current_mirror),
         tearing: tearing_description(selected, current_mirror.is_some()),
         hdr: super::hdr::hdr_toggle_description(state, selected),
@@ -359,17 +359,21 @@ fn append_primary_rows(
     });
 }
 
-fn enable_description(is_sole_independent: bool) -> &'static str {
-    if is_sole_independent {
+fn will_disable_last_enabled_output(outputs: &[OutputSummary], selected: &OutputSummary) -> bool {
+    selected.enabled && !outputs.iter().any(|o| o.name != selected.name && o.enabled)
+}
+
+fn enable_description(will_blank_all: bool) -> &'static str {
+    if will_blank_all {
         "Disabling the last active display will blank the active display session."
     } else {
         ENABLE_META.description
     }
 }
 
-fn enable_row(look: &KylverLook, selected: &OutputSummary, is_sole_independent: bool) -> El {
+fn enable_row(look: &KylverLook, selected: &OutputSummary, will_blank_all: bool) -> El {
     let conn = selected.name.clone();
-    let desc = enable_description(is_sole_independent);
+    let desc = enable_description(will_blank_all);
     switch_row(
         look,
         RowSpec {
@@ -383,7 +387,12 @@ fn enable_row(look: &KylverLook, selected: &OutputSummary, is_sole_independent: 
 
 fn last_display_warning_row(look: &KylverLook, output_name: &str, all_disabled: bool) -> El {
     let danger = &look.kit.c.danger;
-    let ink = crate::controls::readable_danger_ink(look, look.kit.c.surface_raised, danger.fg);
+    let ink = crate::controls::readable_danger_ink_for_fills(
+        look,
+        look.kit.c.surface_raised,
+        &[danger.bg],
+        danger.fg,
+    );
     let message = if all_disabled {
         "No active displays remain enabled. Applying this change will blank or disable the active display session."
     } else {

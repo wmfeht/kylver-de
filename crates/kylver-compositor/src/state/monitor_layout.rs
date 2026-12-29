@@ -638,11 +638,31 @@ mod tests {
                 suppress_confirm_popover: true,
             }
         };
-        let planned = vec![make_disable(edp), make_disable(dp)];
+        let mut mirror_invalid = {
+            let prev = state.outputs.get(dp).expect("output").info.clone();
+            let mut next = prev.clone();
+            next.mirror_of = Some("eDP-1".to_owned());
+            PlannedLayoutItem {
+                target_id: dp,
+                prev,
+                next,
+                policy: MonitorPolicyUpdate {
+                    mirror_of: Some("eDP-1".to_owned()),
+                    enabled: None,
+                    vrr: None,
+                    tearing: None,
+                    hdr: None,
+                },
+                confirm: false,
+                suppress_confirm_popover: true,
+            }
+        };
+        mirror_invalid.next.enabled = true;
+        let planned = vec![make_disable(edp), mirror_invalid];
 
         let _ = state
             .execute_layout_plan(&planned)
-            .expect_err("disabling last active output must fail and roll back");
+            .expect_err("mirroring disabled output must fail and roll back");
 
         let edp_info = &state.outputs.get(edp).expect("edp").info;
         assert!(edp_info.enabled);

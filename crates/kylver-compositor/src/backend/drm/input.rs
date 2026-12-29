@@ -501,7 +501,7 @@ fn process_dpms_wake_and_swallow(
     let mut woke_dpms = false;
     if wake_kind.is_user_input() {
         rt.state.dispatch(Action::PowerUserInput(wake_kind));
-        woke_dpms = reconcile_power_state(rt, now);
+        woke_dpms = reconcile_power_state(rt, now).woke;
         if rt.state.take_pending_wake_key_swallow() {
             rt.dpms.record_wake(now, rt.state.core.is_locked());
         }

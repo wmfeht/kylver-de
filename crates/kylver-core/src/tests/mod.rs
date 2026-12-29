@@ -37,6 +37,7 @@ mod overview_selection;
 mod overview_stash;
 mod per_monitor_workspaces;
 mod power;
+mod power_overrides;
 mod resize_edges;
 mod session_lock;
 mod size_hints;

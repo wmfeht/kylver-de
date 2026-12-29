@@ -21,7 +21,7 @@ fn output_spec(id: OutputId, name: &str, x: f32) -> OutputCoreState {
     }
 }
 
-fn laptop_state(with_external: bool) -> (CompositorState, OutputId, Option<OutputId>) {
+pub(super) fn laptop_state(with_external: bool) -> (CompositorState, OutputId, Option<OutputId>) {
     let mut state = CompositorState::new(Size::new(1920, 1080));
     let edp_id = OutputId::DEFAULT;
     let _ = reduce(
@@ -39,7 +39,7 @@ fn laptop_state(with_external: bool) -> (CompositorState, OutputId, Option<Outpu
     (state, edp_id, ext_id)
 }
 
-fn close_lid(state: &mut CompositorState, source: LidStateSource) -> Vec<Effect> {
+pub(super) fn close_lid(state: &mut CompositorState, source: LidStateSource) -> Vec<Effect> {
     reduce(
         state,
         Action::UpdateLidState {
@@ -59,7 +59,7 @@ fn open_lid(state: &mut CompositorState, source: LidStateSource) -> Vec<Effect> 
     )
 }
 
-fn idle_off(state: &mut CompositorState) {
+pub(super) fn idle_off(state: &mut CompositorState) {
     let _ = reduce(
         state,
         Action::SetDpmsWithSource {
@@ -312,7 +312,10 @@ fn input_wake_clears_overrides_and_arms_swallow_only_when_locked() {
     let _ = reduce(&mut state, Action::SetDpms(DpmsMode::Off));
     let fx = reduce(&mut state, Action::PowerUserInput(InputWakeKind::Pointer));
     assert!(!fx.contains(&Effect::ArmWakeKeySwallow));
-    assert!(fx.contains(&Effect::ApplyDpms { powered: true }));
+    assert!(fx.contains(&Effect::ApplyDpms {
+        powered: true,
+        target: None,
+    }));
 }
 
 #[test]
