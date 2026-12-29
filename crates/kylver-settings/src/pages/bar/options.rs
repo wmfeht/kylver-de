@@ -96,12 +96,6 @@ const BAR_TARGET_MONITOR_META: SearchMeta = SearchMeta::new(
     "Specific output display connector for the status bar.",
     "bar target monitor specific output display connector screen single primary",
 );
-const SHOW_CLOCK_META: SearchMeta = SearchMeta::new(
-    "bar-show-clock",
-    "Show center clock",
-    "Display the live time and date widget in the bar's center section.",
-    "show center clock time date",
-);
 const SHOW_TITLE_META: SearchMeta = SearchMeta::new(
     "bar-show-window-title",
     "Show focused window title",
@@ -135,7 +129,6 @@ const OPTION_METAS: &[SearchMeta] = &[
     BAR_VISIBLE_META,
     BAR_DISPLAY_MODE_META,
     BAR_TARGET_MONITOR_META,
-    SHOW_CLOCK_META,
     SHOW_TITLE_META,
     FULLSCREEN_PASSTHROUGH_META,
     DISPLAY_CUTOUTS_META,
@@ -717,17 +710,6 @@ pub(super) fn behavior_section(
 fn behavior_toggles(state: &SettingsState, query: &SearchQuery, rows: &mut Vec<Option<El>>) {
     let look = &state.look;
     let bar = &state.shell_config.bar;
-    if SHOW_CLOCK_META.matches(query) {
-        rows.push(Some(switch_row(
-            look,
-            SHOW_CLOCK_META.row_spec(),
-            bar.show_clock,
-            |s, on, _| {
-                s.update_shell_config(|cfg| cfg.bar.show_clock = on);
-            },
-        )));
-    }
-
     if SHOW_TITLE_META.matches(query) {
         rows.push(Some(switch_row(
             look,
@@ -911,5 +893,62 @@ mod tests {
             .expect("missing max margin y hit");
         assert_eq!(max_x.focus_key, "bar-floating-margin-x-dec");
         assert_eq!(max_y.focus_key, "bar-floating-margin-y-dec");
+    }
+
+    #[test]
+    fn show_center_clock_toggle_removed_and_legacy_config_still_loads() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let state = SettingsState::new(host, SettingsPage::Bar);
+
+        assert!(!matches_query(
+            &state,
+            &SearchQuery::parse("show center clock")
+        ));
+        assert!(!matches_query(
+            &state,
+            &SearchQuery::parse("live time and date")
+        ));
+        for raw in ["show center clock", "clock", "live time and date"] {
+            let query = SearchQuery::parse(raw);
+            let hits = crate::search_results::collect_search_results(&state, &query);
+            assert!(
+                hits.iter()
+                    .all(|h| h.id != "bar-show-clock" && h.title != "Show center clock"),
+                "unexpected bar-show-clock hit for `{raw}`: {hits:?}"
+            );
+        }
+
+        let mut rt = kylver_shell_core::CpuPanelRuntime::new(
+            crate::APP_ID,
+            state,
+            crate::view,
+            (crate::SETTINGS_WIDTH, 1600.0),
+            1.0,
+        )
+        .expect("create CpuPanelRuntime for Bar");
+        let commit = rt
+            .step_frame(0.0, kylver_protocol::shm_ring::PanelGlassSpec::default())
+            .expect("step Bar page frame")
+            .expect("Bar page frame commit");
+        assert!(
+            rt.runtime()
+                .find("settings-row-bar-show-window-title")
+                .is_some()
+        );
+        assert!(rt.runtime().find("settings-row-bar-show-clock").is_none());
+        assert!(
+            rt.runtime()
+                .find("settings-switch-bar-show-clock")
+                .is_none()
+        );
+        rt.on_frame_done(commit.slot_idx, commit.frame_seq);
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let path = tmp.path().join("shell.toml");
+        std::fs::write(&path, "[bar]\nshow_clock = false\nfloating = true\n").expect("write toml");
+        let loaded =
+            kylver_services::ShellConfig::load_from_path(&path).expect("load legacy shell.toml");
+        assert!(!loaded.bar.show_clock);
+        assert!(loaded.bar.floating);
     }
 }
