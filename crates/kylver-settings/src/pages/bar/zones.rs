@@ -418,25 +418,7 @@ fn handle_zone_key(s: &mut SettingsState, zone: BarZone, ev: &KeyEvent, tx: &mut
 }
 
 fn active_zone_header(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mut Vec<El>) -> El {
-    let entries = ctx.layout.zone(ctx.active_zone);
-    let heading = if !ctx.compact && ctx.content_width < 620.0 {
-        format!(
-            "{} \u{00B7} {}",
-            ctx.active_zone.label().to_ascii_uppercase(),
-            entries.len()
-        )
-    } else {
-        let count_word = if entries.len() == 1 {
-            "WIDGET"
-        } else {
-            "WIDGETS"
-        };
-        format!(
-            "{} \u{00B7} {} {count_word}",
-            ctx.active_zone.label().to_ascii_uppercase(),
-            entries.len()
-        )
-    };
+    let heading = ctx.active_zone.label().to_ascii_uppercase();
     row()
         .key(format!("bar-zone-header-{}", ctx.active_zone.key()))
         .w_full()

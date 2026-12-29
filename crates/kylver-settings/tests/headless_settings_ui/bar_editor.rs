@@ -72,6 +72,7 @@ fn bar_widget_editor_empty_zone_bounds_announcements_and_removal_focus() {
             "bar-selected-widget-editor-empty",
         ],
     );
+    assert_zone_header_shows_only_zone_name(&rt, BarZone::CenterBegin, "empty zone header");
     let _ = rt.update_state(|s, _| {
         let _ = s.remove_widget_from_zone(BarZone::Right, "kylver.notifications");
         s.select_bar_zone(BarZone::CenterBegin);
@@ -409,6 +410,7 @@ fn bar_editor_no_truncation_header_align_and_compact_zones() {
         CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (760.0, 900.0), 1.0)
             .expect("create compact 760 bar panel");
     step_expect_frame(&mut compact, "compact 760 zones");
+    assert_zone_header_shows_only_zone_name(&compact, BarZone::Right, "compact 760 zones");
     let zone_ys: Vec<f32> = BarZone::ALL
         .into_iter()
         .map(|z| element_rect(&compact, &format!("bar-zone-card-{}", z.key()))[1])
@@ -436,6 +438,7 @@ fn assert_wide_editor_fit(rt: &Panel, font_name: &str, w: f32, h: f32) {
         header[3] <= 34.0,
         "at {font_name} {w}x{h}, active zone header must stay on one line: header={header:?}"
     );
+    assert_zone_header_shows_only_zone_name(rt, BarZone::Right, &format!("{font_name} {w}x{h}"));
     let zones_y = element_rect(rt, "bar-zones-list")[1];
     let list_y = element_rect(rt, "bar-zone-active-list")[1];
     let editor_y = element_rect(rt, "bar-selected-widget-editor")[1];
@@ -495,7 +498,46 @@ fn assert_zone_header_with_add_widget_at_880() {
             header[3] <= 34.0,
             "at {font_name} 880x900, active zone header with + Add widget must stay on one line: header={header:?}"
         );
+        assert_zone_header_shows_only_zone_name(
+            &rt,
+            BarZone::Right,
+            &format!("{font_name} 880x900 add widget"),
+        );
     }
+}
+
+fn assert_zone_header_shows_only_zone_name(rt: &Panel, zone: BarZone, context: &str) {
+    let elements = rt.runtime().elements();
+    let header_key = format!("bar-zone-header-{}", zone.key());
+    let header_idx = elements
+        .iter()
+        .position(|e| e.key.as_deref() == Some(header_key.as_str()))
+        .unwrap_or_else(|| panic!("missing `{header_key}` at {context}"));
+    let expected = zone.label().to_ascii_uppercase();
+    let heading_idx = elements
+        .iter()
+        .position(|e| e.parent == Some(header_idx))
+        .unwrap_or_else(|| panic!("missing heading container in `{header_key}` at {context}"));
+    let heading_texts: Vec<_> = elements
+        .iter()
+        .filter(|e| e.parent == Some(heading_idx) && e.text.is_some())
+        .collect();
+    assert_eq!(
+        heading_texts.len(),
+        1,
+        "at {context}, `{header_key}` must render only one heading text element"
+    );
+    let heading_el = heading_texts[0];
+    assert_eq!(
+        heading_el.text.as_deref(),
+        Some(expected.as_str()),
+        "at {context}, `{header_key}` must show only the zone name without a widget count"
+    );
+    assert!(
+        !heading_el.text_cut,
+        "at {context}, `{header_key}` heading `{expected}` truncated: rect={:?}, text_size={:?}",
+        heading_el.rect, heading_el.text_size
+    );
 }
 
 fn assert_move_zone_popover_left_aligned() {
