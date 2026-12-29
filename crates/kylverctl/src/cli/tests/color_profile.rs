@@ -164,3 +164,34 @@ fn cli_imports_validates_and_exports_profiles_safely() {
     );
     assert!(hdr_patch.calibration_sdr_profile.is_none());
 }
+
+#[test]
+fn extracts_profile_spec_from_wrapped_config_and_flat_payload() {
+    let wrapped = serde_json::json!({
+        "config": {
+            "calibration_sdr_profile": "profiles/DP-1-sdr.icc",
+            "calibration_profile": "profiles/DP-1-hdr.icm",
+        },
+        "hdr_enabled": true,
+    });
+    assert_eq!(
+        extract_profile_spec(Some(&wrapped), ColorProfileSlotArg::Sdr).as_deref(),
+        Some("profiles/DP-1-sdr.icc")
+    );
+    assert_eq!(
+        extract_profile_spec(Some(&wrapped), ColorProfileSlotArg::Hdr).as_deref(),
+        Some("profiles/DP-1-hdr.icm")
+    );
+
+    let flat = serde_json::json!({
+        "calibration_sdr_profile": "profiles/flat.icc",
+    });
+    assert_eq!(
+        extract_profile_spec(Some(&flat), ColorProfileSlotArg::Sdr).as_deref(),
+        Some("profiles/flat.icc")
+    );
+    assert_eq!(
+        extract_profile_spec(Some(&flat), ColorProfileSlotArg::Hdr),
+        None
+    );
+}

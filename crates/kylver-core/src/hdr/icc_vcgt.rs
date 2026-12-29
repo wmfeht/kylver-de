@@ -397,6 +397,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_vcgt_table_u8_entries() {
+        let mut bytes = base_srgb();
+        let mut payload = Vec::with_capacity(VCGT_TABLE_HEADER_LEN + 9);
+        payload.extend_from_slice(VCGT_TAG_SIG);
+        payload.extend_from_slice(&0u32.to_be_bytes());
+        payload.extend_from_slice(&VCGT_TYPE_TABLE.to_be_bytes());
+        payload.extend_from_slice(&3u16.to_be_bytes());
+        payload.extend_from_slice(&3u16.to_be_bytes());
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&[0u8, 64, 255, 0, 128, 255, 0, 192, 255]);
+        append_icc_tag(&mut bytes, VCGT_TAG_SIG, &payload);
+        let vcgt = parse_vcgt_tag(&bytes)
+            .expect("parse")
+            .expect("vcgt present");
+        let mid = vcgt.apply([0.5, 0.5, 0.5]);
+        assert!((mid[0] - 64.0 / 255.0).abs() < 5e-3);
+        assert!((mid[1] - 128.0 / 255.0).abs() < 5e-3);
+        assert!((mid[2] - 192.0 / 255.0).abs() < 5e-3);
+    }
+
+    #[test]
     fn parses_vcgt_formula_and_rejects_invalid_params() {
         let mut bytes = base_srgb();
         let payload =

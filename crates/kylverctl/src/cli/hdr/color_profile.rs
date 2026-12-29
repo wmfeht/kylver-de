@@ -380,6 +380,21 @@ fn resolve_slot(
     })
 }
 
+pub(crate) fn extract_profile_spec(
+    data: Option<&serde_json::Value>,
+    slot: ColorProfileSlotArg,
+) -> Option<String> {
+    let key = match slot {
+        ColorProfileSlotArg::Sdr => "calibration_sdr_profile",
+        ColorProfileSlotArg::Hdr => "calibration_profile",
+    };
+    let root = data?;
+    let cfg = root.get("config").unwrap_or(root);
+    cfg.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
 fn resolve_slot_and_spec(
     socket_path: &Path,
     output: &str,
@@ -394,15 +409,7 @@ fn resolve_slot_and_spec(
             },
         },
     )?;
-    let key = match slot {
-        ColorProfileSlotArg::Sdr => "calibration_sdr_profile",
-        ColorProfileSlotArg::Hdr => "calibration_profile",
-    };
-    let spec = data
-        .as_ref()
-        .and_then(|v| v.get(key))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
+    let spec = extract_profile_spec(data.as_ref(), slot);
     Ok((slot, spec))
 }
 

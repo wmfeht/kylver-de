@@ -283,11 +283,11 @@ fn try_read_active_export(
 ) -> Option<(Vec<u8>, ColorProfileExportSource)> {
     let spec = req.active_spec.map(str::trim).filter(|s| !s.is_empty())?;
     let dir = req.profiles_dir?;
-    let path = resolve_contained_profile(dir, spec).ok()?;
+    let (canon_dir, path) = resolve_contained_profile(dir, spec).ok()?;
     let format = ColorProfileFormat::from_path(&path).unwrap_or(ColorProfileFormat::Icc);
     if format == ColorProfileFormat::Cube && wants_icc_extension(req.dest_path) {
         let companion = path.with_extension("icm");
-        if let Ok(canon) = resolve_contained_profile_path(dir, &companion)
+        if let Ok(canon) = resolve_contained_profile_path(&canon_dir, &companion)
             && let Ok(bytes) = read_regular_capped(&canon, MAX_ICC_SUPPORTED_BYTES)
         {
             return Some((bytes, ColorProfileExportSource::CompanionIcm(canon)));
@@ -356,7 +356,10 @@ fn read_regular_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String>
     Ok(bytes)
 }
 
-fn resolve_contained_profile(profiles_dir: &Path, spec: &str) -> Result<PathBuf, String> {
+fn resolve_contained_profile(
+    profiles_dir: &Path,
+    spec: &str,
+) -> Result<(PathBuf, PathBuf), String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("profile path is invalid".to_owned());
@@ -381,7 +384,8 @@ fn resolve_contained_profile(profiles_dir: &Path, spec: &str) -> Result<PathBuf,
     }
     let canon_dir = fs::canonicalize(profiles_dir)
         .map_err(|err| format!("profiles directory unavailable: {err}"))?;
-    resolve_contained_profile_path(&canon_dir, &canon_dir.join(rel))
+    let file_path = resolve_contained_profile_path(&canon_dir, &canon_dir.join(rel))?;
+    Ok((canon_dir, file_path))
 }
 
 fn resolve_contained_profile_path(canon_dir: &Path, candidate: &Path) -> Result<PathBuf, String> {
@@ -546,5 +550,35 @@ mod tests {
             default_export_filename("DP-2", true, Some("profiles/panel.icm")),
             "DP-2-hdr.icm"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exports_companion_icm_when_profiles_dir_has_symlink_ancestor() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real_root = tmp.path().join("real");
+        let real_profiles = real_root.join("profiles");
+        fs::create_dir_all(&real_profiles).expect("mkdir real profiles");
+        let link_root = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real_root, &link_root).expect("symlink root");
+
+        let icm_bytes = synthesize_edid_icc_v4("Companion ICM", None, false).expect("synth ICM");
+        fs::write(real_profiles.join("panel.cube"), "LUT_3D_SIZE 17\n").expect("write cube");
+        fs::write(real_profiles.join("panel.icm"), &icm_bytes).expect("write icm");
+
+        let dest = tmp.path().join("exported.icc");
+        let symlinked_profiles = link_root.join("profiles");
+        let source = export_color_profile(&ColorProfileExportRequest {
+            output_name: "DP-1",
+            hdr_enabled: false,
+            active_spec: Some("profiles/panel.cube"),
+            profiles_dir: Some(&symlinked_profiles),
+            edid_description: "DP-1 EDID",
+            edid_primaries_xy: None,
+            dest_path: &dest,
+        })
+        .expect("export companion through symlink ancestor");
+        assert!(matches!(source, ColorProfileExportSource::CompanionIcm(_)));
+        assert_eq!(fs::read(&dest).expect("read exported"), icm_bytes);
     }
 }

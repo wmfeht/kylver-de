@@ -85,13 +85,13 @@ impl SettingsState {
         if !self.guard_calibration_unlocked(Some(output)) {
             return;
         }
-        let hdr_active = self
+        let hdr_enabled = self
             .displays
             .outputs
             .iter()
             .find(|o| o.name == output)
-            .is_some_and(|o| o.hdr_active);
-        let field = if hdr_active {
+            .is_some_and(|o| o.hdr_enabled);
+        let field = if hdr_enabled {
             OutputPatchField::CalibrationProfile
         } else {
             OutputPatchField::CalibrationSdrProfile
@@ -127,8 +127,8 @@ impl SettingsState {
         self.start_async_color_profile_import(output, picked);
     }
 
-    fn build_slot_patch(hdr_active: bool, spec: String) -> OutputHdrPatch {
-        if hdr_active {
+    fn build_slot_patch(hdr_enabled: bool, spec: String) -> OutputHdrPatch {
+        if hdr_enabled {
             OutputHdrPatch {
                 calibration_enabled: Some(true),
                 calibration_profile: Some(spec),
@@ -164,12 +164,12 @@ impl SettingsState {
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         let output_owned = output.to_owned();
-        let hdr_active = self
+        let hdr_enabled = self
             .displays
             .outputs
             .iter()
             .find(|o| o.name == output)
-            .is_some_and(|o| o.hdr_active);
+            .is_some_and(|o| o.hdr_enabled);
         let host = Arc::clone(&self.host);
 
         self.hardware_ops.color_profile_worker =
@@ -180,7 +180,7 @@ impl SettingsState {
                 job_id,
                 output: output_owned,
                 source_path,
-                hdr_active,
+                hdr_enabled,
                 host,
                 cancel: cancel_bg,
                 tx,
@@ -198,13 +198,13 @@ impl SettingsState {
     pub fn export_current_color_profile(&mut self, output: &str) {
         let cfg = self.hdr_output_config(output);
         let out_summary = self.displays.outputs.iter().find(|o| o.name == output);
-        let hdr_active = out_summary.is_some_and(|o| o.hdr_active);
-        let active_spec = if hdr_active {
+        let hdr_enabled = out_summary.is_some_and(|o| o.hdr_enabled);
+        let active_spec = if hdr_enabled {
             cfg.calibration_profile.as_deref()
         } else {
             cfg.calibration_sdr_profile.as_deref()
         };
-        let default_name = default_export_filename(output, hdr_active, active_spec);
+        let default_name = default_export_filename(output, hdr_enabled, active_spec);
         let dest_path = match self.host.color_profile_pick_save(&default_name) {
             Ok(Some(path)) => path,
             Ok(None) => return,
@@ -225,7 +225,7 @@ impl SettingsState {
         let profiles_dir = default_color_profiles_dir();
         let req = ColorProfileExportRequest {
             output_name: output,
-            hdr_enabled: hdr_active,
+            hdr_enabled,
             active_spec,
             profiles_dir: profiles_dir.as_deref(),
             edid_description: &edid_desc,
@@ -332,7 +332,7 @@ struct ImportWorkerCtx {
     job_id: u64,
     output: String,
     source_path: PathBuf,
-    hdr_active: bool,
+    hdr_enabled: bool,
     host: Arc<dyn crate::host::KylverSettingsHost>,
     cancel: Arc<AtomicBool>,
     tx: mpsc::Sender<ColorProfileWorkerMsg>,
@@ -360,7 +360,7 @@ fn run_import_worker(ctx: &ImportWorkerCtx) -> Result<(), String> {
     if ctx.is_canceled() {
         return Ok(());
     }
-    let slot = if ctx.hdr_active { "hdr" } else { "sdr" };
+    let slot = if ctx.hdr_enabled { "hdr" } else { "sdr" };
     let stem_hint = format!("{}-{slot}", ctx.output);
     let imported =
         validate_and_import_color_profile(&ctx.source_path, &profiles_dir, Some(&stem_hint))?;
@@ -373,7 +373,7 @@ fn run_import_worker(ctx: &ImportWorkerCtx) -> Result<(), String> {
         "Building 3D LUT & uploading to GPU"
     };
     ctx.send_progress(stage, 0.65);
-    let patch = SettingsState::build_slot_patch(ctx.hdr_active, imported.spec.clone());
+    let patch = SettingsState::build_slot_patch(ctx.hdr_enabled, imported.spec.clone());
     ctx.host.hdr_output_set(&ctx.output, &patch)?;
     if ctx.is_canceled() {
         return Ok(());

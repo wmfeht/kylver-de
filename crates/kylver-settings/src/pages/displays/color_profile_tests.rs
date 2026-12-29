@@ -207,6 +207,23 @@ fn delayed_progress_modal_renders_after_120ms_and_cancel_discards_stale() {
     assert!(has_label(&rt, "Building 3D color LUT"));
     assert!(has_label(&rt, "60%"));
 
+    // Verify 0% and 100% boundary rendering cleanly.
+    for frac in [0.0_f32, 1.0_f32] {
+        let _ = rt.update_state(|s, _| {
+            s.dispatch_color_profile_event(ColorProfileEvent::Progress {
+                job_id,
+                output: "DP-1".to_owned(),
+                stage: "Checking bounds".to_owned(),
+                fraction: frac,
+                now: t0 + COLOR_PROFILE_MODAL_DELAY + Duration::from_millis(20),
+            });
+            true
+        });
+        step_frame(&mut rt);
+        assert!(rt.runtime().find("color-profile-progress-modal").is_some());
+    }
+    assert!(has_label(&rt, "100%"));
+
     let mut notice = None;
     let _ = rt.update_state(|s, _| {
         s.cancel_color_profile_op();
@@ -221,4 +238,90 @@ fn delayed_progress_modal_renders_after_120ms_and_cancel_discards_stale() {
     step_frame(&mut rt);
     assert!(rt.runtime().find("color-profile-progress-modal").is_none());
     assert!(notice.is_none());
+}
+
+fn seed_mismatched_sdr_status(state: &mut SettingsState) {
+    state.hdr.calibration_status.insert(
+        "DP-1".to_owned(),
+        OutputCalibrationStatusSnapshot {
+            output: "DP-1".to_owned(),
+            hdr_enabled: false,
+            calibration_enabled: true,
+            active_lut: Some(CalibrationLutSummarySnapshot {
+                profile: "profiles/DP-1-sdr.icc".to_owned(),
+                path: "/tmp/DP-1-sdr.icc".to_owned(),
+                description: Some("WRONG SDR DESC".to_owned()),
+                format: Some("icc".to_owned()),
+                vcgt_present: true,
+                generation: 1,
+                lut_3d_size: 33,
+                shaper_1d_size: 1024,
+                shaper_mode: "linear".to_owned(),
+                tetrahedral: true,
+                output_is_encoded: true,
+                meta: None,
+            }),
+            active_patch: None,
+            last_error: Some("stale SDR error".to_owned()),
+        },
+    );
+}
+
+#[test]
+fn slot_and_status_follow_hdr_enabled_not_hdr_active() {
+    let (host, mut state) = new_host_and_state();
+    state.select_display("DP-1");
+    host.mutate_displays(|d| {
+        if let Some(out) = d.outputs.iter_mut().find(|o| o.name == "DP-1") {
+            out.hdr_capable = true;
+            out.hdr_enabled = true;
+            out.hdr_active = false;
+        }
+    });
+    state.refresh_displays();
+    state.update_hdr_output(
+        "DP-1",
+        OutputHdrPatch {
+            calibration_enabled: Some(true),
+            calibration_profile: Some("profiles/DP-1-hdr.icc".to_owned()),
+            calibration_sdr_profile: Some("profiles/DP-1-sdr.icc".to_owned()),
+            ..OutputHdrPatch::default()
+        },
+    );
+    seed_mismatched_sdr_status(&mut state);
+
+    let mut rt = CpuPanelRuntime::new(APP_ID, state, view, (960.0, 720.0), 1.0).expect("runtime");
+    step_frame(&mut rt);
+    assert!(has_label(&rt, "HDR"));
+    assert!(has_label(&rt, "DP-1-hdr.icc"));
+    assert!(!has_label(&rt, "WRONG SDR DESC"));
+    assert!(!has_label(&rt, "vcgt"));
+    assert!(!has_label(&rt, "stale SDR error"));
+    assert!(rt.runtime().find("color-profile-error-DP-1").is_none());
+}
+
+#[test]
+fn color_profile_buttons_stay_within_narrow_620px_viewport() {
+    let (_host, mut state) = new_host_and_state();
+    state.select_display("DP-1");
+    let mut rt = CpuPanelRuntime::new(APP_ID, state, view, (620.0, 560.0), 1.0).expect("runtime");
+    step_frame(&mut rt);
+
+    for key in [
+        "color-profile-select-DP-1",
+        "color-profile-export-DP-1",
+        "color-profile-clear-DP-1",
+    ] {
+        let el = rt
+            .runtime()
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing `{key}`"));
+        assert!(
+            el.rect[0] + el.rect[2] <= 620.0,
+            "`{key}` overflowed narrow viewport: {:?}",
+            el.rect
+        );
+    }
 }

@@ -16,7 +16,6 @@ use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
 
 const PROGRESS_BAR_HEIGHT: f32 = 8.0;
-const PROGRESS_TRACK_WIDTH: f32 = 340.0;
 
 pub(super) const COLOR_PROFILE_META: SearchMeta = SearchMeta::new(
     "displays-color-profile",
@@ -43,8 +42,12 @@ pub(super) fn color_profile_section(
     let state = ctx.state;
     let look = &state.look;
     let cfg = state.hdr_output_config(&selected.name);
-    let status = state.hdr.calibration_status.get(&selected.name);
-    let slot_spec = active_slot_spec(&cfg, selected.hdr_active);
+    let status = state
+        .hdr
+        .calibration_status
+        .get(&selected.name)
+        .filter(|s| s.hdr_enabled == selected.hdr_enabled);
+    let slot_spec = active_slot_spec(&cfg, selected.hdr_enabled);
     let error = state
         .hardware_ops
         .color_profile_ui
@@ -72,8 +75,8 @@ pub(super) fn color_profile_section(
     group_card(look, rows).map(|card| card.key("displays-color-profile-card"))
 }
 
-fn active_slot_spec(cfg: &OutputHdrConfig, hdr_active: bool) -> Option<&str> {
-    let raw = if hdr_active {
+fn active_slot_spec(cfg: &OutputHdrConfig, hdr_enabled: bool) -> Option<&str> {
+    let raw = if hdr_enabled {
         cfg.calibration_profile.as_deref()
     } else {
         cfg.calibration_sdr_profile.as_deref()
@@ -127,8 +130,8 @@ fn active_profile_row(state: &SettingsState, data: ActiveProfileRowData<'_>) -> 
     } = data;
     let look = &state.look;
     let desc = active_profile_description(cfg, status, slot_spec);
-    let slot_label = if selected.hdr_active { "HDR" } else { "SDR" };
-    let slot_tone = if selected.hdr_active {
+    let slot_label = if selected.hdr_enabled { "HDR" } else { "SDR" };
+    let slot_tone = if selected.hdr_enabled {
         BadgeTone::Accent
     } else {
         BadgeTone::Muted
@@ -168,7 +171,7 @@ fn active_profile_row(state: &SettingsState, data: ActiveProfileRowData<'_>) -> 
 }
 
 fn fallback_error_row(look: &KylverLook, output_name: &str, err_text: &str) -> El {
-    let ink = look.text_danger;
+    let danger = &look.kit.c.danger;
     row()
         .key(format!("color-profile-error-{output_name}"))
         .role("alert")
@@ -177,12 +180,13 @@ fn fallback_error_row(look: &KylverLook, output_name: &str, err_text: &str) -> E
         .py(11.0)
         .gap(10.0)
         .items_center()
-        .fill(look.kit.alpha(ink, 0.14))
-        .child(look.icon_el(IconName::Warning, 16.0, ink))
+        .fill(danger.bg)
+        .border(1.0, danger.border)
+        .child(look.icon_el(IconName::Warning, 16.0, danger.icon))
         .child(
             text(format!("Fallback active (default output): {err_text}"))
                 .font(row_desc_font(look))
-                .color(ink)
+                .color(danger.fg)
                 .grow(1.0)
                 .min_w(0.0)
                 .wrap(),
@@ -204,6 +208,7 @@ fn profile_actions_row(
         .px(18.0)
         .py(12.0)
         .gap(8.0)
+        .flex_wrap()
         .items_center()
         .child(action_button(
             look,
@@ -227,7 +232,6 @@ fn profile_actions_row(
                 s.export_current_color_profile(&conn_exp);
             },
         ))
-        .child(el().grow(1.0))
         .child(action_button(
             look,
             format!("color-profile-clear-{}", selected.name),
@@ -249,24 +253,38 @@ fn modal_surface_bg(look: &KylverLook) -> rune::Color {
     }
 }
 
-fn progress_bar_row(look: &KylverLook, job: &ColorProfileProgressState) -> El {
-    let fill_w =
-        (PROGRESS_TRACK_WIDTH * job.fraction.clamp(0.0, 1.0)).clamp(0.0, PROGRESS_TRACK_WIDTH);
-    let bar = el()
-        .size(PROGRESS_TRACK_WIDTH, PROGRESS_BAR_HEIGHT)
+fn progress_bar_track(look: &KylverLook, fraction: f32) -> El {
+    let frac = fraction.clamp(0.0, 1.0);
+    let fill = |grow: f32| {
+        el().grow(grow)
+            .min_w(0.0)
+            .h_full()
+            .radius(PROGRESS_BAR_HEIGHT / 2.0)
+            .fill(look.kit.c.bg_accent)
+    };
+    let mut track = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(PROGRESS_BAR_HEIGHT)
         .radius(PROGRESS_BAR_HEIGHT / 2.0)
         .fill(look.fill.muted)
-        .border(1.0, control_border(look))
-        .child(
-            el().size(fill_w, PROGRESS_BAR_HEIGHT)
-                .radius(PROGRESS_BAR_HEIGHT / 2.0)
-                .fill(look.kit.c.bg_accent),
-        );
+        .border(1.0, control_border(look));
+    if frac >= 1.0 {
+        track = track.child(fill(1.0));
+    } else if frac > 0.0 {
+        track = track
+            .child(fill(frac))
+            .child(el().grow(1.0 - frac).min_w(0.0).h_full());
+    }
+    track
+}
+
+fn progress_bar_row(look: &KylverLook, job: &ColorProfileProgressState) -> El {
     row()
         .w_full()
         .gap(10.0)
         .items_center()
-        .child(bar.grow(1.0).min_w(0.0))
+        .child(progress_bar_track(look, job.fraction))
         .child(
             text(format!("{:>3}%", job.percent()))
                 .font(compact_font(look))
