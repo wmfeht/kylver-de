@@ -149,6 +149,19 @@ pub(in crate::host) fn hdr_calibration_preflight(
     })
 }
 
+pub(in crate::host) fn color_profile_pick_open(
+    _host: &InMemorySettingsHost,
+) -> HostResult<Option<std::path::PathBuf>> {
+    Ok(None)
+}
+
+pub(in crate::host) fn color_profile_pick_save(
+    _host: &InMemorySettingsHost,
+    _default_name: &str,
+) -> HostResult<Option<std::path::PathBuf>> {
+    Ok(None)
+}
+
 fn status_entry_for(
     hdr: &HdrSettingsSnapshot,
     outputs: &[OutputSummary],

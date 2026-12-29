@@ -332,6 +332,10 @@ settings_host! {
             &self,
             output: &str,
         ) -> Result<CalibrationPreflightReport, String>;
+
+        fn color_profile_pick_open(&self) -> Result<Option<PathBuf>, String>;
+
+        fn color_profile_pick_save(&self, default_name: &str) -> Result<Option<PathBuf>, String>;
     }
 
     network {

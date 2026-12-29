@@ -5,11 +5,13 @@ pub mod bluetooth;
 pub mod calibration;
 pub mod clipboard_history;
 pub mod clock;
+pub mod color_profile;
 pub mod compositor;
 pub mod config;
 pub mod diagnostics;
 pub mod editor;
 pub mod fcitx5;
+pub mod file_chooser;
 pub mod fs_watch;
 pub mod icon_lookup;
 pub mod idle;
@@ -49,6 +51,14 @@ pub use clock::{
     ClockSnapshot, duration_until_next_minute, duration_until_next_minute_from,
     duration_until_next_second, duration_until_next_second_from,
 };
+pub use color_profile::{
+    ColorProfileExportRequest, ColorProfileExportSource, ColorProfileFormat, ImportedColorProfile,
+    PROFILES_DIR_REL as COLOR_PROFILES_DIR_REL, choose_color_profile_open_blocking,
+    choose_color_profile_open_via_portal, choose_color_profile_save_blocking,
+    choose_color_profile_save_via_portal, color_profile_open_filters, default_export_filename,
+    default_profiles_dir as default_color_profiles_dir, export_color_profile,
+    validate_and_import_color_profile,
+};
 pub use compositor::{KylverCompositorSnapshot, layout_icon_for, primary_output_summary};
 pub use config::{
     AudioPreferencesConfig, BarBackgroundMode, BarConfig, BarDisplayMode, BarEdge, BarLayoutConfig,
@@ -77,6 +87,11 @@ pub use editor::{
     resolve_editor_command_with_terminal,
 };
 pub use fcitx5::{Fcitx5Group, Fcitx5InputMethod, Fcitx5Profile, Fcitx5Service, Fcitx5Snapshot};
+pub use file_chooser::{
+    FileChooserDialog, FileChooserFilter, FileChooserFilterRule, OpenFileRequest, SaveFileRequest,
+    build_open_file_options, build_save_file_options, open_file_via_portal,
+    parse_file_chooser_response, save_file_via_portal,
+};
 pub use fs_watch::{
     DEFAULT_DEBOUNCE, WatchGuard, WatchTarget, dir_watch_targets, file_watch_targets,
     spawn_debounced_watcher,

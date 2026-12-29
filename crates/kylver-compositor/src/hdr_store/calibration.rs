@@ -7,16 +7,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_core::{OutputId, hdr::CubeLut};
+use kylver_core::{
+    OutputId,
+    hdr::{CubeLut, OutputIccLutCache},
+};
 use kylver_gpu::{CalibrationPatchParams, LutShaperMode, compute_calibration_patch_rect};
 use kylver_protocol::ipc::CalibrationPatchEncoding;
 use kylver_tokens::hdr::OutputHdrConfig;
 use serde::Serialize;
 use tracing::warn;
 
-use super::calibration_files::{
-    CalibrationProfileMetadata, LoadedCubeProfile, load_validated_cube_file,
-};
+use super::calibration_files::{CalibrationProfileMetadata, load_validated_cube_file};
+use super::calibration_icc::{LoadedCalibrationProfile, is_icc_extension, load_validated_icc_file};
 
 pub const MIN_PATCH_WINDOW_AREA_FRACTION: f32 = 0.02;
 pub const MAX_PATCH_WINDOW_AREA_FRACTION: f32 = 1.0;
@@ -29,6 +31,9 @@ pub struct OutputCalibrationLutState {
     pub generation: u64,
     pub path: PathBuf,
     pub profile_name: String,
+    pub profile_description: Option<String>,
+    pub profile_format: &'static str,
+    pub vcgt_present: bool,
     pub lut: Arc<CubeLut>,
     pub shaper_mode: LutShaperMode,
     pub tetrahedral: bool,
@@ -125,6 +130,12 @@ pub struct CalibrationReloadResult {
 pub struct CalibrationLutStatus {
     pub profile: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<&'static str>,
+    #[serde(default)]
+    pub vcgt_present: bool,
     pub generation: u64,
     pub lut_3d_size: usize,
     pub shaper_1d_size: usize,
@@ -175,6 +186,7 @@ pub struct CalibrationRuntimeState {
     sdr_luts: HashMap<OutputId, OutputCalibrationLutState>,
     last_errors: HashMap<(OutputId, bool), String>,
     patches: HashMap<OutputId, OutputCalibrationPatchState>,
+    icc_cache: OutputIccLutCache,
 }
 
 impl CalibrationRuntimeState {
@@ -260,31 +272,53 @@ impl CalibrationRuntimeState {
                 "profiles directory could not be resolved".to_owned(),
             );
         };
-        match load_validated_cube_file(dir, spec) {
-            Ok(loaded) => self.install_loaded_lut(
+        let is_icc = is_icc_extension(Path::new(spec));
+        let loaded = if is_icc {
+            load_validated_icc_file(dir, spec, req.hdr_enabled, &mut self.icc_cache)
+        } else {
+            load_validated_cube_file(dir, spec).map(|cube| LoadedCalibrationProfile {
+                path: cube.path,
+                lut: Arc::new(cube.lut),
+                format: "cube",
+                description: None,
+                vcgt_present: false,
+                cache_hit: false,
+                meta: cube.meta,
+            })
+        };
+        match loaded {
+            Ok(profile) => self.install_loaded_lut(
                 InstallLutArgs {
                     output_id: req.output_id,
                     hdr_enabled: req.hdr_enabled,
                     spec,
                     tetrahedral,
                 },
-                loaded,
+                profile,
+                is_icc,
             ),
-            Err(err) => self.record_reload_failure(req.output_id, req.hdr_enabled, err),
+            Err(err) => {
+                if is_icc {
+                    // Fall back safely to uncalibrated output for missing/corrupt ICC profiles.
+                    self.clear_slot_lut(req.output_id, req.hdr_enabled);
+                }
+                self.record_reload_failure(req.output_id, req.hdr_enabled, err)
+            }
         }
     }
 
     fn install_loaded_lut(
         &mut self,
         args: InstallLutArgs<'_>,
-        loaded: LoadedCubeProfile,
+        loaded: LoadedCalibrationProfile,
+        is_icc: bool,
     ) -> CalibrationReloadResult {
         self.next_lut_generation = self.next_lut_generation.saturating_add(1).max(1);
         let generation = self.next_lut_generation;
-        let shaper_mode = if args.hdr_enabled {
-            LutShaperMode::Pq
-        } else {
-            LutShaperMode::SdrElectrical
+        let shaper_mode = match (args.hdr_enabled, is_icc) {
+            (true, _) => LutShaperMode::Pq,
+            (false, true) => LutShaperMode::Linear,
+            (false, false) => LutShaperMode::SdrElectrical,
         };
         let measured = loaded
             .meta
@@ -294,7 +328,10 @@ impl CalibrationRuntimeState {
             generation,
             path: loaded.path,
             profile_name: args.spec.to_owned(),
-            lut: Arc::new(loaded.lut),
+            profile_description: loaded.description,
+            profile_format: loaded.format,
+            vcgt_present: loaded.vcgt_present,
+            lut: loaded.lut,
             shaper_mode,
             tetrahedral: args.tetrahedral,
             output_is_encoded: true,
@@ -490,6 +527,9 @@ fn lut_status_from_state(lut: &OutputCalibrationLutState) -> CalibrationLutStatu
     CalibrationLutStatus {
         profile: lut.profile_name.clone(),
         path: lut.path.display().to_string(),
+        description: lut.profile_description.clone(),
+        format: Some(lut.profile_format),
+        vcgt_present: lut.vcgt_present,
         generation: lut.generation,
         lut_3d_size: lut.lut.lut_3d_size(),
         shaper_1d_size: lut.lut.shaper_1d_size(),

@@ -1961,6 +1961,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "kylver-core",
  "kylver-protocol",
  "kylver-tokens",
  "libc",

@@ -179,6 +179,9 @@ fn execute_hdr_calibration(
     err: &mut impl Write,
 ) -> Option<ExitCode> {
     let rendered = match command {
+        HdrSubcommand::Profile { command } => {
+            crate::cli::execute_profile_command(command, &cli.socket_path(), cli.json)
+        }
         HdrSubcommand::Calibrate(args) => {
             let mut ipc = SocketPatchIpc::new(cli.socket_path());
             let mut runner = StdProcessRunner;

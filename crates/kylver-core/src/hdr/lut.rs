@@ -147,7 +147,77 @@ pub struct CubeLut {
     data_3d: Vec<[f32; 3]>,
 }
 
+pub struct CubeLutParts {
+    pub title: Option<String>,
+    pub domain_min: [f32; 3],
+    pub domain_max: [f32; 3],
+    pub shaper_1d: Vec<[f32; 3]>,
+    pub lut_3d_size: usize,
+    pub data_3d: Vec<[f32; 3]>,
+}
+
+fn validate_lut_parts_sizes(parts: &CubeLutParts) -> Result<(), CubeParseError> {
+    if !(MIN_LUT_3D_SIZE..=MAX_LUT_3D_SIZE).contains(&parts.lut_3d_size) {
+        return Err(CubeParseError::InvalidLut3dSize {
+            line: 0,
+            value: parts.lut_3d_size.to_string(),
+        });
+    }
+    let expected_3d = parts.lut_3d_size * parts.lut_3d_size * parts.lut_3d_size;
+    if parts.data_3d.len() != expected_3d {
+        return Err(CubeParseError::EntryCountMismatch {
+            table: "3D LUT",
+            expected: expected_3d,
+            actual: parts.data_3d.len(),
+        });
+    }
+    let bad_shaper = !parts.shaper_1d.is_empty()
+        && !(MIN_LUT_1D_SIZE..=MAX_LUT_1D_SIZE).contains(&parts.shaper_1d.len());
+    if bad_shaper {
+        return Err(CubeParseError::InvalidLut1dSize {
+            line: 0,
+            value: parts.shaper_1d.len().to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_lut_domain_bounds(min: [f32; 3], max: [f32; 3]) -> Result<(), CubeParseError> {
+    for axis in 0..3 {
+        let valid = min[axis].is_finite()
+            && max[axis].is_finite()
+            && max[axis] > min[axis] + MIN_DOMAIN_SPAN;
+        if !valid {
+            return Err(CubeParseError::NonMonotonicDomain { axis });
+        }
+    }
+    Ok(())
+}
+
 impl CubeLut {
+    pub fn from_parts(parts: CubeLutParts) -> Result<Self, CubeParseError> {
+        validate_lut_parts_sizes(&parts)?;
+        validate_lut_domain_bounds(parts.domain_min, parts.domain_max)?;
+        if parts
+            .shaper_1d
+            .iter()
+            .chain(parts.data_3d.iter())
+            .flatten()
+            .any(|v| !v.is_finite())
+        {
+            return Err(CubeParseError::NonFiniteValue { line: 0 });
+        }
+        Ok(Self {
+            title: parts.title,
+            domain_min: parts.domain_min,
+            domain_max: parts.domain_max,
+            shaper_1d_size: parts.shaper_1d.len(),
+            shaper_1d: parts.shaper_1d,
+            lut_3d_size: parts.lut_3d_size,
+            data_3d: parts.data_3d,
+        })
+    }
+
     #[must_use]
     pub fn title(&self) -> Option<&str> {
         self.title.as_deref()

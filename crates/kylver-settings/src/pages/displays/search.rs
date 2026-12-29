@@ -31,6 +31,7 @@ fn selected_section_matches(
 ) -> bool {
     wizard_active_on(state, sel)
         || selected::matches_query(state, sel, query)
+        || super::color_profile_view::matches_query(query)
         || hdr::calibration_matches_query(state, sel, query)
 }
 

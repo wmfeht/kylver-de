@@ -86,7 +86,7 @@ pub fn resolve_profile_path(profiles_dir: &Path, spec: &str) -> Result<PathBuf, 
     verify_canonical_contained_file(&canon_dir, &canon_dir.join(rel), spec)
 }
 
-fn normalize_profile_rel_path(spec: &str) -> Result<&Path, String> {
+pub(super) fn normalize_profile_rel_path(spec: &str) -> Result<&Path, String> {
     let trimmed = spec.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return Err("calibration profile path is invalid".to_owned());
@@ -116,7 +116,7 @@ fn normalize_profile_rel_path(spec: &str) -> Result<&Path, String> {
     Ok(path)
 }
 
-fn canonicalize_profiles_dir(profiles_dir: &Path) -> Result<PathBuf, String> {
+pub(super) fn canonicalize_profiles_dir(profiles_dir: &Path) -> Result<PathBuf, String> {
     let canon = fs::canonicalize(profiles_dir).map_err(|err| {
         format!(
             "profiles directory `{}` is unavailable: {err}",
@@ -132,7 +132,7 @@ fn canonicalize_profiles_dir(profiles_dir: &Path) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
-fn verify_canonical_contained_file(
+pub(super) fn verify_canonical_contained_file(
     canon_dir: &Path,
     candidate: &Path,
     display_name: &str,

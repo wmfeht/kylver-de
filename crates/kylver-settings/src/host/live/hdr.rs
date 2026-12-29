@@ -310,6 +310,26 @@ pub(in crate::host) fn hdr_calibration_preflight(
     })
 }
 
+static NEXT_PORTAL_TOKEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_portal_token(kind: &str) -> String {
+    let seq = NEXT_PORTAL_TOKEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("kylver_icc_{kind}_{}_{seq}", std::process::id())
+}
+
+pub(in crate::host) fn color_profile_pick_open(
+    _host: &LiveSettingsHost,
+) -> HostResult<Option<std::path::PathBuf>> {
+    kylver_services::choose_color_profile_open_blocking(&next_portal_token("open"))
+}
+
+pub(in crate::host) fn color_profile_pick_save(
+    _host: &LiveSettingsHost,
+    default_name: &str,
+) -> HostResult<Option<std::path::PathBuf>> {
+    kylver_services::choose_color_profile_save_blocking(&next_portal_token("save"), default_name)
+}
+
 fn parse_calibration_status_payload(
     val: &Value,
 ) -> HostResult<Vec<OutputCalibrationStatusSnapshot>> {

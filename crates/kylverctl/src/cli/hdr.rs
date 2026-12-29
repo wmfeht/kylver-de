@@ -7,10 +7,12 @@ use super::parse_non_empty;
 
 mod args;
 mod calibrate;
+mod color_profile;
 mod parsers;
 
 pub use args::*;
 pub use calibrate::*;
+pub use color_profile::*;
 
 #[derive(Debug, Clone, PartialEq, Subcommand)]
 pub enum HdrSubcommand {
@@ -65,6 +67,11 @@ pub enum HdrSubcommand {
     Calibration {
         #[command(subcommand)]
         command: HdrCalibrationSubcommand,
+    },
+
+    Profile {
+        #[command(subcommand)]
+        command: HdrProfileSubcommand,
     },
 
     Calibrate(Box<HdrCalibrateArgs>),
@@ -228,7 +235,7 @@ impl HdrSubcommand {
             Self::Rules { command } => rules_to_command(command),
             Self::Presets { command } => presets_to_command(command),
             Self::Calibration { command } => calibration_to_command(command),
-            Self::Calibrate(_) | Self::Verify(_) => return None,
+            Self::Profile { .. } | Self::Calibrate(_) | Self::Verify(_) => return None,
         };
         Some(ControlRequest::Hdr { command })
     }

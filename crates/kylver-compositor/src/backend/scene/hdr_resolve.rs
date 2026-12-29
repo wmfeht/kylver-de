@@ -800,7 +800,12 @@ fn is_calibrated_sdr_active(
 ) -> bool {
     !is_hdr_output
         && uses_hdr_scene
-        && lut.is_some_and(|l| l.shaper_mode == LutShaperMode::SdrElectrical)
+        && lut.is_some_and(|l| {
+            matches!(
+                l.shaper_mode,
+                LutShaperMode::SdrElectrical | LutShaperMode::Linear
+            )
+        })
 }
 
 fn resolve_night_light_matrix(kelvin: u32, uses_hdr_scene: bool, bypass_output_cal: bool) -> Mat3 {

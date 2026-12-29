@@ -451,7 +451,7 @@ impl KylverState {
             (&info.name, serial),
             hdr_enabled,
         );
-        if result.error.is_none() {
+        if result.error.is_none() || !result.active {
             self.color_management
                 .set_output_measured_primaries(output_id, result.measured_primaries);
         }

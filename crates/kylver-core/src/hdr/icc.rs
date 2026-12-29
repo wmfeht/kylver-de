@@ -201,7 +201,7 @@ pub fn parse_icc_profile(bytes: &[u8]) -> Result<CompiledIccProfile, IccParseErr
     })
 }
 
-fn validate_icc_size(len: usize) -> Result<(), IccParseError> {
+pub(super) fn validate_icc_size(len: usize) -> Result<(), IccParseError> {
     if len == 0 || len > MAX_ICC_BAD_SIZE_BYTES {
         return Err(IccParseError::BadSize {
             bytes: len,
@@ -216,7 +216,7 @@ fn validate_icc_size(len: usize) -> Result<(), IccParseError> {
     Ok(())
 }
 
-fn validate_icc_version(bytes: &[u8]) -> Result<IccVersion, IccParseError> {
+pub(super) fn validate_icc_version(bytes: &[u8]) -> Result<IccVersion, IccParseError> {
     if bytes.len() < ICC_HEADER_LEN {
         return Err(IccParseError::Malformed {
             detail: "truncated ICC header".to_string(),
@@ -231,7 +231,9 @@ fn validate_icc_version(bytes: &[u8]) -> Result<IccVersion, IccParseError> {
     }
 }
 
-fn validate_profile_header(profile: &ColorProfile) -> Result<IccProfileClass, IccParseError> {
+pub(super) fn validate_profile_header(
+    profile: &ColorProfile,
+) -> Result<IccProfileClass, IccParseError> {
     let profile_class = match profile.profile_class {
         ProfileClass::DisplayDevice => IccProfileClass::Display,
         ProfileClass::ColorSpace => IccProfileClass::ColorSpace,
@@ -321,7 +323,7 @@ fn compile_matrix_trc_transform(profile: &ColorProfile) -> Result<IccMatrixTrc, 
     })
 }
 
-fn matrix3d_to_mat3(m: Matrix3d) -> Result<Mat3, IccParseError> {
+pub(super) fn matrix3d_to_mat3(m: Matrix3d) -> Result<Mat3, IccParseError> {
     let mut out = [[0.0_f32; 3]; 3];
     for r in 0..3 {
         for c in 0..3 {
@@ -342,7 +344,7 @@ fn matrix3d_to_mat3(m: Matrix3d) -> Result<Mat3, IccParseError> {
     Ok(out)
 }
 
-fn d50_to_bt2020_matrix() -> Result<Mat3, IccParseError> {
+pub(super) fn d50_to_bt2020_matrix() -> Result<Mat3, IccParseError> {
     let xyz_to_bt2020 =
         invert_mat3(primaries_to_xyz_matrix(BT2020_PRIMARIES)).ok_or_else(|| {
             IccParseError::Malformed {
@@ -370,7 +372,9 @@ fn validate_mat3_finite(m: Mat3, stage: &'static str) -> Result<(), IccParseErro
     }
 }
 
-fn extract_trc_table(curve: &ToneReprCurve) -> Result<[f32; ICC_TRC_TABLE_LEN], IccParseError> {
+pub(super) fn extract_trc_table(
+    curve: &ToneReprCurve,
+) -> Result<[f32; ICC_TRC_TABLE_LEN], IccParseError> {
     let evaluator = curve
         .make_linear_evaluator()
         .map_err(|err| IccParseError::Malformed {
@@ -497,7 +501,7 @@ fn collect_finite_triplets(flat: &[f32]) -> Result<Vec<[f32; 3]>, IccParseError>
     Ok(out)
 }
 
-fn sample_trc_1d(table: &[f32; ICC_TRC_TABLE_LEN], value: f32) -> f32 {
+pub(super) fn sample_trc_1d(table: &[f32; ICC_TRC_TABLE_LEN], value: f32) -> f32 {
     if !value.is_finite() {
         return 0.0;
     }

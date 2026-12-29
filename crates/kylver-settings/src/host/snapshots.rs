@@ -583,6 +583,12 @@ pub struct CalibrationProfileMetaSnapshot {
 pub struct CalibrationLutSummarySnapshot {
     pub profile: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub vcgt_present: bool,
     pub generation: u64,
     pub lut_3d_size: usize,
     pub shaper_1d_size: usize,
