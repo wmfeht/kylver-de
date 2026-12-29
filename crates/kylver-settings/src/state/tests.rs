@@ -55,7 +55,7 @@ fn system_idle_and_lock_setters_clamp_persist_and_round_trip_shell_toml() {
 
     // System & Diagnostics builds cleanly both unfiltered and for targeted search queries.
     let full_sections = pages::system::build(&state);
-    assert_eq!(full_sections.len(), 9);
+    assert_eq!(full_sections.len(), 11);
     for needle in [
         "extensions",
         "editor",
