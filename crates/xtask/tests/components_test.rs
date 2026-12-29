@@ -205,8 +205,35 @@ fn assert_paths_state(checks: &[(std::path::PathBuf, bool)]) {
 }
 
 #[test]
-fn install_and_uninstall_only_assets_skips_cargo_and_reloads_compositor() {
+fn install_and_uninstall_only_assets_skips_cargo_and_reloads_all_subsystems() {
+    let expected_reloads = vec![
+        vec!["shell", "reload"],
+        vec!["decoration", "reload"],
+        vec!["layout", "reload"],
+        vec!["theme", "reload"],
+        vec!["workflow", "reload"],
+        vec!["sync", "reload"],
+        vec!["rules", "reload"],
+    ];
     let sb = Sandbox::new();
+    let mut dry_args = sb.local_install_args();
+    dry_args.only = vec![Component::Assets];
+    dry_args.dry_run = true;
+    let dry = run_install_recorded(&sb, &dry_args);
+    assert!(!dry.stdout.contains("kylverctl reload\n"));
+    assert_contains(
+        &dry.stdout,
+        &[
+            "kylverctl shell reload",
+            "kylverctl decoration reload",
+            "kylverctl layout reload",
+            "kylverctl theme reload",
+            "kylverctl workflow reload",
+            "kylverctl sync reload",
+            "kylverctl rules reload",
+        ],
+    );
+
     let mut args = sb.local_install_args();
     args.skip_build = false;
     args.only = vec![Component::Assets];
@@ -215,7 +242,7 @@ fn install_and_uninstall_only_assets_skips_cargo_and_reloads_compositor() {
     assert!(install.stderr.is_empty(), "stderr: {}", install.stderr);
     assert!(install.builder.calls.is_empty());
     assert!(install.systemctl.calls.is_empty());
-    assert_eq!(install.control.calls, vec![vec!["reload"]]);
+    assert_eq!(install.control.calls, expected_reloads);
 
     let kylver_data = sb.data_home.join("kylver");
     for (_, subdir) in ASSET_COMPONENT_DIRS {
@@ -232,7 +259,7 @@ fn install_and_uninstall_only_assets_skips_cargo_and_reloads_compositor() {
     for (_, subdir) in ASSET_COMPONENT_DIRS {
         assert!(!kylver_data.join(subdir).exists(), "leftover {subdir}");
     }
-    assert_eq!(control.calls, vec![vec!["reload"]]);
+    assert_eq!(control.calls, expected_reloads);
 }
 
 #[test]

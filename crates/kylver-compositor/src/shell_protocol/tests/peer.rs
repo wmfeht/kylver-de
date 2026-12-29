@@ -158,6 +158,7 @@ fn classify_accepted_client_enforces_ownership_mode_and_peercred() {
     let matching_trust = ExternalShellTrustConfig {
         expected_uid: current_uid,
         expected_exe: current_exe.clone(),
+        allow_dynamic_resolve: false,
         require_systemd_unit: None,
     };
 
@@ -196,37 +197,100 @@ fn classify_accepted_client_enforces_ownership_mode_and_peercred() {
     assert!(trusted.is_trusted_shell);
     assert_eq!(trusted.trusted_shell_pid, Some(current_pid));
 
-    // ExternalSystemd rejects mismatched UID.
+    assert_external_peer_rejections(&server_sock, current_uid, current_exe);
+}
+
+fn assert_external_peer_rejections(
+    server_sock: &UnixStream,
+    current_uid: Uid,
+    current_exe: PathBuf,
+) {
     let wrong_uid = Uid::from_raw(current_uid.as_raw().wrapping_add(1));
     let bad_uid_trust = ExternalShellTrustConfig {
         expected_uid: wrong_uid,
         expected_exe: current_exe,
+        allow_dynamic_resolve: false,
         require_systemd_unit: None,
     };
     assert!(
         !classify_accepted_client(
-            &server_sock,
+            server_sock,
             ShellOwnershipMode::ExternalSystemd,
             Some(&bad_uid_trust),
         )
         .is_trusted_shell
     );
 
-    // ExternalSystemd rejects mismatched executable.
     let dir = TempDir::new().expect("create tempdir");
     let different_exe = dir.path().join("not-this-test-binary");
     fs::write(&different_exe, b"other").expect("write other file");
     let bad_exe_trust = ExternalShellTrustConfig {
         expected_uid: current_uid,
         expected_exe: different_exe,
+        allow_dynamic_resolve: false,
         require_systemd_unit: None,
     };
     assert!(
         !classify_accepted_client(
-            &server_sock,
+            server_sock,
             ShellOwnershipMode::ExternalSystemd,
             Some(&bad_exe_trust),
         )
         .is_trusted_shell
+    );
+}
+
+#[test]
+fn external_shell_trust_tracks_live_local_override_unless_pinned() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("create tempdir");
+    let home = dir.path().join("home");
+    let local_override = home.join(".local/bin/kylver-shell");
+    let system_exe = Path::new("/usr/bin/kylver");
+    let expected_system_shell = if Path::new("/usr/bin/kylver-shell").is_file() {
+        PathBuf::from("/usr/bin/kylver-shell")
+    } else {
+        PathBuf::from("kylver-shell")
+    };
+
+    let unpinned = ExternalShellTrustConfig::for_current_user_with(None, None, None);
+    assert!(unpinned.allow_dynamic_resolve);
+
+    assert_eq!(
+        effective_expected_exe(&unpinned, Some(system_exe), Some(&home)),
+        expected_system_shell
+    );
+
+    fs::create_dir_all(local_override.parent().expect("parent")).expect("mkdir");
+    fs::write(&local_override, "#!/bin/sh\n").expect("write override");
+    fs::set_permissions(&local_override, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    assert_eq!(
+        effective_expected_exe(&unpinned, Some(system_exe), Some(&home)),
+        local_override
+    );
+
+    fs::remove_file(&local_override).expect("remove override");
+    assert_eq!(
+        effective_expected_exe(&unpinned, Some(system_exe), Some(&home)),
+        expected_system_shell
+    );
+
+    let pinned_hint = PathBuf::from("/opt/custom/kylver-shell");
+    let pinned_by_hint =
+        ExternalShellTrustConfig::for_current_user_with(Some(&pinned_hint), None, None);
+    assert!(!pinned_by_hint.allow_dynamic_resolve);
+    let pinned_by_env = ExternalShellTrustConfig::for_current_user_with(
+        None,
+        Some(Path::new("/opt/env/kylver-shell")),
+        None,
+    );
+    assert!(!pinned_by_env.allow_dynamic_resolve);
+
+    fs::write(&local_override, "#!/bin/sh\n").expect("recreate override");
+    fs::set_permissions(&local_override, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    assert_eq!(
+        effective_expected_exe(&pinned_by_hint, Some(system_exe), Some(&home)),
+        pinned_hint
     );
 }

@@ -15,8 +15,8 @@ pub use crate::arch::{
     sha256_bytes, sha256_file, validate_arch_pkgver, validate_arch_repo_name,
 };
 pub use crate::components::{
-    ASSET_COMPONENT_DIRS, BuildProfile, Component, ComponentSpec, StatusPaths,
-    normalize_components, packages_for_components, render_status,
+    ASSET_COMPONENT_DIRS, ASSET_RELOAD_COMMANDS, BuildProfile, Component, ComponentSpec,
+    StatusPaths, normalize_components, packages_for_components, render_status,
 };
 pub use crate::verify::{
     ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, REQUIRED_ARCH_DEPENDS, VerifyArchPkgArgs,

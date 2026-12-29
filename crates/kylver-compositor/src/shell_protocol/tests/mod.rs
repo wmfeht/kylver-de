@@ -23,7 +23,7 @@ use wayland_client::{Connection, QueueHandle, delegate_dispatch, protocol::wl_re
 use super::{
     ExternalShellTrustConfig, TrustDecision, TrustRejectionReason, classify_accepted_client,
     payloads::{MAX_APP_CATALOG_BYTES, read_shell_reply_memfd},
-    peer::cgroup_mentions_unit,
+    peer::{cgroup_mentions_unit, effective_expected_exe},
     spawn_trusted_shell_with_args, verify_peer_identity,
 };
 use crate::{

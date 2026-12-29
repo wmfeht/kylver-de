@@ -26,6 +26,16 @@ pub const ASSET_COMPONENT_DIRS: &[(&str, &str)] = &[
     ("rules", "rules"),
 ];
 
+pub const ASSET_RELOAD_COMMANDS: &[&[&str]] = &[
+    &["shell", "reload"],
+    &["decoration", "reload"],
+    &["layout", "reload"],
+    &["theme", "reload"],
+    &["workflow", "reload"],
+    &["sync", "reload"],
+    &["rules", "reload"],
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BuildProfile {
     Debug,
@@ -340,6 +350,13 @@ fn describe_unit_install(
     Ok(true)
 }
 
+fn describe_asset_reloads(out: &mut dyn Write) -> Result<()> {
+    for cmd in ASSET_RELOAD_COMMANDS {
+        writeln!(out, "[dry-run] Would run: kylverctl {}", cmd.join(" "))?;
+    }
+    Ok(())
+}
+
 fn describe_asset_sync(plan: &ComponentInstallPlan<'_>, out: &mut dyn Write) -> Result<()> {
     for (rel_src, dest_subdir) in ASSET_COMPONENT_DIRS {
         writeln!(
@@ -352,8 +369,7 @@ fn describe_asset_sync(plan: &ComponentInstallPlan<'_>, out: &mut dyn Write) -> 
                 .display()
         )?;
     }
-    writeln!(out, "[dry-run] Would run: kylverctl reload")?;
-    Ok(())
+    describe_asset_reloads(out)
 }
 
 fn finish_dry_run(
@@ -557,8 +573,7 @@ fn describe_asset_removal(kylver_data_dir: &Path, out: &mut dyn Write) -> Result
             kylver_data_dir.join(dest_subdir).display()
         )?;
     }
-    writeln!(out, "[dry-run] Would run: kylverctl reload")?;
-    Ok(())
+    describe_asset_reloads(out)
 }
 
 pub(crate) fn uninstall_selected(
@@ -661,7 +676,7 @@ fn apply_post_change_action(
         Component::Shell => restart_shell(ctx),
         Component::Portal => restart_unit("xdg-desktop-portal-kylver.service", ctx),
         Component::Broker => restart_unit("kylver-broker.service", ctx),
-        Component::Assets => trigger_control(&["reload"], ctx),
+        Component::Assets => reload_assets(ctx),
         Component::Settings | Component::Ctl => report_next_launch(component, is_uninstall, ctx),
         Component::Compositor => {
             writeln!(
@@ -671,6 +686,13 @@ fn apply_post_change_action(
             Ok(())
         }
     }
+}
+
+fn reload_assets(ctx: &mut TaskContext<'_>) -> Result<()> {
+    for cmd in ASSET_RELOAD_COMMANDS {
+        trigger_control(cmd, ctx)?;
+    }
+    Ok(())
 }
 
 fn report_next_launch(

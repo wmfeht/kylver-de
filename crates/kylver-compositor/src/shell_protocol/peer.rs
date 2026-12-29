@@ -11,27 +11,53 @@ use rustix::{
 };
 use tracing::{debug, info, warn};
 
-use super::resolve_shell_binary;
+use super::{resolve_shell_binary, spawn::resolve_shell_binary_with};
 use crate::{shell_supervisor::ShellOwnershipMode, state::ClientState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalShellTrustConfig {
     pub expected_uid: Uid,
     pub expected_exe: PathBuf,
+    pub allow_dynamic_resolve: bool,
     pub require_systemd_unit: Option<String>,
 }
 
 impl ExternalShellTrustConfig {
     #[must_use]
     pub fn for_current_user(binary_hint: Option<&Path>) -> Self {
-        let require_systemd_unit = std::env::var_os("INVOCATION_ID")
+        let env_bin = std::env::var_os("KYLVER_SHELL_BIN").map(PathBuf::from);
+        let invocation_id = std::env::var_os("INVOCATION_ID");
+        Self::for_current_user_with(binary_hint, env_bin.as_deref(), invocation_id.as_deref())
+    }
+
+    pub(super) fn for_current_user_with(
+        binary_hint: Option<&Path>,
+        env_bin: Option<&Path>,
+        invocation_id: Option<&std::ffi::OsStr>,
+    ) -> Self {
+        let has_env_bin = env_bin.is_some_and(|v| !v.as_os_str().is_empty());
+        let allow_dynamic_resolve = binary_hint.is_none() && !has_env_bin;
+        let require_systemd_unit = invocation_id
             .filter(|v| !v.is_empty())
             .map(|_| "kylver-shell.service".to_owned());
         Self {
             expected_uid: getuid(),
             expected_exe: resolve_shell_binary(binary_hint),
+            allow_dynamic_resolve,
             require_systemd_unit,
         }
+    }
+}
+
+pub(super) fn effective_expected_exe(
+    trust: &ExternalShellTrustConfig,
+    current_exe: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if trust.allow_dynamic_resolve {
+        resolve_shell_binary_with(None, None, current_exe, home)
+    } else {
+        trust.expected_exe.clone()
     }
 }
 
@@ -135,11 +161,12 @@ pub fn verify_external_shell_peer(
         };
     }
 
-    let Ok(expected_exe_canon) = canonicalize_expected_exe(&trust.expected_exe) else {
+    let current_exe = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let expected_exe = effective_expected_exe(trust, current_exe.as_deref(), home.as_deref());
+    let Ok(expected_exe_canon) = canonicalize_expected_exe(&expected_exe) else {
         return TrustDecision::Untrusted {
-            reason: TrustRejectionReason::CanonicalizationFailed {
-                path: trust.expected_exe.clone(),
-            },
+            reason: TrustRejectionReason::CanonicalizationFailed { path: expected_exe },
         };
     };
 

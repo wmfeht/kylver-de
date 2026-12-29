@@ -91,7 +91,7 @@ pub struct PkgArchArgs {
     #[arg(long, requires = "makepkg")]
     pub syncdeps: bool,
 
-    #[arg(long)]
+    #[arg(long, requires = "makepkg", conflicts_with = "stage_only")]
     pub fast: bool,
 
     #[arg(long, value_name = "NAME")]

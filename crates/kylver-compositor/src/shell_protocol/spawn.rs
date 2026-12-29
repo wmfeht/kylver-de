@@ -147,7 +147,7 @@ pub fn resolve_shell_binary(binary_hint: Option<&Path>) -> PathBuf {
     )
 }
 
-fn resolve_shell_binary_with(
+pub(super) fn resolve_shell_binary_with(
     binary_hint: Option<&Path>,
     env_bin: Option<&Path>,
     current_exe: Option<&Path>,
