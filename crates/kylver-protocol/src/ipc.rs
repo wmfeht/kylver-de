@@ -1386,7 +1386,7 @@ pub struct OutputSummary {
     pub vrr_active: bool,
     #[serde(default)]
     pub tearing: TearingPolicy,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub async_flip_capable: bool,
     #[serde(default)]
     pub hdr_capable: bool,
