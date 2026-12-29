@@ -15,6 +15,7 @@ mod lock_and_ime;
 mod overlay_blur;
 mod overview;
 mod pixel_snapping;
+mod rune_glass;
 mod rune_surfaces;
 mod shm_validation;
 mod subsurface_clipping;

@@ -14,7 +14,7 @@ use wayland_client::protocol::wl_shm::Format as ShmFormat;
 use super::*;
 use crate::state::parse_active_opacity_sync_plugins;
 
-fn argb_solid(size: (i32, i32), bgra: [u8; 4]) -> Vec<u8> {
+pub(super) fn argb_solid(size: (i32, i32), bgra: [u8; 4]) -> Vec<u8> {
     let count = (size.0 * size.1) as usize;
     let mut bytes = Vec::with_capacity(count * 4);
     for _ in 0..count {
@@ -40,7 +40,7 @@ fn force_csd(state: &KylverState, win_id: WindowId) {
     });
 }
 
-struct TestShmWindow {
+pub(super) struct TestShmWindow {
     _srv: smithay::reexports::wayland_server::Client,
     _conn: Connection,
     _eq: EventQueue<BasicXdgShmClient>,
@@ -50,11 +50,11 @@ struct TestShmWindow {
     _toplevel: XdgToplevel,
     _pool: ClientWlShmPool,
     _buf: ClientWlBuffer,
-    win_id: WindowId,
+    pub(super) win_id: WindowId,
 }
 
 impl TestShmWindow {
-    fn spawn(
+    pub(super) fn spawn(
         display: &mut Display<KylverState>,
         state: &mut KylverState,
         app_id: &str,
@@ -123,7 +123,11 @@ impl TestShmWindow {
     }
 }
 
-fn make_trans_rule(id: &str, app_id: &str, section: TransparencyRuleSection) -> WindowRule {
+pub(super) fn make_trans_rule(
+    id: &str,
+    app_id: &str,
+    section: TransparencyRuleSection,
+) -> WindowRule {
     WindowRule {
         filename: format!("{id}.toml"),
         path: std::path::PathBuf::from(format!("/mem/{id}.toml")),
@@ -146,7 +150,7 @@ fn make_trans_rule(id: &str, app_id: &str, section: TransparencyRuleSection) -> 
     }
 }
 
-fn render_frame_readback(
+pub(super) fn render_frame_readback(
     scene_host: &mut StageBSceneHost,
     state: &mut KylverState,
     panel_host: &mut MemfdPanelHost,

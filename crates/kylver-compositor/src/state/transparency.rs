@@ -10,11 +10,15 @@ use std::{
 use kylver_core::{
     WindowId,
     rules::{
-        EffectiveWindowTransparency, OPACITY_SYNC_PLUGIN_SPECS, TransparencyContext,
-        WindowRuleInput, resolve_effective_transparency, resolve_transparency,
+        EffectiveWindowTransparency, MAX_TRANSPARENCY_BLUR_PX, NativeTransparencySource,
+        OPACITY_SYNC_PLUGIN_SPECS, TransparencyContext, WindowRuleInput,
+        resolve_effective_transparency, resolve_transparency,
     },
 };
-use kylver_protocol::ipc::{SyncTargetMode, SyncTargetState};
+use kylver_protocol::{
+    ipc::{SyncTargetMode, SyncTargetState},
+    shm_ring::PanelGlassSpec,
+};
 #[cfg(not(test))]
 use kylver_tokens::XdgEnv;
 use kylver_tokens::rules::{TransparencyRuleSection, WindowRule};
@@ -260,6 +264,14 @@ impl KylverState {
     }
 
     #[must_use]
+    pub fn rune_surface_glass(&self, id: WindowId) -> Option<PanelGlassSpec> {
+        let wl_surface = self.windows.get(&id)?.wl_surface()?;
+        self.rune_surfaces
+            .surface(&wl_surface.id())
+            .map(|record| record.last_glass)
+    }
+
+    #[must_use]
     pub fn resolve_window_transparency(
         &self,
         id: WindowId,
@@ -269,22 +281,26 @@ impl KylverState {
         let Some(win) = self.core.window(id) else {
             return EffectiveWindowTransparency::OPAQUE;
         };
-        let Some((_, section)) = self.transparency_rule_match_for_window(id) else {
+        if let Some((_, section)) = self.transparency_rule_match_for_window(id) {
+            let theme = self.theme_store.snapshot();
+            let trans = &theme.tokens.transparency;
+            let blur_px = effective_blur_px(trans);
+            let ctx = TransparencyContext {
+                is_focused,
+                is_fullscreen,
+                is_rune_surface: self.is_window_rune_surface(id),
+                active_sync_plugins: self.sync_opacity_cache.plugins(),
+                theme_surface_opacity: trans.effective_surface_opacity(),
+                theme_unfocused_multiplier: trans.unfocused_multiplier,
+                theme_backdrop_blur_px: blur_px,
+            };
+            return resolve_effective_transparency(Some(section), win.app_id.as_str(), &ctx);
+        }
+        let Some(glass) = self.rune_surface_glass(id) else {
             return EffectiveWindowTransparency::OPAQUE;
         };
         let theme = self.theme_store.snapshot();
-        let trans = &theme.tokens.transparency;
-        let blur_px = effective_blur_px(trans);
-        let ctx = TransparencyContext {
-            is_focused,
-            is_fullscreen,
-            is_rune_surface: self.is_window_rune_surface(id),
-            active_sync_plugins: self.sync_opacity_cache.plugins(),
-            theme_surface_opacity: trans.effective_surface_opacity(),
-            theme_unfocused_multiplier: trans.unfocused_multiplier,
-            theme_backdrop_blur_px: blur_px,
-        };
-        resolve_effective_transparency(Some(section), win.app_id.as_str(), &ctx)
+        resolve_rune_glass_transparency(glass, &theme.tokens.transparency, is_fullscreen)
     }
 
     #[must_use]
@@ -297,6 +313,27 @@ impl KylverState {
         };
         let is_focused = self.core.focused_window() == Some(id);
         self.resolve_window_transparency(id, is_focused, win.fullscreen)
+    }
+}
+
+fn resolve_rune_glass_transparency(
+    glass: PanelGlassSpec,
+    trans: &kylver_tokens::TransparencyTokens,
+    is_fullscreen: bool,
+) -> EffectiveWindowTransparency {
+    if is_fullscreen || glass.blur_px == 0 {
+        return EffectiveWindowTransparency::OPAQUE;
+    }
+    if !trans.is_enabled() || !trans.frosted_glass {
+        return EffectiveWindowTransparency::OPAQUE;
+    }
+    EffectiveWindowTransparency {
+        ruled: false,
+        opacity_multiplier: 1.0,
+        blur_enabled: true,
+        blur_px: glass.blur_px.min(MAX_TRANSPARENCY_BLUR_PX),
+        native_source: NativeTransparencySource::RuneSurface,
+        fullscreen_exempted: false,
     }
 }
 
