@@ -160,7 +160,7 @@ impl StageBSceneHost {
         self.live_ids_scratch = live_ids;
     }
 
-    fn sync_window_ssd_spec_entry(
+    pub(super) fn sync_window_ssd_spec_entry(
         &mut self,
         state_and_rev: (&KylverState, u64),
         item: &OrderedVisibleWindow,
@@ -174,22 +174,27 @@ impl StageBSceneHost {
         else {
             return;
         };
-        // When `SsdEngine` already produced a decoration plan for this window, respect an
-        // intentionally borderless state (`plan.overlay == None`, e.g. Everfjord Focused) rather
-        // than falling back to the legacy `TilingBorder` stroke.
+        // When `SsdEngine` already produced a decoration plan for this window, let the plan own
+        // borders (including intentionally borderless states like Everfjord Focused) and restrict
+        // the legacy SSD builder to titlebar / tab-strip chrome only.
         let has_luau_decoration = self.window_decorations.contains_key(&win_id);
+        let draw_border = !has_luau_decoration;
         let use_ssd_builder = match spec.style {
             DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => !item.in_overview,
-            DecorationStyle::TilingBorder => !has_luau_decoration && !item.in_overview,
+            DecorationStyle::TilingBorder => draw_border && !item.in_overview,
             DecorationStyle::None => false,
         };
         let Some((_, ref tokens, _)) = self.cached_theme else {
             unreachable!("cached_theme was populated before sync_window_ssd_spec_entry");
         };
         let pending_draw = if use_ssd_builder {
-            let (instances, content_revision) =
-                self.ssd_builder
-                    .sync_window_with_revision(&spec, tokens, theme_revision);
+            let options = kylver_ssd::SsdSyncOptions {
+                theme_revision,
+                draw_border,
+            };
+            let (instances, content_revision) = self
+                .ssd_builder
+                .sync_window_with_options(&spec, tokens, options);
             if instances.is_empty() {
                 None
             } else {
@@ -200,6 +205,7 @@ impl StageBSceneHost {
                     start,
                     end: self.ssd_instance_scratch.len(),
                     content_revision,
+                    draw_border,
                 })
             }
         } else {

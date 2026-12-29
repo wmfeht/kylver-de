@@ -249,17 +249,18 @@ fn resolve_window_ssd_chrome<'a>(
     let Some((ssd_spec, pending)) = input.window_ssd_specs.get(&win_id) else {
         return (SsdInsets::ZERO, 0.0, None);
     };
+    let metrics = pending.as_ref().map_or(*input.ssd_metrics, |draw| {
+        super::render_windows::resolve_window_ssd_metrics(*input.ssd_metrics, draw)
+    });
     let insets = if pending.is_some() {
-        input.ssd_metrics.insets(ssd_spec.style, ssd_spec.state)
+        metrics.insets(ssd_spec.style, ssd_spec.state)
     } else {
         SsdInsets::ZERO
     };
     let radius = if is_fullscreen {
         0.0
     } else {
-        input
-            .ssd_metrics
-            .content_radius(ssd_spec.style, ssd_spec.state)
+        metrics.content_radius(ssd_spec.style, ssd_spec.state)
     };
     (insets, radius, pending.as_ref())
 }
@@ -766,8 +767,12 @@ fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDam
         let insets = input
             .window_ssd_specs
             .get(&item.id)
-            .filter(|(_, pending)| pending.is_some())
-            .map(|(ssd_spec, _)| input.ssd_metrics.insets(ssd_spec.style, ssd_spec.state))
+            .and_then(|(ssd_spec, pending)| {
+                pending.as_ref().map(|draw| {
+                    super::render_windows::resolve_window_ssd_metrics(*input.ssd_metrics, draw)
+                        .insets(ssd_spec.style, ssd_spec.state)
+                })
+            })
             .unwrap_or(SsdInsets::ZERO);
         for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
             let Some(origin) = super::render_windows::project_popup_origin(

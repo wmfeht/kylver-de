@@ -19,6 +19,12 @@ use crate::policy::{
     SsdTabItem, SsdWindowSpec, SsdWindowState,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SsdSyncOptions {
+    pub theme_revision: u64,
+    pub draw_border: bool,
+}
+
 #[derive(Clone, Copy)]
 pub struct SsdFrameOutput<'a> {
     pub instances: &'a [Instance],
@@ -55,13 +61,14 @@ struct DecorationSignature {
     size: WindowSize,
     is_floating: bool,
     is_maximized: bool,
+    draw_border: bool,
     hovered_zone: Option<SsdHitZone>,
     theme_revision: u64,
     scale_bits: u32,
 }
 
 impl DecorationSignature {
-    fn new(spec: &SsdWindowSpec, theme_revision: u64, scale: f32) -> Self {
+    fn new(spec: &SsdWindowSpec, options: SsdSyncOptions, scale: f32) -> Self {
         Self {
             style: spec.style,
             state: spec.state,
@@ -71,8 +78,9 @@ impl DecorationSignature {
             },
             is_floating: spec.is_floating,
             is_maximized: spec.is_maximized,
+            draw_border: options.draw_border,
             hovered_zone: spec.hovered_zone,
-            theme_revision,
+            theme_revision: options.theme_revision,
             scale_bits: scale.to_bits(),
         }
     }
@@ -118,6 +126,7 @@ struct SsdViewState {
     app_id: String,
     is_floating: bool,
     is_maximized: bool,
+    draw_border: bool,
     tabs: Vec<SsdTabItem>,
     hovered_zone: Option<SsdHitZone>,
     metrics: SsdMetrics,
@@ -136,6 +145,7 @@ impl Default for SsdViewState {
             app_id: String::new(),
             is_floating: false,
             is_maximized: false,
+            draw_border: true,
             tabs: Vec::new(),
             hovered_zone: None,
             metrics: SsdMetrics::from_tokens(&tokens),
@@ -298,6 +308,22 @@ impl SsdSceneBuilder {
         tokens: &SemanticTokens,
         theme_revision: u64,
     ) -> (&[Instance], u64) {
+        self.sync_window_with_options(
+            spec,
+            tokens,
+            SsdSyncOptions {
+                theme_revision,
+                draw_border: true,
+            },
+        )
+    }
+
+    pub fn sync_window_with_options(
+        &mut self,
+        spec: &SsdWindowSpec,
+        tokens: &SemanticTokens,
+        options: SsdSyncOptions,
+    ) -> (&[Instance], u64) {
         // Evict all cached windows immediately if the shared atlas reset since the last sync so
         // no window can ever serve stale glyph UVs pointing into a wiped atlas.
         let current_resets = self.runtime.text.atlas.resets();
@@ -307,7 +333,7 @@ impl SsdSceneBuilder {
             self.cache.clear();
         }
 
-        let signature = DecorationSignature::new(spec, theme_revision, self.scale);
+        let signature = DecorationSignature::new(spec, options, self.scale);
         let is_hit = self
             .cache
             .get(&spec.window_id)
@@ -317,10 +343,13 @@ impl SsdSceneBuilder {
             self.cache_hits = self.cache_hits.saturating_add(1);
         } else {
             self.cache_misses = self.cache_misses.saturating_add(1);
-            let instances = if spec.style == DecorationStyle::None || signature.size.is_empty() {
+            let skip = spec.style == DecorationStyle::None
+                || (!options.draw_border && spec.style == DecorationStyle::TilingBorder)
+                || signature.size.is_empty();
+            let instances = if skip {
                 Vec::new()
             } else {
-                self.render_window_instances(spec, tokens, signature.size)
+                self.render_window_instances(spec, tokens, (signature.size, options.draw_border))
             };
             let key = SsdCacheKey::from_spec(spec, signature);
             let revision = self.next_revision;
@@ -375,8 +404,9 @@ impl SsdSceneBuilder {
         &mut self,
         spec: &SsdWindowSpec,
         tokens: &SemanticTokens,
-        size: WindowSize,
+        target: (WindowSize, bool),
     ) -> Vec<Instance> {
+        let (size, draw_border) = target;
         let width = size.width_px as f32;
         let height = size.height_px as f32;
         let metrics = SsdMetrics::from_tokens(tokens);
@@ -393,6 +423,7 @@ impl SsdSceneBuilder {
             state.app_id.clone_from(&spec.app_id);
             state.is_floating = spec.is_floating;
             state.is_maximized = spec.is_maximized;
+            state.draw_border = draw_border;
             state.tabs.clone_from(&spec.tabs);
             state.hovered_zone = spec.hovered_zone;
             state.metrics = metrics;
@@ -464,12 +495,34 @@ fn build_tiling_border_view(state: &SsdViewState) -> El {
         .border(bw, border_color)
 }
 
+fn effective_chrome_metrics(state: &SsdViewState) -> SsdMetrics {
+    if state.draw_border {
+        state.metrics
+    } else {
+        state.metrics.without_border()
+    }
+}
+
+fn chrome_root_container(state: &SsdViewState, metrics: &SsdMetrics, header_block: El) -> El {
+    let mut root = col()
+        .w(state.width)
+        .h(state.height)
+        .radius(metrics.outer_radius)
+        .clip_rounded(metrics.outer_radius)
+        .fill(Color::TRANSPARENT);
+    if state.draw_border {
+        let bw = metrics.border_width(state.state);
+        let border_color = border_color_for_state(state.state, &state.look);
+        root = root.padding(bw).border(bw, border_color);
+    }
+    root.child(header_block).child(spacer())
+}
+
 fn build_floating_titlebar_view(state: &SsdViewState) -> El {
     let look = &state.look;
-    let metrics = &state.metrics;
+    let metrics = effective_chrome_metrics(state);
     let bw = metrics.border_width(state.state);
-    let border_color = border_color_for_state(state.state, look);
-    let layout = compute_titlebar_layout(state.width, state.state, metrics);
+    let layout = compute_titlebar_layout(state.width, state.state, &metrics);
 
     let header_bg = if state.state.is_active() {
         look.bg_bar
@@ -515,16 +568,7 @@ fn build_floating_titlebar_view(state: &SsdViewState) -> El {
         .child(header_row)
         .child(el().w_full().h(1.0).fill(look.border_subtle));
 
-    col()
-        .w(state.width)
-        .h(state.height)
-        .padding(bw)
-        .radius(metrics.outer_radius)
-        .clip_rounded(metrics.outer_radius)
-        .fill(Color::TRANSPARENT)
-        .border(bw, border_color)
-        .child(header_block)
-        .child(spacer())
+    chrome_root_container(state, &metrics, header_block)
 }
 
 struct TitleCaption<'a> {
@@ -716,9 +760,7 @@ fn build_titlebar_button(
 
 fn build_tab_strip_view(state: &SsdViewState) -> El {
     let look = &state.look;
-    let metrics = &state.metrics;
-    let bw = metrics.border_width(state.state);
-    let border_color = border_color_for_state(state.state, look);
+    let metrics = effective_chrome_metrics(state);
 
     let has_explicit_tabs = !state.tabs.is_empty();
     let fallback_tab;
@@ -735,7 +777,7 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
         &fallback_tab
     };
 
-    let slots = compute_tab_strip_layout(state.width, state.state, tabs.len(), metrics);
+    let slots = compute_tab_strip_layout(state.width, state.state, tabs.len(), &metrics);
     let effective_gap = if slots.len() >= 2 {
         (slots[1].rect.x - (slots[0].rect.x + slots[0].rect.width)).max(0.0)
     } else {
@@ -764,16 +806,7 @@ fn build_tab_strip_view(state: &SsdViewState) -> El {
         .child(tabs_row)
         .child(el().w_full().h(1.0).fill(look.border_subtle));
 
-    col()
-        .w(state.width)
-        .h(state.height)
-        .padding(bw)
-        .radius(metrics.outer_radius)
-        .clip_rounded(metrics.outer_radius)
-        .fill(Color::TRANSPARENT)
-        .border(bw, border_color)
-        .child(strip_block)
-        .child(spacer())
+    chrome_root_container(state, &metrics, strip_block)
 }
 
 const TAB_CONTENT_GAP_PX: f32 = 4.0;
@@ -1670,6 +1703,7 @@ mod tests {
             state: spec.state,
             is_floating: spec.is_floating,
             is_maximized: spec.is_maximized,
+            draw_border: true,
             width: 480.0,
             height: 320.0,
             tabs: vec![SsdTabItem {
@@ -2008,5 +2042,119 @@ mod tests {
                 assert_tab_strip_width_clear(width, scale, 950 + idx as u64);
             }
         }
+    }
+
+    fn has_full_frame_border(instances: &[Instance], rect: Rect) -> bool {
+        instances.iter().any(|inst| {
+            let [x, y, w, h] = inst.rect;
+            inst.params[0] > 0.0
+                && x.abs() <= 0.5
+                && y.abs() <= 0.5
+                && (w - rect.width).abs() <= 0.5
+                && (h - rect.height).abs() <= 0.5
+        })
+    }
+
+    fn has_flush_header_bg(instances: &[Instance], rect: Rect) -> bool {
+        instances.iter().any(|inst| {
+            let [x, y, w, h] = inst.rect;
+            x.abs() <= 0.5
+                && y.abs() <= 0.5
+                && (w - rect.width).abs() <= 0.5
+                && (h - rect.height).abs() <= 0.5
+        })
+    }
+
+    #[test]
+    fn borderless_floating_titlebar_omits_frame_border_and_aligns_flush() {
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let borderless = metrics.without_border();
+        let mut builder = SsdSceneBuilder::new();
+        let mut float_spec = floating_spec(1001, "Floating Window");
+        float_spec.hovered_zone = Some(SsdHitZone::ButtonClose);
+        let frame_rect = float_spec.pose.rect;
+        let header_rect = Rect::new(0.0, 0.0, frame_rect.width, metrics.titlebar_height);
+
+        let (no_border_float, rev1) = builder.sync_window_with_options(
+            &float_spec,
+            &tokens,
+            SsdSyncOptions {
+                theme_revision: 1,
+                draw_border: false,
+            },
+        );
+        assert!(!no_border_float.is_empty());
+        assert!(!has_full_frame_border(no_border_float, frame_rect));
+        let expected_close =
+            compute_titlebar_layout(frame_rect.width, float_spec.state, &borderless)
+                .close_button
+                .expect("close button");
+        assert!(
+            no_border_float
+                .iter()
+                .any(|inst| matches_button(inst, expected_close, 0.5))
+        );
+        assert!(has_flush_header_bg(no_border_float, header_rect));
+
+        let (with_border_float, rev2) = builder.sync_window_with_options(
+            &float_spec,
+            &tokens,
+            SsdSyncOptions {
+                theme_revision: 1,
+                draw_border: true,
+            },
+        );
+        assert!(rev2 > rev1);
+        assert!(has_full_frame_border(with_border_float, frame_rect));
+    }
+
+    #[test]
+    fn borderless_tab_strip_and_tiling_respect_draw_border() {
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens);
+        let borderless = metrics.without_border();
+        let mut builder = SsdSceneBuilder::new();
+        let no_border = SsdSyncOptions {
+            theme_revision: 1,
+            draw_border: false,
+        };
+        let with_border = SsdSyncOptions {
+            theme_revision: 1,
+            draw_border: true,
+        };
+
+        let mut tab_spec = tab_strip_spec(1002, 480.0, 2);
+        tab_spec.hovered_zone = Some(SsdHitZone::TabClose(1));
+        let tab_rect = tab_spec.pose.rect;
+        let strip_rect = Rect::new(0.0, 0.0, tab_rect.width, metrics.tab_strip_height);
+        let (no_border_tab, _) = builder.sync_window_with_options(&tab_spec, &tokens, no_border);
+        assert!(!has_full_frame_border(no_border_tab, tab_rect));
+        let expected_tab_close =
+            compute_tab_strip_layout(tab_rect.width, tab_spec.state, 2, &borderless)[1]
+                .close_button
+                .expect("tab close button");
+        assert!(
+            no_border_tab
+                .iter()
+                .any(|inst| matches_button(inst, expected_tab_close, 1.0))
+        );
+        assert!(has_flush_header_bg(no_border_tab, strip_rect));
+        let (with_border_tab, _) =
+            builder.sync_window_with_options(&tab_spec, &tokens, with_border);
+        assert!(has_full_frame_border(with_border_tab, tab_rect));
+
+        let mut tiled_spec = floating_spec(1003, "Tiled");
+        tiled_spec.style = DecorationStyle::TilingBorder;
+        tiled_spec.is_floating = false;
+        let (no_border_tiled, _) =
+            builder.sync_window_with_options(&tiled_spec, &tokens, no_border);
+        assert!(no_border_tiled.is_empty());
+        let (with_border_tiled, _) =
+            builder.sync_window_with_options(&tiled_spec, &tokens, with_border);
+        assert!(has_full_frame_border(
+            with_border_tiled,
+            tiled_spec.pose.rect
+        ));
     }
 }

@@ -98,15 +98,18 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let Some((spec, pending)) = self.window_ssd_specs.get(&win_id) else {
             return (SsdInsets::ZERO, 0.0, None);
         };
+        let metrics = pending.as_ref().map_or(self.ssd_metrics, |draw| {
+            resolve_window_ssd_metrics(self.ssd_metrics, draw)
+        });
         let insets = if pending.is_some() {
-            self.ssd_metrics.insets(spec.style, spec.state)
+            metrics.insets(spec.style, spec.state)
         } else {
             SsdInsets::ZERO
         };
         let radius = if is_fullscreen {
             0.0
         } else {
-            self.ssd_metrics.content_radius(spec.style, spec.state)
+            metrics.content_radius(spec.style, spec.state)
         };
         (insets, radius, pending.as_ref())
     }
@@ -491,7 +494,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                     win_is_hdr,
                 ),
             }));
-        } else if let Some(plan) = prep.deco_plan {
+        }
+        if let Some(plan) = prep.deco_plan {
             self.push_window_deco_pass(
                 items,
                 plan.overlay,
@@ -801,8 +805,12 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             let insets = self
                 .window_ssd_specs
                 .get(&item.id)
-                .filter(|(_, pending)| pending.is_some())
-                .map(|(spec, _)| self.ssd_metrics.insets(spec.style, spec.state))
+                .and_then(|(spec, pending)| {
+                    pending.as_ref().map(|draw| {
+                        resolve_window_ssd_metrics(self.ssd_metrics, draw)
+                            .insets(spec.style, spec.state)
+                    })
+                })
                 .unwrap_or(SsdInsets::ZERO);
             for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
                 let Some(origin) =
@@ -878,6 +886,14 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         for or_win in &self.state.override_redirect_windows {
             self.emit_single_override_redirect(items, or_win);
         }
+    }
+}
+
+pub(super) fn resolve_window_ssd_metrics(base: SsdMetrics, pending: &PendingSsdDraw) -> SsdMetrics {
+    if pending.draw_border {
+        base
+    } else {
+        base.without_border()
     }
 }
 
