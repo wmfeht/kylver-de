@@ -31,10 +31,6 @@ mod network_bluetooth_power;
 mod notifications;
 #[path = "bundled_extensions/tray.rs"]
 mod tray;
-#[path = "bundled_extensions/wallpaper_picker_library.rs"]
-mod wallpaper_picker_library;
-#[path = "bundled_extensions/wallpaper_picker_outputs.rs"]
-mod wallpaper_picker_outputs;
 #[path = "bundled_extensions/workspaces_and_media.rs"]
 mod workspaces_and_media;
 
@@ -58,9 +54,7 @@ const BUNDLED_EXTENSION_IDS: &[&str] = &[
     "kylver.portal-picker",
     "kylver.power",
     "kylver.stay-awake",
-    "kylver.theme-picker",
     "kylver.tray",
-    "kylver.wallpaper-picker",
     "kylver.workspaces",
 ];
 

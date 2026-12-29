@@ -67,6 +67,10 @@ impl std::fmt::Debug for LuauBarExtensions {
     }
 }
 
+fn is_native_bar_widget(id: &str) -> bool {
+    id == crate::theme_picker::THEME_PICKER_MODAL_ID
+}
+
 impl LuauBarExtensions {
     #[must_use]
     pub fn new(
@@ -175,7 +179,7 @@ impl LuauBarExtensions {
             return layout_cfg
                 .zone(zone)
                 .iter()
-                .filter(|id| active_bar_ids.contains(id.as_str()))
+                .filter(|id| active_bar_ids.contains(id.as_str()) || is_native_bar_widget(id))
                 .cloned()
                 .collect();
         }
@@ -453,6 +457,15 @@ impl SectionRender<'_> {
     }
 
     fn widget<S: LuauHostTarget>(&self, order_idx: usize, ext_id: String) -> Option<El> {
+        if ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID {
+            let rendered = crate::theme_picker::theme_picker_bar_widget(
+                self.ctx,
+                self.look,
+                self.edge.is_vertical(),
+                false,
+            );
+            return Some(self.anchor::<S>(ext_id, order_idx, rendered));
+        }
         let monitor_ctx = self.monitor_context(&ext_id);
         let view_node = self.composer.render_node(&ext_id, &monitor_ctx)?;
         let mut render_ctx = RenderViewCtx::bar(

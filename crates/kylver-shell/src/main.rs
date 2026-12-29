@@ -244,11 +244,10 @@ impl PanelMounts<'_> {
         )?;
         self.mount(
             LUAU_MODAL_SURFACE_ID,
-            Box::new(LuauModalSurface::new(
-                Arc::clone(ext_mgr),
-                active_modal,
-                self.dispatcher.clone(),
-            )),
+            Box::new(
+                LuauModalSurface::new(Arc::clone(ext_mgr), active_modal, self.dispatcher.clone())
+                    .with_service_hub(self.hub.clone()),
+            ),
         )?;
         self.mount(
             LUAU_HUD_SURFACE_ID,

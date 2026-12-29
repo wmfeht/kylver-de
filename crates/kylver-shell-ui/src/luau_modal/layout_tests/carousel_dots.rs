@@ -18,12 +18,12 @@ struct PickerSpec {
 
 const THEME_PICKER: PickerSpec = PickerSpec {
     modal_id: "kylver.theme-picker",
-    prefix: "luau:kylver.theme-picker:theme-",
+    prefix: "theme-",
 };
 
 const WALLPAPER_PICKER: PickerSpec = PickerSpec {
     modal_id: "kylver.wallpaper-picker",
-    prefix: "luau:kylver.wallpaper-picker:wp-",
+    prefix: "wp-",
 };
 
 fn seed_library(root: &std::path::Path, count: usize) -> ServiceHub {
@@ -62,7 +62,8 @@ fn open_picker(hub: &ServiceHub, size: (f32, f32), spec: PickerSpec) -> ModalLay
     bridge.attach_extensions(&exts);
     let errs = exts.lock().expect("lock mgr").discover_and_load();
     assert!(errs.is_empty(), "bundled extension load errors: {errs:?}");
-    let surface = LuauModalSurface::new(exts, active_modal, dispatcher.clone());
+    let surface =
+        LuauModalSurface::new(exts, active_modal, dispatcher.clone()).with_service_hub(hub.clone());
     let mut snap = hub.snapshot();
     snap.theme.tokens.motion.animations_enabled = false;
     let output = kylver_shell_core::OutputInfo::new(1, "DP-1", size.0, size.1, 1.0, 60_000);

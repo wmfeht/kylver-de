@@ -165,7 +165,7 @@ struct PlannedCandidate {
 }
 
 struct PlannedFrame {
-    items: Vec<(BarZone, usize, String, ViewNode)>,
+    items: Vec<(BarZone, usize, String, Option<ViewNode>)>,
     overflow_count: usize,
     hide_active_window: bool,
 }
@@ -177,7 +177,7 @@ struct WidgetPlacement {
 }
 
 struct ResolutionState {
-    items: Vec<(BarZone, usize, String, ViewNode)>,
+    items: Vec<(BarZone, usize, String, Option<ViewNode>)>,
     overflow: Vec<OverflowItem>,
     modified: HashSet<String>,
     absent: HashSet<String>,
@@ -250,6 +250,17 @@ impl FrameResolver<'_> {
         self.composer
             .bar_anchors
             .remove_for_owner(&self.base.monitor_name, &candidate.ext_id);
+        if candidate.ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID {
+            self.state.record_presence(candidate);
+            self.state.overflow.push(OverflowItem {
+                id: candidate.ext_id.clone(),
+                label: "Theme Picker".to_owned(),
+                detail: None,
+                action: crate::bar::overflow::OverflowActionKind::ReadOnly,
+            });
+            self.state.modified.insert(candidate.ext_id.clone());
+            return;
+        }
         let mctx = self.base.monitor_context(&candidate.ext_id);
         let Some(node) = self.composer.render_node(&candidate.ext_id, &mctx) else {
             self.state.record_absence(candidate);
@@ -268,6 +279,13 @@ impl FrameResolver<'_> {
     }
 
     fn resolve_visible(&mut self, candidate: PlannedCandidate) {
+        if candidate.ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID {
+            self.state.record_presence(&candidate);
+            self.state
+                .items
+                .push((candidate.zone, candidate.order_idx, candidate.ext_id, None));
+            return;
+        }
         let override_span = span_override(&candidate, self.plan, self.font_scale);
         let mut mctx: MonitorCtx = self.base.monitor_context(&candidate.ext_id);
         if let Some(span) = override_span {
@@ -281,9 +299,12 @@ impl FrameResolver<'_> {
         if override_span.is_some() {
             self.state.modified.insert(candidate.ext_id.clone());
         }
-        self.state
-            .items
-            .push((candidate.zone, candidate.order_idx, candidate.ext_id, node));
+        self.state.items.push((
+            candidate.zone,
+            candidate.order_idx,
+            candidate.ext_id,
+            Some(node),
+        ));
     }
 }
 
@@ -349,7 +370,7 @@ impl LuauBarExtensions {
     fn build_horizontal_zones<S: LuauHostTarget>(
         &self,
         base: &SectionRender<'_>,
-        items: Vec<(BarZone, usize, String, ViewNode)>,
+        items: Vec<(BarZone, usize, String, Option<ViewNode>)>,
         overflow_count: usize,
     ) -> [Vec<El>; 5] {
         let mut zones: [Vec<El>; 5] = Default::default();
@@ -365,7 +386,24 @@ impl LuauBarExtensions {
                 order_idx,
                 ext_id,
             };
-            zones[zone_idx(zone)].push(self.build_widget_el::<S>(base, placement, &node));
+            let widget = match node {
+                Some(ref luau_node) => self.build_widget_el::<S>(base, placement, luau_node),
+                None => {
+                    let sec = bar_zone_to_section(placement.zone);
+                    let sec_render = SectionRender {
+                        filter_section: Some(sec),
+                        ..base.clone()
+                    };
+                    let rendered = crate::theme_picker::theme_picker_bar_widget(
+                        base.ctx,
+                        base.look,
+                        base.edge.is_vertical(),
+                        false,
+                    );
+                    sec_render.anchor::<S>(placement.ext_id, placement.order_idx, rendered)
+                }
+            };
+            zones[zone_idx(zone)].push(widget);
         }
         zones
     }

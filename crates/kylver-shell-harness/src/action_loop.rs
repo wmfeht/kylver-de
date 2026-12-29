@@ -46,10 +46,40 @@ pub struct HarnessActionLoop {
     compositor_state: Option<CompositorSnapshot>,
 }
 
+fn resolve_native_modal_request(
+    modal_id_or_alias: &str,
+) -> Option<(String, kylver_luau::ModalSpec, Option<String>)> {
+    let id = if kylver_shell_ui::is_theme_picker_id(modal_id_or_alias) {
+        kylver_shell_ui::THEME_PICKER_MODAL_ID
+    } else if kylver_shell_ui::is_wallpaper_picker_id(modal_id_or_alias) {
+        kylver_shell_ui::WALLPAPER_PICKER_MODAL_ID
+    } else {
+        return None;
+    };
+    let spec = kylver_luau::ModalSpec {
+        placement: kylver_luau::ModalPlacement::Center,
+        max_width_fraction: 0.94,
+        max_height_fraction: 0.85,
+        keys: kylver_luau::ModalKeyPolicy::Exclusive,
+        backdrop_dim: true,
+        dismiss_on_outside_click: true,
+        dismiss_on_escape: false,
+        chrome: kylver_luau::ModalChrome::Frameless,
+        preload_on_start: true,
+        ..kylver_luau::ModalSpec::default()
+    };
+    let alias = (!modal_id_or_alias.trim().eq_ignore_ascii_case(id))
+        .then(|| modal_id_or_alias.trim().to_owned());
+    Some((id.to_owned(), spec, alias))
+}
+
 fn resolve_modal_request(
     mgr: &ExtensionManager,
     modal_id_or_alias: &str,
 ) -> Option<(String, kylver_luau::ModalSpec, Option<String>)> {
+    if let Some(native) = resolve_native_modal_request(modal_id_or_alias) {
+        return Some(native);
+    }
     let norm = modal_id_or_alias.trim().to_ascii_lowercase();
     mgr.list_extensions().into_iter().find_map(|ext| {
         let spec = ext.manifest.effective_modal_spec()?;
@@ -181,24 +211,33 @@ impl HarnessActionLoop {
         })
     }
 
-    pub(crate) fn open_extension_modal_with_args(&mut self, request: ModalOpenArgs<'_>) -> bool {
-        let Some(ext_mgr) = request.extensions else {
-            return false;
-        };
-        let mut mgr = ext_mgr
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn open_native_modal(&mut self, request: &ModalOpenArgs<'_>) -> bool {
         let Some((ext_id, spec, matched_alias)) =
-            resolve_modal_request(&mgr, request.modal_id_or_alias)
+            resolve_native_modal_request(request.modal_id_or_alias)
         else {
             return false;
         };
-        let args = normalize_modal_args(request.args, matched_alias);
-
-        // Dismiss any active popup card before raising a modal.
+        let args = normalize_modal_args(request.args.clone(), matched_alias);
         self.dismiss_popout(request.popups);
+        let target_window_id = self
+            .compositor_state
+            .as_ref()
+            .and_then(|comp| comp.focused_window_id);
+        request.active_modal.set_with_target(
+            ActiveModal {
+                ext_id,
+                args,
+                monitor: Some("DP-1".to_owned()),
+                spec,
+            },
+            target_window_id,
+        );
+        self.modal_visible = true;
+        true
+    }
 
-        let modal_ctx = ModalCtx {
+    fn build_modal_ctx(&self, args: Value) -> ModalCtx {
+        ModalCtx {
             monitor_name: "DP-1".to_owned(),
             monitor_width: 1440,
             monitor_height: 900,
@@ -219,8 +258,28 @@ impl HarnessActionLoop {
                 .map(|c| kylver_shell_core::resolve_modal_xkb_layout(&c.input.keyboard))
                 .unwrap_or_else(|| "US".to_owned()),
             open_generation: 1,
-            args: args.clone(),
+            args,
+        }
+    }
+
+    pub(crate) fn open_extension_modal_with_args(&mut self, request: ModalOpenArgs<'_>) -> bool {
+        if self.open_native_modal(&request) {
+            return true;
+        }
+        let Some(ext_mgr) = request.extensions else {
+            return false;
         };
+        let mut mgr = ext_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((ext_id, spec, matched_alias)) =
+            resolve_modal_request(&mgr, request.modal_id_or_alias)
+        else {
+            return false;
+        };
+        let args = normalize_modal_args(request.args, matched_alias);
+        self.dismiss_popout(request.popups);
+        let modal_ctx = self.build_modal_ctx(args.clone());
         let target_window_id = self
             .compositor_state
             .as_ref()

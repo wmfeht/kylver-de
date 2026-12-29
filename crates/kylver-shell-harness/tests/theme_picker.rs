@@ -6,7 +6,7 @@ use kylver_shell_harness::{BarMode, HarnessConfig, HeadlessHarness};
 use rune::{ElementInfo, Key};
 
 const FRAME: &str = "luau-modal-frameless:kylver.theme-picker";
-const PREFIX: &str = "luau:kylver.theme-picker:theme-";
+const PREFIX: &str = "theme-";
 
 #[derive(Clone, Copy)]
 struct FontSpec {

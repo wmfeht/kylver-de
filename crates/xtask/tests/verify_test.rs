@@ -217,7 +217,7 @@ fn verify_staging_passes_for_valid_destdir_install_with_all_real_assets() {
     for expected in [
         "6 binaries",
         "10 asset dirs",
-        "23 extensions",
+        "21 extensions",
         "16 sync targets",
         "5 systemd units",
         "3 D-Bus services",
@@ -463,7 +463,7 @@ fn verify_arch_pkg_passes_for_valid_tar_gz_and_optional_zst_and_dash_prefixed_na
         summary.contains("Arch package verification passed"),
         "summary: {summary}"
     );
-    assert!(summary.contains("23 extensions"), "summary: {summary}");
+    assert!(summary.contains("21 extensions"), "summary: {summary}");
 
     // Ensure archive filenames starting with `-` are handled safely without flag injection.
     let dash_pkg = fixture.root.join("-kylver-de-0.1.0-1-x86_64.pkg.tar.gz");

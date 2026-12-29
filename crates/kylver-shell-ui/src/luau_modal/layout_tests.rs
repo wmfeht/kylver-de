@@ -157,14 +157,14 @@ fn check_picker_layout(harness: &mut ModalLayoutHarness, tag: &str, size: (f32, 
         (
             "kylver.wallpaper-picker",
             "luau-modal-frameless:kylver.wallpaper-picker",
-            "luau:kylver.wallpaper-picker:wp-carousel-stage",
+            "wp-carousel-stage",
             96.0_f32,
             true,
         ),
         (
             "kylver.theme-picker",
             "luau-modal-frameless:kylver.theme-picker",
-            "luau:kylver.theme-picker:theme-carousel-stage",
+            "theme-carousel-stage",
             40.0_f32,
             false,
         ),
@@ -232,6 +232,7 @@ fn wallpaper_and_theme_pickers_are_centered_across_standard_and_hidpi_viewports(
         LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
 
     let hub = ServiceHub::offline();
+    seed_picker_surface_fixtures(&surface);
     let mut snap = hub.snapshot();
     snap.theme.tokens.motion.animations_enabled = false;
     let snap = Arc::new(snap);
@@ -274,6 +275,61 @@ fn wallpaper_and_theme_pickers_are_centered_across_standard_and_hidpi_viewports(
     hub.stop();
 }
 
+fn seed_picker_surface_fixtures(surface: &LuauModalSurface) {
+    let themes = ["tokyo-night", "catppuccin", "gruvbox", "nord", "rose-pine"]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slug)| kylver_services::ThemeCatalogEntry {
+            slug: slug.to_owned(),
+            name: slug.to_owned(),
+            dir: format!("/nonexistent/themes/{slug}"),
+            is_user: false,
+            is_stock: true,
+            ownership: kylver_services::ThemeOwnership::Stock,
+            origin_stock: None,
+            cloned_from: None,
+            deletable: false,
+            is_active: idx == 2,
+            is_light: false,
+            preview_path: None,
+            preview_file_size: None,
+            thumbnail_path: None,
+            background_count: 1,
+            palette: kylver_services::ThemePaletteSummary::from_tokens(
+                &kylver_tokens::SemanticTokens::dark_default(),
+            ),
+        })
+        .collect();
+    let wallpapers = (1..=5)
+        .map(|i| kylver_services::WallpaperCatalogEntry {
+            path: format!("/nonexistent/wallpaper-{i}.png"),
+            filename: format!("wallpaper-{i}.png"),
+            label: format!("Wallpaper {i}"),
+            theme_slug: "tokyo-night".to_owned(),
+            is_user: false,
+            is_video: false,
+            is_hdr: false,
+            is_active: i == 3,
+            thumbnail_path: None,
+            width: Some(1920),
+            height: Some(1080),
+            file_size: Some(128_000),
+        })
+        .collect();
+    let _ = surface
+        .native_theme_picker
+        .state_handle()
+        .lock()
+        .expect("theme state")
+        .reduce(crate::theme_picker::ThemePickerAction::SyncThemes(themes));
+    let _ = surface
+        .native_wallpaper_picker
+        .state_handle()
+        .lock()
+        .expect("wp state")
+        .reduce(crate::wallpaper_picker::WallpaperPickerAction::SyncWallpapers(wallpapers));
+}
+
 fn compact_picker(hub: &ServiceHub, size: (f32, f32), args: &[String]) -> ModalLayoutHarness {
     let bridge = Arc::new(PickerMockBridge::populated());
     let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
@@ -285,6 +341,7 @@ fn compact_picker(hub: &ServiceHub, size: (f32, f32), args: &[String]) -> ModalL
         ActiveModalState::new(),
         dispatcher.clone(),
     );
+    seed_picker_surface_fixtures(&surface);
     let output = kylver_shell_core::OutputInfo::new(1, "DP-1", size.0, size.1, 1.0, 60_000);
     let ctx = SurfaceContext::new(
         LUAU_MODAL_SURFACE_ID,
@@ -305,9 +362,8 @@ fn compact_picker(hub: &ServiceHub, size: (f32, f32), args: &[String]) -> ModalL
 fn narrow_wallpaper_fades_stop_before_the_selected_card() {
     let hub = ServiceHub::offline();
     let harness = compact_picker(&hub, (480.0, 480.0), &["kylver.wallpaper-picker".into()]);
-    let [x, _, width, _] = harness.element_rect("luau:kylver.wallpaper-picker:wp-carousel-stage");
-    let [left, _, card_width, _] =
-        harness.element_rect("luau:kylver.wallpaper-picker:wp-card:/nonexistent/wallpaper-3.png");
+    let [x, _, width, _] = harness.element_rect("wp-carousel-stage");
+    let [left, _, card_width, _] = harness.element_rect("wp-card:/nonexistent/wallpaper-3.png");
     let margin = (left - x).min(x + width - left - card_width);
     let fades = harness
         .runtime
@@ -343,7 +399,7 @@ fn compact_theme_picker_keeps_named_choices_and_rail_inside_its_height_budget() 
         ("dot-active", "gruvbox, selected"),
         ("dot:3", "Go to nord, not selected"),
     ] {
-        let key = format!("luau:kylver.theme-picker:theme-{part}");
+        let key = format!("theme-{part}");
         assert_eq!(
             harness.element_info(&key).label.as_deref(),
             Some(label),
@@ -374,7 +430,7 @@ fn compact_theme_footer_fits_enlarged_name_above_swatches() {
     harness.settle_and_step();
     assert_compact_theme_layout(&harness);
 
-    let part = |id| harness.element_info(&format!("luau:kylver.theme-picker:theme-{id}:gruvbox"));
+    let part = |id| harness.element_info(&format!("theme-{id}:gruvbox"));
     let [_, top, _, height] = part("footer").rect;
     let name = part("name");
     let [_, y, _, h] = name.rect;
@@ -400,7 +456,7 @@ fn compact_theme_footer_fits_enlarged_name_above_swatches() {
 fn assert_compact_theme_layout(harness: &ModalLayoutHarness) {
     let mut bottom = 27.0; // the centered 85% of 360px is [27, 333]
     for part in ["filter-pill", "card:gruvbox", "dot-rail"] {
-        let key = format!("luau:kylver.theme-picker:theme-{part}");
+        let key = format!("theme-{part}");
         let [_, y, _, h] = harness.element_rect(&key);
         assert!(h > 0.0 && y >= bottom, "{part} overlaps previous content");
         bottom = y + h;
@@ -486,6 +542,7 @@ fn frameless_pickers_dismiss_on_scrim_click_and_preserve_on_interior_click() {
         LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
 
     let hub = ServiceHub::offline();
+    seed_picker_surface_fixtures(&surface);
     let mut snap = hub.snapshot();
     snap.theme.tokens.motion.animations_enabled = false;
     let output = kylver_shell_core::OutputInfo::new(1, "DP-1", 1920.0, 1080.0, 1.0, 60_000);
@@ -782,6 +839,7 @@ fn explicit_sized_and_docked_modal_placements_and_resolve_modal_rect() {
         LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
 
     let hub = ServiceHub::offline();
+    seed_picker_surface_fixtures(&surface);
     let ctx = SurfaceContext::new(
         LUAU_MODAL_SURFACE_ID,
         Arc::new(hub.snapshot()),
@@ -894,6 +952,7 @@ fn reopening_same_modal_on_another_monitor_snaps_centered_on_first_frame() {
         LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
 
     let hub = ServiceHub::offline();
+    seed_picker_surface_fixtures(&surface);
     let snap = Arc::new(hub.snapshot());
     let initial_ctx = SurfaceContext::new(
         LUAU_MODAL_SURFACE_ID,

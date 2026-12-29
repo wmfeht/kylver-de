@@ -4,6 +4,7 @@ use kylver_luau::{ModalCtx, ModalSpec};
 use kylver_shell_core::{ActiveModal, LUAU_MODAL_SURFACE_ID, ShellAction, ShellDispatcher};
 
 use super::LuauModalSurface;
+use super::native::{is_native_picker_id, open_native_target, resolve_native_modal};
 
 fn parse_modal_command_args(raw: Option<&str>, requested: &str) -> serde_json::Value {
     let mut map = match raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -56,6 +57,21 @@ impl LuauModalSurface {
         })
     }
 
+    fn resolve_modal_target(&self, requested: &str) -> Result<(String, ModalSpec), String> {
+        if let Some((native_id, native_spec)) = resolve_native_modal(requested) {
+            return Ok((native_id.to_owned(), native_spec));
+        }
+        let mgr = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let resolved = mgr
+            .resolve_modal_id(requested)
+            .ok_or_else(|| format!("unknown modal `{requested}`"))?;
+        let spec = mgr.modal_spec(&resolved).unwrap_or_default();
+        Ok((resolved, spec))
+    }
+
     pub(super) fn open_command(
         &mut self,
         action: &str,
@@ -67,21 +83,8 @@ impl LuauModalSurface {
             .map(String::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| format!("luau-modal `{action}` requires a modal ID"))?;
-        let is_toggle = action == "toggle";
-        let (resolved_id, spec) = {
-            let mgr = self
-                .extensions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let resolved = mgr
-                .resolve_modal_id(requested)
-                .ok_or_else(|| format!("unknown modal `{requested}`"))?;
-            let spec = mgr.modal_spec(&resolved).unwrap_or_default();
-            (resolved, spec)
-        };
-
-        let same_toggle_target = self.same_toggle_target(requested, &resolved_id);
-        if is_toggle && same_toggle_target {
+        let (resolved_id, spec) = self.resolve_modal_target(requested)?;
+        if action == "toggle" && self.same_toggle_target(requested, &resolved_id) {
             self.dismiss_active("toggle", dispatcher);
             return Ok(serde_json::json!({
                 "modal_id": resolved_id,
@@ -97,6 +100,40 @@ impl LuauModalSurface {
             "modal_id": resolved_id,
             "visible": true,
         }))
+    }
+
+    fn notify_replaced_modal(&self, prev: &ActiveModal) {
+        if is_native_picker_id(&prev.ext_id) {
+            self.close_native_picker(&prev.ext_id, "replaced");
+            return;
+        }
+        let prev_h = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extension_handle(&prev.ext_id);
+        if let Some(handle) = prev_h {
+            handle.try_on_modal_close("replaced");
+        }
+    }
+
+    fn open_modal_target(
+        &self,
+        resolved_id: &str,
+        parsed_args: serde_json::Value,
+        modal_ctx: &ModalCtx,
+    ) {
+        if open_native_target(self, resolved_id, &parsed_args, &modal_ctx.monitor_name) {
+            return;
+        }
+        let target_handle = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extension_handle(resolved_id);
+        if let Some(target) = target_handle {
+            let _ = target.on_modal_open(parsed_args, modal_ctx);
+        }
     }
 
     fn activate_modal(
@@ -123,7 +160,6 @@ impl LuauModalSurface {
             self.image_pool.clear();
         }
         self.sync_image_pool_for_modal(Some(resolved_id));
-
         self.open_generation = self.open_generation.saturating_add(1);
         let modal_ctx = ModalCtx {
             monitor_name: cached.output_name,
@@ -141,23 +177,9 @@ impl LuauModalSurface {
             args: parsed_args.clone(),
             open_generation: self.open_generation,
         };
-        let (prev_handle, target_handle) = {
-            let mgr = self
-                .extensions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let prev_h = previous
-                .as_ref()
-                .filter(|prev| prev.ext_id != resolved_id)
-                .and_then(|prev| mgr.extension_handle(&prev.ext_id));
-            let target_h = mgr.extension_handle(resolved_id);
-            (prev_h, target_h)
-        };
-        if let Some(prev) = prev_handle {
-            prev.try_on_modal_close("replaced");
+        if let Some(prev) = previous.as_ref().filter(|prev| prev.ext_id != resolved_id) {
+            self.notify_replaced_modal(prev);
         }
-        if let Some(target) = target_handle {
-            let _ = target.on_modal_open(parsed_args, &modal_ctx);
-        }
+        self.open_modal_target(resolved_id, parsed_args, &modal_ctx);
     }
 }

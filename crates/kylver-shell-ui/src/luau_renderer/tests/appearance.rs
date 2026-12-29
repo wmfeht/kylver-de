@@ -4,20 +4,28 @@ use super::*;
 
 #[test]
 fn theme_picker_bar_announces_its_tooltip_instead_of_the_palette_glyph() {
-    let bundled = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../extensions");
-    let mut manager = kylver_luau::ExtensionManager::with_dirs(
-        Arc::new(kylver_luau::NoopHostBridge),
-        Some(bundled),
+    struct BarTestState {
+        ctx: kylver_shell_core::SurfaceContext,
+        look: KylverLook,
+    }
+    fn render_theme_bar(s: &BarTestState, _cx: &mut rune::Cx<BarTestState>) -> El {
+        crate::theme_picker::theme_picker_bar_widget(&s.ctx, &s.look, false, false)
+    }
+
+    let hub = kylver_services::ServiceHub::offline();
+    let snap = Arc::new(hub.snapshot());
+    let ctx = kylver_shell_core::SurfaceContext::new(
+        "status-bar",
+        snap.clone(),
         None,
+        (240.0, 32.0),
+        1.0,
+        true,
     );
-    assert!(manager.discover_and_load().is_empty());
-    let tree = manager.render_bar("kylver.theme-picker", &kylver_luau::MonitorCtx::default());
+    let look = crate::look_from_snapshot(&snap);
     let mut runtime = rune::Runtime::new(
-        TestRuntimeState {
-            tree,
-            ..Default::default()
-        },
-        render_audio,
+        BarTestState { ctx, look },
+        render_theme_bar,
         (240.0, 32.0),
         rune::Env::default(),
     );

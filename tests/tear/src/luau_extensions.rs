@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-const EXT_IDS: [&str; 12] = [
+const EXT_IDS: [&str; 11] = [
     "kylver.audio",
     "kylver.capture",
     "kylver.clock",
@@ -23,7 +23,6 @@ const EXT_IDS: [&str; 12] = [
     "kylver.perf",
     "kylver.power",
     "kylver.tray",
-    "kylver.wallpaper-picker",
     "kylver.workspaces",
 ];
 
@@ -313,13 +312,13 @@ impl Test for LuauExtensionsTest {
                 topic: "osd.show".to_owned(),
             }),
             Choice::exact(ExtAction::TickTimers(1500)),
-            Choice::exact(ExtAction::OpenModal("kylver.wallpaper-picker".to_owned())),
-            Choice::exact(ExtAction::RenderModal("kylver.wallpaper-picker".to_owned())),
+            Choice::exact(ExtAction::OpenModal("kylver.clipboard".to_owned())),
+            Choice::exact(ExtAction::RenderModal("kylver.clipboard".to_owned())),
             Choice::exact(ExtAction::KeyModal {
-                id: "kylver.wallpaper-picker".to_owned(),
-                key: "Right".to_owned(),
+                id: "kylver.clipboard".to_owned(),
+                key: "Down".to_owned(),
             }),
-            Choice::exact(ExtAction::CloseModal("kylver.wallpaper-picker".to_owned())),
+            Choice::exact(ExtAction::CloseModal("kylver.clipboard".to_owned())),
             Choice::exact(ExtAction::RenderHud("kylver.osd".to_owned())),
             Choice::exact(ExtAction::RenderHud("kylver.capture".to_owned())),
         ];

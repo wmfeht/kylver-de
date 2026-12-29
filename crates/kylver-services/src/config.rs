@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::ServiceError;
 use crate::notifications::NotificationsConfig;
 
+mod appearance;
 mod atomic;
 mod bar;
 mod capture;
@@ -23,6 +24,7 @@ mod patch;
 mod power;
 mod power_confirm;
 
+pub use appearance::AppearanceConfig;
 pub(crate) use atomic::{write_file_atomic, write_file_atomic_private};
 pub use bar::{
     BarBackgroundMode, BarConfig, BarDisplayMode, BarEdge, BarLayoutConfig, BarPosition, BarZone,
@@ -218,6 +220,7 @@ pub struct ShellConfig {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub theme_variants: BTreeMap<String, ThemeTone>,
     pub general: GeneralConfig,
+    pub appearance: AppearanceConfig,
     pub bar: BarConfig,
     pub launcher: LauncherConfig,
     pub scrollbars: ScrollbarsConfig,
@@ -237,6 +240,7 @@ impl Default for ShellConfig {
             workspace_switching: WorkspaceSwitchingMode::default(),
             theme_variants: BTreeMap::new(),
             general: GeneralConfig::default(),
+            appearance: AppearanceConfig::default(),
             bar: BarConfig::default(),
             launcher: LauncherConfig::default(),
             scrollbars: ScrollbarsConfig::default(),
@@ -437,6 +441,7 @@ impl ShellConfig {
             workspace_switching: self.workspace_switching,
             theme_variants: self.theme_variants,
             general: self.general.normalized(),
+            appearance: self.appearance.normalized(),
             bar: self.bar.normalized(),
             launcher: self.launcher.normalized(),
             scrollbars: self.scrollbars.normalized(),
