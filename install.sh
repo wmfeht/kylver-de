@@ -512,19 +512,19 @@ detect_gpu_vulkan() {
   fi
 
   if [[ -n "${pci_out}" ]]; then
-    if printf '%s\n' "${pci_out}" | grep -qiE 'amd|ati|radeon'; then
+    if grep -qiE 'amd|ati|radeon' <<< "${pci_out}"; then
       add_unique_pkg vulkan-radeon
       saw_gpu=1
     fi
-    if printf '%s\n' "${pci_out}" | grep -qiE 'intel'; then
+    if grep -qiE 'intel' <<< "${pci_out}"; then
       add_unique_pkg vulkan-intel
       saw_gpu=1
     fi
-    if printf '%s\n' "${pci_out}" | grep -qiE 'nvidia'; then
+    if grep -qiE 'nvidia' <<< "${pci_out}"; then
       add_unique_pkg nvidia-utils
       saw_gpu=1
     fi
-    if printf '%s\n' "${pci_out}" | grep -qiE 'virtio|red hat.*virtio|qemu'; then
+    if grep -qiE 'virtio|red hat.*virtio|qemu' <<< "${pci_out}"; then
       add_unique_pkg vulkan-virtio
       add_unique_pkg vulkan-swrast
       DETECTED_IS_VM=1

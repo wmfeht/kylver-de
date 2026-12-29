@@ -10,6 +10,8 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-analyzer"
 "aqua:luau-lang/luau" = "0.750"
 "github:JohnnyMorganz/luau-lsp" = "1.71.0"
 "aqua:rui314/mold" = "3.1.0"
+"aqua:koalaman/shellcheck" = "0.12.0"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.154"
 
 [env]
 CARGO_TERM_COLOR = "always"
@@ -182,9 +184,13 @@ analyze sync sync
 analyze search search_providers
 '''
 
+[tasks.test-install-sh]
+description = "Lint and test the Arch/Omarchy installer script (bash -n, shellcheck, unit suite)"
+run = "./scripts/test-install-sh.sh"
+
 [tasks.check]
 description = "Run all local pre-push quality checks"
-depends = ["fmt", "compile", "clippy", "doc", "test", "deny", "typos", "luau-check"]
+depends = ["fmt", "compile", "clippy", "doc", "test", "deny", "typos", "luau-check", "test-install-sh"]
 
 [tasks.build]
 description = "Build release binaries for kylver, kylver-broker, kylver-portal, kylver-shell, kylver-settings, and kylverctl"
