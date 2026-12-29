@@ -107,12 +107,43 @@ impl DrmNodeId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CompositorQueuePriority {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DrmFormatModifier {
     pub fourcc: u32,
     pub modifier: u64,
     pub sampleable: bool,
     pub renderable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CaptureFormatModifier {
+    pub fourcc: u32,
+    pub modifier: u64,
+    pub sampleable: bool,
+    pub renderable: bool,
+    pub storage_writable: bool,
+    pub p010_storage_kind: Option<crate::format_table::P010StorageKind>,
+}
+
+impl From<DrmFormatModifier> for CaptureFormatModifier {
+    fn from(value: DrmFormatModifier) -> Self {
+        Self {
+            fourcc: value.fourcc,
+            modifier: value.modifier,
+            sampleable: value.sampleable,
+            renderable: value.renderable,
+            storage_writable: false,
+            p010_storage_kind: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,6 +157,7 @@ pub struct VulkanHostCapabilities {
     pub supports_explicit_sync: bool,
     pub supports_external_fence_export: bool,
     pub supports_drm_node_match: bool,
+    pub compositor_queue_priority: CompositorQueuePriority,
 }
 
 pub struct VulkanInteropHandles {
@@ -213,6 +245,7 @@ pub struct VulkanHostContext {
     gpu: Option<Gpu>,
     capabilities: VulkanHostCapabilities,
     drm_format_modifiers: Vec<DrmFormatModifier>,
+    capture_format_modifiers: Vec<CaptureFormatModifier>,
     preferred_drm_node: Option<DrmNodeId>,
     forced_lost: AtomicBool,
 }
@@ -312,6 +345,20 @@ impl VulkanHostContext {
     }
 
     #[must_use]
+    pub fn capture_format_modifiers(&self) -> &[CaptureFormatModifier] {
+        &self.capture_format_modifiers
+    }
+
+    #[must_use]
+    pub fn capture_dmabuf_formats_for_size(&self, size: (u32, u32)) -> Vec<CaptureDmabufFormat> {
+        crate::capture_readback::capture_dmabuf_formats_from_storage_modifiers(
+            &self.capture_format_modifiers,
+            self.capabilities.supports_dmabuf_export,
+            Some(size),
+        )
+    }
+
+    #[must_use]
     pub fn query_transfer_features(&self, fourcc: u32, modifier: u64) -> TransferFormatFeatures {
         let Some(interop) = self.interop() else {
             return TransferFormatFeatures::default();
@@ -405,12 +452,14 @@ impl VulkanHostContext {
             supports_explicit_sync: false,
             supports_external_fence_export: false,
             supports_drm_node_match: false,
+            compositor_queue_priority: CompositorQueuePriority::Medium,
         };
         Ok(Self {
             interop: None,
             gpu: Some(gpu),
             capabilities,
             drm_format_modifiers: Vec::new(),
+            capture_format_modifiers: Vec::new(),
             preferred_drm_node: target_node,
             forced_lost: AtomicBool::new(false),
         })
