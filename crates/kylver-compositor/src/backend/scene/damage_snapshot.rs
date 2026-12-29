@@ -245,23 +245,17 @@ fn resolve_window_ssd_chrome<'a>(
     input: &DamageSnapshotInput<'a>,
     win_id: WindowId,
     is_fullscreen: bool,
+    has_deco_plan: bool,
 ) -> (SsdInsets, f32, Option<&'a PendingSsdDraw>) {
     let Some((ssd_spec, pending)) = input.window_ssd_specs.get(&win_id) else {
         return (SsdInsets::ZERO, 0.0, None);
     };
-    let metrics = pending.as_ref().map_or(*input.ssd_metrics, |draw| {
-        super::render_windows::resolve_window_ssd_metrics(*input.ssd_metrics, draw)
-    });
-    let insets = if pending.is_some() {
-        metrics.insets(ssd_spec.style, ssd_spec.state)
-    } else {
-        SsdInsets::ZERO
-    };
-    let radius = if is_fullscreen {
-        0.0
-    } else {
-        metrics.content_radius(ssd_spec.style, ssd_spec.state)
-    };
+    let (insets, radius) = super::render_windows::resolve_window_ssd_geometry(
+        *input.ssd_metrics,
+        (ssd_spec, pending.as_ref()),
+        is_fullscreen,
+        has_deco_plan,
+    );
     (insets, radius, pending.as_ref())
 }
 
@@ -636,7 +630,7 @@ fn push_single_managed_window_damage(
 ) {
     let deco_plan = input.window_decorations.get(&item.id).copied();
     let (insets, ssd_radius_px, pending_ssd) =
-        resolve_window_ssd_chrome(input, item.id, item.fullscreen);
+        resolve_window_ssd_chrome(input, item.id, item.fullscreen, deco_plan.is_some());
     let snap_pixel_grid = should_snap_window_to_pixel_grid(
         &item.pose,
         PixelSnapFlags {

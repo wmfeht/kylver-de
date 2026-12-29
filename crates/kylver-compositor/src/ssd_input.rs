@@ -449,13 +449,17 @@ fn ssd_window_state_for(state: &KylverState, window_id: WindowId) -> SsdWindowSt
     }
 }
 
+pub(crate) fn legacy_ssd_owns_border(state: &KylverState) -> bool {
+    !state.decoration_registry.is_plugin_loaded()
+}
+
 fn ssd_metrics_for_state(state: &KylverState) -> SsdMetrics {
     let theme = state.theme_store.snapshot();
     let metrics = SsdMetrics::from_tokens(&theme.tokens);
-    if state.decoration_registry.is_plugin_loaded() {
-        metrics.without_border()
-    } else {
+    if legacy_ssd_owns_border(state) {
         metrics
+    } else {
+        metrics.without_border()
     }
 }
 
@@ -467,7 +471,7 @@ fn insets_for_resolved_style(
     let uses_ssd_insets = match style {
         DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => true,
         DecorationStyle::TilingBorder => {
-            state.track_renderer_buffers && !state.decoration_registry.is_plugin_loaded()
+            state.track_renderer_buffers && legacy_ssd_owns_border(state)
         }
         DecorationStyle::None => false,
     };

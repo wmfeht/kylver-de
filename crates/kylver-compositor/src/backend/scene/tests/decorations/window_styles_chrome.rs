@@ -331,6 +331,47 @@ fn floating_window_in_master_layout_honors_window_styles_fire_effect() {
     assert!(deco_ext_ids.contains(&underlay_ext_id));
 }
 
+fn assert_legacy_fallback_without_plan(
+    host: &mut StageBSceneHost,
+    state: &KylverState,
+    prepared: &PreparedFrameScene,
+    win_id: WindowId,
+) {
+    host.window_decorations.remove(&win_id);
+    let theme_rev = host.cached_theme.as_ref().map_or(1, |(rev, _, _)| *rev);
+    let mut fallback_specs = HashMap::new();
+    let item = prepared
+        .ordered_windows
+        .iter()
+        .find(|w| w.id == win_id)
+        .expect("window visible");
+    host.ssd_instance_scratch.clear();
+    host.sync_window_ssd_spec_entry((state, theme_rev), item, &mut fallback_specs);
+    let (fb_spec, fb_pending) = fallback_specs.get(&win_id).expect("fallback spec");
+    let fb_pending = fb_pending.as_ref().expect("fallback draw");
+    assert!(
+        fb_pending.draw_border,
+        "missing decoration plan must fall back to legacy SSD frame border"
+    );
+    assert!(has_full_frame_border_instance(
+        &host.ssd_instance_scratch[fb_pending.start..fb_pending.end],
+        fb_spec.pose.rect
+    ));
+    let (fb_insets, _) = crate::backend::scene::render_windows::resolve_window_ssd_geometry(
+        prepared.colors.ssd_metrics,
+        (fb_spec, Some(fb_pending)),
+        false,
+        false,
+    );
+    assert_eq!(
+        fb_insets,
+        prepared
+            .colors
+            .ssd_metrics
+            .insets(fb_spec.style, fb_spec.state)
+    );
+}
+
 #[test]
 fn tab_strip_and_legacy_fallback_without_deco_plan_behave_cleanly() {
     let _gpu = scene_gpu_guard();
@@ -374,26 +415,157 @@ fn tab_strip_and_legacy_fallback_without_deco_plan_behave_cleanly() {
     let ext_id = overlay_ext_id(&host, w2).expect("decoration overlay for TabStrip window");
     assert!(deco_ext_ids.contains(&ext_id));
 
-    // Legacy fallback: when no decoration plan exists for a window, sync_window_ssd_spec_entry
-    // restores draw_border = true so the legacy uniform frame border is preserved.
-    host.window_decorations.remove(&w2);
-    let theme_rev = host.cached_theme.as_ref().map_or(1, |(rev, _, _)| *rev);
-    let mut fallback_specs = HashMap::new();
-    let item = prepared
-        .ordered_windows
-        .iter()
-        .find(|w| w.id == w2)
-        .expect("w2 visible");
-    host.ssd_instance_scratch.clear();
-    host.sync_window_ssd_spec_entry((&state, theme_rev), item, &mut fallback_specs);
-    let (fb_spec, fb_pending) = fallback_specs.get(&w2).expect("fallback spec");
-    let fb_pending = fb_pending.as_ref().expect("fallback draw");
-    assert!(
-        fb_pending.draw_border,
-        "missing decoration plan must fall back to legacy SSD frame border"
+    assert_legacy_fallback_without_plan(&mut host, &state, &prepared, w2);
+}
+
+#[test]
+fn floating_titlebar_inside_placement_paints_overlay_without_legacy_border() {
+    let _gpu = scene_gpu_guard();
+    let Some((mut panel_host, mut host)) = init_headless_host_pair() else {
+        return;
+    };
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = make_styled_layout_state(
+        &display,
+        "kylver-floating-inside-border",
+        "kylver.floating",
+        border_override(
+            BorderEdges::All,
+            BorderEffect::Solid,
+            BorderPlacement::Inside,
+        ),
     );
-    assert!(has_full_frame_border_instance(
-        &host.ssd_instance_scratch[fb_pending.start..fb_pending.end],
-        fb_spec.pose.rect
+    let (_pair, _w1, w2) = spawn_two_shm_windows(&mut display, &mut state);
+    settle_16ms(&mut state, 200);
+
+    let (prepared, ssd_draws, _, deco_ext_ids) =
+        prepare_and_emit_window_items(&mut host, &mut state, &mut panel_host);
+    let (spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
+    let pending = pending.as_ref().expect("floating chrome");
+    assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
+    assert!(!pending.draw_border);
+    assert!(!has_full_frame_border_instance(
+        &prepared.ssd_instances[pending.start..pending.end],
+        spec.pose.rect
     ));
+    assert!(ssd_draws.iter().any(|&(id, _)| id == w2.0));
+    let ext_id = overlay_ext_id(&host, w2).expect("inside border overlay");
+    assert!(deco_ext_ids.contains(&ext_id));
+
+    let (_, overlay_surf) = host.window_decoration_surface_ids(w2);
+    let texture = host
+        .decoration_host
+        .sampleable_view(overlay_surf.expect("overlay surf"))
+        .expect("overlay view")
+        .texture();
+    let pixels = readback_texture_rgba(
+        panel_host.context(),
+        texture,
+        texture.width(),
+        texture.height(),
+    )
+    .expect("readback");
+    let (w, h) = (texture.width() as usize, texture.height() as usize);
+    let (rgba, _) = pixels.as_chunks::<4>();
+    let top_peak = rgba
+        .iter()
+        .skip(w / 2)
+        .step_by(w)
+        .take(h / 2)
+        .max_by_key(|p| p[3])
+        .copied()
+        .expect("top edge sample");
+    assert!(
+        top_peak[3] > 200 && top_peak[0] > 180,
+        "inside border must paint crimson top edge, got {top_peak:?}"
+    );
+}
+
+#[test]
+fn unloaded_decoration_plugin_keeps_ssd_input_and_scene_in_legacy_mode() {
+    let _gpu = scene_gpu_guard();
+    let Some((mut panel_host, mut host)) = init_headless_host_pair() else {
+        return;
+    };
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = make_styled_layout_state(
+        &display,
+        "kylver-floating-no-plugin-legacy",
+        "kylver.floating",
+        border_override(
+            BorderEdges::All,
+            BorderEffect::Solid,
+            BorderPlacement::Outside,
+        ),
+    );
+    state.decoration_registry = kylver_luau::DecorationPluginRegistry::discover(Vec::new(), None);
+    let (_pair, _w1, w2) = spawn_two_shm_windows(&mut display, &mut state);
+    settle_16ms(&mut state, 200);
+
+    let (prepared, ssd_draws, _, deco_ext_ids) =
+        prepare_and_emit_window_items(&mut host, &mut state, &mut panel_host);
+    assert!(crate::ssd_input::legacy_ssd_owns_border(&state));
+    let (spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
+    let pending = pending.as_ref().expect("legacy floating chrome");
+    assert!(pending.draw_border);
+    assert!(has_full_frame_border_instance(
+        &prepared.ssd_instances[pending.start..pending.end],
+        spec.pose.rect
+    ));
+    assert!(ssd_draws.iter().any(|&(id, _)| id == w2.0));
+
+    // Even if `builtin_default()` populated `window_decorations`, legacy mode suppresses overlay.
+    if let Some(ext_id) = overlay_ext_id(&host, w2) {
+        assert!(!deco_ext_ids.contains(&ext_id));
+    }
+
+    let policy = kylver_ssd::SsdNegotiationPolicy::default();
+    let input_insets = crate::ssd_input::desired_window_content_insets(&state, w2, policy);
+    let (render_insets, _) = crate::backend::scene::render_windows::resolve_window_ssd_geometry(
+        prepared.colors.ssd_metrics,
+        (spec, Some(pending)),
+        false,
+        host.window_decorations.contains_key(&w2),
+    );
+    assert_eq!(input_insets, render_insets);
+    let bw = prepared.colors.ssd_metrics.border_width(spec.state);
+    assert_eq!(input_insets.left, bw);
+
+    let layout = kylver_ssd::compute_titlebar_layout(
+        spec.pose.rect.width,
+        spec.state,
+        &prepared.colors.ssd_metrics,
+    );
+    let close = layout.close_button.expect("legacy close button");
+    let hit = crate::ssd_input::hit_test_windows_ssd(
+        &state,
+        spec.pose.rect.x + close.x + close.width * 0.5,
+        spec.pose.rect.y + close.y + close.height * 0.5,
+    );
+    assert_eq!(hit, Some((w2, kylver_ssd::SsdHitZone::ButtonClose)));
+}
+
+#[test]
+fn tiling_border_with_deco_plan_uses_deco_radius_not_ssd_content_radius() {
+    let tokens = kylver_tokens::SemanticTokens::dark_default();
+    let metrics = kylver_ssd::SsdMetrics::from_tokens(&tokens);
+    let spec = kylver_ssd::SsdWindowSpec {
+        window_id: WindowId(77),
+        title: "Tiled".to_owned(),
+        app_id: "foot".to_owned(),
+        style: DecorationStyle::TilingBorder,
+        state: kylver_ssd::SsdWindowState::Focused,
+        is_floating: false,
+        is_maximized: false,
+        pose: WindowPose::default(),
+        tabs: Vec::new(),
+        hovered_zone: None,
+    };
+    let (insets, radius) = crate::backend::scene::render_windows::resolve_window_ssd_geometry(
+        metrics,
+        (&spec, None),
+        false,
+        true,
+    );
+    assert_eq!((insets, radius), (kylver_ssd::SsdInsets::ZERO, 0.0));
 }

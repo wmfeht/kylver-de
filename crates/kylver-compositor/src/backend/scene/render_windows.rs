@@ -94,23 +94,17 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         &self,
         win_id: WindowId,
         is_fullscreen: bool,
+        has_deco_plan: bool,
     ) -> (SsdInsets, f32, Option<&'s PendingSsdDraw>) {
         let Some((spec, pending)) = self.window_ssd_specs.get(&win_id) else {
             return (SsdInsets::ZERO, 0.0, None);
         };
-        let metrics = pending.as_ref().map_or(self.ssd_metrics, |draw| {
-            resolve_window_ssd_metrics(self.ssd_metrics, draw)
-        });
-        let insets = if pending.is_some() {
-            metrics.insets(spec.style, spec.state)
-        } else {
-            SsdInsets::ZERO
-        };
-        let radius = if is_fullscreen {
-            0.0
-        } else {
-            metrics.content_radius(spec.style, spec.state)
-        };
+        let (insets, radius) = resolve_window_ssd_geometry(
+            self.ssd_metrics,
+            (spec, pending.as_ref()),
+            is_fullscreen,
+            has_deco_plan,
+        );
         (insets, radius, pending.as_ref())
     }
 
@@ -119,7 +113,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         item: &OrderedVisibleWindow,
     ) -> Option<WindowGeometryPrep<'s>> {
         let deco_plan = self.window_decorations.get(&item.id).copied();
-        let (insets, ssd_radius_px, pending_ssd) = self.resolve_ssd_info(item.id, item.fullscreen);
+        let (insets, ssd_radius_px, pending_ssd) =
+            self.resolve_ssd_info(item.id, item.fullscreen, deco_plan.is_some());
         let snap_pixel_grid = should_snap_window_to_pixel_grid(
             &item.pose,
             PixelSnapFlags {
@@ -495,7 +490,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 ),
             }));
         }
-        if let Some(plan) = prep.deco_plan {
+        let legacy_draws_border = prep.pending_ssd.is_some_and(|ssd| ssd.draw_border);
+        if !legacy_draws_border && let Some(plan) = prep.deco_plan {
             self.push_window_deco_pass(
                 items,
                 plan.overlay,
@@ -895,6 +891,32 @@ pub(super) fn resolve_window_ssd_metrics(base: SsdMetrics, pending: &PendingSsdD
     } else {
         base.without_border()
     }
+}
+
+pub(super) fn resolve_window_ssd_geometry(
+    base_metrics: SsdMetrics,
+    entry: (&SsdWindowSpec, Option<&PendingSsdDraw>),
+    is_fullscreen: bool,
+    has_deco_plan: bool,
+) -> (SsdInsets, f32) {
+    let (spec, pending) = entry;
+    let metrics = pending.map_or(base_metrics, |draw| {
+        resolve_window_ssd_metrics(base_metrics, draw)
+    });
+    let insets = if pending.is_some() {
+        metrics.insets(spec.style, spec.state)
+    } else {
+        SsdInsets::ZERO
+    };
+    let deco_owns_tiling_radius = spec.style == kylver_core::DecorationStyle::TilingBorder
+        && has_deco_plan
+        && pending.is_none();
+    let radius = if is_fullscreen || deco_owns_tiling_radius {
+        0.0
+    } else {
+        metrics.content_radius(spec.style, spec.state)
+    };
+    (insets, radius)
 }
 
 pub(super) fn project_popup_origin(
