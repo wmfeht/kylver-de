@@ -8,11 +8,11 @@ use std::process::Command;
 use anyhow::Result;
 use tempfile::TempDir;
 use xtask::fs_ops::{MODE_DATA_FILE, MODE_EXECUTABLE};
-use xtask::runner::{BuildRunner, CommandOutcome, SystemctlRunner};
+use xtask::runner::{BuildRunner, CommandOutcome, ControlRunner, SystemctlRunner};
 use xtask::{
-    ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, BINARIES, EnvPaths, InstallArgs, REQUIRED_ARCH_DEPENDS,
-    TaskContext, VerifyArchPkgArgs, VerifyStagingArgs, run_install, run_verify_arch_pkg,
-    run_verify_staging,
+    ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, BINARIES, BuildProfile, EnvPaths, InstallArgs,
+    REQUIRED_ARCH_DEPENDS, TaskContext, VerifyArchPkgArgs, VerifyStagingArgs, run_install,
+    run_verify_arch_pkg, run_verify_staging,
 };
 
 fn repo_root() -> PathBuf {
@@ -44,8 +44,22 @@ impl SystemctlRunner for NoopSystemctl {
 struct NoopBuilder;
 
 impl BuildRunner for NoopBuilder {
-    fn build_release(&mut self, _repo_root: &Path, _packages: &[&str]) -> Result<()> {
+    fn build(
+        &mut self,
+        _repo_root: &Path,
+        _profile: BuildProfile,
+        _packages: &[&str],
+    ) -> Result<()> {
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct NoopControl;
+
+impl ControlRunner for NoopControl {
+    fn run_kylverctl(&mut self, _args: &[&str]) -> Result<CommandOutcome> {
+        Ok(CommandOutcome::ok())
     }
 }
 
@@ -79,26 +93,25 @@ impl StagingFixture {
         let env_paths = EnvPaths::default();
         let mut systemctl = NoopSystemctl;
         let mut builder = NoopBuilder;
+        let mut control = NoopControl;
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut ctx = TaskContext {
             env_paths: &env_paths,
             systemctl: &mut systemctl,
             builder: &mut builder,
+            control: &mut control,
             stdout: &mut stdout,
             stderr: &mut stderr,
         };
 
         let install_args = InstallArgs {
-            local: false,
             destdir: Some(destdir.clone()),
             prefix: Some(PathBuf::from(prefix)),
-            dry_run: false,
             skip_build: true,
-            bin_dir: None,
-            enable_systemd: false,
             source_bin_dir: Some(source_bin_dir),
             repo_root: Some(repo_root()),
+            ..InstallArgs::default()
         };
 
         run_install(&install_args, &mut ctx).expect("stage valid FHS tree");

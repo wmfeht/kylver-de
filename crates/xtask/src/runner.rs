@@ -63,31 +63,65 @@ impl SystemctlRunner for ProcessSystemctlRunner {
     }
 }
 
+use crate::components::BuildProfile;
+
 pub trait BuildRunner {
-    fn build_release(&mut self, repo_root: &Path, packages: &[&str]) -> Result<()>;
+    fn build(&mut self, repo_root: &Path, profile: BuildProfile, packages: &[&str]) -> Result<()>;
 }
 
 #[derive(Debug, Default)]
 pub struct CargoBuildRunner;
 
 impl BuildRunner for CargoBuildRunner {
-    fn build_release(&mut self, repo_root: &Path, packages: &[&str]) -> Result<()> {
+    fn build(&mut self, repo_root: &Path, profile: BuildProfile, packages: &[&str]) -> Result<()> {
         let mut cmd = Command::new("cargo");
-        cmd.current_dir(repo_root).arg("build").arg("--release");
+        cmd.current_dir(repo_root)
+            .arg("build")
+            .args(profile.cargo_args());
         for pkg in packages {
             cmd.arg("-p").arg(pkg);
         }
+        let label = profile.cargo_command_label();
         let status = cmd
             .status()
-            .with_context(|| format!("spawn `cargo build --release` in {}", repo_root.display()))?;
+            .with_context(|| format!("spawn `{label}` in {}", repo_root.display()))?;
         if !status.success() {
             bail!(
-                "`cargo build --release` exited with status {}",
+                "`{label}` exited with status {}",
                 status
                     .code()
                     .map_or_else(|| "signal".to_owned(), |code| code.to_string())
             );
         }
         Ok(())
+    }
+}
+
+pub trait ControlRunner {
+    fn run_kylverctl(&mut self, args: &[&str]) -> Result<CommandOutcome>;
+}
+
+#[derive(Debug, Default)]
+pub struct ProcessControlRunner;
+
+impl ControlRunner for ProcessControlRunner {
+    fn run_kylverctl(&mut self, args: &[&str]) -> Result<CommandOutcome> {
+        let output = match Command::new("kylverctl").args(args).output() {
+            Ok(output) => output,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Ok(CommandOutcome::failed(
+                    "`kylverctl` executable not found on PATH",
+                ));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("spawn `kylverctl {}`", args.join(" ")));
+            }
+        };
+
+        Ok(CommandOutcome {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }

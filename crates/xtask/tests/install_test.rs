@@ -43,15 +43,13 @@ fn dry_run_install_and_uninstall_make_zero_fs_changes_and_zero_systemctl_calls()
 
     // 2. Destdir install --dry-run
     let destdir_args = InstallArgs {
-        local: false,
         destdir: Some(sb.root.join("pkgdir")),
         prefix: Some(PathBuf::from("/usr")),
         dry_run: true,
         skip_build: true,
-        bin_dir: None,
-        enable_systemd: false,
         source_bin_dir: Some(sb.source_bin_dir.clone()),
         repo_root: Some(repo_root()),
+        ..InstallArgs::default()
     };
     let (stdout, stderr) = sb
         .run_install_captured(&destdir_args, &mut systemctl, &mut builder)
@@ -210,15 +208,12 @@ fn destdir_packaging_installs_exact_fhs_tree_without_touching_systemd_or_leaking
     let mut builder = RecordingBuilder::default();
 
     let args = InstallArgs {
-        local: false,
         destdir: Some(pkgdir.clone()),
         prefix: Some(PathBuf::from("/usr")),
-        dry_run: false,
         skip_build: true,
-        bin_dir: None,
-        enable_systemd: false,
         source_bin_dir: Some(sb.source_bin_dir.clone()),
         repo_root: Some(repo_root()),
+        ..InstallArgs::default()
     };
 
     let (_stdout, stderr) = sb
@@ -415,7 +410,9 @@ fn arch_pkgbuild_and_mise_tasks_match_packaging_contract() {
         &pkgbuild,
         &[
             "-p xtask",
-            "release/xtask",
+            "--profile dev",
+            "debug/xtask",
+            "KYLVER_CARGO_PROFILE",
             "verify-staging",
             "--destdir \"$pkgdir\"",
             "--prefix /usr",
@@ -432,6 +429,7 @@ fn arch_pkgbuild_and_mise_tasks_match_packaging_contract() {
             "[tasks.install-destdir]",
             "[tasks.\"pkg:arch:stage\"]",
             "[tasks.\"pkg:arch\"]",
+            "[tasks.\"pkg:arch:fast\"]",
             "[tasks.\"pkg:arch:container\"]",
             "[tasks.\"pkg:arch:verify\"]",
         ],

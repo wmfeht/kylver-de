@@ -6,9 +6,10 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use xtask::runner::{BuildRunner, CommandOutcome, SystemctlRunner};
+use xtask::runner::{BuildRunner, CommandOutcome, ControlRunner, SystemctlRunner};
 use xtask::{
-    BINARIES, EnvPaths, InstallArgs, TaskContext, UninstallArgs, run_install, run_uninstall,
+    BINARIES, BuildProfile, EnvPaths, InstallArgs, TaskContext, UninstallArgs, run_install,
+    run_uninstall,
 };
 
 pub(crate) fn write_file(path: &Path, content: &str) {
@@ -27,7 +28,7 @@ pub(crate) fn write_executable(path: &Path, content: &str) {
 #[derive(Default)]
 pub(crate) struct RecordingSystemctl {
     pub(crate) calls: Vec<Vec<String>>,
-    fail_on_subcommand: Option<String>,
+    pub(crate) fail_on_subcommand: Option<String>,
 }
 
 impl SystemctlRunner for RecordingSystemctl {
@@ -48,14 +49,29 @@ impl SystemctlRunner for RecordingSystemctl {
 
 #[derive(Default)]
 pub(crate) struct RecordingBuilder {
-    pub(crate) calls: Vec<Vec<String>>,
+    pub(crate) calls: Vec<(BuildProfile, Vec<String>)>,
 }
 
 impl BuildRunner for RecordingBuilder {
-    fn build_release(&mut self, _repo_root: &Path, packages: &[&str]) -> Result<()> {
-        self.calls
-            .push(packages.iter().map(|pkg| (*pkg).to_owned()).collect());
+    fn build(&mut self, _repo_root: &Path, profile: BuildProfile, packages: &[&str]) -> Result<()> {
+        self.calls.push((
+            profile,
+            packages.iter().map(|pkg| (*pkg).to_owned()).collect(),
+        ));
         Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RecordingControl {
+    pub(crate) calls: Vec<Vec<String>>,
+}
+
+impl ControlRunner for RecordingControl {
+    fn run_kylverctl(&mut self, args: &[&str]) -> Result<CommandOutcome> {
+        self.calls
+            .push(args.iter().map(|arg| (*arg).to_owned()).collect());
+        Ok(CommandOutcome::ok())
     }
 }
 
@@ -83,7 +99,7 @@ impl Sandbox {
         let config_home = root.join("config");
         let data_home = root.join(data_dir_name);
         let target_dir = root.join("target");
-        let source_bin_dir = target_dir.join("release");
+        let source_bin_dir = target_dir.join("release-fast");
 
         for dir in [&home, &bin_dir, &config_home, &data_home, &source_bin_dir] {
             fs::create_dir_all(dir).expect("create sandbox directory");
@@ -100,6 +116,14 @@ impl Sandbox {
             source_bin_dir,
         };
         sb.seed_dummy_binaries("v1");
+        let release_bin_dir = sb.target_dir.join("release");
+        fs::create_dir_all(&release_bin_dir).expect("create release bin dir");
+        for bin in BINARIES {
+            write_executable(
+                &release_bin_dir.join(bin),
+                &format!("#!/usr/bin/env bash\necho '{bin} v1'\n"),
+            );
+        }
         sb
     }
 
@@ -125,23 +149,17 @@ impl Sandbox {
     pub(crate) fn local_install_args(&self) -> InstallArgs {
         InstallArgs {
             local: true,
-            destdir: None,
-            prefix: None,
-            dry_run: false,
             skip_build: true,
-            bin_dir: None,
-            enable_systemd: false,
             source_bin_dir: Some(self.source_bin_dir.clone()),
             repo_root: Some(repo_root()),
+            ..InstallArgs::default()
         }
     }
 
     pub(crate) fn local_uninstall_args(&self) -> UninstallArgs {
         UninstallArgs {
             local: true,
-            dry_run: false,
-            purge_config: false,
-            bin_dir: None,
+            ..UninstallArgs::default()
         }
     }
 
@@ -151,13 +169,28 @@ impl Sandbox {
         systemctl: &mut RecordingSystemctl,
         builder: &mut RecordingBuilder,
     ) -> Result<(String, String)> {
-        self.capture(systemctl, builder, |ctx| run_install(args, ctx))
+        let mut control = RecordingControl::default();
+        self.run_install_with_runners(
+            args,
+            TestRunners {
+                systemctl,
+                builder,
+                control: &mut control,
+            },
+        )
+    }
+
+    pub(crate) fn run_install_with_runners(
+        &self,
+        args: &InstallArgs,
+        runners: TestRunners<'_>,
+    ) -> Result<(String, String)> {
+        self.capture(runners, |ctx| run_install(args, ctx))
     }
 
     fn capture(
         &self,
-        systemctl: &mut RecordingSystemctl,
-        builder: &mut RecordingBuilder,
+        runners: TestRunners<'_>,
         run: impl FnOnce(&mut TaskContext<'_>) -> Result<()>,
     ) -> Result<(String, String)> {
         let env_paths = self.env_paths();
@@ -165,8 +198,9 @@ impl Sandbox {
         let mut stderr = Vec::new();
         let mut ctx = TaskContext {
             env_paths: &env_paths,
-            systemctl,
-            builder,
+            systemctl: runners.systemctl,
+            builder: runners.builder,
+            control: runners.control,
             stdout: &mut stdout,
             stderr: &mut stderr,
         };
@@ -182,9 +216,32 @@ impl Sandbox {
         args: &UninstallArgs,
         systemctl: &mut RecordingSystemctl,
     ) -> Result<(String, String)> {
-        let mut builder = RecordingBuilder::default();
-        self.capture(systemctl, &mut builder, |ctx| run_uninstall(args, ctx))
+        let mut control = RecordingControl::default();
+        self.run_uninstall_with_control(args, systemctl, &mut control)
     }
+
+    pub(crate) fn run_uninstall_with_control(
+        &self,
+        args: &UninstallArgs,
+        systemctl: &mut RecordingSystemctl,
+        control: &mut RecordingControl,
+    ) -> Result<(String, String)> {
+        let mut builder = RecordingBuilder::default();
+        self.capture(
+            TestRunners {
+                systemctl,
+                builder: &mut builder,
+                control,
+            },
+            |ctx| run_uninstall(args, ctx),
+        )
+    }
+}
+
+pub(crate) struct TestRunners<'a> {
+    pub(crate) systemctl: &'a mut RecordingSystemctl,
+    pub(crate) builder: &'a mut RecordingBuilder,
+    pub(crate) control: &'a mut RecordingControl,
 }
 
 pub(crate) fn seed_unmanaged(sb: &Sandbox, unit_dir: &Path) -> impl Fn() + use<> {

@@ -9,14 +9,16 @@ use std::process::Command;
 use anyhow::Result;
 use tempfile::TempDir;
 use xtask::fs_ops::{MODE_DATA_FILE, MODE_EXECUTABLE};
-use xtask::runner::{BuildRunner, CommandOutcome, SystemctlRunner};
+use xtask::runner::{BuildRunner, CommandOutcome, ControlRunner, SystemctlRunner};
 use xtask::{
     ARCH_DEPENDS, ARCH_INSTALL_SCRIPTLET, ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, ArchPackageSpec,
-    ArchSourceMode, ArchToolRunner, BINARIES, EnvPaths, InstallArgs, PkgArchArgs,
+    ArchSourceMode, ArchToolRunner, BINARIES, BuildProfile, EnvPaths, InstallArgs, PkgArchArgs,
     REQUIRED_ARCH_DEPENDS, TaskContext, derive_arch_pkgver, read_workspace_version, run_install,
     run_pkg_arch_with_runner, sha256_file,
 };
 
+#[path = "arch_pkg_test/fast.rs"]
+mod fast;
 #[path = "arch_pkg_test/scripts.rs"]
 mod scripts;
 
@@ -123,8 +125,22 @@ impl SystemctlRunner for NoopSystemctl {
 struct NoopBuilder;
 
 impl BuildRunner for NoopBuilder {
-    fn build_release(&mut self, _repo_root: &Path, _packages: &[&str]) -> Result<()> {
+    fn build(
+        &mut self,
+        _repo_root: &Path,
+        _profile: BuildProfile,
+        _packages: &[&str],
+    ) -> Result<()> {
         Ok(())
+    }
+}
+
+#[derive(Default)]
+struct NoopControl;
+
+impl ControlRunner for NoopControl {
+    fn run_kylverctl(&mut self, _args: &[&str]) -> Result<CommandOutcome> {
+        Ok(CommandOutcome::ok())
     }
 }
 
@@ -202,27 +218,26 @@ fn stage_synthetic_tree(source_bin_dir: PathBuf, stage_dir: &Path) {
     let env_paths = EnvPaths::default();
     let mut systemctl = NoopSystemctl;
     let mut builder = NoopBuilder;
+    let mut control = NoopControl;
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
     let mut ctx = TaskContext {
         env_paths: &env_paths,
         systemctl: &mut systemctl,
         builder: &mut builder,
+        control: &mut control,
         stdout: &mut stdout,
         stderr: &mut stderr,
     };
 
     run_install(
         &InstallArgs {
-            local: false,
             destdir: Some(stage_dir.to_owned()),
             prefix: Some(PathBuf::from("/usr")),
-            dry_run: false,
             skip_build: true,
-            bin_dir: None,
-            enable_systemd: false,
             source_bin_dir: Some(source_bin_dir),
             repo_root: Some(repo_root()),
+            ..InstallArgs::default()
         },
         &mut ctx,
     )
@@ -232,16 +247,31 @@ fn stage_synthetic_tree(source_bin_dir: PathBuf, stage_dir: &Path) {
 #[derive(Default)]
 struct RecordingArchRunner {
     makepkg_calls: Vec<(PathBuf, Vec<String>)>,
+    makepkg_envs: Vec<Vec<(String, Option<String>)>>,
     repo_add_calls: Vec<(PathBuf, Vec<PathBuf>)>,
     emit_pkg_spec: Option<(String, u32, bool)>,
 }
 
 impl ArchToolRunner for RecordingArchRunner {
     fn run_makepkg(&mut self, work_dir: &Path, args: &[&str]) -> Result<()> {
+        self.run_makepkg_with_env(work_dir, args, &[])
+    }
+
+    fn run_makepkg_with_env(
+        &mut self,
+        work_dir: &Path,
+        args: &[&str],
+        env: &[(&str, Option<&str>)],
+    ) -> Result<()> {
         self.makepkg_calls.push((
             work_dir.to_path_buf(),
             args.iter().map(|arg| (*arg).to_owned()).collect(),
         ));
+        self.makepkg_envs.push(
+            env.iter()
+                .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
+                .collect(),
+        );
         if let Some((pkgver, pkgrel, include_install)) = &self.emit_pkg_spec {
             let pkg_path = work_dir.join(format!(
                 "{ARCH_PKGNAME}-{pkgver}-{pkgrel}-x86_64.pkg.tar.gz"
@@ -386,6 +416,7 @@ fn pkg_arch_dry_run_performs_zero_filesystem_mutations_or_tool_calls() {
         nocheck: true,
         cleanbuild: true,
         syncdeps: true,
+        fast: false,
         repo_name: Some("kylver-local".to_owned()),
         dry_run: true,
         repo_root: Some(repo_root()),
@@ -491,6 +522,7 @@ fn stage_args(root: PathBuf, out_dir: &Path) -> PkgArchArgs {
         nocheck: false,
         cleanbuild: false,
         syncdeps: false,
+        fast: false,
         repo_name: None,
         dry_run: false,
         repo_root: Some(root),

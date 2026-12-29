@@ -145,6 +145,14 @@ impl ArchPackageSpec {
         }))
     }
 
+    #[must_use]
+    pub fn with_fast_options(mut self) -> Self {
+        if !self.options.iter().any(|opt| opt == "!debug") {
+            self.options.push("!debug".to_owned());
+        }
+        self
+    }
+
     fn from_source(source: PackageSource) -> Self {
         Self {
             pkgname: ARCH_PKGNAME.to_owned(),
@@ -232,7 +240,8 @@ const PKGBUILD_FUNCTIONS: &str = r#"
 # binaries. After each successful build, record every source file's hash; before the next one,
 # give the files that changed since a fresh mtime so cargo rebuilds exactly those crates.
 _kylver_source_stamp() {
-  printf '%s/.kylver-source-sha256' "${CARGO_TARGET_DIR:-target}"
+  local profile="${KYLVER_CARGO_PROFILE:-release}"
+  printf '%s/.kylver-source-sha256.%s' "${CARGO_TARGET_DIR:-target}" "$profile"
 }
 
 _kylver_source_hashes() {
@@ -286,14 +295,15 @@ build() {
     export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
   fi
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-  cargo build --release --locked --offline \
+  local profile="${KYLVER_CARGO_PROFILE:-release}"
+  cargo build --profile "$profile" --locked --offline \
     -p kylver \
     -p kylver-broker \
     -p kylver-portal \
     -p kylver-shell \
     -p kylver-settings \
-    -p kylverctl \
-    -p xtask
+    -p kylverctl
+  cargo build --profile dev --locked --offline -p xtask
   _kylver_record_source_hashes
 }
 
@@ -331,7 +341,7 @@ check() {
     XDG_DATA_HOME="$tmp_xdg/data" \
     XDG_CACHE_HOME="$tmp_xdg/cache" \
     XDG_STATE_HOME="$tmp_xdg/state" \
-    cargo test --release --locked --offline \
+    cargo test --profile "${KYLVER_CARGO_PROFILE:-release}" --locked --offline \
       -p xtask \
       -p kylver-protocol \
       -p kylver-tokens || rc=$?
@@ -342,12 +352,15 @@ check() {
 package() {
   cd "$pkgname-$pkgver"
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
-  local xtask_bin="$CARGO_TARGET_DIR/release/xtask"
+  local profile="${KYLVER_CARGO_PROFILE:-release}"
+  local bin_subdir="$profile"
+  [[ "$profile" == "dev" ]] && bin_subdir="debug"
+  local xtask_bin="$CARGO_TARGET_DIR/debug/xtask"
   "$xtask_bin" install \
     --destdir "$pkgdir" \
     --prefix /usr \
     --skip-build \
-    --source-bin-dir "$CARGO_TARGET_DIR/release" \
+    --source-bin-dir "$CARGO_TARGET_DIR/$bin_subdir" \
     --repo-root "$PWD"
   "$xtask_bin" verify-staging \
     --destdir "$pkgdir" \

@@ -418,7 +418,7 @@ pub(crate) fn install_preview(stdout: &str) {
         stdout,
         &[
             "[dry-run]",
-            "cargo build --release",
+            "cargo build --profile release-fast",
             "kylver-portal",
             "input.toml",
             "xdg-desktop-portal-kylver.service",
