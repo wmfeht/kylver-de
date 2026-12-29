@@ -27,7 +27,7 @@ pub use policy::{
     DEFAULT_UNFOCUSED_BORDER_PX, SsdInsets, SsdMetrics, SsdNegotiationMode, SsdNegotiationPolicy,
     SsdTabItem, SsdWindowSpec, SsdWindowState, compute_ssd_insets, negotiate_decoration_style,
 };
-pub use renderer::{SsdFrameOutput, SsdSceneBuilder};
+pub use renderer::{SsdFrameOutput, SsdSceneBuilder, SsdSyncOptions};
 
 use std::collections::{HashMap, HashSet};
 

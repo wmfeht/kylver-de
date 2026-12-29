@@ -320,6 +320,7 @@ pub(super) struct PendingSsdDraw {
     pub(super) start: usize,
     pub(super) end: usize,
     pub(super) content_revision: u64,
+    pub(super) draw_border: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

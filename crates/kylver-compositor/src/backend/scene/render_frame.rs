@@ -221,7 +221,7 @@ pub(super) fn select_partial_render_rects(
         .flatten()
 }
 
-fn build_overview_emit_ctx<'a>(
+pub(super) fn build_overview_emit_ctx<'a>(
     host: &'a StageBSceneHost,
     state: &'a KylverState,
     prepared: &'a PreparedFrameScene,
@@ -274,7 +274,7 @@ fn build_overview_emit_ctx<'a>(
     }
 }
 
-fn build_window_emit_ctx<'a, 's>(
+pub(super) fn build_window_emit_ctx<'a, 's>(
     host: &'s StageBSceneHost,
     state_and_panels: (&'s KylverState, &'s MemfdPanelHost),
     prepared: &'a PreparedFrameScene,
@@ -368,7 +368,7 @@ impl StageBSceneHost {
         );
     }
 
-    fn build_panel_layer_plan_ctx<'a>(
+    pub(super) fn build_panel_layer_plan_ctx<'a>(
         &'a self,
         panel_host_ref: &'a MemfdPanelHost,
         prepared: &'a PreparedFrameScene,

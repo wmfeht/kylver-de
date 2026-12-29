@@ -473,7 +473,10 @@ impl ResizeBands {
             };
             Self {
                 side,
-                // Keep the top grab band strictly above titlebar buttons & tab pills.
+                // Keep the top grab band strictly above titlebar buttons & tab pills. When
+                // borderless (`bw == 0.0`), tab pills start at `y = tab_strip_pad_y` (2.0 px)
+                // and 32x32 tab close buttons start at `y = 3.0 px`, so raising this band would
+                // clip interactive targets.
                 top,
                 corner_span: (side * 2.0).max(12.0),
             }
@@ -1559,5 +1562,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn borderless_floating_tab_strip_keeps_top_resize_band_clear_of_pills_and_close() {
+        let tokens = SemanticTokens::dark_default();
+        let metrics = SsdMetrics::from_tokens(&tokens).without_border();
+        let mut spec = sample_spec(
+            DecorationStyle::TabStrip,
+            WindowPose {
+                rect: Rect::new(0.0, 0.0, 600.0, 360.0),
+                ..WindowPose::default()
+            },
+        );
+        spec.is_floating = true;
+        spec.tabs = sample_tabs();
+        let slots = compute_tab_strip_layout(spec.pose.rect.width, spec.state, 3, &metrics);
+        let pill = slots[0].rect;
+        let close = slots[0].close_button.expect("tab close");
+        assert_eq!((pill.y, close.y), (2.0, 3.0));
+        assert_hit_probes(
+            &spec,
+            &metrics,
+            &[
+                (
+                    (pill.x + 12.0, 1.5),
+                    SsdHitZone::BorderResize(ResizeEdge::Top),
+                ),
+                ((pill.x + 12.0, pill.y + 0.1), SsdHitZone::TabSelect(0)),
+                ((close.x + 12.0, close.y + 0.1), SsdHitZone::TabClose(0)),
+            ],
+        );
     }
 }

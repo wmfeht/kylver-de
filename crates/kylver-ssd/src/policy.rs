@@ -273,6 +273,17 @@ impl SsdMetrics {
     }
 
     #[must_use]
+    pub const fn without_border(self) -> Self {
+        Self {
+            border_width_unfocused: 0.0,
+            border_width_focused: 0.0,
+            inner_radius_unfocused: self.outer_radius,
+            inner_radius_focused: self.outer_radius,
+            ..self
+        }
+    }
+
+    #[must_use]
     pub const fn border_width(&self, state: SsdWindowState) -> f32 {
         match state {
             SsdWindowState::Normal => self.border_width_unfocused,
@@ -409,41 +420,21 @@ mod tests {
 
         // PreferSsd avoids double titlebars on CSD floating clients while keeping layout borders
         // and container tab strips.
+        let prefer =
+            |style| negotiate_decoration_style(SsdNegotiationMode::PreferSsd, style, true, false);
         assert_eq!(
-            negotiate_decoration_style(
-                SsdNegotiationMode::PreferSsd,
-                DecorationStyle::FloatingTitlebar,
-                true,
-                false
-            ),
-            DecorationStyle::TilingBorder
-        );
-        assert_eq!(
-            negotiate_decoration_style(
-                SsdNegotiationMode::PreferSsd,
-                DecorationStyle::TabStrip,
-                true,
-                false
-            ),
-            DecorationStyle::TabStrip
-        );
-        assert_eq!(
-            negotiate_decoration_style(
-                SsdNegotiationMode::PreferSsd,
+            [
+                prefer(DecorationStyle::FloatingTitlebar),
+                prefer(DecorationStyle::TabStrip),
+                prefer(DecorationStyle::TilingBorder),
+                prefer(DecorationStyle::None),
+            ],
+            [
                 DecorationStyle::TilingBorder,
-                true,
-                false
-            ),
-            DecorationStyle::TilingBorder
-        );
-        assert_eq!(
-            negotiate_decoration_style(
-                SsdNegotiationMode::PreferSsd,
+                DecorationStyle::TabStrip,
+                DecorationStyle::TilingBorder,
                 DecorationStyle::None,
-                true,
-                false
-            ),
-            DecorationStyle::None
+            ]
         );
     }
 
@@ -481,10 +472,15 @@ mod tests {
         // TabStrip: border + tab_strip_height on top, border on left/right/bottom.
         let tab_insets =
             compute_ssd_insets(DecorationStyle::TabStrip, SsdWindowState::Focused, &tokens);
-        assert_eq!(tab_insets.top, 2.0 + metrics.tab_strip_height);
-        assert_eq!(tab_insets.left, 2.0);
-        assert_eq!(tab_insets.right, 2.0);
-        assert_eq!(tab_insets.bottom, 2.0);
+        assert_eq!(
+            tab_insets,
+            SsdInsets {
+                top: 2.0 + metrics.tab_strip_height,
+                left: 2.0,
+                right: 2.0,
+                bottom: 2.0,
+            }
+        );
 
         // FloatingTitlebar: border + titlebar_height on top, border on left/right/bottom.
         let float_insets = compute_ssd_insets(
@@ -492,26 +488,92 @@ mod tests {
             SsdWindowState::Normal,
             &tokens,
         );
-        assert_eq!(float_insets.top, 1.0 + metrics.titlebar_height);
-        assert_eq!(float_insets.left, 1.0);
-        assert_eq!(float_insets.right, 1.0);
-        assert_eq!(float_insets.bottom, 1.0);
-        assert_eq!(float_insets.horizontal(), 2.0);
-        assert_eq!(float_insets.vertical(), 2.0 + metrics.titlebar_height);
+        let expected_float = SsdInsets {
+            top: 1.0 + metrics.titlebar_height,
+            left: 1.0,
+            right: 1.0,
+            bottom: 1.0,
+        };
+        assert_eq!(
+            (
+                float_insets,
+                float_insets.horizontal(),
+                float_insets.vertical()
+            ),
+            (expected_float, 2.0, 2.0 + metrics.titlebar_height)
+        );
+        assert_inset_rect_round_trip(float_insets);
+    }
 
-        // content_rect <-> outer_rect round-trip.
+    fn assert_inset_rect_round_trip(float_insets: SsdInsets) {
         let outer = Rect::new(40.0, 60.0, 800.0, 600.0);
         let content = float_insets.content_rect(outer);
-        assert_eq!(content.x, 41.0);
-        assert_eq!(content.y, 60.0 + float_insets.top);
-        assert_eq!(content.width, 798.0);
-        assert_eq!(content.height, 600.0 - float_insets.top - 1.0);
-        assert_eq!(float_insets.outer_rect(content), outer);
+        assert_eq!(
+            (content, float_insets.outer_rect(content)),
+            (
+                Rect::new(
+                    41.0,
+                    60.0 + float_insets.top,
+                    798.0,
+                    600.0 - float_insets.top - 1.0
+                ),
+                outer,
+            )
+        );
 
-        // Tiny outer rect clamps inner content safely to 0.0 instead of going negative.
         let tiny = float_insets.content_rect(Rect::new(0.0, 0.0, 1.0, 10.0));
-        assert_eq!(tiny.width, 0.0);
-        assert_eq!(tiny.height, 0.0);
+        assert_eq!((tiny.width, tiny.height), (0.0, 0.0));
+    }
+
+    #[test]
+    fn without_border_zeros_borders_and_matches_outer_radius() {
+        let tokens = SemanticTokens::dark_default();
+        let base = SsdMetrics::from_tokens(&tokens);
+        let borderless = base.without_border();
+
+        assert_eq!(
+            (
+                borderless.border_width(SsdWindowState::Normal),
+                borderless.border_width(SsdWindowState::Focused),
+                borderless.titlebar_height,
+                borderless.tab_strip_height,
+                borderless.button_size,
+                borderless.outer_radius,
+                borderless
+                    .content_radius(DecorationStyle::FloatingTitlebar, SsdWindowState::Focused),
+            ),
+            (
+                0.0,
+                0.0,
+                base.titlebar_height,
+                base.tab_strip_height,
+                base.button_size,
+                base.outer_radius,
+                base.outer_radius,
+            )
+        );
+        assert_eq!(
+            (
+                borderless.insets(DecorationStyle::TilingBorder, SsdWindowState::Focused),
+                borderless.insets(DecorationStyle::FloatingTitlebar, SsdWindowState::Focused),
+                borderless.insets(DecorationStyle::TabStrip, SsdWindowState::Normal),
+            ),
+            (
+                SsdInsets::ZERO,
+                SsdInsets {
+                    top: base.titlebar_height,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                },
+                SsdInsets {
+                    top: base.tab_strip_height,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                },
+            )
+        );
     }
 
     #[test]
@@ -519,42 +581,45 @@ mod tests {
         let mut tokens_0 = SemanticTokens::dark_default();
         tokens_0.roundness = SemanticTokens::roundness_from_percent(0);
         let m0 = SsdMetrics::from_tokens(&tokens_0);
-        assert_eq!(m0.outer_radius, 0.0);
-        assert_eq!(m0.inner_radius_unfocused, 0.0);
-        assert_eq!(m0.inner_radius_focused, 0.0);
-        assert_eq!(m0.button_radius, 0.0);
         assert_eq!(
-            m0.content_radius(DecorationStyle::FloatingTitlebar, SsdWindowState::Focused),
-            0.0
+            (
+                m0.outer_radius,
+                m0.inner_radius_unfocused,
+                m0.inner_radius_focused,
+                m0.button_radius,
+                m0.content_radius(DecorationStyle::FloatingTitlebar, SsdWindowState::Focused),
+            ),
+            (0.0, 0.0, 0.0, 0.0, 0.0)
         );
 
         let mut tokens_100 = SemanticTokens::dark_default();
         tokens_100.roundness = SemanticTokens::roundness_from_percent(100);
         let m100 = SsdMetrics::from_tokens(&tokens_100);
-        assert_eq!(m100.outer_radius, 8.0);
-        assert_eq!(m100.inner_radius_unfocused, 7.0);
-        assert_eq!(m100.inner_radius_focused, 6.0);
-        assert_eq!(m100.button_radius, 4.0);
         assert_eq!(
-            m100.content_radius(DecorationStyle::TilingBorder, SsdWindowState::Normal),
-            7.0
-        );
-        assert_eq!(
-            m100.content_radius(DecorationStyle::TilingBorder, SsdWindowState::Focused),
-            6.0
-        );
-        assert_eq!(
-            m100.content_radius(DecorationStyle::None, SsdWindowState::Focused),
-            8.0
+            (
+                m100.outer_radius,
+                m100.inner_radius_unfocused,
+                m100.inner_radius_focused,
+                m100.button_radius,
+                m100.content_radius(DecorationStyle::TilingBorder, SsdWindowState::Normal),
+                m100.content_radius(DecorationStyle::TilingBorder, SsdWindowState::Focused),
+                m100.content_radius(DecorationStyle::None, SsdWindowState::Focused),
+            ),
+            (8.0, 7.0, 6.0, 4.0, 7.0, 6.0, 8.0)
         );
 
         let mut tokens_200 = SemanticTokens::dark_default();
         tokens_200.roundness = SemanticTokens::roundness_from_percent(200);
         let m200 = SsdMetrics::from_tokens(&tokens_200);
-        assert_eq!(m200.outer_radius, 16.0);
-        assert_eq!(m200.inner_radius_unfocused, 15.0);
-        assert_eq!(m200.inner_radius_focused, 14.0);
-        assert_eq!(m200.button_radius, 8.0);
+        assert_eq!(
+            (
+                m200.outer_radius,
+                m200.inner_radius_unfocused,
+                m200.inner_radius_focused,
+                m200.button_radius,
+            ),
+            (16.0, 15.0, 14.0, 8.0)
+        );
     }
 
     fn metric_edge_cases() -> [SemanticTokens; 5] {
@@ -590,61 +655,31 @@ mod tests {
         [default, non_finite, negative, huge, fractional]
     }
 
+    fn metrics_bits(m: &SsdMetrics) -> [u32; 14] {
+        [
+            m.titlebar_height.to_bits(),
+            m.tab_strip_height.to_bits(),
+            m.border_width_unfocused.to_bits(),
+            m.border_width_focused.to_bits(),
+            m.resize_handle_thickness.to_bits(),
+            m.button_size.to_bits(),
+            m.button_gap.to_bits(),
+            m.header_padding_x.to_bits(),
+            m.tab_gap.to_bits(),
+            m.tab_close_size.to_bits(),
+            m.outer_radius.to_bits(),
+            m.inner_radius_unfocused.to_bits(),
+            m.inner_radius_focused.to_bits(),
+            m.button_radius.to_bits(),
+        ]
+    }
+
     #[test]
     fn from_tokens_matches_normalized_bit_for_bit_for_edge_and_non_finite_values() {
         for raw in &metric_edge_cases() {
             let direct = SsdMetrics::from_tokens(raw);
             let normalized = SsdMetrics::from_tokens(&raw.clone().normalized());
-            assert_eq!(
-                direct.titlebar_height.to_bits(),
-                normalized.titlebar_height.to_bits()
-            );
-            assert_eq!(
-                direct.tab_strip_height.to_bits(),
-                normalized.tab_strip_height.to_bits()
-            );
-            assert_eq!(
-                direct.border_width_unfocused.to_bits(),
-                normalized.border_width_unfocused.to_bits()
-            );
-            assert_eq!(
-                direct.border_width_focused.to_bits(),
-                normalized.border_width_focused.to_bits()
-            );
-            assert_eq!(
-                direct.resize_handle_thickness.to_bits(),
-                normalized.resize_handle_thickness.to_bits()
-            );
-            assert_eq!(
-                direct.button_size.to_bits(),
-                normalized.button_size.to_bits()
-            );
-            assert_eq!(direct.button_gap.to_bits(), normalized.button_gap.to_bits());
-            assert_eq!(
-                direct.header_padding_x.to_bits(),
-                normalized.header_padding_x.to_bits()
-            );
-            assert_eq!(direct.tab_gap.to_bits(), normalized.tab_gap.to_bits());
-            assert_eq!(
-                direct.tab_close_size.to_bits(),
-                normalized.tab_close_size.to_bits()
-            );
-            assert_eq!(
-                direct.outer_radius.to_bits(),
-                normalized.outer_radius.to_bits()
-            );
-            assert_eq!(
-                direct.inner_radius_unfocused.to_bits(),
-                normalized.inner_radius_unfocused.to_bits()
-            );
-            assert_eq!(
-                direct.inner_radius_focused.to_bits(),
-                normalized.inner_radius_focused.to_bits()
-            );
-            assert_eq!(
-                direct.button_radius.to_bits(),
-                normalized.button_radius.to_bits()
-            );
+            assert_eq!(metrics_bits(&direct), metrics_bits(&normalized));
         }
     }
 }

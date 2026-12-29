@@ -504,13 +504,21 @@ fn client_maximize_hidden_scroll_tab_recovers_strip_after_fullscreen() {
     assert_eq!(desktop.app.last_configure(&tab), Some((1600, 900)));
     desktop.state.dispatch(Action::SwitchWorkspace(2));
     desktop.pump();
-    // The hidden tab has lost focus, so its strip uses the unfocused border width.
-    let content = kylver_ssd::compute_ssd_insets(
-        DecorationStyle::TabStrip,
-        kylver_ssd::SsdWindowState::Normal,
-        &desktop.state.theme_store.snapshot().tokens,
-    )
-    .content_rect(frame);
+    // The decoration plan owns the border when a plugin is loaded; otherwise the legacy strip
+    // uses the unfocused border width.
+    let tokens = desktop.state.theme_store.snapshot().tokens.clone();
+    let metrics = kylver_ssd::SsdMetrics::from_tokens(&tokens);
+    let metrics = if desktop.state.decoration_registry.is_plugin_loaded() {
+        metrics.without_border()
+    } else {
+        metrics
+    };
+    let content = metrics
+        .insets(
+            DecorationStyle::TabStrip,
+            kylver_ssd::SsdWindowState::Normal,
+        )
+        .content_rect(frame);
     let hidden = (content.width.round() as i32, content.height.round() as i32);
     desktop.app.clear_configures(&tab);
     tab.role.unset_fullscreen();

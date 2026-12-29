@@ -449,6 +449,20 @@ fn ssd_window_state_for(state: &KylverState, window_id: WindowId) -> SsdWindowSt
     }
 }
 
+pub(crate) fn legacy_ssd_owns_border(state: &KylverState) -> bool {
+    !state.decoration_registry.is_plugin_loaded()
+}
+
+fn ssd_metrics_for_state(state: &KylverState) -> SsdMetrics {
+    let theme = state.theme_store.snapshot();
+    let metrics = SsdMetrics::from_tokens(&theme.tokens);
+    if legacy_ssd_owns_border(state) {
+        metrics
+    } else {
+        metrics.without_border()
+    }
+}
+
 fn insets_for_resolved_style(
     state: &KylverState,
     style: DecorationStyle,
@@ -457,15 +471,14 @@ fn insets_for_resolved_style(
     let uses_ssd_insets = match style {
         DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => true,
         DecorationStyle::TilingBorder => {
-            state.track_renderer_buffers && !state.decoration_registry.is_plugin_loaded()
+            state.track_renderer_buffers && legacy_ssd_owns_border(state)
         }
         DecorationStyle::None => false,
     };
     if !uses_ssd_insets {
         return kylver_ssd::SsdInsets::ZERO;
     }
-    let theme = state.theme_store.snapshot();
-    kylver_ssd::SsdMetrics::from_tokens(&theme.tokens).insets(style, ssd_state)
+    ssd_metrics_for_state(state).insets(style, ssd_state)
 }
 
 #[must_use]
@@ -491,8 +504,7 @@ pub fn hit_test_windows_ssd_with_policy(
         return None;
     }
     let hit = topmost_window_at_point(state, point_x, point_y)?;
-    let theme = state.theme_store.snapshot();
-    let metrics = SsdMetrics::from_tokens(&theme.tokens);
+    let metrics = ssd_metrics_for_state(state);
     let geom = resolve_window_hit_geometry(state, hit.win, hit.pose, policy);
     let tab_count = if geom.style == DecorationStyle::TabStrip
         && hit.local_y < metrics.insets(geom.style, geom.state).top
@@ -824,8 +836,7 @@ fn try_fast_client_area_window(
     let (local_x, local_y) =
         inverse_transform_point_with_y_offset(pose, offset_y, point_x, point_y)?;
 
-    let theme = state.theme_store.snapshot();
-    let metrics = SsdMetrics::from_tokens(&theme.tokens);
+    let metrics = ssd_metrics_for_state(state);
     let geom = resolve_window_hit_geometry(state, win, pose, policy);
     if !is_local_point_in_client_area(&geom, &metrics, local_x, local_y) {
         return None;

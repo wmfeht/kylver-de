@@ -11,6 +11,7 @@ use wayland_client::protocol::wl_shm::Format as ShmFormat;
 use super::*;
 
 mod rapid_focus;
+mod window_styles_chrome;
 
 fn init_headless_host_pair() -> Option<(MemfdPanelHost, StageBSceneHost)> {
     let ctx = VulkanHostContext::new_headless_fallback().ok()?;
