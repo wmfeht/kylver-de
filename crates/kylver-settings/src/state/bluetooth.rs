@@ -507,13 +507,6 @@ impl SettingsState {
         true
     }
 
-    pub(crate) fn bluetooth_set_discovery_and_focus(&mut self, discovering: bool) {
-        if !self.bluetooth_adapter_powered() {
-            return;
-        }
-        self.start_bluetooth_discovery_op(discovering, true);
-    }
-
     pub(crate) fn bluetooth_retry_discovery_and_focus(&mut self) {
         self.retry_bluetooth_discovery(true);
     }
@@ -1266,67 +1259,5 @@ mod tests {
         state.restore_discovery_retry_focus();
         assert_eq!(state.nav.pending_focus_target, None);
         assert!(!state.hardware_ops.bluetooth.pending_discovery_retry_focus);
-    }
-
-    #[test]
-    fn async_empty_nearby_scan_defers_and_restores_focus() {
-        let host = Arc::new(InMemorySettingsHost::new());
-        let mut state = SettingsState::new(host.clone(), SettingsPage::Bluetooth);
-        state.set_force_bluetooth_async(true);
-
-        host.set_bluetooth_discovery_error(Some("adapter busy".to_owned()));
-        state.bluetooth_set_discovery_and_focus(true);
-        assert!(state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Discovery));
-        assert_eq!(state.nav.pending_focus_target, None);
-        wait_for_completion(&mut state);
-        assert_eq!(
-            state.nav.pending_focus_target.as_deref(),
-            Some("bluetooth-discovery-retry")
-        );
-
-        state.nav.pending_focus_target = None;
-        host.set_bluetooth_discovery_error(None);
-        state.bluetooth_set_discovery_and_focus(true);
-        assert!(state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Discovery));
-        assert_eq!(state.nav.pending_focus_target, None);
-        wait_for_completion(&mut state);
-        assert!(
-            state
-                .bluetooth
-                .default_adapter()
-                .expect("adapter")
-                .discovering
-        );
-        assert_eq!(
-            state.nav.pending_focus_target.as_deref(),
-            Some("bluetooth-discovery-toggle")
-        );
-
-        state.bluetooth_set_discovery(false);
-        wait_for_completion(&mut state);
-        state.nav.pending_focus_target = None;
-        state.search_query.focused = true;
-        state.bluetooth_set_discovery_and_focus(true);
-        assert_eq!(state.nav.pending_focus_target, None);
-        wait_for_completion(&mut state);
-        assert_eq!(state.nav.pending_focus_target, None);
-        assert!(!state.hardware_ops.bluetooth.pending_discovery_retry_focus);
-
-        state.search_query.focused = false;
-        state.set_force_bluetooth_async(false);
-        state.bluetooth_set_discovery(false);
-        host.set_bluetooth_discovery_error(Some("sync busy".to_owned()));
-        state.bluetooth_set_discovery_and_focus(true);
-        assert_eq!(
-            state.nav.pending_focus_target.as_deref(),
-            Some("bluetooth-discovery-retry")
-        );
-        state.nav.pending_focus_target = None;
-        host.set_bluetooth_discovery_error(None);
-        state.bluetooth_set_discovery_and_focus(true);
-        assert_eq!(
-            state.nav.pending_focus_target.as_deref(),
-            Some("bluetooth-discovery-toggle")
-        );
     }
 }

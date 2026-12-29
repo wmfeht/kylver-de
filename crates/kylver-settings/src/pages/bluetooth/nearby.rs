@@ -50,20 +50,6 @@ pub(super) fn discovery_toggle_button(
     )
 }
 
-fn nearby_empty_scan_button(look: &KylverLook, disabled: bool) -> El {
-    action_button(
-        look,
-        "bluetooth-nearby-empty-scan".to_owned(),
-        "Start scan",
-        Some(IconName::Search),
-        false,
-        disabled,
-        |s, _| {
-            s.bluetooth_set_discovery_and_focus(true);
-        },
-    )
-}
-
 const fn discovery_progress_label(
     pending_target: Option<bool>,
     discovering: bool,
@@ -157,7 +143,7 @@ pub(super) fn nearby_section(
     if nearby.is_empty() {
         return crate::controls::group_card(
             look,
-            vec![Some(nearby_empty_row(state, adapter, look, failure))],
+            vec![Some(nearby_empty_row(adapter, look, failure))],
         );
     }
 
@@ -179,7 +165,6 @@ pub(super) fn nearby_section(
 }
 
 fn nearby_empty_row(
-    state: &SettingsState,
     adapter: &BluetoothAdapter,
     look: &KylverLook,
     failure: Option<&BluetoothDiscoveryFailure>,
@@ -187,21 +172,12 @@ fn nearby_empty_row(
     if let Some(failure) = failure {
         return discovery_error_row(look, "bluetooth-nearby-empty", failure);
     }
-    if adapter.discovering {
-        return empty_row(
-            look,
-            "bluetooth-nearby-empty",
-            "Scanning for nearby Bluetooth devices\u{2026} Make sure your device is in pairing mode.",
-        );
-    }
-    let pending = state.bluetooth_adapter_pending(BluetoothAdapterPendingOp::Discovery);
-    let action = nearby_empty_scan_button(look, !adapter.powered || pending);
-    empty_row_with_action(
-        look,
-        "bluetooth-nearby-empty",
-        "No nearby Bluetooth devices found. Make sure your device is in pairing mode.",
-        action,
-    )
+    let message = if adapter.discovering {
+        "Scanning for nearby Bluetooth devices\u{2026} Make sure your device is in pairing mode."
+    } else {
+        "No nearby Bluetooth devices found. Make sure your device is in pairing mode."
+    };
+    empty_row(look, "bluetooth-nearby-empty", message)
 }
 
 fn nearby_device_row(
