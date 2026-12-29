@@ -13,7 +13,7 @@ fn first_sync_writes_files_backups_ledger_and_second_run_is_zero_write_noop() {
     fs::write(&kitty_conf, "# user kitty config\nfont_size 13\n").expect("write kitty.conf");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default().with_binary("kitty"),
         Arc::clone(&reloader),
     );
@@ -104,7 +104,7 @@ fn manual_edit_to_write_file_triggers_conflict_and_force_overwrites() {
     let theme_file = kitty_dir.join("kylver-theme.conf");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default().with_binary("kitty"),
         Arc::clone(&reloader),
     );
@@ -157,7 +157,7 @@ fn preview_produces_unified_diff_with_zero_fs_mutations() {
     fs::write(&kitty_conf, orig_conf).expect("write kitty.conf");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default().with_binary("kitty"),
         Arc::clone(&reloader),
     );
@@ -209,7 +209,7 @@ fn revert_deletes_created_files_strips_managed_blocks_restores_backups_and_clear
     fs::write(&zed_json, zed_orig).expect("write zed");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default()
             .with_binary("kitty")
             .with_binary("zed"),
@@ -253,7 +253,7 @@ fn explicit_one_time_run_and_preview_preserve_global_pause_and_target_disable() 
     let theme_file = kitty_dir.join("kylver-theme.conf");
 
     let reloader = Arc::new(MockReloadRunner::new());
-    let svc = fx.build_service(
+    let svc = fx.build_opted_in_service(
         MockDetectEnv::default().with_binary("kitty"),
         Arc::clone(&reloader),
     );

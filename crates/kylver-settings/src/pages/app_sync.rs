@@ -25,7 +25,7 @@ pub const SEARCH_KEYWORDS: &str = "app sync external theme tone darker lighter c
 const SYNC_ENABLED_META: SearchMeta = SearchMeta::new(
     "app-sync-enabled",
     "Sync theme & settings to external apps",
-    "Mirror active Kylver theme colors, typography, opacity, and cursor settings to detected external apps.",
+    "Mirror active Kylver theme colors, typography, opacity, and cursor settings to enabled external apps.",
     "sync theme settings external apps master enable toggle app sync",
 );
 const SYNC_AUTO_META: SearchMeta = SearchMeta::new(

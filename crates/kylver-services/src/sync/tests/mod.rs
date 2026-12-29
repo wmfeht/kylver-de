@@ -14,6 +14,7 @@ use tempfile::TempDir;
 mod auto_sync;
 mod commands;
 mod lifecycle;
+mod opt_in;
 mod ownership;
 mod patching;
 mod persistence;
@@ -109,6 +110,20 @@ impl TestFixture {
             Arc::new(detector),
             reloader,
         )
+    }
+
+    fn build_opted_in_service(
+        &self,
+        detector: MockDetectEnv,
+        reloader: Arc<MockReloadRunner>,
+    ) -> SyncService {
+        let svc = self.build_service(detector, reloader);
+        let ids: Vec<String> = svc.plugin_descriptors().into_iter().map(|d| d.id).collect();
+        for id in ids {
+            svc.set_target_mode(&id, SyncTargetMode::Enabled)
+                .expect("opt in test target");
+        }
+        svc
     }
 }
 

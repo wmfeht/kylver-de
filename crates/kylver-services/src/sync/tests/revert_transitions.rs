@@ -124,7 +124,8 @@ fn revert_toml_create_then_append_and_empty_array_preserve_expected_state() {
     fs::create_dir_all(toml_path.parent().expect("parent")).expect("mkdir");
     fs::write(&toml_path, "[window]\nopacity = 0.85\n").expect("write");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
     svc.set_default_tone(ThemeTone::Darker);
@@ -155,7 +156,8 @@ fn revert_toml_create_then_append_preserves_user_added_items() {
     fs::create_dir_all(toml_path.parent().expect("parent")).expect("mkdir");
     fs::write(&toml_path, "").expect("write empty");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
     svc.set_default_tone(ThemeTone::Darker);
@@ -182,7 +184,8 @@ fn revert_toml_scalar_replaced_by_array_then_append_restores_scalar_or_conflicts
     fs::create_dir_all(toml_path.parent().expect("parent")).expect("mkdir");
     fs::write(&toml_path, "[general]\nimport = \"legacy.toml\"\n").expect("write");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
     svc.set_default_tone(ThemeTone::Darker);
@@ -222,7 +225,8 @@ fn revert_handles_scalar_object_and_object_scalar_transitions_across_resyncs() {
     )
     .expect("write");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
     svc.set_default_tone(ThemeTone::Darker);
@@ -275,7 +279,8 @@ fn revert_object_to_scalar_restores_pre_first_sync_value_and_removes_created_obj
     )
     .expect("write");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let inputs = SyncRuntimeInputs::default();
     svc.run(None, false, &inputs).expect("sync 1");
     svc.set_default_tone(ThemeTone::Darker);
@@ -335,7 +340,8 @@ fn keep_mode_untracks_when_tracked_regular_file_was_replaced_by_symlink() {
     fs::write(&settings_path, "{}\n").expect("write settings");
     fs::write(&external, "{\"dotfiles\": true}\n").expect("write external");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     svc.run(None, false, &SyncRuntimeInputs::default())
         .expect("sync");
 
@@ -367,7 +373,8 @@ fn safe_revert_conflicts_on_corrupt_managed_block_and_invalid_utf8() {
     let dir = fx.xdg.config_home().expect("cfg").join("created");
     let block_path = dir.join("block.conf");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     svc.run(None, false, &SyncRuntimeInputs::default())
         .expect("sync");
 
@@ -536,7 +543,8 @@ fn revert_toml_append_then_delete_preserves_preexisting_array() {
     fs::create_dir_all(toml_path.parent().expect("parent")).expect("mkdir");
     fs::write(&toml_path, "[general]\nimport = [\"a.toml\"]\n").expect("write");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let mut entry = TargetLedgerEntry::default();
     let logical = "$XDG_CONFIG_HOME/append/app.toml".to_owned();
 
@@ -583,7 +591,8 @@ fn setup_append_fixture(plugin: &PluginFixture) -> (TestFixture, PathBuf, SyncSe
     let toml_path = fx.xdg.config_home().expect("cfg").join("append/app.toml");
     fs::create_dir_all(toml_path.parent().expect("parent")).expect("mkdir");
     fs::write(&toml_path, "[general]\nimport = [\"a.toml\"]\n").expect("write");
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     (fx, toml_path, svc)
 }
 
@@ -636,7 +645,8 @@ fn revert_json_noop_null_reformat_preserves_owned_keys() {
     )
     .expect("write");
 
-    let svc = fx.build_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
+    let svc =
+        fx.build_opted_in_service(MockDetectEnv::default(), Arc::new(MockReloadRunner::new()));
     let mut entry = TargetLedgerEntry::default();
     let logical = "$XDG_CONFIG_HOME/shape/settings.json".to_owned();
 

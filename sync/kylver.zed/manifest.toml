@@ -5,7 +5,7 @@ kind = "sync"
 entry = "sync.luau"
 category = "editor"
 description = "Generates a native Kylver color theme in Zed's themes directory and selects it in settings.json."
-default_mode = "auto"
+default_mode = "opt-in"
 
 templates = ["templates/kylver.json.tmpl"]
 

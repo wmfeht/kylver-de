@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_luau::{SyncContextInput, SyncDefaultMode, SyncPlugin};
+use kylver_luau::{SyncContextInput, SyncPlugin};
 use kylver_protocol::ipc::SyncTargetMode;
 use kylver_tokens::ThemeTone;
 
@@ -28,11 +28,7 @@ impl SyncService {
             self.inner.detector.as_ref(),
             &self.inner.xdg,
         );
-        let (_mode, active) = resolve_mode_and_active(
-            plugin.manifest().default_mode,
-            user_cfg.and_then(|u| u.mode),
-            detected,
-        );
+        let (_mode, active) = resolve_mode_and_active(user_cfg.and_then(|u| u.mode), detected);
 
         let enabled = config.enabled && active;
         if !request.explicit && !enabled {
@@ -61,19 +57,12 @@ pub(super) struct Request<'a> {
     pub explicit: bool,
 }
 
+// Manifest default_mode is ignored so new plugins stay off until opted in via user config.
 pub(super) fn resolve_mode_and_active(
-    default_mode: SyncDefaultMode,
     user_mode: Option<SyncTargetMode>,
     detected: bool,
 ) -> (SyncTargetMode, bool) {
-    let effective_mode = match user_mode {
-        Some(mode) => mode,
-        None => match default_mode {
-            SyncDefaultMode::Auto => SyncTargetMode::Auto,
-            SyncDefaultMode::OptIn => SyncTargetMode::Disabled,
-            SyncDefaultMode::Always => SyncTargetMode::Enabled,
-        },
-    };
+    let effective_mode = user_mode.unwrap_or(SyncTargetMode::Disabled);
     let active = match effective_mode {
         SyncTargetMode::Auto => detected,
         SyncTargetMode::Enabled => true,

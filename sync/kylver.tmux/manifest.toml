@@ -5,7 +5,7 @@ kind = "sync"
 entry = "sync.luau"
 category = "cli"
 description = "Syncs Kylver statusline, pane border, and mode colors into tmux."
-default_mode = "auto"
+default_mode = "opt-in"
 
 templates = [
     "templates/theme.conf.tmpl",

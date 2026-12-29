@@ -187,7 +187,7 @@ fn bundled_plugin(
         version: "0.1.0".to_owned(),
         category,
         description: description.to_owned(),
-        default_mode: SyncDefaultMode::Auto,
+        default_mode: SyncDefaultMode::OptIn,
         source: ManifestSource::Bundled,
         entry_path: plugin_dir.join("sync.luau"),
         plugin_dir,
@@ -263,7 +263,7 @@ fn btop() -> SyncPluginDescriptor {
         category: SyncCategory::Cli,
         description: "Generates btop theme file and sends SIGUSR2 to running btop sessions."
             .to_owned(),
-        default_mode: SyncDefaultMode::Auto,
+        default_mode: SyncDefaultMode::OptIn,
         source: ManifestSource::User,
         plugin_dir: PathBuf::from("/virtual/config/kylver/sync/kylver.btop"),
         entry_path: PathBuf::from("/virtual/config/kylver/sync/kylver.btop/sync.luau"),

@@ -84,6 +84,20 @@ fn valid_sync_manifest_parses_all_sections_cleanly() {
 }
 
 #[test]
+fn omitted_default_mode_defaults_to_opt_in() {
+    let manifest = SyncManifest::from_toml_str(
+        r#"
+id = "user.minimal"
+name = "Minimal Sync"
+kind = "sync"
+"#,
+        Path::new("manifest.toml"),
+    )
+    .expect("minimal manifest must parse");
+    assert_eq!(manifest.default_mode, SyncDefaultMode::OptIn);
+}
+
+#[test]
 fn manifest_rejects_traversal_expanded_denylist_globs_shells_and_invalid_schemas() {
     manifest::assert_forbidden_paths();
     manifest::assert_safe_neighbors();
