@@ -12,6 +12,7 @@ use kylver_tokens::{InputConfig, SemanticTokens, ThemeTone, preset_by_name};
 const EXPECTED_BUNDLED_TARGETS: &[&str] = &[
     "kylver.alacritty",
     "kylver.btop",
+    "kylver.fastfetch",
     "kylver.foot",
     "kylver.ghostty",
     "kylver.gtk",
@@ -231,27 +232,7 @@ fn all_bundled_sync_targets_evaluate_cleanly_across_themes_and_tones() {
                 evaluation_count += 1;
             }
 
-            // Every bundled target outputs tone-adjusted hex/RGB color tokens and must reflect
-            // tone shifts between Default, Darker, Lighter, and Contrast.
-            let default_out = &tone_payloads[&ThemeTone::Default];
-            let darker_out = &tone_payloads[&ThemeTone::Darker];
-            let lighter_out = &tone_payloads[&ThemeTone::Lighter];
-            let contrast_out = &tone_payloads[&ThemeTone::Contrast];
-
-            for (tone, output) in [
-                ("Darker", darker_out),
-                ("Lighter", lighter_out),
-                ("Contrast", contrast_out),
-            ] {
-                assert_ne!(
-                    default_out, output,
-                    "{id} ({theme_slug}): {tone} tone did not change rendered output vs Default"
-                );
-            }
-            assert_ne!(
-                darker_out, contrast_out,
-                "{id} ({theme_slug}): Contrast tone produced identical output to Darker"
-            );
+            assert_tone_shifts(plugin, theme_slug, &tone_payloads);
         }
     }
 
@@ -259,6 +240,38 @@ fn all_bundled_sync_targets_evaluate_cleanly_across_themes_and_tones() {
         evaluation_count,
         EXPECTED_BUNDLED_TARGETS.len() * TEST_THEMES.len() * TEST_TONES.len(),
         "expected one evaluation per target, theme and tone"
+    );
+}
+
+fn assert_tone_shifts(
+    plugin: &SyncPlugin,
+    theme_slug: &str,
+    tone_payloads: &HashMap<ThemeTone, String>,
+) {
+    let id = plugin.manifest().id.as_str();
+    // Every bundled target must reflect tone shifts; fastfetch uses only
+    // text.strong/text.accent, which shift on Contrast and stay fixed on Darker/Lighter
+    // whenever they already satisfy contrast floors.
+    let default_out = &tone_payloads[&ThemeTone::Default];
+    let darker_out = &tone_payloads[&ThemeTone::Darker];
+    let lighter_out = &tone_payloads[&ThemeTone::Lighter];
+    let contrast_out = &tone_payloads[&ThemeTone::Contrast];
+
+    if id != "kylver.fastfetch" {
+        for (tone, output) in [("Darker", darker_out), ("Lighter", lighter_out)] {
+            assert_ne!(
+                default_out, output,
+                "{id} ({theme_slug}): {tone} tone did not change rendered output vs Default"
+            );
+        }
+    }
+    assert_ne!(
+        default_out, contrast_out,
+        "{id} ({theme_slug}): Contrast tone did not change rendered output vs Default"
+    );
+    assert_ne!(
+        darker_out, contrast_out,
+        "{id} ({theme_slug}): Contrast tone produced identical output to Darker"
     );
 }
 
@@ -741,4 +754,144 @@ fn kitty_settings_overrides_and_opt_in_reload_commands_validate() {
         [ReloadAction::Command { program, args }]
             if program == "xrdb" && args.first().map(String::as_str) == Some("-merge")
     ));
+}
+
+const FASTFETCH_ROWS: [&str; 12] = [
+    "               ▄             ",
+    "              ▟█▙            ",
+    "             ▟███▙           ",
+    "            ▟█▛▀██▙          ",
+    "       ▄   ▟█▀   ▀█▙         ",
+    "      ▟█▙ ▟█▀  ▄  ▀█▙        ",
+    "     ▟███▟█▀  ▟█▙  ▀█▙  ▄    ",
+    "    ▟█▀▝██▀  ▟███▙  ▀█▙▟█▙   ",
+    "   ▟█▀  ▀   ▟█▀ ▀█▙  ▀██▀█▙  ",
+    "  ▟█▀  ▄   ▟█▀   ▀█▙  ▀▀ ▀█▙ ",
+    " ▟█▀ ▄█▀  ▟█▀     ▀█▙  ▀▙ ▀█▙",
+    "▀▀  ▀▀   ▀▀         ▀▀  ▀▀ ▀▀",
+];
+
+const EVERFJORD_FASTFETCH_HEX: [&str; 12] = [
+    "#D2DEE4", "#C7DAE4", "#BDD7E4", "#B2D3E3", "#A8D0E3", "#9DCCE3", "#93C8E3", "#88C5E2",
+    "#7EC1E2", "#7AC0E2", "#7AC0E2", "#7AC0E2",
+];
+
+fn fastfetch_patch(plan: &SyncPlan) -> &serde_json::Map<String, serde_json::Value> {
+    assert_eq!(plan.ops.len(), 1, "expected a single merge_json op");
+    match &plan.ops[0] {
+        SyncOp::MergeJson {
+            path,
+            patch,
+            create_if_missing: true,
+        } => {
+            assert_eq!(path, "$XDG_CONFIG_HOME/fastfetch/config.jsonc");
+            patch
+        }
+        other => panic!("expected create_if_missing merge_json for fastfetch, got {other:?}"),
+    }
+}
+
+fn fastfetch_logo_lines(
+    patch: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<(String, String)> {
+    let logo = patch["logo"].as_object().expect("logo object");
+    assert_eq!(logo["type"], "data-raw");
+    assert_eq!(logo["padding"]["right"], 3);
+    let source = logo["source"].as_str().expect("logo.source string");
+    assert!(
+        !source.ends_with('\n'),
+        "logo.source must not append a trailing newline"
+    );
+    source
+        .split('\n')
+        .map(|line| {
+            let rest = line
+                .strip_prefix("\x1b[38;2;")
+                .expect("logo row must start with 24-bit foreground escape")
+                .strip_suffix("\x1b[0m")
+                .expect("logo row must end with ANSI reset");
+            let (rgb, glyphs) = rest.split_once('m').expect("missing SGR terminator");
+            let mut parts = rgb.split(';');
+            let r: u8 = parts.next().expect("red").parse().expect("red byte");
+            let g: u8 = parts.next().expect("green").parse().expect("green byte");
+            let b: u8 = parts.next().expect("blue").parse().expect("blue byte");
+            assert!(parts.next().is_none(), "unexpected extra SGR params: {rgb}");
+            (format!("#{r:02X}{g:02X}{b:02X}"), glyphs.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn fastfetch_logo_matches_everfjord_reference_and_layout_preset_is_opt_in() {
+    let plugins = load_all_bundled_sync_plugins();
+    let fastfetch = &plugins["kylver.fastfetch"];
+    let manifest = fastfetch.manifest();
+    assert_eq!(manifest.default_mode, SyncDefaultMode::OptIn);
+    assert_eq!(
+        manifest.defaults.get("use_layout_preset"),
+        Some(&serde_json::json!(false))
+    );
+
+    let everfjord_ctx = build_context("everfjord", ThemeTone::Default);
+    let everfjord_plan = fastfetch.reduce(&everfjord_ctx).expect("everfjord reduce");
+    let patch = fastfetch_patch(&everfjord_plan);
+    assert!(!patch.contains_key("modules"));
+    assert_eq!(patch["display"]["brightColor"], false);
+
+    let lines = fastfetch_logo_lines(patch);
+    assert_eq!(lines.len(), 12);
+    for (idx, (hex, glyphs)) in lines.iter().enumerate() {
+        assert_eq!(glyphs.chars().count(), 29, "row {idx} must be 29 columns");
+        assert_eq!(glyphs, FASTFETCH_ROWS[idx], "row {idx} glyphs mismatch");
+        assert_eq!(
+            hex, EVERFJORD_FASTFETCH_HEX[idx],
+            "row {idx} Everfjord RGB mismatch"
+        );
+    }
+
+    let light_ctx = build_context("kylver-light", ThemeTone::Default);
+    let light_plan = fastfetch.reduce(&light_ctx).expect("light reduce");
+    let light_patch = fastfetch_patch(&light_plan);
+    let light_lines = fastfetch_logo_lines(light_patch);
+    assert_eq!(light_lines.len(), 12);
+    for (idx, ((dark_hex, dark_glyphs), (light_hex, light_glyphs))) in
+        lines.iter().zip(light_lines.iter()).enumerate()
+    {
+        assert_eq!(dark_glyphs, light_glyphs, "row {idx} glyphs must not shift");
+        assert_ne!(dark_hex, light_hex, "row {idx} gradient must recolor");
+    }
+    assert_ne!(
+        patch["display"]["color"]["keys"],
+        light_patch["display"]["color"]["keys"]
+    );
+    assert_ne!(
+        patch["display"]["color"]["title"],
+        light_patch["display"]["color"]["title"]
+    );
+
+    let mut preset_ctx = everfjord_ctx;
+    preset_ctx.theme.name = "Everfjord\nTheme\x1b[31m".to_owned();
+    preset_ctx
+        .settings
+        .insert("use_layout_preset".to_owned(), serde_json::json!(true));
+    let preset_plan = fastfetch.reduce(&preset_ctx).expect("preset reduce");
+    let preset_patch = fastfetch_patch(&preset_plan);
+    let modules = preset_patch["modules"].as_array().expect("modules array");
+    let expected_modules = serde_json::json!([
+        "title",
+        "separator",
+        "os",
+        { "type": "de", "key": "Desktop" },
+        { "type": "wm", "key": "Session" },
+        "shell",
+        "terminal",
+        { "type": "terminalfont", "key": "Font" },
+        { "type": "custom", "key": "Theme", "format": "Everfjord Theme [31m" },
+        "break",
+        { "type": "colors", "symbol": "circle" },
+    ]);
+    assert_eq!(
+        modules,
+        expected_modules.as_array().expect("expected array")
+    );
 }

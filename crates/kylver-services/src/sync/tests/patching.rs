@@ -525,3 +525,58 @@ fn jsonc_revert_preserves_comments_when_all_properties_are_removed() {
     assert!(reverted.contains("// keep me"));
     assert!(!reverted.contains("workbench.colorTheme"));
 }
+
+#[test]
+fn jsonc_merge_and_revert_handle_ansi_escapes_and_scalar_to_object_transitions() {
+    let original = "\
+{
+  // Keep user logo setting
+  \"logo\": \"none\",
+  \"modules\": [
+    /* custom module comment */
+    { \"type\": \"custom\", \"format\": \"hello\" },
+  ],
+}
+";
+    let logo_source = "\x1b[38;2;210;222;228m               ▄             \x1b[0m";
+    let patch: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(serde_json::json!({
+            "logo": {
+                "type": "data-raw",
+                "source": logo_source,
+                "padding": { "right": 3 }
+            }
+        }))
+        .expect("patch");
+    let owned = collect_json_owned_keys(Some(original), &patch).expect("collect");
+    let merged_once = apply_json_merge(Some(original), &patch).expect("merge once");
+    let merged_twice = apply_json_merge(Some(&merged_once), &patch).expect("merge twice");
+    assert_eq!(merged_once, merged_twice);
+    assert_contains(
+        &merged_once,
+        &[
+            "// Keep user logo setting",
+            "/* custom module comment */",
+            "\"data-raw\"",
+        ],
+    );
+    let parsed: serde_json::Value = serde_json::from_str(
+        &strip_jsonc_comments_and_trailing_commas(&merged_once).expect("strip merged"),
+    )
+    .expect("valid json");
+    assert_eq!(parsed["logo"]["source"], logo_source);
+
+    let after_edit = merged_once.replace("\"hello\"", "\"updated\"");
+    let KeyRevertOutcome::Patched(reverted) = revert_json_keys(&after_edit, &owned) else {
+        panic!("expected Patched revert outcome");
+    };
+    assert_contains(
+        &reverted,
+        &[
+            "// Keep user logo setting",
+            "/* custom module comment */",
+            "\"logo\": \"none\"",
+            "\"updated\"",
+        ],
+    );
+}
