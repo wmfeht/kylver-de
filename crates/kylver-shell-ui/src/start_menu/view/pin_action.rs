@@ -39,6 +39,18 @@ pub(super) fn attach_pin_a11y_action(row_el: El, item_id: &str, label: &str, pin
     }
 }
 
+pub(super) fn attach_hide_a11y_action(row_el: El, item_id: &str, label: &str) -> El {
+    let id = item_id.to_owned();
+    let item_label = label.to_owned();
+    row_el.a11y_action(
+        "hide",
+        format!("Hide {item_label} from launcher"),
+        move |s: &mut StartMenuState, tx: &mut Tx| {
+            s.hide_item_with_feedback(&id, Some(tx));
+        },
+    )
+}
+
 pub(super) fn inline_pin_button(look: &KylverLook, spec: PinActionButton<'_>) -> El {
     let kit = &look.kit;
     let id = spec.item_id.to_owned();

@@ -342,7 +342,7 @@ impl StartMenuState {
         let is_folder = entry.is_container();
         let target = entry.open_target().to_owned();
         let child_count = match entry.id.as_str() {
-            "apps" => self.launcher.apps.len(),
+            "apps" => self.launcher.menu_tree.child_count("apps"),
             "windows" => self.launcher.open_windows.len(),
             _ if is_folder => self.launcher.menu_tree.child_count(&target),
             _ => 0,

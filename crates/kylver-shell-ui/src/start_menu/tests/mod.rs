@@ -11,6 +11,7 @@ mod customize;
 mod customize_focus;
 mod expansion_and_conflicts;
 mod guidance;
+mod hidden_items;
 mod launch_recovery;
 mod navigation;
 mod panel;

@@ -15,15 +15,15 @@ use super::empty::{
 };
 use super::{
     ItemIconQuery, PinActionButton, RenderMode, app_icon_tile, apply_row_selection,
-    attach_pin_a11y_action, badge_pill, content_viewport, control_surface_fill, inline_pin_button,
-    muted_pill_fill, radius_px, recent_file_icon, scaled_font, short_badge_label,
-    startmenu_bar_look, theme_palette_swatch_el,
+    attach_hide_a11y_action, attach_pin_a11y_action, badge_pill, content_viewport,
+    control_surface_fill, inline_pin_button, muted_pill_fill, radius_px, recent_file_icon,
+    scaled_font, short_badge_label, startmenu_bar_look, theme_palette_swatch_el,
 };
 use crate::readable_accent_ink;
 use crate::start_menu::state::{
     ContextMenuOrigin, ContextMenuState, LIST_VIEWPORT_KEY, RowActionVerb, SEARCH_ROW_GAP,
-    SEARCH_ROW_HEIGHT, SearchRow, SearchSection, StartMenuState, ViewMode, is_pinnable_kind,
-    row_element_key,
+    SEARCH_ROW_HEIGHT, SearchRow, SearchSection, StartMenuState, ViewMode, is_hideable_app,
+    is_pinnable_kind, row_element_key,
 };
 
 #[derive(Clone, Copy)]
@@ -929,8 +929,11 @@ impl ListRow<'_> {
                 &item.item_id,
                 &item.label,
                 item.pinned,
-            )
-            .on_secondary_press(
+            );
+            if is_hideable_app(item.kind, &item.app_id) {
+                row_el = attach_hide_a11y_action(row_el, &item.item_id, &item.label);
+            }
+            row_el = row_el.on_secondary_press(
                 move |s: &mut StartMenuState, point: PointerPress, _tx: &mut Tx| {
                     match target {
                         ListRowTarget::Search => s.select_search_row(idx),

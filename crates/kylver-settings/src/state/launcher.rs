@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use kylver_services::DesktopApp;
 use rune::Tx;
 
 use crate::pages::launcher::{
@@ -7,6 +8,44 @@ use crate::pages::launcher::{
     pin_shortcut_slots, pinned_move_bounds,
 };
 use crate::state::{SettingsPage, SettingsState};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HiddenLauncherItemSummary {
+    pub desktop_id: String,
+    pub label: String,
+    pub available: bool,
+}
+
+#[must_use]
+pub fn resolve_hidden_launcher_items(
+    hidden_ids: &[String],
+    installed_apps: &[DesktopApp],
+) -> Vec<HiddenLauncherItemSummary> {
+    let mut out = Vec::with_capacity(hidden_ids.len());
+    for raw in hidden_ids {
+        let desktop_id = raw.trim();
+        if desktop_id.is_empty() {
+            continue;
+        }
+        if let Some(app) = installed_apps
+            .iter()
+            .find(|app| app.desktop_id == desktop_id)
+        {
+            out.push(HiddenLauncherItemSummary {
+                desktop_id: desktop_id.to_owned(),
+                label: app.name.clone(),
+                available: true,
+            });
+        } else {
+            out.push(HiddenLauncherItemSummary {
+                desktop_id: desktop_id.to_owned(),
+                label: desktop_id.to_owned(),
+                available: false,
+            });
+        }
+    }
+    out
+}
 
 impl SettingsState {
     #[must_use]
@@ -26,6 +65,66 @@ impl SettingsState {
     pub fn is_drag_auto_scrolling(&self) -> bool {
         (self.page == SettingsPage::Bar && self.bar_widget_drag.is_dragging())
             || (self.page == SettingsPage::Launcher && self.pinned_item_drag.is_dragging())
+    }
+
+    pub(crate) fn refresh_hidden_launcher_items(&mut self) {
+        self.hidden_launcher_items = if self.shell_config.launcher.hidden_apps.is_empty() {
+            Vec::new()
+        } else {
+            resolve_hidden_launcher_items(
+                &self.shell_config.launcher.hidden_apps,
+                &self.host.list_installed_apps(),
+            )
+        };
+    }
+
+    pub fn restore_hidden_launcher_item(&mut self, desktop_id: &str, tx: Option<&mut Tx>) {
+        let target = desktop_id.trim();
+        if target.is_empty() {
+            return;
+        }
+        let label = self
+            .hidden_launcher_items
+            .iter()
+            .find(|item| item.desktop_id == target)
+            .map_or_else(|| target.to_owned(), |item| item.label.clone());
+        let prev_len = self.shell_config.launcher.hidden_apps.len();
+        self.update_shell_config(|cfg| {
+            cfg.launcher
+                .hidden_apps
+                .retain(|entry| entry.trim() != target);
+        });
+        if self.save_error.is_none() && self.shell_config.launcher.hidden_apps.len() < prev_len {
+            self.set_status_banner(format!("Restored {label} to launcher"));
+        }
+        if let Some(tx) = tx {
+            self.focus_after_restore(tx);
+        }
+    }
+
+    pub fn restore_all_hidden_launcher_items(&mut self, tx: Option<&mut Tx>) {
+        let count = self.shell_config.launcher.hidden_apps.len();
+        if count == 0 {
+            return;
+        }
+        self.update_shell_config(|cfg| {
+            cfg.launcher.hidden_apps.clear();
+        });
+        if self.save_error.is_none() && self.shell_config.launcher.hidden_apps.is_empty() {
+            let noun = if count == 1 { "item" } else { "items" };
+            self.set_status_banner(format!("Restored {count} hidden {noun} to launcher"));
+        }
+        if let Some(tx) = tx {
+            self.focus_after_restore(tx);
+        }
+    }
+
+    fn focus_after_restore(&self, tx: &mut Tx) {
+        if let Some(next) = self.hidden_launcher_items.first() {
+            tx.focus(format!("launcher-restore-{}", next.desktop_id), true);
+        } else {
+            tx.focus("launcher-hidden-empty", true);
+        }
     }
 
     pub fn move_pinned_item(&mut self, id: &str, delta: isize, tx: Option<&mut Tx>) {

@@ -10,14 +10,15 @@ use rune::{
 use rune_kit::TableStyle;
 
 use super::{
-    IconTileSpec, ItemIconQuery, RenderMode, control_surface_fill, muted_pill_fill, radius_px,
-    render_resolved_app_icon, scaled_font,
+    IconTileSpec, ItemIconQuery, RenderMode, attach_hide_a11y_action, control_surface_fill,
+    muted_pill_fill, radius_px, render_resolved_app_icon, scaled_font,
 };
 use crate::start_menu::state::{
     ActiveShelfDrag, ContextMenuOrigin, ContextMenuState, PinnedTile, QUERY_FIELD_KEY,
     SHELF_BOTTOM_INSET, SHELF_COLUMNS, SHELF_CONTAINER_KEY, SHELF_GAP, SHELF_INSET_X,
-    SHELF_TOP_INSET, StartMenuState, format_pin_shortcut, pin_grip_key, pin_move_earlier_key,
-    pin_move_later_key, pin_remove_key, pinned_tile_key, shelf_tile_height_for_scale,
+    SHELF_TOP_INSET, StartMenuState, format_pin_shortcut, is_hideable_app, pin_grip_key,
+    pin_move_earlier_key, pin_move_later_key, pin_remove_key, pinned_tile_key,
+    shelf_tile_height_for_scale,
 };
 
 pub(super) fn shelf_body(
@@ -390,7 +391,8 @@ fn attach_tile_handlers(card: El, tile: &PinnedTile, spec: &TileSpec, look: &Kyl
     let idx = spec.tile_idx;
     let ctx_id = tile.item_id.clone();
     let ctx_label = tile.label.clone();
-    card.cursor(Cursor::Pointer)
+    let mut card = card
+        .cursor(Cursor::Pointer)
         .hover(kit.c.hover)
         .press_fill(kit.c.pressed)
         .on_pointer_move_local(
@@ -416,7 +418,11 @@ fn attach_tile_handlers(card: El, tile: &PinnedTile, spec: &TileSpec, look: &Kyl
                     point,
                 });
             },
-        )
+        );
+    if is_hideable_app(tile.kind, &tile.app_id) {
+        card = attach_hide_a11y_action(card, &tile.item_id, &tile.label);
+    }
+    card
 }
 
 fn shelf_tile(tile: &PinnedTile, spec: TileSpec, look: &KylverLook) -> El {

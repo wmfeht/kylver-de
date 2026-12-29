@@ -46,7 +46,9 @@ pub(crate) use icon_tile::{
 #[cfg(not(test))]
 use icon_tile::{IconTileSpec, ItemIconQuery, override_accent_color, render_resolved_app_icon};
 use lists::Lists;
-use pin_action::{PinActionButton, attach_pin_a11y_action, inline_pin_button};
+use pin_action::{
+    PinActionButton, attach_hide_a11y_action, attach_pin_a11y_action, inline_pin_button,
+};
 use shelf::shelf_body;
 
 pub(super) const PANEL_RADIUS_BASE: f32 = 12.0;

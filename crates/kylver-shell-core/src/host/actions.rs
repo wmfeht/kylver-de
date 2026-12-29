@@ -42,6 +42,17 @@ impl<T: HostTransport> HostRuntime<T> {
             override_action @ (SetAppOverride { .. } | ClearAppOverride { .. }) => {
                 self.app_override_action(override_action)
             }
+            SetAppHidden { desktop_id, hidden } => {
+                if let Err(err) = self.hub.set_app_hidden(&desktop_id, hidden) {
+                    tracing::warn!(
+                        target: super::LOG_TARGET,
+                        desktop_id = %desktop_id,
+                        hidden,
+                        error = %err,
+                        "failed to update hidden launcher apps"
+                    );
+                }
+            }
             ApplyThemePreset(preset) => self.apply_preset(&preset),
             OpenModal { modal_id, args } => self.open_modal(modal_id, args),
             OpenSettings(page) => self.open_settings(page),

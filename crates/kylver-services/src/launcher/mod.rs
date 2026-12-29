@@ -306,6 +306,46 @@ impl LauncherSnapshot {
         );
     }
 
+    pub fn apply_hidden_apps(&mut self, hidden_apps: &[String]) -> bool {
+        let hidden: std::collections::HashSet<&str> = hidden_apps
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        let to_remove: Vec<String> = self
+            .menu_tree
+            .items
+            .iter()
+            .filter(|(_, item)| item.kind == MenuKind::App && hidden.contains(item.app_id.trim()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut changed = false;
+        for id in to_remove {
+            changed |= self.menu_tree.remove(&id).is_some();
+        }
+        let mut restored = false;
+        let mut next_order = self
+            .menu_tree
+            .items
+            .values()
+            .map(|item| item.order)
+            .max()
+            .map_or(0, |max| max + 1);
+        for app in &self.apps {
+            if hidden.contains(app.desktop_id.trim()) || self.menu_tree.get(&app.id).is_some() {
+                continue;
+            }
+            self.menu_tree.insert(app.to_menu_item(next_order));
+            next_order += 1;
+            restored = true;
+            changed = true;
+        }
+        if restored {
+            self.apply_app_overrides();
+        }
+        changed
+    }
+
     #[must_use]
     pub fn with_theme_palettes(
         mut self,

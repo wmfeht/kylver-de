@@ -74,6 +74,10 @@ pub enum ShellAction {
         desktop_id: String,
         generation: u64,
     },
+    SetAppHidden {
+        desktop_id: String,
+        hidden: bool,
+    },
     ApplyThemePreset(String),
     OpenModal {
         modal_id: String,

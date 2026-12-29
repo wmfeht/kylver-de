@@ -285,7 +285,8 @@ impl HarnessActionLoop {
             | MovePin { .. }
             | ReorderPin { .. }
             | SetAppOverride { .. }
-            | ClearAppOverride { .. }) => apply_pin_action(hub, pin),
+            | ClearAppOverride { .. }
+            | SetAppHidden { .. }) => apply_pin_action(hub, pin),
             other => self.apply_compositor_or_noop(other, hub),
         }
     }
@@ -421,7 +422,8 @@ fn action_to_json(action: &ShellAction) -> Value {
         | MovePin { .. }
         | ReorderPin { .. }
         | SetAppOverride { .. }
-        | ClearAppOverride { .. }) => pin_action_json(pin),
+        | ClearAppOverride { .. }
+        | SetAppHidden { .. }) => pin_action_json(pin),
         SetNightLight { .. }
         | SetDpms { .. }
         | RequestLock
@@ -685,6 +687,9 @@ fn apply_pin_action(hub: &ServiceHub, action: ShellAction) {
         ShellAction::ClearAppOverride { desktop_id, .. } => {
             let _ = hub.clear_app_override(&desktop_id);
         }
+        ShellAction::SetAppHidden { desktop_id, hidden } => {
+            let _ = hub.set_app_hidden(&desktop_id, hidden);
+        }
         _ => unreachable!("only pin actions are routed here"),
     }
 }
@@ -732,6 +737,11 @@ fn pin_action_json(action: &ShellAction) -> Value {
             "kind": "ClearAppOverride",
             "desktop_id": desktop_id,
             "generation": generation,
+        }),
+        ShellAction::SetAppHidden { desktop_id, hidden } => json!({
+            "kind": "SetAppHidden",
+            "desktop_id": desktop_id,
+            "hidden": hidden,
         }),
         _ => unreachable!("only pin actions are routed here"),
     }

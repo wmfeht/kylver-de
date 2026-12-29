@@ -76,6 +76,7 @@ pub use network::{NetworkDeviceFailure, NetworkDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
 pub use keyboard::{KeybindFilter, KeybindSearchState, key_event_to_chord};
+pub use launcher::{HiddenLauncherItemSummary, resolve_hidden_launcher_items};
 pub use navigation::{
     NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingRowLink,
     SettingsPage, parse_page_target,
@@ -210,6 +211,7 @@ pub struct SettingsState {
     pub theme_catalog: Vec<ThemeCatalogEntry>,
     pub shell_config: ShellConfig,
     pub pinned_items: Vec<PinnedItemSummary>,
+    pub hidden_launcher_items: Vec<HiddenLauncherItemSummary>,
     pub decorations: Vec<DecorationPackSummary>,
     pub layouts: Vec<LayoutPluginSummary>,
     pub workspace_layouts: WorkspaceLayoutConfig,
@@ -355,6 +357,7 @@ impl SettingsState {
             bar_height_scale: fields::bar_scale(&shell_config),
             theme_catalog: host.theme_catalog(),
             pinned_items: host.pinned_items(),
+            hidden_launcher_items: Vec::new(),
             decorations: host.list_decorations(),
             layouts: host.list_layouts(),
             workspace_layouts: host.workspace_layouts(),
@@ -455,6 +458,7 @@ impl SettingsState {
     }
 
     fn finalized(mut self, initial_target: &PageTarget) -> Self {
+        self.refresh_hidden_launcher_items();
         self.audio_routing.last_generation = self.audio.routing.generation;
         self.finalize_init(initial_target);
         self
@@ -718,6 +722,7 @@ impl SettingsState {
         self.theme_catalog = self.host.theme_catalog();
         self.shell_config = self.host.shell_config();
         self.pinned_items = self.host.pinned_items();
+        self.refresh_hidden_launcher_items();
         self.decorations = self.host.list_decorations();
         self.layouts = self.host.list_layouts();
         self.workspace_layouts = self.host.workspace_layouts();

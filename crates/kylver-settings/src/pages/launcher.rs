@@ -13,6 +13,7 @@ use crate::search_results::{HitSpec, ParentDependency, SearchResult, stepper_foc
 use crate::state::{SettingsPage, SettingsState};
 
 mod drag;
+mod hidden;
 mod layout;
 mod pins;
 mod stepper;
@@ -20,6 +21,7 @@ mod stepper;
 pub use drag::{
     ActivePinnedItemDrag, PIN_DRAG_ACTIVATE_THRESHOLD_PX, PinDropTarget, PinnedItemDragState,
 };
+use hidden::{HIDDEN_ITEMS_META, hidden_item_matches, hidden_items_heading, hidden_items_section};
 pub use layout::apply_menu_backdrop_dim;
 use layout::{layout_section, search_results_section};
 pub use pins::{
@@ -30,7 +32,7 @@ use pins::{
     pinned_items_section,
 };
 
-pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken calculator math run program direct arguments command runner prefix confirm power safety history clear command-history.json pins.toml pin unpin reorder move drag reload providers apps desktop";
+pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken calculator math run program direct arguments command runner prefix confirm power safety history clear command-history.json pins.toml pin unpin reorder move drag hidden restore unhide reload providers apps desktop";
 
 const OPEN_WINDOWS_META: SearchMeta = SearchMeta::new(
     "launcher-show-open-windows",
@@ -104,6 +106,7 @@ const STATIC_METAS: &[SearchMeta] = &[
     CONFIRM_POWER_META,
     CLEAR_HISTORY_META,
     PINNED_ITEMS_META,
+    HIDDEN_ITEMS_META,
     RELOAD_PROVIDERS_META,
 ];
 
@@ -117,10 +120,17 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() || STATIC_METAS.iter().any(|meta| meta.matches(query)) {
         return true;
     }
-    state
+    if state
         .pinned_items
         .iter()
         .any(|item| pinned_item_matches(item, query))
+    {
+        return true;
+    }
+    state
+        .hidden_launcher_items
+        .iter()
+        .any(|item| hidden_item_matches(item, query))
 }
 
 #[must_use]
@@ -148,6 +158,12 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
         first = false;
         out.push(card);
         out.push(pinned_items_footer(look));
+    }
+
+    if let Some(card) = hidden_items_section(state, look, &query) {
+        out.push(hidden_items_heading(state, look, first));
+        first = false;
+        out.push(card);
     }
 
     if let Some(card) = providers_safety_section(state, look, &query) {
@@ -290,6 +306,7 @@ fn push_provider_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec
             "launcher-clear-command-history-btn",
         ));
     }
+    push_hidden_items_hit(state, query, hits);
     if RELOAD_PROVIDERS_META.matches(query) {
         hits.push(launcher_hit(
             RELOAD_PROVIDERS_META,
@@ -298,6 +315,29 @@ fn push_provider_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec
             "launcher-reload-providers",
         ));
     }
+}
+
+fn push_hidden_items_hit(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    if !HIDDEN_ITEMS_META.matches(query) {
+        return;
+    }
+    let count = state.hidden_launcher_items.len();
+    let value = if count == 0 {
+        "None".to_owned()
+    } else {
+        format!("{count} hidden")
+    };
+    let focus = if count == 0 {
+        "launcher-hidden-empty"
+    } else {
+        "launcher-restore-all-hidden"
+    };
+    hits.push(launcher_hit(
+        HIDDEN_ITEMS_META,
+        "Launcher \u{00B7} Hidden items",
+        value,
+        focus,
+    ));
 }
 
 struct DiagnosticRowSpec {

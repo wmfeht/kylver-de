@@ -130,7 +130,7 @@ impl ServiceHubInner {
         self.apply_launcher_refresh(&mut next, disk_command_history.is_none(), revs);
         LauncherRefreshReport {
             completed: true,
-            apps: next.apps.len(),
+            apps: next.menu_tree.child_count("apps"),
             windows: next.open_windows.len(),
             recent: next.recent_files.len(),
             recent_status: next.recent_files_status,
@@ -171,6 +171,7 @@ impl ServiceHubInner {
             if reapply_overrides {
                 next.apply_app_overrides();
             }
+            next.apply_hidden_apps(&snap.config.launcher.hidden_apps);
             if *snap.launcher == *next {
                 false
             } else {

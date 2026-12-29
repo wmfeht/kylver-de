@@ -337,7 +337,7 @@ impl ServicePaths {
             .as_deref()
             .map(AppOverrideStore::load_or_default)
             .unwrap_or_default();
-        let launcher = LauncherSnapshot::load_from_with_loaded_pins(LoadFromParams {
+        let mut launcher = LauncherSnapshot::load_from_with_loaded_pins(LoadFromParams {
             app_dirs: &self.app_dirs,
             pins: Some(pins),
             app_overrides: Some(app_overrides),
@@ -350,6 +350,7 @@ impl ServicePaths {
         .with_theme_palettes(theme_palettes)
         .with_command_runner_data(command_history, path_executables)
         .with_launcher_history(launcher_history);
+        launcher.apply_hidden_apps(&config.launcher.hidden_apps);
 
         ShellSeed {
             config,
