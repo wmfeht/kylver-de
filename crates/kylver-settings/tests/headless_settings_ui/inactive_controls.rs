@@ -53,7 +53,6 @@ fn enable_all_appearance_effects(rt: &mut Panel) {
             frosted_glass: Some(true),
             backdrop_blur: Some(28.0),
             unfocused_multiplier: Some(0.75),
-            ..TransparencyOverride::default()
         });
         s.update_shell_config(|cfg| {
             cfg.scrollbars.expand_on_hover = true;
