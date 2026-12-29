@@ -14,8 +14,8 @@ use super::{
     make_view_filter, workflow_script,
 };
 use crate::controls::{
-    control_border, icon_button, mono_font, readable_body_ink, readable_body_ink_for_fills,
-    segmented_toggles_owned, small_medium_font,
+    composite_srgb_over, control_border, icon_button, mono_font, readable_body_ink,
+    readable_body_ink_for_fills, segmented_toggles_owned, small_medium_font,
 };
 use crate::search::SearchQuery;
 use crate::shortcut_conflicts::format_display_chord;
@@ -407,18 +407,20 @@ fn category_jump_row(look: &KylverLook, ctx: &ToolbarContext) -> El {
 struct JumpButtonPalette {
     fill: Color,
     border: Color,
-    hover_fill: Color,
+    hover: Color,
+    hover_border: Color,
     ink: Color,
 }
 
 fn jump_button_palette(look: &KylverLook, active: bool) -> JumpButtonPalette {
     let kit = &look.kit;
     let c = &kit.c;
-    let (fill, border, hover_fill, preferred_ink) = if active {
+    let (fill, border, hover, hover_border, preferred_ink) = if active {
         (
             kit.alpha(c.bg_accent, 0.18),
             look.border_accent,
             kit.alpha(c.bg_accent, 0.24),
+            look.border_accent,
             c.text_accent,
         )
     } else {
@@ -426,14 +428,24 @@ fn jump_button_palette(look: &KylverLook, active: bool) -> JumpButtonPalette {
             Color::TRANSPARENT,
             Color::TRANSPARENT,
             c.hover,
+            c.border_hover,
             c.text_muted,
         )
     };
-    let ink = readable_body_ink_for_fills(look, c.bg_base, &[fill, hover_fill], preferred_ink);
+    let base = look.transparency.opaque(c.bg_base);
+    let rest_surface = composite_srgb_over(fill, base);
+    let hover_surface = composite_srgb_over(hover, rest_surface);
+    let ink = readable_body_ink_for_fills(
+        look,
+        c.bg_base,
+        &[rest_surface, hover_surface],
+        preferred_ink,
+    );
     JumpButtonPalette {
         fill,
         border,
-        hover_fill,
+        hover,
+        hover_border,
         ink,
     }
 }
@@ -460,7 +472,8 @@ fn jump_button(look: &KylverLook, item: &JumpItem, active: bool) -> El {
         .radius(look.round(6.0))
         .fill(palette.fill)
         .border(1.0, palette.border)
-        .hover_fill(palette.hover_fill)
+        .hover(palette.hover)
+        .hover_border(palette.hover_border)
         .press(c.pressed)
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
@@ -521,7 +534,7 @@ mod tests {
         for active in [false, true] {
             let p = jump_button_palette(&look, active);
             let rest_surface = composite_srgb_over(p.fill, base);
-            let hover_surface = composite_srgb_over(p.hover_fill, base);
+            let hover_surface = composite_srgb_over(p.hover, rest_surface);
             let mid_surface = lerp_color(rest_surface, hover_surface, 0.5);
             let phases = [
                 ("rest", rest_surface),
@@ -550,6 +563,32 @@ mod tests {
             failures.is_empty(),
             "jump_button WCAG AA failures:\n{}",
             failures.join("\n")
+        );
+    }
+
+    #[test]
+    fn jump_button_palette_gives_distinct_hover_border_and_overlay() {
+        let preset = bundled_presets()
+            .into_iter()
+            .next()
+            .expect("bundled preset");
+        let look = KylverLook::from_tokens(&preset);
+
+        let inactive = jump_button_palette(&look, false);
+        assert_eq!(inactive.fill, Color::TRANSPARENT);
+        assert_eq!(inactive.border, Color::TRANSPARENT);
+        assert!(inactive.hover.a > 0.0);
+        assert!(inactive.hover_border.a > 0.5);
+
+        let active = jump_button_palette(&look, true);
+        let composed_hover_a = active.hover.a + active.fill.a * (1.0 - active.hover.a);
+        assert!(active.fill.a > 0.15);
+        assert!(active.border.a > 0.5);
+        assert_eq!(active.hover_border, active.border);
+        assert!(
+            composed_hover_a - active.fill.a >= 0.15,
+            "active hover overlay delta too small: rest={} composed={composed_hover_a}",
+            active.fill.a
         );
     }
 }
