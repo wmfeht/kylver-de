@@ -1791,6 +1791,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "kylver-recorder"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "clap",
+ "kylver-protocol",
+ "kylver-tokens",
+ "libc",
+ "pipewire",
+ "pkg-config",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "kylver-services"
 version = "0.1.0"
 dependencies = [

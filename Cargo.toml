@@ -24,6 +24,7 @@ members = [
     # Layer 4 — Thin binaries & dev harnesses
     "crates/kylver",
     "crates/kylver-portal",
+    "crates/kylver-recorder",
     "crates/kylver-shell",
     "crates/kylver-settings",
     "crates/kylver-shell-harness",
