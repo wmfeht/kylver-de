@@ -15,6 +15,7 @@ pub const REQUIRED_ARCH_DEPENDS: &[&str] = &[
     "mesa",
     "pam",
     "pipewire",
+    "ffmpeg",
     "seatd",
     "xdg-desktop-portal",
     "libxkbcommon",

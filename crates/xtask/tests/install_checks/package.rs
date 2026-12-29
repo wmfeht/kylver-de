@@ -4,8 +4,9 @@ use super::*;
 
 pub(crate) fn binaries(pkgdir: &Path) {
     // 1. All binaries in <pkgdir>/usr/bin (0755)
-    assert_eq!(BINARIES.len(), 6);
+    assert_eq!(BINARIES.len(), 7);
     assert!(BINARIES.contains(&"kylver-portal"));
+    assert!(BINARIES.contains(&"kylver-recorder"));
     assert!(BINARIES.contains(&"kylver-broker"));
     assert!(!BINARIES.contains(&"kylver-dev-driver"));
     for bin in BINARIES {
@@ -283,6 +284,7 @@ pub(crate) fn chroot_files(pkgdir: &Path) {
         &[
             "usr/bin/kylver",
             "usr/bin/kylver-portal",
+            "usr/bin/kylver-recorder",
             "usr/share/wayland-sessions/kylver.desktop",
             "usr/lib/systemd/user/kylver.service",
             "usr/lib/systemd/user/xdg-desktop-portal-kylver.service",

@@ -87,6 +87,7 @@ pub enum Component {
     Shell,
     Settings,
     Portal,
+    Recorder,
     Broker,
     Ctl,
     Compositor,
@@ -99,6 +100,7 @@ impl Component {
         Self::Shell,
         Self::Settings,
         Self::Portal,
+        Self::Recorder,
         Self::Broker,
         Self::Ctl,
         Self::Assets,
@@ -110,6 +112,7 @@ impl Component {
             Self::Shell => "shell",
             Self::Settings => "settings",
             Self::Portal => "portal",
+            Self::Recorder => "recorder",
             Self::Broker => "broker",
             Self::Ctl => "ctl",
             Self::Compositor => "compositor",
@@ -143,6 +146,7 @@ impl Component {
                 )),
                 is_assets: false,
             },
+            Self::Recorder => ComponentSpec::binary_only("kylver-recorder"),
             Self::Broker => ComponentSpec {
                 binary: Some("kylver-broker"),
                 unit: Some((
@@ -663,7 +667,7 @@ fn describe_post_change_action(component: Component, out: &mut dyn Write) -> Res
             out,
             "[dry-run] Note: compositor changes take effect on next login (live session untouched)."
         )?,
-        Component::Settings | Component::Ctl | Component::Assets => {}
+        Component::Recorder | Component::Settings | Component::Ctl | Component::Assets => {}
     }
     Ok(())
 }
@@ -678,7 +682,9 @@ fn apply_post_change_action(
         Component::Portal => restart_unit("xdg-desktop-portal-kylver.service", ctx),
         Component::Broker => restart_unit("kylver-broker.service", ctx),
         Component::Assets => reload_assets(ctx),
-        Component::Settings | Component::Ctl => report_next_launch(component, is_uninstall, ctx),
+        Component::Recorder | Component::Settings | Component::Ctl => {
+            report_next_launch(component, is_uninstall, ctx)
+        }
         Component::Compositor => {
             writeln!(
                 ctx.stdout,

@@ -1,10 +1,11 @@
 # Workspace Architecture & Crate Layering
 
-The 20-crate Cargo workspace builds the desktop, the development tools (`kylver-shell-harness`, `kylver-dev-driver` and `kylver-test-host`), and the `xtask` installer.
+The 21-crate Cargo workspace builds the desktop, the development tools (`kylver-shell-harness`, `kylver-dev-driver` and `kylver-test-host`), and the `xtask` installer.
 
 - **`kylver`** — Smithay Wayland compositor, single-pass Vulkan/`wgpu` GPU host, Rune SSD, Luau layouts, Elm reducer/spring engine, `ShellSupervisor`, and `--session` login entrypoint.
 - **`kylver-shell`** — Out-of-process, GPU-free desktop shell daemon (bar, centered launcher, quick settings, dock, notifications/OSD, lock screen, Polkit & ScreenCast modals, Luau extensions) streaming Rune instances and incremental `R8` glyph atlas rows over `kylver_shell_v1` + `memfd`.
 - **`kylver-portal`** — Standalone out-of-process XDG Desktop Portal backend (`org.freedesktop.impl.portal.desktop.kylver`) quarantining `pipewire`/`libspa` outside the compositor and shell.
+- **`kylver-recorder`** — Standalone out-of-process screen recorder binary linking system `libav*` via a C shim (`c/libav_shim.c`) and native `pipewire` audio capture.
 - **`kylver-settings`** — Standalone GPU-free 15-page Desktop Settings application rendered over `kylver_rune_surface_v1`.
 - **`kylverctl`** — Lightweight native Rust control CLI for IPC control and `kylverctl doctor` diagnostics.
 - **`kylver-broker`** — Per-user [automation](./computer-use.md) service for broker sessions, readiness, and redacted journals.
@@ -50,6 +51,7 @@ The 20-crate Cargo workspace builds the desktop, the development tools (`kylver-
 | `crates/kylver` | `kylver` | `kylver-compositor`, `kylver-core` |
 | `crates/kylver-shell` | `kylver-shell` | `kylver-luau`, `kylver-services`, `kylver-shell-core`, `kylver-shell-ui` |
 | `crates/kylver-portal` | `kylver-portal` | `kylver-protocol` (`client`), `kylver-tokens` |
+| `crates/kylver-recorder` | `kylver-recorder` | `kylver-protocol`, `kylver-tokens` |
 | `crates/kylver-settings` | `kylver-settings` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-tokens` |
 | `crates/kylver-shell-harness` | `kylver-shell-harness` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-tokens` (dev-only headless harness) |
 | `crates/kylver-broker` | `kylver-broker` | `kylver-protocol` (`default-features = false`) |
@@ -77,6 +79,7 @@ flowchart BT
     b_kylver(["kylver"])
     b_shell(["kylver-shell"])
     b_portal(["kylver-portal"])
+    b_rec(["kylver-recorder"])
     b_settings(["kylver-settings"])
     b_ctl(["kylverctl"])
 
@@ -128,6 +131,9 @@ flowchart BT
     proto --> b_portal
     tokens --> b_portal
 
+    proto --> b_rec
+    tokens --> b_rec
+
     kit --> b_settings
     luau --> b_settings
     proto --> b_settings
@@ -142,13 +148,14 @@ flowchart BT
 ## Layering Invariants (`deny.toml` & Workspace Lints)
 
 1. **Pure core stays pure:** `kylver-tokens`, `kylver-protocol`, `kylver-core`, and `kylver-luau` never depend on Smithay, Vulkan/`wgpu`, or Rune.
-2. **Process isolation in Cargo too:** `kylver-shell`, `kylver-settings`, `kylver-portal`, and `kylverctl` never depend on `kylver-gpu`, `kylver-ssd`, or `kylver-compositor`. `kylver-shell` and `kylver-settings` remain GPU-free at runtime (`FontSmoothing::Off`, zero Vulkan/`wgpu` initialization).
-3. **Strict PipeWire & GTK quarantine (`deny.toml`):** `gtk4` and `gdk4` are banned workspace-wide. `pipewire` (`wrappers = ["kylver-portal"]`) and `libspa` (`wrappers = ["kylver-portal", "pipewire"]`) are quarantined strictly to `kylver-portal`, so ScreenCast consumers can never stall DRM VSync or bloat the shell.
+2. **Process isolation in Cargo too:** `kylver-shell`, `kylver-settings`, `kylver-portal`, `kylver-recorder`, and `kylverctl` never depend on `kylver-gpu`, `kylver-ssd`, or `kylver-compositor`. `kylver-shell` and `kylver-settings` remain GPU-free at runtime (`FontSmoothing::Off`, zero Vulkan/`wgpu` initialization).
+3. **Strict PipeWire & GTK quarantine (`deny.toml`):** `gtk4` and `gdk4` are banned workspace-wide. `pipewire` (`wrappers = ["kylver-portal", "kylver-recorder"]`) and `libspa` (`wrappers = ["kylver-portal", "kylver-recorder", "pipewire"]`) are quarantined strictly to `kylver-portal` and `kylver-recorder`, so ScreenCast consumers and video recording can never stall DRM VSync or bloat the shell.
 4. **`kylverctl` stays tiny:** Depends only on `kylver-protocol`, `kylver-tokens`, and lightweight CLI/serialization crates—never `tokio`, `zbus`, Rune, Smithay, `mlua`, PipeWire, or GPU crates.
 5. **Quarantined `unsafe` & zero GLES/EGL:** Workspace lints set `unsafe_code = "deny"` and `multiple_unsafe_ops_per_block = "deny"`. All `unsafe` is confined to minimal FFI/buffer boundaries with `#[expect(unsafe_code, reason = "...")]` and `// SAFETY:` comments:
    - Vulkan/DMA-BUF/explicit-sync interop in `crates/kylver-gpu/src/{device,transfer,client_import,dmabuf_bridge,explicit_sync,scanout_target}/`
    - `wl_shm` raw-pointer buffer helpers (`crates/kylver-compositor/src/backend/scene/surface_extract.rs`, `crates/kylver-compositor/src/capture/shm.rs`) and async-signal-safe `pre_exec` `RLIMIT_NOFILE` restoration (`crates/kylver-compositor/src/rlimit.rs`); DRM and nested backends remain 100% safe Rust with zero `GlesRenderer`/EGL
    - PipeWire/`libspa` C-FFI in `crates/kylver-portal/src/pw_stream/ffi.rs`
+   - `libav*` C-FFI shim (`crates/kylver-recorder/c/libav_shim.{h,c}`), `mmap`, `DMA_BUF_IOCTL_SYNC`, and fd/priority helpers in `crates/kylver-recorder/src/libav/mod.rs`
    - PAM C-FFI in `crates/kylver-services/src/pam/{linux_pam.rs,identity.rs}`
 6. **Self-contained Rune pin:** `anomalyco/rune`, `rune-fx`, and `rune-kit` stay locked to one git revision in the root `Cargo.toml`; external `wgpu` and `wgpu-hal` crates are banned via `deny.toml`.
 
