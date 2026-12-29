@@ -16,9 +16,9 @@ use crate::look::Families;
 
 pub const DEFAULT_UI_FONT_FAMILY: &str = "Inter";
 
-pub const DEFAULT_MONO_FONT_FAMILY: &str = "JetBrainsMono Nerd Font";
+pub const DEFAULT_MONO_FONT_FAMILY: &str = "FiraCode Nerd Font";
 
-pub const DEFAULT_NERD_FONT_FAMILY: &str = "JetBrainsMono Nerd Font";
+pub const DEFAULT_NERD_FONT_FAMILY: &str = "FiraCode Nerd Font";
 
 const MAX_FONT_SCAN_DIRS: usize = 512;
 
@@ -403,19 +403,20 @@ impl<'a> FaceNames<'a> {
                 .any(|prefix| self.family.starts_with(prefix))
                 || stems.iter().any(|prefix| self.stem.starts_with(prefix))
         };
-        if matches(
-            &["jetbrainsmono nerd", "jetbrainsmono nf"],
-            &["jetbrainsmononerd"],
-        ) {
+        if matches(&["firacode nerd", "firacode nf"], &["firacodenerd"]) {
             0
         } else if matches(
             &[
-                "firacode nerd",
-                "firacode nf",
+                "jetbrainsmono nerd",
+                "jetbrainsmono nf",
                 "caskaydiamono nerd",
                 "caskaydiacove nerd",
             ],
-            &["firacodenerd", "caskaydiamononerd", "caskaydiacovenerd"],
+            &[
+                "jetbrainsmononerd",
+                "caskaydiamononerd",
+                "caskaydiacovenerd",
+            ],
         ) {
             1
         } else if self.is_symbols() {
@@ -915,7 +916,7 @@ malformed-line
         );
         assert_eq!(
             mono,
-            "\"JetBrainsMono Nerd Font\", \"JetBrainsMono Nerd Font Propo\""
+            "\"FiraCode Nerd Font\", \"JetBrainsMono Nerd Font Propo\""
         );
 
         // Deduplicates case-insensitively and splits comma-separated CSS family lists cleanly.
@@ -957,7 +958,7 @@ malformed-line
             nerd_family: "FiraCode Nerd Font Propo",
             nerd_font_path: Some(PathBuf::from("/virtual/FiraCodeNerdFontPropo-Regular.ttf")),
             sans: "\"Inter\", \"FiraCode Nerd Font Propo\"",
-            mono: "\"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font Propo\"",
+            mono: "\"FiraCode Nerd Font\", \"FiraCode Nerd Font Propo\"",
         };
 
         // `families_with_custom_ui` keeps `mono` monospace (never proportional "Inter").
@@ -968,7 +969,7 @@ malformed-line
         );
         assert_eq!(
             custom_mono,
-            "\"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font Propo\""
+            "\"FiraCode Nerd Font\", \"FiraCode Nerd Font Propo\""
         );
 
         let mut rt = Runtime::new((), empty_view, (100.0, 40.0), Env::new(false, 1.0));
@@ -977,12 +978,13 @@ malformed-line
             rt.font_families(),
             (
                 "\"Inter\", \"FiraCode Nerd Font Propo\"",
-                "\"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font Propo\""
+                "\"FiraCode Nerd Font\", \"FiraCode Nerd Font Propo\""
             )
         );
 
-        // Comma-separated CSS family lists in `Families` split and deduplicate cleanly.
-        let custom = Families::new("\"IBM Plex Sans\", \"Inter\"", "FiraCode Nerd Font");
+        // Comma-separated CSS family lists in `Families` split and deduplicate cleanly,
+        // and explicit user mono overrides stay ahead of the default and Nerd Font fallback.
+        let custom = Families::new("\"IBM Plex Sans\", \"Inter\"", "JetBrainsMono Nerd Font");
         apply_shell_fonts_to_runtime(&mut rt, &synthetic, Some(&custom));
         let (sans, mono) = rt.font_families();
         assert_eq!(
@@ -991,8 +993,54 @@ malformed-line
         );
         assert_eq!(
             mono,
-            "\"FiraCode Nerd Font\", \"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font Propo\""
+            "\"JetBrainsMono Nerd Font\", \"FiraCode Nerd Font\", \"FiraCode Nerd Font Propo\""
         );
+    }
+
+    #[test]
+    fn defaults_and_ranking_prefer_firacode_with_jetbrains_fallback() {
+        assert_eq!(DEFAULT_UI_FONT_FAMILY, "Inter");
+        assert_eq!(DEFAULT_MONO_FONT_FAMILY, "FiraCode Nerd Font");
+        assert_eq!(DEFAULT_NERD_FONT_FAMILY, "FiraCode Nerd Font");
+
+        let candidates = vec![
+            cand(
+                "JetBrainsMono Nerd Font Propo",
+                "Regular",
+                "/fonts/JetBrainsMonoNerdFontPropo-Regular.ttf",
+            ),
+            cand(
+                "JetBrainsMono Nerd Font",
+                "Regular",
+                "/fonts/JetBrainsMonoNerdFont-Regular.ttf",
+            ),
+            cand(
+                "FiraCode Nerd Font Propo",
+                "Regular",
+                "/fonts/FiraCodeNerdFontPropo-Regular.ttf",
+            ),
+            cand(
+                "FiraCode Nerd Font",
+                "Regular",
+                "/fonts/FiraCodeNerdFont-Regular.ttf",
+            ),
+        ];
+        let ranked = rank_nerd_font_candidates(None, &candidates);
+        let families: Vec<&str> = ranked.iter().map(|c| c.family.as_str()).collect();
+        assert_eq!(
+            families,
+            vec![
+                "FiraCode Nerd Font Propo",
+                "JetBrainsMono Nerd Font Propo",
+                "FiraCode Nerd Font",
+                "JetBrainsMono Nerd Font",
+            ]
+        );
+
+        let fallback_only = &candidates[..2];
+        let best_fallback =
+            select_best_nerd_font(None, fallback_only).expect("must fall back to JetBrainsMono");
+        assert_eq!(best_fallback.family, "JetBrainsMono Nerd Font Propo");
     }
 
     #[test]
