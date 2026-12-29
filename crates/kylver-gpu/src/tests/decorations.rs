@@ -421,3 +421,135 @@ fn decoration_host_renders_liquid_metal_border_via_rune_fx_and_animates() {
         "switching from 1-layer LiquidMetal to 2-layer PlasmaLightning after GPU reset must render"
     );
 }
+
+#[test]
+fn decoration_host_renders_single_edge_solid_borders_only_on_selected_edge() {
+    use rune::render::{KIND_RECT, NO_CLIP};
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut host = crate::DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+    host.begin_frame();
+
+    let edge_samples = [
+        ("top", [4.0, 0.0, 0.0, 0.0], (64usize, 30usize)),
+        ("right", [0.0, 4.0, 0.0, 0.0], (97usize, 64usize)),
+        ("bottom", [0.0, 0.0, 4.0, 0.0], (64usize, 97usize)),
+        ("left", [0.0, 0.0, 0.0, 4.0], (30usize, 64usize)),
+    ];
+
+    for (idx, &(name, widths, _)) in edge_samples.iter().enumerate() {
+        let instances = [Instance {
+            rect: [28.0, 28.0, 72.0, 72.0],
+            radii: [0.0; 4],
+            fill: [0.0; 4],
+            border: [0.35, 0.65, 1.0, 1.0],
+            params: [4.0, KIND_RECT, 0.5, 1.0],
+            uv: widths,
+            clip: NO_CLIP,
+            fade: [0; 4],
+        }];
+        let (meta, _) = host
+            .ensure_nine_slice_patch(&ctx, 0xE000 + idx as u64, 128, 128, &instances, &[])
+            .expect("render single-edge solid border");
+        let rgba = host
+            .output(meta.surface_id)
+            .and_then(PanelRenderOutput::as_pixels)
+            .expect("offscreen pixels");
+
+        assert_single_lit_edge(rgba, 128, name, &edge_samples);
+    }
+}
+
+fn assert_single_lit_edge(
+    rgba: &[u8],
+    stride: usize,
+    expected: &str,
+    samples: &[(&str, [f32; 4], (usize, usize))],
+) {
+    for &(sample_name, _, (x, y)) in samples {
+        let offset = (y * stride + x) * 4;
+        let alpha = rgba[offset + 3];
+        if sample_name == expected {
+            assert!(
+                alpha > 200,
+                "{expected} edge must be lit at ({x}, {y}), got {:?}",
+                &rgba[offset..offset + 4]
+            );
+        } else {
+            assert_eq!(
+                alpha,
+                0,
+                "{expected} border must not draw on {sample_name} edge ({x}, {y}), got {:?}",
+                &rgba[offset..offset + 4]
+            );
+        }
+    }
+    let center_offset = (64 * stride + 64) * 4;
+    assert_eq!(
+        rgba[center_offset + 3],
+        0,
+        "{expected} border interior must stay clear"
+    );
+}
+
+#[test]
+fn decoration_host_renders_single_edge_gradient_border_only_on_selected_edge() {
+    use kylver_core::{MAX_DECORATION_GRADIENT_STOPS, WindowId};
+    use rune::render::{KIND_EFFECT, NO_CLIP};
+
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut host = crate::DecorationRenderHost::new_offscreen(&ctx).expect("decoration host");
+
+    let mut stops = [(0.0_f32, [0.0_f32; 4]); MAX_DECORATION_GRADIENT_STOPS];
+    stops[0] = (0.0, [1.0, 0.2, 0.4, 1.0]);
+    stops[1] = (1.0, [0.2, 0.9, 0.6, 1.0]);
+
+    let effects = [crate::GradientRingDraw {
+        rect: [8.0, 8.0, 112.0, 112.0],
+        radii: [0.0; 4],
+        widths: [4.0, 0.0, 0.0, 0.0],
+        is_conic: false,
+        angle_rad: 0.0,
+        stop_count: 2,
+        stops,
+    }];
+    let instances = [Instance {
+        rect: [8.0, 8.0, 112.0, 112.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [0.0, KIND_EFFECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: NO_CLIP,
+        fade: [0; 4],
+    }];
+
+    let meta = host
+        .render_window_full_frame(&ctx, WindowId(4), 1, 0xE100, 128, 128, &instances, &effects)
+        .expect("render single-edge gradient border");
+    let rgba = host
+        .output(meta.surface_id)
+        .and_then(PanelRenderOutput::as_pixels)
+        .expect("gradient pixels");
+
+    let top = (10 * 128 + 64) * 4;
+    assert!(
+        rgba[top + 3] > 200,
+        "top gradient edge must be opaque, got {:?}",
+        &rgba[top..top + 4]
+    );
+    for (edge, (x, y)) in [
+        ("right", (117usize, 64usize)),
+        ("bottom", (64usize, 117usize)),
+        ("left", (10usize, 64usize)),
+        ("center", (64usize, 64usize)),
+    ] {
+        let off = (y * 128 + x) * 4;
+        assert_eq!(
+            rgba[off + 3],
+            0,
+            "top-only gradient border must not draw on {edge} ({x}, {y}), got {:?}",
+            &rgba[off..off + 4]
+        );
+    }
+}
