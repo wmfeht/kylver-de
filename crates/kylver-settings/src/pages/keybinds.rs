@@ -11,7 +11,7 @@ use kylver_services::EditorTarget;
 use rune::{El, col, row, text};
 
 mod toolbar;
-pub use toolbar::{toolbar_bar, toolbar_bar_for};
+pub use toolbar::{KEYBIND_SEARCH_KEY, toolbar_bar, toolbar_bar_for};
 
 use crate::controls::{
     BadgeTone, KeycapSpec, Range, RowSpec, action_button, badge_pill, card_surface,
@@ -87,6 +87,8 @@ const STATIC_METAS: &[SearchMeta] = &[
 
 struct ViewFilter<'a> {
     query: &'a SearchQuery,
+    local_query: &'a SearchQuery,
+    local_query_raw: &'a str,
     filter: KeybindFilter,
     search_chord: Option<&'a str>,
     any_conflicts: bool,
@@ -94,7 +96,15 @@ struct ViewFilter<'a> {
 
 impl ViewFilter<'_> {
     fn has_active_list_filter(&self) -> bool {
-        self.filter != KeybindFilter::All || self.search_chord.is_some()
+        self.filter != KeybindFilter::All
+            || self.search_chord.is_some()
+            || !self.local_query.is_empty()
+    }
+
+    fn only_local_search_active(&self) -> bool {
+        !self.local_query.is_empty()
+            && self.filter == KeybindFilter::All
+            && self.search_chord.is_none()
     }
 
     fn matches_entry(&self, kb: &KeybindEntry) -> bool {
@@ -109,7 +119,8 @@ impl ViewFilter<'_> {
         {
             return false;
         }
-        keybind_matches(kb, self.query, self.any_conflicts)
+        keybind_matches(kb, self.query, self.any_conflicts, true)
+            && keybind_matches(kb, self.local_query, self.any_conflicts, false)
     }
 
     fn matches_static(&self, meta: SearchMeta, overridden: bool) -> bool {
@@ -119,7 +130,7 @@ impl ViewFilter<'_> {
         if self.filter == KeybindFilter::Changed && !overridden {
             return false;
         }
-        meta.matches(self.query)
+        meta.matches(self.query) && meta.matches(self.local_query)
     }
 }
 
@@ -162,7 +173,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     state
         .keybinds
         .iter()
-        .any(|kb| keybind_matches(kb, query, any_conflicts))
+        .any(|kb| keybind_matches(kb, query, any_conflicts, true))
 }
 
 fn query_as_canonical_chord(query: &SearchQuery) -> Option<String> {
@@ -174,14 +185,19 @@ fn query_as_canonical_chord(query: &SearchQuery) -> Option<String> {
     joined.contains('+').then(|| canonical_chord(&joined))?
 }
 
-fn keybind_matches(kb: &KeybindEntry, query: &SearchQuery, any_conflicts: bool) -> bool {
+fn keybind_matches(
+    kb: &KeybindEntry,
+    query: &SearchQuery,
+    any_conflicts: bool,
+    allow_page_wide: bool,
+) -> bool {
     if query.is_empty() {
         return true;
     }
     if query.tokens() == ["conflict"] && any_conflicts {
         return !kb.conflict_with.is_empty();
     }
-    if query.matches_text(PAGE_WIDE_KEYWORDS) {
+    if allow_page_wide && query.matches_text(PAGE_WIDE_KEYWORDS) {
         return true;
     }
     if let Some(target_chord) = query_as_canonical_chord(query)
@@ -206,11 +222,17 @@ fn keybind_matches(kb: &KeybindEntry, query: &SearchQuery, any_conflicts: bool) 
     query.matches_fields(&fields)
 }
 
-fn make_view_filter<'a>(state: &'a SettingsState, query: &'a SearchQuery) -> ViewFilter<'a> {
+fn make_view_filter<'a>(
+    state: &'a SettingsState,
+    query: &'a SearchQuery,
+    local_query: &'a SearchQuery,
+) -> ViewFilter<'a> {
     let any_conflicts = state.keybinds.iter().any(|kb| !kb.conflict_with.is_empty());
     let search = state.keybind_search_state();
     ViewFilter {
         query,
+        local_query,
+        local_query_raw: state.keybind_query().text.trim(),
         filter: search.filter,
         search_chord: search.chord.as_deref(),
         any_conflicts,
@@ -267,21 +289,27 @@ fn category_has_rows(
     }
 }
 
-fn should_show_empty_state(section_count: usize, view_filter: &ViewFilter<'_>) -> bool {
-    section_count == 0 && view_filter.has_active_list_filter()
+fn should_show_empty_state(
+    has_layout_switch: bool,
+    section_count: usize,
+    view_filter: &ViewFilter<'_>,
+) -> bool {
+    !has_layout_switch && section_count == 0 && view_filter.has_active_list_filter()
 }
 
 #[must_use]
 pub fn build(state: &SettingsState) -> Vec<El> {
     let look = &state.look;
     let query = SearchQuery::parse(&state.search_query.text);
-    let view_filter = make_view_filter(state, &query);
+    let local_query = SearchQuery::parse(&state.keybind_query().text);
+    let view_filter = make_view_filter(state, &query, &local_query);
     let sections: Vec<(KeybindCategory, El)> = KeybindCategory::ALL
         .into_iter()
         .filter_map(|cat| category_section(state, cat, &view_filter).map(|card| (cat, card)))
         .collect();
     let workflows_card = workflows_section(state, look, &view_filter);
     let layout_switch_banner = layout_switch_cross_page_card(state, look, &view_filter);
+    let has_layout_switch = layout_switch_banner.is_some();
     let show_reset = !view_filter.has_active_list_filter() && RESET_ALL_META.matches(&query);
 
     let mut out = Vec::new();
@@ -289,7 +317,7 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         out.push(card);
     }
     let section_count = push_rendered_sections(&mut out, look, sections, workflows_card);
-    if should_show_empty_state(section_count, &view_filter) {
+    if should_show_empty_state(has_layout_switch, section_count, &view_filter) {
         out.push(empty_filter_card(look, &view_filter));
     }
     if show_reset {
@@ -336,6 +364,19 @@ fn push_rendered_sections(
     section_count
 }
 
+fn matches_layout_switch_query(query: &SearchQuery, has_conflicts: bool) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if query.tokens() == ["conflict"] {
+        return has_conflicts;
+    }
+    query.matches_fields(&[
+        LAYOUT_SWITCH_TITLE,
+        "layout switch super+space mod+space conflict",
+    ])
+}
+
 fn should_show_layout_switch_card(
     state: &SettingsState,
     view_filter: &ViewFilter<'_>,
@@ -347,12 +388,9 @@ fn should_show_layout_switch_card(
     if view_filter.filter == KeybindFilter::Conflicting && !has_conflicts {
         return false;
     }
-    let matches_text = view_filter.query.is_empty()
-        || view_filter.query.matches_fields(&[
-            LAYOUT_SWITCH_TITLE,
-            "layout switch super+space mod+space conflict",
-        ]);
-    if !matches_text {
+    if !matches_layout_switch_query(view_filter.query, has_conflicts)
+        || !matches_layout_switch_query(view_filter.local_query, has_conflicts)
+    {
         return false;
     }
     let kb = &state.input_config.config.keyboard;
@@ -431,6 +469,10 @@ fn layout_switch_cross_page_card(
 }
 
 fn empty_filter_copy(view_filter: &ViewFilter<'_>) -> (String, &'static str) {
+    let local_raw = view_filter.local_query_raw;
+    if !local_raw.is_empty() {
+        return empty_local_search_copy(local_raw, view_filter);
+    }
     if let Some(chord) = view_filter.search_chord {
         return (
             format!("No shortcuts match {}", format_display_chord(chord)),
@@ -453,8 +495,42 @@ fn empty_filter_copy(view_filter: &ViewFilter<'_>) -> (String, &'static str) {
     }
 }
 
+fn empty_local_search_copy(
+    local_raw: &str,
+    view_filter: &ViewFilter<'_>,
+) -> (String, &'static str) {
+    if let Some(chord) = view_filter.search_chord {
+        return (
+            format!(
+                "No shortcuts match \u{201C}{local_raw}\u{201D} and {}",
+                format_display_chord(chord)
+            ),
+            "Clear the search or active filters to see all bindings.",
+        );
+    }
+    match view_filter.filter {
+        KeybindFilter::Changed => (
+            format!("No changed shortcuts match \u{201C}{local_raw}\u{201D}"),
+            "Clear the search or switch back to All to see more bindings.",
+        ),
+        KeybindFilter::Conflicting => (
+            format!("No conflicting shortcuts match \u{201C}{local_raw}\u{201D}"),
+            "Clear the search or switch back to All to see more bindings.",
+        ),
+        KeybindFilter::All => (
+            format!("No shortcuts match \u{201C}{local_raw}\u{201D}"),
+            "Clear the search or active filters to see all bindings.",
+        ),
+    }
+}
+
 fn empty_filter_card(look: &KylverLook, view_filter: &ViewFilter<'_>) -> El {
     let (title, description) = empty_filter_copy(view_filter);
+    let clear_label = if view_filter.only_local_search_active() {
+        "Clear search"
+    } else {
+        "Clear filters"
+    };
     group_card(
         look,
         vec![Some(option_row(
@@ -463,7 +539,7 @@ fn empty_filter_card(look: &KylverLook, view_filter: &ViewFilter<'_>) -> El {
             action_button(
                 look,
                 "keybinds-clear-filters".to_owned(),
-                "Clear filters",
+                clear_label,
                 Some(IconName::Close),
                 false,
                 false,

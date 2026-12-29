@@ -265,6 +265,7 @@ impl SettingsState {
 
     pub fn clear_keybind_filters(&mut self) {
         self.cancel_recording_keybind();
+        self.nav.keybind_query.clear();
         self.nav.keybind_search.filter = KeybindFilter::All;
         self.nav.keybind_search.chord = None;
         self.nav.keybind_search.active_jump = None;

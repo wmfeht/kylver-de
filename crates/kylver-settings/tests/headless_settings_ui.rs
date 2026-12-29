@@ -61,6 +61,8 @@ mod keybinds;
 mod keybinds_conflicts;
 #[path = "headless_settings_ui/keybinds_jump_feedback.rs"]
 mod keybinds_jump_feedback;
+#[path = "headless_settings_ui/keybinds_search.rs"]
+mod keybinds_search;
 #[path = "headless_settings_ui/launcher_settings.rs"]
 mod launcher_settings;
 #[path = "headless_settings_ui/network_labels.rs"]
