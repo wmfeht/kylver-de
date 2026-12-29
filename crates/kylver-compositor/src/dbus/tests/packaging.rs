@@ -133,6 +133,10 @@ pub(super) fn compositor_service(repo_root: &Path) {
         compositor_envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
         "kylver.service must set MALLOC_MMAP_THRESHOLD_=131072"
     );
+    assert!(
+        compositor_envs.contains(&"__GL_4718a5=0"),
+        "kylver.service must set __GL_4718a5=0 to work around NVIDIA R610-R620 vkQueueSubmit leak"
+    );
     let portal_raw =
         fs::read_to_string(repo_root.join("systemd/xdg-desktop-portal-kylver.service"))
             .expect("read systemd/xdg-desktop-portal-kylver.service");
@@ -145,6 +149,10 @@ pub(super) fn compositor_service(repo_root: &Path) {
     assert!(
         portal_envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
         "xdg-desktop-portal-kylver.service must set MALLOC_MMAP_THRESHOLD_=131072"
+    );
+    assert!(
+        !portal_envs.iter().any(|v| v.contains("__GL_4718a5")),
+        "xdg-desktop-portal-kylver.service must not set __GL_4718a5"
     );
 }
 
@@ -199,6 +207,10 @@ pub(super) fn shell_service(repo_root: &Path) {
     assert!(
         shell_envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
         "kylver-shell.service must set MALLOC_MMAP_THRESHOLD_=131072"
+    );
+    assert!(
+        !shell_envs.iter().any(|v| v.contains("__GL_4718a5")),
+        "kylver-shell.service must not set __GL_4718a5"
     );
 }
 
@@ -363,5 +375,30 @@ pub(super) fn portal_service(repo_root: &Path) {
             ("ExecStart", "/usr/bin/kylver-portal"),
             ("Restart", "on-failure"),
         ],
+    );
+}
+
+pub(super) fn nvidia_application_profile(repo_root: &Path) {
+    let raw = fs::read_to_string(repo_root.join("data/nvidia/50-kylver.json"))
+        .expect("read data/nvidia/50-kylver.json");
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).expect("NVIDIA profile must be valid JSON");
+    let rules = value["rules"].as_array().expect("rules array");
+    let rule = rules
+        .iter()
+        .find(|r| r["pattern"]["feature"] == "procname" && r["pattern"]["matches"] == "kylver")
+        .expect("rule matching procname=kylver");
+    let profile_name = rule["profile"].as_str().expect("profile name string");
+    let profiles = value["profiles"].as_array().expect("profiles array");
+    let profile = profiles
+        .iter()
+        .find(|p| p["name"] == profile_name)
+        .expect("matching profile entry");
+    let settings = profile["settings"].as_array().expect("settings array");
+    assert!(
+        settings
+            .iter()
+            .any(|s| s["key"] == "GL4718a5" && s["value"] == 0),
+        "NVIDIA profile must set GL4718a5 to 0"
     );
 }

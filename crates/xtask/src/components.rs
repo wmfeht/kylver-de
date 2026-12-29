@@ -468,6 +468,7 @@ fn install_unit_file(
             bin_dir: &plan.layout.runtime_bin_dir,
             data_dir: &plan.layout.runtime_kylver_data_dir,
             ensure_malloc_tuning,
+            ensure_nvidia_vk_workaround: unit_name == "kylver.service",
         },
     );
     install_managed_with_warning(

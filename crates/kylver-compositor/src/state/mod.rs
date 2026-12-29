@@ -110,6 +110,7 @@ mod config_input;
 mod config_reloads;
 mod dispatch;
 mod effects;
+pub(crate) use effects::scrub_user_app_env;
 mod frames;
 mod ghost_catalog;
 mod gpu_resources;

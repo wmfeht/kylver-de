@@ -98,9 +98,10 @@ pub(super) fn launch(
         .env("XDG_SESSION_TYPE", "wayland")
         .env("XCURSOR_SIZE", xcursor_size)
         .env("XCURSOR_THEME", xcursor_theme)
-        .env_remove("DISPLAY");
+        .env_remove("DISPLAY")
+        .env_remove("__GL_4718a5");
     for (key, value) in extra_env {
-        if key != "WAYLAND_SOCKET" {
+        if key != "WAYLAND_SOCKET" && key != "__GL_4718a5" {
             cmd.env(key, value);
         }
     }

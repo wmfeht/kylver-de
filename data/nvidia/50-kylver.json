@@ -1,0 +1,22 @@
+{
+  "rules": [
+    {
+      "pattern": {
+        "feature": "procname",
+        "matches": "kylver"
+      },
+      "profile": "KylverDisableGL4718a5"
+    }
+  ],
+  "profiles": [
+    {
+      "name": "KylverDisableGL4718a5",
+      "settings": [
+        {
+          "key": "GL4718a5",
+          "value": 0
+        }
+      ]
+    }
+  ]
+}

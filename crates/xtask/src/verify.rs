@@ -114,7 +114,7 @@ pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Resu
 
     writeln!(
         out,
-        "Staging verification passed for {} (prefix {}): {} binaries, {} asset dirs, {} extensions, {} sync targets, {} systemd units, {} D-Bus services, portal/desktop entries, and PAM policy verified.",
+        "Staging verification passed for {} (prefix {}): {} binaries, {} asset dirs, {} extensions, {} sync targets, {} systemd units, {} D-Bus services, portal/desktop entries, NVIDIA application profile, and PAM policy verified.",
         args.destdir.display(),
         runtime_prefix.display(),
         BINARIES.len(),
@@ -209,7 +209,7 @@ pub fn run_verify_arch_pkg(args: &VerifyArchPkgArgs, out: &mut dyn Write) -> Res
 
     writeln!(
         out,
-        "Arch package verification passed for {}: .PKGINFO, .INSTALL, {} binaries, {} asset dirs, {} extensions, {} sync targets, {} systemd units, {} D-Bus services, portal/desktop entries, and PAM policy verified.",
+        "Arch package verification passed for {}: .PKGINFO, .INSTALL, {} binaries, {} asset dirs, {} extensions, {} sync targets, {} systemd units, {} D-Bus services, portal/desktop entries, NVIDIA application profile, and PAM policy verified.",
         args.package.display(),
         BINARIES.len(),
         BUNDLED_ASSET_DIRS.len(),

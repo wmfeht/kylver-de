@@ -12,8 +12,8 @@ pub use desktop::{
 
 mod systemd;
 pub use systemd::{
-    MALLOC_ARENA_ENV, MALLOC_MMAP_ENV, UnitRenderParams, escape_systemd_quoted,
-    format_systemd_exec_path, render_systemd_unit,
+    MALLOC_ARENA_ENV, MALLOC_MMAP_ENV, NVIDIA_VK_SUBMIT_LEAK_ENV, UnitRenderParams,
+    escape_systemd_quoted, format_systemd_exec_path, render_systemd_unit,
 };
 
 fn safe_unquoted(raw: &str) -> bool {
@@ -246,6 +246,7 @@ WantedBy=kylver-session.target
                 bin_dir: Path::new("/opt/my bin 100%"),
                 data_dir: Path::new("/opt/share/kylver"),
                 ensure_malloc_tuning: true,
+                ensure_nvidia_vk_workaround: false,
             },
         );
         assert!(rendered.starts_with("# managed-by: kylver\n"));
@@ -275,6 +276,7 @@ Environment=MALLOC_MMAP_THRESHOLD_=131072
                 bin_dir: Path::new("/usr/bin"),
                 data_dir: Path::new("/usr/share/kylver"),
                 ensure_malloc_tuning: true,
+                ensure_nvidia_vk_workaround: false,
             },
         );
         assert_eq!(
@@ -312,6 +314,7 @@ ExecStart=/usr/bin/kylver-portal
                 bin_dir: Path::new("/usr/local/bin"),
                 data_dir: Path::new("/usr/local/share/kylver"),
                 ensure_malloc_tuning: false,
+                ensure_nvidia_vk_workaround: false,
             },
         );
         assert!(custom.starts_with("# managed-by: kylver\n"));
@@ -326,6 +329,7 @@ ExecStart=/usr/bin/kylver-portal
                 bin_dir: Path::new(r#"/opt/my "bin" 100%"#),
                 data_dir: Path::new("/opt/share/kylver"),
                 ensure_malloc_tuning: false,
+                ensure_nvidia_vk_workaround: false,
             },
         );
         assert!(spaced.contains(r#"ExecStart="/opt/my \"bin\" 100%%/kylver-portal""#));
@@ -343,6 +347,7 @@ ExecStart=/usr/bin/kylver-portal-extra --keep
                 bin_dir: Path::new("/opt/bin"),
                 data_dir: Path::new("/opt/share/kylver"),
                 ensure_malloc_tuning: false,
+                ensure_nvidia_vk_workaround: false,
             },
         );
         assert!(boundary.contains("ExecStart=/opt/bin/kylver-portal --verbose\n"));
@@ -401,5 +406,50 @@ Exec=/usr/bin/kylver-portal-extra
             "# managed-by: kylver\n[portal]\nDBusName=org.freedesktop.impl.portal.desktop.kylver\n"
         );
         assert_eq!(render_managed_config_file(&rendered), rendered);
+    }
+
+    #[test]
+    fn render_systemd_unit_injects_nvidia_vk_workaround_once_and_ignores_comments() {
+        let commented = "\
+[Unit]
+Description=Compositor
+
+[Service]
+ExecStart=/usr/bin/kylver --external-shell
+# Environment=__GL_4718a5=0
+";
+        let rendered = render_systemd_unit(
+            commented,
+            &UnitRenderParams {
+                bin_dir: Path::new("/usr/bin"),
+                data_dir: Path::new("/usr/share/kylver"),
+                ensure_malloc_tuning: true,
+                ensure_nvidia_vk_workaround: true,
+            },
+        );
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| *line == NVIDIA_VK_SUBMIT_LEAK_ENV)
+                .count(),
+            1
+        );
+
+        let rerendered = render_systemd_unit(
+            &rendered,
+            &UnitRenderParams {
+                bin_dir: Path::new("/usr/bin"),
+                data_dir: Path::new("/usr/share/kylver"),
+                ensure_malloc_tuning: true,
+                ensure_nvidia_vk_workaround: true,
+            },
+        );
+        assert_eq!(
+            rerendered
+                .lines()
+                .filter(|line| *line == NVIDIA_VK_SUBMIT_LEAK_ENV)
+                .count(),
+            1
+        );
     }
 }

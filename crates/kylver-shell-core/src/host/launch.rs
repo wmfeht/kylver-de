@@ -248,6 +248,7 @@ fn configure_command(mut cmd: Command, displays: &Displays) -> Command {
         .env_remove("WAYLAND_SOCKET")
         .env_remove("MALLOC_ARENA_MAX")
         .env_remove("MALLOC_MMAP_THRESHOLD_")
+        .env_remove("__GL_4718a5")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

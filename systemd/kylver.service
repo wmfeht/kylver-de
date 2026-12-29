@@ -18,6 +18,9 @@ TimeoutStopSec=10s
 LimitNOFILE=1024:524288
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=131072
+# Work around NVIDIA R610-R620 vkQueueSubmit host-memory leak (AutoFL interval accumulator).
+# Remove once fixed upstream: https://forums.developer.nvidia.com/t/host-memory-leak-in-wayland-explicit-sync-present-path-eglgears-wayland-repro-rtx-5080-610-43-02/371770
+Environment=__GL_4718a5=0
 Environment=XDG_CURRENT_DESKTOP=kylver
 Environment=XDG_SESSION_TYPE=wayland
 Environment=XDG_SESSION_DESKTOP=kylver

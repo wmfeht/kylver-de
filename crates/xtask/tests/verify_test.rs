@@ -1017,3 +1017,44 @@ fn verify_arch_pkg_handles_colon_filename_and_rejects_special_mode_bits_on_manif
         "msg: {msg}"
     );
 }
+
+#[test]
+fn verify_staging_catches_missing_or_invalid_nvidia_profile() {
+    let fixture = StagingFixture::new("/usr");
+    let profile_path = fixture
+        .destdir
+        .join("usr/share/nvidia/nvidia-application-profiles-rc.d/50-kylver.json");
+
+    fs::remove_file(&profile_path).expect("remove NVIDIA profile");
+    let missing_err = fixture
+        .verify()
+        .expect_err("missing NVIDIA profile must fail staging verification");
+    assert!(
+        missing_err.to_string().contains("50-kylver.json"),
+        "msg: {missing_err}"
+    );
+
+    fs::write(&profile_path, "{invalid json").expect("write invalid JSON");
+    fs::set_permissions(&profile_path, fs::Permissions::from_mode(MODE_DATA_FILE))
+        .expect("set NVIDIA profile mode");
+    let bad_json_err = fixture
+        .verify()
+        .expect_err("invalid NVIDIA profile JSON must fail staging verification");
+    assert!(
+        bad_json_err
+            .to_string()
+            .contains("invalid NVIDIA profile JSON"),
+        "msg: {bad_json_err}"
+    );
+
+    fs::write(&profile_path, r#"{"rules":[],"profiles":[]}"#).expect("write incomplete profile");
+    fs::set_permissions(&profile_path, fs::Permissions::from_mode(MODE_DATA_FILE))
+        .expect("set NVIDIA profile mode");
+    let missing_tokens_err = fixture
+        .verify()
+        .expect_err("incomplete NVIDIA profile must fail staging verification");
+    let msg = missing_tokens_err.to_string();
+    for expected in ["\"procname\"", "\"kylver\"", "\"GL4718a5\""] {
+        assert!(msg.contains(expected), "msg: {msg}");
+    }
+}

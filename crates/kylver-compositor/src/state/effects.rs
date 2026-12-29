@@ -86,10 +86,11 @@ fn build_shell_modal_payload(modal_id: &str, args_json: Option<String>) -> Strin
     }
 }
 
-pub(super) fn scrub_user_app_env(cmd: &mut std::process::Command) {
+pub(crate) fn scrub_user_app_env(cmd: &mut std::process::Command) {
     cmd.env_remove("WAYLAND_SOCKET")
         .env_remove("MALLOC_ARENA_MAX")
-        .env_remove("MALLOC_MMAP_THRESHOLD_");
+        .env_remove("MALLOC_MMAP_THRESHOLD_")
+        .env_remove("__GL_4718a5");
 }
 
 fn is_missing_terminal_spawn(action: &Action, terminal_cmd: &str) -> bool {

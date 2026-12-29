@@ -280,3 +280,28 @@ fn record_restart_exit_failure_handles_outcomes_and_phase_guards() {
         }
     );
 }
+
+#[test]
+fn initial_command_scrubs_nvidia_workaround_and_allocator_env() {
+    let session_env = crate::session::SessionEnv::from_pairs([
+        ("WAYLAND_DISPLAY".to_owned(), "wayland-1".to_owned()),
+        ("MALLOC_ARENA_MAX".to_owned(), "2".to_owned()),
+        ("MALLOC_MMAP_THRESHOLD_".to_owned(), "131072".to_owned()),
+        ("__GL_4718a5".to_owned(), "0".to_owned()),
+    ]);
+    let cmd = crate::build_initial_command("steam", &[], &session_env);
+    let envs: Vec<_> = cmd.get_envs().collect();
+    for key in [
+        "WAYLAND_SOCKET",
+        "MALLOC_ARENA_MAX",
+        "MALLOC_MMAP_THRESHOLD_",
+        "__GL_4718a5",
+        "DISPLAY",
+    ] {
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == std::ffi::OsStr::new(key) && v.is_none()),
+            "initial command launch must strip {key}"
+        );
+    }
+}

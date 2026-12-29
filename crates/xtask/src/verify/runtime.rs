@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{FORBIDDEN_BUILD_PATH_FRAGMENTS, UNEXPANDED_PLACEHOLDERS, contains_path_needle};
-use crate::{DBUS_TEMPLATES, SYSTEMD_UNITS};
+use crate::{DBUS_TEMPLATES, NVIDIA_PROFILE_DEST, SYSTEMD_UNITS};
 use std::path::Path;
 
 pub(super) struct Runtime<'a> {
@@ -88,6 +88,7 @@ impl Runtime<'_> {
             &prefix.join("share/applications/kylver-settings.desktop"),
             &|runtime, file| runtime.desktop(file, false),
         );
+        check(&prefix.join(NVIDIA_PROFILE_DEST), &Self::nvidia_profile);
         check(pam, &Self::pam);
     }
 
@@ -284,6 +285,20 @@ impl Runtime<'_> {
         let has_preferred = content.lines().any(|line| line.trim() == "[preferred]");
         if !has_preferred {
             errors.push(format!("{label}: missing required `[preferred]` section"));
+        }
+    }
+
+    fn nvidia_profile(&mut self, file: Config<'_>) {
+        let Config { label, content } = file;
+        let errors = &mut *self.errors;
+        if let Err(err) = super::json::validate_non_empty_json_container(content.trim()) {
+            errors.push(format!("{label}: invalid NVIDIA profile JSON ({err})"));
+            return;
+        }
+        for token in ["\"procname\"", "\"kylver\"", "\"GL4718a5\""] {
+            if !content.contains(token) {
+                errors.push(format!("{label}: missing required token {token}"));
+            }
         }
     }
 

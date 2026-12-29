@@ -124,6 +124,7 @@ fn scrub_user_app_env_removes_private_socket_and_allocator_tuning() {
         "WAYLAND_SOCKET",
         "MALLOC_ARENA_MAX",
         "MALLOC_MMAP_THRESHOLD_",
+        "__GL_4718a5",
     ] {
         assert!(
             envs.iter()
