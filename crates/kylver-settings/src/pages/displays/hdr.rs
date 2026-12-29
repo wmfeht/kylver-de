@@ -10,8 +10,8 @@ use rune::{El, row};
 
 use super::{SectionContext, hdr_calibration_view};
 use crate::controls::{
-    BadgeTone, DISABLED_OPACITY, LockedSliderSpec, Range, RowSpec, action_button, badge_pill,
-    group_card, keyed_slider_with_lock, option_row, switch_control,
+    BadgeTone, LockedSliderSpec, Range, RowSpec, action_button, badge_pill, group_card,
+    keyed_slider_with_lock, option_row, switch_control,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
@@ -299,12 +299,7 @@ fn sdr_content_brightness_row(
         }
         .overridden(!is_default)
         .disabled(target.locked),
-        row()
-            .gap(8.0)
-            .items_center()
-            .layer_opacity(if target.locked { DISABLED_OPACITY } else { 1.0 })
-            .child(slider)
-            .child(reset),
+        row().gap(8.0).items_center().child(slider).child(reset),
     )
 }
 
