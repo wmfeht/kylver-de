@@ -4,18 +4,22 @@ use std::{collections::HashSet, time::Duration};
 
 use kylver_core::{DmabufFormatPair, OutputId, WindowId};
 use kylver_gpu::{
-    CaptureDmabufFormat, ClientBufferId, DrmFormatModifier, ScanoutFormatModifier,
-    capture_dmabuf_formats_from_modifiers,
+    CaptureDmabufFormat, CaptureFormatModifier, ClientBufferId, DrmFormatModifier,
+    ScanoutFormatModifier, capture_dmabuf_formats_from_modifiers,
+    capture_dmabuf_formats_from_storage_modifiers,
 };
 use kylver_protocol::automation::OutcomeStrength;
 use smithay::{
-    backend::{allocator::Format, drm::DrmDeviceFd},
+    backend::{
+        allocator::{Format, Fourcc, Modifier},
+        drm::DrmDeviceFd,
+    },
     reexports::{
         wayland_protocols::wp::content_type::v1::server::wp_content_type_v1,
         wayland_server::{Client, Resource, protocol::wl_buffer},
     },
     wayland::{
-        dmabuf::DmabufFeedback,
+        dmabuf::{DmabufFeedback, DmabufFeedbackBuilder},
         drm_syncobj::{DrmSyncPointSource, DrmSyncobjState},
         presentation::PresentationState,
         security_context::{SecurityContext, SecurityContextListenerSource},
@@ -41,6 +45,52 @@ use crate::{
 };
 
 use super::KylverState;
+
+fn extend_with_capture_formats(
+    formats: &mut Vec<Format>,
+    capture_formats: &[CaptureDmabufFormat],
+) -> bool {
+    let mut added = false;
+    for entry in capture_formats {
+        if !kylver_gpu::is_planar_capture_fourcc(entry.fourcc) {
+            continue;
+        }
+        let Ok(code) = Fourcc::try_from(entry.fourcc) else {
+            continue;
+        };
+        for &modifier in &entry.modifiers {
+            let fmt = Format {
+                code,
+                modifier: Modifier::from(modifier),
+            };
+            if !formats.contains(&fmt) {
+                formats.push(fmt);
+                added = true;
+            }
+        }
+    }
+    added
+}
+
+fn build_import_feedback_with_capture(
+    rdev: u64,
+    app_formats: &[Format],
+    capture_formats: &[CaptureDmabufFormat],
+) -> Option<DmabufFeedback> {
+    let mut import_formats = app_formats.to_vec();
+    if !extend_with_capture_formats(&mut import_formats, capture_formats) {
+        return None;
+    }
+    DmabufFeedbackBuilder::new(rdev, import_formats)
+        .build()
+        .map_err(|err| {
+            warn!(
+                error = %err,
+                "failed to build capture-extended zwp_linux_dmabuf_v1 import table"
+            );
+        })
+        .ok()
+}
 
 impl KylverState {
     #[must_use]
@@ -208,14 +258,28 @@ impl KylverState {
         formats: impl IntoIterator<Item = Format>,
         default_feedback: Option<&DmabufFeedback>,
     ) {
+        let mut formats: Vec<Format> = formats.into_iter().collect();
         if let Some(prev) = self.dmabuf_global.take() {
             self.dmabuf_state
                 .destroy_global::<Self>(&self.display_handle, prev);
         }
         let global = if let Some(feedback) = default_feedback {
-            self.dmabuf_state
-                .create_global_with_default_feedback::<Self>(&self.display_handle, feedback)
+            // Smithay 0.7 validates create_immed against global_data.formats built from the initial
+            // feedback's main tranche, while set_default_feedback swaps only the feedback sent to v4+
+            // clients so capture-only planar formats stay out of app default feedback.
+            let import_feedback = self.capture_dmabuf_dev_t.and_then(|rdev| {
+                build_import_feedback_with_capture(rdev, &formats, &self.capture_dmabuf_formats)
+            });
+            let initial = import_feedback.as_ref().unwrap_or(feedback);
+            let global = self
+                .dmabuf_state
+                .create_global_with_default_feedback::<Self>(&self.display_handle, initial);
+            if import_feedback.is_some() {
+                self.dmabuf_state.set_default_feedback(&global, feedback);
+            }
+            global
         } else {
+            extend_with_capture_formats(&mut formats, &self.capture_dmabuf_formats);
             self.dmabuf_state
                 .create_global::<Self>(&self.display_handle, formats)
         };
@@ -228,10 +292,23 @@ impl KylverState {
         scanout_formats: Option<&[ScanoutFormatModifier]>,
         main_device_rdev: Option<u64>,
     ) -> bool {
+        self.init_dmabuf_from_vulkan_with_capture(modifiers, &[], scanout_formats, main_device_rdev)
+    }
+
+    pub fn init_dmabuf_from_vulkan_with_capture(
+        &mut self,
+        modifiers: &[DrmFormatModifier],
+        capture_modifiers: &[CaptureFormatModifier],
+        scanout_formats: Option<&[ScanoutFormatModifier]>,
+        main_device_rdev: Option<u64>,
+    ) -> bool {
         let (formats, feedback) =
             build_vulkan_dmabuf_feedback(modifiers, scanout_formats, main_device_rdev);
-        self.capture_dmabuf_formats =
-            capture_dmabuf_formats_from_modifiers(modifiers, !modifiers.is_empty());
+        self.capture_dmabuf_formats = if capture_modifiers.is_empty() {
+            capture_dmabuf_formats_from_modifiers(modifiers, !modifiers.is_empty())
+        } else {
+            capture_dmabuf_formats_from_storage_modifiers(capture_modifiers, true, None)
+        };
         if formats.is_empty() {
             self.capture_dmabuf_formats.clear();
             self.capture_dmabuf_dev_t = None;
@@ -259,6 +336,14 @@ impl KylverState {
         );
         self.init_dmabuf(formats, feedback.as_ref());
         true
+    }
+
+    #[must_use]
+    pub fn capture_dmabuf_format_allowed_for_import(&self, fourcc: u32, modifier: u64) -> bool {
+        self.capture_dmabuf_formats.iter().any(|entry| {
+            entry.fourcc == fourcc
+                && (entry.modifiers.is_empty() || entry.modifiers.contains(&modifier))
+        })
     }
 
     #[must_use]

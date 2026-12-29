@@ -16,19 +16,21 @@ use super::{
     BUFFER_ALIGN_BYTES, CapturePacing, FormatNegotiationAction, MAX_DAMAGE_RECTS,
     MAX_OUTSTANDING_LEASES, PW_ID_INVALID, ParsedVideoFormat, ProbedModifierCache,
     STREAM_CONNECT_FLAGS, StreamAllocator, StreamConfig, StreamLifecycle, StreamStateMachine,
-    build_fixated_format_pods, build_param_buffers_pod_with_layout, build_param_meta_pods,
-    build_param_meta_pods_with_sync, build_stream_format_pods, build_stream_properties,
-    build_video_format_pods, candidate_modifiers_for_probe, clamp_damage_rects,
-    effective_damage_rects, ffi, min_buffers_for_cursor_mode, parse_pipewire_version,
-    parse_video_format_pod, pipewire_library_version, resolve_format_negotiation,
-    resolve_format_negotiation_with_backend, slots, stream_flags_support_dmabuf,
+    build_fixated_format_pods, build_param_buffers_pod_for_geometry,
+    build_param_buffers_pod_with_layout, build_param_meta_pods, build_param_meta_pods_with_sync,
+    build_stream_format_pods, build_stream_properties, build_video_format_pods,
+    candidate_modifiers_for_probe, clamp_damage_rects, effective_damage_rects, ffi,
+    min_buffers_for_cursor_mode, parse_pipewire_version, parse_video_format_pod,
+    pipewire_library_version, resolve_format_negotiation, resolve_format_negotiation_with_backend,
+    slots, stream_flags_support_dmabuf,
 };
 use crate::{
     dmabuf_pool::{
         AllocatedDmabuf, BufferAllocationKind, DEFAULT_POOL_SLOTS, DRM_FORMAT_ABGR2101010,
-        DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR2101010,
-        DRM_FORMAT_XRGB8888, DmabufAllocatorBackend, DmabufDescriptor, DmabufFormatOffer,
-        DmabufPlane, PixelFormat, PoolError,
+        DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12,
+        DRM_FORMAT_P010, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888, DmabufAllocatorBackend,
+        DmabufDescriptor, DmabufFormatOffer, DmabufPlane, PixelFormat, PoolError,
+        compute_frame_geometry,
     },
     wayland_capture::{CursorMode, CursorState, DamageRect},
 };
@@ -878,4 +880,213 @@ fn refcell_reentrancy_stress_update_cursor_and_destroy() {
     });
     engine.shutdown();
     while rx.try_recv().is_ok() {}
+}
+
+#[test]
+fn planar_yuv_format_pods_colorimetry_ordering_and_odd_dimension_gating() {
+    let mut cfg = sample_stream_config();
+    cfg.dmabuf_formats = vec![
+        DmabufFormatOffer {
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        DmabufFormatOffer {
+            fourcc: DRM_FORMAT_XBGR2101010,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        DmabufFormatOffer {
+            fourcc: DRM_FORMAT_NV12,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        DmabufFormatOffer {
+            fourcc: DRM_FORMAT_P010,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+    ];
+    cfg.shm_formats = vec![PixelFormat::Nv12, PixelFormat::P010, PixelFormat::Xrgb8888];
+
+    let even_pods = build_stream_format_pods(&cfg).expect("even planar pods");
+    assert_eq!(even_pods.len(), 5);
+    assert_pod_colorimetry_with_range(
+        &even_pods[0],
+        VideoFormat::NV12,
+        spa_sys::SPA_VIDEO_COLOR_RANGE_16_235,
+        spa_sys::SPA_VIDEO_TRANSFER_BT709,
+        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+    );
+    assert_pod_colorimetry_with_range(
+        &even_pods[1],
+        VideoFormat::BGRx,
+        spa_sys::SPA_VIDEO_COLOR_RANGE_0_255,
+        spa_sys::SPA_VIDEO_TRANSFER_SRGB,
+        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+    );
+    assert_pod_colorimetry_with_range(
+        &even_pods[2],
+        VideoFormat::P010_10LE,
+        spa_sys::SPA_VIDEO_COLOR_RANGE_16_235,
+        ffi::SPA_VIDEO_TRANSFER_SMPTE2084,
+        ffi::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
+    );
+    assert_pod_colorimetry_with_range(
+        &even_pods[3],
+        VideoFormat::xBGR_210LE,
+        spa_sys::SPA_VIDEO_COLOR_RANGE_0_255,
+        ffi::SPA_VIDEO_TRANSFER_SMPTE2084,
+        ffi::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
+    );
+    assert_pod_colorimetry_with_range(
+        &even_pods[4],
+        VideoFormat::BGRx,
+        spa_sys::SPA_VIDEO_COLOR_RANGE_0_255,
+        spa_sys::SPA_VIDEO_TRANSFER_SRGB,
+        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+    );
+
+    cfg.width = 1921;
+    let odd_pods = build_stream_format_pods(&cfg).expect("odd pods omit planar");
+    assert_eq!(odd_pods.len(), 3);
+    assert_pod_colorimetry_with_range(
+        &odd_pods[0],
+        VideoFormat::BGRx,
+        spa_sys::SPA_VIDEO_COLOR_RANGE_0_255,
+        spa_sys::SPA_VIDEO_TRANSFER_SRGB,
+        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+    );
+    assert_pod_colorimetry_with_range(
+        &odd_pods[1],
+        VideoFormat::xBGR_210LE,
+        spa_sys::SPA_VIDEO_COLOR_RANGE_0_255,
+        ffi::SPA_VIDEO_TRANSFER_SMPTE2084,
+        ffi::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
+    );
+    assert_pod_colorimetry_with_range(
+        &odd_pods[2],
+        VideoFormat::BGRx,
+        spa_sys::SPA_VIDEO_COLOR_RANGE_0_255,
+        spa_sys::SPA_VIDEO_TRANSFER_SRGB,
+        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+    );
+}
+
+fn assert_pod_colorimetry_with_range(
+    pod_bytes: &[u8],
+    expected_fmt: VideoFormat,
+    expected_range: u32,
+    expected_transfer: u32,
+    expected_primaries: u32,
+) {
+    let pod = Pod::from_bytes(pod_bytes).expect("valid pod bytes");
+    let mut info = pipewire::spa::param::video::VideoInfoRaw::new();
+    info.parse(pod).expect("VideoInfoRaw parses pod");
+    assert_eq!(info.format(), expected_fmt);
+    assert_eq!(info.color_range(), expected_range);
+    assert_eq!(info.transfer_function(), expected_transfer);
+    assert_eq!(info.color_primaries(), expected_primaries);
+
+    let (_, Value::Object(obj)) =
+        PodDeserializer::deserialize_any_from(pod.as_bytes()).expect("deserialize pod")
+    else {
+        panic!("expected SPA Object");
+    };
+    for (key, expected_id) in [
+        (FormatProperties::VideoColorRange.as_raw(), expected_range),
+        (
+            FormatProperties::VideoTransferFunction.as_raw(),
+            expected_transfer,
+        ),
+        (
+            FormatProperties::VideoColorPrimaries.as_raw(),
+            expected_primaries,
+        ),
+    ] {
+        let prop = obj
+            .properties
+            .iter()
+            .find(|p| p.key == key)
+            .expect("missing colorimetry property");
+        assert_eq!(prop.value, Value::Id(pipewire::spa::utils::Id(expected_id)));
+        assert!(!prop.flags.contains(PropertyFlags::MANDATORY));
+    }
+}
+
+#[test]
+fn planar_param_buffers_and_negotiation_use_two_planes() {
+    let nv12_geom = compute_frame_geometry(1280, 720, PixelFormat::Nv12).expect("NV12 geometry");
+    let pod_bytes = build_param_buffers_pod_for_geometry(nv12_geom, true, 4, 2, 3)
+        .expect("NV12 ParamBuffers pod");
+    let (_, Value::Object(buf_obj)) =
+        PodDeserializer::deserialize_any_from(&pod_bytes).expect("parse ParamBuffers")
+    else {
+        panic!("expected SPA Object");
+    };
+    assert_buffer_layout(&buf_obj, 1280, 4, 3, 2, 1_i32 << DataType::DmaBuf.as_raw());
+    let size_prop = buf_obj
+        .properties
+        .iter()
+        .find(|p| p.key == spa_sys::SPA_PARAM_BUFFERS_size)
+        .expect("size property");
+    assert_eq!(size_prop.value, Value::Int(1280 * 720 + 1280 * 360));
+
+    let mut cfg = sample_stream_config();
+    cfg.dmabuf_formats = vec![DmabufFormatOffer {
+        fourcc: DRM_FORMAT_NV12,
+        modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+    }];
+    let even_parsed = ParsedVideoFormat {
+        format: PixelFormat::Nv12,
+        width: 1280,
+        height: 720,
+        framerate_num: 60,
+        framerate_denom: 1,
+        modifier: Some(DRM_FORMAT_MOD_LINEAR),
+        modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        modifier_fixation_required: false,
+    };
+    let even_action = resolve_format_negotiation(&cfg, &even_parsed, STREAM_CONNECT_FLAGS, 4)
+        .expect("resolve even NV12");
+    let FormatNegotiationAction::AnnounceBuffers { param_pods, .. } = even_action else {
+        panic!("expected AnnounceBuffers for even NV12");
+    };
+    let (_, Value::Object(even_buf)) =
+        PodDeserializer::deserialize_any_from(&param_pods[0]).expect("parse NV12 ParamBuffers")
+    else {
+        panic!("expected SPA Object");
+    };
+    assert_buffer_layout(&even_buf, 1280, 4, 3, 2, 1_i32 << DataType::DmaBuf.as_raw());
+
+    let odd_parsed = ParsedVideoFormat {
+        width: 1281,
+        ..even_parsed
+    };
+    let odd_action = resolve_format_negotiation(&cfg, &odd_parsed, STREAM_CONNECT_FLAGS, 4)
+        .expect("resolve odd NV12 falls back");
+    assert!(matches!(
+        odd_action,
+        FormatNegotiationAction::UpdateEnumFormat {
+            chosen_modifier: None,
+            ref format_pods,
+        } if format_pods.len() == 1
+    ));
+
+    let mut backend = MockBackend::default();
+    let (odd_backend_action, odd_probe) = resolve_format_negotiation_with_backend(
+        &cfg,
+        &odd_parsed,
+        STREAM_CONNECT_FLAGS,
+        4,
+        false,
+        None,
+        &mut backend,
+    )
+    .expect("backend odd NV12 falls back");
+    assert!(backend.probe_calls.is_empty());
+    assert_eq!(odd_probe, None);
+    assert!(matches!(
+        odd_backend_action,
+        FormatNegotiationAction::UpdateEnumFormat {
+            chosen_modifier: None,
+            ref format_pods,
+        } if format_pods.len() == 1
+    ));
 }

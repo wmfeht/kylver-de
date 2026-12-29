@@ -23,13 +23,13 @@ use super::{
     AllocatedDmabuf, BufferAllocationKind, BufferSlotState, DEFAULT_POOL_SLOTS,
     DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_SYNC_READ,
     DMA_BUF_SYNC_WRITE, DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888,
-    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010,
-    DRM_FORMAT_XRGB8888, DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY,
-    DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
-    DRM_IOCTL_SYNCOBJ_TRANSFER, DmabufAllocatorBackend, DmabufDescriptor, DmabufFormatOffer,
-    DmabufPlane, DmabufSyncFileExport, ExternalSlotRegistry, FrameGeometry, MAX_DMABUF_PLANES,
-    MAX_POOL_SLOTS, PixelFormat, PlaneGeometry, PoolError, PoolSlotCounts, ShmBufferPool, SyncOps,
-    TimelineCursor,
+    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888, DRM_IOCTL_SYNCOBJ_CREATE,
+    DRM_IOCTL_SYNCOBJ_DESTROY, DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE,
+    DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, DRM_IOCTL_SYNCOBJ_TRANSFER,
+    DmabufAllocatorBackend, DmabufDescriptor, DmabufFormatOffer, DmabufPlane, DmabufSyncFileExport,
+    ExternalSlotRegistry, FrameGeometry, MAX_DMABUF_PLANES, MAX_POOL_SLOTS, PixelFormat,
+    PlaneGeometry, PoolError, PoolSlotCounts, ShmBufferPool, SyncOps, TimelineCursor,
     allocator::{GbmProbeOps, probe_modifier_with_ops},
     compute_frame_geometry, decode_dmabuf_dev_t, decode_dmabuf_modifiers, export_dmabuf_sync_file,
     export_dmabuf_sync_file_with_ops, import_dmabuf_sync_file, import_dmabuf_sync_file_with_ops,
@@ -39,7 +39,8 @@ use super::{
         DrmSyncobjTimelineArray, DrmSyncobjTransfer, classify_exported_fd, retry_eintr,
     },
     syncobj_create, syncobj_create_with_ops, syncobj_destroy_with_ops, syncobj_eventfd_with_ops,
-    syncobj_handle_to_fd_with_ops, syncobj_timeline_signal_with_ops, syncobj_transfer_with_ops,
+    syncobj_fd_to_handle_with_ops, syncobj_handle_to_fd_with_ops, syncobj_timeline_signal_with_ops,
+    syncobj_transfer_with_ops,
 };
 
 #[test]
@@ -80,7 +81,8 @@ fn fourcc_spa_and_wl_shm_round_trips() {
 
     assert_eq!(PixelFormat::from_fourcc(0x1234_5678), None);
     assert_eq!(PixelFormat::from_wl_shm(wl_shm::Format::Nv12), None);
-    assert_eq!(PixelFormat::from_spa_video_format(VideoFormat::NV12), None);
+    assert_eq!(PixelFormat::from_wl_shm(wl_shm::Format::P010), None);
+    assert_eq!(PixelFormat::from_spa_video_format(VideoFormat::YUY2), None);
 }
 
 fn assert_fourcc(fmt: PixelFormat, fourcc: u32) {
@@ -605,15 +607,25 @@ fn hdr10_format_round_trips_and_classification() {
         ),
     ];
 
-    assert_eq!(PixelFormat::HDR_PREFERRED_ORDER.len(), 2);
+    assert_eq!(
+        PixelFormat::HDR_PREFERRED_ORDER,
+        [
+            PixelFormat::P010,
+            PixelFormat::Xbgr2101010,
+            PixelFormat::Abgr2101010,
+        ]
+    );
     for fmt in PixelFormat::PREFERRED_ORDER {
         assert!(!fmt.is_hdr());
+        assert!(!fmt.is_planar_yuv());
         assert!(fmt.is_packed_rgb8());
+        assert!(fmt.supports_dimensions(3, 5));
         assert_eq!(fmt.try_to_wl_shm(), Some(fmt.to_wl_shm()));
     }
 
     for (fmt, fourcc, wl_fmt, spa_fmt) in cases {
         assert!(fmt.is_hdr());
+        assert!(!fmt.is_planar_yuv());
         assert!(!fmt.is_packed_rgb8());
         assert_eq!(fmt.plane_count(), 1);
         assert_fourcc(fmt, fourcc);
@@ -625,19 +637,96 @@ fn hdr10_format_round_trips_and_classification() {
     }
 }
 
+#[test]
+fn planar_yuv_format_round_trips_geometry_and_conversion() {
+    let cases = [
+        (
+            PixelFormat::Nv12,
+            DRM_FORMAT_NV12,
+            VideoFormat::NV12,
+            false,
+            1_u32,
+        ),
+        (
+            PixelFormat::P010,
+            DRM_FORMAT_P010,
+            VideoFormat::P010_10LE,
+            true,
+            2_u32,
+        ),
+    ];
+
+    for (fmt, fourcc, spa_fmt, expect_hdr, luma_bps) in cases {
+        assert_fourcc(fmt, fourcc);
+        assert_eq!(fmt.to_fourcc(), drm_fourcc_value(fmt));
+        assert_eq!(fmt.to_spa_video_format(), spa_fmt);
+        assert_eq!(PixelFormat::from_spa_video_format(spa_fmt), Some(fmt));
+        assert_eq!(fmt.try_to_wl_shm(), None);
+        assert_eq!(fmt.is_hdr(), expect_hdr);
+        assert!(fmt.is_planar_yuv());
+        assert!(!fmt.is_packed_rgb8());
+        assert_eq!(fmt.plane_count(), 2);
+        assert_eq!(fmt.bytes_per_pixel(), luma_bps);
+        assert!(fmt.supports_dimensions(1920, 1080));
+        assert!(!fmt.supports_dimensions(1921, 1080));
+        assert!(!fmt.supports_dimensions(1920, 1081));
+        assert!(!fmt.supports_dimensions(0, 1080));
+
+        let geom = compute_frame_geometry(64, 32, fmt).expect("even planar geometry");
+        let y_stride = 64 * luma_bps;
+        let y_size = (y_stride * 32) as usize;
+        let uv_size = (y_stride * 16) as usize;
+        assert_eq!(geom.plane_count, 2);
+        assert!(geom.is_multi_plane());
+        assert_eq!(geom.stride, y_stride);
+        assert_eq!(geom.byte_size, y_size + uv_size);
+        assert_eq!(
+            geom.plane(0),
+            Some(PlaneGeometry {
+                width: 64,
+                height: 32,
+                stride: y_stride,
+                byte_size: y_size,
+            })
+        );
+        assert_eq!(
+            geom.plane(1),
+            Some(PlaneGeometry {
+                width: 32,
+                height: 16,
+                stride: y_stride,
+                byte_size: uv_size,
+            })
+        );
+        assert!(matches!(
+            compute_frame_geometry(63, 32, fmt),
+            Err(PoolError::InvalidGeometry { .. })
+        ));
+        assert!(matches!(
+            compute_frame_geometry(64, 31, fmt),
+            Err(PoolError::InvalidGeometry { .. })
+        ));
+    }
+}
+
 fn drm_fourcc_value(fmt: PixelFormat) -> u32 {
     drm_fourcc::DrmFourcc::try_from(fmt.to_fourcc()).expect("valid drm-fourcc") as u32
 }
 
 #[test]
-fn convert_to_rgba8_rejects_hdr10_formats() {
+fn convert_to_rgba8_rejects_hdr10_and_planar_formats() {
     let bytes = [0_u8; 16];
-    for fmt in PixelFormat::HDR_PREFERRED_ORDER {
+    for fmt in [
+        PixelFormat::Xbgr2101010,
+        PixelFormat::Abgr2101010,
+        PixelFormat::Nv12,
+        PixelFormat::P010,
+    ] {
         assert!(matches!(
             fmt.convert_to_rgba8(&bytes, 2, 2, 8),
             Err(PoolError::UnsupportedCpuConversion { format }) if format == fmt
         ));
-        let pool = ShmBufferPool::new(2, 2, fmt, 1).expect("hdr memfd pool");
+        let pool = ShmBufferPool::new(2, 2, fmt, 1).expect("non-rgb8 memfd pool");
         assert!(matches!(
             pool.slot(0).expect("slot 0").read_rgba8(),
             Err(PoolError::UnsupportedCpuConversion { format }) if format == fmt
@@ -1094,6 +1183,7 @@ struct MockSyncOps {
     create_res: RefCell<VecDeque<io::Result<u32>>>,
     destroy_res: RefCell<VecDeque<io::Result<()>>>,
     handle_to_fd_res: RefCell<VecDeque<io::Result<OwnedFd>>>,
+    fd_to_handle_res: RefCell<VecDeque<io::Result<u32>>>,
     transfer_res: RefCell<VecDeque<io::Result<()>>>,
     signal_res: RefCell<VecDeque<io::Result<()>>>,
     eventfd_res: RefCell<VecDeque<io::Result<()>>>,
@@ -1108,6 +1198,7 @@ impl MockSyncOps {
             create_res: RefCell::new(VecDeque::from([Err(err())])),
             destroy_res: RefCell::new(VecDeque::from([Err(err())])),
             handle_to_fd_res: RefCell::new(VecDeque::from([Err(err())])),
+            fd_to_handle_res: RefCell::new(VecDeque::from([Err(err())])),
             transfer_res: RefCell::new(VecDeque::from([Err(err())])),
             signal_res: RefCell::new(VecDeque::from([Err(err())])),
             eventfd_res: RefCell::new(VecDeque::from([Err(err())])),
@@ -1157,6 +1248,18 @@ impl SyncOps for MockSyncOps {
             .unwrap_or_else(|| Ok(dummy_pipe_fd()))
     }
 
+    fn syncobj_fd_to_handle(
+        &self,
+        _drm_fd: std::os::fd::BorrowedFd<'_>,
+        _sync_fd: std::os::fd::BorrowedFd<'_>,
+        _flags: u32,
+    ) -> io::Result<u32> {
+        self.fd_to_handle_res
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Ok(9))
+    }
+
     fn syncobj_transfer(
         &self,
         _drm_fd: std::os::fd::BorrowedFd<'_>,
@@ -1199,6 +1302,7 @@ fn sync_ioctl_abi_constants_and_struct_sizes_match_linux_headers() {
     assert_eq!(DRM_IOCTL_SYNCOBJ_CREATE, 0xc008_64bf);
     assert_eq!(DRM_IOCTL_SYNCOBJ_DESTROY, 0xc008_64c0);
     assert_eq!(DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, 0xc010_64c1);
+    assert_eq!(DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, 0xc010_64c2);
     assert_eq!(DRM_IOCTL_SYNCOBJ_TRANSFER, 0xc020_64cc);
     assert_eq!(DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, 0xc018_64cd);
     assert_eq!(DRM_IOCTL_SYNCOBJ_EVENTFD, 0xc018_64cf);
@@ -1237,6 +1341,11 @@ fn sync_ops_degrade_gracefully_on_enotty_and_enosys() {
                 .expect("handle_to_fd degrades")
                 .is_none()
         );
+        assert_eq!(
+            syncobj_fd_to_handle_with_ops(&ops, fd_a.as_fd(), fd_b.as_fd(), 0)
+                .expect("fd_to_handle degrades"),
+            None
+        );
         assert!(
             !syncobj_transfer_with_ops(&ops, fd_a.as_fd(), 1, 0, 2, 1, 0)
                 .expect("transfer degrades")
@@ -1254,6 +1363,7 @@ fn sync_ops_degrade_gracefully_on_enotty_and_enosys() {
     assert!(export_dmabuf_sync_file_with_ops(&bad_ops, fd_a.as_fd(), DMA_BUF_SYNC_READ).is_err());
     assert!(syncobj_create_with_ops(&bad_ops, fd_a.as_fd(), 0).is_err());
     assert!(syncobj_handle_to_fd_with_ops(&bad_ops, fd_a.as_fd(), 1, 0).is_err());
+    assert!(syncobj_fd_to_handle_with_ops(&bad_ops, fd_a.as_fd(), fd_b.as_fd(), 0).is_err());
 }
 
 #[test]

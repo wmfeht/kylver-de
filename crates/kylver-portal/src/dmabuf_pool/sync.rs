@@ -17,6 +17,7 @@ pub const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: libc::Ioctl = 0x4008_6203;
 pub const DRM_IOCTL_SYNCOBJ_CREATE: libc::Ioctl = 0xc008_64bf;
 pub const DRM_IOCTL_SYNCOBJ_DESTROY: libc::Ioctl = 0xc008_64c0;
 pub const DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD: libc::Ioctl = 0xc010_64c1;
+pub const DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE: libc::Ioctl = 0xc010_64c2;
 pub const DRM_IOCTL_SYNCOBJ_TRANSFER: libc::Ioctl = 0xc020_64cc;
 pub const DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL: libc::Ioctl = 0xc018_64cd;
 pub const DRM_IOCTL_SYNCOBJ_EVENTFD: libc::Ioctl = 0xc018_64cf;
@@ -154,6 +155,13 @@ pub trait SyncOps {
         flags: u32,
     ) -> io::Result<OwnedFd>;
 
+    fn syncobj_fd_to_handle(
+        &self,
+        drm_fd: BorrowedFd<'_>,
+        sync_fd: BorrowedFd<'_>,
+        flags: u32,
+    ) -> io::Result<u32>;
+
     fn syncobj_transfer(
         &self,
         drm_fd: BorrowedFd<'_>,
@@ -216,6 +224,15 @@ impl SyncOps for LinuxSyncOps {
         flags: u32,
     ) -> io::Result<OwnedFd> {
         sys_syncobj_handle_to_fd(drm_fd, handle, flags)
+    }
+
+    fn syncobj_fd_to_handle(
+        &self,
+        drm_fd: BorrowedFd<'_>,
+        sync_fd: BorrowedFd<'_>,
+        flags: u32,
+    ) -> io::Result<u32> {
+        sys_syncobj_fd_to_handle(drm_fd, sync_fd, flags)
     }
 
     fn syncobj_transfer(
@@ -370,6 +387,28 @@ fn sys_syncobj_handle_to_fd(
 
 #[expect(
     unsafe_code,
+    reason = "DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE requires unsafe libc::ioctl"
+)]
+fn sys_syncobj_fd_to_handle(
+    drm_fd: BorrowedFd<'_>,
+    sync_fd: BorrowedFd<'_>,
+    flags: u32,
+) -> io::Result<u32> {
+    let mut req = DrmSyncobjHandle {
+        handle: 0,
+        flags,
+        fd: sync_fd.as_raw_fd(),
+        pad: 0,
+    };
+    // SAFETY: `drm_fd` and `sync_fd` are valid borrowed descriptors; `FD_TO_HANDLE` reads `req.fd` without taking ownership.
+    retry_eintr(|| unsafe {
+        libc::ioctl(drm_fd.as_raw_fd(), DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &mut req)
+    })?;
+    Ok(req.handle)
+}
+
+#[expect(
+    unsafe_code,
     reason = "DRM_IOCTL_SYNCOBJ_TRANSFER requires unsafe libc::ioctl"
 )]
 fn sys_syncobj_transfer(
@@ -484,6 +523,15 @@ pub fn syncobj_handle_to_fd_with_ops(
     degrade_value_ioctl(ops.syncobj_handle_to_fd(drm_fd, handle, flags))
 }
 
+pub fn syncobj_fd_to_handle_with_ops(
+    ops: &impl SyncOps,
+    drm_fd: BorrowedFd<'_>,
+    sync_fd: BorrowedFd<'_>,
+    flags: u32,
+) -> io::Result<Option<u32>> {
+    degrade_value_ioctl(ops.syncobj_fd_to_handle(drm_fd, sync_fd, flags))
+}
+
 pub fn syncobj_transfer_with_ops(
     ops: &impl SyncOps,
     drm_fd: BorrowedFd<'_>,
@@ -563,6 +611,14 @@ pub fn syncobj_handle_to_fd(
     flags: u32,
 ) -> io::Result<Option<OwnedFd>> {
     syncobj_handle_to_fd_with_ops(&LinuxSyncOps, drm_fd, handle, flags)
+}
+
+pub fn syncobj_fd_to_handle(
+    drm_fd: BorrowedFd<'_>,
+    sync_fd: BorrowedFd<'_>,
+    flags: u32,
+) -> io::Result<Option<u32>> {
+    syncobj_fd_to_handle_with_ops(&LinuxSyncOps, drm_fd, sync_fd, flags)
 }
 
 pub fn syncobj_transfer(

@@ -39,22 +39,24 @@ pub use descriptor::{
 };
 pub use format::{
     BufferAllocationKind, DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888,
-    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010,
-    DRM_FORMAT_XRGB8888, DmabufFormatOffer, FrameGeometry, NegotiatedFormat, PixelFormat,
-    PlaneGeometry, compute_frame_geometry, intersect_modifiers,
+    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_NV12, DRM_FORMAT_P010,
+    DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010, DRM_FORMAT_XRGB8888, DmabufFormatOffer,
+    FrameGeometry, NegotiatedFormat, PixelFormat, PlaneGeometry, compute_frame_geometry,
+    intersect_modifiers,
 };
 pub use sync::{
     DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_SYNC_READ,
     DMA_BUF_SYNC_WRITE, DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY,
-    DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
-    DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_SYNCOBJ_CREATE_SIGNALED,
+    DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD,
+    DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_SYNCOBJ_CREATE_SIGNALED,
     DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
     DmabufSyncFileExport, SyncOps, TimelineCursor, export_dmabuf_sync_file,
     export_dmabuf_sync_file_with_ops, import_dmabuf_sync_file, import_dmabuf_sync_file_with_ops,
     is_sync_ioctl_unsupported, syncobj_create, syncobj_create_with_ops, syncobj_destroy,
-    syncobj_destroy_with_ops, syncobj_eventfd, syncobj_eventfd_with_ops, syncobj_handle_to_fd,
-    syncobj_handle_to_fd_with_ops, syncobj_timeline_signal, syncobj_timeline_signal_with_ops,
-    syncobj_transfer, syncobj_transfer_with_ops,
+    syncobj_destroy_with_ops, syncobj_eventfd, syncobj_eventfd_with_ops, syncobj_fd_to_handle,
+    syncobj_fd_to_handle_with_ops, syncobj_handle_to_fd, syncobj_handle_to_fd_with_ops,
+    syncobj_timeline_signal, syncobj_timeline_signal_with_ops, syncobj_transfer,
+    syncobj_transfer_with_ops,
 };
 
 pub const DEFAULT_POOL_SLOTS: usize = 4;

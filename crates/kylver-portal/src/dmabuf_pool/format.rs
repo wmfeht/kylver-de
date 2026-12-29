@@ -20,6 +20,10 @@ pub const DRM_FORMAT_XBGR2101010: u32 = fourcc_code(b'X', b'B', b'3', b'0');
 
 pub const DRM_FORMAT_ABGR2101010: u32 = fourcc_code(b'A', b'B', b'3', b'0');
 
+pub const DRM_FORMAT_NV12: u32 = fourcc_code(b'N', b'V', b'1', b'2');
+
+pub const DRM_FORMAT_P010: u32 = fourcc_code(b'P', b'0', b'1', b'0');
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PixelFormat {
     Xrgb8888,
@@ -28,6 +32,8 @@ pub enum PixelFormat {
     Abgr8888,
     Xbgr2101010,
     Abgr2101010,
+    Nv12,
+    P010,
 }
 
 impl PixelFormat {
@@ -38,7 +44,7 @@ impl PixelFormat {
         Self::Abgr8888,
     ];
 
-    pub const HDR_PREFERRED_ORDER: [Self; 2] = [Self::Xbgr2101010, Self::Abgr2101010];
+    pub const HDR_PREFERRED_ORDER: [Self; 3] = [Self::P010, Self::Xbgr2101010, Self::Abgr2101010];
 
     #[must_use]
     pub const fn from_fourcc(fourcc: u32) -> Option<Self> {
@@ -49,6 +55,8 @@ impl PixelFormat {
             DRM_FORMAT_ABGR8888 => Some(Self::Abgr8888),
             DRM_FORMAT_XBGR2101010 => Some(Self::Xbgr2101010),
             DRM_FORMAT_ABGR2101010 => Some(Self::Abgr2101010),
+            DRM_FORMAT_NV12 => Some(Self::Nv12),
+            DRM_FORMAT_P010 => Some(Self::P010),
             _ => None,
         }
     }
@@ -62,6 +70,8 @@ impl PixelFormat {
             Self::Abgr8888 => DRM_FORMAT_ABGR8888,
             Self::Xbgr2101010 => DRM_FORMAT_XBGR2101010,
             Self::Abgr2101010 => DRM_FORMAT_ABGR2101010,
+            Self::Nv12 => DRM_FORMAT_NV12,
+            Self::P010 => DRM_FORMAT_P010,
         }
     }
 
@@ -87,12 +97,19 @@ impl PixelFormat {
             Self::Abgr8888 => wl_shm::Format::Abgr8888,
             Self::Xbgr2101010 => wl_shm::Format::Xbgr2101010,
             Self::Abgr2101010 => wl_shm::Format::Abgr2101010,
+            // Kept total for callers matching against compositor-advertised packed SHM lists.
+            Self::Nv12 => wl_shm::Format::Nv12,
+            Self::P010 => wl_shm::Format::P010,
         }
     }
 
     #[must_use]
     pub const fn try_to_wl_shm(self) -> Option<wl_shm::Format> {
-        Some(self.to_wl_shm())
+        if self.is_planar_yuv() {
+            None
+        } else {
+            Some(self.to_wl_shm())
+        }
     }
 
     #[must_use]
@@ -104,6 +121,8 @@ impl PixelFormat {
             VideoFormat::RGBA => Some(Self::Abgr8888),
             VideoFormat::xBGR_210LE => Some(Self::Xbgr2101010),
             VideoFormat::ABGR_210LE => Some(Self::Abgr2101010),
+            VideoFormat::NV12 => Some(Self::Nv12),
+            VideoFormat::P010_10LE => Some(Self::P010),
             _ => None,
         }
     }
@@ -117,12 +136,31 @@ impl PixelFormat {
             Self::Abgr8888 => VideoFormat::RGBA,
             Self::Xbgr2101010 => VideoFormat::xBGR_210LE,
             Self::Abgr2101010 => VideoFormat::ABGR_210LE,
+            Self::Nv12 => VideoFormat::NV12,
+            Self::P010 => VideoFormat::P010_10LE,
         }
     }
 
     #[must_use]
     pub const fn is_hdr(self) -> bool {
-        matches!(self, Self::Xbgr2101010 | Self::Abgr2101010)
+        matches!(self, Self::P010 | Self::Xbgr2101010 | Self::Abgr2101010)
+    }
+
+    #[must_use]
+    pub const fn is_planar_yuv(self) -> bool {
+        matches!(self, Self::Nv12 | Self::P010)
+    }
+
+    #[must_use]
+    pub const fn supports_dimensions(self, width: u32, height: u32) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        if self.is_planar_yuv() {
+            width.is_multiple_of(2) && height.is_multiple_of(2)
+        } else {
+            true
+        }
     }
 
     #[must_use]
@@ -135,12 +173,21 @@ impl PixelFormat {
 
     #[must_use]
     pub const fn plane_count(self) -> usize {
-        1
+        if self.is_planar_yuv() { 2 } else { 1 }
     }
 
     #[must_use]
     pub const fn bytes_per_pixel(self) -> u32 {
-        4
+        match self {
+            Self::Nv12 => 1,
+            Self::P010 => 2,
+            Self::Xrgb8888
+            | Self::Argb8888
+            | Self::Xbgr8888
+            | Self::Abgr8888
+            | Self::Xbgr2101010
+            | Self::Abgr2101010 => 4,
+        }
     }
 }
 
@@ -188,7 +235,10 @@ impl SourceFrame {
                     PixelFormat::Argb8888 => [px[2], px[1], px[0], px[3]],
                     PixelFormat::Xbgr8888 => [px[0], px[1], px[2], 0xff],
                     PixelFormat::Abgr8888 => [px[0], px[1], px[2], px[3]],
-                    PixelFormat::Xbgr2101010 | PixelFormat::Abgr2101010 => {
+                    PixelFormat::Xbgr2101010
+                    | PixelFormat::Abgr2101010
+                    | PixelFormat::Nv12
+                    | PixelFormat::P010 => {
                         return Err(PoolError::UnsupportedCpuConversion {
                             format: self.format,
                         });
@@ -417,14 +467,33 @@ pub fn compute_frame_geometry(
         });
     }
 
-    let stride =
-        width
-            .checked_mul(format.bytes_per_pixel())
-            .ok_or(PoolError::ArithmeticOverflow {
-                width,
-                height,
-                operation: "width * bytes_per_pixel",
-            })?;
+    if format.is_planar_yuv() {
+        return compute_planar_yuv_geometry(width, height, format);
+    }
+
+    let stride = checked_plane_stride(width, height, format.bytes_per_pixel())?;
+    let byte_size = checked_plane_byte_size(width, height, stride, height)?;
+
+    FrameGeometry::from_planes(
+        width,
+        height,
+        &[PlaneGeometry {
+            width,
+            height,
+            stride,
+            byte_size,
+        }],
+    )
+}
+
+fn checked_plane_stride(width: u32, height: u32, bytes_per_sample: u32) -> Result<u32, PoolError> {
+    let stride = width
+        .checked_mul(bytes_per_sample)
+        .ok_or(PoolError::ArithmeticOverflow {
+            width,
+            height,
+            operation: "width * bytes_per_pixel",
+        })?;
     if i32::try_from(stride).is_err() {
         return Err(PoolError::ArithmeticOverflow {
             width,
@@ -432,9 +501,17 @@ pub fn compute_frame_geometry(
             operation: "stride exceeds i32::MAX",
         });
     }
+    Ok(stride)
+}
 
+fn checked_plane_byte_size(
+    width: u32,
+    height: u32,
+    stride: u32,
+    plane_height: u32,
+) -> Result<usize, PoolError> {
     let byte_size_u32 = stride
-        .checked_mul(height)
+        .checked_mul(plane_height)
         .ok_or(PoolError::ArithmeticOverflow {
             width,
             height,
@@ -447,21 +524,62 @@ pub fn compute_frame_geometry(
             operation: "byte_size exceeds i32::MAX",
         });
     }
-    let byte_size = usize::try_from(byte_size_u32).map_err(|_| PoolError::ArithmeticOverflow {
+    usize::try_from(byte_size_u32).map_err(|_| PoolError::ArithmeticOverflow {
         width,
         height,
         operation: "byte_size to usize",
-    })?;
+    })
+}
 
+fn compute_planar_yuv_geometry(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> Result<FrameGeometry, PoolError> {
+    if !format.supports_dimensions(width, height) {
+        return Err(PoolError::InvalidGeometry {
+            width,
+            height,
+            reason: "planar YUV formats require even width and height",
+        });
+    }
+    let y_stride = checked_plane_stride(width, height, format.bytes_per_pixel())?;
+    let y_byte_size = checked_plane_byte_size(width, height, y_stride, height)?;
+    let uv_width = width / 2;
+    let uv_height = height / 2;
+    let uv_byte_size = checked_plane_byte_size(width, height, y_stride, uv_height)?;
+    let total_size =
+        y_byte_size
+            .checked_add(uv_byte_size)
+            .ok_or(PoolError::ArithmeticOverflow {
+                width,
+                height,
+                operation: "sum of planar YUV byte sizes",
+            })?;
+    if i32::try_from(total_size).is_err() {
+        return Err(PoolError::ArithmeticOverflow {
+            width,
+            height,
+            operation: "byte_size exceeds i32::MAX",
+        });
+    }
     FrameGeometry::from_planes(
         width,
         height,
-        &[PlaneGeometry {
-            width,
-            height,
-            stride,
-            byte_size,
-        }],
+        &[
+            PlaneGeometry {
+                width,
+                height,
+                stride: y_stride,
+                byte_size: y_byte_size,
+            },
+            PlaneGeometry {
+                width: uv_width,
+                height: uv_height,
+                stride: y_stride,
+                byte_size: uv_byte_size,
+            },
+        ],
     )
 }
 
