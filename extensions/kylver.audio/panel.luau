@@ -43,6 +43,12 @@ export type AudioState = {
 
 local Panel = {}
 
+local ROW_PAD_V = 8
+local ROW_PAD_H = 12
+local ROW_INNER_GAP = 4
+local SECTION_HEADER_GAP = 6
+local SECTION_GAP = 12
+
 function Panel.default_sink(state: AudioState): AudioDeviceEntry?
 	if state.default_sink_id ~= nil then
 		for _, sink in ipairs(state.sinks) do
@@ -304,7 +310,7 @@ local function build_device_row(
 	end
 
 	local row_children: { ViewNode } = {
-		ui.col({ flex = 1, min_width = 0, gap = 1 }, text_col),
+		ui.col({ flex = 1, min_width = 0, gap = ROW_INNER_GAP }, text_col),
 	}
 	if is_active then
 		table.insert(
@@ -324,7 +330,7 @@ local function build_device_row(
 		width = row_w,
 		align = "center",
 		gap = 8,
-		padding = { v = 6, h = 12 },
+		padding = { v = ROW_PAD_V, h = ROW_PAD_H },
 		bg = if is_active then "accent.bg" else "surface.raised",
 		hover_bg = "hover",
 		on_press = ui.action(action_name, { id = dev.id }),
@@ -394,8 +400,8 @@ local function build_stream_row(st: AudioStreamEntry, row_w: number): ViewNode
 	return ui.col({
 		key = "stream:" .. tostring(st.id),
 		width = row_w,
-		padding = { v = 5, h = 12 },
-		gap = 1,
+		padding = { v = ROW_PAD_V, h = ROW_PAD_H },
+		gap = ROW_INNER_GAP,
 		bg = "surface.raised",
 	}, {
 		ui.row({ width = slider_w, align = "center", gap = 6 }, header_children),
@@ -576,8 +582,8 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 		ui.col({
 			key = "output_slider_row",
 			width = row_width,
-			padding = { v = 5, h = 12 },
-			gap = 1,
+			padding = { v = ROW_PAD_V, h = ROW_PAD_H },
+			gap = ROW_INNER_GAP,
 			bg = "surface.raised",
 		}, {
 			ui.row({ width = card_inner_w, align = "center", gap = 8 }, {
@@ -633,7 +639,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 
 	table.insert(
 		body_children,
-		ui.col({ key = "audio_output_section", width = row_width, gap = 4 }, output_section_children)
+		ui.col({ key = "audio_output_section", width = row_width, gap = SECTION_HEADER_GAP }, output_section_children)
 	)
 
 	local in_pct = math.clamp(Panel.volume_pct(src), 0, 100)
@@ -675,7 +681,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			width = row_width,
 			align = "center",
 			gap = 8,
-			padding = { v = 5, h = 12 },
+			padding = { v = ROW_PAD_V, h = ROW_PAD_H },
 			bg = "surface.raised",
 		}, {
 			ui.button({
@@ -735,7 +741,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 
 	table.insert(
 		body_children,
-		ui.col({ key = "audio_input_section", width = row_width, gap = 4 }, input_section_children)
+		ui.col({ key = "audio_input_section", width = row_width, gap = SECTION_HEADER_GAP }, input_section_children)
 	)
 
 	if #state.streams > 0 then
@@ -768,7 +774,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 		}
 		table.insert(
 			body_children,
-			ui.col({ key = "audio_streams_section", width = row_width, gap = 4 }, streams_children)
+			ui.col({ key = "audio_streams_section", width = row_width, gap = SECTION_HEADER_GAP }, streams_children)
 		)
 	end
 
@@ -781,7 +787,7 @@ function Panel.render(state: AudioState, panel_ctx: PanelCtx): ViewNode
 			max_height = scroll_max_h,
 			clip = true,
 			padding = { bottom = 2 },
-			gap = 8,
+			gap = SECTION_GAP,
 		}, body_children)
 	)
 

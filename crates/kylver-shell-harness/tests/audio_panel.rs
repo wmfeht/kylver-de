@@ -145,23 +145,113 @@ fn mixer_names_each_slider_and_marks_unity_only_on_boosted_tracks() {
     assert!(!has_key(&panel, "input_volume_slider-tick-0"));
 }
 
+fn assert_row_visible(panel: &[ElementInfo], scroll: &ElementInfo, key: &str, ctx: &str) {
+    let el = element(panel, key);
+    let fits_card = el.visible[3] >= el.rect[3] - 1.5 && el.visible[2] >= el.rect[2] - 2.0;
+    let inside_scroll = el.rect[1] + el.rect[3] <= scroll.rect[1] + scroll.rect[3] + 0.5;
+    assert!(fits_card && inside_scroll, "{key} clipped at {ctx}");
+}
+
 #[test]
 fn compact_panel_uses_check_marks_and_separates_unmute_from_saved_volume() {
-    let harness = studio_harness((320.0, 540.0));
+    let mut harness = studio_harness((320.0, 540.0));
     let panel = harness.elements();
     assert!(has_key(&panel, "source_active_check:51"));
     assert_no_active_badges(&panel);
     assert_output_state(&panel, FOCUSRITE_MUTED);
 
     let scroll = element(&panel, "audio_panel_scroll");
-    for key in ["sink:40", "sink:41", "source:51", "stream:70", "stream:71"] {
-        let el = element(&panel, key);
-        let fits_card = el.visible[3] >= el.rect[3] - 1.5 && el.visible[2] >= el.rect[2] - 2.0;
-        let inside_scroll = el.rect[1] + el.rect[3] <= scroll.rect[1] + scroll.rect[3] + 0.5;
-        assert!(fits_card && inside_scroll, "{key} clipped at 320x540");
+    for key in ["sink:40", "sink:41", "source:51", "stream:70"] {
+        assert_row_visible(&panel, scroll, key, "320x540");
     }
     let bar = element(&panel, "audio_panel_scroll:scrollbar");
-    assert!(bar.rect[3] <= 0.5, "expected no overflow at 320x540");
+    assert!(
+        bar.rect[3] > 0.5 && bar.opacity > 0.9,
+        "expected resting scrollbar when compact 320x540 panel scrolls"
+    );
+
+    scroll_to_bottom(&mut harness);
+    let scrolled = harness.elements();
+    let scrolled_scroll = element(&scrolled, "audio_panel_scroll");
+    for key in ["stream:70", "stream:71"] {
+        assert_row_visible(&scrolled, scrolled_scroll, key, "320x540 scrolled");
+    }
+
+    let laptop = studio_harness((1024.0, 600.0)).elements();
+    let laptop_scroll = element(&laptop, "audio_panel_scroll");
+    for key in ["sink:40", "sink:41", "source:51", "stream:70", "stream:71"] {
+        assert_row_visible(&laptop, laptop_scroll, key, "1024x600");
+    }
+    let laptop_bar = element(&laptop, "audio_panel_scroll:scrollbar");
+    assert!(
+        laptop_bar.rect[3] <= 0.5,
+        "expected no overflow for stress fixture at 1024x600"
+    );
+}
+
+#[test]
+fn panel_rows_and_sections_keep_breathing_room() {
+    let panel = studio_panel();
+    let out_sec = element(&panel, "audio_output_section");
+    let in_sec = element(&panel, "audio_input_section");
+    let st_sec = element(&panel, "audio_streams_section");
+    assert!(in_sec.rect[1] - (out_sec.rect[1] + out_sec.rect[3]) >= 11.5);
+    assert!(st_sec.rect[1] - (in_sec.rect[1] + in_sec.rect[3]) >= 11.5);
+
+    let out_card = element(&panel, "audio_output_card");
+    let in_card = element(&panel, "audio_input_card");
+    let st_card = element(&panel, "audio_streams_card");
+    let header_gap = |label: &str, card: &ElementInfo| {
+        let heading = panel
+            .iter()
+            .find(|el| el.text.as_deref() == Some(label))
+            .unwrap_or_else(|| panic!("missing heading {label}"));
+        card.rect[1] - (heading.rect[1] + heading.rect[3])
+    };
+    assert!(header_gap("OUTPUT", out_card) >= 6.0);
+    assert!(header_gap("INPUT", in_card) >= 6.0);
+    assert!(header_gap("APP STREAMS", st_card) >= 6.0);
+
+    let out_slider_row = element(&panel, "output_slider_row");
+    let out_label = element(&panel, "output_volume_label");
+    let out_slider = element(&panel, "output_volume_slider");
+    assert!(out_label.rect[1] - out_slider_row.rect[1] >= 7.5);
+    assert!(out_slider.rect[1] - (out_label.rect[1] + out_label.rect[3]) >= 3.5);
+    assert!(
+        (out_slider_row.rect[1] + out_slider_row.rect[3])
+            - (out_slider.rect[1] + out_slider.rect[3])
+            >= 7.5
+    );
+
+    let in_slider_row = element(&panel, "input_slider_row");
+    let in_mute = element(&panel, "input_mute_btn");
+    assert!(in_mute.rect[1] - in_slider_row.rect[1] >= 7.5);
+    assert!(
+        (in_slider_row.rect[1] + in_slider_row.rect[3]) - (in_mute.rect[1] + in_mute.rect[3])
+            >= 7.5
+    );
+
+    let stream = element(&panel, "stream:70");
+    let stream_mute = element(&panel, "stream_mute:70");
+    let stream_slider = element(&panel, "stream_volume:70");
+    assert!(stream_mute.rect[1] - stream.rect[1] >= 7.5);
+    assert!(stream_slider.rect[1] - (stream_mute.rect[1] + stream_mute.rect[3]) >= 3.5);
+    assert!(
+        (stream.rect[1] + stream.rect[3]) - (stream_slider.rect[1] + stream_slider.rect[3]) >= 7.5
+    );
+
+    assert!(element(&panel, "sink:41").rect[3] >= 30.5);
+    assert!(element(&panel, "source:51").rect[3] >= 30.5);
+
+    let sink_label = panel
+        .iter()
+        .find(|el| el.text.as_deref() == Some("Focusrite Scarlett 2i2 Studio Monitor Output"))
+        .expect("active sink label");
+    let sink_port = panel
+        .iter()
+        .find(|el| el.text.as_deref() == Some("Line Out"))
+        .expect("active sink subtitle");
+    assert!(sink_port.rect[1] - (sink_label.rect[1] + sink_label.rect[3]) >= 3.5);
 }
 
 #[test]
