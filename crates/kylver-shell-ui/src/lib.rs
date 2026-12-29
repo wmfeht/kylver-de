@@ -152,8 +152,9 @@ pub use notifications_overlay::{
     NOTIFICATION_TOAST_SLICES, NotificationToastSurface, notification_toasts_should_be_visible,
 };
 pub use osd_hud::{
-    EXIT_ANIMATION_MS, NIGHT_LIGHT_MAX_K, NIGHT_LIGHT_MIN_K, OSD_HUD_SLICES, OsdAction, OsdEffect,
-    OsdHudSurface, OsdIcon, OsdPayload, OsdPhase, OsdState,
+    EXIT_ANIMATION_MS, IDENTIFY_DEFAULT_TIMEOUT_MS, NIGHT_LIGHT_MAX_K, NIGHT_LIGHT_MIN_K,
+    OSD_HUD_SLICES, OsdAction, OsdEffect, OsdHudSurface, OsdIcon, OsdIdentify, OsdPayload,
+    OsdPhase, OsdState,
 };
 pub use start_menu::{
     ContextMenuOrigin, ContextMenuState, HomeFocus, OMACAST_HEIGHT, OMACAST_WIDTH, PinnedTile,

@@ -312,7 +312,7 @@ fn alignment_names_actual_reference_display_and_resolution_retains_supported_rat
 
 #[test]
 fn compact_viewport_puts_common_controls_first_pins_target_and_toggles_identify() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Displays, (MIN_WIDTH, MIN_HEIGHT));
+    let (host, mut rt) = open_page_at_size(SettingsPage::Displays, (MIN_WIDTH, MIN_HEIGHT));
     let _ = rt.update_state(|s, _| {
         s.select_display("DP-1");
         true
@@ -350,19 +350,53 @@ fn compact_viewport_puts_common_controls_first_pins_target_and_toggles_identify(
         "pinned target bar must remain visible while scrolling: {bar_rect:?}"
     );
 
-    click_key(&mut rt, "displays-identify");
-    assert!(has_key(&rt, "displays-identify-banner"));
+    assert_identify_banner_and_close_clear(&host, &mut rt);
+}
+
+fn assert_identify_banner_and_close_clear(
+    host: &std::sync::Arc<kylver_settings::host::InMemorySettingsHost>,
+    rt: &mut Panel,
+) {
+    click_key(rt, "displays-identify");
+    assert!(has_key(rt, "displays-identify-banner"));
     assert!(has_text_containing(
-        &rt,
+        rt,
         "2 \u{00B7} LG Electronics 27GN950 \u{00B7} DP-1"
     ));
+    assert!(
+        !has_text_containing(rt, "not yet available"),
+        "placeholder wording must be removed from identify banner"
+    );
+    assert!(
+        !has_text_containing(rt, "compositor screen overlays"),
+        "placeholder wording must be removed from identify banner"
+    );
 
     let _ = rt.update_state(|s, _| {
         s.select_display("eDP-1");
         true
     });
-    let _ = step_expect_frame(&mut rt, "switching display clears identify banner");
-    assert!(!has_key(&rt, "displays-identify-banner"));
+    let _ = step_expect_frame(rt, "switching display clears identify banner");
+    assert!(!has_key(rt, "displays-identify-banner"));
+
+    let _ = rt.update_state(|s, _| {
+        s.identify_display("eDP-1");
+        true
+    });
+    let _ = rt.update_state(|s, tx| {
+        s.close(tx);
+        false
+    });
+    assert_eq!(
+        rt.inspect_state(|s| s.display_canvas_state.identify_target.clone()),
+        None,
+        "closing Settings must clear identify_target"
+    );
+    assert_eq!(
+        host.active_display_identify(),
+        None,
+        "closing Settings must clear identify overlay on host"
+    );
 }
 
 #[test]

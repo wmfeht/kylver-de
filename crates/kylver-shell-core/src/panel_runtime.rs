@@ -1202,6 +1202,15 @@ impl PanelDriver for ComponentPanelDriver {
             .component
             .preferred_visibility()
     }
+
+    fn preferred_output_name(&self) -> Option<String> {
+        self.runtime
+            .runtime()
+            .state
+            .component
+            .preferred_output_name()
+            .map(str::to_owned)
+    }
 }
 
 #[cfg(test)]

@@ -10,7 +10,33 @@ use super::{
     DISPLAY_REVERT_TIMEOUT_SECS, DisplayRevertPending, SettingsState, default_selected_display,
 };
 use crate::controls::{LogicalMonitorRect, reflow_outputs_after_resize};
+use crate::display_identity::display_identity_for;
 use crate::host::{DisplaysSnapshot, NightLightSettings, build_monitor_set_command};
+
+#[derive(Default)]
+pub(crate) struct DisplayIdentifyLease {
+    host: Option<std::sync::Arc<dyn crate::host::KylverSettingsHost>>,
+}
+
+impl DisplayIdentifyLease {
+    pub(crate) fn arm(&mut self, host: &std::sync::Arc<dyn crate::host::KylverSettingsHost>) {
+        self.host = Some(std::sync::Arc::clone(host));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if let Some(host) = self.host.take()
+            && let Err(err) = host.clear_display_identify()
+        {
+            tracing::debug!(error = %err, "failed to clear display identify overlay");
+        }
+    }
+}
+
+impl Drop for DisplayIdentifyLease {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum BrightnessHoldKey {
@@ -318,7 +344,7 @@ impl SettingsState {
             .as_deref()
             .is_some_and(|name| !self.displays.outputs.iter().any(|o| o.name == name))
         {
-            self.display_canvas_state.identify_target = None;
+            self.clear_display_identify();
         }
     }
 
@@ -405,7 +431,7 @@ impl SettingsState {
     pub fn select_display(&mut self, connector: &str) {
         if self.has_display_output(connector) {
             if self.selected_display_connector.as_deref() != Some(connector) {
-                self.display_canvas_state.identify_target = None;
+                self.clear_display_identify();
                 self.dispatch_color_profile_event(
                     crate::pages::displays::color_profile_state::ColorProfileEvent::SelectedOutputChanged {
                         output: connector.to_owned(),
@@ -418,10 +444,44 @@ impl SettingsState {
 
     pub fn identify_display(&mut self, connector: &str) {
         if self.display_canvas_state.identify_target.as_deref() == Some(connector) {
-            self.display_canvas_state.identify_target = None;
-        } else if self.has_display_output(connector) {
-            self.display_canvas_state.identify_target = Some(connector.to_owned());
+            self.clear_display_identify();
+            return;
         }
+        if !self.has_display_output(connector) {
+            return;
+        }
+        let outputs = if self.display_draft_outputs.is_empty() {
+            &self.displays.outputs
+        } else {
+            &self.display_draft_outputs
+        };
+        let Some(identity) = display_identity_for(outputs, connector) else {
+            return;
+        };
+        let serial = outputs
+            .iter()
+            .find(|o| o.name == connector)
+            .map(|o| o.serial.trim())
+            .filter(|s| !s.is_empty());
+        let detail = serial
+            .filter(|s| !identity.name.contains(s))
+            .map(|s| format!("S/N {s}"));
+        let request = crate::host::DisplayIdentifyRequest {
+            number: identity.number as u32,
+            label: identity.name,
+            output: identity.connector,
+            detail,
+        };
+        self.display_canvas_state.identify_target = Some(connector.to_owned());
+        self.hardware_ops.display_identify_lease.arm(&self.host);
+        if let Err(err) = self.host.show_display_identify(&request) {
+            tracing::debug!(error = %err, connector, "failed to show display identify overlay");
+        }
+    }
+
+    pub(crate) fn clear_display_identify(&mut self) {
+        self.display_canvas_state.identify_target = None;
+        self.hardware_ops.display_identify_lease.clear();
     }
 
     #[must_use]

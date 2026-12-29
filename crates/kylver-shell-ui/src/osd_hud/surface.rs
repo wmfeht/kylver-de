@@ -11,7 +11,7 @@ use kylver_shell_core::{
 use rune::{Cx, El};
 use serde_json::{Value, json};
 
-use super::state::{OsdAction, OsdPayload, OsdState};
+use super::state::{OsdAction, OsdIdentify, OsdPayload, OsdState};
 use super::view::render_osd_overlay;
 
 pub const OSD_HUD_SLICES: [ServiceSlice; 6] = [
@@ -116,6 +116,21 @@ impl OsdHudSurface {
                     default_icon: Some("brightness"),
                     now_ms,
                 });
+                true
+            }
+            "osd.identify" => {
+                let Ok((identify, timeout_ms)) = OsdIdentify::from_json(payload) else {
+                    return false;
+                };
+                let _ = self.state.reduce(OsdAction::Identify {
+                    identify,
+                    timeout_ms,
+                    now_ms,
+                });
+                true
+            }
+            "osd.identify-clear" => {
+                let _ = self.state.reduce(OsdAction::ClearIdentify { now_ms });
                 true
             }
             "osd.close" | "osd.hide" => {
@@ -227,6 +242,13 @@ impl ShellComponent for OsdHudSurface {
         Some(self.state.is_visible())
     }
 
+    fn preferred_output_name(&self) -> Option<&str> {
+        self.state
+            .is_visible()
+            .then_some(self.state.output.as_deref())
+            .flatten()
+    }
+
     fn on_command(
         &mut self,
         action: &str,
@@ -265,6 +287,19 @@ impl ShellComponent for OsdHudSurface {
                     default_icon: Some("brightness"),
                     now_ms,
                 });
+                Ok(json!({ "ok": true, "visible": self.state.is_visible() }))
+            }
+            "identify" => {
+                let (identify, timeout_ms) = OsdIdentify::from_json(&payload)?;
+                let _ = self.state.reduce(OsdAction::Identify {
+                    identify,
+                    timeout_ms,
+                    now_ms,
+                });
+                Ok(json!({ "ok": true, "visible": self.state.is_visible() }))
+            }
+            "identify-clear" => {
+                let _ = self.state.reduce(OsdAction::ClearIdentify { now_ms });
                 Ok(json!({ "ok": true, "visible": self.state.is_visible() }))
             }
             "close" | "hide" => {

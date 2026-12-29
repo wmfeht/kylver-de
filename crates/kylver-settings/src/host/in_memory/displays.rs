@@ -80,6 +80,29 @@ pub(in crate::host) fn revert_monitor(
     })
 }
 
+pub(in crate::host) fn show_display_identify(
+    host: &InMemorySettingsHost,
+    request: &crate::host::DisplayIdentifyRequest,
+) -> HostResult {
+    let mut g = host
+        .display_identify
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.active = Some(request.clone());
+    g.calls.push(Some(request.clone()));
+    Ok(())
+}
+
+pub(in crate::host) fn clear_display_identify(host: &InMemorySettingsHost) -> HostResult {
+    let mut g = host
+        .display_identify
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    g.active = None;
+    g.calls.push(None);
+    Ok(())
+}
+
 pub(in crate::host) fn set_backlight_percent(
     host: &InMemorySettingsHost,
     percent: u32,

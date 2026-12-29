@@ -623,6 +623,7 @@ mod hardware;
 mod hdr;
 mod history;
 mod launch_recovery;
+mod osd_outputs;
 mod overview_launch;
 mod stash_resume;
 mod tooltip_outputs;

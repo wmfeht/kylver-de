@@ -210,6 +210,7 @@ impl LoopData {
         let _ = self.runtime.update_state(|state, tx| {
             state.flush_pending_slider_commits(tx);
             state.notify_calibration_window_closed();
+            state.clear_display_identify();
             state.stop_audio_mic_monitor();
             false
         });

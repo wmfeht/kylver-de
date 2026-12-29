@@ -90,6 +90,14 @@ pub(super) struct AudioMockState {
     pub(super) fail_next_mic_monitor: Option<String>,
 }
 
+use crate::host::DisplayIdentifyRequest;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct DisplayIdentifyMockState {
+    pub(super) calls: Vec<Option<DisplayIdentifyRequest>>,
+    pub(super) active: Option<DisplayIdentifyRequest>,
+}
+
 #[derive(Clone, Debug)]
 struct InMemoryInner {
     theme_snapshot: ThemeSnapshot,
@@ -162,6 +170,7 @@ struct InMemoryInner {
 pub struct InMemorySettingsHost {
     inner: Mutex<InMemoryInner>,
     diagnostics_mock: Mutex<DiagnosticsMockState>,
+    display_identify: Mutex<DisplayIdentifyMockState>,
 }
 
 impl Default for InMemorySettingsHost {
@@ -176,6 +185,7 @@ impl InMemorySettingsHost {
         Self {
             inner: Mutex::new(fixtures::initial_state()),
             diagnostics_mock: Mutex::new(DiagnosticsMockState::default()),
+            display_identify: Mutex::new(DisplayIdentifyMockState::default()),
         }
     }
 
@@ -208,6 +218,24 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn wallpaper_picker_opened(&self) -> u32 {
         self.lock().wallpaper_picker_opened
+    }
+
+    #[must_use]
+    pub fn display_identify_calls(&self) -> Vec<Option<DisplayIdentifyRequest>> {
+        self.display_identify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .calls
+            .clone()
+    }
+
+    #[must_use]
+    pub fn active_display_identify(&self) -> Option<DisplayIdentifyRequest> {
+        self.display_identify
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .clone()
     }
 
     #[must_use]

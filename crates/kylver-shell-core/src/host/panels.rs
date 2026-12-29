@@ -6,8 +6,8 @@ use std::time::Instant;
 use crate::luau_host::{LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID};
 use crate::overlay_host::LogicalRect;
 use crate::surface::{
-    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OutputInfo, PanelBlurRect,
-    PanelDriver, PanelRole, SurfaceContext,
+    DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, KeyboardMode, OSD_HUD_SURFACE_ID, OutputInfo,
+    PanelBlurRect, PanelDriver, PanelRole, SurfaceContext,
 };
 
 use super::transport::{HostTransport, PanelRequest};
@@ -136,6 +136,168 @@ impl<T: HostTransport> HostRuntime<T> {
         } else if let Some(panel) = self.panels.get_mut(panel_id) {
             panel.in_flight_seq = None;
         }
+    }
+
+    pub(super) fn rebind_panel_output(
+        &mut self,
+        panel: &mut MountedPanel,
+        target_gid: Option<u32>,
+        target_output: Option<OutputInfo>,
+    ) -> bool {
+        let panel_id = panel.panel_id.clone();
+        let spec = panel.driver.spec().clone();
+        match self.wayland.create_panel(PanelRequest {
+            panel_id: panel_id.clone(),
+            output_global_name: target_gid,
+            role: spec.role,
+            layer: spec.layer,
+        }) {
+            Ok(new_wayland) => {
+                let _ = panel.driver.take_ring_reattach();
+                new_wayland.attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
+                let _ = guard_panel_call(&panel_id, "on_gpu_reset", || {
+                    panel.driver.on_gpu_reset();
+                });
+                let old_key = panel.wayland.surface_key();
+                self.clear_held_repeat_for_surface(&old_key);
+                self.wayland.unregister_surface(&old_key);
+                let old_wayland = std::mem::replace(&mut panel.wayland, new_wayland);
+                drop(old_wayland);
+                panel.output_global_name = target_gid;
+                panel.output = target_output;
+                if let Some(out) = &panel.output {
+                    panel.scale = out.scale;
+                }
+                panel.last_geometry = None;
+                panel.last_exclusive_zone = None;
+                panel.last_keyboard_mode = None;
+                panel.last_visible = None;
+                panel.last_input_region = None;
+                panel.last_blur_rect = None;
+                panel.in_flight_seq = None;
+                true
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: super::LOG_TARGET,
+                    panel_id = %panel_id,
+                    target_output_global = ?target_gid,
+                    error = %err,
+                    "failed to rebind panel to target wl_output"
+                );
+                if let Some(out) = target_output {
+                    panel.scale = out.scale;
+                    panel.output = Some(out);
+                } else {
+                    panel.output = None;
+                }
+                false
+            }
+        }
+    }
+
+    pub(super) fn rebind_mounted_panel_unpinned(&mut self, panel_id: &str) {
+        let Some(mut panel) = self.panels.remove(panel_id) else {
+            return;
+        };
+        panel.driver.set_visible(false);
+        let _ = self.rebind_panel_output(&mut panel, None, None);
+        panel.wayland.set_visible(false);
+        panel.last_visible = Some(false);
+        self.panels.insert(panel_id.to_owned(), panel);
+    }
+
+    pub(super) fn sync_panel_target_output(
+        &mut self,
+        panel_id: &str,
+        target_connector: Option<&str>,
+    ) -> bool {
+        let Some(target_name) = target_connector else {
+            if self
+                .panels
+                .get(panel_id)
+                .is_some_and(|p| p.output_global_name.is_some())
+            {
+                let Some(mut panel) = self.panels.remove(panel_id) else {
+                    return true;
+                };
+                let _ = self.rebind_panel_output(&mut panel, None, None);
+                self.panels.insert(panel_id.to_owned(), panel);
+            }
+            return true;
+        };
+        let Some(target_output) = self
+            .outputs
+            .values()
+            .find(|o| o.connector_name == target_name)
+            .cloned()
+        else {
+            return false;
+        };
+        let target_gid = target_output.global_name;
+        let Some(mut panel) = self.panels.remove(panel_id) else {
+            return false;
+        };
+        if panel.output_global_name != Some(target_gid) {
+            let _ = self.rebind_panel_output(&mut panel, Some(target_gid), Some(target_output));
+        } else {
+            panel.scale = target_output.scale;
+            panel.output = Some(target_output);
+        }
+        if let Some(out) = &panel.output {
+            let next_size = out.logical_size();
+            panel.logical_size = next_size;
+            let _ = guard_panel_call(panel_id, "set_viewport", || {
+                panel.driver.set_viewport(next_size, panel.scale);
+            });
+        }
+        self.panels.insert(panel_id.to_owned(), panel);
+        true
+    }
+
+    fn clear_missing_panel_output(&mut self, panel_id: &str, missing: &str) -> Result<(), String> {
+        if let Some(panel) = self.panels.get_mut(panel_id) {
+            let _ = guard_panel_call(panel_id, "on_command(identify-clear)", || {
+                let _ = panel
+                    .driver
+                    .on_command("identify-clear", &[], &self.dispatcher);
+                if panel.driver.preferred_visibility() == Some(true) {
+                    let _ = panel.driver.on_command("hide", &[], &self.dispatcher);
+                }
+            });
+        }
+        self.set_panel_visibility(panel_id, false);
+        let _ = self.sync_panel_target_output(panel_id, None);
+        Err(format!("unknown output `{missing}`"))
+    }
+
+    pub(super) fn apply_panel_output_and_visibility(
+        &mut self,
+        panel_id: &str,
+        desired_visible: Option<bool>,
+        desired_output: Option<String>,
+    ) -> Result<(), String> {
+        if panel_id != OSD_HUD_SURFACE_ID {
+            if let Some(vis) = desired_visible {
+                self.set_panel_visibility(panel_id, vis);
+            }
+            return Ok(());
+        }
+        if desired_visible == Some(false) {
+            self.set_panel_visibility(panel_id, false);
+            let _ = self.sync_panel_target_output(panel_id, desired_output.as_deref());
+            return Ok(());
+        }
+        if !self.sync_panel_target_output(panel_id, desired_output.as_deref()) {
+            return self.clear_missing_panel_output(
+                panel_id,
+                desired_output.as_deref().unwrap_or_default(),
+            );
+        }
+        if let Some(vis) = desired_visible {
+            self.set_panel_visibility(panel_id, vis);
+        }
+        Ok(())
     }
 
     fn insert_panel(&mut self, panel_id: String, mounted: MountedPanel) {
