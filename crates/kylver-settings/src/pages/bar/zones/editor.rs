@@ -10,7 +10,7 @@ use rune::{Cursor, El, Tx, col, el, row, text};
 use crate::controls::{
     ChoiceOption, ChoiceSpec, DISABLED_OPACITY, RowSpec, action_button, card_surface,
     choice_menu_start_parts, control_border, option_row, panel_border, row_desc_font,
-    row_title_font, small_medium_font,
+    row_title_font, section_heading_font, small_medium_font,
 };
 use crate::host::ExtensionSettingsDescriptor;
 use crate::pages::extensions::extension_editor_target;
@@ -29,6 +29,12 @@ pub(super) enum PlacementLayout {
     StackedButtons,
 }
 
+pub(super) struct WidgetTarget<'a> {
+    pub widget_id: &'a str,
+    pub ext_label: &'a str,
+    pub ext: Option<&'a ExtensionSettingsDescriptor>,
+}
+
 pub(super) struct SelectedEditorSpec<'a> {
     pub zone: BarZone,
     pub idx: usize,
@@ -37,6 +43,7 @@ pub(super) struct SelectedEditorSpec<'a> {
     pub ext_label: &'a str,
     pub ext: Option<&'a ExtensionSettingsDescriptor>,
     pub inline: bool,
+    pub include_settings: bool,
     pub placement: PlacementLayout,
 }
 
@@ -48,7 +55,6 @@ pub(super) fn selected_widget_editor(
 ) -> El {
     let c = &look.kit.c;
     let controls = editor_placement_controls(state, look, &spec, menu_layer);
-    let settings = inline_settings_section(state, look, &spec, menu_layer);
 
     let mut top = col()
         .w_full()
@@ -86,8 +92,57 @@ pub(super) fn selected_widget_editor(
             .border(1.0, panel_border(look));
     }
 
-    card.child(top)
-        .child(el().w_full().h(1.0).fill(panel_border(look)).a11y_hidden())
+    card = card.child(top);
+    if spec.include_settings {
+        let target = WidgetTarget {
+            widget_id: spec.widget_id,
+            ext_label: spec.ext_label,
+            ext: spec.ext,
+        };
+        let settings = inline_settings_section(state, look, &target, menu_layer);
+        card = card
+            .child(el().w_full().h(1.0).fill(panel_border(look)).a11y_hidden())
+            .child(settings);
+    }
+    card
+}
+
+pub(super) fn detached_settings_card(
+    state: &SettingsState,
+    look: &KylverLook,
+    target: &WidgetTarget<'_>,
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let settings = inline_settings_section(state, look, target, menu_layer);
+    col()
+        .key("bar-selected-widget-settings-card")
+        .role("group")
+        .label(format!("{} settings", target.ext_label))
+        .w_full()
+        .min_w(0.0)
+        .radius(look.round(10.0))
+        .fill(card_surface(look))
+        .border(1.0, panel_border(look))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .px(18.0)
+                .py(10.0)
+                .gap(8.0)
+                .items_center()
+                .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look))
+                .child(look.icon_el(widget_icon(target.widget_id), 14.0, look.kit.c.icon_accent))
+                .child(
+                    text(format!(
+                        "{} SETTINGS",
+                        target.ext_label.to_ascii_uppercase()
+                    ))
+                    .font(section_heading_font(look))
+                    .color(look.kit.c.text_muted)
+                    .truncate(),
+                ),
+        )
         .child(settings)
 }
 
@@ -343,14 +398,14 @@ fn position_move_button(look: &KylverLook, spec: &SelectedEditorSpec<'_>, delta:
 fn inline_settings_section(
     state: &SettingsState,
     look: &KylverLook,
-    spec: &SelectedEditorSpec<'_>,
+    widget: &WidgetTarget<'_>,
     menu_layer: &mut Vec<El>,
 ) -> El {
-    let is_workspaces = spec.widget_id == WORKSPACES_ID;
+    let is_workspaces = widget.widget_id == WORKSPACES_ID;
     let mut rows: Vec<El> = Vec::new();
-    let has_schema = spec.ext.is_some_and(|ext| !ext.settings_schema.is_empty());
+    let has_schema = widget.ext.is_some_and(|e| !e.settings_schema.is_empty());
 
-    if let Some(ext) = spec.ext
+    if let Some(ext) = widget.ext
         && has_schema
     {
         let fields: Vec<&SettingFieldSchema> = ext.settings_schema.iter().collect();
@@ -373,7 +428,7 @@ fn inline_settings_section(
     }
 
     if rows.is_empty() {
-        return empty_settings_state(look, spec.ext.is_some());
+        return empty_settings_state(look, widget.ext.is_some());
     }
 
     let border = panel_border(look);

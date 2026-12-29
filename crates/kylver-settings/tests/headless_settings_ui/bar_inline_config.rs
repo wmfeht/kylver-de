@@ -158,3 +158,127 @@ fn bar_compact_inline_editor_renders_schema_and_per_row_remove() {
     );
     assert_absent(&mut rt, &["bar-selected-remove"]);
 }
+
+#[test]
+fn bar_widget_row_remove_before_explicit_selection_preserves_first_widget() {
+    let (host, state) = page_state(SettingsPage::Bar);
+    let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (1440.0, 1700.0), 1.0)
+        .expect("create initial bar panel");
+    step_expect_frame(&mut rt, "initial unclicked selection");
+    assert_eq!(
+        rt.inspect_state(|s| s.bar_widget_drag.selected_widget_id.clone()),
+        None,
+        "fresh Bar page starts with implicit selection on entries[0]"
+    );
+
+    click_control(
+        &mut rt,
+        "bar-widget-remove-kylver.audio",
+        "remove non-selected audio row before any row click",
+    );
+    assert!(
+        host.shell_config()
+            .bar
+            .layout
+            .expect("layout after remove")
+            .contains("kylver.audio")
+            .is_none()
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s.bar_widget_drag.selected_widget_id.clone()),
+        Some("kylver.perf".to_owned()),
+        "removing a non-selected row before explicit selection must preserve entries[0]"
+    );
+}
+
+#[test]
+fn bar_inline_schema_bounds_stay_contained_at_880_960_and_1440() {
+    for (w, h, expect_detached) in [
+        (880.0, 1900.0, true),
+        (960.0, 1900.0, true),
+        (1440.0, 1900.0, false),
+    ] {
+        let (_host, state) = page_state(SettingsPage::Bar);
+        let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (w, h), 1.0)
+            .expect("create bar panel for bounds check");
+        step_expect_frame(&mut rt, &format!("bounds initial {w}x{h}"));
+        click_control(&mut rt, "bar-zone-card-center", "select clock zone");
+        assert_present(
+            &mut rt,
+            &[
+                "bar-selected-widget-editor",
+                "bar-selected-widget-settings",
+                "settings-row-ext-kylver.clock-custom_prefix",
+                "settings-row-ext-kylver.clock-world_clocks",
+                "settings-strlist-ext-kylver.clock-world_clocks-add",
+            ],
+        );
+        if expect_detached {
+            assert_present(&mut rt, &["bar-selected-widget-settings-card"]);
+            assert_descendants_within(
+                &rt,
+                "bar-selected-widget-settings-card",
+                &format!("detached clock settings at {w}x{h}"),
+            );
+        } else {
+            assert_absent(&mut rt, &["bar-selected-widget-settings-card"]);
+        }
+        assert_descendants_within(
+            &rt,
+            "bar-selected-widget-editor",
+            &format!("selected widget editor at {w}x{h}"),
+        );
+    }
+}
+
+#[test]
+fn bar_workspaces_widget_keeps_behavior_link_inline() {
+    let (_host, state) = page_state(SettingsPage::Bar);
+    let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, (1440.0, 1700.0), 1.0)
+        .expect("create bar panel for workspaces behavior link");
+    step_expect_frame(&mut rt, "initial");
+    click_control(&mut rt, "bar-zone-card-left", "select Left zone");
+    assert_present(
+        &mut rt,
+        &["bar-selected-widget-settings", "bar-selected-settings"],
+    );
+    assert_absent(&mut rt, &["bar-selected-widget-no-settings"]);
+    click_control(&mut rt, "bar-selected-settings", "open workspace behavior");
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Windows);
+}
+
+fn assert_descendants_within(rt: &Panel, container_key: &str, context: &str) {
+    let elements = rt.runtime().elements();
+    let root_idx = elements
+        .iter()
+        .position(|e| e.key.as_deref() == Some(container_key))
+        .unwrap_or_else(|| panic!("{context}: missing `{container_key}`"));
+    let bounds = elements[root_idx].rect;
+    let right = bounds[0] + bounds[2];
+    for (idx, el) in elements.iter().enumerate() {
+        if !is_checkable_descendant(&elements, idx, root_idx) {
+            continue;
+        }
+        let el_right = el.rect[0] + el.rect[2];
+        assert!(
+            el.rect[0] >= bounds[0] - 1.0 && el_right <= right + 1.0,
+            "{context}: descendant {:?} rect={:?} overflows {container_key} bounds={bounds:?}",
+            el.key,
+            el.rect
+        );
+    }
+}
+
+fn is_checkable_descendant(elements: &[rune::ElementInfo], idx: usize, root_idx: usize) -> bool {
+    idx != root_idx && elements[idx].rect[2] > 0.0 && has_ancestor(elements, idx, root_idx)
+}
+
+fn has_ancestor(elements: &[rune::ElementInfo], mut idx: usize, ancestor: usize) -> bool {
+    while let Some(parent) = elements[idx].parent {
+        if parent == ancestor {
+            return true;
+        }
+        idx = parent;
+    }
+    false
+}

@@ -21,8 +21,8 @@ mod editor;
 mod widget;
 
 use editor::{
-    MOVE_ZONE_TOGGLE_KEY, PlacementLayout, SelectedEditorSpec, empty_selected_editor,
-    selected_widget_editor,
+    MOVE_ZONE_TOGGLE_KEY, PlacementLayout, SelectedEditorSpec, WidgetTarget,
+    detached_settings_card, empty_selected_editor, selected_widget_editor,
 };
 use widget::{WidgetRowSpec, widget_row};
 
@@ -33,6 +33,7 @@ pub(super) struct EditorLayoutSpec {
 
 const GHOST_MIN_WIDTH: f32 = 220.0;
 const GHOST_MAX_WIDTH: f32 = 360.0;
+const INLINE_SCHEMA_MIN_CONTENT_WIDTH: f32 = 820.0;
 
 struct EditorContext<'a> {
     state: &'a SettingsState,
@@ -140,7 +141,7 @@ fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mu
         .child(column_heading(look, "SELECTED WIDGET"))
         .child(build_editor_panel(ctx, look, menu_layer));
 
-    row()
+    let columns = row()
         .key("bar-layout-columns")
         .w_full()
         .min_w(0.0)
@@ -148,7 +149,28 @@ fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mu
         .items_start()
         .child(zones_col)
         .child(list_col)
-        .child(editor_col)
+        .child(editor_col);
+
+    if ctx.content_width >= INLINE_SCHEMA_MIN_CONTENT_WIDTH {
+        return columns;
+    }
+    let Some((_, widget_id)) = ctx.selected_widget.as_ref() else {
+        return columns;
+    };
+    let ext = ctx.state.extensions.iter().find(|e| e.id == *widget_id);
+    let ext_label = ctx.state.bar_widget_label(widget_id);
+    let target = WidgetTarget {
+        widget_id,
+        ext_label: &ext_label,
+        ext,
+    };
+    col()
+        .key("bar-layout-wide-body")
+        .w_full()
+        .min_w(0.0)
+        .gap(14.0)
+        .child(columns)
+        .child(detached_settings_card(ctx.state, look, &target, menu_layer))
 }
 
 fn build_compact_editor(
@@ -636,6 +658,7 @@ fn inline_selected_editor<'a>(
             ext_label,
             ext,
             inline: true,
+            include_settings: true,
             placement,
         },
         menu_layer,
@@ -680,6 +703,7 @@ fn build_editor_panel(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
             ext_label: &ext_label,
             ext,
             inline: false,
+            include_settings: ctx.content_width >= INLINE_SCHEMA_MIN_CONTENT_WIDTH,
             placement,
         },
         menu_layer,

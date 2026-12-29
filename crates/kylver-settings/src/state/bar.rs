@@ -267,10 +267,14 @@ impl SettingsState {
         let trimmed = widget_id.trim();
         let mut layout = self.effective_bar_layout();
         let removed_idx = layout.zone(zone).iter().position(|id| id == trimmed)?;
+        let prev_selected = self.bar_widget_drag.selected_widget_id.clone().or_else(|| {
+            (self.bar_widget_drag.selected_zone == zone)
+                .then(|| layout.zone(zone).first().cloned())
+                .flatten()
+        });
         if !layout.remove_from_zone(zone, trimmed) {
             return None;
         }
-        let prev_selected = self.bar_widget_drag.selected_widget_id.clone();
         let label = self.bar_widget_label(trimmed);
         let remaining = layout.zone(zone);
         let (focus_key, banner) = if remaining.is_empty() {
