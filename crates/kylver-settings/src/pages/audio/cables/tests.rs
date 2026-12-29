@@ -42,7 +42,7 @@ fn max_midpoint_error(from: [f32; 2], to: [f32; 2], pts: &[[f32; 2]]) -> f32 {
                 (pts[i][1] + pts[i + 1][1]) * 0.5,
             ];
             let mid_curve = eval_cubic(ctrl, (i as f32 + 0.5) / n as f32);
-            hypot(mid_curve[0] - mid_chord[0], mid_curve[1] - mid_chord[1])
+            (mid_curve[0] - mid_chord[0]).hypot(mid_curve[1] - mid_chord[1])
         })
         .fold(0.0_f32, f32::max)
 }
@@ -147,6 +147,9 @@ fn adaptive_bezier_steps_scale_smoothly_and_handle_axis_aligned_lines() {
     assert_eq!(cable_bezier_steps([10.0, 20.0], [10.0, 20.0]), 1);
     assert_eq!(cable_bezier_steps([0.0, 50.0], [600.0, 50.0]), 1);
     assert_eq!(cable_bezier_steps([50.0, 0.0], [50.0, 300.0]), 1);
+    assert_eq!(cable_bezier_steps([f32::NAN, 0.0], [100.0, 50.0]), 1);
+    assert_eq!(cable_bezier_steps([0.0, f32::INFINITY], [100.0, 50.0]), 1);
+    assert_eq!(cable_bezier_steps([0.0, 0.0], [f32::NEG_INFINITY, 50.0]), 1);
 
     let tiny = cable_bezier_steps([0.0, 0.0], [4.0, 4.0]);
     let narrow = cable_bezier_steps([0.0, 0.0], [64.0, 120.0]);
@@ -211,10 +214,15 @@ fn sampled_cable_endpoints_monotonicity_sharpness_and_chord_error() {
     assert!(max_midpoint_error([0.0, 0.0], [1200.0, 400.0], &extreme_pts) <= 0.35);
 }
 
-fn has_cable_flags(cables: &[CableSpec], flags: (bool, bool, bool)) -> bool {
+fn has_cable(
+    cables: &[CableSpec],
+    from: [f32; 2],
+    to: [f32; 2],
+    flags: (bool, bool, bool),
+) -> bool {
     cables
         .iter()
-        .any(|c| (c.selected, c.dashed, c.accent) == flags)
+        .any(|c| c.from == from && c.to == to && (c.selected, c.dashed, c.accent) == flags)
 }
 
 fn assert_four_cable_variants_collected(state: &SettingsState, scene: &CableScene<'_>) {
@@ -223,15 +231,17 @@ fn assert_four_cable_variants_collected(state: &SettingsState, scene: &CableScen
         state.audio_routing.selected_entry_id.as_deref(),
         Some("call-72-61")
     );
-    for flags in [
-        (false, false, false),
-        (true, false, true),
-        (true, true, true),
-        (false, true, false),
-    ] {
+    let expected = [
+        ([80.0, 120.0], [340.0, 220.0], (false, false, false)),
+        ([560.0, 100.0], [820.0, 90.0], (true, false, true)),
+        ([560.0, 310.0], [780.0, 190.0], (true, false, true)),
+        ([560.0, 200.0], [820.0, 260.0], (true, true, true)),
+        ([560.0, 200.0], [820.0, 90.0], (false, true, false)),
+    ];
+    for (from, to, flags) in expected {
         assert!(
-            has_cable_flags(&cables, flags),
-            "missing cable variant {flags:?} in {cables:?}"
+            has_cable(&cables, from, to, flags),
+            "missing cable {from:?}->{to:?} {flags:?} in {cables:?}"
         );
     }
 }
@@ -279,42 +289,66 @@ fn count_dot_grid_rects(instances: &[rune::render::Instance], rect: [f32; 4]) ->
 
 fn assert_cable_segments_visible(
     instances: &[rune::render::Instance],
-    muted: Color,
-    accent: Color,
-    canvas_bg: Color,
+    bounds: [f32; 4],
+    palette: CablePalette,
 ) {
     let segments: Vec<_> = instances
         .iter()
-        .filter(|i| i.params[1] == KIND_SEGMENT)
+        .filter(|i| {
+            let (a, b) = segment_endpoints(i);
+            i.params[1] == KIND_SEGMENT && point_in_rect(a, bounds) && point_in_rect(b, bounds)
+        })
         .collect();
     assert!(
         !segments.is_empty(),
-        "expected KIND_SEGMENT cable instances"
+        "expected KIND_SEGMENT cable instances in {bounds:?}"
     );
     for seg in &segments {
-        let (a, b) = segment_endpoints(seg);
         assert!(seg.fill[3] > 0.5, "cable segment must be visible: {seg:?}");
-        assert!(point_in_rect(a, [0.0, 0.0, 900.0, 420.0]));
-        assert!(point_in_rect(b, [0.0, 0.0, 900.0, 420.0]));
     }
     assert!(
         segments
             .iter()
-            .any(|s| segment_matches_width(s, 1.75) && color_matches(s.fill, muted)),
+            .any(|s| segment_matches_width(s, 1.75) && color_matches(s.fill, palette.muted)),
         "expected regular/in-flight muted cable segments"
     );
     assert!(
         segments
             .iter()
-            .any(|s| segment_matches_width(s, 2.8) && color_matches(s.fill, accent)),
+            .any(|s| segment_matches_width(s, 2.8) && color_matches(s.fill, palette.accent)),
         "expected selected/pending/drag accent cable segments"
     );
     assert!(
         segments
             .iter()
-            .any(|s| segment_matches_width(s, 7.0) && color_matches(s.fill, canvas_bg)),
+            .any(|s| segment_matches_width(s, 7.0) && color_matches(s.fill, palette.canvas_bg)),
         "expected background halo segments under selected cables"
     );
+}
+
+fn count_dashed_gaps_in_region(
+    instances: &[rune::render::Instance],
+    accent: Color,
+    region: [f32; 4],
+) -> usize {
+    let segs: Vec<_> = instances
+        .iter()
+        .filter(|i| {
+            let (a, b) = segment_endpoints(i);
+            i.params[1] == KIND_SEGMENT
+                && segment_matches_width(i, 2.8)
+                && color_matches(i.fill, accent)
+                && point_in_rect(a, region)
+                && point_in_rect(b, region)
+        })
+        .map(segment_endpoints)
+        .collect();
+    segs.windows(2)
+        .filter(|pair| {
+            let gap = (pair[1].0[0] - pair[0].1[0]).hypot(pair[1].0[1] - pair[0].1[1]);
+            (GAP_LEN - 1.5..=GAP_LEN + 1.5).contains(&gap)
+        })
+        .count()
 }
 
 #[test]
@@ -327,8 +361,11 @@ fn canvas_emits_dot_grid_and_all_four_cable_types_with_visible_geometry() {
     let entries = build_app_entries(&state.audio);
     let look = state.look.clone();
     let canvas_bg = look.transparency.opaque(look.kit.c.bg_base);
-    let muted = readable_accent_ink(&look, canvas_bg, Color::TRANSPARENT, look.kit.c.text_muted);
-    let accent = look.kit.c.bg_accent;
+    let palette = CablePalette {
+        muted: readable_accent_ink(&look, canvas_bg, Color::TRANSPARENT, look.kit.c.text_muted),
+        accent: look.kit.c.bg_accent,
+        canvas_bg,
+    };
 
     let scene = CableScene {
         snapshot: &state.audio,
@@ -344,17 +381,14 @@ fn canvas_emits_dot_grid_and_all_four_cable_types_with_visible_geometry() {
     let rt = build_four_cable_runtime(state);
     let dot_rects = count_dot_grid_rects(&rt.instances, [0.0, 0.0, 900.0, 420.0]);
     assert!(dot_rects > 500, "expected dot grid rects, got {dot_rects}");
-    assert_cable_segments_visible(&rt.instances, muted, accent, canvas_bg);
+    assert_cable_segments_visible(&rt.instances, [0.0, 0.0, 900.0, 420.0], palette);
 
-    let dashed_pending_pts = sample_cubic_cable([560.0, 200.0], [820.0, 260.0]);
-    let dashes = dash_polyline(&dashed_pending_pts, DASH_LEN, GAP_LEN);
+    let pending_gaps =
+        count_dashed_gaps_in_region(&rt.instances, palette.accent, [560.0, 200.0, 260.0, 60.0]);
     assert!(
-        dashes.len() >= 8,
-        "expected multiple dash runs for pending cable, got {}",
-        dashes.len()
+        pending_gaps >= 8,
+        "expected emitted dashed pending cable gaps in rt.instances, got {pending_gaps}"
     );
-    let total_dash_segs: usize = dashes.iter().map(|d| d.len() - 1).sum();
-    assert!(total_dash_segs > 0);
 }
 
 #[test]
@@ -364,6 +398,17 @@ fn full_audio_graph_page_emits_dot_grid_and_cables_across_regular_selected_and_p
     raw_host.set_audio_defer_move_confirmation(true);
     let host: Arc<dyn KylverSettingsHost> = raw_host;
     let mut state = SettingsState::new(host, SettingsPage::Audio);
+    let canvas_bg = state.look.transparency.opaque(state.look.kit.c.bg_base);
+    let palette = CablePalette {
+        muted: readable_accent_ink(
+            &state.look,
+            canvas_bg,
+            Color::TRANSPARENT,
+            state.look.kit.c.text_muted,
+        ),
+        accent: state.look.kit.c.bg_accent,
+        canvas_bg,
+    };
     state.audio_routing.selected_entry_id = Some("call-72-61".to_owned());
     state.audio_move_stream(AudioMoveIntent {
         stream_id: 62,
@@ -392,24 +437,9 @@ fn full_audio_graph_page_emits_dot_grid_and_cables_across_regular_selected_and_p
         .map(|e| e.rect)
         .expect("audio-routing-graph rect");
     let dot_count = count_dot_grid_rects(rt.instances(), graph_rect);
-    let cable_seg_count = rt
-        .instances()
-        .iter()
-        .filter(|i| {
-            let (a, b) = segment_endpoints(i);
-            i.params[1] == KIND_SEGMENT
-                && i.fill[3] > 0.5
-                && point_in_rect(a, graph_rect)
-                && point_in_rect(b, graph_rect)
-        })
-        .count();
-
     assert!(
         dot_count > 100,
         "expected dot grid in graph, got {dot_count}"
     );
-    assert!(
-        cable_seg_count > 30,
-        "expected cable segments in graph, got {cable_seg_count}"
-    );
+    assert_cable_segments_visible(rt.instances(), graph_rect, palette);
 }

@@ -228,16 +228,20 @@ pub(super) fn cable_handle_length(dx: f32) -> f32 {
     dx.abs() * CABLE_HANDLE_RATIO
 }
 
+fn is_straight_span(dx: f32, dy: f32) -> bool {
+    !(dx.is_finite() && dy.is_finite()) || dx < 1e-3 || dy < 1e-3
+}
+
 #[must_use]
 pub(super) fn cable_bezier_steps(from: [f32; 2], to: [f32; 2]) -> usize {
     let dx = (to[0] - from[0]).abs();
     let dy = (to[1] - from[1]).abs();
-    if dx < 1e-3 || dy < 1e-3 {
+    if is_straight_span(dx, dy) {
         return 1;
     }
     let handle = cable_handle_length(dx);
     // Wang's formula bounds uniform-t chord deviation within BEZIER_TOLERANCE_PX.
-    let d = hypot(3.0 * handle - dx, dy);
+    let d = (3.0 * handle - dx).hypot(dy);
     let steps = (0.75 * d / BEZIER_TOLERANCE_PX).sqrt().ceil();
     if !steps.is_finite() {
         return MIN_BEZIER_STEPS;
@@ -297,7 +301,7 @@ impl DashAccumulator {
     }
 
     fn push_segment(&mut self, mut a: [f32; 2], b: [f32; 2]) {
-        let mut seg_len = hypot(b[0] - a[0], b[1] - a[1]);
+        let mut seg_len = (b[0] - a[0]).hypot(b[1] - a[1]);
         while seg_len > 1e-3 {
             let step = seg_len.min(self.remaining);
             let frac = step / seg_len;
@@ -345,10 +349,6 @@ fn dash_polyline(pts: &[[f32; 2]], dash: f32, gap: f32) -> Vec<Vec<[f32; 2]>> {
         acc.push_segment(pair[0], pair[1]);
     }
     acc.finish()
-}
-
-fn hypot(dx: f32, dy: f32) -> f32 {
-    (dx * dx + dy * dy).sqrt()
 }
 
 #[cfg(test)]
