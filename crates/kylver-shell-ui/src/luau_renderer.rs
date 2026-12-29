@@ -42,6 +42,7 @@ pub use image_pool::{
     CachedPixels, DEFAULT_IMAGE_POOL_CAPACITY, DEFAULT_IMAGE_POOL_MAX_BYTES, ScaledImagePool,
     ScaledImageStatus, create_image_cache, default_image_cache,
 };
+pub(crate) use progress::stripe_shape;
 pub use slider::snap_slider_value;
 pub use style::resolve_spring_spec;
 pub use theme::{parse_hex_color, resolve_color, resolve_font_family, resolve_named_icon};

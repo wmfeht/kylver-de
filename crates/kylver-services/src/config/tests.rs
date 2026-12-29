@@ -4,6 +4,7 @@ mod appearance;
 mod bar;
 mod hidden_apps;
 mod layers;
+mod osd;
 mod patch;
 mod power;
 
@@ -185,8 +186,8 @@ lock_secs = 999999
         serde_json::json!({ "format": "%H:%M", "nested": { "keep": 1 } })
     );
     let saved_toml = full.to_toml_string_pretty().expect("serialize shell.toml");
-    assert!(!saved_toml.contains("layout ="));
-    assert!(!saved_toml.contains("pinned_layout ="));
+    assert!(!saved_toml.contains("\nlayout ="));
+    assert!(!saved_toml.contains("\npinned_layout ="));
 }
 
 #[test]

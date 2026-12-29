@@ -725,7 +725,11 @@ fn extension_error_search_excludes_healthy_entries_and_filters_configured() {
         true
     });
     step_expect_frame(&mut rt, "extensions filtered by configured");
-    assert!(rt.runtime().find("extensions-row-kylver.osd").is_some());
+    assert!(
+        rt.runtime()
+            .find("extensions-row-kylver.custom-demo")
+            .is_some()
+    );
     assert!(rt.runtime().find("extensions-row-kylver.clock").is_none());
     assert!(rt.runtime().find("extensions-row-kylver.broken").is_none());
 }
@@ -735,7 +739,11 @@ fn core_extensions_are_hidden_from_list_and_search_while_bar_stays_configurable(
     let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (SETTINGS_WIDTH, 1500.0));
     step_expect_frame(&mut rt, "extensions hides core by default");
 
-    assert!(rt.runtime().find("extensions-row-kylver.osd").is_some());
+    assert!(
+        rt.runtime()
+            .find("extensions-row-kylver.custom-demo")
+            .is_some()
+    );
     assert!(rt.runtime().find("extensions-row-kylver.broken").is_some());
     for core_id in [
         "kylver.workspaces",

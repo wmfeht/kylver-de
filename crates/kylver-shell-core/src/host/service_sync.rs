@@ -256,12 +256,26 @@ impl<T: HostTransport> HostRuntime<T> {
             active_popout_owner: popout_owner.map(str::to_owned),
         };
 
-        if guard_panel_call(&id, "on_context", || panel.driver.on_context(&pre_ctx)).is_none() {
+        let mut desired_visible = None;
+        let called = guard_panel_call(&id, "on_context", || {
+            panel.driver.on_context(&pre_ctx);
+            desired_visible = panel.driver.preferred_visibility();
+        });
+        if called.is_none() {
             self.recover_from_panel_panic(&id);
             return;
         }
+        self.sync_preferred_visibility(&id, visible, desired_visible);
         if changes.config || changes.theme {
             self.resize_subscriber(id, output_size, popout_owner);
+        }
+    }
+
+    fn sync_preferred_visibility(&mut self, id: &str, current: bool, desired: Option<bool>) {
+        if let Some(vis) = desired
+            && vis != current
+        {
+            self.set_panel_visibility(id, vis);
         }
     }
 

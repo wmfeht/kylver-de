@@ -12,14 +12,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-const EXT_IDS: [&str; 11] = [
+const EXT_IDS: [&str; 10] = [
     "kylver.audio",
     "kylver.capture",
     "kylver.clock",
     "kylver.monitor",
     "kylver.network",
     "kylver.notifications",
-    "kylver.osd",
     "kylver.perf",
     "kylver.power",
     "kylver.tray",
@@ -283,7 +282,7 @@ impl Test for LuauExtensionsTest {
     fn info(&self) -> TestInfo {
         TestInfo {
             id: "luau-extensions".to_owned(),
-            description: Some("ExtensionManager lifecycle, enable/disable, reload, and rendering across all 12 bundled Luau extensions".to_owned()),
+            description: Some("ExtensionManager lifecycle, enable/disable, reload, and rendering across all 10 bundled Luau extensions".to_owned()),
             max_steps: Some(15),
             bug: None,
             services: None,
@@ -319,7 +318,6 @@ impl Test for LuauExtensionsTest {
                 key: "Down".to_owned(),
             }),
             Choice::exact(ExtAction::CloseModal("kylver.clipboard".to_owned())),
-            Choice::exact(ExtAction::RenderHud("kylver.osd".to_owned())),
             Choice::exact(ExtAction::RenderHud("kylver.capture".to_owned())),
         ];
         for id in EXT_IDS {

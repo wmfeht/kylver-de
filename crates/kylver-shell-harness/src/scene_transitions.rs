@@ -57,6 +57,7 @@ impl ShellHarnessComponent {
         self.action_loop.launcher_visible = false;
         self.action_loop.toasts_visible = false;
         self.action_loop.capture_hud_visible = false;
+        self.osd_hud.reset_hidden();
         self.pending_open_panel = None;
         self.bar_mode = self.config.bar_mode;
     }
@@ -115,16 +116,11 @@ impl ShellHarnessComponent {
         );
     }
 
-    fn volume_osd(&self) {
-        if let Some(ext_mgr) = self.extensions.as_ref() {
-            let mut mgr = ext_mgr
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let _ = mgr.deliver_event(
-                "osd.volume",
-                json!({ "percent": 72, "muted": false, "label": "Volume" }),
-            );
-        }
+    fn volume_osd(&mut self) {
+        let _ = self.osd_hud.handle_event(
+            "osd.volume",
+            &json!({ "percent": 72, "muted": false, "label": "Volume" }),
+        );
     }
 
     fn recording_scene(&mut self) {

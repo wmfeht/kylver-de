@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_services::notifications::MAX_NOTIFICATION_HISTORY_LIMIT;
+use kylver_services::{MAX_OSD_BOTTOM_MARGIN, MAX_OSD_TIMEOUT_MS};
 
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off, stepper_focus_key};
 use crate::state::{SettingsPage, SettingsState};
 
-pub const SEARCH_KEYWORDS: &str = "notifications toasts dbus org.freedesktop.notifications test preview inline anchor corner top-right top-center top-left bottom-right bottom-center bottom-left stack layout decks per-app flat max visible card width timeout normal low urgency hover pause fullscreen quiet critical dnd do not disturb sound chime audio history persist limit muted apps reset";
+pub const SEARCH_KEYWORDS: &str = "notifications toasts dbus org.freedesktop.notifications test preview inline anchor corner top-right top-center top-left bottom-right bottom-center bottom-left stack layout decks per-app flat max visible card width timeout normal low urgency hover pause fullscreen quiet critical dnd do not disturb sound chime audio history persist limit muted apps osd hud on-screen display bottom margin speaker volume microphone mic display brightness keyboard backlight layout caps lock num lock power profile night light reset";
 
 pub(super) const SERVICE_STATUS_META: SearchMeta = SearchMeta::new(
     "notifications-service-status",
@@ -111,6 +112,67 @@ pub(super) const RESET_META: SearchMeta = SearchMeta::new(
     "reset notifications defaults factory restore",
 );
 
+pub(super) const OSD_TIMEOUT_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-timeout",
+    "Auto-dismiss timeout",
+    "How long the OSD pill stays visible after the last update (200\u{2013}10000 ms).",
+    "osd hud on-screen display timeout auto-dismiss duration ms",
+);
+pub(super) const OSD_BOTTOM_MARGIN_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-bottom-margin",
+    "Bottom margin",
+    "Distance from the bottom edge of the monitor (12\u{2013}300 px).",
+    "osd hud on-screen display bottom margin offset position px",
+);
+pub(super) const OSD_SHOW_VOLUME_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-show-volume",
+    "Speaker volume",
+    "Show OSD feedback when default output volume or mute state changes.",
+    "osd hud on-screen display speaker volume output mute",
+);
+pub(super) const OSD_SHOW_MIC_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-show-mic",
+    "Microphone volume",
+    "Show OSD feedback when default microphone volume or mute state changes.",
+    "osd hud on-screen display microphone mic input mute",
+);
+pub(super) const OSD_SHOW_BRIGHTNESS_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-show-brightness",
+    "Display brightness",
+    "Show OSD feedback when display backlight brightness changes.",
+    "osd hud on-screen display brightness backlight monitor",
+);
+pub(super) const OSD_SHOW_KBD_BRIGHTNESS_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-show-kbd-brightness",
+    "Keyboard brightness",
+    "Show OSD feedback when keyboard backlight brightness changes.",
+    "osd hud on-screen display keyboard brightness backlight",
+);
+pub(super) const OSD_SHOW_KBD_LAYOUT_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-show-kbd-layout",
+    "Keyboard layout",
+    "Show OSD feedback when the active XKB keyboard layout changes.",
+    "osd hud on-screen display keyboard layout xkb language",
+);
+pub(super) const OSD_SHOW_LOCK_KEYS_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-show-lock-keys",
+    "Caps Lock & Num Lock",
+    "Show OSD feedback when Caps Lock or Num Lock toggles.",
+    "osd hud on-screen display caps lock num lock keys",
+);
+pub(super) const OSD_SHOW_POWER_PROFILE_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-show-power-profile",
+    "Power profile",
+    "Show OSD feedback when the active power profile changes.",
+    "osd hud on-screen display power profile performance balanced saver",
+);
+pub(super) const OSD_SHOW_NIGHT_LIGHT_META: SearchMeta = SearchMeta::new(
+    "notifications-osd-show-night-light",
+    "Night Light",
+    "Show OSD feedback when Night Light state or warmth changes.",
+    "osd hud on-screen display night light warmth kelvin color temperature",
+);
+
 const STATIC_METAS: &[SearchMeta] = &[
     SERVICE_STATUS_META,
     SEND_TEST_META,
@@ -128,6 +190,16 @@ const STATIC_METAS: &[SearchMeta] = &[
     PERSIST_HISTORY_META,
     HISTORY_LIMIT_META,
     MUTED_APPS_META,
+    OSD_TIMEOUT_META,
+    OSD_BOTTOM_MARGIN_META,
+    OSD_SHOW_VOLUME_META,
+    OSD_SHOW_MIC_META,
+    OSD_SHOW_BRIGHTNESS_META,
+    OSD_SHOW_KBD_BRIGHTNESS_META,
+    OSD_SHOW_KBD_LAYOUT_META,
+    OSD_SHOW_LOCK_KEYS_META,
+    OSD_SHOW_POWER_PROFILE_META,
+    OSD_SHOW_NIGHT_LIGHT_META,
     RESET_META,
 ];
 
@@ -190,7 +262,65 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             }),
         );
     }
+    push_osd_hits(state, query, &mut hits);
     hits
+}
+
+fn push_osd_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
+    let osd = &state.shell_config.osd;
+    if OSD_TIMEOUT_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: OSD_TIMEOUT_META.id.to_owned(),
+            page: SettingsPage::Notifications,
+            destination: "Notifications \u{00B7} On-Screen Display (HUD)".into(),
+            title: OSD_TIMEOUT_META.label.to_owned(),
+            current_value: format!("{} ms", osd.timeout_ms),
+            scroll_key: "settings-row-notifications-osd-timeout".to_owned(),
+            focus_key: stepper_focus_key(
+                "notifications-osd-timeout",
+                f64::from(osd.timeout_ms),
+                f64::from(MAX_OSD_TIMEOUT_MS),
+            ),
+        }));
+    }
+    if OSD_BOTTOM_MARGIN_META.matches(query) {
+        hits.push(SearchResult::from_spec(HitSpec {
+            id: OSD_BOTTOM_MARGIN_META.id.to_owned(),
+            page: SettingsPage::Notifications,
+            destination: "Notifications \u{00B7} On-Screen Display (HUD)".into(),
+            title: OSD_BOTTOM_MARGIN_META.label.to_owned(),
+            current_value: format!("{} px", osd.bottom_margin),
+            scroll_key: "settings-row-notifications-osd-bottom-margin".to_owned(),
+            focus_key: stepper_focus_key(
+                "notifications-osd-bottom-margin",
+                f64::from(osd.bottom_margin),
+                f64::from(MAX_OSD_BOTTOM_MARGIN),
+            ),
+        }));
+    }
+    let switches = [
+        (OSD_SHOW_VOLUME_META, osd.show_volume),
+        (OSD_SHOW_MIC_META, osd.show_mic),
+        (OSD_SHOW_BRIGHTNESS_META, osd.show_brightness),
+        (OSD_SHOW_KBD_BRIGHTNESS_META, osd.show_kbd_brightness),
+        (OSD_SHOW_KBD_LAYOUT_META, osd.show_kbd_layout),
+        (OSD_SHOW_LOCK_KEYS_META, osd.show_lock_keys),
+        (OSD_SHOW_POWER_PROFILE_META, osd.show_power_profile),
+        (OSD_SHOW_NIGHT_LIGHT_META, osd.show_night_light),
+    ];
+    for (meta, enabled) in switches {
+        if meta.matches(query) {
+            hits.push(SearchResult::from_spec(HitSpec {
+                id: meta.id.to_owned(),
+                page: SettingsPage::Notifications,
+                destination: "Notifications \u{00B7} On-Screen Display (HUD)".into(),
+                title: meta.label.to_owned(),
+                current_value: on_off(enabled).to_owned(),
+                scroll_key: format!("settings-row-{}", meta.id),
+                focus_key: format!("settings-switch-{}", meta.id),
+            }));
+        }
+    }
 }
 
 #[must_use]

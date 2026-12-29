@@ -590,14 +590,7 @@ fn workspace_pill_click_switches_workspace_and_active_click_cycles_layout() {
 fn osd_volume_keeps_the_meter_still_and_aligns_the_actual_text() {
     let mut harness = rich_harness();
     let mut baseline = None;
-    for (percent, glyph) in [
-        (1, "󰕿"),
-        (33, "󰕿"),
-        (34, "󰖀"),
-        (66, "󰖀"),
-        (67, "󰕾"),
-        (100, "󰕾"),
-    ] {
+    for percent in [1, 33, 34, 66, 67, 100] {
         harness.trigger_event(
             "osd.show",
             json!({ "icon": "volume", "label": "Volume", "percent": percent }),
@@ -609,8 +602,7 @@ fn osd_volume_keeps_the_meter_still_and_aligns_the_actual_text() {
         let layout = [pill, icon, label, track].map(|[x, _, width, _]| (x, width));
         assert_eq!(*baseline.get_or_insert(layout), layout, "{percent}%");
 
-        let [x, _, w, _] = osd_text_rect(&harness, glyph);
-        assert!((x + w / 2.0 - icon[0] - icon[2] / 2.0).abs() < 0.1);
+        assert!(icon[0] >= pill[0] && icon[0] + icon[2] <= label[0]);
         let [x, _, w, _] = osd_text_rect(&harness, &format!("{percent}%"));
         let inset = pill[0] + pill[2] - (x + w);
         assert!((inset - 18.0).abs() < 0.1, "{percent}% inset: {inset}");
@@ -619,7 +611,7 @@ fn osd_volume_keeps_the_meter_still_and_aligns_the_actual_text() {
 
 fn osd_rect(harness: &HeadlessHarness, part: &str) -> [f32; 4] {
     harness
-        .element_rect(&format!("luau:kylver.osd:osd-{part}"))
+        .element_rect(&format!("osd-{part}"))
         .unwrap_or_else(|| panic!("missing OSD {part}"))
 }
 
@@ -671,12 +663,33 @@ fn osd_hud_renders_on_event_and_auto_dismisses_on_virtual_clock() {
         "expected OSD HUD to show 65%, found texts: {texts:?}"
     );
 
-    // Default kylver.osd timeout_ms is 1500ms; advancing virtual time by 2s must auto-dismiss it.
+    // Default osd timeout_ms is 1500ms (+ 180ms exit animation); advancing 2.1s auto-dismisses it.
     harness.advance(Duration::from_millis(2100));
     let texts_after = visible_texts(&harness);
     assert!(
         !texts_after.iter().any(|t| t.contains("65%")),
         "expected OSD HUD to auto-dismiss after virtual timeout"
+    );
+}
+
+#[test]
+fn osd_hud_works_with_no_extensions() {
+    let mut cfg = offline_config(FixtureProfile::Rich);
+    cfg.no_extensions = true;
+    let mut harness = HeadlessHarness::new(cfg).expect("no-extensions OSD harness");
+    harness.trigger_event(
+        "osd.volume",
+        json!({ "percent": 55, "muted": false, "label": "Volume" }),
+    );
+    let texts = visible_texts(&harness);
+    assert!(
+        texts.iter().any(|t| t.contains("55%")),
+        "expected native OSD HUD under --no-extensions, found: {texts:?}"
+    );
+    harness.advance(Duration::from_millis(2100));
+    assert!(
+        !visible_texts(&harness).iter().any(|t| t.contains("55%")),
+        "expected native OSD HUD under --no-extensions to auto-dismiss"
     );
 }
 

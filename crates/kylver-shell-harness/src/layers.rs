@@ -118,6 +118,14 @@ impl ShellHarnessComponent {
             );
         }
 
+        if self.osd_hud.is_visible() {
+            root_el = root_el.child(
+                el().key("harness-osd-hud-layer")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .child(self.osd_hud.view(ctx, cx)),
+            );
+        }
+
         if self.action_loop.toasts_visible && notification_toasts_should_be_visible(&ctx.snapshot) {
             root_el = root_el.child(
                 el().key("harness-toasts-layer")

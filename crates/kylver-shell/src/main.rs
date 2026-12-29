@@ -15,8 +15,8 @@ use kylver_shell_core::{
     CAPTURE_HUD_SURFACE_ID, ComponentPanelDriver, DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH,
     DisplayCutouts, ExtensionEventGuard, ExtensionHotReloadGuard, LUAU_HUD_SURFACE_ID,
     LUAU_MODAL_SURFACE_ID, LUAU_PANEL_SURFACE_ID, LockRuntimeConfig, LockerMediaRuntime,
-    NOTIFICATION_TOAST_SURFACE_ID, NativeSessionLocker, RealHostBridge, ShellComponent,
-    ShellDispatcher, ShellHost, SurfaceContext, TOOLTIP_SURFACE_ID,
+    NOTIFICATION_TOAST_SURFACE_ID, NativeSessionLocker, OSD_HUD_SURFACE_ID, RealHostBridge,
+    ShellComponent, ShellDispatcher, ShellHost, SurfaceContext, TOOLTIP_SURFACE_ID,
     discover_bundled_extensions_dir, discover_user_extensions_dir,
     spawn_extension_hot_reload_with_bridge, sync_shell_config_to_extensions,
     wire_service_events_to_extensions,
@@ -25,8 +25,8 @@ use kylver_shell_core::{
 use kylver_shell_core::{HDR_POPOVER_SURFACE_ID, PanelDriver};
 use kylver_shell_ui::{
     CaptureHudSurface, CaptureOverlay, HdrPopoverSurface, LuauBarExtensions, LuauHudSurface,
-    LuauModalSurface, LuauPanelSurface, NotificationToastSurface, StartMenu, TooltipSurface,
-    ZoneIndicatorsHook, lock_screen_font_setup, lock_screen_view,
+    LuauModalSurface, LuauPanelSurface, NotificationToastSurface, OsdHudSurface, StartMenu,
+    TooltipSurface, ZoneIndicatorsHook, lock_screen_font_setup, lock_screen_view,
     status_bar_factory_with_zone_indicators_and_anchors,
 };
 use tempfile::NamedTempFile;
@@ -200,6 +200,7 @@ impl PanelMounts<'_> {
             .push(capture_overlay.spec().panel_id.clone());
         self.host.register_panel(Box::new(capture_overlay));
         self.mount(CAPTURE_HUD_SURFACE_ID, Box::new(CaptureHudSurface::new()))?;
+        self.mount(OSD_HUD_SURFACE_ID, Box::new(OsdHudSurface::new()))?;
 
         let hdr_popover = HdrPopoverSurface::new(self.dispatcher.clone())
             .context("failed to initialize HDR popover panel runtime")?;
@@ -968,6 +969,7 @@ return ext
         for required in [
             TOOLTIP_SURFACE_ID,
             HDR_POPOVER_SURFACE_ID,
+            OSD_HUD_SURFACE_ID,
             LUAU_MODAL_SURFACE_ID,
         ] {
             assert!(
@@ -996,14 +998,6 @@ return ext
                 .iter()
                 .any(|id| id == "kylver.menu-dialog"),
             "bundled `kylver.menu-dialog` must be discovered and active: {:?}",
-            default_bundle.loaded_extension_ids
-        );
-        assert!(
-            default_bundle
-                .loaded_extension_ids
-                .iter()
-                .any(|id| id == "kylver.osd"),
-            "bundled `kylver.osd` must be discovered and active: {:?}",
             default_bundle.loaded_extension_ids
         );
     }

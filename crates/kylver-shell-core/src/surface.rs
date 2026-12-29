@@ -16,8 +16,8 @@ use kylver_services::{ServiceSlice, ShellSnapshot};
 use rune::{Cx, El, KeyEvent, KeyModifierState, Mods, PointerButton, TouchPhase, Tx, WheelEvent};
 use serde::{Deserialize, Serialize};
 pub use spec::{
-    CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, HDR_POPOVER_SURFACE_ID, SurfacePlacement,
-    SurfaceSpec, TOOLTIP_SURFACE_ID, bar_edge_span, base_bar_thickness,
+    CAPTURE_HUD_SURFACE_ID, CAPTURE_OVERLAY_SURFACE_ID, HDR_POPOVER_SURFACE_ID, OSD_HUD_SURFACE_ID,
+    SurfacePlacement, SurfaceSpec, TOOLTIP_SURFACE_ID, bar_edge_span, base_bar_thickness,
 };
 pub use wire::{
     BarEdge, DpmsMode, KeyboardMode, PanelRole, SurfaceLayer, bar_edge_to_protocol, parse_bar_edge,
@@ -323,6 +323,16 @@ pub trait PanelDriver: 'static {
     fn blur_rect(&self) -> Option<PanelBlurRect> {
         None
     }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    fn on_timer(&mut self, _now: std::time::Instant, _dispatcher: &ShellDispatcher) {}
+
+    fn preferred_visibility(&self) -> Option<bool> {
+        None
+    }
 }
 
 pub struct ComponentHost {
@@ -442,6 +452,18 @@ pub trait ShellComponent: 'static {
         _visible: bool,
         _floating: bool,
     ) -> Option<Option<(BarEdge, u32)>> {
+        None
+    }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        None
+    }
+
+    fn on_timer(&mut self, _now: std::time::Instant, _dispatcher: &ShellDispatcher) -> bool {
+        false
+    }
+
+    fn preferred_visibility(&self) -> Option<bool> {
         None
     }
 }

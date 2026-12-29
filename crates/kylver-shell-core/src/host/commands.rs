@@ -5,7 +5,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use kylver_protocol::ipc::SyncCommand;
 use kylver_services::ServiceHub;
 
-use crate::surface::{ShellAction, ShellDispatcher};
+use crate::surface::{OSD_HUD_SURFACE_ID, ShellAction, ShellDispatcher};
 
 use super::panels::{guard_panel_call, panic_payload_message};
 use super::transport::HostTransport;
@@ -88,6 +88,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 self.handle_bar_command(action);
                 Ok(serde_json::json!({ "bar_hidden": self.bar_hidden }))
             }
+            "osd" => self.panel_command_for(OSD_HUD_SURFACE_ID, action, &args),
             "polkit" | POLKIT_MODAL_EXTENSION_ID => self.handle_polkit_command(action, &args),
             "portal-picker" | PORTAL_PICKER_MODAL_EXTENSION_ID => {
                 self.handle_portal_picker_command(action, &args)
@@ -187,27 +188,34 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn panel_command(&mut self, route: CommandRoute<'_>, args: &[String]) -> CommandResult {
-        let CommandRoute {
-            target: panel_id,
-            action,
-            ..
-        } = route;
-        match self.panels.get_mut(panel_id) {
-            Some(panel) => {
-                match guard_panel_call(panel_id, "on_command", || {
-                    panel.driver.on_command(action, args, &self.dispatcher)
-                }) {
-                    Some(res) => res,
-                    None => {
-                        self.recover_from_panel_panic(panel_id);
-                        Err(format!(
-                            "panel `{panel_id}` panicked while handling command `{action}`"
-                        ))
-                    }
-                }
-            }
-            None => Err(format!("unknown shell panel `{panel_id}`")),
+        self.panel_command_for(route.target, route.action, args)
+    }
+
+    fn panel_command_for(
+        &mut self,
+        panel_id: &str,
+        action: &str,
+        args: &[String],
+    ) -> CommandResult {
+        let Some(panel) = self.panels.get_mut(panel_id) else {
+            return Err(format!("unknown shell panel `{panel_id}`"));
+        };
+        let mut desired_visible = None;
+        let called = guard_panel_call(panel_id, "on_command", || {
+            let res = panel.driver.on_command(action, args, &self.dispatcher);
+            desired_visible = panel.driver.preferred_visibility();
+            res
+        });
+        let Some(res) = called else {
+            self.recover_from_panel_panic(panel_id);
+            return Err(format!(
+                "panel `{panel_id}` panicked while handling command `{action}`"
+            ));
+        };
+        if let Some(vis) = desired_visible {
+            self.set_panel_visibility(panel_id, vis);
         }
+        res
     }
 
     pub(super) fn finish_shell_command_reply(

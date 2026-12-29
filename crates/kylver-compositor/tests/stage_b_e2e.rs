@@ -117,7 +117,7 @@ fn stage_b_direct_scanout_transition_sequence_and_fallback_stats() {
     let osd = shell.mount(
         &mut server,
         PanelSpec {
-            key: "kylver.osd",
+            key: "osd-hud",
             layer: PanelLayer::Overlay,
             role: PanelRole::Hud,
             geom: (540, 600, 200, 56),
