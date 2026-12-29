@@ -3,7 +3,7 @@
 use super::{device_matches, format_band_label, keyed_group_card, mono_pill};
 use crate::controls::{
     ActionButton, action_button, card_surface, mono_font, panel_border, readable_accent_ink,
-    row_desc_font, row_title_font, small_medium_font,
+    readable_body_ink, row_desc_font, row_title_font, small_medium_font,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::{NetworkDeviceFailure, NetworkDevicePendingOp, SettingsState};
@@ -15,7 +15,7 @@ use kylver_services::network::{
     NM_DEVICE_STATE_UNAVAILABLE, NM_DEVICE_STATE_UNMANAGED,
 };
 use kylver_services::{ConnectivityState, NetworkDeviceInfo, NetworkKind, NetworkSnapshot};
-use rune::{El, col, el, row, text};
+use rune::{Color, Cursor, El, col, el, row, text};
 
 const HERO_META: SearchMeta = SearchMeta::new(
     "network-active-hero",
@@ -50,18 +50,125 @@ pub(super) fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool 
         .any(|d| ETHERNET_META.matches(query) || device_matches(d, query))
 }
 
-fn detail_cell(look: &KylverLook, key: &str, label: &str, value: String) -> El {
+#[derive(Clone, Copy)]
+struct DetailField<'a> {
+    key: &'a str,
+    label: &'a str,
+}
+
+impl<'a> DetailField<'a> {
+    const fn new(key: &'a str, label: &'a str) -> Self {
+        Self { key, label }
+    }
+}
+
+fn non_empty_detail(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.trim().is_empty())
+}
+
+fn copy_detail_button(
+    look: &KylverLook,
+    field: DetailField<'_>,
+    value: String,
+    copied: bool,
+) -> El {
     let c = &look.kit.c;
+    let surface = card_surface(look);
+    let (fill, border, ink, icon, a11y_label, hover) = if copied {
+        let ink = readable_accent_ink(look, surface, c.success.bg, c.success.fg);
+        (
+            c.success.bg,
+            c.success.border,
+            ink,
+            IconName::Check,
+            format!("Copied {}", field.label),
+            c.success.bg,
+        )
+    } else {
+        let ink = readable_body_ink(look, c.bg_base, surface, c.text_muted);
+        (
+            Color::TRANSPARENT,
+            panel_border(look),
+            ink,
+            IconName::Copy,
+            format!("Copy {}", field.label),
+            c.hover,
+        )
+    };
+    let key_owned = field.key.to_owned();
+    el().key(format!("network-detail-copy-{}", field.key))
+        .role("button")
+        .label(a11y_label)
+        .size(24.0, 24.0)
+        .center()
+        .radius(look.round(6.0))
+        .fill(fill)
+        .border(1.0, border)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover(hover)
+        .press(c.pressed)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState| {
+            s.copy_network_detail(&key_owned, &value);
+        })
+        .child(look.icon_el(icon, 13.0, ink))
+}
+
+fn build_detail_cell(
+    look: &KylverLook,
+    field: DetailField<'_>,
+    display: String,
+    copy_btn: Option<El>,
+) -> El {
+    let c = &look.kit.c;
+    let mut value_row = row()
+        .min_w(0.0)
+        .max_w_full()
+        .min_h(24.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            text(display)
+                .font(mono_font(look))
+                .color(c.text_base)
+                .shrink()
+                .min_w(0.0)
+                .wrap(),
+        );
+    if let Some(btn) = copy_btn {
+        value_row = value_row.child(btn);
+    }
     col()
-        .key(format!("network-detail-{key}"))
+        .key(format!("network-detail-{}", field.key))
         .min_w(108.0)
+        .max_w_full()
+        .shrink()
         .gap(2.0)
         .child(
-            text(label.to_owned())
+            text(field.label.to_owned())
                 .font(row_desc_font(look))
                 .color(c.text_muted),
         )
-        .child(text(value).font(mono_font(look)).color(c.text_base))
+        .child(value_row)
+}
+
+fn detail_cell(
+    state: &SettingsState,
+    look: &KylverLook,
+    field: DetailField<'_>,
+    value: Option<String>,
+) -> El {
+    let clean = non_empty_detail(value);
+    let display = clean.clone().unwrap_or_else(|| "\u{2014}".to_owned());
+    let copied = state.is_network_detail_copied(field.key);
+    let copy_btn = clean.map(|raw| copy_detail_button(look, field, raw, copied));
+    build_detail_cell(look, field, display, copy_btn)
+}
+
+fn plain_detail_cell(look: &KylverLook, field: DetailField<'_>, value: String) -> El {
+    build_detail_cell(look, field, value, None)
 }
 
 pub(super) fn active_connection_section(
@@ -340,26 +447,13 @@ fn link_details(state: &SettingsState, look: &KylverLook) -> El {
         .and_then(|iface| snap.devices.iter().find(|d| d.iface == iface))
         .or_else(|| snap.devices.iter().find(|d| d.connected));
 
-    let ipv4 = snap
-        .ipv4_address
-        .clone()
-        .or_else(|| active_dev.and_then(|d| d.ipv4_address.clone()))
-        .unwrap_or_else(|| "\u{2014}".to_owned());
-    let gateway = snap
-        .gateway
-        .clone()
-        .or_else(|| active_dev.and_then(|d| d.gateway.clone()))
-        .unwrap_or_else(|| "\u{2014}".to_owned());
-    let dns = if net.dns_servers.is_empty() {
-        "\u{2014}".to_owned()
-    } else {
-        net.dns_servers.join(", ")
-    };
-    let mac = net
-        .mac_address
-        .clone()
-        .unwrap_or_else(|| "\u{2014}".to_owned());
-    let link = resolve_active_link_detail(snap).unwrap_or_else(|| "\u{2014}".to_owned());
+    let ipv4 = non_empty_detail(snap.ipv4_address.clone())
+        .or_else(|| active_dev.and_then(|d| non_empty_detail(d.ipv4_address.clone())));
+    let gateway = non_empty_detail(snap.gateway.clone())
+        .or_else(|| active_dev.and_then(|d| non_empty_detail(d.gateway.clone())));
+    let dns = (!net.dns_servers.is_empty()).then(|| net.dns_servers.join(", "));
+    let mac = non_empty_detail(net.mac_address.clone());
+    let link = non_empty_detail(resolve_active_link_detail(snap));
 
     row()
         .key("network-link-details-row")
@@ -368,12 +462,37 @@ fn link_details(state: &SettingsState, look: &KylverLook) -> El {
         .px(18.0)
         .py(12.0)
         .flex_wrap()
-        .gap(18.0)
-        .child(detail_cell(look, "ipv4", "IPv4", ipv4))
-        .child(detail_cell(look, "gateway", "Gateway", gateway))
-        .child(detail_cell(look, "dns", "DNS", dns))
-        .child(detail_cell(look, "mac", "MAC", mac))
-        .child(detail_cell(look, "link", "Link", link))
+        .gaps(10.0, 18.0)
+        .child(detail_cell(
+            state,
+            look,
+            DetailField::new("ipv4", "IPv4"),
+            ipv4,
+        ))
+        .child(detail_cell(
+            state,
+            look,
+            DetailField::new("gateway", "Gateway"),
+            gateway,
+        ))
+        .child(detail_cell(
+            state,
+            look,
+            DetailField::new("dns", "DNS"),
+            dns,
+        ))
+        .child(detail_cell(
+            state,
+            look,
+            DetailField::new("mac", "MAC"),
+            mac,
+        ))
+        .child(detail_cell(
+            state,
+            look,
+            DetailField::new("link", "Link"),
+            link,
+        ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -792,34 +911,67 @@ fn ethernet_action_button(
     }
 }
 
+fn append_primary_ethernet_details(state: &SettingsState, look: &KylverLook, panel: El) -> El {
+    let net = &state.network;
+    let snap = &net.snapshot;
+    let dns = (!net.dns_servers.is_empty()).then(|| net.dns_servers.join(", "));
+    let mac = non_empty_detail(net.mac_address.clone());
+    let mut panel = panel
+        .child(detail_cell(
+            state,
+            look,
+            DetailField::new("dns", "DNS"),
+            dns,
+        ))
+        .child(detail_cell(
+            state,
+            look,
+            DetailField::new("mac", "MAC"),
+            mac,
+        ));
+    if let Some(rate) = throughput_label(snap, true) {
+        panel = panel.child(plain_detail_cell(
+            look,
+            DetailField::new("throughput", "Throughput"),
+            rate,
+        ));
+    }
+    if let Some(vpn_name) = snap.active_vpn.as_deref().filter(|s| !s.trim().is_empty()) {
+        panel = panel.child(vpn_pill(look, "network-hero-vpn-pill", vpn_name));
+    }
+    panel
+}
+
 fn ethernet_details_panel(
     state: &SettingsState,
     look: &KylverLook,
     ctx: &EthernetItemCtx<'_>,
 ) -> El {
-    let net = &state.network;
-    let snap = &net.snapshot;
+    let snap = &state.network.snapshot;
     let dev = ctx.dev;
     let idx = ctx.idx;
     let is_primary = ctx.is_primary;
-    let ipv4 = dev
-        .ipv4_address
-        .clone()
-        .or_else(|| is_primary.then(|| snap.ipv4_address.clone()).flatten())
-        .unwrap_or_else(|| "\u{2014}".to_owned());
-    let gateway = dev
-        .gateway
-        .clone()
-        .or_else(|| is_primary.then(|| snap.gateway.clone()).flatten())
-        .unwrap_or_else(|| "\u{2014}".to_owned());
+    let ipv4 = non_empty_detail(dev.ipv4_address.clone()).or_else(|| {
+        is_primary
+            .then(|| non_empty_detail(snap.ipv4_address.clone()))
+            .flatten()
+    });
+    let gateway = non_empty_detail(dev.gateway.clone()).or_else(|| {
+        is_primary
+            .then(|| non_empty_detail(snap.gateway.clone()))
+            .flatten()
+    });
     let link = dev
         .speed_mbps
         .filter(|&mbps| mbps > 0)
         .map(|mbps| format!("{mbps} Mbps"))
-        .or_else(|| has_no_cable(dev).then(|| "No cable".to_owned()))
-        .unwrap_or_else(|| "\u{2014}".to_owned());
+        .or_else(|| has_no_cable(dev).then(|| "No cable".to_owned()));
 
-    let mut panel = row()
+    let ipv4_key = format!("{idx}-ipv4");
+    let gateway_key = format!("{idx}-gateway");
+    let link_key = format!("{idx}-link");
+
+    let panel = row()
         .key(format!("network-eth-details-{idx}-{}", dev.iface))
         .w_full()
         .min_w(0.0)
@@ -827,39 +979,33 @@ fn ethernet_details_panel(
         .pr(18.0)
         .py(12.0)
         .flex_wrap()
-        .gap(18.0)
+        .gaps(10.0, 18.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], panel_border(look))
         .fill(look.kit.alpha(look.kit.c.bg_accent, 0.04))
-        .child(detail_cell(look, &format!("{idx}-ipv4"), "IPv4", ipv4))
         .child(detail_cell(
+            state,
             look,
-            &format!("{idx}-gateway"),
-            "Gateway",
+            DetailField::new(&ipv4_key, "IPv4"),
+            ipv4,
+        ))
+        .child(detail_cell(
+            state,
+            look,
+            DetailField::new(&gateway_key, "Gateway"),
             gateway,
         ))
-        .child(detail_cell(look, &format!("{idx}-link"), "Link", link));
+        .child(detail_cell(
+            state,
+            look,
+            DetailField::new(&link_key, "Link"),
+            link,
+        ));
 
     if is_primary {
-        let dns = if net.dns_servers.is_empty() {
-            "\u{2014}".to_owned()
-        } else {
-            net.dns_servers.join(", ")
-        };
-        let mac = net
-            .mac_address
-            .clone()
-            .unwrap_or_else(|| "\u{2014}".to_owned());
-        panel = panel
-            .child(detail_cell(look, "dns", "DNS", dns))
-            .child(detail_cell(look, "mac", "MAC", mac));
-        if let Some(rate) = throughput_label(snap, dev.connected) {
-            panel = panel.child(detail_cell(look, "throughput", "Throughput", rate));
-        }
-        if let Some(vpn_name) = snap.active_vpn.as_deref().filter(|s| !s.trim().is_empty()) {
-            panel = panel.child(vpn_pill(look, "network-hero-vpn-pill", vpn_name));
-        }
+        append_primary_ethernet_details(state, look, panel)
+    } else {
+        panel
     }
-    panel
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

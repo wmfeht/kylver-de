@@ -22,6 +22,7 @@ use super::*;
 use crate::host::{InMemorySettingsHost, KylverSettingsHost};
 use crate::state::{SettingsPage, SettingsState};
 
+mod copy;
 mod ethernet;
 use crate::view::view;
 use crate::{SETTINGS_HEIGHT, SETTINGS_WIDTH};

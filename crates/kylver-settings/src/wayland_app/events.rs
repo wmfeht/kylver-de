@@ -111,12 +111,34 @@ impl LoopData {
         for event in self.wayland.drain_events() {
             self.apply_event(event);
         }
+        self.flush_pending_clipboard_copy();
         // Flush pending protocol replies (such as `xdg_wm_base.pong`,
         // `xdg_surface.ack_configure`, and `zwp_text_input_v3` syncs) promptly even when no frame
         // is committed this tick.
         let _ = self.conn.flush();
         self.poll_and_render();
         self.sync_hardware_poll_timer();
+    }
+
+    fn flush_pending_clipboard_copy(&mut self) {
+        let mut pending = None;
+        let _ = self.runtime.update_state(|state, _| {
+            pending = state.take_pending_clipboard_copy();
+            false
+        });
+        let Some(text) = pending else {
+            return;
+        };
+        if !self
+            .wayland
+            .write_clipboard_utf8(&self.conn, &self.qh, text)
+        {
+            tracing::warn!("failed to write text to Wayland clipboard");
+            let _ = self.runtime.update_state(|state, _| {
+                state.report_clipboard_copy_failed();
+                true
+            });
+        }
     }
 
     fn apply_event(&mut self, event: WindowEvent) {
@@ -304,6 +326,7 @@ impl LoopData {
 
     fn prepare_a11y_frame(&mut self) {
         let _ = self.a11y.dispatch_pending(&mut self.runtime);
+        self.flush_pending_clipboard_copy();
         if self.a11y.needs_update() {
             self.runtime.mark_dirty();
         }

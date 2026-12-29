@@ -9,9 +9,7 @@ use kylver_protocol::wayland::client::{
     kylver_rune_surface_v1::{self, KylverRuneSurfaceV1},
 };
 use kylver_shell_core::CpuPanelRuntime;
-use kylver_shell_core::wayland::{
-    KeyRepeatInfo, PointerAxisState, TextInputV3State, TouchTracker, translate_linux_button,
-};
+use kylver_shell_core::wayland::{KeyRepeatInfo, PointerAxisState, TextInputV3State, TouchTracker};
 use rune::KeyEvent;
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::{
@@ -43,14 +41,15 @@ mod keyboard;
 mod pixels;
 mod polling;
 mod startup;
-use events::{KeyboardKey, WindowEvent};
-use keyboard::{ModifierMask, XkbState};
+use events::WindowEvent;
+use keyboard::XkbState;
 #[cfg(test)]
 pub(crate) use polling::should_poll_hdr_revert;
 pub use startup::run_wayland_settings;
 
 const MAX_SURFACE_DIMENSION: u32 = 8192;
 const MIME_UTF8: &str = "text/plain;charset=utf-8";
+const MIME_TEXT_PLAIN: &str = "text/plain";
 const MIME_UTF8_LEGACY: &str = "UTF8_STRING";
 const MAX_TRACKED_OFFERS: usize = 64;
 const ACTIVE_TICK: Duration = Duration::from_millis(16);
@@ -112,8 +111,11 @@ struct WaylandAppState {
     data_device: Option<wl_data_device::WlDataDevice>,
     clipboard_offer: Option<wl_data_offer::WlDataOffer>,
     clipboard_offer_mime: Option<String>,
+    clipboard_source: Option<wl_data_source::WlDataSource>,
+    clipboard_source_text: Option<String>,
     dnd_offer: Option<wl_data_offer::WlDataOffer>,
     offer_mimes: HashMap<ObjectId, String>,
+    last_input_serial: Option<u32>,
 
     xkb: XkbState,
     pointer_pos: (f32, f32),
@@ -129,6 +131,9 @@ struct WaylandAppState {
 
 impl Drop for WaylandAppState {
     fn drop(&mut self) {
+        if let Some(source) = self.clipboard_source.take() {
+            source.destroy();
+        }
         if let Some(text_input) = self.text_input.take() {
             text_input.destroy();
         }
@@ -166,8 +171,11 @@ impl WaylandAppState {
             data_device: None,
             clipboard_offer: None,
             clipboard_offer_mime: None,
+            clipboard_source: None,
+            clipboard_source_text: None,
             dnd_offer: None,
             offer_mimes: HashMap::new(),
+            last_input_serial: None,
             xkb: XkbState::new(),
             pointer_pos: (0.0, 0.0),
             pointer_axis: PointerAxisState::new(),
@@ -192,6 +200,7 @@ struct HeldKey {
 
 struct LoopData {
     conn: Connection,
+    qh: QueueHandle<WaylandAppState>,
     wayland: WaylandAppState,
     wl_surface: wl_surface::WlSurface,
     xdg_surface: xdg_surface::XdgSurface,
@@ -224,7 +233,6 @@ wayland_client::delegate_noop!(WaylandAppState: ignore zxdg_toplevel_decoration_
 wayland_client::delegate_noop!(WaylandAppState: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 wayland_client::delegate_noop!(WaylandAppState: ignore ZwpTextInputManagerV3);
 wayland_client::delegate_noop!(WaylandAppState: ignore wl_data_device_manager::WlDataDeviceManager);
-wayland_client::delegate_noop!(WaylandAppState: ignore wl_data_source::WlDataSource);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for WaylandAppState {
     fn event(
@@ -460,13 +468,14 @@ impl Dispatch<wl_touch::WlTouch, ()> for WaylandAppState {
     ) {
         match event {
             wl_touch::Event::Down {
+                serial,
                 time,
                 surface,
                 id,
                 x,
                 y,
-                ..
             } => {
+                state.last_input_serial = Some(serial);
                 let ev = state
                     .touch_tracker
                     .on_down(surface.id(), id, x as f32, y as f32, time);
@@ -573,68 +582,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandAppState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        match event {
-            wl_pointer::Event::Enter {
-                surface_x,
-                surface_y,
-                ..
-            }
-            | wl_pointer::Event::Motion {
-                surface_x,
-                surface_y,
-                ..
-            } => {
-                let x = surface_x as f32;
-                let y = surface_y as f32;
-                state.pointer_pos = (x, y);
-                state.events.push_back(WindowEvent::PointerMove { x, y });
-            }
-            wl_pointer::Event::Leave { .. } => {
-                state.pointer_axis.reset();
-                state.events.push_back(WindowEvent::PointerLeave);
-            }
-            wl_pointer::Event::Button {
-                button,
-                state: WEnum::Value(btn_state),
-                ..
-            } => {
-                let (x, y) = state.pointer_pos;
-                let pressed = btn_state == wl_pointer::ButtonState::Pressed;
-                state.events.push_back(WindowEvent::PointerButton {
-                    x,
-                    y,
-                    button: translate_linux_button(button),
-                    pressed,
-                });
-            }
-            wl_pointer::Event::Axis {
-                axis: WEnum::Value(axis),
-                value,
-                ..
-            } => {
-                state.pointer_axis.on_axis(axis, value);
-                if pointer.version() < 5 {
-                    state.flush_axis(false);
-                }
-            }
-            wl_pointer::Event::AxisSource {
-                axis_source: WEnum::Value(source),
-            } => state.pointer_axis.on_axis_source(source),
-            wl_pointer::Event::AxisDiscrete {
-                axis: WEnum::Value(axis),
-                discrete,
-            } => state.pointer_axis.on_axis_discrete(axis, discrete),
-            wl_pointer::Event::AxisValue120 {
-                axis: WEnum::Value(axis),
-                value120,
-            } => state.pointer_axis.on_axis_value120(axis, value120),
-            wl_pointer::Event::AxisStop {
-                axis: WEnum::Value(axis),
-                ..
-            } => state.pointer_axis.on_axis_stop(axis),
-            wl_pointer::Event::Frame => state.flush_axis(true),
-            _ => {}
-        }
+        state.on_pointer_event(pointer, event);
     }
 }
 
@@ -647,65 +595,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandAppState {
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        match event {
-            wl_keyboard::Event::Keymap {
-                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
-                fd,
-                size,
-            } => {
-                state.xkb.load_keymap_fd(fd, size);
-            }
-            wl_keyboard::Event::Enter { .. } => {
-                state.events.push_back(WindowEvent::KeyboardEnter);
-            }
-            wl_keyboard::Event::Leave { .. } => {
-                state.events.push_back(WindowEvent::KeyboardLeave);
-            }
-            wl_keyboard::Event::Key {
-                key,
-                state: WEnum::Value(key_state),
-                ..
-            } => {
-                let pressed = key_state == wl_keyboard::KeyState::Pressed;
-                if let Some((ev, repeats)) = state.xkb.translate_key(key) {
-                    state
-                        .events
-                        .push_back(WindowEvent::KeyboardKey(KeyboardKey {
-                            raw_keycode: key,
-                            event: ev,
-                            pressed,
-                            repeats,
-                        }));
-                }
-            }
-            wl_keyboard::Event::Modifiers {
-                mods_depressed,
-                mods_latched,
-                mods_locked,
-                group,
-                ..
-            } => {
-                state.xkb.update_modifiers(ModifierMask {
-                    depressed: mods_depressed,
-                    latched: mods_latched,
-                    locked: mods_locked,
-                    group,
-                });
-                state.events.push_back(WindowEvent::KeyboardModifiers {
-                    mods: state.xkb.mods,
-                    mod_state: state.xkb.mod_state,
-                });
-            }
-            wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state
-                    .events
-                    .push_back(WindowEvent::KeyboardRepeatInfo(KeyRepeatInfo {
-                        rate_hz: rate,
-                        delay_ms: delay,
-                    }));
-            }
-            _ => {}
-        }
+        state.on_keyboard_event(event);
     }
 }
 
@@ -757,6 +647,27 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandAppState {
     wayland_client::event_created_child!(WaylandAppState, wl_data_device::WlDataDevice, [
         wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
     ]);
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for WaylandAppState {
+    fn event(
+        state: &mut Self,
+        source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_source::Event::Send { mime_type, fd } => {
+                state.send_clipboard_data(source, &mime_type, fd);
+            }
+            wl_data_source::Event::Cancelled => {
+                state.cancel_clipboard_source(source);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Dispatch<wl_data_offer::WlDataOffer, ()> for WaylandAppState {
