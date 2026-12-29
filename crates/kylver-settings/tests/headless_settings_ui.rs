@@ -41,6 +41,8 @@ mod compact_layout;
 mod connectivity;
 #[path = "headless_settings_ui/consolidation.rs"]
 mod consolidation;
+#[path = "headless_settings_ui/content_width.rs"]
+mod content_width;
 #[path = "headless_settings_ui/displays.rs"]
 mod displays;
 #[path = "headless_settings_ui/displays_gpu.rs"]

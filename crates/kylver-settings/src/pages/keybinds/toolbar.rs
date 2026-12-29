@@ -203,7 +203,10 @@ pub fn toolbar_bar_for(state: &SettingsState, compact_pad: bool, wide_jumps: boo
             .pb(look.space.sm)
             .fill(look.kit.c.bg_base)
             .border_sides([0.0, 0.0, 1.0, 0.0], crate::controls::panel_border(look))
-            .child(toolbar(state, look, &toolbar_ctx)),
+            .items_center()
+            .child(
+                toolbar(state, look, &toolbar_ctx).max_w(crate::view::STANDARD_CONTENT_MAX_WIDTH),
+            ),
     )
 }
 

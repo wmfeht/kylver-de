@@ -56,7 +56,7 @@ pub use state::{
     NavEntry, NavGroup, NavSection, PageTarget, SettingsPage, SettingsState, StartupAddMode,
     ThemeFilter, key_event_to_chord, parse_page_target,
 };
-pub use view::view;
+pub use view::{STANDARD_CONTENT_MAX_WIDTH, WIDE_CONTENT_MAX_WIDTH, page_content_max_width, view};
 pub use watcher::{ConfigChange, ConfigWatcher, classify_path};
 #[cfg(feature = "wayland")]
 pub use wayland_app::{MISSING_COMPOSITOR_ERROR, run_wayland_settings};

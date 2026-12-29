@@ -41,25 +41,33 @@ pub(crate) fn target_bar(state: &SettingsState) -> Option<El> {
         is_identifying,
     };
 
-    let mut bar = col()
-        .key("displays-target-bar")
+    let mut inner = col()
+        .key("displays-target-bar-inner")
         .w_full()
-        .px(20.0)
-        .py(10.0)
+        .max_w(crate::view::WIDE_CONTENT_MAX_WIDTH)
+        .min_w(0.0)
         .gap(8.0)
-        .fill(card_surface(look))
-        .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look))
         .child(primary_row(look, target));
 
     if is_identifying {
-        bar = bar.child(identify_banner(look, selected, sel_id));
+        inner = inner.child(identify_banner(look, selected, sel_id));
     }
 
     if outputs.len() >= 2 {
-        bar = bar.child(selector_groups(look, selected, outputs, &identities));
+        inner = inner.child(selector_groups(look, selected, outputs, &identities));
     }
 
-    Some(bar)
+    Some(
+        col()
+            .key("displays-target-bar")
+            .w_full()
+            .px(20.0)
+            .py(10.0)
+            .items_center()
+            .fill(card_surface(look))
+            .border_sides([0.0, 0.0, 1.0, 0.0], panel_border(look))
+            .child(inner),
+    )
 }
 
 fn primary_row(look: &KylverLook, target: TargetView<'_>) -> El {
