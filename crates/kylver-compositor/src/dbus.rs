@@ -511,8 +511,11 @@ impl DbusTask {
 }
 
 async fn claim_bus_name(conn: &Connection) {
+    let flags = RequestNameFlags::AllowReplacement
+        | RequestNameFlags::ReplaceExisting
+        | RequestNameFlags::DoNotQueue;
     match conn
-        .request_name_with_flags(COMPOSITOR_BUS_NAME, RequestNameFlags::DoNotQueue.into())
+        .request_name_with_flags(COMPOSITOR_BUS_NAME, flags)
         .await
     {
         Ok(_) => {

@@ -647,7 +647,7 @@ mod tests {
         let unit = systemd_ini.get("Unit").expect("[Unit] section");
         assert_eq!(
             unit.get("PartOf").map(String::as_str),
-            Some("graphical-session.target")
+            Some("kylver.service graphical-session.target")
         );
         assert_eq!(
             unit.get("After").map(String::as_str),
@@ -672,6 +672,10 @@ mod tests {
             Some("on-failure")
         );
         assert_eq!(service.get("RestartSec").map(String::as_str), Some("1"));
+        assert_eq!(
+            service.get("TimeoutStopSec").map(String::as_str),
+            Some("5s")
+        );
         assert_eq!(
             service.get("Slice").map(String::as_str),
             Some("session.slice")

@@ -91,6 +91,45 @@ pub(super) fn session_target(repo_root: &Path) {
     );
 }
 
+fn assert_unit_list_contains(file: &Sections, key: &str, expected: &[&str], label: &str) {
+    let values: Vec<&str> = ini_values(file, "Unit", key)
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .collect();
+    for item in expected {
+        assert!(values.contains(item), "{label} must declare {key}={item}");
+    }
+}
+
+fn assert_malloc_env(file: &Sections, label: &str) {
+    let envs = ini_values(file, "Service", "Environment");
+    assert!(
+        envs.contains(&"MALLOC_ARENA_MAX=2"),
+        "{label} must set MALLOC_ARENA_MAX=2"
+    );
+    assert!(
+        envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
+        "{label} must set MALLOC_MMAP_THRESHOLD_=131072"
+    );
+}
+
+fn assert_broker_service(repo_root: &Path) {
+    let broker_raw = fs::read_to_string(repo_root.join("systemd/kylver-broker.service"))
+        .expect("read systemd/kylver-broker.service");
+    let broker = parse_ini_sections(&broker_raw);
+    assert_eq!(
+        ini_values(&broker, "Unit", "PartOf"),
+        vec!["kylver.service kylver-session.target"]
+    );
+    assert_unit_list_contains(
+        &broker,
+        "BindsTo",
+        &["kylver.service"],
+        "kylver-broker.service",
+    );
+    assert_eq!(ini_values(&broker, "Service", "TimeoutStopSec"), vec!["5s"]);
+}
+
 pub(super) fn compositor_service(repo_root: &Path) {
     let compositor_raw = fs::read_to_string(repo_root.join("systemd/kylver.service"))
         .expect("read systemd/kylver.service");
@@ -100,6 +139,16 @@ pub(super) fn compositor_service(repo_root: &Path) {
     assert_eq!(
         ini_values(&compositor, "Unit", "PartOf"),
         vec!["graphical-session.target"]
+    );
+    assert_unit_list_contains(
+        &compositor,
+        "Wants",
+        &[
+            "kylver-shell.service",
+            "kylver-broker.service",
+            "xdg-desktop-portal-kylver.service",
+        ],
+        "kylver.service",
     );
     assert_entries(
         &compositor,
@@ -124,28 +173,12 @@ pub(super) fn compositor_service(repo_root: &Path) {
             ("LimitNOFILE", "1024:524288"),
         ],
     );
-    let compositor_envs = ini_values(&compositor, "Service", "Environment");
-    assert!(
-        compositor_envs.contains(&"MALLOC_ARENA_MAX=2"),
-        "kylver.service must set MALLOC_ARENA_MAX=2"
-    );
-    assert!(
-        compositor_envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
-        "kylver.service must set MALLOC_MMAP_THRESHOLD_=131072"
-    );
+    assert_malloc_env(&compositor, "kylver.service");
     let portal_raw =
         fs::read_to_string(repo_root.join("systemd/xdg-desktop-portal-kylver.service"))
             .expect("read systemd/xdg-desktop-portal-kylver.service");
     let portal = parse_ini_sections(&portal_raw);
-    let portal_envs = ini_values(&portal, "Service", "Environment");
-    assert!(
-        portal_envs.contains(&"MALLOC_ARENA_MAX=2"),
-        "xdg-desktop-portal-kylver.service must set MALLOC_ARENA_MAX=2"
-    );
-    assert!(
-        portal_envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
-        "xdg-desktop-portal-kylver.service must set MALLOC_MMAP_THRESHOLD_=131072"
-    );
+    assert_malloc_env(&portal, "xdg-desktop-portal-kylver.service");
 }
 
 pub(super) fn shell_service(repo_root: &Path) {
@@ -156,7 +189,7 @@ pub(super) fn shell_service(repo_root: &Path) {
     assert!(shell.contains_key("Service"));
     assert_eq!(
         ini_values(&shell, "Unit", "PartOf"),
-        vec!["kylver-session.target"]
+        vec!["kylver.service kylver-session.target"]
     );
     for key in ["After", "BindsTo"] {
         assert!(
@@ -189,17 +222,11 @@ pub(super) fn shell_service(repo_root: &Path) {
             ("ExecStart", "/usr/bin/kylver-shell"),
             ("Restart", "on-failure"),
             ("RestartSec", "1s"),
+            ("TimeoutStopSec", "5s"),
         ],
     );
-    let shell_envs = ini_values(&shell, "Service", "Environment");
-    assert!(
-        shell_envs.contains(&"MALLOC_ARENA_MAX=2"),
-        "kylver-shell.service must set MALLOC_ARENA_MAX=2"
-    );
-    assert!(
-        shell_envs.contains(&"MALLOC_MMAP_THRESHOLD_=131072"),
-        "kylver-shell.service must set MALLOC_MMAP_THRESHOLD_=131072"
-    );
+    assert_broker_service(repo_root);
+    assert_malloc_env(&shell, "kylver-shell.service");
 }
 
 pub(super) fn desktop_entry(repo_root: &Path) {
@@ -334,7 +361,7 @@ pub(super) fn portal_service(repo_root: &Path) {
     assert!(portal_unit.contains_key("Service"));
     assert_eq!(
         ini_values(&portal_unit, "Unit", "PartOf"),
-        vec!["graphical-session.target"]
+        vec!["kylver.service graphical-session.target"]
     );
     let portal_after: Vec<&str> = ini_values(&portal_unit, "Unit", "After")
         .into_iter()
@@ -362,6 +389,7 @@ pub(super) fn portal_service(repo_root: &Path) {
             ("BusName", PORTAL_BUS_NAME),
             ("ExecStart", "/usr/bin/kylver-portal"),
             ("Restart", "on-failure"),
+            ("TimeoutStopSec", "5s"),
         ],
     );
 }

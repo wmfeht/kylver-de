@@ -18,6 +18,8 @@ pub const KYLVER_SESSION_TYPE: &str = "wayland";
 
 pub const SESSION_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
+pub const SESSION_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub const SESSION_ENV_KEYS: &[&str] = &[
     "WAYLAND_DISPLAY",
     "DISPLAY",
@@ -44,6 +46,10 @@ pub const KYLVER_COMPOSITOR_SERVICE: &str = "kylver.service";
 
 pub const KYLVER_SHELL_SERVICE: &str = "kylver-shell.service";
 
+pub const KYLVER_BROKER_SERVICE: &str = "kylver-broker.service";
+
+pub const KYLVER_PORTAL_SERVICE: &str = "xdg-desktop-portal-kylver.service";
+
 pub const XDG_DESKTOP_AUTOSTART_TARGET: &str = "xdg-desktop-autostart.target";
 
 pub const SESSION_TEARDOWN_TARGETS: &[&str] = &[
@@ -53,6 +59,8 @@ pub const SESSION_TEARDOWN_TARGETS: &[&str] = &[
 ];
 
 const STARTUP_TRANSITION_GRACE_POLLS: u32 = 20;
+
+const DEACTIVATING_TRANSITION_GRACE_POLLS: u32 = 48;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionEnv {
@@ -517,6 +525,7 @@ pub struct SessionBootstrapConfig {
     pub allow_systemd: bool,
     pub poll_interval: Duration,
     pub command_timeout: Duration,
+    pub teardown_timeout: Duration,
 }
 
 impl Default for SessionBootstrapConfig {
@@ -525,6 +534,7 @@ impl Default for SessionBootstrapConfig {
             allow_systemd: true,
             poll_interval: Duration::from_millis(250),
             command_timeout: SESSION_COMMAND_TIMEOUT,
+            teardown_timeout: SESSION_TEARDOWN_TIMEOUT,
         }
     }
 }
@@ -684,6 +694,8 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
                 "reset-failed",
                 KYLVER_COMPOSITOR_SERVICE,
                 KYLVER_SHELL_SERVICE,
+                KYLVER_BROKER_SERVICE,
+                KYLVER_PORTAL_SERVICE,
             ],
             &BTreeMap::new(),
             self.config.command_timeout,
@@ -700,31 +712,11 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
                 return ServiceExitOutcome::Completed;
             }
 
-            match self.query_compositor_active_state() {
-                ServiceLifecycleState::Active => {
-                    seen_started = true;
-                }
-                ServiceLifecycleState::Failed => {
-                    warn!("{KYLVER_COMPOSITOR_SERVICE} entered failed state; tearing down session");
-                    return ServiceExitOutcome::Failed;
-                }
-                ServiceLifecycleState::Deactivating => {
-                    info!("{KYLVER_COMPOSITOR_SERVICE} is stopping; tearing down session");
-                    return ServiceExitOutcome::Completed;
-                }
-                ServiceLifecycleState::Inactive => {
-                    startup_polls = startup_polls.saturating_add(1);
-                    if seen_started || startup_polls >= STARTUP_TRANSITION_GRACE_POLLS {
-                        info!("{KYLVER_COMPOSITOR_SERVICE} exited; tearing down session");
-                        return ServiceExitOutcome::Completed;
-                    }
-                }
-                ServiceLifecycleState::Unknown => {
-                    warn!(
-                        "lost contact with systemd --user while monitoring {KYLVER_COMPOSITOR_SERVICE}"
-                    );
-                    return ServiceExitOutcome::Completed;
-                }
+            let state = self.query_compositor_active_state();
+            if let Some(outcome) =
+                evaluate_service_state(state, &mut seen_started, &mut startup_polls)
+            {
+                return outcome;
             }
 
             if let Some(sig) = wait_for_signal_or_interval(signals, self.config.poll_interval) {
@@ -770,13 +762,29 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         stop_args.push("stop");
         stop_args.extend_from_slice(SESSION_TEARDOWN_TARGETS);
 
-        if let Err(err) = self.runner.run_with_timeout(
+        match self.runner.run_with_timeout(
             "systemctl",
             &stop_args,
             &BTreeMap::new(),
-            self.config.command_timeout,
+            self.config.teardown_timeout,
         ) {
-            debug!(error = %err, "systemctl --user stop failed during session teardown");
+            Ok(out) if out.success() => {}
+            Ok(out) if out.timed_out => {
+                warn!(
+                    timeout_secs = self.config.teardown_timeout.as_secs(),
+                    "systemctl --user stop timed out during session teardown"
+                );
+            }
+            Ok(out) => {
+                warn!(
+                    status = ?out.status_code,
+                    stderr = %out.stderr.trim(),
+                    "systemctl --user stop exited non-zero during session teardown"
+                );
+            }
+            Err(err) => {
+                debug!(error = %err, "systemctl --user stop failed during session teardown");
+            }
         }
 
         let sync =
@@ -819,6 +827,51 @@ enum ServiceLifecycleState {
 enum ServiceExitOutcome {
     Completed,
     Failed,
+}
+
+fn evaluate_service_state(
+    state: ServiceLifecycleState,
+    seen_started: &mut bool,
+    startup_polls: &mut u32,
+) -> Option<ServiceExitOutcome> {
+    match state {
+        ServiceLifecycleState::Active => {
+            *seen_started = true;
+            None
+        }
+        ServiceLifecycleState::Failed => {
+            warn!("{KYLVER_COMPOSITOR_SERVICE} entered failed state; tearing down session");
+            Some(ServiceExitOutcome::Failed)
+        }
+        ServiceLifecycleState::Deactivating if *seen_started => {
+            info!("{KYLVER_COMPOSITOR_SERVICE} is stopping; tearing down session");
+            Some(ServiceExitOutcome::Completed)
+        }
+        ServiceLifecycleState::Deactivating => {
+            *startup_polls = startup_polls.saturating_add(1);
+            if *startup_polls >= DEACTIVATING_TRANSITION_GRACE_POLLS {
+                warn!(
+                    "{KYLVER_COMPOSITOR_SERVICE} remained deactivating during startup; tearing down session"
+                );
+                Some(ServiceExitOutcome::Completed)
+            } else {
+                None
+            }
+        }
+        ServiceLifecycleState::Inactive => {
+            *startup_polls = startup_polls.saturating_add(1);
+            if *seen_started || *startup_polls >= STARTUP_TRANSITION_GRACE_POLLS {
+                info!("{KYLVER_COMPOSITOR_SERVICE} exited; tearing down session");
+                Some(ServiceExitOutcome::Completed)
+            } else {
+                None
+            }
+        }
+        ServiceLifecycleState::Unknown => {
+            warn!("lost contact with systemd --user while monitoring {KYLVER_COMPOSITOR_SERVICE}");
+            Some(ServiceExitOutcome::Completed)
+        }
+    }
 }
 
 fn wait_for_signal_or_interval(
@@ -1157,6 +1210,7 @@ mod tests {
                 allow_systemd: false,
                 poll_interval: Duration::ZERO,
                 command_timeout: SESSION_COMMAND_TIMEOUT,
+                ..SessionBootstrapConfig::default()
             },
             runner_disabled,
         );
@@ -1172,6 +1226,7 @@ mod tests {
                 allow_systemd: true,
                 poll_interval: Duration::ZERO,
                 command_timeout: SESSION_COMMAND_TIMEOUT,
+                ..SessionBootstrapConfig::default()
             },
             runner_missing,
         );
@@ -1203,6 +1258,7 @@ mod tests {
                 allow_systemd: true,
                 poll_interval: Duration::ZERO,
                 command_timeout: SESSION_COMMAND_TIMEOUT,
+                ..SessionBootstrapConfig::default()
             },
             runner,
         );
@@ -1241,7 +1297,9 @@ mod tests {
                 "--user",
                 "reset-failed",
                 "kylver.service",
-                "kylver-shell.service"
+                "kylver-shell.service",
+                "kylver-broker.service",
+                "xdg-desktop-portal-kylver.service",
             ]
         );
         assert_eq!(
@@ -1311,6 +1369,7 @@ mod tests {
                 allow_systemd: true,
                 poll_interval: Duration::ZERO,
                 command_timeout: SESSION_COMMAND_TIMEOUT,
+                ..SessionBootstrapConfig::default()
             },
             runner,
         );
@@ -1347,6 +1406,7 @@ mod tests {
                     allow_systemd: true,
                     poll_interval: Duration::ZERO,
                     command_timeout: SESSION_COMMAND_TIMEOUT,
+                    ..SessionBootstrapConfig::default()
                 },
                 MockRunner::with_responses(responses),
             );
@@ -1487,6 +1547,7 @@ mod tests {
                 allow_systemd: true,
                 poll_interval: Duration::from_secs(5),
                 command_timeout: SESSION_COMMAND_TIMEOUT,
+                ..SessionBootstrapConfig::default()
             },
             runner,
         );
@@ -1714,5 +1775,96 @@ mod tests {
         assert_eq!(calls.len(), 4);
         assert_eq!(calls[3].program, "dbus-update-activation-environment");
         assert!(!calls[3].args.contains(&"--systemd".to_owned()));
+    }
+
+    #[test]
+    fn bootstrap_waits_for_prior_deactivating_service_and_resets_all_units() {
+        let runner = MockRunner::with_responses([
+            ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
+            ok_out(""),                             // set-environment
+            ok_out(""),                             // reset-failed
+            ok_out(""),                             // start --no-block kylver-session.target
+            ok_out("deactivating\n"),               // prior instance still stopping
+            ok_out("activating\n"),                 // new instance starting
+            ok_out("active\n"),                     // new instance ready
+            ok_out("deactivating\n"),               // new instance stopping
+            ok_out(""),                             // stop targets
+            ok_out(""),                             // unset-environment
+        ]);
+        let bootstrap = SessionSupervisorBootstrap::with_runner(
+            SessionBootstrapConfig {
+                allow_systemd: true,
+                poll_interval: Duration::ZERO,
+                command_timeout: SESSION_COMMAND_TIMEOUT,
+                ..SessionBootstrapConfig::default()
+            },
+            runner,
+        );
+
+        let action = bootstrap
+            .run_with_env_and_signals(&BTreeMap::new(), None)
+            .expect("bootstrap must wait through prior deactivating state");
+        assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
+
+        let calls = bootstrap.runner.calls();
+        assert_eq!(calls.len(), 10);
+        assert_eq!(
+            calls[2].args,
+            vec![
+                "--user",
+                "reset-failed",
+                "kylver.service",
+                "kylver-shell.service",
+                "kylver-broker.service",
+                "xdg-desktop-portal-kylver.service",
+            ]
+        );
+        assert_eq!(
+            calls[8].timeout,
+            Some(super::SESSION_TEARDOWN_TIMEOUT),
+            "session teardown stop must use teardown_timeout"
+        );
+        assert_teardown(&calls[8], &calls[9]);
+    }
+
+    #[test]
+    fn teardown_uses_teardown_timeout_and_unsets_env_when_stop_times_out() {
+        let timed_out = Ok(CommandOutput {
+            status_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+        });
+        let runner = MockRunner::with_responses([
+            ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
+            ok_out(""),                             // set-environment
+            ok_out(""),                             // reset-failed
+            ok_out(""),                             // start --no-block kylver-session.target
+            ok_out("active\n"),                     // show ActiveState -> active
+            ok_out("inactive\n"),                   // show ActiveState -> inactive
+            timed_out,                              // stop targets times out
+            ok_out(""),                             // unset-environment still executes
+        ]);
+        let custom_teardown = Duration::from_secs(12);
+        let bootstrap = SessionSupervisorBootstrap::with_runner(
+            SessionBootstrapConfig {
+                allow_systemd: true,
+                poll_interval: Duration::ZERO,
+                command_timeout: SESSION_COMMAND_TIMEOUT,
+                teardown_timeout: custom_teardown,
+            },
+            runner,
+        );
+
+        let action = bootstrap
+            .run_with_env_and_signals(&BTreeMap::new(), None)
+            .expect("timed out stop must still complete teardown");
+        assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
+
+        let calls = bootstrap.runner.calls();
+        assert_eq!(calls.len(), 8);
+        assert_eq!(calls[6].timeout, Some(custom_teardown));
+        assert_eq!(calls[7].timeout, Some(SESSION_COMMAND_TIMEOUT));
+        assert_teardown(&calls[6], &calls[7]);
     }
 }
