@@ -652,7 +652,41 @@ fn run_slot_wgpu_capture_pass(
                 }],
             )
         });
-    let source_surface = hdr_plane.as_ref().map(|(cache_key, db, plane)| {
+    let sdr_plane = (hdr_plane.is_none()
+        && used_scanout_target
+        && rt.scene.has_capture_context()
+        && rt
+            .state
+            .capture
+            .wants_external_dmabuf_source(slot.output_id))
+    .then(|| {
+        use smithay::backend::allocator::{Buffer as AllocatorBuffer, dmabuf::Dmabuf};
+        let dmabuf: Dmabuf = args.gbm_slot.export().ok()?;
+        let sz = dmabuf.size();
+        let fmt = dmabuf.format();
+        Some((
+            args.slot_key,
+            u32::try_from(sz.w.max(0)).unwrap_or(args.output_u32.0),
+            u32::try_from(sz.h.max(0)).unwrap_or(args.output_u32.1),
+            fmt.code as u32,
+            u64::from(fmt.modifier),
+            dmabuf,
+        ))
+    })
+    .flatten();
+    let sdr_plane_descs: Vec<kylver_gpu::DmabufPlaneDesc<'_>> = sdr_plane
+        .as_ref()
+        .map(|(_, _, _, _, _, dmabuf)| {
+            dmabuf
+                .handles()
+                .zip(dmabuf.offsets())
+                .zip(dmabuf.strides())
+                .take(kylver_gpu::MAX_DMABUF_PLANES)
+                .map(|((fd, offset), stride)| kylver_gpu::DmabufPlaneDesc { fd, offset, stride })
+                .collect()
+        })
+        .unwrap_or_default();
+    let source_surface = if let Some((cache_key, db, plane)) = hdr_plane.as_ref() {
         let mut src =
             kylver_gpu::CaptureSourceSurface::from_dmabuf(kylver_gpu::CaptureSourceDmabuf {
                 cache_key: *cache_key,
@@ -670,8 +704,31 @@ fn run_slot_wgpu_capture_pass(
         if let Some(hdr) = hdr_slot {
             src.wgpu_texture = Some((hdr.texture(), hdr.format(), (hdr.width(), hdr.height())));
         }
-        src
-    });
+        Some(src)
+    } else if let Some((cache_key, width, height, fourcc, modifier, _)) = sdr_plane.as_ref() {
+        let mut src =
+            kylver_gpu::CaptureSourceSurface::from_dmabuf(kylver_gpu::CaptureSourceDmabuf {
+                cache_key: *cache_key,
+                desc: kylver_gpu::ScanoutDmabufDesc {
+                    width: *width,
+                    height: *height,
+                    fourcc: *fourcc,
+                    modifier: *modifier,
+                    planes: &sdr_plane_descs,
+                },
+                ready_sync_fd: None,
+                source_transform: OutputTransform::Normal,
+                transfer: kylver_gpu::ScanoutTransfer::Sdr,
+            });
+        src.wgpu_texture = Some((
+            scanout_slot_arc.texture(),
+            scanout_slot_arc.format(),
+            args.output_u32,
+        ));
+        Some(src)
+    } else {
+        None
+    };
     rt.state.process_wgpu_captures_nonblocking_for_output(
         &mut rt.scene,
         &mut rt.panel_host,
@@ -1138,9 +1195,20 @@ pub(super) fn record_composited_dmabuf_submitted(
         rt.state
             .image_capture
             .apply_output_frame_damage(&slot.name, &plan.current_frame_damage);
+        match plan.current_frame_damage {
+            crate::backend::damage::FrameDamage::Full => {
+                rt.state.capture.mark_recording_output_dirty(slot.output_id);
+            }
+            crate::backend::damage::FrameDamage::Rects(ref rects) => {
+                rt.state
+                    .capture
+                    .mark_recording_output_damage_rects(slot.output_id, rects);
+            }
+        }
         slot.damage_tracker.commit(plan.pending_commit);
     } else {
         rt.state.image_capture.mark_output_dirty(&slot.name);
+        rt.state.capture.mark_recording_output_dirty(slot.output_id);
         slot.damage_tracker.invalidate_full();
     }
     slot.active_overlay_planes.clear();

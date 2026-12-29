@@ -83,15 +83,13 @@ impl CaptureManager {
             |spec, buffer| spec.fulfill_headless(buffer, outputs),
         );
         if let Some(rec) = self.active_recording.as_mut()
+            && rec.is_ready_to_submit()
             && Instant::now() >= rec.next_frame_at
         {
-            let w = rec.width.max(2);
-            let h = rec.height.max(2);
             let now = Instant::now();
             rec.next_frame_at = (rec.next_frame_at + rec.frame_interval).max(now);
-            if let Some(tx) = &rec.frame_tx {
-                let _ = tx.try_send(synthetic_rgba_frame(w, h));
-            }
+            rec.frames_written = rec.frames_written.saturating_add(1);
+            rec.ring.pending_damage = false;
         }
     }
 }

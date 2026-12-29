@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: MIT
 
-use std::{io::Cursor, path::Path};
+use std::io::Cursor;
 
 use kylver_core::{OutputId, Size, hdr::decode_sdr_eotf_scalar, hdr::linear_to_pq};
 use kylver_gpu::{
-    CaptureDmabufFormat, CapturePixelFormat, CaptureReadbackF16Result, CaptureReadbackResult,
-    DRM_FORMAT_ABGR16161616F, DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_LINEAR,
-    DRM_FORMAT_XBGR2101010, DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010,
+    CaptureDmabufFormat, CapturePixelFormat, CaptureReadbackF16Result, DRM_FORMAT_ABGR16161616F,
+    DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR2101010,
+    DRM_FORMAT_XBGR16161616F, DRM_FORMAT_XRGB8888, DRM_FORMAT_XRGB2101010, MappedCaptureFrame,
 };
-use kylver_protocol::ipc::{CaptureAudioMode, CaptureEventPayload, CaptureTarget};
+use kylver_protocol::{
+    ipc::{CaptureAudioMode, CaptureEventPayload, CaptureTarget},
+    recorder::{RecorderProbeResult, RecordingRingFormat},
+};
 use kylver_tokens::hdr::{ScreenshotColorMode, SdrEotfMode};
 use smithay::reexports::wayland_server::Display;
 
 use super::super::{
     ActiveRecording, AsyncCaptureCompletion, CaptureManager,
     hdr_png::{HdrScreenshotParams, encode_hdr_screenshot_pair, hdr_companion_path},
-    recording::ffmpeg::{FfmpegArgsSpec, build_ffmpeg_args, select_hdr10_encoder_from_list},
+    recording::{
+        build_hdr10_metadata,
+        client::{ProbeState, RecordingRingState, copy_mapped_frame_to_slice, select_encoder_plan},
+    },
     wgpu_readback::frames::is_screencopy_dmabuf_fourcc_allowed,
 };
 use crate::state::KylverState;
@@ -310,132 +316,112 @@ fn hdr_png_modes_sdr_only_and_hdr_only() {
     assert!(!hdr_only_target.exists());
 }
 
-fn sample_ffmpeg_spec<'a>(
-    encoder: &'a str,
-    is_hdr10: bool,
-    display_min_nits: f32,
-    output_path: &'a Path,
-) -> FfmpegArgsSpec<'a> {
-    FfmpegArgsSpec {
-        width: 1920,
-        height: 1080,
-        fps: 60,
-        audio: CaptureAudioMode::None,
-        is_hdr10,
-        encoder,
-        vaapi_device: Some(Path::new("/dev/dri/renderD129")),
-        display_peak_nits: 1000.0,
-        display_min_nits,
-        max_fall_nits: 400.0,
-        output_path,
-    }
-}
-
-fn has_arg_pair(args: &[String], key: &str, value: &str) -> bool {
-    args.windows(2).any(|w| w == [key, value])
-}
-
-fn assert_hdr10_encoder_args(enc: &str, out: &Path) {
-    let args = build_ffmpeg_args(&sample_ffmpeg_spec(enc, true, 0.005, out), None);
-    let expected = [
-        ("-pixel_format", "x2bgr10le"),
-        ("-color_primaries", "bt2020"),
-        ("-color_trc", "smpte2084"),
-        ("-colorspace", "bt2020nc"),
-    ];
-    assert!(
-        expected.iter().all(|&(k, v)| has_arg_pair(&args, k, v))
-            && args.iter().any(|a| a.contains("out_color_matrix=bt2020")),
-        "{enc} missing HDR10 bt2020/x2bgr10le args"
+#[test]
+fn hdr10_metadata_uses_rgb_primary_order_and_d65_white_point() {
+    let meta = build_hdr10_metadata(1000.0, 0.005, 400.0);
+    assert_eq!(meta.display_peak_nits, 1000.0);
+    assert_eq!(meta.display_min_nits, 0.005);
+    assert_eq!(meta.max_fall_nits, 400.0);
+    assert_eq!(
+        meta.primaries,
+        [
+            [
+                kylver_core::hdr::BT2020_PRIMARIES.red.x,
+                kylver_core::hdr::BT2020_PRIMARIES.red.y,
+            ],
+            [
+                kylver_core::hdr::BT2020_PRIMARIES.green.x,
+                kylver_core::hdr::BT2020_PRIMARIES.green.y,
+            ],
+            [
+                kylver_core::hdr::BT2020_PRIMARIES.blue.x,
+                kylver_core::hdr::BT2020_PRIMARIES.blue.y,
+            ],
+        ]
     );
-    if enc.ends_with("vaapi") {
-        assert!(args.iter().any(|a| a.contains("format=p010,hwupload")));
-    }
-    if enc == "libx265" {
-        let params = args
-            .iter()
-            .find(|a| a.contains("master-display="))
-            .expect("x265 master-display");
-        assert!(
-            params.contains("hdr-opt=1:repeat-headers=1")
-                && params.contains("max-cll=1000,400")
-                && params.contains("G(8500,39850)B(6550,2300)R(35400,14600)")
-        );
-    }
+    assert_eq!(
+        meta.white_point,
+        [kylver_core::hdr::D65_WHITE.x, kylver_core::hdr::D65_WHITE.y]
+    );
 }
 
 #[test]
-fn ffmpeg_args_build_sdr_bt709_ladder() {
-    let out = Path::new("/tmp/test.mp4");
-    for enc in ["h264_nvenc", "h264_vaapi", "libx264"] {
-        let args = build_ffmpeg_args(&sample_ffmpeg_spec(enc, false, 0.0, out), None);
-        let expected = [
-            ("-pixel_format", "rgba"),
-            ("-color_primaries", "bt709"),
-            ("-color_trc", "iec61966-2-1"),
-        ];
-        assert!(
-            expected.iter().all(|&(k, v)| has_arg_pair(&args, k, v))
-                && args.iter().any(|a| a.contains("out_color_matrix=bt709")),
-            "{enc} missing SDR bt709 args"
-        );
-        if enc == "h264_vaapi" {
-            assert!(args.iter().any(|a| a.contains("format=nv12,hwupload")));
-        }
-    }
+fn hdr10_encoder_plan_ladder_and_hw_failure_fallback() {
+    let vaapi_probe = RecorderProbeResult {
+        sdr_encoder: "h264_vaapi".to_owned(),
+        sdr_backend: "vaapi".to_owned(),
+        sdr_zero_copy: true,
+        sdr_ring_format: RecordingRingFormat::Nv12,
+        hdr10_encoder: Some("hevc_vaapi".to_owned()),
+        hdr10_backend: Some("vaapi".to_owned()),
+        hdr10_zero_copy: true,
+        hdr10_ring_format: Some(RecordingRingFormat::P010),
+        vulkan_video_supported: false,
+        vaapi_supported: true,
+        libav_available: true,
+        fallback_notice: None,
+    };
+    let vaapi_plan =
+        select_encoder_plan(&ProbeState::Ready(vaapi_probe.clone()), true, false, false);
+    assert_eq!(vaapi_plan.encoder, "hevc_vaapi");
+    assert_eq!(vaapi_plan.ring_format, RecordingRingFormat::P010);
+
+    let hw_failed_plan = select_encoder_plan(&ProbeState::Ready(vaapi_probe), true, false, true);
+    assert_eq!(hw_failed_plan.encoder, "libx265");
+    assert_eq!(
+        hw_failed_plan.ring_format,
+        RecordingRingFormat::MemFdXbgr2101010
+    );
+
+    let sw_probe = RecorderProbeResult {
+        sdr_encoder: "libx264".to_owned(),
+        sdr_backend: "software".to_owned(),
+        sdr_zero_copy: false,
+        sdr_ring_format: RecordingRingFormat::MemFdAbgr8888,
+        hdr10_encoder: Some("libx265".to_owned()),
+        hdr10_backend: Some("software".to_owned()),
+        hdr10_zero_copy: false,
+        hdr10_ring_format: Some(RecordingRingFormat::MemFdXbgr2101010),
+        vulkan_video_supported: false,
+        vaapi_supported: false,
+        libav_available: true,
+        fallback_notice: None,
+    };
+    let sw_plan = select_encoder_plan(&ProbeState::Ready(sw_probe), true, false, false);
+    assert_eq!(sw_plan.encoder, "libx265");
+    assert_eq!(sw_plan.ring_format, RecordingRingFormat::MemFdXbgr2101010);
+
+    let no_hdr10_probe = RecorderProbeResult {
+        sdr_encoder: "libx264".to_owned(),
+        sdr_backend: "software".to_owned(),
+        sdr_zero_copy: false,
+        sdr_ring_format: RecordingRingFormat::MemFdAbgr8888,
+        hdr10_encoder: None,
+        hdr10_backend: None,
+        hdr10_zero_copy: false,
+        hdr10_ring_format: None,
+        vulkan_video_supported: false,
+        vaapi_supported: false,
+        libav_available: true,
+        fallback_notice: None,
+    };
+    let fallback_plan = select_encoder_plan(&ProbeState::Ready(no_hdr10_probe), true, false, false);
+    assert_eq!(fallback_plan.encoder, "libx264");
+    assert!(!fallback_plan.is_hdr10);
+    assert_eq!(
+        fallback_plan.ring_format,
+        RecordingRingFormat::MemFdAbgr8888
+    );
 }
 
 #[test]
-fn ffmpeg_args_build_hdr10_x2bgr10le_ladder() {
-    let out = Path::new("/tmp/test.mp4");
-    for enc in [
-        "hevc_nvenc",
-        "hevc_vaapi",
-        "av1_nvenc",
-        "av1_vaapi",
-        "libx265",
-    ] {
-        assert_hdr10_encoder_args(enc, out);
-    }
-}
-
-#[test]
-fn hdr10_encoder_selection_ladder() {
-    let cases = [
-        (
-            "hevc_nvenc av1_nvenc libx265",
-            true,
-            true,
-            Some("hevc_nvenc"),
-        ),
-        (
-            "hevc_vaapi av1_vaapi libx265",
-            false,
-            true,
-            Some("hevc_vaapi"),
-        ),
-        ("av1_nvenc libx265", true, false, Some("av1_nvenc")),
-        ("av1_vaapi libx265", false, true, Some("av1_vaapi")),
-        ("libx265", false, false, Some("libx265")),
-        ("libx264", true, true, None),
-    ];
-    let actual: Vec<Option<&str>> = cases
-        .iter()
-        .map(|&(list, nv, va, _)| select_hdr10_encoder_from_list(list, nv, va))
-        .collect();
-    let expected: Vec<Option<&str>> = cases.iter().map(|&(_, _, _, exp)| exp).collect();
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn active_recording_forwards_verbatim_4bpp_rgb10a2_and_finalizes_on_hdr_off() {
+fn active_recording_copies_verbatim_4bpp_rgb10a2_and_finalizes_on_hdr_off() {
     let (_display, mut state) = init_capture_test_state();
     let out_id = state.core.focused_output();
     if let Some(out) = state.outputs.get_mut(out_id) {
         out.info.hdr_enabled = true;
     }
     let mut mgr = CaptureManager::new();
-    let (tx, rx) = std::sync::mpsc::sync_channel(2);
     let now = std::time::Instant::now();
     mgr.active_recording = Some(ActiveRecording {
         session_id: 7,
@@ -458,37 +444,31 @@ fn active_recording_forwards_verbatim_4bpp_rgb10a2_and_finalizes_on_hdr_off() {
         started_at_unix_ms: 0,
         next_frame_at: now,
         frame_interval: std::time::Duration::from_millis(16),
-        frames_written: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        frame_tx: Some(tx),
-        worker: None,
+        frames_written: 0,
+        awaiting_ready: false,
+        pending_attach_format: None,
+        ring: RecordingRingState::headless(),
+        client: None,
     });
-    let raw_bytes = vec![0x52_u8; 2 * 2 * 4];
-    let rec = mgr.active_recording.as_ref().expect("active");
-    // Drops 8-bit SDR payload in HDR10 session.
-    rec.send_readback(
-        Some(7),
-        CaptureReadbackResult {
-            width: 2,
-            height: 2,
-            rgba: raw_bytes.clone(),
-            pixel_format: CapturePixelFormat::Rgba8Opaque,
-        },
-    );
-    assert!(rx.try_recv().is_err());
-    // Forwards verbatim 4-bpp Rgb10a2Raw bytes untouched.
-    rec.send_readback(
-        Some(7),
-        CaptureReadbackResult {
-            width: 2,
-            height: 2,
-            rgba: raw_bytes.clone(),
-            pixel_format: CapturePixelFormat::Rgb10a2Raw,
-        },
-    );
-    assert_eq!(rx.try_recv().expect("4bpp payload"), raw_bytes);
+    let raw_bytes = [0x52_u8; 2 * 2 * 4];
+    let mut dst = [0_u8; 2 * 2 * 4];
+    let sdr_frame = MappedCaptureFrame {
+        generation: 1,
+        width: 2,
+        height: 2,
+        padded_bytes_per_row: 8,
+        pixel_format: CapturePixelFormat::Rgba8Opaque,
+        data: &raw_bytes,
+    };
+    assert!(copy_mapped_frame_to_slice(&sdr_frame, (2, 2), 8, true, &mut dst).is_err());
 
-    // Mid-recording HDR turned OFF cleanly stops the HDR10 recording and queues notice.
+    let hdr_frame = MappedCaptureFrame {
+        pixel_format: CapturePixelFormat::Rgb10a2Raw,
+        ..sdr_frame
+    };
+    copy_mapped_frame_to_slice(&hdr_frame, (2, 2), 8, true, &mut dst).expect("4bpp copy");
+    assert_eq!(dst, raw_bytes);
+
     if let Some(out) = state.outputs.get_mut(out_id) {
         out.info.hdr_enabled = false;
     }

@@ -704,9 +704,14 @@ impl KylverState {
     }
 
     fn mark_post_dispatch_capture_damage(&mut self) {
-        if !self.core.is_locked() && self.image_capture.has_damage_tracking_sessions() {
-            self.image_capture.mark_all_content_dirty();
-            self.sync_image_copy_constraints();
+        if !self.core.is_locked() {
+            if self.image_capture.has_damage_tracking_sessions() {
+                self.image_capture.mark_all_content_dirty();
+                self.sync_image_copy_constraints();
+            }
+            if self.capture.is_recording() {
+                self.capture.mark_recording_all_dirty();
+            }
         }
     }
 

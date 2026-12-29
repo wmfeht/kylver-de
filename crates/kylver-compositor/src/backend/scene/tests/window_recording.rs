@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::{fs::File, io::Write as _, os::fd::AsFd as _, sync::mpsc::Receiver};
+use std::{fs::File, io::Write as _, os::fd::AsFd as _};
+
+use crate::capture::RecordingMemFdProbe;
 
 use kylver_core::{Action, Rect, Size, WindowId};
 use kylver_protocol::ipc::{CaptureAction, CaptureAudioMode, CaptureTarget, OutputSummary};
@@ -108,14 +110,15 @@ fn create_solid_shm_buffer(
 
 fn wait_for_recorded_frame(
     hosts: (&mut StageBSceneHost, &mut KylverState, &mut MemfdPanelHost),
-    rx: &Receiver<Vec<u8>>,
+    probe: &mut RecordingMemFdProbe,
 ) -> Vec<u8> {
     let (scene_host, state, panel_host) = hosts;
     state.capture.make_recording_due_for_test();
     let deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < deadline {
+        let _ = state.capture.poll_recorder_ipc(None, None, None);
         state.process_wgpu_captures(scene_host, panel_host, None, false);
-        if let Ok(frame) = rx.try_recv() {
+        if let Some(frame) = probe.try_recv_frame() {
             return frame;
         }
         thread::sleep(Duration::from_millis(10));
@@ -243,8 +246,9 @@ fn window_video_recording_captures_hidpi_moved_and_secondary_output_windows() {
         .expect("recording meta");
     assert_eq!(rec_w, ((start_rect.width * 2.0).round() as u32) & !1);
     assert_eq!(rec_h, ((start_rect.height * 2.0).round() as u32) & !1);
-    let rx = state.capture.replace_recording_frame_tx_for_test();
-    let frame1 = wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &rx);
+    let mut probe = state.capture.replace_recording_memfd_ring_for_test();
+    let frame1 =
+        wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &mut probe);
     assert_center_is_pure_green(&frame1, (rec_w, rec_h), "HiDPI 2x initial window frame");
 
     // 2. Moving the window mid-recording must track its new position live.
@@ -258,7 +262,8 @@ fn window_video_recording_captures_hidpi_moved_and_secondary_output_windows() {
         rect: moved_rect,
     });
     settle_springs(&mut state, 120);
-    let frame2 = wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &rx);
+    let frame2 =
+        wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &mut probe);
     assert_center_is_pure_green(&frame2, (rec_w, rec_h), "HiDPI 2x moved window frame");
     let (_, updated_region, _, _, _) = state
         .capture
@@ -306,8 +311,9 @@ fn window_video_recording_captures_hidpi_moved_and_secondary_output_windows() {
         .expect("secondary recording meta");
     assert_eq!(sec_oid, out2);
     assert_eq!(sec_region[0], (sec_rect.x - 240.0).round() as i32);
-    let rx2 = state.capture.replace_recording_frame_tx_for_test();
-    let frame3 = wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &rx2);
+    let mut probe2 = state.capture.replace_recording_memfd_ring_for_test();
+    let frame3 =
+        wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &mut probe2);
     assert_center_is_pure_green(&frame3, (sec_w, sec_h), "secondary monitor window frame");
     let _ = state.execute_capture_action(CaptureAction::RecordStop);
 }
@@ -509,8 +515,9 @@ fn window_video_recording_on_rotated_hidpi_output_is_upright_and_tracks_move_to_
         "rotated output recording must keep upright unswapped width > height ({rec_w}x{rec_h})"
     );
     let top_inset_px = (insets.top * 2.0).round() as u32;
-    let rx = state.capture.replace_recording_frame_tx_for_test();
-    let frame1 = wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &rx);
+    let mut probe = state.capture.replace_recording_memfd_ring_for_test();
+    let frame1 =
+        wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &mut probe);
     assert_upright_quadrants(
         &frame1,
         (rec_w, rec_h),
@@ -542,7 +549,8 @@ fn window_video_recording_on_rotated_hidpi_output_is_upright_and_tracks_move_to_
     });
     settle_springs(&mut state, 120);
 
-    let frame2 = wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &rx);
+    let frame2 =
+        wait_for_recorded_frame((&mut scene_host, &mut state, &mut panel_host), &mut probe);
     assert_upright_quadrants(
         &frame2,
         (rec_w, rec_h),

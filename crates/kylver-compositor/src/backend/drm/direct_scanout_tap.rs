@@ -71,6 +71,7 @@ enum ForeignTapOutcome {
 #[must_use]
 pub(super) fn output_has_capture_due_for_tap(state: &KylverState, output_id: OutputId) -> bool {
     state.has_due_output_image_copy_captures_for_output(output_id)
+        || state.capture.has_recording_due_for_output(output_id)
 }
 
 #[must_use]
@@ -445,12 +446,13 @@ fn finalize_tap_syncs(
     slot: &mut DrmOutputSlot,
     meta: &DirectScanoutTapMeta,
     foreign_copy: Option<&ForeignTapCopy>,
+    extra_rec_release_fd: Option<OwnedFd>,
 ) {
     let pending_syncs = rt
         .state
         .image_capture
         .take_pending_dmabuf_sync_registrations();
-    if pending_syncs.is_empty() {
+    if pending_syncs.is_empty() && extra_rec_release_fd.is_none() {
         if let Some(copy) = foreign_copy {
             store_foreign_r_done(rt, slot.gpu_node, (copy.pool_key, copy.slot_index), None);
         }
@@ -472,6 +474,20 @@ fn finalize_tap_syncs(
                     .or(Some(dup_r)),
             };
         }
+    }
+    if let Some(rec_fd) = extra_rec_release_fd {
+        if foreign_copy.is_some()
+            && !matches!(poll_fd_ready(rec_fd.as_fd(), Some(0)), Ok(true))
+            && let Ok(dup_r) = fcntl_dupfd_cloexec(rec_fd.as_fd(), 0)
+        {
+            merged_r_done = match merged_r_done.take() {
+                None => Some(dup_r),
+                Some(prev) => crate::syncobj::merge_sync_files(prev.as_fd(), dup_r.as_fd())
+                    .ok()
+                    .or(Some(dup_r)),
+            };
+        }
+        attach_fence_to_slot_frame(slot, meta.is_implicit_sync, &meta.wl_buffer, rec_fd);
     }
     if let Some(copy) = foreign_copy {
         store_foreign_r_done(
@@ -561,6 +577,37 @@ fn submit_tap_inner(
         kylver_gpu::CaptureSourceSurface::from_wgpu(&src_tex, src_fmt, src_size)
     };
     source_surface = source_surface.with_src_swap_rb(src_fourcc_swaps_rb(tap.meta.format.fourcc));
+    let recording_source = if rt
+        .state
+        .capture
+        .has_recording_due_for_output(slot.output_id)
+    {
+        let mut rec_src = if let Some(ref dmabuf) = dmabuf_for_fused {
+            let sz = dmabuf.size();
+            let mut src =
+                kylver_gpu::CaptureSourceSurface::from_dmabuf(kylver_gpu::CaptureSourceDmabuf {
+                    cache_key: tap.meta.buffer_id.0,
+                    desc: kylver_gpu::ScanoutDmabufDesc {
+                        width: u32::try_from(sz.w.max(0)).unwrap_or(src_size.0),
+                        height: u32::try_from(sz.h.max(0)).unwrap_or(src_size.1),
+                        fourcc: tap.meta.format.fourcc,
+                        modifier: tap.meta.format.modifier,
+                        planes: &fused_planes,
+                    },
+                    ready_sync_fd: None,
+                    source_transform: tap.meta.source_transform,
+                    transfer: tap.meta.transfer,
+                });
+            src.wgpu_texture = Some((&src_tex, src_fmt, src_size));
+            src
+        } else {
+            kylver_gpu::CaptureSourceSurface::from_wgpu(&src_tex, src_fmt, src_size)
+        };
+        rec_src = rec_src.with_src_swap_rb(src_fourcc_swaps_rb(tap.meta.format.fourcc));
+        Some(rec_src)
+    } else {
+        None
+    };
     rt.state.process_image_copy_captures_async_for_output(
         &mut rt.scene,
         &mut rt.panel_host,
@@ -576,8 +623,15 @@ fn submit_tap_inner(
             skip_outputs: None,
         },
     );
+    let rec_release_fd = rt.state.process_recording_tap_for_output(
+        &mut rt.scene,
+        &mut rt.panel_host,
+        slot.output_id,
+        recording_source,
+        &mut rt.explicit_sync,
+    );
     let _ = rt.scene.take_pending_tap_acquire_fd();
-    finalize_tap_syncs(rt, slot, &tap.meta, foreign_copy.as_ref());
+    finalize_tap_syncs(rt, slot, &tap.meta, foreign_copy.as_ref(), rec_release_fd);
     Ok(())
 }
 

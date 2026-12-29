@@ -110,11 +110,11 @@ pub use direct_scanout::{
 pub use dmabuf_bridge::{
     CaptureModifierCaps, CaptureTargetContents, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888,
     DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DmabufPanelTarget, ExportedDmabuf,
-    ExportedHdrSceneSlot, HDR_SCENE_SLOT_FORMAT, PanelRenderOutput, PanelRenderTarget,
-    capture_dst_acquire_barrier, capture_dst_acquire_barrier_with_contents,
-    capture_dst_release_barrier, encode_hdr_scene_acquire, encode_hdr_scene_release,
-    record_hdr_scene_acquire, record_hdr_scene_release, validate_capture_modifier_props,
-    wgpu_format_to_vk_and_drm,
+    ExportedHdrSceneSlot, HDR_SCENE_SLOT_FORMAT, PackedRecordingRingPool, PackedRecordingRingSlot,
+    PanelRenderOutput, PanelRenderTarget, capture_dst_acquire_barrier,
+    capture_dst_acquire_barrier_with_contents, capture_dst_release_barrier,
+    encode_hdr_scene_acquire, encode_hdr_scene_release, record_hdr_scene_acquire,
+    record_hdr_scene_release, validate_capture_modifier_props, wgpu_format_to_vk_and_drm,
 };
 pub use error::GpuError;
 pub use explicit_sync::{

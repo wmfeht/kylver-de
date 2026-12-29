@@ -548,6 +548,7 @@ fn configure_recording_gpu_context(
             is_software: vulkan_ctx.capabilities().is_software_rasterizer,
             allow_nvenc: false,
         });
+    state.capture.start_recorder_probe();
 }
 
 fn init_libinput_for_seat(
@@ -802,6 +803,7 @@ fn build_and_prime_drm_runtime(
         deferred_pin_releaser: super::runtime::DeferredGpuPinReleaser::new(),
         dst_wait_tokens: HashMap::new(),
         async_dmabuf_tokens: HashMap::new(),
+        recorder_ipc_token: None,
         outputs: inputs.initial_outputs.outputs,
         explicit_sync: inputs.hw.explicit_sync,
         pending_release_syncs: PendingReleaseSyncQueue::new(),

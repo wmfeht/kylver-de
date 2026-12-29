@@ -129,15 +129,13 @@ pub(crate) fn output_has_non_tap_capture_blocker(
     has_frozen_frames: bool,
 ) -> bool {
     let is_primary = state.primary_output().is_some_and(|p| p.id == output_id);
-    // Output/window recording stays composited until the recording ring hooks DirectScanoutTapMeta.
-    let recording_this_output = state.capture.is_recording_output(output_id, is_primary);
     let screencopy_this_output = state.capture.has_pending_screencopy_for_output(output_id);
     let primary_one_shot = is_primary
         && (state.capture.is_frozen()
             || state.capture.has_pending_freeze()
             || has_frozen_frames
-            || state.capture.has_output_reusing_work_due(output_id, true));
-    recording_this_output || screencopy_this_output || primary_one_shot
+            || state.capture.has_pending_screenshot_output_reuse());
+    screencopy_this_output || primary_one_shot
 }
 
 fn is_cursor_hidden(state: &KylverState) -> bool {

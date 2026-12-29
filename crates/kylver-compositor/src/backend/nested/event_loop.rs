@@ -177,6 +177,21 @@ impl NestedBackend {
         self.state.poll_plugin_reloads();
         self.state.poll_hdr_runtime_events();
         let _ = self.state.poll_capture_completions();
+        let (_, rec_events, rec_snap) = self.state.capture.poll_recorder_ipc(
+            None,
+            self.graphics.scene.capture_context_ref(),
+            Some(self.graphics.panel_host.context()),
+        );
+        for ev in &rec_events {
+            self.state.shell.send_capture_event(ev);
+        }
+        if !rec_events.is_empty() || rec_snap {
+            self.state.sync_x11_hidden_states();
+            self.state.push_shell_state_snapshot();
+            self.needs_redraw = true;
+        }
+        let evicted = self.state.capture.take_evicted_recording_buffer_ids();
+        self.graphics.scene.evict_recording_targets(&evicted);
         while let Some(change) = self.state.take_pending_output_change() {
             if self
                 .state

@@ -1440,6 +1440,24 @@ fn build_fused_blit_params(
     }
 }
 
+impl StageBSceneHost {
+    pub(crate) fn evict_recording_targets(&mut self, ids: &[ClientBufferId]) {
+        if ids.is_empty() {
+            return;
+        }
+        let _ = self.dmabuf_capture_blitter.evict_targets(ids);
+        if let Some(capture_ctx) = self.capture_ctx.as_mut() {
+            let _ = capture_ctx.evict_client_buffers(ids);
+        }
+    }
+
+    pub(crate) fn capture_context_ref(&self) -> Option<&kylver_gpu::VulkanCaptureContext> {
+        self.capture_ctx
+            .as_ref()
+            .filter(|ctx| !ctx.is_device_lost())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

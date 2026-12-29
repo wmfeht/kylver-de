@@ -322,7 +322,9 @@ impl DamageTarget {
 }
 
 pub(super) fn mark_dirty(state: &mut KylverState, target: Option<DamageTarget>) {
-    if state.core.is_locked() || !state.image_capture.has_damage_tracking_sessions() {
+    if state.core.is_locked()
+        || (!state.image_capture.has_damage_tracking_sessions() && !state.capture.is_recording())
+    {
         return;
     }
     let Some(DamageTarget {
@@ -332,6 +334,20 @@ pub(super) fn mark_dirty(state: &mut KylverState, target: Option<DamageTarget>) 
     else {
         return;
     };
+    let resolved_id = out_id.or_else(|| {
+        out_name.as_deref().and_then(|name| {
+            state
+                .outputs
+                .iter()
+                .find(|o| o.info.name == name)
+                .map(|o| o.id)
+        })
+    });
+    if let Some(oid) = resolved_id {
+        state.capture.mark_recording_output_dirty(oid);
+    } else {
+        state.capture.mark_recording_all_dirty();
+    }
     if let Some(name) = out_id
         .and_then(|oid| state.outputs.get(oid))
         .map(|o| o.info.name.clone())

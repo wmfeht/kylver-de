@@ -30,10 +30,15 @@ pub(super) struct WgpuCaptureCtx<'a> {
     pub(super) rendered_output: Option<(&'a wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
     pub(super) include_software_cursor: bool,
     pub(super) process_primary_work: bool,
+    pub(super) explicit_sync: Option<&'a mut kylver_gpu::ExplicitSyncPool>,
+    pub(super) source_surface: Option<kylver_gpu::CaptureSourceSurface<'a>>,
+    pub(super) hdr_pin: Option<std::sync::Arc<kylver_gpu::ExportedHdrSceneSlot>>,
 }
 
 impl WgpuCaptureCtx<'_> {
     pub(super) fn process(&mut self, manager: &mut CaptureManager) -> bool {
+        let evicted = manager.take_evicted_recording_buffer_ids();
+        self.scene.evict_recording_targets(&evicted);
         if self.process_primary_work {
             self.drain_async_wgpu_recording_frames(manager);
         }
@@ -41,6 +46,7 @@ impl WgpuCaptureCtx<'_> {
             self.abort_for_lock(manager);
             return false;
         }
+        let mut needs_snapshot = self.attach_pending_recording_ring(manager);
         if self.process_primary_work && manager.has_pending_freeze() {
             self.freeze_overlay(manager);
         }
@@ -64,9 +70,14 @@ impl WgpuCaptureCtx<'_> {
             if self.finalize_hdr10_if_output_turned_sdr(manager) {
                 return true;
             }
-            return self.record_if_due(manager, output_dims);
+            let (rec_snapshot, _) = self.record_if_due(manager, output_dims);
+            return needs_snapshot || rec_snapshot;
         }
-        false
+        if output.is_some_and(|oid| manager.has_recording_due_for_output(oid)) {
+            let (rec_snapshot, _) = self.record_if_due(manager, output_dims);
+            needs_snapshot |= rec_snapshot;
+        }
+        needs_snapshot
     }
 
     fn abort_for_lock(&mut self, manager: &mut CaptureManager) {
