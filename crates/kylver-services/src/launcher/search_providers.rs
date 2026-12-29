@@ -26,6 +26,11 @@ pub const OPEN_WINDOW_PROVIDER_PRIORITY: u16 = 60;
 pub const RECENT_FILE_PROVIDER_ID: &str = "kylver.recent-files";
 pub const RECENT_FILE_PROVIDER_PRIORITY: u16 = 70;
 
+pub const FILES_PROVIDER_ID: &str = "kylver.files";
+pub const FILES_PROVIDER_PRIORITY: u16 = 70;
+
+const FILE_SEARCH_RESULT_LIMIT: usize = 32;
+
 fn handles_menu_scope(ctx: &SearchContext<'_>, apps_only: bool) -> bool {
     if ctx.trimmed_query.is_empty() {
         return false;
@@ -214,6 +219,61 @@ impl SearchProvider for OpenWindowProvider {
     }
 }
 
+fn handles_file_query(ctx: &SearchContext<'_>) -> bool {
+    if ctx.trimmed_query.is_empty() {
+        return false;
+    }
+    if ctx.trimmed_query.starts_with('/') {
+        return true;
+    }
+    let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
+    active == "root" || active == "recent"
+}
+
+fn query_files(provider_id: &str, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+    if ctx.trimmed_query.is_empty() {
+        return Vec::new();
+    }
+    if let Some(rest) = ctx.trimmed_query.strip_prefix('/') {
+        let trimmed = rest.trim();
+        let indexed =
+            ctx.snapshot
+                .file_index
+                .search_rows(provider_id, trimmed, FILE_SEARCH_RESULT_LIMIT);
+        if !indexed.is_empty() {
+            return indexed;
+        }
+        if recent_disabled(ctx) {
+            return Vec::new();
+        }
+        let mut rows = if trimmed.is_empty() {
+            ctx.snapshot
+                .recent_files
+                .iter()
+                .enumerate()
+                .map(|(idx, file)| recent_to_row(file, i64::try_from(idx).unwrap_or(0)))
+                .collect()
+        } else {
+            search_recent_file_rows(&ctx.snapshot.recent_files, "recent", trimmed)
+        };
+        tag_provider_rows(&mut rows, provider_id);
+        return rows;
+    }
+    if recent_disabled(ctx) {
+        return Vec::new();
+    }
+    let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
+    let mut rows = search_recent_file_rows(&ctx.snapshot.recent_files, active, ctx.trimmed_query);
+    tag_provider_rows(&mut rows, provider_id);
+    rows
+}
+
+fn tag_provider_rows(rows: &mut [DisplayRow], provider_id: &str) {
+    for row in rows {
+        row.provider_id = provider_id.to_owned();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RecentFileProvider;
 
@@ -244,14 +304,7 @@ impl SearchProvider for RecentFileProvider {
     }
 
     fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
-        if ctx.trimmed_query.is_empty() {
-            return false;
-        }
-        if ctx.trimmed_query.starts_with('/') {
-            return true;
-        }
-        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
-        active == "root" || active == "recent"
+        handles_file_query(ctx)
     }
 
     fn is_exclusive(&self, ctx: &SearchContext<'_>) -> bool {
@@ -259,37 +312,57 @@ impl SearchProvider for RecentFileProvider {
     }
 
     fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
-        if ctx.trimmed_query.is_empty() {
-            return Vec::new();
-        }
-        if let Some(rest) = ctx.trimmed_query.strip_prefix('/') {
-            let trimmed = rest.trim();
-            let indexed = ctx
-                .snapshot
-                .file_index
-                .search_rows(RECENT_FILE_PROVIDER_ID, trimmed, 32);
-            if !indexed.is_empty() {
-                return indexed;
-            }
-            if recent_disabled(ctx) {
-                return Vec::new();
-            }
-            if trimmed.is_empty() {
-                return ctx
-                    .snapshot
-                    .recent_files
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, file)| recent_to_row(file, i64::try_from(idx).unwrap_or(0)))
-                    .collect();
-            }
-            return search_recent_file_rows(&ctx.snapshot.recent_files, "recent", trimmed);
-        }
-        if recent_disabled(ctx) {
-            return Vec::new();
-        }
-        let active = resolve_active_menu(&ctx.snapshot.menu_tree, ctx.active_menu);
-        search_recent_file_rows(&ctx.snapshot.recent_files, active, ctx.trimmed_query)
+        query_files(RECENT_FILE_PROVIDER_ID, ctx)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FilesProvider;
+
+impl FilesProvider {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl SearchProvider for FilesProvider {
+    fn id(&self) -> &str {
+        FILES_PROVIDER_ID
+    }
+
+    fn priority(&self) -> u16 {
+        FILES_PROVIDER_PRIORITY
+    }
+
+    fn is_built_in(&self) -> bool {
+        false
+    }
+
+    fn is_bundled(&self) -> bool {
+        true
+    }
+
+    fn replaces(&self) -> Vec<String> {
+        vec![RECENT_FILE_PROVIDER_ID.to_owned()]
+    }
+
+    fn predicates(&self) -> Vec<kylver_luau::NormalizedPredicate> {
+        kylver_luau::NormalizedPredicate::prefix("/")
+            .into_iter()
+            .collect()
+    }
+
+    fn handles_query(&self, ctx: &SearchContext<'_>) -> bool {
+        handles_file_query(ctx)
+    }
+
+    fn is_exclusive(&self, ctx: &SearchContext<'_>) -> bool {
+        ctx.trimmed_query.starts_with('/')
+    }
+
+    fn query(&self, ctx: &SearchContext<'_>) -> Vec<DisplayRow> {
+        query_files(FILES_PROVIDER_ID, ctx)
     }
 }
 

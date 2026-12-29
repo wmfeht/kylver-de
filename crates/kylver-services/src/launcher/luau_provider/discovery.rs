@@ -9,6 +9,7 @@ use kylver_luau::{ManifestSource, SearchProviderPlugin, discover_search_plugins_
 use super::LuauSearchProvider;
 use crate::config::ShellConfig;
 use crate::launcher::provider::{ProviderRegistry, SearchProvider};
+use crate::launcher::search_providers::{FILES_PROVIDER_ID, FilesProvider};
 
 pub const SEARCH_PROVIDERS_DIR_ENV_VAR: &str = "KYLVER_SEARCH_PROVIDERS_DIR";
 
@@ -119,6 +120,9 @@ pub fn build_provider_registry_from_dirs_with_settings(
         } else {
             replacements.push(provider);
         }
+    }
+    if !bundled.iter().any(|p| p.id() == FILES_PROVIDER_ID) {
+        bundled.push(Arc::new(FilesProvider::new()));
     }
     let defaults = ProviderRegistry::default_built_in().defaults().to_vec();
     let mut registry = ProviderRegistry::from_layers(defaults, bundled, replacements, disabled_ids);

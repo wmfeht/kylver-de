@@ -502,6 +502,15 @@ fn bundled_luau_providers_replace_defaults_without_conflict() {
 
     let files = snap.search_with_registry(&registry, "root", "/readme", &cfg);
     assert!(files.iter().any(|r| r.provider_id == "kylver.files"));
+    let files_provider = registry
+        .providers()
+        .iter()
+        .find(|p| p.id() == "kylver.files")
+        .expect("native rust kylver.files provider");
+    assert!(
+        !files_provider.is_async(),
+        "kylver.files must run natively in Rust without the async Luau worker"
+    );
 }
 
 #[test]

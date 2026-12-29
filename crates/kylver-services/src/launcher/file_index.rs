@@ -400,6 +400,31 @@ impl FileIndex {
     }
 }
 
+pub(crate) struct RecentFileMatch {
+    pub(crate) score: TextScore,
+    pub(crate) match_ranges: Vec<(usize, usize)>,
+    pub(crate) detail_match_ranges: Vec<(usize, usize)>,
+}
+
+pub(crate) fn match_file_display(
+    matcher: &mut PathMatcher,
+    parent_display: &str,
+    name: &str,
+) -> Option<RecentFileMatch> {
+    let relative = item::relative_from_parent(parent_display, name);
+    let search_path = fold_for_search(&relative);
+    let search_name_start = search_path
+        .rfind(std::path::MAIN_SEPARATOR)
+        .map_or(0, |pos| pos + std::path::MAIN_SEPARATOR.len_utf8());
+    let score = matcher.score(&search_path, search_name_start)?;
+    let highlights = matcher.highlight_split(&relative, parent_display);
+    Some(RecentFileMatch {
+        score,
+        match_ranges: highlights.name,
+        detail_match_ranges: highlights.detail,
+    })
+}
+
 fn match_to_display_row(provider_id: &str, hit: IndexedFileMatch) -> DisplayRow {
     DisplayRow {
         provider_id: provider_id.to_owned(),

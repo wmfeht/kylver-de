@@ -763,25 +763,40 @@ struct DetailSlice<'a> {
     ranges: &'a [(usize, usize)],
 }
 
+fn shift_ranges_at_offset(slice: &DetailSlice<'_>, offset: usize) -> Option<Vec<(usize, usize)>> {
+    let mut shifted = Vec::with_capacity(slice.ranges.len());
+    for &(s, e) in slice.ranges {
+        if s > e || e > slice.sub.len() {
+            return None;
+        }
+        let start = offset.checked_add(s)?;
+        let end = offset.checked_add(e)?;
+        slice.detail.get(start..end)?;
+        shifted.push((start, end));
+    }
+    Some(shifted)
+}
+
 fn shift_ranges_in_detail(slice: &DetailSlice<'_>) -> Option<Vec<(usize, usize)>> {
     if slice.ranges.is_empty() {
         return None;
     }
     let offset = slice.detail.find(slice.sub)?;
-    let in_bounds = slice
-        .ranges
-        .iter()
-        .all(|&(_, e)| offset + e <= slice.detail.len());
-    if !in_bounds {
+    shift_ranges_at_offset(slice, offset)
+}
+
+fn shift_ranges_in_detail_suffix(slice: &DetailSlice<'_>) -> Option<Vec<(usize, usize)>> {
+    if slice.ranges.is_empty() || slice.sub.is_empty() {
         return None;
     }
-    Some(
-        slice
-            .ranges
-            .iter()
-            .map(|&(s, e)| (offset + s, offset + e))
-            .collect(),
-    )
+    let offset = slice.detail.len().checked_sub(slice.sub.len())?;
+    if !slice.detail.ends_with(slice.sub) {
+        return None;
+    }
+    if offset > 0 && !slice.detail[..offset].ends_with(" · ") {
+        return None;
+    }
+    shift_ranges_at_offset(slice, offset)
 }
 
 pub(super) fn search_open_window_rows(
@@ -851,27 +866,40 @@ pub(super) fn search_recent_file_rows(
     if active != "root" && active != "recent" {
         return Vec::new();
     }
+    let normalized = crate::launcher::file_index::fold_for_search(trimmed_query);
+    let query = crate::launcher::file_index::PathQuery::parse(&normalized);
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matcher = crate::launcher::file_index::PathMatcher::new(&query);
     let mut results = Vec::new();
     for file in recent_files {
-        let extra = &file.parent_display;
-        if let Some((score, match_ranges, detail_ranges)) =
-            score_text_fzf(trimmed_query, &file.name, extra)
-        {
-            let mut row = recent_to_row(file, score);
-            if match_ranges.is_empty() {
-                row.detail_match_ranges = shift_ranges_in_detail(&DetailSlice {
-                    detail: &row.detail,
-                    sub: extra,
-                    ranges: &detail_ranges,
-                })
-                .or_else(|| {
-                    fzf_score(trimmed_query, &row.detail).map(|m| m.byte_ranges(&row.detail))
-                })
-                .unwrap_or_default();
-            }
-            row.match_ranges = match_ranges;
-            results.push(row);
-        }
+        let Some(hit) = crate::launcher::file_index::match_file_display(
+            &mut matcher,
+            &file.parent_display,
+            &file.name,
+        ) else {
+            continue;
+        };
+        let is_exact = crate::launcher::file_index::fold_for_search(&file.name) == normalized;
+        let tier = if is_exact {
+            TIER_EXACT
+        } else if hit.score.name_terms() > 0 {
+            TIER_NAME
+        } else {
+            TIER_SECONDARY
+        };
+        let quality = i32::try_from(hit.score.quality()).unwrap_or(i32::MAX);
+        let score = combined_rank_score(tier, quality, 0.0);
+        let mut row = recent_to_row(file, score);
+        row.match_ranges = hit.match_ranges;
+        row.detail_match_ranges = shift_ranges_in_detail_suffix(&DetailSlice {
+            detail: &row.detail,
+            sub: &file.parent_display,
+            ranges: &hit.detail_match_ranges,
+        })
+        .unwrap_or_default();
+        results.push(row);
     }
     results
 }
@@ -1820,5 +1848,102 @@ mod tests {
         assert!(!rec_rows[0].detail_match_ranges.is_empty());
         let (s, e) = rec_rows[0].detail_match_ranges[0];
         assert_eq!(&rec_rows[0].detail[s..e], "projects");
+    }
+
+    #[test]
+    fn recent_file_search_uses_path_matcher_semantics() {
+        let recent = vec![
+            RecentFile {
+                path: PathBuf::from("/home/alice/projects/roadmap.md"),
+                name: "roadmap.md".to_owned(),
+                parent_display: "~/projects".to_owned(),
+                is_dir: false,
+                modified_unix: 100,
+                relative_time: "5 min ago".to_owned(),
+            },
+            RecentFile {
+                path: PathBuf::from("/home/alice/projects/roadmap-draft.md"),
+                name: "roadmap-draft.md".to_owned(),
+                parent_display: "~/projects".to_owned(),
+                is_dir: false,
+                modified_unix: 90,
+                relative_time: "10 min ago".to_owned(),
+            },
+            RecentFile {
+                path: PathBuf::from("/home/alice/notes/istanbul.txt"),
+                name: "istanbul.txt".to_owned(),
+                parent_display: "~/notes".to_owned(),
+                is_dir: false,
+                modified_unix: 80,
+                relative_time: "15 min ago".to_owned(),
+            },
+        ];
+
+        let multi = search_recent_file_rows(&recent, "root", "projects roadmap !draft");
+        assert_eq!(multi.len(), 1);
+        let (ns, ne) = multi[0].match_ranges[0];
+        let (ds, de) = multi[0].detail_match_ranges[0];
+        assert_eq!(
+            (
+                multi[0].label.as_str(),
+                &multi[0].label[ns..ne],
+                &multi[0].detail[ds..de],
+            ),
+            ("roadmap.md", "roadmap", "projects")
+        );
+
+        let exact = search_recent_file_rows(&recent, "root", "roadmap.md");
+        let exact_hit = exact
+            .iter()
+            .find(|r| r.label == "roadmap.md")
+            .expect("exact");
+        let fuzzy_hit = exact.iter().find(|r| r.label == "roadmap-draft.md");
+        assert!(
+            exact_hit.score < multi[0].score && fuzzy_hit.is_none_or(|f| exact_hit.score < f.score)
+        );
+
+        let folded = search_recent_file_rows(&recent, "root", "İSTANBUL");
+        assert_eq!(
+            folded.iter().map(|r| r.label.as_str()).collect::<Vec<_>>(),
+            vec!["istanbul.txt"]
+        );
+
+        assert_eq!(
+            search_recent_file_rows(&recent, "root", "projects/road").len(),
+            2
+        );
+    }
+
+    #[test]
+    fn detail_suffix_highlight_anchors_to_parent_display_with_utf8_and_duplicate_substring() {
+        let recent = vec![RecentFile {
+            path: PathBuf::from("/home/alice/café/roadmap.md"),
+            name: "roadmap.md".to_owned(),
+            parent_display: "~/café".to_owned(),
+            is_dir: false,
+            modified_unix: 100,
+            relative_time: "edited ~/café ago".to_owned(),
+        }];
+
+        let rows = search_recent_file_rows(&recent, "root", "café");
+        assert_eq!(rows.len(), 1);
+        let (ds, de) = rows[0].detail_match_ranges[0];
+        let suffix_start = rows[0].detail.len() - "~/café".len();
+        assert!(ds >= suffix_start && rows[0].detail.is_char_boundary(ds));
+        assert_eq!(&rows[0].detail[ds..de], "café");
+
+        let invalid_cases = [
+            ("edited ~/café ago · ~/café", "~/café", &[(5, 6)][..]),
+            ("edited ~/café", "~/café", &[(2, 7)][..]),
+            ("edited · ~/café", "~/café", &[(6, 2)][..]),
+        ];
+        assert!(invalid_cases.into_iter().all(|(detail, sub, ranges)| {
+            shift_ranges_in_detail_suffix(&DetailSlice {
+                detail,
+                sub,
+                ranges,
+            })
+            .is_none()
+        }));
     }
 }

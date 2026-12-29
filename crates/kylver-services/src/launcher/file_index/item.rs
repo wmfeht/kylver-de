@@ -236,7 +236,7 @@ impl SearchItem {
     }
 }
 
-fn relative_from_parent(parent_display: &str, name: &str) -> String {
+pub(super) fn relative_from_parent(parent_display: &str, name: &str) -> String {
     if parent_display.is_empty() || parent_display == "~" {
         name.to_owned()
     } else if let Some(rest) = parent_display.strip_prefix("~/") {
