@@ -28,6 +28,7 @@ pub use path_match::{Frecency, PathMatcher, PathQuery, SplitHighlights, TextScor
 pub use refresh::refresh_search_indexes_for_directory;
 pub(crate) use shared::SearchCommand;
 pub use shared::SharedIndex;
+pub(crate) use shared::SharedIndexLease;
 
 pub const RESULT_LIMIT: usize = 100;
 pub const PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
@@ -84,11 +85,11 @@ pub fn index_paths_with_options(
     options: IndexOptions,
     frecency: Frecency,
 ) -> (SearchHandle, Receiver<SearchEvent>) {
-    let index = open_shared_index(options);
-    session::start_search_session(index, scoring::SearchScorer::paths(Arc::new(frecency)))
+    let lease = open_shared_index(options);
+    session::start_search_session(lease, scoring::SearchScorer::paths(Arc::new(frecency)))
 }
 
-pub(crate) fn open_shared_index(options: IndexOptions) -> Arc<SharedIndex> {
+pub(crate) fn open_shared_index(options: IndexOptions) -> SharedIndexLease {
     let key = shared::IndexKey {
         target: refresh::RefreshTarget::new(
             options.roots,
@@ -97,7 +98,7 @@ pub(crate) fn open_shared_index(options: IndexOptions) -> Arc<SharedIndex> {
         ),
         limits: options.limits,
     };
-    shared_index(key)
+    SharedIndexLease::adopt(shared_index(key))
 }
 
 fn shared_index(key: shared::IndexKey) -> Arc<SharedIndex> {

@@ -131,7 +131,7 @@ impl SharedIndex {
         true
     }
 
-    pub(super) fn release(&self) {
+    pub(crate) fn release(&self) {
         let mut lifecycle = self
             .lifecycle
             .lock()
@@ -165,11 +165,29 @@ impl SharedIndex {
             .clone()
     }
 
-    pub(super) fn is_retired(&self) -> bool {
+    pub(crate) fn is_retired(&self) -> bool {
         self.lifecycle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retired
+    }
+}
+
+pub(crate) struct SharedIndexLease(Arc<SharedIndex>);
+
+impl SharedIndexLease {
+    pub(super) fn adopt(index: Arc<SharedIndex>) -> Self {
+        Self(index)
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<SharedIndex> {
+        &self.0
+    }
+}
+
+impl Drop for SharedIndexLease {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 

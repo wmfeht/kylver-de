@@ -531,13 +531,18 @@ fn footer_hints_cluster(status: Option<String>, hints: Vec<FooterHint>, look: &K
         .role("status")
         .label(a11y_label)
         .gap(FOOTER_HINT_GAP)
-        .items_center();
+        .items_center()
+        .shrink()
+        .min_w(0.0);
     if let Some(st) = status {
         cluster = cluster.child(
             text(st)
                 .key("startmenu-footer-status")
                 .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_accent)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
                 .a11y_hidden(),
         );
     }

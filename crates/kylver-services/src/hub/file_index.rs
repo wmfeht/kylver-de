@@ -67,12 +67,18 @@ impl ServiceHub {
             &snap.launcher.recent_files,
             now_unix,
         );
-        let shared = crate::launcher::file_index::open_shared_index(IndexOptions {
+        let lease = crate::launcher::file_index::open_shared_index(IndexOptions {
             roots: vec![home.clone()],
             show_hidden: false,
             exclusions: SearchExclusions::default(),
             limits: SearchLimits::default(),
         });
+        let shared = lease.shared().clone();
+        *self
+            .inner
+            .file_index_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(lease);
         let (tx, rx) = mpsc::channel();
         let sub_id = shared.subscribe(tx);
         let initial = FileIndex::from_shared(shared.clone(), Some(home.clone()), frecency.clone());
@@ -97,5 +103,39 @@ impl ServiceHub {
             frecency,
         }
         .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_hub_releases_file_index_lease_and_retires_index() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let paths = crate::ServicePaths::in_dir(tmp.path());
+        let hub = ServiceHub::with_paths(paths);
+        hub.spawn_file_index_scan();
+
+        let shared = hub
+            .inner
+            .file_index_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .expect("hub holds file index lease")
+            .shared()
+            .clone();
+        assert!(!shared.is_retired());
+
+        hub.stop();
+        assert!(
+            hub.inner
+                .file_index_lease
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none()
+        );
+        assert!(shared.is_retired());
     }
 }

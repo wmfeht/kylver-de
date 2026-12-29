@@ -11,21 +11,21 @@ use std::{
 
 use super::{
     MAX_INDEX_ENTRIES, RESULT_LIMIT, SearchCoverage, SearchEvent, SearchHandle, SearchItem,
-    SharedIndex, WalkProgress, fold_for_search,
+    SharedIndex, SharedIndexLease, WalkProgress, fold_for_search,
     scoring::{SearchScorer, insert_match_with_limit, score_index_with_limit},
     shared::{IndexState, SearchCommand},
 };
 
 pub(super) fn start_search_session(
-    index: Arc<SharedIndex>,
+    lease: SharedIndexLease,
     scorer: SearchScorer,
 ) -> (SearchHandle, Receiver<SearchEvent>) {
     let (command_sender, command_receiver) = mpsc::channel();
     let (event_sender, event_receiver) = mpsc::channel();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let subscriber_id = index.subscribe(command_sender.clone());
+    let subscriber_id = lease.shared().subscribe(command_sender.clone());
     let worker_cancelled = cancelled.clone();
-    let worker_index = index.clone();
+    let worker_index = lease.shared().clone();
     let worker = std::thread::Builder::new()
         .name("kylver-search-query".into())
         .spawn(move || {
@@ -40,7 +40,7 @@ pub(super) fn start_search_session(
         SearchHandle {
             cancelled,
             commands: command_sender,
-            index,
+            lease,
             subscriber_id,
         },
         event_receiver,

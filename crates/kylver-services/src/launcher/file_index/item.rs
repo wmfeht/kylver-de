@@ -15,7 +15,7 @@ use unicode_normalization::UnicodeNormalization;
 use super::{
     INDEX_TIME_BUDGET, INITIAL_DIRECTORY_BATCH, MAX_INDEX_DEPTH, MAX_INDEX_ENTRIES,
     MAX_PENDING_DIRECTORIES, PathMatcher, RESULT_LIMIT, SearchExclusions, SharedIndex, TextScore,
-    shared::SearchCommand,
+    shared::{SearchCommand, SharedIndexLease},
 };
 
 const DOTTED_I: &str = "i\u{307}";
@@ -153,7 +153,7 @@ impl SearchItem {
             .rfind(std::path::MAIN_SEPARATOR)
             .map_or(0, |pos| pos + std::path::MAIN_SEPARATOR.len_utf8());
         let root_len = if path.starts_with(root) {
-            root.as_os_str().len()
+            root.to_string_lossy().len()
         } else {
             0
         };
@@ -174,8 +174,13 @@ impl SearchItem {
         let search_name_start = search_path
             .rfind(std::path::MAIN_SEPARATOR)
             .map_or(0, |pos| pos + std::path::MAIN_SEPARATOR.len_utf8());
-        let full_len = file.path.as_os_str().len();
-        let root_len = full_len.saturating_sub(relative.len()).saturating_sub(1);
+        let full = file.path.to_string_lossy();
+        let candidate = full.len().saturating_sub(relative.len().saturating_add(1));
+        let root_len = if full.ends_with(&relative) && full.is_char_boundary(candidate) {
+            candidate
+        } else {
+            0
+        };
         let depth = relative
             .bytes()
             .filter(|&b| b == b'/')
@@ -206,9 +211,10 @@ impl SearchItem {
 
     pub(super) fn relative_display(&self) -> String {
         let full = self.path.to_string_lossy();
-        let bytes = full.as_bytes();
-        if self.root_len > 0 && self.root_len < bytes.len() {
-            let trimmed = full[self.root_len..].trim_start_matches('/');
+        if self.root_len > 0
+            && let Some(tail) = full.get(self.root_len..)
+        {
+            let trimmed = tail.trim_start_matches('/');
             if !trimmed.is_empty() {
                 return trimmed.to_owned();
             }
@@ -310,7 +316,7 @@ pub(super) struct WalkProgress {
 pub struct SearchHandle {
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) commands: Sender<SearchCommand>,
-    pub(super) index: Arc<SharedIndex>,
+    pub(super) lease: SharedIndexLease,
     pub(super) subscriber_id: usize,
 }
 
@@ -328,15 +334,14 @@ impl SearchHandle {
 
     #[must_use]
     pub fn shared_index(&self) -> &Arc<SharedIndex> {
-        &self.index
+        self.lease.shared()
     }
 }
 
 impl Drop for SearchHandle {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
-        self.index.unsubscribe(self.subscriber_id);
-        self.index.release();
+        self.lease.shared().unsubscribe(self.subscriber_id);
     }
 }
 

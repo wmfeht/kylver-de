@@ -262,3 +262,62 @@ fn file_index_search_returns_ascending_scores_and_split_highlights() {
     assert_eq!(rows[0].detail_match_ranges, hits[0].detail_match_ranges);
     assert_eq!(rows[0].score, hits[0].score);
 }
+
+#[test]
+fn non_utf8_root_and_mismatched_parent_display_never_panic() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let root = PathBuf::from(OsString::from_vec(b"/tmp/nonutf8-\xff-root".to_vec()));
+    let path = root.join("sub/file.txt");
+    let item = SearchItem::new(path, &root, false);
+    assert_eq!(item.relative_display(), "sub/file.txt");
+
+    let mismatched = super::IndexedFile {
+        path: PathBuf::from("/tmp/é/é/file.txt"),
+        name: "file.txt".to_owned(),
+        parent_display: "~/different".to_owned(),
+        is_dir: false,
+    };
+    let from_entry = SearchItem::from_indexed_file(&mismatched);
+    assert!(!from_entry.relative_display().is_empty());
+}
+
+#[test]
+fn refresh_search_indexes_coalesces_within_min_refresh_interval() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let root = tmp.path();
+    fs::write(root.join("note-a.txt"), "a").expect("write");
+
+    let (handle, rx) = index_paths(
+        root.to_path_buf(),
+        false,
+        Frecency::default(),
+        SearchLimits::default(),
+    );
+    handle.query("note");
+    let _ = recv_until(&rx, |items, indexing, _| !indexing && items.len() == 1);
+
+    let start = Instant::now();
+    fs::write(root.join("note-b.txt"), "b").expect("write");
+    refresh_search_indexes_for_directory(root);
+    let _ = recv_until(&rx, |items, _, _| {
+        items.iter().any(|i| i.name == "note-b.txt")
+    });
+
+    fs::write(root.join("note-c.txt"), "c").expect("write");
+    refresh_search_indexes_for_directory(root);
+    refresh_search_indexes_for_directory(root);
+    let (items, _, _) = recv_until(&rx, |items, _, _| {
+        items.iter().any(|i| i.name == "note-c.txt")
+    });
+    assert!(items.iter().any(|i| i.name == "note-a.txt"));
+    assert!(items.iter().any(|i| i.name == "note-b.txt"));
+    assert!(items.iter().any(|i| i.name == "note-c.txt"));
+    assert!(
+        start.elapsed() >= super::MIN_REFRESH_INTERVAL - Duration::from_millis(50),
+        "expected coalesced refresh to honor MIN_REFRESH_INTERVAL, elapsed {:?}",
+        start.elapsed()
+    );
+    drop(handle);
+}
