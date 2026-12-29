@@ -285,6 +285,17 @@ impl PipeWireService {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = program.into();
     }
 
+    #[cfg(test)]
+    pub(super) fn configure_mic_monitor_for_test(&self, source_id: Option<u32>) -> u64 {
+        let mut state = self.inner.mic_monitor.lock_state();
+        state.active = true;
+        state.requested_source_id = source_id;
+        state.running_target = None;
+        state.lease_deadline = Some(Instant::now() + state.lease_ttl);
+        state.generation = state.generation.wrapping_add(1);
+        state.generation
+    }
+
     fn clear_mic_monitor_peak_if_stopped(&self) {
         let state = self.inner.mic_monitor.lock_state();
         if state.active {

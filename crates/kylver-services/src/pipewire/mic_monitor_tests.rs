@@ -448,39 +448,31 @@ fn recorder_app_attaches_only_when_screen_recorder_targets_monitored_source() {
         {"id":90,"type":"PipeWire:Interface:Link","info":{"output-node-id":52,"input-node-id":71,"state":"active"}}
     ]);
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("runtime");
     let svc = PipeWireService::offline();
-    svc.set_pw_cat_program("/nonexistent/pw-cat-missing");
     let parsed_51 = parse_pw_dump_audio(&dump.to_string()).expect("parse dump");
     let _ = svc.apply_dump(parsed_51);
 
-    svc.set_mic_monitor_with_runtime(rt.handle(), true, Some(51));
-    let (_, gen_51, _, _) = svc.mic_monitor_control();
+    let gen_51 = svc.configure_mic_monitor_for_test(Some(51));
     let mut snap_51 = svc.snapshot();
     svc.preserve_mic_monitor_peak(&mut snap_51);
     assert_eq!(svc.mic_monitor_control().1, gen_51);
     assert!(svc.begin_mic_target(gen_51, 51));
     svc.preserve_mic_monitor_peak(&mut snap_51);
-    assert_eq!(snap_51.mic_peak.node_id, Some(51));
-    assert_eq!(snap_51.mic_peak.recorder_app, None);
+    assert_eq!(
+        (snap_51.mic_peak.node_id, snap_51.mic_peak.recorder_app),
+        (Some(51), None)
+    );
 
     let mut snap_52 = svc.snapshot();
     snap_52.default_source_id = Some(52);
     snap_52.mic_peak = MicPeakSnapshot::default();
     assert!(svc.begin_mic_target(gen_51, 52));
     svc.preserve_mic_monitor_peak(&mut snap_52);
-    svc.stop();
     assert_eq!(snap_52.mic_peak.recorder_app, None);
 
+    let gen_52 = svc.configure_mic_monitor_for_test(Some(52));
     let mut snap_52_req = svc.snapshot();
-    svc.set_mic_monitor_with_runtime(rt.handle(), true, Some(52));
-    let (_, gen_52, _, _) = svc.mic_monitor_control();
     assert!(svc.begin_mic_target(gen_52, 52));
     svc.preserve_mic_monitor_peak(&mut snap_52_req);
-    svc.stop();
     assert_eq!(snap_52_req.mic_peak.recorder_app.as_deref(), Some("OBS"));
 }
