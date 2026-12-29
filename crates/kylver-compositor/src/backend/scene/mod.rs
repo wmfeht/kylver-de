@@ -98,6 +98,10 @@ pub(crate) use self::frozen_render::FrozenScreenshot;
 pub(crate) use self::hdr_helpers::window_is_native_hdr;
 pub(crate) use self::hdr_resolve::{output_id_is_hdr, resolve_output_hdr_calibration};
 pub use self::scanout::ScanoutRequest;
+pub(crate) use self::scanout::{
+    OutputCaptureScanoutInput, OutputCaptureScanoutMode, classify_output_capture_scanout_mode,
+    output_has_non_tap_capture_blocker,
+};
 pub(crate) use self::scanout::{non_scanout_occluder_blocker, resolve_scanout_window_opacity};
 pub(crate) use self::targets::has_visible_capture_ui;
 pub use self::types::{
@@ -177,6 +181,7 @@ pub struct StageBSceneHost {
     seen_windows_scratch: HashSet<WindowId>,
     window_ssd_specs_scratch: HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
     active_fades_scratch: HashMap<WindowId, ActiveCrossfadeDraw>,
+    queued_tap_acquire_fd: Option<std::os::fd::OwnedFd>,
 }
 
 impl StageBSceneHost {
@@ -247,7 +252,23 @@ impl StageBSceneHost {
             seen_windows_scratch: HashSet::new(),
             window_ssd_specs_scratch: HashMap::new(),
             active_fades_scratch: HashMap::new(),
+            queued_tap_acquire_fd: None,
         })
+    }
+
+    pub(crate) fn set_pending_tap_acquire_fd(&mut self, fd: Option<std::os::fd::OwnedFd>) {
+        self.queued_tap_acquire_fd = fd;
+    }
+
+    pub(crate) fn dup_pending_tap_acquire_fd(&self) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::AsFd as _;
+        self.queued_tap_acquire_fd
+            .as_ref()
+            .and_then(|fd| smithay::reexports::rustix::io::fcntl_dupfd_cloexec(fd.as_fd(), 0).ok())
+    }
+
+    pub(crate) fn take_pending_tap_acquire_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.queued_tap_acquire_fd.take()
     }
 
     #[must_use]
@@ -436,6 +457,7 @@ impl StageBSceneHost {
         self.hdr_output_pass = None;
         self.frozen_outputs.clear();
         self.frozen_hdr_outputs.clear();
+        self.queued_tap_acquire_fd = None;
 
         panel_host.handle_gpu_reset()?;
         self.compositor.reset_for_gpu_lost(panel_host.context())?;

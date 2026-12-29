@@ -123,6 +123,8 @@ struct PreparedPrimaryScanout {
     held_buffer: Option<RendererBuffer>,
     acquire_fence: Option<OwnedFd>,
     primary_transform_plan: PlaneTransformPlan,
+    dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+    tap_meta: super::direct_scanout_tap::DirectScanoutTapMeta,
 }
 
 struct PreparedOverlayPlanes {
@@ -136,7 +138,7 @@ pub(super) fn try_direct_scanout_frame_for_slot(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     req: DirectScanoutRequest<'_>,
-) -> Result<(), DirectScanoutFallbackReason> {
+) -> Result<bool, DirectScanoutFallbackReason> {
     if !req.overlays.is_empty() && slot.surface_is_legacy() {
         return Err(DirectScanoutFallbackReason::ObstructedByOverlay(
             OverlayBlockerKind::HudOrOsd,
@@ -144,6 +146,14 @@ pub(super) fn try_direct_scanout_frame_for_slot(
     }
 
     let primary = prepare_primary_scanout(rt, slot, &req)?;
+    let prepared_tap = super::direct_scanout_tap::prepare_direct_scanout_capture_tap(
+        rt,
+        slot,
+        primary.tap_meta.clone(),
+        &primary.dmabuf,
+        primary.primary_transform_plan.kms_transform,
+        primary.acquire_fence.as_ref(),
+    )?;
     let overlays = prepare_direct_scanout_overlays(rt, slot, req.overlays)?;
     let cursor_was_active = slot.hw_cursor.is_active();
     let vrr_commit = prepare_slot_vrr_for_commit(slot, req.desired_vrr);
@@ -193,9 +203,14 @@ pub(super) fn try_direct_scanout_frame_for_slot(
             assigned_overlay_handles: overlays.assigned_overlay_handles,
             queued_overlay_dones: overlays.queued_overlay_dones,
             was_async_flip,
+            tap_meta: primary.tap_meta,
         },
     );
-    Ok(())
+    if let Some(tap) = prepared_tap {
+        let _ = super::direct_scanout_tap::submit_direct_scanout_capture_tap(rt, slot, tap);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn prepare_primary_scanout(
@@ -223,10 +238,38 @@ fn prepare_primary_scanout(
     let (wl_buffer, held_buffer) = extract_committed_wayland_buffer(&wl_surface)
         .ok_or(DirectScanoutFallbackReason::NoCandidate)?;
     let dmabuf = get_dmabuf(&wl_buffer)
-        .map_err(|_| DirectScanoutFallbackReason::UnsupportedFormatOrModifier)?;
+        .map_err(|_| DirectScanoutFallbackReason::UnsupportedFormatOrModifier)?
+        .clone();
     let acquire_fence =
-        export_direct_scanout_acquire_fence(slot, &wl_surface, dmabuf, req.window_id)?;
+        export_direct_scanout_acquire_fence(slot, &wl_surface, &dmabuf, req.window_id)?;
 
+    let dmabuf_size = {
+        use smithay::backend::allocator::Buffer as _;
+        let sz = dmabuf.size();
+        (
+            u32::try_from(sz.w.max(0)).unwrap_or(0),
+            u32::try_from(sz.h.max(0)).unwrap_or(0),
+        )
+    };
+    let (transfer, primaries, range_limited, source_max_nits) =
+        super::scanout_eval::surface_tap_color_metadata(&wl_surface);
+    let tap_meta = super::direct_scanout_tap::DirectScanoutTapMeta {
+        window_id: req.window_id,
+        buffer_id: req.buffer_id,
+        wl_buffer: wl_buffer.clone(),
+        format: req.format,
+        size: dmabuf_size,
+        source_transform: surface_info.buffer_transform,
+        is_foreign_gpu: super::direct_scanout_tap::is_client_dmabuf_foreign_for_tap(
+            rt, slot, req.format,
+        ),
+        is_implicit_sync: !surface_commit_is_explicit(&wl_surface),
+        transfer,
+        primaries,
+        range_limited,
+        foreign_staging_id: None,
+        source_max_nits,
+    };
     let fb = export_or_get_client_fb(rt, slot.gpu_node, req, wl_buffer)?;
 
     Ok(PreparedPrimaryScanout {
@@ -235,6 +278,8 @@ fn prepare_primary_scanout(
         held_buffer,
         acquire_fence,
         primary_transform_plan,
+        dmabuf,
+        tap_meta,
     })
 }
 
@@ -882,6 +927,7 @@ struct FinalizedDirectScanout {
     assigned_overlay_handles: Vec<plane::Handle>,
     queued_overlay_dones: Vec<(PanelId, u32, u32)>,
     was_async_flip: bool,
+    tap_meta: super::direct_scanout_tap::DirectScanoutTapMeta,
 }
 
 fn finalize_direct_scanout_slot(
@@ -925,17 +971,24 @@ fn finalize_direct_scanout_slot(
             .record_panel(&rt.state, PanelId(overlay.panel_id));
     }
     let receipts = slot.take_receipts(rt);
-    slot.pending_frame = Some(PresentedFrame::new(
-        PresentedBuffer::DirectScanout {
-            _fb: done.fb,
-            _overlay_fbs: done.held_overlay_fbs,
-            _held_buffer: done.held_buffer,
-            release,
-        },
-        feedbacks,
-        std::mem::take(&mut slot.rendered),
-        receipts,
-    ));
+    let rendered = std::mem::take(&mut slot.rendered);
+    super::runtime::replace_slot_pending_frame(
+        slot,
+        PresentedFrame::new(
+            PresentedBuffer::DirectScanout {
+                _fb: done.fb,
+                _overlay_fbs: done.held_overlay_fbs,
+                _held_buffer: done.held_buffer,
+                release,
+                tap_meta: Some(done.tap_meta),
+            },
+            feedbacks,
+            rendered,
+            receipts,
+        ),
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     slot.vblank_pending = true;
     record_direct_scanout_hit(rt, slot);
     slot.last_frame_async_flip = done.was_async_flip;

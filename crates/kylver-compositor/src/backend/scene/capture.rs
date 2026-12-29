@@ -424,8 +424,22 @@ impl StageBSceneHost {
         dst_buffer_id: Option<ClientBufferId>,
         explicit_sync: &mut ExplicitSyncPool,
     ) -> Result<(AsyncDmabufBlitSubmission, bool), GpuError> {
+        let queued_acquire_fd = self.dup_pending_tap_acquire_fd();
         let crop = request.target.crop;
         let tonemap = request.tonemap_params();
+        let take_acquire_waits = |explicit_sync: &mut ExplicitSyncPool,
+                                  fd: Option<std::os::fd::OwnedFd>|
+         -> Result<Vec<kylver_gpu::AcquireSyncHandle>, GpuError> {
+            let Some(fd) = fd else {
+                return Ok(Vec::new());
+            };
+            let handle = explicit_sync.import_acquire_sync_fd(fd)?;
+            Ok(if handle.is_noop() {
+                Vec::new()
+            } else {
+                vec![handle]
+            })
+        };
         let override_wgpu = match source_surface {
             Some(ext) if ext.external_dmabuf.is_some() => {
                 let req = DmabufBlitRequest {
@@ -439,27 +453,36 @@ impl StageBSceneHost {
                 let encoded = self
                     .dmabuf_capture_blitter
                     .encode_dmabuf_blit(request.panel_host.context(), &req)?;
+                let waits = take_acquire_waits(explicit_sync, queued_acquire_fd)?;
                 let sub = submit_dmabuf_blit_async(
                     request.panel_host.context(),
                     explicit_sync,
                     encoded,
-                    Vec::new(),
+                    waits,
                 )?;
                 return Ok((sub, false));
             }
-            other => other.and_then(|src| src.wgpu_texture),
+            other => other.and_then(|src| {
+                src.wgpu_texture
+                    .map(|(tex, fmt, size)| (tex, fmt, size, src.src_swap_rb))
+            }),
         };
         let is_hdr_dst = is_hdr_capture_dmabuf_fourcc(dst.fourcc);
         let candidate_src = override_wgpu.or_else(|| {
             let query = request.reuse_query();
             (!(!is_hdr_dst && request.should_bypass_sdr_window())
                 && can_reuse_rendered_output_for_dmabuf(&query, dst.fourcc))
-            .then(|| request.source_surface().and_then(|s| s.wgpu_texture))
+            .then(|| {
+                request
+                    .source_surface()
+                    .and_then(|s| s.wgpu_texture.map(|(t, f, sz)| (t, f, sz, s.src_swap_rb)))
+            })
             .flatten()
         });
-        if let Some(src) = candidate_src {
+        if let Some((tex, fmt, size, src_swap_rb)) = candidate_src {
             let req = DmabufBlitRequest {
-                source: CaptureSourceSurface::from_wgpu(src.0, src.1, src.2),
+                source: CaptureSourceSurface::from_wgpu(tex, fmt, size)
+                    .with_src_swap_rb(src_swap_rb),
                 crop,
                 dst_buffer_id,
                 dst: *dst,
@@ -471,16 +494,17 @@ impl StageBSceneHost {
                 .encode_dmabuf_blit(request.panel_host.context(), &req)
             {
                 Ok(encoded) => {
+                    let waits = take_acquire_waits(explicit_sync, queued_acquire_fd)?;
                     let sub = submit_dmabuf_blit_async(
                         request.panel_host.context(),
                         explicit_sync,
                         encoded,
-                        Vec::new(),
+                        waits,
                     )?;
                     return Ok((sub, true));
                 }
                 Err(GpuError::DeviceLost) => return Err(GpuError::DeviceLost),
-                Err(_) if !src.0.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) => {}
+                Err(_) if !tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING) => {}
                 Err(err) => return Err(err),
             }
         }

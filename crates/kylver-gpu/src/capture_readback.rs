@@ -806,6 +806,36 @@ pub fn select_capture_blit_plan(
     )))
 }
 
+pub fn select_capture_blit_plan_with_src_swap(
+    src_format: wgpu::TextureFormat,
+    src_usage: wgpu::TextureUsages,
+    dst_format: ClientFormatInfo,
+    dst_supports_copy_dst: bool,
+    dst_supports_render_attachment: bool,
+    src_swap_rb: bool,
+) -> Result<CaptureBlitPlan, GpuError> {
+    let plan = select_capture_blit_plan(
+        src_format,
+        src_usage,
+        dst_format,
+        dst_supports_copy_dst && !src_swap_rb,
+        dst_supports_render_attachment,
+    )?;
+    if src_swap_rb && plan.strategy == CaptureBlitStrategy::DirectCopy {
+        if !can_shader_blit(src_usage, dst_supports_render_attachment) {
+            return Err(GpuError::DmabufImport(format!(
+                "cannot swap RB channels from {src_format:?} (usage {src_usage:?}) into {:?}: shader blit unavailable",
+                dst_format.fourcc_bytes()
+            )));
+        }
+        return Ok(CaptureBlitPlan {
+            strategy: CaptureBlitStrategy::ShaderBlit,
+            ..plan
+        });
+    }
+    Ok(plan)
+}
+
 fn can_shader_blit(usage: wgpu::TextureUsages, renderable: bool) -> bool {
     usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) && renderable
 }
@@ -827,6 +857,7 @@ pub struct CaptureSourceDmabuf<'a> {
 pub struct CaptureSourceSurface<'a> {
     pub wgpu_texture: Option<(&'a wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
     pub external_dmabuf: Option<CaptureSourceDmabuf<'a>>,
+    pub src_swap_rb: bool,
 }
 
 impl<'a> CaptureSourceSurface<'a> {
@@ -839,6 +870,7 @@ impl<'a> CaptureSourceSurface<'a> {
         Self {
             wgpu_texture: Some((texture, format, size)),
             external_dmabuf: None,
+            src_swap_rb: false,
         }
     }
 
@@ -847,7 +879,14 @@ impl<'a> CaptureSourceSurface<'a> {
         Self {
             wgpu_texture: None,
             external_dmabuf: Some(dmabuf),
+            src_swap_rb: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_src_swap_rb(mut self, src_swap_rb: bool) -> Self {
+        self.src_swap_rb = src_swap_rb;
+        self
     }
 }
 
@@ -1092,7 +1131,8 @@ impl DmabufCaptureBlitter {
             ));
         }
 
-        let prefer_copy_dst = prefers_copy_dst(src_format, src_texture.usage(), dst_format);
+        let prefer_copy_dst = !req.source.src_swap_rb
+            && prefers_copy_dst(src_format, src_texture.usage(), dst_format);
         let target_pin = match req.dst_buffer_id {
             Some(buffer_id) => self.target_cache.get_or_import(
                 ctx,
@@ -1124,12 +1164,13 @@ impl DmabufCaptureBlitter {
             )
         })?;
         let target = target_pin.target();
-        let plan = select_capture_blit_plan(
+        let plan = select_capture_blit_plan_with_src_swap(
             src_format,
             src_texture.usage(),
             dst_format,
             target.supports_copy_dst(),
             target.supports_render_attachment(),
+            req.source.src_swap_rb,
         )?;
         validate_target_layout(target, plan)?;
 
@@ -1142,7 +1183,7 @@ impl DmabufCaptureBlitter {
             dst_view: target.view(),
             dst_wgpu_format: dst_format.wgpu_format,
             plan,
-            src_swap_rb: false,
+            src_swap_rb: req.source.src_swap_rb,
             contents: req.contents,
             hdr_tonemap: req.hdr_tonemap,
         };

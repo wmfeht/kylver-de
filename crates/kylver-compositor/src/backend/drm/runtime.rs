@@ -106,6 +106,7 @@ pub(super) enum PresentedBuffer {
         _overlay_fbs: Vec<Arc<GbmFramebuffer>>,
         _held_buffer: Option<RendererBuffer>,
         release: crate::syncobj::DirectScanoutRelease,
+        tap_meta: Option<super::direct_scanout_tap::DirectScanoutTapMeta>,
     },
 }
 
@@ -353,6 +354,7 @@ pub(super) struct DrmOutputSlot {
     pub(super) async_flip_idle_cb: DrmAsyncFlipIdleCbState,
     pub(super) last_direct_scanout_format: Option<ScanoutFormatModifier>,
     pub(super) rejected_async_flip_formats: HashSet<ScanoutFormatModifier>,
+    pub(super) rejected_capture_tap_formats: HashSet<ScanoutFormatModifier>,
     pub(super) scanout_stats: DirectScanoutStats,
     pub(super) direct_scanout_hits: u64,
     pub(super) shader_ctm: Option<ColorTransformMatrix>,
@@ -592,6 +594,60 @@ impl DrmOutputSlot {
             );
         }
         armed
+    }
+}
+
+pub(super) fn retire_presented_frame<D: 'static>(
+    frame: PresentedFrame,
+    loop_handle: &LoopHandle<'static, D>,
+    pending_release_syncs: &mut PendingReleaseSyncQueue,
+) {
+    match frame.buffer {
+        PresentedBuffer::DirectScanout {
+            _fb,
+            _overlay_fbs,
+            _held_buffer,
+            mut release,
+            tap_meta: _,
+        } => {
+            if release.has_capture_fence() {
+                release.retire_deferred(
+                    loop_handle,
+                    pending_release_syncs,
+                    (_fb, _overlay_fbs, _held_buffer),
+                );
+            } else {
+                let _ = release.signal_now();
+            }
+        }
+        PresentedBuffer::CompositedGbm { .. }
+        | PresentedBuffer::CompositedGbmShared { .. }
+        | PresentedBuffer::CompositedRenderZeroCopy { .. }
+        | PresentedBuffer::CompositedDumb { .. } => {}
+    }
+}
+
+pub(super) fn retire_slot_presented_frames<D: 'static>(
+    slot: &mut DrmOutputSlot,
+    loop_handle: &LoopHandle<'static, D>,
+    pending_release_syncs: &mut PendingReleaseSyncQueue,
+) {
+    if let Some(frame) = slot.pending_frame.take() {
+        retire_presented_frame(frame, loop_handle, pending_release_syncs);
+    }
+    if let Some(frame) = slot.current_frame.take() {
+        retire_presented_frame(frame, loop_handle, pending_release_syncs);
+    }
+}
+
+pub(super) fn replace_slot_pending_frame<D: 'static>(
+    slot: &mut DrmOutputSlot,
+    frame: PresentedFrame,
+    loop_handle: &LoopHandle<'static, D>,
+    pending_release_syncs: &mut PendingReleaseSyncQueue,
+) {
+    if let Some(displaced) = slot.pending_frame.replace(frame) {
+        retire_presented_frame(displaced, loop_handle, pending_release_syncs);
     }
 }
 

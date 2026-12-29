@@ -247,6 +247,7 @@ fn fused_routing_respects_planar_compression_scaling_and_external_sources() {
             CaptureSourceSurface {
                 wgpu_texture: None,
                 external_dmabuf: None,
+                src_swap_rb: false,
             }
         };
         DmabufBlitRequest {

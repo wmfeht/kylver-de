@@ -10,6 +10,7 @@ use super::{
 };
 use crate::dpms::OutputPowerState;
 
+#[cfg(test)]
 pub(super) fn clear_frames_and_discard<T>(
     pending_frame: &mut Option<T>,
     current_frame: &mut Option<T>,
@@ -21,19 +22,22 @@ pub(super) fn clear_frames_and_discard<T>(
     discarded
 }
 
-pub(super) fn clear_slot_frames_and_discard_feedbacks(
+pub(super) fn clear_slot_frames_and_discard_feedbacks<D: 'static>(
     pending_frame: &mut Option<PresentedFrame>,
     current_frame: &mut Option<PresentedFrame>,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, D>,
+    pending_release_syncs: &mut crate::syncobj::PendingReleaseSyncQueue,
 ) -> usize {
-    if let Some(frame) = pending_frame.as_mut() {
-        let _ = frame.drain_direct_scanout_release();
+    let discarded = pending_frame
+        .as_mut()
+        .map_or(0, |frame| frame.feedbacks.discard_in_place());
+    if let Some(frame) = pending_frame.take() {
+        super::runtime::retire_presented_frame(frame, loop_handle, pending_release_syncs);
     }
-    if let Some(frame) = current_frame.as_mut() {
-        let _ = frame.drain_direct_scanout_release();
+    if let Some(frame) = current_frame.take() {
+        super::runtime::retire_presented_frame(frame, loop_handle, pending_release_syncs);
     }
-    clear_frames_and_discard(pending_frame, current_frame, |frame| {
-        frame.feedbacks.discard_in_place()
-    })
+    discarded
 }
 
 fn teardown_single_removed_slot(rt: &mut DrmRuntime, gpu_node: DrmNode, mut slot: DrmOutputSlot) {
@@ -46,8 +50,12 @@ fn teardown_single_removed_slot(rt: &mut DrmRuntime, gpu_node: DrmNode, mut slot
         "tearing down output slot after secondary DRM GPU removal"
     );
     let overlay_dones = std::mem::take(&mut slot.pending_overlay_frame_dones);
-    let _ =
-        clear_slot_frames_and_discard_feedbacks(&mut slot.pending_frame, &mut slot.current_frame);
+    let _ = clear_slot_frames_and_discard_feedbacks(
+        &mut slot.pending_frame,
+        &mut slot.current_frame,
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     slot.hw_cursor.release();
     if let Some(gpu) = rt.gpu_active(gpu_node) {
         slot.hdr.destroy_active_blob(&gpu.drm);
