@@ -18,12 +18,16 @@ use smithay::{
 };
 use tracing::{debug, warn};
 
-use super::{frame_callbacks::override_redirect_belongs_to_output, runtime::DrmRuntime};
+use super::{
+    frame_callbacks::override_redirect_belongs_to_output,
+    implicit_sync::{CompositedSyncBatch, extract_implicit_dmabuf_from_states},
+    runtime::DrmRuntime,
+};
 use crate::{
     security_context::accept_sandboxed_client,
     state::{ClientState, KylverState},
     syncobj::{
-        PendingReleaseSyncQueue, SurfaceSyncPoints,
+        PendingReleaseSyncQueue, SurfaceSyncPoints, surface_commit_is_explicit_from_states,
         take_release_point_preserving_acquire_from_states, take_surface_sync_points_from_states,
     },
     xwayland::ManagedWindow,
@@ -142,11 +146,11 @@ fn push_windows_for_output_roots(
     }
 }
 
-pub(super) fn collect_composited_explicit_sync_points_for_output(
+pub(super) fn collect_composited_sync_batch_for_output(
     state: &KylverState,
     output_id: OutputId,
     include_pointer_surfaces: bool,
-) -> Vec<SurfaceSyncPoints> {
+) -> CompositedSyncBatch {
     let mut visited = HashSet::new();
     let mut root_surfaces = Vec::new();
 
@@ -157,7 +161,15 @@ pub(super) fn collect_composited_explicit_sync_points_for_output(
     }
     push_ime_popup_roots(state, output_id, &mut root_surfaces);
 
-    collect_sync_points_from_roots(&root_surfaces, &mut visited)
+    collect_sync_batch_from_roots(&root_surfaces, &mut visited)
+}
+
+pub(super) fn collect_composited_explicit_sync_points_for_output(
+    state: &KylverState,
+    output_id: OutputId,
+    include_pointer_surfaces: bool,
+) -> Vec<SurfaceSyncPoints> {
+    collect_composited_sync_batch_for_output(state, output_id, include_pointer_surfaces).explicit
 }
 
 #[cfg(test)]
@@ -175,31 +187,36 @@ pub(super) fn collect_composited_explicit_sync_points(
     push_override_redirect_roots(state, None, &mut root_surfaces);
     push_pointer_surface_roots(state, &mut root_surfaces);
 
-    collect_sync_points_from_roots(&root_surfaces, &mut visited)
+    collect_sync_batch_from_roots(&root_surfaces, &mut visited).explicit
 }
 
-fn collect_sync_points_from_roots(
+fn collect_sync_batch_from_roots(
     root_surfaces: &[WlSurface],
     visited: &mut HashSet<ObjectId>,
-) -> Vec<SurfaceSyncPoints> {
-    let mut sync_points = Vec::new();
+) -> CompositedSyncBatch {
+    let mut batch = CompositedSyncBatch::default();
     for root in root_surfaces {
         with_surface_tree_downward(
             root,
             (),
             |_, _, ()| TraversalAction::DoChildren(()),
             |surf, states, ()| {
-                if visited.insert(surf.id()) {
-                    let points = take_surface_sync_points_from_states(states);
-                    if !points.is_empty() {
-                        sync_points.push(points);
-                    }
+                if !visited.insert(surf.id()) {
+                    return;
+                }
+                let points = take_surface_sync_points_from_states(states);
+                if !points.is_empty() {
+                    batch.explicit.push(points);
+                } else if !surface_commit_is_explicit_from_states(states)
+                    && let Some(implicit) = extract_implicit_dmabuf_from_states(states)
+                {
+                    batch.implicit.push(implicit);
                 }
             },
             |_, _, ()| true,
         );
     }
-    sync_points
+    batch
 }
 
 pub(super) fn collect_inactive_workspace_explicit_sync_roots_partitioned(

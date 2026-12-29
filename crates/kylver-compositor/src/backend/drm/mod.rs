@@ -30,6 +30,7 @@ mod gpu_lifecycle;
 mod gpu_state;
 mod gpu_telemetry;
 mod hdr;
+mod implicit_sync;
 mod input;
 mod modes;
 mod output_changes;

@@ -87,6 +87,7 @@ impl DirectScanoutRelease {
 struct StoredSurfaceSyncPoints {
     points: SurfaceSyncPoints,
     owns_release: bool,
+    commit_is_explicit: bool,
 }
 
 impl StoredSurfaceSyncPoints {
@@ -106,6 +107,7 @@ impl StoredSurfaceSyncPoints {
 
     fn replace(&mut self, points: SurfaceSyncPoints, owns_release: bool) {
         self.signal_owned_release();
+        self.commit_is_explicit = points.is_explicit();
         self.points = points;
         self.owns_release = owns_release;
     }
@@ -337,6 +339,30 @@ pub fn take_surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
     with_states(surface, take_surface_sync_points_from_states)
 }
 
+#[must_use]
+pub fn surface_commit_is_explicit_from_states(states: &SurfaceData) -> bool {
+    {
+        let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+        let current = cached.current();
+        if current.acquire_point.is_some() && current.release_point.is_some() {
+            return true;
+        }
+    }
+    states
+        .data_map
+        .get::<Mutex<StoredSurfaceSyncPoints>>()
+        .is_some_and(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_is_explicit
+        })
+}
+
+#[must_use]
+pub fn surface_commit_is_explicit(surface: &WlSurface) -> bool {
+    with_states(surface, surface_commit_is_explicit_from_states)
+}
+
 fn signal_superseded(release: Option<DrmSyncPoint>, message: &'static str) {
     if let Some(point) = release
         && let Err(err) = point.signal()
@@ -354,6 +380,7 @@ mod tests {
         let mut stored = StoredSurfaceSyncPoints {
             points: SurfaceSyncPoints::default(),
             owns_release: true,
+            commit_is_explicit: true,
         };
         let (_, was_owned) = stored.take();
         assert!(was_owned);
@@ -361,8 +388,16 @@ mod tests {
             !stored.owns_release,
             "moving release_point out must clear owns_release so next commit never releases early"
         );
+        assert!(
+            stored.commit_is_explicit,
+            "consuming sync points on first paint must remember commit used explicit sync"
+        );
         stored.replace(SurfaceSyncPoints::default(), false);
         assert!(!stored.owns_release);
+        assert!(
+            !stored.commit_is_explicit,
+            "replacing with an implicit commit must clear commit_is_explicit"
+        );
     }
 
     #[test]

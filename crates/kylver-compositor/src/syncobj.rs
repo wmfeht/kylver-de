@@ -2,6 +2,7 @@
 
 mod dmabuf;
 mod dmabuf_feedback;
+mod dmabuf_sync_file;
 mod surface;
 pub use dmabuf::{
     build_vulkan_dmabuf_feedback, default_feedback_fourccs, dmabuf_formats_to_pairs,
@@ -13,8 +14,15 @@ pub use dmabuf_feedback::{
     dmabuf_format_allowed_for_import, is_output_captured_for_feedback,
     plan_secondary_scanout_feedback, revoke_surface_dmabuf_feedback,
 };
+pub use dmabuf_sync_file::{
+    DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_SYNC_READ,
+    DMA_BUF_SYNC_WRITE, DmabufSyncFileExport, export_dmabuf_planes_sync_file,
+    export_dmabuf_sync_file, import_dmabuf_planes_sync_file, import_dmabuf_sync_file,
+    merge_sync_files,
+};
 pub use surface::{
     DirectScanoutRelease, clear_surface_sync_points, snapshot_surface_sync_points,
+    surface_commit_is_explicit, surface_commit_is_explicit_from_states,
     surface_has_unsignaled_acquire_point, surface_sync_points,
     take_release_point_preserving_acquire_from_states, take_surface_sync_points,
     take_surface_sync_points_from_states,
