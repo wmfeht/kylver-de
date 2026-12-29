@@ -50,6 +50,7 @@ mod displays;
 mod extensions;
 mod fields;
 mod hdr;
+mod keybind_search;
 mod keyboard;
 mod launcher;
 mod navigation;
@@ -140,6 +141,7 @@ pub(crate) struct NavState {
     pub(crate) collapsed_extension_search: Option<u64>,
     pub(crate) collapsed_layout_search: Option<u64>,
     pub(crate) keybind_search: KeybindSearchState,
+    pub(crate) keybind_query: TextEdit,
 }
 
 impl PageScrollState {

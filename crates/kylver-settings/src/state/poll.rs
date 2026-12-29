@@ -45,6 +45,7 @@ impl SettingsState {
 
     fn query_focused(&self) -> bool {
         self.search_query.focused
+            || self.nav.keybind_query.focused
             || self.theme_query.focused
             || self.hdr_windows_query.focused
             || self.font_picker_sans.query_focused()

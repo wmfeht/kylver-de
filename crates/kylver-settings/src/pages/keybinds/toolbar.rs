@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::{DEFAULT_RESIZE_STEP_PX, KeybindCategory, MAX_RESIZE_STEP_PX};
-use rune::{Color, Cursor, El, KeyEvent, Spring, Transition, Tx, col, row, text};
+use rune::{Color, Cursor, El, Key, KeyEvent, Spring, Transition, Tx, col, row, text, text_input};
 
 use super::{
     LOCKSCREEN_KEYS_META, LOCKSCREEN_ROW_KEY, NUMBERED_WORKSPACES_META,
@@ -14,13 +14,15 @@ use super::{
     make_view_filter, workflow_script,
 };
 use crate::controls::{
-    composite_srgb_over, control_border, icon_button, mono_font, readable_body_ink,
+    compact_font, composite_srgb_over, control_border, icon_button, mono_font, readable_body_ink,
     readable_body_ink_for_fills, segmented_toggles_owned, small_medium_font,
 };
 use crate::search::SearchQuery;
 use crate::shortcut_conflicts::format_display_chord;
 use crate::state::{KeybindFilter, SettingsState};
 
+pub const KEYBIND_SEARCH_KEY: &str = "keybinds-search";
+const KEYBIND_SEARCH_WIDTH: f32 = 200.0;
 const JUMP_ROW_COLUMNS: usize = 4;
 const JUMP_CHECK_SLOT: f32 = 13.0;
 const FIRST_HEADING_SCROLL_OFFSET: f32 = 24.0;
@@ -178,7 +180,8 @@ pub fn toolbar_bar(state: &SettingsState) -> Option<El> {
 pub fn toolbar_bar_for(state: &SettingsState, compact_pad: bool, wide_jumps: bool) -> Option<El> {
     let look = &state.look;
     let query = SearchQuery::parse(&state.search_query.text);
-    let view_filter = make_view_filter(state, &query);
+    let local_query = SearchQuery::parse(&state.keybind_query().text);
+    let view_filter = make_view_filter(state, &query, &local_query);
     if !view_filter.has_active_list_filter() && !has_visible_entries(state, &view_filter) {
         return None;
     }
@@ -252,6 +255,15 @@ fn toolbar(state: &SettingsState, look: &KylverLook, ctx: &ToolbarContext) -> El
         ],
     );
 
+    let controls_right = row()
+        .min_w(0.0)
+        .max_w_full()
+        .flex_wrap()
+        .gaps(8.0, 10.0)
+        .items_center()
+        .child(keybind_search_field(state, look))
+        .child(search_capture_control(state, look));
+
     let filter_row = row()
         .w_full()
         .min_w(0.0)
@@ -260,7 +272,7 @@ fn toolbar(state: &SettingsState, look: &KylverLook, ctx: &ToolbarContext) -> El
         .gaps(8.0, 10.0)
         .items_center()
         .child(filter_strip)
-        .child(search_capture_control(state, look));
+        .child(controls_right);
 
     let mut container = col()
         .key("keybinds-toolbar")
@@ -273,6 +285,77 @@ fn toolbar(state: &SettingsState, look: &KylverLook, ctx: &ToolbarContext) -> El
         container = container.child(category_jump_row(look, ctx));
     }
     container
+}
+
+fn keybind_search_clear_button(look: &KylverLook) -> El {
+    let c = &look.kit.c;
+    row()
+        .key("keybinds-search-clear")
+        .role("button")
+        .label("Clear keybind search")
+        .size(24.0, 24.0)
+        .center()
+        .radius(look.round(5.0))
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .hover(c.hover)
+        .press(c.pressed)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(|s: &mut SettingsState, tx: &mut Tx| s.clear_keybind_search(tx))
+        .child(look.icon_el(IconName::Close, 12.0, c.icon_muted))
+}
+
+fn keybind_search_field(state: &SettingsState, look: &KylverLook) -> El {
+    let kit = &look.kit;
+    let c = &kit.c;
+    let edit = state.keybind_query();
+    let placeholder_ink = readable_body_ink(look, c.bg_base, look.fill.muted, c.text_muted);
+    let input = text_input(edit, compact_font(look))
+        .single_line()
+        .key(KEYBIND_SEARCH_KEY)
+        .label("Search keybinds")
+        .placeholder("Search keybinds", placeholder_ink)
+        .color(c.text_base)
+        .caret(c.text_accent, kit.selection())
+        .spellcheck(false)
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .on_edit(|s: &mut SettingsState| s.keybind_query_mut())
+        .on_input_change(|s: &mut SettingsState, _tx: &mut Tx| s.reset_keybind_jump())
+        .on_input_key(|s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape && !s.keybind_query().text.is_empty() {
+                s.clear_keybind_search(tx);
+                return true;
+            }
+            false
+        });
+
+    let mut box_el = row()
+        .key("keybinds-search-box")
+        .w(KEYBIND_SEARCH_WIDTH)
+        .max_w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .items_center()
+        .radius(look.round(8.0))
+        .fill(look.fill.muted)
+        .border(
+            1.0,
+            if edit.focused {
+                c.border_focus
+            } else {
+                control_border(look)
+            },
+        )
+        .child(look.icon_el(IconName::Search, 14.0, c.icon_muted))
+        .child(input);
+    if !edit.text.is_empty() {
+        box_el = box_el.child(keybind_search_clear_button(look));
+    }
+    box_el
 }
 
 fn capture_button_label(recording: bool, active_chord: Option<&str>) -> String {
