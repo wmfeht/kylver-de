@@ -91,6 +91,11 @@ impl CaptureClientState {
         let Some(constraints) = session.constraints.as_ref() else {
             return;
         };
+        if session.external_buffers {
+            let (width, height) = (constraints.width, constraints.height);
+            session.in_flight = submit_external_frame(session_id, session, width, height, qh);
+            return;
+        }
         let Some(pool) =
             constraints.content_pool(&mut session.pool, session.preferred_format, session_id)
         else {
@@ -129,6 +134,77 @@ impl CaptureClientState {
             qh,
         };
         cursor.in_flight = request.submit(pool).ok();
+    }
+}
+
+fn submit_external_frame(
+    session_id: u64,
+    session: &mut ContinuousCaptureSession,
+    expected_width: u32,
+    expected_height: u32,
+    qh: &QueueHandle<CaptureClientState>,
+) -> Option<InFlightFrame> {
+    while let Some((pool_generation, slot_id)) = session.leased_queue.pop_front() {
+        if pool_generation != session.external_pool_generation {
+            session.return_slot_unused(pool_generation, slot_id, false);
+            continue;
+        }
+        let Some(wl_buffer) = session.external_slots.get(slot_id) else {
+            session.return_slot_unused(pool_generation, slot_id, false);
+            continue;
+        };
+        let Some(meta) = session.external_slot_meta.get(&slot_id).copied() else {
+            session.return_slot_unused(pool_generation, slot_id, false);
+            continue;
+        };
+        if meta.width != expected_width || meta.height != expected_height {
+            session.return_slot_unused(pool_generation, slot_id, false);
+            continue;
+        }
+        let frame = session
+            .session
+            .create_frame(qh, FrameDispatchKey::Continuous(session_id));
+        frame.attach_buffer(wl_buffer);
+        emit_slot_damage_buffer(
+            &frame,
+            session.slot_damage.get(&slot_id),
+            meta.width,
+            meta.height,
+        );
+        frame.capture();
+        return Some(InFlightFrame {
+            proxy: frame,
+            slot: InFlightSlot::External {
+                pool_generation,
+                slot_id,
+            },
+            transform: wl_output::Transform::Normal,
+            damage: Vec::new(),
+            presentation_time_ns: None,
+        });
+    }
+    None
+}
+
+fn emit_slot_damage_buffer(
+    frame: &ExtImageCopyCaptureFrameV1,
+    slot_damage: Option<&SlotDamage>,
+    width: u32,
+    height: u32,
+) {
+    match slot_damage {
+        None | Some(SlotDamage::UnknownFull) => {
+            let w = i32::try_from(width).unwrap_or(i32::MAX);
+            let h = i32::try_from(height).unwrap_or(i32::MAX);
+            frame.damage_buffer(0, 0, w, h);
+        }
+        Some(SlotDamage::Rects(rects)) => {
+            for rect in rects {
+                if rect.width > 0 && rect.height > 0 {
+                    frame.damage_buffer(rect.x, rect.y, rect.width, rect.height);
+                }
+            }
+        }
     }
 }
 
@@ -199,7 +275,7 @@ impl FrameRequest<'_> {
         frame.capture();
         Ok(InFlightFrame {
             proxy: frame,
-            slot_index,
+            slot: InFlightSlot::Pool(slot_index),
             transform: wl_output::Transform::Normal,
             damage: Vec::new(),
             presentation_time_ns: None,

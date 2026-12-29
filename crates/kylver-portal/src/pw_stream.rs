@@ -43,11 +43,15 @@ use tracing::{debug, warn};
 
 use crate::{
     dmabuf_pool::{
-        BufferAllocationKind, DEFAULT_POOL_SLOTS, DRM_FORMAT_MOD_INVALID, DmabufFormatOffer,
-        PixelFormat, PoolError, compute_frame_geometry, intersect_modifiers,
+        BufferAllocationKind, DEFAULT_POOL_SLOTS, DRM_FORMAT_MOD_INVALID, DmabufAllocatorBackend,
+        DmabufFormatOffer, GbmAllocator, PixelFormat, PoolError, compute_frame_geometry,
+        intersect_modifiers,
     },
     wayland_capture::{CursorMode, CursorState, DamageRect},
 };
+
+pub use ffi::{parse_pipewire_version, pipewire_library_version, pipewire_supports_sync_timeline};
+pub use slots::{MAX_OUTSTANDING_LEASES, PwBufferExport};
 
 pub const MAX_DAMAGE_RECTS: usize = 16;
 
@@ -60,7 +64,7 @@ pub const CURSOR_MAX_HEIGHT: u32 = 128;
 pub const PW_ID_INVALID: u32 = u32::MAX;
 
 pub const STREAM_CONNECT_FLAGS: StreamFlags =
-    StreamFlags::from_bits_truncate(StreamFlags::DRIVER.bits() | StreamFlags::MAP_BUFFERS.bits());
+    StreamFlags::from_bits_truncate(StreamFlags::DRIVER.bits() | StreamFlags::ALLOC_BUFFERS.bits());
 
 #[must_use]
 pub const fn stream_flags_support_dmabuf(flags: StreamFlags) -> bool {
@@ -223,6 +227,7 @@ pub struct StreamConfig {
     pub height: u32,
     pub max_refresh_hz: u32,
     pub cursor_mode: CursorMode,
+    pub dmabuf_device: Option<u64>,
     pub dmabuf_formats: Vec<DmabufFormatOffer>,
     pub shm_formats: Vec<PixelFormat>,
 }
@@ -410,10 +415,38 @@ struct VideoOffer {
     fr_props: [Property; 2],
 }
 
+fn colorimetry_properties(pixel_fmt: PixelFormat) -> [Property; 3] {
+    let (transfer, primaries) = if pixel_fmt.is_hdr() {
+        (
+            ffi::SPA_VIDEO_TRANSFER_SMPTE2084,
+            ffi::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
+        )
+    } else {
+        (
+            spa_sys::SPA_VIDEO_TRANSFER_SRGB,
+            spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+        )
+    };
+    [
+        Property::new(
+            FormatProperties::VideoColorRange.as_raw(),
+            Value::Id(Id(spa_sys::SPA_VIDEO_COLOR_RANGE_0_255)),
+        ),
+        Property::new(
+            FormatProperties::VideoTransferFunction.as_raw(),
+            Value::Id(Id(transfer)),
+        ),
+        Property::new(
+            FormatProperties::VideoColorPrimaries.as_raw(),
+            Value::Id(Id(primaries)),
+        ),
+    ]
+}
+
 impl VideoOffer {
     fn dmabuf(
         &self,
-        spa_fmt: VideoFormat,
+        pixel_fmt: PixelFormat,
         modifiers: &[u64],
         allow_dont_fixate: bool,
     ) -> Result<Vec<u8>, PwError> {
@@ -441,6 +474,7 @@ impl VideoOffer {
             )))
         };
 
+        let colorimetry = colorimetry_properties(pixel_fmt);
         let obj = Object {
             type_: SpaTypes::ObjectParamFormat.as_raw(),
             id: ParamType::EnumFormat.as_raw(),
@@ -455,7 +489,7 @@ impl VideoOffer {
                 ),
                 Property::new(
                     FormatProperties::VideoFormat.as_raw(),
-                    Value::Id(Id(spa_fmt.as_raw())),
+                    Value::Id(Id(pixel_fmt.to_spa_video_format().as_raw())),
                 ),
                 Property {
                     key: FormatProperties::VideoModifier.as_raw(),
@@ -466,6 +500,9 @@ impl VideoOffer {
                     FormatProperties::VideoSize.as_raw(),
                     Value::Rectangle(self.size),
                 ),
+                colorimetry[0].clone(),
+                colorimetry[1].clone(),
+                colorimetry[2].clone(),
                 self.fr_props[0].clone(),
                 self.fr_props[1].clone(),
             ],
@@ -474,16 +511,19 @@ impl VideoOffer {
     }
 
     fn shm(&self, shm_formats_cfg: &[PixelFormat]) -> Result<Vec<u8>, PwError> {
-        let shm_formats: Vec<VideoFormat> = if shm_formats_cfg.is_empty() {
+        let mut unique = Vec::new();
+        for &fmt in shm_formats_cfg {
+            if !fmt.is_packed_rgb8() {
+                continue;
+            }
+            let spa_fmt = fmt.to_spa_video_format();
+            if !unique.contains(&spa_fmt) {
+                unique.push(spa_fmt);
+            }
+        }
+        let shm_formats = if unique.is_empty() {
             vec![VideoFormat::BGRx, VideoFormat::BGRA, VideoFormat::RGBA]
         } else {
-            let mut unique = Vec::new();
-            for &fmt in shm_formats_cfg {
-                let spa_fmt = fmt.to_spa_video_format();
-                if !unique.contains(&spa_fmt) {
-                    unique.push(spa_fmt);
-                }
-            }
             unique
         };
 
@@ -499,6 +539,7 @@ impl VideoOffer {
             )))
         };
 
+        let colorimetry = colorimetry_properties(PixelFormat::Xrgb8888);
         let shm_obj = Object {
             type_: SpaTypes::ObjectParamFormat.as_raw(),
             id: ParamType::EnumFormat.as_raw(),
@@ -516,24 +557,36 @@ impl VideoOffer {
                     FormatProperties::VideoSize.as_raw(),
                     Value::Rectangle(self.size),
                 ),
-                Property::new(
-                    FormatProperties::VideoColorRange.as_raw(),
-                    Value::Id(Id(spa_sys::SPA_VIDEO_COLOR_RANGE_0_255)),
-                ),
-                Property::new(
-                    FormatProperties::VideoTransferFunction.as_raw(),
-                    Value::Id(Id(spa_sys::SPA_VIDEO_TRANSFER_SRGB)),
-                ),
-                Property::new(
-                    FormatProperties::VideoColorPrimaries.as_raw(),
-                    Value::Id(Id(spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709)),
-                ),
+                colorimetry[0].clone(),
+                colorimetry[1].clone(),
+                colorimetry[2].clone(),
                 self.fr_props[0].clone(),
                 self.fr_props[1].clone(),
             ],
         };
         serialize_pod_object(&shm_obj)
     }
+}
+
+fn ordered_dmabuf_offers(offers: &[DmabufFormatOffer]) -> Vec<(PixelFormat, &[u64])> {
+    let mut sdr = Vec::new();
+    let mut seen_sdr = Vec::new();
+    for offer in offers {
+        let Some(fmt) = PixelFormat::from_fourcc(offer.fourcc) else {
+            continue;
+        };
+        if !fmt.is_hdr() && !seen_sdr.contains(&fmt) {
+            seen_sdr.push(fmt);
+            sdr.push((fmt, offer.modifiers.as_slice()));
+        }
+    }
+    for hdr_fmt in PixelFormat::HDR_PREFERRED_ORDER {
+        let fourcc = hdr_fmt.to_fourcc();
+        if let Some(offer) = offers.iter().find(|o| o.fourcc == fourcc) {
+            sdr.push((hdr_fmt, offer.modifiers.as_slice()));
+        }
+    }
+    sdr
 }
 
 pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwError> {
@@ -555,12 +608,8 @@ pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwErr
     };
     let mut pods = Vec::new();
 
-    for offer in &cfg.dmabuf_formats {
-        let Some(pixel_fmt) = PixelFormat::from_fourcc(offer.fourcc) else {
-            continue;
-        };
-        let spa_fmt = pixel_fmt.to_spa_video_format();
-        pods.push(video.dmabuf(spa_fmt, &offer.modifiers, true)?);
+    for (pixel_fmt, modifiers) in ordered_dmabuf_offers(&cfg.dmabuf_formats) {
+        pods.push(video.dmabuf(pixel_fmt, modifiers, true)?);
     }
 
     pods.push(video.shm(&cfg.shm_formats)?);
@@ -588,6 +637,40 @@ pub enum FormatNegotiationAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbedModifierCache {
+    format: PixelFormat,
+    width: u32,
+    height: u32,
+    modifier: u64,
+    plane_count: usize,
+}
+
+fn allows_implicit_modifier(modifiers: &[u64]) -> bool {
+    modifiers.is_empty() || modifiers.contains(&DRM_FORMAT_MOD_INVALID)
+}
+
+#[must_use]
+pub fn candidate_modifiers_for_probe(offer_mods: &[u64], negotiated_mods: &[u64]) -> Vec<u64> {
+    let mut candidates = intersect_modifiers(offer_mods, negotiated_mods);
+    if allows_implicit_modifier(offer_mods)
+        && allows_implicit_modifier(negotiated_mods)
+        && !candidates.contains(&DRM_FORMAT_MOD_INVALID)
+    {
+        candidates.push(DRM_FORMAT_MOD_INVALID);
+    }
+    candidates
+}
+
+#[must_use]
+pub const fn min_buffers_for_cursor_mode(cursor_mode: CursorMode) -> i32 {
+    if matches!(cursor_mode, CursorMode::Metadata) {
+        3
+    } else {
+        2
+    }
+}
+
 pub fn resolve_format_negotiation(
     cfg: &StreamConfig,
     parsed: &ParsedVideoFormat,
@@ -605,20 +688,211 @@ pub fn resolve_format_negotiation(
         _ => (false, BufferAllocationKind::MemFd),
     };
 
-    let mut param_pods = Vec::new();
-    param_pods.push(build_param_buffers_pod(
-        parsed.width,
-        parsed.height,
-        parsed.format,
-        is_dmabuf,
-        slot_count,
-    )?);
-    param_pods.extend(build_param_meta_pods(cfg.cursor_mode)?);
+    let param_pods = build_announce_param_pods(cfg, parsed, is_dmabuf, slot_count, 1, false)?;
 
     Ok(FormatNegotiationAction::AnnounceBuffers {
         allocation,
         param_pods,
     })
+}
+
+fn resolve_format_negotiation_with_backend(
+    cfg: &StreamConfig,
+    parsed: &ParsedVideoFormat,
+    stream_flags: StreamFlags,
+    slot_count: i32,
+    include_sync_timeline: bool,
+    cached_probe: Option<ProbedModifierCache>,
+    allocator: &mut dyn DmabufAllocatorBackend,
+) -> Result<(FormatNegotiationAction, Option<ProbedModifierCache>), PwError> {
+    let allow_dmabuf = stream_flags_support_dmabuf(stream_flags);
+    if parsed.modifier_fixation_required {
+        return fixate_offer_with_probe(cfg, parsed, allow_dmabuf, allocator);
+    }
+
+    let Some(modifier) = parsed.modifier.filter(|_| allow_dmabuf) else {
+        let param_pods =
+            build_announce_param_pods(cfg, parsed, false, slot_count, 1, include_sync_timeline)?;
+        return Ok((
+            FormatNegotiationAction::AnnounceBuffers {
+                allocation: BufferAllocationKind::MemFd,
+                param_pods,
+            },
+            None,
+        ));
+    };
+
+    let probed = match cached_probe.filter(|c| {
+        c.format == parsed.format
+            && c.width == parsed.width
+            && c.height == parsed.height
+            && c.modifier == modifier
+    }) {
+        Some(hit) => hit,
+        None => {
+            match allocator.probe_modifier(parsed.width, parsed.height, parsed.format, &[modifier])
+            {
+                Ok((actual_modifier, plane_count)) => ProbedModifierCache {
+                    format: parsed.format,
+                    width: parsed.width,
+                    height: parsed.height,
+                    modifier: actual_modifier,
+                    plane_count: plane_count.max(1),
+                },
+                Err(err) => {
+                    debug!(
+                        format = ?parsed.format,
+                        modifier,
+                        error = %err,
+                        "GBM modifier probe failed on finalized format; falling back to MemFd"
+                    );
+                    let shm_pod = build_shm_fallback_pod(cfg, parsed.width, parsed.height)?;
+                    return Ok((
+                        FormatNegotiationAction::UpdateEnumFormat {
+                            chosen_modifier: None,
+                            format_pods: vec![shm_pod],
+                        },
+                        None,
+                    ));
+                }
+            }
+        }
+    };
+
+    let param_pods = build_announce_param_pods(
+        cfg,
+        parsed,
+        true,
+        slot_count,
+        probed.plane_count,
+        include_sync_timeline,
+    )?;
+    Ok((
+        FormatNegotiationAction::AnnounceBuffers {
+            allocation: BufferAllocationKind::Dmabuf {
+                modifier: probed.modifier,
+            },
+            param_pods,
+        },
+        Some(probed),
+    ))
+}
+
+fn build_announce_param_pods(
+    cfg: &StreamConfig,
+    parsed: &ParsedVideoFormat,
+    is_dmabuf: bool,
+    slot_count: i32,
+    blocks: usize,
+    include_sync_timeline: bool,
+) -> Result<Vec<Vec<u8>>, PwError> {
+    let min_buffers = min_buffers_for_cursor_mode(cfg.cursor_mode);
+    let mut param_pods = Vec::new();
+    param_pods.push(build_param_buffers_pod_with_layout(
+        parsed.width,
+        parsed.height,
+        parsed.format,
+        is_dmabuf,
+        slot_count,
+        blocks,
+        min_buffers,
+    )?);
+    param_pods.extend(build_param_meta_pods_with_sync(
+        cfg.cursor_mode,
+        include_sync_timeline,
+    )?);
+    Ok(param_pods)
+}
+
+fn build_shm_fallback_pod(cfg: &StreamConfig, width: u32, height: u32) -> Result<Vec<u8>, PwError> {
+    if width == 0 || height == 0 {
+        return Err(PwError::Pool(PoolError::InvalidGeometry {
+            width,
+            height,
+            reason: "fixated format dimensions must be non-zero",
+        }));
+    }
+    let video = VideoOffer {
+        size: Rectangle { width, height },
+        fr_props: framerate_properties(cfg.effective_max_refresh_hz()),
+    };
+    video.shm(&cfg.shm_formats)
+}
+
+fn fixate_offer_with_probe(
+    cfg: &StreamConfig,
+    parsed: &ParsedVideoFormat,
+    allow_dmabuf: bool,
+    allocator: &mut dyn DmabufAllocatorBackend,
+) -> Result<(FormatNegotiationAction, Option<ProbedModifierCache>), PwError> {
+    let shm_pod = build_shm_fallback_pod(cfg, parsed.width, parsed.height)?;
+    if !allow_dmabuf {
+        return Ok((
+            FormatNegotiationAction::UpdateEnumFormat {
+                chosen_modifier: None,
+                format_pods: vec![shm_pod],
+            },
+            None,
+        ));
+    }
+
+    let fourcc = parsed.format.to_fourcc();
+    let candidates = cfg
+        .dmabuf_formats
+        .iter()
+        .find(|offer| offer.fourcc == fourcc)
+        .map(|offer| candidate_modifiers_for_probe(&offer.modifiers, &parsed.modifiers))
+        .unwrap_or_default();
+
+    let probe_result = (!candidates.is_empty())
+        .then(|| allocator.probe_modifier(parsed.width, parsed.height, parsed.format, &candidates));
+
+    match probe_result {
+        Some(Ok((chosen_modifier, plane_count))) => {
+            let video = VideoOffer {
+                size: Rectangle {
+                    width: parsed.width,
+                    height: parsed.height,
+                },
+                fr_props: framerate_properties(cfg.effective_max_refresh_hz()),
+            };
+            let dmabuf_pod = video.dmabuf(parsed.format, &[chosen_modifier], false)?;
+            Ok((
+                FormatNegotiationAction::UpdateEnumFormat {
+                    chosen_modifier: Some(chosen_modifier),
+                    format_pods: vec![dmabuf_pod, shm_pod],
+                },
+                Some(ProbedModifierCache {
+                    format: parsed.format,
+                    width: parsed.width,
+                    height: parsed.height,
+                    modifier: chosen_modifier,
+                    plane_count: plane_count.max(1),
+                }),
+            ))
+        }
+        Some(Err(err)) => {
+            debug!(
+                format = ?parsed.format,
+                error = %err,
+                "GBM modifier probe failed during fixation; falling back to MemFd"
+            );
+            Ok((
+                FormatNegotiationAction::UpdateEnumFormat {
+                    chosen_modifier: None,
+                    format_pods: vec![shm_pod],
+                },
+                None,
+            ))
+        }
+        None => Ok((
+            FormatNegotiationAction::UpdateEnumFormat {
+                chosen_modifier: None,
+                format_pods: vec![shm_pod],
+            },
+            None,
+        )),
+    }
 }
 
 fn fixate_offer(
@@ -633,22 +907,7 @@ fn fixate_offer(
             format_pods,
         });
     }
-    if parsed.width == 0 || parsed.height == 0 {
-        return Err(PwError::Pool(PoolError::InvalidGeometry {
-            width: parsed.width,
-            height: parsed.height,
-            reason: "fixated format dimensions must be non-zero",
-        }));
-    }
-    let size = Rectangle {
-        width: parsed.width,
-        height: parsed.height,
-    };
-    let video = VideoOffer {
-        size,
-        fr_props: framerate_properties(cfg.effective_max_refresh_hz()),
-    };
-    let shm_pod = video.shm(&cfg.shm_formats)?;
+    let shm_pod = build_shm_fallback_pod(cfg, parsed.width, parsed.height)?;
     Ok(FormatNegotiationAction::UpdateEnumFormat {
         chosen_modifier: None,
         format_pods: vec![shm_pod],
@@ -659,20 +918,12 @@ pub fn build_fixated_format_pods(
     cfg: &StreamConfig,
     negotiated: &ParsedVideoFormat,
 ) -> Result<(Option<u64>, Vec<Vec<u8>>), PwError> {
-    if negotiated.width == 0 || negotiated.height == 0 {
-        return Err(PwError::Pool(PoolError::InvalidGeometry {
+    let shm_pod = build_shm_fallback_pod(cfg, negotiated.width, negotiated.height)?;
+    let video = VideoOffer {
+        size: Rectangle {
             width: negotiated.width,
             height: negotiated.height,
-            reason: "fixated format dimensions must be non-zero",
-        }));
-    }
-
-    let size = Rectangle {
-        width: negotiated.width,
-        height: negotiated.height,
-    };
-    let video = VideoOffer {
-        size,
+        },
         fr_props: framerate_properties(cfg.effective_max_refresh_hz()),
     };
     let fourcc = negotiated.format.to_fourcc();
@@ -689,9 +940,9 @@ pub fn build_fixated_format_pods(
 
     let mut pods = Vec::with_capacity(2);
     if let Some(modifier) = chosen_modifier {
-        pods.push(video.dmabuf(negotiated.format.to_spa_video_format(), &[modifier], false)?);
+        pods.push(video.dmabuf(negotiated.format, &[modifier], false)?);
     }
-    pods.push(video.shm(&cfg.shm_formats)?);
+    pods.push(shm_pod);
 
     Ok((chosen_modifier, pods))
 }
@@ -706,12 +957,27 @@ pub fn build_param_buffers_pod(
     is_dmabuf: bool,
     slot_count: i32,
 ) -> Result<Vec<u8>, PwError> {
+    build_param_buffers_pod_with_layout(width, height, format, is_dmabuf, slot_count, 1, 2)
+}
+
+pub fn build_param_buffers_pod_with_layout(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    is_dmabuf: bool,
+    slot_count: i32,
+    blocks: usize,
+    min_buffers: i32,
+) -> Result<Vec<u8>, PwError> {
     let geom = compute_frame_geometry(width, height, format)?;
-    let default_buffers = slot_count.clamp(2, 8);
+    let min_clamped = min_buffers.clamp(2, 8);
+    let default_buffers = slot_count.clamp(min_clamped, 8);
+    let blocks_i32 =
+        i32::try_from(blocks.clamp(1, crate::dmabuf_pool::MAX_DMABUF_PLANES)).unwrap_or(1);
     let data_type_mask: i32 = if is_dmabuf {
         1_i32 << DataType::DmaBuf.as_raw()
     } else {
-        (1_i32 << DataType::MemFd.as_raw()) | (1_i32 << DataType::MemPtr.as_raw())
+        1_i32 << DataType::MemFd.as_raw()
     };
 
     let obj = Object {
@@ -724,12 +990,12 @@ pub fn build_param_buffers_pod(
                     ChoiceFlags::empty(),
                     ChoiceEnum::Range {
                         default: default_buffers,
-                        min: 2,
+                        min: min_clamped,
                         max: 8,
                     },
                 ))),
             ),
-            Property::new(spa_sys::SPA_PARAM_BUFFERS_blocks, Value::Int(1)),
+            Property::new(spa_sys::SPA_PARAM_BUFFERS_blocks, Value::Int(blocks_i32)),
             Property::new(
                 spa_sys::SPA_PARAM_BUFFERS_size,
                 Value::Int(geom.byte_size_i32()),
@@ -753,7 +1019,14 @@ pub fn build_param_buffers_pod(
 }
 
 pub fn build_param_meta_pods(cursor_mode: CursorMode) -> Result<Vec<Vec<u8>>, PwError> {
-    let mut pods = Vec::with_capacity(3);
+    build_param_meta_pods_with_sync(cursor_mode, false)
+}
+
+pub fn build_param_meta_pods_with_sync(
+    cursor_mode: CursorMode,
+    include_sync_timeline: bool,
+) -> Result<Vec<Vec<u8>>, PwError> {
+    let mut pods = Vec::with_capacity(4);
 
     let header_size = i32::try_from(size_of::<spa_sys::spa_meta_header>()).unwrap_or(32);
     let header_obj = Object {
@@ -817,11 +1090,30 @@ pub fn build_param_meta_pods(cursor_mode: CursorMode) -> Result<Vec<Vec<u8>>, Pw
         pods.push(serialize_pod_object(&cursor_obj)?);
     }
 
+    if include_sync_timeline {
+        let timeline_size = i32::try_from(size_of::<ffi::SpaMetaSyncTimeline>()).unwrap_or(24);
+        let timeline_obj = Object {
+            type_: SpaTypes::ObjectParamMeta.as_raw(),
+            id: ParamType::Meta.as_raw(),
+            properties: vec![
+                Property::new(
+                    spa_sys::SPA_PARAM_META_type,
+                    Value::Id(Id(ffi::SPA_META_SYNC_TIMELINE)),
+                ),
+                Property::new(spa_sys::SPA_PARAM_META_size, Value::Int(timeline_size)),
+            ],
+        };
+        pods.push(serialize_pod_object(&timeline_obj)?);
+    }
+
     Ok(pods)
 }
 
 #[derive(Debug)]
 pub enum PwFramePayload {
+    Slot {
+        slot_id: u64,
+    },
     MemFd {
         fd: OwnedFd,
         byte_size: usize,
@@ -862,13 +1154,23 @@ pub enum PwCommand {
         stream_id: u64,
         frame: PwVideoFrame,
     },
+    PushCursorUpdate {
+        stream_id: u64,
+        cursor: CursorState,
+    },
+    SlotReturnedUnused {
+        stream_id: u64,
+        pool_generation: u64,
+        slot_id: u64,
+        retry_lease: bool,
+    },
     DestroyStream {
         stream_id: u64,
     },
     Shutdown,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum PwStreamEvent {
     NodeIdAssigned {
         stream_id: u64,
@@ -882,6 +1184,22 @@ pub enum PwStreamEvent {
         stream_id: u64,
         format: ParsedVideoFormat,
         allocation: BufferAllocationKind,
+    },
+    BufferAdded {
+        stream_id: u64,
+        pool_generation: u64,
+        slot_id: u64,
+        buffer: PwBufferExport,
+    },
+    BufferRemoved {
+        stream_id: u64,
+        pool_generation: u64,
+        slot_id: u64,
+    },
+    SlotLeased {
+        stream_id: u64,
+        pool_generation: u64,
+        slot_id: u64,
     },
     FrameConsumed {
         stream_id: u64,
@@ -960,37 +1278,84 @@ impl Drop for PwStreamEngine {
     }
 }
 
+enum StreamAllocator {
+    Gbm(GbmAllocator),
+    #[cfg(test)]
+    Custom(Box<dyn DmabufAllocatorBackend>),
+}
+
+impl StreamAllocator {
+    fn ensure_device(&mut self, dev_t: Option<u64>) -> Result<(), PoolError> {
+        if let (Self::Gbm(gbm), Some(dev_t)) = (self, dev_t) {
+            gbm.set_device(dev_t)?;
+        }
+        Ok(())
+    }
+
+    fn as_backend_mut(&mut self) -> &mut dyn DmabufAllocatorBackend {
+        match self {
+            Self::Gbm(gbm) => gbm,
+            #[cfg(test)]
+            Self::Custom(custom) => custom.as_mut(),
+        }
+    }
+}
+
 struct SharedStreamState {
     stream_id: u64,
     config: StreamConfig,
     lifecycle: StreamStateMachine,
     negotiated: Option<ParsedVideoFormat>,
+    allocation: Option<BufferAllocationKind>,
+    probed_modifier: Option<ProbedModifierCache>,
+    pool_generation: u64,
+    allocator: StreamAllocator,
+    slots: slots::SlotTable,
+    raw_ptrs: HashMap<u64, NonNull<pw_sys::pw_buffer>>,
     seq: u64,
     event_tx: mpsc::UnboundedSender<PwStreamEvent>,
 }
 
+type ListenerState = Rc<RefCell<SharedStreamState>>;
+
+#[derive(Clone)]
 struct ActivePwStream {
     stream: StreamRc,
-    _listener: StreamListener<ListenerState>,
+    _listener: Rc<StreamListener<ListenerState>>,
     shared: ListenerState,
 }
 
 impl ActivePwStream {
     fn destroy(self) {
         let _ = self.stream.disconnect();
-        let mut shared = self.shared.borrow_mut();
-        shared.negotiated = None;
-        let transition = shared.lifecycle.mark_destroyed();
-        if let Some(pacing) = transition.pacing_change {
-            let _ = shared.event_tx.send(PwStreamEvent::PacingChanged {
-                stream_id: shared.stream_id,
-                pacing,
-            });
+        let (stream_id, pacing, event_tx) = {
+            let mut shared = self.shared.borrow_mut();
+            shared.negotiated = None;
+            shared.allocation = None;
+            shared.probed_modifier = None;
+            shared.raw_ptrs.clear();
+            shared.slots.clear();
+            let transition = shared.lifecycle.mark_destroyed();
+            (
+                shared.stream_id,
+                transition.pacing_change,
+                shared.event_tx.clone(),
+            )
+        };
+        if let Some(pacing) = pacing {
+            let _ = event_tx.send(PwStreamEvent::PacingChanged { stream_id, pacing });
         }
-        let _ = shared.event_tx.send(PwStreamEvent::Destroyed {
-            stream_id: shared.stream_id,
-        });
+        let _ = event_tx.send(PwStreamEvent::Destroyed { stream_id });
     }
+}
+
+fn clone_active_stream(
+    streams: &Rc<RefCell<HashMap<u64, ActivePwStream>>>,
+    stream_id: u64,
+) -> Option<(StreamRc, ListenerState)> {
+    let map = streams.borrow();
+    map.get(&stream_id)
+        .map(|active| (active.stream.clone(), Rc::clone(&active.shared)))
 }
 
 fn run_pw_thread(
@@ -1025,16 +1390,34 @@ fn run_pw_thread(
 
     let _attached = cmd_rx.attach(mainloop.loop_(), move |cmd| match cmd {
         PwCommand::CreateStream { config, event_tx } => {
-            handle_create_stream(&core, &mut streams_for_cb.borrow_mut(), config, event_tx);
+            handle_create_stream(&core, &streams_for_cb, config, event_tx);
         }
         PwCommand::UpdateParams { stream_id, config } => {
-            handle_update_params(&mut streams_for_cb.borrow_mut(), stream_id, config);
+            handle_update_params(&streams_for_cb, stream_id, config);
         }
         PwCommand::PushFrame { stream_id, frame } => {
-            handle_push_frame(&mut streams_for_cb.borrow_mut(), stream_id, frame);
+            handle_push_frame(&streams_for_cb, stream_id, frame);
+        }
+        PwCommand::PushCursorUpdate { stream_id, cursor } => {
+            handle_push_cursor_update(&streams_for_cb, stream_id, cursor);
+        }
+        PwCommand::SlotReturnedUnused {
+            stream_id,
+            pool_generation,
+            slot_id,
+            retry_lease,
+        } => {
+            handle_slot_returned_unused(
+                &streams_for_cb,
+                stream_id,
+                pool_generation,
+                slot_id,
+                retry_lease,
+            );
         }
         PwCommand::DestroyStream { stream_id } => {
-            if let Some(active) = streams_for_cb.borrow_mut().remove(&stream_id) {
+            let removed = streams_for_cb.borrow_mut().remove(&stream_id);
+            if let Some(active) = removed {
                 active.destroy();
             }
         }
@@ -1057,13 +1440,14 @@ fn run_pw_thread(
 
 fn handle_create_stream(
     core: &CoreRc,
-    streams: &mut HashMap<u64, ActivePwStream>,
+    streams: &Rc<RefCell<HashMap<u64, ActivePwStream>>>,
     config: StreamConfig,
     event_tx: mpsc::UnboundedSender<PwStreamEvent>,
 ) {
     let stream_id = config.stream_id;
-    if let Some(existing) = streams.remove(&stream_id) {
-        existing.destroy();
+    let existing = streams.borrow_mut().remove(&stream_id);
+    if let Some(active) = existing {
+        active.destroy();
     }
 
     let props = build_stream_properties(&config);
@@ -1081,6 +1465,7 @@ fn handle_create_stream(
     let mut config = config;
     if !stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS) {
         config.dmabuf_formats.clear();
+        config.dmabuf_device = None;
     }
 
     let format_pods = match build_stream_format_pods(&config) {
@@ -1097,6 +1482,7 @@ fn handle_create_stream(
     let shared = Rc::new(RefCell::new(SharedStreamState::new(
         config,
         event_tx.clone(),
+        StreamAllocator::Gbm(GbmAllocator::new()),
     )));
     let listener = match register_listener(&stream, &shared) {
         Ok(l) => l,
@@ -1109,43 +1495,56 @@ fn handle_create_stream(
         }
     };
 
+    streams.borrow_mut().insert(
+        stream_id,
+        ActivePwStream {
+            stream: stream.clone(),
+            _listener: Rc::new(listener),
+            shared,
+        },
+    );
+
     let mut pod_refs: Vec<&Pod> = format_pods
         .iter()
         .filter_map(|bytes| Pod::from_bytes(bytes))
         .collect();
-    // Connect with DRIVER | MAP_BUFFERS so PipeWire allocates SHM/MemFd/MemPtr buffers, shares
-    // each buffer's constant FD once with consumers during negotiation, and maps `spa_data.data`
-    // for zero-FD-churn population.
     if let Err(err) = stream.connect(Direction::Output, None, STREAM_CONNECT_FLAGS, &mut pod_refs) {
+        let _ = streams.borrow_mut().remove(&stream_id);
         let _ = event_tx.send(PwStreamEvent::Error {
             stream_id,
             message: format!("pw_stream_connect failed: {err}"),
         });
-        return;
     }
-
-    streams.insert(
-        stream_id,
-        ActivePwStream {
-            stream,
-            _listener: listener,
-            shared,
-        },
-    );
 }
 
-type ListenerState = Rc<RefCell<SharedStreamState>>;
-
 impl SharedStreamState {
-    fn new(config: StreamConfig, event_tx: mpsc::UnboundedSender<PwStreamEvent>) -> Self {
+    fn new(
+        config: StreamConfig,
+        event_tx: mpsc::UnboundedSender<PwStreamEvent>,
+        allocator: StreamAllocator,
+    ) -> Self {
         Self {
             stream_id: config.stream_id,
             config,
             lifecycle: StreamStateMachine::new(),
             negotiated: None,
+            allocation: None,
+            probed_modifier: None,
+            pool_generation: 0,
+            allocator,
+            slots: slots::SlotTable::new(),
+            raw_ptrs: HashMap::new(),
             seq: 0,
             event_tx,
         }
+    }
+
+    fn is_streaming(&self) -> bool {
+        matches!(self.lifecycle.state(), StreamLifecycle::Streaming { .. })
+    }
+
+    fn can_lease_slot(&self) -> bool {
+        self.is_streaming() && self.slots.can_lease()
     }
 }
 
@@ -1157,6 +1556,9 @@ fn register_listener(
         .add_local_listener_with_user_data(Rc::clone(shared))
         .state_changed(state_changed)
         .param_changed(param_changed)
+        .add_buffer(add_buffer)
+        .remove_buffer(remove_buffer)
+        .process(process)
         .register()
 }
 
@@ -1166,26 +1568,34 @@ fn state_changed(
     _old: StreamState,
     new_state: StreamState,
 ) {
-    let mut st = user_data.borrow_mut();
-    let node_id = stream_ref.node_id();
-    let transition = st.lifecycle.on_pw_state_changed(&new_state, node_id);
-    if let Some(assigned) = transition.assigned_node_id {
-        let _ = st.event_tx.send(PwStreamEvent::NodeIdAssigned {
-            stream_id: st.stream_id,
-            node_id: assigned,
-        });
+    let became_streaming = matches!(new_state, StreamState::Streaming);
+    let (stream_id, event_tx, assigned_node_id, pacing_change, err_msg) = {
+        let mut st = user_data.borrow_mut();
+        let node_id = stream_ref.node_id();
+        let transition = st.lifecycle.on_pw_state_changed(&new_state, node_id);
+        let err_msg = match new_state {
+            StreamState::Error(msg) => Some(msg),
+            _ => None,
+        };
+        (
+            st.stream_id,
+            st.event_tx.clone(),
+            transition.assigned_node_id,
+            transition.pacing_change,
+            err_msg,
+        )
+    };
+    if let Some(node_id) = assigned_node_id {
+        let _ = event_tx.send(PwStreamEvent::NodeIdAssigned { stream_id, node_id });
     }
-    if let Some(pacing) = transition.pacing_change {
-        let _ = st.event_tx.send(PwStreamEvent::PacingChanged {
-            stream_id: st.stream_id,
-            pacing,
-        });
+    if let Some(pacing) = pacing_change {
+        let _ = event_tx.send(PwStreamEvent::PacingChanged { stream_id, pacing });
     }
-    if let StreamState::Error(msg) = new_state {
-        let _ = st.event_tx.send(PwStreamEvent::Error {
-            stream_id: st.stream_id,
-            message: msg,
-        });
+    if let Some(message) = err_msg {
+        let _ = event_tx.send(PwStreamEvent::Error { stream_id, message });
+    }
+    if became_streaming {
+        try_lease_next_slot(stream_ref, user_data);
     }
 }
 
@@ -1199,7 +1609,10 @@ fn param_changed(
         return;
     }
     let Some(pod) = maybe_pod else {
-        user_data.borrow_mut().negotiated = None;
+        let mut st = user_data.borrow_mut();
+        st.negotiated = None;
+        st.allocation = None;
+        st.probed_modifier = None;
         return;
     };
     let parsed = match parse_video_format_pod(pod) {
@@ -1210,17 +1623,55 @@ fn param_changed(
         }
     };
 
-    let (cfg_snapshot, stream_id, event_tx) = {
-        let st = user_data.borrow();
-        (st.config.clone(), st.stream_id, st.event_tx.clone())
+    let include_sync = pipewire_supports_sync_timeline();
+    let default_slots = i32::try_from(DEFAULT_POOL_SLOTS).unwrap_or(4);
+
+    let (stream_id, event_tx, resolved) = {
+        let mut st = user_data.borrow_mut();
+        let cfg_snapshot = st.config.clone();
+        let cached = st.probed_modifier;
+        if stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS)
+            && cfg_snapshot.dmabuf_device.is_some()
+            && let Err(err) = st.allocator.ensure_device(cfg_snapshot.dmabuf_device)
+        {
+            warn!(
+                stream_id = st.stream_id,
+                dev_t = ?cfg_snapshot.dmabuf_device,
+                error = %err,
+                "failed to open DRM render node for GBM allocation; falling back to MemFd"
+            );
+        }
+        let result = resolve_format_negotiation_with_backend(
+            &cfg_snapshot,
+            &parsed,
+            STREAM_CONNECT_FLAGS,
+            default_slots,
+            include_sync,
+            cached,
+            st.allocator.as_backend_mut(),
+        );
+        match result {
+            Ok((action, next_probe)) => {
+                st.probed_modifier = next_probe;
+                if let FormatNegotiationAction::AnnounceBuffers { allocation, .. } = &action {
+                    st.negotiated = Some(parsed.clone());
+                    st.allocation = Some(*allocation);
+                    st.pool_generation = st.pool_generation.saturating_add(1).max(1);
+                }
+                (st.stream_id, st.event_tx.clone(), action)
+            }
+            Err(err) => {
+                warn!(
+                    stream_id = st.stream_id,
+                    error = %err,
+                    "failed to resolve negotiated PipeWire format parameters"
+                );
+                return;
+            }
+        }
     };
 
-    let Some(action) = negotiate(&cfg_snapshot, &parsed, stream_id) else {
-        return;
-    };
-
-    // PipeWire may call back synchronously. No RefCell borrow crosses update_params.
-    match action {
+    match resolved {
         FormatNegotiationAction::UpdateEnumFormat {
             chosen_modifier,
             format_pods,
@@ -1238,16 +1689,172 @@ fn param_changed(
             allocation,
             param_pods,
         } => {
-            user_data.borrow_mut().negotiated = Some(parsed.clone());
             if let Err(err) = update_negotiated_params(stream_ref, &param_pods) {
                 warn!(stream_id, error = %err, "pw_stream_update_params failed");
             }
-
             let _ = event_tx.send(PwStreamEvent::FormatNegotiated {
                 stream_id,
                 format: parsed,
                 allocation,
             });
+        }
+    }
+}
+
+fn add_buffer(
+    _stream_ref: &Stream,
+    user_data: &mut ListenerState,
+    buffer_ptr: *mut pw_sys::pw_buffer,
+) {
+    let Some(raw) = NonNull::new(buffer_ptr) else {
+        return;
+    };
+    let added = {
+        let mut st = user_data.borrow_mut();
+        let (Some(negotiated), Some(allocation)) = (st.negotiated.clone(), st.allocation) else {
+            ffi::invalidate_slot_data(raw);
+            warn!(
+                stream_id = st.stream_id,
+                "PipeWire invoked add_buffer before format negotiation completed"
+            );
+            return;
+        };
+        let slot_hint = st
+            .pool_generation
+            .saturating_mul(16)
+            .saturating_add(u64::try_from(st.raw_ptrs.len()).unwrap_or(0));
+        let backing = match slots::allocate_slot_backing(
+            st.allocator.as_backend_mut(),
+            negotiated.width,
+            negotiated.height,
+            negotiated.format,
+            allocation,
+            slot_hint,
+        ) {
+            Ok(b) => b,
+            Err(err) => {
+                ffi::invalidate_slot_data(raw);
+                warn!(
+                    stream_id = st.stream_id,
+                    ?allocation,
+                    error = %err,
+                    "failed to allocate backing buffer in add_buffer"
+                );
+                return;
+            }
+        };
+        let export = match backing.export_for_wayland() {
+            Ok(exp) => exp,
+            Err(err) => {
+                ffi::invalidate_slot_data(raw);
+                warn!(
+                    stream_id = st.stream_id,
+                    error = %err,
+                    "failed to export allocated buffer fds for Wayland import"
+                );
+                return;
+            }
+        };
+        let (populated, has_cursor_meta) = ffi::populate_slot_data(raw, &backing);
+        if !populated {
+            ffi::invalidate_slot_data(raw);
+            warn!(
+                stream_id = st.stream_id,
+                "failed to populate PipeWire spa_data planes in add_buffer"
+            );
+            return;
+        }
+        let pool_generation = st.pool_generation;
+        let slot_id = st.slots.insert(
+            pool_generation,
+            raw.as_ptr().addr(),
+            backing,
+            has_cursor_meta,
+        );
+        st.raw_ptrs.insert(slot_id, raw);
+        (
+            st.stream_id,
+            st.event_tx.clone(),
+            pool_generation,
+            slot_id,
+            export,
+        )
+    };
+    let (stream_id, event_tx, pool_generation, slot_id, buffer) = added;
+    let _ = event_tx.send(PwStreamEvent::BufferAdded {
+        stream_id,
+        pool_generation,
+        slot_id,
+        buffer,
+    });
+}
+
+fn remove_buffer(
+    _stream_ref: &Stream,
+    user_data: &mut ListenerState,
+    buffer_ptr: *mut pw_sys::pw_buffer,
+) {
+    let Some(raw) = NonNull::new(buffer_ptr) else {
+        return;
+    };
+    ffi::invalidate_slot_data(raw);
+    let removed = {
+        let mut st = user_data.borrow_mut();
+        let Some(entry) = st.slots.remove_by_raw_ptr(raw.as_ptr().addr()) else {
+            return;
+        };
+        st.raw_ptrs.remove(&entry.slot_id);
+        let pool_generation = entry.pool_generation;
+        let slot_id = entry.slot_id;
+        drop(entry);
+        (st.stream_id, st.event_tx.clone(), pool_generation, slot_id)
+    };
+    let (stream_id, event_tx, pool_generation, slot_id) = removed;
+    let _ = event_tx.send(PwStreamEvent::BufferRemoved {
+        stream_id,
+        pool_generation,
+        slot_id,
+    });
+}
+
+fn process(stream_ref: &Stream, user_data: &mut ListenerState) {
+    try_lease_next_slot(stream_ref, user_data);
+}
+
+fn try_lease_next_slot(stream_ref: &Stream, shared: &ListenerState) {
+    const MAX_BOUNCE_ATTEMPTS: usize = 8;
+    for _ in 0..MAX_BOUNCE_ATTEMPTS {
+        let eligible = shared.borrow().can_lease_slot();
+        if !eligible {
+            return;
+        }
+        let Some(raw) = ffi::stream_dequeue_raw_buffer(stream_ref) else {
+            return;
+        };
+        let leased = {
+            let mut st = shared.borrow_mut();
+            if st.is_streaming()
+                && let Some((pool_generation, slot_id)) =
+                    st.slots.try_mark_leased(raw.as_ptr().addr())
+            {
+                Ok((st.stream_id, st.event_tx.clone(), pool_generation, slot_id))
+            } else {
+                ffi::mark_all_planes_empty(raw);
+                Err(())
+            }
+        };
+        match leased {
+            Ok((stream_id, event_tx, pool_generation, slot_id)) => {
+                let _ = event_tx.send(PwStreamEvent::SlotLeased {
+                    stream_id,
+                    pool_generation,
+                    slot_id,
+                });
+                return;
+            }
+            Err(()) => {
+                ffi::stream_queue_raw_buffer(stream_ref, raw);
+            }
         }
     }
 }
@@ -1263,46 +1870,17 @@ fn update_negotiated_params(stream: &Stream, pods: &[Vec<u8>]) -> Result<(), pip
     stream.update_params(&mut pod_refs)
 }
 
-fn negotiate(
-    cfg_snapshot: &StreamConfig,
-    parsed: &ParsedVideoFormat,
-    stream_id: u64,
-) -> Option<FormatNegotiationAction> {
-    if parsed.modifier.is_some() && !stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS) {
-        warn!(
-            stream_id,
-            modifier = ?parsed.modifier,
-            "client negotiated modifier-bearing format on MAP_BUFFERS SHM stream; enforcing MemFd/MemPtr buffer params"
-        );
-    }
-
-    let default_slots = i32::try_from(DEFAULT_POOL_SLOTS).unwrap_or(3);
-    let action =
-        match resolve_format_negotiation(cfg_snapshot, parsed, STREAM_CONNECT_FLAGS, default_slots)
-        {
-            Ok(action) => action,
-            Err(err) => {
-                warn!(
-                    stream_id,
-                    error = %err,
-                    "failed to resolve negotiated PipeWire format parameters"
-                );
-                return None;
-            }
-        };
-    Some(action)
-}
-
 fn handle_update_params(
-    streams: &mut HashMap<u64, ActivePwStream>,
+    streams: &Rc<RefCell<HashMap<u64, ActivePwStream>>>,
     stream_id: u64,
     mut config: StreamConfig,
 ) {
-    let Some(active) = streams.get(&stream_id) else {
+    let Some((stream, shared)) = clone_active_stream(streams, stream_id) else {
         return;
     };
     if !stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS) {
         config.dmabuf_formats.clear();
+        config.dmabuf_device = None;
     }
     let format_pods = match build_stream_format_pods(&config) {
         Ok(pods) => pods,
@@ -1311,13 +1889,84 @@ fn handle_update_params(
             return;
         }
     };
-    active.shared.borrow_mut().config = config;
+    {
+        let mut st = shared.borrow_mut();
+        st.config = config;
+        st.probed_modifier = None;
+    }
     let mut pod_refs: Vec<&Pod> = format_pods
         .iter()
         .filter_map(|bytes| Pod::from_bytes(bytes))
         .collect();
-    if let Err(err) = active.stream.update_params(&mut pod_refs) {
+    if let Err(err) = stream.update_params(&mut pod_refs) {
         warn!(stream_id, error = %err, "pw_stream_update_params failed on resize");
+    }
+}
+
+fn handle_push_cursor_update(
+    streams: &Rc<RefCell<HashMap<u64, ActivePwStream>>>,
+    stream_id: u64,
+    cursor: CursorState,
+) {
+    let Some((stream, shared)) = clone_active_stream(streams, stream_id) else {
+        return;
+    };
+    let can_send = {
+        let st = shared.borrow();
+        st.is_streaming() && st.slots.any_cursor_meta()
+    };
+    if !can_send {
+        return;
+    }
+    let Some(raw) = ffi::stream_dequeue_raw_buffer(&stream) else {
+        return;
+    };
+    let wrote_cursor = {
+        let mut st = shared.borrow_mut();
+        let owns_pw_slot = st
+            .slots
+            .find_by_raw_ptr(raw.as_ptr().addr())
+            .is_some_and(|e| e.ownership == slots::SlotOwnership::PipeWireOwned);
+        ffi::mark_all_planes_empty(raw);
+        if owns_pw_slot && ffi::buffer_has_cursor_meta(raw) {
+            st.seq = st.seq.saturating_add(1);
+            let seq = st.seq;
+            ffi::write_buffer_metas(raw, -1, seq, &[], Some(&cursor));
+            true
+        } else {
+            false
+        }
+    };
+    ffi::stream_queue_raw_buffer(&stream, raw);
+    if wrote_cursor && ffi::stream_is_driving(&stream) {
+        ffi::stream_trigger_process(&stream);
+    }
+}
+
+fn handle_slot_returned_unused(
+    streams: &Rc<RefCell<HashMap<u64, ActivePwStream>>>,
+    stream_id: u64,
+    pool_generation: u64,
+    slot_id: u64,
+    retry_lease: bool,
+) {
+    let Some((stream, shared)) = clone_active_stream(streams, stream_id) else {
+        return;
+    };
+    let raw = {
+        let mut st = shared.borrow_mut();
+        if st.slots.mark_returned(pool_generation, slot_id).is_none() {
+            return;
+        }
+        let Some(raw) = st.raw_ptrs.get(&slot_id).copied() else {
+            return;
+        };
+        ffi::mark_all_planes_empty(raw);
+        raw
+    };
+    ffi::stream_queue_raw_buffer(&stream, raw);
+    if retry_lease {
+        try_lease_next_slot(&stream, &shared);
     }
 }
 
@@ -1331,28 +1980,69 @@ fn extract_frame_bytes(payload: &PwFramePayload) -> Option<Vec<u8>> {
             Some(bytes)
         }
         PwFramePayload::Pixels(bytes) => Some(bytes.clone()),
-        PwFramePayload::DmaBuf { .. } => {
-            // DMA-BUF buffers cannot be populated via MAP_BUFFERS CPU copy; callers should only
-            // advertise DMA-BUF formats when a GPU allocator + ALLOC_BUFFERS buffer hook is wired.
-            None
-        }
+        PwFramePayload::Slot { .. } | PwFramePayload::DmaBuf { .. } => None,
     }
 }
 
 fn handle_push_frame(
-    streams: &mut HashMap<u64, ActivePwStream>,
+    streams: &Rc<RefCell<HashMap<u64, ActivePwStream>>>,
     stream_id: u64,
     frame: PwVideoFrame,
 ) {
-    let Some(active) = streams.get(&stream_id) else {
+    let Some((stream, shared)) = clone_active_stream(streams, stream_id) else {
         return;
     };
+    if let PwFramePayload::Slot { slot_id } = frame.payload {
+        push_leased_slot_frame(&stream, &shared, slot_id, &frame);
+        return;
+    }
+    push_legacy_frame(&stream, &shared, stream_id, frame);
+}
 
-    let Some(mut pw_buf) = ffi::DequeuedBuffer::dequeue(&active.stream) else {
-        // No buffer available from PipeWire; immediately release the capture slot so capture does
-        // not stall.
-        let shared = active.shared.borrow();
-        let _ = shared.event_tx.send(PwStreamEvent::FrameConsumed {
+fn push_leased_slot_frame(
+    stream: &StreamRc,
+    shared: &ListenerState,
+    slot_id: u64,
+    frame: &PwVideoFrame,
+) {
+    let raw = {
+        let mut st = shared.borrow_mut();
+        let Some(raw) = st.raw_ptrs.get(&slot_id).copied() else {
+            return;
+        };
+        if st
+            .slots
+            .mark_returned(frame.pool_generation, slot_id)
+            .is_none()
+        {
+            return;
+        }
+        let Some(entry) = st.slots.find_by_slot_id_mut(frame.pool_generation, slot_id) else {
+            return;
+        };
+        ffi::mark_all_planes_populated(raw, &entry.backing);
+        st.seq = st.seq.saturating_add(1);
+        let seq = st.seq;
+        let damage = effective_damage_rects(&frame.damage, frame.width, frame.height);
+        ffi::write_buffer_metas(raw, frame.pts_ns, seq, &damage, frame.cursor.as_ref());
+        raw
+    };
+    ffi::stream_queue_raw_buffer(stream, raw);
+    if ffi::stream_is_driving(stream) {
+        ffi::stream_trigger_process(stream);
+    }
+    try_lease_next_slot(stream, shared);
+}
+
+fn push_legacy_frame(
+    stream: &StreamRc,
+    shared: &ListenerState,
+    stream_id: u64,
+    frame: PwVideoFrame,
+) {
+    let Some(raw) = ffi::stream_dequeue_raw_buffer(stream) else {
+        let event_tx = shared.borrow().event_tx.clone();
+        let _ = event_tx.send(PwStreamEvent::FrameConsumed {
             stream_id,
             pool_generation: frame.pool_generation,
             slot_index: frame.slot_index,
@@ -1360,43 +2050,36 @@ fn handle_push_frame(
         return;
     };
 
-    let seq = {
-        let mut shared = active.shared.borrow_mut();
-        shared.seq = shared.seq.saturating_add(1);
-        shared.seq
+    let (seq, event_tx) = {
+        let mut st = shared.borrow_mut();
+        st.seq = st.seq.saturating_add(1);
+        (st.seq, st.event_tx.clone())
     };
 
     let stride_i32 = i32::try_from(frame.stride).unwrap_or(i32::MAX);
     let populated = extract_frame_bytes(&frame.payload)
-        .is_some_and(|bytes| pw_buf.populate_primary_plane_from_bytes(&bytes, stride_i32));
+        .is_some_and(|bytes| ffi::populate_legacy_mem_plane(raw, &bytes, stride_i32));
 
     if populated {
         let damage = effective_damage_rects(&frame.damage, frame.width, frame.height);
-        pw_buf.write_metas(&frame, seq, &damage);
+        ffi::write_buffer_metas(raw, frame.pts_ns, seq, &damage, frame.cursor.as_ref());
     } else {
-        pw_buf.mark_primary_plane_corrupted();
+        ffi::mark_primary_plane_corrupted(raw);
     }
 
-    pw_buf.queue();
-
-    // Pixels were copied into PipeWire's mapped buffer (or dropped on error); release the capture
-    // slot immediately so Wayland capture can reuse it.
-    {
-        let shared = active.shared.borrow();
-        let _ = shared.event_tx.send(PwStreamEvent::FrameConsumed {
-            stream_id,
-            pool_generation: frame.pool_generation,
-            slot_index: frame.slot_index,
-        });
-    }
-
-    // Drive the PipeWire graph whenever this output stream is the active driver node.
-    if ffi::stream_is_driving(&active.stream) {
-        ffi::stream_trigger_process(&active.stream);
+    ffi::stream_queue_raw_buffer(stream, raw);
+    let _ = event_tx.send(PwStreamEvent::FrameConsumed {
+        stream_id,
+        pool_generation: frame.pool_generation,
+        slot_index: frame.slot_index,
+    });
+    if ffi::stream_is_driving(stream) {
+        ffi::stream_trigger_process(stream);
     }
 }
 
 mod ffi;
+mod slots;
 
 #[cfg(test)]
 mod tests;

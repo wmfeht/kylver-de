@@ -13,26 +13,27 @@ use pipewire::{
 };
 
 use super::{
-    BUFFER_ALIGN_BYTES, CapturePacing, MAX_DAMAGE_RECTS, PW_ID_INVALID, StreamConfig,
-    StreamLifecycle, StreamStateMachine, build_fixated_format_pods, build_param_buffers_pod,
-    build_param_meta_pods, build_stream_properties, build_video_format_pods, clamp_damage_rects,
-    effective_damage_rects, ffi, parse_video_format_pod,
+    BUFFER_ALIGN_BYTES, CapturePacing, FormatNegotiationAction, MAX_DAMAGE_RECTS,
+    MAX_OUTSTANDING_LEASES, PW_ID_INVALID, ParsedVideoFormat, ProbedModifierCache,
+    STREAM_CONNECT_FLAGS, StreamAllocator, StreamConfig, StreamLifecycle, StreamStateMachine,
+    build_fixated_format_pods, build_param_buffers_pod_with_layout, build_param_meta_pods,
+    build_param_meta_pods_with_sync, build_stream_format_pods, build_stream_properties,
+    build_video_format_pods, candidate_modifiers_for_probe, clamp_damage_rects,
+    effective_damage_rects, ffi, min_buffers_for_cursor_mode, parse_pipewire_version,
+    parse_video_format_pod, pipewire_library_version, resolve_format_negotiation,
+    resolve_format_negotiation_with_backend, slots, stream_flags_support_dmabuf,
 };
 use crate::{
     dmabuf_pool::{
-        DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888,
-        DmabufFormatOffer, PixelFormat,
+        AllocatedDmabuf, BufferAllocationKind, DEFAULT_POOL_SLOTS, DRM_FORMAT_ABGR2101010,
+        DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR2101010,
+        DRM_FORMAT_XRGB8888, DmabufAllocatorBackend, DmabufDescriptor, DmabufFormatOffer,
+        DmabufPlane, PixelFormat, PoolError,
     },
     wayland_capture::{CursorMode, CursorState, DamageRect},
 };
-
 use pipewire::{spa::buffer::DataType, stream::StreamFlags};
-
-use super::{
-    FormatNegotiationAction, ParsedVideoFormat, STREAM_CONNECT_FLAGS, build_stream_format_pods,
-    resolve_format_negotiation, stream_flags_support_dmabuf,
-};
-use crate::dmabuf_pool::BufferAllocationKind;
+use std::{io, ptr};
 
 fn sample_stream_config() -> StreamConfig {
     StreamConfig {
@@ -44,6 +45,7 @@ fn sample_stream_config() -> StreamConfig {
         height: 1080,
         max_refresh_hz: 120,
         cursor_mode: CursorMode::Metadata,
+        dmabuf_device: Some(0xe280),
         dmabuf_formats: vec![DmabufFormatOffer {
             fourcc: DRM_FORMAT_XRGB8888,
             modifiers: vec![DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID],
@@ -53,6 +55,61 @@ fn sample_stream_config() -> StreamConfig {
             PixelFormat::Argb8888,
             PixelFormat::Abgr8888,
         ],
+    }
+}
+
+#[derive(Default)]
+struct MockBackend {
+    probe_result: Option<Result<(u64, usize), PoolError>>,
+    probe_calls: Vec<Vec<u64>>,
+    allocate_calls: usize,
+}
+
+impl DmabufAllocatorBackend for MockBackend {
+    fn probe_modifier(
+        &mut self,
+        _width: u32,
+        _height: u32,
+        format: PixelFormat,
+        modifiers: &[u64],
+    ) -> Result<(u64, usize), PoolError> {
+        self.probe_calls.push(modifiers.to_vec());
+        match self.probe_result.take() {
+            Some(res) => res,
+            None => Err(PoolError::GbmAllocation {
+                format,
+                modifier: modifiers.first().copied().unwrap_or(DRM_FORMAT_MOD_INVALID),
+                source: io::Error::from_raw_os_error(libc::ENOTSUP),
+            }),
+        }
+    }
+
+    fn allocate(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        modifier: u64,
+    ) -> Result<AllocatedDmabuf, PoolError> {
+        self.allocate_calls += 1;
+        let (read_end, _) = std::io::pipe().expect("create pipe");
+        let desc = DmabufDescriptor {
+            width,
+            height,
+            format,
+            modifier,
+            planes: vec![DmabufPlane {
+                fd: read_end.into(),
+                plane_idx: 0,
+                offset: 0,
+                stride: width * 4,
+            }],
+        };
+        Ok(AllocatedDmabuf::new(
+            desc,
+            vec![width * height * 4],
+            Box::new(()),
+        ))
     }
 }
 
@@ -80,7 +137,6 @@ fn video_format_pods_serialize_round_trip_and_two_step_modifier_fixation() {
     let pods = build_video_format_pods(&cfg).expect("build video format pods");
     assert_eq!(pods.len(), 2, "expected 1 DMA-BUF pod + 1 SHM fallback pod");
 
-    // Pod 0: multi-modifier DMA-BUF pod sets DONT_FIXATE and exposes all modifiers.
     let dmabuf_pod = Pod::from_bytes(&pods[0]).expect("valid DMA-BUF pod bytes");
     let parsed_dmabuf = parse_video_format_pod(dmabuf_pod).expect("parse DMA-BUF format pod");
     assert_video_geometry(&parsed_dmabuf);
@@ -91,7 +147,6 @@ fn video_format_pods_serialize_round_trip_and_two_step_modifier_fixation() {
     );
     assert!(parsed_dmabuf.modifier_fixation_required);
 
-    // Verify SPA_POD_PROP_FLAG_DONT_FIXATE and MANDATORY are set on VideoModifier property.
     let (_, Value::Object(obj)) = PodDeserializer::deserialize_any_from(dmabuf_pod.as_bytes())
         .expect("deserialize DMA-BUF pod object")
     else {
@@ -109,19 +164,16 @@ fn video_format_pods_serialize_round_trip_and_two_step_modifier_fixation() {
             .contains(PropertyFlags::MANDATORY | dont_fixate_flag)
     );
 
-    // Step 2 fixation: build_fixated_format_pods selects a concrete modifier and omits
-    // DONT_FIXATE so the next param_changed settles cleanly.
     let (chosen_mod, fixated_pods) =
         build_fixated_format_pods(&cfg, &parsed_dmabuf).expect("build fixated pods");
     assert_eq!(chosen_mod, Some(DRM_FORMAT_MOD_LINEAR));
     assert_eq!(fixated_pods.len(), 2);
-    let fixated_pod = Pod::from_bytes(&fixated_pods[0]).expect("fixated pod bytes");
-    let parsed_fixated = parse_video_format_pod(fixated_pod).expect("parse fixated pod");
+    let parsed_fixated = parse_video_format_pod(Pod::from_bytes(&fixated_pods[0]).expect("pod"))
+        .expect("parse fixated pod");
     assert_eq!(parsed_fixated.modifier, Some(DRM_FORMAT_MOD_LINEAR));
     assert_eq!(parsed_fixated.modifiers, vec![DRM_FORMAT_MOD_LINEAR]);
     assert!(!parsed_fixated.modifier_fixation_required);
 
-    // Single concrete modifier in initial config also omits DONT_FIXATE.
     let mut single_mod_cfg = sample_stream_config();
     single_mod_cfg.dmabuf_formats = vec![DmabufFormatOffer {
         fourcc: DRM_FORMAT_XRGB8888,
@@ -132,7 +184,6 @@ fn video_format_pods_serialize_round_trip_and_two_step_modifier_fixation() {
         .expect("parse single modifier pod");
     assert!(!parsed_single.modifier_fixation_required);
 
-    // Incompatible modifier intersection during fixation falls back cleanly to SHM-only pod.
     let mut disjoint_negotiated = parsed_dmabuf.clone();
     disjoint_negotiated.modifiers = vec![0xdead_beef_u64];
     let (fallback_mod, fallback_pods) =
@@ -145,7 +196,6 @@ fn video_format_pods_serialize_round_trip_and_two_step_modifier_fixation() {
     assert_eq!(parsed_fb.modifier, None);
     assert!(!parsed_fb.modifier_fixation_required);
 
-    // Pod 1 of initial offer: SHM fallback without modifier.
     let shm_pod = Pod::from_bytes(&pods[1]).expect("valid SHM pod bytes");
     let parsed_shm = parse_video_format_pod(shm_pod).expect("parse SHM format pod");
     assert_video_geometry(&parsed_shm);
@@ -160,8 +210,16 @@ fn assert_video_geometry(parsed: &ParsedVideoFormat) {
 
 #[test]
 fn param_buffers_and_param_meta_pods_encode_expected_properties() {
-    let buf_bytes = build_param_buffers_pod(1280, 720, PixelFormat::Argb8888, false, 3)
-        .expect("build ParamBuffers");
+    let buf_bytes = build_param_buffers_pod_with_layout(
+        1280,
+        720,
+        PixelFormat::Argb8888,
+        false,
+        i32::try_from(DEFAULT_POOL_SLOTS).unwrap_or(4),
+        1,
+        min_buffers_for_cursor_mode(CursorMode::Metadata),
+    )
+    .expect("build ParamBuffers");
     let (_, Value::Object(buf_obj)) =
         PodDeserializer::deserialize_any_from(&buf_bytes).expect("parse ParamBuffers")
     else {
@@ -169,32 +227,102 @@ fn param_buffers_and_param_meta_pods_encode_expected_properties() {
     };
     assert_eq!(buf_obj.type_, SpaTypes::ObjectParamBuffers.as_raw());
     assert_eq!(buf_obj.id, ParamType::Buffers.as_raw());
-    assert_buffer_layout(&buf_obj);
-    // Hidden cursor mode advertises Header + VideoDamage only.
+    assert_buffer_layout(
+        &buf_obj,
+        1280 * 4,
+        4,
+        3,
+        1,
+        1_i32 << DataType::MemFd.as_raw(),
+    );
+
+    let hidden_buf = build_param_buffers_pod_with_layout(
+        1280,
+        720,
+        PixelFormat::Argb8888,
+        true,
+        4,
+        2,
+        min_buffers_for_cursor_mode(CursorMode::Hidden),
+    )
+    .expect("build DMA-BUF ParamBuffers");
+    let (_, Value::Object(dmabuf_obj)) =
+        PodDeserializer::deserialize_any_from(&hidden_buf).expect("parse DMA-BUF ParamBuffers")
+    else {
+        panic!("expected SPA Object for DMA-BUF ParamBuffers");
+    };
+    assert_buffer_layout(
+        &dmabuf_obj,
+        1280 * 4,
+        4,
+        2,
+        2,
+        1_i32 << DataType::DmaBuf.as_raw(),
+    );
+
     let hidden_metas = build_param_meta_pods(CursorMode::Hidden).expect("hidden metas");
     assert_eq!(hidden_metas.len(), 2);
 
-    // Metadata cursor mode advertises Header + VideoDamage + Cursor.
     let cursor_metas = build_param_meta_pods(CursorMode::Metadata).expect("cursor metas");
     assert_eq!(cursor_metas.len(), 3);
+    assert_meta_type(&cursor_metas[2], spa_sys::SPA_META_Cursor);
+
+    let sync_metas =
+        build_param_meta_pods_with_sync(CursorMode::Metadata, true).expect("sync metas");
+    assert_eq!(sync_metas.len(), 4);
+    assert_meta_type(&sync_metas[3], ffi::SPA_META_SYNC_TIMELINE);
+}
+
+fn assert_meta_type(pod_bytes: &[u8], expected_type: u32) {
     let (_, Value::Object(Object { properties, .. })) =
-        PodDeserializer::deserialize_any_from(&cursor_metas[2]).expect("parse Cursor meta")
+        PodDeserializer::deserialize_any_from(pod_bytes).expect("parse ParamMeta")
     else {
         panic!("expected SPA Object for ParamMeta");
     };
     assert!(properties.iter().any(|p| {
         p.key == spa_sys::SPA_PARAM_META_type
-            && p.value == Value::Id(pipewire::spa::utils::Id(spa_sys::SPA_META_Cursor))
+            && p.value == Value::Id(pipewire::spa::utils::Id(expected_type))
     }));
 }
 
-fn assert_buffer_layout(buf_obj: &Object) {
+fn assert_buffer_layout(
+    buf_obj: &Object,
+    expected_stride: i32,
+    expected_default: i32,
+    expected_min: i32,
+    expected_blocks: i32,
+    expected_data_type: i32,
+) {
     assert!(buf_obj.properties.iter().any(|p| {
         p.key == spa_sys::SPA_PARAM_BUFFERS_align && p.value == Value::Int(BUFFER_ALIGN_BYTES)
     }));
     assert!(buf_obj.properties.iter().any(|p| {
-        p.key == spa_sys::SPA_PARAM_BUFFERS_stride && p.value == Value::Int(1280 * 4)
+        p.key == spa_sys::SPA_PARAM_BUFFERS_stride && p.value == Value::Int(expected_stride)
     }));
+    assert!(buf_obj.properties.iter().any(|p| {
+        p.key == spa_sys::SPA_PARAM_BUFFERS_blocks && p.value == Value::Int(expected_blocks)
+    }));
+    assert!(buf_obj.properties.iter().any(|p| {
+        p.key == spa_sys::SPA_PARAM_BUFFERS_dataType && p.value == Value::Int(expected_data_type)
+    }));
+    let buffers_prop = buf_obj
+        .properties
+        .iter()
+        .find(|p| p.key == spa_sys::SPA_PARAM_BUFFERS_buffers)
+        .expect("buffers property");
+    assert_eq!(
+        buffers_prop.value,
+        Value::Choice(pipewire::spa::pod::ChoiceValue::Int(
+            pipewire::spa::utils::Choice(
+                pipewire::spa::utils::ChoiceFlags::empty(),
+                pipewire::spa::utils::ChoiceEnum::Range {
+                    default: expected_default,
+                    min: expected_min,
+                    max: 8,
+                },
+            )
+        ))
+    );
 }
 
 #[test]
@@ -204,31 +332,26 @@ fn stream_lifecycle_state_machine_emits_node_id_once_and_gates_pacing() {
     assert_eq!(sm.pacing(), CapturePacing::Paused);
     assert_eq!(sm.node_id(), None);
 
-    // Connecting keeps pacing paused.
     let t1 = sm.on_pw_state_changed(&StreamState::Connecting, PW_ID_INVALID);
     assert_eq!(t1.state, StreamLifecycle::Connecting);
     assert_eq!(t1.assigned_node_id, None);
     assert_eq!(t1.pacing_change, None);
 
-    // Paused with valid node_id emits assigned_node_id once (unblocking ScreenCast.Start).
     let t2 = sm.on_pw_state_changed(&StreamState::Paused, 77);
     assert_eq!(t2.state, StreamLifecycle::Paused { node_id: 77 });
     assert_eq!(t2.assigned_node_id, Some(77));
     assert_eq!(t2.pacing_change, None);
 
-    // Streaming toggles pacing to Active without re-emitting assigned_node_id.
     let t3 = sm.on_pw_state_changed(&StreamState::Streaming, 77);
     assert_eq!(t3.state, StreamLifecycle::Streaming { node_id: 77 });
     assert_eq!(t3.assigned_node_id, None);
     assert_eq!(t3.pacing_change, Some(CapturePacing::Active));
 
-    // Returning to Paused immediately toggles pacing back to Paused (0% idle GPU).
     let t4 = sm.on_pw_state_changed(&StreamState::Paused, 77);
     assert_eq!(t4.state, StreamLifecycle::Paused { node_id: 77 });
     assert_eq!(t4.assigned_node_id, None);
     assert_eq!(t4.pacing_change, Some(CapturePacing::Paused));
 
-    // Streaming again -> Destroyed forces pacing to Paused and ignores subsequent events.
     let _ = sm.on_pw_state_changed(&StreamState::Streaming, 77);
     let t5 = sm.mark_destroyed();
     assert_eq!(t5.state, StreamLifecycle::Destroyed);
@@ -241,7 +364,6 @@ fn stream_lifecycle_state_machine_emits_node_id_once_and_gates_pacing() {
 
 #[test]
 fn shm_only_and_invalid_modifier_format_pods_and_error_pacing() {
-    // SHM-only config produces exactly 1 pod without modifier.
     let mut shm_only = sample_stream_config();
     shm_only.dmabuf_formats.clear();
     shm_only.shm_formats.clear();
@@ -253,7 +375,6 @@ fn shm_only_and_invalid_modifier_format_pods_and_error_pacing() {
     assert_eq!(parsed.modifier, None);
     assert!(!parsed.modifier_fixation_required);
 
-    // Empty modifier list in DMA-BUF offer falls back to single DRM_FORMAT_MOD_INVALID (no DONT_FIXATE).
     let mut implicit_mod = sample_stream_config();
     implicit_mod.dmabuf_formats = vec![DmabufFormatOffer {
         fourcc: DRM_FORMAT_ARGB8888,
@@ -266,7 +387,6 @@ fn shm_only_and_invalid_modifier_format_pods_and_error_pacing() {
     assert_eq!(parsed.modifier, Some(DRM_FORMAT_MOD_INVALID));
     assert!(!parsed.modifier_fixation_required);
 
-    // Error and Unconnected transitions force CapturePacing::Paused.
     let mut sm = StreamStateMachine::new();
     let t_stream = sm.on_pw_state_changed(&StreamState::Streaming, 99);
     assert_eq!(t_stream.assigned_node_id, Some(99));
@@ -288,18 +408,14 @@ fn shm_only_and_invalid_modifier_format_pods_and_error_pacing() {
 }
 
 #[test]
-fn stream_connection_flags_require_explicit_allocation_for_dmabuf() {
+fn stream_connection_flags_use_driver_and_alloc_buffers() {
     assert_eq!(
         STREAM_CONNECT_FLAGS,
-        StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS
-    );
-    assert!(!stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS));
-    assert_explicit_allocation_flags();
-}
-
-fn assert_explicit_allocation_flags() {
-    assert!(stream_flags_support_dmabuf(
         StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS
+    );
+    assert!(stream_flags_support_dmabuf(STREAM_CONNECT_FLAGS));
+    assert!(!stream_flags_support_dmabuf(
+        StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS
     ));
     assert!(!stream_flags_support_dmabuf(
         StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS | StreamFlags::ALLOC_BUFFERS
@@ -307,159 +423,53 @@ fn assert_explicit_allocation_flags() {
 }
 
 #[test]
-fn stream_format_and_buffer_negotiation_match_map_buffers_shm_capabilities() {
-    // Even if a caller populates dmabuf_formats, active MAP_BUFFERS streams advertise only
-    // SHM EnumFormat pods with no SPA_FORMAT_VIDEO_modifier property.
+fn stream_format_and_buffer_negotiation_advertise_dmabuf_and_memfd_fallback() {
     let cfg = sample_stream_config();
-    assert!(!cfg.dmabuf_formats.is_empty());
     let stream_pods = build_stream_format_pods(&cfg).expect("build stream format pods");
-    assert_eq!(
-        stream_pods.len(),
-        1,
-        "MAP_BUFFERS stream must advertise only SHM EnumFormat pod"
-    );
+    assert_eq!(stream_pods.len(), 2);
 
-    let pod = Pod::from_bytes(&stream_pods[0]).expect("valid SHM stream pod");
-    let parsed = parse_video_format_pod(pod).expect("parse SHM stream pod");
-    assert_eq!(parsed.format, PixelFormat::Xrgb8888);
-    assert_no_modifiers(&parsed);
-    let (_, Value::Object(obj)) =
-        PodDeserializer::deserialize_any_from(pod.as_bytes()).expect("deserialize pod object")
-    else {
-        panic!("expected SPA Object");
-    };
-    assert!(
-        !obj.properties
-            .iter()
-            .any(|p| p.key == FormatProperties::VideoModifier.as_raw()),
-        "SHM stream EnumFormat must not carry SPA_FORMAT_VIDEO_modifier"
-    );
+    let dmabuf_pod = Pod::from_bytes(&stream_pods[0]).expect("valid DMA-BUF stream pod");
+    let parsed_dmabuf = parse_video_format_pod(dmabuf_pod).expect("parse DMA-BUF stream pod");
+    assert_eq!(parsed_dmabuf.format, PixelFormat::Xrgb8888);
+    assert!(parsed_dmabuf.modifier_fixation_required);
 
-    let expected_shm_mask: i32 =
-        (1_i32 << DataType::MemFd.as_raw()) | (1_i32 << DataType::MemPtr.as_raw());
+    let shm_pod = Pod::from_bytes(&stream_pods[1]).expect("valid SHM fallback pod");
+    let parsed_shm = parse_video_format_pod(shm_pod).expect("parse SHM fallback pod");
+    assert_eq!(parsed_shm.modifier, None);
+
+    let expected_memfd_mask: i32 = 1_i32 << DataType::MemFd.as_raw();
     let dmabuf_bit: i32 = 1_i32 << DataType::DmaBuf.as_raw();
 
-    assert_shm_announcement(&cfg, &parsed, expected_shm_mask, dmabuf_bit);
-    // 2. Defensive guard: if a consumer sends an unfixated modifier-bearing format under
-    // MAP_BUFFERS, fall back to SHM-only EnumFormat instead of fixating a DMA-BUF modifier.
-    let unfixated_dmabuf = ParsedVideoFormat {
-        format: PixelFormat::Xrgb8888,
-        width: 1920,
-        height: 1080,
-        framerate_num: 0,
-        framerate_denom: 1,
-        modifier: Some(DRM_FORMAT_MOD_LINEAR),
-        modifiers: vec![DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID],
-        modifier_fixation_required: true,
-    };
-    let fallback_action =
-        resolve_format_negotiation(&cfg, &unfixated_dmabuf, STREAM_CONNECT_FLAGS, 3)
-            .expect("resolve unfixated fallback");
-    let FormatNegotiationAction::UpdateEnumFormat {
-        chosen_modifier,
-        format_pods,
-    } = fallback_action
-    else {
-        panic!("expected UpdateEnumFormat SHM fallback");
-    };
-    assert_eq!(chosen_modifier, None);
-    assert_eq!(format_pods.len(), 1);
-    let parsed_fb = parse_video_format_pod(Pod::from_bytes(&format_pods[0]).expect("fallback pod"))
-        .expect("parse fallback pod");
-    assert_eq!(parsed_fb.modifier, None);
-    assert!(!parsed_fb.modifier_fixation_required);
-
-    // 3. Defensive guard: even if a fixated modifier-bearing format arrives under MAP_BUFFERS,
-    // never request SPA_DATA_DmaBuf in SPA_PARAM_Buffers.
-    let fixated_dmabuf = ParsedVideoFormat {
-        modifier_fixation_required: false,
-        modifiers: vec![DRM_FORMAT_MOD_LINEAR],
-        ..unfixated_dmabuf
-    };
-    assert_clamped_buffers(&cfg, &fixated_dmabuf, expected_shm_mask);
-    assert_explicit_dmabuf(&cfg, &fixated_dmabuf, dmabuf_bit);
-}
-
-fn assert_no_modifiers(parsed: &ParsedVideoFormat) {
-    assert_eq!(parsed.modifier, None);
-    assert!(parsed.modifiers.is_empty());
-    assert!(!parsed.modifier_fixation_required);
-}
-
-fn assert_shm_announcement(
-    cfg: &StreamConfig,
-    parsed: &ParsedVideoFormat,
-    expected_shm_mask: i32,
-    dmabuf_bit: i32,
-) {
-    // 1. Standard SHM negotiation announces MemFd|MemPtr ParamBuffers and never DmaBuf.
-    let action = resolve_format_negotiation(cfg, parsed, STREAM_CONNECT_FLAGS, 3)
-        .expect("resolve SHM negotiation");
+    let shm_action = resolve_format_negotiation(&cfg, &parsed_shm, STREAM_CONNECT_FLAGS, 4)
+        .expect("resolve MemFd fallback");
     let FormatNegotiationAction::AnnounceBuffers {
         allocation,
         param_pods,
-    } = action
+    } = shm_action
     else {
-        panic!("expected AnnounceBuffers for SHM format");
+        panic!("expected AnnounceBuffers");
     };
     assert_eq!(allocation, BufferAllocationKind::MemFd);
     let (_, Value::Object(buf_obj)) =
         PodDeserializer::deserialize_any_from(&param_pods[0]).expect("deserialize ParamBuffers")
     else {
-        panic!("expected SPA Object for ParamBuffers");
+        panic!("expected SPA Object");
     };
-    let data_type = buf_obj
-        .properties
-        .iter()
-        .find_map(|p| (p.key == spa_sys::SPA_PARAM_BUFFERS_dataType).then_some(&p.value))
-        .expect("SPA_PARAM_BUFFERS_dataType property");
-    assert_eq!(*data_type, Value::Int(expected_shm_mask));
-    if let Value::Int(mask) = *data_type {
-        assert_eq!(mask & dmabuf_bit, 0);
-    }
-}
+    assert_buffer_layout(&buf_obj, 1920 * 4, 4, 3, 1, expected_memfd_mask);
 
-fn assert_clamped_buffers(
-    cfg: &StreamConfig,
-    fixated_dmabuf: &ParsedVideoFormat,
-    expected_shm_mask: i32,
-) {
-    let clamped_action = resolve_format_negotiation(cfg, fixated_dmabuf, STREAM_CONNECT_FLAGS, 3)
-        .expect("resolve defensive MAP_BUFFERS format");
-    let FormatNegotiationAction::AnnounceBuffers {
-        allocation: clamped_alloc,
-        param_pods: clamped_pods,
-    } = clamped_action
-    else {
-        panic!("expected AnnounceBuffers for fixated format");
+    let fixated_dmabuf = ParsedVideoFormat {
+        modifier_fixation_required: false,
+        modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        ..parsed_dmabuf
     };
-    assert_eq!(clamped_alloc, BufferAllocationKind::MemFd);
-    let (_, Value::Object(clamped_buf)) = PodDeserializer::deserialize_any_from(&clamped_pods[0])
-        .expect("deserialize defensive ParamBuffers")
-    else {
-        panic!("expected SPA Object for ParamBuffers");
-    };
-    assert!(clamped_buf.properties.iter().any(|p| {
-        p.key == spa_sys::SPA_PARAM_BUFFERS_dataType && p.value == Value::Int(expected_shm_mask)
-    }));
-}
-
-fn assert_explicit_dmabuf(cfg: &StreamConfig, fixated_dmabuf: &ParsedVideoFormat, dmabuf_bit: i32) {
-    // 4. Contrast: when explicit ALLOC_BUFFERS (without MAP_BUFFERS) is used, DMA-BUF is
-    // allowed and encodes 1 << SPA_DATA_DmaBuf.
-    let alloc_action = resolve_format_negotiation(
-        cfg,
-        fixated_dmabuf,
-        StreamFlags::DRIVER | StreamFlags::ALLOC_BUFFERS,
-        3,
-    )
-    .expect("resolve ALLOC_BUFFERS DMA-BUF format");
+    let alloc_action = resolve_format_negotiation(&cfg, &fixated_dmabuf, STREAM_CONNECT_FLAGS, 4)
+        .expect("resolve ALLOC_BUFFERS DMA-BUF format");
     let FormatNegotiationAction::AnnounceBuffers {
         allocation: dmabuf_alloc,
         param_pods: dmabuf_pods,
     } = alloc_action
     else {
-        panic!("expected AnnounceBuffers for ALLOC_BUFFERS");
+        panic!("expected AnnounceBuffers");
     };
     assert_eq!(
         dmabuf_alloc,
@@ -467,38 +477,81 @@ fn assert_explicit_dmabuf(cfg: &StreamConfig, fixated_dmabuf: &ParsedVideoFormat
             modifier: DRM_FORMAT_MOD_LINEAR
         }
     );
-    let (_, Value::Object(dmabuf_buf)) = PodDeserializer::deserialize_any_from(&dmabuf_pods[0])
-        .expect("deserialize DMA-BUF ParamBuffers")
-    else {
-        panic!("expected SPA Object for ParamBuffers");
-    };
-    assert!(dmabuf_buf.properties.iter().any(|p| {
-        p.key == spa_sys::SPA_PARAM_BUFFERS_dataType && p.value == Value::Int(dmabuf_bit)
-    }));
-}
-
-#[test]
-fn shm_format_pod_advertises_non_mandatory_bt709_srgb_full_range_colorimetry() {
-    let cfg = sample_stream_config();
-    let stream_pods = build_stream_format_pods(&cfg).expect("build stream format pods");
-    assert_eq!(stream_pods.len(), 1);
-    let pod = Pod::from_bytes(&stream_pods[0]).expect("valid SHM pod bytes");
-
-    let mut info = pipewire::spa::param::video::VideoInfoRaw::new();
-    info.parse(pod).expect("VideoInfoRaw parses SHM pod");
-    assert_eq!(info.color_range(), spa_sys::SPA_VIDEO_COLOR_RANGE_0_255);
-    assert_eq!(info.transfer_function(), spa_sys::SPA_VIDEO_TRANSFER_SRGB);
-    assert_eq!(
-        info.color_primaries(),
-        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709
-    );
-
-    let (_, Value::Object(obj)) =
-        PodDeserializer::deserialize_any_from(pod.as_bytes()).expect("deserialize SHM pod")
+    let (_, Value::Object(dmabuf_buf)) =
+        PodDeserializer::deserialize_any_from(&dmabuf_pods[0]).expect("deserialize DMA-BUF params")
     else {
         panic!("expected SPA Object");
     };
+    assert_buffer_layout(&dmabuf_buf, 1920 * 4, 4, 3, 1, dmabuf_bit);
+}
 
+#[test]
+fn hdr10_and_sdr_format_pods_attach_non_mandatory_colorimetry_and_filter_shm() {
+    let mut cfg = sample_stream_config();
+    cfg.dmabuf_formats = vec![
+        DmabufFormatOffer {
+            fourcc: DRM_FORMAT_ABGR2101010,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        DmabufFormatOffer {
+            fourcc: DRM_FORMAT_XRGB8888,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+        DmabufFormatOffer {
+            fourcc: DRM_FORMAT_XBGR2101010,
+            modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        },
+    ];
+    cfg.shm_formats = vec![PixelFormat::Xbgr2101010, PixelFormat::Argb8888];
+
+    let pods = build_stream_format_pods(&cfg).expect("build HDR+SDR pods");
+    assert_eq!(pods.len(), 4);
+
+    assert_pod_colorimetry(
+        &pods[0],
+        VideoFormat::BGRx,
+        spa_sys::SPA_VIDEO_TRANSFER_SRGB,
+        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+    );
+    assert_pod_colorimetry(
+        &pods[1],
+        VideoFormat::xBGR_210LE,
+        ffi::SPA_VIDEO_TRANSFER_SMPTE2084,
+        ffi::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
+    );
+    assert_pod_colorimetry(
+        &pods[2],
+        VideoFormat::ABGR_210LE,
+        ffi::SPA_VIDEO_TRANSFER_SMPTE2084,
+        ffi::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
+    );
+    assert_pod_colorimetry(
+        &pods[3],
+        VideoFormat::BGRA,
+        spa_sys::SPA_VIDEO_TRANSFER_SRGB,
+        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+    );
+}
+
+fn assert_pod_colorimetry(
+    pod_bytes: &[u8],
+    expected_fmt: VideoFormat,
+    expected_transfer: u32,
+    expected_primaries: u32,
+) {
+    let pod = Pod::from_bytes(pod_bytes).expect("valid pod bytes");
+    let mut info = pipewire::spa::param::video::VideoInfoRaw::new();
+    info.parse(pod).expect("VideoInfoRaw parses pod");
+    assert_eq!(info.format(), expected_fmt);
+    assert_eq!(info.color_range(), spa_sys::SPA_VIDEO_COLOR_RANGE_0_255);
+    assert_eq!(info.transfer_function(), expected_transfer);
+    assert_eq!(info.color_primaries(), expected_primaries);
+
+    let (_, Value::Object(obj)) =
+        PodDeserializer::deserialize_any_from(pod.as_bytes()).expect("deserialize pod")
+    else {
+        panic!("expected SPA Object");
+    };
     for (key, expected_id) in [
         (
             FormatProperties::VideoColorRange.as_raw(),
@@ -506,43 +559,323 @@ fn shm_format_pod_advertises_non_mandatory_bt709_srgb_full_range_colorimetry() {
         ),
         (
             FormatProperties::VideoTransferFunction.as_raw(),
-            spa_sys::SPA_VIDEO_TRANSFER_SRGB,
+            expected_transfer,
         ),
         (
             FormatProperties::VideoColorPrimaries.as_raw(),
-            spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+            expected_primaries,
         ),
     ] {
         let prop = obj
             .properties
             .iter()
             .find(|p| p.key == key)
-            .unwrap_or_else(|| panic!("missing SPA colorimetry property key {key}"));
+            .expect("missing colorimetry property");
         assert_eq!(prop.value, Value::Id(pipewire::spa::utils::Id(expected_id)));
-        assert!(
-            !prop.flags.contains(PropertyFlags::MANDATORY),
-            "colorimetry property {key} must not set SPA_POD_PROP_FLAG_MANDATORY"
-        );
+        assert!(!prop.flags.contains(PropertyFlags::MANDATORY));
+    }
+}
+
+#[test]
+fn probe_backed_modifier_fixation_caches_planes_and_falls_back_to_memfd() {
+    let tiled = 0x0100_0000_0000_0002_u64;
+    let mut cfg = sample_stream_config();
+    cfg.dmabuf_formats = vec![DmabufFormatOffer {
+        fourcc: DRM_FORMAT_XRGB8888,
+        modifiers: vec![tiled, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID],
+    }];
+    let candidates = candidate_modifiers_for_probe(
+        &cfg.dmabuf_formats[0].modifiers,
+        &[tiled, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID],
+    );
+    assert_eq!(
+        candidates,
+        vec![tiled, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID]
+    );
+
+    let parsed = ParsedVideoFormat {
+        format: PixelFormat::Xrgb8888,
+        width: 1280,
+        height: 720,
+        framerate_num: 60,
+        framerate_denom: 1,
+        modifier: Some(tiled),
+        modifiers: vec![tiled, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID],
+        modifier_fixation_required: true,
+    };
+
+    let mut ok_backend = MockBackend {
+        probe_result: Some(Ok((DRM_FORMAT_MOD_LINEAR, 2))),
+        ..MockBackend::default()
+    };
+    let (action, cached) = resolve_format_negotiation_with_backend(
+        &cfg,
+        &parsed,
+        STREAM_CONNECT_FLAGS,
+        4,
+        false,
+        None,
+        &mut ok_backend,
+    )
+    .expect("probe fixation");
+    assert_eq!(
+        ok_backend.probe_calls,
+        vec![vec![tiled, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID]]
+    );
+    assert!(matches!(
+        action,
+        FormatNegotiationAction::UpdateEnumFormat {
+            chosen_modifier: Some(DRM_FORMAT_MOD_LINEAR),
+            ..
+        }
+    ));
+    assert_eq!(
+        cached,
+        Some(ProbedModifierCache {
+            format: PixelFormat::Xrgb8888,
+            width: 1280,
+            height: 720,
+            modifier: DRM_FORMAT_MOD_LINEAR,
+            plane_count: 2,
+        })
+    );
+
+    let fixated = ParsedVideoFormat {
+        modifier: Some(DRM_FORMAT_MOD_LINEAR),
+        modifiers: vec![DRM_FORMAT_MOD_LINEAR],
+        modifier_fixation_required: false,
+        ..parsed.clone()
+    };
+    let (announced, _) = resolve_format_negotiation_with_backend(
+        &cfg,
+        &fixated,
+        STREAM_CONNECT_FLAGS,
+        4,
+        true,
+        cached,
+        &mut ok_backend,
+    )
+    .expect("reuse cached probe");
+    assert_eq!(ok_backend.probe_calls.len(), 1);
+    let FormatNegotiationAction::AnnounceBuffers {
+        allocation: BufferAllocationKind::Dmabuf { modifier },
+        param_pods,
+    } = announced
+    else {
+        panic!("expected AnnounceBuffers");
+    };
+    assert_eq!(modifier, DRM_FORMAT_MOD_LINEAR);
+    let (_, Value::Object(buf_obj)) =
+        PodDeserializer::deserialize_any_from(&param_pods[0]).expect("parse ParamBuffers")
+    else {
+        panic!("expected SPA Object");
+    };
+    assert_buffer_layout(
+        &buf_obj,
+        1280 * 4,
+        4,
+        3,
+        2,
+        1_i32 << DataType::DmaBuf.as_raw(),
+    );
+    assert_eq!(param_pods.len(), 5);
+
+    let mut failing_backend = MockBackend {
+        probe_result: None,
+        ..MockBackend::default()
+    };
+    let (fallback, cached_none) = resolve_format_negotiation_with_backend(
+        &cfg,
+        &parsed,
+        STREAM_CONNECT_FLAGS,
+        4,
+        false,
+        None,
+        &mut failing_backend,
+    )
+    .expect("probe failure falls back to MemFd");
+    assert_eq!(cached_none, None);
+    assert!(matches!(
+        fallback,
+        FormatNegotiationAction::UpdateEnumFormat {
+            chosen_modifier: None,
+            ref format_pods,
+        } if format_pods.len() == 1
+    ));
+}
+
+#[test]
+fn pipewire_version_parser_handles_1_0_and_1_2_and_malformed_strings() {
+    assert_eq!(parse_pipewire_version("1.0.5"), Some((1, 0, 5)));
+    assert_eq!(parse_pipewire_version("1.2.0"), Some((1, 2, 0)));
+    assert_eq!(parse_pipewire_version("1.2.7"), Some((1, 2, 7)));
+    assert_eq!(parse_pipewire_version("1.2.7-rc1"), Some((1, 2, 7)));
+    assert_eq!(parse_pipewire_version(" 0.3.85 "), Some((0, 3, 85)));
+    assert_eq!(parse_pipewire_version(""), None);
+    assert_eq!(parse_pipewire_version("1.2"), None);
+    assert_eq!(parse_pipewire_version("1.2.x"), None);
+    assert_eq!(parse_pipewire_version("bad"), None);
+    assert!(pipewire_library_version().is_some());
+}
+
+#[test]
+fn slot_table_enforces_single_outstanding_lease_and_tracks_cursor_meta() {
+    let mut table = slots::SlotTable::new();
+    let mut backend = MockBackend::default();
+    let mut ids = Vec::new();
+    for i in 0..4_usize {
+        let backing = slots::allocate_slot_backing(
+            &mut backend,
+            64,
+            64,
+            PixelFormat::Xrgb8888,
+            BufferAllocationKind::MemFd,
+            u64::try_from(i).unwrap_or(0),
+        )
+        .expect("allocate memfd backing");
+        ids.push(table.insert(1, 0x1000 + i * 8, backing, i == 3));
+    }
+    assert_eq!(table.len(), 4);
+    assert!(table.any_cursor_meta());
+    assert_eq!(MAX_OUTSTANDING_LEASES, 1);
+
+    assert_eq!(table.try_mark_leased(0x1000), Some((1, ids[0])));
+    assert_eq!(table.leased_count(), 1);
+    assert!(!table.can_lease());
+    assert_eq!(table.try_mark_leased(0x1008), None);
+    assert_eq!(table.mark_returned(1, ids[0]), Some(0x1000));
+    assert!(table.can_lease());
+    assert_eq!(table.try_mark_leased(0x1008), Some((1, ids[1])));
+    assert!(table.remove_by_raw_ptr(0x1008).is_some());
+    assert_eq!(table.leased_count(), 0);
+    assert_eq!(table.len(), 3);
+}
+
+#[test]
+fn invalidate_and_empty_helpers_touch_all_planes() {
+    let mut chunks = [
+        spa_sys::spa_chunk {
+            offset: 4,
+            size: 100,
+            stride: 64,
+            flags: 0,
+        },
+        spa_sys::spa_chunk {
+            offset: 8,
+            size: 50,
+            stride: 32,
+            flags: 0,
+        },
+    ];
+    let mut datas = [
+        spa_sys::spa_data {
+            type_: DataType::DmaBuf.as_raw(),
+            flags: spa_sys::SPA_DATA_FLAG_READABLE,
+            fd: 10,
+            mapoffset: 0,
+            maxsize: 104,
+            data: ptr::null_mut(),
+            chunk: &mut chunks[0],
+        },
+        spa_sys::spa_data {
+            type_: DataType::DmaBuf.as_raw(),
+            flags: spa_sys::SPA_DATA_FLAG_READABLE,
+            fd: 11,
+            mapoffset: 0,
+            maxsize: 58,
+            data: ptr::null_mut(),
+            chunk: &mut chunks[1],
+        },
+    ];
+    let mut spa_buf = spa_sys::spa_buffer {
+        n_metas: 0,
+        n_datas: 2,
+        metas: ptr::null_mut(),
+        datas: datas.as_mut_ptr(),
+    };
+    let mut pw_buf = pipewire::sys::pw_buffer {
+        buffer: &mut spa_buf,
+        user_data: ptr::null_mut(),
+        size: 0,
+        requested: 0,
+        time: 0,
+    };
+    let raw = std::ptr::NonNull::from(&mut pw_buf);
+
+    ffi::mark_all_planes_empty(raw);
+    for chunk in &chunks {
+        assert_eq!(chunk.size, 0);
+        assert_eq!(chunk.flags, spa_sys::SPA_CHUNK_FLAG_EMPTY as i32);
     }
 
-    // Verify dual-offer build_video_format_pods() attaches the same hints on the SHM fallback pod.
-    let both_pods = build_video_format_pods(&cfg).expect("build both format pods");
-    assert_eq!(both_pods.len(), 2);
-    let fallback_pod = Pod::from_bytes(&both_pods[1]).expect("valid SHM fallback pod");
-    let mut fallback_info = pipewire::spa::param::video::VideoInfoRaw::new();
-    fallback_info
-        .parse(fallback_pod)
-        .expect("VideoInfoRaw parses SHM fallback pod");
-    assert_eq!(
-        fallback_info.color_range(),
-        spa_sys::SPA_VIDEO_COLOR_RANGE_0_255
+    ffi::invalidate_slot_data(raw);
+    for data in &datas {
+        assert_eq!(data.type_, DataType::Invalid.as_raw());
+        assert_eq!(data.fd, -1);
+        assert_eq!(data.maxsize, 0);
+        assert!(data.data.is_null());
+    }
+}
+
+#[test]
+fn stream_allocator_custom_backend_runs_without_refcell_panic() {
+    let cfg = sample_stream_config();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut st = super::SharedStreamState::new(
+        cfg,
+        tx,
+        StreamAllocator::Custom(Box::new(MockBackend::default())),
     );
-    assert_eq!(
-        fallback_info.transfer_function(),
-        spa_sys::SPA_VIDEO_TRANSFER_SRGB
-    );
-    assert_eq!(
-        fallback_info.color_primaries(),
-        spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709
-    );
+    assert!(!st.can_lease_slot());
+    assert!(st.allocator.ensure_device(Some(0xe280)).is_ok());
+}
+
+#[test]
+fn refcell_reentrancy_stress_update_cursor_and_destroy() {
+    let engine = match super::PwStreamEngine::start() {
+        Ok(engine) => engine,
+        Err(_) => return,
+    };
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut cfg = sample_stream_config();
+    cfg.dmabuf_device = None;
+    cfg.dmabuf_formats.clear();
+    if engine
+        .send(super::PwCommand::CreateStream {
+            config: cfg.clone(),
+            event_tx: tx,
+        })
+        .is_err()
+    {
+        return;
+    }
+    for i in 0..10_u32 {
+        cfg.width = 640 + i * 16;
+        cfg.height = 480 + i * 16;
+        let _ = engine.send(super::PwCommand::UpdateParams {
+            stream_id: cfg.stream_id,
+            config: cfg.clone(),
+        });
+        let _ = engine.send(super::PwCommand::PushCursorUpdate {
+            stream_id: cfg.stream_id,
+            cursor: CursorState {
+                visible: true,
+                x: i32::try_from(i).unwrap_or(0),
+                y: 10,
+                generation: u64::from(i + 1),
+                ..CursorState::default()
+            },
+        });
+        let _ = engine.send(super::PwCommand::SlotReturnedUnused {
+            stream_id: cfg.stream_id,
+            pool_generation: 1,
+            slot_id: 999,
+            retry_lease: false,
+        });
+    }
+    let _ = engine.send(super::PwCommand::DestroyStream {
+        stream_id: cfg.stream_id,
+    });
+    engine.shutdown();
+    while rx.try_recv().is_ok() {}
 }

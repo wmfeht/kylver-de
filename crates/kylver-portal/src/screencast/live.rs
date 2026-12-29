@@ -137,7 +137,7 @@ impl LiveScreenCastMediaBackend {
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
 
         let (wl_session_id, mut wl_rx) = wl
-            .start_session(source.target.clone(), cursor_mode, true)
+            .start_external_session(source.target.clone(), cursor_mode, true)
             .map_err(|err| ScreenCastError::Media(err.to_string()))?;
 
         let mut stream_cfg = StreamConfig {
@@ -149,6 +149,7 @@ impl LiveScreenCastMediaBackend {
             height: source.height.max(1),
             max_refresh_hz: source.max_refresh_hz.max(1),
             cursor_mode,
+            dmabuf_device: None,
             dmabuf_formats: Vec::new(),
             shm_formats: vec![
                 PixelFormat::Xrgb8888,
@@ -224,9 +225,6 @@ impl StreamEndpoints {
         wl_rx: &mut mpsc::UnboundedReceiver<CaptureSessionEvent>,
         cancel_token: &RequestCancelToken,
     ) -> Result<(u32, mpsc::UnboundedReceiver<PwStreamEvent>), ScreenCastError> {
-        // Await initial Wayland buffer constraints (bounded by INITIAL_CONSTRAINTS_TIMEOUT and
-        // raced against cancel_token) so real window dimensions and supported SHM formats
-        // populate StreamConfig and the reported portal stream size.
         if let Some(constraints) = wait_for_initial_constraints(wl_rx, cancel_token)
             .await
             .inspect_err(|_| self.stop_capture())?
@@ -241,7 +239,7 @@ impl StreamEndpoints {
             self.stop_capture();
             return Err(ScreenCastError::Media(err.to_string()));
         }
-        let (node_id, initial_pacing, initial_negotiated) =
+        let (node_id, initial_pacing, initial_negotiated, early_events) =
             wait_for_node_id(&mut pw_rx, cancel_token)
                 .await
                 .inspect_err(|_| self.stop())?;
@@ -253,13 +251,62 @@ impl StreamEndpoints {
                     format: negotiated,
                 });
         }
+        self.forward_early_events(early_events, initial_pacing);
+        Ok((node_id, pw_rx))
+    }
 
-        if initial_pacing == CapturePacing::Active {
+    fn forward_early_events(&self, early_events: Vec<PwStreamEvent>, pacing: CapturePacing) {
+        let mut deferred_leases = Vec::new();
+        for ev in early_events {
+            match ev {
+                PwStreamEvent::SlotLeased { .. } => deferred_leases.push(ev),
+                other => self.forward_buffer_event(other),
+            }
+        }
+        if pacing == CapturePacing::Active {
             let _ = self.wl.send_session_command(CaptureSessionCommand::Resume {
                 session_id: self.wl_session_id,
             });
         }
-        Ok((node_id, pw_rx))
+        for lease in deferred_leases {
+            self.forward_buffer_event(lease);
+        }
+    }
+
+    fn forward_buffer_event(&self, ev: PwStreamEvent) {
+        let cmd = match ev {
+            PwStreamEvent::BufferAdded {
+                pool_generation,
+                slot_id,
+                buffer,
+                ..
+            } => CaptureSessionCommand::RegisterBuffer {
+                session_id: self.wl_session_id,
+                pool_generation,
+                slot_id,
+                buffer,
+            },
+            PwStreamEvent::BufferRemoved {
+                pool_generation,
+                slot_id,
+                ..
+            } => CaptureSessionCommand::UnregisterBuffer {
+                session_id: self.wl_session_id,
+                pool_generation,
+                slot_id,
+            },
+            PwStreamEvent::SlotLeased {
+                pool_generation,
+                slot_id,
+                ..
+            } => CaptureSessionCommand::OfferSlot {
+                session_id: self.wl_session_id,
+                pool_generation,
+                slot_id,
+            },
+            _ => return,
+        };
+        let _ = self.wl.send_session_command(cmd);
     }
 }
 
@@ -344,6 +391,11 @@ impl StreamPump {
                     });
                 }
             }
+            ev @ (PwStreamEvent::BufferAdded { .. }
+            | PwStreamEvent::BufferRemoved { .. }
+            | PwStreamEvent::SlotLeased { .. }) => {
+                self.endpoints.forward_buffer_event(ev);
+            }
             PwStreamEvent::FrameConsumed {
                 pool_generation,
                 slot_index,
@@ -409,7 +461,45 @@ impl StreamPump {
                     frame: pw_frame,
                 });
             }
-            CaptureSessionEvent::CursorUpdated(_) => {}
+            CaptureSessionEvent::SlotFrameReady(frame) => {
+                let pts_ns = frame
+                    .presentation_time_ns
+                    .and_then(|ns| i64::try_from(ns).ok())
+                    .unwrap_or(-1);
+                let pw_frame = PwVideoFrame {
+                    width: frame.width,
+                    height: frame.height,
+                    stride: frame.stride,
+                    format: frame.format,
+                    payload: PwFramePayload::Slot {
+                        slot_id: frame.slot_id,
+                    },
+                    pool_generation: frame.pool_generation,
+                    slot_index: 0,
+                    pts_ns,
+                    damage: frame.damage,
+                    cursor: frame.cursor,
+                };
+                let _ = pw.send(PwCommand::PushFrame {
+                    stream_id,
+                    frame: pw_frame,
+                });
+            }
+            CaptureSessionEvent::SlotReturnedUnused {
+                pool_generation,
+                slot_id,
+                retry_lease,
+            } => {
+                let _ = pw.send(PwCommand::SlotReturnedUnused {
+                    stream_id,
+                    pool_generation,
+                    slot_id,
+                    retry_lease,
+                });
+            }
+            CaptureSessionEvent::CursorUpdated(cursor) => {
+                let _ = pw.send(PwCommand::PushCursorUpdate { stream_id, cursor });
+            }
             CaptureSessionEvent::Stopped { reason } => {
                 info!(
                     stream_id,
@@ -453,12 +543,15 @@ fn apply_session_constraints(
         changed = true;
     }
 
-    // LiveScreenCastMediaBackend captures strictly via ShmBufferPool (PwFramePayload::MemFd) and
-    // connects PipeWire streams with `StreamFlags::DRIVER | StreamFlags::MAP_BUFFERS`. Do NOT
-    // advertise compositor DMA-BUF formats until explicit DMA-BUF capture and `ALLOC_BUFFERS`
-    // export are wired end-to-end, otherwise PipeWire fails with `"Buffer allocation failed"`.
-    if !stream_cfg.dmabuf_formats.is_empty() {
-        stream_cfg.dmabuf_formats.clear();
+    if stream_cfg.dmabuf_device != constraints.dmabuf_device {
+        stream_cfg.dmabuf_device = constraints.dmabuf_device;
+        changed = true;
+    }
+
+    if stream_cfg.dmabuf_formats != constraints.dmabuf_formats {
+        stream_cfg
+            .dmabuf_formats
+            .clone_from(&constraints.dmabuf_formats);
         changed = true;
     }
 
@@ -480,7 +573,10 @@ async fn wait_for_initial_constraints(
                         "Wayland capture session stopped before initial constraints ({reason:?})"
                     )));
                 }
-                CaptureSessionEvent::FrameReady(_) | CaptureSessionEvent::CursorUpdated(_) => {}
+                CaptureSessionEvent::FrameReady(_)
+                | CaptureSessionEvent::SlotFrameReady(_)
+                | CaptureSessionEvent::SlotReturnedUnused { .. }
+                | CaptureSessionEvent::CursorUpdated(_) => {}
             }
         }
         Err(ScreenCastError::Media(
@@ -503,14 +599,23 @@ async fn wait_for_initial_constraints(
 async fn wait_for_node_id(
     pw_rx: &mut mpsc::UnboundedReceiver<PwStreamEvent>,
     cancel_token: &RequestCancelToken,
-) -> Result<(u32, CapturePacing, Option<NegotiatedFormat>), ScreenCastError> {
+) -> Result<
+    (
+        u32,
+        CapturePacing,
+        Option<NegotiatedFormat>,
+        Vec<PwStreamEvent>,
+    ),
+    ScreenCastError,
+> {
     let mut pacing = CapturePacing::Paused;
     let mut negotiated: Option<NegotiatedFormat> = None;
+    let mut early_events = Vec::new();
     let wait_fut = async {
         while let Some(ev) = pw_rx.recv().await {
             match ev {
                 PwStreamEvent::NodeIdAssigned { node_id, .. } => {
-                    return Ok((node_id, pacing, negotiated));
+                    return Ok((node_id, pacing, negotiated, early_events));
                 }
                 PwStreamEvent::PacingChanged { pacing: p, .. } => {
                     pacing = p;
@@ -527,6 +632,11 @@ async fn wait_for_node_id(
                             allocation,
                         });
                     }
+                }
+                ev @ (PwStreamEvent::BufferAdded { .. }
+                | PwStreamEvent::BufferRemoved { .. }
+                | PwStreamEvent::SlotLeased { .. }) => {
+                    early_events.push(ev);
                 }
                 PwStreamEvent::Error { message, .. } => {
                     return Err(ScreenCastError::Media(message));
