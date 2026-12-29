@@ -91,6 +91,9 @@ pub struct PkgArchArgs {
     #[arg(long, requires = "makepkg")]
     pub syncdeps: bool,
 
+    #[arg(long)]
+    pub fast: bool,
+
     #[arg(long, value_name = "NAME")]
     pub repo_name: Option<String>,
 
@@ -104,20 +107,45 @@ pub struct PkgArchArgs {
 pub trait ArchToolRunner {
     fn run_makepkg(&mut self, work_dir: &Path, args: &[&str]) -> Result<()>;
 
+    fn run_makepkg_with_env(
+        &mut self,
+        work_dir: &Path,
+        args: &[&str],
+        _env: &[(&str, Option<&str>)],
+    ) -> Result<()> {
+        self.run_makepkg(work_dir, args)
+    }
+
     fn run_repo_add(&mut self, db_path: &Path, packages: &[PathBuf]) -> Result<()>;
 }
 
 #[derive(Debug, Default)]
 pub struct ProcessArchToolRunner;
 
-impl ArchToolRunner for ProcessArchToolRunner {
-    fn run_makepkg(&mut self, work_dir: &Path, args: &[&str]) -> Result<()> {
-        let status = match Command::new("makepkg")
-            .current_dir(work_dir)
+impl ProcessArchToolRunner {
+    fn apply_env_overrides(cmd: &mut Command, env: &[(&str, Option<&str>)]) {
+        for (key, value) in env {
+            match value {
+                Some(val) => {
+                    cmd.env(key, val);
+                }
+                None => {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+    }
+
+    fn spawn_makepkg(work_dir: &Path, args: &[&str], env: &[(&str, Option<&str>)]) -> Result<()> {
+        let mut cmd = Command::new("makepkg");
+        cmd.current_dir(work_dir)
             .env("PKGDEST", work_dir)
-            .args(args)
-            .status()
-        {
+            // Keep standalone makepkg builds isolated from mise's local mold linker flags.
+            .env_remove("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
+            .env_remove("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS")
+            .args(args);
+        Self::apply_env_overrides(&mut cmd, env);
+        let status = match cmd.status() {
             Ok(status) => status,
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 bail!(
@@ -142,6 +170,21 @@ impl ArchToolRunner for ProcessArchToolRunner {
             );
         }
         Ok(())
+    }
+}
+
+impl ArchToolRunner for ProcessArchToolRunner {
+    fn run_makepkg(&mut self, work_dir: &Path, args: &[&str]) -> Result<()> {
+        Self::spawn_makepkg(work_dir, args, &[])
+    }
+
+    fn run_makepkg_with_env(
+        &mut self,
+        work_dir: &Path,
+        args: &[&str],
+        env: &[(&str, Option<&str>)],
+    ) -> Result<()> {
+        Self::spawn_makepkg(work_dir, args, env)
     }
 
     fn run_repo_add(&mut self, db_path: &Path, packages: &[PathBuf]) -> Result<()> {

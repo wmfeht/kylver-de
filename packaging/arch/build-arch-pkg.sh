@@ -369,7 +369,7 @@ built_pkg="${built_pkgs[0]}"
 
 if [[ "${VERIFY_IN_CONTAINER:-0}" == "1" ]]; then
   src_dir="/build/pkgbuild-work/src/kylver-de-${STAGED_PKGVER}"
-  xtask_bin="${src_dir}/target/release/xtask"
+  xtask_bin="${src_dir}/target/debug/xtask"
   if [[ ! -x "${xtask_bin}" ]]; then
     printf 'error: in-container verification requested but %s was not found\n' "${xtask_bin}" >&2
     exit 1

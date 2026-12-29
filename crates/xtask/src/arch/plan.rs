@@ -18,6 +18,7 @@ pub(super) struct PackagePlan<'a> {
     args: &'a PkgArchArgs,
     pkgver: String,
     makepkg_args: Vec<&'static str>,
+    cargo_target_dir: Option<PathBuf>,
     repo_root: PathBuf,
     out_dir: PathBuf,
     install_src_path: PathBuf,
@@ -69,10 +70,12 @@ impl<'a> PackagePlan<'a> {
         let srcinfo_path = out_dir.join(".SRCINFO");
         let install_dst_path = out_dir.join(ARCH_INSTALL_SCRIPTLET);
         let makepkg_args = build_makepkg_args(args);
+        let cargo_target_dir = resolve_makepkg_cargo_target_dir(args, &repo_root, env_paths);
         Ok(Self {
             args,
             pkgver,
             makepkg_args,
+            cargo_target_dir,
             repo_root,
             out_dir,
             install_src_path,
@@ -134,10 +137,16 @@ impl<'a> PackagePlan<'a> {
     fn describe_tools(&self, out: &mut dyn Write) -> Result<()> {
         let pkgver = &self.pkgver;
         if self.args.makepkg {
+            let mut env_prefix = format!("PKGDEST={}", self.out_dir.display());
+            if let Some(target_dir) = &self.cargo_target_dir {
+                env_prefix.push_str(&format!(" CARGO_TARGET_DIR={}", target_dir.display()));
+            }
+            if self.args.fast {
+                env_prefix.push_str(" KYLVER_CARGO_PROFILE=release-fast");
+            }
             writeln!(
                 out,
-                "[dry-run] Would run: PKGDEST={} makepkg {} (in {})",
-                self.out_dir.display(),
+                "[dry-run] Would run: {env_prefix} makepkg {} (in {})",
                 self.makepkg_args.join(" "),
                 self.out_dir.display()
             )?;
@@ -181,11 +190,16 @@ impl<'a> PackagePlan<'a> {
         }
 
         let sha256 = sha256_file(&self.tarball_path)?;
-        let spec = ArchPackageSpec::for_local_snapshot(
+        let base_spec = ArchPackageSpec::for_local_snapshot(
             self.pkgver.clone(),
             self.args.pkgrel,
             sha256.clone(),
         )?;
+        let spec = if self.args.fast {
+            base_spec.with_fast_options()
+        } else {
+            base_spec
+        };
         let pkgbuild_content = spec.render_pkgbuild();
         let srcinfo_content = spec.render_srcinfo();
 
@@ -229,13 +243,22 @@ impl<'a> PackagePlan<'a> {
             })?;
         }
 
+        let target_dir_str = self
+            .cargo_target_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned());
+        let mut makepkg_env: Vec<(&str, Option<&str>)> = Vec::with_capacity(2);
+        makepkg_env.push(("CARGO_TARGET_DIR", target_dir_str.as_deref()));
+        if self.args.fast {
+            makepkg_env.push(("KYLVER_CARGO_PROFILE", Some("release-fast")));
+        }
         writeln!(
             out,
             "Running `makepkg {}` in {}...",
             self.makepkg_args.join(" "),
             self.out_dir.display()
         )?;
-        runner.run_makepkg(&self.out_dir, &self.makepkg_args)?;
+        runner.run_makepkg_with_env(&self.out_dir, &self.makepkg_args, &makepkg_env)?;
 
         let built_pkgs =
             find_built_packages(&self.out_dir, Some((&self.pkgver, self.args.pkgrel)))?;
@@ -325,12 +348,26 @@ fn resolve_out_dir(args: &PkgArchArgs, repo_root: &Path, env_paths: &EnvPaths) -
     target_root.join("arch-pkg")
 }
 
+fn resolve_makepkg_cargo_target_dir(
+    args: &PkgArchArgs,
+    repo_root: &Path,
+    env_paths: &EnvPaths,
+) -> Option<PathBuf> {
+    if args.cleanbuild {
+        return None;
+    }
+    if let Some(dir) = &env_paths.cargo_target_dir {
+        return Some(dir.clone());
+    }
+    Some(repo_root.join("target/arch-pkg-cargo"))
+}
+
 fn build_makepkg_args(args: &PkgArchArgs) -> Vec<&'static str> {
     let mut cmd_args = vec!["--force", "--noconfirm"];
     if args.syncdeps {
         cmd_args.push("--syncdeps");
     }
-    if args.nocheck {
+    if args.nocheck || args.fast {
         cmd_args.push("--nocheck");
     }
     if args.cleanbuild {

@@ -1,0 +1,809 @@
+// SPDX-License-Identifier: MIT
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use clap::ValueEnum;
+
+use crate::fs_ops::{
+    atomic_install_binary, atomic_sync_dir, is_managed_file, path_exists_or_symlink,
+};
+use crate::render::{UnitRenderParams, render_dbus_service, render_systemd_unit};
+use crate::{
+    InstallLayout, TaskContext, install_managed_with_warning, reload_units,
+    remove_managed_with_log, remove_path_if_present,
+};
+
+pub const ASSET_COMPONENT_DIRS: &[(&str, &str)] = &[
+    ("extensions", "extensions"),
+    ("decorations", "decorations"),
+    ("layouts", "layouts"),
+    ("data/themes", "themes"),
+    ("workflows", "workflows"),
+    ("sync", "sync"),
+    ("rules", "rules"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BuildProfile {
+    Debug,
+    Release,
+    #[value(name = "release-fast")]
+    ReleaseFast,
+}
+
+impl BuildProfile {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+            Self::ReleaseFast => "release-fast",
+        }
+    }
+
+    #[must_use]
+    pub fn bin_subdir(self) -> &'static str {
+        match self {
+            Self::Debug => "debug",
+            Self::Release => "release",
+            Self::ReleaseFast => "release-fast",
+        }
+    }
+
+    #[must_use]
+    pub fn cargo_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Debug => &[],
+            Self::Release => &["--release"],
+            Self::ReleaseFast => &["--profile", "release-fast"],
+        }
+    }
+
+    #[must_use]
+    pub fn cargo_command_label(self) -> &'static str {
+        match self {
+            Self::Debug => "cargo build",
+            Self::Release => "cargo build --release",
+            Self::ReleaseFast => "cargo build --profile release-fast",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, ValueEnum)]
+pub enum Component {
+    Shell,
+    Settings,
+    Portal,
+    Broker,
+    Ctl,
+    Compositor,
+    Assets,
+}
+
+impl Component {
+    pub const ALL: &[Self] = &[
+        Self::Compositor,
+        Self::Shell,
+        Self::Settings,
+        Self::Portal,
+        Self::Broker,
+        Self::Ctl,
+        Self::Assets,
+    ];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shell => "shell",
+            Self::Settings => "settings",
+            Self::Portal => "portal",
+            Self::Broker => "broker",
+            Self::Ctl => "ctl",
+            Self::Compositor => "compositor",
+            Self::Assets => "assets",
+        }
+    }
+
+    #[must_use]
+    pub fn spec(self) -> ComponentSpec {
+        match self {
+            Self::Shell => ComponentSpec {
+                binary: Some("kylver-shell"),
+                unit: Some(("systemd/kylver-shell.service", "kylver-shell.service", true)),
+                dbus: Some((
+                    "data/dbus/org.kylver.Notifications.service.in",
+                    "org.kylver.Notifications.service",
+                )),
+                is_assets: false,
+            },
+            Self::Settings => ComponentSpec::binary_only("kylver-settings"),
+            Self::Portal => ComponentSpec {
+                binary: Some("kylver-portal"),
+                unit: Some((
+                    "systemd/xdg-desktop-portal-kylver.service",
+                    "xdg-desktop-portal-kylver.service",
+                    true,
+                )),
+                dbus: Some((
+                    "data/org.freedesktop.impl.portal.desktop.kylver.service",
+                    "org.freedesktop.impl.portal.desktop.kylver.service",
+                )),
+                is_assets: false,
+            },
+            Self::Broker => ComponentSpec {
+                binary: Some("kylver-broker"),
+                unit: Some((
+                    "systemd/kylver-broker.service",
+                    "kylver-broker.service",
+                    false,
+                )),
+                dbus: None,
+                is_assets: false,
+            },
+            Self::Ctl => ComponentSpec::binary_only("kylverctl"),
+            Self::Compositor => ComponentSpec::binary_only("kylver"),
+            Self::Assets => ComponentSpec {
+                binary: None,
+                unit: None,
+                dbus: None,
+                is_assets: true,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ComponentSpec {
+    pub binary: Option<&'static str>,
+    pub unit: Option<(&'static str, &'static str, bool)>,
+    pub dbus: Option<(&'static str, &'static str)>,
+    pub is_assets: bool,
+}
+
+impl ComponentSpec {
+    const fn binary_only(binary: &'static str) -> Self {
+        Self {
+            binary: Some(binary),
+            unit: None,
+            dbus: None,
+            is_assets: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ComponentInstallPlan<'a> {
+    pub components: &'a [Component],
+    pub profile: BuildProfile,
+    pub skip_build: bool,
+    pub repo_root: &'a Path,
+    pub source_bin_dir: &'a Path,
+    pub layout: &'a InstallLayout,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ComponentUninstallPaths<'a> {
+    pub bin_dir: &'a Path,
+    pub kylver_data_dir: &'a Path,
+    pub systemd_user_dir: &'a Path,
+    pub dbus_services_dir: &'a Path,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StatusPaths<'a> {
+    pub bin_dir: &'a Path,
+    pub kylver_data_dir: &'a Path,
+    pub systemd_user_dir: &'a Path,
+    pub system_prefix: &'a Path,
+}
+
+#[must_use]
+pub fn normalize_components(raw: &[Component]) -> Vec<Component> {
+    let unique: BTreeSet<Component> = raw.iter().copied().collect();
+    Component::ALL
+        .iter()
+        .copied()
+        .filter(|component| unique.contains(component))
+        .collect()
+}
+
+#[must_use]
+pub fn packages_for_components(components: &[Component]) -> Vec<&'static str> {
+    components
+        .iter()
+        .filter_map(|component| component.spec().binary)
+        .collect()
+}
+
+pub(crate) fn validate_components(plan: &ComponentInstallPlan<'_>) -> Result<()> {
+    for component in plan.components {
+        validate_component(*component, plan)?;
+    }
+    Ok(())
+}
+
+fn validate_component(component: Component, plan: &ComponentInstallPlan<'_>) -> Result<()> {
+    let spec = component.spec();
+    if let Some(bin) = spec.binary {
+        ensure_built_binary(plan.source_bin_dir, bin, plan.profile)?;
+    }
+    if let Some((unit_src, _, _)) = spec.unit {
+        ensure_source_file(&plan.repo_root.join(unit_src))?;
+    }
+    if let Some((dbus_src, _)) = spec.dbus {
+        ensure_source_file(&plan.repo_root.join(dbus_src))?;
+    }
+    if spec.is_assets {
+        validate_asset_dirs(plan.repo_root)?;
+    }
+    Ok(())
+}
+
+fn ensure_built_binary(source_bin_dir: &Path, bin: &str, profile: BuildProfile) -> Result<()> {
+    let bin_path = source_bin_dir.join(bin);
+    if !bin_path.is_file() {
+        anyhow::bail!(
+            "built binary `{bin}` not found at {} (run `{} -p {bin}` or pass --source-bin-dir)",
+            bin_path.display(),
+            profile.cargo_command_label(),
+        );
+    }
+    Ok(())
+}
+
+fn ensure_source_file(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        anyhow::bail!("required source asset not found at {}", path.display());
+    }
+    Ok(())
+}
+
+fn validate_asset_dirs(repo_root: &Path) -> Result<()> {
+    for (rel_src, _) in ASSET_COMPONENT_DIRS {
+        let src_dir = repo_root.join(rel_src);
+        if !src_dir.is_dir() {
+            anyhow::bail!("bundled asset directory not found at {}", src_dir.display());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn install_selected_dry_run(
+    plan: &ComponentInstallPlan<'_>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let packages = packages_for_components(plan.components);
+    if !plan.skip_build && !packages.is_empty() {
+        writeln!(
+            out,
+            "[dry-run] Would run: {} -p {} (in {})",
+            plan.profile.cargo_command_label(),
+            packages.join(" -p "),
+            plan.repo_root.display()
+        )?;
+    }
+
+    let mut needs_daemon_reload = false;
+    for component in plan.components {
+        needs_daemon_reload |= describe_component_install(*component, plan, out)?;
+    }
+
+    finish_dry_run(plan.components, needs_daemon_reload, out)
+}
+
+fn describe_component_install(
+    component: Component,
+    plan: &ComponentInstallPlan<'_>,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    let spec = component.spec();
+    if let Some(bin) = spec.binary {
+        writeln!(
+            out,
+            "[dry-run] Would install binary: {} -> {} (0755)",
+            plan.source_bin_dir.join(bin).display(),
+            plan.layout.install_bin_dir.join(bin).display()
+        )?;
+    }
+    let touched_unit = describe_unit_install(spec.unit, plan, out)?;
+    if let Some((dbus_src, dbus_name)) = spec.dbus {
+        writeln!(
+            out,
+            "[dry-run] Would install managed D-Bus activation file: {} -> {} (0644)",
+            plan.repo_root.join(dbus_src).display(),
+            plan.layout.dbus_services_dir.join(dbus_name).display()
+        )?;
+    }
+    if spec.is_assets {
+        describe_asset_sync(plan, out)?;
+    }
+    Ok(touched_unit)
+}
+
+fn describe_unit_install(
+    unit: Option<(&str, &str, bool)>,
+    plan: &ComponentInstallPlan<'_>,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    let Some((unit_src, unit_name, _)) = unit else {
+        return Ok(false);
+    };
+    writeln!(
+        out,
+        "[dry-run] Would install managed systemd unit: {} -> {} (0644)",
+        plan.repo_root.join(unit_src).display(),
+        plan.layout.systemd_user_dir.join(unit_name).display()
+    )?;
+    Ok(true)
+}
+
+fn describe_asset_sync(plan: &ComponentInstallPlan<'_>, out: &mut dyn Write) -> Result<()> {
+    for (rel_src, dest_subdir) in ASSET_COMPONENT_DIRS {
+        writeln!(
+            out,
+            "[dry-run] Would atomically sync directory: {} -> {}",
+            plan.repo_root.join(rel_src).display(),
+            plan.layout
+                .install_kylver_data_dir
+                .join(dest_subdir)
+                .display()
+        )?;
+    }
+    writeln!(out, "[dry-run] Would run: kylverctl reload")?;
+    Ok(())
+}
+
+fn finish_dry_run(
+    components: &[Component],
+    needs_daemon_reload: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if needs_daemon_reload {
+        writeln!(out, "[dry-run] Would run: systemctl --user daemon-reload")?;
+    }
+    for component in components {
+        describe_post_change_action(*component, out)?;
+    }
+    writeln!(out, "[dry-run] Dry run complete; no changes were made.")?;
+    Ok(())
+}
+
+pub(crate) fn install_selected(
+    plan: &ComponentInstallPlan<'_>,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    let packages = packages_for_components(plan.components);
+    if !plan.skip_build && !packages.is_empty() {
+        writeln!(
+            ctx.stdout,
+            "Building {} ({})...",
+            packages.join(", "),
+            plan.profile.as_str()
+        )?;
+        ctx.builder.build(plan.repo_root, plan.profile, &packages)?;
+    }
+
+    validate_components(plan)?;
+
+    let mut needs_daemon_reload = false;
+    for component in plan.components {
+        needs_daemon_reload |= install_component(*component, plan, ctx)?;
+    }
+
+    apply_post_change_batch(plan.components, needs_daemon_reload, false, ctx)?;
+    writeln!(ctx.stdout, "Kylver component installation complete.")?;
+    Ok(())
+}
+
+fn install_component(
+    component: Component,
+    plan: &ComponentInstallPlan<'_>,
+    ctx: &mut TaskContext<'_>,
+) -> Result<bool> {
+    let spec = component.spec();
+    if let Some(bin) = spec.binary {
+        install_binary_file(plan.source_bin_dir, plan.layout, bin, ctx)?;
+    }
+    let touched_unit = install_unit_file(spec.unit, plan, ctx)?;
+    if let Some((dbus_src, dbus_name)) = spec.dbus {
+        install_dbus_file(dbus_src, dbus_name, plan, ctx)?;
+    }
+    if spec.is_assets {
+        sync_component_assets(plan, ctx)?;
+    }
+    Ok(touched_unit)
+}
+
+fn install_binary_file(
+    source_bin_dir: &Path,
+    layout: &InstallLayout,
+    bin: &str,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    let src = source_bin_dir.join(bin);
+    let dst = layout.install_bin_dir.join(bin);
+    writeln!(
+        ctx.stdout,
+        "Installing binary {} -> {}",
+        src.display(),
+        dst.display()
+    )?;
+    atomic_install_binary(&src, &dst)?;
+    Ok(())
+}
+
+fn install_unit_file(
+    unit: Option<(&str, &str, bool)>,
+    plan: &ComponentInstallPlan<'_>,
+    ctx: &mut TaskContext<'_>,
+) -> Result<bool> {
+    let Some((unit_src, unit_name, ensure_malloc_tuning)) = unit else {
+        return Ok(false);
+    };
+    let src_path = plan.repo_root.join(unit_src);
+    let template = std::fs::read_to_string(&src_path)
+        .with_context(|| format!("read systemd template {}", src_path.display()))?;
+    let rendered = render_systemd_unit(
+        &template,
+        &UnitRenderParams {
+            bin_dir: &plan.layout.runtime_bin_dir,
+            data_dir: &plan.layout.runtime_kylver_data_dir,
+            ensure_malloc_tuning,
+        },
+    );
+    install_managed_with_warning(
+        &plan.layout.systemd_user_dir.join(unit_name),
+        &rendered,
+        ctx,
+    )?;
+    Ok(true)
+}
+
+fn install_dbus_file(
+    dbus_src: &str,
+    dbus_name: &str,
+    plan: &ComponentInstallPlan<'_>,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    let src_path = plan.repo_root.join(dbus_src);
+    let template = std::fs::read_to_string(&src_path)
+        .with_context(|| format!("read D-Bus template {}", src_path.display()))?;
+    let rendered = render_dbus_service(&template, &plan.layout.runtime_bin_dir);
+    install_managed_with_warning(
+        &plan.layout.dbus_services_dir.join(dbus_name),
+        &rendered,
+        ctx,
+    )
+}
+
+fn sync_component_assets(plan: &ComponentInstallPlan<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
+    for (rel_src, dest_subdir) in ASSET_COMPONENT_DIRS {
+        let src = plan.repo_root.join(rel_src);
+        let dst = plan.layout.install_kylver_data_dir.join(dest_subdir);
+        writeln!(
+            ctx.stdout,
+            "Syncing bundled {} -> {}",
+            src.display(),
+            dst.display()
+        )?;
+        atomic_sync_dir(&src, &dst)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn uninstall_selected_dry_run(
+    components: &[Component],
+    paths: &ComponentUninstallPaths<'_>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let mut needs_daemon_reload = false;
+    for component in components {
+        needs_daemon_reload |= describe_component_uninstall(*component, paths, out)?;
+    }
+    finish_dry_run(components, needs_daemon_reload, out)
+}
+
+fn describe_component_uninstall(
+    component: Component,
+    paths: &ComponentUninstallPaths<'_>,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    let spec = component.spec();
+    if let Some(bin) = spec.binary {
+        writeln!(
+            out,
+            "[dry-run] Would remove binary: {}",
+            paths.bin_dir.join(bin).display()
+        )?;
+    }
+    let touched_unit = describe_unit_removal(spec.unit, paths, out)?;
+    if let Some((_, dbus_name)) = spec.dbus {
+        writeln!(
+            out,
+            "[dry-run] Would remove managed D-Bus activation file: {}",
+            paths.dbus_services_dir.join(dbus_name).display()
+        )?;
+    }
+    if spec.is_assets {
+        describe_asset_removal(paths.kylver_data_dir, out)?;
+    }
+    Ok(touched_unit)
+}
+
+fn describe_unit_removal(
+    unit: Option<(&str, &str, bool)>,
+    paths: &ComponentUninstallPaths<'_>,
+    out: &mut dyn Write,
+) -> Result<bool> {
+    let Some((_, unit_name, _)) = unit else {
+        return Ok(false);
+    };
+    writeln!(
+        out,
+        "[dry-run] Would remove managed systemd unit: {}",
+        paths.systemd_user_dir.join(unit_name).display()
+    )?;
+    Ok(true)
+}
+
+fn describe_asset_removal(kylver_data_dir: &Path, out: &mut dyn Write) -> Result<()> {
+    for (_, dest_subdir) in ASSET_COMPONENT_DIRS {
+        writeln!(
+            out,
+            "[dry-run] Would remove asset directory: {}",
+            kylver_data_dir.join(dest_subdir).display()
+        )?;
+    }
+    writeln!(out, "[dry-run] Would run: kylverctl reload")?;
+    Ok(())
+}
+
+pub(crate) fn uninstall_selected(
+    components: &[Component],
+    paths: &ComponentUninstallPaths<'_>,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    let mut needs_daemon_reload = false;
+    for component in components {
+        needs_daemon_reload |= uninstall_component(*component, paths, ctx)?;
+    }
+    apply_post_change_batch(components, needs_daemon_reload, true, ctx)?;
+    writeln!(ctx.stdout, "Kylver component uninstall complete.")?;
+    Ok(())
+}
+
+fn uninstall_component(
+    component: Component,
+    paths: &ComponentUninstallPaths<'_>,
+    ctx: &mut TaskContext<'_>,
+) -> Result<bool> {
+    let spec = component.spec();
+    if let Some(bin) = spec.binary {
+        remove_binary_if_present(&paths.bin_dir.join(bin), ctx)?;
+    }
+    let touched_unit = if let Some((_, unit_name, _)) = spec.unit {
+        remove_managed_with_log(&paths.systemd_user_dir.join(unit_name), ctx)?;
+        true
+    } else {
+        false
+    };
+    if let Some((_, dbus_name)) = spec.dbus {
+        remove_managed_with_log(&paths.dbus_services_dir.join(dbus_name), ctx)?;
+    }
+    if spec.is_assets {
+        remove_asset_dirs(paths.kylver_data_dir, ctx)?;
+    }
+    Ok(touched_unit)
+}
+
+fn remove_binary_if_present(path: &Path, ctx: &mut TaskContext<'_>) -> Result<()> {
+    if !path_exists_or_symlink(path) {
+        return Ok(());
+    }
+    writeln!(ctx.stdout, "Removing binary {}", path.display())?;
+    std::fs::remove_file(path).with_context(|| format!("remove binary {}", path.display()))
+}
+
+fn remove_asset_dirs(kylver_data_dir: &Path, ctx: &mut TaskContext<'_>) -> Result<()> {
+    for (_, dest_subdir) in ASSET_COMPONENT_DIRS {
+        remove_path_if_present(&kylver_data_dir.join(dest_subdir), "asset directory", ctx)?;
+    }
+    Ok(())
+}
+
+fn apply_post_change_batch(
+    components: &[Component],
+    needs_daemon_reload: bool,
+    is_uninstall: bool,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    if needs_daemon_reload {
+        reload_units(ctx)?;
+    }
+    for component in components {
+        apply_post_change_action(*component, is_uninstall, ctx)?;
+    }
+    Ok(())
+}
+
+fn describe_post_change_action(component: Component, out: &mut dyn Write) -> Result<()> {
+    match component {
+        Component::Shell => writeln!(
+            out,
+            "[dry-run] Would restart kylver-shell (systemctl --user restart kylver-shell.service if active, else kylverctl shell restart)"
+        )?,
+        Component::Portal => writeln!(
+            out,
+            "[dry-run] Would run: systemctl --user restart xdg-desktop-portal-kylver.service"
+        )?,
+        Component::Broker => writeln!(
+            out,
+            "[dry-run] Would run: systemctl --user restart kylver-broker.service"
+        )?,
+        Component::Compositor => writeln!(
+            out,
+            "[dry-run] Note: compositor changes take effect on next login (live session untouched)."
+        )?,
+        Component::Settings | Component::Ctl | Component::Assets => {}
+    }
+    Ok(())
+}
+
+fn apply_post_change_action(
+    component: Component,
+    is_uninstall: bool,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    match component {
+        Component::Shell => restart_shell(ctx),
+        Component::Portal => restart_unit("xdg-desktop-portal-kylver.service", ctx),
+        Component::Broker => restart_unit("kylver-broker.service", ctx),
+        Component::Assets => trigger_control(&["reload"], ctx),
+        Component::Settings | Component::Ctl => report_next_launch(component, is_uninstall, ctx),
+        Component::Compositor => {
+            writeln!(
+                ctx.stdout,
+                "Note: compositor change takes effect on next login; the live session was left running."
+            )?;
+            Ok(())
+        }
+    }
+}
+
+fn report_next_launch(
+    component: Component,
+    is_uninstall: bool,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    let message = if is_uninstall {
+        "reverted to system install on next launch."
+    } else {
+        "override ready on next launch."
+    };
+    writeln!(ctx.stdout, "{} {message}", component.as_str())?;
+    Ok(())
+}
+
+fn restart_shell(ctx: &mut TaskContext<'_>) -> Result<()> {
+    let active = ctx
+        .systemctl
+        .run_user(&["is-active", "kylver-shell.service"])?;
+    if active.success {
+        return restart_unit("kylver-shell.service", ctx);
+    }
+    writeln!(
+        ctx.stdout,
+        "kylver-shell.service is not active; requesting respawn via `kylverctl shell restart`."
+    )?;
+    trigger_control(&["shell", "restart"], ctx)
+}
+
+fn restart_unit(unit: &str, ctx: &mut TaskContext<'_>) -> Result<()> {
+    let outcome = ctx.systemctl.run_user(&["restart", unit])?;
+    if outcome.success {
+        writeln!(ctx.stdout, "Restarted {unit}.")?;
+    } else {
+        writeln!(
+            ctx.stderr,
+            "warning: `systemctl --user restart {unit}` did not succeed: {}",
+            outcome.stderr.trim()
+        )?;
+    }
+    Ok(())
+}
+
+fn trigger_control(args: &[&str], ctx: &mut TaskContext<'_>) -> Result<()> {
+    let outcome = ctx.control.run_kylverctl(args)?;
+    if outcome.success {
+        writeln!(ctx.stdout, "Ran `kylverctl {}`.", args.join(" "))?;
+    } else {
+        writeln!(
+            ctx.stderr,
+            "warning: `kylverctl {}` did not succeed: {}",
+            args.join(" "),
+            outcome.stderr.trim()
+        )?;
+    }
+    Ok(())
+}
+
+pub fn render_status(paths: &StatusPaths<'_>, out: &mut dyn Write) -> Result<()> {
+    writeln!(out, "{:<12} {:<46} System", "Component", "Local Override")?;
+    for component in Component::ALL {
+        render_component_status(*component, paths, out)?;
+    }
+    Ok(())
+}
+
+fn render_component_status(
+    component: Component,
+    paths: &StatusPaths<'_>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let spec = component.spec();
+    if let Some(bin) = spec.binary {
+        let sys_bin_dir = paths.system_prefix.join("bin");
+        writeln!(
+            out,
+            "{:<12} {:<46} {}",
+            component.as_str(),
+            format_path_presence(&paths.bin_dir.join(bin)),
+            format_path_presence(&sys_bin_dir.join(bin))
+        )?;
+        render_unit_status(spec.unit, paths.systemd_user_dir, out)?;
+    } else if spec.is_assets {
+        let sys_data_dir = paths.system_prefix.join("share/kylver");
+        render_asset_status(paths.kylver_data_dir, &sys_data_dir, out)?;
+    }
+    Ok(())
+}
+
+fn render_unit_status(
+    unit: Option<(&str, &str, bool)>,
+    systemd_user_dir: &Path,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let Some((_, unit_name, _)) = unit else {
+        return Ok(());
+    };
+    let unit_path = systemd_user_dir.join(unit_name);
+    if !path_exists_or_symlink(&unit_path) {
+        return Ok(());
+    }
+    let managed = if is_managed_file(&unit_path).unwrap_or(false) {
+        "managed"
+    } else {
+        "unmanaged"
+    };
+    writeln!(out, "  {:<10} {} ({managed})", "unit", unit_path.display())?;
+    Ok(())
+}
+
+fn render_asset_status(
+    kylver_data_dir: &Path,
+    sys_data_dir: &Path,
+    out: &mut dyn Write,
+) -> Result<()> {
+    writeln!(out, "assets")?;
+    for (_, subdir) in ASSET_COMPONENT_DIRS {
+        writeln!(
+            out,
+            "  {:<10} {:<46} {}",
+            subdir,
+            format_path_presence(&kylver_data_dir.join(subdir)),
+            format_path_presence(&sys_data_dir.join(subdir))
+        )?;
+    }
+    Ok(())
+}
+
+fn format_path_presence(path: &Path) -> String {
+    if path_exists_or_symlink(path) {
+        path.display().to_string()
+    } else {
+        "-".to_owned()
+    }
+}

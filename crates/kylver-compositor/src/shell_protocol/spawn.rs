@@ -136,18 +136,60 @@ pub(super) fn launch(
 
 #[must_use]
 pub fn resolve_shell_binary(binary_hint: Option<&Path>) -> PathBuf {
+    let env_bin = std::env::var_os("KYLVER_SHELL_BIN").map(PathBuf::from);
+    let current_exe = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_shell_binary_with(
+        binary_hint,
+        env_bin.as_deref(),
+        current_exe.as_deref(),
+        home.as_deref(),
+    )
+}
+
+fn resolve_shell_binary_with(
+    binary_hint: Option<&Path>,
+    env_bin: Option<&Path>,
+    current_exe: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
     if let Some(hint) = binary_hint {
         return hint.to_path_buf();
     }
-    if let Some(env_bin) = std::env::var_os("KYLVER_SHELL_BIN").filter(|v| !v.is_empty()) {
-        return PathBuf::from(env_bin);
+    if let Some(env_bin) = env_bin.filter(|v| !v.as_os_str().is_empty()) {
+        return env_bin.to_path_buf();
+    }
+    if let Some(exe) = current_exe {
+        if is_system_install_exe(exe)
+            && let Some(local_override) = home.and_then(local_shell_override)
+        {
+            return local_override;
+        }
+        if let Some(sibling) = sibling_binary(exe) {
+            return sibling;
+        }
     }
 
-    std::env::current_exe()
-        .ok()
-        .as_deref()
-        .and_then(sibling_binary)
+    home.and_then(local_shell_override)
         .unwrap_or_else(|| PathBuf::from("kylver-shell"))
+}
+
+fn is_system_install_exe(exe: &Path) -> bool {
+    exe.starts_with("/usr/bin") || exe.starts_with("/usr/local/bin")
+}
+
+fn local_shell_override(home: &Path) -> Option<PathBuf> {
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    let candidate = home.join(".local/bin/kylver-shell");
+    is_executable_file(&candidate).then_some(candidate)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
 }
 
 fn sibling_binary(exe: &Path) -> Option<PathBuf> {
@@ -158,4 +200,106 @@ fn sibling_binary(exe: &Path) -> Option<PathBuf> {
         .take(5)
         .map(|dir| dir.join("kylver-shell"))
         .find(|candidate| candidate.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, "#!/bin/sh\n").expect("write stub");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+
+    #[test]
+    fn resolve_shell_binary_prefers_hint_then_env_then_local_override_for_system_exe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let local_override = home.join(".local/bin/kylver-shell");
+        write_exec(&local_override);
+
+        let hint = Path::new("/custom/kylver-shell");
+        assert_eq!(
+            resolve_shell_binary_with(
+                Some(hint),
+                Some(Path::new("/env/kylver-shell")),
+                Some(Path::new("/usr/bin/kylver")),
+                Some(&home),
+            ),
+            hint
+        );
+
+        let env_bin = Path::new("/env/kylver-shell");
+        assert_eq!(
+            resolve_shell_binary_with(
+                None,
+                Some(env_bin),
+                Some(Path::new("/usr/bin/kylver")),
+                Some(&home),
+            ),
+            env_bin
+        );
+
+        assert_eq!(
+            resolve_shell_binary_with(None, None, Some(Path::new("/usr/bin/kylver")), Some(&home),),
+            local_override
+        );
+        assert_eq!(
+            resolve_shell_binary_with(
+                None,
+                None,
+                Some(Path::new("/usr/local/bin/kylver")),
+                Some(&home),
+            ),
+            local_override
+        );
+    }
+
+    #[test]
+    fn resolve_shell_binary_keeps_dev_sibling_over_local_override() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        write_exec(&home.join(".local/bin/kylver-shell"));
+
+        let dev_dir = tmp.path().join("repo/target/debug");
+        let dev_compositor = dev_dir.join("kylver");
+        let dev_shell = dev_dir.join("kylver-shell");
+        write_exec(&dev_compositor);
+        write_exec(&dev_shell);
+
+        assert_eq!(
+            resolve_shell_binary_with(
+                None,
+                Some(Path::new("")),
+                Some(&dev_compositor),
+                Some(&home)
+            ),
+            dev_shell
+        );
+    }
+
+    #[test]
+    fn resolve_shell_binary_ignores_non_executable_local_override() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let local_override = home.join(".local/bin/kylver-shell");
+        fs::create_dir_all(local_override.parent().expect("parent")).expect("mkdir");
+        fs::write(&local_override, "not executable").expect("write");
+        fs::set_permissions(&local_override, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        assert_eq!(
+            resolve_shell_binary_with(
+                None,
+                None,
+                Some(Path::new("/nonexistent/bin/kylver")),
+                Some(&home),
+            ),
+            PathBuf::from("kylver-shell")
+        );
+    }
 }

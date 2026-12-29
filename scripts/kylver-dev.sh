@@ -6,7 +6,7 @@ set -euo pipefail
 # Builds kylver, kylver-shell, and kylverctl, then launches an isolated nested kylver development
 # compositor window (with out-of-process GPU-free kylver-shell) and spawns a terminal inside it.
 # Usage: ./scripts/kylver-dev.sh [extra kylver args...]
-# Override build profile via KYLVER_PROFILE=debug|release (default: debug).
+# Override build profile via KYLVER_PROFILE=debug|release|release-fast (default: debug).
 # Override terminal via KYLVER_DEV_TERMINAL or TERMINAL (e.g. KYLVER_DEV_TERMINAL=ghostty).
 # Override control socket via KYLVER_DEV_SOCKET.
 
@@ -24,8 +24,12 @@ case "$profile" in
     bin_dir="${target_dir}/release"
     cargo_profile_args+=(--release)
     ;;
+  release-fast)
+    bin_dir="${target_dir}/release-fast"
+    cargo_profile_args+=(--profile release-fast)
+    ;;
   *)
-    echo "Unsupported KYLVER_PROFILE='${profile}' (expected 'debug' or 'release')" >&2
+    echo "Unsupported KYLVER_PROFILE='${profile}' (expected 'debug', 'release', or 'release-fast')" >&2
     exit 1
     ;;
 esac

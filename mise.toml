@@ -9,10 +9,12 @@ rust = { version = "1.100.1", components = ["clippy", "rustfmt", "rust-analyzer"
 "aqua:crate-ci/typos" = "1.50.1"
 "aqua:luau-lang/luau" = "0.750"
 "github:JohnnyMorganz/luau-lsp" = "1.71.0"
+"aqua:rui314/mold" = "3.1.0"
 
 [env]
 CARGO_TERM_COLOR = "always"
 RUST_LOG = "kylver=info,kylver_compositor=info,kylver_gpu=info,kylver_portal=info,kylver_shell=info,kylver_shell_core=info,kylver_services=info"
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS = "-C link-arg=-fuse-ld=mold"
 
 [tasks.fmt]
 description = "Check Rust formatting across the workspace"
@@ -60,7 +62,24 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   KYLVER_SYNC_DIR="$PWD/sync" \
   KYLVER_SEARCH_PROVIDERS_DIR="$PWD/search_providers" \
   KYLVER_RULES_DIR="$PWD/rules" \
-  cargo test --workspace --all-targets --all-features "$@"
+  bash -euo pipefail -c '
+    use_nextest=0
+    if command -v cargo-nextest >/dev/null 2>&1; then
+      use_nextest=1
+      for arg in "$@"; do
+        case "$arg" in
+          --|--doc|--nocapture|--ignored|--include-ignored|--exact|--show-output|--test-threads|--test-threads=*|--skip|--format|--format=*|--list|--quiet|-q)
+            use_nextest=0
+            break
+            ;;
+        esac
+      done
+    fi
+    if (( use_nextest )); then
+      exec cargo nextest run --workspace --all-targets --all-features "$@"
+    fi
+    exec cargo test --workspace --all-targets --all-features "$@"
+  ' -- "$@"
 '''
 
 [tasks.test-compositor]
@@ -194,17 +213,17 @@ exec "${target_dir}/debug/kylver" "$@"
 '''
 
 [tasks."run:release"]
-description = "Build and run release kylver + kylver-shell + kylver-settings (auto-detects DRM on VT or nested in a desktop session)"
+description = "Build and run release-fast kylver + kylver-shell + kylver-settings (auto-detects DRM on VT or nested in a desktop session)"
 raw_args = true
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build --release -p kylver -p kylver-shell -p kylver-settings -p kylverctl
+cargo build --profile release-fast -p kylver -p kylver-shell -p kylver-settings -p kylverctl
 target_dir="${CARGO_TARGET_DIR:-$PWD/target}"
-export KYLVER_SHELL_BIN="${target_dir}/release/kylver-shell"
-export KYLVER_SETTINGS_BIN="${target_dir}/release/kylver-settings"
+export KYLVER_SHELL_BIN="${target_dir}/release-fast/kylver-shell"
+export KYLVER_SETTINGS_BIN="${target_dir}/release-fast/kylver-settings"
 export KYLVER_EXTENSIONS_DIR="${KYLVER_EXTENSIONS_DIR:-$PWD/extensions}"
-exec "${target_dir}/release/kylver" "$@"
+exec "${target_dir}/release-fast/kylver" "$@"
 '''
 
 [tasks."vt:debug"]
@@ -246,9 +265,9 @@ raw_args = true
 run = "KYLVER_PROFILE=debug ./scripts/kylver-dev.sh"
 
 [tasks."dev:release"]
-description = "Launch an isolated nested release kylver dev compositor window with a terminal"
+description = "Launch an isolated nested release-fast kylver dev compositor window with a terminal"
 raw_args = true
-run = "KYLVER_PROFILE=release ./scripts/kylver-dev.sh"
+run = "KYLVER_PROFILE=release-fast ./scripts/kylver-dev.sh"
 
 [tasks.dev-compositor]
 description = "Run the debug kylver compositor binary directly"
@@ -346,6 +365,11 @@ run = "cargo run -p xtask -- pkg-arch --stage-only"
 description = "Build and verify a native Arch Linux package and local pacman repository (kylver-local)"
 raw_args = true
 run = "cargo run -p xtask -- pkg-arch --makepkg --repo-name kylver-local"
+
+[tasks."pkg:arch:fast"]
+description = "Build and verify a fast local Arch Linux package (release-fast, !debug, !lto, --nocheck) and local pacman repository"
+raw_args = true
+run = "cargo run -p xtask -- pkg-arch --makepkg --fast --repo-name kylver-local"
 
 [tasks."pkg:arch:container"]
 description = "Build and verify the Arch Linux package inside an Arch Linux container (docker/podman)"

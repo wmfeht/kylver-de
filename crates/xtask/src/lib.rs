@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 pub mod arch;
+pub mod components;
 mod dry_run;
 pub mod fs_ops;
 pub mod render;
@@ -12,6 +13,10 @@ pub use crate::arch::{
     ArchPackageSpec, ArchSourceMode, ArchToolRunner, PkgArchArgs, ProcessArchToolRunner, Sha256,
     derive_arch_pkgver, read_workspace_version, run_pkg_arch, run_pkg_arch_with_runner,
     sha256_bytes, sha256_file, validate_arch_pkgver, validate_arch_repo_name,
+};
+pub use crate::components::{
+    ASSET_COMPONENT_DIRS, BuildProfile, Component, ComponentSpec, StatusPaths,
+    normalize_components, packages_for_components, render_status,
 };
 pub use crate::verify::{
     ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, REQUIRED_ARCH_DEPENDS, VerifyArchPkgArgs,
@@ -35,7 +40,10 @@ use crate::render::{
     UnitRenderParams, render_dbus_service, render_managed_config_file, render_settings_desktop,
     render_systemd_unit, render_wayland_session_desktop,
 };
-use crate::runner::{BuildRunner, CargoBuildRunner, ProcessSystemctlRunner, SystemctlRunner};
+use crate::runner::{
+    BuildRunner, CargoBuildRunner, ControlRunner, ProcessControlRunner, ProcessSystemctlRunner,
+    SystemctlRunner,
+};
 
 pub const BINARIES: &[&str] = &[
     "kylver",
@@ -117,7 +125,7 @@ pub enum Command {
     PkgArch(PkgArchArgs),
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct InstallArgs {
     #[arg(long, conflicts_with_all = ["destdir", "prefix"])]
     pub local: bool,
@@ -145,9 +153,30 @@ pub struct InstallArgs {
 
     #[arg(long, value_name = "DIR")]
     pub repo_root: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        requires = "local",
+        conflicts_with = "status"
+    )]
+    pub only: Vec<Component>,
+
+    #[arg(long, value_enum, conflicts_with_all = ["debug", "release"])]
+    pub profile: Option<BuildProfile>,
+
+    #[arg(long, conflicts_with_all = ["profile", "release"])]
+    pub debug: bool,
+
+    #[arg(long, conflicts_with_all = ["profile", "debug"])]
+    pub release: bool,
+
+    #[arg(long, requires = "local", conflicts_with_all = ["destdir", "prefix", "dry_run", "skip_build", "only", "enable_systemd"])]
+    pub status: bool,
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct UninstallArgs {
     #[arg(long)]
     pub local: bool,
@@ -160,6 +189,15 @@ pub struct UninstallArgs {
 
     #[arg(long, value_name = "DIR")]
     pub bin_dir: Option<PathBuf>,
+
+    #[arg(
+        long,
+        value_enum,
+        value_delimiter = ',',
+        requires = "local",
+        conflicts_with = "purge_config"
+    )]
+    pub only: Vec<Component>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -316,6 +354,7 @@ pub struct TaskContext<'a> {
     pub env_paths: &'a EnvPaths,
     pub systemctl: &'a mut dyn SystemctlRunner,
     pub builder: &'a mut dyn BuildRunner,
+    pub control: &'a mut dyn ControlRunner,
     pub stdout: &'a mut dyn Write,
     pub stderr: &'a mut dyn Write,
 }
@@ -325,12 +364,14 @@ pub fn run_cli() -> Result<()> {
     let env_paths = EnvPaths::from_env();
     let mut systemctl = ProcessSystemctlRunner;
     let mut builder = CargoBuildRunner;
+    let mut control = ProcessControlRunner;
     let mut stdout = std::io::stdout().lock();
     let mut stderr = std::io::stderr().lock();
     let mut ctx = TaskContext {
         env_paths: &env_paths,
         systemctl: &mut systemctl,
         builder: &mut builder,
+        control: &mut control,
         stdout: &mut stdout,
         stderr: &mut stderr,
     };
@@ -344,7 +385,29 @@ pub fn run_cli() -> Result<()> {
     }
 }
 
-fn resolve_source_bin_dir(args: &InstallArgs, repo_root: &Path, env_paths: &EnvPaths) -> PathBuf {
+fn resolve_build_profile(args: &InstallArgs) -> BuildProfile {
+    if args.debug {
+        return BuildProfile::Debug;
+    }
+    if args.release {
+        return BuildProfile::Release;
+    }
+    if let Some(profile) = args.profile {
+        return profile;
+    }
+    if args.local {
+        BuildProfile::ReleaseFast
+    } else {
+        BuildProfile::Release
+    }
+}
+
+fn resolve_source_bin_dir(
+    args: &InstallArgs,
+    profile: BuildProfile,
+    repo_root: &Path,
+    env_paths: &EnvPaths,
+) -> PathBuf {
     if let Some(dir) = &args.source_bin_dir {
         return dir.clone();
     }
@@ -352,22 +415,27 @@ fn resolve_source_bin_dir(args: &InstallArgs, repo_root: &Path, env_paths: &EnvP
         .cargo_target_dir
         .clone()
         .unwrap_or_else(|| repo_root.join("target"));
-    target_root.join("release")
+    target_root.join(profile.bin_subdir())
 }
 
-fn validate_install_sources(repo_root: &Path, source_bin_dir: &Path) -> Result<()> {
-    validate_binaries(source_bin_dir)?;
+fn validate_install_sources(
+    repo_root: &Path,
+    source_bin_dir: &Path,
+    profile: BuildProfile,
+) -> Result<()> {
+    validate_binaries(source_bin_dir, profile)?;
     validate_asset_dirs(repo_root)?;
     validate_templates(repo_root)
 }
 
-fn validate_binaries(source_bin_dir: &Path) -> Result<()> {
+fn validate_binaries(source_bin_dir: &Path, profile: BuildProfile) -> Result<()> {
     for bin in BINARIES {
         let bin_path = source_bin_dir.join(bin);
         if !bin_path.is_file() {
             bail!(
-                "built binary `{bin}` not found at {} (run `cargo build --release` or pass --source-bin-dir)",
-                bin_path.display()
+                "built binary `{bin}` not found at {} (run `{}` or pass --source-bin-dir)",
+                bin_path.display(),
+                profile.cargo_command_label(),
             );
         }
     }
@@ -411,46 +479,110 @@ fn validate_templates(repo_root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> {
-    let repo_root = resolve_repo_root(args.repo_root.as_deref())?;
-    let source_bin_dir = resolve_source_bin_dir(args, &repo_root, ctx.env_paths);
-    let layout = InstallLayout::resolve(args, ctx.env_paths)?;
+struct ResolvedInstall<'a> {
+    args: &'a InstallArgs,
+    profile: BuildProfile,
+    repo_root: PathBuf,
+    source_bin_dir: PathBuf,
+    layout: InstallLayout,
+}
 
-    if args.dry_run {
-        if !args.skip_build {
-            writeln!(
-                ctx.stdout,
-                "[dry-run] Would run: cargo build --release -p {} (in {})",
-                BINARIES.join(" -p "),
-                repo_root.display()
-            )?;
-        }
-        dry_run::binaries(&source_bin_dir, &layout, ctx.stdout)?;
-        dry_run::assets(&repo_root, &layout, ctx.stdout)?;
-        dry_run::services(&repo_root, &layout, ctx.stdout)?;
-        if layout.is_local {
-            dry_run::local_services(args.enable_systemd, ctx.stdout)?;
-        }
-        return dry_run::complete(ctx.stdout);
+pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> {
+    let layout = InstallLayout::resolve(args, ctx.env_paths)?;
+    if args.status {
+        let paths = StatusPaths {
+            bin_dir: &layout.install_bin_dir,
+            kylver_data_dir: &layout.install_kylver_data_dir,
+            systemd_user_dir: &layout.systemd_user_dir,
+            system_prefix: Path::new("/usr"),
+        };
+        return render_status(&paths, ctx.stdout);
     }
 
-    if !args.skip_build {
-        writeln!(ctx.stdout, "Building release binaries...")?;
-        ctx.builder.build_release(&repo_root, BINARIES)?;
+    let repo_root = resolve_repo_root(args.repo_root.as_deref())?;
+    let profile = resolve_build_profile(args);
+    let source_bin_dir = resolve_source_bin_dir(args, profile, &repo_root, ctx.env_paths);
+    let resolved = ResolvedInstall {
+        args,
+        profile,
+        repo_root,
+        source_bin_dir,
+        layout,
+    };
+
+    if !args.only.is_empty() {
+        return run_component_install(&resolved, ctx);
+    }
+
+    if args.dry_run {
+        return install_full_dry_run(&resolved, ctx);
+    }
+
+    install_full(&resolved, ctx)
+}
+
+fn run_component_install(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
+    let selected = normalize_components(&resolved.args.only);
+    let plan = components::ComponentInstallPlan {
+        components: &selected,
+        profile: resolved.profile,
+        skip_build: resolved.args.skip_build,
+        repo_root: &resolved.repo_root,
+        source_bin_dir: &resolved.source_bin_dir,
+        layout: &resolved.layout,
+    };
+    if resolved.args.dry_run {
+        return components::install_selected_dry_run(&plan, ctx.stdout);
+    }
+    components::install_selected(&plan, ctx)
+}
+
+fn install_full_dry_run(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
+    if !resolved.args.skip_build {
+        writeln!(
+            ctx.stdout,
+            "[dry-run] Would run: {} -p {} (in {})",
+            resolved.profile.cargo_command_label(),
+            BINARIES.join(" -p "),
+            resolved.repo_root.display()
+        )?;
+    }
+    dry_run::binaries(&resolved.source_bin_dir, &resolved.layout, ctx.stdout)?;
+    dry_run::assets(&resolved.repo_root, &resolved.layout, ctx.stdout)?;
+    dry_run::services(&resolved.repo_root, &resolved.layout, ctx.stdout)?;
+    if resolved.layout.is_local {
+        dry_run::local_services(resolved.args.enable_systemd, ctx.stdout)?;
+    }
+    dry_run::complete(ctx.stdout)
+}
+
+fn install_full(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
+    if !resolved.args.skip_build {
+        writeln!(
+            ctx.stdout,
+            "Building {} binaries...",
+            resolved.profile.as_str()
+        )?;
+        ctx.builder
+            .build(&resolved.repo_root, resolved.profile, BINARIES)?;
     }
 
     // Validate all required sources before mutating any destination paths on disk.
-    validate_install_sources(&repo_root, &source_bin_dir)?;
+    validate_install_sources(
+        &resolved.repo_root,
+        &resolved.source_bin_dir,
+        resolved.profile,
+    )?;
 
-    install_binaries(&source_bin_dir, &layout, ctx)?;
-    install_assets(&repo_root, &layout, ctx)?;
-    install_licenses(&repo_root, &layout.license_dir)?;
-    install_desktop_entries(&repo_root, &layout, ctx)?;
-    install_services(&repo_root, &layout, ctx)?;
-    install_portal_config(&repo_root, &layout, ctx)?;
-    install_pam_policy(&repo_root, &layout, ctx)?;
-    if layout.is_local {
-        configure_local_services(args.enable_systemd, ctx)?;
+    install_binaries(&resolved.source_bin_dir, &resolved.layout, ctx)?;
+    install_assets(&resolved.repo_root, &resolved.layout, ctx)?;
+    install_licenses(&resolved.repo_root, &resolved.layout.license_dir)?;
+    install_desktop_entries(&resolved.repo_root, &resolved.layout, ctx)?;
+    install_services(&resolved.repo_root, &resolved.layout, ctx)?;
+    install_portal_config(&resolved.repo_root, &resolved.layout, ctx)?;
+    install_pam_policy(&resolved.repo_root, &resolved.layout, ctx)?;
+    if resolved.layout.is_local {
+        configure_local_services(resolved.args.enable_systemd, ctx)?;
     }
 
     writeln!(ctx.stdout, "Kylver installation complete.")?;
@@ -696,11 +828,26 @@ pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<
     let kylver_config_dir = config_home.join("kylver");
     let systemd_user_dir = config_home.join("systemd/user");
     let dbus_services_dir = data_home.join("dbus-1/services");
+
+    if !args.only.is_empty() {
+        let selected = normalize_components(&args.only);
+        let paths = components::ComponentUninstallPaths {
+            bin_dir: &bin_dir,
+            kylver_data_dir: &kylver_data_dir,
+            systemd_user_dir: &systemd_user_dir,
+            dbus_services_dir: &dbus_services_dir,
+        };
+        if args.dry_run {
+            return components::uninstall_selected_dry_run(&selected, &paths, ctx.stdout);
+        }
+        return components::uninstall_selected(&selected, &paths, ctx);
+    }
+
     let portal_descriptor = data_home.join("xdg-desktop-portal/portals/kylver.portal");
     let portal_config = config_home.join("xdg-desktop-portal/kylver-portals.conf");
     let settings_desktop = data_home.join("applications/kylver-settings.desktop");
 
-    let managed_files = SYSTEMD_UNITS
+    let managed_files: Vec<_> = SYSTEMD_UNITS
         .iter()
         .map(|(_, name, _)| ("systemd unit", systemd_user_dir.join(name)))
         .chain(
@@ -712,42 +859,67 @@ pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<
             ("portal descriptor", portal_descriptor),
             ("portal config", portal_config),
             ("desktop entry", settings_desktop),
-        ]);
+        ])
+        .collect();
+
+    let resolved = ResolvedUninstall {
+        args,
+        managed_files,
+        bin_dir,
+        kylver_data_dir,
+        kylver_config_dir,
+    };
 
     if args.dry_run {
-        writeln!(
-            ctx.stdout,
-            "[dry-run] Would run: systemctl --user stop kylver-session.target kylver-shell.service xdg-desktop-portal-kylver.service kylver.service"
-        )?;
-        writeln!(
-            ctx.stdout,
-            "[dry-run] Would run: systemctl --user disable kylver-shell.service kylver.service"
-        )?;
-        for (kind, path) in managed_files {
-            writeln!(
-                ctx.stdout,
-                "[dry-run] Would remove managed {kind} (only if carrying `{MANAGED_MARKER}`): {}",
-                path.display()
-            )?;
-        }
-        dry_run::removal(ctx.stdout, &bin_dir, &kylver_data_dir)?;
-        return dry_run::config(ctx.stdout, &kylver_config_dir, args.purge_config);
+        return uninstall_full_dry_run(&resolved, ctx.stdout);
     }
+    uninstall_full(&resolved, ctx)
+}
+
+struct ResolvedUninstall<'a> {
+    args: &'a UninstallArgs,
+    managed_files: Vec<(&'static str, PathBuf)>,
+    bin_dir: PathBuf,
+    kylver_data_dir: PathBuf,
+    kylver_config_dir: PathBuf,
+}
+
+fn uninstall_full_dry_run(resolved: &ResolvedUninstall<'_>, out: &mut dyn Write) -> Result<()> {
+    writeln!(
+        out,
+        "[dry-run] Would run: systemctl --user stop kylver-session.target kylver-shell.service xdg-desktop-portal-kylver.service kylver.service"
+    )?;
+    writeln!(
+        out,
+        "[dry-run] Would run: systemctl --user disable kylver-shell.service kylver.service"
+    )?;
+    for (kind, path) in &resolved.managed_files {
+        writeln!(
+            out,
+            "[dry-run] Would remove managed {kind} (only if carrying `{MANAGED_MARKER}`): {}",
+            path.display()
+        )?;
+    }
+    dry_run::removal(out, &resolved.bin_dir, &resolved.kylver_data_dir)?;
+    dry_run::config(out, &resolved.kylver_config_dir, resolved.args.purge_config)
+}
+
+fn uninstall_full(resolved: &ResolvedUninstall<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
     stop_and_disable_units(ctx)?;
-    for (_, path) in managed_files {
-        remove_managed_with_log(&path, ctx)?;
+    for (_, path) in &resolved.managed_files {
+        remove_managed_with_log(path, ctx)?;
     }
     reload_units(ctx)?;
-    remove_binaries(&bin_dir, ctx)?;
-    remove_path_if_present(&kylver_data_dir, "bundled data directory", ctx)?;
+    remove_binaries(&resolved.bin_dir, ctx)?;
+    remove_path_if_present(&resolved.kylver_data_dir, "bundled data directory", ctx)?;
 
-    if args.purge_config {
-        remove_path_if_present(&kylver_config_dir, "user config directory", ctx)?;
-    } else if path_exists_or_symlink(&kylver_config_dir) {
+    if resolved.args.purge_config {
+        remove_path_if_present(&resolved.kylver_config_dir, "user config directory", ctx)?;
+    } else if path_exists_or_symlink(&resolved.kylver_config_dir) {
         writeln!(
             ctx.stdout,
             "Preserving user config directory {} (pass --purge-config to remove)",
-            kylver_config_dir.display()
+            resolved.kylver_config_dir.display()
         )?;
     }
 
