@@ -29,13 +29,16 @@ pub use backdrop_blur::{
     logical_rect_to_physical_transformed,
 };
 pub use capture_readback::{
-    AsyncCaptureReadback, CAPTURE_BLIT_WGSL, CaptureBlitPlan, CaptureBlitReport,
-    CaptureBlitStrategy, CaptureColorTransform, CaptureCropRect, CaptureDmabufFormat,
-    CapturePixelFormat, CaptureReadbackF16Result, CaptureReadbackResult, CaptureSlotTicket,
-    DEFAULT_CAPTURE_SLOT_COUNT, DmabufCaptureBlitter, HdrCaptureTonemapParams, MappedCaptureFrame,
-    aligned_bytes_per_row, aligned_bytes_per_row_for_bpp, capture_dmabuf_formats_from_modifiers,
+    AsyncCaptureReadback, AsyncDmabufBlitSubmission, CAPTURE_BLIT_WGSL, CaptureBlitCacheStats,
+    CaptureBlitPlan, CaptureBlitReport, CaptureBlitStrategy, CaptureColorTransform,
+    CaptureCropRect, CaptureDmabufFormat, CaptureDmabufTargetCache, CapturePixelFormat,
+    CaptureReadbackF16Result, CaptureReadbackResult, CaptureSlotTicket, CaptureSourceDmabuf,
+    CaptureSourceSurface, CaptureTargetPin, DEFAULT_CAPTURE_DMABUF_CACHE_CAPACITY,
+    DEFAULT_CAPTURE_SLOT_COUNT, DmabufBlitRequest, DmabufCaptureBlitter, EncodedDmabufBlit,
+    HdrCaptureTonemapParams, MappedCaptureFrame, aligned_bytes_per_row,
+    aligned_bytes_per_row_for_bpp, capture_dmabuf_formats_from_modifiers,
     is_hdr_capture_dmabuf_fourcc, is_supported_capture_dmabuf_fourcc, select_capture_blit_plan,
-    validate_capture_dmabuf_desc,
+    submit_dmabuf_blit_async, validate_capture_dmabuf_desc,
 };
 pub use client_import::{
     ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
@@ -89,10 +92,11 @@ pub use direct_scanout::{
     evaluate_multi_plane_scanout, fullscreen_tolerance_for_scale,
 };
 pub use dmabuf_bridge::{
-    CaptureModifierCaps, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,
-    DRM_FORMAT_MOD_LINEAR, DmabufPanelTarget, ExportedDmabuf, PanelRenderOutput, PanelRenderTarget,
-    capture_dst_acquire_barrier, capture_dst_release_barrier, validate_capture_modifier_props,
-    wgpu_format_to_vk_and_drm,
+    CaptureModifierCaps, CaptureTargetContents, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DmabufPanelTarget, ExportedDmabuf,
+    PanelRenderOutput, PanelRenderTarget, capture_dst_acquire_barrier,
+    capture_dst_acquire_barrier_with_contents, capture_dst_release_barrier,
+    validate_capture_modifier_props, wgpu_format_to_vk_and_drm,
 };
 pub use error::GpuError;
 pub use explicit_sync::{

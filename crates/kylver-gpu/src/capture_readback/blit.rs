@@ -5,10 +5,20 @@ use super::{
     CAPTURE_BLIT_WGSL, CaptureBlitPlan, CaptureBlitStrategy, CaptureCropRect, GpuError,
     HdrCaptureTonemapParams, VulkanHostContext,
 };
-use crate::dmabuf_bridge::{CaptureTargetAccessMode, ImportedCaptureTarget};
+use crate::dmabuf_bridge::{CaptureTargetContents, ImportedCaptureTarget};
 use crate::wgpu;
 use bytemuck::{Pod, Zeroable};
 use std::fmt;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+pub(super) const UNIFORM_RING_SLOTS: usize = 16;
+const UNIFORM_SLOT_STRIDE: u64 = 256;
+
+#[derive(Debug)]
+pub(super) struct UniformRingLease {
+    _token: Arc<()>,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -24,11 +34,15 @@ struct CaptureBlitUniforms {
 const _: () = {
     assert!(size_of::<CaptureBlitUniforms>() == 48);
     assert!(size_of::<CaptureBlitUniforms>().is_multiple_of(16));
+    assert!(size_of::<CaptureBlitUniforms>() as u64 <= UNIFORM_SLOT_STRIDE);
 };
 
 pub(super) struct CaptureBlitPipelines {
     bind_group_layout: wgpu::BindGroupLayout,
-    uniform_buffer: wgpu::Buffer,
+    uniform_ring: wgpu::Buffer,
+    // Each slot holds a unique Arc control block; strong_count == 1 means no live blit holds it.
+    uniform_slot_tokens: [Arc<()>; UNIFORM_RING_SLOTS],
+    next_uniform_slot: usize,
     pipeline_bgra8: wgpu::RenderPipeline,
     pipeline_rgba8: wgpu::RenderPipeline,
     pipeline_rgb10a2: wgpu::RenderPipeline,
@@ -38,6 +52,7 @@ pub(super) struct CaptureBlitPipelines {
 impl fmt::Debug for CaptureBlitPipelines {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CaptureBlitPipelines")
+            .field("next_uniform_slot", &self.next_uniform_slot)
             .finish_non_exhaustive()
     }
 }
@@ -58,10 +73,7 @@ impl CaptureBlitPipelines {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<
-                            CaptureBlitUniforms,
-                        >()
-                            as u64),
+                        min_binding_size: NonZeroU64::new(size_of::<CaptureBlitUniforms>() as u64),
                     },
                     count: None,
                 },
@@ -84,12 +96,13 @@ impl CaptureBlitPipelines {
             immediate_size: 0,
         });
 
-        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("kylver-capture-blit-uniforms"),
-            size: std::mem::size_of::<CaptureBlitUniforms>() as u64,
+        let uniform_ring = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kylver-capture-blit-uniform-ring"),
+            size: (UNIFORM_RING_SLOTS as u64) * UNIFORM_SLOT_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let uniform_slot_tokens = std::array::from_fn(|_| Arc::new(()));
 
         let pipeline_bgra8 = create_capture_blit_pipeline(
             device,
@@ -125,12 +138,38 @@ impl CaptureBlitPipelines {
 
         Self {
             bind_group_layout,
-            uniform_buffer,
+            uniform_ring,
+            uniform_slot_tokens,
+            next_uniform_slot: 0,
             pipeline_bgra8,
             pipeline_rgba8,
             pipeline_rgb10a2,
             pipeline_rgba16f,
         }
+    }
+
+    fn acquire_uniform_slot(&mut self) -> Option<(usize, UniformRingLease)> {
+        for offset in 0..UNIFORM_RING_SLOTS {
+            let idx = (self.next_uniform_slot + offset) % UNIFORM_RING_SLOTS;
+            if Arc::strong_count(&self.uniform_slot_tokens[idx]) == 1 {
+                self.next_uniform_slot = (idx + 1) % UNIFORM_RING_SLOTS;
+                return Some((
+                    idx,
+                    UniformRingLease {
+                        _token: Arc::clone(&self.uniform_slot_tokens[idx]),
+                    },
+                ));
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(super) fn leased_uniform_slots(&self) -> usize {
+        self.uniform_slot_tokens
+            .iter()
+            .filter(|token| Arc::strong_count(token) > 1)
+            .count()
     }
 
     fn pipeline_for(&self, format: wgpu::TextureFormat) -> Result<&wgpu::RenderPipeline, GpuError> {
@@ -187,6 +226,33 @@ fn create_capture_blit_pipeline(
     })
 }
 
+pub(super) const fn capture_blit_load_op(
+    contents: CaptureTargetContents,
+) -> wgpu::LoadOp<wgpu::Color> {
+    match contents {
+        CaptureTargetContents::Discard => wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+        CaptureTargetContents::Preserve => wgpu::LoadOp::Load,
+    }
+}
+
+fn create_per_call_uniform_buffer(
+    ctx: &VulkanHostContext,
+    uniform_bytes: &[u8],
+) -> Result<wgpu::Buffer, GpuError> {
+    let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("kylver-capture-blit-uniforms-once"),
+        size: uniform_bytes.len() as u64,
+        usage: wgpu::BufferUsages::UNIFORM,
+        mapped_at_creation: true,
+    });
+    buf.slice(..)
+        .get_mapped_range_mut()
+        .map_err(|err| GpuError::Poll(format!("failed to map capture blit uniform buffer: {err}")))?
+        .copy_from_slice(uniform_bytes);
+    buf.unmap();
+    Ok(buf)
+}
+
 pub(super) struct BlitCommands<'a> {
     pub(super) src_texture: &'a wgpu::Texture,
     pub(super) src_size: (u32, u32),
@@ -195,6 +261,7 @@ pub(super) struct BlitCommands<'a> {
     pub(super) dst_view: &'a wgpu::TextureView,
     pub(super) dst_wgpu_format: wgpu::TextureFormat,
     pub(super) plan: CaptureBlitPlan,
+    pub(super) contents: CaptureTargetContents,
     pub(super) hdr_tonemap: Option<HdrCaptureTonemapParams>,
 }
 
@@ -205,17 +272,36 @@ impl BlitCommands<'_> {
         encoder: &mut wgpu::CommandEncoder,
         cache: &mut Option<CaptureBlitPipelines>,
         per_call_uniforms: bool,
-    ) -> Result<(), GpuError> {
+    ) -> Result<Option<UniformRingLease>, GpuError> {
         match self.plan.strategy {
             CaptureBlitStrategy::DirectCopy => {
                 self.copy(encoder);
-                Ok(())
+                Ok(None)
             }
             CaptureBlitStrategy::ShaderBlit => {
                 let pipelines =
                     cache.get_or_insert_with(|| CaptureBlitPipelines::new(ctx.device()));
                 self.draw(ctx, encoder, pipelines, per_call_uniforms)
             }
+        }
+    }
+
+    fn build_uniforms(&self) -> CaptureBlitUniforms {
+        let hdr = self.hdr_tonemap.unwrap_or_default();
+        let sdr_white = crate::compositor::sanitize_positive(
+            hdr.sdr_white_nits,
+            kylver_tokens::hdr::DEFAULT_SDR_WHITE_NITS,
+        );
+        let source_max = crate::compositor::sanitize_positive(hdr.source_max_nits, sdr_white);
+        let sdr_gamma =
+            crate::compositor::sanitize_positive(hdr.sdr_oetf_gamma, 2.2).clamp(1.0, 10.0);
+        CaptureBlitUniforms {
+            crop_origin: [self.crop.x, self.crop.y],
+            src_size: [self.src_size.0, self.src_size.1],
+            flags: self.plan.shader_flags(),
+            sdr_oetf_mode: hdr.sdr_oetf_mode,
+            _pad0: [0; 2],
+            hdr_params: [sdr_white, source_max, sdr_gamma, 0.0],
         }
     }
 
@@ -250,50 +336,45 @@ impl BlitCommands<'_> {
         &self,
         ctx: &VulkanHostContext,
         encoder: &mut wgpu::CommandEncoder,
-        pipelines: &CaptureBlitPipelines,
+        pipelines: &mut CaptureBlitPipelines,
         per_call_uniforms: bool,
-    ) -> Result<(), GpuError> {
-        let pipeline = pipelines.pipeline_for(self.dst_wgpu_format)?;
-        let hdr = self.hdr_tonemap.unwrap_or_default();
-        let sdr_white = crate::compositor::sanitize_positive(
-            hdr.sdr_white_nits,
-            kylver_tokens::hdr::DEFAULT_SDR_WHITE_NITS,
-        );
-        let source_max = crate::compositor::sanitize_positive(hdr.source_max_nits, sdr_white);
-        let sdr_gamma =
-            crate::compositor::sanitize_positive(hdr.sdr_oetf_gamma, 2.2).clamp(1.0, 10.0);
-        let uniforms = CaptureBlitUniforms {
-            crop_origin: [self.crop.x, self.crop.y],
-            src_size: [self.src_size.0, self.src_size.1],
-            flags: self.plan.shader_flags(),
-            sdr_oetf_mode: hdr.sdr_oetf_mode,
-            _pad0: [0; 2],
-            hdr_params: [sdr_white, source_max, sdr_gamma, 0.0],
-        };
+    ) -> Result<Option<UniformRingLease>, GpuError> {
+        let _ = pipelines.pipeline_for(self.dst_wgpu_format)?;
+        let uniforms = self.build_uniforms();
         let uniform_bytes = bytemuck::bytes_of(&uniforms);
-        let owned_uniform_buf = if per_call_uniforms {
-            let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
-                label: Some("kylver-capture-blit-uniforms-once"),
-                size: uniform_bytes.len() as u64,
-                usage: wgpu::BufferUsages::UNIFORM,
-                mapped_at_creation: true,
-            });
-            buf.slice(..)
-                .get_mapped_range_mut()
-                .map_err(|err| {
-                    GpuError::Poll(format!("failed to map capture blit uniform buffer: {err}"))
-                })?
-                .copy_from_slice(uniform_bytes);
-            buf.unmap();
-            Some(buf)
-        } else {
-            ctx.queue()
-                .write_buffer(&pipelines.uniform_buffer, 0, uniform_bytes);
+        let ring_slot = if per_call_uniforms {
             None
+        } else {
+            pipelines.acquire_uniform_slot()
         };
-        let bound_uniform = owned_uniform_buf
-            .as_ref()
-            .unwrap_or(&pipelines.uniform_buffer);
+        let pipeline = pipelines.pipeline_for(self.dst_wgpu_format)?;
+        let (owned_uniform_buf, uniform_binding, lease) = match ring_slot {
+            Some((slot_idx, lease)) => {
+                let offset = (slot_idx as u64) * UNIFORM_SLOT_STRIDE;
+                ctx.queue()
+                    .write_buffer(&pipelines.uniform_ring, offset, uniform_bytes);
+                let binding = wgpu::BufferBinding {
+                    buffer: &pipelines.uniform_ring,
+                    offset,
+                    size: NonZeroU64::new(uniform_bytes.len() as u64),
+                };
+                (None, Some(binding), Some(lease))
+            }
+            None => (
+                Some(create_per_call_uniform_buffer(ctx, uniform_bytes)?),
+                None,
+                None,
+            ),
+        };
+        let bound_uniform = match (uniform_binding, owned_uniform_buf.as_ref()) {
+            (Some(binding), _) => wgpu::BindingResource::Buffer(binding),
+            (None, Some(buf)) => buf.as_entire_binding(),
+            (None, None) => {
+                return Err(GpuError::Poll(
+                    "capture blit uniform buffer missing after allocation".to_owned(),
+                ));
+            }
+        };
 
         let src_view = self
             .src_texture
@@ -304,7 +385,7 @@ impl BlitCommands<'_> {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: bound_uniform.as_entire_binding(),
+                    resource: bound_uniform,
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -320,7 +401,7 @@ impl BlitCommands<'_> {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load: capture_blit_load_op(self.contents),
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -332,7 +413,7 @@ impl BlitCommands<'_> {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &bind_group, &[]);
         pass.draw(0..3, 0..1);
-        Ok(())
+        Ok(lease)
     }
 }
 
@@ -340,21 +421,12 @@ pub(super) fn validate_target_layout(
     target: &ImportedCaptureTarget,
     plan: CaptureBlitPlan,
 ) -> Result<(), GpuError> {
-    // Ensure the imported target's initial layout transition matches the selected strategy.
-    let layout_matches = matches!(
-        (plan.strategy, target.access_mode()),
-        (
-            CaptureBlitStrategy::DirectCopy,
-            CaptureTargetAccessMode::CopyDst
-        ) | (
-            CaptureBlitStrategy::ShaderBlit,
-            CaptureTargetAccessMode::RenderAttachment
-        )
-    );
-    if !layout_matches {
+    let for_copy_dst = plan.strategy == CaptureBlitStrategy::DirectCopy;
+    if !target.supports_strategy(for_copy_dst) {
         return Err(GpuError::DmabufImport(format!(
-            "capture DMA-BUF target access mode {:?} does not match selected strategy {:?}",
-            target.access_mode(),
+            "capture DMA-BUF target capabilities (copy_dst={}, render_attachment={}) do not support selected strategy {:?}",
+            target.supports_copy_dst(),
+            target.supports_render_attachment(),
             plan.strategy
         )));
     }
