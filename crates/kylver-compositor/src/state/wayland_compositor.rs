@@ -35,9 +35,7 @@ use smithay::{
 };
 use tracing::{debug, warn};
 
-use super::{
-    ClientState, KylverState, PendingBufferCommitKind, PendingCommitBufferFlag, PendingCommitInfo,
-};
+use super::{ClientState, KylverState, PendingBufferCommitKind, PendingCommitInfo};
 
 type RegionRects = Vec<(
     RectangleKind,
@@ -122,16 +120,7 @@ fn has_non_attr_visual_dirty(states: &SurfaceData, is_subsurface: bool) -> bool 
 }
 
 fn record_pending_commit_info(states: &SurfaceData, info: PendingCommitInfo) {
-    states
-        .data_map
-        .insert_if_missing_threadsafe(PendingCommitBufferFlag::default);
-    if let Some(flag) = states.data_map.get::<PendingCommitBufferFlag>() {
-        let mut guard = flag
-            .commits
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.push_back(info);
-    }
+    *states.cached_state.get::<PendingCommitInfo>().pending() = info;
 }
 
 fn attach_syncobj_acquire_blocker(

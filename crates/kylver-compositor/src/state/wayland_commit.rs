@@ -27,9 +27,8 @@ use crate::{
 };
 
 use super::{
-    CachedSurfaceBufferSize, KylverState, PendingBufferCommitKind, PendingCommitBufferFlag,
-    PendingCommitInfo, SurfaceContentCommitSeq, raw_managed_window_size_hints,
-    resolve_committed_surface_size,
+    CachedSurfaceBufferSize, KylverState, PendingBufferCommitKind, PendingCommitInfo,
+    SurfaceContentCommitSeq, raw_managed_window_size_hints, resolve_committed_surface_size,
 };
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -111,21 +110,8 @@ fn buffer_swaps_axes(transform: wl_output::Transform) -> bool {
     )
 }
 
-fn pop_pending_commit_info(states: &SurfaceData) -> PendingCommitInfo {
-    states
-        .data_map
-        .get::<PendingCommitBufferFlag>()
-        .and_then(|flag| {
-            flag.commits
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front()
-        })
-        .unwrap_or(PendingCommitInfo {
-            kind: PendingBufferCommitKind::None,
-            visual_dirty: true,
-            input_region_changed: false,
-        })
+fn take_pending_commit_info(states: &SurfaceData) -> PendingCommitInfo {
+    std::mem::take(states.cached_state.get::<PendingCommitInfo>().current())
 }
 
 fn bump_content_commit_seq(states: &SurfaceData, info: PendingCommitInfo) {
@@ -192,7 +178,7 @@ fn read_buffer_size_and_attachment(
 
 fn extract_surface_commit_snapshot(surface: &WlSurface) -> SurfaceCommitSnapshot {
     with_states(surface, |states| {
-        let commit_info = pop_pending_commit_info(states);
+        let commit_info = take_pending_commit_info(states);
         let mut guard = states.cached_state.get::<SurfaceAttributes>();
         let attrs = guard.current();
         let (fallback_size, committed_buffer) =

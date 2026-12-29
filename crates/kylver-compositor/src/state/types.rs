@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    collections::VecDeque,
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
@@ -26,7 +25,7 @@ use smithay::{
     },
     utils::{Logical, Point, Serial, Size as SmithaySize},
     wayland::{
-        compositor::{CompositorClientState, with_states},
+        compositor::{Cacheable, CompositorClientState, with_states},
         security_context::SecurityContext,
         shell::xdg::ToplevelSurface,
     },
@@ -90,9 +89,18 @@ pub(super) struct PendingCommitInfo {
     pub(super) input_region_changed: bool,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct PendingCommitBufferFlag {
-    pub(super) commits: Mutex<VecDeque<PendingCommitInfo>>,
+impl Cacheable for PendingCommitInfo {
+    fn commit(&mut self, _dh: &DisplayHandle) -> Self {
+        std::mem::take(self)
+    }
+
+    fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
+        if self.kind != PendingBufferCommitKind::None {
+            into.kind = self.kind;
+        }
+        into.visual_dirty |= self.visual_dirty;
+        into.input_region_changed |= self.input_region_changed;
+    }
 }
 
 pub(super) struct UnmappedWaylandToplevel {

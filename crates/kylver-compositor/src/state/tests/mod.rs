@@ -78,6 +78,7 @@ mod pointer_focus;
 mod stash;
 mod stash_overview_rescue;
 mod stash_resume;
+mod subsurface_commits;
 mod system_bell;
 mod tablet_delivery;
 mod tablet_pressure;

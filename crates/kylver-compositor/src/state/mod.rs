@@ -195,10 +195,9 @@ use types::{
     ActiveKeyRepeat, ActiveSwipeGesture, CachedSurfaceBufferSize, GHOST_LAUNCH_AFFINITY_TTL,
     MAX_BELL_RATE_LIMIT_CLIENTS, MAX_KEY_REPEAT_TICKS_PER_POLL, MAX_MODAL_CHAIN_DEPTH,
     MAX_PENDING_GHOST_LAUNCH_AFFINITIES, MAX_RECENT_INPUT_SERIALS, MAX_UNTRUSTED_ACTIVATION_TOKENS,
-    OVERVIEW_CLOSE_RESCUE_WINDOW, OverviewKeyOutcome, PendingBufferCommitKind,
-    PendingCommitBufferFlag, PendingCommitInfo, PendingGhostLaunchAffinity, PendingResizeAnchor,
-    PendingToplevelPlacement, SwipeAxis, UnmappedWaylandToplevel, XdgOutputInstance,
-    send_settings_focus_async,
+    OVERVIEW_CLOSE_RESCUE_WINDOW, OverviewKeyOutcome, PendingBufferCommitKind, PendingCommitInfo,
+    PendingGhostLaunchAffinity, PendingResizeAnchor, PendingToplevelPlacement, SwipeAxis,
+    UnmappedWaylandToplevel, XdgOutputInstance, send_settings_focus_async,
 };
 pub(crate) use types::{SurfaceContentCommitSeq, surface_content_commit_seq};
 
