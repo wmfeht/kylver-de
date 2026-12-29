@@ -22,6 +22,7 @@ DRY_RUN=0
 ASSUME_YES=0
 TARGET_OVERRIDE=""
 FROM_SOURCE=0
+LOCAL_PKG_PATH=""
 REQ_VERSION=""
 MINIMAL=0
 SESSION_MODE=""
@@ -41,6 +42,8 @@ RELEASE_BASE_URL=""
 API_URL=""
 SDDM_BACKUP_DIR=""
 SDDM_MANIFEST=""
+GREETD_BACKUP_DIR=""
+GREETD_MANIFEST=""
 SKIP_SUDO=0
 LOCAL_REPO_ROOT=""
 
@@ -57,6 +60,7 @@ PLANNED_SERVICES=()
 ENABLE_SEATD_NOTE=0
 EXISTING_DM=""
 DM_CHOICE=""
+LOGIN_MANAGER=""
 EFFECTIVE_SESSION_MODE=""
 SDDM_AUTOLOGIN_FILES=()
 SDDM_CREATE_AUTOLOGIN=0
@@ -100,11 +104,13 @@ Options:
   -y, --yes                        Accept confirmation prompts automatically
   --target=arch|omarchy            Override auto-detected distribution profile
   --from-source                    Build the Arch package locally from source instead of downloading a release
+  --pkg <path>                     Install a prebuilt local kylver-de Arch package (.pkg.tar.*)
   --version <tag>                  Install a specific release tag (e.g. v0.1.0)
   --minimal                        Skip recommended desktop stack packages on Vanilla Arch
   --session-mode=autologin|picker|keep
-                                   Omarchy SDDM session handoff mode (default: prompt, or keep with --yes)
-  --uninstall                      Remove kylver-de and restore backed-up Omarchy SDDM configs
+                                   Login manager session handoff mode for greetd / Omarchy SDDM
+                                   (default: prompt, or keep with --yes on existing setups)
+  --uninstall                      Remove kylver-de and restore backed-up SDDM/greetd configs
   --purge-config                   Also remove ~/.config/kylver (only valid with --uninstall)
   -h, --help                       Show this help message and exit
 
@@ -156,6 +162,15 @@ parse_args() {
       --from-source)
         FROM_SOURCE=1
         shift
+        ;;
+      --pkg=*)
+        LOCAL_PKG_PATH="${1#--pkg=}"
+        shift
+        ;;
+      --pkg)
+        require_value "$1" "$#"
+        LOCAL_PKG_PATH="$2"
+        shift 2
         ;;
       --version=*)
         REQ_VERSION="${1#--version=}"
@@ -233,6 +248,21 @@ validate_args() {
     die "--from-source cannot be combined with --uninstall"
   fi
 
+  if [[ -n "${LOCAL_PKG_PATH}" ]]; then
+    if [[ "${DO_UNINSTALL}" -eq 1 ]]; then
+      die "--pkg cannot be combined with --uninstall"
+    fi
+    if [[ "${FROM_SOURCE}" -eq 1 ]]; then
+      die "--pkg cannot be combined with --from-source"
+    fi
+    if [[ -n "${REQ_VERSION}" ]]; then
+      die "--pkg cannot be combined with --version"
+    fi
+    if [[ ! -f "${LOCAL_PKG_PATH}" ]]; then
+      die "local package file not found: '${LOCAL_PKG_PATH}'"
+    fi
+  fi
+
   if [[ -n "${REQ_VERSION}" ]] && ! is_valid_version_tag "${REQ_VERSION}"; then
     die "invalid --version '${REQ_VERSION}'"
   fi
@@ -260,6 +290,8 @@ init_paths() {
   STATE_DIR="${KYLVER_STATE_DIR:-${ROOT_PREFIX}/var/lib/kylver-installer}"
   SDDM_BACKUP_DIR="${STATE_DIR}/sddm-backup"
   SDDM_MANIFEST="${SDDM_BACKUP_DIR}/manifest.tsv"
+  GREETD_BACKUP_DIR="${STATE_DIR}/greetd-backup"
+  GREETD_MANIFEST="${GREETD_BACKUP_DIR}/manifest.tsv"
   TARGET_USER="${KYLVER_TARGET_USER:-${SUDO_USER:-$(id -un)}}"
   HOST_ARCH="${KYLVER_ARCH:-$(uname -m)}"
   REPO="${KYLVER_REPO:-${KYLVER_DEFAULT_REPO}}"
@@ -613,6 +645,32 @@ read_prompt() {
   return 0
 }
 
+resolve_login_manager() {
+  LOGIN_MANAGER=""
+  if [[ "${EXISTING_DM}" == "greetd" || "${DM_CHOICE}" == "greetd" ]]; then
+    LOGIN_MANAGER="greetd"
+    return 0
+  fi
+  if [[ "${EXISTING_DM}" == "sddm" || "${DM_CHOICE}" == "sddm" ]]; then
+    LOGIN_MANAGER="sddm"
+    return 0
+  fi
+  if [[ -n "${EXISTING_DM}" ]]; then
+    LOGIN_MANAGER="${EXISTING_DM}"
+    return 0
+  fi
+  if [[ "${TARGET}" == "omarchy" ]]; then
+    local greetd_conf
+    greetd_conf="$(sys_path /etc/greetd/config.toml)"
+    find_sddm_autologin_files
+    if [[ -f "${greetd_conf}" && "${SDDM_CREATE_AUTOLOGIN}" -eq 1 ]]; then
+      LOGIN_MANAGER="greetd"
+    else
+      LOGIN_MANAGER="sddm"
+    fi
+  fi
+}
+
 prompt_session_mode() {
   if [[ -n "${SESSION_MODE}" ]]; then
     EFFECTIVE_SESSION_MODE="${SESSION_MODE}"
@@ -620,16 +678,27 @@ prompt_session_mode() {
   fi
 
   if [[ "${ASSUME_YES}" -eq 1 || "${DRY_RUN}" -eq 1 ]]; then
-    EFFECTIVE_SESSION_MODE="keep"
+    if [[ "${DM_CHOICE}" == "greetd" ]]; then
+      EFFECTIVE_SESSION_MODE="picker"
+    else
+      EFFECTIVE_SESSION_MODE="keep"
+    fi
     return 0
   fi
 
   local choice=""
   info ""
-  info "Omarchy SDDM session handoff:"
-  info "  1) autologin  Back up SDDM config and set Session=kylver.desktop"
-  info "  2) picker     Back up and disable autologin so SDDM shows both Kylver and Omarchy"
-  info "  3) keep       Leave SDDM untouched (switch sessions manually)"
+  if [[ "${LOGIN_MANAGER}" == "greetd" ]]; then
+    info "greetd session handoff:"
+    info "  1) autologin  Back up /etc/greetd/config.toml and autologin into Kylver"
+    info "  2) picker     Back up /etc/greetd/config.toml and configure an interactive greeter"
+    info "  3) keep       Leave /etc/greetd/config.toml untouched"
+  else
+    info "Omarchy SDDM session handoff:"
+    info "  1) autologin  Back up SDDM config and set Session=kylver.desktop"
+    info "  2) picker     Back up and disable autologin so SDDM shows both Kylver and Omarchy"
+    info "  3) keep       Leave SDDM untouched (switch sessions manually)"
+  fi
   if ! read_prompt "Choose session mode [1/2/3] (default: 3 keep): " choice; then
     warn "non-interactive session; defaulting to --session-mode=keep"
     EFFECTIVE_SESSION_MODE="keep"
@@ -846,7 +915,7 @@ write_sddm_file() {
 }
 
 apply_sddm_mode() {
-  if [[ "${TARGET}" != "omarchy" ]]; then
+  if [[ "${TARGET}" != "omarchy" || "${LOGIN_MANAGER}" != "sddm" ]]; then
     return 0
   fi
 
@@ -945,6 +1014,167 @@ restore_sddm_backups() {
   fi
 }
 
+greetd_manifest_has() {
+  local rel="$1"
+  [[ -f "${GREETD_MANIFEST}" ]] || return 1
+  awk -F'\t' -v target="${rel}" '$2 == target { found = 1; exit } END { exit(found ? 0 : 1) }' "${GREETD_MANIFEST}"
+}
+
+greetd_backup_path_for() {
+  local rel="$1"
+  printf '%s/files%s' "${GREETD_BACKUP_DIR}" "${rel}"
+}
+
+backup_greetd_file_once() {
+  local abs="$1"
+  local rel backup_file
+  rel="$(sddm_rel_path "${abs}")"
+
+  if greetd_manifest_has "${rel}"; then
+    return 0
+  fi
+
+  backup_file="$(greetd_backup_path_for "${rel}")"
+  run_priv mkdir -p "${GREETD_BACKUP_DIR}"
+  if [[ -f "${abs}" ]]; then
+    run_priv mkdir -p "$(dirname "${backup_file}")"
+    run_priv cp -a "${abs}" "${backup_file}"
+    printf 'modified\t%s\t%s\n' "${rel}" "files${rel}" | run_priv tee -a "${GREETD_MANIFEST}" >/dev/null
+  else
+    printf 'created\t%s\t-\n' "${rel}" | run_priv tee -a "${GREETD_MANIFEST}" >/dev/null
+  fi
+}
+
+greetd_greeter_command() {
+  if pkg_planned_or_installed greetd-tuigreet || [[ -x "$(sys_path /usr/bin/tuigreet)" ]]; then
+    printf '%s\n' "tuigreet --time --sessions /usr/share/wayland-sessions --cmd '/usr/bin/kylver --session'"
+  else
+    printf '%s\n' "agreety --cmd '/usr/bin/kylver --session'"
+  fi
+}
+
+render_greetd_config() {
+  local mode="$1"
+  local user="$2"
+  local greeter_cmd
+  greeter_cmd="$(greetd_greeter_command)"
+
+  cat <<EOF
+# Configured by kylver-de installer (${mode}).
+# Restore previous configuration with: ./install.sh --uninstall
+EOF
+  if [[ "${TARGET}" == "omarchy" ]]; then
+    cat <<EOF
+# Or restore Omarchy's default login with: sudo omarchy-system-login ${user} --autologin
+EOF
+  fi
+  cat <<EOF
+
+[terminal]
+vt = 1
+EOF
+  if [[ "${mode}" == "autologin" ]]; then
+    cat <<EOF
+
+[initial_session]
+command = "systemd-cat --identifier=kylver-session /usr/bin/kylver --session"
+user = "${user}"
+EOF
+  fi
+  cat <<EOF
+
+[default_session]
+command = "${greeter_cmd}"
+user = "greeter"
+EOF
+}
+
+apply_greetd_mode() {
+  if [[ "${LOGIN_MANAGER}" != "greetd" ]]; then
+    return 0
+  fi
+
+  local conf rendered backup_file
+  conf="$(sys_path /etc/greetd/config.toml)"
+  backup_file="$(greetd_backup_path_for /etc/greetd/config.toml)"
+
+  case "${EFFECTIVE_SESSION_MODE}" in
+    keep)
+      info "Leaving greetd configuration untouched (--session-mode=keep)."
+      info "To launch Kylver via greetd, re-run with --session-mode=autologin or --session-mode=picker."
+      return 0
+      ;;
+    autologin)
+      section "Configuring greetd autologin for Kylver"
+      backup_greetd_file_once "${conf}"
+      rendered="${WORK_TMP}/greetd-config.toml"
+      render_greetd_config "autologin" "${TARGET_USER}" > "${rendered}"
+      write_sddm_file "${conf}" "${rendered}"
+      if [[ -f "${backup_file}" ]]; then
+        info "Updated ${conf} to autologin Kylver (original preserved at ${backup_file})."
+      else
+        info "Created ${conf} to autologin Kylver (tracked in ${GREETD_MANIFEST})."
+      fi
+      ;;
+    picker)
+      section "Configuring greetd interactive greeter for Kylver"
+      backup_greetd_file_once "${conf}"
+      rendered="${WORK_TMP}/greetd-config.toml"
+      render_greetd_config "picker" "${TARGET_USER}" > "${rendered}"
+      write_sddm_file "${conf}" "${rendered}"
+      if [[ -f "${backup_file}" ]]; then
+        info "Updated ${conf} for interactive greeter (original preserved at ${backup_file})."
+      else
+        info "Created ${conf} for interactive greeter (tracked in ${GREETD_MANIFEST})."
+      fi
+      ;;
+  esac
+
+  if [[ "${TARGET}" == "omarchy" ]]; then
+    info "Note: omarchy-system-login or omarchy updates may overwrite /etc/greetd/config.toml."
+  fi
+}
+
+restore_greetd_backups() {
+  if [[ ! -f "${GREETD_MANIFEST}" ]]; then
+    info "No greetd backups found at ${GREETD_MANIFEST}."
+    return 0
+  fi
+
+  section "Restoring backed-up greetd configuration"
+  local kind rel backup_rel abs backup_file
+  while IFS=$'\t' read -r kind rel backup_rel; do
+    [[ -n "${kind}" ]] || continue
+    abs="$(sys_path "${rel}")"
+    case "${kind}" in
+      modified)
+        backup_file="${GREETD_BACKUP_DIR}/${backup_rel}"
+        if [[ -f "${backup_file}" ]]; then
+          run_priv mkdir -p "$(dirname "${abs}")"
+          run_priv cp -a "${backup_file}" "${abs}"
+          info "Restored ${abs}"
+        else
+          warn "backup file missing for ${abs}: ${backup_file}"
+        fi
+        ;;
+      created)
+        if [[ -f "${abs}" ]]; then
+          run_priv rm -f "${abs}"
+          info "Removed installer-created ${abs}"
+        fi
+        ;;
+      *)
+        warn "unknown backup manifest entry kind '${kind}' for ${rel}"
+        ;;
+    esac
+  done < "${GREETD_MANIFEST}"
+
+  run_priv rm -rf "${GREETD_BACKUP_DIR}"
+  if [[ -d "${STATE_DIR}" ]]; then
+    run_priv rmdir "${STATE_DIR}" 2>/dev/null || true
+  fi
+}
+
 check_omarchy_coexistence() {
   local kylver_portal hypr_portal user_portal daemon
   kylver_portal="$(sys_path /usr/share/xdg-desktop-portal/kylver-portals.conf)"
@@ -983,6 +1213,13 @@ compute_arch_packages() {
         SKIPPED_PKGS+=("${pkg}")
       fi
     done
+    if [[ "${LOGIN_MANAGER}" == "greetd" && "${EFFECTIVE_SESSION_MODE}" == "picker" ]]; then
+      if pkg_installed greetd-tuigreet; then
+        SKIPPED_PKGS+=(greetd-tuigreet)
+      else
+        PLANNED_PKGS+=(greetd-tuigreet)
+      fi
+    fi
     return 0
   fi
 
@@ -1015,6 +1252,14 @@ compute_arch_packages() {
   if [[ "${DM_CHOICE}" == "sddm" || "${DM_CHOICE}" == "greetd" ]]; then
     if ! pkg_installed "${DM_CHOICE}"; then
       PLANNED_PKGS+=("${DM_CHOICE}")
+    fi
+  fi
+
+  if [[ "${LOGIN_MANAGER}" == "greetd" && "${EFFECTIVE_SESSION_MODE}" == "picker" ]]; then
+    if pkg_installed greetd-tuigreet; then
+      SKIPPED_PKGS+=(greetd-tuigreet)
+    else
+      PLANNED_PKGS+=(greetd-tuigreet)
     fi
   fi
 }
@@ -1236,6 +1481,10 @@ build_from_source_pkg() {
 
 acquire_package() {
   ACQUIRED_PKG_PATH=""
+  if [[ -n "${LOCAL_PKG_PATH}" ]]; then
+    ACQUIRED_PKG_PATH="${LOCAL_PKG_PATH}"
+    return 0
+  fi
   if [[ "${FROM_SOURCE}" -eq 0 ]]; then
     if download_prebuilt_pkg; then
       return 0
@@ -1248,8 +1497,34 @@ acquire_package() {
   build_from_source_pkg
 }
 
-describe_sddm_plan() {
-  if [[ "${TARGET}" != "omarchy" ]]; then
+describe_login_manager_plan() {
+  if [[ "${LOGIN_MANAGER}" == "greetd" ]]; then
+    local greetd_conf
+    greetd_conf="$(sys_path /etc/greetd/config.toml)"
+    info "  greetd mode    : ${EFFECTIVE_SESSION_MODE}"
+    case "${EFFECTIVE_SESSION_MODE}" in
+      keep)
+        info "  greetd config  : untouched"
+        ;;
+      autologin)
+        info "  greetd config  : backup + write autologin for ${TARGET_USER} in ${greetd_conf}"
+        info "  greetd backup  : ${GREETD_BACKUP_DIR}"
+        if [[ "${TARGET}" == "omarchy" ]]; then
+          info "  Note           : omarchy-system-login or omarchy updates may overwrite /etc/greetd/config.toml"
+        fi
+        ;;
+      picker)
+        info "  greetd config  : backup + write interactive greeter in ${greetd_conf}"
+        info "  greetd backup  : ${GREETD_BACKUP_DIR}"
+        if [[ "${TARGET}" == "omarchy" ]]; then
+          info "  Note           : omarchy-system-login or omarchy updates may overwrite /etc/greetd/config.toml"
+        fi
+        ;;
+    esac
+    return 0
+  fi
+
+  if [[ "${TARGET}" != "omarchy" || "${LOGIN_MANAGER}" != "sddm" ]]; then
     return 0
   fi
 
@@ -1284,7 +1559,9 @@ print_install_plan() {
   info "  Architecture   : ${HOST_ARCH}"
   info "  Target user    : ${TARGET_USER}"
   info "  GPU / Vulkan   : ${GPU_SUMMARY}"
-  if [[ "${FROM_SOURCE}" -eq 1 ]]; then
+  if [[ -n "${LOCAL_PKG_PATH}" ]]; then
+    info "  Package source : --pkg (${LOCAL_PKG_PATH})"
+  elif [[ "${FROM_SOURCE}" -eq 1 ]]; then
     if [[ -n "${LOCAL_REPO_ROOT}" ]]; then
       info "  Package source : --from-source (local checkout: ${LOCAL_REPO_ROOT})"
     else
@@ -1316,11 +1593,15 @@ print_install_plan() {
     info "  Enable units   : none"
   fi
   if [[ -n "${EXISTING_DM}" ]]; then
-    info "  Display manager: ${EXISTING_DM} (already enabled; left untouched)"
+    if [[ "${LOGIN_MANAGER}" == "greetd" && "${EFFECTIVE_SESSION_MODE}" != "keep" ]]; then
+      info "  Display manager: ${EXISTING_DM} (already enabled; configuring ${EFFECTIVE_SESSION_MODE})"
+    else
+      info "  Display manager: ${EXISTING_DM} (already enabled; left untouched)"
+    fi
   else
     info "  Display manager: ${DM_CHOICE:-tty}"
   fi
-  describe_sddm_plan
+  describe_login_manager_plan
 }
 
 print_uninstall_plan() {
@@ -1336,6 +1617,11 @@ print_uninstall_plan() {
     info "  Restore SDDM   : revert backed-up files from ${SDDM_MANIFEST}"
   else
     info "  Restore SDDM   : no backups to restore"
+  fi
+  if [[ -f "${GREETD_MANIFEST}" ]]; then
+    info "  Restore greetd : revert backed-up files from ${GREETD_MANIFEST}"
+  else
+    info "  Restore greetd : no backups to restore"
   fi
   if [[ "${PURGE_CONFIG}" -eq 1 ]]; then
     info "  User config    : DELETE ${CONFIG_DIR} (--purge-config)"
@@ -1395,7 +1681,14 @@ enable_services() {
   for unit in "${PLANNED_SERVICES[@]}"; do
     if unit_exists "${unit}"; then
       info "Enabling ${unit}..."
-      run_priv systemctl enable --now "${unit}"
+      case "${unit}" in
+        sddm.service|greetd.service)
+          run_priv systemctl enable "${unit}"
+          ;;
+        *)
+          run_priv systemctl enable --now "${unit}"
+          ;;
+      esac
     else
       warn "systemd unit ${unit} not found; skipping enable"
     fi
@@ -1429,15 +1722,21 @@ print_next_steps() {
   if [[ "${ENABLE_SEATD_NOTE}" -eq 1 ]]; then
     info "  * If not relying on systemd-logind, enable seatd: sudo systemctl enable --now seatd.service"
   fi
-  if [[ -n "${EXISTING_DM}" ]]; then
+  if [[ "${LOGIN_MANAGER}" == "greetd" ]]; then
+    if [[ "${EFFECTIVE_SESSION_MODE}" == "keep" ]]; then
+      info "  * greetd does not read /usr/share/wayland-sessions directly; re-run with --session-mode=autologin or --session-mode=picker to launch Kylver at login."
+    else
+      info "  * Reboot or restart greetd.service to start Kylver via /etc/greetd/config.toml."
+    fi
+  elif [[ -n "${EXISTING_DM}" ]]; then
     info "  * Select 'Kylver' in ${EXISTING_DM} (/usr/share/wayland-sessions/kylver.desktop) to start a session."
-  elif [[ "${DM_CHOICE}" == "sddm" || "${DM_CHOICE}" == "greetd" ]]; then
+  elif [[ "${DM_CHOICE}" == "sddm" ]]; then
     info "  * Reboot or start ${DM_CHOICE}.service and select 'Kylver' to log in."
   else
     info "  * Start a session from a Linux TTY with: kylver --session"
   fi
-  if [[ "${TARGET}" == "omarchy" && "${EFFECTIVE_SESSION_MODE}" != "keep" ]]; then
-    info "  * To revert Omarchy SDDM changes and remove Kylver later, run: ./install.sh --uninstall"
+  if [[ ( "${TARGET}" == "omarchy" || "${LOGIN_MANAGER}" == "greetd" ) && "${EFFECTIVE_SESSION_MODE}" != "keep" ]]; then
+    info "  * To revert login manager changes and remove Kylver later, run: ./install.sh --uninstall"
   fi
 }
 
@@ -1483,8 +1782,12 @@ cmd_install() {
 
   if [[ "${TARGET}" == "arch" ]]; then
     prompt_dm_choice
-  else
-    find_sddm_autologin_files
+  fi
+  resolve_login_manager
+  if [[ "${LOGIN_MANAGER}" == "greetd" || ( "${TARGET}" == "omarchy" && "${LOGIN_MANAGER}" == "sddm" ) ]]; then
+    if [[ "${LOGIN_MANAGER}" == "sddm" ]]; then
+      find_sddm_autologin_files
+    fi
     prompt_session_mode
   fi
 
@@ -1526,8 +1829,9 @@ cmd_install() {
   fi
 
   ensure_user_groups
-  enable_services
   apply_sddm_mode
+  apply_greetd_mode
+  enable_services
   reload_user_systemd
   run_health_check
   print_next_steps
@@ -1547,6 +1851,7 @@ cmd_uninstall() {
   confirm_action "Proceed with uninstall?"
 
   restore_sddm_backups
+  restore_greetd_backups
 
   if pkg_installed kylver-de; then
     section "Removing kylver-de package"

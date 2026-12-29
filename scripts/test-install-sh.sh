@@ -779,6 +779,136 @@ EOF
   assert_file_exists "inherited XDG_CONFIG_HOME/kylver was left untouched" "${box}/inherited-xdg/kylver/keep-me.toml"
 }
 
+test_omarchy_greetd_idempotency_and_uninstall() {
+  local box rel_dir orig_greetd orig_stale_sddm out log
+
+  box="$(new_sandbox omarchy-greetd)"
+  setup_os_release "${box}" 'ID=omarchy
+ID_LIKE=arch
+PRETTY_NAME="Omarchy"'
+  rel_dir="$(setup_fake_release "${box}" "v0.1.0" "x86_64" 0)"
+  mkdir -p "${box}/root/etc/greetd"
+  ln -s /usr/lib/systemd/system/greetd.service "${box}/root/etc/systemd/system/display-manager.service"
+
+  # Stale SDDM drop-in from pre-4.6 Omarchy must stay untouched when greetd is active.
+  cat > "${box}/root/etc/sddm.conf.d/autologin.conf" <<'EOF'
+[Autologin]
+User=tester
+Session=omarchy.desktop
+EOF
+  cat > "${box}/root/etc/greetd/config.toml" <<'EOF'
+[terminal]
+vt = 1
+text_mode = false
+
+[default_session]
+command = "/usr/share/omarchy/default/splash/greeter tester"
+user = "greeter"
+
+[initial_session]
+command = "/usr/share/omarchy/default/splash/login-session"
+user = "tester"
+EOF
+
+  orig_greetd="$(cat "${box}/root/etc/greetd/config.toml")"
+  orig_stale_sddm="$(cat "${box}/root/etc/sddm.conf.d/autologin.conf")"
+
+  out="$(MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --yes --session-mode=autologin)"
+  assert_contains "Omarchy greetd autologin writes initial_session for Kylver" "$(cat "${box}/root/etc/greetd/config.toml")" "command = \"systemd-cat --identifier=kylver-session /usr/bin/kylver --session\""
+  assert_contains "Omarchy greetd autologin sets target user" "$(cat "${box}/root/etc/greetd/config.toml")" 'user = "tester"'
+  assert_contains "Omarchy greetd autologin sets agreety fallback" "$(cat "${box}/root/etc/greetd/config.toml")" "agreety --cmd '/usr/bin/kylver --session'"
+  assert_contains "Omarchy greetd notes omarchy-system-login restore" "${out}" "omarchy-system-login"
+  assert_eq "stale SDDM autologin.conf stays untouched when greetd is active" "${orig_stale_sddm}" "$(cat "${box}/root/etc/sddm.conf.d/autologin.conf")"
+  assert_eq "original greetd config backed up once" "${orig_greetd}" "$(cat "${box}/state/greetd-backup/files/etc/greetd/config.toml")"
+  log="$(cat "${box}/commands.log")"
+  assert_not_contains "Omarchy greetd autologin skips pacman -S" "${log}" "pacman -S"
+
+  # Re-run autologin: original backup must remain intact.
+  MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --yes --session-mode=autologin >/dev/null
+  assert_eq "re-run autologin preserves original greetd backup" "${orig_greetd}" "$(cat "${box}/state/greetd-backup/files/etc/greetd/config.toml")"
+
+  # Switch to picker mode: installs greetd-tuigreet and configures session picker without [initial_session].
+  MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --yes --session-mode=picker >/dev/null
+  log="$(cat "${box}/commands.log")"
+  assert_contains "greetd picker installs greetd-tuigreet" "${log}" "pacman -S --needed --noconfirm greetd-tuigreet"
+  assert_contains "greetd picker configures tuigreet with wayland-sessions" "$(cat "${box}/root/etc/greetd/config.toml")" "tuigreet --time --sessions /usr/share/wayland-sessions"
+  assert_not_contains "greetd picker omits [initial_session]" "$(cat "${box}/root/etc/greetd/config.toml")" "[initial_session]"
+  assert_eq "picker keeps original greetd backup intact" "${orig_greetd}" "$(cat "${box}/state/greetd-backup/files/etc/greetd/config.toml")"
+
+  # Keep mode leaves greetd untouched.
+  local before_keep
+  before_keep="$(cat "${box}/root/etc/greetd/config.toml")"
+  out="$(MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --yes --session-mode=keep)"
+  assert_eq "greetd keep mode leaves config.toml untouched" "${before_keep}" "$(cat "${box}/root/etc/greetd/config.toml")"
+  assert_contains "greetd keep mode prints session-mode hint" "${out}" "--session-mode=autologin or --session-mode=picker"
+
+  # Uninstall restores original greetd config byte-for-byte.
+  run_in_box "${box}" --uninstall --yes >/dev/null
+  assert_eq "uninstall restores original greetd config.toml" "${orig_greetd}" "$(cat "${box}/root/etc/greetd/config.toml")"
+  assert_file_missing "uninstall removes greetd-backup dir" "${box}/state/greetd-backup"
+  assert_eq "uninstall leaves stale SDDM untouched" "${orig_stale_sddm}" "$(cat "${box}/root/etc/sddm.conf.d/autologin.conf")"
+}
+
+test_arch_greetd_and_local_pkg() {
+  local box rel_dir orig_greetd out log pkg_file rc
+
+  # (a) Existing greetd on Vanilla Arch + --pkg local archive.
+  box="$(new_sandbox arch-greetd-existing)"
+  setup_os_release "${box}" 'ID=arch'
+  mkdir -p "${box}/root/etc/greetd"
+  ln -s /usr/lib/systemd/system/greetd.service "${box}/root/etc/systemd/system/display-manager.service"
+  cat > "${box}/root/etc/greetd/config.toml" <<'EOF'
+[terminal]
+vt = 1
+
+[default_session]
+command = "dbus-run-session Hyprland"
+user = "tester"
+EOF
+  orig_greetd="$(cat "${box}/root/etc/greetd/config.toml")"
+  pkg_file="${box}/kylver-de-0.1.0-1-x86_64.pkg.tar.zst"
+  printf 'fake-local-pkg\n' > "${pkg_file}"
+
+  out="$(run_in_box "${box}" --yes --minimal --pkg "${pkg_file}" --session-mode=autologin)"
+  assert_contains "--pkg prints local package source" "${out}" "Package source : --pkg (${pkg_file})"
+  assert_contains "Arch existing greetd autologin writes Kylver initial_session" "$(cat "${box}/root/etc/greetd/config.toml")" "/usr/bin/kylver --session"
+  log="$(cat "${box}/commands.log")"
+  assert_contains "--pkg installs local archive with pacman -U" "${log}" "pacman -U --needed --noconfirm ${pkg_file}"
+
+  run_in_box "${box}" --uninstall --yes >/dev/null
+  assert_eq "Arch greetd uninstall restores original config.toml" "${orig_greetd}" "$(cat "${box}/root/etc/greetd/config.toml")"
+
+  # (b) Fresh Vanilla Arch choosing greetd interactively creates config.toml and enables without --now.
+  box="$(new_sandbox arch-greetd-fresh)"
+  setup_os_release "${box}" 'ID=arch'
+  rel_dir="$(setup_fake_release "${box}" "v0.1.0" "x86_64" 0)"
+  out="$(printf '2\n2\ny\n' | MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --pkg "${pkg_file}")"
+  assert_file_exists "fresh Arch greetd creates /etc/greetd/config.toml" "${box}/root/etc/greetd/config.toml"
+  assert_contains "fresh Arch greetd picker configures tuigreet" "$(cat "${box}/root/etc/greetd/config.toml")" "tuigreet --time --sessions /usr/share/wayland-sessions"
+  log="$(cat "${box}/commands.log")"
+  assert_contains "fresh Arch greetd enables greetd.service without --now" "${log}" "systemctl enable greetd.service"
+  assert_not_contains "fresh Arch greetd does not pass --now to greetd.service" "${log}" "systemctl enable --now greetd.service"
+
+  run_in_box "${box}" --uninstall --yes >/dev/null
+  assert_file_missing "uninstall removes installer-created /etc/greetd/config.toml" "${box}/root/etc/greetd/config.toml"
+
+  # (c) --pkg validation errors.
+  set +e
+  run_in_box "${box}" --pkg "${box}/missing.pkg.tar.zst" >/dev/null 2>&1; rc=$?
+  set -e
+  assert_eq "--pkg with missing file fails" "1" "${rc}"
+
+  set +e
+  run_in_box "${box}" --pkg "${pkg_file}" --uninstall >/dev/null 2>&1; rc=$?
+  set -e
+  assert_eq "--pkg with --uninstall fails" "1" "${rc}"
+
+  set +e
+  run_in_box "${box}" --pkg "${pkg_file}" --from-source >/dev/null 2>&1; rc=$?
+  set -e
+  assert_eq "--pkg with --from-source fails" "1" "${rc}"
+}
+
 test_curl_pipe_mode() {
   local box out
   box="$(new_sandbox curl-pipe)"
@@ -805,6 +935,8 @@ main() {
   test_arch_install_and_sha256
   test_omarchy_sddm_idempotency_and_uninstall
   test_omarchy_precedence_and_created_dropin
+  test_omarchy_greetd_idempotency_and_uninstall
+  test_arch_greetd_and_local_pkg
   test_from_source_and_fallback
   test_review_regressions
   test_curl_pipe_mode
