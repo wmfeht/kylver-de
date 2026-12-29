@@ -409,7 +409,7 @@ fn all_bundled_extensions_idle_timer_hygiene_and_destroy_lifecycle() {
         load_errors.is_empty(),
         "expected zero load errors across all bundled extensions: {load_errors:?}"
     );
-    assert_eq!(BUNDLED_EXTENSION_IDS.len(), 21);
+    assert_eq!(BUNDLED_EXTENSION_IDS.len(), 19);
 
     assert_idle_surfaces(&mut mgr);
     assert_idle_timer_budget(&mut mgr);
@@ -508,14 +508,12 @@ fn bundled_manifests_mark_exact_core_set() {
         "kylver.workspaces",
     ];
     let non_core_ids = [
-        "kylver.clipboard",
-        "kylver.emojis",
         "kylver.osd",
         "kylver.theme-picker",
         "kylver.wallpaper-picker",
     ];
     assert_eq!(core_ids.len(), 18);
-    assert_eq!(non_core_ids.len(), 5);
+    assert_eq!(non_core_ids.len(), 3);
 
     let root = bundled_extensions_dir();
     for id in BUNDLED_EXTENSION_IDS {

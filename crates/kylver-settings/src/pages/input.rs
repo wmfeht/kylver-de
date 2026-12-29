@@ -23,8 +23,9 @@ use crate::state::{SettingsPage, SettingsState};
 
 mod current_input;
 mod keyboard;
+mod pickers;
 pub(crate) use keyboard::replace_xkb_option_group;
-pub const SEARCH_KEYWORDS: &str = "input keyboard layouts xkb variant caps lock escape ctrl swap layout switch shortcut compose repeat delay rate ms hz mouse pointer acceleration speed flat adaptive natural scroll natural scrolling left handed middle click emulation touchpad tap drag clickfinger button areas scroll two-finger edge dwt disable while typing cursor theme size px reset input.toml";
+pub const SEARCH_KEYWORDS: &str = "input keyboard layouts xkb variant caps lock escape ctrl swap layout switch shortcut compose repeat delay rate ms hz mouse pointer acceleration speed flat adaptive natural scroll natural scrolling left handed middle click emulation touchpad tap drag clickfinger button areas scroll two-finger edge dwt disable while typing cursor theme size px clipboard history maximum visible entries preview decode size emoji picker grid columns recent history size reset input.toml";
 
 const CURSOR_SIZE_STOPS: &[u32] = &[16, 20, 24, 32, 48];
 
@@ -147,7 +148,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() || keyboard::matches_query(state, query) {
         return true;
     }
-    if STATIC_METAS.iter().any(|meta| meta.matches(query)) {
+    if STATIC_METAS.iter().any(|meta| meta.matches(query)) || pickers::matches_query(query) {
         return true;
     }
     dynamic_matches(state, query)
@@ -235,13 +236,38 @@ pub fn build_with_layout(
 
     if let Some(card) = cursor_section(state, &query, menu_layer) {
         out.push(section_heading(look, "CURSOR", first));
+        first = false;
         out.push(card);
     }
+
+    push_picker_sections(state, &query, &mut out, &mut first);
 
     if INPUT_FOOTER_META.matches(&query) {
         out.push(footer(state));
     }
     out
+}
+
+fn push_picker_sections(
+    state: &SettingsState,
+    query: &SearchQuery,
+    out: &mut Vec<El>,
+    first: &mut bool,
+) {
+    let look = &state.look;
+    for (title, section) in [
+        (
+            "CLIPBOARD HISTORY",
+            pickers::clipboard_section(state, query),
+        ),
+        ("EMOJI PICKER", pickers::emoji_section(state, query)),
+    ] {
+        if let Some(card) = section {
+            out.push(section_heading(look, title, *first));
+            *first = false;
+            out.push(card);
+        }
+    }
 }
 
 fn footer(state: &SettingsState) -> El {
@@ -333,6 +359,7 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     let mut hits = Vec::new();
     push_touchpad_tap_drag_hits(state, query, &mut hits);
     push_other_input_hits(state, query, &mut hits);
+    pickers::push_search_hits(state, query, &mut hits);
     hits
 }
 

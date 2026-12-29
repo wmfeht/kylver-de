@@ -145,6 +145,9 @@ fn overflow_row_icon(ext_id: &str) -> IconName {
         "kylver.notifications" => IconName::Bell,
         "kylver.power" => IconName::Battery,
         "kylver.capture" => IconName::Camera,
+        "kylver.clipboard" => IconName::Clipboard,
+        "kylver.emojis" => IconName::Smile,
+        "kylver.theme-picker" => IconName::Palette,
         _ => IconName::MoreHorizontal,
     }
 }

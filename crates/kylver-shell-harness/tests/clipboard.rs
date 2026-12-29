@@ -25,7 +25,7 @@ fn stress(scale: f32) -> HeadlessHarness {
 }
 
 fn key(name: &str) -> String {
-    format!("luau:kylver.clipboard:clipboard-{name}")
+    format!("clipboard-{name}")
 }
 
 fn rect(h: &HeadlessHarness, name: &str) -> [f32; 4] {
@@ -326,16 +326,23 @@ fn long_detail_wraps_inside_the_preview() {
 #[test]
 fn unbroken_detail_scrolls_independently_for_each_entry() {
     let mut h = stress(2.0);
-    h.trigger_event(
-        "clipboard.changed",
-        serde_json::json!({"entries": [
-            {"id": "url", "text": "w".repeat(1100)},
-            {"id": "next", "text": "second entry ".repeat(90)}
-        ]}),
-    );
+    let _ = h.hub().clipboard().clear_with_options(true);
+    let _ = h
+        .hub()
+        .clipboard()
+        .record_text(&"second entry ".repeat(90), &["text/plain"]);
+    let _ = h
+        .hub()
+        .clipboard()
+        .record_text(&"w".repeat(1100), &["text/plain"]);
+    h.settle();
+    h.press_key(Key::Home);
     let [x, y, w, height] = preview_viewport(&h);
     let body = rect(&h, "preview-text-body");
-    assert!(body[2] <= w && body[3] > height);
+    assert!(
+        body[2] <= w && body[3] > height,
+        "body={body:?} viewport=[{x}, {y}, {w}, {height}]"
+    );
     let actions = rect(&h, "preview-actions");
     assert!(inside(actions, rect(&h, "preview-pane")));
     h.scroll_point(x + w / 2.0, y + height / 2.0, 0.0, -5000.0);

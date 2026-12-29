@@ -362,6 +362,10 @@ impl ClipboardHistoryService {
             .cloned()
             .ok_or_else(|| ServiceError::InvalidArgs(format!("clipboard entry not found: {id}")))?;
 
+        if !self.inner.persist_to_disk {
+            return Ok(());
+        }
+
         match entry.entry_type {
             ClipboardEntryType::Text => {
                 let text = entry.text.unwrap_or_default();

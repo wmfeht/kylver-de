@@ -399,12 +399,12 @@ fn default_bar_config_with_all_bundled_extensions_matches_default_bundled_layout
     let errs = mgr.discover_and_load();
     assert!(
         errs.is_empty(),
-        "all 21 bundled extensions must load: {errs:?}"
+        "all 19 bundled extensions must load: {errs:?}"
     );
     assert_eq!(
         mgr.list_extensions().len(),
-        21,
-        "expected all 21 bundled extensions to be loaded"
+        19,
+        "expected all 19 bundled extensions to be loaded"
     );
 
     let default_cfg = kylver_services::BarConfig::default();

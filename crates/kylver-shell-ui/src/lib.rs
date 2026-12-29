@@ -3,7 +3,9 @@
 pub mod bar;
 pub mod capture_hud;
 pub mod capture_overlay;
+pub mod clipboard_modal;
 pub mod decoration_bridge;
+pub mod emoji_picker;
 pub mod hdr_popover;
 pub mod lock_screen;
 pub mod luau_bar;
@@ -124,7 +126,16 @@ pub use capture_hud::{CAPTURE_HUD_SLICES, CaptureHudSurface};
 pub use capture_overlay::{
     CAPTURE_OVERLAY_SLICES, CaptureOverlay, CaptureOverlayState, CaptureTargetKind,
 };
+pub use clipboard_modal::{
+    CLIPBOARD_COMMANDS, CLIPBOARD_MODAL_ID, ClipboardItem, ClipboardItemKind, ClipboardModalAction,
+    ClipboardModalEffect, ClipboardModalOverlay, ClipboardModalState, clipboard_bar_widget,
+    is_clipboard_modal_id,
+};
 pub use decoration_bridge::{resolve_color_ref, resolve_shell_decoration_chrome};
+pub use emoji_picker::{
+    EMOJI_PICKER_COMMANDS, EMOJI_PICKER_MODAL_ID, EmojiEntry, EmojiPickerAction, EmojiPickerEffect,
+    EmojiPickerOverlay, EmojiPickerState, emoji_bar_widget, is_emoji_picker_id,
+};
 pub use hdr_popover::{
     HDR_POPOVER_BASE_RADIUS_PX, HDR_POPOVER_CARD_WIDTH, HDR_POPOVER_MARGIN_PX, HDR_POPOVER_SLICES,
     HDR_POPOVER_TOP_OFFSET_PX, HdrControlRow, HdrDockSide, HdrPopoverState, HdrPopoverSurface,
@@ -136,6 +147,7 @@ pub use lock_screen::{
     lock_screen_view, readable_accent_ink, readable_ink_for_preferred,
 };
 pub use luau_bar::{LUAU_BAR_SLICES, LuauBarExtensions, LuauStatusBar};
+pub use luau_modal::resolve_native_modal;
 pub use luau_modal::{LUAU_MODAL_SLICES, LuauModalSurface, resolve_modal_rect};
 pub use luau_panel::{LUAU_OVERLAY_SLICES, LuauHudSurface, LuauPanelSurface};
 pub use luau_renderer::{

@@ -8,8 +8,7 @@ use std::{
 
 use kylver_luau::{
     ExtensionKind, ExtensionManager, ExtensionStatus, HostBridge, HostError, HostResult,
-    ManifestSource, ModalCtx, MonitorCtx, OverlayCtx, PanelCtx, ServiceDomain, UiCommand, ViewNode,
-    XdgPaths,
+    ManifestSource, MonitorCtx, OverlayCtx, PanelCtx, ServiceDomain, UiCommand, ViewNode, XdgPaths,
 };
 use serde_json::{Value, json};
 
@@ -21,8 +20,6 @@ use mock_host::RealisticMockHostBridge;
 mod clock_and_indicators;
 #[path = "bundled_extensions/discovery_smoke.rs"]
 mod discovery_smoke;
-#[path = "bundled_extensions/modals_and_pickers.rs"]
-mod modals_and_pickers;
 #[path = "bundled_extensions/monitor_and_perf.rs"]
 mod monitor_and_perf;
 #[path = "bundled_extensions/network_bluetooth_power.rs"]
@@ -38,9 +35,7 @@ const BUNDLED_EXTENSION_IDS: &[&str] = &[
     "kylver.audio",
     "kylver.bluetooth",
     "kylver.capture",
-    "kylver.clipboard",
     "kylver.clock",
-    "kylver.emojis",
     "kylver.indicators",
     "kylver.keyboard-layout",
     "kylver.media",
@@ -172,22 +167,6 @@ fn default_test_panel_ctx(panel_id: &str) -> PanelCtx {
         max_height: 540.0,
         font_scale: 1.0,
         reduce_motion: false,
-    }
-}
-
-fn default_test_modal_ctx() -> ModalCtx {
-    ModalCtx {
-        monitor_name: "DP-1".to_owned(),
-        monitor_width: 1920,
-        monitor_height: 1080,
-        scale: 1.0,
-        font_scale: 1.0,
-        corner_radius: 10.0,
-        reduce_motion: false,
-        is_light: false,
-        args: json!({}),
-        open_generation: 1,
-        ..ModalCtx::default()
     }
 }
 

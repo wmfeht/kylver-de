@@ -312,13 +312,6 @@ impl Test for LuauExtensionsTest {
                 topic: "osd.show".to_owned(),
             }),
             Choice::exact(ExtAction::TickTimers(1500)),
-            Choice::exact(ExtAction::OpenModal("kylver.clipboard".to_owned())),
-            Choice::exact(ExtAction::RenderModal("kylver.clipboard".to_owned())),
-            Choice::exact(ExtAction::KeyModal {
-                id: "kylver.clipboard".to_owned(),
-                key: "Down".to_owned(),
-            }),
-            Choice::exact(ExtAction::CloseModal("kylver.clipboard".to_owned())),
             Choice::exact(ExtAction::RenderHud("kylver.osd".to_owned())),
             Choice::exact(ExtAction::RenderHud("kylver.capture".to_owned())),
         ];

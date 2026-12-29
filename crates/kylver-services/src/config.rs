@@ -19,6 +19,7 @@ mod appearance;
 mod atomic;
 mod bar;
 mod capture;
+mod clipboard;
 mod extensions;
 mod patch;
 mod power;
@@ -32,6 +33,13 @@ pub use bar::{
     MAX_FLOATING_MARGIN, MIN_BAR_HEIGHT_SCALE, is_bar_widget_mounted,
 };
 pub use capture::{CaptureConfig, DEFAULT_ANNOTATE_COMMAND};
+pub use clipboard::{
+    ClipboardModalConfig, DEFAULT_CLIPBOARD_DECODE_MAX_PX, DEFAULT_CLIPBOARD_MAX_VISIBLE,
+    DEFAULT_EMOJI_COLUMNS, DEFAULT_EMOJI_MAX_RECENTS, EmojiPickerConfig,
+    MAX_CLIPBOARD_DECODE_MAX_PX, MAX_CLIPBOARD_MAX_VISIBLE, MAX_EMOJI_COLUMNS,
+    MAX_EMOJI_MAX_RECENTS, MIN_CLIPBOARD_DECODE_MAX_PX, MIN_CLIPBOARD_MAX_VISIBLE,
+    MIN_EMOJI_COLUMNS, MIN_EMOJI_MAX_RECENTS,
+};
 pub use extensions::ExtensionsConfig;
 pub use power::{
     DEFAULT_DPMS_SECS, DEFAULT_IDLE_DIM_PERCENT, DEFAULT_POWER_CHARGE_LIMIT_PCT,
@@ -221,6 +229,8 @@ pub struct ShellConfig {
     pub theme_variants: BTreeMap<String, ThemeTone>,
     pub general: GeneralConfig,
     pub appearance: AppearanceConfig,
+    pub clipboard: ClipboardModalConfig,
+    pub emoji: EmojiPickerConfig,
     pub bar: BarConfig,
     pub launcher: LauncherConfig,
     pub scrollbars: ScrollbarsConfig,
@@ -241,6 +251,8 @@ impl Default for ShellConfig {
             theme_variants: BTreeMap::new(),
             general: GeneralConfig::default(),
             appearance: AppearanceConfig::default(),
+            clipboard: ClipboardModalConfig::default(),
+            emoji: EmojiPickerConfig::default(),
             bar: BarConfig::default(),
             launcher: LauncherConfig::default(),
             scrollbars: ScrollbarsConfig::default(),
@@ -442,6 +454,8 @@ impl ShellConfig {
             theme_variants: self.theme_variants,
             general: self.general.normalized(),
             appearance: self.appearance.normalized(),
+            clipboard: self.clipboard.normalized(),
+            emoji: self.emoji.normalized(),
             bar: self.bar.normalized(),
             launcher: self.launcher.normalized(),
             scrollbars: self.scrollbars.normalized(),

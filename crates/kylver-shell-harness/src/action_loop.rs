@@ -49,25 +49,7 @@ pub struct HarnessActionLoop {
 fn resolve_native_modal_request(
     modal_id_or_alias: &str,
 ) -> Option<(String, kylver_luau::ModalSpec, Option<String>)> {
-    let id = if kylver_shell_ui::is_theme_picker_id(modal_id_or_alias) {
-        kylver_shell_ui::THEME_PICKER_MODAL_ID
-    } else if kylver_shell_ui::is_wallpaper_picker_id(modal_id_or_alias) {
-        kylver_shell_ui::WALLPAPER_PICKER_MODAL_ID
-    } else {
-        return None;
-    };
-    let spec = kylver_luau::ModalSpec {
-        placement: kylver_luau::ModalPlacement::Center,
-        max_width_fraction: 0.94,
-        max_height_fraction: 0.85,
-        keys: kylver_luau::ModalKeyPolicy::Exclusive,
-        backdrop_dim: true,
-        dismiss_on_outside_click: true,
-        dismiss_on_escape: false,
-        chrome: kylver_luau::ModalChrome::Frameless,
-        preload_on_start: true,
-        ..kylver_luau::ModalSpec::default()
-    };
+    let (id, spec) = kylver_shell_ui::resolve_native_modal(modal_id_or_alias)?;
     let alias = (!modal_id_or_alias.trim().eq_ignore_ascii_case(id))
         .then(|| modal_id_or_alias.trim().to_owned());
     Some((id.to_owned(), spec, alias))

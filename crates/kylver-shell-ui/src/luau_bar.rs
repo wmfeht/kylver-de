@@ -30,7 +30,7 @@ use rune::{El, el};
 mod layout_plan;
 mod surface;
 
-use layout_plan::{LayoutPlanState, ZoneBatchParams};
+use layout_plan::{LayoutPlanState, NativeBarCtx, ZoneBatchParams, is_native_bar_widget};
 
 pub const LUAU_BAR_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
@@ -66,10 +66,6 @@ impl std::fmt::Debug for LuauBarExtensions {
             .field("has_bar_extensions", &self.has_bar_extensions())
             .finish_non_exhaustive()
     }
-}
-
-fn is_native_bar_widget(id: &str) -> bool {
-    id == crate::theme_picker::THEME_PICKER_MODAL_ID
 }
 
 impl LuauBarExtensions {
@@ -117,13 +113,13 @@ impl LuauBarExtensions {
         self
     }
 
-    pub(crate) fn is_theme_picker_open(&self) -> bool {
+    pub(crate) fn is_native_modal_open(&self, ext_id: &str) -> bool {
         self.active_modal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .and_then(kylver_shell_core::ActiveModalState::get)
-            .is_some_and(|m| m.ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID)
+            .is_some_and(|m| m.ext_id == ext_id)
     }
 
     #[must_use]
@@ -477,13 +473,14 @@ impl SectionRender<'_> {
     }
 
     fn widget<S: LuauHostTarget>(&self, order_idx: usize, ext_id: String) -> Option<El> {
-        if ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID {
-            let rendered = crate::theme_picker::theme_picker_bar_widget(
-                self.ctx,
-                self.look,
-                self.edge.is_vertical(),
-                self.composer.is_theme_picker_open(),
-            );
+        if let Some(rendered) = self.composer.render_native_bar_widget(
+            &ext_id,
+            NativeBarCtx {
+                ctx: self.ctx,
+                look: self.look,
+                vertical: self.edge.is_vertical(),
+            },
+        ) {
             return Some(self.anchor::<S>(ext_id, order_idx, rendered));
         }
         let monitor_ctx = self.monitor_context(&ext_id);

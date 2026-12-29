@@ -62,8 +62,8 @@ pub(super) fn check_scenes(harness: &mut HeadlessHarness, profile: FixtureProfil
     );
     assert_eq!(
         telem["loaded_extensions"].as_array().map(Vec::len),
-        Some(21),
-        "all 21 bundled extensions must load cleanly in {profile:?}"
+        Some(19),
+        "all 19 bundled extensions must load cleanly in {profile:?}"
     );
 
     harness.set_scene("bar-luau-full");
@@ -174,7 +174,7 @@ fn assert_emoji_cells_visible(harness: &HeadlessHarness) {
     let has_emoji = kylver_kit::fonts::has_emoji_font();
     let has_color_emoji = has_emoji && kylver_kit::fonts::has_color_emoji_font();
     for idx in 1..=8 {
-        let cell_key = format!("luau:kylver.emojis:emoji-cell:{idx}");
+        let cell_key = format!("emoji-cell:{idx}");
         let cell = harness
             .element_rect(&cell_key)
             .unwrap_or_else(|| panic!("missing `{cell_key}`"));
@@ -182,14 +182,12 @@ fn assert_emoji_cells_visible(harness: &HeadlessHarness) {
     }
     if has_emoji {
         let footer = harness
-            .element_rect("luau:kylver.emojis:emoji-footer-glyph")
+            .element_rect("emoji-footer-glyph")
             .expect("missing emoji-footer-glyph");
         assert_cell_has_rendered_content(&decoded, "emoji-footer-glyph", footer, has_color_emoji);
     } else {
         assert!(
-            harness
-                .element_rect("luau:kylver.emojis:emoji-footer-glyph")
-                .is_none(),
+            harness.element_rect("emoji-footer-glyph").is_none(),
             "footer raw glyph must be hidden without an emoji font"
         );
     }
