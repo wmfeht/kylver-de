@@ -48,6 +48,7 @@ pub const ARCH_DEPENDS: &[&str] = &[
     "systemd",
     "pam",
     "pipewire",
+    "pipewire-audio",
     "wireplumber",
     "xdg-desktop-portal",
     "xorg-xwayland",

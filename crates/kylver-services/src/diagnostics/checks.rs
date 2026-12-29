@@ -8,9 +8,23 @@ use kylver_protocol::ipc::{DiagnosticRequirement, DiagnosticStatus};
 use serde_json::Value;
 use zbus::fdo::ObjectManagerProxy;
 
+#[cfg(test)]
+pub(super) use super::env_probes::RfkillBluetoothFlags;
+#[cfg(not(test))]
+use super::env_probes::RfkillBluetoothFlags;
+use super::env_probes::{
+    ALSA_SPA_PLUGIN_REL, BLUEZ_SPA_PLUGIN_REL, BrightnessProbeInput, CONFLICTING_NETWORK_MANAGERS,
+    PipewireNoNodeState, RTKIT_BUS_NAME, UPOWER_POWER_PROFILES_BUS_NAME,
+    UPOWER_POWER_PROFILES_INTERFACE, UPOWER_POWER_PROFILES_OBJECT_PATH, classify_bluez_not_owned,
+    classify_bluez_with_spa, classify_brightness, classify_network_manager,
+    classify_pipewire_no_nodes, classify_power_profiles, classify_rtkit,
+    count_connected_external_outputs, format_charge_threshold_detail, has_any_file,
+    has_sound_cards, has_spa_plugin,
+};
 use super::probe::{
     BusKind, DbusProperty, ProbeOutcome, ProbeSpec, VersionFormat, command_version,
-    dbus_owner_check, dbus_property_string, find_executable, is_executable, run_command_stdout,
+    dbus_name_activatable, dbus_owned_services, dbus_owner_check, dbus_property_string,
+    find_executable, is_executable, run_command_stdout,
 };
 use super::{DiagnosticsOptions, RegisteredProbe};
 
@@ -34,6 +48,13 @@ const WIREPLUMBER_SPEC: ProbeSpec = ProbeSpec {
     name: "WirePlumber & PulseAudio compat",
     requirement: DiagnosticRequirement::Optional,
     timeout_hint: "Audio session manager probe timed out. Check WirePlumber / PipeWire-Pulse logs.",
+};
+const RTKIT_SPEC: ProbeSpec = ProbeSpec {
+    id: "audio.rtkit",
+    category: "audio",
+    name: "RTKit realtime scheduling",
+    requirement: DiagnosticRequirement::Optional,
+    timeout_hint: "RTKit (org.freedesktop.RealtimeKit1) did not reply on the system bus.",
 };
 const NM_SPEC: ProbeSpec = ProbeSpec {
     id: "network.manager",
@@ -91,6 +112,13 @@ const UPOWER_SPEC: ProbeSpec = ProbeSpec {
     requirement: DiagnosticRequirement::Optional,
     timeout_hint: "UPower did not reply on the system bus.",
 };
+const POWER_PROFILES_SPEC: ProbeSpec = ProbeSpec {
+    id: "power.profiles",
+    category: "session",
+    name: "Power profiles (power-profiles-daemon / tuned-ppd)",
+    requirement: DiagnosticRequirement::Optional,
+    timeout_hint: "power-profiles-daemon / tuned-ppd did not reply on the system bus.",
+};
 const BRIGHTNESS_SPEC: ProbeSpec = ProbeSpec {
     id: "display.brightness",
     category: "display",
@@ -134,18 +162,6 @@ struct SystemDaemonProbe {
     missing_hint: &'static str,
 }
 
-const NM_DAEMON: SystemDaemonProbe = SystemDaemonProbe {
-    label: "NetworkManager",
-    bus_name: crate::network::NM_BUS_NAME,
-    version_prop: DbusProperty {
-        destination: crate::network::NM_BUS_NAME,
-        path: NM_PATH,
-        interface: NM_IFACE,
-        property: "Version",
-    },
-    missing_hint: "Install and start NetworkManager via your service manager if you want GUI network management.",
-};
-
 const UPOWER_DAEMON: SystemDaemonProbe = SystemDaemonProbe {
     label: "UPower",
     bus_name: crate::power::UPOWER_BUS_NAME,
@@ -169,7 +185,11 @@ pub(super) fn build_probes(opts: Arc<DiagnosticsOptions>) -> Vec<RegisteredProbe
             let o = o();
             async move { probe_wireplumber(&o).await }
         }),
-        RegisteredProbe::new(NM_SPEC, probe_system_daemon(&NM_DAEMON)),
+        RegisteredProbe::new(RTKIT_SPEC, probe_rtkit()),
+        RegisteredProbe::new(NM_SPEC, {
+            let o = o();
+            async move { probe_network_manager(&o).await }
+        }),
         RegisteredProbe::new(BLUEZ_SPEC, {
             let o = o();
             async move { probe_bluez(&o).await }
@@ -195,6 +215,10 @@ pub(super) fn build_probes(opts: Arc<DiagnosticsOptions>) -> Vec<RegisteredProbe
             async move { probe_session_manager(&o).await }
         }),
         RegisteredProbe::new(UPOWER_SPEC, probe_system_daemon(&UPOWER_DAEMON)),
+        RegisteredProbe::new(POWER_PROFILES_SPEC, {
+            let o = o();
+            async move { probe_power_profiles(&o).await }
+        }),
         RegisteredProbe::new(BRIGHTNESS_SPEC, {
             let o = o();
             async move { probe_brightness(&o).await }
@@ -241,7 +265,29 @@ async fn probe_pipewire(opts: &DiagnosticsOptions) -> ProbeOutcome {
         return pipewire_socket_only_outcome(socket_exists, version);
     };
     let result = run_command_stdout(dump_path, &[]).await;
-    classify_pw_dump_result(result, socket_exists, version)
+    let audio_env = PipewireAudioEnv {
+        sound_cards: has_sound_cards(&opts.dev_dir, &opts.asound_cards_path),
+        alsa_spa: has_spa_plugin(&opts.spa_plugin_dirs, ALSA_SPA_PLUGIN_REL),
+        alsa_pipewire_conf: has_any_file(&opts.alsa_pipewire_confs),
+    };
+    classify_pw_dump_result_with_env(result, socket_exists, version, audio_env)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PipewireAudioEnv {
+    pub(super) sound_cards: bool,
+    pub(super) alsa_spa: bool,
+    pub(super) alsa_pipewire_conf: bool,
+}
+
+impl Default for PipewireAudioEnv {
+    fn default() -> Self {
+        Self {
+            sound_cards: false,
+            alsa_spa: true,
+            alsa_pipewire_conf: true,
+        }
+    }
 }
 
 pub(super) fn pipewire_socket_only_outcome(
@@ -263,13 +309,23 @@ pub(super) fn pipewire_socket_only_outcome(
     }
 }
 
+#[cfg(test)]
 pub(super) fn classify_pw_dump_result(
     result: Result<String, String>,
     socket_exists: bool,
     version: Option<String>,
 ) -> ProbeOutcome {
+    classify_pw_dump_result_with_env(result, socket_exists, version, PipewireAudioEnv::default())
+}
+
+pub(super) fn classify_pw_dump_result_with_env(
+    result: Result<String, String>,
+    socket_exists: bool,
+    version: Option<String>,
+    audio_env: PipewireAudioEnv,
+) -> ProbeOutcome {
     match result {
-        Ok(raw) => classify_pw_dump_json(&raw, socket_exists, version),
+        Ok(raw) => classify_pw_dump_json(&raw, socket_exists, version, audio_env),
         Err(err) if !socket_exists => ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
             "PipeWire daemon is not running (pipewire-0 socket missing)",
@@ -289,7 +345,12 @@ pub(super) fn classify_pw_dump_result(
     }
 }
 
-fn classify_pw_dump_json(raw: &str, socket_exists: bool, version: Option<String>) -> ProbeOutcome {
+fn classify_pw_dump_json(
+    raw: &str,
+    socket_exists: bool,
+    version: Option<String>,
+    audio_env: PipewireAudioEnv,
+) -> ProbeOutcome {
     let counts = match parse_pw_dump_audio(raw) {
         Ok(counts) => counts,
         Err(err) => {
@@ -302,33 +363,29 @@ fn classify_pw_dump_json(raw: &str, socket_exists: bool, version: Option<String>
             .remediation("Restart the PipeWire user service and verify `pw-dump` output.");
         }
     };
-    let detail = Some(format!(
-        "socket_present={socket_exists}, sinks={}, sources={}, wireplumber_node={}",
-        counts.sinks, counts.sources, counts.has_wireplumber
-    ));
     if counts.sinks == 0 && counts.sources == 0 {
-        let (summary, remediation) = if counts.has_wireplumber {
-            (
-                format!(
-                    "PipeWire reachable ({} sink(s), {} source(s))",
-                    counts.sinks, counts.sources
-                ),
-                "Check that audio hardware is available and WirePlumber has exposed sinks or sources.",
-            )
-        } else {
-            (
-                format!(
-                    "PipeWire reachable ({} sink(s), {} source(s); WirePlumber not detected)",
-                    counts.sinks, counts.sources
-                ),
-                "Check that WirePlumber or a PipeWire session manager is running and audio hardware is available.",
-            )
-        };
+        let detail = Some(format!(
+            "socket_present={socket_exists}, sinks=0, sources=0, wireplumber_node={}, sound_cards={}, alsa_spa={}, alsa_pipewire_conf={}",
+            counts.has_wireplumber,
+            audio_env.sound_cards,
+            audio_env.alsa_spa,
+            audio_env.alsa_pipewire_conf
+        ));
+        let (summary, remediation) = classify_pipewire_no_nodes(PipewireNoNodeState {
+            has_wireplumber: counts.has_wireplumber,
+            sound_cards: audio_env.sound_cards,
+            alsa_spa: audio_env.alsa_spa,
+            alsa_pipewire_conf: audio_env.alsa_pipewire_conf,
+        });
         return ProbeOutcome::with_status(DiagnosticStatus::Degraded, summary)
             .version(version)
             .detail(detail)
             .remediation(remediation);
     }
+    let detail = Some(format!(
+        "socket_present={socket_exists}, sinks={}, sources={}, wireplumber_node={}, alsa_pipewire_conf={}",
+        counts.sinks, counts.sources, counts.has_wireplumber, audio_env.alsa_pipewire_conf
+    ));
     let summary = format!(
         "PipeWire reachable ({} sink(s), {} source(s))",
         counts.sinks, counts.sources
@@ -469,9 +526,108 @@ async fn probe_system_daemon(spec: &'static SystemDaemonProbe) -> ProbeOutcome {
     ProbeOutcome::ok(format!("{} is running on the system bus", spec.label)).version(version)
 }
 
+async fn probe_rtkit() -> ProbeOutcome {
+    let (conn, owned) = match dbus_owner_check(BusKind::System, RTKIT_BUS_NAME).await {
+        Ok(res) => res,
+        Err(err) => return classify_rtkit(Err(err), false),
+    };
+    if owned {
+        return classify_rtkit(Ok(true), true);
+    }
+    let activatable = dbus_name_activatable(&conn, RTKIT_BUS_NAME).await;
+    classify_rtkit(Ok(false), activatable)
+}
+
+async fn probe_network_manager(opts: &DiagnosticsOptions) -> ProbeOutcome {
+    let (conn, owned) = match dbus_owner_check(BusKind::System, crate::network::NM_BUS_NAME).await {
+        Ok(res) => res,
+        Err(err) => {
+            return ProbeOutcome::with_status(
+                DiagnosticStatus::NotRunning,
+                "System D-Bus unavailable while checking NetworkManager",
+            )
+            .detail(Some(err))
+            .remediation(
+                "Ensure the system D-Bus daemon is running so NetworkManager can be reached.",
+            );
+        }
+    };
+    if owned {
+        let version = dbus_property_string(
+            &conn,
+            DbusProperty {
+                destination: crate::network::NM_BUS_NAME,
+                path: NM_PATH,
+                interface: NM_IFACE,
+                property: "Version",
+            },
+        )
+        .await;
+        return ProbeOutcome::ok("NetworkManager is running on the system bus").version(version);
+    }
+    let nm_installed = find_executable("NetworkManager", &opts.path_dirs).is_some()
+        || find_executable("nmcli", &opts.path_dirs).is_some()
+        || has_any_file(&opts.nm_unit_paths);
+    let other_managers = dbus_owned_services(&conn, CONFLICTING_NETWORK_MANAGERS).await;
+    classify_network_manager(nm_installed, &other_managers)
+}
+
+async fn probe_power_profiles(opts: &DiagnosticsOptions) -> ProbeOutcome {
+    let threshold_info =
+        crate::power::probe_charge_threshold(&opts.sys_dir.join("class/power_supply"));
+    let threshold_detail = format_charge_threshold_detail(threshold_info.as_ref());
+    let conn = match BusKind::System.connect().await {
+        Ok(conn) => conn,
+        Err(err) => return classify_power_profiles(Err(err), threshold_detail),
+    };
+    let candidates = [
+        (
+            crate::power::POWER_PROFILES_BUS_NAME,
+            crate::power::POWER_PROFILES_OBJECT_PATH,
+            crate::power::POWER_PROFILES_INTERFACE,
+        ),
+        (
+            UPOWER_POWER_PROFILES_BUS_NAME,
+            UPOWER_POWER_PROFILES_OBJECT_PATH,
+            UPOWER_POWER_PROFILES_INTERFACE,
+        ),
+    ];
+    let owned = dbus_owned_services(
+        &conn,
+        &[
+            (candidates[0].0, candidates[0].0),
+            (candidates[1].0, candidates[1].0),
+        ],
+    )
+    .await;
+    let Some(active_bus) = owned.first().copied() else {
+        return classify_power_profiles(Ok(None), threshold_detail);
+    };
+    let (_, path, iface) = candidates
+        .iter()
+        .copied()
+        .find(|(name, _, _)| *name == active_bus)
+        .unwrap_or(candidates[0]);
+    let active_profile = dbus_property_string(
+        &conn,
+        DbusProperty {
+            destination: active_bus,
+            path,
+            interface: iface,
+            property: "ActiveProfile",
+        },
+    )
+    .await;
+    classify_power_profiles(Ok(Some((active_bus, active_profile))), threshold_detail)
+}
+
 async fn probe_bluez(opts: &DiagnosticsOptions) -> ProbeOutcome {
     let rfkill = parse_rfkill_bluetooth_flags(&opts.sys_dir);
     let rfkill_summary = rfkill.map(RfkillBluetoothFlags::summary);
+    let bluez_spa = rfkill.map(|_| has_spa_plugin(&opts.spa_plugin_dirs, BLUEZ_SPA_PLUGIN_REL));
+    let bluez_spa_detail = bluez_spa.map(|present| format!("bluez_spa={present}"));
+    let bluetoothd_installed = opts.bluez_daemon_paths.iter().any(|p| is_executable(p));
+
     let (conn, owned) =
         match dbus_owner_check(BusKind::System, crate::bluetooth::BLUEZ_BUS_NAME).await {
             Ok(res) => res,
@@ -480,86 +636,43 @@ async fn probe_bluez(opts: &DiagnosticsOptions) -> ProbeOutcome {
                     DiagnosticStatus::NotRunning,
                     "System D-Bus unavailable while checking BlueZ",
                 )
-                .detail(Some(join_details(vec![Some(err), rfkill_summary])))
+                .detail(Some(join_details(vec![
+                    Some(err),
+                    rfkill_summary,
+                    bluez_spa_detail,
+                ])))
                 .remediation("Ensure the system D-Bus daemon is running.");
             }
         };
     if !owned {
-        return ProbeOutcome::with_status(
-            DiagnosticStatus::NotRunning,
-            "BlueZ (`bluetoothd`) is not running on the system bus",
-        )
-        .detail(rfkill_summary)
-        .remediation("Start the BlueZ service if this system has Bluetooth hardware.");
+        let detail = join_details(vec![
+            Some(format!("bluetoothd_installed={bluetoothd_installed}")),
+            rfkill_summary,
+            bluez_spa_detail,
+        ]);
+        return classify_bluez_not_owned(
+            bluetoothd_installed,
+            bluez_spa,
+            (!detail.is_empty()).then_some(detail),
+        );
     }
 
     let adapter_count = count_bluez_adapters(&conn).await;
     let detail = join_details(vec![
         adapter_count.map(|n| format!("adapters={n}")),
         rfkill_summary,
+        bluez_spa_detail,
     ]);
-    classify_bluez(adapter_count, rfkill, detail)
+    classify_bluez_with_spa(adapter_count, rfkill, bluez_spa, detail)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RfkillBluetoothFlags {
-    pub(super) soft_blocked: bool,
-    pub(super) hard_blocked: bool,
-}
-
-impl RfkillBluetoothFlags {
-    fn summary(self) -> String {
-        format!(
-            "rfkill_bt=present, soft_blocked={}, hard_blocked={}",
-            self.soft_blocked, self.hard_blocked
-        )
-    }
-
-    const fn is_blocked(self) -> bool {
-        self.soft_blocked || self.hard_blocked
-    }
-}
-
+#[cfg(test)]
 pub(super) fn classify_bluez(
     adapter_count: Option<usize>,
     rfkill: Option<RfkillBluetoothFlags>,
     detail: String,
 ) -> ProbeOutcome {
-    let detail_opt = (!detail.is_empty()).then_some(detail);
-    match (adapter_count, rfkill.filter(|f| f.is_blocked())) {
-        (Some(0), _) => ProbeOutcome::with_status(
-            DiagnosticStatus::Degraded,
-            "BlueZ is running, but no Bluetooth adapters were detected",
-        )
-        .detail(detail_opt)
-        .remediation("Check Bluetooth hardware presence and rfkill state."),
-        (Some(n), Some(flags)) => {
-            let (reason, hint) = match (flags.soft_blocked, flags.hard_blocked) {
-                (true, true) => (
-                    "soft- and hard-blocked",
-                    "Unblock Bluetooth with a hardware radio switch and `rfkill unblock bluetooth`.",
-                ),
-                (true, false) => (
-                    "soft-blocked",
-                    "Unblock Bluetooth with `rfkill unblock bluetooth`.",
-                ),
-                (false, true) => (
-                    "hard-blocked",
-                    "Unblock Bluetooth with your hardware radio switch (rfkill hard block).",
-                ),
-                (false, false) => unreachable!(),
-            };
-            ProbeOutcome::with_status(
-                DiagnosticStatus::Degraded,
-                format!("BlueZ is running ({n} adapter(s)), but Bluetooth is {reason} by rfkill"),
-            )
-            .detail(detail_opt)
-            .remediation(hint)
-        }
-        (Some(n), None) => ProbeOutcome::ok(format!("BlueZ is running ({n} adapter(s) detected)"))
-            .detail(detail_opt),
-        (None, _) => ProbeOutcome::ok("BlueZ is running on the system bus").detail(detail_opt),
-    }
+    classify_bluez_with_spa(adapter_count, rfkill, None, detail)
 }
 
 async fn count_bluez_adapters(conn: &zbus::Connection) -> Option<usize> {
@@ -852,6 +965,7 @@ async fn probe_session_manager(opts: &DiagnosticsOptions) -> ProbeOutcome {
 
 async fn probe_brightness(opts: &DiagnosticsOptions) -> ProbeOutcome {
     let backlight_count = count_dir_entries(&opts.sys_dir.join("class/backlight"));
+    let external_connected = count_connected_external_outputs(&opts.sys_dir);
     let ddcutil = find_executable("ddcutil", &opts.path_dirs);
     let version = optional_version(
         ddcutil.as_deref(),
@@ -859,32 +973,19 @@ async fn probe_brightness(opts: &DiagnosticsOptions) -> ProbeOutcome {
         VersionFormat::FirstMeaningful,
     )
     .await;
-    let detail = Some(format!(
-        "backlight_interfaces={backlight_count}, ddcutil_bin={}",
-        ddcutil.is_some()
-    ));
-
-    if backlight_count > 0 || ddcutil.is_some() {
-        let ddc_state = if ddcutil.is_some() {
-            "installed"
-        } else {
-            "not installed"
-        };
-        ProbeOutcome::ok(format!(
-            "{backlight_count} backlight interface(s), ddcutil {ddc_state}"
-        ))
-        .version(version)
-        .detail(detail)
+    let i2c = if external_connected > 0 || ddcutil.is_some() {
+        crate::monitor::probe_i2c_access_in(&opts.dev_dir)
     } else {
-        ProbeOutcome::with_status(
-            DiagnosticStatus::Missing,
-            "No sysfs backlight interface or `ddcutil` helper was found",
-        )
-        .detail(detail)
-        .remediation(
-            "Check sysfs backlight drivers for built-in displays, or install `ddcutil` and enable i2c-dev permissions for external monitors.",
-        )
-    }
+        crate::monitor::I2cDeviceAccess::default()
+    };
+    classify_brightness(&BrightnessProbeInput {
+        backlight_count,
+        external_connected,
+        ddcutil_found: ddcutil.is_some(),
+        i2c_device_count: i2c.device_count,
+        i2c_accessible_count: i2c.accessible_count,
+        version,
+    })
 }
 
 async fn probe_gpu_vulkan(opts: &DiagnosticsOptions) -> ProbeOutcome {

@@ -204,7 +204,7 @@ fn is_unix_socket_rejects_regular_files_dirs_and_dangling_symlinks() {
     assert!(!is_unix_socket(&dangling));
 }
 
-fn assert_names_in_summary_and_remediation(outcome: &ProbeOutcome, needles: &[&str]) {
+pub(super) fn assert_names_in_summary_and_remediation(outcome: &ProbeOutcome, needles: &[&str]) {
     assert!(!outcome.status.is_healthy(), "expected non-OK outcome");
     let remediation = outcome
         .remediation
@@ -421,6 +421,7 @@ fn all_probe_timeout_hints_name_their_component() {
     let expected: &[(&str, &[&str])] = &[
         ("audio.pipewire", &["PipeWire"]),
         ("audio.wireplumber", &["WirePlumber"]),
+        ("audio.rtkit", &["RTKit", "org.freedesktop.RealtimeKit1"]),
         ("network.manager", &["NetworkManager"]),
         ("bluetooth.bluez", &["BlueZ"]),
         ("portal.desktop", &["xdg-desktop-portal"]),
@@ -429,6 +430,7 @@ fn all_probe_timeout_hints_name_their_component() {
         ("auth.polkit", &["Polkit"]),
         ("session.manager", &["systemd-logind", "seatd"]),
         ("power.upower", &["UPower"]),
+        ("power.profiles", &["power-profiles-daemon", "tuned-ppd"]),
         ("display.brightness", &["backlight", "ddcutil"]),
         ("display.gpu_vulkan", &["/dev/dri", "vulkaninfo"]),
         ("display.xwayland", &["Xwayland"]),

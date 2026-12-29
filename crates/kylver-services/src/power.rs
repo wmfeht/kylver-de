@@ -23,6 +23,7 @@ mod charge;
 mod session;
 mod usage;
 mod watch;
+pub(crate) use charge::{BatteryThresholdInfo, probe_charge_threshold};
 use charge::{ChargeLimitController, SYSFS_POWER_SUPPLY_ROOT};
 pub use charge::{
     ChargeLimitSnapshot, default_charge_limit_state_path, read_charge_limit, read_charge_limit_in,

@@ -27,6 +27,7 @@ pkgbase = kylver-de
 	depends = systemd
 	depends = pam
 	depends = pipewire
+	depends = pipewire-audio
 	depends = wireplumber
 	depends = xdg-desktop-portal
 	depends = xorg-xwayland
