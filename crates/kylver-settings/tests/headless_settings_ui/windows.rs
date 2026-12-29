@@ -412,7 +412,7 @@ fn windows_page_respects_square_and_rounded_look_radii() {
 
 #[test]
 fn bar_workspace_widget_gear_still_links_to_workspace_count() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Bar, (SETTINGS_WIDTH, 1700.0));
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Bar, (SETTINGS_WIDTH, 1900.0));
     step_expect_frame(&mut rt, "bar initial");
     click_control(&mut rt, "bar-zone-card-left", "select Left zone");
     click_control(

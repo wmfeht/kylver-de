@@ -267,6 +267,11 @@ impl SettingsState {
         let trimmed = widget_id.trim();
         let mut layout = self.effective_bar_layout();
         let removed_idx = layout.zone(zone).iter().position(|id| id == trimmed)?;
+        let prev_selected = self.bar_widget_drag.selected_widget_id.clone().or_else(|| {
+            (self.bar_widget_drag.selected_zone == zone)
+                .then(|| layout.zone(zone).first().cloned())
+                .flatten()
+        });
         if !layout.remove_from_zone(zone, trimmed) {
             return None;
         }
@@ -281,7 +286,11 @@ impl SettingsState {
         } else {
             let next_idx = removed_idx.min(remaining.len() - 1);
             let next_id = remaining[next_idx].clone();
-            self.bar_widget_drag.selected_widget_id = Some(next_id.clone());
+            let keep_selected = prev_selected
+                .filter(|id| id != trimmed)
+                .filter(|id| remaining.iter().any(|entry| entry == id));
+            self.bar_widget_drag.selected_widget_id =
+                Some(keep_selected.unwrap_or_else(|| next_id.clone()));
             (
                 format!("bar-widget-drag-{next_id}"),
                 format!("Removed {label} from {}", zone.label()),

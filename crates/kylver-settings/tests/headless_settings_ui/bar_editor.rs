@@ -582,7 +582,7 @@ fn bar_editor_add_last_widget_focus_monitor_label_and_bounds_focus_transfer() {
     );
 }
 
-fn element_rect(rt: &Panel, key: &str) -> [f32; 4] {
+pub(super) fn element_rect(rt: &Panel, key: &str) -> [f32; 4] {
     rt.runtime()
         .elements()
         .iter()
@@ -836,7 +836,7 @@ fn bar_search_matches_friendly_widget_display_names() {
     }
 }
 
-fn assert_present(rt: &mut Panel, keys: &[&str]) {
+pub(super) fn assert_present(rt: &mut Panel, keys: &[&str]) {
     for &key in keys {
         assert!(
             rt.runtime().find(key).is_some(),
@@ -845,7 +845,7 @@ fn assert_present(rt: &mut Panel, keys: &[&str]) {
     }
 }
 
-fn assert_absent(rt: &mut Panel, keys: &[&str]) {
+pub(super) fn assert_absent(rt: &mut Panel, keys: &[&str]) {
     for &key in keys {
         assert!(
             rt.runtime().find(key).is_none(),

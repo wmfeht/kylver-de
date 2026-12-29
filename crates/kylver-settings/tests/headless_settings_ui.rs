@@ -31,6 +31,8 @@ mod bar;
 mod bar_editor;
 #[path = "headless_settings_ui/bar_effects.rs"]
 mod bar_effects;
+#[path = "headless_settings_ui/bar_inline_config.rs"]
+mod bar_inline_config;
 #[path = "headless_settings_ui/bar_reset.rs"]
 mod bar_reset;
 #[path = "headless_settings_ui/bluetooth.rs"]

@@ -21,7 +21,8 @@ mod editor;
 mod widget;
 
 use editor::{
-    MOVE_ZONE_TOGGLE_KEY, SelectedEditorSpec, empty_selected_editor, selected_widget_editor,
+    MOVE_ZONE_TOGGLE_KEY, PlacementLayout, SelectedEditorSpec, WidgetTarget,
+    detached_settings_card, empty_selected_editor, selected_widget_editor,
 };
 use widget::{WidgetRowSpec, widget_row};
 
@@ -32,6 +33,7 @@ pub(super) struct EditorLayoutSpec {
 
 const GHOST_MIN_WIDTH: f32 = 220.0;
 const GHOST_MAX_WIDTH: f32 = 360.0;
+const INLINE_SCHEMA_MIN_CONTENT_WIDTH: f32 = 820.0;
 
 struct EditorContext<'a> {
     state: &'a SettingsState,
@@ -116,8 +118,8 @@ fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mu
     let zones_col = col()
         .key("bar-zones-column")
         .min_w(150.0)
-        .max_w(200.0)
-        .grow(0.8)
+        .max_w(190.0)
+        .grow(0.2)
         .gap(8.0)
         .child(column_heading(look, "ZONES"))
         .child(zones_list(ctx, look, false));
@@ -125,7 +127,8 @@ fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mu
     let list_col = col()
         .key("bar-widgets-column")
         .min_w(200.0)
-        .grow(1.8)
+        .max_w(240.0)
+        .grow(0.3)
         .gap(8.0)
         .child(active_zone_header(ctx, look, menu_layer))
         .child(active_widget_list(ctx, look, menu_layer));
@@ -133,13 +136,12 @@ fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mu
     let editor_col = col()
         .key("bar-selected-column")
         .min_w(196.0)
-        .max_w(350.0)
-        .grow(1.25)
+        .grow(1.0)
         .gap(8.0)
         .child(column_heading(look, "SELECTED WIDGET"))
         .child(build_editor_panel(ctx, look, menu_layer));
 
-    row()
+    let columns = row()
         .key("bar-layout-columns")
         .w_full()
         .min_w(0.0)
@@ -147,7 +149,28 @@ fn build_wide_editor(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &mu
         .items_start()
         .child(zones_col)
         .child(list_col)
-        .child(editor_col)
+        .child(editor_col);
+
+    if ctx.content_width >= INLINE_SCHEMA_MIN_CONTENT_WIDTH {
+        return columns;
+    }
+    let Some((_, widget_id)) = ctx.selected_widget.as_ref() else {
+        return columns;
+    };
+    let ext = ctx.state.extensions.iter().find(|e| e.id == *widget_id);
+    let ext_label = ctx.state.bar_widget_label(widget_id);
+    let target = WidgetTarget {
+        widget_id,
+        ext_label: &ext_label,
+        ext,
+    };
+    col()
+        .key("bar-layout-wide-body")
+        .w_full()
+        .min_w(0.0)
+        .gap(14.0)
+        .child(columns)
+        .child(detached_settings_card(ctx.state, look, &target, menu_layer))
 }
 
 fn build_compact_editor(
@@ -571,7 +594,7 @@ fn active_widget_list(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
     let active_drag = ctx.state.bar_widget_drag.active.as_ref();
     let selected_id = ctx.selected_widget.as_ref().map(|(_, id)| id.as_str());
     for (idx, widget_id) in entries.iter().enumerate() {
-        let has_ext = ctx.state.extensions.iter().any(|e| e.id == *widget_id);
+        let ext = ctx.state.extensions.iter().find(|e| e.id == *widget_id);
         let ext_label = ctx.state.bar_widget_label(widget_id);
         let selected = selected_id == Some(widget_id.as_str());
         let is_this_dragging =
@@ -594,21 +617,52 @@ fn active_widget_list(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
         card = card.child(wrap_list_row(row_el, idx, divider));
 
         if ctx.compact && selected {
-            let spec = SelectedEditorSpec {
-                zone,
-                idx,
-                total: entries.len(),
-                widget_id,
-                ext_label: &ext_label,
-                has_ext,
-                inline: true,
-                stack_position: false,
-            };
-            card = card.child(selected_widget_editor(ctx.state, look, spec, menu_layer));
+            card = card.child(inline_selected_editor(
+                ctx,
+                look,
+                (zone, idx, entries.len(), widget_id, ext, &ext_label),
+                menu_layer,
+            ));
         }
     }
 
     card
+}
+
+fn inline_selected_editor<'a>(
+    ctx: &EditorContext<'_>,
+    look: &KylverLook,
+    (zone, idx, total, widget_id, ext, ext_label): (
+        BarZone,
+        usize,
+        usize,
+        &'a str,
+        Option<&'a crate::host::ExtensionSettingsDescriptor>,
+        &'a str,
+    ),
+    menu_layer: &mut Vec<El>,
+) -> El {
+    let placement = if ctx.content_width >= 600.0 {
+        PlacementLayout::Horizontal
+    } else {
+        PlacementLayout::StackedRows
+    };
+    selected_widget_editor(
+        ctx.state,
+        look,
+        SelectedEditorSpec {
+            zone,
+            idx,
+            total,
+            widget_id,
+            ext_label,
+            ext,
+            inline: true,
+            include_settings: true,
+            placement,
+        },
+        menu_layer,
+    )
 }
 
 fn wrap_list_row(item: El, idx: usize, divider: Color) -> El {
@@ -629,8 +683,15 @@ fn build_editor_panel(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
     let Some((idx, widget_id)) = ctx.selected_widget.as_ref() else {
         return empty_selected_editor(look, zone);
     };
-    let has_ext = ctx.state.extensions.iter().any(|e| e.id == *widget_id);
+    let ext = ctx.state.extensions.iter().find(|e| e.id == *widget_id);
     let ext_label = ctx.state.bar_widget_label(widget_id);
+    let placement = if ctx.content_width >= 960.0 {
+        PlacementLayout::Horizontal
+    } else if ctx.content_width >= 760.0 {
+        PlacementLayout::StackedRows
+    } else {
+        PlacementLayout::StackedButtons
+    };
     selected_widget_editor(
         ctx.state,
         look,
@@ -640,9 +701,10 @@ fn build_editor_panel(ctx: &EditorContext<'_>, look: &KylverLook, menu_layer: &m
             total,
             widget_id,
             ext_label: &ext_label,
-            has_ext,
+            ext,
             inline: false,
-            stack_position: ctx.content_width < 760.0,
+            include_settings: ctx.content_width >= INLINE_SCHEMA_MIN_CONTENT_WIDTH,
+            placement,
         },
         menu_layer,
     )

@@ -396,7 +396,7 @@ pub fn build_for_width(
         },
         menu_layer,
     ) {
-        out.push(section_heading(look, "WIDGET LAYOUT", first));
+        out.push(section_heading(look, "WIDGET LAYOUT", first).key("bar-widget-layout-heading"));
         first = false;
         out.extend(section);
     }
@@ -418,8 +418,8 @@ fn push_reset_section(state: &SettingsState, query: &SearchQuery, first: bool, o
     }
     let look = &state.look;
     if let Some(card) = reset_all_bar_section(state, look) {
-        out.push(section_heading(look, "RESET", first));
-        out.push(card);
+        out.push(section_heading(look, "RESET", first).key("bar-reset-heading"));
+        out.push(card.key("bar-reset-card"));
     }
 }
 
