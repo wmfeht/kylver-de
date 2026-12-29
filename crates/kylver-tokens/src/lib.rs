@@ -78,7 +78,7 @@ pub use tokens::{
     MIN_ROUNDNESS, MotionTokens, SemanticTokens, SpaceTokens, SurfaceEffectsTokens, SurfaceTokens,
     TextTokens, TransparencyTokens, TypeTokens, clamp_roundness,
 };
-pub use tone::{Oklab, ThemeTone, oklab_to_srgb, srgb_to_oklab};
+pub use tone::{Oklab, ThemeTone, ensure_contrast, oklab_to_srgb, srgb_to_oklab};
 pub use wallpaper::{
     OutputWallpaperEntry, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_WALLPAPERS_DIR, SpanSlice,
     ThemeWallpaperSelection, WallpaperEntry, WallpaperFit, WallpaperImage, WallpaperMode,
@@ -93,15 +93,15 @@ pub use wallpaper_hdr::{
     parse_avif_color_metadata,
 };
 pub use window_styles::{
-    BorderEdges, BorderEffect, BorderPlacement, BorderStyleConfig, BorderStyleOverride,
-    GlowLayerConfig, GlowLayerOverride, GlowPlacement, GlowStyleConfig, GlowStyleOverride,
-    ResolvedBorderStyle, ResolvedGlowLayer, ResolvedShadowLayer, ResolvedStyleColor,
-    ResolvedWindowStyle, ShadowLayerConfig, ShadowLayerOverride, ShadowStyleConfig,
-    ShadowStyleOverride, StyleColorGroup, StyleColorRef, StyleColorTokenEntry,
+    BAR_BG_COLOR_TOKENS, BorderEdges, BorderEffect, BorderPlacement, BorderStyleConfig,
+    BorderStyleOverride, GlowLayerConfig, GlowLayerOverride, GlowPlacement, GlowStyleConfig,
+    GlowStyleOverride, ResolvedBorderStyle, ResolvedGlowLayer, ResolvedShadowLayer,
+    ResolvedStyleColor, ResolvedWindowStyle, ShadowLayerConfig, ShadowLayerOverride,
+    ShadowStyleConfig, ShadowStyleOverride, StyleColorGroup, StyleColorRef, StyleColorTokenEntry,
     WINDOW_STYLE_COLOR_TOKENS, WindowStateStyleConfig, WindowStateStyleOverride,
     WindowStyleDefaults, WindowStyleField, WindowStyleState, WindowStylesOverride,
-    WindowStylesTokens, resolve_style_color, resolve_token_color, resolve_window_style,
-    resolve_window_style_with_defaults, token_display_label,
+    WindowStylesTokens, resolve_bar_background_color, resolve_style_color, resolve_token_color,
+    resolve_window_style, resolve_window_style_with_defaults, token_display_label,
 };
 
 #[cfg(test)]

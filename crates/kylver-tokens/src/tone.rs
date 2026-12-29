@@ -14,7 +14,7 @@ mod contrast;
 mod surfaces;
 
 use contrast::Foreground;
-pub(crate) use contrast::ensure_contrast;
+pub use contrast::ensure_contrast;
 use surfaces::transform_surfaces;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -320,6 +320,7 @@ impl SemanticTokens {
             transparency: self.transparency,
             effects: self.effects,
             window_styles: self.window_styles.clone(),
+            bar_background_color: self.bar_background_color.clone(),
             origin_stock: self.origin_stock.clone(),
             cloned_from: self.cloned_from.clone(),
             ansi: None,

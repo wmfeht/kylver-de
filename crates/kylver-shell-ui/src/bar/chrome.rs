@@ -10,8 +10,11 @@ use kylver_shell_core::{BarEdge, NotchSpec};
 use kylver_tokens::SemanticTokens;
 use rune::{Color, Cursor, El, Family, Icon, TextStyle, el, text};
 
+mod background;
 mod compose;
 pub mod pressure;
+pub use background::apply_bar_background_look;
+pub(crate) use background::bar_look_from_snapshot;
 pub use compose::compose_five_zone_bar;
 pub use pressure::{
     COMPACT_CAPTURE_WIDTH, MIN_MEDIA_WIDTH, PressureBudget, PressureItem, PressurePlan,

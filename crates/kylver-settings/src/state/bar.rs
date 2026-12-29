@@ -4,6 +4,7 @@ use kylver_services::{
     BarBackgroundMode, BarDisplayMode, BarLayoutConfig, BarPosition, BarZone,
     primary_output_summary,
 };
+use kylver_tokens::StyleColorRef;
 use rune::Tx;
 
 use super::SettingsState;
@@ -29,6 +30,12 @@ impl SettingsState {
 
     pub fn set_bar_background(&mut self, bg: BarBackgroundMode) {
         self.update_shell_config(|cfg| cfg.bar.background = bg);
+    }
+
+    pub fn set_bar_background_color(&mut self, color: Option<StyleColorRef>) {
+        self.open_choice = None;
+        self.record_host_result(self.host.save_bar_background_color(color.as_ref()), None);
+        self.refresh_from_host();
     }
 
     pub fn arm_reset_bar(&mut self) {

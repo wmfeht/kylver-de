@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_tokens::{Rgba, StyleColorRef, resolve_window_style};
+use kylver_tokens::{Rgba, StyleColorRef, resolve_bar_background_color, resolve_window_style};
 use rune::Tx;
 
 use super::SettingsState;
@@ -10,6 +10,7 @@ pub enum ColorLayerTarget {
     Border,
     Glow(usize),
     Shadow(usize),
+    BarBackground,
 }
 
 impl ColorLayerTarget {
@@ -19,6 +20,7 @@ impl ColorLayerTarget {
             Self::Border => "Custom border color",
             Self::Glow(_) => "Custom glow color",
             Self::Shadow(_) => "Custom shadow color",
+            Self::BarBackground => "Custom bar background color",
         }
     }
 
@@ -28,6 +30,7 @@ impl ColorLayerTarget {
             Self::Border => "window-styles-border-color".to_owned(),
             Self::Glow(idx) => format!("window-styles-glow-color-{idx}"),
             Self::Shadow(idx) => format!("window-styles-shadow-color-{idx}"),
+            Self::BarBackground => "bar-background-color".to_owned(),
         }
     }
 }
@@ -67,6 +70,14 @@ impl CustomColorPickerState {
     #[must_use]
     pub fn current_color(&self) -> Rgba {
         hsv_to_rgb(self.hue, self.sat, self.val)
+    }
+
+    #[must_use]
+    pub fn subtitle(&self) -> String {
+        match self.target {
+            ColorLayerTarget::BarBackground => "Bar \u{00B7} Fixed across themes".to_owned(),
+            _ => format!("{} \u{00B7} Fixed across themes", self.style_state.label()),
+        }
     }
 
     pub fn set_sv(&mut self, sat: f32, val: f32) {
@@ -119,6 +130,10 @@ impl SettingsState {
                 .shadows
                 .get(idx)
                 .map_or(Rgba::from_rgb8(0, 0, 0), |s| s.color),
+            ColorLayerTarget::BarBackground => {
+                resolve_bar_background_color(&self.theme_snapshot.tokens)
+                    .unwrap_or(self.theme_snapshot.tokens.surface.bar)
+            }
         };
         let modal = CustomColorPickerState::new(target, state, initial);
         self.draft_edits.insert(
@@ -177,6 +192,7 @@ impl SettingsState {
             ColorLayerTarget::Border => self.set_window_style_border_color(color),
             ColorLayerTarget::Glow(idx) => self.set_window_style_glow_color(idx, color),
             ColorLayerTarget::Shadow(_) => self.set_window_style_shadow_color(color),
+            ColorLayerTarget::BarBackground => self.set_bar_background_color(Some(color)),
         }
         tx.focus(
             format!("settings-choice-toggle-{}", modal.target.choice_id()),

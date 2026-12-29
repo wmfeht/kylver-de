@@ -4,7 +4,7 @@ use super::{Oklab, Rgba, ThemeTone, oklab_to_srgb, srgb_to_oklab};
 use crate::tokens::{BorderTokens, TextTokens};
 
 #[must_use]
-pub(crate) fn ensure_contrast(fg: Rgba, bg: Rgba, min_ratio: f32, prefer_lighter: bool) -> Rgba {
+pub fn ensure_contrast(fg: Rgba, bg: Rgba, min_ratio: f32, prefer_lighter: bool) -> Rgba {
     let fg = fg.sanitized();
     let bg_opaque = bg.sanitized().with_alpha(1.0);
     // Include a small quantization cushion so #rrggbb round-trips stay strictly above `min_ratio`.

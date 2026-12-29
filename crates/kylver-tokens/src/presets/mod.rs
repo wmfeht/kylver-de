@@ -129,6 +129,7 @@ impl Preset {
                 defaults: window_styles_defaults,
                 overrides: Default::default(),
             },
+            bar_background_color: None,
             origin_stock: None,
             cloned_from: None,
             ansi: Some(self.ansi),

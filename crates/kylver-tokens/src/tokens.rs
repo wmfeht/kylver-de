@@ -444,6 +444,8 @@ pub struct SemanticTokens {
     #[serde(default)]
     pub window_styles: crate::window_styles::WindowStylesTokens,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bar_background_color: Option<crate::window_styles::StyleColorRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_stock: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloned_from: Option<String>,
@@ -479,6 +481,7 @@ impl SemanticTokens {
             transparency: TransparencyTokens::dark_default(),
             effects: SurfaceEffectsTokens::dark_default(),
             window_styles: crate::window_styles::WindowStylesTokens::default(),
+            bar_background_color: None,
             origin_stock: None,
             cloned_from: None,
             ansi: Some(AnsiPalette {
@@ -557,6 +560,10 @@ impl SemanticTokens {
             transparency: self.transparency.normalized(),
             effects: self.effects.normalized(),
             window_styles: self.window_styles.normalized(),
+            bar_background_color: self
+                .bar_background_color
+                .map(crate::window_styles::StyleColorRef::normalized)
+                .filter(|c| c.token_name().is_none_or(|t| !t.is_empty())),
             origin_stock: self.origin_stock.and_then(normalize_optional_slug),
             cloned_from: self.cloned_from.and_then(normalize_optional_slug),
             ansi: self.ansi,

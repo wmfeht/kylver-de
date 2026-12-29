@@ -41,7 +41,10 @@ impl ShellComponent for LuauStatusBar {
             return self.fallback.view(ctx, cx);
         }
 
-        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let look = crate::bar::chrome::bar_look_from_snapshot(
+            &ctx.snapshot,
+            ctx.snapshot.config.bar.background,
+        );
         let bar_cfg = &ctx.snapshot.config.bar;
         let edge = bar_cfg.position;
         let active_notch = self

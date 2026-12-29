@@ -231,3 +231,66 @@ fn persist_active_theme_copy_refuses_to_overwrite_invalid_theme_toml() {
         invalid_alias
     );
 }
+
+#[test]
+fn save_bar_background_color_persists_switches_and_resets_to_theme_default() {
+    let (tmp, service) = setup_test_service();
+    let alias_path = tmp.path().join("config/kylver/themes/everfjord.toml");
+
+    // Resetting when already None is a no-op and creates no alias copy.
+    service
+        .save_bar_background_color(None)
+        .expect("noop clear bar bg");
+    assert!(!alias_path.exists());
+
+    // Saving a theme token color persists across reloads and creates an alias copy.
+    let token_ref = StyleColorRef::token("surface.elevated");
+    let saved = service
+        .save_bar_background_color(Some(&token_ref))
+        .expect("save token bar bg");
+    assert_eq!(saved.tokens.bar_background_color, Some(token_ref.clone()));
+    assert!(alias_path.exists());
+    assert_eq!(
+        service.reload().tokens.bar_background_color,
+        Some(token_ref.clone())
+    );
+
+    // Switching themes keeps each theme's bar background independent.
+    let tn = service
+        .apply_preset("tokyo-night")
+        .expect("switch to tokyo-night");
+    assert_eq!(tn.tokens.bar_background_color, None);
+
+    // Returning to everfjord restores its saved token color.
+    let back = service
+        .apply_preset("everfjord")
+        .expect("switch back to everfjord");
+    assert_eq!(back.tokens.bar_background_color, Some(token_ref));
+
+    // Saving a custom hex color updates and persists cleanly.
+    let hex_ref = StyleColorRef::hex_rgb(0xF4, 0xF6, 0xFA);
+    let updated = service
+        .save_bar_background_color(Some(&hex_ref))
+        .expect("save hex bar bg");
+    assert_eq!(updated.tokens.bar_background_color, Some(hex_ref.clone()));
+    assert_eq!(service.reload().tokens.bar_background_color, Some(hex_ref));
+
+    // Resetting to None clears the override and persists cleanly.
+    let reset = service
+        .save_bar_background_color(None)
+        .expect("reset bar bg to default");
+    assert_eq!(reset.tokens.bar_background_color, None);
+    assert_eq!(service.reload().tokens.bar_background_color, None);
+
+    // Direct user theme.toml override with hex color loads cleanly.
+    let user_theme = tmp.path().join("config/kylver/theme.toml");
+    fs::write(
+        &user_theme,
+        "preset = \"everfjord\"\nbar_background_color = \"#123456\"\n",
+    )
+    .expect("write theme.toml");
+    assert_eq!(
+        service.reload().tokens.bar_background_color,
+        Some(StyleColorRef::hex_rgb(0x12, 0x34, 0x56))
+    );
+}

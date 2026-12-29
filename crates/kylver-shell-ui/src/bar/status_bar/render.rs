@@ -11,7 +11,9 @@ use super::{
     RenderBarParams, StatusBarActionSink, WorkspacePillItem, ZoneIndicatorsBatch,
     build_workspace_slots,
 };
-use crate::bar::chrome::{BarBackgroundMode, FiveZoneSlots, compose_five_zone_bar};
+use crate::bar::chrome::{
+    BarBackgroundMode, FiveZoneSlots, apply_bar_background_look, compose_five_zone_bar,
+};
 
 pub(super) struct BarRenderCtx<'a> {
     pub(super) ctx: &'a SurfaceContext,
@@ -25,6 +27,9 @@ pub(super) fn render_status_bar<S: StatusBarActionSink>(
     look: &KylverLook,
     params: &RenderBarParams<'_>,
 ) -> El {
+    let bar_look_override =
+        apply_bar_background_look(look, &ctx.snapshot.theme.tokens, params.background);
+    let look = bar_look_override.as_ref().unwrap_or(look);
     let config = &ctx.snapshot.config.bar;
     let layout = (!params.output_local_layout)
         .then(|| BarLayout::configured(params.edge, params.metrics, params.notch, config));

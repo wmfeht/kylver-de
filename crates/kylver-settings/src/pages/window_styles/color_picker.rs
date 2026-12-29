@@ -2,8 +2,7 @@
 
 use kylver_kit::{IconName, KylverLook, to_rune_color};
 use kylver_tokens::{
-    Rgba, SemanticTokens, StyleColorGroup, StyleColorRef, StyleColorTokenEntry,
-    WINDOW_STYLE_COLOR_TOKENS, resolve_token_color,
+    Rgba, SemanticTokens, StyleColorGroup, StyleColorRef, StyleColorTokenEntry, resolve_token_color,
 };
 use rune::{
     Color, Cursor, Drag, El, Key, KeyEvent, Phase, Pixels, ScrollSpec, SurfaceFit, TextEdit,
@@ -22,22 +21,32 @@ const SV_BOX_H: f32 = 166.0;
 const HUE_BAR_W: f32 = 338.0;
 const HUE_BAR_H: f32 = 16.0;
 
-pub(super) struct ColorTriggerSpec<'a> {
+pub(crate) struct ColorDefaultOption {
+    pub label: &'static str,
+    pub rgba: Rgba,
+    pub selected: bool,
+}
+
+pub(crate) struct ColorTriggerSpec<'a> {
     pub target: ColorLayerTarget,
     pub current_ref: &'a StyleColorRef,
+    pub current_label: Option<&'a str>,
     pub resolved_rgba: Rgba,
     pub theme_display_name: &'a str,
+    pub token_entries: &'a [StyleColorTokenEntry],
+    pub default_option: Option<ColorDefaultOption>,
+    pub disabled: bool,
 }
 
 #[must_use]
-pub(super) fn color_menu_trigger(
+pub(crate) fn color_menu_trigger(
     state: &SettingsState,
     spec: ColorTriggerSpec<'_>,
     menu_layer: &mut Vec<El>,
 ) -> El {
     let id = spec.target.choice_id();
     let toggle_key = format!("settings-choice-toggle-{id}");
-    let is_open = state.open_choice.as_deref() == Some(id.as_str());
+    let is_open = !spec.disabled && state.open_choice.as_deref() == Some(id.as_str());
     let trigger = color_trigger_button(&state.look, &spec, &id, is_open);
 
     if is_open {
@@ -53,8 +62,12 @@ fn color_trigger_button(
     is_open: bool,
 ) -> El {
     let c = &look.kit.c;
-    let label = spec.current_ref.display_label();
-    let (fill, border, ink) = if is_open {
+    let label = spec
+        .current_label
+        .map_or_else(|| spec.current_ref.display_label(), str::to_owned);
+    let (fill, border, ink) = if spec.disabled {
+        (c.surface_disabled, c.border_disabled, c.text_muted)
+    } else if is_open {
         let open_ink = readable_body_ink(look, c.bg_base, look.fill.highlight, c.text_strong);
         (look.fill.highlight, c.border_active, open_ink)
     } else {
@@ -64,10 +77,9 @@ fn color_trigger_button(
         .size(16.0, 16.0)
         .radius(look.round(4.0))
         .fill(to_rune_color(spec.resolved_rgba))
-        .border(1.0, look.kit.alpha(c.text_strong, 0.25));
-    let id_toggle = id.to_owned();
-
-    row()
+        .border(1.0, look.kit.alpha(c.text_strong, 0.25))
+        .opacity(if spec.disabled { 0.55 } else { 1.0 });
+    let mut btn = row()
         .key(format!("settings-choice-toggle-{id}"))
         .role("button")
         .label(format!("Color: {label}"))
@@ -84,11 +96,31 @@ fn color_trigger_button(
         .radius(look.round(8.0))
         .fill(fill)
         .border(1.0, border)
-        .hover(c.hover)
+        .disabled(spec.disabled)
+        .focusable(!spec.disabled)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .child(swatch)
+        .child(
+            text(label)
+                .font(body_font(look))
+                .color(ink)
+                .grow(1.0)
+                .truncate()
+                .a11y_hidden(),
+        )
+        .child(look.icon_el(IconName::ChevronDown, 14.0, ink));
+
+    if !spec.disabled {
+        btn = attach_color_trigger_press(btn, look, id);
+    }
+    btn
+}
+
+fn attach_color_trigger_press(btn: El, look: &KylverLook, id: &str) -> El {
+    let id_toggle = id.to_owned();
+    btn.hover(look.kit.c.hover)
         .press(look.fill.highlight)
         .cursor(Cursor::Pointer)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, c.border_focus)
         .press_on_return()
         .on_press(move |s: &mut SettingsState| {
             s.close_font_pickers();
@@ -99,16 +131,6 @@ fn color_trigger_button(
                 Some(id_toggle.clone())
             };
         })
-        .child(swatch)
-        .child(
-            text(label)
-                .font(body_font(look))
-                .color(ink)
-                .grow(1.0)
-                .truncate()
-                .a11y_hidden(),
-        )
-        .child(look.icon_el(IconName::ChevronDown, 14.0, ink))
 }
 
 fn build_color_popover(
@@ -173,7 +195,18 @@ fn build_theme_color_menu(
     let heading_ink = readable_body_ink(look, c.bg_base, popover_bg, c.text_muted);
 
     let mut groups = col().w_full();
+    if let Some(ref default_opt) = spec.default_option {
+        groups = groups.child(theme_color_default_item(&ctx, default_opt));
+    }
     for group in StyleColorGroup::ALL {
+        let mut group_entries = spec
+            .token_entries
+            .iter()
+            .filter(|e| e.group == group)
+            .peekable();
+        if group_entries.peek().is_none() {
+            continue;
+        }
         groups = groups.child(
             text(group.heading())
                 .font(section_heading_font(look))
@@ -182,10 +215,7 @@ fn build_theme_color_menu(
                 .pt(8.0)
                 .pb(4.0),
         );
-        for entry in WINDOW_STYLE_COLOR_TOKENS
-            .iter()
-            .filter(|e| e.group == group)
-        {
+        for entry in group_entries {
             groups = groups.child(theme_color_menu_item(&ctx, entry));
         }
     }
@@ -234,11 +264,62 @@ fn theme_color_menu_header(
         )
 }
 
+fn theme_color_default_item(ctx: &ColorMenuCtx<'_>, opt: &ColorDefaultOption) -> El {
+    let look = ctx.look;
+    let c = &look.kit.c;
+    let target = ctx.spec.target;
+    let hex_label = opt.rgba.to_hex_rgb().to_ascii_uppercase();
+    let row_bg = if opt.selected {
+        look.kit.alpha(c.bg_accent, 0.16)
+    } else {
+        Color::TRANSPARENT
+    };
+    let item = row()
+        .key(format!("color-menu-{}-default", target.choice_id()))
+        .role("option")
+        .label(format!("{} {hex_label}", opt.label))
+        .checked(opt.selected)
+        .w_full()
+        .min_h(32.0)
+        .px(12.0)
+        .py(5.0)
+        .gap(10.0)
+        .items_center()
+        .radius(look.round(6.0))
+        .fill(row_bg)
+        .hover(c.hover)
+        .press(c.pressed)
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+            apply_default_color(s, target);
+            tx.focus(
+                format!("settings-choice-toggle-{}", target.choice_id()),
+                true,
+            );
+        })
+        .children(color_menu_item_cells(
+            ctx,
+            opt.label,
+            opt.rgba,
+            opt.selected,
+        ));
+
+    el().w_full().px(4.0).pt(4.0).child(item)
+}
+
 fn theme_color_menu_item(ctx: &ColorMenuCtx<'_>, entry: &StyleColorTokenEntry) -> El {
     let look = ctx.look;
     let c = &look.kit.c;
     let rgba = resolve_token_color(entry.key, ctx.tokens).unwrap_or(ctx.tokens.border.base);
-    let selected = ctx.spec.current_ref.token_name() == Some(entry.key);
+    let default_selected = ctx
+        .spec
+        .default_option
+        .as_ref()
+        .is_some_and(|opt| opt.selected);
+    let selected = !default_selected && ctx.spec.current_ref.token_name() == Some(entry.key);
     let token_key = entry.key.to_owned();
     let target = ctx.spec.target;
     let hex_label = rgba.to_hex_rgb().to_ascii_uppercase();
@@ -278,14 +359,14 @@ fn theme_color_menu_item(ctx: &ColorMenuCtx<'_>, entry: &StyleColorTokenEntry) -
                 true,
             );
         })
-        .children(color_menu_item_cells(ctx, entry, rgba, selected));
+        .children(color_menu_item_cells(ctx, entry.short_name, rgba, selected));
 
     el().w_full().px(4.0).child(item)
 }
 
 fn color_menu_item_cells(
     ctx: &ColorMenuCtx<'_>,
-    entry: &StyleColorTokenEntry,
+    name: &str,
     rgba: Rgba,
     selected: bool,
 ) -> [El; 4] {
@@ -311,7 +392,7 @@ fn color_menu_item_cells(
             .radius(look.round(4.0))
             .fill(to_rune_color(rgba))
             .border(1.0, look.kit.alpha(c.text_strong, 0.28)),
-        text(entry.short_name)
+        text(name)
             .font(name_font)
             .color(if selected { c.text_strong } else { c.text_base })
             .grow(1.0)
@@ -324,11 +405,18 @@ fn color_menu_item_cells(
     ]
 }
 
+fn apply_default_color(state: &mut SettingsState, target: ColorLayerTarget) {
+    if target == ColorLayerTarget::BarBackground {
+        state.set_bar_background_color(None);
+    }
+}
+
 fn apply_layer_color(state: &mut SettingsState, target: ColorLayerTarget, color: StyleColorRef) {
     match target {
         ColorLayerTarget::Border => state.set_window_style_border_color(color),
         ColorLayerTarget::Glow(idx) => state.set_window_style_glow_color(idx, color),
         ColorLayerTarget::Shadow(_) => state.set_window_style_shadow_color(color),
+        ColorLayerTarget::BarBackground => state.set_bar_background_color(Some(color)),
     }
 }
 
@@ -434,7 +522,7 @@ fn custom_color_header(look: &KylverLook, modal: &CustomColorPickerState) -> El 
         ..look.transparency.opaque(look.bg_elevated)
     };
     let subtitle_ink = readable_body_ink(look, c.bg_base, modal_bg, c.text_muted);
-    let subtitle = format!("{} · Fixed across themes", modal.style_state.label());
+    let subtitle = modal.subtitle();
     row()
         .w_full()
         .items_start()

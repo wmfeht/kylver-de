@@ -3,8 +3,8 @@
 use crate::host::{HostResult, InMemorySettingsHost, ThemeCatalogEntry};
 use kylver_services::{ThemeOwnership, validate_clone_theme_name};
 use kylver_tokens::{
-    MonitorSelector, SemanticTokens, ThemeOverride, ThemeSnapshot, WallpaperFit, WallpaperMode,
-    WindowStylesOverride, normalize_theme_slug,
+    MonitorSelector, SemanticTokens, StyleColorRef, ThemeOverride, ThemeSnapshot, WallpaperFit,
+    WallpaperMode, WindowStylesOverride, normalize_theme_slug,
 };
 use std::path::PathBuf;
 
@@ -57,6 +57,24 @@ pub(in crate::host) fn save_window_styles(
     let mut normalized = styles.clone().normalized();
     normalized.prune_matching_defaults(&tokens.window_styles.defaults);
     tokens.window_styles.overrides = normalized;
+    let next = tokens.normalized();
+    if next == g.theme_snapshot.tokens {
+        return Ok(());
+    }
+    commit_in_memory_theme_edit(&mut g, next);
+    Ok(())
+}
+
+pub(in crate::host) fn save_bar_background_color(
+    host: &InMemorySettingsHost,
+    color: Option<&StyleColorRef>,
+) -> HostResult {
+    let mut g = host.lock();
+    let mut tokens = g.theme_snapshot.tokens.clone();
+    tokens.bar_background_color = color
+        .cloned()
+        .map(StyleColorRef::normalized)
+        .filter(|c| c.token_name().is_none_or(|t| !t.is_empty()));
     let next = tokens.normalized();
     if next == g.theme_snapshot.tokens {
         return Ok(());

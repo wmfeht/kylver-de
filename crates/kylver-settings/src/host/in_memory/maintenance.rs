@@ -187,9 +187,15 @@ pub(in crate::host) fn reset_defaults(
     match scope {
         Some("appearance") => host.reset_theme_overrides(),
         Some("bar") => {
-            let mut g = host.lock();
-            g.shell_config.bar = kylver_services::BarConfig::default();
-            g.shell_config.bar.layout = Some(default_bar_layout());
+            let clear_bar_bg = {
+                let mut g = host.lock();
+                g.shell_config.bar = kylver_services::BarConfig::default();
+                g.shell_config.bar.layout = Some(default_bar_layout());
+                g.theme_snapshot.tokens.bar_background_color.is_some()
+            };
+            if clear_bar_bg {
+                return host.save_bar_background_color(None);
+            }
             Ok(())
         }
         Some("bar_layout") => {

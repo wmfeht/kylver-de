@@ -202,6 +202,16 @@ impl ServiceHub {
         Ok(published)
     }
 
+    pub fn save_bar_background_color(
+        &self,
+        color: Option<&kylver_tokens::StyleColorRef>,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let next = self.inner.theme.save_bar_background_color(color)?;
+        let published = self.inner.apply_theme(next);
+        self.inner.refresh_launcher_themes();
+        Ok(published)
+    }
+
     pub fn reset_theme_to_stock(&self, slug: &str) -> Result<ThemeSnapshot, ServiceError> {
         let next = self.inner.theme.reset_theme_to_stock(slug)?;
         let published = self.inner.apply_theme(next);

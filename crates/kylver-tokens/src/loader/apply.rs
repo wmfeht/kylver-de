@@ -85,6 +85,9 @@ impl ThemeOverride {
         if let Some(patch) = &self.window_styles {
             tokens.window_styles.overrides.merge_from(patch);
         }
+        if let Some(bar_bg) = &self.bar_background_color {
+            tokens.bar_background_color = Some(bar_bg.clone().normalized());
+        }
         set_optional_nonempty(&mut tokens.origin_stock, self.origin_stock.as_deref());
         set_optional_nonempty(&mut tokens.cloned_from, self.cloned_from.as_deref());
     }

@@ -44,6 +44,19 @@ pub(super) fn replace_window_styles_in_table(table: &mut Table, styles: &WindowS
     }
 }
 
+pub(super) fn write_bar_background_color(table: &mut Table, color: Option<&StyleColorRef>) {
+    match color.cloned().map(StyleColorRef::normalized) {
+        Some(normalized) if normalized.token_name().is_none_or(|t| !t.is_empty()) => {
+            if let Ok(value) = Value::try_from(&normalized) {
+                table.insert("bar_background_color".to_owned(), value);
+            }
+        }
+        _ => {
+            table.remove("bar_background_color");
+        }
+    }
+}
+
 pub(super) fn write_window_styles_defaults(
     table: &mut Table,
     defaults: &crate::window_styles::WindowStyleDefaults,
@@ -228,6 +241,7 @@ pub fn tokens_to_full_override(tokens: &SemanticTokens) -> ThemeOverride {
         window_styles: (!t.window_styles.overrides.is_empty())
             .then(|| t.window_styles.overrides.clone()),
         window_styles_defaults: Some(t.window_styles.defaults.clone()),
+        bar_background_color: t.bar_background_color.clone(),
         origin_stock: t.origin_stock.clone(),
         cloned_from: t.cloned_from.clone(),
         ansi: t.ansi.map(ansi_to_override),
