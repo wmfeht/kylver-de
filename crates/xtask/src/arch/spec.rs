@@ -78,7 +78,7 @@ pub const ARCH_OPTDEPENDS: &[&str] = &[
     "fcitx5: input method editor (IME) support",
     "gnome-keyring: secret service and keyring integration",
     "udisks2: encrypted volume unlock via native Polkit agent",
-    "ttf-jetbrains-mono-nerd: Nerd Font glyphs for status bar and shell UI",
+    "ttf-firacode-nerd: Nerd Font glyphs for status bar and shell UI",
     "foot: lightweight Wayland terminal emulator",
     "vulkan-virtio: hardware-accelerated Vulkan (virgl/Venus) inside QEMU VMs",
     "vulkan-swrast: software Vulkan (llvmpipe) fallback for headless or QEMU testing",

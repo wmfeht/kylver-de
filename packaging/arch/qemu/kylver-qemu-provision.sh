@@ -145,7 +145,7 @@ PACKAGES=(
   vulkan-virtio
   vulkan-swrast
   foot
-  ttf-jetbrains-mono-nerd
+  ttf-firacode-nerd
   xdg-desktop-portal-gtk
   seatd
   polkit

@@ -196,7 +196,7 @@ impl Default for TypeTokens {
     fn default() -> Self {
         Self {
             sans: "Inter".to_owned(),
-            mono: "JetBrainsMono Nerd Font".to_owned(),
+            mono: "FiraCode Nerd Font".to_owned(),
             base_size: 12.0,
         }
     }

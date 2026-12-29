@@ -140,7 +140,7 @@ fn persist_style_patch(store: &ThemeStore) {
             wallpaper_fit: Some(WallpaperFit::Contain),
             typography: Some(TypeOverride {
                 sans: Some("IBM Plex Sans".to_owned()),
-                mono: Some("JetBrainsMono Nerd Font".to_owned()),
+                mono: Some("FiraCode Nerd Font".to_owned()),
                 base_size: Some(14.0),
             }),
             transparency: Some(TransparencyOverride {

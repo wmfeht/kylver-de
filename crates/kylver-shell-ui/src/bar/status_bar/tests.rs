@@ -602,7 +602,7 @@ fn status_bar_live_updates_font_families_on_theme_change() {
     let output = OutputInfo::new(1, "DP-1", 1440.0, 900.0, 1.0, 60_000);
     let mut next_snap = (*demo_snapshot(1, false, BarBackgroundMode::Opaque)).clone();
     next_snap.theme.tokens.typography.sans = "IBM Plex Sans".to_owned();
-    next_snap.theme.tokens.typography.mono = "FiraCode Nerd Font".to_owned();
+    next_snap.theme.tokens.typography.mono = "JetBrainsMono Nerd Font".to_owned();
     next_snap.theme.revision += 1;
     let next_ctx = SurfaceContext::new(
         bar_panel_id(&output.connector_name),
@@ -624,7 +624,7 @@ fn status_bar_live_updates_font_families_on_theme_change() {
         "StatusBar must live-propagate custom sans font: {updated_sans}"
     );
     assert!(
-        updated_mono.contains("FiraCode Nerd Font"),
+        updated_mono.contains("JetBrainsMono Nerd Font"),
         "StatusBar must live-propagate custom mono font: {updated_mono}"
     );
 
@@ -638,7 +638,7 @@ fn assert_component_fonts(next_ctx: &SurfaceContext) {
         .font_families(next_ctx)
         .expect("ShellComponent StatusBar font_families");
     assert!(comp_sans.contains("IBM Plex Sans"));
-    assert!(comp_mono.contains("FiraCode Nerd Font"));
+    assert!(comp_mono.contains("JetBrainsMono Nerd Font"));
     assert_component_glass(&comp, next_ctx);
 }
 
