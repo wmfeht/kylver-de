@@ -552,3 +552,16 @@ fn untrusted_dbus_unlock_is_rejected_and_lock_sleep_commands_work_safely() {
     apply_dbus_command(&mut state, DbusCommand::PrepareForSleep);
     assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Locking);
 }
+
+#[test]
+fn compositor_name_request_flags_gate_replace_existing() {
+    let nested = compositor_name_request_flags(false);
+    assert!(nested.contains(RequestNameFlags::AllowReplacement));
+    assert!(nested.contains(RequestNameFlags::DoNotQueue));
+    assert!(!nested.contains(RequestNameFlags::ReplaceExisting));
+
+    let session = compositor_name_request_flags(true);
+    assert!(session.contains(RequestNameFlags::AllowReplacement));
+    assert!(session.contains(RequestNameFlags::DoNotQueue));
+    assert!(session.contains(RequestNameFlags::ReplaceExisting));
+}

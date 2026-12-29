@@ -18,7 +18,7 @@ pub const KYLVER_SESSION_TYPE: &str = "wayland";
 
 pub const SESSION_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub const SESSION_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SESSION_TEARDOWN_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub const SESSION_ENV_KEYS: &[&str] = &[
     "WAYLAND_DISPLAY",
@@ -703,8 +703,7 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
     }
 
     fn wait_for_service_exit(&self, signals: Option<&ShutdownSignalWatcher>) -> ServiceExitOutcome {
-        let mut seen_started = false;
-        let mut startup_polls: u32 = 0;
+        let mut watch = ServiceWatchState::default();
 
         loop {
             if let Some(sig) = signals.and_then(ShutdownSignalWatcher::drain_signal) {
@@ -713,9 +712,7 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
             }
 
             let state = self.query_compositor_active_state();
-            if let Some(outcome) =
-                evaluate_service_state(state, &mut seen_started, &mut startup_polls)
-            {
+            if let Some(outcome) = watch.step(state) {
                 return outcome;
             }
 
@@ -829,47 +826,54 @@ enum ServiceExitOutcome {
     Failed,
 }
 
-fn evaluate_service_state(
-    state: ServiceLifecycleState,
-    seen_started: &mut bool,
-    startup_polls: &mut u32,
-) -> Option<ServiceExitOutcome> {
-    match state {
-        ServiceLifecycleState::Active => {
-            *seen_started = true;
-            None
-        }
-        ServiceLifecycleState::Failed => {
-            warn!("{KYLVER_COMPOSITOR_SERVICE} entered failed state; tearing down session");
-            Some(ServiceExitOutcome::Failed)
-        }
-        ServiceLifecycleState::Deactivating if *seen_started => {
-            info!("{KYLVER_COMPOSITOR_SERVICE} is stopping; tearing down session");
-            Some(ServiceExitOutcome::Completed)
-        }
-        ServiceLifecycleState::Deactivating => {
-            *startup_polls = startup_polls.saturating_add(1);
-            if *startup_polls >= DEACTIVATING_TRANSITION_GRACE_POLLS {
+#[derive(Debug, Default)]
+struct ServiceWatchState {
+    seen_started: bool,
+    deactivating_polls: u32,
+    inactive_polls: u32,
+}
+
+impl ServiceWatchState {
+    fn step(&mut self, state: ServiceLifecycleState) -> Option<ServiceExitOutcome> {
+        match state {
+            ServiceLifecycleState::Active => {
+                self.seen_started = true;
+                None
+            }
+            ServiceLifecycleState::Failed => {
+                warn!("{KYLVER_COMPOSITOR_SERVICE} entered failed state; tearing down session");
+                Some(ServiceExitOutcome::Failed)
+            }
+            ServiceLifecycleState::Deactivating if self.seen_started => {
+                info!("{KYLVER_COMPOSITOR_SERVICE} is stopping; tearing down session");
+                Some(ServiceExitOutcome::Completed)
+            }
+            ServiceLifecycleState::Deactivating => {
+                self.deactivating_polls = self.deactivating_polls.saturating_add(1);
+                if self.deactivating_polls >= DEACTIVATING_TRANSITION_GRACE_POLLS {
+                    warn!(
+                        "{KYLVER_COMPOSITOR_SERVICE} remained deactivating during startup; tearing down session"
+                    );
+                    Some(ServiceExitOutcome::Completed)
+                } else {
+                    None
+                }
+            }
+            ServiceLifecycleState::Inactive => {
+                self.inactive_polls = self.inactive_polls.saturating_add(1);
+                if self.seen_started || self.inactive_polls >= STARTUP_TRANSITION_GRACE_POLLS {
+                    info!("{KYLVER_COMPOSITOR_SERVICE} exited; tearing down session");
+                    Some(ServiceExitOutcome::Completed)
+                } else {
+                    None
+                }
+            }
+            ServiceLifecycleState::Unknown => {
                 warn!(
-                    "{KYLVER_COMPOSITOR_SERVICE} remained deactivating during startup; tearing down session"
+                    "lost contact with systemd --user while monitoring {KYLVER_COMPOSITOR_SERVICE}"
                 );
                 Some(ServiceExitOutcome::Completed)
-            } else {
-                None
             }
-        }
-        ServiceLifecycleState::Inactive => {
-            *startup_polls = startup_polls.saturating_add(1);
-            if *seen_started || *startup_polls >= STARTUP_TRANSITION_GRACE_POLLS {
-                info!("{KYLVER_COMPOSITOR_SERVICE} exited; tearing down session");
-                Some(ServiceExitOutcome::Completed)
-            } else {
-                None
-            }
-        }
-        ServiceLifecycleState::Unknown => {
-            warn!("lost contact with systemd --user while monitoring {KYLVER_COMPOSITOR_SERVICE}");
-            Some(ServiceExitOutcome::Completed)
         }
     }
 }
@@ -1866,5 +1870,45 @@ mod tests {
         assert_eq!(calls[6].timeout, Some(custom_teardown));
         assert_eq!(calls[7].timeout, Some(SESSION_COMMAND_TIMEOUT));
         assert_teardown(&calls[6], &calls[7]);
+    }
+
+    #[test]
+    fn bootstrap_survives_long_deactivating_followed_by_inactive_transition() {
+        let mut responses = vec![
+            ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
+            ok_out(""),                             // set-environment
+            ok_out(""),                             // reset-failed
+            ok_out(""),                             // start --no-block kylver-session.target
+        ];
+        // 25 polls (> STARTUP_TRANSITION_GRACE_POLLS) while prior instance shuts down
+        for _ in 0..25 {
+            responses.push(ok_out("deactivating\n"));
+        }
+        responses.extend([
+            ok_out("inactive\n"),     // brief dead gap before replacement starts
+            ok_out("activating\n"),   // replacement starting
+            ok_out("active\n"),       // replacement ready
+            ok_out("deactivating\n"), // clean exit of replacement
+            ok_out(""),               // stop targets
+            ok_out(""),               // unset-environment
+        ]);
+        let bootstrap = SessionSupervisorBootstrap::with_runner(
+            SessionBootstrapConfig {
+                allow_systemd: true,
+                poll_interval: Duration::ZERO,
+                command_timeout: SESSION_COMMAND_TIMEOUT,
+                ..SessionBootstrapConfig::default()
+            },
+            MockRunner::with_responses(responses),
+        );
+
+        let action = bootstrap
+            .run_with_env_and_signals(&BTreeMap::new(), None)
+            .expect("deactivating -> inactive -> activating must not abort startup");
+        assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
+
+        let calls = bootstrap.runner.calls();
+        assert_eq!(calls.len(), 4 + 25 + 4 + 2);
+        assert_teardown(&calls[calls.len() - 2], &calls[calls.len() - 1]);
     }
 }

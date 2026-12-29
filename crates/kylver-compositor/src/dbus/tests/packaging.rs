@@ -363,6 +363,12 @@ pub(super) fn portal_service(repo_root: &Path) {
         ini_values(&portal_unit, "Unit", "PartOf"),
         vec!["kylver.service graphical-session.target"]
     );
+    assert_unit_list_contains(
+        &portal_unit,
+        "BindsTo",
+        &["kylver.service"],
+        "xdg-desktop-portal-kylver.service",
+    );
     let portal_after: Vec<&str> = ini_values(&portal_unit, "Unit", "After")
         .into_iter()
         .flat_map(str::split_whitespace)

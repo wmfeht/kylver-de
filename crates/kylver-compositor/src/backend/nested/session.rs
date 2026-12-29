@@ -116,8 +116,6 @@ impl Session {
         let security_contexts = SecurityContextHost::new()
             .context("failed to initialize security-context listener host")?;
 
-        let dbus_bridge = DbusBridge::try_start(state);
-
         let external_trust = (config.shell_ownership == ShellOwnershipMode::ExternalSystemd)
             .then(|| ExternalShellTrustConfig::for_current_user(config.shell_binary.as_deref()));
 
@@ -131,6 +129,8 @@ impl Session {
         let published =
             activation_env.sync_startup(&session_env, state.should_publish_activation_env());
         state.suppress_activation_env = !published;
+        // Start D-Bus after activation sync so non-session nested compositors never steal org.kylver.Compositor.
+        let dbus_bridge = DbusBridge::try_start(state);
 
         let shell_supervisor =
             ShellSupervisor::with_defaults(config.shell_ownership, config.shell_binary.clone());

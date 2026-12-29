@@ -2,6 +2,7 @@
 Description=Kylver XDG Desktop Portal Backend
 Documentation=https://github.com/wmfeht/kylver-de
 PartOf=kylver.service graphical-session.target
+BindsTo=kylver.service
 After=graphical-session.target kylver.service pipewire.service
 ConditionEnvironment=WAYLAND_DISPLAY
 

@@ -7,6 +7,7 @@ set -euo pipefail
 # Arch Linux package over SSH or serial console.
 
 REQUIRE_SESSION=0
+CHECK_RESTART=0
 DRY_RUN=0
 
 PASS_COUNT=0
@@ -24,6 +25,8 @@ Options:
   --require-session   Fail if a live Kylver session is not active (requires
                       `kylverctl ping` plus running `kylver-shell` and
                       `kylver-portal`)
+  --check-restart     Stop and restart `kylver-session.target` without
+                      rebooting and verify all managed units recover
   --dry-run           Print the planned smoke checks without executing them
   -h, --help          Show this help message and exit
 EOF
@@ -53,6 +56,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --require-session)
       REQUIRE_SESSION=1
+      shift
+      ;;
+    --check-restart)
+      CHECK_RESTART=1
       shift
       ;;
     --dry-run)
@@ -104,6 +111,9 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
     printf '[dry-run] Would require live session (`kylverctl ping`, `kylver-shell`, `kylver-portal`)\n'
   else
     printf '[dry-run] Would check live session (`kylverctl ping`, `kylver-shell`, `kylver-portal`) if active\n'
+  fi
+  if [[ "${CHECK_RESTART}" -eq 1 ]]; then
+    printf '[dry-run] Would stop and restart `kylver-session.target` without rebooting and verify all 4 managed units return active\n'
   fi
   printf '[dry-run] Dry run complete; no checks executed.\n'
   exit 0
@@ -296,6 +306,48 @@ if [[ "${REQUIRE_SESSION}" -eq 1 || "${session_active}" -eq 1 ]]; then
   fi
 else
   skip "live session checks (no active kylver session detected; pass --require-session to enforce)"
+fi
+
+# 7. Optional session stop-and-restart verification without rebooting
+if [[ "${CHECK_RESTART}" -eq 1 ]]; then
+  MANAGED_UNITS=(
+    kylver.service
+    kylver-shell.service
+    kylver-broker.service
+    xdg-desktop-portal-kylver.service
+  )
+  if ! command -v systemctl >/dev/null 2>&1; then
+    fail "restart check: systemctl not found on PATH"
+  elif ! systemctl --user stop kylver-session.target graphical-session.target xdg-desktop-autostart.target 2>&1; then
+    fail "restart check: failed to stop kylver-session.target"
+  else
+    stop_ok=1
+    for unit in "${MANAGED_UNITS[@]}"; do
+      state="$(systemctl --user show -p ActiveState --value "${unit}" 2>/dev/null || printf 'unknown')"
+      if [[ "${state}" != "inactive" && "${state}" != "failed" ]]; then
+        fail "restart check: ${unit} did not stop cleanly (ActiveState=${state})"
+        stop_ok=0
+      fi
+    done
+    if [[ "${stop_ok}" -eq 1 ]]; then
+      pass "restart check: all managed units stopped cleanly"
+    fi
+    systemctl --user reset-failed "${MANAGED_UNITS[@]}" >/dev/null 2>&1 || true
+    if systemctl --user start kylver-session.target 2>&1; then
+      start_ok=1
+      for unit in "${MANAGED_UNITS[@]}"; do
+        if ! systemctl --user is-active --quiet "${unit}"; then
+          fail "restart check: ${unit} is not active after restarting kylver-session.target"
+          start_ok=0
+        fi
+      done
+      if [[ "${start_ok}" -eq 1 ]]; then
+        pass "restart check: all managed units returned active without reboot"
+      fi
+    else
+      fail "restart check: failed to start kylver-session.target"
+    fi
+  fi
 fi
 
 printf '\nGuest smoke test summary: %d passed, %d failed, %d skipped.\n' \
