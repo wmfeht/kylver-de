@@ -51,7 +51,7 @@ pub(super) fn hidden_items_heading(state: &SettingsState, look: &KylverLook, fir
                 ),
         );
 
-    if !state.hidden_launcher_items.is_empty() {
+    if !state.launcher_ui.hidden_items.is_empty() {
         header = header.child(
             ActionButton::new("launcher-restore-all-hidden".to_owned(), "Restore all")
                 .a11y_label("Restore all hidden items")
@@ -72,7 +72,8 @@ pub(super) fn hidden_items_section(
 ) -> Option<El> {
     let static_match = HIDDEN_ITEMS_META.matches(query);
     let matching: Vec<&HiddenLauncherItemSummary> = state
-        .hidden_launcher_items
+        .launcher_ui
+        .hidden_items
         .iter()
         .filter(|item| static_match || hidden_item_matches(item, query))
         .collect();
@@ -81,7 +82,7 @@ pub(super) fn hidden_items_section(
         return None;
     }
 
-    if state.hidden_launcher_items.is_empty() {
+    if state.launcher_ui.hidden_items.is_empty() {
         return group_card(look, vec![Some(hidden_empty_row(look))]);
     }
 
@@ -101,12 +102,17 @@ fn hidden_empty_row(look: &KylverLook) -> El {
 
     row()
         .key("launcher-hidden-empty")
+        .role("status")
+        .label("No hidden items")
         .w_full()
         .min_w(0.0)
         .px(18.0)
         .py(14.0)
         .gap(12.0)
         .items_center()
+        .radius(look.round(8.0))
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
         .child(look.icon_el(IconName::EyeOff, 16.0, icon_ink))
         .child(
             col()
@@ -255,6 +261,14 @@ mod tests {
         let layout = rt.runtime();
         assert!(layout.find("launcher-hidden-empty").is_some());
         assert!(layout.find("launcher-restore-all-hidden").is_none());
+        let a11y = layout.accessibility_tree();
+        let empty_node = a11y
+            .nodes
+            .iter()
+            .find(|(_, node)| node.author_id() == Some("launcher-hidden-empty"))
+            .map(|(_, node)| node)
+            .expect("empty hidden items a11y node");
+        assert!(empty_node.supports_action(rune::rune_a11y::Action::Focus));
 
         let query = crate::search::SearchQuery::parse("hidden");
         let hits = crate::pages::launcher::search_hits(&layout.state, &query);
@@ -270,17 +284,17 @@ mod tests {
         host.save_shell_config(&cfg).expect("seed hidden apps");
 
         let mut rt = launcher_runtime(Arc::clone(&host));
-        assert_eq!(rt.runtime().state.hidden_launcher_items.len(), 2);
+        assert_eq!(rt.runtime().state.launcher_ui.hidden_items.len(), 2);
         assert_eq!(
-            rt.runtime().state.hidden_launcher_items[0].label,
+            rt.runtime().state.launcher_ui.hidden_items[0].label,
             "Foot Terminal"
         );
-        assert!(rt.runtime().state.hidden_launcher_items[0].available);
+        assert!(rt.runtime().state.launcher_ui.hidden_items[0].available);
         assert_eq!(
-            rt.runtime().state.hidden_launcher_items[1].label,
+            rt.runtime().state.launcher_ui.hidden_items[1].label,
             "gone.app"
         );
-        assert!(!rt.runtime().state.hidden_launcher_items[1].available);
+        assert!(!rt.runtime().state.launcher_ui.hidden_items[1].available);
 
         let a11y = rt.runtime().accessibility_tree();
         let node_label = |key: &str| {
@@ -310,13 +324,13 @@ mod tests {
             host.shell_config().launcher.hidden_apps,
             vec!["gone.app".to_owned()]
         );
-        assert_eq!(rt.runtime().state.hidden_launcher_items.len(), 1);
+        assert_eq!(rt.runtime().state.launcher_ui.hidden_items.len(), 1);
 
         rt.update_state(|s, _| {
             s.restore_all_hidden_launcher_items(None);
             true
         });
         assert!(host.shell_config().launcher.hidden_apps.is_empty());
-        assert!(rt.runtime().state.hidden_launcher_items.is_empty());
+        assert!(rt.runtime().state.launcher_ui.hidden_items.is_empty());
     }
 }

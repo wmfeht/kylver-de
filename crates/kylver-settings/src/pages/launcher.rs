@@ -128,7 +128,8 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         return true;
     }
     state
-        .hidden_launcher_items
+        .launcher_ui
+        .hidden_items
         .iter()
         .any(|item| hidden_item_matches(item, query))
 }
@@ -321,7 +322,7 @@ fn push_hidden_items_hit(state: &SettingsState, query: &SearchQuery, hits: &mut 
     if !HIDDEN_ITEMS_META.matches(query) {
         return;
     }
-    let count = state.hidden_launcher_items.len();
+    let count = state.launcher_ui.hidden_items.len();
     let value = if count == 0 {
         "None".to_owned()
     } else {

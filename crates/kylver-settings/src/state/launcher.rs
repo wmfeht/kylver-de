@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::HashSet;
+
 use kylver_services::DesktopApp;
 use rune::Tx;
 
 use crate::pages::launcher::{
-    ActivePinnedItemDrag, PIN_DRAG_ACTIVATE_THRESHOLD_PX, pin_move_down_key, pin_move_up_key,
-    pin_shortcut_slots, pinned_move_bounds,
+    ActivePinnedItemDrag, PIN_DRAG_ACTIVATE_THRESHOLD_PX, PinnedItemDragState, pin_move_down_key,
+    pin_move_up_key, pin_shortcut_slots, pinned_move_bounds,
 };
 use crate::state::{SettingsPage, SettingsState};
 
@@ -16,15 +18,22 @@ pub struct HiddenLauncherItemSummary {
     pub available: bool,
 }
 
+#[derive(Default)]
+pub struct LauncherUiState {
+    pub hidden_items: Vec<HiddenLauncherItemSummary>,
+    pub pinned_item_drag: PinnedItemDragState,
+}
+
 #[must_use]
 pub fn resolve_hidden_launcher_items(
     hidden_ids: &[String],
     installed_apps: &[DesktopApp],
 ) -> Vec<HiddenLauncherItemSummary> {
+    let mut seen = HashSet::with_capacity(hidden_ids.len());
     let mut out = Vec::with_capacity(hidden_ids.len());
     for raw in hidden_ids {
         let desktop_id = raw.trim();
-        if desktop_id.is_empty() {
+        if desktop_id.is_empty() || !seen.insert(desktop_id) {
             continue;
         }
         if let Some(app) = installed_apps
@@ -51,24 +60,25 @@ impl SettingsState {
     #[must_use]
     pub fn has_active_drag(&self) -> bool {
         self.bar_widget_drag.is_active()
-            || self.pinned_item_drag.is_active()
+            || self.launcher_ui.pinned_item_drag.is_active()
             || self.audio_routing.has_active_drag()
     }
 
     pub fn cancel_active_drag(&mut self) -> bool {
         self.bar_widget_drag.cancel()
-            | self.pinned_item_drag.cancel()
+            | self.launcher_ui.pinned_item_drag.cancel()
             | self.audio_routing.cancel_drag().is_some()
     }
 
     #[must_use]
     pub fn is_drag_auto_scrolling(&self) -> bool {
         (self.page == SettingsPage::Bar && self.bar_widget_drag.is_dragging())
-            || (self.page == SettingsPage::Launcher && self.pinned_item_drag.is_dragging())
+            || (self.page == SettingsPage::Launcher
+                && self.launcher_ui.pinned_item_drag.is_dragging())
     }
 
     pub(crate) fn refresh_hidden_launcher_items(&mut self) {
-        self.hidden_launcher_items = if self.shell_config.launcher.hidden_apps.is_empty() {
+        self.launcher_ui.hidden_items = if self.shell_config.launcher.hidden_apps.is_empty() {
             Vec::new()
         } else {
             resolve_hidden_launcher_items(
@@ -84,7 +94,8 @@ impl SettingsState {
             return;
         }
         let label = self
-            .hidden_launcher_items
+            .launcher_ui
+            .hidden_items
             .iter()
             .find(|item| item.desktop_id == target)
             .map_or_else(|| target.to_owned(), |item| item.label.clone());
@@ -120,7 +131,7 @@ impl SettingsState {
     }
 
     fn focus_after_restore(&self, tx: &mut Tx) {
-        if let Some(next) = self.hidden_launcher_items.first() {
+        if let Some(next) = self.launcher_ui.hidden_items.first() {
             tx.focus(format!("launcher-restore-{}", next.desktop_id), true);
         } else {
             tx.focus("launcher-hidden-empty", true);
@@ -201,21 +212,24 @@ impl SettingsState {
     }
 
     pub fn begin_pinned_item_drag(&mut self, drag: ActivePinnedItemDrag) {
-        self.pinned_item_drag.active = Some(drag);
+        self.launcher_ui.pinned_item_drag.active = Some(drag);
     }
 
     pub fn update_pinned_item_drag(&mut self, pointer_window: [f32; 2]) -> bool {
-        let Some(active) = self.pinned_item_drag.active.as_ref() else {
+        let Some(active) = self.launcher_ui.pinned_item_drag.active.as_ref() else {
             return false;
         };
         let should_drag = drag_activated(active, pointer_window);
         let next_target = if should_drag {
-            self.pinned_item_drag
-                .resolve_drop_target(active, &self.pinned_items, pointer_window[1])
+            self.launcher_ui.pinned_item_drag.resolve_drop_target(
+                active,
+                &self.pinned_items,
+                pointer_window[1],
+            )
         } else {
             None
         };
-        let Some(active_mut) = self.pinned_item_drag.active.as_mut() else {
+        let Some(active_mut) = self.launcher_ui.pinned_item_drag.active.as_mut() else {
             return false;
         };
         let changed = active_mut.dragging != should_drag
@@ -230,13 +244,14 @@ impl SettingsState {
     }
 
     pub fn finish_pinned_item_drag(&mut self, pointer_window: [f32; 2], cancelled: bool) -> bool {
-        let Some(active) = self.pinned_item_drag.active.take() else {
+        let Some(active) = self.launcher_ui.pinned_item_drag.active.take() else {
             return false;
         };
         if cancelled || !active.dragging {
             return active.dragging;
         }
         let target = self
+            .launcher_ui
             .pinned_item_drag
             .resolve_drop_target(&active, &self.pinned_items, pointer_window[1])
             .or(active.drop_target);
@@ -249,11 +264,11 @@ impl SettingsState {
     }
 
     pub fn cancel_pinned_item_drag(&mut self) -> bool {
-        self.pinned_item_drag.cancel()
+        self.launcher_ui.pinned_item_drag.cancel()
     }
 
     pub fn record_pinned_item_row_rect(&mut self, id: &str, rect: [f32; 4]) -> bool {
-        let changed = self.pinned_item_drag.record_row_rect(id, rect);
+        let changed = self.launcher_ui.pinned_item_drag.record_row_rect(id, rect);
         if changed {
             let _ = self.refresh_active_pin_drag_target();
             return true;
@@ -262,15 +277,21 @@ impl SettingsState {
     }
 
     fn refresh_active_pin_drag_target(&mut self) -> bool {
-        let Some(active) = self.pinned_item_drag.active.as_ref().filter(|a| a.dragging) else {
+        let Some(active) = self
+            .launcher_ui
+            .pinned_item_drag
+            .active
+            .as_ref()
+            .filter(|a| a.dragging)
+        else {
             return false;
         };
-        let next = self.pinned_item_drag.resolve_drop_target(
+        let next = self.launcher_ui.pinned_item_drag.resolve_drop_target(
             active,
             &self.pinned_items,
             active.pointer_window[1],
         );
-        if let Some(active_mut) = self.pinned_item_drag.active.as_mut()
+        if let Some(active_mut) = self.launcher_ui.pinned_item_drag.active.as_mut()
             && active_mut.drop_target != next
         {
             active_mut.drop_target = next;
@@ -339,6 +360,20 @@ mod tests {
         assert_eq!(state.save_error.as_deref(), Some("disk full"));
         assert_eq!(state.status_banner, None);
         assert_eq!(state.pinned_items[0].id, "apps.a");
+    }
+
+    #[test]
+    fn resolve_hidden_launcher_items_trims_skips_empty_and_deduplicates() {
+        let raw = vec![
+            "foot".to_owned(),
+            "  foot  ".to_owned(),
+            "   ".to_owned(),
+            "gone.app".to_owned(),
+            "gone.app".to_owned(),
+        ];
+        let resolved = super::resolve_hidden_launcher_items(&raw, &[]);
+        let ids: Vec<&str> = resolved.iter().map(|i| i.desktop_id.as_str()).collect();
+        assert_eq!(ids, vec!["foot", "gone.app"]);
     }
 
     #[test]

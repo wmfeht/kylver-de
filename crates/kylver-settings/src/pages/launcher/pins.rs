@@ -275,7 +275,7 @@ pub(super) fn pinned_items_section(
         },
     );
 
-    if let Some(active) = state.pinned_item_drag.active.as_ref()
+    if let Some(active) = state.launcher_ui.pinned_item_drag.active.as_ref()
         && active.dragging
     {
         menu_layer.push(drag::drag_ghost_overlay(look, active));
@@ -331,7 +331,7 @@ fn pinned_item_rows(
     matching: &[MatchingPin<'_>],
     drag_enabled: bool,
 ) -> Vec<Option<El>> {
-    let active_drag = state.pinned_item_drag.active.as_ref();
+    let active_drag = state.launcher_ui.pinned_item_drag.active.as_ref();
     let is_any_dragging = active_drag.is_some_and(|a| a.dragging);
     let effective_target =
         active_drag.and_then(|a| a.is_effective_drop().then_some(a.drop_target.as_ref()?));
@@ -538,6 +538,7 @@ impl PinDragSource {
             Phase::Down => {
                 let grab_offset = [d.start_x.clamp(12.0, 120.0), d.start_y.clamp(8.0, 28.0)];
                 let ghost_width = s
+                    .launcher_ui
                     .pinned_item_drag
                     .row_rect(&self.id)
                     .map_or(d.w + 48.0, |r| r[2] * 0.65);
@@ -555,7 +556,7 @@ impl PinDragSource {
                 });
             }
             Phase::Move => {
-                if s.pinned_item_drag.active_item_id() != Some(&self.id) {
+                if s.launcher_ui.pinned_item_drag.active_item_id() != Some(&self.id) {
                     tx.live_only();
                     return;
                 }
@@ -564,7 +565,7 @@ impl PinDragSource {
                 }
             }
             Phase::Up => {
-                if s.pinned_item_drag.active_item_id() != Some(&self.id) {
+                if s.launcher_ui.pinned_item_drag.active_item_id() != Some(&self.id) {
                     tx.live_only();
                     return;
                 }

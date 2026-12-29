@@ -100,7 +100,7 @@ pub struct LauncherConfig {
     pub enable_calculator: bool,
     pub enable_command_runner: bool,
     pub confirm_power_actions: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub hidden_apps: Vec<String>,
 }
 

@@ -27,7 +27,6 @@ use crate::host::{
     ThemeCatalogEntry,
 };
 use crate::pages::bar::{ActiveBarWidgetDrag, BarWidgetDragState};
-use crate::pages::launcher::PinnedItemDragState;
 use crate::pages::power_lock::{IdleStage, SavedIdleDelays};
 use crate::pages::startup::StartupAppPickerState;
 use crate::watcher::ConfigChange;
@@ -76,7 +75,7 @@ pub use network::{NetworkDeviceFailure, NetworkDevicePendingOp};
 pub use rules::TransparencyRuleDraft;
 
 pub use keyboard::{KeybindFilter, KeybindSearchState, key_event_to_chord};
-pub use launcher::{HiddenLauncherItemSummary, resolve_hidden_launcher_items};
+pub use launcher::{HiddenLauncherItemSummary, LauncherUiState, resolve_hidden_launcher_items};
 pub use navigation::{
     NAV_ENTRIES, NAV_GROUPS, NavEntry, NavGroup, NavSection, PageTarget, SettingRowLink,
     SettingsPage, parse_page_target,
@@ -211,7 +210,6 @@ pub struct SettingsState {
     pub theme_catalog: Vec<ThemeCatalogEntry>,
     pub shell_config: ShellConfig,
     pub pinned_items: Vec<PinnedItemSummary>,
-    pub hidden_launcher_items: Vec<HiddenLauncherItemSummary>,
     pub decorations: Vec<DecorationPackSummary>,
     pub layouts: Vec<LayoutPluginSummary>,
     pub workspace_layouts: WorkspaceLayoutConfig,
@@ -282,7 +280,7 @@ pub struct SettingsState {
     pub display_revert_pending: Option<DisplayRevertPending>,
     pub display_canvas_state: MonitorCanvasState,
     pub bar_widget_drag: BarWidgetDragState,
-    pub pinned_item_drag: PinnedItemDragState,
+    pub launcher_ui: LauncherUiState,
     pub selected_xkb_layout_add: Option<String>,
     pub wifi_passphrase_target_ssid: Option<String>,
     pub wifi_passphrase_draft: String,
@@ -357,7 +355,6 @@ impl SettingsState {
             bar_height_scale: fields::bar_scale(&shell_config),
             theme_catalog: host.theme_catalog(),
             pinned_items: host.pinned_items(),
-            hidden_launcher_items: Vec::new(),
             decorations: host.list_decorations(),
             layouts: host.list_layouts(),
             workspace_layouts: host.workspace_layouts(),
@@ -426,7 +423,7 @@ impl SettingsState {
             display_revert_pending: None,
             display_canvas_state: MonitorCanvasState::default(),
             bar_widget_drag: BarWidgetDragState::default(),
-            pinned_item_drag: PinnedItemDragState::default(),
+            launcher_ui: LauncherUiState::default(),
             selected_xkb_layout_add: None,
             wifi_passphrase_target_ssid: None,
             wifi_passphrase_draft: String::new(),
@@ -655,7 +652,7 @@ impl SettingsState {
             self.startup.remove_confirm_id = None;
             self.startup_app_picker.close();
             self.bar_widget_drag.clear_geometry();
-            self.pinned_item_drag.clear_geometry();
+            self.launcher_ui.pinned_item_drag.clear_geometry();
             if self
                 .nav
                 .status_banner_page

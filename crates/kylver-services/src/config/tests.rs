@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod bar;
+mod hidden_apps;
 mod layers;
 mod patch;
 mod power;
