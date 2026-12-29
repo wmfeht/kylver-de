@@ -822,3 +822,57 @@ fn slider_snap_tick_snaps_lightly_on_drag_and_leaves_keyboard_untrapped() {
         .collect();
     assert_eq!(commits, [101.0, 99.0]);
 }
+
+#[test]
+fn continuous_slider_snap_tick_emits_exact_f64_target_and_keeps_keyboard_untrapped() {
+    let mut continuous = boosted_volume_slider(
+        100.0,
+        kylver_luau::SliderTick {
+            value: 100.0,
+            label: None,
+            snap: true,
+            snap_threshold: None,
+        },
+    );
+    if let Some(ViewNode::Slider { step, .. }) = &mut continuous.tree {
+        *step = None;
+    }
+    let sink = Arc::clone(&continuous.sink);
+    let mut rt = layout_slider(continuous, 60.0);
+
+    assert_eq!(drag_to_x(&mut rt, &sink, 98.0), 100.0);
+    assert_eq!(drag_to_x(&mut rt, &sink, 102.0), 100.0);
+    let below = drag_to_x(&mut rt, &sink, 95.0);
+    assert!((below - 95.0).abs() < 0.01, "expected ~95.0, got {below}");
+
+    // Keyboard stepping with default step (span / 100 = 1.5) moves off 100 cleanly.
+    let mut kb_state = boosted_volume_slider(
+        100.0,
+        kylver_luau::SliderTick {
+            value: 100.0,
+            label: None,
+            snap: true,
+            snap_threshold: None,
+        },
+    );
+    if let Some(ViewNode::Slider { step, .. }) = &mut kb_state.tree {
+        *step = None;
+    }
+    let kb_sink = Arc::clone(&kb_state.sink);
+    let mut kb_rt = layout_slider(kb_state, 60.0);
+    kb_rt.set_keyboard_focus(true);
+    for key in [rune::Key::Tab, rune::Key::Right, rune::Key::Left] {
+        kb_rt.key_event(key.clone().into(), true, false);
+        kb_rt.key_event(key.into(), false, false);
+        let _ = kb_rt.step_frame(1.0 / 60.0, Default::default());
+    }
+    let commits: Vec<f64> = kb_sink
+        .events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|(_, act, _)| act == "commit")
+        .filter_map(|(_, _, p)| p["value"].as_f64())
+        .collect();
+    assert_eq!(commits, [101.5, 98.5]);
+}

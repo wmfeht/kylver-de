@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_kit::panel_ui::{PanelSliderSpec, panel_slider_styled_with_phase};
+use kylver_kit::panel_ui::{PanelSliderEvent, PanelSliderSpec, panel_slider_styled_with_events};
 use kylver_kit::slider_snap::SliderSnapPoint;
 use kylver_luau::{ActionBinding, ActionRef, SliderTick, ViewNode};
 use rune::{El, Phase, Tx};
@@ -58,7 +58,7 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
         ext_id: ctx.ext_id.clone(),
     };
 
-    let mut slider_el = panel_slider_styled_with_phase::<S>(
+    let mut slider_el = panel_slider_styled_with_events::<S>(
         PanelSliderSpec {
             key: &key,
             label: label.unwrap_or(""),
@@ -75,12 +75,12 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
         },
         look,
         ctx.panel_style,
-        move |_s: &mut S, frac: f32, phase: Phase, _tx: &mut Tx| {
+        move |_s: &mut S, ev: PanelSliderEvent, _tx: &mut Tx| {
             if disabled {
                 return;
             }
 
-            actions.dispatch(range.event(frac, phase), phase);
+            actions.dispatch(range.event(ev), ev.phase);
         },
     );
     if disabled {
@@ -113,7 +113,6 @@ fn slider_name<'a>(label: Option<&'a str>, events: &'a ActionBinding) -> Cow<'a,
 struct SliderRange {
     lo: f64,
     hi: f64,
-    span: f64,
     step: Option<f64>,
 }
 
@@ -125,10 +124,9 @@ impl SliderRange {
         } else {
             lo + 1.0
         };
-        let span = hi - lo;
         let step = step.filter(|s| s.is_finite() && *s > 0.0);
 
-        Self { lo, hi, span, step }
+        Self { lo, hi, step }
     }
 
     fn ticks<'a>(&self, ticks: &'a [SliderTick]) -> Vec<(f64, Option<&'a str>)> {
@@ -154,16 +152,16 @@ impl SliderRange {
             .collect()
     }
 
-    fn event(&self, frac: f32, phase: Phase) -> Value {
-        let Self { lo, hi, span, step } = *self;
+    fn event(&self, ev: PanelSliderEvent) -> Value {
+        let Self { lo, hi, step } = *self;
 
-        let safe_frac = finite_clamped(frac, 0.0, 0.0, 1.0);
-        let raw = lo + f64::from(safe_frac) * span;
+        let safe_frac = finite_clamped(ev.fraction, 0.0, 0.0, 1.0);
+        let raw = finite_f64_clamped(ev.value, lo, lo, hi);
         let snapped = snap_slider_value(raw, lo, hi, step);
         json!({
             "value": snapped,
             "fraction": safe_frac,
-            "phase": match phase {
+            "phase": match ev.phase {
                 Phase::Down => "down",
                 Phase::Move => "move",
                 Phase::Up => "up",

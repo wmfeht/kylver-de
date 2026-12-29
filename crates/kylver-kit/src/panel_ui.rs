@@ -8,8 +8,8 @@ use crate::look::{KylverLook, ShellDecorationChrome, SurfaceEffects};
 
 mod slider;
 pub use slider::{
-    PanelSliderSpec, normalize_slider_position, panel_slider, panel_slider_styled,
-    panel_slider_styled_with_phase,
+    PanelSliderEvent, PanelSliderSpec, normalize_slider_position, panel_slider,
+    panel_slider_styled, panel_slider_styled_with_events,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

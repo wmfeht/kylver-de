@@ -8,6 +8,41 @@ use crate::slider_snap::{SliderBounds, SliderSnapPoint};
 
 const SLIDER_HIT_HEIGHT: f32 = 20.0;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelSliderEvent {
+    pub value: f64,
+    pub fraction: f32,
+    pub phase: Phase,
+}
+
+impl PanelSliderEvent {
+    fn from_target(target: f64, bounds: SliderBounds, span: f64, phase: Phase) -> Self {
+        let clamped = target.clamp(bounds.min, bounds.max);
+        let fraction = ((clamped - bounds.min) / span).clamp(0.0, 1.0) as f32;
+        Self {
+            value: clamped,
+            fraction,
+            phase,
+        }
+    }
+
+    fn from_drag(drag: &Drag, bounds: SliderBounds, span: f64, snaps: &[SliderSnapPoint]) -> Self {
+        let next = normalize_slider_position(drag.x, drag.w);
+        let raw = bounds.min + f64::from(next) * span;
+        let (value, fraction) = bounds.snap_value(raw, snaps).map_or((raw, next), |target| {
+            (
+                target,
+                ((target - bounds.min) / span).clamp(0.0, 1.0) as f32,
+            )
+        });
+        Self {
+            value,
+            fraction,
+            phase: drag.phase,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PanelSliderSpec<'a> {
     pub key: &'a str,
@@ -48,8 +83,8 @@ pub fn panel_slider_styled<S: 'static>(
     style: PanelStyle,
     on_change: impl Fn(&mut S, f32, &mut Tx) + 'static,
 ) -> El {
-    panel_slider_styled_with_phase(spec, look, style, move |state, value, _phase, tx| {
-        on_change(state, value, tx);
+    panel_slider_styled_with_events(spec, look, style, move |state, ev, tx| {
+        on_change(state, ev.fraction, tx);
     })
 }
 
@@ -94,7 +129,7 @@ impl PanelSliderSpec<'_> {
 
     fn accessible_track<S: 'static>(
         &self,
-        on_change: impl Fn(&mut S, f32, Phase, &mut Tx) + 'static,
+        on_event: impl Fn(&mut S, PanelSliderEvent, &mut Tx) + 'static,
     ) -> El {
         let bounds = SliderBounds::new(self.min, self.max);
         let value = self.value;
@@ -115,13 +150,16 @@ impl PanelSliderSpec<'_> {
         let Some(span) = valid_span.filter(|_| step > 0.0) else {
             return track.disabled(true);
         };
-        let change = std::rc::Rc::new(on_change);
+        let emit = std::rc::Rc::new(on_event);
         let snaps: Box<[SliderSnapPoint]> = self.snap_points.into();
         let commit = {
-            let change = change.clone();
+            let emit = emit.clone();
             move |state: &mut S, target: f64, tx: &mut Tx| {
-                let fraction = ((target - bounds.min) / span).clamp(0.0, 1.0);
-                change(state, fraction as f32, Phase::Up, tx);
+                emit(
+                    state,
+                    PanelSliderEvent::from_target(target, bounds, span, Phase::Up),
+                    tx,
+                );
             }
         };
         let by_step = commit.clone();
@@ -138,9 +176,11 @@ impl PanelSliderSpec<'_> {
             .on_set_value(commit)
             .drag_threshold(0.0)
             .on_drag(move |state: &mut S, drag: &mut Drag, tx: &mut Tx| {
-                let next = normalize_slider_position(drag.x, drag.w);
-                let snapped = bounds.snap_fraction(next, &snaps);
-                change(state, snapped, drag.phase, tx);
+                emit(
+                    state,
+                    PanelSliderEvent::from_drag(drag, bounds, span, &snaps),
+                    tx,
+                );
             })
     }
 
@@ -214,11 +254,11 @@ impl PanelSliderSpec<'_> {
 }
 
 #[must_use]
-pub fn panel_slider_styled_with_phase<S: 'static>(
+pub fn panel_slider_styled_with_events<S: 'static>(
     spec: PanelSliderSpec<'_>,
     look: &KylverLook,
     style: PanelStyle,
-    on_change: impl Fn(&mut S, f32, Phase, &mut Tx) + 'static,
+    on_event: impl Fn(&mut S, PanelSliderEvent, &mut Tx) + 'static,
 ) -> El {
     let kit = &look.kit;
     let track_w = slider_track_width(spec.track_width);
@@ -246,7 +286,7 @@ pub fn panel_slider_styled_with_phase<S: 'static>(
         )
     };
     let track = spec
-        .accessible_track(on_change)
+        .accessible_track(on_event)
         .w(track_w)
         .h(hit_h)
         .focus_ring(2.0, 2.0, kit.c.border_focus)
