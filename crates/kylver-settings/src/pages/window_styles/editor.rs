@@ -302,16 +302,24 @@ fn stepper_field_row(
     spec: StepperRowSpec,
     on_change: impl Fn(&mut SettingsState, f32) + 'static,
 ) -> El {
+    let target_state = ctx.state.window_styles_ui.selected_state;
+    // Scope the keyed editor per WindowStyleState so tab switches cannot cross-commit blurred drafts.
+    let key = format!("{}-{target_state:?}", spec.key).to_ascii_lowercase();
     let control = keyed_number_stepper(
         ctx.state,
         ctx.look(),
-        spec.key,
+        key,
         spec.a11y_label.to_owned(),
         spec.value,
         spec.range,
         spec.unit,
         false,
-        move |s, v, _| on_change(s, v as f32),
+        move |s, v, _| {
+            let prev = s.window_styles_ui.selected_state;
+            s.window_styles_ui.selected_state = target_state;
+            on_change(s, v as f32);
+            s.window_styles_ui.selected_state = prev;
+        },
     );
     editable_field_row(
         ctx,

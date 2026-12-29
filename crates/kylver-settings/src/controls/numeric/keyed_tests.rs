@@ -362,5 +362,150 @@ fn keyed_slider_and_commit_slider_readout_boxes_accept_typed_input() {
         assert_eq!(current_val(), 33.0);
         assert_eq!(rt.state.slider_fields["sl-pct"].slider.value(), 33.0);
         assert_eq!(slider_a11y_value(&rt, "Slider Percent"), "33%");
+        assert!(rt.state.hardware_ops.slider_sync.pending_blurs.is_empty());
     }
+}
+
+#[test]
+fn keyed_stepper_step_button_uses_typed_draft_without_enter() {
+    let spec = StepperCase {
+        key: "draft-step",
+        label: "Draft Step",
+        min: 0.0,
+        max: 100.0,
+        step: 1.0,
+        unit: "px",
+        disabled: false,
+        mode: ControlMode::Stepper,
+    };
+    let mut rt = make_runtime(spec, 20.0);
+
+    click_key(&mut rt, "draft-step-field-input");
+    select_all_and_type(&mut rt, "60");
+    click_key(&mut rt, "draft-step-inc");
+    assert_eq!(current_val(), 61.0);
+    assert_eq!(commits(), vec![61.0]);
+
+    click_key(&mut rt, "draft-step-field-input");
+    select_all_and_type(&mut rt, "40");
+    click_key(&mut rt, "draft-step-dec");
+    assert_eq!(current_val(), 39.0);
+    assert_eq!(commits(), vec![61.0, 39.0]);
+    poll_runtime(&mut rt);
+    assert_eq!(commits(), vec![61.0, 39.0]);
+    assert!(rt.state.hardware_ops.slider_sync.pending_blurs.is_empty());
+}
+
+#[test]
+fn pending_blurs_drain_on_noop_and_post_enter_blur_without_stray_hold() {
+    let spec = StepperCase {
+        key: "blur-drain",
+        label: "Blur Drain",
+        min: 0.0,
+        max: 100.0,
+        step: 1.0,
+        unit: "px",
+        disabled: false,
+        mode: ControlMode::Stepper,
+    };
+    let mut rt = make_runtime(spec, 20.0);
+
+    // Focus and blur without typing -> pending_blurs drains cleanly.
+    click_key(&mut rt, "blur-drain-field-input");
+    assert!(!rt.state.hardware_ops.slider_sync.pending_blurs.is_empty());
+    blur_via_outside(&mut rt);
+    assert!(rt.state.hardware_ops.slider_sync.pending_blurs.is_empty());
+    assert!(commits().is_empty());
+
+    // Enter then blur -> pending_blurs drains cleanly.
+    click_key(&mut rt, "blur-drain-field-input");
+    select_all_and_type(&mut rt, "55");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(current_val(), 55.0);
+    blur_via_outside(&mut rt);
+    assert!(rt.state.hardware_ops.slider_sync.pending_blurs.is_empty());
+    assert_eq!(commits(), vec![55.0]);
+
+    // Non-slider blur must not arm a 1.2s slider hold: external revert shows immediately on refocus.
+    click_key(&mut rt, "blur-drain-field-input");
+    select_all_and_type(&mut rt, "70");
+    blur_via_outside(&mut rt);
+    assert_eq!(current_val(), 70.0);
+    assert!(
+        !rt.state.slider_fields["blur-drain"].is_drag_or_hold_active(std::time::Instant::now())
+    );
+    TEST_VALUE.with(|v| v.set(12.0));
+    rt.update(|_, _| {});
+    rt.frame(0.0);
+    click_key(&mut rt, "blur-drain-field-input");
+    assert_eq!(rt.state.slider_fields["blur-drain"].field.edit.text, "12");
+}
+
+#[test]
+fn window_styles_stepper_blur_commits_to_original_state_after_tab_switch() {
+    use kylver_tokens::WindowStyleState;
+
+    fn ws_view(s: &SettingsState, _: &mut Cx<SettingsState>) -> El {
+        let mut menu_layer = Vec::new();
+        let mut col = rune::col().size(900.0, 900.0);
+        for child in crate::pages::window_styles::build(s, &mut menu_layer) {
+            col = col.child(child);
+        }
+        col
+    }
+
+    let host = Arc::new(InMemorySettingsHost::default());
+    let mut state = SettingsState::new(host, SettingsPage::WindowStyles);
+    state.select_window_style_state(WindowStyleState::Dragging);
+    state.set_window_style_use_at_rest(false);
+    state.set_window_style_border_enabled(true);
+    let border_thickness = |s: &SettingsState, ws: WindowStyleState| {
+        s.theme_snapshot
+            .tokens
+            .window_styles
+            .overrides
+            .for_state(ws)
+            .and_then(|st| st.border.as_ref())
+            .and_then(|b| b.thickness)
+    };
+    let initial_focused = border_thickness(&state, WindowStyleState::Focused);
+
+    let mut rt = Runtime::new(state, ws_view, (900.0, 900.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    click_key(
+        &mut rt,
+        "window-styles-border-thickness-dragging-field-input",
+    );
+    assert!(rt.state.has_focused_text_input());
+    select_all_and_type(&mut rt, "9");
+    assert_eq!(
+        rt.state.slider_fields["window-styles-border-thickness-dragging"]
+            .field
+            .edit
+            .text,
+        "9"
+    );
+
+    // Switch state tab before blurring the uncommitted Dragging draft.
+    rt.update(|s, tx| {
+        s.select_window_style_state(WindowStyleState::Focused);
+        tx.blur();
+    });
+    rt.frame(0.0);
+    poll_runtime(&mut rt);
+
+    assert_eq!(
+        border_thickness(&rt.state, WindowStyleState::Dragging),
+        Some(9.0)
+    );
+    assert_eq!(
+        border_thickness(&rt.state, WindowStyleState::Focused),
+        initial_focused
+    );
+    assert!(rt.state.hardware_ops.slider_sync.pending_blurs.is_empty());
+    assert_eq!(
+        rt.state.window_styles_ui.selected_state,
+        WindowStyleState::Focused
+    );
 }

@@ -29,6 +29,7 @@ struct StepButtonSpec {
     sides: [f32; 4],
     corners: [f32; 4],
     disabled: bool,
+    parent_disabled: bool,
 }
 
 fn joined_step_button(
@@ -62,7 +63,11 @@ fn joined_step_button(
         .child(look.icon_el(spec.icon, 13.0, ink));
 
     if spec.disabled {
-        btn.layer_opacity(DISABLED_OPACITY)
+        if spec.parent_disabled {
+            btn
+        } else {
+            btn.layer_opacity(DISABLED_OPACITY)
+        }
     } else {
         btn.cursor(Cursor::Pointer)
             .hover(c.hover)
@@ -145,6 +150,7 @@ fn joined_edge_btn(
         sides,
         corners,
         disabled,
+        parent_disabled: spec.disabled,
     };
     let key = spec.key.to_owned();
     let fallback_val = spec.range.stepped(clamped, delta);
@@ -321,6 +327,13 @@ mod tests {
         assert_eq!(JOINED_VALUE.with(Cell::get), 43.0);
         click_key(&mut rt, "joined-test-dec");
         assert_eq!(JOINED_VALUE.with(Cell::get), 42.0);
+
+        // Clicking +/- with an uncommitted typed draft steps from the draft.
+        click_key(&mut rt, "joined-test-field-input");
+        type_replacing(&mut rt, "80");
+        click_key(&mut rt, "joined-test-inc");
+        assert_eq!(JOINED_VALUE.with(Cell::get), 81.0);
+        assert!(rt.state.hardware_ops.slider_sync.pending_blurs.is_empty());
     }
 
     #[test]

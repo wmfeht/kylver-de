@@ -7,7 +7,7 @@ use super::super::{DISABLED_OPACITY, compact_font};
 use super::{
     Field, KeyOutcome, NumberFieldState, Range, SliderFieldState, SliderState, takes_wheel,
 };
-use crate::state::{KeyedNumberCommitFn, SettingsState};
+use crate::state::{KeyedNumberCommitFn, PendingBlurCommit, SettingsState};
 use kylver_kit::{IconName, KylverLook};
 use rune::{Align, Cursor, El, KeyEvent, TextStyle, Tx, WheelEvent, el, row, text, text_input};
 
@@ -228,7 +228,7 @@ pub(crate) fn apply_keyed_step(s: &mut SettingsState, step: KeyedStep<'_>, tx: &
     s.hardware_ops.slider_sync.pending_commits.remove(step.key);
     s.hardware_ops.slider_sync.pending_blurs.remove(step.key);
     let next = match s.slider_fields.get_mut(step.key) {
-        Some(sf) if sf.field.edit.focused => {
+        Some(sf) if sf.field.has_pending_edit() => {
             let Some(v) = sf.field.step(step.delta) else {
                 return;
             };
@@ -302,10 +302,13 @@ fn attach_keyed_handlers(field: El, spec: &KeyedNumberBox<'_>) -> El {
     let (current, range, is_slider) = (spec.current, spec.range, spec.is_slider);
     field
         .on_edit(move |s: &mut SettingsState| {
-            s.hardware_ops
-                .slider_sync
-                .pending_blurs
-                .insert(key_edit.clone(), Rc::clone(&cb_edit));
+            s.hardware_ops.slider_sync.pending_blurs.insert(
+                key_edit.clone(),
+                PendingBlurCommit {
+                    is_slider,
+                    on_change: Rc::clone(&cb_edit),
+                },
+            );
             let seed = KeyedEntrySeed {
                 key: &key_edit,
                 current,
@@ -315,10 +318,13 @@ fn attach_keyed_handlers(field: El, spec: &KeyedNumberBox<'_>) -> El {
             &mut ensure_keyed_entry(s, seed).field.edit
         })
         .on_input_change(move |s: &mut SettingsState, _: &mut Tx| {
-            s.hardware_ops
-                .slider_sync
-                .pending_blurs
-                .insert(key_change.clone(), Rc::clone(&cb_change));
+            s.hardware_ops.slider_sync.pending_blurs.insert(
+                key_change.clone(),
+                PendingBlurCommit {
+                    is_slider,
+                    on_change: Rc::clone(&cb_change),
+                },
+            );
             let seed = KeyedEntrySeed {
                 key: &key_change,
                 current,

@@ -122,6 +122,16 @@ impl SettingsState {
         changed
     }
 
+    pub(crate) fn unfocus_keyed_blurs_for_prefix(&mut self, prefix: &str) {
+        for key in self.hardware_ops.slider_sync.pending_blurs.keys() {
+            if key.starts_with(prefix)
+                && let Some(sf) = self.slider_fields.get_mut(key)
+            {
+                sf.field.edit.focused = false;
+            }
+        }
+    }
+
     fn poll_keyed_numbers(&mut self, tx: &mut Tx) -> bool {
         if self.hardware_ops.slider_sync.pending_blurs.is_empty() {
             return false;
@@ -135,26 +145,34 @@ impl SettingsState {
             .collect();
         let mut changed = false;
         for key in keys {
-            let Some(sf) = self.slider_fields.get_mut(&key) else {
-                self.hardware_ops.slider_sync.pending_blurs.remove(&key);
-                continue;
-            };
-            let Some(moved) = sf.field.poll_blur() else {
-                continue;
-            };
-            changed = true;
-            let on_change = self.hardware_ops.slider_sync.pending_blurs.remove(&key);
-            if let Some(value) = moved {
+            changed |= self.poll_keyed_number(key, tx);
+        }
+        changed
+    }
+
+    fn poll_keyed_number(&mut self, key: String, tx: &mut Tx) -> bool {
+        let Some(sf) = self.slider_fields.get_mut(&key) else {
+            self.hardware_ops.slider_sync.pending_blurs.remove(&key);
+            return false;
+        };
+        let moved = sf.field.poll_blur();
+        if sf.field.edit.focused {
+            return false;
+        }
+        let entry = self.hardware_ops.slider_sync.pending_blurs.remove(&key);
+        let Some(moved) = moved else {
+            return false;
+        };
+        if let (Some(value), Some(entry)) = (moved, entry) {
+            if entry.is_slider {
                 self.hardware_ops.slider_sync.pending_commits.remove(&key);
                 if let Some(sf) = self.slider_fields.get_mut(&key) {
                     sf.set_from_field(value);
                 }
-                if let Some(cb) = on_change {
-                    cb(self, value, tx);
-                }
             }
+            (entry.on_change)(self, value, tx);
         }
-        changed
+        true
     }
 
     #[must_use]

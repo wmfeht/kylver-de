@@ -220,10 +220,15 @@ pub(crate) struct PendingSliderCommit {
     pub(crate) flush: SliderFlushFn,
 }
 
+pub(crate) struct PendingBlurCommit {
+    pub(crate) is_slider: bool,
+    pub(crate) on_change: KeyedNumberCommitFn,
+}
+
 #[derive(Default)]
 pub(crate) struct SliderSyncState {
     pub(crate) pending_commits: HashMap<String, PendingSliderCommit>,
-    pub(crate) pending_blurs: HashMap<String, KeyedNumberCommitFn>,
+    pub(crate) pending_blurs: HashMap<String, PendingBlurCommit>,
     pub(crate) audio_volume_holds: BTreeMap<AudioTarget, audio_volume::AudioVolumeHold>,
 }
 

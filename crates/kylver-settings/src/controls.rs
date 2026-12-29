@@ -656,7 +656,32 @@ pub fn keyed_slider_control(
         state,
         look,
         (key, label, value, range, unit),
-        false,
+        (false, false),
+        on_change,
+    )
+}
+
+pub(crate) struct LockedSliderSpec<'a> {
+    pub key: String,
+    pub label: String,
+    pub value: f64,
+    pub range: Range,
+    pub unit: &'a str,
+    pub disabled: bool,
+}
+
+#[must_use]
+pub(crate) fn keyed_slider_with_lock(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: LockedSliderSpec<'_>,
+    on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
+) -> El {
+    keyed_slider_with_mode(
+        state,
+        look,
+        (spec.key, spec.label, spec.value, spec.range, spec.unit),
+        (false, spec.disabled),
         on_change,
     )
 }
@@ -680,7 +705,7 @@ pub fn keyed_slider_commit_control(
         state,
         look,
         (key, label, value, range, unit),
-        true,
+        (true, false),
         on_commit,
     )
 }
@@ -732,6 +757,7 @@ pub(crate) fn keyed_plain_slider(
         gap: spec.gap,
         plain: true,
         commit_on_release: false,
+        disabled: false,
         mark_frac,
         snap_mark,
         backdrop: spec.backdrop,
@@ -747,18 +773,17 @@ fn keyed_slider_with_mode(
     state: &SettingsState,
     look: &KylverLook,
     spec: (String, String, f64, Range, &str),
-    commit_on_release: bool,
+    (commit_on_release, disabled): (bool, bool),
     on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
 ) -> El {
     let (key, label, value, range, unit) = spec;
     let field = numeric::KeyedNumber::new(FieldLabel::new(key, label), value, range, unit);
     let current = resolved_slider_value(state, &field.key, field.clamped);
+    let mut style = numeric::SliderStyle::standard(look, commit_on_release);
+    style.disabled = disabled;
     field.slider(
         numeric::KeyedHost { state, look },
-        numeric::SliderInput {
-            current,
-            style: numeric::SliderStyle::standard(look, commit_on_release),
-        },
+        numeric::SliderInput { current, style },
         on_change,
     )
 }

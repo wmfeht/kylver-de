@@ -240,6 +240,10 @@ impl NumberFieldState {
         self.show_value();
     }
 
+    pub(super) const fn has_pending_edit(&self) -> bool {
+        self.edit.focused || self.seen
+    }
+
     pub(super) fn mark_seen(&mut self) {
         self.seen = true;
     }
@@ -291,6 +295,7 @@ impl NumberFieldState {
         let before = self.value;
         let _ = self.commit_text();
         self.value = self.range.stepped(self.value, steps);
+        self.seen = false;
         self.show_value();
         ((self.value - before).abs() > EPSILON).then_some(self.value)
     }

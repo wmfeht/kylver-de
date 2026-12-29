@@ -10,8 +10,8 @@ use rune::{El, row};
 
 use super::{SectionContext, hdr_calibration_view};
 use crate::controls::{
-    BadgeTone, DISABLED_OPACITY, Range, RowSpec, action_button, badge_pill, group_card,
-    keyed_slider_control, option_row, switch_control,
+    BadgeTone, DISABLED_OPACITY, LockedSliderSpec, Range, RowSpec, action_button, badge_pill,
+    group_card, keyed_slider_with_lock, option_row, switch_control,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
@@ -231,19 +231,22 @@ fn sdr_white_slider(
 ) -> El {
     let look = &state.look;
     let conn = target.selected.name.clone();
-    keyed_slider_control(
+    keyed_slider_with_lock(
         state,
         look,
-        key.to_owned(),
-        format!("{} SDR content brightness", target.selected.name),
-        f64::from(current),
-        Range::new(
-            f64::from(MIN_SDR_WHITE_NITS),
-            f64::from(MAX_SDR_WHITE_NITS),
-            1.0,
-        )
-        .page(25.0),
-        " nit",
+        LockedSliderSpec {
+            key: key.to_owned(),
+            label: format!("{} SDR content brightness", target.selected.name),
+            value: f64::from(current),
+            range: Range::new(
+                f64::from(MIN_SDR_WHITE_NITS),
+                f64::from(MAX_SDR_WHITE_NITS),
+                1.0,
+            )
+            .page(25.0),
+            unit: " nit",
+            disabled: target.locked,
+        },
         move |s, v, _| {
             s.update_hdr_output(
                 &conn,
@@ -257,7 +260,6 @@ fn sdr_white_slider(
             );
         },
     )
-    .disabled(target.locked)
 }
 
 fn sdr_content_brightness_row(

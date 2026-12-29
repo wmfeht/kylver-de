@@ -23,6 +23,7 @@ pub(in crate::controls) struct SliderStyle {
     pub gap: f32,
     pub plain: bool,
     pub commit_on_release: bool,
+    pub disabled: bool,
     pub mark_frac: Option<f32>,
     pub snap_mark: Option<f64>,
     pub backdrop: Option<rune::Color>,
@@ -42,6 +43,7 @@ impl SliderStyle {
             gap: look.space.md,
             plain: false,
             commit_on_release,
+            disabled: false,
             mark_frac: None,
             snap_mark: None,
             backdrop: None,
@@ -108,19 +110,15 @@ impl<'a> KeyedNumber<'a> {
                 on_change,
             },
         );
-        let control = row()
+        // Each child (`dec_btn`, `value_box`, `inc_btn`) applies DISABLED_OPACITY once.
+        row()
             .key(format!("{}-stepper", self.key))
             .disabled(disabled)
             .gap(6.0)
             .items_center()
             .child(dec_btn)
             .child(value_box)
-            .child(inc_btn);
-        if disabled {
-            control.layer_opacity(DISABLED_OPACITY)
-        } else {
-            control
-        }
+            .child(inc_btn)
     }
 
     fn stepper_buttons(
@@ -201,17 +199,28 @@ impl<'a> KeyedNumber<'a> {
             .range_value(current, self.range.min(), self.range.max())
             .range_step(self.range.step())
             .size(style.track_width, 24.0)
-            .cursor(Cursor::Pointer)
-            .focusable(true)
-            .focus_ring(2.0, 2.0, look.kit.c.border_focus);
-        let attached = KeyedSlider {
-            key: self.key.clone(),
-            unit: self.unit.to_owned(),
-            range: self.range,
-            clamped: self.clamped,
-            snap_mark: style.snap_mark,
-        }
-        .attach(base, style.commit_on_release, Rc::clone(on_change));
+            .disabled(style.disabled);
+        let base = if style.disabled {
+            base.layer_opacity(DISABLED_OPACITY)
+        } else {
+            base.cursor(Cursor::Pointer).focusable(true).focus_ring(
+                2.0,
+                2.0,
+                look.kit.c.border_focus,
+            )
+        };
+        let attached = if style.disabled {
+            base
+        } else {
+            KeyedSlider {
+                key: self.key.clone(),
+                unit: self.unit.to_owned(),
+                range: self.range,
+                clamped: self.clamped,
+                snap_mark: style.snap_mark,
+            }
+            .attach(base, style.commit_on_release, Rc::clone(on_change))
+        };
         if style.plain {
             plain_slider_track(attached, look, frac, style)
         } else {
@@ -249,7 +258,7 @@ impl<'a> KeyedNumber<'a> {
                 box_width: style.readout_width,
                 height: 30.0,
                 pad_x: 8.0,
-                disabled: false,
+                disabled: style.disabled,
                 framed: true,
                 is_slider: true,
                 on_change,
