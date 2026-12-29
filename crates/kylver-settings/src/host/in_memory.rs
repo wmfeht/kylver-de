@@ -86,6 +86,8 @@ pub(super) struct AudioMockState {
     pub(super) held_audio_volume_targets: BTreeSet<crate::host::AudioTarget>,
     pub(super) fail_audio_volume_set: Option<String>,
     pub(super) audio_volume_set_calls: Vec<(crate::host::AudioTarget, f64)>,
+    pub(super) mic_monitor_calls: Vec<(bool, Option<u32>)>,
+    pub(super) fail_next_mic_monitor: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -561,6 +563,15 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn audio_test_sound_targets(&self) -> Vec<Option<u32>> {
         self.lock().audio_mock.test_sound_targets.clone()
+    }
+
+    #[must_use]
+    pub fn audio_mic_monitor_calls(&self) -> Vec<(bool, Option<u32>)> {
+        self.lock().audio_mock.mic_monitor_calls.clone()
+    }
+
+    pub fn set_audio_fail_next_mic_monitor(&self, err: Option<String>) {
+        self.lock().audio_mock.fail_next_mic_monitor = err;
     }
 
     #[must_use]

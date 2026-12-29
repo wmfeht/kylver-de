@@ -232,7 +232,7 @@ fn device_level_control(ctx: DeviceRowCtx<'_>, device: &AudioDevice) -> El {
 fn input_meter_or_muted(ctx: DeviceRowCtx<'_>, device: &AudioDevice) -> El {
     let look = &ctx.state.look;
     let owns_peak = ctx.active_peak_src == Some(device.id);
-    if device.muted && !owns_peak {
+    if device.muted {
         let warn = warning_ink(look);
         return row()
             .w(232.0)

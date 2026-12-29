@@ -83,9 +83,13 @@ impl<T: HostTransport> HostRuntime<T> {
 
         let request = SettingsRequest { action, args };
         match action {
-            "audio-status" => serde_json::to_value(self.hub.pipewire().snapshot())
-                .map_err(|err| format!("failed to serialize audio snapshot: {err}")),
+            "audio-status" => {
+                self.hub.pipewire().refresh_mic_monitor_lease();
+                serde_json::to_value(self.hub.pipewire().snapshot())
+                    .map_err(|err| format!("failed to serialize audio snapshot: {err}"))
+            }
 
+            "audio-set-mic-monitor" => self.handle_audio_mic_monitor(args, live),
             "audio-move-stream" => self.handle_audio_move_sync(args),
             "audio-set-remember-route" => self.handle_audio_remember_route(args),
             "audio-forget-device-routes" => self.handle_audio_forget_device_routes(args),
@@ -106,6 +110,31 @@ impl<T: HostTransport> HostRuntime<T> {
             }
             _ => self.edit_audio(request, live),
         }
+    }
+
+    fn handle_audio_mic_monitor(&self, args: &[String], live: bool) -> CommandResult {
+        let active = parse_bool_arg(args.first().map(String::as_str)).ok_or_else(|| {
+            "audio-set-mic-monitor requires boolean argument (\"true\" or \"false\")".to_owned()
+        })?;
+        let source_id = match args.get(1) {
+            Some(raw) if !raw.trim().is_empty() => Some(parse_u32_arg(
+                Some(raw),
+                "audio-set-mic-monitor source id must be a numeric node id",
+            )?),
+            _ => None,
+        };
+        if live {
+            self.hub.pipewire().set_mic_monitor_with_runtime(
+                &self.hub.runtime_handle(),
+                active,
+                source_id,
+            );
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "active": active,
+            "source_id": source_id,
+        }))
     }
 
     fn edit_audio(&self, request: SettingsRequest<'_>, live: bool) -> CommandResult {

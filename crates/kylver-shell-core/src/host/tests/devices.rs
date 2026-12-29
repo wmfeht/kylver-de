@@ -701,3 +701,37 @@ fn audio_routing_commands_move_remember_and_forget_with_validation() {
     assert_eq!(bad_target["played"], false);
     assert_eq!(bad_target["reason"], "playback_failed");
 }
+
+#[test]
+fn audio_set_mic_monitor_validates_args() {
+    let tmp = tempfile::tempdir().expect("private state");
+    let hub = ServiceHub::offline();
+    let (mut host, _) =
+        new_test_host_with_hub(hub, DisplayCutouts::empty(), tmp.path().join("stay-awake"));
+
+    let start_resp = host
+        .handle_settings_command("audio-set-mic-monitor", &args(&["true", "52"]))
+        .expect("mic monitor start");
+    assert_eq!(start_resp["ok"], true);
+    assert_eq!(start_resp["active"], true);
+    assert_eq!(start_resp["source_id"], 52);
+
+    let stop_resp = host
+        .handle_settings_command("audio-set-mic-monitor", &args(&["false"]))
+        .expect("mic monitor stop");
+    assert_eq!(stop_resp["ok"], true);
+    assert_eq!(stop_resp["active"], false);
+
+    assert!(
+        host.handle_settings_command("audio-set-mic-monitor", &[])
+            .is_err()
+    );
+    assert!(
+        host.handle_settings_command("audio-set-mic-monitor", &args(&["maybe"]))
+            .is_err()
+    );
+    assert!(
+        host.handle_settings_command("audio-set-mic-monitor", &args(&["true", "not-u32"]))
+            .is_err()
+    );
+}

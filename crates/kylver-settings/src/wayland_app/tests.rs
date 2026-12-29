@@ -321,7 +321,7 @@ fn settings_cpu_runtime_handles_ime_preedit_commit_and_touch_forwarding() {
 #[test]
 fn adaptive_poll_interval_respects_page_focus_discovery_and_display_revert() {
     // Pending 15s display revert ALWAYS polls at 1s when unfocused (and on non-Audio pages),
-    // while keeping focused Audio at 100ms for the live mic peak meter.
+    // while keeping focused Audio at 50ms (~20 Hz) for the live mic peak meter.
     for page in SettingsPage::ALL {
         assert_eq!(
             adaptive_poll_interval(page, false, false, true),
@@ -329,7 +329,7 @@ fn adaptive_poll_interval_respects_page_focus_discovery_and_display_revert() {
             "unfocused page {page:?} with pending display revert must tick at 1s"
         );
         let expected_focused = if page == SettingsPage::Audio {
-            Duration::from_millis(100)
+            Duration::from_millis(50)
         } else {
             Duration::from_secs(1)
         };
@@ -349,10 +349,10 @@ fn adaptive_poll_interval_respects_page_focus_discovery_and_display_revert() {
         );
     }
 
-    // Audio focused -> 100ms for live mic peak meter.
+    // Audio focused -> 50ms (~20 Hz) for live mic peak meter.
     assert_eq!(
         adaptive_poll_interval(SettingsPage::Audio, true, false, false),
-        Some(Duration::from_millis(100))
+        Some(Duration::from_millis(50))
     );
 
     // Bluetooth focused -> 1s only while discovering, None when idle.

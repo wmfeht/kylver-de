@@ -122,6 +122,7 @@ fn shutdown_window(mut data: LoopData, xdg_toplevel: xdg_toplevel::XdgToplevel) 
     let _ = runtime.update_state(|state, tx| {
         state.flush_pending_slider_commits(tx);
         state.notify_calibration_window_closed();
+        state.stop_audio_mic_monitor();
         false
     });
     data.runtime = runtime;

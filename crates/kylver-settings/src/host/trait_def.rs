@@ -433,6 +433,8 @@ settings_host! {
         ) -> Result<Vec<SavedAudioRoute>, String>;
 
         fn audio_forget_device_routes(&self, device_key: &str) -> Result<Vec<SavedAudioRoute>, String>;
+
+        fn audio_set_mic_monitor(&self, active: bool, source_id: Option<u32>) -> Result<(), String>;
     }
 
     power {

@@ -150,14 +150,7 @@ impl LoopData {
                 activated,
             } => self.configure(width, height, activated),
             ScaleChanged(scale) => self.change_scale(scale),
-            CloseRequested => {
-                let _ = self.runtime.update_state(|state, tx| {
-                    state.flush_pending_slider_commits(tx);
-                    state.notify_calibration_window_closed();
-                    false
-                });
-                self.loop_signal.stop();
-            }
+            CloseRequested => self.handle_close_requested(),
             FrameDone {
                 slot_idx,
                 frame_seq,
@@ -211,6 +204,16 @@ impl LoopData {
                 time_ms,
             } => self.runtime.touch(id, phase, x, y, time_ms),
         }
+    }
+
+    fn handle_close_requested(&mut self) {
+        let _ = self.runtime.update_state(|state, tx| {
+            state.flush_pending_slider_commits(tx);
+            state.notify_calibration_window_closed();
+            state.stop_audio_mic_monitor();
+            false
+        });
+        self.loop_signal.stop();
     }
 
     fn configure(&mut self, width: u32, height: u32, activated: bool) {

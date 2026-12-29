@@ -8,6 +8,9 @@ pub const DBFS_FLOOR: f64 = -45.0;
 pub const DBFS_CEIL: f64 = -15.0;
 pub const DBFS_SILENCE: f64 = -96.0;
 
+pub const MIC_MONITOR_NODE_NAME: &str = "kylver.mic-meter";
+pub const MIC_MONITOR_APP_NAME: &str = "Kylver Mic Meter";
+
 pub const VOLUME_MIN: f64 = 0.0;
 pub const VOLUME_MAX: f64 = 1.5;
 
@@ -207,6 +210,34 @@ pub fn pcm_s16le_peak_dbfs(bytes: &[u8]) -> f64 {
     }
     let linear = f64::from(max_abs) / 32_768.0;
     linear_to_dbfs(linear)
+}
+
+#[must_use]
+pub fn pcm_f32le_peak(bytes: &[u8]) -> f32 {
+    let mut max_abs = 0.0_f32;
+    for &[b0, b1, b2, b3] in bytes.as_chunks::<4>().0 {
+        let sample = f32::from_le_bytes([b0, b1, b2, b3]);
+        if sample.is_finite() {
+            let abs = sample.abs().min(1.0);
+            if abs > max_abs {
+                max_abs = abs;
+            }
+        }
+    }
+    max_abs
+}
+
+#[must_use]
+pub fn pcm_f32le_peak_dbfs(bytes: &[u8]) -> f64 {
+    linear_to_dbfs(f64::from(pcm_f32le_peak(bytes)))
+}
+
+#[must_use]
+pub fn is_mic_monitor_stream(node_name: &str, app_name: Option<&str>) -> bool {
+    node_name.trim().eq_ignore_ascii_case(MIC_MONITOR_NODE_NAME)
+        || app_name
+            .map(str::trim)
+            .is_some_and(|app| app.eq_ignore_ascii_case(MIC_MONITOR_APP_NAME))
 }
 
 #[must_use]

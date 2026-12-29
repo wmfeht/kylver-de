@@ -10,6 +10,33 @@ use crate::host::{AUDIO_VOLUME_HOLDOFF, AudioTarget};
 
 const MAX_RECENT_ECHOES: usize = 8;
 
+#[derive(Default)]
+pub(crate) struct MicMonitorLease {
+    pub(crate) host: Option<std::sync::Arc<dyn crate::host::KylverSettingsHost>>,
+    pub(crate) source_id: Option<u32>,
+}
+
+impl MicMonitorLease {
+    pub(crate) fn is_active(&self) -> bool {
+        self.host.is_some()
+    }
+
+    pub(crate) fn stop(&mut self) {
+        if let Some(host) = self.host.take() {
+            self.source_id = None;
+            if let Err(err) = host.audio_set_mic_monitor(false, None) {
+                tracing::debug!(error = %err, "failed to stop audio mic monitor");
+            }
+        }
+    }
+}
+
+impl Drop for MicMonitorLease {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AudioVolumeHold {
     pub(crate) target: f64,
@@ -105,12 +132,41 @@ fn audio_slider_keys(target: AudioTarget) -> Vec<String> {
 }
 
 impl SettingsState {
+    pub(crate) fn sync_audio_mic_monitor(&mut self) {
+        let want_active =
+            self.page == super::SettingsPage::Audio && self.window_active && !self.should_close;
+        if !want_active {
+            self.stop_audio_mic_monitor();
+            return;
+        }
+        let want_source = self.audio.default_source().map(|d| d.id);
+        if self.audio_routing.mic_monitor.is_active()
+            && self.audio_routing.mic_monitor.source_id == want_source
+        {
+            return;
+        }
+        match self.host.audio_set_mic_monitor(true, want_source) {
+            Ok(()) => {
+                self.audio_routing.mic_monitor.host = Some(std::sync::Arc::clone(&self.host));
+                self.audio_routing.mic_monitor.source_id = want_source;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, ?want_source, "failed to sync audio mic monitor");
+            }
+        }
+    }
+
+    pub(crate) fn stop_audio_mic_monitor(&mut self) {
+        self.audio_routing.mic_monitor.stop();
+    }
+
     pub(crate) fn refresh_audio_snapshot(&mut self) {
         let mut next = self.host.load_audio();
         let _ = self.drain_async_audio_volume_errors();
         self.apply_audio_volume_holds(&mut next, Instant::now());
         self.audio = next;
         self.reconcile_audio_routing();
+        self.sync_audio_mic_monitor();
     }
 
     pub(crate) fn poll_audio(&mut self) -> bool {
@@ -126,6 +182,7 @@ impl SettingsState {
         if changed || had_pending {
             self.reconcile_audio_routing();
         }
+        self.sync_audio_mic_monitor();
         changed || had_error || pulse_expired || had_pending
     }
 

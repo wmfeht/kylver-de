@@ -16,6 +16,7 @@ const PW_METADATA_TIMEOUT_MS: u64 = 5_000;
 
 mod dump;
 pub use dump::DefaultOutputInfo;
+mod mic_monitor;
 mod monitor;
 mod pactl;
 mod preferences;
@@ -25,11 +26,17 @@ mod snapshot;
 mod volume;
 
 #[cfg(test)]
+mod mic_monitor_tests;
+#[cfg(test)]
 mod private_tests;
 #[cfg(test)]
 mod routing_tests;
 
 pub use dump::parse_pw_dump_audio;
+pub use mic_monitor::{
+    MIC_MONITOR_CHANNELS, MIC_MONITOR_FORMAT, MIC_MONITOR_LATENCY, MIC_MONITOR_MEDIA_ROLE,
+    MIC_MONITOR_SAMPLE_RATE, MIC_MONITOR_UPDATE_INTERVAL,
+};
 pub use pactl::{parse_pactl_devices_json, parse_pactl_streams_json};
 pub use preferences::{AudioRouteStore, DeviceTargetResolution, resolve_saved_device_target};
 pub use routing::{
@@ -71,6 +78,7 @@ struct PipeWireServiceInner {
     route_store: Mutex<AudioRouteStore>,
     seen_moves: Mutex<route_ops::MoveRequestLedger>,
     evaluated_restore_streams: Mutex<HashSet<AudioObjectHandle>>,
+    mic_monitor: mic_monitor::MicMonitorController,
 }
 
 #[derive(Clone)]
@@ -116,6 +124,7 @@ impl PipeWireService {
                 route_store: Mutex::new(AudioRouteStore::in_memory()),
                 seen_moves: Mutex::new(route_ops::MoveRequestLedger::default()),
                 evaluated_restore_streams: Mutex::new(HashSet::new()),
+                mic_monitor: mic_monitor::MicMonitorController::default(),
             }),
         }
     }
@@ -142,6 +151,7 @@ impl PipeWireService {
     pub fn stop(&self) {
         self.inner.live.store(false, Ordering::Release);
         self.inner.monitor_active.store(false, Ordering::Release);
+        self.stop_mic_monitor();
         self.inner.stop_wake.notify_waiters();
     }
 
@@ -195,6 +205,7 @@ impl PipeWireService {
         snap.routing.saved_routes = self.saved_routes();
         snap.routing.capabilities.remember_routes = true;
         snap.routing.capabilities.targeted_test_sound = true;
+        self.preserve_mic_monitor_peak(&mut snap);
         snap
     }
 
@@ -365,6 +376,7 @@ impl PipeWireService {
         on_change: impl Fn(PipeWireSnapshot) + Send + Sync + 'static,
     ) -> tokio::task::JoinHandle<()> {
         self.inner.live.store(true, Ordering::Release);
+        self.set_runtime_handle(rt);
         let service = self.clone();
         let on_change: ChangeCallback = Arc::new(on_change);
         *self
