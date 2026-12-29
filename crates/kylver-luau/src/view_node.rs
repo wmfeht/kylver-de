@@ -466,6 +466,10 @@ pub struct SliderTick {
     pub value: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snap: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap_threshold: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

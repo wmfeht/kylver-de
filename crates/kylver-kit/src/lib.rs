@@ -5,6 +5,7 @@ pub mod icons;
 pub mod look;
 pub mod panel_ui;
 pub mod scrollbar;
+pub mod slider_snap;
 
 pub use fonts::{
     DEFAULT_MONO_FONT_FAMILY, DEFAULT_NERD_FONT_FAMILY, DEFAULT_UI_FONT_FAMILY, FontCandidate,
@@ -32,6 +33,7 @@ pub use scrollbar::{
     HOLD as SCROLLBAR_HOLD, ScrollBar, ScrollBarLook, ScrollBarMode, bounded_scroll_with_bar,
     offset_at as scrollbar_offset_at, thumb as scrollbar_thumb,
 };
+pub use slider_snap::{DEFAULT_SLIDER_SNAP_FRACTION, SliderBounds, SliderSnapPoint};
 
 use kylver_tokens::Rgba;
 use rune::Color;

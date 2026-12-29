@@ -688,6 +688,7 @@ pub(crate) struct PlainSliderSpec {
     pub readout_width: f32,
     pub gap: f32,
     pub mark_value: Option<f64>,
+    pub snap_to_mark: bool,
     pub backdrop: Option<Color>,
 }
 
@@ -717,6 +718,7 @@ pub(crate) fn keyed_plain_slider(
         .mark_value
         .filter(|_| span > 0.0)
         .map(|v| ((spec.range.clamp(v) - spec.range.min()) / span) as f32);
+    let snap_mark = spec.snap_to_mark.then_some(spec.mark_value).flatten();
     let style = numeric::SliderStyle {
         track_width: spec.track_width,
         readout_width: spec.readout_width,
@@ -724,6 +726,7 @@ pub(crate) fn keyed_plain_slider(
         plain: true,
         commit_on_release: false,
         mark_frac,
+        snap_mark,
         backdrop: spec.backdrop,
     };
     field.slider(look, numeric::SliderInput { current, style }, on_change)

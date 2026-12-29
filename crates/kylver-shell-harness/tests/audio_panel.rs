@@ -177,6 +177,40 @@ fn switching_output_retains_each_devices_saved_level_and_mute_state() {
 }
 
 #[test]
+fn output_slider_snaps_lightly_to_unity_and_moves_freely_past_threshold() {
+    let mut harness = studio_harness((320.0, 540.0));
+    assert!(harness.click_key("luau:kylver.audio:sink:41"));
+    assert_output_state(&harness.elements(), HDMI_AUDIBLE);
+
+    let track = harness
+        .element_rect("luau:kylver.audio:output_volume_slider-track")
+        .expect("output volume slider track");
+    let mid_y = track[1] + track[3] * 0.5;
+    let x_for = |pct: f32| track[0] + track[2] * (pct / 150.0);
+
+    harness.drag_points(x_for(45.0), mid_y, x_for(98.0), mid_y);
+    harness.settle();
+    assert_eq!(
+        element_text(&harness.elements(), "output_volume_label"),
+        Some("100%")
+    );
+
+    harness.drag_points(x_for(100.0), mid_y, x_for(102.0), mid_y);
+    harness.settle();
+    assert_eq!(
+        element_text(&harness.elements(), "output_volume_label"),
+        Some("100%")
+    );
+
+    harness.drag_points(x_for(100.0), mid_y, x_for(108.0), mid_y);
+    harness.settle();
+    assert_eq!(
+        element_text(&harness.elements(), "output_volume_label"),
+        Some("108%")
+    );
+}
+
+#[test]
 fn square_fira_and_scaled_text_keep_all_controls_reachable() {
     let mut square = studio_harness((320.0, 540.0));
     square

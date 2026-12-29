@@ -502,14 +502,20 @@ fn lower_slider_ticks(table: &Table, path: &str) -> Result<Vec<SliderTick>, Luau
             Value::Number(v) => out.push(SliderTick {
                 value: v,
                 label: None,
+                snap: false,
+                snap_threshold: None,
             }),
             Value::Integer(v) => out.push(SliderTick {
                 value: v as f64,
                 label: None,
+                snap: false,
+                snap_threshold: None,
             }),
             Value::Table(t) => out.push(SliderTick {
                 value: field(&t, "value", &item_path).req_f64()?,
                 label: field(&t, "label", &item_path).opt_string()?,
+                snap: field(&t, "snap", &item_path).opt_bool()?.unwrap_or(false),
+                snap_threshold: field(&t, "snap_threshold", &item_path).opt_f64()?,
             }),
             other => {
                 return Err(err(

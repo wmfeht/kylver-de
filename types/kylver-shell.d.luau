@@ -325,6 +325,8 @@ export type ChoiceOption = string | {
 export type SliderTick = number | {
 	value: number,
 	label: string?,
+	snap: boolean?,
+	snap_threshold: number?,
 }
 
 export type ViewNode = {

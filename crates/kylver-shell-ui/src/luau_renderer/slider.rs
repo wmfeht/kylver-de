@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_kit::panel_ui::{PanelSliderSpec, panel_slider_styled_with_phase};
+use kylver_kit::slider_snap::SliderSnapPoint;
 use kylver_luau::{ActionBinding, ActionRef, SliderTick, ViewNode};
 use rune::{El, Phase, Tx};
 use serde_json::{Value, json};
@@ -42,7 +43,9 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
 
     let range = SliderRange::new(*min, *max, *step);
     let clamped_val = finite_f64_clamped(*value, range.lo, range.lo, range.hi);
-    let ticks = range.ticks(ticks);
+    let raw_ticks = ticks;
+    let ticks = range.ticks(raw_ticks);
+    let snap_points = range.snap_points(raw_ticks);
 
     let show_header = label.is_some() || unit.is_some_and(|u| !u.is_empty());
     let val_label = show_header.then(|| format_slider_value(clamped_val, unit));
@@ -67,6 +70,7 @@ pub(super) fn slider<S: LuauHostTarget>(render: NodeRenderCtx<'_>, node: &ViewNo
             value_label: val_label.as_deref(),
             track_width,
             ticks: &ticks,
+            snap_points: &snap_points,
             muted: *muted,
         },
         look,
@@ -135,6 +139,19 @@ impl SliderRange {
             .collect();
         positions.sort_by(|a, b| a.0.total_cmp(&b.0));
         positions
+    }
+
+    fn snap_points(&self, ticks: &[SliderTick]) -> Vec<SliderSnapPoint> {
+        ticks
+            .iter()
+            .filter(|tick| {
+                tick.snap && tick.value.is_finite() && (self.lo..=self.hi).contains(&tick.value)
+            })
+            .map(|tick| SliderSnapPoint {
+                value: tick.value,
+                threshold: tick.snap_threshold,
+            })
+            .collect()
     }
 
     fn event(&self, frac: f32, phase: Phase) -> Value {

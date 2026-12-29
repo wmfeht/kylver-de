@@ -570,6 +570,8 @@ fn slider_places_mixed_ticks_in_the_numeric_range_and_keeps_labels_in_bounds() {
     let tick = |value, label: Option<&str>| kylver_luau::SliderTick {
         value,
         label: label.map(str::to_owned),
+        snap: false,
+        snap_threshold: None,
     };
     let state = TestRuntimeState {
         tree: Some(ViewNode::Slider {
@@ -710,4 +712,113 @@ fn check_slider_events(slider_sink: &RecordingSink) {
         "expected commit value near 80, got {}",
         commits[0]
     );
+}
+
+fn boosted_volume_slider(value: f64, tick: kylver_luau::SliderTick) -> TestRuntimeState {
+    TestRuntimeState {
+        tree: Some(ViewNode::Slider {
+            props: NodeProps {
+                style: NodeStyle {
+                    width: Some(150.0),
+                    ..NodeStyle::default()
+                },
+                events: ActionBinding {
+                    key: Some("boost-slider".to_owned()),
+                    tooltip: Some("Boosted volume".to_owned()),
+                    ..ActionBinding::default()
+                },
+            },
+            label: None,
+            min: 0.0,
+            max: 150.0,
+            step: Some(1.0),
+            value,
+            unit: None,
+            ticks: vec![tick],
+            muted: false,
+            disabled: false,
+            on_change: Some(ActionRef::new("change")),
+            on_commit: Some(ActionRef::new("commit")),
+        }),
+        ..Default::default()
+    }
+}
+
+fn drag_to_x(rt: &mut CpuPanelRuntime<TestRuntimeState>, sink: &RecordingSink, x: f32) -> f64 {
+    rt.pointer_move(20.0, 10.0);
+    rt.pointer_button(20.0, 10.0, PointerButton::Primary, true);
+    let _ = rt.step_frame(1.0 / 60.0, Default::default());
+    rt.pointer_move(x, 10.0);
+    let _ = rt.step_frame(1.0 / 60.0, Default::default());
+    rt.pointer_button(x, 10.0, PointerButton::Primary, false);
+    let _ = rt.step_frame(1.0 / 60.0, Default::default());
+    let events = sink.events.lock().expect("events");
+    events
+        .iter()
+        .rev()
+        .find(|(_, act, _)| act == "commit")
+        .and_then(|(_, _, p)| p["value"].as_f64())
+        .expect("commit value")
+}
+
+#[test]
+fn slider_snap_tick_snaps_lightly_on_drag_and_leaves_keyboard_untrapped() {
+    let snap_tick = kylver_luau::SliderTick {
+        value: 100.0,
+        label: None,
+        snap: true,
+        snap_threshold: None,
+    };
+    let state = boosted_volume_slider(100.0, snap_tick.clone());
+    let sink = Arc::clone(&state.sink);
+    let mut rt = layout_slider(state, 60.0);
+    assert_eq!(drag_to_x(&mut rt, &sink, 98.0), 100.0);
+    assert_eq!(drag_to_x(&mut rt, &sink, 102.0), 100.0);
+    assert_eq!(drag_to_x(&mut rt, &sink, 95.0), 95.0);
+    assert_eq!(drag_to_x(&mut rt, &sink, 105.0), 105.0);
+
+    // Explicit snap_threshold overrides default (3.75 for 0..150).
+    let custom_tick = kylver_luau::SliderTick {
+        value: 100.0,
+        label: None,
+        snap: true,
+        snap_threshold: Some(8.0),
+    };
+    let custom_state = boosted_volume_slider(50.0, custom_tick);
+    let custom_sink = Arc::clone(&custom_state.sink);
+    let mut custom_rt = layout_slider(custom_state, 60.0);
+    assert_eq!(drag_to_x(&mut custom_rt, &custom_sink, 93.0), 100.0);
+    assert_eq!(drag_to_x(&mut custom_rt, &custom_sink, 90.0), 90.0);
+
+    // Backward-compatible snap = false does not snap.
+    let plain_tick = kylver_luau::SliderTick {
+        value: 100.0,
+        label: None,
+        snap: false,
+        snap_threshold: None,
+    };
+    let plain_state = boosted_volume_slider(50.0, plain_tick);
+    let plain_sink = Arc::clone(&plain_state.sink);
+    let mut plain_rt = layout_slider(plain_state, 60.0);
+    assert_eq!(drag_to_x(&mut plain_rt, &plain_sink, 98.0), 98.0);
+
+    // Keyboard stepping from 100 moves precisely to 101 and 99 without trapping.
+    let kb_state = boosted_volume_slider(100.0, snap_tick);
+    let kb_sink = Arc::clone(&kb_state.sink);
+    let mut kb_rt = layout_slider(kb_state, 60.0);
+    kb_rt.set_keyboard_focus(true);
+    for key in [rune::Key::Tab, rune::Key::Right, rune::Key::Left] {
+        kb_rt.key_event(key.clone().into(), true, false);
+        kb_rt.key_event(key.into(), false, false);
+        let _ = kb_rt.step_frame(1.0 / 60.0, Default::default());
+    }
+    let commits: Vec<f64> = kb_sink
+        .events
+        .lock()
+        .expect("events")
+        .iter()
+        .filter(|(_, act, _)| act == "commit")
+        .filter_map(|(_, _, p)| p["value"].as_f64())
+        .collect();
+    assert_eq!(commits, [101.0, 99.0]);
 }
