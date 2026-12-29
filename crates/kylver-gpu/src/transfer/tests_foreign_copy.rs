@@ -4,6 +4,7 @@ use super::blit::{handle_unsubmitted_copy_cleanup, should_return_export_fence};
 use super::context::next_foreign_copy_gen;
 use super::foreign_copy::{
     FOREIGN_COPY_RING_SLOTS, RingSlotChoice, select_foreign_ring_slot_action,
+    select_nonblocking_foreign_ring_slot,
 };
 use super::image_caches::{CachedImageKind, ImportedImageCaches};
 
@@ -91,6 +92,50 @@ fn foreign_copy_ring_selects_free_slot_appends_up_to_cap_and_replaces_mismatch()
                 RingSlotChoice::ReplaceWait(1),
             ]
         )
+    );
+}
+
+#[test]
+fn nonblocking_foreign_copy_ring_returns_none_when_all_slots_busy() {
+    assert_eq!(
+        select_nonblocking_foreign_ring_slot(&[], 0, FOREIGN_COPY_RING_SLOTS),
+        Some(RingSlotChoice::AppendNew(0))
+    );
+    assert_eq!(
+        select_nonblocking_foreign_ring_slot(&[(true, false)], 1, FOREIGN_COPY_RING_SLOTS),
+        Some(RingSlotChoice::AppendNew(1))
+    );
+    assert_eq!(
+        select_nonblocking_foreign_ring_slot(
+            &[(true, false), (true, true), (false, true)],
+            2,
+            FOREIGN_COPY_RING_SLOTS,
+        ),
+        Some(RingSlotChoice::Reuse(1))
+    );
+    assert_eq!(
+        select_nonblocking_foreign_ring_slot(
+            &[(false, false), (false, true), (false, false)],
+            2,
+            FOREIGN_COPY_RING_SLOTS,
+        ),
+        Some(RingSlotChoice::ReplaceWait(1))
+    );
+    assert_eq!(
+        select_nonblocking_foreign_ring_slot(
+            &[(true, false), (true, false), (true, false)],
+            0,
+            FOREIGN_COPY_RING_SLOTS,
+        ),
+        None
+    );
+    assert_eq!(
+        select_nonblocking_foreign_ring_slot(
+            &[(false, false), (false, false), (false, false)],
+            1,
+            FOREIGN_COPY_RING_SLOTS,
+        ),
+        None
     );
 }
 

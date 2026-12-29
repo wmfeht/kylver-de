@@ -255,6 +255,7 @@ fn sync_surface_feedback_for_slot(
             is_fullscreen: win.fullscreen,
             has_shader_override: ctx.has_shader_override,
             has_active_capture_or_recording: ctx.has_active_capture,
+            capture_tap_supported: false,
             in_structural_transition: ctx.in_structural_transition,
             overlay_state: ctx.overlay_state,
             render_sampleable_formats: render_sampleable,

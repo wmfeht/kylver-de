@@ -42,18 +42,18 @@ pub use capture_context::{
     build_fused_capture_wgsl, compile_fused_capture_spv,
 };
 pub use capture_readback::{
-    AsyncCaptureReadback, AsyncDmabufBlitSubmission, CAPTURE_BLIT_WGSL, CaptureBlitCacheStats,
-    CaptureBlitPlan, CaptureBlitReport, CaptureBlitStrategy, CaptureColorTransform,
-    CaptureCropRect, CaptureDmabufFormat, CaptureDmabufTargetCache, CapturePixelFormat,
-    CaptureReadbackF16Result, CaptureReadbackResult, CaptureSlotTicket, CaptureSourceDmabuf,
-    CaptureSourceSurface, CaptureTargetPin, DEFAULT_CAPTURE_DMABUF_CACHE_CAPACITY,
-    DEFAULT_CAPTURE_SLOT_COUNT, DmabufBlitRequest, DmabufCaptureBlitter, EncodedDmabufBlit,
-    HdrCaptureTonemapParams, MappedCaptureFrame, aligned_bytes_per_row,
-    aligned_bytes_per_row_for_bpp, capture_dmabuf_formats_from_modifiers,
+    AsyncCaptureReadback, AsyncDmabufBlitSubmission, BLIT_FLAG_SRC_PQ10, BLIT_FLAG_SRC_SWAP_RB,
+    CAPTURE_BLIT_WGSL, CaptureBlitCacheStats, CaptureBlitPlan, CaptureBlitReport,
+    CaptureBlitStrategy, CaptureColorTransform, CaptureCropRect, CaptureDmabufFormat,
+    CaptureDmabufTargetCache, CapturePixelFormat, CaptureReadbackF16Result, CaptureReadbackResult,
+    CaptureSlotTicket, CaptureSourceDmabuf, CaptureSourceSurface, CaptureTargetPin,
+    DEFAULT_CAPTURE_DMABUF_CACHE_CAPACITY, DEFAULT_CAPTURE_SLOT_COUNT, DmabufBlitRequest,
+    DmabufCaptureBlitter, EncodedDmabufBlit, HdrCaptureTonemapParams, MappedCaptureFrame,
+    aligned_bytes_per_row, aligned_bytes_per_row_for_bpp, capture_dmabuf_formats_from_modifiers,
     capture_dmabuf_formats_from_storage_modifiers, is_hdr_capture_dmabuf_fourcc,
     is_supported_capture_dmabuf_fourcc, select_capture_blit_plan, should_use_fused_capture_context,
-    submit_dmabuf_blit_async, validate_capture_dmabuf_desc, validate_capture_dmabuf_desc_scalable,
-    validate_planar_capture_dmabuf_desc,
+    src_fourcc_swaps_rb, submit_dmabuf_blit_async, validate_capture_dmabuf_desc,
+    validate_capture_dmabuf_desc_scalable, validate_planar_capture_dmabuf_desc,
 };
 pub use client_import::{
     ClientBufferId, ClientDmabufDesc, DEFAULT_SINGLE_PIXEL_CACHE_CAPACITY, DmabufImportCache,
