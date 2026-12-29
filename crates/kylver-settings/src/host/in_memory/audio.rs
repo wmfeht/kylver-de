@@ -161,7 +161,15 @@ pub(in crate::host) fn set_volume(
 ) -> HostResult {
     let clamped = target.volume(volume)?;
     let pct = volume_to_percent(clamped);
-    let audio = &mut host.lock().audio;
+    let mut g = host.lock();
+    if let Some(err) = g.audio_mock.fail_audio_volume_set.clone() {
+        return Err(err);
+    }
+    g.audio_mock.audio_volume_set_calls.push((target, clamped));
+    g.audio_mock
+        .async_audio_volume_errors
+        .retain(|(t, _)| *t != target);
+    let audio = &mut g.audio;
     match target {
         AudioTarget::Device(id) => update_device(audio, id, |device| {
             device.volume = clamped;
@@ -174,6 +182,22 @@ pub(in crate::host) fn set_volume(
             Ok(())
         }
     }
+}
+
+pub(in crate::host) fn take_audio_volume_errors(
+    host: &InMemorySettingsHost,
+) -> Vec<(AudioTarget, String)> {
+    std::mem::take(&mut host.lock().audio_mock.async_audio_volume_errors)
+}
+
+pub(in crate::host) fn is_audio_volume_held(
+    host: &InMemorySettingsHost,
+    target: AudioTarget,
+) -> bool {
+    host.lock()
+        .audio_mock
+        .held_audio_volume_targets
+        .contains(&target)
 }
 
 pub(in crate::host) fn set_muted(

@@ -1,14 +1,55 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::{Arc, PoisonError};
+
+use super::audio_worker::AudioVolumeDispatcher;
 use crate::host::{HostResult, LiveSettingsHost};
+use kylver_protocol::ipc::{ControlRequest, ControlResponse, send_request};
 use kylver_services::{
     AudioMoveOutcome, AudioMoveRequest, PipeWireSnapshot, RememberRouteRequest, SavedAudioRoute,
 };
 
 use crate::host::audio::{AudioTarget, DefaultDevice};
 
+pub(in crate::host) fn make_audio_volume_dispatcher(socket_path: PathBuf) -> AudioVolumeDispatcher {
+    AudioVolumeDispatcher::new(Arc::new(move |target, clamped| {
+        let (action, id) = target_action(target, "audio-set-volume", "audio-set-stream-volume");
+        let req = ControlRequest::ShellDispatch {
+            target: "settings".to_owned(),
+            action: action.to_owned(),
+            args: vec![id.to_string(), format!("{clamped:.4}")],
+        };
+        match send_request(&socket_path, &req).map_err(|err| err.to_string())? {
+            ControlResponse::Ok { .. } => Ok(()),
+            ControlResponse::Err { message } => Err(message),
+        }
+    }))
+}
+
 pub(in crate::host) fn load_audio(host: &LiveSettingsHost) -> PipeWireSnapshot {
-    host.shell_snapshot("audio-status").unwrap_or_default()
+    let snap: PipeWireSnapshot = host.shell_snapshot("audio-status").unwrap_or_default();
+    let mut active_devices = BTreeSet::new();
+    let mut active_streams = BTreeSet::new();
+    {
+        let mut observed = host
+            .cached_observed_audio_volumes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        observed.clear();
+        for device in snap.sinks.iter().chain(&snap.sources) {
+            active_devices.insert(device.id);
+            observed.insert(AudioTarget::Device(device.id), device.volume);
+        }
+        for stream in &snap.streams {
+            active_streams.insert(stream.id);
+            observed.insert(AudioTarget::Stream(stream.id), stream.volume);
+        }
+    }
+    host.audio_volume_dispatcher
+        .prune_disconnected(&active_devices, &active_streams);
+    snap
 }
 
 pub(in crate::host) fn audio_test_sound(host: &LiveSettingsHost) -> HostResult {
@@ -129,8 +170,24 @@ pub(in crate::host) fn set_volume(
     volume: f64,
 ) -> HostResult {
     let clamped = target.volume(volume)?;
-    let (action, id) = target_action(target, "audio-set-volume", "audio-set-stream-volume");
-    host.shell_action(action, vec![id.to_string(), format!("{clamped:.4}")])
+    let observed = host
+        .cached_observed_audio_volumes
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(&target)
+        .copied();
+    host.audio_volume_dispatcher
+        .enqueue(target, clamped, observed)
+}
+
+pub(in crate::host) fn take_audio_volume_errors(
+    host: &LiveSettingsHost,
+) -> Vec<(AudioTarget, String)> {
+    host.audio_volume_dispatcher.take_errors()
+}
+
+pub(in crate::host) fn is_audio_volume_held(host: &LiveSettingsHost, target: AudioTarget) -> bool {
+    host.audio_volume_dispatcher.is_holding(target)
 }
 
 pub(in crate::host) fn set_muted(

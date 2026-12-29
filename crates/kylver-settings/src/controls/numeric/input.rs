@@ -33,8 +33,9 @@ impl Binding {
         !m.ctrl || matches!(self, Self::Standalone(_))
     }
 
-    fn sync_slider(self, s: &mut SettingsState, value: f64) {
+    fn sync_slider(self, s: &mut SettingsState, key: &str, value: f64) {
         if let Self::Paired(get) = self {
+            s.hardware_ops.slider_sync.pending_commits.remove(key);
             get(s).set_from_field(value);
         }
     }
@@ -74,7 +75,7 @@ impl NumberInput {
             return false;
         };
         if let Some(v) = moved {
-            self.binding.sync_slider(s, v);
+            self.binding.sync_slider(s, self.key, v);
             (self.on_change)(s, v, tx);
         }
         true

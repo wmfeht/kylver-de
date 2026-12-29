@@ -349,3 +349,202 @@ fn headless_cpu_panel_runtime_renders_graph_list_devices_empty_and_unavailable()
         .expect("meta");
     assert!(unavail_meta.instance_count > 20);
 }
+
+fn sink_volume_pct(state: &SettingsState, id: u32) -> u16 {
+    state
+        .audio
+        .sinks
+        .iter()
+        .find(|d| d.id == id)
+        .expect("sink")
+        .volume_pct
+}
+
+fn stream_volume_pct(state: &SettingsState, id: u32) -> u16 {
+    state
+        .audio
+        .streams
+        .iter()
+        .find(|s| s.id == id)
+        .expect("stream")
+        .volume_pct
+}
+
+fn set_audio_fixture_volumes(raw_host: &InMemorySettingsHost, dev_vol: f64, stream_vol: f64) {
+    raw_host.mutate_audio_snapshot(|a| {
+        let dev = a.sinks.iter_mut().find(|d| d.id == 41).expect("41");
+        dev.volume = dev_vol;
+        dev.volume_pct = kylver_services::pipewire::volume_to_percent(dev_vol);
+        let st = a.streams.iter_mut().find(|s| s.id == 61).expect("61");
+        st.volume = stream_vol;
+        st.volume_pct = kylver_services::pipewire::volume_to_percent(stream_vol);
+    });
+}
+
+#[test]
+fn optimistic_audio_volume_holds_suppress_stale_poll_and_release_on_external() {
+    use crate::host::AudioTarget;
+
+    let raw_host = Arc::new(InMemorySettingsHost::new());
+    raw_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let host: Arc<dyn KylverSettingsHost> = raw_host.clone();
+    let mut state = SettingsState::new(host, SettingsPage::Audio);
+
+    let orig_dev = state
+        .audio
+        .sinks
+        .iter()
+        .find(|d| d.id == 41)
+        .expect("sink 41")
+        .volume;
+    let orig_stream = state
+        .audio
+        .streams
+        .iter()
+        .find(|s| s.id == 61)
+        .expect("stream 61")
+        .volume;
+
+    state.audio_set_volume(41, 0.35);
+    state.audio_set_stream_volume(61, 0.42);
+    assert_eq!(
+        (sink_volume_pct(&state, 41), stream_volume_pct(&state, 61)),
+        (35, 42)
+    );
+
+    set_audio_fixture_volumes(&raw_host, orig_dev, orig_stream);
+    assert!(!state.refresh_active_hardware_page());
+    assert_eq!(
+        (sink_volume_pct(&state, 41), stream_volume_pct(&state, 61)),
+        (35, 42)
+    );
+
+    set_audio_fixture_volumes(&raw_host, orig_dev, 0.77);
+    assert!(state.refresh_active_hardware_page());
+    assert_eq!(stream_volume_pct(&state, 61), 77);
+    assert!(
+        !state
+            .hardware_ops
+            .slider_sync
+            .audio_volume_holds
+            .contains_key(&AudioTarget::Stream(61))
+    );
+}
+
+#[test]
+fn audio_volume_holds_reconcile_on_async_and_immediate_errors() {
+    use crate::host::AudioTarget;
+
+    let raw_host = Arc::new(InMemorySettingsHost::new());
+    raw_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let host: Arc<dyn KylverSettingsHost> = raw_host.clone();
+    let mut state = SettingsState::new(host, SettingsPage::Audio);
+
+    let orig_dev = state
+        .audio
+        .sinks
+        .iter()
+        .find(|d| d.id == 41)
+        .expect("sink 41")
+        .volume;
+    let orig_pct = kylver_services::pipewire::volume_to_percent(orig_dev);
+    state.audio_set_volume(41, 0.35);
+
+    set_audio_fixture_volumes(&raw_host, orig_dev, 0.50);
+    raw_host.push_async_audio_volume_error(AudioTarget::Device(41), "pipewire busy".to_owned());
+    assert!(state.refresh_active_hardware_page());
+    assert_eq!(state.save_error.as_deref(), Some("pipewire busy"));
+    assert_eq!(sink_volume_pct(&state, 41), orig_pct);
+    assert!(state.hardware_ops.slider_sync.audio_volume_holds.is_empty());
+
+    state.save_error = None;
+    state.audio_set_volume(41, 0.60);
+    raw_host.set_audio_volume_held(AudioTarget::Device(41), true);
+    raw_host.push_async_audio_volume_error(AudioTarget::Device(41), "old failure".to_owned());
+    assert!(state.refresh_active_hardware_page());
+    assert_eq!(state.save_error.as_deref(), Some("old failure"));
+    assert_eq!(sink_volume_pct(&state, 41), 60);
+
+    raw_host.set_audio_volume_held(AudioTarget::Device(41), false);
+    raw_host.set_audio_volume_error(Some("write failed".to_owned()));
+    state.audio_set_volume(41, 0.15);
+    assert_eq!(sink_volume_pct(&state, 41), 60);
+    assert_eq!(state.save_error.as_deref(), Some("write failed"));
+}
+
+#[test]
+fn audio_volume_sliders_render_and_drag_locally_across_graph_devices_and_list_views() {
+    let cases = [
+        (AudioViewMode::Graph, "audio-output-volume-41-slider"),
+        (AudioViewMode::Graph, "audio-stream-61-volume-slider"),
+        (AudioViewMode::Devices, "audio-output-volume-41-slider"),
+        (AudioViewMode::List, "audio-stream-61-volume-slider"),
+    ];
+
+    for (mode, slider_key) in cases {
+        let raw_host = Arc::new(InMemorySettingsHost::new());
+        raw_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+        let host: Arc<dyn KylverSettingsHost> = raw_host;
+        let mut state = SettingsState::new(host, SettingsPage::Audio);
+        state.audio_select_view(mode);
+        let mut rt = rune::Runtime::new(
+            state,
+            |s: &SettingsState, cx: &mut rune::Cx<SettingsState>| view(s, cx),
+            (1280.0, 1400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let (rect, slider_label) = rt
+            .elements()
+            .iter()
+            .find(|el| el.key.as_deref() == Some(slider_key))
+            .map(|el| (el.rect, el.label.clone().expect("slider label")))
+            .unwrap_or_else(|| panic!("missing slider {slider_key} in {mode:?}"));
+        let y = rect[1] + rect[3] / 2.0;
+        let x_start = rect[0] + rect[2] * 0.50;
+        let x_end = rect[0] + rect[2] * 0.90;
+
+        rt.pointer_move(x_start, y);
+        rt.pointer_down(x_start, y);
+        rt.frame(0.0);
+        rt.pointer_move(rect[0] + rect[2] * 0.65, y);
+        rt.pointer_move(rect[0] + rect[2] * 0.78, y);
+        rt.pointer_move(x_end, y);
+        rt.frame(0.0);
+
+        let field_key = slider_key.trim_end_matches("-slider");
+        let live_val = rt
+            .state
+            .slider_fields
+            .get(field_key)
+            .unwrap_or_else(|| panic!("missing slider_fields[{field_key}]"))
+            .slider
+            .value();
+        assert!(
+            live_val > 110.0,
+            "expected dragged value > 110% for {slider_key} in {mode:?} (rect={rect:?}), got {live_val}"
+        );
+
+        let readout = rt
+            .accessibility_tree()
+            .nodes
+            .into_iter()
+            .map(|(_, node)| node)
+            .find(|node| node.label() == Some(slider_label.as_str()))
+            .and_then(|node| node.value().map(str::to_owned))
+            .expect("slider a11y value");
+        assert_eq!(
+            readout,
+            format!("{live_val:.0}%"),
+            "rendered readout must reflect local drag immediately for {slider_key} in {mode:?}"
+        );
+
+        rt.pointer_up(x_end, y);
+        rt.frame(0.0);
+        assert!(
+            !rt.state.has_pending_slider_commits(),
+            "release must flush final commit for {slider_key} in {mode:?}"
+        );
+    }
+}

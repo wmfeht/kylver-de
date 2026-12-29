@@ -4,7 +4,7 @@ use kylver_services::EditorTarget;
 use kylver_tokens::InputConfig;
 
 use super::{BluetoothAdapterPendingOp, BluetoothDevicePendingOp, SettingsPage, SettingsState};
-use crate::host::ConfigFileKind;
+use crate::host::{AudioTarget, ConfigFileKind};
 
 impl SettingsState {
     pub fn refresh_input(&mut self) {
@@ -29,8 +29,7 @@ impl SettingsState {
     }
 
     pub fn refresh_audio(&mut self) {
-        self.audio = self.host.load_audio();
-        self.reconcile_audio_routing();
+        self.refresh_audio_snapshot();
     }
 
     pub fn refresh_power_lock(&mut self) {
@@ -43,17 +42,7 @@ impl SettingsState {
 
     pub fn refresh_active_hardware_page(&mut self) -> bool {
         match self.page {
-            SettingsPage::Audio => {
-                let changed = replace_changed(&mut self.audio, self.host.load_audio());
-                let pulse_expired = self
-                    .audio_routing
-                    .prune_expired_pulse(std::time::Instant::now());
-                let had_pending = !self.audio_routing.pending_moves.is_empty();
-                if changed || had_pending {
-                    self.reconcile_audio_routing();
-                }
-                changed || pulse_expired || had_pending
-            }
+            SettingsPage::Audio => self.poll_audio(),
             SettingsPage::Bluetooth => {
                 let changed = replace_changed(&mut self.bluetooth, self.host.load_bluetooth());
                 if changed {
@@ -120,6 +109,7 @@ impl SettingsState {
         if !self.guard_config_write(ConfigFileKind::Input) {
             return;
         }
+        self.clear_slider_holds();
         self.record_host_result(
             self.host.save_input_config(&InputConfig::default()),
             Some("Reset input settings to defaults".to_owned()),
@@ -337,8 +327,7 @@ impl SettingsState {
     }
 
     pub fn audio_set_volume(&mut self, id: u32, volume: f64) {
-        self.record_host_result(self.host.audio_set_volume(id, volume), None);
-        self.refresh_audio();
+        self.audio_set_target_volume(AudioTarget::Device(id), volume);
     }
 
     pub fn audio_set_muted(&mut self, id: u32, muted: bool) {
@@ -347,8 +336,7 @@ impl SettingsState {
     }
 
     pub fn audio_set_stream_volume(&mut self, id: u32, volume: f64) {
-        self.record_host_result(self.host.audio_set_stream_volume(id, volume), None);
-        self.refresh_audio();
+        self.audio_set_target_volume(AudioTarget::Stream(id), volume);
     }
 
     pub fn audio_set_stream_muted(&mut self, id: u32, muted: bool) {

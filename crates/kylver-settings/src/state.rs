@@ -20,7 +20,7 @@ use rune::{TextEdit, Tx};
 use crate::controls::{MonitorCanvasState, NumberFieldState, SliderFieldState, settings_bar};
 use crate::font_picker::{FontPickerState, FontSlot};
 use crate::host::{
-    ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
+    AudioTarget, ConfigFileKind, ConfigHealth, DecorationPackSummary, DisplaysSnapshot,
     ExtensionSettingsDescriptor, HdrSettingsSnapshot, InputConfigSnapshot, KeybindEntry,
     KylverSettingsHost, LayoutPluginSummary, LuauConfigEntry, NetworkSettingsSnapshot,
     PinnedItemSummary, PowerLockSnapshot, ReloadAllReport, ResetSelection, SettingsDiagnostics,
@@ -34,6 +34,7 @@ use crate::watcher::ConfigChange;
 
 mod appearance;
 pub(crate) mod audio_routing;
+mod audio_volume;
 mod bar;
 pub use audio_routing::{
     ActiveAudioWireDrag, AudioGraphGeometry, AudioMoveIntent, AudioRoutingUiState, AudioUndoEntry,
@@ -201,6 +202,20 @@ pub(crate) struct HardwareOps {
     pub(crate) bluetooth: bluetooth::BluetoothOpsState,
     pub(crate) network: network::NetworkDeviceOpsState,
     pub(crate) saved_idle_delays: SavedIdleDelays,
+    pub(crate) slider_sync: SliderSyncState,
+}
+
+pub(crate) type SliderFlushFn = Rc<dyn Fn(&mut SettingsState, Instant, &mut Tx)>;
+
+pub(crate) struct PendingSliderCommit {
+    pub(crate) due_at: Instant,
+    pub(crate) flush: SliderFlushFn,
+}
+
+#[derive(Default)]
+pub(crate) struct SliderSyncState {
+    pub(crate) pending_commits: HashMap<String, PendingSliderCommit>,
+    pub(crate) audio_volume_holds: BTreeMap<AudioTarget, audio_volume::AudioVolumeHold>,
 }
 
 pub struct SettingsState {
@@ -333,7 +348,6 @@ impl SettingsState {
     pub fn new(host: Arc<dyn KylverSettingsHost>, initial_target: impl Into<PageTarget>) -> Self {
         let (theme_snapshot, shell_config) = (host.theme_snapshot(), host.shell_config());
         let t = &theme_snapshot.tokens;
-
         Self {
             look: build_look(&theme_snapshot, &shell_config, true),
             window_inner_gap: fields::window_gap(f64::from(t.space.inner_gap)),
@@ -802,7 +816,34 @@ impl SettingsState {
             .sync(f64::from(self.shell_config.bar.bar_height_scale));
     }
 
+    pub(crate) fn clear_slider_holds(&mut self) {
+        self.hardware_ops.slider_sync.pending_commits.clear();
+        for sf in [
+            &mut self.window_inner_gap,
+            &mut self.window_outer_gap,
+            &mut self.scrollbar_hover_width,
+            &mut self.bg_transparency,
+            &mut self.raised_transparency,
+            &mut self.backdrop_blur,
+            &mut self.unfocused_multiplier,
+            &mut self.glow_blur,
+            &mut self.glow_spread,
+            &mut self.shadow_blur,
+            &mut self.shadow_spread,
+            &mut self.shadow_offset_y,
+            &mut self.menu_backdrop_dim,
+            &mut self.workspace_slide_gap,
+            &mut self.bar_height_scale,
+        ] {
+            sf.clear_hold();
+        }
+        for sf in self.slider_fields.values_mut() {
+            sf.clear_hold();
+        }
+    }
+
     pub fn clear_cached_editors(&mut self) {
+        let now = Instant::now();
         let keep_startup_draft = self.has_startup_draft();
         self.text_edits.retain(|_, ed| ed.focused);
         self.draft_edits.retain(|key, ed| {
@@ -811,15 +852,31 @@ impl SettingsState {
         if !keep_startup_draft {
             self.clear_startup_draft_fallbacks();
         }
-        self.slider_fields.retain(|_, sf| sf.slider.dragging());
+        self.slider_fields.retain(|key, sf| {
+            sf.is_drag_or_hold_active(now)
+                || self
+                    .hardware_ops
+                    .slider_sync
+                    .pending_commits
+                    .contains_key(key)
+        });
     }
 
     pub fn refresh_unfocused_editors(&mut self) {
+        let now = Instant::now();
         self.text_edits.retain(|_, ed| ed.focused);
-        self.slider_fields.retain(|_, sf| sf.slider.dragging());
+        self.slider_fields.retain(|key, sf| {
+            sf.is_drag_or_hold_active(now)
+                || self
+                    .hardware_ops
+                    .slider_sync
+                    .pending_commits
+                    .contains_key(key)
+        });
     }
 
     pub fn close(&mut self, tx: &mut Tx) {
+        self.flush_pending_slider_commits(tx);
         self.open_choice = None;
         self.window_styles_ui.custom_color_modal = None;
         self.theme_ownership_ui.reset_modal = None;

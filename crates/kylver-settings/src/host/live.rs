@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub(super) mod audio;
+mod audio_worker;
 pub(super) mod autostart;
 pub(super) mod bluetooth;
 mod brightness_worker;
@@ -62,6 +63,8 @@ pub struct LiveSettingsHost {
     cached_observed_brightness: Mutex<std::collections::BTreeMap<String, u32>>,
     config_cache: Mutex<config_guard::ConfigCache>,
     brightness_dispatcher: brightness_worker::BrightnessDispatcher,
+    audio_volume_dispatcher: audio_worker::AudioVolumeDispatcher,
+    cached_observed_audio_volumes: Mutex<std::collections::BTreeMap<crate::host::AudioTarget, f64>>,
 }
 
 impl LiveSettingsHost {
@@ -85,6 +88,7 @@ impl LiveSettingsHost {
         let socket_path = compositor_socket_path();
         let brightness_dispatcher =
             displays::make_brightness_dispatcher(socket_path.clone(), false);
+        let audio_volume_dispatcher = audio::make_audio_volume_dispatcher(socket_path.clone());
         Self {
             theme_store: ThemeStore::load_default(),
             service_paths,
@@ -105,6 +109,8 @@ impl LiveSettingsHost {
             cached_observed_brightness: Mutex::new(std::collections::BTreeMap::new()),
             config_cache: Mutex::new(config_guard::ConfigCache::default()),
             brightness_dispatcher,
+            audio_volume_dispatcher,
+            cached_observed_audio_volumes: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -126,6 +132,7 @@ impl LiveSettingsHost {
 
         let sync_service = isolated_sync_service(&service_paths, &sync_config_path);
         let brightness_dispatcher = displays::make_brightness_dispatcher(socket_path.clone(), true);
+        let audio_volume_dispatcher = audio::make_audio_volume_dispatcher(socket_path.clone());
         Self {
             theme_store,
             service_paths,
@@ -146,6 +153,8 @@ impl LiveSettingsHost {
             cached_observed_brightness: Mutex::new(std::collections::BTreeMap::new()),
             config_cache: Mutex::new(config_guard::ConfigCache::default()),
             brightness_dispatcher,
+            audio_volume_dispatcher,
+            cached_observed_audio_volumes: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 

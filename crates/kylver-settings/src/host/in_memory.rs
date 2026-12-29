@@ -76,6 +76,10 @@ pub(super) struct AudioMockState {
     pub(super) fail_next_move: Option<(AudioMoveErrorCode, String)>,
     pub(super) fail_next_remember: Option<String>,
     pub(super) seen_moves: BTreeMap<String, AudioMoveOutcome>,
+    pub(super) async_audio_volume_errors: Vec<(crate::host::AudioTarget, String)>,
+    pub(super) held_audio_volume_targets: BTreeSet<crate::host::AudioTarget>,
+    pub(super) fail_audio_volume_set: Option<String>,
+    pub(super) audio_volume_set_calls: Vec<(crate::host::AudioTarget, f64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -472,6 +476,31 @@ impl InMemorySettingsHost {
         } else {
             g.held_brightness_targets.remove(&target);
         }
+    }
+
+    pub fn push_async_audio_volume_error(&self, target: crate::host::AudioTarget, message: String) {
+        self.lock()
+            .audio_mock
+            .async_audio_volume_errors
+            .push((target, message));
+    }
+
+    pub fn set_audio_volume_held(&self, target: crate::host::AudioTarget, held: bool) {
+        let mut g = self.lock();
+        if held {
+            g.audio_mock.held_audio_volume_targets.insert(target);
+        } else {
+            g.audio_mock.held_audio_volume_targets.remove(&target);
+        }
+    }
+
+    pub fn set_audio_volume_error(&self, error: Option<String>) {
+        self.lock().audio_mock.fail_audio_volume_set = error;
+    }
+
+    #[must_use]
+    pub fn audio_volume_set_calls(&self) -> Vec<(crate::host::AudioTarget, f64)> {
+        self.lock().audio_mock.audio_volume_set_calls.clone()
     }
 
     pub fn set_config_file_status(&self, kind: ConfigFileKind, status: ConfigFileStatus) {

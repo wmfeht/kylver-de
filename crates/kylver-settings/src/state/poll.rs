@@ -108,11 +108,49 @@ impl SettingsState {
             changed = true;
         }
 
+        changed |= self.poll_pending_slider_commits(now, tx);
+
         // Each commit may refresh subsequent controls. Always poll in UI order.
         changed |= self.poll_layout(tx);
         changed |= self.poll_transparency(tx);
         changed |= self.poll_effects(tx);
         changed
+    }
+
+    #[must_use]
+    pub(crate) fn has_pending_slider_commits(&self) -> bool {
+        !self.hardware_ops.slider_sync.pending_commits.is_empty()
+    }
+
+    pub(crate) fn poll_pending_slider_commits(&mut self, now: Instant, tx: &mut Tx) -> bool {
+        let due_keys: Vec<String> = self
+            .hardware_ops
+            .slider_sync
+            .pending_commits
+            .iter()
+            .filter(|(_, entry)| now >= entry.due_at)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if due_keys.is_empty() {
+            return false;
+        }
+        for key in due_keys {
+            if let Some(entry) = self.hardware_ops.slider_sync.pending_commits.remove(&key) {
+                (entry.flush)(self, now, tx);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn flush_pending_slider_commits(&mut self, tx: &mut Tx) {
+        if self.hardware_ops.slider_sync.pending_commits.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let pending = std::mem::take(&mut self.hardware_ops.slider_sync.pending_commits);
+        for (_, entry) in pending {
+            (entry.flush)(self, now, tx);
+        }
     }
 
     fn poll_field<F: BlurCommit>(

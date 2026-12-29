@@ -691,6 +691,13 @@ pub(crate) struct PlainSliderSpec {
     pub backdrop: Option<Color>,
 }
 
+fn resolved_slider_value(state: &SettingsState, key: &str, backend_value: f64) -> f64 {
+    match state.slider_fields.get(key) {
+        Some(sf) => sf.peek_effective_value(backend_value, std::time::Instant::now()),
+        None => backend_value,
+    }
+}
+
 #[must_use]
 pub(crate) fn keyed_plain_slider(
     state: &SettingsState,
@@ -704,10 +711,7 @@ pub(crate) fn keyed_plain_slider(
         spec.range,
         spec.unit,
     );
-    let current = match state.slider_fields.get(&field.key) {
-        Some(sf) if sf.slider.dragging() => sf.slider.value(),
-        _ => field.clamped,
-    };
+    let current = resolved_slider_value(state, &field.key, field.clamped);
     let span = spec.range.max() - spec.range.min();
     let mark_frac = spec
         .mark_value
@@ -734,10 +738,7 @@ fn keyed_slider_with_mode(
 ) -> El {
     let (key, label, value, range, unit) = spec;
     let field = numeric::KeyedNumber::new(FieldLabel::new(key, label), value, range, unit);
-    let current = match state.slider_fields.get(&field.key) {
-        Some(sf) if sf.slider.dragging() => sf.slider.value(),
-        _ => field.clamped,
-    };
+    let current = resolved_slider_value(state, &field.key, field.clamped);
     field.slider(
         look,
         numeric::SliderInput {

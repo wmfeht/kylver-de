@@ -338,7 +338,11 @@ fn register_sources(
                 data.tick_key_repeat();
                 data.poll_and_render();
                 data.sync_hardware_poll_timer();
-                let active = data.runtime.needs_frame() || data.held_key.is_some();
+                let active = data.runtime.needs_frame()
+                    || data.held_key.is_some()
+                    || data
+                        .runtime
+                        .inspect_state(|s| s.has_pending_slider_commits());
                 TimeoutAction::ToDuration(if active { ACTIVE_TICK } else { IDLE_POLL_TICK })
             },
         )

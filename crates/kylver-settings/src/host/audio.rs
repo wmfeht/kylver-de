@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: MIT
 
+use std::time::Duration;
+
 use kylver_services::pipewire::clamp_volume;
+
+pub(crate) const AUDIO_VOLUME_HOLDOFF: Duration = Duration::from_millis(1500);
 
 pub(super) enum DefaultDevice {
     Sink,
     Source,
 }
 
-pub(super) enum AudioTarget {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AudioTarget {
     Device(u32),
     Stream(u32),
 }
 
 impl AudioTarget {
-    pub(super) fn volume(&self, volume: f64) -> Result<f64, String> {
+    pub(crate) fn volume(&self, volume: f64) -> Result<f64, String> {
         if !volume.is_finite() {
             let message = match self {
                 Self::Device(_) => "Audio volume must be finite",

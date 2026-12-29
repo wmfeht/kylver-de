@@ -10,6 +10,8 @@ mod snapshots;
 mod theme_ops;
 mod trait_def;
 
+pub(crate) use audio::AUDIO_VOLUME_HOLDOFF;
+pub use audio::AudioTarget;
 pub use config_health::{ConfigFileKind, ConfigFileStatus, ConfigHealth};
 
 #[cfg(test)]

@@ -23,13 +23,9 @@ impl SettingsState {
     }
 
     pub fn set_theme_preset(&mut self, slug: &str, tx: &mut Tx) {
-        let prev_families = self.look.families.clone();
-        self.record_host_result(self.host.set_theme_preset(slug), None);
-        self.refresh_from_host();
-        if self.look.families != prev_families {
-            self.sync_font_families(tx);
-            self.pending_font_sync = false;
-        }
+        self.clear_slider_holds();
+        let slug = slug.to_owned();
+        self.apply_theme_mutation_tx(tx, None, move |host| host.set_theme_preset(&slug));
     }
 
     pub fn patch_theme(&mut self, patch: ThemeOverride) {
@@ -38,13 +34,7 @@ impl SettingsState {
     }
 
     pub fn patch_theme_tx(&mut self, patch: ThemeOverride, tx: &mut Tx) {
-        let prev_families = self.look.families.clone();
-        self.record_host_result(self.host.patch_theme(&patch), None);
-        self.refresh_from_host();
-        if self.look.families != prev_families {
-            self.sync_font_families(tx);
-            self.pending_font_sync = false;
-        }
+        self.apply_theme_mutation_tx(tx, None, move |host| host.patch_theme(&patch));
     }
 
     pub fn set_sans_font(&mut self, family: String, tx: &mut Tx) {
@@ -138,11 +128,23 @@ impl SettingsState {
     }
 
     pub fn reset_theme_overrides(&mut self, tx: &mut Tx) {
-        let prev_families = self.look.families.clone();
-        self.record_host_result(
-            self.host.reset_theme_overrides(),
+        self.clear_slider_holds();
+        self.apply_theme_mutation_tx(
+            tx,
             Some("Reset theme overrides to preset defaults".to_owned()),
+            |host| host.reset_theme_overrides(),
         );
+    }
+
+    fn apply_theme_mutation_tx(
+        &mut self,
+        tx: &mut Tx,
+        banner: Option<String>,
+        mutate: impl FnOnce(&dyn crate::host::KylverSettingsHost) -> Result<(), String>,
+    ) {
+        let prev_families = self.look.families.clone();
+        let result = mutate(self.host.as_ref());
+        self.record_host_result(result, banner);
         self.refresh_from_host();
         if self.look.families != prev_families {
             self.sync_font_families(tx);
