@@ -46,6 +46,9 @@ pub use indicators::{
     MIC_METER_SEGMENTS, battery_pill, level_meter_bar, readable_accent_ink, readable_body_ink,
     signal_badge,
 };
+pub(crate) use numeric::{
+    FrameState, KeyedNumberBox, KeyedStep, apply_keyed_step, keyed_number_box, style_number_frame,
+};
 pub use numeric::{NumberFieldState, SliderFieldState, SliderState};
 pub(crate) use reflow::reflow_outputs_after_resize;
 pub use rows::{RowSpec, group_card, option_row, section_heading, switch_row};
@@ -617,6 +620,7 @@ pub fn slider_field_el(
     reason = "reusable numeric stepper mirroring number_field_el with disabled support"
 )]
 pub fn keyed_number_stepper(
+    state: &SettingsState,
     look: &KylverLook,
     key: String,
     label: String,
@@ -626,8 +630,11 @@ pub fn keyed_number_stepper(
     disabled: bool,
     on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
 ) -> El {
-    numeric::KeyedNumber::new(FieldLabel::new(key, label), value, range, unit)
-        .stepper(look, disabled, on_change)
+    numeric::KeyedNumber::new(FieldLabel::new(key, label), value, range, unit).stepper(
+        numeric::KeyedHost { state, look },
+        disabled,
+        on_change,
+    )
 }
 
 #[must_use]
@@ -729,7 +736,11 @@ pub(crate) fn keyed_plain_slider(
         snap_mark,
         backdrop: spec.backdrop,
     };
-    field.slider(look, numeric::SliderInput { current, style }, on_change)
+    field.slider(
+        numeric::KeyedHost { state, look },
+        numeric::SliderInput { current, style },
+        on_change,
+    )
 }
 
 fn keyed_slider_with_mode(
@@ -743,7 +754,7 @@ fn keyed_slider_with_mode(
     let field = numeric::KeyedNumber::new(FieldLabel::new(key, label), value, range, unit);
     let current = resolved_slider_value(state, &field.key, field.clamped);
     field.slider(
-        look,
+        numeric::KeyedHost { state, look },
         numeric::SliderInput {
             current,
             style: numeric::SliderStyle::standard(look, commit_on_release),

@@ -38,7 +38,7 @@ pub(super) fn search_results_section(
         )));
     }
     if RECENT_FILES_META.matches(query) {
-        rows.push(Some(recent_files_row(look, cfg.max_recent)));
+        rows.push(Some(recent_files_row(state, look, cfg.max_recent)));
     }
     group_card(look, rows)
 }
@@ -91,8 +91,9 @@ fn menu_dimming_row(state: &SettingsState) -> El {
     option_row(look, MENU_DIM_META.row_spec(), slider)
 }
 
-fn recent_files_row(look: &KylverLook, max_recent: usize) -> El {
+fn recent_files_row(state: &SettingsState, look: &KylverLook, max_recent: usize) -> El {
     let ctrl = joined_stepper(
+        state,
         look,
         StepperSpec {
             key: "launcher-max-recent",
@@ -142,6 +143,7 @@ fn custom_inset_row(state: &SettingsState) -> El {
     let c = &look.kit.c;
     let cfg = &state.shell_config.launcher;
     let control = joined_stepper(
+        state,
         look,
         StepperSpec {
             key: "launcher-top-inset-px",

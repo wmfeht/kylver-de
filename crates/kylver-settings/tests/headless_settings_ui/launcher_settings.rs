@@ -101,6 +101,13 @@ fn pin_rects_disjoint_and_bounded(rt: &Panel, pin_id: &str, case: &ViewportCase)
     }
 }
 
+fn assert_custom_inset_readout(rt: &Panel, value: &str) {
+    assert!(
+        has_live_text(rt, value) && row_contains_text(rt, "launcher-top-inset-px-field", "px"),
+        "expected editable custom top inset value `{value}` with unit `px`"
+    );
+}
+
 fn assert_launcher_mockup_copy(rt: &Panel) {
     for expected in [
         "SEARCH RESULTS",
@@ -112,7 +119,6 @@ fn assert_launcher_mockup_copy(rt: &Panel) {
         "Use the bar height. Turn this off to edit your saved inset.",
         "Custom top inset",
         "Distance from the top of the screen (0\u{2013}120 px).",
-        "36 px",
         "Menu backdrop dimming",
         "PINNED ITEMS",
         "pins.toml",
@@ -120,6 +126,7 @@ fn assert_launcher_mockup_copy(rt: &Panel) {
     ] {
         assert!(has_live_text(rt, expected), "missing text `{expected}`");
     }
+    assert_custom_inset_readout(rt, "36");
 }
 
 fn assert_custom_inset_indented(rt: &Panel) {
@@ -225,7 +232,7 @@ fn assert_inset_preserved_across_auto_toggle(rt: &mut Panel) {
         rt.inspect_state(|s| s.shell_config.launcher.top_inset_px),
         36.0
     );
-    assert!(has_live_text(rt, "36 px"));
+    assert_custom_inset_readout(rt, "36");
 }
 
 fn set_roundness_and_step(rt: &mut Panel, roundness: f32) {

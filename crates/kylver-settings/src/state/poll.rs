@@ -41,6 +41,7 @@ impl SettingsState {
             || self.shell_controls_focused()
             || self.text_edits.values().any(|ed| ed.focused)
             || self.draft_edits.values().any(|ed| ed.focused)
+            || self.slider_fields.values().any(SliderFieldState::focused)
     }
 
     fn query_focused(&self) -> bool {
@@ -117,6 +118,42 @@ impl SettingsState {
         changed |= self.poll_layout(tx);
         changed |= self.poll_transparency(tx);
         changed |= self.poll_effects(tx);
+        changed |= self.poll_keyed_numbers(tx);
+        changed
+    }
+
+    fn poll_keyed_numbers(&mut self, tx: &mut Tx) -> bool {
+        if self.hardware_ops.slider_sync.pending_blurs.is_empty() {
+            return false;
+        }
+        let keys: Vec<String> = self
+            .hardware_ops
+            .slider_sync
+            .pending_blurs
+            .keys()
+            .cloned()
+            .collect();
+        let mut changed = false;
+        for key in keys {
+            let Some(sf) = self.slider_fields.get_mut(&key) else {
+                self.hardware_ops.slider_sync.pending_blurs.remove(&key);
+                continue;
+            };
+            let Some(moved) = sf.field.poll_blur() else {
+                continue;
+            };
+            changed = true;
+            let on_change = self.hardware_ops.slider_sync.pending_blurs.remove(&key);
+            if let Some(value) = moved {
+                self.hardware_ops.slider_sync.pending_commits.remove(&key);
+                if let Some(sf) = self.slider_fields.get_mut(&key) {
+                    sf.set_from_field(value);
+                }
+                if let Some(cb) = on_change {
+                    cb(self, value, tx);
+                }
+            }
+        }
         changed
     }
 

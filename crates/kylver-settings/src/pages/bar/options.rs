@@ -510,6 +510,7 @@ fn margin_row(state: &SettingsState, spec: MarginSpec) -> El {
         spec.meta.description
     };
     let ctrl = keyed_number_stepper(
+        state,
         look,
         spec.key.to_owned(),
         spec.meta.label.to_owned(),

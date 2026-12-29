@@ -1,12 +1,343 @@
 // SPDX-License-Identifier: MIT
 
+use std::rc::Rc;
+use std::time::Instant;
+
 use super::super::{DISABLED_OPACITY, compact_font};
-use super::{Field, NumberFieldState, SliderFieldState, takes_wheel};
-use crate::state::SettingsState;
+use super::{
+    Field, KeyOutcome, NumberFieldState, Range, SliderFieldState, SliderState, takes_wheel,
+};
+use crate::state::{KeyedNumberCommitFn, SettingsState};
 use kylver_kit::{IconName, KylverLook};
-use rune::{Align, Cursor, El, KeyEvent, Tx, WheelEvent, el, row, text, text_input};
+use rune::{Align, Cursor, El, KeyEvent, TextStyle, Tx, WheelEvent, el, row, text, text_input};
 
 const FIELD_HEIGHT: f32 = 32.0;
+
+fn unit_gap(look: &KylverLook, unit: &str) -> f32 {
+    if unit.starts_with(':') {
+        0.0
+    } else {
+        look.space.xxs
+    }
+}
+
+fn value_box_width(range: Range, font: TextStyle, min_width: f32, pad: f32) -> f32 {
+    let digits = [range.format(range.min()), range.format(range.max())]
+        .iter()
+        .map(|t| rune::text::advance(t, font))
+        .fold(0.0_f32, f32::max);
+    (digits.ceil() + pad).max(min_width)
+}
+
+fn key_mods_allowed(ev: &KeyEvent, allow_ctrl: bool) -> bool {
+    let m = ev.mods;
+    if m.shift || m.alt {
+        return false;
+    }
+    if m.logo || m.cmd {
+        return false;
+    }
+    !m.ctrl || allow_ctrl
+}
+
+#[derive(Clone, Copy)]
+struct ValueBoxPad {
+    box_width: f32,
+    pad_x: f32,
+}
+
+fn build_value_box(look: &KylverLook, st: &NumberFieldState, field: El, pad: ValueBoxPad) -> El {
+    let font = compact_font(look);
+    let mut value_box = row()
+        .min_w(pad.box_width)
+        .px(pad.pad_x)
+        .gap(unit_gap(look, st.unit()))
+        .center()
+        .child(field);
+    let unit = st.unit().trim_start();
+    if !unit.is_empty() {
+        value_box = value_box.child(
+            text(unit.to_owned())
+                .font(font)
+                .color(look.kit.c.text_muted)
+                .a11y_hidden(),
+        );
+    }
+    value_box
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FrameState {
+    pub disabled: bool,
+    pub focused: bool,
+    pub invalid: bool,
+}
+
+pub(crate) fn style_number_frame(look: &KylverLook, state: FrameState, frame: El) -> El {
+    let c = &look.kit.c;
+    let frame = frame.radius(look.round(8.0));
+    if state.disabled {
+        return frame
+            .fill(c.surface_disabled)
+            .border(1.0, c.border_disabled)
+            .layer_opacity(DISABLED_OPACITY);
+    }
+    let frame = frame.fill(look.fill.muted);
+    if state.invalid {
+        frame
+            .border(1.0, c.danger.fg)
+            .outline(2.0, -2.0, c.danger.fg)
+    } else if state.focused {
+        frame
+            .border(1.0, c.border_focus)
+            .outline(2.0, -2.0, c.border_focus)
+    } else {
+        frame.border(1.0, c.border_strong)
+    }
+}
+
+struct InputSpec {
+    input_key: String,
+    label: String,
+    min_width: f32,
+    disabled: bool,
+}
+
+fn make_text_input(look: &KylverLook, st: &NumberFieldState, spec: InputSpec) -> El {
+    let k = &look.kit;
+    let c = &k.c;
+    let font = compact_font(look);
+    let invalid = st.invalid && !spec.disabled;
+    let ink = if invalid && k.invalid_text {
+        c.danger.fg
+    } else {
+        c.text_base
+    };
+    let field = text_input(&st.edit, font)
+        .single_line()
+        .key(spec.input_key)
+        .label(spec.label)
+        .w(value_box_width(
+            st.range(),
+            font,
+            spec.min_width,
+            look.space.xs,
+        ))
+        .align(Align::Center)
+        .color(ink)
+        .caret(ink, k.selection())
+        .spellcheck(false)
+        .invalid(invalid);
+    if spec.disabled {
+        field.disabled(true)
+    } else {
+        field
+    }
+}
+
+pub(crate) struct KeyedNumberBox<'a> {
+    pub key: String,
+    pub label: String,
+    pub current: f64,
+    pub range: Range,
+    pub unit: &'a str,
+    pub box_width: f32,
+    pub height: f32,
+    pub pad_x: f32,
+    pub disabled: bool,
+    pub framed: bool,
+    pub is_slider: bool,
+    pub on_change: KeyedNumberCommitFn,
+}
+
+#[derive(Clone, Copy)]
+struct KeyedEntrySeed<'a> {
+    key: &'a str,
+    current: f64,
+    range: Range,
+    unit: &'a str,
+}
+
+fn ensure_keyed_entry<'a>(
+    s: &'a mut SettingsState,
+    seed: KeyedEntrySeed<'_>,
+) -> &'a mut SliderFieldState {
+    let now = Instant::now();
+    let entry = s
+        .slider_fields
+        .entry(seed.key.to_owned())
+        .or_insert_with(|| SliderFieldState::new(seed.current, seed.range, seed.unit));
+    if !entry.field.edit.focused && !entry.is_drag_or_hold_active(now) {
+        if entry.field.range() != seed.range || entry.field.unit() != seed.unit {
+            *entry = SliderFieldState::new(seed.current, seed.range, seed.unit);
+        } else if (entry.field.value() - seed.current).abs() > super::EPSILON {
+            entry.slider = SliderState::new(seed.current, seed.range);
+            entry.field.set_value(seed.current);
+        }
+    }
+    entry
+}
+
+struct KeyedKeyCtx<'a> {
+    key: &'a str,
+    is_slider: bool,
+    on_change: &'a KeyedNumberCommitFn,
+}
+
+fn handle_keyed_input_key(
+    s: &mut SettingsState,
+    ctx: KeyedKeyCtx<'_>,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+) -> bool {
+    if !key_mods_allowed(ev, true) {
+        return false;
+    }
+    let Some(entry) = s.slider_fields.get_mut(ctx.key) else {
+        return false;
+    };
+    match entry.field.handle_key(ev) {
+        KeyOutcome::Unhandled => false,
+        KeyOutcome::Cancel => {
+            entry.field.cancel_edit();
+            s.hardware_ops.slider_sync.pending_blurs.remove(ctx.key);
+            tx.blur();
+            true
+        }
+        KeyOutcome::Handled(moved) => {
+            if let Some(v) = moved {
+                if ctx.is_slider {
+                    s.hardware_ops.slider_sync.pending_commits.remove(ctx.key);
+                    entry.set_from_field(v);
+                }
+                (ctx.on_change)(s, v, tx);
+            }
+            true
+        }
+    }
+}
+
+pub(crate) struct KeyedStep<'a> {
+    pub key: &'a str,
+    pub delta: i32,
+    pub fallback_val: f64,
+    pub on_change: &'a KeyedNumberCommitFn,
+}
+
+pub(crate) fn apply_keyed_step(s: &mut SettingsState, step: KeyedStep<'_>, tx: &mut Tx) {
+    s.hardware_ops.slider_sync.pending_commits.remove(step.key);
+    s.hardware_ops.slider_sync.pending_blurs.remove(step.key);
+    let next = match s.slider_fields.get_mut(step.key) {
+        Some(sf) if sf.field.edit.focused => {
+            let Some(v) = sf.field.step(step.delta) else {
+                return;
+            };
+            v
+        }
+        Some(sf) => {
+            sf.field.set_value(step.fallback_val);
+            step.fallback_val
+        }
+        None => step.fallback_val,
+    };
+    (step.on_change)(s, next, tx);
+}
+
+pub(crate) fn keyed_number_box(
+    state: &SettingsState,
+    look: &KylverLook,
+    spec: KeyedNumberBox<'_>,
+) -> El {
+    let fallback = NumberFieldState::new(spec.current, spec.range).suffix(spec.unit);
+    let st = match state.slider_fields.get(&spec.key) {
+        Some(sf) if sf.field.edit.focused && !spec.disabled => &sf.field,
+        _ => &fallback,
+    };
+    let frame_state = FrameState {
+        disabled: spec.disabled,
+        focused: st.edit.focused && !spec.disabled,
+        invalid: st.invalid && !spec.disabled,
+    };
+    let mut field = make_text_input(
+        look,
+        st,
+        InputSpec {
+            input_key: format!("{}-field-input", spec.key),
+            label: spec.label.clone(),
+            min_width: 30.0,
+            disabled: spec.disabled,
+        },
+    );
+    if !spec.disabled {
+        field = attach_keyed_handlers(field, &spec);
+    }
+    let inner = build_value_box(
+        look,
+        st,
+        field,
+        ValueBoxPad {
+            box_width: spec.box_width,
+            pad_x: spec.pad_x,
+        },
+    )
+    .key(format!("{}-field", spec.key))
+    .role("textbox")
+    .h(spec.height);
+    if spec.framed {
+        style_number_frame(look, frame_state, inner)
+    } else {
+        inner
+    }
+}
+
+fn attach_keyed_handlers(field: El, spec: &KeyedNumberBox<'_>) -> El {
+    let key_edit = spec.key.clone();
+    let key_change = spec.key.clone();
+    let key_press = spec.key.clone();
+    let unit = spec.unit.to_owned();
+    let unit_change = unit.clone();
+    let cb_edit = Rc::clone(&spec.on_change);
+    let cb_change = Rc::clone(&spec.on_change);
+    let cb_key = Rc::clone(&spec.on_change);
+    let (current, range, is_slider) = (spec.current, spec.range, spec.is_slider);
+    field
+        .on_edit(move |s: &mut SettingsState| {
+            s.hardware_ops
+                .slider_sync
+                .pending_blurs
+                .insert(key_edit.clone(), Rc::clone(&cb_edit));
+            let seed = KeyedEntrySeed {
+                key: &key_edit,
+                current,
+                range,
+                unit: &unit,
+            };
+            &mut ensure_keyed_entry(s, seed).field.edit
+        })
+        .on_input_change(move |s: &mut SettingsState, _: &mut Tx| {
+            s.hardware_ops
+                .slider_sync
+                .pending_blurs
+                .insert(key_change.clone(), Rc::clone(&cb_change));
+            let seed = KeyedEntrySeed {
+                key: &key_change,
+                current,
+                range,
+                unit: &unit_change,
+            };
+            let entry = ensure_keyed_entry(s, seed);
+            entry.field.edited();
+            entry.field.mark_seen();
+        })
+        .on_input_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+            let ctx = KeyedKeyCtx {
+                key: &key_press,
+                is_slider,
+                on_change: &cb_key,
+            };
+            handle_keyed_input_key(s, ctx, ev, tx)
+        })
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Binding {
@@ -23,14 +354,7 @@ impl Binding {
     }
 
     fn accepts(self, ev: &KeyEvent) -> bool {
-        let m = ev.mods;
-        if m.shift || m.alt {
-            return false;
-        }
-        if m.logo || m.cmd {
-            return false;
-        }
-        !m.ctrl || matches!(self, Self::Standalone(_))
+        key_mods_allowed(ev, matches!(self, Self::Standalone(_)))
     }
 
     fn sync_slider(self, s: &mut SettingsState, key: &str, value: f64) {
@@ -71,14 +395,21 @@ impl NumberInput {
         if !self.binding.accepts(ev) {
             return false;
         }
-        let Some(moved) = self.binding.field(s).handle_key(ev) else {
-            return false;
-        };
-        if let Some(v) = moved {
-            self.binding.sync_slider(s, self.key, v);
-            (self.on_change)(s, v, tx);
+        match self.binding.field(s).handle_key(ev) {
+            KeyOutcome::Unhandled => false,
+            KeyOutcome::Cancel => {
+                self.binding.field(s).cancel_edit();
+                tx.blur();
+                true
+            }
+            KeyOutcome::Handled(moved) => {
+                if let Some(v) = moved {
+                    self.binding.sync_slider(s, self.key, v);
+                    (self.on_change)(s, v, tx);
+                }
+                true
+            }
         }
-        true
     }
 
     fn value_box(self, look: &KylverLook, st: &NumberFieldState) -> El {
@@ -93,58 +424,37 @@ impl NumberInput {
             Binding::Standalone(_) => (format!("{key}-input"), 32.0, 42.0),
             Binding::Paired(_) => (format!("{key}-field-input"), 30.0, 40.0),
         };
-        let k = &look.kit;
-        let c = &k.c;
-        let range = st.range();
-        let font = compact_font(look);
-        let invalid = st.invalid && !disabled;
-        let ink = if invalid && k.invalid_text {
-            c.danger.fg
-        } else {
-            c.text_base
-        };
-        let digits = [range.format(range.min()), range.format(range.max())]
-            .iter()
-            .map(|t| rune::text::advance(t, font))
-            .fold(0.0_f32, f32::max);
-
-        let mut field = text_input(&st.edit, font)
-            .single_line()
-            .key(input_key)
-            .label(label.to_owned())
-            .w((digits.ceil() + look.space.xs).max(min_width))
-            .align(Align::Center)
-            .color(ink)
-            .caret(ink, k.selection())
-            .spellcheck(false)
-            .invalid(invalid);
-
-        if disabled {
-            field = field.disabled(true);
-        } else {
+        let mut field = make_text_input(
+            look,
+            st,
+            InputSpec {
+                input_key,
+                label: label.to_owned(),
+                min_width,
+                disabled,
+            },
+        );
+        if !disabled {
             field = field
                 .on_edit(move |s: &mut SettingsState| &mut binding.field(s).edit)
-                .on_input_change(move |s: &mut SettingsState, _: &mut Tx| binding.field(s).edited())
+                .on_input_change(move |s: &mut SettingsState, _: &mut Tx| {
+                    let f = binding.field(s);
+                    f.edited();
+                    f.mark_seen();
+                })
                 .on_input_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
                     self.handle_key(s, ev, tx)
                 });
         }
-        let mut value_box = row()
-            .min_w(box_width)
-            .px(look.space.sm)
-            .gap(look.space.xxs)
-            .center()
-            .child(field);
-        if !st.unit().is_empty() {
-            value_box = value_box.child(
-                text(st.unit().to_owned())
-                    .font(font)
-                    .color(c.text_muted)
-                    .a11y_hidden(),
-            );
-        }
-
-        value_box
+        build_value_box(
+            look,
+            st,
+            field,
+            ValueBoxPad {
+                box_width,
+                pad_x: look.space.sm,
+            },
+        )
     }
 
     fn stepper(self, look: &KylverLook, up: bool, at_end: bool) -> El {
@@ -195,30 +505,15 @@ impl NumberInput {
         } else {
             frame.child(value_box)
         };
-        self.style_frame(look, st, frame)
-    }
-
-    fn style_frame(self, look: &KylverLook, st: &NumberFieldState, frame: El) -> El {
-        let c = &look.kit.c;
-        let frame = frame.radius(look.round(8.0));
-        if self.disabled {
-            return frame
-                .fill(c.surface_disabled)
-                .border(1.0, c.border_disabled)
-                .layer_opacity(DISABLED_OPACITY);
-        }
-        let frame = frame.fill(look.fill.muted);
-        if st.invalid {
-            frame
-                .border(1.0, c.danger.fg)
-                .outline(2.0, -2.0, c.danger.fg)
-        } else if st.edit.focused {
-            frame
-                .border(1.0, c.border_focus)
-                .outline(2.0, -2.0, c.border_focus)
-        } else {
-            frame.border(1.0, c.border_strong)
-        }
+        style_number_frame(
+            look,
+            FrameState {
+                disabled: self.disabled,
+                focused: st.edit.focused,
+                invalid: st.invalid,
+            },
+            frame,
+        )
     }
 }
 

@@ -303,6 +303,7 @@ fn stepper_field_row(
     on_change: impl Fn(&mut SettingsState, f32) + 'static,
 ) -> El {
     let control = keyed_number_stepper(
+        ctx.state,
         ctx.look(),
         spec.key,
         spec.a11y_label.to_owned(),

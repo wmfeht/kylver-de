@@ -345,6 +345,7 @@ impl FieldRow<'_> {
             )
         } else {
             keyed_number_stepper(
+                self.state,
                 self.look,
                 id,
                 label,

@@ -11,11 +11,23 @@ mod drag;
 mod input;
 mod keyed;
 mod keyed_slider;
+#[cfg(test)]
+mod keyed_tests;
+mod keyed_track;
 mod slider;
 
 pub(crate) use drag::{DragDispatch, DragEventInput, EffectiveValueQuery, SliderDragTracker};
-pub(super) use keyed::{KeyedNumber, SliderInput, SliderStyle};
+pub(crate) use input::{
+    FrameState, KeyedNumberBox, KeyedStep, apply_keyed_step, keyed_number_box, style_number_frame,
+};
+pub(super) use keyed::{KeyedHost, KeyedNumber, SliderInput, SliderStyle};
 pub(super) use slider::slider_row;
+
+pub(super) enum KeyOutcome {
+    Unhandled,
+    Cancel,
+    Handled(Option<f64>),
+}
 
 pub(super) struct Field<T> {
     key: &'static str,
@@ -141,20 +153,23 @@ impl NumberFieldState {
         self.value >= self.range.max() - EPSILON
     }
 
-    // Outer None means unhandled; a handled key need not change the value.
-    fn handle_key(&mut self, ev: &KeyEvent) -> Option<Option<f64>> {
+    fn handle_key(&mut self, ev: &KeyEvent) -> KeyOutcome {
         let page = self.range().page_steps();
         if ev.mods.ctrl {
-            return self.limit_key(&ev.key);
+            return match self.limit_key(&ev.key) {
+                Some(moved) => KeyOutcome::Handled(moved),
+                None => KeyOutcome::Unhandled,
+            };
         }
-        Some(match ev.key {
-            Key::Enter => self.commit_text(),
-            Key::Up => self.step(1),
-            Key::Down => self.step(-1),
-            Key::PageUp => self.step(page),
-            Key::PageDown => self.step(-page),
-            _ => return None,
-        })
+        match ev.key {
+            Key::Enter => KeyOutcome::Handled(self.commit_text()),
+            Key::Escape => KeyOutcome::Cancel,
+            Key::Up => KeyOutcome::Handled(self.step(1)),
+            Key::Down => KeyOutcome::Handled(self.step(-1)),
+            Key::PageUp => KeyOutcome::Handled(self.step(page)),
+            Key::PageDown => KeyOutcome::Handled(self.step(-page)),
+            _ => KeyOutcome::Unhandled,
+        }
     }
 
     fn limit_key(&mut self, key: &Key) -> Option<Option<f64>> {
@@ -214,6 +229,19 @@ impl NumberFieldState {
         if !self.edit.focused {
             self.set_value(value);
         }
+    }
+
+    pub(crate) const fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.seen = false;
+        self.show_value();
+    }
+
+    pub(super) fn mark_seen(&mut self) {
+        self.seen = true;
     }
 
     pub fn edited(&mut self) {

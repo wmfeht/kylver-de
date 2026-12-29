@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: MIT
 
-use super::super::{
-    DISABLED_OPACITY, card_surface, compact_font, control_border, icon_button, mix_srgb,
-    panel_border,
-};
+use super::super::{DISABLED_OPACITY, compact_font, icon_button};
+use super::keyed_number_box;
 use super::keyed_slider::KeyedSlider;
-use super::{EPSILON, KNOB, Range, SLIDER_WIDTH};
-use crate::state::SettingsState;
+use super::keyed_track::{plain_slider_track, slider_track};
+use super::{EPSILON, KeyedNumberBox, KeyedStep, Range, SLIDER_WIDTH, apply_keyed_step};
+use crate::state::{KeyedNumberCommitFn, SettingsState};
 use kylver_kit::{IconName, KylverLook};
 use rune::{Cursor, El, Tx, el, row, text};
 use std::rc::Rc;
 
-const PLAIN_KNOB: f32 = 14.0;
-const PLAIN_TRACK_HEIGHT: f32 = 4.0;
+#[derive(Clone, Copy)]
+pub(in crate::controls) struct KeyedHost<'a> {
+    pub state: &'a SettingsState,
+    pub look: &'a KylverLook,
+}
 
 #[derive(Clone, Copy)]
 pub(in crate::controls) struct SliderStyle {
@@ -82,72 +84,38 @@ impl<'a> KeyedNumber<'a> {
 
     pub(in crate::controls) fn stepper(
         self,
-        look: &KylverLook,
+        host: KeyedHost<'_>,
         disabled: bool,
         on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
     ) -> El {
-        let Self {
-            key,
-            label,
-            clamped,
-            range,
-            unit,
-        } = self;
-        let kit = &look.kit;
-        let c = &kit.c;
-        let can_dec = !disabled && clamped > range.min() + EPSILON;
-        let can_inc = !disabled && clamped < range.max() - EPSILON;
-        let on_change = Rc::new(on_change);
-        let on_dec = Rc::clone(&on_change);
-        let on_inc = Rc::clone(&on_change);
-
-        let dec_val = range.stepped(clamped, -1);
-        let inc_val = range.stepped(clamped, 1);
-
-        let display = readout(range, clamped, unit);
-
-        let dec_btn = icon_button(
-            look,
-            format!("{key}-dec"),
-            format!("Decrease {label}"),
-            IconName::Minus,
-            !can_dec,
-            move |s, tx| on_dec(s, dec_val, tx),
+        let on_change: KeyedNumberCommitFn = Rc::new(on_change);
+        let (dec_btn, inc_btn) = self.stepper_buttons(host.look, disabled, &on_change);
+        let value_box = keyed_number_box(
+            host.state,
+            host.look,
+            KeyedNumberBox {
+                key: self.key.clone(),
+                label: self.label,
+                current: self.clamped,
+                range: self.range,
+                unit: self.unit,
+                box_width: 64.0,
+                height: 30.0,
+                pad_x: 8.0,
+                disabled,
+                framed: true,
+                is_slider: false,
+                on_change,
+            },
         );
-        let inc_btn = icon_button(
-            look,
-            format!("{key}-inc"),
-            format!("Increase {label}"),
-            IconName::Plus,
-            !can_inc,
-            move |s, tx| on_inc(s, inc_val, tx),
-        );
-
-        let (readout_fill, readout_border, readout_ink) = if disabled {
-            (c.surface_disabled, c.border_disabled, c.text_muted)
-        } else {
-            (look.fill.muted, control_border(look), c.text_base)
-        };
-
         let control = row()
-            .key(format!("{key}-stepper"))
+            .key(format!("{}-stepper", self.key))
             .disabled(disabled)
             .gap(6.0)
             .items_center()
             .child(dec_btn)
-            .child(
-                row()
-                    .min_w(64.0)
-                    .h(30.0)
-                    .px(8.0)
-                    .center()
-                    .radius(look.round(8.0))
-                    .fill(readout_fill)
-                    .border(1.0, readout_border)
-                    .child(text(display).font(compact_font(look)).color(readout_ink)),
-            )
+            .child(value_box)
             .child(inc_btn);
-
         if disabled {
             control.layer_opacity(DISABLED_OPACITY)
         } else {
@@ -155,184 +123,139 @@ impl<'a> KeyedNumber<'a> {
         }
     }
 
+    fn stepper_buttons(
+        &self,
+        look: &KylverLook,
+        disabled: bool,
+        on_change: &KeyedNumberCommitFn,
+    ) -> (El, El) {
+        let can_dec = !disabled && self.clamped > self.range.min() + EPSILON;
+        let can_inc = !disabled && self.clamped < self.range.max() - EPSILON;
+        let dec = self.step_btn(look, (-1, !can_dec), on_change);
+        let inc = self.step_btn(look, (1, !can_inc), on_change);
+        (dec, inc)
+    }
+
+    fn step_btn(
+        &self,
+        look: &KylverLook,
+        (delta, disabled): (i32, bool),
+        on_change: &KeyedNumberCommitFn,
+    ) -> El {
+        let (suffix, verb, icon) = if delta < 0 {
+            ("dec", "Decrease", IconName::Minus)
+        } else {
+            ("inc", "Increase", IconName::Plus)
+        };
+        let key = self.key.clone();
+        let fallback_val = self.range.stepped(self.clamped, delta);
+        let cb = Rc::clone(on_change);
+        icon_button(
+            look,
+            format!("{}-{suffix}", self.key),
+            format!("{verb} {}", self.label),
+            icon,
+            disabled,
+            move |s, tx| {
+                let step = KeyedStep {
+                    key: &key,
+                    delta,
+                    fallback_val,
+                    on_change: &cb,
+                };
+                apply_keyed_step(s, step, tx);
+            },
+        )
+    }
+
     pub(in crate::controls) fn slider(
         self,
-        look: &KylverLook,
+        host: KeyedHost<'_>,
         input: SliderInput,
         on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
     ) -> El {
-        let SliderInput { current, style } = input;
-        let Self {
-            key,
-            label,
-            clamped,
-            range,
-            unit,
-        } = self;
-        let kit = &look.kit;
-        let c = &kit.c;
-        let frac = range.fraction(current) as f32;
-        let track_w = style.track_width;
-        let slider = el()
-            .key(format!("{key}-slider"))
-            .role("slider")
-            .label(label)
-            .a11y_value(readout(range, current, unit))
-            .range_value(current, range.min(), range.max())
-            .range_step(range.step())
-            .size(track_w, 24.0)
-            .cursor(Cursor::Pointer)
-            .focusable(true)
-            .focus_ring(2.0, 2.0, c.border_focus);
-        let slider = KeyedSlider {
-            key,
-            unit: unit.to_owned(),
-            range,
-            clamped,
-            snap_mark: style.snap_mark,
-        }
-        .attach(slider, style.commit_on_release, on_change);
-        let slider = if style.plain {
-            plain_slider_track(slider, look, frac, style)
-        } else {
-            slider_track(slider, look, frac)
-        };
-        let readout_el = slider_readout_el(look, readout(range, current, unit), style);
-
+        let on_change: KeyedNumberCommitFn = Rc::new(on_change);
+        let slider = self.slider_track_el(host.look, input, &on_change);
+        let gap = input.style.gap;
+        let readout_el = self.slider_readout(host, input, on_change);
         row()
-            .gap(style.gap)
+            .gap(gap)
             .items_center()
             .child(slider)
             .child(readout_el)
     }
-}
 
-fn slider_readout_el(look: &KylverLook, readout_text: String, style: SliderStyle) -> El {
-    let c = &look.kit.c;
-    let label = text(readout_text)
-        .font(compact_font(look))
-        .color(c.text_base);
-    if style.plain {
-        row()
-            .w(style.readout_width)
-            .justify_end()
-            .items_center()
-            .child(label)
-    } else {
-        row()
-            .min_w(style.readout_width)
-            .h(30.0)
-            .px(8.0)
-            .center()
-            .radius(look.round(8.0))
-            .fill(look.fill.muted)
-            .border(1.0, control_border(look))
-            .child(label)
-    }
-}
-
-fn slider_track(slider: El, look: &KylverLook, frac: f32) -> El {
-    let c = &look.kit.c;
-    let knob = KNOB;
-    let track_h = 4.0_f32;
-    let track_w = SLIDER_WIDTH;
-    let fill_w = (frac * (track_w - knob) + knob / 2.0).clamp(0.0, track_w);
-    let knob_x = frac * (track_w - knob);
-
-    slider
-        .child(
-            el().absolute(0.0, (24.0 - track_h) / 2.0)
-                .size(track_w, track_h)
-                .radius(track_h / 2.0)
-                .fill(look.fill.muted)
-                .border(1.0, panel_border(look))
-                .a11y_hidden(),
-        )
-        .child(
-            el().absolute(0.0, (24.0 - track_h) / 2.0)
-                .size(fill_w, track_h)
-                .radius(track_h / 2.0)
-                .fill(c.bg_accent)
-                .a11y_hidden(),
-        )
-        .child(
-            el().absolute(knob_x, (24.0 - knob) / 2.0)
-                .size(knob, knob)
-                .radius(knob / 2.0)
-                .fill(c.bg_accent)
-                .border(1.5, c.bg_base)
-                .a11y_hidden(),
-        )
-}
-
-fn slider_unfilled_track_color(look: &KylverLook, backdrop: Option<rune::Color>) -> rune::Color {
-    let base_bg = look.transparency.opaque(look.kit.c.bg_base);
-    let card = super::super::composite_srgb_over(card_surface(look), base_bg);
-    let surface = backdrop.map_or(card, |b| super::super::composite_srgb_over(b, card));
-    let toward = if super::super::linear_luminance(surface) < 0.5 {
-        rune::Color::WHITE
-    } else {
-        rune::Color::BLACK
-    };
-    let start = mix_srgb(surface, look.kit.c.text_muted, 0.45);
-    for step in 0..=20 {
-        let candidate = mix_srgb(start, toward, (step as f32) * 0.05);
-        if super::super::linear_contrast_ratio(candidate, surface) >= 3.25 {
-            return candidate;
+    fn slider_track_el(
+        &self,
+        look: &KylverLook,
+        input: SliderInput,
+        on_change: &KeyedNumberCommitFn,
+    ) -> El {
+        let SliderInput { current, style } = input;
+        let frac = self.range.fraction(current) as f32;
+        let base = el()
+            .key(format!("{}-slider", self.key))
+            .role("slider")
+            .label(self.label.clone())
+            .a11y_value(readout(self.range, current, self.unit))
+            .range_value(current, self.range.min(), self.range.max())
+            .range_step(self.range.step())
+            .size(style.track_width, 24.0)
+            .cursor(Cursor::Pointer)
+            .focusable(true)
+            .focus_ring(2.0, 2.0, look.kit.c.border_focus);
+        let attached = KeyedSlider {
+            key: self.key.clone(),
+            unit: self.unit.to_owned(),
+            range: self.range,
+            clamped: self.clamped,
+            snap_mark: style.snap_mark,
+        }
+        .attach(base, style.commit_on_release, Rc::clone(on_change));
+        if style.plain {
+            plain_slider_track(attached, look, frac, style)
+        } else {
+            slider_track(attached, look, frac)
         }
     }
-    look.kit.c.text_muted
-}
 
-fn plain_slider_track(slider: El, look: &KylverLook, frac: f32, style: SliderStyle) -> El {
-    let c = &look.kit.c;
-    let track_w = style.track_width;
-    let knob = PLAIN_KNOB;
-    let track_h = PLAIN_TRACK_HEIGHT;
-    let track_radius = look.round(999.0).min(track_h / 2.0);
-    let knob_radius = look.round(999.0).min(knob / 2.0);
-    let fill_w = (frac * (track_w - knob) + knob / 2.0).clamp(0.0, track_w);
-    let knob_x = frac * (track_w - knob);
-    let track_fill = slider_unfilled_track_color(look, style.backdrop);
-    let mark_color = c.text_strong;
-
-    let mut out = slider
-        .child(
-            el().key("track")
-                .absolute(0.0, (24.0 - track_h) / 2.0)
-                .size(track_w, track_h)
-                .radius(track_radius)
-                .fill(track_fill)
-                .a11y_hidden(),
+    fn slider_readout(
+        self,
+        host: KeyedHost<'_>,
+        input: SliderInput,
+        on_change: KeyedNumberCommitFn,
+    ) -> El {
+        let SliderInput { current, style } = input;
+        if style.plain {
+            return row()
+                .w(style.readout_width)
+                .justify_end()
+                .items_center()
+                .child(
+                    text(readout(self.range, current, self.unit))
+                        .font(compact_font(host.look))
+                        .color(host.look.kit.c.text_base),
+                );
+        }
+        keyed_number_box(
+            host.state,
+            host.look,
+            KeyedNumberBox {
+                key: self.key,
+                label: self.label,
+                current,
+                range: self.range,
+                unit: self.unit,
+                box_width: style.readout_width,
+                height: 30.0,
+                pad_x: 8.0,
+                disabled: false,
+                framed: true,
+                is_slider: true,
+                on_change,
+            },
         )
-        .child(
-            el().key("fill")
-                .absolute(0.0, (24.0 - track_h) / 2.0)
-                .size(fill_w, track_h)
-                .radius(track_radius)
-                .fill(c.bg_accent)
-                .a11y_hidden(),
-        );
-    if let Some(mf) = style.mark_frac {
-        let mark_x = (mf * (track_w - knob) + knob / 2.0 - 1.0).clamp(0.0, track_w - 2.0);
-        // Below the thumb's travel so the nominal mark stays visible at 100%.
-        out = out.child(
-            el().key("mark-nominal")
-                .absolute(mark_x, 20.0)
-                .size(2.0, 4.0)
-                .radius(look.round(1.0).min(1.0))
-                .fill(mark_color)
-                .a11y_hidden(),
-        );
     }
-    out.child(
-        el().key("thumb")
-            .absolute(knob_x, (24.0 - knob) / 2.0)
-            .size(knob, knob)
-            .radius(knob_radius)
-            .fill(c.text_strong)
-            .a11y_hidden(),
-    )
 }
 
 #[cfg(test)]

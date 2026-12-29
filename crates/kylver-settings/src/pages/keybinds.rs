@@ -640,6 +640,7 @@ fn resize_step_row(state: &SettingsState) -> El {
     let look = &state.look;
     let overridden = state.resize_step_px != DEFAULT_RESIZE_STEP_PX;
     let stepper = keyed_number_stepper(
+        state,
         look,
         "keybinds-resize-step".to_owned(),
         "Window resize step".to_owned(),
