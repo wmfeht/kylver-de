@@ -16,6 +16,7 @@ mod brightness;
 mod compositor;
 mod config;
 mod launcher;
+mod launcher_cold_start;
 mod reload;
 mod session;
 mod sync_tone;

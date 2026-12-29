@@ -246,3 +246,78 @@ return Sync
     assert!(!repaired.auto_sync_on_change);
     assert!(hub.sync().config_error().is_none());
 }
+
+#[test]
+fn service_hub_watches_sync_plugin_created_in_new_subdir_after_cold_start() {
+    let tmp = TempDir::new().expect("tempdir");
+    let paths = crate::ServicePaths::in_dir(tmp.path());
+    let sync_cfg_path = paths.sync_config.clone().expect("sync_config");
+    SyncConfig {
+        debounce_ms: MIN_SYNC_DEBOUNCE_MS,
+        ..SyncConfig::default()
+    }
+    .save_to_path(&sync_cfg_path)
+    .expect("save sync.toml");
+
+    let hub = crate::ServiceHub::with_paths(paths);
+    assert!(hub.sync().status_snapshot().targets.is_empty());
+    hub.start_background_watchers();
+
+    let plugin_dir = tmp.path().join("config/kylver/sync/kylver.late");
+    fs::create_dir_all(&plugin_dir).expect("create new plugin subdir");
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    fs::write(
+        plugin_dir.join("manifest.toml"),
+        r#"
+id = "kylver.late"
+name = "Late Target"
+version = "0.1.0"
+kind = "sync"
+entry = "sync.luau"
+category = "desktop"
+default_mode = "always"
+
+[permissions]
+writes = ["$XDG_CONFIG_HOME/late/out.txt"]
+"#,
+    )
+    .expect("write manifest");
+    fs::write(
+        plugin_dir.join("sync.luau"),
+        r#"
+local Sync = {}
+function Sync.reduce(ctx)
+    return {
+        ops = {
+            { kind = "write", path = "$XDG_CONFIG_HOME/late/out.txt", content = "ok\n" },
+        },
+    }
+end
+return Sync
+"#,
+    )
+    .expect("write script");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !hub
+        .sync()
+        .status_snapshot()
+        .targets
+        .iter()
+        .any(|t| t.id == "kylver.late")
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    hub.stop();
+    assert!(
+        hub.sync()
+            .status_snapshot()
+            .targets
+            .iter()
+            .any(|t| t.id == "kylver.late"),
+        "sync plugin written into subdir created after startup must be discovered without manual reload"
+    );
+}

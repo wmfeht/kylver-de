@@ -9,6 +9,7 @@ use super::{
     CaptureServiceSnapshot, OwnedRuntime, ServiceHub, ServiceHubInner, ServicePaths, ServiceSlice,
     ShellSnapshot, SliceRevisions,
 };
+use crate::launcher::{AppOverrideStore, LoadFromParams, PinStore};
 use crate::{
     BluetoothService, ClipboardHistoryPaths, ClipboardHistoryService, ClockSnapshot,
     CommandHistoryStore, DEFAULT_ICON_CACHE_CAPACITY, Fcitx5Service, HostDetectEnv,
@@ -326,15 +327,26 @@ impl ServicePaths {
             .launcher_history
             .clone()
             .map_or_else(LauncherHistoryStore::in_memory, LauncherHistoryStore::open);
-        let launcher = LauncherSnapshot::load_from_with_themes(
-            &self.app_dirs,
-            self.pins.as_deref(),
-            self.recent_xbel.as_deref(),
-            config.launcher.max_recent,
-            compositor.open_windows(),
-            Some(icon_cache),
-            &theme_names,
-        )
+        let pins = self
+            .pins
+            .as_deref()
+            .map(PinStore::load_or_default)
+            .unwrap_or_default();
+        let app_overrides = self
+            .app_overrides
+            .as_deref()
+            .map(AppOverrideStore::load_or_default)
+            .unwrap_or_default();
+        let launcher = LauncherSnapshot::load_from_with_loaded_pins(LoadFromParams {
+            app_dirs: &self.app_dirs,
+            pins: Some(pins),
+            app_overrides: Some(app_overrides),
+            recent_xbel_path: self.recent_xbel.as_deref(),
+            max_recent: config.launcher.max_recent,
+            windows: compositor.open_windows(),
+            icon_cache: Some(icon_cache),
+            theme_names: &theme_names,
+        })
         .with_theme_palettes(theme_palettes)
         .with_command_runner_data(command_history, path_executables)
         .with_launcher_history(launcher_history);

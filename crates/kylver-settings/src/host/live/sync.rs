@@ -35,22 +35,44 @@ pub(in crate::host) fn sync_plugin_descriptors(
     refresh_offline_default_tone(host);
     let mut descriptors = host.sync_service.plugin_descriptors();
     if let Some(snapshot) = shell_sync_status(host) {
-        for desc in &mut descriptors {
-            if let Some(live) = snapshot.targets.iter().find(|t| t.id == desc.id) {
-                desc.mode = live.mode;
-                desc.tone_override = live.tone_override;
-                desc.effective_tone = live.effective_tone;
-                desc.detected = live.detected;
-                desc.active = live.active;
-                desc.status = live.status;
-                desc.last_run_unix = live.last_run_unix;
-                desc.last_error.clone_from(&live.last_error);
-                desc.conflict_paths.clone_from(&live.conflict_paths);
-                desc.owned_file_count = live.owned_file_count;
-            }
+        if has_missing_sync_target(&descriptors, &snapshot) {
+            host.sync_service.reload_plugins();
+            descriptors = host.sync_service.plugin_descriptors();
         }
+        merge_shell_sync_status(&mut descriptors, &snapshot);
     }
     descriptors
+}
+
+fn has_missing_sync_target(
+    descriptors: &[SyncPluginDescriptor],
+    snapshot: &SyncStatusSnapshot,
+) -> bool {
+    snapshot
+        .targets
+        .iter()
+        .any(|live| !descriptors.iter().any(|d| d.id == live.id))
+}
+
+fn merge_shell_sync_status(
+    descriptors: &mut [SyncPluginDescriptor],
+    snapshot: &SyncStatusSnapshot,
+) {
+    for desc in descriptors {
+        let Some(live) = snapshot.targets.iter().find(|t| t.id == desc.id) else {
+            continue;
+        };
+        desc.mode = live.mode;
+        desc.tone_override = live.tone_override;
+        desc.effective_tone = live.effective_tone;
+        desc.detected = live.detected;
+        desc.active = live.active;
+        desc.status = live.status;
+        desc.last_run_unix = live.last_run_unix;
+        desc.last_error.clone_from(&live.last_error);
+        desc.conflict_paths.clone_from(&live.conflict_paths);
+        desc.owned_file_count = live.owned_file_count;
+    }
 }
 
 pub(in crate::host) fn sync_set_enabled(host: &LiveSettingsHost, enabled: bool) -> HostResult {

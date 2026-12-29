@@ -20,6 +20,7 @@ pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
 pub struct WatchTarget {
     pub path: PathBuf,
     pub is_dir: bool,
+    watch_children: bool,
 }
 
 impl WatchTarget {
@@ -28,6 +29,7 @@ impl WatchTarget {
         Self {
             path: path.into(),
             is_dir: false,
+            watch_children: false,
         }
     }
 
@@ -36,6 +38,16 @@ impl WatchTarget {
         Self {
             path: path.into(),
             is_dir: true,
+            watch_children: false,
+        }
+    }
+
+    #[must_use]
+    pub fn plugin_dir(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            is_dir: true,
+            watch_children: true,
         }
     }
 
@@ -355,16 +367,30 @@ pub fn dir_watch_targets(paths: &[PathBuf]) -> Vec<WatchTarget> {
     paths.iter().cloned().map(WatchTarget::dir).collect()
 }
 
+fn insert_desired_dir(desired: &mut HashMap<PathBuf, (u64, u64)>, dir: PathBuf) {
+    if let Some(identity) = dir_identity(&dir) {
+        desired.insert(dir, identity);
+    }
+}
+
 fn desired_dirs(targets: &[WatchTarget]) -> HashMap<PathBuf, (u64, u64)> {
     let mut desired = HashMap::new();
     for target in targets {
         let Some(dir) = target.watch_dir() else {
             continue;
         };
-        let Some(identity) = dir_identity(&dir) else {
-            continue;
-        };
-        desired.insert(dir, identity);
+        insert_desired_dir(&mut desired, dir.clone());
+        if target.watch_children && dir == target.path {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let sub = entry.path();
+                if sub.is_dir() {
+                    insert_desired_dir(&mut desired, sub);
+                }
+            }
+        }
     }
     desired
 }
@@ -595,5 +621,54 @@ mod tests {
             0,
             "sibling private atomic writes and parent chmod must not trigger wallpapers.toml watcher"
         );
+    }
+
+    #[test]
+    fn plugin_dir_watches_missing_root_and_newly_created_child_directories() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let plugin_root = dir.path().join("sync");
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let running = Arc::new(AtomicBool::new(true));
+        let guard = spawn_debounced_watcher(
+            rt.handle(),
+            vec![WatchTarget::plugin_dir(&plugin_root)],
+            Duration::from_millis(20),
+            Arc::clone(&running),
+            move || {
+                hits_cb.fetch_add(1, Ordering::AcqRel);
+            },
+        )
+        .expect("spawn plugin_dir watcher");
+
+        let child = plugin_root.join("custom");
+        std::fs::create_dir_all(&child).expect("create root and child dir");
+        wait_for_hits(&hits, 1, Duration::from_secs(2));
+
+        let before_file = hits.load(Ordering::Acquire);
+        std::fs::write(child.join("sync.luau"), "return {}\n").expect("write child file");
+        wait_for_hits(&hits, before_file + 1, Duration::from_secs(2));
+
+        running.store(false, Ordering::Release);
+        drop(guard);
+        rt.shutdown_background();
+
+        assert!(
+            hits.load(Ordering::Acquire) > before_file,
+            "expected file write inside newly created plugin child directory to trigger watcher"
+        );
+    }
+
+    fn wait_for_hits(hits: &AtomicUsize, target: usize, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while hits.load(Ordering::Acquire) < target && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
 }
