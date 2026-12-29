@@ -243,13 +243,6 @@ impl<'a> OverflowPlanner<'a> {
         self.left_slot_width() + self.center_block_width() + self.right_slot_width()
     }
 
-    fn right_exceeds(&self) -> bool {
-        if self.center_end.is_empty() && self.right.is_empty() {
-            return false;
-        }
-        self.right_slot_width() > self.side_budget || self.total_width() > self.budget
-    }
-
     fn left_exceeds(&self) -> bool {
         self.left_slot_width() > self.side_budget || self.total_width() > self.budget
     }
@@ -285,8 +278,9 @@ impl<'a> OverflowPlanner<'a> {
     }
 
     fn solve(mut self) -> OverflowPlan<'a> {
-        while self.right_exceeds() && self.evict_right() {}
+        while self.right_slot_width() > self.side_budget && self.evict_right() {}
         while self.left_exceeds() && self.evict_left() {}
+        while self.total_width() > self.budget && self.evict_right() {}
         let center_pinned = self.left_slot_width() <= self.side_budget
             && self.right_slot_width() <= self.side_budget;
         OverflowPlan {

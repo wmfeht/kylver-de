@@ -671,6 +671,27 @@ fn bar_preview_flanks_center_empty_axis_overflow_and_renders_hashmarks() {
     assert_empty_center_axis_and_overflow();
 }
 
+fn assert_preview_non_overlapping(rt: &Panel, ordered_keys: &[&str]) {
+    let strip = element_rect(rt, "bar-layout-preview");
+    let mut rects = Vec::with_capacity(ordered_keys.len());
+    for &key in ordered_keys {
+        let rect = element_rect(rt, key);
+        assert!(
+            rect[0] >= strip[0] - 0.5 && rect[0] + rect[2] <= strip[0] + strip[2] + 0.5,
+            "{key} must lie inside preview strip: rect={rect:?}, strip={strip:?}"
+        );
+        rects.push((key, rect));
+    }
+    for pair in rects.windows(2) {
+        let (lk, lr) = pair[0];
+        let (rk, rr) = pair[1];
+        assert!(
+            lr[0] + lr[2] <= rr[0] + 0.5,
+            "preview overlap between {lk} {lr:?} and {rk} {rr:?}"
+        );
+    }
+}
+
 fn assert_empty_center_axis_and_overflow() {
     let empty_center = kylver_services::BarLayoutConfig {
         left: vec!["kylver.workspaces".to_owned()],
@@ -679,7 +700,7 @@ fn assert_empty_center_axis_and_overflow() {
         center_end: vec!["kylver.capture".to_owned()],
         right: vec!["kylver.network".to_owned(), "kylver.power".to_owned()],
     };
-    let rt = preview_with_layout((1440.0, 900.0), empty_center.clone(), 0.0);
+    let rt = preview_with_layout((1440.0, 900.0), empty_center, 0.0);
     assert_preview_hashmarks(&rt);
     let strip = element_rect(&rt, "bar-layout-preview");
     let strip_cx = strip[0] + strip[2] * 0.5;
@@ -696,24 +717,107 @@ fn assert_empty_center_axis_and_overflow() {
         "empty Center must align CenterBegin/CenterEnd symmetrically around center axis: left_dist={left_dist}, right_dist={right_dist}"
     );
 
-    let narrow = preview_with_layout((620.0, 900.0), empty_center, 1.0);
-    assert_preview_hashmarks(&narrow);
-    let n_strip = element_rect(&narrow, "bar-layout-preview");
-    let ws = element_rect(&narrow, "bar-preview-widget-kylver.workspaces");
-    let find_rect = |key: &str| {
-        narrow
-            .runtime()
-            .elements()
-            .iter()
-            .find(|e| e.key.as_deref() == Some(key))
-            .map(|e| e.rect)
+    assert_left_heavy_overflow();
+    assert_right_heavy_overflow();
+}
+
+fn assert_left_heavy_overflow() {
+    let left_heavy = kylver_services::BarLayoutConfig {
+        left: vec![
+            "kylver.workspaces".to_owned(),
+            "kylver.audio".to_owned(),
+            "kylver.bluetooth".to_owned(),
+            "kylver.monitor".to_owned(),
+        ],
+        center_begin: vec![
+            "kylver.media".to_owned(),
+            "kylver.perf".to_owned(),
+            "kylver.indicators".to_owned(),
+        ],
+        center: Vec::new(),
+        center_end: vec!["kylver.capture".to_owned(), "kylver.stay-awake".to_owned()],
+        right: vec!["kylver.network".to_owned(), "kylver.power".to_owned()],
     };
-    if let Some(m) = find_rect("bar-preview-widget-kylver.media") {
-        assert!(ws[0] + ws[2] <= m[0] + 0.5);
-    }
-    if let Some(c) = find_rect("bar-preview-widget-kylver.capture") {
-        assert!(c[0] + c[2] <= n_strip[0] + n_strip[2] + 0.5);
-    }
+    let mut rt_left = preview_with_layout((760.0, 900.0), left_heavy, 1.0);
+    assert_preview_hashmarks(&rt_left);
+    assert_present(
+        &mut rt_left,
+        &[
+            "bar-layout-preview-overflow",
+            "bar-preview-widget-kylver.workspaces",
+            "bar-preview-widget-kylver.capture",
+            "bar-preview-widget-kylver.stay-awake",
+            "bar-preview-widget-kylver.network",
+            "bar-preview-widget-kylver.power",
+        ],
+    );
+    assert_absent(&mut rt_left, &["bar-preview-widget-kylver.indicators"]);
+    assert_preview_non_overlapping(
+        &rt_left,
+        &[
+            "bar-preview-widget-kylver.workspaces",
+            "bar-preview-divider-left-center_begin",
+            "bar-preview-divider-center_begin-center",
+            "bar-preview-divider-center-center_end",
+            "bar-preview-widget-kylver.capture",
+            "bar-preview-widget-kylver.stay-awake",
+            "bar-preview-divider-center_end-right",
+            "bar-layout-preview-overflow",
+            "bar-preview-widget-kylver.network",
+            "bar-preview-widget-kylver.power",
+        ],
+    );
+}
+
+fn assert_right_heavy_overflow() {
+    let right_heavy = kylver_services::BarLayoutConfig {
+        left: vec!["kylver.workspaces".to_owned()],
+        center_begin: vec!["kylver.media".to_owned()],
+        center: Vec::new(),
+        center_end: vec![
+            "kylver.capture".to_owned(),
+            "kylver.indicators".to_owned(),
+            "kylver.stay-awake".to_owned(),
+        ],
+        right: vec![
+            "kylver.perf".to_owned(),
+            "kylver.tray".to_owned(),
+            "kylver.keyboard-layout".to_owned(),
+            "kylver.bluetooth".to_owned(),
+            "kylver.audio".to_owned(),
+            "kylver.network".to_owned(),
+            "kylver.notifications".to_owned(),
+            "kylver.power".to_owned(),
+            "kylver.monitor".to_owned(),
+        ],
+    };
+    let mut rt_right = preview_with_layout((760.0, 900.0), right_heavy, 1.0);
+    assert_preview_hashmarks(&rt_right);
+    assert_present(
+        &mut rt_right,
+        &[
+            "bar-layout-preview-overflow",
+            "bar-preview-widget-kylver.workspaces",
+            "bar-preview-widget-kylver.media",
+            "bar-preview-widget-kylver.capture",
+            "bar-preview-widget-kylver.power",
+        ],
+    );
+    assert_absent(&mut rt_right, &["bar-preview-widget-kylver.perf"]);
+    assert_preview_non_overlapping(
+        &rt_right,
+        &[
+            "bar-preview-widget-kylver.workspaces",
+            "bar-preview-divider-left-center_begin",
+            "bar-preview-widget-kylver.media",
+            "bar-preview-divider-center_begin-center",
+            "bar-preview-divider-center-center_end",
+            "bar-preview-widget-kylver.capture",
+            "bar-preview-divider-center_end-right",
+            "bar-layout-preview-overflow",
+            "bar-preview-widget-kylver.power",
+        ],
+    );
 }
 
 #[test]
