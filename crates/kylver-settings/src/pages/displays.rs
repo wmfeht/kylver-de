@@ -22,6 +22,8 @@ use crate::search_results::SearchResult;
 use crate::state::{DisplayRevertPending, SettingsState};
 
 mod arrangement;
+pub(crate) mod color_profile_state;
+mod color_profile_view;
 mod gpu;
 mod hdr;
 pub(crate) mod hdr_calibration;
@@ -36,6 +38,7 @@ mod target_bar;
 
 use arrangement::arrangement_section;
 pub use arrangement::{QuickAlign, compute_quick_align, reference_output};
+pub(crate) use color_profile_view::color_profile_progress_modal;
 pub use lighting::{NightLightSchedule, kelvin_to_rune_color, toggle_night_light};
 use lighting::{brightness_section, night_light_section};
 use selected::selected_display_section;
@@ -220,6 +223,11 @@ fn append_hdr_sections(
     sections: &mut DisplaySections<'_>,
 ) {
     if let Some(sel) = ctx.selected {
+        sections.append_keyed(
+            "displays-color-profile-section",
+            "COLOR PROFILE",
+            color_profile_view::color_profile_section(ctx, sel),
+        );
         sections.append_keyed(
             "displays-hdr-section",
             "HDR OUTPUT & CALIBRATION",
@@ -516,6 +524,8 @@ fn disabled_slider_preview(look: &KylverLook, value: f64, range: Range, unit: &s
         )
 }
 
+#[cfg(test)]
+mod color_profile_tests;
 #[cfg(test)]
 mod hdr_calibration_tests;
 #[cfg(test)]

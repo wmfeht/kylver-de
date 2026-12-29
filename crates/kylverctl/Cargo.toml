@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+kylver-core = { workspace = true, features = ["icc"] }
 kylver-protocol = { workspace = true, default-features = false }
 kylver-tokens.workspace = true
 libc.workspace = true

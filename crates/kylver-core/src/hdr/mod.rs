@@ -3,6 +3,10 @@
 mod color;
 #[cfg(feature = "icc")]
 pub mod icc;
+#[cfg(feature = "icc")]
+pub mod icc_output;
+#[cfg(feature = "icc")]
+pub mod icc_vcgt;
 mod lut;
 mod matcher;
 mod oklab;
@@ -31,8 +35,16 @@ pub use self::icc::{
     IccMatrixTrc, IccParseError, IccProfileClass, IccTransform, IccVersion, MAX_ICC_BAD_SIZE_BYTES,
     MAX_ICC_SUPPORTED_BYTES, parse_icc_profile,
 };
+#[cfg(feature = "icc")]
+pub use self::icc_output::{
+    CompiledOutputIccProfile, IccProfileMetadata, OutputIccCacheKey, OutputIccLutCache,
+    OutputIccPolarity, compile_output_icc_profile, compile_output_icc_with_progress,
+    default_output_icc_lut_size, parse_icc_metadata, synthesize_edid_icc_v4,
+};
+#[cfg(feature = "icc")]
+pub use self::icc_vcgt::{VcgtCurves, parse_vcgt_tag};
 pub use self::lut::{
-    CubeLut, CubeOutputBounds, CubeParseError, MAX_CUBE_FILE_BYTES, MAX_LUT_1D_SIZE,
+    CubeLut, CubeLutParts, CubeOutputBounds, CubeParseError, MAX_CUBE_FILE_BYTES, MAX_LUT_1D_SIZE,
     MAX_LUT_3D_SIZE, MIN_DOMAIN_SPAN, MIN_LUT_1D_SIZE, MIN_LUT_3D_SIZE, ciede2000,
     ciede2000_xyz_d65, d65_reference_white_xyz, delta_e_itp, f32_to_f16_bits, parse_cube,
     parse_cube_with_bounds, xyz_to_itp, xyz_to_lab_d65,

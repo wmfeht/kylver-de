@@ -117,6 +117,9 @@ fn active_overlay_modal(state: &SettingsState, look: &KylverLook) -> Option<El> 
     if let Some(pending) = &state.display_revert_pending {
         return Some(pages::displays::revert_confirmation_modal(look, pending));
     }
+    if let Some(job) = state.hardware_ops.color_profile_ui.visible_modal() {
+        return Some(pages::displays::color_profile_progress_modal(look, job));
+    }
     if let Some(color_modal) = &state.window_styles_ui.custom_color_modal {
         return Some(pages::window_styles::custom_color_modal(
             state,

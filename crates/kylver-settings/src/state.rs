@@ -45,6 +45,7 @@ pub use audio_routing::{
 pub(crate) use bar::builtin_bar_widget_label;
 mod bluetooth;
 mod color_picker;
+mod color_profile;
 mod devices;
 mod diagnostics;
 mod displays;
@@ -206,6 +207,8 @@ pub(crate) struct HardwareOps {
     pub(crate) network: network::NetworkDeviceOpsState,
     pub(crate) saved_idle_delays: SavedIdleDelays,
     pub(crate) slider_sync: SliderSyncState,
+    pub(crate) color_profile_ui: crate::pages::displays::color_profile_state::ColorProfileUiState,
+    pub(crate) color_profile_worker: Option<color_profile::ColorProfileWorkerHandle>,
 }
 
 pub(crate) type SliderFlushFn = Rc<dyn Fn(&mut SettingsState, Instant, &mut Tx)>;

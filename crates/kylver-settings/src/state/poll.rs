@@ -88,6 +88,7 @@ impl SettingsState {
         changed |= self.drain_bluetooth_completions();
         changed |= self.drain_diagnostics_completions();
         changed |= self.drain_network_device_completions();
+        changed |= self.drain_color_profile_progress(now);
         changed |= self.tick_copied_network_detail(now);
 
         if self.tick_display_revert_countdown(now) {

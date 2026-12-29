@@ -16,7 +16,7 @@ chrono-tz.workspace = true
 futures-util.workspace = true
 image.workspace = true
 jsonc-parser.workspace = true
-kylver-core.workspace = true
+kylver-core = { workspace = true, features = ["icc"] }
 kylver-luau.workspace = true
 kylver-protocol = { workspace = true, features = ["client"] }
 kylver-tokens.workspace = true

@@ -2,8 +2,11 @@
 
 mod calibration;
 mod calibration_files;
+mod calibration_icc;
 mod save;
 
+#[cfg(test)]
+mod calibration_icc_tests;
 #[cfg(test)]
 mod calibration_tests;
 #[cfg(test)]
@@ -46,6 +49,9 @@ pub use calibration_files::{
     CalibrationProfileMetadata, LoadedCubeProfile, PROFILES_DIR_REL, companion_meta_path,
     default_profiles_dir, load_validated_cube_file, profiles_dir_for_config_path,
     resolve_profile_path, write_profile_meta_atomic,
+};
+pub use calibration_icc::{
+    LoadedCalibrationProfile, is_icc_extension, load_validated_icc_file, profile_format_label,
 };
 pub use save::{
     EffectiveWindowHdrResult, HdrLineageNode, HdrResetOutcome, HdrSaveOutcome,

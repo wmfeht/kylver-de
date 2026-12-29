@@ -5,6 +5,7 @@ use clap::CommandFactory;
 use super::*;
 
 mod capture;
+mod color_profile;
 mod display;
 mod hdr_calibration;
 mod hdr_calibration_runner;

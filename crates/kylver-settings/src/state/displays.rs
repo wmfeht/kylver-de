@@ -406,6 +406,11 @@ impl SettingsState {
         if self.has_display_output(connector) {
             if self.selected_display_connector.as_deref() != Some(connector) {
                 self.display_canvas_state.identify_target = None;
+                self.dispatch_color_profile_event(
+                    crate::pages::displays::color_profile_state::ColorProfileEvent::SelectedOutputChanged {
+                        output: connector.to_owned(),
+                    },
+                );
             }
             self.selected_display_connector = Some(connector.to_owned());
         }

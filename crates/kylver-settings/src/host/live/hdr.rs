@@ -310,6 +310,21 @@ pub(in crate::host) fn hdr_calibration_preflight(
     })
 }
 
+pub(in crate::host) fn color_profile_pick_open(
+    _host: &LiveSettingsHost,
+) -> HostResult<Option<std::path::PathBuf>> {
+    let token = format!("kylver_icc_open_{}", std::process::id());
+    kylver_services::choose_color_profile_open_blocking(&token)
+}
+
+pub(in crate::host) fn color_profile_pick_save(
+    _host: &LiveSettingsHost,
+    default_name: &str,
+) -> HostResult<Option<std::path::PathBuf>> {
+    let token = format!("kylver_icc_save_{}", std::process::id());
+    kylver_services::choose_color_profile_save_blocking(&token, default_name)
+}
+
 fn parse_calibration_status_payload(
     val: &Value,
 ) -> HostResult<Vec<OutputCalibrationStatusSnapshot>> {
