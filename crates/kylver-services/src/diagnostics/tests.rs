@@ -7,8 +7,11 @@ use kylver_protocol::ipc::{DiagnosticRequirement, DiagnosticRunOutcome, Diagnost
 use tempfile::tempdir;
 
 use super::checks::{
-    collect_gpu_vulkan_summary, is_unix_socket, parse_pw_dump_audio,
-    parse_rfkill_bluetooth_summary, resolve_polkit_helper,
+    OPTIONAL_HELPERS, RfkillBluetoothFlags, build_probes, classify_bluez, classify_helpers,
+    classify_kylver_portal, classify_polkit, classify_pw_dump_result, classify_screencast,
+    classify_session_portal, classify_wireplumber, collect_gpu_vulkan_summary, is_unix_socket,
+    parse_pw_dump_audio, parse_rfkill_bluetooth_summary, pipewire_socket_only_outcome,
+    resolve_polkit_helper,
 };
 use super::probe::{VersionFormat, parse_version_line};
 use super::{
@@ -199,4 +202,249 @@ fn is_unix_socket_rejects_regular_files_dirs_and_dangling_symlinks() {
     let dangling = tmp.path().join("dangling.sock");
     std::os::unix::fs::symlink(tmp.path().join("missing"), &dangling).expect("symlink");
     assert!(!is_unix_socket(&dangling));
+}
+
+fn assert_names_in_summary_and_remediation(outcome: &ProbeOutcome, needles: &[&str]) {
+    assert!(!outcome.status.is_healthy(), "expected non-OK outcome");
+    let remediation = outcome
+        .remediation
+        .as_deref()
+        .expect("non-OK outcome must have remediation");
+    for needle in needles {
+        assert!(
+            outcome.summary.contains(needle),
+            "summary {:?} should name {needle:?}",
+            outcome.summary
+        );
+        assert!(
+            remediation.contains(needle),
+            "remediation {remediation:?} should name {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn screencast_non_ok_outcomes_name_each_missing_component() {
+    let ok = classify_screencast(true, true);
+    assert_eq!(ok.status, DiagnosticStatus::Ok);
+
+    let missing_portal = classify_screencast(true, false);
+    assert_eq!(missing_portal.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(&missing_portal, &["xdg-desktop-portal"]);
+    assert!(
+        !missing_portal
+            .remediation
+            .as_deref()
+            .expect("remediation")
+            .contains("PipeWire")
+    );
+
+    let missing_pw = classify_screencast(false, true);
+    assert_eq!(missing_pw.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(&missing_pw, &["PipeWire"]);
+    assert!(
+        !missing_pw
+            .remediation
+            .as_deref()
+            .expect("remediation")
+            .contains("xdg-desktop-portal")
+    );
+
+    let missing_both = classify_screencast(false, false);
+    assert_eq!(missing_both.status, DiagnosticStatus::NotRunning);
+    assert_names_in_summary_and_remediation(&missing_both, &["PipeWire", "xdg-desktop-portal"]);
+}
+
+#[test]
+fn helpers_non_ok_outcomes_name_every_missing_binary() {
+    let ok = classify_helpers(OPTIONAL_HELPERS, &[], OPTIONAL_HELPERS.len());
+    assert_eq!(ok.status, DiagnosticStatus::Ok);
+
+    let partial = classify_helpers(
+        &["wl-copy", "wl-paste", "slurp", "wf-recorder"],
+        &["grim"],
+        OPTIONAL_HELPERS.len(),
+    );
+    assert_eq!(partial.status, DiagnosticStatus::Degraded);
+    assert!(partial.summary.contains("4/5"), "{}", partial.summary);
+    assert_names_in_summary_and_remediation(&partial, &["grim"]);
+
+    let multi = classify_helpers(
+        &["wl-copy", "wl-paste"],
+        &["grim", "slurp", "wf-recorder"],
+        OPTIONAL_HELPERS.len(),
+    );
+    assert_eq!(multi.status, DiagnosticStatus::Degraded);
+    assert!(multi.summary.contains("2/5"), "{}", multi.summary);
+    assert_names_in_summary_and_remediation(&multi, &["grim", "slurp", "wf-recorder"]);
+
+    let none = classify_helpers(&[], OPTIONAL_HELPERS, OPTIONAL_HELPERS.len());
+    assert_eq!(none.status, DiagnosticStatus::Missing);
+    assert_names_in_summary_and_remediation(&none, OPTIONAL_HELPERS);
+}
+
+#[test]
+fn pipewire_and_wireplumber_non_ok_outcomes_name_missing_components() {
+    let no_socket = pipewire_socket_only_outcome(false, None);
+    assert_eq!(no_socket.status, DiagnosticStatus::NotRunning);
+    assert_names_in_summary_and_remediation(&no_socket, &["PipeWire"]);
+
+    let dump_failed = classify_pw_dump_result(Err("boom".to_owned()), true, None);
+    assert_eq!(dump_failed.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(&dump_failed, &["PipeWire", "pw-dump"]);
+
+    let daemon_down = classify_pw_dump_result(Err("boom".to_owned()), false, None);
+    assert_eq!(daemon_down.status, DiagnosticStatus::NotRunning);
+    assert_names_in_summary_and_remediation(&daemon_down, &["PipeWire"]);
+
+    let bad_json = classify_pw_dump_result(Ok("not-json".to_owned()), true, None);
+    assert_eq!(bad_json.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(&bad_json, &["PipeWire", "pw-dump"]);
+
+    let no_nodes = classify_pw_dump_result(Ok("[]".to_owned()), true, None);
+    assert_eq!(no_nodes.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(&no_nodes, &["WirePlumber"]);
+
+    let wp_no_pulse = classify_wireplumber(true, false, None, None);
+    assert_eq!(wp_no_pulse.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(&wp_no_pulse, &["PulseAudio", "pulse/native"]);
+
+    let wp_down_with_pulse = classify_wireplumber(false, true, None, None);
+    assert_eq!(wp_down_with_pulse.status, DiagnosticStatus::NotRunning);
+    assert_names_in_summary_and_remediation(&wp_down_with_pulse, &["WirePlumber"]);
+
+    let wp_down_no_pulse = classify_wireplumber(false, false, None, None);
+    assert_eq!(wp_down_no_pulse.status, DiagnosticStatus::NotRunning);
+    assert_names_in_summary_and_remediation(&wp_down_no_pulse, &["WirePlumber", "pulse/native"]);
+}
+
+#[test]
+fn portal_and_polkit_non_ok_outcomes_name_missing_components() {
+    let portal_missing = classify_session_portal("xdg-desktop-portal", false, Ok(false));
+    assert_eq!(portal_missing.status, DiagnosticStatus::NotRunning);
+    assert_names_in_summary_and_remediation(&portal_missing, &["xdg-desktop-portal"]);
+    assert!(portal_missing.summary.contains("not installed"));
+
+    let kylver_missing = classify_kylver_portal(false, false, false);
+    assert_eq!(kylver_missing.status, DiagnosticStatus::Missing);
+    assert_names_in_summary_and_remediation(&kylver_missing, &["xdg-desktop-portal-kylver"]);
+
+    let kylver_picker_only = classify_kylver_portal(false, false, true);
+    assert_eq!(kylver_picker_only.status, DiagnosticStatus::NotRunning);
+    assert_names_in_summary_and_remediation(&kylver_picker_only, &["xdg-desktop-portal-kylver"]);
+
+    let polkit_no_helper = classify_polkit(Ok(true), false, Some(true), None);
+    assert_eq!(polkit_no_helper.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(&polkit_no_helper, &["polkit-agent-helper-1"]);
+
+    let polkit_no_agent = classify_polkit(Ok(true), true, Some(false), None);
+    assert_eq!(polkit_no_agent.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(&polkit_no_agent, &["polkit agent"]);
+
+    let polkit_both = classify_polkit(Ok(true), false, Some(false), None);
+    assert_eq!(polkit_both.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(
+        &polkit_both,
+        &["polkit-agent-helper-1", "polkit agent"],
+    );
+
+    let polkit_down_no_helper = classify_polkit(Ok(false), false, None, None);
+    assert_eq!(polkit_down_no_helper.status, DiagnosticStatus::NotRunning);
+    assert_names_in_summary_and_remediation(
+        &polkit_down_no_helper,
+        &["polkitd", "polkit-agent-helper-1"],
+    );
+}
+
+#[test]
+fn bluez_and_gpu_non_ok_outcomes_name_missing_components() {
+    let bt_soft = classify_bluez(
+        Some(1),
+        Some(RfkillBluetoothFlags {
+            soft_blocked: true,
+            hard_blocked: false,
+        }),
+        String::new(),
+    );
+    assert_eq!(bt_soft.status, DiagnosticStatus::Degraded);
+    assert_names_in_summary_and_remediation(&bt_soft, &["Bluetooth"]);
+    assert!(bt_soft.summary.contains("soft-blocked"));
+    assert!(
+        bt_soft
+            .remediation
+            .as_deref()
+            .expect("remediation")
+            .contains("rfkill")
+    );
+
+    let bt_hard = classify_bluez(
+        Some(1),
+        Some(RfkillBluetoothFlags {
+            soft_blocked: false,
+            hard_blocked: true,
+        }),
+        String::new(),
+    );
+    assert_eq!(bt_hard.status, DiagnosticStatus::Degraded);
+    assert!(bt_hard.summary.contains("hard-blocked"));
+    assert!(
+        bt_hard
+            .remediation
+            .as_deref()
+            .expect("remediation")
+            .contains("hardware")
+    );
+
+    let tmp = tempdir().expect("tempdir");
+    let opts = DiagnosticsOptions {
+        dri_dir: tmp.path().join("dri"),
+        vulkan_icd_dirs: vec![tmp.path().join("icd.d")],
+        vk_icd_filenames: None,
+        ..DiagnosticsOptions::from_env()
+    };
+    let (status, summary, _, remediation) = collect_gpu_vulkan_summary(&opts);
+    assert_eq!(status, DiagnosticStatus::Missing);
+    assert!(summary.contains("/dev/dri"), "{summary}");
+    assert!(remediation.expect("remediation").contains("/dev/dri"));
+
+    std::fs::create_dir_all(&opts.dri_dir).expect("mkdir dri");
+    std::fs::write(opts.dri_dir.join("renderD128"), "").expect("write renderD128");
+    let (status, summary, _, remediation) = collect_gpu_vulkan_summary(&opts);
+    assert_eq!(status, DiagnosticStatus::Degraded);
+    assert!(summary.contains("Vulkan ICD"), "{summary}");
+    assert!(remediation.expect("remediation").contains("Vulkan ICD"));
+}
+
+#[test]
+fn all_probe_timeout_hints_name_their_component() {
+    let opts = std::sync::Arc::new(DiagnosticsOptions::from_env().with_shell_state(true, None));
+    let expected: &[(&str, &[&str])] = &[
+        ("audio.pipewire", &["PipeWire"]),
+        ("audio.wireplumber", &["WirePlumber"]),
+        ("network.manager", &["NetworkManager"]),
+        ("bluetooth.bluez", &["BlueZ"]),
+        ("portal.desktop", &["xdg-desktop-portal"]),
+        ("portal.kylver", &["xdg-desktop-portal-kylver"]),
+        ("portal.screencast", &["PipeWire", "xdg-desktop-portal"]),
+        ("auth.polkit", &["Polkit"]),
+        ("session.manager", &["systemd-logind", "seatd"]),
+        ("power.upower", &["UPower"]),
+        ("display.brightness", &["backlight", "ddcutil"]),
+        ("display.gpu_vulkan", &["/dev/dri", "vulkaninfo"]),
+        ("display.xwayland", &["Xwayland"]),
+        ("helpers.clipboard_screenshot", OPTIONAL_HELPERS),
+        ("shell.connection", &["kylver-shell"]),
+    ];
+    let probes = build_probes(opts);
+    assert_eq!(probes.len(), expected.len());
+    for (probe, (id, needles)) in probes.iter().zip(expected) {
+        assert_eq!(probe.spec.id, *id);
+        for needle in *needles {
+            assert!(
+                probe.spec.timeout_hint.contains(needle),
+                "timeout_hint for {id} ({:?}) should name {needle:?}",
+                probe.spec.timeout_hint
+            );
+        }
+    }
 }
