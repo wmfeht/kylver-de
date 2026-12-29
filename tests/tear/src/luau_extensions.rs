@@ -282,7 +282,7 @@ impl Test for LuauExtensionsTest {
     fn info(&self) -> TestInfo {
         TestInfo {
             id: "luau-extensions".to_owned(),
-            description: Some("ExtensionManager lifecycle, enable/disable, reload, and rendering across all 12 bundled Luau extensions".to_owned()),
+            description: Some("ExtensionManager lifecycle, enable/disable, reload, and rendering across all 10 bundled Luau extensions".to_owned()),
             max_steps: Some(15),
             bug: None,
             services: None,

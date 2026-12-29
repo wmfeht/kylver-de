@@ -171,8 +171,7 @@ impl OsdPayload {
         let timeout_ms = map
             .get("timeout_ms")
             .or_else(|| map.get("duration"))
-            .and_then(parse_f64)
-            .map(|n| n.round().clamp(0.0, MAX_PAYLOAD_TIMEOUT_MS as f64) as u32);
+            .and_then(parse_timeout_ms);
         let output = opt_nonempty_str(map.get("output"));
 
         Self {
@@ -200,6 +199,17 @@ fn parse_f64(v: &Value) -> Option<f64> {
         Value::String(s) if !s.is_empty() => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
         _ => None,
     }
+}
+
+fn parse_timeout_ms(v: &Value) -> Option<u32> {
+    let n = parse_f64(v)?;
+    if n < 0.0 {
+        return None;
+    }
+    if n == 0.0 {
+        return Some(0);
+    }
+    Some((n.round() as u64).clamp(1, MAX_PAYLOAD_TIMEOUT_MS) as u32)
 }
 
 fn parse_percent_f64(v: Option<f64>) -> Option<u32> {
@@ -305,6 +315,11 @@ impl OsdState {
     #[must_use]
     pub const fn is_exiting(&self) -> bool {
         matches!(self.phase, OsdPhase::Exiting { .. })
+    }
+
+    #[must_use]
+    pub const fn is_showing(&self) -> bool {
+        matches!(self.phase, OsdPhase::Showing { .. })
     }
 
     #[must_use]

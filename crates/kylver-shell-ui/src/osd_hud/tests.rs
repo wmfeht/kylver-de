@@ -19,6 +19,8 @@ use serde_json::json;
 use super::*;
 use crate::osd_hud::view::render_osd_overlay;
 
+mod edge_cases;
+
 fn sample_pipewire() -> PipeWireSnapshot {
     PipeWireSnapshot {
         available: true,

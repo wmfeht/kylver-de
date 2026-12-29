@@ -194,7 +194,7 @@ impl ShellComponent for OsdHudSurface {
         ctx: &SurfaceContext,
         elements: &[rune::ElementInfo],
     ) -> Option<PanelBlurRect> {
-        if !ctx.visible || !self.state.is_visible() {
+        if !ctx.visible || !self.state.is_showing() {
             return None;
         }
         let look = crate::look_from_snapshot(&ctx.snapshot);
