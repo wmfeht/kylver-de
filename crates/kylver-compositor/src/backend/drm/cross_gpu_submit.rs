@@ -630,6 +630,12 @@ fn submit_staging_release_barrier(
             Err(CompositedFrameError::DeviceLost)
         }
         Err(err) => {
+            // `run_staging_scene_pass` already submitted commands sampling client buffers; wait
+            // for GPU completion before explicit/implicit releases fire on error return.
+            let _ = rt.panel_host.context().device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
             signal_all_client_releases(client_syncs);
             Err(CompositedFrameError::RetryLater(format!(
                 "staging release barrier submit failed: {err}"
