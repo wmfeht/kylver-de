@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod config_banner;
+mod glass_spec;
 mod lockscreen_keys;
 mod page_scroll;
 

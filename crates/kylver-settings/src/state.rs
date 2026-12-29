@@ -576,12 +576,18 @@ impl SettingsState {
         if !t.enabled {
             return PanelGlassSpec::default();
         }
+        let opacity_u8 = (t.surface_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if opacity_u8 == u8::MAX {
+            return PanelGlassSpec {
+                blur_px: 0,
+                opacity_u8,
+            };
+        }
         let blur_px = if t.frosted_glass && valid_blur(t.backdrop_blur) {
             t.backdrop_blur.round().clamp(0.0, 64.0) as u32
         } else {
             0
         };
-        let opacity_u8 = (t.surface_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         PanelGlassSpec {
             blur_px,
             opacity_u8,

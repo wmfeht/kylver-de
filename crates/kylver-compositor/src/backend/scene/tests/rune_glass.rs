@@ -5,12 +5,14 @@ use kylver_core::rules::{
 };
 use kylver_tokens::{ThemeStore, TransparencyMode, TransparencyRuleSection, WindowRuleStore};
 
-use super::rune_surfaces::RuneSurfaceHarness;
+use super::rune_surfaces::{RuneClient, RuneSurfaceHarness};
 use super::window_transparency::{
     TestShmWindow, argb_solid, make_trans_rule, render_frame_readback,
 };
 use super::*;
 use crate::backend::scene::scanout::resolve_scanout_window_opacity;
+use crate::backend::scene::types::{WINDOW_BACKDROP_ID_BIT, window_backdrop_panel_id};
+use crate::rune_surface::RUNE_SURFACE_PANEL_ID_BIT;
 
 const DIMS: (u32, u32) = (320, 200);
 const CLEAR: [f32; 4] = [0.0, 0.0, 0.0, 0.0];
@@ -300,4 +302,99 @@ fn tiled_rune_surface_with_last_glass_shares_wallpaper_blur_without_rule() {
     h.commit_rect_frame((DIMS, CLEAR), ((0, 217, 0), (1, 2)));
     let _ = render_frame_readback(&mut scene, &mut h.state, &mut panel_host, DIMS);
     assert!(!scene.wallpaper_blurs.has_output(out_id));
+}
+
+fn attach_and_destroy_rune_surface(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+    matching_win_id: WindowId,
+) {
+    let (srv_sock, cli_sock) = UnixStream::pair().expect("socketpair");
+    let _sc = display
+        .handle()
+        .insert_client(srv_sock, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(cli_sock).expect("conn");
+    let mut eq = conn.new_event_queue::<RuneClient>();
+    let qh = eq.handle();
+    let mut client = RuneClient::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    pump_wayland_client((display, state), (&conn, &mut eq, &mut client), 6);
+
+    let surf = client
+        .compositor
+        .as_ref()
+        .expect("comp")
+        .create_surface(&qh, ());
+    let rune = client
+        .rune_manager
+        .as_ref()
+        .expect("rune_mgr")
+        .attach_surface(&surf, &qh, ());
+    pump_wayland_client((display, state), (&conn, &mut eq, &mut client), 4);
+    let rune_id = state
+        .rune_surfaces
+        .surfaces()
+        .next()
+        .expect("rune record")
+        .id;
+    assert_eq!(rune_id.0, RUNE_SURFACE_PANEL_ID_BIT | matching_win_id.0);
+    assert_ne!(rune_id.0, window_backdrop_panel_id(matching_win_id));
+
+    rune.destroy();
+    surf.destroy();
+    pump_wayland_client((display, state), (&conn, &mut eq, &mut client), 4);
+}
+
+#[test]
+fn destroying_rune_surface_preserves_window_backdrop_cache() {
+    let _gpu = scene_gpu_guard();
+    assert_eq!(WINDOW_BACKDROP_ID_BIT & RUNE_SURFACE_PANEL_ID_BIT, 0);
+
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut state = KylverState::new_with_theme_store(
+        display.handle(),
+        "kylver-rune-glass-evict".to_owned(),
+        Size::new(DIMS.0 as i32, DIMS.1 as i32),
+        true,
+        None,
+        None,
+        None,
+        ThemeStore::new(SemanticTokens::dark_default()),
+    )
+    .expect("state");
+    configure_glass_theme(&mut state, Some(true), true, 20.0);
+    state.set_rules_store(WindowRuleStore::in_memory(vec![make_trans_rule(
+        "float-blur",
+        "float-blur",
+        TransparencyRuleSection {
+            mode: Some(TransparencyMode::Native),
+            opacity: None,
+            unfocused_multiplier: None,
+            blur: Some(true),
+            fullscreen_exempt: true,
+        },
+    )]));
+
+    let clear = argb_solid((100, 80), [0, 0, 0, 0]);
+    let flt = TestShmWindow::spawn(&mut display, &mut state, "float-blur", (100, 80), &clear);
+    state.dispatch(Action::SetFloatingRect {
+        id: flt.win_id,
+        rect: Rect::new(50.0, 40.0, 100.0, 80.0),
+    });
+    settle_springs(&mut state, 120);
+
+    let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut scene = StageBSceneHost::new(panel_host.context()).expect("StageBSceneHost");
+    let _ = render_frame_readback(&mut scene, &mut state, &mut panel_host, DIMS);
+    let (rep2, _) = render_frame_readback(&mut scene, &mut state, &mut panel_host, DIMS);
+    assert_eq!(rep2.blur_stats.blur_passes_executed, 0);
+    assert!(rep2.blur_stats.backdrop_cache_hits >= 1);
+
+    attach_and_destroy_rune_surface(&mut display, &mut state, flt.win_id);
+
+    let (rep3, _) = render_frame_readback(&mut scene, &mut state, &mut panel_host, DIMS);
+    assert_eq!(rep3.blur_stats.blur_passes_executed, 0);
+    assert!(rep3.blur_stats.backdrop_cache_hits >= 1);
 }

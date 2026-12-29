@@ -16,10 +16,10 @@ use rune::render::{Instance, KIND_RECT, NO_CLIP};
 use super::*;
 
 #[derive(Default)]
-struct RuneClient {
-    compositor: Option<WlCompositor>,
+pub(super) struct RuneClient {
+    pub(super) compositor: Option<WlCompositor>,
     wm_base: Option<XdgWmBase>,
-    rune_manager: Option<KylverRuneSurfaceManagerV1>,
+    pub(super) rune_manager: Option<KylverRuneSurfaceManagerV1>,
     frame_dones: Vec<(u32, u32)>,
     gpu_resets: usize,
 }
