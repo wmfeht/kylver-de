@@ -243,15 +243,6 @@ impl ServiceHubInner {
 
 fn add_plugin_dirs(targets: &mut Vec<WatchTarget>, dirs: &[PathBuf]) {
     for dir in dirs {
-        targets.push(WatchTarget::dir(dir.clone()));
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let sub = entry.path();
-            if sub.is_dir() {
-                targets.push(WatchTarget::dir(sub));
-            }
-        }
+        targets.push(WatchTarget::plugin_dir(dir.clone()));
     }
 }

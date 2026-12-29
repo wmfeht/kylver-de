@@ -72,7 +72,13 @@ impl ServiceHubInner {
         let theme_palettes: BTreeMap<String, ThemePaletteSummary> =
             theme_entries.into_iter().collect();
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
-            let next_tree = launcher::build_kylver_menu_tree(&snap.launcher.apps, &theme_names);
+            let mut next_tree = launcher::build_kylver_menu_tree(&snap.launcher.apps, &theme_names);
+            launcher::apply_app_overrides_to_menu_tree(
+                &mut next_tree,
+                &snap.launcher.apps,
+                &snap.launcher.pins,
+                &snap.launcher.app_overrides,
+            );
             if snap.launcher.theme_palettes != theme_palettes
                 || snap.launcher.menu_tree != next_tree
             {
