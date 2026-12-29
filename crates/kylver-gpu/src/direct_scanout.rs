@@ -136,10 +136,15 @@ pub fn evaluate_multi_plane_scanout(
     }
 
     // 2. Resolve all visible overlays before evaluating the primary surface.
+    let active_overlay_planes = if caps.disallow_overlays_for_capture_tap {
+        &[]
+    } else {
+        overlay_planes
+    };
     let overlays = match promote_overlays(
         caps.output_size,
         caps.hdr_enabled,
-        overlay_planes,
+        active_overlay_planes,
         blockers,
         promotable_overlays,
     ) {
@@ -592,6 +597,7 @@ mod tests {
             output_transfer: super::ScanoutTransfer::Sdr,
             output_primaries: super::ScanoutPrimaries::Rec709,
             has_output_hdr_shader_override: false,
+            disallow_overlays_for_capture_tap: false,
         }
     }
 
@@ -2289,5 +2295,58 @@ mod tests {
                 Some(DirectScanoutFallbackReason::ColorSpaceOrHdrTransformRequiresComposite)
             );
         }
+    }
+
+    #[test]
+    fn disallow_overlays_for_capture_tap_preserves_primary_and_blocks_overlays() {
+        let mut caps = sample_caps();
+        caps.disallow_overlays_for_capture_tap = true;
+        let game = fullscreen_game_candidate();
+        let planes = [overlay_plane(0)];
+        let hud_rect = Rect::new(24.0, 24.0, 180.0, 42.0);
+        let hud_blocker = overlay(OverlayBlockerKind::HudOrOsd, hud_rect);
+        let hud_cand = hud_promotion(1, hud_rect);
+
+        let unobstructed =
+            evaluate_multi_plane_scanout(&caps, &planes, std::slice::from_ref(&game), &[], &[]);
+        assert!(unobstructed.is_direct_scanout());
+        assert!(!unobstructed.is_multi_plane());
+
+        let obstructed = evaluate_multi_plane_scanout(
+            &caps,
+            &planes,
+            std::slice::from_ref(&game),
+            &[hud_blocker],
+            &[hud_cand],
+        );
+        assert_eq!(
+            obstructed.fallback_reason(),
+            Some(DirectScanoutFallbackReason::ObstructedByOverlay(
+                OverlayBlockerKind::HudOrOsd
+            ))
+        );
+
+        let mut caps_allowed = caps;
+        caps_allowed.disallow_overlays_for_capture_tap = false;
+        let promoted = evaluate_multi_plane_scanout(
+            &caps_allowed,
+            &planes,
+            &[game],
+            &[hud_blocker],
+            &[hud_cand],
+        );
+        assert!(promoted.is_multi_plane());
+    }
+
+    #[test]
+    fn capture_tapped_frames_increments_and_resets() {
+        let mut stats = DirectScanoutStats::new();
+        assert_eq!(stats.capture_tapped_frames, 0);
+        stats.record_capture_tap();
+        stats.record_capture_tap();
+        assert_eq!(stats.capture_tapped_frames, 2);
+        stats.reset();
+        assert_eq!(stats.capture_tapped_frames, 0);
+        assert_eq!(stats, DirectScanoutStats::default());
     }
 }

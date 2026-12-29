@@ -272,6 +272,7 @@ fn evaluate_slot_scanout_decision(
             kylver_gpu::ScanoutPrimaries::Rec709
         },
         has_output_hdr_shader_override: slot.output_hdr_shader_override_active(&rt.state),
+        disallow_overlays_for_capture_tap: false,
     };
     evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
         state: &rt.state,

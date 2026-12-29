@@ -420,6 +420,7 @@ impl<'a> FrameBench<'a> {
             output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
             output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
             has_output_hdr_shader_override: false,
+            disallow_overlays_for_capture_tap: false,
         };
         let samples_5a = measure_samples(WARMUP_ITERS, MEASURED_ITERS, 1, || {
             let dec = self

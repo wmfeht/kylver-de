@@ -118,6 +118,33 @@ pub(super) fn select_foreign_ring_slot_action(
     }
 }
 
+pub(super) fn select_nonblocking_foreign_ring_slot(
+    slot_states: &[(bool, bool)],
+    next_slot: usize,
+    max_slots: usize,
+) -> Option<RingSlotChoice> {
+    let len = slot_states.len();
+    if len > 0 {
+        for offset in 0..len {
+            let idx = (next_slot + offset) % len;
+            let (matches_spec, ready_now) = slot_states[idx];
+            if matches_spec && ready_now {
+                return Some(RingSlotChoice::Reuse(idx));
+            }
+        }
+    }
+    if len < max_slots {
+        return Some(RingSlotChoice::AppendNew(len));
+    }
+    for offset in 0..len {
+        let idx = (next_slot + offset) % len;
+        if slot_states[idx].1 {
+            return Some(RingSlotChoice::ReplaceWait(idx));
+        }
+    }
+    None
+}
+
 pub struct ForeignCopyRequest<'a> {
     pub pool_key: u64,
     pub client_key: u64,
@@ -168,29 +195,61 @@ pub fn select_foreign_copy_linear_pitch(width: u32, fourcc: u32) -> Option<u64> 
 impl VulkanTransferContext {
     pub fn copy_foreign_client_to_linear(
         &mut self,
-        mut req: ForeignCopyRequest<'_>,
+        req: ForeignCopyRequest<'_>,
     ) -> Result<ForeignCopyResult, ForeignCopyError> {
+        let (src_image, spec) = self.prepare_foreign_copy(&req)?;
+        let staging = self
+            .ensure_foreign_copy_staging(req.pool_key, spec)
+            .map_err(|err| ForeignCopyError::before_submit(err, None))?;
+        self.submit_foreign_copy_into_slot(req, src_image, staging)
+    }
+
+    pub fn try_copy_foreign_client_to_linear(
+        &mut self,
+        req: ForeignCopyRequest<'_>,
+    ) -> Result<Option<ForeignCopyResult>, ForeignCopyError> {
+        let (src_image, spec) = self.prepare_foreign_copy(&req)?;
+        let Some(staging) = self
+            .try_ensure_foreign_copy_staging(req.pool_key, spec)
+            .map_err(|err| ForeignCopyError::before_submit(err, None))?
+        else {
+            return Ok(None);
+        };
+        self.submit_foreign_copy_into_slot(req, src_image, staging)
+            .map(Some)
+    }
+
+    fn prepare_foreign_copy(
+        &mut self,
+        req: &ForeignCopyRequest<'_>,
+    ) -> Result<(vk::Image, LinearImageSpec), ForeignCopyError> {
         if self.is_device_lost() {
             return Err(ForeignCopyError::before_submit(GpuError::DeviceLost, None));
         }
         let desc = req.client_desc;
         let row_pitch = validate_foreign_copy_spec(desc)
             .map_err(|err| ForeignCopyError::before_submit(err, None))?;
-
         let src_image = self
             .import_or_get_foreign_client_image(req.client_key, desc)
             .map_err(|err| ForeignCopyError::before_submit(err, None))?;
-        let (slot_index, dst_image, evicted_staging_id) = self
-            .ensure_foreign_copy_staging(
-                req.pool_key,
-                LinearImageSpec {
-                    width: desc.width,
-                    height: desc.height,
-                    fourcc: desc.fourcc,
-                    row_pitch,
-                },
-            )
-            .map_err(|err| ForeignCopyError::before_submit(err, None))?;
+        Ok((
+            src_image,
+            LinearImageSpec {
+                width: desc.width,
+                height: desc.height,
+                fourcc: desc.fourcc,
+                row_pitch,
+            },
+        ))
+    }
+
+    fn submit_foreign_copy_into_slot(
+        &mut self,
+        mut req: ForeignCopyRequest<'_>,
+        src_image: vk::Image,
+        (slot_index, dst_image, evicted_staging_id): (usize, vk::Image, Option<u64>),
+    ) -> Result<ForeignCopyResult, ForeignCopyError> {
+        let desc = req.client_desc;
         let wait_sem = self
             .import_temporary_wait_sync_fd(req.client_acquire_sync_fd.take())
             .map_err(|err| ForeignCopyError::before_submit(err, evicted_staging_id))?;
@@ -375,7 +434,48 @@ impl VulkanTransferContext {
             }
             RingSlotChoice::AppendNew(idx) | RingSlotChoice::ReplaceWait(idx) => idx,
         };
-        self.allocate_and_store_slot(pool_key, slot_index, spec)
+        self.allocate_and_store_slot(pool_key, slot_index, spec, true)
+    }
+
+    fn try_ensure_foreign_copy_staging(
+        &mut self,
+        pool_key: u64,
+        spec: LinearImageSpec,
+    ) -> Result<Option<(usize, vk::Image, Option<u64>)>, GpuError> {
+        let (slot_states, next_slot) = {
+            let pool = self.foreign_copy_surface_mut(pool_key);
+            let states: Vec<(bool, bool)> = pool
+                .slots
+                .iter()
+                .map(|entry| {
+                    let matches = entry.matches_spec(spec.width, spec.height, spec.fourcc);
+                    let ready = Self::slot_ready_without_wait(entry);
+                    (matches, ready)
+                })
+                .collect();
+            (states, pool.next_slot)
+        };
+        let Some(choice) =
+            select_nonblocking_foreign_ring_slot(&slot_states, next_slot, FOREIGN_COPY_RING_SLOTS)
+        else {
+            return Ok(None);
+        };
+        let slot_index = match choice {
+            RingSlotChoice::Reuse(idx) => {
+                let pool = self.foreign_copy_surface_mut(pool_key);
+                if let Some(entry) = pool.entry_mut(idx) {
+                    entry.r_done_sync_fd = None;
+                }
+                pool.advance_after(idx);
+                let Some(image) = pool.entry(idx).map(|entry| entry.image) else {
+                    return Ok(None);
+                };
+                return Ok(Some((idx, image, None)));
+            }
+            RingSlotChoice::AppendNew(idx) | RingSlotChoice::ReplaceWait(idx) => idx,
+        };
+        self.allocate_and_store_slot(pool_key, slot_index, spec, false)
+            .map(Some)
     }
 
     fn allocate_and_store_slot(
@@ -383,6 +483,7 @@ impl VulkanTransferContext {
         pool_key: u64,
         slot_index: usize,
         spec: LinearImageSpec,
+        wait_for_old: bool,
     ) -> Result<(usize, vk::Image, Option<u64>), GpuError> {
         let id = next_foreign_copy_gen();
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
@@ -406,10 +507,14 @@ impl VulkanTransferContext {
         self.foreign_copy_surface_mut(pool_key)
             .advance_after(slot_index);
         let evicted_staging_id = old.map(|old_entry| {
-            if let Some(fd) = old_entry.r_done_sync_fd.as_ref() {
-                let _ = wait_sync_fd_blocking(fd.as_fd(), Some(FOREIGN_COPY_WAIT_TIMEOUT_MS));
+            if wait_for_old {
+                if let Some(fd) = old_entry.r_done_sync_fd.as_ref() {
+                    let _ = wait_sync_fd_blocking(fd.as_fd(), Some(FOREIGN_COPY_WAIT_TIMEOUT_MS));
+                }
+                self.wait_queue_idle_unless_lost();
+            } else if old_entry.r_done_sync_fd.is_none() {
+                self.wait_queue_idle_unless_lost();
             }
-            self.wait_queue_idle_unless_lost();
             destroy_image_and_memories(self.device(), old_entry.image, [old_entry.memory]);
             old_entry.id
         });

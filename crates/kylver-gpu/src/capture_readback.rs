@@ -590,12 +590,24 @@ const BLIT_FLAG_FORCE_OPAQUE: u32 = 2;
 const BLIT_FLAG_ENCODE_SRGB: u32 = 4;
 const BLIT_FLAG_HDR_TO_SDR_TONEMAP: u32 = 8;
 const BLIT_FLAG_HDR_TO_PQ10: u32 = 16;
+pub const BLIT_FLAG_SRC_PQ10: u32 = 32;
+pub const BLIT_FLAG_SRC_SWAP_RB: u32 = 64;
+
+#[must_use]
+pub const fn src_fourcc_swaps_rb(fourcc: u32) -> bool {
+    matches!(
+        fourcc,
+        crate::format_table::DRM_FORMAT_XRGB2101010 | crate::format_table::DRM_FORMAT_ARGB2101010
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CaptureColorTransform {
     PassThrough,
     HdrToSdrTonemap,
     HdrToPq10,
+    Pq10ToSdrTonemap,
+    Pq10ToLinearF16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -673,6 +685,12 @@ impl CaptureBlitPlan {
             CaptureColorTransform::PassThrough => {}
             CaptureColorTransform::HdrToSdrTonemap => flags |= BLIT_FLAG_HDR_TO_SDR_TONEMAP,
             CaptureColorTransform::HdrToPq10 => flags |= BLIT_FLAG_HDR_TO_PQ10,
+            CaptureColorTransform::Pq10ToSdrTonemap => {
+                flags |= BLIT_FLAG_SRC_PQ10 | BLIT_FLAG_HDR_TO_SDR_TONEMAP;
+            }
+            CaptureColorTransform::Pq10ToLinearF16 => {
+                flags |= BLIT_FLAG_SRC_PQ10;
+            }
         }
         flags
     }
@@ -709,8 +727,16 @@ fn derive_capture_color_transform(
         (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgb10a2Unorm) => {
             Ok(CaptureColorTransform::HdrToPq10)
         }
-        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float) => {
+        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float)
+        | (wgpu::TextureFormat::Rgb10a2Unorm, wgpu::TextureFormat::Rgb10a2Unorm) => {
             Ok(CaptureColorTransform::PassThrough)
+        }
+        (
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
+        ) => Ok(CaptureColorTransform::Pq10ToSdrTonemap),
+        (wgpu::TextureFormat::Rgb10a2Unorm, wgpu::TextureFormat::Rgba16Float) => {
+            Ok(CaptureColorTransform::Pq10ToLinearF16)
         }
         (s, d) if is_8bit_capture_format(s) && is_8bit_capture_format(d) => {
             Ok(CaptureColorTransform::PassThrough)
@@ -728,7 +754,10 @@ pub fn select_capture_blit_plan(
     dst_supports_copy_dst: bool,
     dst_supports_render_attachment: bool,
 ) -> Result<CaptureBlitPlan, GpuError> {
-    if src_format != wgpu::TextureFormat::Rgba16Float {
+    if !matches!(
+        src_format,
+        wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgb10a2Unorm
+    ) {
         let _ = CapturePixelFormat::from_wgpu_format(src_format)?;
     }
     if !is_supported_capture_dmabuf_fourcc(dst_format.fourcc) {
@@ -1113,6 +1142,7 @@ impl DmabufCaptureBlitter {
             dst_view: target.view(),
             dst_wgpu_format: dst_format.wgpu_format,
             plan,
+            src_swap_rb: false,
             contents: req.contents,
             hdr_tonemap: req.hdr_tonemap,
         };
@@ -1324,6 +1354,7 @@ impl DmabufCaptureBlitter {
             dst_view: &dst_view,
             dst_wgpu_format: dst_format.wgpu_format,
             plan,
+            src_swap_rb: false,
             contents: CaptureTargetContents::Discard,
             hdr_tonemap,
         }
