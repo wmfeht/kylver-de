@@ -114,7 +114,10 @@ fn assert_rejected_modifiers(tiled: u64, props: &[ash::vk::DrmFormatModifierProp
 }
 
 pub(super) fn assert_copy_barriers(fake_img: ash::vk::Image) {
-    use crate::dmabuf_bridge::{capture_dst_acquire_barrier, capture_dst_release_barrier};
+    use crate::dmabuf_bridge::{
+        CaptureTargetContents, capture_dst_acquire_barrier,
+        capture_dst_acquire_barrier_with_contents, capture_dst_release_barrier,
+    };
     use ash::vk;
     let acq_copy = capture_dst_acquire_barrier(fake_img, 3, true);
     assert_eq!(
@@ -124,6 +127,33 @@ pub(super) fn assert_copy_barriers(fake_img: ash::vk::Image) {
     assert_eq!(acq_copy.dst_queue_family_index, 3);
     assert_eq!(acq_copy.old_layout, vk::ImageLayout::UNDEFINED);
     assert_eq!(acq_copy.new_layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+
+    let acq_copy_keep = capture_dst_acquire_barrier_with_contents(
+        fake_img,
+        3,
+        true,
+        CaptureTargetContents::Preserve,
+    );
+    assert_eq!(acq_copy_keep.old_layout, vk::ImageLayout::GENERAL);
+    assert_eq!(
+        acq_copy_keep.new_layout,
+        vk::ImageLayout::TRANSFER_DST_OPTIMAL
+    );
+    let acq_att_keep = capture_dst_acquire_barrier_with_contents(
+        fake_img,
+        3,
+        false,
+        CaptureTargetContents::Preserve,
+    );
+    assert_eq!(acq_att_keep.old_layout, vk::ImageLayout::GENERAL);
+    assert_eq!(
+        acq_att_keep.new_layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL
+    );
+    assert_eq!(
+        acq_att_keep.dst_access_mask,
+        vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+    );
 
     let rel_copy = capture_dst_release_barrier(fake_img, 3, true);
     assert_eq!(rel_copy.src_queue_family_index, 3);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::wgpu;
+mod async_dmabuf;
 mod blits;
 mod dmabuf;
 mod hdr;
