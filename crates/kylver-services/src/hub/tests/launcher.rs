@@ -250,10 +250,10 @@ fn refresh_preserves_pins_when_write_commits_after_disk_read() {
 
     hub.inner.apply_launcher_refresh(
         &mut stale_snapshot,
-        true,
         crate::hub::launch::RefreshRevs {
             pins: Some(rev_before),
             overrides: None,
+            keep_command_history: true,
         },
     );
     let current = hub.snapshot().launcher.pins.clone();
@@ -264,10 +264,10 @@ fn refresh_preserves_pins_when_write_commits_after_disk_read() {
     assert!(fresh_snapshot.pins.unpin("apps.app-1"));
     hub.inner.apply_launcher_refresh(
         &mut fresh_snapshot,
-        true,
         crate::hub::launch::RefreshRevs {
             pins: Some(rev_after),
             overrides: None,
+            keep_command_history: true,
         },
     );
     let after_fresh = hub.snapshot().launcher.pins.clone();

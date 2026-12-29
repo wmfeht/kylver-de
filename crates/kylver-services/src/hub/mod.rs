@@ -17,6 +17,7 @@ mod brightness;
 mod capture;
 mod configuration;
 mod decorations;
+mod file_index;
 mod init;
 mod launch;
 mod paths;
@@ -131,6 +132,7 @@ struct ServiceHubInner {
     input_store: kylver_tokens::InputConfigStore,
     sync_trigger_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
     launcher_history: crate::LauncherHistoryStore,
+    file_index_lease: Mutex<Option<crate::launcher::file_index::SharedIndexLease>>,
     pins_write_lock: Mutex<()>,
     pins_write_rev: AtomicU64,
     app_overrides_write_lock: Mutex<()>,
@@ -162,6 +164,10 @@ impl ServiceHubInner {
         self.clipboard.stop_watchers();
         self.thumbnails.shutdown();
         let _ = self.launcher_history.flush_default();
+        *self
+            .file_index_lease
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         for task in self
             .tasks
             .lock()

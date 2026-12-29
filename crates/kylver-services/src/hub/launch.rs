@@ -25,6 +25,7 @@ struct StoreAccess<'a, S> {
 pub(super) struct RefreshRevs {
     pub(super) pins: Option<u64>,
     pub(super) overrides: Option<u64>,
+    pub(super) keep_command_history: bool,
 }
 
 fn load_store_checked<T: Default>(
@@ -42,23 +43,6 @@ fn load_store_checked<T: Default>(
             errors.push(format!("could not read {label}: {err}"));
             None
         }
-    }
-}
-
-fn default_file_index_roots(home: &Path) -> Vec<std::path::PathBuf> {
-    let candidates = [
-        home.join("Documents"),
-        home.join("Downloads"),
-        home.join("Desktop"),
-        home.join("Pictures"),
-        home.join("Music"),
-        home.join("Videos"),
-    ];
-    let existing: Vec<std::path::PathBuf> = candidates.into_iter().filter(|p| p.is_dir()).collect();
-    if existing.is_empty() {
-        vec![home.to_path_buf()]
-    } else {
-        existing
     }
 }
 
@@ -107,6 +91,7 @@ impl ServiceHubInner {
         let revs = RefreshRevs {
             pins: loaded_pins.is_some().then_some(pins_rev_before),
             overrides: loaded_overrides.is_some().then_some(overrides_rev_before),
+            keep_command_history: false,
         };
         let mut next = LauncherSnapshot::load_from_with_loaded_pins(LoadFromParams {
             app_dirs: &self.paths.app_dirs,
@@ -127,7 +112,13 @@ impl ServiceHubInner {
         if next.recent_files_status == RecentFilesStatus::Unavailable {
             errors.push("could not read recently-used.xbel".to_owned());
         }
-        self.apply_launcher_refresh(&mut next, disk_command_history.is_none(), revs);
+        self.apply_launcher_refresh(
+            &mut next,
+            RefreshRevs {
+                keep_command_history: disk_command_history.is_none(),
+                ..revs
+            },
+        );
         LauncherRefreshReport {
             completed: true,
             apps: next.menu_tree.child_count("apps"),
@@ -138,40 +129,9 @@ impl ServiceHubInner {
         }
     }
 
-    pub(super) fn apply_launcher_refresh(
-        &self,
-        next: &mut LauncherSnapshot,
-        keep_command_history: bool,
-        revs: RefreshRevs,
-    ) {
+    pub(super) fn apply_launcher_refresh(&self, next: &mut LauncherSnapshot, revs: RefreshRevs) {
         self.mutate_slice(ServiceSlice::Launcher, |snap| {
-            // Sync open_windows from the live compositor snapshot under the write lock so
-            // concurrent compositor updates during disk scanning are never clobbered.
-            next.open_windows = snap
-                .compositor
-                .visible_windows()
-                .into_iter()
-                .map(OpenWindowEntry::from)
-                .collect();
-            if keep_command_history {
-                next.command_history = snap.launcher.command_history.clone();
-            }
-            if next.file_index.is_empty() && !snap.launcher.file_index.is_empty() {
-                next.file_index = snap.launcher.file_index.clone();
-            }
-            let mut reapply_overrides = false;
-            if revs.pins != Some(self.pins_write_rev.load(Ordering::Acquire)) {
-                next.pins = snap.launcher.pins.clone();
-                reapply_overrides = true;
-            }
-            if revs.overrides != Some(self.app_overrides_write_rev.load(Ordering::Acquire)) {
-                next.app_overrides = snap.launcher.app_overrides.clone();
-                reapply_overrides = true;
-            }
-            if reapply_overrides {
-                next.apply_app_overrides();
-            }
-            next.apply_hidden_apps(&snap.config.launcher.hidden_apps);
+            self.merge_launcher_refresh(snap, next, revs);
             if *snap.launcher == *next {
                 false
             } else {
@@ -179,6 +139,52 @@ impl ServiceHubInner {
                 true
             }
         });
+    }
+
+    fn merge_launcher_refresh(
+        &self,
+        snap: &crate::ShellSnapshot,
+        next: &mut LauncherSnapshot,
+        revs: RefreshRevs,
+    ) {
+        // Sync open_windows from the live compositor snapshot under the write lock so
+        // concurrent compositor updates during disk scanning are never clobbered.
+        next.open_windows = snap
+            .compositor
+            .visible_windows()
+            .into_iter()
+            .map(OpenWindowEntry::from)
+            .collect();
+        if revs.keep_command_history {
+            next.command_history = snap.launcher.command_history.clone();
+        }
+        let has_live_index =
+            !snap.launcher.file_index.is_empty() || snap.launcher.file_index.is_indexing();
+        if next.file_index.is_empty() && has_live_index {
+            next.file_index = snap.launcher.file_index.clone();
+        }
+        self.merge_stale_stores(&snap.launcher, next, revs);
+        next.apply_hidden_apps(&snap.config.launcher.hidden_apps);
+    }
+
+    fn merge_stale_stores(
+        &self,
+        live: &LauncherSnapshot,
+        next: &mut LauncherSnapshot,
+        revs: RefreshRevs,
+    ) {
+        let pins_stale = revs.pins != Some(self.pins_write_rev.load(Ordering::Acquire));
+        let overrides_stale =
+            revs.overrides != Some(self.app_overrides_write_rev.load(Ordering::Acquire));
+        if pins_stale {
+            next.pins = live.pins.clone();
+        }
+        if overrides_stale {
+            next.app_overrides = live.app_overrides.clone();
+        }
+        if pins_stale || overrides_stale {
+            next.apply_app_overrides();
+        }
     }
 
     fn collect_app_dir_errors(&self) -> Vec<String> {
@@ -201,28 +207,6 @@ impl ServiceHub {
 
     pub fn refresh_launcher_with_report(&self) -> LauncherRefreshReport {
         self.inner.refresh_launcher_with_report()
-    }
-
-    pub fn spawn_file_index_scan(&self) {
-        let hub = self.clone();
-        drop(self.spawn_blocking(move || {
-            let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-                return;
-            };
-            let roots = default_file_index_roots(&home);
-            let index = crate::launcher::FileIndex::scan_roots(
-                &roots,
-                Some(&home),
-                &crate::launcher::FileIndexLimits::default(),
-            );
-            hub.inner.mutate_slice(ServiceSlice::Launcher, |snap| {
-                if snap.launcher.file_index == index {
-                    return false;
-                }
-                Arc::make_mut(&mut snap.launcher).file_index = index;
-                true
-            });
-        }));
     }
 
     pub fn remove_recent_file(&self, path: &Path) -> Result<bool, ServiceError> {

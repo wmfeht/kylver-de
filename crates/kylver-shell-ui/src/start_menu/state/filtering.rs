@@ -176,7 +176,7 @@ impl StartMenuState {
         let scope = self.prefix_search_scope()?;
         Some(prefix_empty_copy(
             scope,
-            !self.launcher.file_index.is_empty(),
+            !self.launcher.file_index.is_empty() || self.launcher.file_index.is_indexing(),
             self.effective_recent_status(),
         ))
     }

@@ -140,10 +140,36 @@ fn command_footer_content(state: &StartMenuState) -> FooterContent {
     }
 }
 
+fn files_index_status(state: &StartMenuState) -> Option<String> {
+    if state.prefix_search_scope() != Some(PrefixScope::Files) {
+        return None;
+    }
+    let index = &state.launcher.file_index;
+    let label = if index.is_indexing() {
+        "Indexing…"
+    } else if index.coverage().is_partial() {
+        "Partial index"
+    } else {
+        return None;
+    };
+    let count = state.current_item_count();
+    if count == 0 {
+        Some(label.to_owned())
+    } else if count == 1 {
+        Some(format!("1 match · {label}"))
+    } else {
+        Some(format!("{count} matches · {label}"))
+    }
+}
+
 fn prefix_empty_footer_title(state: &StartMenuState, heading: &str) -> String {
     match state.prefix_search_scope() {
         Some(PrefixScope::Windows) => "Open Windows · 0".to_owned(),
-        Some(PrefixScope::Files) if !state.launcher.file_index.is_empty() => "Files · 0".to_owned(),
+        Some(PrefixScope::Files)
+            if !state.launcher.file_index.is_empty() || state.launcher.file_index.is_indexing() =>
+        {
+            "Files · 0".to_owned()
+        }
         Some(PrefixScope::Files)
             if matches!(
                 state.effective_recent_status(),
@@ -164,7 +190,7 @@ fn prefix_empty_footer_content(state: &StartMenuState, heading: &str) -> FooterC
     hints.push(FooterHint::new(KeycapKind::Key("Esc"), "Clear"));
     FooterContent::Hints {
         title: Some(prefix_empty_footer_title(state, heading)),
-        status: None,
+        status: files_index_status(state),
         hints,
     }
 }
@@ -214,7 +240,7 @@ fn search_footer_content(state: &StartMenuState) -> FooterContent {
     hints.push(FooterHint::new(KeycapKind::Key("Esc"), "Clear"));
     FooterContent::Hints {
         title: state.selected_footer_title(),
-        status: None,
+        status: files_index_status(state),
         hints,
     }
 }
@@ -505,13 +531,18 @@ fn footer_hints_cluster(status: Option<String>, hints: Vec<FooterHint>, look: &K
         .role("status")
         .label(a11y_label)
         .gap(FOOTER_HINT_GAP)
-        .items_center();
+        .items_center()
+        .shrink()
+        .min_w(0.0);
     if let Some(st) = status {
         cluster = cluster.child(
             text(st)
                 .key("startmenu-footer-status")
                 .font(scaled_font(look, kit.ty.small_medium))
                 .color(kit.c.text_accent)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
                 .a11y_hidden(),
         );
     }

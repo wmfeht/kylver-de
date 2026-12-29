@@ -1,348 +1,502 @@
 // SPDX-License-Identifier: MIT
 
-use std::collections::VecDeque;
-use std::fs;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, mpsc::Receiver},
+    time::Duration,
+};
 
-use crate::launcher::fzf::fzf_score;
 use crate::launcher::model::{DisplayRow, LauncherActionKind, MenuKind, RowSection};
 
-pub const DEFAULT_FILE_INDEX_MAX_ENTRIES: usize = 4_096;
-pub const DEFAULT_FILE_INDEX_MAX_DEPTH: usize = 5;
-pub const DEFAULT_FILE_INDEX_BUDGET: Duration = Duration::from_millis(250);
+pub mod exclusions;
+mod item;
+pub mod path_match;
+mod refresh;
+mod scoring;
+mod session;
+mod shared;
+mod walk;
 
-const SKIP_DIR_NAMES: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    "target",
-    ".cache",
-    ".cargo",
-    ".rustup",
-    ".local/share/Trash",
-    "__pycache__",
+pub use exclusions::SearchExclusions;
+pub(crate) use item::fold_char;
+pub use item::{
+    FileIndexLimits, IndexOptions, IndexedFile, IndexedFileMatch, SearchCoverage, SearchEvent,
+    SearchHandle, SearchItem, SearchLimits, fold_for_search,
+};
+use item::{TraversalBudget, WalkProgress};
+pub use path_match::{Frecency, PathMatcher, PathQuery, SplitHighlights, TextScore};
+pub use refresh::refresh_search_indexes_for_directory;
+pub(crate) use shared::SearchCommand;
+pub use shared::SharedIndex;
+pub(crate) use shared::SharedIndexLease;
+
+pub const RESULT_LIMIT: usize = 100;
+pub const PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
+pub const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+pub const MAX_INDEX_ENTRIES: usize = 200_000;
+pub const MAX_INDEX_DEPTH: usize = 64;
+pub const INDEX_TIME_BUDGET: Duration = Duration::from_secs(10);
+pub const INITIAL_DIRECTORY_BATCH: usize = 1;
+pub const MAX_PENDING_DIRECTORIES: usize = 4_096;
+
+pub const DEFAULT_FILE_INDEX_MAX_ENTRIES: usize = MAX_INDEX_ENTRIES;
+pub const DEFAULT_FILE_INDEX_MAX_DEPTH: usize = MAX_INDEX_DEPTH;
+pub const DEFAULT_FILE_INDEX_BUDGET: Duration = INDEX_TIME_BUDGET;
+
+// Keep tool configuration searchable while pruning generated subtrees.
+pub const GENERATED_TREE_GLOBS: [&str; 14] = [
+    "!**/.cache/",
+    "!**/.cargo/registry/",
+    "!**/.cargo/git/",
+    "!**/.rustup/downloads/",
+    "!**/.gradle/caches/",
+    "!**/.gradle/wrapper/dists/",
+    "!**/.m2/repository/",
+    "!**/.npm/_cacache/",
+    "!**/.bun/install/cache/",
+    "!**/go/pkg/mod/",
+    "!**/node_modules/",
+    "!**/target/",
+    "!**/.venv/",
+    "!**/__pycache__/",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IndexedFile {
-    pub path: PathBuf,
-    pub name: String,
-    pub parent_display: String,
-    pub is_dir: bool,
+#[must_use]
+pub fn index_paths(
+    root: PathBuf,
+    show_hidden: bool,
+    frecency: Frecency,
+    limits: SearchLimits,
+) -> (SearchHandle, Receiver<SearchEvent>) {
+    index_paths_with_options(
+        IndexOptions {
+            roots: vec![root],
+            show_hidden,
+            exclusions: SearchExclusions::default(),
+            limits,
+        },
+        frecency,
+    )
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IndexedFileMatch {
-    pub file: IndexedFile,
-    pub score: i64,
-    pub match_ranges: Vec<(usize, usize)>,
-    pub detail_match_ranges: Vec<(usize, usize)>,
+#[must_use]
+pub fn index_paths_with_options(
+    options: IndexOptions,
+    frecency: Frecency,
+) -> (SearchHandle, Receiver<SearchEvent>) {
+    let lease = open_shared_index(options);
+    session::start_search_session(lease, scoring::SearchScorer::paths(Arc::new(frecency)))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FileIndexLimits {
-    pub max_entries: usize,
-    pub max_depth: usize,
-    pub budget: Duration,
+pub(crate) fn open_shared_index(options: IndexOptions) -> SharedIndexLease {
+    let key = shared::IndexKey {
+        target: refresh::RefreshTarget::new(
+            options.roots,
+            options.show_hidden,
+            &options.exclusions,
+        ),
+        limits: options.limits,
+    };
+    SharedIndexLease::adopt(shared_index(key))
 }
 
-impl Default for FileIndexLimits {
-    fn default() -> Self {
-        Self {
-            max_entries: DEFAULT_FILE_INDEX_MAX_ENTRIES,
-            max_depth: DEFAULT_FILE_INDEX_MAX_DEPTH,
-            budget: DEFAULT_FILE_INDEX_BUDGET,
+fn shared_index(key: shared::IndexKey) -> Arc<SharedIndex> {
+    let registry = shared::SHARED_INDEXES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut registry = shared::lock_registry(registry);
+    let shared = registry
+        .iter()
+        .filter(|(candidate, _)| candidate == &key)
+        .filter_map(|(_, index)| index.upgrade())
+        .find(|index| index.try_acquire());
+    if let Some(index) = shared {
+        return index;
+    }
+    let index = Arc::new(SharedIndex::new());
+    registry.push((key.clone(), Arc::downgrade(&index)));
+    refresh::start_indexer(
+        index.clone(),
+        key.target,
+        TraversalBudget::with_limits(key.limits),
+    );
+    index
+}
+
+#[derive(Clone, Debug)]
+enum FileIndexStorage {
+    Static {
+        items: Arc<Vec<SearchItem>>,
+        coverage: SearchCoverage,
+    },
+    Live {
+        shared: Arc<SharedIndex>,
+        revision: usize,
+        entry_count: usize,
+        indexing: bool,
+        coverage: SearchCoverage,
+    },
+}
+
+impl PartialEq for FileIndexStorage {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Static {
+                    items: a,
+                    coverage: ca,
+                },
+                Self::Static {
+                    items: b,
+                    coverage: cb,
+                },
+            ) => ca == cb && (Arc::ptr_eq(a, b) || a == b),
+            (
+                Self::Live {
+                    shared: a,
+                    revision: ra,
+                    entry_count: ea,
+                    indexing: ia,
+                    coverage: ca,
+                },
+                Self::Live {
+                    shared: b,
+                    revision: rb,
+                    entry_count: eb,
+                    indexing: ib,
+                    coverage: cb,
+                },
+            ) => Arc::ptr_eq(a, b) && ra == rb && ea == eb && ia == ib && ca == cb,
+            _ => false,
         }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+impl Eq for FileIndexStorage {}
+
+#[derive(Clone, Debug)]
 pub struct FileIndex {
-    entries: Vec<IndexedFile>,
-    truncated: bool,
+    storage: FileIndexStorage,
+    home: Option<PathBuf>,
+    frecency: Arc<Frecency>,
 }
+
+impl Default for FileIndex {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl PartialEq for FileIndex {
+    fn eq(&self, other: &Self) -> bool {
+        self.storage == other.storage && self.home == other.home
+    }
+}
+
+impl Eq for FileIndex {}
 
 impl FileIndex {
     #[must_use]
-    pub const fn empty() -> Self {
+    pub fn empty() -> Self {
         Self {
-            entries: Vec::new(),
-            truncated: false,
+            storage: FileIndexStorage::Static {
+                items: Arc::new(Vec::new()),
+                coverage: SearchCoverage::default(),
+            },
+            home: None,
+            frecency: Arc::new(Frecency::default()),
         }
     }
 
     #[must_use]
-    pub fn entries(&self) -> &[IndexedFile] {
-        &self.entries
+    pub fn from_shared(
+        shared: Arc<SharedIndex>,
+        home: Option<PathBuf>,
+        frecency: Frecency,
+    ) -> Self {
+        let state = shared
+            .state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let storage = FileIndexStorage::Live {
+            shared: shared.clone(),
+            revision: state.revision,
+            entry_count: state.items.len(),
+            indexing: state.indexing,
+            coverage: state.coverage,
+        };
+        drop(state);
+        Self {
+            storage,
+            home,
+            frecency: Arc::new(frecency),
+        }
     }
 
     #[must_use]
-    pub const fn len(&self) -> usize {
-        self.entries.len()
+    pub fn with_frecency(mut self, frecency: Frecency) -> Self {
+        self.frecency = Arc::new(frecency);
+        self
     }
 
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub fn entries(&self) -> Vec<IndexedFile> {
+        let home = self.home.as_deref();
+        match &self.storage {
+            FileIndexStorage::Static { items, .. } => items
+                .iter()
+                .map(|item| item.to_indexed_file(home))
+                .collect(),
+            FileIndexStorage::Live { shared, .. } => {
+                let state = shared
+                    .state
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state
+                    .items
+                    .iter()
+                    .map(|item| item.to_indexed_file(home))
+                    .collect()
+            }
+        }
     }
 
     #[must_use]
-    pub const fn is_truncated(&self) -> bool {
-        self.truncated
+    pub fn len(&self) -> usize {
+        match &self.storage {
+            FileIndexStorage::Static { items, .. } => items.len(),
+            FileIndexStorage::Live { entry_count, .. } => *entry_count,
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn is_indexing(&self) -> bool {
+        match &self.storage {
+            FileIndexStorage::Static { .. } => false,
+            FileIndexStorage::Live { indexing, .. } => *indexing,
+        }
+    }
+
+    #[must_use]
+    pub fn coverage(&self) -> SearchCoverage {
+        match &self.storage {
+            FileIndexStorage::Static { coverage, .. } | FileIndexStorage::Live { coverage, .. } => {
+                *coverage
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        self.coverage().is_partial()
     }
 
     #[must_use]
     pub fn from_entries(entries: Vec<IndexedFile>) -> Self {
+        let items = entries.iter().map(SearchItem::from_indexed_file).collect();
         Self {
-            entries,
-            truncated: false,
+            storage: FileIndexStorage::Static {
+                items: Arc::new(items),
+                coverage: SearchCoverage::default(),
+            },
+            home: None,
+            frecency: Arc::new(Frecency::default()),
         }
     }
 
     #[must_use]
     pub fn scan_roots(roots: &[PathBuf], home: Option<&Path>, limits: &FileIndexLimits) -> Self {
-        let mut scanner = FileScanner {
-            start: Instant::now(),
-            home,
-            limits,
-            entries: Vec::new(),
-            queue: VecDeque::new(),
-            truncated: false,
+        Self::scan_roots_with_exclusions(roots, home, limits, &SearchExclusions::default())
+    }
+
+    #[must_use]
+    pub fn scan_roots_with_exclusions(
+        roots: &[PathBuf],
+        home: Option<&Path>,
+        limits: &FileIndexLimits,
+        exclusions: &SearchExclusions,
+    ) -> Self {
+        let index = SharedIndex::new();
+        let spec = walk::WalkSpec {
+            roots: roots.to_vec(),
+            show_hidden: false,
+            budget: TraversalBudget {
+                max_entries: limits.max_entries,
+                max_depth: limits.max_depth,
+                time_budget: limits.budget,
+                initial_directory_batch: INITIAL_DIRECTORY_BATCH,
+                max_pending_directories: MAX_PENDING_DIRECTORIES,
+            },
+            exclusions: exclusions.clone(),
         };
-        for root in roots {
-            scanner.enqueue_root(root);
-        }
-        while let Some(dir_entry) = scanner.queue.pop_front() {
-            if scanner.hit_limit() {
-                break;
-            }
-            scanner.scan_dir(dir_entry);
-        }
+        walk::build_index(&index, spec);
+        let state = index
+            .state
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         Self {
-            entries: scanner.entries,
-            truncated: scanner.truncated,
+            storage: FileIndexStorage::Static {
+                items: Arc::new(state.items),
+                coverage: state.coverage,
+            },
+            home: home.map(Path::to_path_buf),
+            frecency: Arc::new(Frecency::default()),
         }
     }
 
     #[must_use]
     pub fn search(&self, query: &str, limit: usize) -> Vec<IndexedFileMatch> {
+        self.search_with_frecency(query, limit, &self.frecency)
+    }
+
+    #[must_use]
+    pub fn search_with_frecency(
+        &self,
+        query: &str,
+        limit: usize,
+        frecency: &Frecency,
+    ) -> Vec<IndexedFileMatch> {
+        if limit == 0 {
+            return Vec::new();
+        }
         let trimmed = query.trim();
-        let needle = trimmed.to_lowercase();
-        let mut matches: Vec<IndexedFileMatch> = self
-            .entries
-            .iter()
-            .filter_map(|file| match_indexed_file(file, trimmed, &needle))
-            .collect();
-        matches.sort_by(|a, b| {
-            a.score
-                .cmp(&b.score)
-                .then_with(|| a.file.name.to_lowercase().cmp(&b.file.name.to_lowercase()))
-                .then_with(|| a.file.path.cmp(&b.file.path))
-        });
-        matches.truncate(limit);
-        matches
+        let home = self.home.as_deref();
+        match &self.storage {
+            FileIndexStorage::Static { items, .. } => search_items(SearchParams {
+                items,
+                trimmed,
+                limit,
+                home,
+                frecency,
+                check_present: false,
+            }),
+            FileIndexStorage::Live { shared, .. } => {
+                let state = shared
+                    .state
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                search_items(SearchParams {
+                    items: &state.items,
+                    trimmed,
+                    limit,
+                    home,
+                    frecency,
+                    check_present: true,
+                })
+            }
+        }
     }
 
     #[must_use]
     pub fn search_rows(&self, provider_id: &str, query: &str, limit: usize) -> Vec<DisplayRow> {
         self.search(query, limit)
             .into_iter()
-            .map(|hit| DisplayRow {
-                provider_id: provider_id.to_owned(),
-                item_id: format!("file.{}", hit.file.path.display()),
-                kind: MenuKind::RecentFile,
-                badge: crate::launcher::model::AppBadge::None,
-                icon: if hit.file.is_dir {
-                    "folder".to_owned()
-                } else {
-                    "file-text".to_owned()
-                },
-                app_icon: String::new(),
-                icon_path: None,
-                app_id: String::new(),
-                label: hit.file.name.clone(),
-                original_label: hit.file.name,
-                icon_override: None,
-                color_override: None,
-                target: String::new(),
-                detail: hit.file.parent_display,
-                path: hit.file.path.to_string_lossy().into_owned(),
-                child_count: 0,
-                action_kind: LauncherActionKind::OpenFile {
-                    path: hit.file.path,
-                },
-                pinned: false,
-                score: hit.score,
-                section: RowSection::Recent,
-                match_ranges: hit.match_ranges,
-                detail_match_ranges: hit.detail_match_ranges,
-                last_launched: None,
-            })
+            .map(|hit| match_to_display_row(provider_id, hit))
             .collect()
     }
 }
 
-struct DirCursor {
-    dir: PathBuf,
-    depth: usize,
-    root: PathBuf,
+fn match_to_display_row(provider_id: &str, hit: IndexedFileMatch) -> DisplayRow {
+    DisplayRow {
+        provider_id: provider_id.to_owned(),
+        item_id: format!("file.{}", hit.file.path.display()),
+        kind: MenuKind::RecentFile,
+        badge: crate::launcher::model::AppBadge::None,
+        icon: if hit.file.is_dir {
+            "folder".to_owned()
+        } else {
+            "file-text".to_owned()
+        },
+        app_icon: String::new(),
+        icon_path: None,
+        app_id: String::new(),
+        label: hit.file.name.clone(),
+        original_label: hit.file.name,
+        icon_override: None,
+        color_override: None,
+        target: String::new(),
+        detail: hit.file.parent_display,
+        path: hit.file.path.to_string_lossy().into_owned(),
+        child_count: 0,
+        action_kind: LauncherActionKind::OpenFile {
+            path: hit.file.path,
+        },
+        pinned: false,
+        score: hit.score,
+        section: RowSection::Recent,
+        match_ranges: hit.match_ranges,
+        detail_match_ranges: hit.detail_match_ranges,
+        last_launched: None,
+    }
 }
 
-struct FileScanner<'a> {
-    start: Instant,
+struct SearchParams<'a> {
+    items: &'a [SearchItem],
+    trimmed: &'a str,
+    limit: usize,
     home: Option<&'a Path>,
-    limits: &'a FileIndexLimits,
-    entries: Vec<IndexedFile>,
-    queue: VecDeque<DirCursor>,
-    truncated: bool,
+    frecency: &'a Frecency,
+    check_present: bool,
 }
 
-impl FileScanner<'_> {
-    fn hit_limit(&mut self) -> bool {
-        let exceeded = self.entries.len() >= self.limits.max_entries
-            || self.start.elapsed() >= self.limits.budget;
-        if exceeded {
-            self.truncated = true;
-        }
-        exceeded
+fn search_items(params: SearchParams<'_>) -> Vec<IndexedFileMatch> {
+    if params.trimmed.is_empty() {
+        return empty_query_matches(&params);
     }
-
-    fn enqueue_root(&mut self, root: &Path) {
-        let Ok(canon) = fs::canonicalize(root) else {
-            return;
-        };
-        if is_readable_dir(&canon) {
-            self.queue.push_back(DirCursor {
-                dir: canon.clone(),
-                depth: 0,
-                root: canon,
-            });
-        }
-    }
-
-    fn scan_dir(&mut self, cursor: DirCursor) {
-        let Ok(read_dir) = fs::read_dir(&cursor.dir) else {
-            return;
-        };
-        let mut children: Vec<PathBuf> =
-            read_dir.filter_map(Result::ok).map(|e| e.path()).collect();
-        children.sort();
-        for path in children {
-            if self.hit_limit() {
-                break;
-            }
-            self.visit_path(&path, &cursor);
-        }
-    }
-
-    fn visit_path(&mut self, path: &Path, cursor: &DirCursor) {
-        let Some((name, is_dir)) = inspect_regular_entry(path, &cursor.root) else {
-            return;
-        };
-        let parent_display = path
-            .parent()
-            .map_or_else(String::new, |p| format_parent_display(p, self.home));
-        self.entries.push(IndexedFile {
-            path: path.to_path_buf(),
-            name,
-            parent_display,
-            is_dir,
-        });
-        if is_dir && should_descend(path, cursor.depth, self.limits.max_depth) {
-            self.queue.push_back(DirCursor {
-                dir: path.to_path_buf(),
-                depth: cursor.depth + 1,
-                root: cursor.root.clone(),
-            });
-        }
-    }
+    let normalized = fold_for_search(params.trimmed);
+    let scorer = scoring::SearchScorer::paths(Arc::new(params.frecency.clone()));
+    let ranked = scoring::score_index_with_limit(params.items, &normalized, &scorer, params.limit);
+    let mut matcher = PathMatcher::new(&PathQuery::parse(&normalized));
+    ranked
+        .into_iter()
+        .filter(|(_, item)| !params.check_present || session::search_path_present(&item.path))
+        .map(|(rank, item)| build_file_match(item, rank, params.home, &mut matcher))
+        .collect()
 }
 
-fn inspect_regular_entry(path: &Path, root: &Path) -> Option<(String, bool)> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    let ft = meta.file_type();
-    if ft.is_symlink() {
-        return None;
-    }
-    if !ft.is_dir() && !ft.is_file() {
-        return None;
-    }
-    if meta.mode() & 0o444 == 0 {
-        return None;
-    }
-    let name = path.file_name()?.to_string_lossy().into_owned();
-    if should_skip_name(&name, path, root) {
-        return None;
-    }
-    Some((name, ft.is_dir()))
-}
-
-fn should_descend(path: &Path, depth: usize, max_depth: usize) -> bool {
-    depth + 1 < max_depth && is_readable_dir(path)
-}
-
-fn match_indexed_file(file: &IndexedFile, trimmed: &str, needle: &str) -> Option<IndexedFileMatch> {
-    if trimmed.is_empty() {
-        return Some(IndexedFileMatch {
-            file: file.clone(),
-            score: i64::from(file.is_dir),
+fn empty_query_matches(params: &SearchParams<'_>) -> Vec<IndexedFileMatch> {
+    let mut out: Vec<IndexedFileMatch> = params
+        .items
+        .iter()
+        .filter(|item| !params.check_present || session::search_path_present(&item.path))
+        .map(|item| IndexedFileMatch {
+            file: item.to_indexed_file(params.home),
+            score: -i64::from(item.is_directory),
             match_ranges: Vec::new(),
             detail_match_ranges: Vec::new(),
-        });
-    }
-    if let Some(hit) = fzf_score(trimmed, &file.name) {
-        let tier = if file.name.to_lowercase() == needle {
-            -90_000
-        } else {
-            -50_000
-        };
-        let score = tier + (29_990 - i64::from(hit.score.max(0)) * 10);
-        return Some(IndexedFileMatch {
-            file: file.clone(),
-            score,
-            match_ranges: hit.byte_ranges(&file.name),
-            detail_match_ranges: Vec::new(),
-        });
-    }
-    let hit = fzf_score(trimmed, &file.parent_display)?;
-    let score = -10_000 + (29_990 - i64::from(hit.score.max(0)) * 10);
-    Some(IndexedFileMatch {
-        file: file.clone(),
-        score,
-        match_ranges: Vec::new(),
-        detail_match_ranges: hit.byte_ranges(&file.parent_display),
-    })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.score
+            .cmp(&b.score)
+            .then_with(|| a.file.name.to_lowercase().cmp(&b.file.name.to_lowercase()))
+            .then_with(|| a.file.path.cmp(&b.file.path))
+    });
+    out.truncate(params.limit);
+    out
 }
 
-fn should_skip_name(name: &str, path: &Path, root: &Path) -> bool {
-    if name.starts_with('.') {
-        return true;
+fn build_file_match(
+    item: SearchItem,
+    rank: i64,
+    home: Option<&Path>,
+    matcher: &mut PathMatcher,
+) -> IndexedFileMatch {
+    let file = item.to_indexed_file(home);
+    let relative = item.relative_display();
+    let highlights = matcher.highlight_split(&relative, &file.parent_display);
+    IndexedFileMatch {
+        file,
+        // Kylver sorts DisplayRow.score ascending (lower sorts first).
+        score: -rank,
+        match_ranges: highlights.name,
+        detail_match_ranges: highlights.detail,
     }
-    if SKIP_DIR_NAMES.contains(&name) {
-        return true;
-    }
-    let rel = path.strip_prefix(root).unwrap_or(path);
-    let rel_str = rel.to_string_lossy();
-    SKIP_DIR_NAMES
-        .iter()
-        .any(|skip| skip.contains('/') && rel_str.ends_with(skip))
 }
 
-fn is_readable_dir(path: &Path) -> bool {
-    fs::read_dir(path).is_ok()
-}
-
-fn format_parent_display(parent: &Path, home: Option<&Path>) -> String {
-    if let Some(home) = home
-        && let Ok(rel) = parent.strip_prefix(home)
-    {
-        if rel.as_os_str().is_empty() {
-            return "~".to_owned();
-        }
-        return format!("~/{}", rel.display());
-    }
-    parent.to_string_lossy().into_owned()
-}
+#[cfg(test)]
+mod tests;

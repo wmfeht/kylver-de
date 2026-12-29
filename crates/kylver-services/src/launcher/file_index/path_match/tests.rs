@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: MIT
+
+use std::path::{Path, PathBuf};
+
+use super::{Frecency, PathMatcher, PathQuery, TextScore, rank};
+use crate::launcher::{
+    file_index::fold_for_search, history::LauncherHistoryData, model::RecentFile,
+};
+
+fn score(query: &str, path: &str) -> Option<TextScore> {
+    let folded = fold_for_search(path);
+    let name_start = folded.rfind('/').map_or(0, |s| s + 1);
+    PathMatcher::new(&PathQuery::parse(query)).score(&folded, name_start)
+}
+
+fn ranked<'a>(query: &str, paths: &[&'a str]) -> Vec<&'a str> {
+    let mut scored: Vec<_> = paths
+        .iter()
+        .filter_map(|p| score(query, p).map(|s| (rank(s, 0), *p)))
+        .collect();
+    scored.sort_by_key(|(r, _)| std::cmp::Reverse(*r));
+    scored.into_iter().map(|(_, p)| p).collect()
+}
+
+fn highlighted<'a>(query: &str, path: &'a str) -> Vec<&'a str> {
+    let name_start = path.rfind('/').map_or(0, |s| s + 1);
+    PathMatcher::new(&PathQuery::parse(query))
+        .highlight(path, name_start)
+        .into_iter()
+        .map(|r| &path[r])
+        .collect()
+}
+
+#[test]
+fn path_matching_ranks_terms_and_operators() {
+    let paths = [
+        "git/trading/README.md",
+        "git/notes/README.md",
+        "archive/trading/README.md",
+        "git/trading/src/main.rs",
+    ];
+    assert_eq!(
+        ranked("readme trading git", &paths),
+        ["git/trading/README.md"]
+    );
+    assert_eq!(
+        ranked("GIT Trad READ", &paths),
+        ["git/trading/README.md", "git/notes/README.md"]
+    );
+    let docs = [
+        "readme-drafts/notes.txt",
+        "docs/a/b/c/rdme.txt",
+        "docs/README.md",
+    ];
+    assert_eq!(
+        ranked("readme", &docs),
+        ["docs/README.md", "readme-drafts/notes.txt"]
+    );
+    assert_eq!(
+        ranked("docs rdme", &docs),
+        ["docs/a/b/c/rdme.txt", "docs/README.md"]
+    );
+    assert!(
+        score("report", "r/e/p/o/r/t.txt").expect("ok")
+            < score("report", "a/report.txt").expect("ok")
+    );
+
+    for (q, path, matched) in [
+        ("^src", "src/lib.rs", true),
+        ("^src", "app/src/lib.rs", false),
+        (".rs$", "src/lib.rs", true),
+        (".rs$", "src/lib.rs.bak", false),
+        ("'lib", "src/lib.rs", true),
+        ("'lib", "src/l_i_b.rs", false),
+        ("lib !test", "src/lib.rs", true),
+        ("lib !test", "tests/lib.rs", false),
+        ("!test", "src/lib.rs", true),
+        ("! ^ $", "src/lib.rs", false),
+    ] {
+        assert_eq!(score(q, path).is_some(), matched, "{q} on {path}");
+    }
+}
+
+#[test]
+fn path_matching_highlights_unicode_and_splits() {
+    assert_eq!(
+        highlighted("git trading readme", "git/trading/README.md"),
+        ["git", "trading", "README"]
+    );
+    assert_eq!(highlighted("read", "readers/notes/README.md"), ["READ"]);
+    assert_eq!(highlighted("lib !test", "src/lib.rs"), ["lib"]);
+    assert!(highlighted("zzz", "src/lib.rs").is_empty());
+    assert_eq!(highlighted("über ä", "Über/Ärger.txt"), ["Über", "Ä"]);
+    assert_eq!(highlighted("ilk", "Belgeler/İlk taslak.txt"), ["İlk"]);
+    assert_eq!(highlighted("i̇stanbul", "İstanbul.txt"), ["İstanbul"]);
+    assert_eq!(
+        highlighted("istanbul", "I\u{307}stanbul.txt"),
+        ["I\u{307}stanbul"]
+    );
+    assert_eq!(fold_for_search("İSTANBUL ısparta"), "istanbul isparta");
+    assert_eq!(fold_for_search("ASCII"), "ascii");
+    assert_eq!(fold_for_search("cafe\u{301}"), "café");
+
+    let mut m = PathMatcher::new(&PathQuery::parse("trading read"));
+    assert_eq!(
+        m.name_highlight(
+            Path::new("/home/me/git"),
+            Path::new("/home/me/git/trading/README.md")
+        ),
+        vec![0..4]
+    );
+    assert!(
+        m.name_highlight(
+            Path::new("/home/me/git"),
+            Path::new("/home/me/git/trading/notes")
+        )
+        .is_empty()
+    );
+    let highlights = m.highlight_split("trading/README.md", "~/trading");
+    assert_eq!(highlights.name, vec![(0, 4)]);
+    assert_eq!(highlights.detail, vec![(2, 9)]);
+    assert_eq!(
+        &"README.md"[highlights.name[0].0..highlights.name[0].1],
+        "READ"
+    );
+    assert_eq!(
+        &"~/trading"[highlights.detail[0].0..highlights.detail[0].1],
+        "trading"
+    );
+}
+
+#[test]
+fn frecency_bias_decays_by_distance_caps_and_preserves_name_tier() {
+    let frec = |root: &str, es: &[(&str, f64)]| {
+        Frecency::within(
+            Path::new(root),
+            es.iter().map(|(p, f)| (PathBuf::from(p), *f)),
+        )
+    };
+    let h = frec("/home/me", &[("/home/me/git/trading", 40.0)]);
+    let folder = h.bias(Path::new("/home/me/git/trading"), true);
+    assert!(folder > 0 && folder == h.bias(Path::new("/home/me/git/trading/README.md"), false));
+    assert_eq!(h.bias(Path::new("/home/me/git/notes"), true), 0);
+
+    let huge = frec("/home/me", &[("/home/me/hot", 1e12)]);
+    assert_eq!(huge.bias(Path::new("/home/me/hot/a.rs"), false), 48);
+
+    let dec = frec(
+        "/home/me",
+        &[("/home/me/git", 40.0), ("/home/me/git/a/b", 1.0)],
+    );
+    let (d0, d1, d2) = (
+        dec.bias(Path::new("/home/me/git/f"), false),
+        dec.bias(Path::new("/home/me/git/a/f"), false),
+        dec.bias(Path::new("/home/me/git/a/c/f"), false),
+    );
+    assert!(d0 > d1 && d1 > d2 && d2 > 0 && dec.bias(Path::new("/home/me/git/a/b/f"), false) < d1);
+
+    let scoped = frec(
+        "/home/me/git",
+        &[
+            ("/home/me", 1_000.0),
+            ("/home/me/git", 1_000.0),
+            ("/srv/git/x", 1_000.0),
+        ],
+    );
+    assert_eq!(
+        (
+            scoped.bias(Path::new("/home/me/git/x/f"), false),
+            scoped.bias(Path::new("/home/me/git/x"), true)
+        ),
+        (0, 0)
+    );
+
+    let tiered = frec(
+        "/home/me",
+        &[
+            ("/home/me/old/trading", 0.25),
+            ("/home/me/git/trading", 10_000.0),
+        ],
+    );
+    let rank_of = |p: &str| {
+        rank(
+            score("trading readme", p).expect("ok"),
+            tiered.bias(&Path::new("/home/me").join(p), false),
+        )
+    };
+    assert!(rank_of("git/trading/README.md") > rank_of("old/trading/README.md"));
+    assert!(rank_of("old/trading/README.md") > rank_of("git/trading/readme-notes/plan.txt"));
+}
+
+#[test]
+fn frecency_from_launcher_uses_history_and_recent_files() {
+    let root = Path::new("/home/tester");
+    let mut history = LauncherHistoryData::default();
+    assert!(history.record_at("/home/tester/work/spec.md", 1_000));
+    assert!(history.record_at("firefox.desktop", 1_000));
+    let recent = vec![RecentFile {
+        path: PathBuf::from("/home/tester/notes/todo.txt"),
+        name: "todo.txt".to_owned(),
+        parent_display: "~/notes".to_owned(),
+        is_dir: false,
+        modified_unix: 1_000,
+        relative_time: "now".to_owned(),
+    }];
+    let frecency = Frecency::from_launcher(root, &history, &recent, 1_000);
+    assert!(frecency.bias(Path::new("/home/tester/work/other.md"), false) > 0);
+    assert!(frecency.bias(Path::new("/home/tester/notes/other.txt"), false) > 0);
+    assert_eq!(frecency.bias(Path::new("/home/tester/top.txt"), false), 0);
+}

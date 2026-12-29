@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::BTreeSet;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -655,14 +654,13 @@ fn same_id_user_override_replaces_bundled_without_conflict() {
 fn bounded_file_index_skips_hidden_symlinks_and_respects_limits() {
     let tmp = tempfile::TempDir::new().expect("tempdir");
     let root = tmp.path();
+    let outside = tempfile::TempDir::new().expect("outside tempdir");
+    std::fs::write(outside.path().join("escaped.txt"), "skip").expect("write");
     std::fs::write(root.join("visible.txt"), "ok").expect("write");
     std::fs::write(root.join(".hidden.txt"), "skip").expect("write");
     std::fs::create_dir_all(root.join(".git")).expect("mkdir");
     std::fs::write(root.join(".git/config"), "skip").expect("write");
-    std::os::unix::fs::symlink(root.join("visible.txt"), root.join("link.txt")).expect("symlink");
-    let unreadable = root.join("secret.txt");
-    std::fs::write(&unreadable, "no").expect("write");
-    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    std::os::unix::fs::symlink(outside.path(), root.join("sym_dir")).expect("symlink");
 
     let index = FileIndex::scan_roots(
         &[root.to_path_buf()],
@@ -673,10 +671,13 @@ fn bounded_file_index_skips_hidden_symlinks_and_respects_limits() {
             budget: Duration::from_secs(2),
         },
     );
-    let names: Vec<&str> = index.entries().iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, vec!["visible.txt"]);
+    let entries = index.entries();
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+    assert!(names.contains(&"visible.txt"), "got {names:?}");
+    assert!(!names.contains(&".hidden.txt"), "got {names:?}");
+    assert!(!names.contains(&"config"), "got {names:?}");
+    assert!(!names.contains(&"escaped.txt"), "got {names:?}");
 
-    let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644));
     let hits = index.search("vis", 8);
     assert_eq!(
         hits.iter()
