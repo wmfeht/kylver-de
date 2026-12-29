@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
+    collections::HashMap,
     fs::File,
     io,
     os::{
         fd::{AsFd, OwnedFd},
         unix::fs::FileExt,
     },
+    path::PathBuf,
 };
 
 use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
@@ -24,20 +26,38 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 
+mod allocator;
 mod descriptor;
 mod format;
+mod sync;
 
+pub use allocator::{AllocatedDmabuf, DmabufAllocatorBackend, GbmAllocator};
 pub use descriptor::{
-    DEFAULT_DRM_DEVICE_DIR, DmabufDescriptor, DmabufPlane, MAX_DMABUF_PLANES, decode_dmabuf_dev_t,
-    decode_dmabuf_modifiers, resolve_render_node_for_dev_t, resolve_render_node_in_dir,
+    DEFAULT_DRM_DEVICE_DIR, DEFAULT_SYSFS_DEV_CHAR_DIR, DmabufDescriptor, DmabufPlane,
+    MAX_DMABUF_PLANES, decode_dmabuf_dev_t, decode_dmabuf_modifiers, plane_byte_size,
+    resolve_render_node_for_dev_t, resolve_render_node_in_dir, resolve_render_node_in_dirs,
 };
 pub use format::{
-    BufferAllocationKind, DRM_FORMAT_ABGR8888, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_INVALID,
-    DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XRGB8888, DmabufFormatOffer,
-    FrameGeometry, NegotiatedFormat, PixelFormat, compute_frame_geometry, intersect_modifiers,
+    BufferAllocationKind, DRM_FORMAT_ABGR8888, DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB8888,
+    DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR8888, DRM_FORMAT_XBGR2101010,
+    DRM_FORMAT_XRGB8888, DmabufFormatOffer, FrameGeometry, NegotiatedFormat, PixelFormat,
+    PlaneGeometry, compute_frame_geometry, intersect_modifiers,
+};
+pub use sync::{
+    DMA_BUF_IOCTL_EXPORT_SYNC_FILE, DMA_BUF_IOCTL_IMPORT_SYNC_FILE, DMA_BUF_SYNC_READ,
+    DMA_BUF_SYNC_WRITE, DRM_IOCTL_SYNCOBJ_CREATE, DRM_IOCTL_SYNCOBJ_DESTROY,
+    DRM_IOCTL_SYNCOBJ_EVENTFD, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL,
+    DRM_IOCTL_SYNCOBJ_TRANSFER, DRM_SYNCOBJ_CREATE_SIGNALED,
+    DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+    DmabufSyncFileExport, SyncOps, TimelineCursor, export_dmabuf_sync_file,
+    export_dmabuf_sync_file_with_ops, import_dmabuf_sync_file, import_dmabuf_sync_file_with_ops,
+    is_sync_ioctl_unsupported, syncobj_create, syncobj_create_with_ops, syncobj_destroy,
+    syncobj_destroy_with_ops, syncobj_eventfd, syncobj_eventfd_with_ops, syncobj_handle_to_fd,
+    syncobj_handle_to_fd_with_ops, syncobj_timeline_signal, syncobj_timeline_signal_with_ops,
+    syncobj_transfer, syncobj_transfer_with_ops,
 };
 
-pub const DEFAULT_POOL_SLOTS: usize = 3;
+pub const DEFAULT_POOL_SLOTS: usize = 4;
 
 pub const MAX_POOL_SLOTS: usize = 8;
 
@@ -67,6 +87,8 @@ pub enum PoolError {
     },
     #[error("no compatible capture pixel format found between compositor and consumer")]
     NoCompatibleFormat,
+    #[error("format {format:?} cannot be converted to RGBA8 on CPU (requires packed 8-bit RGB)")]
+    UnsupportedCpuConversion { format: PixelFormat },
     #[error("invalid DMA-BUF descriptor: {0}")]
     InvalidDmabufDescriptor(&'static str),
     #[error("buffer too small: expected at least {expected} bytes, got {actual}")]
@@ -81,6 +103,37 @@ pub enum PoolError {
     MemfdIo(#[source] io::Error),
     #[error("zwp_linux_dmabuf_v1 version {version} does not support create_immed (requires >= 2)")]
     UnsupportedDmabufVersion { version: u32 },
+    #[error("no DRM render node resolved for device {dev_t:?}")]
+    NoRenderNode { dev_t: Option<u64> },
+    #[error("failed to open DRM render node {path}: {source}")]
+    RenderNodeOpen {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("failed to create GBM device for {path}: {source}")]
+    GbmDeviceCreate {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("pixel format fourcc 0x{fourcc:08x} is not supported by drm-fourcc")]
+    UnsupportedGbmFormat { fourcc: u32 },
+    #[error("GBM buffer allocation failed for {format:?} (modifier 0x{modifier:016x}): {source}")]
+    GbmAllocation {
+        format: PixelFormat,
+        modifier: u64,
+        #[source]
+        source: io::Error,
+    },
+    #[error("GBM returned invalid plane count {count} (valid range: 1..={MAX_DMABUF_PLANES})")]
+    GbmInvalidPlaneCount { count: u32 },
+    #[error("failed to export DMA-BUF fd for GBM plane {plane_idx}")]
+    GbmFdExport { plane_idx: u32 },
+    #[error("syncobj timeline point overflow")]
+    TimelinePointOverflow,
+    #[error("syncobj timeline point {requested} must be strictly greater than {previous}")]
+    NonMonotonicTimelinePoint { previous: u64, requested: u64 },
 }
 
 #[must_use]
@@ -512,6 +565,85 @@ impl ShmBufferPool {
         for slot in &mut self.slots {
             slot.destroy_wayland();
         }
+    }
+}
+
+#[derive(Debug)]
+pub struct ExternalBufferSlot {
+    wl_buffer: WlBuffer,
+    wl_pool: Option<WlShmPool>,
+}
+
+impl ExternalBufferSlot {
+    #[must_use]
+    pub const fn new(wl_buffer: WlBuffer, wl_pool: Option<WlShmPool>) -> Self {
+        Self { wl_buffer, wl_pool }
+    }
+
+    #[must_use]
+    pub const fn wl_buffer(&self) -> &WlBuffer {
+        &self.wl_buffer
+    }
+
+    #[must_use]
+    pub const fn wl_pool(&self) -> Option<&WlShmPool> {
+        self.wl_pool.as_ref()
+    }
+}
+
+impl Drop for ExternalBufferSlot {
+    fn drop(&mut self) {
+        self.wl_buffer.destroy();
+        if let Some(pool) = self.wl_pool.take() {
+            pool.destroy();
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ExternalSlotRegistry {
+    slots: HashMap<u64, ExternalBufferSlot>,
+}
+
+impl ExternalSlotRegistry {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn insert(&mut self, slot_id: u64, wl_buffer: WlBuffer, wl_pool: Option<WlShmPool>) {
+        // Dropping any displaced ExternalBufferSlot destroys its WlBuffer and optional WlShmPool.
+        let _ = self
+            .slots
+            .insert(slot_id, ExternalBufferSlot::new(wl_buffer, wl_pool));
+    }
+
+    #[must_use]
+    pub fn get(&self, slot_id: u64) -> Option<&WlBuffer> {
+        self.slots.get(&slot_id).map(ExternalBufferSlot::wl_buffer)
+    }
+
+    #[must_use]
+    pub fn get_slot(&self, slot_id: u64) -> Option<&ExternalBufferSlot> {
+        self.slots.get(&slot_id)
+    }
+
+    pub fn remove(&mut self, slot_id: u64) -> bool {
+        self.slots.remove(&slot_id).is_some()
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
     }
 }
 
