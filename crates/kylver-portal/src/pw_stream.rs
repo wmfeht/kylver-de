@@ -44,8 +44,8 @@ use tracing::{debug, warn};
 use crate::{
     dmabuf_pool::{
         BufferAllocationKind, DEFAULT_POOL_SLOTS, DRM_FORMAT_MOD_INVALID, DmabufAllocatorBackend,
-        DmabufFormatOffer, GbmAllocator, PixelFormat, PoolError, compute_frame_geometry,
-        intersect_modifiers,
+        DmabufFormatOffer, FrameGeometry, GbmAllocator, PixelFormat, PoolError,
+        compute_frame_geometry, intersect_modifiers,
     },
     wayland_capture::{CursorMode, CursorState, DamageRect},
 };
@@ -416,21 +416,35 @@ struct VideoOffer {
 }
 
 fn colorimetry_properties(pixel_fmt: PixelFormat) -> [Property; 3] {
-    let (transfer, primaries) = if pixel_fmt.is_hdr() {
-        (
+    let (range, transfer, primaries) = match pixel_fmt {
+        PixelFormat::P010 => (
+            spa_sys::SPA_VIDEO_COLOR_RANGE_16_235,
             ffi::SPA_VIDEO_TRANSFER_SMPTE2084,
             ffi::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
-        )
-    } else {
-        (
+        ),
+        PixelFormat::Nv12 => (
+            spa_sys::SPA_VIDEO_COLOR_RANGE_16_235,
+            spa_sys::SPA_VIDEO_TRANSFER_BT709,
+            spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
+        ),
+        PixelFormat::Xbgr2101010 | PixelFormat::Abgr2101010 => (
+            spa_sys::SPA_VIDEO_COLOR_RANGE_0_255,
+            ffi::SPA_VIDEO_TRANSFER_SMPTE2084,
+            ffi::SPA_VIDEO_COLOR_PRIMARIES_BT2020,
+        ),
+        PixelFormat::Xrgb8888
+        | PixelFormat::Argb8888
+        | PixelFormat::Xbgr8888
+        | PixelFormat::Abgr8888 => (
+            spa_sys::SPA_VIDEO_COLOR_RANGE_0_255,
             spa_sys::SPA_VIDEO_TRANSFER_SRGB,
             spa_sys::SPA_VIDEO_COLOR_PRIMARIES_BT709,
-        )
+        ),
     };
     [
         Property::new(
             FormatProperties::VideoColorRange.as_raw(),
-            Value::Id(Id(spa_sys::SPA_VIDEO_COLOR_RANGE_0_255)),
+            Value::Id(Id(range)),
         ),
         Property::new(
             FormatProperties::VideoTransferFunction.as_raw(),
@@ -568,25 +582,40 @@ impl VideoOffer {
     }
 }
 
-fn ordered_dmabuf_offers(offers: &[DmabufFormatOffer]) -> Vec<(PixelFormat, &[u64])> {
-    let mut sdr = Vec::new();
-    let mut seen_sdr = Vec::new();
+fn ordered_dmabuf_offers(
+    offers: &[DmabufFormatOffer],
+    width: u32,
+    height: u32,
+) -> Vec<(PixelFormat, &[u64])> {
+    let mut ordered = Vec::new();
+    let mut seen = Vec::new();
+    if PixelFormat::Nv12.supports_dimensions(width, height)
+        && let Some(offer) = offers
+            .iter()
+            .find(|o| PixelFormat::from_fourcc(o.fourcc) == Some(PixelFormat::Nv12))
+    {
+        seen.push(PixelFormat::Nv12);
+        ordered.push((PixelFormat::Nv12, offer.modifiers.as_slice()));
+    }
     for offer in offers {
         let Some(fmt) = PixelFormat::from_fourcc(offer.fourcc) else {
             continue;
         };
-        if !fmt.is_hdr() && !seen_sdr.contains(&fmt) {
-            seen_sdr.push(fmt);
-            sdr.push((fmt, offer.modifiers.as_slice()));
+        if !fmt.is_hdr() && fmt.supports_dimensions(width, height) && !seen.contains(&fmt) {
+            seen.push(fmt);
+            ordered.push((fmt, offer.modifiers.as_slice()));
         }
     }
     for hdr_fmt in PixelFormat::HDR_PREFERRED_ORDER {
+        if !hdr_fmt.supports_dimensions(width, height) {
+            continue;
+        }
         let fourcc = hdr_fmt.to_fourcc();
         if let Some(offer) = offers.iter().find(|o| o.fourcc == fourcc) {
-            sdr.push((hdr_fmt, offer.modifiers.as_slice()));
+            ordered.push((hdr_fmt, offer.modifiers.as_slice()));
         }
     }
-    sdr
+    ordered
 }
 
 pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwError> {
@@ -608,7 +637,8 @@ pub fn build_video_format_pods(cfg: &StreamConfig) -> Result<Vec<Vec<u8>>, PwErr
     };
     let mut pods = Vec::new();
 
-    for (pixel_fmt, modifiers) in ordered_dmabuf_offers(&cfg.dmabuf_formats) {
+    for (pixel_fmt, modifiers) in ordered_dmabuf_offers(&cfg.dmabuf_formats, cfg.width, cfg.height)
+    {
         pods.push(video.dmabuf(pixel_fmt, modifiers, true)?);
     }
 
@@ -683,12 +713,30 @@ pub fn resolve_format_negotiation(
         return fixate_offer(cfg, parsed, allow_dmabuf);
     }
 
+    if allow_dmabuf
+        && parsed.modifier.is_some()
+        && !parsed
+            .format
+            .supports_dimensions(parsed.width, parsed.height)
+    {
+        let shm_pod = build_shm_fallback_pod(cfg, parsed.width, parsed.height)?;
+        return Ok(FormatNegotiationAction::UpdateEnumFormat {
+            chosen_modifier: None,
+            format_pods: vec![shm_pod],
+        });
+    }
+
     let (is_dmabuf, allocation) = match parsed.modifier {
         Some(modifier) if allow_dmabuf => (true, BufferAllocationKind::Dmabuf { modifier }),
         _ => (false, BufferAllocationKind::MemFd),
     };
+    let blocks = if is_dmabuf {
+        parsed.format.plane_count()
+    } else {
+        1
+    };
 
-    let param_pods = build_announce_param_pods(cfg, parsed, is_dmabuf, slot_count, 1, false)?;
+    let param_pods = build_announce_param_pods(cfg, parsed, is_dmabuf, slot_count, blocks, false)?;
 
     Ok(FormatNegotiationAction::AnnounceBuffers {
         allocation,
@@ -722,6 +770,20 @@ fn resolve_format_negotiation_with_backend(
         ));
     };
 
+    if !parsed
+        .format
+        .supports_dimensions(parsed.width, parsed.height)
+    {
+        let shm_pod = build_shm_fallback_pod(cfg, parsed.width, parsed.height)?;
+        return Ok((
+            FormatNegotiationAction::UpdateEnumFormat {
+                chosen_modifier: None,
+                format_pods: vec![shm_pod],
+            },
+            None,
+        ));
+    }
+
     let probed = match cached_probe.filter(|c| {
         c.format == parsed.format
             && c.width == parsed.width
@@ -737,7 +799,7 @@ fn resolve_format_negotiation_with_backend(
                     width: parsed.width,
                     height: parsed.height,
                     modifier: actual_modifier,
-                    plane_count: plane_count.max(1),
+                    plane_count: plane_count.max(parsed.format.plane_count()),
                 },
                 Err(err) => {
                     debug!(
@@ -764,7 +826,7 @@ fn resolve_format_negotiation_with_backend(
         parsed,
         true,
         slot_count,
-        probed.plane_count,
+        probed.plane_count.max(parsed.format.plane_count()),
         include_sync_timeline,
     )?;
     Ok((
@@ -826,7 +888,11 @@ fn fixate_offer_with_probe(
     allocator: &mut dyn DmabufAllocatorBackend,
 ) -> Result<(FormatNegotiationAction, Option<ProbedModifierCache>), PwError> {
     let shm_pod = build_shm_fallback_pod(cfg, parsed.width, parsed.height)?;
-    if !allow_dmabuf {
+    if !allow_dmabuf
+        || !parsed
+            .format
+            .supports_dimensions(parsed.width, parsed.height)
+    {
         return Ok((
             FormatNegotiationAction::UpdateEnumFormat {
                 chosen_modifier: None,
@@ -867,7 +933,7 @@ fn fixate_offer_with_probe(
                     width: parsed.width,
                     height: parsed.height,
                     modifier: chosen_modifier,
-                    plane_count: plane_count.max(1),
+                    plane_count: plane_count.max(parsed.format.plane_count()),
                 }),
             ))
         }
@@ -900,7 +966,11 @@ fn fixate_offer(
     parsed: &ParsedVideoFormat,
     allow_dmabuf: bool,
 ) -> Result<FormatNegotiationAction, PwError> {
-    if allow_dmabuf {
+    if allow_dmabuf
+        && parsed
+            .format
+            .supports_dimensions(parsed.width, parsed.height)
+    {
         let (chosen_modifier, format_pods) = build_fixated_format_pods(cfg, parsed)?;
         return Ok(FormatNegotiationAction::UpdateEnumFormat {
             chosen_modifier,
@@ -928,15 +998,20 @@ pub fn build_fixated_format_pods(
     };
     let fourcc = negotiated.format.to_fourcc();
 
-    let chosen_modifier = cfg
-        .dmabuf_formats
-        .iter()
-        .find(|offer| offer.fourcc == fourcc)
-        .and_then(|offer| {
-            intersect_modifiers(&offer.modifiers, &negotiated.modifiers)
-                .into_iter()
-                .next()
-        });
+    let chosen_modifier = negotiated
+        .format
+        .supports_dimensions(negotiated.width, negotiated.height)
+        .then(|| {
+            cfg.dmabuf_formats
+                .iter()
+                .find(|offer| offer.fourcc == fourcc)
+                .and_then(|offer| {
+                    intersect_modifiers(&offer.modifiers, &negotiated.modifiers)
+                        .into_iter()
+                        .next()
+                })
+        })
+        .flatten();
 
     let mut pods = Vec::with_capacity(2);
     if let Some(modifier) = chosen_modifier {
@@ -957,7 +1032,8 @@ pub fn build_param_buffers_pod(
     is_dmabuf: bool,
     slot_count: i32,
 ) -> Result<Vec<u8>, PwError> {
-    build_param_buffers_pod_with_layout(width, height, format, is_dmabuf, slot_count, 1, 2)
+    let blocks = if is_dmabuf { format.plane_count() } else { 1 };
+    build_param_buffers_pod_with_layout(width, height, format, is_dmabuf, slot_count, blocks, 2)
 }
 
 pub fn build_param_buffers_pod_with_layout(
@@ -970,10 +1046,22 @@ pub fn build_param_buffers_pod_with_layout(
     min_buffers: i32,
 ) -> Result<Vec<u8>, PwError> {
     let geom = compute_frame_geometry(width, height, format)?;
+    build_param_buffers_pod_for_geometry(geom, is_dmabuf, slot_count, blocks, min_buffers)
+}
+
+pub fn build_param_buffers_pod_for_geometry(
+    geom: FrameGeometry,
+    is_dmabuf: bool,
+    slot_count: i32,
+    blocks: usize,
+    min_buffers: i32,
+) -> Result<Vec<u8>, PwError> {
     let min_clamped = min_buffers.clamp(2, 8);
     let default_buffers = slot_count.clamp(min_clamped, 8);
-    let blocks_i32 =
-        i32::try_from(blocks.clamp(1, crate::dmabuf_pool::MAX_DMABUF_PLANES)).unwrap_or(1);
+    let effective_blocks = blocks
+        .max(geom.plane_count)
+        .clamp(1, crate::dmabuf_pool::MAX_DMABUF_PLANES);
+    let blocks_i32 = i32::try_from(effective_blocks).unwrap_or(1);
     let data_type_mask: i32 = if is_dmabuf {
         1_i32 << DataType::DmaBuf.as_raw()
     } else {
