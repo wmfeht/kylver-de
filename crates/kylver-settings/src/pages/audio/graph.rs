@@ -403,6 +403,9 @@ fn input_meter_visual(
     owns_peak: bool,
 ) -> (bool, f32, String, Color) {
     let look = &state.look;
+    if device.muted {
+        return (false, 0.0, "Muted".to_owned(), warning_ink(look));
+    }
     let mic_peak = &state.audio.mic_peak;
     let active = owns_peak && mic_peak.active;
     let normalized = if active && mic_peak.normalized.is_finite() {
@@ -418,9 +421,6 @@ fn input_meter_visual(
             look.kit.c.text_base
         };
         return (true, normalized, format_dbfs(mic_peak.dbfs), color);
-    }
-    if device.muted {
-        return (false, 0.0, "Muted".to_owned(), warning_ink(look));
     }
     (false, 0.0, "Idle".to_owned(), look.kit.c.text_muted)
 }

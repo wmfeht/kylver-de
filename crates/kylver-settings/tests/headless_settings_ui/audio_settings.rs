@@ -451,6 +451,15 @@ fn mic_monitor_lifecycle_tracks_audio_page_source_changes_close_and_drop() {
         vec![(true, Some(51)), (true, Some(52)), (false, None)]
     );
 
+    // Focus loss pauses monitoring on Audio and refocus resumes it.
+    state.navigate_to(SettingsPage::Audio);
+    state.set_window_active(false);
+    state.set_window_active(true);
+    assert_eq!(
+        &raw_host.audio_mic_monitor_calls()[3..],
+        &[(true, Some(52)), (false, None), (true, Some(52))]
+    );
+
     let raw_drop_host = Arc::new(InMemorySettingsHost::new());
     raw_drop_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
     let drop_state = SettingsState::new(raw_drop_host.clone(), SettingsPage::Audio);
@@ -482,6 +491,59 @@ fn mic_monitor_lifecycle_tracks_audio_page_source_changes_close_and_drop() {
     assert_eq!(
         raw_close_host.audio_mic_monitor_calls(),
         vec![(true, Some(51)), (false, None)]
+    );
+}
+
+#[test]
+fn muted_default_mic_renders_muted_instead_of_live_db_and_failed_start_retries() {
+    let (host, mut rt) = open_graph_fixture((1440.0, 940.0));
+    host.mutate_audio_snapshot(|a| {
+        if let Some(src) = a.sources.iter_mut().find(|s| s.id == 51) {
+            src.muted = true;
+        }
+        a.mic_peak = MicPeakSnapshot {
+            active: true,
+            dbfs: -96.0,
+            normalized: 0.0,
+            node_id: Some(51),
+            recorder_app: None,
+        };
+    });
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        true
+    });
+    step_expect_frame(&mut rt, "graph muted default mic");
+    assert!(visible_texts(&rt).iter().any(|t| t == "Muted"));
+    assert_eq!(count_segments(&rt, "lit"), 0);
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_select_view(AudioViewMode::Devices);
+        true
+    });
+    step_expect_frame(&mut rt, "devices muted default mic");
+    assert!(
+        visible_texts(&rt)
+            .iter()
+            .any(|t| t == "Muted \u{00B7} 75% saved")
+    );
+    assert_eq!(count_segments(&rt, "lit"), 0);
+
+    let retry_host = Arc::new(InMemorySettingsHost::new());
+    retry_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    retry_host.set_audio_fail_next_mic_monitor(Some("transient ipc error".to_owned()));
+    let mut state = SettingsState::new(retry_host.clone(), SettingsPage::Audio);
+    assert_eq!(retry_host.audio_mic_monitor_calls(), vec![(true, Some(51))]);
+
+    let _ = state.refresh_active_hardware_page();
+    assert_eq!(
+        retry_host.audio_mic_monitor_calls(),
+        vec![(true, Some(51)), (true, Some(51))]
+    );
+    drop(state);
+    assert_eq!(
+        retry_host.audio_mic_monitor_calls(),
+        vec![(true, Some(51)), (true, Some(51)), (false, None)]
     );
 }
 

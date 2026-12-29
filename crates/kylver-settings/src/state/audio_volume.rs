@@ -133,7 +133,8 @@ fn audio_slider_keys(target: AudioTarget) -> Vec<String> {
 
 impl SettingsState {
     pub(crate) fn sync_audio_mic_monitor(&mut self) {
-        let want_active = self.page == super::SettingsPage::Audio && !self.should_close;
+        let want_active =
+            self.page == super::SettingsPage::Audio && self.window_active && !self.should_close;
         if !want_active {
             self.stop_audio_mic_monitor();
             return;
@@ -144,10 +145,14 @@ impl SettingsState {
         {
             return;
         }
-        self.audio_routing.mic_monitor.host = Some(std::sync::Arc::clone(&self.host));
-        self.audio_routing.mic_monitor.source_id = want_source;
-        if let Err(err) = self.host.audio_set_mic_monitor(true, want_source) {
-            tracing::debug!(error = %err, ?want_source, "failed to sync audio mic monitor");
+        match self.host.audio_set_mic_monitor(true, want_source) {
+            Ok(()) => {
+                self.audio_routing.mic_monitor.host = Some(std::sync::Arc::clone(&self.host));
+                self.audio_routing.mic_monitor.source_id = want_source;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, ?want_source, "failed to sync audio mic monitor");
+            }
         }
     }
 
@@ -177,9 +182,7 @@ impl SettingsState {
         if changed || had_pending {
             self.reconcile_audio_routing();
         }
-        if changed {
-            self.sync_audio_mic_monitor();
-        }
+        self.sync_audio_mic_monitor();
         changed || had_error || pulse_expired || had_pending
     }
 

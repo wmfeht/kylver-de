@@ -130,10 +130,11 @@ pub(in crate::host) fn audio_set_mic_monitor(
     active: bool,
     source_id: Option<u32>,
 ) -> HostResult {
-    host.lock()
-        .audio_mock
-        .mic_monitor_calls
-        .push((active, source_id));
+    let mut g = host.lock();
+    g.audio_mock.mic_monitor_calls.push((active, source_id));
+    if active && let Some(err) = g.audio_mock.fail_next_mic_monitor.take() {
+        return Err(err);
+    }
     Ok(())
 }
 

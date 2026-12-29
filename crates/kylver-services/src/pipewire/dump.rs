@@ -9,7 +9,7 @@ use super::{
     ServiceError, clamp_volume, is_mic_monitor_stream, is_screen_recorder_app, volume_to_percent,
 };
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
 struct DeviceRouteMeta {
@@ -32,6 +32,7 @@ struct DumpIndex {
     client_app_ids: HashMap<u32, String>,
     links: BTreeMap<(u32, u32), u16>,
     node_names: HashMap<u32, String>,
+    excluded_node_ids: HashSet<u32>,
 }
 
 fn entry_id(entry: &Value) -> Option<u32> {
@@ -98,22 +99,36 @@ impl DumpIndex {
                         index.devices.insert(id, DeviceRouteMeta::parse(entry));
                     }
                 }
-                Some("PipeWire:Interface:Node") => {
-                    if let Some(id) = entry_id(entry) {
-                        let props = NodeProperties(entry.get("info").and_then(|i| i.get("props")));
-                        let label = props
-                            .text("node.description")
-                            .or_else(|| props.text("node.name"))
-                            .unwrap_or_else(|| format!("Node {id}"));
-                        index.node_names.insert(id, label);
-                    }
-                }
+                Some("PipeWire:Interface:Node") => index.record_node_name(entry),
                 _ => {}
             }
         }
+        index.links.retain(|&(out_id, in_id), _| {
+            !index.excluded_node_ids.contains(&out_id) && !index.excluded_node_ids.contains(&in_id)
+        });
         index.default_sink = index.default_sink.or(index.configured_sink.take());
         index.default_source = index.default_source.or(index.configured_source.take());
         index
+    }
+
+    fn record_node_name(&mut self, entry: &Value) {
+        let Some(id) = entry_id(entry) else {
+            return;
+        };
+        let props = NodeProperties(entry.get("info").and_then(|i| i.get("props")));
+        let name = props.text("node.name").unwrap_or_default();
+        let app_name = props
+            .text("application.name")
+            .or_else(|| props.text("application.process.binary"));
+        if is_mic_monitor_stream(&name, app_name.as_deref()) {
+            self.excluded_node_ids.insert(id);
+            return;
+        }
+        let label = props
+            .text("node.description")
+            .or_else(|| props.text("node.name"))
+            .unwrap_or_else(|| format!("Node {id}"));
+        self.node_names.insert(id, label);
     }
 
     fn client(&mut self, entry: &Value) {

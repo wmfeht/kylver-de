@@ -717,6 +717,7 @@ impl SettingsState {
             self.display_canvas_state.dragging_name = None;
             self.display_canvas_state.drag_preview_logical = None;
         }
+        self.sync_audio_mic_monitor();
         self.rebuild_look();
     }
 

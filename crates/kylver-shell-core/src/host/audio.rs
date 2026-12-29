@@ -83,8 +83,11 @@ impl<T: HostTransport> HostRuntime<T> {
 
         let request = SettingsRequest { action, args };
         match action {
-            "audio-status" => serde_json::to_value(self.hub.pipewire().snapshot())
-                .map_err(|err| format!("failed to serialize audio snapshot: {err}")),
+            "audio-status" => {
+                self.hub.pipewire().refresh_mic_monitor_lease();
+                serde_json::to_value(self.hub.pipewire().snapshot())
+                    .map_err(|err| format!("failed to serialize audio snapshot: {err}"))
+            }
 
             "audio-set-mic-monitor" => self.handle_audio_mic_monitor(args, live),
             "audio-move-stream" => self.handle_audio_move_sync(args),

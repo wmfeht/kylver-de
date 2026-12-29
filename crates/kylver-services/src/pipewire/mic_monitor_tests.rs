@@ -206,12 +206,12 @@ fn routing_dump_filters_tagged_mic_monitor_and_keeps_discord() {
         {"id":2,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
             {"subject":0,"key":"default.audio.source","value":{"name":"source_mic"}}
         ]},
+        {"id":53,"type":"PipeWire:Interface:Link","info":{"output-node-id":20,"input-node-id":32,"state":"active"}},
         {"id":20,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"source_mic","node.description":"USB Mic","media.class":"Audio/Source","object.serial":200}}},
         {"id":31,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"discord-capture","media.class":"Stream/Input/Audio","application.name":"Discord","object.serial":301}}},
         {"id":32,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":MIC_MONITOR_NODE_NAME,"media.class":"Stream/Input/Audio","application.name":"pw-cat","object.serial":302}}},
         {"id":33,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"pw-cat-monitor","media.class":"Stream/Input/Audio","application.name":MIC_MONITOR_APP_NAME,"object.serial":303}}},
         {"id":52,"type":"PipeWire:Interface:Link","info":{"output-node-id":20,"input-node-id":31,"state":"active"}},
-        {"id":53,"type":"PipeWire:Interface:Link","info":{"output-node-id":20,"input-node-id":32,"state":"active"}},
         {"id":54,"type":"PipeWire:Interface:Link","info":{"output-node-id":20,"input-node-id":33,"state":"active"}}
     ]);
 
@@ -224,7 +224,9 @@ fn routing_dump_filters_tagged_mic_monitor_and_keeps_discord() {
     let excluded = parsed.nodes.iter().all(|n| n.id != 32 && n.id != 33)
         && !parsed.routing.stream_meta.contains_key(&32)
         && !parsed.routing.stream_meta.contains_key(&33)
-        && parsed.nodes.iter().all(|n| !n.is_recording_mic);
+        && parsed.nodes.iter().all(|n| !n.is_recording_mic)
+        && parsed.routing.links.len() == 1
+        && parsed.routing.links[0].input_node_id == 31;
     assert!(excluded);
 }
 
@@ -391,4 +393,94 @@ fn mic_monitor_handles_missing_program_and_unplugged_sources_without_panic() {
     assert!(!empty.snapshot().mic_peak.active);
     empty.stop();
     assert!(!empty.is_mic_monitor_active());
+}
+
+#[test]
+fn mic_monitor_lease_expiry_stops_and_reaps_subprocess() {
+    let tmp = TempDir::new().expect("tempdir");
+    let log_path = tmp.path().join("args.log");
+    let pid_path = tmp.path().join("child.pid");
+    let fake = write_fake_pw_cat(tmp.path(), &log_path, &pid_path);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let svc = PipeWireService::offline();
+    svc.set_pw_cat_program(fake);
+    svc.set_mic_monitor_lease_ttl(Duration::from_millis(120));
+    svc.set_snapshot(two_source_snapshot());
+
+    svc.set_mic_monitor_with_runtime(rt.handle(), true, Some(51));
+    let _ = wait_for_peak(&svc, 51, linear_to_dbfs(0.25), &log_path);
+    let pid = read_pid(&pid_path);
+
+    // Refreshing the lease keeps monitoring active past one TTL window.
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(60));
+        svc.refresh_mic_monitor_lease();
+        assert!(svc.is_mic_monitor_active());
+    }
+
+    // Without refreshes, the lease expires and tears down the subprocess.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while svc.is_mic_monitor_active() {
+        assert!(
+            Instant::now() < deadline,
+            "mic monitor lease did not expire"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    wait_pid_exit(pid, "monitor subprocess lingered after lease expiry");
+    assert_eq!(svc.snapshot().mic_peak, MicPeakSnapshot::default());
+}
+
+#[test]
+fn recorder_app_attaches_only_when_screen_recorder_targets_monitored_source() {
+    let dump = serde_json::json!([
+        {"id":2,"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default"},"metadata":[
+            {"subject":0,"key":"default.audio.source","value":{"name":"alsa_input.mic_a"}}
+        ]},
+        {"id":51,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"alsa_input.mic_a","media.class":"Audio/Source","object.serial":510}}},
+        {"id":52,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"alsa_input.mic_b","media.class":"Audio/Source","object.serial":520}}},
+        {"id":71,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"obs-mic","media.class":"Stream/Input/Audio","application.name":"OBS","object.serial":710}}},
+        {"id":90,"type":"PipeWire:Interface:Link","info":{"output-node-id":52,"input-node-id":71,"state":"active"}}
+    ]);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let svc = PipeWireService::offline();
+    svc.set_pw_cat_program("/nonexistent/pw-cat-missing");
+    let parsed_51 = parse_pw_dump_audio(&dump.to_string()).expect("parse dump");
+    let _ = svc.apply_dump(parsed_51);
+
+    svc.set_mic_monitor_with_runtime(rt.handle(), true, Some(51));
+    let (_, gen_51, _, _) = svc.mic_monitor_control();
+    let mut snap_51 = svc.snapshot();
+    svc.preserve_mic_monitor_peak(&mut snap_51);
+    assert_eq!(svc.mic_monitor_control().1, gen_51);
+    assert!(svc.begin_mic_target(gen_51, 51));
+    svc.preserve_mic_monitor_peak(&mut snap_51);
+    assert_eq!(snap_51.mic_peak.node_id, Some(51));
+    assert_eq!(snap_51.mic_peak.recorder_app, None);
+
+    let mut snap_52 = svc.snapshot();
+    snap_52.default_source_id = Some(52);
+    snap_52.mic_peak = MicPeakSnapshot::default();
+    assert!(svc.begin_mic_target(gen_51, 52));
+    svc.preserve_mic_monitor_peak(&mut snap_52);
+    svc.stop();
+    assert_eq!(snap_52.mic_peak.recorder_app, None);
+
+    let mut snap_52_req = svc.snapshot();
+    svc.set_mic_monitor_with_runtime(rt.handle(), true, Some(52));
+    let (_, gen_52, _, _) = svc.mic_monitor_control();
+    assert!(svc.begin_mic_target(gen_52, 52));
+    svc.preserve_mic_monitor_peak(&mut snap_52_req);
+    svc.stop();
+    assert_eq!(snap_52_req.mic_peak.recorder_app.as_deref(), Some("OBS"));
 }
