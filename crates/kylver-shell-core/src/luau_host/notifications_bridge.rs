@@ -124,48 +124,58 @@ impl RealHostBridge {
     }
 }
 
-pub(super) fn persist_app_muted(hub: &ServiceHub, app_name: &str, muted: bool) {
+pub(super) fn persist_app_muted(hub: &ServiceHub, app_name: &str, muted: bool) -> HostResult<()> {
     let key = app_name.trim();
     if kylver_services::notifications::strip_desktop_suffix(key).is_empty() {
-        return;
+        return Ok(());
     }
     // Keep wildcard app names out of config.muted_apps where they act as globs.
-    let can_persist_to_config = !key.contains(['*', '?']) && hub.has_shell_config_path();
-    if can_persist_to_config && save_muted_app_to_shell_config(hub, key, muted) {
-        if !muted {
-            let _ = hub.notifications().set_app_muted(key, false);
-        }
-        return;
+    if key.contains(['*', '?']) || !hub.has_shell_config_path() {
+        let _ = hub.notifications().set_app_muted(app_name, muted);
+        return Ok(());
     }
-    let _ = hub.notifications().set_app_muted(app_name, muted);
-}
-
-fn save_muted_app_to_shell_config(hub: &ServiceHub, key: &str, muted: bool) -> bool {
-    let res = hub.update_config(|cfg| {
-        let mutes = &mut cfg.notifications.muted_apps;
-        if !muted {
-            mutes.retain(|entry| !kylver_services::notifications::same_mute_key(entry, key));
-            return;
-        }
-        if !mutes
-            .iter()
-            .any(|entry| kylver_services::notifications::same_mute_key(entry, key))
-        {
-            mutes.push(key.to_owned());
-        }
-    });
-    match res {
-        Ok(_) => true,
-        Err(err) => {
+    if muted {
+        if let Err(err) = hub.update_muted_app(key, true) {
             tracing::warn!(
                 target: "kylver_shell_core",
                 app = %key,
                 error = %err,
                 "failed to persist muted app to shell.toml; falling back to notification state"
             );
-            false
+            let _ = hub.notifications().set_app_muted(app_name, true);
         }
+        return Ok(());
     }
+    unmute_app_persistent(hub, key)
+}
+
+fn unmute_app_persistent(hub: &ServiceHub, key: &str) -> HostResult<()> {
+    let res = hub.update_muted_app(key, false);
+    let _ = hub.notifications().clear_runtime_app_mute(key);
+    let Err(err) = res else {
+        return Ok(());
+    };
+    let still_config_muted = hub
+        .snapshot()
+        .config
+        .notifications
+        .muted_apps
+        .iter()
+        .any(|entry| {
+            !entry.contains(['*', '?']) && kylver_services::notifications::same_mute_key(entry, key)
+        });
+    if still_config_muted {
+        return Err(HostError::OperationFailed(format!(
+            "failed to unmute `{key}` in shell.toml: {err}"
+        )));
+    }
+    tracing::warn!(
+        target: "kylver_shell_core",
+        app = %key,
+        error = %err,
+        "shell.toml unavailable while clearing non-config mute; runtime mute cleared"
+    );
+    Ok(())
 }
 
 pub fn dispatch_notification_invocation(

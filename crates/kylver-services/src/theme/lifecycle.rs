@@ -348,9 +348,15 @@ impl ThemeService {
             let snap = (*self.store.replace(tokens)).clone();
             return Ok(self.finish_committed_update(snap));
         };
+        if let Some(user_theme_path) = self.store.user_path() {
+            guard_theme_file_strict(user_theme_path)?;
+        }
         fs::create_dir_all(&user_dir)?;
 
         let existing_file = find_existing_user_theme(&user_dir, &slug);
+        if let Some(ref existing) = existing_file {
+            guard_theme_file_strict(existing)?;
+        }
         let is_new_alias = existing_file.is_none() && self.has_stock_version(&slug);
         let staged_wp = is_new_alias
             .then(|| self.stage_stock_alias_metadata(&slug, &mut tokens))
@@ -545,6 +551,20 @@ impl ThemeService {
             .map(|candidate| validate_target(candidate, &canonical_user_dir, normalized))
             .collect()
     }
+}
+
+fn guard_theme_file_strict(path: &Path) -> Result<(), ServiceError> {
+    if !path.is_file() {
+        return Ok(());
+    }
+    ThemeOverride::from_toml_file(path)
+        .map(|_| ())
+        .map_err(|err| {
+            ServiceError::Config(format!(
+                "refusing to overwrite invalid theme file `{}`: {err}",
+                path.display()
+            ))
+        })
 }
 
 fn find_existing_user_theme(user_dir: &Path, slug: &str) -> Option<PathBuf> {

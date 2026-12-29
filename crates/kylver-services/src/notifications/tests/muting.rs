@@ -240,3 +240,29 @@ fn corrupt_notifications_state_json_is_preserved_on_load() {
     svc.flush_persistence().expect("flush no-op");
     assert_eq!(std::fs::read_to_string(&state_path).expect("read"), corrupt);
 }
+
+#[test]
+fn config_owned_app_mute_is_not_duplicated_in_runtime_state_and_reconcile_flushes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("notifications-state.json");
+    let cfg = NotificationsConfig {
+        muted_apps: vec!["Slack".to_owned()],
+        ..NotificationsConfig::default()
+    };
+    let svc = NotificationService::offline(cfg.clone(), dir.path());
+    assert!(!svc.set_app_muted("slack.desktop", true));
+    assert!(!state_path.exists());
+
+    assert!(svc.set_app_muted("Mail", true));
+    let before = std::fs::read_to_string(&state_path).expect("read state before reconcile");
+    assert!(before.contains("Mail"), "{before}");
+
+    // Migrating Mail into config.muted_apps must immediately flush removal from state file.
+    svc.update_config(NotificationsConfig {
+        muted_apps: vec!["Slack".to_owned(), "Mail".to_owned()],
+        ..cfg
+    });
+    let after = std::fs::read_to_string(&state_path).expect("read state after reconcile");
+    assert!(!after.contains("Mail"), "{after}");
+    assert!(!after.contains("Slack"), "{after}");
+}

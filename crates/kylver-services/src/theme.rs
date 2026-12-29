@@ -280,10 +280,23 @@ pub struct ThemeService {
 impl ThemeService {
     fn from_store(store: ThemeStore, watched_paths: Vec<PathBuf>) -> Self {
         let initial_revision = store.revision();
-        Self {
+        let service = Self {
             store,
             watched_paths,
             preview_state: Arc::new(Mutex::new(ThemePreviewState::new(initial_revision))),
+        };
+        service.log_layer_warnings();
+        service
+    }
+
+    fn log_layer_warnings(&self) {
+        for warning in self.store.load_warnings() {
+            tracing::warn!(
+                target: "kylver_services",
+                path = %warning.path.display(),
+                error = %warning.message,
+                "theme.toml layer issue; keeping valid overrides"
+            );
         }
     }
 
@@ -441,6 +454,7 @@ impl ThemeService {
     #[must_use]
     pub fn reload(&self) -> ThemeSnapshot {
         let next = (*self.store.reload()).clone();
+        self.log_layer_warnings();
         self.finish_committed_update(next)
     }
 

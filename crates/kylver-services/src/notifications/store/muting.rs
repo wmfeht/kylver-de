@@ -59,10 +59,16 @@ impl NotificationStore {
             return None;
         }
         if muted {
-            if self
-                .runtime_muted_apps
+            let already_configured = self
+                .config
+                .muted_apps
                 .iter()
-                .any(|app| same_mute_key(app, key))
+                .any(|app| !app.contains(['*', '?']) && same_mute_key(app, key));
+            if already_configured
+                || self
+                    .runtime_muted_apps
+                    .iter()
+                    .any(|app| same_mute_key(app, key))
             {
                 return None;
             }
@@ -85,6 +91,25 @@ impl NotificationStore {
         if after_runtime != before_runtime {
             self.state_dirty = true;
         }
+        self.recompute_unread_count();
+        Some(Vec::new())
+    }
+
+    pub(in crate::notifications) fn clear_runtime_app_mute(
+        &mut self,
+        app_name: &str,
+    ) -> Option<Vec<u32>> {
+        let key = app_name.trim();
+        if strip_desktop_suffix(key).is_empty() {
+            return None;
+        }
+        let before = self.runtime_muted_apps.len();
+        self.runtime_muted_apps
+            .retain(|app| !same_mute_key(app, key));
+        if self.runtime_muted_apps.len() == before {
+            return None;
+        }
+        self.state_dirty = true;
         self.recompute_unread_count();
         Some(Vec::new())
     }

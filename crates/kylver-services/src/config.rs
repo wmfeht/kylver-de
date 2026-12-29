@@ -185,6 +185,7 @@ fn clamp_finite(value: f32, default: f32, min: f32, max: f32) -> f32 {
 pub struct LayeredShellConfigError {
     pub path: PathBuf,
     pub message: String,
+    pub unparseable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -331,6 +332,7 @@ impl ShellConfig {
                     errors.push(LayeredShellConfigError {
                         path: path.clone(),
                         message,
+                        unparseable: true,
                     });
                     continue;
                 }
@@ -349,6 +351,7 @@ impl ShellConfig {
                     errors.push(LayeredShellConfigError {
                         path: path.clone(),
                         message,
+                        unparseable: false,
                     });
                     let mut prefix = Vec::new();
                     merge_valid_shell_fields(&mut merged, &mut prefix, table);
@@ -397,6 +400,15 @@ impl ShellConfig {
         system_base: Option<&Self>,
     ) -> Result<(), ServiceError> {
         patch::save_shell_diff_atomic_layered(path, base, next, system_base)
+    }
+
+    pub fn update_muted_apps_atomic(
+        path: &Path,
+        key: &str,
+        muted: bool,
+        fallback_base: &[String],
+    ) -> Result<(), ServiceError> {
+        patch::update_muted_apps_atomic(path, key, muted, fallback_base)
     }
 
     #[must_use]
@@ -566,9 +578,17 @@ fn canonicalize_rule_aliases(rule_tbl: &mut toml::Table) {
 }
 
 fn rename_alias_key(section: &mut toml::Table, alias: &str, canonical: &str) {
-    if !section.contains_key(canonical)
-        && let Some(val) = section.remove(alias)
-    {
+    if section.contains_key(canonical) {
+        if section.remove(alias).is_some() {
+            tracing::warn!(
+                alias,
+                canonical,
+                "ignoring redundant shell.toml alias because canonical key is already set"
+            );
+        }
+        return;
+    }
+    if let Some(val) = section.remove(alias) {
         section.insert(canonical.to_owned(), val);
     }
 }

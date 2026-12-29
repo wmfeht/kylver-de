@@ -453,3 +453,87 @@ muted_apps = ["Slack", "Discord"]
         vec!["Slack".to_owned(), "Discord".to_owned()]
     );
 }
+
+#[test]
+fn load_layered_prefers_canonical_over_redundant_alias_in_same_table() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let user_path = dir.path().join("user/shell.toml");
+    fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+    fs::write(
+        &user_path,
+        r#"
+[bar.layout]
+center-begin = ["kylver.old"]
+center_begin = ["kylver.new"]
+
+[idle]
+dim_secs = 11
+screensaver_secs = 222
+dpms_off_secs = 33
+dpms_secs = 444
+
+[lock]
+lock_before_suspend = false
+lock_on_sleep = true
+show_media = false
+show_media_widget = true
+
+[notifications]
+muted_apps = ["Old"]
+mutedApps = ["Slack"]
+"#,
+    )
+    .expect("write duplicate-alias shell.toml");
+
+    let loaded = ShellConfig::load_layered_with_errors(&[user_path]).expect("load layered");
+    assert!(loaded.errors.is_empty(), "errors: {:?}", loaded.errors);
+    let cfg = &loaded.config;
+    assert_eq!(
+        (
+            cfg.bar.layout.as_ref().map(|l| l.center_begin.as_slice()),
+            cfg.idle.screensaver_secs,
+            cfg.idle.dpms_secs,
+            cfg.lock.lock_on_sleep,
+            cfg.lock.show_media_widget,
+            cfg.notifications.muted_apps.as_slice(),
+        ),
+        (
+            Some(&["kylver.new".to_owned()][..]),
+            222,
+            444,
+            true,
+            true,
+            &["Slack".to_owned()][..],
+        )
+    );
+}
+
+#[test]
+fn update_muted_apps_atomic_preserves_existing_keys_and_overrides_system_layer() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let user_path = dir.path().join("user/shell.toml");
+    fs::create_dir_all(user_path.parent().expect("user parent")).expect("mkdir user");
+    fs::write(
+        &user_path,
+        "# keep me\n[notifications]\nmuted_apps = [\"OldApp\"]\n",
+    )
+    .expect("seed user shell.toml");
+
+    ShellConfig::update_muted_apps_atomic(&user_path, "Slack", true, &[]).expect("add Slack");
+    ShellConfig::update_muted_apps_atomic(&user_path, "Discord", true, &[]).expect("add Discord");
+    let raw = fs::read_to_string(&user_path).expect("read");
+    assert!(raw.contains("# keep me"), "{raw}");
+    assert!(raw.contains("muted_apps"), "preserve existing key:\n{raw}");
+    let cfg = ShellConfig::load_from_path(&user_path).expect("parse");
+    assert_eq!(
+        cfg.notifications.muted_apps,
+        vec!["OldApp", "Slack", "Discord"]
+    );
+
+    let fresh_user = dir.path().join("fresh/shell.toml");
+    let system_base = vec!["SysApp".to_owned()];
+    ShellConfig::update_muted_apps_atomic(&fresh_user, "SysApp", false, &system_base)
+        .expect("unmute system default");
+    let override_cfg = ShellConfig::load_from_path(&fresh_user).expect("parse fresh");
+    assert!(override_cfg.notifications.muted_apps.is_empty());
+}

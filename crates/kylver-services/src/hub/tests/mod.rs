@@ -16,6 +16,7 @@ mod brightness;
 mod compositor;
 mod config;
 mod launcher;
+mod reload;
 mod session;
 
 fn count_wakeups(hub: &ServiceHub, slices: &'static [ServiceSlice]) -> Arc<AtomicUsize> {

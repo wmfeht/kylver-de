@@ -330,11 +330,11 @@ impl NotificationService {
     }
 
     pub fn set_app_muted(&self, app_name: &str, muted: bool) -> bool {
-        let changed = self.update_policy(|store| store.apply_app_mute(app_name, muted));
-        if changed && self.store().has_pending_persistence() {
-            let _ = self.flush_persistence();
-        }
-        changed
+        self.update_policy(|store| store.apply_app_mute(app_name, muted))
+    }
+
+    pub fn clear_runtime_app_mute(&self, app_name: &str) -> bool {
+        self.update_policy(|store| store.clear_runtime_app_mute(app_name))
     }
 
     pub fn set_fullscreen_active(&self, active: bool) {
@@ -362,7 +362,7 @@ impl NotificationService {
         };
         self.inner.timer_wakeup.notify_one();
         if dirty {
-            self.inner.persist_wakeup.notify_one();
+            let _ = self.flush_persistence();
         }
         self.spawn_emit_closed(dismissed, NotificationCloseReason::DismissedByUser);
         self.emit_snapshot(&snap);
