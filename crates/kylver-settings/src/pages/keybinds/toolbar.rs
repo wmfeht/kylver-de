@@ -4,7 +4,10 @@ use std::rc::Rc;
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_luau::{DEFAULT_RESIZE_STEP_PX, KeybindCategory, MAX_RESIZE_STEP_PX};
-use rune::{Color, Cursor, El, Key, KeyEvent, Spring, Transition, Tx, col, row, text, text_input};
+use rune::{
+    Color, Cursor, El, Key, KeyEvent, Spring, TextBoxOver, TextBoxTrim, TextBoxUnder, Transition,
+    Tx, col, row, text, text_input,
+};
 
 use super::{
     LOCKSCREEN_KEYS_META, LOCKSCREEN_ROW_KEY, NUMBERED_WORKSPACES_META,
@@ -398,16 +401,24 @@ fn search_capture_control(state: &SettingsState, look: &KylverLook) -> El {
     let has_chord = active_chord.is_some();
     let display = capture_button_label(recording, active_chord);
     let (fill, border, ink, hover) = search_capture_style(look, recording, has_chord);
-    let label_font = if has_chord && !recording {
+    let is_chord = has_chord && !recording;
+    let label_font = if is_chord {
         mono_font(look)
     } else {
         small_medium_font(look)
     };
+    let description = display.clone();
+    let mut label_el = text(display).font(label_font).color(ink).a11y_hidden();
+    if is_chord {
+        label_el = label_el
+            .text_box_trim(TextBoxTrim::Both)
+            .text_box_edge(TextBoxOver::Cap, TextBoxUnder::Alphabetic);
+    }
     let mut btn = row()
         .key("keybinds-search-capture")
         .role("button")
         .label("Filter by shortcut")
-        .description(display.clone())
+        .description(description)
         .min_h(30.0)
         .px(10.0)
         .py(4.0)
@@ -423,7 +434,7 @@ fn search_capture_control(state: &SettingsState, look: &KylverLook) -> El {
         .press(look.kit.c.pressed)
         .on_press(|s: &mut SettingsState| s.start_recording_keybind_search())
         .child(look.icon_el(IconName::Keyboard, 13.0, ink))
-        .child(text(display).font(label_font).color(ink).a11y_hidden());
+        .child(label_el);
 
     btn = if recording {
         btn.outline(2.0, -2.0, look.border_accent)

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
-use rune::{Color, Cursor, El, KeyEvent, Tx, row, text};
+use rune::{Color, Cursor, El, KeyEvent, TextBoxOver, TextBoxTrim, TextBoxUnder, Tx, row, text};
 
 pub(super) enum ActionTone {
     Default,
@@ -295,7 +295,15 @@ pub(super) fn capture(
         .hover(hover)
         .press(c.pressed)
         .on_press(on_press)
-        .child(text(display).font(mono_font(look)).color(ink).a11y_hidden());
+        .child(
+            text(display)
+                .font(mono_font(look))
+                .color(ink)
+                // Trim to cap/alphabetic so asymmetric mono ascent/descent metrics stay centered.
+                .text_box_trim(TextBoxTrim::Both)
+                .text_box_edge(TextBoxOver::Cap, TextBoxUnder::Alphabetic)
+                .a11y_hidden(),
+        );
 
     keycap = if recording {
         keycap
