@@ -22,6 +22,7 @@ pub(in crate::controls) struct SliderStyle {
     pub plain: bool,
     pub commit_on_release: bool,
     pub mark_frac: Option<f32>,
+    pub snap_mark: Option<f64>,
     pub backdrop: Option<rune::Color>,
 }
 
@@ -40,6 +41,7 @@ impl SliderStyle {
             plain: false,
             commit_on_release,
             mark_frac: None,
+            snap_mark: None,
             backdrop: None,
         }
     }
@@ -187,6 +189,7 @@ impl<'a> KeyedNumber<'a> {
             unit: unit.to_owned(),
             range,
             clamped,
+            snap_mark: style.snap_mark,
         }
         .attach(slider, style.commit_on_release, on_change);
         let slider = if style.plain {
@@ -312,11 +315,12 @@ fn plain_slider_track(slider: El, look: &KylverLook, frac: f32, style: SliderSty
         );
     if let Some(mf) = style.mark_frac {
         let mark_x = (mf * (track_w - knob) + knob / 2.0 - 1.0).clamp(0.0, track_w - 2.0);
+        // Below the thumb's travel so the nominal mark stays visible at 100%.
         out = out.child(
             el().key("mark-nominal")
-                .absolute(mark_x, 7.0)
-                .size(2.0, 10.0)
-                .radius(1.0)
+                .absolute(mark_x, 20.0)
+                .size(2.0, 4.0)
+                .radius(look.round(1.0).min(1.0))
                 .fill(mark_color)
                 .a11y_hidden(),
         );
@@ -345,6 +349,15 @@ mod tests {
 
     thread_local! {
         static TEST_COMMITS: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+        static TEST_PLAIN_CASE: std::cell::Cell<PlainTestCase> = const {
+            std::cell::Cell::new(PlainTestCase {
+                key: "test-live",
+                label: "Test Live",
+                value: 50.0,
+                max: 100.0,
+                snap_to_mark: false,
+            })
+        };
     }
 
     fn test_view(s: &SettingsState, _: &mut Cx<SettingsState>) -> El {
@@ -362,13 +375,50 @@ mod tests {
         )
     }
 
-    fn make_runtime() -> Runtime<SettingsState> {
+    fn make_test_runtime(
+        page: SettingsPage,
+        view: fn(&SettingsState, &mut Cx<SettingsState>) -> El,
+    ) -> Runtime<SettingsState> {
         TEST_COMMITS.with(|c| c.borrow_mut().clear());
         let host = Arc::new(InMemorySettingsHost::default());
-        let state = SettingsState::new(host, SettingsPage::Appearance);
-        let mut rt = Runtime::new(state, test_view, (320.0, 30.0), Env::new(true, 1.0));
+        let state = SettingsState::new(host, page);
+        let mut rt = Runtime::new(state, view, (320.0, 30.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt
+    }
+
+    #[derive(Clone, Copy)]
+    struct PlainTestCase {
+        key: &'static str,
+        label: &'static str,
+        value: f64,
+        max: f64,
+        snap_to_mark: bool,
+    }
+
+    fn plain_test_view(s: &SettingsState, _: &mut Cx<SettingsState>) -> El {
+        let case = TEST_PLAIN_CASE.with(std::cell::Cell::get);
+        let spec = crate::controls::PlainSliderSpec {
+            key: case.key.to_owned(),
+            label: case.label.to_owned(),
+            value: case.value,
+            range: Range::new(0.0, case.max, 1.0),
+            unit: "%",
+            track_width: 176.0,
+            readout_width: 48.0,
+            gap: 8.0,
+            mark_value: Some(100.0),
+            snap_to_mark: case.snap_to_mark,
+            backdrop: None,
+        };
+        crate::controls::keyed_plain_slider(s, &s.look, spec, |_state, val, _| {
+            TEST_COMMITS.with(|c| c.borrow_mut().push(val));
+        })
+    }
+
+    fn make_plain_runtime(case: PlainTestCase) -> Runtime<SettingsState> {
+        TEST_PLAIN_CASE.with(|c| c.set(case));
+        make_test_runtime(SettingsPage::Audio, plain_test_view)
     }
 
     fn recorded_commits() -> Vec<f64> {
@@ -377,7 +427,7 @@ mod tests {
 
     #[test]
     fn commit_slider_defers_callback_until_drag_release_and_commits_steps() {
-        let mut rt = make_runtime();
+        let mut rt = make_test_runtime(SettingsPage::Appearance, test_view);
 
         // Knob starts near x = 88 (50% of 176px track).
         rt.pointer_move(88.0, 15.0);
@@ -435,7 +485,7 @@ mod tests {
 
     #[test]
     fn commit_slider_cancelled_drag_does_not_commit() {
-        let mut rt = make_runtime();
+        let mut rt = make_test_runtime(SettingsPage::Appearance, test_view);
 
         rt.pointer_move(88.0, 15.0);
         rt.pointer_down(88.0, 15.0);
@@ -456,37 +506,6 @@ mod tests {
         assert!(recorded_commits().is_empty());
     }
 
-    fn test_live_view(s: &SettingsState, _: &mut Cx<SettingsState>) -> El {
-        crate::controls::keyed_plain_slider(
-            s,
-            &s.look,
-            crate::controls::PlainSliderSpec {
-                key: "test-live".to_owned(),
-                label: "Test Live".to_owned(),
-                value: 50.0,
-                range: Range::new(0.0, 100.0, 1.0),
-                unit: "%",
-                track_width: 176.0,
-                readout_width: 48.0,
-                gap: 8.0,
-                mark_value: Some(100.0),
-                backdrop: None,
-            },
-            |_state, val, _| {
-                TEST_COMMITS.with(|c| c.borrow_mut().push(val));
-            },
-        )
-    }
-
-    fn make_live_runtime() -> Runtime<SettingsState> {
-        TEST_COMMITS.with(|c| c.borrow_mut().clear());
-        let host = Arc::new(InMemorySettingsHost::default());
-        let state = SettingsState::new(host, SettingsPage::Audio);
-        let mut rt = Runtime::new(state, test_live_view, (320.0, 30.0), Env::new(true, 1.0));
-        rt.frame(0.0);
-        rt
-    }
-
     fn slider_a11y_value(rt: &Runtime<SettingsState>, label: &str) -> String {
         rt.accessibility_tree()
             .nodes
@@ -499,7 +518,13 @@ mod tests {
 
     #[test]
     fn live_slider_updates_readout_immediately_coalesces_drag_and_commits_final_on_release() {
-        let mut rt = make_live_runtime();
+        let mut rt = make_plain_runtime(PlainTestCase {
+            key: "test-live",
+            label: "Test Live",
+            value: 50.0,
+            max: 100.0,
+            snap_to_mark: false,
+        });
 
         // Grab knob near center (50%) and drag rapidly across multiple positions.
         rt.pointer_move(88.0, 15.0);
@@ -553,5 +578,76 @@ mod tests {
         let commits = recorded_commits();
         assert_eq!(commits.len(), prev_count + 1);
         assert!((commits[prev_count] - (live_val + 1.0)).abs() < EPSILON);
+    }
+
+    fn x_for_boosted_value(val: f32) -> f32 {
+        8.0 + (val / 150.0) * (176.0 - 16.0)
+    }
+
+    #[test]
+    fn plain_slider_marks_unity_below_thumb_snaps_lightly_and_keeps_keyboard_precise() {
+        let mut rt = make_plain_runtime(PlainTestCase {
+            key: "test-unity",
+            label: "Test Unity",
+            value: 100.0,
+            max: 150.0,
+            snap_to_mark: true,
+        });
+        let els = rt.elements();
+        let mark = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("mark-nominal"))
+            .expect("nominal mark");
+        let thumb = els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("thumb"))
+            .expect("thumb");
+        assert!(
+            mark.rect[1] >= thumb.rect[1] + thumb.rect[3],
+            "nominal mark {:?} must stay visible below thumb {:?}",
+            mark.rect,
+            thumb.rect
+        );
+
+        let slider_val = |runtime: &Runtime<SettingsState>| {
+            runtime
+                .state
+                .slider_fields
+                .get("test-unity")
+                .expect("unity slider state")
+                .slider
+                .value()
+        };
+        let drag_from_to = |runtime: &mut Runtime<SettingsState>, from: f32, to: f32| {
+            let x0 = x_for_boosted_value(from);
+            let x1 = x_for_boosted_value(to);
+            runtime.pointer_move(x0, 12.0);
+            runtime.pointer_down(x0, 12.0);
+            runtime.frame(0.0);
+            runtime.pointer_move(x1, 12.0);
+            runtime.frame(0.0);
+            runtime.pointer_up(x1, 12.0);
+            runtime.frame(0.0);
+            slider_val(runtime)
+        };
+
+        // Click jump off-knob to 50%, then drag into and out of the 100% snap zone.
+        assert_eq!(drag_from_to(&mut rt, 50.0, 50.0), 50.0);
+        assert_eq!(drag_from_to(&mut rt, 50.0, 98.0), 100.0);
+        assert_eq!(drag_from_to(&mut rt, 100.0, 102.0), 100.0);
+        assert_eq!(drag_from_to(&mut rt, 100.0, 95.0), 95.0);
+        assert_eq!(drag_from_to(&mut rt, 95.0, 105.0), 105.0);
+
+        // Return to 100% and verify keyboard steps stay precise and untrapped.
+        assert_eq!(drag_from_to(&mut rt, 105.0, 100.0), 100.0);
+        let before_kb = recorded_commits().len();
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(0.0);
+        rt.key(KeyEvent::from(Key::Left));
+        rt.frame(0.0);
+        rt.key(KeyEvent::from(Key::Left));
+        rt.frame(0.0);
+        let commits = recorded_commits();
+        assert_eq!(&commits[before_kb..], &[101.0, 100.0, 99.0]);
     }
 }

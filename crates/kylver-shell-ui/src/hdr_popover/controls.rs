@@ -482,6 +482,7 @@ pub(super) fn slider_row(
             max: spec.max,
             step: spec.step,
             ticks: &[],
+            snap_points: &[],
             track_width: state.slider_track_width(),
             muted: false,
         },

@@ -526,13 +526,31 @@ fn muted_devices_and_streams_can_unmute_and_sliders_show_nominal_mark() {
     step_expect_frame(&mut rt, "muted graph init");
 
     assert!(host.load_audio().sources[1].muted);
-    let marks = rt
-        .runtime()
-        .elements()
-        .into_iter()
+    let els = rt.runtime().elements();
+    let marks: Vec<_> = els
+        .iter()
         .filter(|e| !e.exiting && e.key.as_deref() == Some("mark-nominal"))
-        .count();
-    assert!(marks >= 4, "expected 100% nominal marks on audio sliders");
+        .collect();
+    assert!(
+        marks.len() >= 4,
+        "expected 100% nominal marks on audio sliders"
+    );
+    for mark in &marks {
+        let mark_cx = mark.rect[0] + mark.rect[2] * 0.5;
+        if let Some(thumb) = els.iter().find(|e| {
+            !e.exiting
+                && e.key.as_deref() == Some("thumb")
+                && (e.rect[1] - mark.rect[1]).abs() < 24.0
+                && (e.rect[0] + e.rect[2] * 0.5 - mark_cx).abs() < 200.0
+        }) {
+            assert!(
+                mark.rect[1] >= thumb.rect[1] + thumb.rect[3],
+                "nominal mark {:?} must sit below thumb {:?}",
+                mark.rect,
+                thumb.rect
+            );
+        }
+    }
 
     click_key(&mut rt, "audio-input-mute-52");
     step_expect_frame(&mut rt, "unmuted mic 52");

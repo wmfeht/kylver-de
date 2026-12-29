@@ -213,6 +213,7 @@ fn device_level_control(ctx: DeviceRowCtx<'_>, device: &AudioDevice) -> El {
             readout_width: AUDIO_READOUT_WIDTH,
             gap: AUDIO_CONTROL_GAP,
             mark_value: Some(100.0),
+            snap_to_mark: true,
             backdrop: None,
         },
         move |s, val, _| {

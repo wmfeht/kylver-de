@@ -70,7 +70,12 @@ function M.render_panel(state, _panel_ctx)
             max = 100,
             value = 42,
             unit = "%",
-            ticks = { 0, { value = 50, label = "Half" }, 100 },
+            ticks = {
+                0,
+                { value = 50, label = "Half" },
+                { value = 75, snap = true },
+                { value = 100, snap = true, snap_threshold = 4 },
+            },
             on_change = "set_volume",
         }),
         ui.canvas({
@@ -236,7 +241,46 @@ fn assert_panel_controls(mgr: &mut ExtensionManager) {
 }
 
 fn assert_panel_graphics(children: &[ViewNode]) {
-    assert!(matches!(&children[2], ViewNode::Slider { ticks, .. } if ticks.len() == 3));
+    let ViewNode::Slider { ticks, .. } = &children[2] else {
+        panic!("expected Slider, got {:?}", children[2]);
+    };
+    assert_eq!(ticks.len(), 4);
+    assert_eq!(
+        ticks[0],
+        SliderTick {
+            value: 0.0,
+            label: None,
+            snap: false,
+            snap_threshold: None,
+        }
+    );
+    assert_eq!(
+        ticks[1],
+        SliderTick {
+            value: 50.0,
+            label: Some("Half".to_owned()),
+            snap: false,
+            snap_threshold: None,
+        }
+    );
+    assert_eq!(
+        ticks[2],
+        SliderTick {
+            value: 75.0,
+            label: None,
+            snap: true,
+            snap_threshold: None,
+        }
+    );
+    assert_eq!(
+        ticks[3],
+        SliderTick {
+            value: 100.0,
+            label: None,
+            snap: true,
+            snap_threshold: Some(4.0),
+        }
+    );
     assert!(matches!(&children[3], ViewNode::Canvas { ops, .. } if ops.len() == 4));
 }
 

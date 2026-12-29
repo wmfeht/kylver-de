@@ -15,6 +15,7 @@ pub(super) struct KeyedSlider {
     pub unit: String,
     pub range: Range,
     pub clamped: f64,
+    pub snap_mark: Option<f64>,
 }
 
 struct KeyedSliderDispatch {
@@ -55,7 +56,9 @@ impl KeyedSliderDispatch {
                 entry.sync(self.slider.clamped);
             }
             let drag_start = entry.slider.grab_start();
-            let changed = entry.slider.apply(SliderAction::Drag(d, &[]));
+            let changed = entry
+                .slider
+                .apply(SliderAction::Drag(d, self.slider.snap_mark.as_slice()));
             let value = entry.slider.value();
             if changed {
                 entry.set_from_slider(value);

@@ -406,14 +406,9 @@ impl SliderState {
 
     fn drag_value(&self, x: f32, snaps: &[f64]) -> f64 {
         let raw = self.value_at(x);
-        let snap_within = 12.0;
-        let near = snaps
-            .iter()
-            .map(|&s| (s, (self.x_of(s) - self.x_of(raw)).abs()))
-            .filter(|&(_, d)| d < snap_within)
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        match near {
-            Some((s, _)) => self.range.clamp(s),
+        let bounds = kylver_kit::slider_snap::SliderBounds::new(self.range.min(), self.range.max());
+        match bounds.snap_values(raw, snaps) {
+            Some(s) => self.range.clamp(s),
             None => self.range.snap_to_grid(raw),
         }
     }

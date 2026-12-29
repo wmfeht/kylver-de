@@ -382,6 +382,7 @@ fn device_card_slider(state: &SettingsState, device: &AudioDevice, is_input: boo
             readout_width: AUDIO_READOUT_WIDTH - 10.0,
             gap: AUDIO_CONTROL_GAP - 4.0,
             mark_value: Some(100.0),
+            snap_to_mark: true,
             backdrop: None,
         },
         move |s, val, _| {
@@ -842,6 +843,7 @@ fn app_card_level_row(state: &SettingsState, stream: &AudioStream, backdrop: Opt
             readout_width: AUDIO_READOUT_WIDTH - 10.0,
             gap: AUDIO_CONTROL_GAP - 4.0,
             mark_value: Some(100.0),
+            snap_to_mark: true,
             backdrop,
         },
         move |s, val, _| {
