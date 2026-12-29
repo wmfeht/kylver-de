@@ -6,7 +6,70 @@ use kylver_services::ServicePaths;
 use kylver_shell_core::{PopupCoordinator, RealHostBridge};
 use rune::render::KIND_IMAGE;
 
-const WP: &str = "luau:kylver.wallpaper-picker:wp-";
+const WP: &str = "wp-";
+
+fn open_empty_wallpaper_harness(hub: &ServiceHub, size: (f32, f32)) -> ModalLayoutHarness {
+    let active_modal = ActiveModalState::new();
+    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let bridge = Arc::new(
+        RealHostBridge::new(hub.clone(), dispatcher.clone(), popups)
+            .with_active_modal(active_modal.clone())
+            .with_virtual_timers(true),
+    );
+    let exts = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+        Arc::clone(&bridge) as Arc<dyn kylver_luau::HostBridge>,
+        Some(bundled_extensions_dir()),
+        None,
+    )));
+    let surface =
+        LuauModalSurface::new(exts, active_modal, dispatcher.clone()).with_service_hub(hub.clone());
+    let wp_state = surface.native_wallpaper_picker.state_handle();
+    let output = kylver_shell_core::OutputInfo::new(1, "DP-1", size.0, size.1, 1.0, 60_000);
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::new(hub.snapshot()),
+        Some(output),
+        size,
+        1.0,
+        true,
+    );
+    let mut harness = ModalLayoutHarness::new(surface, ctx, dispatcher);
+    harness.open_modal(&["kylver.wallpaper-picker".into()]);
+    let _ = wp_state
+        .lock()
+        .expect("wp state")
+        .reduce(crate::wallpaper_picker::WallpaperPickerAction::SyncWallpapers(Vec::new()));
+    harness.step(1.0 / 60.0);
+    harness.settle_and_step();
+    harness
+}
+
+fn rendered_a11y_node_text(tree: &str, key_suffix: &str) -> String {
+    let nodes: Vec<serde_json::Value> = serde_json::from_str(tree).expect("valid a11y json");
+    let node = nodes
+        .iter()
+        .find(|n| {
+            n.get("p")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|p| p.ends_with(key_suffix))
+        })
+        .unwrap_or_else(|| panic!("missing `{key_suffix}` in a11y json: {tree}"));
+    node.get("t")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| {
+            node.get("u")
+                .and_then(serde_json::Value::as_array)
+                .map(|runs| {
+                    runs.iter()
+                        .filter_map(|r| r.get("t").and_then(serde_json::Value::as_str))
+                        .collect::<String>()
+                })
+        })
+        .unwrap_or_default()
+}
 
 #[test]
 fn empty_wallpaper_hint_wraps_both_paths_inside_the_panel() {
@@ -21,10 +84,7 @@ fn empty_wallpaper_hint_wraps_both_paths_inside_the_panel() {
     ];
     let hub = ServiceHub::with_paths(paths);
     let size = (360.0, 720.0);
-    let (mut harness, _bridge, _rx) = wallpaper_harness(&hub, size);
-    harness.open_modal(&["kylver.wallpaper-picker".into()]);
-    harness.step(1.0 / 60.0);
-    harness.settle_and_step();
+    let harness = open_empty_wallpaper_harness(&hub, size);
 
     let panel = harness.element_rect(&format!("{WP}empty-state"));
     assert_centered_in_viewport("empty wallpaper panel", panel, size, 1.0);
@@ -33,9 +93,13 @@ fn empty_wallpaper_hint_wraps_both_paths_inside_the_panel() {
     let [_, btn_y, _, _] = harness.element_rect(&format!("{WP}empty-open-folder"));
     assert!(h > 20.0 && y + h <= btn_y);
     let tree = harness.runtime.runtime().a11y_json();
+    let hint_rendered = rendered_a11y_node_text(&tree, &format!("{WP}empty-hint"));
     for path in [custom_cfg, custom_pics] {
         let s = path.to_string_lossy();
-        assert!(tree.contains(s.as_ref()), "missing {s}: {tree}");
+        assert!(
+            hint_rendered.contains(s.as_ref()),
+            "missing {s} in rendered hint `{hint_rendered}`: {tree}"
+        );
     }
     assert!(
         !tree.contains(kylver_services::SYSTEM_WALLPAPERS_DIR),
@@ -256,10 +320,7 @@ fn open_wallpaper_picker(harness: &mut ModalLayoutHarness) -> ShmRingReader {
 fn assert_magenta_card(harness: &ModalLayoutHarness, small_wp: &std::path::Path) {
     // Rasterize frame and assert vivid magenta wallpaper pixels inside card #1!
     let small_canon = std::fs::canonicalize(small_wp).expect("canon small");
-    let small_card_key = format!(
-        "luau:kylver.wallpaper-picker:wp-card:{}",
-        small_canon.to_string_lossy()
-    );
+    let small_card_key = format!("wp-card:{}", small_canon.to_string_lossy());
     let card1_rect = harness.element_rect(&small_card_key);
     let rgba1 = rasterize_modal_rgba(harness, 1280, 720);
     let cx1 = (card1_rect[0] + card1_rect[2] * 0.5).round() as usize;
@@ -294,10 +355,7 @@ fn navigate_to_large_card(
     harness.settle_and_step();
 
     let large_canon = std::fs::canonicalize(large_wp).expect("canon large");
-    let large_card_key = format!(
-        "luau:kylver.wallpaper-picker:wp-card:{}",
-        large_canon.to_string_lossy()
-    );
+    let large_card_key = format!("wp-card:{}", large_canon.to_string_lossy());
     let card2_rect = harness.element_rect(&large_card_key);
     let rgba2 = rasterize_modal_rgba(harness, 1280, 720);
     let cx2 = (card2_rect[0] + card2_rect[2] * 0.5).round() as usize;
@@ -373,7 +431,8 @@ fn wallpaper_harness(
     }
 
     let surface =
-        LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone());
+        LuauModalSurface::new(Arc::clone(&exts), active_modal.clone(), dispatcher.clone())
+            .with_service_hub(hub.clone());
     let mut snap = hub.snapshot();
     snap.theme.tokens.motion.animations_enabled = false;
     let output = kylver_shell_core::OutputInfo::new(1, "DP-1", size.0, size.1, 1.0, 60_000);

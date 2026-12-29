@@ -49,6 +49,7 @@ pub struct LuauBarExtensions {
     bar_meta_cache: Arc<Mutex<Vec<CachedBarExtMeta>>>,
     bar_anchors: Arc<BarAnchorRegistry>,
     popups: Arc<Mutex<Option<Arc<Mutex<PopupCoordinator>>>>>,
+    active_modal: Arc<Mutex<Option<kylver_shell_core::ActiveModalState>>>,
     overflow: BarOverflowRegistry,
     layout_state: Arc<Mutex<LayoutPlanState>>,
     tooltip_anchors: Arc<TooltipAnchorCache>,
@@ -67,6 +68,10 @@ impl std::fmt::Debug for LuauBarExtensions {
     }
 }
 
+fn is_native_bar_widget(id: &str) -> bool {
+    id == crate::theme_picker::THEME_PICKER_MODAL_ID
+}
+
 impl LuauBarExtensions {
     #[must_use]
     pub fn new(
@@ -80,6 +85,7 @@ impl LuauBarExtensions {
             bar_meta_cache: Arc::new(Mutex::new(Vec::new())),
             bar_anchors,
             popups: Arc::new(Mutex::new(None)),
+            active_modal: Arc::new(Mutex::new(None)),
             overflow: BarOverflowRegistry::new(),
             layout_state: Arc::new(Mutex::new(LayoutPlanState::default())),
             tooltip_anchors: Arc::new(TooltipAnchorCache::for_bar(dispatcher.clone())),
@@ -100,6 +106,24 @@ impl LuauBarExtensions {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(popups);
         self
+    }
+
+    #[must_use]
+    pub fn with_active_modal(self, active_modal: kylver_shell_core::ActiveModalState) -> Self {
+        *self
+            .active_modal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(active_modal);
+        self
+    }
+
+    pub(crate) fn is_theme_picker_open(&self) -> bool {
+        self.active_modal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(kylver_shell_core::ActiveModalState::get)
+            .is_some_and(|m| m.ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID)
     }
 
     #[must_use]
@@ -175,7 +199,7 @@ impl LuauBarExtensions {
             return layout_cfg
                 .zone(zone)
                 .iter()
-                .filter(|id| active_bar_ids.contains(id.as_str()))
+                .filter(|id| active_bar_ids.contains(id.as_str()) || is_native_bar_widget(id))
                 .cloned()
                 .collect();
         }
@@ -453,6 +477,15 @@ impl SectionRender<'_> {
     }
 
     fn widget<S: LuauHostTarget>(&self, order_idx: usize, ext_id: String) -> Option<El> {
+        if ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID {
+            let rendered = crate::theme_picker::theme_picker_bar_widget(
+                self.ctx,
+                self.look,
+                self.edge.is_vertical(),
+                self.composer.is_theme_picker_open(),
+            );
+            return Some(self.anchor::<S>(ext_id, order_idx, rendered));
+        }
         let monitor_ctx = self.monitor_context(&ext_id);
         let view_node = self.composer.render_node(&ext_id, &monitor_ctx)?;
         let mut render_ctx = RenderViewCtx::bar(

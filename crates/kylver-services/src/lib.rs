@@ -61,14 +61,14 @@ pub use color_profile::{
 };
 pub use compositor::{KylverCompositorSnapshot, layout_icon_for, primary_output_summary};
 pub use config::{
-    AudioPreferencesConfig, BarBackgroundMode, BarConfig, BarDisplayMode, BarEdge, BarLayoutConfig,
-    BarPosition, BarZone, CaptureConfig, DEFAULT_ANNOTATE_COMMAND, DEFAULT_DPMS_SECS,
-    DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y, DEFAULT_IDLE_DIM_PERCENT,
-    DEFAULT_LAUNCHER_BACKDROP_DIM, DEFAULT_LAUNCHER_TOP_INSET_PX, DEFAULT_MAX_RECENT,
-    DEFAULT_POWER_CHARGE_LIMIT_PCT, DEFAULT_SCROLLBAR_HOVER_WIDTH, DEFAULT_SUSPEND_SECS,
-    DEFAULT_WORKSPACE_COUNT, ExtensionsConfig, GeneralConfig, IdleConfig, LauncherConfig,
-    LayeredShellConfig, LayeredShellConfigError, LidCloseAction, LidCloseOutcome, LockConfig,
-    LockScreenConfig, MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_DIM_PERCENT,
+    AppearanceConfig, AudioPreferencesConfig, BarBackgroundMode, BarConfig, BarDisplayMode,
+    BarEdge, BarLayoutConfig, BarPosition, BarZone, CaptureConfig, DEFAULT_ANNOTATE_COMMAND,
+    DEFAULT_DPMS_SECS, DEFAULT_FLOATING_MARGIN_X, DEFAULT_FLOATING_MARGIN_Y,
+    DEFAULT_IDLE_DIM_PERCENT, DEFAULT_LAUNCHER_BACKDROP_DIM, DEFAULT_LAUNCHER_TOP_INSET_PX,
+    DEFAULT_MAX_RECENT, DEFAULT_POWER_CHARGE_LIMIT_PCT, DEFAULT_SCROLLBAR_HOVER_WIDTH,
+    DEFAULT_SUSPEND_SECS, DEFAULT_WORKSPACE_COUNT, ExtensionsConfig, GeneralConfig, IdleConfig,
+    LauncherConfig, LayeredShellConfig, LayeredShellConfigError, LidCloseAction, LidCloseOutcome,
+    LockConfig, LockScreenConfig, MAX_BAR_HEIGHT_SCALE, MAX_FLOATING_MARGIN, MAX_IDLE_DIM_PERCENT,
     MAX_IDLE_TIMEOUT_SECS, MAX_LAUNCHER_BACKDROP_DIM, MAX_LAUNCHER_TOP_INSET_PX,
     MAX_POWER_CHARGE_LIMIT_PCT, MAX_RECENT_LIMIT, MAX_SCROLLBAR_HOVER_WIDTH, MAX_WORKSPACE_COUNT,
     MIN_BAR_HEIGHT_SCALE, MIN_IDLE_DIM_PERCENT, MIN_POWER_CHARGE_LIMIT_PCT,

@@ -441,3 +441,57 @@ fn appearance_wallpaper_mode_and_target_selector_switch_modes() {
         kylver_tokens::WallpaperMode::Span
     );
 }
+
+#[test]
+fn appearance_picker_toggles_search_and_update_shell_config() {
+    let (host, mut rt) = open_page(SettingsPage::Appearance);
+    for needle in ["diffuse backdrop", "live preview"] {
+        let _ = rt.update_state(|s, _| {
+            s.search_query.replace_text(needle);
+            true
+        });
+        assert!(
+            rt.inspect_state(|s| s.page_matches_search(SettingsPage::Appearance)),
+            "Appearance must match `{needle}`"
+        );
+    }
+    let _ = rt.update_state(|s, _| {
+        s.search_query.clear();
+        true
+    });
+    step_expect_frame(&mut rt, "picker settings controls");
+    assert!(rt.inspect_state(|s| s.shell_config.appearance.diffuse_backdrop));
+    assert!(rt.inspect_state(|s| s.shell_config.appearance.live_preview_on_navigate));
+
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in(
+            "settings-page-scroll",
+            "settings-switch-appearance-picker-diffuse-backdrop",
+        );
+        true
+    });
+    step_expect_frame(&mut rt, "scroll picker diffuse backdrop into view");
+    click_control(
+        &mut rt,
+        "settings-switch-appearance-picker-diffuse-backdrop",
+        "toggle diffuse backdrop",
+    );
+    let _ = rt.update_state(|_, tx| {
+        tx.scroll_into_view_in(
+            "settings-page-scroll",
+            "settings-switch-appearance-picker-live-preview",
+        );
+        true
+    });
+    step_expect_frame(&mut rt, "scroll picker live preview into view");
+    click_control(
+        &mut rt,
+        "settings-switch-appearance-picker-live-preview",
+        "toggle live preview",
+    );
+    assert!(!rt.inspect_state(|s| s.shell_config.appearance.diffuse_backdrop));
+    assert!(!rt.inspect_state(|s| s.shell_config.appearance.live_preview_on_navigate));
+    let persisted = host.shell_config();
+    assert!(!persisted.appearance.diffuse_backdrop);
+    assert!(!persisted.appearance.live_preview_on_navigate);
+}

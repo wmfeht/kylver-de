@@ -226,7 +226,8 @@ impl PanelMounts<'_> {
             Arc::clone(&bar_anchors),
             self.dispatcher.clone(),
         )
-        .with_popups(Arc::clone(&popups));
+        .with_popups(Arc::clone(&popups))
+        .with_active_modal(active_modal.clone());
         let overflow = bar_exts.overflow_registry();
         runtime.zone_indicators = Some(bar_exts.zone_indicators_hook());
 
@@ -244,11 +245,10 @@ impl PanelMounts<'_> {
         )?;
         self.mount(
             LUAU_MODAL_SURFACE_ID,
-            Box::new(LuauModalSurface::new(
-                Arc::clone(ext_mgr),
-                active_modal,
-                self.dispatcher.clone(),
-            )),
+            Box::new(
+                LuauModalSurface::new(Arc::clone(ext_mgr), active_modal, self.dispatcher.clone())
+                    .with_service_hub(self.hub.clone()),
+            ),
         )?;
         self.mount(
             LUAU_HUD_SURFACE_ID,
@@ -368,7 +368,22 @@ impl ExtensionRuntime {
 
     fn start(&mut self, cli: &Cli, mounts: &mut PanelMounts<'_>) -> Result<()> {
         let Some(dirs) = ExtensionDirs::discover(cli) else {
-            return Ok(());
+            let empty_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+                Arc::new(kylver_luau::NoopHostBridge),
+                None,
+                None,
+            )));
+            return mounts.mount(
+                LUAU_MODAL_SURFACE_ID,
+                Box::new(
+                    LuauModalSurface::new(
+                        empty_mgr,
+                        mounts.host.active_modal(),
+                        mounts.dispatcher.clone(),
+                    )
+                    .with_service_hub(mounts.hub.clone()),
+                ),
+            );
         };
         let hub = mounts.hub;
         let dispatcher = mounts.dispatcher;
@@ -949,29 +964,22 @@ return ext
         );
     }
 
+    fn assert_common_builtin_panels(bundle: &ShellRuntimeBundle, label: &str) {
+        for required in [
+            TOOLTIP_SURFACE_ID,
+            HDR_POPOVER_SURFACE_ID,
+            LUAU_MODAL_SURFACE_ID,
+        ] {
+            assert!(
+                bundle.mounted_panel_ids.iter().any(|id| id == required),
+                "{label} must mount `{required}`: {:?}",
+                bundle.mounted_panel_ids
+            );
+        }
+    }
+
     fn assert_default_panels(default_bundle: &ShellRuntimeBundle) {
-        assert!(
-            default_bundle
-                .mounted_panel_ids
-                .iter()
-                .any(|id| id == TOOLTIP_SURFACE_ID),
-            "default shell bundle must mount `{TOOLTIP_SURFACE_ID}`: {:?}",
-            default_bundle.mounted_panel_ids
-        );
-        assert!(
-            default_bundle
-                .mounted_panel_ids
-                .iter()
-                .any(|id| id == LUAU_MODAL_SURFACE_ID),
-            "default shell bundle must mount `{LUAU_MODAL_SURFACE_ID}`"
-        );
-        assert!(
-            default_bundle
-                .mounted_panel_ids
-                .iter()
-                .any(|id| id == HDR_POPOVER_SURFACE_ID),
-            "default shell bundle must mount `{HDR_POPOVER_SURFACE_ID}`"
-        );
+        assert_common_builtin_panels(default_bundle, "default shell bundle");
         assert!(
             default_bundle
                 .mounted_panel_ids
@@ -1001,27 +1009,13 @@ return ext
     }
 
     fn assert_builtin_panels(no_ext_bundle: &ShellRuntimeBundle) {
-        assert!(
-            no_ext_bundle
-                .mounted_panel_ids
-                .iter()
-                .any(|id| id == TOOLTIP_SURFACE_ID),
-            "`--no-extensions` bundle must STILL mount `{TOOLTIP_SURFACE_ID}`: {:?}",
-            no_ext_bundle.mounted_panel_ids
-        );
-        assert!(
-            no_ext_bundle
-                .mounted_panel_ids
-                .iter()
-                .any(|id| id == HDR_POPOVER_SURFACE_ID),
-            "`--no-extensions` bundle must STILL mount `{HDR_POPOVER_SURFACE_ID}`"
-        );
+        assert_common_builtin_panels(no_ext_bundle, "`--no-extensions` bundle");
         assert!(
             !no_ext_bundle
                 .mounted_panel_ids
                 .iter()
-                .any(|id| id == LUAU_MODAL_SURFACE_ID || id == LUAU_HUD_SURFACE_ID),
-            "`--no-extensions` bundle must not mount Luau overlay surfaces"
+                .any(|id| id == LUAU_PANEL_SURFACE_ID || id == LUAU_HUD_SURFACE_ID),
+            "`--no-extensions` bundle must not mount Luau panel/hud overlay surfaces"
         );
     }
 

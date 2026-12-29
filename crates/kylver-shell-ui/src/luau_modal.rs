@@ -18,11 +18,14 @@ use crate::luau_renderer::{
     ExtensionActionSink, LuauActionSink, RenderViewCtx, ScaledImagePool, TooltipAnchorCache,
     WheelState, default_image_cache, key_event_to_json, render_view_node,
 };
+use crate::theme_picker::ThemePickerOverlay;
+use crate::wallpaper_picker::WallpaperPickerOverlay;
 
 pub const LUAU_MODAL_SLICES: &[ServiceSlice] = &ServiceSlice::ALL;
 
 mod command;
 mod layout;
+mod native;
 pub use layout::resolve_modal_rect;
 use layout::{dock_bounds, frame_modal, position_modal, resolve_modal_constraints};
 
@@ -77,6 +80,9 @@ pub struct LuauModalSurface {
     last_context: Mutex<CachedModalContext>,
     has_rendered_modal: AtomicBool,
     rendered_protected: std::cell::Cell<bool>,
+    hub: Option<kylver_services::ServiceHub>,
+    native_theme_picker: ThemePickerOverlay,
+    native_wallpaper_picker: WallpaperPickerOverlay,
 }
 
 impl std::fmt::Debug for LuauModalSurface {
@@ -87,6 +93,14 @@ impl std::fmt::Debug for LuauModalSurface {
     }
 }
 
+struct KeyDispatch<'a> {
+    modal: &'a kylver_shell_core::ActiveModal,
+    key: &'a KeyEvent,
+    dispatcher: &'a ShellDispatcher,
+}
+
+type NativeCloseCallback = Arc<dyn Fn(&str, &ShellDispatcher) + Send + Sync>;
+
 impl LuauModalSurface {
     #[must_use]
     pub fn new(
@@ -94,10 +108,15 @@ impl LuauModalSurface {
         active_modal: ActiveModalState,
         dispatcher: ShellDispatcher,
     ) -> Self {
+        let image_pool = default_image_cache();
+        let native_theme_picker =
+            ThemePickerOverlay::new(None, Arc::clone(&image_pool), dispatcher.clone());
+        let native_wallpaper_picker =
+            WallpaperPickerOverlay::new(None, Arc::clone(&image_pool), dispatcher.clone());
         Self {
             extensions,
             active_modal,
-            image_pool: default_image_cache(),
+            image_pool,
             tooltip_anchors: Arc::new(TooltipAnchorCache::for_panel(dispatcher.clone())),
             wheel_state: WheelState::default(),
             last_active_ext: Arc::new(Mutex::new(None)),
@@ -106,7 +125,59 @@ impl LuauModalSurface {
             last_context: Mutex::new(CachedModalContext::default()),
             has_rendered_modal: AtomicBool::new(false),
             rendered_protected: std::cell::Cell::new(false),
+            hub: None,
+            native_theme_picker,
+            native_wallpaper_picker,
         }
+    }
+
+    #[must_use]
+    pub fn with_service_hub(mut self, hub: kylver_services::ServiceHub) -> Self {
+        let on_close = self.native_close_callback();
+        self.native_theme_picker = ThemePickerOverlay::new(
+            Some(hub.clone()),
+            Arc::clone(&self.image_pool),
+            self.dispatcher.clone(),
+        )
+        .with_on_close(Arc::clone(&on_close));
+        self.native_wallpaper_picker = WallpaperPickerOverlay::new(
+            Some(hub.clone()),
+            Arc::clone(&self.image_pool),
+            self.dispatcher.clone(),
+        )
+        .with_on_close(on_close);
+        self.hub = Some(hub);
+        self
+    }
+
+    fn native_close_callback(&self) -> NativeCloseCallback {
+        let active_modal = self.active_modal.clone();
+        let pool = Arc::clone(&self.image_pool);
+        let tooltips = Arc::clone(&self.tooltip_anchors);
+        let last_ext = Arc::clone(&self.last_active_ext);
+        Arc::new(move |_reason: &str, dispatcher: &ShellDispatcher| {
+            let _ = active_modal.clear();
+            pool.clear();
+            tooltips.clear();
+            *last_ext
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            dispatcher.dispatch(ShellAction::HidePanel(LUAU_MODAL_SURFACE_ID.to_owned()));
+            dispatcher.dispatch(ShellAction::RequestRedraw);
+        })
+    }
+
+    fn close_native_picker(&self, ext_id: &str, reason: &str) {
+        native::close_native_picker(self, ext_id, reason);
+    }
+
+    fn render_native_modal(
+        &self,
+        modal: &kylver_shell_core::ActiveModal,
+        ctx: &SurfaceContext,
+        look: &kylver_kit::look::KylverLook,
+    ) -> Option<El> {
+        native::render_native_modal(self, modal, ctx, look)
     }
 
     fn sync_image_pool_for_modal(&self, next_ext: Option<&str>) {
@@ -172,7 +243,9 @@ impl LuauModalSurface {
 
     fn dismiss_active(&self, reason: &str, dispatcher: &ShellDispatcher) {
         if let Some(closed) = self.active_modal.clear() {
-            if let Ok(Some(h)) =
+            if native::is_native_picker_id(&closed.ext_id) {
+                self.close_native_picker(&closed.ext_id, reason);
+            } else if let Ok(Some(h)) =
                 crate::luau_renderer::try_extension_handle(&self.extensions, &closed.ext_id)
             {
                 h.try_on_modal_close(reason);
@@ -229,11 +302,24 @@ impl LuauModalSurface {
             let pool = Arc::clone(&self.image_pool);
             let tooltips = Arc::clone(&self.tooltip_anchors);
             let last_ext = Arc::clone(&self.last_active_ext);
+            let theme_state = self.native_theme_picker.state_handle();
+            let wallpaper_state = self.native_wallpaper_picker.state_handle();
+            let hub = self.hub.clone();
             backdrop = backdrop.label("Dismiss dialog");
             backdrop = backdrop.on_press(move |host: &mut ComponentHost| {
                 if let Some(closed) = modal_state.clear() {
-                    if let Ok(Some(h)) =
-                        crate::luau_renderer::try_extension_handle(&exts, &closed.ext_id)
+                    let handled_native = native::dismiss_native_outside_click(
+                        &native::NativeOutsideClickCtx {
+                            ext_id: &closed.ext_id,
+                            theme_state: &theme_state,
+                            wallpaper_state: &wallpaper_state,
+                            hub: hub.as_ref(),
+                        },
+                        host,
+                    );
+                    if !handled_native
+                        && let Ok(Some(h)) =
+                            crate::luau_renderer::try_extension_handle(&exts, &closed.ext_id)
                     {
                         h.try_on_modal_close("outside_click");
                     }
@@ -248,6 +334,41 @@ impl LuauModalSurface {
             });
         }
         backdrop
+    }
+
+    fn dispatch_escape_dismiss(
+        &self,
+        modal: &kylver_shell_core::ActiveModal,
+        key: &KeyEvent,
+        dispatcher: &ShellDispatcher,
+    ) -> bool {
+        if key.key == Key::Escape && modal.spec.dismiss_on_escape {
+            self.dismiss_active("escape", dispatcher);
+            return true;
+        }
+        false
+    }
+
+    fn dispatch_luau_key(&self, req: KeyDispatch<'_>, tx: &mut Tx) -> bool {
+        let (handled, reveal) = crate::luau_renderer::try_extension_handle_for_input(
+            &self.extensions,
+            &req.modal.ext_id,
+        )
+        .ok()
+        .flatten()
+        .map_or((false, None), |h| {
+            h.try_on_modal_key_with_reveal(key_event_to_json(req.key))
+        });
+        let after_key_modal = self.active_modal.get();
+        self.sync_image_pool_for_modal(after_key_modal.as_ref().map(|m| m.ext_id.as_str()));
+        if !handled {
+            return self.dispatch_escape_dismiss(req.modal, req.key, req.dispatcher);
+        }
+        if let Some(target) = reveal {
+            tx.scroll_into_view(format!("luau:{}:{}", req.modal.ext_id, target));
+        }
+        req.dispatcher.dispatch(ShellAction::RequestRedraw);
+        true
     }
 
     fn has_rendered_active_modal(&self) -> bool {
@@ -335,28 +456,21 @@ impl ShellComponent for LuauModalSurface {
         };
         self.sync_image_pool_for_modal(Some(&modal.ext_id));
 
-        let (handled, reveal) =
-            crate::luau_renderer::try_extension_handle_for_input(&self.extensions, &modal.ext_id)
-                .ok()
-                .flatten()
-                .map_or((false, None), |h| {
-                    h.try_on_modal_key_with_reveal(key_event_to_json(key))
-                });
-        let after_key_modal = self.active_modal.get();
-        self.sync_image_pool_for_modal(after_key_modal.as_ref().map(|m| m.ext_id.as_str()));
-        if handled {
-            if let Some(target) = reveal {
-                tx.scroll_into_view(format!("luau:{}:{target}", modal.ext_id));
+        if let Some(handled) = native::handle_native_key(self, &modal.ext_id, key) {
+            if handled {
+                dispatcher.dispatch(ShellAction::RequestRedraw);
+                return true;
             }
-            dispatcher.dispatch(ShellAction::RequestRedraw);
-            return true;
+            return self.dispatch_escape_dismiss(&modal, key, dispatcher);
         }
-
-        if key.key == Key::Escape && modal.spec.dismiss_on_escape {
-            self.dismiss_active("escape", dispatcher);
-            return true;
-        }
-        false
+        self.dispatch_luau_key(
+            KeyDispatch {
+                modal: &modal,
+                key,
+                dispatcher,
+            },
+            tx,
+        )
     }
 
     fn view(&self, ctx: &SurfaceContext, _cx: &mut Cx<ComponentHost>) -> El {
@@ -411,9 +525,12 @@ impl ShellComponent for LuauModalSurface {
             .with_panel_style(panel_style);
         render_ctx.wheel_state = Some(&self.wheel_state);
 
-        let body = self
-            .modal_node(&modal.ext_id, &modal_ctx)
-            .map(|node| render_view_node(&node, &render_ctx));
+        let body = if let Some(native_body) = self.render_native_modal(&modal, ctx, &look) {
+            Some(native_body)
+        } else {
+            self.modal_node(&modal.ext_id, &modal_ctx)
+                .map(|node| render_view_node(&node, &render_ctx))
+        };
 
         let Some(body) = body else {
             self.has_rendered_modal.store(false, Ordering::Release);

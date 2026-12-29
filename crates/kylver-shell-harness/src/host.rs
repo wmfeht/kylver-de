@@ -151,25 +151,38 @@ impl HostSetup {
         Some((bundled_dir, user_dir))
     }
 
+    fn build_luau_modal(&self, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> LuauModalSurface {
+        LuauModalSurface::new(
+            Arc::clone(ext_mgr),
+            self.active_modal.clone(),
+            self.dispatcher.clone(),
+        )
+        .with_service_hub(self.hub.clone())
+    }
+
     fn load_extensions(&self) -> Extensions {
         let Some((bundled_dir, user_dir)) = self.extension_dirs() else {
-            return Extensions::default();
+            let empty_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
+                Arc::new(kylver_luau::NoopHostBridge),
+                None,
+                None,
+            )));
+            return Extensions {
+                modal: Some(self.build_luau_modal(&empty_mgr)),
+                ..Extensions::default()
+            };
         };
         let is_live = matches!(self.config.mode, HarnessMode::Live);
-        let Self {
-            hub,
-            dispatcher,
-            popups,
-            active_modal,
-            bar_anchors,
-            ..
-        } = self;
         let real_bridge = Arc::new(
-            RealHostBridge::new(hub.clone(), dispatcher.clone(), Arc::clone(popups))
-                .with_active_modal(active_modal.clone())
-                .with_bar_anchors(Arc::clone(bar_anchors))
-                .with_offline_io_sandbox(!is_live)
-                .with_virtual_timers(!is_live),
+            RealHostBridge::new(
+                self.hub.clone(),
+                self.dispatcher.clone(),
+                Arc::clone(&self.popups),
+            )
+            .with_active_modal(self.active_modal.clone())
+            .with_bar_anchors(Arc::clone(&self.bar_anchors))
+            .with_offline_io_sandbox(!is_live)
+            .with_virtual_timers(!is_live),
         );
         let ext_mgr = Arc::new(Mutex::new(ExtensionManager::with_dirs(
             Arc::clone(&real_bridge) as Arc<dyn HostBridge>,
@@ -181,31 +194,28 @@ impl HostSetup {
         let (loaded, errors) = self.discover_extensions(&ext_mgr, &real_bridge);
         let composer = LuauBarExtensions::new(
             Arc::clone(&ext_mgr),
-            Arc::clone(bar_anchors),
-            dispatcher.clone(),
+            Arc::clone(&self.bar_anchors),
+            self.dispatcher.clone(),
         )
         .with_output_local_layout()
-        .with_popups(Arc::clone(popups));
+        .with_popups(Arc::clone(&self.popups))
+        .with_active_modal(self.active_modal.clone());
         let overflow = composer.overflow_registry();
         let right_indicators = Some(composer.right_indicators_hook_for::<ComponentHost>());
         let status_bar = Some(self.build_luau_status_bar(composer));
         let panel = Some(
             LuauPanelSurface::new(
                 Arc::clone(&ext_mgr),
-                Arc::clone(popups),
-                Arc::clone(bar_anchors),
-                dispatcher.clone(),
+                Arc::clone(&self.popups),
+                Arc::clone(&self.bar_anchors),
+                self.dispatcher.clone(),
             )
             .with_overflow(overflow),
         );
-        let modal = Some(LuauModalSurface::new(
-            Arc::clone(&ext_mgr),
-            active_modal.clone(),
-            dispatcher.clone(),
-        ));
+        let modal = Some(self.build_luau_modal(&ext_mgr));
         let hud = Some(LuauHudSurface::new(
             Arc::clone(&ext_mgr),
-            dispatcher.clone(),
+            self.dispatcher.clone(),
         ));
         Extensions {
             manager: Some(ext_mgr),

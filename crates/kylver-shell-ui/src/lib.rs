@@ -12,8 +12,11 @@ pub mod luau_panel;
 pub mod luau_renderer;
 mod luau_scroll;
 pub mod notifications_overlay;
+mod picker_common;
 pub mod start_menu;
+pub mod theme_picker;
 pub mod tooltip;
+pub mod wallpaper_picker;
 
 pub(crate) fn look_from_snapshot(
     snapshot: &kylver_services::ShellSnapshot,
@@ -152,7 +155,15 @@ pub use start_menu::{
     QUERY_FIELD_KEY, RECENT_FOLDER_ID, START_MENU_ID, START_MENU_SLICES, SearchRow, SearchSection,
     StartMenu, StartMenuState, TreeRow, TreeRowKind, ViewMode,
 };
+pub use theme_picker::{
+    THEME_PICKER_COMMANDS, THEME_PICKER_MODAL_ID, ThemePickerAction, ThemePickerEffect,
+    ThemePickerOverlay, ThemePickerState, is_theme_picker_id, theme_picker_bar_widget,
+};
 pub use tooltip::{
     MIN_TOOLTIP_CONTRAST_RATIO, TOOLTIP_SLICES, TooltipPalette, TooltipSurface,
     resolve_tooltip_palette,
+};
+pub use wallpaper_picker::{
+    WALLPAPER_PICKER_COMMANDS, WALLPAPER_PICKER_MODAL_ID, WallpaperPickerAction,
+    WallpaperPickerEffect, WallpaperPickerOverlay, WallpaperPickerState, is_wallpaper_picker_id,
 };

@@ -26,7 +26,7 @@ pub use theme_modals::{clone_theme_modal, reset_stock_modal};
 
 pub(crate) use theme::{active_wallpaper_fit, active_wallpaper_path};
 
-pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset animations motion workspace slide gap reset theme overrides";
+pub const SEARCH_KEYWORDS: &str = "appearance theme preset custom library palette colors dark light wallpaper cover contain stretch center picker pickers carousel diffuse backdrop shadow halo live preview navigate decoration pack ssd inherit shell surfaces panels popups start menu notifications floating bar decoration shadow glow text interface font monospace mono typeface family typography base size scale shape corner roundness base radius panel border menu border scrollbar scrollbars expand width transparency translucent opacity frosted glass blur unfocused per-application rules native compositor fullscreen exempt effects element glow bar glow spread drop shadow bar shadow offset animations motion workspace slide gap reset theme overrides";
 
 const INTERFACE_FONT_META: SearchMeta = SearchMeta::new(
     "interface-font",
@@ -76,6 +76,18 @@ const SCROLLBARS_WIDTH_META: SearchMeta = SearchMeta::new(
     "Target width in pixels when pointer hovers over a scrollable viewport (6\u{2013}24 px).",
     "scrollbars expanded width hover pixels",
 );
+const PICKER_DIFFUSE_BACKDROP_META: SearchMeta = SearchMeta::new(
+    "appearance-picker-diffuse-backdrop",
+    "Diffuse shadow backdrop",
+    "Render a soft ambient shadow halo behind the theme and wallpaper carousels to separate cards from busy wallpapers.",
+    "picker pickers theme wallpaper carousel diffuse backdrop shadow halo",
+);
+const PICKER_LIVE_PREVIEW_META: SearchMeta = SearchMeta::new(
+    "appearance-picker-live-preview",
+    "Live preview while navigating",
+    "Automatically preview each focused theme or wallpaper as you step through the carousel; reverts cleanly on cancel.",
+    "picker pickers theme wallpaper carousel live preview navigate revert",
+);
 const RESET_OVERRIDES_META: SearchMeta = SearchMeta::new(
     "appearance-reset-theme-overrides",
     "Reset theme overrides",
@@ -92,6 +104,8 @@ const APPEARANCE_METAS: &[SearchMeta] = &[
     PANEL_BORDER_META,
     SCROLLBARS_EXPAND_META,
     SCROLLBARS_WIDTH_META,
+    PICKER_DIFFUSE_BACKDROP_META,
+    PICKER_LIVE_PREVIEW_META,
     RESET_OVERRIDES_META,
 ];
 
@@ -263,6 +277,7 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
     section("TEXT", text_section(state, look, &query, menu_layer));
     section("SHAPE", shape_section(state, look, &query));
     section("SCROLLBARS", scrollbars_section(state, look, &query));
+    section("PICKERS", pickers_section(state, look, &query));
     section(
         "TRANSPARENCY",
         effects::transparency_section(state, look, &query),
@@ -404,6 +419,35 @@ fn shape_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) 
                     panel_border: Some(on),
                     ..SurfaceEffectsOverride::default()
                 });
+            },
+        )));
+    }
+
+    group_card(look, rows)
+}
+
+fn pickers_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
+    let mut rows = Vec::new();
+    let appearance = &state.shell_config.appearance;
+
+    if PICKER_DIFFUSE_BACKDROP_META.matches(query) {
+        rows.push(Some(switch_row(
+            look,
+            PICKER_DIFFUSE_BACKDROP_META.row_spec(),
+            appearance.diffuse_backdrop,
+            |s, on, _| {
+                s.update_shell_config(|cfg| cfg.appearance.diffuse_backdrop = on);
+            },
+        )));
+    }
+
+    if PICKER_LIVE_PREVIEW_META.matches(query) {
+        rows.push(Some(switch_row(
+            look,
+            PICKER_LIVE_PREVIEW_META.row_spec(),
+            appearance.live_preview_on_navigate,
+            |s, on, _| {
+                s.update_shell_config(|cfg| cfg.appearance.live_preview_on_navigate = on);
             },
         )));
     }
