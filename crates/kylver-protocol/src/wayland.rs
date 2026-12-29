@@ -123,7 +123,7 @@ mod tests {
 
     #[cfg(any(feature = "client", feature = "server"))]
     fn assert_manager_interface(iface: &wayland_backend::protocol::Interface) {
-        assert_eq!(iface.version, 20);
+        assert_eq!(iface.version, 21);
         for (opcode, name, since) in [
             (12, "quit_session", 2),
             (13, "set_night_light", 3),
@@ -146,6 +146,7 @@ mod tests {
             (30, "set_layout_on_output", 9),
             (31, "launch_desktop_app_result", 19),
             (32, "retry_resume_window", 20),
+            (33, "paste_window", 21),
         ] {
             assert_eq!(iface.requests[opcode].name, name);
             assert_eq!(iface.requests[opcode].since, since);
@@ -585,6 +586,20 @@ mod tests {
             | ManagerRequest::ConfirmOutputHdr { .. }
             | ManagerRequest::SetHdrAbCompare { .. }
             | ManagerRequest::LaunchDesktopAppResult { .. } => assert_server_hdr_requests(req),
+            ManagerRequest::SwitchWorkspaceOnOutput { .. }
+            | ManagerRequest::CycleLayoutOnOutput { .. }
+            | ManagerRequest::SetLayoutOnOutput { .. }
+            | ManagerRequest::RetryResumeWindow { .. }
+            | ManagerRequest::PasteWindow { .. } => assert_server_output_or_window_request(req),
+        };
+    }
+
+    #[cfg(feature = "server")]
+    fn assert_server_output_or_window_request(
+        req: super::server::kylver_shell_manager_v1::Request,
+    ) {
+        use super::server::kylver_shell_manager_v1::Request as ManagerRequest;
+        match req {
             ManagerRequest::SwitchWorkspaceOnOutput {
                 output_name,
                 workspace_id,
@@ -601,10 +616,15 @@ mod tests {
             ManagerRequest::RetryResumeWindow {
                 window_id_lo,
                 window_id_hi,
+            }
+            | ManagerRequest::PasteWindow {
+                window_id_lo,
+                window_id_hi,
             } => {
                 let _ = unpack_u64(window_id_lo, window_id_hi);
             }
-        };
+            other => panic!("unexpected manager request: {other:?}"),
+        }
     }
 
     #[cfg(feature = "server")]

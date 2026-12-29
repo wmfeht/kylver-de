@@ -132,10 +132,22 @@ fn copy_paste_action_from_candidates(
     None
 }
 
+const EV_V: u32 = 47;
+
 #[expect(
     unsafe_code,
     reason = "Smithay exposes xkb::State only via unsafe fn state() to forbid cloning its ref-count past the Xkb lock"
 )]
+fn serialize_modifiers_with_xkb_guard(
+    xkb: &smithay::input::keyboard::Xkb,
+    mods: &ModifiersState,
+) -> SerializedMods {
+    // SAFETY: `serialize_back` borrows `&xkb::State` strictly inside the caller's `Xkb` mutex
+    // guard and never clones its reference count past this scope.
+    let state = unsafe { xkb.state() };
+    mods.serialize_back(state)
+}
+
 fn serialize_modifiers_with_xkb(
     keysym_handle: &KeysymHandle<'_>,
     mods: &ModifiersState,
@@ -144,10 +156,7 @@ fn serialize_modifiers_with_xkb(
         .xkb()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    // SAFETY: `serialize_back` borrows `&xkb::State` strictly inside the `Xkb` mutex guard and
-    // never clones its reference count past this scope.
-    let state = unsafe { xkb.state() };
-    mods.serialize_back(state)
+    serialize_modifiers_with_xkb_guard(&xkb, mods)
 }
 
 fn compute_copy_paste_modifiers(
@@ -745,5 +754,71 @@ impl KylverState {
             outcome: &outcome,
         };
         self.execute_key_post_dispatch(&post, intercepted_actions);
+    }
+
+    pub fn paste_window(&mut self, id: WindowId) -> bool {
+        if self.core.is_locked() || !self.focus_window(id) {
+            return false;
+        }
+        let (Some(target), Some(focus)) =
+            (self.focused_window_target(), self.keyboard.current_focus())
+        else {
+            return false;
+        };
+        if focus != target {
+            return false;
+        }
+        self.send_paste_chord_to_focus(&focus)
+    }
+
+    fn send_paste_chord_to_focus(&mut self, focus: &FocusTarget) -> bool {
+        let app_id = self.focused_target_app_id(focus);
+        let shift = self
+            .workflow_registry
+            .overrides()
+            .universal_copy_paste
+            .is_terminal(&app_id);
+        let restore_mods = self.modifiers;
+        let (keycode, synth_mods) = self.resolve_paste_key_and_mods(restore_mods, shift);
+        let seat = self.seat.clone();
+        let key = SynthesizedKey {
+            keycode,
+            synth_mods,
+            restore_mods,
+            time: self.elapsed_ms(),
+        };
+        let Some((press_serial, client_id)) = focus.send_synthesized_copy_paste(&seat, self, key)
+        else {
+            return false;
+        };
+        self.record_input_serial(press_serial, client_id, Instant::now());
+        true
+    }
+
+    fn resolve_paste_key_and_mods(
+        &mut self,
+        base: ModifiersState,
+        shift: bool,
+    ) -> (Keycode, ModifiersState) {
+        let keyboard = self.keyboard.clone();
+        let sym_v = Keysym::new(xkb::keysyms::KEY_v);
+        keyboard.with_xkb_state(self, |ctx| {
+            let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
+            let layout = xkb.active_layout();
+            let keycode = (8..=255_u32)
+                .map(Keycode::new)
+                .find(|&code| {
+                    xkb.raw_syms_for_key_in_layout(code, layout)
+                        .contains(&sym_v)
+                })
+                .unwrap_or(Keycode::new(EV_V + 8));
+            let mut synth = base;
+            synth.logo = false;
+            synth.alt = false;
+            synth.ctrl = true;
+            synth.shift = shift;
+            synth.serialized = serialize_modifiers_with_xkb_guard(&xkb, &synth);
+            (keycode, synth)
+        })
     }
 }

@@ -84,6 +84,9 @@ struct MockRecords {
     output_hdr_confirms: Vec<(String, bool)>,
     hdr_ab_compares: Vec<(u64, bool)>,
     launch_desktop_app_results: Vec<(u64, bool, String)>,
+    focused_windows: Vec<u64>,
+    paste_windows: Vec<u64>,
+    fail_paste_window: bool,
 }
 
 struct MockPanelHandle {
@@ -275,9 +278,20 @@ impl HostTransport for MockHostTransport {
     fn switch_workspace(&self, _workspace_id: u32) {}
     fn cycle_layout(&self) {}
     fn set_layout(&self, _layout_id: &str) {}
-    fn focus_window(&self, _window_id: u64) {}
+    fn focus_window(&self, window_id: u64) {
+        self.records
+            .lock()
+            .expect("records lock")
+            .focused_windows
+            .push(window_id);
+    }
     fn retry_resume_window(&self, _window_id: u64) -> bool {
         true
+    }
+    fn paste_window(&self, window_id: u64) -> bool {
+        let mut rec = self.records.lock().expect("records lock");
+        rec.paste_windows.push(window_id);
+        !rec.fail_paste_window
     }
     fn close_window(&self, _window_id: u64) {}
     fn toggle_float(&self, _window_id: u64) {}

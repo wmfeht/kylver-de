@@ -220,9 +220,11 @@ fn handle_command(
         | CycleLayoutOnOutput { .. }
         | SetLayout { .. }
         | SetLayoutOnOutput { .. } => handle_workspace_layout_command(state, request),
-        FocusWindow { .. } | RetryResumeWindow { .. } | CloseWindow { .. } | ToggleFloat { .. } => {
-            handle_window_command(state, request)
-        }
+        FocusWindow { .. }
+        | RetryResumeWindow { .. }
+        | PasteWindow { .. }
+        | CloseWindow { .. }
+        | ToggleFloat { .. } => handle_window_command(state, request),
         ReloadTheme => {
             let _ = state.reload_theme();
         }
@@ -273,6 +275,12 @@ fn handle_window_command(state: &mut KylverState, request: kylver_shell_manager_
             window_id_hi,
         } => {
             let _ = state.retry_stash_resume(WindowId(unpack_u64(window_id_lo, window_id_hi)));
+        }
+        PasteWindow {
+            window_id_lo,
+            window_id_hi,
+        } => {
+            let _ = state.paste_window(WindowId(unpack_u64(window_id_lo, window_id_hi)));
         }
         CloseWindow {
             window_id_lo,
