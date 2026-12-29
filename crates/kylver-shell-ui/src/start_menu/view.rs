@@ -124,7 +124,13 @@ pub(crate) fn omacast_footer_fill(look: &KylverLook) -> Color {
 
 pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     state.mark_frame_rendered();
-    let look = &state.look;
+    let opaque_look;
+    let look = if state.config.transparency || !state.look.transparency.enabled {
+        &state.look
+    } else {
+        opaque_look = crate::start_menu::state::strip_look_transparency(state.look.clone());
+        &opaque_look
+    };
     let viewport_w = state.viewport_width();
     let viewport_h = state.viewport_height();
     let compact = is_compact_width(viewport_w);
@@ -169,14 +175,24 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     root(wrapped, layer)
 }
 
+fn should_use_snapshot_look(state: &StartMenuState, ctx: &SurfaceContext) -> bool {
+    if ctx.snapshot.theme.revision > 0 || ctx.snapshot.decoration.revision > 0 {
+        return true;
+    }
+    ctx.snapshot.config.launcher.transparency != state.config.transparency
+}
+
 pub fn component_view(
     state: &StartMenuState,
     ctx: &SurfaceContext,
     cx: &mut Cx<ComponentHost>,
 ) -> El {
     state.mark_frame_rendered();
-    let dynamic_look = crate::look_from_snapshot(&ctx.snapshot);
-    let look = if ctx.snapshot.theme.revision > 0 || ctx.snapshot.decoration.revision > 0 {
+    let dynamic_look = crate::look_from_snapshot_with_transparency(
+        &ctx.snapshot,
+        ctx.snapshot.config.launcher.transparency,
+    );
+    let look = if should_use_snapshot_look(state, ctx) {
         &dynamic_look
     } else {
         &state.look

@@ -32,7 +32,7 @@ use pins::{
     pinned_items_section,
 };
 
-pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken calculator math run program direct arguments command runner prefix confirm power safety history clear command-history.json pins.toml pin unpin reorder move drag hidden restore unhide reload providers apps desktop";
+pub const SEARCH_KEYWORDS: &str = "launcher open windows recent files max top inset auto custom pixels backdrop dim dimming scrim darken transparency opaque blur frosted glass calculator math run program direct arguments command runner prefix confirm power safety history clear command-history.json pins.toml pin unpin reorder move drag hidden restore unhide reload providers apps desktop";
 
 const OPEN_WINDOWS_META: SearchMeta = SearchMeta::new(
     "launcher-show-open-windows",
@@ -63,6 +63,12 @@ const MENU_DIM_META: SearchMeta = SearchMeta::new(
     "Menu backdrop dimming",
     "",
     "launcher menu backdrop dimming scrim darken overlay intensity 0-100",
+);
+const TRANSPARENCY_META: SearchMeta = SearchMeta::new(
+    "launcher-transparency",
+    "Launcher transparency",
+    "Follow global Appearance transparency and frosted glass. Turn off for an opaque surface without blur.",
+    "launcher transparency opaque blur frosted glass appearance surface",
 );
 const CALCULATOR_META: SearchMeta = SearchMeta::new(
     "launcher-enable-calculator",
@@ -101,6 +107,7 @@ const STATIC_METAS: &[SearchMeta] = &[
     AUTO_INSET_META,
     CUSTOM_INSET_META,
     MENU_DIM_META,
+    TRANSPARENCY_META,
     CALCULATOR_META,
     COMMAND_RUNNER_META,
     CONFIRM_POWER_META,
@@ -212,6 +219,35 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
     hits
 }
 
+fn push_custom_inset_hit(state: &SettingsState, hits: &mut Vec<SearchResult>) {
+    let cfg = &state.shell_config.launcher;
+    let value = if cfg.top_inset_auto {
+        format!("{:.0} px (Auto on)", cfg.top_inset_px)
+    } else {
+        format!("{:.0} px", cfg.top_inset_px)
+    };
+    hits.push(
+        launcher_hit(
+            CUSTOM_INSET_META,
+            "Launcher \u{00B7} Layout",
+            value,
+            &stepper_focus_key(
+                "launcher-top-inset-px",
+                f64::from(cfg.top_inset_px),
+                CUSTOM_INSET_MAX_PX,
+            ),
+        )
+        .with_parent(ParentDependency {
+            label: "Automatic top inset from bar",
+            satisfied: !cfg.top_inset_auto,
+            state_label: crate::search_results::on_off(cfg.top_inset_auto).into(),
+            reason: "Turn off Automatic top inset from bar to edit the manual inset.".into(),
+            scroll_key: "settings-row-launcher-top-inset-auto".to_owned(),
+            focus_key: "settings-switch-launcher-top-inset-auto".to_owned(),
+        }),
+    );
+}
+
 fn push_layout_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<SearchResult>) {
     let cfg = &state.shell_config.launcher;
     if OPEN_WINDOWS_META.matches(query) {
@@ -243,31 +279,7 @@ fn push_layout_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<S
         ));
     }
     if CUSTOM_INSET_META.matches(query) {
-        let value = if cfg.top_inset_auto {
-            format!("{:.0} px (Auto on)", cfg.top_inset_px)
-        } else {
-            format!("{:.0} px", cfg.top_inset_px)
-        };
-        hits.push(
-            launcher_hit(
-                CUSTOM_INSET_META,
-                "Launcher \u{00B7} Layout",
-                value,
-                &stepper_focus_key(
-                    "launcher-top-inset-px",
-                    f64::from(cfg.top_inset_px),
-                    CUSTOM_INSET_MAX_PX,
-                ),
-            )
-            .with_parent(ParentDependency {
-                label: "Automatic top inset from bar",
-                satisfied: !cfg.top_inset_auto,
-                state_label: crate::search_results::on_off(cfg.top_inset_auto).into(),
-                reason: "Turn off Automatic top inset from bar to edit the manual inset.".into(),
-                scroll_key: "settings-row-launcher-top-inset-auto".to_owned(),
-                focus_key: "settings-switch-launcher-top-inset-auto".to_owned(),
-            }),
-        );
+        push_custom_inset_hit(state, hits);
     }
     if MENU_DIM_META.matches(query) {
         hits.push(launcher_hit(
@@ -275,6 +287,14 @@ fn push_layout_hits(state: &SettingsState, query: &SearchQuery, hits: &mut Vec<S
             "Launcher \u{00B7} Layout",
             format!("{}%", cfg.backdrop_dim),
             "launcher-menu-backdrop-dim",
+        ));
+    }
+    if TRANSPARENCY_META.matches(query) {
+        hits.push(launcher_hit(
+            TRANSPARENCY_META,
+            "Launcher \u{00B7} Layout",
+            on_off(cfg.transparency).to_owned(),
+            "settings-switch-launcher-transparency",
         ));
     }
 }

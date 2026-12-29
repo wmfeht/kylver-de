@@ -174,7 +174,10 @@ impl ShellComponent for StartMenu {
     }
 
     fn glass_spec(&self, ctx: &SurfaceContext) -> PanelGlassSpec {
-        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let look = crate::look_from_snapshot_with_transparency(
+            &ctx.snapshot,
+            ctx.snapshot.config.launcher.transparency,
+        );
         crate::panel_glass_spec_from_look(&look)
     }
 
@@ -229,10 +232,13 @@ impl ShellComponent for StartMenu {
         ctx: &SurfaceContext,
         elements: &[rune::ElementInfo],
     ) -> Option<PanelBlurRect> {
-        if !ctx.visible {
+        if !ctx.visible || !ctx.snapshot.config.launcher.transparency {
             return None;
         }
-        let look = crate::look_from_snapshot(&ctx.snapshot);
+        let look = crate::look_from_snapshot_with_transparency(
+            &ctx.snapshot,
+            ctx.snapshot.config.launcher.transparency,
+        );
         self.state.blur_rect_for_look(&look, elements)
     }
 }

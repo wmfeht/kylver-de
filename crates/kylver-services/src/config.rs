@@ -104,6 +104,10 @@ fn normalize_ids(list: &mut Vec<String>, seen: &mut HashSet<String>) {
     *list = cleaned;
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LauncherConfig {
@@ -112,6 +116,8 @@ pub struct LauncherConfig {
     pub top_inset_auto: bool,
     pub top_inset_px: f32,
     pub backdrop_dim: u8,
+    #[serde(default = "default_true")]
+    pub transparency: bool,
     pub enable_calculator: bool,
     pub enable_command_runner: bool,
     pub confirm_power_actions: bool,
@@ -127,6 +133,7 @@ impl Default for LauncherConfig {
             top_inset_auto: true,
             top_inset_px: DEFAULT_LAUNCHER_TOP_INSET_PX,
             backdrop_dim: DEFAULT_LAUNCHER_BACKDROP_DIM,
+            transparency: true,
             enable_calculator: true,
             enable_command_runner: true,
             confirm_power_actions: true,

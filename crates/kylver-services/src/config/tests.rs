@@ -454,3 +454,23 @@ annotate_command = "   "
     .expect("blank capture config");
     assert_eq!(blank.capture.annotate_command, DEFAULT_ANNOTATE_COMMAND);
 }
+
+#[test]
+fn launcher_transparency_defaults_true_and_round_trips_false() {
+    assert!(LauncherConfig::default().transparency);
+
+    let omitted: LauncherConfig = toml::from_str("max_recent = 4\n").expect("omitted launcher");
+    assert!(omitted.transparency);
+
+    let shell_omitted = ShellConfig::from_toml_str("[launcher]\nbackdrop_dim = 20\n")
+        .expect("shell with omitted transparency");
+    assert!(shell_omitted.launcher.transparency);
+
+    let mut cfg = ShellConfig::default();
+    cfg.launcher.transparency = false;
+    let serialized = cfg.to_toml_string_pretty().expect("serialize shell config");
+    assert!(serialized.contains("transparency = false"));
+
+    let round_tripped = ShellConfig::from_toml_str(&serialized).expect("re-parse shell config");
+    assert!(!round_tripped.launcher.transparency);
+}

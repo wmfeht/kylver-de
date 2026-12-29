@@ -45,6 +45,7 @@ mod shortcuts;
 
 pub use async_search::SharedPendingRegistry;
 pub use commands::CommandCall;
+pub(crate) use context_sync::strip_look_transparency;
 #[cfg(test)]
 pub(crate) use customize::AppOverrideResultPayload;
 pub use customize::{
@@ -479,6 +480,11 @@ impl StartMenuState {
     pub fn new(look: KylverLook, mut launcher: LauncherSnapshot, config: LauncherConfig) -> Self {
         let active_theme_name = look.name.clone();
         let config = config.normalized();
+        let look = if config.transparency {
+            look
+        } else {
+            strip_look_transparency(look)
+        };
         launcher.apply_app_overrides();
         launcher.apply_hidden_apps(&config.hidden_apps);
         augment_menu_tree(&mut launcher.menu_tree);
@@ -729,6 +735,9 @@ impl StartMenuState {
 
     #[must_use]
     pub fn glass_spec(&self, _fallback: &SurfaceSpec) -> PanelGlassSpec {
+        if !self.config.transparency {
+            return PanelGlassSpec::default();
+        }
         crate::panel_glass_spec_from_look(&self.look)
     }
 
@@ -757,7 +766,7 @@ impl StartMenuState {
         _fallback: &SurfaceSpec,
         elements: &[rune::ElementInfo],
     ) -> Option<PanelBlurRect> {
-        if !self.visible {
+        if !self.visible || !self.config.transparency {
             return None;
         }
         self.blur_rect_for_look(&self.look, elements)

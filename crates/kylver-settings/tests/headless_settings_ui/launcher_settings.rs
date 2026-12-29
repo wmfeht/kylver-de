@@ -374,7 +374,7 @@ fn launcher_unpin_under_active_filter_shows_filter_empty_and_clear_restores_slot
     assert!(row_contains_text(&rt, "launcher-pin-apps.foot", "Ctrl+1"));
 }
 
-const LAYOUT_ROW_CONTROL_PAIRS: [(&str, &str); 5] = [
+const LAYOUT_ROW_CONTROL_PAIRS: [(&str, &str); 6] = [
     (
         "settings-row-launcher-show-open-windows",
         "settings-switch-launcher-show-open-windows",
@@ -394,6 +394,10 @@ const LAYOUT_ROW_CONTROL_PAIRS: [(&str, &str); 5] = [
     (
         "settings-row-menu-backdrop-dim",
         "launcher-menu-backdrop-dim",
+    ),
+    (
+        "settings-row-launcher-transparency",
+        "settings-switch-launcher-transparency",
     ),
 ];
 
@@ -448,4 +452,53 @@ fn launcher_settings_compact_and_wide_layouts_keep_controls_bounded() {
     for case in &cases {
         assert_layout_case_bounds(case);
     }
+}
+
+fn assert_transparency_state(rt: &Panel, host: &InMemorySettingsHost, expected: bool) {
+    assert_eq!(
+        rt.runtime().state.shell_config.launcher.transparency,
+        expected
+    );
+    assert_eq!(host.shell_config().launcher.transparency, expected);
+}
+
+#[test]
+fn launcher_transparency_toggle_renders_searches_and_persists() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Launcher, (1200.0, 760.0));
+    let _ = step_expect_frame(&mut rt, "launcher-transparency");
+    assert_transparency_state(&rt, &host, true);
+
+    let els = rt.runtime().elements();
+    assert_control_inside_row(
+        &els,
+        "settings-row-launcher-transparency",
+        "settings-switch-launcher-transparency",
+        "launcher-transparency",
+    );
+
+    let hits = rt.inspect_state(|s| {
+        kylver_settings::pages::launcher::search_hits(
+            s,
+            &kylver_settings::search::SearchQuery::parse("transparency"),
+        )
+    });
+    let hit = hits
+        .iter()
+        .find(|h| h.id == "launcher-transparency")
+        .expect("launcher-transparency search hit");
+    assert_eq!(hit.focus_key, "settings-switch-launcher-transparency");
+
+    UiStep::new(
+        "settings-switch-launcher-transparency",
+        "toggle launcher transparency off",
+    )
+    .click(&mut rt);
+    assert_transparency_state(&rt, &host, false);
+
+    UiStep::new(
+        "settings-switch-launcher-transparency",
+        "toggle launcher transparency back on",
+    )
+    .click(&mut rt);
+    assert_transparency_state(&rt, &host, true);
 }
