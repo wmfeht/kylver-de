@@ -85,6 +85,23 @@ struct ChargeThresholdTarget {
     path: PathBuf,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BatteryThresholdInfo {
+    pub(crate) device: String,
+    pub(crate) attr_name: &'static str,
+    pub(crate) writable: bool,
+}
+
+pub(crate) fn probe_charge_threshold(power_supply_root: &Path) -> Option<BatteryThresholdInfo> {
+    let target = find_charge_threshold_target(power_supply_root)?;
+    let writable = probe_sysfs_writable(&target.path);
+    Some(BatteryThresholdInfo {
+        device: target.device,
+        attr_name: target.attr_name,
+        writable,
+    })
+}
+
 fn is_safe_power_supply_dir(power_supply_root: &Path, entry_path: &Path) -> bool {
     let Ok(sym_meta) = fs::symlink_metadata(entry_path) else {
         return false;

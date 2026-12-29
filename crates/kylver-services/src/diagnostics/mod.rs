@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod checks;
+mod env_probes;
 mod probe;
 
 use std::future::Future;
@@ -23,7 +24,13 @@ pub struct DiagnosticsOptions {
     pub xdg_runtime_dir: Option<PathBuf>,
     pub display: Option<String>,
     pub dri_dir: PathBuf,
+    pub dev_dir: PathBuf,
     pub sys_dir: PathBuf,
+    pub asound_cards_path: PathBuf,
+    pub spa_plugin_dirs: Vec<PathBuf>,
+    pub alsa_pipewire_confs: Vec<PathBuf>,
+    pub bluez_daemon_paths: Vec<PathBuf>,
+    pub nm_unit_paths: Vec<PathBuf>,
     pub vulkan_icd_dirs: Vec<PathBuf>,
     pub vk_icd_filenames: Option<String>,
     pub seatd_socket_path: PathBuf,
@@ -60,7 +67,23 @@ impl DiagnosticsOptions {
             xdg_runtime_dir,
             display,
             dri_dir: PathBuf::from("/dev/dri"),
+            dev_dir: PathBuf::from("/dev"),
             sys_dir: PathBuf::from("/sys"),
+            asound_cards_path: PathBuf::from("/proc/asound/cards"),
+            spa_plugin_dirs: default_spa_plugin_dirs(),
+            alsa_pipewire_confs: vec![
+                PathBuf::from("/etc/alsa/conf.d/99-pipewire-default.conf"),
+                PathBuf::from("/usr/share/alsa/alsa.conf.d/99-pipewire-default.conf"),
+            ],
+            bluez_daemon_paths: vec![
+                PathBuf::from("/usr/lib/bluetooth/bluetoothd"),
+                PathBuf::from("/usr/libexec/bluetooth/bluetoothd"),
+            ],
+            nm_unit_paths: vec![
+                PathBuf::from("/usr/lib/systemd/system/NetworkManager.service"),
+                PathBuf::from("/lib/systemd/system/NetworkManager.service"),
+                PathBuf::from("/etc/systemd/system/NetworkManager.service"),
+            ],
             vulkan_icd_dirs: vec![
                 PathBuf::from("/etc/vulkan/icd.d"),
                 PathBuf::from("/usr/share/vulkan/icd.d"),
@@ -185,5 +208,26 @@ fn read_env_string(var: &str) -> Option<String> {
     std::env::var(var).ok().filter(|value| !value.is_empty())
 }
 
+fn default_spa_plugin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = std::env::var_os("SPA_PLUGIN_DIR") {
+        dirs.extend(std::env::split_paths(&raw).filter(|dir| !dir.as_os_str().is_empty()));
+    }
+    for dir in [
+        "/usr/lib/spa-0.2",
+        "/usr/lib64/spa-0.2",
+        "/usr/lib/x86_64-linux-gnu/spa-0.2",
+        "/usr/lib/aarch64-linux-gnu/spa-0.2",
+    ] {
+        let path = PathBuf::from(dir);
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+#[cfg(test)]
+mod env_probes_tests;
 #[cfg(test)]
 mod tests;

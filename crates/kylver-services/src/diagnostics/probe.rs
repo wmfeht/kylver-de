@@ -135,6 +135,35 @@ pub(super) async fn dbus_owner_check(
     Ok((conn, owned))
 }
 
+pub(super) async fn dbus_owned_services(
+    conn: &Connection,
+    candidates: &[(&'static str, &'static str)],
+) -> Vec<&'static str> {
+    let Ok(dbus) = DBusProxy::new(conn).await else {
+        return Vec::new();
+    };
+    let mut active = Vec::new();
+    for &(bus_name, label) in candidates {
+        let Ok(name) = BusName::try_from(bus_name) else {
+            continue;
+        };
+        if dbus.name_has_owner(name).await.unwrap_or(false) {
+            active.push(label);
+        }
+    }
+    active
+}
+
+pub(super) async fn dbus_name_activatable(conn: &Connection, name: &str) -> bool {
+    let Ok(dbus) = DBusProxy::new(conn).await else {
+        return false;
+    };
+    let Ok(names) = dbus.list_activatable_names().await else {
+        return false;
+    };
+    names.iter().any(|candidate| candidate.as_str() == name)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DbusProperty<'a> {
     pub(super) destination: &'a str,
