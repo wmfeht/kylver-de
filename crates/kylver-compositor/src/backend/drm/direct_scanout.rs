@@ -44,7 +44,10 @@ use super::{
 };
 use crate::{
     presentation::{PendingPresentationFeedbacks, submit_drm_async_page_flip},
-    syncobj::{surface_sync_points, take_surface_sync_points},
+    syncobj::{
+        DMA_BUF_SYNC_READ, DmabufSyncFileExport, export_dmabuf_planes_sync_file, poll_fd_ready,
+        surface_commit_is_explicit, surface_sync_points, take_surface_sync_points,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,12 +222,12 @@ fn prepare_primary_scanout(
 
     let (wl_buffer, held_buffer) = extract_committed_wayland_buffer(&wl_surface)
         .ok_or(DirectScanoutFallbackReason::NoCandidate)?;
-    if get_dmabuf(&wl_buffer).is_err() {
-        return Err(DirectScanoutFallbackReason::UnsupportedFormatOrModifier);
-    }
+    let dmabuf = get_dmabuf(&wl_buffer)
+        .map_err(|_| DirectScanoutFallbackReason::UnsupportedFormatOrModifier)?;
+    let acquire_fence =
+        export_direct_scanout_acquire_fence(slot, &wl_surface, dmabuf, req.window_id)?;
 
     let fb = export_or_get_client_fb(rt, slot.gpu_node, req, wl_buffer)?;
-    let acquire_fence = export_direct_scanout_acquire_fence(slot, &wl_surface, req.window_id)?;
 
     Ok(PreparedPrimaryScanout {
         wl_surface,
@@ -288,27 +291,65 @@ fn export_or_get_client_fb(
 fn export_direct_scanout_acquire_fence(
     slot: &DrmOutputSlot,
     wl_surface: &WlSurface,
+    dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
     window_id: WindowId,
 ) -> Result<Option<OwnedFd>, DirectScanoutFallbackReason> {
     let sync_points = surface_sync_points(wl_surface);
-    if sync_points.acquire_point.is_none() {
+    if sync_points.acquire_point.is_some() {
+        if !slot.supports_in_fence {
+            debug!(
+                ?window_id,
+                "Direct Scanout client attached acquire sync point without atomic IN_FENCE_FD; falling back to compositing"
+            );
+            return Err(DirectScanoutFallbackReason::ExplicitSyncUnavailable);
+        }
+        return sync_points.export_acquire_sync_file().map_err(|err| {
+            debug!(
+                ?window_id,
+                error = %err,
+                "Direct Scanout acquire sync_file export failed; falling back to compositing"
+            );
+            DirectScanoutFallbackReason::ExplicitSyncUnavailable
+        });
+    }
+    if surface_commit_is_explicit(wl_surface) {
         return Ok(None);
     }
-    if !slot.supports_in_fence {
-        debug!(
-            ?window_id,
-            "Direct Scanout client attached acquire sync point without atomic IN_FENCE_FD; falling back to compositing"
-        );
-        return Err(DirectScanoutFallbackReason::ExplicitSyncUnavailable);
+    export_implicit_direct_scanout_acquire_fence(slot, dmabuf, window_id)
+}
+
+fn export_implicit_direct_scanout_acquire_fence(
+    slot: &DrmOutputSlot,
+    dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
+    window_id: WindowId,
+) -> Result<Option<OwnedFd>, DirectScanoutFallbackReason> {
+    let plane_fds: Vec<_> = dmabuf.handles().collect();
+    match export_dmabuf_planes_sync_file(&plane_fds, DMA_BUF_SYNC_READ) {
+        Ok(DmabufSyncFileExport::SyncFile(fd)) => {
+            if slot.supports_in_fence {
+                return Ok(Some(fd));
+            }
+            match poll_fd_ready(fd.as_fd(), Some(0)) {
+                Ok(true) => Ok(None),
+                _ => {
+                    debug!(
+                        ?window_id,
+                        "Direct Scanout implicit-sync DMA-BUF is unsignaled without atomic IN_FENCE_FD; falling back to compositing"
+                    );
+                    Err(DirectScanoutFallbackReason::ExplicitSyncUnavailable)
+                }
+            }
+        }
+        Ok(DmabufSyncFileExport::Signaled | DmabufSyncFileExport::Unsupported) => Ok(None),
+        Err(err) => {
+            debug!(
+                ?window_id,
+                error = %err,
+                "Direct Scanout implicit DMA-BUF sync_file export failed; falling back to compositing"
+            );
+            Err(DirectScanoutFallbackReason::ExplicitSyncUnavailable)
+        }
     }
-    sync_points.export_acquire_sync_file().map_err(|err| {
-        debug!(
-            ?window_id,
-            error = %err,
-            "Direct Scanout acquire sync_file export failed; falling back to compositing"
-        );
-        DirectScanoutFallbackReason::ExplicitSyncUnavailable
-    })
 }
 
 fn prepare_direct_scanout_overlays(

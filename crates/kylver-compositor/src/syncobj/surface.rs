@@ -87,6 +87,7 @@ impl DirectScanoutRelease {
 struct StoredSurfaceSyncPoints {
     points: SurfaceSyncPoints,
     owns_release: bool,
+    commit_is_explicit: bool,
 }
 
 impl StoredSurfaceSyncPoints {
@@ -106,6 +107,7 @@ impl StoredSurfaceSyncPoints {
 
     fn replace(&mut self, points: SurfaceSyncPoints, owns_release: bool) {
         self.signal_owned_release();
+        self.commit_is_explicit = points.is_explicit();
         self.points = points;
         self.owns_release = owns_release;
     }
@@ -114,6 +116,10 @@ impl StoredSurfaceSyncPoints {
         let was_owned = self.owns_release;
         self.owns_release = false;
         (std::mem::take(&mut self.points), was_owned)
+    }
+
+    const fn set_explicit_from_taken(&mut self, is_explicit: bool) {
+        self.commit_is_explicit = is_explicit;
     }
 }
 
@@ -298,6 +304,16 @@ pub fn take_release_point_preserving_acquire_from_states(
     }
 }
 
+fn record_explicit_flag(data_map: &smithay::utils::user_data::UserDataMap, is_explicit: bool) {
+    data_map.insert_if_missing_threadsafe(|| Mutex::new(StoredSurfaceSyncPoints::default()));
+    if let Some(slot) = data_map.get::<Mutex<StoredSurfaceSyncPoints>>() {
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.set_explicit_from_taken(is_explicit);
+    }
+}
+
 #[must_use]
 pub fn take_surface_sync_points_from_states(states: &SurfaceData) -> SurfaceSyncPoints {
     let from_cached = {
@@ -320,6 +336,7 @@ pub fn take_surface_sync_points_from_states(states: &SurfaceData) -> SurfaceSync
         .unwrap_or_default();
 
     if !from_cached.is_empty() {
+        record_explicit_flag(&states.data_map, from_cached.is_explicit());
         if snapshot_owned {
             signal_superseded(
                 from_snapshot.release_point,
@@ -335,6 +352,30 @@ pub fn take_surface_sync_points_from_states(states: &SurfaceData) -> SurfaceSync
 #[must_use]
 pub fn take_surface_sync_points(surface: &WlSurface) -> SurfaceSyncPoints {
     with_states(surface, take_surface_sync_points_from_states)
+}
+
+#[must_use]
+pub fn surface_commit_is_explicit_from_states(states: &SurfaceData) -> bool {
+    {
+        let mut cached = states.cached_state.get::<DrmSyncobjCachedState>();
+        let current = cached.current();
+        if current.acquire_point.is_some() && current.release_point.is_some() {
+            return true;
+        }
+    }
+    states
+        .data_map
+        .get::<Mutex<StoredSurfaceSyncPoints>>()
+        .is_some_and(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_is_explicit
+        })
+}
+
+#[must_use]
+pub fn surface_commit_is_explicit(surface: &WlSurface) -> bool {
+    with_states(surface, surface_commit_is_explicit_from_states)
 }
 
 fn signal_superseded(release: Option<DrmSyncPoint>, message: &'static str) {
@@ -354,6 +395,7 @@ mod tests {
         let mut stored = StoredSurfaceSyncPoints {
             points: SurfaceSyncPoints::default(),
             owns_release: true,
+            commit_is_explicit: true,
         };
         let (_, was_owned) = stored.take();
         assert!(was_owned);
@@ -361,8 +403,45 @@ mod tests {
             !stored.owns_release,
             "moving release_point out must clear owns_release so next commit never releases early"
         );
+        assert!(
+            stored.commit_is_explicit,
+            "consuming sync points on first paint must remember commit used explicit sync"
+        );
         stored.replace(SurfaceSyncPoints::default(), false);
         assert!(!stored.owns_release);
+        assert!(
+            !stored.commit_is_explicit,
+            "replacing with an implicit commit must clear commit_is_explicit"
+        );
+    }
+
+    #[test]
+    fn take_surface_sync_points_from_states_records_commit_is_explicit() {
+        use smithay::utils::user_data::UserDataMap;
+
+        let data_map = UserDataMap::new();
+        assert!(data_map.get::<Mutex<StoredSurfaceSyncPoints>>().is_none());
+
+        // Missing slot is created on demand and marked explicit when cached points are explicit.
+        record_explicit_flag(&data_map, true);
+        let stored = data_map
+            .get::<Mutex<StoredSurfaceSyncPoints>>()
+            .expect("slot must be inserted when missing");
+        assert!(
+            stored
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_is_explicit
+        );
+
+        // Taking non-explicit cached points clears commit_is_explicit.
+        record_explicit_flag(&data_map, false);
+        assert!(
+            !stored
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_is_explicit
+        );
     }
 
     #[test]
