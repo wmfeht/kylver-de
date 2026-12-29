@@ -53,10 +53,7 @@ use super::{
     vrr::{DrmVrrController, VrrEvaluationContext},
 };
 use crate::{
-    backend::{
-        damage::OutputDamageTracker,
-        scene::{PooledRenderTarget, StageBSceneHost},
-    },
+    backend::{damage::OutputDamageTracker, scene::StageBSceneHost},
     color_management::edid_calibration_from_summary,
     ctm::{ColorTransformMatrix, DrmCtmController},
     dbus::DbusBridge,
@@ -366,7 +363,7 @@ pub(super) struct DrmOutputSlot {
     pub(super) edid_hdr_caps: EdidHdrCapabilities,
     pub(super) hdr: DrmHdrController,
     pub(super) hdr_enabled: bool,
-    pub(super) hdr_scene_target: Option<PooledRenderTarget>,
+    pub(super) hdr_scene_target: Option<crate::backend::scene::HdrSceneRing>,
     pub(super) hdr_needs_modeset_commit: bool,
     pub(super) sync_sdr_pending_mode: Option<Mode>,
     pub(super) deferred_hdr_mode_sync: Option<Mode>,
@@ -855,7 +852,7 @@ pub struct DeferredGpuPin {
     slot_key: Option<u64>,
     sync_fd: std::os::fd::OwnedFd,
     _source_pin: Option<crate::image_capture::CaptureSourcePin>,
-    _submission: Option<kylver_gpu::AsyncDmabufBlitSubmission>,
+    _submission: Option<crate::image_capture::AsyncCaptureSubmission>,
     #[cfg(test)]
     _test_guard: Option<Box<dyn std::any::Any>>,
 }
@@ -865,7 +862,7 @@ impl DeferredGpuPin {
     pub fn from_async_dmabuf(
         sync_fd: std::os::fd::OwnedFd,
         source_pin: Option<crate::image_capture::CaptureSourcePin>,
-        submission: kylver_gpu::AsyncDmabufBlitSubmission,
+        submission: crate::image_capture::AsyncCaptureSubmission,
     ) -> Self {
         let output_id = source_pin
             .as_ref()
@@ -916,7 +913,7 @@ struct DeferredGpuPinEntry {
     sync_fd: Option<std::os::fd::OwnedFd>,
     token: Option<RegistrationToken>,
     _source_pin: Option<crate::image_capture::CaptureSourcePin>,
-    _submission: Option<kylver_gpu::AsyncDmabufBlitSubmission>,
+    _submission: Option<crate::image_capture::AsyncCaptureSubmission>,
     #[cfg(test)]
     _test_guard: Option<Box<dyn std::any::Any>>,
 }

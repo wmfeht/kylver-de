@@ -554,6 +554,7 @@ pub(super) fn complete_async_dmabuf_job(
     job_id: crate::image_capture::AsyncDmabufJobId,
 ) {
     rt.async_dmabuf_tokens.remove(&job_id);
+    let _ = rt.scene.reclaim_capture_context();
     if let Some(pin) = rt.state.finish_async_dmabuf_job(job_id) {
         rt.pinned_slots
             .release_slot(pin.output_id(), pin.slot_key());
@@ -570,7 +571,7 @@ pub(super) fn drain_cancelled_async_capture_sources(rt: &mut DrmRuntime) {
         let Some(mut job) = rt.state.image_capture.take_async_dmabuf_job(job_id) else {
             continue;
         };
-        if let Some(sync_fd) = job.submission.release_sync_fd.take() {
+        if let Some(sync_fd) = job.submission.take_release_sync_fd() {
             if let Some(token) = rt.async_dmabuf_tokens.remove(&job_id) {
                 rt.loop_handle.remove(token);
             }

@@ -210,6 +210,10 @@ fn render_primary_dmabuf_frame_for_slot(
         .calibration()
         .has_active_patch(slot.output_id)
         && slot_include_software_cursor(slot, ctx.pointer_on_this_output);
+    let separate_capture_ctx = had_capture_work
+        && slot.hdr_enabled
+        && slot.mirror_of.is_none()
+        && rt.scene.ensure_capture_context(rt.panel_host.context());
     let (mut sync_outcome, damage_plan) = render_scene_into_scanout_slot(
         rt,
         slot,
@@ -219,28 +223,56 @@ fn render_primary_dmabuf_frame_for_slot(
             output_u32,
             logical_rect: ctx.logical_rect,
             include_cursor,
-            had_capture_work,
+            had_capture_work: had_capture_work && !separate_capture_ctx,
             acquire_waits,
             release_signal,
         },
     )?;
     let remaining_sync_batch = if had_capture_work {
-        let remaining = release_clients_after_scene_render(rt, sync_batch, sync_outcome);
-        let unreleased_clients = unreleased_client_syncs(remaining.as_ref());
-        sync_outcome = run_post_capture_dmabuf_release(
-            rt,
-            slot,
-            unreleased_clients,
-            PostCaptureArgs {
-                slot_key,
-                gbm_slot: &gbm_slot,
-                output_u32,
-                include_cursor,
-                is_primary_capture_slot,
-                need_release_sync,
-            },
-        )?;
-        remaining
+        if separate_capture_ctx {
+            let scene_done_fd = match &sync_outcome {
+                StageBExplicitSyncOutcome::SyncFd(fd) => {
+                    smithay::reexports::rustix::io::fcntl_dupfd_cloexec(fd.as_fd(), 0).ok()
+                }
+                StageBExplicitSyncOutcome::AlreadySignaled
+                | StageBExplicitSyncOutcome::NotSignaled => None,
+            };
+            rt.scene.set_pending_tap_acquire_fd(scene_done_fd);
+            if let Some(scanout_slot_arc) = slot.scanout_swapchain.get_slot_arc(slot_key) {
+                run_slot_wgpu_capture_pass(
+                    rt,
+                    slot,
+                    &scanout_slot_arc,
+                    &PostCaptureArgs {
+                        slot_key,
+                        gbm_slot: &gbm_slot,
+                        output_u32,
+                        include_cursor,
+                        is_primary_capture_slot,
+                        need_release_sync,
+                    },
+                );
+            }
+            let _ = rt.scene.take_pending_tap_acquire_fd();
+            Some(sync_batch)
+        } else {
+            let remaining = release_clients_after_scene_render(rt, sync_batch, sync_outcome);
+            let unreleased_clients = unreleased_client_syncs(remaining.as_ref());
+            sync_outcome = run_post_capture_dmabuf_release(
+                rt,
+                slot,
+                unreleased_clients,
+                PostCaptureArgs {
+                    slot_key,
+                    gbm_slot: &gbm_slot,
+                    output_u32,
+                    include_cursor,
+                    is_primary_capture_slot,
+                    need_release_sync,
+                },
+            )?;
+            remaining
+        }
     } else {
         Some(sync_batch)
     };
@@ -570,14 +602,15 @@ fn run_slot_wgpu_capture_pass(
     let used_scanout_target = !slot.hdr_enabled
         && !sdr_has_cal_override
         && (scanout_slot_arc.supports_copy_src() || scanout_slot_arc.supports_sampling());
-    let rendered_target = if slot.hdr_enabled {
-        if slot.mirror_of.is_none() {
-            slot.hdr_scene_target
-                .as_ref()
-                .map(|t| (&t.texture, t.format, (t.width, t.height)))
-        } else {
-            None
-        }
+    let hdr_slot = if slot.hdr_enabled && slot.mirror_of.is_none() {
+        slot.hdr_scene_target
+            .as_ref()
+            .and_then(crate::backend::scene::HdrSceneRing::current)
+    } else {
+        None
+    };
+    let rendered_target = if let Some(hdr) = hdr_slot {
+        Some((hdr.texture(), hdr.format(), (hdr.width(), hdr.height())))
     } else if used_scanout_target {
         Some((
             scanout_slot_arc.texture(),
@@ -587,13 +620,57 @@ fn run_slot_wgpu_capture_pass(
     } else {
         None
     };
-    let source_pin = used_scanout_target.then(|| {
-        CaptureSourcePin::new(
-            slot.output_id,
-            args.slot_key,
-            Arc::clone(scanout_slot_arc),
-            Arc::clone(args.gbm_slot),
-        )
+    let source_pin =
+        if let Some(exported) = hdr_slot.and_then(crate::backend::scene::HdrSceneSlot::exported) {
+            Some(CaptureSourcePin::new_hdr(
+                slot.output_id,
+                exported.slot_key(),
+                Arc::clone(exported),
+            ))
+        } else {
+            used_scanout_target.then(|| {
+                CaptureSourcePin::new(
+                    slot.output_id,
+                    args.slot_key,
+                    Arc::clone(scanout_slot_arc),
+                    Arc::clone(args.gbm_slot),
+                )
+            })
+        };
+    let hdr_plane = hdr_slot
+        .filter(|_| rt.scene.has_capture_context())
+        .and_then(crate::backend::scene::HdrSceneSlot::exported)
+        .map(|exported| {
+            let db = exported.dmabuf();
+            (
+                exported.slot_key(),
+                db,
+                [kylver_gpu::DmabufPlaneDesc {
+                    fd: db.as_fd(),
+                    offset: db.offset,
+                    stride: db.stride,
+                }],
+            )
+        });
+    let source_surface = hdr_plane.as_ref().map(|(cache_key, db, plane)| {
+        let mut src =
+            kylver_gpu::CaptureSourceSurface::from_dmabuf(kylver_gpu::CaptureSourceDmabuf {
+                cache_key: *cache_key,
+                desc: kylver_gpu::ScanoutDmabufDesc {
+                    width: db.width,
+                    height: db.height,
+                    fourcc: db.fourcc,
+                    modifier: db.modifier,
+                    planes: plane,
+                },
+                ready_sync_fd: None,
+                source_transform: OutputTransform::Normal,
+                transfer: kylver_gpu::ScanoutTransfer::Other,
+            });
+        if let Some(hdr) = hdr_slot {
+            src.wgpu_texture = Some((hdr.texture(), hdr.format(), (hdr.width(), hdr.height())));
+        }
+        src
     });
     rt.state.process_wgpu_captures_nonblocking_for_output(
         &mut rt.scene,
@@ -604,7 +681,7 @@ fn run_slot_wgpu_capture_pass(
         args.is_primary_capture_slot,
         AsyncCaptureContext {
             explicit_sync: Some(&mut rt.explicit_sync),
-            source_surface: None,
+            source_surface,
             source_pin,
             pinned_slots: Some(&mut rt.pinned_slots),
             skip_outputs: None,
@@ -1058,8 +1135,12 @@ pub(super) fn record_composited_dmabuf_submitted(
 ) {
     slot.primary_plane_has_damage_clips = frame.damage_clips_blob.is_some();
     if let Some(plan) = frame.damage_plan {
+        rt.state
+            .image_capture
+            .apply_output_frame_damage(&slot.name, &plan.current_frame_damage);
         slot.damage_tracker.commit(plan.pending_commit);
     } else {
+        rt.state.image_capture.mark_output_dirty(&slot.name);
         slot.damage_tracker.invalidate_full();
     }
     slot.active_overlay_planes.clear();

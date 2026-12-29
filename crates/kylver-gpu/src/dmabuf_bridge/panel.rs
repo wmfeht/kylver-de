@@ -27,7 +27,8 @@ impl DmabufPanelTarget {
         let mut image_guard = VkImageGuard::new(interop.device(), vk_image);
 
         let vk_memory = allocate_panel_memory(interop, vk_image, &mut memory_guard)?;
-        let (modifier, stride, offset) = panel_layout(interop, vk_image, used_drm_modifier, width)?;
+        let (modifier, stride, offset) =
+            panel_layout(interop, vk_image, used_drm_modifier, width, 4)?;
         let fd = export_panel_fd(interop, vk_memory)?;
         let extent = wgpu::Extent3d {
             width,
@@ -69,7 +70,7 @@ impl DmabufPanelTarget {
     unsafe_code,
     reason = "binding exportable Vulkan memory requires unsafe ash calls"
 )]
-fn allocate_panel_memory(
+pub(super) fn allocate_panel_memory(
     interop: &VulkanInteropHandles,
     vk_image: vk::Image,
     memory_guard: &mut VkMemoryGuard<'_>,
@@ -119,11 +120,12 @@ fn allocate_panel_memory(
     unsafe_code,
     reason = "querying the image modifier and subresource layout requires ash"
 )]
-fn panel_layout(
+pub(super) fn panel_layout(
     interop: &VulkanInteropHandles,
     vk_image: vk::Image,
     used_drm_modifier: bool,
     width: u32,
+    bytes_per_pixel: u32,
 ) -> Result<(u64, u32, u32), GpuError> {
     let (modifier, subresource_aspect) = if used_drm_modifier {
         let modifier_loader =
@@ -167,10 +169,10 @@ fn panel_layout(
     let offset = u32::try_from(layout.offset).map_err(|_| {
         GpuError::DmabufExport(format!("exported offset {} overflows u32", layout.offset))
     })?;
-    let min_stride = width.saturating_mul(4);
+    let min_stride = width.saturating_mul(bytes_per_pixel);
     if stride < min_stride {
         return Err(GpuError::DmabufExport(format!(
-            "exported stride {stride} is smaller than width * 4 ({min_stride})"
+            "exported stride {stride} is smaller than width * {bytes_per_pixel} ({min_stride})"
         )));
     }
     Ok((modifier, stride, offset))
@@ -180,7 +182,7 @@ fn panel_layout(
     unsafe_code,
     reason = "exporting a Vulkan memory fd and taking ownership require unsafe calls"
 )]
-fn export_panel_fd(
+pub(super) fn export_panel_fd(
     interop: &VulkanInteropHandles,
     vk_memory: vk::DeviceMemory,
 ) -> Result<OwnedFd, GpuError> {
@@ -243,7 +245,7 @@ fn wrap_panel_texture(
     unsafe_code,
     reason = "creating a DMA-BUF exportable VkImage requires unsafe ash::Device::create_image"
 )]
-fn create_exportable_image(
+pub(super) fn create_exportable_image(
     interop: &VulkanInteropHandles,
     width: u32,
     height: u32,
@@ -307,20 +309,20 @@ fn create_exportable_image(
     Ok((image, false))
 }
 
-struct VkImageGuard<'a> {
+pub(super) struct VkImageGuard<'a> {
     device: &'a ash::Device,
     image: Option<vk::Image>,
 }
 
 impl<'a> VkImageGuard<'a> {
-    const fn new(device: &'a ash::Device, image: vk::Image) -> Self {
+    pub(super) const fn new(device: &'a ash::Device, image: vk::Image) -> Self {
         Self {
             device,
             image: Some(image),
         }
     }
 
-    fn disarm(&mut self) -> vk::Image {
+    pub(super) fn disarm(&mut self) -> vk::Image {
         self.image
             .take()
             .expect("VkImageGuard must only be disarmed once")
@@ -341,24 +343,24 @@ impl Drop for VkImageGuard<'_> {
     }
 }
 
-struct VkMemoryGuard<'a> {
+pub(super) struct VkMemoryGuard<'a> {
     device: &'a ash::Device,
     memory: Option<vk::DeviceMemory>,
 }
 
 impl<'a> VkMemoryGuard<'a> {
-    const fn empty(device: &'a ash::Device) -> Self {
+    pub(super) const fn empty(device: &'a ash::Device) -> Self {
         Self {
             device,
             memory: None,
         }
     }
 
-    fn set(&mut self, memory: vk::DeviceMemory) {
+    pub(super) fn set(&mut self, memory: vk::DeviceMemory) {
         self.memory = Some(memory);
     }
 
-    fn disarm(&mut self) -> vk::DeviceMemory {
+    pub(super) fn disarm(&mut self) -> vk::DeviceMemory {
         self.memory
             .take()
             .expect("VkMemoryGuard must hold memory before disarm")

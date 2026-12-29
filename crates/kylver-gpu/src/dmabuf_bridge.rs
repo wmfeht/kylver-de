@@ -15,6 +15,7 @@ use crate::scanout_target::ScanoutDmabufDesc;
 
 mod barriers;
 mod capture;
+mod hdr_scene;
 mod panel;
 pub use barriers::{
     CaptureTargetContents, capture_dst_acquire_barrier, capture_dst_acquire_barrier_with_contents,
@@ -22,6 +23,10 @@ pub use barriers::{
 };
 pub(crate) use barriers::{record_capture_target_acquire, record_capture_target_release};
 pub(crate) use capture::import_capture_dmabuf_target;
+pub use hdr_scene::{
+    ExportedHdrSceneSlot, HDR_SCENE_SLOT_FORMAT, encode_hdr_scene_acquire,
+    encode_hdr_scene_release, record_hdr_scene_acquire, record_hdr_scene_release,
+};
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 
 pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");

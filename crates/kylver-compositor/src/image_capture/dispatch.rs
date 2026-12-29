@@ -192,7 +192,7 @@ fn check_session_buffer(
                 s.current_is_hdr,
                 s.is_cursor(),
                 s.stopped,
-                s.dirty || !s.has_delivered_frame,
+                s.damage.is_due(s.has_delivered_frame),
             )
         })
     else {

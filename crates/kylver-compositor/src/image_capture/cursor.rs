@@ -101,6 +101,30 @@ fn cursor_position(
     intersects.then_some(((px, py), (spr.hotspot_x, spr.hotspot_y)))
 }
 
+fn cursor_rect(
+    geom: &ResolvedTargetGeometry,
+    pointer: smithay::utils::Point<f64, smithay::utils::Logical>,
+    spr: &CursorSprite,
+) -> Option<kylver_gpu::PhysicalRect> {
+    let ((px, py), (hx, hy)) = cursor_position(geom, pointer, spr)?;
+    let target_w = i64::from(geom.crop.width);
+    let target_h = i64::from(geom.crop.height);
+    let left = (i64::from(px) - i64::from(hx)).clamp(0, target_w);
+    let top = (i64::from(py) - i64::from(hy)).clamp(0, target_h);
+    let right = (i64::from(px) - i64::from(hx) + i64::from(spr.width)).clamp(0, target_w);
+    let bottom = (i64::from(py) - i64::from(hy) + i64::from(spr.height)).clamp(0, target_h);
+    let w = u32::try_from(right - left).ok()?;
+    let h = u32::try_from(bottom - top).ok()?;
+    (w > 0 && h > 0).then(|| {
+        kylver_gpu::PhysicalRect::new(
+            u32::try_from(left).unwrap_or(0),
+            u32::try_from(top).unwrap_or(0),
+            w,
+            h,
+        )
+    })
+}
+
 impl KylverState {
     pub fn sync_image_copy_cursors(&mut self) {
         let current_sig = current_cursor_signature(&self.cursor_status);
@@ -137,6 +161,7 @@ impl KylverState {
 
         if cursor_image_changed {
             self.image_capture.mark_cursor_dirty(true);
+            self.refresh_paint_cursor_rects_after_image_change();
         } else if pointer_moved {
             self.mark_paint_cursor_sessions_for_pointer_move();
         }
@@ -148,6 +173,32 @@ impl KylverState {
 
         for cursor_id in cursor_ids {
             self.sync_cursor_session(cursor_id, pointer, sprite.as_ref());
+        }
+    }
+
+    fn refresh_paint_cursor_rects_after_image_change(&mut self) {
+        let targets: Vec<(ImageCopySessionId, CaptureSourceTarget)> = self
+            .image_capture
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.tracks_damage() && s.paint_cursors())
+            .map(|(&id, s)| (id, s.target.clone()))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let sprite = resolve_current_cursor_sprite(&self.cursor_status);
+        let pointer = self.pointer_location;
+        for (session_id, target) in targets {
+            let new_rect = resolve_target_geometry(self, &target).and_then(|geom| {
+                sprite
+                    .as_ref()
+                    .and_then(|spr| cursor_rect(&geom, pointer, spr))
+            });
+            if let Some(session) = self.image_capture.sessions.get_mut(&session_id) {
+                session.last_cursor_rect = new_rect;
+                session.last_cursor_inside = new_rect.is_some();
+            }
         }
     }
 
@@ -165,14 +216,17 @@ impl KylverState {
         let sprite = resolve_current_cursor_sprite(&self.cursor_status);
         let pointer = self.pointer_location;
         for (session_id, target) in targets {
-            let inside = resolve_target_geometry(self, &target).is_some_and(|geom| {
-                sprite
-                    .as_ref()
-                    .and_then(|spr| cursor_position(&geom, pointer, spr))
-                    .is_some()
-            });
+            let (new_rect, bounds) = match resolve_target_geometry(self, &target) {
+                Some(geom) => (
+                    sprite
+                        .as_ref()
+                        .and_then(|spr| cursor_rect(&geom, pointer, spr)),
+                    (geom.crop.width, geom.crop.height),
+                ),
+                None => (None, (0, 0)),
+            };
             self.image_capture
-                .update_paint_cursor_inside(session_id, inside);
+                .update_paint_cursor_rect(session_id, new_rect, bounds);
         }
     }
 

@@ -2,7 +2,7 @@
 
 use super::{NestedInputAdapter, SurfaceRecoveryState, surface::NestedSurfaceHost};
 use crate::{
-    backend::scene::{PooledRenderTarget, StageBSceneHost},
+    backend::scene::{HdrSceneRing, StageBSceneHost},
     state::KylverState,
 };
 use anyhow::Context;
@@ -97,7 +97,7 @@ pub(super) fn sync_nested_window_dimensions(
 pub(super) struct Graphics {
     pub(super) surface_host: NestedSurfaceHost,
     pub(super) scene: StageBSceneHost,
-    pub(super) hdr_scene_target: Option<PooledRenderTarget>,
+    pub(super) hdr_scene_target: Option<HdrSceneRing>,
     pub(super) panel_host: MemfdPanelHost,
     pub(super) recovery: SurfaceRecoveryState,
 }

@@ -3,13 +3,19 @@
 use kylver_gpu::wgpu;
 mod async_dmabuf;
 pub use async_dmabuf::{
-    AsyncCaptureContext, AsyncDmabufJobId, CaptureSourcePin, MAX_PINNED_SLOTS_PER_OUTPUT,
-    OutputSlotPinRegistry, PendingAsyncDmabufFrame, PendingDstFenceWait,
+    AsyncCaptureContext, AsyncCaptureSubmission, AsyncDmabufJobId, CaptureSourcePin,
+    MAX_PINNED_SLOTS_PER_OUTPUT, OutputSlotPinRegistry, PendingAsyncDmabufFrame,
+    PendingDstFenceWait,
 };
 mod buffer;
 mod constraints;
 mod copy;
 mod cursor;
+mod damage;
+pub use damage::{
+    MAX_CAPTURE_DAMAGE_RECTS, SessionDamage, from_frame_damage, rect_list_bounds,
+    union_session_and_client_damage,
+};
 mod dispatch;
 mod registration;
 mod sessions;
@@ -246,9 +252,10 @@ struct ImageCopySession {
     kind: SessionKind,
     current_size: (u32, u32),
     current_is_hdr: bool,
-    dirty: bool,
+    damage: SessionDamage,
     has_delivered_frame: bool,
     last_cursor_inside: bool,
+    last_cursor_rect: Option<kylver_gpu::PhysicalRect>,
     live_frame: Option<ImageCopyFrameId>,
     stopped: bool,
     resource_destroyed: bool,
@@ -260,6 +267,7 @@ struct ImageCopyFrame {
     session_stopped: bool,
     attached_buffer: Option<WlBuffer>,
     damage_rects: Vec<[i32; 4]>,
+    submitted_damage: SessionDamage,
     captured: bool,
     completed: bool,
     pending_capture: bool,
@@ -286,6 +294,8 @@ struct PendingAsyncShmFrame {
     is_hdr: bool,
     transform: wl_output::Transform,
     timestamp: Duration,
+    submitted_damage: SessionDamage,
+    damage_rects: Vec<kylver_gpu::PhysicalRect>,
 }
 
 pub struct ImageCopyCaptureManager {
@@ -717,6 +727,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionData> for KylverStat
                             session_stopped: false,
                             attached_buffer: None,
                             damage_rects: Vec::new(),
+                            submitted_damage: SessionDamage::None,
                             captured: false,
                             completed: false,
                             pending_capture: false,

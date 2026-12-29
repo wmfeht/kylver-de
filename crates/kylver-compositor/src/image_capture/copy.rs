@@ -29,6 +29,9 @@ pub(super) struct PendingCopy {
     current_size: (u32, u32),
     current_is_hdr: bool,
     pub(super) geom: ResolvedTargetGeometry,
+    pub(super) submitted_damage: SessionDamage,
+    pub(super) client_damage_rects: Vec<[i32; 4]>,
+    pub(super) has_delivered_frame: bool,
 }
 
 impl KylverState {
@@ -106,7 +109,7 @@ impl KylverState {
         if session.stopped {
             return true;
         }
-        if !session.dirty && session.has_delivered_frame {
+        if !session.damage.is_due(session.has_delivered_frame) {
             return false;
         }
         if !self.matches_render_pass(session, rendered_output_id, process_primary_work) {
@@ -169,7 +172,8 @@ impl KylverState {
     }
 
     fn prepare_copy(&mut self, frame_id: ImageCopyFrameId) -> Option<PendingCopy> {
-        let (frame_res, session_id, buffer) = self.take_pending_frame_for_fulfillment(frame_id)?;
+        let (frame_res, session_id, buffer, client_damage_rects) =
+            self.take_pending_frame_for_fulfillment(frame_id)?;
         if !frame_res.is_alive() {
             return None;
         }
@@ -199,6 +203,12 @@ impl KylverState {
             return None;
         };
 
+        let (submitted_damage, has_delivered_frame) =
+            match self.image_capture.sessions.get_mut(&session_id) {
+                Some(session) => (session.damage.take(), session.has_delivered_frame),
+                None => (SessionDamage::None, false),
+            };
+
         Some(PendingCopy {
             resource: frame_res,
             session_id,
@@ -207,6 +217,9 @@ impl KylverState {
             current_size,
             current_is_hdr,
             geom,
+            submitted_damage,
+            client_damage_rects,
+            has_delivered_frame,
         })
     }
 
@@ -283,6 +296,9 @@ impl KylverState {
         };
         let transform = output_transform_to_wl(geom.target_spec.transform);
         let timestamp = presentation_timestamp_for_output(self, geom.output_id);
+        let protocol_damage = copy
+            .submitted_damage
+            .to_protocol_rects(live_size, copy.has_delivered_frame);
         let request = CaptureRequest {
             state: self,
             panel_host: pass.panel_host,
@@ -309,17 +325,25 @@ impl KylverState {
                         is_hdr: geom.output_is_hdr,
                         transform,
                         timestamp,
+                        submitted_damage: copy.submitted_damage.clone(),
+                        damage_rects: protocol_damage,
                     });
             }
             Ok(None) => {
+                self.image_capture
+                    .restore_session_damage(copy.session_id, &copy.submitted_damage);
                 if let Some(frame) = self.image_capture.frames.get_mut(&frame_id) {
                     frame.pending_capture = true;
                     frame.completed = false;
                     frame.attached_buffer = Some(copy.buffer.clone());
+                    frame.damage_rects = copy.client_damage_rects.clone();
+                    frame.submitted_damage = SessionDamage::None;
                 }
             }
             Err(err) => {
                 warn!(error = %err, "non-blocking ext-image-copy-capture SHM enqueue failed");
+                self.image_capture
+                    .restore_session_damage(copy.session_id, &copy.submitted_damage);
                 copy.resource.failed(FailureReason::Unknown);
             }
         }
@@ -385,10 +409,12 @@ impl KylverState {
                     .front()
                     .is_some_and(|p| p.generation <= mapped_gen)
                 {
-                    if let Some(pending) = self.image_capture.pending_async_shm.pop_front()
-                        && pending.resource.is_alive()
-                    {
-                        pending.resource.failed(FailureReason::BufferConstraints);
+                    if let Some(pending) = self.image_capture.pending_async_shm.pop_front() {
+                        self.image_capture
+                            .restore_session_damage(pending.session_id, &pending.submitted_damage);
+                        if pending.resource.is_alive() {
+                            pending.resource.failed(FailureReason::BufferConstraints);
+                        }
                     }
                 }
                 true
@@ -402,10 +428,12 @@ impl KylverState {
             Ok(None) => false,
             Err(err) => {
                 warn!(error = %err, "non-blocking ext-image-copy-capture poll failed");
-                if let Some(pending) = self.image_capture.pending_async_shm.pop_front()
-                    && pending.resource.is_alive()
-                {
-                    pending.resource.failed(FailureReason::Unknown);
+                if let Some(pending) = self.image_capture.pending_async_shm.pop_front() {
+                    self.image_capture
+                        .restore_session_damage(pending.session_id, &pending.submitted_damage);
+                    if pending.resource.is_alive() {
+                        pending.resource.failed(FailureReason::Unknown);
+                    }
                 }
                 false
             }
@@ -441,12 +469,16 @@ impl KylverState {
         write_res: Result<(), FailureReason>,
     ) {
         if self.capture_blocked() {
+            self.image_capture
+                .restore_session_damage(pending.session_id, &pending.submitted_damage);
             if pending.resource.is_alive() {
                 pending.resource.failed(FailureReason::Unknown);
             }
             return;
         }
         if !pending.resource.is_alive() {
+            self.image_capture
+                .restore_session_damage(pending.session_id, &pending.submitted_damage);
             return;
         }
         let session_stopped = self
@@ -465,10 +497,20 @@ impl KylverState {
                 } else {
                     pending.timestamp
                 };
-                emit_frame_ready(&pending.resource, pending.transform, pending.size, ts);
+                emit_frame_ready(
+                    &pending.resource,
+                    pending.transform,
+                    pending.size,
+                    &pending.damage_rects,
+                    ts,
+                );
                 mark_session_delivered(&mut self.image_capture, pending.session_id);
             }
-            Err(reason) => pending.resource.failed(reason),
+            Err(reason) => {
+                self.image_capture
+                    .restore_session_damage(pending.session_id, &pending.submitted_damage);
+                pending.resource.failed(reason);
+            }
         }
     }
 
@@ -491,6 +533,12 @@ impl KylverState {
         };
         let wl_transform = output_transform_to_wl(geom.target_spec.transform);
         let ts = presentation_timestamp_for_output(self, geom.output_id);
+        let (_write_rects, target_contents) = union_session_and_client_damage(
+            &copy.submitted_damage,
+            &copy.client_damage_rects,
+            live_size,
+            copy.has_delivered_frame,
+        );
         let request = CaptureRequest {
             state: self,
             panel_host: pass.panel_host,
@@ -504,9 +552,19 @@ impl KylverState {
             },
         };
 
-        match copy_rendered(pass.scene, request, &copy.buffer, live_size) {
+        match copy_rendered(
+            pass.scene,
+            request,
+            &copy.buffer,
+            live_size,
+            target_contents,
+        ) {
             Ok(size) => self.deliver(copy, (wl_transform, size), ts),
-            Err(reason) => copy.resource.failed(reason),
+            Err(reason) => {
+                self.image_capture
+                    .restore_session_damage(copy.session_id, &copy.submitted_damage);
+                copy.resource.failed(reason);
+            }
         }
     }
 
@@ -515,6 +573,8 @@ impl KylverState {
             return;
         };
         if get_dmabuf(&copy.buffer).is_ok() {
+            self.image_capture
+                .restore_session_damage(copy.session_id, &copy.submitted_damage);
             copy.resource.failed(FailureReason::BufferConstraints);
             return;
         }
@@ -558,6 +618,8 @@ impl KylverState {
                 } else {
                     warn!(error = %err, "failed to copy cursor sprite into ext-image-copy-capture wl_shm buffer");
                 }
+                self.image_capture
+                    .restore_session_damage(copy.session_id, &copy.submitted_damage);
                 copy.resource.failed(FailureReason::BufferConstraints);
             }
         }
@@ -577,6 +639,8 @@ impl KylverState {
         {
             return true;
         }
+        self.image_capture
+            .restore_session_damage(copy.session_id, &copy.submitted_damage);
         copy.resource.failed(FailureReason::BufferConstraints);
         false
     }
@@ -587,14 +651,22 @@ impl KylverState {
         (transform, size): (wl_output::Transform, (u32, u32)),
         ts: Duration,
     ) {
-        emit_frame_ready(&copy.resource, transform, size, ts);
+        let damage_rects = copy
+            .submitted_damage
+            .to_protocol_rects(size, copy.has_delivered_frame);
+        emit_frame_ready(&copy.resource, transform, size, &damage_rects, ts);
         mark_session_delivered(&mut self.image_capture, copy.session_id);
     }
 
     fn take_pending_frame_for_fulfillment(
         &mut self,
         frame_id: ImageCopyFrameId,
-    ) -> Option<(ExtImageCopyCaptureFrameV1, ImageCopySessionId, WlBuffer)> {
+    ) -> Option<(
+        ExtImageCopyCaptureFrameV1,
+        ImageCopySessionId,
+        WlBuffer,
+        Vec<[i32; 4]>,
+    )> {
         let frame = self.image_capture.frames.get_mut(&frame_id)?;
         if !frame.pending_capture || frame.completed {
             return None;
@@ -602,7 +674,14 @@ impl KylverState {
         frame.pending_capture = false;
         frame.completed = true;
         let buffer = frame.attached_buffer.take()?;
-        Some((frame.resource.clone(), frame.session_id, buffer))
+        let damage_rects = std::mem::take(&mut frame.damage_rects);
+        frame.submitted_damage = SessionDamage::None;
+        Some((
+            frame.resource.clone(),
+            frame.session_id,
+            buffer,
+            damage_rects,
+        ))
     }
 }
 
@@ -611,7 +690,6 @@ pub(super) fn mark_session_delivered(
     session_id: ImageCopySessionId,
 ) {
     if let Some(session) = mgr.sessions.get_mut(&session_id) {
-        session.dirty = false;
         session.has_delivered_frame = true;
     }
 }
@@ -621,10 +699,11 @@ fn copy_rendered(
     request: CaptureRequest<'_>,
     buffer: &WlBuffer,
     live_size: (u32, u32),
+    target_contents: kylver_gpu::CaptureTargetContents,
 ) -> Result<(u32, u32), FailureReason> {
     if let Ok(dmabuf) = get_dmabuf(buffer) {
         let dst_buffer_id = request.state.client_buffer_id(buffer);
-        blit_dmabuf_for_image_copy(scene, request, dmabuf, Some(dst_buffer_id))?;
+        blit_dmabuf_for_image_copy(scene, request, dmabuf, Some(dst_buffer_id), target_contents)?;
         return Ok(live_size);
     }
     let result = scene
@@ -647,6 +726,7 @@ fn blit_dmabuf_for_image_copy(
     request: CaptureRequest<'_>,
     dmabuf: &Dmabuf,
     dst_buffer_id: Option<kylver_gpu::ClientBufferId>,
+    target_contents: kylver_gpu::CaptureTargetContents,
 ) -> Result<(), FailureReason> {
     let crop = request.target.crop;
     let allow_hdr =
@@ -676,7 +756,12 @@ fn blit_dmabuf_for_image_copy(
     };
 
     scene
-        .capture_dmabuf_for_output_with_id(request, &dst_desc, dst_buffer_id)
+        .capture_dmabuf_for_output_with_id_and_contents(
+            request,
+            &dst_desc,
+            dst_buffer_id,
+            target_contents,
+        )
         .map(|_report| ())
         .map_err(|err| {
             warn!(error = %err, "ext-image-copy-capture zero-copy DMA-BUF blit failed");
@@ -703,6 +788,7 @@ pub(super) fn emit_frame_ready(
     resource: &ExtImageCopyCaptureFrameV1,
     transform: wl_output::Transform,
     (width, height): (u32, u32),
+    damage_rects: &[kylver_gpu::PhysicalRect],
     timestamp: Duration,
 ) {
     let w_i32 = i32::try_from(width).unwrap_or(i32::MAX);
@@ -713,7 +799,19 @@ pub(super) fn emit_frame_ready(
     let tv_nsec = timestamp.subsec_nanos();
 
     resource.transform(transform);
-    resource.damage(0, 0, w_i32, h_i32);
+    if damage_rects.is_empty() {
+        resource.damage(0, 0, w_i32, h_i32);
+    } else {
+        for rect in damage_rects.iter().take(MAX_CAPTURE_DAMAGE_RECTS) {
+            let x = i32::try_from(rect.x).unwrap_or(0);
+            let y = i32::try_from(rect.y).unwrap_or(0);
+            let w = i32::try_from(rect.width).unwrap_or(w_i32);
+            let h = i32::try_from(rect.height).unwrap_or(h_i32);
+            if w > 0 && h > 0 {
+                resource.damage(x, y, w, h);
+            }
+        }
+    }
     resource.presentation_time(tv_sec_hi, tv_sec_lo, tv_nsec);
     resource.ready();
 }

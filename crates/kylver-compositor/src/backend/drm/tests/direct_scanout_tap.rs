@@ -314,6 +314,86 @@ fn drm_scanout_preserves_direct_scanout_async_flip_while_captured_and_blocks_rot
         }
     );
 
+    let rotated_unlocked = evaluate_drm_multi_plane_scanout_with_tap(
+        MultiPlaneScanoutEvalInput {
+            state: &state,
+            scene: &scene,
+            panel_host: &panel_host,
+            output_id,
+            logical_rect,
+            pointer_on_this_output: true,
+            caps: &rotated_caps,
+            overlay_planes: &[],
+        },
+        CaptureTapEvalCaps {
+            rejected_capture_tap_formats: None,
+            secondary_reverse_copy_available: false,
+            supports_rotated_tap: true,
+        },
+    );
+    assert_ne!(
+        rotated_unlocked,
+        MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::CaptureInProgress
+        }
+    );
+
+    let rotated_180_caps = OutputScanoutCaps {
+        transform: OutputTransform::Rotate180,
+        ..normal_caps.clone()
+    };
+    surf.set_buffer_transform(wayland_client::protocol::wl_output::Transform::_180);
+    surf.attach(Some(&dmabuf), 0, 0);
+    surf.commit();
+    client.pump(&mut display, &mut state);
+    let rotated_180_blocked = evaluate_drm_multi_plane_scanout_with_tap(
+        MultiPlaneScanoutEvalInput {
+            state: &state,
+            scene: &scene,
+            panel_host: &panel_host,
+            output_id,
+            logical_rect,
+            pointer_on_this_output: true,
+            caps: &rotated_180_caps,
+            overlay_planes: &[],
+        },
+        CaptureTapEvalCaps::default(),
+    );
+    assert_eq!(
+        rotated_180_blocked,
+        MultiPlaneScanoutDecision::Composite {
+            reason: DirectScanoutFallbackReason::CaptureInProgress
+        }
+    );
+    let rotated_180_unlocked = evaluate_drm_multi_plane_scanout_with_tap(
+        MultiPlaneScanoutEvalInput {
+            state: &state,
+            scene: &scene,
+            panel_host: &panel_host,
+            output_id,
+            logical_rect,
+            pointer_on_this_output: true,
+            caps: &rotated_180_caps,
+            overlay_planes: &[],
+        },
+        CaptureTapEvalCaps {
+            rejected_capture_tap_formats: None,
+            secondary_reverse_copy_available: false,
+            supports_rotated_tap: true,
+        },
+    );
+    assert!(
+        matches!(
+            rotated_180_unlocked,
+            MultiPlaneScanoutDecision::DirectScanout { ref overlays, .. } if overlays.is_empty()
+        ),
+        "expected Rotate180 DirectScanout tap when supports_rotated_tap is true, got {rotated_180_unlocked:?}"
+    );
+    surf.set_buffer_transform(wayland_client::protocol::wl_output::Transform::Normal);
+    surf.attach(Some(&dmabuf), 0, 0);
+    surf.commit();
+    client.pump(&mut display, &mut state);
+
     let mut rejected = HashSet::new();
     rejected.insert(ScanoutFormatModifier::new(
         DRM_FORMAT_XRGB8888,
@@ -333,6 +413,7 @@ fn drm_scanout_preserves_direct_scanout_async_flip_while_captured_and_blocks_rot
         CaptureTapEvalCaps {
             rejected_capture_tap_formats: Some(&rejected),
             secondary_reverse_copy_available: false,
+            supports_rotated_tap: false,
         },
     );
     assert_eq!(

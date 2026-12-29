@@ -88,7 +88,7 @@ pub(super) fn slot_supports_capture_tap_feedback(
     );
     slot.mirror_of.is_none()
         && !rt.slot_uses_cpu_fallback(slot)
-        && slot.output_transform() == OutputTransform::Normal
+        && (slot.output_transform() == OutputTransform::Normal || rt.scene.has_capture_context())
         && output_color_ok
         && no_non_tap_blocker
 }
@@ -176,9 +176,9 @@ pub(super) fn prepare_direct_scanout_capture_tap(
     if !output_has_capture_due_for_tap(&rt.state, slot.output_id) {
         return Ok(None);
     }
-    if primary_kms_transform != Transform::Normal
-        || meta.source_transform != OutputTransform::Normal
-    {
+    let rotated = primary_kms_transform != Transform::Normal
+        || meta.source_transform != OutputTransform::Normal;
+    if rotated && !rt.scene.has_capture_context() {
         return Err(DirectScanoutFallbackReason::TransformMismatch);
     }
     if slot.mirror_of.is_some() || slot.rejected_capture_tap_formats.contains(&meta.format) {
@@ -524,8 +524,43 @@ fn submit_tap_inner(
         rt.scene.set_pending_tap_acquire_fd(Some(fd));
     }
 
-    let source_surface = kylver_gpu::CaptureSourceSurface::from_wgpu(&src_tex, src_fmt, src_size)
-        .with_src_swap_rb(src_fourcc_swaps_rb(tap.meta.format.fourcc));
+    let dmabuf_for_fused = (!tap.meta.is_foreign_gpu && rt.scene.has_capture_context())
+        .then(|| get_dmabuf(&tap.meta.wl_buffer).cloned().ok())
+        .flatten();
+    let fused_planes: Vec<DmabufPlaneDesc<'_>> = dmabuf_for_fused
+        .as_ref()
+        .map(|dmabuf| {
+            dmabuf
+                .handles()
+                .zip(dmabuf.offsets())
+                .zip(dmabuf.strides())
+                .take(MAX_DMABUF_PLANES)
+                .map(|((fd, offset), stride)| DmabufPlaneDesc { fd, offset, stride })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut source_surface = if let Some(ref dmabuf) = dmabuf_for_fused {
+        let sz = dmabuf.size();
+        let mut src =
+            kylver_gpu::CaptureSourceSurface::from_dmabuf(kylver_gpu::CaptureSourceDmabuf {
+                cache_key: tap.meta.buffer_id.0,
+                desc: kylver_gpu::ScanoutDmabufDesc {
+                    width: u32::try_from(sz.w.max(0)).unwrap_or(src_size.0),
+                    height: u32::try_from(sz.h.max(0)).unwrap_or(src_size.1),
+                    fourcc: tap.meta.format.fourcc,
+                    modifier: tap.meta.format.modifier,
+                    planes: &fused_planes,
+                },
+                ready_sync_fd: None,
+                source_transform: tap.meta.source_transform,
+                transfer: tap.meta.transfer,
+            });
+        src.wgpu_texture = Some((&src_tex, src_fmt, src_size));
+        src
+    } else {
+        kylver_gpu::CaptureSourceSurface::from_wgpu(&src_tex, src_fmt, src_size)
+    };
+    source_surface = source_surface.with_src_swap_rb(src_fourcc_swaps_rb(tap.meta.format.fourcc));
     rt.state.process_image_copy_captures_async_for_output(
         &mut rt.scene,
         &mut rt.panel_host,
