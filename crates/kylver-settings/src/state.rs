@@ -682,6 +682,9 @@ impl SettingsState {
         self.page_bar.release();
         self.theme_bar.release();
         self.sync_preview_bar.release();
+        if page_changed {
+            self.sync_audio_mic_monitor();
+        }
     }
 
     pub fn open_extension_settings(&mut self, ext_id: &str) {
@@ -892,6 +895,7 @@ impl SettingsState {
         self.close_font_pickers();
         self.startup_app_picker.close();
         self.notify_calibration_window_closed();
+        self.stop_audio_mic_monitor();
         self.should_close = true;
         tx.quit();
     }

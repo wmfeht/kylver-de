@@ -6,7 +6,7 @@ use super::routing::{
 };
 use super::{
     AudioDevice, AudioStream, AudioStreamDirection, ParsedPwDump, PipeWireChange, PipeWireNode,
-    ServiceError, clamp_volume, is_screen_recorder_app, volume_to_percent,
+    ServiceError, clamp_volume, is_mic_monitor_stream, is_screen_recorder_app, volume_to_percent,
 };
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -441,6 +441,9 @@ impl DumpIndex {
         let app_name = props
             .text("application.name")
             .or_else(|| props.text("application.process.binary"));
+        if is_mic_monitor_stream(&name, app_name.as_deref()) {
+            return;
+        }
         let sec_pid = props
             .id("client.id")
             .and_then(|cid| self.client_sec_pids.get(&cid).copied());

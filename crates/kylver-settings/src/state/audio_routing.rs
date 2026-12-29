@@ -127,6 +127,7 @@ pub struct AudioRoutingUiState {
     pub feedback: Option<RoutingFeedback>,
     pub keyboard_wire_origin: Option<KeyboardWireOrigin>,
     pub last_generation: u64,
+    pub(crate) mic_monitor: super::audio_volume::MicMonitorLease,
     next_request_seq: u64,
 }
 
@@ -146,6 +147,7 @@ impl Default for AudioRoutingUiState {
             feedback: None,
             keyboard_wire_origin: None,
             last_generation: 0,
+            mic_monitor: super::audio_volume::MicMonitorLease::default(),
             next_request_seq: 1,
         }
     }

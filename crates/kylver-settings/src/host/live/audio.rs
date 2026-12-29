@@ -199,6 +199,18 @@ pub(in crate::host) fn set_muted(
     host.shell_action(action, vec![id.to_string(), muted.to_string()])
 }
 
+pub(in crate::host) fn audio_set_mic_monitor(
+    host: &LiveSettingsHost,
+    active: bool,
+    source_id: Option<u32>,
+) -> HostResult {
+    let mut args = vec![active.to_string()];
+    if let Some(id) = source_id {
+        args.push(id.to_string());
+    }
+    host.shell_action("audio-set-mic-monitor", args)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{BufRead, BufReader, Write};

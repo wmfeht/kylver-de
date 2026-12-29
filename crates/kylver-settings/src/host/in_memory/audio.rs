@@ -125,6 +125,18 @@ pub(in crate::host) fn audio_forget_device_routes(
     Ok(g.audio.routing.saved_routes.clone())
 }
 
+pub(in crate::host) fn audio_set_mic_monitor(
+    host: &InMemorySettingsHost,
+    active: bool,
+    source_id: Option<u32>,
+) -> HostResult {
+    host.lock()
+        .audio_mock
+        .mic_monitor_calls
+        .push((active, source_id));
+    Ok(())
+}
+
 fn apply_mock_move(audio: &mut PipeWireSnapshot, req: &AudioMoveRequest) -> ObservedRoute {
     let target_serial = audio
         .routing

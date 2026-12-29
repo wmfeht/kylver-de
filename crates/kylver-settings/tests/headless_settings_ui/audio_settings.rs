@@ -374,6 +374,118 @@ fn audio_devices_view_meters_muted_saved_levels_and_responsive_widths() {
 }
 
 #[test]
+fn graph_and_devices_views_render_live_source_mic_peak_and_return_to_idle() {
+    let (host, mut rt) = open_graph_fixture((1440.0, 940.0));
+    host.mutate_audio_snapshot(|a| {
+        a.mic_peak = MicPeakSnapshot {
+            active: true,
+            dbfs: -24.0,
+            normalized: 0.7,
+            node_id: Some(51),
+            recorder_app: None,
+        };
+    });
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        true
+    });
+    step_expect_frame(&mut rt, "graph live mic peak");
+    let graph_texts = visible_texts(&rt);
+    assert!(graph_texts.iter().any(|t| t == "-24 dB"));
+    assert!(count_segments(&rt, "lit") > 0);
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_select_view(AudioViewMode::Devices);
+        true
+    });
+    step_expect_frame(&mut rt, "devices live mic peak");
+    let device_texts = visible_texts(&rt);
+    assert!(device_texts.iter().any(|t| t == "-24 dB"));
+    assert!(count_segments(&rt, "lit") > 0);
+
+    host.mutate_audio_snapshot(|a| {
+        a.mic_peak = MicPeakSnapshot::default();
+    });
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        true
+    });
+    step_expect_frame(&mut rt, "devices idle mic peak");
+    assert!(visible_texts(&rt).iter().any(|t| t == "Idle"));
+    assert_eq!(count_segments(&rt, "lit"), 0);
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_select_view(AudioViewMode::Graph);
+        true
+    });
+    step_expect_frame(&mut rt, "graph idle mic peak");
+    assert!(visible_texts(&rt).iter().any(|t| t == "Idle"));
+    assert_eq!(count_segments(&rt, "lit"), 0);
+}
+
+#[test]
+fn mic_monitor_lifecycle_tracks_audio_page_source_changes_close_and_drop() {
+    let raw_host = Arc::new(InMemorySettingsHost::new());
+    raw_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let host: Arc<dyn KylverSettingsHost> = raw_host.clone();
+
+    let mut state = SettingsState::new(host, SettingsPage::Appearance);
+    assert!(raw_host.audio_mic_monitor_calls().is_empty());
+
+    state.navigate_to(SettingsPage::Audio);
+    assert_eq!(raw_host.audio_mic_monitor_calls(), vec![(true, Some(51))]);
+
+    state.audio_set_default_source(52);
+    assert_eq!(
+        raw_host.audio_mic_monitor_calls(),
+        vec![(true, Some(51)), (true, Some(52))]
+    );
+
+    // Unchanged poll must not emit redundant monitor commands.
+    let _ = state.refresh_active_hardware_page();
+    assert_eq!(raw_host.audio_mic_monitor_calls().len(), 2);
+
+    state.navigate_to(SettingsPage::Displays);
+    assert_eq!(
+        raw_host.audio_mic_monitor_calls(),
+        vec![(true, Some(51)), (true, Some(52)), (false, None)]
+    );
+
+    let raw_drop_host = Arc::new(InMemorySettingsHost::new());
+    raw_drop_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let drop_state = SettingsState::new(raw_drop_host.clone(), SettingsPage::Audio);
+    assert_eq!(
+        raw_drop_host.audio_mic_monitor_calls(),
+        vec![(true, Some(51))]
+    );
+    drop(drop_state);
+    assert_eq!(
+        raw_drop_host.audio_mic_monitor_calls(),
+        vec![(true, Some(51)), (false, None)]
+    );
+
+    let raw_close_host = Arc::new(InMemorySettingsHost::new());
+    raw_close_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let close_state = SettingsState::new(raw_close_host.clone(), SettingsPage::Audio);
+    let mut rt = rune::Runtime::new(
+        close_state,
+        |_: &SettingsState, _: &mut rune::Cx<SettingsState>| rune::el(),
+        (100.0, 100.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.update(|s, tx| s.close(tx));
+    assert_eq!(
+        raw_close_host.audio_mic_monitor_calls(),
+        vec![(true, Some(51)), (false, None)]
+    );
+    drop(rt);
+    assert_eq!(
+        raw_close_host.audio_mic_monitor_calls(),
+        vec![(true, Some(51)), (false, None)]
+    );
+}
+
+#[test]
 fn keyboard_socket_wiring_and_escape_cancel_restore_socket_focus() {
     let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
     rt.set_keyboard_focus(true);

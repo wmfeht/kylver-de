@@ -66,7 +66,7 @@ pub(crate) const fn adaptive_poll_interval(
     display_revert_pending: bool,
 ) -> Option<Duration> {
     match page {
-        SettingsPage::Audio if focused => Some(Duration::from_millis(100)),
+        SettingsPage::Audio if focused => Some(Duration::from_millis(50)),
         _ if display_revert_pending => Some(Duration::from_secs(1)),
         _ if !focused => None,
         SettingsPage::Bluetooth if bluetooth_discovering => Some(Duration::from_secs(1)),
