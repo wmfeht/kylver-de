@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn scroll_layout_niri_parity_zero_reflow_tabs_and_hover_guard() {
+fn scroll_layout_zero_reflow_tabs_and_hover_guard() {
     let harness = TestHarness::start_with_layout(Size::new(1200, 720), Some("kylver.scroll"));
     let mut session = harness.connect();
 

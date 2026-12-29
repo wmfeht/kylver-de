@@ -5,7 +5,7 @@ kind = "layout"
 entry = "layout.luau"
 icon = "layout-scroll"
 focus_policy = "hover"
-description = "Niri-parity horizontal scrolling column layout with vertical stacks, tabs, and overview."
+description = "Horizontal scrolling column layout with vertical stacks, tabs, and overview."
 
 [defaults]
 default_column_width = "0.5"
