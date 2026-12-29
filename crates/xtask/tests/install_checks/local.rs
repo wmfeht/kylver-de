@@ -85,6 +85,27 @@ pub(crate) fn desktop(sb: &Sandbox) {
     );
 }
 
+fn assert_unit_env(
+    unit_name: &str,
+    unit_text: &str,
+    required: &[&str],
+    forbidden_substrs: &[&str],
+) {
+    for directive in required {
+        assert_eq!(
+            unit_text.lines().filter(|line| line == directive).count(),
+            1,
+            "{unit_name}: {directive}"
+        );
+    }
+    for substr in forbidden_substrs {
+        assert!(
+            !unit_text.contains(substr),
+            "{unit_name} must not set {substr}"
+        );
+    }
+}
+
 pub(crate) fn units(sb: &Sandbox) {
     // All systemd units installed (0644) with `# managed-by: kylver`, malloc tuning, Conflicts,
     // and updated ExecStart
@@ -108,19 +129,16 @@ pub(crate) fn units(sb: &Sandbox) {
         "ExecStart={} --external-shell",
         sb.bin_dir.join("kylver").display()
     )));
-    for directive in [
-        "Environment=MALLOC_ARENA_MAX=2",
-        "Environment=MALLOC_MMAP_THRESHOLD_=131072",
-    ] {
-        assert_eq!(
-            compositor_unit
-                .lines()
-                .filter(|line| *line == directive)
-                .count(),
-            1,
-            "kylver.service: {directive}"
-        );
-    }
+    assert_unit_env(
+        "kylver.service",
+        &compositor_unit,
+        &[
+            "Environment=MALLOC_ARENA_MAX=2",
+            "Environment=MALLOC_MMAP_THRESHOLD_=131072",
+            "Environment=__GL_4718a5=0",
+        ],
+        &[],
+    );
     let shell_unit = fs::read_to_string(unit_dir.join("kylver-shell.service"))
         .expect("read kylver-shell.service");
     assert!(shell_unit.contains(&format!(
@@ -130,35 +148,30 @@ pub(crate) fn units(sb: &Sandbox) {
     assert!(
         shell_unit.contains("Conflicts=mako.service dunst.service swaync.service hokum.service")
     );
-    for directive in [
-        "Environment=MALLOC_ARENA_MAX=2",
-        "Environment=MALLOC_MMAP_THRESHOLD_=131072",
-    ] {
-        assert_eq!(
-            shell_unit.lines().filter(|line| *line == directive).count(),
-            1,
-            "{directive}"
-        );
-    }
+    assert_unit_env(
+        "kylver-shell.service",
+        &shell_unit,
+        &[
+            "Environment=MALLOC_ARENA_MAX=2",
+            "Environment=MALLOC_MMAP_THRESHOLD_=131072",
+        ],
+        &["__GL_4718a5"],
+    );
     let portal_unit = fs::read_to_string(unit_dir.join("xdg-desktop-portal-kylver.service"))
         .expect("read xdg-desktop-portal-kylver.service");
     assert!(portal_unit.contains(&format!(
         "ExecStart={}",
         sb.bin_dir.join("kylver-portal").display()
     )));
-    for directive in [
-        "Environment=MALLOC_ARENA_MAX=2",
-        "Environment=MALLOC_MMAP_THRESHOLD_=131072",
-    ] {
-        assert_eq!(
-            portal_unit
-                .lines()
-                .filter(|line| *line == directive)
-                .count(),
-            1,
-            "xdg-desktop-portal-kylver.service: {directive}"
-        );
-    }
+    assert_unit_env(
+        "xdg-desktop-portal-kylver.service",
+        &portal_unit,
+        &[
+            "Environment=MALLOC_ARENA_MAX=2",
+            "Environment=MALLOC_MMAP_THRESHOLD_=131072",
+        ],
+        &["__GL_4718a5"],
+    );
 }
 
 pub(crate) fn activation(sb: &Sandbox) {

@@ -374,6 +374,7 @@ fn systemd_user_units_and_wayland_session_desktop_entry_are_valid() {
     packaging::portal_preferences(&repo_root);
     packaging::portal_activation(&repo_root);
     packaging::portal_service(&repo_root);
+    packaging::nvidia_application_profile(&repo_root);
 }
 
 #[test]

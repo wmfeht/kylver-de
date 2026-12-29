@@ -35,6 +35,11 @@ fn detached_app_command_strips_private_wayland_socket_and_exports_xwayland_displ
     );
     assert!(
         envs.iter()
+            .any(|(k, v)| *k == std::ffi::OsStr::new("__GL_4718a5") && v.is_none()),
+        "spawned apps from kylver-shell must strip __GL_4718a5"
+    );
+    assert!(
+        envs.iter()
             .any(|(k, v)| *k == std::ffi::OsStr::new("DISPLAY")
                 && *v == Some(std::ffi::OsStr::new(":0"))),
         "spawned apps must receive Kylver's XWayland DISPLAY"

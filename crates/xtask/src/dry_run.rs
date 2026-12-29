@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    BINARIES, BUNDLED_ASSET_DIRS, DBUS_TEMPLATES, InstallLayout, MANAGED_MARKER, Path, Result,
-    SYSTEMD_UNITS, Write,
+    BINARIES, BUNDLED_ASSET_DIRS, DBUS_TEMPLATES, InstallLayout, MANAGED_MARKER,
+    NVIDIA_PROFILE_SRC, Path, Result, SYSTEMD_UNITS, Write,
 };
 
 pub(super) fn binaries(
@@ -112,6 +112,14 @@ pub(super) fn services(
             .join("kylver-portals.conf")
             .display()
     )?;
+    if let Some(profile_path) = &layout.nvidia_profile_path {
+        writeln!(
+            out,
+            "[dry-run] Would install NVIDIA application profile: {} -> {} (0644)",
+            repo_root.join(NVIDIA_PROFILE_SRC).display(),
+            profile_path.display()
+        )?;
+    }
     if let Some(pam_path) = &layout.pam_service_path {
         writeln!(
             out,

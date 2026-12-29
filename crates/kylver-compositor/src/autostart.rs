@@ -577,14 +577,14 @@ where
     }
 }
 
-fn spawn_detached_autostart_entry(entry: &AutostartEntry, env: &SessionEnv) -> std::io::Result<()> {
+fn build_detached_autostart_command(
+    entry: &AutostartEntry,
+    env: &SessionEnv,
+) -> std::process::Command {
     let mut cmd = crate::rlimit::command(&entry.program);
-    cmd.args(&entry.args)
-        .envs(env.as_map())
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("MALLOC_ARENA_MAX")
-        .env_remove("MALLOC_MMAP_THRESHOLD_")
-        .stdin(Stdio::null())
+    cmd.args(&entry.args).envs(env.as_map());
+    crate::state::scrub_user_app_env(&mut cmd);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
@@ -594,7 +594,11 @@ fn spawn_detached_autostart_entry(entry: &AutostartEntry, env: &SessionEnv) -> s
         cmd.current_dir(dir);
     }
 
-    let _child = cmd.spawn()?;
+    cmd
+}
+
+fn spawn_detached_autostart_entry(entry: &AutostartEntry, env: &SessionEnv) -> std::io::Result<()> {
+    let _child = build_detached_autostart_command(entry, env).spawn()?;
     Ok(())
 }
 
@@ -1092,5 +1096,39 @@ mod tests {
                 ],
             )]
         );
+    }
+
+    #[test]
+    fn detached_autostart_command_scrubs_nvidia_workaround_and_allocator_env() {
+        let entry = AutostartEntry {
+            id: "game.desktop".to_owned(),
+            name: "Steam".to_owned(),
+            source_path: "/tmp/game.desktop".into(),
+            program: "steam".to_owned(),
+            args: Vec::new(),
+            working_dir: None,
+            delay: Duration::ZERO,
+            terminal: false,
+        };
+        let env = SessionEnv::from_pairs([
+            ("WAYLAND_DISPLAY".to_owned(), "wayland-1".to_owned()),
+            ("MALLOC_ARENA_MAX".to_owned(), "2".to_owned()),
+            ("MALLOC_MMAP_THRESHOLD_".to_owned(), "131072".to_owned()),
+            ("__GL_4718a5".to_owned(), "0".to_owned()),
+        ]);
+        let cmd = super::build_detached_autostart_command(&entry, &env);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for key in [
+            "WAYLAND_SOCKET",
+            "MALLOC_ARENA_MAX",
+            "MALLOC_MMAP_THRESHOLD_",
+            "__GL_4718a5",
+        ] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == std::ffi::OsStr::new(key) && v.is_none()),
+                "autostart launch must strip {key}"
+            );
+        }
     }
 }

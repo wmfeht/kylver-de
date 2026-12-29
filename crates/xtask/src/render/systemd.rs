@@ -30,11 +30,16 @@ pub const MALLOC_ARENA_ENV: &str = "Environment=MALLOC_ARENA_MAX=2";
 
 pub const MALLOC_MMAP_ENV: &str = "Environment=MALLOC_MMAP_THRESHOLD_=131072";
 
+// Work around NVIDIA R610-R620 vkQueueSubmit host-memory leak (AutoFL interval accumulator).
+// Remove once fixed upstream: https://forums.developer.nvidia.com/t/host-memory-leak-in-wayland-explicit-sync-present-path-eglgears-wayland-repro-rtx-5080-610-43-02/371770
+pub const NVIDIA_VK_SUBMIT_LEAK_ENV: &str = "Environment=__GL_4718a5=0";
+
 #[derive(Debug, Clone)]
 pub struct UnitRenderParams<'a> {
     pub bin_dir: &'a Path,
     pub data_dir: &'a Path,
     pub ensure_malloc_tuning: bool,
+    pub ensure_nvidia_vk_workaround: bool,
 }
 
 fn line_has_active_env_key(trimmed: &str, key: &str) -> bool {
@@ -85,7 +90,11 @@ pub fn render_systemd_unit(template: &str, params: &UnitRenderParams<'_>) -> Str
         directives.observe(line.trim_start(), lines.len());
         lines.push(line);
     }
-    directives.finish(lines, params.ensure_malloc_tuning)
+    directives.finish(
+        lines,
+        params.ensure_malloc_tuning,
+        params.ensure_nvidia_vk_workaround,
+    )
 }
 
 #[derive(Default)]
@@ -95,6 +104,7 @@ struct UnitDirectives {
     first_service_end: Option<usize>,
     arena: bool,
     mmap: bool,
+    nvidia_vk_workaround: bool,
 }
 
 impl UnitDirectives {
@@ -108,6 +118,7 @@ impl UnitDirectives {
         } else if self.in_service {
             self.arena |= line_has_active_env_key(trimmed, "MALLOC_ARENA_MAX");
             self.mmap |= line_has_active_env_key(trimmed, "MALLOC_MMAP_THRESHOLD_");
+            self.nvidia_vk_workaround |= line_has_active_env_key(trimmed, "__GL_4718a5");
         }
     }
 
@@ -118,20 +129,33 @@ impl UnitDirectives {
     }
 
     // Inspect all service sections before adding missing directives to the first one.
-    fn finish(mut self, mut lines: Vec<String>, tune: bool) -> String {
+    fn finish(mut self, mut lines: Vec<String>, tune: bool, nvidia_vk_workaround: bool) -> String {
         self.end_section(lines.len());
-        if tune && let Some(mut index) = self.first_service_end {
-            if !self.arena {
-                lines.insert(index, MALLOC_ARENA_ENV.to_owned());
-                index += 1;
-            }
-            if !self.mmap {
-                lines.insert(index, MALLOC_MMAP_ENV.to_owned());
-            }
+        if let Some(mut index) = self.first_service_end {
+            insert_env_if_missing(
+                &mut lines,
+                &mut index,
+                tune && !self.arena,
+                MALLOC_ARENA_ENV,
+            );
+            insert_env_if_missing(&mut lines, &mut index, tune && !self.mmap, MALLOC_MMAP_ENV);
+            insert_env_if_missing(
+                &mut lines,
+                &mut index,
+                nvidia_vk_workaround && !self.nvidia_vk_workaround,
+                NVIDIA_VK_SUBMIT_LEAK_ENV,
+            );
         }
         if !self.managed {
             lines.insert(0, MANAGED_MARKER.to_owned());
         }
         super::terminated_lines(&lines)
+    }
+}
+
+fn insert_env_if_missing(lines: &mut Vec<String>, index: &mut usize, missing: bool, line: &str) {
+    if missing {
+        lines.insert(*index, line.to_owned());
+        *index += 1;
     }
 }

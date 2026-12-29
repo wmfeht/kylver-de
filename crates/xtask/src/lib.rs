@@ -71,6 +71,10 @@ const LICENSE_DOCS: [&str; 2] = ["LICENSE", "THIRD_PARTY_LICENSES.md"];
 const LICENSE_TEXTS: &str = "data/licenses";
 const PACKAGE_LICENSE_DIR: &str = "share/licenses/kylver-de";
 
+pub const NVIDIA_PROFILE_SRC: &str = "data/nvidia/50-kylver.json";
+pub const NVIDIA_PROFILE_DEST: &str =
+    "share/nvidia/nvidia-application-profiles-rc.d/50-kylver.json";
+
 pub const SYSTEMD_UNITS: &[(&str, &str, bool)] = &[
     (
         "systemd/kylver-session.target",
@@ -291,6 +295,7 @@ struct InstallLayout {
     dbus_services_dir: PathBuf,
     portal_backends_dir: PathBuf,
     portal_config_dir: PathBuf,
+    nvidia_profile_path: Option<PathBuf>,
     pam_service_path: Option<PathBuf>,
     user_config_dir: Option<PathBuf>,
 }
@@ -318,6 +323,7 @@ impl InstallLayout {
                 dbus_services_dir: staged_prefix.join("share/dbus-1/services"),
                 portal_backends_dir: staged_prefix.join("share/xdg-desktop-portal/portals"),
                 portal_config_dir: staged_prefix.join("share/xdg-desktop-portal"),
+                nvidia_profile_path: Some(staged_prefix.join(NVIDIA_PROFILE_DEST)),
                 pam_service_path: Some(join_destdir(destdir, Path::new("/etc/pam.d/kylver-lock"))),
                 user_config_dir: None,
             })
@@ -343,6 +349,7 @@ impl InstallLayout {
                 dbus_services_dir: data_home.join("dbus-1/services"),
                 portal_backends_dir: data_home.join("xdg-desktop-portal/portals"),
                 portal_config_dir: config_home.join("xdg-desktop-portal"),
+                nvidia_profile_path: None,
                 pam_service_path: None,
                 user_config_dir: Some(user_config_dir),
             })
@@ -464,6 +471,7 @@ fn validate_templates(repo_root: &Path) -> Result<()> {
         "data/kylver.portal",
         "data/kylver-portals.conf",
         "data/pam/kylver-lock",
+        NVIDIA_PROFILE_SRC,
     ]
     .into_iter()
     .chain(LICENSE_DOCS)
@@ -580,6 +588,7 @@ fn install_full(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Re
     install_desktop_entries(&resolved.repo_root, &resolved.layout, ctx)?;
     install_services(&resolved.repo_root, &resolved.layout, ctx)?;
     install_portal_config(&resolved.repo_root, &resolved.layout, ctx)?;
+    install_nvidia_profile(&resolved.repo_root, &resolved.layout, ctx)?;
     install_pam_policy(&resolved.repo_root, &resolved.layout, ctx)?;
     if resolved.layout.is_local {
         configure_local_services(resolved.args.enable_systemd, ctx)?;
@@ -702,6 +711,7 @@ fn install_services(
                 bin_dir: &layout.runtime_bin_dir,
                 data_dir: &layout.runtime_kylver_data_dir,
                 ensure_malloc_tuning: *ensure_malloc_tuning,
+                ensure_nvidia_vk_workaround: *unit_name == "kylver.service",
             },
         );
         let dst = layout.systemd_user_dir.join(unit_name);
@@ -736,6 +746,26 @@ fn install_portal_config(
     let portal_conf_rendered = render_managed_config_file(&portal_conf_tpl);
     let portal_conf_dst = layout.portal_config_dir.join("kylver-portals.conf");
     install_managed_with_warning(&portal_conf_dst, &portal_conf_rendered, ctx)?;
+    Ok(())
+}
+
+fn install_nvidia_profile(
+    repo_root: &Path,
+    layout: &InstallLayout,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    let Some(profile_path) = &layout.nvidia_profile_path else {
+        return Ok(());
+    };
+    let profile_src = repo_root.join(NVIDIA_PROFILE_SRC);
+    let profile_bytes =
+        fs::read(&profile_src).with_context(|| format!("read {}", profile_src.display()))?;
+    writeln!(
+        ctx.stdout,
+        "Installing NVIDIA application profile {}",
+        profile_path.display()
+    )?;
+    atomic_write_file(profile_path, &profile_bytes, MODE_DATA_FILE)?;
     Ok(())
 }
 

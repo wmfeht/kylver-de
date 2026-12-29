@@ -307,21 +307,25 @@ fn record_restart_exit_failure(state: &mut state::KylverState, outcome: Supervis
     state.record_shell_restart_failed(message.to_owned());
 }
 
+pub(crate) fn build_initial_command(
+    program: &str,
+    args: &[String],
+    session_env: &session::SessionEnv,
+) -> std::process::Command {
+    let mut cmd = rlimit::command(program);
+    cmd.args(args).envs(session_env.as_map());
+    state::scrub_user_app_env(&mut cmd);
+    cmd.env_remove("DISPLAY");
+    cmd
+}
+
 pub(crate) fn spawn_initial_command(cmd: &[String], session_env: &session::SessionEnv) {
     let Some((program, args)) = cmd.split_first() else {
         return;
     };
     let wayland_display = session_env.get("WAYLAND_DISPLAY").unwrap_or("");
     info!(program, ?args, wayland_display, "spawning startup command");
-    if let Err(err) = rlimit::command(program)
-        .args(args)
-        .envs(session_env.as_map())
-        .env_remove("WAYLAND_SOCKET")
-        .env_remove("MALLOC_ARENA_MAX")
-        .env_remove("MALLOC_MMAP_THRESHOLD_")
-        .env_remove("DISPLAY")
-        .spawn()
-    {
+    if let Err(err) = build_initial_command(program, args, session_env).spawn() {
         warn!(program, error = %err, "failed to spawn startup command");
     }
 }

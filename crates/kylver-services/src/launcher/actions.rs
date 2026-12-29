@@ -35,6 +35,7 @@ pub(crate) fn spawn_detached_tracked(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env_remove("WAYLAND_SOCKET")
+        .env_remove("__GL_4718a5")
         .process_group(0);
     let child = cmd.spawn().map_err(|source| ServiceError::Spawn {
         command: display_command.into(),
@@ -116,7 +117,8 @@ fn build_exec_command_inner(
         .stderr(Stdio::null())
         // Strip the compositor's private WAYLAND_SOCKET FD used by kylver-shell so launched
         // applications connect cleanly via WAYLAND_DISPLAY instead of failing with EBADF.
-        .env_remove("WAYLAND_SOCKET");
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("__GL_4718a5");
 
     // Explicitly preserve display variables if present in the shell environment (Command inherits
     // the full environment by default; passing XDG_ACTIVATION_TOKEN focuses the launched surface).
@@ -176,7 +178,8 @@ pub fn build_open_file_command(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env_remove("WAYLAND_SOCKET");
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("__GL_4718a5");
     if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
         cmd.env("XDG_ACTIVATION_TOKEN", token);
     }
@@ -400,6 +403,12 @@ mod tests {
                 .any(|(k, v)| k == OsStr::new("WAYLAND_SOCKET") && v.is_none()),
             "launched desktop apps must strip kylver-shell's private WAYLAND_SOCKET FD"
         );
+        assert!(
+            gui_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("__GL_4718a5") && v.is_none()),
+            "launched desktop apps must strip __GL_4718a5"
+        );
 
         let open_cmd = build_open_file_command(Path::new("/tmp/doc.pdf"), None).expect("open cmd");
         assert!(
@@ -407,6 +416,12 @@ mod tests {
                 .get_envs()
                 .any(|(k, v)| k == OsStr::new("WAYLAND_SOCKET") && v.is_none()),
             "xdg-open must strip kylver-shell's private WAYLAND_SOCKET FD"
+        );
+        assert!(
+            open_cmd
+                .get_envs()
+                .any(|(k, v)| k == OsStr::new("__GL_4718a5") && v.is_none()),
+            "xdg-open must strip __GL_4718a5"
         );
 
         let mut tui_app = gui_app;

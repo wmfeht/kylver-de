@@ -152,14 +152,17 @@ pub(crate) fn units(pkgdir: &Path) {
     let staged_comp_unit = fs::read_to_string(pkgdir.join("usr/lib/systemd/user/kylver.service"))
         .expect("read staged kylver.service");
     assert!(staged_comp_unit.contains("ExecStart=/usr/bin/kylver --external-shell"));
+    assert!(staged_comp_unit.contains("Environment=__GL_4718a5=0"));
     let staged_shell_unit =
         fs::read_to_string(pkgdir.join("usr/lib/systemd/user/kylver-shell.service"))
             .expect("read staged kylver-shell.service");
     assert!(staged_shell_unit.contains("ExecStart=/usr/bin/kylver-shell"));
+    assert!(!staged_shell_unit.contains("__GL_4718a5"));
     let staged_portal_unit =
         fs::read_to_string(pkgdir.join("usr/lib/systemd/user/xdg-desktop-portal-kylver.service"))
             .expect("read staged xdg-desktop-portal-kylver.service");
     assert!(staged_portal_unit.contains("ExecStart=/usr/bin/kylver-portal"));
+    assert!(!staged_portal_unit.contains("__GL_4718a5"));
 }
 
 pub(crate) fn activation(pkgdir: &Path) {
@@ -206,7 +209,21 @@ pub(crate) fn portal(pkgdir: &Path) {
 }
 
 pub(crate) fn pam(pkgdir: &Path) {
-    // 7. PAM lock-screen policy in <pkgdir>/etc/pam.d/kylver-lock (0644)
+    // 7. NVIDIA application profile (0644)
+    let staged_nvidia_profile =
+        pkgdir.join("usr/share/nvidia/nvidia-application-profiles-rc.d/50-kylver.json");
+    assert!(
+        staged_nvidia_profile.is_file(),
+        "missing staged /usr/share/nvidia/nvidia-application-profiles-rc.d/50-kylver.json"
+    );
+    assert_eq!(file_mode(&staged_nvidia_profile), MODE_DATA_FILE);
+    assert_eq!(
+        fs::read_to_string(&staged_nvidia_profile).expect("read staged NVIDIA profile"),
+        fs::read_to_string(repo_root().join("data/nvidia/50-kylver.json"))
+            .expect("read repo NVIDIA profile")
+    );
+
+    // 8. PAM lock-screen policy in <pkgdir>/etc/pam.d/kylver-lock (0644)
     let staged_pam = pkgdir.join("etc/pam.d/kylver-lock");
     assert!(
         staged_pam.is_file(),
@@ -257,6 +274,11 @@ pub(crate) fn custom_prefix(pkgdir_local: &Path) {
             .join("usr/local/share/kylver/input.toml")
             .is_file()
     );
+    assert!(
+        pkgdir_local
+            .join("usr/local/share/nvidia/nvidia-application-profiles-rc.d/50-kylver.json")
+            .is_file()
+    );
     assert!(pkgdir_local.join("etc/pam.d/kylver-lock").is_file());
 }
 
@@ -272,6 +294,7 @@ pub(crate) fn chroot_files(pkgdir: &Path) {
             "usr/share/xdg-desktop-portal/portals/kylver.portal",
             "usr/share/xdg-desktop-portal/kylver-portals.conf",
             "usr/share/kylver/input.toml",
+            "usr/share/nvidia/nvidia-application-profiles-rc.d/50-kylver.json",
             "etc/pam.d/kylver-lock",
         ],
     );
@@ -287,6 +310,7 @@ pub(crate) fn install_preview(stdout: &str) {
             "org.freedesktop.impl.portal.desktop.kylver.service",
             "share/xdg-desktop-portal/portals/kylver.portal",
             "share/xdg-desktop-portal/kylver-portals.conf",
+            "share/nvidia/nvidia-application-profiles-rc.d/50-kylver.json",
             "etc/pam.d/kylver-lock",
         ],
     );
