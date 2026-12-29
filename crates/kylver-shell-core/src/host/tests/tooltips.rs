@@ -59,7 +59,7 @@ fn host_runtime_tooltip_lifecycle_uses_real_output_anchors_warm_handoff_click_an
     check_stationary_update(&mut runtime);
     check_watchdog(&mut runtime, t_show);
     let t_neighbor = handoff(&mut runtime, &bar_key, t_show);
-    check_neighbor_geometry(&records, neighbor_anchor);
+    check_neighbor_geometry(&records, neighbor_anchor, &runtime.tooltips.tooltip_style());
     let t_reopen = click_and_rehover(&mut runtime, &bar_key, t_neighbor);
     cancel_pending(&mut runtime, bar_key, t_reopen);
 }
@@ -113,7 +113,10 @@ fn check_initial_geometry(runtime: &TestHost, records: &Records, right_anchor: L
     };
     let expected_rect = compute_request_tooltip_rect(
         &expected_req,
-        estimate_tooltip_size(&expected_req.text),
+        crate::overlay_host::estimate_tooltip_size_with_style(
+            &expected_req.text,
+            &runtime.tooltips.tooltip_style(),
+        ),
         TOOLTIP_OFFSET_PX,
     );
     assert!(
@@ -206,7 +209,11 @@ fn handoff(runtime: &mut TestHost, bar_key: &SurfaceKey, t_show: Instant) -> Ins
     t_neighbor
 }
 
-fn check_neighbor_geometry(records: &Records, neighbor_anchor: LogicalRect) {
+fn check_neighbor_geometry(
+    records: &Records,
+    neighbor_anchor: LogicalRect,
+    tooltip_style: &crate::overlay_host::TooltipStyle,
+) {
     let neighbor_expected = compute_request_tooltip_rect(
         &TooltipRequest {
             owner_id: "kylver.audio".to_owned(),
@@ -217,7 +224,7 @@ fn check_neighbor_geometry(records: &Records, neighbor_anchor: LogicalRect) {
             monitor_size: (2560.0, 1440.0),
             monitor_global_id: Some(7),
         },
-        estimate_tooltip_size("Volume 65%"),
+        crate::overlay_host::estimate_tooltip_size_with_style("Volume 65%", tooltip_style),
         TOOLTIP_OFFSET_PX,
     )
     .to_protocol_geometry();

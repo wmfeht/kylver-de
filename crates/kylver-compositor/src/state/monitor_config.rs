@@ -658,21 +658,39 @@ impl KylverState {
         let candidate = apply_saved_onto_summary(&current, &conf.previous);
 
         // Safety revert strictly bypasses `OutputConfigValidator` and falls back to enabled
-        // independent SDR if restoring `previous.enabled == Some(false)` or `mirror_of` would fail.
-        let updated = match self.reconfigure_output(target_id, candidate.clone()) {
-            Ok(out) => out,
-            Err(err) => {
-                warn!(
-                    output = %conf.output_name,
-                    error = %err,
-                    "HDR safety revert target invalid; falling back to enabled independent SDR"
-                );
-                let mut safe = candidate;
-                safe.enabled = true;
-                safe.mirror_of = None;
-                safe.hdr_enabled = false;
-                safe.hdr_active = false;
-                self.reconfigure_output(target_id, safe)?
+        // independent SDR if restoring `previous.enabled == Some(false)` would leave zero active
+        // outputs or if restoring `mirror_of` would fail.
+        let leaves_zero_outputs = !candidate.enabled
+            && !self
+                .outputs
+                .iter()
+                .any(|m| m.id != target_id && m.info.enabled);
+        let fallback_to_safe_sdr = |err: &str, base: OutputSummary| {
+            warn!(
+                output = %conf.output_name,
+                error = %err,
+                "HDR safety revert target invalid; falling back to enabled independent SDR"
+            );
+            let mut safe = base;
+            safe.enabled = true;
+            safe.mirror_of = None;
+            safe.hdr_enabled = false;
+            safe.hdr_active = false;
+            safe
+        };
+        let updated = if leaves_zero_outputs {
+            let safe = fallback_to_safe_sdr(
+                "previous disabled state would leave zero outputs",
+                candidate,
+            );
+            self.reconfigure_output(target_id, safe)?
+        } else {
+            match self.reconfigure_output(target_id, candidate.clone()) {
+                Ok(out) => out,
+                Err(err) => {
+                    let safe = fallback_to_safe_sdr(&err, candidate);
+                    self.reconfigure_output(target_id, safe)?
+                }
             }
         };
 

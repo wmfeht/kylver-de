@@ -39,7 +39,7 @@ use super::*;
 use crate::cutout::NotchSpec;
 use crate::overlay_host::{
     BarSection, BarWidgetAnchor, TOOLTIP_INITIAL_DELAY, TOOLTIP_WARM_WINDOW,
-    TOOLTIP_WATCHDOG_INTERVAL, TooltipRequest, estimate_tooltip_size,
+    TOOLTIP_WATCHDOG_INTERVAL, TooltipRequest,
 };
 use crate::panel_runtime::RunePanelComponent;
 use crate::surface::SurfaceSpec;

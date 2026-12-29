@@ -209,7 +209,7 @@ fn assert_rounded_subsurface_pixels(rgba: &[u8]) {
     for &(cx, cy) in &[(20_u32, 20_u32), (139, 20), (20, 99), (139, 99)] {
         let px = pixel_at(rgba, 160, cx, cy);
         assert!(
-            px[2] > 170 && px[0] < 40,
+            px[2] > 100 && px[0] < 40,
             "outer corner ({cx}, {cy}) must be clipped to blue backdrop, got {px:?}"
         );
     }

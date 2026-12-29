@@ -33,7 +33,7 @@ fn wallpaper_harness_in(case: &LayoutCase, extensions_dir: PathBuf) -> HeadlessH
     harness
         .hub()
         .apply_theme_toml(&format!(
-            "roundness = {}\n[typography]\nsans = \"{sans}\"\nmono = \"{mono}\"\nbase_size = {}\n",
+            "roundness = {}\n[transparency]\nenabled = true\n[effects]\nshell_inherit_decorations = false\n[typography]\nsans = \"{sans}\"\nmono = \"{mono}\"\nbase_size = {}\n",
             case.roundness, case.base_size
         ))
         .expect("apply theme override");
