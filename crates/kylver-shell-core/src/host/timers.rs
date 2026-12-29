@@ -56,10 +56,12 @@ impl<T: HostTransport> HostRuntime<T> {
             .collect();
         for id in due {
             let mut desired_visible = None;
+            let mut desired_output = None;
             let panicked = if let Some(panel) = self.panels.get_mut(&id) {
                 guard_panel_call(&id, "on_timer", || {
                     panel.driver.on_timer(now, &self.dispatcher);
                     desired_visible = panel.driver.preferred_visibility();
+                    desired_output = panel.driver.preferred_output_name();
                 })
                 .is_none()
             } else {
@@ -67,8 +69,9 @@ impl<T: HostTransport> HostRuntime<T> {
             };
             if panicked {
                 self.recover_from_panel_panic(&id);
-            } else if let Some(vis) = desired_visible {
-                self.set_panel_visibility(&id, vis);
+            } else if desired_visible.is_some() || desired_output.is_some() {
+                let _ =
+                    self.apply_panel_output_and_visibility(&id, desired_visible, desired_output);
             }
         }
     }

@@ -209,6 +209,7 @@ pub(crate) struct HardwareOps {
     pub(crate) slider_sync: SliderSyncState,
     pub(crate) color_profile_ui: crate::pages::displays::color_profile_state::ColorProfileUiState,
     pub(crate) color_profile_worker: Option<color_profile::ColorProfileWorkerHandle>,
+    pub(crate) display_identify_lease: displays::DisplayIdentifyLease,
 }
 
 pub(crate) type SliderFlushFn = Rc<dyn Fn(&mut SettingsState, Instant, &mut Tx)>;
@@ -685,6 +686,9 @@ impl SettingsState {
         self.page_bar.release();
         self.theme_bar.release();
         self.sync_preview_bar.release();
+        if page_changed && page != SettingsPage::Displays {
+            self.clear_display_identify();
+        }
         if page_changed {
             self.sync_audio_mic_monitor();
         }
@@ -899,6 +903,7 @@ impl SettingsState {
         self.close_font_pickers();
         self.startup_app_picker.close();
         self.notify_calibration_window_closed();
+        self.clear_display_identify();
         self.stop_audio_mic_monitor();
         self.should_close = true;
         tx.quit();

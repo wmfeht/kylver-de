@@ -20,6 +20,7 @@ use super::*;
 use crate::osd_hud::view::render_osd_overlay;
 
 mod edge_cases;
+mod identify;
 
 fn sample_pipewire() -> PipeWireSnapshot {
     PipeWireSnapshot {

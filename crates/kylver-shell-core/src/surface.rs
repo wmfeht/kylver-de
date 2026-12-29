@@ -333,6 +333,10 @@ pub trait PanelDriver: 'static {
     fn preferred_visibility(&self) -> Option<bool> {
         None
     }
+
+    fn preferred_output_name(&self) -> Option<String> {
+        None
+    }
 }
 
 pub struct ComponentHost {
@@ -464,6 +468,10 @@ pub trait ShellComponent: 'static {
     }
 
     fn preferred_visibility(&self) -> Option<bool> {
+        None
+    }
+
+    fn preferred_output_name(&self) -> Option<&str> {
         None
     }
 }

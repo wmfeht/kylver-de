@@ -8,7 +8,7 @@ use rune::{
     spacer, text,
 };
 
-use super::state::{OsdIcon, OsdState};
+use super::state::{OsdIcon, OsdIdentify, OsdState};
 use crate::lock_screen::readable_ink_for_preferred;
 use crate::luau_renderer::stripe_shape;
 
@@ -141,6 +141,17 @@ pub(super) fn render_osd_overlay(state: &OsdState, viewport: (f32, f32), look: &
         available: (vw - 2.0 * SCREEN_MARGIN).max(0.0),
         font_scale: look.font_scale().clamp(0.5, 2.5),
     };
+    if let Some(identify) = &state.identify {
+        let card = render_identify_card(state, identify, vp, look);
+        return col()
+            .key("osd-overlay-root")
+            .w(vw)
+            .h(vh)
+            .items_center()
+            .justify_center()
+            .px(SCREEN_MARGIN)
+            .child(card);
+    }
     let pill = if state.has_progress && state.muted {
         render_muted_card(state, vp, look)
     } else {
@@ -158,6 +169,103 @@ pub(super) fn render_osd_overlay(state: &OsdState, viewport: (f32, f32), look: &
         .px(SCREEN_MARGIN)
         .child(spacer())
         .child(pill)
+}
+
+struct IdentifyLayout {
+    scale: f32,
+    badge_size: f32,
+    text_max_w: f32,
+    badge_fill: Color,
+    badge_border: Color,
+    badge_ink: Color,
+    strong_ink: Color,
+    detail_ink: Color,
+}
+
+fn identify_badge(identify: &OsdIdentify, layout: &IdentifyLayout, look: &KylverLook) -> El {
+    row()
+        .key("osd-identify-number")
+        .min_w(layout.badge_size)
+        .h(layout.badge_size)
+        .px(12.0 * layout.scale)
+        .items_center()
+        .justify_center()
+        .radius(look.round(12.0))
+        .fill(layout.badge_fill)
+        .border(1.5, layout.badge_border)
+        .child(
+            text(identify.number.to_string())
+                .font(osd_font(look, 36.0, 700.0))
+                .color(layout.badge_ink),
+        )
+}
+
+fn identify_details(identify: &OsdIdentify, layout: &IdentifyLayout, look: &KylverLook) -> El {
+    let subtitle = identify
+        .detail
+        .as_deref()
+        .filter(|d| !d.is_empty())
+        .map_or_else(
+            || identify.output.clone(),
+            |d| format!("{} \u{00B7} {d}", identify.output),
+        );
+    col()
+        .gap(4.0 * layout.scale)
+        .max_w(layout.text_max_w)
+        .min_w(0.0)
+        .child(
+            text(identify.label.clone())
+                .key("osd-label")
+                .font(osd_font(look, 20.0, 700.0))
+                .color(layout.strong_ink)
+                .wrap(),
+        )
+        .child(
+            text(subtitle)
+                .key("osd-identify-output")
+                .font(osd_font(look, 13.0, 500.0))
+                .color(layout.detail_ink)
+                .wrap(),
+        )
+}
+
+fn render_identify_card(
+    state: &OsdState,
+    identify: &OsdIdentify,
+    vp: PillViewport,
+    look: &KylverLook,
+) -> El {
+    let scale = vp.font_scale;
+    let bg = look.transparency.opaque(look.bg_raised);
+    let badge_bg = mix_color(bg, look.accent, 0.16);
+    let pad_h = (24.0 * scale).min(vp.available * 0.1);
+    let pad_v = 20.0 * scale;
+    let gap = 16.0 * scale;
+    let badge_size = (64.0 * scale).min((vp.available - 2.0 * pad_h).max(32.0));
+    let layout = IdentifyLayout {
+        scale,
+        badge_size,
+        text_max_w: (vp.available - 2.0 * pad_h - badge_size - gap).clamp(0.0, 360.0 * scale),
+        badge_fill: look.kit.alpha(look.accent, 0.16),
+        badge_border: look.kit.alpha(look.accent, 0.55),
+        badge_ink: ink(look, look.accent, badge_bg),
+        strong_ink: ink(look, look.text_strong, bg),
+        detail_ink: ink(look, look.text_base, bg),
+    };
+    let card = row()
+        .key("osd-pill")
+        .max_w(vp.available)
+        .fill(look.bg_raised)
+        .border(2.0, look.accent)
+        .radius(look.round(16.0))
+        .px(pad_h)
+        .py(pad_v)
+        .gap(gap)
+        .items_center()
+        .child(identify_badge(identify, &layout, look))
+        .child(identify_details(identify, &layout, look));
+
+    apply_pill_motion(card, state, look)
 }
 
 fn render_muted_card(state: &OsdState, vp: PillViewport, look: &KylverLook) -> El {

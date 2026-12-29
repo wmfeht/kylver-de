@@ -6,11 +6,11 @@ use crate::overlay_host::{
     TOOLTIP_OFFSET_PX, TooltipCommand, TooltipRequest, compute_request_tooltip_rect,
     estimate_tooltip_size_with_style,
 };
-use crate::surface::{OutputInfo, TOOLTIP_SURFACE_ID};
+use crate::surface::TOOLTIP_SURFACE_ID;
 
+use super::HostRuntime;
 use super::panels::guard_panel_call;
-use super::transport::{HostTransport, PanelRequest};
-use super::{HostRuntime, MountedPanel};
+use super::transport::HostTransport;
 
 impl<T: HostTransport> HostRuntime<T> {
     pub(super) fn is_tooltip_hover_alive(&self) -> bool {
@@ -29,68 +29,8 @@ impl<T: HostTransport> HostRuntime<T> {
         self.apply_tooltip_command(cmd);
     }
 
-    fn rebind_tooltip_panel_output(
-        &mut self,
-        panel: &mut MountedPanel,
-        target_gid: Option<u32>,
-        target_output: Option<OutputInfo>,
-    ) {
-        let spec = panel.driver.spec().clone();
-        match self.wayland.create_panel(PanelRequest {
-            panel_id: TOOLTIP_SURFACE_ID.to_owned(),
-            output_global_name: target_gid,
-            role: spec.role,
-            layer: spec.layer,
-        }) {
-            Ok(new_wayland) => {
-                let _ = panel.driver.take_ring_reattach();
-                new_wayland.attach_ring(panel.driver.ring_fd(), panel.driver.ring_byte_size());
-                let _ = guard_panel_call(TOOLTIP_SURFACE_ID, "on_gpu_reset", || {
-                    panel.driver.on_gpu_reset();
-                });
-                let old_key = panel.wayland.surface_key();
-                self.clear_held_repeat_for_surface(&old_key);
-                self.wayland.unregister_surface(&old_key);
-                let old_wayland = std::mem::replace(&mut panel.wayland, new_wayland);
-                drop(old_wayland);
-                panel.output_global_name = target_gid;
-                panel.output = target_output;
-                if let Some(out) = &panel.output {
-                    panel.scale = out.scale;
-                }
-                panel.last_geometry = None;
-                panel.last_exclusive_zone = None;
-                panel.last_keyboard_mode = None;
-                panel.last_visible = None;
-                panel.last_blur_rect = None;
-                panel.in_flight_seq = None;
-            }
-            Err(err) => {
-                tracing::warn!(
-                    target: super::LOG_TARGET,
-                    target_output_global = ?target_gid,
-                    error = %err,
-                    "failed to rebind bar-tooltip panel to target wl_output"
-                );
-                if let Some(out) = target_output {
-                    panel.scale = out.scale;
-                    panel.output = Some(out);
-                } else {
-                    panel.output = None;
-                }
-            }
-        }
-    }
-
     pub(super) fn rebind_mounted_tooltip_unpinned(&mut self) {
-        let Some(mut panel) = self.panels.remove(TOOLTIP_SURFACE_ID) else {
-            return;
-        };
-        panel.driver.set_visible(false);
-        self.rebind_tooltip_panel_output(&mut panel, None, None);
-        panel.wayland.set_visible(false);
-        panel.last_visible = Some(false);
-        self.panels.insert(TOOLTIP_SURFACE_ID.to_owned(), panel);
+        self.rebind_mounted_panel_unpinned(TOOLTIP_SURFACE_ID);
     }
 
     pub(super) fn handle_hide_tooltip_at(&mut self, owner: Option<String>, now: Instant) {
@@ -128,7 +68,7 @@ impl<T: HostTransport> HostRuntime<T> {
         let target_gid = target_output.as_ref().map(|o| o.global_name);
         if let Some(mut panel) = self.panels.remove(TOOLTIP_SURFACE_ID) {
             if target_gid.is_some() && panel.output_global_name != target_gid {
-                self.rebind_tooltip_panel_output(&mut panel, target_gid, target_output);
+                let _ = self.rebind_panel_output(&mut panel, target_gid, target_output);
             } else if let Some(out) = target_output {
                 panel.scale = out.scale;
                 panel.output = Some(out);

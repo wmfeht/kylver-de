@@ -14,6 +14,7 @@ pub(crate) use audio::AUDIO_VOLUME_HOLDOFF;
 pub use audio::AudioTarget;
 pub use config_health::{ConfigFileKind, ConfigFileStatus, ConfigHealth};
 
+pub use display::DisplayIdentifyRequest;
 #[cfg(test)]
 pub(crate) use display::order_display_layout_commands;
 pub(crate) use display::{

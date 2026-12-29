@@ -6,6 +6,14 @@ use crate::host::NightLightSettings;
 
 pub(super) const MAX_NIGHT_LIGHT_TRANSITION_MINS: u16 = 720;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayIdentifyRequest {
+    pub number: u32,
+    pub label: String,
+    pub output: String,
+    pub detail: Option<String>,
+}
+
 pub(super) fn brightness_request(connector: &str, percent: u32) -> Result<(&str, u32), String> {
     let trimmed = connector.trim();
     if trimmed.is_empty() {

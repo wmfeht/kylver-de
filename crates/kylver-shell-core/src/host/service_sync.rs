@@ -257,25 +257,38 @@ impl<T: HostTransport> HostRuntime<T> {
         };
 
         let mut desired_visible = None;
+        let mut desired_output = None;
         let called = guard_panel_call(&id, "on_context", || {
             panel.driver.on_context(&pre_ctx);
             desired_visible = panel.driver.preferred_visibility();
+            desired_output = panel.driver.preferred_output_name();
         });
         if called.is_none() {
             self.recover_from_panel_panic(&id);
             return;
         }
-        self.sync_preferred_visibility(&id, visible, desired_visible);
+        self.sync_panel_preferences(&id, visible, (desired_visible, desired_output));
         if changes.config || changes.theme {
             self.resize_subscriber(id, output_size, popout_owner);
         }
     }
 
-    fn sync_preferred_visibility(&mut self, id: &str, current: bool, desired: Option<bool>) {
-        if let Some(vis) = desired
-            && vis != current
-        {
-            self.set_panel_visibility(id, vis);
+    fn sync_panel_preferences(
+        &mut self,
+        id: &str,
+        current: bool,
+        prefs: (Option<bool>, Option<String>),
+    ) {
+        let (desired_visible, desired_output) = prefs;
+        let unpin_osd = id == crate::surface::OSD_HUD_SURFACE_ID
+            && desired_output.is_none()
+            && self
+                .panels
+                .get(id)
+                .is_some_and(|p| p.output_global_name.is_some());
+        if desired_visible.is_some_and(|vis| vis != current) || unpin_osd {
+            let next_vis = desired_visible.or(Some(current));
+            let _ = self.apply_panel_output_and_visibility(id, next_vis, desired_output);
         }
     }
 

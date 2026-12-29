@@ -17,6 +17,7 @@ use crate::host::{
 mod config_guard;
 mod diagnostics;
 mod display;
+mod display_identify;
 mod display_rollback;
 mod hardware;
 mod layouts;

@@ -201,9 +201,11 @@ impl<T: HostTransport> HostRuntime<T> {
             return Err(format!("unknown shell panel `{panel_id}`"));
         };
         let mut desired_visible = None;
+        let mut desired_output = None;
         let called = guard_panel_call(panel_id, "on_command", || {
             let res = panel.driver.on_command(action, args, &self.dispatcher);
             desired_visible = panel.driver.preferred_visibility();
+            desired_output = panel.driver.preferred_output_name();
             res
         });
         let Some(res) = called else {
@@ -212,8 +214,11 @@ impl<T: HostTransport> HostRuntime<T> {
                 "panel `{panel_id}` panicked while handling command `{action}`"
             ));
         };
-        if let Some(vis) = desired_visible {
-            self.set_panel_visibility(panel_id, vis);
+        if res.is_ok()
+            && let Err(err) =
+                self.apply_panel_output_and_visibility(panel_id, desired_visible, desired_output)
+        {
+            return Err(err);
         }
         res
     }

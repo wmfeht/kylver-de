@@ -8,6 +8,9 @@ use super::sync::DomainTrackers;
 pub const NIGHT_LIGHT_MIN_K: u32 = 1700;
 pub const NIGHT_LIGHT_MAX_K: u32 = 6500;
 pub const EXIT_ANIMATION_MS: u64 = 180;
+pub const IDENTIFY_DEFAULT_TIMEOUT_MS: u32 = 4_000;
+const IDENTIFY_MIN_TIMEOUT_MS: u32 = 500;
+const IDENTIFY_MAX_TIMEOUT_MS: u32 = 10_000;
 const MAX_PAYLOAD_TIMEOUT_MS: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,6 +124,63 @@ pub enum OsdPhase {
     Exiting {
         done_at_ms: u64,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsdIdentify {
+    pub number: u32,
+    pub label: String,
+    pub output: String,
+    pub detail: Option<String>,
+}
+
+impl OsdIdentify {
+    pub fn from_json(raw: &Value) -> Result<(Self, Option<u32>), String> {
+        let map = raw
+            .as_object()
+            .ok_or_else(|| "identify payload must be a JSON object".to_owned())?;
+        let output = opt_nonempty_str(map.get("output"))
+            .ok_or_else(|| "identify payload missing non-empty `output`".to_owned())?;
+        let number = map
+            .get("number")
+            .and_then(parse_f64)
+            .filter(|n| *n >= 1.0 && *n <= f64::from(u32::MAX))
+            .map(|n| n.round() as u32)
+            .ok_or_else(|| "identify payload missing valid `number` (>= 1)".to_owned())?;
+        let label = opt_nonempty_str(map.get("label")).unwrap_or_else(|| output.clone());
+        let detail = opt_nonempty_str(map.get("detail"));
+        let timeout_ms = map
+            .get("timeout_ms")
+            .or_else(|| map.get("duration"))
+            .and_then(parse_timeout_ms);
+        Ok((
+            Self {
+                number,
+                label,
+                output,
+                detail,
+            },
+            timeout_ms,
+        ))
+    }
+
+    #[must_use]
+    pub fn display_summary(&self) -> String {
+        format!(
+            "{} \u{00B7} {} \u{00B7} {}",
+            self.number, self.label, self.output
+        )
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "number": self.number,
+            "label": self.label,
+            "output": self.output,
+            "detail": self.detail,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -252,6 +312,14 @@ pub enum OsdAction<'a> {
         default_icon: Option<&'a str>,
         now_ms: u64,
     },
+    Identify {
+        identify: OsdIdentify,
+        timeout_ms: Option<u32>,
+        now_ms: u64,
+    },
+    ClearIdentify {
+        now_ms: u64,
+    },
     Hide {
         now_ms: u64,
         reduce_motion: bool,
@@ -277,6 +345,7 @@ pub struct OsdState {
     pub muted: bool,
     pub timeout_ms: u32,
     pub output: Option<String>,
+    pub identify: Option<OsdIdentify>,
     pub(super) trackers: DomainTrackers,
 }
 
@@ -296,6 +365,7 @@ impl Default for OsdState {
             muted: false,
             timeout_ms: OsdConfig::default().timeout_ms,
             output: None,
+            identify: None,
             trackers: DomainTrackers::default(),
         }
     }
@@ -347,6 +417,12 @@ impl OsdState {
                 default_icon,
                 now_ms,
             } => self.emit_payload(payload, default_icon.unwrap_or("volume"), now_ms),
+            OsdAction::Identify {
+                identify,
+                timeout_ms,
+                now_ms,
+            } => self.emit_identify(identify, timeout_ms, now_ms),
+            OsdAction::ClearIdentify { .. } => self.clear_identify(),
             OsdAction::Hide {
                 now_ms,
                 reduce_motion,
@@ -376,7 +452,59 @@ impl OsdState {
             "muted": self.muted,
             "timeout_ms": self.timeout_ms,
             "output": self.output,
+            "identify": self.identify.as_ref().map(OsdIdentify::to_json),
         })
+    }
+
+    fn emit_identify(
+        &mut self,
+        identify: OsdIdentify,
+        timeout_ms: Option<u32>,
+        now_ms: u64,
+    ) -> Vec<OsdEffect> {
+        let was_visible = self.is_visible();
+        let resolved_timeout = timeout_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or(IDENTIFY_DEFAULT_TIMEOUT_MS)
+            .clamp(IDENTIFY_MIN_TIMEOUT_MS, IDENTIFY_MAX_TIMEOUT_MS);
+        let dismiss_at_ms = now_ms.saturating_add(u64::from(resolved_timeout));
+
+        self.icon = OsdIcon::Display;
+        self.icon_key = OsdIcon::Display.as_key().to_owned();
+        self.custom_glyph = None;
+        self.label = identify.display_summary();
+        self.has_progress = false;
+        self.percent = 0;
+        self.progress_text.clear();
+        self.muted = false;
+        self.timeout_ms = resolved_timeout;
+        self.output = Some(identify.output.clone());
+        self.identify = Some(identify);
+        self.phase = OsdPhase::Showing {
+            dismiss_at_ms: Some(dismiss_at_ms),
+        };
+
+        let mut effects = Vec::new();
+        if !was_visible {
+            effects.push(OsdEffect::VisibilityChanged(true));
+        }
+        effects.push(OsdEffect::ScheduleTick);
+        effects
+    }
+
+    fn clear_identify(&mut self) -> Vec<OsdEffect> {
+        if self.identify.is_none() {
+            return Vec::new();
+        }
+        self.identify = None;
+        self.output = None;
+        let was_visible = self.is_visible();
+        self.phase = OsdPhase::Hidden;
+        if was_visible {
+            vec![OsdEffect::VisibilityChanged(false)]
+        } else {
+            Vec::new()
+        }
     }
 
     pub(super) fn emit_payload(
@@ -410,6 +538,7 @@ impl OsdState {
         self.muted = muted;
         self.timeout_ms = timeout_ms;
         self.output = payload.output;
+        self.identify = None;
         self.phase = OsdPhase::Showing { dismiss_at_ms };
 
         let mut effects = Vec::new();
@@ -433,6 +562,8 @@ impl OsdState {
             }
             OsdPhase::Showing { .. } | OsdPhase::Exiting { .. } => {
                 self.phase = OsdPhase::Hidden;
+                self.identify = None;
+                self.output = None;
                 vec![OsdEffect::VisibilityChanged(false)]
             }
         }
@@ -446,6 +577,8 @@ impl OsdState {
             } if now_ms >= deadline => self.hide(now_ms),
             OsdPhase::Exiting { done_at_ms } if now_ms >= done_at_ms => {
                 self.phase = OsdPhase::Hidden;
+                self.identify = None;
+                self.output = None;
                 vec![OsdEffect::VisibilityChanged(false)]
             }
             OsdPhase::Showing { .. } | OsdPhase::Exiting { .. } => Vec::new(),

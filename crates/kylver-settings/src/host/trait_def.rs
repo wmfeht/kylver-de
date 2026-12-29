@@ -273,6 +273,13 @@ settings_host! {
         fn confirm_monitor(&self, name: &str) -> Result<OutputSummary, String>;
 
         fn revert_monitor(&self, name: &str) -> Result<OutputSummary, String>;
+
+        fn show_display_identify(
+            &self,
+            request: &super::DisplayIdentifyRequest,
+        ) -> Result<(), String>;
+
+        fn clear_display_identify(&self) -> Result<(), String>;
     }
 
     hdr {

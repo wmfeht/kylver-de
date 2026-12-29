@@ -111,6 +111,37 @@ pub(in crate::host) fn revert_monitor(
     })
 }
 
+pub(in crate::host) fn show_display_identify(
+    host: &LiveSettingsHost,
+    request: &crate::host::DisplayIdentifyRequest,
+) -> HostResult {
+    let payload = serde_json::json!({
+        "number": request.number,
+        "label": request.label,
+        "output": request.output,
+        "detail": request.detail,
+    });
+    match host.send_ipc(&ControlRequest::ShellDispatch {
+        target: "osd".to_owned(),
+        action: "identify".to_owned(),
+        args: vec![payload.to_string()],
+    })? {
+        ControlResponse::Ok { .. } => Ok(()),
+        ControlResponse::Err { message } => Err(message),
+    }
+}
+
+pub(in crate::host) fn clear_display_identify(host: &LiveSettingsHost) -> HostResult {
+    match host.send_ipc(&ControlRequest::ShellDispatch {
+        target: "osd".to_owned(),
+        action: "identify-clear".to_owned(),
+        args: Vec::new(),
+    })? {
+        ControlResponse::Ok { .. } => Ok(()),
+        ControlResponse::Err { message } => Err(message),
+    }
+}
+
 pub(in crate::host) fn make_brightness_dispatcher(
     socket_path: PathBuf,
     isolated_paths: bool,

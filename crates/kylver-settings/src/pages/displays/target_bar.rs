@@ -155,15 +155,13 @@ fn mirror_target_name(output: &OutputSummary) -> Option<&str> {
 
 fn identify_banner(look: &KylverLook, selected: &OutputSummary, identity: &DisplayIdentity) -> El {
     let c = &look.kit.c;
-    let serial_note = if selected.serial.trim().is_empty() {
+    let serial = selected.serial.trim();
+    let serial_note = if serial.is_empty() || identity.name.contains(serial) {
         String::new()
     } else {
-        format!(" \u{00B7} S/N {}", selected.serial.trim())
+        format!(" \u{00B7} S/N {serial}")
     };
-    let msg = format!(
-        "Identifying {}{serial_note}. Highlighted inside Settings; compositor screen overlays are not yet available.",
-        identity.full_label
-    );
+    let msg = format!("Showing {}{serial_note} on screen.", identity.full_label);
     row()
         .key("displays-identify-banner")
         .role("status")

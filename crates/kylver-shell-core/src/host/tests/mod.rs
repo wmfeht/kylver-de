@@ -58,6 +58,7 @@ struct MockRecords {
     keyboard_modes: Vec<(String, KeyboardMode)>,
     protections: Vec<(String, bool)>,
     legacy_manager: bool,
+    fail_next_create_panel: bool,
     visibilities: Vec<(String, bool)>,
     panel_events: Vec<(String, String)>,
     input_regions: Vec<RecordedInputRegion>,
@@ -246,6 +247,15 @@ impl HostTransport for MockHostTransport {
             ..
         }: PanelRequest,
     ) -> Result<Box<dyn PanelTransport>, WaylandClientError> {
+        {
+            let mut rec = self.records.lock().expect("records lock");
+            if rec.fail_next_create_panel {
+                rec.fail_next_create_panel = false;
+                return Err(WaylandClientError::MissingGlobal {
+                    global: "wl_output",
+                });
+            }
+        }
         let key = SurfaceKey::Mock(self.next_surface_id);
         self.next_surface_id += 1;
         self.surface_to_panel.insert(key.clone(), panel_id.clone());
@@ -623,6 +633,7 @@ mod hardware;
 mod hdr;
 mod history;
 mod launch_recovery;
+mod osd_outputs;
 mod overview_launch;
 mod stash_resume;
 mod tooltip_outputs;
