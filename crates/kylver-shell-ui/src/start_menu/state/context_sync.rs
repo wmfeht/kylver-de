@@ -41,7 +41,10 @@ impl StartMenuState {
 
     #[must_use]
     pub fn from_snapshot(snapshot: &ShellSnapshot) -> Self {
-        let look = crate::look_from_snapshot(snapshot);
+        let look = crate::look_from_snapshot_with_transparency(
+            snapshot,
+            snapshot.config.launcher.transparency,
+        );
         let mut state = Self::new(
             look,
             (*snapshot.launcher).clone(),
@@ -113,10 +116,12 @@ impl StartMenuState {
         initial: bool,
         tx: Option<&mut Tx>,
     ) -> bool {
-        let next_look = crate::look_from_snapshot(snap);
+        let next_look =
+            crate::look_from_snapshot_with_transparency(snap, snap.config.launcher.transparency);
         let sync_fonts = initial || self.look.families != next_look.families;
         let mut changed = next_look.scrollbar_hover_width != self.look.scrollbar_hover_width
-            || next_look.decoration != self.look.decoration;
+            || next_look.decoration != self.look.decoration
+            || next_look.transparency != self.look.transparency;
         self.look = next_look;
         self.active_theme_name = active_theme_slug_from_snapshot(snap);
         let next_top_inset = compute_bar_top_inset(snap);
@@ -311,4 +316,30 @@ fn active_theme_slug_from_snapshot(snap: &ShellSnapshot) -> String {
     } else {
         snap.theme.tokens.name.clone()
     }
+}
+
+pub(crate) fn strip_look_transparency(
+    mut look: kylver_kit::look::KylverLook,
+) -> kylver_kit::look::KylverLook {
+    if !look.transparency.enabled {
+        return look;
+    }
+    look.transparency = kylver_kit::look::Transparency::disabled();
+    let p = &mut look.kit.c;
+    for slot in [
+        &mut p.page,
+        &mut p.bg_base,
+        &mut p.bg_deep,
+        &mut p.surface_raised,
+        &mut p.surface_raised_base,
+        &mut p.surface_weak,
+        &mut p.layer_01,
+        &mut p.layer_02,
+        &mut p.layer_03,
+        &mut p.layer_04,
+    ] {
+        slot.a = 1.0;
+    }
+    look.fill.tile.a = 0.72;
+    look
 }

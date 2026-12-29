@@ -24,12 +24,26 @@ pub mod wallpaper_picker;
 pub(crate) fn look_from_snapshot(
     snapshot: &kylver_services::ShellSnapshot,
 ) -> kylver_kit::look::KylverLook {
+    look_from_snapshot_with_transparency(snapshot, true)
+}
+
+pub(crate) fn look_from_snapshot_with_transparency(
+    snapshot: &kylver_services::ShellSnapshot,
+    allow_transparency: bool,
+) -> kylver_kit::look::KylverLook {
     let hover_width = snapshot
         .config
         .scrollbars
         .expand_on_hover
         .then_some(snapshot.config.scrollbars.hover_width as f32);
-    let tokens = &snapshot.theme.tokens;
+    let mut overridden;
+    let tokens = if allow_transparency {
+        &snapshot.theme.tokens
+    } else {
+        overridden = snapshot.theme.tokens.clone();
+        overridden.transparency.enabled = Some(false);
+        &overridden
+    };
     let look =
         kylver_kit::look::KylverLook::from_tokens(tokens).with_scrollbar_hover_width(hover_width);
     if tokens.effects.bar_decoration_effects || tokens.effects.shell_inherit_decorations {

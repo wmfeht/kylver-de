@@ -7,7 +7,7 @@ use rune::{El, Tx, col, row, text};
 use super::stepper::{StepperSpec, joined_stepper};
 use super::{
     AUTO_INSET_META, CUSTOM_INSET_MAX_PX, CUSTOM_INSET_META, MENU_DIM_META, OPEN_WINDOWS_META,
-    RECENT_FILES_META,
+    RECENT_FILES_META, TRANSPARENCY_META,
 };
 use crate::controls::{
     Range, focus_parent_if_collapsed, group_card, option_row, row_desc_font, row_title_font,
@@ -30,7 +30,12 @@ pub(super) fn search_results_section(
     let cfg = &state.shell_config.launcher;
 
     if OPEN_WINDOWS_META.matches(query) {
-        rows.push(Some(open_windows_row(look, cfg.show_open_windows)));
+        rows.push(Some(switch_row(
+            look,
+            OPEN_WINDOWS_META.row_spec(),
+            cfg.show_open_windows,
+            |s, on, _| s.update_shell_config(|shell| shell.launcher.show_open_windows = on),
+        )));
     }
     if RECENT_FILES_META.matches(query) {
         rows.push(Some(recent_files_row(look, cfg.max_recent)));
@@ -59,6 +64,14 @@ pub(super) fn layout_section(
     if MENU_DIM_META.matches(query) {
         rows.push(Some(menu_dimming_row(state)));
     }
+    if TRANSPARENCY_META.matches(query) {
+        rows.push(Some(switch_row(
+            look,
+            TRANSPARENCY_META.row_spec(),
+            cfg.transparency,
+            |s, on, _| s.update_shell_config(|shell| shell.launcher.transparency = on),
+        )));
+    }
     group_card(look, rows)
 }
 
@@ -76,17 +89,6 @@ fn menu_dimming_row(state: &SettingsState) -> El {
         apply_menu_backdrop_dim,
     );
     option_row(look, MENU_DIM_META.row_spec(), slider)
-}
-
-fn open_windows_row(look: &KylverLook, show_open_windows: bool) -> El {
-    switch_row(
-        look,
-        OPEN_WINDOWS_META.row_spec(),
-        show_open_windows,
-        |s, on, _| {
-            s.update_shell_config(|shell| shell.launcher.show_open_windows = on);
-        },
-    )
 }
 
 fn recent_files_row(look: &KylverLook, max_recent: usize) -> El {

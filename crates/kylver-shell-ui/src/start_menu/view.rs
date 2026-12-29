@@ -101,10 +101,14 @@ pub(crate) fn muted_pill_fill(look: &KylverLook) -> Color {
     surface_fill(look, look.fill.muted, look.bg_elevated, 0.55)
 }
 
+pub(crate) fn startmenu_help_fill(look: &KylverLook) -> Color {
+    look.transparency.panel_fill(look.bg_elevated)
+}
+
 #[must_use]
 pub(crate) fn startmenu_help_look(look: &KylverLook) -> HelpLook {
     let kit = &look.kit;
-    let fill = look.transparency.panel_fill(look.bg_elevated);
+    let fill = startmenu_help_fill(look);
     let border = look.transparency.frosted_border(look.border_base);
     TooltipStyle::from_kit(kit, TooltipAppearance::Compact)
         .fill(fill)
@@ -124,7 +128,13 @@ pub(crate) fn omacast_footer_fill(look: &KylverLook) -> Color {
 
 pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     state.mark_frame_rendered();
-    let look = &state.look;
+    let opaque_look;
+    let look = if state.config.transparency || !state.look.transparency.enabled {
+        &state.look
+    } else {
+        opaque_look = crate::start_menu::state::strip_look_transparency(state.look.clone());
+        &opaque_look
+    };
     let viewport_w = state.viewport_width();
     let viewport_h = state.viewport_height();
     let compact = is_compact_width(viewport_w);
@@ -169,14 +179,28 @@ pub fn view(state: &StartMenuState, cx: &mut Cx<StartMenuState>) -> El {
     root(wrapped, layer)
 }
 
+fn should_use_snapshot_look(state: &StartMenuState, ctx: &SurfaceContext) -> bool {
+    if ctx.snapshot.theme.revision > 0 || ctx.snapshot.decoration.revision > 0 {
+        return true;
+    }
+    let next_transparency = ctx.snapshot.config.launcher.transparency;
+    if next_transparency != state.config.transparency {
+        return true;
+    }
+    !next_transparency && state.look.transparency.enabled
+}
+
 pub fn component_view(
     state: &StartMenuState,
     ctx: &SurfaceContext,
     cx: &mut Cx<ComponentHost>,
 ) -> El {
     state.mark_frame_rendered();
-    let dynamic_look = crate::look_from_snapshot(&ctx.snapshot);
-    let look = if ctx.snapshot.theme.revision > 0 || ctx.snapshot.decoration.revision > 0 {
+    let dynamic_look = crate::look_from_snapshot_with_transparency(
+        &ctx.snapshot,
+        ctx.snapshot.config.launcher.transparency,
+    );
+    let look = if should_use_snapshot_look(state, ctx) {
         &dynamic_look
     } else {
         &state.look
