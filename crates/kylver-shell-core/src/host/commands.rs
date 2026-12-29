@@ -10,7 +10,8 @@ use crate::surface::{ShellAction, ShellDispatcher};
 use super::panels::{guard_panel_call, panic_payload_message};
 use super::transport::HostTransport;
 use super::{
-    CommandResult, CommandRoute, DeferredShellReply, HostRuntime, POLKIT_MODAL_EXTENSION_ID,
+    CommandResult, CommandRoute, DIAGNOSTICS_SHELL_COMMAND_ACTION,
+    DIAGNOSTICS_SHELL_COMMAND_TARGET, DeferredShellReply, HostRuntime, POLKIT_MODAL_EXTENSION_ID,
     PORTAL_PICKER_MODAL_EXTENSION_ID, SYNC_SHELL_COMMAND_ACTION, SYNC_SHELL_COMMAND_TARGET,
 };
 
@@ -68,6 +69,10 @@ impl<T: HostTransport> HostRuntime<T> {
         let CommandRoute { target, action, .. } = route;
         if target == SYNC_SHELL_COMMAND_TARGET {
             self.dispatch_sync_shell_command(route, args_json);
+            return;
+        }
+        if target == DIAGNOSTICS_SHELL_COMMAND_TARGET {
+            self.dispatch_diagnostics_shell_command(route);
             return;
         }
 
@@ -286,6 +291,50 @@ impl<T: HostTransport> HostRuntime<T> {
             .sync()
             .handle_ipc_command(&cmd, &inputs)
             .map_err(|err| err.to_string());
+        self.finish_shell_command_reply(route, result);
+    }
+
+    fn dispatch_diagnostics_shell_command(&self, route: CommandRoute<'_>) {
+        let CommandRoute { seq, action, .. } = route;
+        if action != DIAGNOSTICS_SHELL_COMMAND_ACTION {
+            self.finish_shell_command_reply(
+                route,
+                Err(format!("unknown diagnostics command action `{action}`")),
+            );
+            return;
+        }
+        let mut opts = kylver_services::diagnostics::DiagnosticsOptions::from_env()
+            .with_polkit_registered(self.hub.polkit().snapshot().registered)
+            .with_shell_state(true, Some("connected".to_owned()));
+        opts.xwayland_display = self.displays().xwayland_display;
+
+        if let Some(reply_tx) = self.sync_reply_tx.clone() {
+            let handle = self.hub.runtime_handle();
+            drop(handle.spawn(async move {
+                let report = kylver_services::diagnostics::run_diagnostics_async(opts).await;
+                if seq == 0 {
+                    return;
+                }
+                let result = serde_json::to_value(&report)
+                    .map_err(|err| format!("failed to serialize diagnostics report: {err}"));
+                let (ok, payload) = encode_shell_command_reply(result);
+                if reply_tx
+                    .send(DeferredShellReply { seq, ok, payload })
+                    .is_err()
+                {
+                    tracing::debug!(
+                        target: super::LOG_TARGET,
+                        seq,
+                        "dropping deferred diagnostics shell_reply because shell event loop shut down"
+                    );
+                }
+            }));
+            return;
+        }
+
+        let report = kylver_services::diagnostics::run_diagnostics(opts);
+        let result = serde_json::to_value(&report)
+            .map_err(|err| format!("failed to serialize diagnostics report: {err}"));
         self.finish_shell_command_reply(route, result);
     }
 }

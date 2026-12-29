@@ -218,6 +218,8 @@ settings_host! {
 
         fn diagnostics(&self) -> SettingsDiagnostics;
 
+        fn run_system_diagnostics(&self) -> kylver_protocol::ipc::DiagnosticReport;
+
         fn reload_all_report(&self) -> ReloadAllReport;
 
         fn reload_all(&self) -> Result<(), String>;

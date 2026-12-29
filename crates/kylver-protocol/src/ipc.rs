@@ -17,10 +17,16 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod broker;
+mod diagnostics;
 mod gpu;
 mod hdr;
 mod listener;
 mod rules;
+
+pub use self::diagnostics::{
+    DiagnosticCheck, DiagnosticCounts, DiagnosticReport, DiagnosticRequirement,
+    DiagnosticRunOutcome, DiagnosticStatus, RedactionContext, sanitize_diagnostic_text,
+};
 
 pub use self::gpu::{
     GpuDeviceClass, GpuRole, GpuSummary, build_gpu_offload_env, pci_bus_id_to_dri_prime,
@@ -1182,6 +1188,7 @@ pub enum ControlRequest {
     Sync {
         command: SyncCommand,
     },
+    Diagnostics,
     Hdr {
         command: HdrCommand,
     },
@@ -1949,9 +1956,9 @@ pub fn is_long_running_bluetooth_dispatch(target: &str, action: &str) -> bool {
 
 fn request_read_timeout(request: &ControlRequest) -> Duration {
     match request {
-        ControlRequest::Sync { .. } | ControlRequest::ShellRestart { wait: true } => {
-            SYNC_IO_TIMEOUT
-        }
+        ControlRequest::Sync { .. }
+        | ControlRequest::Diagnostics
+        | ControlRequest::ShellRestart { wait: true } => SYNC_IO_TIMEOUT,
         ControlRequest::ShellDispatch { target, action, .. }
             if is_long_running_bluetooth_dispatch(target, action) =>
         {

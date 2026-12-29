@@ -209,6 +209,21 @@ pub(in crate::host) fn diagnostics(host: &LiveSettingsHost) -> SettingsDiagnosti
     }
 }
 
+pub(in crate::host) fn run_system_diagnostics(
+    host: &LiveSettingsHost,
+) -> kylver_protocol::ipc::DiagnosticReport {
+    if let Ok(ControlResponse::Ok {
+        data: Some(data), ..
+    }) = send_request(&host.socket_path, &ControlRequest::Diagnostics)
+        && let Ok(report) = serde_json::from_value::<kylver_protocol::ipc::DiagnosticReport>(data)
+    {
+        return report;
+    }
+    kylver_services::diagnostics::run_diagnostics(
+        kylver_services::diagnostics::DiagnosticsOptions::from_env(),
+    )
+}
+
 pub(in crate::host) fn reload_all_report(host: &LiveSettingsHost) -> ReloadAllReport {
     let compositor = combine_reload_statuses(
         combine_reload_statuses(

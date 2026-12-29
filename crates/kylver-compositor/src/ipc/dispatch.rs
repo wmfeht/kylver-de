@@ -95,6 +95,7 @@ fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> Dispat
         Dpms { action, output } => session::dpms(state, action, output),
         Input { command } => input_commands::handle(state, command),
         Sync { command } => return shell::sync(state, command),
+        Diagnostics => return shell::diagnostics(state),
         Hdr { command } => monitors::hdr(state, command),
         Rules { command } => rules::handle(state, command),
         SetGpuConfig(config) => monitors::set_gpu_config(state, config),

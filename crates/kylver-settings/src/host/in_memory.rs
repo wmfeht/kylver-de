@@ -42,6 +42,12 @@ pub(super) mod sync;
 pub(super) mod themes;
 
 #[derive(Clone, Debug, Default)]
+pub(super) struct DiagnosticsMockState {
+    run_calls: u32,
+    report_override: Option<kylver_protocol::ipc::DiagnosticReport>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct NetworkMockState {
     scans: u32,
     connect_calls: Vec<(String, Option<String>, bool)>,
@@ -153,6 +159,7 @@ struct InMemoryInner {
 
 pub struct InMemorySettingsHost {
     inner: Mutex<InMemoryInner>,
+    diagnostics_mock: Mutex<DiagnosticsMockState>,
 }
 
 impl Default for InMemorySettingsHost {
@@ -166,6 +173,7 @@ impl InMemorySettingsHost {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(fixtures::initial_state()),
+            diagnostics_mock: Mutex::new(DiagnosticsMockState::default()),
         }
     }
 
@@ -568,6 +576,24 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn routing_devices_muted_fixture() -> PipeWireSnapshot {
         fixtures::audio::routing_devices_muted_fixture()
+    }
+
+    pub(super) fn lock_diagnostics(&self) -> std::sync::MutexGuard<'_, DiagnosticsMockState> {
+        self.diagnostics_mock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_diagnostics_report_override(
+        &self,
+        report: Option<kylver_protocol::ipc::DiagnosticReport>,
+    ) {
+        self.lock_diagnostics().report_override = report;
+    }
+
+    #[must_use]
+    pub fn diagnostics_run_calls(&self) -> u32 {
+        self.lock_diagnostics().run_calls
     }
 }
 
