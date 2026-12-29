@@ -406,6 +406,10 @@ settings_host! {
         fn audio_set_stream_muted(&self, id: u32, muted: bool) -> Result<(), String>
             => set_muted(AudioTarget::Stream(id), muted);
 
+        fn take_audio_volume_errors(&self) -> Vec<(AudioTarget, String)>;
+
+        fn is_audio_volume_held(&self, target: AudioTarget) -> bool;
+
         fn audio_test_sound(&self) -> Result<(), String>;
 
         fn audio_test_sound_device(&self, id: u32) -> Result<(), String>;

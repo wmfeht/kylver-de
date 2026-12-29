@@ -4,10 +4,11 @@ use super::super::{
     DISABLED_OPACITY, card_surface, compact_font, control_border, icon_button, mix_srgb,
     panel_border,
 };
-use super::{EPSILON, KNOB, Range, SLIDER_WIDTH, SliderAction, SliderFieldState};
+use super::keyed_slider::KeyedSlider;
+use super::{EPSILON, KNOB, Range, SLIDER_WIDTH};
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
-use rune::{Cursor, Drag, El, Phase, Tx, el, row, text};
+use rune::{Cursor, El, Tx, el, row, text};
 use std::rc::Rc;
 
 const PLAIN_KNOB: f32 = 14.0;
@@ -227,93 +228,6 @@ fn slider_readout_el(look: &KylverLook, readout_text: String, style: SliderStyle
     }
 }
 
-struct KeyedSlider {
-    key: String,
-    unit: String,
-    range: Range,
-    clamped: f64,
-}
-
-impl KeyedSlider {
-    fn entry<'a>(&self, s: &'a mut SettingsState) -> &'a mut SliderFieldState {
-        s.slider_fields
-            .entry(self.key.clone())
-            .or_insert_with(|| SliderFieldState::new(self.clamped, self.range, self.unit.clone()))
-    }
-
-    fn update(&self, s: &mut SettingsState, action: SliderAction<'_>) -> Option<f64> {
-        let entry = self.entry(s);
-        if !entry.slider.dragging() {
-            entry.sync(self.clamped);
-        }
-        if !entry.slider.apply(action) {
-            return None;
-        }
-        let v = entry.slider.value();
-        entry.set_from_slider(v);
-        Some(v)
-    }
-
-    fn drag_commit(&self, s: &mut SettingsState, d: &Drag) -> Option<f64> {
-        let entry = self.entry(s);
-        if !entry.slider.dragging() {
-            entry.sync(self.clamped);
-        }
-        let start_val = entry.slider.grab_start();
-        let changed = entry.slider.apply(SliderAction::Drag(d, &[]));
-        let v = entry.slider.value();
-        if changed {
-            entry.set_from_slider(v);
-        }
-        if d.phase == Phase::Up && !d.cancelled() {
-            let start = start_val?;
-            ((v - start).abs() > EPSILON).then_some(v)
-        } else {
-            None
-        }
-    }
-
-    fn attach(
-        self,
-        slider: El,
-        commit_on_release: bool,
-        on_change: impl Fn(&mut SettingsState, f64, &mut Tx) + 'static,
-    ) -> El {
-        let layout = Rc::new(self);
-        let drag = Rc::clone(&layout);
-        let step = Rc::clone(&layout);
-        let limit = Rc::clone(&layout);
-        let on_change = Rc::new(on_change);
-        let on_drag_cb = Rc::clone(&on_change);
-        let on_step_cb = Rc::clone(&on_change);
-        let on_limit_cb = Rc::clone(&on_change);
-        slider
-            .on_layout(move |s: &mut SettingsState, rect| {
-                layout.entry(s).slider.set_width(rect[2]);
-            })
-            .on_drag(move |s: &mut SettingsState, d: &mut Drag, tx: &mut Tx| {
-                let next = if commit_on_release {
-                    drag.drag_commit(s, d)
-                } else {
-                    drag.update(s, SliderAction::Drag(d, &[]))
-                };
-                if let Some(v) = next {
-                    on_drag_cb(s, v, tx);
-                }
-            })
-            .on_step(move |s: &mut SettingsState, steps: i32, tx: &mut Tx| {
-                if let Some(v) = step.update(s, SliderAction::Step(steps)) {
-                    on_step_cb(s, v, tx);
-                }
-            })
-            .on_step_limit(move |s: &mut SettingsState, max: bool, tx: &mut Tx| {
-                if let Some(v) = limit.update(s, SliderAction::Limit(max)) {
-                    on_limit_cb(s, v, tx);
-                }
-            })
-    }
-}
-
 fn slider_track(slider: El, look: &KylverLook, frac: f32) -> El {
     let c = &look.kit.c;
     let knob = KNOB;
@@ -492,10 +406,11 @@ mod tests {
         assert_eq!(commits.len(), 1);
         assert!((commits[0] - live_val).abs() < EPSILON);
 
-        // Click on knob and release without moving -> no commit.
-        rt.pointer_move(88.0, 15.0);
-        rt.pointer_down(88.0, 15.0);
-        rt.pointer_up(88.0, 15.0);
+        // Click on the held knob position and release without moving -> no commit.
+        let knob_x = 8.0 + (live_val as f32 / 100.0) * (176.0 - 16.0);
+        rt.pointer_move(knob_x, 15.0);
+        rt.pointer_down(knob_x, 15.0);
+        rt.pointer_up(knob_x, 15.0);
         rt.frame(0.0);
         assert_eq!(recorded_commits().len(), 1);
 
@@ -510,12 +425,12 @@ mod tests {
         assert_eq!(commits.len(), 2);
         assert_eq!(commits[1], 100.0);
 
-        // Keyboard step commits immediately while focused on the slider.
-        rt.key(KeyEvent::from(Key::Right));
+        // Keyboard step commits immediately from the held value (not stale backend 50).
+        rt.key(KeyEvent::from(Key::Left));
         rt.frame(0.0);
         let commits = recorded_commits();
         assert_eq!(commits.len(), 3);
-        assert_eq!(commits[2], 51.0);
+        assert_eq!(commits[2], 99.0);
     }
 
     #[test]
@@ -539,5 +454,104 @@ mod tests {
         rt.pointer_up(140.0, 15.0);
         rt.frame(0.0);
         assert!(recorded_commits().is_empty());
+    }
+
+    fn test_live_view(s: &SettingsState, _: &mut Cx<SettingsState>) -> El {
+        crate::controls::keyed_plain_slider(
+            s,
+            &s.look,
+            crate::controls::PlainSliderSpec {
+                key: "test-live".to_owned(),
+                label: "Test Live".to_owned(),
+                value: 50.0,
+                range: Range::new(0.0, 100.0, 1.0),
+                unit: "%",
+                track_width: 176.0,
+                readout_width: 48.0,
+                gap: 8.0,
+                mark_value: Some(100.0),
+                backdrop: None,
+            },
+            |_state, val, _| {
+                TEST_COMMITS.with(|c| c.borrow_mut().push(val));
+            },
+        )
+    }
+
+    fn make_live_runtime() -> Runtime<SettingsState> {
+        TEST_COMMITS.with(|c| c.borrow_mut().clear());
+        let host = Arc::new(InMemorySettingsHost::default());
+        let state = SettingsState::new(host, SettingsPage::Audio);
+        let mut rt = Runtime::new(state, test_live_view, (320.0, 30.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn slider_a11y_value(rt: &Runtime<SettingsState>, label: &str) -> String {
+        rt.accessibility_tree()
+            .nodes
+            .into_iter()
+            .map(|(_, node)| node)
+            .find(|node| node.label() == Some(label))
+            .and_then(|node| node.value().map(str::to_owned))
+            .expect("slider a11y value")
+    }
+
+    #[test]
+    fn live_slider_updates_readout_immediately_coalesces_drag_and_commits_final_on_release() {
+        let mut rt = make_live_runtime();
+
+        // Grab knob near center (50%) and drag rapidly across multiple positions.
+        rt.pointer_move(88.0, 15.0);
+        rt.pointer_down(88.0, 15.0);
+        rt.frame(0.0);
+        rt.pointer_move(105.0, 15.0);
+        rt.pointer_move(122.0, 15.0);
+        rt.pointer_move(140.0, 15.0);
+        rt.pointer_move(158.0, 15.0);
+        rt.frame(0.0);
+
+        let live_val = rt
+            .state
+            .slider_fields
+            .get("test-live")
+            .expect("slider field state")
+            .slider
+            .value();
+        assert!(live_val > 85.0, "expected live_val > 85.0, got {live_val}");
+        assert_eq!(
+            slider_a11y_value(&rt, "Test Live"),
+            format!("{live_val:.0}%"),
+            "rendered readout must follow pointer immediately despite stale backend 50%"
+        );
+        // Burst moves inside debounce window must coalesce rather than firing per move.
+        let mid_commits = recorded_commits();
+        assert!(
+            mid_commits.len() <= 2,
+            "expected coalesced commits mid-drag, got {mid_commits:?}"
+        );
+        assert!(rt.state.has_pending_slider_commits());
+
+        // Release guarantees final commit immediately even before debounce elapses.
+        rt.pointer_up(158.0, 15.0);
+        rt.frame(0.0);
+        assert!(!rt.state.has_pending_slider_commits());
+        let commits = recorded_commits();
+        assert_eq!(commits.last().copied(), Some(live_val));
+
+        // Post-release stale backend value (50.0) remains suppressed on subsequent frames.
+        assert_eq!(
+            slider_a11y_value(&rt, "Test Live"),
+            format!("{live_val:.0}%"),
+            "stale backend snapshot must not snap readout back after release"
+        );
+        let prev_count = commits.len();
+
+        // Keyboard nudge commits immediately from the held value.
+        rt.key(KeyEvent::from(Key::Right));
+        rt.frame(0.0);
+        let commits = recorded_commits();
+        assert_eq!(commits.len(), prev_count + 1);
+        assert!((commits[prev_count] - (live_val + 1.0)).abs() < EPSILON);
     }
 }

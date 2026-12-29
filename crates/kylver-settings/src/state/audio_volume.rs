@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: MIT
+
+use std::time::Instant;
+
+use kylver_services::PipeWireSnapshot;
+use kylver_services::pipewire::{clamp_volume, volume_to_percent};
+
+use super::SettingsState;
+use crate::host::{AUDIO_VOLUME_HOLDOFF, AudioTarget};
+
+const MAX_RECENT_ECHOES: usize = 8;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AudioVolumeHold {
+    pub(crate) target: f64,
+    pub(crate) pre_write: Option<f64>,
+    pub(crate) recorded_at: Instant,
+    recent_percents: [u16; MAX_RECENT_ECHOES],
+    recent_len: usize,
+    recent_next: usize,
+}
+
+impl AudioVolumeHold {
+    fn new(target: f64, pre_write: Option<f64>, recorded_at: Instant) -> Self {
+        let mut hold = Self {
+            target,
+            pre_write,
+            recorded_at,
+            recent_percents: [0; MAX_RECENT_ECHOES],
+            recent_len: 0,
+            recent_next: 0,
+        };
+        hold.record_percent(volume_to_percent(target));
+        hold
+    }
+
+    fn record_percent(&mut self, pct: u16) {
+        if self.recent_percents[..self.recent_len].contains(&pct) {
+            return;
+        }
+        self.recent_percents[self.recent_next] = pct;
+        self.recent_next = (self.recent_next + 1) % MAX_RECENT_ECHOES;
+        if self.recent_len < MAX_RECENT_ECHOES {
+            self.recent_len += 1;
+        }
+    }
+
+    fn is_own_echo(&self, observed_pct: u16) -> bool {
+        self.recent_percents[..self.recent_len].contains(&observed_pct)
+    }
+
+    fn should_release(&self, observed: f64) -> bool {
+        let observed_pct = volume_to_percent(observed);
+        if observed_pct == volume_to_percent(self.target) {
+            return true;
+        }
+        if self.is_own_echo(observed_pct) {
+            return false;
+        }
+        self.pre_write
+            .is_some_and(|pre| observed_pct != volume_to_percent(pre))
+    }
+}
+
+fn find_audio_target_volume(audio: &PipeWireSnapshot, target: AudioTarget) -> Option<f64> {
+    match target {
+        AudioTarget::Device(id) => audio
+            .sinks
+            .iter()
+            .chain(&audio.sources)
+            .find(|d| d.id == id)
+            .map(|d| d.volume),
+        AudioTarget::Stream(id) => audio.streams.iter().find(|s| s.id == id).map(|s| s.volume),
+    }
+}
+
+fn write_audio_target_volume(audio: &mut PipeWireSnapshot, target: AudioTarget, volume: f64) {
+    let pct = volume_to_percent(volume);
+    match target {
+        AudioTarget::Device(id) => {
+            for device in audio.sinks.iter_mut().chain(&mut audio.sources) {
+                if device.id == id {
+                    device.volume = volume;
+                    device.volume_pct = pct;
+                }
+            }
+        }
+        AudioTarget::Stream(id) => {
+            if let Some(stream) = audio.streams.iter_mut().find(|s| s.id == id) {
+                stream.volume = volume;
+                stream.volume_pct = pct;
+            }
+        }
+    }
+}
+
+fn audio_slider_keys(target: AudioTarget) -> Vec<String> {
+    match target {
+        AudioTarget::Device(id) => vec![
+            format!("audio-output-volume-{id}"),
+            format!("audio-input-volume-{id}"),
+        ],
+        AudioTarget::Stream(id) => vec![format!("audio-stream-{id}-volume")],
+    }
+}
+
+impl SettingsState {
+    pub(crate) fn refresh_audio_snapshot(&mut self) {
+        let mut next = self.host.load_audio();
+        let _ = self.drain_async_audio_volume_errors();
+        self.apply_audio_volume_holds(&mut next, Instant::now());
+        self.audio = next;
+        self.reconcile_audio_routing();
+    }
+
+    pub(crate) fn poll_audio(&mut self) -> bool {
+        let mut next = self.host.load_audio();
+        let had_error = self.drain_async_audio_volume_errors();
+        self.apply_audio_volume_holds(&mut next, Instant::now());
+        let changed = next != self.audio;
+        if changed {
+            self.audio = next;
+        }
+        let pulse_expired = self.audio_routing.prune_expired_pulse(Instant::now());
+        let had_pending = !self.audio_routing.pending_moves.is_empty();
+        if changed || had_pending {
+            self.reconcile_audio_routing();
+        }
+        changed || had_error || pulse_expired || had_pending
+    }
+
+    pub(crate) fn audio_set_target_volume(&mut self, target: AudioTarget, volume: f64) {
+        let clamped = if volume.is_finite() {
+            clamp_volume(volume)
+        } else {
+            let err = match target {
+                AudioTarget::Device(_) => "Audio volume must be finite",
+                AudioTarget::Stream(_) => "Audio stream volume must be finite",
+            };
+            self.save_error = Some(err.to_owned());
+            self.clear_status_banner();
+            return;
+        };
+        let prev = find_audio_target_volume(&self.audio, target);
+        if prev.is_some() {
+            write_audio_target_volume(&mut self.audio, target, clamped);
+            self.upsert_audio_volume_hold(target, clamped, prev);
+        }
+        let result = match target {
+            AudioTarget::Device(id) => self.host.audio_set_volume(id, clamped),
+            AudioTarget::Stream(id) => self.host.audio_set_stream_volume(id, clamped),
+        };
+        match result {
+            Ok(()) => {
+                self.save_error = None;
+            }
+            Err(err) => {
+                tracing::warn!(?target, error = %err, "kylver-settings audio volume update failed");
+                self.clear_audio_volume_hold(target);
+                if let Some(old) = prev {
+                    write_audio_target_volume(&mut self.audio, target, old);
+                }
+                self.save_error = Some(err);
+                self.clear_status_banner();
+            }
+        }
+    }
+
+    fn clear_audio_volume_hold(&mut self, target: AudioTarget) {
+        self.hardware_ops
+            .slider_sync
+            .audio_volume_holds
+            .remove(&target);
+        for key in audio_slider_keys(target) {
+            self.hardware_ops.slider_sync.pending_commits.remove(&key);
+            if let Some(sf) = self.slider_fields.get_mut(&key) {
+                sf.clear_hold();
+            }
+        }
+    }
+
+    fn upsert_audio_volume_hold(
+        &mut self,
+        target: AudioTarget,
+        value: f64,
+        fallback_pre_write: Option<f64>,
+    ) {
+        let now = Instant::now();
+        let entry = self
+            .hardware_ops
+            .slider_sync
+            .audio_volume_holds
+            .entry(target)
+            .or_insert_with(|| AudioVolumeHold::new(value, fallback_pre_write, now));
+        entry.target = value;
+        entry.recorded_at = now;
+        entry.record_percent(volume_to_percent(value));
+    }
+
+    fn drain_async_audio_volume_errors(&mut self) -> bool {
+        let errors = self.host.take_audio_volume_errors();
+        if errors.is_empty() {
+            return false;
+        }
+        for (target, err) in errors {
+            if !self.host.is_audio_volume_held(target) {
+                self.clear_audio_volume_hold(target);
+            }
+            self.save_error = Some(err);
+            self.clear_status_banner();
+        }
+        true
+    }
+
+    fn apply_audio_volume_holds(&mut self, next: &mut PipeWireSnapshot, now: Instant) {
+        let host = &self.host;
+        self.hardware_ops
+            .slider_sync
+            .audio_volume_holds
+            .retain(|&target, hold| {
+                if now.saturating_duration_since(hold.recorded_at) >= AUDIO_VOLUME_HOLDOFF {
+                    return false;
+                }
+                let Some(observed) = find_audio_target_volume(next, target) else {
+                    return false;
+                };
+                let host_held = host.is_audio_volume_held(target);
+                if !host_held && hold.should_release(observed) {
+                    return false;
+                }
+                write_audio_target_volume(next, target, hold.target);
+                true
+            });
+    }
+}

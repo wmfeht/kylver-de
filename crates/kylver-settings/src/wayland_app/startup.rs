@@ -119,7 +119,8 @@ fn run_settings_loop(
 
 fn shutdown_window(mut data: LoopData, xdg_toplevel: xdg_toplevel::XdgToplevel) -> Result<()> {
     let mut runtime = data.runtime;
-    let _ = runtime.update_state(|state, _| {
+    let _ = runtime.update_state(|state, tx| {
+        state.flush_pending_slider_commits(tx);
         state.notify_calibration_window_closed();
         false
     });
@@ -338,7 +339,11 @@ fn register_sources(
                 data.tick_key_repeat();
                 data.poll_and_render();
                 data.sync_hardware_poll_timer();
-                let active = data.runtime.needs_frame() || data.held_key.is_some();
+                let active = data.runtime.needs_frame()
+                    || data.held_key.is_some()
+                    || data
+                        .runtime
+                        .inspect_state(|s| s.has_pending_slider_commits());
                 TimeoutAction::ToDuration(if active { ACTIVE_TICK } else { IDLE_POLL_TICK })
             },
         )

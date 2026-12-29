@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: MIT
 
+use std::time::Instant;
+
 use super::{EPSILON, Range};
 use crate::state::SettingsState;
 use rune::Tx;
 use rune::{Drag, Key, KeyEvent, Phase, TextEdit, WheelEvent};
 
+mod drag;
 mod input;
 mod keyed;
+mod keyed_slider;
 mod slider;
 
+pub(crate) use drag::{DragDispatch, DragEventInput, EffectiveValueQuery, SliderDragTracker};
 pub(super) use keyed::{KeyedNumber, SliderInput, SliderStyle};
 pub(super) use slider::slider_row;
 
@@ -65,12 +70,22 @@ impl<T> FieldBinding<T> {
 }
 
 impl FieldBinding<SliderFieldState> {
-    fn update(&self, s: &mut SettingsState, tx: &mut Tx, action: SliderAction<'_>) {
-        if (self.get_mut)(s).slider.apply(action) {
-            let v = (self.get)(s).slider.value();
-            (self.get_mut)(s).set_from_slider(v);
-            (self.on_change)(s, v, tx);
+    fn apply_discrete(
+        &self,
+        s: &mut SettingsState,
+        key: &str,
+        action: SliderAction<'_>,
+    ) -> Option<f64> {
+        s.hardware_ops.slider_sync.pending_commits.remove(key);
+        let pair = (self.get_mut)(s);
+        let backend_val = pair.slider.value();
+        if !pair.slider.apply(action) {
+            return None;
         }
+        let v = pair.slider.value();
+        pair.set_from_slider(v);
+        pair.drag.on_discrete_change(v, backend_val, Instant::now());
+        Some(v)
     }
 }
 
@@ -449,6 +464,7 @@ impl SliderState {
 pub struct SliderFieldState {
     pub slider: SliderState,
     pub field: NumberFieldState,
+    pub(crate) drag: SliderDragTracker,
 }
 
 impl SliderFieldState {
@@ -457,6 +473,7 @@ impl SliderFieldState {
         Self {
             slider: SliderState::new(value, range),
             field: NumberFieldState::new(value, range).suffix(suffix),
+            drag: SliderDragTracker::default(),
         }
     }
 
@@ -465,11 +482,33 @@ impl SliderFieldState {
         self.field.edit.focused
     }
 
+    #[must_use]
+    pub(crate) fn peek_effective_value(&self, backend_value: f64, now: Instant) -> f64 {
+        self.drag.peek_effective_value(EffectiveValueQuery {
+            dragging: self.slider.dragging(),
+            slider_value: self.slider.value(),
+            backend_value,
+            now,
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn is_drag_or_hold_active(&self, now: Instant) -> bool {
+        self.drag.is_active(self.slider.dragging(), now)
+    }
+
+    pub(crate) fn clear_hold(&mut self) {
+        self.drag.clear_hold();
+    }
+
     pub fn sync(&mut self, value: f64) {
-        if !self.slider.dragging() {
+        if !self
+            .drag
+            .should_suppress_sync(self.slider.dragging(), value, Instant::now())
+        {
             self.slider.set_value(value);
+            self.field.sync(value);
         }
-        self.field.sync(value);
     }
 
     pub fn set_from_slider(&mut self, value: f64) {
@@ -477,6 +516,8 @@ impl SliderFieldState {
     }
 
     pub fn set_from_field(&mut self, value: f64) {
+        let prev = self.slider.value();
         self.slider.set_value(value);
+        self.drag.on_discrete_change(value, prev, Instant::now());
     }
 }

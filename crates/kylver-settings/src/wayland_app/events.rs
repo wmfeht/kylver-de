@@ -151,7 +151,8 @@ impl LoopData {
             } => self.configure(width, height, activated),
             ScaleChanged(scale) => self.change_scale(scale),
             CloseRequested => {
-                let _ = self.runtime.update_state(|state, _| {
+                let _ = self.runtime.update_state(|state, tx| {
+                    state.flush_pending_slider_commits(tx);
                     state.notify_calibration_window_closed();
                     false
                 });

@@ -108,11 +108,49 @@ impl SettingsState {
             changed = true;
         }
 
+        changed |= self.poll_pending_slider_commits(now, tx);
+
         // Each commit may refresh subsequent controls. Always poll in UI order.
         changed |= self.poll_layout(tx);
         changed |= self.poll_transparency(tx);
         changed |= self.poll_effects(tx);
         changed
+    }
+
+    #[must_use]
+    pub(crate) fn has_pending_slider_commits(&self) -> bool {
+        !self.hardware_ops.slider_sync.pending_commits.is_empty()
+    }
+
+    pub(crate) fn poll_pending_slider_commits(&mut self, now: Instant, tx: &mut Tx) -> bool {
+        let due_keys: Vec<String> = self
+            .hardware_ops
+            .slider_sync
+            .pending_commits
+            .iter()
+            .filter(|(_, entry)| now >= entry.due_at)
+            .map(|(key, _)| key.clone())
+            .collect();
+        if due_keys.is_empty() {
+            return false;
+        }
+        for key in due_keys {
+            if let Some(entry) = self.hardware_ops.slider_sync.pending_commits.remove(&key) {
+                (entry.flush)(self, now, tx);
+            }
+        }
+        true
+    }
+
+    pub(crate) fn flush_pending_slider_commits(&mut self, tx: &mut Tx) {
+        if self.hardware_ops.slider_sync.pending_commits.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let pending = std::mem::take(&mut self.hardware_ops.slider_sync.pending_commits);
+        for (_, entry) in pending {
+            (entry.flush)(self, now, tx);
+        }
     }
 
     fn poll_field<F: BlurCommit>(
@@ -212,5 +250,46 @@ impl SettingsState {
             pages::bar::apply_bar_height_scale,
         );
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use rune::{Cx, Env, Runtime};
+
+    use crate::host::InMemorySettingsHost;
+    use crate::state::{PendingSliderCommit, SettingsPage, SettingsState};
+
+    #[test]
+    fn flush_pending_slider_commits_runs_deferred_callback_before_due_time() {
+        let host = Arc::new(InMemorySettingsHost::default());
+        let mut state = SettingsState::new(host, SettingsPage::Audio);
+        let flushed = Rc::new(Cell::new(false));
+        let flushed_cb = Rc::clone(&flushed);
+        state.hardware_ops.slider_sync.pending_commits.insert(
+            "audio-output-volume-41".to_owned(),
+            PendingSliderCommit {
+                due_at: Instant::now() + Duration::from_secs(10),
+                flush: Rc::new(move |_st, _now, _tx| flushed_cb.set(true)),
+            },
+        );
+        assert!(state.has_pending_slider_commits());
+
+        let mut rt = Runtime::new(
+            state,
+            |_: &SettingsState, _: &mut Cx<SettingsState>| rune::el(),
+            (100.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(|s, tx| {
+            s.flush_pending_slider_commits(tx);
+        });
+        assert!(flushed.get());
+        assert!(!rt.state.has_pending_slider_commits());
     }
 }
