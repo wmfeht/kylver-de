@@ -793,6 +793,13 @@ impl StageBSceneHost {
 
         let mut seen_ids = HashSet::new();
         let mut entries = collect_primary_sync_entries(state, viewport.active, &mut seen_ids);
+        let needs_primary_sync = state.decorations_dirty
+            || state.ssd_engine.theme_revision() != theme_rev
+            || entries.iter().any(|e| !state.ssd_engine.has_window(e.id));
+        if needs_primary_sync {
+            let snap = state.theme_store.snapshot();
+            state.sync_window_decorations_state(&snap);
+        }
         collect_secondary_output_entries(state, (tokens, theme_rev), &mut seen_ids, &mut entries);
 
         let build_ctx = WindowPlanBuildCtx {

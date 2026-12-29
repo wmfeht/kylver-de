@@ -159,6 +159,16 @@ impl SsdEngine {
         self.revision
     }
 
+    #[must_use]
+    pub const fn theme_revision(&self) -> u64 {
+        self.look_theme_revision
+    }
+
+    #[must_use]
+    pub fn has_window(&self, window_id: WindowId) -> bool {
+        self.animator.current(window_id).is_some()
+    }
+
     pub fn sync_theme(&mut self, tokens: &SemanticTokens, theme_revision: u64) {
         if self.look_theme_revision != theme_revision {
             self.look = KylverLook::from_tokens(tokens);

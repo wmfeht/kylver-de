@@ -60,6 +60,10 @@ pub(super) fn layouts() -> tempfile::TempDir {
 fn set_roundness(server: &mut Server, roundness: f32) {
     let _ = server.state.theme_store.apply_override(&ThemeOverride {
         roundness: Some(roundness),
+        motion: Some(kylver_tokens::MotionOverride {
+            animations_enabled: Some(false),
+            ..Default::default()
+        }),
         transparency: Some(kylver_tokens::TransparencyOverride {
             enabled: Some(true),
             ..Default::default()

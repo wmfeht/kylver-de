@@ -204,7 +204,7 @@ impl KylverState {
         );
     }
 
-    fn sync_window_decorations_state(&mut self, snap: &ThemeSnapshot) {
+    pub(crate) fn sync_window_decorations_state(&mut self, snap: &ThemeSnapshot) {
         #[cfg(test)]
         {
             self.decoration_sync_count += 1;
