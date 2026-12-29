@@ -11,7 +11,10 @@ use crate::state::{ActiveAudioWireDrag, AudioGraphGeometry, PendingAudioMove};
 
 use super::model::AppRoutingEntry;
 
-const BEZIER_STEPS: usize = 24;
+const CABLE_HANDLE_RATIO: f32 = 0.75;
+const MIN_BEZIER_STEPS: usize = 8;
+const MAX_BEZIER_STEPS: usize = 64;
+const BEZIER_TOLERANCE_PX: f32 = 0.25;
 const DASH_LEN: f32 = 7.0;
 const GAP_LEN: f32 = 5.0;
 const DOT_GRID_STEP: f32 = 18.0;
@@ -35,25 +38,39 @@ struct CableSpec {
     accent: bool,
 }
 
+#[derive(Clone, Copy)]
+struct CablePalette {
+    muted: Color,
+    accent: Color,
+    canvas_bg: Color,
+}
+
 pub(super) fn graph_background_and_cables(look: &KylverLook, scene: &CableScene<'_>) -> El {
     let cables = collect_cables(scene);
     let dot_color = look.kit.alpha(panel_border(look), 0.35);
-    let canvas_bg = scene.canvas_bg;
-    let muted_stroke =
-        readable_accent_ink(look, canvas_bg, Color::TRANSPARENT, look.kit.c.text_muted);
-    let accent_stroke = look.kit.c.bg_accent;
+    let palette = CablePalette {
+        muted: readable_accent_ink(
+            look,
+            scene.canvas_bg,
+            Color::TRANSPARENT,
+            look.kit.c.text_muted,
+        ),
+        accent: look.kit.c.bg_accent,
+        canvas_bg: scene.canvas_bg,
+    };
 
     canvas_with(move |size, _scale| {
         let mut shape = Shape::new();
         draw_dot_grid(&mut shape, size, dot_color);
         for cable in cables.iter().filter(|c| !c.selected) {
-            paint_cable(&mut shape, cable, muted_stroke, accent_stroke);
+            let pts = sample_cubic_cable(cable.from, cable.to);
+            paint_cable(&mut shape, cable, pts, palette);
         }
         for cable in cables.iter().filter(|c| c.selected) {
             let pts = sample_cubic_cable(cable.from, cable.to);
             // Background-colored gap under selected cables prevents crossings from looking like junctions.
-            shape = shape.stroke_with(pts, false, 7.0, LineCap::Round, canvas_bg);
-            paint_cable(&mut shape, cable, muted_stroke, accent_stroke);
+            shape = shape.stroke_with(pts.clone(), false, 7.0, LineCap::Round, palette.canvas_bg);
+            paint_cable(&mut shape, cable, pts, palette);
         }
         shape
     })
@@ -76,14 +93,13 @@ fn draw_dot_grid(shape: &mut Shape, size: [f32; 2], color: Color) {
     *shape = current;
 }
 
-fn paint_cable(shape: &mut Shape, cable: &CableSpec, muted: Color, accent: Color) {
+fn paint_cable(shape: &mut Shape, cable: &CableSpec, pts: Vec<[f32; 2]>, palette: CablePalette) {
     let color = if cable.accent || cable.selected {
-        accent
+        palette.accent
     } else {
-        muted
+        palette.muted
     };
     let width = if cable.selected { 2.8 } else { 1.75 };
-    let pts = sample_cubic_cable(cable.from, cable.to);
     let mut current = std::mem::take(shape);
     if cable.dashed {
         for seg in dash_polyline(&pts, DASH_LEN, GAP_LEN) {
@@ -208,15 +224,41 @@ fn orient_endpoints(
 }
 
 #[must_use]
-pub(super) fn sample_cubic_cable(from: [f32; 2], to: [f32; 2]) -> Vec<[f32; 2]> {
+pub(super) fn cable_handle_length(dx: f32) -> f32 {
+    dx.abs() * CABLE_HANDLE_RATIO
+}
+
+#[must_use]
+pub(super) fn cable_bezier_steps(from: [f32; 2], to: [f32; 2]) -> usize {
     let dx = (to[0] - from[0]).abs();
-    let handle = (dx * 0.45).clamp(24.0, 96.0);
+    let dy = (to[1] - from[1]).abs();
+    if dx < 1e-3 || dy < 1e-3 {
+        return 1;
+    }
+    let handle = cable_handle_length(dx);
+    // Wang's formula bounds uniform-t chord deviation within BEZIER_TOLERANCE_PX.
+    let d = hypot(3.0 * handle - dx, dy);
+    let steps = (0.75 * d / BEZIER_TOLERANCE_PX).sqrt().ceil();
+    if !steps.is_finite() {
+        return MIN_BEZIER_STEPS;
+    }
+    (steps as usize).clamp(MIN_BEZIER_STEPS, MAX_BEZIER_STEPS)
+}
+
+#[must_use]
+pub(super) fn sample_cubic_cable(from: [f32; 2], to: [f32; 2]) -> Vec<[f32; 2]> {
+    let steps = cable_bezier_steps(from, to);
+    if steps == 1 {
+        return vec![from, to];
+    }
+    let dx = (to[0] - from[0]).abs();
+    let handle = cable_handle_length(dx);
     let dir = if to[0] >= from[0] { 1.0 } else { -1.0 };
     let c1 = [from[0] + handle * dir, from[1]];
     let c2 = [to[0] - handle * dir, to[1]];
     let ctrl = [from, c1, c2, to];
-    (0..=BEZIER_STEPS)
-        .map(|i| eval_cubic(ctrl, i as f32 / BEZIER_STEPS as f32))
+    (0..=steps)
+        .map(|i| eval_cubic(ctrl, i as f32 / steps as f32))
         .collect()
 }
 
@@ -308,3 +350,6 @@ fn dash_polyline(pts: &[[f32; 2]], dash: f32, gap: f32) -> Vec<Vec<[f32; 2]>> {
 fn hypot(dx: f32, dy: f32) -> f32 {
     (dx * dx + dy * dy).sqrt()
 }
+
+#[cfg(test)]
+mod tests;

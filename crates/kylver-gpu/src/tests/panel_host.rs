@@ -332,3 +332,166 @@ fn memfd_panel_host_handle_gpu_reset_preserves_preferred_drm_node() {
         "handle_gpu_reset must preserve preferred_drm_node on the recreated context"
     );
 }
+
+fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y * width + x) * 4) as usize;
+    [rgba[idx], rgba[idx + 1], rgba[idx + 2], rgba[idx + 3]]
+}
+
+fn color_dist(a: [u8; 4], b: [u8; 4]) -> u32 {
+    (0..3).map(|i| u32::from(a[i].abs_diff(b[i]))).sum()
+}
+
+fn sample_cubic_xy(from: [f32; 2], to: [f32; 2], t: f32) -> [f32; 2] {
+    let dx = (to[0] - from[0]).abs();
+    let h = dx * 0.75;
+    let dir = if to[0] >= from[0] { 1.0 } else { -1.0 };
+    let c1 = [from[0] + h * dir, from[1]];
+    let c2 = [to[0] - h * dir, to[1]];
+    let u = 1.0 - t;
+    let x =
+        u * u * u * from[0] + 3.0 * u * u * t * c1[0] + 3.0 * u * t * t * c2[0] + t * t * t * to[0];
+    let y =
+        u * u * u * from[1] + 3.0 * u * u * t * c1[1] + 3.0 * u * t * t * c2[1] + t * t * t * to[1];
+    [x, y]
+}
+
+fn cable_canvas_view(_: &(), _: &mut rune::Cx<()>) -> rune::El {
+    use rune::{Color, LineCap, Shape, canvas_with};
+
+    let bg = Color {
+        r: 0.06,
+        g: 0.07,
+        b: 0.10,
+        a: 1.0,
+    };
+    let dot = Color {
+        r: 0.75,
+        g: 0.80,
+        b: 0.90,
+        a: 0.65,
+    };
+    let regular = Color {
+        r: 0.10,
+        g: 0.85,
+        b: 0.25,
+        a: 1.0,
+    };
+    let selected = Color {
+        r: 0.10,
+        g: 0.60,
+        b: 0.98,
+        a: 1.0,
+    };
+    let dashed = Color {
+        r: 0.98,
+        g: 0.65,
+        b: 0.10,
+        a: 1.0,
+    };
+
+    rune::el().w_full().h_full().fill(bg).child(
+        canvas_with(move |size, _| {
+            let mut shape = Shape::new();
+            for row in 1..((size[1] / 18.0).floor() as usize) {
+                for col in 1..((size[0] / 18.0).floor() as usize) {
+                    let x = col as f32 * 18.0;
+                    let y = row as f32 * 18.0;
+                    shape = shape.rounded_rect([x - 1.0, y - 1.0, 2.0, 2.0], 1.0, dot);
+                }
+            }
+            let reg_pts: Vec<_> = (0..=32)
+                .map(|i| sample_cubic_xy([20.0, 44.0], [300.0, 124.0], i as f32 / 32.0))
+                .collect();
+            shape = shape.stroke_with(reg_pts, false, 2.2, LineCap::Round, regular);
+            let sel_pts: Vec<_> = (0..=32)
+                .map(|i| sample_cubic_xy([20.0, 124.0], [300.0, 44.0], i as f32 / 32.0))
+                .collect();
+            shape = shape.stroke_with(sel_pts.clone(), false, 7.0, LineCap::Round, bg);
+            shape = shape.stroke_with(sel_pts, false, 3.0, LineCap::Round, selected);
+            for x0 in (40..240).step_by(24) {
+                shape = shape.stroke_with(
+                    vec![[x0 as f32, 22.0], [(x0 + 10) as f32, 22.0]],
+                    false,
+                    2.5,
+                    LineCap::Round,
+                    dashed,
+                );
+            }
+            shape
+        })
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)),
+    )
+}
+
+#[test]
+fn memfd_panel_host_renders_canvas_dot_grid_and_bezier_cable_strokes() {
+    use rune::render::KIND_SEGMENT;
+
+    let (width, height) = (320_u32, 160_u32);
+    let mut rt = rune::Runtime::new(
+        (),
+        cable_canvas_view,
+        (width as f32, height as f32),
+        rune::Env::new(true, 1.0),
+    );
+    rt.set_font_smoothing(rune::FontSmoothing::Off);
+    let _ = rt.frame(0.0);
+    assert!(
+        rt.instances.iter().any(|i| i.params[1] == KIND_SEGMENT),
+        "canvas_with stroke_with must emit KIND_SEGMENT instances"
+    );
+
+    let layout = RingLayout::new(1024, ATLAS_SIZE, ATLAS_SIZE).expect("layout");
+    let writer = ShmRingWriter::create("kylver-cables-test", layout).expect("writer");
+    let reader = ShmRingReader::from_fd(writer.try_clone_fd().expect("clone"), writer.byte_size())
+        .expect("reader");
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut host = MemfdPanelHost::new_offscreen(ctx);
+    let id = PanelId(123);
+    host.register_panel(id, "cables-panel", width, height)
+        .expect("register");
+    host.attach_ring(id, reader).expect("attach");
+
+    let commit = write_runtime_frame_to_ring(&mut rt, &writer, (0, 1), PanelGlassSpec::default());
+    assert!(host.ingest_commit(id, &commit).expect("render cables"));
+
+    let rgba = host
+        .panel(id)
+        .and_then(|p| p.output())
+        .and_then(PanelRenderOutput::as_pixels)
+        .expect("cable pixels");
+    let bg = pixel_at(rgba, width, 2, 2);
+    let dot_px = pixel_at(rgba, width, 18, 18);
+    let reg_pt = sample_cubic_xy([20.0, 44.0], [300.0, 124.0], 0.25);
+    let reg_px = pixel_at(
+        rgba,
+        width,
+        reg_pt[0].round() as u32,
+        reg_pt[1].round() as u32,
+    );
+    let cross_px = pixel_at(rgba, width, 160, 84);
+    let dash_on = pixel_at(rgba, width, 45, 22);
+    let dash_off = pixel_at(rgba, width, 57, 22);
+
+    assert!(
+        color_dist(dot_px, bg) > 25,
+        "dot grid missing: {dot_px:?} vs {bg:?}"
+    );
+    assert!(
+        reg_px[1] > bg[1].saturating_add(60),
+        "regular green cable missing: {reg_px:?} vs {bg:?}"
+    );
+    assert!(
+        cross_px[2] > bg[2].saturating_add(60) && cross_px[2] > cross_px[1],
+        "selected blue cable must render over crossing halo: {cross_px:?} vs {bg:?}"
+    );
+    assert!(
+        dash_on[0] > bg[0].saturating_add(60),
+        "dashed amber segment missing: {dash_on:?} vs {bg:?}"
+    );
+    assert!(
+        color_dist(dash_off, bg) < 20,
+        "dashed gap must stay background: {dash_off:?} vs {bg:?}"
+    );
+}
