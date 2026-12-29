@@ -303,9 +303,10 @@ impl<T: HostTransport> HostRuntime<T> {
             );
             return;
         }
-        let opts = kylver_services::diagnostics::DiagnosticsOptions::from_env()
+        let mut opts = kylver_services::diagnostics::DiagnosticsOptions::from_env()
             .with_polkit_registered(self.hub.polkit().snapshot().registered)
             .with_shell_state(true, Some("connected".to_owned()));
+        opts.xwayland_display = self.displays().xwayland_display;
 
         if let Some(reply_tx) = self.sync_reply_tx.clone() {
             let handle = self.hub.runtime_handle();

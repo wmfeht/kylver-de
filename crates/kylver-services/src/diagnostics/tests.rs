@@ -7,9 +7,10 @@ use kylver_protocol::ipc::{DiagnosticRequirement, DiagnosticRunOutcome, Diagnost
 use tempfile::tempdir;
 
 use super::checks::{
-    collect_gpu_vulkan_summary, parse_pw_dump_audio, parse_rfkill_bluetooth_summary,
-    resolve_polkit_helper,
+    collect_gpu_vulkan_summary, is_unix_socket, parse_pw_dump_audio,
+    parse_rfkill_bluetooth_summary, resolve_polkit_helper,
 };
+use super::probe::{VersionFormat, parse_version_line};
 use super::{
     DiagnosticsOptions, ProbeOutcome, ProbeSpec, RegisteredProbe, run_probes_concurrently,
 };
@@ -140,4 +141,62 @@ fn gpu_vulkan_summary_classifies_missing_degraded_and_ok() {
     assert_eq!(status, DiagnosticStatus::Ok);
     assert!(summary.contains("1 render node"), "{summary}");
     assert!(summary.contains("1 Vulkan ICD"), "{summary}");
+}
+
+#[test]
+fn parse_version_line_extracts_real_versions_and_skips_banners() {
+    let vulkan = "\
+==========\n\
+VULKANINFO\n\
+==========\n\
+\n\
+Vulkan Instance Version: 1.3.275\n";
+    assert_eq!(
+        parse_version_line(vulkan, VersionFormat::Prefixed("Vulkan Instance Version:")),
+        Some("1.3.275".to_owned())
+    );
+
+    let pipewire = "\
+pipewire\n\
+Compiled with libpipewire 1.2.7\n\
+Linked with libpipewire 1.2.7\n";
+    assert_eq!(
+        parse_version_line(pipewire, VersionFormat::WithDigits),
+        Some("Linked with libpipewire 1.2.7".to_owned())
+    );
+
+    let wireplumber = "\
+wireplumber\n\
+Compiled with libwireplumber 0.5.7\n\
+Linked with libwireplumber 0.5.7\n";
+    assert_eq!(
+        parse_version_line(wireplumber, VersionFormat::WithDigits),
+        Some("Linked with libwireplumber 0.5.7".to_owned())
+    );
+
+    let banner_only = "=====\n-----\nddcutil 2.1.4\n";
+    assert_eq!(
+        parse_version_line(banner_only, VersionFormat::FirstMeaningful),
+        Some("ddcutil 2.1.4".to_owned())
+    );
+}
+
+#[test]
+fn is_unix_socket_rejects_regular_files_dirs_and_dangling_symlinks() {
+    let tmp = tempdir().expect("tempdir");
+    let sock_path = tmp.path().join("seatd.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind unix socket");
+    assert!(is_unix_socket(&sock_path));
+
+    let regular = tmp.path().join("regular");
+    std::fs::write(&regular, "not a socket").expect("write file");
+    assert!(!is_unix_socket(&regular));
+
+    let dir = tmp.path().join("dir");
+    std::fs::create_dir(&dir).expect("mkdir");
+    assert!(!is_unix_socket(&dir));
+
+    let dangling = tmp.path().join("dangling.sock");
+    std::os::unix::fs::symlink(tmp.path().join("missing"), &dangling).expect("symlink");
+    assert!(!is_unix_socket(&dangling));
 }

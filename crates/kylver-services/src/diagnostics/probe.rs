@@ -184,7 +184,18 @@ pub(super) async fn run_command_stdout(program: &Path, args: &[&str]) -> Result<
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-pub(super) async fn command_version(program: &Path, args: &[&str]) -> Option<String> {
+#[derive(Clone, Copy, Debug)]
+pub(super) enum VersionFormat {
+    FirstMeaningful,
+    WithDigits,
+    Prefixed(&'static str),
+}
+
+pub(super) async fn command_version(
+    program: &Path,
+    args: &[&str],
+    format: VersionFormat,
+) -> Option<String> {
     let out = tokio::process::Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -201,13 +212,55 @@ pub(super) async fn command_version(program: &Path, args: &[&str]) -> Option<Str
     } else {
         stdout.as_ref()
     };
-    parse_version_line(text)
+    parse_version_line(text, format)
 }
 
-pub(super) fn parse_version_line(text: &str) -> Option<String> {
-    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+pub(super) fn parse_version_line(text: &str, format: VersionFormat) -> Option<String> {
+    let line = match format {
+        VersionFormat::FirstMeaningful => first_meaningful_line(text),
+        VersionFormat::WithDigits => preferred_digit_version_line(text),
+        VersionFormat::Prefixed(prefix) => {
+            prefixed_version_line(text, prefix).or_else(|| preferred_digit_version_line(text))
+        }
+    }?;
     let truncated: String = line.chars().take(64).collect();
     (!truncated.is_empty()).then_some(truncated)
+}
+
+fn first_meaningful_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !is_separator_banner(line))
+        .map(str::to_owned)
+}
+
+fn preferred_digit_version_line(text: &str) -> Option<String> {
+    let candidates: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !is_separator_banner(line))
+        .filter(|line| line.bytes().any(|b| b.is_ascii_digit()))
+        .collect();
+    let chosen = candidates
+        .iter()
+        .copied()
+        .find(|line| line.starts_with("Linked with "))
+        .or_else(|| candidates.first().copied())?;
+    Some(chosen.to_owned())
+}
+
+fn prefixed_version_line(text: &str, prefix: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix(prefix))
+        .map(str::trim)
+        .filter(|val| !val.is_empty())
+        .map(str::to_owned)
+}
+
+fn is_separator_banner(line: &str) -> bool {
+    line.bytes()
+        .all(|b| matches!(b, b'=' | b'-' | b'_' | b'*' | b'#' | b' ' | b'\t'))
 }
 
 pub(super) fn find_executable(name: &str, path_dirs: &[PathBuf]) -> Option<PathBuf> {

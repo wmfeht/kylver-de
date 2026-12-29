@@ -343,10 +343,7 @@ impl RedactionContext {
 pub fn sanitize_diagnostic_text(input: &str, ctx: &RedactionContext) -> String {
     let mut out = input.to_owned();
     if let Some(home) = ctx.home_dir.as_deref().filter(|h| h.len() > 1) {
-        let trimmed = home.trim_end_matches('/');
-        if !trimmed.is_empty() {
-            out = out.replace(trimmed, "~");
-        }
+        out = replace_home_dir(&out, home);
     }
     out = redact_home_segments(&out);
     if let Some(user) = ctx.username.as_deref().filter(|u| u.len() >= 3) {
@@ -356,6 +353,40 @@ pub fn sanitize_diagnostic_text(input: &str, ctx: &RedactionContext) -> String {
     out = redact_mac_addresses(&out);
     out = redact_ipv6_addresses(&out);
     redact_ipv4_addresses(&out)
+}
+
+fn replace_home_dir(input: &str, home: &str) -> String {
+    let trimmed = home.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return input.to_owned();
+    }
+    let mut rebuilt = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find(trimmed) {
+        let start = cursor + rel;
+        let end = start + trimmed.len();
+        rebuilt.push_str(&input[cursor..start]);
+        if is_home_boundary(input, start, end) {
+            rebuilt.push('~');
+        } else {
+            rebuilt.push_str(trimmed);
+        }
+        cursor = end;
+    }
+    rebuilt.push_str(&input[cursor..]);
+    rebuilt
+}
+
+fn is_home_boundary(input: &str, start: usize, end: usize) -> bool {
+    let prev_ok = input[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_ident_char(c) && c != '/');
+    let next_ok = input[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| c == '/' || (!is_ident_char(c) && c != '.'));
+    prev_ok && next_ok
 }
 
 fn redact_home_segments(input: &str) -> String {
@@ -417,24 +448,36 @@ fn is_ident_char(c: char) -> bool {
 fn redact_ssids(input: &str) -> String {
     let mut out = input.to_owned();
     for key in ["SSID: ", "ssid: ", "SSID=", "ssid="] {
-        let mut rebuilt = String::with_capacity(out.len());
-        let mut cursor = 0;
-        while let Some(rel) = out[cursor..].find(key) {
-            let start = cursor + rel;
-            let val_start = start + key.len();
-            rebuilt.push_str(&out[cursor..val_start]);
-            let val_len = ssid_value_len(&out[val_start..]);
-            if val_len > 0 {
-                rebuilt.push_str("[SSID]");
-                cursor = val_start + val_len;
-            } else {
-                cursor = val_start;
-            }
-        }
-        rebuilt.push_str(&out[cursor..]);
-        out = rebuilt;
+        out = redact_ssid_key(&out, key);
     }
     out
+}
+
+fn redact_ssid_key(input: &str, key: &str) -> String {
+    let mut rebuilt = String::with_capacity(input.len());
+    let mut cursor = 0;
+    while let Some(rel) = input[cursor..].find(key) {
+        let start = cursor + rel;
+        let val_start = start + key.len();
+        let prev_ok = input[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_ident_char(c));
+        rebuilt.push_str(&input[cursor..val_start]);
+        let val_len = if prev_ok {
+            ssid_value_len(&input[val_start..])
+        } else {
+            0
+        };
+        if val_len > 0 {
+            rebuilt.push_str("[SSID]");
+            cursor = val_start + val_len;
+        } else {
+            cursor = val_start;
+        }
+    }
+    rebuilt.push_str(&input[cursor..]);
+    rebuilt
 }
 
 fn ssid_value_len(rest: &str) -> usize {
@@ -541,6 +584,7 @@ fn is_valid_octet(part: &str) -> bool {
 }
 
 fn redact_ipv6_addresses(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
     while cursor < input.len() {
@@ -550,7 +594,7 @@ fn redact_ipv6_addresses(input: &str) -> String {
                 .find(|c: char| !is_ipv6_char(c))
                 .map_or(input.len(), |rel| cursor + rel);
             let token = &input[cursor..end];
-            if looks_like_ipv6(token) {
+            if is_bounded_ipv6(bytes, cursor, end, token) {
                 out.push_str("[IP]");
             } else {
                 out.push_str(token);
@@ -562,6 +606,12 @@ fn redact_ipv6_addresses(input: &str) -> String {
         }
     }
     out
+}
+
+fn is_bounded_ipv6(bytes: &[u8], start: usize, end: usize, token: &str) -> bool {
+    let prev = start.checked_sub(1).and_then(|idx| bytes.get(idx)).copied();
+    let next = bytes.get(end).copied();
+    is_boundary(prev) && is_boundary(next) && looks_like_ipv6(token)
 }
 
 fn is_ipv6_char(c: char) -> bool {

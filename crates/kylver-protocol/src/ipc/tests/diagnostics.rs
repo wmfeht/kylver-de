@@ -138,6 +138,39 @@ fn sanitize_redacts_home_user_ssid_mac_and_ips() {
 }
 
 #[test]
+fn sanitize_preserves_rust_paths_handles_bssid_and_home_boundaries() {
+    let ctx = RedactionContext {
+        home_dir: Some("/home/alice".to_owned()),
+        username: Some("alice".to_owned()),
+    };
+    let raw = "std::fs systemd::dbus foo::bar crate::diagnostics \
+               loopback=::1 link=fe80::1%wlan0 bracket=[::1]:8080 \
+               bssid=AA:BB:CC:DD:EE:FF ssid=MyWifi, other=/home/alice2/file \
+               mine=/home/alice/.config/kylver";
+    let safe = sanitize_diagnostic_text(raw, &ctx);
+
+    for intact in [
+        "std::fs",
+        "systemd::dbus",
+        "foo::bar",
+        "crate::diagnostics",
+        "bssid=[MAC]",
+        "ssid=[SSID]",
+        "loopback=[IP]",
+        "link=[IP]%wlan0",
+        "bracket=[[IP]]:8080",
+        "other=/home/[USER]/file",
+        "mine=~/.config/kylver",
+    ] {
+        assert!(safe.contains(intact), "expected `{intact}` in `{safe}`");
+    }
+    assert!(!safe.contains("~2"), "safe={safe}");
+    assert!(!safe.contains("bssid=[SSID]"), "safe={safe}");
+    assert!(!safe.contains("MyWifi"), "safe={safe}");
+    assert!(!safe.contains("AA:BB:CC:DD:EE:FF"), "safe={safe}");
+}
+
+#[test]
 fn markdown_export_includes_status_hints_and_redacts_details() {
     let ctx = RedactionContext {
         home_dir: Some("/home/alice".to_owned()),

@@ -109,22 +109,34 @@ pub(super) fn relay(
     } else {
         SHELL_REPLY_TIMEOUT
     };
-    send_command(state, target, action, &args_json, timeout)
+    send_command(
+        state,
+        ShellCommand {
+            target,
+            action,
+            args_json: &args_json,
+            timeout,
+        },
+    )
 }
 
-fn send_command(
-    state: &mut KylverState,
-    target: &str,
-    action: &str,
-    args_json: &str,
+struct ShellCommand<'a> {
+    target: &'a str,
+    action: &'a str,
+    args_json: &'a str,
     timeout: Duration,
-) -> DispatchOutcome {
+}
+
+fn send_command(state: &mut KylverState, cmd: ShellCommand<'_>) -> DispatchOutcome {
     let seq = state.shell.next_command_seq();
     match state
         .shell
-        .send_shell_command(seq, target, action, args_json)
+        .send_shell_command(seq, cmd.target, cmd.action, cmd.args_json)
     {
-        Ok(()) => DispatchOutcome::Relayed { seq, timeout },
+        Ok(()) => DispatchOutcome::Relayed {
+            seq,
+            timeout: cmd.timeout,
+        },
         Err(error) => DispatchOutcome::Immediate(ControlResponse::err(error)),
     }
 }
@@ -148,10 +160,12 @@ pub(super) fn sync(state: &mut KylverState, command: SyncCommand) -> DispatchOut
     };
     send_command(
         state,
-        SYNC_SHELL_COMMAND_TARGET,
-        SYNC_SHELL_COMMAND_ACTION,
-        &args_json,
-        SYNC_SHELL_REPLY_TIMEOUT,
+        ShellCommand {
+            target: SYNC_SHELL_COMMAND_TARGET,
+            action: SYNC_SHELL_COMMAND_ACTION,
+            args_json: &args_json,
+            timeout: SYNC_SHELL_REPLY_TIMEOUT,
+        },
     )
 }
 
@@ -163,10 +177,12 @@ pub(super) fn diagnostics(state: &mut KylverState) -> DispatchOutcome {
     }
     send_command(
         state,
-        DIAGNOSTICS_SHELL_COMMAND_TARGET,
-        DIAGNOSTICS_SHELL_COMMAND_ACTION,
-        "{}",
-        DIAGNOSTICS_SHELL_REPLY_TIMEOUT,
+        ShellCommand {
+            target: DIAGNOSTICS_SHELL_COMMAND_TARGET,
+            action: DIAGNOSTICS_SHELL_COMMAND_ACTION,
+            args_json: "{}",
+            timeout: DIAGNOSTICS_SHELL_REPLY_TIMEOUT,
+        },
     )
 }
 

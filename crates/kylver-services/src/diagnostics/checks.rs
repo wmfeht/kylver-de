@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -8,8 +9,8 @@ use serde_json::Value;
 use zbus::fdo::ObjectManagerProxy;
 
 use super::probe::{
-    BusKind, DbusProperty, ProbeOutcome, ProbeSpec, command_version, dbus_owner_check,
-    dbus_property_string, find_executable, is_executable, run_command_stdout,
+    BusKind, DbusProperty, ProbeOutcome, ProbeSpec, VersionFormat, command_version,
+    dbus_owner_check, dbus_property_string, find_executable, is_executable, run_command_stdout,
 };
 use super::{DiagnosticsOptions, RegisteredProbe};
 
@@ -234,7 +235,8 @@ async fn probe_pipewire(opts: &DiagnosticsOptions) -> ProbeOutcome {
         );
     }
 
-    let version = optional_version(pw_bin.as_deref(), &["--version"]).await;
+    let version =
+        optional_version(pw_bin.as_deref(), &["--version"], VersionFormat::WithDigits).await;
     let Some(dump_path) = pw_dump.as_deref() else {
         return pipewire_socket_only_outcome(socket_exists, version);
     };
@@ -367,7 +369,7 @@ async fn probe_wireplumber(opts: &DiagnosticsOptions) -> ProbeOutcome {
         );
     }
 
-    let version = optional_version(wp.as_deref(), &["--version"]).await;
+    let version = optional_version(wp.as_deref(), &["--version"], VersionFormat::WithDigits).await;
     let wp_running = match wpctl.as_deref() {
         Some(path) => run_command_stdout(path, &["status"]).await.is_ok(),
         None => pulse_sock,
@@ -705,7 +707,7 @@ pub(super) fn resolve_polkit_helper(
 }
 
 async fn probe_session_manager(opts: &DiagnosticsOptions) -> ProbeOutcome {
-    let seatd_present = opts.seatd_socket_path.exists();
+    let seatd_present = is_unix_socket(&opts.seatd_socket_path);
     let logind_owned = matches!(
         dbus_owner_check(BusKind::System, crate::power::LOGIND_BUS_NAME).await,
         Ok((_, true))
@@ -734,7 +736,12 @@ async fn probe_session_manager(opts: &DiagnosticsOptions) -> ProbeOutcome {
 async fn probe_brightness(opts: &DiagnosticsOptions) -> ProbeOutcome {
     let backlight_count = count_dir_entries(&opts.sys_dir.join("class/backlight"));
     let ddcutil = find_executable("ddcutil", &opts.path_dirs);
-    let version = optional_version(ddcutil.as_deref(), &["--version"]).await;
+    let version = optional_version(
+        ddcutil.as_deref(),
+        &["--version"],
+        VersionFormat::FirstMeaningful,
+    )
+    .await;
     let detail = Some(format!(
         "backlight_interfaces={backlight_count}, ddcutil_bin={}",
         ddcutil.is_some()
@@ -770,7 +777,12 @@ async fn probe_gpu_vulkan(opts: &DiagnosticsOptions) -> ProbeOutcome {
         outcome = outcome.remediation(hint);
     }
     let vkinfo = find_executable("vulkaninfo", &opts.path_dirs);
-    outcome.version = optional_version(vkinfo.as_deref(), &["--summary"]).await;
+    outcome.version = optional_version(
+        vkinfo.as_deref(),
+        &["--summary"],
+        VersionFormat::Prefixed("Vulkan Instance Version:"),
+    )
+    .await;
     outcome
 }
 
@@ -842,7 +854,7 @@ async fn probe_xwayland(opts: &DiagnosticsOptions) -> ProbeOutcome {
             "Install Xwayland using your distribution's package manager if you need X11 applications.",
         );
     };
-    let version = command_version(&bin, &["-version"]).await;
+    let version = command_version(&bin, &["-version"], VersionFormat::WithDigits).await;
     let active_display = opts.xwayland_display.as_deref().or(opts.display.as_deref());
     let detail = Some(format!(
         "display_env={}",
@@ -924,9 +936,19 @@ fn has_runtime_file(opts: &DiagnosticsOptions, rel: &str) -> bool {
         .is_some_and(|dir| dir.join(rel).exists())
 }
 
-async fn optional_version(bin: Option<&Path>, args: &[&str]) -> Option<String> {
+pub(super) fn is_unix_socket(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.file_type().is_socket())
+        .unwrap_or(false)
+}
+
+async fn optional_version(
+    bin: Option<&Path>,
+    args: &[&str],
+    format: VersionFormat,
+) -> Option<String> {
     match bin {
-        Some(path) => command_version(path, args).await,
+        Some(path) => command_version(path, args, format).await,
         None => None,
     }
 }
