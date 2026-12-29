@@ -249,9 +249,14 @@ fn bar_preview_overflow_order_leading_edge_and_centered_clock() {
     );
     let overflow = element_rect(&default_rt, "bar-layout-preview-overflow");
     let capture = element_rect(&default_rt, "bar-preview-widget-kylver.capture");
+    let bluetooth = element_rect(&default_rt, "bar-preview-widget-kylver.bluetooth");
     assert!(
-        overflow[0] < capture[0],
-        "overflow button must sit at the leading edge of Right: overflow={overflow:?}, capture={capture:?}"
+        clock_d[0] + clock_d[2] <= capture[0] && capture[0] + capture[2] < overflow[0],
+        "CenterEnd capture must flank Clock to the left of Right overflow: clock={clock_d:?}, capture={capture:?}, overflow={overflow:?}"
+    );
+    assert!(
+        overflow[0] < bluetooth[0],
+        "overflow button must sit at the leading edge of Right: overflow={overflow:?}, bluetooth={bluetooth:?}"
     );
 
     assert_eviction_order_at_880();
@@ -584,6 +589,131 @@ fn element_rect(rt: &Panel, key: &str) -> [f32; 4] {
         .find(|e| e.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("expected element `{key}` in runtime tree"))
         .rect
+}
+
+fn preview_with_layout(
+    size: (f32, f32),
+    layout: kylver_services::BarLayoutConfig,
+    roundness: f32,
+) -> Panel {
+    let (_host, mut state) = page_state(SettingsPage::Bar);
+    state.shell_config.bar.layout = Some(layout);
+    state.theme_snapshot.tokens.roundness = roundness;
+    state.rebuild_look();
+    let mut rt = CpuPanelRuntime::new(kylver_settings::APP_ID, state, view, size, 1.0)
+        .expect("create preview panel");
+    step_expect_frame(&mut rt, "preview panel");
+    rt
+}
+
+fn assert_preview_hashmarks(rt: &Panel) {
+    let strip = element_rect(rt, "bar-layout-preview");
+    let keys = [
+        "bar-preview-divider-left-center_begin",
+        "bar-preview-divider-center_begin-center",
+        "bar-preview-divider-center-center_end",
+        "bar-preview-divider-center_end-right",
+    ];
+    let rects: Vec<[f32; 4]> = keys.iter().map(|k| element_rect(rt, k)).collect();
+    for (key, rect) in keys.iter().zip(&rects) {
+        assert_eq!(
+            rect[2], 1.0,
+            "{key} must be a 1px vertical hashmark: {rect:?}"
+        );
+        assert!(
+            rect[3] >= 12.0,
+            "{key} must be visible vertically: {rect:?}"
+        );
+        assert!(
+            rect[0] >= strip[0] && rect[0] + rect[2] <= strip[0] + strip[2],
+            "{key} must lie inside preview strip: rect={rect:?}, strip={strip:?}"
+        );
+    }
+    for pair in rects.windows(2) {
+        assert!(
+            pair[0][0] + pair[0][2] < pair[1][0],
+            "hashmarks must appear left-to-right without overlapping: {rects:?}"
+        );
+    }
+}
+
+#[test]
+fn bar_preview_flanks_center_empty_axis_overflow_and_renders_hashmarks() {
+    let flanked = kylver_services::BarLayoutConfig {
+        left: vec!["kylver.workspaces".to_owned()],
+        center_begin: vec!["kylver.media".to_owned()],
+        center: vec!["kylver.clock".to_owned()],
+        center_end: vec!["kylver.capture".to_owned()],
+        right: vec!["kylver.network".to_owned(), "kylver.power".to_owned()],
+    };
+    let rt = preview_with_layout((1440.0, 900.0), flanked, 1.0);
+    assert_preview_hashmarks(&rt);
+    let ws = element_rect(&rt, "bar-preview-widget-kylver.workspaces");
+    let media = element_rect(&rt, "bar-preview-widget-kylver.media");
+    let clock = element_rect(&rt, "bar-preview-widget-kylver.clock");
+    let capture = element_rect(&rt, "bar-preview-widget-kylver.capture");
+    let network = element_rect(&rt, "bar-preview-widget-kylver.network");
+    let d_cb = element_rect(&rt, "bar-preview-divider-center_begin-center");
+    let d_ce = element_rect(&rt, "bar-preview-divider-center-center_end");
+    assert!(
+        ws[0] + ws[2] < media[0] && media[0] + media[2] < d_cb[0] && d_cb[0] < clock[0],
+        "CenterBegin must flank Center on the left: ws={ws:?}, media={media:?}, d_cb={d_cb:?}, clock={clock:?}"
+    );
+    assert!(
+        clock[0] + clock[2] < d_ce[0]
+            && d_ce[0] < capture[0]
+            && capture[0] + capture[2] < network[0],
+        "CenterEnd must flank Center on the right: clock={clock:?}, d_ce={d_ce:?}, capture={capture:?}, network={network:?}"
+    );
+    assert!(clock[0] - (media[0] + media[2]) < media[0] - (ws[0] + ws[2]));
+    assert!(capture[0] - (clock[0] + clock[2]) < network[0] - (capture[0] + capture[2]));
+
+    assert_empty_center_axis_and_overflow();
+}
+
+fn assert_empty_center_axis_and_overflow() {
+    let empty_center = kylver_services::BarLayoutConfig {
+        left: vec!["kylver.workspaces".to_owned()],
+        center_begin: vec!["kylver.media".to_owned()],
+        center: Vec::new(),
+        center_end: vec!["kylver.capture".to_owned()],
+        right: vec!["kylver.network".to_owned(), "kylver.power".to_owned()],
+    };
+    let rt = preview_with_layout((1440.0, 900.0), empty_center.clone(), 0.0);
+    assert_preview_hashmarks(&rt);
+    let strip = element_rect(&rt, "bar-layout-preview");
+    let strip_cx = strip[0] + strip[2] * 0.5;
+    let media = element_rect(&rt, "bar-preview-widget-kylver.media");
+    let capture = element_rect(&rt, "bar-preview-widget-kylver.capture");
+    let d_cb = element_rect(&rt, "bar-preview-divider-center_begin-center");
+    let d_ce = element_rect(&rt, "bar-preview-divider-center-center_end");
+    assert!(media[0] + media[2] < d_cb[0] && d_cb[0] < strip_cx);
+    assert!(strip_cx < d_ce[0] && d_ce[0] < capture[0]);
+    let left_dist = strip_cx - (media[0] + media[2]);
+    let right_dist = capture[0] - strip_cx;
+    assert!(
+        (left_dist - right_dist).abs() <= 1.5,
+        "empty Center must align CenterBegin/CenterEnd symmetrically around center axis: left_dist={left_dist}, right_dist={right_dist}"
+    );
+
+    let narrow = preview_with_layout((620.0, 900.0), empty_center, 1.0);
+    assert_preview_hashmarks(&narrow);
+    let n_strip = element_rect(&narrow, "bar-layout-preview");
+    let ws = element_rect(&narrow, "bar-preview-widget-kylver.workspaces");
+    let find_rect = |key: &str| {
+        narrow
+            .runtime()
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.rect)
+    };
+    if let Some(m) = find_rect("bar-preview-widget-kylver.media") {
+        assert!(ws[0] + ws[2] <= m[0] + 0.5);
+    }
+    if let Some(c) = find_rect("bar-preview-widget-kylver.capture") {
+        assert!(c[0] + c[2] <= n_strip[0] + n_strip[2] + 0.5);
+    }
 }
 
 #[test]
