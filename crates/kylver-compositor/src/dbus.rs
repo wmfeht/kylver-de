@@ -14,7 +14,10 @@ use kylver_protocol::ipc::CompositorSnapshot;
 use kylver_tokens::SemanticTokens;
 use tokio::sync::{Notify, mpsc as tokio_mpsc};
 use tracing::{debug, info, warn};
-use zbus::{Address, Connection, fdo::RequestNameFlags};
+use zbus::{
+    Address, Connection,
+    fdo::{RequestNameFlags, RequestNameReply},
+};
 
 use crate::state::KylverState;
 
@@ -176,6 +179,16 @@ mod compositor_interface;
 
 use compositor_interface::CompositorDbusInterface;
 
+struct DbusStartOptions<'a> {
+    address: Option<&'a str>,
+    initial_snapshot: CompositorSnapshot,
+    initial_tokens: &'a SemanticTokens,
+    state_revision: u64,
+    theme_revision: u64,
+    waker: Option<WakeCallback>,
+    replace_existing: bool,
+}
+
 pub struct DbusBridge {
     runtime: Option<tokio::runtime::Runtime>,
     shutdown: Arc<Notify>,
@@ -201,14 +214,15 @@ impl DbusBridge {
             .ok()
             .filter(|v| !v.trim().is_empty());
         let theme_snap = state.theme_store.snapshot();
-        Self::try_start_with_address(
-            address.as_deref(),
-            state.public_compositor_snapshot(),
-            &theme_snap.tokens,
-            state.state_revision,
-            theme_snap.revision,
+        Self::try_start_with_policy(DbusStartOptions {
+            address: address.as_deref(),
+            initial_snapshot: state.public_compositor_snapshot(),
+            initial_tokens: &theme_snap.tokens,
+            state_revision: state.state_revision,
+            theme_revision: theme_snap.revision,
             waker,
-        )
+            replace_existing: state.should_publish_activation_env(),
+        })
     }
 
     #[must_use]
@@ -220,6 +234,27 @@ impl DbusBridge {
         theme_revision: u64,
         waker: Option<WakeCallback>,
     ) -> Self {
+        Self::try_start_with_policy(DbusStartOptions {
+            address,
+            initial_snapshot,
+            initial_tokens,
+            state_revision,
+            theme_revision,
+            waker,
+            replace_existing: false,
+        })
+    }
+
+    fn try_start_with_policy(opts: DbusStartOptions<'_>) -> Self {
+        let DbusStartOptions {
+            address,
+            initial_snapshot,
+            initial_tokens,
+            state_revision,
+            theme_revision,
+            waker,
+            replace_existing,
+        } = opts;
         let initial_portal = portal_settings_from_tokens(initial_tokens);
         let snapshot = Arc::new(RwLock::new(initial_snapshot));
         let portal_settings = Arc::new(RwLock::new(initial_portal.clone()));
@@ -257,6 +292,7 @@ impl DbusBridge {
             shutdown: Arc::clone(&bridge.shutdown),
             connected: Arc::clone(&bridge.connected),
             startup_settled: Arc::clone(&bridge.startup_settled),
+            replace_existing,
         };
         runtime.spawn(task.run(address, interface));
         bridge.runtime = Some(runtime);
@@ -435,6 +471,7 @@ struct DbusTask {
     shutdown: Arc<Notify>,
     connected: Arc<AtomicBool>,
     startup_settled: Arc<AtomicBool>,
+    replace_existing: bool,
 }
 
 impl DbusTask {
@@ -445,6 +482,7 @@ impl DbusTask {
             shutdown,
             connected,
             startup_settled,
+            replace_existing,
         } = self;
         let builder = match zbus::connection::Builder::address(address) {
             Ok(b) => b,
@@ -483,7 +521,7 @@ impl DbusTask {
             }
         };
 
-        claim_bus_name(&conn).await;
+        claim_bus_name(&conn, replace_existing).await;
         connected.store(true, Ordering::Release);
         startup_settled.store(true, Ordering::Release);
 
@@ -510,16 +548,36 @@ impl DbusTask {
     }
 }
 
-async fn claim_bus_name(conn: &Connection) {
+type RequestNameFlagSet = <RequestNameFlags as std::ops::BitOr>::Output;
+
+fn compositor_name_request_flags(replace_existing: bool) -> RequestNameFlagSet {
+    let flags = RequestNameFlags::AllowReplacement | RequestNameFlags::DoNotQueue;
+    if replace_existing {
+        flags | RequestNameFlags::ReplaceExisting
+    } else {
+        flags
+    }
+}
+
+async fn claim_bus_name(conn: &Connection, replace_existing: bool) {
+    let flags = compositor_name_request_flags(replace_existing);
     match conn
-        .request_name_with_flags(COMPOSITOR_BUS_NAME, RequestNameFlags::DoNotQueue.into())
+        .request_name_with_flags(COMPOSITOR_BUS_NAME, flags)
         .await
     {
-        Ok(_) => {
+        Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
             info!(
                 bus_name = COMPOSITOR_BUS_NAME,
                 compositor_path = COMPOSITOR_OBJECT_PATH,
+                replace_existing,
                 "kylver session D-Bus bridge active"
+            );
+        }
+        Ok(RequestNameReply::Exists | RequestNameReply::InQueue) => {
+            warn!(
+                bus_name = COMPOSITOR_BUS_NAME,
+                replace_existing,
+                "well-known D-Bus name already owned; continuing on unique bus name"
             );
         }
         Err(err) => {

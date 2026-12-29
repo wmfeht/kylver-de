@@ -1,7 +1,8 @@
 [Unit]
 Description=Kylver XDG Desktop Portal Backend
 Documentation=https://github.com/wmfeht/kylver-de
-PartOf=graphical-session.target
+PartOf=kylver.service graphical-session.target
+BindsTo=kylver.service
 After=graphical-session.target kylver.service pipewire.service
 ConditionEnvironment=WAYLAND_DISPLAY
 
@@ -11,6 +12,7 @@ BusName=org.freedesktop.impl.portal.desktop.kylver
 ExecStart=/usr/bin/kylver-portal
 Restart=on-failure
 RestartSec=1
+TimeoutStopSec=5s
 Slice=session.slice
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=131072

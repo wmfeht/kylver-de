@@ -3,7 +3,7 @@ Description=Kylver Wayland Compositor
 Documentation=https://github.com/wmfeht/kylver-de
 PartOf=graphical-session.target
 Before=graphical-session.target kylver-session.target xdg-desktop-autostart.target
-Wants=graphical-session-pre.target
+Wants=graphical-session-pre.target kylver-shell.service kylver-broker.service xdg-desktop-portal-kylver.service
 After=graphical-session-pre.target
 
 [Service]

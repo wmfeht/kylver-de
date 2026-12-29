@@ -1,7 +1,7 @@
 [Unit]
 Description=Kylver Out-of-Process Desktop Shell
 Documentation=https://github.com/wmfeht/kylver-de
-PartOf=kylver-session.target
+PartOf=kylver.service kylver-session.target
 BindsTo=kylver.service
 After=kylver.service graphical-session.target
 Conflicts=mako.service dunst.service swaync.service hokum.service
