@@ -417,6 +417,9 @@ fn apply_config_overrides(hub: &ServiceHub, config: &HarnessConfig) {
     if let Some(scale) = config.bar_height_scale {
         shell_cfg.bar.bar_height_scale = scale;
     }
+    if config.notch.is_some() {
+        shell_cfg.bar.display_cutouts_enabled = true;
+    }
     shell_cfg.bar = shell_cfg.bar.normalized();
     hub.set_config(shell_cfg);
 }

@@ -345,7 +345,7 @@ impl Default for BarConfig {
             show_window_title: true,
             bar_height_scale: 1.0,
             fullscreen_passthrough: true,
-            display_cutouts_enabled: true,
+            display_cutouts_enabled: false,
             display_mode: BarDisplayMode::All,
             display_output: None,
             layout: None,
