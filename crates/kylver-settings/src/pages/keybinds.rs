@@ -8,7 +8,7 @@ use kylver_luau::{
     MIN_RESIZE_STEP_PX,
 };
 use kylver_services::EditorTarget;
-use rune::{El, col, row, text};
+use rune::{El, TextBoxOver, TextBoxTrim, TextBoxUnder, col, row, text};
 
 mod toolbar;
 pub use toolbar::{KEYBIND_SEARCH_KEY, toolbar_bar, toolbar_bar_for};
@@ -1017,10 +1017,16 @@ fn keycap_pill(look: &KylverLook, label: &str) -> El {
     let ink = readable_body_ink(look, card_surface(look), fill, look.kit.c.text_muted);
     row()
         .px(8.0)
-        .py(3.0)
-        .items_center()
+        .py(5.0)
+        .center()
         .radius(look.round(6.0))
         .fill(fill)
         .border(1.0, control_border(look))
-        .child(text(label.to_owned()).font(mono_font(look)).color(ink))
+        .child(
+            text(label.to_owned())
+                .font(mono_font(look))
+                .color(ink)
+                .text_box_trim(TextBoxTrim::Both)
+                .text_box_edge(TextBoxOver::Cap, TextBoxUnder::Alphabetic),
+        )
 }
