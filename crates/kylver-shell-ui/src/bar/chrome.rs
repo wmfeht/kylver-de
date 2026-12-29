@@ -331,37 +331,67 @@ pub fn compute_five_zone_geometry(
         length: right_len,
     };
 
-    let cb_len = finite_non_neg(sizes.center_begin);
-    let c_len = finite_non_neg(sizes.center);
-    let ce_len = finite_non_neg(sizes.center_end);
-
-    let (cb_start, c_start, ce_start) = if center_beside_right {
-        let ce_start = (right.start - gap - ce_len).clamp(0.0, span);
-        let c_start = (ce_start - c_len).clamp(0.0, span);
-        let cb_start = (c_start - cb_len).clamp(0.0, span);
-        (cb_start, c_start, ce_start)
-    } else {
-        let c_start = ((span - c_len) * 0.5).round().clamp(0.0, span);
-        let cb_start = (c_start - cb_len).clamp(0.0, span);
-        let ce_start = (c_start + c_len).clamp(0.0, span);
-        (cb_start, c_start, ce_start)
-    };
+    let (cb_start, c_start, ce_start) = CenterClusterLayout {
+        span,
+        left_end: left.end(),
+        right_start: right.start,
+        gap,
+        beside_right: center_beside_right,
+        lens: [
+            finite_non_neg(sizes.center_begin),
+            finite_non_neg(sizes.center),
+            finite_non_neg(sizes.center_end),
+        ],
+    }
+    .starts();
 
     FiveZoneGeometry {
         left,
         center_begin: ZoneSpan {
             start: cb_start,
-            length: cb_len,
+            length: finite_non_neg(sizes.center_begin),
         },
         center: ZoneSpan {
             start: c_start,
-            length: c_len,
+            length: finite_non_neg(sizes.center),
         },
         center_end: ZoneSpan {
             start: ce_start,
-            length: ce_len,
+            length: finite_non_neg(sizes.center_end),
         },
         right,
+    }
+}
+
+struct CenterClusterLayout {
+    span: f32,
+    left_end: f32,
+    right_start: f32,
+    gap: f32,
+    beside_right: bool,
+    lens: [f32; 3],
+}
+
+impl CenterClusterLayout {
+    fn starts(self) -> (f32, f32, f32) {
+        let [cb_len, c_len, ce_len] = self.lens;
+        if self.beside_right {
+            let ce_start = (self.right_start - self.gap - ce_len).clamp(0.0, self.span);
+            let c_start = (ce_start - c_len).clamp(0.0, self.span);
+            let cb_start = (c_start - cb_len).clamp(0.0, self.span);
+            return (cb_start, c_start, ce_start);
+        }
+        let desired_center = ((self.span - c_len) * 0.5).round().clamp(0.0, self.span);
+        let cluster_len = cb_len + c_len + ce_len;
+        let min_start = self.left_end.clamp(0.0, self.span);
+        let max_end = self.right_start.clamp(min_start, self.span);
+        let max_start = (max_end - cluster_len).max(min_start);
+        let cb_start = (desired_center - cb_len)
+            .clamp(min_start, max_start)
+            .clamp(0.0, self.span);
+        let c_start = (cb_start + cb_len).clamp(0.0, self.span);
+        let ce_start = (c_start + c_len).clamp(0.0, self.span);
+        (cb_start, c_start, ce_start)
     }
 }
 

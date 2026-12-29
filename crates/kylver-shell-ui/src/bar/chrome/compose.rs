@@ -407,7 +407,8 @@ mod tests {
 
     use super::*;
     use crate::bar::chrome::{
-        FiveZoneSizes, compute_five_zone_geometry_with_notch, notch_exclusion_span,
+        FiveZoneSizes, compute_five_zone_geometry, compute_five_zone_geometry_with_notch,
+        notch_exclusion_span,
     };
 
     struct NarrowState {
@@ -535,5 +536,159 @@ mod tests {
             assert!((center[2] - 140.0).abs() <= 0.5);
             assert!(center[0] + center[2] <= zone_right.rect[0] + 0.5);
         }
+    }
+
+    struct ClusterState {
+        left_w: f32,
+        cb_w: f32,
+        center_w: f32,
+        ce_w: f32,
+        right_w: f32,
+        rects: HashMap<String, [f32; 4]>,
+    }
+
+    fn cluster_item(key: &'static str, width: f32) -> El {
+        el().key(key)
+            .w(width)
+            .h(20.0)
+            .on_layout(move |s: &mut ClusterState, r| {
+                s.rects.insert(key.to_owned(), r);
+            })
+    }
+
+    fn cluster_view(state: &ClusterState, _cx: &mut Cx<ClusterState>) -> El {
+        let look = KylverLook::default();
+        let opts = FiveZoneBarOptions {
+            key: "cluster-bar",
+            edge: BarEdge::Top,
+            ..FiveZoneBarOptions::default()
+        };
+        let slots = FiveZoneSlots {
+            left: vec![cluster_item("left", state.left_w)],
+            center_begin: vec![cluster_item("cb", state.cb_w)],
+            center: (state.center_w > 0.0)
+                .then(|| cluster_item("center", state.center_w))
+                .into_iter()
+                .collect(),
+            center_end: vec![cluster_item("ce", state.ce_w)],
+            right: vec![cluster_item("right", state.right_w)],
+        };
+        compose_five_zone_bar(opts, slots, &look)
+    }
+
+    fn run_cluster(sizes: [f32; 5]) -> HashMap<String, [f32; 4]> {
+        let [left_w, cb_w, center_w, ce_w, right_w] = sizes;
+        let mut rt = Runtime::new(
+            ClusterState {
+                left_w,
+                cb_w,
+                center_w,
+                ce_w,
+                right_w,
+                rects: HashMap::new(),
+            },
+            cluster_view,
+            (1000.0, 30.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_font_smoothing(FontSmoothing::Off);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.state.rects
+    }
+
+    #[test]
+    fn compose_five_zone_bar_flanks_center_and_axis_when_center_is_empty() {
+        let with_center = run_cluster([80.0, 60.0, 100.0, 50.0, 160.0]);
+        let cb = with_center["cb"];
+        let c = with_center["center"];
+        let ce = with_center["ce"];
+        assert!(((c[0] + c[2] * 0.5) - 500.0).abs() <= 1.0);
+        assert!(((cb[0] + cb[2]) - c[0]).abs() <= 0.5);
+        assert!((ce[0] - (c[0] + c[2])).abs() <= 0.5);
+
+        let empty_center = run_cluster([80.0, 60.0, 0.0, 50.0, 160.0]);
+        let cb = empty_center["cb"];
+        let ce = empty_center["ce"];
+        assert!(((cb[0] + cb[2]) - 500.0).abs() <= 1.0);
+        assert!((ce[0] - 500.0).abs() <= 1.0);
+
+        let overflow_left = run_cluster([420.0, 120.0, 0.0, 50.0, 100.0]);
+        assert!(
+            overflow_left["cb"][0] >= overflow_left["left"][0] + overflow_left["left"][2] - 0.5
+        );
+        assert!(
+            (overflow_left["ce"][0] - (overflow_left["cb"][0] + overflow_left["cb"][2])).abs()
+                <= 0.5
+        );
+
+        let overflow_right = run_cluster([100.0, 50.0, 0.0, 120.0, 420.0]);
+        assert!(
+            overflow_right["ce"][0] + overflow_right["ce"][2] <= overflow_right["right"][0] + 0.5
+        );
+        assert!(
+            ((overflow_right["cb"][0] + overflow_right["cb"][2]) - overflow_right["ce"][0]).abs()
+                <= 0.5
+        );
+        assert_empty_center_geometry();
+    }
+
+    fn assert_empty_center_geometry() {
+        let centered = compute_five_zone_geometry(
+            1000.0,
+            8.0,
+            4.0,
+            false,
+            FiveZoneSizes {
+                left: 100.0,
+                center_begin: 80.0,
+                center: 0.0,
+                center_end: 60.0,
+                right: 120.0,
+            },
+        );
+        assert_eq!(centered.center_begin.end(), 500.0);
+        assert_eq!(centered.center_end.start, 500.0);
+
+        let overflow_left = compute_five_zone_geometry(
+            1000.0,
+            8.0,
+            4.0,
+            false,
+            FiveZoneSizes {
+                left: 400.0,
+                center_begin: 140.0,
+                center: 0.0,
+                center_end: 50.0,
+                right: 100.0,
+            },
+        );
+        assert_eq!(overflow_left.center_begin.start, overflow_left.left.end());
+        assert_eq!(
+            overflow_left.center_end.start,
+            overflow_left.center_begin.end()
+        );
+        assert!(overflow_left.center_end.end() <= overflow_left.right.start);
+
+        let overflow_right = compute_five_zone_geometry(
+            1000.0,
+            8.0,
+            4.0,
+            false,
+            FiveZoneSizes {
+                left: 100.0,
+                center_begin: 50.0,
+                center: 0.0,
+                center_end: 140.0,
+                right: 400.0,
+            },
+        );
+        assert_eq!(overflow_right.center_end.end(), overflow_right.right.start);
+        assert_eq!(
+            overflow_right.center_begin.end(),
+            overflow_right.center_end.start
+        );
+        assert!(overflow_right.center_begin.start >= overflow_right.left.end());
     }
 }

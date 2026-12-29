@@ -2,7 +2,7 @@
 
 use kylver_kit::{IconName, KylverLook};
 use kylver_services::{BarLayoutConfig, BarZone};
-use rune::{Color, Cursor, El, row, text};
+use rune::{Color, Cursor, El, el, row, spacer, text};
 
 use crate::controls::{
     card_surface, control_border, panel_border, readable_accent_ink, small_medium_font,
@@ -10,10 +10,17 @@ use crate::controls::{
 use crate::state::SettingsState;
 
 const ITEM_GAP: f32 = 4.0;
-const CLUSTER_GAP: f32 = 16.0;
+const ZONE_DIVIDER_WIDTH: f32 = 1.0;
+const DIVIDER_PAD: f32 = 4.0;
+const EMPTY_CENTER_GAP: f32 = 4.0;
+const OUTER_DIVIDER_SPAN: f32 = DIVIDER_PAD * 2.0 + ZONE_DIVIDER_WIDTH;
 const PREVIEW_PAD_X: f32 = 10.0;
 const OVERFLOW_CHIP_WIDTH: f32 = 30.0;
 const MAX_VISIBLE_WORKSPACES: u32 = 5;
+const DIVIDER_LEFT_CB_KEY: &str = "bar-preview-divider-left-center_begin";
+const DIVIDER_CB_CENTER_KEY: &str = "bar-preview-divider-center_begin-center";
+const DIVIDER_CENTER_CE_KEY: &str = "bar-preview-divider-center-center_end";
+const DIVIDER_CE_RIGHT_KEY: &str = "bar-preview-divider-center_end-right";
 
 pub(super) fn widget_icon(widget_id: &str) -> IconName {
     match widget_id {
@@ -57,12 +64,38 @@ fn overflow_priority(widget_id: &str) -> u8 {
     }
 }
 
-fn next_eviction_index(items: &[&str]) -> Option<usize> {
-    items
+fn next_eviction_target<'a>(
+    center_end: &[&'a str],
+    right: &[&'a str],
+) -> Option<(RightEvictionZone, usize)> {
+    let best_ce = center_end
         .iter()
         .enumerate()
         .min_by_key(|&(idx, id)| (overflow_priority(id), idx))
-        .map(|(idx, _)| idx)
+        .map(|(idx, id)| {
+            (
+                overflow_priority(id),
+                0u8,
+                idx,
+                RightEvictionZone::CenterEnd,
+            )
+        });
+    let best_r = right
+        .iter()
+        .enumerate()
+        .min_by_key(|&(idx, id)| (overflow_priority(id), idx))
+        .map(|(idx, id)| (overflow_priority(id), 1u8, idx, RightEvictionZone::Right));
+    best_ce
+        .into_iter()
+        .chain(best_r)
+        .min_by_key(|&(prio, zone_order, idx, _)| (prio, zone_order, idx))
+        .map(|(_, _, idx, zone)| (zone, idx))
+}
+
+#[derive(Clone, Copy)]
+enum RightEvictionZone {
+    CenterEnd,
+    Right,
 }
 
 #[derive(Clone, Copy)]
@@ -127,7 +160,9 @@ fn is_mono_sans(look: &KylverLook) -> bool {
 
 struct OverflowPlan<'a> {
     left: Vec<&'a str>,
+    center_begin: Vec<&'a str>,
     center: Vec<&'a str>,
+    center_end: Vec<&'a str>,
     right: Vec<&'a str>,
     overflow_count: usize,
     center_pinned: bool,
@@ -136,43 +171,40 @@ struct OverflowPlan<'a> {
 struct OverflowPlanner<'a> {
     metrics: PreviewMetrics,
     budget: f32,
-    side_budget: Option<f32>,
+    side_budget: f32,
+    inner_div_w: f32,
     left: Vec<&'a str>,
+    center_begin: Vec<&'a str>,
     center: Vec<&'a str>,
+    center_end: Vec<&'a str>,
     right: Vec<&'a str>,
     overflow_count: usize,
 }
 
 impl<'a> OverflowPlanner<'a> {
     fn new(layout: &'a BarLayoutConfig, available_width: f32, metrics: PreviewMetrics) -> Self {
-        let left: Vec<&str> = layout
-            .zone(BarZone::Left)
-            .iter()
-            .chain(layout.zone(BarZone::CenterBegin).iter())
-            .map(String::as_str)
-            .collect();
-        let center: Vec<&str> = layout
-            .zone(BarZone::Center)
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let right: Vec<&str> = layout
-            .zone(BarZone::CenterEnd)
-            .iter()
-            .chain(layout.zone(BarZone::Right).iter())
-            .map(String::as_str)
-            .collect();
-        let budget = (available_width - PREVIEW_PAD_X * 2.0).max(120.0);
+        let collect = |zone: BarZone| -> Vec<&'a str> {
+            layout.zone(zone).iter().map(String::as_str).collect()
+        };
+        let center = collect(BarZone::Center);
         let center_w = cluster_width(metrics, &center, 0.0);
-        let side_budget =
-            (center_w > 0.0).then(|| ((budget - center_w) * 0.5 - CLUSTER_GAP).max(0.0));
+        let (center_block_w, inner_div_w) = if center_w > 0.0 {
+            (center_w, OUTER_DIVIDER_SPAN)
+        } else {
+            (EMPTY_CENTER_GAP, DIVIDER_PAD + ZONE_DIVIDER_WIDTH)
+        };
+        let budget = (available_width - PREVIEW_PAD_X * 2.0).max(120.0);
+        let side_budget = ((budget - center_block_w) * 0.5).max(0.0);
         Self {
             metrics,
             budget,
             side_budget,
-            left,
+            inner_div_w,
+            left: collect(BarZone::Left),
+            center_begin: collect(BarZone::CenterBegin),
             center,
-            right,
+            center_end: collect(BarZone::CenterEnd),
+            right: collect(BarZone::Right),
             overflow_count: 0,
         }
     }
@@ -185,50 +217,77 @@ impl<'a> OverflowPlanner<'a> {
         }
     }
 
-    fn total_width(&self) -> f32 {
-        let clusters = [
-            cluster_width(self.metrics, &self.left, 0.0),
-            cluster_width(self.metrics, &self.center, 0.0),
-            cluster_width(self.metrics, &self.right, self.overflow_width()),
-        ];
-        let non_empty = clusters.iter().filter(|&&w| w > 0.0).count();
-        let gaps = non_empty.saturating_sub(1) as f32 * CLUSTER_GAP;
-        clusters.iter().sum::<f32>() + gaps
+    fn left_slot_width(&self) -> f32 {
+        cluster_width(self.metrics, &self.left, 0.0)
+            + OUTER_DIVIDER_SPAN
+            + cluster_width(self.metrics, &self.center_begin, 0.0)
+            + self.inner_div_w
     }
 
-    fn right_exceeds(&self) -> bool {
-        if self.right.is_empty() {
-            return false;
+    fn right_slot_width(&self) -> f32 {
+        self.inner_div_w
+            + cluster_width(self.metrics, &self.center_end, 0.0)
+            + OUTER_DIVIDER_SPAN
+            + cluster_width(self.metrics, &self.right, self.overflow_width())
+    }
+
+    fn center_block_width(&self) -> f32 {
+        if self.center.is_empty() {
+            EMPTY_CENTER_GAP
+        } else {
+            cluster_width(self.metrics, &self.center, 0.0)
         }
-        let right_w = cluster_width(self.metrics, &self.right, self.overflow_width());
-        self.side_budget.is_some_and(|side| right_w > side) || self.total_width() > self.budget
+    }
+
+    fn total_width(&self) -> f32 {
+        self.left_slot_width() + self.center_block_width() + self.right_slot_width()
     }
 
     fn left_exceeds(&self) -> bool {
-        let left_w = cluster_width(self.metrics, &self.left, 0.0);
-        self.side_budget.is_some_and(|side| left_w > side) || self.total_width() > self.budget
+        self.left_slot_width() > self.side_budget || self.total_width() > self.budget
+    }
+
+    fn evict_right(&mut self) -> bool {
+        let Some((zone, idx)) = next_eviction_target(&self.center_end, &self.right) else {
+            return false;
+        };
+        match zone {
+            RightEvictionZone::CenterEnd => {
+                self.center_end.remove(idx);
+            }
+            RightEvictionZone::Right => {
+                self.right.remove(idx);
+            }
+        }
+        self.overflow_count += 1;
+        true
+    }
+
+    fn evict_left(&mut self) -> bool {
+        if !self.center_begin.is_empty() && self.left.len() + self.center_begin.len() > 1 {
+            self.center_begin.pop();
+            self.overflow_count += 1;
+            return true;
+        }
+        if self.left.len() > 1 {
+            self.left.pop();
+            self.overflow_count += 1;
+            return true;
+        }
+        false
     }
 
     fn solve(mut self) -> OverflowPlan<'a> {
-        while self.right_exceeds() {
-            let Some(idx) = next_eviction_index(&self.right) else {
-                break;
-            };
-            self.right.remove(idx);
-            self.overflow_count += 1;
-        }
-        while self.left.len() > 1 && self.left_exceeds() {
-            self.left.pop();
-            self.overflow_count += 1;
-        }
-        let left_w = cluster_width(self.metrics, &self.left, 0.0);
-        let right_w = cluster_width(self.metrics, &self.right, self.overflow_width());
-        let center_pinned = self
-            .side_budget
-            .is_some_and(|side| left_w <= side && right_w <= side);
+        while self.right_slot_width() > self.side_budget && self.evict_right() {}
+        while self.left_exceeds() && self.evict_left() {}
+        while self.total_width() > self.budget && self.evict_right() {}
+        let center_pinned = self.left_slot_width() <= self.side_budget
+            && self.right_slot_width() <= self.side_budget;
         OverflowPlan {
             left: self.left,
+            center_begin: self.center_begin,
             center: self.center,
+            center_end: self.center_end,
             right: self.right,
             overflow_count: self.overflow_count,
             center_pinned,
@@ -278,6 +337,68 @@ impl PreviewRender<'_> {
         }
         r
     }
+
+    fn divider_tick(&self, key: &'static str) -> El {
+        let look = &self.state.look;
+        let color = look.kit.alpha(look.border_base, look.border_base.a * 0.65);
+        el().key(key)
+            .w(ZONE_DIVIDER_WIDTH)
+            .h(18.0)
+            .radius(look.round(0.5))
+            .fill(color)
+            .a11y_hidden()
+    }
+
+    fn padded_divider(&self, key: &'static str, pad_left: f32, pad_right: f32) -> El {
+        row()
+            .pl(pad_left)
+            .pr(pad_right)
+            .items_center()
+            .child(self.divider_tick(key))
+    }
+
+    fn center_block(&self, center: &[&str]) -> El {
+        if center.is_empty() {
+            el().key("bar-preview-center-empty")
+                .w(EMPTY_CENTER_GAP)
+                .h(18.0)
+                .a11y_hidden()
+        } else {
+            self.cluster(center, None)
+        }
+    }
+
+    fn left_parts(&self, plan: &OverflowPlan<'_>) -> [El; 6] {
+        let inner_right_pad = if plan.center.is_empty() {
+            0.0
+        } else {
+            DIVIDER_PAD
+        };
+        [
+            self.cluster(&plan.left, None),
+            spacer(),
+            self.padded_divider(DIVIDER_LEFT_CB_KEY, DIVIDER_PAD, DIVIDER_PAD),
+            spacer(),
+            self.cluster(&plan.center_begin, None),
+            self.padded_divider(DIVIDER_CB_CENTER_KEY, DIVIDER_PAD, inner_right_pad),
+        ]
+    }
+
+    fn right_parts(&self, plan: &OverflowPlan<'_>) -> [El; 6] {
+        let inner_left_pad = if plan.center.is_empty() {
+            0.0
+        } else {
+            DIVIDER_PAD
+        };
+        [
+            self.padded_divider(DIVIDER_CENTER_CE_KEY, inner_left_pad, DIVIDER_PAD),
+            self.cluster(&plan.center_end, None),
+            spacer(),
+            self.padded_divider(DIVIDER_CE_RIGHT_KEY, DIVIDER_PAD, DIVIDER_PAD),
+            spacer(),
+            self.cluster(&plan.right, Some(plan.overflow_count)),
+        ]
+    }
 }
 
 pub(super) fn bar_preview_strip(
@@ -294,9 +415,9 @@ pub(super) fn bar_preview_strip(
         metrics,
         selected_widget_id,
     };
-    let left_cluster = renderer.cluster(&plan.left, None);
-    let center_cluster = renderer.cluster(&plan.center, None);
-    let right_cluster = renderer.cluster(&plan.right, Some(plan.overflow_count));
+    let left_parts = renderer.left_parts(&plan);
+    let center_block = renderer.center_block(&plan.center);
+    let right_parts = renderer.right_parts(&plan);
 
     let label = if plan.overflow_count > 0 {
         format!(
@@ -315,7 +436,6 @@ pub(super) fn bar_preview_strip(
         .min_w(0.0)
         .h(38.0)
         .px(PREVIEW_PAD_X)
-        .gap(CLUSTER_GAP)
         .items_center()
         .radius(look.round(8.0))
         .fill(card_surface(look))
@@ -327,24 +447,19 @@ pub(super) fn bar_preview_strip(
             .grow(1.0)
             .w(0.0)
             .min_w(0.0)
-            .justify_start()
             .items_center()
-            .child(left_cluster);
+            .children(left_parts);
         let right_slot = row()
             .grow(1.0)
             .w(0.0)
             .min_w(0.0)
-            .justify_end()
             .items_center()
-            .child(right_cluster);
-        base.child(left_slot)
-            .child(center_cluster)
-            .child(right_slot)
+            .children(right_parts);
+        base.child(left_slot).child(center_block).child(right_slot)
     } else {
-        base.justify_between()
-            .child(left_cluster)
-            .child(center_cluster)
-            .child(right_cluster)
+        base.children(left_parts)
+            .child(center_block)
+            .children(right_parts)
     }
 }
 
