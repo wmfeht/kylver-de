@@ -68,7 +68,7 @@ const SCREENCAST_SPEC: ProbeSpec = ProbeSpec {
     category: "portals",
     name: "PipeWire screencast readiness",
     requirement: DiagnosticRequirement::Optional,
-    timeout_hint: "Screencast readiness check timed out.",
+    timeout_hint: "Screencast readiness check timed out. Check PipeWire and xdg-desktop-portal status.",
 };
 const POLKIT_SPEC: ProbeSpec = ProbeSpec {
     id: "auth.polkit",
@@ -82,7 +82,7 @@ const SESSION_SPEC: ProbeSpec = ProbeSpec {
     category: "session",
     name: "Session manager (logind / seatd)",
     requirement: DiagnosticRequirement::Required,
-    timeout_hint: "Session manager probe timed out.",
+    timeout_hint: "Session manager probe timed out. Check systemd-logind or seatd status.",
 };
 const UPOWER_SPEC: ProbeSpec = ProbeSpec {
     id: "power.upower",
@@ -96,14 +96,14 @@ const BRIGHTNESS_SPEC: ProbeSpec = ProbeSpec {
     category: "display",
     name: "Backlight & DDC brightness",
     requirement: DiagnosticRequirement::Optional,
-    timeout_hint: "Brightness interface probe timed out.",
+    timeout_hint: "Brightness interface probe timed out. Check sysfs backlight or ddcutil status.",
 };
 const GPU_VULKAN_SPEC: ProbeSpec = ProbeSpec {
     id: "display.gpu_vulkan",
     category: "display",
     name: "GPU / DRM / Vulkan",
     requirement: DiagnosticRequirement::Required,
-    timeout_hint: "GPU/Vulkan probe timed out.",
+    timeout_hint: "GPU/Vulkan probe timed out. Check /dev/dri devices and vulkaninfo.",
 };
 const XWAYLAND_SPEC: ProbeSpec = ProbeSpec {
     id: "display.xwayland",
@@ -117,7 +117,7 @@ const HELPERS_SPEC: ProbeSpec = ProbeSpec {
     category: "helpers",
     name: "Clipboard & screenshot helpers",
     requirement: DiagnosticRequirement::Optional,
-    timeout_hint: "Helper binary check timed out.",
+    timeout_hint: "Helper binary check timed out (wl-copy, wl-paste, grim, slurp, wf-recorder).",
 };
 const SHELL_SPEC: ProbeSpec = ProbeSpec {
     id: "shell.connection",
@@ -228,10 +228,10 @@ async fn probe_pipewire(opts: &DiagnosticsOptions) -> ProbeOutcome {
     if !has_any_pipewire_surface(pw_bin.as_deref(), pw_dump.as_deref(), socket_exists) {
         return ProbeOutcome::with_status(
             DiagnosticStatus::Missing,
-            "PipeWire binaries and socket were not found",
+            "PipeWire binaries (pipewire, pw-dump) and socket (pipewire-0) were not found",
         )
         .remediation(
-            "Install PipeWire using your distribution's package manager and enable the pipewire user service.",
+            "Install PipeWire (pipewire, pw-dump) using your distribution's package manager and enable pipewire.service.",
         );
     }
 
@@ -244,20 +244,26 @@ async fn probe_pipewire(opts: &DiagnosticsOptions) -> ProbeOutcome {
     classify_pw_dump_result(result, socket_exists, version)
 }
 
-fn pipewire_socket_only_outcome(socket_exists: bool, version: Option<String>) -> ProbeOutcome {
+pub(super) fn pipewire_socket_only_outcome(
+    socket_exists: bool,
+    version: Option<String>,
+) -> ProbeOutcome {
     if socket_exists {
         ProbeOutcome::ok("PipeWire socket is present (`pw-dump` unavailable for device check)")
             .version(version)
     } else {
-        ProbeOutcome::with_status(DiagnosticStatus::NotRunning, "PipeWire socket is missing")
-            .version(version)
-            .remediation(
-                "Start PipeWire via your user service manager (for example, pipewire.service).",
-            )
+        ProbeOutcome::with_status(
+            DiagnosticStatus::NotRunning,
+            "PipeWire socket (pipewire-0) is missing",
+        )
+        .version(version)
+        .remediation(
+            "Start PipeWire via your user service manager (for example, pipewire.service).",
+        )
     }
 }
 
-fn classify_pw_dump_result(
+pub(super) fn classify_pw_dump_result(
     result: Result<String, String>,
     socket_exists: bool,
     version: Option<String>,
@@ -266,7 +272,7 @@ fn classify_pw_dump_result(
         Ok(raw) => classify_pw_dump_json(&raw, socket_exists, version),
         Err(err) if !socket_exists => ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
-            "PipeWire daemon is not running",
+            "PipeWire daemon is not running (pipewire-0 socket missing)",
         )
         .version(version)
         .detail(Some(err))
@@ -279,7 +285,7 @@ fn classify_pw_dump_result(
         )
         .version(version)
         .detail(Some(err))
-        .remediation("Check PipeWire permissions and user service logs."),
+        .remediation("Check PipeWire permissions, user service logs, and `pw-dump` output."),
     }
 }
 
@@ -289,29 +295,44 @@ fn classify_pw_dump_json(raw: &str, socket_exists: bool, version: Option<String>
         Err(err) => {
             return ProbeOutcome::with_status(
                 DiagnosticStatus::Degraded,
-                "PipeWire responded with unreadable graph data",
+                "PipeWire responded with unreadable `pw-dump` graph data",
             )
             .version(version)
             .detail(Some(err))
             .remediation("Restart the PipeWire user service and verify `pw-dump` output.");
         }
     };
-    let summary = format!(
-        "PipeWire reachable ({} sink(s), {} source(s))",
-        counts.sinks, counts.sources
-    );
     let detail = Some(format!(
         "socket_present={socket_exists}, sinks={}, sources={}, wireplumber_node={}",
         counts.sinks, counts.sources, counts.has_wireplumber
     ));
     if counts.sinks == 0 && counts.sources == 0 {
+        let (summary, remediation) = if counts.has_wireplumber {
+            (
+                format!(
+                    "PipeWire reachable ({} sink(s), {} source(s))",
+                    counts.sinks, counts.sources
+                ),
+                "Check that audio hardware is available and WirePlumber has exposed sinks or sources.",
+            )
+        } else {
+            (
+                format!(
+                    "PipeWire reachable ({} sink(s), {} source(s); WirePlumber not detected)",
+                    counts.sinks, counts.sources
+                ),
+                "Check that WirePlumber or a PipeWire session manager is running and audio hardware is available.",
+            )
+        };
         return ProbeOutcome::with_status(DiagnosticStatus::Degraded, summary)
             .version(version)
             .detail(detail)
-            .remediation(
-                "Check that WirePlumber or a PipeWire session manager is running and audio hardware is available.",
-            );
+            .remediation(remediation);
     }
+    let summary = format!(
+        "PipeWire reachable ({} sink(s), {} source(s))",
+        counts.sinks, counts.sources
+    );
     ProbeOutcome::ok(summary).version(version).detail(detail)
 }
 
@@ -362,10 +383,10 @@ async fn probe_wireplumber(opts: &DiagnosticsOptions) -> ProbeOutcome {
     if !has_any_audio_manager(wp.as_deref(), wpctl.as_deref(), pulse_sock) {
         return ProbeOutcome::with_status(
             DiagnosticStatus::Missing,
-            "WirePlumber and PulseAudio compatibility socket were not found",
+            "WirePlumber (wireplumber, wpctl) and PulseAudio compatibility socket (pulse/native) were not found",
         )
         .remediation(
-            "Install WirePlumber (and pipewire-pulse if legacy audio apps need it) using your distribution's package manager.",
+            "Install WirePlumber (and pipewire-pulse for pulse/native compatibility) using your distribution's package manager.",
         );
     }
 
@@ -387,33 +408,42 @@ const fn has_any_audio_manager(wp: Option<&Path>, wpctl: Option<&Path>, pulse_so
     wp.is_some() || wpctl.is_some() || pulse_sock
 }
 
-fn classify_wireplumber(
+pub(super) fn classify_wireplumber(
     wp_running: bool,
     pulse_sock: bool,
     version: Option<String>,
     detail: Option<String>,
 ) -> ProbeOutcome {
-    if wp_running && pulse_sock {
-        return ProbeOutcome::ok("WirePlumber and PulseAudio compatibility are reachable")
+    match (wp_running, pulse_sock) {
+        (true, true) => ProbeOutcome::ok("WirePlumber and PulseAudio compatibility are reachable")
             .version(version)
-            .detail(detail);
-    }
-    if wp_running {
-        return ProbeOutcome::with_status(
+            .detail(detail),
+        (true, false) => ProbeOutcome::with_status(
             DiagnosticStatus::Degraded,
-            "WirePlumber is running; PulseAudio compatibility socket is absent",
+            "WirePlumber is running; PulseAudio compatibility socket (pulse/native) is absent",
         )
         .version(version)
         .detail(detail)
-        .remediation("Enable pipewire-pulse if applications require PulseAudio compatibility.");
+        .remediation(
+            "Enable pipewire-pulse if applications require PulseAudio (pulse/native) compatibility.",
+        ),
+        (false, true) => ProbeOutcome::with_status(
+            DiagnosticStatus::NotRunning,
+            "WirePlumber session manager is not responding",
+        )
+        .version(version)
+        .detail(detail)
+        .remediation("Start WirePlumber via your user service manager."),
+        (false, false) => ProbeOutcome::with_status(
+            DiagnosticStatus::NotRunning,
+            "WirePlumber is not responding and PulseAudio compatibility socket (pulse/native) is absent",
+        )
+        .version(version)
+        .detail(detail)
+        .remediation(
+            "Start WirePlumber via your user service manager, and enable pipewire-pulse for PulseAudio (pulse/native) compatibility.",
+        ),
     }
-    ProbeOutcome::with_status(
-        DiagnosticStatus::NotRunning,
-        "WirePlumber session manager is not responding",
-    )
-    .version(version)
-    .detail(detail)
-    .remediation("Start WirePlumber via your user service manager.")
 }
 
 async fn probe_system_daemon(spec: &'static SystemDaemonProbe) -> ProbeOutcome {
@@ -440,7 +470,8 @@ async fn probe_system_daemon(spec: &'static SystemDaemonProbe) -> ProbeOutcome {
 }
 
 async fn probe_bluez(opts: &DiagnosticsOptions) -> ProbeOutcome {
-    let rfkill = parse_rfkill_bluetooth_summary(&opts.sys_dir);
+    let rfkill = parse_rfkill_bluetooth_flags(&opts.sys_dir);
+    let rfkill_summary = rfkill.map(RfkillBluetoothFlags::summary);
     let (conn, owned) =
         match dbus_owner_check(BusKind::System, crate::bluetooth::BLUEZ_BUS_NAME).await {
             Ok(res) => res,
@@ -449,7 +480,7 @@ async fn probe_bluez(opts: &DiagnosticsOptions) -> ProbeOutcome {
                     DiagnosticStatus::NotRunning,
                     "System D-Bus unavailable while checking BlueZ",
                 )
-                .detail(Some(join_details(vec![Some(err), rfkill])))
+                .detail(Some(join_details(vec![Some(err), rfkill_summary])))
                 .remediation("Ensure the system D-Bus daemon is running.");
             }
         };
@@ -458,39 +489,76 @@ async fn probe_bluez(opts: &DiagnosticsOptions) -> ProbeOutcome {
             DiagnosticStatus::NotRunning,
             "BlueZ (`bluetoothd`) is not running on the system bus",
         )
-        .detail(rfkill)
+        .detail(rfkill_summary)
         .remediation("Start the BlueZ service if this system has Bluetooth hardware.");
     }
 
     let adapter_count = count_bluez_adapters(&conn).await;
     let detail = join_details(vec![
         adapter_count.map(|n| format!("adapters={n}")),
-        rfkill.clone(),
+        rfkill_summary,
     ]);
-    let blocked = rfkill
-        .as_deref()
-        .is_some_and(|s| s.contains("soft_blocked=true") || s.contains("hard_blocked=true"));
-    classify_bluez(adapter_count, blocked, detail)
+    classify_bluez(adapter_count, rfkill, detail)
 }
 
-fn classify_bluez(adapter_count: Option<usize>, blocked: bool, detail: String) -> ProbeOutcome {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RfkillBluetoothFlags {
+    pub(super) soft_blocked: bool,
+    pub(super) hard_blocked: bool,
+}
+
+impl RfkillBluetoothFlags {
+    fn summary(self) -> String {
+        format!(
+            "rfkill_bt=present, soft_blocked={}, hard_blocked={}",
+            self.soft_blocked, self.hard_blocked
+        )
+    }
+
+    const fn is_blocked(self) -> bool {
+        self.soft_blocked || self.hard_blocked
+    }
+}
+
+pub(super) fn classify_bluez(
+    adapter_count: Option<usize>,
+    rfkill: Option<RfkillBluetoothFlags>,
+    detail: String,
+) -> ProbeOutcome {
     let detail_opt = (!detail.is_empty()).then_some(detail);
-    match adapter_count {
-        Some(0) => ProbeOutcome::with_status(
+    match (adapter_count, rfkill.filter(|f| f.is_blocked())) {
+        (Some(0), _) => ProbeOutcome::with_status(
             DiagnosticStatus::Degraded,
             "BlueZ is running, but no Bluetooth adapters were detected",
         )
         .detail(detail_opt)
         .remediation("Check Bluetooth hardware presence and rfkill state."),
-        Some(n) if blocked => ProbeOutcome::with_status(
-            DiagnosticStatus::Degraded,
-            format!("BlueZ is running ({n} adapter(s)), but Bluetooth is rfkill-blocked"),
-        )
-        .detail(detail_opt)
-        .remediation("Unblock Bluetooth with `rfkill unblock bluetooth` or a hardware switch."),
-        Some(n) => ProbeOutcome::ok(format!("BlueZ is running ({n} adapter(s) detected)"))
+        (Some(n), Some(flags)) => {
+            let (reason, hint) = match (flags.soft_blocked, flags.hard_blocked) {
+                (true, true) => (
+                    "soft- and hard-blocked",
+                    "Unblock Bluetooth with a hardware radio switch and `rfkill unblock bluetooth`.",
+                ),
+                (true, false) => (
+                    "soft-blocked",
+                    "Unblock Bluetooth with `rfkill unblock bluetooth`.",
+                ),
+                (false, true) => (
+                    "hard-blocked",
+                    "Unblock Bluetooth with your hardware radio switch (rfkill hard block).",
+                ),
+                (false, false) => unreachable!(),
+            };
+            ProbeOutcome::with_status(
+                DiagnosticStatus::Degraded,
+                format!("BlueZ is running ({n} adapter(s)), but Bluetooth is {reason} by rfkill"),
+            )
+            .detail(detail_opt)
+            .remediation(hint)
+        }
+        (Some(n), None) => ProbeOutcome::ok(format!("BlueZ is running ({n} adapter(s) detected)"))
             .detail(detail_opt),
-        None => ProbeOutcome::ok("BlueZ is running on the system bus").detail(detail_opt),
+        (None, _) => ProbeOutcome::ok("BlueZ is running on the system bus").detail(detail_opt),
     }
 }
 
@@ -512,7 +580,12 @@ async fn count_bluez_adapters(conn: &zbus::Connection) -> Option<usize> {
     )
 }
 
+#[cfg(test)]
 pub(super) fn parse_rfkill_bluetooth_summary(sys_dir: &Path) -> Option<String> {
+    parse_rfkill_bluetooth_flags(sys_dir).map(RfkillBluetoothFlags::summary)
+}
+
+pub(super) fn parse_rfkill_bluetooth_flags(sys_dir: &Path) -> Option<RfkillBluetoothFlags> {
     let entries = std::fs::read_dir(sys_dir.join("class/rfkill")).ok()?;
     let mut found = false;
     let mut soft_blocked = false;
@@ -526,8 +599,9 @@ pub(super) fn parse_rfkill_bluetooth_summary(sys_dir: &Path) -> Option<String> {
         soft_blocked |= read_trimmed(&dir.join("soft")).as_deref() == Some("1");
         hard_blocked |= read_trimmed(&dir.join("hard")).as_deref() == Some("1");
     }
-    found.then(|| {
-        format!("rfkill_bt=present, soft_blocked={soft_blocked}, hard_blocked={hard_blocked}")
+    found.then_some(RfkillBluetoothFlags {
+        soft_blocked,
+        hard_blocked,
     })
 }
 
@@ -542,19 +616,30 @@ async fn probe_session_portal(
     bus_name: &str,
     binary: &str,
 ) -> ProbeOutcome {
-    let bin = find_executable(binary, &opts.path_dirs);
-    match dbus_owner_check(BusKind::Session, bus_name).await {
-        Ok((_, true)) => ProbeOutcome::ok(format!("{binary} is running on the session bus")),
-        Ok((_, false)) if bin.is_some() => ProbeOutcome::with_status(
+    let bin_found = find_executable(binary, &opts.path_dirs).is_some();
+    let owned = dbus_owner_check(BusKind::Session, bus_name)
+        .await
+        .map(|(_, owned)| owned);
+    classify_session_portal(binary, bin_found, owned)
+}
+
+pub(super) fn classify_session_portal(
+    binary: &str,
+    bin_found: bool,
+    bus_owned: Result<bool, String>,
+) -> ProbeOutcome {
+    match bus_owned {
+        Ok(true) => ProbeOutcome::ok(format!("{binary} is running on the session bus")),
+        Ok(false) if bin_found => ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
             format!("{binary} is installed but not active on the session bus"),
         )
         .remediation(format!(
             "Ensure {binary} is enabled via your user session manager."
         )),
-        Ok((_, false)) => ProbeOutcome::with_status(
+        Ok(false) => ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
-            format!("{binary} is not active on the session bus"),
+            format!("{binary} is not installed and not active on the session bus"),
         )
         .remediation(format!(
             "Install {binary} using your distribution's package manager to enable desktop portals."
@@ -569,33 +654,44 @@ async fn probe_session_portal(
 }
 
 async fn probe_kylver_portal(opts: &DiagnosticsOptions) -> ProbeOutcome {
-    let bin = find_executable("xdg-desktop-portal-kylver", &opts.path_dirs)
-        .or_else(|| find_executable("kylver-portal", &opts.path_dirs));
+    let bin_found = find_executable("xdg-desktop-portal-kylver", &opts.path_dirs)
+        .or_else(|| find_executable("kylver-portal", &opts.path_dirs))
+        .is_some();
     let impl_owned = session_bus_owned(PORTAL_KYLVER_BUS).await;
     let picker_owned = session_bus_owned(crate::portal_picker::PORTAL_PICKER_BUS_NAME).await;
     let detail = Some(format!(
-        "binary_found={}, portal_backend_owned={impl_owned}, picker_service_owned={picker_owned}",
-        bin.is_some()
+        "binary_found={bin_found}, portal_backend_owned={impl_owned}, picker_service_owned={picker_owned}"
     ));
+    classify_kylver_portal(bin_found, impl_owned, picker_owned).detail(detail)
+}
 
+pub(super) fn classify_kylver_portal(
+    bin_found: bool,
+    impl_owned: bool,
+    picker_owned: bool,
+) -> ProbeOutcome {
     if impl_owned {
-        ProbeOutcome::ok("Kylver desktop portal backend is active on the session bus")
-            .detail(detail)
-    } else if bin.is_some() || picker_owned {
-        ProbeOutcome::with_status(
-            DiagnosticStatus::NotRunning,
-            "Kylver portal backend is not currently active on the session bus",
-        )
-        .detail(detail)
-        .remediation("Start `xdg-desktop-portal-kylver` or verify portal configuration files.")
-    } else {
-        ProbeOutcome::with_status(
-            DiagnosticStatus::Missing,
-            "Kylver portal backend binary was not found on PATH",
-        )
-        .detail(detail)
-        .remediation("Install the Kylver portal package alongside Kylver.")
+        return ProbeOutcome::ok("Kylver desktop portal backend is active on the session bus");
     }
+    if bin_found {
+        return ProbeOutcome::with_status(
+            DiagnosticStatus::NotRunning,
+            "xdg-desktop-portal-kylver is installed but not active on the session bus",
+        )
+        .remediation("Start `xdg-desktop-portal-kylver` or verify portal configuration files.");
+    }
+    if picker_owned {
+        return ProbeOutcome::with_status(
+            DiagnosticStatus::NotRunning,
+            "xdg-desktop-portal-kylver binary is missing and backend is not active on the session bus",
+        )
+        .remediation("Install `xdg-desktop-portal-kylver` and verify portal configuration files.");
+    }
+    ProbeOutcome::with_status(
+        DiagnosticStatus::Missing,
+        "xdg-desktop-portal-kylver binary was not found on PATH",
+    )
+    .remediation("Install `xdg-desktop-portal-kylver` alongside Kylver.")
 }
 
 async fn probe_screencast(opts: &DiagnosticsOptions) -> ProbeOutcome {
@@ -604,24 +700,29 @@ async fn probe_screencast(opts: &DiagnosticsOptions) -> ProbeOutcome {
     let detail = Some(format!(
         "pipewire_socket={pw_socket}, desktop_portal_owned={portal_owned}"
     ));
+    classify_screencast(pw_socket, portal_owned).detail(detail)
+}
 
-    if pw_socket && portal_owned {
-        ProbeOutcome::ok("PipeWire socket and desktop portal are ready for screencasting")
-            .detail(detail)
-    } else if !pw_socket && !portal_owned {
-        ProbeOutcome::with_status(
+pub(super) fn classify_screencast(pw_socket: bool, portal_owned: bool) -> ProbeOutcome {
+    match (pw_socket, portal_owned) {
+        (true, true) => {
+            ProbeOutcome::ok("PipeWire socket and desktop portal are ready for screencasting")
+        }
+        (false, false) => ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
-            "Neither PipeWire nor xdg-desktop-portal is running",
+            "Neither PipeWire (pipewire-0) nor xdg-desktop-portal is running",
         )
-        .detail(detail)
-        .remediation("Start PipeWire and xdg-desktop-portal to enable screen sharing.")
-    } else {
-        ProbeOutcome::with_status(
+        .remediation("Start PipeWire and xdg-desktop-portal to enable screen sharing."),
+        (true, false) => ProbeOutcome::with_status(
             DiagnosticStatus::Degraded,
-            "Screencast prerequisites are only partially available",
+            "xdg-desktop-portal is not running (PipeWire is ready)",
         )
-        .detail(detail)
-        .remediation("Ensure both PipeWire and xdg-desktop-portal are running in this session.")
+        .remediation("Start xdg-desktop-portal in this session to enable screen sharing."),
+        (false, true) => ProbeOutcome::with_status(
+            DiagnosticStatus::Degraded,
+            "PipeWire socket (pipewire-0) is missing (xdg-desktop-portal is ready)",
+        )
+        .remediation("Start PipeWire in this session to enable screen sharing."),
     }
 }
 
@@ -641,7 +742,9 @@ async fn probe_polkit(opts: &DiagnosticsOptions) -> ProbeOutcome {
             .unwrap_or("missing")
     ));
 
-    let bus_owned = dbus_owner_check(BusKind::System, crate::polkit::POLKIT_BUS_NAME).await;
+    let bus_owned = dbus_owner_check(BusKind::System, crate::polkit::POLKIT_BUS_NAME)
+        .await
+        .map(|(_, owned)| owned);
     classify_polkit(
         bus_owned,
         helper.is_some(),
@@ -650,25 +753,31 @@ async fn probe_polkit(opts: &DiagnosticsOptions) -> ProbeOutcome {
     )
 }
 
-fn classify_polkit(
-    bus_owned: Result<(zbus::Connection, bool), String>,
+pub(super) fn classify_polkit(
+    bus_owned: Result<bool, String>,
     has_helper: bool,
     agent_registered: Option<bool>,
     detail: Option<String>,
 ) -> ProbeOutcome {
-    match bus_owned {
-        Ok((_, true)) if has_helper && agent_registered == Some(false) => {
-            ProbeOutcome::with_status(
-                DiagnosticStatus::Degraded,
-                "polkitd and helper are present, but Kylver agent is not registered",
-            )
-            .detail(detail)
-            .remediation("Check Kylver shell logs for polkit agent registration errors.")
-        }
-        Ok((_, true)) if has_helper => {
+    match (bus_owned, has_helper, agent_registered) {
+        (Ok(true), true, Some(false)) => ProbeOutcome::with_status(
+            DiagnosticStatus::Degraded,
+            "polkitd and polkit-agent-helper-1 are present, but Kylver polkit agent is not registered",
+        )
+        .detail(detail)
+        .remediation("Check Kylver shell logs for polkit agent registration errors."),
+        (Ok(true), true, _) => {
             ProbeOutcome::ok("polkitd and polkit-agent-helper-1 are available").detail(detail)
         }
-        Ok((_, true)) => ProbeOutcome::with_status(
+        (Ok(true), false, Some(false)) => ProbeOutcome::with_status(
+            DiagnosticStatus::Degraded,
+            "polkitd is running, but polkit-agent-helper-1 was not found and Kylver polkit agent is not registered",
+        )
+        .detail(detail)
+        .remediation(
+            "Install polkit or set `KYLVER_POLKIT_HELPER` to the path of `polkit-agent-helper-1`, and check Kylver shell logs for polkit agent registration errors.",
+        ),
+        (Ok(true), false, _) => ProbeOutcome::with_status(
             DiagnosticStatus::Degraded,
             "polkitd is running, but polkit-agent-helper-1 was not found",
         )
@@ -676,13 +785,21 @@ fn classify_polkit(
         .remediation(
             "Install polkit or set `KYLVER_POLKIT_HELPER` to the path of `polkit-agent-helper-1`.",
         ),
-        Ok((_, false)) => ProbeOutcome::with_status(
+        (Ok(false), true, _) => ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
             "polkitd is not running on the system bus",
         )
         .detail(detail)
         .remediation("Start the polkit service via your system service manager."),
-        Err(err) => ProbeOutcome::with_status(
+        (Ok(false), false, _) => ProbeOutcome::with_status(
+            DiagnosticStatus::NotRunning,
+            "polkitd is not running on the system bus and polkit-agent-helper-1 was not found",
+        )
+        .detail(detail)
+        .remediation(
+            "Install and start the polkit service (`polkitd`) via your system service manager, or set `KYLVER_POLKIT_HELPER` to the path of `polkit-agent-helper-1`.",
+        ),
+        (Err(err), _, _) => ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
             "System D-Bus unavailable while checking polkitd",
         )
@@ -765,7 +882,7 @@ async fn probe_brightness(opts: &DiagnosticsOptions) -> ProbeOutcome {
         )
         .detail(detail)
         .remediation(
-            "On desktops with external monitors, install `ddcutil` and enable i2c-dev permissions for brightness control.",
+            "Check sysfs backlight drivers for built-in displays, or install `ddcutil` and enable i2c-dev permissions for external monitors.",
         )
     }
 }
@@ -806,7 +923,7 @@ pub(super) fn collect_gpu_vulkan_summary(
             DiagnosticStatus::Missing,
             "No DRM GPU devices found under /dev/dri".to_owned(),
             detail,
-            Some("Check kernel GPU drivers and device permissions (video/render groups)."),
+            Some("Check kernel GPU drivers and /dev/dri device permissions (video/render groups)."),
         );
     }
     if icd_count == 0 {
@@ -814,7 +931,9 @@ pub(super) fn collect_gpu_vulkan_summary(
             DiagnosticStatus::Degraded,
             format!("Found {render_nodes} render node(s), but no Vulkan ICD manifests"),
             detail,
-            Some("Install Vulkan drivers for your GPU using your distribution's package manager."),
+            Some(
+                "Install Vulkan ICD drivers for your GPU using your distribution's package manager.",
+            ),
         );
     }
     (
@@ -865,11 +984,13 @@ async fn probe_xwayland(opts: &DiagnosticsOptions) -> ProbeOutcome {
         .detail(detail)
 }
 
+pub(super) const OPTIONAL_HELPERS: &[&str] =
+    &["wl-copy", "wl-paste", "grim", "slurp", "wf-recorder"];
+
 async fn probe_helpers(opts: &DiagnosticsOptions) -> ProbeOutcome {
-    const TOOLS: &[&str] = &["wl-copy", "wl-paste", "grim", "slurp", "wf-recorder"];
     let mut found = Vec::new();
     let mut missing = Vec::new();
-    for tool in TOOLS {
+    for tool in OPTIONAL_HELPERS {
         if find_executable(tool, &opts.path_dirs).is_some() {
             found.push(*tool);
         } else {
@@ -881,22 +1002,33 @@ async fn probe_helpers(opts: &DiagnosticsOptions) -> ProbeOutcome {
         found.join(", "),
         missing.join(", ")
     ));
+    classify_helpers(&found, &missing, OPTIONAL_HELPERS.len()).detail(detail)
+}
+
+pub(super) fn classify_helpers(found: &[&str], missing: &[&str], total: usize) -> ProbeOutcome {
     if missing.is_empty() {
-        ProbeOutcome::ok("All optional clipboard and capture helpers are installed").detail(detail)
-    } else if !found.is_empty() {
+        return ProbeOutcome::ok("All optional clipboard and capture helpers are installed");
+    }
+    let missing_list = missing.join(", ");
+    if !found.is_empty() {
         ProbeOutcome::with_status(
             DiagnosticStatus::Degraded,
-            format!("{}/{} optional helpers installed", found.len(), TOOLS.len()),
+            format!(
+                "{}/{total} optional helpers installed (missing: {missing_list})",
+                found.len()
+            ),
         )
-        .detail(detail)
-        .remediation("Install missing helper tools using your distribution's package manager if scripts rely on them.")
+        .remediation(format!(
+            "Install missing helper(s) ({missing_list}) using your distribution's package manager if scripts rely on them."
+        ))
     } else {
         ProbeOutcome::with_status(
             DiagnosticStatus::Missing,
-            "No external clipboard or capture helpers found on PATH",
+            format!("0/{total} optional helpers installed (missing: {missing_list})"),
         )
-        .detail(detail)
-        .remediation("Install wl-clipboard / grim / slurp if external workflows need them.")
+        .remediation(format!(
+            "Install missing helper(s) ({missing_list}) using your distribution's package manager if external workflows need them."
+        ))
     }
 }
 
@@ -909,7 +1041,7 @@ fn probe_shell(opts: &DiagnosticsOptions) -> ProbeOutcome {
     } else {
         ProbeOutcome::with_status(
             DiagnosticStatus::NotRunning,
-            "kylver-shell is not connected",
+            format!("kylver-shell is not connected (supervisor: {sup})"),
         )
         .detail(detail)
         .remediation(
