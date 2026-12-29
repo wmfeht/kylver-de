@@ -25,6 +25,7 @@ pub(super) struct NativeOutsideClickCtx<'a> {
     pub(super) theme_state: &'a Arc<Mutex<ThemePickerState>>,
     pub(super) wallpaper_state: &'a Arc<Mutex<WallpaperPickerState>>,
     pub(super) clipboard_state: &'a Arc<Mutex<crate::clipboard_modal::ClipboardModalState>>,
+    pub(super) clipboard_cache: &'a crate::clipboard_modal::PreviewCache,
     pub(super) emoji_state: &'a Arc<Mutex<crate::emoji_picker::EmojiPickerState>>,
     pub(super) hub: Option<&'a ServiceHub>,
 }
@@ -106,6 +107,7 @@ pub(super) fn dismiss_native_outside_click(
             .reduce(crate::clipboard_modal::ClipboardModalAction::Close {
                 reason: "outside_click",
             });
+        ctx.clipboard_cache.clear();
         return true;
     }
     if ctx.ext_id == EMOJI_PICKER_MODAL_ID {
@@ -332,5 +334,73 @@ fn apply_wallpaper_revert_effect(
             }
         },
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use kylver_services::ServiceHub;
+    use kylver_shell_core::{ComponentHost, ShellDispatcher, SurfaceContext};
+
+    use super::*;
+    use crate::clipboard_modal::{ClipboardModalAction, ClipboardModalState, PreviewCache};
+
+    struct EmptyComponent;
+
+    impl kylver_shell_core::ShellComponent for EmptyComponent {
+        fn spec(&self) -> kylver_shell_core::SurfaceSpec {
+            kylver_shell_core::SurfaceSpec::tooltip()
+        }
+
+        fn view(&self, _ctx: &SurfaceContext, _cx: &mut rune::Cx<ComponentHost>) -> El {
+            rune::el()
+        }
+    }
+
+    #[test]
+    fn outside_click_dismiss_clears_clipboard_preview_cache() {
+        let theme_state = Arc::new(Mutex::new(ThemePickerState::default()));
+        let wallpaper_state = Arc::new(Mutex::new(WallpaperPickerState::default()));
+        let clipboard_state = Arc::new(Mutex::new(ClipboardModalState::default()));
+        let emoji_state = Arc::new(Mutex::new(crate::emoji_picker::EmojiPickerState::default()));
+        let clipboard_cache = PreviewCache::default();
+
+        let _ = clipboard_state
+            .lock()
+            .expect("state lock")
+            .reduce(ClipboardModalAction::Open {
+                query: String::new(),
+            });
+        clipboard_cache.seed_failed_for_test("/tmp/sample.png", 64);
+        assert_eq!(clipboard_cache.entry_count(), 1);
+
+        let hub = ServiceHub::offline();
+        let snap = Arc::new(hub.snapshot());
+        let ctx = SurfaceContext::new("luau-modal", snap, None, (800.0, 600.0), 1.0, true);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut host = ComponentHost::new(
+            Box::new(EmptyComponent),
+            ctx,
+            ShellDispatcher::from_mpsc(tx),
+        );
+
+        let handled = dismiss_native_outside_click(
+            &NativeOutsideClickCtx {
+                ext_id: CLIPBOARD_MODAL_ID,
+                theme_state: &theme_state,
+                wallpaper_state: &wallpaper_state,
+                clipboard_state: &clipboard_state,
+                clipboard_cache: &clipboard_cache,
+                emoji_state: &emoji_state,
+                hub: Some(&hub),
+            },
+            &mut host,
+        );
+        assert!(handled);
+        assert!(!clipboard_state.lock().expect("state lock").opened);
+        assert_eq!(clipboard_cache.entry_count(), 0);
+        hub.stop();
     }
 }

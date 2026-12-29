@@ -9,6 +9,7 @@ mod view_panes;
 
 pub use bar_button::clipboard_bar_widget;
 pub use overlay::ClipboardModalOverlay;
+pub(crate) use preview_cache::PreviewCache;
 pub use state::{
     ClipboardItem, ClipboardItemKind, ClipboardModalAction, ClipboardModalEffect,
     ClipboardModalState,

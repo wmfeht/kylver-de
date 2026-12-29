@@ -77,6 +77,11 @@ impl ClipboardModalOverlay {
         Arc::clone(&self.state)
     }
 
+    #[must_use]
+    pub(crate) fn preview_cache(&self) -> PreviewCache {
+        self.preview_cache.clone()
+    }
+
     pub fn open(&self, args: &serde_json::Value) {
         let query = args
             .get("query")

@@ -123,7 +123,7 @@ fn build_list_pane(
         .split_whitespace()
         .next()
         .unwrap_or("")
-        .to_ascii_lowercase();
+        .to_lowercase();
     let mut scroll = list_scroll_container(layout, vctx);
     for (idx, entry) in state.filtered[start..end].iter().enumerate() {
         let abs_idx = start + idx;
@@ -176,7 +176,7 @@ fn list_scroll_container(layout: &Layout, vctx: &ViewCtx<'_>) -> El {
         };
         (layout.pane_height - sub).max(48.0)
     };
-    let state_wheel = Arc::clone(vctx.state_ref);
+    let dispatch_wheel = Arc::clone(&vctx.dispatch);
     col()
         .key("clipboard-list-scroll")
         .w(layout.list_width)
@@ -188,15 +188,12 @@ fn list_scroll_container(layout: &Layout, vctx: &ViewCtx<'_>) -> El {
         .pb(2.0)
         .gap(4.0)
         .on_wheel(
-            move |_s: &mut ComponentHost, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
+            move |host: &mut ComponentHost, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
                 let dir = wheel_direction(&ev);
                 if dir == 0 {
                     return false;
                 }
-                let _ = state_wheel
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .reduce(ClipboardModalAction::Wheel(dir));
+                dispatch_wheel(ClipboardModalAction::Wheel(dir), host);
                 true
             },
         )
@@ -359,7 +356,10 @@ fn build_highlighted_preview(spec: HighlightSpec<'_>, look: &KylverLook) -> El {
     t
 }
 
-fn split_highlight<'a>(preview: &'a str, token: &str) -> Option<(&'a str, &'a str, &'a str)> {
+pub(super) fn split_highlight<'a>(
+    preview: &'a str,
+    token: &str,
+) -> Option<(&'a str, &'a str, &'a str)> {
     if token.is_empty() {
         return None;
     }

@@ -182,23 +182,20 @@ fn build_category_tabs(
     radii: &Radii,
     vctx: &ViewCtx<'_>,
 ) -> El {
-    let state_wheel = Arc::clone(vctx.state_ref);
+    let dispatch_wheel = Arc::clone(&vctx.dispatch);
     row()
         .key("emoji-category-tabs")
         .w(layout.width)
         .gap(6.0)
         .items_center()
         .on_wheel(
-            move |_s: &mut ComponentHost, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
+            move |host: &mut ComponentHost, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
                 let dir = wheel_direction(&ev);
                 if dir == 0 {
                     return false;
                 }
                 let delta = if dir > 0 { -1 } else { 1 };
-                let _ = state_wheel
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .reduce(EmojiPickerAction::CycleCategory(delta));
+                dispatch_wheel(EmojiPickerAction::CycleCategory(delta), host);
                 true
             },
         )
@@ -364,20 +361,17 @@ fn build_grid_content(
         return empty_grid(state, layout, vctx.look);
     }
     let emoji_grid = build_emoji_grid(state, layout, radii, vctx);
-    let state_wheel = Arc::clone(vctx.state_ref);
+    let dispatch_wheel = Arc::clone(&vctx.dispatch);
     el().key("emoji-grid-scroll")
         .w(layout.width)
         .center()
         .on_wheel(
-            move |_s: &mut ComponentHost, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
+            move |host: &mut ComponentHost, ev: rune::WheelEvent, _tx: &mut rune::Tx| {
                 let dir = wheel_direction(&ev);
                 if dir == 0 {
                     return false;
                 }
-                let _ = state_wheel
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .reduce(EmojiPickerAction::Wheel(dir));
+                dispatch_wheel(EmojiPickerAction::Wheel(dir), host);
                 true
             },
         )

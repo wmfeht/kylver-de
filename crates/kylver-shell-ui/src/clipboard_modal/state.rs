@@ -445,7 +445,7 @@ impl ClipboardModalState {
     }
 
     fn rebuild_filtered(&mut self, keep_id: Option<&str>) {
-        let q = self.query.trim().to_ascii_lowercase();
+        let q = self.query.trim().to_lowercase();
         let tokens: Vec<&str> = q.split_whitespace().collect();
         let out = filter_and_rank(&self.entries, &tokens);
         self.filtered = out;

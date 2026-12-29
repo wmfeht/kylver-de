@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use kylver_services::{EmojiPickerConfig, ServiceHub};
-use kylver_shell_core::SurfaceContext;
+use kylver_shell_core::{ShellDispatcher, SurfaceContext};
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::catalog::{CatalogPaths, load_catalog, load_recents, save_recents_atomic};
+use super::catalog::{
+    CatalogPaths, MAX_CATALOG_BYTES, load_catalog, load_recents, resolve_recents_path,
+    save_recents_atomic, temp_recents_path,
+};
+use super::overlay::EmojiPickerOverlay;
 use super::state::{EmojiPickerAction, EmojiPickerEffect, EmojiPickerState, MoveDir};
 use super::{EMOJI_PICKER_COMMANDS, EMOJI_PICKER_MODAL_ID, emoji_bar_widget, is_emoji_picker_id};
 
@@ -180,4 +187,132 @@ fn config_sync_trims_recents_and_bar_widget_renders() {
     let _closed = emoji_bar_widget(&ctx, &look, false, false);
     let _open_vert = emoji_bar_widget(&ctx, &look, true, true);
     hub.stop();
+}
+
+#[test]
+fn overlay_copy_failure_keeps_modal_open_and_skips_recents_save() {
+    let dir = TempDir::new().expect("tempdir");
+    let recents_path = dir.path().join("emojis/recents.json");
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let close_counter = Arc::clone(&close_calls);
+    let overlay = EmojiPickerOverlay::new(None, dispatcher)
+        .with_copy_hook(Arc::new(|_| Err("wl-copy failed".to_owned())))
+        .with_on_close(Arc::new(move |_, _| {
+            close_counter.fetch_add(1, Ordering::Relaxed);
+        }));
+
+    let inline = json!([
+        { "glyph": "🚀", "name": "rocket", "keywords": ["launch"], "category": "Travel & Places" }
+    ]);
+    overlay.open(
+        &json!({
+            "emojis": inline,
+            "recents_path": recents_path.to_string_lossy(),
+        }),
+        (1280.0, 720.0),
+        1.0,
+    );
+    overlay.dispatch_action(EmojiPickerAction::SelectEmoji { index: 0 });
+
+    assert_eq!(close_calls.load(Ordering::Relaxed), 0);
+    assert!(!recents_path.exists());
+    let st = overlay.state_handle().lock().expect("state lock").clone();
+    assert!(st.opened);
+    assert!(st.recents.is_empty());
+    assert!(st.last_error.is_some());
+}
+
+#[test]
+fn load_catalog_fallback_chain_and_path_and_size_guards() {
+    let dir = TempDir::new().expect("tempdir");
+    let explicit_file = dir.path().join("explicit.json");
+    let config_file = dir.path().join("config.json");
+    let oversized_file = dir.path().join("oversized.json");
+    let sample_a = json!([{ "glyph": "🦀", "name": "crab", "category": "Animals & Nature" }]);
+    let sample_b = json!([{ "glyph": "🐙", "name": "octopus", "category": "Animals & Nature" }]);
+    std::fs::write(&explicit_file, sample_a.to_string()).expect("write explicit");
+    std::fs::write(&config_file, sample_b.to_string()).expect("write config");
+    let big = std::fs::File::create(&oversized_file).expect("create oversized");
+    big.set_len(MAX_CATALOG_BYTES + 1).expect("grow oversized");
+
+    let explicit_str = explicit_file.to_string_lossy();
+    let config_str = config_file.to_string_lossy();
+    let oversized_str = oversized_file.to_string_lossy();
+
+    let hit_explicit = load_catalog(
+        CatalogPaths {
+            explicit_path: &explicit_str,
+            config_path: &config_str,
+        },
+        None,
+    );
+    assert_eq!(hit_explicit.entries[0].glyph, "🦀");
+
+    let invalid_paths = [
+        "relative/emojis.json",
+        "/tmp/../etc/passwd",
+        "//server/share/emojis.json",
+        "file:///tmp/emojis.json",
+        "/tmp/bad\\emojis.json",
+        "/tmp/bad\nemojis.json",
+    ];
+    for bad in invalid_paths {
+        assert!(
+            resolve_recents_path(bad).is_none(),
+            "expected reject: {bad}"
+        );
+        let fallback = load_catalog(
+            CatalogPaths {
+                explicit_path: bad,
+                config_path: &config_str,
+            },
+            None,
+        );
+        assert_eq!(fallback.entries[0].glyph, "🐙", "fallback failed for {bad}");
+    }
+
+    let after_oversized = load_catalog(
+        CatalogPaths {
+            explicit_path: &oversized_str,
+            config_path: &config_str,
+        },
+        None,
+    );
+    assert_eq!(after_oversized.entries[0].glyph, "🐙");
+
+    let custom_ext = dir.path().join("recents.custom");
+    let t0 = temp_recents_path(&custom_ext, 0).expect("tmp 0");
+    let t1 = temp_recents_path(&custom_ext, 1).expect("tmp 1");
+    assert_ne!(t0, t1);
+    let t0_name = t0.file_name().expect("filename").to_string_lossy();
+    assert!(t0_name.starts_with("recents.custom.tmp."), "{t0_name}");
+    save_recents_atomic(&custom_ext, &["🦀".to_owned()]).expect("save custom ext");
+    assert_eq!(load_recents(Some(&custom_ext), 8), vec!["🦀".to_owned()]);
+}
+
+#[test]
+fn search_ranks_exact_before_name_before_other() {
+    let mut state = EmojiPickerState::default();
+    let inline = json!([
+        { "glyph": "🐯", "name": "tiger", "keywords": ["cat"], "category": "Animals & Nature" },
+        { "glyph": "😺", "name": "cat face", "keywords": ["smile"], "category": "Animals & Nature" },
+        { "glyph": "🐱", "name": "cat", "keywords": ["pet"], "category": "Animals & Nature" },
+    ]);
+    state.apply_catalog(load_catalog(
+        CatalogPaths {
+            explicit_path: "",
+            config_path: "",
+        },
+        Some(&inline),
+    ));
+    let _ = state.reduce(EmojiPickerAction::Open {
+        query: "cat".to_owned(),
+        category: "All".to_owned(),
+        recents_override: String::new(),
+        page_rows: 2,
+    });
+    let glyphs: Vec<&str> = state.filtered.iter().map(|e| e.glyph.as_str()).collect();
+    assert_eq!(glyphs, vec!["🐱", "😺", "🐯"]);
 }

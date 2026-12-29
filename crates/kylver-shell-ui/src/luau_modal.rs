@@ -324,6 +324,7 @@ impl LuauModalSurface {
             let theme_state = self.native_theme_picker.state_handle();
             let wallpaper_state = self.native_wallpaper_picker.state_handle();
             let clipboard_state = self.native_clipboard_modal.state_handle();
+            let clipboard_cache = self.native_clipboard_modal.preview_cache();
             let emoji_state = self.native_emoji_picker.state_handle();
             let hub = self.hub.clone();
             backdrop = backdrop.label("Dismiss dialog");
@@ -335,6 +336,7 @@ impl LuauModalSurface {
                             theme_state: &theme_state,
                             wallpaper_state: &wallpaper_state,
                             clipboard_state: &clipboard_state,
+                            clipboard_cache: &clipboard_cache,
                             emoji_state: &emoji_state,
                             hub: hub.as_ref(),
                         },

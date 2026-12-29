@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: MIT
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kylver_services::{ClipboardEntry, ClipboardEntryType, ClipboardModalConfig, ServiceHub};
-use kylver_shell_core::{ActiveModalState, ShellAction, ShellDispatcher, SurfaceContext};
+use kylver_shell_core::{
+    ActiveModal, ActiveModalState, ShellAction, ShellDispatcher, SurfaceContext,
+};
+use serde_json::json;
 use tempfile::TempDir;
 
+use super::overlay::ClipboardModalOverlay;
 use super::preview_cache::{PreviewCache, PreviewStatus};
 use super::state::{
     ClipboardItemKind, ClipboardModalAction, ClipboardModalEffect, ClipboardModalState,
     build_text_preview, sanitize_detail_text, utf8_truncate,
 };
+use super::view_panes::split_highlight;
 use super::{CLIPBOARD_COMMANDS, CLIPBOARD_MODAL_ID, clipboard_bar_widget, is_clipboard_modal_id};
 
 fn base_entry(id: &str, entry_type: ClipboardEntryType, pinned: bool) -> ClipboardEntry {
@@ -166,37 +172,66 @@ fn deferred_close_keeps_modal_open_when_copy_fails() {
 
 #[test]
 fn failed_overlay_copy_keeps_modal_open_and_sets_error() {
-    let dir = TempDir::new().expect("tempdir");
-    let paths = kylver_services::ClipboardHistoryPaths::from_root(dir.path().to_path_buf());
-    let svc = kylver_services::ClipboardHistoryService::offline_with_programs(
-        paths,
-        50,
-        "/nonexistent/kylver-wl-copy",
-        "/nonexistent/kylver-wl-paste",
-    );
-    let _ = svc.record_text("alpha", &["text/plain"]);
-    let entry_id = svc.list()[0].id.clone();
-
     let (tx, _rx) = std::sync::mpsc::channel();
     let dispatcher = ShellDispatcher::from_mpsc(tx);
     let active = ActiveModalState::new();
     let hub = ServiceHub::offline();
-    // Directly exercise error handling via state reducer + service error assertion.
-    let err = svc
-        .copy_entry(&entry_id)
-        .expect_err("missing wl-copy fails");
+    hub.clipboard()
+        .record_text("alpha", &["text/plain"])
+        .expect("record alpha");
+    let stale_entries = hub.clipboard().list();
+    let entry_id = stale_entries[0].id.clone();
+
+    let (_, spec) = crate::resolve_native_modal(CLIPBOARD_MODAL_ID).expect("clipboard spec");
+    let _ = active.set(ActiveModal {
+        ext_id: CLIPBOARD_MODAL_ID.to_owned(),
+        spec,
+        args: json!({}),
+        monitor: None,
+    });
+    let close_calls = Arc::new(AtomicUsize::new(0));
+    let close_counter = Arc::clone(&close_calls);
+    let overlay = ClipboardModalOverlay::new(Some(hub.clone()), active.clone(), dispatcher)
+        .with_on_close(Arc::new(move |_, _| {
+            close_counter.fetch_add(1, Ordering::Relaxed);
+        }));
+    overlay.open(&json!({}));
+
+    // Simulate a concurrent removal after the UI rendered the entry so copy_entry fails.
+    let _ = hub.clipboard().delete_entry(&entry_id);
+    let _ = overlay
+        .state_handle()
+        .lock()
+        .expect("state lock")
+        .reduce(ClipboardModalAction::SyncEntries(stale_entries));
+    overlay.dispatch_action(ClipboardModalAction::ActivateSelected);
+
+    assert!(active.is_open());
+    assert_eq!(close_calls.load(Ordering::Relaxed), 0);
+    let st = overlay.state_handle().lock().expect("state lock").clone();
+    assert!(st.opened);
+    assert!(st.pending_paste_id.is_none());
+    assert!(st.last_error.is_some());
+    hub.stop();
+}
+
+#[test]
+fn unicode_case_insensitive_search_and_highlight() {
     let mut state = ClipboardModalState::default();
     let _ = state.reduce(ClipboardModalAction::Open {
         query: String::new(),
     });
-    let _ = state.reduce(ClipboardModalAction::SyncEntries(svc.list()));
-    let _ = state.reduce(ClipboardModalAction::ActivateSelected);
-    let _ = state.reduce(ClipboardModalAction::ActionFailed(err.to_string()));
-    assert!(state.opened);
-    assert!(state.last_error.is_some());
-    assert!(!active.is_open());
-    drop(dispatcher);
-    hub.stop();
+    let _ = state.reduce(ClipboardModalAction::SyncEntries(vec![
+        text_entry("u1", "café au lait", false),
+        text_entry("u2", "espresso", false),
+    ]));
+    let _ = state.reduce(ClipboardModalAction::TypeText("CAFÉ".to_owned()));
+    assert_eq!(state.filtered.len(), 1);
+    assert_eq!(state.filtered[0].id, "u1");
+    assert_eq!(
+        split_highlight("café au lait", &"CAFÉ".to_lowercase()),
+        Some(("", "café", " au lait"))
+    );
 }
 
 #[test]

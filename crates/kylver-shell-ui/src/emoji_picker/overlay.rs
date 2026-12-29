@@ -14,12 +14,16 @@ use super::state::{EmojiPickerAction, EmojiPickerEffect, EmojiPickerState, MoveD
 use super::view::{DispatchFn, ViewCtx, render_emoji_picker};
 
 type CloseCallback = Arc<dyn Fn(&str, &ShellDispatcher) + Send + Sync>;
+#[cfg(test)]
+type CopyHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 pub(super) struct EffectCtx<'a> {
     pub(super) state_ref: &'a Arc<Mutex<EmojiPickerState>>,
     pub(super) hub: Option<&'a ServiceHub>,
     pub(super) dispatcher: &'a ShellDispatcher,
     pub(super) on_close_cb: Option<&'a CloseCallback>,
+    #[cfg(test)]
+    pub(super) copy_hook: Option<&'a CopyHook>,
 }
 
 pub struct EmojiPickerOverlay {
@@ -27,6 +31,8 @@ pub struct EmojiPickerOverlay {
     hub: Option<ServiceHub>,
     dispatcher: ShellDispatcher,
     on_close_cb: Option<CloseCallback>,
+    #[cfg(test)]
+    copy_hook: Option<CopyHook>,
 }
 
 impl std::fmt::Debug for EmojiPickerOverlay {
@@ -46,7 +52,15 @@ impl EmojiPickerOverlay {
             hub,
             dispatcher,
             on_close_cb: None,
+            #[cfg(test)]
+            copy_hook: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_copy_hook(mut self, hook: CopyHook) -> Self {
+        self.copy_hook = Some(hook);
+        self
     }
 
     #[must_use]
@@ -138,6 +152,8 @@ impl EmojiPickerOverlay {
             hub: self.hub.as_ref(),
             dispatcher: &self.dispatcher,
             on_close_cb: self.on_close_cb.as_ref(),
+            #[cfg(test)]
+            copy_hook: self.copy_hook.as_ref(),
         };
         execute_effects(effects, &ectx);
     }
@@ -152,6 +168,8 @@ impl EmojiPickerOverlay {
         let hub = self.hub.clone();
         let dispatcher = self.dispatcher.clone();
         let on_close_cb = self.on_close_cb.clone();
+        #[cfg(test)]
+        let copy_hook = self.copy_hook.clone();
         let dispatch: DispatchFn =
             Arc::new(move |action: EmojiPickerAction, host: &mut ComponentHost| {
                 let effects = state_ref
@@ -163,6 +181,8 @@ impl EmojiPickerOverlay {
                     hub: hub.as_ref(),
                     dispatcher: &dispatcher,
                     on_close_cb: on_close_cb.as_ref(),
+                    #[cfg(test)]
+                    copy_hook: copy_hook.as_ref(),
                 };
                 execute_effects(effects, &ectx);
                 host.dispatch(ShellAction::RequestRedraw);
@@ -243,13 +263,23 @@ pub(super) fn execute_effects(effects: Vec<EmojiPickerEffect>, ectx: &EffectCtx<
     }
 }
 
-fn execute_copy(glyph: &str, ectx: &EffectCtx<'_>) {
+fn copy_glyph_via_ctx(glyph: &str, ectx: &EffectCtx<'_>) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(hook) = ectx.copy_hook {
+        return hook(glyph);
+    }
     let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
-    let copy_res = match ectx.hub {
-        Some(hub) => hub.clipboard().copy_text(glyph, wayland_display.as_deref()),
+    match ectx.hub {
+        Some(hub) => hub
+            .clipboard()
+            .copy_text(glyph, wayland_display.as_deref())
+            .map_err(|err| err.to_string()),
         None => Ok(()),
-    };
-    match copy_res {
+    }
+}
+
+fn execute_copy(glyph: &str, ectx: &EffectCtx<'_>) {
+    match copy_glyph_via_ctx(glyph, ectx) {
         Ok(()) => {
             let follow_up = ectx
                 .state_ref

@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: MIT
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
+use crate::picker_common::sanitize_local_path;
+
 const BUNDLED_EMOJIS_JSON: &str = include_str!("../../../../data/emojis/emojis.json");
+pub(super) const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
+static RECENTS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const SYSTEM_DATA_PATHS: &[&str] = &[
     "/usr/share/kylver/emojis/emojis.json",
@@ -68,9 +74,19 @@ pub(super) fn load_catalog(
 }
 
 fn try_read_catalog(path: &Path) -> Option<LoadedCatalog> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let val = serde_json::from_str::<Value>(&raw).ok()?;
+    let bytes = read_bounded_file(path, MAX_CATALOG_BYTES)?;
+    let val = serde_json::from_slice::<Value>(&bytes).ok()?;
     parse_catalog_value(&val, &path.to_string_lossy())
+}
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 <= max_bytes).then_some(buf)
 }
 
 fn candidate_dataset_paths(paths: CatalogPaths<'_>) -> Vec<PathBuf> {
@@ -81,11 +97,11 @@ fn candidate_dataset_paths(paths: CatalogPaths<'_>) -> Vec<PathBuf> {
             out.push(p);
         }
     };
-    if !paths.explicit_path.trim().is_empty() {
-        push(PathBuf::from(paths.explicit_path.trim()));
+    if let Some(safe) = sanitize_local_path(Some(paths.explicit_path.trim())) {
+        push(PathBuf::from(safe));
     }
-    if !paths.config_path.trim().is_empty() {
-        push(PathBuf::from(paths.config_path.trim()));
+    if let Some(safe) = sanitize_local_path(Some(paths.config_path.trim())) {
+        push(PathBuf::from(safe));
     }
     if let Some(data_dir) = xdg_data_dir() {
         push(data_dir.join("kylver/emojis/emojis.json"));
@@ -189,7 +205,7 @@ fn derive_name(keywords: &str) -> String {
 pub(super) fn resolve_recents_path(explicit_path: &str) -> Option<PathBuf> {
     let trimmed = explicit_path.trim();
     if !trimmed.is_empty() {
-        return Some(PathBuf::from(trimmed));
+        return sanitize_local_path(Some(trimmed)).map(PathBuf::from);
     }
     kylver_services::kylver_state_dir().map(|dir| dir.join("emojis/recents.json"))
 }
@@ -224,14 +240,28 @@ fn extract_recent_glyph(item: &Value) -> Option<&str> {
     glyph.filter(|s| !s.is_empty())
 }
 
+pub(super) fn temp_recents_path(path: &Path, seq: u64) -> std::io::Result<PathBuf> {
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing filename"))?
+        .to_os_string();
+    name.push(format!(".tmp.{}.{seq}", std::process::id()));
+    Ok(path.with_file_name(name))
+}
+
 pub(super) fn save_recents_atomic(path: &Path, recents: &[String]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string(recents).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let seq = RECENTS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = temp_recents_path(path, seq)?;
     std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn xdg_data_dir() -> Option<PathBuf> {

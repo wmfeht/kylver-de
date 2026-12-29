@@ -61,7 +61,7 @@ impl CacheInner {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct PreviewCache {
+pub(crate) struct PreviewCache {
     inner: Arc<Mutex<CacheInner>>,
 }
 
@@ -70,7 +70,7 @@ impl PreviewCache {
         Self::default()
     }
 
-    pub(super) fn clear(&self) {
+    pub(crate) fn clear(&self) {
         let mut inner = self
             .inner
             .lock()
@@ -80,6 +80,30 @@ impl PreviewCache {
         inner.order.clear();
         inner.pending.clear();
         inner.queue.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_failed_for_test(&self, path: &str, max_px: u32) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.insert(
+            PreviewKey {
+                path: path.to_owned(),
+                max_px,
+            },
+            None,
+        );
     }
 
     pub(super) fn get_or_request(
