@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Battery status, collapsible usage history, hardware-gated charge limit controls, and power profile selector"
 entry = "init.luau"
 kinds = ["bar", "panel"]
+core = true
 capabilities = ["power", "config", "ui", "ipc"]
 
 [defaults]

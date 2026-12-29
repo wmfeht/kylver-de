@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Notification Center bar indicator, history panel, per-app grouping, and Do Not Disturb toggle"
 entry = "init.luau"
 kinds = ["bar", "panel"]
+core = true
 capabilities = ["notifications", "ui", "ipc"]
 
 [defaults]

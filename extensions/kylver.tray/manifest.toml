@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "StatusNotifierItem system tray strip with collapsible drawer, DBusMenu dropdown, and pin/hide manager"
 entry = "init.luau"
 kinds = ["bar", "panel"]
+core = true
 capabilities = ["tray", "ui", "config"]
 
 [defaults]

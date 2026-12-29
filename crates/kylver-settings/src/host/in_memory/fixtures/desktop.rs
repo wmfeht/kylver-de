@@ -58,7 +58,7 @@ pub(super) fn catalog() -> Vec<ThemeCatalogEntry> {
 
 pub(super) fn extensions() -> Vec<ExtensionSettingsDescriptor> {
     let clock_ext = clock();
-    let mut broken_ext = make_fixture_ext("kylver.broken", "Broken Script", true, false);
+    let mut broken_ext = make_fixture_ext("kylver.broken", "Broken Script", false, false);
     broken_ext.health = ExtensionHealth::Error(
             "runtime error: attempt to index nil with 'render'\nstack traceback:\n  init.luau:42: in function 'render'".to_owned(),
         );
@@ -77,7 +77,7 @@ pub(super) fn extensions() -> Vec<ExtensionSettingsDescriptor> {
         make_fixture_ext("kylver.notifications", "Notifications", true, true),
         make_fixture_ext("kylver.power", "Power", true, true),
         make_fixture_ext("kylver.perf", "Performance", true, true),
-        make_fixture_ext("kylver.osd", "On-Screen Display", true, false),
+        make_fixture_ext("kylver.osd", "On-Screen Display", false, false),
         broken_ext,
     ]
 }
@@ -175,21 +175,18 @@ fn custom_rules() -> SettingFieldSchema {
 fn make_fixture_ext(
     id: &str,
     name: &str,
-    enabled: bool,
     is_bar_widget: bool,
+    core: bool,
 ) -> ExtensionSettingsDescriptor {
     ExtensionSettingsDescriptor {
         id: id.to_owned(),
         name: name.to_owned(),
         version: "0.1.0".to_owned(),
         description: format!("{name} built-in Kylver extension"),
-        enabled,
+        enabled: true,
         is_bar_widget,
-        health: if enabled {
-            ExtensionHealth::Active
-        } else {
-            ExtensionHealth::Disabled
-        },
+        core,
+        health: ExtensionHealth::Active,
         settings_schema: Vec::new(),
         values: Value::Object(serde_json::Map::new()),
         bundled_dir: Some(PathBuf::from(format!("/usr/share/kylver/extensions/{id}"))),

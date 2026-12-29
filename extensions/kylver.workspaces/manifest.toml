@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Interactive workspace strip and active layout indicator powered by Kylver's native compositor snapshots"
 entry = "init.luau"
 kinds = ["bar"]
+core = true
 capabilities = ["compositor", "ipc"]
 
 [defaults]

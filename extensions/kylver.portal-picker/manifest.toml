@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Interactive XDG Desktop Portal ScreenCast monitor and window source picker"
 entry = "init.luau"
 kinds = ["modal"]
+core = true
 capabilities = ["portal", "ui"]
 
 [modal]

@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Toggle Stay Awake and see which apps are keeping the session awake."
 entry = "init.luau"
 kinds = ["bar"]
+core = true
 capabilities = ["idle", "ipc"]
 
 [defaults]

@@ -267,12 +267,9 @@ fn cross_page_search_filtering_and_match_detection() {
     let cases: &[(&str, &[SettingsPage])] = &[
         ("frosted", &[SettingsPage::Appearance]),
         ("firefox", &[SettingsPage::Launcher]),
-        (
-            "kylver.audio",
-            &[SettingsPage::Bar, SettingsPage::Extensions],
-        ),
+        ("kylver.audio", &[SettingsPage::Bar]),
+        ("kylver.osd", &[SettingsPage::Extensions]),
         ("keybinds.luau", &[SettingsPage::Keybinds]),
-        ("world clocks", &[SettingsPage::Extensions]),
         ("screensaver", &[SettingsPage::PowerLock]),
         ("smithay", &[SettingsPage::System]),
     ];
@@ -288,6 +285,14 @@ fn cross_page_search_filtering_and_match_detection() {
             );
         }
     }
+    let _ = rt.update_state(|state, _| {
+        state.search_query.replace_text("kylver.audio");
+        true
+    });
+    assert!(
+        !rt.inspect_state(|s| s.page_matches_search(SettingsPage::Extensions)),
+        "core extension kylver.audio must not match Extensions page"
+    );
 }
 
 #[test]

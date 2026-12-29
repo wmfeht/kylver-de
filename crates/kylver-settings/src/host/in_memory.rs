@@ -320,6 +320,12 @@ impl InMemorySettingsHost {
         self.lock().extension_reloads.clone()
     }
 
+    pub fn set_extension_core(&self, id: &str, core: bool) {
+        if let Some(ext) = self.lock().extensions.iter_mut().find(|e| e.id == id) {
+            ext.core = core;
+        }
+    }
+
     #[must_use]
     pub fn reset_defaults_calls(&self) -> Vec<Option<String>> {
         self.lock().reset_defaults_calls.clone()

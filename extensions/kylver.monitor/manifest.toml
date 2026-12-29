@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Display resolution, refresh rate, fractional scale, brightness, text size, rotation, and arrangement panel"
 entry = "init.luau"
 kinds = ["bar", "panel"]
+core = true
 capabilities = ["compositor", "theme", "config", "ui", "ipc", "timer"]
 
 [defaults]

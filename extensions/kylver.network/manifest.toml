@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "NetworkManager connectivity indicator and Wi-Fi management panel"
 entry = "init.luau"
 kinds = ["bar", "panel"]
+core = true
 capabilities = ["network", "ui", "clipboard", "timer", "ipc"]
 
 [defaults]

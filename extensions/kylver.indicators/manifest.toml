@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Modular transient status pills for Do Not Disturb, Night Light, Screen Recording, and Caps Lock"
 entry = "init.luau"
 kinds = ["bar"]
+core = true
 capabilities = ["notifications", "compositor", "capture", "pipewire", "timer", "ipc"]
 
 [defaults]

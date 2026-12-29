@@ -309,6 +309,8 @@ pub struct ExtensionManifest {
     #[serde(default)]
     pub kinds: Vec<ExtensionKind>,
     #[serde(default)]
+    pub core: bool,
+    #[serde(default)]
     pub capabilities: Vec<ExtensionCapability>,
     #[serde(default)]
     pub defaults: serde_json::Map<String, serde_json::Value>,

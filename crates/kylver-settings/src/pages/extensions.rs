@@ -63,23 +63,39 @@ pub fn search_hits(state: &SettingsState, query: &SearchQuery) -> Vec<SearchResu
             focus_key: "extensions-open-appearance-decoration".to_owned(),
         }));
     }
-    for ext in &state.extensions {
-        if extension_matches(ext, query) {
-            hits.push(
-                SearchResult::from_spec(HitSpec {
-                    id: format!("extension-{}", ext.id),
-                    page: SettingsPage::Extensions,
-                    destination: "Extensions \u{00B7} Plugins".into(),
-                    title: ext.name.clone(),
-                    current_value: extension_health_label(&ext.health).to_owned(),
-                    scroll_key: format!("extensions-row-{}", ext.id),
-                    focus_key: format!("extensions-toggle-{}", ext.id),
-                })
-                .with_extension(ext.id.clone()),
-            );
-        }
-    }
+    hits.extend(
+        state
+            .extensions
+            .iter()
+            .filter_map(|ext| extension_search_hit(ext, query)),
+    );
     hits
+}
+
+fn extension_search_hit(
+    ext: &ExtensionSettingsDescriptor,
+    query: &SearchQuery,
+) -> Option<SearchResult> {
+    if !is_visible_in_extensions_list(ext, None) || !extension_matches(ext, query) {
+        return None;
+    }
+    let focus_key = if ext.core {
+        format!("extensions-select-{}", ext.id)
+    } else {
+        format!("extensions-toggle-{}", ext.id)
+    };
+    Some(
+        SearchResult::from_spec(HitSpec {
+            id: format!("extension-{}", ext.id),
+            page: SettingsPage::Extensions,
+            destination: "Extensions \u{00B7} Plugins".into(),
+            title: ext.name.clone(),
+            current_value: extension_health_label(&ext.health).to_owned(),
+            scroll_key: format!("extensions-row-{}", ext.id),
+            focus_key,
+        })
+        .with_extension(ext.id.clone()),
+    )
 }
 
 pub(crate) fn header_actions(state: &SettingsState, look: &KylverLook, compact: bool) -> El {
@@ -102,7 +118,7 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
         || state
             .extensions
             .iter()
-            .any(|ext| extension_matches(ext, query))
+            .any(|ext| is_visible_in_extensions_list(ext, None) && extension_matches(ext, query))
 }
 
 fn decoration_matches(state: &SettingsState, query: &SearchQuery) -> bool {
@@ -172,6 +188,15 @@ fn extension_summary_matches(ext: &ExtensionSettingsDescriptor, query: &SearchQu
         ],
     };
     query.matches_fields(&fields)
+}
+
+fn is_visible_in_extensions_list(
+    ext: &ExtensionSettingsDescriptor,
+    selected_id: Option<&str>,
+) -> bool {
+    !ext.core
+        || matches!(ext.health, ExtensionHealth::Error(_))
+        || selected_id == Some(ext.id.as_str())
 }
 
 fn extension_matches(ext: &ExtensionSettingsDescriptor, query: &SearchQuery) -> bool {
@@ -349,10 +374,14 @@ fn extensions_list_section(
     menu_layer: &mut Vec<El>,
 ) -> Option<El> {
     let look = &state.look;
+    let selected = state.selected_extension_id.as_deref();
     let extensions: Vec<_> = state
         .extensions
         .iter()
-        .filter(|ext| list_matches || extension_matches(ext, query))
+        .filter(|ext| {
+            is_visible_in_extensions_list(ext, selected)
+                && (list_matches || extension_matches(ext, query))
+        })
         .collect();
     if !list_matches && extensions.is_empty() {
         return None;
@@ -454,16 +483,6 @@ fn extension_controls(
         move |s, _| s.reload_extension(&reload_id),
     );
 
-    let toggle_id = ext.id.clone();
-    let toggle = switch_control(
-        look,
-        format!("extensions-toggle-{}", ext.id),
-        &format!("Enable {}", ext.name),
-        ext.enabled,
-        false,
-        move |s, on, _| s.set_extension_enabled(&toggle_id, on),
-    );
-
     let mut controls = row()
         .gap(8.0)
         .pl(18.0)
@@ -489,7 +508,19 @@ fn extension_controls(
             move |s, _| s.toggle_extension_traceback(&tb_id),
         ));
     }
-    controls.child(edit_btn).child(reload_btn).child(toggle)
+    controls = controls.child(edit_btn).child(reload_btn);
+    if !ext.core {
+        let toggle_id = ext.id.clone();
+        controls = controls.child(switch_control(
+            look,
+            format!("extensions-toggle-{}", ext.id),
+            &format!("Enable {}", ext.name),
+            ext.enabled,
+            false,
+            move |s, on, _| s.set_extension_enabled(&toggle_id, on),
+        ));
+    }
+    controls
 }
 
 fn extension_row(

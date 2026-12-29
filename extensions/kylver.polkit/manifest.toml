@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Native PolicyKit1 authentication and LUKS encrypted drive unlock modal"
 entry = "init.luau"
 kinds = ["modal"]
+core = true
 capabilities = ["polkit", "ui", "ipc"]
 
 [modal]

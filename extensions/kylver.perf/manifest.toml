@@ -4,6 +4,7 @@ version = "1.0.0"
 description = "Displays live compositor frame rate (FPS) and kylver process CPU load on the status bar"
 entry = "init.luau"
 kinds = ["bar"]
+core = true
 capabilities = ["compositor"]
 
 [defaults]

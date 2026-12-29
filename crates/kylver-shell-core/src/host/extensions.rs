@@ -55,6 +55,7 @@ impl<T: HostTransport> HostRuntime<T> {
                     "version": ext.manifest.version,
                     "description": ext.manifest.description,
                     "is_bar_widget": ext.manifest.has_kind(ExtensionKind::Bar),
+                    "core": ext.manifest.core,
                     "source": source,
                     "dir_path": ext.dir.to_string_lossy().into_owned(),
                     "entry_file": ext.manifest.entry,

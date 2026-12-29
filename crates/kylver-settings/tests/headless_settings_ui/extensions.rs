@@ -149,6 +149,7 @@ fn pathological_extension() -> ExtensionSettingsDescriptor {
         description: "Tests defensive numeric schema bounds".to_owned(),
         enabled: true,
         is_bar_widget: false,
+        core: false,
         health: ExtensionHealth::Active,
         settings_schema: pathological_bounds(),
         values: json!({
@@ -198,9 +199,28 @@ fn pathological_bounds() -> Vec<SettingFieldSchema> {
     ]
 }
 
+fn unmark_core(host: &InMemorySettingsHost, state: &mut SettingsState, ids: &[&str]) {
+    for &id in ids {
+        host.set_extension_core(id, false);
+    }
+    for ext in &mut state.extensions {
+        if ids.contains(&ext.id.as_str()) {
+            ext.core = false;
+        }
+    }
+}
+
 #[test]
 fn extension_drawer_toggles_in_place_and_leaves_row_actions_independent() {
     let (host, mut rt) = open_page_at_size(SettingsPage::Extensions, (SETTINGS_WIDTH, 1500.0));
+    let _ = rt.update_state(|s, _| {
+        unmark_core(
+            &host,
+            s,
+            &["kylver.clock", "kylver.workspaces", "kylver.indicators"],
+        );
+        true
+    });
     step_expect_frame(&mut rt, "collapsed extensions");
     let clock = "extensions-select-kylver.clock";
     let seconds = "settings-switch-ext-kylver.clock-show_seconds";
@@ -251,10 +271,10 @@ fn extensions_page_view(state: &SettingsState, _cx: &mut rune::Cx<SettingsState>
 
 #[test]
 fn extension_drawer_respects_search_collapse_until_the_query_changes() {
-    let (_host, mut state_rt) =
-        open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
+    let (host, mut state_rt) = open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
     let state = state_rt.inspect_state(|s| {
         let mut copy = SettingsState::new(Arc::clone(&s.host), SettingsPage::Extensions);
+        unmark_core(&host, &mut copy, &["kylver.clock", "kylver.workspaces"]);
         copy.select_extension("kylver.workspaces");
         copy.search_query.replace_text("world clocks");
         copy
@@ -335,7 +355,12 @@ fn bar_gear_opens_and_focuses_the_widget_drawer() {
     assert!(
         rt.runtime()
             .find("extensions-select-kylver.clock")
-            .is_some()
+            .is_none()
+    );
+    assert!(
+        rt.runtime()
+            .find("extensions-toggle-kylver.media")
+            .is_none()
     );
     assert!(
         rt.runtime()
@@ -351,7 +376,11 @@ fn bar_gear_opens_and_focuses_the_widget_drawer() {
 
 #[test]
 fn switching_past_a_tall_drawer_keeps_the_new_header_visible() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
+    let (host, mut rt) = open_page_at_size(SettingsPage::Extensions, (MIN_WIDTH, MIN_HEIGHT));
+    let _ = rt.update_state(|s, _| {
+        unmark_core(&host, s, &["kylver.clock", "kylver.indicators"]);
+        true
+    });
     step_expect_frame(&mut rt, "compact plugin list");
     let clock = "extensions-select-kylver.clock";
     let next = "extensions-select-kylver.indicators";
@@ -727,6 +756,60 @@ fn extension_error_search_excludes_healthy_entries_and_filters_configured() {
         true
     });
     step_expect_frame(&mut rt, "extensions filtered by configured");
-    assert!(rt.runtime().find("extensions-row-kylver.clock").is_some());
+    assert!(rt.runtime().find("extensions-row-kylver.osd").is_some());
+    assert!(rt.runtime().find("extensions-row-kylver.clock").is_none());
     assert!(rt.runtime().find("extensions-row-kylver.broken").is_none());
+}
+
+#[test]
+fn core_extensions_are_hidden_from_list_and_search_while_bar_stays_configurable() {
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Extensions, (SETTINGS_WIDTH, 1500.0));
+    step_expect_frame(&mut rt, "extensions hides core by default");
+
+    assert!(rt.runtime().find("extensions-row-kylver.osd").is_some());
+    assert!(rt.runtime().find("extensions-row-kylver.broken").is_some());
+    for core_id in [
+        "kylver.workspaces",
+        "kylver.media",
+        "kylver.clock",
+        "kylver.indicators",
+        "kylver.stay-awake",
+        "kylver.tray",
+        "kylver.keyboard-layout",
+        "kylver.bluetooth",
+        "kylver.audio",
+        "kylver.network",
+        "kylver.notifications",
+        "kylver.power",
+        "kylver.perf",
+    ] {
+        assert!(
+            rt.runtime()
+                .find(&format!("extensions-row-{core_id}"))
+                .is_none(),
+            "core extension `{core_id}` must stay hidden from Installed Shell Extensions"
+        );
+    }
+
+    rt.inspect_state(|s| {
+        let query = kylver_settings::search::SearchQuery::parse("clock");
+        let hits = pages::extensions::search_hits(s, &query);
+        assert!(
+            hits.iter()
+                .all(|h| h.extension_id.as_deref() != Some("kylver.clock")),
+            "core extension must not appear in Extensions search hits: {hits:?}"
+        );
+        assert!(!pages::extensions::matches_query(s, &query));
+        assert!(
+            pages::bar::matches_search(s, "kylver.clock"),
+            "core bar widget must stay discoverable through Bar settings"
+        );
+    });
+
+    let _ = rt.update_state(|s, _| {
+        s.extensions.retain(|ext| ext.core);
+        true
+    });
+    step_expect_frame(&mut rt, "extensions empty state with only core");
+    assert!(rt.runtime().find("extensions-empty-state").is_some());
 }
