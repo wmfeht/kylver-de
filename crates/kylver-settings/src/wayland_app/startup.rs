@@ -119,7 +119,8 @@ fn run_settings_loop(
 
 fn shutdown_window(mut data: LoopData, xdg_toplevel: xdg_toplevel::XdgToplevel) -> Result<()> {
     let mut runtime = data.runtime;
-    let _ = runtime.update_state(|state, _| {
+    let _ = runtime.update_state(|state, tx| {
+        state.flush_pending_slider_commits(tx);
         state.notify_calibration_window_closed();
         false
     });

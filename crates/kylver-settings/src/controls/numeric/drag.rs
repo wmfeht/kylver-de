@@ -8,6 +8,7 @@ use super::EPSILON;
 
 pub(crate) const SLIDER_DRAG_DEBOUNCE: Duration = Duration::from_millis(45);
 pub(crate) const SLIDER_SNAPSHOT_HOLD: Duration = Duration::from_millis(1200);
+const MAX_RECENT_ECHOES: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum DragDispatch {
@@ -36,6 +37,35 @@ pub(crate) struct DragEventInput {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+struct RecentEchoes {
+    values: [f64; MAX_RECENT_ECHOES],
+    len: usize,
+    next: usize,
+}
+
+impl RecentEchoes {
+    fn record(&mut self, value: f64) {
+        if self.contains(value) {
+            return;
+        }
+        self.values[self.next] = value;
+        self.next = (self.next + 1) % MAX_RECENT_ECHOES;
+        if self.len < MAX_RECENT_ECHOES {
+            self.len += 1;
+        }
+    }
+
+    fn contains(&self, value: f64) -> bool {
+        self.values[..self.len].iter().any(|&v| close(v, value))
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+        self.next = 0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SliderDragTracker {
     hold_target: Option<f64>,
     pre_change_backend: Option<f64>,
@@ -43,6 +73,7 @@ pub(crate) struct SliderDragTracker {
     last_dispatched_at: Option<Instant>,
     last_dispatched_value: Option<f64>,
     pending_value: Option<f64>,
+    recent_dispatched: RecentEchoes,
     commit_on_release: bool,
 }
 
@@ -75,14 +106,19 @@ impl SliderDragTracker {
         self.recorded_at = None;
         self.last_dispatched_value = None;
         self.pending_value = None;
+        self.recent_dispatched.clear();
         self.commit_on_release = false;
     }
 
     fn hold_released_for(&self, target: f64, backend_value: f64) -> bool {
-        close(backend_value, target)
-            || self
-                .pre_change_backend
-                .is_some_and(|pre| !close(backend_value, pre))
+        if close(backend_value, target) {
+            return true;
+        }
+        if self.recent_dispatched.contains(backend_value) {
+            return false;
+        }
+        self.pre_change_backend
+            .is_some_and(|pre| !close(backend_value, pre))
     }
 
     #[must_use]
@@ -142,8 +178,12 @@ impl SliderDragTracker {
     }
 
     fn handle_down(&mut self, ev: DragEventInput) -> DragDispatch {
+        let baseline = self
+            .last_dispatched_value
+            .or(self.hold_target)
+            .unwrap_or(ev.backend_value);
         let moved = ev.drag_start.is_some_and(|start| !close(ev.value, start))
-            || !close(ev.value, ev.backend_value);
+            || !close(ev.value, baseline);
         if !moved {
             return DragDispatch::None;
         }
@@ -241,6 +281,7 @@ impl SliderDragTracker {
         self.recorded_at = Some(now);
         self.last_dispatched_value = Some(value);
         self.last_dispatched_at = Some(now);
+        self.recent_dispatched.record(value);
         self.pending_value = None;
     }
 
@@ -422,6 +463,64 @@ mod tests {
             (fx.move_to(80.0, 5), fx.cancel(15)),
             (DragDispatch::Now(80.0), DragDispatch::Now(50.0))
         );
+    }
+
+    #[test]
+    fn clicking_held_knob_with_stale_backend_does_not_redispatch() {
+        let mut fx = DragFixture::new(50.0);
+        assert_eq!(fx.move_to(82.0, 0), DragDispatch::Now(82.0));
+        assert_eq!(fx.up(82.0, 10), DragDispatch::None);
+
+        // User clicks knob currently held at 82 while backend snapshot is still stale 50.
+        let click_down = DragEventInput {
+            phase: Phase::Down,
+            cancelled: false,
+            drag_start: Some(82.0),
+            value: 82.0,
+            backend_value: 50.0,
+            commit_on_release: false,
+            now: fx.t0 + Duration::from_millis(80),
+        };
+        let click_up = DragEventInput {
+            phase: Phase::Up,
+            now: fx.t0 + Duration::from_millis(90),
+            ..click_down
+        };
+        assert_eq!(
+            (
+                fx.tracker.on_drag_event(click_down),
+                fx.tracker.on_drag_event(click_up)
+            ),
+            (DragDispatch::None, DragDispatch::None)
+        );
+        assert!(fx.tracker.has_active_hold(click_up.now));
+    }
+
+    #[test]
+    fn intermediate_and_pre_cancel_echoes_do_not_prematurely_release_hold() {
+        let mut fx = DragFixture::new(40.0);
+        assert_eq!(fx.move_to(60.0, 0), DragDispatch::Now(60.0));
+        assert_eq!(fx.move_to(80.0, 50), DragDispatch::Now(80.0));
+        assert_eq!(fx.up(80.0, 60), DragDispatch::None);
+
+        // Delayed echo of earlier intermediate write (60) stays suppressed.
+        let echo_60 =
+            fx.tracker
+                .should_suppress_sync(false, 60.0, fx.t0 + Duration::from_millis(120));
+        assert!(echo_60);
+
+        // Cancel back to 40 dispatches revert; delayed echoes of 60 and 80 stay suppressed.
+        assert_eq!(fx.cancel(130), DragDispatch::Now(40.0));
+        let suppress_60 =
+            fx.tracker
+                .should_suppress_sync(false, 60.0, fx.t0 + Duration::from_millis(180));
+        let suppress_80 =
+            fx.tracker
+                .should_suppress_sync(false, 80.0, fx.t0 + Duration::from_millis(190));
+        let release_ext =
+            fx.tracker
+                .should_suppress_sync(false, 55.0, fx.t0 + Duration::from_millis(200));
+        assert_eq!((suppress_60, suppress_80, release_ext), (true, true, false));
     }
 
     #[test]

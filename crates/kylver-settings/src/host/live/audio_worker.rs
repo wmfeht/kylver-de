@@ -180,6 +180,9 @@ impl TargetSlot {
         if guard.pending.is_some() || guard.in_flight.is_some() {
             return true;
         }
+        if guard.write_completed {
+            return false;
+        }
         guard.last_target.is_some()
             && guard
                 .last_written_at
@@ -586,7 +589,47 @@ mod tests {
             .enqueue(target, 0.45, Some(0.55))
             .expect("enqueue second");
         thread::sleep(Duration::from_millis(50));
+        assert!(
+            !dispatcher.is_holding(target),
+            "completed write must not remain unconditionally held for full holdoff"
+        );
         assert_eq!(dispatcher.held_volume(target, 0.45, Instant::now()), None);
+    }
+
+    #[test]
+    fn is_holding_is_true_while_in_flight_and_false_after_write_completes() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let dispatcher = AudioVolumeDispatcher::with_timeouts(
+            Arc::new(move |_target, _vol| {
+                let _ = started_tx.send(());
+                let _ = lock_unpoisoned(&release_rx).recv_timeout(Duration::from_secs(2));
+                Ok(())
+            }),
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        );
+
+        let target = AudioTarget::Device(41);
+        dispatcher
+            .enqueue(target, 0.30, Some(0.80))
+            .expect("enqueue");
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker started");
+        assert!(dispatcher.is_holding(target));
+
+        release_tx.send(()).expect("release worker");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while dispatcher.is_holding(target) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !dispatcher.is_holding(target),
+            "completed write must release unconditional host hold so external changes pass through"
+        );
     }
 
     #[test]

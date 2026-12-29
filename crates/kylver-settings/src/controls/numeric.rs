@@ -10,6 +10,7 @@ use rune::{Drag, Key, KeyEvent, Phase, TextEdit, WheelEvent};
 mod drag;
 mod input;
 mod keyed;
+mod keyed_slider;
 mod slider;
 
 pub(crate) use drag::{DragDispatch, DragEventInput, EffectiveValueQuery, SliderDragTracker};

@@ -473,6 +473,70 @@ fn audio_volume_holds_reconcile_on_async_and_immediate_errors() {
 }
 
 #[test]
+fn failed_audio_writes_clear_slider_field_hold_and_intermediate_echoes_stay_suppressed() {
+    use crate::controls::{Range, SliderFieldState};
+    use crate::host::AudioTarget;
+    use kylver_services::pipewire::volume_to_percent;
+    use std::time::Instant;
+
+    let raw_host = Arc::new(InMemorySettingsHost::new());
+    raw_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let host: Arc<dyn KylverSettingsHost> = raw_host.clone();
+    let mut state = SettingsState::new(host, SettingsPage::Audio);
+
+    let orig_dev = state
+        .audio
+        .sinks
+        .iter()
+        .find(|d| d.id == 41)
+        .expect("sink 41")
+        .volume;
+    let key = "audio-output-volume-41".to_owned();
+    let range = Range::new(0.0, 150.0, 1.0);
+    let mut sf = SliderFieldState::new(f64::from(volume_to_percent(orig_dev)), range, "%");
+    sf.drag
+        .on_discrete_change(45.0, f64::from(volume_to_percent(orig_dev)), Instant::now());
+    state.slider_fields.insert(key.clone(), sf);
+
+    // Intermediate write 45 -> 80; delayed echo of 45 must NOT release hold on 80.
+    state.audio_set_volume(41, 0.45);
+    state.audio_set_volume(41, 0.80);
+    set_audio_fixture_volumes(&raw_host, 0.45, 0.50);
+    let _ = state.refresh_active_hardware_page();
+    assert_eq!(sink_volume_pct(&state, 41), 80);
+
+    // Settled async error clears both audio_volume_holds and slider_fields hold.
+    raw_host.push_async_audio_volume_error(AudioTarget::Device(41), "pipewire failed".to_owned());
+    let _ = state.refresh_active_hardware_page();
+    assert!(
+        !state
+            .slider_fields
+            .get(&key)
+            .expect("slider field")
+            .drag
+            .has_active_hold(Instant::now())
+    );
+
+    // Immediate host write error also clears slider_fields hold.
+    state
+        .slider_fields
+        .get_mut(&key)
+        .expect("slider field")
+        .drag
+        .on_discrete_change(15.0, 45.0, Instant::now());
+    raw_host.set_audio_volume_error(Some("rejected".to_owned()));
+    state.audio_set_volume(41, 0.15);
+    assert!(
+        !state
+            .slider_fields
+            .get(&key)
+            .expect("slider field")
+            .drag
+            .has_active_hold(Instant::now())
+    );
+}
+
+#[test]
 fn audio_volume_sliders_render_and_drag_locally_across_graph_devices_and_list_views() {
     let cases = [
         (AudioViewMode::Graph, "audio-output-volume-41-slider"),

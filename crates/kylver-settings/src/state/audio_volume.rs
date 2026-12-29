@@ -8,18 +8,58 @@ use kylver_services::pipewire::{clamp_volume, volume_to_percent};
 use super::SettingsState;
 use crate::host::{AUDIO_VOLUME_HOLDOFF, AudioTarget};
 
+const MAX_RECENT_ECHOES: usize = 8;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AudioVolumeHold {
     pub(crate) target: f64,
     pub(crate) pre_write: Option<f64>,
     pub(crate) recorded_at: Instant,
+    recent_percents: [u16; MAX_RECENT_ECHOES],
+    recent_len: usize,
+    recent_next: usize,
 }
 
-fn should_release_audio_hold(hold: &AudioVolumeHold, observed: f64) -> bool {
-    volume_to_percent(observed) == volume_to_percent(hold.target)
-        || hold
-            .pre_write
-            .is_some_and(|pre| volume_to_percent(observed) != volume_to_percent(pre))
+impl AudioVolumeHold {
+    fn new(target: f64, pre_write: Option<f64>, recorded_at: Instant) -> Self {
+        let mut hold = Self {
+            target,
+            pre_write,
+            recorded_at,
+            recent_percents: [0; MAX_RECENT_ECHOES],
+            recent_len: 0,
+            recent_next: 0,
+        };
+        hold.record_percent(volume_to_percent(target));
+        hold
+    }
+
+    fn record_percent(&mut self, pct: u16) {
+        if self.recent_percents[..self.recent_len].contains(&pct) {
+            return;
+        }
+        self.recent_percents[self.recent_next] = pct;
+        self.recent_next = (self.recent_next + 1) % MAX_RECENT_ECHOES;
+        if self.recent_len < MAX_RECENT_ECHOES {
+            self.recent_len += 1;
+        }
+    }
+
+    fn is_own_echo(&self, observed_pct: u16) -> bool {
+        self.recent_percents[..self.recent_len].contains(&observed_pct)
+    }
+
+    fn should_release(&self, observed: f64) -> bool {
+        let observed_pct = volume_to_percent(observed);
+        if observed_pct == volume_to_percent(self.target) {
+            return true;
+        }
+        if self.is_own_echo(observed_pct) {
+            return false;
+        }
+        self.pre_write
+            .is_some_and(|pre| observed_pct != volume_to_percent(pre))
+    }
 }
 
 fn find_audio_target_volume(audio: &PipeWireSnapshot, target: AudioTarget) -> Option<f64> {
@@ -51,6 +91,16 @@ fn write_audio_target_volume(audio: &mut PipeWireSnapshot, target: AudioTarget, 
                 stream.volume_pct = pct;
             }
         }
+    }
+}
+
+fn audio_slider_keys(target: AudioTarget) -> Vec<String> {
+    match target {
+        AudioTarget::Device(id) => vec![
+            format!("audio-output-volume-{id}"),
+            format!("audio-input-volume-{id}"),
+        ],
+        AudioTarget::Stream(id) => vec![format!("audio-stream-{id}-volume")],
     }
 }
 
@@ -106,15 +156,25 @@ impl SettingsState {
             }
             Err(err) => {
                 tracing::warn!(?target, error = %err, "kylver-settings audio volume update failed");
-                self.hardware_ops
-                    .slider_sync
-                    .audio_volume_holds
-                    .remove(&target);
+                self.clear_audio_volume_hold(target);
                 if let Some(old) = prev {
                     write_audio_target_volume(&mut self.audio, target, old);
                 }
                 self.save_error = Some(err);
                 self.clear_status_banner();
+            }
+        }
+    }
+
+    fn clear_audio_volume_hold(&mut self, target: AudioTarget) {
+        self.hardware_ops
+            .slider_sync
+            .audio_volume_holds
+            .remove(&target);
+        for key in audio_slider_keys(target) {
+            self.hardware_ops.slider_sync.pending_commits.remove(&key);
+            if let Some(sf) = self.slider_fields.get_mut(&key) {
+                sf.clear_hold();
             }
         }
     }
@@ -125,20 +185,16 @@ impl SettingsState {
         value: f64,
         fallback_pre_write: Option<f64>,
     ) {
-        let pre_write = self
+        let now = Instant::now();
+        let entry = self
             .hardware_ops
             .slider_sync
             .audio_volume_holds
-            .get(&target)
-            .map_or(fallback_pre_write, |h| h.pre_write);
-        self.hardware_ops.slider_sync.audio_volume_holds.insert(
-            target,
-            AudioVolumeHold {
-                target: value,
-                pre_write,
-                recorded_at: Instant::now(),
-            },
-        );
+            .entry(target)
+            .or_insert_with(|| AudioVolumeHold::new(value, fallback_pre_write, now));
+        entry.target = value;
+        entry.recorded_at = now;
+        entry.record_percent(volume_to_percent(value));
     }
 
     fn drain_async_audio_volume_errors(&mut self) -> bool {
@@ -148,10 +204,7 @@ impl SettingsState {
         }
         for (target, err) in errors {
             if !self.host.is_audio_volume_held(target) {
-                self.hardware_ops
-                    .slider_sync
-                    .audio_volume_holds
-                    .remove(&target);
+                self.clear_audio_volume_hold(target);
             }
             self.save_error = Some(err);
             self.clear_status_banner();
@@ -172,7 +225,7 @@ impl SettingsState {
                     return false;
                 };
                 let host_held = host.is_audio_volume_held(target);
-                if !host_held && should_release_audio_hold(hold, observed) {
+                if !host_held && hold.should_release(observed) {
                     return false;
                 }
                 write_audio_target_volume(next, target, hold.target);
