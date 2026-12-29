@@ -30,7 +30,7 @@ pub fn is_hardware_command_target(target: &str) -> bool {
 #[must_use]
 pub fn resolve_max_volume(hub: &ServiceHub) -> f64 {
     let snap = hub.snapshot();
-    for ext_id in ["kylver.audio", "kylver.osd"] {
+    for ext_id in ["kylver.audio"] {
         let settings = snap.config.extensions.extension_settings_json(ext_id);
         for key in ["allow_over_amplification", "over_amplification"] {
             if settings.get(key).and_then(Value::as_bool) == Some(true) {

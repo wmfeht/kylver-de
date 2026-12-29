@@ -98,7 +98,7 @@ fn is_drawable_extent(v: f32) -> bool {
     v.is_finite() && v > 0.0
 }
 
-pub(super) fn stripe_shape(w: f32, h: f32, fill: Color) -> Shape {
+pub(crate) fn stripe_shape(w: f32, h: f32, fill: Color) -> Shape {
     if !is_drawable_extent(w) || !is_drawable_extent(h) {
         return Shape::new();
     }

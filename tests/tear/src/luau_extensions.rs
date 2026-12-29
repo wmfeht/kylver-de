@@ -12,14 +12,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
-const EXT_IDS: [&str; 11] = [
+const EXT_IDS: [&str; 10] = [
     "kylver.audio",
     "kylver.capture",
     "kylver.clock",
     "kylver.monitor",
     "kylver.network",
     "kylver.notifications",
-    "kylver.osd",
     "kylver.perf",
     "kylver.power",
     "kylver.tray",
@@ -319,7 +318,6 @@ impl Test for LuauExtensionsTest {
                 key: "Down".to_owned(),
             }),
             Choice::exact(ExtAction::CloseModal("kylver.clipboard".to_owned())),
-            Choice::exact(ExtAction::RenderHud("kylver.osd".to_owned())),
             Choice::exact(ExtAction::RenderHud("kylver.capture".to_owned())),
         ];
         for id in EXT_IDS {

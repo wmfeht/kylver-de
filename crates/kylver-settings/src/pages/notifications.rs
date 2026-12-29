@@ -22,6 +22,7 @@ use crate::state::SettingsState;
 mod extras;
 mod feedback;
 mod muted;
+mod osd;
 mod preview;
 mod search;
 
@@ -87,6 +88,9 @@ impl<'a> PageBuilder<'a> {
 
         let layout = extras::layout_section(self.state, self.look, &self.query);
         self.push_section("TOAST LAYOUT", layout);
+
+        let osd_card = osd::osd_section(self.state, self.look, &self.query);
+        self.push_section("ON-SCREEN DISPLAY (HUD)", osd_card);
 
         if RESET_META.matches(&self.query) {
             self.out.push(reset_row(self.look));

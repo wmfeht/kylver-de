@@ -93,7 +93,6 @@ pub(crate) fn extensions(pkgdir: &Path) {
         "kylver.monitor",
         "kylver.network",
         "kylver.notifications",
-        "kylver.osd",
         "kylver.perf",
         "kylver.polkit",
         "kylver.portal-picker",

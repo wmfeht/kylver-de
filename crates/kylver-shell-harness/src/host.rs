@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex, mpsc};
 use kylver_services::{ServiceHub, ShellConfig};
 use kylver_shell_core::{
     ActiveModalState, BarAnchorRegistry, BarEdge, ComponentHost, ExtensionEventGuard, NotchSpec,
-    OutputInfo, PopupCoordinator, RealHostBridge, ShellAction, ShellDispatcher, SurfaceContext,
-    discover_bundled_extensions_dir, discover_user_extensions_dir,
+    OutputInfo, PopupCoordinator, RealHostBridge, ShellAction, ShellComponent, ShellDispatcher,
+    SurfaceContext, discover_bundled_extensions_dir, discover_user_extensions_dir,
     wire_service_events_to_extensions,
 };
 use kylver_shell_ui::{
     CaptureHudSurface, LuauBarExtensions, LuauHudSurface, LuauModalSurface, LuauPanelSurface,
-    LuauStatusBar, NotificationToastSurface, RightIndicatorsHook, StartMenu, StatusBar,
+    LuauStatusBar, NotificationToastSurface, OsdHudSurface, RightIndicatorsHook, StartMenu,
+    StatusBar,
 };
 use rune::Pixels;
 use serde_json::json;
@@ -326,14 +327,14 @@ impl HostSetup {
             );
         }
 
-        if let Some(ext_mgr) = extensions
-            && !config.trigger_events.is_empty()
-        {
-            let mut mgr = ext_mgr
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !config.trigger_events.is_empty() {
             for (topic, payload) in &config.trigger_events {
-                let _ = mgr.deliver_event(topic, payload.clone());
+                if let Some(ext_mgr) = extensions {
+                    let mut mgr = ext_mgr
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = mgr.deliver_event(topic, payload.clone());
+                }
             }
         }
     }
@@ -354,15 +355,7 @@ impl HostSetup {
             wallpaper_pixels,
         } = self;
         let snap = Arc::new(hub.snapshot());
-        let start_menu = StartMenu::from_snapshot(&snap);
-        let toasts =
-            NotificationToastSurface::new(hub.clone()).with_bar_anchors(Arc::clone(&bar_anchors));
-        let capture_hud = CaptureHudSurface::new();
         let telemetry = Arc::new(Mutex::new(json!({})));
-
-        let pending_open_panel = config.open_panel.clone();
-        let bar_mode = config.bar_mode;
-
         let live_state = LiveTreeState {
             hub: hub.clone(),
             bar_anchors: Arc::clone(&bar_anchors),
@@ -370,7 +363,9 @@ impl HostSetup {
             active_modal: active_modal.clone(),
             telemetry: Arc::clone(&telemetry),
         };
-
+        let osd_hud = build_osd_hud(&snap, &output, &config);
+        let pending_open_panel = config.open_panel.clone();
+        let bar_mode = config.bar_mode;
         let component = ShellHarnessComponent {
             hub,
             config,
@@ -380,9 +375,11 @@ impl HostSetup {
             luau_panel: extensions.panel,
             luau_modal: extensions.modal,
             luau_hud: extensions.hud,
-            toasts,
-            capture_hud,
-            start_menu,
+            toasts: NotificationToastSurface::new(live_state.hub.clone())
+                .with_bar_anchors(Arc::clone(&bar_anchors)),
+            capture_hud: CaptureHudSurface::new(),
+            osd_hud,
+            start_menu: StartMenu::from_snapshot(&snap),
             extensions: extensions.manager,
             bridge: extensions.bridge,
             bar_anchors,
@@ -411,6 +408,27 @@ impl HostSetup {
         let host = ComponentHost::new(Box::new(component), ctx, dispatcher);
         (host, live_state)
     }
+}
+
+fn build_osd_hud(
+    snap: &Arc<kylver_services::ShellSnapshot>,
+    output: &OutputInfo,
+    config: &HarnessConfig,
+) -> OsdHudSurface {
+    let mut osd_hud = OsdHudSurface::new_virtual();
+    let init_ctx = SurfaceContext::new(
+        OsdHudSurface::panel_id(),
+        Arc::clone(snap),
+        Some(output.clone()),
+        config.viewport_size,
+        config.scale,
+        false,
+    );
+    osd_hud.on_context(&init_ctx);
+    for (topic, payload) in &config.trigger_events {
+        let _ = osd_hud.handle_event(topic, payload);
+    }
+    osd_hud
 }
 
 fn apply_config_overrides(hub: &ServiceHub, config: &HarnessConfig) {

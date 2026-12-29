@@ -12,6 +12,7 @@ pub mod luau_panel;
 pub mod luau_renderer;
 mod luau_scroll;
 pub mod notifications_overlay;
+pub mod osd_hud;
 mod picker_common;
 pub mod start_menu;
 pub mod theme_picker;
@@ -149,6 +150,10 @@ pub use luau_renderer::{
 };
 pub use notifications_overlay::{
     NOTIFICATION_TOAST_SLICES, NotificationToastSurface, notification_toasts_should_be_visible,
+};
+pub use osd_hud::{
+    EXIT_ANIMATION_MS, NIGHT_LIGHT_MAX_K, NIGHT_LIGHT_MIN_K, OSD_HUD_SLICES, OsdAction, OsdEffect,
+    OsdHudSurface, OsdIcon, OsdPayload, OsdPhase, OsdState,
 };
 pub use start_menu::{
     ContextMenuOrigin, ContextMenuState, HomeFocus, OMACAST_HEIGHT, OMACAST_WIDTH, PinnedTile,

@@ -23,7 +23,6 @@ mod controls;
 mod images;
 mod menu;
 mod non_finite;
-mod osd_compact;
 mod tooltips;
 
 #[derive(Default)]

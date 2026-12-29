@@ -363,6 +363,7 @@ pub(in crate::host) fn reset_defaults(host: &LiveSettingsHost, scope: Option<&st
         Some("notifications") => {
             let mut cfg = host.shell_config();
             cfg.notifications = kylver_services::NotificationsConfig::default();
+            cfg.osd = kylver_services::OsdConfig::default();
             host.save_shell_config(&cfg)
         }
         Some("keybinds") => host.reset_all_keybinds(),

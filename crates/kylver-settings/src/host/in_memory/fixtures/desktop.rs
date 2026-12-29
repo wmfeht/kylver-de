@@ -77,7 +77,7 @@ pub(super) fn extensions() -> Vec<ExtensionSettingsDescriptor> {
         make_fixture_ext("kylver.notifications", "Notifications", true, true),
         make_fixture_ext("kylver.power", "Power", true, true),
         make_fixture_ext("kylver.perf", "Performance", true, true),
-        make_fixture_ext("kylver.osd", "On-Screen Display", false, false),
+        make_fixture_ext("kylver.custom-demo", "Custom Demo", false, false),
         broken_ext,
     ]
 }

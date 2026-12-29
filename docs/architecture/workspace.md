@@ -155,7 +155,7 @@ flowchart BT
 ## Repository Layout (Non-Crate Directories)
 
 - `protocols/` — `kylver-shell-v1.xml`, `kylver-rune-surface-v1.xml`, and `frog-color-management-v1.xml`
-- `extensions/` — 23 bundled `--!strict` `.luau` shell extensions
+- `extensions/` — 20 bundled `--!strict` `.luau` shell extensions
 - `layouts/` — Bundled `--!strict` `.luau` compositor layouts (`dwindle`, `floating`, `master`, `scroll`)
 - `decorations/` — Bundled `--!strict` `.luau` window decoration packs (`default`, `minimal`, `neon`)
 - `workflows/` — Bundled `--!strict` `.luau` keybind & workflow scripts

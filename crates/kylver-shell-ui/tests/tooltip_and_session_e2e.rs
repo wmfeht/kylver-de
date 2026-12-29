@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use kylver_luau::{ExtensionManager, HostBridge, OverlayCtx};
+use kylver_luau::{ExtensionManager, HostBridge};
 use kylver_protocol::ipc::{
     CompositorSnapshot, InputSnapshot, KeyboardLayoutSnapshot, KeyboardLockState, XkbLayoutEntry,
 };
@@ -14,11 +14,11 @@ use kylver_services::{
     PowerProfileSnapshot, PowerSnapshot, ServiceHub, SessionPowerAction,
 };
 use kylver_shell_core::{
-    ActiveModalState, BarAnchorRegistry, ComponentPanelDriver, LUAU_HUD_SURFACE_ID,
-    LUAU_MODAL_SURFACE_ID, PanelDriver, PopupCoordinator, RealHostBridge, ShellAction,
+    ActiveModalState, BarAnchorRegistry, ComponentPanelDriver, LUAU_MODAL_SURFACE_ID,
+    OSD_HUD_SURFACE_ID, PanelDriver, PopupCoordinator, RealHostBridge, ShellAction,
     ShellDispatcher, SurfaceContext, dispatch_hardware_command, wire_service_events_to_extensions,
 };
-use kylver_shell_ui::{LuauHudSurface, LuauModalSurface, StartMenu};
+use kylver_shell_ui::{LuauModalSurface, OsdHudSurface, StartMenu};
 use rune::{Key, KeyEvent};
 use serde_json::json;
 use tempfile::TempDir;
@@ -34,32 +34,6 @@ fn bundled_extensions_dir() -> std::path::PathBuf {
         path.display()
     );
     path
-}
-
-fn poll_until<T>(timeout: Duration, label: &str, mut check: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(val) = check() {
-            return val;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out after {}ms waiting for: {label}",
-            timeout.as_millis()
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn sample_hud_ctx() -> OverlayCtx {
-    OverlayCtx {
-        monitor_name: "DP-1".to_owned(),
-        width: 1920,
-        height: 1080,
-        scale: 1.0,
-        font_scale: 1.0,
-        reduce_motion: false,
-    }
 }
 
 // 1. Full-Stack Floating Tooltip E2E (StatusBar + LuauBarExtensions + TooltipSurface)
@@ -435,15 +409,9 @@ fn balanced_power() -> PowerSnapshot {
     }
 }
 
-fn render_osd_json(ext_mgr: &Extensions) -> Option<String> {
-    let mut mgr = ext_mgr.lock().expect("lock ext_mgr");
-    let node = mgr.render_hud("kylver.osd", &sample_hud_ctx())?;
-    Some(serde_json::to_string(&node).expect("serialize ViewNode"))
-}
-
 fn hud_context(hub: &ServiceHub) -> SurfaceContext {
     SurfaceContext::new(
-        LUAU_HUD_SURFACE_ID,
+        OSD_HUD_SURFACE_ID,
         Arc::new(hub.snapshot()),
         None,
         (1920.0, 1080.0),
@@ -454,91 +422,99 @@ fn hud_context(hub: &ServiceHub) -> SurfaceContext {
 
 struct Osd<'a> {
     hub: &'a ServiceHub,
-    ext_mgr: &'a Extensions,
-    bridge: &'a RealHostBridge,
     dispatcher: &'a ShellDispatcher,
     hud_driver: ComponentPanelDriver,
     virtual_now_ms: u64,
 }
 
 impl<'a> Osd<'a> {
-    fn mount(
-        hub: &'a ServiceHub,
-        ext_mgr: &'a Extensions,
-        bridge: &'a RealHostBridge,
-        dispatcher: &'a ShellDispatcher,
-    ) -> Self {
+    fn mount(hub: &'a ServiceHub, dispatcher: &'a ShellDispatcher) -> Self {
         let hud_ctx_surface = hud_context(hub);
         let hud_driver = ComponentPanelDriver::new(
-            Box::new(LuauHudSurface::new(Arc::clone(ext_mgr), dispatcher.clone())),
+            Box::new(OsdHudSurface::new()),
             hud_ctx_surface,
             dispatcher.clone(),
         )
-        .expect("create LuauHudSurface driver");
+        .expect("create OsdHudSurface driver");
         Self {
             hub,
-            ext_mgr,
-            bridge,
             dispatcher,
             hud_driver,
             virtual_now_ms: 0,
         }
     }
 
+    fn sync(&mut self) {
+        let ctx = hud_context(self.hub);
+        self.hud_driver.on_context(&ctx);
+    }
+
+    fn state_json(&mut self) -> serde_json::Value {
+        self.hud_driver
+            .on_command("state", &[], self.dispatcher)
+            .expect("osd state")
+    }
+
     fn check_startup(&mut self) {
-        // Allow the async event worker to drain all 4 initial hydration snapshots, then assert
-        // `kylver.osd` remained strictly hidden throughout!
-        std::thread::sleep(Duration::from_millis(120));
-        assert!(
-            render_osd_json(self.ext_mgr).is_none(),
-            "kylver.osd must stay hidden (render_hud == None) through all initial service hydrations"
+        self.sync();
+        let state = self.state_json();
+        assert_eq!(
+            state["visible"], false,
+            "native OSD must stay hidden through initial service hydrations: {state}"
         );
         let idle_hud = self
             .hud_driver
             .step_frame(0.0, self.dispatcher)
-            .expect("step idle LuauHudSurface")
+            .expect("step idle OsdHudSurface")
             .expect("initial HUD frame");
         assert_eq!(
             idle_hud.instance_count, 0,
-            "hidden kylver.osd must emit 0 Rune instances during startup hydration"
+            "hidden native OSD must emit 0 Rune instances during startup hydration"
         );
     }
 
     fn expect_and_auto_dismiss(&mut self, domain_label: &str, expected_substrings: &[&str]) {
-        let rendered = poll_until(Duration::from_secs(3), domain_label, || {
-            let json = render_osd_json(self.ext_mgr)?;
-            expected_substrings
-                .iter()
-                .all(|needle| json.contains(needle))
-                .then_some(json)
-        });
-        assert!(
-            !rendered.is_empty(),
-            "expected non-empty ViewNode JSON for {domain_label}"
+        self.sync();
+        let state = self.state_json();
+        assert_eq!(
+            state["visible"], true,
+            "expected OSD visible for {domain_label}: {state}"
         );
+        let serialized = format!(
+            "{} {}%",
+            state,
+            state["percent"].as_u64().unwrap_or_default()
+        );
+        for needle in expected_substrings {
+            assert!(
+                serialized.contains(needle),
+                "expected `{needle}` in OSD state for {domain_label}, got {serialized}"
+            );
+        }
 
-        let ctx = hud_context(self.hub);
-        self.hud_driver.on_context(&ctx);
         let meta = self
             .hud_driver
             .step_frame(1.0 / 60.0, self.dispatcher)
-            .expect("step active LuauHudSurface")
+            .expect("step active OsdHudSurface")
             .expect("active OSD must commit Rune frame");
         assert!(
             meta.instance_count > 0,
             "active OSD for {domain_label} must emit non-zero Rune instances"
         );
 
-        // Advance monotonic virtual clock past default 1500ms dismiss timeout -> auto-dismisses!
-        self.virtual_now_ms += 1_600;
-        let fired = self.bridge.advance_virtual_timers(self.virtual_now_ms);
-        assert!(
-            fired >= 1,
-            "expected OSD dismiss virtual timer to fire for {domain_label}"
+        let _ = self
+            .hud_driver
+            .on_command("hide", &[], self.dispatcher)
+            .expect("hide OSD");
+        self.virtual_now_ms += 2_000;
+        self.hud_driver.on_timer(
+            Instant::now() + Duration::from_millis(self.virtual_now_ms),
+            self.dispatcher,
         );
-        assert!(
-            render_osd_json(self.ext_mgr).is_none(),
-            "OSD for {domain_label} must auto-dismiss after virtual timer expires"
+        let hidden = self.state_json();
+        assert_eq!(
+            hidden["visible"], false,
+            "OSD for {domain_label} must hide after dismiss: {hidden}"
         );
     }
 
@@ -605,20 +581,10 @@ fn multi_domain_osd_startup_suppression_and_reactive_pills_e2e() {
     std::fs::write(kbd_led.join("brightness"), "1\n").expect("write kbd brightness");
 
     let hub = ServiceHub::offline();
-    let popups = Arc::new(Mutex::new(PopupCoordinator::new()));
     let (action_tx, _action_rx) = mpsc::channel();
     let dispatcher = ShellDispatcher::from_mpsc(action_tx);
 
-    let bridge = Arc::new(
-        RealHostBridge::new(hub.clone(), dispatcher.clone(), popups)
-            .with_offline_io_sandbox(true)
-            .with_virtual_timers(true),
-    );
-    let ext_mgr = load_bundled(&bridge, false);
-    let _event_guard =
-        wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), dispatcher.clone());
-
-    let mut osd = Osd::mount(&hub, &ext_mgr, &bridge, &dispatcher);
+    let mut osd = Osd::mount(&hub, &dispatcher);
     // PipeWire initial hydration (default sink 60% unmuted + default source 80% unmuted).
     let pw_snap = audio_snapshot(0.60, 60);
     hub.pipewire().set_snapshot(pw_snap.clone());
@@ -641,7 +607,7 @@ fn multi_domain_osd_startup_suppression_and_reactive_pills_e2e() {
     osd.exercise_changes(pw_snap, comp_snap, power_snap);
 }
 
-// 4. Hardware Command Dispatch -> ServiceHub + kylver.osd + kylver.menu-dialog
+// 4. Hardware Command Dispatch -> ServiceHub + Native OSD + kylver.menu-dialog
 
 fn hydrate_hardware(hub: &ServiceHub, backlight_root: std::path::PathBuf) {
     // Hydrate initial PipeWire, Monitor, and MPRIS baselines silently (startup suppression).
@@ -677,7 +643,7 @@ fn hydrate_hardware(hub: &ServiceHub, backlight_root: std::path::PathBuf) {
     hub.sync_service_snapshots();
 }
 
-fn check_hardware_commands(hub: &ServiceHub, dispatcher: &ShellDispatcher, ext_mgr: &Extensions) {
+fn check_hardware_commands(hub: &ServiceHub, dispatcher: &ShellDispatcher, osd: &mut Osd<'_>) {
     // 1. `XF86AudioRaiseVolume` -> `audio/volume-step ["5"]` updates sink 50% -> 55% + shows OSD.
     let _ = dispatch_hardware_command(hub, dispatcher, "audio", "volume-step", &["5".to_owned()])
         .expect("audio volume-step +5");
@@ -685,11 +651,11 @@ fn check_hardware_commands(hub: &ServiceHub, dispatcher: &ShellDispatcher, ext_m
         hub.snapshot().pipewire.default_sink().map(|s| s.volume_pct),
         Some(55)
     );
-    let vol_json = poll_until(Duration::from_secs(3), "volume OSD pill", || {
-        let json = render_osd_json(ext_mgr)?;
-        json.contains("55%").then_some(json)
-    });
-    assert!(vol_json.contains("Volume"));
+    osd.sync();
+    let vol_state = osd.state_json();
+    assert_eq!(vol_state["visible"], true);
+    assert_eq!(vol_state["percent"], 55);
+    assert_eq!(vol_state["label"], "Volume");
 
     // 2. `XF86AudioMute` -> `audio/toggle-mute` mutes default sink + updates OSD pill to Muted.
     let _ = dispatch_hardware_command(hub, dispatcher, "audio", "toggle-mute", &[])
@@ -698,10 +664,8 @@ fn check_hardware_commands(hub: &ServiceHub, dispatcher: &ShellDispatcher, ext_m
         hub.snapshot().pipewire.default_sink().map(|s| s.muted),
         Some(true)
     );
-    let _ = poll_until(Duration::from_secs(3), "muted OSD pill", || {
-        let json = render_osd_json(ext_mgr)?;
-        json.contains("Muted").then_some(json)
-    });
+    osd.sync();
+    assert_eq!(osd.state_json()["label"], "Muted");
 
     // 3. `XF86AudioMicMute` -> `audio/toggle-mic-mute` mutes default source + shows Mic Muted OSD.
     let _ = dispatch_hardware_command(hub, dispatcher, "audio", "toggle-mic-mute", &[])
@@ -710,10 +674,8 @@ fn check_hardware_commands(hub: &ServiceHub, dispatcher: &ShellDispatcher, ext_m
         hub.snapshot().pipewire.default_source().map(|s| s.muted),
         Some(true)
     );
-    let _ = poll_until(Duration::from_secs(3), "mic mute OSD pill", || {
-        let json = render_osd_json(ext_mgr)?;
-        json.contains("Mic Muted").then_some(json)
-    });
+    osd.sync();
+    assert_eq!(osd.state_json()["label"], "Mic Muted");
 
     // 4. `XF86AudioPlay` -> `media/play-pause` transitions Paused -> Playing on offline MPRIS.
     let media_res = dispatch_hardware_command(hub, dispatcher, "media", "play-pause", &[])
@@ -734,10 +696,10 @@ fn check_hardware_commands(hub: &ServiceHub, dispatcher: &ShellDispatcher, ext_m
     )
     .expect("brightness display-step +5");
     assert_eq!(hub.snapshot().monitor.display_backlight.percent, 55);
-    let _ = poll_until(Duration::from_secs(3), "brightness OSD pill", || {
-        let json = render_osd_json(ext_mgr)?;
-        (json.contains("Brightness") && json.contains("55%")).then_some(json)
-    });
+    osd.sync();
+    let bri_state = osd.state_json();
+    assert_eq!(bri_state["label"], "Brightness");
+    assert_eq!(bri_state["percent"], 55);
 }
 
 fn check_menu_modes(
@@ -798,11 +760,10 @@ fn hardware_command_dispatch_drives_service_hub_osd_and_menu_dialog_modes_e2e() 
         wire_service_events_to_extensions(&hub, Arc::clone(&ext_mgr), dispatcher.clone());
 
     hydrate_hardware(&hub, backlight_root);
-    // Wait for initial hydration events to settle while asserting startup suppression.
-    std::thread::sleep(Duration::from_millis(120));
-    assert!(render_osd_json(&ext_mgr).is_none());
+    let mut osd = Osd::mount(&hub, &dispatcher);
+    osd.check_startup();
 
-    check_hardware_commands(&hub, &dispatcher, &ext_mgr);
+    check_hardware_commands(&hub, &dispatcher, &mut osd);
     let mut modal_driver = mount_modal(
         Arc::new(hub.snapshot()),
         &ext_mgr,

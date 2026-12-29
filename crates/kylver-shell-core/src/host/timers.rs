@@ -20,6 +20,15 @@ impl<T: HostTransport> HostRuntime<T> {
         if let Some(tt_deadline) = self.tooltips.next_deadline() {
             earliest = Some(earliest.map_or(tt_deadline, |prev| prev.min(tt_deadline)));
         }
+        for panel in self.panels.values() {
+            if let Some(deadline) = guard_panel_call(&panel.panel_id, "next_deadline", || {
+                panel.driver.next_deadline()
+            })
+            .flatten()
+            {
+                earliest = Some(earliest.map_or(deadline, |prev| prev.min(deadline)));
+            }
+        }
         earliest.map(|deadline| deadline.saturating_duration_since(now))
     }
 
@@ -31,6 +40,37 @@ impl<T: HostTransport> HostRuntime<T> {
         self.prune_observation(now);
         self.repeat_key(now);
         self.tick_tooltip(now);
+        self.tick_panels(now);
+    }
+
+    fn tick_panels(&mut self, now: Instant) {
+        let due: Vec<String> = self
+            .panels
+            .iter()
+            .filter_map(|(id, panel)| {
+                let deadline =
+                    guard_panel_call(id, "next_deadline", || panel.driver.next_deadline())
+                        .flatten()?;
+                (now >= deadline).then(|| id.clone())
+            })
+            .collect();
+        for id in due {
+            let mut desired_visible = None;
+            let panicked = if let Some(panel) = self.panels.get_mut(&id) {
+                guard_panel_call(&id, "on_timer", || {
+                    panel.driver.on_timer(now, &self.dispatcher);
+                    desired_visible = panel.driver.preferred_visibility();
+                })
+                .is_none()
+            } else {
+                false
+            };
+            if panicked {
+                self.recover_from_panel_panic(&id);
+            } else if let Some(vis) = desired_visible {
+                self.set_panel_visibility(&id, vis);
+            }
+        }
     }
 
     fn repeat_key(&mut self, now: Instant) {

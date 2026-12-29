@@ -10,6 +10,7 @@ use super::{
 
 pub const CAPTURE_OVERLAY_SURFACE_ID: &str = "capture-overlay";
 pub const CAPTURE_HUD_SURFACE_ID: &str = "capture-hud";
+pub const OSD_HUD_SURFACE_ID: &str = "osd-hud";
 pub const TOOLTIP_SURFACE_ID: &str = "bar-tooltip";
 pub const HDR_POPOVER_SURFACE_ID: &str = "hdr-popover";
 
@@ -202,6 +203,15 @@ impl SurfaceSpec {
     pub fn capture_hud() -> Self {
         Self::fullscreen(
             CAPTURE_HUD_SURFACE_ID.to_owned(),
+            PanelRole::Hud,
+            KeyboardMode::None,
+        )
+    }
+
+    #[must_use]
+    pub fn osd_hud() -> Self {
+        Self::fullscreen(
+            OSD_HUD_SURFACE_ID.to_owned(),
             PanelRole::Hud,
             KeyboardMode::None,
         )

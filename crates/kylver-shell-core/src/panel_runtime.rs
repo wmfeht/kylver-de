@@ -1183,6 +1183,25 @@ impl PanelDriver for ComponentPanelDriver {
                 self.spec().resolve_exclusive_zone(visible, floating)
             })
     }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.runtime.runtime().state.component.next_deadline()
+    }
+
+    fn on_timer(&mut self, now: std::time::Instant, dispatcher: &ShellDispatcher) {
+        let disp = dispatcher.clone();
+        let _ = self
+            .runtime
+            .update_state(|host, _tx| host.component.on_timer(now, &disp));
+    }
+
+    fn preferred_visibility(&self) -> Option<bool> {
+        self.runtime
+            .runtime()
+            .state
+            .component
+            .preferred_visibility()
+    }
 }
 
 #[cfg(test)]

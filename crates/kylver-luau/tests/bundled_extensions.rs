@@ -48,7 +48,6 @@ const BUNDLED_EXTENSION_IDS: &[&str] = &[
     "kylver.monitor",
     "kylver.network",
     "kylver.notifications",
-    "kylver.osd",
     "kylver.perf",
     "kylver.polkit",
     "kylver.portal-picker",

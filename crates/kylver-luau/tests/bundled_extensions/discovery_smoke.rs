@@ -15,10 +15,6 @@ fn all_bundled_extensions_discover_load_render_and_handle_actions_cleanly() {
         monitor_name: "DP-1".to_owned(),
         ..PanelCtx::default()
     };
-    let overlay_ctx = OverlayCtx {
-        monitor_name: "DP-1".to_owned(),
-        ..OverlayCtx::default()
-    };
     check_workspaces(&mut mgr, &host, &monitor_ctx);
     check_clock(&mut mgr, &monitor_ctx);
     check_tray(&mut mgr, &monitor_ctx, &panel_ctx);
@@ -26,7 +22,6 @@ fn all_bundled_extensions_discover_load_render_and_handle_actions_cleanly() {
     check_network(&mut mgr, &host, &monitor_ctx, &panel_ctx);
     check_power(&mut mgr, &host, &monitor_ctx, &panel_ctx);
     check_notifications(&mut mgr, &host, &monitor_ctx, &panel_ctx);
-    check_osd(&mut mgr, &host, &overlay_ctx);
     assert_all_active(&mgr);
 }
 
@@ -335,56 +330,6 @@ fn check_notifications(
     assert!(host.lock_state().history.is_empty());
 }
 
-fn check_osd(mgr: &mut ExtensionManager, host: &RealisticMockHostBridge, overlay_ctx: &OverlayCtx) {
-    assert!(
-        mgr.extension_manifest("kylver.osd")
-            .expect("osd manifest")
-            .has_kind(ExtensionKind::Hud)
-    );
-    assert!(
-        mgr.render_hud("kylver.osd", overlay_ctx).is_none(),
-        "kylver.osd must return None when inactive for zero idle HUD overhead"
-    );
-
-    let notified_brightness = mgr.deliver_event(
-        "osd.brightness",
-        json!({ "label": "Brightness", "percent": 72, "timeout_ms": 200 }),
-    );
-    assert!(
-        notified_brightness.iter().any(|id| id == "kylver.osd"),
-        "kylver.osd must subscribe to osd.brightness"
-    );
-    let osd_hud = mgr
-        .render_hud("kylver.osd", overlay_ctx)
-        .expect("kylver.osd must render HUD pill after osd.brightness event");
-    assert_not_error_badge("kylver.osd", &osd_hud);
-    let osd_texts = texts_in(&osd_hud);
-    assert!(
-        osd_texts.contains(&"Brightness") && osd_texts.contains(&"72%"),
-        "expected Brightness 72% OSD pill, got {osd_texts:?}"
-    );
-
-    // Auto-dismiss timer hides OSD pill cleanly.
-    let fired = mgr.tick_timers(Instant::now() + Duration::from_millis(500));
-    assert!(
-        fired.iter().any(|id| id == "kylver.osd"),
-        "expected OSD dismiss timer to fire"
-    );
-    assert!(
-        mgr.render_hud("kylver.osd", overlay_ctx).is_none(),
-        "OSD pill should hide after dismiss timer fires"
-    );
-
-    // Reactive PipeWire volume change also triggers the OSD pill.
-    let updated_pw = host.lock_state().pipewire_snapshot();
-    let notified_pw = mgr.deliver_event("pipewire.changed", updated_pw);
-    assert!(notified_pw.iter().any(|id| id == "kylver.osd"));
-    let vol_hud = mgr
-        .render_hud("kylver.osd", overlay_ctx)
-        .expect("kylver.osd must render volume HUD pill after pipewire.changed");
-    assert_not_error_badge("kylver.osd", &vol_hud);
-}
-
 fn assert_all_active(mgr: &ExtensionManager) {
     for id in BUNDLED_EXTENSION_IDS {
         assert_eq!(
@@ -409,7 +354,7 @@ fn all_bundled_extensions_idle_timer_hygiene_and_destroy_lifecycle() {
         load_errors.is_empty(),
         "expected zero load errors across all bundled extensions: {load_errors:?}"
     );
-    assert_eq!(BUNDLED_EXTENSION_IDS.len(), 21);
+    assert_eq!(BUNDLED_EXTENSION_IDS.len(), 20);
 
     assert_idle_surfaces(&mut mgr);
     assert_idle_timer_budget(&mut mgr);
@@ -510,12 +455,11 @@ fn bundled_manifests_mark_exact_core_set() {
     let non_core_ids = [
         "kylver.clipboard",
         "kylver.emojis",
-        "kylver.osd",
         "kylver.theme-picker",
         "kylver.wallpaper-picker",
     ];
     assert_eq!(core_ids.len(), 18);
-    assert_eq!(non_core_ids.len(), 5);
+    assert_eq!(non_core_ids.len(), 4);
 
     let root = bundled_extensions_dir();
     for id in BUNDLED_EXTENSION_IDS {

@@ -211,6 +211,7 @@ pub(in crate::host) fn reset_defaults(
         Some("notifications") => {
             let mut g = host.lock();
             g.shell_config.notifications = kylver_services::NotificationsConfig::default();
+            g.shell_config.osd = kylver_services::OsdConfig::default();
             Ok(())
         }
         Some("keybinds") => host.reset_all_keybinds(),

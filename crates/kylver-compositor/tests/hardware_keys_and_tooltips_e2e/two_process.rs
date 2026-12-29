@@ -286,15 +286,16 @@ fn hidden_panel(panels: &[HeadlessPanelInfo], id: &str, role: &str) -> bool {
 
 fn assert_default_panels(handle: &HeadlessHandle, guard: &mut ShellChildGuard) {
     let panels: Vec<HeadlessPanelInfo> = poll_until_alive(
-        "kylver-shell mounts bar:*, bar-tooltip, luau-modal, and hidden luau-hud",
+        "kylver-shell mounts bar:*, bar-tooltip, osd-hud, luau-modal, and hidden luau-hud",
         guard,
         || {
             let panels = handle.shell_panels().ok()?;
             let bar_ok = panels.iter().any(bar_ready);
             let tooltip_ok = hidden_panel(&panels, "bar-tooltip", "hud");
+            let osd_ok = hidden_panel(&panels, "osd-hud", "hud");
             let modal_ok = hidden_panel(&panels, "luau-modal", "modal");
             let hud_ok = hidden_panel(&panels, "luau-hud", "hud");
-            (bar_ok && tooltip_ok && modal_ok && hud_ok).then_some(panels)
+            (bar_ok && tooltip_ok && osd_ok && modal_ok && hud_ok).then_some(panels)
         },
     );
     assert!(
@@ -385,14 +386,15 @@ fn dismiss_modal(handle: &HeadlessHandle, guard: &mut ShellChildGuard, label: &s
 
 fn assert_no_extension_panels(handle: &HeadlessHandle, guard: &mut ShellChildGuard) {
     let no_ext_panels = poll_until_alive(
-        "kylver-shell --no-extensions mounts bar:*, bar-tooltip, and native luau-modal",
+        "kylver-shell --no-extensions mounts bar:*, bar-tooltip, osd-hud, and native luau-modal",
         guard,
         || {
             let panels = handle.shell_panels().ok()?;
             let bar_ok = panels.iter().any(bar_ready);
             let tooltip_ok = hidden_panel(&panels, "bar-tooltip", "hud");
+            let osd_ok = hidden_panel(&panels, "osd-hud", "hud");
             let modal_ok = hidden_panel(&panels, "luau-modal", "modal");
-            (bar_ok && tooltip_ok && modal_ok).then_some(panels)
+            (bar_ok && tooltip_ok && osd_ok && modal_ok).then_some(panels)
         },
     );
     assert!(

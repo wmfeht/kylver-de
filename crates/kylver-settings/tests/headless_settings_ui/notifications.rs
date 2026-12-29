@@ -579,3 +579,69 @@ fn position_and_preview_side_by_side_at_1440_and_stacked_below_880_and_square_mo
         "preview overflows compact viewport: {preview_compact:?}"
     );
 }
+
+#[test]
+fn notifications_osd_section_controls_persist_search_and_reset() {
+    let (host, mut rt) = open_page_at_size(SettingsPage::Notifications, (1440.0, 2600.0));
+    step_settled(&mut rt, "notifications osd initial");
+
+    let p = Probe(&rt);
+    assert!(p.has_text("ON-SCREEN DISPLAY (HUD)"));
+    assert!(p.has_key(Target("notifications-osd-timeout-inc")));
+    assert!(p.has_key(Target("notifications-osd-bottom-margin-inc")));
+    for key in [
+        "settings-switch-notifications-osd-show-volume",
+        "settings-switch-notifications-osd-show-mic",
+        "settings-switch-notifications-osd-show-brightness",
+        "settings-switch-notifications-osd-show-kbd-brightness",
+        "settings-switch-notifications-osd-show-kbd-layout",
+        "settings-switch-notifications-osd-show-lock-keys",
+        "settings-switch-notifications-osd-show-power-profile",
+        "settings-switch-notifications-osd-show-night-light",
+    ] {
+        assert!(p.has_key(Target(key)), "missing OSD switch `{key}`");
+    }
+
+    click_key(&mut rt, Target("notifications-osd-timeout-inc"));
+    click_key(&mut rt, Target("notifications-osd-bottom-margin-inc"));
+    click_key(
+        &mut rt,
+        Target("settings-switch-notifications-osd-show-mic"),
+    );
+    click_key(
+        &mut rt,
+        Target("settings-switch-notifications-osd-show-night-light"),
+    );
+
+    let saved = host.shell_config().osd;
+    assert_eq!(saved.timeout_ms, 1600);
+    assert_eq!(saved.bottom_margin, 68);
+    assert!(!saved.show_mic);
+    assert!(!saved.show_night_light);
+    assert!(saved.show_volume);
+
+    let _ = rt.update_state(|s, _| {
+        s.search_query.replace_text("night light");
+        true
+    });
+    let hits = rt.inspect_state(|s| {
+        let q = kylver_settings::search::SearchQuery::parse("night light");
+        pages::notifications::search_hits(s, &q)
+    });
+    assert!(
+        hits.iter()
+            .any(|h| h.id == "notifications-osd-show-night-light"),
+        "expected night light hit in notifications search: {hits:?}"
+    );
+    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Notifications)));
+
+    let _ = rt.update_state(|s, _| {
+        s.search_query.clear();
+        s.reset_defaults(Some("notifications"));
+        true
+    });
+    assert_eq!(
+        host.shell_config().osd,
+        kylver_services::OsdConfig::default()
+    );
+}

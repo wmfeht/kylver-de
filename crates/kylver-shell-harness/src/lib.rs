@@ -26,7 +26,7 @@ use kylver_shell_core::{
 };
 use kylver_shell_ui::{
     CaptureHudSurface, LuauHudSurface, LuauModalSurface, LuauPanelSurface, LuauStatusBar,
-    NotificationToastSurface, StartMenu, StatusBar,
+    NotificationToastSurface, OsdHudSurface, StartMenu, StatusBar,
 };
 use rune::{App, AppSpec, Cx, El, Env, FontSmoothing, Key, KeyEvent, Mods, Pixels, Runtime, Tx};
 use serde_json::{Value, json};
@@ -121,6 +121,7 @@ pub struct ShellHarnessComponent {
     luau_hud: Option<LuauHudSurface>,
     toasts: NotificationToastSurface,
     capture_hud: CaptureHudSurface,
+    osd_hud: OsdHudSurface,
     start_menu: StartMenu,
     extensions: Option<Arc<Mutex<ExtensionManager>>>,
     bridge: Option<Arc<RealHostBridge>>,
@@ -231,6 +232,15 @@ impl ShellHarnessComponent {
         let latest_rev = self.hub.snapshot().revision;
         if latest_rev != self.last_seen_revision {
             self.last_seen_revision = latest_rev;
+            let ctx = SurfaceContext::new(
+                OsdHudSurface::panel_id(),
+                Arc::new(self.hub.snapshot()),
+                None,
+                self.config.viewport_size,
+                self.config.scale,
+                self.osd_hud.is_visible(),
+            );
+            self.osd_hud.on_context(&ctx);
             changed = true;
         }
 
@@ -238,16 +248,17 @@ impl ShellHarnessComponent {
         changed
     }
 
-    fn advance_timers(&self, t_secs: f64) -> bool {
-        let Some(bridge) = self.bridge.as_ref() else {
-            return false;
-        };
+    fn advance_timers(&mut self, t_secs: f64) -> bool {
         let elapsed_ms = if t_secs.is_finite() && t_secs > 0.0 {
             (t_secs * 1000.0).round() as u64
         } else {
             0
         };
-        bridge.advance_virtual_timers(elapsed_ms) > 0
+        let mut changed = self.osd_hud.advance_virtual_ms(elapsed_ms);
+        if let Some(bridge) = self.bridge.as_ref() {
+            changed |= bridge.advance_virtual_timers(elapsed_ms) > 0;
+        }
+        changed
     }
 
     fn poll_pending_panel(&mut self) -> bool {
@@ -303,6 +314,7 @@ impl ShellHarnessComponent {
             "launcher_visible": self.action_loop.launcher_visible,
             "toasts_visible": self.action_loop.toasts_visible,
             "capture_hud_visible": self.action_loop.capture_hud_visible,
+            "osd_hud_visible": self.osd_hud.is_visible(),
             "dispatched_actions": self.action_loop.recorded_actions_json(),
         });
 
@@ -417,14 +429,16 @@ impl ShellComponent for ShellHarnessComponent {
                     .get(1)
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                     .unwrap_or_else(|| json!({}));
-                let notified = if let Some(ext_mgr) = self.extensions.as_ref() {
+                let mut notified = Vec::new();
+                if self.osd_hud.handle_event(topic, &payload) {
+                    notified.push(OsdHudSurface::panel_id().to_owned());
+                }
+                if let Some(ext_mgr) = self.extensions.as_ref() {
                     let mut mgr = ext_mgr
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    mgr.deliver_event(topic, payload)
-                } else {
-                    Vec::new()
-                };
+                    notified.extend(mgr.deliver_event(topic, payload));
+                }
                 self.refresh_telemetry();
                 Ok(json!({ "notified": notified }))
             }

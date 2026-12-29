@@ -20,6 +20,7 @@ mod atomic;
 mod bar;
 mod capture;
 mod extensions;
+mod osd;
 mod patch;
 mod power;
 mod power_confirm;
@@ -33,6 +34,10 @@ pub use bar::{
 };
 pub use capture::{CaptureConfig, DEFAULT_ANNOTATE_COMMAND};
 pub use extensions::ExtensionsConfig;
+pub use osd::{
+    DEFAULT_OSD_BOTTOM_MARGIN, DEFAULT_OSD_TIMEOUT_MS, MAX_OSD_BOTTOM_MARGIN, MAX_OSD_TIMEOUT_MS,
+    MIN_OSD_BOTTOM_MARGIN, MIN_OSD_TIMEOUT_MS, OsdConfig,
+};
 pub use power::{
     DEFAULT_DPMS_SECS, DEFAULT_IDLE_DIM_PERCENT, DEFAULT_POWER_CHARGE_LIMIT_PCT,
     DEFAULT_SUSPEND_SECS, IdleConfig, LockConfig, LockScreenConfig, MAX_IDLE_DIM_PERCENT,
@@ -225,6 +230,7 @@ pub struct ShellConfig {
     pub launcher: LauncherConfig,
     pub scrollbars: ScrollbarsConfig,
     pub notifications: NotificationsConfig,
+    pub osd: OsdConfig,
     pub idle: IdleConfig,
     pub power: PowerPolicyConfig,
     pub lock: LockConfig,
@@ -245,6 +251,7 @@ impl Default for ShellConfig {
             launcher: LauncherConfig::default(),
             scrollbars: ScrollbarsConfig::default(),
             notifications: NotificationsConfig::default(),
+            osd: OsdConfig::default(),
             idle: IdleConfig::default(),
             power: PowerPolicyConfig::default(),
             lock: LockConfig::default(),
@@ -446,6 +453,7 @@ impl ShellConfig {
             launcher: self.launcher.normalized(),
             scrollbars: self.scrollbars.normalized(),
             notifications: self.notifications.clamped(),
+            osd: self.osd.normalized(),
             idle: self.idle.normalized(),
             power: self.power.normalized(),
             lock: self.lock.normalized(),
