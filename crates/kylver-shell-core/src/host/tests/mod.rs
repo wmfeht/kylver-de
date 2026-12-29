@@ -572,6 +572,7 @@ fn new_test_host_with_hub(
             let spec = SurfaceSpec::bar(format!("bar:{}", out.connector_name), BarEdge::Top, 30.0);
             Ok(build_mock_panel(spec, &out.connector_name))
         })),
+        luau_panel_factory: None,
         cutouts,
         bar_anchors: Arc::new(BarAnchorRegistry::new()),
         popups: Arc::new(Mutex::new(PopupCoordinator::new())),
@@ -621,6 +622,7 @@ mod bars;
 mod capture;
 mod commands;
 mod devices;
+mod ephemeral_luau_panel;
 mod event_loop;
 mod geometry;
 mod gpu_offload;

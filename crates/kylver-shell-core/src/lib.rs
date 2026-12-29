@@ -19,7 +19,8 @@ pub use hardware_dispatch::{
     dispatch_hardware_command_with_volume_cap, is_hardware_command_target, resolve_max_volume,
 };
 pub use host::{
-    BarDriverFactory, DEFAULT_LAUNCHER_PANEL_ID, ShellHost, ShellHostError, build_activity_snapshot,
+    BarDriverFactory, DEFAULT_LAUNCHER_PANEL_ID, PanelDriverFactory, ShellHost, ShellHostError,
+    build_activity_snapshot,
 };
 pub use idle_daemon::{
     BacklightController, BacklightDimmer, IdleCommandSink, IdleDaemon, IdleTimerSink,

@@ -43,6 +43,7 @@ fn host_runtime_handles_shell_command_gpu_reset_and_frame_done_hide_show_without
     // Stale frame_done for an unrelated seq must NOT unblock commits.
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
         panel_id: "launcher".to_owned(),
+        surface_id: None,
         slot_idx: 0,
         frame_seq: 999,
     });
@@ -52,6 +53,7 @@ fn host_runtime_handles_shell_command_gpu_reset_and_frame_done_hide_show_without
     // Matching frame_done clears in_flight_seq cleanly.
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
         panel_id: "launcher".to_owned(),
+        surface_id: None,
         slot_idx: 0,
         frame_seq: 1,
     });

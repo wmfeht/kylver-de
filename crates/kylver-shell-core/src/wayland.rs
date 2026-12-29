@@ -277,6 +277,7 @@ impl WaylandShellState {
         let output_proxy = output_global_name
             .and_then(|gid| self.outputs.get(&gid))
             .map(|rec| &rec.proxy);
+        let surface_id = surface.id();
         let panel = manager.create_panel(
             &surface,
             output_proxy,
@@ -284,9 +285,9 @@ impl WaylandShellState {
             layer.to_protocol(),
             panel_id.clone(),
             &self.qh,
-            panel_id.clone(),
+            (panel_id.clone(), surface_id.clone()),
         );
-        self.surface_to_panel.insert(surface.id(), panel_id.clone());
+        self.surface_to_panel.insert(surface_id, panel_id.clone());
 
         Ok(WaylandPanelHandle {
             panel_id,
@@ -621,15 +622,18 @@ impl Dispatch<ExtIdleNotificationV1, (IdleNotificationKind, u64)> for WaylandShe
     }
 }
 
-impl Dispatch<KylverShellPanelV1, String> for WaylandShellState {
+impl Dispatch<KylverShellPanelV1, (String, ObjectId)> for WaylandShellState {
     fn event(
         state: &mut Self,
         _panel: &KylverShellPanelV1,
         event: kylver_shell_panel_v1::Event,
-        panel_id: &String,
+        (panel_id, surface_id): &(String, ObjectId),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
+        if !state.surface_to_panel.contains_key(surface_id) {
+            return;
+        }
         match event {
             kylver_shell_panel_v1::Event::Configure {
                 width,
@@ -639,6 +643,7 @@ impl Dispatch<KylverShellPanelV1, String> for WaylandShellState {
             } => {
                 state.events.push_back(WaylandEvent::PanelConfigure {
                     panel_id: panel_id.clone(),
+                    surface_id: Some(surface_id.clone()),
                     width,
                     height,
                     scale_120,
@@ -651,6 +656,7 @@ impl Dispatch<KylverShellPanelV1, String> for WaylandShellState {
             } => {
                 state.events.push_back(WaylandEvent::PanelFrameDone {
                     panel_id: panel_id.clone(),
+                    surface_id: Some(surface_id.clone()),
                     slot_idx,
                     frame_seq,
                 });
@@ -658,6 +664,7 @@ impl Dispatch<KylverShellPanelV1, String> for WaylandShellState {
             kylver_shell_panel_v1::Event::Closed => {
                 state.events.push_back(WaylandEvent::PanelClosed {
                     panel_id: panel_id.clone(),
+                    surface_id: Some(surface_id.clone()),
                 });
             }
             _ => {}

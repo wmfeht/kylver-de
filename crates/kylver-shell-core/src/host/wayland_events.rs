@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use kylver_services::IdleNotificationKind;
 
+use crate::luau_host::LUAU_PANEL_SURFACE_ID;
 use crate::surface::{HDR_POPOVER_SURFACE_ID, TOOLTIP_SURFACE_ID};
 use crate::wayland::WaylandEvent;
 
@@ -161,25 +162,40 @@ impl<T: HostTransport> HostRuntime<T> {
         match event {
             PanelConfigure {
                 panel_id,
+                surface_id,
                 width,
                 height,
                 scale_120,
                 output_name,
-            } => self.handle_panel_configure(
-                &panel_id,
-                super::PanelConfigure {
-                    width,
-                    height,
-                    scale_120,
-                    output_name: &output_name,
-                },
-            ),
+            } => {
+                let surface_key = surface_id.map(SurfaceKey::Wayland);
+                self.handle_panel_configure(
+                    &panel_id,
+                    surface_key.as_ref(),
+                    super::PanelConfigure {
+                        width,
+                        height,
+                        scale_120,
+                        output_name: &output_name,
+                    },
+                );
+            }
             PanelFrameDone {
                 panel_id,
+                surface_id,
                 slot_idx,
                 frame_seq,
-            } => self.frame_done(&panel_id, slot_idx, frame_seq),
-            PanelClosed { panel_id } => self.panel_closed(panel_id),
+            } => {
+                let surface_key = surface_id.map(SurfaceKey::Wayland);
+                self.frame_done(&panel_id, surface_key.as_ref(), slot_idx, frame_seq);
+            }
+            PanelClosed {
+                panel_id,
+                surface_id,
+            } => {
+                let surface_key = surface_id.map(SurfaceKey::Wayland);
+                self.panel_closed(panel_id, surface_key.as_ref());
+            }
             _ => unreachable!("only panel events are routed here"),
         }
     }
@@ -389,7 +405,29 @@ impl<T: HostTransport> HostRuntime<T> {
         self.idle_daemon.sync_to_service(self.hub.idle());
     }
 
-    fn frame_done(&mut self, panel_id: &str, slot_idx: u32, frame_seq: u32) {
+    pub(super) fn stale_panel_surface(
+        &self,
+        panel_id: &str,
+        surface_key: Option<&SurfaceKey>,
+    ) -> bool {
+        let Some(key) = surface_key else {
+            return false;
+        };
+        self.panels
+            .get(panel_id)
+            .is_none_or(|p| p.wayland.surface_key() != *key)
+    }
+
+    pub(super) fn frame_done(
+        &mut self,
+        panel_id: &str,
+        surface_key: Option<&SurfaceKey>,
+        slot_idx: u32,
+        frame_seq: u32,
+    ) {
+        if self.stale_panel_surface(panel_id, surface_key) {
+            return;
+        }
         let allowed = self.observation_allowed();
         if !allowed {
             self.revoke_observation();
@@ -413,7 +451,41 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
-    fn panel_closed(&mut self, panel_id: String) {
+    fn close_ephemeral_luau_panel(&mut self) -> bool {
+        let _ = self
+            .popups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .dismiss();
+        if self.luau_panel_factory.is_some() {
+            let _ = self.unmount_luau_panel(true);
+            self.refresh_bar_popout_owners();
+            return true;
+        }
+        self.last_luau_popout = None;
+        false
+    }
+
+    fn remove_closed_panel(&mut self, panel_id: &str) {
+        self.clear_panel_focus(panel_id);
+        let cleared_hover = self.clear_hover(panel_id);
+        let matched_tooltip_source = self.tooltip_source_panel_id.as_deref() == Some(panel_id);
+        if let Some(mut panel) = self.panels.remove(panel_id) {
+            self.revoke_observation_if_targeting(&mut panel);
+            let surface_key = panel.wayland.surface_key();
+            self.clear_held_repeat_for_surface(&surface_key);
+            self.wayland.unregister_surface(&surface_key);
+            drop(panel.wayland);
+        }
+        if cleared_hover || matched_tooltip_source {
+            self.dismiss_tooltip_at(Instant::now(), false);
+        }
+    }
+
+    pub(super) fn panel_closed(&mut self, panel_id: String, surface_key: Option<&SurfaceKey>) {
+        if self.stale_panel_surface(&panel_id, surface_key) {
+            return;
+        }
         if panel_id == TOOLTIP_SURFACE_ID {
             self.dismiss_tooltip_at(Instant::now(), false);
             self.rebind_mounted_tooltip_unpinned();
@@ -423,19 +495,12 @@ impl<T: HostTransport> HostRuntime<T> {
             self.dismiss_hdr_popover();
             return;
         }
-        self.clear_panel_focus(&panel_id);
-        let cleared_hover = self.clear_hover(&panel_id);
-        let matched_tooltip_source =
-            self.tooltip_source_panel_id.as_deref() == Some(panel_id.as_str());
-        if let Some(mut panel) = self.panels.remove(&panel_id) {
-            self.revoke_observation_if_targeting(&mut panel);
-            let surface_key = panel.wayland.surface_key();
-            self.clear_held_repeat_for_surface(&surface_key);
-            self.wayland.unregister_surface(&surface_key);
-            drop(panel.wayland);
+        if panel_id == LUAU_PANEL_SURFACE_ID && self.close_ephemeral_luau_panel() {
+            return;
         }
-        if cleared_hover || matched_tooltip_source {
-            self.dismiss_tooltip_at(Instant::now(), false);
+        self.remove_closed_panel(&panel_id);
+        if panel_id == LUAU_PANEL_SURFACE_ID {
+            self.refresh_bar_popout_owners();
         }
     }
 }

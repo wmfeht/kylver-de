@@ -286,7 +286,7 @@ impl MemfdPanelHost {
         let target = PanelBackingTarget::new(&self.ctx, width, height, self.target_mode)?;
 
         let next_generation = self.panels.remove(&id).map_or(1, |mut old| {
-            self.keys.remove(&old.key);
+            remove_key_if_owner(&mut self.keys, &old.key, id);
             if let Some(renderer) = old.renderer.take() {
                 recycle_renderer(&mut self.idle_renderers, self.max_idle_renderers, renderer);
             }
@@ -328,7 +328,7 @@ impl MemfdPanelHost {
 
     pub fn unregister_panel(&mut self, id: PanelId) -> Option<MemfdPanelSurface> {
         let mut removed = self.panels.remove(&id)?;
-        self.keys.remove(&removed.key);
+        remove_key_if_owner(&mut self.keys, &removed.key, id);
         if let Some(renderer) = removed.renderer.take() {
             recycle_renderer(&mut self.idle_renderers, self.max_idle_renderers, renderer);
         }
@@ -580,6 +580,12 @@ fn sync_superseded_pending_commit(panel: &mut MemfdPanelSurface) -> Result<(), G
         return Ok(());
     };
     panel.sync_commit_atlases(&prev)
+}
+
+fn remove_key_if_owner(keys: &mut BTreeMap<String, PanelId>, key: &str, owner: PanelId) {
+    if keys.get(key) == Some(&owner) {
+        keys.remove(key);
+    }
 }
 
 #[cfg(test)]

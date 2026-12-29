@@ -178,6 +178,7 @@ fn host_runtime_tooltip_rebinds_across_outputs_and_survives_hot_unplug() {
     // rebound unpinned rather than deleting it permanently.
     runtime.wayland.push_event(WaylandEvent::PanelClosed {
         panel_id: TOOLTIP_SURFACE_ID.to_owned(),
+        surface_id: None,
     });
     runtime.process_wayland_events();
     assert!(runtime.panels.contains_key(TOOLTIP_SURFACE_ID));

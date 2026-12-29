@@ -232,18 +232,26 @@ impl PanelMounts<'_> {
         let overflow = bar_exts.overflow_registry();
         runtime.zone_indicators = Some(bar_exts.zone_indicators_hook());
 
-        self.mount(
-            LUAU_PANEL_SURFACE_ID,
-            Box::new(
+        let ext_mgr_for_panel = Arc::clone(ext_mgr);
+        let hub_for_panel = self.hub.clone();
+        self.host.set_luau_panel_factory(move |dispatcher| {
+            let component: Box<dyn ShellComponent> = Box::new(
                 LuauPanelSurface::new(
-                    Arc::clone(ext_mgr),
-                    popups,
-                    bar_anchors,
-                    self.dispatcher.clone(),
+                    Arc::clone(&ext_mgr_for_panel),
+                    Arc::clone(&popups),
+                    Arc::clone(&bar_anchors),
+                    dispatcher.clone(),
                 )
-                .with_overflow(overflow),
-            ),
-        )?;
+                .with_overflow(overflow.clone()),
+            );
+            let ctx = overlay_surface_context(
+                LUAU_PANEL_SURFACE_ID,
+                &hub_for_panel,
+                component.spec().initially_visible,
+            );
+            let driver = ComponentPanelDriver::new(component, ctx, dispatcher)?;
+            Ok(Box::new(driver))
+        });
         self.mount(
             LUAU_MODAL_SURFACE_ID,
             Box::new(
@@ -989,6 +997,17 @@ return ext
                 .any(|id| id == LUAU_HUD_SURFACE_ID),
             "default shell bundle must mount `{LUAU_HUD_SURFACE_ID}`"
         );
+        assert!(
+            !default_bundle
+                .mounted_panel_ids
+                .iter()
+                .any(|id| id == LUAU_PANEL_SURFACE_ID),
+            "default shell bundle must not eagerly mount `{LUAU_PANEL_SURFACE_ID}` at startup"
+        );
+        assert!(
+            default_bundle.host.has_luau_panel_factory(),
+            "default shell bundle must register an ephemeral luau-panel factory"
+        );
     }
 
     fn assert_bundled_extensions(default_bundle: &ShellRuntimeBundle) {
@@ -1010,6 +1029,10 @@ return ext
                 .iter()
                 .any(|id| id == LUAU_PANEL_SURFACE_ID || id == LUAU_HUD_SURFACE_ID),
             "`--no-extensions` bundle must not mount Luau panel/hud overlay surfaces"
+        );
+        assert!(
+            !no_ext_bundle.host.has_luau_panel_factory(),
+            "`--no-extensions` bundle must not register a luau-panel factory"
         );
     }
 

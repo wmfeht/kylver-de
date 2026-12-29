@@ -2,13 +2,14 @@
 
 use std::time::Instant;
 
+use crate::luau_host::LUAU_PANEL_SURFACE_ID;
 use crate::surface::{
     DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, HDR_POPOVER_SURFACE_ID, OSD_HUD_SURFACE_ID,
     OutputChangeEvent, OutputInfo, PanelRole, TOOLTIP_SURFACE_ID,
 };
 
 use super::panels::guard_panel_call;
-use super::transport::HostTransport;
+use super::transport::{HostTransport, SurfaceKey};
 use super::{HostRuntime, MountedPanel, PanelConfigure, PanelLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -137,6 +138,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 id.as_str() != TOOLTIP_SURFACE_ID
                     && id.as_str() != HDR_POPOVER_SURFACE_ID
                     && id.as_str() != OSD_HUD_SURFACE_ID
+                    && id.as_str() != LUAU_PANEL_SURFACE_ID
                     && p.output_global_name == Some(global_name)
             })
             .map(|(id, _)| id.clone())
@@ -148,9 +150,7 @@ impl<T: HostTransport> HostRuntime<T> {
         for id in doomed {
             self.remove_output_panel(&id);
         }
-        if dismissed_popup {
-            self.hide_dismissed_popup();
-        }
+        self.detach_output_luau_panel(global_name, dismissed_popup);
         self.reconcile_bar_outputs();
     }
 
@@ -240,7 +240,15 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
-    pub(super) fn handle_panel_configure(&mut self, panel_id: &str, configure: PanelConfigure<'_>) {
+    pub(super) fn handle_panel_configure(
+        &mut self,
+        panel_id: &str,
+        surface_key: Option<&SurfaceKey>,
+        configure: PanelConfigure<'_>,
+    ) {
+        if self.stale_panel_surface(panel_id, surface_key) {
+            return;
+        }
         let Some(mut panel) = self.panels.remove(panel_id) else {
             return;
         };

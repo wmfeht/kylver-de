@@ -64,6 +64,7 @@ fn bar_display_mode_unmount_cleans_popups_anchors_tooltips_and_respects_bar_hidd
 fn configure_and_refresh_popup(host: &mut TestHost, output_name: &str) -> Option<u32> {
     host.handle_panel_configure(
         LUAU_PANEL_SURFACE_ID,
+        None,
         PanelConfigure {
             width: 2560,
             height: 1440,

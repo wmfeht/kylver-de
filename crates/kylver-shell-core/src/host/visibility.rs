@@ -15,7 +15,7 @@ use super::transport::HostTransport;
 use super::{HostRuntime, MountedPanel, PanelLayout};
 
 impl<T: HostTransport> HostRuntime<T> {
-    fn active_luau_popout_identity(&self) -> Option<(String, Option<String>)> {
+    pub(super) fn active_luau_popout_identity(&self) -> Option<(String, Option<String>)> {
         self.popups
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -32,6 +32,12 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     pub(super) fn sync_luau_panel_popout_switch(&mut self) {
+        if self.luau_panel_factory.is_some() {
+            if self.sync_ephemeral_luau_panel() {
+                self.refresh_bar_popout_owners();
+            }
+            return;
+        }
         let next = self.active_luau_popout_identity();
         if next.is_none() || next == self.last_luau_popout {
             return;
@@ -170,6 +176,10 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn apply_panel_visibility(&mut self, panel_id: &str, visible: bool) {
+        if panel_id == LUAU_PANEL_SURFACE_ID && self.luau_panel_factory.is_some() {
+            self.apply_ephemeral_luau_panel_visibility(visible);
+            return;
+        }
         let Some(mut panel) = self.panels.remove(panel_id) else {
             return;
         };

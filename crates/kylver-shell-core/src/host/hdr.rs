@@ -73,6 +73,7 @@ impl<T: HostTransport> HostRuntime<T> {
             .panels
             .get(LUAU_PANEL_SURFACE_ID)
             .is_some_and(|p| p.driver.is_visible())
+            || self.active_luau_popout_identity().is_some()
         {
             self.dismiss_popout();
         }

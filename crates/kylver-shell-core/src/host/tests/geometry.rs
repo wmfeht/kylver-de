@@ -200,6 +200,7 @@ fn integer_scale_estimate() -> OutputInfo {
 fn configure_hdmi_at_1_5x(host: &mut HostRuntime<MockHostTransport>) {
     host.handle_panel_configure(
         "bar:HDMI-A-1",
+        None,
         PanelConfigure {
             width: 2560,
             height: 1440,
