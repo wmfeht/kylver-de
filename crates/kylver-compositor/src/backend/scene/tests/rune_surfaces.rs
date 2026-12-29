@@ -92,9 +92,9 @@ delegate_noop!(RuneClient: ignore WlCompositor);
 delegate_noop!(RuneClient: ignore WlSurface);
 delegate_noop!(RuneClient: ignore XdgToplevel);
 
-struct RuneSurfaceHarness {
-    display: Display<KylverState>,
-    state: KylverState,
+pub(super) struct RuneSurfaceHarness {
+    pub(super) display: Display<KylverState>,
+    pub(super) state: KylverState,
     _sc: smithay::reexports::wayland_server::Client,
     conn: Connection,
     queue: EventQueue<RuneClient>,
@@ -107,7 +107,7 @@ struct RuneSurfaceHarness {
 }
 
 impl RuneSurfaceHarness {
-    fn setup(name: &str, ring_name: &str) -> Self {
+    pub(super) fn setup(name: &str, ring_name: &str) -> Self {
         let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
         let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
         let mut state = KylverState::new_with_theme_store(
@@ -174,7 +174,7 @@ impl RuneSurfaceHarness {
         }
     }
 
-    fn pump(&mut self) {
+    pub(super) fn pump(&mut self) {
         pump_wayland_client(
             (&mut self.display, &mut self.state),
             (&self.conn, &mut self.queue, &mut self.client),
@@ -182,10 +182,16 @@ impl RuneSurfaceHarness {
         );
     }
 
-    fn commit_solid_rect(&mut self, fill: [f32; 4], glass: (u32, u32, u32)) {
+    pub(super) fn commit_rect_frame(
+        &mut self,
+        (logical_size, fill): ((u32, u32), [f32; 4]),
+        (glass, slot_and_seq): ((u32, u32, u32), (u32, u32)),
+    ) {
+        let (lw, lh) = logical_size;
         let (blur_px, opacity_u8, wants_next) = glass;
+        let (slot_idx, frame_seq) = slot_and_seq;
         let inst = Instance {
-            rect: [0.0, 0.0, 320.0, 200.0],
+            rect: [0.0, 0.0, lw as f32, lh as f32],
             radii: [0.0; 4],
             fill,
             border: [0.0; 4],
@@ -198,14 +204,24 @@ impl RuneSurfaceHarness {
         assert_eq!(bytes.len(), INSTANCE_BYTE_SIZE);
         let count = self
             .writer
-            .write_slot_instances(0, bytes)
-            .expect("write slot 0");
+            .write_slot_instances(slot_idx as usize, bytes)
+            .expect("write slot");
         assert_eq!(count, 1);
         self.rune_surface.commit_frame(
-            0, 1, 1, 0, 0, 64, 32, 320, 200, blur_px, opacity_u8, wants_next,
+            slot_idx, frame_seq, 1, 0, 0, 64, 32, lw, lh, blur_px, opacity_u8, wants_next,
         );
         self.surface.commit();
         self.pump();
+    }
+
+    pub(super) fn set_app_id(&mut self, app_id: &str) {
+        self.toplevel.set_app_id(app_id.to_owned());
+        self.surface.commit();
+        self.pump();
+    }
+
+    pub(super) fn commit_solid_rect(&mut self, fill: [f32; 4], glass: (u32, u32, u32)) {
+        self.commit_rect_frame(((320, 200), fill), (glass, (0, 1)));
     }
 
     fn commit_solid_rect_at_scale(&mut self, fill: [f32; 4], scale_120: u32) {
@@ -230,7 +246,7 @@ impl RuneSurfaceHarness {
         self.pump();
     }
 
-    fn settle_spawn(&mut self) {
+    pub(super) fn settle_spawn(&mut self) {
         for _ in 0..200 {
             self.state.last_tick = self
                 .state
