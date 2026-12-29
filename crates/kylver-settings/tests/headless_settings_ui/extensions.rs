@@ -325,53 +325,22 @@ fn extension_drawer_respects_search_collapse_until_the_query_changes() {
 }
 
 #[test]
-fn bar_gear_opens_and_focuses_the_widget_drawer() {
+fn bar_widget_settings_render_inline_instead_of_jumping_to_extensions_drawer() {
     let (_host, mut rt) = open_page(SettingsPage::Bar);
     let _ = rt.update_state(|s, _| {
         s.select_extension("kylver.clock");
-        s.search_query.replace_text("kylver.media");
+        let _ = s.select_bar_widget("kylver.clock");
         true
     });
-    assert!(rt.inspect_state(|s| s.page_matches_search(SettingsPage::Bar)));
-    let _ = rt.update_state(|s, _| {
-        s.search_query.clear();
-        let _ = s.select_bar_widget("kylver.media");
-        true
-    });
-    step_expect_frame(&mut rt, "selected bar widget");
-    let _ = rt.update_state(|_, tx| {
-        tx.scroll_into_view_in("settings-page-scroll", "bar-selected-settings");
-        true
-    });
-    step_expect_frame(&mut rt, "scroll bar gear into view");
-    click_control(&mut rt, "bar-selected-settings", "Bar gear jump");
-    settle_drawer(&mut rt);
+    step_expect_frame(&mut rt, "selected clock widget");
+    assert!(rt.runtime().find("bar-selected-settings").is_none());
+    assert!(rt.runtime().find("bar-selected-widget-settings").is_some());
     assert!(
         rt.runtime()
-            .elements()
-            .iter()
-            .any(|e| { e.focused && e.key.as_deref() == Some("extensions-select-kylver.media") })
-    );
-    assert!(
-        rt.runtime()
-            .find("extensions-select-kylver.clock")
-            .is_none()
-    );
-    assert!(
-        rt.runtime()
-            .find("extensions-toggle-kylver.media")
-            .is_none()
-    );
-    assert!(
-        rt.runtime()
-            .find("extensions-drawer-kylver.media")
+            .find("settings-switch-ext-kylver.clock-show_seconds")
             .is_some()
     );
-    assert!(
-        rt.runtime()
-            .find("extensions-drawer-kylver.clock")
-            .is_none()
-    );
+    assert_eq!(rt.inspect_state(|s| s.page), SettingsPage::Bar);
 }
 
 #[test]

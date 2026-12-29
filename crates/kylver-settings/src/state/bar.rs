@@ -270,6 +270,7 @@ impl SettingsState {
         if !layout.remove_from_zone(zone, trimmed) {
             return None;
         }
+        let prev_selected = self.bar_widget_drag.selected_widget_id.clone();
         let label = self.bar_widget_label(trimmed);
         let remaining = layout.zone(zone);
         let (focus_key, banner) = if remaining.is_empty() {
@@ -281,7 +282,11 @@ impl SettingsState {
         } else {
             let next_idx = removed_idx.min(remaining.len() - 1);
             let next_id = remaining[next_idx].clone();
-            self.bar_widget_drag.selected_widget_id = Some(next_id.clone());
+            let keep_selected = prev_selected
+                .filter(|id| id != trimmed)
+                .filter(|id| remaining.iter().any(|entry| entry == id));
+            self.bar_widget_drag.selected_widget_id =
+                Some(keep_selected.unwrap_or_else(|| next_id.clone()));
             (
                 format!("bar-widget-drag-{next_id}"),
                 format!("Removed {label} from {}", zone.label()),

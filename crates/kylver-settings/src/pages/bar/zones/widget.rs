@@ -36,6 +36,8 @@ pub(super) fn widget_row(look: &KylverLook, spec: WidgetRowSpec<'_>) -> El {
         ))
         .w_full()
         .min_w(0.0)
+        .pr(6.0)
+        .gap(2.0)
         .items_center()
         .fill(fill)
         .on_layout_tx(move |s: &mut SettingsState, rect: [f32; 4], tx: &mut Tx| {
@@ -43,7 +45,8 @@ pub(super) fn widget_row(look: &KylverLook, spec: WidgetRowSpec<'_>) -> El {
                 tx.live_only();
             }
         })
-        .child(row_drag_handle(look, &spec, fill));
+        .child(row_drag_handle(look, &spec, fill))
+        .child(row_remove_button(look, &spec, fill));
 
     decorate_widget_row(look, &spec, &mut item_row);
     item_row
@@ -115,10 +118,10 @@ fn row_drag_handle(look: &KylverLook, spec: &WidgetRowSpec<'_>, bg_fill: Color) 
         .grow(1.0)
         .min_w(0.0)
         .min_h(44.0)
-        .pl(12.0)
-        .pr(14.0)
+        .pl(10.0)
+        .pr(4.0)
         .py(8.0)
-        .gap(10.0)
+        .gap(8.0)
         .items_center()
         .focusable(true)
         .focus_ring(2.0, -2.0, c.border_focus)
@@ -134,10 +137,35 @@ fn row_drag_handle(look: &KylverLook, spec: &WidgetRowSpec<'_>, bg_fill: Color) 
         .child(row_grip(look, spec.widget_id, grip_ink))
         .child(row_icon(look, spec.widget_id, ink))
         .child(row_title(look, spec.ext_label, spec.selected, ink))
-        .children(
-            spec.selected
-                .then(|| look.icon_el(IconName::Check, 15.0, ink)),
-        )
+}
+
+fn row_remove_button(look: &KylverLook, spec: &WidgetRowSpec<'_>, bg_fill: Color) -> El {
+    let c = &look.kit.c;
+    let zone = spec.zone;
+    let widget_id = spec.widget_id.to_owned();
+    let icon_ink = if spec.selected || spec.is_this_dragging {
+        readable_accent_ink(look, card_surface(look), bg_fill, c.text_accent)
+    } else {
+        c.text_muted
+    };
+    row()
+        .key(format!("bar-widget-remove-{}", spec.widget_id))
+        .role("button")
+        .label(format!("Remove {} from bar", spec.ext_label))
+        .size(26.0, 26.0)
+        .shrink()
+        .center()
+        .radius(look.round(6.0))
+        .hover(c.danger.bg)
+        .press(look.kit.alpha(c.danger.border, 0.35))
+        .focusable(true)
+        .focus_ring(2.0, -2.0, c.border_focus)
+        .cursor(Cursor::Pointer)
+        .press_on_return()
+        .on_press(move |s: &mut SettingsState, tx: &mut Tx| {
+            let _ = s.remove_widget_from_zone_with_focus(zone, &widget_id, tx);
+        })
+        .child(look.icon_el(IconName::Trash, 13.0, icon_ink))
 }
 
 const fn drag_cursor(is_this_dragging: bool) -> Cursor {
