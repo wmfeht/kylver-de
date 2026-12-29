@@ -90,6 +90,9 @@ pub(super) enum PresentedBuffer {
     CompositedGbm {
         _slot: Slot<GbmBuffer>,
     },
+    CompositedGbmShared {
+        _slot: Arc<Slot<GbmBuffer>>,
+    },
     CompositedRenderZeroCopy {
         staging_key: u64,
         _fb: Arc<GbmFramebuffer>,
@@ -147,6 +150,7 @@ impl PresentedFrame {
         match &self.buffer {
             PresentedBuffer::CompositedDumb { slot_index, .. } => Some(*slot_index),
             PresentedBuffer::CompositedGbm { .. }
+            | PresentedBuffer::CompositedGbmShared { .. }
             | PresentedBuffer::CompositedRenderZeroCopy { .. }
             | PresentedBuffer::DirectScanout { .. } => None,
         }
@@ -156,6 +160,7 @@ impl PresentedFrame {
         match &self.buffer {
             PresentedBuffer::CompositedRenderZeroCopy { staging_key, .. } => Some(*staging_key),
             PresentedBuffer::CompositedGbm { .. }
+            | PresentedBuffer::CompositedGbmShared { .. }
             | PresentedBuffer::CompositedDumb { .. }
             | PresentedBuffer::DirectScanout { .. } => None,
         }
@@ -165,6 +170,7 @@ impl PresentedFrame {
         match &mut self.buffer {
             PresentedBuffer::DirectScanout { release, .. } => release.signal_now(),
             PresentedBuffer::CompositedGbm { .. }
+            | PresentedBuffer::CompositedGbmShared { .. }
             | PresentedBuffer::CompositedRenderZeroCopy { .. }
             | PresentedBuffer::CompositedDumb { .. } => false,
         }
@@ -788,6 +794,197 @@ impl LateLatchTimer {
     }
 }
 
+pub struct DeferredGpuPin {
+    output_id: Option<OutputId>,
+    slot_key: Option<u64>,
+    sync_fd: std::os::fd::OwnedFd,
+    _source_pin: Option<crate::image_capture::CaptureSourcePin>,
+    _submission: Option<kylver_gpu::AsyncDmabufBlitSubmission>,
+    #[cfg(test)]
+    _test_guard: Option<Box<dyn std::any::Any>>,
+}
+
+impl DeferredGpuPin {
+    #[must_use]
+    pub fn from_async_dmabuf(
+        sync_fd: std::os::fd::OwnedFd,
+        source_pin: Option<crate::image_capture::CaptureSourcePin>,
+        submission: kylver_gpu::AsyncDmabufBlitSubmission,
+    ) -> Self {
+        let output_id = source_pin
+            .as_ref()
+            .map(crate::image_capture::CaptureSourcePin::output_id);
+        let slot_key = source_pin
+            .as_ref()
+            .map(crate::image_capture::CaptureSourcePin::slot_key);
+        Self {
+            output_id,
+            slot_key,
+            sync_fd,
+            _source_pin: source_pin,
+            _submission: Some(submission),
+            #[cfg(test)]
+            _test_guard: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        output_id: Option<OutputId>,
+        slot_key: Option<u64>,
+        sync_fd: std::os::fd::OwnedFd,
+        guard: impl std::any::Any + 'static,
+    ) -> Self {
+        Self {
+            output_id,
+            slot_key,
+            sync_fd,
+            _source_pin: None,
+            _submission: None,
+            _test_guard: Some(Box::new(guard)),
+        }
+    }
+
+    #[must_use]
+    pub const fn slot_key_pair(&self) -> Option<(OutputId, u64)> {
+        match (self.output_id, self.slot_key) {
+            (Some(oid), Some(key)) => Some((oid, key)),
+            _ => None,
+        }
+    }
+}
+
+struct DeferredGpuPinEntry {
+    output_id: Option<OutputId>,
+    slot_key: Option<u64>,
+    sync_fd: Option<std::os::fd::OwnedFd>,
+    token: Option<RegistrationToken>,
+    _source_pin: Option<crate::image_capture::CaptureSourcePin>,
+    _submission: Option<kylver_gpu::AsyncDmabufBlitSubmission>,
+    #[cfg(test)]
+    _test_guard: Option<Box<dyn std::any::Any>>,
+}
+
+#[derive(Default)]
+pub struct DeferredGpuPinReleaser {
+    next_id: u64,
+    entries: HashMap<u64, DeferredGpuPinEntry>,
+}
+
+impl DeferredGpuPinReleaser {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_id: 1,
+            entries: HashMap::new(),
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn defer_in<D: 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, D>,
+        pin: DeferredGpuPin,
+        mut on_ready: impl FnMut(u64, &mut D) + 'static,
+    ) -> bool {
+        use std::os::fd::AsFd;
+        if matches!(
+            crate::syncobj::poll_fd_ready(pin.sync_fd.as_fd(), Some(0)),
+            Ok(true)
+        ) {
+            drop(pin);
+            return false;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1).max(1);
+        let source = smithay::reexports::calloop::generic::Generic::new(
+            pin.sync_fd,
+            smithay::reexports::calloop::Interest::READ,
+            smithay::reexports::calloop::Mode::Level,
+        );
+        match loop_handle.insert_source(source, move |_, _, data| {
+            on_ready(id, data);
+            Ok(smithay::reexports::calloop::PostAction::Remove)
+        }) {
+            Ok(token) => {
+                self.entries.insert(
+                    id,
+                    DeferredGpuPinEntry {
+                        output_id: pin.output_id,
+                        slot_key: pin.slot_key,
+                        sync_fd: None,
+                        token: Some(token),
+                        _source_pin: pin._source_pin,
+                        _submission: pin._submission,
+                        #[cfg(test)]
+                        _test_guard: pin._test_guard,
+                    },
+                );
+            }
+            Err(err) => {
+                warn!(
+                    error = %err.error,
+                    "failed to register deferred GPU pin sync_file in calloop; falling back to polling"
+                );
+                let sync_fd = err.inserted.unwrap();
+                self.entries.insert(
+                    id,
+                    DeferredGpuPinEntry {
+                        output_id: pin.output_id,
+                        slot_key: pin.slot_key,
+                        sync_fd: Some(sync_fd),
+                        token: None,
+                        _source_pin: pin._source_pin,
+                        _submission: pin._submission,
+                        #[cfg(test)]
+                        _test_guard: pin._test_guard,
+                    },
+                );
+            }
+        }
+        true
+    }
+
+    pub fn complete(&mut self, id: u64) -> Option<(Option<OutputId>, Option<u64>)> {
+        let entry = self.entries.remove(&id)?;
+        Some((entry.output_id, entry.slot_key))
+    }
+
+    pub fn poll_completed(&mut self) -> Vec<(Option<OutputId>, Option<u64>)> {
+        use std::os::fd::AsFd;
+        let ready_ids: Vec<u64> = self
+            .entries
+            .iter()
+            .filter_map(|(&id, entry)| {
+                let fd = entry.sync_fd.as_ref()?;
+                matches!(crate::syncobj::poll_fd_ready(fd.as_fd(), Some(0)), Ok(true)).then_some(id)
+            })
+            .collect();
+        ready_ids
+            .into_iter()
+            .filter_map(|id| self.complete(id))
+            .collect()
+    }
+
+    pub fn clear_for_gpu_lost<D: 'static>(&mut self, loop_handle: &LoopHandle<'static, D>) {
+        for (_, entry) in self.entries.drain() {
+            if let Some(token) = entry.token {
+                loop_handle.remove(token);
+            }
+        }
+    }
+}
+
 pub(super) struct DrmRuntime {
     pub(super) state: KylverState,
     pub(super) display_handle: DisplayHandle,
@@ -808,11 +1005,16 @@ pub(super) struct DrmRuntime {
     pub(super) crtc_to_output: HashMap<(DrmNode, crtc::Handle), OutputId>,
     pub(super) overflow_connectors: BTreeMap<OutputId, (DrmNode, DiscoveredConnector)>,
 
-    // Load-bearing drop order: `outputs`, `explicit_sync`, `scene`, `panel_host`, and
-    // `validator_snapshot` MUST all be declared BEFORE `gpus` so every per-output DrmSurface,
-    // Swapchain, PresentedBuffer, hw_cursor, Vulkan resource, and cloned validator fd/gbm drops
-    // before its owning ActiveDrmGpu (caches, exporter, gbm, drm, drm_fd). Always call
-    // `loop_handle.remove(notifier_token)` before dropping an ActiveDrmGpu.
+    // Load-bearing drop order: `deferred_pin_releaser`, `outputs`, `explicit_sync`, `scene`,
+    // `panel_host`, and `validator_snapshot` MUST all be declared BEFORE `gpus` so every GPU pin,
+    // DrmSurface, Swapchain, PresentedBuffer, hw_cursor, Vulkan resource, and validator fd/gbm
+    // drops before its owning ActiveDrmGpu. Always call `loop_handle.remove(notifier_token)` before
+    // dropping an ActiveDrmGpu.
+    pub(super) pinned_slots: crate::image_capture::OutputSlotPinRegistry,
+    pub(super) deferred_pin_releaser: DeferredGpuPinReleaser,
+    pub(super) dst_wait_tokens: HashMap<crate::image_capture::ImageCopyFrameId, RegistrationToken>,
+    pub(super) async_dmabuf_tokens:
+        HashMap<crate::image_capture::AsyncDmabufJobId, RegistrationToken>,
     pub(super) outputs: BTreeMap<OutputId, DrmOutputSlot>,
     pub(super) explicit_sync: ExplicitSyncPool,
     pub(super) pending_release_syncs: PendingReleaseSyncQueue,
@@ -842,6 +1044,59 @@ pub(super) struct DrmRuntime {
 }
 
 impl DrmRuntime {
+    pub(super) fn defer_gpu_pin(&mut self, pin: DeferredGpuPin) {
+        let slot_key = pin.slot_key_pair();
+        if !self
+            .deferred_pin_releaser
+            .defer_in(&self.loop_handle, pin, |id, rt: &mut Self| {
+                if let Some((Some(oid), Some(key))) = rt.deferred_pin_releaser.complete(id) {
+                    rt.pinned_slots.release_slot(oid, key);
+                }
+            })
+            && let Some((oid, key)) = slot_key
+        {
+            self.pinned_slots.release_slot(oid, key);
+        }
+    }
+
+    pub(super) fn poll_deferred_gpu_pins(&mut self) {
+        if self.deferred_pin_releaser.is_empty() {
+            return;
+        }
+        for (oid, key) in self.deferred_pin_releaser.poll_completed() {
+            if let (Some(oid), Some(key)) = (oid, key) {
+                self.pinned_slots.release_slot(oid, key);
+            }
+        }
+    }
+
+    pub(super) fn clear_async_capture_runtime(&mut self) {
+        for (_, token) in self.dst_wait_tokens.drain() {
+            self.loop_handle.remove(token);
+        }
+        for (_, token) in self.async_dmabuf_tokens.drain() {
+            self.loop_handle.remove(token);
+        }
+        self.state
+            .image_capture
+            .fail_pending_async_dmabuf_for_gpu_lost();
+        self.deferred_pin_releaser
+            .clear_for_gpu_lost(&self.loop_handle);
+        self.pinned_slots.clear();
+    }
+
+    pub(super) fn cleanup_async_capture_for_teardown(&mut self) {
+        let _ = self
+            .panel_host
+            .context()
+            .device()
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        self.clear_async_capture_runtime();
+    }
+
     pub(super) fn primary_gpu(&self) -> &ActiveDrmGpu {
         self.gpu_active(self.primary_node)
             .expect("primary DRM GPU must remain active")
@@ -1055,4 +1310,147 @@ pub(super) fn slot_bypass_late_latch(
         session_lock_pending: state.session_lock.is_output_pending_locked(slot.output_id),
     }
     .should_bypass()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write,
+        os::unix::net::UnixStream,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct ReleaserTestState {
+        releaser: DeferredGpuPinReleaser,
+        pins: crate::image_capture::OutputSlotPinRegistry,
+        callback_count: usize,
+    }
+
+    #[test]
+    fn deferred_gpu_pin_releaser_keeps_pin_alive_until_sync_fd_signals() {
+        let mut event_loop = smithay::reexports::calloop::EventLoop::<ReleaserTestState>::try_new()
+            .expect("calloop EventLoop");
+        let handle = event_loop.handle();
+        let output_id = OutputId(7);
+        let slot_key = 42;
+        let (read_sock, mut write_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut state = ReleaserTestState {
+            releaser: DeferredGpuPinReleaser::new(),
+            pins: crate::image_capture::OutputSlotPinRegistry::new(),
+            callback_count: 0,
+        };
+        assert!(state.pins.pin_slot(output_id, slot_key));
+
+        let deferred = state.releaser.defer_in(
+            &handle,
+            DeferredGpuPin::for_test(
+                Some(output_id),
+                Some(slot_key),
+                read_sock.into(),
+                DropFlag(Arc::clone(&dropped)),
+            ),
+            |id, st: &mut ReleaserTestState| {
+                st.callback_count += 1;
+                if let Some((Some(oid), Some(key))) = st.releaser.complete(id) {
+                    st.pins.release_slot(oid, key);
+                }
+            },
+        );
+        assert!(deferred);
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert_eq!(state.releaser.len(), 1);
+        assert!(!state.releaser.is_empty());
+        assert!(!state.pins.can_accept_new_pin(output_id));
+
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .expect("dispatch unsignaled");
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert_eq!(state.callback_count, 0);
+        assert!(!state.pins.can_accept_new_pin(output_id));
+
+        write_sock.write_all(&[1]).expect("signal sync fd");
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut state)
+            .expect("dispatch signaled");
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(state.callback_count, 1);
+        assert_eq!(state.releaser.len(), 0);
+        assert!(state.releaser.is_empty());
+        assert!(state.pins.can_accept_new_pin(output_id));
+    }
+
+    #[test]
+    fn deferred_gpu_pin_releaser_drops_already_signaled_pin_immediately() {
+        let event_loop = smithay::reexports::calloop::EventLoop::<ReleaserTestState>::try_new()
+            .expect("calloop EventLoop");
+        let handle = event_loop.handle();
+        let (read_sock, mut write_sock) = UnixStream::pair().expect("UnixStream::pair");
+        write_sock.write_all(&[1]).expect("pre-signal sync fd");
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut state = ReleaserTestState {
+            releaser: DeferredGpuPinReleaser::new(),
+            pins: crate::image_capture::OutputSlotPinRegistry::new(),
+            callback_count: 0,
+        };
+
+        let deferred = state.releaser.defer_in(
+            &handle,
+            DeferredGpuPin::for_test(None, None, read_sock.into(), DropFlag(Arc::clone(&dropped))),
+            |_, st: &mut ReleaserTestState| st.callback_count += 1,
+        );
+        assert!(!deferred);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(state.releaser.is_empty());
+        assert_eq!(state.callback_count, 0);
+    }
+
+    #[test]
+    fn deferred_gpu_pin_releaser_clear_for_gpu_lost_disarms_and_drops_pins() {
+        let mut event_loop = smithay::reexports::calloop::EventLoop::<ReleaserTestState>::try_new()
+            .expect("calloop EventLoop");
+        let handle = event_loop.handle();
+        let (read_sock, mut write_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut state = ReleaserTestState {
+            releaser: DeferredGpuPinReleaser::new(),
+            pins: crate::image_capture::OutputSlotPinRegistry::new(),
+            callback_count: 0,
+        };
+
+        assert!(state.releaser.defer_in(
+            &handle,
+            DeferredGpuPin::for_test(
+                Some(OutputId(3)),
+                Some(9),
+                read_sock.into(),
+                DropFlag(Arc::clone(&dropped)),
+            ),
+            |_, st: &mut ReleaserTestState| st.callback_count += 1,
+        ));
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        state.releaser.clear_for_gpu_lost(&handle);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(state.releaser.is_empty());
+
+        assert_eq!(
+            write_sock.write(&[1]).err().map(|err| err.kind()),
+            Some(std::io::ErrorKind::BrokenPipe)
+        );
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut state)
+            .expect("dispatch after gpu lost clear");
+        assert_eq!(state.callback_count, 0);
+    }
 }

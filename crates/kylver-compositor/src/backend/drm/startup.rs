@@ -798,6 +798,10 @@ fn build_and_prime_drm_runtime(
         late_latch_timer: LateLatchTimer::new(),
         crtc_to_output: inputs.initial_outputs.crtc_to_output,
         overflow_connectors: inputs.initial_outputs.overflow_connectors,
+        pinned_slots: crate::image_capture::OutputSlotPinRegistry::new(),
+        deferred_pin_releaser: super::runtime::DeferredGpuPinReleaser::new(),
+        dst_wait_tokens: HashMap::new(),
+        async_dmabuf_tokens: HashMap::new(),
         outputs: inputs.initial_outputs.outputs,
         explicit_sync: inputs.hw.explicit_sync,
         pending_release_syncs: PendingReleaseSyncQueue::new(),
@@ -1072,6 +1076,7 @@ pub(super) fn teardown_drm_session(mut bundle: DrmSessionBundle) {
             .evict_foreign_staging(&evicted_staging_ids);
     }
     bundle.rt.pending_release_syncs.signal_all_and_clear();
+    bundle.rt.cleanup_async_capture_for_teardown();
     // 4. Drop control IPC server (flushes pending responses & removes socket) and Wayland listener.
     drop(bundle.rt.ipc_server.take());
     drop(bundle.listener);

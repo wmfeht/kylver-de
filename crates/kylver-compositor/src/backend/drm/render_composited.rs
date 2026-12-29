@@ -3,6 +3,7 @@
 use kylver_gpu::wgpu;
 use std::{
     os::fd::{AsFd, OwnedFd},
+    sync::Arc,
     time::Instant,
 };
 
@@ -59,6 +60,7 @@ use crate::{
             StageBScanoutSubmission,
         },
     },
+    image_capture::{AsyncCaptureContext, CaptureSourcePin},
     presentation::PendingPresentationFeedbacks,
     syncobj::SurfaceSyncPoints,
 };
@@ -68,13 +70,15 @@ pub(super) fn slot_capture_work_flags(rt: &DrmRuntime, slot: &DrmOutputSlot) -> 
         .state
         .primary_output()
         .is_some_and(|p| p.id == slot.output_id);
+    let can_pin = rt.pinned_slots.can_accept_new_pin(slot.output_id);
     let has_slot_capture = rt
         .state
         .capture
         .has_output_reusing_work_due(slot.output_id, is_primary_capture_slot)
-        || rt
-            .state
-            .has_due_output_image_copy_captures_for_output(slot.output_id);
+        || (can_pin
+            && rt
+                .state
+                .has_due_output_image_copy_captures_for_output(slot.output_id));
     (is_primary_capture_slot, has_slot_capture)
 }
 
@@ -130,14 +134,14 @@ pub(super) fn render_composited_dmabuf_frame_for_slot(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
-) -> Result<(), CompositedFrameError> {
+) -> Result<bool, CompositedFrameError> {
     let res = if slot.gpu_node != rt.primary_node {
-        super::cross_gpu::render_composited_cross_gpu_frame_for_slot(rt, slot, ctx)
+        super::cross_gpu::render_composited_cross_gpu_frame_for_slot(rt, slot, ctx).map(|()| false)
     } else {
         render_primary_dmabuf_frame_for_slot(rt, slot, ctx)
     };
     match &res {
-        Ok(()) => slot.cross_gpu.pending_foreign_copy_sync_fds.clear(),
+        Ok(_) => slot.cross_gpu.pending_foreign_copy_sync_fds.clear(),
         Err(CompositedFrameError::DeviceLost) => {
             super::cross_gpu::cancel_pending_foreign_acquire_waits(
                 &mut rt.explicit_sync,
@@ -162,10 +166,10 @@ fn prepare_primary_dmabuf_sync_handles(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     sync_batch: &CompositedSyncBatch,
-    (need_release_sync, had_capture_work): (bool, bool),
+    need_release_sync: bool,
 ) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
     let (mut acquire_waits, release_signal) =
-        match prepare_dmabuf_sync_handles(rt, sync_batch, need_release_sync, had_capture_work) {
+        match prepare_dmabuf_sync_handles(rt, sync_batch, need_release_sync) {
             Ok(handles) => handles,
             Err(err) => {
                 super::cross_gpu::cancel_pending_foreign_acquire_waits(
@@ -183,8 +187,9 @@ fn render_primary_dmabuf_frame_for_slot(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
-) -> Result<(), CompositedFrameError> {
+) -> Result<bool, CompositedFrameError> {
     let (gbm_slot, fb_handle, slot_key) = acquire_gbm_slot_and_fb(rt, slot)?;
+    let gbm_slot = Arc::new(gbm_slot);
     let output_u32 = slot.physical_size_u32();
     ensure_scanout_slot_imported(rt, slot, (&gbm_slot, slot_key, output_u32))?;
 
@@ -197,12 +202,8 @@ fn render_primary_dmabuf_frame_for_slot(
     let (is_primary_capture_slot, had_capture_work) = slot_capture_work_flags(rt, slot);
     let need_release_sync = rt.explicit_sync.is_explicit();
 
-    let (acquire_waits, release_signal) = prepare_primary_dmabuf_sync_handles(
-        rt,
-        slot,
-        &sync_batch,
-        (need_release_sync, had_capture_work),
-    )?;
+    let (acquire_waits, release_signal) =
+        prepare_primary_dmabuf_sync_handles(rt, slot, &sync_batch, need_release_sync)?;
     let include_cursor = !rt
         .state
         .hdr_store
@@ -223,21 +224,28 @@ fn render_primary_dmabuf_frame_for_slot(
             release_signal,
         },
     )?;
-    if had_capture_work {
+    let remaining_sync_batch = if had_capture_work {
+        let remaining = release_clients_after_scene_render(rt, sync_batch, sync_outcome);
+        let unreleased_clients = unreleased_client_syncs(remaining.as_ref());
         sync_outcome = run_post_capture_dmabuf_release(
             rt,
             slot,
-            &sync_batch.explicit,
+            unreleased_clients,
             PostCaptureArgs {
                 slot_key,
+                gbm_slot: &gbm_slot,
                 output_u32,
                 include_cursor,
                 is_primary_capture_slot,
                 need_release_sync,
             },
         )?;
-    }
-    let in_fence = resolve_dmabuf_in_fence(rt, (slot, &gbm_slot), sync_outcome, sync_batch);
+        remaining
+    } else {
+        Some(sync_batch)
+    };
+    let in_fence =
+        resolve_dmabuf_in_fence(rt, (slot, &gbm_slot), sync_outcome, remaining_sync_batch);
     super::foreign_surface_sync::flush_pending_foreign_r_done(rt, slot, in_fence.as_ref());
     let commit = DmabufCommitArgs {
         gbm_slot,
@@ -246,7 +254,7 @@ fn render_primary_dmabuf_frame_for_slot(
         in_fence,
         damage_plan,
     };
-    submit_and_finalize_dmabuf_slot(rt, slot, ctx, commit)
+    submit_and_finalize_dmabuf_slot(rt, slot, ctx, commit).map(|()| had_capture_work)
 }
 
 pub(super) fn acquire_gbm_slot_and_fb(
@@ -325,7 +333,6 @@ fn prepare_dmabuf_sync_handles(
     rt: &mut DrmRuntime,
     sync_batch: &CompositedSyncBatch,
     need_release_sync: bool,
-    had_capture_work: bool,
 ) -> Result<(Vec<AcquireSyncHandle>, Option<ReleaseSyncHandle>), CompositedFrameError> {
     let client_syncs = &sync_batch.explicit;
     let acquire_waits = match prepare_batch_acquire_waits(&mut rt.explicit_sync, sync_batch) {
@@ -336,7 +343,7 @@ fn prepare_dmabuf_sync_handles(
         }
         Err(_) => Vec::new(),
     };
-    if had_capture_work || !need_release_sync {
+    if !need_release_sync {
         return Ok((acquire_waits, None));
     }
     match rt.explicit_sync.prepare_release_sync() {
@@ -356,6 +363,57 @@ fn prepare_dmabuf_sync_handles(
             Ok((acquire_waits, None))
         }
     }
+}
+
+fn split_post_capture_client_syncs(
+    sync_batch: CompositedSyncBatch,
+    outcome: StageBExplicitSyncOutcome,
+    on_sync_fd: impl FnOnce(OwnedFd, CompositedSyncBatch),
+    on_already_signaled: impl FnOnce(CompositedSyncBatch),
+) -> Option<CompositedSyncBatch> {
+    match outcome {
+        StageBExplicitSyncOutcome::SyncFd(client_fd) => {
+            on_sync_fd(client_fd, sync_batch);
+            None
+        }
+        StageBExplicitSyncOutcome::AlreadySignaled => {
+            on_already_signaled(sync_batch);
+            None
+        }
+        StageBExplicitSyncOutcome::NotSignaled => Some(sync_batch),
+    }
+}
+
+fn unreleased_client_syncs(remaining: Option<&CompositedSyncBatch>) -> &[SurfaceSyncPoints] {
+    remaining.map_or(&[][..], |b| b.explicit.as_slice())
+}
+
+fn release_clients_after_scene_render(
+    rt: &mut DrmRuntime,
+    sync_batch: CompositedSyncBatch,
+    outcome: StageBExplicitSyncOutcome,
+) -> Option<CompositedSyncBatch> {
+    split_post_capture_client_syncs(
+        sync_batch,
+        outcome,
+        |client_fd, batch| {
+            attach_release_sync_fd_to_clients(
+                &mut rt.pending_release_syncs,
+                batch.explicit,
+                &client_fd,
+            );
+            attach_release_sync_fd_to_implicit_dmabufs(
+                &rt.loop_handle,
+                &mut rt.pending_release_syncs,
+                batch.implicit,
+                &client_fd,
+            );
+        },
+        |batch| {
+            signal_all_client_releases(&batch.explicit);
+            drop_implicit_dmabufs(batch.implicit);
+        },
+    )
 }
 
 struct SceneSlotRenderArgs {
@@ -459,8 +517,9 @@ fn handle_dmabuf_render_error(
     }
 }
 
-struct PostCaptureArgs {
+struct PostCaptureArgs<'a> {
     slot_key: u64,
+    gbm_slot: &'a Arc<Slot<GbmBuffer>>,
     output_u32: (u32, u32),
     include_cursor: bool,
     is_primary_capture_slot: bool,
@@ -470,26 +529,26 @@ struct PostCaptureArgs {
 fn run_post_capture_dmabuf_release(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
-    client_syncs: &[SurfaceSyncPoints],
-    args: PostCaptureArgs,
+    unreleased_client_syncs: &[SurfaceSyncPoints],
+    args: PostCaptureArgs<'_>,
 ) -> Result<StageBExplicitSyncOutcome, CompositedFrameError> {
-    let scanout_slot = slot
+    let scanout_slot_arc = slot
         .scanout_swapchain
-        .get_slot(args.slot_key)
+        .get_slot_arc(args.slot_key)
         .ok_or_else(|| {
             CompositedFrameError::FallbackToCpu(
                 "ScanoutSwapchain slot missing before post-capture release".to_owned(),
             )
         })?;
-    run_slot_wgpu_capture_pass(rt, slot, scanout_slot, &args);
+    run_slot_wgpu_capture_pass(rt, slot, &scanout_slot_arc, &args);
     let post_capture_signal =
-        prepare_post_capture_release_signal(rt, client_syncs, args.need_release_sync)?;
-    let was_defined = scanout_slot.has_defined_contents();
-    let post_capture_release = encode_scanout_release(rt.panel_host.context(), scanout_slot);
+        prepare_post_capture_release_signal(rt, unreleased_client_syncs, args.need_release_sync)?;
+    let was_defined = scanout_slot_arc.has_defined_contents();
+    let post_capture_release = encode_scanout_release(rt.panel_host.context(), &scanout_slot_arc);
     let res = submit_post_capture_release(
         rt,
         slot,
-        client_syncs,
+        unreleased_client_syncs,
         (post_capture_release, post_capture_signal),
     );
     if res.is_err()
@@ -503,14 +562,14 @@ fn run_post_capture_dmabuf_release(
 fn run_slot_wgpu_capture_pass(
     rt: &mut DrmRuntime,
     slot: &DrmOutputSlot,
-    scanout_slot: &ScanoutSlot,
-    args: &PostCaptureArgs,
+    scanout_slot_arc: &Arc<ScanoutSlot>,
+    args: &PostCaptureArgs<'_>,
 ) {
     let sdr_has_cal_override = !slot.hdr_enabled
         && has_calibration_shader_override(&rt.state, slot.output_id, slot.hdr_enabled);
     let used_scanout_target = !slot.hdr_enabled
         && !sdr_has_cal_override
-        && (scanout_slot.supports_copy_src() || scanout_slot.supports_sampling());
+        && (scanout_slot_arc.supports_copy_src() || scanout_slot_arc.supports_sampling());
     let rendered_target = if slot.hdr_enabled {
         if slot.mirror_of.is_none() {
             slot.hdr_scene_target
@@ -521,13 +580,21 @@ fn run_slot_wgpu_capture_pass(
         }
     } else if used_scanout_target {
         Some((
-            scanout_slot.texture(),
-            scanout_slot.format(),
+            scanout_slot_arc.texture(),
+            scanout_slot_arc.format(),
             args.output_u32,
         ))
     } else {
         None
     };
+    let source_pin = used_scanout_target.then(|| {
+        CaptureSourcePin::new(
+            slot.output_id,
+            args.slot_key,
+            Arc::clone(scanout_slot_arc),
+            Arc::clone(args.gbm_slot),
+        )
+    });
     rt.state.process_wgpu_captures_nonblocking_for_output(
         &mut rt.scene,
         &mut rt.panel_host,
@@ -535,7 +602,15 @@ fn run_slot_wgpu_capture_pass(
         rendered_target,
         args.include_cursor,
         args.is_primary_capture_slot,
+        AsyncCaptureContext {
+            explicit_sync: Some(&mut rt.explicit_sync),
+            source_surface: None,
+            source_pin,
+            pinned_slots: Some(&mut rt.pinned_slots),
+            skip_outputs: None,
+        },
     );
+    super::event_loop::register_pending_async_capture_sources(rt);
 }
 
 fn prepare_post_capture_release_signal(
@@ -612,26 +687,30 @@ fn resolve_dmabuf_in_fence(
     rt: &mut DrmRuntime,
     slot_and_gbm: (&DrmOutputSlot, &Slot<GbmBuffer>),
     sync_outcome: StageBExplicitSyncOutcome,
-    sync_batch: CompositedSyncBatch,
+    sync_batch: Option<CompositedSyncBatch>,
 ) -> Option<OwnedFd> {
     let (slot, gbm_slot) = slot_and_gbm;
-    let CompositedSyncBatch {
-        explicit: client_syncs,
-        implicit: implicit_dmabufs,
-    } = sync_batch;
+    let (client_syncs, implicit_dmabufs) = match sync_batch {
+        Some(batch) => (batch.explicit, batch.implicit),
+        None => (Vec::new(), Vec::new()),
+    };
     match sync_outcome {
         StageBExplicitSyncOutcome::SyncFd(master_fd) => {
-            attach_release_sync_fd_to_clients(
-                &mut rt.pending_release_syncs,
-                client_syncs,
-                &master_fd,
-            );
-            attach_release_sync_fd_to_implicit_dmabufs(
-                &rt.loop_handle,
-                &mut rt.pending_release_syncs,
-                implicit_dmabufs,
-                &master_fd,
-            );
+            if !client_syncs.is_empty() {
+                attach_release_sync_fd_to_clients(
+                    &mut rt.pending_release_syncs,
+                    client_syncs,
+                    &master_fd,
+                );
+            }
+            if !implicit_dmabufs.is_empty() {
+                attach_release_sync_fd_to_implicit_dmabufs(
+                    &rt.loop_handle,
+                    &mut rt.pending_release_syncs,
+                    implicit_dmabufs,
+                    &master_fd,
+                );
+            }
             resolve_scanout_in_fence(rt, slot, gbm_slot, master_fd)
         }
         StageBExplicitSyncOutcome::AlreadySignaled => {
@@ -706,7 +785,7 @@ fn wait_dmabuf_in_fence_before_modeset(
 }
 
 struct DmabufCommitArgs {
-    gbm_slot: Slot<GbmBuffer>,
+    gbm_slot: Arc<Slot<GbmBuffer>>,
     fb_handle: framebuffer::Handle,
     output_u32: (u32, u32),
     in_fence: Option<OwnedFd>,
@@ -964,7 +1043,7 @@ pub(super) fn build_dmabuf_damage_clips_blob(
 }
 
 pub(super) struct SubmittedDmabufFrame {
-    pub(super) gbm_slot: Slot<GbmBuffer>,
+    pub(super) gbm_slot: Arc<Slot<GbmBuffer>>,
     pub(super) feedbacks: PendingPresentationFeedbacks,
     pub(super) damage_clips_blob: Option<PlaneDamageClips>,
     pub(super) damage_plan: Option<OutputFrameDamagePlan>,
@@ -989,7 +1068,7 @@ pub(super) fn record_composited_dmabuf_submitted(
     }
     let receipts = slot.take_receipts(rt);
     slot.pending_frame = Some(PresentedFrame::composited(
-        PresentedBuffer::CompositedGbm {
+        PresentedBuffer::CompositedGbmShared {
             _slot: frame.gbm_slot,
         },
         frame.feedbacks,
@@ -1014,4 +1093,56 @@ pub(super) fn record_composited_dmabuf_submitted(
     slot.locked_frame_pending = rt.state.is_session_lock_secure();
     slot.session_lock_frame_pending = rt.state.core.is_locked();
     slot.needs_redraw = frame.cursor_failed;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn split_release_submit3_error_never_double_signals_clients() {
+        let make_batch = || CompositedSyncBatch {
+            explicit: vec![SurfaceSyncPoints::default()],
+            implicit: Vec::new(),
+        };
+
+        // AlreadySignaled releases once in Submit 1; Submit 3 sees an empty slice.
+        let mut already_signals = 0;
+        let mut submit3_signals = 0;
+        let rem_already = split_post_capture_client_syncs(
+            make_batch(),
+            StageBExplicitSyncOutcome::AlreadySignaled,
+            |_, _| panic!("unexpected SyncFd"),
+            |batch| already_signals += batch.explicit.len(),
+        );
+        submit3_signals += unreleased_client_syncs(rem_already.as_ref()).len();
+        assert_eq!(already_signals, 1);
+        assert_eq!(submit3_signals, 0);
+
+        // SyncFd attaches once in Submit 1; Submit 3 sees an empty slice.
+        let (read_sock, _write_sock) = UnixStream::pair().expect("UnixStream::pair");
+        let mut sync_fd_signals = 0;
+        let mut submit3_after_fd = 0;
+        let rem_fd = split_post_capture_client_syncs(
+            make_batch(),
+            StageBExplicitSyncOutcome::SyncFd(read_sock.into()),
+            |_, batch| sync_fd_signals += batch.explicit.len(),
+            |_| panic!("unexpected AlreadySignaled"),
+        );
+        submit3_after_fd += unreleased_client_syncs(rem_fd.as_ref()).len();
+        assert_eq!(sync_fd_signals, 1);
+        assert_eq!(submit3_after_fd, 0);
+
+        // NotSignaled defers release to Submit 3 so error path signals exactly once.
+        let mut deferred_signals = 0;
+        let rem_none = split_post_capture_client_syncs(
+            make_batch(),
+            StageBExplicitSyncOutcome::NotSignaled,
+            |_, _| panic!("unexpected SyncFd"),
+            |_| panic!("unexpected AlreadySignaled"),
+        );
+        deferred_signals += unreleased_client_syncs(rem_none.as_ref()).len();
+        assert_eq!(deferred_signals, 1);
+    }
 }

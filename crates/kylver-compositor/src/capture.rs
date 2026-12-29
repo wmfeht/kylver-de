@@ -427,10 +427,14 @@ impl KylverState {
             rendered_output,
             include_software_cursor,
             process_primary_work,
-            false,
+            None,
         );
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends non-blocking capture dispatch with explicit sync pool, source surface, and slot pin context"
+    )]
     pub fn process_wgpu_captures_nonblocking_for_output(
         &mut self,
         scene: &mut StageBSceneHost,
@@ -439,6 +443,7 @@ impl KylverState {
         rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
         include_software_cursor: bool,
         process_primary_work: bool,
+        async_ctx: crate::image_capture::AsyncCaptureContext<'_>,
     ) {
         self.process_wgpu_captures_inner(
             scene,
@@ -447,13 +452,13 @@ impl KylverState {
             rendered_output,
             include_software_cursor,
             process_primary_work,
-            true,
+            Some(async_ctx),
         );
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "shared capture dispatch helper supporting both synchronous and non-blocking SHM fulfillment"
+        reason = "shared capture dispatch helper supporting both synchronous and non-blocking async capture fulfillment"
     )]
     fn process_wgpu_captures_inner(
         &mut self,
@@ -463,7 +468,7 @@ impl KylverState {
         rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
         include_software_cursor: bool,
         process_primary_work: bool,
-        nonblocking_image_copy: bool,
+        async_ctx: Option<crate::image_capture::AsyncCaptureContext<'_>>,
     ) {
         // Only primary passes refresh the focused-output recording policy; secondary output slots
         // must never overwrite `recording_output_is_hdr` or `recording_target_output_id`.
@@ -518,14 +523,15 @@ impl KylverState {
             }
         }
 
-        if nonblocking_image_copy {
-            self.process_image_copy_captures_nonblocking_for_output(
+        if let Some(async_ctx) = async_ctx {
+            self.process_image_copy_captures_async_for_output(
                 scene,
                 panel_host,
                 rendered_output_id,
                 rendered_output,
                 include_software_cursor,
                 process_primary_work,
+                async_ctx,
             );
         } else {
             self.process_image_copy_captures_for_output(
