@@ -370,16 +370,29 @@ impl BackdropBlurPipeline {
         target_format: wgpu::TextureFormat,
         output_size: (u32, u32),
         phys_region: &BackdropBlurRegion,
-        content_fingerprint: BackdropContentFingerprint,
+        content_fingerprint: impl Into<Option<BackdropContentFingerprint>>,
     ) -> Option<CachedBackdropQuad> {
+        let fp = content_fingerprint.into();
         let sig = CachedRegionSignature::from_region(
             output_size,
             target_format,
             phys_region,
-            content_fingerprint,
+            fp.unwrap_or_default(),
             self.color_target,
         );
-        self.matching_quad(key, sig)
+        if fp.is_some() {
+            self.matching_quad(key, sig)
+        } else {
+            self.matching_quad_without_fingerprint(key, sig)
+        }
+    }
+
+    pub fn refresh_cached_backdrop_fingerprint(
+        &mut self,
+        key: BackdropCacheKey,
+        content_fingerprint: BackdropContentFingerprint,
+    ) {
+        self.refresh_panel_fingerprint(key, content_fingerprint);
     }
 
     #[expect(

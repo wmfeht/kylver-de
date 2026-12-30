@@ -373,15 +373,88 @@ pub fn coalesce_damage_rects(
 }
 
 fn coalesce_work(work: &mut Vec<PhysicalRect>, size: (u32, u32), cap: usize) -> bool {
-    split_overlaps_in_place(work, size, cap.saturating_mul(2))
+    absorb_zero_bloat_in_place(work, size)
+        || split_overlaps_in_place(work, size, cap.saturating_mul(4))
         || merge_overlaps_in_place(work, size)
         || reduce_to_cap(work, size, cap)
+}
+
+fn try_absorb_zero_bloat_pair(
+    rects: &mut Vec<PhysicalRect>,
+    (i, j): (usize, usize),
+    size: (u32, u32),
+) -> OverlapStep {
+    let (a, b) = (rects[i], rects[j]);
+    if a.contains(b) {
+        let _ = rects.swap_remove(j);
+        return OverlapStep::Resolved;
+    }
+    if b.contains(a) {
+        rects[i] = b;
+        let _ = rects.swap_remove(j);
+        return OverlapStep::Resolved;
+    }
+    if mergeable(a, b) && a.union(b).area() <= a.area().saturating_add(b.area()) {
+        return if merge_pair(rects, (i, j), size) {
+            OverlapStep::CoveredOutput
+        } else {
+            OverlapStep::Resolved
+        };
+    }
+    OverlapStep::Unchanged
+}
+
+fn step_absorb_zero_bloat(rects: &mut Vec<PhysicalRect>, size: (u32, u32)) -> OverlapStep {
+    for pair in pairs(rects.len()) {
+        let step = try_absorb_zero_bloat_pair(rects, pair, size);
+        if !matches!(step, OverlapStep::Unchanged) {
+            return step;
+        }
+    }
+    OverlapStep::Unchanged
+}
+
+fn absorb_zero_bloat_in_place(rects: &mut Vec<PhysicalRect>, size: (u32, u32)) -> bool {
+    loop {
+        match step_absorb_zero_bloat(rects, size) {
+            OverlapStep::CoveredOutput => return true,
+            OverlapStep::Resolved => {}
+            OverlapStep::Unchanged => return false,
+        }
+    }
+}
+
+fn trim_overlaps_against_head(work: &mut Vec<PhysicalRect>) -> bool {
+    let combined = work[0];
+    let mut idx = 1;
+    let mut has_untrimmed = false;
+    while idx < work.len() {
+        if !work[idx].intersects(combined) {
+            idx += 1;
+            continue;
+        }
+        let parts = subtract_rect(work[idx], combined);
+        if parts.is_empty() {
+            let _ = work.swap_remove(idx);
+        } else if parts.len() == 1 {
+            work[idx] = parts[0];
+            idx += 1;
+        } else {
+            has_untrimmed = true;
+            idx += 1;
+        }
+    }
+    has_untrimmed
 }
 
 fn reduce_to_cap(work: &mut Vec<PhysicalRect>, size: (u32, u32), cap: usize) -> bool {
     while work.len() > cap {
         let pair = cheapest_pair(work);
-        if merge_pair(work, pair, size) || merge_overlaps_in_place(work, size) {
+        if merge_pair(work, pair, size) {
+            return true;
+        }
+        work.swap(0, pair.0);
+        if trim_overlaps_against_head(work) && merge_overlaps_in_place(work, size) {
             return true;
         }
     }
@@ -403,14 +476,34 @@ fn pairs(len: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..len).flat_map(move |i| (i + 1..len).map(move |j| (i, j)))
 }
 
+fn overlap_split_penalty(combined: PhysicalRect, other: PhysicalRect) -> u64 {
+    if !other.intersects(combined) || subtract_rect(other, combined).len() <= 1 {
+        return 0;
+    }
+    other
+        .union(combined)
+        .area()
+        .saturating_sub(other.area().saturating_add(combined.area()))
+}
+
+fn reduce_pair_cost(rects: &[PhysicalRect], i: usize, j: usize) -> u64 {
+    let (a, b) = (rects[i], rects[j]);
+    let combined = a.union(b);
+    let base_cost = combined
+        .area()
+        .saturating_sub(a.area().saturating_add(b.area()));
+    rects
+        .iter()
+        .enumerate()
+        .filter(|&(k, _)| k != i && k != j)
+        .fold(base_cost, |cost, (_, &other)| {
+            cost.saturating_add(overlap_split_penalty(combined, other))
+        })
+}
+
 fn cheapest_pair(rects: &[PhysicalRect]) -> (usize, usize) {
     pairs(rects.len())
-        .min_by_key(|&(i, j)| {
-            let (a, b) = (rects[i], rects[j]);
-            a.union(b)
-                .area()
-                .saturating_sub(a.area().saturating_add(b.area()))
-        })
+        .min_by_key(|&(i, j)| reduce_pair_cost(rects, i, j))
         .expect("exceeding a positive clip cap requires at least two rectangles")
 }
 
@@ -582,7 +675,7 @@ struct DamageHistoryEntry {
 
 impl DamageHistoryEntry {
     fn forces_full(&self) -> bool {
-        self.damage.is_full() || self.blur_halo_hit
+        self.damage.is_full()
     }
 }
 
@@ -783,6 +876,23 @@ impl OutputDamageTracker {
         self.scanout_synced = true;
     }
 
+    #[must_use]
+    pub fn dirty_backdrop_panels(
+        &self,
+        current: &OutputSceneSnapshot,
+    ) -> Option<std::collections::HashSet<u64>> {
+        let size = current.global.physical_size;
+        if empty_size(size) || current.global.force_full_frame {
+            return None;
+        }
+        let prev = self.prev_snapshot.as_ref()?;
+        if prev.global != current.global {
+            return None;
+        }
+        let changed = scene::changed_regions(prev, current)?;
+        Some(changed.dirty_backdrop_panels)
+    }
+
     fn diff_current_frame(&self, current: &OutputSceneSnapshot) -> DamageHistoryEntry {
         let full = DamageHistoryEntry {
             damage: FrameDamage::Full,
@@ -847,9 +957,6 @@ impl OutputDamageTracker {
             combined.extend_from_slice(cur_rects);
         }
         for past in self.history.iter().rev().take(needed_past) {
-            if past.blur_halo_hit {
-                return FrameDamage::Full;
-            }
             match &past.damage {
                 FrameDamage::Full => return FrameDamage::Full,
                 FrameDamage::Rects(past_rects) => combined.extend_from_slice(past_rects),
@@ -1317,23 +1424,41 @@ mod tests {
 
         // Damage strictly below blur halo (y = 200..240) -> partial compositing STAYS ACTIVE!
         let disjoint = PhysicalRect::new(100, 200, 200, 40);
-        let p2 = tracker.plan_frame(1, make_snap(2, Some(vec![disjoint])));
+        let snap2 = make_snap(2, Some(vec![disjoint]));
+        assert_eq!(
+            tracker.dirty_backdrop_panels(&snap2),
+            Some(std::collections::HashSet::new())
+        );
+        let p2 = tracker.plan_frame(1, snap2);
         assert_eq!(p2.scanout_damage_clips, Some(vec![disjoint]));
         assert_eq!(p2.render_damage_rects, Some(vec![disjoint]));
         tracker.commit(p2.pending_commit);
 
         // Damage intersecting blur halo (y = 48..80 overlaps halo y = 0..60):
-        // - Scanout damage expands to include the entire frosted bar + halo!
-        // - GPU render conservatively falls back to full-frame (`None`) so backdrop blur stays artifact-free!
+        // - Both scanout and GPU render damage expand to cover the frosted bar visual bounds +
+        //   actual commit while excluding unrelated pixels elsewhere in the halo band.
         let near_bar = PhysicalRect::new(100, 48, 200, 32);
-        let p3 = tracker.plan_frame(1, make_snap(3, Some(vec![near_bar])));
+        let snap3 = make_snap(3, Some(vec![near_bar]));
+        assert_eq!(
+            tracker.dirty_backdrop_panels(&snap3),
+            Some(std::collections::HashSet::from([7]))
+        );
+        let p3 = tracker.plan_frame(1, snap3);
         let scanout = p3
             .scanout_damage_clips
             .as_ref()
             .expect("expanded partial scanout clips");
         assert!(rect_covered_by(bar_bounds, scanout));
         assert!(rect_covered_by(near_bar, scanout));
-        assert_eq!(p3.render_damage_rects, None);
+        assert!(!rect_covered_by(bar_halo, scanout));
+        let render = p3
+            .render_damage_rects
+            .as_ref()
+            .expect("bounded partial render damage");
+        assert!(rect_covered_by(bar_bounds, render));
+        assert!(rect_covered_by(near_bar, render));
+        assert!(!rect_covered_by(bar_halo, render));
+        assert!(render.iter().all(|r| r.height < 1080));
     }
 
     fn rect_covered_by(rect: PhysicalRect, clips: &[PhysicalRect]) -> bool {
@@ -1486,14 +1611,28 @@ mod tests {
         let p2 = tracker.plan_frame(2, snap(1, None, 1, None));
         tracker.commit(p2.pending_commit);
 
-        // Lower panel (bar) updates inside upper panel's (popup) halo -> full GPU fallback on slot 1.
+        // Lower panel (bar) updates inside upper panel's (popup) halo -> bounded partial damage
+        // covering the bar hit and popup visual bounds (not unrelated halo pixels or full screen).
+        let full = PhysicalRect::new(0, 0, 1920, 1080);
         let p3 = tracker.plan_frame(1, snap(2, Some(vec![bar_hit]), 1, None));
-        assert_eq!(p3.render_damage_rects, None);
+        let render3 = p3
+            .render_damage_rects
+            .as_ref()
+            .expect("halo hit must stay bounded partial damage");
+        assert!(rect_covered_by(bar_hit, render3));
+        assert!(rect_covered_by(popup_rect, render3));
+        assert!(!render3.iter().any(|r| r.contains(full)));
         tracker.commit(p3.pending_commit);
 
-        // Next frame on slot 2 (age 2) sees p3's blur_halo_hit in history -> also full GPU fallback.
+        // Next frame on slot 2 (age 2) unions p3's expanded damage with popup_btn.
         let p4 = tracker.plan_frame(2, snap(2, None, 2, Some(vec![popup_btn])));
-        assert_eq!(p4.render_damage_rects, None);
+        let render4 = p4
+            .render_damage_rects
+            .as_ref()
+            .expect("age-2 slot after halo hit must stay bounded partial damage");
+        assert!(rect_covered_by(popup_rect, render4));
+        assert!(rect_covered_by(popup_btn, render4));
+        assert!(!render4.iter().any(|r| r.contains(full)));
         tracker.commit(p4.pending_commit);
 
         // Once both slots pass the halo hit, upper panel foreground hover returns to partial.
@@ -1619,5 +1758,88 @@ mod tests {
         tracker.invalidate_slot_key(DamageSlotKey::HdrRing(2));
         assert_eq!(tracker.buffer_age_key(DamageSlotKey::Scanout(1)), 1);
         assert_eq!(tracker.buffer_age_key(DamageSlotKey::HdrRing(2)), 0);
+    }
+
+    fn build_five_tiled_windows_snapshot(
+        global: &OutputSceneGlobalState,
+        commits: [u64; 5],
+    ) -> OutputSceneSnapshot {
+        let windows = [
+            (1_u64, PhysicalRect::new(12, 42, 2093, 2106)),
+            (2_u64, PhysicalRect::new(2115, 42, 1713, 519)),
+            (3_u64, PhysicalRect::new(2115, 571, 1713, 519)),
+            (4_u64, PhysicalRect::new(2115, 1100, 1713, 519)),
+            (5_u64, PhysicalRect::new(2115, 1629, 1713, 519)),
+        ];
+        let mut elements = Vec::with_capacity(6);
+        for (idx, &(id, content)) in windows.iter().enumerate() {
+            let x0 = content.x.saturating_sub(32);
+            let y0 = content.y.saturating_sub(24);
+            let x1 = (content.right() + 32).min(3840);
+            let y1 = (content.bottom() + 40).min(2160);
+            let hole = PhysicalRect::new(
+                content.x + 27,
+                content.y + 27,
+                content.width - 54,
+                content.height - 54,
+            );
+            elements.push(TrackedDamageElement {
+                key: DamageElementKey::WindowChrome(id),
+                visual_bounds: PhysicalRect::new(x0, y0, x1 - x0, y1 - y0),
+                content_bounds: Some(content),
+                blur_halo_bounds: None,
+                chrome_ring_hole: Some(hole),
+                state_hash: 100 + id,
+                surface_commit: Some(commits[idx]),
+                committed_damage: None,
+            });
+        }
+        elements.push(TrackedDamageElement {
+            key: DamageElementKey::ShellPanel(1),
+            visual_bounds: PhysicalRect::new(0, 0, 3840, 30),
+            content_bounds: Some(PhysicalRect::new(0, 0, 3840, 30)),
+            blur_halo_bounds: Some(PhysicalRect::new(0, 0, 3840, 71)),
+            chrome_ring_hole: None,
+            state_hash: 77,
+            surface_commit: Some(1),
+            committed_damage: None,
+        });
+        OutputSceneSnapshot {
+            global: global.clone(),
+            elements,
+        }
+    }
+
+    #[test]
+    fn five_tiled_windows_triple_buffered_focus_sweep_stays_partial_and_bounded() {
+        let mut tracker = OutputDamageTracker::new();
+        let global = base_global(3840, 2160);
+        let mut commits = [1_u64; 5];
+        for slot in 1..=3 {
+            let plan =
+                tracker.plan_frame(slot, build_five_tiled_windows_snapshot(&global, commits));
+            tracker.commit(plan.pending_commit);
+        }
+
+        let deep_master = PhysicalRect::new(120, 150, 1850, 1850);
+        for frame in 0..12_usize {
+            let slot = (frame % 3) as u64 + 1;
+            for offset in 0..3 {
+                commits[(frame + offset) % 5] += 1;
+            }
+            let plan =
+                tracker.plan_frame(slot, build_five_tiled_windows_snapshot(&global, commits));
+            let rects = plan
+                .render_damage_rects
+                .as_ref()
+                .expect("multi-window focus sweep must never collapse to full 4K");
+            for (i, j) in super::pairs(rects.len()) {
+                assert!(!rects[i].intersects(rects[j]));
+            }
+            assert!(rects.iter().all(|r| !r.intersects(deep_master)));
+            let total_px: u64 = rects.iter().map(|r| r.area()).sum();
+            assert!(total_px < 2_500_000, "frame {frame}: {total_px} px");
+            tracker.commit(plan.pending_commit);
+        }
     }
 }

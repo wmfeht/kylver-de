@@ -177,9 +177,14 @@ fn blur_region_extents(br: &BackdropBlurRegion) -> (Option<Rect>, Option<Rect>) 
     } else {
         0.0
     };
+    let blur_pad = if br.blur_px > 0 {
+        kylver_gpu::backdrop_blur_halo_px(br.blur_px) as f32
+    } else {
+        0.0
+    };
     let shadow = has_shadow.then(|| expand_rect_pad(br.rect, shadow_pad));
     let halo = (br.blur_px > 0 || has_shadow)
-        .then(|| expand_rect_pad(br.rect, (br.blur_px as f32).max(shadow_pad) + 2.0));
+        .then(|| expand_rect_pad(br.rect, blur_pad.max(shadow_pad) + 2.0));
     (shadow, halo)
 }
 
@@ -379,7 +384,7 @@ fn project_chrome_content_and_halo(
         && item.transparency.blur_enabled
         && item.transparency.blur_px > 0)
         .then(|| {
-            let pad = item.transparency.blur_px as f32 + 2.0;
+            let pad = kylver_gpu::backdrop_blur_halo_px(item.transparency.blur_px) as f32 + 2.0;
             Rect::new(
                 content_rect.x - pad,
                 content_rect.y - pad,

@@ -292,12 +292,15 @@ impl PointerMotionCommitContext {
             || self.pointer_constraint_active
     }
 
-    const fn has_focus_or_redraw_change(self) -> bool {
+    const fn has_non_cursor_redraw_change(self) -> bool {
         self.state_needs_redraw
             || self.focused_window_changed
             || self.focused_output_changed
-            || self.cursor_owner_output_changed
             || self.vt_switch_pending
+    }
+
+    const fn has_focus_or_redraw_change(self) -> bool {
+        self.has_non_cursor_redraw_change() || self.cursor_owner_output_changed
     }
 }
 
@@ -306,6 +309,21 @@ pub(super) const fn should_use_cursor_plane_only_commit(ctx: PointerMotionCommit
     ctx.is_pointer_motion
         && !ctx.has_interactive_overlay_blocker()
         && !ctx.has_focus_or_redraw_change()
+}
+
+#[must_use]
+pub(super) const fn should_skip_non_motion_input_redraw(
+    is_client_forwarded_input: bool,
+    ctx: PointerMotionCommitContext,
+    extra_redraw_needed: bool,
+) -> bool {
+    if !is_client_forwarded_input || ctx.is_pointer_motion {
+        return false;
+    }
+    if extra_redraw_needed || ctx.has_interactive_overlay_blocker() {
+        return false;
+    }
+    !ctx.has_non_cursor_redraw_change()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -388,11 +406,14 @@ impl OutputCursorMotionSnapshot {
             return PointerMotionCommitPlan::NoOp;
         }
 
-        // If a primary-plane flip is already in flight on this CRTC or a full redraw is already
-        // queued for this turn, avoid a redundant or guaranteed-EBUSY atomic cursor-only commit and
-        // coalesce the updated cursor position into the next frame.
-        if self.vblank_pending || self.already_needs_redraw {
-            return PointerMotionCommitPlan::FallbackNeedsRedraw;
+        // If a full redraw is already queued for this turn, the upcoming primary commit carries
+        // the updated cursor plane coordinates automatically. If a primary-plane flip is in flight,
+        // defer the cursor-only atomic move until VBlank completes instead of triggering a GPU redraw.
+        if self.already_needs_redraw {
+            return PointerMotionCommitPlan::NoOp;
+        }
+        if self.vblank_pending {
+            return PointerMotionCommitPlan::DeferCursorPlaneMove;
         }
 
         PointerMotionCommitPlan::AtomicCursorPlaneMove { origin: cur_origin }
@@ -403,6 +424,7 @@ impl OutputCursorMotionSnapshot {
 pub(super) enum PointerMotionCommitPlan {
     NoOp,
     AtomicCursorPlaneMove { origin: (i32, i32) },
+    DeferCursorPlaneMove,
     FallbackNeedsRedraw,
 }
 

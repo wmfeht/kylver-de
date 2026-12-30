@@ -131,6 +131,14 @@ fn plan_single_slot_schedule(
     ))
 }
 
+fn accumulate_busy_retry(next_busy_retry: &mut Option<Duration>, retry: Duration) {
+    *next_busy_retry = Some(next_busy_retry.map_or(retry, |prev| prev.min(retry)));
+}
+
+fn slot_needs_deferred_cursor_retry(slot: &DrmOutputSlot) -> bool {
+    slot.hw_cursor.move_pending && !slot.vblank_pending && !slot.needs_redraw
+}
+
 fn collect_output_schedule_summary(
     rt: &mut DrmRuntime,
     animating: bool,
@@ -160,6 +168,9 @@ fn collect_output_schedule_summary(
         }
         any_active_output = true;
         any_vblank_pending |= slot.vblank_pending;
+        if slot_needs_deferred_cursor_retry(slot) {
+            accumulate_busy_retry(&mut next_busy_retry, Duration::from_millis(1));
+        }
         if !slot_has_scheduled_work(ctx.state, slot, &ctx.flags) {
             slot.scheduler.clear_deferred_target();
             continue;
@@ -168,8 +179,7 @@ fn collect_output_schedule_summary(
         match plan_single_slot_schedule(slot, &ctx) {
             SlotScheduleOutcome::Deferred => {}
             SlotScheduleOutcome::BusyRetry(remaining) => {
-                next_busy_retry =
-                    Some(next_busy_retry.map_or(remaining, |prev| prev.min(remaining)));
+                accumulate_busy_retry(&mut next_busy_retry, remaining);
             }
             SlotScheduleOutcome::Planned(decision) => decisions.push(decision),
         }
@@ -1112,6 +1122,7 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
 }
 
 fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
+    super::cursor_sync::flush_pending_hw_cursor_moves(rt);
     if rt.state.flush_pending_atlas_resync() {
         rt.mark_all_enabled_outputs_dirty();
     }

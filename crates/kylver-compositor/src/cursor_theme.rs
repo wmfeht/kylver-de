@@ -54,7 +54,7 @@ pub struct CursorSprite {
 }
 
 impl CursorSprite {
-    fn from_argb8888_premul(
+    pub(crate) fn from_argb8888_premul(
         (width, height): (u32, u32),
         (hotspot_x, hotspot_y): (i32, i32),
         argb8888_premul: Vec<u8>,

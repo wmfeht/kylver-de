@@ -78,7 +78,7 @@ fn prepare_and_emit_window_items(
         let panel_ctx = host.build_panel_layer_plan_ctx(
             &*panel_host,
             &prepared,
-            (wgpu::TextureFormat::Bgra8UnormSrgb, &deco_gens),
+            (wgpu::TextureFormat::Bgra8UnormSrgb, &deco_gens, None),
         );
         let mut items = Vec::new();
         let mut backdrops = Vec::new();

@@ -402,7 +402,7 @@ impl StageBSceneHost {
                     &mut self.hdr_output_pass,
                     (ctx, encoder),
                     (hdr_ctx, viewport, hdr_ctx.capture_sdr_white_nits),
-                    (inter.view(), target.view, target.format, None),
+                    (inter.source_ref(), target.view, target.format, None),
                 )
             });
             if let Some(ref s) = hdr_slot {

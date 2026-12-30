@@ -13,6 +13,7 @@ mod cross_gpu_probe;
 mod cross_gpu_submit;
 mod cross_gpu_zero_copy;
 mod cursor_hw;
+mod cursor_pack;
 mod cursor_plan;
 mod cursor_sync;
 mod direct_scanout;

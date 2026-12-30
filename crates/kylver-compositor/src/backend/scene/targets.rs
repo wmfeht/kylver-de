@@ -441,6 +441,10 @@ impl TakenStage2Target {
         }
     }
 
+    pub(super) fn source_ref(&self) -> (&wgpu::TextureView, Option<u64>) {
+        (self.view(), Some(self.generation()))
+    }
+
     pub(super) fn hdr_slot_key(&self) -> Option<u64> {
         match self {
             Self::Pooled(_) => None,
@@ -576,6 +580,15 @@ fn sync_output_lut_to_pass(
     Ok(())
 }
 
+pub(super) type HdrResolveSource<'a> = (&'a wgpu::TextureView, Option<u64>);
+
+pub(super) type HdrResolveSourceAndTarget<'a> = (
+    HdrResolveSource<'a>,
+    &'a wgpu::TextureView,
+    wgpu::TextureFormat,
+    Option<&'a [kylver_gpu::PhysicalRect]>,
+);
+
 pub(super) fn encode_hdr_resolve_pass_inner(
     hdr_output_pass: &mut Option<kylver_gpu::HdrOutputEncodePass>,
     ctx_and_enc: (&VulkanHostContext, &mut wgpu::CommandEncoder),
@@ -584,16 +597,11 @@ pub(super) fn encode_hdr_resolve_pass_inner(
         &super::output_viewport::OutputSceneViewport,
         f32,
     ),
-    source_and_target: (
-        &wgpu::TextureView,
-        &wgpu::TextureView,
-        wgpu::TextureFormat,
-        Option<&[kylver_gpu::PhysicalRect]>,
-    ),
+    source_and_target: HdrResolveSourceAndTarget<'_>,
 ) -> Result<usize, GpuError> {
     let (ctx, encoder) = ctx_and_enc;
     let (hdr_ctx, vp, source_max_nits) = hdr_and_vp;
-    let (source_view, dst_view, dst_format, damage_rects) = source_and_target;
+    let ((source_view, source_key), dst_view, dst_format, damage_rects) = source_and_target;
     let mirror_lb_phys = vp.mirror_letterbox.map(|lb| {
         let phys = kylver_gpu::logical_rect_to_physical_transformed(
             lb.dst_rect,
@@ -619,6 +627,7 @@ pub(super) fn encode_hdr_resolve_pass_inner(
         kylver_gpu::HdrOutputEncodeTarget {
             encoder,
             source_view,
+            source_key,
             target_view: dst_view,
             target_format: dst_format,
         },

@@ -37,6 +37,7 @@ pub const LUT_SHAPER_MODE_SHIFT: u32 = 7;
 pub const LUT_SHAPER_MODE_MASK: u32 = 0b11 << LUT_SHAPER_MODE_SHIFT;
 
 const INITIAL_HDR_OUTPUT_SLOTS: usize = 16;
+const MAX_CACHED_SOURCE_BIND_GROUPS: usize = 16;
 const DUMMY_TEXEL_RGBA16F: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3c];
 const MIN_PATCH_SIDE_PX: f32 = 64.0;
 const MIN_PATCH_AREA_FRACTION: f32 = 0.02;
@@ -124,6 +125,7 @@ pub struct HdrOutputCalibration {
 pub struct HdrOutputEncodeTarget<'a> {
     pub encoder: &'a mut wgpu::CommandEncoder,
     pub source_view: &'a wgpu::TextureView,
+    pub source_key: Option<u64>,
     pub target_view: &'a wgpu::TextureView,
     pub target_format: wgpu::TextureFormat,
 }
@@ -382,6 +384,7 @@ pub struct HdrOutputEncodePass {
     dummy_lut_bind_group: wgpu::BindGroup,
     output_luts: HashMap<u32, UploadedOutputLut>,
     last_output_state: HashMap<u32, OutputPassState>,
+    source_bind_groups: HashMap<u64, wgpu::BindGroup>,
 }
 
 impl fmt::Debug for HdrOutputEncodePass {
@@ -438,6 +441,7 @@ impl HdrOutputEncodePass {
             dummy_lut_bind_group,
             output_luts: HashMap::new(),
             last_output_state: HashMap::new(),
+            source_bind_groups: HashMap::new(),
         })
     }
 
@@ -500,6 +504,7 @@ impl HdrOutputEncodePass {
         let target = HdrOutputEncodeTarget {
             encoder,
             source_view,
+            source_key: None,
             target_view,
             target_format,
         };
@@ -530,7 +535,21 @@ impl HdrOutputEncodePass {
         let device = ctx.device();
         self.ensure_pipeline(device, target.target_format);
         let dynamic_offset = self.write_uniforms(device, ctx.queue(), &prepared.uniforms)?;
-        let tex_bg = self.bindings.texture_group(device, target.source_view);
+        let source_key = target.source_key;
+        let transient_bg = source_key
+            .is_none()
+            .then(|| self.bindings.texture_group(device, target.source_view));
+        if let Some(key) = source_key {
+            self.ensure_cached_source_bind_group(device, key, target.source_view);
+        }
+        let tex_bg = match (source_key, transient_bg.as_ref()) {
+            (Some(key), _) => self
+                .source_bind_groups
+                .get(&key)
+                .ok_or_else(|| missing_pipeline_err(target.target_format))?,
+            (None, Some(bg)) => bg,
+            (None, None) => return Err(missing_pipeline_err(target.target_format)),
+        };
         let lut_bg = self.resolve_lut_bind_group(prepared.lut_output_id);
         let pipeline = self
             .pipelines
@@ -540,7 +559,7 @@ impl HdrOutputEncodePass {
             pipeline,
             uniform_bg: &self.uniform_bind_group,
             dynamic_offset,
-            texture_bg: &tex_bg,
+            texture_bg: tex_bg,
             lut_bg,
             target_view: target.target_view,
             scissors: prepared.scissors.as_deref(),
@@ -551,6 +570,22 @@ impl HdrOutputEncodePass {
                 .insert(cal.output_id, prepared.pass_state);
         }
         Ok(true)
+    }
+
+    fn ensure_cached_source_bind_group(
+        &mut self,
+        device: &wgpu::Device,
+        key: u64,
+        source_view: &wgpu::TextureView,
+    ) {
+        if self.source_bind_groups.contains_key(&key) {
+            return;
+        }
+        if self.source_bind_groups.len() >= MAX_CACHED_SOURCE_BIND_GROUPS {
+            self.source_bind_groups.clear();
+        }
+        let bg = self.bindings.texture_group(device, source_view);
+        self.source_bind_groups.insert(key, bg);
     }
 
     pub fn reset_for_gpu_lost(&mut self, ctx: &VulkanHostContext) -> Result<(), GpuError> {

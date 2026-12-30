@@ -6,10 +6,18 @@ use smithay::{
     backend::renderer::utils::{
         Buffer as RendererBuffer, CommitCounter, RendererSurfaceState, with_renderer_surface_state,
     },
-    reexports::wayland_server::protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface},
-    utils::Transform,
+    input::pointer::CursorImageSurfaceData,
+    reexports::wayland_server::{
+        Resource,
+        backend::ObjectId,
+        protocol::{wl_buffer::WlBuffer, wl_shm, wl_surface::WlSurface},
+    },
+    utils::{IsAlive, Transform},
     wayland::{
-        compositor::{BufferAssignment, SurfaceAttributes, with_states},
+        compositor::{
+            BufferAssignment, SurfaceAttributes, TraversalAction, with_states,
+            with_surface_tree_downward,
+        },
         shm::{BufferData, with_buffer_contents},
     },
 };
@@ -222,4 +230,169 @@ pub(super) const fn map_wl_shm_format(format: wl_shm::Format) -> Option<ShmPixel
         wl_shm::Format::Xbgr8888 => Some(ShmPixelFormat::Xbgr8888),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShmCursorSurfaceKey {
+    pub(crate) surface_id: ObjectId,
+    pub(crate) commit: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) hotspot: (i32, i32),
+    pub(crate) scale_factor: u32,
+}
+
+fn surface_has_subsurfaces(surface: &WlSurface) -> bool {
+    let mut surface_count = 0usize;
+    with_surface_tree_downward(
+        surface,
+        (),
+        |_, _, _| TraversalAction::DoChildren(()),
+        |_, _, _| {
+            surface_count += 1;
+        },
+        |_, _, _| true,
+    );
+    surface_count > 1
+}
+
+fn shm_cursor_scale_factor(buffer_scale: i32, scale_120: u32) -> Option<u32> {
+    let buf_scale_120 = u32::try_from(buffer_scale.max(1)).ok()?.checked_mul(120)?;
+    if scale_120 == buf_scale_120 {
+        return Some(1);
+    }
+    if scale_120 > buf_scale_120 && scale_120.is_multiple_of(buf_scale_120) {
+        let factor = scale_120 / buf_scale_120;
+        return (factor <= 4).then_some(factor);
+    }
+    None
+}
+
+fn read_cursor_surface_attrs(surface: &WlSurface) -> ((i32, i32), i32) {
+    with_states(surface, |states| {
+        let hotspot = states
+            .data_map
+            .get::<CursorImageSurfaceData>()
+            .map(|data| data.lock().map(|g| g.hotspot).unwrap_or_default())
+            .unwrap_or_default();
+        let scale = states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .buffer_scale
+            .max(1);
+        ((hotspot.x, hotspot.y), scale)
+    })
+}
+
+fn has_identity_cursor_view(rs: &RendererSurfaceState) -> bool {
+    let Some(buf_logical) = rs.buffer_size() else {
+        return false;
+    };
+    rs.view().is_none_or(|v| {
+        v.src.loc.x.abs() <= 1e-3
+            && v.src.loc.y.abs() <= 1e-3
+            && (v.src.size.w - f64::from(buf_logical.w)).abs() <= 1e-3
+            && (v.src.size.h - f64::from(buf_logical.h)).abs() <= 1e-3
+            && v.dst == buf_logical
+    })
+}
+
+fn extract_identity_cursor_buffer(surface: &WlSurface) -> Option<(WlBuffer, u64)> {
+    with_renderer_surface_state(surface, |rs| {
+        if rs.buffer_transform() != Transform::Normal || !has_identity_cursor_view(rs) {
+            return None;
+        }
+        let wl_buffer: WlBuffer = (**rs.buffer()?).clone();
+        let commit = rs
+            .current_commit()
+            .distance(Some(CommitCounter::default()))
+            .unwrap_or(0) as u64;
+        Some((wl_buffer, commit))
+    })
+    .flatten()
+}
+
+fn validate_shm_cursor_buffer(wl_buffer: &WlBuffer) -> Option<ValidatedShmCopy> {
+    let validated = with_buffer_contents(wl_buffer, |_ptr, pool_len, data| {
+        validate_shm_copy_params(data, pool_len)
+    })
+    .ok()?
+    .ok()?;
+    (validated.format != ShmPixelFormat::Rgba16Float).then_some(validated)
+}
+
+fn hotspot_in_bounds(hotspot: (i32, i32), size: (u32, u32)) -> bool {
+    u32::try_from(hotspot.0).is_ok_and(|hx| hx < size.0)
+        && u32::try_from(hotspot.1).is_ok_and(|hy| hy < size.1)
+}
+
+pub(crate) fn inspect_shm_cursor_surface(
+    surface: &WlSurface,
+    scale_120: u32,
+) -> Option<ShmCursorSurfaceKey> {
+    if !surface.alive() || surface_has_subsurfaces(surface) {
+        return None;
+    }
+    let ((hx, hy), buffer_scale) = read_cursor_surface_attrs(surface);
+    let scale_factor = shm_cursor_scale_factor(buffer_scale, scale_120)?;
+    let (wl_buffer, commit) = extract_identity_cursor_buffer(surface)?;
+    let validated = validate_shm_cursor_buffer(&wl_buffer)?;
+    let hotspot = (
+        hx.saturating_mul(buffer_scale),
+        hy.saturating_mul(buffer_scale),
+    );
+    if !hotspot_in_bounds(hotspot, (validated.width, validated.height)) {
+        return None;
+    }
+    Some(ShmCursorSurfaceKey {
+        surface_id: surface.id(),
+        commit,
+        width: validated.width,
+        height: validated.height,
+        hotspot,
+        scale_factor,
+    })
+}
+
+fn convert_shm_row_to_argb8888_premul(format: ShmPixelFormat, row: &[u8], out: &mut Vec<u8>) {
+    match format {
+        ShmPixelFormat::Argb8888 => out.extend_from_slice(row),
+        ShmPixelFormat::Xrgb8888 => {
+            for px in row.as_chunks::<4>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+        ShmPixelFormat::Abgr8888 => {
+            for px in row.as_chunks::<4>().0 {
+                out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        ShmPixelFormat::Xbgr8888 => {
+            for px in row.as_chunks::<4>().0 {
+                out.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+        ShmPixelFormat::Rgba16Float => {}
+    }
+}
+
+pub(crate) fn read_shm_cursor_argb8888_premul(surface: &WlSurface) -> Option<(u32, u32, Vec<u8>)> {
+    let wl_buffer =
+        with_renderer_surface_state(surface, |rs| rs.buffer().map(|b| (**b).clone())).flatten()?;
+    with_wl_shm_buffer_bytes(&wl_buffer, |info, bytes| {
+        let row_bytes = (info.width as usize).saturating_mul(4);
+        let stride = info.stride as usize;
+        let mut out = Vec::with_capacity(row_bytes.saturating_mul(info.height as usize));
+        for y in 0..info.height as usize {
+            let start = y * stride;
+            convert_shm_row_to_argb8888_premul(
+                info.format,
+                &bytes[start..start + row_bytes],
+                &mut out,
+            );
+        }
+        (info.width, info.height, out)
+    })
+    .ok()
 }

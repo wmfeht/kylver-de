@@ -104,6 +104,17 @@ impl CachedRegionSignature {
             content_fingerprint,
         }
     }
+
+    fn without_fingerprint(self) -> Self {
+        Self {
+            content_fingerprint: BackdropContentFingerprint::default(),
+            ..self
+        }
+    }
+
+    pub(super) fn matches_without_fingerprint(&self, other: &Self) -> bool {
+        self.without_fingerprint() == other.without_fingerprint()
+    }
 }
 
 pub(super) struct CachedPanelBackdrop {
@@ -194,6 +205,28 @@ impl BackdropBlurPipeline {
     ) -> Option<CachedBackdropQuad> {
         let entry = self.cached_panels.get(&key)?;
         (entry.signature == signature).then(|| entry.quad(key))
+    }
+
+    pub(super) fn matching_quad_without_fingerprint(
+        &self,
+        key: BackdropCacheKey,
+        signature: CachedRegionSignature,
+    ) -> Option<CachedBackdropQuad> {
+        let entry = self.cached_panels.get(&key)?;
+        entry
+            .signature
+            .matches_without_fingerprint(&signature)
+            .then(|| entry.quad(key))
+    }
+
+    pub(super) fn refresh_panel_fingerprint(
+        &mut self,
+        key: BackdropCacheKey,
+        fingerprint: BackdropContentFingerprint,
+    ) {
+        if let Some(entry) = self.cached_panels.get_mut(&key) {
+            entry.signature.content_fingerprint = fingerprint;
+        }
     }
 
     fn ensure_panel(

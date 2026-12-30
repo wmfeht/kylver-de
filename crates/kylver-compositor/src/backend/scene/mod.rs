@@ -31,6 +31,9 @@ mod render_overlays;
 mod render_windows;
 mod scanout;
 mod surface_extract;
+pub(crate) use surface_extract::{
+    ShmCursorSurfaceKey, inspect_shm_cursor_surface, read_shm_cursor_argb8888_premul,
+};
 mod surface_pixels;
 pub(crate) use surface_pixels::headless_surface_pixels;
 mod surface_sync;

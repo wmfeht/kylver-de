@@ -9,6 +9,7 @@ use super::{DamageElementKey, OutputSceneSnapshot, TrackedDamageElement};
 pub(super) struct ChangedRegions {
     pub(super) rects: Vec<PhysicalRect>,
     pub(super) blur_halo_hit: bool,
+    pub(super) dirty_backdrop_panels: HashSet<u64>,
 }
 
 pub(super) fn changed_regions(
@@ -50,6 +51,7 @@ pub(super) fn changed_regions(
     Some(ChangedRegions {
         rects: damage.tagged.into_iter().map(|(_, rect)| rect).collect(),
         blur_halo_hit: damage.blur_halo_hit,
+        dirty_backdrop_panels: damage.dirty_backdrop_panels,
     })
 }
 
@@ -57,6 +59,7 @@ pub(super) fn changed_regions(
 struct Regions {
     tagged: Vec<(usize, PhysicalRect)>,
     blur_halo_hit: bool,
+    dirty_backdrop_panels: HashSet<u64>,
 }
 
 impl Regions {
@@ -66,9 +69,16 @@ impl Regions {
         }
     }
 
+    fn record_dirty_backdrop(&mut self, key: DamageElementKey) {
+        if let DamageElementKey::ShellPanel(panel_id) = key {
+            self.dirty_backdrop_panels.insert(panel_id);
+        }
+    }
+
     fn add_halo(&mut self, z_layer: usize, element: &TrackedDamageElement) {
         if let Some(halo) = element.blur_halo_bounds {
             self.blur_halo_hit = true;
+            self.record_dirty_backdrop(element.key);
             self.add(z_layer, halo);
         }
     }
@@ -176,11 +186,14 @@ impl Regions {
         let mut panels: Vec<_> = elements
             .iter()
             .enumerate()
-            .filter_map(|(idx, e)| e.blur_halo_bounds.map(|halo| (idx, e.visual_bounds, halo)))
+            .filter_map(|(idx, e)| {
+                e.blur_halo_bounds
+                    .map(|halo| (idx, e.key, e.visual_bounds, halo))
+            })
             .collect();
         while !panels.is_empty() {
             let remaining = panels.len();
-            panels.retain(|&(panel_idx, visual, halo)| {
+            panels.retain(|&(panel_idx, key, visual, halo)| {
                 let behind_hit = self
                     .tagged
                     .iter()
@@ -189,9 +202,11 @@ impl Regions {
                     return true;
                 }
                 self.blur_halo_hit = true;
+                self.record_dirty_backdrop(key);
                 let above = panel_idx.saturating_add(1);
+                // Actual changes inside the halo are already in `self.tagged`; only the blurred
+                // panel's visual bounds need additional redraw for the refreshed backdrop.
                 self.add(above, visual);
-                self.add(above, halo);
                 false
             });
             if panels.len() == remaining {

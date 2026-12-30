@@ -44,6 +44,12 @@ use super::{
     },
 };
 
+type PanelLayerFormatAndGens<'a> = (
+    wgpu::TextureFormat,
+    &'a [(u64, u64)],
+    Option<&'a HashSet<u64>>,
+);
+
 fn compute_local_drop_preview(
     state: &KylverState,
     viewport: &OutputSceneViewport,
@@ -141,39 +147,20 @@ fn should_force_full_frame_damage(
         )
 }
 
-fn compute_partial_damage_plan(
+fn build_frame_damage_snapshot(
     host: &StageBSceneHost,
     state_and_panels: (&KylverState, &MemfdPanelHost),
     prepared: &PreparedFrameScene,
-    damage_args: (
-        &mut StageBSubmitHooks<'_>,
-        bool,
-        bool,
-        bool,
-        Option<u64>,
-        bool,
-    ),
-) -> Option<Vec<PhysicalRect>> {
+    tracker_and_isolate: (&crate::backend::damage::OutputDamageTracker, bool),
+) -> crate::backend::damage::OutputSceneSnapshot {
     let (state, panel_host_ref) = state_and_panels;
-    let (
-        hooks,
-        isolating_window,
-        use_intermediate,
-        any_dirty_backdrop,
-        hdr_slot_key,
-        hdr_contents_defined,
-    ) = damage_args;
-    let StageBSubmitHooks::Scanout(scanout) = hooks else {
-        return None;
-    };
-    let damage_hook = scanout.damage.as_mut()?;
-
+    let (tracker, isolating_window) = tracker_and_isolate;
     let vp = &prepared.viewport;
     let force_full_frame = should_force_full_frame_damage(host, state, prepared, isolating_window);
     let px_per_logical =
         physical_pixels_per_logical(vp.scene_phys_size, vp.src_logical_size, vp.scene_transform);
-    let snapshot = build_output_damage_snapshot(&DamageSnapshotInput {
-        tracker: damage_hook.tracker,
+    build_output_damage_snapshot(&DamageSnapshotInput {
+        tracker,
         state,
         panel_host: panel_host_ref,
         synced: &prepared.synced,
@@ -207,7 +194,59 @@ fn compute_partial_damage_plan(
         isolating_window,
         is_workspace_sliding: state.reconciler.is_workspace_sliding(),
         hdr_ctx: &prepared.hdr_ctx,
-    });
+    })
+}
+
+fn dirty_backdrop_phys_rect(
+    phys_region: &kylver_gpu::BackdropBlurRegion,
+    (out_w, out_h): (u32, u32),
+) -> Option<PhysicalRect> {
+    if out_w == 0 || out_h == 0 {
+        return None;
+    }
+    let has_shadow = phys_region.shadow_radius_px > 0.0 && phys_region.shadow_color[3] > 0.0;
+    let shadow_pad = if has_shadow {
+        3.0 * phys_region
+            .shadow_radius_px
+            .min(kylver_gpu::MAX_SHADOW_RADIUS_PX)
+            + phys_region.shadow_offset[0]
+                .abs()
+                .max(phys_region.shadow_offset[1].abs())
+            + 2.0
+    } else {
+        0.0
+    };
+    let pad = shadow_pad.max(1.0);
+    let x0 = (phys_region.rect.x - pad).floor().max(0.0) as u32;
+    let y0 = (phys_region.rect.y - pad).floor().max(0.0) as u32;
+    let x1 = ((phys_region.rect.x + phys_region.rect.width + pad).ceil() as u32).min(out_w);
+    let y1 = ((phys_region.rect.y + phys_region.rect.height + pad).ceil() as u32).min(out_h);
+    (x1 > x0 && y1 > y0).then(|| PhysicalRect::new(x0, y0, x1 - x0, y1 - y0))
+}
+
+fn collect_dirty_backdrop_rects(
+    planned_backdrops: &[PlannedPanelBackdrop],
+    scene_phys_size: (u32, u32),
+) -> Vec<PhysicalRect> {
+    planned_backdrops
+        .iter()
+        .filter(|b| b.cached_hit.is_none())
+        .filter_map(|b| dirty_backdrop_phys_rect(&b.phys_region, scene_phys_size))
+        .collect()
+}
+
+fn compute_partial_damage_plan(
+    snapshot: Option<crate::backend::damage::OutputSceneSnapshot>,
+    scene_phys_size: (u32, u32),
+    planned_backdrops: &[PlannedPanelBackdrop],
+    damage_args: (&mut StageBSubmitHooks<'_>, bool, Option<u64>, bool),
+) -> Option<Vec<PhysicalRect>> {
+    let (hooks, use_intermediate, hdr_slot_key, hdr_contents_defined) = damage_args;
+    let StageBSubmitHooks::Scanout(scanout) = hooks else {
+        return None;
+    };
+    let damage_hook = scanout.damage.as_mut()?;
+    let snapshot = snapshot?;
     let plan = damage_hook.tracker.plan_frame_with_hdr(
         crate::backend::damage::DamageSlotKey::Scanout(damage_hook.slot_key),
         hdr_slot_key.map(crate::backend::damage::DamageSlotKey::HdrRing),
@@ -218,25 +257,42 @@ fn compute_partial_damage_plan(
         .acquire_slot
         .is_none_or(kylver_gpu::ScanoutSlot::has_defined_contents)
         && (hdr_slot_key.is_none() || hdr_contents_defined);
-    let render_rects = select_partial_render_rects(
+    let dirty_backdrop_rects = collect_dirty_backdrop_rects(planned_backdrops, scene_phys_size);
+    let render_rects = select_partial_render_rects_with_backdrops(
         plan.render_damage_rects.as_deref(),
-        use_intermediate,
-        any_dirty_backdrop,
-        slot_contents_defined,
+        &dirty_backdrop_rects,
+        scene_phys_size,
+        !use_intermediate && slot_contents_defined,
     );
     *damage_hook.plan_out = Some(plan);
     render_rects
 }
 
-pub(super) fn select_partial_render_rects(
+pub(super) fn select_partial_render_rects_with_backdrops(
     render_damage_rects: Option<&[PhysicalRect]>,
-    use_intermediate: bool,
-    any_dirty_backdrop: bool,
-    slot_contents_defined: bool,
+    dirty_backdrop_rects: &[PhysicalRect],
+    scene_phys_size: (u32, u32),
+    allow_partial: bool,
 ) -> Option<Vec<PhysicalRect>> {
-    (!use_intermediate && !any_dirty_backdrop && slot_contents_defined)
-        .then(|| render_damage_rects.map(<[PhysicalRect]>::to_vec))
-        .flatten()
+    if !allow_partial {
+        return None;
+    }
+    let base = render_damage_rects?;
+    if dirty_backdrop_rects.is_empty() {
+        return Some(base.to_vec());
+    }
+    let mut combined = Vec::with_capacity(base.len() + dirty_backdrop_rects.len());
+    combined.extend_from_slice(base);
+    combined.extend_from_slice(dirty_backdrop_rects);
+    match crate::backend::damage::coalesce_damage_rects(
+        &combined,
+        scene_phys_size.0,
+        scene_phys_size.1,
+        crate::backend::damage::MAX_DAMAGE_CLIPS,
+    ) {
+        crate::backend::damage::FrameDamage::Full => None,
+        crate::backend::damage::FrameDamage::Rects(rects) => Some(rects),
+    }
 }
 
 pub(super) fn build_overview_emit_ctx<'a>(
@@ -399,9 +455,9 @@ impl StageBSceneHost {
         &'a self,
         panel_host_ref: &'a MemfdPanelHost,
         prepared: &'a PreparedFrameScene,
-        fmt_and_gens: (wgpu::TextureFormat, &'a [(u64, u64)]),
+        fmt_and_gens: PanelLayerFormatAndGens<'a>,
     ) -> PanelLayerPlanCtx<'a> {
-        let (target_format, deco_external_gens) = fmt_and_gens;
+        let (target_format, deco_external_gens, dirty_backdrop_panels) = fmt_and_gens;
         let vp = &prepared.viewport;
         PanelLayerPlanCtx {
             host: self,
@@ -418,6 +474,7 @@ impl StageBSceneHost {
                 clear_color: prepared.colors.clear_color,
             },
             deco_external_gens,
+            dirty_backdrop_panels,
         }
     }
 
@@ -450,16 +507,18 @@ impl StageBSceneHost {
     fn collect_stage1_items<'a>(
         &self,
         mut contents: Option<&mut crate::presentation::FrameContents>,
-        state: &'a KylverState,
-        panel_host_ref: &'a MemfdPanelHost,
+        state_and_panels: (&'a KylverState, &'a MemfdPanelHost),
         prepared_and_fmt: (
             &'a PreparedFrameScene,
             wgpu::TextureFormat,
             StageBRenderOptions,
             &'a [super::wallpaper_blur::BlurredWallpaperLayer],
+            Option<&'a HashSet<u64>>,
         ),
     ) -> (Vec<SceneItem<'a>>, Vec<PlannedPanelBackdrop>) {
-        let (prepared, target_format, options, wallpaper_blur_layers) = prepared_and_fmt;
+        let (state, panel_host_ref) = state_and_panels;
+        let (prepared, target_format, options, wallpaper_blur_layers, dirty_backdrop_panels) =
+            prepared_and_fmt;
         let isolating_window = options.only_window.is_some();
         let deco_external_gens: Vec<(u64, u64)> = self
             .deco_view_ids
@@ -468,14 +527,12 @@ impl StageBSceneHost {
             .chain(self.ghost_icon_cache.external_view_generations())
             .chain(self.wallpaper_blurs.external_view_generations())
             .collect();
-        let mut pending_items: Vec<SceneItem<'a>> =
-            Vec::with_capacity(prepared.ordered_windows.len() * 8 + 24);
-        let mut planned_backdrops: Vec<PlannedPanelBackdrop> =
-            Vec::with_capacity(prepared.panel_specs.len());
+        let mut pending_items = Vec::with_capacity(prepared.ordered_windows.len() * 8 + 24);
+        let mut planned_backdrops = Vec::with_capacity(prepared.panel_specs.len());
         let panel_ctx = self.build_panel_layer_plan_ctx(
             panel_host_ref,
             prepared,
-            (target_format, &deco_external_gens),
+            (target_format, &deco_external_gens, dirty_backdrop_panels),
         );
         Self::emit_background_layers(
             &panel_ctx,
@@ -483,7 +540,6 @@ impl StageBSceneHost {
             &mut pending_items,
             &mut planned_backdrops,
         );
-
         let ov_ctx = build_overview_emit_ctx(self, state, prepared, isolating_window);
         emit_overview_backdrop_and_stage(&mut pending_items, &ov_ctx);
         let win_ctx = build_window_emit_ctx(
@@ -776,6 +832,114 @@ impl StageBSceneHost {
         Ok(res)
     }
 
+    fn precompute_frame_damage(
+        &self,
+        state_and_panels: (&KylverState, &MemfdPanelHost),
+        prepared: &PreparedFrameScene,
+        req: &FrameRenderRequest<'_>,
+    ) -> (
+        Option<crate::backend::damage::OutputSceneSnapshot>,
+        Option<HashSet<u64>>,
+    ) {
+        let StageBSubmitHooks::Scanout(scanout) = &req.hooks else {
+            return (None, None);
+        };
+        let Some(hook) = scanout.damage.as_ref() else {
+            return (None, None);
+        };
+        let snap = build_frame_damage_snapshot(
+            self,
+            state_and_panels,
+            prepared,
+            (hook.tracker, req.options.only_window.is_some()),
+        );
+        let dirty_panels = hook.tracker.dirty_backdrop_panels(&snap);
+        (Some(snap), dirty_panels)
+    }
+
+    fn encode_hdr_stage2_and_resolve(
+        &mut self,
+        pass_cfg: Stage2PassConfig<'_>,
+        resolve: (
+            &mut wgpu::CommandEncoder,
+            &IntermediateResolveTarget<'_>,
+            Option<&mut Option<super::targets::HdrSceneRing>>,
+            (&PreparedFrameScene, bool),
+        ),
+        items_and_target: (
+            Vec<SceneItem<'_>>,
+            Vec<PlannedPanelBackdrop>,
+            Option<TakenStage2Target>,
+        ),
+    ) -> (
+        HashSet<ClientBufferId>,
+        Vec<ClientBufferId>,
+        usize,
+        BlurPassStats,
+        Result<usize, GpuError>,
+    ) {
+        let (encoder, resolve_target, hdr_scene_target, (prepared, use_slot_hdr)) = resolve;
+        let (pending_items, planned_backdrops, taken_intermediate) = items_and_target;
+        let mut drawn_dmabuf_set = std::mem::take(&mut self.active_dmabuf_set_scratch);
+        drawn_dmabuf_set.clear();
+        let mut stage2 = new_stage2_encode_state(
+            encoder,
+            pending_items.len() + planned_backdrops.len(),
+            drawn_dmabuf_set,
+            pass_cfg.viewport.scene_phys_size,
+        );
+        let active_cfg = Stage2PassConfig {
+            active_view: taken_intermediate
+                .as_ref()
+                .map_or(resolve_target.view, TakenStage2Target::view),
+            ..pass_cfg
+        };
+        let stage2_res = self.encode_stage2_scene_and_backdrops(
+            &active_cfg,
+            &mut stage2,
+            (pending_items, planned_backdrops),
+        );
+        let extra = match taken_intermediate {
+            None => stage2_res.map(|()| 0),
+            Some(inter) => {
+                let dmg = use_slot_hdr
+                    .then_some(pass_cfg.partial_render_damage)
+                    .flatten();
+                let enc_res = stage2_res.and_then(|()| {
+                    encode_hdr_resolve_pass_inner(
+                        &mut self.hdr_output_pass,
+                        (pass_cfg.ctx, stage2.encoder),
+                        (
+                            &prepared.hdr_ctx,
+                            pass_cfg.viewport,
+                            prepared.scene_hdr_peak_nits,
+                        ),
+                        (
+                            inter.source_ref(),
+                            resolve_target.view,
+                            resolve_target.format,
+                            dmg,
+                        ),
+                    )
+                });
+                return_stage2_hdr_target(
+                    &mut self.intermediate_target,
+                    hdr_scene_target,
+                    use_slot_hdr,
+                    inter,
+                );
+                enc_res
+            }
+        };
+        (
+            stage2.drawn_dmabuf_set,
+            stage2.drawn_dmabuf_ids,
+            stage2.scene_passes_encoded,
+            stage2.total_blur_stats,
+            extra,
+        )
+    }
+
     fn encode_stage2_and_resolve(
         &mut self,
         state_and_panels: (&KylverState, &MemfdPanelHost),
@@ -796,23 +960,28 @@ impl StageBSceneHost {
             (scene_target_format, req.options.only_window.is_some()),
         )?;
         let wallpaper_blur_stats = wallpaper_blur_res.stats;
+        let (damage_snapshot, dirty_backdrop_panels) =
+            self.precompute_frame_damage((state, panel_host_ref), &prepared, req);
         let contents = match &mut req.hooks {
             StageBSubmitHooks::Scanout(scanout) => scanout.contents.as_deref_mut(),
             StageBSubmitHooks::CommandBuffers { .. } => None,
         };
         let (pending_items, planned_backdrops) = self.collect_stage1_items(
             contents,
-            state,
-            panel_host_ref,
+            (state, panel_host_ref),
             (
                 &prepared,
                 scene_target_format,
                 req.options,
                 wallpaper_blur_res.layers(),
+                dirty_backdrop_panels.as_ref(),
             ),
         );
+        for backdrop in planned_backdrops.iter().filter(|b| b.cached_hit.is_some()) {
+            self.backdrop_blur
+                .refresh_cached_backdrop_fingerprint(backdrop.cache_key, backdrop.fingerprint);
+        }
 
-        let any_dirty_backdrop = planned_backdrops.iter().any(|b| b.cached_hit.is_none());
         let vp = &prepared.viewport;
         let (
             use_intermediate,
@@ -846,14 +1015,12 @@ impl StageBSceneHost {
             .flatten();
         let partial_damage_blocked = use_intermediate || hdr_target_just_allocated;
         let partial_render_damage = compute_partial_damage_plan(
-            self,
-            (state, panel_host_ref),
-            &prepared,
+            damage_snapshot,
+            vp.scene_phys_size,
+            &planned_backdrops,
             (
                 &mut req.hooks,
-                req.options.only_window.is_some(),
                 partial_damage_blocked,
-                any_dirty_backdrop,
                 hdr_slot_key,
                 hdr_contents_defined,
             ),
@@ -879,60 +1046,15 @@ impl StageBSceneHost {
         };
         let (drawn_dmabuf_set, drawn_dmabuf_ids, base_passes, total_blur_stats, extra_passes) =
             if prepared.hdr_ctx.uses_hdr_scene {
-                let mut drawn_dmabuf_set = std::mem::take(&mut self.active_dmabuf_set_scratch);
-                drawn_dmabuf_set.clear();
-                let mut stage2 = new_stage2_encode_state(
-                    encoder,
-                    pending_items.len() + planned_backdrops.len(),
-                    drawn_dmabuf_set,
-                    pass_cfg.viewport.scene_phys_size,
-                );
-                let stage2_res = {
-                    let active_cfg = Stage2PassConfig {
-                        active_view: taken_intermediate
-                            .as_ref()
-                            .map_or(resolve_target.view, TakenStage2Target::view),
-                        ..pass_cfg
-                    };
-                    self.encode_stage2_scene_and_backdrops(
-                        &active_cfg,
-                        &mut stage2,
-                        (pending_items, planned_backdrops),
-                    )
-                };
-                let extra = match taken_intermediate {
-                    None => stage2_res.map(|()| 0),
-                    Some(inter) => {
-                        let enc_res = stage2_res.and_then(|()| {
-                            encode_hdr_resolve_pass_inner(
-                                &mut self.hdr_output_pass,
-                                (ctx, stage2.encoder),
-                                (&prepared.hdr_ctx, vp, prepared.scene_hdr_peak_nits),
-                                (
-                                    inter.view(),
-                                    resolve_target.view,
-                                    resolve_target.format,
-                                    use_slot_hdr_target
-                                        .then_some(partial_render_damage.as_deref())
-                                        .flatten(),
-                                ),
-                            )
-                        });
-                        return_stage2_hdr_target(
-                            &mut self.intermediate_target,
-                            req.hdr_scene_target.as_deref_mut(),
-                            use_slot_hdr_target,
-                            inter,
-                        );
-                        enc_res
-                    }
-                };
-                (
-                    stage2.drawn_dmabuf_set,
-                    stage2.drawn_dmabuf_ids,
-                    stage2.scene_passes_encoded,
-                    stage2.total_blur_stats,
-                    extra,
+                self.encode_hdr_stage2_and_resolve(
+                    pass_cfg,
+                    (
+                        encoder,
+                        &resolve_target,
+                        req.hdr_scene_target.as_deref_mut(),
+                        (&prepared, use_slot_hdr_target),
+                    ),
+                    (pending_items, planned_backdrops, taken_intermediate),
                 )
             } else {
                 self.run_stage2_passes_and_resolve(
