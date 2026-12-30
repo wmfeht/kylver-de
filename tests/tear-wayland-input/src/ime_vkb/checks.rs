@@ -57,19 +57,13 @@ fn check_focused_client_clean(app: &ImeVkbApp) -> Option<Failure> {
     let idx = app.focused_app?;
     let client = &app.apps[idx].state;
     if !client.pressed_keys.is_empty() {
-        let msg = format!(
-            "focused app {idx} still has stuck wl_keyboard keys after teardown: {:?} (kbd_log={:?}, paused_while_locked={})",
-            client.pressed_keys, client.kbd_events, app.paused_while_locked_with_held_keys,
-        );
-        return if app.paused_while_locked_with_held_keys {
-            Some(known_bug_with_msg(
-                "xkb-pause-leaks-forwarded-pressed-keys",
-                "#831",
-                msg,
-            ))
-        } else {
-            Some(Failure::assert("no-stuck-client-keys", msg))
-        };
+        return Some(Failure::assert(
+            "no-stuck-client-keys",
+            format!(
+                "focused app {idx} still has stuck wl_keyboard keys after teardown: {:?} (kbd_log={:?})",
+                client.pressed_keys, client.kbd_events,
+            ),
+        ));
     }
     let cm = &client.modifiers;
     if cm.depressed == 0 && cm.latched == 0 {
