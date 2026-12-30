@@ -39,7 +39,6 @@ pub struct ImeVkbApp {
     pub ime: Option<ImeWireClient>,
     pub vkb: Option<VkbWireClient>,
     pub physical_held: BTreeSet<u32>,
-    pub vkb_keymap_only_while_locked: bool,
     pub time_ms: u32,
     pub err: Option<Failure>,
 }
@@ -61,7 +60,6 @@ impl ImeVkbApp {
             ime: None,
             vkb: None,
             physical_held: BTreeSet::new(),
-            vkb_keymap_only_while_locked: false,
             time_ms: 100,
             err: None,
         };
@@ -292,7 +290,6 @@ impl ImeVkbApp {
 
     fn vkb_connect(&mut self) {
         if self.vkb.is_none() {
-            self.vkb_keymap_only_while_locked = false;
             self.vkb = Some(VkbWireClient::connect(&mut self.comp));
         }
     }
@@ -301,19 +298,11 @@ impl ImeVkbApp {
         let Some(vkb) = self.vkb.as_mut() else {
             return;
         };
-        let was_uploaded = vkb.keymap_uploaded;
         let layout = match kind {
             KeymapKind::Us => "us",
             KeymapKind::De => "de",
         };
         vkb.upload_keymap(&mut self.comp, layout);
-        if self.comp.state.core.is_locked() {
-            if !was_uploaded {
-                self.vkb_keymap_only_while_locked = true;
-            }
-        } else {
-            self.vkb_keymap_only_while_locked = false;
-        }
     }
 
     fn vkb_key(&mut self, key: u32, down: bool) {
@@ -340,13 +329,11 @@ impl ImeVkbApp {
             vkb.destroy(&mut self.comp);
         }
         self.vkb = None;
-        self.vkb_keymap_only_while_locked = false;
         self.comp.dispatch();
     }
 
     fn vkb_disconnect(&mut self) {
         self.vkb = None;
-        self.vkb_keymap_only_while_locked = false;
         self.comp.dispatch();
     }
 
