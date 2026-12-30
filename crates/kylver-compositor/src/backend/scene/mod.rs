@@ -120,7 +120,9 @@ pub use kylver_gpu::OutputTargetEncoding;
 #[derive(Default)]
 struct BackdropPruneScratch {
     live_ids: HashSet<WindowId>,
+    live_ids_fresh: bool,
     active_keys: HashSet<kylver_gpu::BackdropCacheKey>,
+    active_keys_output: Option<u32>,
     removed_panels: Vec<kylver_gpu::PanelId>,
 }
 
@@ -425,25 +427,45 @@ impl StageBSceneHost {
         let (state, panel_host) = hosts;
         let output_id_raw = req.spec.output_id.0;
         let can_prune_output = req.options.only_window.is_none() && !req.options.exclude_capture_ui;
+        self.backdrop_prune_scratch.live_ids_fresh = false;
+        self.backdrop_prune_scratch.active_keys_output = None;
+        self.backdrop_prune_scratch.removed_panels.clear();
         std::mem::swap(&mut self.backdrop_blur, scanout_backdrop);
         let res = self.render_frame(state, panel_host, req);
         std::mem::swap(&mut self.backdrop_blur, scanout_backdrop);
-        if res.is_ok() && can_prune_output {
-            self.prune_offscreen_backdrops_after_scanout(output_id_raw);
-        }
+        self.prune_offscreen_backdrops_after_scanout(
+            output_id_raw,
+            res.is_ok() && can_prune_output,
+        );
         res
     }
 
-    fn prune_offscreen_backdrops_after_scanout(&mut self, output_id_raw: u32) {
+    fn prune_offscreen_backdrops_after_scanout(
+        &mut self,
+        output_id_raw: u32,
+        prune_output_keys: bool,
+    ) {
         let scratch = &self.backdrop_prune_scratch;
+        let prune_windows = scratch.live_ids_fresh;
+        let prune_active = prune_output_keys && scratch.active_keys_output == Some(output_id_raw);
+        let any_fresh_set = prune_windows || prune_active;
+        if !any_fresh_set && scratch.removed_panels.is_empty() {
+            return;
+        }
         let evicted = self.backdrop_blur.retain_cached_panels(|key| {
-            offscreen_backdrop_key_is_live(key, output_id_raw, scratch)
+            offscreen_backdrop_key_is_live(
+                key,
+                output_id_raw,
+                scratch,
+                (prune_windows, prune_active),
+            )
         });
         for key in evicted {
             let _ = self
                 .compositor
                 .evict_texture(SceneTextureKey::CachedBackdrop(key));
         }
+        self.backdrop_prune_scratch.removed_panels.clear();
     }
 
     pub fn clear_decorations(&mut self) {
@@ -633,20 +655,83 @@ fn offscreen_backdrop_key_is_live(
     key: kylver_gpu::BackdropCacheKey,
     output_id_raw: u32,
     scratch: &BackdropPruneScratch,
+    prune_flags: (bool, bool),
 ) -> bool {
+    let (prune_windows, prune_active) = prune_flags;
     if scratch.removed_panels.iter().any(|p| p.0 == key.panel_id) {
         return false;
     }
-    if (key.panel_id & types::WINDOW_BACKDROP_ID_BIT) != 0 {
-        let win_id = WindowId(key.panel_id & !types::WINDOW_BACKDROP_ID_BIT);
-        if !scratch.live_ids.contains(&win_id) {
-            return false;
-        }
+    if prune_windows && window_backdrop_is_closed(key.panel_id, &scratch.live_ids) {
+        return false;
     }
-    if key.base_output_id() != output_id_raw {
+    if !prune_active || key.base_output_id() != output_id_raw {
         return true;
     }
     let scanout_key =
         kylver_gpu::BackdropCacheKey::with_region(output_id_raw, key.panel_id, key.region_index);
     scratch.active_keys.contains(&scanout_key)
+}
+
+fn window_backdrop_is_closed(panel_id: u64, live_ids: &HashSet<WindowId>) -> bool {
+    (panel_id & types::WINDOW_BACKDROP_ID_BIT) != 0
+        && !live_ids.contains(&WindowId(panel_id & !types::WINDOW_BACKDROP_ID_BIT))
+}
+
+#[cfg(test)]
+mod backdrop_prune_tests {
+    use super::*;
+    use kylver_gpu::{BackdropCacheKey, PanelId};
+
+    #[test]
+    fn offscreen_backdrop_prune_ignores_stale_scratch_on_locked_or_frozen_frames() {
+        let out2_offscreen = 2 | BackdropCacheKey::OFFSCREEN_OUTPUT_BIT;
+        let panel_key = BackdropCacheKey::with_region(out2_offscreen, 42, 0);
+        let removed_key = BackdropCacheKey::with_region(out2_offscreen, 99, 0);
+        let win_key = BackdropCacheKey::with_region(
+            out2_offscreen,
+            types::window_backdrop_panel_id(WindowId(7)),
+            0,
+        );
+
+        let mut scratch = BackdropPruneScratch::default();
+        scratch
+            .active_keys
+            .insert(BackdropCacheKey::with_region(1, 42, 0));
+        scratch.removed_panels.push(PanelId(99));
+
+        // Frozen/locked frame on output 2: neither live_ids nor output 2 active_keys are fresh.
+        // Live panel/window backdrops stay cached; explicitly removed panels are still evicted.
+        assert!(offscreen_backdrop_key_is_live(
+            panel_key,
+            2,
+            &scratch,
+            (false, false)
+        ));
+        assert!(offscreen_backdrop_key_is_live(
+            win_key,
+            2,
+            &scratch,
+            (false, false)
+        ));
+        assert!(!offscreen_backdrop_key_is_live(
+            removed_key,
+            2,
+            &scratch,
+            (false, false)
+        ));
+
+        // Normal scanout frame on output 2 with fresh sets prunes both closed window and stale panel.
+        assert!(!offscreen_backdrop_key_is_live(
+            panel_key,
+            2,
+            &scratch,
+            (true, true)
+        ));
+        assert!(!offscreen_backdrop_key_is_live(
+            win_key,
+            2,
+            &scratch,
+            (true, true)
+        ));
+    }
 }

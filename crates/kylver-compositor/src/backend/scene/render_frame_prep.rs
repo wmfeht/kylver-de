@@ -157,6 +157,7 @@ impl StageBSceneHost {
         );
         self.prune_closed_windows(&live_ids);
         self.backdrop_prune_scratch.live_ids = live_ids;
+        self.backdrop_prune_scratch.live_ids_fresh = true;
     }
 
     pub(super) fn sync_window_ssd_spec_entry(
@@ -301,6 +302,8 @@ impl StageBSceneHost {
                 .evict_texture(kylver_gpu::SceneTextureKey::CachedBackdrop(key));
         }
         self.backdrop_prune_scratch.active_keys = active_keys;
+        self.backdrop_prune_scratch.active_keys_output =
+            (!options.exclude_capture_ui).then_some(output_id_raw);
     }
 
     fn collect_active_fades(
