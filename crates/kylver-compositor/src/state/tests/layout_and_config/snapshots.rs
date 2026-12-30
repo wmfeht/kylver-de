@@ -27,6 +27,7 @@ fn fractional_scale_resolution_picks_max_entered_output_and_ceil_buffer_scale() 
     let def_state = SurfaceOutputState::default();
     assert!(def_state.entered.is_empty());
     assert_eq!(def_state.last_scale_120, 0);
+    assert_eq!(def_state.last_output_scale_120, 0);
     assert_eq!(def_state.last_transform, u8::MAX);
 
     let (_display, mut state) = test_state("kylver-fractional-unit", Size::new(1920, 1080));

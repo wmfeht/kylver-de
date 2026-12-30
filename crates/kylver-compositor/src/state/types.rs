@@ -114,6 +114,7 @@ pub(super) struct UnmappedWaylandToplevel {
 pub struct SurfaceOutputState {
     pub entered: Vec<OutputId>,
     pub last_scale_120: u32,
+    pub last_output_scale_120: u32,
     pub last_transform: u8,
 }
 
@@ -122,6 +123,7 @@ impl Default for SurfaceOutputState {
         Self {
             entered: Vec::new(),
             last_scale_120: 0,
+            last_output_scale_120: 0,
             last_transform: u8::MAX,
         }
     }

@@ -336,3 +336,55 @@ fn fractional_scale_boosts_only_on_settle_and_never_mid_animation_or_below_outpu
     win.destroy();
     client.pump(&mut display, &mut state, 2);
 }
+
+#[test]
+fn fractional_scale_drops_on_output_downscale_settled_and_mid_animation() {
+    let (_dir, mut display, mut state) = scale_layout_state();
+    let mut client = TestClient::new(&display, ScaleClientData::default());
+    let (win, frac, _pool, _buf, win_id) = map_scaled_window(&mut client, &mut display, &mut state);
+
+    step_ticks_until_settled(&mut client, &mut display, &mut state);
+    assert_eq!(client.data.scales.last().copied(), Some(120));
+
+    set_primary_output_scale_120(&mut state, 240);
+    client.pump(&mut display, &mut state, 2);
+    assert_eq!(client.data.scales.last().copied(), Some(240));
+    client.data.scales.clear();
+
+    set_primary_output_scale_120(&mut state, 120);
+    client.pump(&mut display, &mut state, 2);
+    assert_eq!(
+        client.data.scales.last().copied(),
+        Some(120),
+        "settled downscale must drop preferred_scale immediately"
+    );
+    client.data.scales.clear();
+
+    set_primary_output_scale_120(&mut state, 240);
+    client.pump(&mut display, &mut state, 2);
+    assert_eq!(client.data.scales.last().copied(), Some(240));
+    client.data.scales.clear();
+
+    set_layout_scale(&mut state, 1.5);
+    let mid_now = state.last_tick + Duration::from_millis(16);
+    assert!(state.tick_animations_at(mid_now));
+    state.sync_window_output_membership(win_id);
+    client.pump(&mut display, &mut state, 2);
+    assert!(
+        client.data.scales.is_empty(),
+        "mid-animation sync without output scale change must keep previous scale: {:?}",
+        client.data.scales
+    );
+
+    set_primary_output_scale_120(&mut state, 120);
+    client.pump(&mut display, &mut state, 2);
+    assert_eq!(
+        client.data.scales.last().copied(),
+        Some(120),
+        "mid-animation output downscale must drop preferred_scale to the new output scale"
+    );
+
+    frac.destroy();
+    win.destroy();
+    client.pump(&mut display, &mut state, 2);
+}
