@@ -773,7 +773,36 @@ impl KylverState {
         }
     }
 
-    pub fn dispatch(&mut self, mut action: Action) {
+    fn is_power_housekeeping_action(action: &Action) -> bool {
+        matches!(
+            action,
+            Action::SetPowerSessionActive(_)
+                | Action::SetLidPolicy(_)
+                | Action::ClearLogindLidAuthority
+                | Action::PowerSleepResume
+                | Action::PowerUserInput(_)
+                | Action::AdvanceSuspendBarrier { .. }
+        )
+    }
+
+    fn dispatch_power_housekeeping(&mut self, action: Action) {
+        let prev_dpms_on = self.core.is_dpms_on();
+        let effects = kylver_core::reduce_with_layout(&mut self.core, action, None);
+        self.execute_effects(effects);
+        if self.core.is_dpms_on() != prev_dpms_on {
+            self.push_shell_state_snapshot();
+        }
+    }
+
+    pub fn dispatch(&mut self, action: Action) {
+        if Self::is_power_housekeeping_action(&action) {
+            self.dispatch_power_housekeeping(action);
+        } else {
+            self.dispatch_standard_action(action);
+        }
+    }
+
+    fn dispatch_standard_action(&mut self, mut action: Action) {
         self.guard_overview_stash_action(&mut action);
         self.track_structural_action(&action);
         self.normalize_terminal_spawn(&mut action);
@@ -798,21 +827,22 @@ impl KylverState {
             self.update_ending_resize_anchor(win_id, anchor);
         }
         if ctx.post_sync_size_hints {
-            let key = ctx.post_sync_key;
-            if self.sync_workspace_size_hints_into_core(key, None)
-                && !self.core.is_overview_active()
-            {
-                let relayout_effects = kylver_core::reduce_with_layout(
-                    &mut self.core,
-                    Action::Relayout,
-                    Some(&mut self.layout_registry),
-                );
-                self.execute_effects(relayout_effects);
-            }
+            self.sync_post_dispatch_size_hints(ctx.post_sync_key);
         }
         self.handle_post_dispatch_window_lifecycle(&ctx);
         self.enforce_modal_focus_redirect(&ctx);
         self.finalize_dispatch_overview_and_sync(&ctx);
+    }
+
+    fn sync_post_dispatch_size_hints(&mut self, key: WorkspaceKey) {
+        if self.sync_workspace_size_hints_into_core(key, None) && !self.core.is_overview_active() {
+            let relayout_effects = kylver_core::reduce_with_layout(
+                &mut self.core,
+                Action::Relayout,
+                Some(&mut self.layout_registry),
+            );
+            self.execute_effects(relayout_effects);
+        }
     }
 
     fn filter_effects_before_modal_redirect(&self, effects: Vec<Effect>) -> Vec<Effect> {

@@ -45,6 +45,12 @@ impl KylverState {
             | Action::WindowSuspendStateChanged { .. }
             | Action::CycleKeyboardLayout { .. }
             | Action::SetKeyboardLayoutIndex(_)
+            | Action::SetPowerSessionActive(_)
+            | Action::SetLidPolicy(_)
+            | Action::ClearLogindLidAuthority
+            | Action::PowerSleepResume
+            | Action::PowerUserInput(_)
+            | Action::AdvanceSuspendBarrier { .. }
             | Action::Spawn { .. }
             | Action::NextWallpaper => {}
             Action::FocusWindow { id } if Some(*id) == self.core.focused_window() => {}
@@ -86,8 +92,12 @@ impl KylverState {
             .find(|p| p.role == PanelRole::Modal)
     }
 
+    fn panel_is_routable(&self, panel: &ShellPanelRecord) -> bool {
+        !self.capture_blocked() && panel.visible && !panel.protection.blocked()
+    }
+
     pub(crate) fn panel_routing(&self, panel: &ShellPanelRecord) -> Option<PanelRouting> {
-        if self.capture_blocked() || !panel.visible || panel.protection.blocked() {
+        if !self.panel_is_routable(panel) {
             return None;
         }
         let owns = |target| matches!(target, Some(FocusTarget::ShellPanel(surface)) if surface == panel.surface);

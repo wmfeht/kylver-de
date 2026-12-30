@@ -333,6 +333,12 @@ pub(super) fn assert_builder_image(root: &Path) {
             "Dockerfile.arch-builder missing `{required}`"
         );
     }
+    for dep in xtask::arch::ARCH_DEPENDS {
+        assert!(
+            dockerfile.contains(dep),
+            "Dockerfile.arch-builder missing runtime dependency `{dep}` from ARCH_DEPENDS"
+        );
+    }
     assert!(
         !dockerfile.contains("groupmod -n"),
         "Dockerfile.arch-builder must never rename an existing system group"

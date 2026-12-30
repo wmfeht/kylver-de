@@ -85,6 +85,7 @@ use super::{
     input::{
         KeyboardLedDevice, KeyboardLedTracker, classify_drm_input_wake,
         finalize_swallowed_wake_input, led_state_to_libinput_leds,
+        should_dispatch_power_user_input,
     },
     modes::{
         DrmModeCandidate, ModeTimingSpec, build_mode_summaries, compute_mode_refresh_mhz,
@@ -136,6 +137,7 @@ mod input_and_dpms;
 mod multi_gpu;
 mod outputs_and_gamma;
 mod overlay_commit;
+mod power_input;
 mod runtime_and_scheduling;
 mod scanout_and_async_flip;
 mod vrr_and_pacing;
