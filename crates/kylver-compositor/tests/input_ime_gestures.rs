@@ -115,6 +115,13 @@ fn virtual_keyboard_destroy_and_disconnect_release_keys_and_reset_modifiers() {
 }
 
 #[test]
+fn virtual_keyboard_accepts_keymap_while_locked_and_drops_input_until_unlock() {
+    let tmp = TempDir::new().expect("tempdir");
+    let server = Server::standard(&tmp, "kylver-e2e-vk-locked-keymap");
+    virtual_keyboard::check_keymap_while_locked(server);
+}
+
+#[test]
 fn custom_vk_keymap_restore_preserves_capslock_and_live_vk_modifiers_across_physical_key_and_layout_switch()
  {
     let tmp = TempDir::new().expect("tempdir");

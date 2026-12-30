@@ -36,12 +36,6 @@ fn has_transient_mod(mods: &ModifiersState) -> bool {
     mods.ctrl || mods.alt || mods.shift || mods.logo
 }
 
-fn known_bug_with_msg(id: &str, issue: &str, msg: String) -> Failure {
-    let mut f = Failure::known_bug(id).with_issue(issue);
-    f.message = msg;
-    f
-}
-
 fn check_seat_modifiers_clean(app: &ImeVkbApp) -> Option<Failure> {
     let mods = app.comp.state.keyboard.modifier_state();
     if !has_transient_mod(&mods) {
@@ -226,17 +220,11 @@ fn check_vkb_protocol_errors(app: &ImeVkbApp) -> Option<Failure> {
     if vkb.display_errors.is_empty() {
         return None;
     }
-    let msg = format!(
-        "VKB client received wl_display.error: {:?} (keymap_only_while_locked={})",
-        vkb.display_errors, app.vkb_keymap_only_while_locked
-    );
-    if app.vkb_keymap_only_while_locked {
-        Some(known_bug_with_msg(
-            "vkb-keymap-dropped-while-locked",
-            "#836",
-            msg,
-        ))
-    } else {
-        Some(Failure::assert("vkb-no-protocol-errors", msg))
-    }
+    Some(Failure::assert(
+        "vkb-no-protocol-errors",
+        format!(
+            "VKB client received wl_display.error: {:?}",
+            vkb.display_errors
+        ),
+    ))
 }
