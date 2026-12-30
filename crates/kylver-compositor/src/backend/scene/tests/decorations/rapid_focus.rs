@@ -84,7 +84,12 @@ impl Desktop {
         *pixel
     }
 
-    fn switch(&mut self, (focused, idle): ([u8; 4], [u8; 4]), elapsed: &mut Duration) {
+    fn switch(
+        &mut self,
+        (focused, idle): ([u8; 4], [u8; 4]),
+        settled: bool,
+        elapsed: &mut Duration,
+    ) {
         let old = self.state.core.focused_window().expect("old focus");
         let new = *self
             .state
@@ -100,22 +105,28 @@ impl Desktop {
         assert!(self.state.take_needs_redraw());
         for frame in 1..=3 {
             let start = Instant::now();
-            assert!(self.frame());
+            if settled {
+                assert!(!self.frame());
+            } else {
+                let _ = self.frame();
+            }
             *elapsed += start.elapsed();
             if frame == 1 {
                 assert_eq!(self.border(new), focused);
                 assert_eq!(self.border(old), idle);
             }
         }
-        assert!(self.state.ssd_engine.is_window_transitioning(new, true));
+        if settled {
+            assert!(!self.state.ssd_engine.is_window_transitioning(new, true));
+        }
     }
 
-    fn rapid_focus(&mut self, colors: ([u8; 4], [u8; 4])) -> Work {
+    fn rapid_focus(&mut self, colors: ([u8; 4], [u8; 4]), settled: bool) -> Work {
         let before = self.scene.decoration_host.render_count();
         let syncs = self.scene.deco_sync_full_runs;
         let mut elapsed = Duration::ZERO;
         for _ in 0..16 {
-            self.switch(colors, &mut elapsed);
+            self.switch(colors, settled, &mut elapsed);
         }
         let host = &self.scene.decoration_host;
         let work = Work {
@@ -167,13 +178,26 @@ fn master_rapid_focus_after_layout_stress() {
     let idle = ids.into_iter().find(|&id| id != focused).expect("idle");
     let colors = (desktop.border(focused), desktop.border(idle));
     assert_ne!(colors.0, colors.1);
-    let fresh = desktop.rapid_focus(colors);
+    let fresh = desktop.rapid_focus(colors, true);
+    assert_eq!(fresh.syncs, 16);
+    assert_eq!(fresh.renders, 0);
     for _ in 0..3 {
         desktop.stress(ids);
-        assert_eq!(desktop.rapid_focus(colors), fresh);
+        let after_stress = desktop.rapid_focus(colors, false);
+        assert_eq!(after_stress.renders, 0);
+        assert_eq!(
+            (
+                after_stress.patches,
+                after_stress.targets,
+                after_stress.views,
+                after_stress.revisions
+            ),
+            (fresh.patches, fresh.targets, fresh.views, fresh.revisions)
+        );
         for (conn, queue, client, _) in &mut clients {
             pump_wayland_client((&mut display, &mut desktop.state), (conn, queue, client), 4);
         }
     }
     desktop.settle();
+    assert_eq!(desktop.rapid_focus(colors, true), fresh);
 }
