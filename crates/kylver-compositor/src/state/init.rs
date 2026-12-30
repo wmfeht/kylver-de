@@ -65,7 +65,6 @@ use smithay::{
         tablet_manager::TabletManagerState,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
-        xdg_foreign::XdgForeignState,
         xdg_system_bell::XdgSystemBellState,
         xwayland_keyboard_grab::XWaylandKeyboardGrabState,
         xwayland_shell::XWaylandShellState,
@@ -98,6 +97,7 @@ use crate::{
     stash::{OverviewConfig, StashConfig, StashSuspendManager, WorkspaceConfig},
     theme_watch::ThemeWatcher,
     virtual_keyboard::VirtualKeyboardRegistry,
+    xdg_foreign::KylverXdgForeignState,
     xkb_state::XkbRuntimeState,
     xwayland::{XWaylandOutputSpace, XWaylandScaleMode, XWaylandSelectionBridge},
 };
@@ -148,7 +148,7 @@ state_parts! {
         xdg_shell_state: XdgShellState,
         xdg_decoration_state: XdgDecorationState,
         xdg_dialog_state: XdgDialogState,
-        xdg_foreign_state: XdgForeignState,
+        xdg_foreign_state: KylverXdgForeignState,
         xdg_system_bell_state: XdgSystemBellState,
         foreign_toplevel_list: ForeignToplevelListState,
         shm_state: ShmState,
@@ -419,7 +419,7 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
         xdg_shell_state: XdgShellState::new::<KylverState>(display_handle),
         xdg_decoration_state: XdgDecorationState::new::<KylverState>(display_handle),
         xdg_dialog_state: XdgDialogState::new::<KylverState>(display_handle),
-        xdg_foreign_state: XdgForeignState::new::<KylverState>(display_handle),
+        xdg_foreign_state: KylverXdgForeignState::new(display_handle),
         xdg_system_bell_state: XdgSystemBellState::new::<KylverState>(display_handle),
         foreign_toplevel_list: ForeignToplevelListState::new_with_filter::<KylverState>(
             display_handle,

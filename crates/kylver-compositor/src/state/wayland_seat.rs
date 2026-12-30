@@ -8,9 +8,8 @@ use smithay::{
     delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
     delegate_pointer_constraints, delegate_pointer_gestures, delegate_presentation,
     delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
-    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_foreign,
-    delegate_xdg_shell, delegate_xdg_system_bell, delegate_xwayland_keyboard_grab,
-    delegate_xwayland_shell,
+    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_xdg_system_bell, delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
     input::{Seat, SeatHandler, SeatState, keyboard::LedState, pointer::CursorImageStatus},
     reexports::{
         wayland_protocols::{
@@ -268,7 +267,6 @@ delegate_dispatch!(KylverState: [
 
 delegate_xdg_shell!(KylverState);
 delegate_xdg_decoration!(KylverState);
-delegate_xdg_foreign!(KylverState);
 delegate_xdg_system_bell!(KylverState);
 delegate_global_dispatch!(KylverState: [
     XdgWmDialogV1: ()
