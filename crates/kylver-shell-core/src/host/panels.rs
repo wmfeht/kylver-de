@@ -128,7 +128,11 @@ impl<T: HostTransport> HostRuntime<T> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .dismiss();
             self.last_luau_popout = None;
-            self.hide_failed_overlay(panel_id);
+            if self.luau_panel_factory.is_some() {
+                let _ = self.unmount_luau_panel(true);
+            } else {
+                self.hide_failed_overlay(panel_id);
+            }
             self.refresh_bar_popout_owners();
         } else if panel_id == LUAU_MODAL_SURFACE_ID {
             let _ = self.active_modal.clear();
@@ -414,7 +418,7 @@ impl<T: HostTransport> HostRuntime<T> {
         }
     }
 
-    fn initial_panel_context(
+    pub(super) fn initial_panel_context(
         &self,
         panel_id: &str,
         output: &Option<OutputInfo>,

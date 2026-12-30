@@ -80,8 +80,10 @@ fn step_panel(
     match step_result {
         Some(Ok(Some(meta))) => commit_panel_frame(panel, &meta, ctx),
         Some(Ok(None)) => {
-            sync_panel_input_region(panel);
-            sync_panel_blur_rect(panel);
+            if !panel.awaiting_first_commit {
+                sync_panel_input_region(panel);
+                sync_panel_blur_rect(panel);
+            }
             super::a11y::sync_panel_a11y(panel, ctx.session_locked, ctx.a11y_wake);
         }
         Some(Err(err)) => {

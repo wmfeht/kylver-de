@@ -194,6 +194,7 @@ impl ShellHost {
             launch_seq: 0,
             pin_result_seq: 0,
             bar_factory: self.bar_factory.take(),
+            luau_panel_factory: self.luau_panel_factory.take(),
             cutouts: self.cutouts,
             bar_anchors: self.bar_anchors,
             popups: self.popups,

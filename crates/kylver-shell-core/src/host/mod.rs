@@ -42,6 +42,7 @@ mod hdr;
 mod input;
 mod launch;
 mod launcher;
+mod luau_panel;
 mod modal_commands;
 mod network;
 mod observation;
@@ -113,6 +114,9 @@ const SETTINGS_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub type BarDriverFactory =
     Box<dyn Fn(&OutputInfo, ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError>>;
 
+pub type PanelDriverFactory =
+    Box<dyn Fn(ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError>>;
+
 #[derive(Debug, Error)]
 pub enum ShellHostError {
     #[error("Wayland client error: {0}")]
@@ -157,6 +161,7 @@ struct HeldRepeatKey {
 pub struct ShellHost {
     hub: ServiceHub,
     bar_factory: Option<BarDriverFactory>,
+    luau_panel_factory: Option<PanelDriverFactory>,
     global_panels: Vec<Box<dyn PanelDriver>>,
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,
@@ -177,6 +182,7 @@ impl ShellHost {
         Self {
             hub,
             bar_factory: None,
+            luau_panel_factory: None,
             global_panels: Vec::new(),
             cutouts: DisplayCutouts::load_default(),
             bar_anchors: Arc::new(BarAnchorRegistry::new()),
@@ -237,6 +243,27 @@ impl ShellHost {
     ) -> Self {
         self.bar_factory = Some(Box::new(factory));
         self
+    }
+
+    #[must_use]
+    pub fn with_luau_panel_factory(
+        mut self,
+        factory: impl Fn(ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> + 'static,
+    ) -> Self {
+        self.luau_panel_factory = Some(Box::new(factory));
+        self
+    }
+
+    pub fn set_luau_panel_factory(
+        &mut self,
+        factory: impl Fn(ShellDispatcher) -> Result<Box<dyn PanelDriver>, PanelRuntimeError> + 'static,
+    ) {
+        self.luau_panel_factory = Some(Box::new(factory));
+    }
+
+    #[must_use]
+    pub fn has_luau_panel_factory(&self) -> bool {
+        self.luau_panel_factory.is_some()
     }
 
     #[must_use]
@@ -327,6 +354,7 @@ struct HostRuntime<T: HostTransport> {
     launch_seq: u64,
     pin_result_seq: u64,
     bar_factory: Option<BarDriverFactory>,
+    luau_panel_factory: Option<PanelDriverFactory>,
     cutouts: DisplayCutouts,
     bar_anchors: Arc<BarAnchorRegistry>,
     popups: Arc<Mutex<PopupCoordinator>>,

@@ -148,6 +148,7 @@ fn settings_host(hub: &ServiceHub, ext_mgr: &Arc<Mutex<ExtensionManager>>) -> (T
         launch_seq: 0,
         pin_result_seq: 0,
         bar_factory: None,
+        luau_panel_factory: None,
         cutouts: DisplayCutouts::empty(),
         bar_anchors: Arc::new(BarAnchorRegistry::new()),
         popups: Arc::new(Mutex::new(PopupCoordinator::new())),

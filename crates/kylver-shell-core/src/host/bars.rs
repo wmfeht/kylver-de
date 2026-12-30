@@ -168,7 +168,7 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     pub(super) fn hide_dismissed_popup(&mut self) {
-        if self.panels.contains_key(LUAU_PANEL_SURFACE_ID) {
+        if self.luau_panel_factory.is_some() || self.panels.contains_key(LUAU_PANEL_SURFACE_ID) {
             self.set_panel_visibility(LUAU_PANEL_SURFACE_ID, false);
         } else {
             self.refresh_bar_popout_owners();

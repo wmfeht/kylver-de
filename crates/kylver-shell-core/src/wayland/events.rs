@@ -70,6 +70,7 @@ pub enum WaylandEvent {
     },
     PanelConfigure {
         panel_id: String,
+        surface_id: Option<ObjectId>,
         width: u32,
         height: u32,
         scale_120: u32,
@@ -77,11 +78,13 @@ pub enum WaylandEvent {
     },
     PanelFrameDone {
         panel_id: String,
+        surface_id: Option<ObjectId>,
         slot_idx: u32,
         frame_seq: u32,
     },
     PanelClosed {
         panel_id: String,
+        surface_id: Option<ObjectId>,
     },
     PointerMove {
         surface_id: ObjectId,

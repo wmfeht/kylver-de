@@ -125,8 +125,13 @@ impl<T: HostTransport> HostRuntime<T> {
             && !panel.awaiting_first_commit;
         sync_panel_keyboard_mode(panel, visible);
 
-        sync_panel_input_region(panel);
-        sync_panel_blur_rect(panel);
+        let defer_ephemeral_regions = panel.awaiting_first_commit
+            && panel.panel_id == crate::luau_host::LUAU_PANEL_SURFACE_ID
+            && self.luau_panel_factory.is_some();
+        if !defer_ephemeral_regions {
+            sync_panel_input_region(panel);
+            sync_panel_blur_rect(panel);
+        }
 
         if panel.last_visible != Some(visible) {
             panel.wayland.set_visible(visible);

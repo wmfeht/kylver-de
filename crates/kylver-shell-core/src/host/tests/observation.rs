@@ -43,6 +43,7 @@ fn request(host: &mut Host) -> UnixDatagram {
 fn acknowledge(host: &mut Host, frame: FrameCommitMeta) {
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
         panel_id: only_panel(host).panel_id.clone(),
+        surface_id: None,
         slot_idx: frame.slot_idx,
         frame_seq: frame.frame_seq,
     });
@@ -392,6 +393,7 @@ fn check_bar_revocation(host: &mut Host, records: &Mutex<MockRecords>, reason: &
     );
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
         panel_id: "bar:DP-1".into(),
+        surface_id: None,
         slot_idx: frame.slot_idx,
         frame_seq: frame.frame_seq,
     });
@@ -408,6 +410,7 @@ fn status_bar_observation_redacts_secrets_and_revokes_on_protected_modals_lock_h
     let frame = latest_commit(&records);
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
         panel_id: "bar:DP-1".into(),
+        surface_id: None,
         slot_idx: frame.slot_idx,
         frame_seq: frame.frame_seq,
     });
@@ -521,6 +524,7 @@ fn bar_observation_rejected_while_standalone_protected_panel_visible() {
     );
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
         panel_id: "bar:DP-1".into(),
+        surface_id: None,
         slot_idx: frame.slot_idx,
         frame_seq: frame.frame_seq,
     });
@@ -543,6 +547,7 @@ fn bar_observation_rejected_while_standalone_protected_panel_visible() {
         .1;
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
         panel_id: "bar:DP-1".into(),
+        surface_id: None,
         slot_idx: frame.slot_idx,
         frame_seq: frame.frame_seq,
     });

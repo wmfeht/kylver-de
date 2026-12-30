@@ -134,6 +134,7 @@ fn acknowledge_last_frame(host: &mut TestHost, records: &Records) {
         .1;
     host.wayland.push_event(WaylandEvent::PanelFrameDone {
         panel_id: "launcher".to_owned(),
+        surface_id: None,
         slot_idx: frame.slot_idx,
         frame_seq: frame.frame_seq,
     });

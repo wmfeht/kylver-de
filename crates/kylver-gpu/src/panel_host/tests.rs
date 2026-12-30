@@ -1013,3 +1013,29 @@ fn superseded_image_commit_and_glyph_overwrite_force_full_panel_damage() {
     host.ingest_commit(id, &c5).expect("ingest 5 overwrite");
     assert_eq!(host.panel(id).expect("panel").damage_since(4), None);
 }
+
+#[test]
+fn unregister_old_panel_does_not_erase_newer_key_owner() {
+    let ctx = VulkanHostContext::new().expect("create VulkanHostContext");
+    let mut host = MemfdPanelHost::new_internal_texture(ctx);
+    let old_id = PanelId(401);
+    let new_id = PanelId(402);
+
+    host.register_panel(old_id, "luau-panel", 64, 64)
+        .expect("register old panel");
+    assert_eq!(host.panel_id_by_key("luau-panel"), Some(old_id));
+
+    host.register_panel(new_id, "luau-panel", 64, 64)
+        .expect("register replacement panel with same key");
+    assert_eq!(host.panel_id_by_key("luau-panel"), Some(new_id));
+
+    assert!(host.unregister_panel(old_id).is_some());
+    assert_eq!(
+        host.panel_id_by_key("luau-panel"),
+        Some(new_id),
+        "unregistering superseded PanelId must preserve the active key owner"
+    );
+
+    assert!(host.unregister_panel(new_id).is_some());
+    assert_eq!(host.panel_id_by_key("luau-panel"), None);
+}

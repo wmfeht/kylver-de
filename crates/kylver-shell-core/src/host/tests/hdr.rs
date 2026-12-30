@@ -381,6 +381,7 @@ fn hdr_popover_is_exempt_from_output_removal_and_panel_closed_and_forwards_actio
     host.handle_hdr_popover_command("open", Some(9), "DP-1");
     host.wayland.push_event(WaylandEvent::PanelClosed {
         panel_id: HDR_POPOVER_SURFACE_ID.to_owned(),
+        surface_id: None,
     });
     host.process_wayland_events();
     assert!(host.panels.contains_key(HDR_POPOVER_SURFACE_ID));
