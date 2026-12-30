@@ -19,6 +19,8 @@ kylver-tokens.workspace = true
 libc.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

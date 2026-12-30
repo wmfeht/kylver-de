@@ -3,13 +3,14 @@
 use std::fmt::Write as _;
 
 use kylver_protocol::ipc::{
-    CompositorSnapshot, GpuSummary, OutputSummary, OverviewSnapshot, PanelSummary, WindowSummary,
-    WorkspaceSnapshot,
+    CompositorSnapshot, GpuSummary, LayerSurfaceSummary, OutputSummary, OverviewSnapshot,
+    PanelSummary, WindowSummary, WorkspaceSnapshot,
 };
 use serde_json::Value;
 
 use super::table::{append_section, format_table};
 use super::{fallback_text, format_list, list_value, non_empty_or, object_with_any, pluralize};
+use crate::shell_control::ShellStatusReport;
 
 pub(super) fn format_status(message: Option<&str>, data: Option<&Value>) -> String {
     let keys = [
@@ -61,6 +62,14 @@ pub(super) fn format_status(message: Option<&str>, data: Option<&Value>) -> Stri
     );
     if !snapshot.panels.is_empty() {
         append_section(&mut out, "Panels:", &snapshot.panels, render_panels_table);
+    }
+    if !snapshot.layer_surfaces.is_empty() {
+        append_section(
+            &mut out,
+            "Layers:",
+            &snapshot.layer_surfaces,
+            render_layers_table,
+        );
     }
     out.trim_end().to_owned()
 }
@@ -130,21 +139,40 @@ fn append_overview(out: &mut String, ov: &OverviewSnapshot) {
 }
 
 fn append_shell(out: &mut String, snapshot: &CompositorSnapshot) {
-    let shell_state = if snapshot.shell_connected {
-        "connected"
-    } else {
-        "disconnected"
-    };
-    if snapshot.panels.is_empty() {
-        let _ = writeln!(out, "Shell:      {shell_state}");
-    } else {
-        let noun = pluralize(snapshot.panels.len(), "panel", "panels");
-
+    let is_disabled = snapshot.shell_ownership_mode.as_deref() == Some("disabled")
+        || snapshot.shell_supervisor_state.as_deref() == Some("disabled");
+    if is_disabled {
+        let reason = snapshot
+            .shell_disable_reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unspecified");
+        let active_layers = snapshot
+            .layer_surfaces
+            .iter()
+            .filter(|layer| layer.mapped)
+            .count();
+        let layer_noun = pluralize(active_layers, "surface", "surfaces");
         let _ = writeln!(
             out,
-            "Shell:      {shell_state} ({} {noun})",
-            snapshot.panels.len()
+            "Shell:      disabled ({reason}), {active_layers} wlr-layer-shell {layer_noun} active"
         );
+    } else {
+        let shell_state = if snapshot.shell_connected {
+            "connected"
+        } else {
+            "disconnected"
+        };
+        if snapshot.panels.is_empty() {
+            let _ = writeln!(out, "Shell:      {shell_state}");
+        } else {
+            let noun = pluralize(snapshot.panels.len(), "panel", "panels");
+            let _ = writeln!(
+                out,
+                "Shell:      {shell_state} ({} {noun})",
+                snapshot.panels.len()
+            );
+        }
     }
 
     let theme_name = non_empty_or(&snapshot.theme_name, "default");
@@ -196,6 +224,64 @@ pub(super) fn format_shell_list(message: Option<&str>, data: Option<&Value>) -> 
         render_panels_table,
         |empty| fallback_text(message, data, empty),
     )
+}
+
+pub(super) fn format_layers_list(message: Option<&str>, data: Option<&Value>) -> String {
+    let items =
+        list_value(data, "layer_surfaces").and_then(|v| serde_json::from_value(v.clone()).ok());
+    format_list(
+        items,
+        "No layer surfaces registered.",
+        render_layers_table,
+        |empty| fallback_text(message, data, empty),
+    )
+}
+
+pub(super) fn format_shell_status(message: Option<&str>, data: Option<&Value>) -> String {
+    if let Some(report) = data.and_then(ShellStatusReport::from_ipc_value) {
+        return format_shell_status_report(&report);
+    }
+    fallback_text(message, data, "Shell status unavailable.")
+}
+
+pub(crate) fn format_shell_status_report(report: &ShellStatusReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Source:     {}", report.source);
+    if let Some(config_enabled) = report.config_enabled {
+        let state = if config_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let _ = writeln!(out, "Config:     {state}");
+    }
+    let _ = writeln!(out, "Ownership:  {}", report.ownership_mode);
+    if let Some(ref reason) = report.disable_reason {
+        let _ = writeln!(out, "Reason:     {reason}");
+    }
+    let connected = if report.connected { "yes" } else { "no" };
+    let _ = writeln!(out, "Connected:  {connected}");
+    if let Some(ref supervisor) = report.supervisor_state {
+        let _ = writeln!(out, "Supervisor: {supervisor}");
+    }
+    if let Some(restarts) = report.restart_count {
+        let _ = writeln!(out, "Restarts:   {restarts}");
+    }
+    let _ = writeln!(out, "Panels:     {}", report.panel_count);
+    let _ = writeln!(out, "Layers:     {}", report.layer_surface_count);
+    match (&report.systemd_enabled, &report.systemd_active) {
+        (Some(enabled), Some(active)) => {
+            let _ = writeln!(out, "Systemd:    {enabled} ({active})");
+        }
+        (Some(enabled), None) => {
+            let _ = writeln!(out, "Systemd:    {enabled}");
+        }
+        (None, Some(active)) => {
+            let _ = writeln!(out, "Systemd:    {active}");
+        }
+        (None, None) => {}
+    }
+    out.trim_end().to_owned()
 }
 
 fn format_focused_window(focused_id: Option<u64>, windows: &[WindowSummary]) -> String {
@@ -405,6 +491,39 @@ fn render_panels_table(panels: &[PanelSummary]) -> String {
         })
         .collect();
     format_table(&["ID", "ROLE", "LAYER", "OUTPUT", "VISIBLE", "SIZE"], &rows)
+}
+
+fn render_layers_table(layers: &[LayerSurfaceSummary]) -> String {
+    let rows: Vec<Vec<String>> = layers
+        .iter()
+        .map(|layer| {
+            let mapped = if layer.mapped { "yes" } else { "no" };
+            let geometry = format!("{},{} {}x{}", layer.x, layer.y, layer.width, layer.height);
+            vec![
+                layer.id.to_string(),
+                non_empty_or(&layer.namespace, "-").to_owned(),
+                non_empty_or(&layer.layer, "-").to_owned(),
+                non_empty_or(&layer.output_name, "-").to_owned(),
+                mapped.to_owned(),
+                geometry,
+                layer.exclusive_zone.to_string(),
+                non_empty_or(&layer.keyboard_interactivity, "-").to_owned(),
+            ]
+        })
+        .collect();
+    format_table(
+        &[
+            "ID",
+            "NAMESPACE",
+            "LAYER",
+            "OUTPUT",
+            "MAPPED",
+            "GEOMETRY",
+            "EXCLUSIVE",
+            "KEYBOARD",
+        ],
+        &rows,
+    )
 }
 
 #[cfg(test)]

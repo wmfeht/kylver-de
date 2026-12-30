@@ -233,6 +233,8 @@ fn build_healthy_fixture() -> (TempDir, DoctorContext) {
         wayland_sessions_dirs: vec![wayland_sessions],
         systemd_user_dirs: vec![systemd_user_dir],
         dbus_service_dirs: vec![dbus_dir],
+        shell_process_config: ShellProcessConfig::default(),
+        lock_process_config: LockProcessConfig::default(),
         include_dev_tree: false,
     };
 
@@ -687,4 +689,123 @@ fn doctor_falls_back_to_offline_checks_when_socket_unavailable() {
         find_check(&report, "compositor_ipc.status").status,
         CheckStatus::Warn
     );
+}
+
+#[test]
+fn disabled_shell_passes_doctor_strict_with_shadowed_or_absent_files() {
+    use std::os::unix::fs::symlink;
+
+    use kylver_protocol::ipc::LayerSurfaceSummary;
+
+    let (_root, mut ctx) = build_healthy_fixture();
+    ctx.shell_process_config.enabled = false;
+    ctx.lock_process_config.builtin_locker = false;
+
+    fs::remove_file(ctx.path_dirs[0].join("kylver-shell")).expect("remove kylver-shell");
+    fs::remove_file(ctx.systemd_user_dirs[0].join("kylver-shell.service"))
+        .expect("remove kylver-shell.service");
+    let dbus_path = ctx.dbus_service_dirs[0].join("org.kylver.Notifications.service");
+    fs::remove_file(&dbus_path).expect("remove dbus service");
+    symlink("/dev/null", &dbus_path).expect("shadow dbus service");
+
+    let mut snap = healthy_snapshot();
+    snap.shell_connected = false;
+    snap.shell_ownership_mode = Some("disabled".to_owned());
+    snap.shell_disable_reason = Some("config".to_owned());
+    snap.shell_supervisor_state = Some("disabled".to_owned());
+    snap.panels.clear();
+    snap.layer_surfaces = vec![
+        LayerSurfaceSummary {
+            id: 1,
+            namespace: "waybar".to_owned(),
+            layer: "top".to_owned(),
+            output_name: "DP-1".to_owned(),
+            mapped: true,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 32,
+            exclusive_zone: 32,
+            keyboard_interactivity: "none".to_owned(),
+        },
+        LayerSurfaceSummary {
+            id: 2,
+            namespace: "swaybg".to_owned(),
+            layer: "background".to_owned(),
+            output_name: "DP-1".to_owned(),
+            mapped: false,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+            exclusive_zone: -1,
+            keyboard_interactivity: "none".to_owned(),
+        },
+    ];
+    let reply = ControlResponse::ok_data(
+        "status",
+        serde_json::to_value(snap).expect("serialize snapshot"),
+    );
+    let server = spawn_status_server(&ctx.socket_path, reply);
+    let report = run_doctor(&ctx);
+    server.join().expect("server");
+
+    assert_eq!(report.overall, CheckStatus::Pass, "{:#?}", report.checks);
+    assert_eq!(report.exit_code(true), ExitCode::SUCCESS);
+
+    let shell_ipc = find_check(&report, "compositor_ipc.shell");
+    assert_eq!(shell_ipc.status, CheckStatus::Pass);
+    assert_eq!(
+        shell_ipc.summary,
+        "kylver-shell is disabled (config); 1 wlr-layer-shell surface active"
+    );
+    assert!(
+        shell_ipc
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("window stash cgroup freezing is withheld"))
+    );
+
+    let bins = find_check(&report, "binaries.required");
+    assert_eq!(bins.status, CheckStatus::Pass);
+    assert!(bins.summary.contains("optional"));
+
+    assert_eq!(
+        find_check(&report, "systemd_dbus.shell_service").status,
+        CheckStatus::Pass
+    );
+    let dbus = find_check(&report, "systemd_dbus.notifications_dbus");
+    assert_eq!(dbus.status, CheckStatus::Pass);
+    assert!(dbus.summary.contains("/dev/null"));
+
+    // Deleting the dbus file completely also passes when disabled.
+    fs::remove_file(&dbus_path).expect("remove shadow");
+    let offline_report = run_doctor(&ctx);
+    assert_eq!(
+        find_check(&offline_report, "systemd_dbus.notifications_dbus").status,
+        CheckStatus::Pass
+    );
+
+    // Keeping builtin_locker = true still flags missing kylver-shell binary.
+    ctx.lock_process_config.builtin_locker = true;
+    let locker_report = run_doctor(&ctx);
+    assert_eq!(
+        find_check(&locker_report, "binaries.required").status,
+        CheckStatus::Fail
+    );
+}
+
+#[test]
+fn enabled_shell_warns_when_notifications_dbus_is_shadowed_by_dev_null() {
+    use std::os::unix::fs::symlink;
+
+    let (_root, ctx) = build_healthy_fixture();
+    let dbus_path = ctx.dbus_service_dirs[0].join("org.kylver.Notifications.service");
+    fs::remove_file(&dbus_path).expect("remove dbus file");
+    symlink("/dev/null", &dbus_path).expect("shadow dbus file");
+
+    let report = run_doctor(&ctx);
+    let dbus = find_check(&report, "systemd_dbus.notifications_dbus");
+    assert_eq!(dbus.status, CheckStatus::Warn);
+    assert!(dbus.summary.contains("/dev/null"));
 }

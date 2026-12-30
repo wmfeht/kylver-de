@@ -16,6 +16,7 @@ use std::process::ExitCode;
 use anyhow::{Context, Result};
 use kylver_protocol::ipc::socket_path_for_display;
 use kylver_tokens::paths::XdgEnv;
+use kylver_tokens::{LockProcessConfig, ShellProcessConfig, default_shell_process_config_paths};
 use serde_json::{Map, Value};
 
 use assets_config::check_assets_config;
@@ -183,6 +184,8 @@ pub struct DoctorContext {
     pub wayland_sessions_dirs: Vec<PathBuf>,
     pub systemd_user_dirs: Vec<PathBuf>,
     pub dbus_service_dirs: Vec<PathBuf>,
+    pub shell_process_config: ShellProcessConfig,
+    pub lock_process_config: LockProcessConfig,
     pub include_dev_tree: bool,
 }
 
@@ -213,6 +216,9 @@ impl DoctorContext {
         let wayland_sessions_dirs = wayland_sessions_dirs(&xdg_env);
         let systemd_user_dirs = systemd_user_dirs(&xdg_env);
         let dbus_service_dirs = dbus_service_dirs(&xdg_env);
+        let process_config_paths = default_shell_process_config_paths();
+        let shell_process_config = ShellProcessConfig::load_layered(&process_config_paths);
+        let lock_process_config = LockProcessConfig::load_layered(&process_config_paths);
 
         Self {
             broker_path,
@@ -239,6 +245,8 @@ impl DoctorContext {
             wayland_sessions_dirs,
             systemd_user_dirs,
             dbus_service_dirs,
+            shell_process_config,
+            lock_process_config,
             include_dev_tree: true,
         }
     }

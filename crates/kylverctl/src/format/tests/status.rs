@@ -802,3 +802,126 @@ fn formats_hdr_status_queries_and_confirmations() {
         );
     }
 }
+
+#[test]
+fn formats_disabled_shell_layers_and_shell_status() {
+    use kylver_protocol::ipc::LayerSurfaceSummary;
+
+    let mut snapshot = sample_snapshot();
+    snapshot.shell_connected = false;
+    snapshot.shell_ownership_mode = Some("disabled".to_owned());
+    snapshot.shell_disable_reason = Some("config".to_owned());
+    snapshot.shell_supervisor_state = Some("disabled".to_owned());
+    snapshot.panels.clear();
+    snapshot.layer_surfaces = vec![
+        LayerSurfaceSummary {
+            id: 7,
+            namespace: "waybar".to_owned(),
+            layer: "top".to_owned(),
+            output_name: "DP-1".to_owned(),
+            mapped: true,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 32,
+            exclusive_zone: 32,
+            keyboard_interactivity: "none".to_owned(),
+        },
+        LayerSurfaceSummary {
+            id: 8,
+            namespace: "fuzzel".to_owned(),
+            layer: "overlay".to_owned(),
+            output_name: "DP-1".to_owned(),
+            mapped: false,
+            x: 640,
+            y: 360,
+            width: 600,
+            height: 400,
+            exclusive_zone: 0,
+            keyboard_interactivity: "exclusive".to_owned(),
+        },
+    ];
+
+    let resp = ControlResponse::ok_data(
+        "status",
+        serde_json::to_value(&snapshot).expect("serialize disabled snapshot"),
+    );
+    let human = format_response(&ControlRequest::Status, &resp, false).expect("disabled status");
+    assert_contains(
+        &human,
+        &[
+            "Shell:      disabled (config), 1 wlr-layer-shell surface active",
+            "Layers:",
+            "waybar",
+            "fuzzel",
+        ],
+    );
+    assert!(!human.contains("disconnected"));
+
+    let layers_resp = ControlResponse::ok_data(
+        "layers",
+        serde_json::json!({ "layer_surfaces": snapshot.layer_surfaces }),
+    );
+    let layers_table =
+        format_response(&ControlRequest::Layers, &layers_resp, false).expect("layers table");
+    assert_contains(
+        &layers_table,
+        &[
+            "ID",
+            "NAMESPACE",
+            "LAYER",
+            "OUTPUT",
+            "MAPPED",
+            "GEOMETRY",
+            "EXCLUSIVE",
+            "KEYBOARD",
+            "waybar",
+            "0,0 2560x32",
+            "32",
+            "none",
+            "fuzzel",
+            "no",
+            "exclusive",
+        ],
+    );
+    let layers_empty = format_response(
+        &ControlRequest::Layers,
+        &ControlResponse::ok_data("layers", serde_json::json!({ "layer_surfaces": [] })),
+        false,
+    )
+    .expect("empty layers");
+    assert_eq!(layers_empty, "No layer surfaces registered.");
+
+    let shell_status_human = format_response(
+        &ControlRequest::ShellStatus,
+        &ControlResponse::ok_data(
+            "shell status",
+            serde_json::json!({
+                "source": "offline",
+                "config_enabled": false,
+                "ownership_mode": "disabled",
+                "disable_reason": "config",
+                "connected": false,
+                "panel_count": 0,
+                "layer_surface_count": 0,
+                "systemd_enabled": "disabled",
+                "systemd_active": "inactive"
+            }),
+        ),
+        false,
+    )
+    .expect("shell status");
+    assert_contains(
+        &shell_status_human,
+        &[
+            "Source:     offline",
+            "Config:     disabled",
+            "Ownership:  disabled",
+            "Reason:     config",
+            "Connected:  no",
+            "Panels:     0",
+            "Layers:     0",
+            "Systemd:    disabled (inactive)",
+        ],
+    );
+}

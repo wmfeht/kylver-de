@@ -4,13 +4,15 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::{CheckStatus, DoctorCheck, DoctorContext};
+use crate::shell_control::is_dev_null_symlink;
 
 pub(super) fn check_systemd_dbus(ctx: &DoctorContext) -> Vec<DoctorCheck> {
+    let shell_enabled = ctx.shell_process_config.enabled;
     vec![
         check_session_target(&ctx.systemd_user_dirs),
         check_compositor_service(&ctx.systemd_user_dirs),
-        check_shell_service(&ctx.systemd_user_dirs),
-        check_notifications_dbus(&ctx.dbus_service_dirs),
+        check_shell_service(&ctx.systemd_user_dirs, shell_enabled),
+        check_notifications_dbus(&ctx.dbus_service_dirs, shell_enabled),
     ]
 }
 
@@ -122,12 +124,31 @@ fn check_compositor_service(systemd_user_dirs: &[PathBuf]) -> DoctorCheck {
     }
 }
 
-fn check_shell_service(systemd_user_dirs: &[PathBuf]) -> DoctorCheck {
+fn check_shell_service(systemd_user_dirs: &[PathBuf], shell_enabled: bool) -> DoctorCheck {
     let unit = UnitFile {
         name: "kylver-shell.service",
         id: "systemd_dbus.shell_service",
         install_hint: INSTALL_UNITS,
     };
+    if !shell_enabled {
+        let installed = find_first_entry(systemd_user_dirs, unit.name);
+        let summary = match installed {
+            Some(path) => format!(
+                "kylver-shell.service check skipped ([shell] enabled = false; {})",
+                path.display()
+            ),
+            None => "kylver-shell.service absent (ok: [shell] enabled = false)".to_owned(),
+        };
+        return DoctorCheck {
+            id: unit.id,
+            category: "systemd_dbus",
+            status: CheckStatus::Pass,
+            summary,
+            detail: None,
+            remediation: None,
+        };
+    }
+
     let (path, contents) = match unit.read(systemd_user_dirs) {
         Ok(file) => file,
         Err(check) => return check,
@@ -197,12 +218,34 @@ fn contains_token(value: &str, expected: &str) -> bool {
         .any(|tok| tok.trim_matches(['"', '\'']) == expected)
 }
 
-fn check_notifications_dbus(dbus_service_dirs: &[PathBuf]) -> DoctorCheck {
+fn check_notifications_dbus(dbus_service_dirs: &[PathBuf], shell_enabled: bool) -> DoctorCheck {
     let unit = UnitFile {
         name: "org.kylver.Notifications.service",
         id: "systemd_dbus.notifications_dbus",
         install_hint: "Install D-Bus activation files via `mise run install-local` or system package",
     };
+    let first_entry = find_first_entry(dbus_service_dirs, unit.name);
+    if !shell_enabled {
+        return check_notifications_dbus_disabled(unit.id, first_entry.as_deref());
+    }
+    if let Some(ref path) = first_entry
+        && is_dev_null_symlink(path)
+    {
+        return DoctorCheck {
+            id: unit.id,
+            category: "systemd_dbus",
+            status: CheckStatus::Warn,
+            summary: format!(
+                "org.kylver.Notifications.service is shadowed via /dev/null while [shell] enabled = true ({})",
+                path.display()
+            ),
+            detail: None,
+            remediation: Some(
+                "Run `kylverctl shell enable` to remove the /dev/null shadow symlink".to_owned(),
+            ),
+        };
+    }
+
     let (path, contents) = match unit.read(dbus_service_dirs) {
         Ok(file) => file,
         Err(check) => return check,
@@ -274,4 +317,52 @@ fn format_dir_list(dirs: &[PathBuf]) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     }
+}
+
+fn check_notifications_dbus_disabled(
+    id: &'static str,
+    first_entry: Option<&std::path::Path>,
+) -> DoctorCheck {
+    match first_entry {
+        Some(path) if is_dev_null_symlink(path) => DoctorCheck {
+            id,
+            category: "systemd_dbus",
+            status: CheckStatus::Pass,
+            summary: format!(
+                "org.kylver.Notifications.service shadowed via /dev/null ({}; [shell] enabled = false)",
+                path.display()
+            ),
+            detail: None,
+            remediation: None,
+        },
+        Some(path) => DoctorCheck {
+            id,
+            category: "systemd_dbus",
+            status: CheckStatus::Pass,
+            summary: format!(
+                "org.kylver.Notifications.service present, ignored while [shell] enabled = false ({})",
+                path.display()
+            ),
+            detail: Some(
+                "Run `kylverctl shell disable` to shadow or remove D-Bus activation for org.freedesktop.Notifications"
+                    .to_owned(),
+            ),
+            remediation: None,
+        },
+        None => DoctorCheck {
+            id,
+            category: "systemd_dbus",
+            status: CheckStatus::Pass,
+            summary: "org.kylver.Notifications.service absent (ok: [shell] enabled = false)"
+                .to_owned(),
+            detail: None,
+            remediation: None,
+        },
+    }
+}
+
+fn find_first_entry(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .map(|dir| dir.join(name))
+        .find(|path| fs::symlink_metadata(path).is_ok())
 }
