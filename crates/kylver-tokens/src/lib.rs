@@ -12,6 +12,7 @@ pub mod monitor;
 pub mod paths;
 pub mod presets;
 pub mod rules;
+pub mod shell_process_config;
 pub mod tokens;
 pub mod tone;
 pub mod wallpaper;
@@ -71,6 +72,12 @@ pub use rules::{
     TransparencyRuleSection, TransparencyRuleUpsert, WindowRule, WindowRuleConfig, WindowRuleMatch,
     WindowRuleStore, clear_transparency_rule, discover_rules_in_dirs, has_any_domain_section,
     rule_file_path, sanitize_rule_id, suppress_rule, upsert_transparency_rule,
+};
+pub use shell_process_config::{
+    KYLVER_CONFIG_FILENAME, LockProcessConfig, LockerCommandConfig, NO_SHELL_ENV_VAR,
+    SHELL_CONFIG_FILENAME, SYSTEM_SHELL_CONFIG_PATH, ShellDisableReason, ShellProcessConfig,
+    canonical_kylver_config_path, default_shell_process_config_paths, parse_no_shell_env,
+    resolve_shell_enabled, shell_process_config_paths_for,
 };
 pub use tokens::{
     BorderTokens, DEFAULT_DECORATION_ID, DEFAULT_WINDOW_INNER_GAP, DEFAULT_WINDOW_OUTER_GAP,
