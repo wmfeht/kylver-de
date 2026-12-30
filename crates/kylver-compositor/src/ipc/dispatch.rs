@@ -78,7 +78,17 @@ fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> Dispat
         Bar { action } => dispatch_bar(state, action.as_str()),
         ShellList => query::panels(state),
         ShellStatus => ControlResponse::err("shell status query not implemented"),
-        Layers => ControlResponse::err("layers query not implemented"),
+        Layers => query::snapshot(
+            "layers",
+            "layer surfaces",
+            &state.layer_shell.summaries(|oid| {
+                state
+                    .outputs
+                    .get(oid)
+                    .map(|out| out.info.name.clone())
+                    .unwrap_or_default()
+            }),
+        ),
         ShellShow { id } => return shell::relay(state, &id, "show", &[]),
         ShellHide { id } => return shell::relay(state, &id, "hide", &[]),
         ShellToggle { id } => return shell::relay(state, &id, "toggle", &[]),
@@ -128,4 +138,37 @@ fn dispatch_launcher(
 fn dispatch_bar(state: &mut KylverState, action: &str) -> ControlResponse {
     let msg = format!("Dispatched bar {action}");
     shell::dispatch_panel(state, msg, |s| s.send_bar_command(action))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_core::Size;
+    use kylver_protocol::ipc::{ControlResponse, LayerSurfaceSummary};
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn layers_control_request_returns_empty_summary_list() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-layers-ipc-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        match handle_request(&mut state, ControlRequest::Layers) {
+            DispatchOutcome::Immediate(ControlResponse::Ok {
+                data: Some(val), ..
+            }) => {
+                let summaries: Vec<LayerSurfaceSummary> =
+                    serde_json::from_value(val).expect("deserialize layers");
+                assert!(summaries.is_empty());
+            }
+            _ => panic!("expected Ok with JSON array for ControlRequest::Layers"),
+        }
+    }
 }

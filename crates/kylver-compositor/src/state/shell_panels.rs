@@ -2,22 +2,28 @@
 
 use std::time::Instant;
 
-use kylver_core::{Action, OutputId, OutputInsets};
+use kylver_core::{Action, CloseOverviewMode, LayerKeyboardInteractivity, OutputId, OutputInsets};
 use kylver_gpu::PanelId;
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{
     KeyboardInteractivity, PanelLayer, PanelRole,
 };
 use smithay::{
+    backend::input::TouchSlot,
     desktop::PopupManager,
-    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    input::pointer::CursorImageStatus,
+    reexports::wayland_server::{Resource, backend::ObjectId, protocol::wl_surface::WlSurface},
     utils::{Logical, Point, SERIAL_COUNTER},
-    wayland::compositor::{SurfaceAttributes, with_states},
+    wayland::{
+        compositor::{SurfaceAttributes, with_states},
+        seat::WaylandFocus,
+    },
 };
 
 use crate::{
     focus::FocusTarget,
     output_registry::ManagedOutput,
     shell_protocol::{ShellPanelRecord, panel_layer_rank},
+    shell_supervisor::ShellOwnershipMode,
     xwayland::ManagedWindow,
 };
 
@@ -97,34 +103,91 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    fn sync_single_output_exclusive_zone(
+    #[must_use]
+    pub fn take_pending_shell_ownership_mode(&mut self) -> Option<ShellOwnershipMode> {
+        self.pending_shell_ownership_mode.take()
+    }
+
+    #[must_use]
+    pub const fn locker_command_is_disabled(&self) -> bool {
+        matches!(
+            self.locker_command_config,
+            kylver_tokens::LockerCommandConfig::Disabled
+        )
+    }
+
+    #[must_use]
+    pub const fn overview_show_top_chrome(&self) -> bool {
+        self.core.overview_show_top_chrome()
+    }
+
+    #[must_use]
+    pub fn exclusive_keyboard_target(&self) -> Option<FocusTarget> {
+        if let Some(shell_surface) = self.shell.exclusive_keyboard_surface() {
+            return Some(FocusTarget::ShellPanel(shell_surface));
+        }
+        self.layer_shell
+            .exclusive_keyboard_candidate(|output_id| self.core.has_fullscreen_on_output(output_id))
+            .map(|(_layer, _order, layer_surface)| FocusTarget::LayerSurface(layer_surface))
+    }
+
+    #[must_use]
+    pub fn has_exclusive_keyboard_overlay(&self) -> bool {
+        self.exclusive_keyboard_target().is_some()
+    }
+
+    pub(crate) fn shell_insets_for_output(
+        &self,
+        output_id: OutputId,
+        focused: OutputId,
+    ) -> OutputInsets {
+        if self.shell.has_mounted_panels() {
+            self.shell.exclusive_insets_for_output(output_id, focused)
+        } else {
+            OutputInsets::default()
+        }
+    }
+
+    fn sync_single_output_exclusive_insets(
         &mut self,
         output_id: OutputId,
         focused: OutputId,
         has_panels: bool,
     ) {
-        let insets = if has_panels {
+        let shell_insets = if has_panels {
             self.shell.exclusive_insets_for_output(output_id, focused)
         } else {
-            OutputInsets::new(self.default_top_inset, 0, 0, 0)
+            OutputInsets::default()
         };
+        let arranged = self.arrange_layer_surfaces_for_output(output_id, shell_insets);
+        let final_insets =
+            if has_panels || self.layer_shell.has_mapped_surfaces_on_output(output_id) {
+                arranged.total_insets
+            } else if self.shell_ownership_mode == ShellOwnershipMode::Disabled {
+                OutputInsets::default()
+            } else {
+                OutputInsets::new(self.default_top_inset, 0, 0, 0)
+            };
         if self
             .core
             .output(output_id)
-            .is_some_and(|out| out.insets != insets)
+            .is_some_and(|out| out.insets != final_insets)
         {
             self.dispatch(Action::SetOutputInsets {
                 output: output_id,
-                insets,
+                insets: final_insets,
             });
         }
+        self.notify_layer_configures_from_placements(&arranged.placements);
     }
 
-    pub fn sync_shell_exclusive_zone(&mut self) {
+    pub fn sync_output_exclusive_insets(&mut self) {
         let output_ids: Vec<OutputId> = self.core.outputs().keys().copied().collect();
         if output_ids.is_empty() {
             let target_inset = if self.shell.has_mounted_panels() {
                 self.shell.top_exclusive_inset()
+            } else if self.shell_ownership_mode == ShellOwnershipMode::Disabled {
+                0
             } else {
                 self.default_top_inset
             };
@@ -137,11 +200,47 @@ impl KylverState {
         let focused = self.core.focused_output();
         let has_panels = self.shell.has_mounted_panels();
         for output_id in output_ids {
-            self.sync_single_output_exclusive_zone(output_id, focused, has_panels);
+            self.sync_single_output_exclusive_insets(output_id, focused, has_panels);
         }
     }
 
-    fn dismiss_all_toplevel_popups(&mut self) {
+    pub fn sync_shell_exclusive_zone(&mut self) {
+        self.sync_output_exclusive_insets();
+    }
+
+    pub(crate) fn prune_layer_surface_tree_touch_points(&mut self, root_id: &ObjectId) {
+        let stale_slots: Vec<TouchSlot> = self
+            .active_touch_points
+            .iter()
+            .filter_map(|(&slot, target)| {
+                let wl = target.wl_surface()?;
+                let resolved = self.resolve_surface_root(wl.as_ref())?;
+                (resolved.id() == *root_id).then_some(slot)
+            })
+            .collect();
+        for slot in stale_slots {
+            self.active_touch_points.remove(&slot);
+            self.active_touch_origins.remove(&slot);
+            self.active_touch_locations.remove(&slot);
+            self.touch_unframed_slots.remove(&slot);
+        }
+        let grab_matches = self
+            .touch
+            .grab_start_data()
+            .and_then(|data| data.focus)
+            .is_some_and(|(target, _)| {
+                target
+                    .wl_surface()
+                    .and_then(|wl| self.resolve_surface_root(wl.as_ref()))
+                    .is_some_and(|resolved| resolved.id() == *root_id)
+            });
+        if grab_matches {
+            let touch = self.touch.clone();
+            touch.unset_grab(self);
+        }
+    }
+
+    pub(crate) fn dismiss_all_toplevel_popups(&mut self) {
         let toplevel_surfaces: Vec<WlSurface> = self
             .windows
             .values()
@@ -158,6 +257,7 @@ impl KylverState {
                 let _ = PopupManager::dismiss_popup(root, &popup);
             }
         }
+        self.dismiss_all_layer_popups();
         self.popups.cleanup();
     }
 
@@ -177,23 +277,66 @@ impl KylverState {
             pointer.unset_grab(self, serial, time_ms);
         }
         self.deactivate_pointer_constraint();
+        if matches!(self.cursor_status, CursorImageStatus::Hidden) {
+            self.set_cursor_status(CursorImageStatus::default_named());
+            self.sync_image_copy_cursors();
+            self.needs_redraw = true;
+        }
     }
 
-    fn apply_exclusive_shell_focus(&mut self, exclusive_surface: WlSurface) {
-        let target = Some(FocusTarget::ShellPanel(exclusive_surface));
-        if self.keyboard.current_focus() == target {
+    fn target_owns_grabbed_popup(
+        &self,
+        current: Option<&FocusTarget>,
+        winner: &FocusTarget,
+    ) -> bool {
+        let Some(FocusTarget::Wayland(popup_surf)) = current else {
+            return false;
+        };
+        if !self.keyboard.is_grabbed() {
+            return false;
+        }
+        let Some(winner_root_id) = winner.wl_surface().map(|s| s.id()) else {
+            return false;
+        };
+        self.resolve_surface_root(popup_surf)
+            .is_some_and(|root| root.id() == winner_root_id)
+    }
+
+    fn apply_exclusive_overlay_focus(&mut self, winner: FocusTarget) {
+        let current = self.keyboard.current_focus();
+        if current.as_ref() == Some(&winner)
+            || self.target_owns_grabbed_popup(current.as_ref(), &winner)
+        {
             return;
         }
-        self.deactivate_pointer_constraint();
+        if matches!(winner, FocusTarget::LayerSurface(_)) {
+            if self.core.is_overview_active() {
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                });
+            }
+            self.prepare_seat_for_exclusive_overlay(self.elapsed_ms());
+        } else {
+            self.deactivate_pointer_constraint();
+        }
         let keyboard = self.keyboard.clone();
         if keyboard.is_grabbed() {
             keyboard.unset_grab(self);
         }
         let serial = SERIAL_COUNTER.next_serial();
-        keyboard.set_focus(self, target, serial);
+        keyboard.set_focus(self, Some(winner), serial);
     }
 
-    fn should_restore_window_focus_from_shell(&self) -> bool {
+    fn layer_surface_retains_on_demand_focus(&self, surface: &WlSurface) -> bool {
+        self.layer_shell
+            .record_for_surface(&surface.id())
+            .is_some_and(|record| {
+                record.is_visible(self.core.has_fullscreen_on_output(record.output_id))
+                    && record.current.keyboard_interactivity == LayerKeyboardInteractivity::OnDemand
+            })
+    }
+
+    fn should_restore_window_focus_from_overlay(&self) -> bool {
         match self.keyboard.current_focus() {
             Some(FocusTarget::ShellPanel(ref surf)) => {
                 self.shell.panel_for_surface(surf).is_none_or(|panel| {
@@ -201,21 +344,31 @@ impl KylverState {
                         || panel.keyboard_interactivity != KeyboardInteractivity::OnDemand
                 })
             }
+            Some(FocusTarget::LayerSurface(ref surf)) => {
+                !self.layer_surface_retains_on_demand_focus(surf)
+            }
+            Some(FocusTarget::Wayland(ref surf)) => {
+                self.resolve_surface_root(surf).is_some_and(|root| {
+                    self.layer_shell.contains_root(&root.id())
+                        && (!self.keyboard.is_grabbed()
+                            || !self.layer_surface_retains_on_demand_focus(&root))
+                })
+            }
             Some(FocusTarget::LockSurface(_)) => true,
             _ => false,
         }
     }
 
-    pub fn sync_shell_keyboard_focus(&mut self) {
+    pub fn sync_overlay_keyboard_focus(&mut self) {
         if self.core.is_locked() {
             self.sync_lock_keyboard_focus();
             return;
         }
-        if let Some(exclusive_surface) = self.shell.exclusive_keyboard_surface() {
-            self.apply_exclusive_shell_focus(exclusive_surface);
+        if let Some(winner) = self.exclusive_keyboard_target() {
+            self.apply_exclusive_overlay_focus(winner);
             return;
         }
-        if !self.should_restore_window_focus_from_shell() {
+        if !self.should_restore_window_focus_from_overlay() {
             return;
         }
         let target = self.focused_window_target();
@@ -225,6 +378,10 @@ impl KylverState {
         }
         let serial = SERIAL_COUNTER.next_serial();
         keyboard.set_focus(self, target, serial);
+    }
+
+    pub fn sync_shell_keyboard_focus(&mut self) {
+        self.sync_overlay_keyboard_focus();
     }
 
     pub fn ack_headless_shell_frames(&mut self) {

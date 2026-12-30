@@ -246,6 +246,33 @@ impl KylverState {
             self.on_lock_surface_commit(surface, has_valid);
             return;
         }
+        if let Some(was_mapped) = self
+            .layer_shell
+            .record_for_surface(&surface.id())
+            .map(|record| record.mapped)
+        {
+            let has_buffer = match snap.commit_info.kind {
+                PendingBufferCommitKind::Removed => false,
+                PendingBufferCommitKind::NewBuffer => {
+                    snap.committed_buffer
+                        .as_ref()
+                        .is_some_and(Resource::is_alive)
+                        || snap.fallback_size.is_some()
+                }
+                PendingBufferCommitKind::None => {
+                    was_mapped || self.surface_has_live_buffer(surface, &snap)
+                }
+            };
+            self.handle_layer_surface_commit(
+                surface,
+                crate::layer_shell::LayerCommitParams {
+                    has_buffer,
+                    fallback_size: snap.fallback_size,
+                    input_region_changed: snap.commit_info.input_region_changed,
+                },
+            );
+            return;
+        }
 
         self.handle_popup_and_subsurface_commit(surface, &snap);
         if self.handle_unmap_or_remap_toplevel_commit(surface, &snap) {
@@ -517,16 +544,42 @@ impl KylverState {
         }
     }
 
+    fn owning_layer_commit_visibility(
+        &self,
+        surface: &WlSurface,
+    ) -> Option<(kylver_core::OutputId, bool)> {
+        let root = self.resolve_surface_root(surface)?;
+        let record = self.layer_shell.record_for_surface(&root.id())?;
+        let visible = !self.core.is_locked()
+            && record.is_visible(self.core.has_fullscreen_on_output(record.output_id));
+        Some((record.output_id, visible))
+    }
+
     fn handle_commit_damage_and_sync(&mut self, surface: &WlSurface, snap: &SurfaceCommitSnapshot) {
         let owning_window = self.window_id_for_surface(surface);
-        let surface_visible = owning_window.is_none_or(|id| self.is_window_visible(id));
+        let owning_layer = if owning_window.is_none() {
+            self.owning_layer_commit_visibility(surface)
+        } else {
+            None
+        };
+        let surface_visible = match (owning_window, owning_layer) {
+            (Some(id), _) => self.is_window_visible(id),
+            (None, Some((_, visible))) => visible,
+            (None, None) => true,
+        };
         self.update_redraw_flag_for_commit(surface_visible, snap.commit_info);
         self.track_commit_buffer_and_syncobj(surface, snap);
         let track_capture = snap.commit_info.visual_dirty
             && !self.core.is_locked()
             && (self.image_capture.has_damage_tracking_sessions() || self.capture.is_recording());
         if track_capture {
-            self.mark_commit_damage_for_capture(surface, owning_window, surface_visible);
+            if let Some((layer_output_id, layer_visible)) = owning_layer {
+                if layer_visible {
+                    self.mark_layer_output_dirty_for_capture(layer_output_id);
+                }
+            } else {
+                self.mark_commit_damage_for_capture(surface, owning_window, surface_visible);
+            }
         }
     }
 
@@ -569,6 +622,12 @@ impl KylverState {
         if is_subsurface {
             if let Some(win_id) = self.window_id_for_surface(surface) {
                 self.sync_window_output_membership(win_id);
+            } else if let Some(layer_oid) = self
+                .resolve_surface_root(surface)
+                .and_then(|root| self.layer_shell.record_for_surface(&root.id()))
+                .map(|record| record.output_id)
+            {
+                self.sync_surface_to_output(surface, layer_oid);
             } else if matches!(self.cursor_status, CursorImageStatus::Surface(_)) {
                 self.sync_cursor_output_membership();
             }
