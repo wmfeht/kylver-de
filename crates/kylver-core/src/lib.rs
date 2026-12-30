@@ -7,6 +7,7 @@ mod effect;
 mod geometry;
 pub mod gpu_policy;
 pub mod hdr;
+pub mod layer_shell;
 pub mod layout_contract;
 mod layout_engine;
 pub mod monitor_identity;
@@ -57,6 +58,11 @@ pub use kylver_tokens::{
     DEFAULT_DORMANT_TEARDOWN_DELAY_MS, DEFAULT_PRIMARY_GPU, EdidIdentifier, GpuConfig,
     MonitorIdentity, MonitorKey, MonitorSelector, NormalizedRect, SecondaryCopyMode,
     WorkspaceSwitchingMode,
+};
+pub use layer_shell::{
+    LayerAnchor, LayerArrangeInput, LayerArrangeOutput, LayerExclusiveEdge,
+    LayerKeyboardInteractivity, LayerLevel, LayerMargins, LayerPlacement, LayerSurfaceId,
+    LogicalRectI32, arrange_output_layers,
 };
 pub use layout_contract::{
     Direction, DragKind, GesturePhase, LayoutEffects, LayoutEvent, LayoutValue, MovedWindow,
