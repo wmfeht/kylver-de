@@ -70,6 +70,7 @@ exr = { version = "1.74", default-features = false }
 frizbee = "0.13"
 futures-util = "0.3"
 gbm = { version = "0.18", default-features = false }
+hex = "0.4"
 ignore = "0.4.23"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico"] }
 jsonc-parser = { version = "0.34", features = ["cst", "serde_json"] }
@@ -79,6 +80,7 @@ moxcms = "0.8"
 notify = "8.2"
 pipewire = "0.9"
 png = "0.18"
+ring = "0.17"
 # Rune is pinned to one git rev across the workspace (direct Vulkan backend via `rune::wgpu`).
 rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false, features = ["embedded-fonts", "png", "svg", "wgsl-compiler", "retained-paint", "uber-shaders"] }
 rune-fx = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false }
