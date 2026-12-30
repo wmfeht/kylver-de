@@ -465,16 +465,20 @@ impl KylverState {
         }
     }
 
-    pub(crate) fn set_cursor_status(&mut self, image: CursorImageStatus) {
+    pub(crate) fn set_cursor_status(&mut self, image: CursorImageStatus) -> bool {
         let image = match image {
             CursorImageStatus::Surface(surf) if !surf.is_alive() => {
                 CursorImageStatus::default_named()
             }
             other => other,
         };
+        if !matches!(image, CursorImageStatus::Surface(_)) && self.cursor_status == image {
+            return false;
+        }
         let prev = std::mem::replace(&mut self.cursor_status, image);
         self.leave_replaced_cursor_surface(&prev);
         self.sync_cursor_output_membership();
+        true
     }
 
     pub(super) fn leave_surface_tree_all_outputs(&self, surface: &WlSurface) {

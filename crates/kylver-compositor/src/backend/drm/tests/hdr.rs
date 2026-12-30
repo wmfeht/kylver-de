@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::{cell::RefCell, collections::HashSet, io};
+use std::{cell::RefCell, collections::HashSet, io, sync::Arc};
 
-use kylver_core::hdr::linear_to_pq;
+use kylver_core::hdr::{linear_to_pq, parse_cube};
 use kylver_gpu::{
     DRM_FORMAT_ABGR2101010, DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XBGR2101010,
-    DRM_FORMAT_XRGB2101010,
+    DRM_FORMAT_XRGB2101010, LutShaperMode,
 };
 use kylver_tokens::hdr::{OutputBpc, SdrEotfMode};
 use smithay::{
@@ -18,7 +18,7 @@ use smithay::{
 };
 
 use super::super::{
-    cursor_sync::{CursorHdrEncoding, pack_argb8888_premul_cursor_hdr},
+    cursor_sync::{CursorCalibrationLut, CursorHdrEncoding, pack_argb8888_premul_cursor_hdr},
     formats::negotiate_scanout_format_for_hdr,
     hdr::{
         CIE_XY_MAX_ENCODED, DrmHdrController, HDR_OUTPUT_METADATA_LEN, HdrCapabilityInputs,
@@ -539,8 +539,9 @@ fn pack_argb8888_premul_cursor_hdr_encodes_pq_bt2020_dimmer_peak_and_night_light
         effective_peak_nits: 1_000.0,
         night_light_kelvin: 6_500,
         eotf: SdrEotfMode::Gamma22,
+        calibration_lut: None,
     };
-    pack_argb8888_premul_cursor_hdr(&src, &mut dst_sdr_white, spec, enc_base)
+    pack_argb8888_premul_cursor_hdr(&src, &mut dst_sdr_white, spec, &enc_base)
         .expect("HDR cursor pack succeeds");
     assert_eq!(&dst_sdr_white[0..4], &[0, 0, 0, 0]);
     let expected_pq = (linear_to_pq(203.0 / 10_000.0) * 255.0).round() as u8;
@@ -553,9 +554,9 @@ fn pack_argb8888_premul_cursor_hdr_encodes_pq_bt2020_dimmer_peak_and_night_light
     let mut dst_dim = [0_u8; 8];
     let enc_dim = CursorHdrEncoding {
         global_hdr_luminance_scale: 0.5,
-        ..enc_base
+        ..enc_base.clone()
     };
-    pack_argb8888_premul_cursor_hdr(&src, &mut dst_dim, spec, enc_dim)
+    pack_argb8888_premul_cursor_hdr(&src, &mut dst_dim, spec, &enc_dim)
         .expect("dimmed HDR cursor pack succeeds");
     assert!(dst_dim[6] < dst_sdr_white[6]);
     assert_ne!(enc_base.upload_key(), enc_dim.upload_key());
@@ -564,9 +565,9 @@ fn pack_argb8888_premul_cursor_hdr_encodes_pq_bt2020_dimmer_peak_and_night_light
     let mut dst_clamped = [0_u8; 8];
     let enc_clamped = CursorHdrEncoding {
         effective_peak_nits: 100.0,
-        ..enc_base
+        ..enc_base.clone()
     };
-    pack_argb8888_premul_cursor_hdr(&src, &mut dst_clamped, spec, enc_clamped)
+    pack_argb8888_premul_cursor_hdr(&src, &mut dst_clamped, spec, &enc_clamped)
         .expect("clamped HDR cursor pack succeeds");
     let expected_clamped = (linear_to_pq(100.0 / 10_000.0) * 255.0).round() as u8;
     assert_eq!(dst_clamped[6], expected_clamped);
@@ -576,9 +577,9 @@ fn pack_argb8888_premul_cursor_hdr_encodes_pq_bt2020_dimmer_peak_and_night_light
     let mut dst_nl = [0_u8; 8];
     let enc_nl = CursorHdrEncoding {
         night_light_kelvin: 3_400,
-        ..enc_base
+        ..enc_base.clone()
     };
-    pack_argb8888_premul_cursor_hdr(&src, &mut dst_nl, spec, enc_nl)
+    pack_argb8888_premul_cursor_hdr(&src, &mut dst_nl, spec, &enc_nl)
         .expect("warm Night Light HDR cursor pack succeeds");
     assert!(dst_nl[4] < dst_nl[6]);
     assert_ne!(enc_base.upload_key(), enc_nl.upload_key());
@@ -652,24 +653,61 @@ fn pack_argb8888_premul_cursor_hdr_handles_semi_transparent_unpremul_and_repremu
         dst_h: 1,
         dst_pitch: 4,
     };
-    // Semi-transparent white: alpha = 128/255, premultiplied [B, G, R, A] = [128, 128, 128, 128].
-    // After electrical un-premultiplication rgb_srgb == 1.0 (NOT 0.5!), linear == 1.0,
-    // BT.2020 == 203 nits, then re-premultiplied by alpha = 128/255.
-    let src = [128, 128, 128, 128];
-    let mut dst = [0_u8; 4];
     let enc = CursorHdrEncoding {
         hdr_enabled: true,
-        desktop_sdr_white_nits: 203.0,
-        global_hdr_luminance_scale: 1.0,
-        effective_peak_nits: 1_000.0,
-        night_light_kelvin: 6_500,
-        eotf: SdrEotfMode::Gamma22,
+        ..CursorHdrEncoding::default()
     };
-    pack_argb8888_premul_cursor_hdr(&src, &mut dst, spec, enc)
-        .expect("semi-transparent HDR cursor pack succeeds");
-    let a = 128.0_f32 / 255.0;
-    let expected = (linear_to_pq(203.0 / 10_000.0) * a * 255.0).round() as u8;
+    let mut dst = [0_u8; 4];
+    pack_argb8888_premul_cursor_hdr(&[128; 4], &mut dst, spec, &enc).expect("semi-transparent");
+    let expected = (linear_to_pq(203.0 / 10_000.0) * (128.0 / 255.0) * 255.0).round() as u8;
     assert_eq!(dst, [expected, expected, expected, 128]);
+
+    let mut lut_text = String::from("LUT_3D_SIZE 17\n");
+    for idx in 0..(17 * 17 * 17) {
+        use std::fmt::Write as _;
+        let (r, g, b) = (idx % 17, (idx / 17) % 17, idx / 289);
+        let _ = writeln!(
+            lut_text,
+            "{:.6} {:.6} {:.6}",
+            r as f32 / 16.0,
+            g as f32 / 32.0,
+            b as f32 / 64.0
+        );
+    }
+    let lut = Arc::new(parse_cube(&lut_text).expect("lut"));
+    let mk_cal = |generation, shaper_mode| {
+        Some(CursorCalibrationLut {
+            lut: Arc::clone(&lut),
+            generation,
+            shaper_mode,
+            tetrahedral: true,
+            output_is_encoded: true,
+        })
+    };
+    let enc_hdr = CursorHdrEncoding {
+        hdr_enabled: true,
+        calibration_lut: mk_cal(7, LutShaperMode::Pq),
+        ..CursorHdrEncoding::default()
+    };
+    let enc_sdr = CursorHdrEncoding {
+        calibration_lut: mk_cal(8, LutShaperMode::SdrElectrical),
+        ..CursorHdrEncoding::default()
+    };
+    let (mut dst_hdr, mut dst_sdr) = ([0_u8; 4], [0_u8; 4]);
+    pack_argb8888_premul_cursor_hdr(&[255; 4], &mut dst_hdr, spec, &enc_hdr).expect("cal hdr");
+    pack_argb8888_premul_cursor_hdr(&[255; 4], &mut dst_sdr, spec, &enc_sdr).expect("cal sdr");
+    let pq_w = linear_to_pq(203.0 / 10_000.0);
+    let expected_hdr = [
+        (pq_w * 0.25 * 255.0).round() as u8,
+        (pq_w * 0.5 * 255.0).round() as u8,
+        (pq_w * 255.0).round() as u8,
+        255,
+    ];
+    assert_eq!((dst_hdr, dst_sdr), (expected_hdr, [64, 128, 255, 255]));
+    assert!(
+        enc_hdr.upload_key() != enc.upload_key()
+            && enc_sdr.upload_key() != CursorHdrEncoding::default().upload_key()
+    );
 }
 
 #[test]

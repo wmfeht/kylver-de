@@ -125,8 +125,24 @@ pub(super) fn panel_belongs_to_output_drm(
     }
 }
 
+#[derive(Default)]
+pub(super) struct CaptureTapEvalCaps<'a> {
+    pub(super) rejected_capture_tap_formats:
+        Option<&'a std::collections::HashSet<ScanoutFormatModifier>>,
+    pub(super) secondary_reverse_copy_available: bool,
+    pub(super) supports_rotated_tap: bool,
+}
+
+#[cfg(test)]
 pub(super) fn evaluate_drm_multi_plane_scanout(
     input: MultiPlaneScanoutEvalInput<'_>,
+) -> MultiPlaneScanoutDecision {
+    evaluate_drm_multi_plane_scanout_with_tap(input, CaptureTapEvalCaps::default())
+}
+
+pub(super) fn evaluate_drm_multi_plane_scanout_with_tap(
+    input: MultiPlaneScanoutEvalInput<'_>,
+    tap_caps: CaptureTapEvalCaps<'_>,
 ) -> MultiPlaneScanoutDecision {
     if input.state.core.is_locked() {
         return MultiPlaneScanoutDecision::Composite {
@@ -143,6 +159,7 @@ pub(super) fn evaluate_drm_multi_plane_scanout(
     push_cursor_and_bell_blockers(&input, &mut blockers);
 
     let candidates = collect_window_scanout_candidates(&input, &mut blockers);
+    push_capture_scanout_blocker(&input, &tap_caps, candidates.last(), &mut blockers);
 
     evaluate_multi_plane_scanout(
         input.caps,
@@ -157,12 +174,6 @@ fn push_global_scanout_blockers(
     input: &MultiPlaneScanoutEvalInput<'_>,
     blockers: &mut Vec<OverlayBlocker>,
 ) {
-    if has_active_capture_blocker(input.state, input.output_id) {
-        blockers.push(opaque_blocker(
-            OverlayBlockerKind::CaptureInProgress,
-            input.caps.output_rect(),
-        ));
-    }
     if has_global_scanout_mode_blocker(input.state) || input.scene.has_active_crossfades() {
         blockers.push(opaque_blocker(
             OverlayBlockerKind::ActiveDragOrCrossfade,
@@ -171,13 +182,74 @@ fn push_global_scanout_blockers(
     }
 }
 
-fn has_active_capture_blocker(state: &KylverState, output_id: OutputId) -> bool {
-    let is_primary = state.primary_output().is_some_and(|p| p.id == output_id);
-    state
+fn push_capture_scanout_blocker(
+    input: &MultiPlaneScanoutEvalInput<'_>,
+    tap_caps: &CaptureTapEvalCaps<'_>,
+    top_candidate: Option<&ScanoutCandidateSurface>,
+    blockers: &mut Vec<OverlayBlocker>,
+) {
+    use crate::backend::scene::{
+        OutputCaptureScanoutInput, OutputCaptureScanoutMode, classify_output_capture_scanout_mode,
+        output_has_non_tap_capture_blocker,
+    };
+
+    let has_non_tap_capture_blocker = output_has_non_tap_capture_blocker(
+        input.state,
+        input.output_id,
+        input.scene.has_frozen_frames(),
+    );
+    let is_primary = input
+        .state
+        .primary_output()
+        .is_some_and(|p| p.id == input.output_id);
+    let has_recording = input
+        .state
         .capture
-        .has_output_reusing_work_due(output_id, is_primary)
-        || state.capture.is_recording()
-        || state.has_active_output_image_copy_captures_for_output(output_id)
+        .is_recording_output(input.output_id, is_primary);
+    let has_image_copy_active = input
+        .state
+        .has_active_output_image_copy_captures_for_output(input.output_id);
+    let is_output_or_fullscreen_window_target = input
+        .state
+        .capture
+        .active_recording_window()
+        .is_none_or(|win_id| top_candidate.is_some_and(|c| c.window_id == win_id));
+    let client_dmabuf_tappable = top_candidate.is_some_and(|c| {
+        let fmt = ScanoutFormatModifier::new(c.fourcc, c.modifier);
+        let rejected = tap_caps
+            .rejected_capture_tap_formats
+            .is_some_and(|set| set.contains(&fmt));
+        !rejected
+            && (crate::syncobj::dmabuf_format_allowed_for_import(
+                c.fourcc,
+                c.modifier,
+                input.state.render_sampleable_formats(),
+                &[],
+            ) || tap_caps.secondary_reverse_copy_available)
+    });
+    let mode = classify_output_capture_scanout_mode(OutputCaptureScanoutInput {
+        has_capture_or_recording: has_non_tap_capture_blocker
+            || has_image_copy_active
+            || has_recording,
+        is_output_or_fullscreen_window_target,
+        has_non_tap_capture_blocker,
+        primary_transform_is_normal: input.caps.transform == OutputTransform::Normal
+            && top_candidate.is_some_and(|c| c.buffer_transform == OutputTransform::Normal),
+        supports_rotated_tap: tap_caps.supports_rotated_tap,
+        output_is_sdr_uncalibrated_or_hdr_pq10: (input.caps.hdr_enabled
+            || !input.caps.has_ctm_color_override)
+            && !input.caps.has_output_hdr_shader_override,
+        cursor_compatible_with_tap: input.caps.has_hardware_cursor
+            || !input.pointer_on_this_output
+            || is_software_cursor_hidden(input.state),
+        client_dmabuf_tappable,
+    });
+    if matches!(mode, OutputCaptureScanoutMode::CompositeRequired) {
+        blockers.push(opaque_blocker(
+            OverlayBlockerKind::CaptureInProgress,
+            input.caps.output_rect(),
+        ));
+    }
 }
 
 const fn opaque_blocker(kind: OverlayBlockerKind, rect: Rect) -> OverlayBlocker {
@@ -485,6 +557,23 @@ fn classify_surface_scanout_color(
     let range_limited = matches!(color_repr.range, SurfaceColorRange::Limited);
     let has_override = window_has_hdr_scanout_override(input, win_id, color_desc.as_ref());
     (transfer, primaries, range_limited, has_override)
+}
+
+pub(super) fn surface_tap_color_metadata(
+    wl_surface: &WlSurface,
+) -> (ScanoutTransfer, ScanoutPrimaries, bool, Option<f32>) {
+    let color_desc = surface_color_description(wl_surface);
+    let color_repr = surface_color_representation(wl_surface);
+    let (transfer, primaries, max_nits) = match color_desc {
+        Some(desc) => (
+            map_scanout_transfer(desc.transfer),
+            map_scanout_primaries(desc.primaries),
+            desc.declared_max_nits().map(|n| n as f32),
+        ),
+        None => (ScanoutTransfer::Sdr, ScanoutPrimaries::Rec709, None),
+    };
+    let range_limited = matches!(color_repr.range, SurfaceColorRange::Limited);
+    (transfer, primaries, range_limited, max_nits)
 }
 
 const fn map_scanout_transfer(tf: SurfaceTransferFunction) -> ScanoutTransfer {

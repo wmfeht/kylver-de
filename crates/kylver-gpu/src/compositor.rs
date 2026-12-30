@@ -338,12 +338,13 @@ impl SceneCompositor {
     }
 
     pub fn evict_cached_backdrops_for_output(&mut self, output_id: u32) -> usize {
+        let base_id = output_id & !crate::BackdropCacheKey::OFFSCREEN_OUTPUT_BIT;
         let before = self.gpu.cached_bind_groups.len();
         self.gpu.cached_bind_groups.retain(|key, _| {
             !matches!(
                 key,
                 BindGroupKey::SceneTexture(SceneTextureKey::CachedBackdrop(bk))
-                    if bk.output_id == output_id
+                    if bk.base_output_id() == base_id
             )
         });
         self.stats.cached_bind_groups = self.gpu.cached_bind_groups.len();

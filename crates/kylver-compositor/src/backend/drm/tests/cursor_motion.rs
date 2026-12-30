@@ -184,7 +184,22 @@ fn plan_output_cursor_motion_commit_covers_atomic_moves_and_fallbacks() {
         PointerMotionCommitPlan::NoOp
     );
 
-    let fallback_mutations: [fn(&mut OutputCursorMotionSnapshot); 9] = [
+    assert_eq!(
+        plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+            vblank_pending: true,
+            ..base
+        }),
+        PointerMotionCommitPlan::DeferCursorPlaneMove
+    );
+    assert_eq!(
+        plan_output_cursor_motion_commit(OutputCursorMotionSnapshot {
+            already_needs_redraw: true,
+            ..base
+        }),
+        PointerMotionCommitPlan::NoOp
+    );
+
+    let fallback_mutations: [fn(&mut OutputCursorMotionSnapshot); 7] = [
         |s| s.current_atomic = Some((test_fb_handle(202), (320, 180), (4, 6), Transform::Normal)),
         |s| s.current_atomic = Some((test_fb_handle(201), (320, 180), (4, 6), Transform::_90)),
         |s| s.is_hw_cursor_active = false,
@@ -192,8 +207,6 @@ fn plan_output_cursor_motion_commit_covers_atomic_moves_and_fallbacks() {
         |s| s.tracker.plane_attached = false,
         |s| s.needs_modeset_or_first_frame = true,
         |s| s.atomic_cursor_move_supported = false,
-        |s| s.vblank_pending = true,
-        |s| s.already_needs_redraw = true,
     ];
     for (idx, mutate) in fallback_mutations.into_iter().enumerate() {
         let mut snap = base;
@@ -400,4 +413,145 @@ fn submit_drm_cursor_plane_move_uses_nonblock_only_and_handles_ebusy_and_errors(
         ),
         (false, false)
     );
+}
+
+#[test]
+fn set_cursor_status_dedupes_named_icons_and_preserves_surface_updates() {
+    use kylver_core::Size;
+    use smithay::{
+        input::pointer::{CursorIcon, CursorImageStatus},
+        reexports::wayland_server::Display,
+    };
+
+    let display: Display<crate::state::KylverState> = Display::new().expect("create Display");
+    let mut state = crate::state::KylverState::new(
+        display.handle(),
+        "kylver-cursor-dedupe-test".to_owned(),
+        Size::new(1920, 1080),
+        false,
+        None,
+        None,
+        None,
+    )
+    .expect("create KylverState");
+
+    assert!(state.set_cursor_status(CursorImageStatus::Named(CursorIcon::Text)));
+    assert!(!state.set_cursor_status(CursorImageStatus::Named(CursorIcon::Text)));
+    assert!(state.set_cursor_status(CursorImageStatus::Named(CursorIcon::Pointer)));
+    assert!(state.set_cursor_status(CursorImageStatus::Hidden));
+    assert!(!state.set_cursor_status(CursorImageStatus::Hidden));
+}
+
+#[test]
+fn inspect_and_read_shm_cursor_surface_supports_argb_and_rejects_mismatched_scale() {
+    use std::{
+        io::{Seek as _, SeekFrom, Write as _},
+        sync::Mutex,
+    };
+
+    use kylver_core::Size;
+    use smithay::{
+        input::pointer::{CursorImageAttributes, CursorImageSurfaceData},
+        reexports::wayland_server::Display,
+        wayland::compositor::with_states,
+    };
+
+    use crate::backend::scene::{inspect_shm_cursor_surface, read_shm_cursor_argb8888_premul};
+
+    let mut display: Display<crate::state::KylverState> = Display::new().expect("create Display");
+    let mut state = crate::state::KylverState::new(
+        display.handle(),
+        "kylver-shm-cursor-test".to_owned(),
+        Size::new(1920, 1080),
+        true,
+        None,
+        None,
+        None,
+    )
+    .expect("create KylverState");
+
+    let mut client = ConnectedTestClient::connect(&mut display, &mut state);
+    let (mut file, _pool, buf) = client.create_shm_buffer(c"shm-cursor");
+    let mut raw_pixels = vec![0_u8; 64 * 64 * 4];
+    for px in raw_pixels.as_chunks_mut::<4>().0 {
+        *px = [10, 20, 30, 128];
+    }
+    file.seek(SeekFrom::Start(0)).expect("seek");
+    file.write_all(&raw_pixels).expect("write");
+    file.flush().expect("flush");
+    let (_surf, _xdg, _tl) = client.create_mapped_toplevel(&buf, "cursor-test");
+    client.pump(&mut display, &mut state);
+
+    let srv_surf = state
+        .windows
+        .values()
+        .next()
+        .and_then(|win| win.wl_surface())
+        .expect("server surface");
+    with_states(&srv_surf, |states| {
+        states
+            .data_map
+            .insert_if_missing(|| Mutex::new(CursorImageAttributes::default()));
+        states
+            .data_map
+            .get::<CursorImageSurfaceData>()
+            .expect("CursorImageSurfaceData")
+            .lock()
+            .expect("lock hotspot")
+            .hotspot = (4, 6).into();
+    });
+
+    let key_1x = inspect_shm_cursor_surface(&srv_surf, 120).expect("1x SHM cursor key");
+    assert_eq!(
+        (
+            key_1x.width,
+            key_1x.height,
+            key_1x.hotspot,
+            key_1x.scale_factor
+        ),
+        (64, 64, (4, 6), 1)
+    );
+    let key_2x = inspect_shm_cursor_surface(&srv_surf, 240).expect("2x integer upscale key");
+    assert_eq!(key_2x.scale_factor, 2);
+    assert!(inspect_shm_cursor_surface(&srv_surf, 180).is_none());
+
+    let (w, h, pixels) = read_shm_cursor_argb8888_premul(&srv_surf).expect("read shm cursor");
+    assert_eq!((w, h, pixels.len()), (64, 64, 64 * 64 * 4));
+    assert_eq!(&pixels[0..4], &[10, 20, 30, 128]);
+}
+
+#[test]
+fn non_motion_client_input_skips_spurious_compositor_redraw_when_idle() {
+    use crate::backend::drm::cursor_plan::should_skip_non_motion_input_redraw;
+
+    let base = PointerMotionCommitContext {
+        is_pointer_motion: false,
+        cursor_owner_output_changed: true,
+        ..base_pointer_motion_context()
+    };
+    assert!(should_skip_non_motion_input_redraw(true, base, false));
+    assert!(!should_skip_non_motion_input_redraw(false, base, false));
+    assert!(!should_skip_non_motion_input_redraw(true, base, true));
+
+    let mutations: [fn(&mut PointerMotionCommitContext); 11] = [
+        |c| c.is_pointer_motion = true,
+        |c| c.woke_dpms = true,
+        |c| c.ssd_hover_changed = true,
+        |c| c.active_grab = true,
+        |c| c.overview_active = true,
+        |c| c.dnd_active = true,
+        |c| c.pointer_constraint_active = true,
+        |c| c.state_needs_redraw = true,
+        |c| c.focused_window_changed = true,
+        |c| c.focused_output_changed = true,
+        |c| c.vt_switch_pending = true,
+    ];
+    for (idx, mutate) in mutations.into_iter().enumerate() {
+        let mut case = base;
+        mutate(&mut case);
+        assert!(
+            !should_skip_non_motion_input_redraw(true, case, false),
+            "case {idx} must still trigger compositor redraw"
+        );
+    }
 }

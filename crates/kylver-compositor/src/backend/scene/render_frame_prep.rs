@@ -145,7 +145,7 @@ impl StageBSceneHost {
     }
 
     fn prune_live_windows_scratch(&mut self, state: &KylverState) {
-        let mut live_ids = std::mem::take(&mut self.live_ids_scratch);
+        let mut live_ids = std::mem::take(&mut self.backdrop_prune_scratch.live_ids);
         live_ids.clear();
         live_ids.extend(
             state
@@ -156,8 +156,8 @@ impl StageBSceneHost {
                 .chain(state.core.stashed_window_order().iter().copied()),
         );
         self.prune_closed_windows(&live_ids);
-        live_ids.clear();
-        self.live_ids_scratch = live_ids;
+        self.backdrop_prune_scratch.live_ids = live_ids;
+        self.backdrop_prune_scratch.live_ids_fresh = true;
     }
 
     pub(super) fn sync_window_ssd_spec_entry(
@@ -271,42 +271,39 @@ impl StageBSceneHost {
         ordered_windows: &[OrderedVisibleWindow],
         options: StageBRenderOptions,
     ) {
-        if options.only_window.is_some() || options.exclude_capture_ui {
+        if options.only_window.is_some() {
             return;
         }
-        let mut active_keys: HashSet<BackdropCacheKey> = panel_specs
-            .iter()
-            .flat_map(|p| {
-                p.blur_regions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, br)| panel_needs_backdrop(br))
-                    .map(move |(idx, _)| {
-                        BackdropCacheKey::with_region(output_id_raw, p.panel_id.0, idx as u32)
-                    })
-            })
-            .collect();
-        for win in ordered_windows {
-            if win.floating
-                && !win.in_overview
-                && win.transparency.blur_enabled
-                && win.transparency.blur_px > 0
-            {
-                active_keys.insert(BackdropCacheKey::with_region(
-                    output_id_raw,
-                    super::types::window_backdrop_panel_id(win.id),
-                    0,
-                ));
-            }
-        }
+        let mut active_keys = std::mem::take(&mut self.backdrop_prune_scratch.active_keys);
+        fill_active_backdrop_keys(
+            &mut active_keys,
+            output_id_raw,
+            panel_specs,
+            ordered_windows,
+        );
+        let offscreen_output_id =
+            output_id_raw | super::render_backdrop::OFFSCREEN_BACKDROP_OUTPUT_BIT;
         let evicted = self.backdrop_blur.retain_cached_panels(|key| {
-            key.output_id != output_id_raw || active_keys.contains(&key)
+            let applies = if options.exclude_capture_ui {
+                key.output_id == offscreen_output_id
+            } else {
+                key.base_output_id() == output_id_raw
+            };
+            if !applies {
+                return true;
+            }
+            let scanout_key =
+                BackdropCacheKey::with_region(output_id_raw, key.panel_id, key.region_index);
+            active_keys.contains(&scanout_key)
         });
         for key in evicted {
             let _ = self
                 .compositor
                 .evict_texture(kylver_gpu::SceneTextureKey::CachedBackdrop(key));
         }
+        self.backdrop_prune_scratch.active_keys = active_keys;
+        self.backdrop_prune_scratch.active_keys_output =
+            (!options.exclude_capture_ui).then_some(output_id_raw);
     }
 
     fn collect_active_fades(
@@ -536,7 +533,7 @@ impl StageBSceneHost {
             spec,
             is_offscreen_capture || options.exclude_capture_ui,
         );
-        self.begin_frame_scene_prep(state, hdr_ctx.blur_color_target());
+        self.begin_frame_scene_prep(state, &hdr_ctx, spec.target_encoding);
 
         let dirty_panels_encoded =
             self.sync_and_encode_shell_panels(state, panel_host, &mut encoder)?;
@@ -583,11 +580,23 @@ impl StageBSceneHost {
     fn begin_frame_scene_prep(
         &mut self,
         state: &KylverState,
-        blur_color_target: kylver_gpu::BlurColorTarget,
+        hdr_ctx: &OutputHdrFrameState,
+        target_encoding: kylver_gpu::OutputTargetEncoding,
     ) {
         self.compositor.begin_frame();
         self.backdrop_blur.begin_frame();
-        self.backdrop_blur.set_color_target(blur_color_target);
+        self.backdrop_blur
+            .set_color_target(hdr_ctx.blur_color_target());
+        if !hdr_ctx.uses_hdr_scene {
+            if let Some(pass) = self.hdr_output_pass.as_mut() {
+                pass.tick_source_bind_group_gc();
+            }
+            if !hdr_ctx.is_offscreen_capture
+                && target_encoding != kylver_gpu::OutputTargetEncoding::SdrDirectBypass
+            {
+                self.evict_output_hdr_lut(hdr_ctx.output_id.0);
+            }
+        }
         self.prune_live_windows_scratch(state);
     }
 
@@ -893,5 +902,36 @@ fn upload_compiled_icc_profile(
     };
     if let Err(err) = result {
         tracing::warn!(%err, "failed to upload client ICC profile to GPU cache");
+    }
+}
+
+fn fill_active_backdrop_keys(
+    active_keys: &mut HashSet<BackdropCacheKey>,
+    output_id_raw: u32,
+    panel_specs: &[PanelDrawSpec],
+    ordered_windows: &[OrderedVisibleWindow],
+) {
+    active_keys.clear();
+    active_keys.extend(panel_specs.iter().flat_map(|p| {
+        p.blur_regions
+            .iter()
+            .enumerate()
+            .filter(|(_, br)| panel_needs_backdrop(br))
+            .map(move |(idx, _)| {
+                BackdropCacheKey::with_region(output_id_raw, p.panel_id.0, idx as u32)
+            })
+    }));
+    for win in ordered_windows {
+        if win.floating
+            && !win.in_overview
+            && win.transparency.blur_enabled
+            && win.transparency.blur_px > 0
+        {
+            active_keys.insert(BackdropCacheKey::with_region(
+                output_id_raw,
+                super::types::window_backdrop_panel_id(win.id),
+                0,
+            ));
+        }
     }
 }

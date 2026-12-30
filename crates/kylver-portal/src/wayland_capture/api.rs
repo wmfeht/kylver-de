@@ -132,11 +132,34 @@ pub struct CapturedFrame {
 }
 
 #[derive(Debug)]
+pub struct SlotCapturedFrame {
+    pub session_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub format: PixelFormat,
+    pub pool_generation: u64,
+    pub slot_id: u64,
+    pub transform: wl_output::Transform,
+    pub damage: Vec<DamageRect>,
+    pub presentation_time_ns: Option<u64>,
+    pub cursor: Option<CursorState>,
+}
+
+#[derive(Debug)]
 pub enum CaptureSessionEvent {
     ConstraintsChanged(SessionConstraints),
     FrameReady(CapturedFrame),
+    SlotFrameReady(SlotCapturedFrame),
+    SlotReturnedUnused {
+        pool_generation: u64,
+        slot_id: u64,
+        retry_lease: bool,
+    },
     CursorUpdated(CursorState),
-    Stopped { reason: StopReason },
+    Stopped {
+        reason: StopReason,
+    },
 }
 
 #[derive(Debug)]
@@ -146,6 +169,7 @@ pub enum CaptureSessionCommand {
         target: CaptureTarget,
         cursor_mode: CursorMode,
         start_paused: bool,
+        external_buffers: bool,
         event_tx: mpsc::UnboundedSender<CaptureSessionEvent>,
     },
     Pause {
@@ -159,9 +183,26 @@ pub enum CaptureSessionCommand {
         pool_generation: u64,
         slot_index: usize,
     },
+    RegisterBuffer {
+        session_id: u64,
+        pool_generation: u64,
+        slot_id: u64,
+        buffer: crate::pw_stream::PwBufferExport,
+    },
+    UnregisterBuffer {
+        session_id: u64,
+        pool_generation: u64,
+        slot_id: u64,
+    },
+    OfferSlot {
+        session_id: u64,
+        pool_generation: u64,
+        slot_id: u64,
+    },
     UpdateFormat {
         session_id: u64,
         format: NegotiatedFormat,
+        min_frame_interval: Option<Duration>,
     },
     Stop {
         session_id: u64,

@@ -7,6 +7,7 @@ pub struct DirectScanoutStats {
     pub total_frames: u64,
     pub scanout_frames: u64,
     pub multi_plane_overlay_frames: u64,
+    pub capture_tapped_frames: u64,
     pub composite_frames: u64,
     pub last_decision: Option<DirectScanoutDecision>,
     last_was_multi_plane: bool,
@@ -19,6 +20,7 @@ impl DirectScanoutStats {
             total_frames: 0,
             scanout_frames: 0,
             multi_plane_overlay_frames: 0,
+            capture_tapped_frames: 0,
             composite_frames: 0,
             last_decision: None,
             last_was_multi_plane: false,
@@ -34,6 +36,10 @@ impl DirectScanoutStats {
         }
         self.last_decision = Some(decision);
         self.last_was_multi_plane = false;
+    }
+
+    pub fn record_capture_tap(&mut self) {
+        self.capture_tapped_frames = self.capture_tapped_frames.saturating_add(1);
     }
 
     pub fn record_multi_plane(&mut self, decision: &MultiPlaneScanoutDecision) {
@@ -86,6 +92,7 @@ impl DirectScanoutStats {
         self.total_frames = 0;
         self.scanout_frames = 0;
         self.multi_plane_overlay_frames = 0;
+        self.capture_tapped_frames = 0;
         self.composite_frames = 0;
         self.last_decision = None;
         self.last_was_multi_plane = false;

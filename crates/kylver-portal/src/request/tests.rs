@@ -188,8 +188,9 @@ fn dbus_interfaces_expose_request_and_session_contracts() {
         "missing Close in Session XML: {sess_xml}"
     );
     assert!(
-        sess_xml.contains("Closed"),
-        "missing Closed signal in Session XML: {sess_xml}"
+        sess_xml.contains("<signal name=\"Closed\">\n  </signal>")
+            || sess_xml.contains("<signal name=\"Closed\"/>"),
+        "Session.Closed signal must have empty signature (): {sess_xml}"
     );
     assert!(
         sess_xml.contains("name=\"version\" type=\"u\" access=\"read\""),

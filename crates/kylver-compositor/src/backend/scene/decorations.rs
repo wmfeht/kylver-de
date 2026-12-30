@@ -727,6 +727,7 @@ impl StageBSceneHost {
             win_id,
             WindowDecorationPlan {
                 client_radii: compiled.client_radii,
+                underlay_hole_inset: compiled.underlay_hole_inset,
                 underlay,
                 overlay,
                 label,

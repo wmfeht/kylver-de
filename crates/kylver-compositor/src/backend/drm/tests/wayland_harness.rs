@@ -24,6 +24,7 @@ use smithay::reexports::{
             image_capture_source::v1::client::{
                 ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
                 ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+                ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1,
             },
             image_copy_capture::v1::client::{
                 ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1},
@@ -150,6 +151,7 @@ pub(super) struct WaylandTestClient {
     dmabuf: Option<ZwpLinuxDmabufV1>,
     wm_dialog: Option<XdgWmDialogV1>,
     toplevel_source_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
+    output_source_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
     copy_mgr: Option<ExtImageCopyCaptureManagerV1>,
     pub(super) shell_manager: Option<KylverShellManagerV1>,
     pub(super) outputs: HashMap<String, WlOutput>,
@@ -172,6 +174,7 @@ wayland_client::delegate_noop!(WaylandTestClient: ignore ZwpLinuxBufferParamsV1)
 wayland_client::delegate_noop!(WaylandTestClient: ignore KylverShellManagerV1);
 wayland_client::delegate_noop!(WaylandTestClient: ignore KylverShellPanelV1);
 wayland_client::delegate_noop!(WaylandTestClient: ignore ExtForeignToplevelImageCaptureSourceManagerV1);
+wayland_client::delegate_noop!(WaylandTestClient: ignore ExtOutputImageCaptureSourceManagerV1);
 wayland_client::delegate_noop!(WaylandTestClient: ignore ExtImageCaptureSourceV1);
 wayland_client::delegate_noop!(WaylandTestClient: ignore ExtImageCopyCaptureManagerV1);
 wayland_client::delegate_noop!(WaylandTestClient: ignore ExtImageCopyCaptureSessionV1);
@@ -304,6 +307,9 @@ impl ConnectedTestClient {
             }
             "ext_foreign_toplevel_image_capture_source_manager_v1" => {
                 state.toplevel_source_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+            }
+            "ext_output_image_capture_source_manager_v1" => {
+                state.output_source_mgr = Some(reg.bind(name, version.min(1), qh, ()));
             }
             "ext_image_copy_capture_manager_v1" => {
                 state.copy_mgr = Some(reg.bind(name, version.min(1), qh, ()));
@@ -446,6 +452,30 @@ impl ConnectedTestClient {
             .clone()
             .expect("toplevel_source_mgr")
             .create_source(handle, &self.qh, ());
+        let sess = self
+            .state
+            .copy_mgr
+            .clone()
+            .expect("copy_mgr")
+            .create_session(
+                &src,
+                ext_image_copy_capture_manager_v1::Options::empty(),
+                &self.qh,
+                (),
+            );
+        (src, sess)
+    }
+
+    pub(super) fn create_output_capture_session(
+        &self,
+    ) -> (ExtImageCaptureSourceV1, ExtImageCopyCaptureSessionV1) {
+        let output = self.state.outputs.values().next().expect("bound wl_output");
+        let src = self
+            .state
+            .output_source_mgr
+            .clone()
+            .expect("output_source_mgr")
+            .create_source(output, &self.qh, ());
         let sess = self
             .state
             .copy_mgr

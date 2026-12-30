@@ -8,10 +8,17 @@ use smithay::{
         drm_syncobj::{DrmSyncPoint, DrmSyncobjCachedState},
     },
 };
-use std::{os::fd::AsFd, sync::Mutex};
+use std::{
+    io,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    sync::Mutex,
+};
 use tracing::warn;
 
-trait ReleasePoint {
+use super::{PendingReleaseSync, PendingReleaseSyncQueue};
+use smithay::reexports::calloop::LoopHandle;
+
+trait ReleasePoint: Send + 'static {
     fn signal_point(&self) -> Result<(), String>;
 }
 
@@ -39,6 +46,10 @@ impl<P: ReleasePoint> OnceReleaseGuard<P> {
         self.0.is_some()
     }
 
+    const fn take(&mut self) -> Option<P> {
+        self.0.take()
+    }
+
     fn signal_now(&mut self) -> bool {
         let Some(point) = self.0.take() else {
             return false;
@@ -59,27 +70,136 @@ impl<P: ReleasePoint> Drop for OnceReleaseGuard<P> {
     }
 }
 
+fn defer_release_in_calloop<P, D, H>(
+    guard: &mut OnceReleaseGuard<P>,
+    capture_fence: &mut Option<OwnedFd>,
+    loop_handle: &LoopHandle<'static, D>,
+    pending_release_syncs: &mut PendingReleaseSyncQueue,
+    held: H,
+) where
+    P: ReleasePoint,
+    D: 'static,
+    H: Send + 'static,
+{
+    let Some(fence) = capture_fence.take() else {
+        let _ = guard.signal_now();
+        drop(held);
+        return;
+    };
+    if matches!(poll_fd_ready(fence.as_fd(), Some(0)), Ok(true)) {
+        let _ = guard.signal_now();
+        drop(held);
+        return;
+    }
+    let point = guard.take();
+    let pending = PendingReleaseSync::with_callback(fence, move || {
+        if let Some(point) = point
+            && let Err(err) = point.signal_point()
+        {
+            warn!(
+                error = %err,
+                "failed to signal deferred direct-scanout explicit-sync release point"
+            );
+        }
+        drop(held);
+        Ok(())
+    });
+    if let Err(err) = loop_handle.insert_source(pending, |(), &mut (), _| Ok(())) {
+        warn!(
+            error = %err.error,
+            "failed to register direct-scanout capture release fence in calloop; queueing poll fallback"
+        );
+        pending_release_syncs.push(err.inserted);
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct DirectScanoutRelease(OnceReleaseGuard<DrmSyncPoint>);
+pub struct DirectScanoutRelease {
+    guard: OnceReleaseGuard<DrmSyncPoint>,
+    capture_fence: Option<OwnedFd>,
+}
 
 impl DirectScanoutRelease {
     #[must_use]
     pub const fn new(point: Option<DrmSyncPoint>) -> Self {
-        Self(OnceReleaseGuard::new(point))
+        Self {
+            guard: OnceReleaseGuard::new(point),
+            capture_fence: None,
+        }
     }
 
     #[must_use]
     pub const fn none() -> Self {
-        Self(OnceReleaseGuard::new(None))
+        Self {
+            guard: OnceReleaseGuard::new(None),
+            capture_fence: None,
+        }
     }
 
     #[must_use]
     pub const fn is_armed(&self) -> bool {
-        self.0.is_armed()
+        self.guard.is_armed()
+    }
+
+    #[must_use]
+    pub const fn has_capture_fence(&self) -> bool {
+        self.capture_fence.is_some()
     }
 
     pub fn signal_now(&mut self) -> bool {
-        self.0.signal_now()
+        self.capture_fence = None;
+        self.guard.signal_now()
+    }
+
+    pub fn attach_capture_fence(&mut self, fence: OwnedFd) -> io::Result<()> {
+        self.attach_capture_fence_with_merge(fence, super::merge_sync_files)
+    }
+
+    fn attach_capture_fence_with_merge(
+        &mut self,
+        fence: OwnedFd,
+        merge: impl FnOnce(BorrowedFd<'_>, BorrowedFd<'_>) -> io::Result<OwnedFd>,
+    ) -> io::Result<()> {
+        if matches!(poll_fd_ready(fence.as_fd(), Some(0)), Ok(true)) {
+            return Ok(());
+        }
+        let Some(existing) = self.capture_fence.take() else {
+            self.capture_fence = Some(fence);
+            return Ok(());
+        };
+        if matches!(poll_fd_ready(existing.as_fd(), Some(0)), Ok(true)) {
+            self.capture_fence = Some(fence);
+            return Ok(());
+        }
+        match merge(existing.as_fd(), fence.as_fd()) {
+            Ok(merged) => {
+                self.capture_fence = Some(merged);
+                Ok(())
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "SYNC_IOC_MERGE failed for direct-scanout capture fence; preserving existing unsignaled fence"
+                );
+                self.capture_fence = Some(existing);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn retire_deferred<D: 'static, H: Send + 'static>(
+        &mut self,
+        loop_handle: &LoopHandle<'static, D>,
+        pending_release_syncs: &mut PendingReleaseSyncQueue,
+        held: H,
+    ) {
+        defer_release_in_calloop(
+            &mut self.guard,
+            &mut self.capture_fence,
+            loop_handle,
+            pending_release_syncs,
+            held,
+        );
     }
 }
 
@@ -500,5 +620,105 @@ mod tests {
             assert!(vblank_retired.is_armed());
         }
         assert_eq!(drop_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn direct_scanout_release_merges_unsignaled_capture_fences_and_skips_signaled() {
+        use std::{io::Write, os::unix::net::UnixStream};
+
+        let mut release = DirectScanoutRelease::none();
+        let (sig_read, mut sig_write) = UnixStream::pair().expect("pair");
+        sig_write.write_all(&[1]).expect("signal");
+        release
+            .attach_capture_fence_with_merge(sig_read.into(), |_, _| {
+                panic!("must not merge signaled fence")
+            })
+            .expect("skip signaled");
+        assert!(!release.has_capture_fence());
+
+        let (r1, _w1) = UnixStream::pair().expect("pair 1");
+        let (r2, _w2) = UnixStream::pair().expect("pair 2");
+        let (merged_r, _merged_w) = UnixStream::pair().expect("merged pair");
+        let mut merge_calls = 0usize;
+
+        release
+            .attach_capture_fence_with_merge(r1.into(), |_, _| {
+                panic!("first fence should be stored directly")
+            })
+            .expect("attach first");
+        assert!(release.has_capture_fence());
+
+        release
+            .attach_capture_fence_with_merge(r2.into(), |_, _| {
+                merge_calls += 1;
+                Ok(merged_r.into())
+            })
+            .expect("merge second");
+        assert_eq!(merge_calls, 1);
+        assert!(release.has_capture_fence());
+
+        let (r3, _w3) = UnixStream::pair().expect("pair 3");
+        let err = release.attach_capture_fence_with_merge(r3.into(), |_, _| {
+            Err(io::Error::other("merge failed"))
+        });
+        assert!(err.is_err());
+        assert!(release.has_capture_fence());
+    }
+
+    #[test]
+    fn deferred_release_holds_point_and_buffer_until_capture_fence_signals() {
+        use std::{
+            io::Write,
+            os::unix::net::UnixStream,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+
+        struct HeldFlag(Arc<AtomicBool>);
+        impl Drop for HeldFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let mut event_loop =
+            smithay::reexports::calloop::EventLoop::<()>::try_new().expect("EventLoop");
+        let handle = event_loop.handle();
+        let mut queue = PendingReleaseSyncQueue::new();
+
+        let (read_sock, mut write_sock) = UnixStream::pair().expect("pair");
+        let signaled = Arc::new(AtomicUsize::new(0));
+        let held_dropped = Arc::new(AtomicBool::new(false));
+        let mut guard = OnceReleaseGuard::new(Some(CountingPoint(Arc::clone(&signaled))));
+        let mut capture_fence = Some(OwnedFd::from(read_sock));
+
+        defer_release_in_calloop(
+            &mut guard,
+            &mut capture_fence,
+            &handle,
+            &mut queue,
+            HeldFlag(Arc::clone(&held_dropped)),
+        );
+        assert!(!guard.is_armed());
+        assert!(capture_fence.is_none());
+        assert_eq!(signaled.load(Ordering::SeqCst), 0);
+        assert!(!held_dropped.load(Ordering::SeqCst));
+
+        event_loop
+            .dispatch(Some(Duration::ZERO), &mut ())
+            .expect("dispatch unsignaled");
+        assert_eq!(signaled.load(Ordering::SeqCst), 0);
+        assert!(!held_dropped.load(Ordering::SeqCst));
+
+        write_sock.write_all(&[1]).expect("signal capture fence");
+        event_loop
+            .dispatch(Some(Duration::from_millis(50)), &mut ())
+            .expect("dispatch signaled");
+        assert_eq!(signaled.load(Ordering::SeqCst), 1);
+        assert!(held_dropped.load(Ordering::SeqCst));
+        assert!(queue.is_empty());
     }
 }

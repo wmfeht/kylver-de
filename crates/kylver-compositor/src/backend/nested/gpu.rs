@@ -2,7 +2,7 @@
 
 use super::{NestedInputAdapter, SurfaceRecoveryState, surface::NestedSurfaceHost};
 use crate::{
-    backend::scene::{PooledRenderTarget, StageBSceneHost},
+    backend::scene::{HdrSceneRing, StageBSceneHost},
     state::KylverState,
 };
 use anyhow::Context;
@@ -68,7 +68,17 @@ fn find_render_node_in_dir(dir: &Path, predicate: impl Fn(u64) -> bool) -> Optio
 pub(super) fn sync_vulkan_protocols(state: &mut KylverState, ctx: &VulkanHostContext) -> bool {
     let render_node = probe_nested_drm_render_node(ctx);
     let render_node_rdev = render_node.as_ref().map(|(_, rdev)| *rdev);
-    state.init_dmabuf_from_vulkan(ctx.drm_format_modifiers(), None, render_node_rdev)
+    let capture_modifiers = if ctx.capabilities().supports_dmabuf_export {
+        ctx.capture_format_modifiers()
+    } else {
+        &[]
+    };
+    state.init_dmabuf_from_vulkan_with_capture(
+        ctx.drm_format_modifiers(),
+        capture_modifiers,
+        None,
+        render_node_rdev,
+    )
 }
 
 pub(super) fn sync_nested_window_dimensions(
@@ -97,7 +107,7 @@ pub(super) fn sync_nested_window_dimensions(
 pub(super) struct Graphics {
     pub(super) surface_host: NestedSurfaceHost,
     pub(super) scene: StageBSceneHost,
-    pub(super) hdr_scene_target: Option<PooledRenderTarget>,
+    pub(super) hdr_scene_target: Option<HdrSceneRing>,
     pub(super) panel_host: MemfdPanelHost,
     pub(super) recovery: SurfaceRecoveryState,
 }

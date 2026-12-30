@@ -261,12 +261,13 @@ impl DmabufHandler for KylverState {
             u64::from(fmt.modifier),
             &self.render_sampleable_formats,
             &self.allowed_secondary_scanout_formats,
-        );
+        ) || self
+            .capture_dmabuf_format_allowed_for_import(fmt.code as u32, u64::from(fmt.modifier));
         if !allowed {
             debug!(
                 fourcc = format_args!("{:#010x}", fmt.code as u32),
                 modifier = format_args!("{:#x}", u64::from(fmt.modifier)),
-                "rejecting dmabuf import outside R sampleable and active D scanout formats"
+                "rejecting dmabuf import outside R sampleable, active D scanout, and capture formats"
             );
             notifier.failed();
             return;

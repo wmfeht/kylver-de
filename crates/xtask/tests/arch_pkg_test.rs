@@ -356,6 +356,20 @@ fn canonical_pkgbuild_srcinfo_and_install_scriptlet_have_exact_parity_and_valid_
             "REQUIRED_ARCH_DEPENDS entry `{dep}` missing from packaging/arch/.SRCINFO"
         );
     }
+    assert!(srcinfo["depends"].iter().any(|entry| entry == "ffmpeg"));
+    assert!(srcinfo["makedepends"].iter().any(|entry| entry == "ffmpeg"));
+    assert!(
+        !srcinfo["optdepends"]
+            .iter()
+            .any(|entry| entry.starts_with("ffmpeg:"))
+    );
+    assert!(
+        srcinfo["provides"]
+            .iter()
+            .any(|entry| entry == "kylver-recorder")
+    );
+    assert!(actual_pkgbuild.contains("export KYLVER_RECORDER_REQUIRE_LIBAV=1"));
+    assert!(actual_pkgbuild.contains("-p kylver-recorder"));
     assert_eq!(srcinfo["backup"], vec![ARCH_PAM_BACKUP_PATH.to_owned()]);
     assert_eq!(srcinfo["install"], vec![ARCH_INSTALL_SCRIPTLET.to_owned()]);
 

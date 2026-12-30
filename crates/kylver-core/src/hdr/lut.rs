@@ -278,6 +278,102 @@ impl CubeLut {
     }
 
     #[must_use]
+    pub fn sample(&self, rgb: [f32; 3], tetrahedral: bool) -> [f32; 3] {
+        let u1 = self.apply_shaper_domain(rgb);
+        if tetrahedral {
+            self.sample_tetrahedral(u1)
+        } else {
+            self.sample_trilinear(u1)
+        }
+    }
+
+    fn apply_shaper_domain(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let dmin = self.domain_min;
+        let dspan = self.domain_span();
+        let norm = [
+            clamp01_finite((rgb[0] - dmin[0]) / dspan[0].max(1e-6)),
+            clamp01_finite((rgb[1] - dmin[1]) / dspan[1].max(1e-6)),
+            clamp01_finite((rgb[2] - dmin[2]) / dspan[2].max(1e-6)),
+        ];
+        if self.shaper_1d.len() <= 1 {
+            return norm;
+        }
+        let max_idx = self.shaper_1d.len() - 1;
+        let sample_ch = |v: f32, ch: usize| {
+            let p = v * (max_idx as f32);
+            let i0 = (p.floor() as usize).min(max_idx);
+            let i1 = (i0 + 1).min(max_idx);
+            let f = p - (i0 as f32);
+            let a = self.shaper_1d[i0][ch];
+            let b = self.shaper_1d[i1][ch];
+            clamp01_finite(a + f * (b - a))
+        };
+        [
+            sample_ch(norm[0], 0),
+            sample_ch(norm[1], 1),
+            sample_ch(norm[2], 2),
+        ]
+    }
+
+    fn lut_texel(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
+        self.entry_3d(r, g, b).unwrap_or([0.0; 3])
+    }
+
+    fn sample_trilinear(&self, u1: [f32; 3]) -> [f32; 3] {
+        let max_idx = self.lut_3d_size.saturating_sub(1);
+        if max_idx == 0 {
+            return self.lut_texel(0, 0, 0);
+        }
+        let [(r0, r1, fr), (g0, g1, fg), (b0, b1, fb)] = lut_lattice_coords(u1, max_idx);
+        let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| {
+            [
+                a[0] + t * (b[0] - a[0]),
+                a[1] + t * (b[1] - a[1]),
+                a[2] + t * (b[2] - a[2]),
+            ]
+        };
+        let c00 = lerp3(self.lut_texel(r0, g0, b0), self.lut_texel(r1, g0, b0), fr);
+        let c10 = lerp3(self.lut_texel(r0, g1, b0), self.lut_texel(r1, g1, b0), fr);
+        let c01 = lerp3(self.lut_texel(r0, g0, b1), self.lut_texel(r1, g0, b1), fr);
+        let c11 = lerp3(self.lut_texel(r0, g1, b1), self.lut_texel(r1, g1, b1), fr);
+        lerp3(lerp3(c00, c10, fg), lerp3(c01, c11, fg), fb)
+    }
+
+    fn sample_tetrahedral(&self, u1: [f32; 3]) -> [f32; 3] {
+        let max_idx = self.lut_3d_size.saturating_sub(1);
+        if max_idx == 0 {
+            return self.lut_texel(0, 0, 0);
+        }
+        let [(r0, r1, fr), (g0, g1, fg), (b0, b1, fb)] = lut_lattice_coords(u1, max_idx);
+        let lo = [r0, g0, b0];
+        let hi = [r1, g1, b1];
+        let mut order = [(0_usize, fr), (1, fg), (2, fb)];
+        if order[0].1 < order[1].1 {
+            order.swap(0, 1);
+        }
+        if order[1].1 < order[2].1 {
+            order.swap(1, 2);
+        }
+        if order[0].1 < order[1].1 {
+            order.swap(0, 1);
+        }
+        let mut i1 = lo;
+        i1[order[0].0] = hi[order[0].0];
+        let mut i2 = i1;
+        i2[order[1].0] = hi[order[1].0];
+        let c000 = self.lut_texel(r0, g0, b0);
+        let p1 = self.lut_texel(i1[0], i1[1], i1[2]);
+        let p2 = self.lut_texel(i2[0], i2[1], i2[2]);
+        let c111 = self.lut_texel(r1, g1, b1);
+        let (w1, w2, w3) = (order[0].1, order[1].1, order[2].1);
+        [
+            c000[0] + w1 * (p1[0] - c000[0]) + w2 * (p2[0] - p1[0]) + w3 * (c111[0] - p2[0]),
+            c000[1] + w1 * (p1[1] - c000[1]) + w2 * (p2[1] - p1[1]) + w3 * (c111[1] - p2[1]),
+            c000[2] + w1 * (p1[2] - c000[2]) + w2 * (p2[2] - p1[2]) + w3 * (c111[2] - p2[2]),
+        ]
+    }
+
+    #[must_use]
     pub fn pack_3d_rgba_f32(&self) -> Vec<[f32; 4]> {
         pack_entries_rgba_f32(&self.data_3d)
     }
@@ -306,6 +402,21 @@ impl CubeLut {
     pub fn pack_shaper_rgba16f_bytes(&self) -> Vec<u8> {
         pack_entries_rgba16f_bytes(&self.shaper_1d)
     }
+}
+
+fn clamp01_finite(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
+fn lut_lattice_coords(u1: [f32; 3], max_idx: usize) -> [(usize, usize, f32); 3] {
+    let scale = max_idx as f32;
+    let axis = |v: f32| {
+        let p = clamp01_finite(v) * scale;
+        let i0 = (p.floor() as usize).min(max_idx);
+        let i1 = (i0 + 1).min(max_idx);
+        (i0, i1, p - (i0 as f32))
+    };
+    [axis(u1[0]), axis(u1[1]), axis(u1[2])]
 }
 
 pub fn parse_cube(input: &str) -> Result<CubeLut, CubeParseError> {
@@ -1394,5 +1505,51 @@ LUT_3D_SIZE 2
             ciede2000_xyz_d65(white, white, [f32::NAN, 203.0, 203.0]),
             0.0
         );
+    }
+
+    #[test]
+    fn sample_identity_and_non_linear_lut_trilinear_and_tetrahedral() {
+        let id = parse_cube(&build_3d_cube(17, "")).expect("identity cube");
+        for rgb in [
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.25, 0.5, 0.75],
+            [0.83, 0.19, 0.41],
+            [0.12, 0.67, 0.34],
+            [0.55, 0.21, 0.91],
+        ] {
+            assert_vec3_close(id.sample(rgb, false), rgb, 1e-5);
+            assert_vec3_close(id.sample(rgb, true), rgb, 1e-5);
+        }
+        assert_vec3_close(id.sample([-0.5, 1.5, 0.5], true), [0.0, 1.0, 0.5], 1e-5);
+        assert_vec3_close(
+            id.sample([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], true),
+            [0.0, 1.0, 0.0],
+            1e-5,
+        );
+        assert_vec3_close(
+            id.sample([f32::NAN, 0.5, f32::NAN], false),
+            [0.0, 0.5, 0.0],
+            1e-5,
+        );
+
+        let text = "\
+LUT_1D_SIZE 3
+0.0 0.0 0.0
+0.25 0.5 0.75
+1.0 1.0 1.0
+LUT_3D_SIZE 2
+0.0 0.0 0.0
+0.5 0.0 0.0
+0.0 0.8 0.0
+0.5 0.8 0.0
+0.0 0.0 1.0
+0.5 0.0 1.0
+0.0 0.8 1.0
+0.5 0.8 1.0
+";
+        let lut = parse_cube_unrestricted(text, CubeOutputBounds::DisplayEncoded).expect("lut");
+        assert_vec3_close(lut.sample([0.5, 0.5, 0.5], false), [0.125, 0.4, 0.75], 1e-5);
+        assert_vec3_close(lut.sample([0.5, 0.5, 0.5], true), [0.125, 0.4, 0.75], 1e-5);
     }
 }

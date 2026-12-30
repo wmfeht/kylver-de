@@ -563,13 +563,34 @@ fn hdr_pq_scanout_partial_damage_lock_frozen_and_gpu_lost_reset() {
         .input_kind,
         INPUT_KIND_DESKTOP_CHROME_SDR
     );
-    drop(slot_hdr);
+    assert_hdr_ring_clear_evicts_bind_groups(&mut host, &mut slot_hdr);
     host.reset_for_gpu_lost(&mut panel_host)
         .expect("reset_for_gpu_lost");
     assert!(host.hdr_output_pass.is_none());
     assert!(host.capture_hdr_target.is_none());
     assert!(host.capture_pq10_target.is_none());
     assert!(host.frozen_hdr_outputs.is_empty());
+}
+
+fn assert_hdr_ring_clear_evicts_bind_groups(
+    host: &mut StageBSceneHost,
+    slot_hdr: &mut Option<crate::backend::scene::HdrSceneRing>,
+) {
+    let ring_gens: Vec<u64> = slot_hdr
+        .as_ref()
+        .expect("hdr ring populated")
+        .slot_generations()
+        .collect();
+    assert!(!ring_gens.is_empty());
+    host.clear_hdr_scene_ring(slot_hdr);
+    assert!(slot_hdr.is_none());
+    let pass = host.hdr_output_pass.as_mut().expect("hdr_output_pass");
+    for gen_id in ring_gens {
+        assert!(
+            !pass.evict_source_bind_group(gen_id),
+            "clear_hdr_scene_ring must have already evicted slot generation {gen_id}"
+        );
+    }
 }
 
 fn spawn_mapped_window_with_subsurface(
@@ -666,5 +687,121 @@ fn compute_scene_hdr_peak_nits_traverses_mapped_window_and_subsurface_without_de
     assert!(
         (hdr_peak - expected).abs() < 1e-3,
         "expected {expected}, got {hdr_peak}"
+    );
+}
+
+#[test]
+fn hdr_scene_ring_rotates_slots_tracks_contents_defined_and_preserves_pins_on_clear() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, _host)) = init_hdr_host_pair() else {
+        return;
+    };
+    let ctx = panel_host.context();
+    let mut ring = super::super::targets::HdrSceneRing::new();
+    let mut next_gen = 1u64;
+
+    let (slot1, alloc1, evicted1) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
+    assert!(alloc1 && evicted1.is_empty());
+    assert_eq!(ring.len(), 1);
+    assert!(slot1.matches(64, 64));
+    assert!(!slot1.has_defined_contents());
+    slot1.mark_contents_defined();
+    assert!(slot1.has_defined_contents());
+    slot1.rollback_contents_defined(false);
+    assert!(!slot1.has_defined_contents());
+    slot1.mark_contents_defined();
+
+    let (slot2, alloc2, _) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
+    assert!(alloc2);
+    assert_eq!(ring.len(), 2);
+    assert_ne!(slot1.slot_key(), slot2.slot_key());
+
+    let (slot3, alloc3, _) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
+    assert!(alloc3);
+    assert_eq!(ring.len(), 3);
+    assert_ne!(slot2.slot_key(), slot3.slot_key());
+
+    // Keep slot1 externally pinned while dropping slot2 so acquire_or_create skips slot1.
+    let slot2_key = slot2.slot_key();
+    drop(slot2);
+    drop(slot3);
+    let (reused, alloc4, _) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
+    assert!(!alloc4);
+    assert_eq!(reused.slot_key(), slot2_key);
+    assert_ne!(reused.slot_key(), slot1.slot_key());
+
+    let (resized, alloc_resized, evicted_on_resize) =
+        ring.acquire_or_create(ctx, &mut next_gen, 96, 48);
+    assert!(alloc_resized);
+    assert_eq!(evicted_on_resize.len(), 3);
+    assert_eq!(ring.len(), 1);
+    assert!(resized.matches(96, 48));
+    assert!(!resized.matches(64, 64));
+
+    let strong_before = slot1.strong_count();
+    ring.clear();
+    assert_eq!(ring.len(), 0);
+    assert_eq!(slot1.strong_count(), strong_before);
+    assert!(slot1.has_defined_contents());
+    assert!(slot1.matches(64, 64));
+}
+
+#[test]
+fn evict_client_buffers_clears_capture_context_and_fused_cursor_reuse_policy_works() {
+    let _gpu = scene_gpu_guard();
+    let Some((panel_host, mut host)) = init_hdr_host_pair() else {
+        return;
+    };
+    let ctx = panel_host.context();
+    let (_display, state) = make_hdr_test_state(64, 64);
+
+    if let Ok(capture_ctx) = kylver_gpu::VulkanCaptureContext::from_host_lazy(ctx) {
+        host.set_capture_context_for_test(Some(capture_ctx));
+        assert!(host.has_capture_context());
+        assert_eq!(host.capture_context_cache_counts(), Some((0, 0)));
+    }
+    host.evict_client_buffers(&[kylver_gpu::ClientBufferId(42)]);
+    assert_eq!(host.dmabuf_capture_blitter.cache_stats().len, 0);
+    if host.has_capture_context() {
+        assert_eq!(host.capture_context_cache_counts(), Some((0, 0)));
+    }
+
+    let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-fused-cursor-reuse"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let query = super::super::targets::CaptureReuseQuery {
+        state: &state,
+        rendered_output: Some((&tex, wgpu::TextureFormat::Bgra8Unorm, (64, 64))),
+        output_size: (64, 64),
+        options: StageBRenderOptions {
+            include_cursor: true,
+            ..StageBRenderOptions::display()
+        },
+        rendered_has_cursor: false,
+    };
+    assert!(
+        !super::super::targets::can_reuse_rendered_output_for_dmabuf_with_fused_cursor(
+            &query,
+            kylver_gpu::DRM_FORMAT_ARGB8888,
+            false,
+        )
+    );
+    assert!(
+        super::super::targets::can_reuse_rendered_output_for_dmabuf_with_fused_cursor(
+            &query,
+            kylver_gpu::DRM_FORMAT_ARGB8888,
+            true,
+        )
     );
 }

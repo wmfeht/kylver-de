@@ -61,6 +61,7 @@ fn default_test_scanout_caps(size: (u32, u32), scale: f32) -> OutputScanoutCaps 
         output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
         output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
         has_output_hdr_shader_override: false,
+        disallow_overlays_for_capture_tap: false,
     }
 }
 

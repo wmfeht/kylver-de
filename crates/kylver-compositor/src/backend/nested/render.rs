@@ -294,7 +294,9 @@ impl NestedBackend {
         if meta.is_hdr {
             request = request.with_hdr_scene_target(&mut self.graphics.hdr_scene_target);
         } else {
-            self.graphics.hdr_scene_target = None;
+            self.graphics
+                .scene
+                .clear_hdr_scene_ring(&mut self.graphics.hdr_scene_target);
         }
         self.graphics
             .scene
@@ -344,7 +346,8 @@ impl NestedBackend {
             self.graphics
                 .hdr_scene_target
                 .as_ref()
-                .map(|t| (&t.texture, t.format, (t.width, t.height)))
+                .and_then(crate::backend::scene::HdrSceneRing::current)
+                .map(|t| (t.texture(), t.format(), (t.width(), t.height())))
         } else {
             Some((
                 &frame.texture,

@@ -40,8 +40,11 @@ use super::{
     },
 };
 use crate::{
-    backend::scene::{CURSOR_HEIGHT, CURSOR_WIDTH},
-    cursor_theme::{CursorThemeCache, ssd_cursor_to_cursor_icon},
+    backend::scene::{
+        CURSOR_HEIGHT, CURSOR_WIDTH, ShmCursorSurfaceKey, inspect_shm_cursor_surface,
+        read_shm_cursor_argb8888_premul,
+    },
+    cursor_theme::{CursorSprite, CursorThemeCache, ssd_cursor_to_cursor_icon},
     ssd_input::SsdCursorIcon,
     state::KylverState,
 };
@@ -75,7 +78,7 @@ pub(super) struct DrmHardwareCursorConfig<'a> {
     pub(super) is_legacy: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct OutputCursorSyncSpec {
     pub(super) ssd_cursor: SsdCursorIcon,
     pub(super) pointer_on_this_output: bool,
@@ -86,13 +89,28 @@ pub(super) struct OutputCursorSyncSpec {
     pub(super) hdr_encoding: CursorHdrEncoding,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CursorUploadSource {
+    Named(CursorIcon),
+    ClientShm(ShmCursorSurfaceKey),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CursorUploadKey {
-    icon: CursorIcon,
+    source: CursorUploadSource,
     scale_120: u32,
     pre_rotate: OutputTransform,
     hdr: CursorHdrUploadKey,
 }
+
+#[derive(Clone, Copy)]
+struct CursorUploadParams<'a> {
+    scale_120: u32,
+    pre_rotate: OutputTransform,
+    hdr_encoding: &'a CursorHdrEncoding,
+}
+
+const CURSOR_SLOT_COUNT: usize = 3;
 
 pub(super) struct DrmHardwareCursor {
     drm_fd: DrmDeviceFd,
@@ -102,7 +120,7 @@ pub(super) struct DrmHardwareCursor {
     supported_transforms: Vec<OutputTransform>,
     is_legacy: bool,
     caps: HardwareCursorCaps,
-    storage: [Option<CursorDumbBuffer>; 2],
+    storage: [Option<CursorDumbBuffer>; CURSOR_SLOT_COUNT],
     active_slot: usize,
     cursor_theme: CursorThemeCache,
     cursor_generation: u64,
@@ -111,8 +129,11 @@ pub(super) struct DrmHardwareCursor {
     uploaded_size: (u32, u32),
     uploaded_hotspot: (i32, i32),
     pub(super) tracker: AtomicCursorPlaneTracker,
+    pub(super) move_pending: bool,
     applied_legacy_hotspot: Option<(i32, i32)>,
     pub(super) last_applied_atomic: Option<AtomicCursorAppliedState>,
+    presented_atomic_fb: Option<framebuffer::Handle>,
+    queued_atomic_fb: Option<framebuffer::Handle>,
     target_pos: (i32, i32),
     target_hotspot: (i32, i32),
     target_transform: Transform,
@@ -135,7 +156,7 @@ impl DrmHardwareCursor {
             supported_transforms: cfg.supported_transforms,
             is_legacy: cfg.is_legacy,
             caps,
-            storage: [None, None],
+            storage: [None, None, None],
             active_slot: 0,
             cursor_theme: CursorThemeCache::from_env(),
             cursor_generation: u64::MAX,
@@ -147,8 +168,11 @@ impl DrmHardwareCursor {
             ),
             uploaded_hotspot: (0, 0),
             tracker: AtomicCursorPlaneTracker::default(),
+            move_pending: false,
             applied_legacy_hotspot: None,
             last_applied_atomic: None,
+            presented_atomic_fb: None,
+            queued_atomic_fb: None,
             target_pos: (0, 0),
             target_hotspot: (0, 0),
             target_transform: Transform::Normal,
@@ -192,10 +216,16 @@ impl DrmHardwareCursor {
 
     fn upload_named_icon(
         &mut self,
-        key: CursorUploadKey,
-        hdr_encoding: CursorHdrEncoding,
+        icon: CursorIcon,
+        params: CursorUploadParams<'_>,
     ) -> NamedCursorUpload {
-        if self.is_cached_upload(key) {
+        let key = CursorUploadKey {
+            source: CursorUploadSource::Named(icon),
+            scale_120: params.scale_120,
+            pre_rotate: params.pre_rotate,
+            hdr: params.hdr_encoding.upload_key(),
+        };
+        if self.is_cached_upload(&key) {
             return NamedCursorUpload::Uploaded {
                 width: self.uploaded_size.0,
                 height: self.uploaded_size.1,
@@ -204,7 +234,83 @@ impl DrmHardwareCursor {
             };
         }
 
-        let sprite = self.load_transformed_sprite(key);
+        let sprite = self.load_transformed_sprite(icon, params.scale_120, params.pre_rotate);
+        self.commit_uploaded_sprite(&sprite, key, params.hdr_encoding)
+    }
+
+    fn build_client_shm_sprite(
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        shm_key: &ShmCursorSurfaceKey,
+        pre_rotate: OutputTransform,
+    ) -> Option<CursorSprite> {
+        let (w, h, pixels) = read_shm_cursor_argb8888_premul(surface)?;
+        let mut sprite = CursorSprite::from_argb8888_premul((w, h), shm_key.hotspot, pixels);
+        if shm_key.scale_factor > 1 {
+            let scaled_w = shm_key.width.saturating_mul(shm_key.scale_factor);
+            let scaled_h = shm_key.height.saturating_mul(shm_key.scale_factor);
+            sprite = sprite.scaled_nearest_integer(shm_key.scale_factor);
+            if sprite.width != scaled_w || sprite.height != scaled_h {
+                return None;
+            }
+        }
+        if pre_rotate != OutputTransform::Normal {
+            sprite = sprite.transformed(pre_rotate);
+        }
+        Some(sprite)
+    }
+
+    fn upload_client_shm_surface(
+        &mut self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        shm_key: ShmCursorSurfaceKey,
+        params: CursorUploadParams<'_>,
+    ) -> Option<(u32, u32, i32, i32, bool, bool)> {
+        let key = CursorUploadKey {
+            source: CursorUploadSource::ClientShm(shm_key.clone()),
+            scale_120: params.scale_120,
+            pre_rotate: params.pre_rotate,
+            hdr: params.hdr_encoding.upload_key(),
+        };
+        if self.is_cached_upload(&key) {
+            return Some((
+                self.uploaded_size.0,
+                self.uploaded_size.1,
+                self.uploaded_hotspot.0,
+                self.uploaded_hotspot.1,
+                true,
+                true,
+            ));
+        }
+
+        let scaled_w = shm_key.width.saturating_mul(shm_key.scale_factor);
+        let scaled_h = shm_key.height.saturating_mul(shm_key.scale_factor);
+        let (final_w, final_h) = if params.pre_rotate.swaps_axes() {
+            (scaled_h, scaled_w)
+        } else {
+            (scaled_w, scaled_h)
+        };
+        if final_w > self.caps.max_width || final_h > self.caps.max_height {
+            return None;
+        }
+
+        let sprite = Self::build_client_shm_sprite(surface, &shm_key, params.pre_rotate)?;
+        match self.commit_uploaded_sprite(&sprite, key, params.hdr_encoding) {
+            NamedCursorUpload::Uploaded {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+            } => Some((width, height, hotspot_x, hotspot_y, true, true)),
+            NamedCursorUpload::Oversized { .. } | NamedCursorUpload::Unavailable => None,
+        }
+    }
+
+    fn commit_uploaded_sprite(
+        &mut self,
+        sprite: &CursorSprite,
+        key: CursorUploadKey,
+        hdr_encoding: &CursorHdrEncoding,
+    ) -> NamedCursorUpload {
         if sprite.width > self.caps.max_width || sprite.height > self.caps.max_height {
             return NamedCursorUpload::Oversized {
                 width: sprite.width,
@@ -217,13 +323,13 @@ impl DrmHardwareCursor {
         let Some(target_slot) = self.select_upload_slot() else {
             return NamedCursorUpload::Unavailable;
         };
-        if !self.pack_sprite_into_slot(target_slot, &sprite, key, hdr_encoding) {
+        if !self.pack_sprite_into_slot(target_slot, sprite, &key, hdr_encoding) {
             return NamedCursorUpload::Unavailable;
         }
 
         self.active_slot = target_slot;
-        self.uploaded_key = Some(key);
         self.uploaded_scale_120 = key.scale_120;
+        self.uploaded_key = Some(key);
         self.uploaded_size = (sprite.width, sprite.height);
         self.uploaded_hotspot = (sprite.hotspot_x, sprite.hotspot_y);
         self.applied_legacy_hotspot = None;
@@ -235,45 +341,48 @@ impl DrmHardwareCursor {
         }
     }
 
-    fn is_cached_upload(&self, key: CursorUploadKey) -> bool {
-        self.uploaded_key == Some(key)
+    fn is_cached_upload(&self, key: &CursorUploadKey) -> bool {
+        self.uploaded_key.as_ref() == Some(key)
             && self.uploaded_scale_120 == key.scale_120
             && self.storage[self.active_slot].is_some()
     }
 
     fn load_transformed_sprite(
         &mut self,
-        key: CursorUploadKey,
-    ) -> crate::cursor_theme::CursorSprite {
-        let base_sprite = self
-            .cursor_theme
-            .get_for_scale(key.icon, key.scale_120)
-            .clone();
-        if key.pre_rotate == OutputTransform::Normal {
+        icon: CursorIcon,
+        scale_120: u32,
+        pre_rotate: OutputTransform,
+    ) -> CursorSprite {
+        let base_sprite = self.cursor_theme.get_for_scale(icon, scale_120).clone();
+        if pre_rotate == OutputTransform::Normal {
             base_sprite
         } else {
-            base_sprite.transformed(key.pre_rotate)
+            base_sprite.transformed(pre_rotate)
         }
     }
 
     fn select_upload_slot(&self) -> Option<usize> {
-        let want_alt = self.uploaded_key.is_some() || self.tracker.plane_attached;
-        let alt_slot = 1 - self.active_slot;
-        if want_alt && self.storage[alt_slot].is_some() {
-            Some(alt_slot)
-        } else if self.storage[self.active_slot].is_some() {
-            Some(self.active_slot)
-        } else {
-            None
+        select_cursor_upload_slot(
+            self.active_slot,
+            std::array::from_fn(|idx| self.storage[idx].as_ref().map(|s| s.fb)),
+            self.protected_atomic_fbs(),
+            self.uploaded_key.is_some() || self.tracker.plane_attached,
+        )
+    }
+
+    fn protected_atomic_fbs(&self) -> (Option<framebuffer::Handle>, Option<framebuffer::Handle>) {
+        if self.is_legacy {
+            return (None, None);
         }
+        (self.presented_atomic_fb, self.queued_atomic_fb)
     }
 
     fn pack_sprite_into_slot(
         &mut self,
         target_slot: usize,
-        sprite: &crate::cursor_theme::CursorSprite,
-        key: CursorUploadKey,
-        hdr_encoding: CursorHdrEncoding,
+        sprite: &CursorSprite,
+        key: &CursorUploadKey,
+        hdr_encoding: &CursorHdrEncoding,
     ) -> bool {
         let Some(slot) = self.storage[target_slot].as_mut() else {
             return false;
@@ -296,7 +405,7 @@ impl DrmHardwareCursor {
         };
         if let Err(err) = pack_res {
             warn!(
-                icon = ?key.icon,
+                source = ?key.source,
                 scale_120 = key.scale_120,
                 pre_rotate = ?key.pre_rotate,
                 error = %err,
@@ -308,7 +417,7 @@ impl DrmHardwareCursor {
     }
 
     pub(super) fn invalidate_for_live_modeset(&mut self) {
-        if self.storage[0].is_none() && self.storage[1].is_none() {
+        if self.storage.iter().all(Option::is_none) {
             self.reinitialize();
             return;
         }
@@ -334,21 +443,21 @@ impl DrmHardwareCursor {
             return;
         };
         let slot1 = self.allocate_cursor_slot(size);
-        self.storage = [Some(slot0), slot1];
+        let slot2 = slot1.as_ref().and_then(|_| self.allocate_cursor_slot(size));
+        self.storage = [Some(slot0), slot1, slot2];
         self.active_slot = 0;
 
         let default_hdr = CursorHdrEncoding::default();
-        let default_key = CursorUploadKey {
-            icon: CursorIcon::Default,
+        let default_params = CursorUploadParams {
             scale_120: 120,
             pre_rotate: OutputTransform::Normal,
-            hdr: default_hdr.upload_key(),
+            hdr_encoding: &default_hdr,
         };
         if !matches!(
-            self.upload_named_icon(default_key, default_hdr),
+            self.upload_named_icon(CursorIcon::Default, default_params),
             NamedCursorUpload::Uploaded { .. }
         ) {
-            self.storage = [None, None];
+            self.storage = [None, None, None];
             self.tracker.available = false;
             return;
         }
@@ -388,14 +497,17 @@ impl DrmHardwareCursor {
         if self.is_legacy && self.tracker.plane_attached {
             let _ = legacy_clear_cursor(&self.drm_fd, self.crtc);
         }
-        self.storage = [None, None];
+        self.storage = [None, None, None];
         self.active_slot = 0;
         self.cursor_generation = u64::MAX;
         self.uploaded_scale_120 = 0;
         self.uploaded_key = None;
         self.applied_legacy_hotspot = None;
         self.last_applied_atomic = None;
+        self.presented_atomic_fb = None;
+        self.queued_atomic_fb = None;
         self.target_transform = Transform::Normal;
+        self.move_pending = false;
         self.tracker.reset_after_pause();
     }
 
@@ -411,6 +523,7 @@ impl DrmHardwareCursor {
 
     pub(super) fn hide(&mut self) {
         self.tracker.set_active(false);
+        self.move_pending = false;
         self.target_transform = Transform::Normal;
         if self.is_legacy && self.tracker.plane_attached {
             if let Err(err) = legacy_clear_cursor(&self.drm_fd, self.crtc) {
@@ -430,13 +543,13 @@ impl DrmHardwareCursor {
 
         let transform_plan = self.resolve_transform_plan(spec.output_transform);
         let ctx = resolve_cursor_policy(state, spec.ssd_cursor);
-        let (named_spec, named_upload_ok) = self.upload_named_if_needed(
-            &ctx,
-            spec.scale_120,
-            transform_plan.pre_rotate,
-            spec.hdr_encoding,
-        );
-        let surface_info = inspect_effective_surface(&ctx);
+        let upload_params = CursorUploadParams {
+            scale_120: spec.scale_120,
+            pre_rotate: transform_plan.pre_rotate,
+            hdr_encoding: &spec.hdr_encoding,
+        };
+        let (named_spec, named_upload_ok) = self.upload_named_if_needed(&ctx, upload_params);
+        let surface_info = self.upload_client_surface_if_needed(&ctx, upload_params);
 
         let source = classify_cursor_status(
             &ctx.effective_status,
@@ -447,7 +560,7 @@ impl DrmHardwareCursor {
                 surface_info,
             },
         );
-        let pointer_pos = map_pointer_for_output(state, spec);
+        let pointer_pos = map_pointer_for_output(state, &spec);
         let plan = plan_hardware_cursor(
             &self.caps,
             self.is_available() && named_upload_ok,
@@ -488,23 +601,40 @@ impl DrmHardwareCursor {
     fn upload_named_if_needed(
         &mut self,
         ctx: &ResolvedCursorPolicy,
-        scale_120: u32,
-        pre_rotate: OutputTransform,
-        hdr_encoding: CursorHdrEncoding,
+        params: CursorUploadParams<'_>,
     ) -> (Option<(u32, u32, i32, i32)>, bool) {
         let Some(icon) = ctx.named_icon_to_upload() else {
             return (None, true);
         };
-        let upload = self.upload_named_icon(
-            CursorUploadKey {
-                icon,
-                scale_120,
-                pre_rotate,
-                hdr: hdr_encoding.upload_key(),
-            },
-            hdr_encoding,
-        );
-        unpack_named_cursor_upload(upload)
+        unpack_named_cursor_upload(self.upload_named_icon(icon, params))
+    }
+
+    fn try_upload_shm_cursor_surface(
+        &mut self,
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        params: CursorUploadParams<'_>,
+    ) -> Option<(u32, u32, i32, i32, bool, bool)> {
+        let shm_key = inspect_shm_cursor_surface(surface, params.scale_120)?;
+        self.upload_client_shm_surface(surface, shm_key, params)
+    }
+
+    fn upload_client_surface_if_needed(
+        &mut self,
+        ctx: &ResolvedCursorPolicy,
+        params: CursorUploadParams<'_>,
+    ) -> Option<(u32, u32, i32, i32, bool, bool)> {
+        let CursorImageStatus::Surface(ref surface) = ctx.effective_status else {
+            return None;
+        };
+        if ctx.force_default_cursor {
+            return None;
+        }
+        if !ctx.pointer_locked
+            && let Some(uploaded) = self.try_upload_shm_cursor_surface(surface, params)
+        {
+            return Some(uploaded);
+        }
+        inspect_cursor_surface_spec(surface)
     }
 
     fn apply_cursor_plan(&mut self, plan: HardwareCursorPlan, kms_transform: Transform) {
@@ -607,6 +737,7 @@ impl DrmHardwareCursor {
     }
 
     pub(super) fn mark_atomic_commit_applied(&mut self) {
+        self.move_pending = false;
         if !self.is_legacy {
             self.tracker.mark_atomic_commit_applied();
             self.last_applied_atomic = if self.tracker.is_active() {
@@ -614,6 +745,13 @@ impl DrmHardwareCursor {
             } else {
                 None
             };
+            self.queued_atomic_fb = self.last_applied_atomic.map(|(fb, ..)| fb);
+        }
+    }
+
+    pub(super) fn on_vblank_completed(&mut self) {
+        if !self.is_legacy {
+            self.presented_atomic_fb = self.queued_atomic_fb;
         }
     }
 
@@ -621,6 +759,8 @@ impl DrmHardwareCursor {
         if !self.is_legacy {
             self.tracker.plane_attached = false;
             self.last_applied_atomic = None;
+            self.presented_atomic_fb = None;
+            self.queued_atomic_fb = None;
         }
     }
 
@@ -678,6 +818,7 @@ impl DrmHardwareCursor {
     }
 
     pub(super) fn disable_after_error(&mut self) {
+        self.move_pending = false;
         if self.is_legacy {
             if self.tracker.plane_attached {
                 let _ = legacy_clear_cursor(&self.drm_fd, self.crtc);
@@ -780,18 +921,7 @@ fn filter_locked_cursor_status(
     }
 }
 
-fn inspect_effective_surface(
-    ctx: &ResolvedCursorPolicy,
-) -> Option<(u32, u32, i32, i32, bool, bool)> {
-    match ctx.effective_status {
-        CursorImageStatus::Surface(ref surface) if !ctx.force_default_cursor => {
-            inspect_cursor_surface_spec(surface)
-        }
-        _ => None,
-    }
-}
-
-fn map_pointer_for_output(state: &KylverState, spec: OutputCursorSyncSpec) -> (i32, i32) {
+fn map_pointer_for_output(state: &KylverState, spec: &OutputCursorSyncSpec) -> (i32, i32) {
     let local_x = state.pointer_location.x - f64::from(spec.logical_rect.x);
     let local_y = state.pointer_location.y - f64::from(spec.logical_rect.y);
     let scale = f64::from(spec.scale_120.clamp(60, 480)) / 120.0;
@@ -868,4 +998,101 @@ fn legacy_move_cursor(
 )]
 fn legacy_clear_cursor(drm_fd: &DrmDeviceFd, crtc: crtc::Handle) -> std::io::Result<()> {
     ControlDevice::set_cursor2(drm_fd, crtc, Option::<&DumbBuffer>::None, (0, 0))
+}
+
+fn select_cursor_upload_slot(
+    active_slot: usize,
+    slot_fbs: [Option<framebuffer::Handle>; CURSOR_SLOT_COUNT],
+    protected_fbs: (Option<framebuffer::Handle>, Option<framebuffer::Handle>),
+    want_alt: bool,
+) -> Option<usize> {
+    let (presented_fb, queued_fb) = protected_fbs;
+    if let Some(idx) = find_unprotected_cursor_slot(slot_fbs, presented_fb, queued_fb) {
+        return Some(idx);
+    }
+    let preferred = if want_alt {
+        (active_slot + 1) % CURSOR_SLOT_COUNT
+    } else {
+        active_slot
+    };
+    (0..CURSOR_SLOT_COUNT)
+        .map(|offset| (preferred + offset) % CURSOR_SLOT_COUNT)
+        .find(|&idx| slot_fbs[idx].is_some())
+}
+
+fn find_unprotected_cursor_slot(
+    slot_fbs: [Option<framebuffer::Handle>; CURSOR_SLOT_COUNT],
+    presented_fb: Option<framebuffer::Handle>,
+    queued_fb: Option<framebuffer::Handle>,
+) -> Option<usize> {
+    if presented_fb.is_none() && queued_fb.is_none() {
+        return None;
+    }
+    slot_fbs
+        .iter()
+        .position(|&fb| fb.is_some() && fb != presented_fb && fb != queued_fb)
+        .or_else(|| {
+            slot_fbs
+                .iter()
+                .position(|&fb| fb.is_some() && fb != presented_fb)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fb_handle(id: u32) -> framebuffer::Handle {
+        framebuffer::Handle::from(std::num::NonZeroU32::new(id).expect("non-zero handle"))
+    }
+
+    #[test]
+    fn select_cursor_upload_slot_protects_presented_and_queued_atomic_fbs() {
+        let fb0 = fb_handle(10);
+        let fb1 = fb_handle(11);
+        let fb2 = fb_handle(12);
+        let slots = [Some(fb0), Some(fb1), Some(fb2)];
+
+        // Steady state: fb0 scanning out (presented == queued == fb0); upload picks slot 1.
+        assert_eq!(
+            select_cursor_upload_slot(0, slots, (Some(fb0), Some(fb0)), true),
+            Some(1)
+        );
+
+        // Page flip queued for fb1 while fb0 is still scanning out until VBlank:
+        // upload must pick slot 2 (neither live fb0 nor queued fb1).
+        assert_eq!(
+            select_cursor_upload_slot(1, slots, (Some(fb0), Some(fb1)), true),
+            Some(2)
+        );
+
+        // Second upload before VBlank still reuses slot 2 instead of touching live fb0 or queued fb1.
+        assert_eq!(
+            select_cursor_upload_slot(2, slots, (Some(fb0), Some(fb1)), true),
+            Some(2)
+        );
+
+        // After VBlank completes (presented advances to fb1), slot 0 (fb0) is free again.
+        assert_eq!(
+            select_cursor_upload_slot(1, slots, (Some(fb1), Some(fb1)), true),
+            Some(0)
+        );
+
+        // 2-slot fallback still protects live presented fb0 even when queued fb1 occupies slot 1.
+        assert_eq!(
+            select_cursor_upload_slot(
+                1,
+                [Some(fb0), Some(fb1), None],
+                (Some(fb0), Some(fb1)),
+                true
+            ),
+            Some(1)
+        );
+
+        // 1-slot fallback returns the only allocated slot.
+        assert_eq!(
+            select_cursor_upload_slot(0, [Some(fb0), None, None], (Some(fb0), Some(fb0)), true),
+            Some(0)
+        );
+    }
 }

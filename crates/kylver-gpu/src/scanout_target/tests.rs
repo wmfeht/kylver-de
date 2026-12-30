@@ -266,6 +266,44 @@ fn scanout_swapchain_rejects_headless_fallback_and_tracks_len_clear() {
 }
 
 #[test]
+fn scanout_swapchain_get_slot_arc_retains_slot_across_clear_and_remove() {
+    use std::sync::Arc;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Arc<super::ScanoutSlot>>();
+
+    let ctx = VulkanHostContext::new_headless_fallback().expect("headless fallback ctx");
+    let slot = Arc::new(make_live_vulkan_test_scanout_slot(&ctx));
+    let key = slot.slot_key();
+    let mut swapchain = ScanoutSwapchain::new();
+    swapchain.push_slot_for_test(Arc::clone(&slot));
+
+    let pinned = swapchain
+        .get_slot_arc(key)
+        .expect("get_slot_arc must find slot");
+    assert!(Arc::ptr_eq(&pinned, &slot));
+    assert_eq!(Arc::strong_count(&pinned), 3);
+    assert!(std::ptr::eq(
+        swapchain
+            .get_slot(key)
+            .expect("get_slot must borrow same slot"),
+        pinned.as_ref()
+    ));
+
+    assert!(swapchain.remove_slot(key));
+    assert!(swapchain.get_slot(key).is_none());
+    assert!(swapchain.get_slot_arc(key).is_none());
+    assert_eq!(Arc::strong_count(&pinned), 2);
+    assert_eq!(pinned.slot_key(), key);
+
+    swapchain.push_slot_for_test(Arc::clone(&slot));
+    swapchain.clear();
+    assert!(swapchain.is_empty());
+    assert_eq!(Arc::strong_count(&pinned), 2);
+    assert_eq!(pinned.size(), (8, 8));
+}
+
+#[test]
 fn scanout_barriers_honor_queue_family_and_layout_transitions() {
     let img = vk::Image::null();
     let acq = scanout_acquire_barrier(img, 2, ScanoutContents::Discard);

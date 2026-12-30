@@ -338,6 +338,252 @@ pub(super) fn query_drm_format_modifiers(
     modifiers
 }
 
+#[expect(
+    unsafe_code,
+    reason = "probing planar DMA-BUF storage support requires unsafe vkGetPhysicalDeviceImageFormatProperties2"
+)]
+pub(super) fn query_capture_format_modifiers(
+    interop: &VulkanInteropHandles,
+    capabilities: &VulkanHostCapabilities,
+    has_vk_1_1_props2: bool,
+) -> Vec<super::CaptureFormatModifier> {
+    if !capabilities.supports_dmabuf_export {
+        return Vec::new();
+    }
+    let ash_instance = interop.instance();
+    let physical_device = interop.physical_device();
+    let mut out = Vec::new();
+
+    for &(vk_format, fourccs) in PROBED_DRM_FORMATS {
+        if capabilities.supports_drm_format_modifier && has_vk_1_1_props2 {
+            let raw_props = query_drm_modifier_properties(ash_instance, physical_device, vk_format);
+            append_packed_capture_modifiers(&mut out, fourccs, &raw_props);
+            if vk_format != vk::Format::R16G16B16A16_SFLOAT {
+                // SAFETY: `ash_instance` and `physical_device` are valid Vulkan handles.
+                let props = unsafe {
+                    ash_instance.get_physical_device_format_properties(physical_device, vk_format)
+                };
+                append_missing_linear_capture_modifiers(
+                    &mut out,
+                    fourccs,
+                    props.linear_tiling_features,
+                );
+            }
+        } else {
+            // SAFETY: `ash_instance` and `physical_device` are valid Vulkan handles.
+            let props = unsafe {
+                ash_instance.get_physical_device_format_properties(physical_device, vk_format)
+            };
+            append_missing_linear_capture_modifiers(
+                &mut out,
+                fourccs,
+                props.linear_tiling_features,
+            );
+        }
+    }
+
+    if capabilities.supports_drm_format_modifier && has_vk_1_1_props2 {
+        probe_planar_capture_modifiers(ash_instance, physical_device, &mut out);
+    }
+
+    out
+}
+
+fn append_packed_capture_modifiers(
+    out: &mut Vec<super::CaptureFormatModifier>,
+    fourccs: &[u32],
+    raw_props: &[vk::DrmFormatModifierPropertiesEXT],
+) {
+    for prop in raw_props {
+        let features = prop.drm_format_modifier_tiling_features;
+        let sampleable = is_sampleable_with_linear_filter(features);
+        let renderable = features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT);
+        let storage_writable = features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+        if !sampleable && !renderable && !storage_writable {
+            continue;
+        }
+        for &fourcc in fourccs {
+            out.push(super::CaptureFormatModifier {
+                fourcc,
+                modifier: prop.drm_format_modifier,
+                sampleable,
+                renderable,
+                storage_writable,
+                p010_storage_kind: None,
+            });
+        }
+    }
+}
+
+fn append_missing_linear_capture_modifiers(
+    out: &mut Vec<super::CaptureFormatModifier>,
+    fourccs: &[u32],
+    linear_features: vk::FormatFeatureFlags,
+) {
+    let sampleable = is_sampleable_with_linear_filter(linear_features);
+    let renderable = linear_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT);
+    let storage_writable = linear_features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE);
+    if !sampleable && !renderable && !storage_writable {
+        return;
+    }
+    for &fourcc in fourccs {
+        let exists = out
+            .iter()
+            .any(|entry| entry.fourcc == fourcc && entry.modifier == DRM_FORMAT_MOD_LINEAR);
+        if !exists {
+            out.push(super::CaptureFormatModifier {
+                fourcc,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+                sampleable,
+                renderable,
+                storage_writable,
+                p010_storage_kind: None,
+            });
+        }
+    }
+}
+
+fn probe_planar_capture_modifiers(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    out: &mut Vec<super::CaptureFormatModifier>,
+) {
+    use crate::format_table::{
+        NV12_CAPTURE_FORMAT_INFO, P010_UINT_CAPTURE_FORMAT_INFO, P010_UNORM_CAPTURE_FORMAT_INFO,
+    };
+
+    let nv12_mods = query_drm_modifier_properties(
+        instance,
+        physical_device,
+        NV12_CAPTURE_FORMAT_INFO.vk_format,
+    );
+    for prop in collect_planar_candidate_modifiers(&nv12_mods) {
+        if probe_planar_storage_modifier(
+            instance,
+            physical_device,
+            NV12_CAPTURE_FORMAT_INFO,
+            prop.drm_format_modifier,
+        ) {
+            out.push(super::CaptureFormatModifier {
+                fourcc: NV12_CAPTURE_FORMAT_INFO.fourcc,
+                modifier: prop.drm_format_modifier,
+                sampleable: is_sampleable_with_linear_filter(
+                    prop.drm_format_modifier_tiling_features,
+                ),
+                renderable: false,
+                storage_writable: true,
+                p010_storage_kind: None,
+            });
+        }
+    }
+
+    let p010_mods = query_drm_modifier_properties(
+        instance,
+        physical_device,
+        P010_UINT_CAPTURE_FORMAT_INFO.vk_format,
+    );
+    for prop in collect_planar_candidate_modifiers(&p010_mods) {
+        let kind = if probe_planar_storage_modifier(
+            instance,
+            physical_device,
+            P010_UINT_CAPTURE_FORMAT_INFO,
+            prop.drm_format_modifier,
+        ) {
+            Some(crate::format_table::P010StorageKind::Uint16)
+        } else if probe_planar_storage_modifier(
+            instance,
+            physical_device,
+            P010_UNORM_CAPTURE_FORMAT_INFO,
+            prop.drm_format_modifier,
+        ) {
+            Some(crate::format_table::P010StorageKind::Unorm16)
+        } else {
+            None
+        };
+        if let Some(p010_kind) = kind {
+            out.push(super::CaptureFormatModifier {
+                fourcc: P010_UINT_CAPTURE_FORMAT_INFO.fourcc,
+                modifier: prop.drm_format_modifier,
+                sampleable: is_sampleable_with_linear_filter(
+                    prop.drm_format_modifier_tiling_features,
+                ),
+                renderable: false,
+                storage_writable: true,
+                p010_storage_kind: Some(p010_kind),
+            });
+        }
+    }
+}
+
+pub(crate) fn collect_planar_candidate_modifiers(
+    raw_props: &[vk::DrmFormatModifierPropertiesEXT],
+) -> Vec<vk::DrmFormatModifierPropertiesEXT> {
+    let mut out = Vec::new();
+    for &prop in raw_props {
+        if prop.drm_format_modifier_plane_count == 1 || prop.drm_format_modifier_plane_count == 2 {
+            out.push(prop);
+        }
+    }
+    if !out
+        .iter()
+        .any(|p| p.drm_format_modifier == DRM_FORMAT_MOD_LINEAR)
+    {
+        out.insert(
+            0,
+            vk::DrmFormatModifierPropertiesEXT::default()
+                .drm_format_modifier(DRM_FORMAT_MOD_LINEAR)
+                .drm_format_modifier_plane_count(2),
+        );
+    }
+    out
+}
+
+#[expect(
+    unsafe_code,
+    reason = "probing planar storage modifier support requires unsafe vkGetPhysicalDeviceImageFormatProperties2"
+)]
+pub(crate) fn probe_planar_storage_modifier(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    info: crate::format_table::PlanarCaptureFormatInfo,
+    modifier: u64,
+) -> bool {
+    let format_list = info.format_list();
+    let mut list_info = vk::ImageFormatListCreateInfo::default().view_formats(&format_list);
+    let mut drm_mod_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+        .drm_format_modifier(modifier)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let mut ext_mem_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let format_info = vk::PhysicalDeviceImageFormatInfo2::default()
+        .format(info.vk_format)
+        .ty(vk::ImageType::TYPE_2D)
+        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .usage(vk::ImageUsageFlags::STORAGE)
+        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE)
+        .push_next(&mut drm_mod_info)
+        .push_next(&mut list_info)
+        .push_next(&mut ext_mem_info);
+
+    let mut ext_mem_props = vk::ExternalImageFormatProperties::default();
+    let mut props2 = vk::ImageFormatProperties2::default().push_next(&mut ext_mem_props);
+    // SAFETY: `instance` and `physical_device` are live >= 1.1 handles with
+    // `VK_EXT_image_drm_format_modifier` enabled, and all `pNext` structs live on the stack across
+    // the call.
+    let res = unsafe {
+        instance.get_physical_device_image_format_properties2(
+            physical_device,
+            &format_info,
+            &mut props2,
+        )
+    };
+    res.is_ok()
+        && ext_mem_props
+            .external_memory_properties
+            .external_memory_features
+            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -313,6 +313,7 @@ fn assert_composited(server: &Server, scene_host: &mut StageBSceneHost) {
         output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
         output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
         has_output_hdr_shader_override: false,
+        disallow_overlays_for_capture_tap: false,
     };
     assert_eq!(
         scene_host.evaluate_output_scanout(&server.state, &scanout_caps),

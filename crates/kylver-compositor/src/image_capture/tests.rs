@@ -1549,3 +1549,337 @@ fn output_capture_helpers_ignore_cursor_only_sessions() {
     assert!(!state.has_due_output_image_copy_captures_for_output(out_id));
     frame.destroy();
 }
+
+#[test]
+fn cursor_move_marks_only_paint_cursor_sessions_with_subrect_damage() {
+    let (mut display, mut state) = init_test_compositor(320, 240);
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let shm = cap.state.shm.clone().expect("shm");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = out_mgr.create_source(&wl_out, &qh, ());
+
+    let s_no_cur = cap.state.alloc_session_slot();
+    let no_cur = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::empty(),
+        &qh,
+        s_no_cur,
+    );
+    let s_with_cur = cap.state.alloc_session_slot();
+    let with_cur = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::PaintCursors,
+        &qh,
+        s_with_cur,
+    );
+    cap.pump(&mut display, &mut state);
+
+    let (_f1, _p1, b1) =
+        create_shm_buffer(&shm, &qh, (320, 240), (wl_shm::Format::Argb8888, [0; 4]));
+    let (_f2, _p2, b2) =
+        create_shm_buffer(&shm, &qh, (320, 240), (wl_shm::Format::Argb8888, [0; 4]));
+    let f1_slot = cap.state.alloc_frame_slot();
+    let f1 = no_cur.create_frame(&qh, f1_slot);
+    f1.attach_buffer(&b1);
+    f1.capture();
+    let f2_slot = cap.state.alloc_frame_slot();
+    let f2 = with_cur.create_frame(&qh, f2_slot);
+    f2.attach_buffer(&b2);
+    f2.capture();
+    cap.pump(&mut display, &mut state);
+    state.process_headless_captures();
+    cap.pump(&mut display, &mut state);
+    assert!(cap.state.frames[f1_slot].ready);
+    assert!(cap.state.frames[f2_slot].ready);
+    f1.destroy();
+    f2.destroy();
+    cap.pump(&mut display, &mut state);
+
+    state.apply_pointer_motion((40.0, 40.0).into(), 10);
+    state.sync_image_copy_cursors();
+    for s in state.image_capture.sessions.values_mut() {
+        s.damage = SessionDamage::None;
+    }
+
+    state.apply_pointer_motion((180.0, 120.0).into(), 20);
+    state.sync_image_copy_cursors();
+
+    let no_cur_sess = state
+        .image_capture
+        .sessions
+        .values()
+        .find(|s| !s.paint_cursors())
+        .expect("no-cursor session");
+    assert!(no_cur_sess.damage.is_empty());
+
+    let with_cur_sess = state
+        .image_capture
+        .sessions
+        .values()
+        .find(|s| s.paint_cursors())
+        .expect("paint-cursor session");
+    match &with_cur_sess.damage {
+        SessionDamage::Rects(rects) => {
+            assert_eq!(
+                rects.len(),
+                2,
+                "expected old and new cursor rects: {rects:?}"
+            );
+        }
+        other => panic!("expected bounded sub-rect cursor damage, got {other:?}"),
+    }
+}
+
+#[test]
+fn multi_session_slow_and_fast_emit_independent_damage_and_headless_commit_marks_full() {
+    let (mut display, mut state) = init_test_compositor(320, 240);
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let shm = cap.state.shm.clone().expect("shm");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = out_mgr.create_source(&wl_out, &qh, ());
+
+    let fast_s_slot = cap.state.alloc_session_slot();
+    let fast_sess = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::empty(),
+        &qh,
+        fast_s_slot,
+    );
+    let slow_s_slot = cap.state.alloc_session_slot();
+    let slow_sess = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::empty(),
+        &qh,
+        slow_s_slot,
+    );
+    cap.pump(&mut display, &mut state);
+
+    let (_ff1, _pf1, bf1) =
+        create_shm_buffer(&shm, &qh, (320, 240), (wl_shm::Format::Argb8888, [0; 4]));
+    let (_fs1, _ps1, bs1) =
+        create_shm_buffer(&shm, &qh, (320, 240), (wl_shm::Format::Argb8888, [0; 4]));
+    let ff1_slot = cap.state.alloc_frame_slot();
+    let ff1 = fast_sess.create_frame(&qh, ff1_slot);
+    ff1.attach_buffer(&bf1);
+    ff1.capture();
+    let fs1_slot = cap.state.alloc_frame_slot();
+    let fs1 = slow_sess.create_frame(&qh, fs1_slot);
+    fs1.attach_buffer(&bs1);
+    fs1.capture();
+    cap.pump(&mut display, &mut state);
+    state.process_headless_captures();
+    cap.pump(&mut display, &mut state);
+    ff1.destroy();
+    fs1.destroy();
+    cap.pump(&mut display, &mut state);
+
+    let r1 = kylver_gpu::PhysicalRect::new(10, 10, 20, 20);
+    let r2 = kylver_gpu::PhysicalRect::new(180, 140, 30, 30);
+    state
+        .image_capture
+        .mark_output_damage_rects("kylver-0", &[r1]);
+
+    let ff2_slot = cap.state.alloc_frame_slot();
+    let ff2 = fast_sess.create_frame(&qh, ff2_slot);
+    ff2.attach_buffer(&bf1);
+    ff2.capture();
+    cap.pump(&mut display, &mut state);
+    state.process_headless_captures();
+    cap.pump(&mut display, &mut state);
+    assert_eq!(cap.state.frames[ff2_slot].damages, vec![(10, 10, 20, 20)]);
+    ff2.destroy();
+
+    state
+        .image_capture
+        .mark_output_damage_rects("kylver-0", &[r2]);
+    let fs2_slot = cap.state.alloc_frame_slot();
+    let fs2 = slow_sess.create_frame(&qh, fs2_slot);
+    fs2.attach_buffer(&bs1);
+    fs2.capture();
+    cap.pump(&mut display, &mut state);
+    state.process_headless_captures();
+    cap.pump(&mut display, &mut state);
+    let slow_damages = &cap.state.frames[fs2_slot].damages;
+    assert_eq!(slow_damages.len(), 2);
+    assert!(slow_damages.contains(&(10, 10, 20, 20)));
+    assert!(slow_damages.contains(&(180, 140, 30, 30)));
+    fs2.destroy();
+
+    // Headless (`!track_renderer_buffers`) commit marks full damage conservatively.
+    let mut win = TestWindow::open(&mut display, &mut state, "headless-win");
+    let win_qh = win.app.queue.handle();
+    let win_shm = win.app.state.shm.clone().expect("win shm");
+    let (_wf, _wp, wb) = create_shm_buffer(
+        &win_shm,
+        &win_qh,
+        (64, 64),
+        (wl_shm::Format::Argb8888, [255; 4]),
+    );
+    win.surf.attach(Some(&wb), 0, 0);
+    win.surf.damage_buffer(4, 4, 8, 8);
+    win.surf.commit();
+    win.app.pump(&mut display, &mut state);
+    assert!(
+        state
+            .image_capture
+            .sessions
+            .values()
+            .all(|s| s.damage.is_full())
+    );
+    win.close(&mut display, &mut state);
+}
+
+#[test]
+fn mid_flight_async_shm_gpu_lost_and_session_lock_restore_session_damage() {
+    let (mut display, mut state) = init_test_compositor(128, 96);
+    let mut cap = connect(&mut display, &mut state);
+    let qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let shm = cap.state.shm.clone().expect("shm");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = out_mgr.create_source(&wl_out, &qh, ());
+    let sess_slot = cap.state.alloc_session_slot();
+    let sess = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::empty(),
+        &qh,
+        sess_slot,
+    );
+    let (_file, _pool, buf) =
+        create_shm_buffer(&shm, &qh, (128, 96), (wl_shm::Format::Argb8888, [0; 4]));
+    let f_slot = cap.state.alloc_frame_slot();
+    let frame = sess.create_frame(&qh, f_slot);
+    frame.attach_buffer(&buf);
+    frame.capture();
+    cap.pump(&mut display, &mut state);
+
+    let (&session_id, _) = state.image_capture.sessions.iter().next().expect("session");
+    let (&frame_id, pending_frame) = state.image_capture.frames.iter().next().expect("frame");
+    let frame_res = pending_frame.resource.clone();
+    let server_buf = pending_frame.attached_buffer.clone().expect("buffer");
+    let prior = SessionDamage::Rects(vec![kylver_gpu::PhysicalRect::new(4, 5, 16, 12)]);
+    let mid_flight = kylver_gpu::PhysicalRect::new(64, 32, 10, 10);
+    if let Some(s) = state.image_capture.sessions.get_mut(&session_id) {
+        s.has_delivered_frame = true;
+        s.damage = SessionDamage::Rects(vec![mid_flight]);
+    }
+    state
+        .image_capture
+        .pending_async_shm
+        .push_back(PendingAsyncShmFrame {
+            generation: 1,
+            resource: frame_res.clone(),
+            session_id,
+            buffer: server_buf,
+            output_id: state.core.focused_output(),
+            size: (128, 96),
+            is_hdr: false,
+            transform: smithay::reexports::wayland_server::protocol::wl_output::Transform::Normal,
+            timestamp: Duration::from_millis(1),
+            submitted_damage: prior.clone(),
+            damage_rects: vec![kylver_gpu::PhysicalRect::new(4, 5, 16, 12)],
+        });
+    state.image_capture.fail_pending_async_shm_for_gpu_lost();
+    let restored = &state
+        .image_capture
+        .sessions
+        .get(&session_id)
+        .expect("session")
+        .damage;
+    match restored {
+        SessionDamage::Rects(rects) => {
+            assert!(rects.contains(&kylver_gpu::PhysicalRect::new(4, 5, 16, 12)));
+            assert!(rects.contains(&mid_flight));
+        }
+        other => panic!("expected merged restored damage after GPU_LOST, got {other:?}"),
+    }
+
+    if let Some(s) = state.image_capture.sessions.get_mut(&session_id) {
+        s.damage = SessionDamage::None;
+    }
+    if let Some(f) = state.image_capture.frames.get_mut(&frame_id) {
+        f.waiting_on_dst_fence = true;
+        f.submitted_damage = prior;
+    }
+    state.image_capture.abort_all_for_session_lock();
+    assert!(
+        state
+            .image_capture
+            .sessions
+            .get(&session_id)
+            .is_some_and(|s| !s.damage.is_empty())
+    );
+    frame.destroy();
+}
+
+#[test]
+fn post_commit_buffer_handler_projects_damage_rects_when_tracking_enabled() {
+    let (mut display, mut state) = init_test_compositor(320, 240);
+    state.track_renderer_buffers = true;
+    let mut win = TestWindow::open(&mut display, &mut state, "tracked-win");
+    let win_qh = win.app.queue.handle();
+    let win_shm = win.app.state.shm.clone().expect("win shm");
+    let (_wf, _wp, wb) = create_shm_buffer(
+        &win_shm,
+        &win_qh,
+        (100, 80),
+        (wl_shm::Format::Argb8888, [255; 4]),
+    );
+
+    win.surf.attach(Some(&wb), 0, 0);
+    win.surf.damage_buffer(0, 0, 100, 80);
+    win.surf.commit();
+    win.app.pump(&mut display, &mut state);
+
+    let mut cap = connect(&mut display, &mut state);
+    let cap_qh = cap.queue.handle();
+    let out_mgr = cap.state.output_source_mgr.clone().expect("output mgr");
+    let copy_mgr = cap.state.copy_mgr.clone().expect("copy mgr");
+    let wl_out = cap.state.outputs[0].clone();
+    let src = out_mgr.create_source(&wl_out, &cap_qh, ());
+    let sess_slot = cap.state.alloc_session_slot();
+    let _sess = copy_mgr.create_session(
+        &src,
+        ext_image_copy_capture_manager_v1::Options::empty(),
+        &cap_qh,
+        sess_slot,
+    );
+    cap.pump(&mut display, &mut state);
+
+    // First commit primes `LastCaptureSurfaceCommit`.
+    win.surf.attach(Some(&wb), 0, 0);
+    win.surf.damage_buffer(0, 0, 100, 80);
+    win.surf.commit();
+    win.app.pump(&mut display, &mut state);
+    for s in state.image_capture.sessions.values_mut() {
+        s.has_delivered_frame = true;
+        s.damage = SessionDamage::None;
+    }
+
+    // Second commit should emit bounded projected sub-rect damage instead of Full.
+    win.surf.attach(Some(&wb), 0, 0);
+    win.surf.damage_buffer(10, 12, 20, 24);
+    win.surf.commit();
+    win.app.pump(&mut display, &mut state);
+    let sess = state
+        .image_capture
+        .sessions
+        .values()
+        .next()
+        .expect("session");
+    match &sess.damage {
+        SessionDamage::Rects(rects) => {
+            assert!(!rects.is_empty());
+            assert!(rects[0].width < 320 && rects[0].height < 240);
+        }
+        other => panic!("expected projected sub-rect commit damage, got {other:?}"),
+    }
+    win.close(&mut display, &mut state);
+}

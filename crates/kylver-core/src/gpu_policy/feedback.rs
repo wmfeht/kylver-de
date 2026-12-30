@@ -43,6 +43,7 @@ pub struct SurfaceFeedbackInput<'a> {
     pub is_fullscreen: bool,
     pub has_shader_override: bool,
     pub has_active_capture_or_recording: bool,
+    pub capture_tap_supported: bool,
     pub in_structural_transition: bool,
     pub overlay_state: SurfaceOverlayState,
     pub render_sampleable_formats: &'a [DmabufFormatPair],
@@ -87,7 +88,7 @@ fn dedup_formats(formats: impl IntoIterator<Item = DmabufFormatPair>) -> Vec<Dma
 fn can_advertise_scanout_tranche(input: &SurfaceFeedbackInput<'_>) -> bool {
     input.is_fullscreen
         && !input.has_shader_override
-        && !input.has_active_capture_or_recording
+        && (!input.has_active_capture_or_recording || input.capture_tap_supported)
         && !input.in_structural_transition
         && input.overlay_state != SurfaceOverlayState::SustainedOpaqueModal
 }
@@ -206,6 +207,7 @@ mod tests {
             is_fullscreen: false,
             has_shader_override: false,
             has_active_capture_or_recording: false,
+            capture_tap_supported: false,
             in_structural_transition: false,
             overlay_state: SurfaceOverlayState::None,
             render_sampleable_formats: &sampleable,
@@ -238,6 +240,7 @@ mod tests {
             is_fullscreen: true,
             has_shader_override: false,
             has_active_capture_or_recording: false,
+            capture_tap_supported: false,
             in_structural_transition: false,
             overlay_state: SurfaceOverlayState::None,
             render_sampleable_formats: &sampleable,
@@ -268,6 +271,7 @@ mod tests {
             is_fullscreen: true,
             has_shader_override: false,
             has_active_capture_or_recording: false,
+            capture_tap_supported: false,
             in_structural_transition: false,
             overlay_state: SurfaceOverlayState::None,
             render_sampleable_formats: &sampleable,
@@ -312,6 +316,7 @@ mod tests {
             is_fullscreen: true,
             has_shader_override: false,
             has_active_capture_or_recording: false,
+            capture_tap_supported: false,
             in_structural_transition: false,
             overlay_state: SurfaceOverlayState::TransientUnpromoted,
             render_sampleable_formats: &sampleable,
@@ -333,6 +338,7 @@ mod tests {
             is_fullscreen: true,
             has_shader_override: false,
             has_active_capture_or_recording: false,
+            capture_tap_supported: false,
             in_structural_transition: false,
             overlay_state: SurfaceOverlayState::PromotedToHardwarePlane,
             render_sampleable_formats: &sampleable,
@@ -356,6 +362,7 @@ mod tests {
             is_fullscreen: true,
             has_shader_override: false,
             has_active_capture_or_recording: false,
+            capture_tap_supported: false,
             in_structural_transition: false,
             overlay_state: SurfaceOverlayState::None,
             render_sampleable_formats: &sampleable,
@@ -393,6 +400,58 @@ mod tests {
             assert_eq!(
                 plan.fallback_tranche().expect("fallback").target_device,
                 R_DEV
+            );
+        }
+    }
+
+    #[test]
+    fn active_capture_retains_scanout_tranche_when_capture_tap_supported() {
+        let sampleable = render_sampleable();
+        let d_plane = d_primary_plane();
+        let base = SurfaceFeedbackInput {
+            render_device: R_DEV,
+            output_device: D_DEV,
+            is_fullscreen: true,
+            has_shader_override: false,
+            has_active_capture_or_recording: true,
+            capture_tap_supported: true,
+            in_structural_transition: false,
+            overlay_state: SurfaceOverlayState::None,
+            render_sampleable_formats: &sampleable,
+            output_primary_plane_formats: &d_plane,
+            default_feedback_fourccs: &[FOURCC_XR24],
+        };
+
+        let retained = plan_surface_dmabuf_feedback(&base);
+        assert_eq!(
+            retained.scanout_tranche().expect("scanout").target_device,
+            D_DEV
+        );
+
+        let revoked = plan_surface_dmabuf_feedback(&SurfaceFeedbackInput {
+            capture_tap_supported: false,
+            ..base.clone()
+        });
+        assert!(revoked.scanout_tranche().is_none());
+
+        for blocked in [
+            SurfaceFeedbackInput {
+                has_shader_override: true,
+                ..base.clone()
+            },
+            SurfaceFeedbackInput {
+                in_structural_transition: true,
+                ..base.clone()
+            },
+            SurfaceFeedbackInput {
+                overlay_state: SurfaceOverlayState::SustainedOpaqueModal,
+                ..base
+            },
+        ] {
+            assert!(
+                plan_surface_dmabuf_feedback(&blocked)
+                    .scanout_tranche()
+                    .is_none()
             );
         }
     }

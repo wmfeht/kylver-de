@@ -49,7 +49,7 @@ pub(super) fn render_composited_cpu_fallback_frame_for_slot(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
-) -> Result<(), GpuError> {
+) -> Result<bool, GpuError> {
     let output_u32 = slot.physical_size_u32();
     let (slot_index, dumb_slot, fb_handle) = prepare_cpu_dumb_and_target(rt, slot, output_u32)?;
 
@@ -73,7 +73,7 @@ pub(super) fn render_composited_cpu_fallback_frame_for_slot(
         (&ctx, output_u32, include_cursor),
         (acquire_waits, &client_syncs),
     )?;
-    run_cpu_fallback_captures(rt, slot, output_u32, include_cursor);
+    let ran_capture = run_cpu_fallback_captures(rt, slot, output_u32, include_cursor);
     let xrgb_pixels = readback_cpu_target_pixels(rt, slot, &client_syncs)?;
 
     // Readback waited for GPU completion; bridge or signal client release timeline points cleanly.
@@ -95,6 +95,7 @@ pub(super) fn render_composited_cpu_fallback_frame_for_slot(
         ctx,
         (slot_index, dumb_slot, fb_handle, output_u32),
     )
+    .map(|()| ran_capture)
 }
 
 fn prepare_cpu_dumb_and_target(
@@ -176,13 +177,12 @@ fn render_scene_into_cpu_target(
     let target_spec = build_slot_render_target_spec(slot, ctx.logical_rect, output_u32);
     let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
 
-    std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
-    let render_res = rt.scene.render_output_frame_into_view_with_scanout(
-        &mut rt.state,
-        &mut rt.panel_host,
+    let request = crate::backend::scene::FrameRenderTarget::new(
         target_view,
         Some(target_tex),
         wgpu::TextureFormat::Bgra8Unorm,
+    )
+    .output(
         target_spec,
         StageBRenderOptions {
             include_cursor,
@@ -190,20 +190,24 @@ fn render_scene_into_cpu_target(
             only_window: None,
             target_source_key: None,
         },
-        StageBScanoutSubmission {
-            contents: Some(&mut slot.rendered),
-            acquire_slot: None,
-            release_slot: None,
-            explicit_sync: Some(StageBExplicitSyncBatch {
-                pool: &mut rt.explicit_sync,
-                waits: acquire_waits,
-                signal: None,
-                outcome: &mut sync_outcome,
-            }),
-            damage: None,
-        },
+    )
+    .with_scanout(StageBScanoutSubmission {
+        contents: Some(&mut slot.rendered),
+        acquire_slot: None,
+        release_slot: None,
+        explicit_sync: Some(StageBExplicitSyncBatch {
+            pool: &mut rt.explicit_sync,
+            waits: acquire_waits,
+            signal: None,
+            outcome: &mut sync_outcome,
+        }),
+        damage: None,
+    });
+    let render_res = rt.scene.render_frame_with_scanout_backdrop(
+        (&mut rt.state, &mut rt.panel_host),
+        &mut slot.backdrop_blur,
+        request,
     );
-    std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
 
     if let Err(err) = render_res {
         wait_if_not_device_lost(rt, &err);
@@ -218,13 +222,13 @@ fn run_cpu_fallback_captures(
     slot: &DrmOutputSlot,
     output_u32: (u32, u32),
     include_cursor: bool,
-) {
+) -> bool {
     let (is_primary_capture_slot, had_capture_work) = slot_capture_work_flags(rt, slot);
     if !had_capture_work {
-        return;
+        return false;
     }
     let Some(target_tex) = slot.cpu_fallback.target_texture() else {
-        return;
+        return false;
     };
     let sdr_has_cal_override = !slot.hdr_enabled
         && has_calibration_shader_override(&rt.state, slot.output_id, slot.hdr_enabled);
@@ -240,7 +244,16 @@ fn run_cpu_fallback_captures(
         rendered_target,
         include_cursor,
         is_primary_capture_slot,
+        crate::image_capture::AsyncCaptureContext {
+            explicit_sync: Some(&mut rt.explicit_sync),
+            source_surface: None,
+            source_pin: None,
+            pinned_slots: Some(&mut rt.pinned_slots),
+            skip_outputs: None,
+        },
     );
+    super::event_loop::register_pending_async_capture_sources(rt);
+    true
 }
 
 fn readback_cpu_target_pixels(
@@ -433,16 +446,22 @@ fn record_cpu_fallback_submitted(
     slot.damage_tracker.invalidate_full();
     slot.active_overlay_planes.clear();
     let receipts = slot.take_receipts(rt);
-    slot.pending_frame = Some(PresentedFrame::composited(
-        PresentedBuffer::CompositedDumb {
-            slot_index,
-            _slot: dumb_slot,
-        },
-        feedbacks,
-        std::mem::take(&mut slot.rendered),
-        receipts,
-        None,
-    ));
+    let rendered = std::mem::take(&mut slot.rendered);
+    super::runtime::replace_slot_pending_frame(
+        slot,
+        PresentedFrame::composited(
+            PresentedBuffer::CompositedDumb {
+                slot_index,
+                _slot: dumb_slot,
+            },
+            feedbacks,
+            rendered,
+            receipts,
+            None,
+        ),
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     slot.vblank_pending = true;
     slot.clear_async_flip_state();
     let frame_interval = slot_frame_interval(slot);

@@ -373,13 +373,7 @@ impl Drop for ActiveRequestGuard {
 }
 
 mod session_dbus {
-    use std::collections::HashMap;
-
-    use zbus::{
-        message::Header,
-        object_server::SignalEmitter,
-        zvariant::{OwnedObjectPath, OwnedValue},
-    };
+    use zbus::{message::Header, object_server::SignalEmitter, zvariant::OwnedObjectPath};
 
     use super::{PORTAL_SESSION_VERSION, SessionRegistry};
 
@@ -402,10 +396,7 @@ mod session_dbus {
         }
 
         #[zbus(signal, name = "Closed")]
-        pub(super) async fn closed(
-            emitter: &SignalEmitter<'_>,
-            details: HashMap<String, OwnedValue>,
-        ) -> zbus::Result<()>;
+        pub(super) async fn closed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
         #[zbus(property, name = "version")]
         pub(super) fn version(&self) -> u32 {
@@ -625,7 +616,7 @@ impl SessionRegistry {
 async fn teardown_session_entry(
     entry: SessionEntry,
     emit_closed_signal: bool,
-    details: HashMap<String, OwnedValue>,
+    _details: HashMap<String, OwnedValue>,
 ) {
     (entry.on_close)();
 
@@ -636,7 +627,7 @@ async fn teardown_session_entry(
                 .interface::<_, PortalSessionInterface>(&entry.handle)
                 .await
         {
-            emit_session_closed(iface_ref.signal_emitter(), &entry.handle, details).await;
+            emit_session_closed(iface_ref.signal_emitter(), &entry.handle).await;
         }
         let _ = conn
             .object_server()
@@ -648,9 +639,8 @@ async fn teardown_session_entry(
 async fn emit_session_closed(
     emitter: &zbus::object_server::SignalEmitter<'_>,
     handle: &OwnedObjectPath,
-    details: HashMap<String, OwnedValue>,
 ) {
-    if let Err(err) = PortalSessionInterface::closed(emitter, details).await {
+    if let Err(err) = PortalSessionInterface::closed(emitter).await {
         debug!(
             session = %handle,
             error = %err,

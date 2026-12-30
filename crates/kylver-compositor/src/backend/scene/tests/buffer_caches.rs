@@ -61,6 +61,7 @@ fn stage_b_evict_client_buffers_cleans_caches_and_scanout_reports_no_candidate_w
         output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
         output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
         has_output_hdr_shader_override: false,
+        disallow_overlays_for_capture_tap: false,
     };
     assert_eq!(
         scene_host.evaluate_output_scanout(&state, &caps),

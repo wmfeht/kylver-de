@@ -18,15 +18,15 @@ use crate::backend::damage::{
 use super::{ghost_icons::fnv1a_mix_u64, types::ResolvedSurfaceBuffer};
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct DamageProjection {
-    pub(super) src_logical_size: [f32; 2],
-    pub(super) scene_phys_size: (u32, u32),
-    pub(super) scene_scale: f32,
-    pub(super) scene_transform: OutputTransform,
+pub(crate) struct DamageProjection {
+    pub(crate) src_logical_size: [f32; 2],
+    pub(crate) scene_phys_size: (u32, u32),
+    pub(crate) scene_scale: f32,
+    pub(crate) scene_transform: OutputTransform,
 }
 
 impl DamageProjection {
-    pub(super) fn project_rect(self, logical: Rect) -> Option<PhysicalRect> {
+    pub(crate) fn project_rect(self, logical: Rect) -> Option<PhysicalRect> {
         project_logical_rect_to_physical(
             logical,
             self.src_logical_size,
@@ -397,7 +397,7 @@ impl RingHole {
         }
     }
 
-    fn absorb_pass(&mut self, anchor: Rect, mode: RenderMode) -> bool {
+    fn absorb_pass(&mut self, anchor: Rect, mode: RenderMode, hole_inset_cap: Option<f32>) -> bool {
         let RenderMode::NineSlice {
             slice_left,
             slice_top,
@@ -409,14 +409,20 @@ impl RingHole {
         else {
             return false;
         };
-        let ox0 = anchor.x - bleed.left as f32;
-        let oy0 = anchor.y - bleed.top as f32;
-        let ox1 = anchor.x + anchor.width + bleed.right as f32;
-        let oy1 = anchor.y + anchor.height + bleed.bottom as f32;
-        self.hole_x0 = self.hole_x0.max(ox0 + slice_left as f32);
-        self.hole_y0 = self.hole_y0.max(oy0 + slice_top as f32);
-        self.hole_x1 = self.hole_x1.min(ox1 - slice_right as f32);
-        self.hole_y1 = self.hole_y1.min(oy1 - slice_bottom as f32);
+        let eff_inset = |slice: u32, bleed_side: u32| -> f32 {
+            let patch_inset = slice as f32 - bleed_side as f32;
+            hole_inset_cap.map_or(patch_inset, |cap| patch_inset.min(cap))
+        };
+        self.hole_x0 = self
+            .hole_x0
+            .max(anchor.x + eff_inset(slice_left, bleed.left));
+        self.hole_y0 = self.hole_y0.max(anchor.y + eff_inset(slice_top, bleed.top));
+        self.hole_x1 = self
+            .hole_x1
+            .min(anchor.x + anchor.width - eff_inset(slice_right, bleed.right));
+        self.hole_y1 = self
+            .hole_y1
+            .min(anchor.y + anchor.height - eff_inset(slice_bottom, bleed.bottom));
         true
     }
 
@@ -436,13 +442,19 @@ pub(super) fn project_nine_slice_ring_hole(
     if plan.tab_indicator.is_some() || plan.label.is_some() {
         return None;
     }
-    let passes = [plan.underlay, plan.overlay];
-    if passes.iter().all(Option::is_none) {
+    let passes = [
+        (plan.underlay, plan.underlay_hole_inset),
+        (plan.overlay, None),
+    ];
+    if passes.iter().all(|(p, _)| p.is_none()) {
         return Some(outer_bounds);
     }
     let mut ring = RingHole::from_anchor(anchor);
-    for (_, mode, _, _) in passes.into_iter().flatten() {
-        if !ring.absorb_pass(anchor, mode) {
+    for (pass, inset_cap) in passes {
+        let Some((_, mode, _, _)) = pass else {
+            continue;
+        };
+        if !ring.absorb_pass(anchor, mode, inset_cap) {
             return None;
         }
     }
@@ -488,6 +500,7 @@ mod tests {
             .expect("outer bounds");
         let plan = super::super::types::WindowDecorationPlan {
             client_radii: [0.0; 4],
+            underlay_hole_inset: None,
             underlay: Some((
                 DecorationSurfaceId::NineSlicePatch(1),
                 sample_nine_slice_mode((40, 40, 40, 45), 85),
@@ -598,6 +611,7 @@ mod tests {
     fn plan_for_bleed(bleed: u32, slice: u32) -> super::super::types::WindowDecorationPlan {
         super::super::types::WindowDecorationPlan {
             client_radii: [0.0; 4],
+            underlay_hole_inset: None,
             underlay: Some((
                 DecorationSurfaceId::NineSlicePatch(1),
                 sample_nine_slice_mode((bleed, bleed, bleed, bleed), slice),
@@ -666,6 +680,7 @@ mod tests {
         // 3. Transition active NineSlice -> empty decoration (e.g. Everfjord focused borderless).
         let empty_plan = super::super::types::WindowDecorationPlan {
             client_radii: [0.0; 4],
+            underlay_hole_inset: None,
             underlay: None,
             overlay: None,
             label: None,
@@ -782,5 +797,49 @@ mod tests {
             "rotated fractional-scale interior must stay undamaged: {r3:?} vs {rotated_interior:?}"
         );
         assert!(r3.iter().all(|r| r.right() <= 1920 && r.bottom() <= 1080));
+    }
+
+    #[test]
+    fn punched_underlay_hole_inset_tightens_ring_hole_against_large_shadow_slice() {
+        let proj = DamageProjection {
+            src_logical_size: [3840.0, 2160.0],
+            scene_phys_size: (3840, 2160),
+            scene_scale: 1.0,
+            scene_transform: OutputTransform::Normal,
+        };
+        let anchor = Rect::new(100.0, 100.0, 2093.0, 2106.0);
+        let outer = proj
+            .project_rect(Rect::new(60.0, 60.0, 2173.0, 2196.0))
+            .expect("outer bounds");
+        let base_plan = super::super::types::WindowDecorationPlan {
+            client_radii: [16.0; 4],
+            underlay_hole_inset: None,
+            underlay: Some((
+                DecorationSurfaceId::NineSlicePatch(1),
+                sample_nine_slice_mode((40, 40, 40, 48), 94),
+                200,
+                200,
+            )),
+            overlay: Some((
+                DecorationSurfaceId::NineSlicePatch(2),
+                sample_nine_slice_mode((3, 3, 3, 3), 23),
+                64,
+                64,
+            )),
+            label: None,
+            tab_indicator: None,
+        };
+        let tight_plan = super::super::types::WindowDecorationPlan {
+            underlay_hole_inset: Some(27.0),
+            ..base_plan
+        };
+
+        let wide_hole = project_nine_slice_ring_hole(proj, anchor, outer, base_plan).expect("wide");
+        let tight_hole =
+            project_nine_slice_ring_hole(proj, anchor, outer, tight_plan).expect("tight");
+        assert!(tight_hole.area() > wide_hole.area());
+        assert_eq!(tight_hole.x, 128);
+        assert_eq!(tight_hole.y, 128);
+        assert_eq!(wide_hole.x, 155);
     }
 }

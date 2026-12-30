@@ -199,6 +199,11 @@ impl PowerState {
     }
 
     #[must_use]
+    pub fn has_user_input_dpms_state(&self) -> bool {
+        self.dpms_global_off.is_some() || !self.dpms_output_override.is_empty()
+    }
+
+    #[must_use]
     pub fn resolve_output(
         &self,
         output: PowerOutputInput,
@@ -402,7 +407,7 @@ impl PowerState {
         is_locked: bool,
         outputs: &[PowerOutputInput],
     ) -> UserInputOutcome {
-        if !kind.is_user_input() {
+        if !kind.is_user_input() || !self.has_user_input_dpms_state() {
             return UserInputOutcome {
                 woke_any_output: false,
                 arm_wake_key_swallow: false,

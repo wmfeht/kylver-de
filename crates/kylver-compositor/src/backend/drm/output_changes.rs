@@ -264,13 +264,17 @@ fn apply_slot_disable(
     outcome.disabled_vrr_capable = Some(slot.vrr.is_capable());
     outcome.hdr_active = Some(false);
     slot.hdr_enabled = change.hdr;
-    slot.hdr_scene_target = None;
+    rt.scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
+    rt.scene.evict_output_hdr_lut(slot.output_id.0);
     slot.hdr_needs_modeset_commit = false;
     slot.sync_sdr_pending_mode = None;
     slot.deferred_hdr_mode_sync = None;
     slot.scanout_swapchain.clear();
-    slot.current_frame = None;
-    slot.pending_frame = None;
+    super::runtime::retire_slot_presented_frames(
+        slot,
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     slot.vblank_pending = false;
     slot.scheduler.reset_vblank_phase();
     slot.busy_retry_at = None;
@@ -282,12 +286,10 @@ fn apply_slot_disable(
     slot.clear_async_flip_state();
     slot.last_direct_scanout_format = None;
     slot.rejected_async_flip_formats.clear();
+    slot.rejected_capture_tap_formats.clear();
     slot.tearing_policy = update.tearing_policy;
     slot.backdrop_blur.invalidate();
-    let _ = rt
-        .scene
-        .compositor
-        .evict_cached_backdrops_for_output(slot.output_id.0);
+    rt.scene.evict_output_backdrops(slot.output_id.0);
     let _ = slot
         .dpms_prop
         .set_power(&gpu.drm, slot.connector, OutputPowerState::Off);
@@ -374,7 +376,13 @@ fn apply_slot_enable_or_update(
         return outcome;
     };
     if update.enable_crtc {
-        enable_slot_for_change(&gpu.drm, &mut rt.dpms, slot);
+        enable_slot_for_change(
+            &gpu.drm,
+            &mut rt.dpms,
+            slot,
+            &rt.loop_handle,
+            &mut rt.pending_release_syncs,
+        );
     }
     let prev_hdr = slot.hdr_enabled;
     let (next_hdr, hdr_toggled, polarity_mismatch) = resolve_slot_hdr_flags(
@@ -387,6 +395,7 @@ fn apply_slot_enable_or_update(
         switch_slot_mode_for_change(slot, update.target_id, change, (prev_hdr, next_hdr));
     let effective_hdr = update_slot_hdr_polarity(
         slot,
+        &mut rt.scene,
         gpu.gbm.as_ref(),
         (&vulkan_modifiers, supports_dmabuf_export),
         (prev_hdr, next_hdr, polarity_mismatch, update.enable_crtc),
@@ -404,16 +413,24 @@ fn apply_slot_enable_or_update(
     let scale_or_transform_changed =
         slot.scale_120 != update.scale_120 || slot.transform != update.transform;
     apply_slot_metadata_update(slot, change, update);
+    let frame_policy = if !update.enable_crtc {
+        ModesetFramePolicy::PreserveInFlightVBlank
+    } else {
+        ModesetFramePolicy::RetirePresented {
+            loop_handle: &rt.loop_handle,
+            pending_release_syncs: &mut rt.pending_release_syncs,
+        }
+    };
     outcome.clear_overlay_cache = refresh_slot_buffers_for_change(
         slot,
-        &mut rt.scene.compositor,
+        &mut rt.scene,
         &mut outcome.pending_overlay_dones,
         (
             new_phys_size,
             needs_modeset_reset,
             scale_or_transform_changed,
-            !update.enable_crtc,
         ),
+        frame_policy,
     );
     slot.last_night_light_sync = None;
     if slot.is_active() {
@@ -424,6 +441,7 @@ fn apply_slot_enable_or_update(
 
 fn update_slot_hdr_polarity(
     slot: &mut DrmOutputSlot,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     gbm: Option<&smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>>,
     vulkan: (&[kylver_gpu::DrmFormatModifier], bool),
     flags: (bool, bool, bool, bool),
@@ -441,7 +459,7 @@ fn update_slot_hdr_polarity(
         );
         slot.hdr_enabled = effective_hdr;
         if !effective_hdr {
-            slot.hdr_scene_target = None;
+            scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
         }
         slot.hdr_needs_modeset_commit = true;
         return effective_hdr;
@@ -454,34 +472,34 @@ fn update_slot_hdr_polarity(
 
 fn refresh_slot_buffers_for_change(
     slot: &mut DrmOutputSlot,
-    compositor: &mut kylver_gpu::SceneCompositor,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     pending_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
-    change_flags: (Size, bool, bool, bool),
+    change_flags: (Size, bool, bool),
+    frame_policy: ModesetFramePolicy<'_>,
 ) -> bool {
-    let (new_phys_size, needs_modeset_reset, scale_or_transform_changed, preserve_in_flight_vblank) =
-        change_flags;
+    let (new_phys_size, needs_modeset_reset, scale_or_transform_changed) = change_flags;
     if needs_modeset_reset {
         reset_slot_buffers_after_modeset(
             slot,
             new_phys_size,
-            compositor,
+            scene,
             pending_overlay_dones,
-            preserve_in_flight_vblank,
+            frame_policy,
         );
         return true;
     }
     if scale_or_transform_changed {
-        invalidate_slot_scaled_caches(slot, compositor);
+        invalidate_slot_scaled_caches(slot, scene);
     }
     false
 }
 
 fn invalidate_slot_scaled_caches(
     slot: &mut DrmOutputSlot,
-    compositor: &mut kylver_gpu::SceneCompositor,
+    scene: &mut crate::backend::scene::StageBSceneHost,
 ) {
     slot.backdrop_blur.invalidate();
-    let _ = compositor.evict_cached_backdrops_for_output(slot.output_id.0);
+    scene.evict_output_backdrops(slot.output_id.0);
     slot.damage_tracker.invalidate_full();
 }
 
@@ -489,6 +507,8 @@ fn enable_slot_for_change(
     drm: &smithay::backend::drm::DrmDevice,
     dpms: &mut crate::dpms::DpmsController,
     slot: &mut DrmOutputSlot,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, DrmRuntime>,
+    pending_release_syncs: &mut crate::syncobj::PendingReleaseSyncQueue,
 ) {
     let _ = slot
         .dpms_prop
@@ -503,8 +523,7 @@ fn enable_slot_for_change(
     slot.vrr.reset_committed_state();
     slot.clear_async_flip_state();
     slot.busy_retry_at = None;
-    slot.current_frame = None;
-    slot.pending_frame = None;
+    super::runtime::retire_slot_presented_frames(slot, loop_handle, pending_release_syncs);
     dpms.register_output(&slot.name, OutputPowerState::On);
 }
 
@@ -632,12 +651,20 @@ fn apply_slot_metadata_update(
     slot.last_direct_scanout_format = None;
 }
 
+pub(super) enum ModesetFramePolicy<'a> {
+    PreserveInFlightVBlank,
+    RetirePresented {
+        loop_handle: &'a smithay::reexports::calloop::LoopHandle<'static, DrmRuntime>,
+        pending_release_syncs: &'a mut crate::syncobj::PendingReleaseSyncQueue,
+    },
+}
+
 pub(super) fn reset_slot_buffers_after_modeset(
     slot: &mut DrmOutputSlot,
     new_phys_size: Size,
-    compositor: &mut kylver_gpu::SceneCompositor,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     pending_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
-    preserve_in_flight_vblank: bool,
+    frame_policy: ModesetFramePolicy<'_>,
 ) {
     let actual_w = u32::try_from(new_phys_size.width.max(1)).unwrap_or(1);
     let actual_h = u32::try_from(new_phys_size.height.max(1)).unwrap_or(1);
@@ -650,21 +677,26 @@ pub(super) fn reset_slot_buffers_after_modeset(
     slot.scanout_swapchain.clear();
     slot.cpu_dumb_ring.clear();
     slot.backdrop_blur.invalidate();
-    let _ = compositor.evict_cached_backdrops_for_output(slot.output_id.0);
+    scene.evict_output_backdrops(slot.output_id.0);
     slot.damage_tracker.invalidate_full();
     slot.primary_plane_has_damage_clips = false;
-    if preserve_in_flight_vblank {
-        // Keep currently attached cursor dumb buffers alive until the upcoming atomic modeset
-        // detaches the cursor plane so we never trigger `DRM_IOCTL_MODE_RMFB` on a live plane FB
-        // while an in-flight flip or modeset is pending.
-        slot.hw_cursor.invalidate_for_live_modeset();
-    } else {
-        slot.hw_cursor.reinitialize();
-        slot.current_frame = None;
-        slot.pending_frame = None;
-        pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
-        slot.vblank_pending = false;
-        slot.scheduler.reset_vblank_phase();
+    match frame_policy {
+        ModesetFramePolicy::PreserveInFlightVBlank => {
+            // Keep currently attached cursor dumb buffers alive until the upcoming atomic modeset
+            // detaches the cursor plane so we never trigger `DRM_IOCTL_MODE_RMFB` on a live plane FB
+            // while an in-flight flip or modeset is pending.
+            slot.hw_cursor.invalidate_for_live_modeset();
+        }
+        ModesetFramePolicy::RetirePresented {
+            loop_handle,
+            pending_release_syncs,
+        } => {
+            slot.hw_cursor.reinitialize();
+            super::runtime::retire_slot_presented_frames(slot, loop_handle, pending_release_syncs);
+            pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
+            slot.vblank_pending = false;
+            slot.scheduler.reset_vblank_phase();
+        }
     }
     slot.vrr.reset_committed_state();
     slot.last_night_light_sync = None;
@@ -672,6 +704,7 @@ pub(super) fn reset_slot_buffers_after_modeset(
     slot.busy_retry_at = None;
     slot.first_frame = true;
     slot.rejected_async_flip_formats.clear();
+    slot.rejected_capture_tap_formats.clear();
 }
 
 fn clear_output_gpu_overlay_cache(rt: &mut DrmRuntime, target_id: OutputId) {

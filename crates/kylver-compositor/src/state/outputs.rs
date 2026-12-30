@@ -346,6 +346,7 @@ impl KylverState {
         self.sync_cursor_output_membership();
         if reconf.is_independent && !self.core.is_locked() {
             self.image_capture.mark_output_dirty(&reconf.summary.name);
+            self.capture.mark_recording_output_dirty(id);
             self.sync_image_copy_constraints();
         }
         self.sync_image_copy_cursors();

@@ -20,7 +20,7 @@ use super::{
     render_cpu::render_composited_cpu_fallback_frame_for_slot,
     runtime::{CompositedFrameError, DrmOutputSlot, DrmRuntime},
     scanout_eval::{
-        MultiPlaneScanoutEvalInput, evaluate_drm_multi_plane_scanout,
+        CaptureTapEvalCaps, MultiPlaneScanoutEvalInput, evaluate_drm_multi_plane_scanout_with_tap,
         has_potential_direct_scanout_candidate_for_output,
     },
 };
@@ -105,6 +105,17 @@ pub(super) fn maintain_drm_wgpu_and_sync(rt: &mut DrmRuntime) -> ReclaimReport {
     if !rt.pending_release_syncs.is_empty() {
         let _ = rt.pending_release_syncs.poll_completed();
     }
+    rt.poll_deferred_gpu_pins();
+    if rt.state.image_capture.has_polling_async_dmabuf_in_flight() {
+        let released = rt
+            .state
+            .poll_async_dmabuf_jobs(rt.panel_host.context().device());
+        for pin in released {
+            rt.pinned_slots
+                .release_slot(pin.output_id(), pin.slot_key());
+        }
+    }
+    super::event_loop::drain_cancelled_async_capture_sources(rt);
     report
 }
 
@@ -145,14 +156,14 @@ pub(super) fn prepare_drm_render_tick(rt: &mut DrmRuntime) {
     super::dmabuf_feedback_sync::sync_all_per_surface_dmabuf_feedback(rt);
 }
 
-pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) {
+pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) -> bool {
     let render_started_at = Instant::now();
     let Some(mut slot) = rt.outputs.remove(&output_id) else {
-        return;
+        return false;
     };
     if !slot.is_active() {
         rt.outputs.insert(output_id, slot);
-        return;
+        return false;
     }
 
     let logical_rect = slot.logical_rect(&rt.state);
@@ -172,9 +183,11 @@ pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) 
     slot.scanout_stats.record_multi_plane(&decision);
     rt.scene.scanout_stats.record_multi_plane(&decision);
 
-    if try_slot_direct_scanout_path(rt, &mut slot, decision, &render_ctx) {
+    if let Some(handled_capture) =
+        try_slot_direct_scanout_path(rt, &mut slot, decision, &render_ctx)
+    {
         reinsert_slot_and_sync_vrr(rt, output_id, slot);
-        return;
+        return handled_capture;
     }
 
     // Either Direct Scanout was not eligible or the fast path fell back at runtime; ensure shell
@@ -183,7 +196,8 @@ pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) 
     slot.clear_async_flip_state();
     slot.last_direct_scanout_format = None;
 
-    let need_gpu_lost_recovery = render_slot_composited_with_fallback(rt, &mut slot, render_ctx);
+    let (need_gpu_lost_recovery, ran_capture_pass) =
+        render_slot_composited_with_fallback(rt, &mut slot, render_ctx);
     if slot.drm_surface.is_none() {
         teardown_detached_slot_after_escape_failure(rt, output_id, slot);
         if rt.session_active {
@@ -192,12 +206,13 @@ pub(super) fn render_drm_output_frame(rt: &mut DrmRuntime, output_id: OutputId) 
         if need_gpu_lost_recovery {
             recover_drm_gpu_lost(rt);
         }
-        return;
+        return ran_capture_pass;
     }
     reinsert_slot_and_sync_vrr(rt, output_id, slot);
     if need_gpu_lost_recovery {
         recover_drm_gpu_lost(rt);
     }
+    ran_capture_pass
 }
 
 fn sync_slot_content_type(rt: &DrmRuntime, slot: &mut DrmOutputSlot) {
@@ -250,6 +265,19 @@ fn evaluate_slot_scanout_decision(
         };
     }
     let async_flip_caps = rt.slot_async_flip_caps(slot);
+    let disallow_overlays_for_capture_tap =
+        super::direct_scanout_tap::output_has_capture_due_for_tap(&rt.state, slot.output_id);
+    let secondary_reverse_copy_available = slot.gpu_node != rt.primary_node
+        && rt
+            .gpu_active(slot.gpu_node)
+            .and_then(|g| g.transfer_ctx.as_ref())
+            .is_some_and(|t| !t.is_device_lost())
+        && rt.panel_host.context().supports_dmabuf_export()
+        && !rt
+            .panel_host
+            .context()
+            .capabilities()
+            .is_software_rasterizer;
     let caps = OutputScanoutCaps {
         output_size: slot.physical_size,
         scale: slot.scale_f32(),
@@ -272,17 +300,25 @@ fn evaluate_slot_scanout_decision(
             kylver_gpu::ScanoutPrimaries::Rec709
         },
         has_output_hdr_shader_override: slot.output_hdr_shader_override_active(&rt.state),
+        disallow_overlays_for_capture_tap,
     };
-    evaluate_drm_multi_plane_scanout(MultiPlaneScanoutEvalInput {
-        state: &rt.state,
-        scene: &rt.scene,
-        panel_host: &rt.panel_host,
-        output_id: slot.output_id,
-        logical_rect: ctx.logical_rect,
-        pointer_on_this_output: ctx.pointer_on_this_output,
-        caps: &caps,
-        overlay_planes: &slot.overlay_plane_caps,
-    })
+    evaluate_drm_multi_plane_scanout_with_tap(
+        MultiPlaneScanoutEvalInput {
+            state: &rt.state,
+            scene: &rt.scene,
+            panel_host: &rt.panel_host,
+            output_id: slot.output_id,
+            logical_rect: ctx.logical_rect,
+            pointer_on_this_output: ctx.pointer_on_this_output,
+            caps: &caps,
+            overlay_planes: &slot.overlay_plane_caps,
+        },
+        CaptureTapEvalCaps {
+            rejected_capture_tap_formats: Some(&slot.rejected_capture_tap_formats),
+            secondary_reverse_copy_available,
+            supports_rotated_tap: rt.scene.has_capture_context(),
+        },
+    )
 }
 
 fn try_slot_direct_scanout_path(
@@ -290,9 +326,9 @@ fn try_slot_direct_scanout_path(
     slot: &mut DrmOutputSlot,
     decision: MultiPlaneScanoutDecision,
     ctx: &CompositedRenderContext,
-) -> bool {
+) -> Option<bool> {
     if rt.state.core.is_locked() {
-        return false;
+        return None;
     }
     let MultiPlaneScanoutDecision::DirectScanout {
         window_id,
@@ -302,7 +338,7 @@ fn try_slot_direct_scanout_path(
         allow_async_flip,
     } = decision
     else {
-        return false;
+        return None;
     };
     let req = DirectScanoutRequest {
         window_id,
@@ -315,14 +351,14 @@ fn try_slot_direct_scanout_path(
         render_started_at: ctx.render_started_at,
     };
     match try_direct_scanout_frame_for_slot(rt, slot, req) {
-        Ok(()) => {
+        Ok(handled_capture) => {
             slot.last_frame_direct_scanout = true;
-            true
+            Some(handled_capture)
         }
         Err(fallback_reason) => {
             slot.scanout_stats.record_fallback(fallback_reason);
             rt.scene.scanout_stats.record_fallback(fallback_reason);
-            false
+            None
         }
     }
 }
@@ -331,7 +367,7 @@ fn handle_cpu_fallback_frame(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
-) -> bool {
+) -> (bool, bool) {
     super::cross_gpu::cancel_pending_foreign_acquire_waits(
         &mut rt.explicit_sync,
         &mut slot.cross_gpu.pending_foreign_acquire_waits,
@@ -340,42 +376,51 @@ fn handle_cpu_fallback_frame(
         &mut slot.cross_gpu.pending_foreign_copy_sync_fds,
     );
     let mut need_gpu_lost_recovery = false;
-    if let Err(err) = render_composited_cpu_fallback_frame_for_slot(rt, slot, ctx) {
-        if matches!(err, GpuError::DeviceLost) {
-            need_gpu_lost_recovery = true;
-        } else {
-            warn!(
-                output_id = ?slot.output_id,
-                connector = %slot.name,
-                error = %err,
-                "failed to render DRM CPU-fallback frame"
-            );
-            schedule_modeset_retry_if_armed(slot, rt.session_active);
+    let ran_capture = match render_composited_cpu_fallback_frame_for_slot(rt, slot, ctx) {
+        Ok(ran) => ran,
+        Err(err) => {
+            if matches!(err, GpuError::DeviceLost) {
+                need_gpu_lost_recovery = true;
+            } else {
+                warn!(
+                    output_id = ?slot.output_id,
+                    connector = %slot.name,
+                    error = %err,
+                    "failed to render DRM CPU-fallback frame"
+                );
+                schedule_modeset_retry_if_armed(slot, rt.session_active);
+            }
+            false
         }
-    }
+    };
     super::foreign_surface_sync::flush_pending_foreign_r_done(rt, slot, None);
-    need_gpu_lost_recovery
+    (need_gpu_lost_recovery, ran_capture)
 }
 
 fn render_slot_composited_with_fallback(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
-) -> bool {
+) -> (bool, bool) {
     let mut need_gpu_lost_recovery = false;
     let mut handled = false;
+    let mut ran_capture = false;
 
     if !rt.slot_uses_cpu_fallback(slot) {
         super::foreign_surface_sync::prepare_foreign_surfaces_for_slot(rt, slot);
-        let (dmabuf_handled, dmabuf_gpu_lost) = try_dmabuf_composited_path(rt, slot, ctx);
+        let (dmabuf_handled, dmabuf_gpu_lost, dmabuf_ran_capture) =
+            try_dmabuf_composited_path(rt, slot, ctx);
         handled = dmabuf_handled;
         need_gpu_lost_recovery = dmabuf_gpu_lost;
+        ran_capture = dmabuf_ran_capture;
     }
 
     if !handled {
-        need_gpu_lost_recovery |= handle_cpu_fallback_frame(rt, slot, ctx);
+        let (cpu_gpu_lost, cpu_ran_capture) = handle_cpu_fallback_frame(rt, slot, ctx);
+        need_gpu_lost_recovery |= cpu_gpu_lost;
+        ran_capture |= cpu_ran_capture;
     }
-    need_gpu_lost_recovery
+    (need_gpu_lost_recovery, ran_capture)
 }
 
 fn schedule_modeset_retry_if_armed(slot: &mut DrmOutputSlot, session_active: bool) {
@@ -393,10 +438,10 @@ fn try_dmabuf_composited_path(
     rt: &mut DrmRuntime,
     slot: &mut DrmOutputSlot,
     ctx: CompositedRenderContext,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     match render_composited_dmabuf_frame_for_slot(rt, slot, ctx) {
-        Ok(()) => (true, false),
-        Err(CompositedFrameError::DeviceLost) => (true, true),
+        Ok(ran_capture) => (true, false, ran_capture),
+        Err(CompositedFrameError::DeviceLost) => (true, true, false),
         Err(CompositedFrameError::FallbackToCpu(reason)) => {
             if slot.hdr_enabled {
                 warn!(
@@ -414,9 +459,9 @@ fn try_dmabuf_composited_path(
                     "DMA-BUF scanout slot path unavailable; falling back to CPU dumb-buffer scanout"
                 );
             }
-            (false, false)
+            (false, false, false)
         }
-        Err(CompositedFrameError::HdrRevertedToSdr) => (true, false),
+        Err(CompositedFrameError::HdrRevertedToSdr) => (true, false, false),
         Err(CompositedFrameError::Busy) => {
             debug!(
                 output_id = ?slot.output_id,
@@ -425,7 +470,7 @@ fn try_dmabuf_composited_path(
             );
             slot.busy_retry_at = Some(Instant::now() + DRM_EBUSY_RETRY_DELAY);
             slot.needs_redraw = true;
-            (true, false)
+            (true, false, false)
         }
         Err(CompositedFrameError::Inactive) => {
             debug!(
@@ -433,7 +478,7 @@ fn try_dmabuf_composited_path(
                 connector = %slot.name,
                 "DRM device inactive during composited commit; skipping retry and escalation"
             );
-            (true, false)
+            (true, false, false)
         }
         Err(CompositedFrameError::RetryLater(reason)) => {
             warn!(
@@ -443,7 +488,7 @@ fn try_dmabuf_composited_path(
                 "failed to render composited DRM DMA-BUF frame"
             );
             schedule_modeset_retry_if_armed(slot, rt.session_active);
-            (true, false)
+            (true, false, false)
         }
     }
 }
@@ -463,6 +508,7 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.pending_release_syncs.signal_all_and_clear();
     rt.explicit_sync.reset_for_gpu_lost();
     rt.state.image_capture.fail_pending_async_shm_for_gpu_lost();
+    rt.clear_async_capture_runtime();
     // Drain D's in-flight transfers and evict D's imported staging VkImages strictly BEFORE
     // `rt.scene.reset_for_gpu_lost` destroys R's old VkDevice.
     super::cross_gpu::evict_secondary_staging_for_primary_gpu_lost(rt);
@@ -478,8 +524,19 @@ pub(super) fn recover_drm_gpu_lost(rt: &mut DrmRuntime) {
     rt.wgpu_maintenance.reset();
     super::cross_gpu::probe_all_active_secondary_gpu_tiers(rt);
     let primary_formats = rt.primary_plane_formats_for_dmabuf();
-    let _ = rt.state.init_dmabuf_from_vulkan(
+    let capture_modifiers = if rt
+        .panel_host
+        .context()
+        .capabilities()
+        .supports_dmabuf_export
+    {
+        rt.panel_host.context().capture_format_modifiers()
+    } else {
+        &[]
+    };
+    let _ = rt.state.init_dmabuf_from_vulkan_with_capture(
         rt.panel_host.context().drm_format_modifiers(),
+        capture_modifiers,
         Some(&primary_formats),
         Some(rt.render_node.dev_id()),
     );
@@ -500,7 +557,7 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
         slot.drain_direct_scanout_releases();
         // Drop per-slot linear HDR scene target strictly BEFORE `rt.scene.reset_for_gpu_lost`
         // destroys the old `VkDevice`.
-        slot.hdr_scene_target = None;
+        rt.scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
         slot.cross_gpu.clear();
         slot.scanout_swapchain.clear();
         slot.cpu_fallback.clear();
@@ -516,6 +573,7 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
         slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
         slot.rejected_async_flip_formats.clear();
+        slot.rejected_capture_tap_formats.clear();
         slot.scheduler.reset_vblank_phase();
         slot.vrr.reset_committed_state();
         if slot.hdr_enabled {

@@ -1,6 +1,93 @@
 // SPDX-License-Identifier: MIT
 
-use super::*;
+use std::{
+    ffi::{CStr, c_char},
+    os::fd::AsRawFd,
+};
+
+use super::{slots::SlotBacking, *};
+
+#[expect(
+    dead_code,
+    reason = "PipeWire 1.2+ ABI constant reserved for explicit SPA_DATA_SyncObj attachment"
+)]
+pub(crate) const SPA_DATA_SYNCOBJ: u32 = 5;
+pub(crate) const SPA_META_SYNC_TIMELINE: u32 = 9;
+#[expect(
+    dead_code,
+    reason = "PipeWire 1.2+ ABI constant reserved for explicit SPA_PARAM_BUFFERS_metaType negotiation"
+)]
+pub(crate) const SPA_PARAM_BUFFERS_META_TYPE: u32 = 7;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "PipeWire 1.2+ ABI flag pinned by unit tests and used once syncobj timelines are attached"
+    )
+)]
+pub(crate) const SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE: u32 = 1 << 0;
+pub(crate) const SPA_VIDEO_TRANSFER_SMPTE2084: u32 = 14;
+pub(crate) const SPA_VIDEO_COLOR_PRIMARIES_BT2020: u32 = 7;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SpaMetaSyncTimeline {
+    pub(crate) flags: u32,
+    pub(crate) padding: u32,
+    pub(crate) acquire_point: u64,
+    pub(crate) release_point: u64,
+}
+
+const _: () = {
+    assert!(size_of::<SpaMetaSyncTimeline>() == 24);
+};
+
+#[expect(
+    unsafe_code,
+    reason = "declaring libpipewire's pw_get_library_version C symbol for runtime PipeWire 1.2+ feature gating"
+)]
+unsafe extern "C" {
+    fn pw_get_library_version() -> *const c_char;
+}
+
+#[must_use]
+pub fn parse_pipewire_version(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.trim().split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let micro_raw = parts.next()?;
+    let micro_digits: String = micro_raw.chars().take_while(char::is_ascii_digit).collect();
+    if micro_digits.is_empty() {
+        return None;
+    }
+    let micro = micro_digits.parse::<u32>().ok()?;
+    Some((major, minor, micro))
+}
+
+#[must_use]
+pub fn pipewire_library_version() -> Option<(u32, u32, u32)> {
+    #[expect(
+        unsafe_code,
+        reason = "calling pw_get_library_version to read libpipewire's static version string"
+    )]
+    // SAFETY: `pw_get_library_version` returns a pointer to a static NUL-terminated string.
+    let ptr = unsafe { pw_get_library_version() };
+    if ptr.is_null() {
+        return None;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "converting static C string returned by pw_get_library_version"
+    )]
+    // SAFETY: `ptr` is non-null and points to libpipewire's static NUL-terminated version string.
+    let version = unsafe { CStr::from_ptr(ptr) }.to_str().ok()?;
+    parse_pipewire_version(version)
+}
+
+#[must_use]
+pub fn pipewire_supports_sync_timeline() -> bool {
+    pipewire_library_version().is_some_and(|v| v >= (1, 2, 0))
+}
 
 fn valid_array<T>(ptr: *mut T, count: usize) -> bool {
     !ptr.is_null() && count != 0 && ptr.is_aligned()
@@ -10,222 +97,25 @@ fn fits_meta<T>(ptr: *mut T, size: usize) -> bool {
     !ptr.is_null() && size >= size_of::<T>() && ptr.is_aligned()
 }
 
-pub(super) struct DequeuedBuffer<'a> {
-    stream: &'a Stream,
-    raw: NonNull<pw_sys::pw_buffer>,
+pub(super) fn stream_dequeue_raw_buffer(stream: &Stream) -> Option<NonNull<pw_sys::pw_buffer>> {
+    #[expect(
+        unsafe_code,
+        reason = "dequeue_raw_buffer is required to manage explicit ALLOC_BUFFERS slots without RAII auto-queue"
+    )]
+    // SAFETY: `stream` is live and accessed strictly on the `pw-screencast` main-loop thread
+    // with no RefCell borrow held.
+    let raw = unsafe { stream.dequeue_raw_buffer() };
+    NonNull::new(raw)
 }
 
-impl<'a> DequeuedBuffer<'a> {
-    pub(super) fn dequeue(stream: &'a Stream) -> Option<Self> {
-        #[expect(
-            unsafe_code,
-            reason = "pipewire 0.8 requires dequeue_raw_buffer to access spa_buffer metadata and mapped plane pointers"
-        )]
-        // SAFETY: `stream` is a live PipeWire stream accessed exclusively on the
-        // `pw-screencast` main-loop thread; `dequeue_raw_buffer` returns either NULL or a
-        // valid `pw_buffer` owned by `stream` until queued back.
-        let raw = unsafe { stream.dequeue_raw_buffer() };
-        NonNull::new(raw).map(|raw| Self { stream, raw })
-    }
-
-    pub(super) fn populate_primary_plane_from_bytes(&mut self, bytes: &[u8], stride: i32) -> bool {
-        let Some(spa_buf) = self.spa_buffer() else {
-            return false;
-        };
-        // SAFETY: `spa_buf` belongs exclusively to `self` while this buffer is dequeued.
-        let Some(datas) = ({
-            #[expect(
-                unsafe_code,
-                reason = "borrowing PipeWire spa_data slice scoped strictly to &mut self"
-            )]
-            // SAFETY: `spa_buf` is valid, aligned, and uniquely owned by `self` until `Drop`.
-            unsafe {
-                spa_buffer_datas_mut(spa_buf)
-            }
-        }) else {
-            return false;
-        };
-        let Some(plane) = datas.first_mut() else {
-            return false;
-        };
-        if plane.data.is_null() {
-            return false;
-        }
-        let maxsize = plane.maxsize as usize;
-        if bytes.len() > maxsize {
-            return false;
-        }
-        let Some(chunk) = ({
-            #[expect(
-                unsafe_code,
-                reason = "borrowing PipeWire spa_chunk scoped strictly to &mut self"
-            )]
-            // SAFETY: `plane.chunk` is owned by `self`'s dequeued `pw_buffer` and checked for
-            // non-null and alignment inside `spa_data_chunk_mut`.
-            unsafe {
-                spa_data_chunk_mut(plane.chunk)
-            }
-        }) else {
-            return false;
-        };
-
-        #[expect(
-            unsafe_code,
-            reason = "copying frame bytes into PipeWire-mapped spa_data.data buffer"
-        )]
-        // SAFETY: `plane.data` is non-null and PipeWire guarantees at least `maxsize >= bytes.len()`
-        // writable bytes that do not overlap `bytes`.
-        unsafe {
-            copy_to_mem_ptr(plane.data, maxsize, bytes);
-        }
-
-        chunk.offset = 0;
-        chunk.size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        chunk.stride = stride;
-        chunk.flags = 0;
-        true
-    }
-
-    pub(super) fn mark_primary_plane_corrupted(&mut self) {
-        let Some(spa_buf) = self.spa_buffer() else {
-            return;
-        };
-        let Some(datas) = ({
-            #[expect(
-                unsafe_code,
-                reason = "borrowing PipeWire spa_data slice to flag corrupted chunk"
-            )]
-            // SAFETY: `spa_buf` is valid, aligned, and uniquely owned by `self` until `Drop`.
-            unsafe {
-                spa_buffer_datas_mut(spa_buf)
-            }
-        }) else {
-            return;
-        };
-        if let Some(plane) = datas.first_mut()
-            && let Some(chunk) = ({
-                #[expect(
-                    unsafe_code,
-                    reason = "borrowing PipeWire spa_chunk to set SPA_CHUNK_FLAG_CORRUPTED"
-                )]
-                // SAFETY: `plane.chunk` is owned by `self`'s dequeued `pw_buffer`.
-                unsafe {
-                    spa_data_chunk_mut(plane.chunk)
-                }
-            })
-        {
-            chunk.offset = 0;
-            chunk.size = 0;
-            chunk.stride = 0;
-            chunk.flags = spa_sys::SPA_CHUNK_FLAG_CORRUPTED as i32;
-        }
-    }
-
-    fn metas(&mut self) -> Option<&[spa_sys::spa_meta]> {
-        let spa_buf = self.spa_buffer()?;
-        #[expect(
-            unsafe_code,
-            reason = "borrowing PipeWire metadata only while the buffer is dequeued"
-        )]
-        // SAFETY: self exclusively owns the aligned buffer until Drop and bounds the slice lifetime.
-        unsafe {
-            spa_buffer_metas(spa_buf)
-        }
-    }
-
-    pub(super) fn write_metas(&mut self, frame: &PwVideoFrame, seq: u64, damage: &[DamageRect]) {
-        let Some(metas) = self.metas() else {
-            return;
-        };
-        for meta in metas {
-            match meta.type_ {
-                spa_sys::SPA_META_Header => {
-                    let header = spa_sys::spa_meta_header {
-                        flags: 0,
-                        offset: 0,
-                        pts: frame.pts_ns,
-                        dts_offset: 0,
-                        seq,
-                    };
-                    #[expect(
-                        unsafe_code,
-                        reason = "writing SPA_META_Header into PipeWire-owned metadata memory"
-                    )]
-                    // SAFETY: `meta.data` and `meta.size` come from `self`'s dequeued `spa_buffer`
-                    // and `write_meta_header` verifies non-null, alignment, and size.
-                    unsafe {
-                        write_meta_header(meta.data, meta.size as usize, header);
-                    }
-                }
-                spa_sys::SPA_META_VideoDamage => {
-                    #[expect(
-                        unsafe_code,
-                        reason = "writing SPA_META_VideoDamage regions into PipeWire-owned metadata memory"
-                    )]
-                    // SAFETY: `meta.data` and `meta.size` come from `self`'s dequeued `spa_buffer`
-                    // and `write_meta_damage_regions` verifies non-null, alignment, and capacity.
-                    unsafe {
-                        write_meta_damage_regions(meta.data, meta.size as usize, damage);
-                    }
-                }
-                spa_sys::SPA_META_Cursor => {
-                    if let Some(cursor_state) = frame.cursor.as_ref() {
-                        #[expect(
-                            unsafe_code,
-                            reason = "writing SPA_META_Cursor into PipeWire-owned metadata memory"
-                        )]
-                        // SAFETY: `meta.data` and `meta.size` come from `self`'s dequeued
-                        // `spa_buffer` and `write_meta_cursor` validates alignment and bounds.
-                        unsafe {
-                            write_meta_cursor(meta.data, meta.size as usize, cursor_state);
-                        }
-                    } else {
-                        #[expect(
-                            unsafe_code,
-                            reason = "invalidating stale SPA_META_Cursor entry on recycled buffer"
-                        )]
-                        // SAFETY: `meta.data` and `meta.size` come from `self`'s dequeued
-                        // `spa_buffer` and `write_meta_cursor_invalid` checks alignment and size.
-                        unsafe {
-                            write_meta_cursor_invalid(meta.data, meta.size as usize);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    pub(super) fn queue(self) {
-        drop(self);
-    }
-
-    fn spa_buffer(&self) -> Option<NonNull<spa_sys::spa_buffer>> {
-        if !self.raw.as_ptr().is_aligned() {
-            return None;
-        }
-        #[expect(
-            unsafe_code,
-            reason = "reading pw_buffer.buffer pointer from a live dequeued PipeWire buffer"
-        )]
-        // SAFETY: `self.raw` is a non-null, aligned `pw_buffer` uniquely owned by `self`
-        // until `Drop` calls `queue_raw_buffer`.
-        let spa_ptr = unsafe { self.raw.as_ref() }.buffer;
-        NonNull::new(spa_ptr).filter(|ptr| ptr.as_ptr().is_aligned())
-    }
-}
-
-impl Drop for DequeuedBuffer<'_> {
-    fn drop(&mut self) {
-        #[expect(
-            unsafe_code,
-            reason = "returning a dequeued pw_buffer to its owning PipeWire stream on queue/drop"
-        )]
-        // SAFETY: `self.raw` was obtained from `dequeue_raw_buffer` on `self.stream` on the
-        // `pw-screencast` main-loop thread and is queued back exactly once here.
-        unsafe {
-            self.stream.queue_raw_buffer(self.raw.as_ptr());
-        }
+pub(super) fn stream_queue_raw_buffer(stream: &Stream, raw: NonNull<pw_sys::pw_buffer>) {
+    #[expect(
+        unsafe_code,
+        reason = "returning an explicitly tracked pw_buffer to PipeWire after populating or invalidating chunks"
+    )]
+    // SAFETY: `raw` came from `stream_dequeue_raw_buffer` on `stream` and is queued once here.
+    unsafe {
+        stream.queue_raw_buffer(raw.as_ptr());
     }
 }
 
@@ -234,8 +124,7 @@ pub(super) fn stream_is_driving(stream: &Stream) -> bool {
         unsafe_code,
         reason = "pipewire 0.9 gates Stream::is_driving behind feature v0_3_34; calling pw_stream_is_driving directly"
     )]
-    // SAFETY: `stream.as_raw_ptr()` is a live `pw_stream` accessed on the `pw-screencast`
-    // main-loop thread.
+    // SAFETY: `stream.as_raw_ptr()` is a live `pw_stream` accessed on the `pw-screencast` thread.
     unsafe {
         pw_sys::pw_stream_is_driving(stream.as_raw_ptr())
     }
@@ -246,8 +135,7 @@ pub(super) fn stream_trigger_process(stream: &Stream) {
         unsafe_code,
         reason = "pipewire 0.9 gates Stream::trigger_process behind feature v0_3_34; calling pw_stream_trigger_process directly"
     )]
-    // SAFETY: `stream.as_raw_ptr()` is a live `pw_stream` accessed on the `pw-screencast`
-    // main-loop thread.
+    // SAFETY: `stream.as_raw_ptr()` is a live `pw_stream` accessed on the `pw-screencast` thread.
     let res = unsafe { pw_sys::pw_stream_trigger_process(stream.as_raw_ptr()) };
     if res < 0 {
         debug!(
@@ -257,10 +145,371 @@ pub(super) fn stream_trigger_process(stream: &Stream) {
     }
 }
 
+fn spa_buffer_from_pw(raw: NonNull<pw_sys::pw_buffer>) -> Option<NonNull<spa_sys::spa_buffer>> {
+    if !raw.as_ptr().is_aligned() {
+        return None;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "reading pw_buffer.buffer pointer inside PipeWire buffer callback or queue path"
+    )]
+    // SAFETY: `raw` is a live, aligned `pw_buffer` owned by the current PipeWire callback/thread.
+    let spa_ptr = unsafe { raw.as_ref() }.buffer;
+    NonNull::new(spa_ptr).filter(|ptr| ptr.as_ptr().is_aligned())
+}
+
+pub(super) fn populate_slot_data(
+    raw: NonNull<pw_sys::pw_buffer>,
+    backing: &SlotBacking,
+) -> (bool, bool) {
+    let Some(spa_buf) = spa_buffer_from_pw(raw) else {
+        return (false, false);
+    };
+    let has_cursor_meta = buffer_has_meta(spa_buf, spa_sys::SPA_META_Cursor);
+    let Some(datas) = borrow_planes_mut(spa_buf) else {
+        return (false, has_cursor_meta);
+    };
+    let ok = match backing {
+        SlotBacking::Dmabuf(alloc) => populate_dmabuf_planes(datas, alloc),
+        SlotBacking::MemFd {
+            file,
+            stride,
+            byte_size,
+            ..
+        } => populate_memfd_planes(datas, file.as_raw_fd(), *stride, *byte_size),
+    };
+    if !ok {
+        invalidate_planes_slice(datas);
+    }
+    (ok, has_cursor_meta)
+}
+
+fn populate_dmabuf_planes(
+    datas: &mut [spa_sys::spa_data],
+    alloc: &crate::dmabuf_pool::AllocatedDmabuf,
+) -> bool {
+    let planes = &alloc.descriptor.planes;
+    if planes.is_empty() || datas.len() < planes.len() {
+        return false;
+    }
+    for (idx, plane) in planes.iter().enumerate() {
+        let size = alloc.plane_sizes.get(idx).copied().unwrap_or(0);
+        let data = &mut datas[idx];
+        data.type_ = DataType::DmaBuf.as_raw();
+        data.flags = spa_sys::SPA_DATA_FLAG_READABLE;
+        data.fd = i64::from(plane.fd.as_raw_fd());
+        data.mapoffset = 0;
+        data.maxsize = size.saturating_add(plane.offset);
+        data.data = ptr::null_mut();
+        reset_chunk(
+            data.chunk,
+            plane.offset,
+            0,
+            i32::try_from(plane.stride).unwrap_or(i32::MAX),
+            spa_sys::SPA_CHUNK_FLAG_EMPTY as i32,
+        );
+    }
+    invalidate_planes_slice(&mut datas[planes.len()..]);
+    true
+}
+
+fn populate_memfd_planes(
+    datas: &mut [spa_sys::spa_data],
+    raw_fd: i32,
+    stride: u32,
+    byte_size: usize,
+) -> bool {
+    let Some(primary) = datas.first_mut() else {
+        return false;
+    };
+    primary.type_ = DataType::MemFd.as_raw();
+    primary.flags = spa_sys::SPA_DATA_FLAG_READABLE
+        | spa_sys::SPA_DATA_FLAG_WRITABLE
+        | spa_sys::SPA_DATA_FLAG_MAPPABLE;
+    primary.fd = i64::from(raw_fd);
+    primary.mapoffset = 0;
+    primary.maxsize = u32::try_from(byte_size).unwrap_or(u32::MAX);
+    primary.data = ptr::null_mut();
+    reset_chunk(
+        primary.chunk,
+        0,
+        0,
+        i32::try_from(stride).unwrap_or(i32::MAX),
+        spa_sys::SPA_CHUNK_FLAG_EMPTY as i32,
+    );
+    invalidate_planes_slice(&mut datas[1..]);
+    true
+}
+
+pub(super) fn invalidate_slot_data(raw: NonNull<pw_sys::pw_buffer>) {
+    let Some(spa_buf) = spa_buffer_from_pw(raw) else {
+        return;
+    };
+    if let Some(datas) = borrow_planes_mut(spa_buf) {
+        invalidate_planes_slice(datas);
+    }
+}
+
+fn invalidate_planes_slice(datas: &mut [spa_sys::spa_data]) {
+    for data in datas {
+        data.type_ = DataType::Invalid.as_raw();
+        data.flags = 0;
+        data.fd = -1;
+        data.mapoffset = 0;
+        data.maxsize = 0;
+        data.data = ptr::null_mut();
+        reset_chunk(data.chunk, 0, 0, 0, spa_sys::SPA_CHUNK_FLAG_EMPTY as i32);
+    }
+}
+
+pub(super) fn mark_all_planes_empty(raw: NonNull<pw_sys::pw_buffer>) {
+    let Some(spa_buf) = spa_buffer_from_pw(raw) else {
+        return;
+    };
+    if let Some(datas) = borrow_planes_mut(spa_buf) {
+        for data in datas {
+            reset_chunk(data.chunk, 0, 0, 0, spa_sys::SPA_CHUNK_FLAG_EMPTY as i32);
+        }
+    }
+}
+
+pub(super) fn mark_all_planes_populated(raw: NonNull<pw_sys::pw_buffer>, backing: &SlotBacking) {
+    let Some(spa_buf) = spa_buffer_from_pw(raw) else {
+        return;
+    };
+    let Some(datas) = borrow_planes_mut(spa_buf) else {
+        return;
+    };
+    match backing {
+        SlotBacking::Dmabuf(alloc) => {
+            for (idx, plane) in alloc.descriptor.planes.iter().enumerate() {
+                if let Some(data) = datas.get_mut(idx) {
+                    let available = data.maxsize.saturating_sub(plane.offset);
+                    let size = alloc
+                        .plane_sizes
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(available)
+                        .min(available);
+                    reset_chunk(
+                        data.chunk,
+                        plane.offset,
+                        size,
+                        i32::try_from(plane.stride).unwrap_or(i32::MAX),
+                        0,
+                    );
+                }
+            }
+        }
+        SlotBacking::MemFd {
+            stride, byte_size, ..
+        } => {
+            if let Some(data) = datas.first_mut() {
+                let size = u32::try_from(*byte_size)
+                    .unwrap_or(u32::MAX)
+                    .min(data.maxsize);
+                reset_chunk(
+                    data.chunk,
+                    0,
+                    size,
+                    i32::try_from(*stride).unwrap_or(i32::MAX),
+                    0,
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn populate_legacy_mem_plane(
+    raw: NonNull<pw_sys::pw_buffer>,
+    bytes: &[u8],
+    stride: i32,
+) -> bool {
+    let Some(spa_buf) = spa_buffer_from_pw(raw) else {
+        return false;
+    };
+    let Some(datas) = borrow_planes_mut(spa_buf) else {
+        return false;
+    };
+    let Some(plane) = datas.first_mut() else {
+        return false;
+    };
+    if plane.data.is_null() {
+        return false;
+    }
+    let maxsize = plane.maxsize as usize;
+    if bytes.len() > maxsize {
+        return false;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "copying frame bytes into legacy PipeWire-mapped spa_data.data buffer"
+    )]
+    // SAFETY: `plane.data` is non-null with `maxsize >= bytes.len()` writable non-overlapping bytes.
+    unsafe {
+        copy_to_mem_ptr(plane.data, maxsize, bytes);
+    }
+    reset_chunk(
+        plane.chunk,
+        0,
+        u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+        stride,
+        0,
+    );
+    true
+}
+
+pub(super) fn mark_primary_plane_corrupted(raw: NonNull<pw_sys::pw_buffer>) {
+    let Some(spa_buf) = spa_buffer_from_pw(raw) else {
+        return;
+    };
+    if let Some(datas) = borrow_planes_mut(spa_buf)
+        && let Some(plane) = datas.first_mut()
+    {
+        reset_chunk(
+            plane.chunk,
+            0,
+            0,
+            0,
+            spa_sys::SPA_CHUNK_FLAG_CORRUPTED as i32,
+        );
+    }
+}
+
+pub(super) fn write_buffer_metas(
+    raw: NonNull<pw_sys::pw_buffer>,
+    pts_ns: i64,
+    seq: u64,
+    damage: &[DamageRect],
+    cursor: Option<&CursorState>,
+) {
+    let Some(spa_buf) = spa_buffer_from_pw(raw) else {
+        return;
+    };
+    let Some(metas) = borrow_metas(spa_buf) else {
+        return;
+    };
+    for meta in metas {
+        write_single_meta(meta, pts_ns, seq, damage, cursor);
+    }
+}
+
+pub(super) fn buffer_has_cursor_meta(raw: NonNull<pw_sys::pw_buffer>) -> bool {
+    spa_buffer_from_pw(raw).is_some_and(|buf| buffer_has_meta(buf, spa_sys::SPA_META_Cursor))
+}
+
+fn buffer_has_meta(spa_buf: NonNull<spa_sys::spa_buffer>, meta_type: u32) -> bool {
+    borrow_metas(spa_buf).is_some_and(|metas| metas.iter().any(|m| m.type_ == meta_type))
+}
+
+fn borrow_planes_mut<'a>(
+    spa_buf: NonNull<spa_sys::spa_buffer>,
+) -> Option<&'a mut [spa_sys::spa_data]> {
+    #[expect(
+        unsafe_code,
+        reason = "borrowing PipeWire spa_data slice scoped to the current callback/queue operation"
+    )]
+    // SAFETY: `spa_buf` is valid, aligned, and uniquely owned for this call.
+    unsafe {
+        spa_buffer_datas_mut(spa_buf)
+    }
+}
+
+fn borrow_metas<'a>(spa_buf: NonNull<spa_sys::spa_buffer>) -> Option<&'a [spa_sys::spa_meta]> {
+    #[expect(
+        unsafe_code,
+        reason = "borrowing PipeWire spa_meta slice scoped to the current callback/queue operation"
+    )]
+    // SAFETY: `spa_buf` is valid, aligned, and owned by the current callback/queue operation.
+    unsafe {
+        spa_buffer_metas(spa_buf)
+    }
+}
+
+fn reset_chunk(
+    chunk_ptr: *mut spa_sys::spa_chunk,
+    offset: u32,
+    size: u32,
+    stride: i32,
+    flags: i32,
+) {
+    #[expect(
+        unsafe_code,
+        reason = "mutating PipeWire spa_chunk fields on a buffer owned by this thread"
+    )]
+    // SAFETY: `chunk_ptr` is validated non-null and aligned inside `spa_data_chunk_mut`.
+    let Some(chunk) = (unsafe { spa_data_chunk_mut(chunk_ptr) }) else {
+        return;
+    };
+    chunk.offset = offset;
+    chunk.size = size;
+    chunk.stride = stride;
+    chunk.flags = flags;
+}
+
+fn write_single_meta(
+    meta: &spa_sys::spa_meta,
+    pts_ns: i64,
+    seq: u64,
+    damage: &[DamageRect],
+    cursor: Option<&CursorState>,
+) {
+    match meta.type_ {
+        spa_sys::SPA_META_Header => {
+            let header = spa_sys::spa_meta_header {
+                flags: 0,
+                offset: 0,
+                pts: pts_ns,
+                dts_offset: 0,
+                seq,
+            };
+            #[expect(
+                unsafe_code,
+                reason = "writing SPA_META_Header into PipeWire-owned metadata memory"
+            )]
+            // SAFETY: `meta.data`/`meta.size` belong to the owned `spa_buffer` and are bounds-checked.
+            unsafe {
+                write_meta_header(meta.data, meta.size as usize, header);
+            }
+        }
+        spa_sys::SPA_META_VideoDamage => {
+            #[expect(
+                unsafe_code,
+                reason = "writing SPA_META_VideoDamage regions into PipeWire-owned metadata memory"
+            )]
+            // SAFETY: `meta.data`/`meta.size` belong to the owned `spa_buffer` and are bounds-checked.
+            unsafe {
+                write_meta_damage_regions(meta.data, meta.size as usize, damage);
+            }
+        }
+        spa_sys::SPA_META_Cursor => {
+            if let Some(cursor_state) = cursor {
+                #[expect(
+                    unsafe_code,
+                    reason = "writing SPA_META_Cursor into PipeWire-owned metadata memory"
+                )]
+                // SAFETY: `meta.data`/`meta.size` belong to the owned `spa_buffer` and are bounds-checked.
+                unsafe {
+                    write_meta_cursor(meta.data, meta.size as usize, cursor_state);
+                }
+            } else {
+                #[expect(
+                    unsafe_code,
+                    reason = "invalidating stale SPA_META_Cursor entry on recycled buffer"
+                )]
+                // SAFETY: `meta.data`/`meta.size` belong to the owned `spa_buffer` and are bounds-checked.
+                unsafe {
+                    write_meta_cursor_invalid(meta.data, meta.size as usize);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// # Safety
 /// `spa_buf` must point to a valid, aligned `spa_buffer` uniquely owned by the current thread
-/// for the entire duration of lifetime `'a`, and `datas` must point to `n_datas` valid
-/// contiguous `spa_data` entries.
+/// for `'a`, and `datas` must point to `n_datas` valid contiguous `spa_data` entries.
 #[expect(
     unsafe_code,
     reason = "borrowing PipeWire-allocated spa_buffer.datas array behind raw pointer"
@@ -274,10 +523,8 @@ unsafe fn spa_buffer_datas_mut<'a>(
     if !valid_array(datas_ptr, n_datas) {
         return None;
     }
-    // SAFETY: Caller guarantees `datas_ptr` points to `n_datas` contiguous, aligned, uniquely
-    // owned `spa_data` entries valid for `'a`.
-    let slice = unsafe { std::slice::from_raw_parts_mut(datas_ptr, n_datas) };
-    Some(slice)
+    // SAFETY: Caller guarantees `datas_ptr` points to `n_datas` contiguous aligned `spa_data`.
+    Some(unsafe { std::slice::from_raw_parts_mut(datas_ptr, n_datas) })
 }
 
 /// # Safety
@@ -296,10 +543,8 @@ unsafe fn spa_buffer_metas<'a>(
     if !valid_array(metas_ptr, n_metas) {
         return None;
     }
-    // SAFETY: Caller guarantees `metas_ptr` points to `n_metas` contiguous, aligned `spa_meta`
-    // descriptors valid for `'a`.
-    let slice = unsafe { std::slice::from_raw_parts(metas_ptr, n_metas) };
-    Some(slice)
+    // SAFETY: Caller guarantees `metas_ptr` points to `n_metas` contiguous aligned `spa_meta`.
+    Some(unsafe { std::slice::from_raw_parts(metas_ptr, n_metas) })
 }
 
 /// # Safety
@@ -314,8 +559,7 @@ unsafe fn spa_data_chunk_mut<'a>(
     if chunk_ptr.is_null() || !chunk_ptr.is_aligned() {
         return None;
     }
-    // SAFETY: `chunk_ptr` was checked non-null and aligned, and caller guarantees exclusive
-    // ownership for `'a`.
+    // SAFETY: `chunk_ptr` is non-null, aligned, and uniquely owned for `'a`.
     unsafe { chunk_ptr.as_mut() }
 }
 
@@ -331,8 +575,7 @@ unsafe fn copy_to_mem_ptr(dst: *mut c_void, maxsize: usize, src: &[u8]) {
     if dst.is_null() || len == 0 {
         return;
     }
-    // SAFETY: Caller guarantees `dst` is valid for `maxsize >= len` writable bytes
-    // non-overlapping with `src`.
+    // SAFETY: Caller guarantees `dst` is valid for `maxsize >= len` non-overlapping bytes.
     unsafe {
         ptr::copy_nonoverlapping(src.as_ptr(), dst.cast::<u8>(), len);
     }
@@ -340,7 +583,7 @@ unsafe fn copy_to_mem_ptr(dst: *mut c_void, maxsize: usize, src: &[u8]) {
 
 /// # Safety
 /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
-/// owned by the current thread for the duration of this call.
+/// owned by the current thread for this call.
 #[expect(
     unsafe_code,
     reason = "writing SPA_META_Header struct into PipeWire-allocated metadata slot"
@@ -354,8 +597,7 @@ pub(super) unsafe fn write_meta_header(
     if !fits_meta(dst, meta_size) {
         return false;
     }
-    // SAFETY: `dst` is non-null, aligned for `spa_meta_header`, and caller guarantees at least
-    // `meta_size >= size_of::<spa_meta_header>()` writable bytes.
+    // SAFETY: `dst` is non-null, aligned, and fits `spa_meta_header`.
     unsafe {
         ptr::write(dst, header);
     }
@@ -363,8 +605,37 @@ pub(super) unsafe fn write_meta_header(
 }
 
 /// # Safety
-/// `base` must be non-null, aligned for `spa_meta_region`, and valid for writes at offset
-/// `index`.
+/// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
+/// owned by the current thread for this call.
+#[expect(
+    unsafe_code,
+    reason = "writing SPA_META_SyncTimeline struct into PipeWire-allocated metadata slot"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "writer is pinned by ABI unit tests and used once syncobj timelines are attached"
+    )
+)]
+pub(super) unsafe fn write_meta_sync_timeline(
+    meta_data: *mut c_void,
+    meta_size: usize,
+    timeline: SpaMetaSyncTimeline,
+) -> bool {
+    let dst = meta_data.cast::<SpaMetaSyncTimeline>();
+    if !fits_meta(dst, meta_size) {
+        return false;
+    }
+    // SAFETY: `dst` is non-null, aligned, and fits `SpaMetaSyncTimeline`.
+    unsafe {
+        ptr::write(dst, timeline);
+    }
+    true
+}
+
+/// # Safety
+/// `base` must be non-null, aligned for `spa_meta_region`, and valid for writes at `index`.
 #[expect(
     unsafe_code,
     reason = "writing SPA_META_VideoDamage entry into bounds-checked metadata array"
@@ -376,7 +647,6 @@ unsafe fn write_single_region(
 ) {
     // SAFETY: Caller verified `index < capacity` within the allocated `spa_meta_region` array.
     let slot_ptr = unsafe { base.add(index) };
-
     // SAFETY: `slot_ptr` is in-bounds, non-null, and properly aligned for `spa_meta_region`.
     unsafe {
         ptr::write(slot_ptr, region);
@@ -385,7 +655,7 @@ unsafe fn write_single_region(
 
 /// # Safety
 /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
-/// owned by the current thread for the duration of this call.
+/// owned by the current thread for this call.
 #[expect(
     unsafe_code,
     reason = "populating SPA_META_VideoDamage regions in PipeWire-allocated metadata slot"
@@ -416,15 +686,12 @@ pub(super) unsafe fn write_meta_damage_regions(
                 },
             },
         };
-        // SAFETY: `idx < count <= capacity`, `base` is non-null/aligned, and `meta_size` covers
-        // `capacity` entries.
+        // SAFETY: `idx < count <= capacity`, `base` is non-null/aligned, and `meta_size` fits.
         unsafe {
             write_single_region(base, idx, region);
         }
     }
 
-    // Write an empty terminating sentinel region when slots remain, matching PipeWire's
-    // `spa_meta_region_is_valid` convention.
     if count < capacity {
         let sentinel = spa_sys::spa_meta_region {
             region: spa_sys::spa_region {
@@ -435,8 +702,7 @@ pub(super) unsafe fn write_meta_damage_regions(
                 },
             },
         };
-        // SAFETY: `count < capacity`, `base` is non-null/aligned, and `meta_size` covers
-        // `capacity` entries.
+        // SAFETY: `count < capacity`, `base` is non-null/aligned, and `meta_size` fits.
         unsafe {
             write_single_region(base, count, sentinel);
         }
@@ -447,7 +713,7 @@ pub(super) unsafe fn write_meta_damage_regions(
 
 /// # Safety
 /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
-/// owned by the current thread for the duration of this call.
+/// owned by the current thread for this call.
 #[expect(
     unsafe_code,
     reason = "writing id = 0 SPA_META_Cursor invalidation header"
@@ -473,7 +739,7 @@ pub(super) unsafe fn write_meta_cursor_invalid(meta_data: *mut c_void, meta_size
 
 /// # Safety
 /// If `meta_data` is non-null, it must point to at least `meta_size` writable bytes uniquely
-/// owned by the current thread for the duration of this call.
+/// owned by the current thread for this call.
 #[expect(
     unsafe_code,
     reason = "writing SPA_META_Cursor header, embedded bitmap, and sprite pixels"
@@ -527,12 +793,12 @@ pub(super) unsafe fn write_meta_cursor(
     }
 
     if let Some((meta_bitmap, pixels)) = bitmap {
-        // SAFETY: cursor_bitmap checked header capacity and the const assertions guarantee alignment.
+        // SAFETY: `cursor_bitmap` checked header capacity and const assertions guarantee alignment.
         unsafe {
             write_bitmap_struct_at(base_u8, cursor_hdr_size, meta_bitmap);
         }
         if let Some(pixels) = pixels {
-            // SAFETY: cursor_bitmap checked the full byte range; pixels are separate capture storage.
+            // SAFETY: `cursor_bitmap` checked the full byte range; pixels are separate storage.
             unsafe {
                 copy_bitmap_pixels_at(base_u8, cursor_hdr_size + bitmap_hdr_size, pixels);
             }
@@ -551,8 +817,6 @@ fn cursor_bitmap(
         if cursor_hdr_size.checked_add(bitmap_hdr_size)? > meta_size {
             return None;
         }
-        // Non-zero valid SPA video format with 0x0 size signals an intentionally hidden
-        // cursor while keeping `spa_meta_bitmap_is_valid` true for OBS/WebRTC consumers.
         let empty_bitmap = spa_sys::spa_meta_bitmap {
             format: cursor.bitmap_format.to_spa_video_format().as_raw(),
             size: spa_sys::spa_rectangle {
@@ -608,7 +872,7 @@ fn cursor_pixels(cursor: &CursorState) -> Option<&[u8]> {
     reason = "writing SPA_META_Cursor header into validated metadata buffer"
 )]
 unsafe fn write_cursor_struct(dst: *mut spa_sys::spa_meta_cursor, val: spa_sys::spa_meta_cursor) {
-    // SAFETY: Caller verified `dst` is non-null, aligned for `spa_meta_cursor`, and in-bounds.
+    // SAFETY: Caller verified `dst` is non-null, aligned, and in-bounds.
     unsafe {
         ptr::write(dst, val);
     }
@@ -627,8 +891,7 @@ unsafe fn write_bitmap_struct_at(base: *mut u8, byte_offset: usize, val: spa_sys
     if !bitmap_ptr.is_aligned() {
         return;
     }
-
-    // SAFETY: `bitmap_ptr` is non-null, in-bounds, and verified aligned for `spa_meta_bitmap`.
+    // SAFETY: `bitmap_ptr` is non-null, in-bounds, and aligned for `spa_meta_bitmap`.
     unsafe {
         ptr::write(bitmap_ptr, val);
     }
@@ -644,7 +907,6 @@ unsafe fn write_bitmap_struct_at(base: *mut u8, byte_offset: usize, val: spa_sys
 unsafe fn copy_bitmap_pixels_at(base: *mut u8, byte_offset: usize, pixels: &[u8]) {
     // SAFETY: Caller verified `byte_offset + pixels.len() <= meta_size`.
     let dst = unsafe { base.add(byte_offset) };
-
     // SAFETY: `dst` points to `pixels.len()` writable in-bounds bytes non-overlapping with `pixels`.
     unsafe {
         ptr::copy_nonoverlapping(pixels.as_ptr(), dst, pixels.len());

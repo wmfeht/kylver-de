@@ -38,7 +38,10 @@ RUN if [[ "${USE_RUSTUP}" == "1" ]]; then \
       wayland-protocols \
       vulkan-headers \
       systemd \
+      systemd-libs \
       git \
+      glibc \
+      gcc-libs \
       mesa \
       libdrm \
       vulkan-icd-loader \
@@ -48,6 +51,7 @@ RUN if [[ "${USE_RUSTUP}" == "1" ]]; then \
       seatd \
       pam \
       pipewire \
+      pipewire-audio \
       wireplumber \
       xdg-desktop-portal \
       xorg-xwayland \

@@ -38,7 +38,7 @@ impl WgpuCaptureCtx<'_> {
             options: opts,
         };
         match get_dmabuf(buffer) {
-            Ok(dmabuf) => self.copy_dmabuf(spec, target, dmabuf),
+            Ok(dmabuf) => self.copy_dmabuf(spec, target, buffer, dmabuf),
             Err(_) => self.copy_shm(spec, target, buffer),
         }
     }
@@ -102,6 +102,7 @@ impl WgpuCaptureCtx<'_> {
         &mut self,
         spec: &ScreencopyFrameSpec,
         target: SceneCaptureTarget,
+        buffer: &WlBuffer,
         dmabuf: &Dmabuf,
     ) {
         let crop = target.crop;
@@ -110,6 +111,7 @@ impl WgpuCaptureCtx<'_> {
             spec.resource.failed();
             return;
         };
+        let dst_buffer_id = self.state.client_buffer_id(buffer);
         let fmt = dmabuf.format();
         let dst_desc = ScanoutDmabufDesc {
             width: crop.width,
@@ -120,7 +122,7 @@ impl WgpuCaptureCtx<'_> {
         };
 
         let (scene, request) = self.capture_request(target);
-        match scene.capture_dmabuf_for_output(request, &dst_desc) {
+        match scene.capture_dmabuf_for_output_with_id(request, &dst_desc, Some(dst_buffer_id)) {
             Ok(_report) => spec.ready(crop.width, crop.height),
             Err(err) => {
                 warn!(

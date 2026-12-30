@@ -63,12 +63,18 @@ impl VulkanHostContext {
         let capabilities = host_capabilities(adapter_info, &gpu.device, supports_drm_node_match);
         let drm_format_modifiers =
             query_drm_format_modifiers(&interop, &capabilities, has_vk_1_1_props2);
+        let capture_format_modifiers = super::modifiers::query_capture_format_modifiers(
+            &interop,
+            &capabilities,
+            has_vk_1_1_props2,
+        );
 
         Ok(Self {
             interop: Some(interop),
             gpu: Some(gpu),
             capabilities,
             drm_format_modifiers,
+            capture_format_modifiers,
             preferred_drm_node: target_node,
             forced_lost: AtomicBool::new(false),
         })
@@ -177,6 +183,7 @@ fn host_capabilities(
         supports_explicit_sync,
         supports_external_fence_export,
         supports_drm_node_match,
+        compositor_queue_priority: super::CompositorQueuePriority::Medium,
     }
 }
 

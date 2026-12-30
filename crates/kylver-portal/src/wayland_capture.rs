@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     os::fd::OwnedFd,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
@@ -50,7 +50,8 @@ use wayland_protocols::{
 };
 
 use crate::dmabuf_pool::{
-    DmabufFormatOffer, NegotiatedFormat, PixelFormat, PoolError, ShmBufferPool,
+    DmabufFormatOffer, ExternalSlotRegistry, NegotiatedFormat, PixelFormat, PoolError,
+    ShmBufferPool, import_dmabuf_wl_buffer,
 };
 
 mod api;
@@ -66,9 +67,9 @@ mod worker;
 
 pub use api::{
     CaptureError, CaptureSessionCommand, CaptureSessionEvent, CaptureTarget, CapturedFrame,
-    CursorMode, CursorState, DEFAULT_SNAPSHOT_TIMEOUT, DamageRect, SessionConstraints, StopReason,
-    THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH, UNKNOWN_FAILURE_RETRY_BACKOFF,
-    combine_presentation_time_ns,
+    CursorMode, CursorState, DEFAULT_SNAPSHOT_TIMEOUT, DamageRect, SessionConstraints,
+    SlotCapturedFrame, StopReason, THUMBNAIL_MAX_HEIGHT, THUMBNAIL_MAX_WIDTH,
+    UNKNOWN_FAILURE_RETRY_BACKOFF, combine_presentation_time_ns,
 };
 pub use catalog::{CaptureCatalog, OutputCatalogEntry, ToplevelCatalogEntry};
 pub use client::WaylandCaptureClient;
@@ -134,9 +135,29 @@ struct ToplevelRecord {
     title: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InFlightSlot {
+    Pool(usize),
+    External { pool_generation: u64, slot_id: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExternalSlotMeta {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: PixelFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlotDamage {
+    UnknownFull,
+    Rects(Vec<DamageRect>),
+}
+
 struct InFlightFrame {
     proxy: ExtImageCopyCaptureFrameV1,
-    slot_index: usize,
+    slot: InFlightSlot,
     transform: wl_output::Transform,
     damage: Vec<DamageRect>,
     presentation_time_ns: Option<u64>,
@@ -173,9 +194,18 @@ struct ContinuousCaptureSession {
     pending_constraints: PendingConstraints,
     constraints: Option<SessionConstraints>,
     preferred_format: Option<PixelFormat>,
+    external_buffers: bool,
+    external_pool_generation: u64,
+    external_slots: ExternalSlotRegistry,
+    external_slot_meta: HashMap<u64, ExternalSlotMeta>,
+    leased_queue: VecDeque<(u64, u64)>,
+    slot_damage: HashMap<u64, SlotDamage>,
     pool: Option<ShmBufferPool>,
     in_flight: Option<InFlightFrame>,
     retry_deadline: Option<Instant>,
+    min_frame_interval: Option<Duration>,
+    next_capture_deadline: Option<Instant>,
+    pacing_pending: bool,
     paused: bool,
     stopped: bool,
     event_tx: mpsc::UnboundedSender<CaptureSessionEvent>,

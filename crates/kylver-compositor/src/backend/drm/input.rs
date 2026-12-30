@@ -28,7 +28,10 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use super::{
-    cursor_plan::{PointerMotionCommitContext, should_use_cursor_plane_only_commit},
+    cursor_plan::{
+        PointerMotionCommitContext, should_skip_non_motion_input_redraw,
+        should_use_cursor_plane_only_commit,
+    },
     cursor_sync::{
         PointerMotionTransition, apply_cursor_plane_only_pointer_motion,
         current_cursor_owner_output, pointer_obstructed_above_windows, sync_all_hw_cursors,
@@ -484,6 +487,13 @@ fn execute_drm_power_key_action(
     }
 }
 
+pub(super) fn should_dispatch_power_user_input(
+    power: &kylver_core::PowerState,
+    wake_kind: InputWakeKind,
+) -> bool {
+    wake_kind.is_user_input() && power.has_user_input_dpms_state()
+}
+
 fn process_dpms_wake_and_swallow(
     rt: &mut DrmRuntime,
     wake_kind: InputWakeKind,
@@ -499,7 +509,7 @@ fn process_dpms_wake_and_swallow(
 
     // Wake wake-eligible outputs on qualifying user input via the pure core solver.
     let mut woke_dpms = false;
-    if wake_kind.is_user_input() {
+    if should_dispatch_power_user_input(rt.state.core.power(), wake_kind) {
         rt.state.dispatch(Action::PowerUserInput(wake_kind));
         woke_dpms = reconcile_power_state(rt, now).woke;
         if rt.state.take_pending_wake_key_swallow() {
@@ -613,6 +623,7 @@ fn can_route_ssd_button_press(rt: &DrmRuntime, btn_state: ButtonState) -> bool {
 
 struct PreInputSnapshot {
     is_pointer_motion: bool,
+    is_client_forwarded_input: bool,
     prev_focused_window: Option<WindowId>,
     prev_focused_output: OutputId,
     prev_cursor_owner: Option<OutputId>,
@@ -628,6 +639,12 @@ fn capture_pre_input_snapshot(
         event,
         InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
     );
+    let is_client_forwarded_input = matches!(
+        event,
+        InputEvent::Keyboard { .. }
+            | InputEvent::PointerButton { .. }
+            | InputEvent::PointerAxis { .. }
+    );
     let (prev_cursor_owner, prev_owner_was_hw_active, prev_other_hw_cursor_active) =
         if is_pointer_motion {
             capture_cursor_ownership_state(rt)
@@ -636,6 +653,7 @@ fn capture_pre_input_snapshot(
         };
     PreInputSnapshot {
         is_pointer_motion,
+        is_client_forwarded_input,
         prev_focused_window: rt.state.core.focused_window(),
         prev_focused_output: rt.state.core.focused_output(),
         prev_cursor_owner,
@@ -696,9 +714,22 @@ fn dispatch_regular_drm_input(
                 prev_other_hw_cursor_active: pre.prev_other_hw_cursor_active,
             },
         );
-    } else {
+    } else if !should_skip_non_motion_input_redraw(
+        pre.is_client_forwarded_input,
+        commit_ctx,
+        has_extra_input_redraw_trigger(rt),
+    ) {
         rt.mark_all_enabled_outputs_dirty();
     }
+}
+
+fn has_extra_input_redraw_trigger(rt: &DrmRuntime) -> bool {
+    rt.state.decorations_dirty
+        || rt.state.core.is_locked()
+        || rt
+            .outputs
+            .values()
+            .any(|slot| slot.hw_cursor.has_pending_atomic_update())
 }
 
 fn should_clear_ssd_hover(rt: &DrmRuntime) -> bool {
@@ -722,16 +753,29 @@ fn refresh_ssd_hover_after_input(rt: &mut DrmRuntime) -> bool {
     }
 }
 
+fn parse_tty_vt(raw: &str) -> Option<i32> {
+    raw.trim().strip_prefix("tty")?.parse::<i32>().ok()
+}
+
 fn read_current_active_vt() -> Option<i32> {
-    if let Ok(raw) = std::fs::read_to_string("/sys/class/tty/tty0/active")
-        && let Some(num) = raw.trim().strip_prefix("tty")
-        && let Ok(vt) = num.parse::<i32>()
-    {
-        return Some(vt);
-    }
-    std::env::var("XDG_VTNR")
+    std::fs::read_to_string("/sys/class/tty/tty0/active")
         .ok()
-        .and_then(|s| s.trim().parse::<i32>().ok())
+        .as_deref()
+        .and_then(parse_tty_vt)
+        .or_else(|| {
+            std::env::var("XDG_VTNR")
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+        })
+}
+
+fn mark_active_hdr_slots_for_modeset(rt: &mut DrmRuntime) {
+    for slot in rt.outputs.values_mut() {
+        if slot.is_active() && slot.hdr_enabled {
+            slot.hdr_needs_modeset_commit = true;
+            slot.needs_redraw = true;
+        }
+    }
 }
 
 fn reset_hdr_slots_for_vt_switch(rt: &mut DrmRuntime) -> bool {
@@ -770,19 +814,18 @@ fn apply_pending_vt_switch(rt: &mut DrmRuntime) -> bool {
     let reset_any_hdr = reset_hdr_slots_for_vt_switch(rt);
 
     info!(vt, "switching virtual terminal via libseat");
-    if let Err(err) = rt.session.change_vt(vt) {
-        warn!(vt, error = %err, "failed to switch virtual terminal");
-        if reset_any_hdr {
-            for slot in rt.outputs.values_mut() {
-                if slot.is_active() && slot.hdr_enabled {
-                    slot.hdr_needs_modeset_commit = true;
-                    slot.needs_redraw = true;
-                }
+    match rt.session.change_vt(vt) {
+        Ok(()) if reset_any_hdr => {
+            rt.vt_switch_hdr_recovery_deadline =
+                Some(std::time::Instant::now() + super::hdr::VT_SWITCH_HDR_RECOVERY_TIMEOUT);
+        }
+        Ok(()) => {}
+        Err(err) => {
+            warn!(vt, error = %err, "failed to switch virtual terminal");
+            if reset_any_hdr {
+                mark_active_hdr_slots_for_modeset(rt);
             }
         }
-    } else if reset_any_hdr {
-        rt.vt_switch_hdr_recovery_deadline =
-            Some(std::time::Instant::now() + super::hdr::VT_SWITCH_HDR_RECOVERY_TIMEOUT);
     }
     true
 }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 // Shared HDR colorimetry constants and pure WGSL helper functions prepended to
-// `scene_hdr.wgsl`, `hdr_output.wgsl`, and `capture_blit.wgsl` via `concat!(include_str!(...))`.
+// `scene_hdr.wgsl`, `hdr_output.wgsl`, `capture_blit.wgsl`, and `capture_fused.wgsl`
+// via `concat!(include_str!(...))`.
 
 const PQ_MAX_NITS: f32 = 10000.0;
 const PQ_M1: f32 = 2610.0 / 16384.0;
@@ -254,4 +255,18 @@ fn bt2020_to_rec709_clamped(rgb_2020: vec3<f32>) -> vec3<f32> {
         false,
         false,
     );
+}
+
+fn pcg_hash(v_in: u32) -> u32 {
+    let state = v_in * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn spatial_tpdf(frag_xy: vec2<f32>) -> f32 {
+    let px = vec2<u32>(u32(max(floor(frag_xy.x), 0.0)), u32(max(floor(frag_xy.y), 0.0)));
+    let seed = px.x * 1664525u + px.y * 1013904223u + 0x9e3779b9u;
+    let n1 = f32(pcg_hash(seed) & 0x00ffffffu) / f32(0x01000000u);
+    let n2 = f32(pcg_hash(seed ^ 0x85ebca6bu) & 0x00ffffffu) / f32(0x01000000u);
+    return n1 - n2;
 }

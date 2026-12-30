@@ -93,3 +93,30 @@ fn vt_pause_cancels_pending_suspend() {
         .is_empty()
     );
 }
+
+#[test]
+fn user_input_dpms_state_predicate_tracks_global_and_per_output_state() {
+    let (mut state, edp, _) = laptop_state(false);
+    assert!(!state.power().has_user_input_dpms_state());
+
+    let _ = reduce(&mut state, Action::SetLidPolicy(LidCloseAction::LockOnly));
+    let _ = close_lid(&mut state, LidStateSource::LogindSignal);
+    assert!(state.power().lid_blanked);
+    assert!(!state.power().has_user_input_dpms_state());
+
+    idle_off(&mut state);
+    assert!(state.power().has_user_input_dpms_state());
+    let _ = reduce(&mut state, Action::PowerUserInput(InputWakeKind::Pointer));
+    assert!(!state.power().has_user_input_dpms_state());
+
+    let _ = reduce(
+        &mut state,
+        Action::SetOutputDpms {
+            output: edp,
+            mode: DpmsMode::Off,
+        },
+    );
+    assert!(state.power().has_user_input_dpms_state());
+    let _ = reduce(&mut state, Action::PowerUserInput(InputWakeKind::Keyboard));
+    assert!(!state.power().has_user_input_dpms_state());
+}

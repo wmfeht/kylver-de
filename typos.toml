@@ -54,6 +54,7 @@ PNGs = "PNGs"
 # FFmpeg audio output label, PipeWire buffer fields, Vulkan semaphores.
 aout = "aout"
 datas = "datas"
+datas_mut = "datas_mut"
 datas_ptr = "datas_ptr"
 n_datas = "n_datas"
 spa_buffer_datas_mut = "spa_buffer_datas_mut"

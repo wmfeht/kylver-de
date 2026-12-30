@@ -38,6 +38,7 @@ pub(super) struct SurfaceFeedbackCacheKey {
     pub(super) is_fullscreen: bool,
     pub(super) has_shader_override: bool,
     pub(super) has_active_capture: bool,
+    pub(super) capture_tap_supported: bool,
     pub(super) in_structural_transition: bool,
     pub(super) overlay_state: SurfaceOverlayState,
     pub(super) modifiers_gen: u64,
@@ -167,6 +168,7 @@ struct SlotFeedbackContext {
     output_device: u64,
     has_shader_override: bool,
     has_active_capture: bool,
+    capture_tap_supported: bool,
     in_structural_transition: bool,
     overlay_state: SurfaceOverlayState,
     modifiers_gen: u64,
@@ -185,6 +187,8 @@ impl SlotFeedbackContext {
         let has_shader_override = (!slot.hdr_enabled && slot.has_ctm_color_override)
             || slot.output_hdr_shader_override_active(&rt.state);
         let has_active_capture = is_output_captured_for_feedback(&rt.state, logical_output);
+        let capture_tap_supported =
+            super::direct_scanout_tap::slot_supports_capture_tap_feedback(rt, slot, logical_output);
         let overlay_state = classify_output_overlay_state(
             &rt.state,
             logical_output,
@@ -196,6 +200,7 @@ impl SlotFeedbackContext {
             output_device,
             has_shader_override,
             has_active_capture,
+            capture_tap_supported,
             in_structural_transition: is_structural_transition(rt),
             overlay_state,
             modifiers_gen: rt.state.dmabuf_formats_gen(),
@@ -211,6 +216,7 @@ impl SlotFeedbackContext {
             is_fullscreen,
             has_shader_override: self.has_shader_override,
             has_active_capture: self.has_active_capture,
+            capture_tap_supported: self.capture_tap_supported,
             in_structural_transition: self.in_structural_transition,
             overlay_state: self.overlay_state,
             modifiers_gen: self.modifiers_gen,
@@ -255,6 +261,7 @@ fn sync_surface_feedback_for_slot(
             is_fullscreen: win.fullscreen,
             has_shader_override: ctx.has_shader_override,
             has_active_capture_or_recording: ctx.has_active_capture,
+            capture_tap_supported: ctx.capture_tap_supported,
             in_structural_transition: ctx.in_structural_transition,
             overlay_state: ctx.overlay_state,
             render_sampleable_formats: render_sampleable,

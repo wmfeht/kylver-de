@@ -414,12 +414,14 @@ fn queue_deferred_frame_dones(
 
 impl StageBSceneHost {
     fn evict_removed_panels(&mut self, state: &mut KylverState, panel_host: &mut MemfdPanelHost) {
+        self.backdrop_prune_scratch.removed_panels.clear();
         let removed_ids = state
             .shell
             .take_removed_panel_ids()
             .into_iter()
             .chain(state.rune_surfaces.take_removed_panel_ids());
         for removed_id in removed_ids {
+            self.backdrop_prune_scratch.removed_panels.push(removed_id);
             let _ = panel_host.unregister_panel(removed_id);
             let _ = self
                 .compositor

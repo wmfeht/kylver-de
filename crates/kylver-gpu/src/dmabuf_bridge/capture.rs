@@ -244,11 +244,11 @@ pub(crate) fn import_capture_dmabuf_target(
     let mut image_guard = VkCaptureImageGuard::new(interop.device(), vk_image);
 
     image.bind(vk_image, &mut memory_guard)?;
-    let access_mode = select_access(
-        prefer_copy_dst,
-        supports_render_attachment,
-        supports_copy_dst,
-    )?;
+    if !supports_render_attachment && !supports_copy_dst {
+        return Err(GpuError::DmabufImport(
+            "imported capture DMA-BUF lacks both RENDER_ATTACHMENT and COPY_DST usages".to_owned(),
+        ));
+    }
     let usage = CaptureUsage {
         supports_render_attachment,
         supports_copy_dst,
@@ -267,7 +267,7 @@ pub(crate) fn import_capture_dmabuf_target(
         disjoint = is_disjoint,
         supports_render_attachment,
         supports_copy_dst,
-        ?access_mode,
+        prefer_copy_dst,
         "imported client capture destination DMA-BUF into writable wgpu::Texture"
     );
 
@@ -275,9 +275,12 @@ pub(crate) fn import_capture_dmabuf_target(
         view,
         texture,
         raw_image: owned_image,
+        width: desc.width,
+        height: desc.height,
+        fourcc: desc.fourcc,
+        modifier: desc.modifier,
         supports_copy_dst,
         supports_render_attachment,
-        access_mode,
     })
 }
 
@@ -318,25 +321,6 @@ fn validate_implicit_layout(desc: &ScanoutDmabufDesc<'_>) -> Result<(), GpuError
         )));
     }
     Ok(())
-}
-
-fn select_access(
-    prefer_copy_dst: bool,
-    supports_render_attachment: bool,
-    supports_copy_dst: bool,
-) -> Result<CaptureTargetAccessMode, GpuError> {
-    let access_mode = if prefer_copy_dst && supports_copy_dst {
-        CaptureTargetAccessMode::CopyDst
-    } else if supports_render_attachment {
-        CaptureTargetAccessMode::RenderAttachment
-    } else if supports_copy_dst {
-        CaptureTargetAccessMode::CopyDst
-    } else {
-        return Err(GpuError::DmabufImport(
-            "imported capture DMA-BUF lacks both RENDER_ATTACHMENT and COPY_DST usages".to_owned(),
-        ));
-    };
-    Ok(access_mode)
 }
 
 struct CaptureUsage {

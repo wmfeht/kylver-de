@@ -115,6 +115,8 @@ fn hash_panel_state(panel: &PanelDrawSpec, panel_host: &MemfdPanelHost) -> u64 {
         fnv1a_mix_u64(&mut state_hash, u64::from(br.blur_px));
         fnv1a_mix_u64(&mut state_hash, u64::from(br.corner_radius_px.to_bits()));
         fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_radius_px.to_bits()));
+        fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_offset[0].to_bits()));
+        fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_offset[1].to_bits()));
         fnv1a_mix_u64(&mut state_hash, u64::from(br.opacity_u8));
         for c in br.tint_rgba {
             fnv1a_mix_u64(&mut state_hash, u64::from(c.to_bits()));
@@ -170,24 +172,36 @@ fn expand_rect_pad(rect: Rect, pad: f32) -> Rect {
     )
 }
 
-fn blur_region_extents(br: &BackdropBlurRegion) -> (Option<Rect>, Option<Rect>) {
+fn logical_blur_halo_pad(logical_blur_px: u32, scale: f32) -> f32 {
+    if logical_blur_px == 0 {
+        return 0.0;
+    }
+    let eff_scale = scale.max(0.25);
+    let phys_blur = ((logical_blur_px as f32) * eff_scale).round().max(1.0) as u32;
+    (kylver_gpu::backdrop_blur_halo_px(phys_blur) as f32) / eff_scale
+}
+
+fn blur_region_extents(br: &BackdropBlurRegion, scale: f32) -> (Option<Rect>, Option<Rect>) {
     let has_shadow = br.shadow_radius_px > 0.0 && br.shadow_color[3] > 0.0;
     let shadow_pad = if has_shadow {
-        br.shadow_radius_px + br.shadow_offset[0].abs().max(br.shadow_offset[1].abs()) + 2.0
+        3.0 * br.shadow_radius_px.min(kylver_gpu::MAX_SHADOW_RADIUS_PX)
+            + br.shadow_offset[0].abs().max(br.shadow_offset[1].abs())
+            + 2.0
     } else {
         0.0
     };
+    let blur_pad = logical_blur_halo_pad(br.blur_px, scale);
     let shadow = has_shadow.then(|| expand_rect_pad(br.rect, shadow_pad));
     let halo = (br.blur_px > 0 || has_shadow)
-        .then(|| expand_rect_pad(br.rect, (br.blur_px as f32).max(shadow_pad) + 2.0));
+        .then(|| expand_rect_pad(br.rect, blur_pad.max(shadow_pad) + 2.0));
     (shadow, halo)
 }
 
-fn panel_blur_and_shadow_bounds(panel: &PanelDrawSpec) -> (Rect, Option<Rect>) {
+fn panel_blur_and_shadow_bounds(panel: &PanelDrawSpec, scale: f32) -> (Rect, Option<Rect>) {
     let mut visual_logical = panel.rect;
     let mut halo_logical: Option<Rect> = None;
     for br in &panel.blur_regions {
-        let (shadow, halo) = blur_region_extents(br);
+        let (shadow, halo) = blur_region_extents(br, scale);
         if let Some(expanded) = shadow {
             visual_logical = union_rect(visual_logical, expanded);
         }
@@ -205,7 +219,7 @@ fn push_panel_layer_elements(
 ) {
     let proj = input.projection();
     for panel in input.panel_specs.iter().filter(|p| p.layer == layer) {
-        let (visual_logical, halo_logical) = panel_blur_and_shadow_bounds(panel);
+        let (visual_logical, halo_logical) = panel_blur_and_shadow_bounds(panel, proj.scene_scale);
         let Some(visual_bounds) = proj.project_rect(visual_logical) else {
             continue;
         };
@@ -379,7 +393,7 @@ fn project_chrome_content_and_halo(
         && item.transparency.blur_enabled
         && item.transparency.blur_px > 0)
         .then(|| {
-            let pad = item.transparency.blur_px as f32 + 2.0;
+            let pad = logical_blur_halo_pad(item.transparency.blur_px, proj.scene_scale) + 2.0;
             Rect::new(
                 content_rect.x - pad,
                 content_rect.y - pad,
@@ -1099,5 +1113,49 @@ mod tests {
         mix_deco_view_id(&deco_view_ids, &rev_a, surf_id, &mut hash_a);
         mix_deco_view_id(&deco_view_ids, &rev_b, surf_id, &mut hash_b);
         assert_ne!(hash_a, hash_b);
+    }
+
+    #[test]
+    fn blur_region_extents_respects_fractional_scale_and_shadow_offset_hash() {
+        let br = BackdropBlurRegion {
+            rect: Rect::new(100.0, 100.0, 200.0, 40.0),
+            blur_px: 16,
+            corner_radius_px: 8.0,
+            shadow_radius_px: 10.0,
+            shadow_offset: [0.0, 4.0],
+            shadow_color: [0.0, 0.0, 0.0, 0.5],
+            ..BackdropBlurRegion::default()
+        };
+
+        let (shadow, halo_half) = blur_region_extents(&br, 0.5);
+        let shadow_rect = shadow.expect("shadow bounds");
+        assert!(shadow_rect.x <= 100.0 - 34.0);
+        let halo_rect = halo_half.expect("half-scale halo bounds");
+        let phys_blur = ((16.0_f32 * 0.5).round() as u32).max(1);
+        let expected_logical_blur_pad = (kylver_gpu::backdrop_blur_halo_px(phys_blur) as f32) / 0.5;
+        assert!(100.0 - halo_rect.x >= expected_logical_blur_pad);
+
+        let panel_a = PanelDrawSpec {
+            panel_id: kylver_gpu::PanelId(1),
+            layer: PanelLayer::Bar,
+            rect: br.rect,
+            blur_regions: vec![br],
+        };
+        let br_flipped = BackdropBlurRegion {
+            shadow_offset: [0.0, -4.0],
+            ..br
+        };
+        let panel_b = PanelDrawSpec {
+            panel_id: kylver_gpu::PanelId(1),
+            layer: PanelLayer::Bar,
+            rect: br.rect,
+            blur_regions: vec![br_flipped],
+        };
+        let ctx = kylver_gpu::VulkanHostContext::new().expect("ctx");
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        assert_ne!(
+            hash_panel_state(&panel_a, &panel_host),
+            hash_panel_state(&panel_b, &panel_host)
+        );
     }
 }
