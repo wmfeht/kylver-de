@@ -694,4 +694,101 @@ mod tests {
         drop(all_writers);
         assert_eq!(state.security_context_registry.active_count(), 0);
     }
+
+    #[derive(Default)]
+    struct GlobalListClient {
+        globals: Vec<(String, u32)>,
+    }
+
+    impl Dispatch<WlRegistry, ()> for GlobalListClient {
+        fn event(
+            state: &mut Self,
+            _: &WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                interface, version, ..
+            } = event
+            {
+                state.globals.push((interface, version));
+            }
+        }
+    }
+
+    fn collect_globals_from_stream(
+        stream: UnixStream,
+        display: &mut Display<KylverState>,
+        state: &mut KylverState,
+    ) -> Vec<(String, u32)> {
+        let conn = Connection::from_socket(stream).expect("conn");
+        let mut queue = conn.new_event_queue::<GlobalListClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut data = GlobalListClient::default();
+        for _ in 0..4 {
+            let _ = conn.flush();
+            display.dispatch_clients(state).expect("dispatch");
+            display.flush_clients().expect("flush");
+            if let Some(guard) = queue.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(&mut data).expect("dispatch pending");
+            let _ = conn.flush();
+        }
+        data.globals
+    }
+
+    #[test]
+    fn sandboxed_client_from_security_context_hides_wlr_layer_shell() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut dh = display.handle();
+        let mut state = security_context_state(dh.clone(), "kylver-sec-layer-shell");
+        let mut host = SecurityContextHost::new().expect("SecurityContextHost");
+
+        let mut creator = ConnectedSecClient::connect(&mut dh, &mut display, &mut state);
+        let sock_path = tmp.path().join("sandbox-layer-shell.sock");
+        let _close_w = creator
+            .data
+            .request_listener(&sock_path, &creator.queue.handle());
+        creator.pump(&mut display, &mut state);
+        host.poll(&mut state, &dh);
+
+        let (unsbx_srv, unsbx_cli) = UnixStream::pair().expect("unsandboxed pair");
+        let _ = dh
+            .insert_client(unsbx_srv, Arc::new(ClientState::default()))
+            .expect("insert unsandboxed client");
+        let unsbx_globals = collect_globals_from_stream(unsbx_cli, &mut display, &mut state);
+        assert!(
+            unsbx_globals
+                .iter()
+                .any(|(iface, ver)| iface == "zwlr_layer_shell_v1" && *ver == 5),
+            "unsandboxed client must see zwlr_layer_shell_v1 v5; got {unsbx_globals:?}"
+        );
+
+        let sbx_cli = UnixStream::connect(&sock_path).expect("connect sandboxed socket");
+        host.poll(&mut state, &dh);
+        let sbx_globals = collect_globals_from_stream(sbx_cli, &mut display, &mut state);
+        assert!(
+            sbx_globals
+                .iter()
+                .any(|(iface, _)| iface == "wl_compositor"),
+            "sandboxed client must still see wl_compositor"
+        );
+        assert!(
+            !sbx_globals
+                .iter()
+                .any(|(iface, _)| iface == "zwlr_layer_shell_v1"),
+            "sandboxed client must not see zwlr_layer_shell_v1; got {sbx_globals:?}"
+        );
+        assert!(
+            !sbx_globals
+                .iter()
+                .any(|(iface, _)| iface == "kylver_shell_manager_v1"),
+            "sandboxed client must not see kylver_shell_manager_v1; got {sbx_globals:?}"
+        );
+    }
 }

@@ -10,7 +10,7 @@ use smithay::{
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
     utils::{Logical, Point, Rectangle},
     wayland::{
-        compositor::{SubsurfaceCachedState, get_parent, with_states},
+        compositor::{SubsurfaceCachedState, SurfaceAttributes, get_parent, with_states},
         shell::xdg::{PopupSurface, PositionerState},
     },
 };
@@ -31,6 +31,32 @@ struct HitWindowCandidate {
     local_x: f64,
     local_y: f64,
     is_transformed: bool,
+}
+
+fn surface_contains_input_rect(
+    surface: &WlSurface,
+    rel: Point<f64, Logical>,
+    rect: (i32, i32, i32, i32),
+) -> bool {
+    let (x, y, w, h) = rect;
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let rx = f64::from(x);
+    let ry = f64::from(y);
+    if rel.x < rx || rel.x >= rx + f64::from(w) || rel.y < ry || rel.y >= ry + f64::from(h) {
+        return false;
+    }
+    let surf_pt: Point<i32, Logical> = (rel.x.floor() as i32, rel.y.floor() as i32).into();
+    with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .input_region
+            .as_ref()
+            .is_none_or(|region| region.contains(surf_pt))
+    })
 }
 
 fn inverse_pose_local_point(
@@ -380,6 +406,15 @@ impl KylverState {
                     .into();
                 return Some((FocusTarget::LayerSurface(surf), hit_origin));
             }
+            if !self.track_renderer_buffers
+                && surface_contains_input_rect(
+                    &record.wl_surface,
+                    rel,
+                    (0, 0, record.geometry.width, record.geometry.height),
+                )
+            {
+                return Some((FocusTarget::LayerSurface(record.wl_surface.clone()), origin));
+            }
         }
         None
     }
@@ -404,10 +439,10 @@ impl KylverState {
             };
             // Forward order yields children before parents so nested submenus hit-test first.
             for (popup, popup_loc) in PopupManager::popups_for_surface(&record.wl_surface) {
-                let popup_geo_loc = popup.geometry().loc;
+                let popup_geo = popup.geometry();
                 let popup_origin: Point<f64, Logical> = (
-                    out_x + f64::from(record.geometry.x + popup_loc.x - popup_geo_loc.x),
-                    out_y + f64::from(record.geometry.y + popup_loc.y - popup_geo_loc.y),
+                    out_x + f64::from(record.geometry.x + popup_loc.x - popup_geo.loc.x),
+                    out_y + f64::from(record.geometry.y + popup_loc.y - popup_geo.loc.y),
                 )
                     .into();
                 let rel: Point<f64, Logical> =
@@ -421,6 +456,23 @@ impl KylverState {
                     )
                         .into();
                     return Some((FocusTarget::Wayland(surf), hit_origin));
+                }
+                if !self.track_renderer_buffers
+                    && surface_contains_input_rect(
+                        popup.wl_surface(),
+                        rel,
+                        (
+                            popup_geo.loc.x,
+                            popup_geo.loc.y,
+                            popup_geo.size.w,
+                            popup_geo.size.h,
+                        ),
+                    )
+                {
+                    return Some((
+                        FocusTarget::Wayland(popup.wl_surface().clone()),
+                        popup_origin,
+                    ));
                 }
             }
         }
