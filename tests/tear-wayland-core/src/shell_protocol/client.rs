@@ -99,7 +99,6 @@ impl<D: Default + Dispatch<wl_registry::WlRegistry, ()> + 'static> WaylandClient
 pub struct ConnectedShellClient {
     pub base: WaylandClientBase<ShellClientData>,
     pub panels: Vec<TrackedPanel>,
-    pub manager_destroyed_explicitly: bool,
 }
 
 impl ConnectedShellClient {
@@ -107,7 +106,6 @@ impl ConnectedShellClient {
         Ok(Self {
             base: WaylandClientBase::connect(display, ClientState::trusted_shell())?,
             panels: Vec::new(),
-            manager_destroyed_explicitly: false,
         })
     }
 }
