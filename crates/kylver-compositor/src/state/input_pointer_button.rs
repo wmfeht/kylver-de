@@ -2,7 +2,9 @@
 
 use std::time::Instant;
 
-use kylver_core::{Action, CloseOverviewMode, OverviewItemId};
+use kylver_core::{
+    Action, CloseOverviewMode, LayerKeyboardInteractivity, LayerLevel, OverviewItemId,
+};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{
     KeyboardInteractivity, PanelLayer,
 };
@@ -53,17 +55,131 @@ impl KylverState {
             .and_then(|f| f.wl_surface().and_then(|s| s.client()).map(|c| c.id()))
     }
 
-    fn focus_on_demand_panel_if_applicable(&mut self, panel_surface: WlSurface, serial: Serial) {
-        if self.shell.exclusive_keyboard_surface().is_some() {
+    pub(super) fn focus_on_demand_panel_if_applicable(
+        &mut self,
+        panel_surface: &WlSurface,
+        serial: Serial,
+    ) {
+        if self.has_exclusive_keyboard_overlay() {
             return;
         }
         let on_demand = self
             .shell
-            .panel_for_surface(&panel_surface)
+            .panel_for_surface(panel_surface)
             .is_some_and(|p| p.keyboard_interactivity == KeyboardInteractivity::OnDemand);
         if on_demand {
+            if self.core.is_overview_active() {
+                self.dispatch(Action::CloseOverview {
+                    mode: CloseOverviewMode::Cancel,
+                });
+            }
             let keyboard = self.keyboard.clone();
-            keyboard.set_focus(self, Some(FocusTarget::ShellPanel(panel_surface)), serial);
+            if keyboard.is_grabbed() {
+                keyboard.unset_grab(self);
+            }
+            keyboard.set_focus(
+                self,
+                Some(FocusTarget::ShellPanel(panel_surface.clone())),
+                serial,
+            );
+        }
+    }
+
+    pub(super) fn release_on_demand_overlay_focus_to_window(&mut self, serial: Serial) {
+        if self.has_exclusive_keyboard_overlay() {
+            return;
+        }
+        let on_demand_focused = match self.keyboard.current_focus() {
+            Some(FocusTarget::ShellPanel(ref surf)) => self
+                .shell
+                .panel_for_surface(surf)
+                .is_some_and(|p| p.keyboard_interactivity == KeyboardInteractivity::OnDemand),
+            Some(FocusTarget::LayerSurface(ref surf)) => self
+                .layer_shell
+                .record_for_surface(&surf.id())
+                .is_some_and(|r| {
+                    r.current.keyboard_interactivity == LayerKeyboardInteractivity::OnDemand
+                }),
+            Some(FocusTarget::Wayland(ref surf)) => self
+                .resolve_surface_root(surf)
+                .and_then(|root| self.layer_shell.record_for_surface(&root.id()))
+                .is_some_and(|r| {
+                    r.current.keyboard_interactivity == LayerKeyboardInteractivity::OnDemand
+                }),
+            _ => false,
+        };
+        if !on_demand_focused {
+            return;
+        }
+        let keyboard = self.keyboard.clone();
+        if keyboard.is_grabbed() {
+            keyboard.unset_grab(self);
+        }
+        let target = self.focused_window_target();
+        keyboard.set_focus(self, target, serial);
+    }
+
+    pub(super) fn handle_layer_surface_direct_contact(
+        &mut self,
+        surface: &WlSurface,
+        serial: Serial,
+    ) {
+        if self.has_exclusive_keyboard_overlay() {
+            return;
+        }
+        let Some(root) = self.resolve_surface_root(surface) else {
+            return;
+        };
+        let Some((root_wl, layer, interactivity)) =
+            self.layer_shell.record_for_surface(&root.id()).map(|rec| {
+                (
+                    rec.wl_surface.clone(),
+                    rec.current.layer,
+                    rec.current.keyboard_interactivity,
+                )
+            })
+        else {
+            return;
+        };
+        match interactivity {
+            LayerKeyboardInteractivity::OnDemand => {
+                if self.core.is_overview_active() {
+                    self.dispatch(Action::CloseOverview {
+                        mode: CloseOverviewMode::Cancel,
+                    });
+                }
+                let keyboard = self.keyboard.clone();
+                if keyboard.is_grabbed() {
+                    keyboard.unset_grab(self);
+                }
+                keyboard.set_focus(self, Some(FocusTarget::LayerSurface(root_wl)), serial);
+            }
+            LayerKeyboardInteractivity::None
+                if matches!(layer, LayerLevel::Background | LayerLevel::Bottom) =>
+            {
+                self.release_on_demand_overlay_focus_to_window(serial);
+            }
+            LayerKeyboardInteractivity::None | LayerKeyboardInteractivity::Exclusive => {}
+        }
+    }
+
+    pub(super) fn is_layer_rooted_wayland_surface(&self, surface: &WlSurface) -> bool {
+        self.resolve_surface_root(surface)
+            .is_some_and(|root| self.layer_shell.contains_root(&root.id()))
+    }
+
+    pub(super) fn handle_overview_chrome_contact(&mut self, target: &FocusTarget, serial: Serial) {
+        match target {
+            FocusTarget::ShellPanel(panel_surface) => {
+                self.focus_on_demand_panel_if_applicable(panel_surface, serial);
+            }
+            FocusTarget::LayerSurface(layer_surface) => {
+                self.handle_layer_surface_direct_contact(layer_surface, serial);
+            }
+            FocusTarget::Wayland(popup_surface) => {
+                self.handle_layer_surface_direct_contact(popup_surface, serial);
+            }
+            _ => {}
         }
     }
 
@@ -179,13 +295,16 @@ impl KylverState {
             self.refresh_overview_hover_from_pointer();
             return;
         }
-        if let Some((FocusTarget::ShellPanel(panel_surface), _)) =
-            self.top_shell_panel_under_pointer()
-        {
+        if self.pointer.is_grabbed() {
+            self.deliver_pointer_button_to_seat(input);
+            return;
+        }
+        if let Some((target, _)) = self.overview_chrome_under_point(self.pointer_location) {
             if input.state == ButtonState::Pressed {
-                self.focus_on_demand_panel_if_applicable(panel_surface, input.serial);
+                self.handle_overview_chrome_contact(&target, input.serial);
+                self.sync_stale_pointer_focus_before_press(input.time_msec);
             }
-            self.send_seat_pointer_button(input, input.serial);
+            self.deliver_pointer_button_to_seat(input);
             return;
         }
         if input.state == ButtonState::Pressed {
@@ -193,11 +312,14 @@ impl KylverState {
         }
     }
 
-    fn try_handle_tab_indicator_click(&mut self, button: u32, serial: Serial) -> bool {
+    pub(super) fn try_handle_tab_indicator_click(&mut self, button: u32, serial: Serial) -> bool {
         if button != BTN_LEFT || self.is_mod_held() {
             return false;
         }
         if self.top_shell_panel_under_pointer().is_some()
+            || self
+                .layer_popup_or_upper_surface_under_point(self.pointer_location)
+                .is_some()
             || self.popup_surface_under_pointer().is_some()
         {
             return false;
@@ -250,12 +372,17 @@ impl KylverState {
     }
 
     fn try_focus_clicked_window(&mut self, serial: Serial) -> bool {
-        if self.popup_surface_under_pointer().is_some() {
+        if self.popup_surface_under_pointer().is_some()
+            || self
+                .layer_popup_or_upper_surface_under_point(self.pointer_location)
+                .is_some()
+        {
             return false;
         }
         let px = self.pointer_location.x as f32;
         let py = self.pointer_location.y as f32;
         let Some((win_id, _, _)) = self.window_at_visual(px, py) else {
+            self.release_on_demand_overlay_focus_to_window(serial);
             return false;
         };
         if let Some(modal_id) = self.topmost_modal_descendant(win_id) {
@@ -288,8 +415,27 @@ impl KylverState {
     }
 
     fn handle_button_press_focus_or_grab(&mut self, input: PointerButtonInput) -> bool {
-        if let Some((FocusTarget::ShellPanel(panel_surface), _)) = self.surface_under_pointer() {
-            self.focus_on_demand_panel_if_applicable(panel_surface, input.serial);
+        match self.surface_under_pointer() {
+            Some((FocusTarget::ShellPanel(panel_surface), _)) => {
+                self.focus_on_demand_panel_if_applicable(&panel_surface, input.serial);
+                return false;
+            }
+            Some((FocusTarget::LayerSurface(layer_surface), _)) => {
+                self.handle_layer_surface_direct_contact(&layer_surface, input.serial);
+                return false;
+            }
+            Some((FocusTarget::Wayland(surface), _))
+                if self.is_layer_rooted_wayland_surface(&surface) =>
+            {
+                self.handle_layer_surface_direct_contact(&surface, input.serial);
+                return false;
+            }
+            _ => {}
+        }
+        if self
+            .layer_popup_or_upper_surface_under_point(self.pointer_location)
+            .is_some()
+        {
             return false;
         }
         self.try_begin_mod_window_grab(input.button, input.serial)

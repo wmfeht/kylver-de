@@ -180,14 +180,22 @@ impl KylverState {
         self.cancel_framed_touch_slots(active_slots, &unframed_slots, &mut already_cancelled);
     }
 
+    fn target_matches_surface_tree(&self, target: &FocusTarget, surface_id: &ObjectId) -> bool {
+        let Some(wl) = target.wl_surface() else {
+            return false;
+        };
+        wl.id() == *surface_id
+            || self
+                .resolve_surface_root(wl.as_ref())
+                .is_some_and(|resolved| resolved.id() == *surface_id)
+    }
+
     pub(crate) fn prune_touch_points_for_surface(&mut self, surface_id: &ObjectId) {
         let stale_slots: Vec<TouchSlot> = self
             .active_touch_points
             .iter()
             .filter_map(|(&slot, target)| {
-                target
-                    .wl_surface()
-                    .is_some_and(|s| s.id() == *surface_id)
+                self.target_matches_surface_tree(target, surface_id)
                     .then_some(slot)
             })
             .collect();
@@ -201,7 +209,7 @@ impl KylverState {
             .touch
             .grab_start_data()
             .and_then(|data| data.focus)
-            .is_some_and(|(target, _)| target.wl_surface().is_some_and(|s| s.id() == *surface_id));
+            .is_some_and(|(target, _)| self.target_matches_surface_tree(&target, surface_id));
         if grab_matches {
             let touch = self.touch.clone();
             touch.unset_grab(self);
