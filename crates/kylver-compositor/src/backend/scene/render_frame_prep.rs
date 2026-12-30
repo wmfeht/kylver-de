@@ -299,8 +299,15 @@ impl StageBSceneHost {
                 ));
             }
         }
+        let offscreen_output_id =
+            output_id_raw | super::render_backdrop::OFFSCREEN_BACKDROP_OUTPUT_BIT;
         let evicted = self.backdrop_blur.retain_cached_panels(|key| {
-            key.output_id != output_id_raw || active_keys.contains(&key)
+            if key.output_id != output_id_raw && key.output_id != offscreen_output_id {
+                return true;
+            }
+            let scanout_key =
+                BackdropCacheKey::with_region(output_id_raw, key.panel_id, key.region_index);
+            active_keys.contains(&scanout_key)
         });
         for key in evicted {
             let _ = self

@@ -38,6 +38,13 @@ pub const LUT_SHAPER_MODE_MASK: u32 = 0b11 << LUT_SHAPER_MODE_SHIFT;
 
 const INITIAL_HDR_OUTPUT_SLOTS: usize = 16;
 const MAX_CACHED_SOURCE_BIND_GROUPS: usize = 16;
+
+const SOURCE_BIND_GROUP_IDLE_FRAMES: u64 = 8;
+
+struct CachedSourceBindGroup {
+    bind_group: wgpu::BindGroup,
+    last_used_frame: u64,
+}
 const DUMMY_TEXEL_RGBA16F: [u8; 8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3c];
 const MIN_PATCH_SIDE_PX: f32 = 64.0;
 const MIN_PATCH_AREA_FRACTION: f32 = 0.02;
@@ -384,7 +391,8 @@ pub struct HdrOutputEncodePass {
     dummy_lut_bind_group: wgpu::BindGroup,
     output_luts: HashMap<u32, UploadedOutputLut>,
     last_output_state: HashMap<u32, OutputPassState>,
-    source_bind_groups: HashMap<u64, wgpu::BindGroup>,
+    source_bind_groups: HashMap<u64, CachedSourceBindGroup>,
+    frame_counter: u64,
 }
 
 impl fmt::Debug for HdrOutputEncodePass {
@@ -442,11 +450,25 @@ impl HdrOutputEncodePass {
             output_luts: HashMap::new(),
             last_output_state: HashMap::new(),
             source_bind_groups: HashMap::new(),
+            frame_counter: 0,
         })
     }
 
     pub fn begin_frame(&mut self) {
         self.slot_cursor = 0;
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let now = self.frame_counter;
+        self.source_bind_groups.retain(|_, entry| {
+            now.saturating_sub(entry.last_used_frame) <= SOURCE_BIND_GROUP_IDLE_FRAMES
+        });
+    }
+
+    pub fn evict_source_bind_group(&mut self, key: u64) -> bool {
+        self.source_bind_groups.remove(&key).is_some()
+    }
+
+    pub fn clear_source_bind_groups(&mut self) {
+        self.source_bind_groups.clear();
     }
 
     pub fn upload_cube_lut(
@@ -546,6 +568,7 @@ impl HdrOutputEncodePass {
             (Some(key), _) => self
                 .source_bind_groups
                 .get(&key)
+                .map(|entry| &entry.bind_group)
                 .ok_or_else(|| missing_pipeline_err(target.target_format))?,
             (None, Some(bg)) => bg,
             (None, None) => return Err(missing_pipeline_err(target.target_format)),
@@ -578,14 +601,22 @@ impl HdrOutputEncodePass {
         key: u64,
         source_view: &wgpu::TextureView,
     ) {
-        if self.source_bind_groups.contains_key(&key) {
+        let now = self.frame_counter;
+        if let Some(entry) = self.source_bind_groups.get_mut(&key) {
+            entry.last_used_frame = now;
             return;
         }
         if self.source_bind_groups.len() >= MAX_CACHED_SOURCE_BIND_GROUPS {
             self.source_bind_groups.clear();
         }
-        let bg = self.bindings.texture_group(device, source_view);
-        self.source_bind_groups.insert(key, bg);
+        let bind_group = self.bindings.texture_group(device, source_view);
+        self.source_bind_groups.insert(
+            key,
+            CachedSourceBindGroup {
+                bind_group,
+                last_used_frame: now,
+            },
+        );
     }
 
     pub fn reset_for_gpu_lost(&mut self, ctx: &VulkanHostContext) -> Result<(), GpuError> {

@@ -60,6 +60,7 @@ pub(super) struct CursorHdrUploadKey {
     night_light_kelvin: u32,
     eotf_tag: u8,
     eotf_gamma_bits: u32,
+    eotf_extra_bits: u32,
     lut: Option<CursorLutUploadKey>,
 }
 
@@ -80,17 +81,16 @@ impl CursorHdrEncoding {
                 night_light_kelvin: 6_500,
                 eotf_tag: 0,
                 eotf_gamma_bits: 0,
+                eotf_extra_bits: 0,
                 lut: None,
             };
         }
-        let (eotf_tag, eotf_gamma_bits) = match self.eotf {
-            SdrEotfMode::SrgbPiecewise => (0, 0),
-            SdrEotfMode::Gamma22 => (1, 0),
-            SdrEotfMode::Gamma24 => (2, 0),
-            SdrEotfMode::Bt1886 { min_lum, max_lum } => {
-                (4, min_lum.to_bits() ^ max_lum.to_bits().rotate_left(16))
-            }
-            SdrEotfMode::Custom { gamma } => (3, gamma.to_bits()),
+        let (eotf_tag, eotf_gamma_bits, eotf_extra_bits) = match self.eotf {
+            SdrEotfMode::SrgbPiecewise => (0, 0, 0),
+            SdrEotfMode::Gamma22 => (1, 0, 0),
+            SdrEotfMode::Gamma24 => (2, 0, 0),
+            SdrEotfMode::Bt1886 { min_lum, max_lum } => (4, min_lum.to_bits(), max_lum.to_bits()),
+            SdrEotfMode::Custom { gamma } => (3, gamma.to_bits(), 0),
         };
         CursorHdrUploadKey {
             hdr_enabled: self.hdr_enabled,
@@ -99,11 +99,7 @@ impl CursorHdrEncoding {
             } else {
                 0
             },
-            global_scale_bits: if self.hdr_enabled {
-                self.global_hdr_luminance_scale.to_bits()
-            } else {
-                0
-            },
+            global_scale_bits: self.global_hdr_luminance_scale.to_bits(),
             effective_peak_bits: if self.hdr_enabled {
                 self.effective_peak_nits.to_bits()
             } else {
@@ -112,6 +108,7 @@ impl CursorHdrEncoding {
             night_light_kelvin: self.night_light_kelvin,
             eotf_tag,
             eotf_gamma_bits,
+            eotf_extra_bits,
             lut,
         }
     }
@@ -234,7 +231,7 @@ pub(super) fn pack_argb8888_premul_cursor_hdr(
         bt2020_to_rec709: bt2020_to_rec709_matrix(),
         scale_nits: enc.desktop_sdr_white_nits.max(0.0)
             * enc.global_hdr_luminance_scale.clamp(0.25, 1.0),
-        peak_nits: enc.effective_peak_nits.max(0.0),
+        peak_nits: enc.effective_peak_nits.max(1.0),
     };
     pack_cursor_rows(src_bgra, dst, spec, |src_row, dst_row| {
         encoder.encode_row(src_row, dst_row, spec.src_w as usize);
@@ -305,8 +302,9 @@ impl CursorPixelEncoder<'_> {
         let Some(cal) = self.enc.calibration_lut.as_ref() else {
             return srgb;
         };
+        let dimmer = self.enc.global_hdr_luminance_scale.clamp(0.25, 1.0);
         let lin_709 = decode_sdr_eotf_rgb(srgb, self.enc.eotf);
-        let lin_2020 = mul_mat3_vec3(self.rec709_to_bt2020, lin_709).map(|c| c.max(0.0));
+        let lin_2020 = mul_mat3_vec3(self.rec709_to_bt2020, lin_709).map(|c| c.max(0.0) * dimmer);
         let nl_2020 = mul_mat3_vec3(self.nl_matrix, lin_2020).map(|c| c.clamp(0.0, 1.0));
         let u0 = if cal.shaper_mode == LutShaperMode::SdrElectrical {
             let nl_709 = mul_mat3_vec3(self.bt2020_to_rec709, nl_2020).map(|c| c.clamp(0.0, 1.0));
@@ -352,5 +350,71 @@ fn premultiply_rgba_row_to_argb8888(src_row: &[u8], dst_row: &mut [u8], width: u
         dst_row[offset + 1] = pg;
         dst_row[offset + 2] = pr;
         dst_row[offset + 3] = a;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn calibrated_sdr_cursor_applies_luminance_dimmer_and_exact_bt1886_key() {
+        let size = 17_usize;
+        let mut cube = format!("LUT_3D_SIZE {size}\n");
+        for b in 0..size {
+            for g in 0..size {
+                for r in 0..size {
+                    let rf = (r as f32) / ((size - 1) as f32);
+                    let gf = (g as f32) / ((size - 1) as f32);
+                    let bf = (b as f32) / ((size - 1) as f32);
+                    cube.push_str(&format!("{rf:.6} {gf:.6} {bf:.6}\n"));
+                }
+            }
+        }
+        let lut = Arc::new(kylver_core::hdr::parse_cube(&cube).expect("identity cube"));
+        let cal = CursorCalibrationLut {
+            lut,
+            generation: 7,
+            shaper_mode: LutShaperMode::SdrElectrical,
+            tetrahedral: true,
+            output_is_encoded: true,
+        };
+        let enc_full = CursorHdrEncoding {
+            hdr_enabled: false,
+            global_hdr_luminance_scale: 1.0,
+            eotf: SdrEotfMode::Bt1886 {
+                min_lum: 0.005,
+                max_lum: 200.0,
+            },
+            calibration_lut: Some(cal),
+            ..CursorHdrEncoding::default()
+        };
+        let enc_dim = CursorHdrEncoding {
+            global_hdr_luminance_scale: 0.5,
+            ..enc_full.clone()
+        };
+        let enc_other_bt1886 = CursorHdrEncoding {
+            eotf: SdrEotfMode::Bt1886 {
+                min_lum: 0.01,
+                max_lum: 200.0,
+            },
+            ..enc_full.clone()
+        };
+        assert_ne!(enc_full.upload_key(), enc_dim.upload_key());
+        assert_ne!(enc_full.upload_key(), enc_other_bt1886.upload_key());
+
+        let src = [255_u8, 255, 255, 255];
+        let spec = CursorPackSpec {
+            src_w: 1,
+            src_h: 1,
+            dst_w: 1,
+            dst_h: 1,
+            dst_pitch: 4,
+        };
+        let mut dst_full = [0_u8; 4];
+        let mut dst_dim = [0_u8; 4];
+        pack_argb8888_premul_cursor_hdr(&src, &mut dst_full, spec, &enc_full).expect("full sdr");
+        pack_argb8888_premul_cursor_hdr(&src, &mut dst_dim, spec, &enc_dim).expect("dim sdr");
+        assert!(dst_dim[0] < dst_full[0] && dst_dim[1] < dst_full[1] && dst_dim[2] < dst_full[2]);
     }
 }

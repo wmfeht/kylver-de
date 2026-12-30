@@ -142,18 +142,52 @@ impl StageBSceneHost {
         }
     }
 
+    pub(super) fn evict_hdr_source_bind_groups(&mut self, keys: impl IntoIterator<Item = u64>) {
+        if let Some(pass) = self.hdr_output_pass.as_mut() {
+            for key in keys {
+                pass.evict_source_bind_group(key);
+            }
+        }
+    }
+
+    pub(super) fn select_hdr_stage2_target(
+        &mut self,
+        ctx: &VulkanHostContext,
+        slot_target: Option<&mut Option<HdrSceneRing>>,
+        vp_and_fmt: (
+            &super::output_viewport::OutputSceneViewport,
+            wgpu::TextureFormat,
+            bool,
+        ),
+    ) -> Stage2HdrTargetSelection {
+        let (vp, target_format, allow_direct_linear) = vp_and_fmt;
+        let sel = select_stage2_hdr_target(
+            &mut self.intermediate_target,
+            slot_target,
+            &mut self.next_target_generation,
+            ctx,
+            vp,
+            target_format,
+            allow_direct_linear,
+        );
+        self.evict_hdr_source_bind_groups(sel.evicted_keys.iter().copied());
+        sel
+    }
+
     pub(super) fn take_or_create_intermediate_target(
         &mut self,
         ctx: &VulkanHostContext,
         size: (u32, u32),
         format: wgpu::TextureFormat,
     ) -> PooledRenderTarget {
-        take_or_create_intermediate_target_fields(
+        let (target, evicted) = take_or_create_intermediate_target_fields(
             &mut self.intermediate_target,
             &mut self.next_target_generation,
             ctx,
             (size.0, size.1, format),
-        )
+        );
+        self.evict_hdr_source_bind_groups(evicted);
+        target
     }
 
     pub(super) fn allocate_target_generation(&mut self) -> u64 {
@@ -168,16 +202,18 @@ pub(super) fn take_or_create_intermediate_target_fields(
     next_target_generation: &mut u64,
     ctx: &VulkanHostContext,
     dims_and_format: (u32, u32, wgpu::TextureFormat),
-) -> PooledRenderTarget {
+) -> (PooledRenderTarget, Option<u64>) {
     let (width, height, format) = dims_and_format;
-    if let Some(existing) = slot.take()
-        && existing.matches(width, height, format)
-    {
-        return existing;
+    let mut evicted = None;
+    if let Some(existing) = slot.take() {
+        if existing.matches(width, height, format) {
+            return (existing, None);
+        }
+        evicted = Some(existing.generation);
     }
     let generation = *next_target_generation;
     *next_target_generation = next_target_generation.wrapping_add(1).max(1);
-    PooledRenderTarget::new(
+    let target = PooledRenderTarget::new(
         ctx.device(),
         RenderTargetDesc {
             label: "kylver-stage-b-intermediate-blur-target",
@@ -186,7 +222,8 @@ pub(super) fn take_or_create_intermediate_target_fields(
             format,
             generation,
         },
-    )
+    );
+    (target, evicted)
 }
 
 use std::sync::{
@@ -344,8 +381,10 @@ impl HdrSceneRing {
         next_target_generation: &mut u64,
         width: u32,
         height: u32,
-    ) -> (HdrSceneSlot, bool) {
+    ) -> (HdrSceneSlot, bool, Vec<u64>) {
+        let mut evicted_keys = Vec::new();
         if self.width != width || self.height != height {
+            evicted_keys = self.slots.iter().map(HdrSceneSlot::generation).collect();
             self.clear();
             self.width = width;
             self.height = height;
@@ -353,63 +392,22 @@ impl HdrSceneRing {
         if self.slots.len() < self.max_slots {
             let generation = *next_target_generation;
             *next_target_generation = next_target_generation.wrapping_add(1).max(1);
-            let slot_key = generation;
-            let slot = if ctx.supports_dmabuf_export() {
-                match kylver_gpu::ExportedHdrSceneSlot::new(
-                    ctx, width, height, slot_key, generation,
-                ) {
-                    Ok(exported) => HdrSceneSlot::Exported(Arc::new(exported)),
-                    Err(_) => HdrSceneSlot::Pooled(Arc::new(PooledHdrSceneSlot {
-                        target: PooledRenderTarget::new(
-                            ctx.device(),
-                            RenderTargetDesc {
-                                label: "kylver-stage-b-hdr-scene-ring-fallback",
-                                width,
-                                height,
-                                format: wgpu::TextureFormat::Rgba16Float,
-                                generation,
-                            },
-                        ),
-                        slot_key,
-                        contents_defined: AtomicBool::new(false),
-                    })),
-                }
-            } else {
-                HdrSceneSlot::Pooled(Arc::new(PooledHdrSceneSlot {
-                    target: PooledRenderTarget::new(
-                        ctx.device(),
-                        RenderTargetDesc {
-                            label: "kylver-stage-b-hdr-scene-ring-pooled",
-                            width,
-                            height,
-                            format: wgpu::TextureFormat::Rgba16Float,
-                            generation,
-                        },
-                    ),
-                    slot_key,
-                    contents_defined: AtomicBool::new(false),
-                }))
-            };
+            let slot = allocate_hdr_ring_slot(ctx, generation, width, height);
             let idx = self.slots.len();
             self.slots.push(slot);
             self.last_index = Some(idx);
             self.next_index = (idx + 1) % self.max_slots;
-            return (self.slots[idx].clone(), true);
+            return (self.slots[idx].clone(), true, evicted_keys);
         }
 
         let len = self.slots.len();
-        let mut chosen = self.next_index % len;
-        // Prefer an unpinned slot so in-flight async capture jobs are never overwritten.
-        for offset in 0..len {
-            let candidate = (self.next_index + offset) % len;
-            if self.slots[candidate].strong_count() == 1 {
-                chosen = candidate;
-                break;
-            }
-        }
+        let chosen = (0..len)
+            .map(|offset| (self.next_index + offset) % len)
+            .find(|&candidate| self.slots[candidate].strong_count() == 1)
+            .unwrap_or(self.next_index % len);
         self.last_index = Some(chosen);
         self.next_index = (chosen + 1) % len;
-        (self.slots[chosen].clone(), false)
+        (self.slots[chosen].clone(), false, evicted_keys)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -419,6 +417,40 @@ impl HdrSceneRing {
         self.width = 0;
         self.height = 0;
     }
+}
+
+fn allocate_hdr_ring_slot(
+    ctx: &VulkanHostContext,
+    generation: u64,
+    width: u32,
+    height: u32,
+) -> HdrSceneSlot {
+    let slot_key = generation;
+    if ctx.supports_dmabuf_export()
+        && let Ok(exported) =
+            kylver_gpu::ExportedHdrSceneSlot::new(ctx, width, height, slot_key, generation)
+    {
+        return HdrSceneSlot::Exported(Arc::new(exported));
+    }
+    let label = if ctx.supports_dmabuf_export() {
+        "kylver-stage-b-hdr-scene-ring-fallback"
+    } else {
+        "kylver-stage-b-hdr-scene-ring-pooled"
+    };
+    HdrSceneSlot::Pooled(Arc::new(PooledHdrSceneSlot {
+        target: PooledRenderTarget::new(
+            ctx.device(),
+            RenderTargetDesc {
+                label,
+                width,
+                height,
+                format: wgpu::TextureFormat::Rgba16Float,
+                generation,
+            },
+        ),
+        slot_key,
+        contents_defined: AtomicBool::new(false),
+    }))
 }
 
 pub(super) enum TakenStage2Target {
@@ -473,6 +505,7 @@ pub(super) struct Stage2HdrTargetSelection {
     pub(super) use_slot_hdr: bool,
     pub(super) just_allocated: bool,
     pub(super) taken: Option<TakenStage2Target>,
+    pub(super) evicted_keys: Vec<u64>,
 }
 
 pub(super) fn select_stage2_hdr_target(
@@ -495,6 +528,7 @@ pub(super) fn select_stage2_hdr_target(
             use_slot_hdr: false,
             just_allocated: false,
             taken: None,
+            evicted_keys: Vec::new(),
         };
     }
     let dims_fmt = (
@@ -506,7 +540,7 @@ pub(super) fn select_stage2_hdr_target(
         && let Some(slot_opt) = slot_target
     {
         let ring = slot_opt.get_or_insert_with(HdrSceneRing::new);
-        let (slot, just_allocated) =
+        let (slot, just_allocated, evicted_keys) =
             ring.acquire_or_create(ctx, next_target_generation, dims_fmt.0, dims_fmt.1);
         return Stage2HdrTargetSelection {
             scene_format: wgpu::TextureFormat::Rgba16Float,
@@ -514,9 +548,10 @@ pub(super) fn select_stage2_hdr_target(
             use_slot_hdr: true,
             just_allocated,
             taken: Some(TakenStage2Target::HdrRing(slot)),
+            evicted_keys,
         };
     }
-    let taken = take_or_create_intermediate_target_fields(
+    let (taken, evicted) = take_or_create_intermediate_target_fields(
         shared_intermediate,
         next_target_generation,
         ctx,
@@ -528,6 +563,7 @@ pub(super) fn select_stage2_hdr_target(
         use_slot_hdr: false,
         just_allocated: true,
         taken: Some(TakenStage2Target::Pooled(taken)),
+        evicted_keys: evicted.into_iter().collect(),
     }
 }
 

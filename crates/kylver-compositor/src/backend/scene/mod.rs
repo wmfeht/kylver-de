@@ -371,6 +371,12 @@ impl StageBSceneHost {
         self.wallpapers.span_debounce_deadline()
     }
 
+    pub fn clear_hdr_source_bind_groups(&mut self) {
+        if let Some(pass) = self.hdr_output_pass.as_mut() {
+            pass.clear_source_bind_groups();
+        }
+    }
+
     pub fn clear_decorations(&mut self) {
         self.window_decorations.clear();
         self.overview_section_plans.clear();

@@ -21,7 +21,8 @@ use super::{
     },
     quads::{physical_pixels_per_logical, screen_pose},
     render_backdrop::{
-        PanelLayerPlanCtx, Stage2EncodeState, Stage2PassConfig, emit_panel_layer_items,
+        OFFSCREEN_BACKDROP_OUTPUT_BIT, PanelLayerPlanCtx, Stage2EncodeState, Stage2PassConfig,
+        emit_panel_layer_items,
     },
     render_frame_prep::PreparedFrameScene,
     render_overlays::{
@@ -35,8 +36,7 @@ use super::{
     },
     targets::{
         HdrSceneSlot, TakenStage2Target, encode_hdr_resolve_pass_inner, return_stage2_hdr_target,
-        select_stage2_hdr_target, submit_stage_b_commands_with_hdr,
-        take_or_create_intermediate_target_fields,
+        submit_stage_b_commands_with_hdr,
     },
     types::{
         BLUR_HDR_SCENE_SOURCE_ID, BLUR_INTERMEDIATE_SOURCE_ID, OutputRenderTargetSpec,
@@ -48,6 +48,7 @@ type PanelLayerFormatAndGens<'a> = (
     wgpu::TextureFormat,
     &'a [(u64, u64)],
     Option<&'a HashSet<u64>>,
+    bool,
 );
 
 fn compute_local_drop_preview(
@@ -216,7 +217,12 @@ fn dirty_backdrop_phys_rect(
     } else {
         0.0
     };
-    let pad = shadow_pad.max(1.0);
+    let blur_pad = if phys_region.blur_px > 0 {
+        kylver_gpu::backdrop_blur_halo_px(phys_region.blur_px) as f32 + 1.0
+    } else {
+        0.0
+    };
+    let pad = blur_pad.max(shadow_pad).max(1.0);
     let x0 = (phys_region.rect.x - pad).floor().max(0.0) as u32;
     let y0 = (phys_region.rect.y - pad).floor().max(0.0) as u32;
     let x1 = ((phys_region.rect.x + phys_region.rect.width + pad).ceil() as u32).min(out_w);
@@ -457,13 +463,20 @@ impl StageBSceneHost {
         prepared: &'a PreparedFrameScene,
         fmt_and_gens: PanelLayerFormatAndGens<'a>,
     ) -> PanelLayerPlanCtx<'a> {
-        let (target_format, deco_external_gens, dirty_backdrop_panels) = fmt_and_gens;
+        let (target_format, deco_external_gens, dirty_backdrop_panels, is_scanout) = fmt_and_gens;
         let vp = &prepared.viewport;
+        let output_id_raw = vp.spec.output_id.0;
+        let cache_output_id = if is_scanout {
+            output_id_raw
+        } else {
+            output_id_raw | OFFSCREEN_BACKDROP_OUTPUT_BIT
+        };
         PanelLayerPlanCtx {
             host: self,
             panel_host: panel_host_ref,
             panel_specs: &prepared.panel_specs,
-            output_id_raw: vp.spec.output_id.0,
+            output_id_raw,
+            cache_output_id,
             geometry: BackdropOutputGeometry {
                 scene_phys_size: vp.scene_phys_size,
                 src_logical_size: vp.src_logical_size,
@@ -474,7 +487,7 @@ impl StageBSceneHost {
                 clear_color: prepared.colors.clear_color,
             },
             deco_external_gens,
-            dirty_backdrop_panels,
+            dirty_backdrop_panels: is_scanout.then_some(dirty_backdrop_panels).flatten(),
         }
     }
 
@@ -514,10 +527,11 @@ impl StageBSceneHost {
             StageBRenderOptions,
             &'a [super::wallpaper_blur::BlurredWallpaperLayer],
             Option<&'a HashSet<u64>>,
+            bool,
         ),
     ) -> (Vec<SceneItem<'a>>, Vec<PlannedPanelBackdrop>) {
         let (state, panel_host_ref) = state_and_panels;
-        let (prepared, target_format, options, wallpaper_blur_layers, dirty_backdrop_panels) =
+        let (prepared, target_format, options, wallpaper_blur_layers, dirty_panels, is_scanout) =
             prepared_and_fmt;
         let isolating_window = options.only_window.is_some();
         let deco_external_gens: Vec<(u64, u64)> = self
@@ -532,7 +546,7 @@ impl StageBSceneHost {
         let panel_ctx = self.build_panel_layer_plan_ctx(
             panel_host_ref,
             prepared,
-            (target_format, &deco_external_gens, dirty_backdrop_panels),
+            (target_format, &deco_external_gens, dirty_panels, is_scanout),
         );
         Self::emit_background_layers(
             &panel_ctx,
@@ -657,6 +671,21 @@ impl StageBSceneHost {
         }
     }
 
+    fn resolve_stage2_blur_source_key(
+        taken: Option<&TakenStage2Target>,
+        source_id: u64,
+        target_source_key: Option<(u64, u64)>,
+    ) -> Option<(u64, u64)> {
+        taken.map_or_else(
+            || {
+                target_source_key.filter(|&(id, _)| {
+                    id != BLUR_INTERMEDIATE_SOURCE_ID && id != BLUR_HDR_SCENE_SOURCE_ID
+                })
+            },
+            |inter| Some((source_id, inter.generation())),
+        )
+    }
+
     fn resolve_stage2_intermediate_setup(
         &mut self,
         ctx: &VulkanHostContext,
@@ -680,23 +709,15 @@ impl StageBSceneHost {
             .is_some_and(|tex| tex.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING));
         if hdr_ctx.uses_hdr_scene {
             let allow_direct_linear = !(any_dirty_blur && !target_supports_sampling);
-            let sel = select_stage2_hdr_target(
-                &mut self.intermediate_target,
-                req.hdr_scene_target.as_deref_mut(),
-                &mut self.next_target_generation,
+            let sel = self.select_hdr_stage2_target(
                 ctx,
-                vp,
-                req.target.format,
-                allow_direct_linear,
+                req.hdr_scene_target.as_deref_mut(),
+                (vp, req.target.format, allow_direct_linear),
             );
-            let blur_key = sel.taken.as_ref().map_or_else(
-                || {
-                    req.options.target_source_key.filter(|&(source_id, _)| {
-                        source_id != BLUR_INTERMEDIATE_SOURCE_ID
-                            && source_id != BLUR_HDR_SCENE_SOURCE_ID
-                    })
-                },
-                |inter| Some((BLUR_HDR_SCENE_SOURCE_ID, inter.generation())),
+            let blur_key = Self::resolve_stage2_blur_source_key(
+                sel.taken.as_ref(),
+                BLUR_HDR_SCENE_SOURCE_ID,
+                req.options.target_source_key,
             );
             return (
                 sel.use_intermediate,
@@ -711,25 +732,14 @@ impl StageBSceneHost {
             || vp.active_color_matrix.is_some()
             || (any_dirty_blur && !target_supports_sampling);
         let taken_intermediate = use_intermediate.then(|| {
-            TakenStage2Target::Pooled(take_or_create_intermediate_target_fields(
-                &mut self.intermediate_target,
-                &mut self.next_target_generation,
-                ctx,
-                (
-                    vp.scene_phys_size.0,
-                    vp.scene_phys_size.1,
-                    req.target.format,
-                ),
-            ))
+            let target =
+                self.take_or_create_intermediate_target(ctx, vp.scene_phys_size, req.target.format);
+            TakenStage2Target::Pooled(target)
         });
-        let blur_source_key = taken_intermediate.as_ref().map_or_else(
-            || {
-                req.options.target_source_key.filter(|&(source_id, _)| {
-                    source_id != BLUR_INTERMEDIATE_SOURCE_ID
-                        && source_id != BLUR_HDR_SCENE_SOURCE_ID
-                })
-            },
-            |inter| Some((BLUR_INTERMEDIATE_SOURCE_ID, inter.generation())),
+        let blur_source_key = Self::resolve_stage2_blur_source_key(
+            taken_intermediate.as_ref(),
+            BLUR_INTERMEDIATE_SOURCE_ID,
+            req.options.target_source_key,
         );
         (
             use_intermediate,
@@ -940,6 +950,19 @@ impl StageBSceneHost {
         )
     }
 
+    fn refresh_backdrop_fingerprints(
+        &mut self,
+        entries: Vec<(
+            kylver_gpu::BackdropCacheKey,
+            kylver_gpu::BackdropContentFingerprint,
+        )>,
+    ) {
+        for (cache_key, fingerprint) in entries {
+            self.backdrop_blur
+                .refresh_cached_backdrop_fingerprint(cache_key, fingerprint);
+        }
+    }
+
     fn encode_stage2_and_resolve(
         &mut self,
         state_and_panels: (&KylverState, &MemfdPanelHost),
@@ -962,6 +985,7 @@ impl StageBSceneHost {
         let wallpaper_blur_stats = wallpaper_blur_res.stats;
         let (damage_snapshot, dirty_backdrop_panels) =
             self.precompute_frame_damage((state, panel_host_ref), &prepared, req);
+        let is_scanout = matches!(req.hooks, StageBSubmitHooks::Scanout(_));
         let contents = match &mut req.hooks {
             StageBSubmitHooks::Scanout(scanout) => scanout.contents.as_deref_mut(),
             StageBSubmitHooks::CommandBuffers { .. } => None,
@@ -975,12 +999,14 @@ impl StageBSceneHost {
                 req.options,
                 wallpaper_blur_res.layers(),
                 dirty_backdrop_panels.as_ref(),
+                is_scanout,
             ),
         );
-        for backdrop in planned_backdrops.iter().filter(|b| b.cached_hit.is_some()) {
-            self.backdrop_blur
-                .refresh_cached_backdrop_fingerprint(backdrop.cache_key, backdrop.fingerprint);
-        }
+        let cached_fingerprints: Vec<_> = planned_backdrops
+            .iter()
+            .filter(|b| b.cached_hit.is_some())
+            .map(|b| (b.cache_key, b.fingerprint))
+            .collect();
 
         let vp = &prepared.viewport;
         let (
@@ -1068,6 +1094,7 @@ impl StageBSceneHost {
         combined_blur_stats.accumulate(total_blur_stats);
         self.restore_prepared_scratch(prepared, drawn_dmabuf_set);
         let scene_passes_encoded = base_passes + extra_passes?;
+        self.refresh_backdrop_fingerprints(cached_fingerprints);
         Ok(Stage2EncodeOutput {
             drawn_dmabuf_ids,
             scene_passes_encoded,

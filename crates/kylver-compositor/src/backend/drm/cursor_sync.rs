@@ -198,7 +198,9 @@ pub(super) fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
                 calibration_lut,
             }
         } else if calibration_lut.is_some() {
+            let cal = slot.effective_hdr_calibration(&rt.state);
             CursorHdrEncoding {
+                global_hdr_luminance_scale: cal.global_hdr_luminance_scale,
                 night_light_kelvin: rt.state.night_light.effective_kelvin(),
                 eotf: slot.output_default_sdr_eotf(&rt.state),
                 calibration_lut,

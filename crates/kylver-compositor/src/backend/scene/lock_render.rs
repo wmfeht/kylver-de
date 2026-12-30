@@ -29,10 +29,7 @@ use super::{
     panels::{should_skip_rune_surface, sync_single_memfd_target},
     quads::{push_surface_tree_items_with_hdr, screen_pose},
     render_frame_prep::{collect_surface_tree_icc_digests, sync_icc_digests},
-    targets::{
-        encode_hdr_resolve_pass_inner, return_stage2_hdr_target, select_stage2_hdr_target,
-        submit_stage_b_commands,
-    },
+    targets::{encode_hdr_resolve_pass_inner, return_stage2_hdr_target, submit_stage_b_commands},
     types::{
         OutputRenderTargetSpec, StageBFrameReport, StageBRenderOptions, StageBSubmitHooks,
         SyncedSurfaceBuffers,
@@ -319,14 +316,10 @@ impl StageBSceneHost {
         let (scene_format, use_intermediate, use_slot_hdr, taken_intermediate) = if hdr_ctx
             .uses_hdr_scene
         {
-            let sel = select_stage2_hdr_target(
-                &mut self.intermediate_target,
-                target.hdr_scene_target.as_deref_mut(),
-                &mut self.next_target_generation,
+            let sel = self.select_hdr_stage2_target(
                 ctx,
-                viewport,
-                target.format,
-                true,
+                target.hdr_scene_target.as_deref_mut(),
+                (viewport, target.format, true),
             );
             (
                 sel.scene_format,

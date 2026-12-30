@@ -22,11 +22,14 @@ use super::{
     quads::screen_pose,
 };
 
+pub(super) const OFFSCREEN_BACKDROP_OUTPUT_BIT: u32 = 1_u32 << 31;
+
 pub(super) struct PanelLayerPlanCtx<'a> {
     pub(super) host: &'a StageBSceneHost,
     pub(super) panel_host: &'a MemfdPanelHost,
     pub(super) panel_specs: &'a [PanelDrawSpec],
     pub(super) output_id_raw: u32,
+    pub(super) cache_output_id: u32,
     pub(super) geometry: BackdropOutputGeometry,
     pub(super) deco_external_gens: &'a [(u64, u64)],
     pub(super) dirty_backdrop_panels: Option<&'a HashSet<u64>>,
@@ -41,7 +44,7 @@ fn plan_panel_backdrop_region(
     let (panel_id, region_idx, blur_region) = panel_and_region;
     let (insert_before_item, prior_items, prior_backdrops) = prior;
     let geom = &ctx.geometry;
-    let cache_key = BackdropCacheKey::with_region(ctx.output_id_raw, panel_id, region_idx as u32);
+    let cache_key = BackdropCacheKey::with_region(ctx.cache_output_id, panel_id, region_idx as u32);
     let phys_region = blur_region.to_physical_transformed(
         geom.src_logical_size,
         geom.scene_phys_size,

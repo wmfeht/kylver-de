@@ -294,7 +294,9 @@ impl NestedBackend {
         if meta.is_hdr {
             request = request.with_hdr_scene_target(&mut self.graphics.hdr_scene_target);
         } else {
-            self.graphics.hdr_scene_target = None;
+            if self.graphics.hdr_scene_target.take().is_some() {
+                self.graphics.scene.clear_hdr_source_bind_groups();
+            }
         }
         self.graphics
             .scene

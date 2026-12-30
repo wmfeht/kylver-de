@@ -232,6 +232,27 @@ impl DrmHardwareCursor {
         self.commit_uploaded_sprite(&sprite, key, params.hdr_encoding)
     }
 
+    fn build_client_shm_sprite(
+        surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
+        shm_key: &ShmCursorSurfaceKey,
+        pre_rotate: OutputTransform,
+    ) -> Option<CursorSprite> {
+        let (w, h, pixels) = read_shm_cursor_argb8888_premul(surface)?;
+        let mut sprite = CursorSprite::from_argb8888_premul((w, h), shm_key.hotspot, pixels);
+        if shm_key.scale_factor > 1 {
+            let scaled_w = shm_key.width.saturating_mul(shm_key.scale_factor);
+            let scaled_h = shm_key.height.saturating_mul(shm_key.scale_factor);
+            sprite = sprite.scaled_nearest_integer(shm_key.scale_factor);
+            if sprite.width != scaled_w || sprite.height != scaled_h {
+                return None;
+            }
+        }
+        if pre_rotate != OutputTransform::Normal {
+            sprite = sprite.transformed(pre_rotate);
+        }
+        Some(sprite)
+    }
+
     fn upload_client_shm_surface(
         &mut self,
         surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
@@ -266,15 +287,7 @@ impl DrmHardwareCursor {
             return None;
         }
 
-        let (w, h, pixels) = read_shm_cursor_argb8888_premul(surface)?;
-        let mut sprite = CursorSprite::from_argb8888_premul((w, h), shm_key.hotspot, pixels);
-        if shm_key.scale_factor > 1 {
-            sprite = sprite.scaled_nearest_integer(shm_key.scale_factor);
-        }
-        if params.pre_rotate != OutputTransform::Normal {
-            sprite = sprite.transformed(params.pre_rotate);
-        }
-
+        let sprite = Self::build_client_shm_sprite(surface, &shm_key, params.pre_rotate)?;
         match self.commit_uploaded_sprite(&sprite, key, params.hdr_encoding) {
             NamedCursorUpload::Uploaded {
                 width,
@@ -481,6 +494,7 @@ impl DrmHardwareCursor {
         self.applied_legacy_hotspot = None;
         self.last_applied_atomic = None;
         self.target_transform = Transform::Normal;
+        self.move_pending = false;
         self.tracker.reset_after_pause();
     }
 
@@ -496,6 +510,7 @@ impl DrmHardwareCursor {
 
     pub(super) fn hide(&mut self) {
         self.tracker.set_active(false);
+        self.move_pending = false;
         self.target_transform = Transform::Normal;
         if self.is_legacy && self.tracker.plane_attached {
             if let Err(err) = legacy_clear_cursor(&self.drm_fd, self.crtc) {
@@ -709,6 +724,7 @@ impl DrmHardwareCursor {
     }
 
     pub(super) fn mark_atomic_commit_applied(&mut self) {
+        self.move_pending = false;
         if !self.is_legacy {
             self.tracker.mark_atomic_commit_applied();
             self.last_applied_atomic = if self.tracker.is_active() {
@@ -780,6 +796,7 @@ impl DrmHardwareCursor {
     }
 
     pub(super) fn disable_after_error(&mut self) {
+        self.move_pending = false;
         if self.is_legacy {
             if self.tracker.plane_attached {
                 let _ = legacy_clear_cursor(&self.drm_fd, self.crtc);

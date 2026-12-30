@@ -679,8 +679,8 @@ fn hdr_scene_ring_rotates_slots_tracks_contents_defined_and_preserves_pins_on_cl
     let mut ring = super::super::targets::HdrSceneRing::new();
     let mut next_gen = 1u64;
 
-    let (slot1, alloc1) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
-    assert!(alloc1);
+    let (slot1, alloc1, evicted1) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
+    assert!(alloc1 && evicted1.is_empty());
     assert_eq!(ring.len(), 1);
     assert!(slot1.matches(64, 64));
     assert!(!slot1.has_defined_contents());
@@ -690,12 +690,12 @@ fn hdr_scene_ring_rotates_slots_tracks_contents_defined_and_preserves_pins_on_cl
     assert!(!slot1.has_defined_contents());
     slot1.mark_contents_defined();
 
-    let (slot2, alloc2) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
+    let (slot2, alloc2, _) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
     assert!(alloc2);
     assert_eq!(ring.len(), 2);
     assert_ne!(slot1.slot_key(), slot2.slot_key());
 
-    let (slot3, alloc3) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
+    let (slot3, alloc3, _) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
     assert!(alloc3);
     assert_eq!(ring.len(), 3);
     assert_ne!(slot2.slot_key(), slot3.slot_key());
@@ -704,23 +704,25 @@ fn hdr_scene_ring_rotates_slots_tracks_contents_defined_and_preserves_pins_on_cl
     let slot2_key = slot2.slot_key();
     drop(slot2);
     drop(slot3);
-    let (reused, alloc4) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
+    let (reused, alloc4, _) = ring.acquire_or_create(ctx, &mut next_gen, 64, 64);
     assert!(!alloc4);
     assert_eq!(reused.slot_key(), slot2_key);
     assert_ne!(reused.slot_key(), slot1.slot_key());
 
-    let strong_before = slot1.strong_count();
-    ring.clear();
-    assert_eq!(ring.len(), 0);
-    assert_eq!(slot1.strong_count(), strong_before - 1);
-    assert!(slot1.has_defined_contents());
-    assert!(slot1.matches(64, 64));
-
-    let (resized, alloc_resized) = ring.acquire_or_create(ctx, &mut next_gen, 96, 48);
+    let (resized, alloc_resized, evicted_on_resize) =
+        ring.acquire_or_create(ctx, &mut next_gen, 96, 48);
     assert!(alloc_resized);
+    assert_eq!(evicted_on_resize.len(), 3);
     assert_eq!(ring.len(), 1);
     assert!(resized.matches(96, 48));
     assert!(!resized.matches(64, 64));
+
+    let strong_before = slot1.strong_count();
+    ring.clear();
+    assert_eq!(ring.len(), 0);
+    assert_eq!(slot1.strong_count(), strong_before);
+    assert!(slot1.has_defined_contents());
+    assert!(slot1.matches(64, 64));
 }
 
 #[test]

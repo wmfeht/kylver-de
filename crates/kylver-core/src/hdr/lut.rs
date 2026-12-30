@@ -291,9 +291,9 @@ impl CubeLut {
         let dmin = self.domain_min;
         let dspan = self.domain_span();
         let norm = [
-            ((rgb[0] - dmin[0]) / dspan[0].max(1e-6)).clamp(0.0, 1.0),
-            ((rgb[1] - dmin[1]) / dspan[1].max(1e-6)).clamp(0.0, 1.0),
-            ((rgb[2] - dmin[2]) / dspan[2].max(1e-6)).clamp(0.0, 1.0),
+            clamp01_finite((rgb[0] - dmin[0]) / dspan[0].max(1e-6)),
+            clamp01_finite((rgb[1] - dmin[1]) / dspan[1].max(1e-6)),
+            clamp01_finite((rgb[2] - dmin[2]) / dspan[2].max(1e-6)),
         ];
         if self.shaper_1d.len() <= 1 {
             return norm;
@@ -306,7 +306,7 @@ impl CubeLut {
             let f = p - (i0 as f32);
             let a = self.shaper_1d[i0][ch];
             let b = self.shaper_1d[i1][ch];
-            (a + f * (b - a)).clamp(0.0, 1.0)
+            clamp01_finite(a + f * (b - a))
         };
         [
             sample_ch(norm[0], 0),
@@ -404,10 +404,14 @@ impl CubeLut {
     }
 }
 
+fn clamp01_finite(v: f32) -> f32 {
+    if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+}
+
 fn lut_lattice_coords(u1: [f32; 3], max_idx: usize) -> [(usize, usize, f32); 3] {
     let scale = max_idx as f32;
     let axis = |v: f32| {
-        let p = v.clamp(0.0, 1.0) * scale;
+        let p = clamp01_finite(v) * scale;
         let i0 = (p.floor() as usize).min(max_idx);
         let i1 = (i0 + 1).min(max_idx);
         (i0, i1, p - (i0 as f32))
@@ -1518,6 +1522,16 @@ LUT_3D_SIZE 2
             assert_vec3_close(id.sample(rgb, true), rgb, 1e-5);
         }
         assert_vec3_close(id.sample([-0.5, 1.5, 0.5], true), [0.0, 1.0, 0.5], 1e-5);
+        assert_vec3_close(
+            id.sample([f32::NAN, f32::INFINITY, f32::NEG_INFINITY], true),
+            [0.0, 1.0, 0.0],
+            1e-5,
+        );
+        assert_vec3_close(
+            id.sample([f32::NAN, 0.5, f32::NAN], false),
+            [0.0, 0.5, 0.0],
+            1e-5,
+        );
 
         let text = "\
 LUT_1D_SIZE 3

@@ -480,6 +480,7 @@ pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
         escalation: &mut slot.kms_error_escalation,
     });
     slot.hdr_scene_target = None;
+    rt.scene.clear_hdr_source_bind_groups();
     let gbm = rt
         .gpu_active(slot.gpu_node)
         .and_then(|gpu| gpu.gbm.as_ref());

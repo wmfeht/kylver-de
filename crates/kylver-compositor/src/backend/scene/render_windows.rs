@@ -605,7 +605,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             shadow_color: [0.0; 4],
         };
         let cache_key = BackdropCacheKey::with_region(
-            backdrop_ctx.output_id_raw,
+            backdrop_ctx.cache_output_id,
             window_backdrop_panel_id(item.id),
             0,
         );
