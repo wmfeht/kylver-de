@@ -40,14 +40,13 @@ impl KylverState {
     }
 
     fn open_capture_overlay(&mut self, mode: CaptureOverlayMode) -> Result<String, String> {
-        if self.shell_ownership_mode == crate::ShellOwnershipMode::Disabled {
-            return Err(
-                "interactive capture overlay requires kylver-shell (currently disabled); use direct capture commands or grim/slurp"
-                    .to_owned(),
-            );
-        }
         if !self.shell.is_connected() {
-            return Err("kylver-shell is not connected".to_owned());
+            let msg = if self.shell_ownership_mode == crate::ShellOwnershipMode::Disabled {
+                "interactive capture overlay requires kylver-shell (currently disabled); use direct capture commands or grim/slurp"
+            } else {
+                "kylver-shell is not connected"
+            };
+            return Err(msg.to_owned());
         }
         let should_freeze = mode == CaptureOverlayMode::Screenshot
             && !self.headless_mode
