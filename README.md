@@ -25,7 +25,7 @@ Instead of stitching together a standalone compositor, status bar, launcher, not
 - **Integrated Settings app (`Mod+,`)** — A native, themed system control panel for configuring your desktop and hardware, with all changes persisted to clean dotfiles under `~/.config/kylver/` for easy editing, backup, and version control.
 - **Displays, HDR & color that work cleanly** — Mix SDR and HDR windows on the same desktop with per-window live tuning (`Mod+H`), per-monitor ICC/ICM profiles, and built-in display calibration.
 - **Built-in screen capture** — Take region or window screenshots (saving simultaneous SDR and HDR copies on HDR displays), pick colors, or record SDR and HDR10 video without third-party helpers.
-- **One theme, extensible without bash glue** — A single theme drives the whole desktop and can optionally sync to 17 external apps, while layouts, decorations, bar widgets, search providers, and keybind workflows are all extensible in sandboxed Luau.
+- **Extensible theme sync & Luau plugins** — One theme drives the whole desktop, with extensible opt-in `.luau` sync plugins for third-party applications (17 bundled), plus sandboxed Luau plugins for layouts, decorations, bar widgets, search providers, and keybinds.
 
 ## Installation
 
