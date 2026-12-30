@@ -581,3 +581,53 @@ fn validates_username_cookie_strict_success_and_attempt_tagged_cancels() {
     assert_nonzero_exit_fails(&dir, &rt);
     assert_overlapping_cancellation(&dir, &rt);
 }
+
+#[test]
+fn duplicate_cookie_is_rejected_without_stranding_original_prompt() {
+    let agent = PolkitAgent::offline();
+    let id = PolkitIdentity {
+        kind: "unix-user".to_owned(),
+        uid: Some(1000),
+        username: "alice".to_owned(),
+    };
+    let mut first_rx = agent.enqueue_test_prompt(
+        "dup-cookie",
+        "org.freedesktop.policykit.exec",
+        "First",
+        "",
+        vec![id.clone()],
+    );
+    let mut dup_rx = agent.enqueue_test_prompt(
+        "dup-cookie",
+        "org.freedesktop.policykit.exec",
+        "Duplicate",
+        "",
+        vec![id.clone()],
+    );
+
+    assert!(matches!(
+        dup_rx.try_recv(),
+        Ok(Err(PolkitDbusError::Failed(_)))
+    ));
+    assert_eq!(agent.snapshot().queue.len(), 1);
+    assert_eq!(agent.snapshot().queue[0].message, "First");
+    assert!(first_rx.try_recv().is_err());
+
+    assert!(agent.cancel("dup-cookie"));
+    assert!(matches!(
+        first_rx.try_recv(),
+        Ok(Err(PolkitDbusError::Cancelled(_)))
+    ));
+    assert!(agent.snapshot().queue.is_empty());
+
+    let mut re_rx = agent.enqueue_test_prompt(
+        "dup-cookie",
+        "org.freedesktop.policykit.exec",
+        "Re-enqueued",
+        "",
+        vec![id],
+    );
+    assert_eq!(agent.snapshot().queue.len(), 1);
+    assert_eq!(agent.snapshot().queue[0].message, "Re-enqueued");
+    assert!(re_rx.try_recv().is_err());
+}
