@@ -21,12 +21,7 @@ use smithay::reexports::{
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64},
-        mpsc,
-    },
-    thread::JoinHandle,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -50,7 +45,11 @@ pub use frozen::FrozenCapturePhase;
 pub(crate) use headless::{is_headless_placeholder_rgba, synthetic_capture_origin};
 pub(crate) use headless::{reject_headless_placeholder_evidence, synthetic_rgba_frame};
 pub(crate) use live::{LiveCaptureOutcome, PendingLiveCapture, validate_live_capture_crop};
-pub use recording::ffmpeg::RecordingGpuContext;
+#[cfg(test)]
+pub(crate) use recording::RecordingMemFdProbe;
+pub use recording::client::RecordingGpuContext;
+pub(crate) use recording::client::RetiredRecordingPin;
+use recording::client::{ProbeState, RecorderClient, RecordingRingState};
 use recording::{CaptureEnvironment, RecordingRequest};
 pub use region::resolve_target_region;
 pub(crate) use region::{
@@ -115,15 +114,12 @@ enum AsyncCaptureCompletion {
         png_bytes: Option<Vec<u8>>,
         annotate: bool,
     },
-    RecordingFinished {
+    RecordingStopped {
         path: String,
         duration_ms: u64,
         frames: u64,
         width: u32,
         height: u32,
-        encoder: String,
-        is_hdr10: bool,
-        error: Option<String>,
     },
     Error {
         message: String,
@@ -151,10 +147,11 @@ struct ActiveRecording {
     started_at_unix_ms: u64,
     next_frame_at: Instant,
     frame_interval: Duration,
-    frames_written: Arc<AtomicU64>,
-    alive: Arc<AtomicBool>,
-    frame_tx: Option<mpsc::SyncSender<Vec<u8>>>,
-    worker: Option<JoinHandle<()>>,
+    frames_written: u64,
+    awaiting_ready: bool,
+    pending_attach_format: Option<kylver_protocol::recorder::RecordingRingFormat>,
+    ring: RecordingRingState,
+    client: Option<RecorderClient>,
 }
 
 pub struct CaptureManager {
@@ -164,13 +161,21 @@ pub struct CaptureManager {
     pending_screenshots: Vec<PendingScreenshot>,
     pending_live_captures: Vec<PendingLiveCapture>,
     active_recording: Option<ActiveRecording>,
-    pending_async_recording_sessions: VecDeque<u64>,
+    pending_async_recording_sessions: VecDeque<(u64, u32)>,
+    pending_retired_pins: Vec<RetiredRecordingPin>,
+    pending_evicted_buffer_ids: Vec<kylver_gpu::ClientBufferId>,
     async_tx: mpsc::Sender<AsyncCaptureCompletion>,
     async_rx: mpsc::Receiver<AsyncCaptureCompletion>,
-    detected_sdr_encoder: Option<String>,
-    detected_hdr10_encoder: Option<Option<String>>,
-    vaapi_sdr_failed: bool,
-    vaapi_hdr10_failed: bool,
+    probe_state: ProbeState,
+    probe_generation: u64,
+    probe_rx: Option<
+        mpsc::Receiver<(
+            u64,
+            Result<kylver_protocol::recorder::RecorderProbeResult, String>,
+        )>,
+    >,
+    hw_sdr_failed: bool,
+    hw_hdr10_failed: bool,
     last_screenshot_path: Option<String>,
     last_recording_path: Option<String>,
     frozen_phase: FrozenCapturePhase,
@@ -202,12 +207,15 @@ impl CaptureManager {
             pending_live_captures: Vec::new(),
             active_recording: None,
             pending_async_recording_sessions: VecDeque::new(),
+            pending_retired_pins: Vec::new(),
+            pending_evicted_buffer_ids: Vec::new(),
             async_tx,
             async_rx,
-            detected_sdr_encoder: None,
-            detected_hdr10_encoder: None,
-            vaapi_sdr_failed: false,
-            vaapi_hdr10_failed: false,
+            probe_state: ProbeState::Pending,
+            probe_generation: 1,
+            probe_rx: None,
+            hw_sdr_failed: false,
+            hw_hdr10_failed: false,
             last_screenshot_path: None,
             last_recording_path: None,
             frozen_phase: FrozenCapturePhase::Inactive,
@@ -224,10 +232,11 @@ impl CaptureManager {
 
     pub fn set_recording_gpu_context(&mut self, gpu: RecordingGpuContext) {
         if self.recording_gpu != gpu {
-            self.detected_sdr_encoder = None;
-            self.detected_hdr10_encoder = None;
-            self.vaapi_sdr_failed = false;
-            self.vaapi_hdr10_failed = false;
+            self.probe_generation = self.probe_generation.saturating_add(1).max(1);
+            self.probe_state = ProbeState::Pending;
+            self.probe_rx = None;
+            self.hw_sdr_failed = false;
+            self.hw_hdr10_failed = false;
             self.recording_gpu = gpu;
         }
     }
@@ -427,10 +436,14 @@ impl KylverState {
             rendered_output,
             include_software_cursor,
             process_primary_work,
-            false,
+            None,
         );
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends non-blocking capture dispatch with explicit sync pool, source surface, and slot pin context"
+    )]
     pub fn process_wgpu_captures_nonblocking_for_output(
         &mut self,
         scene: &mut StageBSceneHost,
@@ -439,6 +452,7 @@ impl KylverState {
         rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
         include_software_cursor: bool,
         process_primary_work: bool,
+        async_ctx: crate::image_capture::AsyncCaptureContext<'_>,
     ) {
         self.process_wgpu_captures_inner(
             scene,
@@ -447,13 +461,13 @@ impl KylverState {
             rendered_output,
             include_software_cursor,
             process_primary_work,
-            true,
+            Some(async_ctx),
         );
     }
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "shared capture dispatch helper supporting both synchronous and non-blocking SHM fulfillment"
+        reason = "shared capture dispatch helper supporting both synchronous and non-blocking async capture fulfillment"
     )]
     fn process_wgpu_captures_inner(
         &mut self,
@@ -463,7 +477,7 @@ impl KylverState {
         rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
         include_software_cursor: bool,
         process_primary_work: bool,
-        nonblocking_image_copy: bool,
+        async_ctx: Option<crate::image_capture::AsyncCaptureContext<'_>>,
     ) {
         // Only primary passes refresh the focused-output recording policy; secondary output slots
         // must never overwrite `recording_output_is_hdr` or `recording_target_output_id`.
@@ -485,47 +499,73 @@ impl KylverState {
         }
         let has_in_flight_async =
             process_primary_work && scene.capture_readback.in_flight_count() > 0;
+        let has_evictions = !self.capture.pending_evicted_buffer_ids.is_empty();
         let has_due = if process_primary_work {
             self.capture.has_work_due()
+                || self.capture.has_pending_recording_attach()
+                || has_evictions
                 || self.capture.should_release_frozen_textures(
                     self.shell.is_capture_overlay_visible(),
                     self.shell.is_connected(),
                     Instant::now(),
                 )
         } else {
-            rendered_output_id
-                .is_some_and(|oid| self.capture.has_pending_screencopy_for_output(oid))
+            rendered_output_id.is_some_and(|oid| {
+                self.capture.has_pending_screencopy_for_output(oid)
+                    || self.capture.has_recording_due_for_output(oid)
+            })
         };
+        let mut remaining_async_ctx = async_ctx;
         if has_due || has_in_flight_async {
             // Move `CaptureManager` out temporarily to avoid simultaneous `&mut self` and
-            // `&mut self.capture` borrows while calling
-            // `StageBSceneHost::render_output_frame_into_view`.
+            // `&mut self.capture` borrows while calling scene render helpers.
             let mut capture = std::mem::take(&mut self.capture);
-
-            let needs_snapshot = WgpuCaptureCtx {
-                state: self,
-                scene,
-                panel_host,
-                rendered_output_id,
-                rendered_output,
-                include_software_cursor,
-                process_primary_work,
-            }
-            .process(&mut capture);
+            let needs_snapshot = if let Some(ref mut ctx) = remaining_async_ctx {
+                let reborrowed = ctx.source_surface.as_ref().map(reborrow_capture_source);
+                let hdr_pin = ctx.source_pin.as_ref().and_then(|p| p.hdr_slot().cloned());
+                WgpuCaptureCtx {
+                    state: self,
+                    scene,
+                    panel_host,
+                    rendered_output_id,
+                    rendered_output,
+                    include_software_cursor,
+                    process_primary_work,
+                    explicit_sync: ctx.explicit_sync.as_deref_mut(),
+                    source_surface: reborrowed,
+                    hdr_pin,
+                }
+                .process(&mut capture)
+            } else {
+                WgpuCaptureCtx {
+                    state: self,
+                    scene,
+                    panel_host,
+                    rendered_output_id,
+                    rendered_output,
+                    include_software_cursor,
+                    process_primary_work,
+                    explicit_sync: None,
+                    source_surface: None,
+                    hdr_pin: None,
+                }
+                .process(&mut capture)
+            };
             self.capture = capture;
             if needs_snapshot {
                 self.push_shell_state_snapshot();
             }
         }
 
-        if nonblocking_image_copy {
-            self.process_image_copy_captures_nonblocking_for_output(
+        if let Some(async_ctx) = remaining_async_ctx {
+            self.process_image_copy_captures_async_for_output(
                 scene,
                 panel_host,
                 rendered_output_id,
                 rendered_output,
                 include_software_cursor,
                 process_primary_work,
+                async_ctx,
             );
         } else {
             self.process_image_copy_captures_for_output(
@@ -538,6 +578,63 @@ impl KylverState {
             );
         }
     }
+
+    pub(crate) fn process_recording_tap_for_output(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &mut MemfdPanelHost,
+        output_id: OutputId,
+        source_surface: Option<kylver_gpu::CaptureSourceSurface<'_>>,
+        explicit_sync: &mut kylver_gpu::ExplicitSyncPool,
+    ) -> Option<std::os::fd::OwnedFd> {
+        if !self.capture.has_recording_due_for_output(output_id)
+            && !self.capture.has_pending_recording_attach()
+        {
+            return None;
+        }
+        let mut capture = std::mem::take(&mut self.capture);
+        let (release_fd, needs_snapshot) = WgpuCaptureCtx {
+            state: self,
+            scene,
+            panel_host,
+            rendered_output_id: Some(output_id),
+            rendered_output: None,
+            include_software_cursor: false,
+            process_primary_work: true,
+            explicit_sync: Some(explicit_sync),
+            source_surface,
+            hdr_pin: None,
+        }
+        .record_tap_for_output(&mut capture, output_id);
+        self.capture = capture;
+        if needs_snapshot {
+            self.push_shell_state_snapshot();
+        }
+        release_fd
+    }
+}
+
+fn reborrow_capture_source<'a>(
+    src: &'a kylver_gpu::CaptureSourceSurface<'a>,
+) -> kylver_gpu::CaptureSourceSurface<'a> {
+    let mut out = kylver_gpu::CaptureSourceSurface {
+        wgpu_texture: src.wgpu_texture,
+        external_dmabuf: src
+            .external_dmabuf
+            .as_ref()
+            .map(|ext| kylver_gpu::CaptureSourceDmabuf {
+                cache_key: ext.cache_key,
+                desc: ext.desc,
+                ready_sync_fd: None,
+                source_transform: ext.source_transform,
+                transfer: ext.transfer,
+            }),
+        src_swap_rb: src.src_swap_rb,
+    };
+    if out.wgpu_texture.is_none() && out.external_dmabuf.is_none() {
+        out.src_swap_rb = false;
+    }
+    out
 }
 
 // Standard `zwlr_screencopy_manager_v1` (v3) Wayland Global & Dispatch

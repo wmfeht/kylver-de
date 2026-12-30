@@ -105,6 +105,7 @@ fn scissor_step(
     let target = HdrOutputEncodeTarget {
         encoder: &mut enc,
         source_view: &state.src_view,
+        source_key: None,
         target_view: &state.target_view,
         target_format: wgpu::TextureFormat::Rgba8Unorm,
     };
@@ -212,6 +213,7 @@ fn run_calibrated(
     let enc_target = HdrOutputEncodeTarget {
         encoder: &mut enc,
         source_view: req.src_view,
+        source_key: None,
         target_view: &target_view,
         target_format: req.format,
     };

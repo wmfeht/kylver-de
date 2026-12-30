@@ -479,7 +479,7 @@ pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
         busy_retry_at: &mut slot.busy_retry_at,
         escalation: &mut slot.kms_error_escalation,
     });
-    slot.hdr_scene_target = None;
+    rt.scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
     let gbm = rt
         .gpu_active(slot.gpu_node)
         .and_then(|gpu| gpu.gbm.as_ref());
@@ -492,10 +492,7 @@ pub(in crate::backend::drm) fn revert_slot_hdr_to_sdr_fail_closed(
     );
     slot.scanout_swapchain.clear();
     slot.backdrop_blur.invalidate();
-    let _ = rt
-        .scene
-        .compositor
-        .evict_cached_backdrops_for_output(output_id.0);
+    rt.scene.evict_output_backdrops(output_id.0);
     slot.damage_tracker.invalidate_full();
     slot.last_night_light_sync = None;
     slot.sync_sdr_pending_mode = Some(slot.current_mode);

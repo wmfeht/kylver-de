@@ -146,7 +146,6 @@ pub(super) fn execute_target_scene_pass(
     let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
     let mut damage_plan = None;
 
-    std::mem::swap(&mut rt.scene.backdrop_blur, slot_state.backdrop_blur);
     let frame_req = FrameRenderTarget::new(target.view, Some(target.texture), target.format)
         .output(
             target_spec,
@@ -173,10 +172,11 @@ pub(super) fn execute_target_scene_pass(
                 plan_out: &mut damage_plan,
             }),
         });
-    let res = rt
-        .scene
-        .render_frame(&mut rt.state, &mut rt.panel_host, frame_req);
-    std::mem::swap(&mut rt.scene.backdrop_blur, slot_state.backdrop_blur);
+    let res = rt.scene.render_frame_with_scanout_backdrop(
+        (&mut rt.state, &mut rt.panel_host),
+        slot_state.backdrop_blur,
+        frame_req,
+    );
     rt.wgpu_maintenance.mark_dirty();
     if let Err(err) = res {
         slot_state.damage_tracker.invalidate_full();
@@ -880,13 +880,19 @@ fn record_cross_gpu_frame_submitted(
         }
     };
     let receipts = slot.take_receipts(rt);
-    slot.pending_frame = Some(PresentedFrame::composited(
-        presented_buffer,
-        submitted.feedbacks,
-        std::mem::take(&mut slot.rendered),
-        receipts,
-        submitted.damage_clips_blob,
-    ));
+    let rendered = std::mem::take(&mut slot.rendered);
+    super::runtime::replace_slot_pending_frame(
+        slot,
+        PresentedFrame::composited(
+            presented_buffer,
+            submitted.feedbacks,
+            rendered,
+            receipts,
+            submitted.damage_clips_blob,
+        ),
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     slot.vblank_pending = true;
     slot.clear_async_flip_state();
     let frame_interval = slot_frame_interval(slot);

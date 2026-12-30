@@ -152,6 +152,8 @@ fn handle_session_event(rt: &mut DrmRuntime, event: SessionEvent) {
 fn pause_output_slot(
     drm: &smithay::backend::drm::DrmDevice,
     slot: &mut DrmOutputSlot,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, DrmRuntime>,
+    pending_release_syncs: &mut crate::syncobj::PendingReleaseSyncQueue,
     pending_overlay_dones: &mut Vec<(kylver_gpu::PanelId, u32, u32)>,
 ) {
     slot.hw_cursor.release();
@@ -173,12 +175,11 @@ fn pause_output_slot(
     slot.clear_async_flip_state();
     slot.last_direct_scanout_format = None;
     slot.rejected_async_flip_formats.clear();
+    slot.rejected_capture_tap_formats.clear();
     slot.primary_plane_has_damage_clips = false;
     slot.damage_tracker.invalidate_full();
     slot.active_overlay_planes.clear();
-    slot.drain_direct_scanout_releases();
-    slot.pending_frame = None;
-    slot.current_frame = None;
+    super::runtime::retire_slot_presented_frames(slot, loop_handle, pending_release_syncs);
     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
 }
 
@@ -198,7 +199,13 @@ fn pause_all_output_slots(
     let mut paused_vrr_ids = Vec::new();
     for (&output_id, slot) in &mut rt.outputs {
         if let Some(gpu) = rt.gpus.get(&slot.gpu_node).and_then(DrmGpuSlot::active) {
-            pause_output_slot(&gpu.drm, slot, pending_overlay_dones);
+            pause_output_slot(
+                &gpu.drm,
+                slot,
+                &rt.loop_handle,
+                &mut rt.pending_release_syncs,
+                pending_overlay_dones,
+            );
         }
         paused_vrr_ids.push((output_id, slot.vrr.is_capable()));
     }
@@ -292,9 +299,7 @@ pub(super) fn invalidate_slot_scanout_and_caches(
     }
     slot.cpu_dumb_ring.clear();
     slot.backdrop_blur.invalidate();
-    let _ = scene
-        .compositor
-        .evict_cached_backdrops_for_output(slot.output_id.0);
+    scene.evict_output_backdrops(slot.output_id.0);
     slot.damage_tracker.invalidate_full();
 }
 
@@ -302,6 +307,8 @@ fn reset_slot_for_resume(
     drm: &smithay::backend::drm::DrmDevice,
     scene: &mut crate::backend::scene::StageBSceneHost,
     slot: &mut DrmOutputSlot,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, DrmRuntime>,
+    pending_release_syncs: &mut crate::syncobj::PendingReleaseSyncQueue,
     pending_overlay_dones: &mut Vec<(kylver_gpu::PanelId, u32, u32)>,
 ) {
     use smithay::reexports::drm::control::Device as ControlDevice;
@@ -338,12 +345,12 @@ fn reset_slot_for_resume(
     slot.vrr.reset_committed_state();
     slot.shader_ctm = None;
     slot.has_ctm_color_override = false;
-    slot.pending_frame = None;
-    slot.current_frame = None;
+    super::runtime::retire_slot_presented_frames(slot, loop_handle, pending_release_syncs);
     slot.last_frame_direct_scanout = false;
     slot.clear_async_flip_state();
     slot.last_direct_scanout_format = None;
     slot.rejected_async_flip_formats.clear();
+    slot.rejected_capture_tap_formats.clear();
     slot.primary_plane_has_damage_clips = false;
     slot.active_overlay_planes.clear();
     pending_overlay_dones.append(&mut slot.pending_overlay_frame_dones);
@@ -409,7 +416,14 @@ fn reset_all_slots_for_resume(rt: &mut DrmRuntime) -> Vec<(kylver_gpu::PanelId, 
     let mut pending_overlay_dones = Vec::new();
     for slot in rt.outputs.values_mut() {
         if let Some(gpu) = rt.gpus.get(&slot.gpu_node).and_then(DrmGpuSlot::active) {
-            reset_slot_for_resume(&gpu.drm, &mut rt.scene, slot, &mut pending_overlay_dones);
+            reset_slot_for_resume(
+                &gpu.drm,
+                &mut rt.scene,
+                slot,
+                &rt.loop_handle,
+                &mut rt.pending_release_syncs,
+                &mut pending_overlay_dones,
+            );
         }
     }
     pending_overlay_dones
@@ -532,6 +546,7 @@ pub(super) struct TakenVBlankFrame {
     pub(super) feedbacks: Option<PendingPresentationFeedbacks>,
     pub(super) contents: Option<crate::presentation::FrameContents>,
     pub(super) evidence: Option<crate::presentation::OutputPresentationEvidence>,
+    pub(super) displaced: Option<super::runtime::PresentedFrame>,
 }
 
 pub(super) fn take_pending_vblank_frame(
@@ -545,12 +560,13 @@ pub(super) fn take_pending_vblank_frame(
             feedbacks: None,
             contents: None,
             evidence: None,
+            displaced: None,
         };
     };
     promoted.receipts.release();
     let contents = std::mem::take(&mut promoted.contents);
     let feedbacks = std::mem::take(&mut promoted.feedbacks);
-    *current_frame = Some(promoted);
+    let displaced = current_frame.replace(promoted);
     let evidence = Some(crate::presentation::OutputPresentationEvidence::drm_vblank(
         output_id,
         sample,
@@ -560,18 +576,21 @@ pub(super) fn take_pending_vblank_frame(
         feedbacks: Some(feedbacks),
         contents: Some(contents),
         evidence,
+        displaced,
     }
 }
 
 fn promote_vblank_slot_frame(
     slot: &mut DrmOutputSlot,
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, DrmRuntime>,
+    pending_release_syncs: &mut crate::syncobj::PendingReleaseSyncQueue,
     meta: Option<DrmEventMetadata>,
     clk_id: u32,
     sched_cfg: crate::frame_scheduling::FrameSchedulingConfig,
 ) -> VBlankPromotionResult {
     // Promote ONLY this output's queued framebuffer to active scanout, releasing its previous
     // on-screen buffer back to its `Swapchain` (or releasing its direct-scanout client
-    // `wl_buffer`) strictly after VBlank swap.
+    // `wl_buffer`) strictly after VBlank swap and any in-flight capture tap fence.
     let (vblank_ts, vblank_seq, has_hw_metadata) = drm_event_metadata_to_timestamp(meta, clk_id);
     let sample = crate::presentation::DrmVBlankSample {
         vblank_seq,
@@ -584,7 +603,11 @@ fn promote_vblank_slot_frame(
         slot.output_id,
         sample,
     );
+    if let Some(displaced) = taken.displaced {
+        super::runtime::retire_presented_frame(displaced, loop_handle, pending_release_syncs);
+    }
     slot.vblank_pending = false;
+    slot.hw_cursor.on_vblank_completed();
     slot.busy_retry_at = None;
     slot.kms_error_escalation.reset();
     promote_locked_frame_on_vblank(
@@ -711,7 +734,16 @@ fn handle_drm_vblank(
         .get(&(gpu_node, crtc))
         .copied()
         .and_then(|output_id| rt.outputs.get_mut(&output_id))
-        .map(|slot| promote_vblank_slot_frame(slot, effective_meta, clk_id, sched_cfg));
+        .map(|slot| {
+            promote_vblank_slot_frame(
+                slot,
+                &rt.loop_handle,
+                &mut rt.pending_release_syncs,
+                effective_meta,
+                clk_id,
+                sched_cfg,
+            )
+        });
 
     if let Some(mut result) = promotion {
         let output_id = result.output_id;

@@ -218,6 +218,25 @@ impl WaylandCaptureClient {
         cursor_mode: CursorMode,
         start_paused: bool,
     ) -> Result<(u64, mpsc::UnboundedReceiver<CaptureSessionEvent>), CaptureError> {
+        self.start_session_inner(target, cursor_mode, start_paused, false)
+    }
+
+    pub fn start_external_session(
+        &self,
+        target: CaptureTarget,
+        cursor_mode: CursorMode,
+        start_paused: bool,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<CaptureSessionEvent>), CaptureError> {
+        self.start_session_inner(target, cursor_mode, start_paused, true)
+    }
+
+    fn start_session_inner(
+        &self,
+        target: CaptureTarget,
+        cursor_mode: CursorMode,
+        start_paused: bool,
+        external_buffers: bool,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<CaptureSessionEvent>), CaptureError> {
         let session_id = self.allocate_session_id();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         self.send_session_command(CaptureSessionCommand::Start {
@@ -225,6 +244,7 @@ impl WaylandCaptureClient {
             target,
             cursor_mode,
             start_paused,
+            external_buffers,
             event_tx,
         })?;
         Ok((session_id, event_rx))

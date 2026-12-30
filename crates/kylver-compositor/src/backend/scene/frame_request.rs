@@ -2,7 +2,9 @@
 
 use super::{
     OutputRenderTargetSpec, StageBRenderOptions, StageBScanoutSubmission,
-    lock_render::SpecialFrameTarget, targets::PooledRenderTarget, types::StageBSubmitHooks,
+    lock_render::SpecialFrameTarget,
+    targets::{HdrSceneRing, PooledRenderTarget},
+    types::StageBSubmitHooks,
 };
 use kylver_gpu::wgpu;
 
@@ -55,7 +57,7 @@ pub struct FrameRenderRequest<'a> {
     pub(super) spec: OutputRenderTargetSpec,
     pub(super) options: StageBRenderOptions,
     pub(super) hooks: StageBSubmitHooks<'a>,
-    pub(super) hdr_scene_target: Option<&'a mut Option<PooledRenderTarget>>,
+    pub(super) hdr_scene_target: Option<&'a mut Option<HdrSceneRing>>,
     pub(super) is_offscreen_capture: bool,
 }
 
@@ -80,10 +82,7 @@ impl<'a> FrameRenderRequest<'a> {
     }
 
     #[must_use]
-    pub(crate) fn with_hdr_scene_target(
-        mut self,
-        target: &'a mut Option<PooledRenderTarget>,
-    ) -> Self {
+    pub(crate) fn with_hdr_scene_target(mut self, target: &'a mut Option<HdrSceneRing>) -> Self {
         self.hdr_scene_target = Some(target);
         self
     }

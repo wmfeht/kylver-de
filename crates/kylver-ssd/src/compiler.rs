@@ -9,6 +9,7 @@ use kylver_core::{
 use rune::Color;
 use rune::render::{
     Instance, KIND_DASHED, KIND_EFFECT, KIND_GRADIENT, KIND_INSET, KIND_RECT, KIND_SHADOW, NO_CLIP,
+    corner_extent,
 };
 
 use crate::resolve::{
@@ -115,6 +116,7 @@ pub struct CompiledPass {
 pub struct CompiledWindowDecoration {
     pub client_radii: [f32; 4],
     pub continuous_corners: bool,
+    pub underlay_hole_inset: Option<f32>,
     pub underlay: Option<CompiledPass>,
     pub overlay: Option<CompiledPass>,
 }
@@ -125,6 +127,7 @@ impl CompiledWindowDecoration {
         Self {
             client_radii: [0.0; 4],
             continuous_corners: false,
+            underlay_hole_inset: None,
             underlay: None,
             overlay: None,
         }
@@ -160,10 +163,16 @@ pub fn compile_window_decoration(
         client_radii,
         time,
     };
+    let underlay = resolved.has_underlay().then(|| frame.underlay());
+    let underlay_hole_inset = underlay
+        .as_ref()
+        .filter(|pass| matches!(pass.mode, RenderMode::NineSlice { .. }))
+        .map(|_| frame.punched_underlay_hole_inset());
     CompiledWindowDecoration {
         client_radii,
         continuous_corners: resolved.continuous_corners,
-        underlay: resolved.has_underlay().then(|| frame.underlay()),
+        underlay_hole_inset,
+        underlay,
         overlay: resolved.has_overlay().then(|| frame.overlay()),
     }
 }
@@ -249,6 +258,18 @@ impl Frame<'_> {
             .iter()
             .all(|s| s.opacity <= 1e-4 || s.punch_out);
         (all_punch_out && !has_underlay_fx).then_some(inner_margin)
+    }
+
+    fn punched_underlay_hole_inset(&self) -> f32 {
+        let max_r = max_radius(self.client_radii);
+        let hole_r = if self.resolved.continuous_corners && max_r > 0.0 {
+            -max_r
+        } else {
+            max_r
+        };
+        // Rune's shadow punch-out clears all pixels at least `corner_extent(hole_r) + 1.0` inside
+        // the window anchor; +2.0 also clears the 2x2 bilinear filter footprint of the 9-slice patch.
+        (corner_extent(hole_r) + 2.0).ceil()
     }
 
     fn overlay_margin(&self) -> Option<u32> {

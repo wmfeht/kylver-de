@@ -224,6 +224,7 @@ fn logged_late_foreign_buffers_is_bounded_and_feedback_cache_key_tracks_inputs()
         is_fullscreen: true,
         has_shader_override: false,
         has_active_capture: false,
+        capture_tap_supported: false,
         in_structural_transition: false,
         overlay_state: SurfaceOverlayState::None,
         modifiers_gen: 1,

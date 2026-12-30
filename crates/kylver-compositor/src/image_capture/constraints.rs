@@ -63,7 +63,7 @@ impl KylverState {
         if let Some(session) = self.image_capture.sessions.get_mut(&session_id) {
             session.current_size = new_size;
             session.current_is_hdr = new_is_hdr;
-            session.dirty = true;
+            session.damage.mark_full();
         }
         if !resource_destroyed && resource.is_alive() {
             emit_session_constraints(self, &resource, new_size, !is_cursor, new_is_hdr);

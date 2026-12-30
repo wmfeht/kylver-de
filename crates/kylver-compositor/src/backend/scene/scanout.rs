@@ -81,13 +81,68 @@ fn opaque_blocker(kind: OverlayBlockerKind, rect: Rect) -> OverlayBlocker {
     }
 }
 
-fn has_active_capture_blocker(host: &StageBSceneHost, state: &KylverState) -> bool {
-    let screenshot_busy =
-        state.capture.has_work_due() || state.capture.is_frozen() || host.has_frozen_frames();
-    let stream_busy = state.capture.is_recording()
-        || state.has_active_image_copy_captures()
-        || state.image_capture.has_in_flight_frames();
-    screenshot_busy || stream_busy
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputCaptureScanoutMode {
+    NoActiveCapture,
+    DirectScanoutWithTap { allow_async_flip: bool },
+    CompositeRequired,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct OutputCaptureScanoutInput {
+    pub(crate) has_capture_or_recording: bool,
+    pub(crate) is_output_or_fullscreen_window_target: bool,
+    pub(crate) has_non_tap_capture_blocker: bool,
+    pub(crate) primary_transform_is_normal: bool,
+    pub(crate) supports_rotated_tap: bool,
+    pub(crate) output_is_sdr_uncalibrated_or_hdr_pq10: bool,
+    pub(crate) cursor_compatible_with_tap: bool,
+    pub(crate) client_dmabuf_tappable: bool,
+}
+
+#[must_use]
+pub(crate) const fn classify_output_capture_scanout_mode(
+    input: OutputCaptureScanoutInput,
+) -> OutputCaptureScanoutMode {
+    if !input.has_capture_or_recording {
+        return OutputCaptureScanoutMode::NoActiveCapture;
+    }
+    let transform_ok = input.primary_transform_is_normal || input.supports_rotated_tap;
+    let eligible = input.is_output_or_fullscreen_window_target
+        && !input.has_non_tap_capture_blocker
+        && transform_ok
+        && input.output_is_sdr_uncalibrated_or_hdr_pq10
+        && input.cursor_compatible_with_tap
+        && input.client_dmabuf_tappable;
+    if eligible {
+        OutputCaptureScanoutMode::DirectScanoutWithTap {
+            allow_async_flip: true,
+        }
+    } else {
+        OutputCaptureScanoutMode::CompositeRequired
+    }
+}
+
+pub(crate) fn output_has_non_tap_capture_blocker(
+    state: &KylverState,
+    output_id: OutputId,
+    has_frozen_frames: bool,
+) -> bool {
+    let is_primary = state.primary_output().is_some_and(|p| p.id == output_id);
+    let screencopy_this_output = state.capture.has_pending_screencopy_for_output(output_id);
+    let primary_one_shot = is_primary
+        && (state.capture.is_frozen()
+            || state.capture.has_pending_freeze()
+            || has_frozen_frames
+            || state.capture.has_pending_screenshot_output_reuse());
+    screencopy_this_output || primary_one_shot
+}
+
+fn is_cursor_hidden(state: &KylverState) -> bool {
+    let force_default_cursor = state.shell.has_visible_overlay_or_launcher();
+    let pointer_hidden =
+        state.is_pointer_locked() || matches!(state.cursor_status, CursorImageStatus::Hidden);
+    !force_default_cursor && pointer_hidden
 }
 
 fn has_interactive_motion_blocker(host: &StageBSceneHost, state: &KylverState) -> bool {
@@ -198,11 +253,7 @@ fn push_x11_and_ime_blockers(ctx: &ScanoutEvalContext<'_>, blockers: &mut Vec<Ov
 }
 
 fn push_cursor_and_bell_blockers(ctx: &ScanoutEvalContext<'_>, blockers: &mut Vec<OverlayBlocker>) {
-    let force_default_cursor = ctx.state.shell.has_visible_overlay_or_launcher();
-    let pointer_hidden = ctx.state.is_pointer_locked()
-        || matches!(ctx.state.cursor_status, CursorImageStatus::Hidden);
-    let cursor_hidden = !force_default_cursor && pointer_hidden;
-    if !cursor_hidden {
+    if !is_cursor_hidden(ctx.state) {
         let local_cursor = Rect::new(
             ctx.state.pointer_location.x as f32 - ctx.logical_rect.x,
             ctx.state.pointer_location.y as f32 - ctx.logical_rect.y,
@@ -374,12 +425,6 @@ impl StageBSceneHost {
     }
 
     fn collect_scanout_blockers_and_candidates(&mut self, ctx: &ScanoutEvalContext<'_>) {
-        if has_active_capture_blocker(self, ctx.state) {
-            self.scanout_blockers_scratch.push(opaque_blocker(
-                OverlayBlockerKind::CaptureInProgress,
-                ctx.caps.output_rect(),
-            ));
-        }
         if has_interactive_motion_blocker(self, ctx.state) {
             self.scanout_blockers_scratch.push(opaque_blocker(
                 OverlayBlockerKind::ActiveDragOrCrossfade,
@@ -415,6 +460,44 @@ impl StageBSceneHost {
             }
         }
         self.scanout_ordered_scratch = ordered;
+
+        let has_non_tap_capture_blocker =
+            output_has_non_tap_capture_blocker(ctx.state, ctx.output_id, self.has_frozen_frames());
+        let has_image_copy_active = ctx
+            .state
+            .has_active_output_image_copy_captures_for_output(ctx.output_id);
+        let top_candidate = self.scanout_candidates_scratch.last();
+        let is_output_or_fullscreen_window_target = ctx
+            .state
+            .capture
+            .active_recording_window()
+            .is_none_or(|win_id| top_candidate.is_some_and(|c| c.window_id == win_id));
+        let capture_mode = classify_output_capture_scanout_mode(OutputCaptureScanoutInput {
+            has_capture_or_recording: has_non_tap_capture_blocker || has_image_copy_active,
+            is_output_or_fullscreen_window_target,
+            has_non_tap_capture_blocker,
+            primary_transform_is_normal: ctx.caps.transform == OutputTransform::Normal
+                && top_candidate.is_some_and(|c| c.buffer_transform == OutputTransform::Normal),
+            supports_rotated_tap: self.has_capture_context(),
+            output_is_sdr_uncalibrated_or_hdr_pq10: (ctx.caps.hdr_enabled
+                || !ctx.caps.has_ctm_color_override)
+                && !ctx.caps.has_output_hdr_shader_override,
+            cursor_compatible_with_tap: ctx.caps.has_hardware_cursor || is_cursor_hidden(ctx.state),
+            client_dmabuf_tappable: top_candidate.is_some_and(|c| {
+                crate::syncobj::dmabuf_format_allowed_for_import(
+                    c.fourcc,
+                    c.modifier,
+                    ctx.state.render_sampleable_formats(),
+                    &[],
+                )
+            }),
+        });
+        if matches!(capture_mode, OutputCaptureScanoutMode::CompositeRequired) {
+            self.scanout_blockers_scratch.push(opaque_blocker(
+                OverlayBlockerKind::CaptureInProgress,
+                ctx.caps.output_rect(),
+            ));
+        }
     }
 
     pub fn evaluate_output_scanout_for_output(

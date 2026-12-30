@@ -327,6 +327,7 @@ pub(super) struct PendingSsdDraw {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WindowDecorationPlan {
     pub(super) client_radii: [f32; 4],
+    pub(super) underlay_hole_inset: Option<f32>,
     pub(super) underlay: Option<(DecorationSurfaceId, RenderMode, u32, u32)>,
     pub(super) overlay: Option<(DecorationSurfaceId, RenderMode, u32, u32)>,
     pub(super) label: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,

@@ -357,37 +357,21 @@ fn calibrated_sdr_flag_capture_exclusion_and_global_hash_mixing() {
 
 #[test]
 fn scanout_and_hw_cursor_gate_on_lut_and_patch_for_hdr_and_sdr() {
+    use crate::backend::drm::{
+        cursor_sync_suppresses_hw_cursor_for_test as hw_suppressed,
+        scanout_override_for_calibration_for_test as scanout_override,
+    };
     for hdr_enabled in [false, true] {
         let (tmp, _display, mut state, oid) = setup_state_with_output(hdr_enabled);
         let profile = if hdr_enabled { "hdr.cube" } else { "sdr.cube" };
         install_profile(&tmp, profile, None);
-        assert!(
-            !crate::backend::drm::cursor_sync_suppresses_hw_cursor_for_test(
-                &state,
-                oid,
-                hdr_enabled,
-            )
-        );
+        assert!(!hw_suppressed(&state, oid, hdr_enabled));
 
         enable_profile(&mut state, hdr_enabled, profile);
-        assert!(is_ok(&send_hdr(
-            &mut state,
-            HdrCommand::CalibrationReload { output: None },
-        )));
-        assert!(
-            crate::backend::drm::cursor_sync_suppresses_hw_cursor_for_test(
-                &state,
-                oid,
-                hdr_enabled,
-            )
-        );
-        assert!(
-            crate::backend::drm::scanout_override_for_calibration_for_test(
-                &state,
-                oid,
-                hdr_enabled,
-            )
-        );
+        let reload = HdrCommand::CalibrationReload { output: None };
+        assert!(is_ok(&send_hdr(&mut state, reload.clone())));
+        assert!(!hw_suppressed(&state, oid, hdr_enabled));
+        assert!(scanout_override(&state, oid, hdr_enabled));
 
         let disable = OutputHdrPatch {
             calibration_enabled: Some(false),
@@ -397,17 +381,8 @@ fn scanout_and_hw_cursor_gate_on_lut_and_patch_for_hdr_and_sdr() {
             .hdr_store
             .upsert_output_patch("DP-1", Some("SER123"), &disable, false)
             .expect("disable lut");
-        assert!(is_ok(&send_hdr(
-            &mut state,
-            HdrCommand::CalibrationReload { output: None },
-        )));
-        assert!(
-            !crate::backend::drm::cursor_sync_suppresses_hw_cursor_for_test(
-                &state,
-                oid,
-                hdr_enabled,
-            )
-        );
+        assert!(is_ok(&send_hdr(&mut state, reload)));
+        assert!(!hw_suppressed(&state, oid, hdr_enabled));
 
         let enc = if hdr_enabled {
             CalibrationPatchEncoding::PqBt2020
@@ -418,12 +393,7 @@ fn scanout_and_hw_cursor_gate_on_lut_and_patch_for_hdr_and_sdr() {
             &mut state,
             patch_cmd("DP-1", 9, enc, false)
         )));
-        assert!(
-            crate::backend::drm::scanout_override_for_calibration_for_test(
-                &state,
-                oid,
-                hdr_enabled,
-            )
-        );
+        assert!(hw_suppressed(&state, oid, hdr_enabled));
+        assert!(scanout_override(&state, oid, hdr_enabled));
     }
 }

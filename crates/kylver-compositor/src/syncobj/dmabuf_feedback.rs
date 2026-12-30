@@ -140,6 +140,7 @@ pub fn plan_secondary_scanout_feedback(
         is_fullscreen: ctx.is_fullscreen,
         has_shader_override: false,
         has_active_capture_or_recording: false,
+        capture_tap_supported: false,
         in_structural_transition: false,
         overlay_state: ctx.overlay_state,
         render_sampleable_formats: ctx.render_sampleable_formats,

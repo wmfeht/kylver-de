@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_gpu::wgpu;
+mod async_dmabuf;
+pub use async_dmabuf::{
+    AsyncCaptureContext, AsyncCaptureSubmission, AsyncDmabufJobId, CaptureSourcePin,
+    MAX_PINNED_SLOTS_PER_OUTPUT, OutputSlotPinRegistry, PendingAsyncDmabufFrame,
+    PendingDstFenceWait,
+};
 mod buffer;
 mod constraints;
 mod copy;
 mod cursor;
+mod damage;
+pub use damage::{
+    MAX_CAPTURE_DAMAGE_RECTS, SessionDamage, from_frame_damage, rect_list_bounds,
+    union_session_and_client_damage,
+};
 mod dispatch;
 mod registration;
 mod sessions;
@@ -16,6 +27,7 @@ pub(crate) use geometry::{resolve_window_geometry, unrotated_window_render_targe
 use std::{
     collections::HashMap,
     collections::VecDeque,
+    os::fd::OwnedFd,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -240,9 +252,10 @@ struct ImageCopySession {
     kind: SessionKind,
     current_size: (u32, u32),
     current_is_hdr: bool,
-    dirty: bool,
+    damage: SessionDamage,
     has_delivered_frame: bool,
     last_cursor_inside: bool,
+    last_cursor_rect: Option<kylver_gpu::PhysicalRect>,
     live_frame: Option<ImageCopyFrameId>,
     stopped: bool,
     resource_destroyed: bool,
@@ -254,9 +267,11 @@ struct ImageCopyFrame {
     session_stopped: bool,
     attached_buffer: Option<WlBuffer>,
     damage_rects: Vec<[i32; 4]>,
+    submitted_damage: SessionDamage,
     captured: bool,
     completed: bool,
     pending_capture: bool,
+    waiting_on_dst_fence: bool,
 }
 
 struct ImageCopyCursorSession {
@@ -279,15 +294,23 @@ struct PendingAsyncShmFrame {
     is_hdr: bool,
     transform: wl_output::Transform,
     timestamp: Duration,
+    submitted_damage: SessionDamage,
+    damage_rects: Vec<kylver_gpu::PhysicalRect>,
 }
 
 pub struct ImageCopyCaptureManager {
     next_session_id: u64,
     next_frame_id: u64,
     next_cursor_session_id: u64,
+    next_dmabuf_job_id: u64,
     sessions: HashMap<ImageCopySessionId, ImageCopySession>,
     frames: HashMap<ImageCopyFrameId, ImageCopyFrame>,
     pending_async_shm: VecDeque<PendingAsyncShmFrame>,
+    pending_async_dmabuf: HashMap<AsyncDmabufJobId, PendingAsyncDmabufFrame>,
+    pending_dst_fence_waits: Vec<PendingDstFenceWait>,
+    cancelled_dst_wait_frames: Vec<ImageCopyFrameId>,
+    pending_dmabuf_sync_registrations: Vec<(AsyncDmabufJobId, OwnedFd)>,
+    cancelled_async_dmabuf_jobs: Vec<AsyncDmabufJobId>,
     cursor_sessions: HashMap<ImageCopyCursorSessionId, ImageCopyCursorSession>,
     last_cursor_signature: Option<CursorSignature>,
     last_pointer_location: Option<(f64, f64)>,
@@ -349,6 +372,10 @@ impl KylverState {
             rendered_output_id,
             rendered_output,
             include_software_cursor,
+            explicit_sync: None,
+            source_surface: None,
+            source_pin: None,
+            pinned_slots: None,
         };
         for frame_id in due_frame_ids {
             self.fulfill_single_wgpu_frame(frame_id, &mut pass);
@@ -372,6 +399,31 @@ impl KylverState {
         include_software_cursor: bool,
         process_primary_work: bool,
     ) {
+        self.process_image_copy_captures_async_for_output(
+            scene,
+            panel_host,
+            rendered_output_id,
+            rendered_output,
+            include_software_cursor,
+            process_primary_work,
+            AsyncCaptureContext::default(),
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends non-blocking image-copy dispatch with async DMA-BUF sync pool, source surface, and slot pin context"
+    )]
+    pub fn process_image_copy_captures_async_for_output(
+        &mut self,
+        scene: &mut StageBSceneHost,
+        panel_host: &mut MemfdPanelHost,
+        rendered_output_id: Option<OutputId>,
+        rendered_output: Option<(&wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+        include_software_cursor: bool,
+        process_primary_work: bool,
+        async_ctx: AsyncCaptureContext<'_>,
+    ) {
         if self.capture_blocked() {
             self.drain_async_shm_frames(scene, panel_host);
             return;
@@ -385,13 +437,23 @@ impl KylverState {
         }
         self.sync_image_copy_constraints();
 
-        let due_frame_ids = self.collect_due_frame_ids(rendered_output_id, process_primary_work);
+        let due_frame_ids = self.collect_due_frame_ids_with_policy(
+            rendered_output_id,
+            process_primary_work,
+            async_ctx.pinned_slots.as_deref(),
+            async_ctx.source_pin.as_ref(),
+            async_ctx.skip_outputs,
+        );
         let mut pass = copy::RenderPass {
             scene,
             panel_host,
             rendered_output_id,
             rendered_output,
             include_software_cursor,
+            explicit_sync: async_ctx.explicit_sync,
+            source_surface: async_ctx.source_surface,
+            source_pin: async_ctx.source_pin,
+            pinned_slots: async_ctx.pinned_slots,
         };
         for frame_id in due_frame_ids {
             self.submit_single_wgpu_frame_nonblocking(frame_id, &mut pass);
@@ -665,9 +727,11 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, ImageCopySessionData> for KylverStat
                             session_stopped: false,
                             attached_buffer: None,
                             damage_rects: Vec::new(),
+                            submitted_damage: SessionDamage::None,
                             captured: false,
                             completed: false,
                             pending_capture: false,
+                            waiting_on_dst_fence: false,
                         },
                     );
                 } else {

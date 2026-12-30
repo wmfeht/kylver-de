@@ -31,6 +31,9 @@ mod render_overlays;
 mod render_windows;
 mod scanout;
 mod surface_extract;
+pub(crate) use surface_extract::{
+    ShmCursorSurfaceKey, inspect_shm_cursor_surface, read_shm_cursor_argb8888_premul,
+};
 mod surface_pixels;
 pub(crate) use surface_pixels::headless_surface_pixels;
 mod surface_sync;
@@ -65,7 +68,7 @@ use kylver_gpu::{
     DecorationSurfaceId, DirectScanoutDecision, DirectScanoutFallbackReason, DirectScanoutStats,
     DmabufCaptureBlitter, DmabufImportCache, GpuError, HdrOutputEncodePass, MemfdPanelHost,
     OverlayBlocker, ScanoutCandidateSurface, SceneCompositor, SceneTextureKey, ShmTextureCache,
-    SinglePixelTextureCache, VulkanHostContext,
+    SinglePixelTextureCache, VulkanCaptureContext, VulkanHostContext,
 };
 use kylver_ssd::{SsdMetrics, SsdNegotiationPolicy, SsdSceneBuilder, SsdWindowSpec};
 use kylver_tokens::SemanticTokens;
@@ -78,10 +81,11 @@ use smithay::{
 use crate::{cursor_theme::CursorThemeCache, ssd_input::SsdHoverState, state::KylverState};
 
 use self::cursor::UploadedSoftwareCursor;
+pub(crate) use self::damage::DamageProjection;
 use self::ghost_icons::GhostIconCache;
 use self::output_wallpapers::OutputWallpapers;
 use self::targets::FrozenOutputFrame;
-pub(crate) use self::targets::PooledRenderTarget;
+pub(crate) use self::targets::{HdrSceneRing, HdrSceneSlot, PooledRenderTarget};
 use self::types::{
     ActiveCrossfadeDraw, DecorationSyncKey, FROZEN_CAPTURE_VIEW_ID, OverviewCardRenderPlan,
     OverviewSectionRenderPlan, PendingSsdDraw, StageBResizeCrossfade, StageBWindowSnapshot,
@@ -98,6 +102,10 @@ pub(crate) use self::frozen_render::FrozenScreenshot;
 pub(crate) use self::hdr_helpers::window_is_native_hdr;
 pub(crate) use self::hdr_resolve::{output_id_is_hdr, resolve_output_hdr_calibration};
 pub use self::scanout::ScanoutRequest;
+pub(crate) use self::scanout::{
+    OutputCaptureScanoutInput, OutputCaptureScanoutMode, classify_output_capture_scanout_mode,
+    output_has_non_tap_capture_blocker,
+};
 pub(crate) use self::scanout::{non_scanout_occluder_blocker, resolve_scanout_window_opacity};
 pub(crate) use self::targets::has_visible_capture_ui;
 pub use self::types::{
@@ -109,10 +117,21 @@ pub use self::types::{
 pub(crate) use self::window_layout::resolve_isolated_window_pose;
 pub use kylver_gpu::OutputTargetEncoding;
 
+#[derive(Default)]
+struct BackdropPruneScratch {
+    live_ids: HashSet<WindowId>,
+    live_ids_fresh: bool,
+    active_keys: HashSet<kylver_gpu::BackdropCacheKey>,
+    active_keys_output: Option<u32>,
+    removed_panels: Vec<kylver_gpu::PanelId>,
+}
+
 pub struct StageBSceneHost {
     pub compositor: SceneCompositor,
     pub backdrop_blur: BackdropBlurPipeline,
     pub decoration_host: DecorationRenderHost,
+    capture_ctx: Option<VulkanCaptureContext>,
+    capture_ctx_init_attempted: bool,
     wallpapers: OutputWallpapers,
     wallpaper_blurs: OutputWallpaperBlurs,
     pub dmabuf_cache: DmabufImportCache,
@@ -164,7 +183,7 @@ pub struct StageBSceneHost {
     next_target_generation: u64,
     cached_theme: Option<(u64, SemanticTokens, SsdMetrics)>,
     ssd_instance_scratch: Vec<Instance>,
-    live_ids_scratch: HashSet<WindowId>,
+    backdrop_prune_scratch: BackdropPruneScratch,
     active_dmabuf_set_scratch: HashSet<ClientBufferId>,
     visited_surfaces_scratch: HashSet<ObjectId>,
     root_surfaces_scratch: Vec<WlSurface>,
@@ -177,6 +196,7 @@ pub struct StageBSceneHost {
     seen_windows_scratch: HashSet<WindowId>,
     window_ssd_specs_scratch: HashMap<WindowId, (SsdWindowSpec, Option<PendingSsdDraw>)>,
     active_fades_scratch: HashMap<WindowId, ActiveCrossfadeDraw>,
+    queued_tap_acquire_fd: Option<std::os::fd::OwnedFd>,
 }
 
 impl StageBSceneHost {
@@ -185,6 +205,8 @@ impl StageBSceneHost {
             compositor: SceneCompositor::new(ctx)?,
             backdrop_blur: BackdropBlurPipeline::new(),
             decoration_host: DecorationRenderHost::new_internal_texture(ctx)?,
+            capture_ctx: None,
+            capture_ctx_init_attempted: false,
             wallpapers: OutputWallpapers::default(),
             wallpaper_blurs: OutputWallpaperBlurs::default(),
             dmabuf_cache: DmabufImportCache::new(),
@@ -234,7 +256,7 @@ impl StageBSceneHost {
             next_target_generation: 1,
             cached_theme: None,
             ssd_instance_scratch: Vec::new(),
-            live_ids_scratch: HashSet::new(),
+            backdrop_prune_scratch: BackdropPruneScratch::default(),
             active_dmabuf_set_scratch: HashSet::new(),
             visited_surfaces_scratch: HashSet::new(),
             root_surfaces_scratch: Vec::new(),
@@ -247,7 +269,72 @@ impl StageBSceneHost {
             seen_windows_scratch: HashSet::new(),
             window_ssd_specs_scratch: HashMap::new(),
             active_fades_scratch: HashMap::new(),
+            queued_tap_acquire_fd: None,
         })
+    }
+
+    #[must_use]
+    pub fn has_capture_context(&self) -> bool {
+        self.capture_ctx
+            .as_ref()
+            .is_some_and(|ctx| !ctx.is_device_lost())
+    }
+
+    pub fn ensure_capture_context(&mut self, host: &VulkanHostContext) -> bool {
+        if self.has_capture_context() {
+            return true;
+        }
+        if self.capture_ctx_init_attempted {
+            return false;
+        }
+        self.capture_ctx_init_attempted = true;
+        match VulkanCaptureContext::from_host_lazy(host) {
+            Ok(ctx) => {
+                self.capture_ctx = Some(ctx);
+                true
+            }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "VulkanCaptureContext unavailable; falling back to host capture path"
+                );
+                false
+            }
+        }
+    }
+
+    pub fn reclaim_capture_context(&mut self) -> usize {
+        self.capture_ctx
+            .as_mut()
+            .map_or(0, VulkanCaptureContext::reclaim_completed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_capture_context_for_test(&mut self, ctx: Option<VulkanCaptureContext>) {
+        self.capture_ctx = ctx;
+        self.capture_ctx_init_attempted = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_context_cache_counts(&self) -> Option<(usize, usize)> {
+        self.capture_ctx
+            .as_ref()
+            .map(VulkanCaptureContext::cache_counts)
+    }
+
+    pub(crate) fn set_pending_tap_acquire_fd(&mut self, fd: Option<std::os::fd::OwnedFd>) {
+        self.queued_tap_acquire_fd = fd;
+    }
+
+    pub(crate) fn dup_pending_tap_acquire_fd(&self) -> Option<std::os::fd::OwnedFd> {
+        use std::os::fd::AsFd as _;
+        self.queued_tap_acquire_fd
+            .as_ref()
+            .and_then(|fd| smithay::reexports::rustix::io::fcntl_dupfd_cloexec(fd.as_fd(), 0).ok())
+    }
+
+    pub(crate) fn take_pending_tap_acquire_fd(&mut self) -> Option<std::os::fd::OwnedFd> {
+        self.queued_tap_acquire_fd.take()
     }
 
     #[must_use]
@@ -291,6 +378,94 @@ impl StageBSceneHost {
     #[must_use]
     pub fn span_debounce_deadline(&self) -> Option<std::time::Instant> {
         self.wallpapers.span_debounce_deadline()
+    }
+
+    pub fn clear_hdr_source_bind_groups(&mut self) {
+        if let Some(pass) = self.hdr_output_pass.as_mut() {
+            pass.clear_source_bind_groups();
+        }
+    }
+
+    pub(crate) fn clear_hdr_scene_ring(&mut self, ring: &mut Option<HdrSceneRing>) {
+        if let Some(old) = ring.take() {
+            self.evict_hdr_source_bind_groups(old.slot_generations());
+        }
+    }
+
+    fn clear_hdr_scene_ring_if_unused(
+        &mut self,
+        hdr_ctx: &hdr_resolve::OutputHdrFrameState,
+        ring: Option<&mut Option<HdrSceneRing>>,
+    ) {
+        if !hdr_ctx.is_offscreen_capture
+            && let Some(slot_ring) = ring
+        {
+            self.clear_hdr_scene_ring(slot_ring);
+        }
+    }
+
+    pub fn evict_output_hdr_lut(&mut self, output_id: u32) {
+        if let Some(pass) = self.hdr_output_pass.as_mut() {
+            let _ = pass.remove_output_lut(output_id);
+        }
+    }
+
+    pub fn evict_output_backdrops(&mut self, output_id: u32) {
+        let base_id = output_id & !kylver_gpu::BackdropCacheKey::OFFSCREEN_OUTPUT_BIT;
+        let _ = self
+            .backdrop_blur
+            .retain_cached_panels(|key| key.base_output_id() != base_id);
+        let _ = self.compositor.evict_cached_backdrops_for_output(base_id);
+    }
+
+    pub(crate) fn render_frame_with_scanout_backdrop(
+        &mut self,
+        hosts: (&mut KylverState, &mut MemfdPanelHost),
+        scanout_backdrop: &mut BackdropBlurPipeline,
+        req: FrameRenderRequest<'_>,
+    ) -> Result<StageBFrameReport, GpuError> {
+        let (state, panel_host) = hosts;
+        let output_id_raw = req.spec.output_id.0;
+        let can_prune_output = req.options.only_window.is_none() && !req.options.exclude_capture_ui;
+        self.backdrop_prune_scratch.live_ids_fresh = false;
+        self.backdrop_prune_scratch.active_keys_output = None;
+        self.backdrop_prune_scratch.removed_panels.clear();
+        std::mem::swap(&mut self.backdrop_blur, scanout_backdrop);
+        let res = self.render_frame(state, panel_host, req);
+        std::mem::swap(&mut self.backdrop_blur, scanout_backdrop);
+        self.prune_offscreen_backdrops_after_scanout(
+            output_id_raw,
+            res.is_ok() && can_prune_output,
+        );
+        res
+    }
+
+    fn prune_offscreen_backdrops_after_scanout(
+        &mut self,
+        output_id_raw: u32,
+        prune_output_keys: bool,
+    ) {
+        let scratch = &self.backdrop_prune_scratch;
+        let prune_windows = scratch.live_ids_fresh;
+        let prune_active = prune_output_keys && scratch.active_keys_output == Some(output_id_raw);
+        let any_fresh_set = prune_windows || prune_active;
+        if !any_fresh_set && scratch.removed_panels.is_empty() {
+            return;
+        }
+        let evicted = self.backdrop_blur.retain_cached_panels(|key| {
+            offscreen_backdrop_key_is_live(
+                key,
+                output_id_raw,
+                scratch,
+                (prune_windows, prune_active),
+            )
+        });
+        for key in evicted {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::CachedBackdrop(key));
+        }
+        self.backdrop_prune_scratch.removed_panels.clear();
     }
 
     pub fn clear_decorations(&mut self) {
@@ -375,6 +550,12 @@ impl StageBSceneHost {
                 .compositor
                 .evict_texture(SceneTextureKey::ShmBuffer(id));
         }
+        let _ = self.dmabuf_capture_blitter.evict_targets(ids);
+        if let Some(capture_ctx) = self.capture_ctx.as_mut() {
+            let _ = capture_ctx.evict_client_buffers(ids);
+            let source_keys: Vec<u64> = ids.iter().map(|id| id.0).collect();
+            let _ = capture_ctx.evict_sources(&source_keys);
+        }
         self.retired_surface_buffers
             .retain(|_, (_, cid)| !id_set.contains(cid));
         self.shm_commits.retain(|(_, cid), _| !id_set.contains(cid));
@@ -399,6 +580,18 @@ impl StageBSceneHost {
         self.ssd_builder.retain_windows(|id| live_ids.contains(&id));
         self.compositor
             .retain_ssd_windows(|id| live_ids.contains(&id));
+        let evicted_backdrops = self.backdrop_blur.retain_cached_panels(|key| {
+            if (key.panel_id & types::WINDOW_BACKDROP_ID_BIT) == 0 {
+                return true;
+            }
+            let win_id = WindowId(key.panel_id & !types::WINDOW_BACKDROP_ID_BIT);
+            live_ids.contains(&win_id)
+        });
+        for key in evicted_backdrops {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::CachedBackdrop(key));
+        }
     }
 
     pub fn reset_for_gpu_lost(&mut self, panel_host: &mut MemfdPanelHost) -> Result<(), GpuError> {
@@ -409,6 +602,12 @@ impl StageBSceneHost {
         self.capture_readback.reset_for_gpu_lost();
         self.shm_capture_readback.reset_for_gpu_lost();
         self.dmabuf_capture_blitter.reset_for_gpu_lost();
+        // Tear down `VulkanCaptureContext` strictly before `panel_host.handle_gpu_reset()` drops
+        // the old `VulkanHostContext` / `VkDevice`.
+        if let Some(mut capture_ctx) = self.capture_ctx.take() {
+            capture_ctx.reset_for_gpu_lost();
+        }
+        self.capture_ctx_init_attempted = false;
         self.ssd_builder.invalidate_all();
         self.scanout_stats.reset();
         self.retired_surface_buffers.clear();
@@ -434,6 +633,7 @@ impl StageBSceneHost {
         self.hdr_output_pass = None;
         self.frozen_outputs.clear();
         self.frozen_hdr_outputs.clear();
+        self.queued_tap_acquire_fd = None;
 
         panel_host.handle_gpu_reset()?;
         self.compositor.reset_for_gpu_lost(panel_host.context())?;
@@ -448,5 +648,90 @@ fn texture_key_in_set(key: SceneTextureKey, id_set: &HashSet<ClientBufferId>) ->
     match key {
         SceneTextureKey::ClientBuffer(id) | SceneTextureKey::ShmBuffer(id) => id_set.contains(&id),
         _ => false,
+    }
+}
+
+fn offscreen_backdrop_key_is_live(
+    key: kylver_gpu::BackdropCacheKey,
+    output_id_raw: u32,
+    scratch: &BackdropPruneScratch,
+    prune_flags: (bool, bool),
+) -> bool {
+    let (prune_windows, prune_active) = prune_flags;
+    if scratch.removed_panels.iter().any(|p| p.0 == key.panel_id) {
+        return false;
+    }
+    if prune_windows && window_backdrop_is_closed(key.panel_id, &scratch.live_ids) {
+        return false;
+    }
+    if !prune_active || key.base_output_id() != output_id_raw {
+        return true;
+    }
+    let scanout_key =
+        kylver_gpu::BackdropCacheKey::with_region(output_id_raw, key.panel_id, key.region_index);
+    scratch.active_keys.contains(&scanout_key)
+}
+
+fn window_backdrop_is_closed(panel_id: u64, live_ids: &HashSet<WindowId>) -> bool {
+    (panel_id & types::WINDOW_BACKDROP_ID_BIT) != 0
+        && !live_ids.contains(&WindowId(panel_id & !types::WINDOW_BACKDROP_ID_BIT))
+}
+
+#[cfg(test)]
+mod backdrop_prune_tests {
+    use super::*;
+    use kylver_gpu::{BackdropCacheKey, PanelId};
+
+    #[test]
+    fn offscreen_backdrop_prune_ignores_stale_scratch_on_locked_or_frozen_frames() {
+        let out2_offscreen = 2 | BackdropCacheKey::OFFSCREEN_OUTPUT_BIT;
+        let panel_key = BackdropCacheKey::with_region(out2_offscreen, 42, 0);
+        let removed_key = BackdropCacheKey::with_region(out2_offscreen, 99, 0);
+        let win_key = BackdropCacheKey::with_region(
+            out2_offscreen,
+            types::window_backdrop_panel_id(WindowId(7)),
+            0,
+        );
+
+        let mut scratch = BackdropPruneScratch::default();
+        scratch
+            .active_keys
+            .insert(BackdropCacheKey::with_region(1, 42, 0));
+        scratch.removed_panels.push(PanelId(99));
+
+        // Frozen/locked frame on output 2: neither live_ids nor output 2 active_keys are fresh.
+        // Live panel/window backdrops stay cached; explicitly removed panels are still evicted.
+        assert!(offscreen_backdrop_key_is_live(
+            panel_key,
+            2,
+            &scratch,
+            (false, false)
+        ));
+        assert!(offscreen_backdrop_key_is_live(
+            win_key,
+            2,
+            &scratch,
+            (false, false)
+        ));
+        assert!(!offscreen_backdrop_key_is_live(
+            removed_key,
+            2,
+            &scratch,
+            (false, false)
+        ));
+
+        // Normal scanout frame on output 2 with fresh sets prunes both closed window and stale panel.
+        assert!(!offscreen_backdrop_key_is_live(
+            panel_key,
+            2,
+            &scratch,
+            (true, true)
+        ));
+        assert!(!offscreen_backdrop_key_is_live(
+            win_key,
+            2,
+            &scratch,
+            (true, true)
+        ));
     }
 }

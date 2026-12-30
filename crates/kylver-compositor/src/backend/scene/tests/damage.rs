@@ -295,26 +295,53 @@ fn select_partial_render_rects_suppresses_partial_damage_until_slot_contents_def
         width: 30,
         height: 40,
     }];
+    let dirty_bar = [kylver_gpu::PhysicalRect {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 70,
+    }];
     assert_eq!(
-        super::super::render_frame::select_partial_render_rects(Some(&rects), false, false, false),
+        super::super::render_frame::select_partial_render_rects_with_backdrops(
+            Some(&rects),
+            &[],
+            (1920, 1080),
+            false,
+        ),
         None,
-        "undefined scanout slot must suppress partial LoadOp::Load rects"
+        "undefined scanout slot or intermediate target must suppress partial LoadOp::Load rects"
     );
     assert_eq!(
-        super::super::render_frame::select_partial_render_rects(Some(&rects), false, false, true),
+        super::super::render_frame::select_partial_render_rects_with_backdrops(
+            Some(&rects),
+            &[],
+            (1920, 1080),
+            true,
+        ),
         Some(rects.to_vec()),
         "defined scanout slot must allow partial render rects when no full-frame fallback is active"
     );
-    assert_eq!(
-        super::super::render_frame::select_partial_render_rects(Some(&rects), true, false, true),
-        None
+    let expanded = super::super::render_frame::select_partial_render_rects_with_backdrops(
+        Some(&rects),
+        &dirty_bar,
+        (1920, 1080),
+        true,
+    )
+    .expect("dirty backdrop must expand partial rects rather than forcing a full-frame redraw");
+    assert!(expanded.iter().any(|r| r.contains(dirty_bar[0])));
+    assert!(expanded.iter().any(|r| r.contains(rects[0])));
+    assert!(
+        !expanded
+            .iter()
+            .any(|r| r.contains(kylver_gpu::PhysicalRect::full(1920, 1080)))
     );
     assert_eq!(
-        super::super::render_frame::select_partial_render_rects(Some(&rects), false, true, true),
-        None
-    );
-    assert_eq!(
-        super::super::render_frame::select_partial_render_rects(None, false, false, true),
+        super::super::render_frame::select_partial_render_rects_with_backdrops(
+            None,
+            &dirty_bar,
+            (1920, 1080),
+            true,
+        ),
         None
     );
 }
@@ -428,4 +455,372 @@ fn stationary_tilted_window_partial_damage_projects_bounds_and_matches_full_fram
         readback_texture_rgba(panel_host.context(), &slot_tex, out_w, out_h).expect("partial");
     let full = readback_texture_rgba(panel_host.context(), &ref_tex, out_w, out_h).expect("full");
     assert_eq!(partial, full);
+}
+
+struct GlassyBarTestRig {
+    display: Display<KylverState>,
+    state: KylverState,
+    _bar: (
+        wayland_client::Connection,
+        wayland_client::EventQueue<MockShellClient>,
+        MockShellClient,
+        WlSurface,
+        KylverShellPanelV1,
+        ShmRingWriter,
+    ),
+    client_surf: DamageTestSurface,
+    panel_host: MemfdPanelHost,
+    host: StageBSceneHost,
+    ref_host: StageBSceneHost,
+    slots: [(wgpu::Texture, wgpu::TextureView); 2],
+    ref_target: (wgpu::Texture, wgpu::TextureView),
+    spec: OutputRenderTargetSpec,
+    tracker: OutputDamageTracker,
+}
+
+fn commit_glassy_bar_ring(
+    panel: &KylverShellPanelV1,
+    size: (u32, u32),
+    blur_px: u32,
+) -> ShmRingWriter {
+    let view = |(): &(), _: &mut Cx<()>| {
+        el().w_full()
+            .h_full()
+            .fill(Color::srgba_u8(31, 41, 61, 115))
+            .child(
+                el().absolute(80.0, 6.0)
+                    .size(80.0, 18.0)
+                    .fill(Color::srgba_u8(242, 242, 250, 242)),
+            )
+    };
+    let mut rt = Runtime::new(
+        (),
+        view,
+        (size.0 as f32, size.1 as f32),
+        Env::new(true, 1.0),
+    );
+    rt.set_font_smoothing(FontSmoothing::Off);
+    rt.set_transparent(true);
+    let _ = rt.frame(0.0);
+    let layout = RingLayout::new(1024, rune::text::ATLAS_SIZE, 256).expect("ring layout");
+    let writer = ShmRingWriter::create("glassy-bar-dmg", layout).expect("create ring");
+    let count = writer
+        .write_slot_instances(0, bytemuck::cast_slice(rt.instances.as_slice()))
+        .expect("write slot");
+    let atlas_h =
+        u32::try_from(rt.text.atlas.data.len() / (rune::text::ATLAS_SIZE as usize)).expect("atlas");
+    let ring_fd = writer.try_clone_fd().expect("clone ring fd");
+    panel.attach_ring(
+        ring_fd.as_fd(),
+        u32::try_from(writer.byte_size()).expect("ring bytes"),
+    );
+    panel.commit_frame(
+        0,
+        1,
+        count,
+        0,
+        0,
+        rune::text::ATLAS_SIZE,
+        atlas_h,
+        blur_px,
+        180,
+        0,
+    );
+    writer
+}
+
+type MountedBarPanel = (
+    wayland_client::Connection,
+    wayland_client::EventQueue<MockShellClient>,
+    MockShellClient,
+    WlSurface,
+    KylverShellPanelV1,
+    ShmRingWriter,
+);
+
+fn mount_glassy_bar_panel(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+    size: (u32, u32),
+    blur_px: u32,
+) -> MountedBarPanel {
+    let (conn, queue, client) = connect_mock_shell(display, state);
+    let qh = queue.handle();
+    let surface = client
+        .compositor
+        .as_ref()
+        .expect("comp")
+        .create_surface(&qh, ());
+    let panel = client.manager.as_ref().expect("mgr").create_panel(
+        &surface,
+        None,
+        PanelRole::Bar,
+        PanelLayer::Bar,
+        "bar:DP-1".to_owned(),
+        &qh,
+        (),
+    );
+    panel.set_visible(1);
+    panel.set_geometry(0, 0, size.0, size.1);
+    panel.set_exclusive_zone(Edge::Top, size.1 as i32);
+    panel.set_keyboard_interactivity(KeyboardInteractivity::None);
+    let writer = commit_glassy_bar_ring(&panel, size, blur_px);
+    conn.flush().expect("flush bar");
+    display.dispatch_clients(state).expect("dispatch bar");
+    display.flush_clients().expect("flush server");
+    (conn, queue, client, surface, panel, writer)
+}
+
+impl GlassyBarTestRig {
+    fn new(out_w: u32, out_h: u32, bar_h: u32, blur_px: u32) -> Self {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut tokens = SemanticTokens::dark_default();
+        tokens.transparency.frosted_glass = true;
+        tokens.transparency.surface_opacity = 0.72;
+        let mut state = KylverState::new_with_theme_store(
+            display.handle(),
+            "kylver-glassy-bar-damage-test".to_owned(),
+            Size::new(out_w as i32, out_h as i32),
+            true,
+            None,
+            None,
+            None,
+            kylver_tokens::ThemeStore::new(tokens),
+        )
+        .expect("init state");
+        state.headless_mode = true;
+        let bar = mount_glassy_bar_panel(&mut display, &mut state, (out_w, bar_h), blur_px);
+        let client_surf =
+            DamageTestSurface::setup(&mut display, &mut state, (out_w, out_h - bar_h));
+        settle_springs(&mut state, 240);
+        assert!(!state.reconciler.is_animating());
+
+        let ctx = VulkanHostContext::new().expect("ctx");
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let host = StageBSceneHost::new(panel_host.context()).expect("host");
+        let ref_host = StageBSceneHost::new(panel_host.context()).expect("ref host");
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC;
+        let mk = || create_offscreen_target(panel_host.context(), out_w, out_h, usage);
+        let slots = [mk(), mk()];
+        let ref_target = mk();
+        let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (out_w, out_h));
+        Self {
+            display,
+            state,
+            _bar: bar,
+            client_surf,
+            panel_host,
+            host,
+            ref_host,
+            slots,
+            ref_target,
+            spec,
+            tracker: OutputDamageTracker::new(),
+        }
+    }
+
+    fn render_slot(&mut self, slot_idx: usize) -> (StageBFrameReport, OutputFrameDamagePlan) {
+        let (tex, view) = &self.slots[slot_idx];
+        let (rep, plan) = render_damage_slot(
+            (&mut self.host, &mut self.state, &mut self.panel_host),
+            (tex, view, self.spec),
+            Some((&self.tracker, (slot_idx + 1) as u64)),
+        );
+        let plan = plan.expect("damage plan");
+        self.tracker.commit(plan.pending_commit.clone());
+        (rep, plan)
+    }
+
+    fn assert_matches_full(&mut self, slot_idx: usize, label: &str) {
+        let (out_w, out_h) = self.spec.physical_size;
+        self.ref_host.backdrop_blur.invalidate();
+        let _ = render_damage_slot(
+            (&mut self.ref_host, &mut self.state, &mut self.panel_host),
+            (&self.ref_target.0, &self.ref_target.1, self.spec),
+            None,
+        );
+        let partial = readback_texture_rgba(
+            self.panel_host.context(),
+            &self.slots[slot_idx].0,
+            out_w,
+            out_h,
+        )
+        .expect("partial");
+        let full =
+            readback_texture_rgba(self.panel_host.context(), &self.ref_target.0, out_w, out_h)
+                .expect("full");
+        assert_eq!(partial, full, "{label} must match fresh full render");
+    }
+}
+
+#[test]
+fn glassy_bar_partial_damage_hits_cache_outside_halo_and_stays_partial_inside_halo() {
+    let _gpu = scene_gpu_guard();
+    let (out_w, out_h) = (240_u32, 220_u32);
+    let mut rig = GlassyBarTestRig::new(out_w, out_h, 30, 16);
+
+    let (r1, _) = rig.render_slot(0);
+    let (r2, _) = rig.render_slot(1);
+    assert!(r1.blur_stats.blur_passes_executed >= 2 && r2.blur_stats.blur_passes_executed == 0);
+
+    // (a) Damage below glassy bar halo -> cache hit + bounded partial render.
+    rig.client_surf.paint_patch_and_commit(
+        (&mut rig.display, &mut rig.state),
+        (60, 120, 20, 20),
+        [30, 220, 40, 255],
+    );
+    let (r3, p3) = rig.render_slot(0);
+    let rects3 = p3
+        .render_damage_rects
+        .as_ref()
+        .expect("partial outside halo");
+    assert_eq!(r3.blur_stats.blur_passes_executed, 0);
+    assert!(rects3.iter().all(|r| r.height < out_h && r.width < out_w));
+    rig.assert_matches_full(0, "outside-halo partial frame");
+
+    // (b) Damage inside glassy bar halo -> re-blur + bounded partial render.
+    rig.client_surf.paint_patch_and_commit(
+        (&mut rig.display, &mut rig.state),
+        (40, 2, 24, 16),
+        [20, 30, 245, 255],
+    );
+    let (r4, p4) = rig.render_slot(1);
+    let rects4 = p4
+        .render_damage_rects
+        .as_ref()
+        .expect("partial inside halo");
+    assert!(r4.blur_stats.blur_passes_executed >= 2);
+    assert!(rects4.iter().all(|r| r.height < out_h));
+    rig.assert_matches_full(1, "inside-halo partial frame");
+
+    // (c) Age-2 slot after halo hit -> cache hit + bounded partial render.
+    rig.client_surf.paint_patch_and_commit(
+        (&mut rig.display, &mut rig.state),
+        (140, 110, 16, 16),
+        [240, 190, 20, 255],
+    );
+    let (r5, p5) = rig.render_slot(0);
+    let rects5 = p5
+        .render_damage_rects
+        .as_ref()
+        .expect("partial age-2 post-halo");
+    assert_eq!(r5.blur_stats.blur_passes_executed, 0);
+    assert!(rects5.iter().all(|r| r.height < out_h));
+    rig.assert_matches_full(0, "age-2 post-halo partial frame");
+}
+
+fn verify_focus_transition_step_matches_full(
+    hosts: (
+        &mut StageBSceneHost,
+        &mut StageBSceneHost,
+        &mut KylverState,
+        &mut MemfdPanelHost,
+    ),
+    targets: (
+        &[(wgpu::Texture, wgpu::TextureView); 2],
+        &(wgpu::Texture, wgpu::TextureView),
+        OutputRenderTargetSpec,
+    ),
+    tracker: &mut OutputDamageTracker,
+    step: usize,
+) {
+    let (host, ref_host, state, panel_host) = hosts;
+    let (slots, ref_target, spec) = targets;
+    let (out_w, out_h) = spec.physical_size;
+    let slot_idx = step % 2;
+    let next_t = state.last_tick + Duration::from_millis(16);
+    let _ = state.tick_animations_at(next_t);
+    let (_, plan) = render_damage_slot(
+        (host, state, panel_host),
+        (&slots[slot_idx].0, &slots[slot_idx].1, spec),
+        Some((tracker, (slot_idx + 1) as u64)),
+    );
+    let plan = plan.expect("focus transition plan");
+    let rects = plan
+        .render_damage_rects
+        .as_ref()
+        .expect("focus transition must remain partial");
+    assert!(rects.iter().all(|r| r.width < out_w || r.height < out_h));
+    tracker.commit(plan.pending_commit);
+
+    let _ = render_damage_slot(
+        (ref_host, state, panel_host),
+        (&ref_target.0, &ref_target.1, spec),
+        None,
+    );
+    let partial = readback_texture_rgba(panel_host.context(), &slots[slot_idx].0, out_w, out_h)
+        .expect("partial readback");
+    let full = readback_texture_rgba(panel_host.context(), &ref_target.0, out_w, out_h)
+        .expect("full readback");
+    assert_eq!(partial, full, "focus step {step} must match full render");
+}
+
+#[test]
+fn tightened_punched_underlay_ring_hole_matches_full_render_bit_for_bit() {
+    let _gpu = scene_gpu_guard();
+    let (out_w, out_h) = (640_u32, 480_u32);
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let mut tokens = SemanticTokens::dark_default();
+    tokens.base_radius = 8.0;
+    let mut state = KylverState::new_with_theme_store(
+        display.handle(),
+        "kylver-ring-hole-bitexact-test".to_owned(),
+        Size::new(out_w as i32, out_h as i32),
+        true,
+        None,
+        None,
+        None,
+        kylver_tokens::ThemeStore::new(tokens),
+    )
+    .expect("init state");
+    state.headless_mode = true;
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    assert_eq!(state.decoration_registry.active_id(), "kylver.default");
+
+    let _w1 = DamageTestSurface::setup(&mut display, &mut state, (300, 440));
+    let _w2 = DamageTestSurface::setup(&mut display, &mut state, (300, 440));
+    settle_springs(&mut state, 240);
+    let ids: [WindowId; 2] = state.core.window_order().try_into().expect("two windows");
+
+    let ctx = VulkanHostContext::new().expect("ctx");
+    let mut panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let mut host = StageBSceneHost::new(panel_host.context()).expect("host");
+    let mut ref_host = StageBSceneHost::new(panel_host.context()).expect("ref host");
+    let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+        | wgpu::TextureUsages::TEXTURE_BINDING
+        | wgpu::TextureUsages::COPY_SRC;
+    let mk = || create_offscreen_target(panel_host.context(), out_w, out_h, usage);
+    let slots = [mk(), mk()];
+    let ref_target = mk();
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (out_w, out_h));
+    let mut tracker = OutputDamageTracker::new();
+
+    for (slot_idx, (tex, view)) in slots.iter().enumerate() {
+        let (_, plan) = render_damage_slot(
+            (&mut host, &mut state, &mut panel_host),
+            (tex, view, spec),
+            Some((&tracker, (slot_idx + 1) as u64)),
+        );
+        tracker.commit(plan.expect("prime plan").pending_commit);
+    }
+    for &id in &ids {
+        let plan = host.window_decorations.get(&id).expect("deco plan");
+        assert!(plan.underlay_hole_inset.is_some_and(|inset| inset <= 30.0));
+    }
+
+    let target_focus = ids
+        .into_iter()
+        .find(|&id| Some(id) != state.core.focused_window())
+        .expect("other window");
+    state.dispatch(Action::FocusWindow { id: target_focus });
+    for step in 0..4_usize {
+        verify_focus_transition_step_matches_full(
+            (&mut host, &mut ref_host, &mut state, &mut panel_host),
+            (&slots, &ref_target, spec),
+            &mut tracker,
+            step,
+        );
+    }
 }

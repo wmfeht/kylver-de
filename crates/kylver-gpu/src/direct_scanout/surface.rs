@@ -96,6 +96,7 @@ pub struct OutputScanoutCaps {
     pub output_transfer: ScanoutTransfer,
     pub output_primaries: ScanoutPrimaries,
     pub has_output_hdr_shader_override: bool,
+    pub disallow_overlays_for_capture_tap: bool,
 }
 
 impl OutputScanoutCaps {

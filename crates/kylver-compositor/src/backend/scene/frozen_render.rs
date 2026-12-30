@@ -28,7 +28,7 @@ use super::{
     quads::screen_pose,
     targets::{
         FrozenOutputFrame, PooledRenderTarget, RenderTargetDesc, encode_hdr_resolve_pass_inner,
-        return_stage2_hdr_target, select_stage2_hdr_target, submit_stage_b_commands,
+        return_stage2_hdr_target, submit_stage_b_commands,
     },
     types::{
         FROZEN_CAPTURE_VIEW_ID, OutputRenderTargetSpec, StageBFrameReport, StageBRenderOptions,
@@ -312,36 +312,46 @@ impl StageBSceneHost {
     ) -> Result<(usize, bool), GpuError> {
         let (viewport, hdr_ctx, target, pending_items) = pass_ctx;
         let ctx = panel_host_ref.context();
-        let (scene_format, use_intermediate, use_slot_hdr, taken_intermediate) =
-            if hdr_ctx.uses_hdr_scene {
-                let sel = select_stage2_hdr_target(
-                    &mut self.intermediate_target,
-                    target.hdr_scene_target.as_deref_mut(),
-                    &mut self.next_target_generation,
+        let (scene_format, use_intermediate, use_slot_hdr, taken_intermediate) = if hdr_ctx
+            .uses_hdr_scene
+        {
+            let sel = self.select_hdr_stage2_target(
+                ctx,
+                target.hdr_scene_target.as_deref_mut(),
+                (viewport, target.format, true),
+            );
+            (
+                sel.scene_format,
+                sel.use_intermediate,
+                sel.use_slot_hdr,
+                sel.taken,
+            )
+        } else {
+            let use_inter =
+                viewport.mirror_letterbox.is_some() || viewport.active_color_matrix.is_some();
+            let taken = use_inter.then(|| {
+                super::targets::TakenStage2Target::Pooled(self.take_or_create_intermediate_target(
                     ctx,
-                    viewport,
+                    viewport.scene_phys_size,
                     target.format,
-                    true,
-                );
-                (
-                    sel.scene_format,
-                    sel.use_intermediate,
-                    sel.use_slot_hdr,
-                    sel.taken,
-                )
-            } else {
-                let use_inter =
-                    viewport.mirror_letterbox.is_some() || viewport.active_color_matrix.is_some();
-                let taken = use_inter.then(|| {
-                    self.take_or_create_intermediate_target(
-                        ctx,
-                        viewport.scene_phys_size,
-                        target.format,
-                    )
-                });
-                (target.format, use_inter, false, taken)
-            };
-        let active_view = taken_intermediate.as_ref().map_or(target.view, |i| &i.view);
+                ))
+            });
+            (target.format, use_inter, false, taken)
+        };
+        let active_view = taken_intermediate
+            .as_ref()
+            .map_or(target.view, super::targets::TakenStage2Target::view);
+        let hdr_slot = hdr_ctx.uses_hdr_scene.then(|| {
+            taken_intermediate
+                .as_ref()
+                .and_then(super::targets::TakenStage2Target::hdr_slot)
+                .and_then(super::targets::HdrSceneSlot::exported)
+                .cloned()
+        });
+        let hdr_slot = hdr_slot.flatten();
+        if let Some(ref s) = hdr_slot {
+            let _ = kylver_gpu::record_hdr_scene_acquire(ctx, encoder, s);
+        }
 
         let pass_res = self.encode_frozen_scene_pass(
             panel_host_ref,
@@ -362,9 +372,12 @@ impl StageBSceneHost {
                     &mut self.hdr_output_pass,
                     (ctx, encoder),
                     (hdr_ctx, viewport, frozen_peak_nits),
-                    (&inter.view, target.view, target.format, None),
+                    (inter.source_ref(), target.view, target.format, None),
                 )
             });
+            if let Some(ref s) = hdr_slot {
+                let _ = kylver_gpu::record_hdr_scene_release(ctx, encoder, s);
+            }
             return_stage2_hdr_target(
                 &mut self.intermediate_target,
                 target.hdr_scene_target.as_deref_mut(),
@@ -373,6 +386,9 @@ impl StageBSceneHost {
             );
             res
         } else {
+            let super::targets::TakenStage2Target::Pooled(inter) = inter else {
+                return Ok((1, use_intermediate));
+            };
             if let Err(err) = pass_res {
                 self.intermediate_target = Some(inter);
                 return Err(err);

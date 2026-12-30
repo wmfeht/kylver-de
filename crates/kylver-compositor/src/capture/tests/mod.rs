@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_gpu::{CaptureCropRect, DRM_FORMAT_ARGB8888, DRM_FORMAT_XRGB8888};
-use std::{io::Write, path::Path, thread};
+use std::{io::Write, path::Path, sync::Arc, thread};
 
 use super::*;
 use smithay::reexports::wayland_server::Display;

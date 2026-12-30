@@ -2,6 +2,7 @@
 
 use crate::wgpu;
 use std::collections::VecDeque;
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -11,24 +12,34 @@ mod blit;
 mod formats;
 mod slots;
 mod staging;
+mod target_cache;
 
+use crate::client_import::ClientBufferId;
 use crate::device::VulkanHostContext;
+use crate::direct_scanout::{OutputTransform, ScanoutTransfer};
 use crate::dmabuf_bridge::{
-    import_capture_dmabuf_target, record_capture_target_acquire, record_capture_target_release,
+    CaptureTargetContents, import_capture_dmabuf_target, record_capture_target_acquire,
+    record_capture_target_release,
 };
 use crate::error::GpuError;
-use crate::format_table::ClientFormatInfo;
+use crate::explicit_sync::{AcquireSyncHandle, ExplicitSyncPool};
+use crate::format_table::{ClientFormatInfo, is_planar_capture_fourcc};
 use crate::scanout_target::ScanoutDmabufDesc;
 use blit::{
-    BlitCommands, CaptureBlitPipelines, barrier_error, validate_source_texture_for_blit,
-    validate_target_layout,
+    BlitCommands, CaptureBlitPipelines, UniformRingLease, barrier_error,
+    validate_source_texture_for_blit, validate_target_layout,
 };
 pub use formats::{
-    capture_dmabuf_formats_from_modifiers, is_hdr_capture_dmabuf_fourcc,
-    is_supported_capture_dmabuf_fourcc, validate_capture_dmabuf_desc,
+    capture_dmabuf_formats_from_modifiers, capture_dmabuf_formats_from_storage_modifiers,
+    is_hdr_capture_dmabuf_fourcc, is_supported_capture_dmabuf_fourcc, validate_capture_dmabuf_desc,
+    validate_capture_dmabuf_desc_scalable, validate_planar_capture_dmabuf_desc,
 };
 use slots::{CopyMetadata, MapOutcomeSlot, SlotState, StagingSlot};
 use staging::{CroppedTexture, create_staging_buffer, validate_source_texture};
+pub use target_cache::{
+    CaptureBlitCacheStats, CaptureDmabufTargetCache, CaptureTargetPin,
+    DEFAULT_CAPTURE_DMABUF_CACHE_CAPACITY,
+};
 
 pub const DEFAULT_CAPTURE_SLOT_COUNT: usize = 2;
 
@@ -579,12 +590,24 @@ const BLIT_FLAG_FORCE_OPAQUE: u32 = 2;
 const BLIT_FLAG_ENCODE_SRGB: u32 = 4;
 const BLIT_FLAG_HDR_TO_SDR_TONEMAP: u32 = 8;
 const BLIT_FLAG_HDR_TO_PQ10: u32 = 16;
+pub const BLIT_FLAG_SRC_PQ10: u32 = 32;
+pub const BLIT_FLAG_SRC_SWAP_RB: u32 = 64;
+
+#[must_use]
+pub const fn src_fourcc_swaps_rb(fourcc: u32) -> bool {
+    matches!(
+        fourcc,
+        crate::format_table::DRM_FORMAT_XRGB2101010 | crate::format_table::DRM_FORMAT_ARGB2101010
+    )
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CaptureColorTransform {
     PassThrough,
     HdrToSdrTonemap,
     HdrToPq10,
+    Pq10ToSdrTonemap,
+    Pq10ToLinearF16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -662,6 +685,12 @@ impl CaptureBlitPlan {
             CaptureColorTransform::PassThrough => {}
             CaptureColorTransform::HdrToSdrTonemap => flags |= BLIT_FLAG_HDR_TO_SDR_TONEMAP,
             CaptureColorTransform::HdrToPq10 => flags |= BLIT_FLAG_HDR_TO_PQ10,
+            CaptureColorTransform::Pq10ToSdrTonemap => {
+                flags |= BLIT_FLAG_SRC_PQ10 | BLIT_FLAG_HDR_TO_SDR_TONEMAP;
+            }
+            CaptureColorTransform::Pq10ToLinearF16 => {
+                flags |= BLIT_FLAG_SRC_PQ10;
+            }
         }
         flags
     }
@@ -698,8 +727,16 @@ fn derive_capture_color_transform(
         (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgb10a2Unorm) => {
             Ok(CaptureColorTransform::HdrToPq10)
         }
-        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float) => {
+        (wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rgba16Float)
+        | (wgpu::TextureFormat::Rgb10a2Unorm, wgpu::TextureFormat::Rgb10a2Unorm) => {
             Ok(CaptureColorTransform::PassThrough)
+        }
+        (
+            wgpu::TextureFormat::Rgb10a2Unorm,
+            wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm,
+        ) => Ok(CaptureColorTransform::Pq10ToSdrTonemap),
+        (wgpu::TextureFormat::Rgb10a2Unorm, wgpu::TextureFormat::Rgba16Float) => {
+            Ok(CaptureColorTransform::Pq10ToLinearF16)
         }
         (s, d) if is_8bit_capture_format(s) && is_8bit_capture_format(d) => {
             Ok(CaptureColorTransform::PassThrough)
@@ -717,7 +754,10 @@ pub fn select_capture_blit_plan(
     dst_supports_copy_dst: bool,
     dst_supports_render_attachment: bool,
 ) -> Result<CaptureBlitPlan, GpuError> {
-    if src_format != wgpu::TextureFormat::Rgba16Float {
+    if !matches!(
+        src_format,
+        wgpu::TextureFormat::Rgba16Float | wgpu::TextureFormat::Rgb10a2Unorm
+    ) {
         let _ = CapturePixelFormat::from_wgpu_format(src_format)?;
     }
     if !is_supported_capture_dmabuf_fourcc(dst_format.fourcc) {
@@ -766,6 +806,36 @@ pub fn select_capture_blit_plan(
     )))
 }
 
+pub fn select_capture_blit_plan_with_src_swap(
+    src_format: wgpu::TextureFormat,
+    src_usage: wgpu::TextureUsages,
+    dst_format: ClientFormatInfo,
+    dst_supports_copy_dst: bool,
+    dst_supports_render_attachment: bool,
+    src_swap_rb: bool,
+) -> Result<CaptureBlitPlan, GpuError> {
+    let plan = select_capture_blit_plan(
+        src_format,
+        src_usage,
+        dst_format,
+        dst_supports_copy_dst && !src_swap_rb,
+        dst_supports_render_attachment,
+    )?;
+    if src_swap_rb && plan.strategy == CaptureBlitStrategy::DirectCopy {
+        if !can_shader_blit(src_usage, dst_supports_render_attachment) {
+            return Err(GpuError::DmabufImport(format!(
+                "cannot swap RB channels from {src_format:?} (usage {src_usage:?}) into {:?}: shader blit unavailable",
+                dst_format.fourcc_bytes()
+            )));
+        }
+        return Ok(CaptureBlitPlan {
+            strategy: CaptureBlitStrategy::ShaderBlit,
+            ..plan
+        });
+    }
+    Ok(plan)
+}
+
 fn can_shader_blit(usage: wgpu::TextureUsages, renderable: bool) -> bool {
     usage.contains(wgpu::TextureUsages::TEXTURE_BINDING) && renderable
 }
@@ -774,19 +844,363 @@ fn requires_conversion(force_opaque: bool, swap_rb: bool, encode_srgb: bool) -> 
     force_opaque || swap_rb || encode_srgb
 }
 
+#[derive(Debug)]
+pub struct CaptureSourceDmabuf<'a> {
+    pub desc: ScanoutDmabufDesc<'a>,
+    pub cache_key: u64,
+    pub ready_sync_fd: Option<OwnedFd>,
+    pub source_transform: OutputTransform,
+    pub transfer: ScanoutTransfer,
+}
+
+#[derive(Debug)]
+pub struct CaptureSourceSurface<'a> {
+    pub wgpu_texture: Option<(&'a wgpu::Texture, wgpu::TextureFormat, (u32, u32))>,
+    pub external_dmabuf: Option<CaptureSourceDmabuf<'a>>,
+    pub src_swap_rb: bool,
+}
+
+impl<'a> CaptureSourceSurface<'a> {
+    #[must_use]
+    pub const fn from_wgpu(
+        texture: &'a wgpu::Texture,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) -> Self {
+        Self {
+            wgpu_texture: Some((texture, format, size)),
+            external_dmabuf: None,
+            src_swap_rb: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn from_dmabuf(dmabuf: CaptureSourceDmabuf<'a>) -> Self {
+        Self {
+            wgpu_texture: None,
+            external_dmabuf: Some(dmabuf),
+            src_swap_rb: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_src_swap_rb(mut self, src_swap_rb: bool) -> Self {
+        self.src_swap_rb = src_swap_rb;
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct DmabufBlitRequest<'a> {
+    pub source: CaptureSourceSurface<'a>,
+    pub crop: CaptureCropRect,
+    pub dst_buffer_id: Option<ClientBufferId>,
+    pub dst: ScanoutDmabufDesc<'a>,
+    pub contents: CaptureTargetContents,
+    pub hdr_tonemap: Option<HdrCaptureTonemapParams>,
+}
+
+#[derive(Debug)]
+pub struct EncodedDmabufBlit {
+    command_buffer: wgpu::CommandBuffer,
+    target_pin: CaptureTargetPin,
+    uniform_lease: Option<UniformRingLease>,
+    report: CaptureBlitReport,
+}
+
+impl EncodedDmabufBlit {
+    #[must_use]
+    pub const fn report(&self) -> CaptureBlitReport {
+        self.report
+    }
+
+    #[must_use]
+    pub const fn target_pin(&self) -> &CaptureTargetPin {
+        &self.target_pin
+    }
+
+    fn into_parts(
+        self,
+    ) -> (
+        wgpu::CommandBuffer,
+        CaptureTargetPin,
+        Option<UniformRingLease>,
+        CaptureBlitReport,
+    ) {
+        (
+            self.command_buffer,
+            self.target_pin,
+            self.uniform_lease,
+            self.report,
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct AsyncDmabufBlitSubmission {
+    pub release_sync_fd: Option<OwnedFd>,
+    pub submission: Option<wgpu::SubmissionIndex>,
+    pub target_pin: CaptureTargetPin,
+    pub report: CaptureBlitReport,
+    _uniform_lease: Option<UniformRingLease>,
+}
+
+pub fn submit_dmabuf_blit_async(
+    ctx: &VulkanHostContext,
+    explicit_sync: &mut ExplicitSyncPool,
+    encoded: EncodedDmabufBlit,
+    acquire_waits: Vec<AcquireSyncHandle>,
+) -> Result<AsyncDmabufBlitSubmission, GpuError> {
+    let (command_buffer, target_pin, uniform_lease, report) = encoded.into_parts();
+    if ctx.gpu_lost() {
+        for wait in acquire_waits {
+            explicit_sync.cancel_acquire(wait);
+        }
+        return Err(GpuError::DeviceLost);
+    }
+    let signal = if explicit_sync.is_explicit() {
+        match explicit_sync.prepare_release_sync() {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                for wait in acquire_waits {
+                    explicit_sync.cancel_acquire(wait);
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    let result =
+        explicit_sync.submit_wgpu_with_sync(ctx, [command_buffer], acquire_waits, signal)?;
+    Ok(AsyncDmabufBlitSubmission {
+        release_sync_fd: result.release_sync_fd,
+        submission: Some(result.submission),
+        target_pin,
+        report,
+        _uniform_lease: uniform_lease,
+    })
+}
+
+fn prefers_copy_dst(
+    src_format: wgpu::TextureFormat,
+    src_usage: wgpu::TextureUsages,
+    dst_format: ClientFormatInfo,
+) -> bool {
+    let is_passthrough = matches!(
+        derive_capture_color_transform(src_format, dst_format.wgpu_format),
+        Ok(CaptureColorTransform::PassThrough)
+    );
+    is_passthrough
+        && src_format == dst_format.wgpu_format
+        && !dst_format.is_opaque
+        && !dst_format.swaps_red_blue()
+        && !src_format.is_srgb()
+        && src_usage.contains(wgpu::TextureUsages::COPY_SRC)
+}
+
+#[must_use]
+pub fn should_use_fused_capture_context(
+    req: &DmabufBlitRequest<'_>,
+    dst_storage_writable: bool,
+) -> bool {
+    if is_planar_capture_fourcc(req.dst.fourcc) {
+        return true;
+    }
+    if !dst_storage_writable {
+        // Keep the graphics render pass for DCC/CCS-compressed non-storage-writable RGB targets.
+        return false;
+    }
+    if req.dst.width != req.crop.width || req.dst.height != req.crop.height {
+        return true;
+    }
+    if let Some(ext) = req.source.external_dmabuf.as_ref() {
+        return req.source.wgpu_texture.is_none()
+            || ext.source_transform != OutputTransform::Normal
+            || ext.transfer == ScanoutTransfer::St2084Pq;
+    }
+    false
+}
+
 #[derive(Debug, Default)]
 pub struct DmabufCaptureBlitter {
     pipelines: Option<CaptureBlitPipelines>,
+    target_cache: CaptureDmabufTargetCache,
 }
 
 impl DmabufCaptureBlitter {
     #[must_use]
-    pub const fn new() -> Self {
-        Self { pipelines: None }
+    pub fn new() -> Self {
+        Self {
+            pipelines: None,
+            target_cache: CaptureDmabufTargetCache::new(),
+        }
+    }
+
+    pub fn evict_targets(&mut self, ids: &[ClientBufferId]) -> usize {
+        self.target_cache.evict_ids(ids)
+    }
+
+    #[must_use]
+    pub fn cache_stats(&self) -> CaptureBlitCacheStats {
+        self.target_cache.stats()
     }
 
     pub fn reset_for_gpu_lost(&mut self) {
         self.pipelines = None;
+        self.target_cache.clear();
+    }
+
+    pub fn route_via_capture_context(
+        &mut self,
+        capture_ctx: &mut crate::capture_context::VulkanCaptureContext,
+        req: &DmabufBlitRequest<'_>,
+        params: crate::capture_context::FusedBlitParams,
+        dst_storage_writable: bool,
+        max_texture_dimension_2d: u32,
+        wait_sync_fds: Vec<OwnedFd>,
+    ) -> Result<Option<crate::capture_context::CaptureContextSubmission>, GpuError> {
+        if !should_use_fused_capture_context(req, dst_storage_writable) {
+            return Ok(None);
+        }
+        let src = req.source.external_dmabuf.as_ref().ok_or_else(|| {
+            GpuError::DmabufImport(
+                "fused VulkanCaptureContext routing requires an external DMA-BUF source".to_owned(),
+            )
+        })?;
+        req.crop.validate((src.desc.width, src.desc.height))?;
+        if is_planar_capture_fourcc(req.dst.fourcc) {
+            let _ = validate_planar_capture_dmabuf_desc(
+                &req.dst,
+                max_texture_dimension_2d,
+                capture_ctx.capabilities().p010_storage_kind,
+            )?;
+        } else if !dst_storage_writable {
+            return Err(GpuError::DmabufImport(format!(
+                "capture destination FourCC {:#010x} requires storage write access for fused compute",
+                req.dst.fourcc
+            )));
+        } else {
+            let _ = validate_capture_dmabuf_desc_scalable(
+                &req.dst,
+                req.crop,
+                max_texture_dimension_2d,
+                true,
+            )?;
+        }
+        let dst_buffer_id = req.dst_buffer_id.ok_or_else(|| {
+            GpuError::DmabufImport(
+                "fused VulkanCaptureContext routing requires a destination ClientBufferId"
+                    .to_owned(),
+            )
+        })?;
+        capture_ctx
+            .submit_fused_dmabuf_blit(
+                src.cache_key,
+                &src.desc,
+                dst_buffer_id,
+                &req.dst,
+                params,
+                wait_sync_fds,
+            )
+            .map(Some)
+    }
+
+    pub fn encode_dmabuf_blit(
+        &mut self,
+        ctx: &VulkanHostContext,
+        req: &DmabufBlitRequest<'_>,
+    ) -> Result<EncodedDmabufBlit, GpuError> {
+        if ctx.gpu_lost() {
+            return Err(GpuError::DeviceLost);
+        }
+        let (src_texture, src_format, src_size) = req.source.wgpu_texture.ok_or_else(|| {
+            GpuError::DmabufImport(
+                "DMA-BUF capture blit requires a wgpu source texture on this context".to_owned(),
+            )
+        })?;
+        req.crop.validate(src_size)?;
+        validate_source_texture_for_blit(src_texture, src_format, src_size)?;
+        let max_dim = ctx.device().limits().max_texture_dimension_2d;
+        let dst_format = validate_capture_dmabuf_desc(&req.dst, req.crop, max_dim)?;
+
+        if !ctx.supports_dmabuf_export() {
+            return Err(GpuError::DmabufImport(
+                "active VulkanHostContext does not support zero-copy DMA-BUF capture blit"
+                    .to_owned(),
+            ));
+        }
+
+        let prefer_copy_dst = !req.source.src_swap_rb
+            && prefers_copy_dst(src_format, src_texture.usage(), dst_format);
+        let target_pin = match req.dst_buffer_id {
+            Some(buffer_id) => self.target_cache.get_or_import(
+                ctx,
+                buffer_id,
+                &req.dst,
+                dst_format,
+                prefer_copy_dst,
+            )?,
+            None => CaptureTargetPin::new(Arc::new(import_capture_dmabuf_target(
+                ctx,
+                &req.dst,
+                dst_format,
+                prefer_copy_dst,
+            )?)),
+        };
+        self.encode_dmabuf_blit_with_pin(ctx, req, target_pin, dst_format)
+    }
+
+    pub(crate) fn encode_dmabuf_blit_with_pin(
+        &mut self,
+        ctx: &VulkanHostContext,
+        req: &DmabufBlitRequest<'_>,
+        target_pin: CaptureTargetPin,
+        dst_format: ClientFormatInfo,
+    ) -> Result<EncodedDmabufBlit, GpuError> {
+        let (src_texture, src_format, src_size) = req.source.wgpu_texture.ok_or_else(|| {
+            GpuError::DmabufImport(
+                "DMA-BUF capture blit requires a wgpu source texture on this context".to_owned(),
+            )
+        })?;
+        let target = target_pin.target();
+        let plan = select_capture_blit_plan_with_src_swap(
+            src_format,
+            src_texture.usage(),
+            dst_format,
+            target.supports_copy_dst(),
+            target.supports_render_attachment(),
+            req.source.src_swap_rb,
+        )?;
+        validate_target_layout(target, plan)?;
+
+        let for_copy_dst = plan.strategy == CaptureBlitStrategy::DirectCopy;
+        let blit = BlitCommands {
+            src_texture,
+            src_size,
+            crop: req.crop,
+            dst_texture: target.texture(),
+            dst_view: target.view(),
+            dst_wgpu_format: dst_format.wgpu_format,
+            plan,
+            src_swap_rb: req.source.src_swap_rb,
+            contents: req.contents,
+            hdr_tonemap: req.hdr_tonemap,
+        };
+        let (command_buffer, uniform_lease) =
+            self.encode_dmabuf_blit_batch(ctx, target, for_copy_dst, req.contents, &blit)?;
+        Ok(EncodedDmabufBlit {
+            command_buffer,
+            target_pin,
+            uniform_lease,
+            report: CaptureBlitReport {
+                strategy: plan.strategy,
+                width: req.dst.width,
+                height: req.dst.height,
+                dst_fourcc: req.dst.fourcc,
+                dst_modifier: req.dst.modifier,
+            },
+        })
     }
 
     #[expect(
@@ -803,53 +1217,16 @@ impl DmabufCaptureBlitter {
         dst: &ScanoutDmabufDesc<'_>,
         hdr_tonemap: Option<HdrCaptureTonemapParams>,
     ) -> Result<CaptureBlitReport, GpuError> {
-        if ctx.gpu_lost() {
-            return Err(GpuError::DeviceLost);
-        }
-        crop.validate(src_size)?;
-        validate_source_texture_for_blit(src_texture, src_format, src_size)?;
-        let max_dim = ctx.device().limits().max_texture_dimension_2d;
-        let dst_format = validate_capture_dmabuf_desc(dst, crop, max_dim)?;
-
-        if !ctx.supports_dmabuf_export() {
-            return Err(GpuError::DmabufImport(
-                "active VulkanHostContext does not support zero-copy DMA-BUF capture blit"
-                    .to_owned(),
-            ));
-        }
-
-        let is_passthrough = matches!(
-            derive_capture_color_transform(src_format, dst_format.wgpu_format),
-            Ok(CaptureColorTransform::PassThrough)
-        );
-        let prefer_copy_dst = is_passthrough
-            && src_format == dst_format.wgpu_format
-            && !dst_format.is_opaque
-            && !dst_format.swaps_red_blue()
-            && !src_format.is_srgb()
-            && src_texture.usage().contains(wgpu::TextureUsages::COPY_SRC);
-
-        let target = import_capture_dmabuf_target(ctx, dst, dst_format, prefer_copy_dst)?;
-        let plan = select_capture_blit_plan(
-            src_format,
-            src_texture.usage(),
-            dst_format,
-            target.supports_copy_dst(),
-            target.supports_render_attachment(),
-        )?;
-
-        validate_target_layout(&target, plan)?;
-        let blit = BlitCommands {
-            src_texture,
-            src_size,
+        let req = DmabufBlitRequest {
+            source: CaptureSourceSurface::from_wgpu(src_texture, src_format, src_size),
             crop,
-            dst_texture: target.texture(),
-            dst_view: target.view(),
-            dst_wgpu_format: dst_format.wgpu_format,
-            plan,
+            dst_buffer_id: None,
+            dst: *dst,
+            contents: CaptureTargetContents::Discard,
             hdr_tonemap,
         };
-        let cmd = self.encode_dmabuf_blit_batch(ctx, &target, &blit)?;
+        let encoded = self.encode_dmabuf_blit(ctx, &req)?;
+        let (cmd, target_pin, uniform_lease, report) = encoded.into_parts();
         let submission = ctx.queue().submit([cmd]);
         ctx.device()
             .poll(wgpu::PollType::Wait {
@@ -859,37 +1236,32 @@ impl DmabufCaptureBlitter {
             .map_err(|err| {
                 GpuError::Poll(format!("waiting for DMA-BUF capture blit failed: {err}"))
             })?;
-
-        drop(target);
-
-        Ok(CaptureBlitReport {
-            strategy: plan.strategy,
-            width: dst.width,
-            height: dst.height,
-            dst_fourcc: dst.fourcc,
-            dst_modifier: dst.modifier,
-        })
+        drop(uniform_lease);
+        drop(target_pin);
+        Ok(report)
     }
 
     fn encode_dmabuf_blit_batch(
         &mut self,
         ctx: &VulkanHostContext,
         target: &crate::dmabuf_bridge::ImportedCaptureTarget,
+        for_copy_dst: bool,
+        contents: CaptureTargetContents,
         blit: &BlitCommands<'_>,
-    ) -> Result<wgpu::CommandBuffer, GpuError> {
+    ) -> Result<(wgpu::CommandBuffer, Option<UniformRingLease>), GpuError> {
         let mut encoder = ctx
             .device()
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kylver-capture-dmabuf-blit"),
             });
-        if !record_capture_target_acquire(ctx, &mut encoder, target) {
+        if !record_capture_target_acquire(ctx, &mut encoder, target, for_copy_dst, contents) {
             return Err(barrier_error(ctx, "acquire"));
         }
-        blit.encode_into(ctx, &mut encoder, &mut self.pipelines, false)?;
-        if !record_capture_target_release(ctx, &mut encoder, target) {
+        let uniform_lease = blit.encode_into(ctx, &mut encoder, &mut self.pipelines, false)?;
+        if !record_capture_target_release(ctx, &mut encoder, target, for_copy_dst, contents) {
             return Err(barrier_error(ctx, "release"));
         }
-        Ok(encoder.finish())
+        Ok((encoder.finish(), uniform_lease))
     }
 
     #[expect(
@@ -912,7 +1284,7 @@ impl DmabufCaptureBlitter {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("kylver-capture-texture-blit"),
             });
-        let plan = self.encode_blit_to_texture_inner(
+        let (plan, uniform_lease) = self.encode_blit_to_texture_inner(
             ctx,
             &mut encoder,
             src_texture,
@@ -933,6 +1305,7 @@ impl DmabufCaptureBlitter {
             .map_err(|err| {
                 GpuError::Poll(format!("waiting for capture texture blit failed: {err}"))
             })?;
+        drop(uniform_lease);
         Ok(plan)
     }
 
@@ -952,7 +1325,7 @@ impl DmabufCaptureBlitter {
         dst_format: ClientFormatInfo,
         hdr_tonemap: Option<HdrCaptureTonemapParams>,
     ) -> Result<CaptureBlitPlan, GpuError> {
-        self.encode_blit_to_texture_inner(
+        let (plan, _lease) = self.encode_blit_to_texture_inner(
             ctx,
             encoder,
             src_texture,
@@ -963,7 +1336,8 @@ impl DmabufCaptureBlitter {
             dst_format,
             hdr_tonemap,
             true,
-        )
+        )?;
+        Ok(plan)
     }
 
     #[expect(
@@ -982,7 +1356,7 @@ impl DmabufCaptureBlitter {
         dst_format: ClientFormatInfo,
         hdr_tonemap: Option<HdrCaptureTonemapParams>,
         per_call_uniforms: bool,
-    ) -> Result<CaptureBlitPlan, GpuError> {
+    ) -> Result<(CaptureBlitPlan, Option<UniformRingLease>), GpuError> {
         if ctx.gpu_lost() {
             return Err(GpuError::DeviceLost);
         }
@@ -1013,7 +1387,7 @@ impl DmabufCaptureBlitter {
         )?;
 
         let dst_view = dst_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        BlitCommands {
+        let lease = BlitCommands {
             src_texture,
             src_size,
             crop,
@@ -1021,10 +1395,12 @@ impl DmabufCaptureBlitter {
             dst_view: &dst_view,
             dst_wgpu_format: dst_format.wgpu_format,
             plan,
+            src_swap_rb: false,
+            contents: CaptureTargetContents::Discard,
             hdr_tonemap,
         }
         .encode_into(ctx, encoder, &mut self.pipelines, per_call_uniforms)?;
-        Ok(plan)
+        Ok((plan, lease))
     }
 }
 

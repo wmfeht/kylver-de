@@ -37,14 +37,23 @@ impl PendingConstraints {
     }
 
     fn commit_done(&mut self) -> SessionConstraints {
-        if !self.batch_shm_formats.is_empty() {
+        let has_shm = !self.batch_shm_formats.is_empty();
+        let has_dmabuf_dev = self.batch_dmabuf_device.is_some();
+        let has_dmabuf_fmt = !self.batch_dmabuf_formats.is_empty();
+        if has_shm {
             self.committed_shm_formats = std::mem::take(&mut self.batch_shm_formats);
         }
-        if self.batch_dmabuf_device.is_some() {
+        if has_dmabuf_dev {
             self.committed_dmabuf_device = self.batch_dmabuf_device.take();
         }
-        if !self.batch_dmabuf_formats.is_empty() {
+        if has_dmabuf_fmt {
             self.committed_dmabuf_formats = std::mem::take(&mut self.batch_dmabuf_formats);
+        } else if has_shm {
+            // An SHM-only constraint refresh means DMA-BUF capture is no longer offered.
+            self.committed_dmabuf_formats.clear();
+            if !has_dmabuf_dev {
+                self.committed_dmabuf_device = None;
+            }
         }
         SessionConstraints {
             width: self.width,
@@ -249,12 +258,14 @@ mod tests {
         assert_eq!(partial.dmabuf_device, Some(0xe280));
         assert_eq!(partial.dmabuf_formats.len(), 1);
 
-        // 3. Full resize re-emission replaces format lists cleanly without duplicates.
+        // 3. SHM-only refresh replaces format lists cleanly and clears stale DMA-BUF offers/device.
         pending.on_buffer_size(2560, 1440);
         pending.on_shm_format(wl_shm::Format::Xrgb8888);
         pending.on_shm_format(wl_shm::Format::Xrgb8888);
         let full = pending.commit_done();
         assert_eq!((full.width, full.height), (2560, 1440));
         assert_eq!(full.shm_formats, vec![wl_shm::Format::Xrgb8888]);
+        assert!(full.dmabuf_formats.is_empty());
+        assert_eq!(full.dmabuf_device, None);
     }
 }

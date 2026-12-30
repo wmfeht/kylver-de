@@ -1,13 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::{
-    OutputId, WindowId,
-    hdr::{
-        Mat3, decode_sdr_eotf_rgb, linear_to_pq, mul_mat3_vec3, night_light_bt2020_matrix,
-        rec709_to_bt2020_matrix,
-    },
-};
-use kylver_tokens::hdr::SdrEotfMode;
+use std::sync::Arc;
+
+use kylver_core::{OutputId, WindowId};
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
     desktop::{PopupManager, WindowSurfaceType, utils::under_from_surface_tree},
@@ -18,6 +13,12 @@ use smithay::{
 };
 use tracing::debug;
 
+#[cfg(test)]
+pub(super) use super::cursor_pack::pack_rgba_to_argb8888_cursor;
+pub(super) use super::cursor_pack::{
+    CursorCalibrationLut, CursorHdrEncoding, CursorHdrUploadKey, CursorPackSpec,
+    pack_argb8888_premul_cursor_hdr,
+};
 use super::{
     cursor_hw::OutputCursorSyncSpec,
     cursor_plan::{
@@ -27,268 +28,6 @@ use super::{
     runtime::{DrmOutputSlot, DrmRuntime},
 };
 use crate::{state::KylverState, xwayland::ManagedWindow};
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct CursorHdrEncoding {
-    pub(super) hdr_enabled: bool,
-    pub(super) desktop_sdr_white_nits: f32,
-    pub(super) global_hdr_luminance_scale: f32,
-    pub(super) effective_peak_nits: f32,
-    pub(super) night_light_kelvin: u32,
-    pub(super) eotf: SdrEotfMode,
-}
-
-impl Default for CursorHdrEncoding {
-    fn default() -> Self {
-        Self {
-            hdr_enabled: false,
-            desktop_sdr_white_nits: 203.0,
-            global_hdr_luminance_scale: 1.0,
-            effective_peak_nits: 1_000.0,
-            night_light_kelvin: 6_500,
-            eotf: SdrEotfMode::Gamma22,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CursorHdrUploadKey {
-    hdr_enabled: bool,
-    desktop_sdr_white_nits_bits: u32,
-    global_scale_bits: u32,
-    effective_peak_bits: u32,
-    night_light_kelvin: u32,
-    eotf_tag: u8,
-    eotf_gamma_bits: u32,
-}
-
-impl CursorHdrEncoding {
-    pub(super) fn upload_key(self) -> CursorHdrUploadKey {
-        if !self.hdr_enabled {
-            return CursorHdrUploadKey {
-                hdr_enabled: false,
-                desktop_sdr_white_nits_bits: 0,
-                global_scale_bits: 0,
-                effective_peak_bits: 0,
-                night_light_kelvin: 6_500,
-                eotf_tag: 0,
-                eotf_gamma_bits: 0,
-            };
-        }
-        let (eotf_tag, eotf_gamma_bits) = match self.eotf {
-            SdrEotfMode::SrgbPiecewise => (0, 0),
-            SdrEotfMode::Gamma22 => (1, 0),
-            SdrEotfMode::Gamma24 => (2, 0),
-            SdrEotfMode::Bt1886 { min_lum, max_lum } => {
-                (4, min_lum.to_bits() ^ max_lum.to_bits().rotate_left(16))
-            }
-            SdrEotfMode::Custom { gamma } => (3, gamma.to_bits()),
-        };
-        CursorHdrUploadKey {
-            hdr_enabled: true,
-            desktop_sdr_white_nits_bits: self.desktop_sdr_white_nits.to_bits(),
-            global_scale_bits: self.global_hdr_luminance_scale.to_bits(),
-            effective_peak_bits: self.effective_peak_nits.to_bits(),
-            night_light_kelvin: self.night_light_kelvin,
-            eotf_tag,
-            eotf_gamma_bits,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct CursorPackSpec {
-    pub(super) src_w: u32,
-    pub(super) src_h: u32,
-    pub(super) dst_w: u32,
-    pub(super) dst_h: u32,
-    pub(super) dst_pitch: u32,
-}
-
-impl CursorPackSpec {
-    const fn has_non_zero_dims(self) -> bool {
-        self.src_w > 0 && self.src_h > 0 && self.dst_w > 0 && self.dst_h > 0
-    }
-
-    const fn sprite_fits_dst(self) -> bool {
-        self.src_w <= self.dst_w && self.src_h <= self.dst_h
-    }
-}
-
-fn validate_cursor_pack_dimensions(spec: CursorPackSpec) -> Result<(), String> {
-    if !spec.has_non_zero_dims() {
-        return Err("cursor dimensions must be non-zero".to_owned());
-    }
-    if !spec.sprite_fits_dst() {
-        return Err(format!(
-            "cursor sprite ({}x{}) exceeds cursor buffer ({}x{})",
-            spec.src_w, spec.src_h, spec.dst_w, spec.dst_h
-        ));
-    }
-    let min_pitch = spec
-        .dst_w
-        .checked_mul(4)
-        .ok_or_else(|| "cursor row pitch overflow".to_owned())?;
-    if spec.dst_pitch < min_pitch {
-        return Err(format!(
-            "cursor dumb buffer pitch ({}) is smaller than minimum ({min_pitch})",
-            spec.dst_pitch
-        ));
-    }
-    Ok(())
-}
-
-fn validate_cursor_pack_spec(
-    src_len_actual: usize,
-    dst_len_actual: usize,
-    spec: CursorPackSpec,
-    src_label: &str,
-) -> Result<(usize, usize, usize), String> {
-    validate_cursor_pack_dimensions(spec)?;
-    let src_len = (spec.src_w as usize)
-        .checked_mul(spec.src_h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "cursor source size overflow".to_owned())?;
-    if src_len_actual < src_len {
-        return Err(format!(
-            "cursor source {src_label} buffer too short: {src_len_actual} < {src_len}"
-        ));
-    }
-    let dst_len = (spec.dst_pitch as usize)
-        .checked_mul(spec.dst_h as usize)
-        .ok_or_else(|| "cursor destination size overflow".to_owned())?;
-    if dst_len_actual < dst_len {
-        return Err(format!(
-            "cursor destination buffer too short: {dst_len_actual} < {dst_len}"
-        ));
-    }
-    Ok(((spec.src_w as usize) * 4, spec.dst_pitch as usize, dst_len))
-}
-
-fn pack_cursor_rows<F>(
-    src: &[u8],
-    dst: &mut [u8],
-    spec: CursorPackSpec,
-    pack_row: F,
-) -> Result<(), String>
-where
-    F: Fn(&[u8], &mut [u8]),
-{
-    let (src_stride, dst_stride, dst_len) =
-        validate_cursor_pack_spec(src.len(), dst.len(), spec, "ARGB8888")?;
-
-    dst[..dst_len].fill(0);
-
-    for y in 0..(spec.src_h as usize) {
-        let src_row = &src[y * src_stride..(y + 1) * src_stride];
-        let dst_row = &mut dst[y * dst_stride..y * dst_stride + src_stride];
-        pack_row(src_row, dst_row);
-    }
-    Ok(())
-}
-
-pub(super) fn pack_argb8888_premul_cursor(
-    src_bgra: &[u8],
-    dst: &mut [u8],
-    spec: CursorPackSpec,
-) -> Result<(), String> {
-    pack_cursor_rows(src_bgra, dst, spec, |src_row, dst_row| {
-        dst_row.copy_from_slice(src_row);
-    })
-}
-
-pub(super) fn pack_argb8888_premul_cursor_hdr(
-    src_bgra: &[u8],
-    dst: &mut [u8],
-    spec: CursorPackSpec,
-    enc: CursorHdrEncoding,
-) -> Result<(), String> {
-    if !enc.hdr_enabled {
-        return pack_argb8888_premul_cursor(src_bgra, dst, spec);
-    }
-    let rec709_to_bt2020 = rec709_to_bt2020_matrix();
-    let nl_matrix = night_light_bt2020_matrix(enc.night_light_kelvin);
-    let scale_nits =
-        enc.desktop_sdr_white_nits.max(0.0) * enc.global_hdr_luminance_scale.clamp(0.25, 1.0);
-    let peak_nits = enc.effective_peak_nits.max(0.0);
-    pack_cursor_rows(src_bgra, dst, spec, |src_row, dst_row| {
-        encode_hdr_cursor_row(
-            src_row,
-            dst_row,
-            spec.src_w as usize,
-            (rec709_to_bt2020, nl_matrix),
-            (scale_nits, peak_nits, enc.eotf),
-        );
-    })
-}
-
-fn encode_hdr_cursor_row(
-    src_row: &[u8],
-    dst_row: &mut [u8],
-    width: usize,
-    matrices: (Mat3, Mat3),
-    params: (f32, f32, SdrEotfMode),
-) {
-    let (rec709_to_bt2020, nl_matrix) = matrices;
-    let (scale_nits, peak_nits, eotf) = params;
-    for x in 0..width {
-        let off = x * 4;
-        let a_u8 = src_row[off + 3];
-        if a_u8 == 0 {
-            dst_row[off..off + 4].fill(0);
-            continue;
-        }
-        let a = f32::from(a_u8) / 255.0;
-        let r_srgb = (f32::from(src_row[off + 2]) / 255.0 / a).clamp(0.0, 1.0);
-        let g_srgb = (f32::from(src_row[off + 1]) / 255.0 / a).clamp(0.0, 1.0);
-        let b_srgb = (f32::from(src_row[off]) / 255.0 / a).clamp(0.0, 1.0);
-
-        let lin_709 = decode_sdr_eotf_rgb([r_srgb, g_srgb, b_srgb], eotf);
-        let mut nits_2020 = mul_mat3_vec3(rec709_to_bt2020, lin_709);
-        for c in &mut nits_2020 {
-            *c = (*c).max(0.0) * scale_nits;
-        }
-        let nl_nits = mul_mat3_vec3(nl_matrix, nits_2020);
-        let encode_ch = |v: f32| -> u8 {
-            let clamped = v.clamp(0.0, peak_nits);
-            let pq = linear_to_pq(clamped / 10_000.0);
-            (pq * a * 255.0).round().clamp(0.0, 255.0) as u8
-        };
-        dst_row[off] = encode_ch(nl_nits[2]);
-        dst_row[off + 1] = encode_ch(nl_nits[1]);
-        dst_row[off + 2] = encode_ch(nl_nits[0]);
-        dst_row[off + 3] = a_u8;
-    }
-}
-
-#[cfg(test)]
-pub(super) fn pack_rgba_to_argb8888_cursor(
-    src_rgba: &[u8],
-    dst: &mut [u8],
-    spec: CursorPackSpec,
-) -> Result<(), String> {
-    pack_cursor_rows(src_rgba, dst, spec, |src_row, dst_row| {
-        premultiply_rgba_row_to_argb8888(src_row, dst_row, spec.src_w as usize);
-    })
-}
-
-#[cfg(test)]
-fn premultiply_rgba_row_to_argb8888(src_row: &[u8], dst_row: &mut [u8], width: usize) {
-    for x in 0..width {
-        let offset = x * 4;
-        let r = src_row[offset];
-        let g = src_row[offset + 1];
-        let b = src_row[offset + 2];
-        let a = src_row[offset + 3];
-        let pr = ((u16::from(r) * u16::from(a) + 127) / 255) as u8;
-        let pg = ((u16::from(g) * u16::from(a) + 127) / 255) as u8;
-        let pb = ((u16::from(b) * u16::from(a) + 127) / 255) as u8;
-        dst_row[offset] = pb;
-        dst_row[offset + 1] = pg;
-        dst_row[offset + 2] = pr;
-        dst_row[offset + 3] = a;
-    }
-}
 
 pub(super) fn inspect_cursor_surface_spec(
     surface: &WlSurface,
@@ -314,11 +53,14 @@ pub(super) fn inspect_cursor_surface_spec(
     Some((width, height, hotspot.x, hotspot.y, true, false))
 }
 
-pub(super) fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
-    if state.core.is_overview_active()
+fn has_global_pointer_obstruction(state: &KylverState) -> bool {
+    state.core.is_overview_active()
         || state.has_active_pointer_constraint()
         || state.shell.exclusive_keyboard_surface().is_some()
-    {
+}
+
+pub(super) fn pointer_obstructed_above_windows(state: &KylverState) -> bool {
+    if has_global_pointer_obstruction(state) {
         return true;
     }
     let px = state.pointer_location.x;
@@ -412,9 +154,9 @@ pub(super) fn current_cursor_owner_output(rt: &DrmRuntime) -> Option<OutputId> {
 pub(super) fn should_suppress_hw_cursor_for_calibration(
     state: &KylverState,
     output_id: OutputId,
-    hdr_enabled: bool,
+    _hdr_enabled: bool,
 ) -> bool {
-    super::runtime::has_calibration_shader_override(state, output_id, hdr_enabled)
+    state.hdr_store.calibration().has_active_patch(output_id)
 }
 
 pub(super) fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
@@ -432,6 +174,18 @@ pub(super) fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
             slot.hw_cursor.hide();
             continue;
         }
+        let calibration_lut = rt
+            .state
+            .hdr_store
+            .calibration()
+            .active_lut(slot.output_id, slot.hdr_enabled)
+            .map(|lut_state| CursorCalibrationLut {
+                lut: Arc::clone(&lut_state.lut),
+                generation: lut_state.generation,
+                shaper_mode: lut_state.shaper_mode,
+                tetrahedral: lut_state.tetrahedral,
+                output_is_encoded: lut_state.output_is_encoded,
+            });
         let hdr_encoding = if slot.hdr_enabled {
             let cal = slot.effective_hdr_calibration(&rt.state);
             CursorHdrEncoding {
@@ -441,6 +195,16 @@ pub(super) fn sync_all_hw_cursors(rt: &mut DrmRuntime) -> Option<OutputId> {
                 effective_peak_nits: cal.effective_peak_nits,
                 night_light_kelvin: rt.state.night_light.effective_kelvin(),
                 eotf: slot.output_default_sdr_eotf(&rt.state),
+                calibration_lut,
+            }
+        } else if calibration_lut.is_some() {
+            let cal = slot.effective_hdr_calibration(&rt.state);
+            CursorHdrEncoding {
+                global_hdr_luminance_scale: cal.global_hdr_luminance_scale,
+                night_light_kelvin: rt.state.night_light.effective_kelvin(),
+                eotf: slot.output_default_sdr_eotf(&rt.state),
+                calibration_lut,
+                ..CursorHdrEncoding::default()
             }
         } else {
             CursorHdrEncoding::default()
@@ -521,6 +285,35 @@ fn build_output_cursor_motion_snapshot(
     }
 }
 
+pub(super) fn flush_pending_hw_cursor_moves(rt: &mut DrmRuntime) {
+    let owner_output = current_cursor_owner_output(rt);
+    for (&output_id, slot) in &mut rt.outputs {
+        if !slot.hw_cursor.move_pending || slot.vblank_pending {
+            continue;
+        }
+        if slot.needs_redraw || !slot.is_active() {
+            slot.hw_cursor.move_pending = false;
+            continue;
+        }
+        let Some(gpu) = rt
+            .gpus
+            .get(&slot.gpu_node)
+            .and_then(super::gpu_state::DrmGpuSlot::active)
+        else {
+            slot.hw_cursor.move_pending = false;
+            continue;
+        };
+        let transition = PointerMotionTransition {
+            owner_output,
+            prev_owner_output: owner_output,
+            prev_owner_was_hw_active: slot.hw_cursor.is_active(),
+            prev_other_hw_cursor_active: false,
+        };
+        let snap = build_output_cursor_motion_snapshot(output_id, slot, transition);
+        apply_slot_cursor_motion_plan(&gpu.drm, output_id, slot, snap);
+    }
+}
+
 fn apply_slot_cursor_motion_plan(
     drm: &impl smithay::reexports::drm::control::Device,
     output_id: OutputId,
@@ -528,21 +321,35 @@ fn apply_slot_cursor_motion_plan(
     snap: OutputCursorMotionSnapshot,
 ) {
     match plan_output_cursor_motion_commit(snap) {
-        PointerMotionCommitPlan::NoOp => {}
+        PointerMotionCommitPlan::NoOp => {
+            slot.hw_cursor.move_pending = false;
+        }
+        PointerMotionCommitPlan::DeferCursorPlaneMove => {
+            slot.hw_cursor.move_pending = true;
+        }
         PointerMotionCommitPlan::AtomicCursorPlaneMove { origin } => {
-            if let Err(err) = slot.hw_cursor.apply_atomic_cursor_plane_move(drm, origin) {
-                debug!(
-                    ?output_id,
-                    connector = %slot.name,
-                    ?origin,
-                    ebusy = is_io_error_busy(&err),
-                    error = %err,
-                    "cursor-plane-only DRM atomic commit failed; falling back to output redraw"
-                );
-                slot.needs_redraw = true;
+            match slot.hw_cursor.apply_atomic_cursor_plane_move(drm, origin) {
+                Ok(()) => slot.hw_cursor.move_pending = false,
+                Err(err) if is_io_error_busy(&err) => {
+                    // On high-polling-rate mice (e.g. 8kHz), an earlier cursor commit may still be
+                    // retiring; coalesce and retry cursor-only instead of forcing a GPU redraw.
+                    slot.hw_cursor.move_pending = true;
+                }
+                Err(err) => {
+                    debug!(
+                        ?output_id,
+                        connector = %slot.name,
+                        ?origin,
+                        error = %err,
+                        "cursor-plane-only DRM atomic commit failed; falling back to output redraw"
+                    );
+                    slot.hw_cursor.move_pending = false;
+                    slot.needs_redraw = true;
+                }
             }
         }
         PointerMotionCommitPlan::FallbackNeedsRedraw => {
+            slot.hw_cursor.move_pending = false;
             slot.needs_redraw = true;
         }
     }

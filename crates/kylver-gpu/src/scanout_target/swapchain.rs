@@ -7,6 +7,7 @@ use super::{
 use crate::wgpu;
 use ash::vk;
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl fmt::Debug for ScanoutSlot {
@@ -121,7 +122,7 @@ impl ScanoutSlot {
 
 #[derive(Debug)]
 pub struct ScanoutSwapchain {
-    slots: Vec<ScanoutSlot>,
+    slots: Vec<Arc<ScanoutSlot>>,
     next_generation: u64,
 }
 
@@ -163,15 +164,15 @@ impl ScanoutSwapchain {
         if let Some(existing_idx) = self.slots.iter().position(|s| s.slot_key == slot_key) {
             let existing = &self.slots[existing_idx];
             if existing.matches_desc(desc) && (!existing.swaps_red_blue() || allow_swap_rb) {
-                return Ok(&self.slots[existing_idx]);
+                return Ok(self.slots[existing_idx].as_ref());
             }
             let max_dim = ctx.device().limits().max_texture_dimension_2d;
             let format_info = validate_scanout_desc(desc, max_dim, allow_swap_rb)?;
             let mut replacement = import_scanout_slot(ctx, slot_key, desc, format_info)?;
             replacement.generation = self.next_generation;
             self.next_generation = self.next_generation.wrapping_add(1).max(1);
-            self.slots[existing_idx] = replacement;
-            return Ok(&self.slots[existing_idx]);
+            self.slots[existing_idx] = Arc::new(replacement);
+            return Ok(self.slots[existing_idx].as_ref());
         }
 
         let max_dim = ctx.device().limits().max_texture_dimension_2d;
@@ -179,14 +180,25 @@ impl ScanoutSwapchain {
         let mut imported = import_scanout_slot(ctx, slot_key, desc, format_info)?;
         imported.generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        self.slots.push(imported);
+        self.slots.push(Arc::new(imported));
         let idx = self.slots.len() - 1;
-        Ok(&self.slots[idx])
+        Ok(self.slots[idx].as_ref())
     }
 
     #[must_use]
     pub fn get_slot(&self, slot_key: u64) -> Option<&ScanoutSlot> {
-        self.slots.iter().find(|s| s.slot_key == slot_key)
+        self.slots
+            .iter()
+            .find(|s| s.slot_key == slot_key)
+            .map(Arc::as_ref)
+    }
+
+    #[must_use]
+    pub fn get_slot_arc(&self, slot_key: u64) -> Option<Arc<ScanoutSlot>> {
+        self.slots
+            .iter()
+            .find(|s| s.slot_key == slot_key)
+            .map(Arc::clone)
     }
 
     pub fn remove_slot(&mut self, slot_key: u64) -> bool {
@@ -200,6 +212,11 @@ impl ScanoutSwapchain {
 
     pub fn clear(&mut self) {
         self.slots.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn push_slot_for_test(&mut self, slot: Arc<ScanoutSlot>) {
+        self.slots.push(slot);
     }
 
     #[must_use]

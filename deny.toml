@@ -43,14 +43,16 @@ highlight = "simplest-path"
 # - No GTK/GDK or wlr-layer-shell (kylver-de owns its shell over kylver_shell_v1).
 # - Smithay is restricted to kylver-compositor.
 # - Direct Vulkan (ash) is restricted to kylver-gpu.
-# - PipeWire / libspa are quarantined strictly to the standalone kylver-portal binary.
+# - PipeWire / libspa are quarantined strictly to kylver-portal and kylver-recorder.
+# - gbm is restricted to kylver-portal (DMA-BUF ScreenCast pool) and smithay (compositor).
 # - Compositor crates (gpu, ssd, compositor) cannot leak into kylver-shell or kylverctl.
 # - Shell crates (services, shell-core, shell-ui) cannot leak into kylver or kylverctl.
 deny = [
   { crate = "gtk4" },
   { crate = "gdk4" },
-  { crate = "pipewire", wrappers = ["kylver-portal"] },
-  { crate = "libspa", wrappers = ["kylver-portal", "pipewire"] },
+  { crate = "pipewire", wrappers = ["kylver-portal", "kylver-recorder"] },
+  { crate = "libspa", wrappers = ["kylver-portal", "kylver-recorder", "pipewire"] },
+  { crate = "gbm", wrappers = ["kylver-portal", "smithay"] },
   { crate = "wayland-protocols-wlr", wrappers = ["smithay", "smithay-client-toolkit", "rune"] },
   { crate = "smithay", wrappers = ["kylver-compositor"] },
   { crate = "wgpu" },

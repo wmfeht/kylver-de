@@ -261,3 +261,38 @@ fn assert_cursor_invalidated(cursor_buf: &mut [u64; 32]) {
         unsafe { std::ptr::read(cursor_buf.as_ptr().cast::<spa_sys::spa_meta_cursor>()) };
     assert_eq!(invalid_cursor.id, 0);
 }
+
+#[test]
+fn spa_meta_sync_timeline_writer_preserves_flags_and_points() {
+    let mut timeline = ffi::SpaMetaSyncTimeline {
+        flags: 0,
+        padding: 0,
+        acquire_point: 0,
+        release_point: 0,
+    };
+    assert_eq!(size_of::<ffi::SpaMetaSyncTimeline>(), 24);
+    #[expect(
+        unsafe_code,
+        reason = "testing unsafe write_meta_sync_timeline on stack-owned struct"
+    )]
+    // SAFETY: `&mut timeline` is valid, aligned, and uniquely owned for 24 bytes.
+    let wrote = unsafe {
+        ffi::write_meta_sync_timeline(
+            (&mut timeline as *mut ffi::SpaMetaSyncTimeline).cast(),
+            size_of::<ffi::SpaMetaSyncTimeline>(),
+            ffi::SpaMetaSyncTimeline {
+                flags: ffi::SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE,
+                padding: 0,
+                acquire_point: 41,
+                release_point: 42,
+            },
+        )
+    };
+    assert!(wrote);
+    assert_eq!(
+        timeline.flags,
+        ffi::SPA_META_SYNC_TIMELINE_UNSCHEDULED_RELEASE
+    );
+    assert_eq!(timeline.acquire_point, 41);
+    assert_eq!(timeline.release_point, 42);
+}

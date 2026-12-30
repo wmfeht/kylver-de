@@ -2,7 +2,6 @@
 
 use super::{AsyncCaptureCompletion, CaptureManager, KylverState};
 use kylver_protocol::ipc::CaptureEventPayload;
-use std::sync::atomic::Ordering;
 use tracing::{debug, warn};
 
 impl CaptureManager {
@@ -24,6 +23,8 @@ impl CaptureManager {
                 events.push(event);
             }
         }
+        let (_, ipc_events, _) = self.poll_recorder_ipc(None, None, None);
+        events.extend(ipc_events);
         events
     }
 
@@ -51,20 +52,30 @@ impl CaptureManager {
                     annotate,
                 })
             }
-            AsyncCaptureCompletion::RecordingFinished {
+            AsyncCaptureCompletion::RecordingStopped {
                 path,
                 duration_ms,
                 frames,
                 width,
                 height,
-                encoder,
-                is_hdr10,
-                error,
-            } => self.finish_recording_completion(
-                (path, encoder, is_hdr10),
-                (duration_ms, frames, width, height),
-                error,
-            ),
+            } => {
+                self.last_recording_path = Some(path.clone());
+                debug!(
+                    path = %path,
+                    duration_ms,
+                    frames,
+                    width,
+                    height,
+                    "screen recording stopped"
+                );
+                Some(CaptureEventPayload::RecordingStopped {
+                    path,
+                    duration_ms,
+                    frames,
+                    width,
+                    height,
+                })
+            }
             AsyncCaptureCompletion::Error { message } => {
                 warn!(error = %message, "capture worker error");
                 Some(CaptureEventPayload::Error { message })
@@ -72,66 +83,13 @@ impl CaptureManager {
         }
     }
 
-    fn finish_recording_completion(
-        &mut self,
-        (path, encoder, is_hdr10): (String, String, bool),
-        (duration_ms, frames, width, height): (u64, u64, u32, u32),
-        error: Option<String>,
-    ) -> Option<CaptureEventPayload> {
-        let Some(err) = error else {
-            self.last_recording_path = Some(path.clone());
-            debug!(
-                path = %path,
-                duration_ms,
-                frames,
-                width,
-                height,
-                "ffmpeg recording file finalized"
-            );
-            return None;
-        };
-        let message = if super::recording::ffmpeg::is_vaapi_encoder(&encoder) {
-            self.clear_failed_vaapi_encoder_cache(&encoder, is_hdr10);
-            let fallback = super::recording::ffmpeg::software_fallback_for_encoder(is_hdr10);
-            warn!(
-                path = %path,
-                failed_encoder = %encoder,
-                fallback,
-                error = %err,
-                "VAAPI screen recording failed at runtime; disabled VAAPI for this GPU so next recording falls back to software encoder"
-            );
-            format!("{err} (will fall back to {fallback} on next recording)")
-        } else {
-            warn!(path = %path, error = %err, "ffmpeg screen recording exited with error");
-            err
-        };
-        Some(CaptureEventPayload::Error { message })
-    }
-
     fn drain_raw_completions(&mut self) -> Vec<AsyncCaptureCompletion> {
-        // Check if active recording process exited prematurely.
-        if self
-            .active_recording
-            .as_ref()
-            .is_some_and(|rec| !rec.alive.load(Ordering::Relaxed))
-        {
-            self.join_recording();
-        }
-
+        self.poll_recorder_probe();
         let mut drained = Vec::new();
         while let Ok(msg) = self.async_rx.try_recv() {
             drained.push(msg);
         }
         drained
-    }
-
-    fn join_recording(&mut self) {
-        if let Some(mut rec) = self.active_recording.take() {
-            drop(rec.frame_tx.take());
-            if let Some(worker) = rec.worker.take() {
-                let _ = worker.join();
-            }
-        }
     }
 }
 
@@ -149,13 +107,15 @@ impl KylverState {
                 events.push(event);
             }
         }
+        let (_, ipc_events, _) = self.capture.poll_recorder_ipc(None, None, None);
+        events.extend(ipc_events);
         events
     }
 }
 
 impl Drop for CaptureManager {
     fn drop(&mut self) {
-        self.join_recording();
+        self.retire_active_recording_on_drop();
     }
 }
 

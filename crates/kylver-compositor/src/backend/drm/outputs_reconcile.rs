@@ -54,7 +54,7 @@ use super::{
         edid_hdr_luminance_summary, mode_refresh_mhz, non_empty_str,
         resolve_connector_mode_and_scale,
     },
-    output_changes::reset_slot_buffers_after_modeset,
+    output_changes::{ModesetFramePolicy, reset_slot_buffers_after_modeset},
     outputs_attach::{initialize_new_connectors, promote_overflow_connectors},
     outputs_multi_gpu::disambiguate_all_connected_output_names,
     planes::probe_plane_fb_damage_clips_prop,
@@ -477,6 +477,7 @@ fn assemble_drm_output_slot(
         async_flip_idle_cb: DrmAsyncFlipIdleCbState::default(),
         last_direct_scanout_format: None,
         rejected_async_flip_formats: HashSet::new(),
+        rejected_capture_tap_formats: HashSet::new(),
         scanout_stats: DirectScanoutStats::new(),
         direct_scanout_hits: 0,
         shader_ctm: None,
@@ -704,10 +705,14 @@ pub(super) fn teardown_detached_slot_after_escape_failure(
     }
     rt.dpms.unregister_output(&slot.name);
     rt.crtc_to_output.remove(&(slot.gpu_node, slot.crtc));
-    let _ = rt
-        .scene
-        .compositor
-        .evict_cached_backdrops_for_output(output_id.0);
+    rt.scene.evict_output_backdrops(output_id.0);
+    rt.scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
+    rt.scene.evict_output_hdr_lut(output_id.0);
+    super::runtime::retire_slot_presented_frames(
+        &mut slot,
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     drop(slot);
     flush_overlay_frame_dones(&rt.state, overlay_dones);
     rt.state.clear_output_vblank(output_id);
@@ -1014,7 +1019,7 @@ fn apply_slot_mode_and_vrr_refresh(
             slot,
             disc,
             saved.as_ref(),
-            &mut rt.scene.compositor,
+            &mut rt.scene,
             (was_hdr, next_hdr),
         );
         if was_hdr && !next_hdr {
@@ -1025,7 +1030,7 @@ fn apply_slot_mode_and_vrr_refresh(
                 slot,
                 gpu.gbm.as_ref(),
                 (&vulkan_modifiers, supports_dmabuf_export),
-                &mut rt.scene.compositor,
+                &mut rt.scene,
                 switched_mode.is_none(),
                 &mut drop_dones,
             );
@@ -1077,7 +1082,7 @@ fn downgrade_slot_hdr_to_sdr(
     slot: &mut DrmOutputSlot,
     gbm: Option<&GbmDevice<DrmDeviceFd>>,
     vulkan: (&[kylver_gpu::DrmFormatModifier], bool),
-    compositor: &mut kylver_gpu::SceneCompositor,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     needs_buffer_reset: bool,
     overlay_dones: &mut Vec<(PanelId, u32, u32)>,
 ) {
@@ -1087,7 +1092,7 @@ fn downgrade_slot_hdr_to_sdr(
     }
     slot.deferred_hdr_mode_sync = None;
     slot.sync_sdr_pending_mode = Some(slot.current_mode);
-    slot.hdr_scene_target = None;
+    scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
     slot.hdr_needs_modeset_commit = true;
     let _ = rebuild_slot_swapchain_for_polarity(
         slot,
@@ -1097,7 +1102,13 @@ fn downgrade_slot_hdr_to_sdr(
         false,
     );
     if needs_buffer_reset {
-        reset_slot_buffers_after_modeset(slot, slot.physical_size, compositor, overlay_dones, true);
+        reset_slot_buffers_after_modeset(
+            slot,
+            slot.physical_size,
+            scene,
+            overlay_dones,
+            ModesetFramePolicy::PreserveInFlightVBlank,
+        );
     }
     slot.needs_redraw = slot.is_active();
 }
@@ -1106,7 +1117,7 @@ fn refresh_slot_mode_if_invalidated(
     slot: &mut DrmOutputSlot,
     disc: &DiscoveredConnector,
     saved: Option<&crate::monitors::SavedMonitorConfig>,
-    compositor: &mut kylver_gpu::SceneCompositor,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     hdr_transition: (bool, bool),
 ) -> (Option<Mode>, Vec<(PanelId, u32, u32)>) {
     if !slot.enabled || slot.available_modes.contains(&slot.current_mode) {
@@ -1114,13 +1125,8 @@ fn refresh_slot_mode_if_invalidated(
     }
     let (replacement, _, _) = resolve_connector_mode_and_scale(disc, saved);
     let mut overlay_dones = Vec::new();
-    if !apply_replacement_mode_to_slot(
-        slot,
-        replacement,
-        compositor,
-        hdr_transition,
-        &mut overlay_dones,
-    ) {
+    if !apply_replacement_mode_to_slot(slot, replacement, scene, hdr_transition, &mut overlay_dones)
+    {
         return (None, Vec::new());
     }
     (Some(replacement), overlay_dones)
@@ -1129,7 +1135,7 @@ fn refresh_slot_mode_if_invalidated(
 fn apply_replacement_mode_to_slot(
     slot: &mut DrmOutputSlot,
     replacement: Mode,
-    compositor: &mut kylver_gpu::SceneCompositor,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     hdr_transition: (bool, bool),
     overlay_dones: &mut Vec<(PanelId, u32, u32)>,
 ) -> bool {
@@ -1174,9 +1180,9 @@ fn apply_replacement_mode_to_slot(
     reset_slot_buffers_after_modeset(
         slot,
         Size::new(i32::from(w), i32::from(h)),
-        compositor,
+        scene,
         overlay_dones,
-        true,
+        ModesetFramePolicy::PreserveInFlightVBlank,
     );
     slot.last_frame_direct_scanout = false;
     slot.clear_async_flip_state();
@@ -1314,6 +1320,11 @@ fn demote_disabled_slot_to_overflow(
     }
     rt.dpms.unregister_output(&slot.name);
     rt.crtc_to_output.remove(&(gpu_node, slot.crtc));
+    super::runtime::retire_slot_presented_frames(
+        &mut slot,
+        &rt.loop_handle,
+        &mut rt.pending_release_syncs,
+    );
     drop(slot);
     flush_overlay_frame_dones(&rt.state, overlay_dones);
     rt.state.set_output_gamma_size(slot_id, 0);
@@ -1380,21 +1391,21 @@ fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
             );
             slot.scanout_swapchain.clear();
             slot.backdrop_blur.invalidate();
-            let _ = rt
-                .scene
-                .compositor
-                .evict_cached_backdrops_for_output(slot_id.0);
+            rt.scene.evict_output_backdrops(slot_id.0);
         }
         if !next_hdr {
-            slot.hdr_scene_target = None;
+            rt.scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
         }
         slot.hdr_enabled = next_hdr;
         slot.hdr_needs_modeset_commit = next_hdr;
         rescued_hdr = next_hdr;
 
         slot.hw_cursor.reinitialize();
-        slot.current_frame = None;
-        slot.pending_frame = None;
+        super::runtime::retire_slot_presented_frames(
+            slot,
+            &rt.loop_handle,
+            &mut rt.pending_release_syncs,
+        );
         slot.vblank_pending = false;
         slot.scheduler.reset_vblank_phase();
         slot.vrr.reset_committed_state();
@@ -1402,6 +1413,7 @@ fn rescue_disabled_slot_in_place(rt: &mut DrmRuntime, slot_id: OutputId) {
         slot.clear_async_flip_state();
         slot.last_direct_scanout_format = None;
         slot.rejected_async_flip_formats.clear();
+        slot.rejected_capture_tap_formats.clear();
         slot.primary_plane_has_damage_clips = false;
         slot.damage_tracker.invalidate_full();
         slot.busy_retry_at = None;

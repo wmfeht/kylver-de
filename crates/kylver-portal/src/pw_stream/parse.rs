@@ -31,6 +31,7 @@ struct FormatFields {
     format_raw: Option<u32>,
     size: Option<Rectangle>,
     framerate: Fraction,
+    max_framerate: Fraction,
     modifiers: Vec<u64>,
     prop_dont_fixate: bool,
 }
@@ -52,12 +53,18 @@ impl FormatFields {
         } else {
             Fraction { num: 0, denom: 1 }
         };
+        let max_framerate = if parsed_by_spa && info.max_framerate().denom > 0 {
+            info.max_framerate()
+        } else {
+            Fraction { num: 0, denom: 1 }
+        };
         Self {
             media_type: None,
             media_subtype: None,
             format_raw,
             size,
             framerate,
+            max_framerate,
             modifiers: Vec::new(),
             prop_dont_fixate: false,
         }
@@ -65,8 +72,8 @@ impl FormatFields {
 
     fn apply(&mut self, prop: &Property) {
         match (FormatProperties(prop.key), &prop.value) {
-            (FormatProperties::MediaType, Value::Id(id)) => self.media_type = Some(id.0),
-            (FormatProperties::MediaSubtype, Value::Id(id)) => self.media_subtype = Some(id.0),
+            (FormatProperties::MediaType, value) => self.media_type = extract_id_value(value),
+            (FormatProperties::MediaSubtype, value) => self.media_subtype = extract_id_value(value),
             (FormatProperties::VideoFormat, value) if self.format_raw.is_none() => {
                 self.format_raw = extract_id_value(value)
             }
@@ -76,6 +83,11 @@ impl FormatFields {
             (FormatProperties::VideoFramerate, value) => {
                 if let Some(fr) = extract_fraction_value(value) {
                     self.framerate = fr;
+                }
+            }
+            (FormatProperties::VideoMaxFramerate, value) => {
+                if let Some(fr) = extract_fraction_value(value) {
+                    self.max_framerate = fr;
                 }
             }
             (FormatProperties::VideoModifier, value) => {
@@ -102,6 +114,7 @@ impl FormatFields {
             format_raw,
             size,
             framerate,
+            max_framerate,
             mut modifiers,
             prop_dont_fixate,
         } = self;
@@ -142,6 +155,8 @@ impl FormatFields {
             height: rect.height,
             framerate_num: framerate.num,
             framerate_denom: framerate.denom,
+            max_framerate_num: max_framerate.num,
+            max_framerate_denom: max_framerate.denom,
             modifier,
             modifiers,
             modifier_fixation_required,
@@ -217,5 +232,141 @@ fn extract_fraction_value(value: &Value) -> Option<Fraction> {
         Value::Fraction(f) => Some(*f),
         Value::Choice(ChoiceValue::Fraction(Choice(_, choice))) => Some(choice_default(choice)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choice_id(raw: u32) -> Value {
+        Value::Choice(ChoiceValue::Id(Choice(
+            ChoiceFlags::empty(),
+            ChoiceEnum::None(Id(raw)),
+        )))
+    }
+
+    fn build_filtered_choice_none_format_pod() -> Vec<u8> {
+        let dont_fixate = PropertyFlags::from_bits_retain(spa_sys::SPA_POD_PROP_FLAG_DONT_FIXATE);
+        let obj = Object {
+            type_: SpaTypes::ObjectParamFormat.as_raw(),
+            id: ParamType::Format.as_raw(),
+            properties: vec![
+                Property::new(
+                    FormatProperties::MediaType.as_raw(),
+                    choice_id(MediaType::Video.as_raw()),
+                ),
+                Property::new(
+                    FormatProperties::MediaSubtype.as_raw(),
+                    choice_id(MediaSubtype::Raw.as_raw()),
+                ),
+                Property::new(
+                    FormatProperties::VideoFormat.as_raw(),
+                    choice_id(VideoFormat::BGRA.as_raw()),
+                ),
+                Property {
+                    key: FormatProperties::VideoModifier.as_raw(),
+                    flags: PropertyFlags::MANDATORY | dont_fixate,
+                    value: Value::Choice(ChoiceValue::Long(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Enum {
+                            default: 0,
+                            alternatives: vec![0, 0x0300_0000_0060_6014],
+                        },
+                    ))),
+                },
+                Property::new(
+                    FormatProperties::VideoSize.as_raw(),
+                    Value::Choice(ChoiceValue::Rectangle(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::None(Rectangle {
+                            width: 3840,
+                            height: 2160,
+                        }),
+                    ))),
+                ),
+                Property::new(
+                    FormatProperties::VideoMaxFramerate.as_raw(),
+                    Value::Choice(ChoiceValue::Fraction(Choice(
+                        ChoiceFlags::empty(),
+                        ChoiceEnum::Range {
+                            default: Fraction { num: 60, denom: 1 },
+                            min: Fraction { num: 1, denom: 1 },
+                            max: Fraction { num: 60, denom: 1 },
+                        },
+                    ))),
+                ),
+            ],
+        };
+        serialize_pod_object(&obj).expect("serialize filtered pod")
+    }
+
+    #[test]
+    fn parses_filtered_choice_none_media_type_and_subtype() {
+        let bytes = build_filtered_choice_none_format_pod();
+        let parsed = parse_video_format_pod(Pod::from_bytes(&bytes).expect("pod"))
+            .expect("parse filtered SPA_PARAM_Format pod");
+        assert_eq!(
+            parsed,
+            ParsedVideoFormat {
+                format: PixelFormat::Argb8888,
+                width: 3840,
+                height: 2160,
+                framerate_num: 0,
+                framerate_denom: 1,
+                max_framerate_num: 60,
+                max_framerate_denom: 1,
+                modifier: Some(0),
+                modifiers: vec![0, 0x0300_0000_0060_6014],
+                modifier_fixation_required: true,
+            }
+        );
+        assert_eq!(
+            parsed.min_frame_interval(144),
+            Some(Duration::from_nanos(16_666_666))
+        );
+    }
+
+    #[test]
+    fn min_frame_interval_prefers_fixed_framerate_then_max_framerate_then_fallback() {
+        let base = ParsedVideoFormat {
+            format: PixelFormat::Argb8888,
+            width: 3840,
+            height: 2160,
+            framerate_num: 30,
+            framerate_denom: 1,
+            max_framerate_num: 60,
+            max_framerate_denom: 1,
+            modifier: None,
+            modifiers: Vec::new(),
+            modifier_fixation_required: false,
+        };
+        assert_eq!(
+            base.min_frame_interval(144),
+            Some(Duration::from_nanos(33_333_333))
+        );
+
+        let variable = ParsedVideoFormat {
+            framerate_num: 0,
+            framerate_denom: 1,
+            ..base.clone()
+        };
+        assert_eq!(
+            variable.min_frame_interval(144),
+            Some(Duration::from_nanos(16_666_666))
+        );
+
+        let uncapped = ParsedVideoFormat {
+            framerate_num: 0,
+            framerate_denom: 1,
+            max_framerate_num: 0,
+            max_framerate_denom: 1,
+            ..base
+        };
+        assert_eq!(
+            uncapped.min_frame_interval(144),
+            Some(Duration::from_nanos(6_944_444))
+        );
+        assert_eq!(uncapped.min_frame_interval(0), None);
     }
 }

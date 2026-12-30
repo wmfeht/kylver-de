@@ -13,10 +13,13 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+drm-fourcc.workspace = true
 futures-util.workspace = true
+gbm.workspace = true
 image.workspace = true
 kylver-protocol = { workspace = true, features = ["client"] }
 kylver-tokens.workspace = true
+libc.workspace = true
 pipewire.workspace = true
 rustix = { workspace = true, features = ["event"] }
 serde.workspace = true

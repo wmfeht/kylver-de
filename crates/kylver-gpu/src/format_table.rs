@@ -25,6 +25,173 @@ pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 
 pub const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 
+pub const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+
+pub const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
+
+pub const PLANAR_LINEAR_PITCH_ALIGN: u32 = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum P010StorageKind {
+    Uint16,
+    Unorm16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlanarCaptureFormatInfo {
+    pub fourcc: u32,
+    pub vk_format: vk::Format,
+    pub plane0_view_format: vk::Format,
+    pub plane1_view_format: vk::Format,
+    pub plane_count: u8,
+    pub luma_bytes_per_sample: u8,
+    pub p010_storage_kind: Option<P010StorageKind>,
+}
+
+impl PlanarCaptureFormatInfo {
+    #[must_use]
+    pub const fn fourcc_bytes(&self) -> [u8; 4] {
+        self.fourcc.to_le_bytes()
+    }
+
+    #[must_use]
+    pub const fn is_hdr(&self) -> bool {
+        self.fourcc == DRM_FORMAT_P010
+    }
+
+    #[must_use]
+    pub const fn format_list(&self) -> [vk::Format; 2] {
+        [self.plane0_view_format, self.plane1_view_format]
+    }
+}
+
+pub const NV12_CAPTURE_FORMAT_INFO: PlanarCaptureFormatInfo = PlanarCaptureFormatInfo {
+    fourcc: DRM_FORMAT_NV12,
+    vk_format: vk::Format::G8_B8R8_2PLANE_420_UNORM,
+    plane0_view_format: vk::Format::R8_UNORM,
+    plane1_view_format: vk::Format::R8G8_UNORM,
+    plane_count: 2,
+    luma_bytes_per_sample: 1,
+    p010_storage_kind: None,
+};
+
+pub const P010_UINT_CAPTURE_FORMAT_INFO: PlanarCaptureFormatInfo = PlanarCaptureFormatInfo {
+    fourcc: DRM_FORMAT_P010,
+    vk_format: vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+    plane0_view_format: vk::Format::R16_UINT,
+    plane1_view_format: vk::Format::R16G16_UINT,
+    plane_count: 2,
+    luma_bytes_per_sample: 2,
+    p010_storage_kind: Some(P010StorageKind::Uint16),
+};
+
+pub const P010_UNORM_CAPTURE_FORMAT_INFO: PlanarCaptureFormatInfo = PlanarCaptureFormatInfo {
+    fourcc: DRM_FORMAT_P010,
+    vk_format: vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+    plane0_view_format: vk::Format::R16_UNORM,
+    plane1_view_format: vk::Format::R16G16_UNORM,
+    plane_count: 2,
+    luma_bytes_per_sample: 2,
+    p010_storage_kind: Some(P010StorageKind::Unorm16),
+};
+
+#[must_use]
+pub const fn is_planar_capture_fourcc(fourcc: u32) -> bool {
+    matches!(fourcc, DRM_FORMAT_NV12 | DRM_FORMAT_P010)
+}
+
+#[must_use]
+pub const fn fourcc_to_planar_capture_format(
+    fourcc: u32,
+    p010_kind: P010StorageKind,
+) -> Option<PlanarCaptureFormatInfo> {
+    match fourcc {
+        DRM_FORMAT_NV12 => Some(NV12_CAPTURE_FORMAT_INFO),
+        DRM_FORMAT_P010 => match p010_kind {
+            P010StorageKind::Uint16 => Some(P010_UINT_CAPTURE_FORMAT_INFO),
+            P010StorageKind::Unorm16 => Some(P010_UNORM_CAPTURE_FORMAT_INFO),
+        },
+        _ => None,
+    }
+}
+
+#[must_use]
+pub const fn planar_capture_plane_dimensions(width: u32, height: u32) -> ((u32, u32), (u32, u32)) {
+    ((width, height), (width.div_ceil(2), height.div_ceil(2)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlanarPlaneLayout {
+    pub offset: u64,
+    pub stride: u32,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PlanarBufferLayout {
+    pub plane0: PlanarPlaneLayout,
+    pub plane1: PlanarPlaneLayout,
+    pub total_size: u64,
+}
+
+pub const fn align_up_u32(value: u32, align: u32) -> Option<u32> {
+    if align == 0 {
+        return None;
+    }
+    let rem = value % align;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(align - rem)
+    }
+}
+
+pub fn compute_aliased_linear_planar_layout(
+    width: u32,
+    height: u32,
+    luma_bytes_per_sample: u8,
+) -> Result<PlanarBufferLayout, crate::error::GpuError> {
+    if width == 0
+        || height == 0
+        || !width.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+        || !matches!(luma_bytes_per_sample, 1 | 2)
+    {
+        return Err(crate::error::GpuError::InvalidDimensions { width, height });
+    }
+    let bpp = u32::from(luma_bytes_per_sample);
+    let (_, (chroma_w, chroma_h)) = planar_capture_plane_dimensions(width, height);
+    let overflow =
+        || crate::error::GpuError::DmabufImport("planar layout size overflow".to_owned());
+    let plane0_row = width.checked_mul(bpp).ok_or_else(overflow)?;
+    let plane0_stride = align_up_u32(plane0_row, PLANAR_LINEAR_PITCH_ALIGN).ok_or_else(overflow)?;
+    let plane1_row = chroma_w
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(bpp))
+        .ok_or_else(overflow)?;
+    let plane1_stride = align_up_u32(plane1_row, PLANAR_LINEAR_PITCH_ALIGN).ok_or_else(overflow)?;
+    let plane0_size = u64::from(plane0_stride)
+        .checked_mul(u64::from(height))
+        .ok_or_else(overflow)?;
+    let plane1_size = u64::from(plane1_stride)
+        .checked_mul(u64::from(chroma_h))
+        .ok_or_else(overflow)?;
+    let total_size = plane0_size.checked_add(plane1_size).ok_or_else(overflow)?;
+    Ok(PlanarBufferLayout {
+        plane0: PlanarPlaneLayout {
+            offset: 0,
+            stride: plane0_stride,
+            size: plane0_size,
+        },
+        plane1: PlanarPlaneLayout {
+            offset: plane0_size,
+            stride: plane1_stride,
+            size: plane1_size,
+        },
+        total_size,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientFormatInfo {
     pub fourcc: u32,

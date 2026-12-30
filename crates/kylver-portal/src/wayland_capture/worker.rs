@@ -3,6 +3,7 @@
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     io::{Errno, read as rustix_read, write as rustix_write},
+    process::{getpriority_process, setpriority_process},
 };
 use std::io;
 #[cfg(test)]
@@ -118,8 +119,29 @@ pub(super) struct Worker {
     pub(super) cmd_rx: mpsc::UnboundedReceiver<WorkerCommand>,
 }
 
+const CAPTURE_WORKER_NICE_LEVEL: i32 = 5;
+
+fn lower_worker_thread_nice(target_nice: i32) -> Result<i32, Errno> {
+    let clamped = target_nice.clamp(0, 19);
+    if let Ok(current) = getpriority_process(None)
+        && current >= clamped
+    {
+        return Ok(current);
+    }
+    // On Linux, PRIO_PROCESS with pid 0 adjusts only the calling worker thread.
+    setpriority_process(None, clamped)?;
+    Ok(clamped)
+}
+
 impl Worker {
     pub(super) fn run(mut self, conn: &Connection, catalog: Arc<RwLock<CaptureCatalog>>) {
+        if let Err(err) = lower_worker_thread_nice(CAPTURE_WORKER_NICE_LEVEL) {
+            debug!(
+                target_nice = CAPTURE_WORKER_NICE_LEVEL,
+                error = %err,
+                "failed to lower capture worker thread nice level; continuing at default priority"
+            );
+        }
         let mut event_queue: EventQueue<CaptureClientState> = conn.new_event_queue();
         let qh = event_queue.handle();
         let mut state = CaptureClientState::new(catalog);
@@ -298,4 +320,35 @@ fn read_pending(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lower_worker_thread_nice_never_panics_and_is_idempotent() {
+        let result = std::thread::spawn(|| {
+            let first = lower_worker_thread_nice(CAPTURE_WORKER_NICE_LEVEL);
+            let second = lower_worker_thread_nice(CAPTURE_WORKER_NICE_LEVEL);
+            (first, second)
+        })
+        .join()
+        .expect("worker nice test thread panicked");
+
+        if let (Ok(first), Ok(second)) = result {
+            assert!(first >= CAPTURE_WORKER_NICE_LEVEL);
+            assert_eq!(second, first);
+        }
+    }
+
+    #[test]
+    fn lower_worker_thread_nice_clamps_negative_target_to_zero() {
+        let result = std::thread::spawn(|| lower_worker_thread_nice(-5))
+            .join()
+            .expect("worker nice clamp test thread panicked");
+        if let Ok(applied) = result {
+            assert!(applied >= 0);
+        }
+    }
 }

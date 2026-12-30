@@ -1,14 +1,43 @@
 // SPDX-License-Identifier: MIT
 
-use super::{CaptureTargetAccessMode, ImportedCaptureTarget, VulkanHostContext, vk};
+use super::{ImportedCaptureTarget, VulkanHostContext, vk};
 use crate::wgpu;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureTargetContents {
+    Discard,
+    Preserve,
+}
+
+impl CaptureTargetContents {
+    const fn old_layout(self) -> vk::ImageLayout {
+        match self {
+            Self::Discard => vk::ImageLayout::UNDEFINED,
+            Self::Preserve => vk::ImageLayout::GENERAL,
+        }
+    }
+}
 
 pub fn capture_dst_acquire_barrier(
     image: vk::Image,
     queue_family_index: u32,
     for_copy_dst: bool,
 ) -> vk::ImageMemoryBarrier<'static> {
-    CaptureBarrier::foreign(queue_family_index, for_copy_dst).acquire(image)
+    capture_dst_acquire_barrier_with_contents(
+        image,
+        queue_family_index,
+        for_copy_dst,
+        CaptureTargetContents::Discard,
+    )
+}
+
+pub fn capture_dst_acquire_barrier_with_contents(
+    image: vk::Image,
+    queue_family_index: u32,
+    for_copy_dst: bool,
+    contents: CaptureTargetContents,
+) -> vk::ImageMemoryBarrier<'static> {
+    CaptureBarrier::foreign(queue_family_index, for_copy_dst, contents).acquire(image)
 }
 
 pub fn capture_dst_release_barrier(
@@ -16,34 +45,49 @@ pub fn capture_dst_release_barrier(
     queue_family_index: u32,
     from_copy_dst: bool,
 ) -> vk::ImageMemoryBarrier<'static> {
-    CaptureBarrier::foreign(queue_family_index, from_copy_dst).release(image)
+    CaptureBarrier::foreign(
+        queue_family_index,
+        from_copy_dst,
+        CaptureTargetContents::Discard,
+    )
+    .release(image)
 }
 
 struct CaptureBarrier {
     external: u32,
     local: u32,
-    access: vk::AccessFlags,
+    acquire_access: vk::AccessFlags,
+    release_access: vk::AccessFlags,
     layout: vk::ImageLayout,
+    old_layout: vk::ImageLayout,
 }
 
 impl CaptureBarrier {
-    fn foreign(local: u32, copy_dst: bool) -> Self {
-        Self::new(vk::QUEUE_FAMILY_FOREIGN_EXT, local, copy_dst)
+    fn foreign(local: u32, copy_dst: bool, contents: CaptureTargetContents) -> Self {
+        Self::new(vk::QUEUE_FAMILY_FOREIGN_EXT, local, copy_dst, contents)
     }
 
-    fn new(external: u32, local: u32, for_copy_dst: bool) -> Self {
+    fn new(external: u32, local: u32, for_copy_dst: bool, contents: CaptureTargetContents) -> Self {
         let local = if external == vk::QUEUE_FAMILY_IGNORED {
             external
         } else {
             local
         };
-        let (access, layout) = if for_copy_dst {
+        let (acquire_access, release_access, layout) = if for_copy_dst {
             (
+                vk::AccessFlags::TRANSFER_WRITE,
                 vk::AccessFlags::TRANSFER_WRITE,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             )
         } else {
+            let acq = match contents {
+                CaptureTargetContents::Discard => vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                CaptureTargetContents::Preserve => {
+                    vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                }
+            };
             (
+                acq,
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
             )
@@ -51,8 +95,10 @@ impl CaptureBarrier {
         Self {
             external,
             local,
-            access,
+            acquire_access,
+            release_access,
             layout,
+            old_layout: contents.old_layout(),
         }
     }
 
@@ -71,8 +117,8 @@ impl CaptureBarrier {
     fn acquire(&self, image: vk::Image) -> vk::ImageMemoryBarrier<'static> {
         Self::base(image)
             .src_access_mask(vk::AccessFlags::empty())
-            .dst_access_mask(self.access)
-            .old_layout(vk::ImageLayout::UNDEFINED)
+            .dst_access_mask(self.acquire_access)
+            .old_layout(self.old_layout)
             .new_layout(self.layout)
             .src_queue_family_index(self.external)
             .dst_queue_family_index(self.local)
@@ -80,7 +126,7 @@ impl CaptureBarrier {
 
     fn release(&self, image: vk::Image) -> vk::ImageMemoryBarrier<'static> {
         Self::base(image)
-            .src_access_mask(self.access)
+            .src_access_mask(self.release_access)
             .dst_access_mask(vk::AccessFlags::empty())
             .old_layout(self.layout)
             .new_layout(vk::ImageLayout::GENERAL)
@@ -94,8 +140,17 @@ pub(crate) fn record_capture_target_acquire(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
     target: &ImportedCaptureTarget,
+    for_copy_dst: bool,
+    contents: CaptureTargetContents,
 ) -> bool {
-    record_capture_barrier(ctx, encoder, target, Transfer::Acquire)
+    record_capture_barrier(
+        ctx,
+        encoder,
+        target,
+        for_copy_dst,
+        contents,
+        Transfer::Acquire,
+    )
 }
 
 #[must_use]
@@ -103,8 +158,17 @@ pub(crate) fn record_capture_target_release(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
     target: &ImportedCaptureTarget,
+    for_copy_dst: bool,
+    contents: CaptureTargetContents,
 ) -> bool {
-    record_capture_barrier(ctx, encoder, target, Transfer::Release)
+    record_capture_barrier(
+        ctx,
+        encoder,
+        target,
+        for_copy_dst,
+        contents,
+        Transfer::Release,
+    )
 }
 
 enum Transfer {
@@ -120,15 +184,16 @@ fn record_capture_barrier(
     ctx: &VulkanHostContext,
     encoder: &mut wgpu::CommandEncoder,
     target: &ImportedCaptureTarget,
+    for_copy_dst: bool,
+    contents: CaptureTargetContents,
     transfer: Transfer,
 ) -> bool {
     if ctx.gpu_lost() || target.raw_image == vk::Image::null() {
         return false;
     }
-    if ctx.interop().is_none() {
+    if ctx.interop().is_none() || !target.supports_strategy(for_copy_dst) {
         return false;
     }
-    let for_copy_dst = matches!(target.access_mode, CaptureTargetAccessMode::CopyDst);
     let external_qf = crate::device::external_image::resolve_external_queue_family(ctx);
     let op = match transfer {
         Transfer::Acquire => {
@@ -139,15 +204,22 @@ fn record_capture_barrier(
                     vk::AccessFlags::TRANSFER_WRITE,
                 )
             } else {
+                let access = match contents {
+                    CaptureTargetContents::Discard => vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    CaptureTargetContents::Preserve => {
+                        vk::AccessFlags::COLOR_ATTACHMENT_READ
+                            | vk::AccessFlags::COLOR_ATTACHMENT_WRITE
+                    }
+                };
                 (
                     vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                     vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                    vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                    access,
                 )
             };
             wgpu::ExternalBarrierOp::Acquire {
                 src_queue: external_qf,
-                old_layout: vk::ImageLayout::UNDEFINED.as_raw() as u32,
+                old_layout: contents.old_layout().as_raw() as u32,
                 new_layout: new_layout.as_raw() as u32,
                 dst_stage: dst_stage.as_raw(),
                 dst_access: dst_access.as_raw(),

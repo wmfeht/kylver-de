@@ -15,10 +15,20 @@ use crate::scanout_target::ScanoutDmabufDesc;
 
 mod barriers;
 mod capture;
+mod hdr_scene;
 mod panel;
-pub use barriers::{capture_dst_acquire_barrier, capture_dst_release_barrier};
+mod recording_ring;
+pub use barriers::{
+    CaptureTargetContents, capture_dst_acquire_barrier, capture_dst_acquire_barrier_with_contents,
+    capture_dst_release_barrier,
+};
 pub(crate) use barriers::{record_capture_target_acquire, record_capture_target_release};
 pub(crate) use capture::import_capture_dmabuf_target;
+pub use hdr_scene::{
+    ExportedHdrSceneSlot, HDR_SCENE_SLOT_FORMAT, encode_hdr_scene_acquire,
+    encode_hdr_scene_release, record_hdr_scene_acquire, record_hdr_scene_release,
+};
+pub use recording_ring::{PackedRecordingRingPool, PackedRecordingRingSlot};
 pub const DRM_FORMAT_ABGR8888: u32 = u32::from_le_bytes(*b"AB24");
 
 pub const DRM_FORMAT_ARGB8888: u32 = u32::from_le_bytes(*b"AR24");
@@ -346,20 +356,17 @@ pub fn validate_capture_modifier_props(
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CaptureTargetAccessMode {
-    CopyDst,
-    RenderAttachment,
-}
-
 pub(crate) struct ImportedCaptureTarget {
     // Field order is load-bearing: `view` MUST drop before `texture`.
     view: wgpu::TextureView,
     texture: wgpu::Texture,
     raw_image: vk::Image,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    modifier: u64,
     supports_copy_dst: bool,
     supports_render_attachment: bool,
-    access_mode: CaptureTargetAccessMode,
 }
 
 impl ImportedCaptureTarget {
@@ -374,6 +381,26 @@ impl ImportedCaptureTarget {
     }
 
     #[must_use]
+    pub(crate) const fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub(crate) const fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub(crate) const fn fourcc(&self) -> u32 {
+        self.fourcc
+    }
+
+    #[must_use]
+    pub(crate) const fn modifier(&self) -> u64 {
+        self.modifier
+    }
+
+    #[must_use]
     pub(crate) const fn supports_copy_dst(&self) -> bool {
         self.supports_copy_dst
     }
@@ -384,7 +411,68 @@ impl ImportedCaptureTarget {
     }
 
     #[must_use]
-    pub(crate) const fn access_mode(&self) -> CaptureTargetAccessMode {
-        self.access_mode
+    pub(crate) const fn matches_desc(&self, desc: &ScanoutDmabufDesc<'_>) -> bool {
+        self.width == desc.width
+            && self.height == desc.height
+            && self.fourcc == desc.fourcc
+            && self.modifier == desc.modifier
+    }
+
+    #[must_use]
+    pub(crate) const fn supports_strategy(&self, for_copy_dst: bool) -> bool {
+        if for_copy_dst {
+            self.supports_copy_dst
+        } else {
+            self.supports_render_attachment
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_test(
+        ctx: &VulkanHostContext,
+        (width, height): (u32, u32),
+        (fourcc, modifier): (u32, u64),
+        format: wgpu::TextureFormat,
+        (supports_copy_dst, supports_render_attachment): (bool, bool),
+    ) -> Self {
+        let mut usage = wgpu::TextureUsages::COPY_SRC;
+        let mut vk_usage = vk::ImageUsageFlags::TRANSFER_SRC;
+        if supports_copy_dst {
+            usage |= wgpu::TextureUsages::COPY_DST;
+            vk_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+        }
+        if supports_render_attachment {
+            usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
+            vk_usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        let desc = wgpu::TextureDescriptor {
+            label: Some("kylver-test-capture-target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage,
+            view_formats: &[],
+        };
+        let (texture, raw_image) =
+            crate::device::external_image::create_test_external_texture(ctx, &desc, vk_usage);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            view,
+            texture,
+            raw_image: raw_image.unwrap_or(vk::Image::null()),
+            width,
+            height,
+            fourcc,
+            modifier,
+            supports_copy_dst,
+            supports_render_attachment,
+        }
     }
 }

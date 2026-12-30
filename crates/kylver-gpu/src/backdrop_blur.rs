@@ -200,6 +200,8 @@ pub struct BackdropCacheKey {
 }
 
 impl BackdropCacheKey {
+    pub const OFFSCREEN_OUTPUT_BIT: u32 = 1_u32 << 31;
+
     #[must_use]
     pub const fn new(output_id: u32, panel_id: u64) -> Self {
         Self::with_region(output_id, panel_id, 0)
@@ -212,6 +214,11 @@ impl BackdropCacheKey {
             panel_id,
             region_index,
         }
+    }
+
+    #[must_use]
+    pub const fn base_output_id(self) -> u32 {
+        self.output_id & !Self::OFFSCREEN_OUTPUT_BIT
     }
 }
 
@@ -370,16 +377,29 @@ impl BackdropBlurPipeline {
         target_format: wgpu::TextureFormat,
         output_size: (u32, u32),
         phys_region: &BackdropBlurRegion,
-        content_fingerprint: BackdropContentFingerprint,
+        content_fingerprint: impl Into<Option<BackdropContentFingerprint>>,
     ) -> Option<CachedBackdropQuad> {
+        let fp = content_fingerprint.into();
         let sig = CachedRegionSignature::from_region(
             output_size,
             target_format,
             phys_region,
-            content_fingerprint,
+            fp.unwrap_or_default(),
             self.color_target,
         );
-        self.matching_quad(key, sig)
+        if fp.is_some() {
+            self.matching_quad(key, sig)
+        } else {
+            self.matching_quad_without_fingerprint(key, sig)
+        }
+    }
+
+    pub fn refresh_cached_backdrop_fingerprint(
+        &mut self,
+        key: BackdropCacheKey,
+        content_fingerprint: BackdropContentFingerprint,
+    ) {
+        self.refresh_panel_fingerprint(key, content_fingerprint);
     }
 
     #[expect(

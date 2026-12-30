@@ -101,9 +101,10 @@ impl SeatHandler for KylverState {
                 return;
             }
         }
-        self.set_cursor_status(image);
-        self.sync_image_copy_cursors();
-        self.needs_redraw = true;
+        if self.set_cursor_status(image) {
+            self.sync_image_copy_cursors();
+            self.needs_redraw = true;
+        }
     }
 
     fn led_state_changed(&mut self, _seat: &Seat<Self>, led_state: LedState) {
@@ -116,9 +117,10 @@ impl TabletSeatHandler for KylverState {
         if self.core.is_locked() {
             return;
         }
-        self.set_cursor_status(image);
-        self.sync_image_copy_cursors();
-        self.needs_redraw = true;
+        if self.set_cursor_status(image) {
+            self.sync_image_copy_cursors();
+            self.needs_redraw = true;
+        }
     }
 }
 

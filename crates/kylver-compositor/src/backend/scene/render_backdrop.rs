@@ -22,13 +22,64 @@ use super::{
     quads::screen_pose,
 };
 
+pub(super) const OFFSCREEN_BACKDROP_OUTPUT_BIT: u32 = BackdropCacheKey::OFFSCREEN_OUTPUT_BIT;
+
 pub(super) struct PanelLayerPlanCtx<'a> {
     pub(super) host: &'a StageBSceneHost,
     pub(super) panel_host: &'a MemfdPanelHost,
     pub(super) panel_specs: &'a [PanelDrawSpec],
     pub(super) output_id_raw: u32,
+    pub(super) cache_output_id: u32,
     pub(super) geometry: BackdropOutputGeometry,
     pub(super) deco_external_gens: &'a [(u64, u64)],
+    pub(super) dirty_backdrop_panels: Option<&'a HashSet<u64>>,
+}
+
+fn plan_panel_backdrop_region(
+    ctx: &PanelLayerPlanCtx<'_>,
+    caches: &BackdropFingerprintCaches<'_>,
+    panel_and_region: (u64, usize, &kylver_gpu::BackdropBlurRegion),
+    prior: (usize, &[SceneItem<'_>], &[PlannedPanelBackdrop]),
+) -> PlannedPanelBackdrop {
+    let (panel_id, region_idx, blur_region) = panel_and_region;
+    let (insert_before_item, prior_items, prior_backdrops) = prior;
+    let geom = &ctx.geometry;
+    let cache_key = BackdropCacheKey::with_region(ctx.cache_output_id, panel_id, region_idx as u32);
+    let phys_region = blur_region.to_physical_transformed(
+        geom.src_logical_size,
+        geom.scene_phys_size,
+        geom.scene_scale,
+        geom.scene_transform,
+    );
+    let logical_halo_rect = compute_panel_logical_halo_rect(blur_region, phys_region.blur_px, geom);
+    let target = BackdropFingerprintTarget {
+        phys_region: &phys_region,
+        logical_halo_rect,
+        prior_items,
+        prior_backdrops,
+    };
+    let fingerprint = compute_panel_backdrop_fingerprint(geom, &target, caches);
+    let lookup = |fp: Option<_>| {
+        ctx.host.backdrop_blur.lookup_cached_backdrop(
+            cache_key,
+            geom.target_format,
+            geom.scene_phys_size,
+            &phys_region,
+            fp,
+        )
+    };
+    let panel_unchanged = ctx
+        .dirty_backdrop_panels
+        .is_some_and(|dirty| !dirty.contains(&panel_id));
+    let cached_hit = lookup(Some(fingerprint)).or_else(|| panel_unchanged.then(|| lookup(None))?);
+    PlannedPanelBackdrop {
+        insert_before_item,
+        cache_key,
+        phys_region,
+        logical_output_bounds: panel_backdrop_logical_bounds(blur_region),
+        fingerprint,
+        cached_hit,
+    }
 }
 
 pub(super) fn emit_panel_layer_items(
@@ -50,7 +101,6 @@ pub(super) fn emit_panel_layer_items(
         deco_external_gens: ctx.deco_external_gens,
         deco_content_revs: &ctx.host.deco_content_revs,
     };
-    let geom = &ctx.geometry;
     for panel in ctx.panel_specs.iter().filter(|p| p.layer == layer) {
         let insert_before_item = pending_items.len();
         let panel_backdrop_start = planned_backdrops.len();
@@ -58,41 +108,17 @@ pub(super) fn emit_panel_layer_items(
             if !panel_needs_backdrop(blur_region) {
                 continue;
             }
-            let cache_key = BackdropCacheKey::with_region(
-                ctx.output_id_raw,
-                panel.panel_id.0,
-                region_idx as u32,
+            let planned = plan_panel_backdrop_region(
+                ctx,
+                &caches,
+                (panel.panel_id.0, region_idx, blur_region),
+                (
+                    insert_before_item,
+                    pending_items,
+                    &planned_backdrops[..panel_backdrop_start],
+                ),
             );
-            let phys_region = blur_region.to_physical_transformed(
-                geom.src_logical_size,
-                geom.scene_phys_size,
-                geom.scene_scale,
-                geom.scene_transform,
-            );
-            let logical_halo_rect =
-                compute_panel_logical_halo_rect(blur_region, phys_region.blur_px, geom);
-            let target = BackdropFingerprintTarget {
-                phys_region: &phys_region,
-                logical_halo_rect,
-                prior_items: pending_items,
-                prior_backdrops: &planned_backdrops[..panel_backdrop_start],
-            };
-            let fingerprint = compute_panel_backdrop_fingerprint(geom, &target, &caches);
-            let cached_hit = ctx.host.backdrop_blur.lookup_cached_backdrop(
-                cache_key,
-                geom.target_format,
-                geom.scene_phys_size,
-                &phys_region,
-                fingerprint,
-            );
-            planned_backdrops.push(PlannedPanelBackdrop {
-                insert_before_item,
-                cache_key,
-                phys_region,
-                logical_output_bounds: panel_backdrop_logical_bounds(blur_region),
-                fingerprint,
-                cached_hit,
-            });
+            planned_backdrops.push(planned);
         }
         let mut quad = SceneQuad::new(screen_pose(panel.rect, 1.0));
         quad.corner_radius_px = match panel.blur_regions.as_slice() {

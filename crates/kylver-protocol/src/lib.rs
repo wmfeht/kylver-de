@@ -3,6 +3,7 @@
 pub mod automation;
 pub mod exec;
 pub mod ipc;
+pub mod recorder;
 pub mod shm_ring;
 pub mod wayland;
 

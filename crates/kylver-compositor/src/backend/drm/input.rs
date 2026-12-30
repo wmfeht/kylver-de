@@ -28,7 +28,10 @@ use smithay::{
 use tracing::{debug, info, warn};
 
 use super::{
-    cursor_plan::{PointerMotionCommitContext, should_use_cursor_plane_only_commit},
+    cursor_plan::{
+        PointerMotionCommitContext, should_skip_non_motion_input_redraw,
+        should_use_cursor_plane_only_commit,
+    },
     cursor_sync::{
         PointerMotionTransition, apply_cursor_plane_only_pointer_motion,
         current_cursor_owner_output, pointer_obstructed_above_windows, sync_all_hw_cursors,
@@ -620,6 +623,7 @@ fn can_route_ssd_button_press(rt: &DrmRuntime, btn_state: ButtonState) -> bool {
 
 struct PreInputSnapshot {
     is_pointer_motion: bool,
+    is_client_forwarded_input: bool,
     prev_focused_window: Option<WindowId>,
     prev_focused_output: OutputId,
     prev_cursor_owner: Option<OutputId>,
@@ -635,6 +639,12 @@ fn capture_pre_input_snapshot(
         event,
         InputEvent::PointerMotion { .. } | InputEvent::PointerMotionAbsolute { .. }
     );
+    let is_client_forwarded_input = matches!(
+        event,
+        InputEvent::Keyboard { .. }
+            | InputEvent::PointerButton { .. }
+            | InputEvent::PointerAxis { .. }
+    );
     let (prev_cursor_owner, prev_owner_was_hw_active, prev_other_hw_cursor_active) =
         if is_pointer_motion {
             capture_cursor_ownership_state(rt)
@@ -643,6 +653,7 @@ fn capture_pre_input_snapshot(
         };
     PreInputSnapshot {
         is_pointer_motion,
+        is_client_forwarded_input,
         prev_focused_window: rt.state.core.focused_window(),
         prev_focused_output: rt.state.core.focused_output(),
         prev_cursor_owner,
@@ -703,9 +714,22 @@ fn dispatch_regular_drm_input(
                 prev_other_hw_cursor_active: pre.prev_other_hw_cursor_active,
             },
         );
-    } else {
+    } else if !should_skip_non_motion_input_redraw(
+        pre.is_client_forwarded_input,
+        commit_ctx,
+        has_extra_input_redraw_trigger(rt),
+    ) {
         rt.mark_all_enabled_outputs_dirty();
     }
+}
+
+fn has_extra_input_redraw_trigger(rt: &DrmRuntime) -> bool {
+    rt.state.decorations_dirty
+        || rt.state.core.is_locked()
+        || rt
+            .outputs
+            .values()
+            .any(|slot| slot.hw_cursor.has_pending_atomic_update())
 }
 
 fn should_clear_ssd_hover(rt: &DrmRuntime) -> bool {

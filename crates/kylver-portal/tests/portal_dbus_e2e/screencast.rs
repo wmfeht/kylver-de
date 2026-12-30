@@ -73,10 +73,10 @@ pub(super) async fn run(tmp: &IsolatedTempDir, bus: &PrivateDbusDaemon) {
         .await
         .expect("Session.Closed signal timeout")
         .expect("Session.Closed message");
-    let _closed_details: HashMap<String, OwnedValue> = closed_msg
-        .body()
-        .deserialize()
-        .expect("deserialize Session.Closed");
+    assert!(
+        closed_msg.body().is_empty(),
+        "org.freedesktop.impl.portal.Session.Closed must carry an empty body"
+    );
     assert_eq!(media.stopped_count.load(Ordering::SeqCst), 1);
 
     check_restore_sequence(&sc_proxy, &client_conn, &mut picker, token_1).await;

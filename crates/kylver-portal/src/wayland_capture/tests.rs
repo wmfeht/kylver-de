@@ -479,3 +479,206 @@ async fn check_half_close() {
     );
     drop(server_sock2);
 }
+
+fn read_wl_msg_until(
+    sock: &mut std::os::unix::net::UnixStream,
+    predicate: impl Fn(u32, u16, &[u8]) -> bool,
+) -> (u32, u16, Vec<u8>) {
+    loop {
+        let (obj_id, opcode, payload) = read_wl_msg(sock);
+        if predicate(obj_id, opcode, &payload) {
+            return (obj_id, opcode, payload);
+        }
+    }
+}
+
+fn read_u32_ne(bytes: &[u8], offset: usize) -> u32 {
+    let chunk = bytes[offset..offset + 4]
+        .try_into()
+        .expect("4-byte u32 slice");
+    u32::from_ne_bytes(chunk)
+}
+
+fn encode_session_constraints(session_id: u32, width: u32, height: u32) -> Vec<u8> {
+    let mut size_payload = Vec::with_capacity(8);
+    size_payload.extend_from_slice(&width.to_ne_bytes());
+    size_payload.extend_from_slice(&height.to_ne_bytes());
+    let mut out = encode_wl_msg(session_id, 0, &size_payload);
+    out.extend_from_slice(&encode_wl_msg(session_id, 1, &0_u32.to_ne_bytes()));
+    out.extend_from_slice(&encode_wl_msg(session_id, 4, &[]));
+    out
+}
+
+fn encode_frame_ready(frame_id: u32, damage: Option<(i32, i32, i32, i32)>) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some((x, y, w, h)) = damage {
+        let mut dmg = Vec::with_capacity(16);
+        dmg.extend_from_slice(&x.to_ne_bytes());
+        dmg.extend_from_slice(&y.to_ne_bytes());
+        dmg.extend_from_slice(&w.to_ne_bytes());
+        dmg.extend_from_slice(&h.to_ne_bytes());
+        out.extend_from_slice(&encode_wl_msg(frame_id, 1, &dmg));
+    }
+    out.extend_from_slice(&encode_wl_msg(frame_id, 3, &[]));
+    out
+}
+
+fn make_memfd_export(width: u32, height: u32) -> crate::pw_stream::PwBufferExport {
+    let stride = width * 4;
+    let byte_size = (stride * height) as usize;
+    let fd = rustix::fs::memfd_create("kylver-ext-test", rustix::fs::MemfdFlags::CLOEXEC)
+        .expect("memfd_create");
+    rustix::fs::ftruncate(&fd, byte_size as u64).expect("ftruncate");
+    crate::pw_stream::PwBufferExport::MemFd {
+        fd,
+        width,
+        height,
+        stride,
+        format: crate::dmabuf_pool::PixelFormat::Argb8888,
+        byte_size,
+    }
+}
+
+fn capture_frame_damage(
+    sock: &mut std::os::unix::net::UnixStream,
+    capture_session_id: u32,
+    expected_buf_id: u32,
+) -> (u32, Vec<(i32, i32, i32, i32)>) {
+    let (_, _, create_payload) =
+        read_wl_msg_until(sock, |id, op, _| id == capture_session_id && op == 0);
+    let frame_id = read_u32_ne(&create_payload, 0);
+    let mut attached = None;
+    let mut damages = Vec::new();
+    loop {
+        let (id, op, payload) = read_wl_msg(sock);
+        if id == frame_id {
+            match op {
+                1 => attached = Some(read_u32_ne(&payload, 0)),
+                2 => damages.push((
+                    read_u32_ne(&payload, 0) as i32,
+                    read_u32_ne(&payload, 4) as i32,
+                    read_u32_ne(&payload, 8) as i32,
+                    read_u32_ne(&payload, 12) as i32,
+                )),
+                3 => break,
+                _ => {}
+            }
+        }
+        assert!(
+            !(op == 0 && id != capture_session_id && payload.len() >= 20),
+            "unexpected extra wl_shm_pool.create_buffer during frame reuse"
+        );
+    }
+    assert_eq!(attached, Some(expected_buf_id));
+    (frame_id, damages)
+}
+
+#[tokio::test]
+async fn external_slot_reuses_wl_buffer_tracks_damage_and_destroys_on_unregister() {
+    use super::{CaptureSessionCommand, CaptureSessionEvent, CaptureTarget};
+    use std::{io::Write, time::Duration};
+
+    let (client, mut sock, _registry_id) = spawn_test_mock_client();
+    let (session_id, mut rx) = client
+        .start_external_session(
+            CaptureTarget::Output("DP-TEST".to_owned()),
+            CursorMode::Hidden,
+            false,
+        )
+        .expect("start_external_session");
+
+    let (_, _, sess_payload) = read_wl_msg_until(&mut sock, |_, op, p| op == 0 && p.len() == 12);
+    let wl_capture_session_id = read_u32_ne(&sess_payload, 0);
+    sock.write_all(&encode_session_constraints(wl_capture_session_id, 64, 64))
+        .expect("send constraints");
+    let ev = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("constraints timeout")
+        .expect("constraints event");
+    assert!(matches!(ev, CaptureSessionEvent::ConstraintsChanged(_)));
+
+    client
+        .send_session_command(CaptureSessionCommand::RegisterBuffer {
+            session_id,
+            pool_generation: 1,
+            slot_id: 1,
+            buffer: make_memfd_export(64, 64),
+        })
+        .expect("register slot 1");
+    let (_, _, pool_payload) = read_wl_msg_until(&mut sock, |_, op, p| op == 0 && p.len() == 8);
+    let wl_pool_id = read_u32_ne(&pool_payload, 0);
+    let (_, _, buf_payload) = read_wl_msg_until(&mut sock, |id, op, _| id == wl_pool_id && op == 0);
+    let wl_buf_id = read_u32_ne(&buf_payload, 0);
+
+    client
+        .send_session_command(CaptureSessionCommand::OfferSlot {
+            session_id,
+            pool_generation: 1,
+            slot_id: 1,
+        })
+        .expect("offer slot 1 first frame");
+    let (frame1, dmg1) = capture_frame_damage(&mut sock, wl_capture_session_id, wl_buf_id);
+    assert_eq!(dmg1, vec![(0, 0, 64, 64)]);
+    sock.write_all(&encode_frame_ready(frame1, Some((4, 5, 10, 12))))
+        .expect("ready frame 1");
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("frame1 timeout")
+            .expect("frame1 event"),
+        CaptureSessionEvent::SlotFrameReady(frame) if frame.slot_id == 1
+    ));
+
+    client
+        .send_session_command(CaptureSessionCommand::OfferSlot {
+            session_id,
+            pool_generation: 1,
+            slot_id: 1,
+        })
+        .expect("offer slot 1 second frame");
+    let (frame2, dmg2) = capture_frame_damage(&mut sock, wl_capture_session_id, wl_buf_id);
+    assert!(dmg2.is_empty());
+    sock.write_all(&encode_frame_ready(frame2, Some((0, 0, 8, 8))))
+        .expect("ready frame 2");
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("frame2 timeout")
+            .expect("frame2 event"),
+        CaptureSessionEvent::SlotFrameReady(frame) if frame.slot_id == 1
+    ));
+
+    client
+        .send_session_command(CaptureSessionCommand::Pause { session_id })
+        .expect("pause resets slot damage");
+    client
+        .send_session_command(CaptureSessionCommand::Resume { session_id })
+        .expect("resume");
+    client
+        .send_session_command(CaptureSessionCommand::OfferSlot {
+            session_id,
+            pool_generation: 1,
+            slot_id: 1,
+        })
+        .expect("offer slot 1 after pause");
+    let (frame3, dmg3) = capture_frame_damage(&mut sock, wl_capture_session_id, wl_buf_id);
+    assert_eq!(dmg3, vec![(0, 0, 64, 64)]);
+    sock.write_all(&encode_frame_ready(frame3, None))
+        .expect("ready frame 3");
+    let _ = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+
+    client
+        .send_session_command(CaptureSessionCommand::UnregisterBuffer {
+            session_id,
+            pool_generation: 1,
+            slot_id: 1,
+        })
+        .expect("unregister slot 1");
+    let (destroyed_id, _, _) = read_wl_msg_until(&mut sock, |id, op, _| id == wl_buf_id && op == 0);
+    assert_eq!(destroyed_id, wl_buf_id);
+    let (destroyed_pool, _, _) =
+        read_wl_msg_until(&mut sock, |id, op, _| id == wl_pool_id && op == 1);
+    assert_eq!(destroyed_pool, wl_pool_id);
+
+    client.shutdown();
+}
