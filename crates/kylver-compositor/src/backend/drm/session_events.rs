@@ -261,7 +261,7 @@ fn reapply_input_and_lock_on_activate(rt: &mut DrmRuntime) {
     rt.dpms.clear_wake_key_swallow();
     if should_lock_on_vt_return(rt.lock_policy.lock_on_vt_return, rt.state.core.is_locked()) {
         info!("lock_on_vt_return enabled; locking session on VT activation before presenting");
-        rt.state.dispatch(Action::LockSession);
+        let _ = rt.state.request_managed_session_lock();
     }
     let mut xkb_runtime = std::mem::take(&mut rt.state.xkb_runtime);
     let keyboard = rt.state.keyboard.clone();

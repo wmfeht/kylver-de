@@ -3,7 +3,10 @@
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use kylver_compositor::{BackendKind, CompositorConfig, FrameSchedulingMode, ShellOwnershipMode};
+use kylver_compositor::{
+    BackendKind, CompositorConfig, FrameSchedulingMode, NO_SHELL_ENV_VAR, ShellDisableReason,
+    ShellOwnershipMode, default_shell_process_config_paths, resolve_shell_enabled,
+};
 use kylver_core::Size;
 use tracing_subscriber::EnvFilter;
 
@@ -118,28 +121,61 @@ struct Cli {
 }
 
 impl Cli {
-    fn shell_ownership(&self) -> ShellOwnershipMode {
-        if self.no_shell {
-            ShellOwnershipMode::Disabled
-        } else if self.external_shell {
+    fn resolve_shell_config(
+        &self,
+        env_no_shell: Option<&str>,
+        config_paths: &[PathBuf],
+    ) -> (
+        ShellOwnershipMode,
+        ShellOwnershipMode,
+        Option<ShellDisableReason>,
+    ) {
+        let base_shell_ownership = if self.external_shell {
             ShellOwnershipMode::ExternalSystemd
         } else {
             ShellOwnershipMode::CompositorOwned
-        }
+        };
+        let (enabled, disable_reason) =
+            resolve_shell_enabled(self.no_shell, env_no_shell, config_paths);
+        let shell_ownership = if enabled {
+            base_shell_ownership
+        } else {
+            ShellOwnershipMode::Disabled
+        };
+        (base_shell_ownership, shell_ownership, disable_reason)
     }
 
     fn into_compositor_config(self) -> CompositorConfig {
         let env_primary = std::env::var("KYLVER_PRIMARY_GPU").ok();
         let env_devices = std::env::var("KYLVER_DRM_DEVICES").ok();
-        self.into_compositor_config_with_env(env_primary.as_deref(), env_devices.as_deref())
+        let env_no_shell = std::env::var(NO_SHELL_ENV_VAR).ok();
+        let config_paths = default_shell_process_config_paths();
+        self.into_compositor_config_with_inputs(
+            env_primary.as_deref(),
+            env_devices.as_deref(),
+            env_no_shell.as_deref(),
+            &config_paths,
+        )
     }
 
+    #[cfg(test)]
     fn into_compositor_config_with_env(
         self,
         env_primary_gpu: Option<&str>,
         env_drm_devices: Option<&str>,
     ) -> CompositorConfig {
-        let shell_ownership = self.shell_ownership();
+        self.into_compositor_config_with_inputs(env_primary_gpu, env_drm_devices, None, &[])
+    }
+
+    fn into_compositor_config_with_inputs(
+        self,
+        env_primary_gpu: Option<&str>,
+        env_drm_devices: Option<&str>,
+        env_no_shell: Option<&str>,
+        config_paths: &[PathBuf],
+    ) -> CompositorConfig {
+        let (base_shell_ownership, shell_ownership, shell_disable_reason) =
+            self.resolve_shell_config(env_no_shell, config_paths);
         let primary_gpu = resolve_primary_gpu_override(self.primary_gpu, env_primary_gpu);
         let (drm_devices, env_drm_devices) =
             resolve_drm_devices_override(self.drm_devices, env_drm_devices);
@@ -157,6 +193,8 @@ impl Cli {
             keybinds_path: None,
             settings_socket_path: None,
             shell_ownership,
+            base_shell_ownership,
+            shell_disable_reason,
             shell_binary: self.shell_bin,
             broker_binary: self.broker_bin,
             session_mode: self.session,
@@ -307,8 +345,86 @@ mod tests {
     fn no_shell_sets_disabled_ownership() {
         let cli = Cli::try_parse_from(["kylver", "--backend", "headless", "--no-shell"])
             .expect("parse --no-shell");
-        let cfg = cli.into_compositor_config();
+        let cfg = cli.into_compositor_config_with_inputs(None, None, None, &[]);
         assert_eq!(cfg.shell_ownership, ShellOwnershipMode::Disabled);
+        assert_eq!(
+            cfg.base_shell_ownership,
+            ShellOwnershipMode::CompositorOwned
+        );
+        assert_eq!(
+            cfg.shell_disable_reason,
+            Some(kylver_compositor::ShellDisableReason::CliFlag)
+        );
+    }
+
+    #[test]
+    fn shell_ownership_precedence_preserves_base_and_reason() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kylver-cli-prec-{unique}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let shell_toml = dir.join("shell.toml");
+        let kylver_toml = dir.join("kylver.toml");
+        let paths = [shell_toml.clone(), kylver_toml.clone()];
+
+        std::fs::write(&shell_toml, "[shell]\nenabled = false\n").expect("write shell.toml");
+        let cfg_over_ext = Cli::try_parse_from(["kylver", "--external-shell"])
+            .expect("parse")
+            .into_compositor_config_with_inputs(None, None, None, &paths);
+        assert_eq!(cfg_over_ext.shell_ownership, ShellOwnershipMode::Disabled);
+        assert_eq!(
+            cfg_over_ext.base_shell_ownership,
+            ShellOwnershipMode::ExternalSystemd
+        );
+        assert_eq!(
+            cfg_over_ext.shell_disable_reason,
+            Some(kylver_compositor::ShellDisableReason::Config)
+        );
+
+        std::fs::write(&kylver_toml, "[shell]\nenabled = true\n").expect("write kylver.toml");
+        let kylver_reenables = Cli::try_parse_from(["kylver", "--external-shell"])
+            .expect("parse")
+            .into_compositor_config_with_inputs(None, None, None, &paths);
+        assert_eq!(
+            kylver_reenables.shell_ownership,
+            ShellOwnershipMode::ExternalSystemd
+        );
+        assert_eq!(
+            kylver_reenables.base_shell_ownership,
+            ShellOwnershipMode::ExternalSystemd
+        );
+        assert_eq!(kylver_reenables.shell_disable_reason, None);
+
+        let env_wins = Cli::try_parse_from(["kylver", "--external-shell"])
+            .expect("parse")
+            .into_compositor_config_with_inputs(None, None, Some("true"), &paths);
+        assert_eq!(env_wins.shell_ownership, ShellOwnershipMode::Disabled);
+        assert_eq!(
+            env_wins.base_shell_ownership,
+            ShellOwnershipMode::ExternalSystemd
+        );
+        assert_eq!(
+            env_wins.shell_disable_reason,
+            Some(kylver_compositor::ShellDisableReason::EnvVar)
+        );
+
+        std::fs::write(&kylver_toml, "[shell]\nenabled = false\n").expect("write kylver.toml");
+        let cli_wins = Cli::try_parse_from(["kylver", "--no-shell"])
+            .expect("parse")
+            .into_compositor_config_with_inputs(None, None, Some("1"), &paths);
+        assert_eq!(cli_wins.shell_ownership, ShellOwnershipMode::Disabled);
+        assert_eq!(
+            cli_wins.base_shell_ownership,
+            ShellOwnershipMode::CompositorOwned
+        );
+        assert_eq!(
+            cli_wins.shell_disable_reason,
+            Some(kylver_compositor::ShellDisableReason::CliFlag)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

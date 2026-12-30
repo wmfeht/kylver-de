@@ -216,6 +216,11 @@ impl SupervisorTracker {
         self.status = initial_status_for_mode(self.mode);
     }
 
+    fn set_mode(&mut self, mode: ShellOwnershipMode) {
+        self.mode = mode;
+        self.reset_for_manual_restart();
+    }
+
     fn mark_shutdown(&mut self) {
         self.shutting_down = true;
         self.started_at = None;
@@ -424,6 +429,35 @@ impl ShellSupervisor {
                 Err(err)
             }
         }
+    }
+
+    pub fn set_mode(
+        &mut self,
+        mode: ShellOwnershipMode,
+        display: &DisplayHandle,
+        socket_name: &str,
+        extra_env: &[(String, String)],
+        now: Instant,
+    ) -> bool {
+        let prev = self.tracker.mode;
+        if prev == mode {
+            return false;
+        }
+        if prev == ShellOwnershipMode::CompositorOwned
+            && let Some(mut child) = self.child.take()
+        {
+            terminate_child(&mut child, FORCE_RESTART_STOP_GRACE);
+        }
+        if prev == ShellOwnershipMode::ExternalSystemd && mode == ShellOwnershipMode::Disabled {
+            info!(
+                "kylver-shell disabled via config under external-systemd ownership; run `systemctl --user disable --now kylver-shell.service` to stop and disable the unit"
+            );
+        }
+        self.tracker.set_mode(mode);
+        if mode == ShellOwnershipMode::CompositorOwned && !self.tracker.shutting_down {
+            self.start_initial(display, socket_name, extra_env, now);
+        }
+        true
     }
 
     pub fn shutdown(&mut self, grace: Duration) {
@@ -895,5 +929,184 @@ mod tests {
             .force_restart(&dh, "wayland-test", &[], t0 + Duration::from_secs(10))
             .expect_err("force_restart after shutdown must fail");
         assert!(err.to_string().contains("shutting down"));
+    }
+
+    #[test]
+    fn set_mode_handles_compositor_owned_and_external_systemd_transitions() {
+        let mut display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-mode-transition-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        let mut dh = display.handle();
+        let now = Instant::now();
+
+        let mut sup = ShellSupervisor::with_defaults(
+            ShellOwnershipMode::Disabled,
+            Some(Path::new("/nonexistent/kylver-shell-mode-test").to_path_buf()),
+        );
+        assert!(sup.set_mode(
+            ShellOwnershipMode::ExternalSystemd,
+            &dh,
+            "wayland-mode-transition-test",
+            &[],
+            now,
+        ));
+        assert_eq!(sup.mode(), ShellOwnershipMode::ExternalSystemd);
+        assert_eq!(sup.status(), SupervisorStatus::External);
+        assert!(!sup.set_mode(
+            ShellOwnershipMode::ExternalSystemd,
+            &dh,
+            "wayland-mode-transition-test",
+            &[],
+            now,
+        ));
+
+        state.shell_ownership_mode = ShellOwnershipMode::ExternalSystemd;
+        state.base_shell_ownership = ShellOwnershipMode::ExternalSystemd;
+        state.default_top_inset = 32;
+        state.sync_output_exclusive_insets();
+        let focused = state.core.focused_output();
+        assert_eq!(
+            state
+                .core
+                .output(focused)
+                .expect("focused output")
+                .insets
+                .top,
+            32
+        );
+
+        let (server_sock, client_sock) =
+            std::os::unix::net::UnixStream::pair().expect("unix stream pair");
+        let _client = dh
+            .insert_client(
+                server_sock,
+                std::sync::Arc::new(crate::state::ClientState::trusted_external_shell(1)),
+            )
+            .expect("insert trusted shell client");
+        let conn = wayland_client::Connection::from_socket(client_sock).expect("client conn");
+        let mut queue = conn.new_event_queue::<BindShellClient>();
+        let qh = queue.handle();
+        let mut client_state = BindShellClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        queue.flush().expect("flush registry");
+        display.dispatch_clients(&mut state).expect("dispatch 1");
+        display.flush_clients().expect("flush 1");
+        queue.dispatch_pending(&mut client_state).expect("read 1");
+        let _ = queue.prepare_read().and_then(|g| g.read().ok());
+        queue.dispatch_pending(&mut client_state).expect("read 2");
+        let _ = conn.flush();
+        display.dispatch_clients(&mut state).expect("dispatch 2");
+        assert!(
+            state.shell.is_connected(),
+            "trusted external shell should bind KylverShellManagerV1"
+        );
+
+        state.pending_shell_ownership_mode = Some(ShellOwnershipMode::Disabled);
+        let changed = crate::poll_shell_supervisor(
+            &mut sup,
+            &mut state,
+            crate::ShellPollContext {
+                display_handle: &dh,
+                socket_name: "wayland-mode-transition-test",
+                extra_env: &[],
+                notify_systemd: false,
+            },
+        );
+        assert!(changed);
+        assert_eq!(sup.mode(), ShellOwnershipMode::Disabled);
+        assert_eq!(state.shell_ownership_mode, ShellOwnershipMode::Disabled);
+        assert!(!state.shell.is_connected());
+        assert_eq!(
+            state
+                .core
+                .output(focused)
+                .expect("focused output")
+                .insets
+                .top,
+            0
+        );
+        display
+            .dispatch_clients(&mut state)
+            .expect("dispatch after kill");
+        assert!(!state.shell.is_connected());
+
+        if Path::new("/bin/sleep").exists() {
+            let mut owned = ShellSupervisor::with_defaults(
+                ShellOwnershipMode::Disabled,
+                Some(Path::new("/bin/sleep").to_path_buf()),
+            );
+            assert!(owned.set_mode(
+                ShellOwnershipMode::CompositorOwned,
+                &dh,
+                "wayland-mode-transition-test",
+                &[],
+                now,
+            ));
+            assert!(matches!(owned.status(), SupervisorStatus::Running { .. }));
+            assert!(owned.set_mode(
+                ShellOwnershipMode::Disabled,
+                &dh,
+                "wayland-mode-transition-test",
+                &[],
+                now,
+            ));
+            assert_eq!(owned.status(), SupervisorStatus::Disabled);
+            assert!(owned.child.is_none());
+        }
+    }
+
+    #[derive(Default)]
+    struct BindShellClient {
+        bound: bool,
+    }
+
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()>
+        for BindShellClient
+    {
+        fn event(
+            state: &mut Self,
+            registry: &wayland_client::protocol::wl_registry::WlRegistry,
+            event: wayland_client::protocol::wl_registry::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            qh: &wayland_client::QueueHandle<Self>,
+        ) {
+            if let wayland_client::protocol::wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "kylver_shell_manager_v1"
+            {
+                let _mgr: kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1 =
+                    registry.bind(name, version.min(1), qh, ());
+                state.bound = true;
+            }
+        }
+    }
+
+    impl
+        wayland_client::Dispatch<
+            kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1,
+            (),
+        > for BindShellClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &kylver_protocol::wayland::client::kylver_shell_manager_v1::KylverShellManagerV1,
+            _: kylver_protocol::wayland::client::kylver_shell_manager_v1::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
     }
 }

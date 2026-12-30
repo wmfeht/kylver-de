@@ -84,9 +84,17 @@ impl KylverState {
 
     pub fn set_overview_config(&mut self, config: OverviewConfig) {
         let sanitized = config.sanitized();
+        let show_top_chrome_changed =
+            self.core.overview_show_top_chrome() != sanitized.show_top_chrome;
         self.core
             .set_overview_config(sanitized.cell_size, sanitized.max_ghost_cards);
+        self.core
+            .set_overview_show_top_chrome(sanitized.show_top_chrome);
         self.metadata_revision = self.metadata_revision.wrapping_add(1);
+        if show_top_chrome_changed {
+            self.needs_redraw = true;
+            self.push_shell_state_snapshot();
+        }
     }
 
     #[must_use]
@@ -135,6 +143,37 @@ impl KylverState {
         self.perf_telemetry_enabled =
             crate::stash::PerfTelemetryConfig::load_layered(paths).enabled;
         self.terminal_cmd = TerminalConfig::load_layered(paths).resolve_spec();
+        self.locker_command_config =
+            kylver_tokens::LockProcessConfig::load_layered(paths).to_locker_command_config();
+        self.reload_shell_ownership_from_paths(paths);
+    }
+
+    fn reload_shell_ownership_from_paths(&mut self, paths: &[PathBuf]) {
+        if matches!(
+            self.shell_disable_reason,
+            Some(
+                kylver_tokens::ShellDisableReason::CliFlag
+                    | kylver_tokens::ShellDisableReason::EnvVar
+            )
+        ) {
+            return;
+        }
+        let shell_cfg = kylver_tokens::ShellProcessConfig::load_layered(paths);
+        let desired_mode = if shell_cfg.enabled {
+            self.base_shell_ownership
+        } else {
+            crate::ShellOwnershipMode::Disabled
+        };
+        let next_reason = (!shell_cfg.enabled).then_some(kylver_tokens::ShellDisableReason::Config);
+        if self.shell_disable_reason != next_reason {
+            self.shell_disable_reason = next_reason;
+            self.push_shell_state_snapshot();
+        }
+        if desired_mode != self.shell_ownership_mode {
+            self.pending_shell_ownership_mode = Some(desired_mode);
+        } else {
+            self.pending_shell_ownership_mode = None;
+        }
     }
 
     pub fn reload_layouts(&mut self) {
@@ -325,5 +364,83 @@ impl KylverState {
 
     pub fn poll_config_reloads(&mut self) {
         self.poll_plugin_reloads();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ShellOwnershipMode;
+    use kylver_core::Size;
+    use kylver_tokens::{LockerCommandConfig, ShellDisableReason};
+    use smithay::reexports::wayland_server::Display;
+
+    fn test_state() -> KylverState {
+        let display: Display<KylverState> = Display::new().expect("display");
+        KylverState::new(
+            display.handle(),
+            "kylver-config-reload-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state")
+    }
+
+    #[test]
+    fn reload_updates_overview_chrome_lock_command_and_shell_ownership() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shell_toml = tmp.path().join("shell.toml");
+        let kylver_toml = tmp.path().join("kylver.toml");
+        let paths = [shell_toml.clone(), kylver_toml.clone()];
+
+        let mut state = test_state();
+        state.base_shell_ownership = ShellOwnershipMode::ExternalSystemd;
+        state.shell_ownership_mode = ShellOwnershipMode::ExternalSystemd;
+
+        std::fs::write(
+            &shell_toml,
+            "[overview]\nshow_top_chrome = false\n[lock]\nbuiltin_locker = false\n[shell]\nenabled = false\n",
+        )
+        .expect("write shell.toml");
+        state.reload_shell_toml_from_paths(&paths);
+        assert!(!state.core.overview_show_top_chrome());
+        assert_eq!(state.locker_command_config, LockerCommandConfig::Disabled);
+        assert_eq!(state.shell_disable_reason, Some(ShellDisableReason::Config));
+        assert_eq!(
+            state.take_pending_shell_ownership_mode(),
+            Some(ShellOwnershipMode::Disabled)
+        );
+
+        state.shell_ownership_mode = ShellOwnershipMode::Disabled;
+        std::fs::write(
+            &kylver_toml,
+            "[overview]\nshow_top_chrome = true\n[lock]\ncommand = [\"hyprlock\", \"--immediate\"]\n[shell]\nenabled = true\n",
+        )
+        .expect("write kylver.toml");
+        state.reload_shell_toml_from_paths(&paths);
+        assert!(state.core.overview_show_top_chrome());
+        assert_eq!(
+            state.locker_command_config,
+            LockerCommandConfig::CustomCommand {
+                program: "hyprlock".to_owned(),
+                args: vec!["--immediate".to_owned()],
+            }
+        );
+        assert_eq!(state.shell_disable_reason, None);
+        assert_eq!(
+            state.take_pending_shell_ownership_mode(),
+            Some(ShellOwnershipMode::ExternalSystemd)
+        );
+
+        for reason in [ShellDisableReason::CliFlag, ShellDisableReason::EnvVar] {
+            state.shell_ownership_mode = ShellOwnershipMode::Disabled;
+            state.shell_disable_reason = Some(reason);
+            state.reload_shell_toml_from_paths(&paths);
+            assert_eq!(state.shell_disable_reason, Some(reason));
+            assert_eq!(state.take_pending_shell_ownership_mode(), None);
+        }
     }
 }

@@ -29,6 +29,7 @@ pub const SESSION_ENV_KEYS: &[&str] = &[
     "XDG_SESSION_TYPE",
     "XCURSOR_THEME",
     "XCURSOR_SIZE",
+    kylver_tokens::NO_SHELL_ENV_VAR,
 ];
 
 pub const BOOTSTRAP_IMPORT_KEYS: &[&str] = &[
@@ -51,6 +52,13 @@ pub const KYLVER_BROKER_SERVICE: &str = "kylver-broker.service";
 pub const KYLVER_PORTAL_SERVICE: &str = "xdg-desktop-portal-kylver.service";
 
 pub const XDG_DESKTOP_AUTOSTART_TARGET: &str = "xdg-desktop-autostart.target";
+
+pub const NON_SHELL_SESSION_UNITS: &[&str] = &[
+    KYLVER_COMPOSITOR_SERVICE,
+    KYLVER_BROKER_SERVICE,
+    KYLVER_PORTAL_SERVICE,
+    XDG_DESKTOP_AUTOSTART_TARGET,
+];
 
 pub const SESSION_TEARDOWN_TARGETS: &[&str] = &[
     KYLVER_SESSION_TARGET,
@@ -523,6 +531,7 @@ pub enum SessionEntryAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionBootstrapConfig {
     pub allow_systemd: bool,
+    pub no_shell: bool,
     pub poll_interval: Duration,
     pub command_timeout: Duration,
     pub teardown_timeout: Duration,
@@ -532,6 +541,7 @@ impl Default for SessionBootstrapConfig {
     fn default() -> Self {
         Self {
             allow_systemd: true,
+            no_shell: false,
             poll_interval: Duration::from_millis(250),
             command_timeout: SESSION_COMMAND_TIMEOUT,
             teardown_timeout: SESSION_TEARDOWN_TIMEOUT,
@@ -597,31 +607,15 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
             return Ok(SessionEntryAction::RunInProcess);
         }
 
+        let effective_no_shell = self.config.no_shell || has_truthy_no_shell_env(inherited_env);
         self.import_bootstrap_environment(inherited_env);
         self.reset_failed_units();
 
-        let start_out = self.runner.run_with_timeout(
-            "systemctl",
-            &["--user", "start", "--no-block", KYLVER_SESSION_TARGET],
-            &BTreeMap::new(),
-            self.config.command_timeout,
-        );
-
-        let started_ok = match start_out {
-            Ok(out) if out.success() => true,
-            Ok(out) => {
-                warn!(
-                    status = ?out.status_code,
-                    timed_out = out.timed_out,
-                    stderr = %out.stderr.trim(),
-                    "failed to start kylver-session.target"
-                );
-                false
-            }
-            Err(err) => {
-                warn!(error = %err, "failed to invoke systemctl --user start");
-                false
-            }
+        let started_ok = if effective_no_shell {
+            self.warn_if_shell_unit_enabled();
+            self.start_session_units(NON_SHELL_SESSION_UNITS, "non-shell session units")
+        } else {
+            self.start_session_units(&[KYLVER_SESSION_TARGET], KYLVER_SESSION_TARGET)
         };
 
         if !started_ok {
@@ -630,7 +624,12 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         }
 
         info!(
-            target = KYLVER_SESSION_TARGET,
+            target = if effective_no_shell {
+                "non-shell-units"
+            } else {
+                KYLVER_SESSION_TARGET
+            },
+            no_shell = effective_no_shell,
             "started systemd user session; monitoring {KYLVER_COMPOSITOR_SERVICE}"
         );
         let exit_outcome = self.wait_for_service_exit(signals);
@@ -645,12 +644,58 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
         Ok(SessionEntryAction::ManagedSessionCompleted)
     }
 
+    fn start_session_units(&self, units: &[&str], label: &str) -> bool {
+        let mut args = Vec::with_capacity(3 + units.len());
+        args.extend_from_slice(&["--user", "start", "--no-block"]);
+        args.extend_from_slice(units);
+        match self.runner.run_with_timeout(
+            "systemctl",
+            &args,
+            &BTreeMap::new(),
+            self.config.command_timeout,
+        ) {
+            Ok(out) if out.success() => true,
+            Ok(out) => {
+                warn!(
+                    status = ?out.status_code,
+                    timed_out = out.timed_out,
+                    stderr = %out.stderr.trim(),
+                    label,
+                    "failed to start systemd session units"
+                );
+                false
+            }
+            Err(err) => {
+                warn!(error = %err, label, "failed to invoke systemctl --user start");
+                false
+            }
+        }
+    }
+
+    fn warn_if_shell_unit_enabled(&self) {
+        if let Ok(out) = self.runner.run_with_timeout(
+            "systemctl",
+            &["--user", "is-enabled", KYLVER_SHELL_SERVICE],
+            &BTreeMap::new(),
+            self.config.command_timeout,
+        ) && out.success()
+        {
+            info!(
+                unit = KYLVER_SHELL_SERVICE,
+                "kylver-shell is disabled for this session while kylver-shell.service is still enabled; run `kylverctl shell disable` to disable the unit and shadow D-Bus activation"
+            );
+        }
+    }
+
     fn bootstrap_assignments(inherited_env: &BTreeMap<String, String>) -> Vec<String> {
-        let mut assignments = Vec::with_capacity(BOOTSTRAP_IMPORT_KEYS.len() + 3);
+        let mut assignments = Vec::with_capacity(BOOTSTRAP_IMPORT_KEYS.len() + 4);
         for &key in BOOTSTRAP_IMPORT_KEYS {
             if let Some(value) = inherited_env.get(key).filter(|v| !v.is_empty()) {
                 assignments.push(format!("{key}={value}"));
             }
+        }
+        if has_truthy_no_shell_env(inherited_env) {
+            assignments.push(format!("{}=1", kylver_tokens::NO_SHELL_ENV_VAR));
         }
         assignments.push(format!("XDG_CURRENT_DESKTOP={KYLVER_DESKTOP_NAME}"));
         assignments.push(format!("XDG_SESSION_DESKTOP={KYLVER_DESKTOP_NAME}"));
@@ -683,6 +728,18 @@ impl<R: CommandRunner> SessionSupervisorBootstrap<R> {
                     "failed to import bootstrap environment into systemd --user"
                 );
             }
+        }
+        if !has_truthy_no_shell_env(inherited_env) {
+            let _ = self.runner.run_with_timeout(
+                "systemctl",
+                &[
+                    "--user",
+                    "unset-environment",
+                    kylver_tokens::NO_SHELL_ENV_VAR,
+                ],
+                &BTreeMap::new(),
+                self.config.command_timeout,
+            );
         }
     }
 
@@ -914,6 +971,11 @@ fn poll_signal_fd(fd: &std::os::fd::OwnedFd, interval: Duration) -> bool {
     }
 }
 
+fn has_truthy_no_shell_env(env: &BTreeMap<String, String>) -> bool {
+    env.get(kylver_tokens::NO_SHELL_ENV_VAR)
+        .is_some_and(|val| kylver_tokens::parse_no_shell_env(val))
+}
+
 #[must_use]
 pub fn capture_bootstrap_env_from_process() -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -924,18 +986,37 @@ pub fn capture_bootstrap_env_from_process() -> BTreeMap<String, String> {
             env.insert(key.to_owned(), val);
         }
     }
+    if let Ok(raw) = std::env::var(kylver_tokens::NO_SHELL_ENV_VAR)
+        && kylver_tokens::parse_no_shell_env(&raw)
+    {
+        env.insert(kylver_tokens::NO_SHELL_ENV_VAR.to_owned(), "1".to_owned());
+    }
     env
 }
 
 pub fn run_session_entry(
     allow_systemd: bool,
+    no_shell: bool,
+    signals: Option<&ShutdownSignalWatcher>,
+) -> anyhow::Result<SessionEntryAction> {
+    run_session_entry_with_env_flag(allow_systemd, no_shell, no_shell, signals)
+}
+
+pub(crate) fn run_session_entry_with_env_flag(
+    allow_systemd: bool,
+    no_shell: bool,
+    export_no_shell_env: bool,
     signals: Option<&ShutdownSignalWatcher>,
 ) -> anyhow::Result<SessionEntryAction> {
     let bootstrap = SessionSupervisorBootstrap::new(SessionBootstrapConfig {
         allow_systemd,
+        no_shell,
         ..SessionBootstrapConfig::default()
     });
-    let inherited = capture_bootstrap_env_from_process();
+    let mut inherited = capture_bootstrap_env_from_process();
+    if export_no_shell_env {
+        inherited.insert(kylver_tokens::NO_SHELL_ENV_VAR.to_owned(), "1".to_owned());
+    }
     bootstrap.run_with_env_and_signals(&inherited, signals)
 }
 
@@ -1250,6 +1331,7 @@ mod tests {
         let runner = MockRunner::with_responses([
             ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
             ok_out(""),                             // set-environment
+            ok_out(""),                             // unset-environment KYLVER_NO_SHELL
             ok_out(""),                             // reset-failed
             ok_out(""),                             // start --no-block kylver-session.target
             ok_out("active\n"),                     // show ActiveState -> active
@@ -1278,7 +1360,7 @@ mod tests {
         assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
 
         let calls = bootstrap.runner.calls();
-        assert_eq!(calls.len(), 8);
+        assert_eq!(calls.len(), 9);
         assert_eq!(
             calls[0].args,
             vec!["--user", "cat", KYLVER_COMPOSITOR_SERVICE]
@@ -1299,6 +1381,14 @@ mod tests {
             calls[2].args,
             vec![
                 "--user",
+                "unset-environment",
+                kylver_tokens::NO_SHELL_ENV_VAR
+            ]
+        );
+        assert_eq!(
+            calls[3].args,
+            vec![
+                "--user",
                 "reset-failed",
                 "kylver.service",
                 "kylver-shell.service",
@@ -1307,10 +1397,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            calls[3].args,
+            calls[4].args,
             vec!["--user", "start", "--no-block", KYLVER_SESSION_TARGET]
         );
-        assert_teardown(&calls[6], &calls[7]);
+        assert_teardown(&calls[7], &calls[8]);
     }
 
     fn assert_teardown(stop: &RecordedCall, unset: &RecordedCall) {
@@ -1363,6 +1453,7 @@ mod tests {
         let runner = MockRunner::with_responses([
             ok_out("[Unit]\n"),             // cat kylver.service
             ok_out(""),                     // set-environment
+            ok_out(""),                     // unset-environment KYLVER_NO_SHELL
             ok_out(""),                     // reset-failed
             fail_out(1, "unit not loaded"), // start kylver-session.target fails
             ok_out(""),                     // teardown stop targets
@@ -1384,9 +1475,9 @@ mod tests {
         assert!(err.to_string().contains(KYLVER_SESSION_TARGET));
 
         let calls = bootstrap.runner.calls();
-        assert_eq!(calls.len(), 6);
-        assert_eq!(&calls[4].args[..2], &["--user", "stop"]);
-        assert_eq!(&calls[5].args[..2], &["--user", "unset-environment"]);
+        assert_eq!(calls.len(), 7);
+        assert_eq!(&calls[5].args[..2], &["--user", "stop"]);
+        assert_eq!(&calls[6].args[..2], &["--user", "unset-environment"]);
     }
 
     #[test]
@@ -1395,6 +1486,7 @@ mod tests {
             let mut responses = vec![
                 ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
                 ok_out(""),                             // set-environment
+                ok_out(""),                             // unset-environment KYLVER_NO_SHELL
                 ok_out(""),                             // reset-failed
                 ok_out(""),                             // start --no-block kylver-session.target
             ];
@@ -1430,7 +1522,7 @@ mod tests {
             );
 
             let calls = bootstrap.runner.calls();
-            let teardown_start = 4 + state_count;
+            let teardown_start = 5 + state_count;
             assert_eq!(calls.len(), teardown_start + 2);
             assert_teardown(&calls[teardown_start], &calls[teardown_start + 1]);
         }
@@ -1536,6 +1628,7 @@ mod tests {
             inner: MockRunner::with_responses([
                 ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
                 ok_out(""),                             // set-environment
+                ok_out(""),                             // unset-environment KYLVER_NO_SHELL
                 ok_out(""),                             // reset-failed
                 ok_out(""),                             // start --no-block kylver-session.target
                 ok_out("active\n"),                     // show ActiveState -> active
@@ -1570,8 +1663,8 @@ mod tests {
         );
 
         let calls = bootstrap.runner.inner.calls();
-        assert_eq!(calls.len(), 7);
-        assert_teardown(&calls[5], &calls[6]);
+        assert_eq!(calls.len(), 8);
+        assert_teardown(&calls[6], &calls[7]);
     }
 
     #[test]
@@ -1638,6 +1731,7 @@ mod tests {
                 "--user",
                 "unset-environment",
                 "GNOME_KEYRING_CONTROL",
+                "KYLVER_NO_SHELL",
                 "KYLVER_SOCKET",
                 "XDG_SESSION_DESKTOP"
             ]
@@ -1786,6 +1880,7 @@ mod tests {
         let runner = MockRunner::with_responses([
             ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
             ok_out(""),                             // set-environment
+            ok_out(""),                             // unset-environment KYLVER_NO_SHELL
             ok_out(""),                             // reset-failed
             ok_out(""),                             // start --no-block kylver-session.target
             ok_out("deactivating\n"),               // prior instance still stopping
@@ -1811,9 +1906,9 @@ mod tests {
         assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
 
         let calls = bootstrap.runner.calls();
-        assert_eq!(calls.len(), 10);
+        assert_eq!(calls.len(), 11);
         assert_eq!(
-            calls[2].args,
+            calls[3].args,
             vec![
                 "--user",
                 "reset-failed",
@@ -1824,11 +1919,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            calls[8].timeout,
+            calls[9].timeout,
             Some(super::SESSION_TEARDOWN_TIMEOUT),
             "session teardown stop must use teardown_timeout"
         );
-        assert_teardown(&calls[8], &calls[9]);
+        assert_teardown(&calls[9], &calls[10]);
     }
 
     #[test]
@@ -1842,6 +1937,7 @@ mod tests {
         let runner = MockRunner::with_responses([
             ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
             ok_out(""),                             // set-environment
+            ok_out(""),                             // unset-environment KYLVER_NO_SHELL
             ok_out(""),                             // reset-failed
             ok_out(""),                             // start --no-block kylver-session.target
             ok_out("active\n"),                     // show ActiveState -> active
@@ -1853,6 +1949,7 @@ mod tests {
         let bootstrap = SessionSupervisorBootstrap::with_runner(
             SessionBootstrapConfig {
                 allow_systemd: true,
+                no_shell: false,
                 poll_interval: Duration::ZERO,
                 command_timeout: SESSION_COMMAND_TIMEOUT,
                 teardown_timeout: custom_teardown,
@@ -1866,10 +1963,10 @@ mod tests {
         assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
 
         let calls = bootstrap.runner.calls();
-        assert_eq!(calls.len(), 8);
-        assert_eq!(calls[6].timeout, Some(custom_teardown));
-        assert_eq!(calls[7].timeout, Some(SESSION_COMMAND_TIMEOUT));
-        assert_teardown(&calls[6], &calls[7]);
+        assert_eq!(calls.len(), 9);
+        assert_eq!(calls[7].timeout, Some(custom_teardown));
+        assert_eq!(calls[8].timeout, Some(SESSION_COMMAND_TIMEOUT));
+        assert_teardown(&calls[7], &calls[8]);
     }
 
     #[test]
@@ -1877,6 +1974,7 @@ mod tests {
         let mut responses = vec![
             ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
             ok_out(""),                             // set-environment
+            ok_out(""),                             // unset-environment KYLVER_NO_SHELL
             ok_out(""),                             // reset-failed
             ok_out(""),                             // start --no-block kylver-session.target
         ];
@@ -1908,7 +2006,116 @@ mod tests {
         assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
 
         let calls = bootstrap.runner.calls();
-        assert_eq!(calls.len(), 4 + 25 + 4 + 2);
+        assert_eq!(calls.len(), 5 + 25 + 4 + 2);
         assert_teardown(&calls[calls.len() - 2], &calls[calls.len() - 1]);
+    }
+
+    #[test]
+    fn bootstrap_no_shell_imports_env_and_starts_non_shell_units_directly() {
+        let runner = MockRunner::with_responses([
+            ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
+            ok_out(""),                             // set-environment (includes KYLVER_NO_SHELL=1)
+            ok_out(""),                             // reset-failed
+            ok_out("enabled\n"),                    // is-enabled kylver-shell.service
+            ok_out(""),                             // start non-shell units directly
+            ok_out("active\n"),                     // show ActiveState -> active
+            ok_out("inactive\n"),                   // show ActiveState -> inactive
+            ok_out(""),                             // stop targets
+            ok_out(""),                             // unset-environment
+        ]);
+        let bootstrap = SessionSupervisorBootstrap::with_runner(
+            SessionBootstrapConfig {
+                allow_systemd: true,
+                no_shell: true,
+                poll_interval: Duration::ZERO,
+                command_timeout: SESSION_COMMAND_TIMEOUT,
+                ..SessionBootstrapConfig::default()
+            },
+            runner,
+        );
+
+        let mut inherited = BTreeMap::new();
+        inherited.insert(kylver_tokens::NO_SHELL_ENV_VAR.to_owned(), "yes".to_owned());
+        let action = bootstrap
+            .run_with_env_and_signals(&inherited, None)
+            .expect("no-shell bootstrap");
+        assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
+
+        let calls = bootstrap.runner.calls();
+        assert_eq!(calls.len(), 9);
+        assert!(calls[1].args.contains(&"KYLVER_NO_SHELL=1".to_owned()));
+        assert_eq!(
+            calls[3].args,
+            vec!["--user", "is-enabled", super::KYLVER_SHELL_SERVICE]
+        );
+        assert_eq!(
+            calls[4].args,
+            vec![
+                "--user",
+                "start",
+                "--no-block",
+                "kylver.service",
+                "kylver-broker.service",
+                "xdg-desktop-portal-kylver.service",
+                "xdg-desktop-autostart.target",
+            ]
+        );
+        assert!(calls[8].args.contains(&"KYLVER_NO_SHELL".to_owned()));
+    }
+
+    #[test]
+    fn bootstrap_config_disabled_unsets_stale_env_and_starts_non_shell_units() {
+        let runner = MockRunner::with_responses([
+            ok_out("[Unit]\nDescription=Kylver\n"), // cat kylver.service
+            ok_out(""),                             // set-environment (no KYLVER_NO_SHELL)
+            ok_out(""),                             // unset-environment KYLVER_NO_SHELL
+            ok_out(""),                             // reset-failed
+            fail_out(1, "disabled\n"),              // is-enabled kylver-shell.service
+            ok_out(""),                             // start non-shell units directly
+            ok_out("active\n"),                     // show ActiveState -> active
+            ok_out("inactive\n"),                   // show ActiveState -> inactive
+            ok_out(""),                             // stop targets
+            ok_out(""),                             // unset-environment
+        ]);
+        let bootstrap = SessionSupervisorBootstrap::with_runner(
+            SessionBootstrapConfig {
+                allow_systemd: true,
+                no_shell: true,
+                poll_interval: Duration::ZERO,
+                command_timeout: SESSION_COMMAND_TIMEOUT,
+                ..SessionBootstrapConfig::default()
+            },
+            runner,
+        );
+
+        let action = bootstrap
+            .run_with_env_and_signals(&BTreeMap::new(), None)
+            .expect("config-disabled bootstrap");
+        assert_eq!(action, SessionEntryAction::ManagedSessionCompleted);
+
+        let calls = bootstrap.runner.calls();
+        assert_eq!(calls.len(), 10);
+        assert!(
+            !calls[1]
+                .args
+                .iter()
+                .any(|a| a.starts_with("KYLVER_NO_SHELL="))
+        );
+        assert_eq!(
+            calls[2].args,
+            vec!["--user", "unset-environment", "KYLVER_NO_SHELL"]
+        );
+        assert_eq!(
+            calls[5].args,
+            vec![
+                "--user",
+                "start",
+                "--no-block",
+                "kylver.service",
+                "kylver-broker.service",
+                "xdg-desktop-portal-kylver.service",
+                "xdg-desktop-autostart.target",
+            ]
+        );
     }
 }

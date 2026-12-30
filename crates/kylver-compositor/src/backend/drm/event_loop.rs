@@ -436,7 +436,7 @@ fn accept_pending_wayland_clients(
     {
         let client_state = classify_accepted_client(
             &stream,
-            bundle.shell_ownership,
+            bundle.shell_supervisor.mode(),
             bundle.external_trust.as_ref(),
         );
         match bundle

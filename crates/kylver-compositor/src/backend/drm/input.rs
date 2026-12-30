@@ -467,7 +467,7 @@ fn execute_drm_power_key_action(
                 "hardware power button pressed; locking session"
             );
             if !rt.state.core.is_locked() {
-                rt.state.dispatch(Action::LockSession);
+                let _ = rt.state.request_managed_session_lock();
             }
             rt.mark_all_enabled_outputs_dirty();
         }

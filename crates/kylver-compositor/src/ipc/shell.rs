@@ -198,9 +198,40 @@ pub(super) fn dispatch_panel(
     ControlResponse::ok(message)
 }
 
+pub(super) fn status(state: &KylverState) -> ControlResponse {
+    let disable_reason = state
+        .shell_disable_reason
+        .map(kylver_tokens::ShellDisableReason::as_str);
+    let payload = serde_json::json!({
+        "ownership_mode": state.shell_ownership_mode.as_str(),
+        "disable_reason": disable_reason,
+        "connected": state.shell.is_connected(),
+        "supervisor_state": state.shell_supervisor_status.as_str(),
+        "panel_count": state.shell.panel_summaries().len(),
+        "layer_surface_count": state.layer_shell.all_surfaces().count(),
+    });
+    let message = match (state.shell_ownership_mode, disable_reason) {
+        (ShellOwnershipMode::Disabled, Some(reason)) => {
+            format!("kylver-shell is disabled ({reason})")
+        }
+        (ShellOwnershipMode::Disabled, None) => "kylver-shell is disabled".to_owned(),
+        (mode, _) => format!(
+            "kylver-shell mode={} connected={}",
+            mode.as_str(),
+            state.shell.is_connected()
+        ),
+    };
+    ControlResponse::ok_data(message, payload)
+}
+
 pub(super) fn reload(state: &mut KylverState) -> DispatchOutcome {
     #[cfg(not(test))]
     state.reload_shell_toml_config();
+    if state.shell_ownership_mode == ShellOwnershipMode::Disabled {
+        return DispatchOutcome::Immediate(ControlResponse::ok(
+            "reloaded compositor config; kylver-shell is disabled",
+        ));
+    }
     relay(state, "shell", "reload", &[])
 }
 
@@ -222,8 +253,12 @@ pub(super) fn restart(state: &mut KylverState, wait: bool) -> DispatchOutcome {
         ShellOwnershipMode::ExternalSystemd => DispatchOutcome::Immediate(ControlResponse::err(
             "shell is managed externally by systemd; run `systemctl --user restart kylver-shell.service`",
         )),
-        ShellOwnershipMode::Disabled => DispatchOutcome::Immediate(ControlResponse::err(
-            "kylver-shell is disabled (--no-shell)",
-        )),
+        ShellOwnershipMode::Disabled => {
+            let msg = match state.shell_disable_reason {
+                Some(reason) => format!("kylver-shell is disabled ({})", reason.as_str()),
+                None => "kylver-shell is disabled (--no-shell)".to_owned(),
+            };
+            DispatchOutcome::Immediate(ControlResponse::err(msg))
+        }
     }
 }

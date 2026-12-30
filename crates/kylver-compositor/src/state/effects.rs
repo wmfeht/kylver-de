@@ -528,8 +528,8 @@ impl KylverState {
             return;
         }
         self.raise_x11_window_if_present(id);
-        if self.shell.exclusive_keyboard_surface().is_some() {
-            self.sync_shell_keyboard_focus();
+        if self.has_exclusive_keyboard_overlay() {
+            self.sync_overlay_keyboard_focus();
             return;
         }
         let target = self.focus_target_for_window(id);
@@ -588,12 +588,35 @@ impl KylverState {
         }
     }
 
+    fn log_shell_effect_skipped(&self, effect_name: &str) {
+        if self.shell_ownership_mode == crate::ShellOwnershipMode::Disabled {
+            static LOGGED_DISABLED_EFFECT: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let reason = self
+                .shell_disable_reason
+                .map_or("disabled", kylver_tokens::ShellDisableReason::as_str);
+            if !LOGGED_DISABLED_EFFECT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                info!(
+                    effect = effect_name,
+                    reason, "ignoring shell-relayed effect because kylver-shell is disabled"
+                );
+            } else {
+                debug!(
+                    effect = effect_name,
+                    reason, "ignoring shell-relayed effect because kylver-shell is disabled"
+                );
+            }
+        } else {
+            debug!(
+                effect = effect_name,
+                "ignoring shell-relayed effect while kylver-shell is not connected"
+            );
+        }
+    }
+
     fn execute_audio_effect(&mut self, cmd: AudioAction) {
         if !self.shell.is_connected() {
-            debug!(
-                ?cmd,
-                "ignoring Effect::Audio while kylver-shell is not connected"
-            );
+            self.log_shell_effect_skipped("Audio");
             return;
         }
         match cmd {
@@ -615,10 +638,7 @@ impl KylverState {
 
     fn execute_media_effect(&mut self, cmd: MediaAction) {
         if !self.shell.is_connected() {
-            debug!(
-                ?cmd,
-                "ignoring Effect::Media while kylver-shell is not connected"
-            );
+            self.log_shell_effect_skipped("Media");
             return;
         }
         let action_tag = match cmd {
@@ -634,10 +654,7 @@ impl KylverState {
 
     fn execute_brightness_effect(&mut self, cmd: BrightnessAction) {
         if !self.shell.is_connected() {
-            debug!(
-                ?cmd,
-                "ignoring Effect::Brightness while kylver-shell is not connected"
-            );
+            self.log_shell_effect_skipped("Brightness");
             return;
         }
         let BrightnessAction::Step { target, delta_pct } = cmd;
@@ -652,10 +669,7 @@ impl KylverState {
 
     fn execute_notifications_effect(&mut self, cmd: NotificationAction) {
         if !self.shell.is_connected() {
-            debug!(
-                ?cmd,
-                "ignoring Effect::Notifications while kylver-shell is not connected"
-            );
+            self.log_shell_effect_skipped("Notifications");
             return;
         }
         let action_tag = match cmd {
@@ -673,14 +687,14 @@ impl KylverState {
                 if self.shell.is_connected() {
                     self.shell.send_launcher_command("toggle", "");
                 } else {
-                    debug!("ignoring ToggleLauncher effect while kylver-shell is not connected");
+                    self.log_shell_effect_skipped("ToggleLauncher");
                 }
             }
             Effect::ToggleBar => {
                 if self.shell.is_connected() {
                     self.shell.send_bar_command("toggle");
                 } else {
-                    debug!("ignoring ToggleBar effect while kylver-shell is not connected");
+                    self.log_shell_effect_skipped("ToggleBar");
                 }
             }
             Effect::OpenPowerMenu => {
@@ -688,19 +702,23 @@ impl KylverState {
                     self.shell
                         .send_hardware_command("luau-modal", "open", r#"["menu.power",{}]"#);
                 } else {
-                    debug!("ignoring OpenPowerMenu effect while kylver-shell is not connected");
+                    self.log_shell_effect_skipped("OpenPowerMenu");
                 }
             }
             Effect::ToggleHdrPopover {
                 target_window,
                 output,
             } => {
-                if self.core.is_locked() || !self.shell.is_connected() {
+                if self.core.is_locked() {
                     debug!(
                         ?target_window,
                         ?output,
-                        "ignoring ToggleHdrPopover while locked or shell disconnected"
+                        "ignoring ToggleHdrPopover while session is locked"
                     );
+                    return;
+                }
+                if !self.shell.is_connected() {
+                    self.log_shell_effect_skipped("ToggleHdrPopover");
                     return;
                 }
                 self.dispatch_hdr_popover_command("toggle", target_window, Some(output));
@@ -727,10 +745,7 @@ impl KylverState {
                 args_json,
             } => {
                 if !self.shell.is_connected() {
-                    debug!(
-                        %modal_id,
-                        "ignoring OpenShellModal effect while kylver-shell is not connected"
-                    );
+                    self.log_shell_effect_skipped("OpenShellModal");
                     return;
                 }
                 let payload_json = build_shell_modal_payload(&modal_id, args_json);
@@ -755,7 +770,11 @@ impl KylverState {
                     Some("video") => CaptureOverlayMode::Video,
                     _ => CaptureOverlayMode::Screenshot,
                 };
-                let _ = self.execute_capture_action(CaptureAction::Overlay { mode: Some(parsed) });
+                if let Err(err) =
+                    self.execute_capture_action(CaptureAction::Overlay { mode: Some(parsed) })
+                {
+                    warn!(error = %err, "failed to open capture overlay");
+                }
             }
             Effect::ToggleScreenRecording => {
                 let _ = self.execute_capture_action(CaptureAction::RecordToggle {
