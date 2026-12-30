@@ -507,12 +507,16 @@ mod tests {
             "0.1.0"
         );
         assert_eq!(
-            sanitize_cargo_version_for_arch("0.1.0-rc.1").expect("sanitize prerelease"),
-            "0.1.0.rc.1"
+            sanitize_cargo_version_for_arch("0.2.0-rc.1").expect("sanitize prerelease"),
+            "0.2.0rc.1"
+        );
+        assert_eq!(
+            sanitize_cargo_version_for_arch("v0.2.0-nightly.20260901.2").expect("sanitize nightly"),
+            "0.2.0a0nightly.20260901.2"
         );
         assert_eq!(
             sanitize_cargo_version_for_arch("1.2.3-alpha--2+meta").expect("sanitize complex"),
-            "1.2.3.alpha.2+meta"
+            "1.2.3alpha.2+meta"
         );
     }
 

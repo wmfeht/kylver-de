@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "signatures": [
+    {
+      "key_id": "d64125e85d63f9f90f3fad34a2d182bf9e3d7ad636d79d16052f5bade7800db8",
+      "signature": "da53afb433bc14a980fc61794806dcf672f15c8f4d0196af889aba4a2924cf050d8639a2fea408be80fe17552cfb947e9cdbbff7d9603f73f127c0311282920d"
+    },
+    {
+      "key_id": "225c5489a8b6f6ef38447a38df57f16d234f1f87e6240c787e3ce518be4a28a3",
+      "signature": "f558cdc4e92f0e6230c5c0e1d6a2b6301e0362ee81787a2886b26e54c6589fa72f0a93e484604f81fa75cf65d0d3bde2d0e645ee46bfc59ad9ae01e160a84700"
+    }
+  ]
+}

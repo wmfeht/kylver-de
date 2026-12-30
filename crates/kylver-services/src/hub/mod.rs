@@ -10,7 +10,7 @@ use crate::{
     BluetoothService, ClipboardHistoryService, Fcitx5Service, IdleService, MediaService,
     MonitorBrightnessService, NetworkService, NotificationService, PipeWireService, PolkitAgent,
     PortalPickerService, PowerService, SyncRuntimeInputs, SyncService, ThemeService,
-    ThumbnailManager, TrayService, WatchGuard, XdgIconCache,
+    ThumbnailManager, TrayService, UpdateService, WatchGuard, XdgIconCache,
 };
 
 mod brightness;
@@ -127,6 +127,7 @@ struct ServiceHubInner {
     leds_root: RwLock<Option<PathBuf>>,
     polkit: PolkitAgent,
     portal_picker: PortalPickerService,
+    updates: UpdateService,
     thumbnails: ThumbnailManager,
     sync: SyncService,
     input_store: kylver_tokens::InputConfigStore,
@@ -322,6 +323,11 @@ impl ServiceHub {
     #[must_use]
     pub fn portal_picker(&self) -> &PortalPickerService {
         &self.inner.portal_picker
+    }
+
+    #[must_use]
+    pub fn updates(&self) -> &UpdateService {
+        &self.inner.updates
     }
 
     #[must_use]

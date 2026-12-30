@@ -15,7 +15,8 @@ use crate::start_menu::state::{
     COPY_RETRY_BUTTON_KEY, ClipboardCopyState, FOOTER_POWER_ACTIONS, FooterPowerAction,
     LAUNCH_EDIT_BUTTON_KEY, LAUNCH_REMOVE_RECENT_BUTTON_KEY, LAUNCH_RETRY_BUTTON_KEY,
     LaunchRecoveryState, PrefixScope, SETTINGS_BUTTON_KEY, SHELF_FOOTER_HEIGHT, SHELF_WIDTH,
-    StartMenuState, UNPIN_UNDO_BUTTON_KEY, session_power_action_for,
+    StartMenuState, UNPIN_UNDO_BUTTON_KEY, UPDATE_BUTTON_KEY, UpdateIndicator,
+    session_power_action_for,
 };
 
 const OMACAST_FOOTER_HEIGHT: f32 = SHELF_FOOTER_HEIGHT;
@@ -930,11 +931,27 @@ fn min_title_width(panel_w: f32, scale: f32) -> f32 {
     base * scale
 }
 
-fn footer_hint_budget(lead: &FooterLead<'_>, look: &KylverLook, layout: &FooterLayout) -> f32 {
+fn update_pill_width(indicator: Option<&UpdateIndicator>, look: &KylverLook) -> f32 {
+    let Some(ind) = indicator else {
+        return 0.0;
+    };
+    let font_size = scaled_font(look, look.kit.ty.small_medium).size;
+    let label_w = ind.badge_label.chars().count() as f32 * hint_char_advance(look, font_size);
+    // Horizontal padding (16) + 2px borders + 6px dot + 6px gap + label + trailing gap.
+    16.0 + 2.0 + 6.0 + 6.0 + label_w + FOOTER_ACTION_GAP
+}
+
+fn footer_hint_budget(
+    lead: &FooterLead<'_>,
+    indicator: Option<&UpdateIndicator>,
+    look: &KylverLook,
+    layout: &FooterLayout,
+) -> f32 {
     let scale = look.font_scale().max(1.0);
     let (pad_x, bar_gap) = footer_spacing(layout.compact);
     let actions_w = (FOOTER_POWER_ACTIONS.len() + 1) as f32 * OMACAST_FOOTER_ACTION_SIZE
-        + FOOTER_POWER_ACTIONS.len() as f32 * FOOTER_ACTION_GAP;
+        + FOOTER_POWER_ACTIONS.len() as f32 * FOOTER_ACTION_GAP
+        + update_pill_width(indicator, look);
     let available = (layout.panel_w - 2.0 * pad_x - bar_gap - actions_w).max(0.0);
     let has_lead = lead.has_title || lead.count_pill_text.is_some();
     let lead_gap = if has_lead {
@@ -955,7 +972,12 @@ fn fit_footer_hints(hints: &mut Vec<FooterHint>, lead: &FooterLead<'_>, ctx: &Fo
     if hints.is_empty() {
         return;
     }
-    let budget = footer_hint_budget(lead, ctx.look, ctx.layout);
+    let budget = footer_hint_budget(
+        lead,
+        ctx.state.update_indicator.as_ref(),
+        ctx.look,
+        ctx.layout,
+    );
     while !hints.is_empty() && estimate_hints_cluster_width(hints, lead.status, ctx.look) > budget {
         if !drop_lowest_priority_hint(hints) {
             break;
@@ -1067,13 +1089,92 @@ fn footer_bar_shell(state: &StartMenuState, look: &KylverLook, layout: FooterLay
     bar.child(layout.actions_row)
 }
 
-fn footer_actions_row(settings_btn: El) -> El {
-    row()
-        .key("startmenu-footer-actions")
-        .h(OMACAST_FOOTER_ACTION_SIZE)
-        .gap(FOOTER_ACTION_GAP)
+fn update_pill_border(look: &KylverLook, restart_required: bool) -> Color {
+    let kit = &look.kit;
+    let footer_bg = crate::composite_srgb_over(omacast_footer_fill(look), look.bg_overlay);
+    let base = if restart_required {
+        kit.c.warning.icon
+    } else {
+        look.border_accent
+    };
+    let preferred = kit.alpha(base, 0.85);
+    let composited = crate::composite_srgb_over(preferred, footer_bg);
+    if crate::linear_contrast_ratio(composited, footer_bg) >= 3.0 {
+        return preferred;
+    }
+    let solid = Color { a: 1.0, ..base };
+    if crate::linear_contrast_ratio(solid, footer_bg) >= 3.0 {
+        return solid;
+    }
+    keycap_border(look)
+}
+
+fn footer_update_pill(indicator: &UpdateIndicator, look: &KylverLook, interactive: bool) -> El {
+    let style = footer_button_style(look, false);
+    let kit = &look.kit;
+    let (dot_color, pill_fill) = if indicator.restart_required {
+        (
+            kit.c.warning.icon,
+            kit.alpha(kit.c.warning.fg, if kit.dark { 0.16 } else { 0.12 }),
+        )
+    } else {
+        (
+            kit.c.icon_accent,
+            kit.alpha(kit.c.bg_accent, if kit.dark { 0.14 } else { 0.10 }),
+        )
+    };
+    let pill_border = update_pill_border(look, indicator.restart_required);
+    let dot = rune::el()
+        .size(6.0, 6.0)
+        .radius(3.0)
+        .fill(dot_color)
+        .a11y_hidden();
+    let label = text(indicator.badge_label)
+        .font(scaled_font(look, kit.ty.small_medium))
+        .color(kit.c.text_strong)
+        .a11y_hidden();
+    let pill = row()
+        .key(UPDATE_BUTTON_KEY)
+        .role("button")
+        .label(indicator.tooltip.clone())
+        .help(indicator.tooltip.clone())
+        .min_h(OMACAST_FOOTER_ACTION_SIZE)
+        .px(8.0)
+        .py(4.0)
+        .gap(6.0)
         .items_center()
-        .child(settings_btn)
+        .radius(radius_px(look, 4.0))
+        .fill(pill_fill)
+        .border(1.0, pill_border)
+        .hover_fill(style.hover_fill)
+        .hover_border(style.hover_border)
+        .press_fill(style.press_fill)
+        .press_border(style.press_border)
+        .press_scale(0.97)
+        .focus_fill(style.hover_fill)
+        .focus_border(style.hover_border)
+        .cursor(Cursor::Pointer)
+        .child(dot)
+        .child(label);
+    if !interactive {
+        return pill;
+    }
+    pill.focusable(true)
+        .tab_always(true)
+        .press_on_return()
+        .focus_ring(2.0, -2.0, kit.c.border_focus)
+}
+
+fn footer_actions_row(update_btn: Option<El>, settings_btn: El) -> El {
+    let mut actions = row()
+        .key("startmenu-footer-actions")
+        .min_h(OMACAST_FOOTER_ACTION_SIZE)
+        .gap(FOOTER_ACTION_GAP)
+        .items_center();
+    if let Some(btn) = update_btn {
+        actions = actions.child(btn);
+    }
+    actions.child(settings_btn)
 }
 
 pub(super) fn footer_bar(
@@ -1082,6 +1183,11 @@ pub(super) fn footer_bar(
     compact: bool,
     panel_w: f32,
 ) -> El {
+    let update_btn = state.update_indicator.as_ref().map(|indicator| {
+        footer_update_pill(indicator, look, true).on_press(|s: &mut StartMenuState, tx: &mut Tx| {
+            s.open_updates_settings(Some(tx));
+        })
+    });
     let settings_btn =
         FooterButton::settings()
             .render(look)
@@ -1089,17 +1195,17 @@ pub(super) fn footer_bar(
                 s.trigger_open_settings(Some(tx));
             });
 
-    let actions_row =
-        FOOTER_POWER_ACTIONS
-            .iter()
-            .fold(footer_actions_row(settings_btn), |actions, action| {
-                let kind = action.kind;
-                actions.child(FooterButton::power(action).render(look).on_press(
-                    move |s: &mut StartMenuState, tx: &mut Tx| {
-                        s.trigger_power_action(kind, Some(tx));
-                    },
-                ))
-            });
+    let actions_row = FOOTER_POWER_ACTIONS.iter().fold(
+        footer_actions_row(update_btn, settings_btn),
+        |actions, action| {
+            let kind = action.kind;
+            actions.child(FooterButton::power(action).render(look).on_press(
+                move |s: &mut StartMenuState, tx: &mut Tx| {
+                    s.trigger_power_action(kind, Some(tx));
+                },
+            ))
+        },
+    );
 
     footer_bar_shell(
         state,
@@ -1119,6 +1225,12 @@ pub(super) fn component_footer_bar(
     compact: bool,
     panel_w: f32,
 ) -> El {
+    let update_btn = state.update_indicator.as_ref().map(|indicator| {
+        footer_update_pill(indicator, look, false).on_press(|host: &mut ComponentHost| {
+            host.dispatch(ShellAction::OpenSettings(Some("updates".to_owned())));
+            host.dispatch(ShellAction::HideLauncher);
+        })
+    });
     let settings_btn =
         FooterButton::settings()
             .render(look)
@@ -1127,24 +1239,24 @@ pub(super) fn component_footer_bar(
                 host.dispatch(ShellAction::HideLauncher);
             });
 
-    let actions_row =
-        FOOTER_POWER_ACTIONS
-            .iter()
-            .fold(footer_actions_row(settings_btn), |actions, action| {
-                let kind = action.kind;
-                let session_action = session_power_action_for(kind);
-                actions.child(FooterButton::power(action).render(look).on_press(
-                    move |host: &mut ComponentHost| {
-                        let skip_confirm = matches!(kind, PowerActionKind::Lock)
-                            || !host.ctx.snapshot.config.power_confirm_policy().enabled;
-                        host.dispatch(ShellAction::HideLauncher);
-                        host.dispatch(ShellAction::RequestSessionAction {
-                            action: session_action,
-                            skip_confirm,
-                        });
-                    },
-                ))
-            });
+    let actions_row = FOOTER_POWER_ACTIONS.iter().fold(
+        footer_actions_row(update_btn, settings_btn),
+        |actions, action| {
+            let kind = action.kind;
+            let session_action = session_power_action_for(kind);
+            actions.child(FooterButton::power(action).render(look).on_press(
+                move |host: &mut ComponentHost| {
+                    let skip_confirm = matches!(kind, PowerActionKind::Lock)
+                        || !host.ctx.snapshot.config.power_confirm_policy().enabled;
+                    host.dispatch(ShellAction::HideLauncher);
+                    host.dispatch(ShellAction::RequestSessionAction {
+                        action: session_action,
+                        skip_confirm,
+                    });
+                },
+            ))
+        },
+    );
 
     footer_bar_shell(
         state,

@@ -31,10 +31,17 @@ pub mod theme;
 pub mod thumbnails;
 pub mod tray;
 pub mod tz;
+pub mod updates;
 
 mod hub;
 
 use thiserror::Error;
+
+pub use updates::{
+    UPDATE_AVAILABLE_SYNC_TAG, UPDATE_CHECK_DISABLE_ENV, UPDATE_OPEN_ACTION_KEY,
+    UPDATE_RESTART_SYNC_TAG, UPDATE_SKIP_ACTION_PREFIX, UpdatePaths, UpdateService,
+    parse_update_skip_action_key, update_skip_action_key,
+};
 
 pub use autostart::{
     AutostartEntry, AutostartSource, NewAutostartSpec, create_autostart_entry,

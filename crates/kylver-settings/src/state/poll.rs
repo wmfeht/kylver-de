@@ -88,6 +88,7 @@ impl SettingsState {
         let mut changed = font_picker::drain_loaded(self, tx);
         changed |= self.drain_bluetooth_completions();
         changed |= self.drain_diagnostics_completions();
+        changed |= self.drain_update_check_completions();
         changed |= self.drain_network_device_completions();
         changed |= self.drain_color_profile_progress(now);
         changed |= self.tick_copied_network_detail(now);

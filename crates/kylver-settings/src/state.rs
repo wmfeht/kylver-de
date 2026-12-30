@@ -61,9 +61,11 @@ mod poll;
 mod rules;
 mod sync;
 mod theme_ownership;
+mod updates;
 mod window_styles;
 pub use color_picker::{ColorLayerTarget, CustomColorPickerState, hsv_to_rgb, rgb_to_hsv};
 pub use theme_ownership::{CloneThemeModalState, ResetStockModalState, ThemeOwnershipUiState};
+pub use updates::UPDATE_COMMAND_COPY_KEY;
 pub use window_styles::WindowStylesUiState;
 mod system;
 
@@ -210,6 +212,7 @@ pub(crate) struct HardwareOps {
     pub(crate) color_profile_ui: crate::pages::displays::color_profile_state::ColorProfileUiState,
     pub(crate) color_profile_worker: Option<color_profile::ColorProfileWorkerHandle>,
     pub(crate) display_identify_lease: displays::DisplayIdentifyLease,
+    pub(crate) updates: updates::UpdatesOpsState,
 }
 
 pub(crate) type SliderFlushFn = Rc<dyn Fn(&mut SettingsState, Instant, &mut Tx)>;
@@ -249,6 +252,7 @@ pub struct SettingsState {
     pub extensions: Vec<ExtensionSettingsDescriptor>,
     pub luau_configs: Vec<LuauConfigEntry>,
     pub diagnostics: SettingsDiagnostics,
+    pub updates: kylver_tokens::UpdateSnapshot,
     pub config_health: ConfigHealth,
     pub input_config: InputConfigSnapshot,
     pub displays: DisplaysSnapshot,
@@ -345,6 +349,7 @@ pub struct SettingsState {
     pub page_bar: ScrollBar,
     pub theme_bar: ScrollBar,
     pub sync_preview_bar: ScrollBar,
+    pub updates_notes_bar: ScrollBar,
 
     pub text_edits: HashMap<String, TextEdit>,
     pub draft_edits: HashMap<String, TextEdit>,
@@ -393,6 +398,7 @@ impl SettingsState {
             extensions: host.list_extensions(),
             luau_configs: host.luau_configs(),
             diagnostics: host.diagnostics(),
+            updates: updates::normalize_idle_update_snapshot(host.update_snapshot()),
             config_health: ConfigHealth::default(),
             input_config: host.load_input_config(),
             displays: host.load_displays(),
@@ -467,6 +473,7 @@ impl SettingsState {
             page_bar: settings_bar(),
             theme_bar: settings_bar(),
             sync_preview_bar: settings_bar(),
+            updates_notes_bar: settings_bar(),
             text_edits: HashMap::new(),
             draft_edits: HashMap::new(),
             slider_fields: HashMap::new(),
@@ -699,6 +706,7 @@ impl SettingsState {
         self.page_bar.release();
         self.theme_bar.release();
         self.sync_preview_bar.release();
+        self.updates_notes_bar.release();
         if page_changed && page != SettingsPage::Displays {
             self.clear_display_identify();
         }
@@ -777,6 +785,9 @@ impl SettingsState {
         self.refresh_power_lock();
         self.refresh_autostart();
         self.refresh_sync();
+        if !self.is_checking_for_updates() {
+            self.refresh_updates_snapshot();
+        }
         self.config_health = self.host.config_health();
 
         self.reconcile_extension_selection();

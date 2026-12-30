@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn slice_revisions_covers_all_slice2_domains() {
-    assert_eq!(ServiceSlice::ALL.len(), 20);
+    assert_eq!(ServiceSlice::ALL.len(), 21);
     let initial = SliceRevisions::initial();
     for slice in ServiceSlice::ALL {
         assert_eq!(initial.get(slice), 1);
@@ -26,11 +26,12 @@ fn slice_revisions_covers_all_slice2_domains() {
         ServiceSlice::Monitor,
         ServiceSlice::Polkit,
         ServiceSlice::PortalPicker,
+        ServiceSlice::Updates,
     ] {
         next.bump(slice);
         assert_eq!(next.get(slice), 2);
     }
-    assert_eq!(next.changed_slices(&initial).len(), 15);
+    assert_eq!(next.changed_slices(&initial).len(), 16);
     assert!(!next.any_changed(
         &initial,
         &[

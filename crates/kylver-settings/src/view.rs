@@ -173,6 +173,9 @@ fn navigation_items(state: &SettingsState, look: &KylverLook) -> El {
         nav_items = nav_items.child(header);
 
         for entry in group.entries {
+            if entry.page == SettingsPage::Updates && !kylver_tokens::updates::updater_enabled() {
+                continue;
+            }
             nav_items = nav_items.child(nav_button(state, look, entry));
         }
     }
@@ -525,6 +528,7 @@ fn page_content(state: &SettingsState, chrome: ChromeMode, menu_layer: &mut Vec<
             pages::power_lock::build_with_layout(state, content_width, chrome.compact, menu_layer)
         }
         SettingsPage::Startup => pages::startup::build_for_width(state, content_width, menu_layer),
+        SettingsPage::Updates => pages::updates::build(state),
         SettingsPage::System => pages::system::build(state),
     }
 }

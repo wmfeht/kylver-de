@@ -135,6 +135,7 @@ build() {
   fi
   export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
   export KYLVER_RECORDER_REQUIRE_LIBAV=1
+  export KYLVER_UPDATER="${KYLVER_UPDATER:-enabled}"
   local profile="${KYLVER_CARGO_PROFILE:-release}"
   cargo build --profile "$profile" --locked --offline \
     -p kylver \

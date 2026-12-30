@@ -40,6 +40,7 @@ pub(super) mod rules;
 pub(super) mod shell;
 pub(super) mod sync;
 pub(super) mod themes;
+pub(super) mod updates;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct DiagnosticsMockState {
@@ -166,6 +167,7 @@ struct InMemoryInner {
     fail_bluetooth_discovery: Option<String>,
     config_health: ConfigHealth,
     backup_reset_calls: Vec<ConfigFileKind>,
+    updates_mock: updates::UpdatesMockState,
 }
 
 pub struct InMemorySettingsHost {
@@ -194,6 +196,34 @@ impl InMemorySettingsHost {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_update_snapshot(&self, snapshot: kylver_tokens::UpdateSnapshot) {
+        self.lock().updates_mock.snapshot = snapshot;
+    }
+
+    pub fn set_update_check_override(&self, snapshot: Option<kylver_tokens::UpdateSnapshot>) {
+        self.lock().updates_mock.check_override = snapshot;
+    }
+
+    #[must_use]
+    pub fn update_check_calls(&self) -> Vec<bool> {
+        self.lock().updates_mock.check_calls.clone()
+    }
+
+    #[must_use]
+    pub fn launched_update_commands(&self) -> Vec<String> {
+        self.lock().updates_mock.launched_commands.clone()
+    }
+
+    #[must_use]
+    pub fn opened_release_urls(&self) -> Vec<String> {
+        self.lock().updates_mock.opened_urls.clone()
+    }
+
+    #[must_use]
+    pub fn shell_restarts(&self) -> u32 {
+        self.lock().updates_mock.shell_restarts
     }
 
     #[must_use]

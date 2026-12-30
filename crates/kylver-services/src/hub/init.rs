@@ -17,8 +17,8 @@ use crate::{
     LauncherSnapshot, MediaService, MonitorBrightnessService, MonitorSnapshot, NetworkService,
     NotificationPaths, NotificationService, PipeWireService, PolkitAgent, PortalPickerService,
     PowerService, SYSTEM_FLATPAK_APP_DIR, ShellConfig, SyncService, ThemePaletteSummary,
-    ThemeService, ThumbnailManager, TrayService, XdgIconCache, clipboard_history, notifications,
-    scan_path_executables_from, sync,
+    ThemeService, ThumbnailManager, TrayService, UpdatePaths, UpdateService, XdgIconCache,
+    clipboard_history, notifications, scan_path_executables_from, sync,
 };
 
 use super::decorations::evaluate_shell_decoration;
@@ -81,6 +81,7 @@ impl ServiceHub {
             leds_root: RwLock::new(None),
             polkit: startup.polkit,
             portal_picker: startup.portal_picker,
+            updates: startup.updates,
             thumbnails: startup.thumbnails,
             sync: startup.sync,
             input_store: startup.input_store,
@@ -132,6 +133,7 @@ struct Startup {
     monitors: MonitorBrightnessService,
     polkit: PolkitAgent,
     portal_picker: PortalPickerService,
+    updates: UpdateService,
     thumbnails: ThumbnailManager,
     sync: SyncService,
     input_store: kylver_tokens::InputConfigStore,
@@ -151,6 +153,8 @@ impl Startup {
             .theme_variant(&theme.committed_snapshot().active_preset);
         let sync = paths.load_sync();
         sync.set_default_tone(initial_variant);
+        let notifications = paths.load_notifications(&seed.config);
+        let updates = paths.load_updates(&seed.config, notifications.clone());
         let services = Self {
             theme,
             icon_cache,
@@ -194,10 +198,11 @@ impl Startup {
                     ClipboardHistoryService::in_memory(clipboard_history::DEFAULT_MAX_ENTRIES)
                 }),
 
-            notifications: paths.load_notifications(&seed.config),
+            notifications,
             thumbnails: ThumbnailManager::new(paths.cache_path("thumbnails")),
             polkit: PolkitAgent::offline(),
             portal_picker: PortalPickerService::offline(),
+            updates,
             sync,
             input_store: paths.load_input_store(),
             monitors,
@@ -244,6 +249,7 @@ impl Startup {
             monitor: MonitorSnapshot::default(),
             polkit: self.polkit.snapshot(),
             portal_picker: self.portal_picker.snapshot(),
+            updates: self.updates.snapshot(),
             slices: SliceRevisions::initial(),
             revision: 1,
         };
@@ -253,6 +259,29 @@ impl Startup {
 }
 
 impl ServicePaths {
+    fn load_updates(
+        &self,
+        config: &ShellConfig,
+        notifications: NotificationService,
+    ) -> UpdateService {
+        if let (Some(cache), Some(state)) = (self.cache_dir.as_ref(), self.state_dir.as_ref()) {
+            let paths = UpdatePaths {
+                check_cache: Some(cache.join(kylver_tokens::updates::UPDATE_CHECK_CACHE_FILENAME)),
+                notes_cache: Some(cache.join(kylver_tokens::updates::RELEASE_NOTES_CACHE_FILENAME)),
+                state_file: Some(state.join(kylver_tokens::updates::UPDATE_STATE_FILENAME)),
+            };
+            return UpdateService::from_parts(
+                config.updates,
+                kylver_tokens::BuildInfo::current(),
+                kylver_tokens::updates::detect_install_source(),
+                paths,
+                crate::updates::ProbeEndpoints::default(),
+                Some(notifications),
+                crate::updates::update_checks_disabled_by_env(),
+            );
+        }
+        UpdateService::offline_ephemeral(config.updates)
+    }
     fn cache_path(&self, name: &str) -> PathBuf {
         self.cache_dir
             .as_ref()
@@ -457,6 +486,9 @@ impl ServiceHubInner {
             .subscribe(self.on_change(ServiceSlice::Polkit, |s| &mut s.polkit));
         self.portal_picker
             .subscribe(self.on_change(ServiceSlice::PortalPicker, |s| &mut s.portal_picker));
+        self.updates.subscribe(Arc::new(
+            self.on_change(ServiceSlice::Updates, |s| &mut s.updates),
+        ));
         self.fcitx5
             .subscribe(self.on_change(ServiceSlice::Fcitx5, |s| &mut s.fcitx5));
         let weak = Arc::downgrade(self);

@@ -68,11 +68,12 @@ pub enum SettingsPage {
     Bluetooth,
     PowerLock,
     Startup,
+    Updates,
     System,
 }
 
 impl SettingsPage {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Appearance,
         Self::AppSync,
         Self::Bar,
@@ -89,6 +90,7 @@ impl SettingsPage {
         Self::Bluetooth,
         Self::PowerLock,
         Self::Startup,
+        Self::Updates,
         Self::System,
     ];
 
@@ -112,6 +114,7 @@ impl SettingsPage {
             "bluetooth" => Some(Self::Bluetooth),
             "power-lock" => Some(Self::PowerLock),
             "startup" => Some(Self::Startup),
+            "updates" => Some(Self::Updates),
             "system" => Some(Self::System),
             _ => None,
         }
@@ -224,7 +227,7 @@ impl SettingsPage {
             Self::Displays | Self::Input | Self::Audio | Self::Network | Self::Bluetooth => {
                 NavSection::Devices
             }
-            Self::PowerLock | Self::Startup | Self::System => NavSection::System,
+            Self::PowerLock | Self::Startup | Self::Updates | Self::System => NavSection::System,
         }
     }
 
@@ -243,7 +246,8 @@ impl SettingsPage {
             | Self::WindowStyles
             | Self::Windows
             | Self::Extensions
-            | Self::Audio => &[ConfigFileKind::Shell],
+            | Self::Audio
+            | Self::Updates => &[ConfigFileKind::Shell],
             Self::PowerLock | Self::System => &[ConfigFileKind::Shell, ConfigFileKind::Keybinds],
             Self::Keybinds => &[ConfigFileKind::Keybinds],
             Self::Input => &[ConfigFileKind::Input],
@@ -275,6 +279,7 @@ impl SettingsPage {
             Self::Bluetooth => ("Bluetooth", "bluetooth"),
             Self::PowerLock => ("Power", "power-lock"),
             Self::Startup => ("Startup Apps", "startup"),
+            Self::Updates => ("Updates", "updates"),
             Self::System => ("System & Diagnostics", "system"),
         }
     }
@@ -388,7 +393,7 @@ const DEVICES_ENTRIES: [NavEntry; 5] = [
     },
 ];
 
-const SYSTEM_ENTRIES: [NavEntry; 3] = [
+const SYSTEM_ENTRIES: [NavEntry; 4] = [
     NavEntry {
         page: SettingsPage::PowerLock,
         label: "Power",
@@ -400,6 +405,12 @@ const SYSTEM_ENTRIES: [NavEntry; 3] = [
         label: "Startup Apps",
         subtitle: "XDG autostart apps",
         icon: IconName::Rocket,
+    },
+    NavEntry {
+        page: SettingsPage::Updates,
+        label: "Updates",
+        subtitle: "Channel, source, releases",
+        icon: IconName::Refresh,
     },
     NavEntry {
         page: SettingsPage::System,
@@ -432,7 +443,7 @@ pub const NAV_GROUPS: &[NavGroup] = &[
     },
 ];
 
-pub const NAV_ENTRIES: [NavEntry; 17] = [
+pub const NAV_ENTRIES: [NavEntry; 18] = [
     PERSONALIZATION_ENTRIES[0],
     PERSONALIZATION_ENTRIES[1],
     PERSONALIZATION_ENTRIES[2],
@@ -450,11 +461,15 @@ pub const NAV_ENTRIES: [NavEntry; 17] = [
     SYSTEM_ENTRIES[0],
     SYSTEM_ENTRIES[1],
     SYSTEM_ENTRIES[2],
+    SYSTEM_ENTRIES[3],
 ];
 
 impl SettingsState {
     #[must_use]
     pub fn page_matches_search(&self, page: SettingsPage) -> bool {
+        if page == SettingsPage::Updates && !kylver_tokens::updates::updater_enabled() {
+            return false;
+        }
         let query = SearchQuery::parse(&self.search_query.text);
         if query.is_empty() {
             return true;
@@ -476,6 +491,7 @@ impl SettingsState {
             SettingsPage::Bluetooth => pages::bluetooth::matches_query(self, &query),
             SettingsPage::PowerLock => pages::power_lock::matches_query(self, &query),
             SettingsPage::Startup => pages::startup::matches_query(self, &query),
+            SettingsPage::Updates => pages::updates::matches_query(self, &query),
             SettingsPage::System => pages::system::matches_query(self, &query),
         }
     }
@@ -857,9 +873,14 @@ mod tests {
             Some(SettingsPage::Keybinds)
         );
         for dest in kylver_services::launcher::SETTINGS_DESTINATIONS {
+            let expected = if dest.slug == "updates" && !kylver_tokens::updates::updater_enabled() {
+                None
+            } else {
+                Some(dest.slug)
+            };
             assert_eq!(
                 SettingsPage::parse(dest.slug).map(SettingsPage::key),
-                Some(dest.slug),
+                expected,
                 "shared destination `{}` must round-trip",
                 dest.slug
             );

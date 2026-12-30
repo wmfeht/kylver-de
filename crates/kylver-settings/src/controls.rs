@@ -20,7 +20,8 @@ mod snapping;
 
 use buttons::{Action, ActionTone};
 pub use buttons::{
-    ActionButton, BadgeTone, KeycapSpec, badge_pill, conflict_link_pill, keybind_capture_keycap,
+    ActionButton, BadgeTone, KeycapSpec, badge_pill, badge_pill_on_backdrop, conflict_link_pill,
+    keybind_capture_keycap,
 };
 pub use canvas::MonitorCanvasState;
 pub(crate) use choices::choice_menu_sized;
@@ -259,6 +260,11 @@ pub fn panel_border(look: &KylverLook) -> Color {
 pub fn control_border(look: &KylverLook) -> Color {
     let base_bg = look.transparency.opaque(look.kit.c.bg_base);
     let surface = composite_srgb_over(card_surface(look), base_bg);
+    control_border_on_surface(look, surface)
+}
+
+#[must_use]
+pub fn control_border_on_surface(look: &KylverLook, surface: Color) -> Color {
     let border = look.border_base;
     let start = look.kit.alpha(border, border.a * 0.90);
     if linear_contrast_ratio(composite_srgb_over(start, surface), surface) >= 3.25 {

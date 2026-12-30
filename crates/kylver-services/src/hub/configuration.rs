@@ -37,6 +37,7 @@ impl ServiceHubInner {
     fn apply_config(&self, next: &ShellConfig) {
         let mut launcher_refresh_needed = false;
         let mut notifications_changed = false;
+        let mut updates_changed = false;
         self.mutate_slices(|snap| {
             if snap.config == *next {
                 return Vec::new();
@@ -44,6 +45,7 @@ impl ServiceHubInner {
             launcher_refresh_needed = snap.config.launcher.max_recent != next.launcher.max_recent
                 || snap.config.launcher.hidden_apps != next.launcher.hidden_apps;
             notifications_changed = snap.config.notifications != next.notifications;
+            updates_changed = snap.config.updates != next.updates;
             let slug = &snap.theme.active_preset;
             let variant_changed = snap.config.theme_variant(slug) != next.theme_variant(slug);
             snap.config = next.clone();
@@ -56,6 +58,10 @@ impl ServiceHubInner {
         });
         if notifications_changed {
             self.notifications.update_config(next.notifications.clone());
+        }
+        if updates_changed {
+            self.updates.apply_config(next.updates);
+            let _ = self.updates.refresh_from_disk();
         }
         if launcher_refresh_needed {
             self.refresh_launcher();

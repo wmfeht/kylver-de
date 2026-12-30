@@ -15,6 +15,7 @@ chrono.workspace = true
 chrono-tz.workspace = true
 frizbee.workspace = true
 futures-util.workspace = true
+hex.workspace = true
 ignore.workspace = true
 image.workspace = true
 jsonc-parser.workspace = true
@@ -24,6 +25,7 @@ kylver-protocol = { workspace = true, features = ["client"] }
 kylver-tokens.workspace = true
 libc.workspace = true
 notify.workspace = true
+ring.workspace = true
 rustix = { workspace = true, features = ["event"] }
 serde.workspace = true
 serde_json.workspace = true

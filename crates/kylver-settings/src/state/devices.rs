@@ -74,6 +74,7 @@ impl SettingsState {
             | SettingsPage::Extensions
             | SettingsPage::Input
             | SettingsPage::Startup
+            | SettingsPage::Updates
             | SettingsPage::System => false,
         }
     }

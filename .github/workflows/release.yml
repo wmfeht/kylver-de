@@ -76,13 +76,35 @@ jobs:
           fi
 
           pkgver=""
+          release_tag=""
+          build_kind="dev"
+          install_provider=""
           if [[ "${EVENT_NAME}" == "push" ]]; then
+            release_tag="${REF_NAME}"
+            install_provider="github-release"
             raw="${REF_NAME#v}"
-            pkgver="$(printf '%s' "${raw}" | tr '-' '.' | sed -E 's/\.+/./g; s/^\.//; s/\.$//')"
+            if [[ "${raw}" == *-* ]]; then
+              core="${raw%%-*}"
+              pre="${raw#*-}"
+              pre_clean="$(printf '%s' "${pre}" | tr '-' '.' | sed -E 's/\.+/./g; s/^\.//; s/\.$//')"
+              if [[ "${pre_clean}" == nightly || "${pre_clean}" == nightly.* ]]; then
+                pre_clean="a0${pre_clean}"
+              fi
+              pkgver="${core}${pre_clean}"
+            else
+              pkgver="${raw}"
+            fi
             if [[ ! "${pkgver}" =~ ^[A-Za-z0-9][A-Za-z0-9._]*$ ]]; then
               echo "error: derived pkgver '${pkgver}' from tag '${REF_NAME}' is invalid" >&2
               exit 1
             fi
+            case "${release_tag}" in
+              *-nightly.*) build_kind="nightly" ;;
+              *-alpha.*) build_kind="alpha" ;;
+              *-beta.*) build_kind="beta" ;;
+              *-rc.*) build_kind="rc" ;;
+              *) build_kind="stable" ;;
+            esac
           elif [[ -n "${INPUT_PKGVER}" ]]; then
             pkgver="${INPUT_PKGVER}"
             if [[ ! "${pkgver}" =~ ^[A-Za-z0-9][A-Za-z0-9._]*$ ]]; then
@@ -91,13 +113,19 @@ jobs:
             fi
           fi
 
+          source_commit="$(git rev-parse --verify HEAD)"
+
           {
             echo "msrv=${msrv}"
             echo "pkgver=${pkgver}"
             echo "pkgrel=${pkgrel}"
+            echo "release_tag=${release_tag}"
+            echo "build_kind=${build_kind}"
+            echo "install_provider=${install_provider}"
+            echo "source_commit=${source_commit}"
           } >> "${GITHUB_OUTPUT}"
 
-          echo "Resolved MSRV=${msrv} PKGVER=${pkgver:-<auto>} PKGREL=${pkgrel}"
+          echo "Resolved MSRV=${msrv} PKGVER=${pkgver:-<auto>} PKGREL=${pkgrel} TAG=${release_tag:-<none>} KIND=${build_kind} COMMIT=${source_commit}"
 
       - name: Cache Cargo registry and git dependencies
         uses: actions/cache@v4
@@ -128,6 +156,11 @@ jobs:
         env:
           PKGVER: ${{ steps.meta.outputs.pkgver }}
           PKGREL: ${{ steps.meta.outputs.pkgrel }}
+          KYLVER_RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          KYLVER_BUILD_COMMIT: ${{ steps.meta.outputs.source_commit }}
+          KYLVER_BUILD_KIND: ${{ steps.meta.outputs.build_kind }}
+          KYLVER_INSTALL_PROVIDER: ${{ steps.meta.outputs.install_provider }}
+          KYLVER_UPDATER: enabled
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/arch-out" "${RUNNER_TEMP}/cargo-cache"
@@ -141,6 +174,11 @@ jobs:
             -e "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" \
             -e "PKGVER=${PKGVER}" \
             -e "PKGREL=${PKGREL}" \
+            -e "KYLVER_RELEASE_TAG=${KYLVER_RELEASE_TAG}" \
+            -e "KYLVER_BUILD_COMMIT=${KYLVER_BUILD_COMMIT}" \
+            -e "KYLVER_BUILD_KIND=${KYLVER_BUILD_KIND}" \
+            -e "KYLVER_INSTALL_PROVIDER=${KYLVER_INSTALL_PROVIDER}" \
+            -e "KYLVER_UPDATER=${KYLVER_UPDATER}" \
             kylver-arch-builder:ci \
             bash -euo pipefail -c '
               git config --global --add safe.directory /src
@@ -213,10 +251,68 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+    outputs:
+      source_commit: ${{ steps.meta.outputs.source_commit }}
+
+  sign:
+    name: Sign release update manifest
+    needs: build-arch
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment: release-signing
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout signing tooling from workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+
+      - name: Download built Arch package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: arch-pkg-x86_64
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Generate and sign update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          UPDATE_SIGNING_KEY_NEXT: ${{ secrets.UPDATE_SIGNING_KEY_NEXT }}
+          TAG_NAME: ${{ github.ref_name }}
+          SOURCE_COMMIT: ${{ needs.build-arch.outputs.source_commit }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          pkgs=("${RUNNER_TEMP}/release-assets"/kylver-de-*-x86_64.pkg.tar.zst)
+          shopt -u nullglob
+          if [[ "${#pkgs[@]}" -ne 1 ]]; then
+            echo "error: expected 1 x86_64 package to sign, found ${#pkgs[@]}" >&2
+            exit 1
+          fi
+          mkdir -p "${RUNNER_TEMP}/signed-manifest"
+          python3 scripts/sign_update_manifest.py \
+            --repository "${GH_REPO}" \
+            --tag "${TAG_NAME}" \
+            --source-commit "${SOURCE_COMMIT}" \
+            --artifact "x86_64-unknown-linux-gnu:arch-pkg:${pkgs[0]}" \
+            --trust-store data/update-keys.json \
+            --out-dir "${RUNNER_TEMP}/signed-manifest"
+
+      - name: Upload signed update metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-update-manifest
+          path: |
+            ${{ runner.temp }}/signed-manifest/kylver-update-manifest.json
+            ${{ runner.temp }}/signed-manifest/kylver-update-manifest.signatures.json
+          if-no-files-found: error
+          retention-days: 14
+
   release:
     name: Publish GitHub Release
-    needs: build-arch
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-arch, sign]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -227,11 +323,47 @@ jobs:
           name: arch-pkg-x86_64
           path: ${{ runner.temp }}/release-assets
 
-      - name: Verify checksums before publishing
+      - name: Download signed update metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: signed-update-manifest
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Verify checksums and manifest parity before publishing
+        env:
+          TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           cd "${RUNNER_TEMP}/release-assets"
           sha256sum -c SHA256SUMS
+          python3 -c '
+          import hashlib, json, os
+          with open("kylver-update-manifest.json", "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+          expected_tag = os.environ["TAG_NAME"]
+          got_tag = manifest["tag"]
+          assert got_tag == expected_tag, f"manifest tag mismatch: {got_tag} != {expected_tag}"
+          matches = [
+              entry for entry in manifest["artifacts"]
+              if entry.get("target") == "x86_64-unknown-linux-gnu"
+              and entry.get("format") == "arch-pkg"
+          ]
+          assert len(matches) == 1, f"expected 1 x86_64 arch-pkg artifact, found {len(matches)}"
+          art = matches[0]
+          path = art["name"]
+          assert os.path.basename(path) == path and os.path.isfile(path), f"invalid artifact path: {path}"
+          h = hashlib.sha256()
+          total = 0
+          with open(path, "rb") as af:
+              for chunk in iter(lambda: af.read(1024 * 1024), b""):
+                  total += len(chunk)
+                  h.update(chunk)
+          expected_size = art["size"]
+          assert total == expected_size, f"manifest size mismatch: {total} != {expected_size}"
+          actual = h.hexdigest()
+          expected_sha = art["sha256"]
+          assert actual == expected_sha, f"manifest sha256 mismatch: {actual} != {expected_sha}"
+          '
           ls -lh
 
       - name: Create or update GitHub Release
@@ -244,10 +376,15 @@ jobs:
           cd "${RUNNER_TEMP}/release-assets"
 
           shopt -s nullglob
-          assets=(kylver-de-*.pkg.tar.zst SHA256SUMS)
+          assets=(
+            kylver-de-*.pkg.tar.zst
+            kylver-update-manifest.json
+            kylver-update-manifest.signatures.json
+            SHA256SUMS
+          )
           shopt -u nullglob
 
-          if [[ "${#assets[@]}" -lt 2 ]]; then
+          if [[ "${#assets[@]}" -lt 4 ]]; then
             echo "error: missing expected release assets in ${RUNNER_TEMP}/release-assets" >&2
             ls -la >&2
             exit 1

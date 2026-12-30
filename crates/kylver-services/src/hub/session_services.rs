@@ -50,6 +50,50 @@ impl ServiceHub {
         // Primary sysfs display/keyboard backlight initial snapshot (only when live session
         //     services are started and no test override was installed).
         self.probe_backlights(&rt);
+
+        self.start_update_scheduler(&rt, &running);
+    }
+
+    fn start_update_scheduler(&self, rt: &tokio::runtime::Handle, running: &Arc<AtomicBool>) {
+        if !kylver_tokens::updates::updater_enabled() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let running_flag = Arc::clone(running);
+        let rt_handle = rt.clone();
+        let wakeup = self.inner.updates.wakeup_notifier();
+        let task = rt.spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(crate::updates::STARTUP_CHECK_DELAY) => {}
+                () = wakeup.notified() => {}
+            }
+            loop {
+                if !running_flag.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let _ = inner.updates.refresh_from_disk();
+                let _ = inner.updates.refresh_binary_state();
+                if inner.updates.should_run_automatic_check() {
+                    let connectivity = inner.snapshot_arc().network.connectivity;
+                    let offline = matches!(
+                        connectivity,
+                        crate::ConnectivityState::None | crate::ConnectivityState::Portal
+                    );
+                    if !offline {
+                        inner.updates.spawn_check(&rt_handle, false);
+                    }
+                }
+                drop(inner);
+                tokio::select! {
+                    () = tokio::time::sleep(crate::updates::DAILY_CHECK_INTERVAL) => {}
+                    () = wakeup.notified() => {}
+                }
+            }
+        });
+        self.record_task(task);
     }
 
     fn start_snapshot_feeds(&self, rt: &tokio::runtime::Handle, running: &Arc<AtomicBool>) {
@@ -68,11 +112,27 @@ impl ServiceHub {
             Arc::clone(running),
             self.snapshot_feed(ServiceSlice::Media, |s| &mut s.media),
         ));
-        self.record_task(self.inner.network.start(
-            rt,
-            Arc::clone(running),
-            self.snapshot_feed(ServiceSlice::Network, |s| &mut s.network),
-        ));
+        let weak = Arc::downgrade(&self.inner);
+        self.record_task(
+            self.inner
+                .network
+                .start(rt, Arc::clone(running), move |next| {
+                    if let Some(inner) = weak.upgrade() {
+                        let prev_offline = matches!(
+                            inner.snapshot_arc().network.connectivity,
+                            crate::ConnectivityState::None | crate::ConnectivityState::Portal
+                        );
+                        let next_offline = matches!(
+                            next.connectivity,
+                            crate::ConnectivityState::None | crate::ConnectivityState::Portal
+                        );
+                        inner.set_slice(ServiceSlice::Network, |s| &mut s.network, next);
+                        if prev_offline && !next_offline {
+                            inner.updates.notify_wakeup();
+                        }
+                    }
+                }),
+        );
         self.record_task(self.inner.power.start(
             rt,
             Arc::clone(running),

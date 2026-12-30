@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    card_surface, composite_srgb_over, control_border, mono_font, panel_border,
-    readable_body_ink_for_fills, small_medium_font,
+    card_surface, composite_srgb_over, control_border, control_border_on_surface, mono_font,
+    panel_border, readable_body_ink, readable_body_ink_for_fills, readable_danger_ink_for_fills,
+    small_medium_font,
 };
 use crate::state::SettingsState;
 use kylver_kit::{IconName, KylverLook};
@@ -108,13 +109,32 @@ impl Action {
             );
         }
         match self.tone {
-            ActionTone::Default => (look.fill.muted, control_border(look), c.text_base, c.hover),
+            ActionTone::Default => {
+                let surface = self.effective_surface(look);
+                let ink = readable_body_ink_for_fills(
+                    look,
+                    surface,
+                    &[look.fill.muted, c.hover, c.pressed],
+                    c.text_base,
+                );
+                (
+                    look.fill.muted,
+                    control_border_on_surface(look, surface),
+                    ink,
+                    c.hover,
+                )
+            }
             ActionTone::Accent => {
                 let fill = kit.alpha(c.bg_accent, 0.18);
                 let hover = kit.alpha(c.bg_accent, 0.26);
                 let surface = self.effective_surface(look);
-                let ink = readable_body_ink_for_fills(look, surface, &[fill, hover], c.text_accent);
-                (fill, kit.alpha(c.bg_accent, 0.55), ink, hover)
+                let ink = readable_body_ink_for_fills(
+                    look,
+                    surface,
+                    &[fill, hover, c.pressed],
+                    c.text_accent,
+                );
+                (fill, kit.alpha(look.border_accent, 0.85), ink, hover)
             }
             ActionTone::Danger => (
                 c.danger.bg,
@@ -194,18 +214,37 @@ pub enum BadgeTone {
 
 #[must_use]
 pub fn badge_pill(look: &KylverLook, label: impl Into<String>, tone: BadgeTone) -> El {
+    badge_pill_on_backdrop(look, label, tone, Color::TRANSPARENT)
+}
+
+#[must_use]
+pub fn badge_pill_on_backdrop(
+    look: &KylverLook,
+    label: impl Into<String>,
+    tone: BadgeTone,
+    backdrop: Color,
+) -> El {
     let kit = &look.kit;
     let c = &kit.c;
-    let (fill, border, ink) = match tone {
+    let base_bg = look.transparency.opaque(c.bg_base);
+    let card = composite_srgb_over(card_surface(look), base_bg);
+    let surface = composite_srgb_over(backdrop, card);
+    let (fill, border, preferred_ink, semantic) = match tone {
         BadgeTone::Accent => (
             kit.alpha(c.bg_accent, 0.16),
             kit.alpha(c.bg_accent, 0.45),
             c.text_accent,
+            false,
         ),
-        BadgeTone::Muted => (look.fill.muted, panel_border(look), c.text_muted),
-        BadgeTone::Success => (c.success.bg, c.success.border, c.success.fg),
-        BadgeTone::Warning => (c.warning.bg, c.warning.border, c.warning.fg),
-        BadgeTone::Danger => (c.danger.bg, c.danger.border, c.danger.fg),
+        BadgeTone::Muted => (look.fill.muted, panel_border(look), c.text_muted, false),
+        BadgeTone::Success => (c.success.bg, c.success.border, c.success.fg, true),
+        BadgeTone::Warning => (c.warning.bg, c.warning.border, c.warning.fg, true),
+        BadgeTone::Danger => (c.danger.bg, c.danger.border, c.danger.fg, true),
+    };
+    let ink = if semantic {
+        readable_danger_ink_for_fills(look, surface, &[fill], preferred_ink)
+    } else {
+        readable_body_ink(look, surface, fill, preferred_ink)
     };
     row()
         .px(8.0)
