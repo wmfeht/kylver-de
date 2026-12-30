@@ -27,15 +27,37 @@ pub fn validate_arch_pkgver(pkgver: &str) -> Result<()> {
 }
 
 pub fn sanitize_cargo_version_for_arch(raw: &str) -> Result<String> {
-    let mut sanitized = String::with_capacity(raw.len());
-    for ch in raw.trim().chars().filter_map(arch_version_char) {
-        if ch != '.' || !sanitized.ends_with('.') {
-            sanitized.push(ch);
+    let trimmed_raw = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let (core, prerelease) = match trimmed_raw.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
+        _ => (trimmed_raw, None),
+    };
+    let mut sanitized = sanitize_segment(core);
+    if let Some(pre) = prerelease {
+        let pre_clean = sanitize_segment(pre);
+        if !pre_clean.is_empty() {
+            // Arch vercmp orders letter suffixes before the bare release and compares letters
+            // lexicographically (`a < alpha < beta < rc`), so prefix `nightly` with `a0` to keep
+            // `0.2.0a0nightly.* < 0.2.0alpha.1 < 0.2.0beta.1 < 0.2.0rc.1 < 0.2.0`.
+            if pre_clean.starts_with("nightly.") || pre_clean == "nightly" {
+                sanitized.push_str("a0");
+            }
+            sanitized.push_str(&pre_clean);
         }
     }
     let trimmed = sanitized.trim_matches('.');
     validate_arch_pkgver(trimmed)?;
     Ok(trimmed.to_owned())
+}
+
+fn sanitize_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars().filter_map(arch_version_char) {
+        if ch != '.' || !out.ends_with('.') {
+            out.push(ch);
+        }
+    }
+    out.trim_matches('.').to_owned()
 }
 
 fn arch_version_char(ch: char) -> Option<char> {

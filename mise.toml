@@ -64,6 +64,7 @@ env -u DISPLAY -u WAYLAND_SOCKET -u HYPRLAND_INSTANCE_SIGNATURE -u SWAYSOCK -u K
   KYLVER_SYNC_DIR="$PWD/sync" \
   KYLVER_SEARCH_PROVIDERS_DIR="$PWD/search_providers" \
   KYLVER_RULES_DIR="$PWD/rules" \
+  KYLVER_DISABLE_UPDATE_CHECK=1 \
   bash -euo pipefail -c '
     use_nextest=0
     if command -v cargo-nextest >/dev/null 2>&1; then

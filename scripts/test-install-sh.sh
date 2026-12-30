@@ -13,6 +13,24 @@ FAIL_COUNT=0
 TMP_ROOT="$(mktemp -d)"
 trap 'rm -rf "${TMP_ROOT}"' EXIT
 
+SIGNING_DIR="${TMP_ROOT}/signing"
+mkdir -p "${SIGNING_DIR}"
+TEST_KEY_PEM="${SIGNING_DIR}/test-key.pem"
+TEST_TRUST_STORE="${SIGNING_DIR}/test-keys.json"
+TEST_INSTALLER="${SIGNING_DIR}/install.sh"
+
+openssl genpkey -algorithm ED25519 -out "${TEST_KEY_PEM}" >/dev/null 2>&1
+TEST_PUB_HEX="$(python3 -c '
+import sys
+sys.path.insert(0, sys.argv[1])
+import sign_update_manifest as s
+from pathlib import Path
+print(s.extract_raw_ed25519_pubkey(Path(sys.argv[2]), {}).hex())
+' "${SCRIPT_DIR}" "${TEST_KEY_PEM}")"
+printf '["%s"]\n' "${TEST_PUB_HEX}" > "${TEST_TRUST_STORE}"
+sed "s/^RELEASE_PUBLIC_KEYS=()/RELEASE_PUBLIC_KEYS=(\"${TEST_PUB_HEX}\")/" "${INSTALLER}" > "${TEST_INSTALLER}"
+chmod +x "${TEST_INSTALLER}"
+
 pass() {
   PASS_COUNT=$((PASS_COUNT + 1))
   printf 'PASS: %s\n' "$1"
@@ -116,6 +134,13 @@ if [[ "${1:-}" == "-Qq" ]]; then
   grep -Fxq "${2:-}" "${MOCK_INSTALLED_PKGS}"
   exit $?
 fi
+if [[ "${1:-}" == "-Q" ]]; then
+  if grep -Fxq "${2:-}" "${MOCK_INSTALLED_PKGS}"; then
+    printf '%s %s\n' "${2}" "${MOCK_KYLVER_VERSION:-0.1.0.alpha.1-1}"
+    exit 0
+  fi
+  exit 1
+fi
 if [[ "${1:-}" == "-S" ]]; then
   shift
   while [[ $# -gt 0 ]]; do
@@ -211,6 +236,7 @@ out=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
+    --proto|--proto-redir|--max-redirs|--connect-timeout|--max-time|--max-filesize) shift 2 ;;
     -*) shift ;;
     *) url="$1"; shift ;;
   esac
@@ -218,6 +244,10 @@ done
 if [[ -n "${MOCK_CURL_DIR:-}" ]]; then
   if [[ "${url}" == *"/releases/latest" && -f "${MOCK_CURL_DIR}/latest.json" ]]; then
     if [[ -n "${out}" ]]; then cp "${MOCK_CURL_DIR}/latest.json" "${out}"; else cat "${MOCK_CURL_DIR}/latest.json"; fi
+    exit 0
+  fi
+  if [[ "${url}" == *"/releases?per_page="* && -f "${MOCK_CURL_DIR}/releases.json" ]]; then
+    if [[ -n "${out}" ]]; then cp "${MOCK_CURL_DIR}/releases.json" "${out}"; else cat "${MOCK_CURL_DIR}/releases.json"; fi
     exit 0
   fi
   local_name="$(basename "${url}")"
@@ -236,6 +266,7 @@ EOF
 run_in_box() {
   local box="$1"
   shift
+  local installer_bin="${MOCK_INSTALLER_BIN:-${TEST_INSTALLER}}"
   env \
     PATH="${box}/bin:/usr/bin:/bin" \
     HOME="${box}/home" \
@@ -249,12 +280,14 @@ run_in_box() {
     KYLVER_REPO_ROOT="${REPO_ROOT}" \
     KYLVER_RELEASE_BASE_URL="https://mock.local/releases" \
     KYLVER_API_URL="https://mock.local/releases/latest" \
+    KYLVER_API_LIST_URL="https://mock.local/releases?per_page=30" \
     MOCK_LOG="${box}/commands.log" \
     MOCK_INSTALLED_PKGS="${box}/installed-pkgs.txt" \
+    MOCK_KYLVER_VERSION="${MOCK_KYLVER_VERSION:-0.1.0.alpha.1-1}" \
     MOCK_LSPCI="${MOCK_LSPCI:-}" \
     MOCK_VIRT="${MOCK_VIRT:-none}" \
     MOCK_CURL_DIR="${MOCK_CURL_DIR:-}" \
-    bash "${INSTALLER}" "$@"
+    bash "${installer_bin}" "$@"
 }
 
 setup_os_release() {
@@ -271,15 +304,35 @@ setup_fake_release() {
   local rel_dir="${box}/releases"
   mkdir -p "${rel_dir}"
 
-  local pkg_name="kylver-de-0.1.0-1-${arch}.pkg.tar.zst"
+  local raw_ver="${tag#v}"
+  local pkgver="${raw_ver}"
+  if [[ "${raw_ver}" == *-* ]]; then
+    pkgver="${raw_ver%%-*}${raw_ver#*-}"
+  fi
+  local pkg_name="kylver-de-${pkgver}-1-${arch}.pkg.tar.zst"
   printf 'fake-pkg-payload-%s-%s\n' "${tag}" "${arch}" > "${rel_dir}/${pkg_name}"
   local sum
   sum="$(sha256sum "${rel_dir}/${pkg_name}" | awk '{ print $1 }')"
   printf '%s  %s\n' "${sum}" "${pkg_name}" > "${rel_dir}/SHA256SUMS"
   printf '{"tag_name":"%s"}\n' "${tag}" > "${rel_dir}/latest.json"
 
+  UPDATE_SIGNING_KEY="$(cat "${TEST_KEY_PEM}")" python3 "${SCRIPT_DIR}/sign_update_manifest.py" \
+    --repository "wmfeht/kylver-de" \
+    --tag "${tag}" \
+    --source-commit "0123456789abcdef0123456789abcdef01234567" \
+    --artifact "${arch}-unknown-linux-gnu:arch-pkg:${rel_dir}/${pkg_name}" \
+    --trust-store "${TEST_TRUST_STORE}" \
+    --out-dir "${rel_dir}"
+
   if [[ "${tamper}" -eq 1 ]]; then
-    printf 'tampered-payload\n' > "${rel_dir}/${pkg_name}"
+    # Keep identical byte length so tampering exercises the SHA-256 verification path.
+    local orig_len
+    orig_len="$(wc -c < "${rel_dir}/${pkg_name}" | tr -d '[:space:]')"
+    python3 -c '
+import sys
+p, n = sys.argv[1], int(sys.argv[2])
+open(p, "wb").write(b"X" * n)
+' "${rel_dir}/${pkg_name}" "${orig_len}"
   fi
   printf '%s\n' "${rel_dir}"
 }
@@ -459,7 +512,10 @@ test_arch_install_and_sha256() {
   setup_os_release "${box}" 'ID=arch'
   rel_dir="$(setup_fake_release "${box}" "v0.1.0" "x86_64" 0)"
   out="$(MOCK_CURL_DIR="${rel_dir}" MOCK_LSPCI="03:00.0 VGA compatible controller: AMD Radeon" run_in_box "${box}" --yes)"
-  assert_contains "verifies SHA-256 checksum" "${out}" "Checksum verified."
+  assert_contains "verifies Ed25519 signature" "${out}" "Signature verified."
+  assert_contains "verifies signed SHA-256 digest" "${out}" "Digest verified."
+  assert_file_exists "writes installer state file" "${box}/state/install-source.toml"
+  assert_contains "installer state records release-pkg origin" "$(cat "${box}/state/install-source.toml")" 'origin = "release-pkg"'
   assert_contains "runs post-install health check" "${out}" "doctor: ok"
   log="$(cat "${box}/commands.log")"
   assert_contains "installs package with pacman -U" "${log}" "pacman -U --needed --noconfirm"
@@ -661,7 +717,7 @@ test_review_regressions() {
   no_jq_bin="${box}/no-jq-bin"
   mkdir -p "${no_jq_bin}"
   local cmd tool_path
-  for cmd in awk bash basename cat cp cut dirname env find grep head id install ln ls mkdir mktemp mv printf readlink rm rmdir sed sha256sum sort tail tee tr uname wc; do
+  for cmd in awk bash basename cat chmod cp cut dirname env find grep head id install ln ls mkdir mktemp mv openssl printf python3 readlink rm rmdir sed sha256sum sort tail tee tr uname wc; do
     tool_path="$(command -v "${cmd}" || true)"
     [[ -n "${tool_path}" ]] && ln -sf "${tool_path}" "${no_jq_bin}/${cmd}"
   done
@@ -682,9 +738,9 @@ test_review_regressions() {
     MOCK_LOG="${box}/commands.log" \
     MOCK_INSTALLED_PKGS="${box}/installed-pkgs.txt" \
     MOCK_CURL_DIR="${rel_dir}" \
-    bash "${INSTALLER}" --yes --minimal)"
+    bash "${TEST_INSTALLER}" --yes --minimal)"
   assert_contains "compact JSON without jq resolves tag_name v0.1.0" "${out}" "(v0.1.0)"
-  assert_contains "compact JSON without jq verifies checksum" "${out}" "Checksum verified."
+  assert_contains "compact JSON without jq verifies signed digest" "${out}" "Digest verified."
 
   printf '{"url":"https://example.test","tag_name":"../evil"}\n' > "${rel_dir}/latest.json"
   set +e
@@ -704,7 +760,7 @@ test_review_regressions() {
     MOCK_LOG="${box}/commands.log" \
     MOCK_INSTALLED_PKGS="${box}/installed-pkgs.txt" \
     MOCK_CURL_DIR="${rel_dir}" \
-    bash "${INSTALLER}" --yes --minimal 2>&1)"; rc=$?
+    bash "${TEST_INSTALLER}" --yes --minimal 2>&1)"; rc=$?
   set -e
   assert_eq "invalid tag_name rejected without jq" "1" "${rc}"
   assert_contains "invalid tag_name reports unavailable release" "${out}" "Could not determine latest prebuilt release"
@@ -926,6 +982,66 @@ test_curl_pipe_mode() {
   assert_contains "curl-pipe bash -s --dry-run works" "${out}" "Target profile : arch"
 }
 
+test_signed_manifest_and_upgrade() {
+  local box rel_dir out log rc
+
+  # (a) Unsigned release (only SHA256SUMS, no signed manifest) fails closed.
+  box="$(new_sandbox unsigned-release)"
+  setup_os_release "${box}" 'ID=arch'
+  rel_dir="$(setup_fake_release "${box}" "v0.2.0" "x86_64" 0)"
+  rm -f "${rel_dir}/kylver-update-manifest.json" "${rel_dir}/kylver-update-manifest.signatures.json"
+  set +e
+  out="$(MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --yes 2>&1)"; rc=$?
+  set -e
+  assert_eq "unsigned release fails closed" "1" "${rc}"
+  assert_contains "unsigned release reports missing manifest" "${out}" "No signed release manifest"
+
+  # (b) Tampered manifest bytes fail Ed25519 signature verification.
+  box="$(new_sandbox tampered-manifest)"
+  setup_os_release "${box}" 'ID=arch'
+  rel_dir="$(setup_fake_release "${box}" "v0.2.0" "x86_64" 0)"
+  printf ' ' >> "${rel_dir}/kylver-update-manifest.json"
+  set +e
+  out="$(MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --yes 2>&1)"; rc=$?
+  set -e
+  assert_eq "tampered manifest fails signature check" "1" "${rc}"
+  assert_contains "tampered manifest reports untrusted signature" "${out}" "no trusted release key signed"
+
+  # (c) Real install.sh with empty RELEASE_PUBLIC_KEYS fails closed.
+  box="$(new_sandbox empty-trust-store)"
+  setup_os_release "${box}" 'ID=arch'
+  rel_dir="$(setup_fake_release "${box}" "v0.2.0" "x86_64" 0)"
+  set +e
+  out="$(MOCK_INSTALLER_BIN="${INSTALLER}" MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --yes 2>&1)"; rc=$?
+  set -e
+  assert_eq "empty production trust store fails closed" "1" "${rc}"
+  assert_contains "empty trust store reports missing keys" "${out}" "no trusted release public keys"
+
+  # (d) --upgrade upgrades existing install without touching DM/groups and updates state.
+  box="$(new_sandbox upgrade-flow)"
+  setup_os_release "${box}" 'ID=arch'
+  printf 'kylver-de\n' > "${box}/installed-pkgs.txt"
+  rel_dir="$(setup_fake_release "${box}" "v0.2.0" "x86_64" 0)"
+  out="$(MOCK_KYLVER_VERSION="0.1.0.alpha.1-1" MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --upgrade --yes)"
+  assert_contains "--upgrade verifies signature" "${out}" "Signature verified."
+  assert_contains "--upgrade prints shell restart guidance" "${out}" "systemctl --user restart kylver-shell.service"
+  assert_contains "--upgrade writes installed_tag to state" "$(cat "${box}/state/install-source.toml")" 'installed_tag = "v0.2.0"'
+  log="$(cat "${box}/commands.log")"
+  assert_contains "--upgrade runs pacman -U" "${log}" "pacman -U --noconfirm"
+  assert_not_contains "--upgrade skips usermod" "${log}" "usermod"
+
+  # (e) --upgrade refuses downgrade without --allow-downgrade.
+  set +e
+  out="$(MOCK_KYLVER_VERSION="0.3.0-1" MOCK_CURL_DIR="${rel_dir}" run_in_box "${box}" --upgrade --yes 2>&1)"; rc=$?
+  set -e
+  assert_eq "--upgrade refuses downgrade by default" "1" "${rc}"
+  assert_contains "--upgrade downgrade refusal message" "${out}" "refusing to downgrade"
+
+  # (f) --uninstall removes installer state file.
+  run_in_box "${box}" --uninstall --yes >/dev/null
+  assert_file_missing "--uninstall removes install-source.toml state" "${box}/state/install-source.toml"
+}
+
 main() {
   test_syntax_and_lint
   test_cli_validation
@@ -940,6 +1056,7 @@ main() {
   test_from_source_and_fallback
   test_review_regressions
   test_curl_pipe_mode
+  test_signed_manifest_and_upgrade
 
   printf '\nSummary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
   [[ "${FAIL_COUNT}" -eq 0 ]]
