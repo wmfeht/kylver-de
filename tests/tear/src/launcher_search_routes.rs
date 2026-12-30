@@ -100,6 +100,9 @@ impl LauncherApp {
             theme_palettes: Default::default(),
             command_history: Default::default(),
             launcher_history: Default::default(),
+            app_overrides: Default::default(),
+            file_index: Default::default(),
+            provider_diagnostics: Default::default(),
             path_executables: Vec::new(),
         }
     }
@@ -324,6 +327,7 @@ fn make_app(
         keywords,
         categories: vec!["Utility".to_owned()],
         terminal,
+        prefers_non_default_gpu: false,
         startup_wm_class: None,
         badge: if terminal {
             AppBadge::Tui

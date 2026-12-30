@@ -146,9 +146,49 @@ target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-compositor/target}"
 tear test --host "${target_dir}/debug/kylver-tear-compositor" "$@"
 '''
 
+[tasks.test-tear-wayland-core]
+description = "Run Tear model-based test suite across core Wayland shell, seat, security-context, and shell-protocol state machines"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --manifest-path tests/tear-wayland-core/Cargo.toml
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-wayland-core/target}"
+tear test --host "${target_dir}/debug/kylver-tear-wayland-core" "$@"
+'''
+
+[tasks.test-tear-wayland-input]
+description = "Run Tear model-based test suite across Wayland IME, virtual keyboard, clipboard/data-control, and XWayland bridge state machines"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --manifest-path tests/tear-wayland-input/Cargo.toml
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-wayland-input/target}"
+tear test --host "${target_dir}/debug/kylver-tear-wayland-input" "$@"
+'''
+
+[tasks.test-tear-portal-capture]
+description = "Run Tear model-based test suite across Wayland image-capture, session-lock/idle, and XDG Desktop Portal/PipeWire state machines"
+raw_args = true
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build --manifest-path tests/tear-portal-capture/Cargo.toml
+target_dir="${CARGO_TARGET_DIR:-$PWD/tests/tear-portal-capture/target}"
+tear test --host "${target_dir}/debug/kylver-tear-portal-capture" "$@"
+'''
+
 [tasks.test-tear-all]
 description = "Run all Tear model-based test suites across the entire repository"
-depends = ["test-tear", "test-tear-ui", "test-tear-compositor"]
+depends = [
+  "test-tear",
+  "test-tear-ui",
+  "test-tear-compositor",
+  "test-tear-wayland-core",
+  "test-tear-wayland-input",
+  "test-tear-portal-capture",
+]
 
 [tasks.deny]
 description = "Check crate layering rules, licenses, advisories, and sources"

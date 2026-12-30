@@ -1097,6 +1097,7 @@ dependencies = [
  "kylver-tokens",
  "rune",
  "rune-fx",
+ "rune-wgsl",
  "rustix 1.1.6",
  "serde",
  "thiserror 2.0.21",
@@ -1167,11 +1168,16 @@ dependencies = [
  "kylver-protocol",
  "kylver-ssd",
  "kylver-tokens",
+ "moxcms",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "smithay",
  "tear-host",
  "tempfile",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-wlr",
 ]
 
 [[package]]

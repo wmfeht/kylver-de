@@ -248,3 +248,119 @@ pub(super) fn panel() -> [Choice<ShellCoreAction>; 5] {
         Choice::exact(ShellCoreAction::PanelForceResync),
     ]
 }
+
+pub(super) fn luau_popouts() -> [Choice<ShellCoreAction>; 9] {
+    [
+        Choice::exact(ShellCoreAction::RequestLuauPopout {
+            owner_id: "kylver.audio".to_owned(),
+            content_panel_id: Some("mixer".to_owned()),
+            section: 4,
+            mon_gid: Some(1),
+            toggle_if_same: true,
+        })
+        .weight(2),
+        Choice::exact(ShellCoreAction::RequestLuauPopout {
+            owner_id: "kylver.audio".to_owned(),
+            content_panel_id: Some("   ".to_owned()),
+            section: 4,
+            mon_gid: Some(1),
+            toggle_if_same: true,
+        }),
+        Choice::exact(ShellCoreAction::RequestLuauPopout {
+            owner_id: "kylver.audio".to_owned(),
+            content_panel_id: Some("kylver.audio".to_owned()),
+            section: 4,
+            mon_gid: Some(2),
+            toggle_if_same: false,
+        }),
+        Choice::exact(ShellCoreAction::ReplacePopoutWithReturn {
+            owner_id: "kylver.network".to_owned(),
+            content_panel_id: Some("wifi-detail".to_owned()),
+            section: 4,
+            mon_gid: Some(1),
+        }),
+        Choice::exact(ShellCoreAction::PopReturnPopout),
+        Choice::exact(ShellCoreAction::DismissIfOwnerOrContent {
+            ext_id: "kylver.audio".to_owned(),
+            panel_id: Some("mixer".to_owned()),
+        }),
+        Choice::exact(ShellCoreAction::RefreshLuauPanel {
+            output_gid: Some(0),
+            output_name: "".to_owned(),
+            mon_w: 1920.0,
+            mon_h: 1080.0,
+            scale: 1.0,
+        })
+        .weight(2),
+        Choice::exact(ShellCoreAction::RefreshLuauPanel {
+            output_gid: Some(2),
+            output_name: "DP-2".to_owned(),
+            mon_w: 2560.0,
+            mon_h: 1440.0,
+            scale: 1.5,
+        })
+        .weight(2),
+        Choice::exact(ShellCoreAction::RefreshLuauPanel {
+            output_gid: None,
+            output_name: "DP-1".to_owned(),
+            mon_w: 1920.0,
+            mon_h: 1080.0,
+            scale: 1.0,
+        }),
+    ]
+}
+
+pub(super) fn modals() -> [Choice<ShellCoreAction>; 7] {
+    [
+        Choice::exact(ShellCoreAction::OpenModal {
+            ext_id: "kylver.polkit".to_owned(),
+            target_window_id: Some(42),
+            monitor: Some("DP-1".to_owned()),
+        }),
+        Choice::exact(ShellCoreAction::OpenModal {
+            ext_id: "kylver.portal-picker".to_owned(),
+            target_window_id: None,
+            monitor: None,
+        }),
+        Choice::exact(ShellCoreAction::OpenModal {
+            ext_id: "kylver.clipboard".to_owned(),
+            target_window_id: Some(7),
+            monitor: Some("DP-2".to_owned()),
+        }),
+        Choice::exact(ShellCoreAction::CloseModalIfExt("kylver.polkit".to_owned())),
+        Choice::exact(ShellCoreAction::ClearModal),
+        Choice::exact(ShellCoreAction::CheckModalXkbLayout {
+            active_short: "   ".to_owned(),
+            active_index: 1,
+            layouts: vec![(0, "US".to_owned()), (1, "DE".to_owned())],
+        }),
+        Choice::exact(ShellCoreAction::CheckModalXkbLayout {
+            active_short: "".to_owned(),
+            active_index: 99,
+            layouts: vec![(0, "  ".to_owned())],
+        }),
+    ]
+}
+
+pub(super) fn session_lock() -> [Choice<ShellCoreAction>; 18] {
+    [
+        Choice::exact(ShellCoreAction::LockSetPam(false)),
+        Choice::exact(ShellCoreAction::LockSetPam(true)),
+        Choice::exact(ShellCoreAction::LockRequest).weight(2),
+        Choice::exact(ShellCoreAction::LockCompositorLocked).weight(2),
+        Choice::exact(ShellCoreAction::LockCompositorFinished),
+        Choice::exact(ShellCoreAction::LockSurfaceCommitted(1)),
+        Choice::exact(ShellCoreAction::LockOutputRemoved(1)),
+        Choice::exact(ShellCoreAction::LockOutputFocused(1)),
+        Choice::exact(ShellCoreAction::LockClearOutputs),
+        Choice::exact(ShellCoreAction::LockTypeChar('a')).weight(2),
+        Choice::exact(ShellCoreAction::LockTypeChar('\0')),
+        Choice::exact(ShellCoreAction::LockBackspace),
+        Choice::exact(ShellCoreAction::LockClear),
+        Choice::exact(ShellCoreAction::LockSubmit).weight(2),
+        Choice::exact(ShellCoreAction::LockPamResult(0)),
+        Choice::exact(ShellCoreAction::LockPamResult(1)),
+        Choice::exact(ShellCoreAction::LockRuntimeError("lock lost".to_owned())),
+        Choice::exact(ShellCoreAction::LockWake),
+    ]
+}

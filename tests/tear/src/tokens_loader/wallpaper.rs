@@ -21,26 +21,12 @@ impl TokensApp {
         fit: Option<FitChoice>,
     ) {
         let fit_val = fit.map(WallpaperFit::from);
-        let snapshot = || {
-            [&self.user_path, &self.wallpaper_state_path]
-                .map(|path| fs::read(path).map_err(|error| error.kind()))
-        };
-        let before = self.user_toml_corrupt.then(snapshot);
+        let before = self.user_toml_corrupt.then(|| self.wallpaper_file_pair());
         let result = self
             .store
             .persist_user_wallpaper(&theme, img.as_deref(), fit_val);
         if let Some(files) = before {
-            if files != snapshot()
-                || files[0].is_err()
-                || !matches!(files[1], Ok(_) | Err(std::io::ErrorKind::NotFound))
-            {
-                self.err = Some((
-                    "corrupt-wallpaper-files".to_owned(),
-                    "expected unchanged theme and wallpaper files after rejection".to_owned(),
-                ));
-                return;
-            }
-            self.check_corrupt_write(result);
+            self.check_corrupt_wallpaper_write(files, result);
             return;
         }
         if let Err(e) = result {
@@ -50,30 +36,76 @@ impl TokensApp {
             ));
             return;
         }
+        self.verify_persisted_wallpaper(&theme, img.as_deref(), fit_val);
+    }
+
+    fn wallpaper_file_pair(&self) -> [Result<Vec<u8>, std::io::ErrorKind>; 2] {
+        [&self.user_path, &self.wallpaper_state_path]
+            .map(|path| fs::read(path).map_err(|error| error.kind()))
+    }
+
+    fn check_corrupt_wallpaper_write(
+        &mut self,
+        before: [Result<Vec<u8>, std::io::ErrorKind>; 2],
+        result: Result<(), kylver_tokens::TokenError>,
+    ) {
+        let unchanged = before == self.wallpaper_file_pair()
+            && before[0].is_ok()
+            && matches!(before[1], Ok(_) | Err(std::io::ErrorKind::NotFound));
+        if !unchanged {
+            self.err = Some((
+                "corrupt-wallpaper-files".to_owned(),
+                "expected unchanged theme and wallpaper files after rejection".to_owned(),
+            ));
+            return;
+        }
+        self.check_corrupt_write(result);
+    }
+
+    fn verify_persisted_wallpaper(
+        &mut self,
+        theme: &str,
+        img: Option<&str>,
+        fit_val: Option<WallpaperFit>,
+    ) {
         let state = WallpaperState::load_from_file(&self.wallpaper_state_path);
-        let slug = normalize_theme_slug(&theme);
+        let slug = normalize_theme_slug(theme);
         if slug.is_empty() {
             return;
         }
-        match img.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        match img.map(str::trim).filter(|s| !s.is_empty()) {
             Some(expected_path) => {
-                let Some(entry) = state.get(&slug) else {
-                    self.err = Some((
-                        "wallpaper-state-persisted".to_owned(),
-                        format!("wallpaper for {slug} missing after persist"),
-                    ));
-                    return;
-                };
-                self.check_selection(entry, expected_path, fit_val);
+                self.check_saved_entry(state.get(&slug), &slug, (expected_path, fit_val));
             }
-            None => {
-                if state.get(&slug).is_some() {
-                    self.err = Some((
-                        "wallpaper-state-cleared".to_owned(),
-                        format!("wallpaper for {slug} was not cleared"),
-                    ));
-                }
-            }
+            None => self.check_cleared_entry(&state, &slug),
+        }
+    }
+
+    fn check_saved_entry(
+        &mut self,
+        entry: Option<&ThemeWallpaperSelection>,
+        slug: &str,
+        expected: (&str, Option<WallpaperFit>),
+    ) {
+        let Some(entry) = entry else {
+            self.err = Some((
+                "wallpaper-state-persisted".to_owned(),
+                format!("wallpaper for {slug} missing after persist"),
+            ));
+            return;
+        };
+        self.check_selection(entry, expected.0, expected.1);
+    }
+
+    fn check_cleared_entry(&mut self, state: &WallpaperState, slug: &str) {
+        let Some(entry) = state.get(slug) else {
+            return;
+        };
+        if !entry.cleared || !entry.path.is_empty() {
+            self.err = Some((
+                "wallpaper-state-cleared".to_owned(),
+                format!("wallpaper for {slug} was not cleared: {entry:?}"),
+            ));
         }
     }
 

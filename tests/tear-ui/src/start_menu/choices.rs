@@ -108,6 +108,7 @@ fn navigation() -> Vec<Choice<StartMenuAction>> {
         Choice::exact(StartMenuAction::JumpToBreadcrumb(99)),
         Choice::exact(StartMenuAction::LeaveMenuFolder).weight(2),
         Choice::exact(StartMenuAction::SetQuery("foot".to_owned())).weight(2),
+        Choice::exact(StartMenuAction::SetQuery("blender".to_owned())),
         Choice::exact(StartMenuAction::SetQuery("   ".to_owned())),
         Choice::exact(StartMenuAction::SetQuery("zzzz-no-match".to_owned())),
         Choice::exact(StartMenuAction::AppendQuery(" a".to_owned())),
@@ -132,6 +133,7 @@ fn navigation() -> Vec<Choice<StartMenuAction>> {
 
 fn snapshot_changes() -> Vec<Choice<StartMenuAction>> {
     vec![
+        Choice::exact(StartMenuAction::ToggleEditPins),
         Choice::exact(StartMenuAction::ToggleShowOpenWindows),
         Choice::exact(StartMenuAction::SetMaxRecent(0)),
         Choice::exact(StartMenuAction::SetMaxRecent(2)),
@@ -142,6 +144,7 @@ fn snapshot_changes() -> Vec<Choice<StartMenuAction>> {
             drop_recent: true,
             clear_pins: true,
             drop_appearance_submenu: true,
+            prefer_dgpu_apps: false,
             light_theme: true,
             top_bar: true,
         })
@@ -152,6 +155,7 @@ fn snapshot_changes() -> Vec<Choice<StartMenuAction>> {
             drop_recent: false,
             clear_pins: false,
             drop_appearance_submenu: false,
+            prefer_dgpu_apps: true,
             light_theme: false,
             top_bar: false,
         })
@@ -162,6 +166,7 @@ fn snapshot_changes() -> Vec<Choice<StartMenuAction>> {
             drop_recent: false,
             clear_pins: true,
             drop_appearance_submenu: true,
+            prefer_dgpu_apps: false,
             light_theme: false,
             top_bar: true,
         }),

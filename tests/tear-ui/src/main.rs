@@ -4,6 +4,7 @@ mod kit_scrollbar;
 mod local_box;
 mod settings_state;
 mod shell_core;
+mod shell_overlays;
 mod ssd_state;
 mod start_menu;
 
@@ -15,6 +16,7 @@ fn main() {
         Box::new(settings_state::SettingsStateTest),
         Box::new(ssd_state::SsdStateTest),
         Box::new(shell_core::ShellCoreTest),
+        Box::new(shell_overlays::ShellOverlaysTest),
         Box::new(kit_scrollbar::KitScrollbarTest),
     ];
     if let Err(err) = serve_tests(tests) {

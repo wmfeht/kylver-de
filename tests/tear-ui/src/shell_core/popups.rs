@@ -14,7 +14,7 @@ struct BarOwner {
     mon_gid: Option<u32>,
 }
 
-fn section_from_u8(v: u8) -> BarSection {
+pub(super) fn section_from_u8(v: u8) -> BarSection {
     match v % 5 {
         0 => BarSection::Left,
         1 => BarSection::CenterBegin,

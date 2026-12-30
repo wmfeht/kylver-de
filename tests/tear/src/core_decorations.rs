@@ -308,6 +308,7 @@ fn evaluate_context(app: &mut DecoApp, action: DecoAction) {
         window_id: WindowId(1),
         focused,
         grabbed,
+        moving: false,
         drop_target,
         floating,
         fullscreen,

@@ -241,13 +241,17 @@ impl TokensApp {
         let saved = ThemeOverride::from_toml_file(&self.user_path)
             .ok()
             .and_then(|layer| layer.preset);
-        let expected = kylver_tokens::normalize_theme_slug(&expected);
-        if saved.as_deref() != Some(&expected) {
+        let normalized = kylver_tokens::normalize_theme_slug(&expected);
+        let expected_saved = self
+            .store
+            .resolve_theme(&normalized)
+            .map_or_else(|| normalized.clone(), |(canonical, _)| canonical);
+        if saved.as_deref() != Some(&expected_saved) {
             self.err = Some((
                 "reset-preserves-preset".to_owned(),
-                format!("expected persisted preset {expected:?}, got {saved:?}"),
+                format!("expected persisted preset {expected_saved:?}, got {saved:?}"),
             ));
-        } else if let Some((canonical, _)) = self.store.resolve_theme(&expected)
+        } else if let Some((canonical, _)) = self.store.resolve_theme(&normalized)
             && snap.active_preset != canonical
         {
             self.err = Some((

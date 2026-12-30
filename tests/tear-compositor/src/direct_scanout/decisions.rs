@@ -75,8 +75,12 @@ fn check_overlays(
     overlays: &[OverlayPlaneAssignment],
 ) -> Result<(), (String, String)> {
     check_assignments(app, overlays)?;
-    // Also check: if single-plane would allow scanout and there are NO promotable overlays,
-    // multi-plane must NOT have any overlays assigned.
+    if app.caps.disallow_overlays_for_capture_tap && !overlays.is_empty() {
+        return Err((
+            "capture-tap-disallows-overlays".to_owned(),
+            format!("assigned overlays {overlays:?} despite disallow_overlays_for_capture_tap"),
+        ));
+    }
     if app.promotable.is_empty() && !overlays.is_empty() {
         return Err((
             "no-phantom-overlays".to_owned(),

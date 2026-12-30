@@ -1,23 +1,127 @@
 // SPDX-License-Identifier: MIT
 
+use std::collections::BTreeSet;
+
 use super::{BarZone, Failure, HashSet, KylverSettingsHost, SettingsApp};
 use kylver_luau::{MAX_RESIZE_STEP_PX, MIN_RESIZE_STEP_PX};
 use kylver_services::ShellConfig;
+use kylver_settings::SettingsState;
+use kylver_tokens::TransparencyTokens;
+
+fn finite_in_range(value: f32, min: f32, max: f32) -> bool {
+    value.is_finite() && (min..=max).contains(&value)
+}
+
+fn transparency_in_bounds(t: &TransparencyTokens) -> bool {
+    finite_in_range(t.surface_opacity, 0.0, 1.0)
+        && finite_in_range(t.raised_opacity, 0.0, 1.0)
+        && finite_in_range(t.backdrop_blur, 0.0, 64.0)
+        && finite_in_range(t.unfocused_multiplier, 0.0, 2.0)
+}
+
+fn has_transient_audio_state(s: &SettingsState) -> bool {
+    let ar = &s.audio_routing;
+    !ar.pending_moves.is_empty()
+        || ar.drag.is_some()
+        || ar.undo_entry.is_some()
+        || ar.keyboard_wire_origin.is_some()
+}
+
+fn check_audio_state(s: &SettingsState) -> Result<(), Failure> {
+    if !s.audio.available {
+        return check_audio_unavailable(s);
+    }
+    check_pending_audio_moves(s)
+}
+
+fn check_audio_unavailable(s: &SettingsState) -> Result<(), Failure> {
+    if has_transient_audio_state(s) {
+        return Err(Failure::assert(
+            "audio-unavailable-clears-transient",
+            "PipeWire unavailable left stale pending/drag/undo state",
+        ));
+    }
+    Ok(())
+}
+
+fn check_pending_audio_moves(s: &SettingsState) -> Result<(), Failure> {
+    for (&sid, pending) in &s.audio_routing.pending_moves {
+        let stream_ok = s.audio.stream_handle(sid) == Some(pending.stream);
+        let target_ok = s.audio.device_handle(pending.to_device.node_id) == Some(pending.to_device);
+        if !stream_ok || !target_ok {
+            return Err(Failure::assert(
+                "audio-pending-move-endpoints-live",
+                format!(
+                    "pending move for stream {sid} references stale endpoint (stream_ok={stream_ok}, target_ok={target_ok})"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn hotplug_known_bug(msg: String) -> Failure {
+    let mut f = Failure::known_bug("settings-display-draft-stale-on-hotplug").with_issue("#837");
+    f.message = msg;
+    f
+}
+
+fn check_selected_display(s: &SettingsState) -> Result<(), Failure> {
+    let Some(ref sel) = s.selected_display_connector else {
+        return Ok(());
+    };
+    if !s.displays.outputs.iter().any(|o| o.name == *sel) {
+        return Err(Failure::assert(
+            "display-selected-is-live",
+            format!("selected_display_connector={sel:?} not in live displays"),
+        ));
+    }
+    if !s.display_draft_outputs.iter().any(|o| o.name == *sel) {
+        return Err(hotplug_known_bug(format!(
+            "selected live display {sel:?} missing from display_draft_outputs after hotplug (crates/kylver-settings/src/state/displays.rs:339-350)"
+        )));
+    }
+    Ok(())
+}
+
+fn check_display_state(s: &SettingsState) -> Result<(), Failure> {
+    if s.displays.backlight.percent > 100 {
+        return Err(Failure::assert(
+            "display-backlight-clamped",
+            format!("backlight percent {} > 100", s.displays.backlight.percent),
+        ));
+    }
+    if s.displays.outputs.is_empty() {
+        return Ok(());
+    }
+    check_selected_display(s)?;
+    let live_names: BTreeSet<&str> = s.displays.outputs.iter().map(|o| o.name.as_str()).collect();
+    let draft_names: BTreeSet<&str> = s
+        .display_draft_outputs
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect();
+    if live_names != draft_names {
+        return Err(hotplug_known_bug(format!(
+            "display_draft_outputs {draft_names:?} diverged from live outputs {live_names:?} (crates/kylver-settings/src/state/displays.rs:339-350)"
+        )));
+    }
+    Ok(())
+}
 
 impl SettingsApp {
-    pub(super) fn validate(&self) -> Result<(), Failure> {
+    pub(super) fn validate(&mut self) -> Result<(), Failure> {
         if let Some((ref name, ref msg)) = self.invariant_err {
             return Err(Failure::assert(name.clone(), msg.clone()));
         }
 
-        // Validate SettingsState invariants via the host snapshot + in-memory state.
-        let host = &self.host;
-        let shell = host.shell_config();
-
+        let shell = self.host.shell_config();
         self.check_limits(&shell)?;
+        self.check_transparency()?;
+        self.rt.inspect_state(|s| check_audio_state(s))?;
+        self.rt.inspect_state(|s| check_display_state(s))?;
         check_widgets(&shell)?;
         self.check_keybinds()?;
-        // 5. Preferred editor is never Some("") / whitespace.
         if let Some(ref ed) = shell.general.editor
             && ed.trim().is_empty()
         {
@@ -26,12 +130,47 @@ impl SettingsApp {
                 format!("preferred editor stored as blank string {ed:?}"),
             ));
         }
+        Ok(())
+    }
 
+    pub(super) fn check_transparency_enabled(&mut self, expected: bool) {
+        let ok = self.rt.inspect_state(|s| {
+            let t = &s.theme_snapshot.tokens.transparency;
+            t.enabled == Some(expected)
+                && t.is_enabled() == expected
+                && s.look.transparency.enabled == expected
+        });
+        if !ok {
+            self.invariant_err = Some((
+                "transparency-toggle-consistent".to_owned(),
+                format!(
+                    "set_transparency_enabled({expected}) left inconsistent transparency state"
+                ),
+            ));
+        }
+    }
+
+    fn check_transparency(&mut self) -> Result<(), Failure> {
+        let t = self.host.theme_snapshot().tokens.transparency;
+        if !transparency_in_bounds(&t) {
+            return Err(Failure::assert(
+                "transparency-tokens-clamped",
+                format!("transparency tokens out of bounds: {t:?}"),
+            ));
+        }
+        let look_agrees = self.rt.inspect_state(|s| {
+            s.look.transparency.enabled == s.theme_snapshot.tokens.transparency.is_enabled()
+        });
+        if !look_agrees {
+            return Err(Failure::assert(
+                "transparency-look-matches-tokens",
+                "KylverLook transparency.enabled disagrees with ThemeSnapshot tokens.transparency.is_enabled()",
+            ));
+        }
         Ok(())
     }
 
     fn check_limits(&self, shell: &ShellConfig) -> Result<(), Failure> {
-        // 1. Resize step always clamped within [MIN_RESIZE_STEP_PX, MAX_RESIZE_STEP_PX].
         let step = self.host.resize_step_px();
         if !(MIN_RESIZE_STEP_PX..=MAX_RESIZE_STEP_PX).contains(&step) {
             return Err(Failure::assert(
@@ -41,8 +180,6 @@ impl SettingsApp {
                 ),
             ));
         }
-
-        // 2. Idle timeouts clamped.
         if shell.idle.screensaver_secs > 3600 {
             return Err(Failure::assert(
                 "screensaver-timeout-clamped",
@@ -59,7 +196,6 @@ impl SettingsApp {
     }
 
     fn check_keybinds(&self) -> Result<(), Failure> {
-        // 4. Keybind conflict symmetry: if A conflicts with B, B must conflict with A.
         let keybinds = self.host.keybinds();
         for kb in &keybinds {
             for other_id in &kb.conflict_with {
@@ -87,7 +223,6 @@ impl SettingsApp {
 }
 
 fn check_widgets(shell: &ShellConfig) -> Result<(), Failure> {
-    // 3. Bar layout has zero duplicate widgets across all 5 zones.
     if let Some(ref layout) = shell.bar.layout {
         let mut seen = HashSet::new();
         for zone in [

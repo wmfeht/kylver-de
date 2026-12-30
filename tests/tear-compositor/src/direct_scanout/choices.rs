@@ -44,6 +44,16 @@ fn outputs() -> Vec<Choice<ScanoutAction>> {
             hw_cursor: true,
             ctm_override: false,
             explicit_sync: true,
+            disallow_overlays_for_capture_tap: false,
+        }),
+        Choice::exact(ScanoutAction::SetOutput {
+            w: 1920,
+            h: 1080,
+            scale: Some(1.0),
+            hw_cursor: true,
+            ctm_override: false,
+            explicit_sync: true,
+            disallow_overlays_for_capture_tap: true,
         }),
         Choice::exact(ScanoutAction::SetOutput {
             w: 1920,
@@ -52,6 +62,7 @@ fn outputs() -> Vec<Choice<ScanoutAction>> {
             hw_cursor: false,
             ctm_override: false,
             explicit_sync: false,
+            disallow_overlays_for_capture_tap: false,
         }),
         Choice::exact(ScanoutAction::SetOutput {
             w: 0,
@@ -60,6 +71,7 @@ fn outputs() -> Vec<Choice<ScanoutAction>> {
             hw_cursor: true,
             ctm_override: false,
             explicit_sync: true,
+            disallow_overlays_for_capture_tap: false,
         }),
         Choice::exact(ScanoutAction::SetOutput {
             w: 1920,
@@ -68,6 +80,7 @@ fn outputs() -> Vec<Choice<ScanoutAction>> {
             hw_cursor: true,
             ctm_override: true,
             explicit_sync: true,
+            disallow_overlays_for_capture_tap: true,
         }),
     ]
 }

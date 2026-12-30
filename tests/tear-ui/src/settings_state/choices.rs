@@ -10,6 +10,8 @@ pub(super) fn choices() -> Vec<Choice<SettingsAction>> {
     out.extend(keybinds());
     out.extend(preferences());
     out.extend(controls());
+    out.extend(audio_routing());
+    out.extend(displays_and_hdr());
     out
 }
 
@@ -51,6 +53,7 @@ fn appearance() -> Vec<Choice<SettingsAction>> {
         Choice::exact(SettingsAction::PatchRoundness(99.0)),
         Choice::exact(SettingsAction::PatchRoundness(-5.0)),
         Choice::exact(SettingsAction::PatchTransparency {
+            enabled: Some(true),
             surface: 0.85,
             raised: 0.90,
             blur: 16.0,
@@ -58,6 +61,15 @@ fn appearance() -> Vec<Choice<SettingsAction>> {
             unfocused_mult: 1.2,
         }),
         Choice::exact(SettingsAction::PatchTransparency {
+            enabled: Some(false),
+            surface: 1.0,
+            raised: 1.0,
+            blur: 0.0,
+            frosted: false,
+            unfocused_mult: 1.0,
+        }),
+        Choice::exact(SettingsAction::PatchTransparency {
+            enabled: None,
             surface: -0.5,
             raised: 5.0,
             blur: 999.0,
@@ -234,5 +246,100 @@ fn controls() -> Vec<Choice<SettingsAction>> {
             custom: Some("arial".to_owned()),
             query: "".to_owned(),
         }),
+    ]
+}
+
+fn audio_routing() -> Vec<Choice<SettingsAction>> {
+    vec![
+        Choice::exact(SettingsAction::AudioLoadFixture(0)).weight(2),
+        Choice::exact(SettingsAction::AudioLoadFixture(1)),
+        Choice::exact(SettingsAction::AudioLoadFixture(2)),
+        Choice::exact(SettingsAction::AudioLoadFixture(3)),
+        Choice::exact(SettingsAction::AudioBumpGeneration),
+        Choice::exact(SettingsAction::AudioDropEndpoint {
+            drop_stream: Some(61),
+            drop_sink: None,
+        }),
+        Choice::exact(SettingsAction::AudioDropEndpoint {
+            drop_stream: None,
+            drop_sink: Some(42),
+        }),
+        Choice::exact(SettingsAction::AudioMoveStream {
+            stream_id: 61,
+            target_device_id: 42,
+            record: false,
+        })
+        .weight(2),
+        Choice::exact(SettingsAction::AudioMoveStream {
+            stream_id: 63,
+            target_device_id: 41,
+            record: false,
+        }),
+        Choice::exact(SettingsAction::AudioMoveStream {
+            stream_id: 71,
+            target_device_id: 52,
+            record: true,
+        }),
+        Choice::exact(SettingsAction::AudioUndoMove),
+        Choice::exact(SettingsAction::AudioSetDeferMove(true)),
+        Choice::exact(SettingsAction::AudioSetDeferMove(false)),
+        Choice::exact(SettingsAction::AudioSetFailNextMove(true)),
+        Choice::exact(SettingsAction::AudioSetFailNextRemember(true)),
+        Choice::exact(SettingsAction::AudioRetryRemember),
+        Choice::exact(SettingsAction::AudioSelectView(0)),
+        Choice::exact(SettingsAction::AudioSelectView(1)),
+    ]
+}
+
+fn displays_and_hdr() -> Vec<Choice<SettingsAction>> {
+    vec![
+        Choice::exact(SettingsAction::DisplaySelect("eDP-1".to_owned())),
+        Choice::exact(SettingsAction::DisplaySelect("DP-1".to_owned())).weight(2),
+        Choice::exact(SettingsAction::DisplaySelect("HDMI-A-1".to_owned())).weight(2),
+        Choice::exact(SettingsAction::DisplayMutateExternal {
+            drop_dp1: true,
+            add_hdmi: true,
+            toggle_hdr: true,
+            revert_secs: Some(12),
+        })
+        .weight(2),
+        Choice::exact(SettingsAction::DisplayMutateExternal {
+            drop_dp1: false,
+            add_hdmi: false,
+            toggle_hdr: true,
+            revert_secs: None,
+        })
+        .weight(2),
+        Choice::exact(SettingsAction::DisplayEditAndApply {
+            scale_120: 150,
+            hdr_enabled: true,
+            apply: false,
+        })
+        .weight(2),
+        Choice::exact(SettingsAction::DisplayEditAndApply {
+            scale_120: 120,
+            hdr_enabled: false,
+            apply: true,
+        }),
+        Choice::exact(SettingsAction::DisplayKeepChanges),
+        Choice::exact(SettingsAction::DisplayRevertChanges),
+        Choice::exact(SettingsAction::DisplayIdentify("DP-1".to_owned())),
+        Choice::exact(SettingsAction::DisplayIdentify("HDMI-A-1".to_owned())),
+        Choice::exact(SettingsAction::DisplayBrightness {
+            backlight: 150,
+            push_async_err: true,
+            held: true,
+        }),
+        Choice::exact(SettingsAction::DisplayBrightness {
+            backlight: 40,
+            push_async_err: false,
+            held: false,
+        }),
+        Choice::exact(SettingsAction::HdrStartCalibration {
+            output: "DP-1".to_owned(),
+            hdr_enabled: true,
+        }),
+        Choice::exact(SettingsAction::HdrCancelCalibration),
+        Choice::exact(SettingsAction::HdrRefresh),
     ]
 }

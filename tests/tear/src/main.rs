@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 
+mod broker_automation;
 mod clipboard_history;
 mod compositor_core;
 mod config_theme_tz;
 mod core_decorations;
 mod core_overview;
+mod external_sync_hardware;
 mod keybinds;
 mod launcher_pins;
 mod launcher_search_routes;
@@ -14,6 +16,8 @@ mod luau_scroll;
 mod luau_workflows;
 mod notification_store;
 mod notifications_rules_markup;
+mod pipewire_audio_routing;
+mod polkit_pam_picker;
 mod protocol_ipc;
 mod services_stateful_misc;
 mod shm_ring;
@@ -43,6 +47,10 @@ fn main() {
         Box::new(protocol_ipc::ProtocolIpcTest),
         Box::new(luau_other_layouts::LuauOtherLayoutsTest),
         Box::new(luau_workflows::LuauWorkflowsTest),
+        Box::new(pipewire_audio_routing::PipeWireAudioRoutingTest),
+        Box::new(polkit_pam_picker::PolkitPamPickerTest),
+        Box::new(external_sync_hardware::ExternalSyncHardwareTest),
+        Box::new(broker_automation::BrokerAutomationTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-models host error: {err}");

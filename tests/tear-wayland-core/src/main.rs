@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT
+
+mod local_box;
+mod seat_security;
+mod shell_protocol;
+mod wl_pump;
+mod xdg_lifecycle;
+
+use tear_host::{ErasedTest, serve_tests};
+
+fn main() {
+    let tests: Vec<Box<dyn ErasedTest>> = vec![
+        Box::new(xdg_lifecycle::XdgLifecycleTest),
+        Box::new(seat_security::SeatSecurityTest),
+        Box::new(shell_protocol::ShellProtocolTest),
+    ];
+    if let Err(err) = serve_tests(tests) {
+        eprintln!("kylver-tear-wayland-core host error: {err}");
+        std::process::exit(1);
+    }
+}

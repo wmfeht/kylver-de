@@ -2,13 +2,12 @@
 
 mod checks;
 mod choices;
+mod external;
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use kylver_services::{
-    BarBackgroundMode, BarPosition, BarZone, NotificationsConfig,
-};
+use kylver_services::{BarBackgroundMode, BarPosition, BarZone, NotificationsConfig};
 use kylver_settings::controls::{NumberFieldState, Range};
 use kylver_settings::font_picker::{
     FontSlot, build_options, filter_options, normalize_font_choices,
@@ -39,6 +38,7 @@ pub enum SettingsAction {
     SetThemePreset(String),
     PatchRoundness(f32),
     PatchTransparency {
+        enabled: Option<bool>,
         surface: f32,
         raised: f32,
         blur: f32,
@@ -135,6 +135,49 @@ pub enum SettingsAction {
         custom: Option<String>,
         query: String,
     },
+    AudioLoadFixture(u8),
+    AudioBumpGeneration,
+    AudioDropEndpoint {
+        drop_stream: Option<u32>,
+        drop_sink: Option<u32>,
+    },
+    AudioMoveStream {
+        stream_id: u32,
+        target_device_id: u32,
+        record: bool,
+    },
+    AudioUndoMove,
+    AudioSetDeferMove(bool),
+    AudioSetFailNextMove(bool),
+    AudioSetFailNextRemember(bool),
+    AudioRetryRemember,
+    AudioSelectView(u8),
+    DisplaySelect(String),
+    DisplayMutateExternal {
+        drop_dp1: bool,
+        add_hdmi: bool,
+        toggle_hdr: bool,
+        revert_secs: Option<u8>,
+    },
+    DisplayEditAndApply {
+        scale_120: u32,
+        hdr_enabled: bool,
+        apply: bool,
+    },
+    DisplayKeepChanges,
+    DisplayRevertChanges,
+    DisplayIdentify(String),
+    DisplayBrightness {
+        backlight: u32,
+        push_async_err: bool,
+        held: bool,
+    },
+    HdrStartCalibration {
+        output: String,
+        hdr_enabled: bool,
+    },
+    HdrCancelCalibration,
+    HdrRefresh,
 }
 
 pub struct SettingsApp {
@@ -316,6 +359,7 @@ impl SettingsApp {
                 })
             }),
             PatchTransparency {
+                enabled,
                 surface,
                 raised,
                 blur,
@@ -323,6 +367,7 @@ impl SettingsApp {
                 unfocused_mult,
             } => self.update(|s| {
                 s.patch_transparency(TransparencyOverride {
+                    enabled,
                     surface_opacity: Some(surface),
                     raised_opacity: Some(raised),
                     backdrop_blur: Some(blur),
@@ -330,7 +375,10 @@ impl SettingsApp {
                     unfocused_multiplier: Some(unfocused_mult),
                 })
             }),
-            SetTransparencyEnabled(enabled) => self.update(|s| s.set_transparency_enabled(enabled)),
+            SetTransparencyEnabled(enabled) => {
+                self.update(|s| s.set_transparency_enabled(enabled));
+                self.check_transparency_enabled(enabled);
+            }
             PatchBaseFontSize(px) => self.update(|s| s.set_base_font_size(px)),
             SetSansFont(fam) => self.update_with_tx(|s, tx| s.set_sans_font(fam, tx)),
             SetMonoFont(fam) => self.update_with_tx(|s, tx| s.set_mono_font(fam, tx)),
@@ -578,6 +626,7 @@ impl SettingsApp {
             ConfirmResetAll => self.confirm_reset(),
             ResetDefaults(scope) => self.update(|s| s.reset_defaults(scope.as_deref())),
             ReloadAll => self.update(|s| s.reload_all()),
+            other => self.apply_external_snapshots(other),
         }
     }
 }
