@@ -77,6 +77,8 @@ fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> Dispat
         } => dispatch_launcher(state, action.as_str(), route.as_deref(), item_id.as_deref()),
         Bar { action } => dispatch_bar(state, action.as_str()),
         ShellList => query::panels(state),
+        ShellStatus => ControlResponse::err("shell status query not implemented"),
+        Layers => ControlResponse::err("layers query not implemented"),
         ShellShow { id } => return shell::relay(state, &id, "show", &[]),
         ShellHide { id } => return shell::relay(state, &id, "hide", &[]),
         ShellToggle { id } => return shell::relay(state, &id, "toggle", &[]),

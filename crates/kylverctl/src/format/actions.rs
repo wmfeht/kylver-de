@@ -68,6 +68,8 @@ fn default_action_confirmation(request: &ControlRequest) -> String {
         ControlRequest::Monitor { command } => monitor_confirmation(command),
         ControlRequest::NightLight { command } => night_light_confirmation(command),
         ControlRequest::ShellList => "No shell panels registered.".to_owned(),
+        ControlRequest::ShellStatus => "Shell status unavailable.".to_owned(),
+        ControlRequest::Layers => "No layer surfaces registered.".to_owned(),
         ControlRequest::ShellShow { id } => format!("Shown panel {id}"),
         ControlRequest::ShellHide { id } => format!("Hidden panel {id}"),
         ControlRequest::ShellToggle { id } => format!("Toggled panel {id}"),
