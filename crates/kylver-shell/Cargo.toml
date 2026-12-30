@@ -14,9 +14,11 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 kylver-luau.workspace = true
+kylver-protocol = { workspace = true, default-features = false }
 kylver-services.workspace = true
 kylver-shell-core.workspace = true
 kylver-shell-ui.workspace = true
+kylver-tokens.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
