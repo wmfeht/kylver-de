@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::action::KeyModifiers;
 use crate::effect::Effect;
-use crate::geometry::{DecorationStyle, Rect, WindowId, WindowPose};
+use crate::geometry::{DecorationStyle, Rect, Size, WindowId, WindowPose};
 use crate::layout_contract::{GesturePhase, LayoutEffects, LayoutEvent, LayoutValue};
 use crate::layout_engine::{LayoutEngine, LayoutOutput, LayoutWindow, MasterFallbackLayout};
 use crate::output::{OutputId, OutputInsets, WorkspaceKey};
@@ -310,6 +310,8 @@ fn apply_overview_layout(state: &mut CompositorState, layout: &mut Option<&mut d
         .max(1);
     let preview_workspace = (state.overview.workspace != state.overview.origin_workspace)
         .then_some(state.overview.workspace);
+    let insets = state.effective_overview_insets(state.focused_output);
+    let (output_size, origin) = overview_usable_output_and_origin(state, insets);
     let ov = compute_global_overview_layout(&GlobalOverviewLayoutInput {
         sections,
         app_catalog: &state.app_catalog,
@@ -317,8 +319,8 @@ fn apply_overview_layout(state: &mut CompositorState, layout: &mut Option<&mut d
         stash_only: state.overview.stash_only,
         selected: state.overview.selected_item.as_ref(),
         hovered: state.overview.hovered_item.as_ref(),
-        output_size: state.output_size,
-        top_inset: state.top_inset,
+        output_size,
+        top_inset: insets.top,
         output_count,
         origin_workspace: state.overview.origin_workspace,
         preview_workspace,
@@ -333,11 +335,24 @@ fn apply_overview_layout(state: &mut CompositorState, layout: &mut Option<&mut d
         max_ghost_cards: state.overview.max_ghost_cards,
     });
 
-    let origin = state
-        .focused_output_state()
-        .map_or((0.0, 0.0), |out| (out.logical_rect.x, out.logical_rect.y));
     commit_overview_geometry(state, ov, origin);
     apply_overview_dismissed_poses(state, &sizes);
+}
+
+fn overview_usable_output_and_origin(
+    state: &CompositorState,
+    insets: OutputInsets,
+) -> (Size, (f32, f32)) {
+    let (base_origin, out_size) = state.focused_output_state().map_or_else(
+        || ((0.0, 0.0), state.output_size),
+        |out| ((out.logical_rect.x, out.logical_rect.y), out.logical_size()),
+    );
+    let width = (i64::from(out_size.width) - i64::from(insets.left) - i64::from(insets.right))
+        .clamp(1, i64::from(i32::MAX)) as i32;
+    let height = (i64::from(out_size.height) - i64::from(insets.bottom))
+        .clamp(1, i64::from(i32::MAX)) as i32;
+    let origin = (base_origin.0 + insets.left as f32, base_origin.1);
+    (Size::new(width, height), origin)
 }
 
 fn index_overview_section_windows(

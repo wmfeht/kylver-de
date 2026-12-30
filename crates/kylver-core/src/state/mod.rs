@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::geometry::{
     DEFAULT_WORKSPACE_COUNT, DecorationStyle, Rect, Size, WindowId, WindowPose, WindowSizeHints,
 };
-use crate::output::{OutputCoreState, OutputId, ReturnHomeBookmark, WorkspaceKey};
+use crate::output::{OutputCoreState, OutputId, OutputInsets, ReturnHomeBookmark, WorkspaceKey};
 use crate::overview::{
     AppCatalogEntry, DEFAULT_OVERVIEW_CELL_SIZE, MAX_GHOST_CARDS_HARD_CAP, MAX_OVERVIEW_CELL_SIZE,
     MIN_OVERVIEW_CELL_SIZE, OVERVIEW_BOTTOM_MARGIN, OVERVIEW_FILTER_HUD_INSET, OverviewItemId,
@@ -131,6 +131,7 @@ pub struct CompositorState {
     pub(crate) snap_tiled_springs: bool,
     pub(crate) drop_preview: Option<Rect>,
     pub(crate) overview: OverviewState,
+    pub(crate) overview_show_top_chrome: bool,
     pub(crate) overview_saved_decorations: BTreeMap<WindowId, DecorationStyle>,
     pub(crate) overview_saved_poses: BTreeMap<WindowId, WindowPose>,
     pub(crate) app_catalog: Vec<AppCatalogEntry>,
@@ -192,6 +193,7 @@ impl CompositorState {
             snap_tiled_springs: false,
             drop_preview: None,
             overview: OverviewState::default(),
+            overview_show_top_chrome: true,
             overview_saved_decorations: BTreeMap::new(),
             overview_saved_poses: BTreeMap::new(),
             app_catalog: Vec::new(),
@@ -312,6 +314,38 @@ impl CompositorState {
     }
 
     #[must_use]
+    pub const fn overview_show_top_chrome(&self) -> bool {
+        self.overview_show_top_chrome
+    }
+
+    pub fn set_overview_show_top_chrome(&mut self, show: bool) {
+        if self.overview_show_top_chrome == show {
+            return;
+        }
+        self.overview_show_top_chrome = show;
+        if self.overview.active {
+            crate::reducer::layout_apply::apply_layout(self, &mut None);
+        }
+    }
+
+    #[must_use]
+    pub fn effective_overview_insets(&self, output_id: OutputId) -> OutputInsets {
+        if !self.overview_show_top_chrome {
+            return OutputInsets::default();
+        }
+        self.outputs.get(&output_id).map_or_else(
+            || {
+                if self.outputs.is_empty() && output_id == self.focused_output {
+                    OutputInsets::new(self.top_inset, 0, 0, 0)
+                } else {
+                    OutputInsets::default()
+                }
+            },
+            |out| out.insets.clamped(),
+        )
+    }
+
+    #[must_use]
     pub fn app_catalog(&self) -> &[AppCatalogEntry] {
         &self.app_catalog
     }
@@ -324,13 +358,13 @@ impl CompositorState {
     #[must_use]
     pub fn overview_target_viewport(&self) -> ((f32, f32), Rect) {
         let top_hud_inset = OVERVIEW_FILTER_HUD_INSET;
-        let (origin, out_w, out_h, top_inset) = self.focused_output_state().map_or_else(
+        let insets = self.effective_overview_insets(self.focused_output);
+        let (origin, out_w, out_h) = self.focused_output_state().map_or_else(
             || {
                 (
                     (0.0, 0.0),
                     self.output_size.width.max(1) as f32,
                     self.output_size.height.max(1) as f32,
-                    self.top_inset.max(0) as f32,
                 )
             },
             |out| {
@@ -338,13 +372,14 @@ impl CompositorState {
                     (out.logical_rect.x, out.logical_rect.y),
                     out.logical_rect.width.max(1.0),
                     out.logical_rect.height.max(1.0),
-                    out.insets.top.max(0) as f32,
                 )
             },
         );
-        let vp_top = top_inset + top_hud_inset;
-        let vp_bottom = (out_h - OVERVIEW_BOTTOM_MARGIN).max(vp_top + 1.0);
-        (origin, Rect::new(0.0, vp_top, out_w, vp_bottom - vp_top))
+        let vp_x = insets.left as f32;
+        let vp_w = (out_w - insets.left as f32 - insets.right as f32).max(1.0);
+        let vp_top = insets.top as f32 + top_hud_inset;
+        let vp_bottom = (out_h - insets.bottom as f32 - OVERVIEW_BOTTOM_MARGIN).max(vp_top + 1.0);
+        (origin, Rect::new(vp_x, vp_top, vp_w, vp_bottom - vp_top))
     }
 
     #[must_use]
@@ -579,5 +614,138 @@ impl CompositorState {
         }
         win.size_hints = normalized;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Action;
+    use crate::reducer::reduce;
+
+    fn state_with_four_edge_insets(origin_x: f32) -> CompositorState {
+        let mut state = CompositorState::new(Size::new(1920, 1080));
+        let out = state
+            .outputs
+            .get_mut(&OutputId::DEFAULT)
+            .expect("default output present");
+        out.logical_rect = Rect::new(origin_x, 0.0, 1920.0, 1080.0);
+        out.insets = OutputInsets::new(32, 48, 64, 24);
+        state.sync_focused_output_cache();
+        state
+    }
+
+    #[test]
+    fn overview_show_top_chrome_defaults_true_and_controls_effective_insets() {
+        let mut state = state_with_four_edge_insets(100.0);
+        assert!(state.overview_show_top_chrome());
+        assert_eq!(
+            state.effective_overview_insets(OutputId::DEFAULT),
+            OutputInsets::new(32, 48, 64, 24)
+        );
+        assert_eq!(
+            state.overview_target_viewport(),
+            (
+                (100.0, 0.0),
+                Rect::new(
+                    64.0,
+                    32.0 + OVERVIEW_FILTER_HUD_INSET,
+                    1832.0,
+                    1080.0 - 48.0 - OVERVIEW_BOTTOM_MARGIN - (32.0 + OVERVIEW_FILTER_HUD_INSET),
+                ),
+            )
+        );
+
+        state.set_overview_config(280.0, 2);
+        assert_eq!(state.overview().cell_size, 280.0);
+        assert_eq!(state.overview().max_ghost_cards, 2);
+        assert!(state.overview_show_top_chrome());
+
+        state.set_overview_show_top_chrome(false);
+        assert!(!state.overview_show_top_chrome());
+        assert_eq!(
+            state.effective_overview_insets(OutputId::DEFAULT),
+            OutputInsets::default()
+        );
+        assert_eq!(
+            state.overview_target_viewport(),
+            (
+                (100.0, 0.0),
+                Rect::new(
+                    0.0,
+                    OVERVIEW_FILTER_HUD_INSET,
+                    1920.0,
+                    1080.0 - OVERVIEW_BOTTOM_MARGIN - OVERVIEW_FILTER_HUD_INSET,
+                ),
+            )
+        );
+    }
+
+    #[test]
+    fn overview_layout_respects_all_four_insets_and_live_chrome_toggle() {
+        let mut state = state_with_four_edge_insets(100.0);
+        let id = state.allocate_window_id();
+        let _ = reduce(&mut state, Action::WindowAdded { id });
+        if let Some(win) = state.windows.get_mut(&id) {
+            win.title = "Term".to_owned();
+            win.app_id = "foot".to_owned();
+        }
+        let _ = reduce(&mut state, Action::ToggleOverview);
+        assert!(state.is_overview_active());
+
+        let with_chrome_center_x = {
+            let sec = &state.overview().sections[0];
+            sec.rect.x + sec.rect.width * 0.5
+        };
+        assert!(
+            (with_chrome_center_x - (100.0 + 64.0 + 1832.0 * 0.5)).abs() < 0.1,
+            "section center {with_chrome_center_x} must center within left/right insets"
+        );
+        assert!(state.is_overview_selected_window_in_viewport((0.0, state.overview().camera_y)));
+
+        let with_chrome_cam_y = state.overview().camera_y;
+        state.set_overview_show_top_chrome(false);
+        let without_chrome_center_x = {
+            let sec = &state.overview().sections[0];
+            sec.rect.x + sec.rect.width * 0.5
+        };
+        assert!(
+            (without_chrome_center_x - (100.0 + 1920.0 * 0.5)).abs() < 0.1,
+            "section center {without_chrome_center_x} must center across full output when chrome hidden"
+        );
+        assert_ne!(state.overview().camera_y, with_chrome_cam_y);
+        assert!(state.is_overview_selected_window_in_viewport((0.0, state.overview().camera_y)));
+
+        state.set_overview_show_top_chrome(true);
+        let _ = reduce(&mut state, Action::OverviewSetFilter("term".to_owned()));
+        let card = &state.overview().cards[0];
+        let screen_center_x =
+            card.cell_rect.x + card.cell_rect.width * 0.5 - state.overview().camera_x;
+        assert!(
+            (screen_center_x - (100.0 + 64.0 + 1832.0 * 0.5)).abs() < 0.1,
+            "filtered card center {screen_center_x} must center within left/right insets"
+        );
+        assert!(state.is_overview_selected_window_in_viewport((state.overview().camera_x, 0.0)));
+    }
+
+    #[test]
+    fn effective_overview_insets_handles_missing_and_empty_outputs() {
+        let mut state = state_with_four_edge_insets(0.0);
+        assert_eq!(
+            state.effective_overview_insets(OutputId(99)),
+            OutputInsets::default()
+        );
+
+        state.outputs.clear();
+        state.top_inset = 36;
+        assert_eq!(
+            state.effective_overview_insets(state.focused_output),
+            OutputInsets::new(36, 0, 0, 0)
+        );
+        state.set_overview_show_top_chrome(false);
+        assert_eq!(
+            state.effective_overview_insets(state.focused_output),
+            OutputInsets::default()
+        );
     }
 }
