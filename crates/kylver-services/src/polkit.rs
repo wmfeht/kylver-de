@@ -194,7 +194,7 @@ impl PolkitAgentInner {
         &self,
         request: PromptRequest,
         reply_tx: Option<oneshot::Sender<Result<(), PolkitDbusError>>>,
-    ) {
+    ) -> Result<(), PolkitDbusError> {
         let PromptRequest {
             action_id,
             message,
@@ -222,6 +222,12 @@ impl PolkitAgentInner {
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.prompts.iter().any(|p| p.prompt.cookie == prompt.cookie) {
+                return Err(PolkitDbusError::Failed(format!(
+                    "duplicate polkit cookie: {}",
+                    prompt.cookie
+                )));
+            }
             // Polkit prompts take priority ahead of queued DriveUnlock prompts.
             let insert_pos = st
                 .prompts
@@ -232,6 +238,7 @@ impl PolkitAgentInner {
                 .insert(insert_pos, PromptEntry { prompt, reply_tx });
         }
         self.notify();
+        Ok(())
     }
 
     fn cancel_prompt(&self, cookie: &str, reason: &str) -> bool {
@@ -410,7 +417,7 @@ impl PolkitDbusInterface {
                 identities: resolved,
             },
             Some(reply_tx),
-        );
+        )?;
         match reply_rx.await {
             Ok(result) => result,
             Err(_) => Err(PolkitDbusError::Cancelled(
@@ -520,7 +527,7 @@ impl PolkitAgent {
         identities: Vec<PolkitIdentity>,
     ) -> oneshot::Receiver<Result<(), PolkitDbusError>> {
         let (tx, rx) = oneshot::channel();
-        self.inner.enqueue_polkit_prompt(
+        if let Err(err) = self.inner.enqueue_polkit_prompt(
             PromptRequest {
                 action_id: action_id.into(),
                 message: message.into(),
@@ -530,7 +537,11 @@ impl PolkitAgent {
                 identities,
             },
             Some(tx),
-        );
+        ) {
+            let (err_tx, err_rx) = oneshot::channel();
+            let _ = err_tx.send(Err(err));
+            return err_rx;
+        }
         rx
     }
 

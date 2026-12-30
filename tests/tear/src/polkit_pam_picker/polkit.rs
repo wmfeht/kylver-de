@@ -47,13 +47,31 @@ pub(super) fn enqueue(app: &mut PppApp, spec: EnqueueSpec) {
             username: u,
         })
         .collect();
-    let rx = app.polkit.enqueue_test_prompt(
+    let already_queued = app
+        .polkit
+        .snapshot()
+        .queue
+        .iter()
+        .any(|p| p.cookie == spec.cookie);
+    let mut rx = app.polkit.enqueue_test_prompt(
         spec.cookie.clone(),
         spec.action_id,
         "Auth required",
         "lock",
         ids,
     );
+    if already_queued {
+        if !matches!(rx.try_recv(), Ok(Err(PolkitDbusError::Failed(_)))) {
+            app.err = Some((
+                "polkit-duplicate-cookie-rejected".to_owned(),
+                format!(
+                    "duplicate cookie {:?} did not return Failed error",
+                    spec.cookie
+                ),
+            ));
+        }
+        return;
+    }
     app.polkit_rxs.push((spec.cookie, rx));
 }
 
@@ -262,12 +280,13 @@ fn check_unique_cookies(queue: &[PolkitPrompt]) -> Result<(), Failure> {
     let mut seen = BTreeSet::new();
     for prompt in queue {
         if !seen.insert(prompt.cookie.as_str()) {
-            let mut f = Failure::known_bug("polkit-duplicate-cookie").with_issue("#834");
-            f.message = format!(
-                "PolkitAgentInner::enqueue_polkit_prompt (crates/kylver-services/src/polkit.rs:193-229) allows duplicate cookie {:?} in PolkitState.prompts while cancel_prompt/active_cancels/submit treat cookie as unique",
-                prompt.cookie
-            );
-            return Err(f);
+            return Err(Failure::assert(
+                "polkit-unique-cookies",
+                format!(
+                    "duplicate cookie {:?} present in PolkitState.prompts",
+                    prompt.cookie
+                ),
+            ));
         }
     }
     Ok(())
