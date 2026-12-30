@@ -168,8 +168,10 @@ pub fn header_status_pill(state: &SettingsState, look: &KylverLook, compact: boo
         (IconName::Success, text, c.success.fg)
     } else {
         let text = match (compact, status.owner_name.as_deref().map(str::trim)) {
+            (true, _) if state.is_shell_disabled() => "Shell disabled".to_owned(),
             (true, _) => "Standby".to_owned(),
             (false, Some(owner)) if !owner.is_empty() => format!("Standby (held by {owner})"),
+            (false, _) if state.is_shell_disabled() => "Kylver Shell disabled".to_owned(),
             (false, _) => "Desktop notification daemon standby".to_owned(),
         };
         (IconName::Info, text, c.text_muted)

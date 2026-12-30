@@ -7,7 +7,7 @@ use rune::{El, Tx, col, row};
 
 use crate::controls::{
     BadgeTone, OwnedSegmentChoice, PickHandler, RowSpec, badge_pill, group_card, option_row,
-    section_heading, segmented_toggles_owned, switch_row,
+    section_heading, segmented_toggles_owned, shell_disabled_banner, switch_row,
 };
 
 use crate::search::{SearchMeta, SearchQuery};
@@ -130,23 +130,36 @@ pub fn build_with_layout(
     };
 
     let mut out = Vec::new();
-    append_battery_and_lid_section(&ctx, menu_layer, &mut out);
-    append_idle_section(&ctx, menu_layer, &mut out);
+    let mut shell_banner_shown = false;
+    append_battery_and_lid_section(&ctx, menu_layer, &mut shell_banner_shown, &mut out);
+    append_idle_section(&ctx, menu_layer, &mut shell_banner_shown, &mut out);
     append_lock_groups(&ctx, &mut out);
-    append_more_options_section(&ctx, menu_layer, &mut out);
+    append_more_options_section(&ctx, menu_layer, &mut shell_banner_shown, &mut out);
     out
+}
+
+fn push_power_shell_banner(ctx: &PowerPageCtx<'_>, shown: &mut bool, out: &mut Vec<El>) {
+    if !*shown && let Some(msg) = ctx.state.shell_disabled_message() {
+        out.push(shell_disabled_banner(
+            ctx.look,
+            "power-shell-disabled-banner",
+            msg,
+        ));
+        *shown = true;
+    }
 }
 
 fn append_battery_and_lid_section(
     ctx: &PowerPageCtx<'_>,
     menu_layer: &mut Vec<El>,
+    shell_banner_shown: &mut bool,
     out: &mut Vec<El>,
 ) {
     let stack_control = ctx.content_width < STACK_SUMMARY_CONTROL_BREAKPOINT;
     let mut rows: Vec<Option<El>> = Vec::new();
-    if let Some(bat_row) = battery::summary_row(ctx.state, ctx.look, ctx.query, stack_control) {
-        rows.push(Some(bat_row));
-    }
+    let has_battery_row = battery::summary_row(ctx.state, ctx.look, ctx.query, stack_control)
+        .map(|bat_row| rows.push(Some(bat_row)))
+        .is_some();
     for lid_row in actions::lid_rows(ctx.state, ctx.query, stack_control, menu_layer) {
         rows.push(Some(lid_row));
     }
@@ -159,17 +172,30 @@ fn append_battery_and_lid_section(
         out.push(
             section_heading(ctx.look, heading_title, out.is_empty()).key("power-battery-heading"),
         );
+        if has_battery_row {
+            push_power_shell_banner(ctx, shell_banner_shown, out);
+        }
         out.push(card.key("power-battery-card"));
     }
 }
 
-fn append_idle_section(ctx: &PowerPageCtx<'_>, menu_layer: &mut Vec<El>, out: &mut Vec<El>) {
+fn append_idle_section(
+    ctx: &PowerPageCtx<'_>,
+    menu_layer: &mut Vec<El>,
+    shell_banner_shown: &mut bool,
+    out: &mut Vec<El>,
+) {
     let mut idle_ctx =
         idle::IdleLayoutCtx::new(ctx.state, ctx.query, ctx.content_width, ctx.compact);
     idle_ctx.first = out.is_empty();
     let card = idle::section(&idle_ctx, menu_layer);
-    if card.is_some() || idle::stay_awake_matches(ctx.query) {
+    let has_stay_awake = idle::stay_awake_matches(ctx.query);
+    let has_inhibitors = ctx.query.is_empty() && !ctx.state.power_lock.active_inhibitors.is_empty();
+    if card.is_some() || has_stay_awake {
         out.push(idle::heading_row(&idle_ctx));
+        if has_stay_awake || has_inhibitors {
+            push_power_shell_banner(ctx, shell_banner_shown, out);
+        }
     }
     if let Some(card) = card {
         out.push(card.key("power-idle-card"));
@@ -230,16 +256,18 @@ fn lock_keys_column(look: &KylverLook, first: bool, card: El) -> El {
         .child(card.key("power-lock-keys-card"))
 }
 
-fn more_options_rows(ctx: &PowerPageCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<Option<El>> {
+fn more_options_rows(ctx: &PowerPageCtx<'_>, menu_layer: &mut Vec<El>) -> (Vec<Option<El>>, bool) {
     let mut rows: Vec<Option<El>> = Vec::new();
+    let mut has_live = false;
     if let Some(profile_row) = power_profile_row(ctx.state, ctx.look, ctx.query) {
         rows.push(Some(profile_row));
+        has_live = true;
     }
-    rows.extend(
-        battery::detail_rows(ctx.state, ctx.look, ctx.query)
-            .into_iter()
-            .map(Some),
-    );
+    let detail_rows = battery::detail_rows(ctx.state, ctx.look, ctx.query);
+    if !detail_rows.is_empty() {
+        has_live = true;
+    }
+    rows.extend(detail_rows.into_iter().map(Some));
     if let Some(btn_row) = actions::power_button_row(ctx.state, ctx.query, menu_layer) {
         rows.push(Some(btn_row));
     }
@@ -255,21 +283,26 @@ fn more_options_rows(ctx: &PowerPageCtx<'_>, menu_layer: &mut Vec<El>) -> Vec<Op
         rows.push(Some(inhibitors::section_row(
             ctx.state, ctx.look, ctx.query,
         )));
+        has_live = true;
     }
-    rows
+    (rows, has_live)
 }
 
 fn append_more_options_section(
     ctx: &PowerPageCtx<'_>,
     menu_layer: &mut Vec<El>,
+    shell_banner_shown: &mut bool,
     out: &mut Vec<El>,
 ) {
-    let rows = more_options_rows(ctx, menu_layer);
+    let (rows, has_live) = more_options_rows(ctx, menu_layer);
     if let Some(card) = group_card(ctx.look, rows) {
         out.push(
             section_heading(ctx.look, "MORE POWER & LOCK OPTIONS", out.is_empty())
                 .key("power-more-options-heading"),
         );
+        if has_live {
+            push_power_shell_banner(ctx, shell_banner_shown, out);
+        }
         out.push(card.key("power-more-options-card"));
         return;
     }
@@ -278,6 +311,7 @@ fn append_more_options_section(
             section_heading(ctx.look, "BATTERY & HEALTH", out.is_empty())
                 .key("power-battery-health-heading"),
         );
+        push_power_shell_banner(ctx, shell_banner_shown, out);
         out.push(card.key("power-battery-health-card"));
     }
 }
@@ -307,15 +341,21 @@ fn power_profile_row(state: &SettingsState, look: &KylverLook, query: &SearchQue
         let control = segmented_toggles_owned(look, "power-profile-toggle", choices);
         option_row(look, POWER_PROFILE_META.row_spec(), control)
     } else {
+        let (desc, badge) = if state.is_shell_disabled() {
+            (
+                "Power profiles require Kylver Shell live service controls.",
+                "Shell disabled",
+            )
+        } else {
+            (
+                "power-profiles-daemon is unavailable on this system.",
+                "Unavailable",
+            )
+        };
         option_row(
             look,
-            RowSpec::new(
-                "power-profile",
-                "Power profile",
-                "power-profiles-daemon is unavailable on this system.",
-            )
-            .disabled(true),
-            badge_pill(look, "Unavailable", BadgeTone::Muted),
+            RowSpec::new("power-profile", "Power profile", desc).disabled(true),
+            badge_pill(look, badge, BadgeTone::Muted),
         )
     };
 

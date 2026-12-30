@@ -145,6 +145,8 @@ pub(in crate::host) fn diagnostics(host: &InMemorySettingsHost) -> SettingsDiagn
         detected_editor,
         detected_terminal,
         notifications_status: g.notifications_status.clone(),
+        shell_ownership_mode: g.shell_ownership_mode.clone(),
+        shell_disable_reason: g.shell_disable_reason.clone(),
         theme_path: root.join("theme.toml"),
         themes_dir: root.join("themes"),
         shell_config_path: root.join("shell.toml"),

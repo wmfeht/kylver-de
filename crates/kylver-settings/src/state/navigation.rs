@@ -253,6 +253,14 @@ impl SettingsPage {
     }
 
     #[must_use]
+    pub const fn shows_shell_disabled_banner(self) -> bool {
+        matches!(
+            self,
+            Self::AppSync | Self::Bar | Self::Launcher | Self::Notifications
+        )
+    }
+
+    #[must_use]
     pub const fn key(self) -> &'static str {
         self.title_and_key().1
     }

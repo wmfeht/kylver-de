@@ -10,7 +10,7 @@ use rune::{El, col, row, text};
 use super::plugin_drawer::{PluginRow, expanded_id};
 use crate::controls::{
     BadgeTone, RowSpec, action_button, badge_pill, group_card, icon_button, mono_font, option_row,
-    row_desc_font, row_title_font, section_heading, switch_control,
+    row_desc_font, row_title_font, section_heading, shell_disabled_banner, switch_control,
 };
 use crate::host::{ExtensionHealth, ExtensionSettingsDescriptor, format_theme_display_name};
 use crate::schema_form::{
@@ -267,6 +267,13 @@ pub fn build(state: &SettingsState, menu_layer: &mut Vec<El>) -> Vec<El> {
             section_heading(look, "INSTALLED SHELL EXTENSIONS", out.is_empty())
                 .key("extensions-heading"),
         );
+        if let Some(msg) = state.shell_disabled_message() {
+            out.push(shell_disabled_banner(
+                look,
+                "extensions-shell-disabled-banner",
+                msg,
+            ));
+        }
         out.push(card.key("extensions-card"));
     }
 

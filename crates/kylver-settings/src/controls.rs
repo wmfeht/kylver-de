@@ -6,6 +6,7 @@ use kylver_kit::{KylverLook, ScrollBar, ScrollBarLook};
 use kylver_protocol::ipc::OutputSummary;
 use rune::{Color, Cursor, El, TextEdit, Tx, el};
 
+mod banners;
 mod buttons;
 mod canvas;
 mod choices;
@@ -18,6 +19,7 @@ mod reflow;
 mod rows;
 mod snapping;
 
+pub use banners::{shell_disabled_banner, shell_disabled_notice_row};
 use buttons::{Action, ActionTone};
 pub use buttons::{
     ActionButton, BadgeTone, KeycapSpec, badge_pill, conflict_link_pill, keybind_capture_keycap,
