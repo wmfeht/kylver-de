@@ -4,7 +4,7 @@ use super::*;
 use kylver_core::{GlowLayerSpec, GlowPlacement, GlowPulseSpec};
 
 #[test]
-fn focus_swaps_borders_immediately_and_reverses_the_visible_glow() {
+fn focus_swaps_borders_and_glows_immediately_without_fade() {
     let tokens = SemanticTokens::dark_default();
     let mut set = glow_focus_decoration_set();
     let mut engine = SsdEngine::new(&tokens, 1);
@@ -20,31 +20,19 @@ fn focus_swaps_borders_immediately_and_reverses_the_visible_glow() {
 
     ctx.focused = true;
     engine.update_window(&mut set, &ctx, &tokens, 1);
-    let current = engine.animator.current(id).expect("new focus");
-    assert_eq!(current.borders, active.borders);
-    assert!(current.glows.is_empty());
-    assert!(engine.tick(0.045, true));
-    let mid = engine.animator.current(id).expect("mid-fade").clone();
-    assert_eq!(mid.borders, active.borders);
-    assert!(mid.glows[0].opacity > 0.0 && mid.glows[0].opacity < active.glows[0].opacity);
+    assert!(!engine.is_animating());
+    assert_eq!(engine.animator.current(id), Some(&active));
+    assert!(!engine.tick(0.016, true));
 
     ctx.focused = false;
     engine.update_window(&mut set, &ctx, &tokens, 1);
-    let reversed = engine.animator.current(id).expect("focus lost");
-    assert_eq!(reversed.borders, idle.borders);
-    assert_eq!(reversed.glows, mid.glows);
-    assert!(engine.tick(0.080, true));
-    assert!(!engine.tick(0.020, true));
+    assert!(!engine.is_animating());
     assert_eq!(engine.animator.current(id), Some(&idle));
-
-    ctx.focused = true;
-    engine.update_window(&mut set, &ctx, &tokens, 1);
-    assert!(!engine.tick(0.090, true));
-    assert_eq!(engine.animator.current(id), Some(&active));
+    assert!(!engine.tick(0.016, true));
 }
 
 #[test]
-fn focus_fade_finishes_while_the_floating_shadow_keeps_moving() {
+fn focus_switch_snaps_glow_while_floating_shadow_keeps_moving() {
     let tokens = SemanticTokens::dark_default();
     let mut set = glow_focus_decoration_set();
     let mut engine = SsdEngine::new(&tokens, 1);
@@ -64,6 +52,9 @@ fn focus_fade_finishes_while_the_floating_shadow_keeps_moving() {
     ctx.focused = true;
     engine.update_window(&mut set, &ctx, &tokens, 1);
     let active = focus_targets_for(&set).1;
+    let snapped = engine.animator.current(id).expect("focused immediately");
+    assert_eq!(snapped.borders, active.borders);
+    assert_eq!(snapped.glows, active.glows);
     assert!(engine.tick(0.090, true));
     let current = engine.animator.current(id).expect("focused");
     assert_eq!(current.borders, active.borders);
@@ -72,9 +63,8 @@ fn focus_fade_finishes_while_the_floating_shadow_keeps_moving() {
 
     ctx.focused = false;
     engine.update_window(&mut set, &ctx, &tokens, 1);
-    assert!(engine.tick(0.090, true));
     assert!(engine.animator.current(id).expect("idle").glows.is_empty());
-    for _ in 0..3 {
+    for _ in 0..4 {
         engine.tick(0.1, true);
     }
     assert!(!engine.is_animating(), "focus must not restart the spring");
