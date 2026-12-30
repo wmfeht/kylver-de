@@ -39,7 +39,6 @@ pub struct ImeVkbApp {
     pub ime: Option<ImeWireClient>,
     pub vkb: Option<VkbWireClient>,
     pub physical_held: BTreeSet<u32>,
-    pub paused_while_locked_with_held_keys: bool,
     pub vkb_keymap_only_while_locked: bool,
     pub time_ms: u32,
     pub err: Option<Failure>,
@@ -62,7 +61,6 @@ impl ImeVkbApp {
             ime: None,
             vkb: None,
             physical_held: BTreeSet::new(),
-            paused_while_locked_with_held_keys: false,
             vkb_keymap_only_while_locked: false,
             time_ms: 100,
             err: None,
@@ -374,9 +372,6 @@ impl ImeVkbApp {
     }
 
     fn reset_paused_keys(&mut self) {
-        if self.comp.state.core.is_locked() && !self.physical_held.is_empty() {
-            self.paused_while_locked_with_held_keys = true;
-        }
         let kbd = self.comp.state.keyboard.clone();
         let mut xkb = std::mem::take(&mut self.comp.state.xkb_runtime);
         let _ = xkb.reset_pressed_keys_for_pause(

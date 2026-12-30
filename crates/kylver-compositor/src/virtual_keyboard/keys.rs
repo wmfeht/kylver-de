@@ -186,8 +186,10 @@ impl PressedVirtualKey {
             return;
         }
 
-        // Clear seat state without leaking the pre-lock key to the lock surface.
+        // Clear seat state without leaking the pre-lock key to a lock surface.
         let keyboard = state.keyboard.clone();
+        let clear_unfocused_forwarded =
+            keyboard.current_focus().is_none() && !keyboard.is_grabbed();
         let _ = keyboard.input::<(), _>(
             state,
             keycode,
@@ -196,8 +198,12 @@ impl PressedVirtualKey {
             0,
             |state, modifiers, _| {
                 state.modifiers = *modifiers;
-                let _ = state.take_suppressed_key(keycode);
-                FilterResult::Intercept(())
+                let was_suppressed = state.take_suppressed_key(keycode);
+                if clear_unfocused_forwarded && !was_suppressed {
+                    FilterResult::Forward
+                } else {
+                    FilterResult::Intercept(())
+                }
             },
         );
     }
