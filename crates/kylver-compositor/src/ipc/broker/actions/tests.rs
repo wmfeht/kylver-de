@@ -307,11 +307,16 @@ struct TargetGrantMeta {
 }
 
 fn pump_client_queue<T>(conn: &Connection, eq: &mut EventQueue<T>, state: &mut T) {
-    let _ = eq.dispatch_pending(state);
-    if let Some(guard) = conn.prepare_read() {
-        let _ = guard.read();
+    for _ in 0..16 {
+        let _ = eq.dispatch_pending(state);
+        let read_more = conn
+            .prepare_read()
+            .is_some_and(|guard| matches!(guard.read(), Ok(n) if n > 0));
+        let _ = eq.dispatch_pending(state);
+        if !read_more {
+            break;
+        }
     }
-    let _ = eq.dispatch_pending(state);
 }
 
 impl Fixture {
