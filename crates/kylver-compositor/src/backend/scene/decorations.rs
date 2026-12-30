@@ -178,14 +178,13 @@ fn compute_outputs_hash(state: &KylverState) -> u64 {
 
 fn resolve_overview_viewport(state: &KylverState, overview_active: bool) -> OverviewViewport {
     let overview_output_id = state.core.focused_output();
-    let (out_w, out_h, top_inset, origin_y) = state
+    let (raw_w, raw_h, origin_y) = state
         .core
         .output(overview_output_id)
         .map(|out| {
             (
                 out.logical_rect.width.round().max(1.0) as u32,
                 out.logical_rect.height.round().max(1.0) as u32,
-                out.insets.top.max(0),
                 out.logical_rect.y,
             )
         })
@@ -194,10 +193,26 @@ fn resolve_overview_viewport(state: &KylverState, overview_active: bool) -> Over
             (
                 u32::try_from(sz.width.max(1)).unwrap_or(1),
                 u32::try_from(sz.height.max(1)).unwrap_or(1),
-                state.core.top_inset().max(0),
                 0.0,
             )
         });
+    let overview_insets = state
+        .core
+        .effective_overview_insets(overview_output_id)
+        .clamped();
+    let (out_w, out_h) = if overview_active {
+        let horiz = overview_insets
+            .left
+            .max(0)
+            .saturating_add(overview_insets.right.max(0)) as u32;
+        let bottom = overview_insets.bottom.max(0) as u32;
+        (
+            raw_w.saturating_sub(horiz).max(1),
+            raw_h.saturating_sub(bottom).max(1),
+        )
+    } else {
+        (raw_w, raw_h)
+    };
     let (scroll_x, scroll_y) = if overview_active {
         state.reconciler.overview_scroll_offset()
     } else {
@@ -216,7 +231,7 @@ fn resolve_overview_viewport(state: &KylverState, overview_active: bool) -> Over
         origin_y,
         scroll_x,
         scroll_y,
-        avail_top: top_inset as f32 + top_hud_inset,
+        avail_top: overview_insets.top.max(0) as f32 + top_hud_inset,
         has_filter_bar,
     }
 }

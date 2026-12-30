@@ -533,16 +533,7 @@ impl DrmOutputSlot {
     pub(super) fn vrr_evaluation_context(&self, state: &KylverState) -> VrrEvaluationContext {
         let scene_output = self.mirror_of.unwrap_or(self.output_id);
         let has_fullscreen_surface = state.core.has_fullscreen_on_output(scene_output);
-        let obscured_by_modal =
-            state
-                .shell
-                .visible_panels_front_to_back()
-                .into_iter()
-                .any(|panel| {
-                    panel.visible
-                        && panel.role == PanelRole::Modal
-                        && panel_belongs_to_output_drm(panel, state, scene_output)
-                });
+        let obscured_by_modal = output_obscured_by_modal(state, scene_output);
         VrrEvaluationContext {
             mode: self.vrr.mode(),
             vrr_capable: self.vrr.connector_capable(),
@@ -1552,5 +1543,49 @@ mod tests {
             .dispatch(Some(Duration::ZERO), &mut state)
             .expect("dispatch after gpu lost clear");
         assert_eq!(state.callback_count, 0);
+    }
+}
+
+pub(super) fn output_obscured_by_modal(state: &KylverState, scene_output: OutputId) -> bool {
+    state
+        .layer_shell
+        .has_exclusive_overlay_on_output(scene_output)
+        || state
+            .shell
+            .visible_panels_front_to_back()
+            .into_iter()
+            .any(|panel| {
+                panel.visible
+                    && panel.role == PanelRole::Modal
+                    && panel_belongs_to_output_drm(panel, state, scene_output)
+            })
+}
+
+#[cfg(test)]
+mod layer_shell_vrr_tests {
+    use super::*;
+    use crate::backend::scene::layer_surfaces::test_helpers::{TestLayerClient, make_state};
+    use kylver_core::Size;
+
+    #[test]
+    fn vrr_obscured_by_modal_detects_only_exclusive_overlay_on_scene_output() {
+        let (mut display, mut state) = make_state(Size::new(1280, 720));
+        let out_id = state.core.focused_output();
+        assert!(!output_obscured_by_modal(&state, out_id));
+
+        let mut client = TestLayerClient::connect(&mut display, &mut state);
+        let _ = client.create_mapped_layer(&mut display, &mut state, 2, "top-excl", (200, 32), 1);
+        assert!(!output_obscured_by_modal(&state, out_id));
+
+        let _ = client.create_mapped_layer(&mut display, &mut state, 3, "ov-none", (200, 32), 0);
+        assert!(!output_obscured_by_modal(&state, out_id));
+
+        let _ =
+            client.create_mapped_layer(&mut display, &mut state, 3, "ov-ondemand", (200, 32), 2);
+        assert!(!output_obscured_by_modal(&state, out_id));
+
+        let _ = client.create_mapped_layer(&mut display, &mut state, 3, "ov-excl", (200, 32), 1);
+        assert!(output_obscured_by_modal(&state, out_id));
+        assert!(!output_obscured_by_modal(&state, OutputId(99)));
     }
 }

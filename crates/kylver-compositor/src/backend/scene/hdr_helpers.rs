@@ -19,6 +19,7 @@ use kylver_tokens::hdr::{
 use smithay::{
     desktop::PopupManager,
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    utils::IsAlive,
     wayland::{
         compositor::{TraversalAction, with_surface_tree_downward},
         input_method::PopupSurface,
@@ -56,8 +57,10 @@ pub(crate) fn compute_output_capture_tonemap_params(
         || OutputRenderTargetSpec::unscaled(output_id, (1, 1)),
         crate::capture::output_render_target_spec,
     );
+    let scene_output_id = spec.mirror_source.unwrap_or(spec.output_id);
     let hdr_ctx = OutputHdrFrameState::resolve(state, spec, true);
-    let source_max_nits = compute_scene_hdr_peak_nits(state, &hdr_ctx, only_window);
+    let source_max_nits =
+        compute_scene_hdr_peak_nits_for_output(state, &hdr_ctx, scene_output_id, only_window);
     Some(HdrCaptureTonemapParams::from_eotf(
         hdr_ctx.capture_sdr_white_nits,
         source_max_nits,
@@ -71,11 +74,21 @@ pub(super) fn compute_scene_hdr_peak_nits(
     hdr_ctx: &OutputHdrFrameState,
     only_window: Option<WindowId>,
 ) -> f32 {
+    compute_scene_hdr_peak_nits_for_output(state, hdr_ctx, hdr_ctx.output_id, only_window)
+}
+
+#[must_use]
+pub(super) fn compute_scene_hdr_peak_nits_for_output(
+    state: &KylverState,
+    hdr_ctx: &OutputHdrFrameState,
+    scene_output_id: OutputId,
+    only_window: Option<WindowId>,
+) -> f32 {
     let base_white = hdr_ctx.capture_sdr_white_nits.max(1.0);
     let ceiling = hdr_ctx.effective_peak_nits.max(base_white);
     let mut peak = base_white;
 
-    let output_logical = state.outputs.get(hdr_ctx.output_id).map_or_else(
+    let output_logical = state.outputs.get(scene_output_id).map_or_else(
         || {
             let sz = state.core.output_size();
             kylver_core::Rect::new(0.0, 0.0, sz.width.max(1) as f32, sz.height.max(1) as f32)
@@ -84,14 +97,14 @@ pub(super) fn compute_scene_hdr_peak_nits(
     );
     let target_ws = state
         .core
-        .output(hdr_ctx.output_id)
+        .output(scene_output_id)
         .map_or_else(|| state.core.active_workspace(), |o| o.active_workspace);
     let mut visible = Vec::new();
     let mut seen = std::collections::HashSet::new();
     super::window_layout::collect_visible_windows_for_output_into(
         state,
         super::window_layout::VisibleWindowQuery {
-            output_id: hdr_ctx.output_id,
+            output_id: scene_output_id,
             target_workspace: target_ws,
             logical_origin: (output_logical.x, output_logical.y),
             only_window,
@@ -120,6 +133,7 @@ pub(super) fn compute_scene_hdr_peak_nits(
         }
     }
     if only_window.is_none() {
+        accumulate_layer_surfaces_peak(state, hdr_ctx, scene_output_id, ceiling, &mut peak);
         for or_win in &state.override_redirect_windows {
             let geo = or_win.geometry();
             let or_rect = kylver_core::Rect::new(
@@ -148,6 +162,34 @@ pub(super) fn compute_scene_hdr_peak_nits(
     }
 
     peak.min(ceiling)
+}
+
+fn accumulate_layer_surfaces_peak(
+    state: &KylverState,
+    hdr_ctx: &OutputHdrFrameState,
+    scene_output_id: OutputId,
+    ceiling: f32,
+    peak: &mut f32,
+) {
+    if state.core.is_locked() {
+        return;
+    }
+    let has_fullscreen = state.core.has_fullscreen_on_output(scene_output_id);
+    for record in state
+        .layer_shell
+        .mapped_surfaces_for_output(scene_output_id)
+    {
+        if !record.is_visible(has_fullscreen) || !record.wl_surface.alive() {
+            continue;
+        }
+        accumulate_surface_tree_peak(&record.wl_surface, &hdr_ctx.default_hdr, ceiling, peak);
+        for (popup, _) in PopupManager::popups_for_surface(&record.wl_surface) {
+            let popup_wl = popup.wl_surface();
+            if popup_wl.alive() {
+                accumulate_surface_tree_peak(popup_wl, &hdr_ctx.default_hdr, ceiling, peak);
+            }
+        }
+    }
 }
 
 fn accumulate_surface_tree_peak(

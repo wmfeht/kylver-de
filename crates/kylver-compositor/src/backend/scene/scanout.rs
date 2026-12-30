@@ -433,6 +433,13 @@ impl StageBSceneHost {
         }
 
         push_panel_blockers(ctx, &mut self.scanout_blockers_scratch);
+        super::layer_surfaces::push_layer_surface_blockers(
+            ctx.state,
+            ctx.output_id,
+            ctx.has_fullscreen,
+            ctx.caps,
+            &mut self.scanout_blockers_scratch,
+        );
         push_x11_and_ime_blockers(ctx, &mut self.scanout_blockers_scratch);
         push_cursor_and_bell_blockers(ctx, &mut self.scanout_blockers_scratch);
 

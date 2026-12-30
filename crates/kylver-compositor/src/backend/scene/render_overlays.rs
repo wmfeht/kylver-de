@@ -2,7 +2,9 @@
 
 use std::{collections::HashMap, time::Instant};
 
-use kylver_core::{OverviewCardGeometry, Rect, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT};
+use kylver_core::{
+    OutputInsets, OverviewCardGeometry, Rect, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT,
+};
 use kylver_gpu::{DecorationSurfaceId, SceneItem, SceneQuad, SceneTextureKey};
 use kylver_tokens::hdr::{HdrContentConfig, SurfaceColorOverride};
 use smithay::{
@@ -43,7 +45,7 @@ pub(super) struct OverviewEmitCtx<'a> {
     pub(super) overview_active: bool,
     pub(super) isolating_window: bool,
     pub(super) has_filter_bar: bool,
-    pub(super) top_inset: i32,
+    pub(super) insets: OutputInsets,
     pub(super) avail_top: f32,
     pub(super) scroll: (f32, f32),
     pub(super) viewport_clip: Option<Rect>,
@@ -120,7 +122,8 @@ fn emit_visible_section_quad(
     };
     let (x, y, max_w) = origin_and_max_w;
     let ch_f = ch.max(1) as f32;
-    if y + ch_f <= ctx.avail_top || y >= ctx.viewport.src_logical_size[1] {
+    let bottom_edge = ctx.viewport.src_logical_size[1] - ctx.insets.bottom.max(0) as f32;
+    if y + ch_f <= ctx.avail_top || y >= bottom_edge {
         return;
     }
     let dst = Rect::new(x, y, (cw.max(1) as f32).min(max_w), ch_f);
@@ -196,9 +199,8 @@ fn emit_single_overview_card_frame(
         card.cell_rect.width,
         card.cell_rect.height,
     );
-    if cell_rect.y + cell_rect.height <= ctx.avail_top
-        || cell_rect.y >= ctx.viewport.src_logical_size[1]
-    {
+    let bottom_edge = ctx.viewport.src_logical_size[1] - ctx.insets.bottom.max(0) as f32;
+    if cell_rect.y + cell_rect.height <= ctx.avail_top || cell_rect.y >= bottom_edge {
         return;
     }
     push_overview_deco_quad(items, ctx, plan.frame, (cell_rect, 1.0, ctx.viewport_clip));
@@ -251,7 +253,8 @@ fn emit_single_overview_card_label(
     let card_label_y = card.label_rect.y - ctx.viewport.src_origin.1 - ctx.scroll.1;
     let lw_f = lw.max(1) as f32;
     let lh_f = lh.max(1) as f32;
-    if card_label_y + lh_f <= ctx.avail_top || card_label_y >= ctx.viewport.src_logical_size[1] {
+    let bottom_edge = ctx.viewport.src_logical_size[1] - ctx.insets.bottom.max(0) as f32;
+    if card_label_y + lh_f <= ctx.avail_top || card_label_y >= bottom_edge {
         return;
     }
     let label_rect = Rect::new(
@@ -316,14 +319,18 @@ fn emit_overview_filter_bar_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewEm
     };
     let bw = bar_w.max(1) as f32;
     let bh = bar_h.max(1) as f32;
-    let bar_rect = crate::state::overview::overview_filter_bar_rect(
+    let left = ctx.insets.left.max(0) as f32;
+    let right = ctx.insets.right.max(0) as f32;
+    let usable_w = (ctx.viewport.src_logical_size[0] - left - right).max(1.0);
+    let mut bar_rect = crate::state::overview::overview_filter_bar_rect(
         crate::state::overview::OverviewBarPlacement {
-            viewport_w: ctx.viewport.src_logical_size[0],
-            top_inset: ctx.top_inset,
+            viewport_w: usable_w,
+            top_inset: ctx.insets.top.max(0),
             bar_w: bw,
             bar_h: bh,
         },
     );
+    bar_rect.x += left;
     push_overview_deco_quad(items, ctx, ctx.filter_bar, (bar_rect, 1.0, None));
 }
 
@@ -336,15 +343,19 @@ fn emit_overview_empty_state_hud(items: &mut Vec<SceneItem<'_>>, ctx: &OverviewE
         return;
     };
     let [src_logical_w, src_logical_h] = ctx.viewport.src_logical_size;
-    let empty_rect = crate::state::overview::overview_empty_state_rect(
+    let left = ctx.insets.left.max(0) as f32;
+    let right = ctx.insets.right.max(0) as f32;
+    let bottom = ctx.insets.bottom.max(0) as f32;
+    let mut empty_rect = crate::state::overview::overview_empty_state_rect(
         crate::state::overview::OverviewEmptyStatePlacement {
-            viewport_w: src_logical_w,
-            viewport_h: src_logical_h,
+            viewport_w: (src_logical_w - left - right).max(1.0),
+            viewport_h: (src_logical_h - bottom).max(1.0),
             avail_top: ctx.avail_top,
             empty_w: empty_w.max(1) as f32,
             empty_h: empty_h.max(1) as f32,
         },
     );
+    empty_rect.x += left;
     push_overview_deco_quad(items, ctx, ctx.empty_state, (empty_rect, 1.0, None));
 }
 
@@ -374,13 +385,17 @@ fn emit_overview_target_strip_hud(items: &mut Vec<SceneItem<'_>>, ctx: &Overview
         return;
     };
     let [src_logical_w, src_logical_h] = ctx.viewport.src_logical_size;
-    let strip_rect = overview_target_strip_rect(OverviewStripPlacement {
-        viewport_w: src_logical_w,
-        viewport_h: src_logical_h,
+    let left = ctx.insets.left.max(0) as f32;
+    let right = ctx.insets.right.max(0) as f32;
+    let bottom = ctx.insets.bottom.max(0) as f32;
+    let mut strip_rect = overview_target_strip_rect(OverviewStripPlacement {
+        viewport_w: (src_logical_w - left - right).max(1.0),
+        viewport_h: (src_logical_h - bottom).max(1.0),
         avail_top: ctx.avail_top,
         strip_w: strip_w.max(1) as f32,
         strip_h: strip_h.max(1) as f32,
     });
+    strip_rect.x += left;
     push_overview_deco_quad(items, ctx, ctx.target_strip, (strip_rect, 1.0, None));
 }
 

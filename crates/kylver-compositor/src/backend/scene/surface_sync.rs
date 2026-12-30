@@ -98,6 +98,17 @@ fn collect_live_root_surfaces(
     if let Some(managed) = extra_window.and_then(|id| state.windows.get(&id)) {
         push_managed_window_roots(managed, root_surfaces);
     }
+    for record in state.layer_shell.all_mapped_records() {
+        if record.wl_surface.alive() {
+            root_surfaces.push(record.wl_surface.clone());
+            for (popup, _) in PopupManager::popups_for_surface(&record.wl_surface) {
+                let popup_wl = popup.wl_surface();
+                if popup_wl.alive() {
+                    root_surfaces.push(popup_wl.clone());
+                }
+            }
+        }
+    }
     collect_auxiliary_root_surfaces(state, root_surfaces);
 }
 
