@@ -60,13 +60,16 @@ use std::{
 
 use anyhow::Context;
 use kylver_core::Size;
-use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::{DisplayHandle, Resource};
 use tracing::{info, warn};
 
 pub use backend::headless::{
     HeadlessHandle, HeadlessPanelInfo, HeadlessRuneSurfaceInfo, HeadlessWindowPose, spawn_headless,
 };
 pub use frame_scheduling::{FrameSchedulingConfig, FrameSchedulingMode};
+pub use kylver_tokens::{
+    NO_SHELL_ENV_VAR, ShellDisableReason, default_shell_process_config_paths, resolve_shell_enabled,
+};
 pub use locker_supervisor::{
     LockerDecision, LockerPollOutcome, LockerSupervisor, LockerSupervisorPolicy,
     LockerSupervisorStatus, LockerSupervisorTracker,
@@ -119,6 +122,8 @@ pub struct CompositorConfig {
     pub keybinds_path: Option<PathBuf>,
     pub settings_socket_path: Option<PathBuf>,
     pub shell_ownership: ShellOwnershipMode,
+    pub base_shell_ownership: ShellOwnershipMode,
+    pub shell_disable_reason: Option<ShellDisableReason>,
     pub shell_binary: Option<PathBuf>,
     pub broker_binary: Option<PathBuf>,
     pub session_mode: bool,
@@ -131,6 +136,17 @@ pub struct CompositorConfig {
     pub primary_gpu: Option<String>,
     pub drm_devices: Vec<String>,
     pub env_drm_devices: Option<String>,
+}
+
+impl CompositorConfig {
+    #[must_use]
+    pub const fn effective_base_shell_ownership(&self) -> ShellOwnershipMode {
+        if matches!(self.base_shell_ownership, ShellOwnershipMode::Disabled) {
+            self.shell_ownership
+        } else {
+            self.base_shell_ownership
+        }
+    }
 }
 
 impl Default for CompositorConfig {
@@ -149,6 +165,8 @@ impl Default for CompositorConfig {
             keybinds_path: None,
             settings_socket_path: None,
             shell_ownership: ShellOwnershipMode::Disabled,
+            base_shell_ownership: ShellOwnershipMode::Disabled,
+            shell_disable_reason: None,
             shell_binary: None,
             broker_binary: None,
             session_mode: false,
@@ -169,7 +187,17 @@ pub fn run(mut config: CompositorConfig) -> anyhow::Result<()> {
     if config.session_mode {
         let signal_watcher = signals::ShutdownSignalWatcher::new()
             .context("failed to register POSIX shutdown signal watcher for session bootstrap")?;
-        match session::run_session_entry(config.allow_systemd_session, Some(&signal_watcher))? {
+        let no_shell = config.shell_ownership == ShellOwnershipMode::Disabled;
+        let export_no_shell_env = matches!(
+            config.shell_disable_reason,
+            Some(ShellDisableReason::CliFlag | ShellDisableReason::EnvVar)
+        );
+        match session::run_session_entry_with_env_flag(
+            config.allow_systemd_session,
+            no_shell,
+            export_no_shell_env,
+            Some(&signal_watcher),
+        )? {
             session::SessionEntryAction::ManagedSessionCompleted => return Ok(()),
             session::SessionEntryAction::RunInProcess => {
                 if let Some(sig) = signal_watcher.drain_signal() {
@@ -184,6 +212,9 @@ pub fn run(mut config: CompositorConfig) -> anyhow::Result<()> {
                 if config.shell_ownership == ShellOwnershipMode::ExternalSystemd {
                     config.shell_ownership = ShellOwnershipMode::CompositorOwned;
                 }
+                if config.base_shell_ownership == ShellOwnershipMode::ExternalSystemd {
+                    config.base_shell_ownership = ShellOwnershipMode::CompositorOwned;
+                }
             }
         }
     }
@@ -193,6 +224,21 @@ pub fn run(mut config: CompositorConfig) -> anyhow::Result<()> {
         BackendKind::Nested => backend::nested::run(config),
         BackendKind::Headless => backend::headless::run(config),
     }
+}
+
+pub(crate) fn apply_startup_shell_config(
+    state: &mut state::KylverState,
+    config: &CompositorConfig,
+) {
+    state.shell_ownership_mode = config.shell_ownership;
+    state.base_shell_ownership = config.effective_base_shell_ownership();
+    state.shell_disable_reason = config.shell_disable_reason;
+    #[cfg(not(test))]
+    {
+        state.locker_command_config =
+            kylver_tokens::LockProcessConfig::load_default().to_locker_command_config();
+    }
+    state.sync_output_exclusive_insets();
 }
 
 pub(crate) struct SdNotifyGuard;
@@ -253,6 +299,14 @@ pub(crate) fn poll_shell_supervisor(
         notify_systemd,
     } = context;
     let now = Instant::now();
+    let mode_changed = apply_pending_shell_ownership_mode(
+        supervisor,
+        state,
+        display_handle,
+        socket_name,
+        extra_env,
+        now,
+    );
     let restart_requested = state.take_pending_shell_restart();
     if restart_requested {
         let connect_seq_before = state.shell.manager_connect_seq();
@@ -281,11 +335,69 @@ pub(crate) fn poll_shell_supervisor(
         supervisor.status(),
         supervisor.restart_count(),
     );
-    let changed = restart_requested || outcome != SupervisorPollOutcome::Unchanged;
+    let changed = mode_changed || restart_requested || outcome != SupervisorPollOutcome::Unchanged;
     if changed {
         state.push_shell_state_snapshot();
     }
     changed
+}
+
+fn apply_pending_shell_ownership_mode(
+    supervisor: &mut ShellSupervisor,
+    state: &mut state::KylverState,
+    display_handle: &DisplayHandle,
+    socket_name: &str,
+    extra_env: &[(String, String)],
+    now: Instant,
+) -> bool {
+    let Some(next_mode) = state.take_pending_shell_ownership_mode() else {
+        return false;
+    };
+    let mode_changed = supervisor.set_mode(next_mode, display_handle, socket_name, extra_env, now);
+    if !mode_changed {
+        return false;
+    }
+    state.shell_ownership_mode = supervisor.mode();
+    if next_mode == ShellOwnershipMode::Disabled {
+        disconnect_shell_clients_and_prune(state, display_handle, now);
+    }
+    true
+}
+
+fn disconnect_shell_clients_and_prune(
+    state: &mut state::KylverState,
+    display_handle: &DisplayHandle,
+    now: Instant,
+) {
+    let (client_ids, pruned_panels) = state.shell.take_all_managers_and_panels();
+    let backend = display_handle.backend_handle();
+    for client_id in &client_ids {
+        backend.kill_client(
+            client_id.clone(),
+            smithay::reexports::wayland_server::backend::DisconnectReason::ConnectionClosed,
+        );
+        state.on_shell_launch_client_disconnected(client_id);
+    }
+    state.on_shell_activity_disconnected();
+    if !pruned_panels.is_empty() {
+        let removed_hdr_popover = pruned_panels
+            .iter()
+            .any(|p| p.panel_key == shell_protocol::HDR_POPOVER_PANEL_KEY);
+        for panel in &pruned_panels {
+            state.prune_touch_points_for_surface(&panel.surface.id());
+        }
+        if removed_hdr_popover {
+            state.clear_hdr_ab_compare_and_notify();
+            state.clear_active_hdr_popover_target();
+        }
+        state.bump_structure();
+    }
+    state.sync_output_exclusive_insets();
+    state.sync_overlay_keyboard_focus();
+    state.refresh_pointer_focus(state.elapsed_ms());
+    state.refresh_overview_hover_from_pointer();
+    state.recompute_idle_inhibition(now);
+    state.needs_redraw = true;
 }
 
 fn record_restart_exit_failure(state: &mut state::KylverState, outcome: SupervisorPollOutcome) {

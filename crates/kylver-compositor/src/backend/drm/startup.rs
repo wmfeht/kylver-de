@@ -161,7 +161,6 @@ pub(super) struct DrmSessionBundle {
     pub(super) external_trust: Option<ExternalShellTrustConfig>,
     pub(super) socket_name: String,
     pub(super) session_env_pairs: Vec<(String, String)>,
-    pub(super) shell_ownership: ShellOwnershipMode,
     pub(super) session_env_sync: SessionEnvSync,
     pub(super) session_env_published: bool,
 }
@@ -444,6 +443,7 @@ fn init_wayland_and_state(
     )?;
     state.set_presentation_clock_id(hw.dev.presentation_clk_id);
     state.max_outcome_strength = Some(kylver_protocol::automation::OutcomeStrength::Presented);
+    crate::apply_startup_shell_config(&mut state, config);
     Ok((
         StartupDisplayContext {
             display,
@@ -611,7 +611,8 @@ fn prepare_supervisors_and_publish_env(
     display_ctx: &mut StartupDisplayContext,
     services: &StartupServices,
 ) -> PreparedStartupEnv {
-    let external_trust = (config.shell_ownership == ShellOwnershipMode::ExternalSystemd)
+    let external_trust = (config.effective_base_shell_ownership()
+        == ShellOwnershipMode::ExternalSystemd)
         .then(|| ExternalShellTrustConfig::for_current_user(config.shell_binary.as_deref()));
     let (session_env, session_env_pairs, session_env_sync, session_env_published) =
         publish_startup_session_env(config, display_ctx, services);
@@ -701,6 +702,7 @@ fn log_startup_banner(
         wayland_display = %display_ctx.socket_name,
         control_socket = ?services.ipc_server.as_ref().map(IpcServer::socket_path),
         shell_ownership = supervisors.shell_supervisor.mode().as_str(),
+        shell_disable_reason = ?display_ctx.state.shell_disable_reason.map(kylver_tokens::ShellDisableReason::as_str),
         outputs = ?active_names,
         dmabuf_advertised = services.dmabuf_advertised,
         hw_ctm = any_hw_ctm,
@@ -940,7 +942,6 @@ struct SessionBundleInputs {
     display: Display<KylverState>,
     listener: ListeningSocket,
     socket_name: String,
-    shell_ownership: ShellOwnershipMode,
 }
 
 fn assemble_drm_session_bundle(i: SessionBundleInputs) -> DrmSessionBundle {
@@ -957,7 +958,6 @@ fn assemble_drm_session_bundle(i: SessionBundleInputs) -> DrmSessionBundle {
         external_trust: i.supervisors.external_trust,
         socket_name: i.socket_name,
         session_env_pairs: i.supervisors.session_env_pairs,
-        shell_ownership: i.shell_ownership,
         session_env_sync: i.supervisors.session_env_sync,
         session_env_published: i.supervisors.session_env_published,
     }
@@ -971,6 +971,7 @@ pub(super) fn initialize_drm_session(config: CompositorConfig) -> anyhow::Result
     let (mut display_ctx, initial_logical_size) = init_wayland_and_state(&config, &hw)?;
     let initial_outputs =
         init_startup_outputs(&mut hw, &mut display_ctx.state, initial_logical_size)?;
+    display_ctx.state.sync_output_exclusive_insets();
     let services = init_ipc_dmabuf_and_xwayland(&config, &hw, &mut display_ctx, &initial_outputs);
     let loop_init = setup_calloop_and_bridges(CalloopSetupInputs {
         hw: &hw,
@@ -1007,7 +1008,6 @@ pub(super) fn initialize_drm_session(config: CompositorConfig) -> anyhow::Result
         &supervisors.session_env_sync,
     );
 
-    let shell_ownership = config.shell_ownership;
     let (rt, display, listener, socket_name) = build_and_prime_drm_runtime(RuntimeBuildInputs {
         config,
         hw,
@@ -1031,7 +1031,6 @@ pub(super) fn initialize_drm_session(config: CompositorConfig) -> anyhow::Result
         display,
         listener,
         socket_name,
-        shell_ownership,
     }))
 }
 

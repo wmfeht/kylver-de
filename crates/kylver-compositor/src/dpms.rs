@@ -605,18 +605,20 @@ struct ShellConfigLockEnvelope {
     lock: PartialLockTable,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct PartialLockTable {
-    lock_on_vt_return: bool,
-    lid_close_action: LidCloseAction,
+    lock_on_vt_return: Option<bool>,
+    lid_close_action: Option<LidCloseAction>,
 }
 
-impl Default for PartialLockTable {
-    fn default() -> Self {
-        Self {
-            lock_on_vt_return: false,
-            lid_close_action: LidCloseAction::LockAndSuspend,
+impl PartialLockTable {
+    fn apply_onto(self, policy: &mut DrmLockPowerPolicy) {
+        if let Some(lock_on_vt_return) = self.lock_on_vt_return {
+            policy.lock_on_vt_return = lock_on_vt_return;
+        }
+        if let Some(lid_close_action) = self.lid_close_action {
+            policy.lid_close_action = lid_close_action;
         }
     }
 }
@@ -632,19 +634,21 @@ impl DrmLockPowerPolicy {
             .map(|home| PathBuf::from(home).join(".config").join(SHELL_CONFIG_REL))
     }
 
-    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
-        let parsed: ShellConfigLockEnvelope = toml::from_str(raw)?;
-        Ok(Self {
-            lock_on_vt_return: parsed.lock.lock_on_vt_return,
-            lid_close_action: parsed.lock.lid_close_action,
-            wake_grace: DEFAULT_DPMS_WAKE_GRACE,
-        })
+    #[must_use]
+    pub fn default_config_paths() -> Vec<PathBuf> {
+        crate::frame_scheduling::FrameSchedulingConfig::default_config_paths()
     }
 
-    #[must_use]
-    pub fn load_from_path(path: &Path) -> Self {
+    pub fn from_toml_str(raw: &str) -> Result<Self, toml::de::Error> {
+        let parsed: ShellConfigLockEnvelope = toml::from_str(raw)?;
+        let mut policy = Self::default();
+        parsed.lock.apply_onto(&mut policy);
+        Ok(policy)
+    }
+
+    fn apply_layer(&mut self, path: &Path) {
         if !path.is_file() {
-            return Self::default();
+            return;
         }
         let raw = match fs::read_to_string(path) {
             Ok(content) => content,
@@ -652,30 +656,42 @@ impl DrmLockPowerPolicy {
                 warn!(
                     path = %path.display(),
                     error = %err,
-                    "failed to read shell.toml for DRM lock/switch policy; using defaults"
+                    "failed to read config for DRM lock/switch policy; keeping prior layer"
                 );
-                return Self::default();
+                return;
             }
         };
-        match Self::from_toml_str(&raw) {
-            Ok(policy) => policy,
+        match toml::from_str::<ShellConfigLockEnvelope>(&raw) {
+            Ok(parsed) => parsed.lock.apply_onto(self),
             Err(err) => {
                 warn!(
                     path = %path.display(),
                     error = %err,
-                    "failed to parse [lock] in shell.toml; using defaults"
+                    "failed to parse [lock] for DRM lock/switch policy; keeping prior layer"
                 );
-                Self::default()
             }
         }
     }
 
     #[must_use]
-    pub fn load_default() -> Self {
-        match Self::default_config_path() {
-            Some(path) => Self::load_from_path(&path),
-            None => Self::default(),
+    pub fn load_from_path(path: &Path) -> Self {
+        let mut policy = Self::default();
+        policy.apply_layer(path);
+        policy
+    }
+
+    #[must_use]
+    pub fn load_layered(paths: &[PathBuf]) -> Self {
+        let mut policy = Self::default();
+        for path in paths {
+            policy.apply_layer(path);
         }
+        policy
+    }
+
+    #[must_use]
+    pub fn load_default() -> Self {
+        Self::load_layered(&Self::default_config_paths())
     }
 }
 
@@ -1347,5 +1363,25 @@ lid_close_action = "disable_internal_panel"
         assert!(!ctrl.should_wake_on_input(InputWakeKind::Keyboard));
         assert!(!ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::Keyboard));
         assert!(ctrl.connector_eligible_for_wake("eDP-1", InputWakeKind::LidOpen));
+    }
+
+    #[test]
+    fn drm_lock_power_policy_layers_shell_and_kylver_toml() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shell_toml = tmp.path().join("shell.toml");
+        let kylver_toml = tmp.path().join("kylver.toml");
+        let paths = [shell_toml.clone(), kylver_toml.clone()];
+
+        std::fs::write(
+            &shell_toml,
+            "[lock]\nlock_on_vt_return = true\nlid_close_action = \"lock_and_suspend\"\n",
+        )
+        .expect("write shell.toml");
+        std::fs::write(&kylver_toml, "[lock]\nlid_close_action = \"ignore\"\n")
+            .expect("write kylver.toml");
+
+        let policy = DrmLockPowerPolicy::load_layered(&paths);
+        assert!(policy.lock_on_vt_return);
+        assert_eq!(policy.lid_close_action, LidCloseAction::Ignore);
     }
 }

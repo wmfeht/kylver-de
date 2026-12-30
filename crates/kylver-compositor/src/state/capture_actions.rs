@@ -40,6 +40,12 @@ impl KylverState {
     }
 
     fn open_capture_overlay(&mut self, mode: CaptureOverlayMode) -> Result<String, String> {
+        if self.shell_ownership_mode == crate::ShellOwnershipMode::Disabled {
+            return Err(
+                "interactive capture overlay requires kylver-shell (currently disabled); use direct capture commands or grim/slurp"
+                    .to_owned(),
+            );
+        }
         if !self.shell.is_connected() {
             return Err("kylver-shell is not connected".to_owned());
         }
@@ -247,5 +253,36 @@ impl KylverState {
         self.sync_x11_hidden_states();
         self.push_shell_state_snapshot();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_core::Size;
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn open_capture_overlay_returns_clear_error_when_shell_disabled() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-capture-disabled-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        state.shell_ownership_mode = crate::ShellOwnershipMode::Disabled;
+
+        let err = state
+            .open_capture_overlay(CaptureOverlayMode::Screenshot)
+            .expect_err("disabled shell must reject interactive capture overlay");
+        assert_eq!(
+            err,
+            "interactive capture overlay requires kylver-shell (currently disabled); use direct capture commands or grim/slurp"
+        );
     }
 }

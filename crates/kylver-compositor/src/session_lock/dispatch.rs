@@ -45,6 +45,16 @@ impl SurfaceRequest {
 }
 
 impl KylverState {
+    pub fn request_managed_session_lock(&mut self) -> bool {
+        let _ = self.poll_session_lock();
+        if !self.session_lock.has_live_lock() && self.locker_command_is_disabled() {
+            warn!("ignoring LockSession: builtin_locker = false and no [lock] command configured");
+            return false;
+        }
+        self.dispatch(Action::LockSession);
+        true
+    }
+
     pub(super) fn request_session_lock(
         &mut self,
         client: &Client,
@@ -66,6 +76,18 @@ impl KylverState {
 
         let client_id = client.id();
         let lock = data_init.init(id, SessionLockUserData::accepted());
+        let pending_locked_outputs = self.collect_pending_locked_outputs();
+        let pending_count = pending_locked_outputs.len();
+
+        // Install the active session before dispatching `Action::LockSession` so direct
+        // external `ext-session-lock-v1` clients are always recognized as a live lock.
+        self.session_lock.active = Some(ActiveLockSession {
+            lock_resource: lock,
+            client_id: client_id.clone(),
+            confirmed: false,
+            pending_locked_outputs,
+            surfaces: HashMap::new(),
+        });
 
         // Ensure pure core state enters `Locking` first when an external locker locks
         // directly from `Unlocked`, so `pre_lock_focus` is preserved and overview/grabs
@@ -77,17 +99,6 @@ impl KylverState {
         // selection, cursor reset, screencopy/recording) across `Unlocked`, `Locking`,
         // and `LockedCrashed` recovery paths.
         self.enforce_lock_entry_lockdown();
-
-        let pending_locked_outputs = self.collect_pending_locked_outputs();
-        let pending_count = pending_locked_outputs.len();
-
-        self.session_lock.active = Some(ActiveLockSession {
-            lock_resource: lock,
-            client_id: client_id.clone(),
-            confirmed: false,
-            pending_locked_outputs,
-            surfaces: HashMap::new(),
-        });
 
         self.clear_seat_focus_for_lock();
         self.needs_redraw = true;
@@ -234,6 +245,128 @@ impl KylverState {
             // `LockedCrashed` so a replacement locker can take over and never emit
             // `locked` on the destroyed resource.
             self.handle_active_lock_crash();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_core::Size;
+    use kylver_tokens::LockerCommandConfig;
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn managed_lock_refuses_when_disabled_but_direct_ext_session_lock_succeeds() {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-lock-guard-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        state.locker_command_config = LockerCommandConfig::Disabled;
+
+        assert!(!state.request_managed_session_lock());
+        assert_eq!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+
+        let (server_sock, client_sock) =
+            std::os::unix::net::UnixStream::pair().expect("unix stream pair");
+        let _client = display
+            .handle()
+            .insert_client(
+                server_sock,
+                std::sync::Arc::new(crate::state::ClientState::default()),
+            )
+            .expect("insert client");
+        let conn = wayland_client::Connection::from_socket(client_sock).expect("client conn");
+        let mut queue = conn.new_event_queue::<LockClient>();
+        let qh = queue.handle();
+        let mut client_state = LockClient::default();
+        let _reg = conn.display().get_registry(&qh, ());
+        queue.flush().expect("flush");
+        display.dispatch_clients(&mut state).expect("dispatch 1");
+        display.flush_clients().expect("flush 1");
+        let _ = queue.prepare_read().and_then(|g| g.read().ok());
+        queue
+            .dispatch_pending(&mut client_state)
+            .expect("read globals");
+        if let Some(mgr) = client_state.mgr.clone() {
+            let _lock = mgr.lock(&qh, ());
+            let _ = conn.flush();
+            display.dispatch_clients(&mut state).expect("dispatch lock");
+            assert!(state.session_lock.has_live_lock());
+            assert_ne!(state.core.session_lock_phase(), SessionLockPhase::Unlocked);
+        } else {
+            panic!("ext_session_lock_manager_v1 global must be advertised");
+        }
+    }
+
+    #[derive(Default)]
+    struct LockClient {
+        mgr: Option<
+            smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+        >,
+    }
+
+    impl wayland_client::Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()>
+        for LockClient
+    {
+        fn event(
+            state: &mut Self,
+            registry: &wayland_client::protocol::wl_registry::WlRegistry,
+            event: wayland_client::protocol::wl_registry::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            qh: &wayland_client::QueueHandle<Self>,
+        ) {
+            if let wayland_client::protocol::wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+                && interface == "ext_session_lock_manager_v1"
+            {
+                state.mgr = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+        }
+    }
+
+    impl
+        wayland_client::Dispatch<
+            smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+            (),
+        > for LockClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+            _: smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_manager_v1::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl
+        wayland_client::Dispatch<
+            smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,
+            (),
+        > for LockClient
+    {
+        fn event(
+            _: &mut Self,
+            _: &smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::ExtSessionLockV1,
+            _: smithay::reexports::wayland_protocols::ext::session_lock::v1::client::ext_session_lock_v1::Event,
+            (): &(),
+            _: &wayland_client::Connection,
+            _: &wayland_client::QueueHandle<Self>,
+        ) {
         }
     }
 }
