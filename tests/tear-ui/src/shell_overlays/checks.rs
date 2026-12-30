@@ -152,12 +152,10 @@ fn check_osd_phase(o: &OsdState) -> Result<(), Failure> {
 
 fn check_osd_percent(o: &OsdState) -> Result<(), Failure> {
     if o.percent > 150 {
-        let mut f = Failure::known_bug("osd-show-unclamped-percent").with_issue("#839");
-        f.message = format!(
-            "OSD percent {} > 150 after OsdAction::Show (crates/kylver-shell-ui/src/osd_hud/state.rs:519)",
-            o.percent
-        );
-        return Err(f);
+        return Err(Failure::assert(
+            "osd-percent-clamped",
+            format!("OSD percent {} > 150 after OsdAction::Show", o.percent),
+        ));
     }
     Ok(())
 }

@@ -533,7 +533,7 @@ impl OsdState {
         self.custom_glyph = payload.glyph;
         self.label = label;
         self.has_progress = payload.percent.is_some();
-        self.percent = payload.percent.unwrap_or(0);
+        self.percent = payload.percent.unwrap_or(0).min(150);
         self.progress_text = payload.progress_text.unwrap_or_default();
         self.muted = muted;
         self.timeout_ms = timeout_ms;
