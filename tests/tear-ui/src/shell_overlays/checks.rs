@@ -81,10 +81,10 @@ fn check_clipboard_empty(c: &ClipboardModalState) -> Result<(), Failure> {
         ));
     }
     if c.clear_confirm {
-        let mut f =
-            Failure::known_bug("clipboard-history-cleared-keeps-clear-confirm").with_issue("#835");
-        f.message = "entries empty after HistoryCleared but clear_confirm remains armed (crates/kylver-shell-ui/src/clipboard_modal/state.rs:419-428)".to_owned();
-        return Err(f);
+        return Err(Failure::assert(
+            "clipboard-empty-clear-disarmed",
+            "entries empty after HistoryCleared but clear_confirm remains armed",
+        ));
     }
     Ok(())
 }

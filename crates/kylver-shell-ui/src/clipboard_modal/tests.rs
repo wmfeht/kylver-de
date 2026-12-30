@@ -276,6 +276,36 @@ fn clear_confirmation_escape_and_pin_preserve_expected_entries() {
     });
     assert_eq!(state.entries.len(), 1);
     assert_eq!(state.entries[0].id, "p1");
+    assert!(!state.clear_confirm);
+}
+
+#[test]
+fn history_cleared_disarms_clear_confirmation_for_all_modes() {
+    for (include_pinned, entries) in [
+        (true, vec![text_entry("p1", "pinned", true)]),
+        (
+            false,
+            vec![
+                text_entry("p1", "pinned", true),
+                text_entry("u1", "unpinned", false),
+            ],
+        ),
+        (false, vec![text_entry("u1", "unpinned", false)]),
+    ] {
+        let mut state = ClipboardModalState::default();
+        let _ = state.reduce(ClipboardModalAction::Open {
+            query: String::new(),
+        });
+        let _ = state.reduce(ClipboardModalAction::SyncEntries(entries));
+        let _ = state.reduce(ClipboardModalAction::TriggerClear { include_pinned });
+        assert!(state.clear_confirm);
+        let gen_before = state.clear_timer_gen;
+
+        let _ = state.reduce(ClipboardModalAction::HistoryCleared { include_pinned });
+        assert!(!state.clear_confirm);
+        assert!(!state.clear_include_pinned);
+        assert_eq!(state.clear_timer_gen, gen_before.wrapping_add(1));
+    }
 }
 
 #[test]

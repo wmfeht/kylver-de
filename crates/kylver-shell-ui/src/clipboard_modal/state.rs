@@ -417,6 +417,7 @@ impl ClipboardModalState {
     }
 
     fn on_history_cleared(&mut self, include_pinned: bool) {
+        self.disarm_clear();
         if include_pinned {
             self.entries.clear();
             self.filtered.clear();
