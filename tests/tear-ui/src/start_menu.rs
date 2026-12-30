@@ -343,6 +343,7 @@ pub(crate) fn blank_shell_snapshot() -> ShellSnapshot {
         monitor: Default::default(),
         polkit: Default::default(),
         portal_picker: Default::default(),
+        updates: Default::default(),
         slices: SliceRevisions::initial(),
         revision: 1,
     }

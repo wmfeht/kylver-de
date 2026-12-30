@@ -205,6 +205,72 @@ fn display_draft_has_changes_ignores_readonly_telemetry_and_syncs_while_dirty() 
 }
 
 #[test]
+fn display_draft_reconciles_hotplug_unplug_mirror_and_drag_state() {
+    let (host, mut state) = new_host_and_state();
+    host.mutate_displays(|d| {
+        let base = find_output(&d.outputs, "DP-1").clone();
+        d.outputs = vec![
+            base.clone(),
+            OutputSummary {
+                name: "DP-2".to_owned(),
+                x: base.x + base.width as i32,
+                ..base
+            },
+        ];
+    });
+    state.refresh_displays();
+    state.select_display("DP-2");
+
+    state.update_display_draft("DP-1", |o| {
+        o.x = 120;
+        o.mirror_of = Some("DP-2".to_owned());
+    });
+    state.display_canvas_state.dragging_name = Some("DP-2".to_owned());
+    state.display_canvas_state.drag_preview_logical = Some((500, 0));
+    assert!(state.display_draft_has_changes());
+
+    host.mutate_displays(|d| {
+        let dp1 = find_output(&d.outputs, "DP-1").clone();
+        let hdmi = OutputSummary {
+            name: "HDMI-A-1".to_owned(),
+            x: dp1.width as i32,
+            effective_peak_nits: 600,
+            ..dp1.clone()
+        };
+        let mut live_dp1 = dp1;
+        live_dp1.effective_peak_nits = 800;
+        d.outputs = vec![hdmi, live_dp1];
+    });
+    assert!(state.poll_displays());
+
+    let draft_names: Vec<&str> = state
+        .display_draft_outputs
+        .iter()
+        .map(|o| o.name.as_str())
+        .collect();
+    assert_eq!(draft_names, vec!["HDMI-A-1", "DP-1"]);
+    let dp1_draft = find_output(&state.display_draft_outputs, "DP-1");
+    assert_eq!(dp1_draft.x, 120);
+    assert_eq!(dp1_draft.effective_peak_nits, 800);
+    assert_eq!(dp1_draft.mirror_of, None);
+    assert_eq!(
+        find_output(&state.display_draft_outputs, "HDMI-A-1").effective_peak_nits,
+        600
+    );
+    assert_eq!(
+        state.selected_display_connector.as_deref(),
+        Some("HDMI-A-1")
+    );
+    assert_eq!(state.display_canvas_state.dragging_name, None);
+    assert_eq!(state.display_canvas_state.drag_preview_logical, None);
+
+    host.mutate_displays(|d| d.outputs.clear());
+    assert!(state.poll_displays());
+    assert!(state.display_draft_outputs.is_empty());
+    assert_eq!(state.selected_display_connector, None);
+}
+
+#[test]
 fn sync_compositor_hdr_revert_sanitizes_baseline_never_shortens_local_and_never_escalates() {
     let (host, mut state) = new_host_and_state();
 
