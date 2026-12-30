@@ -807,6 +807,14 @@ impl KylverState {
         self.track_structural_action(&action);
         self.normalize_terminal_spawn(&mut action);
         let ctx = self.prepare_dispatch_context(&mut action);
+        let prev_fullscreen = (!self.layer_shell.is_empty()).then(|| {
+            self.core
+                .outputs()
+                .keys()
+                .copied()
+                .map(|oid| (oid, self.core.has_fullscreen_on_output(oid)))
+                .collect::<Vec<_>>()
+        });
         let effects = kylver_core::reduce_with_layout(
             &mut self.core,
             action,
@@ -832,6 +840,14 @@ impl KylverState {
         self.handle_post_dispatch_window_lifecycle(&ctx);
         self.enforce_modal_focus_redirect(&ctx);
         self.finalize_dispatch_overview_and_sync(&ctx);
+        if let Some(prev) = prev_fullscreen
+            && prev
+                .into_iter()
+                .any(|(oid, was)| self.core.has_fullscreen_on_output(oid) != was)
+        {
+            self.sync_overlay_keyboard_focus();
+            self.recompute_idle_inhibition(std::time::Instant::now());
+        }
     }
 
     fn sync_post_dispatch_size_hints(&mut self, key: WorkspaceKey) {

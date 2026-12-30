@@ -518,12 +518,10 @@ fn lifecycle_exclusive_insets_snapshots_and_unmap_reset() {
 
 #[test]
 fn protocol_validation_errors() {
-    let cases: Vec<(
-        &str,
-        u32,
-        Box<dyn FnOnce(&mut WireClient, &ClientObjectId, &wl_surface::WlSurface, &ClientObjectId)>,
-        u32,
-    )> = vec![
+    type ValidationAction =
+        Box<dyn FnOnce(&mut WireClient, &ClientObjectId, &wl_surface::WlSurface, &ClientObjectId)>;
+    type ValidationCase<'a> = (&'a str, u32, ValidationAction, u32);
+    let cases: Vec<ValidationCase<'_>> = vec![
         (
             "invalid_size_overflow",
             5,

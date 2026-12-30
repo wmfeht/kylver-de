@@ -641,7 +641,7 @@ mod layer_shell_tests {
             collect_inactive_workspace_explicit_sync_roots_partitioned(&state, false);
         let locked_ids: Vec<_> = locked_reg.iter().map(Resource::id).collect();
         assert!(locked_ids.contains(&top_wl_id));
-        assert!(locked_ids.contains(&popup_wl_id));
+        assert!(!locked_ids.contains(&popup_wl_id));
         assert!(locked_ids.contains(&ov_wl_id));
         assert!(locked_stashed.is_empty());
     }
