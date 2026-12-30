@@ -104,7 +104,6 @@ fn destroy_shell_manager(app: &mut ShellProtoApp) -> Result<(), Failure> {
     if let Some(shell) = app.shell.as_mut()
         && let Some(mgr) = shell.base.data.shell_mgr.take()
     {
-        shell.manager_destroyed_explicitly = true;
         mgr.destroy();
         app.pump_all();
     }

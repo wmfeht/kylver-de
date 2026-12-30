@@ -150,23 +150,12 @@ fn check_panel_configures(tag: u32, ev: &PanelEventState) -> Result<(), Failure>
 }
 
 fn check_panel_frame_dones(
-    shell: &ConnectedShellClient,
+    _shell: &ConnectedShellClient,
     panel: &TrackedPanel,
     ev: &PanelEventState,
 ) -> Result<(), Failure> {
     if ev.frame_dones.len() == panel.expected_frame_dones {
         return Ok(());
-    }
-    if shell.manager_destroyed_explicitly {
-        let mut f =
-            Failure::known_bug("shell-manager-destroy-prunes-live-panels").with_issue("#830");
-        f.message = format!(
-            "panel tag={} expected {} frame_done events, got {} after explicit kylver_shell_manager_v1.destroy (shell_protocol.rs Dispatch::destroyed unconditionally calls manager::destroyed -> remove_panels_for_client without sending panel.closed, contradicting kylver-shell-v1.xml:173-177)",
-            panel.tag,
-            panel.expected_frame_dones,
-            ev.frame_dones.len()
-        );
-        return Err(f);
     }
     Err(Failure::assert(
         "panel-frame-done-count",

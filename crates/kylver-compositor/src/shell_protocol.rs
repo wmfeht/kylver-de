@@ -13,7 +13,13 @@ mod peer;
 mod session;
 mod spawn;
 
-use std::{collections::BTreeMap, path::Path, process::Child, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    process::Child,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
 
 use kylver_core::OutputId;
 use kylver_gpu::PanelId;
@@ -146,7 +152,7 @@ impl ShellProtocolState {
 
     #[must_use]
     pub fn has_mounted_panels(&self) -> bool {
-        self.is_connected() && !self.panels.is_empty()
+        !self.panels.is_empty()
     }
 
     pub fn allocate_panel_id(&mut self) -> PanelId {
@@ -390,6 +396,11 @@ pub fn spawn_trusted_shell_with_args(
 
 // Wayland fixes these callback signatures. Pass only the relevant context
 // to the manager and panel handlers.
+#[derive(Default)]
+pub struct ShellManagerResourceData {
+    explicit_destroy: AtomicBool,
+}
+
 impl GlobalDispatch<KylverShellManagerV1, ()> for KylverState {
     fn bind(
         state: &mut Self,
@@ -399,7 +410,7 @@ impl GlobalDispatch<KylverShellManagerV1, ()> for KylverState {
         _global_data: &(),
         data_init: &mut DataInit<'_, Self>,
     ) {
-        let manager = data_init.init(resource, ());
+        let manager = data_init.init(resource, ShellManagerResourceData::default());
         manager::bound(state, client, manager);
     }
 
@@ -408,18 +419,19 @@ impl GlobalDispatch<KylverShellManagerV1, ()> for KylverState {
     }
 }
 
-impl Dispatch<KylverShellManagerV1, ()> for KylverState {
+impl Dispatch<KylverShellManagerV1, ShellManagerResourceData> for KylverState {
     fn request(
         state: &mut Self,
         client: &Client,
         resource: &KylverShellManagerV1,
         request: kylver_shell_manager_v1::Request,
-        _data: &(),
+        data: &ShellManagerResourceData,
         _dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
             kylver_shell_manager_v1::Request::Destroy => {
+                data.explicit_destroy.store(true, Ordering::Relaxed);
                 manager::disconnect(state, &client.id(), resource);
             }
             command => manager::request(state, client, resource, command, data_init),
@@ -430,8 +442,11 @@ impl Dispatch<KylverShellManagerV1, ()> for KylverState {
         state: &mut Self,
         client_id: ClientId,
         resource: &KylverShellManagerV1,
-        _data: &(),
+        data: &ShellManagerResourceData,
     ) {
+        if data.explicit_destroy.load(Ordering::Relaxed) {
+            return;
+        }
         manager::destroyed(state, client_id, resource);
     }
 }
