@@ -17,7 +17,7 @@ Instead of stitching together a standalone compositor, status bar, launcher, not
 
 > **Early alpha · Requirements:** 64-bit Linux (`x86_64` or `aarch64`), Wayland (with XWayland for X11 apps), and a Vulkan-capable GPU (no GLES/EGL fallback). Kylver is daily-driver capable for enthusiasts, but still iterating rapidly—expect occasional rough edges and evolving configuration.
 
-## Features & Why You Should Care
+## Features
 
 - **Layouts that adapt per workspace** — Switch any workspace independently between `master`, `dwindle`, `scroll` (horizontal columns with stacked tabs and preset widths), and `floating`. Window chrome adapts automatically—titlebars when floating, tab strips when stacked, clean borders when tiled—with fluid animations that stay 1:1 during mouse drags.
 - **A complete built-in shell** — 5-zone status bar with per-widget popups, centered Start Menu launcher (apps, open windows, streaming file search, inline calculator, command runner, and item hiding), notifications & Do Not Disturb, native OSDs, clipboard history, emoji/theme/wallpaper pickers, native lock screen, and system authentication and screen-share dialogs.
