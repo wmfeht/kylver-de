@@ -85,17 +85,16 @@ impl CaptureClientState {
         let Some((shm, session)) = self.active_session(session_id) else {
             return;
         };
-        if session.in_flight.is_some() {
+        let Some((width, height)) = session.prepare_capture_slot(Instant::now()) else {
+            return;
+        };
+        if session.external_buffers {
+            session.in_flight = submit_external_frame(session_id, session, (width, height), qh);
             return;
         }
         let Some(constraints) = session.constraints.as_ref() else {
             return;
         };
-        if session.external_buffers {
-            let (width, height) = (constraints.width, constraints.height);
-            session.in_flight = submit_external_frame(session_id, session, width, height, qh);
-            return;
-        }
         let Some(pool) =
             constraints.content_pool(&mut session.pool, session.preferred_format, session_id)
         else {
@@ -140,8 +139,7 @@ impl CaptureClientState {
 fn submit_external_frame(
     session_id: u64,
     session: &mut ContinuousCaptureSession,
-    expected_width: u32,
-    expected_height: u32,
+    (expected_width, expected_height): (u32, u32),
     qh: &QueueHandle<CaptureClientState>,
 ) -> Option<InFlightFrame> {
     while let Some((pool_generation, slot_id)) = session.leased_queue.pop_front() {

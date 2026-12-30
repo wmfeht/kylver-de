@@ -239,16 +239,20 @@ impl StreamEndpoints {
             self.stop_capture();
             return Err(ScreenCastError::Media(err.to_string()));
         }
-        let (node_id, initial_pacing, initial_negotiated, early_events) =
-            wait_for_node_id(&mut pw_rx, cancel_token)
-                .await
-                .inspect_err(|_| self.stop())?;
-        if let Some(negotiated) = initial_negotiated {
+        let (node_id, initial_pacing, initial_negotiated, early_events) = wait_for_node_id(
+            &mut pw_rx,
+            cancel_token,
+            stream_cfg.effective_max_refresh_hz(),
+        )
+        .await
+        .inspect_err(|_| self.stop())?;
+        if let Some((negotiated, min_frame_interval)) = initial_negotiated {
             let _ = self
                 .wl
                 .send_session_command(CaptureSessionCommand::UpdateFormat {
                     session_id: self.wl_session_id,
                     format: negotiated,
+                    min_frame_interval,
                 });
         }
         self.forward_early_events(early_events, initial_pacing);
@@ -377,17 +381,15 @@ impl StreamPump {
             PwStreamEvent::FormatNegotiated {
                 format, allocation, ..
             } => {
-                if let Ok(geometry) =
-                    compute_frame_geometry(format.width, format.height, format.format)
-                {
-                    let negotiated = NegotiatedFormat {
-                        format: format.format,
-                        geometry,
-                        allocation,
-                    };
+                if let Some((negotiated, min_frame_interval)) = negotiated_format_with_pacing(
+                    &format,
+                    allocation,
+                    self.stream_cfg.effective_max_refresh_hz(),
+                ) {
                     let _ = wl.send_session_command(CaptureSessionCommand::UpdateFormat {
                         session_id: wl_session_id,
                         format: negotiated,
+                        min_frame_interval,
                     });
                 }
             }
@@ -596,20 +598,40 @@ async fn wait_for_initial_constraints(
     }
 }
 
+type NegotiatedWithPacing = (NegotiatedFormat, Option<std::time::Duration>);
+
+fn negotiated_format_with_pacing(
+    format: &crate::pw_stream::ParsedVideoFormat,
+    allocation: crate::dmabuf_pool::BufferAllocationKind,
+    fallback_max_hz: u32,
+) -> Option<NegotiatedWithPacing> {
+    let geometry = compute_frame_geometry(format.width, format.height, format.format).ok()?;
+    let min_frame_interval = format.min_frame_interval(fallback_max_hz);
+    Some((
+        NegotiatedFormat {
+            format: format.format,
+            geometry,
+            allocation,
+        },
+        min_frame_interval,
+    ))
+}
+
 async fn wait_for_node_id(
     pw_rx: &mut mpsc::UnboundedReceiver<PwStreamEvent>,
     cancel_token: &RequestCancelToken,
+    fallback_max_hz: u32,
 ) -> Result<
     (
         u32,
         CapturePacing,
-        Option<NegotiatedFormat>,
+        Option<NegotiatedWithPacing>,
         Vec<PwStreamEvent>,
     ),
     ScreenCastError,
 > {
     let mut pacing = CapturePacing::Paused;
-    let mut negotiated: Option<NegotiatedFormat> = None;
+    let mut negotiated: Option<NegotiatedWithPacing> = None;
     let mut early_events = Vec::new();
     let wait_fut = async {
         while let Some(ev) = pw_rx.recv().await {
@@ -617,27 +639,19 @@ async fn wait_for_node_id(
                 PwStreamEvent::NodeIdAssigned { node_id, .. } => {
                     return Ok((node_id, pacing, negotiated, early_events));
                 }
-                PwStreamEvent::PacingChanged { pacing: p, .. } => {
-                    pacing = p;
-                }
+                PwStreamEvent::PacingChanged { pacing: p, .. } => pacing = p,
                 PwStreamEvent::FormatNegotiated {
                     format, allocation, ..
                 } => {
-                    if let Ok(geometry) =
-                        compute_frame_geometry(format.width, format.height, format.format)
+                    if let Some(item) =
+                        negotiated_format_with_pacing(&format, allocation, fallback_max_hz)
                     {
-                        negotiated = Some(NegotiatedFormat {
-                            format: format.format,
-                            geometry,
-                            allocation,
-                        });
+                        negotiated = Some(item);
                     }
                 }
                 ev @ (PwStreamEvent::BufferAdded { .. }
                 | PwStreamEvent::BufferRemoved { .. }
-                | PwStreamEvent::SlotLeased { .. }) => {
-                    early_events.push(ev);
-                }
+                | PwStreamEvent::SlotLeased { .. }) => early_events.push(ev),
                 PwStreamEvent::Error { message, .. } => {
                     return Err(ScreenCastError::Media(message));
                 }

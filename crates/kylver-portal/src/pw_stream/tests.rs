@@ -305,7 +305,17 @@ fn assert_buffer_layout(
         p.key == spa_sys::SPA_PARAM_BUFFERS_blocks && p.value == Value::Int(expected_blocks)
     }));
     assert!(buf_obj.properties.iter().any(|p| {
-        p.key == spa_sys::SPA_PARAM_BUFFERS_dataType && p.value == Value::Int(expected_data_type)
+        p.key == spa_sys::SPA_PARAM_BUFFERS_dataType
+            && p.value
+                == Value::Choice(pipewire::spa::pod::ChoiceValue::Int(
+                    pipewire::spa::utils::Choice(
+                        pipewire::spa::utils::ChoiceFlags::empty(),
+                        pipewire::spa::utils::ChoiceEnum::Flags {
+                            default: expected_data_type,
+                            flags: vec![expected_data_type],
+                        },
+                    ),
+                ))
     }));
     let buffers_prop = buf_obj
         .properties
@@ -578,6 +588,25 @@ fn assert_pod_colorimetry(
     }
 }
 
+fn parsed_720p_format(
+    format: PixelFormat,
+    modifiers: Vec<u64>,
+    modifier_fixation_required: bool,
+) -> ParsedVideoFormat {
+    ParsedVideoFormat {
+        format,
+        width: 1280,
+        height: 720,
+        framerate_num: 60,
+        framerate_denom: 1,
+        max_framerate_num: 0,
+        max_framerate_denom: 1,
+        modifier: modifiers.first().copied(),
+        modifiers,
+        modifier_fixation_required,
+    }
+}
+
 #[test]
 fn probe_backed_modifier_fixation_caches_planes_and_falls_back_to_memfd() {
     let tiled = 0x0100_0000_0000_0002_u64;
@@ -595,16 +624,11 @@ fn probe_backed_modifier_fixation_caches_planes_and_falls_back_to_memfd() {
         vec![tiled, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID]
     );
 
-    let parsed = ParsedVideoFormat {
-        format: PixelFormat::Xrgb8888,
-        width: 1280,
-        height: 720,
-        framerate_num: 60,
-        framerate_denom: 1,
-        modifier: Some(tiled),
-        modifiers: vec![tiled, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID],
-        modifier_fixation_required: true,
-    };
+    let parsed = parsed_720p_format(
+        PixelFormat::Xrgb8888,
+        vec![tiled, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID],
+        true,
+    );
 
     let mut ok_backend = MockBackend {
         probe_result: Some(Ok((DRM_FORMAT_MOD_LINEAR, 2))),
@@ -1033,16 +1057,7 @@ fn planar_param_buffers_and_negotiation_use_two_planes() {
         fourcc: DRM_FORMAT_NV12,
         modifiers: vec![DRM_FORMAT_MOD_LINEAR],
     }];
-    let even_parsed = ParsedVideoFormat {
-        format: PixelFormat::Nv12,
-        width: 1280,
-        height: 720,
-        framerate_num: 60,
-        framerate_denom: 1,
-        modifier: Some(DRM_FORMAT_MOD_LINEAR),
-        modifiers: vec![DRM_FORMAT_MOD_LINEAR],
-        modifier_fixation_required: false,
-    };
+    let even_parsed = parsed_720p_format(PixelFormat::Nv12, vec![DRM_FORMAT_MOD_LINEAR], false);
     let even_action = resolve_format_negotiation(&cfg, &even_parsed, STREAM_CONNECT_FLAGS, 4)
         .expect("resolve even NV12");
     let FormatNegotiationAction::AnnounceBuffers { param_pods, .. } = even_action else {

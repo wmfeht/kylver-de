@@ -202,6 +202,7 @@ pub enum CaptureSessionCommand {
     UpdateFormat {
         session_id: u64,
         format: NegotiatedFormat,
+        min_frame_interval: Option<Duration>,
     },
     Stop {
         session_id: u64,

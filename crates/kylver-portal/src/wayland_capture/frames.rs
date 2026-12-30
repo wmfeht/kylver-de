@@ -266,6 +266,20 @@ pub(super) fn accumulate_other_slot_damage(
     slot_damage.insert(ready_slot_id, SlotDamage::Rects(Vec::new()));
 }
 
+pub(super) fn advance_frame_deadline(
+    prev_deadline: Option<Instant>,
+    now: Instant,
+    interval: Duration,
+) -> Instant {
+    match prev_deadline {
+        Some(prev) => {
+            let next = prev + interval;
+            if next <= now { now + interval } else { next }
+        }
+        None => now + interval,
+    }
+}
+
 impl ContinuousCaptureSession {
     fn on_external_frame_failed(&mut self, slot: InFlightSlot) {
         let InFlightSlot::External {
@@ -294,7 +308,7 @@ impl ContinuousCaptureSession {
         let pts = frame.presentation_time_ns;
         frame.destroy();
 
-        match slot {
+        let delivered = match slot {
             InFlightSlot::External {
                 pool_generation,
                 slot_id,
@@ -302,7 +316,15 @@ impl ContinuousCaptureSession {
             InFlightSlot::Pool(slot_idx) => {
                 self.deliver_pool_frame(slot_idx, transform, damage, pts)
             }
+        };
+        if delivered && let Some(interval) = self.min_frame_interval {
+            self.next_capture_deadline = Some(advance_frame_deadline(
+                self.next_capture_deadline,
+                Instant::now(),
+                interval,
+            ));
         }
+        delivered
     }
 
     fn deliver_external_frame(
@@ -475,5 +497,23 @@ mod tests {
         map.insert(1, SlotDamage::Rects(vec![r1]));
         sessions::reset_all_slot_damage(&mut map);
         assert!(map.values().all(|v| *v == SlotDamage::UnknownFull));
+    }
+
+    #[test]
+    fn advance_frame_deadline_tracks_phase_without_idle_bursts() {
+        let t0 = Instant::now();
+        let interval = Duration::from_millis(16);
+
+        let d1 = advance_frame_deadline(None, t0, interval);
+        assert_eq!(d1, t0 + interval);
+
+        // Frame delivered 4ms past deadline due to VBlank quantization preserves phase.
+        let d2 = advance_frame_deadline(Some(d1), d1 + Duration::from_millis(4), interval);
+        assert_eq!(d2, d1 + interval);
+
+        // Idle gap longer than one interval resets phase from `now` so no catch-up burst fires.
+        let idle_now = d2 + Duration::from_millis(100);
+        let d3 = advance_frame_deadline(Some(d2), idle_now, interval);
+        assert_eq!(d3, idle_now + interval);
     }
 }

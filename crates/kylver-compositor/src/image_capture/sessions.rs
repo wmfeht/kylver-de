@@ -484,31 +484,50 @@ impl KylverState {
         self.image_capture.has_due_frames()
     }
 
+    fn frame_is_due_with_pin_check(
+        &self,
+        frame: &ImageCopyFrame,
+        skip_output: &impl Fn(OutputId) -> bool,
+        can_pin_output: &impl Fn(OutputId) -> bool,
+    ) -> bool {
+        if !frame.pending_capture || frame.completed || frame.waiting_on_dst_fence {
+            return false;
+        }
+        let Some(session) = self.image_capture.sessions.get(&frame.session_id) else {
+            return true;
+        };
+        if !session.damage.is_due(session.has_delivered_frame) {
+            return false;
+        }
+        if session.is_cursor() {
+            return true;
+        }
+        let Some(geom) = resolve_target_geometry(self, &session.target) else {
+            return true;
+        };
+        if geom.only_window.is_some() {
+            return true;
+        }
+        if skip_output(geom.output_id) {
+            return false;
+        }
+        let is_dmabuf = frame
+            .attached_buffer
+            .as_ref()
+            .is_some_and(|buf| get_dmabuf(buf).is_ok());
+        !is_dmabuf || can_pin_output(geom.output_id)
+    }
+
     #[must_use]
     pub fn has_due_image_copy_captures_with_pin_check(
         &self,
-        can_capture_output: impl Fn(OutputId) -> bool,
+        skip_output: impl Fn(OutputId) -> bool,
+        can_pin_output: impl Fn(OutputId) -> bool,
     ) -> bool {
-        self.image_capture.frames.values().any(|frame| {
-            if !frame.pending_capture || frame.completed || frame.waiting_on_dst_fence {
-                return false;
-            }
-            let Some(session) = self.image_capture.sessions.get(&frame.session_id) else {
-                return true;
-            };
-            if !session.damage.is_due(session.has_delivered_frame) {
-                return false;
-            }
-            let is_dmabuf = frame
-                .attached_buffer
-                .as_ref()
-                .is_some_and(|buf| get_dmabuf(buf).is_ok());
-            if !is_dmabuf || session.is_cursor() {
-                return true;
-            }
-            resolve_target_geometry(self, &session.target)
-                .is_none_or(|geom| can_capture_output(geom.output_id))
-        })
+        self.image_capture
+            .frames
+            .values()
+            .any(|frame| self.frame_is_due_with_pin_check(frame, &skip_output, &can_pin_output))
     }
 
     #[must_use]

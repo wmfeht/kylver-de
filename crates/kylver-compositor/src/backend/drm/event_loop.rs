@@ -928,6 +928,34 @@ fn render_ready_outputs(
     outputs_handled_this_turn
 }
 
+#[derive(Debug, Clone, Copy)]
+struct OutputPostRenderDeferState {
+    is_active: bool,
+    last_frame_direct_scanout: bool,
+    uses_cpu_fallback: bool,
+    vblank_pending: bool,
+    needs_redraw: bool,
+}
+
+fn should_defer_post_render_output_capture(state: OutputPostRenderDeferState) -> bool {
+    state.is_active
+        && !state.last_frame_direct_scanout
+        && !state.uses_cpu_fallback
+        && (state.vblank_pending || state.needs_redraw)
+}
+
+fn slot_defers_post_render_capture(rt: &DrmRuntime, output_id: OutputId) -> bool {
+    rt.outputs.get(&output_id).is_some_and(|slot| {
+        should_defer_post_render_output_capture(OutputPostRenderDeferState {
+            is_active: slot.is_active(),
+            last_frame_direct_scanout: slot.last_frame_direct_scanout,
+            uses_cpu_fallback: rt.slot_uses_cpu_fallback(slot),
+            vblank_pending: slot.vblank_pending,
+            needs_redraw: slot.needs_redraw,
+        })
+    })
+}
+
 fn has_post_render_capture_work_for_turn(
     rt: &DrmRuntime,
     skip_outputs: &std::collections::HashSet<OutputId>,
@@ -935,22 +963,33 @@ fn has_post_render_capture_work_for_turn(
     let pinned_slots = &rt.pinned_slots;
     rt.state.capture.has_work_due()
         || rt.state.capture.has_pending_recording_attach()
-        || rt
-            .state
-            .has_due_image_copy_captures_with_pin_check(|output_id| {
-                !skip_outputs.contains(&output_id) && pinned_slots.can_accept_new_pin(output_id)
-            })
+        || rt.state.has_due_image_copy_captures_with_pin_check(
+            |output_id| skip_outputs.contains(&output_id),
+            |output_id| pinned_slots.can_accept_new_pin(output_id),
+        )
 }
 
 fn has_post_render_capture_work(rt: &DrmRuntime) -> bool {
     let pinned_slots = &rt.pinned_slots;
     rt.state.capture.has_work_due()
         || rt.state.capture.has_pending_recording_attach()
-        || rt
-            .state
-            .has_due_image_copy_captures_with_pin_check(|output_id| {
-                pinned_slots.can_accept_new_pin(output_id)
-            })
+        || rt.state.has_due_image_copy_captures_with_pin_check(
+            |output_id| slot_defers_post_render_capture(rt, output_id),
+            |output_id| pinned_slots.can_accept_new_pin(output_id),
+        )
+}
+
+fn collect_post_render_skip_outputs(
+    rt: &DrmRuntime,
+    base: &std::collections::HashSet<OutputId>,
+) -> std::collections::HashSet<OutputId> {
+    let mut skip = base.clone();
+    for &oid in rt.outputs.keys() {
+        if slot_defers_post_render_capture(rt, oid) {
+            skip.insert(oid);
+        }
+    }
+    skip
 }
 
 fn run_post_render_captures_and_sync(
@@ -974,8 +1013,11 @@ fn run_post_render_captures_and_sync(
             super::direct_scanout_tap::tap_idle_direct_scanout_outputs(rt, &mut handled);
         handled_owned = Some(handled);
     }
-    let effective_handled = handled_owned.as_ref().unwrap_or(outputs_handled_this_turn);
-    if has_post_render_capture_work_for_turn(rt, effective_handled)
+    let effective_handled = collect_post_render_skip_outputs(
+        rt,
+        handled_owned.as_ref().unwrap_or(outputs_handled_this_turn),
+    );
+    if has_post_render_capture_work_for_turn(rt, &effective_handled)
         || has_in_flight_async_captures(rt)
     {
         let any_hw_cursor_active = rt
@@ -994,7 +1036,7 @@ fn run_post_render_captures_and_sync(
                 source_surface: None,
                 source_pin: None,
                 pinned_slots: Some(&mut rt.pinned_slots),
-                skip_outputs: Some(effective_handled),
+                skip_outputs: Some(&effective_handled),
             },
         );
         register_pending_async_capture_sources(rt);
@@ -1438,5 +1480,53 @@ mod tests {
         assert!(st.vblank_pending);
         assert_eq!(st.completed_job, Some(job_id));
         assert!(st.pinned_slots.can_accept_new_pin(output_id));
+    }
+
+    #[test]
+    fn post_render_output_capture_defers_only_for_active_composited_pending_outputs() {
+        let active_pending_vblank = OutputPostRenderDeferState {
+            is_active: true,
+            last_frame_direct_scanout: false,
+            uses_cpu_fallback: false,
+            vblank_pending: true,
+            needs_redraw: false,
+        };
+        assert!(should_defer_post_render_output_capture(
+            active_pending_vblank
+        ));
+
+        let active_pending_redraw = OutputPostRenderDeferState {
+            vblank_pending: false,
+            needs_redraw: true,
+            ..active_pending_vblank
+        };
+        assert!(should_defer_post_render_output_capture(
+            active_pending_redraw
+        ));
+
+        let idle_composited = OutputPostRenderDeferState {
+            vblank_pending: false,
+            needs_redraw: false,
+            ..active_pending_vblank
+        };
+        assert!(!should_defer_post_render_output_capture(idle_composited));
+
+        let direct_scanout = OutputPostRenderDeferState {
+            last_frame_direct_scanout: true,
+            ..active_pending_vblank
+        };
+        assert!(!should_defer_post_render_output_capture(direct_scanout));
+
+        let cpu_fallback = OutputPostRenderDeferState {
+            uses_cpu_fallback: true,
+            ..active_pending_vblank
+        };
+        assert!(!should_defer_post_render_output_capture(cpu_fallback));
+
+        let inactive = OutputPostRenderDeferState {
+            is_active: false,
+            ..active_pending_vblank
+        };
+        assert!(!should_defer_post_render_output_capture(inactive));
     }
 }

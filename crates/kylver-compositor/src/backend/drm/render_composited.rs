@@ -228,54 +228,25 @@ fn render_primary_dmabuf_frame_for_slot(
             release_signal,
         },
     )?;
-    let remaining_sync_batch = if had_capture_work {
-        if separate_capture_ctx {
-            let scene_done_fd = match &sync_outcome {
-                StageBExplicitSyncOutcome::SyncFd(fd) => {
-                    smithay::reexports::rustix::io::fcntl_dupfd_cloexec(fd.as_fd(), 0).ok()
-                }
-                StageBExplicitSyncOutcome::AlreadySignaled
-                | StageBExplicitSyncOutcome::NotSignaled => None,
-            };
-            rt.scene.set_pending_tap_acquire_fd(scene_done_fd);
-            if let Some(scanout_slot_arc) = slot.scanout_swapchain.get_slot_arc(slot_key) {
-                run_slot_wgpu_capture_pass(
-                    rt,
-                    slot,
-                    &scanout_slot_arc,
-                    &PostCaptureArgs {
-                        slot_key,
-                        gbm_slot: &gbm_slot,
-                        output_u32,
-                        include_cursor,
-                        is_primary_capture_slot,
-                        need_release_sync,
-                    },
-                );
-            }
-            let _ = rt.scene.take_pending_tap_acquire_fd();
-            Some(sync_batch)
-        } else {
-            let remaining = release_clients_after_scene_render(rt, sync_batch, sync_outcome);
-            let unreleased_clients = unreleased_client_syncs(remaining.as_ref());
-            sync_outcome = run_post_capture_dmabuf_release(
-                rt,
-                slot,
-                unreleased_clients,
-                PostCaptureArgs {
-                    slot_key,
-                    gbm_slot: &gbm_slot,
-                    output_u32,
-                    include_cursor,
-                    is_primary_capture_slot,
-                    need_release_sync,
-                },
-            )?;
-            remaining
-        }
-    } else {
-        Some(sync_batch)
-    };
+    let remaining_sync_batch = run_primary_dmabuf_capture_if_needed(
+        rt,
+        slot,
+        PrimaryCaptureExecArgs {
+            had_capture_work,
+            separate_capture_ctx,
+            damage_plan: damage_plan.as_ref(),
+            sync_outcome: &mut sync_outcome,
+            sync_batch,
+            post: PostCaptureArgs {
+                slot_key,
+                gbm_slot: &gbm_slot,
+                output_u32,
+                include_cursor,
+                is_primary_capture_slot,
+                need_release_sync,
+            },
+        },
+    )?;
     let in_fence =
         resolve_dmabuf_in_fence(rt, (slot, &gbm_slot), sync_outcome, remaining_sync_batch);
     super::foreign_surface_sync::flush_pending_foreign_r_done(rt, slot, in_fence.as_ref());
@@ -285,6 +256,7 @@ fn render_primary_dmabuf_frame_for_slot(
         output_u32,
         in_fence,
         damage_plan,
+        capture_damage_applied: had_capture_work,
     };
     submit_and_finalize_dmabuf_slot(rt, slot, ctx, commit).map(|()| had_capture_work)
 }
@@ -547,6 +519,47 @@ fn handle_dmabuf_render_error(
             CompositedFrameError::RetryLater(format!("Stage B scene render failed: {other}"))
         }
     }
+}
+
+struct PrimaryCaptureExecArgs<'a> {
+    had_capture_work: bool,
+    separate_capture_ctx: bool,
+    damage_plan: Option<&'a OutputFrameDamagePlan>,
+    sync_outcome: &'a mut StageBExplicitSyncOutcome,
+    sync_batch: CompositedSyncBatch,
+    post: PostCaptureArgs<'a>,
+}
+
+fn run_primary_dmabuf_capture_if_needed(
+    rt: &mut DrmRuntime,
+    slot: &mut DrmOutputSlot,
+    args: PrimaryCaptureExecArgs<'_>,
+) -> Result<Option<CompositedSyncBatch>, CompositedFrameError> {
+    if !args.had_capture_work {
+        return Ok(Some(args.sync_batch));
+    }
+    apply_composited_frame_capture_damage(rt, &slot.name, slot.output_id, args.damage_plan);
+    if args.separate_capture_ctx {
+        let scene_done_fd = match args.sync_outcome {
+            StageBExplicitSyncOutcome::SyncFd(fd) => {
+                smithay::reexports::rustix::io::fcntl_dupfd_cloexec(fd.as_fd(), 0).ok()
+            }
+            StageBExplicitSyncOutcome::AlreadySignaled | StageBExplicitSyncOutcome::NotSignaled => {
+                None
+            }
+        };
+        rt.scene.set_pending_tap_acquire_fd(scene_done_fd);
+        if let Some(scanout_slot_arc) = slot.scanout_swapchain.get_slot_arc(args.post.slot_key) {
+            run_slot_wgpu_capture_pass(rt, slot, &scanout_slot_arc, &args.post);
+        }
+        let _ = rt.scene.take_pending_tap_acquire_fd();
+        return Ok(Some(args.sync_batch));
+    }
+    let prev_outcome = std::mem::replace(args.sync_outcome, StageBExplicitSyncOutcome::NotSignaled);
+    let remaining = release_clients_after_scene_render(rt, args.sync_batch, prev_outcome);
+    let unreleased_clients = unreleased_client_syncs(remaining.as_ref());
+    *args.sync_outcome = run_post_capture_dmabuf_release(rt, slot, unreleased_clients, args.post)?;
+    Ok(remaining)
 }
 
 struct PostCaptureArgs<'a> {
@@ -924,6 +937,7 @@ struct DmabufCommitArgs {
     output_u32: (u32, u32),
     in_fence: Option<OwnedFd>,
     damage_plan: Option<OutputFrameDamagePlan>,
+    capture_damage_applied: bool,
 }
 
 fn map_unified_modeset_error(
@@ -990,6 +1004,7 @@ fn submit_dmabuf_modeset_commit(
             damage_clips_blob: None,
             damage_plan: args.damage_plan,
             cursor_failed: outcome.cursor_failed,
+            capture_damage_applied: args.capture_damage_applied,
         },
     );
     if outcome.rearmed_recovery {
@@ -1067,6 +1082,7 @@ fn submit_and_finalize_dmabuf_slot(
             damage_clips_blob,
             damage_plan: args.damage_plan,
             cursor_failed,
+            capture_damage_applied: args.capture_damage_applied,
         },
     );
     Ok(())
@@ -1182,6 +1198,33 @@ pub(super) struct SubmittedDmabufFrame {
     pub(super) damage_clips_blob: Option<PlaneDamageClips>,
     pub(super) damage_plan: Option<OutputFrameDamagePlan>,
     pub(super) cursor_failed: bool,
+    pub(super) capture_damage_applied: bool,
+}
+
+fn apply_composited_frame_capture_damage(
+    rt: &mut DrmRuntime,
+    output_name: &str,
+    output_id: kylver_core::OutputId,
+    damage_plan: Option<&OutputFrameDamagePlan>,
+) {
+    if let Some(plan) = damage_plan {
+        rt.state
+            .image_capture
+            .apply_output_frame_damage(output_name, &plan.current_frame_damage);
+        match plan.current_frame_damage {
+            crate::backend::damage::FrameDamage::Full => {
+                rt.state.capture.mark_recording_output_dirty(output_id);
+            }
+            crate::backend::damage::FrameDamage::Rects(ref rects) => {
+                rt.state
+                    .capture
+                    .mark_recording_output_damage_rects(output_id, rects);
+            }
+        }
+    } else {
+        rt.state.image_capture.mark_output_dirty(output_name);
+        rt.state.capture.mark_recording_output_dirty(output_id);
+    }
 }
 
 pub(super) fn record_composited_dmabuf_submitted(
@@ -1191,24 +1234,17 @@ pub(super) fn record_composited_dmabuf_submitted(
     frame: SubmittedDmabufFrame,
 ) {
     slot.primary_plane_has_damage_clips = frame.damage_clips_blob.is_some();
+    if !frame.capture_damage_applied {
+        apply_composited_frame_capture_damage(
+            rt,
+            &slot.name,
+            slot.output_id,
+            frame.damage_plan.as_ref(),
+        );
+    }
     if let Some(plan) = frame.damage_plan {
-        rt.state
-            .image_capture
-            .apply_output_frame_damage(&slot.name, &plan.current_frame_damage);
-        match plan.current_frame_damage {
-            crate::backend::damage::FrameDamage::Full => {
-                rt.state.capture.mark_recording_output_dirty(slot.output_id);
-            }
-            crate::backend::damage::FrameDamage::Rects(ref rects) => {
-                rt.state
-                    .capture
-                    .mark_recording_output_damage_rects(slot.output_id, rects);
-            }
-        }
         slot.damage_tracker.commit(plan.pending_commit);
     } else {
-        rt.state.image_capture.mark_output_dirty(&slot.name);
-        rt.state.capture.mark_recording_output_dirty(slot.output_id);
         slot.damage_tracker.invalidate_full();
     }
     slot.active_overlay_planes.clear();

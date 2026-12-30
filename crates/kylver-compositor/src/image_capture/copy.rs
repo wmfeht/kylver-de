@@ -21,6 +21,20 @@ enum AsyncShmPollOutcome {
     Finished(Result<(), FailureReason>),
 }
 
+fn dmabuf_output_pin_available(
+    pinned_slots: Option<&OutputSlotPinRegistry>,
+    source_pin: Option<&CaptureSourcePin>,
+    output_id: OutputId,
+) -> bool {
+    let Some(registry) = pinned_slots else {
+        return true;
+    };
+    match source_pin.filter(|pin| pin.output_id() == output_id) {
+        Some(pin) => registry.can_pin_slot(pin.output_id(), pin.slot_key()),
+        None => registry.can_accept_new_pin(output_id),
+    }
+}
+
 pub(super) struct PendingCopy {
     pub(super) resource: ExtImageCopyCaptureFrameV1,
     pub(super) session_id: ImageCopySessionId,
@@ -138,6 +152,9 @@ impl KylverState {
         let Some(geom) = resolve_target_geometry(self, &session.target) else {
             return true;
         };
+        if geom.only_window.is_some() {
+            return true;
+        }
         if skip_outputs.is_some_and(|skipped| skipped.contains(&geom.output_id)) {
             return false;
         }
@@ -145,16 +162,7 @@ impl KylverState {
             .attached_buffer
             .as_ref()
             .is_some_and(|buf| get_dmabuf(buf).is_ok());
-        if !is_dmabuf {
-            return true;
-        }
-        let Some(registry) = pinned_slots else {
-            return true;
-        };
-        match source_pin.filter(|pin| pin.output_id() == geom.output_id) {
-            Some(pin) => registry.can_pin_slot(pin.output_id(), pin.slot_key()),
-            None => registry.can_accept_new_pin(geom.output_id),
-        }
+        !is_dmabuf || dmabuf_output_pin_available(pinned_slots, source_pin, geom.output_id)
     }
 
     fn matches_render_pass(

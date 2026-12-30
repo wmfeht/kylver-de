@@ -12,6 +12,7 @@ use std::{
     rc::Rc,
     sync::Mutex,
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use pipewire::{
@@ -274,9 +275,29 @@ pub struct ParsedVideoFormat {
     pub height: u32,
     pub framerate_num: u32,
     pub framerate_denom: u32,
+    pub max_framerate_num: u32,
+    pub max_framerate_denom: u32,
     pub modifier: Option<u64>,
     pub modifiers: Vec<u64>,
     pub modifier_fixation_required: bool,
+}
+
+impl ParsedVideoFormat {
+    #[must_use]
+    pub fn min_frame_interval(&self, fallback_max_hz: u32) -> Option<Duration> {
+        let (num, denom) = if self.framerate_num > 0 && self.framerate_denom > 0 {
+            (self.framerate_num, self.framerate_denom)
+        } else if self.max_framerate_num > 0 && self.max_framerate_denom > 0 {
+            (self.max_framerate_num, self.max_framerate_denom)
+        } else if fallback_max_hz > 0 {
+            (fallback_max_hz, 1)
+        } else {
+            return None;
+        };
+        let nanos = (1_000_000_000_u128 * u128::from(denom)) / u128::from(num);
+        let clamped = u64::try_from(nanos).unwrap_or(u64::MAX);
+        (clamped > 0).then(|| Duration::from_nanos(clamped))
+    }
 }
 
 #[derive(Debug, Error)]
@@ -1098,7 +1119,13 @@ pub fn build_param_buffers_pod_for_geometry(
             ),
             Property::new(
                 spa_sys::SPA_PARAM_BUFFERS_dataType,
-                Value::Int(data_type_mask),
+                Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Flags {
+                        default: data_type_mask,
+                        flags: vec![data_type_mask],
+                    },
+                ))),
             ),
         ],
     };
@@ -1706,12 +1733,13 @@ fn param_changed(
     let parsed = match parse_video_format_pod(pod) {
         Ok(p) => p,
         Err(err) => {
-            debug!(error = %err, "ignoring unparseable SPA_PARAM_Format pod");
+            warn!(error = %err, "ignoring unparseable SPA_PARAM_Format pod");
             return;
         }
     };
 
-    let include_sync = pipewire_supports_sync_timeline();
+    // Only advertise SPA_META_SyncTimeline once SPA_DATA_SyncObj timeline fds are attached.
+    let include_sync = false;
     let default_slots = i32::try_from(DEFAULT_POOL_SLOTS).unwrap_or(4);
 
     let (stream_id, event_tx, resolved) = {

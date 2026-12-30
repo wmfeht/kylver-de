@@ -3,18 +3,18 @@
 use super::*;
 use std::time::Duration;
 
-#[tokio::test]
-async fn wait_for_node_id_retains_early_format_negotiated_and_constraints_update_formats() {
+fn send_early_stream_events(tx: &mpsc::UnboundedSender<PwStreamEvent>) {
     use crate::{dmabuf_pool::BufferAllocationKind, pw_stream::ParsedVideoFormat};
-    let (tx, mut rx) = mpsc::unbounded_channel();
     tx.send(PwStreamEvent::FormatNegotiated {
         stream_id: 1,
         format: ParsedVideoFormat {
             format: PixelFormat::Argb8888,
             width: 1280,
             height: 720,
-            framerate_num: 60,
+            framerate_num: 0,
             framerate_denom: 1,
+            max_framerate_num: 60,
+            max_framerate_denom: 1,
             modifier: None,
             modifiers: Vec::new(),
             modifier_fixation_required: false,
@@ -51,17 +51,24 @@ async fn wait_for_node_id_retains_early_format_negotiated_and_constraints_update
         node_id: 77,
     })
     .expect("send node_id");
+}
+
+#[tokio::test]
+async fn wait_for_node_id_retains_early_format_negotiated_and_constraints_update_formats() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    send_early_stream_events(&tx);
 
     let cancel = RequestCancelToken::new();
-    let (node_id, pacing, negotiated, early_events) = wait_for_node_id(&mut rx, &cancel)
+    let (node_id, pacing, negotiated, early_events) = wait_for_node_id(&mut rx, &cancel, 144)
         .await
         .expect("node id assigned");
     assert_eq!(node_id, 77);
     assert_eq!(pacing, CapturePacing::Active);
-    let neg = negotiated.expect("early FormatNegotiated must be retained");
+    let (neg, min_frame_interval) = negotiated.expect("early FormatNegotiated must be retained");
     assert_eq!(neg.format, PixelFormat::Argb8888);
     assert_eq!(neg.geometry.width, 1280);
     assert_eq!(neg.geometry.height, 720);
+    assert_eq!(min_frame_interval, Some(Duration::from_nanos(16_666_666)));
     assert_eq!(early_events.len(), 2);
     assert!(matches!(
         early_events[0],
