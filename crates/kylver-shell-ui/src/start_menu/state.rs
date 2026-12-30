@@ -87,6 +87,7 @@ pub const START_MENU_SLICES: &[ServiceSlice] = &[
     ServiceSlice::Compositor,
     ServiceSlice::Theme,
     ServiceSlice::Config,
+    ServiceSlice::Updates,
 ];
 
 pub const SHELF_WIDTH: f32 = 744.0;
@@ -118,6 +119,7 @@ pub const QUERY_FIELD_KEY: &str = "startmenu-query";
 pub const MENU_VIEWPORT_KEY: &str = "startmenu-menu-list";
 pub const PINNED_VIEWPORT_KEY: &str = "startmenu-pinned-grid";
 pub const LIST_VIEWPORT_KEY: &str = "startmenu-list";
+pub const UPDATE_BUTTON_KEY: &str = "startmenu-update-btn";
 pub const SETTINGS_BUTTON_KEY: &str = "startmenu-settings-btn";
 pub const LOCK_BUTTON_KEY: &str = "startmenu-lock-btn";
 pub const SUSPEND_BUTTON_KEY: &str = "startmenu-suspend-btn";
@@ -420,6 +422,7 @@ pub struct StartMenuState {
     pub launch_state: LaunchRecoveryState,
     pub last_removed_pin: Option<UndoablePin>,
     pub active_route_key: Option<String>,
+    pub update_indicator: Option<UpdateIndicator>,
 
     pub menu_bar: ScrollBar,
     pub pinned_bar: ScrollBar,
@@ -446,6 +449,13 @@ pub struct StartMenuState {
     last_history_rev: u64,
     shell_fonts: Option<ShellFonts>,
     has_rendered_since_show: AtomicBool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateIndicator {
+    pub badge_label: &'static str,
+    pub tooltip: String,
+    pub restart_required: bool,
 }
 
 impl Default for StartMenuState {
@@ -537,6 +547,7 @@ impl StartMenuState {
             launch_state: LaunchRecoveryState::Idle,
             last_removed_pin: None,
             active_route_key: Some(initial_route_key()),
+            update_indicator: None,
             menu_bar: ScrollBar::always(),
             pinned_bar: ScrollBar::always(),
             list_bar: ScrollBar::always(),

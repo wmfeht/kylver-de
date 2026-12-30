@@ -304,6 +304,10 @@ impl StartMenuState {
         self.dispatch_and_dismiss(ShellAction::OpenSettings(Some("launcher".to_owned())), tx);
     }
 
+    pub fn open_updates_settings(&mut self, tx: Option<&mut Tx>) {
+        self.dispatch_and_dismiss(ShellAction::OpenSettings(Some("updates".to_owned())), tx);
+    }
+
     pub(super) fn open_file_path(
         &mut self,
         path: &Path,

@@ -201,6 +201,16 @@ pub fn dispatch_notification_invocation(
         dispatch(ShellAction::OpenSettings(Some("launcher".to_owned())));
         return;
     }
+    if target.dbus_action_key.as_deref() == Some(kylver_services::UPDATE_OPEN_ACTION_KEY) {
+        dispatch(ShellAction::OpenSettings(Some("updates".to_owned())));
+        return;
+    }
+    if let Some(tag) =
+        kylver_services::parse_update_skip_action_key(target.dbus_action_key.as_deref())
+    {
+        let _ = hub.updates().skip_version(tag);
+        return;
+    }
     if let Some(window_id) = parse_stash_resume_retry_action_key(target.dbus_action_key.as_deref())
     {
         dispatch(ShellAction::RetryResumeWindow(window_id));
