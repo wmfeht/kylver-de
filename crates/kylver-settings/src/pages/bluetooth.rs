@@ -9,7 +9,8 @@ use rune::{Cursor, El, col, el, row, text};
 use crate::controls::{
     BadgeTone, DISABLED_OPACITY, action_button, badge_pill, card_surface, control_border,
     group_card, icon_button, mono_font, panel_border, readable_body_ink, row_desc_font,
-    row_title_font, section_heading, section_heading_font, small_medium_font, switch_control,
+    row_title_font, section_heading, section_heading_font, shell_disabled_banner,
+    small_medium_font, switch_control,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::search_results::{HitSpec, ParentDependency, SearchResult, on_off};
@@ -219,16 +220,34 @@ pub fn build_with_layout(
         return Vec::new();
     }
 
+    if !state.bluetooth.available
+        && let Some(msg) = state.shell_disabled_message()
+    {
+        return vec![
+            section_heading(look, "BLUETOOTH", true).key("bt-heading-unavailable"),
+            shell_disabled_banner(look, "bluetooth-shell-disabled-banner", msg),
+        ];
+    }
+
+    let mut out = Vec::new();
+    if let Some(msg) = state.shell_disabled_message() {
+        out.push(shell_disabled_banner(
+            look,
+            "bluetooth-shell-disabled-banner",
+            msg,
+        ));
+    }
+
     let Some(adapter) = state
         .bluetooth
         .available
         .then(|| state.bluetooth.default_adapter())
         .flatten()
     else {
-        return unavailable_view(state.bluetooth.available, look);
+        out.extend(unavailable_view(state.bluetooth.available, look));
+        return out;
     };
 
-    let mut out = Vec::new();
     if let Some(card) = adapter_section(state, adapter, &query) {
         out.push(adapter_heading(look, true));
         out.push(card.key("bt-card-adapter"));

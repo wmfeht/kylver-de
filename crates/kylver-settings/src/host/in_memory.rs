@@ -116,6 +116,8 @@ struct InMemoryInner {
     bar_hidden: bool,
     stay_awake: bool,
     notifications_status: NotificationsRuntimeStatus,
+    shell_ownership_mode: Option<String>,
+    shell_disable_reason: Option<String>,
     input_config: InputConfigSnapshot,
     displays: DisplaysSnapshot,
     hdr: HdrSettingsSnapshot,
@@ -207,6 +209,12 @@ impl InMemorySettingsHost {
 
     pub fn set_notifications_status(&self, status: NotificationsRuntimeStatus) {
         self.lock().notifications_status = status;
+    }
+
+    pub fn set_shell_ownership(&self, mode: Option<String>, reason: Option<String>) {
+        let mut g = self.lock();
+        g.shell_ownership_mode = mode;
+        g.shell_disable_reason = reason;
     }
 
     pub fn set_test_notification_override(

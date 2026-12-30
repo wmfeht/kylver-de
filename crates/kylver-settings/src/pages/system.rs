@@ -11,7 +11,7 @@ use rune::{Color, El, Span, col, el, row, text};
 use crate::controls::{
     ApplyFieldSpec, BadgeTone, action_button, badge_pill, card_surface, conflict_link_pill,
     group_card, icon_button, keyed_apply_text_field_flex, option_row, page_title_font,
-    readable_body_ink, row_desc_font, row_title_font, section_heading,
+    readable_body_ink, row_desc_font, row_title_font, section_heading, shell_disabled_banner,
 };
 use crate::host::{ExtensionHealth, ReloadAllReport, ReloadStatus};
 use crate::search::{SearchMeta, SearchQuery};
@@ -36,6 +36,7 @@ const IDENTITY_META: SearchMeta = SearchMeta::new(
 const EXT_DIAG_DEFAULT_DESC: &str =
     "Live health summary across all discovered bundled and user shell extensions.";
 const EXT_DIAG_UNAVAILABLE_DESC: &str = "Shell IPC is unavailable; showing widgets from bar configuration instead of running extensions.";
+const EXT_DIAG_DISABLED_DESC: &str = "Kylver Shell is disabled; showing widgets from bar configuration instead of running extensions.";
 const EXT_DIAG_META: SearchMeta = SearchMeta::new(
     "about-extension-health",
     "Installed Luau extensions",
@@ -67,8 +68,10 @@ const RELOAD_ALL_META: SearchMeta = SearchMeta::new(
     "maintenance reload all retry theme shell input.toml keybinds extensions decorations workflows unreachable failed",
 );
 
-fn ext_diag_meta(counts: &ExtensionHealthCounts) -> SearchMeta {
-    let description = if counts.configured > 0 {
+fn ext_diag_meta(counts: &ExtensionHealthCounts, shell_disabled: bool) -> SearchMeta {
+    let description = if shell_disabled {
+        EXT_DIAG_DISABLED_DESC
+    } else if counts.configured > 0 {
         EXT_DIAG_UNAVAILABLE_DESC
     } else {
         EXT_DIAG_DEFAULT_DESC
@@ -100,7 +103,10 @@ pub fn matches_query(state: &SettingsState, query: &SearchQuery) -> bool {
     if query.is_empty() {
         return true;
     }
-    let ext_meta = ext_diag_meta(&ExtensionHealthCounts::from_extensions(&state.extensions));
+    let ext_meta = ext_diag_meta(
+        &ExtensionHealthCounts::from_extensions(&state.extensions),
+        state.is_shell_disabled(),
+    );
     let static_metas = [
         IDENTITY_META,
         ext_meta,
@@ -167,6 +173,13 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     if let Some(card) = health_section(state, look, &query) {
         out.push(section_heading(look, "HEALTH & SERVICES", first));
         first = false;
+        if let Some(msg) = state.shell_disabled_message() {
+            out.push(shell_disabled_banner(
+                look,
+                "system-shell-disabled-banner",
+                msg,
+            ));
+        }
         out.push(card);
     }
     if let Some(card) = diagnostics::dependency_diagnostics_section(state, look, &query) {
@@ -253,10 +266,16 @@ fn identity_card(look: &KylverLook, query: &SearchQuery) -> Option<El> {
 fn health_section(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     let mut rows = Vec::new();
     let counts = ExtensionHealthCounts::from_extensions(&state.extensions);
-    let ext_meta = ext_diag_meta(&counts);
+    let shell_disabled = state.is_shell_disabled();
+    let ext_meta = ext_diag_meta(&counts, shell_disabled);
 
     if ext_meta.matches(query) {
-        rows.push(Some(extension_health_row(look, &counts, ext_meta)));
+        rows.push(Some(extension_health_row(
+            look,
+            &counts,
+            ext_meta,
+            shell_disabled,
+        )));
     }
     if RUNTIME_DIAG_META.matches(query) {
         rows.push(Some(runtime_services_row(state)));
@@ -287,13 +306,26 @@ impl ExtensionHealthCounts {
     }
 }
 
-fn extension_health_row(look: &KylverLook, counts: &ExtensionHealthCounts, meta: SearchMeta) -> El {
-    option_row(look, meta.row_spec(), extension_health_pills(look, counts))
+fn extension_health_row(
+    look: &KylverLook,
+    counts: &ExtensionHealthCounts,
+    meta: SearchMeta,
+    shell_disabled: bool,
+) -> El {
+    option_row(
+        look,
+        meta.row_spec(),
+        extension_health_pills(look, counts, shell_disabled),
+    )
 }
 
-fn extension_health_pills(look: &KylverLook, counts: &ExtensionHealthCounts) -> El {
+fn extension_health_pills(
+    look: &KylverLook,
+    counts: &ExtensionHealthCounts,
+    shell_disabled: bool,
+) -> El {
     let mut pills = row().gap(8.0).flex_wrap().items_center();
-    pills = push_availability_pills(pills, look, counts);
+    pills = push_availability_pills(pills, look, counts, shell_disabled);
     pills
         .child(badge_pill(
             look,
@@ -303,15 +335,23 @@ fn extension_health_pills(look: &KylverLook, counts: &ExtensionHealthCounts) -> 
         .child(error_health_control(look, counts.errors))
 }
 
-fn push_availability_pills(mut pills: El, look: &KylverLook, counts: &ExtensionHealthCounts) -> El {
+fn push_availability_pills(
+    mut pills: El,
+    look: &KylverLook,
+    counts: &ExtensionHealthCounts,
+    shell_disabled: bool,
+) -> El {
     if counts.configured > 0 {
-        pills = pills
-            .child(badge_pill(look, "Shell unavailable", BadgeTone::Warning))
-            .child(badge_pill(
-                look,
-                format!("{} configured", counts.configured),
-                BadgeTone::Muted,
-            ));
+        let (label, tone) = if shell_disabled {
+            ("Shell disabled", BadgeTone::Muted)
+        } else {
+            ("Shell unavailable", BadgeTone::Warning)
+        };
+        pills = pills.child(badge_pill(look, label, tone)).child(badge_pill(
+            look,
+            format!("{} configured", counts.configured),
+            BadgeTone::Muted,
+        ));
     }
     if counts.configured == 0 || counts.active > 0 {
         pills = pills.child(badge_pill(
@@ -370,7 +410,9 @@ fn runtime_services_row(state: &SettingsState) -> El {
         .flex_wrap()
         .items_center()
         .child(badge_pill(look, comp_label, comp_tone));
-    if shell_offline {
+    if state.is_shell_disabled() {
+        pills = pills.child(badge_pill(look, "Shell: Disabled", BadgeTone::Muted));
+    } else if shell_offline {
         pills = pills.child(badge_pill(look, "Shell: Unavailable", BadgeTone::Warning));
     }
     pills = pills.child(badge_pill(look, notif_label, notif_tone));
