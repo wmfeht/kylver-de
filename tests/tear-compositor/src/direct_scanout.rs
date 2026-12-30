@@ -23,6 +23,7 @@ pub enum ScanoutAction {
         hw_cursor: bool,
         ctm_override: bool,
         explicit_sync: bool,
+        disallow_overlays_for_capture_tap: bool,
     },
     PushCandidate {
         window_id: u64,
@@ -172,6 +173,7 @@ impl Host for ScanoutHost {
                 output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
                 output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
                 has_output_hdr_shader_override: false,
+                disallow_overlays_for_capture_tap: false,
             },
             overlay_planes: vec![
                 OverlayPlaneCaps {
@@ -208,12 +210,14 @@ impl Host for ScanoutHost {
                 hw_cursor,
                 ctm_override,
                 explicit_sync,
+                disallow_overlays_for_capture_tap,
             } => {
                 app.caps.output_size = Size::new(w, h);
                 app.caps.scale = scale.unwrap_or(f32::NAN);
                 app.caps.has_hardware_cursor = hw_cursor;
                 app.caps.has_ctm_color_override = ctm_override;
                 app.caps.supports_explicit_sync = explicit_sync;
+                app.caps.disallow_overlays_for_capture_tap = disallow_overlays_for_capture_tap;
             }
             ScanoutAction::PushCandidate { .. } => app.push_candidate(action),
             ScanoutAction::ClearCandidates => app.candidates.clear(),

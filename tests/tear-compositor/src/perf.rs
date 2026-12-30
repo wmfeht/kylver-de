@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use kylver_compositor::perf::{PerfMonitor, parse_proc_stat_cpu_ticks};
+use kylver_core::OutputId;
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
@@ -10,10 +14,15 @@ use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 pub enum PerfAction {
     AdvanceMs(u64),
     RecordFrames {
+        output_id: u32,
         count: u16,
         spacing_us: u64,
     },
-    RecordFrameAtOffsetMs(i64),
+    RecordFrameAtOffsetMs {
+        output_id: u32,
+        offset_ms: i64,
+    },
+    RemoveOutput(u32),
     Sample {
         cpu_ticks: Option<u64>,
     },
@@ -40,7 +49,8 @@ pub struct PerfApp {
     pub base: Instant,
     pub now_ms: u64,
     pub last_sample_ms: u64,
-    pub frame_timestamps_ms: Vec<u64>,
+    pub frame_timestamps_ms: BTreeMap<OutputId, Vec<u64>>,
+    pub tracked_outputs: Vec<OutputId>,
     pub err: Option<(String, String)>,
 }
 
@@ -49,84 +59,120 @@ pub struct PerfSnap {
     pub now_ms: u64,
     pub fps: u32,
     pub cpu_tenths: u32,
+    pub tracked_outputs: usize,
 }
 
 pub struct PerfHost;
 
 impl PerfApp {
-    fn record_frames(&mut self, count: u16, spacing_us: u64) {
+    fn record_frames(&mut self, output_id: u32, count: u16, spacing_us: u64) {
+        let out = OutputId(output_id);
+        if !self.tracked_outputs.contains(&out) {
+            self.tracked_outputs.push(out);
+        }
+        let log = self.frame_timestamps_ms.entry(out).or_default();
         for i in 0..count {
             let ts_us = self
                 .now_ms
                 .saturating_mul(1_000)
                 .saturating_add(u64::from(i).saturating_mul(spacing_us));
             let ts = self.base + Duration::from_micros(ts_us);
-            self.mon.record_frame_at(ts);
-            self.frame_timestamps_ms.push(ts_us / 1_000);
+            self.mon.record_frame_for_output_at(out, ts);
+            log.push(ts_us / 1_000);
         }
         let advance_us = u64::from(count).saturating_mul(spacing_us);
         self.now_ms = self.now_ms.saturating_add(advance_us / 1_000);
     }
 
-    fn record_offset(&mut self, offset: i64) {
+    fn record_offset(&mut self, output_id: u32, offset: i64) {
+        let out = OutputId(output_id);
+        if !self.tracked_outputs.contains(&out) {
+            self.tracked_outputs.push(out);
+        }
         let target_ms = if offset < 0 {
             self.now_ms.saturating_sub(offset.unsigned_abs())
         } else {
             self.now_ms.saturating_add(offset as u64)
         };
         let ts = self.base + Duration::from_millis(target_ms);
-        self.mon.record_frame_at(ts);
-        self.frame_timestamps_ms.push(target_ms);
+        self.mon.record_frame_for_output_at(out, ts);
+        self.frame_timestamps_ms
+            .entry(out)
+            .or_default()
+            .push(target_ms);
+    }
+
+    fn remove_output(&mut self, output_id: u32) {
+        let out = OutputId(output_id);
+        self.mon.remove_output(out);
+        self.frame_timestamps_ms.remove(&out);
+        self.tracked_outputs.retain(|&id| id != out);
+        if self.mon.output_fps(out).is_some() {
+            self.err = Some((
+                "remove-output-clears-fps".to_owned(),
+                format!("output {out:?} still present in output_fps after remove_output"),
+            ));
+            return;
+        }
+        self.check_max_fps();
+    }
+
+    fn output_fps_map(&self) -> BTreeMap<OutputId, Option<u32>> {
+        self.tracked_outputs
+            .iter()
+            .map(|&id| (id, self.mon.output_fps(id)))
+            .collect()
+    }
+
+    fn check_max_fps(&mut self) {
+        let expected_max = self
+            .tracked_outputs
+            .iter()
+            .filter_map(|&id| self.mon.output_fps(id))
+            .max()
+            .unwrap_or(0);
+        let actual = self.mon.snapshot().fps;
+        if actual != expected_max {
+            self.err = Some((
+                "max-output-fps".to_owned(),
+                format!("snapshot.fps={actual} != max(output_fps)={expected_max}"),
+            ));
+        }
     }
 
     fn sample(&mut self, cpu_ticks: Option<u64>) {
         let before = self.mon.snapshot();
+        let before_outputs = self.output_fps_map();
         let ts = self.base + Duration::from_millis(self.now_ms);
         let changed = self.mon.sample_with(ts, cpu_ticks);
         let after = self.mon.snapshot();
-        if changed != (before != after) {
+        let after_outputs = self.output_fps_map();
+        let expected_changed = before != after || before_outputs != after_outputs;
+        if changed != expected_changed {
             self.err = Some((
                 "sample-changed-flag".to_owned(),
                 format!(
-                    "sample_with returned changed={changed} but before={before:?} after={after:?}"
+                    "sample_with returned changed={changed} but before={before:?} after={after:?} outputs {before_outputs:?}->{after_outputs:?}"
                 ),
             ));
             return;
         }
-        // Check FPS window invariant when frames were recorded monotonically:
-        // Any frame older than 1000ms must have been pruned.
-        let min_ts = self.now_ms.saturating_sub(1_000);
-        let max_possible = self
-            .frame_timestamps_ms
-            .iter()
-            .filter(|&&t| t >= min_ts && t <= self.now_ms + 1)
-            .count();
-        // Note: if frames were recorded in the future, they are NOT pruned by saturating_duration_since!
-        // Check if a future frame is followed by an older frame!
-        let _ = max_possible;
+        self.check_max_fps();
         self.last_sample_ms = self.now_ms;
     }
 
     fn sample_at_delta(&mut self, delta_ms: u64, cpu_ticks: Option<u64>) {
         self.now_ms = self.now_ms.saturating_add(delta_ms);
-        let ts = self.base + Duration::from_millis(self.now_ms);
-        let before = self.mon.snapshot();
-        let changed = self.mon.sample_with(ts, cpu_ticks);
-        let after = self.mon.snapshot();
-        if changed != (before != after) {
-            self.err = Some((
-                "sample-changed-flag".to_owned(),
-                format!(
-                    "sample_with returned changed={changed} but before={before:?} after={after:?}"
-                ),
-            ));
+        self.sample(cpu_ticks);
+        if self.err.is_some() {
             return;
         }
-        // If 2+ seconds passed with no frames recorded since last_sample_ms, fps MUST be 0!
         let has_recent_frame = self
             .frame_timestamps_ms
-            .iter()
+            .values()
+            .flatten()
             .any(|&t| self.now_ms.saturating_sub(t) <= 1_000);
+        let after = self.mon.snapshot();
         if !has_recent_frame && after.fps != 0 {
             self.err = Some((
                 "idle-fps-zero".to_owned(),
@@ -135,9 +181,7 @@ impl PerfApp {
                     self.now_ms, after.fps
                 ),
             ));
-            return;
         }
-        self.last_sample_ms = self.now_ms;
     }
 
     fn check_ticks(&mut self, line: &str, expected: u64, label: &str) {
@@ -206,7 +250,6 @@ impl Host for PerfHost {
     fn open(&self, _ctx: &HostCtx) -> Result<PerfApp, Failure> {
         let base = Instant::now();
         let mut mon = PerfMonitor::new();
-        // Anchor internal baseline cleanly at base + 10_000ms with 1000 ticks so all offsets stay >= base.
         let start = base + Duration::from_millis(10_000);
         let _ = mon.sample_with(start, Some(1_000));
         Ok(PerfApp {
@@ -214,7 +257,8 @@ impl Host for PerfHost {
             base,
             now_ms: 10_000,
             last_sample_ms: 10_000,
-            frame_timestamps_ms: Vec::new(),
+            frame_timestamps_ms: BTreeMap::new(),
+            tracked_outputs: Vec::new(),
             err: None,
         })
     }
@@ -225,8 +269,16 @@ impl Host for PerfHost {
             PerfAction::AdvanceMs(dt) => {
                 app.now_ms = app.now_ms.saturating_add(dt);
             }
-            PerfAction::RecordFrames { count, spacing_us } => app.record_frames(count, spacing_us),
-            PerfAction::RecordFrameAtOffsetMs(offset) => app.record_offset(offset),
+            PerfAction::RecordFrames {
+                output_id,
+                count,
+                spacing_us,
+            } => app.record_frames(output_id, count, spacing_us),
+            PerfAction::RecordFrameAtOffsetMs {
+                output_id,
+                offset_ms,
+            } => app.record_offset(output_id, offset_ms),
+            PerfAction::RemoveOutput(output_id) => app.remove_output(output_id),
             PerfAction::Sample { cpu_ticks } => app.sample(cpu_ticks),
             PerfAction::SampleAtDeltaMs {
                 delta_ms,
@@ -243,6 +295,7 @@ impl Host for PerfHost {
             now_ms: app.now_ms,
             fps: snap.fps,
             cpu_tenths: snap.cpu_tenths,
+            tracked_outputs: app.tracked_outputs.len(),
         })
     }
 }
@@ -257,7 +310,7 @@ impl Test for PerfTest {
         TestInfo {
             id: "perf".to_owned(),
             description: Some(
-                "PerfMonitor rolling FPS window, CPU tick sampling, and /proc/self/stat parser"
+                "PerfMonitor multi-output rolling FPS window, CPU tick sampling, and /proc/self/stat parser"
                     .to_owned(),
             ),
             max_steps: Some(25),
@@ -281,11 +334,24 @@ impl Test for PerfTest {
         for dt in [0, 5, 10, 50, 500, 1000, 2500] {
             out.push(Choice::exact(PerfAction::AdvanceMs(dt)));
         }
-        for (count, spacing_us) in [(1, 0), (10, 16_000), (60, 8_000), (144, 6_900)] {
-            out.push(Choice::exact(PerfAction::RecordFrames { count, spacing_us }).weight(2));
-        }
-        for off in [-2000, -500, 0, 500] {
-            out.push(Choice::exact(PerfAction::RecordFrameAtOffsetMs(off)));
+        for output_id in [1, 2] {
+            for (count, spacing_us) in [(1, 0), (10, 16_000), (60, 8_000), (144, 6_900)] {
+                out.push(
+                    Choice::exact(PerfAction::RecordFrames {
+                        output_id,
+                        count,
+                        spacing_us,
+                    })
+                    .weight(2),
+                );
+            }
+            for offset_ms in [-2000, -500, 0, 500] {
+                out.push(Choice::exact(PerfAction::RecordFrameAtOffsetMs {
+                    output_id,
+                    offset_ms,
+                }));
+            }
+            out.push(Choice::exact(PerfAction::RemoveOutput(output_id)));
         }
         for ticks in [
             None,

@@ -10,6 +10,8 @@ mod monitors;
 mod perf;
 mod ssd_input;
 mod wallpaper;
+mod wayland_output_color;
+mod wayland_presentation_syncobj;
 
 use tear_host::{ErasedTest, serve_tests};
 
@@ -24,6 +26,8 @@ fn main() {
         Box::new(wallpaper::WallpaperMiscTest),
         Box::new(direct_scanout::DirectScanoutTest),
         Box::new(gpu_pure::GpuPureTest),
+        Box::new(wayland_output_color::WaylandOutputColorTest),
+        Box::new(wayland_presentation_syncobj::WaylandPresentationSyncobjTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-compositor host error: {err}");

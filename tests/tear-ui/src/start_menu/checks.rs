@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::{ContextMenuOrigin, Failure, HomeFocus, StartMenuState, TreeRowKind, ViewMode};
+use super::{ContextMenuOrigin, Failure, StartMenuState, TreeRowKind, ViewMode};
 
 pub(super) fn validate(s: &StartMenuState) -> Result<(), Failure> {
     row_selection("tree", &s.tree_rows, s.tree_selected)?;
@@ -15,6 +15,7 @@ pub(super) fn validate(s: &StartMenuState) -> Result<(), Failure> {
     home_folder(s)?;
     windows_row(s)?;
     shortcuts(s)?;
+    dgpu_flags(s)?;
     Ok(())
 }
 
@@ -49,10 +50,10 @@ fn pinned_selection(s: &StartMenuState) -> Result<(), Failure> {
                 ),
             ));
         }
-        if s.home_focus == HomeFocus::Pinned {
+        if s.edit_pins {
             return Err(Failure::assert(
-                "pinned-focus-nonempty",
-                "home_focus is Pinned when pinned_tiles is empty".to_owned(),
+                "pinned-edit-mode-clears-when-empty",
+                "edit_pins is true when pinned_tiles is empty".to_owned(),
             ));
         }
     } else if s.pinned_selected >= s.pinned_tiles.len() {
@@ -223,16 +224,33 @@ fn windows_row(s: &StartMenuState) -> Result<(), Failure> {
 fn shortcuts(s: &StartMenuState) -> Result<(), Failure> {
     // 9. Pinned tile shortcuts strictly 1..=9 for first 9 tiles and None afterward.
     for (i, tile) in s.pinned_tiles.iter().enumerate() {
-        if i < 9 && tile.shortcut.is_none() {
+        if i < kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS && tile.shortcut.is_none() {
             return Err(Failure::assert(
                 "pinned-shortcut-assigned",
-                format!("pinned tile {i} missing Alt shortcut"),
+                format!("pinned tile {i} missing shortcut"),
             ));
         }
-        if i >= 9 && tile.shortcut.is_some() {
+        if i >= kylver_services::launcher::MAX_PIN_SHORTCUT_SLOTS && tile.shortcut.is_some() {
             return Err(Failure::assert(
                 "pinned-shortcut-capped",
-                format!("pinned tile {i} unexpectedly has Alt shortcut"),
+                format!("pinned tile {i} unexpectedly has shortcut"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn dgpu_flags(s: &StartMenuState) -> Result<(), Failure> {
+    for app in &s.launcher.apps {
+        if let Some(item) = s.launcher.menu_tree.get(&app.id)
+            && item.prefers_non_default_gpu != app.prefers_non_default_gpu
+        {
+            return Err(Failure::assert(
+                "launcher-menu-item-preserves-dgpu-flag",
+                format!(
+                    "menu item {} prefers_non_default_gpu={} != app {}",
+                    app.id, item.prefers_non_default_gpu, app.prefers_non_default_gpu
+                ),
             ));
         }
     }

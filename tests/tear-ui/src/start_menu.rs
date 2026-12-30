@@ -9,8 +9,8 @@ use kylver_services::launcher::{
     build_kylver_menu_tree,
 };
 use kylver_services::{
-    BarPosition, ClockSnapshot, LauncherConfig, ServiceSlice,
-    ShellSnapshot, SliceRevisions, ThemeSnapshot,
+    BarPosition, ClockSnapshot, LauncherConfig, ServiceSlice, ShellSnapshot, SliceRevisions,
+    ThemeSnapshot,
 };
 use kylver_shell_core::{ShellAction, ShellDispatcher, SurfaceContext};
 use kylver_shell_ui::start_menu::{
@@ -63,6 +63,7 @@ pub enum StartMenuAction {
     HoverPinnedTile(usize),
     HoverBrowseRow(usize),
     HoverSearchRow(usize),
+    ToggleEditPins,
     ToggleShowOpenWindows,
     SetMaxRecent(usize),
     ApplySnapshot {
@@ -71,6 +72,7 @@ pub enum StartMenuAction {
         drop_recent: bool,
         clear_pins: bool,
         drop_appearance_submenu: bool,
+        prefer_dgpu_apps: bool,
         light_theme: bool,
         top_bar: bool,
     },
@@ -106,7 +108,22 @@ pub struct StartMenuSnap {
     pub has_context_menu: bool,
 }
 
-fn sample_app(id: &str, name: &str, exec: &str, badge: AppBadge) -> DesktopApp {
+struct SampleAppSpec<'a> {
+    id: &'a str,
+    name: &'a str,
+    exec: &'a str,
+    badge: AppBadge,
+    prefers_non_default_gpu: bool,
+}
+
+fn sample_app(spec: SampleAppSpec<'_>) -> DesktopApp {
+    let SampleAppSpec {
+        id,
+        name,
+        exec,
+        badge,
+        prefers_non_default_gpu,
+    } = spec;
     DesktopApp {
         id: format!("apps.{id}"),
         desktop_id: id.to_owned(),
@@ -120,6 +137,7 @@ fn sample_app(id: &str, name: &str, exec: &str, badge: AppBadge) -> DesktopApp {
         keywords: vec![id.to_owned(), "tool".to_owned()],
         categories: vec!["Utility".to_owned()],
         terminal: matches!(badge, AppBadge::Tui),
+        prefers_non_default_gpu,
         startup_wm_class: None,
         badge,
         desktop_file: PathBuf::from(format!("/usr/share/applications/{id}.desktop")),
@@ -133,6 +151,7 @@ struct LauncherChanges {
     drop_recent: bool,
     clear_pins: bool,
     drop_appearance_submenu: bool,
+    prefer_dgpu_apps: bool,
 }
 
 fn sample_windows(drop_windows: bool) -> Vec<OpenWindowEntry> {
@@ -162,6 +181,53 @@ fn sample_windows(drop_windows: bool) -> Vec<OpenWindowEntry> {
     }
 }
 
+fn sample_apps(prefer_dgpu_apps: bool) -> Vec<DesktopApp> {
+    vec![
+        sample_app(SampleAppSpec {
+            id: "foot",
+            name: "Foot Terminal",
+            exec: "foot",
+            badge: AppBadge::None,
+            prefers_non_default_gpu: false,
+        }),
+        sample_app(SampleAppSpec {
+            id: "firefox",
+            name: "Firefox Browser",
+            exec: "firefox",
+            badge: AppBadge::None,
+            prefers_non_default_gpu: prefer_dgpu_apps,
+        }),
+        sample_app(SampleAppSpec {
+            id: "btop",
+            name: "Btop Monitor",
+            exec: "btop",
+            badge: AppBadge::Tui,
+            prefers_non_default_gpu: false,
+        }),
+        sample_app(SampleAppSpec {
+            id: "code",
+            name: "VS Code",
+            exec: "code",
+            badge: AppBadge::None,
+            prefers_non_default_gpu: prefer_dgpu_apps,
+        }),
+        sample_app(SampleAppSpec {
+            id: "blender",
+            name: "Blender 3D",
+            exec: "blender",
+            badge: AppBadge::None,
+            prefers_non_default_gpu: true,
+        }),
+        sample_app(SampleAppSpec {
+            id: "notes",
+            name: "Kylver Notes",
+            exec: "kylver-notes",
+            badge: AppBadge::WebApp,
+            prefers_non_default_gpu: false,
+        }),
+    ]
+}
+
 fn build_launcher(changes: LauncherChanges) -> LauncherSnapshot {
     let LauncherChanges {
         drop_apps,
@@ -169,17 +235,12 @@ fn build_launcher(changes: LauncherChanges) -> LauncherSnapshot {
         drop_recent,
         clear_pins,
         drop_appearance_submenu,
+        prefer_dgpu_apps,
     } = changes;
     let apps = if drop_apps {
         Vec::new()
     } else {
-        vec![
-            sample_app("foot", "Foot Terminal", "foot", AppBadge::None),
-            sample_app("firefox", "Firefox Browser", "firefox", AppBadge::None),
-            sample_app("btop", "Btop Monitor", "btop", AppBadge::Tui),
-            sample_app("code", "VS Code", "code", AppBadge::None),
-            sample_app("notes", "Kylver Notes", "kylver-notes", AppBadge::WebApp),
-        ]
+        sample_apps(prefer_dgpu_apps)
     };
 
     let mut menu_tree = build_kylver_menu_tree(&apps, kylver_services::bundled_preset_names());
@@ -247,7 +308,7 @@ fn sample_recent_files(drop_recent: bool) -> Vec<RecentFile> {
     }
 }
 
-fn blank_shell_snapshot() -> ShellSnapshot {
+pub(crate) fn blank_shell_snapshot() -> ShellSnapshot {
     ShellSnapshot {
         compositor: Default::default(),
         clock: ClockSnapshot {
@@ -465,6 +526,7 @@ impl StartMenuApp {
     fn change_snapshot(&mut self, action: StartMenuAction) {
         use StartMenuAction::*;
         match action {
+            ToggleEditPins => self.state.toggle_edit_pins(None),
             ToggleShowOpenWindows => {
                 self.update_config(|cfg| cfg.show_open_windows = !cfg.show_open_windows)
             }
@@ -475,6 +537,7 @@ impl StartMenuApp {
                 drop_recent,
                 clear_pins,
                 drop_appearance_submenu,
+                prefer_dgpu_apps,
                 light_theme,
                 top_bar,
             } => self.apply_snapshot(
@@ -484,6 +547,7 @@ impl StartMenuApp {
                     drop_recent,
                     clear_pins,
                     drop_appearance_submenu,
+                    prefer_dgpu_apps,
                 },
                 light_theme,
                 top_bar,
@@ -539,9 +603,10 @@ impl StartMenuApp {
             HoverPinnedTile(idx) => self.hover(idx, 60.0, StartMenuState::hover_pinned_tile),
             HoverBrowseRow(idx) => self.hover(idx, 80.0, StartMenuState::hover_browse_row),
             HoverSearchRow(idx) => self.hover(idx, 100.0, StartMenuState::hover_search_row),
-            ToggleShowOpenWindows
-            | SetMaxRecent(..)
-            | ApplySnapshot { .. } => self.change_snapshot(action),
+            ToggleEditPins => self.state.toggle_edit_pins(None),
+            ToggleShowOpenWindows | SetMaxRecent(..) | ApplySnapshot { .. } => {
+                self.change_snapshot(action)
+            }
             Command { action, arg } => {
                 let args: Vec<String> = arg.into_iter().collect();
                 let _ = self.state.handle_command(&action, &args, &self.dispatcher);

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: MIT
 
 mod choices;
+mod external;
 mod geometry;
 mod popups;
 
 use kylver_protocol::shm_ring::PanelGlassSpec;
 use kylver_shell_core::{
-    BarAnchorRegistry, BarEdge, CpuPanelRuntime, DisplayCutouts, LogicalRect, NotchSpec,
-    PopupCoordinator, TooltipManager, TooltipRequest,
+    ActiveModalState, BarAnchorRegistry, BarEdge, CpuPanelRuntime, DisplayCutouts,
+    LockStateMachine, LogicalRect, NotchSpec, PopupCoordinator, TooltipManager, TooltipRequest,
 };
 
 use rune::{Cx, El, FontSmoothing, col, text};
@@ -117,6 +118,61 @@ pub enum ShellCoreAction {
         ack_done: bool,
     },
     PanelForceResync,
+    // Ephemeral Luau panel & content-id popout lifecycle
+    RequestLuauPopout {
+        owner_id: String,
+        content_panel_id: Option<String>,
+        section: u8,
+        mon_gid: Option<u32>,
+        toggle_if_same: bool,
+    },
+    ReplacePopoutWithReturn {
+        owner_id: String,
+        content_panel_id: Option<String>,
+        section: u8,
+        mon_gid: Option<u32>,
+    },
+    PopReturnPopout,
+    DismissIfOwnerOrContent {
+        ext_id: String,
+        panel_id: Option<String>,
+    },
+    RefreshLuauPanel {
+        output_gid: Option<u32>,
+        output_name: String,
+        mon_w: f32,
+        mon_h: f32,
+        scale: f32,
+    },
+    // ActiveModalState & XKB layout snapshots
+    OpenModal {
+        ext_id: String,
+        target_window_id: Option<u64>,
+        monitor: Option<String>,
+    },
+    CloseModalIfExt(String),
+    ClearModal,
+    CheckModalXkbLayout {
+        active_short: String,
+        active_index: u32,
+        layouts: Vec<(u32, String)>,
+    },
+    // LockStateMachine out-of-order compositor & PAM events
+    LockSetPam(bool),
+    LockRequest,
+    LockCompositorLocked,
+    LockCompositorFinished,
+    LockSurfaceCommitted(u32),
+    LockOutputRemoved(u32),
+    LockOutputFocused(u32),
+    LockClearOutputs,
+    LockTypeChar(char),
+    LockBackspace,
+    LockClear,
+    LockSubmit,
+    LockPamResult(u8),
+    LockRuntimeError(String),
+    LockWake,
 }
 
 fn edge_from_u8(v: u8) -> BarEdge {
@@ -149,6 +205,8 @@ pub struct ShellCoreApp {
     pub tooltips: TooltipManager,
     pub popups: PopupCoordinator,
     pub anchors: BarAnchorRegistry,
+    pub modals: ActiveModalState,
+    pub lock: LockStateMachine,
     pub runtime: CpuPanelRuntime<u32>,
     pub now: Instant,
     pub last_frame_seq: u32,
@@ -160,6 +218,8 @@ pub struct ShellCoreSnap {
     pub cutouts_len: usize,
     pub tooltip_visible: bool,
     pub active_popout: Option<String>,
+    pub active_modal: Option<String>,
+    pub lock_locked: bool,
     pub anchors_len: usize,
     pub frame_seq: u32,
 }
@@ -261,6 +321,10 @@ impl ShellCoreApp {
                 "CpuPanelRuntime lost FontSmoothing::Off".to_owned(),
             ));
         }
+
+        if self.invariant_err.is_none() {
+            self.check_external_invariants();
+        }
     }
 
     fn apply(&mut self, action: ShellCoreAction) {
@@ -271,22 +335,18 @@ impl ShellCoreApp {
                 height,
                 edge,
                 floor,
-            } => {
-                self.cutouts.insert(NotchSpec {
-                    connector,
-                    height,
-                    width: 180.0,
-                    edge: edge_from_u8(edge),
-                    notch_floor: floor,
-                });
-            }
+            } => self.cutouts.insert(NotchSpec {
+                connector,
+                height,
+                width: 180.0,
+                edge: edge_from_u8(edge),
+                notch_floor: floor,
+            }),
             CutoutQuery {
                 connector,
                 bar_edge,
                 bar_size,
-            } => {
-                self.query_cutout(connector, bar_edge, bar_size);
-            }
+            } => self.query_cutout(connector, bar_edge, bar_size),
             CutoutFromJson(raw) => {
                 if let Ok(parsed) = DisplayCutouts::from_json(&raw) {
                     self.cutouts = parsed;
@@ -310,14 +370,13 @@ impl ShellCoreApp {
             | DismissIfOwner(_)
             | DismissForMonitor(_) => self.apply_popup(action),
             CheckPlacement { .. } | CheckTooltipRect { .. } => self.check_geometry(action),
-            PanelSetViewport { w, h, scale } => {
-                self.runtime.set_viewport((w, h), scale);
-            }
+            PanelSetViewport { w, h, scale } => self.runtime.set_viewport((w, h), scale),
             PanelStepFrame { dt, ack_done } => self.step_frame(dt, ack_done),
             PanelForceResync => {
                 self.runtime.force_full_atlas_resync();
                 let _ = self.runtime.take_ring_reattach();
             }
+            other => self.apply_external(other),
         }
     }
 
@@ -396,6 +455,8 @@ impl Host for ShellCoreHost {
                 tooltips: TooltipManager::new(),
                 popups: PopupCoordinator::new(),
                 anchors: BarAnchorRegistry::new(),
+                modals: ActiveModalState::new(),
+                lock: LockStateMachine::new(true),
                 runtime,
                 now: Instant::now(),
                 last_frame_seq: 0,
@@ -425,6 +486,8 @@ impl Host for ShellCoreHost {
                 cutouts_len: app.cutouts.len(),
                 tooltip_visible: app.tooltips.is_visible(),
                 active_popout: app.popups.active_popout_owner().map(str::to_owned),
+                active_modal: app.modals.get().map(|m| m.ext_id),
+                lock_locked: app.lock.is_locked(),
                 anchors_len: app.anchors.len(),
                 frame_seq: app.runtime.frame_seq(),
             })
@@ -468,6 +531,9 @@ impl Test for ShellCoreTest {
         choices.extend(choices::popups());
         choices.extend(choices::geometry());
         choices.extend(choices::panel());
+        choices.extend(choices::luau_popouts());
+        choices.extend(choices::modals());
+        choices.extend(choices::session_lock());
         choices
     }
 

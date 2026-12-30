@@ -226,7 +226,7 @@ impl ConfigThemeTzApp {
         }
     }
 
-    fn set_layout_options(&mut self, max_recent: usize, backdrop_dim: u8, hover_width: u32) {
+    fn set_layout_options(&mut self, max_recent: usize, backdrop_dim: u8) {
         self.config.bar.position = match max_recent % 4 {
             0 => BarPosition::Top,
             1 => BarPosition::Bottom,
@@ -373,7 +373,7 @@ impl Host for ConfigThemeTzHost {
             } => {
                 app.config.general.editor = editor;
                 app.set_bar_dimensions(bar_scale, margin_x, margin_y);
-                app.set_layout_options(max_recent, backdrop_dim, hover_width);
+                app.set_layout_options(max_recent, backdrop_dim);
                 app.set_launcher_limits(max_recent, top_inset, backdrop_dim);
                 app.config.scrollbars.hover_width = hover_width;
                 app.config.idle.screensaver_secs = screensaver_secs;

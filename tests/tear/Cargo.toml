@@ -8,6 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
+kylver-broker = { path = "../../crates/kylver-broker" }
 kylver-core = { path = "../../crates/kylver-core" }
 kylver-luau = { path = "../../crates/kylver-luau" }
 kylver-protocol = { path = "../../crates/kylver-protocol" }
@@ -15,6 +16,8 @@ kylver-services = { path = "../../crates/kylver-services" }
 kylver-tokens = { path = "../../crates/kylver-tokens" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10.9"
 tear-host = { git = "https://github.com/anomalyco/tear", tag = "v0.3.1" }
 tempfile = "3"
+tokio = { version = "1", features = ["rt", "time"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }

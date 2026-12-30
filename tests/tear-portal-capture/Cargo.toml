@@ -1,0 +1,65 @@
+[package]
+name = "kylver-tear-portal-capture"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+kylver-compositor = { path = "../../crates/kylver-compositor" }
+kylver-core = { path = "../../crates/kylver-core" }
+kylver-portal = { path = "../../crates/kylver-portal" }
+kylver-protocol = { path = "../../crates/kylver-protocol", features = ["client", "server"] }
+kylver-tokens = { path = "../../crates/kylver-tokens" }
+pipewire = "0.9"
+rustix = { version = "1.1", default-features = false, features = ["fs", "net", "process"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smithay = { version = "0.7", default-features = false, features = [
+    "wayland_frontend",
+    "desktop",
+    "backend_drm",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "xwayland",
+] }
+tear-host = { git = "https://github.com/anomalyco/tear", tag = "v0.3.1" }
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[profile.dev]
+debug = 0
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.dev.package.rune]
+opt-level = 0
+
+[profile.dev.package.rune-kit]
+opt-level = 0
+
+[profile.dev.package.smithay]
+opt-level = 0
+
+[profile.dev.package.kylver-compositor]
+opt-level = 0
+
+[profile.dev.package.kylver-gpu]
+opt-level = 0
+
+[profile.dev.package.kylver-kit]
+opt-level = 0
+
+[profile.dev.package.kylver-portal]
+opt-level = 0
+
+[profile.dev.package.kylver-ssd]
+opt-level = 0

@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: MIT
+
+mod image_capture;
+mod local_box;
+mod portal_screencast;
+mod session_lock_idle;
+mod wayland_util;
+
+use tear_host::{ErasedTest, serve_tests};
+
+fn main() {
+    let tests: Vec<Box<dyn ErasedTest>> = vec![
+        Box::new(image_capture::WaylandImageCaptureTest),
+        Box::new(session_lock_idle::WaylandSessionLockIdleTest),
+        Box::new(portal_screencast::PortalScreencastPipewireTest),
+    ];
+    if let Err(err) = serve_tests(tests) {
+        eprintln!("kylver-tear-portal-capture host error: {err}");
+        std::process::exit(1);
+    }
+}

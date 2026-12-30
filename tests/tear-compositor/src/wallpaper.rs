@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use image::{Rgba, RgbaImage};
 use kylver_compositor::cursor_theme::{CursorSprite, CursorThemeCache, parse_xcursor_best_frame};
 use kylver_compositor::syncobj::{SyncTimelinePoint, SyncobjCommitError, validate_syncobj_commit};
-use kylver_compositor::wallpaper::{WallpaperRenderer, fit_rgba_to_output};
+use kylver_compositor::wallpaper::{WallpaperPixels, WallpaperRenderer, fit_rgba_to_output};
 use kylver_tokens::WallpaperFit;
 use serde::{Deserialize, Serialize};
 use smithay::input::pointer::CursorIcon;
@@ -262,15 +262,16 @@ impl WallpaperMiscHost {
             .sync(Some(&p), fit.to_fit(), out_w, out_h, [10, 20, 30, 255]);
         for layer in app.renderer.active_layers() {
             let expected = (layer.width as usize) * (layer.height as usize) * 4;
-            if layer.rgba.len() != expected || !Self::valid_alpha(layer.alpha) {
+            let actual_len = match layer.pixels {
+                WallpaperPixels::Rgba8(bytes) => bytes.len(),
+                WallpaperPixels::Rgba16Float { pixels, .. } => pixels.len(),
+            };
+            if actual_len != expected || !Self::valid_alpha(layer.alpha) {
                 app.err = Some((
                     "wallpaper-layer-valid".to_owned(),
                     format!(
                         "invalid layer {}x{} len={} alpha={}",
-                        layer.width,
-                        layer.height,
-                        layer.rgba.len(),
-                        layer.alpha
+                        layer.width, layer.height, actual_len, layer.alpha
                     ),
                 ));
             }

@@ -217,12 +217,17 @@ pub(super) fn hit_tests() -> [Choice<SsdAction>; 4] {
     ]
 }
 
-pub(super) fn overview() -> [Choice<SsdAction>; 2] {
+pub(super) fn overview() -> [Choice<SsdAction>; 4] {
     [
         Choice::exact(SsdAction::CheckOverviewHud {
             query: "firefox".to_owned(),
             matched: 1,
             total: 4,
+            ghost_count: 1,
+            stash_count: 2,
+            stash_only: false,
+            stash_hovered: false,
+            selected_action: Some(1),
             workspace: 2,
             max_width: 350,
         }),
@@ -230,8 +235,37 @@ pub(super) fn overview() -> [Choice<SsdAction>; 2] {
             query: "".to_owned(),
             matched: 0,
             total: 0,
+            ghost_count: 0,
+            stash_count: 3,
+            stash_only: true,
+            stash_hovered: true,
+            selected_action: Some(2),
             workspace: 1,
             max_width: 100,
+        }),
+        Choice::exact(SsdAction::CheckOverviewHud {
+            query: "term".to_owned(),
+            matched: 0,
+            total: 2,
+            ghost_count: 2,
+            stash_count: 0,
+            stash_only: false,
+            stash_hovered: true,
+            selected_action: Some(0),
+            workspace: 3,
+            max_width: 560,
+        }),
+        Choice::exact(SsdAction::CheckOverviewHud {
+            query: "".to_owned(),
+            matched: 2,
+            total: 2,
+            ghost_count: 0,
+            stash_count: 0,
+            stash_only: false,
+            stash_hovered: false,
+            selected_action: None,
+            workspace: 1,
+            max_width: 900,
         }),
     ]
 }
