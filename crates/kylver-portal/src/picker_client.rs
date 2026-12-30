@@ -296,6 +296,21 @@ impl DbusPickerClient {
     }
 }
 
+fn classify_picker_dbus_error(err: zbus::Error) -> PickerError {
+    match &err {
+        zbus::Error::MethodError(name, _, _)
+            if matches!(
+                name.as_str(),
+                "org.freedesktop.DBus.Error.ServiceUnknown"
+                    | "org.freedesktop.DBus.Error.NameHasNoOwner"
+            ) =>
+        {
+            PickerError::Unavailable("kylver-shell portal picker is not running".to_owned())
+        }
+        _ => PickerError::Dbus(err),
+    }
+}
+
 impl PortalPickerTransport for DbusPickerClient {
     fn pick_sources<'a>(
         &'a self,
@@ -311,7 +326,8 @@ impl PortalPickerTransport for DbusPickerClient {
                     "PickSources",
                     &(request_id, app_id, options_json, candidates_json),
                 )
-                .await?;
+                .await
+                .map_err(classify_picker_dbus_error)?;
             Ok(reply)
         })
     }
@@ -674,5 +690,52 @@ mod tests {
         }
         let offered = build_candidates_from_catalog(&catalog, true, true);
         assert_eq!(offered.len(), MAX_PICKER_CANDIDATES);
+    }
+
+    fn make_method_error(error_name: &str, detail: &str) -> zbus::Error {
+        let call = zbus::Message::method_call(PORTAL_PICKER_OBJECT_PATH, "PickSources")
+            .expect("build method call")
+            .build(&())
+            .expect("finalize method call");
+        let reply = zbus::Message::error(&call.header(), error_name)
+            .expect("build error reply")
+            .build(&detail)
+            .expect("finalize error reply");
+        zbus::Error::from(reply)
+    }
+
+    #[test]
+    fn classifies_missing_picker_dbus_errors_as_unavailable() {
+        for missing_name in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ] {
+            let err = classify_picker_dbus_error(make_method_error(missing_name, "not owned"));
+            assert!(
+                matches!(
+                    err,
+                    PickerError::Unavailable(ref msg)
+                        if msg == "kylver-shell portal picker is not running"
+                ),
+                "expected Unavailable for {missing_name}, got {err:?}"
+            );
+        }
+
+        let denied_name = "org.freedesktop.DBus.Error.AccessDenied";
+        let denied = classify_picker_dbus_error(make_method_error(denied_name, "denied"));
+        assert!(
+            matches!(
+                denied,
+                PickerError::Dbus(zbus::Error::MethodError(ref name, Some(ref detail), _))
+                    if name.as_str() == denied_name && detail == "denied"
+            ),
+            "expected Dbus MethodError for {denied_name}, got {denied:?}"
+        );
+
+        let other = classify_picker_dbus_error(zbus::Error::InvalidReply);
+        assert!(
+            matches!(other, PickerError::Dbus(zbus::Error::InvalidReply)),
+            "expected Dbus(InvalidReply), got {other:?}"
+        );
     }
 }
