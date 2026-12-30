@@ -340,11 +340,31 @@ impl SettingsState {
         if !had_unsaved_draft || self.display_draft_outputs.is_empty() {
             self.display_draft_outputs = self.displays.outputs.clone();
         } else {
-            for draft in &mut self.display_draft_outputs {
-                if let Some(live) = self.displays.outputs.iter().find(|o| o.name == draft.name) {
-                    sync_readonly_telemetry(draft, live);
+            let live_names: BTreeSet<&str> = self
+                .displays
+                .outputs
+                .iter()
+                .map(|o| o.name.as_str())
+                .collect();
+            let mut next_drafts = Vec::with_capacity(self.displays.outputs.len());
+            for live in &self.displays.outputs {
+                if let Some(mut draft) = self
+                    .display_draft_outputs
+                    .iter()
+                    .find(|d| d.name == live.name)
+                    .cloned()
+                {
+                    sync_readonly_telemetry(&mut draft, live);
+                    if normalized_mirror(&draft).is_some_and(|target| !live_names.contains(target))
+                    {
+                        draft.mirror_of = None;
+                    }
+                    next_drafts.push(draft);
+                } else {
+                    next_drafts.push(live.clone());
                 }
             }
+            self.display_draft_outputs = next_drafts;
         }
         if self
             .selected_display_connector
@@ -360,6 +380,15 @@ impl SettingsState {
             .is_some_and(|name| !self.displays.outputs.iter().any(|o| o.name == name))
         {
             self.clear_display_identify();
+        }
+        if self
+            .display_canvas_state
+            .dragging_name
+            .as_deref()
+            .is_some_and(|name| !self.displays.outputs.iter().any(|o| o.name == name))
+        {
+            self.display_canvas_state.dragging_name = None;
+            self.display_canvas_state.drag_preview_logical = None;
         }
     }
 

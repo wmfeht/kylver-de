@@ -60,12 +60,6 @@ fn check_pending_audio_moves(s: &SettingsState) -> Result<(), Failure> {
     Ok(())
 }
 
-fn hotplug_known_bug(msg: String) -> Failure {
-    let mut f = Failure::known_bug("settings-display-draft-stale-on-hotplug").with_issue("#837");
-    f.message = msg;
-    f
-}
-
 fn check_selected_display(s: &SettingsState) -> Result<(), Failure> {
     let Some(ref sel) = s.selected_display_connector else {
         return Ok(());
@@ -77,9 +71,10 @@ fn check_selected_display(s: &SettingsState) -> Result<(), Failure> {
         ));
     }
     if !s.display_draft_outputs.iter().any(|o| o.name == *sel) {
-        return Err(hotplug_known_bug(format!(
-            "selected live display {sel:?} missing from display_draft_outputs after hotplug (crates/kylver-settings/src/state/displays.rs:339-350)"
-        )));
+        return Err(Failure::assert(
+            "display-selected-in-draft",
+            format!("selected live display {sel:?} missing from display_draft_outputs"),
+        ));
     }
     Ok(())
 }
@@ -102,9 +97,10 @@ fn check_display_state(s: &SettingsState) -> Result<(), Failure> {
         .map(|o| o.name.as_str())
         .collect();
     if live_names != draft_names {
-        return Err(hotplug_known_bug(format!(
-            "display_draft_outputs {draft_names:?} diverged from live outputs {live_names:?} (crates/kylver-settings/src/state/displays.rs:339-350)"
-        )));
+        return Err(Failure::assert(
+            "display-draft-matches-live",
+            format!("display_draft_outputs {draft_names:?} diverged from live outputs {live_names:?}"),
+        ));
     }
     Ok(())
 }
