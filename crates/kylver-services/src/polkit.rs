@@ -360,7 +360,7 @@ struct PolkitDbusInterface {
     inner: Arc<PolkitAgentInner>,
 }
 
-async fn verify_sender_is_root(
+async fn verify_sender_is_polkit_authority(
     conn: &Connection,
     header: &zbus::message::Header<'_>,
 ) -> Result<(), PolkitDbusError> {
@@ -370,13 +370,15 @@ async fn verify_sender_is_root(
     let dbus = DBusProxy::new(conn)
         .await
         .map_err(|e| PolkitDbusError::Failed(format!("DBusProxy failed: {e}")))?;
-    let uid = dbus
-        .get_connection_unix_user(BusName::from(sender.clone()))
+    let polkit_name = BusName::from_static_str(POLKIT_BUS_NAME)
+        .map_err(|e| PolkitDbusError::Failed(format!("invalid polkit bus name: {e}")))?;
+    let owner = dbus
+        .get_name_owner(polkit_name)
         .await
-        .map_err(|e| PolkitDbusError::Failed(format!("GetConnectionUnixUser failed: {e}")))?;
-    if uid != 0 {
+        .map_err(|e| PolkitDbusError::Failed(format!("GetNameOwner failed: {e}")))?;
+    if owner.as_str() != sender.as_str() {
         return Err(PolkitDbusError::Failed(format!(
-            "unauthorized AuthenticationAgent caller uid {uid} (expected uid 0)"
+            "unauthorized AuthenticationAgent caller {sender} (expected {POLKIT_BUS_NAME} owner {owner})"
         )));
     }
     Ok(())
@@ -400,7 +402,7 @@ impl PolkitDbusInterface {
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedValue>)>,
     ) -> Result<(), PolkitDbusError> {
-        verify_sender_is_root(conn, &header).await?;
+        verify_sender_is_polkit_authority(conn, &header).await?;
         if validate_polkit_cookie(&cookie).is_err() {
             return Err(PolkitDbusError::Failed("invalid polkit cookie".to_owned()));
         }
@@ -433,7 +435,7 @@ impl PolkitDbusInterface {
         #[zbus(header)] header: zbus::message::Header<'_>,
         cookie: String,
     ) -> Result<(), PolkitDbusError> {
-        verify_sender_is_root(conn, &header).await?;
+        verify_sender_is_polkit_authority(conn, &header).await?;
         self.inner
             .cancel_prompt(&cookie, "Cancelled by polkit authority");
         Ok(())

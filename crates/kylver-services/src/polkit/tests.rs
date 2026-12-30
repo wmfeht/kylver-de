@@ -631,3 +631,194 @@ fn duplicate_cookie_is_rejected_without_stranding_original_prompt() {
     assert_eq!(agent.snapshot().queue[0].message, "Re-enqueued");
     assert!(re_rx.try_recv().is_err());
 }
+
+struct PrivateDbusDaemon {
+    child: std::process::Child,
+    address: String,
+}
+
+impl PrivateDbusDaemon {
+    fn start() -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("dbus-daemon")
+            .args([
+                "--session",
+                "--nofork",
+                "--nopidfile",
+                "--print-address=1",
+                "--address=unix:tmpdir=/tmp",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn private dbus-daemon");
+        let stdout = child.stdout.take().expect("dbus-daemon stdout");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read dbus address");
+        let address = line.trim().to_owned();
+        assert!(!address.is_empty(), "empty dbus-daemon address");
+        Self { child, address }
+    }
+}
+
+impl Drop for PrivateDbusDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn call_begin_auth(
+    conn: &Connection,
+    agent_name: &str,
+    cookie: &str,
+) -> Result<(), zbus::Error> {
+    let details: HashMap<String, String> = HashMap::new();
+    let identities: Vec<(String, HashMap<String, OwnedValue>)> = Vec::new();
+    conn.call_method(
+        Some(agent_name),
+        POLKIT_AGENT_PATH,
+        Some(POLKIT_AGENT_INTERFACE),
+        "BeginAuthentication",
+        &(
+            "org.example.action",
+            "Auth",
+            "",
+            details,
+            cookie,
+            identities,
+        ),
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn call_cancel_auth(
+    conn: &Connection,
+    agent_name: &str,
+    cookie: &str,
+) -> Result<(), zbus::Error> {
+    conn.call_method(
+        Some(agent_name),
+        POLKIT_AGENT_PATH,
+        Some(POLKIT_AGENT_INTERFACE),
+        "CancelAuthentication",
+        &(cookie,),
+    )
+    .await
+    .map(|_| ())
+}
+
+#[test]
+fn authentication_agent_verifies_polkit_bus_owner_not_uid_zero() {
+    let daemon = PrivateDbusDaemon::start();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let agent = PolkitAgent::offline();
+        let agent_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .expect("agent addr")
+            .serve_at(
+                POLKIT_AGENT_PATH,
+                PolkitDbusInterface {
+                    inner: Arc::clone(&agent.inner),
+                },
+            )
+            .expect("serve_at")
+            .build()
+            .await
+            .expect("agent conn");
+        let agent_unique = agent_conn
+            .unique_name()
+            .expect("agent unique name")
+            .to_string();
+
+        let owner_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .expect("owner addr")
+            .build()
+            .await
+            .expect("owner conn");
+        let impostor_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .expect("impostor addr")
+            .build()
+            .await
+            .expect("impostor conn");
+
+        // Unowned org.freedesktop.PolicyKit1 must reject calls.
+        assert!(
+            call_begin_auth(&impostor_conn, &agent_unique, "c-unowned")
+                .await
+                .is_err()
+        );
+        assert!(
+            call_cancel_auth(&impostor_conn, &agent_unique, "c-unowned")
+                .await
+                .is_err()
+        );
+        assert!(agent.snapshot().queue.is_empty());
+
+        // Claim org.freedesktop.PolicyKit1 on owner_conn (same non-root UID).
+        owner_conn
+            .request_name(POLKIT_BUS_NAME)
+            .await
+            .expect("claim polkit bus name");
+
+        // Same-UID non-owner must be rejected on both methods.
+        let mut seeded_rx =
+            agent.enqueue_test_prompt("c-seeded", "org.example.action", "Seeded", "", Vec::new());
+        assert!(
+            call_begin_auth(&impostor_conn, &agent_unique, "c-impostor")
+                .await
+                .is_err()
+        );
+        assert!(
+            call_cancel_auth(&impostor_conn, &agent_unique, "c-seeded")
+                .await
+                .is_err()
+        );
+        assert_eq!(agent.snapshot().queue.len(), 1);
+        assert!(seeded_rx.try_recv().is_err());
+
+        // Current owner succeeds on CancelAuthentication and BeginAuthentication.
+        call_cancel_auth(&owner_conn, &agent_unique, "c-seeded")
+            .await
+            .expect("owner cancel succeeds");
+        assert!(matches!(
+            seeded_rx.try_recv(),
+            Ok(Err(PolkitDbusError::Cancelled(_)))
+        ));
+        assert!(agent.snapshot().queue.is_empty());
+
+        let owner_for_begin = owner_conn.clone();
+        let target_for_begin = agent_unique.clone();
+        let begin_task = tokio::spawn(async move {
+            call_begin_auth(&owner_for_begin, &target_for_begin, "c-owner").await
+        });
+        let mut queued = false;
+        for _ in 0..50 {
+            if agent.snapshot().queue.iter().any(|p| p.cookie == "c-owner") {
+                queued = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(queued, "owner BeginAuthentication must enqueue prompt");
+        assert!(agent.cancel("c-owner"));
+        let begin_err = begin_task
+            .await
+            .expect("join begin task")
+            .expect_err("cancelled auth returns error");
+        assert!(
+            begin_err.to_string().contains("Cancelled"),
+            "expected Cancelled error, got: {begin_err}"
+        );
+    });
+}
