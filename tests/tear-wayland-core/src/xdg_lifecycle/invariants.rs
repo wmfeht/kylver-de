@@ -230,14 +230,6 @@ fn check_window_scale(
     if got == Some(expected) {
         return Ok(());
     }
-    if got.is_some_and(|g| g > expected) {
-        let mut f = Failure::known_bug("fractional-scale-stuck-on-downscale").with_issue("#838");
-        f.message = format!(
-            "client {ci} win tag={} preferred_scale={got:?} stuck above output scale_120={expected} (surface_outputs.rs resolve_scale_120_for_sync keeps last_scale_120.max(output_scale_120) when pose_scale is None and output_changed is false)",
-            win.tag
-        );
-        return Err(f);
-    }
     Err(Failure::assert(
         "fractional-scale-matches-output",
         format!(
