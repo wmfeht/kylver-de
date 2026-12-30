@@ -55,6 +55,7 @@ impl References {
         let (kind, prefix) = match target {
             SceneTarget::Window { .. } => ("window", "w"),
             SceneTarget::Panel { .. } => ("panel", "p"),
+            SceneTarget::LayerSurface { .. } => ("layer_surface", "l"),
             SceneTarget::Overview => ("overview", "v"),
             SceneTarget::Protected => return None,
         };
@@ -298,6 +299,16 @@ mod tests {
             )
             .expect("modal");
         assert!(!json!(panel).to_string().contains("private-panel"));
+        let layer = refs
+            .input(
+                "fixture",
+                Some(&SceneTarget::LayerSurface {
+                    namespace: "private-layer".into(),
+                }),
+            )
+            .expect("layer target");
+        assert_eq!(layer.kind.as_deref(), Some("layer_surface"));
+        assert!(!json!(layer).to_string().contains("private-layer"));
         assert!(
             refs.input("fixture", Some(&SceneTarget::Protected))
                 .is_none()

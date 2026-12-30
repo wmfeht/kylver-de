@@ -1153,6 +1153,8 @@ pub enum ControlRequest {
         output: Option<String>,
     },
     ShellList,
+    ShellStatus,
+    Layers,
     ShellShow {
         id: String,
     },
@@ -1527,6 +1529,21 @@ pub struct PanelSummary {
     pub height: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayerSurfaceSummary {
+    pub id: u64,
+    pub namespace: String,
+    pub layer: String,
+    pub output_name: String,
+    pub mapped: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub exclusive_zone: i32,
+    pub keyboard_interactivity: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XkbLayoutEntry {
     #[serde(default)]
@@ -1654,6 +1671,7 @@ pub struct KeybindSummary {
 pub enum SceneTarget {
     Window { window_id: u64 },
     Panel { panel_id: String },
+    LayerSurface { namespace: String },
     Overview,
     Protected,
 }
@@ -1698,6 +1716,8 @@ pub struct CompositorSnapshot {
     pub outputs: Vec<OutputSummary>,
     #[serde(default)]
     pub panels: Vec<PanelSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layer_surfaces: Vec<LayerSurfaceSummary>,
     #[serde(default)]
     pub capture: CaptureStatusSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1710,6 +1730,8 @@ pub struct CompositorSnapshot {
     pub compositor_cpu_tenths: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_ownership_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_disable_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell_supervisor_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1802,12 +1824,14 @@ impl Default for CompositorSnapshot {
             windows: Vec::new(),
             outputs: Vec::new(),
             panels: Vec::new(),
+            layer_surfaces: Vec::new(),
             capture: CaptureStatusSnapshot::default(),
             overview: None,
             night_light: None,
             compositor_fps: 0,
             compositor_cpu_tenths: 0,
             shell_ownership_mode: None,
+            shell_disable_reason: None,
             shell_supervisor_state: None,
             shell_restart_count: None,
             xwayland_restart_count: None,
