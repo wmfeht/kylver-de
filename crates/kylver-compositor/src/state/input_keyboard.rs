@@ -661,7 +661,11 @@ impl KylverState {
             self.arm_key_repeat(post.keycode, chord.clone(), post.now);
         }
         for action in actions {
-            self.dispatch(action);
+            if matches!(action, Action::LockSession) {
+                let _ = self.request_managed_session_lock();
+            } else {
+                self.dispatch(action);
+            }
         }
         if had_actions && self.dnd_active {
             self.refresh_pointer_focus(post.time);

@@ -595,7 +595,7 @@ impl KylverState {
         !self.core.is_overview_active()
             && self.core.active_grab().is_none()
             && !self.pointer.is_grabbed()
-            && self.shell.exclusive_keyboard_surface().is_none()
+            && !self.has_exclusive_keyboard_overlay()
     }
 
     pub(super) fn sync_pointer_output_focus(&mut self, pos: Point<f64, Logical>) {
