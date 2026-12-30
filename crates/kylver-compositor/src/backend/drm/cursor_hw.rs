@@ -110,6 +110,8 @@ struct CursorUploadParams<'a> {
     hdr_encoding: &'a CursorHdrEncoding,
 }
 
+const CURSOR_SLOT_COUNT: usize = 3;
+
 pub(super) struct DrmHardwareCursor {
     drm_fd: DrmDeviceFd,
     crtc: crtc::Handle,
@@ -118,7 +120,7 @@ pub(super) struct DrmHardwareCursor {
     supported_transforms: Vec<OutputTransform>,
     is_legacy: bool,
     caps: HardwareCursorCaps,
-    storage: [Option<CursorDumbBuffer>; 2],
+    storage: [Option<CursorDumbBuffer>; CURSOR_SLOT_COUNT],
     active_slot: usize,
     cursor_theme: CursorThemeCache,
     cursor_generation: u64,
@@ -130,6 +132,8 @@ pub(super) struct DrmHardwareCursor {
     pub(super) move_pending: bool,
     applied_legacy_hotspot: Option<(i32, i32)>,
     pub(super) last_applied_atomic: Option<AtomicCursorAppliedState>,
+    presented_atomic_fb: Option<framebuffer::Handle>,
+    queued_atomic_fb: Option<framebuffer::Handle>,
     target_pos: (i32, i32),
     target_hotspot: (i32, i32),
     target_transform: Transform,
@@ -152,7 +156,7 @@ impl DrmHardwareCursor {
             supported_transforms: cfg.supported_transforms,
             is_legacy: cfg.is_legacy,
             caps,
-            storage: [None, None],
+            storage: [None, None, None],
             active_slot: 0,
             cursor_theme: CursorThemeCache::from_env(),
             cursor_generation: u64::MAX,
@@ -167,6 +171,8 @@ impl DrmHardwareCursor {
             move_pending: false,
             applied_legacy_hotspot: None,
             last_applied_atomic: None,
+            presented_atomic_fb: None,
+            queued_atomic_fb: None,
             target_pos: (0, 0),
             target_hotspot: (0, 0),
             target_transform: Transform::Normal,
@@ -358,20 +364,17 @@ impl DrmHardwareCursor {
     fn select_upload_slot(&self) -> Option<usize> {
         select_cursor_upload_slot(
             self.active_slot,
-            [
-                self.storage[0].as_ref().map(|s| s.fb),
-                self.storage[1].as_ref().map(|s| s.fb),
-            ],
-            self.live_atomic_fb(),
+            std::array::from_fn(|idx| self.storage[idx].as_ref().map(|s| s.fb)),
+            self.protected_atomic_fbs(),
             self.uploaded_key.is_some() || self.tracker.plane_attached,
         )
     }
 
-    fn live_atomic_fb(&self) -> Option<framebuffer::Handle> {
-        if self.is_legacy || !self.tracker.plane_attached {
-            return None;
+    fn protected_atomic_fbs(&self) -> (Option<framebuffer::Handle>, Option<framebuffer::Handle>) {
+        if self.is_legacy {
+            return (None, None);
         }
-        self.last_applied_atomic.map(|(fb, ..)| fb)
+        (self.presented_atomic_fb, self.queued_atomic_fb)
     }
 
     fn pack_sprite_into_slot(
@@ -414,7 +417,7 @@ impl DrmHardwareCursor {
     }
 
     pub(super) fn invalidate_for_live_modeset(&mut self) {
-        if self.storage[0].is_none() && self.storage[1].is_none() {
+        if self.storage.iter().all(Option::is_none) {
             self.reinitialize();
             return;
         }
@@ -440,7 +443,8 @@ impl DrmHardwareCursor {
             return;
         };
         let slot1 = self.allocate_cursor_slot(size);
-        self.storage = [Some(slot0), slot1];
+        let slot2 = slot1.as_ref().and_then(|_| self.allocate_cursor_slot(size));
+        self.storage = [Some(slot0), slot1, slot2];
         self.active_slot = 0;
 
         let default_hdr = CursorHdrEncoding::default();
@@ -453,7 +457,7 @@ impl DrmHardwareCursor {
             self.upload_named_icon(CursorIcon::Default, default_params),
             NamedCursorUpload::Uploaded { .. }
         ) {
-            self.storage = [None, None];
+            self.storage = [None, None, None];
             self.tracker.available = false;
             return;
         }
@@ -493,13 +497,15 @@ impl DrmHardwareCursor {
         if self.is_legacy && self.tracker.plane_attached {
             let _ = legacy_clear_cursor(&self.drm_fd, self.crtc);
         }
-        self.storage = [None, None];
+        self.storage = [None, None, None];
         self.active_slot = 0;
         self.cursor_generation = u64::MAX;
         self.uploaded_scale_120 = 0;
         self.uploaded_key = None;
         self.applied_legacy_hotspot = None;
         self.last_applied_atomic = None;
+        self.presented_atomic_fb = None;
+        self.queued_atomic_fb = None;
         self.target_transform = Transform::Normal;
         self.move_pending = false;
         self.tracker.reset_after_pause();
@@ -739,6 +745,13 @@ impl DrmHardwareCursor {
             } else {
                 None
             };
+            self.queued_atomic_fb = self.last_applied_atomic.map(|(fb, ..)| fb);
+        }
+    }
+
+    pub(super) fn on_vblank_completed(&mut self) {
+        if !self.is_legacy {
+            self.presented_atomic_fb = self.queued_atomic_fb;
         }
     }
 
@@ -746,6 +759,8 @@ impl DrmHardwareCursor {
         if !self.is_legacy {
             self.tracker.plane_attached = false;
             self.last_applied_atomic = None;
+            self.presented_atomic_fb = None;
+            self.queued_atomic_fb = None;
         }
     }
 
@@ -987,24 +1002,40 @@ fn legacy_clear_cursor(drm_fd: &DrmDeviceFd, crtc: crtc::Handle) -> std::io::Res
 
 fn select_cursor_upload_slot(
     active_slot: usize,
-    slot_fbs: [Option<framebuffer::Handle>; 2],
-    live_atomic_fb: Option<framebuffer::Handle>,
+    slot_fbs: [Option<framebuffer::Handle>; CURSOR_SLOT_COUNT],
+    protected_fbs: (Option<framebuffer::Handle>, Option<framebuffer::Handle>),
     want_alt: bool,
 ) -> Option<usize> {
-    if let Some(live_idx) =
-        live_atomic_fb.and_then(|live_fb| slot_fbs.iter().position(|&fb| fb == Some(live_fb)))
-        && slot_fbs[1 - live_idx].is_some()
-    {
-        return Some(1 - live_idx);
+    let (presented_fb, queued_fb) = protected_fbs;
+    if let Some(idx) = find_unprotected_cursor_slot(slot_fbs, presented_fb, queued_fb) {
+        return Some(idx);
     }
     let preferred = if want_alt {
-        1 - active_slot
+        (active_slot + 1) % CURSOR_SLOT_COUNT
     } else {
         active_slot
     };
-    [preferred, 1 - preferred]
-        .into_iter()
+    (0..CURSOR_SLOT_COUNT)
+        .map(|offset| (preferred + offset) % CURSOR_SLOT_COUNT)
         .find(|&idx| slot_fbs[idx].is_some())
+}
+
+fn find_unprotected_cursor_slot(
+    slot_fbs: [Option<framebuffer::Handle>; CURSOR_SLOT_COUNT],
+    presented_fb: Option<framebuffer::Handle>,
+    queued_fb: Option<framebuffer::Handle>,
+) -> Option<usize> {
+    if presented_fb.is_none() && queued_fb.is_none() {
+        return None;
+    }
+    slot_fbs
+        .iter()
+        .position(|&fb| fb.is_some() && fb != presented_fb && fb != queued_fb)
+        .or_else(|| {
+            slot_fbs
+                .iter()
+                .position(|&fb| fb.is_some() && fb != presented_fb)
+        })
 }
 
 #[cfg(test)]
@@ -1016,27 +1047,51 @@ mod tests {
     }
 
     #[test]
-    fn select_cursor_upload_slot_never_overwrites_live_atomic_front_buffer() {
+    fn select_cursor_upload_slot_protects_presented_and_queued_atomic_fbs() {
         let fb0 = fb_handle(10);
         let fb1 = fb_handle(11);
-        let slots = [Some(fb0), Some(fb1)];
+        let fb2 = fb_handle(12);
+        let slots = [Some(fb0), Some(fb1), Some(fb2)];
 
-        // Live front buffer is fb0 (slot 0); first upload picks back buffer slot 1.
-        let slot_a = select_cursor_upload_slot(0, slots, Some(fb0), true);
-        assert_eq!(slot_a, Some(1));
-
-        // Second upload before VBlank (active_slot == 1, live_atomic_fb still fb0)
-        // must reuse back buffer slot 1 instead of overwriting live fb0.
-        let slot_b = select_cursor_upload_slot(1, slots, Some(fb0), true);
-        assert_eq!(slot_b, Some(1));
-
-        // Once atomic commit completes (live_atomic_fb advances to fb1), next upload picks slot 0.
-        let slot_c = select_cursor_upload_slot(1, slots, Some(fb1), true);
-        assert_eq!(slot_c, Some(0));
-
-        // Single-slot fallback still returns the only allocated slot.
+        // Steady state: fb0 scanning out (presented == queued == fb0); upload picks slot 1.
         assert_eq!(
-            select_cursor_upload_slot(0, [Some(fb0), None], Some(fb0), true),
+            select_cursor_upload_slot(0, slots, (Some(fb0), Some(fb0)), true),
+            Some(1)
+        );
+
+        // Page flip queued for fb1 while fb0 is still scanning out until VBlank:
+        // upload must pick slot 2 (neither live fb0 nor queued fb1).
+        assert_eq!(
+            select_cursor_upload_slot(1, slots, (Some(fb0), Some(fb1)), true),
+            Some(2)
+        );
+
+        // Second upload before VBlank still reuses slot 2 instead of touching live fb0 or queued fb1.
+        assert_eq!(
+            select_cursor_upload_slot(2, slots, (Some(fb0), Some(fb1)), true),
+            Some(2)
+        );
+
+        // After VBlank completes (presented advances to fb1), slot 0 (fb0) is free again.
+        assert_eq!(
+            select_cursor_upload_slot(1, slots, (Some(fb1), Some(fb1)), true),
+            Some(0)
+        );
+
+        // 2-slot fallback still protects live presented fb0 even when queued fb1 occupies slot 1.
+        assert_eq!(
+            select_cursor_upload_slot(
+                1,
+                [Some(fb0), Some(fb1), None],
+                (Some(fb0), Some(fb1)),
+                true
+            ),
+            Some(1)
+        );
+
+        // 1-slot fallback returns the only allocated slot.
+        assert_eq!(
+            select_cursor_upload_slot(0, [Some(fb0), None, None], (Some(fb0), Some(fb0)), true),
             Some(0)
         );
     }

@@ -117,6 +117,13 @@ pub use self::types::{
 pub(crate) use self::window_layout::resolve_isolated_window_pose;
 pub use kylver_gpu::OutputTargetEncoding;
 
+#[derive(Default)]
+struct BackdropPruneScratch {
+    live_ids: HashSet<WindowId>,
+    active_keys: HashSet<kylver_gpu::BackdropCacheKey>,
+    removed_panels: Vec<kylver_gpu::PanelId>,
+}
+
 pub struct StageBSceneHost {
     pub compositor: SceneCompositor,
     pub backdrop_blur: BackdropBlurPipeline,
@@ -174,7 +181,7 @@ pub struct StageBSceneHost {
     next_target_generation: u64,
     cached_theme: Option<(u64, SemanticTokens, SsdMetrics)>,
     ssd_instance_scratch: Vec<Instance>,
-    live_ids_scratch: HashSet<WindowId>,
+    backdrop_prune_scratch: BackdropPruneScratch,
     active_dmabuf_set_scratch: HashSet<ClientBufferId>,
     visited_surfaces_scratch: HashSet<ObjectId>,
     root_surfaces_scratch: Vec<WlSurface>,
@@ -247,7 +254,7 @@ impl StageBSceneHost {
             next_target_generation: 1,
             cached_theme: None,
             ssd_instance_scratch: Vec::new(),
-            live_ids_scratch: HashSet::new(),
+            backdrop_prune_scratch: BackdropPruneScratch::default(),
             active_dmabuf_set_scratch: HashSet::new(),
             visited_surfaces_scratch: HashSet::new(),
             root_surfaces_scratch: Vec::new(),
@@ -383,6 +390,18 @@ impl StageBSceneHost {
         }
     }
 
+    fn clear_hdr_scene_ring_if_unused(
+        &mut self,
+        hdr_ctx: &hdr_resolve::OutputHdrFrameState,
+        ring: Option<&mut Option<HdrSceneRing>>,
+    ) {
+        if !hdr_ctx.is_offscreen_capture
+            && let Some(slot_ring) = ring
+        {
+            self.clear_hdr_scene_ring(slot_ring);
+        }
+    }
+
     pub fn evict_output_hdr_lut(&mut self, output_id: u32) {
         if let Some(pass) = self.hdr_output_pass.as_mut() {
             let _ = pass.remove_output_lut(output_id);
@@ -395,6 +414,36 @@ impl StageBSceneHost {
             .backdrop_blur
             .retain_cached_panels(|key| key.base_output_id() != base_id);
         let _ = self.compositor.evict_cached_backdrops_for_output(base_id);
+    }
+
+    pub(crate) fn render_frame_with_scanout_backdrop(
+        &mut self,
+        hosts: (&mut KylverState, &mut MemfdPanelHost),
+        scanout_backdrop: &mut BackdropBlurPipeline,
+        req: FrameRenderRequest<'_>,
+    ) -> Result<StageBFrameReport, GpuError> {
+        let (state, panel_host) = hosts;
+        let output_id_raw = req.spec.output_id.0;
+        let can_prune_output = req.options.only_window.is_none() && !req.options.exclude_capture_ui;
+        std::mem::swap(&mut self.backdrop_blur, scanout_backdrop);
+        let res = self.render_frame(state, panel_host, req);
+        std::mem::swap(&mut self.backdrop_blur, scanout_backdrop);
+        if res.is_ok() && can_prune_output {
+            self.prune_offscreen_backdrops_after_scanout(output_id_raw);
+        }
+        res
+    }
+
+    fn prune_offscreen_backdrops_after_scanout(&mut self, output_id_raw: u32) {
+        let scratch = &self.backdrop_prune_scratch;
+        let evicted = self.backdrop_blur.retain_cached_panels(|key| {
+            offscreen_backdrop_key_is_live(key, output_id_raw, scratch)
+        });
+        for key in evicted {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::CachedBackdrop(key));
+        }
     }
 
     pub fn clear_decorations(&mut self) {
@@ -578,4 +627,26 @@ fn texture_key_in_set(key: SceneTextureKey, id_set: &HashSet<ClientBufferId>) ->
         SceneTextureKey::ClientBuffer(id) | SceneTextureKey::ShmBuffer(id) => id_set.contains(&id),
         _ => false,
     }
+}
+
+fn offscreen_backdrop_key_is_live(
+    key: kylver_gpu::BackdropCacheKey,
+    output_id_raw: u32,
+    scratch: &BackdropPruneScratch,
+) -> bool {
+    if scratch.removed_panels.iter().any(|p| p.0 == key.panel_id) {
+        return false;
+    }
+    if (key.panel_id & types::WINDOW_BACKDROP_ID_BIT) != 0 {
+        let win_id = WindowId(key.panel_id & !types::WINDOW_BACKDROP_ID_BIT);
+        if !scratch.live_ids.contains(&win_id) {
+            return false;
+        }
+    }
+    if key.base_output_id() != output_id_raw {
+        return true;
+    }
+    let scanout_key =
+        kylver_gpu::BackdropCacheKey::with_region(output_id_raw, key.panel_id, key.region_index);
+    scratch.active_keys.contains(&scanout_key)
 }

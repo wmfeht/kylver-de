@@ -454,7 +454,6 @@ fn render_scene_into_scanout_slot(
     let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
     let mut damage_plan: Option<OutputFrameDamagePlan> = None;
 
-    std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
     let request = FrameRenderTarget::new(
         scanout_slot.view(),
         Some(scanout_slot.texture()),
@@ -486,10 +485,11 @@ fn render_scene_into_scanout_slot(
         }),
     })
     .with_hdr_scene_target(&mut slot.hdr_scene_target);
-    let render_res = rt
-        .scene
-        .render_frame(&mut rt.state, &mut rt.panel_host, request);
-    std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
+    let render_res = rt.scene.render_frame_with_scanout_backdrop(
+        (&mut rt.state, &mut rt.panel_host),
+        &mut slot.backdrop_blur,
+        request,
+    );
     rt.wgpu_maintenance.mark_dirty();
 
     if let Err(err) = render_res {

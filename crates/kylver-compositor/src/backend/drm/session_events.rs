@@ -607,6 +607,7 @@ fn promote_vblank_slot_frame(
         super::runtime::retire_presented_frame(displaced, loop_handle, pending_release_syncs);
     }
     slot.vblank_pending = false;
+    slot.hw_cursor.on_vblank_completed();
     slot.busy_retry_at = None;
     slot.kms_error_escalation.reset();
     promote_locked_frame_on_vblank(

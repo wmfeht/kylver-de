@@ -177,13 +177,12 @@ fn render_scene_into_cpu_target(
     let target_spec = build_slot_render_target_spec(slot, ctx.logical_rect, output_u32);
     let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
 
-    std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
-    let render_res = rt.scene.render_output_frame_into_view_with_scanout(
-        &mut rt.state,
-        &mut rt.panel_host,
+    let request = crate::backend::scene::FrameRenderTarget::new(
         target_view,
         Some(target_tex),
         wgpu::TextureFormat::Bgra8Unorm,
+    )
+    .output(
         target_spec,
         StageBRenderOptions {
             include_cursor,
@@ -191,20 +190,24 @@ fn render_scene_into_cpu_target(
             only_window: None,
             target_source_key: None,
         },
-        StageBScanoutSubmission {
-            contents: Some(&mut slot.rendered),
-            acquire_slot: None,
-            release_slot: None,
-            explicit_sync: Some(StageBExplicitSyncBatch {
-                pool: &mut rt.explicit_sync,
-                waits: acquire_waits,
-                signal: None,
-                outcome: &mut sync_outcome,
-            }),
-            damage: None,
-        },
+    )
+    .with_scanout(StageBScanoutSubmission {
+        contents: Some(&mut slot.rendered),
+        acquire_slot: None,
+        release_slot: None,
+        explicit_sync: Some(StageBExplicitSyncBatch {
+            pool: &mut rt.explicit_sync,
+            waits: acquire_waits,
+            signal: None,
+            outcome: &mut sync_outcome,
+        }),
+        damage: None,
+    });
+    let render_res = rt.scene.render_frame_with_scanout_backdrop(
+        (&mut rt.state, &mut rt.panel_host),
+        &mut slot.backdrop_blur,
+        request,
     );
-    std::mem::swap(&mut rt.scene.backdrop_blur, &mut slot.backdrop_blur);
 
     if let Err(err) = render_res {
         wait_if_not_device_lost(rt, &err);

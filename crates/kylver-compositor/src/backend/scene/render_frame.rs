@@ -728,6 +728,7 @@ impl StageBSceneHost {
             );
         }
 
+        self.clear_hdr_scene_ring_if_unused(hdr_ctx, req.hdr_scene_target.as_deref_mut());
         let use_intermediate = vp.mirror_letterbox.is_some()
             || vp.active_color_matrix.is_some()
             || (any_dirty_blur && !target_supports_sampling);

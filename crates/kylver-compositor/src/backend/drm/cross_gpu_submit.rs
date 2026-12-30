@@ -146,7 +146,6 @@ pub(super) fn execute_target_scene_pass(
     let mut sync_outcome = StageBExplicitSyncOutcome::NotSignaled;
     let mut damage_plan = None;
 
-    std::mem::swap(&mut rt.scene.backdrop_blur, slot_state.backdrop_blur);
     let frame_req = FrameRenderTarget::new(target.view, Some(target.texture), target.format)
         .output(
             target_spec,
@@ -173,10 +172,11 @@ pub(super) fn execute_target_scene_pass(
                 plan_out: &mut damage_plan,
             }),
         });
-    let res = rt
-        .scene
-        .render_frame(&mut rt.state, &mut rt.panel_host, frame_req);
-    std::mem::swap(&mut rt.scene.backdrop_blur, slot_state.backdrop_blur);
+    let res = rt.scene.render_frame_with_scanout_backdrop(
+        (&mut rt.state, &mut rt.panel_host),
+        slot_state.backdrop_blur,
+        frame_req,
+    );
     rt.wgpu_maintenance.mark_dirty();
     if let Err(err) = res {
         slot_state.damage_tracker.invalidate_full();
