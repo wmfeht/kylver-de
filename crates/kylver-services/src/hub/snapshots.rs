@@ -39,6 +39,7 @@ pub struct ShellSnapshot {
     pub monitor: MonitorSnapshot,
     pub polkit: PolkitSnapshot,
     pub portal_picker: PortalPickerSnapshot,
+    pub updates: kylver_tokens::UpdateSnapshot,
     pub slices: SliceRevisions,
     pub revision: u64,
 }

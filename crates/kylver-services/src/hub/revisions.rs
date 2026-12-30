@@ -25,13 +25,14 @@ pub enum ServiceSlice {
     Monitor,
     Polkit,
     PortalPicker,
+    Updates,
 }
 
 // Keep canonical iteration, initialization and both access paths in lockstep.
 macro_rules! revisions {
     ($($slice:ident => $field:ident),+ $(,)?) => {
         impl ServiceSlice {
-            pub const ALL: [Self; 20] = [$(Self::$slice),+];
+            pub const ALL: [Self; 21] = [$(Self::$slice),+];
         }
 
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +82,7 @@ revisions! {
     Monitor => monitor,
     Polkit => polkit,
     PortalPicker => portal_picker,
+    Updates => updates,
 }
 
 impl SliceRevisions {
