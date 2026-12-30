@@ -152,8 +152,18 @@ pub(crate) fn units(pkgdir: &Path) {
     let staged_shell_unit =
         fs::read_to_string(pkgdir.join("usr/lib/systemd/user/kylver-shell.service"))
             .expect("read staged kylver-shell.service");
+    assert!(staged_shell_unit.contains("ConditionEnvironment=!KYLVER_NO_SHELL"));
+    assert!(staged_shell_unit.contains("ExecCondition=/usr/bin/kylver-shell --check-enabled"));
     assert!(staged_shell_unit.contains("ExecStart=/usr/bin/kylver-shell"));
+    assert!(staged_shell_unit.contains("WantedBy=kylver-session.target kylver.service"));
     assert!(!staged_shell_unit.contains("__GL_4718a5"));
+    let staged_preset = pkgdir.join("usr/lib/systemd/user-preset/90-kylver.preset");
+    assert!(staged_preset.is_file(), "missing staged systemd preset");
+    assert_eq!(file_mode(&staged_preset), MODE_DATA_FILE);
+    assert_eq!(
+        fs::read_to_string(&staged_preset).expect("read staged preset"),
+        fs::read_to_string(repo_root().join("systemd/90-kylver.preset")).expect("read repo preset")
+    );
     let staged_portal_unit =
         fs::read_to_string(pkgdir.join("usr/lib/systemd/user/xdg-desktop-portal-kylver.service"))
             .expect("read staged xdg-desktop-portal-kylver.service");
@@ -244,6 +254,16 @@ pub(crate) fn custom_prefix(pkgdir_local: &Path) {
         fs::read_to_string(pkgdir_local.join("usr/local/lib/systemd/user/kylver-broker.service"))
             .expect("read broker unit");
     assert!(broker_unit.contains("ExecStart=/usr/local/bin/kylver-broker"));
+    let local_shell_unit =
+        fs::read_to_string(pkgdir_local.join("usr/local/lib/systemd/user/kylver-shell.service"))
+            .expect("read /usr/local shell systemd unit");
+    assert!(local_shell_unit.contains("ExecCondition=/usr/local/bin/kylver-shell --check-enabled"));
+    assert!(local_shell_unit.contains("ExecStart=/usr/local/bin/kylver-shell"));
+    assert!(
+        pkgdir_local
+            .join("usr/local/lib/systemd/user-preset/90-kylver.preset")
+            .is_file()
+    );
     let local_portal_unit = fs::read_to_string(
         pkgdir_local.join("usr/local/lib/systemd/user/xdg-desktop-portal-kylver.service"),
     )
@@ -288,6 +308,7 @@ pub(crate) fn chroot_files(pkgdir: &Path) {
             "usr/share/wayland-sessions/kylver.desktop",
             "usr/lib/systemd/user/kylver.service",
             "usr/lib/systemd/user/xdg-desktop-portal-kylver.service",
+            "usr/lib/systemd/user-preset/90-kylver.preset",
             "usr/share/xdg-desktop-portal/portals/kylver.portal",
             "usr/share/xdg-desktop-portal/kylver-portals.conf",
             "usr/share/kylver/input.toml",
@@ -304,6 +325,7 @@ pub(crate) fn install_preview(stdout: &str) {
             "wayland-sessions/kylver.desktop",
             "share/kylver/input.toml",
             "xdg-desktop-portal-kylver.service",
+            "lib/systemd/user-preset/90-kylver.preset",
             "org.freedesktop.impl.portal.desktop.kylver.service",
             "share/xdg-desktop-portal/portals/kylver.portal",
             "share/xdg-desktop-portal/kylver-portals.conf",

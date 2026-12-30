@@ -74,7 +74,6 @@ pub(super) fn session_target(repo_root: &Path) {
         .collect();
     for dependency in [
         "kylver.service",
-        "kylver-shell.service",
         "xdg-desktop-portal-kylver.service",
         "xdg-desktop-autostart.target",
     ] {
@@ -83,6 +82,10 @@ pub(super) fn session_target(repo_root: &Path) {
             "kylver-session.target must Want {dependency}"
         );
     }
+    assert!(
+        !target_wants.contains(&"kylver-shell.service"),
+        "kylver-session.target must not statically Want kylver-shell.service"
+    );
     assert!(
         ini_values(&target, "Unit", "Before").iter().any(|v| v
             .split_whitespace()
@@ -143,12 +146,16 @@ pub(super) fn compositor_service(repo_root: &Path) {
     assert_unit_list_contains(
         &compositor,
         "Wants",
-        &[
-            "kylver-shell.service",
-            "kylver-broker.service",
-            "xdg-desktop-portal-kylver.service",
-        ],
+        &["kylver-broker.service", "xdg-desktop-portal-kylver.service"],
         "kylver.service",
+    );
+    let compositor_wants: Vec<&str> = ini_values(&compositor, "Unit", "Wants")
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .collect();
+    assert!(
+        !compositor_wants.contains(&"kylver-shell.service"),
+        "kylver.service must not statically Want kylver-shell.service"
     );
     assert_entries(
         &compositor,
@@ -161,8 +168,12 @@ pub(super) fn compositor_service(repo_root: &Path) {
     assert!(
         ini_values(&compositor, "Service", "ExecStopPost")
             .iter()
-            .any(|v| v.contains("unset-environment") && v.contains("WAYLAND_DISPLAY")),
-        "kylver.service must unset session environment variables in ExecStopPost"
+            .any(|v| {
+                v.contains("unset-environment")
+                    && v.contains("WAYLAND_DISPLAY")
+                    && v.contains("KYLVER_NO_SHELL")
+            }),
+        "kylver.service must unset session environment variables including KYLVER_NO_SHELL in ExecStopPost"
     );
     assert_entries(
         &compositor,
@@ -224,17 +235,36 @@ pub(super) fn shell_service(repo_root: &Path) {
             "kylver-shell.service must declare Conflicts with {conflict}"
         );
     }
+    assert_eq!(
+        ini_values(&shell, "Unit", "ConditionEnvironment"),
+        vec!["WAYLAND_DISPLAY", "!KYLVER_NO_SHELL"]
+    );
     assert_entries(
         &shell,
         "Service",
         &[
             ("Type", "notify"),
+            ("ExecCondition", "/usr/bin/kylver-shell --check-enabled"),
             ("ExecStart", "/usr/bin/kylver-shell"),
             ("Restart", "on-failure"),
             ("RestartSec", "1s"),
             ("TimeoutStopSec", "5s"),
         ],
     );
+    let wanted_by: Vec<&str> = ini_values(&shell, "Install", "WantedBy")
+        .into_iter()
+        .flat_map(str::split_whitespace)
+        .collect();
+    assert_eq!(wanted_by, vec!["kylver-session.target", "kylver.service"]);
+    let preset_raw = fs::read_to_string(repo_root.join("systemd/90-kylver.preset"))
+        .expect("read systemd/90-kylver.preset");
+    let preset_lines: Vec<&str> = preset_raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    assert!(preset_lines.contains(&"enable kylver.service"));
+    assert!(preset_lines.contains(&"enable kylver-shell.service"));
     assert_broker_service(repo_root);
     assert_malloc_env(&shell, "kylver-shell.service");
     let shell_envs = ini_values(&shell, "Service", "Environment");

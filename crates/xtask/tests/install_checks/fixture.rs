@@ -29,16 +29,20 @@ pub(crate) fn write_executable(path: &Path, content: &str) {
 pub(crate) struct RecordingSystemctl {
     pub(crate) calls: Vec<Vec<String>>,
     pub(crate) fail_on_subcommand: Option<String>,
+    pub(crate) responses: Vec<(Vec<String>, CommandOutcome)>,
 }
 
 impl SystemctlRunner for RecordingSystemctl {
     fn run_user(&mut self, args: &[&str]) -> Result<CommandOutcome> {
         let owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        self.calls.push(owned.clone());
+        if let Some((_, outcome)) = self.responses.iter().find(|(pat, _)| pat == &owned) {
+            return Ok(outcome.clone());
+        }
         let should_fail = self
             .fail_on_subcommand
             .as_deref()
             .is_some_and(|sub| args.first().copied() == Some(sub));
-        self.calls.push(owned);
         if should_fail {
             Ok(CommandOutcome::failed("simulated systemctl failure"))
         } else {
@@ -84,6 +88,7 @@ pub(crate) struct Sandbox {
     pub(crate) data_home: PathBuf,
     pub(crate) target_dir: PathBuf,
     pub(crate) source_bin_dir: PathBuf,
+    pub(crate) no_shell: Option<String>,
 }
 
 impl Sandbox {
@@ -114,6 +119,7 @@ impl Sandbox {
             data_home,
             target_dir,
             source_bin_dir,
+            no_shell: None,
         };
         sb.seed_dummy_binaries("v1");
         let release_bin_dir = sb.target_dir.join("release");
@@ -143,6 +149,7 @@ impl Sandbox {
             xdg_config_home: Some(self.config_home.clone()),
             xdg_data_home: Some(self.data_home.clone()),
             cargo_target_dir: Some(self.target_dir.clone()),
+            no_shell: self.no_shell.clone(),
         }
     }
 

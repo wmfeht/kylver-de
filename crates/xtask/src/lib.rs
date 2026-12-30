@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use kylver_tokens::{
+    NO_SHELL_ENV_VAR, ShellDisableReason, resolve_shell_enabled, shell_process_config_paths_for,
+};
 
 use crate::fs_ops::{
     MANAGED_MARKER, MODE_DATA_FILE, ManagedRemoveOutcome, ManagedWriteOutcome,
@@ -41,8 +44,8 @@ use crate::render::{
     render_systemd_unit, render_wayland_session_desktop,
 };
 use crate::runner::{
-    BuildRunner, CargoBuildRunner, ControlRunner, ProcessControlRunner, ProcessSystemctlRunner,
-    SystemctlRunner,
+    BuildRunner, CargoBuildRunner, CommandOutcome, ControlRunner, ProcessControlRunner,
+    ProcessSystemctlRunner, SystemctlRunner,
 };
 
 pub const BINARIES: &[&str] = &[
@@ -75,6 +78,9 @@ const PACKAGE_LICENSE_DIR: &str = "share/licenses/kylver-de";
 pub const NVIDIA_PROFILE_SRC: &str = "data/nvidia/50-kylver.json";
 pub const NVIDIA_PROFILE_DEST: &str =
     "share/nvidia/nvidia-application-profiles-rc.d/50-kylver.json";
+
+pub const SYSTEMD_PRESET_SRC: &str = "systemd/90-kylver.preset";
+pub const SYSTEMD_PRESET_DEST: &str = "lib/systemd/user-preset/90-kylver.preset";
 
 pub const SYSTEMD_UNITS: &[(&str, &str, bool)] = &[
     (
@@ -212,6 +218,7 @@ pub struct EnvPaths {
     pub xdg_config_home: Option<PathBuf>,
     pub xdg_data_home: Option<PathBuf>,
     pub cargo_target_dir: Option<PathBuf>,
+    pub no_shell: Option<String>,
 }
 
 impl EnvPaths {
@@ -223,7 +230,15 @@ impl EnvPaths {
             xdg_config_home: read_non_empty_path("XDG_CONFIG_HOME"),
             xdg_data_home: read_non_empty_path("XDG_DATA_HOME"),
             cargo_target_dir: read_non_empty_path("CARGO_TARGET_DIR"),
+            no_shell: env::var(NO_SHELL_ENV_VAR).ok(),
         }
+    }
+
+    #[must_use]
+    pub fn shell_enabled(&self) -> (bool, Option<ShellDisableReason>) {
+        let paths =
+            shell_process_config_paths_for(self.xdg_config_home.as_deref(), self.home.as_deref());
+        resolve_shell_enabled(false, self.no_shell.as_deref(), &paths)
     }
 
     fn require_home(&self) -> Result<&Path> {
@@ -293,6 +308,7 @@ struct InstallLayout {
     applications_dir: PathBuf,
     wayland_sessions_dir: Option<PathBuf>,
     systemd_user_dir: PathBuf,
+    systemd_user_preset_path: Option<PathBuf>,
     dbus_services_dir: PathBuf,
     portal_backends_dir: PathBuf,
     portal_config_dir: PathBuf,
@@ -321,6 +337,7 @@ impl InstallLayout {
                 applications_dir: staged_prefix.join("share/applications"),
                 wayland_sessions_dir: Some(staged_prefix.join("share/wayland-sessions")),
                 systemd_user_dir: staged_prefix.join("lib/systemd/user"),
+                systemd_user_preset_path: Some(staged_prefix.join(SYSTEMD_PRESET_DEST)),
                 dbus_services_dir: staged_prefix.join("share/dbus-1/services"),
                 portal_backends_dir: staged_prefix.join("share/xdg-desktop-portal/portals"),
                 portal_config_dir: staged_prefix.join("share/xdg-desktop-portal"),
@@ -347,6 +364,7 @@ impl InstallLayout {
                 applications_dir: data_home.join("applications"),
                 wayland_sessions_dir: None,
                 systemd_user_dir: config_home.join("systemd/user"),
+                systemd_user_preset_path: None,
                 dbus_services_dir: data_home.join("dbus-1/services"),
                 portal_backends_dir: data_home.join("xdg-desktop-portal/portals"),
                 portal_config_dir: config_home.join("xdg-desktop-portal"),
@@ -473,6 +491,7 @@ fn validate_templates(repo_root: &Path) -> Result<()> {
         "data/kylver-portals.conf",
         "data/pam/kylver-lock",
         NVIDIA_PROFILE_SRC,
+        SYSTEMD_PRESET_SRC,
     ]
     .into_iter()
     .chain(LICENSE_DOCS)
@@ -539,6 +558,7 @@ fn run_component_install(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'
         repo_root: &resolved.repo_root,
         source_bin_dir: &resolved.source_bin_dir,
         layout: &resolved.layout,
+        env_paths: ctx.env_paths,
     };
     if resolved.args.dry_run {
         return components::install_selected_dry_run(&plan, ctx.stdout);
@@ -560,7 +580,7 @@ fn install_full_dry_run(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_
     dry_run::assets(&resolved.repo_root, &resolved.layout, ctx.stdout)?;
     dry_run::services(&resolved.repo_root, &resolved.layout, ctx.stdout)?;
     if resolved.layout.is_local {
-        dry_run::local_services(resolved.args.enable_systemd, ctx.stdout)?;
+        dry_run::local_services(resolved.args.enable_systemd, ctx.env_paths, ctx.stdout)?;
     }
     dry_run::complete(ctx.stdout)
 }
@@ -588,6 +608,7 @@ fn install_full(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Re
     install_licenses(&resolved.repo_root, &resolved.layout.license_dir)?;
     install_desktop_entries(&resolved.repo_root, &resolved.layout, ctx)?;
     install_services(&resolved.repo_root, &resolved.layout, ctx)?;
+    install_systemd_preset(&resolved.repo_root, &resolved.layout, ctx)?;
     install_portal_config(&resolved.repo_root, &resolved.layout, ctx)?;
     install_nvidia_profile(&resolved.repo_root, &resolved.layout, ctx)?;
     install_pam_policy(&resolved.repo_root, &resolved.layout, ctx)?;
@@ -731,6 +752,26 @@ fn install_services(
     Ok(())
 }
 
+fn install_systemd_preset(
+    repo_root: &Path,
+    layout: &InstallLayout,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    let Some(preset_path) = &layout.systemd_user_preset_path else {
+        return Ok(());
+    };
+    let preset_src = repo_root.join(SYSTEMD_PRESET_SRC);
+    let preset_bytes =
+        fs::read(&preset_src).with_context(|| format!("read {}", preset_src.display()))?;
+    writeln!(
+        ctx.stdout,
+        "Installing systemd user preset {}",
+        preset_path.display()
+    )?;
+    atomic_write_file(preset_path, &preset_bytes, MODE_DATA_FILE)?;
+    Ok(())
+}
+
 fn install_portal_config(
     repo_root: &Path,
     layout: &InstallLayout,
@@ -807,17 +848,59 @@ fn reload_units(ctx: &mut TaskContext<'_>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn unit_state_if_disabled_or_masked(outcome: &CommandOutcome) -> Option<&str> {
+    let state = outcome.stdout.trim();
+    matches!(state, "disabled" | "masked" | "masked-runtime").then_some(state)
+}
+
+fn should_enable_shell_unit(ctx: &mut TaskContext<'_>) -> Result<Option<String>> {
+    if let (false, Some(reason)) = ctx.env_paths.shell_enabled() {
+        return Ok(Some(format!("disabled via {reason}")));
+    }
+    let shell_state = ctx
+        .systemctl
+        .run_user(&["is-enabled", "kylver-shell.service"])?;
+    match unit_state_if_disabled_or_masked(&shell_state) {
+        Some(state @ ("masked" | "masked-runtime")) => {
+            Ok(Some(format!("kylver-shell.service is {state}")))
+        }
+        Some("disabled") => {
+            let compositor_state = ctx.systemctl.run_user(&["is-enabled", "kylver.service"])?;
+            if compositor_state.success
+                && matches!(
+                    compositor_state.stdout.trim(),
+                    "enabled" | "enabled-runtime"
+                )
+            {
+                Ok(Some("kylver-shell.service is disabled".to_owned()))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 fn configure_local_services(enable_systemd: bool, ctx: &mut TaskContext<'_>) -> Result<()> {
     reload_units(ctx)?;
     if !enable_systemd {
         return Ok(());
     }
-    let enable = ctx
-        .systemctl
-        .run_user(&["enable", "kylver.service", "kylver-shell.service"])?;
+    let args: &[&str] = match should_enable_shell_unit(ctx)? {
+        Some(reason) => {
+            writeln!(
+                ctx.stdout,
+                "Skipping enabling kylver-shell.service ({reason})."
+            )?;
+            &["enable", "kylver.service"]
+        }
+        None => &["enable", "kylver.service", "kylver-shell.service"],
+    };
+    let enable = ctx.systemctl.run_user(args)?;
     if !enable.success {
         bail!(
-            "`systemctl --user enable kylver.service kylver-shell.service` failed: {}",
+            "`systemctl --user {}` failed: {}",
+            args.join(" "),
             enable.stderr.trim()
         );
     }
@@ -867,6 +950,7 @@ pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<
             kylver_data_dir: &kylver_data_dir,
             systemd_user_dir: &systemd_user_dir,
             dbus_services_dir: &dbus_services_dir,
+            env_paths: ctx.env_paths,
         };
         if args.dry_run {
             return components::uninstall_selected_dry_run(&selected, &paths, ctx.stdout);

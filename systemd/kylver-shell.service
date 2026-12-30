@@ -6,9 +6,11 @@ BindsTo=kylver.service
 After=kylver.service graphical-session.target
 Conflicts=mako.service dunst.service swaync.service hokum.service
 ConditionEnvironment=WAYLAND_DISPLAY
+ConditionEnvironment=!KYLVER_NO_SHELL
 
 [Service]
 Type=notify
+ExecCondition=/usr/bin/kylver-shell --check-enabled
 ExecStart=/usr/bin/kylver-shell
 Restart=on-failure
 RestartSec=1s
@@ -19,4 +21,4 @@ Environment=MALLOC_MMAP_THRESHOLD_=131072
 Environment=RUST_LOG=kylver_shell=info,kylver_shell_core=info,kylver_shell_ui=info,kylver_services=info,kylver_luau=info
 
 [Install]
-WantedBy=kylver-session.target
+WantedBy=kylver-session.target kylver.service
