@@ -28,6 +28,7 @@ use super::{
     StageBSceneHost,
     backdrop::panel_needs_backdrop,
     cursor::scale_to_scale_120,
+    hdr_helpers::compute_scene_hdr_peak_nits_for_output,
     hdr_resolve::{OutputHdrFrameState, compute_scene_hdr_peak_nits},
     output_viewport::OutputSceneViewport,
     output_wallpapers::WallpaperDrawLayer,
@@ -269,6 +270,7 @@ impl StageBSceneHost {
         output_id_raw: u32,
         panel_specs: &[PanelDrawSpec],
         ordered_windows: &[OrderedVisibleWindow],
+        has_layer_underlay: bool,
         options: StageBRenderOptions,
     ) {
         if options.only_window.is_some() {
@@ -280,6 +282,7 @@ impl StageBSceneHost {
             output_id_raw,
             panel_specs,
             ordered_windows,
+            has_layer_underlay,
         );
         let offscreen_output_id =
             output_id_raw | super::render_backdrop::OFFSCREEN_BACKDROP_OUTPUT_BIT;
@@ -479,10 +482,14 @@ impl StageBSceneHost {
                 options,
             ),
         );
+        let has_layer_underlay = state
+            .layer_shell
+            .has_mapped_underlay_on_output(viewport.scene_output_id);
         self.prune_stale_output_backdrops(
             spec.output_id.0,
             &style.panel_specs,
             &ordered_windows,
+            has_layer_underlay,
             options,
         );
         let active_fades = self.collect_active_fades(&ordered_windows, now);
@@ -505,7 +512,11 @@ impl StageBSceneHost {
         if !hdr_ctx.uses_hdr_scene {
             return hdr_ctx.capture_sdr_white_nits;
         }
-        let mut peak = compute_scene_hdr_peak_nits(state, hdr_ctx, only_window);
+        let mut peak = if output_id == hdr_ctx.output_id {
+            compute_scene_hdr_peak_nits(state, hdr_ctx, only_window)
+        } else {
+            compute_scene_hdr_peak_nits_for_output(state, hdr_ctx, output_id, only_window)
+        };
         if only_window.is_none()
             && let Some(wp_peak) = self.wallpapers.peak_luminance_nits(output_id)
         {
@@ -759,12 +770,36 @@ fn collect_ime_icc_digests(
     }
 }
 
+fn collect_layer_icc_digests(
+    state: &KylverState,
+    output_id: kylver_core::OutputId,
+    out: &mut Vec<[u8; 32]>,
+) {
+    if state.core.is_locked() {
+        return;
+    }
+    let has_fullscreen = state.core.has_fullscreen_on_output(output_id);
+    for record in state.layer_shell.mapped_surfaces_for_output(output_id) {
+        if !record.is_visible(has_fullscreen) || !record.wl_surface.alive() {
+            continue;
+        }
+        collect_surface_tree_icc_digests(&record.wl_surface, out);
+        for (popup, _) in PopupManager::popups_for_surface(&record.wl_surface) {
+            let popup_wl = popup.wl_surface();
+            if popup_wl.alive() {
+                collect_surface_tree_icc_digests(popup_wl, out);
+            }
+        }
+    }
+}
+
 fn collect_auxiliary_icc_digests(
     state: &KylverState,
     query: VisibleIccQuery<'_>,
     out: &mut Vec<[u8; 32]>,
 ) {
     if query.only_window.is_none() {
+        collect_layer_icc_digests(state, query.output_id, out);
         collect_or_icc_digests(state, query, out);
         collect_ime_icc_digests(state, query, out);
         if let Some(ref dnd_icon) = state.dnd_icon
@@ -910,6 +945,7 @@ fn fill_active_backdrop_keys(
     output_id_raw: u32,
     panel_specs: &[PanelDrawSpec],
     ordered_windows: &[OrderedVisibleWindow],
+    has_layer_underlay: bool,
 ) {
     active_keys.clear();
     active_keys.extend(panel_specs.iter().flat_map(|p| {
@@ -922,7 +958,7 @@ fn fill_active_backdrop_keys(
             })
     }));
     for win in ordered_windows {
-        if win.floating
+        if super::layer_surfaces::uses_tier2_window_backdrop(win.floating, has_layer_underlay)
             && !win.in_overview
             && win.transparency.blur_enabled
             && win.transparency.blur_px > 0
@@ -933,5 +969,46 @@ fn fill_active_backdrop_keys(
                 0,
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod layer_shell_backdrop_tests {
+    use super::*;
+    use kylver_core::{Rect, Size, WindowPose};
+
+    #[test]
+    fn fill_active_backdrop_keys_routes_tiled_blurred_window_when_underlay_mapped() {
+        let win = OrderedVisibleWindow {
+            id: WindowId(11),
+            pose: WindowPose {
+                rect: Rect::new(0.0, 0.0, 800.0, 600.0),
+                ..WindowPose::default()
+            },
+            committed_size: Size::new(800, 600),
+            floating: false,
+            fullscreen: false,
+            in_overview: false,
+            outgoing: false,
+            transparency: kylver_core::rules::EffectiveWindowTransparency {
+                ruled: true,
+                opacity_multiplier: 0.8,
+                blur_enabled: true,
+                blur_px: 12,
+                native_source: kylver_core::rules::NativeTransparencySource::None,
+                fullscreen_exempted: false,
+            },
+        };
+        let mut keys = HashSet::new();
+        fill_active_backdrop_keys(&mut keys, 1, &[], std::slice::from_ref(&win), false);
+        assert!(keys.is_empty());
+
+        fill_active_backdrop_keys(&mut keys, 1, &[], std::slice::from_ref(&win), true);
+        let expected = BackdropCacheKey::with_region(
+            1,
+            super::super::types::window_backdrop_panel_id(WindowId(11)),
+            0,
+        );
+        assert!(keys.contains(&expected));
     }
 }

@@ -630,6 +630,8 @@ pub enum DamageElementKey {
     OverrideRedirectSurface(u64),
     ImePopupSurface(u64),
     ShellPanel(u64),
+    LayerSurface { layer_id: u64, surface_hash: u64 },
+    LayerPopupSurface(u64),
     DndIconSurface(u64),
     ClientCursorSurface(u64),
     SoftwareCursor,

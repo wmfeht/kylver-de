@@ -154,6 +154,14 @@ pub(super) fn evaluate_drm_multi_plane_scanout_with_tap(
     let mut promotable_overlays = Vec::new();
     push_global_scanout_blockers(&input, &mut blockers);
     collect_panel_blockers_and_promotions(&input, &mut blockers, &mut promotable_overlays);
+    let has_fullscreen = input.state.core.has_fullscreen_on_output(input.output_id);
+    crate::backend::scene::layer_surfaces::push_layer_surface_blockers(
+        input.state,
+        input.output_id,
+        has_fullscreen,
+        input.caps,
+        &mut blockers,
+    );
     push_override_redirect_blockers(&input, &mut blockers);
     push_ime_popup_blockers(&input, &mut blockers);
     push_cursor_and_bell_blockers(&input, &mut blockers);
@@ -781,4 +789,98 @@ fn surface_has_subsurfaces(root: &WlSurface) -> bool {
         |_, _, ()| !found.get(),
     );
     found.get()
+}
+
+#[cfg(test)]
+mod layer_shell_tests {
+    use crate::backend::scene::layer_surfaces::{
+        push_layer_surface_blockers,
+        test_helpers::{TestLayerClient, make_state},
+    };
+    use kylver_core::{Action, Rect, Size};
+    use kylver_gpu::{OutputScanoutCaps, OutputTransform};
+
+    fn test_caps(w: u32, h: u32) -> OutputScanoutCaps {
+        OutputScanoutCaps {
+            output_size: Size::new(w as i32, h as i32),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            primary_plane_formats: Vec::new(),
+            supports_explicit_sync: false,
+            has_hardware_cursor: true,
+            has_ctm_color_override: false,
+            supports_async_flip: false,
+            tearing_policy: kylver_gpu::TearingPolicy::Off,
+            hdr_enabled: false,
+            output_transfer: kylver_gpu::ScanoutTransfer::Sdr,
+            output_primaries: kylver_gpu::ScanoutPrimaries::Rec709,
+            has_output_hdr_shader_override: false,
+            disallow_overlays_for_capture_tap: false,
+        }
+    }
+
+    #[test]
+    fn push_layer_surface_blockers_respects_layer_fullscreen_subsurfaces_and_popups() {
+        let (mut display, mut state) = make_state(Size::new(1280, 720));
+        let out_id = state.core.focused_output();
+        let caps = test_caps(1280, 720);
+        let mut client = TestLayerClient::connect(&mut display, &mut state);
+
+        let (_, _, bg_id) =
+            client.create_mapped_layer(&mut display, &mut state, 0, "bg", (1280, 720), 0);
+        let (_, _, bot_id) =
+            client.create_mapped_layer(&mut display, &mut state, 1, "bot", (300, 200), 0);
+        let mut blockers = Vec::new();
+        push_layer_surface_blockers(&state, out_id, false, &caps, &mut blockers);
+        assert!(blockers.is_empty());
+        let _ = (bg_id, bot_id);
+
+        let (top_wl, top_ls_id, top_rec_id) =
+            client.create_mapped_layer(&mut display, &mut state, 2, "top", (200, 40), 0);
+        let _ = client.add_subsurface(&mut display, &mut state, &top_wl, (220, 0), (60, 50));
+        let top_geo = state.layer_shell.record(top_rec_id).expect("top").geometry;
+
+        blockers.clear();
+        push_layer_surface_blockers(&state, out_id, false, &caps, &mut blockers);
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(
+            blockers[0].rect,
+            Rect::new(top_geo.x as f32, top_geo.y as f32, 280.0, 50.0)
+        );
+
+        let _ = client.add_layer_popup(
+            &mut display,
+            &mut state,
+            &top_ls_id,
+            (0, 0, 100, 40),
+            (120, 80),
+            (10, 5),
+        );
+        blockers.clear();
+        push_layer_surface_blockers(&state, out_id, false, &caps, &mut blockers);
+        assert_eq!(blockers.len(), 2);
+
+        blockers.clear();
+        push_layer_surface_blockers(&state, out_id, true, &caps, &mut blockers);
+        assert!(blockers.is_empty());
+
+        let (_, ov_ls_id, _) =
+            client.create_mapped_layer(&mut display, &mut state, 3, "ov", (100, 30), 0);
+        let _ = client.add_layer_popup(
+            &mut display,
+            &mut state,
+            &ov_ls_id,
+            (0, 0, 50, 30),
+            (90, 60),
+            (0, 0),
+        );
+        blockers.clear();
+        push_layer_surface_blockers(&state, out_id, true, &caps, &mut blockers);
+        assert_eq!(blockers.len(), 2);
+
+        state.dispatch(Action::LockSession);
+        blockers.clear();
+        push_layer_surface_blockers(&state, out_id, true, &caps, &mut blockers);
+        assert!(blockers.is_empty());
+    }
 }
