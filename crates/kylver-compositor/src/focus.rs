@@ -35,6 +35,7 @@ use crate::state::KylverState;
 pub enum FocusTarget {
     Wayland(WlSurface),
     ShellPanel(WlSurface),
+    LayerSurface(WlSurface),
     LockSurface(WlSurface),
     X11(X11Surface),
 }
@@ -60,7 +61,10 @@ impl From<X11Surface> for FocusTarget {
 impl IsAlive for FocusTarget {
     fn alive(&self) -> bool {
         match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => s.alive(),
+            Self::Wayland(s)
+            | Self::ShellPanel(s)
+            | Self::LayerSurface(s)
+            | Self::LockSurface(s) => s.alive(),
             Self::X11(x) => x.alive(),
         }
     }
@@ -69,16 +73,20 @@ impl IsAlive for FocusTarget {
 impl WaylandFocus for FocusTarget {
     fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
         match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => Some(Cow::Borrowed(s)),
+            Self::Wayland(s)
+            | Self::ShellPanel(s)
+            | Self::LayerSurface(s)
+            | Self::LockSurface(s) => Some(Cow::Borrowed(s)),
             Self::X11(x) => x.wl_surface().map(Cow::Owned),
         }
     }
 
     fn same_client_as(&self, object_id: &ObjectId) -> bool {
         match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
-                s.same_client_as(object_id)
-            }
+            Self::Wayland(s)
+            | Self::ShellPanel(s)
+            | Self::LayerSurface(s)
+            | Self::LockSurface(s) => s.same_client_as(object_id),
             Self::X11(x) => x.wl_surface().is_some_and(|s| s.same_client_as(object_id)),
         }
     }
@@ -100,7 +108,10 @@ impl SeatInput<'_> {
         x11: impl FnOnce(&X11Surface, &Seat<KylverState>, &mut KylverState, E),
     ) {
         match self.target {
-            FocusTarget::Wayland(s) | FocusTarget::ShellPanel(s) | FocusTarget::LockSurface(s) => {
+            FocusTarget::Wayland(s)
+            | FocusTarget::ShellPanel(s)
+            | FocusTarget::LayerSurface(s)
+            | FocusTarget::LockSurface(s) => {
                 native(s, self.seat, self.data, event);
             }
             FocusTarget::X11(x) => x11(x, self.seat, self.data, event),
@@ -241,7 +252,7 @@ impl KeyboardTarget<KylverState> for FocusTarget {
     ) {
         data.ime.client_keys.reset(&keys);
         match self {
-            Self::Wayland(s) | Self::ShellPanel(s) => {
+            Self::Wayland(s) | Self::ShellPanel(s) | Self::LayerSurface(s) => {
                 KeyboardTarget::enter(s, seat, data, keys, serial);
             }
             Self::LockSurface(s) => {
@@ -267,7 +278,7 @@ impl KeyboardTarget<KylverState> for FocusTarget {
     fn leave(&self, seat: &Seat<KylverState>, data: &mut KylverState, serial: Serial) {
         data.ime.client_keys.reset(&[]);
         match self {
-            Self::Wayland(s) | Self::ShellPanel(s) => {
+            Self::Wayland(s) | Self::ShellPanel(s) | Self::LayerSurface(s) => {
                 KeyboardTarget::leave(s, seat, data, serial);
             }
             Self::LockSurface(s) => {
@@ -363,7 +374,10 @@ impl PointerTarget<KylverState> for FocusTarget {
 
     fn frame(&self, seat: &Seat<KylverState>, data: &mut KylverState) {
         match self {
-            Self::Wayland(s) | Self::ShellPanel(s) | Self::LockSurface(s) => {
+            Self::Wayland(s)
+            | Self::ShellPanel(s)
+            | Self::LayerSurface(s)
+            | Self::LockSurface(s) => {
                 PointerTarget::frame(s, seat, data);
             }
             Self::X11(x) => PointerTarget::frame(x, seat, data),

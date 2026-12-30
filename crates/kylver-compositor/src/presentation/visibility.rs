@@ -96,9 +96,25 @@ impl PendingPresentationFeedbacks {
         }
     }
 
+    fn take_layer_surfaces(&mut self, state: &KylverState, output: Option<OutputId>) {
+        for record in state.layer_shell.all_mapped_records() {
+            if output.is_some_and(|id| record.output_id != id) {
+                continue;
+            }
+            if !record.is_visible(state.core.has_fullscreen_on_output(record.output_id)) {
+                continue;
+            }
+            self.take_from_surface(&record.wl_surface);
+            for (popup, _loc) in PopupManager::popups_for_surface(&record.wl_surface) {
+                self.take_from_surface(popup.wl_surface());
+            }
+        }
+    }
+
     pub(super) fn take_output_shell(&mut self, state: &KylverState, output_id: OutputId) {
         let focused_output = state.core.focused_output();
         self.take_panels(state, Some((output_id, focused_output)));
+        self.take_layer_surfaces(state, Some(output_id));
 
         for rune_rec in state.rune_surfaces.surfaces() {
             let visible_on_output = match state.surface_to_window.get(&rune_rec.surface_id) {
@@ -117,6 +133,7 @@ impl PendingPresentationFeedbacks {
 
     pub(super) fn take_visible_shell(&mut self, state: &KylverState) {
         self.take_panels(state, None);
+        self.take_layer_surfaces(state, None);
 
         for rune_rec in state.rune_surfaces.surfaces() {
             let visible = match state.surface_to_window.get(&rune_rec.surface_id) {

@@ -129,7 +129,7 @@ impl KylverState {
             }
         }
         self.sync_output_management();
-        self.sync_shell_exclusive_zone();
+        self.sync_output_exclusive_insets();
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
         if self.core.is_locked() {
@@ -164,6 +164,7 @@ impl KylverState {
         self.dispatch(Action::OutputRemoved { id });
 
         let closed_panels = self.shell.close_panels_for_output(id);
+        let closed_layers = self.close_layer_surfaces_for_output(id);
         self.close_hdr_popover_if_pinned_to(id);
         let new_focused = self.core.focused_output();
         self.reanchor_unpinned_panels_to(new_focused);
@@ -174,9 +175,9 @@ impl KylverState {
         self.sync_output_management();
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
-        self.sync_shell_exclusive_zone();
-        if !closed_panels.is_empty() {
-            self.sync_shell_keyboard_focus();
+        self.sync_output_exclusive_insets();
+        if !closed_panels.is_empty() || closed_layers {
+            self.sync_overlay_keyboard_focus();
         }
         self.session_lock.handle_output_removed(id);
         if self.core.is_locked() {
@@ -291,10 +292,11 @@ impl KylverState {
         }
         if !reconf.is_independent {
             let _ = self.shell.close_panels_for_output(id);
+            let _ = self.close_layer_surfaces_for_output(id);
             self.close_hdr_popover_if_pinned_to(id);
             let new_focused = self.core.focused_output();
             self.reanchor_unpinned_panels_to(new_focused);
-            self.sync_shell_keyboard_focus();
+            self.sync_overlay_keyboard_focus();
             return;
         }
         let include_unpinned = id == self.core.focused_output();
@@ -306,6 +308,7 @@ impl KylverState {
             &reconf.summary.name,
             include_unpinned,
         );
+        self.sync_layer_output_memberships_for_output(id);
     }
 
     fn reposition_pointer_after_reconfigure(&mut self, id: OutputId, is_independent: bool) {
@@ -334,7 +337,7 @@ impl KylverState {
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
         self.sync_x11_hidden_states();
-        self.sync_shell_exclusive_zone();
+        self.sync_output_exclusive_insets();
         if self.core.is_locked() {
             if !was_enabled && reconf.enabled {
                 self.on_output_added_for_session_lock(id);

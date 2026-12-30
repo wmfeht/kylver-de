@@ -52,6 +52,14 @@ impl KylverState {
                         .is_some_and(ManagedOutput::is_independent)
                 });
         }
+        if let Some(record) = self.layer_shell.record_for_surface(&root.id()) {
+            let independent = self
+                .outputs
+                .get(record.output_id)
+                .is_some_and(ManagedOutput::is_independent);
+            return independent
+                && record.is_visible(self.core.has_fullscreen_on_output(record.output_id));
+        }
         if self.is_excluded_non_roleless_surface(root) {
             return false;
         }

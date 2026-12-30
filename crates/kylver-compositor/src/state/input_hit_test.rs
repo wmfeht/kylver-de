@@ -101,7 +101,9 @@ impl KylverState {
         let wl = match target {
             FocusTarget::Wayland(s) => s.clone(),
             FocusTarget::X11(x) => x.wl_surface()?,
-            FocusTarget::ShellPanel(_) | FocusTarget::LockSurface(_) => return None,
+            FocusTarget::ShellPanel(_)
+            | FocusTarget::LayerSurface(_)
+            | FocusTarget::LockSurface(_) => return None,
         };
         let (root, sub_offset) = subsurface_root_and_offset(&wl)?;
         let &win_id = self.surface_to_window.get(&root.id())?;

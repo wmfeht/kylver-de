@@ -60,9 +60,11 @@ fn text_input_target(locked: bool, focused: Option<&FocusTarget>) -> Option<WlSu
         None
     } else {
         match focused {
-            Some(FocusTarget::Wayland(surface) | FocusTarget::ShellPanel(surface)) => {
-                Some(surface.clone())
-            }
+            Some(
+                FocusTarget::Wayland(surface)
+                | FocusTarget::ShellPanel(surface)
+                | FocusTarget::LayerSurface(surface),
+            ) => Some(surface.clone()),
             Some(FocusTarget::X11(_) | FocusTarget::LockSurface(_)) | None => None,
         }
     }

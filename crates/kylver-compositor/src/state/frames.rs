@@ -88,6 +88,21 @@ fn send_window_tree_frame_callbacks(window: &ManagedWindow, time_ms: u32) {
     }
 }
 
+fn layer_tree_has_frame_callbacks(surface: &WlSurface) -> bool {
+    if surface_tree_has_frame_callbacks(surface) {
+        return true;
+    }
+    PopupManager::popups_for_surface(surface)
+        .any(|(popup, _)| surface_tree_has_frame_callbacks(popup.wl_surface()))
+}
+
+fn send_layer_tree_frame_callbacks(surface: &WlSurface, time_ms: u32) {
+    send_frames_surface_tree(surface, time_ms);
+    for (popup, _) in PopupManager::popups_for_surface(surface) {
+        send_frames_surface_tree(popup.wl_surface(), time_ms);
+    }
+}
+
 impl KylverState {
     #[must_use]
     pub fn elapsed_ms(&self) -> u32 {
@@ -170,6 +185,13 @@ impl KylverState {
         if or_pending {
             return true;
         }
+        let layer_pending = self.layer_shell.all_mapped_records().any(|record| {
+            record.is_visible(self.core.has_fullscreen_on_output(record.output_id))
+                && layer_tree_has_frame_callbacks(&record.wl_surface)
+        });
+        if layer_pending {
+            return true;
+        }
         if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status
             && surface_tree_has_frame_callbacks(cursor_surface)
         {
@@ -229,6 +251,11 @@ impl KylverState {
             .filter_map(smithay::xwayland::X11Surface::wl_surface)
         {
             send_frames_surface_tree(&wl, time_ms);
+        }
+        for record in self.layer_shell.all_mapped_records() {
+            if record.is_visible(self.core.has_fullscreen_on_output(record.output_id)) {
+                send_layer_tree_frame_callbacks(&record.wl_surface, time_ms);
+            }
         }
         if let CursorImageStatus::Surface(ref cursor_surface) = self.cursor_status {
             send_frames_surface_tree(cursor_surface, time_ms);

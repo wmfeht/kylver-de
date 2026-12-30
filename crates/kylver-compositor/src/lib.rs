@@ -21,6 +21,7 @@ pub mod ime;
 pub mod input_config;
 pub mod ipc;
 pub mod keyring;
+pub mod layer_shell;
 pub mod locker_supervisor;
 pub mod logind;
 pub mod monitors;

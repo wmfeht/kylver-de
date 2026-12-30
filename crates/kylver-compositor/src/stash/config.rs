@@ -140,6 +140,7 @@ impl StashConfig {
 pub struct OverviewConfig {
     pub cell_size: f32,
     pub max_ghost_cards: usize,
+    pub show_top_chrome: bool,
 }
 
 impl Default for OverviewConfig {
@@ -147,6 +148,7 @@ impl Default for OverviewConfig {
         Self {
             cell_size: DEFAULT_OVERVIEW_CELL_SIZE,
             max_ghost_cards: DEFAULT_MAX_GHOST_CARDS,
+            show_top_chrome: true,
         }
     }
 }
@@ -162,6 +164,7 @@ struct OverviewConfigEnvelope {
 struct PartialOverviewConfig {
     cell_size: Option<f32>,
     max_ghost_cards: Option<usize>,
+    show_top_chrome: Option<bool>,
 }
 
 impl PartialOverviewConfig {
@@ -175,6 +178,9 @@ impl PartialOverviewConfig {
         }
         if let Some(v) = self.max_ghost_cards {
             cfg.max_ghost_cards = v.min(MAX_GHOST_CARDS_HARD_CAP);
+        }
+        if let Some(v) = self.show_top_chrome {
+            cfg.show_top_chrome = v;
         }
     }
 }
@@ -190,6 +196,7 @@ impl OverviewConfig {
                 DEFAULT_OVERVIEW_CELL_SIZE
             },
             max_ghost_cards: self.max_ghost_cards.min(MAX_GHOST_CARDS_HARD_CAP),
+            show_top_chrome: self.show_top_chrome,
         }
     }
 

@@ -374,7 +374,9 @@ impl KylverState {
                     .map(|window| managed_window_metadata(window).0)
                     .unwrap_or_default()
             }
-            FocusTarget::ShellPanel(_) | FocusTarget::LockSurface(_) => String::new(),
+            FocusTarget::ShellPanel(_)
+            | FocusTarget::LayerSurface(_)
+            | FocusTarget::LockSurface(_) => String::new(),
         }
     }
 
