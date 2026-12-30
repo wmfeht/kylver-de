@@ -516,6 +516,16 @@ settings_host! {
             id: &str,
         ) -> Result<RuleMutationOutcome, String>;
     }
+
+    updates {
+        fn update_snapshot(&self) -> kylver_tokens::UpdateSnapshot;
+        fn check_for_updates(&self, force: bool) -> kylver_tokens::UpdateSnapshot;
+        fn skip_update_version(&self, tag: &str) -> kylver_tokens::UpdateSnapshot;
+        fn clear_skipped_update(&self) -> kylver_tokens::UpdateSnapshot;
+        fn launch_update_command(&self, command: &str) -> Result<String, String>;
+        fn restart_shell_service(&self) -> Result<(), String>;
+        fn open_release_url(&self, url: &str) -> Result<(), String>;
+    }
 }
 
 // Keep input validation identical across backends, before any IPC or state mutation.

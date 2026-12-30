@@ -44,6 +44,7 @@ pub(super) mod rules;
 pub(super) mod shell;
 pub(super) mod sync;
 pub(super) mod themes;
+pub(super) mod updates;
 
 pub struct LiveSettingsHost {
     theme_store: ThemeStore,
@@ -55,6 +56,7 @@ pub struct LiveSettingsHost {
     isolated_paths: bool,
     sync_service: SyncService,
     sync_config_path: Option<PathBuf>,
+    update_service: kylver_services::UpdateService,
     cached_bar_hidden: Mutex<bool>,
     cached_launcher_diagnostics: Mutex<kylver_services::LauncherProviderDiagnostics>,
     cached_stay_awake: Mutex<bool>,
@@ -84,6 +86,8 @@ impl LiveSettingsHost {
             .sync_config
             .clone()
             .or_else(|| sync_config_path_with_env(&xdg));
+        let initial_updates = kylver_services::ShellConfig::load_default().updates;
+        let update_service = kylver_services::UpdateService::new(initial_updates, &xdg, None);
         let sync_service = SyncService::new(xdg, sync_dirs);
         let socket_path = compositor_socket_path();
         let brightness_dispatcher =
@@ -99,6 +103,7 @@ impl LiveSettingsHost {
             isolated_paths: false,
             sync_service,
             sync_config_path,
+            update_service,
             cached_bar_hidden: Mutex::new(false),
             cached_launcher_diagnostics: Mutex::new(
                 kylver_services::LauncherProviderDiagnostics::default(),
@@ -131,6 +136,15 @@ impl LiveSettingsHost {
         });
 
         let sync_service = isolated_sync_service(&service_paths, &sync_config_path);
+        let update_service = match service_paths.shell_config.as_deref().and_then(Path::parent) {
+            Some(isolated_root) => kylver_services::UpdateService::offline(
+                kylver_tokens::UpdatesConfig::default(),
+                isolated_root,
+            ),
+            None => kylver_services::UpdateService::offline_ephemeral(
+                kylver_tokens::UpdatesConfig::default(),
+            ),
+        };
         let brightness_dispatcher = displays::make_brightness_dispatcher(socket_path.clone(), true);
         let audio_volume_dispatcher = audio::make_audio_volume_dispatcher(socket_path.clone());
         Self {
@@ -143,6 +157,7 @@ impl LiveSettingsHost {
             isolated_paths: true,
             sync_service,
             sync_config_path,
+            update_service,
             cached_bar_hidden: Mutex::new(false),
             cached_launcher_diagnostics: Mutex::new(
                 kylver_services::LauncherProviderDiagnostics::default(),

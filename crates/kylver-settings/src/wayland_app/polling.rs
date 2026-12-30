@@ -153,10 +153,12 @@ pub(crate) fn should_poll_hdr_revert(
 }
 
 fn diagnostics_poll_interval(state: &crate::state::SettingsState) -> Option<Duration> {
-    if state.has_pending_diagnostics_run() {
+    if state.has_pending_diagnostics_run() || state.is_checking_for_updates() {
         return Some(Duration::from_millis(100));
     }
-    if state.page == SettingsPage::System && state.is_system_diagnostics_report_copied() {
+    if (state.page == SettingsPage::System && state.is_system_diagnostics_report_copied())
+        || (state.page == SettingsPage::Updates && state.is_update_command_copied())
+    {
         return Some(Duration::from_millis(250));
     }
     None

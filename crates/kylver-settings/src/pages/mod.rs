@@ -18,5 +18,6 @@ pub mod power_lock;
 pub mod startup;
 pub mod system;
 mod tone;
+pub mod updates;
 pub mod window_styles;
 pub mod windows;
