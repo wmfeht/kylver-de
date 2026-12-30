@@ -70,14 +70,12 @@ impl KylverState {
         self.core.is_overview_active()
             || self.pointer.is_grabbed()
             || self.core.active_grab().is_some()
-            || self.shell.exclusive_keyboard_surface().is_some()
+            || self.has_exclusive_keyboard_overlay()
     }
 
     pub(super) fn sync_keyboard_focus_to_focused_window(&mut self, serial: Serial) {
         let expected = self.focused_window_target();
-        if self.shell.exclusive_keyboard_surface().is_none()
-            && self.keyboard.current_focus() != expected
-        {
+        if !self.has_exclusive_keyboard_overlay() && self.keyboard.current_focus() != expected {
             let keyboard = self.keyboard.clone();
             keyboard.set_focus(self, expected, serial);
         }

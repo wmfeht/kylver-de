@@ -26,7 +26,7 @@ impl KylverState {
         }
         self.dnd_icon = None;
 
-        // 2. Dismiss all active `xdg_popup`s and unset pointer/keyboard grabs.
+        // 2. Dismiss all active toplevel and layer-shell `xdg_popup`s and unset seat grabs.
         let toplevel_surfaces: Vec<WlSurface> = self
             .windows
             .values()
@@ -43,6 +43,7 @@ impl KylverState {
                 let _ = PopupManager::dismiss_popup(root, &popup);
             }
         }
+        self.dismiss_all_layer_popups();
         self.popups.cleanup();
 
         let keyboard = self.keyboard.clone();

@@ -56,7 +56,7 @@ pub(super) fn inspect_cursor_surface_spec(
 fn has_global_pointer_obstruction(state: &KylverState) -> bool {
     state.core.is_overview_active()
         || state.has_active_pointer_constraint()
-        || state.shell.exclusive_keyboard_surface().is_some()
+        || state.has_exclusive_keyboard_overlay()
 }
 
 pub(super) fn pointer_obstructed_above_windows(state: &KylverState) -> bool {

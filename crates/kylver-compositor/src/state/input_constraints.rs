@@ -193,6 +193,26 @@ impl KylverState {
                     .into(),
             ));
         }
+        if let Some(record) = self.layer_shell.record_for_surface(&surface.id()) {
+            let (out_x, out_y) = self
+                .core
+                .output(record.output_id)
+                .map_or((0.0, 0.0), |out| {
+                    (f64::from(out.logical_rect.x), f64::from(out.logical_rect.y))
+                });
+            return Some(Rectangle::new(
+                (
+                    out_x + f64::from(record.geometry.x),
+                    out_y + f64::from(record.geometry.y),
+                )
+                    .into(),
+                (
+                    f64::from(record.geometry.width.max(1)),
+                    f64::from(record.geometry.height.max(1)),
+                )
+                    .into(),
+            ));
+        }
         let panel = self.shell.panel_for_surface(surface)?;
         let (out_x, out_y) = self.panel_output(panel).map_or((0.0, 0.0), |out| {
             (f64::from(out.logical_rect.x), f64::from(out.logical_rect.y))
@@ -238,13 +258,35 @@ impl KylverState {
         });
     }
 
+    fn exclusive_allows_surface(&self, surface: Option<&WlSurface>) -> bool {
+        let Some(exclusive) = self.exclusive_keyboard_target() else {
+            return true;
+        };
+        let Some(surface) = surface else {
+            return false;
+        };
+        let Some(exclusive_wl) = exclusive.wl_surface() else {
+            return false;
+        };
+        let root_id = self
+            .resolve_surface_root(surface)
+            .map_or_else(|| surface.id(), |root| root.id());
+        exclusive_wl.id() == root_id
+    }
+
     #[must_use]
-    pub(super) fn can_activate_pointer_constraint(&self) -> bool {
+    pub(super) fn can_activate_pointer_constraint_for(&self, surface: Option<&WlSurface>) -> bool {
         !self.core.is_locked()
             && !self.core.is_overview_active()
-            && self.shell.exclusive_keyboard_surface().is_none()
+            && self.exclusive_allows_surface(surface)
             && !self.pointer.is_grabbed()
             && self.core.active_grab().is_none()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn can_activate_pointer_constraint(&self) -> bool {
+        self.can_activate_pointer_constraint_for(None)
     }
 
     pub(super) fn try_activate_pointer_constraint(
@@ -252,12 +294,12 @@ impl KylverState {
         target: &FocusTarget,
         origin: Point<f64, Logical>,
     ) {
-        if !self.can_activate_pointer_constraint() {
-            return;
-        }
         let Some(wl) = target.wl_surface() else {
             return;
         };
+        if !self.can_activate_pointer_constraint_for(Some(wl.as_ref())) {
+            return;
+        }
         self.activate_surface_constraint_at_origin(&wl, &self.pointer, origin);
     }
 
@@ -313,7 +355,7 @@ impl KylverState {
 
 impl PointerConstraintsHandler for KylverState {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        if !self.can_activate_pointer_constraint() {
+        if !self.can_activate_pointer_constraint_for(Some(surface)) {
             return;
         }
         if !pointer_focus_matches_surface(pointer, surface) {

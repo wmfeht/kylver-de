@@ -360,10 +360,16 @@ impl KylverState {
         }
     }
 
-    fn focused_target_app_id(&self, target: &FocusTarget) -> String {
+    pub(super) fn focused_target_app_id(&self, target: &FocusTarget) -> String {
         match target {
             FocusTarget::X11(x11) => x11.class(),
             FocusTarget::Wayland(surface) => {
+                if self
+                    .resolve_surface_root(surface)
+                    .is_some_and(|root| self.layer_shell.contains_root(&root.id()))
+                {
+                    return String::new();
+                }
                 let (app_id, _) = wayland_toplevel_metadata(surface);
                 if !app_id.is_empty() {
                     return app_id;

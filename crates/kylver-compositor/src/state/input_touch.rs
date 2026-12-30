@@ -3,9 +3,6 @@
 use std::time::Instant;
 
 use kylver_core::{Action, CloseOverviewMode, Rect, WindowId};
-use kylver_protocol::wayland::server::kylver_shell_manager_v1::{
-    KeyboardInteractivity, PanelLayer,
-};
 use smithay::{
     backend::input::{AbsolutePositionEvent, InputBackend, TouchSlot},
     input::touch::{
@@ -17,7 +14,7 @@ use smithay::{
     wayland::seat::WaylandFocus,
 };
 
-use crate::{focus::FocusTarget, shell_protocol::panel_layer_rank};
+use crate::focus::FocusTarget;
 
 use super::{InputDeviceContext, KylverState};
 
@@ -111,28 +108,6 @@ impl KylverState {
         self.sync_keyboard_focus_to_focused_window(serial);
     }
 
-    fn focus_on_demand_shell_panel_for_contact(
-        &mut self,
-        panel_surface: &smithay::reexports::wayland_server::protocol::wl_surface::WlSurface,
-        serial: Serial,
-    ) {
-        if self.shell.exclusive_keyboard_surface().is_some() {
-            return;
-        }
-        let on_demand = self
-            .shell
-            .panel_for_surface(panel_surface)
-            .is_some_and(|p| p.keyboard_interactivity == KeyboardInteractivity::OnDemand);
-        if on_demand {
-            let keyboard = self.keyboard.clone();
-            keyboard.set_focus(
-                self,
-                Some(FocusTarget::ShellPanel(panel_surface.clone())),
-                serial,
-            );
-        }
-    }
-
     pub(super) fn focus_surface_on_direct_contact(
         &mut self,
         pos: Point<f64, Logical>,
@@ -142,10 +117,21 @@ impl KylverState {
         self.sync_pointer_output_focus(pos);
         match hit {
             Some((FocusTarget::ShellPanel(panel_surface), _, None)) => {
-                self.focus_on_demand_shell_panel_for_contact(panel_surface, serial);
+                self.focus_on_demand_panel_if_applicable(panel_surface, serial);
+            }
+            Some((FocusTarget::LayerSurface(layer_surface), _, None)) => {
+                self.handle_layer_surface_direct_contact(layer_surface, serial);
+            }
+            Some((FocusTarget::Wayland(surface), _, None))
+                if self.is_layer_rooted_wayland_surface(surface) =>
+            {
+                self.handle_layer_surface_direct_contact(surface, serial);
             }
             Some((_, _, Some(win_id))) => {
                 self.focus_managed_window_or_modal(*win_id, serial);
+            }
+            None => {
+                self.release_on_demand_overlay_focus_to_window(serial);
             }
             _ => {}
         }
@@ -248,23 +234,24 @@ impl KylverState {
 
     fn handle_overview_touch_down(&mut self, delivery: TouchDownDelivery) {
         if let Some(grab_data) = self.touch.grab_start_data() {
-            if let Some((target @ FocusTarget::ShellPanel(_), origin)) = grab_data.focus {
-                self.deliver_touch_down_to_target(target, origin, delivery);
+            match grab_data.focus {
+                Some((
+                    target @ (FocusTarget::ShellPanel(_) | FocusTarget::LayerSurface(_)),
+                    origin,
+                )) => {
+                    self.deliver_touch_down_to_target(target, origin, delivery);
+                }
+                Some((target @ FocusTarget::Wayland(_), origin)) if matches!(&target, FocusTarget::Wayland(surf) if self.is_layer_rooted_wayland_surface(surf)) =>
+                {
+                    self.deliver_touch_down_to_target(target, origin, delivery);
+                }
+                _ => {}
             }
             return;
         }
-        let panel_hit = self.shell_panel_under_point_in_layers(
-            delivery.pos,
-            panel_layer_rank(PanelLayer::Bar),
-            panel_layer_rank(PanelLayer::Overlay),
-        );
-        if let Some((FocusTarget::ShellPanel(panel_surface), origin)) = panel_hit {
-            self.focus_on_demand_shell_panel_for_contact(&panel_surface, delivery.serial);
-            self.deliver_touch_down_to_target(
-                FocusTarget::ShellPanel(panel_surface),
-                origin,
-                delivery,
-            );
+        if let Some((target, origin)) = self.overview_chrome_under_point(delivery.pos) {
+            self.handle_overview_chrome_contact(&target, delivery.serial);
+            self.deliver_touch_down_to_target(target, origin, delivery);
             return;
         }
         let pt = (delivery.pos.x as f32, delivery.pos.y as f32).into();
@@ -319,6 +306,7 @@ impl KylverState {
             return;
         }
         let Some((target, origin, hit_window)) = hit else {
+            self.release_on_demand_overlay_focus_to_window(delivery.serial);
             return;
         };
         let hit_ref = (target.clone(), origin, hit_window);
