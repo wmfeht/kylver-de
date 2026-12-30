@@ -50,10 +50,76 @@ const OPTIONAL: BinaryGroup = BinaryGroup {
 };
 
 pub(super) fn check_binaries(ctx: &DoctorContext) -> Vec<DoctorCheck> {
+    let shell_binary_optional =
+        !ctx.shell_process_config.enabled && !ctx.lock_process_config.builtin_locker;
     vec![
-        check_group(&REQUIRED, &ctx.path_dirs),
+        check_required_binaries(&ctx.path_dirs, shell_binary_optional),
         check_group(&OPTIONAL, &ctx.path_dirs),
     ]
+}
+
+fn check_required_binaries(path_dirs: &[PathBuf], shell_binary_optional: bool) -> DoctorCheck {
+    let (found, missing) = locate_binaries(REQUIRED.names, path_dirs);
+    let shell_missing_optional = shell_binary_optional && missing.contains(&"kylver-shell");
+    let required_missing: Vec<&'static str> = missing
+        .into_iter()
+        .filter(|&bin| !(shell_binary_optional && bin == "kylver-shell"))
+        .collect();
+
+    if required_missing.is_empty() {
+        let required_count = if shell_missing_optional {
+            REQUIRED.names.len() - 1
+        } else {
+            REQUIRED.names.len()
+        };
+        let summary = if shell_missing_optional {
+            format!(
+                "All {required_count} {} (kylver-shell absent; optional while [shell] enabled = false and [lock] builtin_locker = false)",
+                REQUIRED.success
+            )
+        } else {
+            format!("All {required_count} {}", REQUIRED.success)
+        };
+        let detail = if shell_missing_optional {
+            let mut parts = found;
+            parts.push(
+                "kylver-shell=absent (optional: [shell] enabled = false and [lock] builtin_locker = false)"
+                    .to_owned(),
+            );
+            Some(parts.join(", "))
+        } else {
+            Some(found.join(", "))
+        };
+        DoctorCheck {
+            id: REQUIRED.id,
+            category: "binaries",
+            status: CheckStatus::Pass,
+            summary,
+            detail,
+            remediation: None,
+        }
+    } else {
+        let detail = if shell_missing_optional {
+            format!(
+                "{}; kylver-shell absent (optional: [shell] enabled = false and [lock] builtin_locker = false)",
+                found_detail(&found, REQUIRED.none_found)
+            )
+        } else {
+            found_detail(&found, REQUIRED.none_found)
+        };
+        DoctorCheck {
+            id: REQUIRED.id,
+            category: "binaries",
+            status: REQUIRED.missing_status,
+            summary: format!(
+                "{}: {}",
+                REQUIRED.missing_label,
+                required_missing.join(", ")
+            ),
+            detail: Some(detail),
+            remediation: Some(REQUIRED.remediation.to_owned()),
+        }
+    }
 }
 
 fn check_group(group: &BinaryGroup, path_dirs: &[PathBuf]) -> DoctorCheck {

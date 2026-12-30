@@ -136,6 +136,25 @@ fn shell_reload_and_restart() {
 }
 
 #[test]
+fn layers_and_local_shell_commands() {
+    assert_request(&["layers"], ControlRequest::Layers);
+    let layers_json = parse(&["layers", "--json"]).expect("layers --json");
+    assert!(layers_json.json);
+    assert_eq!(layers_json.to_request(), Some(ControlRequest::Layers));
+
+    for (verb, expected) in [
+        ("status", ShellSubcommand::Status),
+        ("enable", ShellSubcommand::Enable),
+        ("disable", ShellSubcommand::Disable),
+    ] {
+        let cli = parse(&["shell", verb, "--json"]).expect("parse local shell subcommand");
+        assert!(cli.json);
+        assert_eq!(cli.command, Command::Shell { command: expected });
+        assert_eq!(cli.to_request(), None);
+    }
+}
+
+#[test]
 fn settings_with_optional_page() {
     assert_request(&["settings"], ControlRequest::Settings { page: None });
     assert_request(

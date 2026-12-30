@@ -23,6 +23,7 @@ use serde_json::Value;
 
 use actions::format_action_confirmation;
 pub use doctor::format_doctor_report;
+pub(crate) use status::format_shell_status_report;
 
 pub fn format_response(
     request: &ControlRequest,
@@ -48,6 +49,8 @@ fn format_human(request: &ControlRequest, message: Option<&str>, data: Option<&V
         ControlRequest::LayoutList => layout_decoration::format_layout_list(message, data),
         ControlRequest::LayoutGet { .. } => layout_decoration::format_layout_get(message, data),
         ControlRequest::ShellList => status::format_shell_list(message, data),
+        ControlRequest::ShellStatus => status::format_shell_status(message, data),
+        ControlRequest::Layers => status::format_layers_list(message, data),
         ControlRequest::Theme {
             command: ThemeCommand::Get,
         } => theme::format_theme_get(message, data),

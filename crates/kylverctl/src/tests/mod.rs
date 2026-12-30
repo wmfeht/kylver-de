@@ -679,6 +679,8 @@ fn offline_doctor_context(base: &Path) -> DoctorContext {
         wayland_sessions_dirs: vec![ws_dir],
         systemd_user_dirs: vec![systemd_dir],
         dbus_service_dirs: vec![dbus_dir],
+        shell_process_config: kylver_tokens::ShellProcessConfig::default(),
+        lock_process_config: kylver_tokens::LockProcessConfig::default(),
         include_dev_tree: false,
     }
 }
@@ -1042,4 +1044,126 @@ fn mock_socket_sync_round_trip_human_and_json() {
     );
 
     server.join().expect("server thread finished");
+}
+
+#[test]
+fn mock_socket_layers_and_local_shell_round_trip() {
+    let layers = json!([{
+        "id": 3,
+        "namespace": "waybar",
+        "layer": "top",
+        "output_name": "DP-1",
+        "mapped": true,
+        "x": 0,
+        "y": 0,
+        "width": 1920,
+        "height": 32,
+        "exclusive_zone": 32,
+        "keyboard_interactivity": "none"
+    }]);
+    let reply = ControlResponse::ok_data("layers", json!({ "layer_surfaces": layers }));
+    let (_dir, sock_path, server) = spawn_mock_server(vec![
+        (ControlRequest::Layers, reply.clone()),
+        (ControlRequest::Layers, reply.clone()),
+    ]);
+
+    assert_contains(
+        &sock_path,
+        &["layers"],
+        &["NAMESPACE", "waybar", "top", "DP-1", "0,0 1920x32"],
+    );
+    let parsed = json_response(&sock_path, &["layers", "--json"], "valid layers JSON");
+    assert_eq!(parsed, reply);
+    server.join().expect("server thread finished");
+
+    struct TestSystemd;
+    impl SystemdClient for TestSystemd {
+        fn is_user_systemd_active(&self) -> bool {
+            false
+        }
+        fn is_enabled(&self, _unit: &str) -> Option<String> {
+            Some("disabled".to_owned())
+        }
+        fn is_active(&self, _unit: &str) -> Option<String> {
+            Some("inactive".to_owned())
+        }
+        fn disable_now(&self, _unit: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn enable_now(&self, _unit: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let root = TempDir::new().expect("tempdir");
+    let cfg = root.path().join("config/kylver/kylver.toml");
+    let env = ShellControlEnv {
+        socket_path: root.path().join("offline.sock"),
+        config_paths: vec![cfg.clone()],
+        target_config_path: Some(cfg),
+        no_shell_env: None,
+        system_dbus_service_path: root.path().join("missing-system-dbus"),
+        user_dbus_service_path: Some(root.path().join("user/org.kylver.Notifications.service")),
+    };
+    let systemd = TestSystemd;
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        execute_shell_local(
+            &ShellSubcommand::Disable,
+            &env,
+            &systemd,
+            false,
+            &mut out,
+            &mut err
+        ),
+        Some(ExitCode::SUCCESS)
+    );
+    assert!(err.is_empty());
+    assert!(
+        String::from_utf8(out)
+            .expect("utf8")
+            .contains("kylver-shell disabled")
+    );
+
+    let mut status_out = Vec::new();
+    let mut status_err = Vec::new();
+    assert_eq!(
+        execute_shell_local(
+            &ShellSubcommand::Status,
+            &env,
+            &systemd,
+            true,
+            &mut status_out,
+            &mut status_err
+        ),
+        Some(ExitCode::SUCCESS)
+    );
+    assert!(status_err.is_empty());
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status_out).expect("valid shell status json");
+    assert_eq!(status_json["status"], "ok");
+    assert_eq!(status_json["data"]["ownership_mode"], "disabled");
+    assert_eq!(status_json["data"]["disable_reason"], "config");
+    assert_eq!(status_json["data"]["connected"], false);
+
+    let mut enable_out = Vec::new();
+    let mut enable_err = Vec::new();
+    assert_eq!(
+        execute_shell_local(
+            &ShellSubcommand::Enable,
+            &env,
+            &systemd,
+            true,
+            &mut enable_out,
+            &mut enable_err
+        ),
+        Some(ExitCode::SUCCESS)
+    );
+    assert!(enable_err.is_empty());
+    let enable_json: serde_json::Value =
+        serde_json::from_slice(&enable_out).expect("valid shell enable json");
+    assert_eq!(enable_json["status"], "ok");
+    assert_eq!(enable_json["data"]["enabled"], true);
 }
