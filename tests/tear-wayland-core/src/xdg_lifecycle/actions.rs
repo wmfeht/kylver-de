@@ -881,9 +881,10 @@ fn execute_self_parent_probe() -> bool {
 fn probe_foreign_self_parent(app: &mut XdgApp) -> Result<(), Failure> {
     let deadlocked = *SELF_PARENT_DEADLOCKS.get_or_init(run_real_self_parent_deadlock_probe);
     if deadlocked {
-        let mut f = Failure::known_bug("xdg-foreign-self-parent-deadlock").with_issue("#833");
-        f.message = "zxdg_imported_v2.set_parent_of(self_surface) deadlocks compositor: delegate_xdg_foreign! calls smithay::wayland::xdg_foreign::handlers::SetParentOf which runs is_valid_parent(&child, parent) -> get_role(parent) -> with_states(parent) inside with_states(&child), re-locking child's non-reentrant SurfaceData mutex".to_owned();
-        app.known_bug_hit = Some(f);
+        app.known_bug_hit = Some(Failure::assert(
+            "xdg-foreign-self-parent-no-deadlock",
+            "zxdg_imported_v2.set_parent_of(self_surface) deadlocked compositor",
+        ));
     }
     Ok(())
 }

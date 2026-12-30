@@ -28,7 +28,6 @@ use smithay::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
             decoration::XdgDecorationHandler, dialog::XdgDialogHandler,
         },
-        xdg_foreign::{XdgForeignHandler, XdgForeignState},
         xdg_system_bell::XdgSystemBellHandler,
     },
 };
@@ -447,12 +446,6 @@ impl XdgDialogHandler for KylverState {
                 self.restore_focus_after_modal(parent_id, was_focused);
             }
         }
-    }
-}
-
-impl XdgForeignHandler for KylverState {
-    fn xdg_foreign_state(&mut self) -> &mut XdgForeignState {
-        &mut self.xdg_foreign_state
     }
 }
 
