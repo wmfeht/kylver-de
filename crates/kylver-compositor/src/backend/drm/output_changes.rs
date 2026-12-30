@@ -264,7 +264,8 @@ fn apply_slot_disable(
     outcome.disabled_vrr_capable = Some(slot.vrr.is_capable());
     outcome.hdr_active = Some(false);
     slot.hdr_enabled = change.hdr;
-    slot.hdr_scene_target = None;
+    rt.scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
+    rt.scene.evict_output_hdr_lut(slot.output_id.0);
     slot.hdr_needs_modeset_commit = false;
     slot.sync_sdr_pending_mode = None;
     slot.deferred_hdr_mode_sync = None;
@@ -288,10 +289,7 @@ fn apply_slot_disable(
     slot.rejected_capture_tap_formats.clear();
     slot.tearing_policy = update.tearing_policy;
     slot.backdrop_blur.invalidate();
-    let _ = rt
-        .scene
-        .compositor
-        .evict_cached_backdrops_for_output(slot.output_id.0);
+    rt.scene.evict_output_backdrops(slot.output_id.0);
     let _ = slot
         .dpms_prop
         .set_power(&gpu.drm, slot.connector, OutputPowerState::Off);
@@ -397,6 +395,7 @@ fn apply_slot_enable_or_update(
         switch_slot_mode_for_change(slot, update.target_id, change, (prev_hdr, next_hdr));
     let effective_hdr = update_slot_hdr_polarity(
         slot,
+        &mut rt.scene,
         gpu.gbm.as_ref(),
         (&vulkan_modifiers, supports_dmabuf_export),
         (prev_hdr, next_hdr, polarity_mismatch, update.enable_crtc),
@@ -424,7 +423,7 @@ fn apply_slot_enable_or_update(
     };
     outcome.clear_overlay_cache = refresh_slot_buffers_for_change(
         slot,
-        &mut rt.scene.compositor,
+        &mut rt.scene,
         &mut outcome.pending_overlay_dones,
         (
             new_phys_size,
@@ -442,6 +441,7 @@ fn apply_slot_enable_or_update(
 
 fn update_slot_hdr_polarity(
     slot: &mut DrmOutputSlot,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     gbm: Option<&smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>>,
     vulkan: (&[kylver_gpu::DrmFormatModifier], bool),
     flags: (bool, bool, bool, bool),
@@ -459,7 +459,7 @@ fn update_slot_hdr_polarity(
         );
         slot.hdr_enabled = effective_hdr;
         if !effective_hdr {
-            slot.hdr_scene_target = None;
+            scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
         }
         slot.hdr_needs_modeset_commit = true;
         return effective_hdr;
@@ -472,7 +472,7 @@ fn update_slot_hdr_polarity(
 
 fn refresh_slot_buffers_for_change(
     slot: &mut DrmOutputSlot,
-    compositor: &mut kylver_gpu::SceneCompositor,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     pending_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
     change_flags: (Size, bool, bool),
     frame_policy: ModesetFramePolicy<'_>,
@@ -482,24 +482,24 @@ fn refresh_slot_buffers_for_change(
         reset_slot_buffers_after_modeset(
             slot,
             new_phys_size,
-            compositor,
+            scene,
             pending_overlay_dones,
             frame_policy,
         );
         return true;
     }
     if scale_or_transform_changed {
-        invalidate_slot_scaled_caches(slot, compositor);
+        invalidate_slot_scaled_caches(slot, scene);
     }
     false
 }
 
 fn invalidate_slot_scaled_caches(
     slot: &mut DrmOutputSlot,
-    compositor: &mut kylver_gpu::SceneCompositor,
+    scene: &mut crate::backend::scene::StageBSceneHost,
 ) {
     slot.backdrop_blur.invalidate();
-    let _ = compositor.evict_cached_backdrops_for_output(slot.output_id.0);
+    scene.evict_output_backdrops(slot.output_id.0);
     slot.damage_tracker.invalidate_full();
 }
 
@@ -662,7 +662,7 @@ pub(super) enum ModesetFramePolicy<'a> {
 pub(super) fn reset_slot_buffers_after_modeset(
     slot: &mut DrmOutputSlot,
     new_phys_size: Size,
-    compositor: &mut kylver_gpu::SceneCompositor,
+    scene: &mut crate::backend::scene::StageBSceneHost,
     pending_overlay_dones: &mut Vec<(PanelId, u32, u32)>,
     frame_policy: ModesetFramePolicy<'_>,
 ) {
@@ -677,7 +677,7 @@ pub(super) fn reset_slot_buffers_after_modeset(
     slot.scanout_swapchain.clear();
     slot.cpu_dumb_ring.clear();
     slot.backdrop_blur.invalidate();
-    let _ = compositor.evict_cached_backdrops_for_output(slot.output_id.0);
+    scene.evict_output_backdrops(slot.output_id.0);
     slot.damage_tracker.invalidate_full();
     slot.primary_plane_has_damage_clips = false;
     match frame_policy {

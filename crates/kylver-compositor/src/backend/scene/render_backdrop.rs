@@ -22,7 +22,7 @@ use super::{
     quads::screen_pose,
 };
 
-pub(super) const OFFSCREEN_BACKDROP_OUTPUT_BIT: u32 = 1_u32 << 31;
+pub(super) const OFFSCREEN_BACKDROP_OUTPUT_BIT: u32 = BackdropCacheKey::OFFSCREEN_OUTPUT_BIT;
 
 pub(super) struct PanelLayerPlanCtx<'a> {
     pub(super) host: &'a StageBSceneHost,

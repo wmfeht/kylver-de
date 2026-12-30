@@ -375,6 +375,10 @@ impl HdrSceneRing {
         self.last_index.and_then(|idx| self.slots.get(idx))
     }
 
+    pub(crate) fn slot_generations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.slots.iter().map(HdrSceneSlot::generation)
+    }
+
     pub(crate) fn acquire_or_create(
         &mut self,
         ctx: &VulkanHostContext,

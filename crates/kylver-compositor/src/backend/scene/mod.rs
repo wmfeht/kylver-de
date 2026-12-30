@@ -377,6 +377,26 @@ impl StageBSceneHost {
         }
     }
 
+    pub(crate) fn clear_hdr_scene_ring(&mut self, ring: &mut Option<HdrSceneRing>) {
+        if let Some(old) = ring.take() {
+            self.evict_hdr_source_bind_groups(old.slot_generations());
+        }
+    }
+
+    pub fn evict_output_hdr_lut(&mut self, output_id: u32) {
+        if let Some(pass) = self.hdr_output_pass.as_mut() {
+            let _ = pass.remove_output_lut(output_id);
+        }
+    }
+
+    pub fn evict_output_backdrops(&mut self, output_id: u32) {
+        let base_id = output_id & !kylver_gpu::BackdropCacheKey::OFFSCREEN_OUTPUT_BIT;
+        let _ = self
+            .backdrop_blur
+            .retain_cached_panels(|key| key.base_output_id() != base_id);
+        let _ = self.compositor.evict_cached_backdrops_for_output(base_id);
+    }
+
     pub fn clear_decorations(&mut self) {
         self.window_decorations.clear();
         self.overview_section_plans.clear();
@@ -489,6 +509,18 @@ impl StageBSceneHost {
         self.ssd_builder.retain_windows(|id| live_ids.contains(&id));
         self.compositor
             .retain_ssd_windows(|id| live_ids.contains(&id));
+        let evicted_backdrops = self.backdrop_blur.retain_cached_panels(|key| {
+            if (key.panel_id & types::WINDOW_BACKDROP_ID_BIT) == 0 {
+                return true;
+            }
+            let win_id = WindowId(key.panel_id & !types::WINDOW_BACKDROP_ID_BIT);
+            live_ids.contains(&win_id)
+        });
+        for key in evicted_backdrops {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::CachedBackdrop(key));
+        }
     }
 
     pub fn reset_for_gpu_lost(&mut self, panel_host: &mut MemfdPanelHost) -> Result<(), GpuError> {

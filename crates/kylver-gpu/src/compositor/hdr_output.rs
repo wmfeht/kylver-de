@@ -39,7 +39,7 @@ pub const LUT_SHAPER_MODE_MASK: u32 = 0b11 << LUT_SHAPER_MODE_SHIFT;
 const INITIAL_HDR_OUTPUT_SLOTS: usize = 16;
 const MAX_CACHED_SOURCE_BIND_GROUPS: usize = 16;
 
-const SOURCE_BIND_GROUP_IDLE_FRAMES: u64 = 8;
+const SOURCE_BIND_GROUP_IDLE_FRAMES: u64 = 64;
 
 struct CachedSourceBindGroup {
     bind_group: wgpu::BindGroup,
@@ -456,6 +456,10 @@ impl HdrOutputEncodePass {
 
     pub fn begin_frame(&mut self) {
         self.slot_cursor = 0;
+        self.tick_source_bind_group_gc();
+    }
+
+    pub fn tick_source_bind_group_gc(&mut self) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let now = self.frame_counter;
         self.source_bind_groups.retain(|_, entry| {

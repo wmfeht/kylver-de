@@ -299,9 +299,7 @@ pub(super) fn invalidate_slot_scanout_and_caches(
     }
     slot.cpu_dumb_ring.clear();
     slot.backdrop_blur.invalidate();
-    let _ = scene
-        .compositor
-        .evict_cached_backdrops_for_output(slot.output_id.0);
+    scene.evict_output_backdrops(slot.output_id.0);
     slot.damage_tracker.invalidate_full();
 }
 

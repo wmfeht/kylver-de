@@ -563,13 +563,34 @@ fn hdr_pq_scanout_partial_damage_lock_frozen_and_gpu_lost_reset() {
         .input_kind,
         INPUT_KIND_DESKTOP_CHROME_SDR
     );
-    drop(slot_hdr);
+    assert_hdr_ring_clear_evicts_bind_groups(&mut host, &mut slot_hdr);
     host.reset_for_gpu_lost(&mut panel_host)
         .expect("reset_for_gpu_lost");
     assert!(host.hdr_output_pass.is_none());
     assert!(host.capture_hdr_target.is_none());
     assert!(host.capture_pq10_target.is_none());
     assert!(host.frozen_hdr_outputs.is_empty());
+}
+
+fn assert_hdr_ring_clear_evicts_bind_groups(
+    host: &mut StageBSceneHost,
+    slot_hdr: &mut Option<crate::backend::scene::HdrSceneRing>,
+) {
+    let ring_gens: Vec<u64> = slot_hdr
+        .as_ref()
+        .expect("hdr ring populated")
+        .slot_generations()
+        .collect();
+    assert!(!ring_gens.is_empty());
+    host.clear_hdr_scene_ring(slot_hdr);
+    assert!(slot_hdr.is_none());
+    let pass = host.hdr_output_pass.as_mut().expect("hdr_output_pass");
+    for gen_id in ring_gens {
+        assert!(
+            !pass.evict_source_bind_group(gen_id),
+            "clear_hdr_scene_ring must have already evicted slot generation {gen_id}"
+        );
+    }
 }
 
 fn spawn_mapped_window_with_subsurface(

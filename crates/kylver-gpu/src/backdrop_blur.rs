@@ -200,6 +200,8 @@ pub struct BackdropCacheKey {
 }
 
 impl BackdropCacheKey {
+    pub const OFFSCREEN_OUTPUT_BIT: u32 = 1_u32 << 31;
+
     #[must_use]
     pub const fn new(output_id: u32, panel_id: u64) -> Self {
         Self::with_region(output_id, panel_id, 0)
@@ -212,6 +214,11 @@ impl BackdropCacheKey {
             panel_id,
             region_index,
         }
+    }
+
+    #[must_use]
+    pub const fn base_output_id(self) -> u32 {
+        self.output_id & !Self::OFFSCREEN_OUTPUT_BIT
     }
 }
 

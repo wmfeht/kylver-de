@@ -356,15 +356,22 @@ impl DrmHardwareCursor {
     }
 
     fn select_upload_slot(&self) -> Option<usize> {
-        let want_alt = self.uploaded_key.is_some() || self.tracker.plane_attached;
-        let alt_slot = 1 - self.active_slot;
-        if want_alt && self.storage[alt_slot].is_some() {
-            Some(alt_slot)
-        } else if self.storage[self.active_slot].is_some() {
-            Some(self.active_slot)
-        } else {
-            None
+        select_cursor_upload_slot(
+            self.active_slot,
+            [
+                self.storage[0].as_ref().map(|s| s.fb),
+                self.storage[1].as_ref().map(|s| s.fb),
+            ],
+            self.live_atomic_fb(),
+            self.uploaded_key.is_some() || self.tracker.plane_attached,
+        )
+    }
+
+    fn live_atomic_fb(&self) -> Option<framebuffer::Handle> {
+        if self.is_legacy || !self.tracker.plane_attached {
+            return None;
         }
+        self.last_applied_atomic.map(|(fb, ..)| fb)
     }
 
     fn pack_sprite_into_slot(
@@ -976,4 +983,61 @@ fn legacy_move_cursor(
 )]
 fn legacy_clear_cursor(drm_fd: &DrmDeviceFd, crtc: crtc::Handle) -> std::io::Result<()> {
     ControlDevice::set_cursor2(drm_fd, crtc, Option::<&DumbBuffer>::None, (0, 0))
+}
+
+fn select_cursor_upload_slot(
+    active_slot: usize,
+    slot_fbs: [Option<framebuffer::Handle>; 2],
+    live_atomic_fb: Option<framebuffer::Handle>,
+    want_alt: bool,
+) -> Option<usize> {
+    if let Some(live_idx) =
+        live_atomic_fb.and_then(|live_fb| slot_fbs.iter().position(|&fb| fb == Some(live_fb)))
+        && slot_fbs[1 - live_idx].is_some()
+    {
+        return Some(1 - live_idx);
+    }
+    let preferred = if want_alt {
+        1 - active_slot
+    } else {
+        active_slot
+    };
+    [preferred, 1 - preferred]
+        .into_iter()
+        .find(|&idx| slot_fbs[idx].is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fb_handle(id: u32) -> framebuffer::Handle {
+        framebuffer::Handle::from(std::num::NonZeroU32::new(id).expect("non-zero handle"))
+    }
+
+    #[test]
+    fn select_cursor_upload_slot_never_overwrites_live_atomic_front_buffer() {
+        let fb0 = fb_handle(10);
+        let fb1 = fb_handle(11);
+        let slots = [Some(fb0), Some(fb1)];
+
+        // Live front buffer is fb0 (slot 0); first upload picks back buffer slot 1.
+        let slot_a = select_cursor_upload_slot(0, slots, Some(fb0), true);
+        assert_eq!(slot_a, Some(1));
+
+        // Second upload before VBlank (active_slot == 1, live_atomic_fb still fb0)
+        // must reuse back buffer slot 1 instead of overwriting live fb0.
+        let slot_b = select_cursor_upload_slot(1, slots, Some(fb0), true);
+        assert_eq!(slot_b, Some(1));
+
+        // Once atomic commit completes (live_atomic_fb advances to fb1), next upload picks slot 0.
+        let slot_c = select_cursor_upload_slot(1, slots, Some(fb1), true);
+        assert_eq!(slot_c, Some(0));
+
+        // Single-slot fallback still returns the only allocated slot.
+        assert_eq!(
+            select_cursor_upload_slot(0, [Some(fb0), None], Some(fb0), true),
+            Some(0)
+        );
+    }
 }

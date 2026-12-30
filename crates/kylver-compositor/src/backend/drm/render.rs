@@ -557,7 +557,7 @@ fn reset_all_slots_for_gpu_lost(rt: &mut DrmRuntime) {
         slot.drain_direct_scanout_releases();
         // Drop per-slot linear HDR scene target strictly BEFORE `rt.scene.reset_for_gpu_lost`
         // destroys the old `VkDevice`.
-        slot.hdr_scene_target = None;
+        rt.scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
         slot.cross_gpu.clear();
         slot.scanout_swapchain.clear();
         slot.cpu_fallback.clear();

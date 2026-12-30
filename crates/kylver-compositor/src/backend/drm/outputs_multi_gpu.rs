@@ -62,10 +62,9 @@ fn teardown_single_removed_slot(rt: &mut DrmRuntime, gpu_node: DrmNode, mut slot
     }
     rt.dpms.unregister_output(&slot.name);
     rt.crtc_to_output.remove(&(gpu_node, slot.crtc));
-    let _ = rt
-        .scene
-        .compositor
-        .evict_cached_backdrops_for_output(output_id.0);
+    rt.scene.evict_output_backdrops(output_id.0);
+    rt.scene.clear_hdr_scene_ring(&mut slot.hdr_scene_target);
+    rt.scene.evict_output_hdr_lut(output_id.0);
     drop(slot);
     flush_overlay_frame_dones(&rt.state, overlay_dones);
     rt.state.clear_output_vblank(output_id);
