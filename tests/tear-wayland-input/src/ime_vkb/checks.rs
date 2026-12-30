@@ -47,19 +47,10 @@ fn check_seat_modifiers_clean(app: &ImeVkbApp) -> Option<Failure> {
     if !has_transient_mod(&mods) {
         return None;
     }
-    let msg = format!(
-        "transient modifiers stuck after teardown: {mods:?} (duplicate_mod_press={})",
-        app.saw_duplicate_physical_mod_press
-    );
-    if app.saw_duplicate_physical_mod_press {
-        Some(known_bug_with_msg(
-            "duplicate-modifier-press-sticks-xkb",
-            "#832",
-            msg,
-        ))
-    } else {
-        Some(Failure::assert("no-stuck-transient-modifiers", msg))
-    }
+    Some(Failure::assert(
+        "no-stuck-transient-modifiers",
+        format!("transient modifiers stuck after teardown: {mods:?}"),
+    ))
 }
 
 fn check_focused_client_clean(app: &ImeVkbApp) -> Option<Failure> {
@@ -84,19 +75,13 @@ fn check_focused_client_clean(app: &ImeVkbApp) -> Option<Failure> {
     if cm.depressed == 0 && cm.latched == 0 {
         return None;
     }
-    let msg = format!(
-        "focused app {idx} still has stuck wl_keyboard modifiers after teardown: depressed={} latched={} locked={} group={}",
-        cm.depressed, cm.latched, cm.locked, cm.group
-    );
-    if app.saw_duplicate_physical_mod_press {
-        Some(known_bug_with_msg(
-            "duplicate-modifier-press-sticks-xkb",
-            "#832",
-            msg,
-        ))
-    } else {
-        Some(Failure::assert("no-stuck-client-modifiers", msg))
-    }
+    Some(Failure::assert(
+        "no-stuck-client-modifiers",
+        format!(
+            "focused app {idx} still has stuck wl_keyboard modifiers after teardown: depressed={} latched={} locked={} group={}",
+            cm.depressed, cm.latched, cm.locked, cm.group
+        ),
+    ))
 }
 
 fn check_no_dangling_popups(app: &ImeVkbApp) -> Option<Failure> {

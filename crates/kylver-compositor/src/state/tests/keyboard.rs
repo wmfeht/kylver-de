@@ -571,3 +571,68 @@ fn check_pending_led_drained(state: &mut KylverState, pending_caps: LedState) {
         "pending LedState must drain to None once consumed"
     );
 }
+
+#[test]
+fn duplicate_modifier_press_clears_on_single_release() {
+    let (_display, mut state) =
+        keyboard_state("kylver-dup-modifier-unit-test", Size::new(1280, 720));
+
+    let modifiers = [
+        (EV_LEFTSHIFT, "shift"),
+        (EV_LEFTCTRL, "ctrl"),
+        (EV_LEFTALT, "alt"),
+        (EV_LEFTMETA, "logo"),
+    ];
+    let mut t = 10;
+    for (evdev, name) in modifiers {
+        let code = Keycode::new(evdev + 8);
+        state.handle_key_event(code, KeyState::Pressed, t);
+        state.handle_key_event(code, KeyState::Pressed, t + 1);
+        state.handle_key_event(code, KeyState::Released, t + 2);
+        t += 10;
+
+        let mods = state.keyboard.modifier_state();
+        assert!(
+            !mods.shift && !mods.ctrl && !mods.alt && !mods.logo,
+            "{name} stayed stuck after duplicate press + single release: {mods:?}"
+        );
+        assert_eq!(mods.serialized.depressed, 0, "{name} depressed != 0");
+    }
+
+    let caps = Keycode::new(KEY_CAPSLOCK);
+    state.handle_key_event(caps, KeyState::Pressed, t);
+    state.handle_key_event(caps, KeyState::Pressed, t + 1);
+    assert!(
+        state.keyboard.modifier_state().caps_lock,
+        "duplicate CapsLock press while held must not double-toggle off"
+    );
+    state.handle_key_event(caps, KeyState::Released, t + 2);
+    assert!(state.keyboard.modifier_state().caps_lock);
+}
+
+#[test]
+fn duplicate_press_still_forwards_repeatable_volume_key() {
+    let workflows_root =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflows");
+    let display = Display::<KylverState>::new().expect("display");
+    let mut state = KylverState::new(
+        display.handle(),
+        "kylver-dup-repeat-unit-test".to_owned(),
+        Size::new(1280, 720),
+        false,
+        None,
+        Some(&workflows_root),
+        None,
+    )
+    .expect("state");
+    state.headless_mode = true;
+
+    let vol_up = Keycode::new(EV_VOL_UP + 8);
+    state.handle_key_event(vol_up, KeyState::Pressed, 10);
+    assert!(state.is_key_suppressed(vol_up));
+    state.handle_key_event(vol_up, KeyState::Pressed, 11);
+    assert!(state.is_key_suppressed(vol_up));
+    assert!(state.keyboard.pressed_keys().contains(&vol_up));
+    state.handle_key_event(vol_up, KeyState::Released, 12);
+    assert!(!state.is_key_suppressed(vol_up));
+}

@@ -40,7 +40,6 @@ pub struct ImeVkbApp {
     pub vkb: Option<VkbWireClient>,
     pub physical_held: BTreeSet<u32>,
     pub paused_while_locked_with_held_keys: bool,
-    pub saw_duplicate_physical_mod_press: bool,
     pub vkb_keymap_only_while_locked: bool,
     pub time_ms: u32,
     pub err: Option<Failure>,
@@ -64,7 +63,6 @@ impl ImeVkbApp {
             vkb: None,
             physical_held: BTreeSet::new(),
             paused_while_locked_with_held_keys: false,
-            saw_duplicate_physical_mod_press: false,
             vkb_keymap_only_while_locked: false,
             time_ms: 100,
             err: None,
@@ -357,10 +355,7 @@ impl ImeVkbApp {
     fn physical_key(&mut self, evdev_key: u32, pressed: bool) {
         let keycode = Keycode::new(evdev_key.saturating_add(8));
         let key_state = if pressed {
-            let was_held = !self.physical_held.insert(evdev_key);
-            if was_held && is_modifier_evdev(evdev_key) {
-                self.saw_duplicate_physical_mod_press = true;
-            }
+            self.physical_held.insert(evdev_key);
             KeyState::Pressed
         } else {
             self.physical_held.remove(&evdev_key);
@@ -438,10 +433,6 @@ impl ImeVkbApp {
         self.pump_all();
         self.err = verify_clean_keyboard_state(self);
     }
-}
-
-const fn is_modifier_evdev(evdev: u32) -> bool {
-    matches!(evdev, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126)
 }
 
 fn connect_text_window(

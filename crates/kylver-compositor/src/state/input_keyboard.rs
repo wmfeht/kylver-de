@@ -176,6 +176,17 @@ fn compute_copy_paste_modifiers(
     synth
 }
 
+fn is_modifier_or_lock_keysym(sym: Keysym) -> bool {
+    matches!(
+        sym.raw(),
+        xkb::keysyms::KEY_Shift_L..=xkb::keysyms::KEY_Hyper_R
+            | xkb::keysyms::KEY_ISO_Lock..=xkb::keysyms::KEY_ISO_Last_Group_Lock
+            | xkb::keysyms::KEY_Mode_switch
+            | xkb::keysyms::KEY_Num_Lock
+            | xkb::keysyms::KEY_Scroll_Lock
+    )
+}
+
 impl KylverState {
     pub fn handle_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
         self.handle_key_event_at(keycode, key_state, time, Instant::now());
@@ -697,6 +708,25 @@ impl KylverState {
         }
     }
 
+    #[expect(
+        unsafe_code,
+        reason = "Smithay exposes xkb::Keymap only via unsafe fn keymap() to forbid cloning its ref-count past the Xkb lock"
+    )]
+    fn is_non_repeatable_or_modifier_key(&mut self, keycode: Keycode) -> bool {
+        self.keyboard.clone().with_xkb_state(self, |ctx| {
+            let xkb = ctx.xkb().lock().unwrap_or_else(PoisonError::into_inner);
+            // SAFETY: The borrowed keymap is used only to inspect key_repeats inside the lock.
+            let keymap = unsafe { xkb.keymap() };
+            if !keymap.key_repeats(keycode) {
+                return true;
+            }
+            let layout = xkb.active_layout();
+            xkb.raw_syms_for_key_in_layout(keycode, layout)
+                .iter()
+                .any(|&sym| is_modifier_or_lock_keysym(sym))
+        })
+    }
+
     pub fn handle_key_event_at(
         &mut self,
         keycode: Keycode,
@@ -704,7 +734,12 @@ impl KylverState {
         time: u32,
         now: Instant,
     ) {
+        let already_pressed_on_seat =
+            key_state == KeyState::Pressed && self.keyboard.pressed_keys().contains(&keycode);
         let (is_virtual, is_repeat) = self.prepare_key_event_state(keycode, key_state);
+        if already_pressed_on_seat && self.is_non_repeatable_or_modifier_key(keycode) {
+            return;
+        }
         let serial = SERIAL_COUNTER.next_serial();
         let prev_modifiers = self.modifiers;
         let mut outcome = KeyFilterOutcome {
