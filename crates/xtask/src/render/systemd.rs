@@ -87,6 +87,7 @@ pub fn render_systemd_unit(template: &str, params: &UnitRenderParams<'_>) -> Str
             .replace("@SHELL_BIN@", &shell_escaped)
             .replace("@PORTAL_BIN@", &portal_escaped);
         let line = rewrite_exec(line, "ExecStart=", &executables);
+        let line = rewrite_exec(line, "ExecCondition=", &executables);
         directives.observe(line.trim_start(), lines.len());
         lines.push(line);
     }

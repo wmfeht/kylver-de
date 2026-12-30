@@ -12,8 +12,8 @@ use crate::fs_ops::{
 };
 use crate::render::{UnitRenderParams, render_dbus_service, render_systemd_unit};
 use crate::{
-    InstallLayout, TaskContext, install_managed_with_warning, reload_units,
-    remove_managed_with_log, remove_path_if_present,
+    EnvPaths, InstallLayout, TaskContext, install_managed_with_warning, reload_units,
+    remove_managed_with_log, remove_path_if_present, unit_state_if_disabled_or_masked,
 };
 
 pub const ASSET_COMPONENT_DIRS: &[(&str, &str)] = &[
@@ -196,6 +196,7 @@ pub(crate) struct ComponentInstallPlan<'a> {
     pub repo_root: &'a Path,
     pub source_bin_dir: &'a Path,
     pub layout: &'a InstallLayout,
+    pub env_paths: &'a EnvPaths,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,6 +205,7 @@ pub(crate) struct ComponentUninstallPaths<'a> {
     pub kylver_data_dir: &'a Path,
     pub systemd_user_dir: &'a Path,
     pub dbus_services_dir: &'a Path,
+    pub env_paths: &'a EnvPaths,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -305,7 +307,7 @@ pub(crate) fn install_selected_dry_run(
         needs_daemon_reload |= describe_component_install(*component, plan, out)?;
     }
 
-    finish_dry_run(plan.components, needs_daemon_reload, out)
+    finish_dry_run(plan.components, needs_daemon_reload, plan.env_paths, out)
 }
 
 fn describe_component_install(
@@ -379,13 +381,14 @@ fn describe_asset_sync(plan: &ComponentInstallPlan<'_>, out: &mut dyn Write) -> 
 fn finish_dry_run(
     components: &[Component],
     needs_daemon_reload: bool,
+    env_paths: &EnvPaths,
     out: &mut dyn Write,
 ) -> Result<()> {
     if needs_daemon_reload {
         writeln!(out, "[dry-run] Would run: systemctl --user daemon-reload")?;
     }
     for component in components {
-        describe_post_change_action(*component, out)?;
+        describe_post_change_action(*component, env_paths, out)?;
     }
     writeln!(out, "[dry-run] Dry run complete; no changes were made.")?;
     Ok(())
@@ -524,7 +527,7 @@ pub(crate) fn uninstall_selected_dry_run(
     for component in components {
         needs_daemon_reload |= describe_component_uninstall(*component, paths, out)?;
     }
-    finish_dry_run(components, needs_daemon_reload, out)
+    finish_dry_run(components, needs_daemon_reload, paths.env_paths, out)
 }
 
 fn describe_component_uninstall(
@@ -649,12 +652,25 @@ fn apply_post_change_batch(
     Ok(())
 }
 
-fn describe_post_change_action(component: Component, out: &mut dyn Write) -> Result<()> {
+fn describe_post_change_action(
+    component: Component,
+    env_paths: &EnvPaths,
+    out: &mut dyn Write,
+) -> Result<()> {
     match component {
-        Component::Shell => writeln!(
-            out,
-            "[dry-run] Would restart kylver-shell (systemctl --user restart kylver-shell.service if active, else kylverctl shell restart)"
-        )?,
+        Component::Shell => {
+            if let (false, Some(reason)) = env_paths.shell_enabled() {
+                writeln!(
+                    out,
+                    "[dry-run] Would skip restarting kylver-shell (disabled via {reason})."
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "[dry-run] Would restart kylver-shell (systemctl --user restart kylver-shell.service if active, else kylverctl shell restart unless disabled)"
+                )?;
+            }
+        }
         Component::Portal => writeln!(
             out,
             "[dry-run] Would run: systemctl --user restart xdg-desktop-portal-kylver.service"
@@ -717,11 +733,28 @@ fn report_next_launch(
 }
 
 fn restart_shell(ctx: &mut TaskContext<'_>) -> Result<()> {
+    if let (false, Some(reason)) = ctx.env_paths.shell_enabled() {
+        writeln!(
+            ctx.stdout,
+            "Skipping kylver-shell restart (disabled via {reason})."
+        )?;
+        return Ok(());
+    }
     let active = ctx
         .systemctl
         .run_user(&["is-active", "kylver-shell.service"])?;
     if active.success {
         return restart_unit("kylver-shell.service", ctx);
+    }
+    let enabled = ctx
+        .systemctl
+        .run_user(&["is-enabled", "kylver-shell.service"])?;
+    if let Some(state) = unit_state_if_disabled_or_masked(&enabled) {
+        writeln!(
+            ctx.stdout,
+            "Skipping kylver-shell restart (kylver-shell.service is {state})."
+        )?;
+        return Ok(());
     }
     writeln!(
         ctx.stdout,

@@ -187,10 +187,153 @@ fn assert_shell_uninstalled(
         vec![
             vec!["daemon-reload"],
             vec!["is-active", "kylver-shell.service"],
+            vec!["is-enabled", "kylver-shell.service"],
         ]
     );
     assert_eq!(control.calls, vec![vec!["shell", "restart"]]);
     assert_contains(stdout, &["kylverctl shell restart"]);
+}
+
+fn outcome_with_stdout(success: bool, stdout: &str) -> xtask::runner::CommandOutcome {
+    xtask::runner::CommandOutcome {
+        success,
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+    }
+}
+
+#[test]
+fn install_only_shell_skips_restart_when_disabled_by_config_env_or_unit_state() {
+    let sb = Sandbox::new();
+    write_file(
+        &sb.config_home.join("kylver/kylver.toml"),
+        "[shell]\nenabled = false\n",
+    );
+    let mut dry_args = sb.local_install_args();
+    dry_args.only = vec![Component::Shell];
+    dry_args.dry_run = true;
+    let dry = run_install_recorded(&sb, &dry_args);
+    assert_contains(
+        &dry.stdout,
+        &["Would skip restarting kylver-shell (disabled via config)"],
+    );
+
+    let mut args = sb.local_install_args();
+    args.only = vec![Component::Shell];
+    let config_disabled = run_install_recorded(&sb, &args);
+    assert_eq!(config_disabled.systemctl.calls, vec![vec!["daemon-reload"]]);
+    assert!(config_disabled.control.calls.is_empty());
+    assert_contains(
+        &config_disabled.stdout,
+        &["Skipping kylver-shell restart (disabled via config)"],
+    );
+
+    let mut env_sb = Sandbox::new();
+    env_sb.no_shell = Some("1".to_owned());
+    let mut env_args = env_sb.local_install_args();
+    env_args.only = vec![Component::Shell];
+    let env_disabled = run_install_recorded(&env_sb, &env_args);
+    assert_eq!(env_disabled.systemctl.calls, vec![vec!["daemon-reload"]]);
+    assert!(env_disabled.control.calls.is_empty());
+    assert_contains(&env_disabled.stdout, &["disabled via env_var"]);
+
+    let unit_sb = Sandbox::new();
+    let mut unit_args = unit_sb.local_install_args();
+    unit_args.only = vec![Component::Shell];
+    let mut systemctl = RecordingSystemctl {
+        responses: vec![
+            (
+                vec!["is-active".to_owned(), "kylver-shell.service".to_owned()],
+                outcome_with_stdout(false, "inactive\n"),
+            ),
+            (
+                vec!["is-enabled".to_owned(), "kylver-shell.service".to_owned()],
+                outcome_with_stdout(false, "disabled\n"),
+            ),
+        ],
+        ..RecordingSystemctl::default()
+    };
+    let mut builder = RecordingBuilder::default();
+    let mut control = RecordingControl::default();
+    let (stdout, _) = unit_sb
+        .run_install_with_runners(
+            &unit_args,
+            TestRunners {
+                systemctl: &mut systemctl,
+                builder: &mut builder,
+                control: &mut control,
+            },
+        )
+        .expect("install --only shell with disabled unit");
+    assert!(control.calls.is_empty());
+    assert_contains(
+        &stdout,
+        &["Skipping kylver-shell restart (kylver-shell.service is disabled)"],
+    );
+}
+
+#[test]
+fn local_install_enable_systemd_skips_shell_when_disabled_or_masked() {
+    let sb = Sandbox::new();
+    write_file(
+        &sb.config_home.join("kylver/kylver.toml"),
+        "[shell]\nenabled = false\n",
+    );
+    let mut args = sb.local_install_args();
+    args.enable_systemd = true;
+    args.dry_run = true;
+    let dry = run_install_recorded(&sb, &args);
+    assert_contains(
+        &dry.stdout,
+        &[
+            "systemctl --user enable kylver.service (skipping kylver-shell.service: disabled via config)",
+        ],
+    );
+
+    args.dry_run = false;
+    let cfg_install = run_install_recorded(&sb, &args);
+    assert_eq!(
+        cfg_install.systemctl.calls,
+        vec![vec!["daemon-reload"], vec!["enable", "kylver.service"]]
+    );
+
+    let env_sb = Sandbox::new();
+    let mut env_args = env_sb.local_install_args();
+    env_args.enable_systemd = true;
+    let mut reinstall_systemctl = RecordingSystemctl {
+        responses: vec![
+            (
+                vec!["is-enabled".to_owned(), "kylver-shell.service".to_owned()],
+                outcome_with_stdout(false, "disabled\n"),
+            ),
+            (
+                vec!["is-enabled".to_owned(), "kylver.service".to_owned()],
+                outcome_with_stdout(true, "enabled\n"),
+            ),
+        ],
+        ..RecordingSystemctl::default()
+    };
+    let mut builder = RecordingBuilder::default();
+    let mut control = RecordingControl::default();
+    env_sb
+        .run_install_with_runners(
+            &env_args,
+            TestRunners {
+                systemctl: &mut reinstall_systemctl,
+                builder: &mut builder,
+                control: &mut control,
+            },
+        )
+        .expect("reinstall with disabled shell unit");
+    assert_eq!(
+        reinstall_systemctl.calls,
+        vec![
+            vec!["daemon-reload"],
+            vec!["is-enabled", "kylver-shell.service"],
+            vec!["is-enabled", "kylver.service"],
+            vec!["enable", "kylver.service"],
+        ]
+    );
 }
 
 fn assert_paths_state(checks: &[(std::path::PathBuf, bool)]) {

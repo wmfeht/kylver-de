@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: MIT
 
 post_install() {
+  if [[ -f /usr/lib/systemd/user/kylver.service && -f /usr/lib/systemd/user-preset/90-kylver.preset ]] \
+    && command -v systemctl >/dev/null 2>&1; then
+    systemctl --global preset kylver.service kylver-shell.service >/dev/null 2>&1 || true
+  fi
   cat <<'EOF'
 ==> Kylver DE installed.
   * Start a session from your display manager ("Kylver" Wayland session)
     or directly from a TTY with: kylver --session
+  * Default user units (kylver.service, kylver-shell.service) are enabled via preset;
+    to disable the built-in shell per user, run: kylverctl shell disable
   * Ensure your user belongs to the required hardware access groups:
       usermod -aG seat,video,input <user>
     (Add the optional `i2c` group if using `ddcutil` for external monitor brightness.)
