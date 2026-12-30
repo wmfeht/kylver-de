@@ -5,6 +5,7 @@ pub mod automation;
 mod binaries;
 mod compositor_ipc;
 mod hardware_seat;
+pub(crate) mod install_source;
 mod live_diagnostics;
 mod multi_gpu;
 mod runtime_env;
@@ -22,6 +23,7 @@ use assets_config::check_assets_config;
 use binaries::check_binaries;
 use compositor_ipc::check_compositor_ipc;
 use hardware_seat::check_hardware_seat;
+use install_source::check_install_source;
 use runtime_env::check_runtime_env;
 use systemd_dbus::check_systemd_dbus;
 
@@ -283,6 +285,7 @@ pub fn run_doctor(ctx: &DoctorContext) -> DoctorReport {
     let (ipc_checks, live_session) = check_compositor_ipc(ctx);
 
     checks.extend(check_binaries(ctx));
+    checks.extend(check_install_source());
     checks.extend(check_runtime_env(ctx, live_session));
     checks.extend(ipc_checks);
     checks.extend(check_hardware_seat(ctx));
