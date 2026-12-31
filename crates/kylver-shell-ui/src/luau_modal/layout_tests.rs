@@ -1123,6 +1123,15 @@ fn compact_320x240_theme_picker_keeps_footer_and_swatches_inside_bounds() {
             .any(|el| el.key.as_deref() == Some("theme-hint-browse") && !el.exiting),
         "secondary Browse hint must hide at 320px width"
     );
+    assert!(
+        !harness
+            .runtime
+            .runtime()
+            .elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some("theme-filter-pill") && !el.exiting),
+        "filter pill must stay hidden when query is empty"
+    );
     hub.stop();
 }
 

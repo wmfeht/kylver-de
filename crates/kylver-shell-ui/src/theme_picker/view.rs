@@ -78,7 +78,7 @@ fn chrome_spacing(compact: bool, narrow: bool) -> ChromeSpacing {
     }
 }
 
-fn compute_metrics(output_size: (f32, f32), font_scale: f32) -> Metrics {
+fn compute_metrics(output_size: (f32, f32), font_scale: f32, has_filter: bool) -> Metrics {
     let mon_w = positive_or(output_size.0, 1920.0);
     let mon_h = positive_or(output_size.1, 1080.0);
     let font_scale = font_scale.max(1.0);
@@ -86,13 +86,18 @@ fn compute_metrics(output_size: (f32, f32), font_scale: f32) -> Metrics {
     let show_footer = !(compact && font_scale > 1.8);
     let sp = chrome_spacing(compact, mon_w < 680.0);
     let side_chrome = sp.pad_h + sp.nav_btn_w + sp.nav_gap;
-    let filter_h = (if compact { 12.0 } else { 22.0 }) + (22.0 * font_scale).ceil();
-    let rail_h = DOT_TARGET_SIZE.max((16.0 * font_scale).ceil());
-    let (footer_h, sep_h, gap_count) = if show_footer {
-        (32.0_f32.max((26.0 * font_scale).ceil() + 6.0), 1.0, 4.0)
+    let filter_h = if has_filter {
+        (22.0 * font_scale).ceil() + 8.0
     } else {
-        (0.0, 0.0, 2.0)
+        0.0
     };
+    let rail_h = DOT_TARGET_SIZE.max((16.0 * font_scale).ceil());
+    let (footer_h, sep_h, base_gaps) = if show_footer {
+        (32.0_f32.max((26.0 * font_scale).ceil() + 6.0), 1.0, 3.0)
+    } else {
+        (0.0, 0.0, 1.0)
+    };
+    let gap_count = base_gaps + if has_filter { 1.0 } else { 0.0 };
     let chrome_h = sp.pad_top
         + sp.pad_bottom
         + filter_h
@@ -189,12 +194,18 @@ struct KeycapSpec {
     font_scale: f32,
 }
 
-fn render_search_query(filter: &str, metrics: &Metrics, vctx: &ViewCtx<'_>) -> El {
+const FILTER_PAD_LEFT: f32 = 10.0;
+const FILTER_PAD_RIGHT: f32 = 3.0;
+const FILTER_GAP: f32 = 6.0;
+const FILTER_CARET_W: f32 = 2.0;
+const FILTER_CARET_GAP: f32 = 1.0;
+const FILTER_BORDER_W: f32 = 1.0;
+
+fn render_filter_query(filter: &str, text_max_w: f32, metrics: &Metrics, vctx: &ViewCtx<'_>) -> El {
     let look = vctx.look;
-    let text_max_w = (metrics.inner_w - 110.0).max(1.0);
     row()
         .key("theme-filter-query-wrap")
-        .gap(1.0)
+        .gap(FILTER_CARET_GAP)
         .items_center()
         .child(
             text(filter.to_owned())
@@ -203,7 +214,7 @@ fn render_search_query(filter: &str, metrics: &Metrics, vctx: &ViewCtx<'_>) -> E
                 .font(body_font(
                     look,
                     FontSpec {
-                        size: 14.0,
+                        size: 13.0,
                         weight: 500.0,
                     },
                 ))
@@ -212,61 +223,66 @@ fn render_search_query(filter: &str, metrics: &Metrics, vctx: &ViewCtx<'_>) -> E
         )
         .child(
             el().key("theme-filter-caret")
-                .size(2.0, (16.0 * metrics.font_scale).ceil())
+                .size(FILTER_CARET_W, (15.0 * metrics.font_scale).ceil())
                 .fill(look.kit.c.border_focus),
         )
 }
 
-fn render_search_bar(state: &ThemePickerState, metrics: &Metrics, vctx: &ViewCtx<'_>) -> El {
+fn render_filter_clear_button(clear_size: f32, chip_radius: f32, vctx: &ViewCtx<'_>) -> El {
     let look = vctx.look;
-    let mut bar = row()
+    let dispatch = Arc::clone(&vctx.dispatch);
+    let icon_size = (12.0 * look.font_scale().max(1.0)).ceil().min(24.0);
+    el().key("theme-filter-clear")
+        .label("Clear search (Esc)")
+        .size(clear_size, clear_size)
+        .radius((chip_radius - FILTER_PAD_RIGHT).max(0.0))
+        .center()
+        .hover_fill(look.kit.c.hover)
+        .on_press(move |host: &mut ComponentHost| {
+            dispatch(ThemePickerAction::ClearFilter, host);
+        })
+        .child(icon_el(IconName::Close, icon_size, look.text_base))
+}
+
+fn render_filter_pill(state: &ThemePickerState, metrics: &Metrics, vctx: &ViewCtx<'_>) -> El {
+    let look = vctx.look;
+    let search_icon = (13.0 * metrics.font_scale).ceil().min(22.0);
+    let clear_size = (metrics.filter_h - 6.0).max(24.0);
+    // Keep the active filter pill compact and bounded by the focused card width.
+    let overhead = FILTER_PAD_LEFT
+        + search_icon
+        + FILTER_GAP
+        + FILTER_CARET_GAP
+        + FILTER_CARET_W
+        + FILTER_GAP
+        + clear_size
+        + FILTER_PAD_RIGHT
+        + 2.0 * FILTER_BORDER_W;
+    let text_max_w = (metrics.inner_w - overhead).min(metrics.hero_w).max(1.0);
+    let chip_radius = resolve_radius(vctx.corner_radius, (metrics.filter_h * 0.5).floor());
+    row()
         .key("theme-filter-pill")
-        .size(metrics.inner_w, metrics.filter_h)
-        .px(16.0)
-        .gap(10.0)
+        .h(metrics.filter_h)
+        .max_w(metrics.inner_w)
+        .pl(FILTER_PAD_LEFT)
+        .pr(FILTER_PAD_RIGHT)
+        .gap(FILTER_GAP)
         .items_center()
-        .fill(bg_deep(look))
-        .border(2.0, look.kit.c.border_focus)
-        .radius(resolve_radius(vctx.corner_radius, 8.0))
+        .fill(look.bg_raised)
+        .border(FILTER_BORDER_W, look.border_base)
+        .radius(chip_radius)
         .child(el().key("theme-filter-icon").center().child(icon_el(
             IconName::Search,
-            18.0_f32.min((15.0 * metrics.font_scale).ceil()),
+            search_icon,
             look.text_base,
-        )));
-    if state.filter.is_empty() {
-        return bar.child(
-            text("Type to search themes")
-                .key("theme-filter-placeholder")
-                .grow(1.0)
-                .min_w(0.0)
-                .font(body_font(
-                    look,
-                    FontSpec {
-                        size: 14.0,
-                        weight: 400.0,
-                    },
-                ))
-                .color(look.text_muted)
-                .ellipsis("\u{2026}"),
-        );
-    }
-    let dispatch = Arc::clone(&vctx.dispatch);
-    bar = bar
-        .child(render_search_query(&state.filter, metrics, vctx))
-        .child(el().grow(1.0))
-        .child(
-            el().key("theme-filter-clear")
-                .label("Clear search (Esc)")
-                .size(28.0, 28.0)
-                .radius(resolve_radius(vctx.corner_radius, 5.0))
-                .center()
-                .hover_fill(look.kit.c.hover)
-                .on_press(move |host: &mut ComponentHost| {
-                    dispatch(ThemePickerAction::ClearFilter, host);
-                })
-                .child(icon_el(IconName::Close, 15.0, look.text_base)),
-        );
-    bar
+        )))
+        .child(render_filter_query(
+            &state.filter,
+            text_max_w,
+            metrics,
+            vctx,
+        ))
+        .child(render_filter_clear_button(clear_size, chip_radius, vctx))
 }
 
 fn render_nav_button(spec: NavButtonSpec, metrics: &Metrics, vctx: &ViewCtx<'_>) -> El {
@@ -869,7 +885,8 @@ pub(super) fn render_theme_picker(vctx: &ViewCtx<'_>) -> El {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let metrics = compute_metrics(vctx.output_size, vctx.look.font_scale());
+    let has_filter = !state.filter.is_empty();
+    let metrics = compute_metrics(vctx.output_size, vctx.look.font_scale(), has_filter);
     if let Ok(mut guard) = vctx.state_ref.lock() {
         guard.last_hero_w = metrics.hero_w;
     }
@@ -884,8 +901,11 @@ pub(super) fn render_theme_picker(vctx: &ViewCtx<'_>) -> El {
         .gap(metrics.layout_gap)
         .fill(vctx.look.bg_base)
         .border(1.0, vctx.look.border_base)
-        .radius(resolve_radius(vctx.corner_radius, 14.0))
-        .child(render_search_bar(&state, &metrics, vctx))
+        .radius(resolve_radius(vctx.corner_radius, 14.0));
+    if has_filter {
+        layout = layout.child(render_filter_pill(&state, &metrics, vctx));
+    }
+    layout = layout
         .child(render_stage_row(&state, &metrics, vctx))
         .child(render_dot_rail(&state, &metrics, vctx));
     if metrics.show_footer {
