@@ -31,6 +31,17 @@ printf '["%s"]\n' "${TEST_PUB_HEX}" > "${TEST_TRUST_STORE}"
 sed "s/^RELEASE_PUBLIC_KEYS=()/RELEASE_PUBLIC_KEYS=(\"${TEST_PUB_HEX}\")/" "${INSTALLER}" > "${TEST_INSTALLER}"
 chmod +x "${TEST_INSTALLER}"
 
+resolve_real_kylverctl() {
+  if [[ -n "${KYLVERCTL_TEST_BIN:-}" && -x "${KYLVERCTL_TEST_BIN}" ]]; then
+    printf '%s\n' "${KYLVERCTL_TEST_BIN}"
+    return 0
+  fi
+  cargo build --quiet --manifest-path "${REPO_ROOT}/Cargo.toml" -p kylverctl >&2
+  printf '%s\n' "${CARGO_TARGET_DIR:-${REPO_ROOT}/target}/debug/kylverctl"
+}
+
+REAL_KYLVERCTL="$(resolve_real_kylverctl)"
+
 pass() {
   PASS_COUNT=$((PASS_COUNT + 1))
   printf 'PASS: %s\n' "$1"
@@ -150,6 +161,11 @@ if [[ "${1:-}" == "-S" ]]; then
         if ! grep -Fxq "$1" "${MOCK_INSTALLED_PKGS}"; then
           echo "$1" >> "${MOCK_INSTALLED_PKGS}"
         fi
+        if [[ "$1" == "greetd-tuigreet" && -n "${KYLVER_ROOT_PREFIX:-}" ]]; then
+          mkdir -p "${KYLVER_ROOT_PREFIX}/usr/bin"
+          printf '#!/bin/sh\n' > "${KYLVER_ROOT_PREFIX}/usr/bin/tuigreet"
+          chmod 755 "${KYLVER_ROOT_PREFIX}/usr/bin/tuigreet"
+        fi
         shift
         ;;
     esac
@@ -224,6 +240,10 @@ EOF
 echo "kylverctl $*" >> "${MOCK_LOG}"
 if [[ "${1:-}" == "doctor" ]]; then
   echo "doctor: ok"
+  exit 0
+fi
+if [[ "${1:-}" == "login-manager" ]]; then
+  exec "${REAL_KYLVERCTL}" "$@"
 fi
 EOF
 
@@ -287,6 +307,7 @@ run_in_box() {
     MOCK_LSPCI="${MOCK_LSPCI:-}" \
     MOCK_VIRT="${MOCK_VIRT:-none}" \
     MOCK_CURL_DIR="${MOCK_CURL_DIR:-}" \
+    REAL_KYLVERCTL="${REAL_KYLVERCTL}" \
     bash "${installer_bin}" "$@"
 }
 
@@ -583,6 +604,7 @@ EOF
   assert_eq "99-omarchy-login.conf without [Autologin] stays untouched" "${orig_login}" "$(cat "${box}/root/etc/sddm.conf.d/99-omarchy-login.conf")"
   assert_eq "original backup saved on first run" "${orig_autologin}" "$(cat "${box}/state/sddm-backup/files/etc/sddm.conf.d/autologin.conf")"
   log="$(cat "${box}/commands.log")"
+  assert_contains "Omarchy SDDM delegates setup to kylverctl" "${log}" "kylverctl login-manager setup --mode autologin --manager sddm --target omarchy"
   assert_not_contains "Omarchy skips redundant desktop packages" "${log}" "pacman -S"
 
   # Re-run autologin: backup must still contain original Omarchy file.
@@ -611,6 +633,7 @@ EOF
   assert_file_missing "uninstall removes backup dir" "${box}/state/sddm-backup"
   assert_file_exists "uninstall keeps ~/.config/kylver by default" "${box}/home/.config/kylver/theme.toml"
   log="$(cat "${box}/commands.log")"
+  assert_contains "uninstall delegates SDDM restore to kylverctl" "${log}" "kylverctl login-manager restore --state-dir ${box}/state"
   assert_contains "uninstall removes kylver-de via pacman -R" "${log}" "pacman -R --noconfirm kylver-de"
   assert_contains "uninstall reloads systemd --user" "${log}" "systemctl --user daemon-reload"
 
@@ -877,6 +900,7 @@ EOF
   assert_eq "stale SDDM autologin.conf stays untouched when greetd is active" "${orig_stale_sddm}" "$(cat "${box}/root/etc/sddm.conf.d/autologin.conf")"
   assert_eq "original greetd config backed up once" "${orig_greetd}" "$(cat "${box}/state/greetd-backup/files/etc/greetd/config.toml")"
   log="$(cat "${box}/commands.log")"
+  assert_contains "Omarchy greetd delegates setup to kylverctl" "${log}" "kylverctl login-manager setup --mode autologin --manager greetd --target omarchy"
   assert_not_contains "Omarchy greetd autologin skips pacman -S" "${log}" "pacman -S"
 
   # Re-run autologin: original backup must remain intact.
@@ -903,6 +927,23 @@ EOF
   assert_eq "uninstall restores original greetd config.toml" "${orig_greetd}" "$(cat "${box}/root/etc/greetd/config.toml")"
   assert_file_missing "uninstall removes greetd-backup dir" "${box}/state/greetd-backup"
   assert_eq "uninstall leaves stale SDDM untouched" "${orig_stale_sddm}" "$(cat "${box}/root/etc/sddm.conf.d/autologin.conf")"
+  log="$(cat "${box}/commands.log")"
+  assert_contains "uninstall delegates greetd restore to kylverctl" "${log}" "kylverctl login-manager restore --state-dir ${box}/state"
+}
+
+test_uninstall_without_kylverctl_preserves_backups() {
+  local box out
+  box="$(new_sandbox uninstall-no-helper)"
+  setup_os_release "${box}" 'ID=omarchy
+ID_LIKE=arch'
+  mkdir -p "${box}/state/greetd-backup/files/etc/greetd"
+  printf 'orig\n' > "${box}/state/greetd-backup/files/etc/greetd/config.toml"
+  printf 'modified\t/etc/greetd/config.toml\tfiles/etc/greetd/config.toml\n' > "${box}/state/greetd-backup/manifest.tsv"
+  rm -f "${box}/bin/kylverctl"
+
+  out="$(run_in_box "${box}" --uninstall --yes 2>&1)"
+  assert_contains "missing kylverctl warns during uninstall restore" "${out}" "leaving login manager backups intact"
+  assert_file_exists "missing kylverctl preserves backup manifest" "${box}/state/greetd-backup/manifest.tsv"
 }
 
 test_arch_greetd_and_local_pkg() {
@@ -1057,6 +1098,7 @@ main() {
   test_review_regressions
   test_curl_pipe_mode
   test_signed_manifest_and_upgrade
+  test_uninstall_without_kylverctl_preserves_backups
 
   printf '\nSummary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
   [[ "${FAIL_COUNT}" -eq 0 ]]
