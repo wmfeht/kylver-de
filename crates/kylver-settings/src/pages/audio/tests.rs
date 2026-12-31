@@ -37,6 +37,123 @@ fn graph_fixture_groups_discord_call_and_preserves_both_stream_ids() {
 }
 
 #[test]
+fn pairing_ignores_stream_id_order_and_single_side_mute() {
+    use super::model::build_ordered_app_entries;
+    use kylver_services::{AudioStream, AudioStreamRouting};
+
+    let mut snap = InMemorySettingsHost::routing_graph_fixture();
+    snap.streams.sort_by_key(|s| s.id);
+    snap.routing.stream_meta.clear();
+    snap.routing.stream_meta.insert(
+        61,
+        AudioStreamRouting {
+            app_id: Some("com.discordapp.Discord".to_owned()),
+            stream_discriminator: Some("discord-playback".to_owned()),
+            ..AudioStreamRouting::default()
+        },
+    );
+    snap.routing.stream_meta.insert(
+        72,
+        AudioStreamRouting {
+            app_id: Some("com.discordapp.Discord".to_owned()),
+            stream_discriminator: Some("discord-capture".to_owned()),
+            ..AudioStreamRouting::default()
+        },
+    );
+
+    let entries = build_app_entries(&snap);
+    assert_eq!(entries.len(), 4);
+    let discord = entries
+        .iter()
+        .find(|e| e.app_name == "Discord")
+        .expect("single paired Discord entry");
+    assert_eq!(discord.record_stream.expect("rec").id, 72);
+    assert_eq!(discord.playback_stream.expect("play").id, 61);
+
+    let order_before = app_order_keys(&snap);
+    if let Some(play) = snap.streams.iter_mut().find(|s| s.id == 61) {
+        play.muted = true;
+    }
+    let after_entries = build_app_entries(&snap);
+    assert_eq!(after_entries.len(), 4);
+    let order_after = app_order_keys(&snap);
+    assert_eq!(
+        order_before
+            .iter()
+            .map(|k| (&k.app_key, &k.purpose_key))
+            .collect::<Vec<_>>(),
+        order_after
+            .iter()
+            .map(|k| (&k.app_key, &k.purpose_key))
+            .collect::<Vec<_>>()
+    );
+
+    snap.streams.push(AudioStream {
+        id: 10,
+        name: "audacity".to_owned(),
+        description: "Recording".to_owned(),
+        app_name: Some("Audacity".to_owned()),
+        sec_pid: None,
+        direction: AudioStreamDirection::Record,
+        volume: 1.0,
+        volume_pct: 100,
+        muted: false,
+        state: "running".to_owned(),
+    });
+    let mut stable = crate::state::AudioStableOrder::default();
+    stable.reconcile_apps(&order_before);
+    let ordered_names: Vec<String> = build_ordered_app_entries(&snap, &stable)
+        .into_iter()
+        .map(|e| e.app_name)
+        .collect();
+    assert_eq!(
+        ordered_names,
+        vec!["Discord", "Firefox", "OBS Studio", "Spotify", "Audacity"]
+    );
+}
+
+#[test]
+fn leaving_and_reopening_audio_page_resets_stable_order() {
+    let raw_host = Arc::new(InMemorySettingsHost::new());
+    raw_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let host: Arc<dyn KylverSettingsHost> = raw_host.clone();
+    let mut state = SettingsState::new(host, SettingsPage::Audio);
+
+    let initial_sinks: Vec<u32> = state.audio.sinks.iter().map(|d| d.id).collect();
+    assert_eq!(initial_sinks, vec![41, 42]);
+
+    raw_host.mutate_audio_snapshot(|a| {
+        let mut usb = a.sinks[1].clone();
+        usb.id = 30;
+        usb.name = "alsa_output.usb".to_owned();
+        usb.description = "USB DAC".to_owned();
+        a.sinks.push(usb);
+        a.routing.device_meta.insert(
+            30,
+            kylver_services::AudioDeviceIdentity {
+                object_serial: Some(300),
+                device_key: "alsa_output.usb".to_owned(),
+                port_key: Some("USB".to_owned()),
+                can_test_sound: true,
+            },
+        );
+        a.sinks.reverse();
+    });
+    state.refresh_audio();
+    assert_eq!(
+        state.audio.sinks.iter().map(|d| d.id).collect::<Vec<_>>(),
+        vec![41, 42, 30]
+    );
+
+    state.navigate_to(SettingsPage::Appearance);
+    state.navigate_to(SettingsPage::Audio);
+    assert_eq!(
+        state.audio.sinks.iter().map(|d| d.id).collect::<Vec<_>>(),
+        vec![30, 41, 42]
+    );
+}
+
+#[test]
 fn snap_geometry_prefers_direct_hit_then_nearest_within_12px_and_rejects_ties() {
     let mut geo = AudioGraphGeometry::default();
     geo.record_device_card(41, [100.0, 100.0, 200.0, 100.0]);

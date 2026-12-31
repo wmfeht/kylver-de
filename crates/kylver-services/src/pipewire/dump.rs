@@ -358,8 +358,8 @@ pub(super) fn parse_pw_dump_audio_values<'a>(
         }
     }
     dump.nodes.sort_by_key(|n| n.id);
-    dump.sinks.sort_by_key(|s| (!s.is_default, s.id));
-    dump.sources.sort_by_key(|s| (!s.is_default, s.id));
+    dump.sinks.sort_by_key(|s| s.id);
+    dump.sources.sort_by_key(|s| s.id);
     dump.streams.sort_by_key(|s| s.id);
     dump.default_sink_id = dump.sinks.iter().find(|s| s.is_default).map(|s| s.id);
     dump.default_source_id = dump.sources.iter().find(|s| s.is_default).map(|s| s.id);

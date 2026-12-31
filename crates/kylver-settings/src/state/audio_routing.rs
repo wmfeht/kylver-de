@@ -11,8 +11,10 @@ use kylver_services::{
 use rune::TextEdit;
 
 mod geometry;
+mod order;
 use geometry::points_close;
 pub use geometry::{AudioGraphGeometry, DEVICE_SNAP_MARGIN_PX, WIRE_DRAG_THRESHOLD_PX};
+pub use order::{AppOrderKey, AudioStableOrder};
 
 pub const CONFIRM_PULSE_DURATION: Duration = Duration::from_millis(160);
 pub const PENDING_MOVE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -127,6 +129,7 @@ pub struct AudioRoutingUiState {
     pub feedback: Option<RoutingFeedback>,
     pub keyboard_wire_origin: Option<KeyboardWireOrigin>,
     pub last_generation: u64,
+    pub order: AudioStableOrder,
     pub(crate) mic_monitor: super::audio_volume::MicMonitorLease,
     next_request_seq: u64,
 }
@@ -147,6 +150,7 @@ impl Default for AudioRoutingUiState {
             feedback: None,
             keyboard_wire_origin: None,
             last_generation: 0,
+            order: AudioStableOrder::default(),
             mic_monitor: super::audio_volume::MicMonitorLease::default(),
             next_request_seq: 1,
         }

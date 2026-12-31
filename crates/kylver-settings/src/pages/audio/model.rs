@@ -8,6 +8,8 @@ use kylver_services::{
     SavedAudioRouteKey,
 };
 
+use crate::state::{AppOrderKey, AudioStableOrder};
+
 #[derive(Clone, Debug)]
 pub(super) struct AppRoutingEntry<'a> {
     pub entry_id: String,
@@ -81,7 +83,7 @@ pub(super) fn build_app_entries(snapshot: &PipeWireSnapshot) -> Vec<AppRoutingEn
     let mut paired_playback_ids = BTreeSet::new();
 
     for stream in &snapshot.streams {
-        if paired_playback_ids.contains(&stream.id) {
+        if stream.direction != AudioStreamDirection::Record {
             continue;
         }
         let entry = match try_pair_record(snapshot, stream, &by_app, &mut paired_playback_ids) {
@@ -90,7 +92,78 @@ pub(super) fn build_app_entries(snapshot: &PipeWireSnapshot) -> Vec<AppRoutingEn
         };
         entries.push(entry);
     }
+    for stream in &snapshot.streams {
+        if stream.direction == AudioStreamDirection::Playback
+            && !paired_playback_ids.contains(&stream.id)
+        {
+            entries.push(single_entry(stream));
+        }
+    }
+    entries.sort_by_cached_key(|entry| {
+        let key = entry_order_key(snapshot, entry);
+        (
+            key.app_name_lower,
+            key.app_key,
+            key.purpose_key,
+            key.primary_stream_id,
+        )
+    });
     entries
+}
+
+#[must_use]
+pub(super) fn build_ordered_app_entries<'a>(
+    snapshot: &'a PipeWireSnapshot,
+    order: &AudioStableOrder,
+) -> Vec<AppRoutingEntry<'a>> {
+    let mut entries = build_app_entries(snapshot);
+    if order.is_empty_apps() {
+        return entries;
+    }
+    let keys: Vec<AppOrderKey> = entries
+        .iter()
+        .map(|entry| entry_order_key(snapshot, entry))
+        .collect();
+    let indices = order.order_app_indices(&keys);
+    let mut slots: Vec<Option<AppRoutingEntry<'a>>> = entries.drain(..).map(Some).collect();
+    indices
+        .into_iter()
+        .filter_map(|idx| slots[idx].take())
+        .collect()
+}
+
+#[must_use]
+pub(crate) fn app_order_keys(snapshot: &PipeWireSnapshot) -> Vec<AppOrderKey> {
+    build_app_entries(snapshot)
+        .iter()
+        .map(|entry| entry_order_key(snapshot, entry))
+        .collect()
+}
+
+fn entry_order_key(snapshot: &PipeWireSnapshot, entry: &AppRoutingEntry<'_>) -> AppOrderKey {
+    let (primary, _) = entry.primary_stream(None);
+    let stream_ids = match (entry.playback_stream, entry.record_stream) {
+        (Some(play), Some(rec)) => vec![play.id, rec.id],
+        (Some(play), None) => vec![play.id],
+        (None, Some(rec)) => vec![rec.id],
+        (None, None) => unreachable!("AppRoutingEntry always has at least one stream"),
+    };
+    let media_role = snapshot
+        .routing
+        .stream_meta
+        .get(&primary.id)
+        .and_then(|m| m.media_role.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    AppOrderKey {
+        app_key: app_group_key(snapshot, primary),
+        purpose_key: stream_purpose_key(snapshot, primary),
+        media_role,
+        app_name_lower: entry.app_name.to_ascii_lowercase(),
+        primary_stream_id: primary.id,
+        stream_ids,
+    }
 }
 
 fn group_streams_by_app(snapshot: &PipeWireSnapshot) -> BTreeMap<String, Vec<&AudioStream>> {
@@ -151,7 +224,7 @@ fn stream_purpose_key(snapshot: &PipeWireSnapshot, stream: &AudioStream) -> Stri
     {
         return disc.to_ascii_lowercase();
     }
-    format_stream_labels(stream).1.to_ascii_lowercase()
+    raw_stream_subtitle(stream).to_ascii_lowercase()
 }
 
 fn find_unambiguous_playback_pair<'a>(
@@ -218,8 +291,8 @@ fn pair_single_bidirectional<'a>(
     if total_rec != 1 || total_play.len() != 1 {
         return None;
     }
-    let (_, rec_sub) = format_stream_labels(rec);
-    let (_, play_sub) = format_stream_labels(total_play[0]);
+    let rec_sub = raw_stream_subtitle(rec);
+    let play_sub = raw_stream_subtitle(total_play[0]);
     rec_sub
         .eq_ignore_ascii_case(&play_sub)
         .then_some(total_play[0])
@@ -264,8 +337,7 @@ fn single_entry(stream: &AudioStream) -> AppRoutingEntry<'_> {
     }
 }
 
-#[must_use]
-pub(super) fn format_stream_labels(stream: &AudioStream) -> (String, String) {
+fn resolve_stream_title_and_desc(stream: &AudioStream) -> (String, Option<&str>) {
     let app = stream
         .app_name
         .as_deref()
@@ -282,6 +354,19 @@ pub(super) fn format_stream_labels(stream: &AudioStream) -> (String, String) {
         .filter(|d| !d.eq_ignore_ascii_case(&title))
         .map(|d| strip_app_prefix(d, &title))
         .filter(|d| !d.is_empty());
+    (title, distinct_desc)
+}
+
+fn raw_stream_subtitle(stream: &AudioStream) -> String {
+    resolve_stream_title_and_desc(stream)
+        .1
+        .unwrap_or("")
+        .to_owned()
+}
+
+#[must_use]
+pub(super) fn format_stream_labels(stream: &AudioStream) -> (String, String) {
+    let (title, distinct_desc) = resolve_stream_title_and_desc(stream);
     let subtitle = match (distinct_desc, stream.muted) {
         (Some(d), true) => format!("{d} \u{00B7} Muted"),
         (Some(d), false) => d.to_owned(),

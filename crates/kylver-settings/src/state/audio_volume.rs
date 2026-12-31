@@ -164,7 +164,13 @@ impl SettingsState {
         let mut next = self.host.load_audio();
         let _ = self.drain_async_audio_volume_errors();
         self.apply_audio_volume_holds(&mut next, Instant::now());
+        if self.page == super::SettingsPage::Audio {
+            self.stabilize_audio_snapshot(&mut next);
+        }
         self.audio = next;
+        if self.page == super::SettingsPage::Audio {
+            self.sync_audio_app_order();
+        }
         self.reconcile_audio_routing();
         self.sync_audio_mic_monitor();
     }
@@ -173,9 +179,15 @@ impl SettingsState {
         let mut next = self.host.load_audio();
         let had_error = self.drain_async_audio_volume_errors();
         self.apply_audio_volume_holds(&mut next, Instant::now());
+        if self.page == super::SettingsPage::Audio {
+            self.stabilize_audio_snapshot(&mut next);
+        }
         let changed = next != self.audio;
         if changed {
             self.audio = next;
+            if self.page == super::SettingsPage::Audio {
+                self.sync_audio_app_order();
+            }
         }
         let pulse_expired = self.audio_routing.prune_expired_pulse(Instant::now());
         let had_pending = !self.audio_routing.pending_moves.is_empty();

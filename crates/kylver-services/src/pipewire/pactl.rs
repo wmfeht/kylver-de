@@ -86,7 +86,7 @@ pub fn parse_pactl_devices_json(
         });
     }
 
-    devices.sort_by_key(|d| (!d.is_default, d.id));
+    devices.sort_by_key(|d| d.id);
     Ok(devices)
 }
 

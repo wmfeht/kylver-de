@@ -26,6 +26,18 @@ export type AudioStreamEntry = {
 	state: string,
 }
 
+export type DeviceOrderSlot = {
+	id: number,
+	name: string,
+}
+
+export type StreamOrderSlot = {
+	id: number,
+	app_key: string,
+	direction: string,
+	label_key: string,
+}
+
 export type AudioState = {
 	config: { [string]: any },
 	show_percentage: boolean,
@@ -33,6 +45,9 @@ export type AudioState = {
 	sinks: { AudioDeviceEntry },
 	sources: { AudioDeviceEntry },
 	streams: { AudioStreamEntry },
+	sink_order: { DeviceOrderSlot },
+	source_order: { DeviceOrderSlot },
+	stream_order: { StreamOrderSlot },
 	default_sink_id: number?,
 	default_source_id: number?,
 	panel_open: boolean,
@@ -48,6 +63,203 @@ local ROW_PAD_H = 12
 local ROW_INNER_GAP = 4
 local SECTION_HEADER_GAP = 6
 local SECTION_GAP = 12
+local MAX_ORDER_SLOTS = 128
+
+local function trim(value: string?): string
+	if type(value) ~= "string" then
+		return ""
+	end
+	local trimmed = string.match(value, "^%s*(.-)%s*$")
+	return trimmed or ""
+end
+
+local function prune_slots<T>(slots: { T }, taken: { boolean }): { T }
+	if #slots <= MAX_ORDER_SLOTS then
+		return slots
+	end
+	local kept: { T } = {}
+	for idx, slot in ipairs(slots) do
+		if taken[idx] then
+			table.insert(kept, slot)
+		end
+	end
+	return kept
+end
+
+local function sorted_unmatched_indices<T>(items: { T }, assigned: { [number]: number }, get_id: (T) -> number): { number }
+	local unmatched: { number } = {}
+	for idx = 1, #items do
+		if assigned[idx] == nil then
+			table.insert(unmatched, idx)
+		end
+	end
+	table.sort(unmatched, function(a: number, b: number): boolean
+		return get_id(items[a]) < get_id(items[b])
+	end)
+	return unmatched
+end
+
+local function reorder_by_slot<T>(items: { T }, assigned: { [number]: number }): { T }
+	local indices: { number } = {}
+	for idx = 1, #items do
+		table.insert(indices, idx)
+	end
+	table.sort(indices, function(a: number, b: number): boolean
+		return (assigned[a] or 0) < (assigned[b] or 0)
+	end)
+	local ordered: { T } = {}
+	for _, idx in ipairs(indices) do
+		table.insert(ordered, items[idx])
+	end
+	return ordered
+end
+
+local function device_id(dev: AudioDeviceEntry): number
+	return dev.id
+end
+
+local function stream_id(st: AudioStreamEntry): number
+	return st.id
+end
+
+function Panel.stabilize_devices(
+	prev_slots: { DeviceOrderSlot },
+	devices: { AudioDeviceEntry }
+): ({ AudioDeviceEntry }, { DeviceOrderSlot })
+	local slots: { DeviceOrderSlot } = {}
+	for _, slot in ipairs(prev_slots) do
+		table.insert(slots, { id = slot.id, name = slot.name })
+	end
+	local taken: { boolean } = {}
+	local assigned: { [number]: number } = {}
+
+	for d_idx, dev in ipairs(devices) do
+		local name = trim(dev.name)
+		for s_idx, slot in ipairs(slots) do
+			if not taken[s_idx] and slot.id == dev.id and (slot.name == name or slot.name == "" or name == "") then
+				if slot.name == "" and name ~= "" then
+					slot.name = name
+				end
+				taken[s_idx] = true
+				assigned[d_idx] = s_idx
+				break
+			end
+		end
+	end
+
+	for _, d_idx in ipairs(sorted_unmatched_indices(devices, assigned, device_id)) do
+		local dev = devices[d_idx]
+		local name = trim(dev.name)
+		if name ~= "" then
+			for s_idx, slot in ipairs(slots) do
+				if not taken[s_idx] and slot.name == name then
+					slot.id = dev.id
+					taken[s_idx] = true
+					assigned[d_idx] = s_idx
+					break
+				end
+			end
+		end
+	end
+
+	for _, d_idx in ipairs(sorted_unmatched_indices(devices, assigned, device_id)) do
+		local dev = devices[d_idx]
+		table.insert(slots, { id = dev.id, name = trim(dev.name) })
+		local s_idx = #slots
+		taken[s_idx] = true
+		assigned[d_idx] = s_idx
+	end
+
+	return reorder_by_slot(devices, assigned), prune_slots(slots, taken)
+end
+
+function Panel.stabilize_streams(
+	prev_slots: { StreamOrderSlot },
+	streams: { AudioStreamEntry }
+): ({ AudioStreamEntry }, { StreamOrderSlot })
+	local slots: { StreamOrderSlot } = {}
+	for _, slot in ipairs(prev_slots) do
+		table.insert(slots, {
+			id = slot.id,
+			app_key = slot.app_key,
+			direction = slot.direction,
+			label_key = slot.label_key,
+		})
+	end
+	local app_keys: { string } = {}
+	local label_keys: { string } = {}
+	for idx, st in ipairs(streams) do
+		local app_raw = trim(st.app_name)
+		app_keys[idx] = string.lower(if app_raw ~= "" then app_raw else trim(st.name))
+		label_keys[idx] = string.lower(trim(st.description))
+	end
+
+	local taken: { boolean } = {}
+	local assigned: { [number]: number } = {}
+
+	for idx, st in ipairs(streams) do
+		local app_key = app_keys[idx]
+		for s_idx, slot in ipairs(slots) do
+			if not taken[s_idx] and slot.id == st.id and slot.app_key == app_key and slot.direction == st.direction then
+				slot.label_key = label_keys[idx]
+				taken[s_idx] = true
+				assigned[idx] = s_idx
+				break
+			end
+		end
+	end
+
+	for _, idx in ipairs(sorted_unmatched_indices(streams, assigned, stream_id)) do
+		local st = streams[idx]
+		local app_key = app_keys[idx]
+		if app_key ~= "" then
+			for s_idx, slot in ipairs(slots) do
+				if
+					not taken[s_idx]
+					and slot.app_key == app_key
+					and slot.direction == st.direction
+					and slot.label_key == label_keys[idx]
+				then
+					slot.id = st.id
+					taken[s_idx] = true
+					assigned[idx] = s_idx
+					break
+				end
+			end
+		end
+	end
+
+	for _, idx in ipairs(sorted_unmatched_indices(streams, assigned, stream_id)) do
+		local st = streams[idx]
+		local app_key = app_keys[idx]
+		if app_key ~= "" then
+			for s_idx, slot in ipairs(slots) do
+				if not taken[s_idx] and slot.app_key == app_key and slot.direction == st.direction then
+					slot.id = st.id
+					slot.label_key = label_keys[idx]
+					taken[s_idx] = true
+					assigned[idx] = s_idx
+					break
+				end
+			end
+		end
+	end
+
+	for _, idx in ipairs(sorted_unmatched_indices(streams, assigned, stream_id)) do
+		local st = streams[idx]
+		table.insert(slots, {
+			id = st.id,
+			app_key = app_keys[idx],
+			direction = st.direction,
+			label_key = label_keys[idx],
+		})
+		local s_idx = #slots
+		taken[s_idx] = true
+		assigned[idx] = s_idx
+	end
+
+	return reorder_by_slot(streams, assigned), prune_slots(slots, taken)
+end
 
 function Panel.default_sink(state: AudioState): AudioDeviceEntry?
 	if state.default_sink_id ~= nil then

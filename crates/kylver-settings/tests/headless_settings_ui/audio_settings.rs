@@ -866,3 +866,199 @@ fn list_keeps_dual_streams_distinct_and_feedback_and_mic_meter_stay_scoped() {
         Some(52)
     );
 }
+
+fn sorted_keys_by_y(els: &[rune::ElementInfo], prefix: &str) -> Vec<String> {
+    let mut matched: Vec<(f32, String)> = els
+        .iter()
+        .filter(|e| !e.exiting)
+        .filter_map(|e| {
+            let key = e.key.as_deref()?;
+            key.starts_with(prefix).then(|| (e.rect[1], key.to_owned()))
+        })
+        .collect();
+    matched.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matched.into_iter().map(|(_, k)| k).collect()
+}
+
+fn graph_sink_order(rt: &Panel) -> Vec<String> {
+    sorted_keys_by_y(&rt.runtime().elements(), "audio-graph-device-")
+        .into_iter()
+        .filter(|k| k.ends_with("-41") || k.ends_with("-42") || k.ends_with("-30"))
+        .collect()
+}
+
+fn graph_source_order(rt: &Panel) -> Vec<String> {
+    sorted_keys_by_y(&rt.runtime().elements(), "audio-graph-device-")
+        .into_iter()
+        .filter(|k| k.ends_with("-51") || k.ends_with("-52"))
+        .collect()
+}
+
+#[test]
+fn graph_list_and_devices_views_keep_stable_order_across_mutations_and_recreation() {
+    use kylver_services::{AudioDeviceIdentity, AudioStream, AudioStreamRouting};
+
+    let (host, mut rt) = open_graph_fixture((1280.0, 900.0));
+    step_expect_frame(&mut rt, "stable graph init");
+    let init_sinks = graph_sink_order(&rt);
+    let init_sources = graph_source_order(&rt);
+    let init_apps = sorted_keys_by_y(&rt.runtime().elements(), "audio-graph-app-");
+    assert_eq!(
+        init_sinks,
+        vec!["audio-graph-device-41", "audio-graph-device-42"]
+    );
+    assert_eq!(
+        init_sources,
+        vec!["audio-graph-device-51", "audio-graph-device-52"]
+    );
+    assert_eq!(
+        init_apps,
+        vec![
+            "audio-graph-app-call-72-61",
+            "audio-graph-app-stream-63",
+            "audio-graph-app-stream-71",
+            "audio-graph-app-stream-62",
+        ]
+    );
+
+    host.mutate_audio_snapshot(|a| {
+        a.sinks.reverse();
+        a.sources.reverse();
+        for s in &mut a.sinks {
+            s.is_default = s.id == 42;
+        }
+        a.default_sink_id = Some(42);
+        for s in &mut a.sources {
+            s.is_default = s.id == 52;
+        }
+        a.default_source_id = Some(52);
+        if let Some(st) = a.streams.iter_mut().find(|s| s.id == 61) {
+            st.muted = true;
+            st.volume = 0.5;
+            st.volume_pct = 50;
+        }
+    });
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        s.audio_move_stream(AudioMoveIntent {
+            stream_id: 61,
+            direction: AudioStreamDirection::Playback,
+            target_device_id: 42,
+        });
+        true
+    });
+    step_expect_frame(&mut rt, "after default mute volume and routing changes");
+    assert_eq!(graph_sink_order(&rt), init_sinks);
+    assert_eq!(graph_source_order(&rt), init_sources);
+    assert_eq!(
+        sorted_keys_by_y(&rt.runtime().elements(), "audio-graph-app-"),
+        init_apps
+    );
+
+    host.mutate_audio_snapshot(|a| {
+        let mut usb = a.sinks[0].clone();
+        usb.id = 30;
+        usb.name = "alsa_output.usb".to_owned();
+        usb.description = "USB DAC".to_owned();
+        usb.is_default = false;
+        a.sinks.insert(0, usb);
+        a.routing.device_meta.insert(
+            30,
+            AudioDeviceIdentity {
+                object_serial: Some(300),
+                device_key: "alsa_output.usb".to_owned(),
+                port_key: Some("USB".to_owned()),
+                can_test_sound: true,
+            },
+        );
+        if let Some(sp) = a.streams.iter_mut().find(|s| s.id == 62) {
+            sp.id = 95;
+        }
+        if let Some(meta) = a.routing.stream_meta.remove(&62) {
+            a.routing.stream_meta.insert(95, meta);
+        }
+        a.streams.push(AudioStream {
+            id: 10,
+            name: "audacity".to_owned(),
+            description: "Recording".to_owned(),
+            app_name: Some("Audacity".to_owned()),
+            sec_pid: None,
+            direction: AudioStreamDirection::Record,
+            volume: 1.0,
+            volume_pct: 100,
+            muted: false,
+            state: "running".to_owned(),
+        });
+        a.routing.stream_meta.insert(
+            10,
+            AudioStreamRouting {
+                app_id: Some("org.audacityteam.Audacity".to_owned()),
+                media_role: Some("Production".to_owned()),
+                stream_discriminator: Some("Production".to_owned()),
+                observed_route: ObservedRoute::Direct {
+                    device_id: 52,
+                    device_serial: Some(520),
+                },
+                ..AudioStreamRouting::default()
+            },
+        );
+    });
+    let _ = rt.update_state(|s, _| {
+        s.refresh_audio();
+        true
+    });
+    step_expect_frame(
+        &mut rt,
+        "graph after new lower-id device and recreated stream",
+    );
+    assert_eq!(
+        graph_sink_order(&rt),
+        vec![
+            "audio-graph-device-41",
+            "audio-graph-device-42",
+            "audio-graph-device-30",
+        ]
+    );
+    assert_eq!(
+        sorted_keys_by_y(&rt.runtime().elements(), "audio-graph-app-"),
+        vec![
+            "audio-graph-app-call-72-61",
+            "audio-graph-app-stream-63",
+            "audio-graph-app-stream-71",
+            "audio-graph-app-stream-95",
+            "audio-graph-app-stream-10",
+        ]
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_select_view(AudioViewMode::List);
+        true
+    });
+    step_expect_frame(&mut rt, "list view stable order");
+    assert_eq!(
+        sorted_keys_by_y(&rt.runtime().elements(), "audio-list-row-"),
+        vec![
+            "audio-list-row-call-72-61",
+            "audio-list-row-stream-63",
+            "audio-list-row-stream-71",
+            "audio-list-row-stream-95",
+            "audio-list-row-stream-10",
+        ]
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_select_view(AudioViewMode::Devices);
+        true
+    });
+    step_expect_frame(&mut rt, "devices view stable order");
+    assert_eq!(
+        sorted_keys_by_y(&rt.runtime().elements(), "audio-device-row-"),
+        vec![
+            "audio-device-row-51",
+            "audio-device-row-52",
+            "audio-device-row-41",
+            "audio-device-row-42",
+            "audio-device-row-30",
+        ]
+    );
+}
