@@ -15,6 +15,7 @@ pub(super) struct OrderedVisibleWindow {
     pub(super) outgoing: bool,
     pub(super) in_overview: bool,
     pub(super) transparency: EffectiveWindowTransparency,
+    pub(super) compositor_blur_overrides_client: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -116,6 +117,7 @@ fn push_visible_window(
     pose: WindowPose,
     flags: (bool, bool),
     transparency: EffectiveWindowTransparency,
+    compositor_blur_overrides_client: bool,
 ) {
     out.push(OrderedVisibleWindow {
         id: win.id,
@@ -126,6 +128,7 @@ fn push_visible_window(
         outgoing: flags.0,
         in_overview: flags.1,
         transparency,
+        compositor_blur_overrides_client,
     });
 }
 
@@ -136,13 +139,22 @@ fn push_state_visible_window(
     pose: WindowPose,
     flags: (bool, bool),
 ) {
-    let transparency = if flags.1 {
-        EffectiveWindowTransparency::OPAQUE
+    let (transparency, compositor_blur_overrides_client) = if flags.1 {
+        (EffectiveWindowTransparency::OPAQUE, true)
     } else {
         let is_focused = state.core.focused_window() == Some(win.id);
-        state.resolve_window_transparency(win.id, is_focused, win.fullscreen)
+        let eff = state.resolve_window_transparency(win.id, is_focused, win.fullscreen);
+        let overrides = state.window_compositor_blur_overrides_client(win.id);
+        (eff, overrides)
     };
-    push_visible_window(out, win, pose, flags, transparency);
+    push_visible_window(
+        out,
+        win,
+        pose,
+        flags,
+        transparency,
+        compositor_blur_overrides_client,
+    );
 }
 
 fn collect_isolated_window(
@@ -166,6 +178,7 @@ fn collect_isolated_window(
         translate_pose_by_origin(pose, query.logical_origin),
         (false, false),
         EffectiveWindowTransparency::OPAQUE,
+        true,
     );
 }
 

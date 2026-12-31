@@ -2,6 +2,7 @@
 
 use kylver_gpu::wgpu;
 mod backdrop_blur;
+mod background_effect;
 mod buffer_caches;
 mod capture;
 mod damage;

@@ -23,7 +23,12 @@ use kylver_protocol::{
 use kylver_tokens::XdgEnv;
 use kylver_tokens::rules::{TransparencyRuleSection, WindowRule};
 use serde::Deserialize;
-use smithay::reexports::wayland_server::Resource;
+use smithay::{
+    reexports::wayland_server::Resource,
+    wayland::compositor::{TraversalAction, with_surface_tree_downward},
+};
+
+use crate::xwayland::ManagedWindow;
 
 use super::KylverState;
 
@@ -313,6 +318,76 @@ impl KylverState {
         };
         let is_focused = self.core.focused_window() == Some(id);
         self.resolve_window_transparency(id, is_focused, win.fullscreen)
+    }
+
+    #[must_use]
+    pub fn client_backdrop_blur_px(&self) -> u32 {
+        let theme = self.theme_store.snapshot();
+        let trans = &theme.tokens.transparency;
+        // Bundled opaque presets (including the default `everfjord` theme) set
+        // `enabled = Some(false)` to keep shell chrome opaque while leaving
+        // `frosted_glass` and `backdrop_blur` configured; client-requested blur
+        // should remain available unless `frosted_glass` or `backdrop_blur` disables it.
+        if !trans.frosted_glass {
+            return 0;
+        }
+        if trans.backdrop_blur.is_finite() && trans.backdrop_blur > 0.0 {
+            trans.backdrop_blur.round().clamp(1.0, 64.0) as u32
+        } else {
+            0
+        }
+    }
+
+    #[must_use]
+    pub fn window_compositor_blur_overrides_client(&self, id: WindowId) -> bool {
+        if self
+            .transparency_rule_match_for_window(id)
+            .is_some_and(|(_, section)| section.blur.is_some())
+        {
+            return true;
+        }
+        let eff = self.resolve_window_transparency_for_current_state(id);
+        eff.blur_enabled && eff.blur_px > 0
+    }
+
+    #[must_use]
+    pub fn window_has_effective_client_blur(&self, id: WindowId) -> bool {
+        if self.client_backdrop_blur_px() == 0 || self.window_compositor_blur_overrides_client(id) {
+            return false;
+        }
+        let Some(wl_surface) = self.windows.get(&id).and_then(ManagedWindow::wl_surface) else {
+            return false;
+        };
+        let root_id = wl_surface.id();
+        let found = std::cell::Cell::new(false);
+        with_surface_tree_downward(
+            &wl_surface,
+            (),
+            |_, _, ()| {
+                if found.get() {
+                    TraversalAction::SkipChildren
+                } else {
+                    TraversalAction::DoChildren(())
+                }
+            },
+            |surf, states, ()| {
+                if found.get() {
+                    return;
+                }
+                let is_root = surf.id() == root_id;
+                if let Some(sz) =
+                    super::surface_geometry::surface_local_logical_size(states, is_root, None)
+                    && crate::background_effect::states_have_effective_blur_region(
+                        states,
+                        (sz.w, sz.h),
+                    )
+                {
+                    found.set(true);
+                }
+            },
+            |_, _, ()| !found.get(),
+        );
+        found.get()
     }
 }
 

@@ -810,6 +810,7 @@ mod tests {
                 blur_px: 8,
                 ..kylver_core::rules::EffectiveWindowTransparency::default()
             },
+            compositor_blur_overrides_client: true,
         }
     }
 

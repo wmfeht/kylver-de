@@ -2,6 +2,7 @@
 
 mod backdrop;
 mod capture;
+mod client_blur;
 mod crossfade;
 mod cursor;
 mod damage;

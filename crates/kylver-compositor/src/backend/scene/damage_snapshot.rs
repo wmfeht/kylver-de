@@ -562,11 +562,40 @@ fn push_rune_window_damage_element(
     true
 }
 
+fn mix_client_blur_into_damage(
+    elem: &mut TrackedDamageElement,
+    plans: &[super::client_blur::ClientBlurPlan],
+    proj: DamageProjection,
+) {
+    if plans.is_empty() {
+        return;
+    }
+    fnv1a_mix_u64(&mut elem.state_hash, 0xB102_0001);
+    fnv1a_mix_u64(&mut elem.state_hash, plans.len() as u64);
+    let mut halo_logical: Option<Rect> = None;
+    for plan in plans {
+        let br = &plan.blur_region;
+        fnv1a_mix_u64(&mut elem.state_hash, u64::from(br.blur_px));
+        for v in [br.rect.x, br.rect.y, br.rect.width, br.rect.height] {
+            fnv1a_mix_u64(&mut elem.state_hash, u64::from(v.to_bits()));
+        }
+        for r in br.corner_radii_px {
+            fnv1a_mix_u64(&mut elem.state_hash, u64::from(r.to_bits()));
+        }
+        let (_, halo) = blur_region_extents(br, proj.scene_scale);
+        if let Some(next_halo) = halo {
+            halo_logical = Some(halo_logical.map_or(next_halo, |prev| union_rect(prev, next_halo)));
+        }
+    }
+    elem.blur_halo_bounds = halo_logical.and_then(|r| proj.project_rect(r));
+}
+
 fn build_window_node_damage_element(
     input: &DamageSnapshotInput<'_>,
     win_id: WindowId,
     layout: &SurfaceQuadLayout<'_>,
     node: (&WlSurface, bool, Point<i32, Logical>),
+    client_blur_px: u32,
 ) -> Option<TrackedDamageElement> {
     let (surf, is_root, sub_offset) = node;
     let resolved = input.synced.get(surf)?;
@@ -597,13 +626,24 @@ fn build_window_node_damage_element(
         color_uniforms: color.uniforms,
         icc_digest: color.icc_digest,
     };
-    build_surface_damage_element(input.tracker, &spec, input.projection())
+    let mut elem = build_surface_damage_element(input.tracker, &spec, input.projection())?;
+    let plans = super::client_blur::window_node_client_blur_plans(
+        surf,
+        is_root,
+        sub_offset,
+        layout,
+        resolved,
+        client_blur_px,
+    );
+    mix_client_blur_into_damage(&mut elem, &plans, input.projection());
+    Some(elem)
 }
 
 fn push_window_surface_elements(
     input: &DamageSnapshotInput<'_>,
     win_id: WindowId,
     layout: &SurfaceQuadLayout<'_>,
+    client_blur_px: u32,
     out: &mut Vec<TrackedDamageElement>,
 ) {
     let Some(window) = input.state.windows.get(&win_id) else {
@@ -635,6 +675,7 @@ fn push_window_surface_elements(
             win_id,
             layout,
             (&surf, surf.id() == root_id, sub_offset),
+            client_blur_px,
         ) {
             out.push(elem);
         }
@@ -721,7 +762,17 @@ fn push_single_managed_window_damage(
         px_per_logical: input.px_per_logical,
         snap_pixel_grid,
     };
-    push_window_surface_elements(input, item.id, &layout, out);
+    let client_blur_px = if !item.in_overview
+        && !input.isolating_window
+        && !item.compositor_blur_overrides_client
+        && surface_pose.is_identity_transform()
+        && surface_pose.opacity > 0.01
+    {
+        input.state.client_backdrop_blur_px()
+    } else {
+        0
+    };
+    push_window_surface_elements(input, item.id, &layout, client_blur_px, out);
 }
 
 fn push_managed_window_elements(
@@ -738,11 +789,17 @@ fn push_managed_window_elements(
 fn push_surface_tree_damage(
     input: &DamageSnapshotInput<'_>,
     root_and_origin: (&WlSurface, (i32, i32), f32, Option<WindowId>),
+    apply_client_blur: bool,
     key_fn: impl Fn(u64) -> DamageElementKey,
     out: &mut Vec<TrackedDamageElement>,
 ) -> bool {
     let (root, origin, opacity, owner_window_id) = root_and_origin;
     let proj = input.projection();
+    let blur_px = if apply_client_blur && opacity > 0.01 {
+        input.state.client_backdrop_blur_px()
+    } else {
+        0
+    };
     let mut pushed = false;
     for (surf, sub_offset) in collect_surface_tree_back_to_front(root, origin) {
         let Some(resolved) = input.synced.get(&surf) else {
@@ -773,7 +830,10 @@ fn push_surface_tree_damage(
             color_uniforms: color.uniforms,
             icc_digest: color.icc_digest,
         };
-        if let Some(elem) = build_surface_damage_element(input.tracker, &spec, proj) {
+        if let Some(mut elem) = build_surface_damage_element(input.tracker, &spec, proj) {
+            let plans =
+                super::client_blur::rect_surface_client_blur_plans(&surf, resolved, dst, blur_px);
+            mix_client_blur_into_damage(&mut elem, &plans, proj);
             out.push(elem);
             pushed = true;
         }
@@ -811,6 +871,7 @@ fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDam
             let _ = push_surface_tree_damage(
                 input,
                 (popup.wl_surface(), origin, item.pose.opacity, Some(item.id)),
+                true,
                 DamageElementKey::PopupSurface,
                 out,
             );
@@ -911,6 +972,7 @@ fn push_ime_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<Tracke
                 1.0,
                 parent_win,
             ),
+            false,
             DamageElementKey::ImePopupSurface,
             out,
         );
@@ -988,6 +1050,7 @@ fn push_dnd_icon_damage(
     let _ = push_surface_tree_damage(
         input,
         (&dnd_icon.surface, origin, 1.0, None),
+        false,
         DamageElementKey::DndIconSurface,
         out,
     );
@@ -1013,6 +1076,7 @@ fn push_client_cursor_damage(
     push_surface_tree_damage(
         input,
         (cursor_surface, origin, 1.0, None),
+        false,
         DamageElementKey::ClientCursorSurface,
         out,
     )
@@ -1111,7 +1175,14 @@ fn push_snapped_surface_tree_damage(
             color_uniforms: color.uniforms,
             icc_digest: color.icc_digest,
         };
-        if let Some(elem) = build_surface_damage_element(input.tracker, &spec, proj) {
+        if let Some(mut elem) = build_surface_damage_element(input.tracker, &spec, proj) {
+            let plans = super::client_blur::rect_surface_client_blur_plans(
+                &surf,
+                resolved,
+                draw_rect,
+                input.state.client_backdrop_blur_px(),
+            );
+            mix_client_blur_into_damage(&mut elem, &plans, proj);
             out.push(elem);
         }
     }
@@ -1595,6 +1666,7 @@ mod layer_shell_tests {
                 native_source: kylver_core::rules::NativeTransparencySource::None,
                 fullscreen_exempted: false,
             },
+            compositor_blur_overrides_client: true,
         };
         let content = Rect::new(100.0, 100.0, 400.0, 300.0);
         let (_, no_underlay_halo) =

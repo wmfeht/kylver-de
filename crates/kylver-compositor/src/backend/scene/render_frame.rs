@@ -425,6 +425,7 @@ where
         grabbed_id: state.core.grabbed_window(),
         wallpaper_blur_layers,
         clear_color: prepared.colors.clear_color,
+        client_blur_px: state.client_backdrop_blur_px(),
     }
 }
 
@@ -455,15 +456,45 @@ impl StageBSceneHost {
         if top_above_stage {
             emit_panel_layer_items(panel_ctx, PanelLayer::Bar, pending_items, planned_backdrops);
         }
-        emit_xdg_popups_layer(pending_items, win_ctx, &prepared.ordered_windows);
+        emit_xdg_popups_layer(
+            pending_items,
+            win_ctx,
+            &prepared.ordered_windows,
+            panel_ctx,
+            planned_backdrops,
+        );
         emit_override_redirect_layer(pending_items, win_ctx);
         if top_above_stage {
-            emit_layer_level(pending_items, layer_ctx, LayerLevel::Top);
-            emit_layer_popups_for_layers(pending_items, layer_ctx, NON_OVERLAY_LAYER_LEVELS);
+            emit_layer_level(
+                pending_items,
+                layer_ctx,
+                LayerLevel::Top,
+                panel_ctx,
+                planned_backdrops,
+            );
+            emit_layer_popups_for_layers(
+                pending_items,
+                layer_ctx,
+                NON_OVERLAY_LAYER_LEVELS,
+                panel_ctx,
+                planned_backdrops,
+            );
             emit_panel_layer_items(panel_ctx, PanelLayer::Top, pending_items, planned_backdrops);
         }
-        emit_layer_level(pending_items, layer_ctx, LayerLevel::Overlay);
-        emit_layer_popups_for_layers(pending_items, layer_ctx, OVERLAY_LAYER_LEVELS);
+        emit_layer_level(
+            pending_items,
+            layer_ctx,
+            LayerLevel::Overlay,
+            panel_ctx,
+            planned_backdrops,
+        );
+        emit_layer_popups_for_layers(
+            pending_items,
+            layer_ctx,
+            OVERLAY_LAYER_LEVELS,
+            panel_ctx,
+            planned_backdrops,
+        );
         emit_panel_layer_items(
             panel_ctx,
             PanelLayer::Overlay,
@@ -538,14 +569,26 @@ impl StageBSceneHost {
             prepared.viewport.src_logical_size,
             &prepared.hdr_ctx,
         );
-        emit_layer_level(pending_items, layer_ctx, LayerLevel::Background);
+        emit_layer_level(
+            pending_items,
+            layer_ctx,
+            LayerLevel::Background,
+            panel_ctx,
+            planned_backdrops,
+        );
         emit_panel_layer_items(
             panel_ctx,
             PanelLayer::Background,
             pending_items,
             planned_backdrops,
         );
-        emit_layer_level(pending_items, layer_ctx, LayerLevel::Bottom);
+        emit_layer_level(
+            pending_items,
+            layer_ctx,
+            LayerLevel::Bottom,
+            panel_ctx,
+            planned_backdrops,
+        );
         emit_panel_layer_items(
             panel_ctx,
             PanelLayer::Bottom,
@@ -555,8 +598,20 @@ impl StageBSceneHost {
         let (top_behind_overview, _) = layer_ctx.top_chrome_placement();
         if top_behind_overview {
             emit_panel_layer_items(panel_ctx, PanelLayer::Bar, pending_items, planned_backdrops);
-            emit_layer_level(pending_items, layer_ctx, LayerLevel::Top);
-            emit_layer_popups_for_layers(pending_items, layer_ctx, NON_OVERLAY_LAYER_LEVELS);
+            emit_layer_level(
+                pending_items,
+                layer_ctx,
+                LayerLevel::Top,
+                panel_ctx,
+                planned_backdrops,
+            );
+            emit_layer_popups_for_layers(
+                pending_items,
+                layer_ctx,
+                NON_OVERLAY_LAYER_LEVELS,
+                panel_ctx,
+                planned_backdrops,
+            );
             emit_panel_layer_items(panel_ctx, PanelLayer::Top, pending_items, planned_backdrops);
         }
     }
@@ -606,6 +661,7 @@ impl StageBSceneHost {
             has_fullscreen: prepared.has_fullscreen,
             overview_active: prepared.overview_active,
             show_top_chrome: state.overview_show_top_chrome(),
+            client_blur_px: state.client_backdrop_blur_px(),
         };
         Self::emit_background_layers(
             &panel_ctx,

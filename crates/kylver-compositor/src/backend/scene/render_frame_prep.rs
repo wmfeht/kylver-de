@@ -269,9 +269,9 @@ impl StageBSceneHost {
         &mut self,
         output_id_raw: u32,
         panel_specs: &[PanelDrawSpec],
-        ordered_windows: &[OrderedVisibleWindow],
         has_layer_underlay: bool,
         options: StageBRenderOptions,
+        client_query: &super::client_blur::ActiveClientBlurQuery<'_>,
     ) {
         if options.only_window.is_some() {
             return;
@@ -281,9 +281,10 @@ impl StageBSceneHost {
             &mut active_keys,
             output_id_raw,
             panel_specs,
-            ordered_windows,
+            client_query.ordered_windows,
             has_layer_underlay,
         );
+        super::client_blur::fill_active_client_backdrop_keys(&mut active_keys, client_query);
         let offscreen_output_id =
             output_id_raw | super::render_backdrop::OFFSCREEN_BACKDROP_OUTPUT_BIT;
         let evicted = self.backdrop_blur.retain_cached_panels(|key| {
@@ -445,6 +446,7 @@ impl StageBSceneHost {
         &mut self,
         ctx_and_state: (&VulkanHostContext, &KylverState),
         panel_host_ref: &MemfdPanelHost,
+        synced: &SyncedSurfaceBuffers,
         meta: (
             OutputRenderTargetSpec,
             &OutputSceneViewport,
@@ -488,9 +490,17 @@ impl StageBSceneHost {
         self.prune_stale_output_backdrops(
             spec.output_id.0,
             &style.panel_specs,
-            &ordered_windows,
             has_layer_underlay,
             options,
+            &super::client_blur::ActiveClientBlurQuery {
+                state,
+                synced,
+                ordered_windows: &ordered_windows,
+                output_id_raw: spec.output_id.0,
+                scene_output_id: viewport.scene_output_id,
+                has_fullscreen,
+                overview_active,
+            },
         );
         let active_fades = self.collect_active_fades(&ordered_windows, now);
         (
@@ -567,6 +577,7 @@ impl StageBSceneHost {
         let tail = self.build_prepared_scene_tail(
             (ctx, state),
             panel_host_ref,
+            &assets.synced,
             (spec, &viewport, theme_revision, options, now),
         );
         let scene_hdr_peak_nits = self.resolve_scene_hdr_peak_nits(
@@ -998,6 +1009,7 @@ mod layer_shell_backdrop_tests {
                 native_source: kylver_core::rules::NativeTransparencySource::None,
                 fullscreen_exempted: false,
             },
+            compositor_blur_overrides_client: true,
         };
         let mut keys = HashSet::new();
         fill_active_backdrop_keys(&mut keys, 1, &[], std::slice::from_ref(&win), false);

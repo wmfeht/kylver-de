@@ -44,6 +44,7 @@ impl KylverState {
         self.sync_window_gaps_from_theme();
         self.decoration_registry
             .sync_from_theme(&snap.tokens.decoration);
+        self.sync_background_effect_capabilities();
         self.broadcast_theme_snapshot(snap);
     }
 

@@ -40,8 +40,17 @@ pub(super) const BLUR_INTERMEDIATE_SOURCE_ID: u64 = u64::MAX;
 
 pub(super) const BLUR_HDR_SCENE_SOURCE_ID: u64 = u64::MAX - 1;
 
+// Bit 61 keeps client `ext-background-effect-v1` backdrop keys disjoint from
+// `WINDOW_BACKDROP_ID_BIT` (bit 62) and `RUNE_SURFACE_PANEL_ID_BIT` (bit 63).
+pub(super) const CLIENT_BACKDROP_ID_BIT: u64 = 1_u64 << 61;
+
 // Bit 62 keeps floating window backdrop keys disjoint from `RUNE_SURFACE_PANEL_ID_BIT` (bit 63).
 pub(super) const WINDOW_BACKDROP_ID_BIT: u64 = 1_u64 << 62;
+
+#[must_use]
+pub(super) const fn client_backdrop_panel_id(effect_id: u64) -> u64 {
+    CLIENT_BACKDROP_ID_BIT | (effect_id & ((1_u64 << 61) - 1))
+}
 
 #[must_use]
 pub(super) const fn window_backdrop_panel_id(win_id: WindowId) -> u64 {

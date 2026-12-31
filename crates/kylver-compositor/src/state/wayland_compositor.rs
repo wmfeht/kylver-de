@@ -117,6 +117,7 @@ fn has_non_attr_visual_dirty(states: &SurfaceData, is_subsurface: bool) -> bool 
         }
     }
     crate::frame_pacing::has_pending_fifo_set_barrier(states)
+        || crate::background_effect::has_pending_blur_region_dirty(states)
         || crate::color_management::has_pending_color_state_dirty(states)
 }
 

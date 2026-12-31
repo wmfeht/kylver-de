@@ -366,9 +366,10 @@ pub(crate) fn resolve_scanout_window_opacity(
     let is_focused = state.core.focused_window() == Some(win_id);
     let is_fullscreen = state.core.window(win_id).is_some_and(|w| w.fullscreen);
     let transparency = state.resolve_window_transparency(win_id, is_focused, is_fullscreen);
+    let has_client_blur = state.window_has_effective_client_blur(win_id);
     (
         transparency.combined_opacity(pose_opacity),
-        surface_is_opaque && !transparency.forces_compositing(),
+        surface_is_opaque && !transparency.forces_compositing() && !has_client_blur,
     )
 }
 
