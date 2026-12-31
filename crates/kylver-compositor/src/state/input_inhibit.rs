@@ -37,6 +37,8 @@ pub(crate) enum InhibitedKeyDecision {
 pub(crate) enum ReleaseOsdKind {
     ShortcutsInhibited,
     ShortcutsRestored,
+    InputCaptureActive,
+    InputCaptureReleased,
 }
 
 #[derive(Debug, Clone)]
@@ -219,12 +221,34 @@ impl KylverState {
     }
 
     #[must_use]
+    pub(crate) fn input_owner(&self) -> crate::input_capture::InputOwner {
+        use crate::input_capture::InputOwner;
+        if self.is_session_locked() {
+            InputOwner::SessionLocked
+        } else if self.portal_bridge.input_capture.is_active() {
+            InputOwner::PortalInputCapture
+        } else if self.shortcut_ownership() == ShortcutOwnership::ClientInhibited {
+            InputOwner::ShortcutInhibited
+        } else {
+            InputOwner::Compositor
+        }
+    }
+
+    pub(crate) fn clear_active_key_repeat(&mut self) {
+        self.active_key_repeat = None;
+    }
+
+    #[must_use]
     pub(crate) fn should_bypass_ime_for_release_chord(
         &self,
         modifiers: &ModifiersState,
         keysym_handle: &smithay::input::keyboard::KeysymHandle<'_>,
     ) -> bool {
-        if self.shortcut_ownership() != ShortcutOwnership::ClientInhibited {
+        if !matches!(
+            self.input_owner(),
+            crate::input_capture::InputOwner::ShortcutInhibited
+                | crate::input_capture::InputOwner::PortalInputCapture
+        ) {
             return false;
         }
         let (candidate_syms, sym_count) =
@@ -235,6 +259,11 @@ impl KylverState {
             &candidate_syms[..sym_count],
             self.nested_alt_mod,
         )
+    }
+
+    #[must_use]
+    pub(crate) fn should_bypass_ime_for_input_capture(&self) -> bool {
+        self.is_input_capture_active() && self.portal_bridge.input_capture.active_has_keyboard()
     }
 
     pub(crate) fn show_release_chord_osd(&mut self, kind: ReleaseOsdKind) {
@@ -249,6 +278,13 @@ impl KylverState {
                 )
             }
             ReleaseOsdKind::ShortcutsRestored => "Shortcuts restored".to_owned(),
+            ReleaseOsdKind::InputCaptureActive => {
+                format!(
+                    "Input captured — press {} to release",
+                    self.release_chord.label()
+                )
+            }
+            ReleaseOsdKind::InputCaptureReleased => "Input capture released".to_owned(),
         };
         let args_json = serde_json::json!([{
             "icon": "keyboard",

@@ -65,7 +65,7 @@ export type PortalPickerState = {
 	resolved: boolean,
 	request_id: string,
 	app_id: string,
-	mode: "screen-cast" | "wallpaper-preview" | "global-shortcuts" | "remote-desktop",
+	mode: "screen-cast" | "wallpaper-preview" | "global-shortcuts" | "remote-desktop" | "input-capture",
 	allow_monitors: boolean,
 	allow_windows: boolean,
 	multiple: boolean,
@@ -347,9 +347,16 @@ local function encode_remote_desktop_decision(device_types: number, selected_ids
 		.. "]}"
 end
 
+local function encode_input_capture_decision(capabilities: number): string
+	return "{\"capabilities\":" .. tostring(math.floor(capabilities)) .. "}"
+end
+
 local function can_confirm_remote_desktop(state: PortalPickerState): boolean
 	if state.request_id == "" then
 		return false
+	end
+	if state.mode == "input-capture" then
+		return state.rd_granted_devices > 0
 	end
 	if state.rd_has_screencast then
 		return #state.selected_ids >= 1
@@ -522,6 +529,35 @@ local function apply_request(state: PortalPickerState, req: any)
 		return
 	end
 
+	if req.mode == "input-capture" or type(req.input_capture) == "table" then
+		state.mode = "input-capture"
+		state.wallpaper = nil
+		state.shortcuts_configure_only = false
+		state.shortcut_items = {}
+		state.capturing_shortcut_index = 0
+		local ic: any = if type(req.input_capture) == "table" then req.input_capture else {}
+		local req_caps = if type(ic.capabilities) == "number"
+			then bit32.band(math.floor(ic.capabilities), DEVICE_ALL_MASK)
+			else 0
+		state.rd_requested_devices = req_caps
+		state.rd_has_screencast = false
+		state.allow_monitors = false
+		state.allow_windows = false
+		state.multiple = false
+		state.allow_persist = req.allow_persist == true
+		state.cursor_mode = 1
+		state.candidates = {}
+		if is_new then
+			state.rd_granted_devices = req_caps
+			state.selected_ids = {}
+			state.persist = false
+			state.focused_index = 0
+		else
+			state.rd_granted_devices = bit32.band(state.rd_granted_devices, req_caps)
+		end
+		return
+	end
+
 	state.mode = "screen-cast"
 	state.wallpaper = nil
 	state.shortcuts_configure_only = false
@@ -671,6 +707,14 @@ local function confirm_remote_desktop_and_close(state: PortalPickerState)
 	end
 	local source_ids: { string } = if state.rd_has_screencast then state.selected_ids else {}
 	state.selected_ids = { encode_remote_desktop_decision(state.rd_granted_devices, source_ids) }
+	confirm_and_close(state)
+end
+
+local function confirm_input_capture_and_close(state: PortalPickerState)
+	if not can_confirm_remote_desktop(state) then
+		return
+	end
+	state.selected_ids = { encode_input_capture_decision(state.rd_granted_devices) }
 	confirm_and_close(state)
 end
 
@@ -858,11 +902,13 @@ function M.on_key(state: PortalPickerState, ev: any): (boolean, string?)
 	elseif key == "Enter" or key == "Return" or key == "KP_Enter" then
 		if state.mode == "remote-desktop" then
 			confirm_remote_desktop_and_close(state)
+		elseif state.mode == "input-capture" then
+			confirm_input_capture_and_close(state)
 		else
 			confirm_and_close(state)
 		end
 		return true, nil
-	elseif state.mode == "wallpaper-preview" or (state.mode == "remote-desktop" and not state.rd_has_screencast) then
+	elseif state.mode == "wallpaper-preview" or state.mode == "input-capture" or (state.mode == "remote-desktop" and not state.rd_has_screencast) then
 		return false, nil
 	elseif key == "Tab" or key == "ISO_Left_Tab" then
 		toggle_tab(state)
@@ -913,7 +959,7 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 		state.selected_ids = { encode_shortcut_decisions(state.shortcut_items) }
 		confirm_and_close(state)
 	elseif action_id == "toggle_device" then
-		if state.mode ~= "remote-desktop" or type(payload) ~= "table" or type(payload.bit) ~= "number" then
+		if (state.mode ~= "remote-desktop" and state.mode ~= "input-capture") or type(payload) ~= "table" or type(payload.bit) ~= "number" then
 			return
 		end
 		local bit = math.floor(payload.bit)
@@ -936,6 +982,14 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 			return
 		end
 		confirm_remote_desktop_and_close(state)
+	elseif action_id == "confirm_input_capture" then
+		if state.mode ~= "input-capture" or state.request_id == "" then
+			return
+		end
+		if type(payload) == "table" and payload.request_id ~= state.request_id then
+			return
+		end
+		confirm_input_capture_and_close(state)
 	elseif action_id == "toggle_shortcut" then
 		if state.mode ~= "global-shortcuts" or type(payload) ~= "table" or type(payload.id) ~= "string" then
 			return
@@ -2370,11 +2424,13 @@ local function render_device_permissions_section(
 	card_radius: number,
 	chrome_bg: string
 ): (ViewNode?, number)
-	if state.mode ~= "remote-desktop" or state.rd_requested_devices == 0 then
+	if (state.mode ~= "remote-desktop" and state.mode ~= "input-capture") or state.rd_requested_devices == 0 then
 		return nil, 0
 	end
+	local is_capture = state.mode == "input-capture"
+	local section_title = if is_capture then "Captured input" else "Control permissions"
 	local rows: { ViewNode } = {
-		ui.text("Control permissions", {
+		ui.text(section_title, {
 			key = "portal-rd-section-label",
 			color = "text.muted",
 			font_size = 11,
@@ -2389,7 +2445,7 @@ local function render_device_permissions_section(
 			DEVICE_KEYBOARD,
 			"keyboard",
 			"Keyboard",
-			"Send keystrokes and keyboard shortcuts",
+			if is_capture then "Share keystrokes when captured" else "Send keystrokes and keyboard shortcuts",
 			content_width,
 			card_radius,
 			chrome_bg
@@ -2402,7 +2458,7 @@ local function render_device_permissions_section(
 			DEVICE_POINTER,
 			"mouse-pointer",
 			"Pointer",
-			"Move the cursor, click, and scroll",
+			if is_capture then "Share mouse movement, clicks, and scrolling" else "Move the cursor, click, and scroll",
 			content_width,
 			card_radius,
 			chrome_bg
@@ -2415,7 +2471,7 @@ local function render_device_permissions_section(
 			DEVICE_TOUCH,
 			"hand",
 			"Touchscreen",
-			"Send touch gestures and taps",
+			if is_capture then "Share touch input when captured" else "Send touch gestures and taps",
 			content_width,
 			card_radius,
 			chrome_bg
@@ -2438,7 +2494,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		return render_global_shortcuts_modal(state, ctx)
 	end
 	local is_remote = state.mode == "remote-desktop"
-	local show_sources = (not is_remote) or state.rd_has_screencast
+	local is_capture = state.mode == "input-capture"
+	local show_sources = (not is_remote and not is_capture) or state.rd_has_screencast
 	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local card_radius = math.min(radius, 8)
@@ -2487,11 +2544,13 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local thumb_width = math.max(24, card_width - 2 * CARD_PAD - 2)
 	local thumb_height = math.min(math.ceil(thumb_width * 9 / 16), math.max(16, grid_height - 26 - math.ceil(28 * scale)))
 
-	local heading = if is_remote and state.rd_has_screencast
+	local heading = if is_capture
+		then "Allow input capture"
+		elseif is_remote and state.rd_has_screencast
 		then "Share screen & allow remote control"
 		elseif is_remote then "Allow remote control"
 		else "Share your screen"
-	local header_icon = if is_remote then "monitor-smartphone" else "screen-share"
+	local header_icon = if is_remote or is_capture then "monitor-smartphone" else "screen-share"
 
 	local header = ui.row({
 		key = "portal-header",
@@ -2679,14 +2738,16 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		bg = body_bg,
 	}, body_children)
 
-	local can_share = if is_remote then can_confirm_remote_desktop(state) else #state.selected_ids >= 1
+	local can_share = if is_remote or is_capture then can_confirm_remote_desktop(state) else #state.selected_ids >= 1
 	local share_label = if is_remote and state.rd_has_screencast
 		then "Share & Allow"
-		elseif is_remote then "Allow"
+		elseif is_remote or is_capture then "Allow"
 		elseif state.multiple and #state.selected_ids > 1
 		then ("Share (" .. tostring(#state.selected_ids) .. ")")
 		else "Share"
-	local confirm_action = if is_remote
+	local confirm_action = if is_capture
+		then ui.action("confirm_input_capture", { request_id = state.request_id })
+		elseif is_remote
 		then ui.action("confirm_remote_desktop", { request_id = state.request_id })
 		else ui.action("confirm")
 
@@ -2736,7 +2797,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		bg = chrome_bg,
 		corners = { tl = 0, tr = 0, br = inner_radius, bl = inner_radius },
 	}
-	local footer_summary_node = if is_remote and not state.rd_has_screencast
+	local footer_summary_node = if is_capture or (is_remote and not state.rd_has_screencast)
 		then ui.row({
 			key = "portal-footer-summary",
 			width = if stack_footer then content_width else nil,
@@ -2751,14 +2812,19 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 				size = 15,
 				color = "text.base",
 			}),
-			ui.text("Control access can be stopped anytime", {
-				key = "portal-footer-summary-text",
-				color = "text.base",
-				font_size = 12,
-				flex = 1,
-				min_width = 0,
-				ellipsize = true,
-			}),
+			ui.text(
+				if is_capture
+					then "Input capture can be released anytime"
+					else "Control access can be stopped anytime",
+				{
+					key = "portal-footer-summary-text",
+					color = "text.base",
+					font_size = 12,
+					flex = 1,
+					min_width = 0,
+					ellipsize = true,
+				}
+			),
 		})
 		else render_footer_summary(state, stack_footer, content_width)
 	local footer_children: { ViewNode } = {

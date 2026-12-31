@@ -33,7 +33,7 @@ use crate::{
 };
 
 mod dbus_interface;
-mod eis_server;
+pub(crate) mod eis_server;
 mod start;
 pub mod translate;
 

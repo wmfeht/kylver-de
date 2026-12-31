@@ -68,7 +68,8 @@ pub mod client {
 
     pub use self::portal_bridge_bindings::{
         kylver_portal_bridge_manager_v1, kylver_portal_hotkey_session_v1, kylver_portal_inhibit_v1,
-        kylver_portal_session_monitor_v1, kylver_portal_wallpaper_request_v1,
+        kylver_portal_input_capture_v1, kylver_portal_session_monitor_v1,
+        kylver_portal_wallpaper_request_v1,
     };
 
     mod xx_hotkey_bindings {
@@ -166,7 +167,8 @@ pub mod server {
 
     pub use self::portal_bridge_bindings::{
         kylver_portal_bridge_manager_v1, kylver_portal_hotkey_session_v1, kylver_portal_inhibit_v1,
-        kylver_portal_session_monitor_v1, kylver_portal_wallpaper_request_v1,
+        kylver_portal_input_capture_v1, kylver_portal_session_monitor_v1,
+        kylver_portal_wallpaper_request_v1,
     };
 
     mod xx_hotkey_bindings {
@@ -1038,6 +1040,10 @@ mod tests {
             Error as BridgeError, InhibitFlag, KylverPortalBridgeManagerV1, WallpaperTarget,
         };
         use super::client::kylver_portal_inhibit_v1::KylverPortalInhibitV1;
+        use super::client::kylver_portal_input_capture_v1::{
+            Axis as CaptureAxis, ButtonState as CaptureButtonState, KeyState as CaptureKeyState,
+            KylverPortalInputCaptureV1,
+        };
         use super::client::kylver_portal_session_monitor_v1::{
             KylverPortalSessionMonitorV1, SessionState,
         };
@@ -1047,7 +1053,7 @@ mod tests {
         use wayland_client::Proxy;
 
         let manager = KylverPortalBridgeManagerV1::interface();
-        assert_eq!(manager.version, 3);
+        assert_eq!(manager.version, 4);
         assert_eq!(manager.requests[0].name, "create_inhibit_handle");
         assert_eq!(manager.requests[1].name, "create_session_monitor");
         assert_eq!(manager.requests[2].name, "destroy");
@@ -1055,6 +1061,38 @@ mod tests {
         assert_eq!(manager.requests[3].since, 2);
         assert_eq!(manager.requests[4].name, "create_hotkey_session");
         assert_eq!(manager.requests[4].since, 3);
+        assert_eq!(manager.requests[5].name, "create_input_capture_session");
+        assert_eq!(manager.requests[5].since, 4);
+
+        let ic = KylverPortalInputCaptureV1::interface();
+        assert_eq!(ic.version, 1);
+        assert_eq!(ic.requests[0].name, "clear_pending_barriers");
+        assert_eq!(ic.requests[1].name, "add_barrier");
+        assert_eq!(ic.requests[2].name, "commit_barriers");
+        assert_eq!(ic.requests[3].name, "enable");
+        assert_eq!(ic.requests[4].name, "disable");
+        assert_eq!(ic.requests[5].name, "release");
+        assert_eq!(ic.requests[6].name, "destroy");
+        assert_eq!(ic.events[0].name, "zone");
+        assert_eq!(ic.events[1].name, "zones_changed");
+        assert_eq!(ic.events[2].name, "barrier_failed");
+        assert_eq!(ic.events[3].name, "barriers_committed");
+        assert_eq!(ic.events[4].name, "activated");
+        assert_eq!(ic.events[5].name, "deactivated");
+        assert_eq!(ic.events[6].name, "disabled");
+        assert_eq!(ic.events[7].name, "pointer_motion");
+        assert_eq!(ic.events[8].name, "pointer_button");
+        assert_eq!(ic.events[9].name, "pointer_axis");
+        assert_eq!(ic.events[10].name, "pointer_axis_discrete");
+        assert_eq!(ic.events[11].name, "pointer_frame");
+        assert_eq!(ic.events[12].name, "keyboard_key");
+        assert_eq!(ic.events[13].name, "keyboard_modifiers");
+        assert_eq!(CaptureAxis::Vertical as u32, 0);
+        assert_eq!(CaptureAxis::Horizontal as u32, 1);
+        assert_eq!(CaptureButtonState::Released as u32, 0);
+        assert_eq!(CaptureButtonState::Pressed as u32, 1);
+        assert_eq!(CaptureKeyState::Released as u32, 0);
+        assert_eq!(CaptureKeyState::Pressed as u32, 1);
 
         let inhibit = KylverPortalInhibitV1::interface();
         assert_eq!(inhibit.version, 1);
@@ -1096,10 +1134,12 @@ mod tests {
     #[cfg(feature = "server")]
     #[test]
     fn server_portal_bridge_bindings_match_expected_schema() {
+        use super::server::kylver_portal_bridge_manager_v1::InputCaptureCapability;
         use super::server::kylver_portal_bridge_manager_v1::{
             InhibitFlag, KylverPortalBridgeManagerV1, Request as ManagerRequest, WallpaperTarget,
         };
         use super::server::kylver_portal_inhibit_v1::KylverPortalInhibitV1;
+        use super::server::kylver_portal_input_capture_v1::KylverPortalInputCaptureV1;
         use super::server::kylver_portal_session_monitor_v1::{
             KylverPortalSessionMonitorV1, SessionState,
         };
@@ -1109,7 +1149,7 @@ mod tests {
         use wayland_server::Resource;
 
         let manager = KylverPortalBridgeManagerV1::interface();
-        assert_eq!(manager.version, 3);
+        assert_eq!(manager.version, 4);
         assert_eq!(manager.requests[0].name, "create_inhibit_handle");
         assert_eq!(manager.requests[1].name, "create_session_monitor");
         assert_eq!(manager.requests[2].name, "destroy");
@@ -1117,10 +1157,16 @@ mod tests {
         assert_eq!(manager.requests[3].since, 2);
         assert_eq!(manager.requests[4].name, "create_hotkey_session");
         assert_eq!(manager.requests[4].since, 3);
+        assert_eq!(manager.requests[5].name, "create_input_capture_session");
+        assert_eq!(manager.requests[5].since, 4);
 
         assert_eq!(KylverPortalInhibitV1::interface().version, 1);
         assert_eq!(KylverPortalSessionMonitorV1::interface().version, 1);
         assert_eq!(KylverPortalWallpaperRequestV1::interface().version, 1);
+        assert_eq!(KylverPortalInputCaptureV1::interface().version, 1);
+        assert_eq!(InputCaptureCapability::Keyboard as u32, 1);
+        assert_eq!(InputCaptureCapability::Pointer as u32, 2);
+        assert_eq!(InputCaptureCapability::Touchscreen as u32, 4);
         assert_eq!(InhibitFlag::Logout as u32, 1);
         assert_eq!(InhibitFlag::UserSwitch as u32, 2);
         assert_eq!(InhibitFlag::Suspend as u32, 4);
@@ -1156,6 +1202,13 @@ mod tests {
             }
             ManagerRequest::CreateHotkeySession { id, app_id } => {
                 let _ = (id, app_id);
+            }
+            ManagerRequest::CreateInputCaptureSession {
+                id,
+                app_id,
+                capabilities,
+            } => {
+                let _ = (id, app_id, capabilities);
             }
             ManagerRequest::Destroy => {}
         };

@@ -75,6 +75,79 @@ pub enum PortalHotkeyEvent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalCaptureZone {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortalPointerBarrier {
+    pub id: u32,
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PortalInputCaptureBridgeError {
+    #[error("compositor input-capture bridge is unavailable: {0}")]
+    Unavailable(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PortalInputCaptureEvent {
+    ZonesChanged {
+        zone_set: u32,
+        zones: Vec<PortalCaptureZone>,
+    },
+    Activated {
+        activation_id: u32,
+        barrier_id: u32,
+        x: f64,
+        y: f64,
+    },
+    Deactivated {
+        activation_id: u32,
+    },
+    Disabled,
+    PointerMotion {
+        time_ms: u32,
+        dx: f64,
+        dy: f64,
+    },
+    PointerButton {
+        time_ms: u32,
+        button: u32,
+        pressed: bool,
+    },
+    PointerAxis {
+        time_ms: u32,
+        axis: VirtualPointerAxis,
+        value: f64,
+    },
+    PointerAxisDiscrete {
+        time_ms: u32,
+        axis: VirtualPointerAxis,
+        value120: i32,
+    },
+    PointerFrame,
+    KeyboardKey {
+        time_ms: u32,
+        evdev_key: u32,
+        pressed: bool,
+    },
+    KeyboardModifiers {
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtualPointerAxis {
     Vertical,
     Horizontal,
@@ -209,6 +282,33 @@ pub(crate) enum PortalWaylandCommand {
     RemoveVirtualInputSession {
         id: u64,
     },
+    AddInputCaptureSession {
+        id: u64,
+        app_id: String,
+        capabilities: u32,
+        event_tx: mpsc::UnboundedSender<PortalInputCaptureEvent>,
+    },
+    CommitInputCaptureBarriers {
+        session_id: u64,
+        commit_id: u32,
+        zone_set: u32,
+        barriers: Vec<PortalPointerBarrier>,
+        reply_tx: oneshot::Sender<Result<Vec<u32>, PortalInputCaptureBridgeError>>,
+    },
+    EnableInputCapture {
+        id: u64,
+    },
+    DisableInputCapture {
+        id: u64,
+    },
+    ReleaseInputCapture {
+        id: u64,
+        activation_id: u32,
+        cursor_pos: Option<(f64, f64)>,
+    },
+    RemoveInputCaptureSession {
+        id: u64,
+    },
     Shutdown,
 }
 
@@ -294,6 +394,8 @@ pub struct PortalWaylandClient {
     next_wallpaper_id: AtomicU64,
     next_hotkey_session_id: AtomicU64,
     next_virtual_input_session_id: AtomicU64,
+    next_input_capture_session_id: AtomicU64,
+    next_barrier_commit_id: AtomicU64,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -330,6 +432,8 @@ impl PortalWaylandClient {
             next_wallpaper_id: AtomicU64::new(1),
             next_hotkey_session_id: AtomicU64::new(1),
             next_virtual_input_session_id: AtomicU64::new(1),
+            next_input_capture_session_id: AtomicU64::new(1),
+            next_barrier_commit_id: AtomicU64::new(1),
             worker: Mutex::new(Some(handle)),
         })
     }
@@ -529,6 +633,76 @@ impl PortalWaylandClient {
     pub fn remove_virtual_input_session(&self, id: u64) -> Result<(), PortalWaylandError> {
         self.cmd_tx
             .send(PortalWaylandCommand::RemoveVirtualInputSession { id })
+    }
+
+    pub fn create_input_capture_session(
+        &self,
+        app_id: String,
+        capabilities: u32,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<PortalInputCaptureEvent>), PortalWaylandError> {
+        let id = self
+            .next_input_capture_session_id
+            .fetch_add(1, Ordering::Relaxed);
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        self.cmd_tx
+            .send(PortalWaylandCommand::AddInputCaptureSession {
+                id,
+                app_id,
+                capabilities,
+                event_tx,
+            })?;
+        Ok((id, event_rx))
+    }
+
+    pub fn commit_input_capture_barriers(
+        &self,
+        session_id: u64,
+        zone_set: u32,
+        barriers: Vec<PortalPointerBarrier>,
+    ) -> Result<
+        oneshot::Receiver<Result<Vec<u32>, PortalInputCaptureBridgeError>>,
+        PortalWaylandError,
+    > {
+        let raw = self.next_barrier_commit_id.fetch_add(1, Ordering::Relaxed);
+        let commit_id = (u32::try_from(raw & u64::from(u32::MAX)).unwrap_or(1)).max(1);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PortalWaylandCommand::CommitInputCaptureBarriers {
+                session_id,
+                commit_id,
+                zone_set,
+                barriers,
+                reply_tx,
+            })?;
+        Ok(reply_rx)
+    }
+
+    pub fn enable_input_capture(&self, id: u64) -> Result<(), PortalWaylandError> {
+        self.cmd_tx
+            .send(PortalWaylandCommand::EnableInputCapture { id })
+    }
+
+    pub fn disable_input_capture(&self, id: u64) -> Result<(), PortalWaylandError> {
+        self.cmd_tx
+            .send(PortalWaylandCommand::DisableInputCapture { id })
+    }
+
+    pub fn release_input_capture(
+        &self,
+        id: u64,
+        activation_id: u32,
+        cursor_pos: Option<(f64, f64)>,
+    ) -> Result<(), PortalWaylandError> {
+        self.cmd_tx.send(PortalWaylandCommand::ReleaseInputCapture {
+            id,
+            activation_id,
+            cursor_pos,
+        })
+    }
+
+    pub fn remove_input_capture_session(&self, id: u64) -> Result<(), PortalWaylandError> {
+        self.cmd_tx
+            .send(PortalWaylandCommand::RemoveInputCaptureSession { id })
     }
 
     pub fn shutdown(&self) {

@@ -112,6 +112,7 @@ pub enum PortalPickerMode {
     WallpaperPreview,
     GlobalShortcuts,
     RemoteDesktop,
+    InputCapture,
 }
 
 impl PortalPickerMode {
@@ -177,6 +178,16 @@ pub struct RemoteDesktopApprovalDecision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputCaptureApprovalSpec {
+    pub capabilities: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputCaptureApprovalDecision {
+    pub capabilities: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalPickerRequest {
     pub request_id: String,
     pub app_id: String,
@@ -194,6 +205,8 @@ pub struct PortalPickerRequest {
     pub shortcuts: Option<ShortcutsApprovalSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_desktop: Option<RemoteDesktopApprovalSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_capture: Option<InputCaptureApprovalSpec>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,6 +339,7 @@ pub fn parse_pick_sources_payload(
         wallpaper: None,
         shortcuts: None,
         remote_desktop: None,
+        input_capture: None,
     })
 }
 
@@ -415,6 +429,7 @@ pub fn parse_wallpaper_preview_payload(
         }),
         shortcuts: None,
         remote_desktop: None,
+        input_capture: None,
     })
 }
 
@@ -518,6 +533,7 @@ pub fn parse_configure_shortcuts_payload(
             items,
         }),
         remote_desktop: None,
+        input_capture: None,
     })
 }
 
@@ -615,6 +631,54 @@ pub fn parse_remote_desktop_payload(
             device_types: options.device_types,
             has_screencast: options.has_screencast,
         }),
+        input_capture: None,
+    })
+}
+
+pub fn parse_input_capture_payload(
+    request_id: String,
+    app_id: String,
+    options_json: &str,
+) -> Result<PortalPickerRequest, PortalPickerDbusError> {
+    let _ = validate_request_id(&request_id)?;
+    if options_json.len() > MAX_OPTIONS_JSON_BYTES {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "options_json exceeds maximum allowed size".to_owned(),
+        ));
+    }
+
+    #[derive(Deserialize)]
+    struct RawInputCaptureOptions {
+        capabilities: u32,
+        #[serde(default)]
+        allow_persist: bool,
+    }
+
+    let options: RawInputCaptureOptions = serde_json::from_str(options_json)
+        .map_err(|e| PortalPickerDbusError::InvalidArgs(format!("invalid options_json: {e}")))?;
+    if options.capabilities == 0 || (options.capabilities & !REMOTE_DESKTOP_DEVICE_MASK) != 0 {
+        return Err(PortalPickerDbusError::InvalidArgs(format!(
+            "invalid input capture capabilities bitmask: {}",
+            options.capabilities
+        )));
+    }
+
+    Ok(PortalPickerRequest {
+        request_id,
+        app_id,
+        mode: PortalPickerMode::InputCapture,
+        allow_monitors: false,
+        allow_windows: false,
+        multiple: false,
+        allow_persist: options.allow_persist,
+        cursor_mode: 1,
+        candidates: Vec::new(),
+        wallpaper: None,
+        shortcuts: None,
+        remote_desktop: None,
+        input_capture: Some(InputCaptureApprovalSpec {
+            capabilities: options.capabilities,
+        }),
     })
 }
 
@@ -680,6 +744,9 @@ impl PortalPickerRequest {
         if self.mode == PortalPickerMode::RemoteDesktop {
             return self.normalize_remote_desktop_selection(&selected_ids);
         }
+        if self.mode == PortalPickerMode::InputCapture {
+            return self.normalize_input_capture_selection(&selected_ids);
+        }
         let mut normalized = Vec::new();
         for id in selected_ids {
             if id.is_empty() || normalized.contains(&id) {
@@ -731,6 +798,27 @@ impl PortalPickerRequest {
         serde_json::to_string(&RemoteDesktopApprovalDecision {
             device_types: dec.device_types,
             selected_ids: normalized_ids,
+        })
+        .ok()
+        .into_iter()
+        .collect()
+    }
+
+    fn normalize_input_capture_selection(&self, selected_ids: &[String]) -> Vec<String> {
+        let Some(spec) = self.input_capture.as_ref() else {
+            return Vec::new();
+        };
+        let Some(raw_json) = selected_ids.first() else {
+            return Vec::new();
+        };
+        let Ok(dec) = serde_json::from_str::<InputCaptureApprovalDecision>(raw_json) else {
+            return Vec::new();
+        };
+        if dec.capabilities == 0 || (dec.capabilities & !spec.capabilities) != 0 {
+            return Vec::new();
+        }
+        serde_json::to_string(&InputCaptureApprovalDecision {
+            capabilities: dec.capabilities,
         })
         .ok()
         .into_iter()
@@ -1048,6 +1136,41 @@ impl PortalPickerDbusInterface {
             Ok(Err(err)) => Err(err),
             Err(_) => Err(PortalPickerDbusError::Cancelled(
                 "Portal remote desktop request dropped".to_owned(),
+            )),
+        }
+    }
+
+    #[zbus(name = "PickInputCapture")]
+    async fn pick_input_capture(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        request_id: String,
+        app_id: String,
+        options_json: String,
+    ) -> Result<(bool, u32, bool), PortalPickerDbusError> {
+        verify_sender_is_self_uid(conn, &header).await?;
+        let request = parse_input_capture_payload(request_id, app_id, &options_json)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner.enqueue(request, Some(reply_tx))?;
+        match reply_rx.await {
+            Ok(Ok((false, _, _))) => Ok((false, 0, false)),
+            Ok(Ok((true, wrapper_json, persist))) => {
+                let items: Vec<String> = serde_json::from_str(&wrapper_json).map_err(|e| {
+                    PortalPickerDbusError::Failed(format!("failed to decode decision wrapper: {e}"))
+                })?;
+                let inner_json = items.into_iter().next().unwrap_or_default();
+                let dec: InputCaptureApprovalDecision =
+                    serde_json::from_str(&inner_json).map_err(|e| {
+                        PortalPickerDbusError::Failed(format!(
+                            "failed to decode input capture decision: {e}"
+                        ))
+                    })?;
+                Ok((true, dec.capabilities, persist))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(PortalPickerDbusError::Cancelled(
+                "Portal input capture request dropped".to_owned(),
             )),
         }
     }

@@ -14,7 +14,7 @@
     cannot see or bind it.
   </description>
 
-  <interface name="kylver_portal_bridge_manager_v1" version="3">
+  <interface name="kylver_portal_bridge_manager_v1" version="4">
     <description summary="privileged factory global for portal capability handles">
       Bound by `kylver-portal` over its shared auto-reconnecting Wayland
       connection. Capability-specific child objects are created from sibling
@@ -47,6 +47,15 @@
       <entry name="background" value="1" summary="apply wallpaper to desktop background"/>
       <entry name="lockscreen" value="2" summary="apply wallpaper to lock screen"/>
       <entry name="both" value="3" summary="apply wallpaper to desktop background and lock screen"/>
+    </enum>
+
+    <enum name="input_capture_capability" since="4">
+      <description summary="org.freedesktop.impl.portal.InputCapture capability bitmask">
+        Matches the standard XDG Desktop Portal InputCapture capability bits.
+      </description>
+      <entry name="keyboard" value="1" summary="capture keyboard events"/>
+      <entry name="pointer" value="2" summary="capture pointer events"/>
+      <entry name="touchscreen" value="4" summary="capture touchscreen events"/>
     </enum>
 
     <request name="create_inhibit_handle">
@@ -98,6 +107,18 @@
       </description>
       <arg name="id" type="new_id" interface="kylver_portal_hotkey_session_v1" summary="new hotkey session handle"/>
       <arg name="app_id" type="string" summary="application identifier owning this portal session"/>
+    </request>
+
+    <request name="create_input_capture_session" since="4">
+      <description summary="create a portal input-capture session handle">
+        Creates a privileged handle for `org.freedesktop.impl.portal.InputCapture`
+        backing zone enumeration, pointer barriers, activation/release, and
+        captured input forwarding. Destroying the handle or disconnecting the
+        client immediately stops any active capture.
+      </description>
+      <arg name="id" type="new_id" interface="kylver_portal_input_capture_v1" summary="new input-capture session handle"/>
+      <arg name="app_id" type="string" summary="application identifier owning this capture session"/>
+      <arg name="capabilities" type="uint" summary="non-empty input_capture_capability bitmask"/>
     </request>
   </interface>
 
@@ -295,6 +316,219 @@
       <arg name="shortcut_id" type="string" summary="shortcut identifier"/>
       <arg name="reason" type="uint" enum="deny_reason" summary="deny_reason value"/>
       <arg name="message" type="string" summary="human-readable explanation"/>
+    </event>
+  </interface>
+
+  <interface name="kylver_portal_input_capture_v1" version="1">
+    <description summary="privileged input-capture session for org.freedesktop.impl.portal.InputCapture">
+      Streams output capture zones, validates outer-edge pointer barriers, and
+      forwards captured pointer and keyboard input while keeping VT switches,
+      session locking, and the compositor release chord unconditionally owned
+      by the compositor.
+    </description>
+
+    <enum name="axis">
+      <description summary="pointer scroll axis">
+        Identifies horizontal or vertical scroll deltas.
+      </description>
+      <entry name="vertical" value="0" summary="vertical scroll axis"/>
+      <entry name="horizontal" value="1" summary="horizontal scroll axis"/>
+    </enum>
+
+    <enum name="button_state">
+      <description summary="pointer button state">
+        Matches wl_pointer button states.
+      </description>
+      <entry name="released" value="0" summary="button released"/>
+      <entry name="pressed" value="1" summary="button pressed"/>
+    </enum>
+
+    <enum name="key_state">
+      <description summary="keyboard key state">
+        Matches wl_keyboard key states.
+      </description>
+      <entry name="released" value="0" summary="key released"/>
+      <entry name="pressed" value="1" summary="key pressed"/>
+    </enum>
+
+    <request name="clear_pending_barriers">
+      <description summary="clear staged pointer barriers">
+        Discards any barriers staged by `add_barrier` prior to `commit_barriers`.
+      </description>
+    </request>
+
+    <request name="add_barrier">
+      <description summary="stage one pointer barrier segment">
+        Queues a barrier line segment in logical desktop coordinates for the next
+        `commit_barriers` request.
+      </description>
+      <arg name="barrier_id" type="uint" summary="non-zero caller-assigned barrier id"/>
+      <arg name="x1" type="int" summary="segment start X"/>
+      <arg name="y1" type="int" summary="segment start Y"/>
+      <arg name="x2" type="int" summary="segment end X"/>
+      <arg name="y2" type="int" summary="segment end Y"/>
+    </request>
+
+    <request name="commit_barriers">
+      <description summary="validate and atomically replace session barriers">
+        Validates all staged barriers against the outer edges of the current
+        zones for `zone_set`. Emits `barrier_failed` for each rejected barrier
+        followed by `barriers_committed`.
+      </description>
+      <arg name="zone_set" type="uint" summary="zone set serial from zones_changed"/>
+      <arg name="commit_id" type="uint" summary="caller-assigned correlation id"/>
+    </request>
+
+    <request name="enable">
+      <description summary="arm registered pointer barriers for capture">
+        Enables capture activation when the pointer crosses an active barrier.
+      </description>
+    </request>
+
+    <request name="disable">
+      <description summary="disarm pointer barriers and end active capture">
+        Deactivates any active capture and disables the session until enabled
+        again.
+      </description>
+    </request>
+
+    <request name="release">
+      <description summary="release an active input capture">
+        Returns input ownership to the compositor while leaving the session
+        enabled for future crossings.
+      </description>
+      <arg name="activation_id" type="uint" summary="activation id to release, or 0 for active"/>
+      <arg name="has_cursor_pos" type="uint" summary="non-zero when cursor_x/cursor_y should be applied"/>
+      <arg name="cursor_x" type="fixed" summary="optional desktop X cursor position"/>
+      <arg name="cursor_y" type="fixed" summary="optional desktop Y cursor position"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy this input-capture session">
+        Releases any active capture and removes all registered barriers.
+      </description>
+    </request>
+
+    <event name="zone">
+      <description summary="describe one output zone in a pending zone snapshot">
+        Emitted zero or more times before `zones_changed` for the same
+        `zone_set`.
+      </description>
+      <arg name="zone_set" type="uint" summary="zone set serial"/>
+      <arg name="x" type="int" summary="zone logical X offset"/>
+      <arg name="y" type="int" summary="zone logical Y offset"/>
+      <arg name="width" type="uint" summary="zone logical width"/>
+      <arg name="height" type="uint" summary="zone logical height"/>
+    </event>
+
+    <event name="zones_changed">
+      <description summary="complete a zone layout snapshot">
+        Emitted immediately on session creation and whenever output topology,
+        position, or size changes.
+      </description>
+      <arg name="zone_set" type="uint" summary="zone set serial"/>
+    </event>
+
+    <event name="barrier_failed">
+      <description summary="report a barrier rejected during commit_barriers">
+        Emitted once per invalid, interior, duplicate, zero-id, or stale-zone
+        barrier before `barriers_committed`.
+      </description>
+      <arg name="commit_id" type="uint" summary="correlation id from commit_barriers"/>
+      <arg name="barrier_id" type="uint" summary="rejected barrier id"/>
+    </event>
+
+    <event name="barriers_committed">
+      <description summary="finish reporting barrier validation results">
+        Marks completion of a `commit_barriers` batch after all `barrier_failed`
+        events have been sent.
+      </description>
+      <arg name="commit_id" type="uint" summary="correlation id from commit_barriers"/>
+    </event>
+
+    <event name="activated">
+      <description summary="notify that input capture became active">
+        Emitted when the pointer crosses an armed barrier while unlocked.
+      </description>
+      <arg name="activation_id" type="uint" summary="non-zero activation serial"/>
+      <arg name="barrier_id" type="uint" summary="barrier id that triggered activation"/>
+      <arg name="x" type="fixed" summary="activation logical X position"/>
+      <arg name="y" type="fixed" summary="activation logical Y position"/>
+    </event>
+
+    <event name="deactivated">
+      <description summary="notify that an active input capture ended">
+        Emitted on client `release`, `disable`, session lock, or release chord.
+      </description>
+      <arg name="activation_id" type="uint" summary="activation serial that ended"/>
+    </event>
+
+    <event name="disabled">
+      <description summary="notify that the input-capture session is disabled">
+        Emitted on `disable`, session lock abort, or compositor release-chord
+        escape.
+      </description>
+    </event>
+
+    <event name="pointer_motion">
+      <description summary="forward captured relative pointer motion">
+        Logical relative motion delta while pointer capture is granted.
+      </description>
+      <arg name="time_ms" type="uint" summary="event timestamp in milliseconds"/>
+      <arg name="dx" type="fixed" summary="relative X delta"/>
+      <arg name="dy" type="fixed" summary="relative Y delta"/>
+    </event>
+
+    <event name="pointer_button">
+      <description summary="forward captured pointer button transition">
+        Evdev button code and state while pointer capture is granted.
+      </description>
+      <arg name="time_ms" type="uint" summary="event timestamp in milliseconds"/>
+      <arg name="button" type="uint" summary="evdev button code"/>
+      <arg name="state" type="uint" enum="button_state" summary="button_state value"/>
+    </event>
+
+    <event name="pointer_axis">
+      <description summary="forward captured continuous pointer scroll">
+        Continuous scroll delta while pointer capture is granted.
+      </description>
+      <arg name="time_ms" type="uint" summary="event timestamp in milliseconds"/>
+      <arg name="axis" type="uint" enum="axis" summary="axis value"/>
+      <arg name="value" type="fixed" summary="scroll delta"/>
+    </event>
+
+    <event name="pointer_axis_discrete">
+      <description summary="forward captured discrete wheel scroll">
+        High-resolution v120 wheel delta while pointer capture is granted.
+      </description>
+      <arg name="time_ms" type="uint" summary="event timestamp in milliseconds"/>
+      <arg name="axis" type="uint" enum="axis" summary="axis value"/>
+      <arg name="value120" type="int" summary="scroll delta in 1/120th detent units"/>
+    </event>
+
+    <event name="pointer_frame">
+      <description summary="end a batch of captured pointer events">
+        Groups preceding pointer events into a single logical frame.
+      </description>
+    </event>
+
+    <event name="keyboard_key">
+      <description summary="forward captured keyboard key transition">
+        Evdev keycode and state while keyboard capture is granted.
+      </description>
+      <arg name="time_ms" type="uint" summary="event timestamp in milliseconds"/>
+      <arg name="key" type="uint" summary="evdev keycode"/>
+      <arg name="state" type="uint" enum="key_state" summary="key_state value"/>
+    </event>
+
+    <event name="keyboard_modifiers">
+      <description summary="forward serialized keyboard modifier state">
+        XKB modifier masks while keyboard capture is granted.
+      </description>
+      <arg name="depressed" type="uint" summary="depressed modifiers mask"/>
+      <arg name="latched" type="uint" summary="latched modifiers mask"/>
+      <arg name="locked" type="uint" summary="locked modifiers mask"/>
+      <arg name="group" type="uint" summary="effective layout group"/>
     </event>
   </interface>
 </protocol>

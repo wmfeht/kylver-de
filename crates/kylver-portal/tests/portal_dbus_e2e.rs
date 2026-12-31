@@ -353,6 +353,9 @@ mod wallpaper;
 #[path = "portal_dbus_e2e/remote_desktop.rs"]
 mod remote_desktop;
 
+#[path = "portal_dbus_e2e/input_capture.rs"]
+mod input_capture;
+
 // Authentic org.kylver.Shell.PortalPicker D-Bus service for private-bus E2E
 
 struct IncomingPickerCall {
@@ -716,4 +719,15 @@ async fn remote_desktop_combined_eis_restore_and_lock_abort_on_private_bus() {
     };
 
     remote_desktop::run(&tmp, &bus).await;
+}
+
+#[tokio::test]
+async fn input_capture_barriers_eis_restore_and_lock_abort_on_private_bus() {
+    let tmp = IsolatedTempDir::new("input-capture-e2e");
+    let Some(bus) = PrivateDbusDaemon::spawn(&tmp) else {
+        eprintln!("skipping private-bus test: dbus-daemon binary not installed");
+        return;
+    };
+
+    input_capture::run(&tmp, &bus).await;
 }

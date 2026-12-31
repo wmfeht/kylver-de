@@ -129,6 +129,7 @@ impl KylverState {
             }
         }
         self.sync_output_management();
+        self.sync_portal_input_capture_zones();
         self.sync_output_exclusive_insets();
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
@@ -173,6 +174,7 @@ impl KylverState {
 
         self.pointer_location = self.clamp_pointer(self.pointer_location);
         self.sync_output_management();
+        self.sync_portal_input_capture_zones();
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
         self.sync_output_exclusive_insets();
@@ -334,6 +336,7 @@ impl KylverState {
         reconf: &ReconfiguredOutputInfo,
     ) {
         self.sync_output_management();
+        self.sync_portal_input_capture_zones();
         self.sync_all_window_output_memberships();
         self.sync_xwayland_scale();
         self.sync_x11_hidden_states();
@@ -399,6 +402,7 @@ impl KylverState {
         self.last_output_refresh_mhz = refresh;
         let Some(primary_id) = self.primary_output().map(|o| o.id) else {
             self.dispatch(Action::OutputResized(clamped));
+            self.sync_portal_input_capture_zones();
             return;
         };
         let Some(mut next) = self.outputs.get(primary_id).map(|o| o.info.clone()) else {

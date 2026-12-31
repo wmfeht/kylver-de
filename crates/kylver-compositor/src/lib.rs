@@ -22,6 +22,7 @@ pub mod hotkeys;
 pub mod idle;
 pub mod image_capture;
 pub mod ime;
+pub mod input_capture;
 pub mod input_config;
 pub mod ipc;
 pub mod keyring;

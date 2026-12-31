@@ -355,6 +355,7 @@ impl KeyEvent {
 
                 let bypass = state.is_key_suppressed(keycode)
                     || state.is_mod_held()
+                    || state.should_bypass_ime_for_input_capture()
                     || state.should_bypass_ime_for_release_chord(modifiers, &keysym_handle)
                     || should_bypass_ime_grab(
                         modifiers,

@@ -41,6 +41,8 @@ struct KeyFilterOutcome {
     suppressed_release: bool,
     cancel_dnd: bool,
     release_shortcuts_inhibit: bool,
+    release_input_capture: bool,
+    forward_input_capture_key: Option<(Keycode, KeyState, u32)>,
     overview_close_window: Option<WindowId>,
     matched_chord: Option<KeyChord>,
     translated_copy_paste: Option<TranslatedCopyPaste>,
@@ -60,6 +62,7 @@ struct KeyModSync {
     is_virtual: bool,
     prev_modifiers: ModifiersState,
     suppressed_release: bool,
+    skip_capture_mods: bool,
     serial: Serial,
 }
 
@@ -554,6 +557,33 @@ impl KylverState {
         }
     }
 
+    fn evaluate_input_capture_key(
+        &self,
+        input: &KeyFilterInput<'_>,
+        keysym_handle: &KeysymHandle<'_>,
+        outcome: &mut KeyFilterOutcome,
+    ) -> Option<FilterResult<Vec<Action>>> {
+        if self.input_owner() != crate::input_capture::InputOwner::PortalInputCapture {
+            return None;
+        }
+        let (candidate_syms, sym_count) = keybind_candidate_syms(keysym_handle);
+        if super::input_inhibit::keysyms_match_release_chord(
+            self.release_chord.chord(),
+            input.modifiers,
+            &candidate_syms[..sym_count],
+            self.nested_alt_mod,
+        ) {
+            outcome.release_input_capture = true;
+            return Some(FilterResult::Intercept(Vec::new()));
+        }
+        if self.portal_bridge.input_capture.active_has_keyboard() {
+            outcome.forward_input_capture_key =
+                Some((input.keycode, KeyState::Pressed, input.time));
+            return Some(FilterResult::Intercept(Vec::new()));
+        }
+        None
+    }
+
     fn evaluate_unlocked_key_press(
         &mut self,
         input: &KeyFilterInput<'_>,
@@ -568,6 +598,10 @@ impl KylverState {
         if let Some(cancel) = self.try_emergency_patch_cancel(input.modifiers, keysym_handle) {
             self.hotkeys.taint_lone_modifiers();
             return cancel;
+        }
+        if let Some(captured) = self.evaluate_input_capture_key(input, keysym_handle, outcome) {
+            self.hotkeys.taint_lone_modifiers();
+            return captured;
         }
         if self.core.is_overview_active() && !self.shell.is_capture_overlay_visible() {
             self.hotkeys.taint_lone_modifiers();
@@ -645,6 +679,17 @@ impl KylverState {
     ) -> FilterResult<Vec<Action>> {
         self.modifiers = *input.modifiers;
         if input.key_state == KeyState::Released {
+            if self
+                .portal_bridge
+                .input_capture
+                .take_captured_key(input.keycode)
+            {
+                self.suppressed_keys.remove(&input.keycode);
+                outcome.suppressed_release = true;
+                outcome.forward_input_capture_key =
+                    Some((input.keycode, KeyState::Released, input.time));
+                return FilterResult::Intercept(Vec::new());
+            }
             let scope = self.hotkey_scope();
             let hk = self
                 .hotkeys
@@ -721,6 +766,11 @@ impl KylverState {
             }
         }
         self.broadcast_suppressed_modifier_change(sync, mod_state);
+        if self.is_input_capture_active() && !sync.skip_capture_mods {
+            self.portal_bridge
+                .input_capture
+                .forward_keyboard_modifiers(mod_state.serialized);
+        }
     }
 
     fn maybe_record_forwarded_key_serial(
@@ -732,6 +782,8 @@ impl KylverState {
             && !self.core.is_locked()
             && !post.outcome.cancel_dnd
             && !post.outcome.release_shortcuts_inhibit
+            && !post.outcome.release_input_capture
+            && post.outcome.forward_input_capture_key.is_none()
             && post.outcome.overview_close_window.is_none()
             && intercepted_actions.is_none();
         if !forwarded_press {
@@ -782,6 +834,18 @@ impl KylverState {
         }
         if post.outcome.release_shortcuts_inhibit {
             self.release_shortcuts_inhibit_via_chord();
+            return;
+        }
+        if post.outcome.release_input_capture {
+            self.release_input_capture_via_chord();
+            return;
+        }
+        if let Some((keycode, key_state, time)) = post.outcome.forward_input_capture_key {
+            let mods = self.keyboard.modifier_state().serialized;
+            let _ = self
+                .portal_bridge
+                .input_capture
+                .forward_keyboard_key(keycode, key_state, time, mods);
             return;
         }
         if let Some(win_id) = post.outcome.overview_close_window {
@@ -879,6 +943,7 @@ impl KylverState {
             is_virtual,
             prev_modifiers,
             suppressed_release: outcome.suppressed_release,
+            skip_capture_mods: outcome.release_input_capture,
             serial,
         });
         if key_state == KeyState::Pressed && !outcome.suppress_idle_wake {

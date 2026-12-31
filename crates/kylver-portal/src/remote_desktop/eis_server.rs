@@ -109,7 +109,7 @@ fn attach_regions(dev: &Device, regions: &[StreamRegion], extent: (u32, u32)) {
     }
 }
 
-fn attach_keymap(dev: &Device, keymap_bytes: &[u8]) {
+pub(crate) fn attach_keymap(dev: &Device, keymap_bytes: &[u8]) {
     let Some(kbd) = dev.interface::<eis::Keyboard>() else {
         return;
     };
@@ -343,7 +343,7 @@ fn release_all_inputs(
     dispatch_commands(wayland, virtual_input_id, commands);
 }
 
-async fn read_next_eis_request(
+pub(crate) async fn read_next_eis_request(
     async_fd: &AsyncFd<eis::Context>,
     cancel: &RequestCancelToken,
 ) -> Option<eis::Request> {
@@ -386,7 +386,7 @@ async fn read_next_eis_request(
     unsafe_code,
     reason = "tokio requires unsafe AsyncFd::register_with_interest to uphold I/O safety"
 )]
-fn register_eis_readable(context: eis::Context) -> io::Result<AsyncFd<eis::Context>> {
+pub(crate) fn register_eis_readable(context: eis::Context) -> io::Result<AsyncFd<eis::Context>> {
     // SAFETY: `eis::Context` owns a valid non-blocking `UnixStream` fd that is never replaced or
     // closed while owned by this `AsyncFd`.
     unsafe {

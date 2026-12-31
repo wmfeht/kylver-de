@@ -67,6 +67,7 @@ impl KylverState {
         //    screenshots, and stop any active screen recording immediately so locked credentials
         //    can never be captured.
         self.abort_protected_captures();
+        self.abort_input_capture_for_lock();
         crate::virtual_pointer::abort_virtual_input_for_lock(self);
         self.sync_portal_screensaver_state();
         let _ = self.hdr_store.force_clear_all_calibration_patches();

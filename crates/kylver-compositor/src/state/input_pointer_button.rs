@@ -498,6 +498,28 @@ impl KylverState {
     }
 
     pub fn apply_pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32) {
+        if !self.core.is_locked() && self.is_input_capture_active() {
+            let should_forward = match state {
+                ButtonState::Pressed => {
+                    self.notify_user_activity(Instant::now());
+                    true
+                }
+                ButtonState::Released => {
+                    self.portal_bridge.input_capture.has_captured_button(button)
+                }
+            };
+            if should_forward && self.forward_captured_pointer_button(button, state, time_msec) {
+                match state {
+                    ButtonState::Pressed => {
+                        self.suppressed_pointer_buttons.insert(button);
+                    }
+                    ButtonState::Released => {
+                        self.suppressed_pointer_buttons.remove(&button);
+                    }
+                }
+                return;
+            }
+        }
         if state == ButtonState::Released {
             let hk = self.hotkeys.on_button_release(button, time_msec);
             if !hk.actions.is_empty() {

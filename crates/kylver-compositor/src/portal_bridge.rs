@@ -18,17 +18,22 @@ use crate::{
 };
 
 mod hotkeys;
+mod input_capture;
 mod wallpaper;
 pub use hotkeys::{
     MAX_PORTAL_HOTKEY_SESSIONS, MAX_PORTAL_SHORTCUT_DESC_BYTES, MAX_PORTAL_SHORTCUT_ID_BYTES,
     MAX_PORTAL_SHORTCUTS_PER_SESSION,
+};
+pub use input_capture::{
+    MAX_PORTAL_INPUT_CAPTURE_APP_ID_BYTES, MAX_PORTAL_INPUT_CAPTURE_BARRIERS,
+    MAX_PORTAL_INPUT_CAPTURE_SESSIONS,
 };
 pub use wallpaper::{
     MAX_PORTAL_WALLPAPER_ALLOC_BYTES, MAX_PORTAL_WALLPAPER_DIM, MAX_PORTAL_WALLPAPER_FILE_BYTES,
     MAX_PORTAL_WALLPAPER_PATH_BYTES, PortalWallpaperTarget,
 };
 
-pub const PORTAL_BRIDGE_VERSION: u32 = 3;
+pub const PORTAL_BRIDGE_VERSION: u32 = 4;
 
 pub const MAX_PORTAL_INHIBIT_HANDLES: usize = 256;
 
@@ -54,6 +59,7 @@ pub struct PortalBridgeState {
     monitors: HashMap<ObjectId, PortalSessionMonitorRecord>,
     lockscreen_wallpaper_override: Option<String>,
     pub(crate) hotkey_sessions: hotkeys::PortalHotkeySessions,
+    pub(crate) input_capture: input_capture::PortalInputCaptureSessions,
 }
 
 impl Default for PortalBridgeState {
@@ -71,12 +77,23 @@ impl PortalBridgeState {
             monitors: HashMap::new(),
             lockscreen_wallpaper_override: None,
             hotkey_sessions: hotkeys::PortalHotkeySessions::default(),
+            input_capture: input_capture::PortalInputCaptureSessions::default(),
         }
     }
 
     #[must_use]
     pub fn hotkey_session_count(&self) -> usize {
         self.hotkey_sessions.session_count()
+    }
+
+    #[must_use]
+    pub fn input_capture_session_count(&self) -> usize {
+        self.input_capture.session_count()
+    }
+
+    #[must_use]
+    pub fn input_capture_zone_set(&self) -> u32 {
+        self.input_capture.zone_set()
     }
 
     pub(crate) fn emit_hotkey_activated(
@@ -400,6 +417,21 @@ impl Dispatch<KylverPortalBridgeManagerV1, ()> for KylverState {
                     state, client, resource, id, app_id, data_init,
                 );
             }
+            kylver_portal_bridge_manager_v1::Request::CreateInputCaptureSession {
+                id,
+                app_id,
+                capabilities,
+            } => {
+                input_capture::handle_create_input_capture_session(
+                    state,
+                    client,
+                    resource,
+                    id,
+                    app_id,
+                    capabilities,
+                    data_init,
+                );
+            }
             kylver_portal_bridge_manager_v1::Request::Destroy => {}
             _ => {}
         }
@@ -468,5 +500,7 @@ impl Dispatch<KylverPortalSessionMonitorV1, ()> for KylverState {
     }
 }
 
+#[cfg(test)]
+mod input_capture_tests;
 #[cfg(test)]
 mod tests;
