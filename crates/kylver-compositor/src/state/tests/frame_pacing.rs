@@ -905,3 +905,114 @@ fn headless_server_drives_fifo_vblank_and_commit_timing_wakeups() {
     assert!(conn.protocol_error().is_none());
     drop(handle);
 }
+
+#[test]
+fn stale_presentation_snapshot_preserves_superseded_fifo_barrier_marker() {
+    let mut s = PacingSession::new("fifo-stale-supersede", ClientState::default());
+    let (surface, _toplevel, server_surface) = s.create_mapped_window();
+    let qh = s.qh();
+    let fifo = s
+        .client
+        .fifo_mgr
+        .clone()
+        .expect("fifo_mgr")
+        .get_fifo(&surface, &qh, ());
+    let buf1 = s.make_buffer();
+    let buf2 = s.make_buffer();
+    let buf3 = s.make_buffer();
+    let base_seq = surface_content_commit_seq(&server_surface);
+
+    fifo.set_barrier();
+    commit_new_buffer(&surface, &buf1);
+    assert!(s.pump().is_none());
+    let id1 = smithay::wayland::compositor::with_states(
+        &server_surface,
+        crate::frame_pacing::active_fifo_barrier_id_from_states,
+    )
+    .expect("barrier id1");
+
+    let mut stale_batch = PendingPresentationFeedbacks::collect_visible(&s.state, false, false);
+    let stale_barriers = stale_batch.take_fifo_barriers();
+    assert_eq!(stale_barriers.len(), 1);
+
+    fifo.set_barrier();
+    commit_new_buffer(&surface, &buf2);
+    assert!(s.pump().is_none());
+    let id2 = smithay::wayland::compositor::with_states(
+        &server_surface,
+        crate::frame_pacing::active_fifo_barrier_id_from_states,
+    )
+    .expect("barrier id2");
+    assert_ne!(id1, id2);
+
+    let dh = s.display.handle();
+    s.state
+        .on_frame_presented_fifo(false, Duration::from_millis(16), stale_barriers, &dh);
+    assert!(s.pump().is_none());
+    assert_eq!(s.state.frame_pacing.active_fifo_count(), 1);
+    assert_eq!(
+        smithay::wayland::compositor::with_states(
+            &server_surface,
+            crate::frame_pacing::active_fifo_barrier_id_from_states,
+        ),
+        Some(id2)
+    );
+
+    fifo.wait_barrier();
+    commit_new_buffer(&surface, &buf3);
+    assert!(s.pump().is_none());
+    assert_eq!(surface_content_commit_seq(&server_surface), base_seq + 2);
+
+    let mut fresh_batch = PendingPresentationFeedbacks::collect_visible(&s.state, false, false);
+    let fresh_barriers = fresh_batch.take_fifo_barriers();
+    assert_eq!(fresh_barriers.len(), 1);
+    s.state
+        .on_frame_presented_fifo(false, Duration::from_millis(16), fresh_barriers, &dh);
+    assert!(s.pump().is_none());
+    assert_eq!(surface_content_commit_seq(&server_surface), base_seq + 3);
+    assert_eq!(s.state.frame_pacing.active_fifo_count(), 0);
+}
+
+#[test]
+fn paused_output_poll_clears_fifo_and_releases_due_commit_timers() {
+    let mut s = PacingSession::new("paused-output-poll", ClientState::default());
+    let (surface, _toplevel, server_surface) = s.create_mapped_window();
+    let qh = s.qh();
+    let fifo = s
+        .client
+        .fifo_mgr
+        .clone()
+        .expect("fifo_mgr")
+        .get_fifo(&surface, &qh, ());
+    let timer = s
+        .client
+        .commit_timing_mgr
+        .clone()
+        .expect("ct_mgr")
+        .get_timer(&surface, &qh, ());
+    let buf1 = s.make_buffer();
+    let buf2 = s.make_buffer();
+    let base_seq = surface_content_commit_seq(&server_surface);
+
+    fifo.set_barrier();
+    commit_new_buffer(&surface, &buf1);
+    assert!(s.pump().is_none());
+
+    let now_clock = current_clock_duration(s.state.presentation_clock_id());
+    let due_target = now_clock + Duration::from_secs(10);
+    let (hi, lo, ns) = split_clock_wire(due_target);
+    timer.set_timestamp(hi, lo, ns);
+    fifo.wait_barrier();
+    commit_new_buffer(&surface, &buf2);
+    assert!(s.pump().is_none());
+    assert_eq!(s.state.frame_pacing.active_fifo_count(), 1);
+    assert_eq!(s.state.frame_pacing.pending_timer_count(), 1);
+
+    let dh = s.display.handle();
+    s.state
+        .poll_frame_pacing_with_cutoff(Instant::now(), due_target, false, |_| due_target, &dh);
+    assert!(s.pump().is_none());
+    assert_eq!(s.state.frame_pacing.active_fifo_count(), 0);
+    assert_eq!(s.state.frame_pacing.pending_timer_count(), 0);
+    assert_eq!(surface_content_commit_seq(&server_surface), base_seq + 2);
+}

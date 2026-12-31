@@ -478,7 +478,7 @@ impl KylverState {
         self.focused_output().map(|out| out.id)
     }
 
-    pub(crate) fn on_frame_presented_fifo(
+    pub fn on_frame_presented_fifo(
         &mut self,
         was_async_flip: bool,
         frame_interval: Duration,
@@ -495,8 +495,13 @@ impl KylverState {
             Instant::now(),
         );
         if !was_async_flip {
-            for (surface_id, barrier_id) in &barriers {
-                if self.frame_pacing.model.active_fifo_barrier_id(surface_id) != Some(*barrier_id) {
+            for (surface_id, _barrier_id) in &barriers {
+                if self
+                    .frame_pacing
+                    .model
+                    .active_fifo_barrier_id(surface_id)
+                    .is_none()
+                {
                     self.frame_pacing.clear_active_surface_marker(surface_id);
                 }
             }
@@ -507,7 +512,7 @@ impl KylverState {
         }
     }
 
-    pub(crate) fn on_headless_vblank_tick(&mut self, now: Instant, dh: &DisplayHandle) {
+    pub fn on_headless_vblank_tick(&mut self, now: Instant, dh: &DisplayHandle) {
         let has_outputs = !self.outputs.is_empty();
         let vis = self.surface_visibility_map();
         let mut cleared = if has_outputs {
@@ -543,7 +548,7 @@ impl KylverState {
         }
     }
 
-    pub(crate) fn poll_frame_pacing_with_cutoff(
+    pub fn poll_frame_pacing_with_cutoff(
         &mut self,
         now: Instant,
         max_cutoff: Duration,
@@ -589,13 +594,13 @@ impl KylverState {
         }
     }
 
-    pub(crate) fn poll_frame_pacing_immediate(&mut self, now: Instant, dh: &DisplayHandle) {
+    pub fn poll_frame_pacing_immediate(&mut self, now: Instant, dh: &DisplayHandle) {
         let clock_now = current_clock_duration(self.presentation_clock_id());
         let has_outputs = !self.outputs.is_empty();
         self.poll_frame_pacing_with_cutoff(now, clock_now, has_outputs, |_| clock_now, dh);
     }
 
-    pub(crate) fn clear_all_fifo_barriers(&mut self, dh: &DisplayHandle) {
+    pub fn clear_all_fifo_barriers(&mut self, dh: &DisplayHandle) {
         let ids: Vec<ObjectId> = self.frame_pacing.fifo_surfaces.keys().cloned().collect();
         let cleared = self.frame_pacing.model.clear_all_fifo();
         for id in &ids {
@@ -608,7 +613,7 @@ impl KylverState {
     }
 
     #[must_use]
-    pub(crate) fn next_frame_pacing_deadline(
+    pub fn next_frame_pacing_deadline(
         &self,
         now: Instant,
         clock_now: Duration,

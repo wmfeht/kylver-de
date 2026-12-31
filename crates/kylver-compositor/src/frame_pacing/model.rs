@@ -111,15 +111,18 @@ struct ActiveFifoBarrier<C, B> {
 
 impl<C, B> ActiveFifoBarrier<C, B> {
     fn fallback_deadline(&self, visible: bool) -> Instant {
+        let stall_at = self
+            .applied_at
+            .checked_add(FIFO_STALL_FALLBACK_INTERVAL)
+            .unwrap_or(self.applied_at);
         let base = if visible {
-            self.applied_at
-                .checked_add(FIFO_STALL_FALLBACK_INTERVAL)
-                .unwrap_or(self.applied_at)
+            stall_at
         } else {
             let hidden_at = self.hidden_since.unwrap_or(self.applied_at);
-            hidden_at
+            let hide_at = hidden_at
                 .checked_add(FIFO_HIDDEN_FALLBACK_INTERVAL)
-                .unwrap_or(hidden_at)
+                .unwrap_or(hidden_at);
+            stall_at.min(hide_at)
         };
         match self.tearing_clear_at {
             Some(tearing_at) => base.min(tearing_at),
@@ -140,8 +143,11 @@ impl<C, B> ActiveFifoBarrier<C, B> {
                 .then_some(FifoClearReason::StallFallback);
         }
         let hidden_at = *self.hidden_since.get_or_insert(now);
-        (now.saturating_duration_since(hidden_at) >= FIFO_HIDDEN_FALLBACK_INTERVAL)
-            .then_some(FifoClearReason::HiddenFallback)
+        if now.saturating_duration_since(hidden_at) >= FIFO_HIDDEN_FALLBACK_INTERVAL {
+            return Some(FifoClearReason::HiddenFallback);
+        }
+        (now.saturating_duration_since(self.applied_at) >= FIFO_STALL_FALLBACK_INTERVAL)
+            .then_some(FifoClearReason::StallFallback)
     }
 }
 
@@ -645,6 +651,38 @@ mod tests {
         );
         let removed = model.remove_surface(&1);
         assert_eq!(removed.len(), 2);
+        assert!(model.is_idle());
+    }
+
+    #[test]
+    fn hidden_fifo_barrier_without_intermediate_poll_caps_at_stall_interval() {
+        let mut model: FramePacingModel<u32, u32, u64> = FramePacingModel::new();
+        let t0 = Instant::now();
+        let b1 = model.allocate_barrier_id();
+        let _ = model.activate_fifo_barrier(1, 10, b1, b1, t0);
+
+        let cleared = model.poll_fifo_fallbacks(t0 + FIFO_STALL_FALLBACK_INTERVAL, true, |_| false);
+        assert_eq!(cleared, vec![(1, FifoClearReason::StallFallback, 10, b1)]);
+        assert!(model.is_idle());
+
+        let b2 = model.allocate_barrier_id();
+        let _ = model.activate_fifo_barrier(2, 20, b2, b2, t0);
+        // Simulate transitioning hidden halfway through the stall interval.
+        assert!(
+            model
+                .poll_fifo_fallbacks(t0 + Duration::from_millis(600), true, |_| false)
+                .is_empty()
+        );
+        assert_eq!(
+            model.next_deadline(t0 + Duration::from_millis(600), Duration::ZERO, |_| false),
+            Some(Duration::from_millis(400))
+        );
+        let cleared_capped =
+            model.poll_fifo_fallbacks(t0 + FIFO_STALL_FALLBACK_INTERVAL, true, |_| false);
+        assert_eq!(
+            cleared_capped,
+            vec![(2, FifoClearReason::StallFallback, 20, b2)]
+        );
         assert!(model.is_idle());
     }
 }

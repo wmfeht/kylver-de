@@ -1221,7 +1221,9 @@ fn flush_paused_or_headless_outputs(rt: &mut DrmRuntime) {
     let _ = rt.state.take_inactive_sync_commit();
     signal_all_surface_explicit_sync_points(&rt.state);
     let dh = rt.display_handle.clone();
-    rt.state.clear_all_fifo_barriers(&dh);
+    let clock_now = crate::presentation::current_clock_duration(rt.state.presentation_clock_id());
+    rt.state
+        .poll_frame_pacing_with_cutoff(Instant::now(), clock_now, false, |_| clock_now, &dh);
     rt.state.ack_headless_shell_frames();
     rt.state.shell.flush_frame_dones();
     rt.state.rune_surfaces.flush_frame_dones();
