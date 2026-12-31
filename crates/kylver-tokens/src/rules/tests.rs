@@ -393,3 +393,60 @@ opacity = 0.85
             .enabled()
     );
 }
+
+#[test]
+fn parses_tag_only_rule_and_reports_tag_specificity_tier() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sys_dir = tmp.path().join("sys");
+    fs::create_dir_all(&sys_dir).expect("mkdir sys");
+    fs::write(
+        sys_dir.join("pip-exact.toml"),
+        r#"
+[match]
+tag = { mode = "exact", value = "picture-in-picture" }
+
+[placement]
+floating = true
+"#,
+    )
+    .expect("write exact");
+    fs::write(
+        sys_dir.join("pip-glob.toml"),
+        r#"
+[match]
+tag = { mode = "glob", value = "pip*" }
+
+[placement]
+floating = true
+"#,
+    )
+    .expect("write glob");
+
+    let (rules, errors) = discover_rules_in_dirs(&[sys_dir], None);
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    assert_eq!(rules.len(), 2);
+
+    let exact = rules.iter().find(|r| r.id() == "pip-exact").expect("exact");
+    assert!(exact.config.matcher.has_criterion());
+    assert_eq!(exact.config.matcher.specificity_tier(), 0);
+    assert_eq!(exact.config.matcher.tag_specificity_tier(), 2);
+    assert_eq!(
+        exact.config.matcher.tag,
+        Some(MatchPattern::Exact("picture-in-picture".to_owned()))
+    );
+
+    let glob = rules.iter().find(|r| r.id() == "pip-glob").expect("glob");
+    assert!(glob.config.matcher.has_criterion());
+    assert_eq!(glob.config.matcher.specificity_tier(), 0);
+    assert_eq!(glob.config.matcher.tag_specificity_tier(), 1);
+    assert_eq!(
+        glob.config.matcher.tag,
+        Some(MatchPattern::Glob("pip*".to_owned()))
+    );
+
+    let empty = WindowRuleMatch::default();
+    assert!(!empty.has_criterion());
+    assert_eq!(empty.tag_specificity_tier(), 0);
+    let serialized = toml::to_string(&empty).expect("serialize empty matcher");
+    assert!(!serialized.contains("tag"));
+}

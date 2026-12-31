@@ -57,6 +57,8 @@ pub struct WindowRuleMatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<MatchPattern>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<MatchPattern>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_name: Option<String>,
@@ -83,6 +85,15 @@ impl WindowRuleMatch {
     }
 
     #[must_use]
+    pub const fn tag_specificity_tier(&self) -> u8 {
+        match &self.tag {
+            Some(MatchPattern::Exact(_)) => 2,
+            Some(MatchPattern::Glob(_)) => 1,
+            None => 0,
+        }
+    }
+
+    #[must_use]
     pub fn is_output_scoped(&self) -> bool {
         has_non_empty(self.output.as_deref())
             || has_non_empty(self.output_serial.as_deref())
@@ -93,6 +104,7 @@ impl WindowRuleMatch {
     pub const fn has_criterion(&self) -> bool {
         self.app_id.is_some()
             || self.title.is_some()
+            || self.tag.is_some()
             || self.dialog.is_some()
             || self.modal.is_some()
     }

@@ -23,6 +23,7 @@ pub use transparency::{
 pub struct WindowRuleInput<'a> {
     pub app_id: &'a str,
     pub title: &'a str,
+    pub tag: &'a str,
     pub output_name: &'a str,
     pub output_serial: &'a str,
     pub is_dialog: bool,
@@ -31,10 +32,28 @@ pub struct WindowRuleInput<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UnifiedRuleRank {
+    pub tag_tier: u8,
     pub tier: u8,
     pub output_scoped: bool,
     pub priority: i32,
     pub filename: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlacementSource {
+    #[default]
+    Default,
+    Rule,
+    TagRule,
+    UserOverride,
+    SessionRestore,
+}
+
+impl PlacementSource {
+    #[must_use]
+    pub const fn allows_rule_reevaluation(self) -> bool {
+        matches!(self, Self::Default | Self::Rule | Self::TagRule)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -87,6 +106,7 @@ pub fn match_window_rule(rule: &WindowRule, input: WindowRuleInput<'_>) -> Optio
         return None;
     }
     Some(UnifiedRuleRank {
+        tag_tier: matcher.tag_specificity_tier(),
         tier: matcher.specificity_tier(),
         output_scoped,
         priority: rule.priority(),
@@ -161,6 +181,11 @@ fn matches_rule_patterns(matcher: &WindowRuleMatch, input: WindowRuleInput<'_>) 
     }
     if let Some(ref title_pattern) = matcher.title
         && !match_pattern(title_pattern, input.title)
+    {
+        return false;
+    }
+    if let Some(ref tag_pattern) = matcher.tag
+        && (input.tag.is_empty() || !match_pattern(tag_pattern, input.tag))
     {
         return false;
     }
@@ -267,6 +292,43 @@ pub fn resolve_initial_placement(
         };
     }
     InitialPlacement::Tiled
+}
+
+#[must_use]
+pub const fn placement_source_for_rule(
+    rule: Option<(&WindowRule, &PlacementRuleSection)>,
+) -> PlacementSource {
+    let Some((meta, section)) = rule else {
+        return PlacementSource::Default;
+    };
+    let sets_placement =
+        section.floating.is_some() || section.centered.is_some() || section.initial_size.is_some();
+    if !sets_placement {
+        return PlacementSource::Default;
+    }
+    if meta.config.matcher.tag.is_some() {
+        PlacementSource::TagRule
+    } else {
+        PlacementSource::Rule
+    }
+}
+
+#[must_use]
+pub fn resolve_initial_placement_with_source(
+    signals: DialogSignals,
+    placement_rule: Option<(&WindowRule, &PlacementRuleSection)>,
+    session_restore: Option<InitialPlacement>,
+) -> (InitialPlacement, PlacementSource) {
+    if let Some(restored) = session_restore {
+        return (restored, PlacementSource::SessionRestore);
+    }
+    let placement = resolve_initial_placement(signals, placement_rule.map(|(_, s)| s));
+    let source = if signals.is_modal {
+        PlacementSource::Default
+    } else {
+        placement_source_for_rule(placement_rule)
+    };
+    (placement, source)
 }
 
 #[must_use]

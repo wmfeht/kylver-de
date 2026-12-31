@@ -260,6 +260,7 @@ impl KylverState {
         let input = WindowRuleInput {
             app_id: win.app_id.as_str(),
             title: win.title.as_str(),
+            tag: self.toplevel_tag.window_tag(id),
             output_name,
             output_serial,
             is_dialog: signals.is_dialog(),

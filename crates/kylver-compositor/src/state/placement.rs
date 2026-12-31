@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use kylver_core::{
     Action, OutputId, Rect, Size, WindowId, WindowSizeHints, WorkspaceKey,
     rules::{
-        DialogSignals, InitialPlacement, WindowRuleInput, centered_floating_rect,
-        resolve_initial_placement, resolve_placement,
+        DialogSignals, InitialPlacement, PlacementSource, WindowRuleInput, centered_floating_rect,
+        resolve_initial_placement, resolve_initial_placement_with_source, resolve_placement,
     },
 };
 use kylver_ssd::SsdInsets;
@@ -221,24 +221,73 @@ impl KylverState {
     }
 
     #[must_use]
-    pub(super) fn resolve_placement_for_inputs(
+    pub(crate) fn window_placement_source(&self, id: WindowId) -> PlacementSource {
+        self.window_placement_sources
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn record_window_placement(
+        &mut self,
+        id: WindowId,
+        source: PlacementSource,
+        rule_id: Option<String>,
+    ) {
+        self.window_placement_sources.insert(id, source);
+        match rule_id {
+            Some(rid) => {
+                self.window_placement_rule_ids.insert(id, rid);
+            }
+            None => {
+                self.window_placement_rule_ids.remove(&id);
+            }
+        }
+    }
+
+    pub(crate) fn clear_window_placement(&mut self, id: WindowId) {
+        self.window_placement_sources.remove(&id);
+        self.window_placement_rule_ids.remove(&id);
+    }
+
+    #[must_use]
+    pub(super) fn resolve_placement_decision_for_inputs(
         &self,
-        app_id: &str,
-        title: &str,
-        output_identity: (&str, &str),
+        input: WindowRuleInput<'_>,
         signals: DialogSignals,
-    ) -> InitialPlacement {
+        session_restore: Option<InitialPlacement>,
+    ) -> (InitialPlacement, PlacementSource, Option<String>) {
+        let matched = resolve_placement(self.rules_store.rules(), input);
+        let rule_id = matched.map(|(rule, _)| rule.id().to_owned());
+        let (placement, source) =
+            resolve_initial_placement_with_source(signals, matched, session_restore);
+        (placement, source, rule_id)
+    }
+
+    #[must_use]
+    pub(super) fn resolve_surface_placement_with_source(
+        &self,
+        surface: &ToplevelSurface,
+        output: OutputId,
+        is_modal: bool,
+        session_restore: Option<InitialPlacement>,
+    ) -> (InitialPlacement, PlacementSource, Option<String>) {
+        let wl_surface = surface.wl_surface();
+        let (app_id, title) = wayland_toplevel_metadata(wl_surface);
+        let tag = crate::toplevel_tag::surface_toplevel_tag(wl_surface).unwrap_or_default();
+        let raw_hints = raw_wayland_size_hints(wl_surface);
+        let signals = self.surface_dialog_signals(surface, is_modal, raw_hints);
+        let (output_name, output_serial) = self.output_identity(output);
         let input = WindowRuleInput {
-            app_id,
-            title,
-            output_name: output_identity.0,
-            output_serial: output_identity.1,
+            app_id: &app_id,
+            title: &title,
+            tag: &tag,
+            output_name,
+            output_serial,
             is_dialog: signals.is_dialog(),
             is_modal: signals.is_modal,
         };
-        let matched =
-            resolve_placement(self.rules_store.rules(), input).map(|(_, section)| section);
-        resolve_initial_placement(signals, matched)
+        self.resolve_placement_decision_for_inputs(input, signals, session_restore)
     }
 
     #[must_use]
@@ -248,27 +297,34 @@ impl KylverState {
         output: OutputId,
         is_modal: bool,
     ) -> InitialPlacement {
-        let wl_surface = surface.wl_surface();
-        let (app_id, title) = wayland_toplevel_metadata(wl_surface);
-        let raw_hints = raw_wayland_size_hints(wl_surface);
-        let signals = self.surface_dialog_signals(surface, is_modal, raw_hints);
-        let output_id = self.output_identity(output);
-        self.resolve_placement_for_inputs(&app_id, &title, output_id, signals)
+        self.resolve_surface_placement_with_source(surface, output, is_modal, None)
+            .0
     }
 
     #[must_use]
-    pub(super) fn resolve_window_placement(&self, id: WindowId) -> InitialPlacement {
+    pub(super) fn resolve_window_placement_with_source(
+        &self,
+        id: WindowId,
+    ) -> (InitialPlacement, PlacementSource, Option<String>) {
         let signals = self.window_dialog_signals(id);
         let Some(win) = self.core.window(id) else {
-            return resolve_initial_placement(signals, None);
+            return (
+                resolve_initial_placement(signals, None),
+                PlacementSource::Default,
+                None,
+            );
         };
-        let output_id = self.window_output_identity(id);
-        self.resolve_placement_for_inputs(
-            win.app_id.as_str(),
-            win.title.as_str(),
-            output_id,
-            signals,
-        )
+        let (output_name, output_serial) = self.window_output_identity(id);
+        let input = WindowRuleInput {
+            app_id: win.app_id.as_str(),
+            title: win.title.as_str(),
+            tag: self.toplevel_tag.window_tag(id),
+            output_name,
+            output_serial,
+            is_dialog: signals.is_dialog(),
+            is_modal: signals.is_modal,
+        };
+        self.resolve_placement_decision_for_inputs(input, signals, None)
     }
 
     pub(super) fn resolve_initial_floating_rect(
@@ -320,37 +376,23 @@ impl KylverState {
         ))
     }
 
-    pub(super) fn apply_auto_float_placement(
+    fn apply_float_placement_rect(
         &mut self,
         id: WindowId,
-        allow_recenter_if_floating: bool,
-    ) -> bool {
-        let Some(win) = self.core.window(id) else {
-            return false;
-        };
-        if win.fullscreen || win.maximized || self.modal_windows.contains(&id) {
-            return false;
-        }
-        if win.floating && !allow_recenter_if_floating {
-            return false;
-        }
-        let was_tiled = !win.floating;
-        let committed_size = win.committed_size;
-        let existing_floating_rect = win.floating.then_some(win.floating_rect).flatten();
-        let win_key = win.workspace_key();
+        win_key: WorkspaceKey,
+        placement: InitialPlacement,
+        committed_size: Size,
+        existing_floating_rect: Option<Rect>,
+        prefer_rule_size: bool,
+    ) {
         let InitialPlacement::Float {
             centered,
             center_on_parent,
             initial_size,
-        } = self.resolve_window_placement(id)
+        } = placement
         else {
-            return false;
+            return;
         };
-
-        if was_tiled {
-            self.dispatch(Action::ToggleFloating { id });
-        }
-
         let same_ws_parent = center_on_parent
             .then(|| self.modal_parent_window(id))
             .flatten()
@@ -372,18 +414,123 @@ impl KylverState {
             .get(&id)
             .map(raw_managed_window_size_hints)
             .unwrap_or(WindowSizeHints::UNCONSTRAINED);
+        let effective_committed = if prefer_rule_size && initial_size.is_some() {
+            Size::default()
+        } else {
+            committed_size
+        };
         let desired = compute_dialog_desired_size(
             anchor_rect,
             &DialogSizeSpec {
                 insets,
-                committed_size,
+                committed_size: effective_committed,
                 rule_size: initial_size,
                 raw_hints,
                 existing_floating_rect,
             },
         );
         let rect = compute_placed_floating_rect(usable, anchor_rect, desired, should_center);
-        self.dispatch(Action::SetFloatingRect { id, rect });
+        self.dispatch_rule_action(Action::SetFloatingRect { id, rect });
+    }
+
+    pub(super) fn apply_auto_float_placement(
+        &mut self,
+        id: WindowId,
+        allow_recenter_if_floating: bool,
+    ) -> bool {
+        let Some(win) = self.core.window(id) else {
+            return false;
+        };
+        if win.fullscreen || win.maximized || self.modal_windows.contains(&id) {
+            return false;
+        }
+        if win.floating && !allow_recenter_if_floating {
+            return false;
+        }
+        if !self.window_placement_source(id).allows_rule_reevaluation() {
+            return false;
+        }
+        let was_tiled = !win.floating;
+        let committed_size = win.committed_size;
+        let existing_floating_rect = win.floating.then_some(win.floating_rect).flatten();
+        let win_key = win.workspace_key();
+        let (placement, source, rule_id) = self.resolve_window_placement_with_source(id);
+        if !matches!(placement, InitialPlacement::Float { .. }) {
+            return false;
+        }
+        self.record_window_placement(id, source, rule_id);
+        if was_tiled {
+            self.dispatch_rule_action(Action::ToggleFloating { id });
+        }
+        self.apply_float_placement_rect(
+            id,
+            win_key,
+            placement,
+            committed_size,
+            existing_floating_rect,
+            false,
+        );
         true
+    }
+
+    pub(crate) fn reevaluate_placement_for_tag(&mut self, id: WindowId) -> bool {
+        let Some(win) = self.core.window(id) else {
+            return false;
+        };
+        if win.fullscreen || win.maximized || win.stashed || self.modal_windows.contains(&id) {
+            return false;
+        }
+        if !self.window_placement_source(id).allows_rule_reevaluation() {
+            return false;
+        }
+        let was_tiled = !win.floating;
+        let committed_size = win.committed_size;
+        let existing_floating_rect = win.floating.then_some(win.floating_rect).flatten();
+        let win_key = win.workspace_key();
+        let is_pending = self.pending_toplevel_placement.contains_key(&id);
+        let prev_rule_id = self.window_placement_rule_ids.get(&id).cloned();
+        let (placement, next_source, next_rule_id) = self.resolve_window_placement_with_source(id);
+        let rule_changed = prev_rule_id != next_rule_id;
+        self.record_window_placement(id, next_source, next_rule_id);
+        let changed = match placement {
+            InitialPlacement::Tiled => {
+                if was_tiled {
+                    false
+                } else {
+                    self.dispatch_rule_action(Action::ToggleFloating { id });
+                    true
+                }
+            }
+            InitialPlacement::Float { initial_size, .. } => {
+                if was_tiled {
+                    self.dispatch_rule_action(Action::ToggleFloating { id });
+                    self.apply_float_placement_rect(
+                        id,
+                        win_key,
+                        placement,
+                        committed_size,
+                        existing_floating_rect,
+                        true,
+                    );
+                    true
+                } else if is_pending || (rule_changed && initial_size.is_some()) {
+                    self.apply_float_placement_rect(
+                        id,
+                        win_key,
+                        placement,
+                        committed_size,
+                        existing_floating_rect,
+                        true,
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if changed && is_pending {
+            self.reconcile_initial_maximize(id);
+        }
+        changed
     }
 }

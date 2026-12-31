@@ -272,6 +272,7 @@ impl XdgShellHandler for KylverState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let wl_id = surface.wl_surface().id();
         crate::toplevel_icon::clear_surface_toplevel_icon(surface.wl_surface());
+        crate::toplevel_tag::clear_surface_toplevel_tag(surface.wl_surface());
         self.xdg_dialog_surfaces.remove(&wl_id);
         self.unmapped_wayland_toplevels.remove(&wl_id);
         let _ = self.unmanage_wayland_toplevel(&wl_id, "xdg_toplevel destroyed");

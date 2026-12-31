@@ -798,6 +798,39 @@ impl KylverState {
         }
     }
 
+    pub(super) fn dispatch_rule_action(&mut self, action: Action) {
+        let prev = self.suppress_placement_override;
+        self.suppress_placement_override = true;
+        self.dispatch(action);
+        self.suppress_placement_override = prev;
+    }
+
+    fn record_user_placement_override(&mut self, action: &Action) {
+        if self.suppress_placement_override || self.core.is_locked() {
+            return;
+        }
+        let target = match *action {
+            Action::ToggleFloating { id } => Some(id),
+            Action::ToggleFocusedFloating => self.core.focused_window(),
+            Action::BeginMove { window, .. } | Action::BeginResize { window, .. } => self
+                .core
+                .window(window)
+                .is_some_and(|w| w.floating)
+                .then_some(window),
+            _ => None,
+        };
+        let Some(id) = target else {
+            return;
+        };
+        if self.core.window(id).is_some()
+            && self.window_placement_source(id)
+                != kylver_core::rules::PlacementSource::SessionRestore
+        {
+            self.window_placement_sources
+                .insert(id, kylver_core::rules::PlacementSource::UserOverride);
+        }
+    }
+
     pub fn dispatch(&mut self, action: Action) {
         if Self::is_power_housekeeping_action(&action) {
             self.dispatch_power_housekeeping(action);
@@ -810,6 +843,7 @@ impl KylverState {
         self.guard_overview_stash_action(&mut action);
         self.track_structural_action(&action);
         self.normalize_terminal_spawn(&mut action);
+        self.record_user_placement_override(&action);
         let ctx = self.prepare_dispatch_context(&mut action);
         let prev_fullscreen = (!self.layer_shell.is_empty()).then(|| {
             self.core
