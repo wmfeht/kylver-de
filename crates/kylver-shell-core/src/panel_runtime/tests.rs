@@ -778,3 +778,52 @@ fn cpu_panel_runtime_opts_out_of_spatial_nodes_for_scrollable_content() {
         "CpuPanelRuntime must disable SpatialNode emission so all instances stay self-contained"
     );
 }
+
+#[test]
+fn hidden_panel_cancels_active_inputs_and_drops_interactive_events() {
+    let spec = SurfaceSpec::bar("bar:hidden-input", BarEdge::Top, 48.0);
+    let mut panel = RunePanelComponent::new(spec, TestState::default(), test_view)
+        .expect("create panel")
+        .with_on_key(|s, ev, _tx| {
+            if ev.key == Key::Escape {
+                s.queued_actions.push(ShellAction::HideLauncher);
+                true
+            } else {
+                false
+            }
+        })
+        .with_on_action_drain(|s, disp| {
+            for action in s.queued_actions.drain(..) {
+                disp.dispatch(action);
+            }
+        });
+    let (tx, rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    panel.set_viewport((400.0, 48.0), 1.0);
+    panel.set_visible(true);
+    let _ = panel.step_frame(0.0, &dispatcher).expect("initial frame");
+
+    panel.on_pointer_move(40.0, 20.0);
+    panel.on_pointer_button(40.0, 20.0, PointerButton::Primary, true);
+    panel.on_keyboard_enter();
+    assert!(panel.cpu_runtime().runtime().pressing());
+    assert!(panel.cpu_runtime().last_hover.is_some());
+
+    panel.set_visible(false);
+    assert!(!panel.cpu_runtime().runtime().pressing());
+    assert!(panel.cpu_runtime().last_hover.is_none());
+
+    panel.on_pointer_button(40.0, 20.0, PointerButton::Primary, false);
+    panel.on_pointer_move(40.0, 20.0);
+    panel.on_pointer_scroll(40.0, 20.0, 0.0, 10.0);
+    panel.on_touch(1, TouchPhase::Started, 40.0, 20.0, 1);
+    panel.on_ime_preedit(Some("hi".to_owned()), 0, 2);
+    panel.on_ime_commit("hi".to_owned());
+    panel.on_ime_delete_surrounding(1, 0);
+    assert!(!panel.on_key(KeyEvent::from(Key::Escape), true, false, &dispatcher));
+    let _ = panel.step_frame(0.016, &dispatcher).expect("hidden step");
+    assert_eq!(panel.cpu_runtime_mut().inspect_state(|s| s.clicks), 0);
+    assert!(rx.try_recv().is_err());
+
+    assert!(!panel.on_key(KeyEvent::from(Key::Escape), false, false, &dispatcher));
+}

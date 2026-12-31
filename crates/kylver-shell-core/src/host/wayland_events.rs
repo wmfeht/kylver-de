@@ -356,7 +356,7 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     fn theme_changed(&self, toml_payload: &str) {
-        if let Err(err) = self.hub.apply_theme_toml(toml_payload) {
+        if let Err(err) = self.hub.apply_compositor_theme_toml(toml_payload) {
             tracing::warn!(target: super::LOG_TARGET, error = %err, "failed to apply theme_changed payload");
         }
     }
@@ -471,6 +471,9 @@ impl<T: HostTransport> HostRuntime<T> {
         let cleared_hover = self.clear_hover(panel_id);
         let matched_tooltip_source = self.tooltip_source_panel_id.as_deref() == Some(panel_id);
         if let Some(mut panel) = self.panels.remove(panel_id) {
+            let _ = guard_panel_call(panel_id, "set_visible", || {
+                panel.driver.set_visible(false);
+            });
             self.revoke_observation_if_targeting(&mut panel);
             let surface_key = panel.wayland.surface_key();
             self.clear_held_repeat_for_surface(&surface_key);

@@ -21,11 +21,18 @@ impl ShellSnapshot {
 }
 
 impl ServiceHubInner {
+    fn lock_theme_mutations(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.theme_mutation_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn reload_theme(&self) -> ThemeSnapshot {
         self.reload_theme_with_changed().0
     }
 
     pub(super) fn reload_theme_with_changed(&self) -> (ThemeSnapshot, bool) {
+        let _guard = self.lock_theme_mutations();
         // A committed change can match an active preview or be hidden by the shell tone.
         let previous = self.theme.committed_snapshot();
         let base = self.theme.reload();
@@ -41,6 +48,24 @@ impl ServiceHubInner {
         if committed_changed {
             self.request_sync(false);
         }
+        (next, theme_changed)
+    }
+
+    pub(super) fn reload_theme_from_watcher(&self) -> (ThemeSnapshot, bool) {
+        let _guard = self.lock_theme_mutations();
+        let (base, committed_changed) = self.theme.reload_for_watcher();
+        let (next, theme_changed) = if committed_changed {
+            let (published, changed) = self.publish_shell_theme(base, false);
+            if changed {
+                self.icon_cache.invalidate();
+                self.notifications.invalidate_icon_cache();
+            }
+            self.request_sync(false);
+            (published, changed)
+        } else {
+            (base, false)
+        };
+        self.refresh_launcher_themes();
         (next, theme_changed)
     }
 
@@ -101,13 +126,17 @@ impl ServiceHubInner {
     }
 
     fn preview_theme_preset(&self, slug: Option<&str>) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.lock_theme_mutations();
         let next = self.theme.preview_theme_preset(slug)?;
         Ok(self.publish_shell_theme(next, false).0)
     }
 
     fn remove_user_theme(&self, slug: &str) -> Result<(), ServiceError> {
-        self.theme.remove_user_theme(slug)?;
-        self.publish_shell_theme(self.theme.snapshot(), true);
+        {
+            let _guard = self.lock_theme_mutations();
+            self.theme.remove_user_theme(slug)?;
+            self.publish_shell_theme(self.theme.snapshot(), true);
+        }
         self.refresh_launcher();
         Ok(())
     }
@@ -138,11 +167,26 @@ impl ServiceHubInner {
 
 impl ServiceHub {
     pub fn apply_theme_toml(&self, toml_payload: &str) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.apply_toml(toml_payload)?;
         Ok(self.inner.apply_theme(next))
     }
 
+    pub fn apply_compositor_theme_toml(
+        &self,
+        toml_payload: &str,
+    ) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
+        let (next, changed) = self.inner.theme.apply_compositor_toml(toml_payload)?;
+        if changed {
+            Ok(self.inner.apply_theme(next))
+        } else {
+            Ok(next)
+        }
+    }
+
     pub fn apply_theme_preset(&self, preset_name: &str) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.apply_preset(preset_name)?;
         Ok(self.inner.apply_theme(next))
     }
@@ -186,6 +230,7 @@ impl ServiceHub {
         &self,
         patch: &kylver_tokens::ThemeOverride,
     ) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.save_theme_patch(patch)?;
         let published = self.inner.apply_theme(next);
         self.inner.refresh_launcher_themes();
@@ -196,6 +241,7 @@ impl ServiceHub {
         &self,
         styles: &kylver_tokens::WindowStylesOverride,
     ) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.save_window_styles(styles)?;
         let published = self.inner.apply_theme(next);
         self.inner.refresh_launcher_themes();
@@ -206,6 +252,7 @@ impl ServiceHub {
         &self,
         color: Option<&kylver_tokens::StyleColorRef>,
     ) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.save_bar_background_color(color)?;
         let published = self.inner.apply_theme(next);
         self.inner.refresh_launcher_themes();
@@ -213,9 +260,13 @@ impl ServiceHub {
     }
 
     pub fn reset_theme_to_stock(&self, slug: &str) -> Result<ThemeSnapshot, ServiceError> {
-        let next = self.inner.theme.reset_theme_to_stock(slug)?;
-        let published = self.inner.apply_theme(next);
-        self.inner.refresh_launcher_themes();
+        let published = {
+            let _guard = self.inner.lock_theme_mutations();
+            let next = self.inner.theme.reset_theme_to_stock(slug)?;
+            let published = self.inner.apply_theme(next);
+            self.inner.refresh_launcher_themes();
+            published
+        };
         let _ = self.inner.refresh_wallpaper_catalog();
         Ok(published)
     }
@@ -225,9 +276,13 @@ impl ServiceHub {
         source_slug: &str,
         new_name: &str,
     ) -> Result<(String, ThemeSnapshot), ServiceError> {
-        let (slug, next) = self.inner.theme.clone_theme(source_slug, new_name)?;
-        let published = self.inner.apply_theme(next);
-        self.inner.refresh_launcher_themes();
+        let (slug, published) = {
+            let _guard = self.inner.lock_theme_mutations();
+            let (slug, next) = self.inner.theme.clone_theme(source_slug, new_name)?;
+            let published = self.inner.apply_theme(next);
+            self.inner.refresh_launcher_themes();
+            (slug, published)
+        };
         let _ = self.inner.refresh_wallpaper_catalog();
         Ok((slug, published))
     }
@@ -289,6 +344,7 @@ impl ServiceHub {
         path: &str,
         fit: Option<WallpaperFit>,
     ) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.set_wallpaper(path, fit)?;
         Ok(self.publish_theme(next))
     }
@@ -307,6 +363,7 @@ impl ServiceHub {
         &self,
         mode: kylver_tokens::WallpaperMode,
     ) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.set_wallpaper_mode(mode)?;
         Ok(self.publish_theme(next))
     }
@@ -318,6 +375,7 @@ impl ServiceHub {
         output: Option<&str>,
         mode: Option<kylver_tokens::WallpaperMode>,
     ) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self
             .inner
             .theme
@@ -329,16 +387,19 @@ impl ServiceHub {
         &self,
         output: Option<&str>,
     ) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.clear_wallpaper_targeted(output)?;
         Ok(self.publish_theme(next))
     }
 
     pub fn cycle_wallpaper(&self, delta: isize) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.cycle_wallpaper(delta)?;
         Ok(self.publish_theme(next))
     }
 
     pub fn set_text_size(&self, px: f32) -> Result<ThemeSnapshot, ServiceError> {
+        let _guard = self.inner.lock_theme_mutations();
         let next = self.inner.theme.set_text_size(px)?;
         Ok(self.publish_theme(next))
     }

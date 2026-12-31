@@ -204,7 +204,7 @@ impl ThemeService {
         self.cleanup_reset_theme_state(&normalized)?;
 
         let next = (*self.store.reload()).clone();
-        Ok(self.finish_committed_update(next))
+        Ok(self.finish_local_commit(next))
     }
 
     fn cleanup_reset_theme_state(&self, normalized: &str) -> Result<(), ServiceError> {
@@ -328,7 +328,7 @@ impl ThemeService {
         }
 
         let snap = (*self.store.reload()).clone();
-        Ok(self.finish_committed_update(snap))
+        Ok(self.finish_local_commit(snap))
     }
 
     fn save_cloned_wallpaper_state(&self, plan: &CloneCommitPlan) -> Result<(), ServiceError> {
@@ -359,7 +359,7 @@ impl ThemeService {
         let slug = normalize_theme_slug(active_slug);
         let Some(user_dir) = self.user_themes_dir() else {
             let snap = (*self.store.replace(tokens)).clone();
-            return Ok(self.finish_committed_update(snap));
+            return Ok(self.finish_local_commit(snap));
         };
         if let Some(user_theme_path) = self.store.user_path() {
             guard_theme_file_strict(user_theme_path)?;
@@ -389,7 +389,7 @@ impl ThemeService {
         self.commit_staged_theme_copy(copy)?;
 
         let snap = (*self.store.reload()).clone();
-        Ok(self.finish_committed_update(snap))
+        Ok(self.finish_local_commit(snap))
     }
 
     fn commit_staged_theme_copy(&self, mut copy: StagedAliasCopy<'_>) -> Result<(), ServiceError> {

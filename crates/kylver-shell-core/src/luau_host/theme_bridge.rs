@@ -74,8 +74,7 @@ impl RealHostBridge {
             .hub
             .apply_theme_preset(preset)
             .map_err(service_err_to_host)?;
-        self.dispatcher
-            .dispatch(ShellAction::ApplyThemePreset(preset.to_owned()));
+        self.dispatcher.dispatch(ShellAction::SyncCompositorTheme);
         Ok(json!({ "ok": true, "preset": next.active_preset }))
     }
 

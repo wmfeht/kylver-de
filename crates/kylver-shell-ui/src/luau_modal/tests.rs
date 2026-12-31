@@ -1101,3 +1101,58 @@ fn protected_modal_covers_security_prompts_and_leaves_picker_public() {
         assert_eq!(surface.is_protected(), id != "test.picker");
     }
 }
+
+#[test]
+fn luau_modal_hide_and_drop_revert_active_theme_picker_preview() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mgr = Arc::new(Mutex::new(load_modals(&tmp)));
+    let hub = ServiceHub::offline();
+    let _ = hub.apply_theme_preset("nord").expect("apply nord");
+
+    let active_modal = ActiveModalState::new();
+    let (tx, _rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let mut surface = LuauModalSurface::new(Arc::clone(&mgr), active_modal.clone(), dispatcher)
+        .with_service_hub(hub.clone());
+    let (_, spec) = resolve_native_modal("theme-picker").expect("theme picker spec");
+
+    active_modal.set(ActiveModal {
+        ext_id: crate::theme_picker::THEME_PICKER_MODAL_ID.to_owned(),
+        args: json!({}),
+        monitor: None,
+        spec: spec.clone(),
+    });
+    surface.native_theme_picker.open(&json!({}));
+    surface
+        .native_theme_picker
+        .dispatch_action(crate::theme_picker::ThemePickerAction::TogglePreview);
+    if hub.preview_theme_slug().is_none() {
+        surface
+            .native_theme_picker
+            .dispatch_action(crate::theme_picker::ThemePickerAction::Step(1));
+    }
+    assert!(hub.preview_theme_slug().is_some());
+
+    surface.on_hide();
+    assert!(!active_modal.is_open());
+    assert_eq!(hub.preview_theme_slug(), None);
+    assert_eq!(hub.snapshot().theme.active_preset, "nord");
+
+    active_modal.set(ActiveModal {
+        ext_id: crate::theme_picker::THEME_PICKER_MODAL_ID.to_owned(),
+        args: json!({}),
+        monitor: None,
+        spec,
+    });
+    surface.native_theme_picker.open(&json!({}));
+    surface
+        .native_theme_picker
+        .dispatch_action(crate::theme_picker::ThemePickerAction::Step(1));
+    assert!(hub.preview_theme_slug().is_some());
+
+    drop(surface);
+    assert!(!active_modal.is_open());
+    assert_eq!(hub.preview_theme_slug(), None);
+    assert_eq!(hub.snapshot().theme.active_preset, "nord");
+    hub.stop();
+}

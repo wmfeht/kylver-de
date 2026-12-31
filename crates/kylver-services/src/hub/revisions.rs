@@ -90,7 +90,7 @@ impl SliceRevisions {
     pub fn changed_slices(&self, since: &Self) -> Vec<ServiceSlice> {
         ServiceSlice::ALL
             .into_iter()
-            .filter(|&slice| self.get(slice) != since.get(slice))
+            .filter(|&slice| self.get(slice) > since.get(slice))
             .collect()
     }
 
@@ -98,6 +98,6 @@ impl SliceRevisions {
     pub fn any_changed(&self, since: &Self, interest: &[ServiceSlice]) -> bool {
         interest
             .iter()
-            .any(|&slice| self.get(slice) != since.get(slice))
+            .any(|&slice| self.get(slice) > since.get(slice))
     }
 }
