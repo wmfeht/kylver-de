@@ -3,7 +3,9 @@
 use std::hash::{Hash as _, Hasher as _};
 
 use kylver_core::{Rect, WindowPose};
-use kylver_gpu::{OutputTransform, PhysicalRect, QuadColorUniforms, SceneTextureKey};
+use kylver_gpu::{
+    OutputTransform, PhysicalRect, QuadColorUniforms, RoundedClipRect, SceneTextureKey,
+};
 use kylver_ssd::RenderMode;
 use smithay::{
     backend::renderer::utils::{CommitCounter, with_renderer_surface_state},
@@ -60,7 +62,8 @@ pub(super) struct SurfaceDamageSpec<'a> {
     pub(super) pose: Option<&'a WindowPose>,
     pub(super) uv_rect: Rect,
     pub(super) opacity: f32,
-    pub(super) corner_radius_px: f32,
+    pub(super) corner_radii_px: [f32; 4],
+    pub(super) clip_rect: Option<RoundedClipRect>,
     pub(super) color_uniforms: Option<QuadColorUniforms>,
     pub(super) icc_digest: Option<[u8; 32]>,
 }
@@ -179,6 +182,20 @@ pub(super) fn hash_scene_texture_key(hash: &mut u64, key: SceneTextureKey) {
     }
 }
 
+fn hash_clip_rect(hash: &mut u64, clip_rect: Option<RoundedClipRect>) {
+    if let Some(clip) = clip_rect {
+        fnv1a_mix_u64(hash, 1);
+        for v in [clip.rect.x, clip.rect.y, clip.rect.width, clip.rect.height] {
+            fnv1a_mix_u64(hash, u64::from(v.to_bits()));
+        }
+        for r in clip.corner_radii_px {
+            fnv1a_mix_u64(hash, u64::from(r.to_bits()));
+        }
+    } else {
+        fnv1a_mix_u64(hash, 0);
+    }
+}
+
 fn compute_surface_state_hash(spec: &SurfaceDamageSpec<'_>, surface_commit: Option<u64>) -> u64 {
     let resolved = spec.resolved;
     let mut state_hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -198,7 +215,10 @@ fn compute_surface_state_hash(spec: &SurfaceDamageSpec<'_>, surface_commit: Opti
     fnv1a_mix_u64(&mut state_hash, u64::from(resolved.buffer_transform as u8));
     fnv1a_mix_u64(&mut state_hash, u64::from(resolved.is_opaque));
     fnv1a_mix_u64(&mut state_hash, u64::from(spec.opacity.to_bits()));
-    fnv1a_mix_u64(&mut state_hash, u64::from(spec.corner_radius_px.to_bits()));
+    for r in spec.corner_radii_px {
+        fnv1a_mix_u64(&mut state_hash, u64::from(r.to_bits()));
+    }
+    hash_clip_rect(&mut state_hash, spec.clip_rect);
     if let Some(raw_spb) = resolved.single_pixel_u32 {
         fnv1a_mix_u64(&mut state_hash, 0x51B0_0001);
         for c in raw_spb {
@@ -841,5 +861,26 @@ mod tests {
         assert_eq!(tight_hole.x, 128);
         assert_eq!(tight_hole.y, 128);
         assert_eq!(wide_hole.x, 155);
+    }
+
+    #[test]
+    fn surface_state_hash_tracks_every_clip_rect_corner_radius() {
+        let hash_of = |clip: Option<RoundedClipRect>| {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            hash_clip_rect(&mut h, clip);
+            h
+        };
+        let clip_rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let base_hash = hash_of(Some(RoundedClipRect::with_radii(clip_rect, [8.0; 4])));
+        assert_ne!(hash_of(None), base_hash);
+        for corner in 0..4 {
+            let mut radii = [8.0; 4];
+            radii[corner] = 0.0;
+            assert_ne!(
+                hash_of(Some(RoundedClipRect::with_radii(clip_rect, radii))),
+                base_hash,
+                "clip_rect corner {corner} change must change surface state hash"
+            );
+        }
     }
 }

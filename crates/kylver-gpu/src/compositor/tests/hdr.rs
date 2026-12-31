@@ -159,7 +159,7 @@ pub(super) fn run_hdr_output(
 fn uniform_sizes_and_wgsl_uniform_layout_have_no_array_f32_4() {
     const {
         assert!(size_of::<QuadColorUniforms>() == 128);
-        assert!(size_of::<HdrQuadUniforms>() == 256);
+        assert!(size_of::<HdrQuadUniforms>() == 288);
         assert!(size_of::<HdrOutputUniforms>() == 192);
     }
     for (name, wgsl) in [
@@ -508,7 +508,7 @@ fn hdr_backdrop_blur_clamps_1000_nit_taps_and_keys_cache_on_white_nits() {
     let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let region = BackdropBlurRegion {
         rect: Rect::new(8.0, 8.0, 48.0, 48.0),
-        corner_radius_px: 0.0,
+        corner_radii_px: [0.0; 4],
         blur_px: 8,
         opacity_u8: 0,
         tint_rgba: [0.0; 4],

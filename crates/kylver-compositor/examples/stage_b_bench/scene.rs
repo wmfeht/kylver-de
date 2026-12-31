@@ -161,7 +161,7 @@ fn scene_items<'a>(
     let mut items: Vec<SceneItem<'_>> = Vec::with_capacity(14);
     for (idx, spec) in specs.iter().enumerate() {
         let mut quad = SceneQuad::new(spec.pose.clone());
-        quad.corner_radius_px = 8.0;
+        quad.corner_radii_px = [8.0; 4];
         items.push(SceneItem::TexturedQuad {
             texture: SceneTextureKey::ShmBuffer(ClientBufferId((idx as u64) + 1)),
             quad,

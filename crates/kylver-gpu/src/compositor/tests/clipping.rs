@@ -220,3 +220,109 @@ fn assert_subsurfaces(rgba: &[u8]) {
     // Outside the window remains transparent (degenerate clip drew nothing).
     assert_eq!(pixel_at(rgba, 120, 2, 2), [0, 0, 0, 0]);
 }
+
+#[test]
+fn per_corner_quad_and_clip_radii_render_square_and_rounded_corners_in_sdr_and_hdr() {
+    let ctx = VulkanHostContext::new().expect("init VulkanHostContext");
+    let mut compositor = SceneCompositor::new(&ctx).expect("init SceneCompositor");
+    let white = [255_u8, 255, 255, 255].repeat(8 * 8);
+    let (white_view, _white_tex) = create_rgba_texture(&ctx, 8, 8, &white);
+    let ext = [external(1, &white_view)];
+    let mut resources = SceneResources {
+        external_views: &ext,
+        ..SceneResources::default()
+    };
+
+    for (name, hdr) in [
+        ("sdr", None),
+        (
+            "hdr",
+            Some(crate::compositor::QuadColorUniforms::desktop_chrome_sdr(
+                203.0,
+                kylver_tokens::hdr::SdrEotfMode::SrgbPiecewise,
+                crate::compositor::ALPHA_MODE_PREMULTIPLIED_ELECTRICAL,
+            )),
+        ),
+    ] {
+        // Mixed quad corner radii: TL=0, TR=0, BR=24, BL=24.
+        let mut quad = SceneQuad::new(WindowPose {
+            rect: Rect::new(10.0, 10.0, 100.0, 100.0),
+            ..WindowPose::default()
+        });
+        quad.corner_radii_px = [0.0, 0.0, 24.0, 24.0];
+        quad.color_uniforms = hdr;
+        let items = [SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ExternalView(1),
+            quad,
+        }];
+        let rgba = compositor
+            .render_offscreen_rgba(
+                &ctx,
+                &unscaled((120, 120), [0.0; 4], &items),
+                &mut resources,
+            )
+            .expect("render mixed quad radii");
+        assert_eq!(
+            pixel_at(&rgba, 120, 10, 10),
+            [255, 255, 255, 255],
+            "{name} quad TL square"
+        );
+        assert_eq!(
+            pixel_at(&rgba, 120, 109, 10),
+            [255, 255, 255, 255],
+            "{name} quad TR square"
+        );
+        assert_eq!(
+            pixel_at(&rgba, 120, 109, 109),
+            [0, 0, 0, 0],
+            "{name} quad BR rounded"
+        );
+        assert_eq!(
+            pixel_at(&rgba, 120, 10, 109),
+            [0, 0, 0, 0],
+            "{name} quad BL rounded"
+        );
+
+        // Mixed clip radii: TL=24, TR=0, BR=0, BL=24.
+        let mut clipped = SceneQuad::new(WindowPose {
+            rect: Rect::new(10.0, 10.0, 100.0, 100.0),
+            ..WindowPose::default()
+        });
+        clipped.clip_rect = Some(RoundedClipRect::with_radii(
+            Rect::new(10.0, 10.0, 100.0, 100.0),
+            [24.0, 0.0, 0.0, 24.0],
+        ));
+        clipped.color_uniforms = hdr;
+        let clip_items = [SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ExternalView(1),
+            quad: clipped,
+        }];
+        let clip_rgba = compositor
+            .render_offscreen_rgba(
+                &ctx,
+                &unscaled((120, 120), [0.0; 4], &clip_items),
+                &mut resources,
+            )
+            .expect("render mixed clip radii");
+        assert_eq!(
+            pixel_at(&clip_rgba, 120, 10, 10),
+            [0, 0, 0, 0],
+            "{name} clip TL rounded"
+        );
+        assert_eq!(
+            pixel_at(&clip_rgba, 120, 109, 10),
+            [255, 255, 255, 255],
+            "{name} clip TR square"
+        );
+        assert_eq!(
+            pixel_at(&clip_rgba, 120, 109, 109),
+            [255, 255, 255, 255],
+            "{name} clip BR square"
+        );
+        assert_eq!(
+            pixel_at(&clip_rgba, 120, 10, 109),
+            [0, 0, 0, 0],
+            "{name} clip BL rounded"
+        );
+    }
+}

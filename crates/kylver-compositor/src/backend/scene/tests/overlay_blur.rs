@@ -173,7 +173,7 @@ fn notifications_toast_single_and_multiple_cards_blur_only_card_rects_not_monito
         single.blur_regions[0].rect,
         Rect::new(3440.0, 48.0, 380.0, 96.0)
     );
-    assert_eq!(single.blur_regions[0].corner_radius_px, expected_radius);
+    assert_eq!(single.blur_regions[0].corner_radii_px, [expected_radius; 4]);
     assert_eq!(single.blur_regions[0].blur_px, 14);
     assert!(single.blur_regions[0].shadow_radius_px > 0.0);
 
@@ -194,8 +194,8 @@ fn notifications_toast_single_and_multiple_cards_blur_only_card_rects_not_monito
         multi.blur_regions[1].rect,
         Rect::new(3440.0, 154.0, 380.0, 110.0)
     );
-    assert_eq!(multi.blur_regions[0].corner_radius_px, expected_radius);
-    assert_eq!(multi.blur_regions[1].corner_radius_px, expected_radius);
+    assert_eq!(multi.blur_regions[0].corner_radii_px, [expected_radius; 4]);
+    assert_eq!(multi.blur_regions[1].corner_radii_px, [expected_radius; 4]);
     assert!(multi.blur_regions[0].shadow_radius_px > 0.0);
     assert!(multi.blur_regions[1].shadow_radius_px > 0.0);
 }
@@ -314,7 +314,7 @@ fn full_output_overlays_with_custom_blur_rect_blur_only_card_with_radius_and_sha
             draw.blur_regions[0].rect,
             Rect::new(cx as f32, cy as f32, cw as f32, ch as f32)
         );
-        assert_eq!(draw.blur_regions[0].corner_radius_px, cr as f32);
+        assert_eq!(draw.blur_regions[0].corner_radii_px, [cr as f32; 4]);
         assert_eq!(draw.blur_regions[0].blur_px, 16);
         assert!(draw.blur_regions[0].shadow_radius_px > 0.0);
 
@@ -693,7 +693,12 @@ fn sub_output_tooltip_and_bar_preserve_bounded_blur_regions() {
         tip_default.blur_regions[0].rect,
         Rect::new(120.0, 36.0, 160.0, 28.0)
     );
-    assert!(tip_default.blur_regions[0].corner_radius_px > 0.0);
+    assert!(
+        tip_default.blur_regions[0]
+            .corner_radii_px
+            .iter()
+            .all(|&r| r > 0.0)
+    );
     assert!(tip_default.blur_regions[0].shadow_radius_px > 0.0);
 
     tip_panel.set_blur_rect(0, 0, 160, 28, 6);
@@ -704,7 +709,7 @@ fn sub_output_tooltip_and_bar_preserve_bounded_blur_regions() {
     );
     let tip_custom = build_spec_for_key(&state, "bar-tooltip", glass, output_size);
     assert_eq!(tip_custom.blur_regions.len(), 1);
-    assert_eq!(tip_custom.blur_regions[0].corner_radius_px, 6.0);
+    assert_eq!(tip_custom.blur_regions[0].corner_radii_px, [6.0; 4]);
 
     let (bar_surf, _bar_panel) = create_overlay_panel(
         (&mut display, &mut state),
@@ -941,8 +946,8 @@ fn full_output_custom_blur_rect_suppressed_on_non_bar_and_square_on_fullscreen_b
     let bar_draw = build_spec_for_key(&state, "bar:fullscreen-test", glass, output_size);
     assert_eq!(bar_draw.blur_regions.len(), 1);
     assert_eq!(
-        bar_draw.blur_regions[0].corner_radius_px, 0.0,
-        "fullscreen panel blur region must force corner_radius_px = 0.0 even with override"
+        bar_draw.blur_regions[0].corner_radii_px, [0.0; 4],
+        "fullscreen panel blur region must force corner_radii_px = [0.0; 4] even with override"
     );
 }
 

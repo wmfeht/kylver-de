@@ -357,7 +357,7 @@ fn assert_legacy_fallback_without_plan(
         &host.ssd_instance_scratch[fb_pending.start..fb_pending.end],
         fb_spec.pose.rect
     ));
-    let (fb_insets, _) = crate::backend::scene::render_windows::resolve_window_ssd_geometry(
+    let (fb_insets, _, _) = crate::backend::scene::render_windows::resolve_window_ssd_geometry(
         prepared.colors.ssd_metrics,
         (fb_spec, Some(fb_pending)),
         false,
@@ -521,7 +521,7 @@ fn unloaded_decoration_plugin_keeps_ssd_input_and_scene_in_legacy_mode() {
 
     let policy = kylver_ssd::SsdNegotiationPolicy::default();
     let input_insets = crate::ssd_input::desired_window_content_insets(&state, w2, policy);
-    let (render_insets, _) = crate::backend::scene::render_windows::resolve_window_ssd_geometry(
+    let (render_insets, _, _) = crate::backend::scene::render_windows::resolve_window_ssd_geometry(
         prepared.colors.ssd_metrics,
         (spec, Some(pending)),
         false,
@@ -561,11 +561,347 @@ fn tiling_border_with_deco_plan_uses_deco_radius_not_ssd_content_radius() {
         tabs: Vec::new(),
         hovered_zone: None,
     };
-    let (insets, radius) = crate::backend::scene::render_windows::resolve_window_ssd_geometry(
-        metrics,
-        (&spec, None),
-        false,
-        true,
+    let (insets, radii, chrome_insets) =
+        crate::backend::scene::render_windows::resolve_window_ssd_geometry(
+            metrics,
+            (&spec, None),
+            false,
+            true,
+        );
+    assert_eq!(
+        (insets, radii, chrome_insets),
+        (
+            kylver_ssd::SsdInsets::ZERO,
+            [0.0; 4],
+            kylver_ssd::SsdInsets::ZERO
+        )
     );
-    assert_eq!((insets, radius), (kylver_ssd::SsdInsets::ZERO, 0.0));
+}
+
+#[test]
+fn chrome_edges_square_only_adjoining_content_corners_across_styles_and_quads() {
+    use crate::backend::scene::render_windows::{
+        resolve_window_radii, resolve_window_ssd_geometry,
+    };
+    use kylver_ssd::SsdInsets;
+
+    let metrics =
+        kylver_ssd::SsdMetrics::from_tokens(&kylver_tokens::SemanticTokens::dark_default());
+    let pending = crate::backend::scene::types::PendingSsdDraw {
+        window_id: WindowId(10),
+        start: 0,
+        end: 0,
+        content_revision: 1,
+        draw_border: true,
+    };
+    let make_spec = |style| kylver_ssd::SsdWindowSpec {
+        window_id: WindowId(10),
+        title: "Win".to_owned(),
+        app_id: "app".to_owned(),
+        style,
+        state: kylver_ssd::SsdWindowState::Focused,
+        is_floating: style == DecorationStyle::FloatingTitlebar,
+        is_maximized: false,
+        pose: WindowPose::default(),
+        tabs: Vec::new(),
+        hovered_zone: None,
+    };
+
+    for style in [DecorationStyle::FloatingTitlebar, DecorationStyle::TabStrip] {
+        let (_, ssd_radii, chrome_insets) =
+            resolve_window_ssd_geometry(metrics, (&make_spec(style), Some(&pending)), false, false);
+        let r = metrics.content_radius(style, kylver_ssd::SsdWindowState::Focused);
+        assert!(r > 0.0);
+        let (frame, content) = resolve_window_radii(ssd_radii, [r; 4], chrome_insets);
+        assert_eq!(frame, [r; 4], "{style:?} frame keeps rounded corners");
+        assert_eq!(
+            content,
+            [0.0, 0.0, r, r],
+            "{style:?} squares TL and TR while keeping BL and BR rounded"
+        );
+    }
+
+    let (_, tiling_radii, tiling_chrome) = resolve_window_ssd_geometry(
+        metrics,
+        (&make_spec(DecorationStyle::TilingBorder), Some(&pending)),
+        false,
+        false,
+    );
+    assert_eq!(tiling_chrome, SsdInsets::ZERO);
+    let r = metrics.content_radius(
+        DecorationStyle::TilingBorder,
+        kylver_ssd::SsdWindowState::Focused,
+    );
+    assert_eq!(
+        resolve_window_radii(tiling_radii, [r; 4], tiling_chrome),
+        ([r; 4], [r; 4])
+    );
+
+    // Detached tab indicators on any edge must not change chrome_insets or square content corners.
+    for pos in [
+        kylver_core::TabPosition::Top,
+        kylver_core::TabPosition::Bottom,
+        kylver_core::TabPosition::Left,
+        kylver_core::TabPosition::Right,
+    ] {
+        let _detached = kylver_core::TabStripSpec {
+            position: pos,
+            place_within_column: false,
+            tabs: vec![kylver_core::TabEntrySpec {
+                id: WindowId(10),
+                active: true,
+                urgent: false,
+            }],
+        };
+        let (_, radii, chrome) = resolve_window_ssd_geometry(
+            metrics,
+            (&make_spec(DecorationStyle::TilingBorder), Some(&pending)),
+            false,
+            false,
+        );
+        assert_eq!(chrome, SsdInsets::ZERO, "detached {pos:?} indicator");
+        assert_eq!(resolve_window_radii(radii, [r; 4], chrome).1, [r; 4]);
+    }
+
+    let content_rect = Rect::new(10.0, 10.0, 200.0, 120.0);
+    let pose = screen_pose(content_rect, 1.0);
+    let root_buf = pixel_snapping::make_shm_resolved_buffer(1, (200, 120), (200, 120));
+    let sub_buf = pixel_snapping::make_shm_resolved_buffer(2, (60, 40), (60, 40));
+    let frame_radii = [10.0, 12.0, 14.0, 16.0];
+    for (chrome, expected) in [
+        (
+            SsdInsets {
+                top: 24.0,
+                ..SsdInsets::ZERO
+            },
+            [0.0, 0.0, 14.0, 16.0],
+        ),
+        (
+            SsdInsets {
+                right: 24.0,
+                ..SsdInsets::ZERO
+            },
+            [10.0, 0.0, 0.0, 16.0],
+        ),
+        (
+            SsdInsets {
+                bottom: 24.0,
+                ..SsdInsets::ZERO
+            },
+            [10.0, 12.0, 0.0, 0.0],
+        ),
+        (
+            SsdInsets {
+                left: 24.0,
+                ..SsdInsets::ZERO
+            },
+            [0.0, 12.0, 14.0, 0.0],
+        ),
+        (
+            SsdInsets {
+                top: 24.0,
+                left: 18.0,
+                ..SsdInsets::ZERO
+            },
+            [0.0, 0.0, 14.0, 0.0],
+        ),
+    ] {
+        let (frame, content) = resolve_window_radii([0.0; 4], frame_radii, chrome);
+        assert_eq!(frame, frame_radii);
+        assert_eq!(content, expected);
+        let layout = SurfaceQuadLayout {
+            pose: &pose,
+            content_rect,
+            clipped_content_rect: content_rect,
+            content_radii_px: content,
+            geo_offset: (0, 0).into(),
+            anchor_offset: (0.0, 0.0),
+            px_per_logical: (1.0, 1.0),
+            snap_pixel_grid: false,
+        };
+        let root_quad = build_root_surface_quad(&layout, &root_buf).expect("root quad");
+        let sub_quad =
+            build_subsurface_quad(&layout, &sub_buf, (0, 0).into()).expect("subsurface quad");
+        let expected_clip = Some(RoundedClipRect::with_radii(content_rect, expected));
+        assert_eq!(root_quad.clip_rect, expected_clip);
+        assert_eq!(sub_quad.clip_rect, expected_clip);
+    }
+}
+
+#[test]
+fn floating_titlebar_squares_content_and_blur_while_modal_scrim_keeps_frame_radii() {
+    let _gpu = scene_gpu_guard();
+    let Some((mut panel_host, mut host)) = init_headless_host_pair() else {
+        return;
+    };
+    let mut display: Display<KylverState> = Display::new().expect("display");
+    let store = ThemeStore::load_from_paths(None, None);
+    let mut tokens = kylver_tokens::presets::catppuccin_mocha();
+    tokens.transparency.enabled = Some(true);
+    tokens.transparency.frosted_glass = true;
+    tokens.transparency.backdrop_blur = 12.0;
+    tokens.transparency.surface_opacity = 0.85;
+    let _ = store.replace(tokens);
+    let layouts_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../layouts");
+    let mut state = KylverState::new_with_theme_store(
+        display.handle(),
+        "kylver-floating-modal-corners".to_owned(),
+        Size::new(1280, 720),
+        true,
+        Some(&layouts_dir),
+        None,
+        Some("kylver.floating"),
+        store,
+    )
+    .expect("init KylverState");
+    state.set_rules_store(kylver_tokens::WindowRuleStore::in_memory(vec![
+        kylver_tokens::WindowRule {
+            filename: "float-blur.toml".to_owned(),
+            path: std::path::PathBuf::from("/mem/float-blur.toml"),
+            layer: kylver_tokens::RuleSourceLayer::User,
+            config: kylver_tokens::WindowRuleConfig {
+                rule: kylver_tokens::RuleMeta {
+                    id: "float-blur".to_owned(),
+                    label: "float-blur".to_owned(),
+                    enabled: true,
+                    priority: 0,
+                },
+                matcher: kylver_tokens::WindowRuleMatch {
+                    modal: Some(false),
+                    ..kylver_tokens::WindowRuleMatch::default()
+                },
+                placement: None,
+                transparency: Some(kylver_tokens::TransparencyRuleSection {
+                    mode: Some(kylver_tokens::TransparencyMode::Compositor),
+                    opacity: Some(0.85),
+                    unfocused_multiplier: Some(1.0),
+                    blur: Some(true),
+                    fullscreen_exempt: true,
+                }),
+                hdr: None,
+            },
+        },
+    ]));
+
+    let (_pair, w1, w2) = spawn_two_shm_windows(&mut display, &mut state);
+    state.dispatch(Action::SetFloatingRect {
+        id: w2,
+        rect: Rect::new(120.0, 90.0, 420.0, 300.0),
+    });
+    state.headless_mode = true;
+    state.headless_modal_parents.insert(w1, w2);
+    state.modal_windows.insert(w1);
+    assert!(state.has_active_modal_child(w2));
+    settle_16ms(&mut state, 200);
+
+    let enc =
+        panel_host
+            .context()
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-floating-modal-corners"),
+            });
+    let spec = OutputRenderTargetSpec::unscaled(state.core.focused_output(), (1280, 720));
+    let (prepared, enc) = host
+        .prepare_frame_scene(
+            &mut state,
+            &mut panel_host,
+            (enc, spec, StageBRenderOptions::default(), false),
+        )
+        .expect("prepare_frame_scene");
+    let ctx = panel_host.context();
+    ctx.queue().submit(std::iter::once(enc.finish()));
+    let _ = ctx.device().poll(wgpu::PollType::Wait {
+        submission_index: None,
+        timeout: None,
+    });
+
+    let ov_ctx = build_overview_emit_ctx(&host, &state, &prepared, false);
+    let win_ctx = build_window_emit_ctx(&host, (&state, &panel_host), &prepared, &ov_ctx, &[]);
+    let deco_gens: Vec<(u64, u64)> = host.deco_view_ids.values().copied().collect();
+    let panel_ctx = host.build_panel_layer_plan_ctx(
+        &panel_host,
+        &prepared,
+        (wgpu::TextureFormat::Bgra8UnormSrgb, &deco_gens, None, true),
+    );
+    let mut items = Vec::new();
+    let mut backdrops = Vec::new();
+    let _ = emit_managed_windows_layer(
+        None,
+        &mut items,
+        &win_ctx,
+        &prepared.ordered_windows,
+        &panel_ctx,
+        &mut backdrops,
+    );
+
+    let (ssd_spec, pending) = prepared.window_ssd_specs.get(&w2).expect("w2 ssd spec");
+    assert_eq!(ssd_spec.style, DecorationStyle::FloatingTitlebar);
+    let pending = pending.as_ref().expect("floating titlebar pending draw");
+    let expected_r = if pending.draw_border {
+        prepared
+            .colors
+            .ssd_metrics
+            .content_radius(ssd_spec.style, ssd_spec.state)
+    } else {
+        prepared.colors.ssd_metrics.outer_radius
+    };
+    assert!(expected_r > 0.0);
+
+    let w2_content = (if pending.draw_border {
+        prepared.colors.ssd_metrics
+    } else {
+        prepared.colors.ssd_metrics.without_border()
+    })
+    .insets(ssd_spec.style, ssd_spec.state)
+    .content_rect(ssd_spec.pose.rect);
+    let w2_content_clip = items
+        .iter()
+        .find_map(|item| match item {
+            SceneItem::TexturedQuad {
+                texture: SceneTextureKey::ShmBuffer(_),
+                quad,
+            } => quad.clip_rect.filter(|c| {
+                (c.rect.x - w2_content.x).abs() <= 1.0 && (c.rect.y - w2_content.y).abs() <= 1.0
+            }),
+            _ => None,
+        })
+        .expect("w2 window surface clip");
+    assert_eq!(
+        w2_content_clip.corner_radii_px,
+        [0.0, 0.0, expected_r, expected_r]
+    );
+
+    let scrim = items
+        .iter()
+        .find_map(|item| match item {
+            SceneItem::SolidRect {
+                corner_radius_px,
+                color,
+                clip_rect,
+                ..
+            } if *color == crate::backend::scene::types::MODAL_PARENT_SCRIM_COLOR => {
+                Some((*corner_radius_px, *clip_rect))
+            }
+            _ => None,
+        })
+        .expect("modal parent scrim");
+    assert!(
+        scrim.0 == expected_r
+            || scrim
+                .1
+                .is_some_and(|c| c.corner_radii_px == [expected_r; 4]),
+        "modal scrim must keep unsquared outer frame radii, got {scrim:?}"
+    );
+
+    let w2_backdrop = backdrops
+        .iter()
+        .find(|b| {
+            b.cache_key.panel_id == crate::backend::scene::types::window_backdrop_panel_id(w2)
+        })
+        .expect("w2 floating backdrop blur");
+    assert_eq!(
+        w2_backdrop.phys_region.corner_radii_px,
+        [0.0, 0.0, expected_r, expected_r]
+    );
 }

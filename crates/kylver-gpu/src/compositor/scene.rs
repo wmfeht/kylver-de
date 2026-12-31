@@ -39,15 +39,20 @@ impl SceneQuadFlags {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RoundedClipRect {
     pub rect: Rect,
-    pub corner_radius_px: f32,
+    pub corner_radii_px: [f32; 4],
 }
 
 impl RoundedClipRect {
     #[must_use]
     pub const fn new(rect: Rect, corner_radius_px: f32) -> Self {
+        Self::with_radii(rect, [corner_radius_px; 4])
+    }
+
+    #[must_use]
+    pub const fn with_radii(rect: Rect, corner_radii_px: [f32; 4]) -> Self {
         Self {
             rect,
-            corner_radius_px,
+            corner_radii_px,
         }
     }
 }
@@ -55,7 +60,7 @@ impl RoundedClipRect {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneQuad {
     pub pose: WindowPose,
-    pub corner_radius_px: f32,
+    pub corner_radii_px: [f32; 4],
     pub clip_rect: Option<RoundedClipRect>,
     pub uv_rect: Rect,
     pub opacity_override: Option<f32>,
@@ -69,7 +74,7 @@ impl SceneQuad {
     pub const fn new(pose: WindowPose) -> Self {
         Self {
             pose,
-            corner_radius_px: 0.0,
+            corner_radii_px: [0.0; 4],
             clip_rect: None,
             uv_rect: Rect::new(0.0, 0.0, 1.0, 1.0),
             opacity_override: None,

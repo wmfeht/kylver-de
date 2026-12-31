@@ -205,7 +205,7 @@ pub(super) fn tinted_panels() -> [BackdropBlurRegion; 2] {
     [
         BackdropBlurRegion {
             rect: Rect::new(16.0, 24.0, 96.0, 96.0),
-            corner_radius_px: 10.0,
+            corner_radii_px: [10.0; 4],
             blur_px: 10,
             opacity_u8: 255,
             tint_rgba: [0.0, 0.2, 0.9, 0.5], // cool blue tint
@@ -215,7 +215,7 @@ pub(super) fn tinted_panels() -> [BackdropBlurRegion; 2] {
         },
         BackdropBlurRegion {
             rect: Rect::new(144.0, 24.0, 96.0, 96.0),
-            corner_radius_px: 10.0,
+            corner_radii_px: [10.0; 4],
             blur_px: 10,
             opacity_u8: 255,
             tint_rgba: [0.9, 0.2, 0.0, 0.5], // warm red tint
@@ -233,7 +233,7 @@ pub(super) fn growth_regions() -> Vec<BackdropBlurRegion> {
     // Region 0 (first slot in initial buffer): strong blue panel at x = 8..56
     regions.push(BackdropBlurRegion {
         rect: Rect::new(8.0, 8.0, 48.0, 48.0),
-        corner_radius_px: 4.0,
+        corner_radii_px: [4.0; 4],
         blur_px: 2,
         opacity_u8: 255,
         tint_rgba: [0.0, 0.1, 1.0, 0.9],
@@ -245,7 +245,7 @@ pub(super) fn growth_regions() -> Vec<BackdropBlurRegion> {
     for _ in 1..139 {
         regions.push(BackdropBlurRegion {
             rect: Rect::new(72.0, 8.0, 32.0, 32.0),
-            corner_radius_px: 4.0,
+            corner_radii_px: [4.0; 4],
             blur_px: 2,
             opacity_u8: 255,
             tint_rgba: [0.0, 0.9, 0.0, 0.9],
@@ -258,7 +258,7 @@ pub(super) fn growth_regions() -> Vec<BackdropBlurRegion> {
     // Region 139 (allocated after uniform buffer growth): strong red panel at x = 128..176
     regions.push(BackdropBlurRegion {
         rect: Rect::new(128.0, 8.0, 48.0, 48.0),
-        corner_radius_px: 4.0,
+        corner_radii_px: [4.0; 4],
         blur_px: 2,
         opacity_u8: 255,
         tint_rgba: [1.0, 0.1, 0.0, 0.9],

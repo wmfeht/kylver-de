@@ -148,7 +148,7 @@ fn logical_rect_to_physical_transformed_maps_all_eight_orientations_and_fraction
     // Shadow offset, corner radius, blur radius, and shadow spread transform consistently.
     let logical_region = BackdropBlurRegion {
         rect: rect_swapped,
-        corner_radius_px: 8.0,
+        corner_radii_px: [2.0, 4.0, 6.0, 8.0],
         blur_px: 10,
         opacity_u8: 200,
         tint_rgba: [0.1, 0.2, 0.3, 0.25],
@@ -167,9 +167,25 @@ fn logical_rect_to_physical_transformed_maps_all_eight_orientations_and_fraction
         Rect::new(30.0, 720.0, 90.0, 300.0),
         "region rect",
     );
-    assert!((phys_region.corner_radius_px - 12.0).abs() < 1e-3);
+    assert_eq!(phys_region.corner_radii_px, [6.0, 9.0, 12.0, 3.0]);
     assert_eq!(phys_region.blur_px, 15);
     assert_transformed_shadow(&phys_region);
+
+    let expected_radii = [
+        (OutputTransform::Normal, [3.0, 6.0, 9.0, 12.0]),
+        (OutputTransform::Rotate90, [6.0, 9.0, 12.0, 3.0]),
+        (OutputTransform::Rotate180, [9.0, 12.0, 3.0, 6.0]),
+        (OutputTransform::Rotate270, [12.0, 3.0, 6.0, 9.0]),
+        (OutputTransform::Flipped, [6.0, 3.0, 12.0, 9.0]),
+        (OutputTransform::Flipped90, [3.0, 12.0, 9.0, 6.0]),
+        (OutputTransform::Flipped180, [12.0, 9.0, 6.0, 3.0]),
+        (OutputTransform::Flipped270, [9.0, 6.0, 3.0, 12.0]),
+    ];
+    for (transform, expected) in expected_radii {
+        let mapped =
+            logical_region.to_physical_transformed(swapped_logical, phys, scale, transform);
+        assert_eq!(mapped.corner_radii_px, expected, "transform {transform:?}");
+    }
 }
 
 fn assert_rect_close(actual: Rect, expected: Rect, label: &str) {

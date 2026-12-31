@@ -27,7 +27,7 @@ const CASES: [Case; 6] = [
         format: wgpu::TextureFormat::Rgba8Unorm,
         region: BackdropBlurRegion {
             rect: Rect::new(0.0, 0.0, 240.0, 30.0),
-            corner_radius_px: 0.0,
+            corner_radii_px: [0.0; 4],
             blur_px: 14,
             opacity_u8: 210,
             tint_rgba: [0.12, 0.16, 0.24, 0.25],
@@ -45,7 +45,7 @@ const CASES: [Case; 6] = [
         format: wgpu::TextureFormat::Rgba8Unorm,
         region: BackdropBlurRegion {
             rect: Rect::new(32.0, 28.0, 120.0, 80.0),
-            corner_radius_px: 12.0,
+            corner_radii_px: [12.0; 4],
             blur_px: 12,
             opacity_u8: 220,
             tint_rgba: [0.10, 0.22, 0.30, 0.30],
@@ -63,7 +63,7 @@ const CASES: [Case; 6] = [
         format: wgpu::TextureFormat::Rgba8Unorm,
         region: BackdropBlurRegion {
             rect: Rect::new(16.0, 12.0, 96.0, 56.0),
-            corner_radius_px: 10.0,
+            corner_radii_px: [10.0; 4],
             blur_px: 10,
             opacity_u8: 200,
             tint_rgba: [0.18, 0.12, 0.28, 0.24],
@@ -81,7 +81,7 @@ const CASES: [Case; 6] = [
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         region: BackdropBlurRegion {
             rect: Rect::new(24.0, 20.0, 120.0, 64.0),
-            corner_radius_px: 14.0,
+            corner_radii_px: [14.0; 4],
             blur_px: 12,
             opacity_u8: 190,
             tint_rgba: [0.20, 0.28, 0.40, 0.28],
@@ -99,7 +99,7 @@ const CASES: [Case; 6] = [
         format: wgpu::TextureFormat::Rgba8Unorm,
         region: BackdropBlurRegion {
             rect: Rect::new(0.0, 0.0, 220.0, 32.0),
-            corner_radius_px: 0.0,
+            corner_radii_px: [0.0; 4],
             blur_px: 16,
             opacity_u8: 230,
             tint_rgba: [0.08, 0.14, 0.20, 0.22],
@@ -117,7 +117,7 @@ const CASES: [Case; 6] = [
         format: wgpu::TextureFormat::Rgba8Unorm,
         region: BackdropBlurRegion {
             rect: Rect::new(30.0, 20.0, 110.0, 60.0),
-            corner_radius_px: 8.0,
+            corner_radii_px: [8.0; 4],
             blur_px: 10,
             opacity_u8: 200,
             tint_rgba: [0.15, 0.25, 0.18, 0.26],

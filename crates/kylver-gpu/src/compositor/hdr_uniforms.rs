@@ -97,7 +97,7 @@ pub struct HdrQuadUniforms {
 const _: () = {
     assert!(size_of::<QuadColorUniforms>() == 128);
     assert!(size_of::<QuadColorUniforms>().is_multiple_of(16));
-    assert!(size_of::<HdrQuadUniforms>() == 256);
+    assert!(size_of::<HdrQuadUniforms>() == 288);
     assert!(size_of::<HdrQuadUniforms>().is_multiple_of(16));
 };
 
