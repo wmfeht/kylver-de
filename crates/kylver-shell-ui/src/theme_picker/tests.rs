@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 use kylver_services::{ServiceHub, ThemeCatalogEntry, ThemeOwnership, ThemePaletteSummary};
-use kylver_shell_core::{ShellDispatcher, SurfaceContext};
+use kylver_shell_core::{ShellAction, ShellDispatcher, SurfaceContext};
 use rune::Key;
 
 use super::*;
@@ -269,4 +269,86 @@ fn overlay_handles_keys_and_renders_bar_button() {
     let _bar_vert = theme_picker_bar_widget(&ctx, &look, true, true);
     let _ = overlay.render(&ctx, &look);
     let _ = PathBuf::from(".");
+}
+
+#[test]
+fn closed_picker_ignores_interactive_actions_and_stale_preview_succeeded() {
+    let mut state = populated_state(true, true);
+    let _ = state.reduce(ThemePickerAction::Close { reason: "escape" });
+    assert!(!state.opened);
+
+    assert!(state.reduce(ThemePickerAction::Step(1)).is_empty());
+    assert!(
+        state
+            .reduce(ThemePickerAction::ApplySelected { keep_open: false })
+            .is_empty()
+    );
+    assert!(state.reduce(ThemePickerAction::TogglePreview).is_empty());
+    assert!(
+        state
+            .reduce(ThemePickerAction::TypeText("nord".to_owned()))
+            .is_empty()
+    );
+    assert!(!state.preview_active);
+    assert_eq!(state.preview_slug, None);
+
+    let _ = state.reduce(ThemePickerAction::PreviewSucceeded(Some("nord".to_owned())));
+    assert!(!state.preview_active);
+    assert_eq!(state.preview_slug, None);
+
+    let _ = state.reduce(ThemePickerAction::PreviewSucceeded(None));
+    assert!(!state.preview_active);
+    assert_eq!(state.preview_slug, None);
+}
+
+#[test]
+fn escape_and_apply_clear_drag_and_confirm_state() {
+    let mut state = populated_state(true, true);
+    let _ = state.reduce(ThemePickerAction::DragDown);
+    assert_eq!(state.drag_start_index, Some(1));
+    let eff = state.reduce(ThemePickerAction::Escape);
+    assert!(eff.contains(&ThemePickerEffect::CloseModal { reason: "escape" }));
+    assert_eq!(state.drag_start_index, None);
+    assert!(state.confirm_delete.is_none());
+
+    let _ = state.reduce(ThemePickerAction::Open {
+        filter: String::new(),
+    });
+    let _ = state.reduce(ThemePickerAction::End);
+    let _ = state.reduce(ThemePickerAction::DragDown);
+    let _ = state.reduce(ThemePickerAction::RequestDelete);
+    assert!(state.confirm_delete.is_some());
+    assert!(state.drag_start_index.is_some());
+
+    let eff = state.reduce(ThemePickerAction::ApplySucceeded {
+        slug: "custom-dawn".to_owned(),
+        keep_open: false,
+    });
+    assert!(eff.contains(&ThemePickerEffect::CloseModal { reason: "apply" }));
+    assert_eq!(state.drag_start_index, None);
+    assert!(state.confirm_delete.is_none());
+}
+
+#[test]
+fn overlay_apply_dispatches_sync_compositor_theme_not_apply_preset() {
+    let hub = ServiceHub::offline();
+    let (tx, rx) = mpsc::channel();
+    let dispatcher = ShellDispatcher::from_mpsc(tx);
+    let overlay = ThemePickerOverlay::new(Some(hub.clone()), default_image_cache(), dispatcher);
+    overlay.open(&serde_json::json!({}));
+    assert!(overlay.handle_key(&rune::KeyEvent {
+        key: Key::Right,
+        mods: rune::Mods::default(),
+    }));
+    while rx.try_recv().is_ok() {}
+
+    overlay.dispatch_action(ThemePickerAction::ApplySelected { keep_open: false });
+    let actions: Vec<_> = rx.try_iter().collect();
+    assert!(actions.contains(&ShellAction::SyncCompositorTheme));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, ShellAction::ApplyThemePreset(_)))
+    );
+    hub.stop();
 }

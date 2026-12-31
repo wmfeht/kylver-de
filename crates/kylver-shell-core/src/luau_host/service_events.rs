@@ -78,6 +78,7 @@ impl OfflineExtensionEvents {
 
 struct EventState {
     delivery: Delivery,
+    revision: u64,
     slices: SliceRevisions,
     wallpaper: Option<String>,
     keyboard: KeyboardLayoutSnapshot,
@@ -89,6 +90,7 @@ impl EventState {
     fn new(snap: &ShellSnapshot, delivery: Delivery) -> Self {
         Self {
             delivery,
+            revision: snap.revision,
             slices: snap.slices,
             wallpaper: snap.theme.tokens.wallpaper.clone(),
             keyboard: snap.compositor.raw().input.keyboard.clone(),
@@ -103,11 +105,16 @@ impl EventState {
         snap: &ShellSnapshot,
         dispatcher: &ShellDispatcher,
     ) {
-        let changed = snap.slices.changed_slices(&self.slices);
-        self.slices = snap.slices;
-        if changed.is_empty() {
+        if snap.revision < self.revision {
             return;
         }
+        let changed = snap.slices.changed_slices(&self.slices);
+        if changed.is_empty() {
+            self.revision = self.revision.max(snap.revision);
+            return;
+        }
+        self.revision = self.revision.max(snap.revision);
+        self.slices = snap.slices;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut config_updates = Vec::new();
             let handles: Vec<ExtensionHandle> = {
@@ -630,5 +637,44 @@ return M
         assert!(
             matches!(other_node, Some(kylver_luau::ViewNode::Text { text, .. }) if text == "0")
         );
+    }
+
+    #[test]
+    fn event_state_ignores_stale_revisions_and_does_not_regress_slices() {
+        let hub = ServiceHub::offline();
+        let mgr = Arc::new(Mutex::new(ExtensionManager::new(Arc::new(
+            kylver_luau::NoopHostBridge,
+        ))));
+        let (tx, rx) = mpsc::channel();
+        let disp = ShellDispatcher::from_mpsc(tx);
+
+        let initial = hub.snapshot();
+        let mut state = EventState::new(&initial, Delivery::Inline);
+
+        let mut newer = initial.clone();
+        newer.revision += 2;
+        newer.slices.bump(ServiceSlice::Theme);
+        state.forward(&mgr, &newer, &disp);
+        assert_eq!(state.revision, newer.revision);
+        assert_eq!(state.slices.theme, newer.slices.theme);
+        assert_eq!(
+            rx.try_recv().expect("theme redraw"),
+            ShellAction::RequestRedraw
+        );
+
+        let mut older = initial.clone();
+        older.revision = initial.revision;
+        older.slices.bump(ServiceSlice::Config);
+        state.forward(&mgr, &older, &disp);
+        assert_eq!(state.revision, newer.revision);
+        assert_eq!(state.slices.theme, newer.slices.theme);
+        assert!(rx.try_recv().is_err());
+
+        let mut same_rev_regressed = initial;
+        same_rev_regressed.revision = newer.revision;
+        state.forward(&mgr, &same_rev_regressed, &disp);
+        assert_eq!(state.revision, newer.revision);
+        assert_eq!(state.slices.theme, newer.slices.theme);
+        assert!(rx.try_recv().is_err());
     }
 }

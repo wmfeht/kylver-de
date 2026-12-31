@@ -84,6 +84,7 @@ impl<T: HostTransport> HostRuntime<T> {
                 let _ = self.hub.reload_theme();
                 self.wayland.reload_theme();
             }
+            SyncCompositorTheme => self.wayland.reload_theme(),
             ReportLauncherDiagnostics(diagnostics) => {
                 self.handle_launcher_diagnostics(diagnostics);
             }

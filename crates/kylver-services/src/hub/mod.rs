@@ -134,6 +134,7 @@ struct ServiceHubInner {
     sync_trigger_tx: Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
     launcher_history: crate::LauncherHistoryStore,
     file_index_lease: Mutex<Option<crate::launcher::file_index::SharedIndexLease>>,
+    theme_mutation_lock: Mutex<()>,
     pins_write_lock: Mutex<()>,
     pins_write_rev: AtomicU64,
     app_overrides_write_lock: Mutex<()>,

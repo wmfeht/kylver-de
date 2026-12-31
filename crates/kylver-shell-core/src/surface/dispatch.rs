@@ -79,6 +79,7 @@ pub enum ShellAction {
         hidden: bool,
     },
     ApplyThemePreset(String),
+    SyncCompositorTheme,
     OpenModal {
         modal_id: String,
         args: serde_json::Value,

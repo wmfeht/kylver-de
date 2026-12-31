@@ -39,7 +39,7 @@ impl ServiceHub {
         let mut theme_targets = file_watch_targets(&theme_paths);
         theme_targets.extend(dir_watch_targets(self.inner.theme.themes_dirs()));
         self.watch(theme_targets, "theme.toml", |inner| {
-            let (_, theme_changed) = inner.reload_theme_with_changed();
+            let (_, theme_changed) = inner.reload_theme_from_watcher();
             if theme_changed {
                 inner.refresh_launcher();
             }

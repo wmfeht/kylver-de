@@ -111,7 +111,9 @@ impl<T: HostTransport> HostRuntime<T> {
     }
 
     pub(super) fn apply_service_snapshot(&mut self, snapshot: Arc<ShellSnapshot>) {
-        if snapshot.revision == self.latest_snapshot.revision && snapshot.slices == self.last_slices
+        if snapshot.revision < self.latest_snapshot.revision
+            || (snapshot.revision == self.latest_snapshot.revision
+                && snapshot.slices.changed_slices(&self.last_slices).is_empty())
         {
             return;
         }
@@ -137,7 +139,7 @@ impl<T: HostTransport> HostRuntime<T> {
         if notifications_changed {
             self.sync_toasts();
         }
-        if snapshot.slices.capture != prev_slices.capture
+        if snapshot.slices.capture > prev_slices.capture
             && self.panels.contains_key(CAPTURE_HUD_SURFACE_ID)
         {
             let recording = snapshot.capture.status.recording;
@@ -152,10 +154,10 @@ impl<T: HostTransport> HostRuntime<T> {
 
     fn update_service_state(&mut self, snapshot: &Arc<ShellSnapshot>) {
         let prev_slices = self.last_slices;
-        let pipewire_changed = snapshot.slices.pipewire != prev_slices.pipewire;
-        let media_changed = snapshot.slices.media != prev_slices.media;
-        let tray_changed = snapshot.slices.tray != prev_slices.tray;
-        let launcher_changed = snapshot.slices.launcher != prev_slices.launcher;
+        let pipewire_changed = snapshot.slices.pipewire > prev_slices.pipewire;
+        let media_changed = snapshot.slices.media > prev_slices.media;
+        let tray_changed = snapshot.slices.tray > prev_slices.tray;
+        let launcher_changed = snapshot.slices.launcher > prev_slices.launcher;
         self.activity_pipewire_ready |= pipewire_changed;
         self.activity_media_ready |= media_changed;
         self.activity_tray_ready |= tray_changed;

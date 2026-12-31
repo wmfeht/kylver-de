@@ -296,3 +296,58 @@ fn commit_and_reload_clear_preview_state_so_stale_revert_never_overwrites() {
     assert_text_size_survives_revert(&hub);
     assert_toml_survives_revert(&hub);
 }
+
+#[test]
+fn compositor_theme_toml_preserves_preview_when_matching_and_skips_stale_after_local_commit() {
+    let offline = crate::ServiceHub::offline();
+    let _ = offline.apply_theme_preset("nord").expect("apply nord");
+    let _ = offline
+        .preview_theme_preset(Some("tokyo-night"))
+        .expect("preview tokyo-night");
+    let matching_nord = "preset = \"nord\"\n";
+    let preserved = offline
+        .apply_compositor_theme_toml(matching_nord)
+        .expect("matching compositor payload");
+    assert_eq!(preserved.active_preset, "tokyo-night");
+    assert_eq!(offline.preview_theme_slug().as_deref(), Some("tokyo-night"));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = crate::ServicePaths::in_dir(dir.path());
+    let theme_path = paths.user_theme.clone().expect("user theme");
+    let hub = crate::ServiceHub::with_paths(paths);
+    let _ = hub.apply_theme_preset("nord").expect("commit nord");
+    let _ = hub
+        .apply_theme_preset("gruvbox-dark")
+        .expect("commit gruvbox");
+
+    let stale = hub
+        .apply_compositor_theme_toml("preset = \"nord\"\n")
+        .expect("stale compositor payload");
+    assert_eq!(stale.active_preset, "gruvbox-dark");
+    assert_eq!(hub.snapshot().theme.active_preset, "gruvbox-dark");
+
+    let _ = hub
+        .preview_theme_preset(Some("tokyo-night"))
+        .expect("preview tokyo-night");
+    fs::write(&theme_path, "preset = \"catppuccin-mocha\"\n").expect("external write");
+    let external = hub
+        .apply_compositor_theme_toml("preset = \"nord\"\n")
+        .expect("external disk change wins");
+    assert_eq!(external.active_preset, "catppuccin-mocha");
+    assert_eq!(hub.preview_theme_slug(), None);
+}
+
+#[test]
+fn slice_revisions_ignore_regressed_counters() {
+    let mut current = crate::SliceRevisions::initial();
+    current.bump(crate::ServiceSlice::Theme);
+    let mut stale = crate::SliceRevisions::initial();
+    stale.bump(crate::ServiceSlice::Config);
+
+    assert_eq!(
+        stale.changed_slices(&current),
+        vec![crate::ServiceSlice::Config]
+    );
+    assert!(!stale.any_changed(&current, &[crate::ServiceSlice::Theme]));
+    assert!(stale.any_changed(&current, &[crate::ServiceSlice::Config]));
+}

@@ -88,6 +88,7 @@ impl ServiceHub {
             sync_trigger_tx: Mutex::new(None),
             launcher_history,
             file_index_lease: Mutex::new(None),
+            theme_mutation_lock: Mutex::new(()),
             pins_write_lock: Mutex::new(()),
             pins_write_rev: AtomicU64::new(0),
             app_overrides_write_lock: Mutex::new(()),

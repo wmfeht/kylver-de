@@ -282,8 +282,7 @@ fn run_apply(slug: String, keep_open: bool, ectx: &EffectCtx<'_>) {
             slug: slug.clone(),
             keep_open,
         });
-    ectx.dispatcher
-        .dispatch(ShellAction::ApplyThemePreset(slug));
+    ectx.dispatcher.dispatch(ShellAction::SyncCompositorTheme);
     execute_effects(follow, ectx);
     if keep_open {
         ectx.dispatcher.dispatch(ShellAction::RequestRedraw);

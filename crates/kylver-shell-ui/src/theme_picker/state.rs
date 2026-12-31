@@ -210,8 +210,10 @@ impl ThemePickerState {
             }
             ThemePickerAction::ApplyFailed { error } => self.last_error = Some(error),
             ThemePickerAction::PreviewSucceeded(slug) => {
-                self.preview_active = slug.is_some();
-                self.preview_slug = slug;
+                if self.opened || slug.is_none() {
+                    self.preview_active = slug.is_some();
+                    self.preview_slug = slug;
+                }
             }
             ThemePickerAction::RemoveSucceeded(slug) => {
                 self.on_remove_succeeded(&slug, &mut effects)
@@ -230,6 +232,9 @@ impl ThemePickerState {
         action: ThemePickerAction,
         effects: &mut Vec<ThemePickerEffect>,
     ) {
+        if !self.opened {
+            return;
+        }
         if self.reduce_confirm_or_escape(&action, effects) {
             return;
         }
@@ -416,6 +421,8 @@ impl ThemePickerState {
             return;
         }
         self.revert_preview(effects);
+        self.clear_confirm();
+        self.drag_start_index = None;
         self.opened = false;
         effects.push(ThemePickerEffect::CloseModal { reason: "escape" });
     }
@@ -458,6 +465,8 @@ impl ThemePickerState {
         set_active_slug(&mut self.themes, slug);
         set_active_slug(&mut self.filtered, slug);
         if !keep_open {
+            self.clear_confirm();
+            self.drag_start_index = None;
             self.opened = false;
             effects.push(ThemePickerEffect::CloseModal { reason: "apply" });
         }
