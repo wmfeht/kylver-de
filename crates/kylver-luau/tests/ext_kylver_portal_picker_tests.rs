@@ -899,3 +899,91 @@ fn portal_picker_wallpaper_preview_renders_confirms_cancels_and_guards_stale_act
         });
     assert!(closed_cancel, "outside_click must cancel wallpaper preview");
 }
+
+#[test]
+fn portal_picker_global_shortcuts_renders_captures_toggles_and_confirms() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(json!({
+        "request_id": "gs-req-1",
+        "app_id": "com.discordapp.Discord",
+        "mode": "global-shortcuts",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": false,
+        "cursor_mode": 1,
+        "candidates": [],
+        "shortcuts": {
+            "configure_only": false,
+            "items": [
+                {
+                    "id": "ptt",
+                    "description": "Push to Talk",
+                    "trigger": "CTRL+ALT+v",
+                    "preferred_trigger": "CTRL+ALT+v",
+                    "enabled": true,
+                    "conflict": "com.obsproject.Studio (record)"
+                }
+            ]
+        }
+    }));
+
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open");
+    let tree = mgr.render_modal(id, &ctx).expect("render");
+    assert_eq!(text_value(&tree, "portal-title"), "Allow global shortcuts");
+    assert_eq!(
+        text_value(&tree, "portal-requester-id"),
+        "com.discordapp.Discord"
+    );
+    assert_eq!(
+        text_value(&tree, "portal-shortcut-conflict:ptt"),
+        "Conflicts with com.obsproject.Studio (record)"
+    );
+
+    mgr.on_action(id, "capture_shortcut", json!({ "id": "ptt" }))
+        .expect("enter capture");
+    let capturing = mgr.render_modal(id, &ctx).expect("render capturing");
+    assert!(find_node_by_key(&capturing, "portal-shortcut-mouse4:ptt").is_some());
+    bridge.clear_calls();
+    press_key(&mut mgr, "Escape");
+    assert!(
+        bridge.lock_state().calls.is_empty(),
+        "Escape during shortcut capture must exit capture without cancelling the modal"
+    );
+
+    mgr.on_action(id, "capture_shortcut", json!({ "id": "ptt" }))
+        .expect("re-enter capture");
+    mgr.on_action(
+        id,
+        "set_shortcut_trigger",
+        json!({ "id": "ptt", "trigger": "BTN_SIDE" }),
+    )
+    .expect("set mouse4");
+    mgr.on_action(
+        id,
+        "toggle_shortcut",
+        json!({ "id": "ptt", "checked": true }),
+    )
+    .expect("ensure enabled");
+
+    bridge.clear_calls();
+    mgr.on_action(id, "confirm_shortcuts", json!({ "request_id": "gs-req-1" }))
+        .expect("confirm");
+    let confirmed = bridge.lock_state().calls.iter().any(|(d, m, p)| {
+        *d == ServiceDomain::Portal
+            && m == "confirm"
+            && p == &json!([
+                "gs-req-1",
+                ["[{\"id\":\"ptt\",\"trigger\":\"BTN_SIDE\",\"enabled\":true}]"],
+                false
+            ])
+    });
+    assert!(
+        confirmed,
+        "expected confirm call with updated BTN_SIDE decision; calls={:?}",
+        bridge.lock_state().calls
+    );
+}

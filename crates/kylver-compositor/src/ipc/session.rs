@@ -37,6 +37,7 @@ pub(super) fn settings(state: &mut KylverState, page: Option<String>) -> Control
 
 pub(super) fn reload_workflows(state: &mut KylverState) -> ControlResponse {
     state.reload_workflows();
+    state.reconcile_hotkeys_with_compositor_binds();
     let workflows: Vec<String> = state
         .workflow_registry
         .loaded_ids()

@@ -95,3 +95,37 @@ pub(in crate::host) fn reload_workflows(host: &InMemorySettingsHost) -> HostResu
     g.workflow_reloads = g.workflow_reloads.saturating_add(1);
     Ok(())
 }
+
+pub(in crate::host) fn app_shortcuts_config(
+    host: &InMemorySettingsHost,
+) -> kylver_tokens::AppShortcutsConfig {
+    host.lock().app_shortcuts.clone()
+}
+
+pub(in crate::host) fn save_app_shortcuts_config(
+    host: &InMemorySettingsHost,
+    config: &kylver_tokens::AppShortcutsConfig,
+) -> HostResult {
+    host.lock().app_shortcuts = config.clone();
+    Ok(())
+}
+
+pub(in crate::host) fn active_app_hotkeys(
+    host: &InMemorySettingsHost,
+) -> Vec<kylver_protocol::ipc::AppHotkeySummary> {
+    host.lock().active_app_hotkeys.clone()
+}
+
+pub(in crate::host) fn revoke_active_app_hotkey(
+    host: &InMemorySettingsHost,
+    id: u64,
+) -> HostResult {
+    let mut g = host.lock();
+    let before = g.active_app_hotkeys.len();
+    g.active_app_hotkeys.retain(|hk| hk.id != id);
+    if g.active_app_hotkeys.len() == before {
+        Err(format!("no active app shortcut with id {id}"))
+    } else {
+        Ok(())
+    }
+}

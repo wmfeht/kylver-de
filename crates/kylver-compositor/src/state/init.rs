@@ -281,7 +281,7 @@ state_parts! {
         last_night_light_snapshot_push, headless_mode, suppress_activation_env, default_top_inset,
         modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat,
         suppressed_keys, suppressed_pointer_buttons, suppressed_tablet_buttons,
-        suppressed_tablet_tip, shortcuts_inhibit,
+        suppressed_tablet_tip, shortcuts_inhibit, hotkeys, xx_hotkey,
         modal_windows, headless_modal_parents, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
         pending_resize_anchors, focus_epoch, last_visual_bell, last_audible_bell, system_bell_count, system_bell_sound_count, pending_bell_event,
@@ -429,6 +429,7 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
     );
     let _ = display_handle.create_global::<KylverState, KylverRuneSurfaceManagerV1, ()>(2, ());
     crate::portal_bridge::register_portal_bridge_global(display_handle);
+    crate::xx_hotkey::register_xx_hotkey_global(display_handle);
     let _ = display_handle.create_global::<KylverState, ZwlrScreencopyManagerV1, ()>(3, ());
     crate::image_capture::register_image_capture_globals(display_handle);
     let _ = display_handle.create_global::<KylverState, ZwlrOutputManagerV1, ()>(4, ());

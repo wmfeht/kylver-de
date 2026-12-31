@@ -68,6 +68,11 @@ pub(super) fn portal_picker_modal_args(
     {
         obj.insert("wallpaper".to_owned(), val);
     }
+    if let (Some(shortcuts), Some(obj)) = (&active.shortcuts, args.as_object_mut())
+        && let Ok(val) = serde_json::to_value(shortcuts)
+    {
+        obj.insert("shortcuts".to_owned(), val);
+    }
     args
 }
 

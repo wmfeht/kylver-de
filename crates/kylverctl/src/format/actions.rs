@@ -266,5 +266,7 @@ fn input_confirmation(command: &InputCommand) -> String {
         InputCommand::TouchpadSet { .. } => "Touchpad settings updated".to_owned(),
         InputCommand::PointerSet { .. } => "Pointer settings updated".to_owned(),
         InputCommand::CursorSet { .. } => "Cursor settings updated".to_owned(),
+        InputCommand::AppShortcutsList => "App shortcuts listed".to_owned(),
+        InputCommand::AppShortcutRevoke { id } => format!("App shortcut {id} revoked"),
     }
 }

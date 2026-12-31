@@ -251,6 +251,7 @@ impl KylverState {
                 // `enforce_lock_entry_lockdown` already invokes `clear_lock_transient_input_state`,
                 // so guard against emitting a duplicate `"close"` command here.
                 self.close_hdr_popover_if_active();
+                self.cancel_active_hotkeys_for_lock();
             }
             self.shell
                 .broadcast_lock_state_changed(current.0, current.1);

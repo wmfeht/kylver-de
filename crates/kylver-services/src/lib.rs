@@ -232,8 +232,9 @@ pub use portal_picker::{
     PORTAL_PICKER_BUS_NAME, PORTAL_PICKER_INTERFACE, PORTAL_PICKER_OBJECT_PATH, PortalCandidate,
     PortalPickerDbusError, PortalPickerMode, PortalPickerOptions, PortalPickerReply,
     PortalPickerRequest, PortalPickerService, PortalPickerSnapshot, PortalSourceKind,
-    WALLPAPER_PREVIEW_CONFIRM_ID, WallpaperPreviewSpec, parse_pick_sources_payload,
-    parse_wallpaper_preview_payload, validate_request_id,
+    ShortcutApprovalDecision, ShortcutApprovalItem, ShortcutsApprovalSpec,
+    WALLPAPER_PREVIEW_CONFIRM_ID, WallpaperPreviewSpec, parse_configure_shortcuts_payload,
+    parse_pick_sources_payload, parse_wallpaper_preview_payload, validate_request_id,
 };
 pub use power::{
     BatterySnapshot, BatteryState, BatteryUsageHistory, BatteryUsageSample, ChargeLimitSnapshot,

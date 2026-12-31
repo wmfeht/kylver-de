@@ -17,13 +17,18 @@ use crate::{
     idle::PortalInhibitorEntry, security_context::can_view_privileged_desktop, state::KylverState,
 };
 
+mod hotkeys;
 mod wallpaper;
+pub use hotkeys::{
+    MAX_PORTAL_HOTKEY_SESSIONS, MAX_PORTAL_SHORTCUT_DESC_BYTES, MAX_PORTAL_SHORTCUT_ID_BYTES,
+    MAX_PORTAL_SHORTCUTS_PER_SESSION,
+};
 pub use wallpaper::{
     MAX_PORTAL_WALLPAPER_ALLOC_BYTES, MAX_PORTAL_WALLPAPER_DIM, MAX_PORTAL_WALLPAPER_FILE_BYTES,
     MAX_PORTAL_WALLPAPER_PATH_BYTES, PortalWallpaperTarget,
 };
 
-pub const PORTAL_BRIDGE_VERSION: u32 = 2;
+pub const PORTAL_BRIDGE_VERSION: u32 = 3;
 
 pub const MAX_PORTAL_INHIBIT_HANDLES: usize = 256;
 
@@ -48,6 +53,7 @@ pub struct PortalBridgeState {
     screensaver_active: bool,
     monitors: HashMap<ObjectId, PortalSessionMonitorRecord>,
     lockscreen_wallpaper_override: Option<String>,
+    pub(crate) hotkey_sessions: hotkeys::PortalHotkeySessions,
 }
 
 impl Default for PortalBridgeState {
@@ -64,7 +70,35 @@ impl PortalBridgeState {
             screensaver_active: false,
             monitors: HashMap::new(),
             lockscreen_wallpaper_override: None,
+            hotkey_sessions: hotkeys::PortalHotkeySessions::default(),
         }
+    }
+
+    #[must_use]
+    pub fn hotkey_session_count(&self) -> usize {
+        self.hotkey_sessions.session_count()
+    }
+
+    pub(crate) fn emit_hotkey_activated(
+        &self,
+        id: crate::hotkeys::HotkeyId,
+        timestamp_ms: u64,
+        token: String,
+    ) {
+        self.hotkey_sessions.emit_activated(id, timestamp_ms, token);
+    }
+
+    pub(crate) fn emit_hotkey_deactivated(&self, id: crate::hotkeys::HotkeyId, timestamp_ms: u64) {
+        self.hotkey_sessions.emit_deactivated(id, timestamp_ms);
+    }
+
+    pub(crate) fn emit_hotkey_revoked(
+        &mut self,
+        id: crate::hotkeys::HotkeyId,
+        reason: crate::hotkeys::HotkeyDenyReason,
+        message: String,
+    ) {
+        self.hotkey_sessions.emit_revoked(id, reason, message);
     }
 
     #[must_use]
@@ -359,6 +393,11 @@ impl Dispatch<KylverPortalBridgeManagerV1, ()> for KylverState {
                         target,
                     },
                     data_init,
+                );
+            }
+            kylver_portal_bridge_manager_v1::Request::CreateHotkeySession { id, app_id } => {
+                hotkeys::handle_create_hotkey_session(
+                    state, client, resource, id, app_id, data_init,
                 );
             }
             kylver_portal_bridge_manager_v1::Request::Destroy => {}

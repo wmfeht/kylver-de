@@ -93,3 +93,39 @@ fn update_keybinds(
     let _ = host.reload_workflows();
     Ok(())
 }
+
+pub(in crate::host) fn app_shortcuts_config(
+    _host: &LiveSettingsHost,
+) -> kylver_tokens::AppShortcutsConfig {
+    kylver_tokens::AppShortcutsConfig::load_default().unwrap_or_default()
+}
+
+pub(in crate::host) fn save_app_shortcuts_config(
+    _host: &LiveSettingsHost,
+    config: &kylver_tokens::AppShortcutsConfig,
+) -> HostResult {
+    config.save_default().map_err(|err| err.to_string())
+}
+
+pub(in crate::host) fn active_app_hotkeys(
+    host: &LiveSettingsHost,
+) -> Vec<kylver_protocol::ipc::AppHotkeySummary> {
+    let Ok(ControlResponse::Ok {
+        data: Some(val), ..
+    }) = host.send_ipc(&ControlRequest::Input {
+        command: kylver_protocol::ipc::InputCommand::AppShortcutsList,
+    })
+    else {
+        return Vec::new();
+    };
+    serde_json::from_value(val).unwrap_or_default()
+}
+
+pub(in crate::host) fn revoke_active_app_hotkey(host: &LiveSettingsHost, id: u64) -> HostResult {
+    match host.send_ipc(&ControlRequest::Input {
+        command: kylver_protocol::ipc::InputCommand::AppShortcutRevoke { id },
+    })? {
+        ControlResponse::Ok { .. } => Ok(()),
+        ControlResponse::Err { message } => Err(message),
+    }
+}

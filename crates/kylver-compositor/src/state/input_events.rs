@@ -156,6 +156,7 @@ impl KylverState {
         device_ctx: Option<&InputDeviceContext>,
     ) {
         self.notify_user_activity(Instant::now());
+        self.hotkeys.taint_lone_modifiers();
         let dev_id = event.device().id();
         let scroll_factor = self.resolve_scroll_factor(device_ctx, &dev_id);
         let resolved = resolve_axis_deltas(&event, scroll_factor);

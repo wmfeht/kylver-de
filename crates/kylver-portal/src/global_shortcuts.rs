@@ -1,27 +1,33 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
+use kylver_tokens::AppShortcutsConfig;
 use thiserror::Error;
-use tracing::debug;
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, warn};
 use zbus::{
     Connection,
-    zvariant::{OwnedObjectPath, OwnedValue},
+    zvariant::{OwnedObjectPath, OwnedValue, Str},
 };
 
 use crate::{
     PORTAL_OBJECT_PATH,
+    picker_client::bound_picker_request_id,
+    portal_wayland::{PortalHotkeyEvent, PortalWaylandClient},
     request::{
         ActiveRequestGuard, PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER,
-        PORTAL_RESPONSE_SUCCESS, PortalCallContext, PortalLifecycleError, RequestRegistry,
-        SessionCloseCallback, SessionRegistry, caller_matches_owner, validate_owned_object_path,
+        PORTAL_RESPONSE_SUCCESS, PortalCallContext, PortalLifecycleError, RequestCancelToken,
+        RequestRegistry, SessionCloseCallback, SessionRegistry, caller_matches_owner,
+        validate_owned_object_path,
     },
 };
 
-pub const GLOBAL_SHORTCUTS_VERSION: u32 = 1;
+pub const GLOBAL_SHORTCUTS_VERSION: u32 = 2;
 
 pub const MAX_SHORTCUTS_PER_SESSION: usize = 64;
 
@@ -30,6 +36,9 @@ pub const MAX_SHORTCUT_ID_LEN: usize = 128;
 pub const MAX_SHORTCUT_DESCRIPTION_LEN: usize = 256;
 
 pub const MAX_SHORTCUT_TRIGGER_LEN: usize = 128;
+
+const CONFIG_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+const PORTAL_DENY_REASON_REVOKED: u32 = 2;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GlobalShortcutsError {
@@ -55,17 +64,62 @@ pub struct ShortcutDescriptor {
 
 mod bridge;
 mod payload;
+mod prompt;
+mod store;
 
-pub use bridge::{CompositorGlobalShortcutsBridge, GlobalShortcutsBridge};
+pub use bridge::{GlobalShortcutsBridge, WaylandGlobalShortcutsBridge};
 pub use payload::{
     encode_shortcuts_owned_value, parse_bind_shortcuts, validate_preferred_trigger,
     validate_shortcut_id,
 };
+pub use prompt::{
+    DbusGlobalShortcutsPromptClient, GlobalShortcutsPromptClient, PromptFuture,
+    ShortcutApprovalDecision, ShortcutApprovalItem, ShortcutsPromptError,
+    UnavailableShortcutsPromptClient,
+};
+pub use store::AppShortcutsStore;
 
 struct GlobalShortcutsSession {
     app_id: String,
     owner_bus_name: Option<String>,
     shortcuts: Vec<ShortcutDescriptor>,
+}
+
+struct AutoApprovePromptClient;
+
+impl GlobalShortcutsPromptClient for AutoApprovePromptClient {
+    fn prompt_shortcuts<'a>(
+        &'a self,
+        _request_id: &'a str,
+        _app_id: &'a str,
+        _configure_only: bool,
+        items: &'a [ShortcutApprovalItem],
+        _cancel_token: &'a RequestCancelToken,
+    ) -> PromptFuture<'a, Result<Option<Vec<ShortcutApprovalDecision>>, ShortcutsPromptError>> {
+        let decisions = items
+            .iter()
+            .map(|item| ShortcutApprovalDecision {
+                id: item.id.clone(),
+                trigger: item.trigger.clone(),
+                enabled: item.enabled,
+            })
+            .collect();
+        Box::pin(async move { Ok(Some(decisions)) })
+    }
+}
+
+pub struct ShortcutsConfigWatcherHandle {
+    stop_tx: Option<oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ShortcutsConfigWatcherHandle {
+    pub async fn shutdown(mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.task.await;
+    }
 }
 
 #[derive(Clone)]
@@ -74,15 +128,24 @@ pub struct GlobalShortcutsBackend {
     sessions_registry: SessionRegistry,
     sessions: Arc<Mutex<HashMap<String, GlobalShortcutsSession>>>,
     bridge: Arc<dyn GlobalShortcutsBridge>,
+    store: AppShortcutsStore,
+    prompt: Arc<dyn GlobalShortcutsPromptClient>,
 }
 
 impl GlobalShortcutsBackend {
     #[must_use]
-    pub fn live(requests: RequestRegistry, sessions_registry: SessionRegistry) -> Self {
-        Self::with_bridge(
+    pub fn live(
+        connection: Connection,
+        requests: RequestRegistry,
+        sessions_registry: SessionRegistry,
+        wayland: Arc<PortalWaylandClient>,
+    ) -> Self {
+        Self::with_deps(
             requests,
             sessions_registry,
-            Arc::new(CompositorGlobalShortcutsBridge::new()),
+            Arc::new(WaylandGlobalShortcutsBridge::new(wayland)),
+            AppShortcutsStore::default_disk(),
+            Arc::new(DbusGlobalShortcutsPromptClient::new(connection)),
         )
     }
 
@@ -92,12 +155,36 @@ impl GlobalShortcutsBackend {
         sessions_registry: SessionRegistry,
         bridge: Arc<dyn GlobalShortcutsBridge>,
     ) -> Self {
+        Self::with_deps(
+            requests,
+            sessions_registry,
+            bridge,
+            AppShortcutsStore::in_memory(AppShortcutsConfig::default()),
+            Arc::new(AutoApprovePromptClient),
+        )
+    }
+
+    #[must_use]
+    pub fn with_deps(
+        requests: RequestRegistry,
+        sessions_registry: SessionRegistry,
+        bridge: Arc<dyn GlobalShortcutsBridge>,
+        store: AppShortcutsStore,
+        prompt: Arc<dyn GlobalShortcutsPromptClient>,
+    ) -> Self {
         Self {
             requests,
             sessions_registry,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             bridge,
+            store,
+            prompt,
         }
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &AppShortcutsStore {
+        &self.store
     }
 
     #[must_use]
@@ -129,6 +216,110 @@ impl GlobalShortcutsBackend {
         Ok(())
     }
 
+    #[must_use]
+    pub fn spawn_config_watcher(&self, connection: Connection) -> ShortcutsConfigWatcherHandle {
+        let (stop_tx, mut stop_rx) = oneshot::channel();
+        let backend = self.clone();
+        let task = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(CONFIG_WATCH_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => break,
+                    _ = interval.tick() => {
+                        if let Some(cfg) = backend.store.reload_if_changed() {
+                            backend.reconcile_sessions_from_config(Some(&connection), &cfg).await;
+                        }
+                    }
+                }
+            }
+        });
+        ShortcutsConfigWatcherHandle {
+            stop_tx: Some(stop_tx),
+            task,
+        }
+    }
+
+    pub async fn reconcile_sessions_from_config(
+        &self,
+        connection: Option<&Connection>,
+        cfg: &AppShortcutsConfig,
+    ) {
+        let updates: Vec<(String, String, Vec<ShortcutDescriptor>)> = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut changed = Vec::new();
+            for (session_handle, session) in guard.iter_mut() {
+                let mut next = session.shortcuts.clone();
+                let mut dirty = false;
+                for sc in &mut next {
+                    let desired_trigger = cfg
+                        .get(&session.app_id, &sc.id)
+                        .map_or("", |saved| saved.effective_trigger())
+                        .to_owned();
+                    if sc.trigger_description != desired_trigger {
+                        sc.trigger_description = desired_trigger;
+                        dirty = true;
+                    }
+                }
+                if dirty {
+                    session.shortcuts.clone_from(&next);
+                    changed.push((session_handle.clone(), session.app_id.clone(), next));
+                }
+            }
+            changed
+        };
+
+        for (session_handle, app_id, shortcuts) in updates {
+            self.bridge
+                .on_shortcuts_bound(&session_handle, &app_id, &shortcuts);
+            if let Some(conn) = connection
+                && let Ok(obj_path) = OwnedObjectPath::try_from(session_handle)
+            {
+                let _ = self
+                    .emit_shortcuts_changed(conn, obj_path, &shortcuts)
+                    .await;
+            }
+        }
+    }
+
+    fn saved_descriptors_for_app(&self, app_id: &str) -> Vec<ShortcutDescriptor> {
+        let cfg = self.store.load();
+        let Some(entries) = cfg.app_shortcuts(app_id) else {
+            return Vec::new();
+        };
+        entries
+            .iter()
+            .map(|(id, saved)| ShortcutDescriptor {
+                id: id.clone(),
+                description: saved.description.clone(),
+                preferred_trigger: (!saved.trigger.trim().is_empty())
+                    .then(|| saved.trigger.trim().to_owned()),
+                trigger_description: saved.effective_trigger().to_owned(),
+            })
+            .collect()
+    }
+
+    fn spawn_event_forwarder(
+        &self,
+        connection: Option<Connection>,
+        session_handle: OwnedObjectPath,
+        app_id: String,
+    ) {
+        let Some(rx) = self.bridge.take_event_receiver(session_handle.as_str()) else {
+            return;
+        };
+        let backend = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                run_event_forwarder(backend, connection, session_handle, app_id, rx).await;
+            });
+        }
+    }
+
     pub async fn create_session(
         &self,
         connection: Option<&Connection>,
@@ -145,6 +336,7 @@ impl GlobalShortcutsBackend {
             return (PORTAL_RESPONSE_OTHER, HashMap::new());
         };
         let session_key = validated_session.to_string();
+        let initial_shortcuts = self.saved_descriptors_for_app(&app_id);
 
         {
             let mut guard = self
@@ -159,7 +351,7 @@ impl GlobalShortcutsBackend {
                 GlobalShortcutsSession {
                     app_id: app_id.clone(),
                     owner_bus_name: owner_bus_name.clone(),
-                    shortcuts: Vec::new(),
+                    shortcuts: initial_shortcuts,
                 },
             );
         }
@@ -180,13 +372,19 @@ impl GlobalShortcutsBackend {
         let reg_res = match connection {
             Some(conn) => {
                 self.sessions_registry
-                    .register_dbus(conn.clone(), validated_session, owner_bus_name, on_close)
+                    .register_dbus(
+                        conn.clone(),
+                        validated_session.clone(),
+                        owner_bus_name,
+                        on_close,
+                    )
                     .await
             }
-            None => {
-                self.sessions_registry
-                    .register_local(validated_session, owner_bus_name, on_close)
-            }
+            None => self.sessions_registry.register_local(
+                validated_session.clone(),
+                owner_bus_name,
+                on_close,
+            ),
         };
 
         if reg_res.is_err() {
@@ -197,6 +395,9 @@ impl GlobalShortcutsBackend {
                 .remove(&session_key);
             return (PORTAL_RESPONSE_OTHER, HashMap::new());
         }
+
+        self.bridge.on_session_opened(&session_key, &app_id);
+        self.spawn_event_forwarder(connection.cloned(), validated_session, app_id);
 
         (PORTAL_RESPONSE_SUCCESS, HashMap::new())
     }
@@ -230,6 +431,22 @@ impl GlobalShortcutsBackend {
         payload::shortcuts_response(&shortcuts)
     }
 
+    fn owned_session_app_id(
+        &self,
+        session_handle: &str,
+        caller: Option<&str>,
+    ) -> Option<(String, Vec<ShortcutDescriptor>)> {
+        let guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = guard.get(session_handle)?;
+        if !caller_matches_owner(session.owner_bus_name.as_deref(), caller) {
+            return None;
+        }
+        Some((session.app_id.clone(), session.shortcuts.clone()))
+    }
+
     fn replace_owned_shortcuts(
         &self,
         session_handle: &str,
@@ -246,6 +463,28 @@ impl GlobalShortcutsBackend {
         }
         session.shortcuts = shortcuts.to_vec();
         Some(session.app_id.clone())
+    }
+
+    fn update_single_shortcut_trigger(
+        &self,
+        session_handle: &str,
+        shortcut_id: &str,
+        trigger: String,
+    ) -> Option<(String, Vec<ShortcutDescriptor>)> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = guard.get_mut(session_handle)?;
+        let entry = session
+            .shortcuts
+            .iter_mut()
+            .find(|sc| sc.id == shortcut_id)?;
+        if entry.trigger_description == trigger {
+            return None;
+        }
+        entry.trigger_description = trigger;
+        Some((session.app_id.clone(), session.shortcuts.clone()))
     }
 
     async fn begin_bind(
@@ -265,6 +504,114 @@ impl GlobalShortcutsBackend {
             None => self.requests.begin_local(&handle)?,
         };
         Ok((guard, session))
+    }
+
+    fn build_approval_items(
+        cfg: &AppShortcutsConfig,
+        app_id: &str,
+        descriptors: &[ShortcutDescriptor],
+    ) -> Vec<ShortcutApprovalItem> {
+        let mut seen_triggers: HashMap<String, String> = HashMap::new();
+        descriptors
+            .iter()
+            .map(|sc| {
+                let saved = cfg.get(app_id, &sc.id);
+                let trigger = saved.map_or_else(
+                    || sc.preferred_trigger.clone().unwrap_or_default(),
+                    |entry| entry.trigger.clone(),
+                );
+                let enabled = saved.is_none_or(|entry| entry.enabled);
+                let mut conflict = if enabled {
+                    cfg.find_trigger_conflict(app_id, &sc.id, &trigger)
+                        .map(|(other_app, other_id)| format!("{other_app} ({other_id})"))
+                } else {
+                    None
+                };
+                if conflict.is_none() && enabled && !trigger.trim().is_empty() {
+                    let key = trigger.trim().to_ascii_uppercase();
+                    if let Some(prev_id) = seen_triggers.get(&key) {
+                        conflict = Some(format!("Duplicate in this app ({prev_id})"));
+                    } else {
+                        seen_triggers.insert(key, sc.id.clone());
+                    }
+                }
+                ShortcutApprovalItem {
+                    id: sc.id.clone(),
+                    description: sc.description.clone(),
+                    trigger,
+                    preferred_trigger: sc.preferred_trigger.clone(),
+                    enabled,
+                    conflict,
+                }
+            })
+            .collect()
+    }
+
+    fn apply_decisions_to_descriptors(
+        requested: &[ShortcutDescriptor],
+        decisions: &[ShortcutApprovalDecision],
+    ) -> Result<Vec<(ShortcutDescriptor, String, bool)>, GlobalShortcutsError> {
+        let mut by_id: HashMap<&str, &ShortcutApprovalDecision> = HashMap::new();
+        for dec in decisions {
+            if !by_id.insert(dec.id.as_str(), dec).is_none() {
+                return Err(GlobalShortcutsError::DuplicateId(dec.id.clone()));
+            }
+        }
+        let mut out = Vec::with_capacity(requested.len());
+        for sc in requested {
+            let Some(dec) = by_id.get(sc.id.as_str()) else {
+                out.push((
+                    ShortcutDescriptor {
+                        id: sc.id.clone(),
+                        description: sc.description.clone(),
+                        preferred_trigger: sc.preferred_trigger.clone(),
+                        trigger_description: String::new(),
+                    },
+                    String::new(),
+                    false,
+                ));
+                continue;
+            };
+            let validated_trigger = validate_preferred_trigger(&sc.id, &dec.trigger)?;
+            let effective = if dec.enabled {
+                validated_trigger.clone()
+            } else {
+                String::new()
+            };
+            out.push((
+                ShortcutDescriptor {
+                    id: sc.id.clone(),
+                    description: sc.description.clone(),
+                    preferred_trigger: sc.preferred_trigger.clone(),
+                    trigger_description: effective,
+                },
+                validated_trigger,
+                dec.enabled,
+            ));
+        }
+        Ok(out)
+    }
+
+    fn resolve_saved_descriptors(
+        cfg: &AppShortcutsConfig,
+        app_id: &str,
+        parsed: &[ShortcutDescriptor],
+    ) -> Vec<ShortcutDescriptor> {
+        parsed
+            .iter()
+            .map(|sc| {
+                let effective = cfg
+                    .get(app_id, &sc.id)
+                    .map_or("", |saved| saved.effective_trigger())
+                    .to_owned();
+                ShortcutDescriptor {
+                    id: sc.id.clone(),
+                    description: sc.description.clone(),
+                    preferred_trigger: sc.preferred_trigger.clone(),
+                    trigger_description: effective,
+                }
+            })
+            .collect()
     }
 
     pub async fn bind_shortcuts(
@@ -296,25 +643,171 @@ impl GlobalShortcutsBackend {
             }
         };
 
-        let Some(app_id) =
-            self.replace_owned_shortcuts(validated_session.as_str(), ctx.caller_bus_name, &parsed)
+        let Some((app_id, _)) =
+            self.owned_session_app_id(validated_session.as_str(), ctx.caller_bus_name)
         else {
             req_guard.finish().await;
             return (PORTAL_RESPONSE_OTHER, HashMap::new());
         };
 
-        self.bridge
-            .on_shortcuts_bound(validated_session.as_str(), &app_id, &parsed);
+        let cfg = self.store.load();
+        let req_ids: Vec<&str> = parsed.iter().map(|sc| sc.id.as_str()).collect();
+        let final_descriptors = if cfg.has_all_shortcut_ids(&app_id, &req_ids) {
+            let resolved = Self::resolve_saved_descriptors(&cfg, &app_id, &parsed);
+            if descriptions_differ(&cfg, &app_id, &resolved) {
+                let _ = self.store.update(|c| {
+                    for sc in &resolved {
+                        if let Some(entry) = c
+                            .apps
+                            .get_mut(&app_id)
+                            .and_then(|a| a.shortcuts.get_mut(&sc.id))
+                        {
+                            entry.description.clone_from(&sc.description);
+                        }
+                    }
+                });
+            }
+            resolved
+        } else {
+            let items = Self::build_approval_items(&cfg, &app_id, &parsed);
+            let request_id = bound_picker_request_id(handle.as_str());
+            let cancel_token = req_guard.cancel_token();
+            let prompt_res = self
+                .prompt
+                .prompt_shortcuts(&request_id, &app_id, false, &items, &cancel_token)
+                .await;
+            let decisions = match prompt_res {
+                Ok(Some(list)) => list,
+                Ok(None) => {
+                    req_guard.finish().await;
+                    return (PORTAL_RESPONSE_CANCELLED, HashMap::new());
+                }
+                Err(err) => {
+                    warn!(session = %validated_session, error = %err, "global shortcuts approval failed; failing closed");
+                    req_guard.finish().await;
+                    return (PORTAL_RESPONSE_CANCELLED, HashMap::new());
+                }
+            };
+            let applied = match Self::apply_decisions_to_descriptors(&parsed, &decisions) {
+                Ok(list) => list,
+                Err(err) => {
+                    debug!(session = %validated_session, error = %err, "invalid shortcuts decision payload");
+                    req_guard.finish().await;
+                    return (PORTAL_RESPONSE_OTHER, HashMap::new());
+                }
+            };
+            if let Err(err) = self.store.update(|c| {
+                for (sc, raw_trigger, enabled) in &applied {
+                    c.upsert_shortcut(
+                        &app_id,
+                        &sc.id,
+                        sc.description.clone(),
+                        raw_trigger.clone(),
+                        *enabled,
+                    );
+                }
+            }) {
+                warn!(error = %err, "failed to persist app-shortcuts.toml");
+            }
+            applied.into_iter().map(|(sc, _, _)| sc).collect()
+        };
+
+        let Some(bound_app_id) = self.replace_owned_shortcuts(
+            validated_session.as_str(),
+            ctx.caller_bus_name,
+            &final_descriptors,
+        ) else {
+            req_guard.finish().await;
+            return (PORTAL_RESPONSE_OTHER, HashMap::new());
+        };
+
+        self.bridge.on_shortcuts_bound(
+            validated_session.as_str(),
+            &bound_app_id,
+            &final_descriptors,
+        );
 
         if let Some(conn) = ctx.connection {
             let _ = self
-                .emit_shortcuts_changed(conn, validated_session.clone(), &parsed)
+                .emit_shortcuts_changed(conn, validated_session.clone(), &final_descriptors)
                 .await;
         }
 
         req_guard.finish().await;
+        payload::shortcuts_response(&final_descriptors)
+    }
 
-        payload::shortcuts_response(&parsed)
+    pub async fn configure_shortcuts_and_wait(
+        &self,
+        ctx: PortalCallContext<'_>,
+        session_handle: OwnedObjectPath,
+        _parent_window: String,
+        _options: HashMap<String, OwnedValue>,
+    ) -> bool {
+        let Ok(validated_session) = validate_owned_object_path(&session_handle) else {
+            return false;
+        };
+        let Some((app_id, session_shortcuts)) =
+            self.owned_session_app_id(validated_session.as_str(), ctx.caller_bus_name)
+        else {
+            return false;
+        };
+        let cfg = self.store.load();
+        let mut combined = session_shortcuts;
+        let mut seen: HashSet<String> = combined.iter().map(|sc| sc.id.clone()).collect();
+        if let Some(saved_map) = cfg.app_shortcuts(&app_id) {
+            for (id, saved) in saved_map {
+                if seen.insert(id.clone()) {
+                    combined.push(ShortcutDescriptor {
+                        id: id.clone(),
+                        description: saved.description.clone(),
+                        preferred_trigger: (!saved.trigger.trim().is_empty())
+                            .then(|| saved.trigger.trim().to_owned()),
+                        trigger_description: saved.effective_trigger().to_owned(),
+                    });
+                }
+            }
+        }
+        let items = Self::build_approval_items(&cfg, &app_id, &combined);
+        let request_id = bound_picker_request_id(&format!("cfg:{}", validated_session.as_str()));
+        let cancel_token = RequestCancelToken::new();
+        let Ok(Some(decisions)) = self
+            .prompt
+            .prompt_shortcuts(&request_id, &app_id, true, &items, &cancel_token)
+            .await
+        else {
+            return false;
+        };
+        let Ok(applied) = Self::apply_decisions_to_descriptors(&combined, &decisions) else {
+            return false;
+        };
+        if let Err(err) = self.store.update(|c| {
+            for (sc, raw_trigger, enabled) in &applied {
+                c.upsert_shortcut(
+                    &app_id,
+                    &sc.id,
+                    sc.description.clone(),
+                    raw_trigger.clone(),
+                    *enabled,
+                );
+            }
+        }) {
+            warn!(error = %err, "failed to persist configured app-shortcuts.toml");
+        }
+        let updated: Vec<ShortcutDescriptor> = applied.into_iter().map(|(sc, _, _)| sc).collect();
+        let Some(bound_app_id) =
+            self.replace_owned_shortcuts(validated_session.as_str(), ctx.caller_bus_name, &updated)
+        else {
+            return false;
+        };
+        self.bridge
+            .on_shortcuts_bound(validated_session.as_str(), &bound_app_id, &updated);
+        if let Some(conn) = ctx.connection {
+            let _ = self
+                .emit_shortcuts_changed(conn, validated_session, &updated)
+                .await;
+        }
+        true
     }
 
     pub async fn emit_activated(
@@ -372,6 +865,136 @@ impl GlobalShortcutsBackend {
             wire,
         )
         .await
+    }
+}
+
+fn descriptions_differ(
+    cfg: &AppShortcutsConfig,
+    app_id: &str,
+    descriptors: &[ShortcutDescriptor],
+) -> bool {
+    descriptors.iter().any(|sc| {
+        cfg.get(app_id, &sc.id)
+            .is_some_and(|saved| saved.description != sc.description)
+    })
+}
+
+async fn run_event_forwarder(
+    backend: GlobalShortcutsBackend,
+    connection: Option<Connection>,
+    session_handle: OwnedObjectPath,
+    app_id: String,
+    mut rx: mpsc::UnboundedReceiver<PortalHotkeyEvent>,
+) {
+    while let Some(event) = rx.recv().await {
+        match event {
+            PortalHotkeyEvent::Activated {
+                shortcut_id,
+                timestamp_ms,
+                activation_token,
+            } => {
+                if let Some(ref conn) = connection {
+                    let mut opts = HashMap::new();
+                    if !activation_token.is_empty() {
+                        opts.insert(
+                            "activation_token".to_owned(),
+                            OwnedValue::from(Str::from(activation_token)),
+                        );
+                    }
+                    let _ = backend
+                        .emit_activated(
+                            conn,
+                            session_handle.clone(),
+                            &shortcut_id,
+                            timestamp_ms,
+                            opts,
+                        )
+                        .await;
+                }
+            }
+            PortalHotkeyEvent::Deactivated {
+                shortcut_id,
+                timestamp_ms,
+            } => {
+                if let Some(ref conn) = connection {
+                    let _ = backend
+                        .emit_deactivated(
+                            conn,
+                            session_handle.clone(),
+                            &shortcut_id,
+                            timestamp_ms,
+                            HashMap::new(),
+                        )
+                        .await;
+                }
+            }
+            PortalHotkeyEvent::Bound {
+                shortcut_id,
+                trigger,
+            } => {
+                if let Some((_, updated)) = backend.update_single_shortcut_trigger(
+                    session_handle.as_str(),
+                    &shortcut_id,
+                    trigger,
+                ) && let Some(ref conn) = connection
+                {
+                    let _ = backend
+                        .emit_shortcuts_changed(conn, session_handle.clone(), &updated)
+                        .await;
+                }
+            }
+            PortalHotkeyEvent::BindFailed {
+                shortcut_id,
+                reason,
+                message,
+            } => {
+                debug!(
+                    session = %session_handle,
+                    shortcut_id = %shortcut_id,
+                    reason,
+                    message = %message,
+                    "compositor rejected portal shortcut binding"
+                );
+                if let Some((_, updated)) = backend.update_single_shortcut_trigger(
+                    session_handle.as_str(),
+                    &shortcut_id,
+                    String::new(),
+                ) && let Some(ref conn) = connection
+                {
+                    let _ = backend
+                        .emit_shortcuts_changed(conn, session_handle.clone(), &updated)
+                        .await;
+                }
+            }
+            PortalHotkeyEvent::Revoked {
+                shortcut_id,
+                reason,
+                message,
+            } => {
+                debug!(
+                    session = %session_handle,
+                    shortcut_id = %shortcut_id,
+                    reason,
+                    message = %message,
+                    "compositor revoked portal shortcut binding"
+                );
+                if reason == PORTAL_DENY_REASON_REVOKED {
+                    let _ = backend.store.update(|cfg| {
+                        let _ = cfg.set_enabled(&app_id, &shortcut_id, false);
+                    });
+                }
+                if let Some((_, updated)) = backend.update_single_shortcut_trigger(
+                    session_handle.as_str(),
+                    &shortcut_id,
+                    String::new(),
+                ) && let Some(ref conn) = connection
+                {
+                    let _ = backend
+                        .emit_shortcuts_changed(conn, session_handle.clone(), &updated)
+                        .await;
+                }
+            }
+        }
     }
 }
 
@@ -464,6 +1087,28 @@ mod dbus_interface {
                 .await
         }
 
+        #[zbus(name = "ConfigureShortcuts")]
+        pub(super) async fn configure_shortcuts(
+            &self,
+            #[zbus(header)] header: Header<'_>,
+            session_handle: OwnedObjectPath,
+            parent_window: String,
+            options: HashMap<String, OwnedValue>,
+        ) {
+            let sender = header.sender().map(|s| s.to_string());
+            let backend = self.backend.clone();
+            let conn = self.connection.clone();
+            tokio::spawn(async move {
+                let ctx = PortalCallContext {
+                    connection: conn.as_ref(),
+                    caller_bus_name: sender.as_deref(),
+                };
+                let _ = backend
+                    .configure_shortcuts_and_wait(ctx, session_handle, parent_window, options)
+                    .await;
+            });
+        }
+
         #[zbus(signal, name = "Activated")]
         pub(super) async fn activated(
             emitter: &SignalEmitter<'_>,
@@ -499,278 +1144,4 @@ mod dbus_interface {
 use dbus_interface::GlobalShortcutsDbusInterface;
 
 #[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use zbus::zvariant::Str;
-
-    use super::*;
-    use crate::request::validate_object_path;
-
-    struct RecordingBridge {
-        bound_events: Mutex<Vec<(String, String, usize)>>,
-        closed_events: Mutex<Vec<(String, String)>>,
-    }
-
-    impl RecordingBridge {
-        fn new() -> Self {
-            Self {
-                bound_events: Mutex::new(Vec::new()),
-                closed_events: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl GlobalShortcutsBridge for RecordingBridge {
-        fn on_shortcuts_bound(
-            &self,
-            session_handle: &str,
-            app_id: &str,
-            shortcuts: &[ShortcutDescriptor],
-        ) {
-            self.bound_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((
-                    session_handle.to_owned(),
-                    app_id.to_owned(),
-                    shortcuts.len(),
-                ));
-        }
-
-        fn on_session_closed(&self, session_handle: &str, app_id: &str) {
-            self.closed_events
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push((session_handle.to_owned(), app_id.to_owned()));
-        }
-    }
-
-    fn make_shortcut(
-        id: &str,
-        desc: &str,
-        trigger: Option<&str>,
-    ) -> (String, HashMap<String, OwnedValue>) {
-        let mut opts = HashMap::new();
-        opts.insert(
-            "description".to_owned(),
-            OwnedValue::from(Str::from(desc.to_owned())),
-        );
-        if let Some(t) = trigger {
-            opts.insert(
-                "preferred_trigger".to_owned(),
-                OwnedValue::from(Str::from(t.to_owned())),
-            );
-        }
-        (id.to_owned(), opts)
-    }
-
-    #[test]
-    fn validates_shortcut_descriptors_duplicates_and_session_cap() {
-        // Duplicate ID rejected.
-        let dup = vec![
-            make_shortcut("mute", "Mute Mic", Some("CTRL+SHIFT+m")),
-            make_shortcut("mute", "Duplicate", None),
-        ];
-        assert!(matches!(
-            parse_bind_shortcuts(&dup),
-            Err(GlobalShortcutsError::DuplicateId(_))
-        ));
-
-        // Empty / control-char ID rejected.
-        let bad_id = vec![make_shortcut("   ", "Blank", None)];
-        assert!(matches!(
-            parse_bind_shortcuts(&bad_id),
-            Err(GlobalShortcutsError::InvalidId(_))
-        ));
-
-        // Malformed trigger rejected.
-        let bad_trig = vec![make_shortcut("ptt", "PTT", Some("CTRL++m"))];
-        assert!(matches!(
-            parse_bind_shortcuts(&bad_trig),
-            Err(GlobalShortcutsError::InvalidTrigger { .. })
-        ));
-
-        // Exceeding MAX_SHORTCUTS_PER_SESSION rejected.
-        let too_many: Vec<_> = (0..=MAX_SHORTCUTS_PER_SESSION)
-            .map(|i| make_shortcut(&format!("sc-{i}"), "Desc", None))
-            .collect();
-        assert!(matches!(
-            parse_bind_shortcuts(&too_many),
-            Err(GlobalShortcutsError::TooManyShortcuts { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn full_global_shortcuts_session_bind_list_and_close_cleanup() {
-        let req_reg = RequestRegistry::new();
-        let sess_reg = SessionRegistry::new();
-        let bridge = Arc::new(RecordingBridge::new());
-        let backend = GlobalShortcutsBackend::with_bridge(
-            req_reg,
-            sess_reg.clone(),
-            Arc::clone(&bridge) as Arc<dyn GlobalShortcutsBridge>,
-        );
-
-        let h1 = validate_object_path("/org/freedesktop/portal/desktop/request/1/gs1").expect("h1");
-        let s1 = validate_object_path("/org/freedesktop/portal/desktop/session/1/gs1").expect("s1");
-
-        let (create_code, _) = backend
-            .create_session(
-                None,
-                Some(":1.77".to_owned()),
-                h1.clone(),
-                s1.clone(),
-                "com.discordapp.Discord".to_owned(),
-                HashMap::new(),
-            )
-            .await;
-        assert_eq!(create_code, PORTAL_RESPONSE_SUCCESS);
-        assert_eq!(backend.active_session_count(), 1);
-
-        bind_voice_shortcuts(&backend, &s1).await;
-        assert_list_and_caller_checks(&backend, &h1, &s1).await;
-
-        // Closing the Session removes all shortcuts and notifies the compositor bridge.
-        assert!(
-            sess_reg
-                .close_session(s1.as_str(), false, HashMap::new())
-                .await
-        );
-        assert_eq!(backend.active_session_count(), 0);
-        assert!(backend.shortcuts_for_session(s1.as_str()).is_none());
-        assert_bridge_events(&bridge, &s1);
-    }
-
-    async fn bind_voice_shortcuts(backend: &GlobalShortcutsBackend, s1: &OwnedObjectPath) {
-        let h2 = validate_object_path("/org/freedesktop/portal/desktop/request/1/gs2").expect("h2");
-        let (bind_code, bind_res) = backend
-            .bind_shortcuts(
-                PortalCallContext::local_caller(":1.77"),
-                h2,
-                s1.clone(),
-                vec![
-                    make_shortcut("toggle-mute", "Toggle Mute", Some("CTRL+SHIFT+m")),
-                    make_shortcut("push-to-talk", "Push to Talk", Some("ALT+v")),
-                ],
-                String::new(),
-                HashMap::new(),
-            )
-            .await;
-        assert_eq!(bind_code, PORTAL_RESPONSE_SUCCESS);
-
-        let bound_wire: Vec<(String, HashMap<String, OwnedValue>)> = bind_res
-            .get("shortcuts")
-            .expect("shortcuts key")
-            .clone()
-            .try_into()
-            .expect("decode a(sa{sv})");
-        assert_eq!(bound_wire.len(), 2);
-        assert_eq!(bound_wire[0].0, "toggle-mute");
-        let trig0: &str = bound_wire[0]
-            .1
-            .get("trigger_description")
-            .expect("trigger_description")
-            .try_into()
-            .expect("str");
-        assert_eq!(trig0, "CTRL+SHIFT+m");
-    }
-
-    async fn assert_list_and_caller_checks(
-        backend: &GlobalShortcutsBackend,
-        h1: &OwnedObjectPath,
-        s1: &OwnedObjectPath,
-    ) {
-        let (list_code, list_res) = backend.list_shortcuts(Some(":1.77"), h1, s1);
-        assert_eq!(list_code, PORTAL_RESPONSE_SUCCESS);
-        let listed_wire: Vec<(String, HashMap<String, OwnedValue>)> = list_res
-            .get("shortcuts")
-            .expect("shortcuts key")
-            .clone()
-            .try_into()
-            .expect("decode a(sa{sv})");
-        assert_eq!(listed_wire.len(), 2);
-
-        // Unauthorized or missing caller bus name fails closed cleanly.
-        let (unauth_code, _) = backend.list_shortcuts(Some(":1.999"), h1, s1);
-        assert_eq!(unauth_code, PORTAL_RESPONSE_OTHER);
-        let (missing_list_code, _) = backend.list_shortcuts(None, h1, s1);
-        assert_eq!(missing_list_code, PORTAL_RESPONSE_OTHER);
-        let h_missing = validate_object_path("/org/freedesktop/portal/desktop/request/1/gsm")
-            .expect("h_missing");
-        let (missing_bind_code, _) = backend
-            .bind_shortcuts(
-                PortalCallContext::local(),
-                h_missing,
-                s1.clone(),
-                vec![make_shortcut("other", "Other", None)],
-                String::new(),
-                HashMap::new(),
-            )
-            .await;
-        assert_eq!(missing_bind_code, PORTAL_RESPONSE_OTHER);
-    }
-
-    fn assert_bridge_events(bridge: &RecordingBridge, s1: &OwnedObjectPath) {
-        let bound_log = bridge
-            .bound_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(bound_log.len(), 1);
-        assert_eq!(bound_log[0].2, 2);
-
-        let closed_log = bridge
-            .closed_events
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(
-            closed_log.as_slice(),
-            &[(s1.to_string(), "com.discordapp.Discord".to_owned())]
-        );
-    }
-
-    #[test]
-    fn dbus_interface_exposes_global_shortcuts_v1_contract() {
-        use zbus::object_server::Interface;
-
-        let iface = GlobalShortcutsDbusInterface {
-            backend: GlobalShortcutsBackend::with_bridge(
-                RequestRegistry::new(),
-                SessionRegistry::new(),
-                Arc::new(RecordingBridge::new()),
-            ),
-            connection: None,
-        };
-        assert_eq!(
-            GlobalShortcutsDbusInterface::name(),
-            crate::PORTAL_GLOBAL_SHORTCUTS_INTERFACE
-        );
-        assert_eq!(iface.version(), GLOBAL_SHORTCUTS_VERSION);
-
-        let mut xml = String::new();
-        iface.introspect_to_writer(&mut xml, 0);
-        for symbol in [
-            "CreateSession",
-            "ListShortcuts",
-            "BindShortcuts",
-            "Activated",
-            "Deactivated",
-            "ShortcutsChanged",
-        ] {
-            assert!(xml.contains(symbol), "missing `{symbol}` in XML: {xml}");
-        }
-        assert!(
-            xml.contains("name=\"version\" type=\"u\" access=\"read\""),
-            "missing version property in XML: {xml}"
-        );
-
-        let encoded = encode_shortcuts_owned_value(&[ShortcutDescriptor {
-            id: "ptt".to_owned(),
-            description: "Push to Talk".to_owned(),
-            preferred_trigger: Some("CTRL+SHIFT+m".to_owned()),
-            trigger_description: "CTRL+SHIFT+m".to_owned(),
-        }])
-        .expect("encode shortcuts");
-        assert_eq!(encoded.value_signature(), "a(sa{sv})");
-    }
-}
+mod tests;

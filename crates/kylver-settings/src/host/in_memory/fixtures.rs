@@ -67,6 +67,8 @@ pub(super) fn initial_state() -> InMemoryInner {
         pinned_items: desktop::pinned_items(),
         launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics::default(),
         keybinds: KeybindOverrides::default(),
+        app_shortcuts: kylver_tokens::AppShortcutsConfig::default(),
+        active_app_hotkeys: Vec::new(),
         extensions: desktop::extensions(),
         decorations: desktop::decorations(),
         layouts: desktop::layouts(),

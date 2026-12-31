@@ -109,6 +109,8 @@ struct InMemoryInner {
     pinned_items: Vec<PinnedItemSummary>,
     launcher_provider_diagnostics: kylver_services::LauncherProviderDiagnostics,
     keybinds: KeybindOverrides,
+    app_shortcuts: kylver_tokens::AppShortcutsConfig,
+    active_app_hotkeys: Vec<kylver_protocol::ipc::AppHotkeySummary>,
     extensions: Vec<ExtensionSettingsDescriptor>,
     decorations: Vec<DecorationPackSummary>,
     layouts: Vec<LayoutPluginSummary>,
@@ -257,6 +259,14 @@ impl InMemorySettingsHost {
     #[must_use]
     pub fn wallpaper_picker_opened(&self) -> u32 {
         self.lock().wallpaper_picker_opened
+    }
+
+    pub fn set_app_shortcuts_config(&self, config: kylver_tokens::AppShortcutsConfig) {
+        self.lock().app_shortcuts = config;
+    }
+
+    pub fn set_active_app_hotkeys(&self, hotkeys: Vec<kylver_protocol::ipc::AppHotkeySummary>) {
+        self.lock().active_app_hotkeys = hotkeys;
     }
 
     #[must_use]

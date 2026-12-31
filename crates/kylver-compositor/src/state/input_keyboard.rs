@@ -45,6 +45,7 @@ struct KeyFilterOutcome {
     matched_chord: Option<KeyChord>,
     translated_copy_paste: Option<TranslatedCopyPaste>,
     suppress_idle_wake: bool,
+    hotkey_actions: Vec<crate::hotkeys::HotkeyAction>,
 }
 
 struct KeyFilterInput<'a> {
@@ -52,6 +53,7 @@ struct KeyFilterInput<'a> {
     key_state: KeyState,
     is_repeat: bool,
     modifiers: &'a ModifiersState,
+    time: u32,
 }
 
 struct KeyModSync {
@@ -493,8 +495,39 @@ impl KylverState {
             outcome.matched_chord = Some(chord);
             return FilterResult::Intercept(actions);
         }
-        self.evaluate_universal_copy_paste(input, keysym_handle, outcome)
-            .unwrap_or(FilterResult::Forward)
+        if let Some(copy_paste) = self.evaluate_universal_copy_paste(input, keysym_handle, outcome)
+        {
+            return copy_paste;
+        }
+        FilterResult::Forward
+    }
+
+    fn evaluate_app_hotkey_press(
+        &mut self,
+        input: &KeyFilterInput<'_>,
+        keysym_handle: &KeysymHandle<'_>,
+        outcome: &mut KeyFilterOutcome,
+    ) -> bool {
+        let (candidate_syms, sym_count) = keybind_candidate_syms(keysym_handle);
+        let raw_syms: [u32; 3] = [
+            candidate_syms[0].raw(),
+            candidate_syms[1].raw(),
+            candidate_syms[2].raw(),
+        ];
+        let scope = self.hotkey_scope();
+        let mods = crate::hotkeys::HotkeyModifiers::from_modifiers_state(input.modifiers);
+        let hk = self.hotkeys.on_key_press(
+            input.keycode.raw(),
+            input.is_repeat,
+            &raw_syms[..sym_count],
+            mods,
+            scope,
+            input.time,
+        );
+        if !hk.actions.is_empty() {
+            outcome.hotkey_actions.extend(hk.actions);
+        }
+        hk.consume
     }
 
     fn evaluate_inhibited_key_press(
@@ -533,22 +566,34 @@ impl KylverState {
             return FilterResult::Intercept(Vec::new());
         }
         if let Some(cancel) = self.try_emergency_patch_cancel(input.modifiers, keysym_handle) {
+            self.hotkeys.taint_lone_modifiers();
             return cancel;
         }
         if self.core.is_overview_active() && !self.shell.is_capture_overlay_visible() {
+            self.hotkeys.taint_lone_modifiers();
             return self.evaluate_overview_key_press(input, keysym_handle, outcome);
         }
         if let Some(escape) = self.evaluate_unlocked_escape(keysym_handle, outcome) {
+            self.hotkeys.taint_lone_modifiers();
             return escape;
         }
         if let Some(inhibited) = self.evaluate_inhibited_key_press(input, keysym_handle, outcome) {
+            self.hotkeys.taint_lone_modifiers();
             return inhibited;
         }
         // Keep held release-chord repeats swallowed after inhibition deactivates.
         if input.is_repeat && self.suppressed_keys.contains(&input.keycode) {
             return FilterResult::Intercept(Vec::new());
         }
-        self.evaluate_unlocked_bindings(input, keysym_handle, outcome)
+        let compositor_res = self.evaluate_unlocked_bindings(input, keysym_handle, outcome);
+        if !matches!(compositor_res, FilterResult::Forward) {
+            self.hotkeys.taint_lone_modifiers();
+            return compositor_res;
+        }
+        if self.evaluate_app_hotkey_press(input, keysym_handle, outcome) {
+            return FilterResult::Intercept(Vec::new());
+        }
+        FilterResult::Forward
     }
 
     fn finalize_key_filter_suppression(
@@ -600,7 +645,15 @@ impl KylverState {
     ) -> FilterResult<Vec<Action>> {
         self.modifiers = *input.modifiers;
         if input.key_state == KeyState::Released {
-            if self.suppressed_keys.remove(&input.keycode) {
+            let scope = self.hotkey_scope();
+            let hk = self
+                .hotkeys
+                .on_key_release(input.keycode.raw(), scope, input.time);
+            if !hk.actions.is_empty() {
+                outcome.hotkey_actions.extend(hk.actions);
+            }
+            let was_suppressed = self.suppressed_keys.remove(&input.keycode);
+            if was_suppressed || hk.consume {
                 outcome.suppressed_release = true;
                 return FilterResult::Intercept(Vec::new());
             }
@@ -809,11 +862,16 @@ impl KylverState {
                     key_state,
                     is_repeat,
                     modifiers,
+                    time,
                 };
                 state.filter_hardware_key_event(&input, &keysym_handle, &mut outcome)
             },
         );
 
+        let hotkey_actions = std::mem::take(&mut outcome.hotkey_actions);
+        if !hotkey_actions.is_empty() {
+            self.dispatch_hotkey_actions(hotkey_actions);
+        }
         if key_state == KeyState::Released {
             self.disarm_key_repeat_for_modifiers();
         }

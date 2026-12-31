@@ -217,6 +217,7 @@ impl KylverState {
             "detected Luau plugin change; reloading layouts, decorations, and workflows"
         );
         self.workflow_registry.rescan_and_reload();
+        self.reconcile_hotkeys_with_compositor_binds();
         self.decoration_registry.rescan_and_reload();
         self.push_shell_keybinds_snapshot();
         self.decorations_dirty = true;
@@ -259,6 +260,7 @@ impl KylverState {
             Ok(true) => {
                 info!("detected input.toml change; applying updated input configuration");
                 self.apply_input_config();
+                self.reconcile_hotkeys_with_compositor_binds();
             }
             Ok(false) => {}
             Err(err) => {
@@ -324,6 +326,7 @@ impl KylverState {
         {
             info!("detected keybinds.toml change; reloading workflows");
             self.workflow_registry.rescan_and_reload();
+            self.reconcile_hotkeys_with_compositor_binds();
             self.decorations_dirty = true;
             self.needs_redraw = true;
             self.push_shell_keybinds_snapshot();

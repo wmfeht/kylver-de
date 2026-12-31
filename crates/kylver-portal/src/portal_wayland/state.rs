@@ -5,11 +5,17 @@ use std::{
     sync::Arc,
 };
 
-use kylver_protocol::wayland::client::{
-    kylver_portal_bridge_manager_v1::{InhibitFlag, KylverPortalBridgeManagerV1, WallpaperTarget},
-    kylver_portal_inhibit_v1::KylverPortalInhibitV1,
-    kylver_portal_session_monitor_v1::{self, KylverPortalSessionMonitorV1},
-    kylver_portal_wallpaper_request_v1::{self, KylverPortalWallpaperRequestV1},
+use kylver_protocol::wayland::{
+    client::{
+        kylver_portal_bridge_manager_v1::{
+            InhibitFlag, KylverPortalBridgeManagerV1, WallpaperTarget,
+        },
+        kylver_portal_hotkey_session_v1::{self, KylverPortalHotkeySessionV1},
+        kylver_portal_inhibit_v1::KylverPortalInhibitV1,
+        kylver_portal_session_monitor_v1::{self, KylverPortalSessionMonitorV1},
+        kylver_portal_wallpaper_request_v1::{self, KylverPortalWallpaperRequestV1},
+    },
+    unpack_u64,
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
@@ -18,7 +24,9 @@ use wayland_client::{
     protocol::wl_registry::{self, WlRegistry},
 };
 
-use super::{PortalSessionMonitorEvent, PortalWallpaperApplyError, SharedStatus};
+use super::{
+    PortalHotkeyEvent, PortalSessionMonitorEvent, PortalWallpaperApplyError, SharedStatus,
+};
 
 pub(super) struct DesiredInhibit {
     pub(super) app_id: String,
@@ -30,10 +38,23 @@ pub(super) struct DesiredMonitor {
     pub(super) event_tx: mpsc::UnboundedSender<PortalSessionMonitorEvent>,
 }
 
+#[derive(Clone)]
+pub(super) struct DesiredHotkeyBinding {
+    pub(super) description: String,
+    pub(super) trigger: String,
+}
+
+pub(super) struct DesiredHotkeySession {
+    pub(super) app_id: String,
+    pub(super) event_tx: mpsc::UnboundedSender<PortalHotkeyEvent>,
+    pub(super) bindings: BTreeMap<String, DesiredHotkeyBinding>,
+}
+
 #[derive(Default)]
 pub(super) struct DesiredState {
     pub(super) inhibits: BTreeMap<u64, DesiredInhibit>,
     pub(super) monitors: BTreeMap<u64, DesiredMonitor>,
+    pub(super) hotkey_sessions: BTreeMap<u64, DesiredHotkeySession>,
 }
 
 #[derive(Default)]
@@ -57,7 +78,7 @@ impl PortalWaylandGlobals {
     ) -> bool {
         self.available.insert(interface.to_owned(), (name, version));
         if interface == "kylver_portal_bridge_manager_v1" && self.bridge_manager.is_none() {
-            let bound_version = version.min(2);
+            let bound_version = version.min(3);
             self.bridge_manager = Some(registry.bind(name, bound_version, qh, ()));
             self.bridge_manager_version = bound_version;
             self.bridge_manager_global_name = Some(name);
@@ -106,6 +127,8 @@ pub(super) struct ConnectionState {
     pub(super) live_monitors: HashMap<u64, KylverPortalSessionMonitorV1>,
     pub(super) monitor_senders: HashMap<u64, mpsc::UnboundedSender<PortalSessionMonitorEvent>>,
     pub(super) live_wallpapers: HashMap<u64, LiveWallpaperRequest>,
+    pub(super) live_hotkey_sessions: HashMap<u64, KylverPortalHotkeySessionV1>,
+    pub(super) hotkey_senders: HashMap<u64, mpsc::UnboundedSender<PortalHotkeyEvent>>,
     pub(super) status: Arc<SharedStatus>,
     pub(super) manager_appeared: bool,
     pub(super) manager_removed: bool,
@@ -119,6 +142,8 @@ impl ConnectionState {
             live_monitors: HashMap::new(),
             monitor_senders: HashMap::new(),
             live_wallpapers: HashMap::new(),
+            live_hotkey_sessions: HashMap::new(),
+            hotkey_senders: HashMap::new(),
             status,
             manager_appeared: false,
             manager_removed: false,
@@ -143,6 +168,14 @@ impl ConnectionState {
             if !self.live_monitors.contains_key(&id) {
                 self.create_monitor_with(&manager, id, &entry.event_tx, qh);
                 dirty = true;
+            }
+        }
+        if self.globals.bridge_manager_version >= 3 {
+            for (&id, entry) in &desired.hotkey_sessions {
+                if !self.live_hotkey_sessions.contains_key(&id) {
+                    self.create_hotkey_session_with(&manager, id, entry, qh);
+                    dirty = true;
+                }
             }
         }
         dirty
@@ -292,12 +325,95 @@ impl ConnectionState {
         false
     }
 
+    pub(super) fn create_hotkey_session(
+        &mut self,
+        id: u64,
+        entry: &DesiredHotkeySession,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        let Some(manager) = self.globals.bridge_manager.clone() else {
+            return false;
+        };
+        if self.globals.bridge_manager_version < 3 {
+            warn!(
+                id,
+                version = self.globals.bridge_manager_version,
+                "compositor portal bridge does not support create_hotkey_session (requires v3)"
+            );
+            return false;
+        }
+        self.remove_hotkey_session(id);
+        self.create_hotkey_session_with(&manager, id, entry, qh);
+        true
+    }
+
+    fn create_hotkey_session_with(
+        &mut self,
+        manager: &KylverPortalBridgeManagerV1,
+        id: u64,
+        entry: &DesiredHotkeySession,
+        qh: &QueueHandle<Self>,
+    ) {
+        let proxy = manager.create_hotkey_session(entry.app_id.clone(), qh, id);
+        for (shortcut_id, binding) in &entry.bindings {
+            proxy.bind_shortcut(
+                shortcut_id.clone(),
+                binding.description.clone(),
+                binding.trigger.clone(),
+            );
+        }
+        self.live_hotkey_sessions.insert(id, proxy);
+        self.hotkey_senders.insert(id, entry.event_tx.clone());
+    }
+
+    pub(super) fn bind_hotkey(
+        &self,
+        session_id: u64,
+        shortcut_id: String,
+        description: String,
+        trigger: String,
+    ) -> bool {
+        let Some(proxy) = self.live_hotkey_sessions.get(&session_id) else {
+            return false;
+        };
+        proxy.bind_shortcut(shortcut_id, description, trigger);
+        true
+    }
+
+    pub(super) fn unbind_hotkey(&self, session_id: u64, shortcut_id: String) -> bool {
+        let Some(proxy) = self.live_hotkey_sessions.get(&session_id) else {
+            return false;
+        };
+        proxy.unbind_shortcut(shortcut_id);
+        true
+    }
+
+    pub(super) fn clear_hotkeys(&self, session_id: u64) -> bool {
+        let Some(proxy) = self.live_hotkey_sessions.get(&session_id) else {
+            return false;
+        };
+        proxy.clear_shortcuts();
+        true
+    }
+
+    pub(super) fn remove_hotkey_session(&mut self, id: u64) -> bool {
+        self.hotkey_senders.remove(&id);
+        if let Some(proxy) = self.live_hotkey_sessions.remove(&id) {
+            proxy.destroy();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn destroy_live_children(&mut self) {
         for (_, handle) in self.live_inhibits.drain() {
             handle.destroy();
         }
         for (_, monitor) in self.live_monitors.drain() {
             monitor.destroy();
+        }
+        for (_, session) in self.live_hotkey_sessions.drain() {
+            session.destroy();
         }
         for (_, entry) in self.live_wallpapers.drain() {
             entry.proxy.destroy();
@@ -309,6 +425,7 @@ impl ConnectionState {
                 )));
         }
         self.monitor_senders.clear();
+        self.hotkey_senders.clear();
     }
 
     pub(super) fn destroy_all(&mut self) {
@@ -419,6 +536,80 @@ impl Dispatch<KylverPortalWallpaperRequestV1, u64> for ConnectionState {
             }
         }
         entry.proxy.destroy();
+    }
+}
+
+impl Dispatch<KylverPortalHotkeySessionV1, u64> for ConnectionState {
+    fn event(
+        state: &mut Self,
+        _proxy: &KylverPortalHotkeySessionV1,
+        event: kylver_portal_hotkey_session_v1::Event,
+        session_id: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(tx) = state.hotkey_senders.get(session_id) else {
+            return;
+        };
+        let mapped = match event {
+            kylver_portal_hotkey_session_v1::Event::Bound {
+                shortcut_id,
+                trigger,
+            } => PortalHotkeyEvent::Bound {
+                shortcut_id,
+                trigger,
+            },
+            kylver_portal_hotkey_session_v1::Event::BindFailed {
+                shortcut_id,
+                reason,
+                message,
+            } => {
+                let raw_reason = match reason {
+                    WEnum::Value(val) => val as u32,
+                    WEnum::Unknown(raw) => raw,
+                };
+                PortalHotkeyEvent::BindFailed {
+                    shortcut_id,
+                    reason: raw_reason,
+                    message,
+                }
+            }
+            kylver_portal_hotkey_session_v1::Event::Activated {
+                shortcut_id,
+                timestamp_lo,
+                timestamp_hi,
+                activation_token,
+            } => PortalHotkeyEvent::Activated {
+                shortcut_id,
+                timestamp_ms: unpack_u64(timestamp_lo, timestamp_hi),
+                activation_token,
+            },
+            kylver_portal_hotkey_session_v1::Event::Deactivated {
+                shortcut_id,
+                timestamp_lo,
+                timestamp_hi,
+            } => PortalHotkeyEvent::Deactivated {
+                shortcut_id,
+                timestamp_ms: unpack_u64(timestamp_lo, timestamp_hi),
+            },
+            kylver_portal_hotkey_session_v1::Event::Revoked {
+                shortcut_id,
+                reason,
+                message,
+            } => {
+                let raw_reason = match reason {
+                    WEnum::Value(val) => val as u32,
+                    WEnum::Unknown(raw) => raw,
+                };
+                PortalHotkeyEvent::Revoked {
+                    shortcut_id,
+                    reason: raw_reason,
+                    message,
+                }
+            }
+            _ => return,
+        };
+        let _ = tx.send(mapped);
     }
 }
 
