@@ -280,6 +280,16 @@ impl KylverState {
             self.update_active_grab_pointer(next);
             return true;
         }
+        if self.is_input_capture_active()
+            && self.forward_captured_pointer_motion(delta.x, delta.y, time_msec)
+        {
+            return true;
+        }
+        if !self.has_active_pointer_constraint()
+            && self.try_activate_input_capture_on_motion(self.pointer_location, delta.x, delta.y)
+        {
+            return true;
+        }
 
         let rel_event = RelativeMotionEvent {
             delta,
@@ -309,6 +319,7 @@ impl KylverState {
         self.notify_user_activity(Instant::now());
         self.auto_centered_pointer = None;
         let prev = self.pointer_location;
+        let unclamped_delta = pos - prev;
         let pos = self.clamp_pointer(pos);
         let delta = pos - prev;
 
@@ -318,6 +329,16 @@ impl KylverState {
         }
         if self.core.active_grab().is_some() {
             self.update_active_grab_pointer(pos);
+            return;
+        }
+        if self.is_input_capture_active()
+            && self.forward_captured_pointer_motion(unclamped_delta.x, unclamped_delta.y, time_msec)
+        {
+            return;
+        }
+        if !self.has_active_pointer_constraint()
+            && self.try_activate_input_capture_on_motion(prev, unclamped_delta.x, unclamped_delta.y)
+        {
             return;
         }
         if self.has_active_pointer_constraint() {

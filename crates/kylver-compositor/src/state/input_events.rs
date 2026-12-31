@@ -161,6 +161,19 @@ impl KylverState {
         let scroll_factor = self.resolve_scroll_factor(device_ctx, &dev_id);
         let resolved = resolve_axis_deltas(&event, scroll_factor);
 
+        if !self.core.is_locked()
+            && self.is_input_capture_active()
+            && self.forward_captured_pointer_axis(
+                resolved.horizontal,
+                resolved.vertical,
+                resolved.horizontal_v120,
+                resolved.vertical_v120,
+                event.time_msec(),
+            )
+        {
+            return;
+        }
+
         let overview_scroll = !self.core.is_locked()
             && self.core.is_overview_active()
             && !self.shell.is_capture_overlay_visible();

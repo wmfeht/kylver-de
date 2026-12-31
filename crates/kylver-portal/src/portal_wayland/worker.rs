@@ -19,11 +19,12 @@ use wayland_client::{
 };
 
 use super::{
-    INITIAL_RECONNECT_BACKOFF, MAX_RECONNECT_BACKOFF, PortalWallpaperApplyError,
-    PortalWaylandCommand, SharedStatus, WaylandEndpoint, next_reconnect_backoff,
+    INITIAL_RECONNECT_BACKOFF, MAX_RECONNECT_BACKOFF, PortalInputCaptureBridgeError,
+    PortalWallpaperApplyError, PortalWaylandCommand, SharedStatus, WaylandEndpoint,
+    next_reconnect_backoff,
     state::{
         ConnectionState, DesiredHotkeyBinding, DesiredHotkeySession, DesiredInhibit,
-        DesiredMonitor, DesiredState, DesiredVirtualInput,
+        DesiredInputCaptureSession, DesiredMonitor, DesiredState, DesiredVirtualInput,
     },
 };
 
@@ -287,6 +288,34 @@ impl Worker {
                 Ok(PortalWaylandCommand::RemoveVirtualInputSession { id }) => {
                     self.desired.virtual_inputs.remove(&id);
                 }
+                Ok(PortalWaylandCommand::AddInputCaptureSession {
+                    id,
+                    app_id,
+                    capabilities,
+                    event_tx,
+                }) => {
+                    self.desired.input_captures.insert(
+                        id,
+                        DesiredInputCaptureSession {
+                            app_id,
+                            capabilities,
+                            event_tx,
+                        },
+                    );
+                }
+                Ok(PortalWaylandCommand::CommitInputCaptureBarriers { reply_tx, .. }) => {
+                    let _ = reply_tx.send(Err(PortalInputCaptureBridgeError::Unavailable(
+                        "portal Wayland client is not connected to the compositor".to_owned(),
+                    )));
+                }
+                Ok(
+                    PortalWaylandCommand::EnableInputCapture { .. }
+                    | PortalWaylandCommand::DisableInputCapture { .. }
+                    | PortalWaylandCommand::ReleaseInputCapture { .. },
+                ) => {}
+                Ok(PortalWaylandCommand::RemoveInputCaptureSession { id }) => {
+                    self.desired.input_captures.remove(&id);
+                }
                 Ok(PortalWaylandCommand::Shutdown)
                 | Err(mpsc::error::TryRecvError::Disconnected) => {
                     return false;
@@ -416,6 +445,48 @@ impl Worker {
                 Ok(PortalWaylandCommand::RemoveVirtualInputSession { id }) => {
                     self.desired.virtual_inputs.remove(&id);
                     dirty |= state.remove_virtual_input_session(id);
+                }
+                Ok(PortalWaylandCommand::AddInputCaptureSession {
+                    id,
+                    app_id,
+                    capabilities,
+                    event_tx,
+                }) => {
+                    let entry = DesiredInputCaptureSession {
+                        app_id,
+                        capabilities,
+                        event_tx,
+                    };
+                    dirty |= state.create_input_capture_session(id, &entry, qh);
+                    self.desired.input_captures.insert(id, entry);
+                }
+                Ok(PortalWaylandCommand::CommitInputCaptureBarriers {
+                    session_id,
+                    commit_id,
+                    zone_set,
+                    barriers,
+                    reply_tx,
+                }) => {
+                    dirty |= state.commit_input_capture_barriers(
+                        session_id, commit_id, zone_set, barriers, reply_tx,
+                    );
+                }
+                Ok(PortalWaylandCommand::EnableInputCapture { id }) => {
+                    dirty |= state.enable_input_capture(id);
+                }
+                Ok(PortalWaylandCommand::DisableInputCapture { id }) => {
+                    dirty |= state.disable_input_capture(id);
+                }
+                Ok(PortalWaylandCommand::ReleaseInputCapture {
+                    id,
+                    activation_id,
+                    cursor_pos,
+                }) => {
+                    dirty |= state.release_input_capture(id, activation_id, cursor_pos);
+                }
+                Ok(PortalWaylandCommand::RemoveInputCaptureSession { id }) => {
+                    self.desired.input_captures.remove(&id);
+                    dirty |= state.remove_input_capture_session(id);
                 }
                 Ok(PortalWaylandCommand::Shutdown)
                 | Err(mpsc::error::TryRecvError::Disconnected) => {

@@ -229,12 +229,13 @@ pub use polkit::{
     validate_polkit_cookie, validate_polkit_username,
 };
 pub use portal_picker::{
-    PORTAL_PICKER_BUS_NAME, PORTAL_PICKER_INTERFACE, PORTAL_PICKER_OBJECT_PATH, PortalCandidate,
-    PortalPickerDbusError, PortalPickerMode, PortalPickerOptions, PortalPickerReply,
-    PortalPickerRequest, PortalPickerService, PortalPickerSnapshot, PortalSourceKind,
-    REMOTE_DESKTOP_DEVICE_MASK, RemoteDesktopApprovalDecision, RemoteDesktopApprovalSpec,
-    ShortcutApprovalDecision, ShortcutApprovalItem, ShortcutsApprovalSpec,
-    WALLPAPER_PREVIEW_CONFIRM_ID, WallpaperPreviewSpec, parse_configure_shortcuts_payload,
+    InputCaptureApprovalDecision, InputCaptureApprovalSpec, PORTAL_PICKER_BUS_NAME,
+    PORTAL_PICKER_INTERFACE, PORTAL_PICKER_OBJECT_PATH, PortalCandidate, PortalPickerDbusError,
+    PortalPickerMode, PortalPickerOptions, PortalPickerReply, PortalPickerRequest,
+    PortalPickerService, PortalPickerSnapshot, PortalSourceKind, REMOTE_DESKTOP_DEVICE_MASK,
+    RemoteDesktopApprovalDecision, RemoteDesktopApprovalSpec, ShortcutApprovalDecision,
+    ShortcutApprovalItem, ShortcutsApprovalSpec, WALLPAPER_PREVIEW_CONFIRM_ID,
+    WallpaperPreviewSpec, parse_configure_shortcuts_payload, parse_input_capture_payload,
     parse_pick_sources_payload, parse_remote_desktop_payload, parse_wallpaper_preview_payload,
     validate_request_id,
 };

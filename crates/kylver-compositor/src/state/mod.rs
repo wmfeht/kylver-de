@@ -129,7 +129,7 @@ mod input_events;
 mod input_gestures;
 mod input_hit_test;
 mod input_ime_echo;
-mod input_inhibit;
+pub(crate) mod input_inhibit;
 mod input_key_repeat;
 mod input_keyboard;
 mod input_pointer;

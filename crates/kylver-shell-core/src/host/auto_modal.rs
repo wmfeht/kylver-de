@@ -78,6 +78,11 @@ pub(super) fn portal_picker_modal_args(
     {
         obj.insert("remote_desktop".to_owned(), val);
     }
+    if let (Some(input_capture), Some(obj)) = (&active.input_capture, args.as_object_mut())
+        && let Ok(val) = serde_json::to_value(input_capture)
+    {
+        obj.insert("input_capture".to_owned(), val);
+    }
     args
 }
 

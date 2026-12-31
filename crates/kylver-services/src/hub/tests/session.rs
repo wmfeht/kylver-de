@@ -214,6 +214,7 @@ fn check_picker_shutdown(hub: &ServiceHub, picker_hits: &AtomicUsize, polkit_hit
             wallpaper: None,
             shortcuts: None,
             remote_desktop: None,
+            input_capture: None,
             candidates: vec![PortalCandidate {
                 id: "DP-1".to_owned(),
                 kind: PortalSourceKind::Monitor,

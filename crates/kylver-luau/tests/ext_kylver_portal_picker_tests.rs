@@ -1100,3 +1100,71 @@ fn portal_picker_remote_desktop_standalone_and_combined_flows() {
         bridge.lock_state().calls
     );
 }
+
+#[test]
+fn portal_picker_input_capture_consent_and_subset_flow() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(json!({
+        "request_id": "ic-1",
+        "app_id": "com.deskflow.Deskflow",
+        "mode": "input-capture",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": true,
+        "cursor_mode": 1,
+        "candidates": [],
+        "input_capture": {
+            "capabilities": 3
+        }
+    }));
+
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    let _ = mgr
+        .on_modal_open(id, json!({}), &ctx)
+        .expect("open input capture");
+    let tree = mgr.render_modal(id, &ctx).expect("render input capture");
+    assert_eq!(text_value(&tree, "portal-title"), "Allow input capture");
+    assert_eq!(
+        text_value(&tree, "portal-requester-id"),
+        "com.deskflow.Deskflow"
+    );
+    assert!(find_node_by_key(&tree, "portal-rd-device:1").is_some());
+    assert!(find_node_by_key(&tree, "portal-rd-device:2").is_some());
+    assert!(find_node_by_key(&tree, "portal-rd-device:4").is_none());
+    assert!(find_node_by_key(&tree, "portal-candidate-grid").is_none());
+
+    // Unrequested touchscreen bit is ignored.
+    mgr.on_action(id, "toggle_device", json!({ "bit": 4, "checked": true }))
+        .expect("ignore unrequested bit");
+    // Disabling all requested capabilities disables the Allow button.
+    mgr.on_action(id, "toggle_device", json!({ "bit": 1, "checked": false }))
+        .expect("disable kbd");
+    mgr.on_action(id, "toggle_device", json!({ "bit": 2, "checked": false }))
+        .expect("disable ptr");
+    let disabled_tree = mgr.render_modal(id, &ctx).expect("render disabled");
+    assert!(matches!(
+        find_node_by_key(&disabled_tree, "portal-share-btn"),
+        Some(ViewNode::Button { disabled: true, .. })
+    ));
+
+    // Re-enable pointer only, toggle persist, and confirm.
+    mgr.on_action(id, "toggle_device", json!({ "bit": 2, "checked": true }))
+        .expect("enable ptr");
+    mgr.on_action(id, "toggle_persist", json!({ "checked": true }))
+        .expect("enable persist");
+    bridge.clear_calls();
+    mgr.on_action(id, "confirm_input_capture", json!({ "request_id": "ic-1" }))
+        .expect("confirm input capture");
+    assert!(
+        bridge.lock_state().calls.iter().any(|(d, m, p)| {
+            *d == ServiceDomain::Portal
+                && m == "confirm"
+                && p == &json!(["ic-1", ["{\"capabilities\":2}"], true])
+        }),
+        "expected input-capture confirm with capabilities=2; calls={:?}",
+        bridge.lock_state().calls
+    );
+}

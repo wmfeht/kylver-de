@@ -35,6 +35,7 @@ fn sample_request(id: &str, multiple: bool, allow_persist: bool) -> PortalPicker
         wallpaper: None,
         shortcuts: None,
         remote_desktop: None,
+        input_capture: None,
     }
 }
 
@@ -355,6 +356,7 @@ fn enrich_portal_picker_snapshot_prefers_dynamic_window_icon_and_falls_back_to_d
             wallpaper: None,
             shortcuts: None,
             remote_desktop: None,
+            input_capture: None,
             candidates: vec![
                 sample_candidate("mon:DP-1", PortalSourceKind::Monitor, "DP-1"),
                 PortalCandidate {
@@ -590,5 +592,44 @@ fn remote_desktop_payload_validation_and_subset_enforcement() {
             r#"["{\"device_types\":3,\"selected_ids\":[\"monitor:DP-1\"]}"]"#.to_owned(),
             true
         )
+    );
+}
+
+#[test]
+fn input_capture_payload_validation_and_subset_enforcement() {
+    assert!(
+        parse_input_capture_payload(
+            "ic-bad-1".to_owned(),
+            "com.deskflow.Deskflow".to_owned(),
+            r#"{"capabilities":0,"allow_persist":false}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_input_capture_payload(
+            "ic-bad-2".to_owned(),
+            "com.deskflow.Deskflow".to_owned(),
+            r#"{"capabilities":8,"allow_persist":false}"#,
+        )
+        .is_err()
+    );
+
+    let req = parse_input_capture_payload(
+        "ic-ok-1".to_owned(),
+        "com.deskflow.Deskflow".to_owned(),
+        r#"{"capabilities":3,"allow_persist":true}"#,
+    )
+    .expect("valid input capture request");
+    assert_eq!(req.mode, PortalPickerMode::InputCapture);
+    assert_eq!(req.input_capture.as_ref().map(|s| s.capabilities), Some(3));
+
+    let svc = PortalPickerService::offline();
+    let mut rx = svc.enqueue_test_request(req);
+    assert!(!svc.confirm("ic-ok-1", vec![r#"{"capabilities":0}"#.to_owned()], true));
+    assert!(!svc.confirm("ic-ok-1", vec![r#"{"capabilities":4}"#.to_owned()], true));
+    assert!(svc.confirm("ic-ok-1", vec![r#"{"capabilities":2}"#.to_owned()], true));
+    assert_eq!(
+        rx.try_recv().expect("reply").expect("ok"),
+        (true, r#"["{\"capabilities\":2}"]"#.to_owned(), true)
     );
 }

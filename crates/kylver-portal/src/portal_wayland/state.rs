@@ -14,6 +14,10 @@ use kylver_protocol::wayland::{
         },
         kylver_portal_hotkey_session_v1::{self, KylverPortalHotkeySessionV1},
         kylver_portal_inhibit_v1::KylverPortalInhibitV1,
+        kylver_portal_input_capture_v1::{
+            self, Axis as CaptureAxis, ButtonState as CaptureButtonState,
+            KeyState as CaptureKeyState, KylverPortalInputCaptureV1,
+        },
         kylver_portal_session_monitor_v1::{self, KylverPortalSessionMonitorV1},
         kylver_portal_wallpaper_request_v1::{self, KylverPortalWallpaperRequestV1},
         zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
@@ -37,7 +41,8 @@ use wayland_client::{
 };
 
 use super::{
-    PortalHotkeyEvent, PortalSessionMonitorEvent, PortalWallpaperApplyError, SharedStatus,
+    PortalCaptureZone, PortalHotkeyEvent, PortalInputCaptureBridgeError, PortalInputCaptureEvent,
+    PortalPointerBarrier, PortalSessionMonitorEvent, PortalWallpaperApplyError, SharedStatus,
     VirtualInputCommand, VirtualPointerAxis, VirtualPointerAxisSource,
 };
 
@@ -69,12 +74,19 @@ pub(super) struct DesiredVirtualInput {
     pub(super) keymap_xkb: Arc<[u8]>,
 }
 
+pub(super) struct DesiredInputCaptureSession {
+    pub(super) app_id: String,
+    pub(super) capabilities: u32,
+    pub(super) event_tx: mpsc::UnboundedSender<PortalInputCaptureEvent>,
+}
+
 #[derive(Default)]
 pub(super) struct DesiredState {
     pub(super) inhibits: BTreeMap<u64, DesiredInhibit>,
     pub(super) monitors: BTreeMap<u64, DesiredMonitor>,
     pub(super) hotkey_sessions: BTreeMap<u64, DesiredHotkeySession>,
     pub(super) virtual_inputs: BTreeMap<u64, DesiredVirtualInput>,
+    pub(super) input_captures: BTreeMap<u64, DesiredInputCaptureSession>,
 }
 
 #[derive(Default)]
@@ -113,7 +125,7 @@ impl PortalWaylandGlobals {
         let mut changes = GlobalChanges::default();
         match interface {
             "kylver_portal_bridge_manager_v1" if self.bridge_manager.is_none() => {
-                let bound_version = version.min(3);
+                let bound_version = version.min(4);
                 self.bridge_manager = Some(registry.bind(name, bound_version, qh, ()));
                 self.bridge_manager_version = bound_version;
                 self.bridge_manager_global_name = Some(name);
@@ -206,6 +218,19 @@ pub(super) struct LiveVirtualInput {
     keyboard: Option<ZwpVirtualKeyboardV1>,
 }
 
+type PendingBarrierCommit = (
+    Vec<u32>,
+    oneshot::Sender<Result<Vec<u32>, PortalInputCaptureBridgeError>>,
+);
+
+pub(super) struct LiveInputCapture {
+    proxy: KylverPortalInputCaptureV1,
+    event_tx: mpsc::UnboundedSender<PortalInputCaptureEvent>,
+    pending_zones: Vec<PortalCaptureZone>,
+    pending_zone_set: u32,
+    pending_commits: HashMap<u32, PendingBarrierCommit>,
+}
+
 pub(super) struct ConnectionState {
     pub(super) globals: PortalWaylandGlobals,
     pub(super) live_inhibits: HashMap<u64, KylverPortalInhibitV1>,
@@ -215,6 +240,7 @@ pub(super) struct ConnectionState {
     pub(super) live_hotkey_sessions: HashMap<u64, KylverPortalHotkeySessionV1>,
     pub(super) hotkey_senders: HashMap<u64, mpsc::UnboundedSender<PortalHotkeyEvent>>,
     pub(super) live_virtual_inputs: HashMap<u64, LiveVirtualInput>,
+    pub(super) live_input_captures: HashMap<u64, LiveInputCapture>,
     pub(super) status: Arc<SharedStatus>,
     pub(super) manager_appeared: bool,
     pub(super) manager_removed: bool,
@@ -234,6 +260,7 @@ impl ConnectionState {
             live_hotkey_sessions: HashMap::new(),
             hotkey_senders: HashMap::new(),
             live_virtual_inputs: HashMap::new(),
+            live_input_captures: HashMap::new(),
             status,
             manager_appeared: false,
             manager_removed: false,
@@ -267,6 +294,15 @@ impl ConnectionState {
             for (&id, entry) in &desired.hotkey_sessions {
                 if !self.live_hotkey_sessions.contains_key(&id) {
                     self.create_hotkey_session_with(&manager, id, entry, qh);
+                    dirty = true;
+                }
+            }
+        }
+        if self.globals.bridge_manager_version >= 4 {
+            // Re-create handles to re-sync zones, intentionally never re-enabling capture.
+            for (&id, entry) in &desired.input_captures {
+                if !self.live_input_captures.contains_key(&id) {
+                    self.create_input_capture_with(&manager, id, entry, qh);
                     dirty = true;
                 }
             }
@@ -510,6 +546,119 @@ impl ConnectionState {
         false
     }
 
+    pub(super) fn create_input_capture_session(
+        &mut self,
+        id: u64,
+        entry: &DesiredInputCaptureSession,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        let Some(manager) = self.globals.bridge_manager.clone() else {
+            return false;
+        };
+        if self.globals.bridge_manager_version < 4 {
+            warn!(
+                id,
+                version = self.globals.bridge_manager_version,
+                "compositor portal bridge does not support create_input_capture_session (requires v4)"
+            );
+            return false;
+        }
+        self.remove_input_capture_session(id);
+        self.create_input_capture_with(&manager, id, entry, qh);
+        true
+    }
+
+    fn create_input_capture_with(
+        &mut self,
+        manager: &KylverPortalBridgeManagerV1,
+        id: u64,
+        entry: &DesiredInputCaptureSession,
+        qh: &QueueHandle<Self>,
+    ) {
+        let proxy =
+            manager.create_input_capture_session(entry.app_id.clone(), entry.capabilities, qh, id);
+        self.live_input_captures.insert(
+            id,
+            LiveInputCapture {
+                proxy,
+                event_tx: entry.event_tx.clone(),
+                pending_zones: Vec::new(),
+                pending_zone_set: 0,
+                pending_commits: HashMap::new(),
+            },
+        );
+    }
+
+    pub(super) fn commit_input_capture_barriers(
+        &mut self,
+        session_id: u64,
+        commit_id: u32,
+        zone_set: u32,
+        barriers: Vec<PortalPointerBarrier>,
+        reply_tx: oneshot::Sender<Result<Vec<u32>, PortalInputCaptureBridgeError>>,
+    ) -> bool {
+        let Some(live) = self.live_input_captures.get_mut(&session_id) else {
+            let _ = reply_tx.send(Err(PortalInputCaptureBridgeError::Unavailable(
+                "input capture bridge session is not connected".to_owned(),
+            )));
+            return false;
+        };
+        live.proxy.clear_pending_barriers();
+        for b in &barriers {
+            live.proxy.add_barrier(b.id, b.x1, b.y1, b.x2, b.y2);
+        }
+        live.proxy.commit_barriers(zone_set, commit_id);
+        live.pending_commits
+            .insert(commit_id, (Vec::new(), reply_tx));
+        true
+    }
+
+    pub(super) fn enable_input_capture(&self, id: u64) -> bool {
+        let Some(live) = self.live_input_captures.get(&id) else {
+            return false;
+        };
+        live.proxy.enable();
+        true
+    }
+
+    pub(super) fn disable_input_capture(&self, id: u64) -> bool {
+        let Some(live) = self.live_input_captures.get(&id) else {
+            return false;
+        };
+        live.proxy.disable();
+        true
+    }
+
+    pub(super) fn release_input_capture(
+        &self,
+        id: u64,
+        activation_id: u32,
+        cursor_pos: Option<(f64, f64)>,
+    ) -> bool {
+        let Some(live) = self.live_input_captures.get(&id) else {
+            return false;
+        };
+        let (has_pos, x, y) = match cursor_pos {
+            Some((cx, cy)) if cx.is_finite() && cy.is_finite() => (1, cx, cy),
+            _ => (0, 0.0, 0.0),
+        };
+        live.proxy.release(activation_id, has_pos, x, y);
+        true
+    }
+
+    pub(super) fn remove_input_capture_session(&mut self, id: u64) -> bool {
+        if let Some(mut live) = self.live_input_captures.remove(&id) {
+            for (_, (_, reply_tx)) in live.pending_commits.drain() {
+                let _ = reply_tx.send(Err(PortalInputCaptureBridgeError::Unavailable(
+                    "input capture session closed".to_owned(),
+                )));
+            }
+            live.proxy.destroy();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn ensure_virtual_input_devices(
         &mut self,
         id: u64,
@@ -611,6 +760,15 @@ impl ConnectionState {
                     "compositor portal bridge disconnected before wallpaper request finished"
                         .to_owned(),
                 )));
+        }
+        for (_, mut live) in self.live_input_captures.drain() {
+            for (_, (_, reply_tx)) in live.pending_commits.drain() {
+                let _ = reply_tx.send(Err(PortalInputCaptureBridgeError::Unavailable(
+                    "compositor portal bridge disconnected".to_owned(),
+                )));
+            }
+            let _ = live.event_tx.send(PortalInputCaptureEvent::Disabled);
+            live.proxy.destroy();
         }
         self.monitor_senders.clear();
         self.hotkey_senders.clear();
@@ -956,6 +1114,169 @@ impl Dispatch<KylverPortalHotkeySessionV1, u64> for ConnectionState {
         };
         let _ = tx.send(mapped);
     }
+}
+
+impl Dispatch<KylverPortalInputCaptureV1, u64> for ConnectionState {
+    fn event(
+        state: &mut Self,
+        _proxy: &KylverPortalInputCaptureV1,
+        event: kylver_portal_input_capture_v1::Event,
+        session_id: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(live) = state.live_input_captures.get_mut(session_id) else {
+            return;
+        };
+        match event {
+            kylver_portal_input_capture_v1::Event::Zone {
+                zone_set,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if live.pending_zone_set != zone_set {
+                    live.pending_zones.clear();
+                    live.pending_zone_set = zone_set;
+                }
+                live.pending_zones.push(PortalCaptureZone {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+            kylver_portal_input_capture_v1::Event::ZonesChanged { zone_set } => {
+                let zones = if live.pending_zone_set == zone_set {
+                    std::mem::take(&mut live.pending_zones)
+                } else {
+                    live.pending_zones.clear();
+                    Vec::new()
+                };
+                live.pending_zone_set = 0;
+                let _ = live
+                    .event_tx
+                    .send(PortalInputCaptureEvent::ZonesChanged { zone_set, zones });
+            }
+            kylver_portal_input_capture_v1::Event::BarrierFailed {
+                commit_id,
+                barrier_id,
+            } => {
+                if let Some((failed, _)) = live.pending_commits.get_mut(&commit_id) {
+                    failed.push(barrier_id);
+                }
+            }
+            kylver_portal_input_capture_v1::Event::BarriersCommitted { commit_id } => {
+                if let Some((failed, reply_tx)) = live.pending_commits.remove(&commit_id) {
+                    let _ = reply_tx.send(Ok(failed));
+                }
+            }
+            other => forward_input_capture_event(&live.event_tx, other),
+        }
+    }
+}
+
+fn map_capture_axis(axis: WEnum<CaptureAxis>) -> Option<VirtualPointerAxis> {
+    match axis {
+        WEnum::Value(CaptureAxis::Vertical) => Some(VirtualPointerAxis::Vertical),
+        WEnum::Value(CaptureAxis::Horizontal) => Some(VirtualPointerAxis::Horizontal),
+        _ => None,
+    }
+}
+
+fn forward_input_capture_event(
+    tx: &mpsc::UnboundedSender<PortalInputCaptureEvent>,
+    event: kylver_portal_input_capture_v1::Event,
+) {
+    let mapped = match event {
+        kylver_portal_input_capture_v1::Event::Activated {
+            activation_id,
+            barrier_id,
+            x,
+            y,
+        } => PortalInputCaptureEvent::Activated {
+            activation_id,
+            barrier_id,
+            x,
+            y,
+        },
+        kylver_portal_input_capture_v1::Event::Deactivated { activation_id } => {
+            PortalInputCaptureEvent::Deactivated { activation_id }
+        }
+        kylver_portal_input_capture_v1::Event::Disabled => PortalInputCaptureEvent::Disabled,
+        kylver_portal_input_capture_v1::Event::PointerMotion { time_ms, dx, dy } => {
+            PortalInputCaptureEvent::PointerMotion { time_ms, dx, dy }
+        }
+        kylver_portal_input_capture_v1::Event::PointerButton {
+            time_ms,
+            button,
+            state,
+        } => {
+            let pressed = matches!(state, WEnum::Value(CaptureButtonState::Pressed));
+            PortalInputCaptureEvent::PointerButton {
+                time_ms,
+                button,
+                pressed,
+            }
+        }
+        kylver_portal_input_capture_v1::Event::PointerAxis {
+            time_ms,
+            axis,
+            value,
+        } => {
+            let Some(axis) = map_capture_axis(axis) else {
+                return;
+            };
+            PortalInputCaptureEvent::PointerAxis {
+                time_ms,
+                axis,
+                value,
+            }
+        }
+        kylver_portal_input_capture_v1::Event::PointerAxisDiscrete {
+            time_ms,
+            axis,
+            value120,
+        } => {
+            let Some(axis) = map_capture_axis(axis) else {
+                return;
+            };
+            PortalInputCaptureEvent::PointerAxisDiscrete {
+                time_ms,
+                axis,
+                value120,
+            }
+        }
+        kylver_portal_input_capture_v1::Event::PointerFrame => {
+            PortalInputCaptureEvent::PointerFrame
+        }
+        kylver_portal_input_capture_v1::Event::KeyboardKey {
+            time_ms,
+            key,
+            state,
+        } => {
+            let pressed = matches!(state, WEnum::Value(CaptureKeyState::Pressed));
+            PortalInputCaptureEvent::KeyboardKey {
+                time_ms,
+                evdev_key: key,
+                pressed,
+            }
+        }
+        kylver_portal_input_capture_v1::Event::KeyboardModifiers {
+            depressed,
+            latched,
+            locked,
+            group,
+        } => PortalInputCaptureEvent::KeyboardModifiers {
+            depressed,
+            latched,
+            locked,
+            group,
+        },
+        _ => return,
+    };
+    let _ = tx.send(mapped);
 }
 
 delegate_noop!(ConnectionState: ignore KylverPortalBridgeManagerV1);

@@ -186,6 +186,7 @@ fn check_portal_confirmation(bridge: &RealHostBridge, hub: &ServiceHub) {
         wallpaper: None,
         shortcuts: None,
         remote_desktop: None,
+        input_capture: None,
         candidates: vec![
             PortalCandidate {
                 id: "mon:DP-1".to_owned(),
@@ -253,6 +254,7 @@ fn check_portal_cancel(bridge: &RealHostBridge, hub: &ServiceHub) {
         wallpaper: None,
         shortcuts: None,
         remote_desktop: None,
+        input_capture: None,
         candidates: vec![],
     };
     let mut rx2 = hub.portal_picker().enqueue_test_request(req2);

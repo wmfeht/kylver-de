@@ -106,6 +106,21 @@ pub enum RemoteDesktopPickerDecision {
     Cancelled,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputCapturePickerOptions {
+    pub capabilities: u32,
+    pub allow_persist: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputCapturePickerDecision {
+    Accepted {
+        granted_capabilities: u32,
+        persist: bool,
+    },
+    Cancelled,
+}
+
 #[derive(Debug, Error)]
 pub enum PickerError {
     #[error("portal picker JSON error: {0}")]
@@ -310,6 +325,19 @@ pub trait PortalPickerTransport: Send + Sync {
             ))
         })
     }
+
+    fn pick_input_capture<'a>(
+        &'a self,
+        _request_id: &'a str,
+        _app_id: &'a str,
+        _options_json: &'a str,
+    ) -> PickerFuture<'a, (bool, u32, bool)> {
+        Box::pin(async {
+            Err(PickerError::Unavailable(
+                "PickInputCapture is not supported by this picker transport".to_owned(),
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -397,6 +425,22 @@ impl PortalPickerTransport for DbusPickerClient {
                     "PickRemoteDesktop",
                     &(request_id, app_id, options_json, candidates_json),
                 )
+                .await
+                .map_err(classify_picker_dbus_error)?;
+            Ok(reply)
+        })
+    }
+
+    fn pick_input_capture<'a>(
+        &'a self,
+        request_id: &'a str,
+        app_id: &'a str,
+        options_json: &'a str,
+    ) -> PickerFuture<'a, (bool, u32, bool)> {
+        Box::pin(async move {
+            let proxy = self.build_proxy().await?;
+            let reply: (bool, u32, bool) = proxy
+                .call("PickInputCapture", &(request_id, app_id, options_json))
                 .await
                 .map_err(classify_picker_dbus_error)?;
             Ok(reply)
@@ -543,6 +587,59 @@ pub async fn run_remote_desktop_picker_dialog(
                 options,
                 candidates,
             )
+        }
+    }
+}
+
+pub fn validate_input_capture_response(
+    accepted: bool,
+    granted_capabilities: u32,
+    persist: bool,
+    options: &InputCapturePickerOptions,
+) -> Result<InputCapturePickerDecision, PickerError> {
+    if !accepted {
+        return Ok(InputCapturePickerDecision::Cancelled);
+    }
+    if granted_capabilities == 0 || (granted_capabilities & !options.capabilities) != 0 {
+        return Err(PickerError::InvalidSelection(format!(
+            "picker returned invalid input capture capabilities {granted_capabilities} (requested {})",
+            options.capabilities
+        )));
+    }
+    Ok(InputCapturePickerDecision::Accepted {
+        granted_capabilities,
+        persist: persist && options.allow_persist,
+    })
+}
+
+pub async fn run_input_capture_picker_dialog(
+    transport: &dyn PortalPickerTransport,
+    request_id: &str,
+    app_id: &str,
+    options: &InputCapturePickerOptions,
+    cancel_token: &RequestCancelToken,
+) -> Result<InputCapturePickerDecision, PickerError> {
+    if cancel_token.is_cancelled() {
+        return Ok(InputCapturePickerDecision::Cancelled);
+    }
+    let options_json = serde_json::to_string(options)?;
+    let pick_fut = transport.pick_input_capture(request_id, app_id, &options_json);
+
+    tokio::select! {
+        biased;
+        () = cancel_token.cancelled() => {
+            if let Err(err) = transport.cancel_pick(request_id).await {
+                warn!(
+                    request_id,
+                    error = %err,
+                    "failed to send CancelPick after input capture Request.Close()"
+                );
+            }
+            Ok(InputCapturePickerDecision::Cancelled)
+        }
+        result = pick_fut => {
+            let (accepted, granted_capabilities, persist) = result?;
+            validate_input_capture_response(accepted, granted_capabilities, persist, options)
         }
     }
 }
