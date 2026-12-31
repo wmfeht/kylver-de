@@ -23,12 +23,61 @@ pub const ICON_APP_ID: &str = "tear-icon-app";
 pub enum IconProbeKind {
     ImmutableSetName,
     ImmutableAddBuffer,
+    ImmutableEmptyIconSetName,
     InvalidNonSquareBuffer,
     InvalidNonShmBuffer,
     InvalidFormat,
     InvalidScale,
+    InvalidScaleNegative,
+    InvalidScaleTooLarge,
+    InvalidOversized513,
+    InvalidTooManyBuffers,
+    InvalidTotalBytesExceeded,
     NoBufferOnPrematureDestroy,
+    NoBufferAfterSetIcon,
+    NoBufferDuplicateSameBufRefcount,
+    NoBufferReplaceOneOfTwoScales,
     ReplaceSameSizeAllowsOldDestroy,
+    ReplaceBothScalesAllowsOldDestroy,
+    NoBufferSharedAcrossTwoIcons,
+    DestroyImmutableIconBeforeBufferAndCommit,
+    ManagerDestroyLeavesLiveIcon,
+    SharedIconTwoToplevels,
+    SandboxVisibilityAndIcon,
+    ClientDisconnectCleanup,
+    ClientDisconnectWithActiveIcon,
+    TruncatedShmPool,
+}
+
+impl IconProbeKind {
+    pub const ALL: [Self; 26] = [
+        Self::ImmutableSetName,
+        Self::ImmutableAddBuffer,
+        Self::ImmutableEmptyIconSetName,
+        Self::InvalidNonSquareBuffer,
+        Self::InvalidNonShmBuffer,
+        Self::InvalidFormat,
+        Self::InvalidScale,
+        Self::InvalidScaleNegative,
+        Self::InvalidScaleTooLarge,
+        Self::InvalidOversized513,
+        Self::InvalidTooManyBuffers,
+        Self::InvalidTotalBytesExceeded,
+        Self::NoBufferOnPrematureDestroy,
+        Self::NoBufferAfterSetIcon,
+        Self::NoBufferDuplicateSameBufRefcount,
+        Self::NoBufferReplaceOneOfTwoScales,
+        Self::ReplaceSameSizeAllowsOldDestroy,
+        Self::ReplaceBothScalesAllowsOldDestroy,
+        Self::NoBufferSharedAcrossTwoIcons,
+        Self::DestroyImmutableIconBeforeBufferAndCommit,
+        Self::ManagerDestroyLeavesLiveIcon,
+        Self::SharedIconTwoToplevels,
+        Self::SandboxVisibilityAndIcon,
+        Self::ClientDisconnectCleanup,
+        Self::ClientDisconnectWithActiveIcon,
+        Self::TruncatedShmPool,
+    ];
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,9 +85,16 @@ pub enum ToplevelIconAction {
     SetNamed {
         name: NamePreset,
     },
+    SetNameOverride {
+        first: NamePreset,
+        second: NamePreset,
+    },
     SetBuffer {
         buffer: BufferPreset,
     },
+    SetMultiBuffer,
+    SetPaddedBuffer,
+    SetAndZeroMemfd,
     SetBoth {
         name: NamePreset,
         buffer: BufferPreset,
@@ -47,8 +103,11 @@ pub enum ToplevelIconAction {
     Clear,
     Commit,
     DestroyIconAndBuffers,
+    UnmapAndRemap,
+    DestroySurfaceOnly,
     DestroyToplevel,
     EnsureToplevel,
+    SetBeforeMap,
     Probe {
         kind: IconProbeKind,
     },
@@ -170,7 +229,7 @@ impl Test for ToplevelIconTest {
         TestInfo {
             id: "wayland-toplevel-icon".to_owned(),
             description: Some(
-                "xdg-toplevel-icon-v1 preferred sizes, double-buffered set_icon/commit, pixel buffer copying & cleanup, name sanitization, and protocol error probes"
+                "xdg-toplevel-icon-v1 preferred sizes, double-buffered set_icon/commit, pixel decoding & buffer refcounting, name sanitization, sandbox visibility, disconnect cleanup, and protocol error probes"
                     .to_owned(),
             ),
             max_steps: Some(40),
@@ -201,13 +260,31 @@ impl Test for ToplevelIconTest {
         let mut out = Vec::new();
         if !has_tl {
             out.push(Choice::exact(ToplevelIconAction::EnsureToplevel).weight(8));
+            out.push(Choice::exact(ToplevelIconAction::SetBeforeMap).weight(4));
         } else {
             for name in NamePreset::ALL {
                 out.push(Choice::exact(ToplevelIconAction::SetNamed { name }).weight(2));
             }
+            out.push(
+                Choice::exact(ToplevelIconAction::SetNameOverride {
+                    first: NamePreset::Valid,
+                    second: NamePreset::Trimmed,
+                })
+                .weight(2),
+            );
+            out.push(
+                Choice::exact(ToplevelIconAction::SetNameOverride {
+                    first: NamePreset::Valid,
+                    second: NamePreset::Traversal,
+                })
+                .weight(2),
+            );
             for buffer in BufferPreset::ALL {
                 out.push(Choice::exact(ToplevelIconAction::SetBuffer { buffer }).weight(2));
             }
+            out.push(Choice::exact(ToplevelIconAction::SetMultiBuffer).weight(3));
+            out.push(Choice::exact(ToplevelIconAction::SetPaddedBuffer).weight(2));
+            out.push(Choice::exact(ToplevelIconAction::SetAndZeroMemfd).weight(2));
             out.push(
                 Choice::exact(ToplevelIconAction::SetBoth {
                     name: NamePreset::Valid,
@@ -215,24 +292,24 @@ impl Test for ToplevelIconTest {
                 })
                 .weight(2),
             );
+            out.push(
+                Choice::exact(ToplevelIconAction::SetBoth {
+                    name: NamePreset::Traversal,
+                    buffer: BufferPreset::AbgrPremul32,
+                })
+                .weight(2),
+            );
             out.push(Choice::exact(ToplevelIconAction::SetEmpty).weight(2));
             out.push(Choice::exact(ToplevelIconAction::Clear).weight(3));
-            out.push(Choice::exact(ToplevelIconAction::Commit).weight(6));
+            out.push(Choice::exact(ToplevelIconAction::Commit).weight(8));
+            out.push(Choice::exact(ToplevelIconAction::UnmapAndRemap).weight(2));
             if has_icon_obj {
                 out.push(Choice::exact(ToplevelIconAction::DestroyIconAndBuffers).weight(3));
             }
+            out.push(Choice::exact(ToplevelIconAction::DestroySurfaceOnly));
             out.push(Choice::exact(ToplevelIconAction::DestroyToplevel));
         }
-        for kind in [
-            IconProbeKind::ImmutableSetName,
-            IconProbeKind::ImmutableAddBuffer,
-            IconProbeKind::InvalidNonSquareBuffer,
-            IconProbeKind::InvalidNonShmBuffer,
-            IconProbeKind::InvalidFormat,
-            IconProbeKind::InvalidScale,
-            IconProbeKind::NoBufferOnPrematureDestroy,
-            IconProbeKind::ReplaceSameSizeAllowsOldDestroy,
-        ] {
+        for kind in IconProbeKind::ALL {
             out.push(Choice::exact(ToplevelIconAction::Probe { kind }));
         }
         out

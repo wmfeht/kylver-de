@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-use std::fs::File;
+use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use kylver_compositor::toplevel_icon::PREFERRED_ICON_SIZES;
@@ -8,7 +9,7 @@ use tear_host::Failure;
 
 use super::{ICON_APP_ID, ToplevelIconApp};
 
-fn decode_png_rgba(path: &Path) -> Result<(u32, u32, [u8; 4]), Failure> {
+pub fn decode_png_rgba(path: &Path) -> Result<(u32, u32, [u8; 4]), Failure> {
     let file = File::open(path)
         .map_err(|e| Failure::assert("open-icon-png", format!("failed opening {path:?}: {e}")))?;
     let decoder = png::Decoder::new(std::io::BufReader::new(file));
@@ -29,6 +30,34 @@ fn decode_png_rgba(path: &Path) -> Result<(u32, u32, [u8; 4]), Failure> {
         ));
     }
     Ok((info.width, info.height, [buf[0], buf[1], buf[2], buf[3]]))
+}
+
+fn check_cache_permissions(path: &Path) -> Result<(), Failure> {
+    let file_mode = fs::metadata(path)
+        .map_err(|e| Failure::assert("png-meta", format!("stat {path:?}: {e}")))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if file_mode != 0o600 {
+        return Err(Failure::assert(
+            "png-mode",
+            format!("expected cached PNG mode 0600, got {file_mode:o} on {path:?}"),
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        let dir_mode = fs::metadata(parent)
+            .map_err(|e| Failure::assert("dir-meta", format!("stat {parent:?}: {e}")))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if dir_mode != 0o700 {
+            return Err(Failure::assert(
+                "dir-mode",
+                format!("expected icon cache dir mode 0700, got {dir_mode:o} on {parent:?}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub fn check_invariants(app: &mut ToplevelIconApp) -> Result<(), Failure> {
@@ -98,6 +127,7 @@ pub fn check_invariants(app: &mut ToplevelIconApp) -> Result<(), Failure> {
                 ));
             };
             let path = Path::new(&path_str);
+            check_cache_permissions(path)?;
             let (w, h, rgba) = decode_png_rgba(path)?;
             if (w, h) != (expected_dim, expected_dim) || rgba != expected_rgba {
                 return Err(Failure::assert(
