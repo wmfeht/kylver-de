@@ -12,6 +12,8 @@ const _: &[u8] = include_bytes!("../../../protocols/xx-hotkey-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/wlr-virtual-pointer-unstable-v1.xml");
 #[cfg(any(feature = "client", feature = "server"))]
 const _: &[u8] = include_bytes!("../../../protocols/virtual-keyboard-unstable-v1.xml");
+#[cfg(any(feature = "client", feature = "server"))]
+const _: &[u8] = include_bytes!("../../../protocols/xdg-session-management-v1.xml");
 #[cfg(feature = "server")]
 const _: &[u8] = include_bytes!("../../../protocols/frog-color-management-v1.xml");
 
@@ -124,6 +126,23 @@ pub mod client {
     pub use self::virtual_keyboard_bindings::{
         zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
     };
+
+    mod xdg_session_management_bindings {
+        use wayland_client;
+        use wayland_protocols::xdg::shell::client::*;
+
+        pub mod __interfaces {
+            use wayland_protocols::xdg::shell::client::__interfaces::*;
+            wayland_scanner::generate_interfaces!("../../protocols/xdg-session-management-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!("../../protocols/xdg-session-management-v1.xml");
+    }
+
+    pub use self::xdg_session_management_bindings::{
+        xdg_session_manager_v1, xdg_session_v1, xdg_toplevel_session_v1,
+    };
 }
 
 #[cfg(feature = "server")]
@@ -222,6 +241,23 @@ pub mod server {
 
     pub use self::virtual_keyboard_bindings::{
         zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
+    };
+
+    mod xdg_session_management_bindings {
+        use wayland_protocols::xdg::shell::server::*;
+        use wayland_server;
+
+        pub mod __interfaces {
+            use wayland_protocols::xdg::shell::server::__interfaces::*;
+            wayland_scanner::generate_interfaces!("../../protocols/xdg-session-management-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_server_code!("../../protocols/xdg-session-management-v1.xml");
+    }
+
+    pub use self::xdg_session_management_bindings::{
+        xdg_session_manager_v1, xdg_session_v1, xdg_toplevel_session_v1,
     };
 }
 
@@ -1323,5 +1359,51 @@ mod tests {
         assert_eq!(vk.requests[2].name, "modifiers");
         assert_eq!(vk.requests[3].name, "destroy");
         assert_eq!(VirtualKeyboardError::NoKeymap as u32, 0);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn xdg_session_management_client_bindings_match_spec() {
+        use super::client::{
+            xdg_session_manager_v1::{Error as ManagerError, Reason, XdgSessionManagerV1},
+            xdg_session_v1::{Error as SessionError, XdgSessionV1},
+            xdg_toplevel_session_v1::XdgToplevelSessionV1,
+        };
+        use wayland_client::Proxy;
+
+        let mgr = XdgSessionManagerV1::interface();
+        assert_eq!(mgr.name, "xdg_session_manager_v1");
+        assert_eq!(mgr.version, 1);
+        assert_eq!(mgr.requests[0].name, "destroy");
+        assert_eq!(mgr.requests[1].name, "get_session");
+        assert_eq!(ManagerError::InUse as u32, 1);
+        assert_eq!(ManagerError::InvalidSessionId as u32, 2);
+        assert_eq!(ManagerError::InvalidReason as u32, 3);
+        assert_eq!(Reason::Launch as u32, 1);
+        assert_eq!(Reason::Recover as u32, 2);
+        assert_eq!(Reason::SessionRestore as u32, 3);
+
+        let sess = XdgSessionV1::interface();
+        assert_eq!(sess.name, "xdg_session_v1");
+        assert_eq!(sess.version, 1);
+        assert_eq!(sess.requests[0].name, "destroy");
+        assert_eq!(sess.requests[1].name, "remove");
+        assert_eq!(sess.requests[2].name, "add_toplevel");
+        assert_eq!(sess.requests[3].name, "restore_toplevel");
+        assert_eq!(sess.requests[4].name, "remove_toplevel");
+        assert_eq!(sess.events[0].name, "created");
+        assert_eq!(sess.events[1].name, "restored");
+        assert_eq!(sess.events[2].name, "replaced");
+        assert_eq!(SessionError::NameInUse as u32, 1);
+        assert_eq!(SessionError::AlreadyMapped as u32, 2);
+        assert_eq!(SessionError::InvalidName as u32, 3);
+        assert_eq!(SessionError::AlreadyAdded as u32, 4);
+
+        let tl = XdgToplevelSessionV1::interface();
+        assert_eq!(tl.name, "xdg_toplevel_session_v1");
+        assert_eq!(tl.version, 1);
+        assert_eq!(tl.requests[0].name, "destroy");
+        assert_eq!(tl.requests[1].name, "rename");
+        assert_eq!(tl.events[0].name, "restored");
     }
 }

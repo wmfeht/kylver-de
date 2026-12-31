@@ -276,6 +276,7 @@ impl XdgShellHandler for KylverState {
         self.xdg_dialog_surfaces.remove(&wl_id);
         self.unmapped_wayland_toplevels.remove(&wl_id);
         let _ = self.unmanage_wayland_toplevel(&wl_id, "xdg_toplevel destroyed");
+        self.on_session_toplevel_destroyed(&wl_id);
         if !self.rune_surfaces.prune_dead_surfaces().is_empty() {
             self.needs_redraw = true;
         }

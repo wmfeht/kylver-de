@@ -29,6 +29,8 @@ use crate::state::{ActiveGrab, CompositorState, StashSuspendState, WindowState};
 use self::ctx::ReduceCtx;
 use self::workspace_move::RelocateRequest;
 
+pub use self::floating::clamp_floating_rect_to_usable;
+
 #[must_use]
 pub fn reduce(state: &mut CompositorState, action: Action) -> Vec<Effect> {
     reduce_with_layout(state, action, None)

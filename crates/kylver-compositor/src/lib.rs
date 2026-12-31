@@ -42,6 +42,7 @@ pub mod rune_surface;
 pub mod security_context;
 pub mod session;
 pub mod session_lock;
+pub mod session_management;
 pub mod shell_protocol;
 pub mod shell_supervisor;
 pub mod signals;

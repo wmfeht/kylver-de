@@ -22,7 +22,7 @@ fn finite_or_clamp(val: f32, bounds: (f32, f32), fallback: f32) -> f32 {
     }
 }
 
-pub(crate) fn clamp_floating_rect_to_usable(rect: Rect, usable: Rect) -> Rect {
+pub fn clamp_floating_rect_to_usable(rect: Rect, usable: Rect) -> Rect {
     let uw = usable.width.max(1.0);
     let uh = usable.height.max(1.0);
     let w = finite_or_clamp(rect.width, (1.0, uw), uw);

@@ -1062,6 +1062,7 @@ pub(super) fn teardown_drm_session(mut bundle: DrmSessionBundle) {
     bundle.shell_supervisor.shutdown(Duration::from_secs(2));
     // 3. Revert unconfirmed HDR outputs, flush hdr.toml, release cursors, reset CTM/gamma/HDR.
     bundle.rt.state.shutdown_hdr_state();
+    bundle.rt.state.shutdown_session_state();
     for slot in bundle.rt.outputs.values_mut() {
         reset_slot_for_teardown(slot, &bundle.rt.gpus, bundle.rt.session_active);
     }

@@ -98,6 +98,7 @@ use crate::{
     rune_surface::RuneSurfaceState,
     security_context::{SecurityContextRegistry, can_view_privileged_desktop},
     session_lock::SessionLockRuntime,
+    session_management::SessionManagementState,
     shell_protocol::ShellProtocolState,
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
     stash::{OverviewConfig, StashConfig, StashSuspendManager, WorkspaceConfig},
@@ -160,6 +161,7 @@ state_parts! {
         xdg_system_bell_state: XdgSystemBellState,
         toplevel_icon: ToplevelIconState,
         toplevel_tag: ToplevelTagState,
+        session_management: SessionManagementState,
         foreign_toplevel_list: ForeignToplevelListState,
         shm_state: ShmState,
         dmabuf_state: DmabufState,
@@ -449,6 +451,13 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
         xdg_system_bell_state: XdgSystemBellState::new::<KylverState>(display_handle),
         toplevel_icon: ToplevelIconState::new(display_handle),
         toplevel_tag: ToplevelTagState::new(display_handle),
+        session_management: {
+            #[cfg(test)]
+            let store_dir = None;
+            #[cfg(not(test))]
+            let store_dir = crate::session_management::default_session_store_dir();
+            SessionManagementState::new(display_handle, store_dir)
+        },
         foreign_toplevel_list: ForeignToplevelListState::new_with_filter::<KylverState>(
             display_handle,
             |client| !client_is_sandboxed(client),

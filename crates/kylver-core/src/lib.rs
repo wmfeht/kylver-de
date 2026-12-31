@@ -106,7 +106,7 @@ pub use power::{
     LidUpdateOutcome, OutputPowerState, PowerOutputInput, PowerState, SuspendBarrierInput,
     SuspendBarrierPhase, UserInputOutcome, resolve_output_power,
 };
-pub use reducer::{reduce, reduce_with_layout};
+pub use reducer::{clamp_floating_rect_to_usable, reduce, reduce_with_layout};
 pub use session_lock::{
     DpmsMode, LidCloseAction, LidCloseOutcome, PowerButtonAction, SessionLockPhase,
     evaluate_lid_close_policy,

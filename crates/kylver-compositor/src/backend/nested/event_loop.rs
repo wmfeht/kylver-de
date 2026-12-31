@@ -96,6 +96,7 @@ impl NestedBackend {
             }
         }
         self.state.shutdown_hdr_state();
+        self.state.shutdown_session_state();
         Ok(())
     }
 

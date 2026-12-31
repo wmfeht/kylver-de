@@ -281,7 +281,7 @@ impl KylverState {
         }
     }
 
-    pub(super) fn configure_xdg_placement(&mut self, id: WindowId, force: bool) {
+    pub(crate) fn configure_xdg_placement(&mut self, id: WindowId, force: bool) {
         let Some(win) = self.core.prepare_placement_configure(id) else {
             return;
         };

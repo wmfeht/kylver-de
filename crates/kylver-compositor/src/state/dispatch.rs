@@ -47,6 +47,7 @@ struct DispatchContext {
     ending_resize_grab: Option<(WindowId, ContentResizeAnchor)>,
     clear_anchor: ClearResizeAnchor,
     removed_window_id: Option<WindowId>,
+    sync_session_windows: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +154,27 @@ fn action_needs_post_size_hints_sync(action: &Action) -> bool {
             | Action::FocusNext
             | Action::FocusPrev
             | Action::FocusDirection(_)
+    )
+}
+
+fn action_may_mutate_session_state(action: &Action) -> bool {
+    !matches!(
+        action,
+        Action::OverviewHoverItem(_)
+            | Action::OverviewHoverWindow(_)
+            | Action::OverviewRevealSelected(_)
+            | Action::OverviewPanCamera(_)
+            | Action::OverviewScrollY(_)
+            | Action::OverviewFilterAppend(_)
+            | Action::OverviewFilterPop
+            | Action::OverviewFilterPopWord
+            | Action::OverviewFilterClear
+            | Action::OverviewSetFilter(_)
+            | Action::OverviewToggleStashFilter
+            | Action::OverviewSetStashFilter(_)
+            | Action::WindowCommittedSize { .. }
+            | Action::SetWindowSizeHints { .. }
+            | Action::WindowMetadataChanged { .. }
     )
 }
 
@@ -545,6 +567,7 @@ impl KylverState {
                 Action::WindowRemoved { id } => Some(id),
                 _ => None,
             },
+            sync_session_windows: action_may_mutate_session_state(action),
         }
     }
 
@@ -918,6 +941,9 @@ impl KylverState {
         self.handle_post_dispatch_window_lifecycle(&ctx);
         self.enforce_modal_focus_redirect(&ctx);
         self.finalize_dispatch_overview_and_sync(&ctx);
+        if ctx.sync_session_windows {
+            self.sync_session_states_for_tracked_windows();
+        }
         if let Some(prev) = prev_fullscreen
             && prev
                 .into_iter()

@@ -107,6 +107,14 @@ impl KylverState {
         self.surface_to_window.get(&root.id()).copied()
     }
 
+    #[must_use]
+    pub(crate) fn is_pre_initial_commit_toplevel(&self, wl_id: &ObjectId) -> bool {
+        !self.surface_to_window.contains_key(wl_id)
+            && self.unmapped_wayland_toplevels.get(wl_id).is_some_and(|u| {
+                u.awaiting_initial_commit && !u.surface.is_initial_configure_sent()
+            })
+    }
+
     pub(crate) fn usable_rect_for_window(&self, win_id: WindowId) -> Rect {
         self.core
             .output_for_window(win_id)
@@ -438,8 +446,19 @@ impl KylverState {
         let signals = self.surface_dialog_signals(&surface, is_modal, raw_hints);
         let pre = self.capture_pre_add_workspace_snapshot();
         let initial_key = WorkspaceKey::new(self.core.focused_output(), pre.initial_workspace);
-        let (target_key, raw_parent) =
-            self.resolve_initial_wayland_target(&surface, id, &app_id, pre.initial_workspace);
+        let restored_session = self.take_pending_session_restore(&wl_id);
+        let (target_key, raw_parent) = if let Some(ref restored) = restored_session {
+            let parent = surface
+                .parent()
+                .and_then(|p| self.surface_to_window.get(&p.id()).copied())
+                .filter(|&pid| pid != id && self.core.window(pid).is_some());
+            (
+                self.resolve_session_restore_target(restored.reason, &restored.state),
+                parent,
+            )
+        } else {
+            self.resolve_initial_wayland_target(&surface, id, &app_id, pre.initial_workspace)
+        };
         let same_ws_parent =
             raw_parent.filter(|&pid| self.window_is_on_workspace_key(pid, target_key));
         let focus_check = ModalFocusCheck {
@@ -450,17 +469,51 @@ impl KylverState {
             was_focused_before_restore: false,
         };
         let should_focus = self.initial_wayland_should_focus(is_modal, &focus_check);
-        let (placement_decision, placement_source, placement_rule_id) =
-            self.resolve_surface_placement_with_source(&surface, target_key.output, is_modal, None);
+        let session_override = restored_session.as_ref().map(|restored| {
+            if restored.state.floating {
+                InitialPlacement::Float {
+                    centered: false,
+                    center_on_parent: false,
+                    initial_size: None,
+                }
+            } else {
+                InitialPlacement::Tiled
+            }
+        });
+        let (placement_decision, placement_source, placement_rule_id) = self
+            .resolve_surface_placement_with_source(
+                &surface,
+                target_key.output,
+                is_modal,
+                session_override,
+            );
         let managed = ManagedWindow::Wayland(surface);
-        let floating_rect = self.resolve_initial_floating_rect(
-            &managed,
-            target_key,
-            same_ws_parent,
-            placement_decision,
-            raw_hints,
-            should_focus,
-        );
+        let floating_rect = if let Some(ref restored) = restored_session {
+            if restored.state.floating {
+                self.clamped_restored_floating_rect(target_key, &restored.state)
+                    .or_else(|| {
+                        self.resolve_initial_floating_rect(
+                            &managed,
+                            target_key,
+                            same_ws_parent,
+                            placement_decision,
+                            raw_hints,
+                            should_focus,
+                        )
+                    })
+            } else {
+                None
+            }
+        } else {
+            self.resolve_initial_floating_rect(
+                &managed,
+                target_key,
+                same_ws_parent,
+                placement_decision,
+                raw_hints,
+                should_focus,
+            )
+        };
         let preserve_obstructing = should_preserve_obstructing(
             is_modal,
             floating_rect.is_some(),
@@ -470,7 +523,11 @@ impl KylverState {
         let size_hints =
             self.initial_wayland_size_hints(&managed, raw_hints, target_key, should_focus);
 
-        self.enter_surface_on_focused_output(&wl_surface);
+        if restored_session.is_some() {
+            self.sync_surface_to_output(&wl_surface, target_key.output);
+        } else {
+            self.enter_surface_on_focused_output(&wl_surface);
+        }
         self.windows.insert(id, managed);
         self.surface_to_window.insert(wl_id.clone(), id);
         self.sync_window_toplevel_icon(id, &wl_surface);
@@ -483,6 +540,13 @@ impl KylverState {
             workspace = target_key.index,
             "new xdg_toplevel"
         );
+        // Emit restored strictly before WindowAddedWithPlacement/mode actions can trigger configure.
+        if let Some(ref restored) = restored_session
+            && let Some(ref tl_session) = restored.toplevel_session
+            && tl_session.is_alive()
+        {
+            tl_session.restored();
+        }
         let placement_action = InitialWindowPlacement {
             output: target_key.output,
             workspace: target_key.index,
@@ -521,7 +585,18 @@ impl KylverState {
         self.finalize_registered_toplevel_modal_state(id, has_parent, is_modal, should_focus);
         self.reconcile_existing_children_of_parent(&wl_id);
 
-        self.apply_initial_wayland_state_requests(id, requested_maximized, requested_fullscreen);
+        if let Some(restored) = restored_session {
+            self.apply_restored_session_state(id, &restored.state);
+            self.bind_session_window(&wl_id, id);
+        } else {
+            self.apply_initial_wayland_state_requests(
+                id,
+                requested_maximized,
+                requested_fullscreen,
+            );
+            self.bind_session_window(&wl_id, id);
+            self.record_session_state_for_window(id);
+        }
         id
     }
 
@@ -583,6 +658,7 @@ impl KylverState {
         self.prune_touch_points_for_surface(wl_id);
         self.on_shortcuts_inhibit_surface_gone(wl_id);
         let id = self.surface_to_window.get(wl_id).copied()?;
+        self.on_session_window_unmanaged(id);
         if self.pointer.current_focus().is_some_and(|focus| {
             focus
                 .wl_surface()
