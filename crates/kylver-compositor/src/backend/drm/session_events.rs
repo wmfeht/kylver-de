@@ -539,6 +539,7 @@ struct VBlankPromotionResult {
     vblank_ts: std::time::Duration,
     vblank_seq: u64,
     has_hw_metadata: bool,
+    frame_interval: std::time::Duration,
     refresh: smithay::wayland::presentation::Refresh,
 }
 
@@ -655,6 +656,7 @@ fn promote_vblank_slot_frame(
         vblank_ts,
         vblank_seq,
         has_hw_metadata,
+        frame_interval,
         refresh: compute_presentation_refresh(frame_interval, slot.vrr.is_active()),
     }
 }
@@ -753,6 +755,16 @@ fn handle_drm_vblank(
         }
         record_vblank_contents(rt, &mut result);
         let overlay_dones = result.overlay_dones;
+        let fifo_barriers = result
+            .pending_feedbacks
+            .as_mut()
+            .map(PendingPresentationFeedbacks::take_fifo_barriers)
+            .unwrap_or_default();
+        let was_async_flip = result
+            .pending_feedbacks
+            .as_ref()
+            .is_some_and(PendingPresentationFeedbacks::was_async_flip);
+        let frame_interval = result.frame_interval;
         deliver_vblank_presentation_feedback(
             &rt.state,
             VBlankPromotionResult {
@@ -760,6 +772,11 @@ fn handle_drm_vblank(
                 ..result
             },
         );
+        if !fifo_barriers.is_empty() {
+            let dh = rt.display_handle.clone();
+            rt.state
+                .on_frame_presented_fifo(was_async_flip, frame_interval, fifo_barriers, &dh);
+        }
         send_visible_frame_callbacks_for_output(&rt.state, output_id, mirror_source);
         flush_overlay_frame_dones(&rt.state, overlay_dones);
         rt.wgpu_maintenance.mark_dirty();

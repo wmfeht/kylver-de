@@ -46,7 +46,8 @@ use smithay::{
         },
         wayland_server::{
             Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, WEnum, Weak,
-            backend::ClientId, protocol::wl_surface::WlSurface,
+            backend::{ClientId, ObjectId},
+            protocol::wl_surface::WlSurface,
         },
     },
     wayland::presentation::{PresentationFeedbackCallback, Refresh},
@@ -77,6 +78,7 @@ pub fn compose_presentation_flags(
 #[derive(Debug, Default)]
 pub struct PendingPresentationFeedbacks {
     callbacks: Vec<PresentationFeedbackCallback>,
+    fifo_barriers: Vec<(ObjectId, u64)>,
     was_direct_scanout: bool,
     was_async_flip: bool,
 }
@@ -86,9 +88,14 @@ impl PendingPresentationFeedbacks {
     pub const fn new(was_direct_scanout: bool, was_async_flip: bool) -> Self {
         Self {
             callbacks: Vec::new(),
+            fifo_barriers: Vec::new(),
             was_direct_scanout,
             was_async_flip,
         }
+    }
+
+    pub fn take_fifo_barriers(&mut self) -> Vec<(ObjectId, u64)> {
+        std::mem::take(&mut self.fifo_barriers)
     }
 
     #[must_use]

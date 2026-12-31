@@ -484,6 +484,8 @@ fn finalize_powered_off_slots(
         rt.state.shell.flush_frame_dones();
         rt.state.rune_surfaces.flush_frame_dones();
         signal_all_surface_explicit_sync_points(&rt.state);
+        let dh = rt.display_handle.clone();
+        rt.state.clear_all_fifo_barriers(&dh);
         rt.state.ack_headless_shell_frames();
     }
     sync_all_hw_cursors(rt);

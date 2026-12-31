@@ -388,9 +388,11 @@ impl NestedBackend {
             u32::try_from(self.state.last_output_refresh_mhz.max(1_000)).unwrap_or(60_000);
         let refresh = compute_presentation_refresh(mode_frame_interval(refresh_mhz), false);
         let mut confirmed_session_lock = false;
+        let mut presentation_feedbacks = presentation_feedbacks;
         if let Some(primary) = self.state.primary_output() {
             let output_id = primary.id;
             let wl_output = primary.wl_output.clone();
+            let fifo_barriers = presentation_feedbacks.take_fifo_barriers();
             presentation_feedbacks.deliver_with_flags(
                 &wl_output,
                 present_time,
@@ -406,6 +408,15 @@ impl NestedBackend {
                 },
                 frame_contents.clone(),
             );
+            if !fifo_barriers.is_empty() {
+                let dh = self.display.handle();
+                self.state.on_frame_presented_fifo(
+                    false,
+                    mode_frame_interval(refresh_mhz),
+                    fifo_barriers,
+                    &dh,
+                );
+            }
             let _ = self
                 .state
                 .record_nested_presentation(output_id, frame_contents);

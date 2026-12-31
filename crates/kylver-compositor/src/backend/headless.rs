@@ -455,6 +455,8 @@ fn register_frame_timer(event_loop: &EventLoop<'static, LoopData>) -> anyhow::Re
                     let _ = data.state.tick_animations();
                 }
                 data.state.send_frame_callbacks();
+                let dh = data.display.handle();
+                data.state.on_headless_vblank_tick(Instant::now(), &dh);
                 if data.state.core.is_locked() {
                     let _ = data.state.mark_all_outputs_locked_frame_presented();
                 }
@@ -511,6 +513,11 @@ impl HeadlessSetup {
         if let Some(stash_wait) = self.data.state.next_stash_freeze_deadline(now) {
             wait_timeout = wait_timeout.min(stash_wait);
         }
+        let clock_now =
+            crate::presentation::current_clock_duration(self.data.state.presentation_clock_id());
+        if let Some(pacing_wait) = self.data.state.next_frame_pacing_deadline(now, clock_now) {
+            wait_timeout = wait_timeout.min(pacing_wait);
+        }
         wait_timeout
     }
 
@@ -550,6 +557,8 @@ impl HeadlessSetup {
             let _ = data.state.poll_session_lock();
             register_pending_security_contexts(&self.event_loop.handle(), &mut data.state);
             let now = Instant::now();
+            let dh = data.display.handle();
+            data.state.poll_frame_pacing_immediate(now, &dh);
             data.state.poll_idle_notifications(now);
             let _ = data.state.tick_stash_suspend(now);
             data.state.ack_headless_shell_frames();

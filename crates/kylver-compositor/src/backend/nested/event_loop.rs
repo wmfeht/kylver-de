@@ -340,6 +340,8 @@ impl NestedBackend {
             self.needs_redraw = true;
         }
 
+        let dh = self.display.handle();
+        self.state.poll_frame_pacing_immediate(Instant::now(), &dh);
         if self.state.take_needs_redraw() {
             self.needs_redraw = true;
         }
@@ -408,6 +410,10 @@ impl NestedBackend {
                 self.state.next_idle_deadline(now),
                 self.state.next_stash_freeze_deadline(now),
                 self.state.next_key_repeat_deadline(now),
+                self.state.next_frame_pacing_deadline(
+                    now,
+                    crate::presentation::current_clock_duration(self.state.presentation_clock_id()),
+                ),
                 self.graphics
                     .scene
                     .span_debounce_deadline()
