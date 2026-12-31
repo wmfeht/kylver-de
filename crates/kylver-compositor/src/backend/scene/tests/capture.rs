@@ -503,10 +503,15 @@ fn frozen_selector_receipt_is_held_until_its_output_flip() {
     state.shell.flush_frame_dones();
     let mut receive = |client: &mut MockShellClient| {
         display.flush_clients().expect("flush");
-        if let Some(guard) = conn.prepare_read() {
-            let _ = guard.read();
+        for _ in 0..16 {
+            let read_more = conn
+                .prepare_read()
+                .is_some_and(|guard| matches!(guard.read(), Ok(n) if n > 0));
+            queue.dispatch_pending(client).expect("dispatch");
+            if !read_more {
+                break;
+            }
         }
-        queue.dispatch_pending(client).expect("dispatch");
         std::mem::take(&mut client.frame_dones)
     };
     assert_eq!(receive(&mut client), [(card._panel, 0, 1)]);

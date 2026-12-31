@@ -2,7 +2,9 @@
 
 use std::time::Instant;
 
-use kylver_core::{Action, DecorationStyle, ResizeEdges, Size, WindowId};
+use kylver_core::{
+    Action, DecorationStyle, LayerKeyboardInteractivity, ResizeEdges, Size, WindowId,
+};
 use smithay::{
     desktop::{
         PopupGrab, PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
@@ -24,6 +26,7 @@ use smithay::{
         foreign_toplevel_list::{ForeignToplevelListHandler, ForeignToplevelListState},
         fractional_scale::FractionalScaleHandler,
         output::OutputHandler,
+        seat::WaylandFocus,
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
             decoration::XdgDecorationHandler, dialog::XdgDialogHandler,
@@ -78,16 +81,27 @@ impl KylverState {
         )
     }
 
+    fn exclusive_blocks_root(&self, root_surface: &WlSurface) -> bool {
+        self.exclusive_keyboard_target().is_some_and(|target| {
+            target.wl_surface().map(|s| s.id()).as_ref() != Some(&root_surface.id())
+        })
+    }
+
     fn install_popup_seat_grabs(
         &mut self,
         seat: &Seat<Self>,
+        root_surface: &WlSurface,
         mut grab: PopupGrab<Self>,
         serial: Serial,
     ) {
-        let keyboard = self
-            .shell
-            .exclusive_keyboard_surface()
-            .is_none()
+        let layer_blocks_keyboard = self
+            .layer_shell
+            .record_for_surface(&root_surface.id())
+            .is_some_and(|rec| {
+                rec.current.keyboard_interactivity == LayerKeyboardInteractivity::None
+            });
+        let exclusive_blocks_keyboard = self.exclusive_blocks_root(root_surface);
+        let keyboard = (!layer_blocks_keyboard && !exclusive_blocks_keyboard)
             .then(|| seat.get_keyboard())
             .flatten();
         let ime_grab_active = keyboard
@@ -266,13 +280,21 @@ impl XdgShellHandler for KylverState {
     }
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        if surface.get_parent_surface().is_none() {
+            return;
+        }
         self.bump_structure();
         let popup_kind = PopupKind::Xdg(surface.clone());
-        let parent_win = find_popup_root_surface(&popup_kind)
-            .ok()
-            .and_then(|root| self.surface_to_window.get(&root.id()).copied());
-        if let Some(win_id) = parent_win
-            && let Some(out_id) = self.core.output_for_window(win_id)
+        let root = find_popup_root_surface(&popup_kind).ok();
+        let parent_win = root
+            .as_ref()
+            .and_then(|r| self.surface_to_window.get(&r.id()).copied());
+        let parent_layer_out = root
+            .as_ref()
+            .and_then(|r| self.layer_shell.record_for_surface(&r.id()))
+            .map(|rec| rec.output_id);
+        if let Some(out_id) = parent_layer_out
+            .or_else(|| parent_win.and_then(|win_id| self.core.output_for_window(win_id)))
         {
             self.sync_surface_to_output(surface.wl_surface(), out_id);
         } else {
@@ -301,22 +323,29 @@ impl XdgShellHandler for KylverState {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        if self.core.is_locked() {
+        if self.core.is_locked() || self.shell.protected_visible() {
             surface.send_popup_done();
             return;
         }
         let Some(seat) = Seat::<Self>::from_resource(&seat) else {
             return;
         };
-        let kind = PopupKind::Xdg(surface);
+        let kind = PopupKind::Xdg(surface.clone());
         let Ok(root_surface) = find_popup_root_surface(&kind) else {
+            surface.send_popup_done();
             return;
         };
-        match self
-            .popups
-            .grab_popup(FocusTarget::Wayland(root_surface), kind, &seat, serial)
-        {
-            Ok(grab) => self.install_popup_seat_grabs(&seat, grab, serial),
+        if self.exclusive_blocks_root(&root_surface) {
+            surface.send_popup_done();
+            return;
+        }
+        let root_target = if self.layer_shell.contains_root(&root_surface.id()) {
+            FocusTarget::LayerSurface(root_surface.clone())
+        } else {
+            FocusTarget::Wayland(root_surface.clone())
+        };
+        match self.popups.grab_popup(root_target, kind, &seat, serial) {
+            Ok(grab) => self.install_popup_seat_grabs(&seat, &root_surface, grab, serial),
             Err(err) => debug!(?err, "denied xdg_popup grab"),
         }
     }

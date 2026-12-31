@@ -5,7 +5,10 @@ use kylver_protocol::{
     ipc::{SceneTarget, broker::scene::PanelRouting},
     wayland::server::kylver_shell_manager_v1::PanelRole,
 };
-use smithay::wayland::seat::WaylandFocus;
+use smithay::{
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    wayland::seat::WaylandFocus,
+};
 
 use super::KylverState;
 use crate::{focus::FocusTarget, shell_protocol::ShellPanelRecord};
@@ -58,6 +61,15 @@ impl KylverState {
         }
     }
 
+    fn layer_scene_target_for_surface(&self, surface: &WlSurface) -> Option<SceneTarget> {
+        let root = self.resolve_surface_root(surface)?;
+        let record = self.layer_shell.record_for_surface(&root.id())?;
+        let visible = record.is_visible(self.core.has_fullscreen_on_output(record.output_id));
+        visible.then(|| SceneTarget::LayerSurface {
+            namespace: record.namespace.clone(),
+        })
+    }
+
     fn seat_target(&self, target: FocusTarget) -> Option<SceneTarget> {
         match target {
             FocusTarget::LockSurface(_) => Some(SceneTarget::Protected),
@@ -66,6 +78,20 @@ impl KylverState {
                 (panel.visible && !panel.protection.blocked()).then(|| SceneTarget::Panel {
                     panel_id: panel.panel_key.clone(),
                 })
+            }
+            FocusTarget::LayerSurface(surface) => self.layer_scene_target_for_surface(&surface),
+            FocusTarget::Wayland(surface) => {
+                if let Some(layer_target) = self.layer_scene_target_for_surface(&surface) {
+                    return Some(layer_target);
+                }
+                if self
+                    .resolve_surface_root(&surface)
+                    .is_some_and(|root| self.layer_shell.contains_root(&root.id()))
+                {
+                    return None;
+                }
+                self.window_id_for_surface(&surface)
+                    .map(|id| SceneTarget::Window { window_id: id.0 })
             }
             _ => self
                 .window_id_for_surface(target.wl_surface()?.as_ref())
@@ -141,6 +167,13 @@ impl KylverState {
         if let Some(panel) = self.top_shell_modal() {
             return Some(SceneTarget::Panel {
                 panel_id: panel.panel_key.clone(),
+            });
+        }
+        if let Some(FocusTarget::LayerSurface(surface)) = self.exclusive_keyboard_target()
+            && let Some(record) = self.layer_shell.record_for_surface(&surface.id())
+        {
+            return Some(SceneTarget::LayerSurface {
+                namespace: record.namespace.clone(),
             });
         }
         let focused = self.core.focused_window()?;

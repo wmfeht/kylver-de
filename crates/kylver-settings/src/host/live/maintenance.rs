@@ -173,6 +173,8 @@ pub(in crate::host) fn diagnostics(host: &LiveSettingsHost) -> SettingsDiagnosti
     let cfg = host.shell_config();
     let comp = host.query_compositor_status();
     let notifications_status = host.notifications_status();
+    let shell_ownership_mode = comp.as_ref().and_then(|s| s.shell_ownership_mode.clone());
+    let shell_disable_reason = comp.as_ref().and_then(|s| s.shell_disable_reason.clone());
     let (compositor_connected, active_layout, available_layouts) = layouts(comp);
     let paths = diagnostic_paths(host);
 
@@ -192,6 +194,8 @@ pub(in crate::host) fn diagnostics(host: &LiveSettingsHost) -> SettingsDiagnosti
         ),
         detected_terminal: detect_terminal_display_name(cfg.general.terminal.as_deref()),
         notifications_status,
+        shell_ownership_mode,
+        shell_disable_reason,
         workflows_dir: paths.config_dir.join("workflows"),
         layouts_dir: paths.config_dir.join("layouts"),
         decorations_dir: paths.config_dir.join("decorations"),

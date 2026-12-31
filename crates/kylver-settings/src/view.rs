@@ -6,7 +6,7 @@ use rune::{Color, Cursor, Cx, DragAutoScroll, El, ScrollSpec, TextStyle, Tx, col
 use crate::controls::{
     SCROLLBAR_EDGE_INSET, SCROLLBAR_END_INSET, action_button, body_font, danger_action_button,
     global_search_field, mono_font, page_title_font, panel_border, row_desc_font, row_title_font,
-    scaled_font, section_heading_font, settings_bar_look,
+    scaled_font, section_heading_font, settings_bar_look, shell_disabled_banner,
 };
 use crate::host::ConfigFileKind;
 use crate::pages;
@@ -547,6 +547,16 @@ fn build_banners(state: &SettingsState, look: &KylverLook) -> Vec<El> {
     let kit = &look.kit;
     let c = &kit.c;
     let mut banners = Vec::new();
+    if state.search_query.text.trim().is_empty()
+        && state.page.shows_shell_disabled_banner()
+        && let Some(message) = state.shell_disabled_message()
+    {
+        banners.push(shell_disabled_banner(
+            look,
+            "settings-shell-disabled-banner",
+            message,
+        ));
+    }
     for &kind in state.page.config_files() {
         if let Some(banner) = config_error_banner(state, look, kind) {
             banners.push(banner);

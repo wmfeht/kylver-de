@@ -164,6 +164,8 @@ impl TestConfig {
             keybinds_path: Some(self.keybinds_path.clone()),
             settings_socket_path: Some(self.settings_socket_path.clone()),
             shell_ownership: ShellOwnershipMode::Disabled,
+            base_shell_ownership: ShellOwnershipMode::Disabled,
+            shell_disable_reason: None,
             shell_binary: None,
             broker_binary: None,
             session_mode: false,

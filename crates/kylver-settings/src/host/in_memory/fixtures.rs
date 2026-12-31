@@ -75,6 +75,8 @@ pub(super) fn initial_state() -> InMemoryInner {
         bar_hidden: false,
         stay_awake: false,
         notifications_status: default_notifications_status(),
+        shell_ownership_mode: None,
+        shell_disable_reason: None,
         input_config: hardware::input_config(),
         displays: hardware::displays(),
         hdr: default_hdr_snapshot(),

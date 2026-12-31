@@ -7,6 +7,7 @@ use std::{
 };
 
 use kylver_core::SessionLockPhase;
+use kylver_tokens::LockerCommandConfig;
 use rustix::process::{Pid, Signal, kill_process};
 use tracing::{debug, info, warn};
 
@@ -459,7 +460,11 @@ impl LockerSupervisor {
                 LockerPollOutcome::Unchanged
             }
             LockerDecision::SpawnNow => {
+                if matches!(state.locker_command_config, LockerCommandConfig::Disabled) {
+                    return LockerPollOutcome::Unchanged;
+                }
                 let result = spawn_locker_process(
+                    &state.locker_command_config,
                     self.binary_hint.as_deref(),
                     &self.extra_args,
                     socket_name,
@@ -598,19 +603,30 @@ impl Drop for LockerSupervisor {
 }
 
 fn build_locker_command(
+    command_config: &LockerCommandConfig,
     binary_hint: Option<&Path>,
     extra_args: &[String],
     socket_name: &str,
     extra_env: &[(String, String)],
-) -> std::process::Command {
-    let binary = resolve_shell_binary(binary_hint);
+) -> Option<std::process::Command> {
+    let mut cmd = match command_config {
+        LockerCommandConfig::BuiltinShell => {
+            let binary = resolve_shell_binary(binary_hint);
+            let mut cmd = crate::rlimit::command(&binary);
+            cmd.arg("--locker").args(extra_args);
+            cmd
+        }
+        LockerCommandConfig::CustomCommand { program, args } => {
+            let mut cmd = crate::rlimit::command(program);
+            cmd.args(args);
+            cmd
+        }
+        LockerCommandConfig::Disabled => return None,
+    };
+
     let xcursor_size = crate::cursor_theme::effective_cursor_size().to_string();
     let xcursor_theme = crate::cursor_theme::effective_cursor_theme_name();
-
-    let mut cmd = crate::rlimit::command(&binary);
-    cmd.arg("--locker")
-        .args(extra_args)
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .env("WAYLAND_DISPLAY", socket_name)
         .env("XDG_SESSION_TYPE", "wayland")
         .env("XCURSOR_SIZE", xcursor_size)
@@ -628,24 +644,42 @@ fn build_locker_command(
         }
     }
 
-    cmd
+    if matches!(command_config, LockerCommandConfig::CustomCommand { .. }) {
+        // Custom external lockers must not inherit compositor allocator overrides.
+        crate::state::scrub_user_app_env(&mut cmd);
+    }
+
+    Some(cmd)
 }
 
 fn spawn_locker_process(
+    command_config: &LockerCommandConfig,
     binary_hint: Option<&Path>,
     extra_args: &[String],
     socket_name: &str,
     extra_env: &[(String, String)],
 ) -> std::io::Result<Child> {
-    let mut cmd = build_locker_command(binary_hint, extra_args, socket_name, extra_env);
+    let Some(mut cmd) = build_locker_command(
+        command_config,
+        binary_hint,
+        extra_args,
+        socket_name,
+        extra_env,
+    ) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "locker spawning is disabled",
+        ));
+    };
     let binary = cmd.get_program().to_owned();
     let child = cmd.spawn()?;
     info!(
         binary = %Path::new(&binary).display(),
         pid = child.id(),
         wayland_display = socket_name,
+        is_custom = matches!(command_config, LockerCommandConfig::CustomCommand { .. }),
         extra_args = ?extra_args,
-        "spawned isolated built-in kylver-shell --locker"
+        "spawned isolated session locker"
     );
     Ok(child)
 }
@@ -1335,11 +1369,13 @@ mod tests {
             ("MALLOC_ARENA_MAX".to_owned(), "2".to_owned()),
         ];
         let cmd = super::build_locker_command(
+            &kylver_tokens::LockerCommandConfig::BuiltinShell,
             Some(std::path::Path::new("/usr/bin/kylver-shell")),
             &[],
             "wayland-locker-env-test",
             &extra_env,
-        );
+        )
+        .expect("builtin locker command");
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(
             envs.iter()
@@ -1358,5 +1394,84 @@ mod tests {
             }),
             "locker spawn must preserve MALLOC_MMAP_THRESHOLD_"
         );
+    }
+
+    #[test]
+    fn custom_locker_command_omits_locker_flag_and_scrubs_allocator_env() {
+        let extra_env = vec![
+            ("MALLOC_ARENA_MAX".to_owned(), "2".to_owned()),
+            ("MALLOC_MMAP_THRESHOLD_".to_owned(), "65536".to_owned()),
+            ("CUSTOM_FLAG".to_owned(), "1".to_owned()),
+        ];
+        let custom = kylver_tokens::LockerCommandConfig::CustomCommand {
+            program: "/usr/bin/hyprlock".to_owned(),
+            args: vec!["--grace".to_owned(), "5".to_owned()],
+        };
+        let cmd = super::build_locker_command(
+            &custom,
+            Some(std::path::Path::new("/usr/bin/kylver-shell")),
+            &["--ignored-builtin-arg".to_owned()],
+            "wayland-custom-locker",
+            &extra_env,
+        )
+        .expect("custom locker command");
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/usr/bin/hyprlock"));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![std::ffi::OsStr::new("--grace"), std::ffi::OsStr::new("5")]
+        );
+        let envs: Vec<_> = cmd.get_envs().collect();
+        for key in ["MALLOC_ARENA_MAX", "MALLOC_MMAP_THRESHOLD_", "__GL_4718a5"] {
+            assert!(
+                envs.iter()
+                    .any(|(k, v)| *k == std::ffi::OsStr::new(key) && v.is_none()),
+                "custom locker must scrub {key}"
+            );
+        }
+        assert!(
+            envs.iter().any(|(k, v)| {
+                *k == std::ffi::OsStr::new("CUSTOM_FLAG") && *v == Some(std::ffi::OsStr::new("1"))
+            }),
+            "custom locker must keep unrelated session env"
+        );
+        assert!(
+            super::build_locker_command(
+                &kylver_tokens::LockerCommandConfig::Disabled,
+                None,
+                &[],
+                "wayland-disabled-locker",
+                &[],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn disabled_locker_command_does_not_spawn_or_schedule_backoff() {
+        let display: Display<KylverState> = Display::new().expect("create Wayland display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "wayland-locker-disabled-test".to_owned(),
+            Size::new(1280, 720),
+            true,
+            None,
+            None,
+            None,
+        )
+        .expect("init KylverState");
+        state.locker_command_config = kylver_tokens::LockerCommandConfig::Disabled;
+        state.dispatch(Action::LockSession);
+
+        let mut supervisor = LockerSupervisor::with_defaults(Some(PathBuf::from("/bin/false")));
+        let outcome = supervisor.poll(
+            &mut state,
+            "wayland-locker-disabled-test",
+            &[],
+            Instant::now(),
+        );
+        assert_eq!(outcome, LockerPollOutcome::Unchanged);
+        assert_eq!(supervisor.status(), LockerSupervisorStatus::Idle);
+        assert!(supervisor.child_pid().is_none());
     }
 }

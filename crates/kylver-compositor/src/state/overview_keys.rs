@@ -320,7 +320,11 @@ impl KylverState {
             return false;
         };
         for action in actions {
-            self.dispatch(action);
+            if matches!(action, Action::LockSession) {
+                let _ = self.request_managed_session_lock();
+            } else {
+                self.dispatch(action);
+            }
         }
         true
     }
@@ -376,7 +380,11 @@ impl KylverState {
         match outcome {
             OverviewKeyOutcome::Actions(actions) => {
                 for action in actions {
-                    self.dispatch(action);
+                    if matches!(action, Action::LockSession) {
+                        let _ = self.request_managed_session_lock();
+                    } else {
+                        self.dispatch(action);
+                    }
                 }
             }
             OverviewKeyOutcome::CloseWindow(win_id) => {

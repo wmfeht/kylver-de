@@ -161,8 +161,7 @@ fn release_unlocked_keys(state: &mut KylverState, keys: &[Keycode], time_ms: u32
 }
 
 fn release_unlocked_inputs(state: &mut KylverState, held: &HeldSnapshot, time_ms: u32) {
-    let shell_safe =
-        !state.shell.protected_visible() && state.shell.exclusive_keyboard_surface().is_none();
+    let shell_safe = !state.shell.protected_visible() && !state.has_exclusive_keyboard_overlay();
     let target = held.target_surface.as_ref();
     let keyboard_matches =
         shell_safe && focus_matches_grant(state.keyboard.current_focus(), target);
@@ -297,7 +296,7 @@ pub(super) fn verify_common_precondition(ctx: &InputCtx<'_>) -> Result<(), Actio
         ));
     }
     check_session_accessible(ctx.state)?;
-    if ctx.state.shell.exclusive_keyboard_surface().is_some() {
+    if ctx.state.has_exclusive_keyboard_overlay() {
         return Err(ActionError::new(
             ErrorCode::ProtectedSurface,
             "exclusive shell overlay owns seat focus",
@@ -470,6 +469,12 @@ fn classify_hit(
         return Err(ActionError::new(
             ErrorCode::Blocked,
             "target point is occluded by shell panel",
+        ));
+    }
+    if matches!(raw.target, FocusTarget::LayerSurface(_)) {
+        return Err(ActionError::new(
+            ErrorCode::Blocked,
+            "target point is occluded by layer surface",
         ));
     }
     if raw.hit_window != Some(window) {

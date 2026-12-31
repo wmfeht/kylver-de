@@ -371,10 +371,16 @@ impl KylverState {
         }
     }
 
-    fn focused_target_app_id(&self, target: &FocusTarget) -> String {
+    pub(super) fn focused_target_app_id(&self, target: &FocusTarget) -> String {
         match target {
             FocusTarget::X11(x11) => x11.class(),
             FocusTarget::Wayland(surface) => {
+                if self
+                    .resolve_surface_root(surface)
+                    .is_some_and(|root| self.layer_shell.contains_root(&root.id()))
+                {
+                    return String::new();
+                }
                 let (app_id, _) = wayland_toplevel_metadata(surface);
                 if !app_id.is_empty() {
                     return app_id;
@@ -385,7 +391,9 @@ impl KylverState {
                     .map(|window| managed_window_metadata(window).0)
                     .unwrap_or_default()
             }
-            FocusTarget::ShellPanel(_) | FocusTarget::LockSurface(_) => String::new(),
+            FocusTarget::ShellPanel(_)
+            | FocusTarget::LayerSurface(_)
+            | FocusTarget::LockSurface(_) => String::new(),
         }
     }
 
@@ -664,7 +672,11 @@ impl KylverState {
             self.arm_key_repeat(post.keycode, chord.clone(), post.now);
         }
         for action in actions {
-            self.dispatch(action);
+            if matches!(action, Action::LockSession) {
+                let _ = self.request_managed_session_lock();
+            } else {
+                self.dispatch(action);
+            }
         }
         if had_actions && self.dnd_active {
             self.refresh_pointer_focus(post.time);

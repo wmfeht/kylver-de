@@ -119,7 +119,10 @@ pub(super) fn classify_output_overlay_state(
         }
         has_transient |= is_transient;
     }
-    if !has_transient {
+    let has_layer_overlay = state.layer_shell.has_mapped_overlay_on_output(output_id);
+    if has_layer_overlay {
+        SurfaceOverlayState::TransientUnpromoted
+    } else if !has_transient {
         SurfaceOverlayState::None
     } else if has_promoted_overlays {
         SurfaceOverlayState::PromotedToHardwarePlane
@@ -325,4 +328,38 @@ pub(super) fn revoke_all_surface_feedback_for_gpu(rt: &mut DrmRuntime, gpu_node:
         revoke_output_surfaces(rt, logical_output, default_feedback, &mut cache);
     }
     rt.surface_feedback_cache = cache;
+}
+
+#[cfg(test)]
+mod layer_shell_tests {
+    use super::*;
+    use crate::backend::scene::layer_surfaces::test_helpers::{TestLayerClient, make_state};
+    use kylver_core::Size;
+
+    #[test]
+    fn classify_output_overlay_state_marks_mapped_layer_overlay_transient_unpromoted() {
+        let (mut display, mut state) = make_state(Size::new(1280, 720));
+        let out_id = state.core.focused_output();
+        assert_eq!(
+            classify_output_overlay_state(&state, out_id, true),
+            SurfaceOverlayState::None
+        );
+
+        let mut client = TestLayerClient::connect(&mut display, &mut state);
+        let _ = client.create_mapped_layer(&mut display, &mut state, 2, "fb-top", (200, 32), 0);
+        assert_eq!(
+            classify_output_overlay_state(&state, out_id, true),
+            SurfaceOverlayState::None
+        );
+
+        let _ = client.create_mapped_layer(&mut display, &mut state, 3, "fb-ov", (200, 32), 0);
+        assert_eq!(
+            classify_output_overlay_state(&state, out_id, true),
+            SurfaceOverlayState::TransientUnpromoted
+        );
+        assert_eq!(
+            classify_output_overlay_state(&state, OutputId(99), true),
+            SurfaceOverlayState::None
+        );
+    }
 }

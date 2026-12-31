@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    BINARIES, BUNDLED_ASSET_DIRS, DBUS_TEMPLATES, InstallLayout, MANAGED_MARKER,
-    NVIDIA_PROFILE_SRC, Path, Result, SYSTEMD_UNITS, Write,
+    BINARIES, BUNDLED_ASSET_DIRS, DBUS_TEMPLATES, EnvPaths, InstallLayout, MANAGED_MARKER,
+    NVIDIA_PROFILE_SRC, Path, Result, SYSTEMD_PRESET_SRC, SYSTEMD_UNITS, Write,
 };
 
 pub(super) fn binaries(
@@ -89,6 +89,14 @@ pub(super) fn services(
             layout.systemd_user_dir.join(unit_name).display()
         )?;
     }
+    if let Some(preset_path) = &layout.systemd_user_preset_path {
+        writeln!(
+            out,
+            "[dry-run] Would install systemd user preset: {} -> {} (0644)",
+            repo_root.join(SYSTEMD_PRESET_SRC).display(),
+            preset_path.display()
+        )?;
+    }
     for (rel_src, dbus_name) in DBUS_TEMPLATES {
         writeln!(
             out,
@@ -136,13 +144,24 @@ pub(super) fn services(
     Ok(())
 }
 
-pub(super) fn local_services(enable_systemd: bool, out: &mut dyn Write) -> Result<()> {
+pub(super) fn local_services(
+    enable_systemd: bool,
+    env_paths: &EnvPaths,
+    out: &mut dyn Write,
+) -> Result<()> {
     writeln!(out, "[dry-run] Would run: systemctl --user daemon-reload")?;
     if enable_systemd {
-        writeln!(
-            out,
-            "[dry-run] Would run: systemctl --user enable kylver.service kylver-shell.service"
-        )?;
+        if let (false, Some(reason)) = env_paths.shell_enabled() {
+            writeln!(
+                out,
+                "[dry-run] Would run: systemctl --user enable kylver.service (skipping kylver-shell.service: disabled via {reason})"
+            )?;
+        } else {
+            writeln!(
+                out,
+                "[dry-run] Would run: systemctl --user enable kylver.service kylver-shell.service"
+            )?;
+        }
     }
     Ok(())
 }

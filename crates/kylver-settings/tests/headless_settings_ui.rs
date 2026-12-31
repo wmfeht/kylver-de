@@ -45,6 +45,8 @@ mod connectivity;
 mod consolidation;
 #[path = "headless_settings_ui/content_width.rs"]
 mod content_width;
+#[path = "headless_settings_ui/disabled_shell.rs"]
+mod disabled_shell;
 #[path = "headless_settings_ui/displays.rs"]
 mod displays;
 #[path = "headless_settings_ui/displays_gpu.rs"]

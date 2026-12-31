@@ -18,6 +18,7 @@ mod headless_tree;
 pub(crate) use headless_tree::{HeadlessFrame, headless_frame, headless_surface_tree};
 mod headless_viewport;
 pub(super) use headless_viewport::HeadlessViewport;
+pub(super) mod layer_surfaces;
 mod lock_render;
 mod output_viewport;
 mod output_wallpapers;

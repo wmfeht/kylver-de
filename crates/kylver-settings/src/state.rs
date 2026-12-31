@@ -608,6 +608,16 @@ impl SettingsState {
         }
     }
 
+    #[must_use]
+    pub fn is_shell_disabled(&self) -> bool {
+        self.diagnostics.is_shell_disabled()
+    }
+
+    #[must_use]
+    pub fn shell_disabled_message(&self) -> Option<&'static str> {
+        self.diagnostics.shell_disabled_message()
+    }
+
     pub fn close_font_pickers(&mut self) {
         self.font_picker_sans.close();
         self.font_picker_mono.close();

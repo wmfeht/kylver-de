@@ -7,7 +7,7 @@ use rune::{El, col, el, row, text};
 
 use crate::controls::{
     action_button, card_surface, mono_font, panel_border, readable_accent_ink, row_desc_font,
-    row_title_font, section_heading,
+    row_title_font, section_heading, shell_disabled_banner,
 };
 use crate::search::{SearchMeta, SearchQuery};
 use crate::state::SettingsState;
@@ -70,10 +70,23 @@ pub fn build(state: &SettingsState, _menu_layer: &mut Vec<El>) -> Vec<El> {
     }
 
     if !state.network.snapshot.available {
+        if let Some(msg) = state.shell_disabled_message() {
+            return vec![
+                section_heading(look, "NETWORK", true).key("network-heading-unavailable"),
+                shell_disabled_banner(look, "network-shell-disabled-banner", msg),
+            ];
+        }
         return unavailable_view(look);
     }
 
     let mut out = Vec::new();
+    if let Some(msg) = state.shell_disabled_message() {
+        out.push(shell_disabled_banner(
+            look,
+            "network-shell-disabled-banner",
+            msg,
+        ));
+    }
     let mut first = true;
 
     if let Some(card) = active_connection_section(state, look, &query) {

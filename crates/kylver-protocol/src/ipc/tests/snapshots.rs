@@ -25,6 +25,19 @@ fn active_snapshot() -> CompositorSnapshot {
             width: 2560,
             height: 30,
         }],
+        layer_surfaces: vec![LayerSurfaceSummary {
+            id: 7,
+            namespace: "waybar".to_owned(),
+            layer: "top".to_owned(),
+            output_name: "DP-1".to_owned(),
+            mapped: true,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 32,
+            exclusive_zone: 32,
+            keyboard_interactivity: "none".to_owned(),
+        }],
         capture: CaptureStatusSnapshot::default(),
         overview: Some(filtered_overview()),
         night_light: Some(NightLightSnapshot {
@@ -40,6 +53,7 @@ fn active_snapshot() -> CompositorSnapshot {
         compositor_fps: 144,
         compositor_cpu_tenths: 34,
         shell_ownership_mode: Some("compositor-owned".to_owned()),
+        shell_disable_reason: Some("config".to_owned()),
         shell_supervisor_state: Some("running".to_owned()),
         shell_restart_count: Some(1),
         xwayland_restart_count: Some(0),
@@ -160,10 +174,12 @@ fn compositor_snapshot_serde_round_trip() {
     assert_round_trip(&snapshot);
 
     let inactive = CompositorSnapshot {
+        layer_surfaces: Vec::new(),
         wayland_inhibitors: Vec::new(),
         overview: None,
         night_light: None,
         shell_ownership_mode: None,
+        shell_disable_reason: None,
         shell_supervisor_state: None,
         shell_restart_count: None,
         xwayland_restart_count: None,
@@ -175,9 +191,11 @@ fn compositor_snapshot_serde_round_trip() {
         "inactive overview must be omitted from JSON"
     );
     for omitted_key in [
+        "\"layer_surfaces\"",
         "\"wayland_inhibitors\"",
         "\"night_light\"",
         "\"shell_ownership_mode\"",
+        "\"shell_disable_reason\"",
         "\"shell_supervisor_state\"",
         "\"shell_restart_count\"",
         "\"xwayland_restart_count\"",
@@ -411,4 +429,54 @@ fn compositor_snapshot_keyboard_locks_defaults_and_round_trips() {
     assert_eq!(decoded.keyboard_locks, snap.keyboard_locks);
     assert!(decoded.keyboard_locks.caps_lock);
     assert!(!decoded.keyboard_locks.num_lock);
+}
+
+#[test]
+fn legacy_snapshot_defaults_layer_surfaces_and_shell_disable_reason() {
+    let legacy = legacy_snapshot();
+    assert!(legacy.layer_surfaces.is_empty());
+    assert_eq!(legacy.shell_disable_reason, None);
+}
+
+#[test]
+fn layer_surface_summary_and_scene_target_serde_round_trip() {
+    let summary = LayerSurfaceSummary {
+        id: 42,
+        namespace: "fuzzel".to_owned(),
+        layer: "overlay".to_owned(),
+        output_name: "eDP-1".to_owned(),
+        mapped: true,
+        x: 640,
+        y: 360,
+        width: 640,
+        height: 360,
+        exclusive_zone: -1,
+        keyboard_interactivity: "exclusive".to_owned(),
+    };
+    assert_round_trip(&summary);
+
+    let target = SceneTarget::LayerSurface {
+        namespace: "waybar".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_string(&target).expect("serialize layer scene target"),
+        r#"{"kind":"layer_surface","namespace":"waybar"}"#
+    );
+    assert_round_trip(&target);
+}
+
+#[test]
+fn layers_and_shell_status_requests_round_trip() {
+    assert_eq!(
+        serde_json::to_string(&ControlRequest::Layers).expect("serialize layers request"),
+        r#"{"cmd":"layers"}"#
+    );
+    assert_round_trip(&ControlRequest::Layers);
+
+    assert_eq!(
+        serde_json::to_string(&ControlRequest::ShellStatus)
+            .expect("serialize shell-status request"),
+        r#"{"cmd":"shell-status"}"#
+    );
+    assert_round_trip(&ControlRequest::ShellStatus);
 }

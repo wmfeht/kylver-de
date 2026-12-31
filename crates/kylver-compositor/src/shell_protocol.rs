@@ -248,6 +248,32 @@ impl ShellProtocolState {
         removed
     }
 
+    pub(crate) fn take_all_managers_and_panels(
+        &mut self,
+    ) -> (Vec<ClientId>, Vec<ShellPanelRecord>) {
+        let mut client_ids: Vec<ClientId> = Vec::new();
+        for (cid, _) in self.managers.drain(..) {
+            if !client_ids.contains(&cid) {
+                client_ids.push(cid);
+            }
+        }
+        self.last_snapshot_json = None;
+        self.last_keybinds_json = None;
+        self.last_keybinds_layout = None;
+        let stale: Vec<PanelId> = self.panels.keys().copied().collect();
+        let mut removed = Vec::with_capacity(stale.len());
+        for id in stale {
+            if let Some(record) = self.panels.remove(&id) {
+                if !client_ids.contains(&record.client_id) {
+                    client_ids.push(record.client_id.clone());
+                }
+                self.removed_panel_ids.push(id);
+                removed.push(record);
+            }
+        }
+        (client_ids, removed)
+    }
+
     fn insert_panel(&mut self, record: ShellPanelRecord) {
         self.panels.insert(record.id, record);
     }

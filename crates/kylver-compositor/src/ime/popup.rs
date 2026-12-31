@@ -221,7 +221,17 @@ fn resolve_non_popup_root_geometry(
         );
     }
 
-    // 3. Standalone `kylver_rune_surface_v1` attachment not yet mapped as an `xdg_toplevel`.
+    // 3. `zwlr_layer_surface_v1` surfaces (`record.geometry` is already output-local logical).
+    if let Some(rec) = state.layer_shell.record_for_surface(&root_id) {
+        let w = rec.geometry.width.max(0);
+        let h = rec.geometry.height.max(0);
+        return (
+            Rectangle::new((rec.geometry.x, rec.geometry.y).into(), (w, h).into()),
+            rec.output_id,
+        );
+    }
+
+    // 4. Standalone `kylver_rune_surface_v1` attachment not yet mapped as an `xdg_toplevel`.
     if let Some(rune_record) = state.rune_surfaces.surface(&root_id) {
         let size = rune_record.logical_size().map_or_else(
             || Size::from((0, 0)),

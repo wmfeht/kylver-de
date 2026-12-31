@@ -197,22 +197,29 @@ struct PowerButtonConfigEnvelope {
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
 struct PowerButtonLockSection {
-    power_button_action: PowerButtonAction,
+    power_button_action: Option<PowerButtonAction>,
+}
+
+pub(super) fn load_power_button_action_layered(paths: &[std::path::PathBuf]) -> PowerButtonAction {
+    let mut action = PowerButtonAction::default();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if let Ok(parsed) = toml::from_str::<PowerButtonConfigEnvelope>(&raw)
+            && let Some(next) = parsed.lock.power_button_action
+        {
+            action = next;
+        }
+    }
+    action
 }
 
 pub(super) fn load_power_button_action_default() -> PowerButtonAction {
-    let Some(path) = DrmLockPowerPolicy::default_config_path() else {
-        return PowerButtonAction::default();
-    };
-    if !path.is_file() {
-        return PowerButtonAction::default();
-    }
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return PowerButtonAction::default();
-    };
-    toml::from_str::<PowerButtonConfigEnvelope>(&raw)
-        .map(|parsed| parsed.lock.power_button_action)
-        .unwrap_or_default()
+    load_power_button_action_layered(&DrmLockPowerPolicy::default_config_paths())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,15 +254,26 @@ pub(super) const fn classify_drm_power_key_action(
     }
 }
 
+pub(super) fn should_bypass_suspend_lock_wait(state: &crate::state::KylverState) -> bool {
+    state.locker_command_is_disabled() && !state.session_lock.has_live_lock()
+}
+
 pub(super) fn advance_drm_suspend_barrier(rt: &mut DrmRuntime, now: Instant) {
     if !rt.state.core.power().has_pending_suspend() {
         rt.suspend_barrier_deadline = None;
         return;
     }
-    let deadline = *rt
-        .suspend_barrier_deadline
-        .get_or_insert(now + DEFAULT_SLEEP_LOCK_TIMEOUT);
-    let timed_out = now >= deadline;
+    let timed_out = if should_bypass_suspend_lock_wait(&rt.state) {
+        warn!(
+            "bypassing suspend barrier lock wait: builtin_locker = false and no [lock] command configured"
+        );
+        true
+    } else {
+        let deadline = *rt
+            .suspend_barrier_deadline
+            .get_or_insert(now + DEFAULT_SLEEP_LOCK_TIMEOUT);
+        now >= deadline
+    };
     sync_drm_locked_frame_submitted(rt);
     rt.state.dispatch(Action::AdvanceSuspendBarrier {
         locked_frame_submitted: rt.locked_frame_submitted,
@@ -644,5 +662,59 @@ fn apply_post_lid_update(rt: &mut DrmRuntime, was_closed: bool, now: Instant) {
             rt.state.notify_user_activity(now);
         }
         rt.mark_all_enabled_outputs_dirty();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_core::Size;
+    use kylver_tokens::LockerCommandConfig;
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn load_power_button_action_layered_prefers_kylver_toml() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let shell_toml = tmp.path().join("shell.toml");
+        let kylver_toml = tmp.path().join("kylver.toml");
+        let paths = [shell_toml.clone(), kylver_toml.clone()];
+
+        std::fs::write(&shell_toml, "[lock]\npower_button_action = \"lock\"\n")
+            .expect("write shell.toml");
+        assert_eq!(
+            load_power_button_action_layered(&paths),
+            PowerButtonAction::Lock
+        );
+
+        std::fs::write(&kylver_toml, "[lock]\nlock_on_sleep = false\n").expect("write kylver.toml");
+        assert_eq!(
+            load_power_button_action_layered(&paths),
+            PowerButtonAction::Lock
+        );
+
+        std::fs::write(&kylver_toml, "[lock]\npower_button_action = \"suspend\"\n")
+            .expect("write kylver.toml");
+        assert_eq!(
+            load_power_button_action_layered(&paths),
+            PowerButtonAction::Suspend
+        );
+    }
+
+    #[test]
+    fn suspend_lock_wait_bypassed_only_when_locker_disabled_and_unlocked() {
+        let display: Display<crate::state::KylverState> = Display::new().expect("display");
+        let mut state = crate::state::KylverState::new(
+            display.handle(),
+            "kylver-dpms-bypass-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        assert!(!should_bypass_suspend_lock_wait(&state));
+        state.locker_command_config = LockerCommandConfig::Disabled;
+        assert!(should_bypass_suspend_lock_wait(&state));
     }
 }

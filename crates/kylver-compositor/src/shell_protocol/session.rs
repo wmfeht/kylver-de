@@ -68,7 +68,7 @@ pub(super) fn lock(state: &mut KylverState, client: &Client) {
         already_locked = state.core.is_locked(),
         "trusted kylver-shell requested session lock via kylver_shell_manager_v1.request_lock"
     );
-    state.dispatch(Action::LockSession);
+    let _ = state.request_managed_session_lock();
 }
 
 pub(super) fn cycle_layout(state: &mut KylverState, client: &Client, delta: i32) {

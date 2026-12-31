@@ -55,6 +55,7 @@ fn overview_config_toml_loads_layered_and_clamps_bounds() {
     let nan_sanitized = OverviewConfig {
         cell_size: f32::NAN,
         max_ghost_cards: 12,
+        show_top_chrome: true,
     }
     .sanitized();
     assert!((nan_sanitized.cell_size - DEFAULT_OVERVIEW_CELL_SIZE).abs() < 1e-4);

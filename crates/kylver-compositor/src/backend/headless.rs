@@ -322,6 +322,7 @@ fn headless_state(
         track_renderer_buffers: false,
     };
     let mut state = KylverState::from_backend(backend, config)?;
+    crate::apply_startup_shell_config(&mut state, config);
     state.headless_mode = true;
     state.max_outcome_strength = Some(kylver_protocol::automation::OutcomeStrength::Committed);
 
@@ -378,8 +379,8 @@ fn register_listener(
     socket: ListeningSocket,
     config: &CompositorConfig,
 ) -> anyhow::Result<()> {
-    let shell_ownership = config.shell_ownership;
-    let external_trust = (shell_ownership == ShellOwnershipMode::ExternalSystemd)
+    let external_trust = (config.effective_base_shell_ownership()
+        == ShellOwnershipMode::ExternalSystemd)
         .then(|| ExternalShellTrustConfig::for_current_user(config.shell_binary.as_deref()));
     event_loop
         .handle()
@@ -389,7 +390,7 @@ fn register_listener(
                 while let Some(client_stream) = listener.accept()? {
                     let client_state = classify_accepted_client(
                         &client_stream,
-                        shell_ownership,
+                        data.state.shell_ownership_mode,
                         external_trust.as_ref(),
                     );
                     if let Err(err) = data

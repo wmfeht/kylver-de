@@ -74,7 +74,11 @@ pub(super) fn capture(state: &mut KylverState, action: CaptureAction) -> Control
 pub(super) fn lock(state: &mut KylverState, action: LockAction) -> ControlResponse {
     let msg = match action {
         LockAction::Lock => {
-            state.dispatch(Action::LockSession);
+            if !state.request_managed_session_lock() {
+                return ControlResponse::err(
+                    "session lock ignored: builtin_locker = false and no [lock] command configured",
+                );
+            }
             "session lock requested"
         }
         LockAction::Status => "lock-status",

@@ -9,7 +9,7 @@ use rune::{Cursor, El, col, row, text};
 use crate::controls::{
     BadgeTone, DISABLED_OPACITY, PickHandler, SegmentChoice, action_button, badge_pill,
     control_border, group_card, option_row, readable_body_ink, row_desc_font, row_title_font,
-    section_heading, segmented_toggles, small_medium_font,
+    section_heading, segmented_toggles, shell_disabled_banner, small_medium_font,
 };
 use crate::pages::linked::{self, trailing_icon_link_button};
 use crate::search::SearchQuery;
@@ -63,6 +63,13 @@ pub fn build_with_layout(
     let mut first = true;
 
     if state.audio.available {
+        if let Some(msg) = state.shell_disabled_message() {
+            out.push(shell_disabled_banner(
+                look,
+                "audio-shell-disabled-banner",
+                msg,
+            ));
+        }
         out.extend(build_available_routing_sections(
             state,
             menu_layer,
@@ -70,6 +77,16 @@ pub fn build_with_layout(
             content_width,
         ));
         first = false;
+    } else if let Some(msg) = state.shell_disabled_message() {
+        if query.is_empty() || UNAVAILABLE_META.matches(&query) {
+            out.push(section_heading(look, "AUDIO SERVICE", first).key("audio-heading-service"));
+            first = false;
+            out.push(shell_disabled_banner(
+                look,
+                "audio-shell-disabled-banner",
+                msg,
+            ));
+        }
     } else if let Some(card) = unavailable_section(look, &query) {
         out.push(section_heading(look, "AUDIO SERVICE", first).key("audio-heading-service"));
         first = false;

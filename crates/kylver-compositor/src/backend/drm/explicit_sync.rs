@@ -146,6 +146,38 @@ fn push_windows_for_output_roots(
     }
 }
 
+fn push_mapped_layer_and_popups(
+    record: &crate::layer_shell::LayerSurfaceRecord,
+    roots: &mut Vec<WlSurface>,
+) {
+    if !record.wl_surface.alive() {
+        return;
+    }
+    roots.push(record.wl_surface.clone());
+    for (popup, _) in PopupManager::popups_for_surface(&record.wl_surface) {
+        let popup_wl = popup.wl_surface();
+        if popup_wl.alive() {
+            roots.push(popup_wl.clone());
+        }
+    }
+}
+
+fn push_visible_layer_roots_for_output(
+    state: &KylverState,
+    output_id: OutputId,
+    roots: &mut Vec<WlSurface>,
+) {
+    if state.core.is_locked() {
+        return;
+    }
+    let has_fullscreen = state.core.has_fullscreen_on_output(output_id);
+    for record in state.layer_shell.mapped_surfaces_for_output(output_id) {
+        if record.is_visible(has_fullscreen) {
+            push_mapped_layer_and_popups(record, roots);
+        }
+    }
+}
+
 pub(super) fn collect_composited_sync_batch_for_output(
     state: &KylverState,
     output_id: OutputId,
@@ -155,6 +187,7 @@ pub(super) fn collect_composited_sync_batch_for_output(
     let mut root_surfaces = Vec::new();
 
     push_windows_for_output_roots(state, output_id, &mut root_surfaces);
+    push_visible_layer_roots_for_output(state, output_id, &mut root_surfaces);
     push_override_redirect_roots(state, Some(output_id), &mut root_surfaces);
     if include_pointer_surfaces {
         push_pointer_surface_roots(state, &mut root_surfaces);
@@ -182,6 +215,14 @@ pub(super) fn collect_composited_explicit_sync_points(
     for win in state.core.windows_back_to_front() {
         if let Some(managed) = state.windows.get(&win.id) {
             push_managed_window_roots(managed, &mut root_surfaces);
+        }
+    }
+    if !state.core.is_locked() {
+        for record in state.layer_shell.all_mapped_records() {
+            let has_fullscreen = state.core.has_fullscreen_on_output(record.output_id);
+            if record.is_visible(has_fullscreen) {
+                push_mapped_layer_and_popups(record, &mut root_surfaces);
+            }
         }
     }
     push_override_redirect_roots(state, None, &mut root_surfaces);
@@ -240,6 +281,13 @@ pub(super) fn collect_inactive_workspace_explicit_sync_roots_partitioned(
             &mut regular_roots
         };
         push_managed_window_roots(managed, target);
+    }
+    let locked = state.core.is_locked();
+    for record in state.layer_shell.all_mapped_records() {
+        let has_fullscreen = state.core.has_fullscreen_on_output(record.output_id);
+        if locked || !record.is_visible(has_fullscreen) {
+            push_mapped_layer_and_popups(record, &mut regular_roots);
+        }
     }
     (regular_roots, stashed_roots)
 }
@@ -521,5 +569,80 @@ pub(super) fn signal_all_client_releases(client_syncs: &[SurfaceSyncPoints]) {
                 "failed to signal client explicit-sync release point"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod layer_shell_tests {
+    use super::*;
+    use crate::backend::scene::layer_surfaces::test_helpers::{
+        TestLayerClient, layer_record_wl_id, make_state,
+    };
+    use kylver_core::{Action, Size};
+
+    #[test]
+    fn explicit_sync_partitions_visible_vs_occluded_and_locked_layer_surfaces() {
+        let (mut display, mut state) = make_state(Size::new(1280, 720));
+        let out_id = state.core.focused_output();
+        let mut client = TestLayerClient::connect(&mut display, &mut state);
+
+        let (_, top_ls_id, top_id) =
+            client.create_mapped_layer(&mut display, &mut state, 2, "sync-top", (200, 40), 0);
+        let _ = client.add_layer_popup(
+            &mut display,
+            &mut state,
+            &top_ls_id,
+            (0, 0, 100, 40),
+            (80, 60),
+            (0, 0),
+        );
+        let (_, _, ov_id) =
+            client.create_mapped_layer(&mut display, &mut state, 3, "sync-ov", (100, 30), 0);
+        let top_wl_id = layer_record_wl_id(&state, top_id);
+        let ov_wl_id = layer_record_wl_id(&state, ov_id);
+        let popup_wl_id = PopupManager::popups_for_surface(
+            &state.layer_shell.record(top_id).expect("top").wl_surface,
+        )
+        .next()
+        .expect("popup")
+        .0
+        .wl_surface()
+        .id();
+
+        let (regular, stashed) =
+            collect_inactive_workspace_explicit_sync_roots_partitioned(&state, false);
+        assert!(regular.is_empty() && stashed.is_empty());
+
+        let mut visible_roots = Vec::new();
+        push_visible_layer_roots_for_output(&state, out_id, &mut visible_roots);
+        let visible_ids: Vec<_> = visible_roots.iter().map(Resource::id).collect();
+        assert!(visible_ids.contains(&top_wl_id));
+        assert!(visible_ids.contains(&popup_wl_id));
+        assert!(visible_ids.contains(&ov_wl_id));
+
+        client.create_fullscreen_window(&mut display, &mut state, out_id);
+        let mut visible_under_fs = Vec::new();
+        push_visible_layer_roots_for_output(&state, out_id, &mut visible_under_fs);
+        let fs_ids: Vec<_> = visible_under_fs.iter().map(Resource::id).collect();
+        assert!(!fs_ids.contains(&top_wl_id));
+        assert!(!fs_ids.contains(&popup_wl_id));
+        assert!(fs_ids.contains(&ov_wl_id));
+
+        let (regular, stashed) =
+            collect_inactive_workspace_explicit_sync_roots_partitioned(&state, false);
+        let reg_ids: Vec<_> = regular.iter().map(Resource::id).collect();
+        assert!(reg_ids.contains(&top_wl_id));
+        assert!(reg_ids.contains(&popup_wl_id));
+        assert!(!reg_ids.contains(&ov_wl_id));
+        assert!(stashed.is_empty());
+
+        state.dispatch(Action::LockSession);
+        let (locked_reg, locked_stashed) =
+            collect_inactive_workspace_explicit_sync_roots_partitioned(&state, false);
+        let locked_ids: Vec<_> = locked_reg.iter().map(Resource::id).collect();
+        assert!(locked_ids.contains(&top_wl_id));
+        assert!(!locked_ids.contains(&popup_wl_id));
+        assert!(locked_ids.contains(&ov_wl_id));
+        assert!(locked_stashed.is_empty());
     }
 }

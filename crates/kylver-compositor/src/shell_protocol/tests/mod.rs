@@ -63,10 +63,15 @@ fn pump<C: 'static>(
         let _ = conn.flush();
         display.dispatch_clients(state).expect("dispatch server");
         display.flush_clients().expect("flush server");
-        if let Some(guard) = queue.prepare_read() {
-            let _ = guard.read();
+        for _ in 0..16 {
+            let read_more = queue
+                .prepare_read()
+                .is_some_and(|guard| matches!(guard.read(), Ok(n) if n > 0));
+            queue.dispatch_pending(client).expect("dispatch client");
+            if !read_more {
+                break;
+            }
         }
-        queue.dispatch_pending(client).expect("dispatch client");
     }
 }
 
@@ -79,11 +84,16 @@ fn pump_panels<C: 'static>(
         let _ = conn.flush();
         display.dispatch_clients(state).expect("server dispatch");
         display.flush_clients().expect("server flush");
-        let _ = queue.dispatch_pending(client);
-        if let Some(guard) = conn.prepare_read() {
-            let _ = guard.read();
+        for _ in 0..16 {
+            let _ = queue.dispatch_pending(client);
+            let read_more = conn
+                .prepare_read()
+                .is_some_and(|guard| matches!(guard.read(), Ok(n) if n > 0));
+            let _ = queue.dispatch_pending(client);
+            if !read_more {
+                break;
+            }
         }
-        let _ = queue.dispatch_pending(client);
     }
 }
 

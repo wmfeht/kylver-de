@@ -498,7 +498,7 @@ pub fn hit_test_windows_ssd_with_policy(
     policy: SsdNegotiationPolicy,
 ) -> Option<(WindowId, SsdHitZone)> {
     if state.core.is_overview_active()
-        || state.shell.exclusive_keyboard_surface().is_some()
+        || state.has_exclusive_keyboard_overlay()
         || state.has_active_pointer_constraint()
     {
         return None;
@@ -746,11 +746,23 @@ fn resolve_window_hit_geometry(
 }
 
 #[must_use]
+pub(crate) fn has_obstructing_layer_surface_or_popup_at(
+    state: &KylverState,
+    px: f64,
+    py: f64,
+) -> bool {
+    state
+        .layer_popup_or_upper_surface_under_point((px, py).into())
+        .is_some()
+}
+
+#[must_use]
 pub(crate) fn has_obstructing_panel_at(state: &KylverState, px: f64, py: f64) -> bool {
     state
         .shell
         .panels()
         .any(|panel| panel_obstructs(state, panel, px, py))
+        || has_obstructing_layer_surface_or_popup_at(state, px, py)
 }
 
 fn panel_obstructs(
@@ -805,7 +817,7 @@ fn contains_x11_point(geo: kylver_core::Rect, px: f64, py: f64) -> bool {
 fn pointer_is_reserved(state: &KylverState) -> bool {
     state.core.is_overview_active()
         || state.core.is_locked()
-        || state.shell.exclusive_keyboard_surface().is_some()
+        || state.has_exclusive_keyboard_overlay()
         || state.core.active_grab().is_some()
         || state.has_popup_grab()
         || state.dnd_active

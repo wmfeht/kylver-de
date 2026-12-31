@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn advertises_core_protocols_and_prunes_wlr_layer_shell() {
+fn advertises_core_protocols_and_wlr_layer_shell() {
     let harness = TestHarness::start(Size::new(1280, 720));
     let session = harness.connect();
 
@@ -17,6 +17,7 @@ fn advertises_core_protocols_and_prunes_wlr_layer_shell() {
         "wl_data_device_manager",
         "zwp_relative_pointer_manager_v1",
         "zwp_pointer_constraints_v1",
+        "zwlr_layer_shell_v1",
     ] {
         assert!(
             session.state.globals.contains(required),
@@ -25,9 +26,10 @@ fn advertises_core_protocols_and_prunes_wlr_layer_shell() {
         );
     }
 
-    assert!(
-        !session.state.globals.contains("zwlr_layer_shell_v1"),
-        "wlr-layer-shell must stay pruned from kylver-de"
+    assert_eq!(
+        probe_global_version(harness.handle.socket_path(), "zwlr_layer_shell_v1"),
+        Some(5),
+        "zwlr_layer_shell_v1 must be advertised at version 5 to unsandboxed clients"
     );
     assert!(
         !session.state.globals.contains("xwayland_shell_v1"),
@@ -35,6 +37,33 @@ fn advertises_core_protocols_and_prunes_wlr_layer_shell() {
     );
 
     harness.handle.stop().expect("clean headless shutdown");
+}
+
+#[derive(Default)]
+struct GlobalVersionProbe {
+    versions: HashMap<String, u32>,
+}
+
+dispatch!(GlobalVersionProbe, wl_registry::WlRegistry, () => on_probe_registry);
+
+fn on_probe_registry(state: &mut GlobalVersionProbe, event: wl_registry::Event) {
+    if let wl_registry::Event::Global {
+        interface, version, ..
+    } = event
+    {
+        state.versions.insert(interface, version);
+    }
+}
+
+fn probe_global_version(socket_path: &Path, interface: &str) -> Option<u32> {
+    let stream = UnixStream::connect(socket_path).expect("connect global probe client");
+    let conn = Connection::from_socket(stream).expect("create probe Wayland connection");
+    let mut queue = conn.new_event_queue::<GlobalVersionProbe>();
+    let qh = queue.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut probe = GlobalVersionProbe::default();
+    queue.roundtrip(&mut probe).expect("probe roundtrip");
+    probe.versions.get(interface).copied()
 }
 
 #[test]

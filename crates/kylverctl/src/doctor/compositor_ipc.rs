@@ -102,11 +102,17 @@ fn compositor_status(socket: &Path, snapshot: &CompositorSnapshot) -> DoctorChec
     if let Some(ref mode) = snapshot.shell_ownership_mode {
         status_details.push(format!("shell_ownership_mode={mode}"));
     }
+    if let Some(ref reason) = snapshot.shell_disable_reason {
+        status_details.push(format!("shell_disable_reason={reason}"));
+    }
     if let Some(ref sup) = snapshot.shell_supervisor_state {
         status_details.push(format!("shell_supervisor_state={sup}"));
     }
     if let Some(restarts) = snapshot.shell_restart_count {
         status_details.push(format!("shell_restart_count={restarts}"));
+    }
+    if !snapshot.layer_surfaces.is_empty() {
+        status_details.push(format!("layer_surfaces={}", snapshot.layer_surfaces.len()));
     }
 
     DoctorCheck {
@@ -155,15 +161,33 @@ fn check_live_shell_health(snapshot: &CompositorSnapshot) -> DoctorCheck {
     }
 
     if ownership == "disabled" || supervisor == "disabled" {
+        let reason = snapshot
+            .shell_disable_reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unspecified");
+        let active_layers = snapshot
+            .layer_surfaces
+            .iter()
+            .filter(|layer| layer.mapped)
+            .count();
+        let layer_noun = if active_layers == 1 {
+            "surface"
+        } else {
+            "surfaces"
+        };
+        let detail = format!(
+            "{detail}, reason={reason}, active_layer_surfaces={active_layers}, window stash cgroup freezing is withheld while kylver-shell is disabled"
+        );
         return DoctorCheck {
             id: "compositor_ipc.shell",
             category: "compositor_ipc",
-            status: CheckStatus::Warn,
-            summary: "kylver-shell is disabled (--no-shell)".to_owned(),
-            detail: Some(detail),
-            remediation: Some(
-                "Restart kylver without `--no-shell` to enable the desktop shell".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!(
+                "kylver-shell is disabled ({reason}); {active_layers} wlr-layer-shell {layer_noun} active"
             ),
+            detail: Some(detail),
+            remediation: None,
         };
     }
 

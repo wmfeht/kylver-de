@@ -3,7 +3,7 @@
 use kylver_gpu::wgpu;
 use std::{collections::HashSet, time::Instant};
 
-use kylver_core::{OVERVIEW_FILTER_HUD_INSET, Rect};
+use kylver_core::{LayerLevel, OVERVIEW_FILTER_HUD_INSET, OutputInsets, Rect};
 use kylver_gpu::{
     BlurPassStats, ClientBufferId, GpuError, ImportedClientTexture, MemfdPanelHost, PhysicalRect,
     SceneItem, VulkanHostContext,
@@ -16,6 +16,10 @@ use super::{
     FrameRenderRequest, StageBSceneHost,
     backdrop::{BackdropOutputGeometry, PlannedPanelBackdrop},
     damage_snapshot::{DamageSnapshotInput, build_output_damage_snapshot},
+    layer_surfaces::{
+        LayerEmitCtx, NON_OVERLAY_LAYER_LEVELS, OVERLAY_LAYER_LEVELS, emit_layer_level,
+        emit_layer_popups_for_layers,
+    },
     output_viewport::{
         IntermediateResolveTarget, OutputSceneViewport, encode_intermediate_to_target_pass,
     },
@@ -75,29 +79,39 @@ fn compute_local_drop_preview(
 fn compute_viewport_clip(
     viewport: &OutputSceneViewport,
     flags: (bool, bool, bool, bool),
-    insets: (i32, f32),
+    insets: (OutputInsets, OutputInsets, f32),
 ) -> Option<Rect> {
     let (overview_active, isolating_window, is_workspace_sliding, has_fullscreen) = flags;
-    let (top_inset, overview_avail_top) = insets;
+    let (output_insets, overview_insets, overview_avail_top) = insets;
     if isolating_window {
         return None;
     }
     let [w, h] = viewport.src_logical_size;
     if overview_active {
+        let left = overview_insets.left.max(0) as f32;
+        let right = overview_insets.right.max(0) as f32;
+        let bottom = overview_insets.bottom.max(0) as f32;
         return Some(Rect::new(
-            0.0,
+            left,
             overview_avail_top,
-            w,
-            (h - overview_avail_top).max(1.0),
+            (w - left - right).max(1.0),
+            (h - overview_avail_top - bottom).max(1.0),
         ));
     }
-    let slide_clip_bar = is_workspace_sliding && top_inset > 0;
-    if slide_clip_bar && !has_fullscreen {
+    let has_slide_insets = output_insets.top > 0
+        || output_insets.bottom > 0
+        || output_insets.left > 0
+        || output_insets.right > 0;
+    if is_workspace_sliding && has_slide_insets && !has_fullscreen {
+        let left = output_insets.left.max(0) as f32;
+        let top = output_insets.top.max(0) as f32;
+        let right = output_insets.right.max(0) as f32;
+        let bottom = output_insets.bottom.max(0) as f32;
         return Some(Rect::new(
-            0.0,
-            top_inset as f32,
-            w,
-            (h - top_inset as f32).max(1.0),
+            left,
+            top,
+            (w - left - right).max(1.0),
+            (h - top - bottom).max(1.0),
         ));
     }
     None
@@ -308,13 +322,20 @@ pub(super) fn build_overview_emit_ctx<'a>(
     isolating_window: bool,
 ) -> OverviewEmitCtx<'a> {
     let vp = &prepared.viewport;
-    let top_inset = vp
+    let output_insets = vp
         .core_output_snap
         .as_ref()
-        .map_or_else(|| state.core.top_inset(), |o| o.insets.top)
-        .max(0);
+        .map_or_else(
+            || OutputInsets::new(state.core.top_inset(), 0, 0, 0),
+            |o| o.insets,
+        )
+        .clamped();
+    let overview_insets = state
+        .core
+        .effective_overview_insets(vp.scene_output_id)
+        .clamped();
     let has_filter_bar = prepared.overview_active;
-    let avail_top = top_inset as f32
+    let avail_top = overview_insets.top.max(0) as f32
         + if has_filter_bar {
             OVERVIEW_FILTER_HUD_INSET
         } else {
@@ -333,7 +354,7 @@ pub(super) fn build_overview_emit_ctx<'a>(
             state.reconciler.is_workspace_sliding(),
             prepared.has_fullscreen,
         ),
-        (top_inset, avail_top),
+        (output_insets, overview_insets, avail_top),
     );
     OverviewEmitCtx {
         state,
@@ -347,7 +368,7 @@ pub(super) fn build_overview_emit_ctx<'a>(
         overview_active: prepared.overview_active,
         isolating_window,
         has_filter_bar,
-        top_inset,
+        insets: overview_insets,
         avail_top,
         scroll,
         viewport_clip,
@@ -419,17 +440,30 @@ struct Stage2EncodeOutput {
 impl StageBSceneHost {
     fn emit_upper_scene_layers<'a>(
         &self,
-        ctxs: (&PanelLayerPlanCtx<'_>, &WindowEmitCtx<'a, '_>),
+        ctxs: (
+            &PanelLayerPlanCtx<'_>,
+            &LayerEmitCtx<'_>,
+            &WindowEmitCtx<'a, '_>,
+        ),
         prepared_and_state: (&'a PreparedFrameScene, &'a KylverState, bool),
         out: (&mut Vec<SceneItem<'a>>, &mut Vec<PlannedPanelBackdrop>),
     ) {
-        let (panel_ctx, win_ctx) = ctxs;
+        let (panel_ctx, layer_ctx, win_ctx) = ctxs;
         let (prepared, state, isolating_window) = prepared_and_state;
         let (pending_items, planned_backdrops) = out;
-        emit_panel_layer_items(panel_ctx, PanelLayer::Bar, pending_items, planned_backdrops);
+        let (_, top_above_stage) = layer_ctx.top_chrome_placement();
+        if top_above_stage {
+            emit_panel_layer_items(panel_ctx, PanelLayer::Bar, pending_items, planned_backdrops);
+        }
         emit_xdg_popups_layer(pending_items, win_ctx, &prepared.ordered_windows);
         emit_override_redirect_layer(pending_items, win_ctx);
-        emit_panel_layer_items(panel_ctx, PanelLayer::Top, pending_items, planned_backdrops);
+        if top_above_stage {
+            emit_layer_level(pending_items, layer_ctx, LayerLevel::Top);
+            emit_layer_popups_for_layers(pending_items, layer_ctx, NON_OVERLAY_LAYER_LEVELS);
+            emit_panel_layer_items(panel_ctx, PanelLayer::Top, pending_items, planned_backdrops);
+        }
+        emit_layer_level(pending_items, layer_ctx, LayerLevel::Overlay);
+        emit_layer_popups_for_layers(pending_items, layer_ctx, OVERLAY_LAYER_LEVELS);
         emit_panel_layer_items(
             panel_ctx,
             PanelLayer::Overlay,
@@ -493,6 +527,7 @@ impl StageBSceneHost {
 
     fn emit_background_layers(
         panel_ctx: &PanelLayerPlanCtx<'_>,
+        layer_ctx: &LayerEmitCtx<'_>,
         prepared: &PreparedFrameScene,
         pending_items: &mut Vec<SceneItem<'_>>,
         planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
@@ -503,18 +538,27 @@ impl StageBSceneHost {
             prepared.viewport.src_logical_size,
             &prepared.hdr_ctx,
         );
+        emit_layer_level(pending_items, layer_ctx, LayerLevel::Background);
         emit_panel_layer_items(
             panel_ctx,
             PanelLayer::Background,
             pending_items,
             planned_backdrops,
         );
+        emit_layer_level(pending_items, layer_ctx, LayerLevel::Bottom);
         emit_panel_layer_items(
             panel_ctx,
             PanelLayer::Bottom,
             pending_items,
             planned_backdrops,
         );
+        let (top_behind_overview, _) = layer_ctx.top_chrome_placement();
+        if top_behind_overview {
+            emit_panel_layer_items(panel_ctx, PanelLayer::Bar, pending_items, planned_backdrops);
+            emit_layer_level(pending_items, layer_ctx, LayerLevel::Top);
+            emit_layer_popups_for_layers(pending_items, layer_ctx, NON_OVERLAY_LAYER_LEVELS);
+            emit_panel_layer_items(panel_ctx, PanelLayer::Top, pending_items, planned_backdrops);
+        }
     }
 
     fn collect_stage1_items<'a>(
@@ -548,8 +592,24 @@ impl StageBSceneHost {
             prepared,
             (target_format, &deco_external_gens, dirty_panels, is_scanout),
         );
+        let layer_ctx = LayerEmitCtx {
+            state,
+            synced: &prepared.synced,
+            viewport: &prepared.viewport,
+            hdr_ctx: &prepared.hdr_ctx,
+            px_per_logical: physical_pixels_per_logical(
+                prepared.viewport.scene_phys_size,
+                prepared.viewport.src_logical_size,
+                prepared.viewport.scene_transform,
+            ),
+            isolating_window,
+            has_fullscreen: prepared.has_fullscreen,
+            overview_active: prepared.overview_active,
+            show_top_chrome: state.overview_show_top_chrome(),
+        };
         Self::emit_background_layers(
             &panel_ctx,
+            &layer_ctx,
             prepared,
             &mut pending_items,
             &mut planned_backdrops,
@@ -583,7 +643,7 @@ impl StageBSceneHost {
         }
         emit_bell_and_overview_huds(&mut pending_items, &ov_ctx);
         self.emit_upper_scene_layers(
-            (&panel_ctx, &win_ctx),
+            (&panel_ctx, &layer_ctx, &win_ctx),
             (prepared, state, isolating_window),
             (&mut pending_items, &mut planned_backdrops),
         );
@@ -1286,5 +1346,80 @@ fn new_stage2_encode_state<'a>(
             ..BlurPassStats::default()
         },
         has_cleared_target: false,
+    }
+}
+
+#[cfg(test)]
+mod layer_shell_clip_tests {
+    use super::*;
+    use kylver_gpu::OutputTransform;
+
+    fn test_viewport(w: f32, h: f32) -> OutputSceneViewport {
+        let spec = OutputRenderTargetSpec {
+            output_id: kylver_core::OutputId(1),
+            logical_rect: Rect::new(0.0, 0.0, w, h),
+            physical_size: (w as u32, h as u32),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            mirror_source: None,
+            target_encoding: kylver_gpu::OutputTargetEncoding::SdrSrgb,
+            hdr_swap_rb: false,
+            color_matrix: None,
+        };
+        OutputSceneViewport {
+            spec,
+            effective_scale: 1.0,
+            target_logical: [w, h],
+            scene_output_id: kylver_core::OutputId(1),
+            core_output_snap: None,
+            multi_output: false,
+            src_origin: (0.0, 0.0),
+            src_logical_size: [w, h],
+            mirror_letterbox: None,
+            active_color_matrix: None,
+            scene_phys_size: (w as u32, h as u32),
+            scene_scale: 1.0,
+            scene_transform: OutputTransform::Normal,
+        }
+    }
+
+    #[test]
+    fn compute_viewport_clip_applies_four_edge_insets_for_slide_and_overview() {
+        let vp = test_viewport(1920.0, 1080.0);
+        let four_insets = OutputInsets::new(32, 64, 24, 48);
+
+        let slide_clip = compute_viewport_clip(
+            &vp,
+            (false, false, true, false),
+            (four_insets, four_insets, 0.0),
+        );
+        assert_eq!(
+            slide_clip,
+            Some(Rect::new(24.0, 32.0, 1920.0 - 72.0, 1080.0 - 96.0))
+        );
+
+        let slide_fs = compute_viewport_clip(
+            &vp,
+            (false, false, true, true),
+            (four_insets, four_insets, 0.0),
+        );
+        assert_eq!(slide_fs, None);
+
+        let ov_shown = compute_viewport_clip(
+            &vp,
+            (true, false, false, false),
+            (four_insets, four_insets, 80.0),
+        );
+        assert_eq!(
+            ov_shown,
+            Some(Rect::new(24.0, 80.0, 1920.0 - 72.0, 1080.0 - 144.0))
+        );
+
+        let ov_hidden = compute_viewport_clip(
+            &vp,
+            (true, false, false, false),
+            (four_insets, OutputInsets::default(), 48.0),
+        );
+        assert_eq!(ov_hidden, Some(Rect::new(0.0, 48.0, 1920.0, 1080.0 - 48.0)));
     }
 }

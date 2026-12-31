@@ -2,11 +2,10 @@
 
 use kylver_core::{
     Action, DEFAULT_OVERVIEW_LABEL_GAP, OVERVIEW_FILTER_BAR_TOP_MARGIN, OVERVIEW_FILTER_HUD_INSET,
-    OverviewItemId, OverviewLaunchFailure, OverviewSectionHeaderGeometry, OverviewState,
-    ReconciledWindow, Rect, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT, WindowId,
+    OutputInsets, OverviewItemId, OverviewLaunchFailure, OverviewSectionHeaderGeometry,
+    OverviewState, ReconciledWindow, Rect, SECTION_HEADER_GAP, SECTION_HEADER_HEIGHT, WindowId,
     hit_test_card_or_label_scrolled,
 };
-use kylver_protocol::wayland::server::kylver_shell_manager_v1::PanelLayer;
 use kylver_ssd::{
     DEFAULT_LABEL_HEIGHT, OVERVIEW_EMPTY_STATE_HEIGHT, OVERVIEW_EMPTY_WORKSPACE_HINT_HEIGHT,
     OverviewFilterBarSpec, OverviewHudSpec, OverviewLaunchFailureAction, OverviewLaunchFailureInfo,
@@ -18,8 +17,6 @@ use smithay::{
     input::pointer::MotionEvent,
     utils::{Logical, Point, SERIAL_COUNTER},
 };
-
-use crate::shell_protocol::panel_layer_rank;
 
 use super::KylverState;
 
@@ -130,7 +127,25 @@ struct OverviewOutputMetrics {
     origin_y: f32,
     width: f32,
     height: f32,
-    top_inset: i32,
+    insets: OutputInsets,
+}
+
+impl OverviewOutputMetrics {
+    fn usable_origin_x(self) -> f32 {
+        self.origin_x + self.insets.left.max(0) as f32
+    }
+
+    fn usable_width(self) -> f32 {
+        (self.width - self.insets.left.max(0) as f32 - self.insets.right.max(0) as f32).max(1.0)
+    }
+
+    fn usable_height(self) -> f32 {
+        (self.height - self.insets.bottom.max(0) as f32).max(1.0)
+    }
+
+    fn top_inset(self) -> i32 {
+        self.insets.top.max(0)
+    }
 }
 
 fn is_finite_point(pt: Point<f32, Logical>) -> bool {
@@ -334,13 +349,15 @@ pub(crate) fn build_overview_filter_bar_spec(
 
 impl KylverState {
     fn overview_output_metrics(&self) -> OverviewOutputMetrics {
-        match self.core.output(self.core.focused_output()) {
+        let focused = self.core.focused_output();
+        let insets = self.core.effective_overview_insets(focused);
+        match self.core.output(focused) {
             Some(o) => OverviewOutputMetrics {
                 origin_x: o.logical_rect.x,
                 origin_y: o.logical_rect.y,
                 width: o.logical_rect.width.max(1.0),
                 height: o.logical_rect.height.max(1.0),
-                top_inset: o.insets.top.max(0),
+                insets,
             },
             None => {
                 let sz = self.core.output_size();
@@ -349,7 +366,7 @@ impl KylverState {
                     origin_y: 0.0,
                     width: sz.width.max(1) as f32,
                     height: sz.height.max(1) as f32,
-                    top_inset: self.core.top_inset().max(0),
+                    insets,
                 }
             }
         }
@@ -357,9 +374,8 @@ impl KylverState {
 
     fn compiled_overview_filter_bar(&mut self) -> (Rect, Option<Rect>) {
         let metrics = self.overview_output_metrics();
-        let max_hud_width = (metrics.width.round().max(1.0) as u32)
-            .saturating_sub(48)
-            .max(1);
+        let usable_w = metrics.usable_width();
+        let max_hud_width = (usable_w.round().max(1.0) as u32).saturating_sub(48).max(1);
         let spec = build_overview_filter_bar_spec(self, max_hud_width);
         let snap = self.theme_store.snapshot();
         let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
@@ -368,13 +384,13 @@ impl KylverState {
             ThemeRef::new(&snap.tokens, theme_rev),
         );
         let local_bar = overview_filter_bar_rect(OverviewBarPlacement {
-            viewport_w: metrics.width,
-            top_inset: metrics.top_inset,
+            viewport_w: usable_w,
+            top_inset: metrics.top_inset(),
             bar_w: compiled.width as f32,
             bar_h: compiled.height as f32,
         });
         let bar_rect = Rect::new(
-            metrics.origin_x + local_bar.x,
+            metrics.usable_origin_x() + local_bar.x,
             metrics.origin_y + local_bar.y,
             local_bar.width,
             local_bar.height,
@@ -398,9 +414,8 @@ impl KylverState {
     ) -> Option<(Rect, Option<Rect>, Option<Rect>)> {
         let failure = self.core.overview().launch_failure.clone()?;
         let metrics = self.overview_output_metrics();
-        let max_width = (metrics.width.round().max(1.0) as u32)
-            .saturating_sub(48)
-            .max(1);
+        let usable_w = metrics.usable_width();
+        let max_width = (usable_w.round().max(1.0) as u32).saturating_sub(48).max(1);
         let spec = build_overview_launch_failure_spec(self, &failure, max_width);
         let snap = self.theme_store.snapshot();
         let theme_rev = snap.revision ^ self.decoration_registry.revision().rotate_left(32);
@@ -410,15 +425,15 @@ impl KylverState {
         );
         let local = crate::backend::scene::overview_target_strip_rect(
             crate::backend::scene::OverviewStripPlacement {
-                viewport_w: metrics.width,
-                viewport_h: metrics.height,
-                avail_top: metrics.top_inset as f32 + OVERVIEW_FILTER_HUD_INSET,
+                viewport_w: usable_w,
+                viewport_h: metrics.usable_height(),
+                avail_top: metrics.top_inset() as f32 + OVERVIEW_FILTER_HUD_INSET,
                 strip_w: compiled.width as f32,
                 strip_h: compiled.height as f32,
             },
         );
         let strip_rect = Rect::new(
-            metrics.origin_x + local.x,
+            metrics.usable_origin_x() + local.x,
             metrics.origin_y + local.y,
             local.width,
             local.height,
@@ -488,19 +503,18 @@ impl KylverState {
             return None;
         }
         let metrics = self.overview_output_metrics();
-        let max_hud_width = (metrics.width.round().max(1.0) as u32)
-            .saturating_sub(48)
-            .max(1);
-        let avail_top = metrics.top_inset as f32 + OVERVIEW_FILTER_HUD_INSET;
+        let usable_w = metrics.usable_width();
+        let max_hud_width = (usable_w.round().max(1.0) as u32).saturating_sub(48).max(1);
+        let avail_top = metrics.top_inset() as f32 + OVERVIEW_FILTER_HUD_INSET;
         let local = overview_empty_state_rect(OverviewEmptyStatePlacement {
-            viewport_w: metrics.width,
-            viewport_h: metrics.height,
+            viewport_w: usable_w,
+            viewport_h: metrics.usable_height(),
             avail_top,
             empty_w: quantize_empty_state_width(max_hud_width) as f32,
             empty_h: OVERVIEW_EMPTY_STATE_HEIGHT as f32,
         });
         Some(Rect::new(
-            metrics.origin_x + local.x,
+            metrics.usable_origin_x() + local.x,
             metrics.origin_y + local.y,
             local.width,
             local.height,
@@ -568,29 +582,18 @@ impl KylverState {
         })
     }
 
-    fn overview_viewport_rect(&self, _overview: &OverviewState) -> Rect {
-        let top_hud_inset = OVERVIEW_FILTER_HUD_INSET;
-        match self.core.output(self.core.focused_output()) {
-            Some(o) => {
-                let top_clip = o.insets.top.max(0) as f32 + top_hud_inset;
-                Rect::new(
-                    o.logical_rect.x,
-                    o.logical_rect.y + top_clip,
-                    o.logical_rect.width,
-                    (o.logical_rect.height - top_clip).max(0.0),
-                )
-            }
-            None => {
-                let sz = self.core.output_size();
-                let top_clip = self.core.top_inset().max(0) as f32 + top_hud_inset;
-                Rect::new(
-                    0.0,
-                    top_clip,
-                    sz.width.max(1) as f32,
-                    (sz.height.max(1) as f32 - top_clip).max(0.0),
-                )
-            }
-        }
+    pub(super) fn overview_viewport_rect(&self, _overview: &OverviewState) -> Rect {
+        let metrics = self.overview_output_metrics();
+        let left = metrics.insets.left.max(0) as f32;
+        let right = metrics.insets.right.max(0) as f32;
+        let top_clip = metrics.top_inset() as f32 + OVERVIEW_FILTER_HUD_INSET;
+        let bottom = metrics.insets.bottom.max(0) as f32;
+        Rect::new(
+            metrics.origin_x + left,
+            metrics.origin_y + top_clip,
+            (metrics.width - left - right).max(0.0),
+            (metrics.height - top_clip - bottom).max(0.0),
+        )
     }
 
     fn fallback_overview_preview_item_at(
@@ -729,13 +732,7 @@ impl KylverState {
             return;
         }
         let pos = self.pointer_location;
-        if self
-            .shell_panel_under_pointer_in_layers(
-                panel_layer_rank(PanelLayer::Bar),
-                panel_layer_rank(PanelLayer::Overlay),
-            )
-            .is_some()
-        {
+        if self.overview_chrome_under_point(pos).is_some() {
             self.clear_overview_hover();
             return;
         }
@@ -811,10 +808,7 @@ impl KylverState {
             return;
         }
 
-        if let Some(panel_hit) = self.shell_panel_under_pointer_in_layers(
-            panel_layer_rank(PanelLayer::Bar),
-            panel_layer_rank(PanelLayer::Overlay),
-        ) {
+        if let Some(panel_hit) = self.overview_chrome_under_point(next) {
             self.forward_overview_motion_to_panel(panel_hit, next, time_msec);
             return;
         }

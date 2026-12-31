@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -7,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use clap::Parser;
 use kylver_luau::{ExtensionManager, HostBridge};
+use kylver_protocol::ipc::sd_notify_ready;
 use kylver_services::{
     BatterySnapshot, BatteryState, PamAuthenticator, ServiceHub, ServicePaths, ShellConfig,
     SystemPamAuthenticator, ThemeService,
@@ -29,6 +31,9 @@ use kylver_shell_ui::{
     TooltipSurface, ZoneIndicatorsHook, lock_screen_font_setup, lock_screen_view,
     status_bar_factory_with_zone_indicators_and_anchors,
 };
+use kylver_tokens::{
+    NO_SHELL_ENV_VAR, ShellDisableReason, default_shell_process_config_paths, resolve_shell_enabled,
+};
 use tempfile::NamedTempFile;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -42,6 +47,9 @@ mod search_providers_watch;
     about = "Kylver out-of-process GPU-free desktop shell daemon"
 )]
 struct Cli {
+    #[arg(long, default_value_t = false)]
+    check_enabled: bool,
+
     #[arg(long, default_value_t = false)]
     locker: bool,
 
@@ -649,23 +657,51 @@ fn build_native_locker(cli: &Cli) -> (NativeSessionLocker, String, Option<Locker
     (locker, resolved_pam, media_runtime)
 }
 
-fn main() -> Result<()> {
-    init_tracing();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartupDecision {
+    CheckEnabled { enabled: bool },
+    ExitDisabled { reason: Option<ShellDisableReason> },
+    RunLocker,
+    RunDaemon,
+}
 
-    let cli = Cli::parse();
-    if cli.locker {
-        let (locker, pam_service, _media_runtime) = build_native_locker(&cli);
-        info!(
-            pam_service = %pam_service,
-            no_watchers = cli.no_watchers,
-            "starting GPU-free kylver-shell --locker"
-        );
-        return locker
-            .run()
-            .context("kylver-shell --locker exited with error");
+fn resolve_startup_decision_with(
+    cli: &Cli,
+    resolve_enabled: impl FnOnce() -> (bool, Option<ShellDisableReason>),
+) -> StartupDecision {
+    if cli.check_enabled {
+        return StartupDecision::CheckEnabled {
+            enabled: resolve_enabled().0,
+        };
     }
+    if cli.locker {
+        return StartupDecision::RunLocker;
+    }
+    let (enabled, reason) = resolve_enabled();
+    if enabled {
+        StartupDecision::RunDaemon
+    } else {
+        StartupDecision::ExitDisabled { reason }
+    }
+}
 
-    let bundle = build_shell_bundle(&cli)?;
+fn handle_disabled_startup(
+    reason: Option<ShellDisableReason>,
+    notify_socket: Option<&OsStr>,
+    notify_ready: impl FnOnce(&str),
+) {
+    info!(
+        reason = ?reason,
+        "kylver-shell disabled via configuration; exiting cleanly"
+    );
+    // Notify systemd Type=notify so exiting 0 does not trigger Result=protocol restarts.
+    if notify_socket.is_some_and(|value| !value.is_empty()) {
+        notify_ready("kylver-shell disabled");
+    }
+}
+
+fn run_daemon(cli: &Cli) -> Result<()> {
+    let bundle = build_shell_bundle(cli)?;
 
     info!(
         floating = cli.floating,
@@ -692,6 +728,51 @@ fn main() -> Result<()> {
     .context("kylver-shell event loop exited with error")
 }
 
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let decision = resolve_startup_decision_with(&cli, || {
+        let env_no_shell = std::env::var(NO_SHELL_ENV_VAR).ok();
+        resolve_shell_enabled(
+            false,
+            env_no_shell.as_deref(),
+            &default_shell_process_config_paths(),
+        )
+    });
+
+    if let StartupDecision::CheckEnabled { enabled } = decision {
+        if enabled {
+            return Ok(());
+        }
+        std::process::exit(1);
+    }
+
+    init_tracing();
+
+    match decision {
+        StartupDecision::RunLocker => {
+            let (locker, pam_service, _media_runtime) = build_native_locker(&cli);
+            info!(
+                pam_service = %pam_service,
+                no_watchers = cli.no_watchers,
+                "starting GPU-free kylver-shell --locker"
+            );
+            locker
+                .run()
+                .context("kylver-shell --locker exited with error")
+        }
+        StartupDecision::ExitDisabled { reason } => {
+            handle_disabled_startup(
+                reason,
+                std::env::var_os("NOTIFY_SOCKET").as_deref(),
+                sd_notify_ready,
+            );
+            Ok(())
+        }
+        StartupDecision::RunDaemon => run_daemon(&cli),
+        StartupDecision::CheckEnabled { .. } => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -700,6 +781,7 @@ mod tests {
 
     fn offline_cli(extensions_dir: Option<PathBuf>) -> Cli {
         Cli {
+            check_enabled: false,
             locker: false,
             pam_service: None,
             floating: false,
@@ -726,6 +808,7 @@ mod tests {
         assert_eq!(
             defaults,
             Cli {
+                check_enabled: false,
                 locker: false,
                 pam_service: None,
                 floating: false,
@@ -1058,5 +1141,133 @@ return ext
         assert_eq!(no_ext_bundle.loaded_extension_count, 0);
         assert!(no_ext_bundle.loaded_extension_ids.is_empty());
         assert_builtin_panels(&no_ext_bundle);
+    }
+
+    #[test]
+    fn cli_parses_check_enabled_flag() {
+        let cli =
+            Cli::try_parse_from(["kylver-shell", "--check-enabled"]).expect("parse check-enabled");
+        assert!(cli.check_enabled);
+        assert!(!cli.locker);
+    }
+
+    #[test]
+    fn startup_decision_resolves_check_enabled_and_daemon_modes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let shell_toml = tmp.path().join("shell.toml");
+        let kylver_toml = tmp.path().join("kylver.toml");
+        let paths = [shell_toml.clone(), kylver_toml.clone()];
+
+        let check_cli =
+            Cli::try_parse_from(["kylver-shell", "--check-enabled"]).expect("parse check-enabled");
+        let daemon_cli = Cli::try_parse_from(["kylver-shell"]).expect("parse daemon");
+
+        assert_eq!(
+            resolve_startup_decision_with(&check_cli, || resolve_shell_enabled(
+                false, None, &paths
+            )),
+            StartupDecision::CheckEnabled { enabled: true }
+        );
+        assert_eq!(
+            resolve_startup_decision_with(&daemon_cli, || resolve_shell_enabled(
+                false, None, &paths
+            )),
+            StartupDecision::RunDaemon
+        );
+
+        std::fs::write(&shell_toml, "[shell]\nenabled = false\n").expect("write shell.toml");
+        assert_eq!(
+            resolve_startup_decision_with(&check_cli, || resolve_shell_enabled(
+                false, None, &paths
+            )),
+            StartupDecision::CheckEnabled { enabled: false }
+        );
+        assert_eq!(
+            resolve_startup_decision_with(&daemon_cli, || resolve_shell_enabled(
+                false, None, &paths
+            )),
+            StartupDecision::ExitDisabled {
+                reason: Some(ShellDisableReason::Config)
+            }
+        );
+
+        std::fs::write(&kylver_toml, "[shell]\nenabled = true\n").expect("write kylver.toml");
+        assert_eq!(
+            resolve_startup_decision_with(&check_cli, || resolve_shell_enabled(
+                false, None, &paths
+            )),
+            StartupDecision::CheckEnabled { enabled: true }
+        );
+        assert_eq!(
+            resolve_startup_decision_with(&daemon_cli, || resolve_shell_enabled(
+                false, None, &paths
+            )),
+            StartupDecision::RunDaemon
+        );
+
+        assert_eq!(
+            resolve_startup_decision_with(&check_cli, || resolve_shell_enabled(
+                false,
+                Some("1"),
+                &paths
+            )),
+            StartupDecision::CheckEnabled { enabled: false }
+        );
+        assert_eq!(
+            resolve_startup_decision_with(&daemon_cli, || resolve_shell_enabled(
+                false,
+                Some("true"),
+                &paths
+            )),
+            StartupDecision::ExitDisabled {
+                reason: Some(ShellDisableReason::EnvVar)
+            }
+        );
+    }
+
+    #[test]
+    fn startup_decision_locker_always_bypasses_config_and_env() {
+        let locker_cli = Cli::try_parse_from(["kylver-shell", "--locker"]).expect("parse locker");
+        let mut probed = false;
+        let decision = resolve_startup_decision_with(&locker_cli, || {
+            probed = true;
+            (false, Some(ShellDisableReason::EnvVar))
+        });
+        assert_eq!(decision, StartupDecision::RunLocker);
+        assert!(!probed, "--locker must bypass shell-enabled check entirely");
+
+        let tmp = TempDir::new().expect("tempdir");
+        let kylver_toml = tmp.path().join("kylver.toml");
+        std::fs::write(&kylver_toml, "[shell]\nenabled = false\n").expect("write kylver.toml");
+        let paths = [kylver_toml];
+        assert_eq!(
+            resolve_startup_decision_with(&locker_cli, || resolve_shell_enabled(
+                false,
+                Some("yes"),
+                &paths
+            )),
+            StartupDecision::RunLocker
+        );
+    }
+
+    #[test]
+    fn disabled_startup_notifies_systemd_only_when_notify_socket_is_non_empty() {
+        let mut sent = Vec::new();
+        handle_disabled_startup(Some(ShellDisableReason::Config), None, |msg| {
+            sent.push(msg.to_owned());
+        });
+        handle_disabled_startup(
+            Some(ShellDisableReason::EnvVar),
+            Some(OsStr::new("")),
+            |msg| sent.push(msg.to_owned()),
+        );
+        assert!(sent.is_empty());
+
+        handle_disabled_startup(
+            Some(ShellDisableReason::Config),
+            Some(OsStr::new("/run/user/1000/systemd/notify")),
+            |msg| sent.push(msg.to_owned()),
+        );
+        assert_eq!(sent, vec!["kylver-shell disabled"]);
     }
 }

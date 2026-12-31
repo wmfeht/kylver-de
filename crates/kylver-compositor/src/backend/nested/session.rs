@@ -116,7 +116,9 @@ impl Session {
         let security_contexts = SecurityContextHost::new()
             .context("failed to initialize security-context listener host")?;
 
-        let external_trust = (config.shell_ownership == ShellOwnershipMode::ExternalSystemd)
+        crate::apply_startup_shell_config(state, config);
+        let external_trust = (config.effective_base_shell_ownership()
+            == ShellOwnershipMode::ExternalSystemd)
             .then(|| ExternalShellTrustConfig::for_current_user(config.shell_binary.as_deref()));
 
         let session_env = build_session_env(
@@ -186,6 +188,7 @@ impl Session {
         info!(target: super::LOG_TARGET, wayland_display = %state.socket_name,
             control_socket = ?self.ipc_server.as_ref().map(IpcServer::socket_path),
             shell_ownership = self.shell_supervisor.mode().as_str(),
+            shell_disable_reason = ?state.shell_disable_reason.map(kylver_tokens::ShellDisableReason::as_str),
             adapter = %caps.adapter_name,
             software_vulkan = caps.is_software_rasterizer,
             surface_format = ?graphics.surface_host.format(),

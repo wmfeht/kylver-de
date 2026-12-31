@@ -8,6 +8,7 @@ use smithay::{
     desktop::PopupManager,
     input::pointer::CursorImageStatus,
     reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    utils::IsAlive,
     wayland::compositor::{SurfaceAttributes, TraversalAction, with_surface_tree_downward},
     xwayland::X11Surface,
 };
@@ -235,12 +236,39 @@ fn visit_captured_off_workspace_windows(
         .any(|(_, window)| visit_managed_window_surfaces(window, visitor))
 }
 
+fn visit_layer_surfaces(
+    state: &KylverState,
+    output_id: OutputId,
+    visitor: &mut impl FnMut(&WlSurface) -> bool,
+) -> bool {
+    if state.core.is_locked() {
+        return false;
+    }
+    let has_fullscreen = state.core.has_fullscreen_on_output(output_id);
+    for record in state.layer_shell.mapped_surfaces_for_output(output_id) {
+        if !record.is_visible(has_fullscreen) || !record.wl_surface.alive() {
+            continue;
+        }
+        if visitor(&record.wl_surface) {
+            return true;
+        }
+        for (popup, _) in PopupManager::popups_for_surface(&record.wl_surface) {
+            let popup_wl = popup.wl_surface();
+            if popup_wl.alive() && visitor(popup_wl) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn visit_output_auxiliary_surfaces(
     state: &KylverState,
     output_id: OutputId,
     visitor: &mut impl FnMut(&WlSurface) -> bool,
 ) -> bool {
-    visit_override_redirect_surfaces(state, output_id, visitor)
+    visit_layer_surfaces(state, output_id, visitor)
+        || visit_override_redirect_surfaces(state, output_id, visitor)
         || (pointer_belongs_to_output(state, output_id) && visit_pointer_surfaces(state, visitor))
         || visit_ime_popup_surfaces(state, output_id, visitor)
 }
@@ -361,5 +389,63 @@ pub(super) fn flush_overlay_frame_dones(state: &KylverState, dones: Vec<(PanelId
         {
             panel.resource.frame_done(slot_idx, frame_seq);
         }
+    }
+}
+
+#[cfg(test)]
+mod layer_shell_tests {
+    use super::*;
+    use crate::backend::scene::layer_surfaces::test_helpers::{TestLayerClient, make_state};
+    use kylver_core::{Action, Size};
+
+    #[test]
+    fn frame_callbacks_include_visible_layers_and_skip_occluded_or_locked() {
+        let (mut display, mut state) = make_state(Size::new(1280, 720));
+        let out_id = state.core.focused_output();
+        let mut client = TestLayerClient::connect(&mut display, &mut state);
+
+        let (top_wl, top_ls_id, _) =
+            client.create_mapped_layer(&mut display, &mut state, 2, "cb-top", (200, 40), 0);
+        let (popup_wl, _) = client.add_layer_popup(
+            &mut display,
+            &mut state,
+            &top_ls_id,
+            (0, 0, 100, 40),
+            (80, 60),
+            (0, 0),
+        );
+        client.request_frame(&top_wl);
+        client.pump(&mut display, &mut state);
+        assert!(has_visible_pending_frame_callbacks_for_output(
+            &state, out_id
+        ));
+        send_visible_frame_callbacks_for_output(&state, out_id, None);
+        assert!(!has_visible_pending_frame_callbacks_for_output(
+            &state, out_id
+        ));
+
+        client.request_frame(&popup_wl);
+        client.pump(&mut display, &mut state);
+        assert!(has_visible_pending_frame_callbacks_for_output(
+            &state, out_id
+        ));
+
+        client.create_fullscreen_window(&mut display, &mut state, out_id);
+        assert!(!has_visible_pending_frame_callbacks_for_output(
+            &state, out_id
+        ));
+
+        let (ov_wl, _, _) =
+            client.create_mapped_layer(&mut display, &mut state, 3, "cb-ov", (100, 30), 0);
+        client.request_frame(&ov_wl);
+        client.pump(&mut display, &mut state);
+        assert!(has_visible_pending_frame_callbacks_for_output(
+            &state, out_id
+        ));
+
+        state.dispatch(Action::LockSession);
+        assert!(!has_visible_pending_frame_callbacks_for_output(
+            &state, out_id
+        ));
     }
 }

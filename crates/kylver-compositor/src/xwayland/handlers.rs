@@ -39,7 +39,7 @@ impl XWaylandShellHandler for KylverState {
 
 impl XWaylandKeyboardGrabHandler for KylverState {
     fn keyboard_focus_for_xsurface(&self, surface: &WlSurface) -> Option<Self::KeyboardFocus> {
-        if self.core.is_locked() || self.shell.exclusive_keyboard_surface().is_some() {
+        if self.core.is_locked() || self.has_exclusive_keyboard_overlay() {
             return None;
         }
         if let Some(&win_id) = self.surface_to_window.get(&surface.id())
@@ -64,7 +64,7 @@ impl KylverState {
         if let Some(xwm) = self.xwm.as_mut() {
             let _ = xwm.raise_window(&surface);
         }
-        if self.shell.exclusive_keyboard_surface().is_some() {
+        if self.has_exclusive_keyboard_overlay() {
             return;
         }
         let keyboard = self.keyboard.clone();

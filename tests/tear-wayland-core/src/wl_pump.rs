@@ -138,8 +138,21 @@ pub fn pump_client_once<S>(
     client_state: &mut S,
 ) -> Option<String> {
     let _ = conn.flush();
-    if let Some(guard) = queue.prepare_read() {
-        let _ = guard.read();
+    for _ in 0..8 {
+        let _ = queue.dispatch_pending(client_state);
+        let Some(guard) = queue.prepare_read() else {
+            continue;
+        };
+        match guard.read() {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(wayland_client::backend::WaylandError::Io(err))
+                if err.kind() == std::io::ErrorKind::WouldBlock =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
     }
     let _ = queue.dispatch_pending(client_state);
     let _ = conn.flush();

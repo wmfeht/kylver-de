@@ -1884,9 +1884,11 @@ dependencies = [
  "anyhow",
  "clap",
  "kylver-luau",
+ "kylver-protocol",
  "kylver-services",
  "kylver-shell-core",
  "kylver-shell-ui",
+ "kylver-tokens",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -1997,6 +1999,8 @@ dependencies = [
  "rustix 1.1.6",
  "serde_json",
  "tempfile",
+ "toml",
+ "toml_edit",
 ]
 
 [[package]]
@@ -5309,6 +5313,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "kylver-tokens",
  "tempfile",
 ]
 

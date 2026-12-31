@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use kylver_core::{OutputId, Rect, WindowId, WindowPose};
+use kylver_core::{LayerLevel, OutputId, Rect, WindowId, WindowPose};
 use kylver_gpu::{
     BackdropBlurRegion, DecorationSurfaceId, MemfdPanelHost, MemfdPanelSurface, OutputTransform,
     PhysicalRect,
@@ -38,6 +38,11 @@ use super::{
     hdr_resolve::{
         OutputHdrFrameState, hash_icc_digest, hash_quad_color_uniforms, is_10bit_resolved_buffer,
         resolve_ime_parent_window_id, window_is_native_hdr,
+    },
+    layer_surfaces::{
+        NON_OVERLAY_LAYER_LEVELS, OVERLAY_LAYER_LEVELS, collect_layer_popups_back_to_front,
+        layer_popup_origin, snapped_surface_draw_rect, top_chrome_placement,
+        uses_tier2_window_backdrop,
     },
     panels::PanelDrawSpec,
     quads::{
@@ -372,6 +377,7 @@ fn project_chrome_content_and_halo(
     item: &OrderedVisibleWindow,
     pose: &WindowPose,
     content_rect: Rect,
+    has_layer_underlay: bool,
 ) -> (
     Option<kylver_gpu::PhysicalRect>,
     Option<kylver_gpu::PhysicalRect>,
@@ -382,7 +388,7 @@ fn project_chrome_content_and_halo(
         child_pose_sharing_pivot(pose, content_rect).projected_aabb()
     };
     let content_bounds = content_logical.and_then(|r| proj.project_rect(r));
-    let blur_halo_bounds = (item.floating
+    let blur_halo_bounds = (uses_tier2_window_backdrop(item.floating, has_layer_underlay)
         && !item.in_overview
         && item.transparency.blur_enabled
         && item.transparency.blur_px > 0)
@@ -455,8 +461,12 @@ fn build_window_chrome_element(
 
     let proj = input.projection();
     let chrome_bounds = proj.project_rect(chrome_logical)?;
+    let has_layer_underlay = input
+        .state
+        .layer_shell
+        .has_mapped_underlay_on_output(input.scene_output_id);
     let (content_bounds, blur_halo_bounds) =
-        project_chrome_content_and_halo(proj, item, pose, content_rect);
+        project_chrome_content_and_halo(proj, item, pose, content_rect, has_layer_underlay);
     let ring_eligible =
         pending_ssd.is_none() && blur_halo_bounds.is_none() && pose.is_identity_transform();
     let (surface_commit, chrome_ring_hole) = resolve_chrome_ring_damage(
@@ -1068,6 +1078,110 @@ fn push_pointer_and_dnd_elements(
     }
 }
 
+fn push_snapped_surface_tree_damage(
+    input: &DamageSnapshotInput<'_>,
+    root: &WlSurface,
+    origin: (f32, f32),
+    key_fn: impl Fn(u64) -> DamageElementKey,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    let proj = input.projection();
+    for (surf, sub_offset) in collect_surface_tree_back_to_front(root, (0, 0)) {
+        let Some(resolved) = input.synced.get(&surf) else {
+            continue;
+        };
+        let draw_rect =
+            snapped_surface_draw_rect(origin, sub_offset, resolved, input.px_per_logical);
+        let color = input.hdr_ctx.surface_color_and_icc(
+            input.state,
+            None,
+            &surf,
+            is_10bit_resolved_buffer(resolved),
+        );
+        let spec = SurfaceDamageSpec {
+            key: key_fn(hash_object_id(&surf.id())),
+            surface: &surf,
+            resolved,
+            draw_rect,
+            pose: None,
+            uv_rect: resolved.src_uv,
+            opacity: 1.0,
+            corner_radii_px: [0.0; 4],
+            clip_rect: None,
+            color_uniforms: color.uniforms,
+            icc_digest: color.icc_digest,
+        };
+        if let Some(elem) = build_surface_damage_element(input.tracker, &spec, proj) {
+            out.push(elem);
+        }
+    }
+}
+
+fn push_layer_level_elements(
+    input: &DamageSnapshotInput<'_>,
+    layer: LayerLevel,
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    if input.isolating_window || input.state.core.is_locked() {
+        return;
+    }
+    for record in input
+        .state
+        .layer_shell
+        .mapped_surfaces_for_output_and_layer(input.scene_output_id, layer)
+    {
+        if !record.wl_surface.alive() {
+            continue;
+        }
+        let layer_id = record.id.0;
+        push_snapped_surface_tree_damage(
+            input,
+            &record.wl_surface,
+            (record.geometry.x as f32, record.geometry.y as f32),
+            |surface_hash| DamageElementKey::LayerSurface {
+                layer_id,
+                surface_hash,
+            },
+            out,
+        );
+    }
+}
+
+fn push_layer_popup_elements(
+    input: &DamageSnapshotInput<'_>,
+    layers: &[LayerLevel],
+    out: &mut Vec<TrackedDamageElement>,
+) {
+    if input.isolating_window || input.state.core.is_locked() {
+        return;
+    }
+    for &layer in layers {
+        for record in input
+            .state
+            .layer_shell
+            .mapped_surfaces_for_output_and_layer(input.scene_output_id, layer)
+        {
+            if !record.wl_surface.alive() {
+                continue;
+            }
+            for (popup, popup_loc) in collect_layer_popups_back_to_front(record) {
+                let popup_wl = popup.wl_surface();
+                if !popup_wl.alive() {
+                    continue;
+                }
+                let origin = layer_popup_origin(record, popup_loc, popup.geometry().loc);
+                push_snapped_surface_tree_damage(
+                    input,
+                    popup_wl,
+                    (origin.0 as f32, origin.1 as f32),
+                    DamageElementKey::LayerPopupSurface,
+                    out,
+                );
+            }
+        }
+    }
+}
+
 pub(super) fn build_output_damage_snapshot(input: &DamageSnapshotInput<'_>) -> OutputSceneSnapshot {
     let global = OutputSceneGlobalState {
         physical_size: input.spec.physical_size,
@@ -1089,15 +1203,37 @@ pub(super) fn build_output_damage_snapshot(input: &DamageSnapshotInput<'_>) -> O
         };
     }
 
+    let (top_behind_overview, top_above_stage) = top_chrome_placement(
+        input.isolating_window || input.state.core.is_locked(),
+        input.has_fullscreen,
+        input.overview_active,
+        input.state.overview_show_top_chrome(),
+    );
     let mut elements =
         Vec::with_capacity(input.ordered_windows.len() * 2 + input.panel_specs.len() + 8);
+    push_layer_level_elements(input, LayerLevel::Background, &mut elements);
     push_panel_layer_elements(input, PanelLayer::Background, &mut elements);
+    push_layer_level_elements(input, LayerLevel::Bottom, &mut elements);
     push_panel_layer_elements(input, PanelLayer::Bottom, &mut elements);
+    if top_behind_overview {
+        push_panel_layer_elements(input, PanelLayer::Bar, &mut elements);
+        push_layer_level_elements(input, LayerLevel::Top, &mut elements);
+        push_layer_popup_elements(input, NON_OVERLAY_LAYER_LEVELS, &mut elements);
+        push_panel_layer_elements(input, PanelLayer::Top, &mut elements);
+    }
     push_managed_window_elements(input, &mut elements);
-    push_panel_layer_elements(input, PanelLayer::Bar, &mut elements);
+    if top_above_stage {
+        push_panel_layer_elements(input, PanelLayer::Bar, &mut elements);
+    }
     push_popup_elements(input, &mut elements);
     push_override_redirect_elements(input, &mut elements);
-    push_panel_layer_elements(input, PanelLayer::Top, &mut elements);
+    if top_above_stage {
+        push_layer_level_elements(input, LayerLevel::Top, &mut elements);
+        push_layer_popup_elements(input, NON_OVERLAY_LAYER_LEVELS, &mut elements);
+        push_panel_layer_elements(input, PanelLayer::Top, &mut elements);
+    }
+    push_layer_level_elements(input, LayerLevel::Overlay, &mut elements);
+    push_layer_popup_elements(input, OVERLAY_LAYER_LEVELS, &mut elements);
     push_panel_layer_elements(input, PanelLayer::Overlay, &mut elements);
     push_ime_popup_elements(input, &mut elements);
     push_pointer_and_dnd_elements(input, &mut elements);
@@ -1165,5 +1301,307 @@ mod tests {
             hash_panel_state(&panel_a, &panel_host),
             hash_panel_state(&panel_b, &panel_host)
         );
+    }
+}
+
+#[cfg(test)]
+mod layer_shell_tests {
+    use super::*;
+    use crate::backend::scene::{
+        hdr_resolve::OutputHdrFrameState,
+        layer_surfaces::test_helpers::{TestLayerClient, make_state},
+        types::ResolvedSurfaceBuffer,
+    };
+    use kylver_core::{Action, Size};
+    use kylver_gpu::{
+        ClientBufferId, OutputTargetEncoding, PanelId, SceneTextureKey, VulkanHostContext,
+    };
+    use smithay::reexports::wayland_server::Resource;
+
+    fn make_resolved(id: u64, size: (i32, i32)) -> ResolvedSurfaceBuffer {
+        ResolvedSurfaceBuffer {
+            texture_key: SceneTextureKey::ShmBuffer(ClientBufferId(id)),
+            buffer_id: Some(ClientBufferId(id)),
+            buffer_size: (size.0 as u32, size.1 as u32),
+            surface_size: size,
+            src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+            commit: None,
+            is_dmabuf: false,
+            dmabuf_format: None,
+            buffer_transform: OutputTransform::Normal,
+            is_opaque: false,
+            single_pixel_u32: None,
+            held_buffer: None,
+        }
+    }
+
+    fn make_panel_spec(id: u64, layer: PanelLayer) -> PanelDrawSpec {
+        PanelDrawSpec {
+            panel_id: PanelId(id),
+            layer,
+            rect: Rect::new(0.0, 0.0, 200.0, 32.0),
+            blur_regions: Vec::new(),
+        }
+    }
+
+    fn make_synced_for_all_layers(state: &KylverState) -> SyncedSurfaceBuffers {
+        let mut synced = SyncedSurfaceBuffers::default();
+        let mut next = 1_u64;
+        for record in state.layer_shell.all_mapped_records() {
+            for (surf, _) in collect_surface_tree_back_to_front(&record.wl_surface, (0, 0)) {
+                synced
+                    .surfaces
+                    .insert(surf.id(), make_resolved(next, (120, 40)));
+                next += 1;
+            }
+            for (popup, _) in PopupManager::popups_for_surface(&record.wl_surface) {
+                for (surf, _) in collect_surface_tree_back_to_front(popup.wl_surface(), (0, 0)) {
+                    synced
+                        .surfaces
+                        .insert(surf.id(), make_resolved(next, (80, 50)));
+                    next += 1;
+                }
+            }
+        }
+        synced
+    }
+
+    #[test]
+    fn damage_snapshot_orders_layers_subsurfaces_popups_overview_and_mirrors() {
+        let (mut display, mut state) = make_state(Size::new(1280, 720));
+        let out_id = state.core.focused_output();
+        let mut client = TestLayerClient::connect(&mut display, &mut state);
+
+        let (bg_wl, _, bg_id) =
+            client.create_mapped_layer(&mut display, &mut state, 0, "bg", (1280, 720), 0);
+        let bg_sub = client.add_subsurface(&mut display, &mut state, &bg_wl, (10, 10), (50, 50));
+        let (_, _, bot_id) =
+            client.create_mapped_layer(&mut display, &mut state, 1, "bot", (300, 100), 0);
+        let (_, top_ls_id, top_id) =
+            client.create_mapped_layer(&mut display, &mut state, 2, "top", (1280, 32), 0);
+        let (_, top_parent_popup) = client.add_layer_popup(
+            &mut display,
+            &mut state,
+            &top_ls_id,
+            (0, 0, 100, 32),
+            (100, 60),
+            (0, 0),
+        );
+        let _top_child_popup =
+            client.add_nested_popup(&mut display, &mut state, &top_parent_popup, (80, 50));
+        let (_, _, ov_id) =
+            client.create_mapped_layer(&mut display, &mut state, 3, "ov", (200, 40), 0);
+        let _ = bg_sub;
+
+        let synced = make_synced_for_all_layers(&state);
+        let panel_specs = [
+            make_panel_spec(10, PanelLayer::Background),
+            make_panel_spec(11, PanelLayer::Bottom),
+            make_panel_spec(12, PanelLayer::Bar),
+            make_panel_spec(13, PanelLayer::Top),
+            make_panel_spec(14, PanelLayer::Overlay),
+        ];
+        let spec = OutputRenderTargetSpec {
+            output_id: OutputId(99),
+            logical_rect: Rect::new(0.0, 0.0, 1280.0, 720.0),
+            physical_size: (1280, 720),
+            scale: 1.0,
+            transform: OutputTransform::Normal,
+            mirror_source: Some(out_id),
+            target_encoding: OutputTargetEncoding::SdrSrgb,
+            hdr_swap_rb: false,
+            color_matrix: None,
+        };
+        let hdr_ctx = OutputHdrFrameState::resolve(&state, spec, false);
+        let ctx = VulkanHostContext::new().expect("vulkan host");
+        let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+        let tracker = OutputDamageTracker::new();
+        let ssd_metrics = SsdMetrics::from_tokens(&kylver_tokens::SemanticTokens::default());
+
+        let run_snap = |state: &KylverState, isolating: bool, overview: bool, has_fs: bool| {
+            build_output_damage_snapshot(&DamageSnapshotInput {
+                tracker: &tracker,
+                state,
+                panel_host: &panel_host,
+                synced: &synced,
+                ordered_windows: &[],
+                window_ssd_specs: &HashMap::new(),
+                window_decorations: &HashMap::new(),
+                deco_view_ids: &HashMap::new(),
+                deco_content_revs: &HashMap::new(),
+                panel_specs: &panel_specs,
+                ssd_metrics: &ssd_metrics,
+                spec,
+                src_origin: (0.0, 0.0),
+                src_logical_size: [1280.0, 720.0],
+                scene_phys_size: (1280, 720),
+                scene_scale: 1.0,
+                scene_transform: OutputTransform::Normal,
+                px_per_logical: (1.0, 1.0),
+                multi_output: false,
+                scene_output_id: out_id,
+                target_workspace: 1,
+                theme_revision: 1,
+                wallpaper_generations: [None, None],
+                has_fullscreen: has_fs,
+                active_color_matrix: None,
+                force_full_frame: false,
+                software_cursor_metrics: None,
+                ssd_hover_cursor: SsdCursorIcon::Default,
+                overview_active: overview,
+                isolating_window: isolating,
+                is_workspace_sliding: false,
+                hdr_ctx: &hdr_ctx,
+            })
+        };
+
+        let normal = run_snap(&state, false, false, false);
+        let keys: Vec<DamageElementKey> = normal.elements.iter().map(|e| e.key).collect();
+        let bg_count = keys
+            .iter()
+            .filter(|k| matches!(k, DamageElementKey::LayerSurface { layer_id, .. } if *layer_id == bg_id.0))
+            .count();
+        assert_eq!(bg_count, 2);
+
+        let top_rec = state.layer_shell.record(top_id).expect("top");
+        let parent_popup_hash = hash_object_id(
+            &PopupManager::popups_for_surface(&top_rec.wl_surface)
+                .last()
+                .expect("parent popup")
+                .0
+                .wl_surface()
+                .id(),
+        );
+        let child_popup_hash = hash_object_id(
+            &PopupManager::popups_for_surface(&top_rec.wl_surface)
+                .next()
+                .expect("child popup")
+                .0
+                .wl_surface()
+                .id(),
+        );
+        let pos = |pred: &dyn Fn(&DamageElementKey) -> bool| {
+            keys.iter().position(pred).expect("key present")
+        };
+        assert!(
+            pos(
+                &|k| matches!(k, DamageElementKey::LayerSurface { layer_id, .. } if *layer_id == bg_id.0)
+            ) < pos(&|k| *k == DamageElementKey::ShellPanel(10))
+        );
+        assert!(
+            pos(&|k| *k == DamageElementKey::ShellPanel(10))
+                < pos(
+                    &|k| matches!(k, DamageElementKey::LayerSurface { layer_id, .. } if *layer_id == bot_id.0)
+                )
+        );
+        assert!(
+            pos(
+                &|k| matches!(k, DamageElementKey::LayerSurface { layer_id, .. } if *layer_id == bot_id.0)
+            ) < pos(&|k| *k == DamageElementKey::ShellPanel(11))
+        );
+        assert!(
+            pos(&|k| *k == DamageElementKey::ShellPanel(11))
+                < pos(&|k| *k == DamageElementKey::ShellPanel(12))
+        );
+        assert!(
+            pos(&|k| *k == DamageElementKey::ShellPanel(12))
+                < pos(
+                    &|k| matches!(k, DamageElementKey::LayerSurface { layer_id, .. } if *layer_id == top_id.0)
+                )
+        );
+        assert!(
+            pos(&|k| *k == DamageElementKey::LayerPopupSurface(parent_popup_hash))
+                < pos(&|k| *k == DamageElementKey::LayerPopupSurface(child_popup_hash))
+        );
+        assert!(
+            pos(&|k| *k == DamageElementKey::LayerPopupSurface(child_popup_hash))
+                < pos(&|k| *k == DamageElementKey::ShellPanel(13))
+        );
+        assert!(
+            pos(&|k| *k == DamageElementKey::ShellPanel(13))
+                < pos(
+                    &|k| matches!(k, DamageElementKey::LayerSurface { layer_id, .. } if *layer_id == ov_id.0)
+                )
+        );
+        assert!(
+            pos(
+                &|k| matches!(k, DamageElementKey::LayerSurface { layer_id, .. } if *layer_id == ov_id.0)
+            ) < pos(&|k| *k == DamageElementKey::ShellPanel(14))
+        );
+
+        let isolated = run_snap(&state, true, false, false);
+        assert!(isolated.elements.iter().all(|e| !matches!(
+            e.key,
+            DamageElementKey::LayerSurface { .. } | DamageElementKey::LayerPopupSurface(_)
+        )));
+
+        state.core.set_overview_show_top_chrome(false);
+        let ov_hidden = run_snap(&state, false, true, false);
+        let bar_count = ov_hidden
+            .elements
+            .iter()
+            .filter(|e| e.key == DamageElementKey::ShellPanel(12))
+            .count();
+        let top_layer_count = ov_hidden
+            .elements
+            .iter()
+            .filter(|e| matches!(e.key, DamageElementKey::LayerSurface { layer_id, .. } if layer_id == top_id.0))
+            .count();
+        let top_panel_count = ov_hidden
+            .elements
+            .iter()
+            .filter(|e| e.key == DamageElementKey::ShellPanel(13))
+            .count();
+        assert_eq!((bar_count, top_layer_count, top_panel_count), (1, 1, 1));
+
+        let fs = run_snap(&state, false, false, true);
+        assert!(fs.elements.iter().all(|e| {
+            !matches!(e.key, DamageElementKey::LayerSurface { layer_id, .. } if layer_id == top_id.0)
+                && !matches!(e.key, DamageElementKey::LayerPopupSurface(_))
+        }));
+        assert!(fs.elements.iter().any(|e| {
+            matches!(e.key, DamageElementKey::LayerSurface { layer_id, .. } if layer_id == ov_id.0)
+        }));
+
+        state.dispatch(Action::LockSession);
+        let locked = run_snap(&state, false, false, false);
+        assert!(locked.elements.iter().all(|e| !matches!(
+            e.key,
+            DamageElementKey::LayerSurface { .. } | DamageElementKey::LayerPopupSurface(_)
+        )));
+    }
+
+    #[test]
+    fn project_chrome_content_and_halo_enables_tier2_halo_when_underlay_mapped() {
+        let proj = DamageProjection {
+            src_logical_size: [1280.0, 720.0],
+            scene_phys_size: (1280, 720),
+            scene_scale: 1.0,
+            scene_transform: OutputTransform::Normal,
+        };
+        let item = OrderedVisibleWindow {
+            id: WindowId(5),
+            pose: WindowPose::default(),
+            committed_size: kylver_core::Size::new(400, 300),
+            floating: false,
+            fullscreen: false,
+            in_overview: false,
+            outgoing: false,
+            transparency: kylver_core::rules::EffectiveWindowTransparency {
+                ruled: true,
+                opacity_multiplier: 0.8,
+                blur_enabled: true,
+                blur_px: 12,
+                native_source: kylver_core::rules::NativeTransparencySource::None,
+                fullscreen_exempted: false,
+            },
+        };
+        let content = Rect::new(100.0, 100.0, 400.0, 300.0);
+        let (_, no_underlay_halo) =
+            project_chrome_content_and_halo(proj, &item, &item.pose, content, false);
+        let (_, with_underlay_halo) =
+            project_chrome_content_and_halo(proj, &item, &item.pose, content, true);
+        assert!(no_underlay_halo.is_none());
+        assert!(with_underlay_halo.is_some());
     }
 }

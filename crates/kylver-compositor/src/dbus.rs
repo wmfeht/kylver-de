@@ -419,7 +419,7 @@ pub fn apply_dbus_command(state: &mut KylverState, cmd: DbusCommand) {
             let _ = state.reload_theme();
         }
         DbusCommand::LockSession | DbusCommand::PrepareForSleep => {
-            state.dispatch(Action::LockSession);
+            let _ = state.request_managed_session_lock();
         }
         DbusCommand::SystemResume => {
             state.dispatch(Action::SetDpms(DpmsMode::On));

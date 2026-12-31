@@ -447,7 +447,9 @@ fn other_brightness_matches(
     if other.internal {
         state.displays.backlight.available && backlight_matches(state, query)
     } else {
-        state.displays.ddc_brightness.contains_key(&other.name) && DDC_META.matches(query)
+        (state.displays.ddc_brightness.contains_key(&other.name) && DDC_META.matches(query))
+            || (state.is_shell_disabled()
+                && (DDC_META.matches(query) || DDC_UNAVAILABLE_META.matches(query)))
     }
 }
 
@@ -478,7 +480,17 @@ pub(super) fn selected_brightness_rows(
     if !ctx.output_hit && !selected_brightness_matches_any(state, sel, ctx.query) {
         return Vec::new();
     }
-    let mut rows = vec![Some(selected_brightness(state, sel))];
+    let mut rows = Vec::new();
+    if !sel.internal
+        && let Some(msg) = state.shell_disabled_message()
+    {
+        rows.push(Some(crate::controls::shell_disabled_notice_row(
+            look,
+            "displays-selected-brightness-shell-disabled",
+            msg,
+        )));
+    }
+    rows.push(Some(selected_brightness(state, sel)));
     if super::hdr::is_hdr_controls_visible(sel) {
         rows.push(Some(hdr_brightness_hint_row(look, sel)));
     }
@@ -508,11 +520,29 @@ fn should_show_standalone_backlight(ctx: &SectionContext<'_>) -> bool {
         && (ctx.output_hit || backlight_matches(ctx.state, ctx.query))
 }
 
+fn has_other_external_display(ctx: &SectionContext<'_>, sel: &OutputSummary) -> bool {
+    (ctx.query.is_empty() || DDC_META.matches(ctx.query) || DDC_UNAVAILABLE_META.matches(ctx.query))
+        && ctx
+            .state
+            .display_draft_outputs
+            .iter()
+            .any(|other| other.name != sel.name && !other.internal)
+}
+
 pub(super) fn brightness_section(ctx: &SectionContext<'_>) -> Option<El> {
     let state = ctx.state;
     let look = &state.look;
     let mut rows = Vec::new();
     if let Some(sel) = ctx.selected {
+        if let Some(msg) = state.shell_disabled_message()
+            && has_other_external_display(ctx, sel)
+        {
+            rows.push(Some(crate::controls::shell_disabled_notice_row(
+                look,
+                "displays-brightness-shell-disabled",
+                msg,
+            )));
+        }
         append_other_brightness_rows(ctx, sel, &mut rows);
     } else if should_show_standalone_backlight(ctx) {
         rows.push(Some(internal_backlight_row(state, "Built-in", false)));
@@ -562,14 +592,26 @@ fn selected_brightness(state: &SettingsState, sel: &OutputSummary) -> El {
     if let Some(&pct) = state.displays.ddc_brightness.get(&sel.name) {
         return external_ddc_row(state, &sel.name, pct, false);
     }
+    let (badge_label, desc) = if state.is_shell_disabled() {
+        (
+            "Shell disabled",
+            "External monitor brightness (DDC/CI) requires Kylver Shell live controls.",
+        )
+    } else {
+        (
+            "DDC/CI unavailable on this display",
+            DDC_UNAVAILABLE_META.description,
+        )
+    };
     let unavail_key = format!("displays-ddc-unavailable-{}", sel.name);
     option_row(
         look,
         RowSpec {
             key: &unavail_key,
+            description: desc,
             ..DDC_UNAVAILABLE_META.row_spec()
         },
-        badge_pill(look, "DDC/CI unavailable on this display", BadgeTone::Muted),
+        badge_pill(look, badge_label, BadgeTone::Muted),
     )
 }
 

@@ -40,7 +40,7 @@ wildcards = "deny"
 highlight = "simplest-path"
 
 # Enforces the workspace crate layering in docs/architecture/workspace.md:
-# - No GTK/GDK or wlr-layer-shell (kylver-de owns its shell over kylver_shell_v1).
+# - No GTK/GDK.
 # - Smithay is restricted to kylver-compositor.
 # - Direct Vulkan (ash) is restricted to kylver-gpu.
 # - PipeWire / libspa are quarantined strictly to kylver-portal and kylver-recorder.

@@ -303,7 +303,7 @@ impl KylverState {
         self.sync_surface_to_output(surface, output_id);
     }
 
-    pub(super) fn sync_surface_to_output(&self, surface: &WlSurface, output_id: OutputId) {
+    pub(crate) fn sync_surface_to_output(&self, surface: &WlSurface, output_id: OutputId) {
         let target_id = Some(output_id)
             .filter(|&oid| {
                 self.outputs
@@ -440,6 +440,7 @@ impl KylverState {
         self.sync_cursor_output_membership();
         self.sync_dnd_icon_output_membership();
         self.sync_panel_output_memberships();
+        self.sync_layer_output_memberships();
     }
 
     pub fn sync_cursor_output_membership(&self) {
@@ -530,6 +531,24 @@ impl KylverState {
         }
     }
 
+    pub(crate) fn sync_layer_output_memberships_for_output(&self, output_id: OutputId) {
+        for record in self.layer_shell.all_surfaces_for_output(output_id) {
+            self.sync_surface_to_output(&record.wl_surface, output_id);
+            for (popup, _) in PopupManager::popups_for_surface(&record.wl_surface) {
+                self.sync_surface_to_output(popup.wl_surface(), output_id);
+            }
+        }
+    }
+
+    pub(super) fn sync_layer_output_memberships(&self) {
+        for record in self.layer_shell.all_surfaces() {
+            self.sync_surface_to_output(&record.wl_surface, record.output_id);
+            for (popup, _) in PopupManager::popups_for_surface(&record.wl_surface) {
+                self.sync_surface_to_output(popup.wl_surface(), record.output_id);
+            }
+        }
+    }
+
     pub(super) fn sync_dnd_icon_output_membership(&self) {
         let Some(ref icon) = self.dnd_icon else {
             return;
@@ -566,6 +585,12 @@ impl KylverState {
         for panel in self.shell.panels() {
             leave_surface_tree_on_output(&panel.surface, output_id, wl_output);
         }
+        for record in self.layer_shell.all_surfaces_for_output(output_id) {
+            leave_surface_tree_on_output(&record.wl_surface, output_id, wl_output);
+            for (popup, _) in PopupManager::popups_for_surface(&record.wl_surface) {
+                leave_surface_tree_on_output(popup.wl_surface(), output_id, wl_output);
+            }
+        }
         if let Some(lock_entry) = self.session_lock.active_surface_for_output(output_id) {
             leave_surface_tree_on_output(
                 lock_entry.lock_surface.wl_surface(),
@@ -579,7 +604,7 @@ impl KylverState {
         !self.core.is_overview_active()
             && self.core.active_grab().is_none()
             && !self.pointer.is_grabbed()
-            && self.shell.exclusive_keyboard_surface().is_none()
+            && !self.has_exclusive_keyboard_overlay()
     }
 
     pub(super) fn sync_pointer_output_focus(&mut self, pos: Point<f64, Logical>) {

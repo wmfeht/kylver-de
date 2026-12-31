@@ -704,7 +704,12 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             && item.transparency.blur_enabled
             && item.transparency.blur_px > 0;
         if wants_blur {
-            if item.floating {
+            let has_layer_underlay = self
+                .state
+                .layer_shell
+                .has_mapped_underlay_on_output(self.viewport.scene_output_id);
+            if super::layer_surfaces::uses_tier2_window_backdrop(item.floating, has_layer_underlay)
+            {
                 self.push_floating_window_backdrop(
                     backdrop_ctx,
                     item,

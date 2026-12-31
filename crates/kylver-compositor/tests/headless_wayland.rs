@@ -96,6 +96,8 @@ mod fractional_scale;
 mod harness;
 #[path = "headless_wayland/keyboard.rs"]
 mod keyboard;
+#[path = "headless_wayland/layer_shell.rs"]
+mod layer_shell;
 #[path = "headless_wayland/outputs.rs"]
 mod outputs;
 #[path = "headless_wayland/overview.rs"]

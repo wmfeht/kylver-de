@@ -233,12 +233,13 @@ mod tests {
 Description=Test
 
 [Service]
+ExecCondition=/usr/bin/kylver-shell --check-enabled
 ExecStart=/usr/bin/kylver-shell
 # Environment=MALLOC_ARENA_MAX=2
 ; Environment=MALLOC_MMAP_THRESHOLD_=131072
 
 [Install]
-WantedBy=kylver-session.target
+WantedBy=kylver-session.target kylver.service
 ";
         let rendered = render_systemd_unit(
             template,
@@ -250,6 +251,9 @@ WantedBy=kylver-session.target
             },
         );
         assert!(rendered.starts_with("# managed-by: kylver\n"));
+        assert!(
+            rendered.contains("ExecCondition=\"/opt/my bin 100%%/kylver-shell\" --check-enabled")
+        );
         assert!(rendered.contains("ExecStart=\"/opt/my bin 100%%/kylver-shell\""));
         let pos_service = rendered.find("[Service]").expect("[Service] section");
         let pos_arena = rendered

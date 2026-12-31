@@ -77,6 +77,18 @@ fn dispatch_unlocked(state: &mut KylverState, request: ControlRequest) -> Dispat
         } => dispatch_launcher(state, action.as_str(), route.as_deref(), item_id.as_deref()),
         Bar { action } => dispatch_bar(state, action.as_str()),
         ShellList => query::panels(state),
+        ShellStatus => shell::status(state),
+        Layers => query::snapshot(
+            "layers",
+            "layer surfaces",
+            &state.layer_shell.summaries(|oid| {
+                state
+                    .outputs
+                    .get(oid)
+                    .map(|out| out.info.name.clone())
+                    .unwrap_or_default()
+            }),
+        ),
         ShellShow { id } => return shell::relay(state, &id, "show", &[]),
         ShellHide { id } => return shell::relay(state, &id, "hide", &[]),
         ShellToggle { id } => return shell::relay(state, &id, "toggle", &[]),
@@ -126,4 +138,90 @@ fn dispatch_launcher(
 fn dispatch_bar(state: &mut KylverState, action: &str) -> ControlResponse {
     let msg = format!("Dispatched bar {action}");
     shell::dispatch_panel(state, msg, |s| s.send_bar_command(action))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_core::Size;
+    use kylver_protocol::ipc::{ControlResponse, LayerSurfaceSummary};
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn layers_control_request_returns_empty_summary_list() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-layers-ipc-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        match handle_request(&mut state, ControlRequest::Layers) {
+            DispatchOutcome::Immediate(ControlResponse::Ok {
+                data: Some(val), ..
+            }) => {
+                let summaries: Vec<LayerSurfaceSummary> =
+                    serde_json::from_value(val).expect("deserialize layers");
+                assert!(summaries.is_empty());
+            }
+            _ => panic!("expected Ok with JSON array for ControlRequest::Layers"),
+        }
+    }
+
+    #[test]
+    fn shell_status_reload_restart_and_snapshot_report_disable_reason() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-shell-ipc-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        state.shell_ownership_mode = crate::ShellOwnershipMode::Disabled;
+        state.shell_disable_reason = Some(kylver_tokens::ShellDisableReason::Config);
+
+        match handle_request(&mut state, ControlRequest::ShellStatus) {
+            DispatchOutcome::Immediate(ControlResponse::Ok {
+                data: Some(val), ..
+            }) => {
+                assert_eq!(val["ownership_mode"], "disabled");
+                assert_eq!(val["disable_reason"], "config");
+                assert_eq!(val["connected"], false);
+                assert_eq!(val["supervisor_state"], "disabled");
+                assert_eq!(val["panel_count"], 0);
+                assert_eq!(val["layer_surface_count"], 0);
+            }
+            _ => panic!("expected Ok JSON payload for ControlRequest::ShellStatus"),
+        }
+
+        match handle_request(&mut state, ControlRequest::ShellReload) {
+            DispatchOutcome::Immediate(ControlResponse::Ok { message, .. }) => {
+                assert_eq!(
+                    message.as_deref(),
+                    Some("reloaded compositor config; kylver-shell is disabled")
+                );
+            }
+            _ => panic!("expected Ok for ShellReload when disabled"),
+        }
+
+        match handle_request(&mut state, ControlRequest::ShellRestart { wait: false }) {
+            DispatchOutcome::Immediate(ControlResponse::Err { message }) => {
+                assert_eq!(message, "kylver-shell is disabled (config)");
+            }
+            _ => panic!("expected Err with config reason for ShellRestart when disabled"),
+        }
+
+        assert_eq!(
+            state.compositor_snapshot().shell_disable_reason.as_deref(),
+            Some("config")
+        );
+    }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{FORBIDDEN_BUILD_PATH_FRAGMENTS, UNEXPANDED_PLACEHOLDERS, contains_path_needle};
-use crate::{DBUS_TEMPLATES, NVIDIA_PROFILE_DEST, SYSTEMD_UNITS};
+use crate::{DBUS_TEMPLATES, NVIDIA_PROFILE_DEST, SYSTEMD_PRESET_DEST, SYSTEMD_UNITS};
 use std::path::Path;
 
 pub(super) struct Runtime<'a> {
@@ -68,6 +68,7 @@ impl Runtime<'_> {
                 runtime.systemd(unit, file)
             });
         }
+        check(&prefix.join(SYSTEMD_PRESET_DEST), &Self::systemd_preset);
         let dbus = prefix.join("share/dbus-1/services");
         for (_, name) in DBUS_TEMPLATES {
             check(&dbus.join(name), &Self::dbus);
@@ -142,7 +143,7 @@ impl Runtime<'_> {
             return false;
         }
         let absolute = match key {
-            "ExecStart" => systemd_exec_is_absolute(value),
+            "ExecStart" | "ExecCondition" => systemd_exec_is_absolute(value),
             _ => exec_is_absolute(value),
         };
         if !absolute {
@@ -174,6 +175,8 @@ impl Runtime<'_> {
             if self.absolute_exec(file, directive) && unit.in_service {
                 unit.has_exec_start = true;
             }
+        } else if directive.key == "ExecCondition" {
+            self.absolute_exec(file, directive);
         } else if directive.key.starts_with("Exec") && !directive.value.is_empty() {
             self.check_path(file, directive);
         }
@@ -299,6 +302,18 @@ impl Runtime<'_> {
             if !content.contains(token) {
                 errors.push(format!("{label}: missing required token {token}"));
             }
+        }
+    }
+
+    fn systemd_preset(&mut self, file: Config<'_>) {
+        let lines: Vec<&str> = file.lines().collect();
+        for unit in ["kylver.service", "kylver-shell.service"] {
+            let expected = format!("enable {unit}");
+            file.require(
+                lines.iter().any(|line| *line == expected),
+                &format!("`{expected}` directive"),
+                self.errors,
+            );
         }
     }
 

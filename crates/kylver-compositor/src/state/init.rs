@@ -83,6 +83,7 @@ use crate::{
     idle::IdleTracker,
     image_capture::ImageCopyCaptureManager,
     ime::ImeState,
+    layer_shell::LayerShellRuntime,
     monitors::MonitorConfigStore,
     night_light::NightLightManager,
     output_management::OutputManagementState,
@@ -223,7 +224,12 @@ state_parts! {
     }
     bundle services: DesktopServices {
         shell: ShellProtocolState,
+        layer_shell: LayerShellRuntime,
         shell_ownership_mode: ShellOwnershipMode,
+        base_shell_ownership: ShellOwnershipMode,
+        shell_disable_reason: Option<kylver_tokens::ShellDisableReason>,
+        pending_shell_ownership_mode: Option<ShellOwnershipMode>,
+        locker_command_config: kylver_tokens::LockerCommandConfig,
         shell_supervisor_status: SupervisorStatus,
         rune_surfaces: RuneSurfaceState,
         capture: CaptureManager,
@@ -403,6 +409,7 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
     );
     crate::idle::register_idle_notify_global(display_handle);
     crate::session_lock::register_session_lock_global(display_handle);
+    crate::layer_shell::register_layer_shell_global(display_handle);
     let _ = display_handle.create_global::<KylverState, KylverShellManagerV1, ()>(
         KylverShellManagerV1::interface().version,
         (),
@@ -648,6 +655,7 @@ fn init_outputs_and_core(
         WorkspaceConfig::load_default(),
     );
     core.set_overview_config(overview_cfg.cell_size, overview_cfg.max_ghost_cards);
+    core.set_overview_show_top_chrome(overview_cfg.show_top_chrome);
     let _ = core.set_workspace_count(workspace_cfg.workspace_count);
     let _ = kylver_core::reduce(
         &mut core,
@@ -807,7 +815,12 @@ fn init_desktop_services() -> DesktopServices {
     let (system_bell_mode, system_bell_player) = init_system_bell_settings();
     DesktopServices {
         shell: ShellProtocolState::new(),
+        layer_shell: LayerShellRuntime::new(),
         shell_ownership_mode: ShellOwnershipMode::Disabled,
+        base_shell_ownership: ShellOwnershipMode::Disabled,
+        shell_disable_reason: None,
+        pending_shell_ownership_mode: None,
+        locker_command_config: kylver_tokens::LockerCommandConfig::BuiltinShell,
         shell_supervisor_status: SupervisorStatus::Disabled,
         rune_surfaces: RuneSurfaceState::new(),
         capture: CaptureManager::new(),

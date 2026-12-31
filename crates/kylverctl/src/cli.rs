@@ -93,6 +93,8 @@ pub enum Command {
 
     Windows,
 
+    Layers,
+
     Launcher {
         #[command(subcommand)]
         command: LauncherSubcommand,
@@ -217,6 +219,7 @@ impl Command {
             Self::Overview { command } => command.to_request(),
             Self::Window { command } => command.to_request(),
             Self::Windows => ControlRequest::WindowList,
+            Self::Layers => ControlRequest::Layers,
             Self::Launcher { command } => command.to_request(),
             Self::Bar { command } => command.to_request(),
             Self::Theme { command } => command.to_request(),
@@ -229,7 +232,7 @@ impl Command {
             Self::NightLight { command } => command.to_request(),
             Self::Hdr { command } => return command.to_request(),
             Self::Rules { command } => command.to_request(),
-            Self::Shell { command } => command.to_request(),
+            Self::Shell { command } => return command.to_request(),
             Self::Settings { page } => ControlRequest::Settings { page: page.clone() },
             Self::Workflow { command } => command.to_request(),
             Self::Capture { command } => command.to_request(),
@@ -795,12 +798,18 @@ pub enum ShellSubcommand {
         #[arg(long)]
         no_wait: bool,
     },
+
+    Status,
+
+    Enable,
+
+    Disable,
 }
 
 impl ShellSubcommand {
     #[must_use]
-    pub fn to_request(&self) -> ControlRequest {
-        match self {
+    pub fn to_request(&self) -> Option<ControlRequest> {
+        Some(match self {
             Self::List => ControlRequest::ShellList,
             Self::Show { id } => ControlRequest::ShellShow { id: id.clone() },
             Self::Hide { id } => ControlRequest::ShellHide { id: id.clone() },
@@ -816,7 +825,8 @@ impl ShellSubcommand {
             },
             Self::Reload => ControlRequest::ShellReload,
             Self::Restart { no_wait } => ControlRequest::ShellRestart { wait: !no_wait },
-        }
+            Self::Status | Self::Enable | Self::Disable => return None,
+        })
     }
 }
 

@@ -222,10 +222,18 @@ impl LogindBridge {
                 LogindEvent::PrepareForSleep(before_sleep) => {
                     let already_secure =
                         state.is_session_lock_secure() && frame_submitted_while_locked;
+                    let bypass_lock_wait = before_sleep
+                        && state.locker_command_is_disabled()
+                        && !state.session_lock.has_live_lock();
+                    if bypass_lock_wait && self.config.lock_on_sleep && !already_secure {
+                        warn!(
+                            "bypassing pre-suspend lock wait: builtin_locker = false and no [lock] command configured"
+                        );
+                    }
                     let action = self.coordinator.on_prepare_for_sleep(
                         before_sleep,
                         already_secure,
-                        self.config.lock_on_sleep,
+                        self.config.lock_on_sleep && !bypass_lock_wait,
                         now,
                     );
                     self.apply_coordinator_action(state, action, &mut outcome);
@@ -261,8 +269,7 @@ impl LogindBridge {
     }
 
     fn lock_session(state: &mut KylverState, outcome: &mut LogindPollOutcome) {
-        if !state.core.is_locked() {
-            state.dispatch(Action::LockSession);
+        if !state.core.is_locked() && state.request_managed_session_lock() {
             outcome.locked_session = true;
         }
         state.needs_redraw = true;
@@ -349,5 +356,50 @@ impl Drop for LogindBridge {
             // FDs cleanly without ever blocking compositor exit indefinitely.
             runtime.shutdown_timeout(LOGIND_SHUTDOWN_TIMEOUT);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kylver_core::Size;
+    use kylver_tokens::LockerCommandConfig;
+    use smithay::reexports::wayland_server::Display;
+
+    #[test]
+    fn prepare_for_sleep_bypasses_lock_wait_when_locker_disabled() {
+        let display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "kylver-logind-bypass-test".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        state.locker_command_config = LockerCommandConfig::Disabled;
+
+        let (mut bridge, event_tx, mut control_rx) = LogindBridge::with_mock_channels_for_test(
+            LogindConfig::default(),
+            SleepInhibitState::Armed,
+        );
+        event_tx
+            .send(LogindEvent::PrepareForSleep(true))
+            .expect("send PrepareForSleep");
+
+        let outcome = bridge.poll(&mut state, false, Instant::now());
+        assert!(outcome.released_sleep_inhibitor);
+        assert!(!outcome.locked_session);
+        assert_eq!(bridge.sleep_state(), SleepInhibitState::Suspended);
+        assert_eq!(
+            state.core.session_lock_phase(),
+            kylver_core::SessionLockPhase::Unlocked
+        );
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(LogindControl::ReleaseSleepInhibitor)
+        ));
     }
 }

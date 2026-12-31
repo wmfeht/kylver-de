@@ -130,6 +130,7 @@ pub(crate) fn units(sb: &Sandbox) {
         "ExecStart={} --external-shell",
         sb.bin_dir.join("kylver").display()
     )));
+    assert!(compositor_unit.contains("KYLVER_NO_SHELL"));
     assert_unit_env(
         "kylver.service",
         &compositor_unit,
@@ -142,10 +143,16 @@ pub(crate) fn units(sb: &Sandbox) {
     );
     let shell_unit = fs::read_to_string(unit_dir.join("kylver-shell.service"))
         .expect("read kylver-shell.service");
+    assert!(shell_unit.contains("ConditionEnvironment=!KYLVER_NO_SHELL"));
+    assert!(shell_unit.contains(&format!(
+        "ExecCondition={} --check-enabled",
+        sb.bin_dir.join("kylver-shell").display()
+    )));
     assert!(shell_unit.contains(&format!(
         "ExecStart={}",
         sb.bin_dir.join("kylver-shell").display()
     )));
+    assert!(shell_unit.contains("WantedBy=kylver-session.target kylver.service"));
     assert!(
         shell_unit.contains("Conflicts=mako.service dunst.service swaync.service hokum.service")
     );
@@ -247,11 +254,11 @@ pub(crate) fn portal(sb: &Sandbox) {
 }
 
 pub(crate) fn enabled(systemctl: &RecordingSystemctl) {
-    // systemctl invoked in exact order: daemon-reload then enable
     assert_eq!(
         systemctl.calls,
         vec![
             vec!["daemon-reload".to_owned()],
+            vec!["is-enabled".to_owned(), "kylver-shell.service".to_owned()],
             vec![
                 "enable".to_owned(),
                 "kylver.service".to_owned(),
@@ -330,6 +337,12 @@ pub(crate) fn quoted_units(sb: &Sandbox, unit_dir: &Path) {
         .replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('%', "%%");
+    assert!(
+        shell_unit.contains(&format!(
+            "ExecCondition=\"{expected_escaped_shell}\" --check-enabled"
+        )),
+        "expected escaped ExecCondition in kylver-shell.service:\n{shell_unit}"
+    );
     assert!(
         shell_unit.contains(&format!("ExecStart=\"{expected_escaped_shell}\"")),
         "expected escaped ExecStart in kylver-shell.service:\n{shell_unit}"

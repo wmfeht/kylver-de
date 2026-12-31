@@ -1058,3 +1058,61 @@ fn verify_staging_catches_missing_or_invalid_nvidia_profile() {
         assert!(msg.contains(expected), "msg: {msg}");
     }
 }
+
+#[test]
+fn verify_staging_catches_missing_or_invalid_systemd_preset_and_exec_condition() {
+    let fixture = StagingFixture::new("/usr");
+    let preset_path = fixture
+        .destdir
+        .join("usr/lib/systemd/user-preset/90-kylver.preset");
+
+    fs::remove_file(&preset_path).expect("remove systemd preset");
+    let missing_err = fixture
+        .verify()
+        .expect_err("missing systemd preset must fail staging verification");
+    assert!(
+        missing_err.to_string().contains("90-kylver.preset"),
+        "msg: {missing_err}"
+    );
+
+    fs::write(&preset_path, "enable kylver.service\n").expect("write incomplete preset");
+    fs::set_permissions(&preset_path, fs::Permissions::from_mode(MODE_DATA_FILE))
+        .expect("set preset mode");
+    let incomplete_err = fixture
+        .verify()
+        .expect_err("incomplete preset must fail staging verification");
+    assert!(
+        incomplete_err
+            .to_string()
+            .contains("enable kylver-shell.service"),
+        "msg: {incomplete_err}"
+    );
+
+    fs::write(
+        &preset_path,
+        "enable kylver.service\nenable kylver-shell.service\n",
+    )
+    .expect("restore preset");
+    fs::set_permissions(&preset_path, fs::Permissions::from_mode(MODE_DATA_FILE))
+        .expect("set preset mode");
+
+    let shell_unit = fixture
+        .destdir
+        .join("usr/lib/systemd/user/kylver-shell.service");
+    let shell_content = fs::read_to_string(&shell_unit).expect("read kylver-shell.service");
+    fs::write(
+        &shell_unit,
+        shell_content.replace(
+            "ExecCondition=/usr/bin/kylver-shell --check-enabled",
+            "ExecCondition=kylver-shell --check-enabled",
+        ),
+    )
+    .expect("write relative ExecCondition");
+    let exec_err = fixture
+        .verify()
+        .expect_err("relative ExecCondition must fail staging verification");
+    assert!(
+        exec_err.to_string().contains("ExecCondition"),
+        "msg: {exec_err}"
+    );
+}

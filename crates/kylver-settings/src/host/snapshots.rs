@@ -295,6 +295,8 @@ pub struct SettingsDiagnostics {
     pub detected_editor: String,
     pub detected_terminal: String,
     pub notifications_status: NotificationsRuntimeStatus,
+    pub shell_ownership_mode: Option<String>,
+    pub shell_disable_reason: Option<String>,
     pub config_dir: PathBuf,
     pub theme_path: PathBuf,
     pub themes_dir: PathBuf,
@@ -309,6 +311,34 @@ pub struct SettingsDiagnostics {
     pub sync_config_path: PathBuf,
     pub sync_dir: PathBuf,
     pub hdr_config_path: PathBuf,
+}
+
+#[must_use]
+pub fn shell_disabled_message_for(reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("cli_flag") => {
+            "Kylver Shell is disabled for this session (--no-shell). Restart without --no-shell to use built-in shell controls."
+        }
+        Some("env_var") => {
+            "Kylver Shell is disabled for this session (KYLVER_NO_SHELL). Unset KYLVER_NO_SHELL and restart to use built-in shell controls."
+        }
+        _ => {
+            "Kylver Shell is disabled in configuration. Re-enable [shell] enabled = true to use built-in shell controls."
+        }
+    }
+}
+
+impl SettingsDiagnostics {
+    #[must_use]
+    pub fn is_shell_disabled(&self) -> bool {
+        self.shell_ownership_mode.as_deref() == Some("disabled")
+    }
+
+    #[must_use]
+    pub fn shell_disabled_message(&self) -> Option<&'static str> {
+        self.is_shell_disabled()
+            .then(|| shell_disabled_message_for(self.shell_disable_reason.as_deref()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -143,12 +143,19 @@ impl KylverState {
             windows,
             outputs,
             panels: self.shell.panel_summaries(),
+            layer_surfaces: self.layer_shell.summaries(|oid| {
+                self.outputs
+                    .get(oid)
+                    .map(|out| out.info.name.clone())
+                    .unwrap_or_default()
+            }),
             capture: self.capture.status_snapshot(),
             overview: self.build_overview_snapshot(),
             night_light: Some(self.night_light_snapshot()),
             compositor_fps,
             compositor_cpu_tenths: perf_snap.cpu_tenths,
             shell_ownership_mode: Some(self.shell_ownership_mode.as_str().to_owned()),
+            shell_disable_reason: self.shell_disable_reason.map(|r| r.as_str().to_owned()),
             shell_supervisor_state: Some(self.shell_supervisor_status.as_str().to_owned()),
             shell_restart_count: Some(self.shell_restart_count),
             xwayland_restart_count: Some(self.xwayland_restart_count),
