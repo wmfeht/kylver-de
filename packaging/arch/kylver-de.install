@@ -9,6 +9,13 @@ post_install() {
 ==> Kylver DE installed.
   * Start a session from your display manager ("Kylver" Wayland session)
     or directly from a TTY with: kylver --session
+  * greetd (including Omarchy 4.6+ with omarchy-system-login) does not read
+    /usr/share/wayland-sessions/kylver.desktop directly. Inspect, configure,
+    or revert greetd/SDDM login setup with the packaged helper:
+      sudo kylverctl login-manager status
+      sudo kylverctl login-manager setup --mode picker     # or --mode autologin
+      sudo kylverctl login-manager restore
+    Install `greetd-tuigreet` for the interactive greetd session picker.
   * Default user units (kylver.service, kylver-shell.service) are enabled via preset;
     to disable the built-in shell per user, run: kylverctl shell disable
   * Ensure your user belongs to the required hardware access groups:
@@ -38,6 +45,10 @@ EOF
 post_remove() {
   cat <<'EOF'
 ==> Kylver DE removed.
+  * If you modified greetd or SDDM with `kylverctl login-manager setup`, run
+    `sudo kylverctl login-manager restore` before removing kylver-de (backups
+    remain under /var/lib/kylver-installer/ if not yet restored). On Omarchy
+    4.6+, `sudo omarchy-system-login <user> --autologin` also restores default login.
   * Per-user configuration in ~/.config/kylver and state in ~/.local/state/kylver
     were left intact; remove them manually if no longer needed.
   * Reload your user systemd instance to clear unloaded units:

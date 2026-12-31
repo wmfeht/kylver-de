@@ -398,6 +398,12 @@ fn assert_install_notices(install_path: &Path) {
     let notice = String::from_utf8(scriptlet_check.stdout).expect("utf8 notice");
     for expected_snippet in [
         "kylver --session",
+        "kylverctl login-manager status",
+        "kylverctl login-manager setup --mode picker",
+        "kylverctl login-manager restore",
+        "greetd-tuigreet",
+        "omarchy-system-login",
+        "/var/lib/kylver-installer/",
         "seat,video,input",
         "i2c",
         "seatd.service",

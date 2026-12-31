@@ -22,7 +22,7 @@ KYLVER_DESKTOP_PACKAGES=(
   ffmpeg
   bubblewrap
 )
-KYLVER_DMS=(sddm gdm greetd ly)
+KYLVER_DMS=(greetd sddm gdm ly)
 
 # Global CLI state
 DRY_RUN=0
@@ -851,380 +851,80 @@ find_sddm_autologin_files() {
   fi
 }
 
-sddm_rel_path() {
-  local abs="$1"
-  if [[ -n "${ROOT_PREFIX}" && "${abs}" == "${ROOT_PREFIX}"/* ]]; then
-    printf '%s\n' "${abs#"${ROOT_PREFIX}"}"
-  else
-    printf '%s\n' "${abs}"
+resolve_kylverctl() {
+  if [[ -n "${ROOT_PREFIX}" && -x "${ROOT_PREFIX}/usr/bin/kylverctl" ]]; then
+    printf '%s\n' "${ROOT_PREFIX}/usr/bin/kylverctl"
+    return 0
   fi
+  if command -v kylverctl >/dev/null 2>&1; then
+    command -v kylverctl
+    return 0
+  fi
+  return 1
 }
 
-sddm_manifest_has() {
-  local rel="$1"
-  [[ -f "${SDDM_MANIFEST}" ]] || return 1
-  awk -F'\t' -v target="${rel}" '$2 == target { found = 1; exit } END { exit(found ? 0 : 1) }' "${SDDM_MANIFEST}"
-}
-
-sddm_backup_path_for() {
-  local rel="$1"
-  printf '%s/files%s' "${SDDM_BACKUP_DIR}" "${rel}"
-}
-
-backup_sddm_file_once() {
-  local abs="$1"
-  local rel backup_file
-  rel="$(sddm_rel_path "${abs}")"
-
-  if sddm_manifest_has "${rel}"; then
+apply_login_manager_mode() {
+  if [[ "${LOGIN_MANAGER}" != "greetd" && ! ( "${TARGET}" == "omarchy" && "${LOGIN_MANAGER}" == "sddm" ) ]]; then
+    return 0
+  fi
+  if [[ -z "${EFFECTIVE_SESSION_MODE}" ]]; then
     return 0
   fi
 
-  backup_file="$(sddm_backup_path_for "${rel}")"
-  run_priv mkdir -p "${SDDM_BACKUP_DIR}"
-  if [[ -f "${abs}" ]]; then
-    run_priv mkdir -p "$(dirname "${backup_file}")"
-    run_priv cp -a "${abs}" "${backup_file}"
-    printf 'modified\t%s\t%s\n' "${rel}" "files${rel}" | run_priv tee -a "${SDDM_MANIFEST}" >/dev/null
-  else
-    printf 'created\t%s\t-\n' "${rel}" | run_priv tee -a "${SDDM_MANIFEST}" >/dev/null
-  fi
-}
-
-render_sddm_autologin() {
-  local src="$1"
-  local user="$2"
-  awk -v default_user="${user}" '
-    function flush_missing() {
-      if (in_auto) {
-        if (!saw_user) print "User=" default_user
-        if (!saw_session) print "Session=kylver.desktop"
-      }
-    }
-    /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
-      if (in_auto) flush_missing()
-      if ($0 ~ /^[[:space:]]*\[Autologin\][[:space:]]*$/) {
-        in_auto = 1
-        saw_section = 1
-        saw_user = 0
-        saw_session = 0
-      } else {
-        in_auto = 0
-      }
-      print
-      next
-    }
-    in_auto && /^[[:space:]]*Session[[:space:]]*=/ {
-      print "Session=kylver.desktop"
-      saw_session = 1
-      next
-    }
-    in_auto && /^[[:space:]]*User[[:space:]]*=/ {
-      saw_user = 1
-      print
-      next
-    }
-    { print }
-    END {
-      if (in_auto) {
-        flush_missing()
-      } else if (!saw_section) {
-        print ""
-        print "[Autologin]"
-        print "User=" default_user
-        print "Session=kylver.desktop"
-      }
-    }
-  ' "${src}"
-}
-
-render_sddm_picker() {
-  local src="$1"
-  awk '
-    /^[[:space:]]*\[Autologin\][[:space:]]*$/ {
-      in_auto = 1
-      print "# disabled-by-kylver: " $0
-      next
-    }
-    /^[[:space:]]*\[[^]]+\][[:space:]]*$/ {
-      in_auto = 0
-      print
-      next
-    }
-    in_auto && /^[[:space:]]*[^#[:space:]]/ {
-      print "# disabled-by-kylver: " $0
-      next
-    }
-    { print }
-  ' "${src}"
-}
-
-write_sddm_file() {
-  local dst="$1"
-  local tmp="$2"
-  run_priv mkdir -p "$(dirname "${dst}")"
-  run_priv install -m 0644 "${tmp}" "${dst}"
-}
-
-apply_sddm_mode() {
-  if [[ "${TARGET}" != "omarchy" || "${LOGIN_MANAGER}" != "sddm" ]]; then
-    return 0
-  fi
-
-  case "${EFFECTIVE_SESSION_MODE}" in
-    keep)
-      info "Leaving SDDM configuration untouched (--session-mode=keep)."
-      info "To switch manually, select 'Kylver' on the SDDM login screen or edit /etc/sddm.conf.d/autologin.conf."
+  local helper=""
+  if ! helper="$(resolve_kylverctl)"; then
+    if [[ "${EFFECTIVE_SESSION_MODE}" == "keep" ]]; then
+      info "Leaving ${LOGIN_MANAGER} configuration untouched (--session-mode=keep)."
       return 0
-      ;;
-    autologin)
-      section "Configuring Omarchy SDDM autologin for Kylver"
-      if [[ "${SDDM_CREATE_AUTOLOGIN}" -eq 1 ]]; then
-        local new_conf rendered
-        new_conf="$(sys_path /etc/sddm.conf.d/99-kylver-autologin.conf)"
-        backup_sddm_file_once "${new_conf}"
-        rendered="${WORK_TMP}/99-kylver-autologin.conf"
-        printf '[Autologin]\nUser=%s\nSession=kylver.desktop\n' "${TARGET_USER}" > "${rendered}"
-        write_sddm_file "${new_conf}" "${rendered}"
-        info "Created ${new_conf} (backed up state in ${SDDM_MANIFEST})."
-      else
-        local file rel backup_file src rendered
-        for file in "${SDDM_AUTOLOGIN_FILES[@]}"; do
-          backup_sddm_file_once "${file}"
-          rel="$(sddm_rel_path "${file}")"
-          backup_file="$(sddm_backup_path_for "${rel}")"
-          src="${file}"
-          [[ -f "${backup_file}" ]] && src="${backup_file}"
-          rendered="${WORK_TMP}/sddm-$(basename "${file}").tmp"
-          render_sddm_autologin "${src}" "${TARGET_USER}" > "${rendered}"
-          write_sddm_file "${file}" "${rendered}"
-          info "Updated ${file} to Session=kylver.desktop (original preserved at ${backup_file})."
-        done
-      fi
-      info "Note: omarchy-settings package upgrades may modify /etc/sddm.conf.d/*."
-      ;;
-    picker)
-      section "Configuring Omarchy SDDM session picker"
-      if [[ "${SDDM_CREATE_AUTOLOGIN}" -eq 1 ]]; then
-        info "No active [Autologin] section found in SDDM configs; picker mode is already active."
-        return 0
-      fi
-      local file rel backup_file src rendered
-      for file in "${SDDM_AUTOLOGIN_FILES[@]}"; do
-        backup_sddm_file_once "${file}"
-        rel="$(sddm_rel_path "${file}")"
-        backup_file="$(sddm_backup_path_for "${rel}")"
-        src="${file}"
-        [[ -f "${backup_file}" ]] && src="${backup_file}"
-        rendered="${WORK_TMP}/sddm-$(basename "${file}").tmp"
-        render_sddm_picker "${src}" > "${rendered}"
-        write_sddm_file "${file}" "${rendered}"
-        info "Disabled [Autologin] in ${file} (original preserved at ${backup_file})."
-      done
-      info "SDDM will now present both Kylver and Omarchy sessions."
-      ;;
-  esac
-}
-
-restore_sddm_backups() {
-  if [[ ! -f "${SDDM_MANIFEST}" ]]; then
-    info "No Omarchy SDDM backups found at ${SDDM_MANIFEST}."
-    return 0
+    fi
+    die "kylverctl is required after installing kylver-de to configure ${LOGIN_MANAGER}"
   fi
 
-  section "Restoring backed-up SDDM configuration"
-  local kind rel backup_rel abs backup_file
-  while IFS=$'\t' read -r kind rel backup_rel; do
-    [[ -n "${kind}" ]] || continue
-    abs="$(sys_path "${rel}")"
-    case "${kind}" in
-      modified)
-        backup_file="${SDDM_BACKUP_DIR}/${backup_rel}"
-        if [[ -f "${backup_file}" ]]; then
-          run_priv mkdir -p "$(dirname "${abs}")"
-          run_priv cp -a "${backup_file}" "${abs}"
-          info "Restored ${abs}"
-        else
-          warn "backup file missing for ${abs}: ${backup_file}"
-        fi
-        ;;
-      created)
-        if [[ -f "${abs}" ]]; then
-          run_priv rm -f "${abs}"
-          info "Removed installer-created ${abs}"
-        fi
-        ;;
-      *)
-        warn "unknown backup manifest entry kind '${kind}' for ${rel}"
-        ;;
-    esac
-  done < "${SDDM_MANIFEST}"
-
-  run_priv rm -rf "${SDDM_BACKUP_DIR}"
-  if [[ -d "${STATE_DIR}" ]]; then
-    run_priv rmdir "${STATE_DIR}" 2>/dev/null || true
+  local args=(
+    login-manager setup
+    --mode "${EFFECTIVE_SESSION_MODE}"
+    --manager "${LOGIN_MANAGER}"
+    --target "${TARGET}"
+    --user "${TARGET_USER}"
+    --state-dir "${STATE_DIR}"
+  )
+  if [[ -n "${ROOT_PREFIX}" ]]; then
+    args+=(--root "${ROOT_PREFIX}")
   fi
-}
-
-greetd_manifest_has() {
-  local rel="$1"
-  [[ -f "${GREETD_MANIFEST}" ]] || return 1
-  awk -F'\t' -v target="${rel}" '$2 == target { found = 1; exit } END { exit(found ? 0 : 1) }' "${GREETD_MANIFEST}"
-}
-
-greetd_backup_path_for() {
-  local rel="$1"
-  printf '%s/files%s' "${GREETD_BACKUP_DIR}" "${rel}"
-}
-
-backup_greetd_file_once() {
-  local abs="$1"
-  local rel backup_file
-  rel="$(sddm_rel_path "${abs}")"
-
-  if greetd_manifest_has "${rel}"; then
-    return 0
+  if [[ -n "${USER_HOME}" ]]; then
+    args+=(--user-home "${USER_HOME}")
   fi
 
-  backup_file="$(greetd_backup_path_for "${rel}")"
-  run_priv mkdir -p "${GREETD_BACKUP_DIR}"
-  if [[ -f "${abs}" ]]; then
-    run_priv mkdir -p "$(dirname "${backup_file}")"
-    run_priv cp -a "${abs}" "${backup_file}"
-    printf 'modified\t%s\t%s\n' "${rel}" "files${rel}" | run_priv tee -a "${GREETD_MANIFEST}" >/dev/null
+  if [[ "${EFFECTIVE_SESSION_MODE}" == "keep" ]]; then
+    "${helper}" "${args[@]}"
   else
-    printf 'created\t%s\t-\n' "${rel}" | run_priv tee -a "${GREETD_MANIFEST}" >/dev/null
+    section "Configuring ${LOGIN_MANAGER} (${EFFECTIVE_SESSION_MODE}) via kylverctl"
+    run_priv "${helper}" "${args[@]}"
   fi
 }
 
-greetd_greeter_command() {
-  if pkg_planned_or_installed greetd-tuigreet || [[ -x "$(sys_path /usr/bin/tuigreet)" ]]; then
-    printf '%s\n' "tuigreet --time --sessions /usr/share/wayland-sessions --cmd '/usr/bin/kylver --session'"
-  else
-    printf '%s\n' "agreety --cmd '/usr/bin/kylver --session'"
-  fi
-}
-
-render_greetd_config() {
-  local mode="$1"
-  local user="$2"
-  local greeter_cmd
-  greeter_cmd="$(greetd_greeter_command)"
-
-  cat <<EOF
-# Configured by kylver-de installer (${mode}).
-# Restore previous configuration with: ./install.sh --uninstall
-EOF
-  if [[ "${TARGET}" == "omarchy" ]]; then
-    cat <<EOF
-# Or restore Omarchy's default login with: sudo omarchy-system-login ${user} --autologin
-EOF
-  fi
-  cat <<EOF
-
-[terminal]
-vt = 1
-EOF
-  if [[ "${mode}" == "autologin" ]]; then
-    cat <<EOF
-
-[initial_session]
-command = "systemd-cat --identifier=kylver-session /usr/bin/kylver --session"
-user = "${user}"
-EOF
-  fi
-  cat <<EOF
-
-[default_session]
-command = "${greeter_cmd}"
-user = "greeter"
-EOF
-}
-
-apply_greetd_mode() {
-  if [[ "${LOGIN_MANAGER}" != "greetd" ]]; then
+restore_login_manager_backups() {
+  if [[ ! -f "${SDDM_MANIFEST}" && ! -f "${GREETD_MANIFEST}" ]]; then
+    info "No SDDM or greetd backups found in ${STATE_DIR}."
     return 0
   fi
 
-  local conf rendered backup_file
-  conf="$(sys_path /etc/greetd/config.toml)"
-  backup_file="$(greetd_backup_path_for /etc/greetd/config.toml)"
-
-  case "${EFFECTIVE_SESSION_MODE}" in
-    keep)
-      info "Leaving greetd configuration untouched (--session-mode=keep)."
-      info "To launch Kylver via greetd, re-run with --session-mode=autologin or --session-mode=picker."
-      return 0
-      ;;
-    autologin)
-      section "Configuring greetd autologin for Kylver"
-      backup_greetd_file_once "${conf}"
-      rendered="${WORK_TMP}/greetd-config.toml"
-      render_greetd_config "autologin" "${TARGET_USER}" > "${rendered}"
-      write_sddm_file "${conf}" "${rendered}"
-      if [[ -f "${backup_file}" ]]; then
-        info "Updated ${conf} to autologin Kylver (original preserved at ${backup_file})."
-      else
-        info "Created ${conf} to autologin Kylver (tracked in ${GREETD_MANIFEST})."
-      fi
-      ;;
-    picker)
-      section "Configuring greetd interactive greeter for Kylver"
-      backup_greetd_file_once "${conf}"
-      rendered="${WORK_TMP}/greetd-config.toml"
-      render_greetd_config "picker" "${TARGET_USER}" > "${rendered}"
-      write_sddm_file "${conf}" "${rendered}"
-      if [[ -f "${backup_file}" ]]; then
-        info "Updated ${conf} for interactive greeter (original preserved at ${backup_file})."
-      else
-        info "Created ${conf} for interactive greeter (tracked in ${GREETD_MANIFEST})."
-      fi
-      ;;
-  esac
-
-  if [[ "${TARGET}" == "omarchy" ]]; then
-    info "Note: omarchy-system-login or omarchy updates may overwrite /etc/greetd/config.toml."
-  fi
-}
-
-restore_greetd_backups() {
-  if [[ ! -f "${GREETD_MANIFEST}" ]]; then
-    info "No greetd backups found at ${GREETD_MANIFEST}."
+  local helper=""
+  if ! helper="$(resolve_kylverctl)"; then
+    warn "kylverctl is not installed; leaving login manager backups intact under ${STATE_DIR}."
     return 0
   fi
 
-  section "Restoring backed-up greetd configuration"
-  local kind rel backup_rel abs backup_file
-  while IFS=$'\t' read -r kind rel backup_rel; do
-    [[ -n "${kind}" ]] || continue
-    abs="$(sys_path "${rel}")"
-    case "${kind}" in
-      modified)
-        backup_file="${GREETD_BACKUP_DIR}/${backup_rel}"
-        if [[ -f "${backup_file}" ]]; then
-          run_priv mkdir -p "$(dirname "${abs}")"
-          run_priv cp -a "${backup_file}" "${abs}"
-          info "Restored ${abs}"
-        else
-          warn "backup file missing for ${abs}: ${backup_file}"
-        fi
-        ;;
-      created)
-        if [[ -f "${abs}" ]]; then
-          run_priv rm -f "${abs}"
-          info "Removed installer-created ${abs}"
-        fi
-        ;;
-      *)
-        warn "unknown backup manifest entry kind '${kind}' for ${rel}"
-        ;;
-    esac
-  done < "${GREETD_MANIFEST}"
-
-  run_priv rm -rf "${GREETD_BACKUP_DIR}"
-  if [[ -d "${STATE_DIR}" ]]; then
-    run_priv rmdir "${STATE_DIR}" 2>/dev/null || true
+  local args=(
+    login-manager restore
+    --state-dir "${STATE_DIR}"
+  )
+  if [[ -n "${ROOT_PREFIX}" ]]; then
+    args+=(--root "${ROOT_PREFIX}")
   fi
+
+  section "Restoring backed-up login manager configuration via kylverctl"
+  run_priv "${helper}" "${args[@]}"
 }
 
 check_omarchy_coexistence() {
@@ -2098,6 +1798,7 @@ print_next_steps() {
     info "  * Start a session from a Linux TTY with: kylver --session"
   fi
   if [[ ( "${TARGET}" == "omarchy" || "${LOGIN_MANAGER}" == "greetd" ) && "${EFFECTIVE_SESSION_MODE}" != "keep" ]]; then
+    info "  * To revert login manager changes without uninstalling, run: sudo kylverctl login-manager restore"
     info "  * To revert login manager changes and remove Kylver later, run: ./install.sh --uninstall"
   fi
 }
@@ -2193,8 +1894,7 @@ cmd_install() {
   fi
 
   ensure_user_groups
-  apply_sddm_mode
-  apply_greetd_mode
+  apply_login_manager_mode
   enable_services
   reload_user_systemd
   run_health_check
@@ -2358,8 +2058,7 @@ cmd_uninstall() {
   info ""
   confirm_action "Proceed with uninstall?"
 
-  restore_sddm_backups
-  restore_greetd_backups
+  restore_login_manager_backups
   remove_installer_state
 
   if pkg_installed kylver-de; then

@@ -203,6 +203,9 @@ pub enum Command {
         #[command(subcommand)]
         command: crate::update::UpdateSubcommand,
     },
+
+    #[command(about = "Detect, configure, or restore greetd/SDDM login manager setup")]
+    LoginManager(crate::login_manager::LoginManagerArgs),
 }
 
 impl Command {
@@ -244,7 +247,11 @@ impl Command {
             Self::Input { command } => command.to_request(),
             Self::Sync { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
-            Self::Launch(_) | Self::Doctor { .. } | Self::Drive(_) | Self::Update { .. } => {
+            Self::Launch(_)
+            | Self::Doctor { .. }
+            | Self::Drive(_)
+            | Self::Update { .. }
+            | Self::LoginManager(_) => {
                 return None;
             }
         })
