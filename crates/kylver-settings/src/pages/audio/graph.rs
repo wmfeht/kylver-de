@@ -25,13 +25,14 @@ use super::model::{
 };
 
 mod sockets;
-use sockets::{AppSocketSpec, DeviceSocketSpec, app_socket_control, device_socket_marker};
+use sockets::{AppSocketSpec, DeviceSocketSpec, app_socket_control, device_socket_control};
 
 const GRAPH_LANE_GAP: f32 = 64.0;
 
 #[derive(Clone, Copy)]
 struct GraphCtx<'a> {
     state: &'a SettingsState,
+    entries: &'a [AppRoutingEntry<'a>],
     selected: Option<&'a AppRoutingEntry<'a>>,
     active_peak_src: Option<u32>,
     now: Instant,
@@ -69,6 +70,7 @@ pub(super) fn build_graph_view(
     let r = look.round(12.0);
     let ctx = GraphCtx {
         state,
+        entries,
         selected,
         active_peak_src: mic_peak_source_id(&state.audio),
         now: Instant::now(),
@@ -290,10 +292,12 @@ fn graph_device_card(ctx: GraphCtx<'_>, device: &AudioDevice, is_input: bool) ->
         .child(mid_row)
         .child(device_card_footer(ctx, device, is_input, &vis));
 
-    let socket = device_socket_marker(
-        look,
+    let socket = device_socket_control(
+        ctx.state,
         DeviceSocketSpec {
             device_id: dev_id,
+            device_label: device_display_label(device),
+            entries: ctx.entries,
             is_input,
             highlighted: vis.is_socket_highlighted(),
             pulsing: vis.pulsing,

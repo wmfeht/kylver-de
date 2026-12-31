@@ -8,13 +8,18 @@ use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Tx, el, row};
 
 use crate::state::{ActiveAudioWireDrag, AudioMoveIntent, KeyboardWireOrigin, SettingsState};
 
-use super::super::model::AppRoutingEntry;
+use super::super::model::{AppRoutingEntry, build_ordered_app_entries};
+use super::super::resolve_selected_entry;
 
 const SOCKET_HIT_SIZE: f32 = 24.0;
 const SOCKET_RING_SIZE: f32 = 10.0;
+// Preserves the previous resting vertical center (44 + 10/2) with the 24px hit box.
+const DEVICE_SOCKET_CENTER_Y: f32 = 49.0;
 
-pub(super) struct DeviceSocketSpec {
+pub(super) struct DeviceSocketSpec<'a> {
     pub device_id: u32,
+    pub device_label: String,
+    pub entries: &'a [AppRoutingEntry<'a>],
     pub is_input: bool,
     pub highlighted: bool,
     pub pulsing: bool,
@@ -28,27 +33,39 @@ pub(super) struct AppSocketSpec<'a> {
     pub now: Instant,
 }
 
-pub(super) fn device_socket_marker(look: &KylverLook, spec: DeviceSocketSpec) -> El {
+pub(super) fn device_socket_control(state: &SettingsState, spec: DeviceSocketSpec<'_>) -> El {
+    let look = &state.look;
+    let device_id = spec.device_id;
+    let direction = direction_for_device(spec.is_input);
+    let socket_key = device_socket_element_key(device_id);
+    let target = resolve_device_socket_target(state, spec.entries, device_id, direction);
+    let dragging = is_socket_dragging_from(state, &socket_key);
     let ring_size = if spec.pulsing {
         SOCKET_RING_SIZE + 4.0
+    } else if dragging {
+        SOCKET_RING_SIZE + 3.0
     } else {
         SOCKET_RING_SIZE
     };
-    let (fill, stroke, bw) = socket_colors(look, spec.highlighted);
-    let device_id = spec.device_id;
-    let half = -(ring_size * 0.5);
+    let dot = socket_dot(look, ring_size, spec.highlighted || dragging);
+    let half = -(SOCKET_HIT_SIZE * 0.5);
     let (left, right) = if spec.is_input {
         (None, Some(half))
     } else {
         (Some(half), None)
     };
-    el().key(format!("audio-device-socket-{device_id}"))
-        .pin(left, Some(44.0), right, None)
-        .size(ring_size, ring_size)
+    let base = row()
+        .key(socket_key)
+        .pin(
+            left,
+            Some(DEVICE_SOCKET_CENTER_Y - SOCKET_HIT_SIZE * 0.5),
+            right,
+            None,
+        )
+        .size(SOCKET_HIT_SIZE, SOCKET_HIT_SIZE)
+        .items_center()
+        .justify_center()
         .radius(999.0)
-        .fill(fill)
-        .border(bw, stroke)
-        .a11y_hidden()
         .on_layout_tx(move |s: &mut SettingsState, rect: [f32; 4], tx: &mut Tx| {
             let center = [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5];
             if !s
@@ -58,6 +75,31 @@ pub(super) fn device_socket_marker(look: &KylverLook, spec: DeviceSocketSpec) ->
             {
                 tx.live_only();
             }
+        })
+        .child(dot);
+
+    let Some((entry, _stream)) = target else {
+        return base.a11y_hidden();
+    };
+    let connected_count = count_connected_device_entries(state, spec.entries, device_id, direction);
+    let a11y_label = device_socket_a11y_label(
+        &spec.device_label,
+        direction,
+        &entry.app_name,
+        connected_count,
+    );
+    base.role("button")
+        .label(a11y_label)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, look.kit.c.border_focus)
+        .cursor(Cursor::Grab)
+        .on_key(move |s: &mut SettingsState, ev: &KeyEvent, tx: &mut Tx| {
+            handle_device_socket_key(s, ev, tx, device_id, direction)
+        })
+        .on_drag(move |s: &mut SettingsState, d: &mut Drag, tx: &mut Tx| {
+            drive_socket_drag(s, d, tx, |state| {
+                resolve_device_drag_meta(state, device_id, direction)
+            });
         })
 }
 
@@ -73,13 +115,7 @@ pub(super) fn app_socket_control(state: &SettingsState, spec: AppSocketSpec<'_>)
     } else {
         SOCKET_RING_SIZE
     };
-    let (fill, stroke, bw) = socket_colors(look, highlighted);
-    let dot = el()
-        .size(ring_size, ring_size)
-        .radius(999.0)
-        .fill(fill)
-        .border(bw, stroke)
-        .a11y_hidden();
+    let dot = socket_dot(look, ring_size, highlighted);
 
     let half = -(SOCKET_HIT_SIZE * 0.5);
     let (left, right) = match direction {
@@ -121,9 +157,18 @@ pub(super) fn app_socket_control(state: &SettingsState, spec: AppSocketSpec<'_>)
             handle_socket_key(s, ev, tx, (&key_ctx.0, &key_ctx.1, stream_id, direction))
         })
         .on_drag(move |s: &mut SettingsState, d: &mut Drag, tx: &mut Tx| {
-            handle_socket_drag(s, d, tx, &drag_ctx);
+            drive_socket_drag(s, d, tx, |_| Some(drag_ctx.clone()));
         })
         .child(dot)
+}
+
+fn socket_dot(look: &KylverLook, ring_size: f32, highlighted: bool) -> El {
+    let (fill, stroke, bw) = socket_colors(look, highlighted);
+    el().size(ring_size, ring_size)
+        .radius(999.0)
+        .fill(fill)
+        .border(bw, stroke)
+        .a11y_hidden()
 }
 
 fn socket_colors(look: &KylverLook, highlighted: bool) -> (rune::Color, rune::Color, f32) {
@@ -142,6 +187,18 @@ fn socket_colors(look: &KylverLook, highlighted: bool) -> (rune::Color, rune::Co
             2.0,
         )
     }
+}
+
+fn direction_for_device(is_input: bool) -> AudioStreamDirection {
+    if is_input {
+        AudioStreamDirection::Record
+    } else {
+        AudioStreamDirection::Playback
+    }
+}
+
+fn device_socket_element_key(device_id: u32) -> String {
+    format!("audio-device-socket-{device_id}")
 }
 
 fn socket_element_key(stream_id: u32, direction: AudioStreamDirection) -> String {
@@ -167,6 +224,31 @@ fn socket_a11y_label(
     }
 }
 
+fn device_socket_a11y_label(
+    device_label: &str,
+    direction: AudioStreamDirection,
+    target_app_name: &str,
+    connected_count: usize,
+) -> String {
+    let kind = match direction {
+        AudioStreamDirection::Record => "input socket",
+        AudioStreamDirection::Playback => "output socket",
+    };
+    if connected_count > 1 {
+        format!("{device_label} {kind}, {connected_count} connected, {target_app_name}")
+    } else {
+        format!("{device_label} {kind}, connected to {target_app_name}")
+    }
+}
+
+fn is_socket_dragging_from(state: &SettingsState, socket_key: &str) -> bool {
+    state
+        .audio_routing
+        .drag
+        .as_ref()
+        .is_some_and(|d| d.source_socket_key == socket_key)
+}
+
 fn socket_visual_flags(state: &SettingsState, spec: &AppSocketSpec<'_>) -> (bool, bool) {
     let reduced_motion = !state.theme_snapshot.tokens.motion.animations_enabled;
     let pulsing = !reduced_motion
@@ -182,16 +264,75 @@ fn socket_visual_flags(state: &SettingsState, spec: &AppSocketSpec<'_>) -> (bool
     (spec.is_selected || dragging || pulsing, pulsing || dragging)
 }
 
-fn handle_socket_key(
+fn connected_entry_stream<'a>(
+    state: &SettingsState,
+    entry: &'a AppRoutingEntry<'a>,
+    device_id: u32,
+    direction: AudioStreamDirection,
+) -> Option<(&'a AppRoutingEntry<'a>, &'a AudioStream)> {
+    let stream = match direction {
+        AudioStreamDirection::Record => entry.record_stream?,
+        AudioStreamDirection::Playback => entry.playback_stream?,
+    };
+    (state.audio.stream_route(stream.id).direct_device_id() == Some(device_id))
+        .then_some((entry, stream))
+}
+
+pub(super) fn resolve_device_socket_target<'a>(
+    state: &SettingsState,
+    entries: &'a [AppRoutingEntry<'a>],
+    device_id: u32,
+    direction: AudioStreamDirection,
+) -> Option<(&'a AppRoutingEntry<'a>, &'a AudioStream)> {
+    resolve_selected_entry(state, entries)
+        .and_then(|entry| connected_entry_stream(state, entry, device_id, direction))
+        .or_else(|| {
+            entries
+                .iter()
+                .find_map(|entry| connected_entry_stream(state, entry, device_id, direction))
+        })
+}
+
+fn count_connected_device_entries(
+    state: &SettingsState,
+    entries: &[AppRoutingEntry<'_>],
+    device_id: u32,
+    direction: AudioStreamDirection,
+) -> usize {
+    entries
+        .iter()
+        .filter(|entry| connected_entry_stream(state, entry, device_id, direction).is_some())
+        .count()
+}
+
+fn resolve_device_drag_meta(
+    s: &SettingsState,
+    device_id: u32,
+    direction: AudioStreamDirection,
+) -> Option<SocketDragMeta> {
+    let entries = build_ordered_app_entries(&s.audio, &s.audio_routing.order);
+    let (entry, stream) = resolve_device_socket_target(s, &entries, device_id, direction)?;
+    Some(SocketDragMeta {
+        stream_id: stream.id,
+        direction,
+        entry_id: entry.entry_id.clone(),
+        app_label: entry.app_name.clone(),
+        socket_key: device_socket_element_key(device_id),
+    })
+}
+
+fn is_socket_activate_key(key: &Key) -> bool {
+    *key == Key::Enter || *key == Key::Text(" ".to_owned())
+}
+
+fn activate_socket_keyboard_wire(
     s: &mut SettingsState,
-    ev: &KeyEvent,
     tx: &mut Tx,
-    ctx: (&str, &str, u32, AudioStreamDirection),
-) -> bool {
-    let (entry_id, socket_key, stream_id, direction) = ctx;
-    if ev.key != Key::Enter && ev.key != Key::Text(" ".to_owned()) {
-        return false;
-    }
+    entry_id: &str,
+    socket_key: &str,
+    stream_id: u32,
+    direction: AudioStreamDirection,
+) {
     s.audio_routing.selected_entry_id = Some(entry_id.to_owned());
     s.audio_routing.selected_direction = Some(direction);
     s.audio_routing.keyboard_wire_origin = Some(KeyboardWireOrigin {
@@ -208,9 +349,47 @@ fn handle_socket_key(
     if let Some(first_alt) = devices.iter().find(|d| Some(d.id) != current_id) {
         tx.focus_when_shown(format!("audio-use-device-{}", first_alt.id), true);
     }
+}
+
+fn handle_socket_key(
+    s: &mut SettingsState,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    ctx: (&str, &str, u32, AudioStreamDirection),
+) -> bool {
+    let (entry_id, socket_key, stream_id, direction) = ctx;
+    if !is_socket_activate_key(&ev.key) {
+        return false;
+    }
+    activate_socket_keyboard_wire(s, tx, entry_id, socket_key, stream_id, direction);
     true
 }
 
+fn handle_device_socket_key(
+    s: &mut SettingsState,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    device_id: u32,
+    direction: AudioStreamDirection,
+) -> bool {
+    if !is_socket_activate_key(&ev.key) {
+        return false;
+    }
+    let Some(meta) = resolve_device_drag_meta(s, device_id, direction) else {
+        return false;
+    };
+    activate_socket_keyboard_wire(
+        s,
+        tx,
+        &meta.entry_id,
+        &meta.socket_key,
+        meta.stream_id,
+        direction,
+    );
+    true
+}
+
+#[derive(Clone)]
 struct SocketDragMeta {
     stream_id: u32,
     direction: AudioStreamDirection,
@@ -225,10 +404,19 @@ fn can_start_wire_drag(s: &SettingsState, stream_id: u32) -> bool {
         && !s.audio.stream_route(stream_id).is_read_only()
 }
 
-fn handle_socket_drag(s: &mut SettingsState, d: &Drag, tx: &mut Tx, meta: &SocketDragMeta) {
+fn drive_socket_drag(
+    s: &mut SettingsState,
+    d: &Drag,
+    tx: &mut Tx,
+    resolve_meta: impl FnOnce(&SettingsState) -> Option<SocketDragMeta>,
+) {
     let pointer = d.window_point();
     match d.phase {
-        Phase::Down => begin_socket_drag(s, pointer, meta),
+        Phase::Down => {
+            if let Some(meta) = resolve_meta(s) {
+                begin_socket_drag(s, pointer, &meta);
+            }
+        }
         Phase::Move => {
             if !s.audio_routing.update_drag_pointer(pointer, &s.audio) {
                 tx.live_only();
@@ -285,3 +473,6 @@ fn finish_socket_drag(s: &mut SettingsState, d: &Drag, pointer: [f32; 2], tx: &m
         });
     }
 }
+
+#[cfg(test)]
+mod tests;
