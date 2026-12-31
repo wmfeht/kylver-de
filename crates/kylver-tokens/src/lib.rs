@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 pub mod ansi;
+pub mod app_shortcuts;
 pub mod audio;
 pub mod color;
 pub mod error;
@@ -21,6 +22,10 @@ pub mod wallpaper_hdr;
 pub mod window_styles;
 
 pub use ansi::AnsiPalette;
+pub use app_shortcuts::{
+    APP_SHORTCUTS_FILENAME, AppShortcutsConfig, AppShortcutsEntry, SavedAppShortcut,
+    user_app_shortcuts_path, user_app_shortcuts_path_with_env,
+};
 pub use audio::SystemBellMode;
 pub use color::{LIGHT_LUMINANCE_THRESHOLD, Rgba};
 pub use error::TokenError;

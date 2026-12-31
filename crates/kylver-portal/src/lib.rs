@@ -206,6 +206,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         signal(SignalKind::interrupt()).context("failed to register SIGINT signal handler")?;
 
     let sync_handle = backends.settings.spawn_sync_task(connection.clone());
+    let shortcuts_watcher = backends.shortcuts.spawn_config_watcher(connection.clone());
     let inhibit_watcher = backends
         .inhibit
         .spawn_owner_disconnect_watcher(connection.clone());
@@ -220,6 +221,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
     backends.sessions.close_all().await;
     inhibit_watcher.shutdown().await;
     session_watcher.shutdown().await;
+    shortcuts_watcher.shutdown().await;
     sync_handle.shutdown().await;
     backends.screencast.shutdown_media();
     backends.wayland.shutdown();
@@ -230,7 +232,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
 struct RegisteredBackends {
     _wallpaper: WallpaperBackend,
     inhibit: InhibitBackend,
-    _shortcuts: GlobalShortcutsBackend,
+    shortcuts: GlobalShortcutsBackend,
     _screenshot: ScreenshotBackend,
     screencast: ScreenCastBackend,
     settings: PortalSettingsBackend,
@@ -279,8 +281,12 @@ async fn register_backends(connection: &Connection) -> Result<RegisteredBackends
             format!("failed to register {PORTAL_SCREENSHOT_INTERFACE} at {PORTAL_OBJECT_PATH}")
         })?;
 
-    let global_shortcuts_backend =
-        GlobalShortcutsBackend::live(request_registry.clone(), session_registry.clone());
+    let global_shortcuts_backend = GlobalShortcutsBackend::live(
+        connection.clone(),
+        request_registry.clone(),
+        session_registry.clone(),
+        Arc::clone(&wayland),
+    );
     global_shortcuts_backend
         .register(connection)
         .await
@@ -313,7 +319,7 @@ async fn register_backends(connection: &Connection) -> Result<RegisteredBackends
     Ok(RegisteredBackends {
         _wallpaper: wallpaper_backend,
         inhibit: inhibit_backend,
-        _shortcuts: global_shortcuts_backend,
+        shortcuts: global_shortcuts_backend,
         _screenshot: screenshot_backend,
         screencast: screencast_backend,
         settings: settings_backend,

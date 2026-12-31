@@ -36,6 +36,9 @@ impl SettingsState {
         if let Some(active_id) = self.recording_keybind.clone() {
             return self.handle_recorded_key(Some(&active_id), ev, tx);
         }
+        if let Some((app_id, shortcut_id)) = self.recording_app_shortcut.clone() {
+            return self.handle_recorded_app_shortcut(&app_id, &shortcut_id, ev, tx);
+        }
         if self.nav.keybind_search.recording {
             return self.handle_recorded_key(None, ev, tx);
         }
@@ -211,7 +214,9 @@ impl SettingsState {
 
     #[must_use]
     pub fn is_recording_shortcut(&self) -> bool {
-        self.recording_keybind.is_some() || self.nav.keybind_search.recording
+        self.recording_keybind.is_some()
+            || self.recording_app_shortcut.is_some()
+            || self.nav.keybind_search.recording
     }
 
     #[must_use]
@@ -332,8 +337,131 @@ impl SettingsState {
 
     pub fn cancel_recording_keybind(&mut self) {
         self.recording_keybind = None;
+        self.recording_app_shortcut = None;
         self.nav.keybind_search.recording = false;
         self.pending_recording_cancel = None;
+    }
+
+    pub fn start_recording_app_shortcut(&mut self, app_id: &str, shortcut_id: &str) {
+        self.open_choice = None;
+        self.close_font_pickers();
+        self.startup_app_picker.close();
+        self.save_error = None;
+        self.recording_keybind = None;
+        self.nav.keybind_search.recording = false;
+        self.recording_generation = self.recording_generation.wrapping_add(1);
+        self.pending_recording_cancel = None;
+        let target = (app_id.to_owned(), shortcut_id.to_owned());
+        if self.recording_app_shortcut.as_ref() == Some(&target) {
+            self.recording_app_shortcut = None;
+        } else {
+            self.recording_app_shortcut = Some(target);
+        }
+    }
+
+    fn handle_recorded_app_shortcut(
+        &mut self,
+        app_id: &str,
+        shortcut_id: &str,
+        ev: &KeyEvent,
+        tx: &Tx,
+    ) -> bool {
+        if self.has_focused_text_input() {
+            self.cancel_recording_keybind();
+            return false;
+        }
+        if tx.key_repeat() {
+            return true;
+        }
+        if ev.key == Key::Escape {
+            self.cancel_recording_keybind();
+            return true;
+        }
+        match classify_app_shortcut_event(ev) {
+            RecordedKey::Chord(xdg_trigger) => {
+                self.rebind_app_shortcut(app_id, shortcut_id, &xdg_trigger);
+            }
+            RecordedKey::NeedsModifier => {
+                self.set_status_banner(
+                    "Shortcut requires Ctrl, Alt, or Super for printable keys \u{2014} press Escape to cancel"
+                        .to_owned(),
+                );
+            }
+            RecordedKey::Ignore => {}
+        }
+        true
+    }
+
+    pub fn rebind_app_shortcut(&mut self, app_id: &str, shortcut_id: &str, trigger: &str) {
+        self.recording_app_shortcut = None;
+        let mut next = self.app_shortcuts.clone();
+        if !next.rebind(app_id, shortcut_id, trigger.trim().to_owned()) {
+            return;
+        }
+        self.persist_app_shortcuts(next, "Updated app shortcut");
+    }
+
+    pub fn set_app_shortcut_enabled(&mut self, app_id: &str, shortcut_id: &str, enabled: bool) {
+        self.recording_app_shortcut = None;
+        let mut next = self.app_shortcuts.clone();
+        if !next.set_enabled(app_id, shortcut_id, enabled) {
+            return;
+        }
+        let msg = if enabled {
+            "Enabled app shortcut"
+        } else {
+            "Disabled app shortcut"
+        };
+        self.persist_app_shortcuts(next, msg);
+    }
+
+    pub fn revoke_saved_app_shortcut(&mut self, app_id: &str, shortcut_id: &str) {
+        self.recording_app_shortcut = None;
+        let mut next = self.app_shortcuts.clone();
+        if !next.remove_shortcut(app_id, shortcut_id) {
+            return;
+        }
+        let active_id = self
+            .active_app_hotkeys
+            .iter()
+            .find(|hk| {
+                hk.source == kylver_protocol::ipc::AppHotkeySource::Portal
+                    && hk.app_id == app_id
+                    && hk.shortcut_id == shortcut_id
+            })
+            .map(|hk| hk.id);
+        if let Some(id) = active_id {
+            let _ = self.host.revoke_active_app_hotkey(id);
+            self.active_app_hotkeys = self.host.active_app_hotkeys();
+        }
+        self.persist_app_shortcuts(next, "Removed app shortcut");
+    }
+
+    pub fn revoke_active_app_hotkey(&mut self, id: u64) {
+        self.recording_app_shortcut = None;
+        match self.host.revoke_active_app_hotkey(id) {
+            Ok(()) => {
+                self.active_app_hotkeys = self.host.active_app_hotkeys();
+                self.save_error = None;
+                self.set_status_banner("Revoked active app shortcut".to_owned());
+            }
+            Err(err) => {
+                self.save_error = Some(err);
+            }
+        }
+    }
+
+    fn persist_app_shortcuts(&mut self, next: kylver_tokens::AppShortcutsConfig, ok_message: &str) {
+        match self.host.save_app_shortcuts_config(&next) {
+            Ok(()) => {
+                self.app_shortcuts = next;
+                self.save_error = None;
+                self.set_status_banner(ok_message.to_owned());
+            }
+            Err(err) => {
+                self.save_error = Some(err);
+            }
+        }
     }
 
     pub fn set_keybind(&mut self, id: &str, chord: &str) {
@@ -461,6 +589,31 @@ enum RecordedKey {
     Chord(String),
     NeedsModifier,
     Ignore,
+}
+
+fn classify_app_shortcut_event(ev: &KeyEvent) -> RecordedKey {
+    let Some((key_name, requires_mod)) = chord_key(ev) else {
+        return RecordedKey::Ignore;
+    };
+    let has_cmd = ev.mods.ctrl || ev.mods.alt || ev.mods.logo;
+    if requires_mod && !has_cmd {
+        return RecordedKey::NeedsModifier;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if ev.mods.ctrl {
+        parts.push("CTRL".to_owned());
+    }
+    if ev.mods.alt {
+        parts.push("ALT".to_owned());
+    }
+    if ev.mods.shift {
+        parts.push("SHIFT".to_owned());
+    }
+    if ev.mods.logo {
+        parts.push("LOGO".to_owned());
+    }
+    parts.push(key_name);
+    RecordedKey::Chord(parts.join("+"))
 }
 
 fn classify_key_event(ev: &KeyEvent) -> RecordedKey {

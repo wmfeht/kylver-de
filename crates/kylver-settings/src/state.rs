@@ -246,6 +246,8 @@ pub struct SettingsState {
     pub layouts: Vec<LayoutPluginSummary>,
     pub workspace_layouts: WorkspaceLayoutConfig,
     pub keybinds: Vec<KeybindEntry>,
+    pub app_shortcuts: kylver_tokens::AppShortcutsConfig,
+    pub active_app_hotkeys: Vec<kylver_protocol::ipc::AppHotkeySummary>,
     pub resize_step_px: i32,
     pub lockscreen_keybind_policy: LockscreenKeybindPolicy,
     pub universal_copy_paste_policy: UniversalCopyPastePolicy,
@@ -297,6 +299,7 @@ pub struct SettingsState {
     pub(crate) wallpaper_hdr_cache: (Option<String>, bool),
     pub open_choice: Option<String>,
     pub recording_keybind: Option<String>,
+    pub recording_app_shortcut: Option<(String, String)>,
     pub(crate) recording_generation: u64,
     pub(crate) pending_recording_cancel: Option<u64>,
     pub selected_extension_id: Option<String>,
@@ -392,6 +395,8 @@ impl SettingsState {
             layouts: host.list_layouts(),
             workspace_layouts: host.workspace_layouts(),
             keybinds: Vec::new(),
+            app_shortcuts: kylver_tokens::AppShortcutsConfig::default(),
+            active_app_hotkeys: Vec::new(),
             resize_step_px: kylver_luau::DEFAULT_RESIZE_STEP_PX,
             lockscreen_keybind_policy: LockscreenKeybindPolicy::default(),
             universal_copy_paste_policy: UniversalCopyPastePolicy::default(),
@@ -442,6 +447,7 @@ impl SettingsState {
             wallpaper_hdr_cache: (None, false),
             open_choice: None,
             recording_keybind: None,
+            recording_app_shortcut: None,
             recording_generation: 0,
             pending_recording_cancel: None,
             selected_extension_id: None,
@@ -498,6 +504,8 @@ impl SettingsState {
 
     fn refresh_keybinds(&mut self) {
         self.keybinds = self.host.keybinds();
+        self.app_shortcuts = self.host.app_shortcuts_config();
+        self.active_app_hotkeys = self.host.active_app_hotkeys();
         self.resize_step_px = self.host.resize_step_px();
         self.lockscreen_keybind_policy = self.host.lockscreen_keybind_policy();
         self.universal_copy_paste_policy = self.host.universal_copy_paste_policy();

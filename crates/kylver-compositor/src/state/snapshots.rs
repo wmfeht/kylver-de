@@ -166,6 +166,7 @@ impl KylverState {
             wayland_inhibitors: self.wayland_inhibitors(),
             gpus: self.gpu_summaries.clone(),
             gpu_config: self.monitor_store.gpu_config().clone(),
+            app_hotkeys: self.hotkeys.summaries(),
         }
     }
 
@@ -183,6 +184,7 @@ impl KylverState {
             snapshot.focused_window_id = None;
             snapshot.overview = None;
             snapshot.input.devices.clear();
+            snapshot.app_hotkeys.clear();
             snapshot.locked = true;
         }
         snapshot

@@ -10,6 +10,7 @@ use kylver_luau::{
 use kylver_services::EditorTarget;
 use rune::{El, TextBoxOver, TextBoxTrim, TextBoxUnder, col, row, text};
 
+mod app_shortcuts;
 mod toolbar;
 pub use toolbar::{KEYBIND_SEARCH_KEY, toolbar_bar, toolbar_bar_for};
 
@@ -81,6 +82,7 @@ const STATIC_METAS: &[SearchMeta] = &[
     NUMBERED_WORKSPACES_META,
     LOCKSCREEN_KEYS_META,
     UNIVERSAL_COPY_PASTE_META,
+    app_shortcuts::APP_SHORTCUTS_META,
     WORKFLOWS_META,
     RESET_ALL_META,
 ];
@@ -254,7 +256,11 @@ fn has_visible_entries(state: &SettingsState, view_filter: &ViewFilter<'_>) -> b
             view_filter,
             !layout_switch_conflicts(&state.keybinds, kb).is_empty(),
         );
-    any_section || any_wf || has_switch_card || show_reset
+    let any_app_shortcuts = view_filter.matches_static(
+        app_shortcuts::APP_SHORTCUTS_META,
+        !state.app_shortcuts.apps.is_empty(),
+    );
+    any_section || any_app_shortcuts || any_wf || has_switch_card || show_reset
 }
 
 fn category_has_rows(
@@ -307,6 +313,7 @@ pub fn build(state: &SettingsState) -> Vec<El> {
         .into_iter()
         .filter_map(|cat| category_section(state, cat, &view_filter).map(|card| (cat, card)))
         .collect();
+    let app_shortcuts_card = app_shortcuts::app_shortcuts_section(state, look, &view_filter);
     let workflows_card = workflows_section(state, look, &view_filter);
     let layout_switch_banner = layout_switch_cross_page_card(state, look, &view_filter);
     let has_layout_switch = layout_switch_banner.is_some();
@@ -316,7 +323,8 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     if let Some(card) = layout_switch_banner {
         out.push(card);
     }
-    let section_count = push_rendered_sections(&mut out, look, sections, workflows_card);
+    let section_count =
+        push_rendered_sections(&mut out, look, sections, app_shortcuts_card, workflows_card);
     if should_show_empty_state(has_layout_switch, section_count, &view_filter) {
         out.push(empty_filter_card(look, &view_filter));
     }
@@ -340,6 +348,7 @@ fn push_rendered_sections(
     out: &mut Vec<El>,
     look: &KylverLook,
     sections: Vec<(KeybindCategory, El)>,
+    app_shortcuts_card: Option<El>,
     workflows_card: Option<El>,
 ) -> usize {
     let mut section_count = 0usize;
@@ -359,6 +368,13 @@ fn push_rendered_sections(
             .key(WORKFLOWS_SECTION_KEY);
         out.push(heading);
         out.push(card.key("keybinds-card-workflows"));
+        section_count += 1;
+    }
+    if let Some(card) = app_shortcuts_card {
+        let heading = section_heading(look, "APP SHORTCUTS", section_count == 0)
+            .key(app_shortcuts::APP_SHORTCUTS_SECTION_KEY);
+        out.push(heading);
+        out.push(card.key(app_shortcuts::APP_SHORTCUTS_CARD_KEY));
         section_count += 1;
     }
     section_count

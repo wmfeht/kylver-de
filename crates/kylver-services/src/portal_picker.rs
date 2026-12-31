@@ -23,6 +23,11 @@ const MAX_CANDIDATES_JSON_BYTES: usize = 512 * 1024;
 const MAX_CANDIDATES: usize = 256;
 const MAX_WALLPAPER_FILENAME_BYTES: usize = 256;
 const MAX_PREVIEW_PATH_BYTES: usize = 4096;
+const MAX_SHORTCUTS_JSON_BYTES: usize = 64 * 1024;
+const MAX_SHORTCUT_ITEMS: usize = 64;
+const MAX_SHORTCUT_ID_BYTES: usize = 128;
+const MAX_SHORTCUT_DESC_BYTES: usize = 256;
+const MAX_SHORTCUT_TRIGGER_BYTES: usize = 128;
 
 pub const WALLPAPER_PREVIEW_CONFIRM_ID: &str = "wallpaper";
 
@@ -105,6 +110,7 @@ pub enum PortalPickerMode {
     #[default]
     ScreenCast,
     WallpaperPreview,
+    GlobalShortcuts,
 }
 
 impl PortalPickerMode {
@@ -128,6 +134,32 @@ pub struct WallpaperPreviewSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutApprovalItem {
+    pub id: String,
+    pub description: String,
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_trigger: Option<String>,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutApprovalDecision {
+    pub id: String,
+    pub trigger: String,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShortcutsApprovalSpec {
+    #[serde(default)]
+    pub configure_only: bool,
+    pub items: Vec<ShortcutApprovalItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalPickerRequest {
     pub request_id: String,
     pub app_id: String,
@@ -141,6 +173,8 @@ pub struct PortalPickerRequest {
     pub candidates: Vec<PortalCandidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wallpaper: Option<WallpaperPreviewSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shortcuts: Option<ShortcutsApprovalSpec>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,6 +305,7 @@ pub fn parse_pick_sources_payload(
         cursor_mode: options.cursor_mode,
         candidates,
         wallpaper: None,
+        shortcuts: None,
     })
 }
 
@@ -358,6 +393,109 @@ pub fn parse_wallpaper_preview_payload(
             width: raw.width,
             height: raw.height,
         }),
+        shortcuts: None,
+    })
+}
+
+fn validate_shortcut_text(
+    raw: &str,
+    max_bytes: usize,
+    field: &str,
+) -> Result<String, PortalPickerDbusError> {
+    if raw.len() > max_bytes || raw.chars().any(char::is_control) {
+        return Err(PortalPickerDbusError::InvalidArgs(format!(
+            "invalid shortcut {field}"
+        )));
+    }
+    Ok(raw.trim().to_owned())
+}
+
+pub fn parse_configure_shortcuts_payload(
+    request_id: String,
+    app_id: String,
+    mode: &str,
+    shortcuts_json: &str,
+) -> Result<PortalPickerRequest, PortalPickerDbusError> {
+    let _ = validate_request_id(&request_id)?;
+    let configure_only = match mode.trim() {
+        "bind" => false,
+        "configure" => true,
+        other => {
+            return Err(PortalPickerDbusError::InvalidArgs(format!(
+                "invalid shortcuts prompt mode `{other}`"
+            )));
+        }
+    };
+    if shortcuts_json.len() > MAX_SHORTCUTS_JSON_BYTES {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "shortcuts_json exceeds maximum allowed size".to_owned(),
+        ));
+    }
+    let raw_items: Vec<ShortcutApprovalItem> = if shortcuts_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(shortcuts_json).map_err(|e| {
+            PortalPickerDbusError::InvalidArgs(format!("invalid shortcuts_json: {e}"))
+        })?
+    };
+    if raw_items.len() > MAX_SHORTCUT_ITEMS {
+        return Err(PortalPickerDbusError::InvalidArgs(format!(
+            "too many shortcuts ({} > {MAX_SHORTCUT_ITEMS})",
+            raw_items.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(raw_items.len());
+    let mut items = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        let id = validate_shortcut_text(&raw.id, MAX_SHORTCUT_ID_BYTES, "id")?;
+        if id.is_empty() || !seen.insert(id.clone()) {
+            return Err(PortalPickerDbusError::InvalidArgs(
+                "shortcut id must be non-empty and unique".to_owned(),
+            ));
+        }
+        let description =
+            validate_shortcut_text(&raw.description, MAX_SHORTCUT_DESC_BYTES, "description")?;
+        let trigger = validate_shortcut_text(&raw.trigger, MAX_SHORTCUT_TRIGGER_BYTES, "trigger")?;
+        let preferred_trigger = match raw.preferred_trigger {
+            Some(pref) => Some(validate_shortcut_text(
+                &pref,
+                MAX_SHORTCUT_TRIGGER_BYTES,
+                "preferred_trigger",
+            )?),
+            None => None,
+        };
+        let conflict = match raw.conflict {
+            Some(msg) => {
+                let clean = validate_shortcut_text(&msg, MAX_SHORTCUT_DESC_BYTES, "conflict")?;
+                (!clean.is_empty()).then_some(clean)
+            }
+            None => None,
+        };
+        items.push(ShortcutApprovalItem {
+            id,
+            description,
+            trigger,
+            preferred_trigger,
+            enabled: raw.enabled,
+            conflict,
+        });
+    }
+
+    Ok(PortalPickerRequest {
+        request_id,
+        app_id,
+        mode: PortalPickerMode::GlobalShortcuts,
+        allow_monitors: false,
+        allow_windows: false,
+        multiple: false,
+        allow_persist: false,
+        cursor_mode: 1,
+        candidates: Vec::new(),
+        wallpaper: None,
+        shortcuts: Some(ShortcutsApprovalSpec {
+            configure_only,
+            items,
+        }),
     })
 }
 
@@ -384,6 +522,41 @@ impl PortalPickerRequest {
             } else {
                 Vec::new()
             };
+        }
+        if self.mode == PortalPickerMode::GlobalShortcuts {
+            let Some(spec) = self.shortcuts.as_ref() else {
+                return Vec::new();
+            };
+            let Some(raw_json) = selected_ids.first() else {
+                return Vec::new();
+            };
+            let Ok(decisions) = serde_json::from_str::<Vec<ShortcutApprovalDecision>>(raw_json)
+            else {
+                return Vec::new();
+            };
+            let allowed_ids: std::collections::HashSet<&str> =
+                spec.items.iter().map(|item| item.id.as_str()).collect();
+            let mut seen = std::collections::HashSet::with_capacity(decisions.len());
+            let mut normalized = Vec::with_capacity(decisions.len());
+            for dec in decisions {
+                if !allowed_ids.contains(dec.id.as_str()) || !seen.insert(dec.id.clone()) {
+                    return Vec::new();
+                }
+                let Ok(trigger) =
+                    validate_shortcut_text(&dec.trigger, MAX_SHORTCUT_TRIGGER_BYTES, "trigger")
+                else {
+                    return Vec::new();
+                };
+                normalized.push(ShortcutApprovalDecision {
+                    id: dec.id,
+                    trigger,
+                    enabled: dec.enabled,
+                });
+            }
+            return serde_json::to_string(&normalized)
+                .ok()
+                .into_iter()
+                .collect();
         }
         let mut normalized = Vec::new();
         for id in selected_ids {
@@ -639,6 +812,37 @@ impl PortalPickerDbusInterface {
             Ok(Err(err)) => Err(err),
             Err(_) => Err(PortalPickerDbusError::Cancelled(
                 "Portal wallpaper preview request dropped".to_owned(),
+            )),
+        }
+    }
+
+    #[zbus(name = "ConfigureShortcuts")]
+    async fn configure_shortcuts(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        request_id: String,
+        app_id: String,
+        mode: String,
+        shortcuts_json: String,
+    ) -> Result<(bool, String), PortalPickerDbusError> {
+        verify_sender_is_self_uid(conn, &header).await?;
+        let request =
+            parse_configure_shortcuts_payload(request_id, app_id, &mode, &shortcuts_json)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner.enqueue(request, Some(reply_tx))?;
+        match reply_rx.await {
+            Ok(Ok((false, _, _))) => Ok((false, "[]".to_owned())),
+            Ok(Ok((true, selected_json, _))) => {
+                let items: Vec<String> = serde_json::from_str(&selected_json).map_err(|e| {
+                    PortalPickerDbusError::Failed(format!("failed to decode decision wrapper: {e}"))
+                })?;
+                let inner_json = items.into_iter().next().unwrap_or_else(|| "[]".to_owned());
+                Ok((true, inner_json))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(PortalPickerDbusError::Cancelled(
+                "Portal shortcuts request dropped".to_owned(),
             )),
         }
     }

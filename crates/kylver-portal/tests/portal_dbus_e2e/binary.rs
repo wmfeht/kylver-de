@@ -36,6 +36,41 @@ mod mock_compositor {
 
 use mock_compositor::MockCompositorInterface;
 
+mod mock_picker {
+    use kylver_portal::global_shortcuts::{ShortcutApprovalDecision, ShortcutApprovalItem};
+
+    pub(super) struct MockPortalPickerInterface;
+
+    #[zbus::interface(name = "org.kylver.Shell.PortalPicker")]
+    impl MockPortalPickerInterface {
+        #[zbus(name = "ConfigureShortcuts")]
+        pub(super) fn configure_shortcuts(
+            &self,
+            _request_id: String,
+            _app_id: String,
+            _mode: String,
+            shortcuts_json: String,
+        ) -> (bool, String) {
+            let items: Vec<ShortcutApprovalItem> =
+                serde_json::from_str(&shortcuts_json).unwrap_or_default();
+            let decisions: Vec<ShortcutApprovalDecision> = items
+                .into_iter()
+                .map(|item| ShortcutApprovalDecision {
+                    id: item.id,
+                    trigger: item.trigger,
+                    enabled: item.enabled,
+                })
+                .collect();
+            (
+                true,
+                serde_json::to_string(&decisions).unwrap_or_else(|_| "[]".to_owned()),
+            )
+        }
+    }
+}
+
+use mock_picker::MockPortalPickerInterface;
+
 fn spawn_kylver_portal_binary(
     tmp: &IsolatedTempDir,
     bus_address: &str,
@@ -77,6 +112,21 @@ pub(super) async fn run(tmp: &IsolatedTempDir, bus: &PrivateDbusDaemon) {
         .await
         .expect("export mock org.kylver.Compositor");
     claim_name(&comp_conn, COMPOSITOR_BUS_NAME).await;
+
+    let picker_conn = bus.connect().await;
+    picker_conn
+        .object_server()
+        .at(
+            kylver_portal::picker_client::PORTAL_PICKER_OBJECT_PATH,
+            MockPortalPickerInterface,
+        )
+        .await
+        .expect("export mock org.kylver.Shell.PortalPicker");
+    claim_name(
+        &picker_conn,
+        kylver_portal::picker_client::PORTAL_PICKER_BUS_NAME,
+    )
+    .await;
 
     // 2. Spawn the real kylver-portal binary connected to the private bus.
     let mut portal_proc = spawn_kylver_portal_binary(tmp, bus.address(), &[]);

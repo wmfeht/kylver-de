@@ -33,6 +33,7 @@ fn sample_request(id: &str, multiple: bool, allow_persist: bool) -> PortalPicker
             sample_candidate("win-42", PortalSourceKind::Window, "Terminal"),
         ],
         wallpaper: None,
+        shortcuts: None,
     }
 }
 
@@ -351,6 +352,7 @@ fn enrich_portal_picker_snapshot_prefers_dynamic_window_icon_and_falls_back_to_d
             allow_persist: false,
             cursor_mode: 1,
             wallpaper: None,
+            shortcuts: None,
             candidates: vec![
                 sample_candidate("mon:DP-1", PortalSourceKind::Monitor, "DP-1"),
                 PortalCandidate {

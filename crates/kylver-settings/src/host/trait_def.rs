@@ -192,6 +192,14 @@ settings_host! {
         fn reset_all_keybinds(&self) -> Result<(), String>;
 
         fn reload_workflows(&self) -> Result<(), String>;
+
+        fn app_shortcuts_config(&self) -> kylver_tokens::AppShortcutsConfig;
+
+        fn save_app_shortcuts_config(&self, config: &kylver_tokens::AppShortcutsConfig) -> Result<(), String>;
+
+        fn active_app_hotkeys(&self) -> Vec<kylver_protocol::ipc::AppHotkeySummary>;
+
+        fn revoke_active_app_hotkey(&self, id: u64) -> Result<(), String>;
     }
 
     extensions {

@@ -21,7 +21,10 @@ use wayland_client::{
 use super::{
     INITIAL_RECONNECT_BACKOFF, MAX_RECONNECT_BACKOFF, PortalWallpaperApplyError,
     PortalWaylandCommand, SharedStatus, WaylandEndpoint, next_reconnect_backoff,
-    state::{ConnectionState, DesiredInhibit, DesiredMonitor, DesiredState},
+    state::{
+        ConnectionState, DesiredHotkeyBinding, DesiredHotkeySession, DesiredInhibit,
+        DesiredMonitor, DesiredState,
+    },
 };
 
 const MAX_PREPARE_READ_ATTEMPTS: usize = 16;
@@ -219,6 +222,52 @@ impl Worker {
                     )));
                 }
                 Ok(PortalWaylandCommand::CancelWallpaper { .. }) => {}
+                Ok(PortalWaylandCommand::AddHotkeySession {
+                    id,
+                    app_id,
+                    event_tx,
+                }) => {
+                    self.desired.hotkey_sessions.insert(
+                        id,
+                        DesiredHotkeySession {
+                            app_id,
+                            event_tx,
+                            bindings: std::collections::BTreeMap::new(),
+                        },
+                    );
+                }
+                Ok(PortalWaylandCommand::BindHotkey {
+                    session_id,
+                    shortcut_id,
+                    description,
+                    trigger,
+                }) => {
+                    if let Some(session) = self.desired.hotkey_sessions.get_mut(&session_id) {
+                        session.bindings.insert(
+                            shortcut_id,
+                            DesiredHotkeyBinding {
+                                description,
+                                trigger,
+                            },
+                        );
+                    }
+                }
+                Ok(PortalWaylandCommand::UnbindHotkey {
+                    session_id,
+                    shortcut_id,
+                }) => {
+                    if let Some(session) = self.desired.hotkey_sessions.get_mut(&session_id) {
+                        session.bindings.remove(&shortcut_id);
+                    }
+                }
+                Ok(PortalWaylandCommand::ClearHotkeys { session_id }) => {
+                    if let Some(session) = self.desired.hotkey_sessions.get_mut(&session_id) {
+                        session.bindings.clear();
+                    }
+                }
+                Ok(PortalWaylandCommand::RemoveHotkeySession { id }) => {
+                    self.desired.hotkey_sessions.remove(&id);
+                }
                 Ok(PortalWaylandCommand::Shutdown)
                 | Err(mpsc::error::TryRecvError::Disconnected) => {
                     return false;
@@ -278,6 +327,55 @@ impl Worker {
                 }
                 Ok(PortalWaylandCommand::CancelWallpaper { id }) => {
                     dirty |= state.cancel_wallpaper_request(id);
+                }
+                Ok(PortalWaylandCommand::AddHotkeySession {
+                    id,
+                    app_id,
+                    event_tx,
+                }) => {
+                    let entry = DesiredHotkeySession {
+                        app_id,
+                        event_tx,
+                        bindings: std::collections::BTreeMap::new(),
+                    };
+                    dirty |= state.create_hotkey_session(id, &entry, qh);
+                    self.desired.hotkey_sessions.insert(id, entry);
+                }
+                Ok(PortalWaylandCommand::BindHotkey {
+                    session_id,
+                    shortcut_id,
+                    description,
+                    trigger,
+                }) => {
+                    if let Some(session) = self.desired.hotkey_sessions.get_mut(&session_id) {
+                        session.bindings.insert(
+                            shortcut_id.clone(),
+                            DesiredHotkeyBinding {
+                                description: description.clone(),
+                                trigger: trigger.clone(),
+                            },
+                        );
+                    }
+                    dirty |= state.bind_hotkey(session_id, shortcut_id, description, trigger);
+                }
+                Ok(PortalWaylandCommand::UnbindHotkey {
+                    session_id,
+                    shortcut_id,
+                }) => {
+                    if let Some(session) = self.desired.hotkey_sessions.get_mut(&session_id) {
+                        session.bindings.remove(&shortcut_id);
+                    }
+                    dirty |= state.unbind_hotkey(session_id, shortcut_id);
+                }
+                Ok(PortalWaylandCommand::ClearHotkeys { session_id }) => {
+                    if let Some(session) = self.desired.hotkey_sessions.get_mut(&session_id) {
+                        session.bindings.clear();
+                    }
+                    dirty |= state.clear_hotkeys(session_id);
+                }
+                Ok(PortalWaylandCommand::RemoveHotkeySession { id }) => {
+                    self.desired.hotkey_sessions.remove(&id);
+                    dirty |= state.remove_hotkey_session(id);
                 }
                 Ok(PortalWaylandCommand::Shutdown)
                 | Err(mpsc::error::TryRecvError::Disconnected) => {

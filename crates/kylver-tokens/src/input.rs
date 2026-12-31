@@ -1302,7 +1302,7 @@ fn load_merged_input_config_strict(
     Ok(config.normalized())
 }
 
-fn atomic_write_string(path: &Path, content: &str) -> Result<(), TokenError> {
+pub(crate) fn atomic_write_string(path: &Path, content: &str) -> Result<(), TokenError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

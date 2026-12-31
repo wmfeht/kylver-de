@@ -170,6 +170,20 @@ fn collect_jump_items(state: &SettingsState, view_filter: &ViewFilter<'_>) -> Ve
             reveal_row_key: WORKFLOWS_ROW_KEY.to_owned(),
             focus_key: Some("keybinds-open-luau".to_owned()),
         });
+        section_count += 1;
+    }
+    if view_filter.matches_static(
+        super::app_shortcuts::APP_SHORTCUTS_META,
+        !state.app_shortcuts.apps.is_empty(),
+    ) {
+        jumps.push(JumpItem {
+            key: "keybinds-jump-app-shortcuts",
+            label: "App shortcuts",
+            scroll_key: super::app_shortcuts::APP_SHORTCUTS_SECTION_KEY.to_owned(),
+            scroll_offset: section_scroll_offset(section_count),
+            reveal_row_key: super::app_shortcuts::APP_SHORTCUTS_CARD_KEY.to_owned(),
+            focus_key: None,
+        });
     }
     jumps
 }

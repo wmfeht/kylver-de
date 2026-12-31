@@ -738,6 +738,10 @@ pub enum InputCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<u32>,
     },
+    AppShortcutsList,
+    AppShortcutRevoke {
+        id: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1670,6 +1674,27 @@ pub struct KeybindSummary {
     pub layout: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AppHotkeySource {
+    XxHotkey,
+    Portal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppHotkeySummary {
+    pub id: u64,
+    pub source: AppHotkeySource,
+    pub app_id: String,
+    #[serde(default)]
+    pub shortcut_id: String,
+    #[serde(default)]
+    pub description: String,
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SceneTarget {
@@ -1756,6 +1781,8 @@ pub struct CompositorSnapshot {
     pub gpus: Vec<GpuSummary>,
     #[serde(default, skip_serializing_if = "GpuConfig::is_default")]
     pub gpu_config: GpuConfig,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub app_hotkeys: Vec<AppHotkeySummary>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1846,6 +1873,7 @@ impl Default for CompositorSnapshot {
             wayland_inhibitors: Vec::new(),
             gpus: Vec::new(),
             gpu_config: GpuConfig::default(),
+            app_hotkeys: Vec::new(),
         }
     }
 }

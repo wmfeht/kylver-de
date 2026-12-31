@@ -14,7 +14,7 @@
     cannot see or bind it.
   </description>
 
-  <interface name="kylver_portal_bridge_manager_v1" version="2">
+  <interface name="kylver_portal_bridge_manager_v1" version="3">
     <description summary="privileged factory global for portal capability handles">
       Bound by `kylver-portal` over its shared auto-reconnecting Wayland
       connection. Capability-specific child objects are created from sibling
@@ -88,6 +88,16 @@
       <arg name="app_id" type="string" summary="application identifier requesting the wallpaper change"/>
       <arg name="path" type="string" summary="absolute filesystem path to the validated image file"/>
       <arg name="target" type="uint" enum="wallpaper_target" summary="wallpaper_target value"/>
+    </request>
+
+    <request name="create_hotkey_session" since="3">
+      <description summary="create a multiplexed portal global-shortcuts session">
+        Creates a per-`app_id` hotkey session handle for
+        `org.freedesktop.impl.portal.GlobalShortcuts` v2. Destroying the handle
+        or disconnecting the client removes all shortcuts bound on it.
+      </description>
+      <arg name="id" type="new_id" interface="kylver_portal_hotkey_session_v1" summary="new hotkey session handle"/>
+      <arg name="app_id" type="string" summary="application identifier owning this portal session"/>
     </request>
   </interface>
 
@@ -188,5 +198,103 @@
         Releases the request handle.
       </description>
     </request>
+  </interface>
+
+  <interface name="kylver_portal_hotkey_session_v1" version="1">
+    <description summary="multiplexed portal global-shortcuts session handle">
+      Binds approved shortcuts for one portal `app_id` against the shared
+      compositor hotkey engine and receives activation, deactivation, and
+      revocation events with `xdg-activation` tokens.
+    </description>
+
+    <enum name="deny_reason">
+      <description summary="non-fatal rejection or revocation reasons for portal shortcuts">
+        Reported by `bind_failed` and `revoked`.
+      </description>
+      <entry name="not_permitted" value="0" summary="trigger is disallowed by safe-trigger policy"/>
+      <entry name="already_bound" value="1" summary="trigger conflicts with a compositor binding or another active hotkey"/>
+      <entry name="revoked" value="2" summary="shortcut was revoked by the user or compositor"/>
+      <entry name="invalid_trigger" value="3" summary="shortcut id or trigger syntax is invalid"/>
+      <entry name="limit_exceeded" value="4" summary="maximum shortcuts for this session or compositor reached"/>
+    </enum>
+
+    <request name="bind_shortcut">
+      <description summary="bind or update a single shortcut in this session">
+        Replaces any previous trigger for `shortcut_id` on this session. An
+        empty `trigger` unbinds any active trigger while keeping the session.
+      </description>
+      <arg name="shortcut_id" type="string" summary="application-defined shortcut identifier"/>
+      <arg name="description" type="string" summary="human-readable shortcut label"/>
+      <arg name="trigger" type="string" summary="XDG shortcut trigger or auxiliary mouse button, or empty string"/>
+    </request>
+
+    <request name="unbind_shortcut">
+      <description summary="unbind a single shortcut from this session">
+        Removes the trigger associated with `shortcut_id` if present.
+      </description>
+      <arg name="shortcut_id" type="string" summary="shortcut identifier to unbind"/>
+    </request>
+
+    <request name="clear_shortcuts">
+      <description summary="unbind all shortcuts currently registered on this session">
+        Removes every active trigger owned by this session handle without
+        destroying the session.
+      </description>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy this portal hotkey session">
+        Unregisters all active shortcuts owned by this session immediately.
+      </description>
+    </request>
+
+    <event name="bound">
+      <description summary="confirm that a shortcut binding succeeded">
+        Reports the canonical trigger string registered in the compositor (or
+        empty string if unbound).
+      </description>
+      <arg name="shortcut_id" type="string" summary="shortcut identifier"/>
+      <arg name="trigger" type="string" summary="canonical active trigger string or empty string"/>
+    </event>
+
+    <event name="bind_failed">
+      <description summary="report that binding a shortcut failed">
+        Emitted non-fatally when validation, policy, conflicts, or limits reject
+        a shortcut trigger.
+      </description>
+      <arg name="shortcut_id" type="string" summary="shortcut identifier"/>
+      <arg name="reason" type="uint" enum="deny_reason" summary="deny_reason value"/>
+      <arg name="message" type="string" summary="human-readable error summary"/>
+    </event>
+
+    <event name="activated">
+      <description summary="notify that a bound shortcut was activated">
+        Emitted with a monotonic millisecond timestamp split across `lo`/`hi`
+        and a freshly minted `xdg-activation` token when unlocked.
+      </description>
+      <arg name="shortcut_id" type="string" summary="shortcut identifier"/>
+      <arg name="timestamp_lo" type="uint" summary="lower 32 bits of timestamp in milliseconds"/>
+      <arg name="timestamp_hi" type="uint" summary="upper 32 bits of timestamp in milliseconds"/>
+      <arg name="activation_token" type="string" summary="xdg-activation token or empty string"/>
+    </event>
+
+    <event name="deactivated">
+      <description summary="notify that a bound shortcut was released">
+        Emitted with a monotonic millisecond timestamp split across `lo`/`hi`.
+      </description>
+      <arg name="shortcut_id" type="string" summary="shortcut identifier"/>
+      <arg name="timestamp_lo" type="uint" summary="lower 32 bits of timestamp in milliseconds"/>
+      <arg name="timestamp_hi" type="uint" summary="upper 32 bits of timestamp in milliseconds"/>
+    </event>
+
+    <event name="revoked">
+      <description summary="notify that a bound shortcut was revoked">
+        Emitted when the user revokes the shortcut in Settings or a compositor
+        keybind reload overrides it.
+      </description>
+      <arg name="shortcut_id" type="string" summary="shortcut identifier"/>
+      <arg name="reason" type="uint" enum="deny_reason" summary="deny_reason value"/>
+      <arg name="message" type="string" summary="human-readable explanation"/>
+    </event>
   </interface>
 </protocol>

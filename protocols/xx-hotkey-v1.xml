@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<protocol name="xx_hotkey_v1">
+  <copyright>
+    Copyright (c) 2026 kylver-de contributors.
+    Licensed under the MIT License.
+  </copyright>
+
+  <description summary="register non-persistent global hotkeys">
+    Allows privileged desktop clients to register global keyboard and auxiliary
+    pointer-button hotkeys without a portal dialog. Active hotkeys remain
+    visible and revocable by the user in compositor settings.
+  </description>
+
+  <interface name="xx_hotkey_manager_v1" version="1">
+    <description summary="manager for global hotkey registrations">
+      Factory global for registering `xx_hotkey_v1` objects. Clients should set
+      an application identifier with `set_app_id` before creating hotkeys.
+    </description>
+
+    <enum name="error">
+      <description summary="fatal protocol errors for xx_hotkey_manager_v1">
+        Errors posted when a client violates manager invariants.
+      </description>
+      <entry name="limit_exceeded" value="0" summary="maximum active hotkeys reached"/>
+      <entry name="invalid_app_id" value="1" summary="app_id exceeds length limit or contains control characters"/>
+    </enum>
+
+    <request name="set_app_id">
+      <description summary="set the application identifier for created hotkeys">
+        Associates subsequent hotkeys created from this manager with `app_id`
+        for display and revocation in compositor settings.
+      </description>
+      <arg name="app_id" type="string" summary="application identifier"/>
+    </request>
+
+    <request name="create_hotkey">
+      <description summary="create a new hotkey registration object">
+        Creates an initially unbound `xx_hotkey_v1` handle. The hotkey becomes
+        active after `set_key_trigger` or `set_button_trigger` succeeds.
+      </description>
+      <arg name="id" type="new_id" interface="xx_hotkey_v1" summary="new hotkey handle"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the hotkey manager">
+        Releases the manager binding. Existing `xx_hotkey_v1` objects remain
+        valid until destroyed individually or the client disconnects.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="xx_hotkey_v1" version="1">
+    <description summary="single global hotkey registration">
+      Represents one keyboard chord or auxiliary pointer-button global hotkey.
+      Triggers are exclusive across apps and subordinate to compositor bindings.
+    </description>
+
+    <enum name="modifier">
+      <description summary="keyboard modifier bitmask for hotkey triggers">
+        Modifiers required alongside the trigger keysym or pointer button.
+      </description>
+      <entry name="shift" value="1" summary="Shift modifier"/>
+      <entry name="ctrl" value="2" summary="Control modifier"/>
+      <entry name="alt" value="4" summary="Alt modifier"/>
+      <entry name="super" value="8" summary="Super/Logo modifier"/>
+    </enum>
+
+    <enum name="deny_reason">
+      <description summary="reason a hotkey trigger was rejected or revoked">
+        Sent in the `revoked` event when a trigger cannot be bound or is
+        removed by the compositor or user.
+      </description>
+      <entry name="not_permitted" value="0" summary="trigger is disallowed by safe-trigger policy"/>
+      <entry name="already_bound" value="1" summary="trigger conflicts with a compositor binding or another active hotkey"/>
+      <entry name="revoked" value="2" summary="hotkey was revoked by the user or compositor"/>
+      <entry name="unknown" value="3" summary="trigger keysym, button, or modifier mask is invalid"/>
+    </enum>
+
+    <request name="set_description">
+      <description summary="set a human-readable description for this hotkey">
+        Shown in compositor settings when listing active app hotkeys.
+      </description>
+      <arg name="description" type="string" summary="short human-readable label"/>
+    </request>
+
+    <request name="set_key_trigger">
+      <description summary="bind or replace this hotkey with a keyboard trigger">
+        Atomically replaces any prior trigger on this object. Safe-trigger and
+        conflict failures emit `revoked` without disconnecting the client.
+      </description>
+      <arg name="keysym" type="uint" summary="XKB keysym value"/>
+      <arg name="modifiers" type="uint" summary="modifier bitmask"/>
+    </request>
+
+    <request name="set_button_trigger">
+      <description summary="bind or replace this hotkey with an auxiliary pointer button trigger">
+        Atomically replaces any prior trigger on this object using a Linux
+        evdev button code (`BTN_SIDE`, `BTN_EXTRA`, `BTN_FORWARD`, `BTN_BACK`,
+        or `BTN_TASK`).
+      </description>
+      <arg name="button" type="uint" summary="Linux evdev pointer button code"/>
+      <arg name="modifiers" type="uint" summary="modifier bitmask"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy and unregister this hotkey">
+        Unregisters the trigger immediately from the compositor.
+      </description>
+    </request>
+
+    <event name="triggered">
+      <description summary="notify that the hotkey was activated">
+        Emitted on trigger press, or together with `released` on release for
+        lone modifier taps when no other input occurred while held.
+      </description>
+      <arg name="time_msec" type="uint" summary="monotonic timestamp in milliseconds"/>
+      <arg name="activation_token" type="string" summary="xdg-activation token or empty string"/>
+    </event>
+
+    <event name="released">
+      <description summary="notify that the hotkey trigger was released">
+        Emitted when the trigger pressed for this hotkey is released, or before
+        revocation/lock if the trigger was held.
+      </description>
+      <arg name="time_msec" type="uint" summary="monotonic timestamp in milliseconds"/>
+    </event>
+
+    <event name="revoked">
+      <description summary="notify that the hotkey trigger was denied or revoked">
+        Sent when `set_key_trigger` or `set_button_trigger` fails validation or
+        conflicts, or when the user or compositor revokes an active binding.
+      </description>
+      <arg name="reason" type="uint" enum="deny_reason" summary="deny_reason value"/>
+      <arg name="message" type="string" summary="human-readable explanation"/>
+    </event>
+  </interface>
+</protocol>

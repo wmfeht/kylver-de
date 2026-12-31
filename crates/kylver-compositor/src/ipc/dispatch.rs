@@ -11,7 +11,7 @@ use super::{
 };
 use crate::state::KylverState;
 
-pub(super) enum DispatchOutcome {
+pub(crate) enum DispatchOutcome {
     Immediate(ControlResponse),
     Relayed { seq: u32, timeout: Duration },
     ShellRestart { timeout: Duration },
@@ -33,7 +33,7 @@ fn allowed_while_locked(request: &ControlRequest) -> bool {
     )
 }
 
-pub(super) fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchOutcome {
+pub(crate) fn handle_request(state: &mut KylverState, request: ControlRequest) -> DispatchOutcome {
     if state.core.is_locked() && !allowed_while_locked(&request) {
         return DispatchOutcome::Immediate(ControlResponse::err("session is locked"));
     }

@@ -2,6 +2,7 @@
 
 mod image_capture;
 mod local_box;
+mod portal_global_shortcuts;
 mod portal_inhibit;
 mod portal_screencast;
 mod portal_wallpaper;
@@ -17,6 +18,7 @@ fn main() {
         Box::new(portal_screencast::PortalScreencastPipewireTest),
         Box::new(portal_inhibit::PortalInhibitTest),
         Box::new(portal_wallpaper::PortalWallpaperTest),
+        Box::new(portal_global_shortcuts::PortalGlobalShortcutsTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-portal-capture host error: {err}");

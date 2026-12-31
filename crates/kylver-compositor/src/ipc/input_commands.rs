@@ -78,6 +78,18 @@ pub(super) fn handle(state: &mut KylverState, command: InputCommand) -> ControlR
             merge(&mut ptr.scroll_factor, scroll_factor);
         }),
         CursorSet { theme, size } => cursor(state, theme, size),
+        AppShortcutsList => snapshot(
+            "app-shortcuts",
+            "active app shortcuts",
+            &state.hotkeys.summaries(),
+        ),
+        AppShortcutRevoke { id } => {
+            if state.revoke_app_hotkey(id) {
+                ControlResponse::ok(format!("Revoked app shortcut {id}"))
+            } else {
+                ControlResponse::err(format!("no active app shortcut with id {id}"))
+            }
+        }
     }
 }
 

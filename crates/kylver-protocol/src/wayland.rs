@@ -7,6 +7,7 @@ pub mod command;
 const _: &[u8] = include_bytes!("../../../protocols/kylver-shell-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/kylver-rune-surface-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/kylver-portal-bridge-v1.xml");
+const _: &[u8] = include_bytes!("../../../protocols/xx-hotkey-v1.xml");
 #[cfg(feature = "server")]
 const _: &[u8] = include_bytes!("../../../protocols/frog-color-management-v1.xml");
 
@@ -62,9 +63,22 @@ pub mod client {
     }
 
     pub use self::portal_bridge_bindings::{
-        kylver_portal_bridge_manager_v1, kylver_portal_inhibit_v1,
+        kylver_portal_bridge_manager_v1, kylver_portal_hotkey_session_v1, kylver_portal_inhibit_v1,
         kylver_portal_session_monitor_v1, kylver_portal_wallpaper_request_v1,
     };
+
+    mod xx_hotkey_bindings {
+        use wayland_client;
+
+        pub mod __interfaces {
+            wayland_scanner::generate_interfaces!("../../protocols/xx-hotkey-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!("../../protocols/xx-hotkey-v1.xml");
+    }
+
+    pub use self::xx_hotkey_bindings::{xx_hotkey_manager_v1, xx_hotkey_v1};
 }
 
 #[cfg(feature = "server")]
@@ -107,9 +121,22 @@ pub mod server {
     }
 
     pub use self::portal_bridge_bindings::{
-        kylver_portal_bridge_manager_v1, kylver_portal_inhibit_v1,
+        kylver_portal_bridge_manager_v1, kylver_portal_hotkey_session_v1, kylver_portal_inhibit_v1,
         kylver_portal_session_monitor_v1, kylver_portal_wallpaper_request_v1,
     };
+
+    mod xx_hotkey_bindings {
+        use wayland_server;
+
+        pub mod __interfaces {
+            wayland_scanner::generate_interfaces!("../../protocols/xx-hotkey-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_server_code!("../../protocols/xx-hotkey-v1.xml");
+    }
+
+    pub use self::xx_hotkey_bindings::{xx_hotkey_manager_v1, xx_hotkey_v1};
 }
 
 #[cfg(feature = "server")]
@@ -936,12 +963,14 @@ mod tests {
         use wayland_client::Proxy;
 
         let manager = KylverPortalBridgeManagerV1::interface();
-        assert_eq!(manager.version, 2);
+        assert_eq!(manager.version, 3);
         assert_eq!(manager.requests[0].name, "create_inhibit_handle");
         assert_eq!(manager.requests[1].name, "create_session_monitor");
         assert_eq!(manager.requests[2].name, "destroy");
         assert_eq!(manager.requests[3].name, "set_wallpaper");
         assert_eq!(manager.requests[3].since, 2);
+        assert_eq!(manager.requests[4].name, "create_hotkey_session");
+        assert_eq!(manager.requests[4].since, 3);
 
         let inhibit = KylverPortalInhibitV1::interface();
         assert_eq!(inhibit.version, 1);
@@ -996,12 +1025,14 @@ mod tests {
         use wayland_server::Resource;
 
         let manager = KylverPortalBridgeManagerV1::interface();
-        assert_eq!(manager.version, 2);
+        assert_eq!(manager.version, 3);
         assert_eq!(manager.requests[0].name, "create_inhibit_handle");
         assert_eq!(manager.requests[1].name, "create_session_monitor");
         assert_eq!(manager.requests[2].name, "destroy");
         assert_eq!(manager.requests[3].name, "set_wallpaper");
         assert_eq!(manager.requests[3].since, 2);
+        assert_eq!(manager.requests[4].name, "create_hotkey_session");
+        assert_eq!(manager.requests[4].since, 3);
 
         assert_eq!(KylverPortalInhibitV1::interface().version, 1);
         assert_eq!(KylverPortalSessionMonitorV1::interface().version, 1);
@@ -1039,7 +1070,74 @@ mod tests {
             } => {
                 let _ = (id, app_id, path, target);
             }
+            ManagerRequest::CreateHotkeySession { id, app_id } => {
+                let _ = (id, app_id);
+            }
             ManagerRequest::Destroy => {}
         };
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_xx_hotkey_bindings_match_expected_schema() {
+        use super::client::xx_hotkey_manager_v1::{Error as ManagerError, XxHotkeyManagerV1};
+        use super::client::xx_hotkey_v1::{DenyReason, Modifier, XxHotkeyV1};
+        use wayland_client::Proxy;
+
+        let mgr = XxHotkeyManagerV1::interface();
+        assert_eq!(mgr.version, 1);
+        assert_eq!(mgr.requests[0].name, "set_app_id");
+        assert_eq!(mgr.requests[1].name, "create_hotkey");
+        assert_eq!(mgr.requests[2].name, "destroy");
+
+        let hk = XxHotkeyV1::interface();
+        assert_eq!(hk.version, 1);
+        assert_eq!(hk.requests[0].name, "set_description");
+        assert_eq!(hk.requests[1].name, "set_key_trigger");
+        assert_eq!(hk.requests[2].name, "set_button_trigger");
+        assert_eq!(hk.requests[3].name, "destroy");
+        assert_eq!(hk.events[0].name, "triggered");
+        assert_eq!(hk.events[1].name, "released");
+        assert_eq!(hk.events[2].name, "revoked");
+
+        assert_eq!(ManagerError::LimitExceeded as u32, 0);
+        assert_eq!(ManagerError::InvalidAppId as u32, 1);
+        assert_eq!(Modifier::Shift as u32, 1);
+        assert_eq!(Modifier::Ctrl as u32, 2);
+        assert_eq!(Modifier::Alt as u32, 4);
+        assert_eq!(Modifier::Super as u32, 8);
+        assert_eq!(DenyReason::NotPermitted as u32, 0);
+        assert_eq!(DenyReason::AlreadyBound as u32, 1);
+        assert_eq!(DenyReason::Revoked as u32, 2);
+        assert_eq!(DenyReason::Unknown as u32, 3);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn server_xx_hotkey_and_portal_hotkey_bindings_match_expected_schema() {
+        use super::server::kylver_portal_hotkey_session_v1::{
+            DenyReason as PortalDenyReason, KylverPortalHotkeySessionV1,
+        };
+        use super::server::xx_hotkey_manager_v1::XxHotkeyManagerV1;
+        use super::server::xx_hotkey_v1::{DenyReason, XxHotkeyV1};
+        use wayland_server::Resource;
+
+        assert_eq!(XxHotkeyManagerV1::interface().version, 1);
+        assert_eq!(XxHotkeyV1::interface().version, 1);
+        assert_eq!(DenyReason::AlreadyBound as u32, 1);
+        assert_eq!(DenyReason::NotPermitted as u32, 0);
+
+        let sess = KylverPortalHotkeySessionV1::interface();
+        assert_eq!(sess.version, 1);
+        assert_eq!(sess.requests[0].name, "bind_shortcut");
+        assert_eq!(sess.requests[1].name, "unbind_shortcut");
+        assert_eq!(sess.requests[2].name, "clear_shortcuts");
+        assert_eq!(sess.requests[3].name, "destroy");
+        assert_eq!(sess.events[0].name, "bound");
+        assert_eq!(sess.events[1].name, "bind_failed");
+        assert_eq!(sess.events[2].name, "activated");
+        assert_eq!(sess.events[3].name, "deactivated");
+        assert_eq!(sess.events[4].name, "revoked");
+        assert_eq!(PortalDenyReason::AlreadyBound as u32, 1);
     }
 }

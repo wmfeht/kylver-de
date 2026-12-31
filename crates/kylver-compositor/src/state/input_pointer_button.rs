@@ -498,11 +498,29 @@ impl KylverState {
     }
 
     pub fn apply_pointer_button(&mut self, button: u32, state: ButtonState, time_msec: u32) {
-        if state == ButtonState::Released && self.suppressed_pointer_buttons.remove(&button) {
-            return;
+        if state == ButtonState::Released {
+            let hk = self.hotkeys.on_button_release(button, time_msec);
+            if !hk.actions.is_empty() {
+                self.dispatch_hotkey_actions(hk.actions);
+            }
+            let was_suppressed = self.suppressed_pointer_buttons.remove(&button);
+            if hk.consume || was_suppressed {
+                return;
+            }
         }
         if state == ButtonState::Pressed {
             self.notify_user_activity(Instant::now());
+            let mods = crate::hotkeys::HotkeyModifiers::from_modifiers_state(&self.modifiers);
+            let hk = self
+                .hotkeys
+                .on_button_press(button, mods, self.core.is_locked(), time_msec);
+            if !hk.actions.is_empty() {
+                self.dispatch_hotkey_actions(hk.actions);
+            }
+            if hk.consume {
+                self.suppressed_pointer_buttons.insert(button);
+                return;
+            }
         }
         let input = PointerButtonInput {
             button,
@@ -522,5 +540,10 @@ impl KylverState {
             return;
         }
         self.deliver_pointer_button_to_seat(input);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pointer_button_suppressed(&self, button: u32) -> bool {
+        self.suppressed_pointer_buttons.contains(&button)
     }
 }

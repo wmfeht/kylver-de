@@ -20,6 +20,8 @@ mod window_commands;
 
 #[cfg(test)]
 pub(crate) use broker::BadgeSceneGrant;
+#[cfg(test)]
+pub(crate) use dispatch::{DispatchOutcome, handle_request};
 use kylver_protocol::ipc::socket_path_for_display;
 pub use server::IpcServer;
 use std::path::{Path, PathBuf};

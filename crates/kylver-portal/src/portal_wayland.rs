@@ -47,6 +47,33 @@ pub enum PortalWallpaperApplyError {
     Cancelled,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortalHotkeyEvent {
+    Bound {
+        shortcut_id: String,
+        trigger: String,
+    },
+    BindFailed {
+        shortcut_id: String,
+        reason: u32,
+        message: String,
+    },
+    Activated {
+        shortcut_id: String,
+        timestamp_ms: u64,
+        activation_token: String,
+    },
+    Deactivated {
+        shortcut_id: String,
+        timestamp_ms: u64,
+    },
+    Revoked {
+        shortcut_id: String,
+        reason: u32,
+        message: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum WaylandEndpoint {
     Env,
@@ -81,6 +108,27 @@ pub(crate) enum PortalWaylandCommand {
         reply_tx: oneshot::Sender<Result<(), PortalWallpaperApplyError>>,
     },
     CancelWallpaper {
+        id: u64,
+    },
+    AddHotkeySession {
+        id: u64,
+        app_id: String,
+        event_tx: mpsc::UnboundedSender<PortalHotkeyEvent>,
+    },
+    BindHotkey {
+        session_id: u64,
+        shortcut_id: String,
+        description: String,
+        trigger: String,
+    },
+    UnbindHotkey {
+        session_id: u64,
+        shortcut_id: String,
+    },
+    ClearHotkeys {
+        session_id: u64,
+    },
+    RemoveHotkeySession {
         id: u64,
     },
     Shutdown,
@@ -166,6 +214,7 @@ pub struct PortalWaylandClient {
     status: Arc<SharedStatus>,
     cmd_tx: CommandSender,
     next_wallpaper_id: AtomicU64,
+    next_hotkey_session_id: AtomicU64,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -200,6 +249,7 @@ impl PortalWaylandClient {
             status,
             cmd_tx,
             next_wallpaper_id: AtomicU64::new(1),
+            next_hotkey_session_id: AtomicU64::new(1),
             worker: Mutex::new(Some(handle)),
         })
     }
@@ -313,6 +363,56 @@ impl PortalWaylandClient {
     pub fn cancel_wallpaper(&self, id: u64) -> Result<(), PortalWaylandError> {
         self.cmd_tx
             .send(PortalWaylandCommand::CancelWallpaper { id })
+    }
+
+    pub fn create_hotkey_session(
+        &self,
+        app_id: String,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<PortalHotkeyEvent>), PortalWaylandError> {
+        let id = self.next_hotkey_session_id.fetch_add(1, Ordering::Relaxed);
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        self.cmd_tx.send(PortalWaylandCommand::AddHotkeySession {
+            id,
+            app_id,
+            event_tx,
+        })?;
+        Ok((id, event_rx))
+    }
+
+    pub fn bind_hotkey(
+        &self,
+        session_id: u64,
+        shortcut_id: String,
+        description: String,
+        trigger: String,
+    ) -> Result<(), PortalWaylandError> {
+        self.cmd_tx.send(PortalWaylandCommand::BindHotkey {
+            session_id,
+            shortcut_id,
+            description,
+            trigger,
+        })
+    }
+
+    pub fn unbind_hotkey(
+        &self,
+        session_id: u64,
+        shortcut_id: String,
+    ) -> Result<(), PortalWaylandError> {
+        self.cmd_tx.send(PortalWaylandCommand::UnbindHotkey {
+            session_id,
+            shortcut_id,
+        })
+    }
+
+    pub fn clear_hotkeys(&self, session_id: u64) -> Result<(), PortalWaylandError> {
+        self.cmd_tx
+            .send(PortalWaylandCommand::ClearHotkeys { session_id })
+    }
+
+    pub fn remove_hotkey_session(&self, id: u64) -> Result<(), PortalWaylandError> {
+        self.cmd_tx
+            .send(PortalWaylandCommand::RemoveHotkeySession { id })
     }
 
     pub fn shutdown(&self) {

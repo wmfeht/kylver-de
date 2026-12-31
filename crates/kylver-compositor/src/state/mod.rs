@@ -402,6 +402,8 @@ pub struct KylverState {
     presentation_evidence: crate::presentation::PresentationEvidenceTracker,
     pub idle_tracker: IdleTracker,
     pub portal_bridge: PortalBridgeState,
+    pub hotkeys: crate::hotkeys::GlobalHotkeyEngine,
+    pub xx_hotkey: crate::xx_hotkey::XxHotkeyState,
     pub session_lock: SessionLockRuntime,
     pub ime: ImeState,
     pub virtual_keyboards: VirtualKeyboardRegistry,

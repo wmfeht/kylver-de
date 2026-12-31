@@ -18,6 +18,7 @@ pub mod frame_pacing;
 pub mod frame_scheduling;
 pub mod gamma_control;
 pub mod hdr_store;
+pub mod hotkeys;
 pub mod idle;
 pub mod image_capture;
 pub mod ime;
@@ -58,6 +59,7 @@ mod wallpaper_ultrahdr;
 pub mod xdg_foreign;
 pub mod xkb_state;
 pub mod xwayland;
+pub mod xx_hotkey;
 
 use std::{
     path::{Path, PathBuf},
