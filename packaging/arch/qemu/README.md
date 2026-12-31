@@ -99,6 +99,8 @@ Both options emit and verify:
    sudo mount -t 9p -o trans=virtio,version=9p2000.L,ro kylver-repo /mnt/kylver-repo
    # Copy or run packaging/arch/qemu/kylver-qemu-provision.sh as root:
    sudo ./kylver-qemu-provision.sh --repo-dir /mnt/kylver-repo --autologin
+   # To verify PKGBUILD depends strictly without extra desktop packages:
+   # sudo ./kylver-qemu-provision.sh --repo-dir /mnt/kylver-repo --stock --autologin
    sudo reboot
    ```
 
@@ -169,14 +171,15 @@ ssh -p 2222 kylver@127.0.0.1 /tmp/smoke-test-guest.sh --require-session
 
 `smoke-test-guest.sh` validates:
 - `pacman -Q kylver-de` and `pacman -Qk kylver-de` (zero missing files).
-- All 6 binaries (`kylver`, `kylver-broker`, `kylver-portal`, `kylver-shell`, `kylver-settings`,
-  `kylverctl`) in `/usr/bin`, on `$PATH`, and clean under `ldd`.
+- All 7 binaries (`kylver`, `kylver-broker`, `kylver-portal`, `kylver-recorder`,
+  `kylver-shell`, `kylver-settings`, `kylverctl`) in `/usr/bin`, on `$PATH`, and clean under `ldd`.
 - `/etc/pam.d/kylver-lock`, Wayland session `.desktop`, portal descriptors,
   all 3 D-Bus service files (`[D-BUS Service]`), all 5 systemd user units
-  (`systemd-analyze verify`), `emojis.json`, `input.toml`, and `>= 22` bundled
-  Luau extensions.
-- `kylver --version`, `kylverctl --help`, and (when active or `--require-session`)
-  `kylverctl ping` + running `kylver-shell` and `kylver-portal`.
+  (`systemd-analyze verify`), preset, NVIDIA profile, license, `emojis.json`,
+  `input.toml`, `rules/kylver-settings.toml`, `>= 18` bundled Luau extensions,
+  `>= 5` search providers, and `>= 17` sync targets.
+- `kylver --version`, `kylverctl --help`, `kylverctl login-manager status --root <tmp>`,
+  and (when active or `--require-session`) `kylverctl ping` + running `kylver-shell` and `kylver-portal`.
 
 ---
 
