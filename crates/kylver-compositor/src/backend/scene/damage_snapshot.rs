@@ -510,6 +510,7 @@ fn resolve_chrome_ring_damage(
 fn push_rune_window_damage_element(
     input: &DamageSnapshotInput<'_>,
     win_and_surf: (WindowId, &WlSurface, &WindowPose, Rect, [f32; 4]),
+    override_client_alpha: bool,
     out: &mut Vec<TrackedDamageElement>,
 ) -> bool {
     let (win_id, wl_surface, pose, content_rect, content_radii_px) = win_and_surf;
@@ -526,6 +527,14 @@ fn push_rune_window_damage_element(
     let Some(rune_bounds) = input.projection().project_rect(rune_rect) else {
         return true;
     };
+    let eff_opacity = if override_client_alpha {
+        pose.opacity
+    } else {
+        crate::alpha_modifier::multiply_opacity(
+            pose.opacity,
+            crate::alpha_modifier::surface_alpha_multiplier(wl_surface),
+        )
+    };
     let mut rune_hash: u64 = 0xcbf2_9ce4_8422_2325;
     fnv1a_mix_u64(&mut rune_hash, rune_surf.id.0);
     fnv1a_mix_u64(&mut rune_hash, panel_surf.target_generation());
@@ -533,7 +542,7 @@ fn push_rune_window_damage_element(
         &mut rune_hash,
         panel_surf.last_frame_seq().map_or(u64::MAX, u64::from),
     );
-    fnv1a_mix_u64(&mut rune_hash, u64::from(pose.opacity.to_bits()));
+    fnv1a_mix_u64(&mut rune_hash, u64::from(eff_opacity.to_bits()));
     for r in content_radii_px {
         fnv1a_mix_u64(&mut rune_hash, u64::from(r.to_bits()));
     }
@@ -592,18 +601,26 @@ fn mix_client_blur_into_damage(
 
 fn build_window_node_damage_element(
     input: &DamageSnapshotInput<'_>,
-    win_id: WindowId,
+    win_and_override: (WindowId, bool),
     layout: &SurfaceQuadLayout<'_>,
     node: (&WlSurface, bool, Point<i32, Logical>),
     client_blur_px: u32,
 ) -> Option<TrackedDamageElement> {
+    let (win_id, override_client_alpha) = win_and_override;
     let (surf, is_root, sub_offset) = node;
     let resolved = input.synced.get(surf)?;
-    let quad = if is_root {
+    let mut quad = if is_root {
         build_root_surface_quad(layout, resolved)
     } else {
         build_subsurface_quad(layout, resolved, sub_offset)
     }?;
+    if !override_client_alpha {
+        quad.pose.opacity = crate::alpha_modifier::multiply_opacity(
+            quad.pose.opacity,
+            crate::alpha_modifier::surface_alpha_multiplier(surf),
+        );
+    }
+    let effective_opacity = quad.effective_opacity();
     let color = input.hdr_ctx.surface_color_and_icc(
         input.state,
         Some(win_id),
@@ -620,32 +637,35 @@ fn build_window_node_damage_element(
         draw_rect: quad.pose.rect,
         pose: Some(&quad.pose),
         uv_rect: quad.uv_rect,
-        opacity: quad.effective_opacity(),
+        opacity: effective_opacity,
         corner_radii_px: quad.corner_radii_px,
         clip_rect: quad.clip_rect,
         color_uniforms: color.uniforms,
         icc_digest: color.icc_digest,
     };
     let mut elem = build_surface_damage_element(input.tracker, &spec, input.projection())?;
-    let plans = super::client_blur::window_node_client_blur_plans(
-        surf,
-        is_root,
-        sub_offset,
-        layout,
-        resolved,
-        client_blur_px,
-    );
-    mix_client_blur_into_damage(&mut elem, &plans, input.projection());
+    if effective_opacity > 0.01 {
+        let plans = super::client_blur::window_node_client_blur_plans(
+            surf,
+            is_root,
+            sub_offset,
+            layout,
+            resolved,
+            client_blur_px,
+        );
+        mix_client_blur_into_damage(&mut elem, &plans, input.projection());
+    }
     Some(elem)
 }
 
 fn push_window_surface_elements(
     input: &DamageSnapshotInput<'_>,
-    win_id: WindowId,
+    win_and_override: (WindowId, bool),
     layout: &SurfaceQuadLayout<'_>,
     client_blur_px: u32,
     out: &mut Vec<TrackedDamageElement>,
 ) {
+    let (win_id, override_client_alpha) = win_and_override;
     let Some(window) = input.state.windows.get(&win_id) else {
         return;
     };
@@ -662,6 +682,7 @@ fn push_window_surface_elements(
                 layout.content_rect,
                 layout.content_radii_px,
             ),
+            override_client_alpha,
             out,
         )
     {
@@ -672,7 +693,7 @@ fn push_window_surface_elements(
     for (surf, sub_offset) in collect_surface_tree_back_to_front(&wl_surface, (0, 0)) {
         if let Some(elem) = build_window_node_damage_element(
             input,
-            win_id,
+            (win_id, override_client_alpha),
             layout,
             (&surf, surf.id() == root_id, sub_offset),
             client_blur_px,
@@ -772,7 +793,13 @@ fn push_single_managed_window_damage(
     } else {
         0
     };
-    push_window_surface_elements(input, item.id, &layout, client_blur_px, out);
+    push_window_surface_elements(
+        input,
+        (item.id, item.transparency.overrides_client_alpha_modifier()),
+        &layout,
+        client_blur_px,
+        out,
+    );
 }
 
 fn push_managed_window_elements(
@@ -817,6 +844,10 @@ fn push_surface_tree_damage(
             &surf,
             is_10bit_resolved_buffer(resolved),
         );
+        let eff_opacity = crate::alpha_modifier::multiply_opacity(
+            opacity,
+            crate::alpha_modifier::surface_alpha_multiplier(&surf),
+        );
         let spec = SurfaceDamageSpec {
             key: key_fn(hash_object_id(&surf.id())),
             surface: &surf,
@@ -824,16 +855,19 @@ fn push_surface_tree_damage(
             draw_rect: dst,
             pose: None,
             uv_rect: resolved.src_uv,
-            opacity,
+            opacity: eff_opacity,
             corner_radii_px: [0.0; 4],
             clip_rect: None,
             color_uniforms: color.uniforms,
             icc_digest: color.icc_digest,
         };
         if let Some(mut elem) = build_surface_damage_element(input.tracker, &spec, proj) {
-            let plans =
-                super::client_blur::rect_surface_client_blur_plans(&surf, resolved, dst, blur_px);
-            mix_client_blur_into_damage(&mut elem, &plans, proj);
+            if eff_opacity > 0.01 {
+                let plans = super::client_blur::rect_surface_client_blur_plans(
+                    &surf, resolved, dst, blur_px,
+                );
+                mix_client_blur_into_damage(&mut elem, &plans, proj);
+            }
             out.push(elem);
             pushed = true;
         }
@@ -929,7 +963,7 @@ fn push_single_override_redirect_damage(
             ),
             pose: None,
             uv_rect: resolved.src_uv,
-            opacity: 1.0,
+            opacity: crate::alpha_modifier::surface_alpha_multiplier(&surf),
             corner_radii_px: [0.0; 4],
             clip_rect: None,
             color_uniforms: color.uniforms,
@@ -1162,6 +1196,7 @@ fn push_snapped_surface_tree_damage(
             &surf,
             is_10bit_resolved_buffer(resolved),
         );
+        let eff_opacity = crate::alpha_modifier::surface_alpha_multiplier(&surf);
         let spec = SurfaceDamageSpec {
             key: key_fn(hash_object_id(&surf.id())),
             surface: &surf,
@@ -1169,20 +1204,22 @@ fn push_snapped_surface_tree_damage(
             draw_rect,
             pose: None,
             uv_rect: resolved.src_uv,
-            opacity: 1.0,
+            opacity: eff_opacity,
             corner_radii_px: [0.0; 4],
             clip_rect: None,
             color_uniforms: color.uniforms,
             icc_digest: color.icc_digest,
         };
         if let Some(mut elem) = build_surface_damage_element(input.tracker, &spec, proj) {
-            let plans = super::client_blur::rect_surface_client_blur_plans(
-                &surf,
-                resolved,
-                draw_rect,
-                input.state.client_backdrop_blur_px(),
-            );
-            mix_client_blur_into_damage(&mut elem, &plans, proj);
+            if eff_opacity > 0.01 {
+                let plans = super::client_blur::rect_surface_client_blur_plans(
+                    &surf,
+                    resolved,
+                    draw_rect,
+                    input.state.client_backdrop_blur_px(),
+                );
+                mix_client_blur_into_damage(&mut elem, &plans, proj);
+            }
             out.push(elem);
         }
     }

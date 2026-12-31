@@ -74,6 +74,7 @@ use smithay::{
 use tracing::warn;
 
 use crate::{
+    alpha_modifier::AlphaModifierState,
     background_effect::BackgroundEffectState,
     capture::CaptureManager,
     color_management::ColorManagementState,
@@ -178,6 +179,7 @@ state_parts! {
         presentation_state: PresentationState,
         tearing_control_state: TearingControlState,
         frame_pacing: FramePacingState,
+        alpha_modifier: AlphaModifierState,
         background_effect: BackgroundEffectState,
         content_type_state: ContentTypeState,
         ime: ImeState,
@@ -473,6 +475,7 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
         ),
         tearing_control_state: TearingControlState::new::<KylverState>(display_handle),
         frame_pacing: FramePacingState::new(display_handle),
+        alpha_modifier: AlphaModifierState::new(display_handle),
         background_effect: BackgroundEffectState::new(display_handle),
         content_type_state: ContentTypeState::new::<KylverState>(display_handle),
         ime: ImeState::new_with_globals(display_handle),

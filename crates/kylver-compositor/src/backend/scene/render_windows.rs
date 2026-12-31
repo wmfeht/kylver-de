@@ -193,6 +193,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         win_id: WindowId,
         wl_surface: &WlSurface,
         layout: &SurfaceQuadLayout<'_>,
+        override_client_alpha: bool,
     ) -> bool {
         let Some(rune_surf) = self.state.rune_surfaces.surface(&wl_surface.id()) else {
             return false;
@@ -219,6 +220,12 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             clip_rect_with_uv(draw_rect, uv_rect, layout.clipped_content_rect)
         {
             let mut quad = SceneQuad::new(child_pose_sharing_pivot(layout.pose, final_rect));
+            if !override_client_alpha {
+                quad.pose.opacity = crate::alpha_modifier::multiply_opacity(
+                    quad.pose.opacity,
+                    crate::alpha_modifier::surface_alpha_multiplier(wl_surface),
+                );
+            }
             if layout.content_radii_px.iter().any(|&r| r > 0.0) {
                 quad.clip_rect = Some(RoundedClipRect::with_radii(
                     layout.content_rect,
@@ -243,11 +250,12 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         &self,
         mut contents: Option<&mut crate::presentation::FrameContents>,
         items: &mut Vec<SceneItem<'_>>,
-        win_id: WindowId,
+        win_and_override: (WindowId, bool),
         wl_surface: &WlSurface,
         layout: &SurfaceQuadLayout<'_>,
         client_blur: (u32, &PanelLayerPlanCtx<'_>, &mut Vec<PlannedPanelBackdrop>),
     ) {
+        let (win_id, override_client_alpha) = win_and_override;
         let (blur_px, backdrop_ctx, planned_backdrops) = client_blur;
         let root_id = wl_surface.id();
         for (surf, sub_offset) in collect_surface_tree_back_to_front(wl_surface, (0, 0)) {
@@ -261,15 +269,23 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 build_subsurface_quad(layout, resolved, sub_offset)
             };
             if let Some(mut quad) = quad {
-                let plans = super::client_blur::window_node_client_blur_plans(
-                    &surf, is_root, sub_offset, layout, resolved, blur_px,
-                );
-                super::client_blur::push_planned_client_backdrops(
-                    backdrop_ctx,
-                    &plans,
-                    items,
-                    planned_backdrops,
-                );
+                if !override_client_alpha {
+                    quad.pose.opacity = crate::alpha_modifier::multiply_opacity(
+                        quad.pose.opacity,
+                        crate::alpha_modifier::surface_alpha_multiplier(&surf),
+                    );
+                }
+                if quad.effective_opacity() > 0.01 {
+                    let plans = super::client_blur::window_node_client_blur_plans(
+                        &surf, is_root, sub_offset, layout, resolved, blur_px,
+                    );
+                    super::client_blur::push_planned_client_backdrops(
+                        backdrop_ctx,
+                        &plans,
+                        items,
+                        planned_backdrops,
+                    );
+                }
                 if is_root && let Some(contents) = contents.take() {
                     contents.record_window_commit(
                         win_id,
@@ -292,12 +308,12 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         &self,
         contents: Option<&mut crate::presentation::FrameContents>,
         items: &mut Vec<SceneItem<'_>>,
-        win_and_size: (WindowId, Size),
+        win_spec: (WindowId, Size, bool),
         surface_pose: &WindowPose,
         prep_and_clip: (&WindowGeometryPrep<'_>, Rect),
         client_blur: (u32, &PanelLayerPlanCtx<'_>, &mut Vec<PlannedPanelBackdrop>),
     ) {
-        let (win_id, committed_size) = win_and_size;
+        let (win_id, committed_size, override_client_alpha) = win_spec;
         let (prep, clipped_content_rect) = prep_and_clip;
         let Some(window) = self.state.windows.get(&win_id) else {
             return;
@@ -326,7 +342,13 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         };
         let before = items.len();
         if matches!(window, ManagedWindow::Wayland(_))
-            && self.try_push_rune_window_surface(items, win_id, &wl_surface, &layout)
+            && self.try_push_rune_window_surface(
+                items,
+                win_id,
+                &wl_surface,
+                &layout,
+                override_client_alpha,
+            )
         {
             if items.len() > before
                 && let Some(contents) = contents
@@ -338,16 +360,24 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             }
             return;
         }
-        self.push_wayland_surface_tree(contents, items, win_id, &wl_surface, &layout, client_blur);
+        self.push_wayland_surface_tree(
+            contents,
+            items,
+            (win_id, override_client_alpha),
+            &wl_surface,
+            &layout,
+            client_blur,
+        );
     }
 
     fn push_window_resize_crossfade(
         &self,
         items: &mut Vec<SceneItem<'_>>,
-        win_id: WindowId,
+        win_and_override: (WindowId, bool),
         surface_pose: &WindowPose,
         prep_and_clip: (&WindowGeometryPrep<'_>, Rect),
     ) {
+        let (win_id, override_client_alpha) = win_and_override;
         let (prep, clipped_content_rect) = prep_and_clip;
         let Some(&fade) = self.active_fades.get(&win_id) else {
             return;
@@ -371,7 +401,12 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                 ));
             }
             quad.uv_rect = final_uv;
-            quad.opacity_override = Some(fade.alpha * surface_pose.opacity);
+            let client_root_alpha = if override_client_alpha {
+                1.0
+            } else {
+                self.state.window_root_alpha_multiplier(win_id)
+            };
+            quad.opacity_override = Some(fade.alpha * surface_pose.opacity * client_root_alpha);
             let win_cfg = self.hdr_ctx.window_configs(self.state, win_id);
             let color = self.hdr_ctx.resolve_color_and_icc_from_meta(
                 Some(win_cfg),
@@ -745,15 +780,21 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         } else {
             0
         };
+        let override_client_alpha = item.transparency.overrides_client_alpha_modifier();
         self.push_window_client_surfaces(
             contents,
             items,
-            (item.id, item.committed_size),
+            (item.id, item.committed_size, override_client_alpha),
             &surface_pose,
             (prep, clipped),
             (client_blur_px, backdrop_ctx, planned_backdrops),
         );
-        self.push_window_resize_crossfade(items, item.id, &surface_pose, (prep, clipped));
+        self.push_window_resize_crossfade(
+            items,
+            (item.id, override_client_alpha),
+            &surface_pose,
+            (prep, clipped),
+        );
     }
 
     fn emit_single_managed_window(
@@ -889,19 +930,25 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                         resolved.surface_size.0.max(1) as f32,
                         resolved.surface_size.1.max(1) as f32,
                     );
-                    let plans = super::client_blur::rect_surface_client_blur_plans(
-                        &surf,
-                        resolved,
-                        draw_rect,
-                        popup_blur_px,
+                    let eff_opacity = crate::alpha_modifier::multiply_opacity(
+                        item.pose.opacity,
+                        crate::alpha_modifier::surface_alpha_multiplier(&surf),
                     );
-                    super::client_blur::push_planned_client_backdrops(
-                        backdrop_ctx,
-                        &plans,
-                        items,
-                        planned_backdrops,
-                    );
-                    let mut quad = SceneQuad::new(screen_pose(draw_rect, item.pose.opacity));
+                    if eff_opacity > 0.01 {
+                        let plans = super::client_blur::rect_surface_client_blur_plans(
+                            &surf,
+                            resolved,
+                            draw_rect,
+                            popup_blur_px,
+                        );
+                        super::client_blur::push_planned_client_backdrops(
+                            backdrop_ctx,
+                            &plans,
+                            items,
+                            planned_backdrops,
+                        );
+                    }
+                    let mut quad = SceneQuad::new(screen_pose(draw_rect, eff_opacity));
                     quad.uv_rect = resolved.src_uv;
                     let is_10bit = is_10bit_resolved_buffer(resolved);
                     let color = self.hdr_ctx.surface_color_and_icc(
@@ -948,6 +995,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             };
             let (eff_w, eff_h, _, _) =
                 resolve_surface_logical_draw_size(resolved, self.px_per_logical, true);
+            let eff_opacity = crate::alpha_modifier::surface_alpha_multiplier(&surf);
             let mut quad = SceneQuad::new(screen_pose(
                 Rect::new(
                     local_x + sub_offset.x as f32,
@@ -955,7 +1003,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                     eff_w,
                     eff_h,
                 ),
-                1.0,
+                eff_opacity,
             ));
             quad.uv_rect = resolved.src_uv;
             let is_10bit = is_10bit_resolved_buffer(resolved);

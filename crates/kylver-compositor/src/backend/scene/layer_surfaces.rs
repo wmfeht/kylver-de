@@ -136,19 +136,22 @@ fn emit_snapped_surface_tree(
             continue;
         };
         let draw_rect = snapped_surface_draw_rect(origin, sub_offset, resolved, ctx.px_per_logical);
-        let plans = super::client_blur::rect_surface_client_blur_plans(
-            &surf,
-            resolved,
-            draw_rect,
-            ctx.client_blur_px,
-        );
-        super::client_blur::push_planned_client_backdrops(
-            backdrop_ctx,
-            &plans,
-            items,
-            planned_backdrops,
-        );
-        let mut quad = SceneQuad::new(screen_pose(draw_rect, 1.0));
+        let alpha = crate::alpha_modifier::surface_alpha_multiplier(&surf);
+        if alpha > 0.01 {
+            let plans = super::client_blur::rect_surface_client_blur_plans(
+                &surf,
+                resolved,
+                draw_rect,
+                ctx.client_blur_px,
+            );
+            super::client_blur::push_planned_client_backdrops(
+                backdrop_ctx,
+                &plans,
+                items,
+                planned_backdrops,
+            );
+        }
+        let mut quad = SceneQuad::new(screen_pose(draw_rect, alpha));
         quad.uv_rect = resolved.src_uv;
         let is_10bit = is_10bit_resolved_buffer(resolved);
         let color = ctx
@@ -277,8 +280,28 @@ pub(crate) fn layer_tree_logical_bounds(
     bounds
 }
 
-fn push_opaque_layer_blocker(
+fn layer_tree_blocker_opacity(root: &WlSurface) -> u8 {
+    let mut any_visible = false;
+    let mut min_alpha = 1.0_f32;
+    for (surf, _) in collect_surface_tree_back_to_front(root, (0, 0)) {
+        let alpha = crate::alpha_modifier::surface_alpha_multiplier(&surf);
+        if alpha > 0.0 {
+            any_visible = true;
+        }
+        min_alpha = min_alpha.min(alpha);
+    }
+    if min_alpha >= 1.0 {
+        u8::MAX
+    } else if !any_visible {
+        0
+    } else {
+        ((min_alpha * 255.0).floor() as u8).clamp(1, 254)
+    }
+}
+
+fn push_layer_blocker(
     bounds: Option<Rect>,
+    opacity_u8: u8,
     caps: &OutputScanoutCaps,
     blockers: &mut Vec<OverlayBlocker>,
 ) {
@@ -288,7 +311,7 @@ fn push_opaque_layer_blocker(
             rect: logical_to_physical_scanout_rect(rect, caps),
             visible: true,
             blur_px: 0,
-            opacity_u8: u8::MAX,
+            opacity_u8,
         });
     }
 }
@@ -314,7 +337,8 @@ pub(crate) fn push_layer_surface_blockers(
                 (record.geometry.x, record.geometry.y),
                 (record.geometry.width.max(0), record.geometry.height.max(0)),
             );
-            push_opaque_layer_blocker(bounds, caps, blockers);
+            let opacity_u8 = layer_tree_blocker_opacity(&record.wl_surface);
+            push_layer_blocker(bounds, opacity_u8, caps, blockers);
         }
         let popups_block = record.current.layer == LayerLevel::Overlay || !has_fullscreen;
         if !popups_block {
@@ -333,7 +357,8 @@ pub(crate) fn push_layer_surface_blockers(
                 origin,
                 (popup_geo.size.w.max(0), popup_geo.size.h.max(0)),
             );
-            push_opaque_layer_blocker(bounds, caps, blockers);
+            let opacity_u8 = layer_tree_blocker_opacity(popup_wl);
+            push_layer_blocker(bounds, opacity_u8, caps, blockers);
         }
     }
 }

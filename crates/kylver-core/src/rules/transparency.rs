@@ -95,6 +95,13 @@ impl EffectiveWindowTransparency {
     pub const fn forces_compositing(self) -> bool {
         self.opacity_multiplier < 0.999 || (self.blur_enabled && self.blur_px > 0)
     }
+
+    #[must_use]
+    pub const fn overrides_client_alpha_modifier(self) -> bool {
+        self.ruled
+            && !self.fullscreen_exempted
+            && matches!(self.native_source, NativeTransparencySource::None)
+    }
 }
 
 impl Default for EffectiveWindowTransparency {
