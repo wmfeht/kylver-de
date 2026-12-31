@@ -130,6 +130,7 @@ fn assert_host_globals(host: &RegistryClient) {
         "ext_foreign_toplevel_image_capture_source_manager_v1",
         "zwp_input_method_manager_v2",
         "zwp_virtual_keyboard_manager_v1",
+        "kylver_portal_bridge_manager_v1",
     ];
     for expected_global in privileged_desktop_globals {
         assert!(
@@ -156,6 +157,7 @@ fn assert_sandbox_globals(sandboxed: &RegistryClient) {
         "ext_session_lock_manager_v1",
         "zwlr_output_manager_v1",
         "zwlr_gamma_control_manager_v1",
+        "kylver_portal_bridge_manager_v1",
     ];
     for restricted in forbidden_for_sandbox {
         assert!(

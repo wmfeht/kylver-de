@@ -582,6 +582,11 @@ impl HeadlessSetup {
                 .flush_display_clients(&mut data.display)
                 .context("Wayland client flush failed")?;
         }
+        let _ = self.data.state.notify_portal_session_ending();
+        let _ = self
+            .data
+            .state
+            .flush_display_clients(&mut self.data.display);
         self.data.state.shutdown_hdr_state();
         Ok(())
     }

@@ -1,0 +1,406 @@
+// SPDX-License-Identifier: MIT
+
+use std::{
+    io,
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    sync::Arc,
+    time::Duration,
+};
+
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    io::{Errno, read as rustix_read, write as rustix_write},
+};
+use tokio::sync::mpsc;
+use tracing::{debug, warn};
+use wayland_client::{
+    Connection, DispatchError, EventQueue, QueueHandle,
+    backend::{ReadEventsGuard, WaylandError},
+};
+
+use super::{
+    INITIAL_RECONNECT_BACKOFF, MAX_RECONNECT_BACKOFF, PortalWaylandCommand, SharedStatus,
+    WaylandEndpoint, next_reconnect_backoff,
+    state::{ConnectionState, DesiredInhibit, DesiredMonitor, DesiredState},
+};
+
+const MAX_PREPARE_READ_ATTEMPTS: usize = 16;
+
+pub(super) fn signal_eventfd(fd: &OwnedFd) {
+    let one = 1_u64.to_ne_bytes();
+    loop {
+        match rustix_write(fd, &one) {
+            Ok(_) | Err(Errno::AGAIN) => break,
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn drain_eventfd(fd: &OwnedFd) {
+    let mut buf = [0_u8; 8];
+    loop {
+        match rustix_read(fd, &mut buf) {
+            Ok(_) => continue,
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) | Err(_) => break,
+        }
+    }
+}
+
+fn duration_to_timespec(dur: Duration) -> Timespec {
+    Timespec::try_from(dur).unwrap_or(Timespec {
+        tv_sec: i64::MAX,
+        tv_nsec: 0,
+    })
+}
+
+fn flush_nonblocking(conn: &Connection) -> Result<bool, DispatchError> {
+    match conn.flush() {
+        Ok(()) => Ok(false),
+        Err(WaylandError::Io(io_err))
+            if io_err.kind() == io::ErrorKind::WouldBlock
+                || io_err.kind() == io::ErrorKind::Interrupted =>
+        {
+            Ok(true)
+        }
+        Err(err) => Err(DispatchError::Backend(err)),
+    }
+}
+
+fn prepare_read_after_dispatch<D>(
+    conn: &Connection,
+    event_queue: &mut EventQueue<D>,
+    state: &mut D,
+) -> Result<(ReadEventsGuard, bool), DispatchError> {
+    for _ in 0..MAX_PREPARE_READ_ATTEMPTS {
+        let _ = event_queue.dispatch_pending(state)?;
+        let flush_pending = flush_nonblocking(conn)?;
+        if let Some(read_guard) = event_queue.prepare_read() {
+            return Ok((read_guard, flush_pending));
+        }
+    }
+    Err(DispatchError::Backend(WaylandError::Io(io::Error::other(
+        "Wayland prepare_read() repeatedly returned None after dispatch_pending",
+    ))))
+}
+
+fn try_connect(endpoint: &WaylandEndpoint) -> Option<Result<Connection, String>> {
+    match endpoint {
+        WaylandEndpoint::Env => {
+            if std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()) {
+                return None;
+            }
+            Some(Connection::connect_to_env().map_err(|err| err.to_string()))
+        }
+        WaylandEndpoint::SocketPath(path) => Some(
+            UnixStream::connect(path)
+                .map_err(|err| err.to_string())
+                .and_then(|stream| Connection::from_socket(stream).map_err(|err| err.to_string())),
+        ),
+    }
+}
+
+pub(super) struct Worker {
+    endpoint: WaylandEndpoint,
+    cmd_rx: mpsc::UnboundedReceiver<PortalWaylandCommand>,
+    wakeup_fd: Arc<OwnedFd>,
+    status: Arc<SharedStatus>,
+    desired: DesiredState,
+}
+
+impl Worker {
+    pub(super) fn new(
+        endpoint: WaylandEndpoint,
+        cmd_rx: mpsc::UnboundedReceiver<PortalWaylandCommand>,
+        wakeup_fd: Arc<OwnedFd>,
+        status: Arc<SharedStatus>,
+    ) -> Self {
+        Self {
+            endpoint,
+            cmd_rx,
+            wakeup_fd,
+            status,
+            desired: DesiredState::default(),
+        }
+    }
+
+    pub(super) fn run(mut self) {
+        let mut backoff = INITIAL_RECONNECT_BACKOFF;
+        let mut logged_missing_env = false;
+
+        loop {
+            drain_eventfd(&self.wakeup_fd);
+            if !self.drain_commands_disconnected() {
+                break;
+            }
+
+            let conn = match try_connect(&self.endpoint) {
+                None => {
+                    if !logged_missing_env {
+                        debug!(
+                            "WAYLAND_DISPLAY not set; waiting for compositor before connecting portal Wayland client"
+                        );
+                        logged_missing_env = true;
+                    }
+                    if !self.sleep_with_wakeup(MAX_RECONNECT_BACKOFF) {
+                        break;
+                    }
+                    continue;
+                }
+                Some(Ok(conn)) => {
+                    logged_missing_env = false;
+                    backoff = INITIAL_RECONNECT_BACKOFF;
+                    conn
+                }
+                Some(Err(err)) => {
+                    debug!(
+                        error = %err,
+                        retry_ms = backoff.as_millis(),
+                        "portal Wayland connect failed; retrying with bounded backoff"
+                    );
+                    let wait = backoff;
+                    backoff = next_reconnect_backoff(backoff);
+                    if !self.sleep_with_wakeup(wait) {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let keep_running = self.run_connected(&conn);
+            self.status.set_disconnected();
+            if !keep_running {
+                break;
+            }
+            if !self.sleep_with_wakeup(backoff) {
+                break;
+            }
+            backoff = next_reconnect_backoff(backoff);
+        }
+    }
+
+    fn drain_commands_disconnected(&mut self) -> bool {
+        loop {
+            match self.cmd_rx.try_recv() {
+                Ok(PortalWaylandCommand::AddInhibit {
+                    id,
+                    app_id,
+                    reason,
+                    flags,
+                }) => {
+                    self.desired.inhibits.insert(
+                        id,
+                        DesiredInhibit {
+                            app_id,
+                            reason,
+                            flags,
+                        },
+                    );
+                }
+                Ok(PortalWaylandCommand::RemoveInhibit { id }) => {
+                    self.desired.inhibits.remove(&id);
+                }
+                Ok(PortalWaylandCommand::AddMonitor { id, event_tx }) => {
+                    self.desired
+                        .monitors
+                        .insert(id, DesiredMonitor { event_tx });
+                }
+                Ok(PortalWaylandCommand::QueryEndResponse { .. }) => {}
+                Ok(PortalWaylandCommand::RemoveMonitor { id }) => {
+                    self.desired.monitors.remove(&id);
+                }
+                Ok(PortalWaylandCommand::Shutdown)
+                | Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return false;
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return true,
+            }
+        }
+    }
+
+    fn drain_commands_connected(
+        &mut self,
+        state: &mut ConnectionState,
+        qh: &QueueHandle<ConnectionState>,
+    ) -> (bool, bool) {
+        let mut dirty = false;
+        loop {
+            match self.cmd_rx.try_recv() {
+                Ok(PortalWaylandCommand::AddInhibit {
+                    id,
+                    app_id,
+                    reason,
+                    flags,
+                }) => {
+                    let entry = DesiredInhibit {
+                        app_id,
+                        reason,
+                        flags,
+                    };
+                    dirty |= state.create_inhibit(id, &entry, qh);
+                    self.desired.inhibits.insert(id, entry);
+                }
+                Ok(PortalWaylandCommand::RemoveInhibit { id }) => {
+                    self.desired.inhibits.remove(&id);
+                    dirty |= state.remove_inhibit(id);
+                }
+                Ok(PortalWaylandCommand::AddMonitor { id, event_tx }) => {
+                    dirty |= state.create_monitor(id, &event_tx, qh);
+                    self.desired
+                        .monitors
+                        .insert(id, DesiredMonitor { event_tx });
+                }
+                Ok(PortalWaylandCommand::QueryEndResponse { id }) => {
+                    dirty |= state.query_end_response(id);
+                }
+                Ok(PortalWaylandCommand::RemoveMonitor { id }) => {
+                    self.desired.monitors.remove(&id);
+                    dirty |= state.remove_monitor(id);
+                }
+                Ok(PortalWaylandCommand::Shutdown)
+                | Err(mpsc::error::TryRecvError::Disconnected) => {
+                    return (false, dirty);
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return (true, dirty),
+            }
+        }
+    }
+
+    fn run_connected(&mut self, conn: &Connection) -> bool {
+        let mut event_queue: EventQueue<ConnectionState> = conn.new_event_queue();
+        let qh = event_queue.handle();
+        let mut state = ConnectionState::new(Arc::clone(&self.status));
+        let _registry = conn.display().get_registry(&qh, ());
+
+        if let Err(err) = event_queue.roundtrip(&mut state) {
+            debug!(error = %err, "portal Wayland initial roundtrip failed");
+            return true;
+        }
+        state.manager_appeared = false;
+        state.manager_removed = false;
+        self.status.set_connected(
+            &state.globals.available,
+            state.globals.bridge_manager.is_some(),
+        );
+        if state.sync_all_desired(&self.desired, &qh) {
+            let _ = flush_nonblocking(conn);
+        }
+
+        loop {
+            drain_eventfd(&self.wakeup_fd);
+            let (keep_running, dirty) = self.drain_commands_connected(&mut state, &qh);
+            if !keep_running {
+                state.destroy_all();
+                let _ = conn.flush();
+                return false;
+            }
+            self.handle_manager_changes(conn, &mut state, &qh);
+            if dirty {
+                let _ = flush_nonblocking(conn);
+            }
+            if !self.wait_for_events(conn, &mut event_queue, &mut state) {
+                state.destroy_all();
+                return true;
+            }
+            self.handle_manager_changes(conn, &mut state, &qh);
+        }
+    }
+
+    fn handle_manager_changes(
+        &self,
+        conn: &Connection,
+        state: &mut ConnectionState,
+        qh: &QueueHandle<ConnectionState>,
+    ) {
+        if state.manager_removed {
+            state.manager_removed = false;
+            state.destroy_live_children();
+            self.status.set_has_bridge_manager(false);
+        }
+        if state.manager_appeared {
+            state.manager_appeared = false;
+            self.status.set_has_bridge_manager(true);
+            if state.sync_all_desired(&self.desired, qh) {
+                let _ = flush_nonblocking(conn);
+            }
+        }
+    }
+
+    fn wait_for_events(
+        &self,
+        conn: &Connection,
+        event_queue: &mut EventQueue<ConnectionState>,
+        state: &mut ConnectionState,
+    ) -> bool {
+        let (read_guard, flush_pending) =
+            match prepare_read_after_dispatch(conn, event_queue, state) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    debug!(error = %err, "portal Wayland connection closed before poll");
+                    return false;
+                }
+            };
+        let wl_fd = read_guard.connection_fd();
+        let mut wl_events = PollFlags::IN;
+        if flush_pending {
+            wl_events |= PollFlags::OUT;
+        }
+        let mut poll_fds = [
+            PollFd::new(&wl_fd, wl_events),
+            PollFd::new(&self.wakeup_fd, PollFlags::IN),
+        ];
+        match poll(&mut poll_fds, None) {
+            Ok(_) => {}
+            Err(Errno::INTR) => {
+                drop(read_guard);
+                return true;
+            }
+            Err(err) => {
+                drop(read_guard);
+                warn!(error = %err, "portal Wayland poll() failed");
+                return false;
+            }
+        }
+        let wl_revents = poll_fds[0].revents();
+        let saw_hup = wl_revents.intersects(PollFlags::HUP | PollFlags::ERR);
+        if wl_revents.intersects(PollFlags::IN) {
+            match read_guard.read() {
+                Ok(0) if saw_hup => return false,
+                Ok(_) => {}
+                Err(WaylandError::Io(io_err)) if io_err.kind() == io::ErrorKind::WouldBlock => {}
+                Err(err) => {
+                    debug!(error = %err, "portal Wayland read failed; reconnecting");
+                    return false;
+                }
+            }
+        } else {
+            drop(read_guard);
+            if saw_hup {
+                debug!("portal Wayland socket hung up; reconnecting");
+                return false;
+            }
+        }
+        if let Err(err) = event_queue.dispatch_pending(state) {
+            debug!(error = %err, "portal Wayland dispatch failed; reconnecting");
+            return false;
+        }
+        !saw_hup
+    }
+
+    fn sleep_with_wakeup(&mut self, dur: Duration) -> bool {
+        let ts = duration_to_timespec(dur);
+        let mut poll_fds = [PollFd::new(&self.wakeup_fd, PollFlags::IN)];
+        match poll(&mut poll_fds, Some(&ts)) {
+            Ok(_) => {
+                drain_eventfd(&self.wakeup_fd);
+                self.drain_commands_disconnected()
+            }
+            Err(Errno::INTR) => true,
+            Err(err) => {
+                warn!(error = %err, "portal Wayland backoff poll() failed");
+                false
+            }
+        }
+    }
+}

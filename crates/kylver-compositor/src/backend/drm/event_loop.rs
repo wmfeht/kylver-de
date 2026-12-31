@@ -1304,6 +1304,8 @@ pub(super) fn run_drm_event_loop(bundle: &mut DrmSessionBundle) -> anyhow::Resul
             .flush_display_clients(&mut bundle.display)
             .context("Wayland client flush failed")?;
     }
+    let _ = bundle.rt.state.notify_portal_session_ending();
+    let _ = bundle.rt.state.flush_display_clients(&mut bundle.display);
     bundle.rt.state.shutdown_hdr_state();
     Ok(())
 }

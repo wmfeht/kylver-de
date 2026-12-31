@@ -32,6 +32,7 @@ pub mod night_light;
 pub mod output_management;
 pub mod output_registry;
 pub mod perf;
+pub mod portal_bridge;
 pub mod presentation;
 pub mod rlimit;
 pub mod rtkit;

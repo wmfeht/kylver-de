@@ -1,14 +1,49 @@
 // SPDX-License-Identifier: MIT
 
 use super::{IdleTracker, KylverState};
+use kylver_protocol::wayland::server::{
+    kylver_portal_bridge_manager_v1::InhibitFlag, kylver_portal_inhibit_v1::KylverPortalInhibitV1,
+};
 use smithay::{
     reexports::wayland_server::{
-        DisplayHandle, Resource, backend::ClientId, protocol::wl_surface::WlSurface,
+        DisplayHandle, Resource,
+        backend::{ClientId, ObjectId},
+        protocol::wl_surface::WlSurface,
     },
     utils::IsAlive,
     wayland::idle_inhibit::IdleInhibitHandler,
 };
 use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct PortalInhibitorEntry {
+    pub resource: KylverPortalInhibitV1,
+    pub app_id: String,
+    pub reason: String,
+    pub flags: u32,
+}
+
+impl PortalInhibitorEntry {
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.resource.is_alive()
+    }
+
+    #[must_use]
+    pub const fn blocks_idle(&self) -> bool {
+        (self.flags & (InhibitFlag::Idle as u32 | InhibitFlag::Suspend as u32)) != 0
+    }
+
+    #[must_use]
+    pub fn display_label(&self) -> &str {
+        let trimmed = self.app_id.trim();
+        if trimmed.is_empty() {
+            "Portal app"
+        } else {
+            trimmed
+        }
+    }
+}
 
 impl IdleTracker {
     #[must_use]
@@ -17,11 +52,18 @@ impl IdleTracker {
     }
 
     #[must_use]
+    pub fn portal_inhibitor_count(&self) -> usize {
+        self.portal_inhibitors.len()
+    }
+
+    #[must_use]
     pub fn total_inhibitor_count(&self) -> usize {
-        self.inhibiting_surfaces
+        let surface_count: usize = self
+            .inhibiting_surfaces
             .values()
             .map(|(_, count)| *count)
-            .sum()
+            .sum();
+        surface_count.saturating_add(self.portal_inhibitors.len())
     }
 
     pub fn inhibiting_surfaces(&self) -> impl Iterator<Item = &WlSurface> {
@@ -71,11 +113,70 @@ impl IdleTracker {
         self.inhibiting_surfaces.remove(&surface.id()).is_some()
     }
 
+    pub fn add_portal_inhibitor(&mut self, id: ObjectId, entry: PortalInhibitorEntry) {
+        self.portal_inhibitors.insert(id, entry);
+    }
+
+    pub fn remove_portal_inhibitor(&mut self, id: &ObjectId) -> bool {
+        self.portal_inhibitors.remove(id).is_some()
+    }
+
+    #[must_use]
+    pub fn portal_inhibit_flags(&self) -> u32 {
+        self.portal_inhibitors
+            .values()
+            .filter(|entry| entry.is_alive())
+            .fold(0_u32, |acc, entry| acc | entry.flags)
+    }
+
+    #[must_use]
+    pub fn has_portal_idle_inhibitor(&self) -> bool {
+        (self.portal_inhibit_flags() & InhibitFlag::Idle as u32) != 0
+    }
+
+    #[must_use]
+    pub fn has_portal_suspend_inhibitor(&self) -> bool {
+        (self.portal_inhibit_flags() & InhibitFlag::Suspend as u32) != 0
+    }
+
+    #[must_use]
+    pub fn has_portal_logout_inhibitor(&self) -> bool {
+        (self.portal_inhibit_flags() & InhibitFlag::Logout as u32) != 0
+    }
+
+    #[must_use]
+    pub fn has_portal_user_switch_inhibitor(&self) -> bool {
+        (self.portal_inhibit_flags() & InhibitFlag::UserSwitch as u32) != 0
+    }
+
+    #[must_use]
+    pub fn portal_blocks_idle(&self) -> bool {
+        (self.portal_inhibit_flags() & (InhibitFlag::Idle as u32 | InhibitFlag::Suspend as u32))
+            != 0
+    }
+
+    #[must_use]
+    pub fn portal_inhibitor_labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = self
+            .portal_inhibitors
+            .values()
+            .filter(|entry| entry.is_alive() && entry.blocks_idle())
+            .map(|entry| entry.display_label().to_owned())
+            .collect();
+        labels.sort_unstable();
+        labels.dedup();
+        labels
+    }
+
     pub fn prune_dead_inhibitors(&mut self) -> usize {
-        let before = self.inhibiting_surfaces.len();
+        let surfaces_before = self.inhibiting_surfaces.len();
         self.inhibiting_surfaces
             .retain(|_, (surface, count)| *count > 0 && surface.is_alive() && surface.alive());
-        before.saturating_sub(self.inhibiting_surfaces.len())
+        let portals_before = self.portal_inhibitors.len();
+        self.portal_inhibitors.retain(|_, entry| entry.is_alive());
+        surfaces_before
+            .saturating_sub(self.inhibiting_surfaces.len())
+            .saturating_add(portals_before.saturating_sub(self.portal_inhibitors.len()))
     }
 }
 

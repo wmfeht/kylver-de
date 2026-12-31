@@ -344,6 +344,9 @@ mod screenshots;
 #[path = "portal_dbus_e2e/shortcuts.rs"]
 mod shortcuts;
 
+#[path = "portal_dbus_e2e/inhibit.rs"]
+mod inhibit;
+
 // Authentic org.kylver.Shell.PortalPicker D-Bus service for private-bus E2E
 
 struct IncomingPickerCall {
@@ -670,4 +673,17 @@ async fn global_shortcuts_round_trip_and_signals_on_private_bus() {
     };
 
     shortcuts::run(&bus).await;
+}
+
+// Test 6: Inhibit lifecycle, disconnect cleanup, monitor signals & Wayland bridge reconnect
+
+#[tokio::test]
+async fn inhibit_lifecycle_disconnect_and_bridge_reconnect_on_private_bus() {
+    let tmp = IsolatedTempDir::new("inhibit-e2e");
+    let Some(bus) = PrivateDbusDaemon::spawn(&tmp) else {
+        eprintln!("skipping private-bus test: dbus-daemon binary not installed");
+        return;
+    };
+
+    inhibit::run(&tmp, &bus).await;
 }

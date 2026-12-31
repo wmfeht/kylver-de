@@ -2,7 +2,9 @@
 
 pub mod dmabuf_pool;
 pub mod global_shortcuts;
+pub mod inhibit;
 pub mod picker_client;
+pub mod portal_wayland;
 pub mod pw_stream;
 pub mod request;
 pub mod restore_tokens;
@@ -36,6 +38,8 @@ use zbus::{
 };
 
 pub use global_shortcuts::GlobalShortcutsBackend;
+pub use inhibit::InhibitBackend;
+pub use portal_wayland::PortalWaylandClient;
 pub use request::{RequestRegistry, SessionRegistry};
 pub use screencast::{LiveScreenCastMediaBackend, ScreenCastBackend};
 pub use screenshot::ScreenshotBackend;
@@ -58,11 +62,14 @@ pub const PORTAL_SCREENSHOT_INTERFACE: &str = "org.freedesktop.impl.portal.Scree
 
 pub const PORTAL_GLOBAL_SHORTCUTS_INTERFACE: &str = "org.freedesktop.impl.portal.GlobalShortcuts";
 
+pub const PORTAL_INHIBIT_INTERFACE: &str = "org.freedesktop.impl.portal.Inhibit";
+
 pub const PORTAL_INTERFACES: &[&str] = &[
     PORTAL_SETTINGS_INTERFACE,
     PORTAL_SCREENCAST_INTERFACE,
     PORTAL_SCREENSHOT_INTERFACE,
     PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
+    PORTAL_INHIBIT_INTERFACE,
 ];
 
 pub const PORTAL_CAPTURE_IMAGE_FORMAT: ImageFormat = ImageFormat::Png;
@@ -73,7 +80,7 @@ pub type RequestNameFlagSet = <RequestNameFlags as std::ops::BitOr>::Output;
 #[command(
     name = "kylver-portal",
     version,
-    about = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts)"
+    about = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts, Inhibit)"
 )]
 pub struct Cli {
     #[arg(long, default_value_t = false)]
@@ -174,7 +181,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         .await
         .context("failed to subscribe to org.freedesktop.DBus.NameLost")?;
 
-    // Register all four XDG Desktop Portal backend interfaces at /org/freedesktop/portal/desktop
+    // Register all five XDG Desktop Portal backend interfaces at /org/freedesktop/portal/desktop
     // BEFORE claiming org.freedesktop.impl.portal.desktop.kylver so early callers never race a
     // missing object or interface.
     let backends = register_backends(&connection).await?;
@@ -194,6 +201,9 @@ pub async fn run(cli: &Cli) -> Result<()> {
         signal(SignalKind::interrupt()).context("failed to register SIGINT signal handler")?;
 
     let sync_handle = backends.settings.spawn_sync_task(connection.clone());
+    let inhibit_watcher = backends
+        .inhibit
+        .spawn_owner_disconnect_watcher(connection.clone());
     let session_watcher = backends
         .sessions
         .spawn_owner_disconnect_watcher(connection.clone());
@@ -201,20 +211,25 @@ pub async fn run(cli: &Cli) -> Result<()> {
     wait_for_shutdown(&mut sigterm, &mut sigint, &mut name_lost_stream).await;
 
     backends.requests.cancel_all();
+    backends.inhibit.close_all().await;
     backends.sessions.close_all().await;
+    inhibit_watcher.shutdown().await;
     session_watcher.shutdown().await;
     sync_handle.shutdown().await;
     backends.screencast.shutdown_media();
+    backends.wayland.shutdown();
     Ok(())
 }
 
 // Keep all registrations alive through shutdown, dropping in reverse startup order.
 struct RegisteredBackends {
+    inhibit: InhibitBackend,
     _shortcuts: GlobalShortcutsBackend,
     _screenshot: ScreenshotBackend,
     screencast: ScreenCastBackend,
     settings: PortalSettingsBackend,
     _media: Arc<LiveScreenCastMediaBackend>,
+    wayland: Arc<PortalWaylandClient>,
     sessions: SessionRegistry,
     requests: RequestRegistry,
 }
@@ -223,6 +238,10 @@ async fn register_backends(connection: &Connection) -> Result<RegisteredBackends
     let request_registry = RequestRegistry::new();
     let session_registry = SessionRegistry::new();
     let live_media = Arc::new(LiveScreenCastMediaBackend::new());
+    let wayland = Arc::new(
+        PortalWaylandClient::connect_lazy()
+            .context("failed to start shared portal Wayland client")?,
+    );
 
     let settings_backend = PortalSettingsBackend::from_default_theme_store();
     settings_backend
@@ -265,12 +284,22 @@ async fn register_backends(connection: &Connection) -> Result<RegisteredBackends
             )
         })?;
 
+    let inhibit_backend = InhibitBackend::live(Arc::clone(&wayland), session_registry.clone());
+    inhibit_backend
+        .register(connection)
+        .await
+        .with_context(|| {
+            format!("failed to register {PORTAL_INHIBIT_INTERFACE} at {PORTAL_OBJECT_PATH}")
+        })?;
+
     Ok(RegisteredBackends {
+        inhibit: inhibit_backend,
         _shortcuts: global_shortcuts_backend,
         _screenshot: screenshot_backend,
         screencast: screencast_backend,
         settings: settings_backend,
         _media: live_media,
+        wayland,
         sessions: session_registry,
         requests: request_registry,
     })

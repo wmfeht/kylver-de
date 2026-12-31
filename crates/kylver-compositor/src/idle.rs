@@ -26,6 +26,8 @@ use crate::state::KylverState;
 mod inhibitors;
 mod timing;
 
+pub use inhibitors::PortalInhibitorEntry;
+
 pub const EXT_IDLE_NOTIFIER_VERSION: u32 = 2;
 
 pub fn register_idle_notify_global(display_handle: &DisplayHandle) {
@@ -138,7 +140,10 @@ pub struct IdleTracker {
     clock: IdleClockCore,
     notifications: HashMap<IdleNotificationId, ExtIdleNotificationV1>,
     inhibiting_surfaces: HashMap<ObjectId, (WlSurface, usize)>,
+    portal_inhibitors: HashMap<ObjectId, PortalInhibitorEntry>,
     pub(crate) active_roots: Vec<ObjectId>,
+    pub(crate) active_portal_flags: u32,
+    pub(crate) active_portal_labels: Vec<String>,
 }
 
 impl IdleTracker {

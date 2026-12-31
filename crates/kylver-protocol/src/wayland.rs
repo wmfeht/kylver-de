@@ -6,6 +6,7 @@ pub mod command;
 // Track protocol XML files so Cargo automatically regenerates `wayland-scanner` bindings on edits.
 const _: &[u8] = include_bytes!("../../../protocols/kylver-shell-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/kylver-rune-surface-v1.xml");
+const _: &[u8] = include_bytes!("../../../protocols/kylver-portal-bridge-v1.xml");
 #[cfg(feature = "server")]
 const _: &[u8] = include_bytes!("../../../protocols/frog-color-management-v1.xml");
 
@@ -48,6 +49,21 @@ pub mod client {
     }
 
     pub use self::rune_surface_bindings::{kylver_rune_surface_manager_v1, kylver_rune_surface_v1};
+
+    mod portal_bridge_bindings {
+        use wayland_client;
+
+        pub mod __interfaces {
+            wayland_scanner::generate_interfaces!("../../protocols/kylver-portal-bridge-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!("../../protocols/kylver-portal-bridge-v1.xml");
+    }
+
+    pub use self::portal_bridge_bindings::{
+        kylver_portal_bridge_manager_v1, kylver_portal_inhibit_v1, kylver_portal_session_monitor_v1,
+    };
 }
 
 #[cfg(feature = "server")]
@@ -77,6 +93,21 @@ pub mod server {
     }
 
     pub use self::rune_surface_bindings::{kylver_rune_surface_manager_v1, kylver_rune_surface_v1};
+
+    mod portal_bridge_bindings {
+        use wayland_server;
+
+        pub mod __interfaces {
+            wayland_scanner::generate_interfaces!("../../protocols/kylver-portal-bridge-v1.xml");
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_server_code!("../../protocols/kylver-portal-bridge-v1.xml");
+    }
+
+    pub use self::portal_bridge_bindings::{
+        kylver_portal_bridge_manager_v1, kylver_portal_inhibit_v1, kylver_portal_session_monitor_v1,
+    };
 }
 
 #[cfg(feature = "server")]
@@ -884,6 +915,90 @@ mod tests {
                 let _ = render_intent;
             }
             SurfaceRequest::SetHdrMetadata { .. } => {}
+        };
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_portal_bridge_bindings_match_expected_schema() {
+        use super::client::kylver_portal_bridge_manager_v1::{
+            Error as BridgeError, InhibitFlag, KylverPortalBridgeManagerV1,
+        };
+        use super::client::kylver_portal_inhibit_v1::KylverPortalInhibitV1;
+        use super::client::kylver_portal_session_monitor_v1::{
+            KylverPortalSessionMonitorV1, SessionState,
+        };
+        use wayland_client::Proxy;
+
+        let manager = KylverPortalBridgeManagerV1::interface();
+        assert_eq!(manager.version, 1);
+        assert_eq!(manager.requests[0].name, "create_inhibit_handle");
+        assert_eq!(manager.requests[1].name, "create_session_monitor");
+        assert_eq!(manager.requests[2].name, "destroy");
+
+        let inhibit = KylverPortalInhibitV1::interface();
+        assert_eq!(inhibit.version, 1);
+        assert_eq!(inhibit.requests[0].name, "destroy");
+
+        let monitor = KylverPortalSessionMonitorV1::interface();
+        assert_eq!(monitor.version, 1);
+        assert_eq!(monitor.events[0].name, "state_changed");
+        assert_eq!(monitor.events[1].name, "screensaver_active_changed");
+        assert_eq!(monitor.requests[0].name, "query_end_response");
+        assert_eq!(monitor.requests[1].name, "destroy");
+
+        assert_eq!(InhibitFlag::Logout as u32, 1);
+        assert_eq!(InhibitFlag::UserSwitch as u32, 2);
+        assert_eq!(InhibitFlag::Suspend as u32, 4);
+        assert_eq!(InhibitFlag::Idle as u32, 8);
+        assert_eq!(BridgeError::InvalidFlags as u32, 0);
+        assert_eq!(BridgeError::LimitExceeded as u32, 1);
+        assert_eq!(SessionState::Running as u32, 1);
+        assert_eq!(SessionState::QueryEnd as u32, 2);
+        assert_eq!(SessionState::Ending as u32, 3);
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn server_portal_bridge_bindings_match_expected_schema() {
+        use super::server::kylver_portal_bridge_manager_v1::{
+            InhibitFlag, KylverPortalBridgeManagerV1, Request as ManagerRequest,
+        };
+        use super::server::kylver_portal_inhibit_v1::KylverPortalInhibitV1;
+        use super::server::kylver_portal_session_monitor_v1::{
+            KylverPortalSessionMonitorV1, SessionState,
+        };
+        use wayland_server::Resource;
+
+        let manager = KylverPortalBridgeManagerV1::interface();
+        assert_eq!(manager.version, 1);
+        assert_eq!(manager.requests[0].name, "create_inhibit_handle");
+        assert_eq!(manager.requests[1].name, "create_session_monitor");
+        assert_eq!(manager.requests[2].name, "destroy");
+
+        assert_eq!(KylverPortalInhibitV1::interface().version, 1);
+        assert_eq!(KylverPortalSessionMonitorV1::interface().version, 1);
+        assert_eq!(InhibitFlag::Logout as u32, 1);
+        assert_eq!(InhibitFlag::UserSwitch as u32, 2);
+        assert_eq!(InhibitFlag::Suspend as u32, 4);
+        assert_eq!(InhibitFlag::Idle as u32, 8);
+        assert_eq!(SessionState::Running as u32, 1);
+        assert_eq!(SessionState::QueryEnd as u32, 2);
+        assert_eq!(SessionState::Ending as u32, 3);
+
+        let _assert_manager = |req: ManagerRequest| match req {
+            ManagerRequest::CreateInhibitHandle {
+                id,
+                app_id,
+                reason,
+                flags,
+            } => {
+                let _ = (id, app_id, reason, flags);
+            }
+            ManagerRequest::CreateSessionMonitor { id } => {
+                let _ = id;
+            }
+            ManagerRequest::Destroy => {}
         };
     }
 }
