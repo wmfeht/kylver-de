@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use kylver_luau::{ExtensionManager, ModalCtx, ModalSpec};
-use kylver_services::polkit::PolkitPromptKind;
+use kylver_services::polkit::{PolkitPrompt, PolkitPromptKind};
 use kylver_services::{ServiceHub, ServiceSlice};
 
 use crate::luau_host::{ActiveModal, ActiveModalState, LUAU_MODAL_SURFACE_ID};
@@ -12,6 +12,44 @@ use crate::surface::{DEFAULT_OUTPUT_HEIGHT, DEFAULT_OUTPUT_WIDTH, ShellAction, S
 use super::transport::HostTransport;
 use super::{HostRuntime, POLKIT_MODAL_EXTENSION_ID, PORTAL_PICKER_MODAL_EXTENSION_ID, ShellHost};
 
+pub(super) fn polkit_modal_args(active: &PolkitPrompt) -> serde_json::Value {
+    let mut args = match &active.kind {
+        PolkitPromptKind::DriveUnlock { device, label } => serde_json::json!({
+            "mode": "drive_unlock",
+            "cookie": active.cookie,
+            "action_id": active.action_id,
+            "message": active.message,
+            "device": device,
+            "label": label,
+        }),
+        PolkitPromptKind::Polkit => serde_json::json!({
+            "mode": "polkit",
+            "cookie": active.cookie,
+            "action_id": active.action_id,
+            "message": active.message,
+        }),
+    };
+    if let Some(obj) = args.as_object_mut() {
+        if !active.details.is_empty()
+            && let Ok(details) = serde_json::to_value(&active.details)
+        {
+            obj.insert("details".to_owned(), details);
+        }
+        if let Some(requester) = &active.requester
+            && let Ok(val) = serde_json::to_value(requester)
+        {
+            obj.insert("requester".to_owned(), val);
+        }
+        if let Some(reason) = &active.expected_reason {
+            obj.insert(
+                "expected_reason".to_owned(),
+                serde_json::Value::String(reason.clone()),
+            );
+        }
+    }
+    args
+}
+
 impl ShellHost {
     pub fn attach_polkit_auto_modal(&self) {
         let modal = AutoModal::new(self);
@@ -19,22 +57,7 @@ impl ShellHost {
         self.hub
             .subscribe_slices(&[ServiceSlice::Polkit], move |snap| {
                 if let Some(active) = &snap.polkit.active {
-                    let args = match &active.kind {
-                        PolkitPromptKind::DriveUnlock { device, label } => serde_json::json!({
-                            "mode": "drive_unlock",
-                            "cookie": active.cookie,
-                            "action_id": active.action_id,
-                            "message": active.message,
-                            "device": device,
-                            "label": label,
-                        }),
-                        PolkitPromptKind::Polkit => serde_json::json!({
-                            "mode": "polkit",
-                            "cookie": active.cookie,
-                            "action_id": active.action_id,
-                            "message": active.message,
-                        }),
-                    };
+                    let args = polkit_modal_args(active);
                     modal.open(POLKIT_MODAL_EXTENSION_ID, args, |h| {
                         h.polkit().snapshot().active.is_some()
                     });

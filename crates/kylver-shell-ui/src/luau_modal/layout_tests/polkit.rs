@@ -346,3 +346,137 @@ fn promptless_fingerprint_and_clamshell_banner_fit_card() {
         }
     }
 }
+
+#[test]
+fn coding_agent_header_badge_and_reason_fit_card_at_both_widths() {
+    let long_cmd = "/usr/bin/systemd-run --unit=kylver-upgrade --property=Description=SystemUpgrade /usr/bin/pacman -Syu";
+    let truncated_cmd = format!(
+        "{} ... {}",
+        &long_cmd[..38],
+        &long_cmd[long_cmd.len() - 37..]
+    );
+    for cmd in ["/usr/bin/pacman -Syu", truncated_cmd.as_str(), long_cmd] {
+        for size in [(1440.0, 900.0), (400.0, 800.0)] {
+            for scale in [1.0, 2.0] {
+                let args = json!({
+                    "cookie": "agent-cookie",
+                    "action_id": "org.freedesktop.policykit.exec",
+                    "message": "Authentication is needed to run pacman",
+                    "identities": ["alice"],
+                    "details": {
+                        "program": "/usr/bin/pacman",
+                        "command_line": cmd,
+                    },
+                    "requester": {
+                        "id": "claude-code",
+                        "name": "Claude Code",
+                        "pid": 4242,
+                    },
+                    "expected_reason": "Install requested system packages and refresh package database",
+                });
+                let mut h = prompt_with_state(size, scale, args, (false, "US"));
+                assert_layout(&h, "Authenticate");
+                assert_eq!(
+                    texts_in(&h, "title"),
+                    ["Authorize Claude Code to run command"]
+                );
+                assert_eq!(texts_in(&h, "subtitle"), [cmd]);
+                assert_eq!(texts_in(&h, "agent-badge"), ["Claude Code"]);
+                assert_eq!(
+                    texts_in(&h, "reason-banner"),
+                    ["Install requested system packages and refresh package database"]
+                );
+                click(&mut h, "submit-btn");
+                assert_eq!(texts_in(&h, "error-text"), ["Password is required"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn non_agent_expected_reason_keeps_default_header_and_resets_on_reopen() {
+    let args = json!({
+        "cookie": "agent-reset-1",
+        "action_id": "org.freedesktop.policykit.exec",
+        "message": "Authenticate to run pacman",
+        "details": { "command_line": "/usr/bin/pacman -Syu" },
+        "expected_reason": "Update system packages",
+    });
+    let mut h = prompt((400.0, 800.0), 1.0, args);
+    assert_layout(&h, "Authenticate");
+    assert_eq!(texts_in(&h, "title"), ["Authenticate to run pacman"]);
+    assert_eq!(texts_in(&h, "reason-banner"), ["Update system packages"]);
+    assert!(
+        !h.runtime
+            .runtime()
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("luau:kylver.polkit:polkit-agent-badge"))
+    );
+
+    // Reopening with an agent prompt updates header; reopening empty clears agent and reason.
+    let agent_args = json!({
+        "cookie": "agent-reset-2",
+        "action_id": "org.freedesktop.policykit.exec",
+        "message": "Authenticate to run pacman",
+        "details": { "command_line": "/usr/bin/pacman -Syu" },
+        "requester": { "id": "antigravity", "name": "Antigravity" },
+        "expected_reason": "Agent update",
+    });
+    h.open_modal(&["kylver.polkit".to_owned(), agent_args.to_string()]);
+    h.settle_and_step();
+    assert_eq!(
+        texts_in(&h, "title"),
+        ["Authorize Antigravity to run command"]
+    );
+    assert_eq!(texts_in(&h, "agent-badge"), ["Antigravity"]);
+
+    h.open_modal(&["kylver.polkit".to_owned()]);
+    h.settle_and_step();
+    assert_eq!(texts_in(&h, "title"), ["Authentication is required"]);
+    assert!(!h.runtime.runtime().elements().iter().any(|e| matches!(
+        e.key.as_deref(),
+        Some("luau:kylver.polkit:polkit-agent-badge" | "luau:kylver.polkit:polkit-reason-banner")
+    )));
+    assert_layout(&h, "Authenticate");
+}
+
+#[test]
+fn coding_agent_prompt_fits_in_square_corner_mode() {
+    let mut mgr = ExtensionManager::with_dirs(
+        Arc::new(NoopHostBridge),
+        Some(bundled_extensions_dir()),
+        None,
+    );
+    assert!(mgr.discover_and_load().is_empty());
+    let dispatcher = ShellDispatcher::noop();
+    let surface = LuauModalSurface::new(
+        Arc::new(Mutex::new(mgr)),
+        ActiveModalState::new(),
+        dispatcher.clone(),
+    );
+    let mut snapshot = ServiceHub::offline().snapshot();
+    snapshot.theme.tokens.motion.animations_enabled = false;
+    snapshot.theme.tokens.base_radius = 0.0;
+    let ctx = SurfaceContext::new(
+        LUAU_MODAL_SURFACE_ID,
+        Arc::new(snapshot),
+        None,
+        (400.0, 800.0),
+        1.0,
+        true,
+    );
+    let args = json!({
+        "cookie": "agent-square",
+        "action_id": "org.freedesktop.policykit.exec",
+        "details": { "command_line": "/usr/bin/systemctl restart sshd" },
+        "requester": { "id": "opencode", "name": "OpenCode", "pid": 99 },
+        "expected_reason": "Reload SSH configuration",
+    });
+    let mut h = ModalLayoutHarness::new(surface, ctx, dispatcher);
+    h.open_modal(&["kylver.polkit".to_owned(), args.to_string()]);
+    h.settle_and_step();
+    assert_layout(&h, "Authenticate");
+    assert_eq!(texts_in(&h, "agent-badge"), ["OpenCode"]);
+    assert_eq!(texts_in(&h, "reason-banner"), ["Reload SSH configuration"]);
+}

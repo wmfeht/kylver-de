@@ -30,6 +30,10 @@ export type PolkitState = {
 	session_active: boolean,
 	details: { [string]: string },
 	details_expanded: boolean,
+	requester_id: string,
+	requester_name: string,
+	requester_pid: number?,
+	expected_reason: string,
 	identities: { PolkitIdentityItem },
 	selected_identity: string,
 	drive_device: string,
@@ -135,6 +139,45 @@ local function reset_pam_state(state: PolkitState)
 	state.info_message = ""
 	state.session_active = false
 	state.submitting = false
+end
+
+local function reset_attribution(state: PolkitState)
+	state.requester_id = ""
+	state.requester_name = ""
+	state.requester_pid = nil
+	state.expected_reason = ""
+end
+
+local function parse_requester(raw: any): (string, string, number?)
+	if type(raw) == "string" then
+		local name = trim(raw)
+		if name ~= "" then
+			return "", name, nil
+		end
+		return "", "", nil
+	end
+	if type(raw) ~= "table" then
+		return "", "", nil
+	end
+	local name = if type(raw.name) == "string" then trim(raw.name) else ""
+	if name == "" then
+		return "", "", nil
+	end
+	local id = if type(raw.id) == "string" then trim(raw.id) else ""
+	local pid = if type(raw.pid) == "number" then raw.pid else nil
+	return id, name, pid
+end
+
+local function format_command_line(state: PolkitState): string
+	local cmd = state.details["command_line"]
+	if type(cmd) == "string" and trim(cmd) ~= "" then
+		return trim(cmd)
+	end
+	local prog = state.details["program"]
+	if type(prog) == "string" and trim(prog) ~= "" then
+		return trim(prog)
+	end
+	return state.action_id
 end
 
 -- Prompt Parsing & State Sync
@@ -317,6 +360,7 @@ local function apply_active_prompt(state: PolkitState, prompt: any)
 		state.selected_identity = ""
 		state.echo_on = false
 		state.prompt_text = if has_prompt then raw_prompt else "Enter passphrase..."
+		reset_attribution(state)
 	else
 		state.mode = "polkit"
 		state.drive_device = ""
@@ -327,6 +371,13 @@ local function apply_active_prompt(state: PolkitState, prompt: any)
 			else "Authentication is required"
 		state.icon_name = if type(prompt.icon_name) == "string" then prompt.icon_name else ""
 		state.prompt_text = if has_prompt then raw_prompt else "Enter password..."
+		local req_id, req_name, req_pid = parse_requester(prompt.requester)
+		state.requester_id = req_id
+		state.requester_name = req_name
+		state.requester_pid = req_pid
+		state.expected_reason = if type(prompt.expected_reason) == "string"
+			then trim(prompt.expected_reason)
+			else ""
 
 		local ids = parse_identities(prompt.identities)
 		state.identities = ids
@@ -447,6 +498,7 @@ local function cancel_and_close(state: PolkitState, reason: string)
 	state.authenticating = false
 	state.error_text = ""
 	state.details_expanded = false
+	reset_attribution(state)
 	if was_pending and cookie ~= "" then
 		pcall(shell.polkit.cancel, cookie)
 		local next_prompt = fetch_active_prompt()
@@ -722,6 +774,10 @@ function M.init(_ctx: any): PolkitState
 		session_active = false,
 		details = {},
 		details_expanded = false,
+		requester_id = "",
+		requester_name = "",
+		requester_pid = nil,
+		expected_reason = "",
 		identities = {},
 		selected_identity = "",
 		drive_device = "",
@@ -775,6 +831,7 @@ function M.on_open(state: PolkitState, args: any, _modal_ctx: any): any
 		state.icon_name = "drive-harddisk-encrypted"
 		state.prompt_text = "Enter passphrase..."
 		state.details = parse_details(tbl.details, device)
+		reset_attribution(state)
 		state.identities = {}
 		state.selected_identity = ""
 		return { cancel = false }
@@ -802,6 +859,7 @@ function M.on_open(state: PolkitState, args: any, _modal_ctx: any): any
 	state.prompt_text = "Enter password..."
 	state.message = "Authentication is required"
 	state.details = {}
+	reset_attribution(state)
 	state.identities = {}
 	state.selected_identity = ""
 	return { cancel = false }
@@ -810,6 +868,7 @@ end
 function M.on_close(state: PolkitState, reason: string)
 	wipe_password(state)
 	reset_pam_state(state)
+	reset_attribution(state)
 	state.opened = false
 	state.authenticating = false
 	state.error_text = ""
@@ -829,6 +888,7 @@ end
 function M.destroy(state: PolkitState)
 	wipe_password(state)
 	reset_pam_state(state)
+	reset_attribution(state)
 	local cookie = state.cookie
 	local was_pending = state.pending
 	state.pending = false
@@ -868,6 +928,7 @@ function M.on_event(state: PolkitState, topic: string, payload: any): boolean
 	if state.pending or state.cookie ~= "" then
 		wipe_password(state)
 		reset_pam_state(state)
+		reset_attribution(state)
 		state.pending = false
 		state.cookie = ""
 		state.authenticating = false
@@ -1008,6 +1069,10 @@ function M.on_ipc(state: PolkitState, action: string, args: any): any
 			drive_device = state.drive_device,
 			drive_label = state.drive_label,
 			details_expanded = state.details_expanded,
+			requester_id = state.requester_id,
+			requester_name = state.requester_name,
+			requester_pid = state.requester_pid,
+			expected_reason = state.expected_reason,
 			password_len = utf8_char_len(state.password),
 			authenticating = state.authenticating,
 			error_text = state.error_text,
@@ -1094,6 +1159,68 @@ local function build_details_toggle(state: PolkitState, keycap_radius: number): 
 	})
 end
 
+local function build_agent_row(agent_name: string, inner_width: number, keycap_radius: number): any
+	return ui.row({
+		key = "polkit-agent-row",
+		width = inner_width,
+		align = "center",
+	}, {
+		ui.row({
+			key = "polkit-agent-badge",
+			bg = "auth.field.bg",
+			border_color = "auth.border",
+			border_width = 1,
+			radius = keycap_radius,
+			padding = { v = 2, h = 6 },
+			align = "center",
+			gap = 5,
+			a11y_label = "Requested by " .. agent_name,
+		}, {
+			ui.icon({
+				key = "polkit-agent-badge-icon",
+				name = "terminal",
+				size = 12,
+				color = "auth.muted",
+			}),
+			ui.text(agent_name, {
+				key = "polkit-agent-badge-label",
+				color = "auth.strong",
+				font_size = 11,
+				font_weight = "semibold",
+			}),
+		}),
+	})
+end
+
+local function build_reason_banner(reason: string, inner_width: number, field_radius: number): any
+	return ui.row({
+		key = "polkit-reason-banner",
+		width = inner_width,
+		bg = "auth.field.bg",
+		border_color = "auth.border",
+		border_width = 1,
+		radius = field_radius,
+		padding = { h = 10, v = 7 },
+		gap = 7,
+		align = "center",
+	}, {
+		ui.icon({
+			key = "polkit-reason-icon",
+			name = "info",
+			size = 14,
+			color = "auth.muted",
+		}),
+		ui.text(reason, {
+			key = "polkit-reason-text",
+			flex = 1,
+			min_width = 0,
+			color = "auth.strong",
+			font_size = 12,
+			wrap = true,
+		}),
+	})
+end
+
 local function build_header_band(
 	state: PolkitState,
 	is_drive: boolean,
@@ -1101,14 +1228,21 @@ local function build_header_band(
 	inner_width: number,
 	font_scale: number,
 	keycap_radius: number,
+	field_radius: number,
 	has_details: boolean
 ): any
-	local header_icon = if is_drive then "hard-drive" else "lock"
-	local header_title = if state.message ~= ""
-		then state.message
+	local has_agent = (not is_drive) and state.requester_name ~= ""
+	local has_reason = (not is_drive) and state.expected_reason ~= ""
+	local header_icon = if is_drive then "hard-drive" elseif has_agent then "terminal" else "lock"
+	local header_title = if has_agent
+		then ("Authorize " .. state.requester_name .. " to run command")
+		elseif state.message ~= "" then state.message
 		elseif is_drive then ("Unlock " .. (if state.drive_label ~= "" then state.drive_label else "Encrypted Drive"))
 		else "Authentication is required"
-	local header_subtitle = if is_drive then state.drive_device else state.action_id
+	local header_subtitle = if is_drive
+		then state.drive_device
+		elseif has_agent then format_command_line(state)
+		else state.action_id
 
 	local title_children: { any } = {
 		ui.text(header_title, {
@@ -1125,6 +1259,7 @@ local function build_header_band(
 			ui.text(header_subtitle, {
 				key = "polkit-subtitle",
 				color = "auth.muted",
+				font_family = if has_agent then "mono" else nil,
 				font_size = 11.5,
 				wrap = true,
 			})
@@ -1171,6 +1306,12 @@ local function build_header_band(
 				build_details_toggle(state, keycap_radius),
 			})
 		)
+	end
+	if has_agent then
+		table.insert(band_children, build_agent_row(state.requester_name, inner_width, keycap_radius))
+	end
+	if has_reason then
+		table.insert(band_children, build_reason_banner(state.expected_reason, inner_width, field_radius))
 	end
 
 	return ui.col({
@@ -1770,7 +1911,16 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 		bg = "auth.surface",
 		gap = 0,
 	}, {
-		build_header_band(state, is_drive, card_width, inner_width, font_scale, keycap_radius, has_details),
+		build_header_band(
+			state,
+			is_drive,
+			card_width,
+			inner_width,
+			font_scale,
+			keycap_radius,
+			field_radius,
+			has_details
+		),
 		ui.box({ key = "polkit-header-sep", width = card_width, height = 1, bg = "auth.divider" }),
 		ui.col({
 			key = "polkit-body",

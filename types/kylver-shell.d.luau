@@ -1874,6 +1874,12 @@ export type PolkitPromptStatus =
 	| { state: "authenticating" }
 	| { state: "error", message: string }
 
+export type PolkitRequester = {
+	id: string,
+	name: string,
+	pid: number?,
+}
+
 export type PolkitPrompt = {
 	cookie: string,
 	kind: PolkitPromptKind,
@@ -1889,6 +1895,8 @@ export type PolkitPrompt = {
 	info_message: string?,
 	error_message: string?,
 	session_active: boolean?,
+	requester: PolkitRequester?,
+	expected_reason: string?,
 }
 
 export type PolkitSnapshot = {
