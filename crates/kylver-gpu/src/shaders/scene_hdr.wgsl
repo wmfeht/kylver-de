@@ -2,8 +2,8 @@
 
 // Linear optical BT.2020 HDR + color-managed SDR scene compositor shader (`scene_hdr.wgsl`).
 //
-// Shares the exact 256-byte dynamic-offset uniform binding (`@group(0) @binding(0)`) with
-// `scene.wgsl` (128B `QuadUniforms` + 128B `QuadColorUniforms`).
+// Shares the exact 288-byte dynamic-offset uniform binding (`@group(0) @binding(0)`) with
+// `scene.wgsl` (160B `QuadUniforms` + 128B `QuadColorUniforms`).
 // Every 4-float uniform field is declared as `vec4<f32>` (never 4-element float arrays) and
 // every 3x3 matrix uses explicit row dot products via `mul_row_mat3`.
 
@@ -40,16 +40,18 @@ struct QuadUniforms {
     clip_row1: vec4<f32>,
     clip_row2: vec4<f32>,
     rect_size: vec2<f32>,
-    corner_radius_px: f32,
     opacity: f32,
+    output_scale: f32,
     uv_origin: vec2<f32>,
     uv_size: vec2<f32>,
     solid_color: vec4<f32>,
-    output_scale: f32,
-    flags: u32,
-    clip_corner_radius_px: f32,
-    _pad0: u32,
+    corner_radii_px: vec4<f32>,
     clip_rect: vec4<f32>,
+    clip_corner_radii_px: vec4<f32>,
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 struct QuadColorUniforms {
@@ -188,17 +190,28 @@ fn sd_rounded_box_screen(
     return d_local / max(length(dd), 1e-5);
 }
 
+fn select_corner_radius(p: vec2<f32>, radii: vec4<f32>) -> f32 {
+    let top = select(radii.x, radii.y, p.x >= 0.0);
+    let bottom = select(radii.w, radii.z, p.x >= 0.0);
+    return select(top, bottom, p.y >= 0.0);
+}
+
 fn compute_coverage(local_pos: vec2<f32>, dpos_dx: vec2<f32>, dpos_dy: vec2<f32>) -> f32 {
     let q = u.quad;
     let aa_scale = q.clip_row2.w;
     var coverage = 1.0;
     let max_r = 0.5 * min(q.rect_size.x, q.rect_size.y);
-    let r = clamp(q.corner_radius_px, 0.0, max_r);
-    let needs_edge_aa = r > 0.0 || (q.flags & FLAG_EDGE_AA) != 0u;
+    let max_corner = max(
+        max(q.corner_radii_px.x, q.corner_radii_px.y),
+        max(q.corner_radii_px.z, q.corner_radii_px.w),
+    );
+    let needs_edge_aa = max_corner > 0.0 || (q.flags & FLAG_EDGE_AA) != 0u;
     if (needs_edge_aa) {
         let half_size = 0.5 * q.rect_size;
+        let p = local_pos - half_size;
+        let r = clamp(select_corner_radius(p, q.corner_radii_px), 0.0, max_r);
         let d_screen = sd_rounded_box_screen(
-            local_pos - half_size,
+            p,
             half_size,
             r,
             dpos_dx,
@@ -211,9 +224,11 @@ fn compute_coverage(local_pos: vec2<f32>, dpos_dx: vec2<f32>, dpos_dy: vec2<f32>
         let clip_size = max(q.clip_rect.zw, vec2<f32>(0.0, 0.0));
         let clip_half = 0.5 * clip_size;
         let clip_center = q.clip_rect.xy + clip_half;
-        let clip_r = clamp(q.clip_corner_radius_px, 0.0, 0.5 * min(clip_size.x, clip_size.y));
+        let clip_p = local_pos - clip_center;
+        let clip_max_r = 0.5 * min(clip_size.x, clip_size.y);
+        let clip_r = clamp(select_corner_radius(clip_p, q.clip_corner_radii_px), 0.0, clip_max_r);
         let d_clip_screen = sd_rounded_box_screen(
-            local_pos - clip_center,
+            clip_p,
             clip_half,
             clip_r,
             dpos_dx,

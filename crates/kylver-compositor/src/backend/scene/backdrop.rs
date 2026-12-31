@@ -300,7 +300,7 @@ fn mix_backdrop_header(
     }
     h.mix_f32_slice(&geometry.clear_color);
     h.mix_rect(phys_region.rect);
-    h.mix_f32(phys_region.corner_radius_px);
+    h.mix_f32_slice(&phys_region.corner_radii_px);
     h.mix_u32(phys_region.blur_px);
     h.mix_u32(u32::from(phys_region.opacity_u8));
     h.mix_f32_slice(&phys_region.tint_rgba);
@@ -417,7 +417,7 @@ fn mix_textured_quad_item(
 ) {
     h.mix_u64(2);
     h.mix_pose(&quad.pose);
-    h.mix_f32(quad.corner_radius_px);
+    h.mix_f32_slice(&quad.corner_radii_px);
     h.mix_rect(quad.uv_rect);
     h.mix_f32(quad.effective_opacity());
     h.mix_u32(
@@ -429,7 +429,7 @@ fn mix_textured_quad_item(
     if let Some(clip) = quad.clip_rect {
         h.mix_u64(1);
         h.mix_rect(clip.rect);
-        h.mix_f32(clip.corner_radius_px);
+        h.mix_f32_slice(&clip.corner_radii_px);
     } else {
         h.mix_u64(0);
     }
@@ -484,7 +484,7 @@ fn mix_scene_item(
             if let Some(clip) = clip_rect {
                 h.mix_u64(1);
                 h.mix_rect(clip.rect);
-                h.mix_f32(clip.corner_radius_px);
+                h.mix_f32_slice(&clip.corner_radii_px);
             } else {
                 h.mix_u64(0);
             }

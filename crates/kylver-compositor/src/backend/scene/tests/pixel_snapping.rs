@@ -9,7 +9,7 @@ use wayland_client::protocol::wl_shm::Format as ShmFormat;
 
 use super::*;
 
-fn make_shm_resolved_buffer(
+pub(super) fn make_shm_resolved_buffer(
     id: u64,
     buffer_size: (u32, u32),
     surface_size: (i32, i32),
@@ -85,7 +85,7 @@ fn verify_fractional_scale_snapping(
         pose: &sp,
         content_rect: sc,
         clipped_content_rect: sc,
-        content_radius_px: 8.0,
+        content_radii_px: [8.0; 4],
         geo_offset: (0, 0).into(),
         anchor_offset: (0.0, 0.0),
         px_per_logical,
@@ -97,8 +97,8 @@ fn verify_fractional_scale_snapping(
     assert!((root_quad.pose.rect.width * px_per_logical.0 - buf_w as f32).abs() <= 1e-3);
     assert!((root_quad.pose.rect.height * px_per_logical.1 - buf_h as f32).abs() <= 1e-3);
     assert_eq!(
-        (root_quad.corner_radius_px, root_quad.clip_rect),
-        (0.0, Some(RoundedClipRect::new(sc, 8.0)))
+        (root_quad.corner_radii_px, root_quad.clip_rect),
+        ([0.0; 4], Some(RoundedClipRect::new(sc, 8.0)))
     );
 
     verify_fractional_subsurface_snapping(&layout, expected_scale);
@@ -114,19 +114,22 @@ fn verify_fractional_subsurface_snapping(layout: &SurfaceQuadLayout<'_>, expecte
     assert_phys_int(sub_quad.pose.rect.y, layout.px_per_logical.1, "sub.y");
     assert!((sub_quad.pose.rect.width * layout.px_per_logical.0 - sub_buf_w as f32).abs() <= 1e-3);
     assert_eq!(
-        (sub_quad.corner_radius_px, sub_quad.clip_rect),
-        (0.0, Some(RoundedClipRect::new(layout.content_rect, 8.0)))
+        (sub_quad.corner_radii_px, sub_quad.clip_rect),
+        (
+            [0.0; 4],
+            Some(RoundedClipRect::new(layout.content_rect, 8.0))
+        )
     );
 
     let fs_layout = SurfaceQuadLayout {
-        content_radius_px: 0.0,
+        content_radii_px: [0.0; 4],
         ..*layout
     };
     let fs_sub_quad =
         build_subsurface_quad(&fs_layout, &resolved_sub, (0, 0).into()).expect("fs sub quad");
     assert_eq!(
-        (fs_sub_quad.corner_radius_px, fs_sub_quad.clip_rect),
-        (0.0, None)
+        (fs_sub_quad.corner_radii_px, fs_sub_quad.clip_rect),
+        ([0.0; 4], None)
     );
 }
 
@@ -456,7 +459,7 @@ fn verify_top_left_shrink_and_csd(
     // 3. TOP_LEFT grow with CSD shadow (`geo_offset = (20, 20)` on 1108x637 buffer).
     let resolved_csd = make_shm_resolved_buffer(1, (1108, 637), (1108, 637));
     let csd_layout = SurfaceQuadLayout {
-        content_radius_px: 0.0,
+        content_radii_px: [0.0; 4],
         geo_offset: (20, 20).into(),
         ..*tl_layout
     };
@@ -541,7 +544,7 @@ fn top_left_resize_anchor_pins_root_subsurface_and_pad_strips_for_grow_shrink_an
         pose: &base_pose,
         content_rect,
         clipped_content_rect: content_rect,
-        content_radius_px: 8.0,
+        content_radii_px: [8.0; 4],
         geo_offset: (0, 0).into(),
         anchor_offset: tl_off,
         px_per_logical: (1.0, 1.0),
@@ -589,7 +592,7 @@ fn negative_subsurface_geo_offset_aligns_subsurface_and_root_without_overlap() {
         pose: &pose,
         content_rect: pose.rect,
         clipped_content_rect: pose.rect,
-        content_radius_px: 0.0,
+        content_radii_px: [0.0; 4],
         geo_offset: (0, -30).into(),
         anchor_offset: (0.0, 0.0),
         px_per_logical: (1.0, 1.0),

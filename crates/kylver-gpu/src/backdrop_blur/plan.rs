@@ -20,11 +20,12 @@ pub(super) struct BlurUniforms {
     tint_rgba: [f32; 4],
     shadow_params: [f32; 4],
     shadow_color: [f32; 4],
+    corner_radii_px: [f32; 4],
     taps: [[f32; 4]; 8],
 }
 
 const _: () = {
-    assert!(size_of::<BlurUniforms>() == 240);
+    assert!(size_of::<BlurUniforms>() == 256);
     assert!(size_of::<BlurUniforms>() <= 256);
 };
 
@@ -103,6 +104,7 @@ impl BlurUniforms {
             tint_rgba: [0.0; 4],
             shadow_params: [max_blur_nits, 0.0, 0.0, 0.0],
             shadow_color: [0.0; 4],
+            corner_radii_px: [0.0; 4],
             taps,
         };
         let vertical = Self {
@@ -128,7 +130,7 @@ impl BlurUniforms {
         let target_format = input.target_format;
         let opacity = f32::from(region.opacity_u8) / 255.0;
         let shadow_opacity = if region.blur_px > 0 { 1.0 } else { opacity };
-        let corner_radius = sanitize_corner_radius(region.corner_radius_px);
+        let corner_radii_px = region.corner_radii_px.map(sanitize_corner_radius);
         let shadow_offset = region.shadow_offset.map(finite_offset);
         let shadow_radius = sanitize_shadow_radius(region.shadow_radius_px);
 
@@ -144,7 +146,7 @@ impl BlurUniforms {
                 region.rect.width,
                 region.rect.height,
             ],
-            output_and_style: [out_w as f32, out_h as f32, corner_radius, opacity],
+            output_and_style: [out_w as f32, out_h as f32, 0.0, opacity],
             blur_params: [0.0, 0.0, 0.0, 1.0],
             uv_bounds: scissor_to_uv_bounds([0, 0, out_w, out_h], out_w, out_h),
             tint_rgba: sanitized_tint,
@@ -155,6 +157,7 @@ impl BlurUniforms {
                 shadow_opacity,
             ],
             shadow_color: sanitized_shadow,
+            corner_radii_px,
             taps: [[0.0; 4]; 8],
         };
         if let Some(crop) = crop {

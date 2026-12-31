@@ -17,7 +17,7 @@ fn cached_source_bind_group_reuses_in_steady_state_rebuilds_on_generation_and_re
 
     let region = BackdropBlurRegion {
         rect: Rect::new(16.0, 16.0, 96.0, 96.0),
-        corner_radius_px: 8.0,
+        corner_radii_px: [8.0; 4],
         blur_px: 12,
         opacity_u8: 220,
         tint_rgba: [0.1, 0.1, 0.15, 0.25],
@@ -64,7 +64,7 @@ fn cached_source_bind_group_evicts_cleanly_beyond_capacity_without_stale_entries
     let (target_tex, target_view) = create_scene_texture(&ctx, w, h, &target_pixels);
     let region = BackdropBlurRegion {
         rect: Rect::new(8.0, 8.0, 48.0, 48.0),
-        corner_radius_px: 4.0,
+        corner_radii_px: [4.0; 4],
         blur_px: 8,
         ..BackdropBlurRegion::default()
     };
@@ -144,7 +144,7 @@ fn cached_backdrop_invalidates_on_fingerprint_region_format_size_and_eviction() 
     let fp_2 = BackdropContentFingerprint(2);
     let base_region = BackdropBlurRegion {
         rect: Rect::new(8.0, 8.0, 96.0, 32.0),
-        corner_radius_px: 6.0,
+        corner_radii_px: [6.0; 4],
         blur_px: 10,
         opacity_u8: 210,
         tint_rgba: [0.1, 0.2, 0.3, 0.2],
@@ -180,8 +180,17 @@ fn cached_backdrop_invalidates_on_fingerprint_region_format_size_and_eviction() 
     assert_cache_reblur(s3);
     assert_eq!(pipeline.cached_backdrop_allocation_count(), 1);
 
-    // 4. Region parameter changes (blur_px, corner_radius, tint, opacity) all miss cleanly.
-    let mut diff_blur = base_region;
+    // 4. Region parameter changes (blur_px, any single corner radius, tint, opacity) all miss cleanly.
+    let mut diff_corner = base_region;
+    for corner in 0..4 {
+        diff_corner.corner_radii_px[corner] += 2.0;
+        let (_, s_corner) = scene.update(&mut pipeline, key_a, (&diff_corner, fp_2));
+        assert_eq!(
+            s_corner.backdrop_cache_misses, 1,
+            "corner index {corner} change must miss cache"
+        );
+    }
+    let mut diff_blur = diff_corner;
     diff_blur.blur_px = 16;
     let (_, s_blur) = scene.update(&mut pipeline, key_a, (&diff_blur, fp_2));
     assert_eq!(s_blur.backdrop_cache_misses, 1);

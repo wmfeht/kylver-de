@@ -121,9 +121,9 @@ pub(super) fn emit_panel_layer_items(
             planned_backdrops.push(planned);
         }
         let mut quad = SceneQuad::new(screen_pose(panel.rect, 1.0));
-        quad.corner_radius_px = match panel.blur_regions.as_slice() {
-            [only] if only.rect == panel.rect => only.corner_radius_px,
-            _ => 0.0,
+        quad.corner_radii_px = match panel.blur_regions.as_slice() {
+            [only] if only.rect == panel.rect => only.corner_radii_px,
+            _ => [0.0; 4],
         };
         pending_items.push(SceneItem::TexturedQuad {
             texture: SceneTextureKey::ShellPanel(panel.panel_id),

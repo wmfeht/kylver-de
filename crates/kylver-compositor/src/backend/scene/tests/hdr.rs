@@ -305,7 +305,7 @@ fn panel_custom_blur_rect_clamps_preserves_radius_and_shadow() {
         draw.blur_regions[0].rect,
         Rect::new(100.0, 60.0, 280.0, 400.0)
     );
-    assert_eq!(draw.blur_regions[0].corner_radius_px, 14.0);
+    assert_eq!(draw.blur_regions[0].corner_radii_px, [14.0; 4]);
     assert!(
         draw.blur_regions[0].shadow_radius_px > 0.0,
         "card blur_rect on fullscreen overlay panel must keep drop shadow"

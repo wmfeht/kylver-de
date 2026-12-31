@@ -311,7 +311,7 @@ fn xwayland_native_buffers_draw_one_to_one_on_scaled_and_unscaled_outputs() {
             pose: &pose_b,
             content_rect: content_b,
             clipped_content_rect: content_b,
-            content_radius_px: 0.0,
+            content_radii_px: [0.0; 4],
             geo_offset: (0, 0).into(),
             anchor_offset: (0.0, 0.0),
             px_per_logical: (1.5, 1.5),
