@@ -336,8 +336,6 @@ pub fn discover_search_plugins_with_sources(
     Vec<(PathBuf, LuauError)>,
 ) {
     let mut loaded: BTreeMap<String, SearchProviderPlugin> = BTreeMap::new();
-    let mut seen_bundled = std::collections::BTreeSet::new();
-    let mut seen_user = std::collections::BTreeSet::new();
     let mut errors = Vec::new();
     for (dir, source) in dirs {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -349,15 +347,13 @@ pub fn discover_search_plugins_with_sources(
             .filter(|p| p.is_dir() && p.join("manifest.toml").is_file())
             .collect();
         subdirs.sort();
-        let seen_in_layer = match source {
-            ManifestSource::Bundled => &mut seen_bundled,
-            ManifestSource::User => &mut seen_user,
-        };
+        // Reset per directory so higher-precedence layered XDG directories override lower ones.
+        let mut seen_in_dir = std::collections::BTreeSet::new();
         for plugin_dir in subdirs {
             match SearchProviderPlugin::load_from_dir(&plugin_dir, *source) {
                 Ok(plugin) => {
                     let id = plugin.manifest().id.clone();
-                    if !seen_in_layer.insert(id.clone()) {
+                    if !seen_in_dir.insert(id.clone()) {
                         errors.push((
                             plugin_dir,
                             LuauError::InvalidManifest {

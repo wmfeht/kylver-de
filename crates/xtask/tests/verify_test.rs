@@ -216,9 +216,10 @@ fn verify_staging_passes_for_valid_destdir_install_with_all_real_assets() {
         .expect("valid staged FHS tree must pass verification");
     for expected in [
         "7 binaries",
-        "10 asset dirs",
+        "11 asset dirs",
         "18 extensions",
         "17 sync targets",
+        "5 search providers",
         "5 systemd units",
         "3 D-Bus services",
     ] {
@@ -1114,5 +1115,23 @@ fn verify_staging_catches_missing_or_invalid_systemd_preset_and_exec_condition()
     assert!(
         exec_err.to_string().contains("ExecCondition"),
         "msg: {exec_err}"
+    );
+}
+
+#[test]
+fn verify_staging_rejects_missing_search_provider_entry_script() {
+    let fixture = StagingFixture::new("/usr");
+    let entry_path = fixture
+        .destdir
+        .join("usr/share/kylver/search_providers/kylver.apps/init.luau");
+    fs::remove_file(&entry_path).expect("remove search provider entry script");
+
+    let err = fixture
+        .verify()
+        .expect_err("missing search provider entry script must fail verification");
+    assert!(
+        err.to_string().contains("search provider entry")
+            && err.to_string().contains("kylver.apps/init.luau"),
+        "unexpected error: {err}"
     );
 }

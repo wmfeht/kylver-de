@@ -157,33 +157,43 @@ pub(super) fn resolve_shell_binary_with(
     if let Some(hint) = binary_hint {
         return hint.to_path_buf();
     }
+    resolve_companion_binary_with("kylver-shell", env_bin, current_exe, home, true)
+}
+
+pub(crate) fn resolve_companion_binary_with(
+    name: &str,
+    env_bin: Option<&Path>,
+    current_exe: Option<&Path>,
+    home: Option<&Path>,
+    search_ancestors: bool,
+) -> PathBuf {
     if let Some(env_bin) = env_bin.filter(|v| !v.as_os_str().is_empty()) {
         return env_bin.to_path_buf();
     }
     if let Some(exe) = current_exe {
         if is_system_install_exe(exe)
-            && let Some(local_override) = home.and_then(local_shell_override)
+            && let Some(local_override) = home.and_then(|h| local_bin_override(h, name))
         {
             return local_override;
         }
-        if let Some(sibling) = sibling_binary(exe) {
+        if let Some(sibling) = sibling_binary(name, exe, search_ancestors) {
             return sibling;
         }
     }
 
-    home.and_then(local_shell_override)
-        .unwrap_or_else(|| PathBuf::from("kylver-shell"))
+    home.and_then(|h| local_bin_override(h, name))
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 fn is_system_install_exe(exe: &Path) -> bool {
     exe.starts_with("/usr/bin") || exe.starts_with("/usr/local/bin")
 }
 
-fn local_shell_override(home: &Path) -> Option<PathBuf> {
+fn local_bin_override(home: &Path, name: &str) -> Option<PathBuf> {
     if home.as_os_str().is_empty() {
         return None;
     }
-    let candidate = home.join(".local/bin/kylver-shell");
+    let candidate = home.join(".local/bin").join(name);
     is_executable_file(&candidate).then_some(candidate)
 }
 
@@ -193,13 +203,14 @@ fn is_executable_file(path: &Path) -> bool {
         .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
 }
 
-fn sibling_binary(exe: &Path) -> Option<PathBuf> {
-    // Search the executable directory first, then the four parent directories
+fn sibling_binary(name: &str, exe: &Path, search_ancestors: bool) -> Option<PathBuf> {
+    // When search_ancestors is enabled, also inspect the four parent directories
     // used by Cargo test binaries under deps/ and build/<pkg>/<hash>/out/.
+    let depth = if search_ancestors { 5 } else { 1 };
     exe.parent()?
         .ancestors()
-        .take(5)
-        .map(|dir| dir.join("kylver-shell"))
+        .take(depth)
+        .map(|dir| dir.join(name))
         .find(|candidate| candidate.is_file())
 }
 

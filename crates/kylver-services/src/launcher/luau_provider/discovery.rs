@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kylver_luau::{ManifestSource, SearchProviderPlugin, discover_search_plugins_with_sources};
+use kylver_tokens::{XdgEnv, kylver_data_dirs};
 
 use super::LuauSearchProvider;
 use crate::config::ShellConfig;
@@ -53,24 +54,27 @@ pub fn search_provider_policy(config: &ShellConfig) -> SearchProviderPolicy {
 #[must_use]
 pub fn discover_search_provider_dirs() -> Vec<(PathBuf, ManifestSource)> {
     let env_dir = std::env::var(SEARCH_PROVIDERS_DIR_ENV_VAR).ok();
-    let user_dir = crate::config::kylver_config_dir().map(|cfg| cfg.join("search_providers"));
-    discover_search_provider_dirs_with(
-        env_dir.as_deref(),
-        Path::new("/usr/share/kylver/search_providers"),
-        user_dir,
-    )
+    let xdg_env = XdgEnv::from_env();
+    let user_dir = xdg_env
+        .kylver_config_dir()
+        .map(|cfg| cfg.join("search_providers"));
+    discover_search_provider_dirs_with(env_dir.as_deref(), &xdg_env, user_dir)
 }
 
 fn discover_search_provider_dirs_with(
     env_dir: Option<&str>,
-    system_dir: &Path,
+    xdg_env: &XdgEnv,
     user_dir: Option<PathBuf>,
 ) -> Vec<(PathBuf, ManifestSource)> {
     let mut dirs = Vec::new();
     if let Some(override_dir) = env_dir.map(str::trim).filter(|d| !d.is_empty()) {
         dirs.push((PathBuf::from(override_dir), ManifestSource::Bundled));
-    } else if system_dir.is_dir() {
-        dirs.push((system_dir.to_path_buf(), ManifestSource::Bundled));
+    } else {
+        for data_dir in kylver_data_dirs(xdg_env, "search_providers") {
+            if data_dir.is_dir() {
+                dirs.push((data_dir, ManifestSource::Bundled));
+            }
+        }
     }
     if let Some(user) = user_dir {
         dirs.push((user, ManifestSource::User));
@@ -211,18 +215,58 @@ pub fn load_single_luau_provider(dir: &Path, source: ManifestSource) -> Option<L
 mod tests {
     use super::*;
 
+    fn write_test_provider(root: &Path, folder: &str, id: &str, name: &str) {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).expect("mkdir plugin");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            format!("id = \"{id}\"\nname = \"{name}\"\npredicates = [\"prefix:!\"]\n"),
+        )
+        .expect("write manifest");
+        std::fs::write(
+            dir.join("init.luau"),
+            "return { query = function() return { rows = {} } end }\n",
+        )
+        .expect("write init.luau");
+    }
+
     #[test]
-    fn env_dir_replaces_system_dir_and_keeps_user_dir_last() {
+    fn env_dir_replaces_xdg_data_dirs_and_keeps_user_dir_last() {
         let tmp = tempfile::TempDir::new().expect("tempdir");
-        let system = tmp.path().join("system");
+        let sys_share = tmp.path().join("usr-share");
+        let local_prefix_share = tmp.path().join("usr-local-share");
+        let data_home = tmp.path().join("data-home");
+        let exe_dir = tmp.path().join("opt/bin");
+        let exe_share = tmp.path().join("opt/share");
+        let missing_share = tmp.path().join("missing-share");
         let override_dir = tmp.path().join("override");
         let user = tmp.path().join("user");
-        std::fs::create_dir_all(&system).expect("mkdir system");
-        std::fs::create_dir_all(&override_dir).expect("mkdir override");
-        std::fs::create_dir_all(&user).expect("mkdir user");
+
+        for dir in [
+            sys_share.join("kylver/search_providers"),
+            local_prefix_share.join("kylver/search_providers"),
+            data_home.join("kylver/search_providers"),
+            exe_share.join("kylver/search_providers"),
+            override_dir.clone(),
+            user.clone(),
+        ] {
+            std::fs::create_dir_all(&dir).expect("mkdir");
+        }
+
+        let xdg_env = XdgEnv {
+            xdg_data_home: Some(data_home.clone()),
+            xdg_data_dirs: Some(format!(
+                "{}:{}:{}",
+                missing_share.display(),
+                local_prefix_share.display(),
+                sys_share.display(),
+            )),
+            exe_dir: Some(exe_dir),
+            ..XdgEnv::default()
+        };
 
         let with_env =
-            discover_search_provider_dirs_with(override_dir.to_str(), &system, Some(user.clone()));
+            discover_search_provider_dirs_with(override_dir.to_str(), &xdg_env, Some(user.clone()));
         assert_eq!(
             with_env,
             vec![
@@ -232,14 +276,50 @@ mod tests {
         );
 
         let without_env =
-            discover_search_provider_dirs_with(Some("  "), &system, Some(user.clone()));
+            discover_search_provider_dirs_with(Some("  "), &xdg_env, Some(user.clone()));
         assert_eq!(
             without_env,
             vec![
-                (system, ManifestSource::Bundled),
+                (
+                    sys_share.join("kylver/search_providers"),
+                    ManifestSource::Bundled,
+                ),
+                (
+                    local_prefix_share.join("kylver/search_providers"),
+                    ManifestSource::Bundled,
+                ),
+                (
+                    exe_share.join("kylver/search_providers"),
+                    ManifestSource::Bundled,
+                ),
+                (
+                    data_home.join("kylver/search_providers"),
+                    ManifestSource::Bundled,
+                ),
                 (user, ManifestSource::User),
             ]
         );
+    }
+
+    #[test]
+    fn local_data_home_search_provider_overrides_system_without_duplicate_error() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let sys_share = tmp.path().join("usr-share");
+        let data_home = tmp.path().join("data-home");
+        let sys_providers = sys_share.join("kylver/search_providers");
+        let local_providers = data_home.join("kylver/search_providers");
+        write_test_provider(&sys_providers, "kylver.demo", "kylver.demo", "System Demo");
+        write_test_provider(&local_providers, "kylver.demo", "kylver.demo", "Local Demo");
+
+        let xdg_env = XdgEnv {
+            xdg_data_home: Some(data_home),
+            xdg_data_dirs: Some(sys_share.to_string_lossy().into_owned()),
+            ..XdgEnv::default()
+        };
+        let dirs = discover_search_provider_dirs_with(None, &xdg_env, None);
+        let (loaded, errors) = discover_search_plugins_with_sources(&dirs);
+        assert!(errors.is_empty(), "unexpected load errors: {errors:?}");
+        assert_eq!(loaded["kylver.demo"].manifest().name, "Local Demo");
     }
 
     #[test]

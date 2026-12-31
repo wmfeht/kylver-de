@@ -26,6 +26,12 @@ pub(crate) fn assets(sb: &Sandbox) {
             "layouts/dwindle/manifest.toml",
             "decorations/default/manifest.toml",
             "workflows/keybinds/manifest.toml",
+            "search_providers/kylver.apps/manifest.toml",
+            "search_providers/kylver.apps/init.luau",
+            "search_providers/kylver.calculator/manifest.toml",
+            "search_providers/kylver.command-runner/manifest.toml",
+            "search_providers/kylver.menu/manifest.toml",
+            "search_providers/kylver.windows/manifest.toml",
             "types/kylver-shell.d.luau",
             "types/kylver-layout.d.luau",
             "types/kylver-workflow.d.luau",
@@ -153,6 +159,7 @@ pub(crate) fn units(sb: &Sandbox) {
         sb.bin_dir.join("kylver-shell").display()
     )));
     assert!(shell_unit.contains("WantedBy=kylver-session.target kylver.service"));
+    assert!(shell_unit.contains("KillMode=process"));
     assert!(
         shell_unit.contains("Conflicts=mako.service dunst.service swaync.service hokum.service")
     );
@@ -305,6 +312,28 @@ pub(crate) fn stopped(systemctl: &RecordingSystemctl) {
     assert_eq!(
         systemctl.calls,
         vec![
+            vec![
+                "stop".to_owned(),
+                "kylver-session.target".to_owned(),
+                "kylver-shell.service".to_owned(),
+                "xdg-desktop-portal-kylver.service".to_owned(),
+                "kylver.service".to_owned(),
+            ],
+            vec![
+                "disable".to_owned(),
+                "kylver-shell.service".to_owned(),
+                "kylver.service".to_owned(),
+            ],
+            vec!["daemon-reload".to_owned()],
+        ]
+    );
+}
+
+pub(crate) fn stopped_checked(systemctl: &RecordingSystemctl) {
+    assert_eq!(
+        systemctl.calls,
+        vec![
+            vec!["is-active".to_owned(), "kylver.service".to_owned()],
             vec![
                 "stop".to_owned(),
                 "kylver-session.target".to_owned(),

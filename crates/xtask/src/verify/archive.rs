@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::plugins::{PluginKind, SyncManifestAssets, merge_plugins, parse_sync_manifest_assets};
+use super::plugins::{PluginKind, SyncManifestAssets, merge_plugins, parse_plugin_manifest_assets};
 use super::{
     ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, REQUIRED_ARCH_DEPENDS, Runtime, validate_emojis_json,
 };
@@ -397,13 +397,17 @@ impl<'a> Archive<'a> {
             let dir = format!("{prefix}{name}");
             let manifest = format!("{dir}/manifest.toml");
             let entry = self.plugin_file(&manifest, errors);
-            if matches!(kind, PluginKind::Sync) {
+            if matches!(kind, PluginKind::Sync | PluginKind::SearchProvider) {
+                let default_entry = kind.default_entry();
                 let assets = entry
                     .and_then(|entry| self.extract(entry, errors))
-                    .map_or_else(SyncManifestAssets::default_entry, |content| {
-                        parse_sync_manifest_assets(&manifest, &content, errors)
-                    });
-                self.sync_files(&dir, assets, errors);
+                    .map_or_else(
+                        || SyncManifestAssets::default_entry(default_entry),
+                        |content| {
+                            parse_plugin_manifest_assets(&manifest, &content, default_entry, errors)
+                        },
+                    );
+                self.plugin_assets(&dir, kind, assets, errors);
             }
         }
         names.len()
@@ -415,8 +419,19 @@ impl<'a> Archive<'a> {
         Some(entry)
     }
 
-    fn sync_files(&self, dir: &str, assets: SyncManifestAssets, errors: &mut Vec<String>) {
-        for path in assets.entry.into_iter().chain(assets.templates) {
+    fn plugin_assets(
+        &self,
+        dir: &str,
+        kind: PluginKind,
+        assets: SyncManifestAssets,
+        errors: &mut Vec<String>,
+    ) {
+        let templates = if matches!(kind, PluginKind::Sync) {
+            assets.templates
+        } else {
+            Vec::new()
+        };
+        for path in assets.entry.into_iter().chain(templates) {
             self.plugin_file(&format!("{dir}/{path}"), errors);
         }
     }

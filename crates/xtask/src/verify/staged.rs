@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::plugins::{PluginKind, SyncManifestAssets, merge_plugins, parse_sync_manifest_assets};
+use super::plugins::{PluginKind, SyncManifestAssets, merge_plugins, parse_plugin_manifest_assets};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -206,37 +206,55 @@ fn check_plugin_dir(kind: PluginKind, ext_dir: &Path, errors: &mut Vec<String>) 
         PluginKind::Extension => {
             check_staged_plugin_file(&manifest, "extension manifest", errors);
         }
-        PluginKind::Sync => check_sync(ext_dir, &manifest, errors),
+        PluginKind::Sync => check_entry_and_templates(ext_dir, &manifest, kind, errors),
+        PluginKind::SearchProvider => check_entry_and_templates(ext_dir, &manifest, kind, errors),
     }
 }
 
-fn check_sync(target_dir: &Path, manifest_path: &Path, errors: &mut Vec<String>) {
-    let assets = read_sync_assets(manifest_path, errors);
+fn check_entry_and_templates(
+    target_dir: &Path,
+    manifest_path: &Path,
+    kind: PluginKind,
+    errors: &mut Vec<String>,
+) {
+    let assets = read_plugin_assets(manifest_path, kind, errors);
+    let label = kind.label();
     if let Some(entry_rel) = assets.entry {
         let entry_path = target_dir.join(entry_rel);
-        check_staged_plugin_file(&entry_path, "sync entry reducer", errors);
+        check_staged_plugin_file(&entry_path, &format!("{label} entry"), errors);
     }
-    for tmpl_rel in assets.templates {
-        let tmpl_path = target_dir.join(tmpl_rel);
-        check_staged_plugin_file(&tmpl_path, "sync template", errors);
+    if matches!(kind, PluginKind::Sync) {
+        for tmpl_rel in assets.templates {
+            let tmpl_path = target_dir.join(tmpl_rel);
+            check_staged_plugin_file(&tmpl_path, "sync template", errors);
+        }
     }
 }
 
-fn read_sync_assets(manifest_path: &Path, errors: &mut Vec<String>) -> SyncManifestAssets {
-    if !check_staged_plugin_file(manifest_path, "sync manifest", errors) {
-        return SyncManifestAssets::default_entry();
+fn read_plugin_assets(
+    manifest_path: &Path,
+    kind: PluginKind,
+    errors: &mut Vec<String>,
+) -> SyncManifestAssets {
+    let label = kind.label();
+    let default_entry = kind.default_entry();
+    if !check_staged_plugin_file(manifest_path, &format!("{label} manifest"), errors) {
+        return SyncManifestAssets::default_entry(default_entry);
     }
 
     match fs::read_to_string(manifest_path) {
-        Ok(content) => {
-            parse_sync_manifest_assets(&manifest_path.display().to_string(), &content, errors)
-        }
+        Ok(content) => parse_plugin_manifest_assets(
+            &manifest_path.display().to_string(),
+            &content,
+            default_entry,
+            errors,
+        ),
         Err(err) => {
             errors.push(format!(
-                "failed to read sync manifest {}: {err}",
+                "failed to read {label} manifest {}: {err}",
                 manifest_path.display()
             ));
-            SyncManifestAssets::default_entry()
+            SyncManifestAssets::default_entry(default_entry)
         }
     }
 }

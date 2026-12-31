@@ -91,6 +91,8 @@ pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Resu
         verify_staged_kind(PluginKind::Extension, &kylver_share, args, &mut errors);
     let verified_sync_count =
         verify_staged_kind(PluginKind::Sync, &kylver_share, args, &mut errors);
+    let verified_search_provider_count =
+        verify_staged_kind(PluginKind::SearchProvider, &kylver_share, args, &mut errors);
 
     let emojis_path = kylver_share.join("emojis/emojis.json");
     if let Some(content) = read_staged_text_file(&emojis_path, MODE_DATA_FILE, &mut errors) {
@@ -129,13 +131,14 @@ pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Resu
 
     writeln!(
         out,
-        "Staging verification passed for {} (prefix {}): {} binaries, {} asset dirs, {} extensions, {} sync targets, {} systemd units, {} D-Bus services, portal/desktop entries, NVIDIA application profile, and PAM policy verified.",
+        "Staging verification passed for {} (prefix {}): {} binaries, {} asset dirs, {} extensions, {} sync targets, {} search providers, {} systemd units, {} D-Bus services, portal/desktop entries, NVIDIA application profile, and PAM policy verified.",
         args.destdir.display(),
         runtime_prefix.display(),
         BINARIES.len(),
         BUNDLED_ASSET_DIRS.len(),
         verified_ext_count,
         verified_sync_count,
+        verified_search_provider_count,
         SYSTEMD_UNITS.len(),
         DBUS_TEMPLATES.len()
     )?;
@@ -203,6 +206,9 @@ pub fn run_verify_arch_pkg(args: &VerifyArchPkgArgs, out: &mut dyn Write) -> Res
         PluginKind::Extension.expected(args.repo_root.as_deref(), &mut errors);
     let expected_sync_targets = PluginKind::Sync.expected(args.repo_root.as_deref(), &mut errors);
 
+    let expected_search_providers =
+        PluginKind::SearchProvider.expected(args.repo_root.as_deref(), &mut errors);
+
     archive.verify_payload(&mut errors);
     let verified_ext_count = archive.plugins(
         PluginKind::Extension,
@@ -212,6 +218,11 @@ pub fn run_verify_arch_pkg(args: &VerifyArchPkgArgs, out: &mut dyn Write) -> Res
     let verified_sync_count = archive.plugins(
         PluginKind::Sync,
         expected_sync_targets.as_deref(),
+        &mut errors,
+    );
+    let verified_search_provider_count = archive.plugins(
+        PluginKind::SearchProvider,
+        expected_search_providers.as_deref(),
         &mut errors,
     );
 
@@ -224,12 +235,13 @@ pub fn run_verify_arch_pkg(args: &VerifyArchPkgArgs, out: &mut dyn Write) -> Res
 
     writeln!(
         out,
-        "Arch package verification passed for {}: .PKGINFO, .INSTALL, {} binaries, {} asset dirs, {} extensions, {} sync targets, {} systemd units, {} D-Bus services, portal/desktop entries, NVIDIA application profile, and PAM policy verified.",
+        "Arch package verification passed for {}: .PKGINFO, .INSTALL, {} binaries, {} asset dirs, {} extensions, {} sync targets, {} search providers, {} systemd units, {} D-Bus services, portal/desktop entries, NVIDIA application profile, and PAM policy verified.",
         args.package.display(),
         BINARIES.len(),
         BUNDLED_ASSET_DIRS.len(),
         verified_ext_count,
         verified_sync_count,
+        verified_search_provider_count,
         SYSTEMD_UNITS.len(),
         DBUS_TEMPLATES.len()
     )?;

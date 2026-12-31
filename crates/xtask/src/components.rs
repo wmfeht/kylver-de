@@ -7,13 +7,12 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 
-use crate::fs_ops::{
-    atomic_install_binary, atomic_sync_dir, is_managed_file, path_exists_or_symlink,
-};
+use crate::fs_ops::{atomic_install_binary, is_managed_file, path_exists_or_symlink};
 use crate::render::{UnitRenderParams, render_dbus_service, render_systemd_unit};
 use crate::{
-    EnvPaths, InstallLayout, TaskContext, install_managed_with_warning, reload_units,
-    remove_managed_with_log, remove_path_if_present, unit_state_if_disabled_or_masked,
+    BUNDLED_ASSET_DIRS, EnvPaths, InstallLayout, TaskContext, describe_bundled_assets,
+    install_bundled_assets, install_managed_with_warning, reload_units, remove_managed_with_log,
+    remove_path_if_present, unit_state_if_disabled_or_masked, validate_bundled_assets,
 };
 
 pub const ASSET_COMPONENT_DIRS: &[(&str, &str)] = &[
@@ -23,6 +22,7 @@ pub const ASSET_COMPONENT_DIRS: &[(&str, &str)] = &[
     ("data/themes", "themes"),
     ("workflows", "workflows"),
     ("sync", "sync"),
+    ("search_providers", "search_providers"),
     ("rules", "rules"),
 ];
 
@@ -278,13 +278,7 @@ fn ensure_source_file(path: &Path) -> Result<()> {
 }
 
 fn validate_asset_dirs(repo_root: &Path) -> Result<()> {
-    for (rel_src, _) in ASSET_COMPONENT_DIRS {
-        let src_dir = repo_root.join(rel_src);
-        if !src_dir.is_dir() {
-            anyhow::bail!("bundled asset directory not found at {}", src_dir.display());
-        }
-    }
-    Ok(())
+    validate_bundled_assets(repo_root)
 }
 
 pub(crate) fn install_selected_dry_run(
@@ -364,17 +358,7 @@ fn describe_asset_reloads(out: &mut dyn Write) -> Result<()> {
 }
 
 fn describe_asset_sync(plan: &ComponentInstallPlan<'_>, out: &mut dyn Write) -> Result<()> {
-    for (rel_src, dest_subdir) in ASSET_COMPONENT_DIRS {
-        writeln!(
-            out,
-            "[dry-run] Would atomically sync directory: {} -> {}",
-            plan.repo_root.join(rel_src).display(),
-            plan.layout
-                .install_kylver_data_dir
-                .join(dest_subdir)
-                .display()
-        )?;
-    }
+    describe_bundled_assets(plan.repo_root, plan.layout, out)?;
     describe_asset_reloads(out)
 }
 
@@ -416,7 +400,15 @@ pub(crate) fn install_selected(
         needs_daemon_reload |= install_component(*component, plan, ctx)?;
     }
 
-    apply_post_change_batch(plan.components, needs_daemon_reload, false, ctx)?;
+    apply_post_change_batch(
+        &PostChangeBatch {
+            components: plan.components,
+            bin_dir: &plan.layout.install_bin_dir,
+            needs_daemon_reload,
+            is_uninstall: false,
+        },
+        ctx,
+    )?;
     writeln!(ctx.stdout, "Kylver component installation complete.")?;
     Ok(())
 }
@@ -504,18 +496,7 @@ fn install_dbus_file(
 }
 
 fn sync_component_assets(plan: &ComponentInstallPlan<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
-    for (rel_src, dest_subdir) in ASSET_COMPONENT_DIRS {
-        let src = plan.repo_root.join(rel_src);
-        let dst = plan.layout.install_kylver_data_dir.join(dest_subdir);
-        writeln!(
-            ctx.stdout,
-            "Syncing bundled {} -> {}",
-            src.display(),
-            dst.display()
-        )?;
-        atomic_sync_dir(&src, &dst)?;
-    }
-    Ok(())
+    install_bundled_assets(plan.repo_root, plan.layout, ctx)
 }
 
 pub(crate) fn uninstall_selected_dry_run(
@@ -574,13 +555,23 @@ fn describe_unit_removal(
 }
 
 fn describe_asset_removal(kylver_data_dir: &Path, out: &mut dyn Write) -> Result<()> {
-    for (_, dest_subdir) in ASSET_COMPONENT_DIRS {
+    for (_, dest_subdir) in BUNDLED_ASSET_DIRS {
         writeln!(
             out,
             "[dry-run] Would remove asset directory: {}",
             kylver_data_dir.join(dest_subdir).display()
         )?;
     }
+    writeln!(
+        out,
+        "[dry-run] Would remove reference input config: {}",
+        kylver_data_dir.join("input.toml").display()
+    )?;
+    writeln!(
+        out,
+        "[dry-run] Would remove license directory: {}",
+        kylver_data_dir.join("licenses").display()
+    )?;
     describe_asset_reloads(out)
 }
 
@@ -593,7 +584,15 @@ pub(crate) fn uninstall_selected(
     for component in components {
         needs_daemon_reload |= uninstall_component(*component, paths, ctx)?;
     }
-    apply_post_change_batch(components, needs_daemon_reload, true, ctx)?;
+    apply_post_change_batch(
+        &PostChangeBatch {
+            components,
+            bin_dir: paths.bin_dir,
+            needs_daemon_reload,
+            is_uninstall: true,
+        },
+        ctx,
+    )?;
     writeln!(ctx.stdout, "Kylver component uninstall complete.")?;
     Ok(())
 }
@@ -631,23 +630,31 @@ fn remove_binary_if_present(path: &Path, ctx: &mut TaskContext<'_>) -> Result<()
 }
 
 fn remove_asset_dirs(kylver_data_dir: &Path, ctx: &mut TaskContext<'_>) -> Result<()> {
-    for (_, dest_subdir) in ASSET_COMPONENT_DIRS {
+    for (_, dest_subdir) in BUNDLED_ASSET_DIRS {
         remove_path_if_present(&kylver_data_dir.join(dest_subdir), "asset directory", ctx)?;
     }
+    remove_path_if_present(
+        &kylver_data_dir.join("input.toml"),
+        "reference input config",
+        ctx,
+    )?;
+    remove_path_if_present(&kylver_data_dir.join("licenses"), "license directory", ctx)?;
     Ok(())
 }
 
-fn apply_post_change_batch(
-    components: &[Component],
+struct PostChangeBatch<'a> {
+    components: &'a [Component],
+    bin_dir: &'a Path,
     needs_daemon_reload: bool,
     is_uninstall: bool,
-    ctx: &mut TaskContext<'_>,
-) -> Result<()> {
-    if needs_daemon_reload {
+}
+
+fn apply_post_change_batch(batch: &PostChangeBatch<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
+    if batch.needs_daemon_reload {
         reload_units(ctx)?;
     }
-    for component in components {
-        apply_post_change_action(*component, is_uninstall, ctx)?;
+    for component in batch.components {
+        apply_post_change_action(*component, batch, ctx)?;
     }
     Ok(())
 }
@@ -677,7 +684,7 @@ fn describe_post_change_action(
         )?,
         Component::Broker => writeln!(
             out,
-            "[dry-run] Would run: systemctl --user restart kylver-broker.service"
+            "[dry-run] Note: broker changes take effect on next login (kylver pins peer authentication to its sibling kylver-broker path and inode at startup; live broker untouched)."
         )?,
         Component::Compositor => writeln!(
             out,
@@ -690,16 +697,16 @@ fn describe_post_change_action(
 
 fn apply_post_change_action(
     component: Component,
-    is_uninstall: bool,
+    batch: &PostChangeBatch<'_>,
     ctx: &mut TaskContext<'_>,
 ) -> Result<()> {
     match component {
         Component::Shell => restart_shell(ctx),
         Component::Portal => restart_unit("xdg-desktop-portal-kylver.service", ctx),
-        Component::Broker => restart_unit("kylver-broker.service", ctx),
+        Component::Broker => report_broker_next_login(batch, ctx),
         Component::Assets => reload_assets(ctx),
         Component::Recorder | Component::Settings | Component::Ctl => {
-            report_next_launch(component, is_uninstall, ctx)
+            report_next_launch(component, batch.is_uninstall, ctx)
         }
         Component::Compositor => {
             writeln!(
@@ -709,6 +716,35 @@ fn apply_post_change_action(
             Ok(())
         }
     }
+}
+
+fn report_broker_next_login(batch: &PostChangeBatch<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
+    if batch.is_uninstall {
+        writeln!(
+            ctx.stdout,
+            "Note: broker revert takes effect on next login; the live broker was left running."
+        )?;
+        return Ok(());
+    }
+    // Never restart kylver-broker.service live: kylver pins TrustedExecutable::sibling to the
+    // compositor's sibling path and inode at startup, and atomic binary replacement creates a new inode.
+    writeln!(
+        ctx.stdout,
+        "Note: broker change takes effect on next login (kylver pins peer authentication to its sibling kylver-broker path and inode at startup); the live broker was left running."
+    )?;
+    let sys_kylver = ctx.env_paths.system_prefix().join("bin/kylver");
+    let sys_broker = ctx.env_paths.system_prefix().join("bin/kylver-broker");
+    let has_local_compositor = batch.components.contains(&Component::Compositor)
+        || path_exists_or_symlink(&batch.bin_dir.join("kylver"));
+    if path_exists_or_symlink(&sys_kylver) && !has_local_compositor {
+        writeln!(
+            ctx.stderr,
+            "warning: {} pins broker authentication to {}; to run a local kylver-broker override, also install the compositor override (`--only compositor,broker`) and log in again.",
+            sys_kylver.display(),
+            sys_broker.display(),
+        )?;
+    }
+    Ok(())
 }
 
 fn reload_assets(ctx: &mut TaskContext<'_>) -> Result<()> {
@@ -850,10 +886,10 @@ fn render_asset_status(
     out: &mut dyn Write,
 ) -> Result<()> {
     writeln!(out, "assets")?;
-    for (_, subdir) in ASSET_COMPONENT_DIRS {
+    for (_, subdir) in BUNDLED_ASSET_DIRS {
         writeln!(
             out,
-            "  {:<10} {:<46} {}",
+            "  {:<18} {:<46} {}",
             subdir,
             format_path_presence(&kylver_data_dir.join(subdir)),
             format_path_presence(&sys_data_dir.join(subdir))

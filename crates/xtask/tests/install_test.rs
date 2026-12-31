@@ -271,7 +271,7 @@ fn uninstall_preserves_user_config_by_default_and_purges_only_with_flag() {
         user_config_file.is_file(),
         "default uninstall must preserve user config"
     );
-    local::stopped(&systemctl);
+    local::stopped_checked(&systemctl);
 
     // 2. Re-install then uninstall --purge-config removes ~/.config/kylver/
     sb.run_install_captured(&sb.local_install_args(), &mut systemctl, &mut builder)
@@ -359,6 +359,9 @@ fn cli_binary_end_to_end_local_install_and_uninstall_with_hermetic_systemctl_stu
         .env("HOME", &sb.home)
         .env("XDG_CONFIG_HOME", &sb.config_home)
         .env("XDG_DATA_HOME", &sb.data_home)
+        .env_remove("KYLVER_SOCKET")
+        .env_remove("XDG_CURRENT_DESKTOP")
+        .env_remove("XDG_SESSION_DESKTOP")
         .output()
         .expect("run xtask uninstall CLI");
     assert!(
@@ -375,6 +378,7 @@ fn cli_binary_end_to_end_local_install_and_uninstall_with_hermetic_systemctl_stu
         lines,
         vec![
             "systemctl --user daemon-reload",
+            "systemctl --user is-active kylver.service",
             "systemctl --user stop kylver-session.target kylver-shell.service xdg-desktop-portal-kylver.service kylver.service",
             "systemctl --user disable kylver-shell.service kylver.service",
             "systemctl --user daemon-reload",
@@ -509,4 +513,120 @@ fn destdir_packaging_succeeds_in_clean_chroot_without_home() {
         "expected HOME error message, got: {}",
         String::from_utf8_lossy(&local_out.stderr)
     );
+}
+
+#[test]
+fn local_install_warns_when_shadowing_system_install() {
+    let sb = Sandbox::new();
+    write_file(&sb.system_prefix.join("bin/kylver"), "sys");
+
+    let mut systemctl = RecordingSystemctl::default();
+    let mut builder = RecordingBuilder::default();
+
+    let mut dry_args = sb.local_install_args();
+    dry_args.dry_run = true;
+    let (_dry_stdout, dry_stderr) = sb
+        .run_install_captured(&dry_args, &mut systemctl, &mut builder)
+        .expect("dry-run install");
+    assert_contains(
+        &dry_stderr,
+        &[
+            "existing system installation detected",
+            "install-local -- --status",
+            "uninstall-local",
+        ],
+    );
+
+    let (_stdout, stderr) = sb
+        .run_install_captured(&sb.local_install_args(), &mut systemctl, &mut builder)
+        .expect("real install");
+    assert_contains(
+        &stderr,
+        &[
+            "existing system installation detected",
+            "install-local -- --status",
+            "uninstall-local",
+        ],
+    );
+}
+
+#[test]
+fn uninstall_local_refuses_in_live_kylver_session_unless_forced_or_component_scoped() {
+    let mut sb = Sandbox::new();
+    write_file(&sb.system_prefix.join("bin/kylver"), "sys");
+    let mut systemctl = RecordingSystemctl::default();
+    let mut builder = RecordingBuilder::default();
+    sb.run_install_captured(&sb.local_install_args(), &mut systemctl, &mut builder)
+        .expect("install before live uninstall checks");
+
+    // 1. Live session via XDG_CURRENT_DESKTOP, XDG_SESSION_DESKTOP, or KYLVER_SOCKET refuses.
+    for case in ["current_desktop", "session_desktop", "socket"] {
+        sb.xdg_current_desktop = (case == "current_desktop").then(|| "KDE:kylver".to_owned());
+        sb.xdg_session_desktop = (case == "session_desktop").then(|| "kylver".to_owned());
+        sb.kylver_socket = (case == "socket").then(|| sb.root.join("kylver.sock"));
+        systemctl.calls.clear();
+
+        let err = sb
+            .run_uninstall_captured(&sb.local_uninstall_args(), &mut systemctl)
+            .expect_err("live session uninstall must fail");
+        assert_contains(
+            &err.to_string(),
+            &["active Kylver session", "--stop-live-session", "--only"],
+        );
+        assert!(
+            systemctl.calls.is_empty(),
+            "must not touch systemctl: {case}"
+        );
+        assert!(sb.bin_dir.join("kylver").is_file());
+    }
+
+    // Dry-run warns instead of erroring.
+    let mut dry_args = sb.local_uninstall_args();
+    dry_args.dry_run = true;
+    let (_dry_out, dry_err) = sb
+        .run_uninstall_captured(&dry_args, &mut systemctl)
+        .expect("dry-run in live session succeeds with warning");
+    assert_contains(&dry_err, &["active Kylver session", "--stop-live-session"]);
+
+    // Component-scoped uninstall remains allowed inside a live session.
+    let mut only_args = sb.local_uninstall_args();
+    only_args.only = vec![xtask::Component::Compositor];
+    sb.run_uninstall_captured(&only_args, &mut systemctl)
+        .expect("component uninstall inside live session succeeds");
+    assert!(!sb.bin_dir.join("kylver").exists());
+
+    // 2. Active kylver.service detected via systemctl also refuses without --stop-live-session.
+    sb.xdg_current_desktop = None;
+    sb.xdg_session_desktop = None;
+    sb.kylver_socket = None;
+    let mut active_systemctl = RecordingSystemctl {
+        responses: vec![(
+            vec!["is-active".to_owned(), "kylver.service".to_owned()],
+            xtask::runner::CommandOutcome {
+                success: true,
+                stdout: "active\n".to_owned(),
+                stderr: String::new(),
+            },
+        )],
+        ..RecordingSystemctl::default()
+    };
+    let err = sb
+        .run_uninstall_captured(&sb.local_uninstall_args(), &mut active_systemctl)
+        .expect_err("active kylver.service must refuse full uninstall");
+    assert_contains(&err.to_string(), &["kylver.service", "--stop-live-session"]);
+    assert_eq!(
+        active_systemctl.calls,
+        vec![vec!["is-active", "kylver.service"]]
+    );
+
+    // 3. Explicit --stop-live-session proceeds and notes the remaining system installation.
+    sb.kylver_socket = Some(sb.root.join("kylver.sock"));
+    let mut force_args = sb.local_uninstall_args();
+    force_args.stop_live_session = true;
+    active_systemctl.calls.clear();
+    let (stdout, _stderr) = sb
+        .run_uninstall_captured(&force_args, &mut active_systemctl)
+        .expect("--stop-live-session uninstall succeeds");
+    local::stopped(&active_systemctl);
+    assert_contains(&stdout, &["System installation under", "next login"]);
 }

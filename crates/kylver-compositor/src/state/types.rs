@@ -148,7 +148,12 @@ pub enum SettingsLaunchOutcome {
 pub fn resolve_settings_binary() -> String {
     let env_override = std::env::var("KYLVER_SETTINGS_BIN").ok();
     let current_exe = std::env::current_exe().ok();
-    resolve_settings_binary_with(env_override.as_deref(), current_exe.as_deref())
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_settings_binary_with_home(
+        env_override.as_deref(),
+        current_exe.as_deref(),
+        home.as_deref(),
+    )
 }
 
 #[must_use]
@@ -156,17 +161,28 @@ pub fn resolve_settings_binary_with(
     env_override: Option<&str>,
     current_exe: Option<&Path>,
 ) -> String {
-    if let Some(bin) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return bin.to_owned();
-    }
-    if let Some(sibling) = current_exe
-        .and_then(Path::parent)
-        .map(|dir| dir.join(SETTINGS_BIN_NAME))
-        .filter(|path| path.is_file())
-    {
-        return sibling.to_string_lossy().into_owned();
-    }
-    SETTINGS_BIN_NAME.to_owned()
+    resolve_settings_binary_with_home(env_override, current_exe, None)
+}
+
+#[must_use]
+pub fn resolve_settings_binary_with_home(
+    env_override: Option<&str>,
+    current_exe: Option<&Path>,
+    home: Option<&Path>,
+) -> String {
+    let env_bin = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    crate::shell_protocol::resolve_companion_binary_with(
+        SETTINGS_BIN_NAME,
+        env_bin,
+        current_exe,
+        home,
+        false,
+    )
+    .to_string_lossy()
+    .into_owned()
 }
 
 pub const MAX_ACTIVATION_TOKEN_AGE: Duration = Duration::from_secs(10);

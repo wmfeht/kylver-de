@@ -100,25 +100,31 @@ pub const fn software_fallback_for_encoder(is_hdr10: bool) -> &'static str {
 pub(crate) fn resolve_recorder_binary() -> PathBuf {
     let env_override = std::env::var("KYLVER_RECORDER_BIN").ok();
     let current_exe = std::env::current_exe().ok();
-    resolve_recorder_binary_with(env_override.as_deref(), current_exe.as_deref())
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_recorder_binary_with(
+        env_override.as_deref(),
+        current_exe.as_deref(),
+        home.as_deref(),
+    )
 }
 
 #[must_use]
 pub(crate) fn resolve_recorder_binary_with(
     env_override: Option<&str>,
     current_exe: Option<&Path>,
+    home: Option<&Path>,
 ) -> PathBuf {
-    if let Some(bin) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return PathBuf::from(bin);
-    }
-    if let Some(sibling) = current_exe
-        .and_then(Path::parent)
-        .map(|dir| dir.join(RECORDER_BIN_NAME))
-        .filter(|path| path.is_file())
-    {
-        return sibling;
-    }
-    PathBuf::from(RECORDER_BIN_NAME)
+    let env_bin = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    crate::shell_protocol::resolve_companion_binary_with(
+        RECORDER_BIN_NAME,
+        env_bin,
+        current_exe,
+        home,
+        false,
+    )
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1213,5 +1219,82 @@ fn clear_cloexec_pre_exec(cmd: &mut std::process::Command, fd: i32) {
     // allocates nothing, takes no locks, and calls only async-signal-safe `libc::fcntl`.
     unsafe {
         cmd.pre_exec(move || clear_fd_cloexec(fd));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent");
+        }
+        fs::write(path, "#!/bin/sh\n").expect("write stub");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+
+    #[test]
+    fn resolve_recorder_binary_prefers_env_then_local_override_for_system_exe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let local_override = home.join(".local/bin/kylver-recorder");
+        write_exec(&local_override);
+
+        assert_eq!(
+            resolve_recorder_binary_with(
+                Some(" /custom/kylver-recorder "),
+                Some(Path::new("/usr/bin/kylver")),
+                Some(&home),
+            ),
+            PathBuf::from("/custom/kylver-recorder")
+        );
+        assert_eq!(
+            resolve_recorder_binary_with(
+                Some("   "),
+                Some(Path::new("/usr/bin/kylver")),
+                Some(&home),
+            ),
+            local_override
+        );
+        assert_eq!(
+            resolve_recorder_binary_with(
+                None,
+                Some(Path::new("/usr/local/bin/kylver")),
+                Some(&home)
+            ),
+            local_override
+        );
+
+        let dev_dir = tmp.path().join("target/debug");
+        let dev_exe = dev_dir.join("kylver");
+        let dev_recorder = dev_dir.join("kylver-recorder");
+        write_exec(&dev_exe);
+        write_exec(&dev_recorder);
+        assert_eq!(
+            resolve_recorder_binary_with(None, Some(&dev_exe), Some(&home)),
+            dev_recorder
+        );
+    }
+
+    #[test]
+    fn resolve_recorder_binary_ignores_non_executable_local_override() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let local_override = home.join(".local/bin/kylver-recorder");
+        fs::create_dir_all(local_override.parent().expect("parent")).expect("mkdir");
+        fs::write(&local_override, "not executable").expect("write");
+        fs::set_permissions(&local_override, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        assert_eq!(
+            resolve_recorder_binary_with(
+                None,
+                Some(Path::new("/nonexistent/bin/kylver")),
+                Some(&home),
+            ),
+            PathBuf::from(RECORDER_BIN_NAME)
+        );
     }
 }

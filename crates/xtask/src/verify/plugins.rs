@@ -12,9 +12,9 @@ pub(super) struct SyncManifestAssets {
 }
 
 impl SyncManifestAssets {
-    pub(super) fn default_entry() -> Self {
+    pub(super) fn default_entry(default: &str) -> Self {
         Self {
-            entry: Some("sync.luau".to_owned()),
+            entry: Some(default.to_owned()),
             templates: Vec::new(),
         }
     }
@@ -197,14 +197,14 @@ impl<'a> Manifest<'a> {
         }
     }
 
-    fn finish(mut self) -> SyncManifestAssets {
+    fn finish(mut self, default_entry: &str) -> SyncManifestAssets {
         if self.pending.is_some() {
             self.errors
                 .push(format!("{}: unterminated `templates` array", self.label));
         }
         let entry = self
             .entry
-            .unwrap_or(Ok("sync.luau"))
+            .unwrap_or(Ok(default_entry))
             .ok()
             .and_then(|raw| self.path("entry", raw));
         SyncManifestAssets {
@@ -214,9 +214,10 @@ impl<'a> Manifest<'a> {
     }
 }
 
-pub(super) fn parse_sync_manifest_assets(
+pub(super) fn parse_plugin_manifest_assets(
     label: &str,
     manifest_content: &str,
+    default_entry: &str,
     errors: &mut Vec<String>,
 ) -> SyncManifestAssets {
     let mut manifest = Manifest {
@@ -227,13 +228,14 @@ pub(super) fn parse_sync_manifest_assets(
         templates: None,
     };
     manifest.read_root(manifest_content);
-    manifest.finish()
+    manifest.finish(default_entry)
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum PluginKind {
     Extension,
     Sync,
+    SearchProvider,
 }
 
 impl PluginKind {
@@ -241,12 +243,21 @@ impl PluginKind {
         match self {
             Self::Extension => "extensions",
             Self::Sync => "sync",
+            Self::SearchProvider => "search_providers",
         }
     }
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Extension => "extension",
             Self::Sync => "sync target",
+            Self::SearchProvider => "search provider",
+        }
+    }
+    pub(super) fn default_entry(self) -> &'static str {
+        match self {
+            Self::Extension => "init.luau",
+            Self::Sync => "sync.luau",
+            Self::SearchProvider => "init.luau",
         }
     }
     fn root(self, explicit_repo_root: Option<&Path>, errors: &mut Vec<String>) -> Option<PathBuf> {
