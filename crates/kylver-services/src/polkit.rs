@@ -87,6 +87,12 @@ pub struct PolkitPrompt {
     pub prompt_text: Option<String>,
     #[serde(default)]
     pub echo_on: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub info_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    #[serde(default)]
+    pub session_active: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +148,7 @@ struct PromptRequest {
 
 struct PromptEntry {
     prompt: PolkitPrompt,
+    attempt_id: u64,
     reply_tx: Option<oneshot::Sender<Result<(), PolkitDbusError>>>,
 }
 
@@ -166,7 +173,7 @@ struct PolkitAgentInner {
     helpers: PolkitHelperConfig,
     state: RwLock<PolkitState>,
     next_attempt_id: AtomicU64,
-    active_cancels: Mutex<HashMap<String, (u64, oneshot::Sender<()>)>>,
+    active_sessions: Mutex<HashMap<String, submission::ActiveSession>>,
     subscribers: Mutex<Vec<Subscriber>>,
     connection: Mutex<Option<Connection>>,
     session_id: Mutex<Option<String>>,
@@ -191,7 +198,7 @@ impl PolkitAgentInner {
     }
 
     fn enqueue_polkit_prompt(
-        &self,
+        self: &Arc<Self>,
         request: PromptRequest,
         reply_tx: Option<oneshot::Sender<Result<(), PolkitDbusError>>>,
     ) -> Result<(), PolkitDbusError> {
@@ -216,8 +223,11 @@ impl PolkitAgentInner {
             status: PolkitPromptStatus::AwaitingInput,
             prompt_text: None,
             echo_on: false,
+            info_message: None,
+            error_message: None,
+            session_active: false,
         };
-        {
+        let is_front = {
             let mut st = self
                 .state
                 .write()
@@ -234,40 +244,46 @@ impl PolkitAgentInner {
                 .iter()
                 .position(|p| matches!(p.prompt.kind, PolkitPromptKind::DriveUnlock { .. }))
                 .unwrap_or(st.prompts.len());
-            st.prompts
-                .insert(insert_pos, PromptEntry { prompt, reply_tx });
+            st.prompts.insert(
+                insert_pos,
+                PromptEntry {
+                    prompt,
+                    attempt_id: 0,
+                    reply_tx,
+                },
+            );
+            insert_pos == 0
+        };
+        if is_front {
+            self.start_front_session_if_ready();
         }
         self.notify();
         Ok(())
     }
 
-    fn cancel_prompt(&self, cookie: &str, reason: &str) -> bool {
+    fn cancel_prompt(self: &Arc<Self>, cookie: &str, reason: &str) -> bool {
         // Remove prompt from state FIRST so any racing submit() checking state after inserting
-        // its cancel sender sees the prompt is gone and never spawns a subprocess.
-        let removed = {
+        // its session handle sees the prompt is gone and never spawns a helper.
+        let (removed, was_front) = {
             let mut st = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(pos) = st.prompts.iter().position(|e| e.prompt.cookie == cookie) {
-                st.prompts.remove(pos)
+                (st.prompts.remove(pos), pos == 0)
             } else {
-                None
+                (None, false)
             }
         };
 
-        if let Some((_, cancel_tx)) = self
-            .active_cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(cookie)
-        {
-            let _ = cancel_tx.send(());
-        }
+        self.abort_session(cookie);
 
         if let Some(entry) = removed {
             if let Some(tx) = entry.reply_tx {
                 let _ = tx.send(Err(PolkitDbusError::Cancelled(reason.to_owned())));
+            }
+            if was_front {
+                self.start_front_session_if_ready();
             }
             self.notify();
             true
@@ -276,22 +292,20 @@ impl PolkitAgentInner {
         }
     }
 
-    fn complete_prompt_success(&self, cookie: &str) {
-        let _ = self
-            .active_cancels
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(cookie);
-
-        let removed = {
+    fn complete_prompt_success(self: &Arc<Self>, cookie: &str, attempt_id: u64) -> bool {
+        let (removed, was_front) = {
             let mut st = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(pos) = st.prompts.iter().position(|e| e.prompt.cookie == cookie) {
-                st.prompts.remove(pos)
+            if let Some(pos) = st
+                .prompts
+                .iter()
+                .position(|e| e.prompt.cookie == cookie && e.attempt_id == attempt_id)
+            {
+                (st.prompts.remove(pos), pos == 0)
             } else {
-                None
+                (None, false)
             }
         };
 
@@ -299,32 +313,19 @@ impl PolkitAgentInner {
             if let Some(tx) = entry.reply_tx {
                 let _ = tx.send(Ok(()));
             }
-            self.notify();
-        }
-    }
-
-    fn mark_prompt_status(&self, cookie: &str, status: PolkitPromptStatus) -> bool {
-        let updated = {
-            let mut st = self
-                .state
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = st.prompts.iter_mut().find(|e| e.prompt.cookie == cookie) {
-                entry.prompt.status = status;
-                true
-            } else {
-                false
+            if was_front {
+                self.start_front_session_if_ready();
             }
-        };
-        if updated {
             self.notify();
+            true
+        } else {
+            false
         }
-        updated
     }
 
     fn cancel_all(&self) -> bool {
         // Drain prompts from state FIRST so racing submit() calls never observe a live prompt
-        // after active_cancels has been drained.
+        // after active_sessions has been drained.
         let entries: Vec<PromptEntry> = {
             let mut st = self
                 .state
@@ -334,11 +335,11 @@ impl PolkitAgentInner {
         };
 
         let cancels: Vec<oneshot::Sender<()>> = self
-            .active_cancels
+            .active_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .drain()
-            .map(|(_, (_, tx))| tx)
+            .filter_map(|(_, mut session)| session.cancel_tx.take())
             .collect();
         for tx in cancels {
             let _ = tx.send(());
@@ -364,19 +365,48 @@ async fn verify_sender_is_polkit_authority(
     conn: &Connection,
     header: &zbus::message::Header<'_>,
 ) -> Result<(), PolkitDbusError> {
-    let sender = header
-        .sender()
-        .ok_or_else(|| PolkitDbusError::Failed("missing D-Bus sender".to_owned()))?;
-    let dbus = DBusProxy::new(conn)
-        .await
-        .map_err(|e| PolkitDbusError::Failed(format!("DBusProxy failed: {e}")))?;
-    let polkit_name = BusName::from_static_str(POLKIT_BUS_NAME)
-        .map_err(|e| PolkitDbusError::Failed(format!("invalid polkit bus name: {e}")))?;
-    let owner = dbus
-        .get_name_owner(polkit_name)
-        .await
-        .map_err(|e| PolkitDbusError::Failed(format!("GetNameOwner failed: {e}")))?;
+    let sender = header.sender().ok_or_else(|| {
+        tracing::warn!(
+            target: "kylver_services::polkit",
+            "rejecting AuthenticationAgent call with missing D-Bus sender"
+        );
+        PolkitDbusError::Failed("missing D-Bus sender".to_owned())
+    })?;
+    let dbus = DBusProxy::new(conn).await.map_err(|e| {
+        tracing::warn!(
+            target: "kylver_services::polkit",
+            sender = %sender,
+            error = %e,
+            "rejecting AuthenticationAgent call: DBusProxy failed"
+        );
+        PolkitDbusError::Failed(format!("DBusProxy failed: {e}"))
+    })?;
+    let polkit_name = BusName::from_static_str(POLKIT_BUS_NAME).map_err(|e| {
+        tracing::warn!(
+            target: "kylver_services::polkit",
+            sender = %sender,
+            error = %e,
+            "rejecting AuthenticationAgent call: invalid polkit bus name"
+        );
+        PolkitDbusError::Failed(format!("invalid polkit bus name: {e}"))
+    })?;
+    let owner = dbus.get_name_owner(polkit_name).await.map_err(|e| {
+        tracing::warn!(
+            target: "kylver_services::polkit",
+            sender = %sender,
+            bus_name = POLKIT_BUS_NAME,
+            error = %e,
+            "rejecting AuthenticationAgent call: failed to resolve PolicyKit1 owner"
+        );
+        PolkitDbusError::Failed(format!("GetNameOwner failed: {e}"))
+    })?;
     if owner.as_str() != sender.as_str() {
+        tracing::warn!(
+            target: "kylver_services::polkit",
+            sender = %sender,
+            expected_owner = %owner,
+            "rejecting unauthorized AuthenticationAgent caller"
+        );
         return Err(PolkitDbusError::Failed(format!(
             "unauthorized AuthenticationAgent caller {sender} (expected {POLKIT_BUS_NAME} owner {owner})"
         )));
@@ -462,13 +492,22 @@ impl PolkitAgent {
                     prompts: VecDeque::new(),
                 }),
                 next_attempt_id: AtomicU64::new(0),
-                active_cancels: Mutex::new(HashMap::new()),
+                active_sessions: Mutex::new(HashMap::new()),
                 subscribers: Mutex::new(Vec::new()),
                 connection: Mutex::new(None),
                 session_id: Mutex::new(None),
                 rt_handle: Mutex::new(None),
             }),
         }
+    }
+
+    pub fn attach_runtime(&self, rt: &tokio::runtime::Handle) {
+        *self
+            .inner
+            .rt_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(rt.clone());
+        self.inner.start_front_session_if_ready();
     }
 
     #[must_use]
@@ -581,7 +620,11 @@ impl PolkitAgent {
                         status: PolkitPromptStatus::AwaitingInput,
                         prompt_text: Some("Passphrase".to_owned()),
                         echo_on: false,
+                        info_message: None,
+                        error_message: None,
+                        session_active: false,
                     },
+                    attempt_id: 0,
                     reply_tx: None,
                 });
                 true
@@ -594,29 +637,46 @@ impl PolkitAgent {
     }
 
     pub fn select_identity(&self, cookie: &str, username: &str) -> bool {
-        let updated = {
+        let (found, changed, is_front_polkit) = {
             let mut st = self
                 .inner
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = st.prompts.iter_mut().find(|e| e.prompt.cookie == cookie)
-                && entry
-                    .prompt
-                    .identities
-                    .iter()
-                    .any(|id| id.username == username)
+            let Some(pos) = st.prompts.iter().position(|e| e.prompt.cookie == cookie) else {
+                return false;
+            };
+            let entry = &mut st.prompts[pos];
+            if !entry
+                .prompt
+                .identities
+                .iter()
+                .any(|id| id.username == username)
             {
-                entry.prompt.selected_identity = username.to_owned();
-                true
+                return false;
+            }
+            if entry.prompt.selected_identity == username {
+                (true, false, false)
             } else {
-                false
+                entry.prompt.selected_identity = username.to_owned();
+                entry.prompt.prompt_text = None;
+                entry.prompt.echo_on = false;
+                entry.prompt.info_message = None;
+                entry.prompt.error_message = None;
+                entry.prompt.status = PolkitPromptStatus::AwaitingInput;
+                entry.prompt.session_active = false;
+                let is_front = pos == 0 && matches!(entry.prompt.kind, PolkitPromptKind::Polkit);
+                (true, true, is_front)
             }
         };
-        if updated {
+        if changed {
+            self.inner.abort_session(cookie);
+            if is_front_polkit {
+                self.inner.start_front_session_if_ready();
+            }
             self.inner.notify();
         }
-        updated
+        found
     }
 
     pub fn cancel(&self, cookie: &str) -> bool {

@@ -34,6 +34,19 @@ impl RealHostBridge {
                         "ok": true,
                         "outcome": "succeeded",
                     }),
+                    SubmitOutcome::NeedsInput {
+                        prompt_text,
+                        echo_on,
+                        info_message,
+                        error_message,
+                    } => json!({
+                        "ok": false,
+                        "outcome": "needs-input",
+                        "prompt_text": prompt_text,
+                        "echo_on": echo_on,
+                        "info_message": info_message,
+                        "error_message": error_message,
+                    }),
                     SubmitOutcome::Failed(msg) => json!({
                         "ok": false,
                         "outcome": "failed",
@@ -44,6 +57,16 @@ impl RealHostBridge {
                         "outcome": "cancelled",
                     }),
                 })
+            }
+            "retry" => {
+                let cookie = extract_str(&params, &["cookie"])
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.hub.polkit().snapshot().active.map(|p| p.cookie));
+                let started = cookie
+                    .as_deref()
+                    .is_some_and(|c| self.hub.polkit().restart_session(c));
+                Ok(Value::Bool(started))
             }
             "cancel" => {
                 let cookie = extract_str(&params, &["cookie"])

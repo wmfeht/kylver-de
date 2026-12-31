@@ -59,6 +59,7 @@ impl PolkitMockState {
                 "queue": self.queue.iter().cloned().collect::<Vec<_>>(),
             }),
             "select_identity" => Value::Bool(self.select_identity(params)),
+            "retry" => Value::Bool(true),
             "cancel" => Value::Bool(self.cancel(params)),
             "submit" | "respond" => self.submit(),
             "unlock_drive" => self.unlock_drive(params),
@@ -602,4 +603,153 @@ fn polkit_identity_cycling_details_disclosure_queued_advance_and_zero_idle_work(
         )),
         "expected CloseModal(apply) when final queued prompt succeeds"
     );
+}
+
+#[test]
+fn polkit_multistep_echo_on_promptless_retry_and_clamshell_warning() {
+    let bridge = Arc::new(PolkitMockBridge::default());
+    bridge.push_prompt(json!({
+        "cookie": "cookie-pam",
+        "kind": { "kind": "polkit" },
+        "action_id": "org.freedesktop.policykit.exec",
+        "message": "Authenticate with fingerprint or OTP",
+        "icon_name": "security-high",
+        "identities": [
+            { "kind": "unix-user", "uid": 1000, "username": "alice" },
+            { "kind": "unix-user", "uid": 0, "username": "root" }
+        ],
+        "selected_identity": "alice",
+        "status": { "state": "authenticating" },
+        "echo_on": false,
+        "info_message": "Place your right index finger on the reader",
+        "session_active": true,
+    }));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let open_ctx = ModalCtx {
+        lid_closed: true,
+        ..default_modal_ctx(false)
+    };
+    let _ = mgr
+        .on_modal_open("kylver.polkit", json!({}), &open_ctx)
+        .expect("open fprint");
+
+    // Prompt-less fingerprint wait hides password input, shows info + clamshell notice,
+    // and keeps identity switching active.
+    let closed_tree = mgr
+        .render_modal("kylver.polkit", &open_ctx)
+        .expect("render clamshell");
+    assert!(find_node_by_key(&closed_tree, "polkit-info-banner").is_some());
+    assert!(find_node_by_key(&closed_tree, "polkit-clamshell-banner").is_some());
+    assert!(find_node_by_key(&closed_tree, "polkit-password-field").is_none());
+    assert!(find_node_by_key(&closed_tree, "polkit-submit-btn").is_none());
+    let mut closed_texts = Vec::new();
+    collect_all_strings(&closed_tree, &mut closed_texts);
+    assert!(
+        closed_texts
+            .iter()
+            .any(|t| t.contains("Laptop lid is closed")),
+        "{closed_texts:?}"
+    );
+
+    // Lid open suppresses clamshell warning.
+    let lid_open_tree = mgr
+        .render_modal("kylver.polkit", &default_modal_ctx(false))
+        .expect("render lid open");
+    assert!(find_node_by_key(&lid_open_tree, "polkit-info-banner").is_some());
+    assert!(find_node_by_key(&lid_open_tree, "polkit-clamshell-banner").is_none());
+
+    // Identity switch works even while waiting passively for fingerprint.
+    assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "Tab" })));
+    let after_tab = mgr
+        .on_ipc("kylver.polkit", "state", Vec::new())
+        .expect("state after tab");
+    assert_eq!(after_tab["selected_identity"], json!("root"));
+
+    // Prompt-less timeout shows Try again button which calls shell.polkit.retry.
+    mgr.deliver_event(
+        "polkit.changed",
+        json!({
+            "cookie": "cookie-pam",
+            "kind": { "kind": "polkit" },
+            "action_id": "org.freedesktop.policykit.exec",
+            "message": "Authenticate with fingerprint or OTP",
+            "identities": [
+                { "kind": "unix-user", "uid": 1000, "username": "alice" },
+                { "kind": "unix-user", "uid": 0, "username": "root" }
+            ],
+            "selected_identity": "root",
+            "status": { "state": "error", "message": "Verification timed out" },
+            "echo_on": false,
+            "info_message": "Place your right index finger on the reader",
+            "session_active": false,
+        }),
+    );
+    let retry_tree = mgr
+        .render_modal("kylver.polkit", &default_modal_ctx(false))
+        .expect("render retry");
+    assert!(find_node_by_key(&retry_tree, "polkit-retry-btn").is_some());
+    mgr.on_action("kylver.polkit", "retry", Value::Null)
+        .expect("retry action");
+    assert!(
+        bridge
+            .lock_state()
+            .calls
+            .iter()
+            .any(|(d, m, p)| { *d == ServiceDomain::Polkit && m == "retry" && p == "cookie-pam" })
+    );
+
+    // Transition to password prompt -> needs-input echo-on OTP prompt renders visible text.
+    mgr.deliver_event(
+        "polkit.changed",
+        json!({
+            "cookie": "cookie-pam",
+            "kind": { "kind": "polkit" },
+            "action_id": "org.freedesktop.policykit.exec",
+            "message": "Authenticate with fingerprint or OTP",
+            "identities": [{ "kind": "unix-user", "uid": 0, "username": "root" }],
+            "selected_identity": "root",
+            "status": { "state": "awaiting-input" },
+            "prompt_text": "Password:",
+            "echo_on": false,
+            "session_active": true,
+        }),
+    );
+    bridge.push_submit_outcome(json!({
+        "ok": false,
+        "outcome": "needs-input",
+        "prompt_text": "Verification code:",
+        "echo_on": true,
+        "info_message": "Enter OTP",
+        "error_message": "Check authenticator app",
+    }));
+    assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "p", "text": "p" })));
+    assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "Enter" })));
+    let st_otp = mgr
+        .on_ipc("kylver.polkit", "state", Vec::new())
+        .expect("state otp");
+    assert_eq!(st_otp["echo_on"], json!(true));
+    assert_eq!(st_otp["password_len"], json!(0));
+    assert_eq!(st_otp["info_message"], json!("Enter OTP"));
+    assert_eq!(st_otp["error_text"], json!("Check authenticator app"));
+
+    for ch in "123456".chars() {
+        assert!(mgr.on_modal_key(
+            "kylver.polkit",
+            json!({ "key": "1", "text": ch.to_string() })
+        ));
+    }
+    let otp_tree = mgr
+        .render_modal("kylver.polkit", &default_modal_ctx(false))
+        .expect("render otp");
+    let mut otp_texts = Vec::new();
+    collect_all_strings(&otp_tree, &mut otp_texts);
+    assert!(
+        otp_texts.contains(&"Verification code".to_owned()),
+        "{otp_texts:?}"
+    );
+    assert!(otp_texts.contains(&"123456".to_owned()), "{otp_texts:?}");
+    let ipc_otp = mgr
+        .on_ipc("kylver.polkit", "state", Vec::new())
+        .expect("ipc otp");
+    assert!(!ipc_otp.to_string().contains("123456"));
 }

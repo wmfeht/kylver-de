@@ -63,6 +63,7 @@ fn build_modal_ctx(size: (f32, f32), scale: f32, is_light: bool) -> ModalCtx {
         xkb_layout: "US".to_owned(),
         open_generation: 1,
         args: json!({}),
+        ..ModalCtx::default()
     }
 }
 

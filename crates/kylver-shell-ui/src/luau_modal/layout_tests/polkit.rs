@@ -280,3 +280,69 @@ fn reopening_empty_prompt_clears_drive_details_and_passphrase_hint() {
     );
     assert_layout(&h, "Authenticate");
 }
+
+#[test]
+fn promptless_fingerprint_and_clamshell_banner_fit_card() {
+    for size in [(1440.0, 900.0), (400.0, 800.0)] {
+        for scale in [1.0, 2.0] {
+            let mut mgr = ExtensionManager::with_dirs(
+                Arc::new(NoopHostBridge),
+                Some(bundled_extensions_dir()),
+                None,
+            );
+            assert!(mgr.discover_and_load().is_empty());
+            let dispatcher = ShellDispatcher::noop();
+            let surface = LuauModalSurface::new(
+                Arc::new(Mutex::new(mgr)),
+                ActiveModalState::new(),
+                dispatcher.clone(),
+            );
+            let mut snapshot = ServiceHub::offline().snapshot();
+            snapshot.theme.tokens.motion.animations_enabled = false;
+            snapshot.power.lid_closed = true;
+            let ctx = SurfaceContext::new(
+                LUAU_MODAL_SURFACE_ID,
+                Arc::new(snapshot),
+                None,
+                size,
+                scale,
+                true,
+            );
+            let args = json!({
+                "cookie": "fp-layout",
+                "identities": ["alice", "root"],
+                "action_id": "org.freedesktop.policykit.exec",
+                "message": "Authenticate with fingerprint",
+                "status": { "state": "authenticating" },
+                "info_message": "Place your right index finger on the reader",
+                "session_active": true,
+            });
+            let mut h = ModalLayoutHarness::new(surface, ctx, dispatcher);
+            h.open_modal(&["kylver.polkit".to_owned(), args.to_string()]);
+            h.settle_and_step();
+
+            let elements = h.runtime.runtime().elements();
+            let [left, top, width, height] = h.element_rect(CARD);
+            for key in ["info-banner", "clamshell-banner", "cancel-btn"] {
+                let [x, y, w, bh] = rect(&h, key);
+                assert!(
+                    x >= left - 0.5
+                        && x + w <= left + width + 0.5
+                        && y >= top - 0.5
+                        && y + bh <= top + height + 0.5,
+                    "{key} outside card at {size:?} scale {scale}"
+                );
+            }
+            for el in elements.iter().filter(|el| {
+                el.text.is_some() && el.key.as_deref().is_some_and(|k| k.starts_with(PREFIX))
+            }) {
+                assert!(!el.text_cut, "{:?} clipped", el.text);
+            }
+            assert!(
+                texts_in(&h, "clamshell-banner")
+                    .iter()
+                    .any(|t| t.contains("Laptop lid is closed"))
+            );
+        }
+    }
+}

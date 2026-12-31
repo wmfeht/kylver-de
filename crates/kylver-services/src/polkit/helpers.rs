@@ -7,7 +7,7 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroize;
 
 use super::{PolkitHelperConfig, ServiceError, validate_block_device_path};
@@ -25,6 +25,15 @@ pub enum HelperLine {
     Unknown(String),
 }
 
+fn strip_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(keyword)?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
 #[must_use]
 pub fn parse_helper_line(line: &str) -> HelperLine {
     let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -34,17 +43,17 @@ pub fn parse_helper_line(line: &str) -> HelperLine {
     if trimmed == "FAILURE" {
         return HelperLine::Failure;
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_PROMPT_ECHO_OFF") {
-        return HelperLine::PamPromptEchoOff(rest.trim().to_owned());
+    if let Some(rest) = strip_keyword(trimmed, "PAM_PROMPT_ECHO_OFF") {
+        return HelperLine::PamPromptEchoOff(rest.to_owned());
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_PROMPT_ECHO_ON") {
-        return HelperLine::PamPromptEchoOn(rest.trim().to_owned());
+    if let Some(rest) = strip_keyword(trimmed, "PAM_PROMPT_ECHO_ON") {
+        return HelperLine::PamPromptEchoOn(rest.to_owned());
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_ERROR_MSG") {
-        return HelperLine::PamErrorMsg(rest.trim().to_owned());
+    if let Some(rest) = strip_keyword(trimmed, "PAM_ERROR_MSG") {
+        return HelperLine::PamErrorMsg(rest.to_owned());
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_TEXT_INFO") {
-        return HelperLine::PamTextInfo(rest.trim().to_owned());
+    if let Some(rest) = strip_keyword(trimmed, "PAM_TEXT_INFO") {
+        return HelperLine::PamTextInfo(rest.to_owned());
     }
     HelperLine::Unknown(trimmed.to_owned())
 }
@@ -52,8 +61,56 @@ pub fn parse_helper_line(line: &str) -> HelperLine {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SubmitOutcome {
     Succeeded,
+    NeedsInput {
+        prompt_text: String,
+        echo_on: bool,
+        info_message: Option<String>,
+        error_message: Option<String>,
+    },
     Failed(String),
     Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SessionUpdate {
+    Prompt { prompt_text: String, echo_on: bool },
+    Info(String),
+    Error(String),
+    Submitting,
+}
+
+pub(super) struct SessionResponse {
+    pub(super) secret: SecretBytes,
+    pub(super) reply_tx: oneshot::Sender<Result<SubmitOutcome, ServiceError>>,
+}
+
+pub(super) struct SessionResult {
+    pub(super) outcome: Result<SubmitOutcome, ServiceError>,
+    pub(super) waiters: Vec<oneshot::Sender<Result<SubmitOutcome, ServiceError>>>,
+}
+
+impl SessionResult {
+    pub(super) fn resolve_waiters(self, final_outcome: Result<SubmitOutcome, ServiceError>) {
+        for tx in self.waiters {
+            let reply = match &final_outcome {
+                Ok(out) => Ok(out.clone()),
+                Err(err) => Err(clone_service_error(err)),
+            };
+            let _ = tx.send(reply);
+        }
+    }
+}
+
+fn clone_service_error(err: &ServiceError) -> ServiceError {
+    match err {
+        ServiceError::Io(io_err) => {
+            ServiceError::Io(std::io::Error::new(io_err.kind(), io_err.to_string()))
+        }
+        ServiceError::Dbus(msg) => ServiceError::Dbus(msg.clone()),
+        ServiceError::InvalidArgs(msg) => ServiceError::InvalidArgs(msg.clone()),
+        ServiceError::PermissionDenied(msg) => ServiceError::PermissionDenied(msg.clone()),
+        other => ServiceError::Dbus(other.to_string()),
+    }
 }
 
 pub struct SecretBytes(Vec<u8>);
@@ -93,9 +150,9 @@ impl Drop for SecretBytes {
     }
 }
 
-pub(super) struct HelperRequest<'a> {
-    pub(super) cookie: &'a str,
-    pub(super) username: &'a str,
+pub(super) struct HelperRequest {
+    pub(super) cookie: String,
+    pub(super) username: String,
 }
 
 async fn write_bytes<W: AsyncWrite + Unpin>(writer: &mut Option<W>, data: &[u8], context: &str) {
@@ -135,20 +192,29 @@ async fn write_socket_header<W: AsyncWrite + Unpin>(
     write_bytes(writer, &header, "polkit helper closed socket after header").await;
 }
 
-async fn answer_prompt<W: AsyncWrite + Unpin>(writer: &mut Option<W>, secret: &mut SecretBytes) {
-    if let Some(mut w) = writer.take() {
-        let mut raw_line = Vec::with_capacity(secret.as_bytes().len() + 1);
-        raw_line.extend_from_slice(secret.as_bytes());
-        raw_line.push(b'\n');
+async fn write_prompt_response<W: AsyncWrite + Unpin>(
+    writer: &mut Option<W>,
+    secret: &mut SecretBytes,
+) {
+    let Some(w) = writer.as_mut() else {
         secret.zeroize_now();
-        let mut pw_line = SecretBytes::from_vec(raw_line);
-        let write_res = w.write_all(pw_line.as_bytes()).await;
-        pw_line.zeroize_now();
-        let flush_res = w.flush().await;
-        drop(w);
-        if let Err(err) = write_res.and(flush_res) {
-            tracing::debug!(target: "kylver_services::polkit", error = %err, "polkit helper closed stdin during password write");
-        }
+        return;
+    };
+    let mut raw_line = Vec::with_capacity(secret.as_bytes().len() + 1);
+    raw_line.extend_from_slice(secret.as_bytes());
+    raw_line.push(b'\n');
+    secret.zeroize_now();
+    let mut pw_line = SecretBytes::from_vec(raw_line);
+    let write_res = w.write_all(pw_line.as_bytes()).await;
+    pw_line.zeroize_now();
+    let flush_res = w.flush().await;
+    if let Err(err) = write_res.and(flush_res) {
+        tracing::debug!(
+            target: "kylver_services::polkit",
+            error = %err,
+            "polkit helper closed stdin during prompt response write"
+        );
+        let _ = writer.take();
     }
 }
 
@@ -186,118 +252,325 @@ fn spawn_bounded_stderr_drain(
     })
 }
 
-async fn converse_with_helper<R, W>(
+enum NextConvEvent {
+    Cancelled,
+    Line(std::io::Result<Option<String>>),
+    Response(SessionResponse),
+}
+
+async fn recv_response_or_pending(
+    rx: &mut mpsc::Receiver<SessionResponse>,
+    open: bool,
+) -> Option<SessionResponse> {
+    if open {
+        rx.recv().await
+    } else {
+        std::future::pending().await
+    }
+}
+
+struct ConversationState {
+    last_info: Option<String>,
+    last_error: Option<String>,
+    pending_reply: Option<oneshot::Sender<Result<SubmitOutcome, ServiceError>>>,
+    queued_response: Option<SessionResponse>,
+    awaiting_prompt: bool,
+    response_open: bool,
+}
+
+impl ConversationState {
+    fn new(initial_response: Option<SessionResponse>) -> Self {
+        Self {
+            last_info: None,
+            last_error: None,
+            pending_reply: None,
+            queued_response: initial_response,
+            awaiting_prompt: false,
+            response_open: true,
+        }
+    }
+
+    fn store_queued_response(&mut self, resp: SessionResponse) {
+        if let Some(mut prev) = self.queued_response.replace(resp) {
+            prev.secret.zeroize_now();
+            let _ = prev.reply_tx.send(Ok(SubmitOutcome::Cancelled));
+        }
+    }
+
+    fn take_waiters(&mut self) -> Vec<oneshot::Sender<Result<SubmitOutcome, ServiceError>>> {
+        let mut waiters = Vec::new();
+        if let Some(tx) = self.pending_reply.take() {
+            waiters.push(tx);
+        }
+        if let Some(mut resp) = self.queued_response.take() {
+            resp.secret.zeroize_now();
+            waiters.push(resp.reply_tx);
+        }
+        waiters
+    }
+
+    fn finish(mut self, outcome: Result<SubmitOutcome, ServiceError>) -> SessionResult {
+        SessionResult {
+            outcome,
+            waiters: self.take_waiters(),
+        }
+    }
+
+    async fn handle_prompt<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut Option<W>,
+        prompt_text: String,
+        echo_on: bool,
+        on_update: &mut impl FnMut(SessionUpdate),
+    ) {
+        if let Some(mut resp) = self.queued_response.take() {
+            self.last_error = None;
+            on_update(SessionUpdate::Submitting);
+            write_prompt_response(writer, &mut resp.secret).await;
+            self.pending_reply = Some(resp.reply_tx);
+            self.awaiting_prompt = false;
+            return;
+        }
+        on_update(SessionUpdate::Prompt {
+            prompt_text: prompt_text.clone(),
+            echo_on,
+        });
+        if let Some(reply_tx) = self.pending_reply.take() {
+            let _ = reply_tx.send(Ok(SubmitOutcome::NeedsInput {
+                prompt_text,
+                echo_on,
+                info_message: self.last_info.clone(),
+                error_message: self.last_error.clone(),
+            }));
+        }
+        self.awaiting_prompt = true;
+    }
+
+    async fn handle_response<W: AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut Option<W>,
+        mut resp: SessionResponse,
+        on_update: &mut impl FnMut(SessionUpdate),
+    ) {
+        if !self.awaiting_prompt {
+            self.store_queued_response(resp);
+            return;
+        }
+        self.last_error = None;
+        on_update(SessionUpdate::Submitting);
+        write_prompt_response(writer, &mut resp.secret).await;
+        self.pending_reply = Some(resp.reply_tx);
+        self.awaiting_prompt = false;
+    }
+
+    fn failure_outcome(&self) -> SubmitOutcome {
+        SubmitOutcome::Failed(
+            self.last_error
+                .clone()
+                .unwrap_or_else(|| "Authentication failed".to_owned()),
+        )
+    }
+}
+
+async fn next_conversation_event<R: AsyncRead + Unpin>(
+    lines: &mut tokio::io::Lines<BufReader<R>>,
+    response_rx: &mut mpsc::Receiver<SessionResponse>,
+    response_open: &mut bool,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Option<NextConvEvent> {
+    tokio::select! {
+        _ = &mut *cancel_rx => Some(NextConvEvent::Cancelled),
+        next = lines.next_line() => Some(NextConvEvent::Line(next)),
+        maybe_resp = recv_response_or_pending(response_rx, *response_open) => {
+            if let Some(resp) = maybe_resp {
+                Some(NextConvEvent::Response(resp))
+            } else {
+                *response_open = false;
+                None
+            }
+        }
+    }
+}
+
+pub(super) async fn converse_with_helper<R, W>(
     reader: R,
     mut writer: Option<W>,
-    mut secret: SecretBytes,
+    initial_response: Option<SessionResponse>,
+    mut response_rx: mpsc::Receiver<SessionResponse>,
     cancel_rx: &mut oneshot::Receiver<()>,
-) -> Result<SubmitOutcome, ServiceError>
+    mut on_update: impl FnMut(SessionUpdate),
+) -> SessionResult
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
     let mut lines = BufReader::new(reader).lines();
-    let mut last_error = None;
+    let mut state = ConversationState::new(initial_response);
     let outcome = loop {
-        let next = tokio::select! {
-            _ = &mut *cancel_rx => {
-                secret.zeroize_now();
-                drop(writer);
-                return Ok(SubmitOutcome::Cancelled);
-            }
-            next = lines.next_line() => next,
+        let Some(event) = next_conversation_event(
+            &mut lines,
+            &mut response_rx,
+            &mut state.response_open,
+            cancel_rx,
+        )
+        .await
+        else {
+            continue;
         };
-        let line = match next {
-            Ok(Some(line)) => line,
-            Ok(None) => {
-                break SubmitOutcome::Failed(
-                    last_error.unwrap_or_else(|| "Authentication failed".to_owned()),
-                );
+        let line = match event {
+            NextConvEvent::Cancelled => break Ok(SubmitOutcome::Cancelled),
+            NextConvEvent::Response(resp) => {
+                state
+                    .handle_response(&mut writer, resp, &mut on_update)
+                    .await;
+                continue;
             }
-            Err(err) => {
-                secret.zeroize_now();
-                drop(writer);
-                return Err(ServiceError::Io(err));
-            }
+            NextConvEvent::Line(Ok(Some(line))) => line,
+            NextConvEvent::Line(Ok(None)) => break Ok(state.failure_outcome()),
+            NextConvEvent::Line(Err(err)) => break Err(ServiceError::Io(err)),
         };
         match parse_helper_line(&line) {
-            HelperLine::PamPromptEchoOff(_) | HelperLine::PamPromptEchoOn(_) => {
-                answer_prompt(&mut writer, &mut secret).await;
+            HelperLine::PamPromptEchoOff(prompt_text) => {
+                state
+                    .handle_prompt(&mut writer, prompt_text, false, &mut on_update)
+                    .await;
             }
-            HelperLine::Success => break SubmitOutcome::Succeeded,
-            HelperLine::Failure => {
-                break SubmitOutcome::Failed(
-                    last_error.unwrap_or_else(|| "Authentication failed".to_owned()),
-                );
+            HelperLine::PamPromptEchoOn(prompt_text) => {
+                state
+                    .handle_prompt(&mut writer, prompt_text, true, &mut on_update)
+                    .await;
             }
+            HelperLine::Success => break Ok(SubmitOutcome::Succeeded),
+            HelperLine::Failure => break Ok(state.failure_outcome()),
             HelperLine::PamErrorMsg(msg) if !msg.is_empty() => {
-                last_error = Some(msg);
+                state.last_error = Some(msg.clone());
+                on_update(SessionUpdate::Error(msg));
+            }
+            HelperLine::PamTextInfo(msg) if !msg.is_empty() => {
+                state.last_info = Some(msg.clone());
+                on_update(SessionUpdate::Info(msg));
             }
             HelperLine::PamTextInfo(_) | HelperLine::PamErrorMsg(_) | HelperLine::Unknown(_) => {}
         }
     };
-    secret.zeroize_now();
     drop(writer);
-    Ok(outcome)
+    response_rx.close();
+    while let Ok(resp) = response_rx.try_recv() {
+        state.store_queued_response(resp);
+    }
+    state.finish(outcome)
 }
 
 async fn run_polkit_helper_socket(
     stream: UnixStream,
-    request: HelperRequest<'_>,
-    secret: SecretBytes,
-    mut cancel_rx: oneshot::Receiver<()>,
-) -> Result<SubmitOutcome, ServiceError> {
+    request: &HelperRequest,
+    initial_response: Option<SessionResponse>,
+    response_rx: mpsc::Receiver<SessionResponse>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    on_update: impl FnMut(SessionUpdate),
+) -> SessionResult {
     let (read_half, write_half) = stream.into_split();
     let mut writer = Some(write_half);
-    write_socket_header(&mut writer, request.username, request.cookie).await;
-    converse_with_helper(read_half, writer, secret, &mut cancel_rx).await
+    write_socket_header(&mut writer, &request.username, &request.cookie).await;
+    converse_with_helper(
+        read_half,
+        writer,
+        initial_response,
+        response_rx,
+        cancel_rx,
+        on_update,
+    )
+    .await
+}
+
+fn cancelled_result(initial_response: Option<SessionResponse>) -> SessionResult {
+    let mut waiters = Vec::new();
+    if let Some(mut resp) = initial_response {
+        resp.secret.zeroize_now();
+        waiters.push(resp.reply_tx);
+    }
+    SessionResult {
+        outcome: Ok(SubmitOutcome::Cancelled),
+        waiters,
+    }
+}
+
+fn error_result(err: ServiceError, initial_response: Option<SessionResponse>) -> SessionResult {
+    let mut waiters = Vec::new();
+    if let Some(mut resp) = initial_response {
+        resp.secret.zeroize_now();
+        waiters.push(resp.reply_tx);
+    }
+    SessionResult {
+        outcome: Err(err),
+        waiters,
+    }
 }
 
 async fn run_polkit_helper_process(
     program: &Path,
-    request: HelperRequest<'_>,
-    secret: SecretBytes,
-    mut cancel_rx: oneshot::Receiver<()>,
-) -> Result<SubmitOutcome, ServiceError> {
-    let mut child = spawn_polkit_helper(program, request.username)?;
+    request: &HelperRequest,
+    initial_response: Option<SessionResponse>,
+    response_rx: mpsc::Receiver<SessionResponse>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    on_update: impl FnMut(SessionUpdate),
+) -> SessionResult {
+    let mut child = match spawn_polkit_helper(program, &request.username) {
+        Ok(child) => child,
+        Err(err) => return error_result(ServiceError::Io(err), initial_response),
+    };
     let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
     let mut stdin = child.stdin.take();
-    write_cookie(&mut stdin, request.cookie).await;
+    write_cookie(&mut stdin, &request.cookie).await;
 
     let Some(stdout) = child.stdout.take() else {
         drop(stdin);
         let _ = child.kill().await;
         stderr_task.abort();
-        return Err(ServiceError::Dbus(
-            "polkit helper missing stdout".to_owned(),
-        ));
+        return error_result(
+            ServiceError::Dbus("polkit helper missing stdout".to_owned()),
+            initial_response,
+        );
     };
 
-    let outcome = match converse_with_helper(stdout, stdin, secret, &mut cancel_rx).await {
-        Ok(SubmitOutcome::Cancelled) => {
-            let _ = child.kill().await;
-            stderr_task.abort();
-            return Ok(SubmitOutcome::Cancelled);
-        }
-        Ok(outcome) => outcome,
-        Err(err) => {
-            let _ = child.kill().await;
-            stderr_task.abort();
-            return Err(err);
-        }
-    };
+    let conv = converse_with_helper(
+        stdout,
+        stdin,
+        initial_response,
+        response_rx,
+        cancel_rx,
+        on_update,
+    )
+    .await;
+    if matches!(conv.outcome, Ok(SubmitOutcome::Cancelled) | Err(_)) {
+        let _ = child.kill().await;
+        stderr_task.abort();
+        return conv;
+    }
 
     let status = tokio::select! {
-        _ = &mut cancel_rx => {
+        _ = &mut *cancel_rx => {
             let _ = child.kill().await;
             stderr_task.abort();
-            return Ok(SubmitOutcome::Cancelled);
+            return SessionResult {
+                outcome: Ok(SubmitOutcome::Cancelled),
+                waiters: conv.waiters,
+            };
         }
-        st = child.wait() => st?,
+        st = child.wait() => match st {
+            Ok(st) => st,
+            Err(err) => {
+                stderr_task.abort();
+                return SessionResult {
+                    outcome: Err(ServiceError::Io(err)),
+                    waiters: conv.waiters,
+                };
+            }
+        },
     };
     let stderr = stderr_task.await.unwrap_or_default();
 
-    if matches!(outcome, SubmitOutcome::Succeeded) && status.success() {
+    let outcome = if matches!(conv.outcome, Ok(SubmitOutcome::Succeeded)) && status.success() {
         Ok(SubmitOutcome::Succeeded)
     } else {
         if !stderr.is_empty() {
@@ -308,32 +581,43 @@ async fn run_polkit_helper_process(
                 "polkit helper binary failed"
             );
         }
-        Ok(match outcome {
-            SubmitOutcome::Failed(msg) => SubmitOutcome::Failed(msg),
-            SubmitOutcome::Succeeded | SubmitOutcome::Cancelled => {
-                SubmitOutcome::Failed("Authentication failed".to_owned())
-            }
+        Ok(match conv.outcome {
+            Ok(SubmitOutcome::Failed(msg)) => SubmitOutcome::Failed(msg),
+            _ => SubmitOutcome::Failed("Authentication failed".to_owned()),
         })
+    };
+    SessionResult {
+        outcome,
+        waiters: conv.waiters,
     }
 }
 
-pub(super) async fn run_polkit_helper(
+pub(super) async fn run_polkit_helper_session(
     helpers: &PolkitHelperConfig,
-    request: HelperRequest<'_>,
-    mut secret: SecretBytes,
+    request: HelperRequest,
+    initial_response: Option<SessionResponse>,
+    response_rx: mpsc::Receiver<SessionResponse>,
     mut cancel_rx: oneshot::Receiver<()>,
-) -> Result<SubmitOutcome, ServiceError> {
+    on_update: impl FnMut(SessionUpdate),
+) -> SessionResult {
     if let Some(socket_path) = helpers.polkit_helper_socket.as_deref() {
         let connect_res = tokio::select! {
             _ = &mut cancel_rx => {
-                secret.zeroize_now();
-                return Ok(SubmitOutcome::Cancelled);
+                return cancelled_result(initial_response);
             }
             res = UnixStream::connect(socket_path) => res,
         };
         match connect_res {
             Ok(stream) => {
-                return run_polkit_helper_socket(stream, request, secret, cancel_rx).await;
+                return run_polkit_helper_socket(
+                    stream,
+                    &request,
+                    initial_response,
+                    response_rx,
+                    &mut cancel_rx,
+                    on_update,
+                )
+                .await;
             }
             Err(err) => {
                 tracing::debug!(
@@ -345,7 +629,15 @@ pub(super) async fn run_polkit_helper(
             }
         }
     }
-    run_polkit_helper_process(&helpers.polkit_helper_program, request, secret, cancel_rx).await
+    run_polkit_helper_process(
+        &helpers.polkit_helper_program,
+        &request,
+        initial_response,
+        response_rx,
+        &mut cancel_rx,
+        on_update,
+    )
+    .await
 }
 
 pub(super) async fn run_udisks_unlock(

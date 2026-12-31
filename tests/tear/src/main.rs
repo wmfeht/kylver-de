@@ -18,6 +18,7 @@ mod notification_store;
 mod notifications_rules_markup;
 mod pipewire_audio_routing;
 mod polkit_pam_picker;
+mod polkit_pam_session;
 mod protocol_ipc;
 mod services_stateful_misc;
 mod shm_ring;
@@ -49,6 +50,7 @@ fn main() {
         Box::new(luau_workflows::LuauWorkflowsTest),
         Box::new(pipewire_audio_routing::PipeWireAudioRoutingTest),
         Box::new(polkit_pam_picker::PolkitPamPickerTest),
+        Box::new(polkit_pam_session::PolkitPamSessionTest),
         Box::new(external_sync_hardware::ExternalSyncHardwareTest),
         Box::new(broker_automation::BrokerAutomationTest),
     ];

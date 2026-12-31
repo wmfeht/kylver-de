@@ -683,6 +683,7 @@ export type ModalCtx = {
 	is_light: boolean,
 	emoji_font: boolean?,
 	caps_lock: boolean?,
+	lid_closed: boolean?,
 	xkb_layout: string?,
 	open_generation: number,
 	args: JsonValue,
@@ -1659,6 +1660,7 @@ export type PowerSnapshot = {
 	charge_limit_enabled: boolean?,
 	charge_limit_percent: number?,
 	top_up_active: boolean?,
+	lid_closed: boolean?,
 }
 
 export type PowerCapabilities = {
@@ -1884,6 +1886,9 @@ export type PolkitPrompt = {
 	status: PolkitPromptStatus,
 	prompt_text: string?,
 	echo_on: boolean,
+	info_message: string?,
+	error_message: string?,
+	session_active: boolean?,
 }
 
 export type PolkitSnapshot = {
@@ -1894,8 +1899,12 @@ export type PolkitSnapshot = {
 
 export type PolkitSubmitOutcome = {
 	ok: boolean,
-	outcome: "succeeded" | "failed" | "cancelled" | string,
+	outcome: "succeeded" | "needs-input" | "failed" | "cancelled" | string,
 	error: string?,
+	prompt_text: string?,
+	echo_on: boolean?,
+	info_message: string?,
+	error_message: string?,
 }
 
 export type ShellPolkitModule = {
@@ -1915,6 +1924,7 @@ export type ShellPolkitModule = {
 		usernameOrPassword: string?,
 		password: string?
 	) -> PolkitSubmitOutcome,
+	retry: (cookie: string?) -> boolean,
 	cancel: (cookie: string?) -> boolean,
 	select_identity: (cookieOrUsername: string, username: string?) -> boolean,
 	unlock_drive: (device: string, label: string?) -> string,

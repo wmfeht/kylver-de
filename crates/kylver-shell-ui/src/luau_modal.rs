@@ -44,6 +44,7 @@ struct CachedModalContext {
     reduce_motion: bool,
     is_light: bool,
     caps_lock: bool,
+    lid_closed: bool,
     xkb_layout: String,
     focused_window_id: Option<u64>,
 }
@@ -61,6 +62,7 @@ impl Default for CachedModalContext {
             reduce_motion: false,
             is_light: false,
             caps_lock: false,
+            lid_closed: false,
             xkb_layout: "US".to_owned(),
             focused_window_id: None,
         }
@@ -249,6 +251,7 @@ impl LuauModalSurface {
         cached.reduce_motion = !look.animations;
         cached.is_light = ctx.snapshot.theme.tokens.is_light;
         cached.caps_lock = ctx.snapshot.compositor.raw().keyboard_locks.caps_lock;
+        cached.lid_closed = ctx.snapshot.power.lid_closed;
         cached.xkb_layout = modal_xkb_layout(&ctx.snapshot);
         cached.focused_window_id = ctx.snapshot.compositor.raw().focused_window_id;
     }
@@ -560,6 +563,7 @@ impl ShellComponent for LuauModalSurface {
             is_light: ctx.snapshot.theme.tokens.is_light,
             emoji_font: kylver_kit::fonts::has_emoji_font(),
             caps_lock: ctx.snapshot.compositor.raw().keyboard_locks.caps_lock,
+            lid_closed: ctx.snapshot.power.lid_closed,
             xkb_layout: modal_xkb_layout(&ctx.snapshot),
             args: modal.args.clone(),
             open_generation: self.open_generation,

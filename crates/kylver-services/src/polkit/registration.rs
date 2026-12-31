@@ -97,6 +97,7 @@ impl PolkitAgent {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             st.registered = true;
         }
+        self.inner.start_front_session_if_ready();
         self.inner.notify();
     }
 

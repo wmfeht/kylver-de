@@ -115,16 +115,23 @@ impl PowerService {
 
     async fn refresh_from_dbus(&self, conn: &Connection) {
         let mut available = false;
-        let on_battery =
+        let (on_battery, lid_closed) =
             match Proxy::new(conn, UPOWER_BUS_NAME, UPOWER_OBJECT_PATH, UPOWER_INTERFACE).await {
-                Ok(up) => match up.get_property::<bool>("OnBattery").await {
-                    Ok(v) => {
-                        available = true;
-                        v
-                    }
-                    Err(_) => false,
-                },
-                Err(_) => false,
+                Ok(up) => {
+                    let on_bat = match up.get_property::<bool>("OnBattery").await {
+                        Ok(v) => {
+                            available = true;
+                            v
+                        }
+                        Err(_) => false,
+                    };
+                    let lid = up
+                        .get_property::<bool>("LidIsClosed")
+                        .await
+                        .unwrap_or(false);
+                    (on_bat, lid)
+                }
+                Err(_) => (false, false),
             };
 
         let battery_opt = fetch_display_device(conn).await;
@@ -166,6 +173,7 @@ impl PowerService {
             battery,
             power_profiles,
             usage_24h,
+            lid_closed,
             ..PowerSnapshot::default()
         };
 
