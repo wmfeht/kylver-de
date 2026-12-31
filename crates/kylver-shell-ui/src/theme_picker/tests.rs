@@ -352,3 +352,28 @@ fn overlay_apply_dispatches_sync_compositor_theme_not_apply_preset() {
     );
     hub.stop();
 }
+
+#[test]
+fn filter_pill_meets_contrast_across_all_bundled_presets() {
+    for name in kylver_tokens::bundled_preset_names() {
+        let tokens = kylver_tokens::preset_by_name(name)
+            .unwrap_or_else(|| panic!("bundled preset `{name}` must load"));
+        let look = kylver_kit::look::KylverLook::from_tokens(&tokens);
+        let pill_bg = crate::composite_srgb_over(look.bg_raised, look.bg_base);
+        let text_ratio = crate::linear_contrast_ratio(look.text_strong, pill_bg);
+        let icon_ratio = crate::linear_contrast_ratio(look.text_base, pill_bg);
+        let caret_ratio = crate::linear_contrast_ratio(look.kit.c.border_focus, pill_bg);
+        assert!(
+            text_ratio >= 4.5,
+            "preset `{name}` filter pill text contrast {text_ratio:.2}:1 < 4.5:1"
+        );
+        assert!(
+            icon_ratio >= 4.5,
+            "preset `{name}` filter pill icon contrast {icon_ratio:.2}:1 < 4.5:1"
+        );
+        assert!(
+            caret_ratio >= 3.0,
+            "preset `{name}` filter pill caret contrast {caret_ratio:.2}:1 < 3.0:1"
+        );
+    }
+}

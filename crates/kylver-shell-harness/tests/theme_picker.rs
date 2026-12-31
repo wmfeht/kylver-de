@@ -33,7 +33,6 @@ const SQUARE_FIRACODE: FontSpec = FontSpec {
 #[derive(Clone, Copy, Debug)]
 enum Part {
     FilterPill,
-    FilterPlaceholder,
     FilterText,
     FilterClear,
     NavPrev,
@@ -51,7 +50,6 @@ impl Part {
     const fn suffix(self) -> &'static str {
         match self {
             Self::FilterPill => "filter-pill",
-            Self::FilterPlaceholder => "filter-placeholder",
             Self::FilterText => "filter-text",
             Self::FilterClear => "filter-clear",
             Self::NavPrev => "nav-prev",
@@ -177,17 +175,148 @@ fn assert_contained(outer: [f32; 4], inner: [f32; 4], part: Part) {
     );
 }
 
-fn assert_initial_layout(els: &[ElementInfo], frame: [f32; 4], spec: FontSpec) {
-    assert_eq!(
-        text_under(els, Part::FilterPlaceholder),
-        "Type to search themes"
+fn assert_filter_absent(els: &[ElementInfo], context: &str) {
+    assert!(
+        !has_el(els, Part::FilterPill),
+        "{context}: filter pill must stay hidden when query is empty"
     );
-    assert!(!has_el(els, Part::FilterClear));
+    assert!(
+        !has_el(els, Part::FilterClear),
+        "{context}: filter clear button must stay hidden when query is empty"
+    );
+    assert!(
+        !has_el(els, Part::FilterText),
+        "{context}: filter text must stay hidden when query is empty"
+    );
+    assert!(
+        !els.iter()
+            .any(|el| !el.exiting && el.text.as_deref() == Some("Type to search themes")),
+        "{context}: legacy placeholder text must not be rendered"
+    );
+}
+
+fn assert_pill_compact_above_stage(els: &[ElementInfo], frame: [f32; 4], context: &str) {
+    let pill = find_el(els, Part::FilterPill).rect;
+    let stage = find_el(els, Part::Stage).rect;
+    assert_contained(frame, pill, Part::FilterPill);
+    assert!(
+        pill[2] < frame[2] * 0.5,
+        "{context}: filter pill should stay compact, not full-width: pill={pill:?} frame={frame:?}"
+    );
+    let pill_cx = pill[0] + pill[2] * 0.5;
+    let frame_cx = frame[0] + frame[2] * 0.5;
+    assert!(
+        (pill_cx - frame_cx).abs() <= 2.0,
+        "{context}: filter pill horizontally off-center: pill_cx={pill_cx} frame_cx={frame_cx}"
+    );
+    assert!(
+        pill[1] + pill[3] <= stage[1] + 0.5,
+        "{context}: filter pill overlaps stage: pill={pill:?} stage={stage:?}"
+    );
+}
+
+fn find_instance_at(
+    instances: &[rune::render::Instance],
+    rect: [f32; 4],
+) -> &rune::render::Instance {
+    // Independent edge rounding during pixel snapping can shift width or height by up to 1px.
+    instances
+        .iter()
+        .find(|inst| {
+            inst.params[1] == 0.0
+                && (inst.rect[0] - rect[0]).abs() <= 1.05
+                && (inst.rect[1] - rect[1]).abs() <= 1.05
+                && (inst.rect[2] - rect[2]).abs() <= 1.05
+                && (inst.rect[3] - rect[3]).abs() <= 1.05
+        })
+        .unwrap_or_else(|| panic!("missing solid rendered instance for rect {rect:?}"))
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn approx_color(actual: [f32; 4], expected: rune::Color) -> bool {
+    let a = expected.a;
+    let exp = [
+        linear_to_srgb(expected.r) * a,
+        linear_to_srgb(expected.g) * a,
+        linear_to_srgb(expected.b) * a,
+        a,
+    ];
+    actual
+        .iter()
+        .zip(exp.iter())
+        .all(|(x, y)| (x - y).abs() <= 0.02)
+}
+
+fn assert_pill_radii(h: &mut HeadlessHarness, tag: &str) {
+    let els = h.elements();
+    let pill_rect = find_el(&els, Part::FilterPill).rect;
+    let clear_rect = find_el(&els, Part::FilterClear).rect;
+    let tokens = h.hub().snapshot().theme.tokens;
+    let look = kylver_kit::look::KylverLook::from_tokens(&tokens);
+    let pill_inst = find_instance_at(h.instances(), pill_rect);
+    let pill_radii = pill_inst.radii;
+    let pill_border_w = pill_inst.params[0];
+    let pill_border = pill_inst.border;
+    if look.roundness <= 0.0 {
+        assert_eq!(
+            pill_radii, [0.0; 4],
+            "{tag}: square mode pill must have 0px corners"
+        );
+    } else {
+        assert!(
+            pill_radii.iter().all(|&r| r > 0.0),
+            "{tag}: rounded mode pill must have positive corners: {pill_radii:?}"
+        );
+    }
+    assert!(
+        (pill_border_w - 1.0).abs() <= 0.05,
+        "{tag}: filter pill must use quiet 1px border, got {pill_border_w}"
+    );
+    assert!(
+        approx_color(pill_border, look.border_base),
+        "{tag}: filter pill border {pill_border:?} must match neutral border_base {:?}",
+        look.border_base
+    );
+    assert!(
+        !approx_color(pill_border, look.kit.c.border_focus),
+        "{tag}: filter pill border must not use focus accent"
+    );
+
+    h.pointer_move(
+        clear_rect[0] + clear_rect[2] * 0.5,
+        clear_rect[1] + clear_rect[3] * 0.5,
+    );
+    h.settle();
+    let clear_inst = find_instance_at(h.instances(), clear_rect);
+    if look.roundness <= 0.0 {
+        assert_eq!(
+            clear_inst.radii, [0.0; 4],
+            "{tag}: square mode clear button must have 0px corners"
+        );
+    } else {
+        assert!(
+            clear_inst.radii[0] <= pill_radii[0],
+            "{tag}: clear radius {:?} must not exceed pill radius {pill_radii:?}",
+            clear_inst.radii,
+        );
+    }
+    h.pointer_move(0.0, 0.0);
+    h.settle();
+}
+
+fn assert_initial_layout(els: &[ElementInfo], frame: [f32; 4], spec: FontSpec) {
+    assert_filter_absent(els, spec.tag);
     assert_eq!(text_under(els, Part::CountLabel), "1 of 9");
     assert_eq!(text_under(els, Part::HintEscape), "EscCancel");
     assert_eq!(dot_count(els), 9, "{}: expected 9 dots", spec.tag);
     for part in [
-        Part::FilterPill,
         Part::NavPrev,
         Part::NavNext,
         Part::Stage,
@@ -236,9 +365,13 @@ fn verify_spec(spec: FontSpec) {
     );
 
     type_query(&mut h, "dark");
+    h.settle();
     let filtered = h.elements();
+    let filtered_frame = h.element_rect(FRAME).expect("filtered modal frame rect");
     assert_eq!(text_under(&filtered, Part::FilterText), "dark");
     assert!(has_el(&filtered, Part::FilterClear));
+    assert_pill_compact_above_stage(&filtered, filtered_frame, spec.tag);
+    assert_pill_radii(&mut h, spec.tag);
     assert_eq!(text_under(&filtered, Part::CountLabel), "1 of 2");
     assert_eq!(text_under(&filtered, Part::HintEscape), "EscClear search");
     assert_eq!(dot_count(&filtered), 2, "{}: expected 2 dots", spec.tag);
@@ -246,8 +379,35 @@ fn verify_spec(spec: FontSpec) {
     assert_no_default_focus_ring(&dark_img);
     snap_if_requested(&dark_img, &format!("{}-dark.png", spec.tag));
 
+    h.press_key(Key::Backspace);
+    assert_eq!(text_under(&h.elements(), Part::FilterText), "dar");
+    for _ in 0..3 {
+        h.press_key(Key::Backspace);
+    }
+    let backspaced_empty = h.elements();
+    assert_filter_absent(&backspaced_empty, &format!("{}-backspace", spec.tag));
+    assert_eq!(text_under(&backspaced_empty, Part::HintEscape), "EscCancel");
+    assert!(
+        h.element_rect(FRAME).is_some(),
+        "{}: Backspace to empty must keep modal open",
+        spec.tag
+    );
+
+    type_query(&mut h, "dark");
+    assert!(has_el(&h.elements(), Part::FilterPill));
+    click_part(&mut h, Part::FilterClear);
+    let after_clear_click = h.elements();
+    assert_filter_absent(&after_clear_click, &format!("{}-clear-click", spec.tag));
+    assert_eq!(
+        text_under(&after_clear_click, Part::HintEscape),
+        "EscCancel"
+    );
+
+    type_query(&mut h, "dark");
+    assert!(has_el(&h.elements(), Part::FilterPill));
     h.press_key(Key::Escape);
     let cleared = h.elements();
+    assert_filter_absent(&cleared, &format!("{}-esc", spec.tag));
     assert_eq!(text_under(&cleared, Part::CountLabel), "4 of 9");
     assert_eq!(text_under(&cleared, Part::HintEscape), "EscCancel");
     assert!(
@@ -274,7 +434,13 @@ fn rounded_inter_and_square_firacode_discoverable_search_and_navigation() {
 fn zero_match_and_narrow_scaled_layout_stay_clean() {
     let mut h = picker_harness((1440.0, 900.0), ROUNDED_INTER);
     type_query(&mut h, "zzzz");
+    h.settle();
     let els = h.elements();
+    let frame = h.element_rect(FRAME).expect("zero-match frame");
+    assert_eq!(text_under(&els, Part::FilterText), "zzzz");
+    assert_pill_compact_above_stage(&els, frame, "zero-match");
+    // Default everfjord preset uses 0% roundness, verifying square corners on both pill and clear button.
+    assert_pill_radii(&mut h, "zero-match-square");
     assert_eq!(text_under(&els, Part::CountLabel), "0 of 0");
     assert_eq!(text_under(&els, Part::EmptyLabel), "No matching themes");
     assert!(has_el(&els, Part::EmptyClear));
@@ -287,7 +453,9 @@ fn zero_match_and_narrow_scaled_layout_stay_clean() {
         "Enter on zero matches must not close modal"
     );
     click_part(&mut h, Part::EmptyClear);
-    assert_eq!(text_under(&h.elements(), Part::CountLabel), "1 of 9");
+    let cleared = h.elements();
+    assert_filter_absent(&cleared, "empty-clear");
+    assert_eq!(text_under(&cleared, Part::CountLabel), "1 of 9");
 
     let mut narrow = picker_harness((640.0, 640.0), ROUNDED_INTER);
     narrow
@@ -301,10 +469,9 @@ fn zero_match_and_narrow_scaled_layout_stay_clean() {
         frame[2] <= 640.0 && frame[3] <= 640.0,
         "overflow: {frame:?}"
     );
-    let search = find_el(&n_els, Part::FilterPill).rect;
+    assert_filter_absent(&n_els, "narrow-empty");
     let dots = find_el(&n_els, Part::DotRail).rect;
     let footer = find_el(&n_els, Part::FooterHints).rect;
-    assert_contained(frame, search, Part::FilterPill);
     assert_contained(frame, dots, Part::DotRail);
     assert_contained(frame, footer, Part::FooterHints);
     assert!(
@@ -312,4 +479,27 @@ fn zero_match_and_narrow_scaled_layout_stay_clean() {
         "dots overlap footer: {dots:?} vs {footer:?}"
     );
     snap_if_requested(&render_image(&narrow), "narrow-scaled.png");
+
+    type_query(
+        &mut narrow,
+        "dark-extra-long-filter-query-for-narrow-viewport",
+    );
+    narrow.settle();
+    let nf_els = narrow.elements();
+    let nf_frame = narrow.element_rect(FRAME).expect("narrow filtered frame");
+    let pill = find_el(&nf_els, Part::FilterPill).rect;
+    let nf_stage = find_el(&nf_els, Part::Stage).rect;
+    let nf_dots = find_el(&nf_els, Part::DotRail).rect;
+    let nf_footer = find_el(&nf_els, Part::FooterHints).rect;
+    assert_contained(nf_frame, pill, Part::FilterPill);
+    assert_contained(nf_frame, nf_dots, Part::DotRail);
+    assert_contained(nf_frame, nf_footer, Part::FooterHints);
+    assert!(
+        pill[1] + pill[3] <= nf_stage[1] + 0.5,
+        "narrow filter pill overlaps stage: {pill:?} vs {nf_stage:?}"
+    );
+    assert!(
+        nf_dots[1] + nf_dots[3] <= nf_footer[1],
+        "narrow filtered dots overlap footer: {nf_dots:?} vs {nf_footer:?}"
+    );
 }
