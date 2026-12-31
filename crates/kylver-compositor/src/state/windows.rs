@@ -450,8 +450,8 @@ impl KylverState {
             was_focused_before_restore: false,
         };
         let should_focus = self.initial_wayland_should_focus(is_modal, &focus_check);
-        let placement_decision =
-            self.resolve_surface_placement(&surface, target_key.output, is_modal);
+        let (placement_decision, placement_source, placement_rule_id) =
+            self.resolve_surface_placement_with_source(&surface, target_key.output, is_modal, None);
         let managed = ManagedWindow::Wayland(surface);
         let floating_rect = self.resolve_initial_floating_rect(
             &managed,
@@ -474,6 +474,8 @@ impl KylverState {
         self.windows.insert(id, managed);
         self.surface_to_window.insert(wl_id.clone(), id);
         self.sync_window_toplevel_icon(id, &wl_surface);
+        let _ = self.sync_window_toplevel_tag(id, &wl_surface);
+        self.record_window_placement(id, placement_source, placement_rule_id);
         info!(
             ?id,
             floating = floating_rect.is_some(),
@@ -617,6 +619,8 @@ impl KylverState {
         }
         self.dispatch(Action::WindowRemoved { id });
         self.toplevel_icon.remove_window(id);
+        self.toplevel_tag.remove_window(id);
+        self.clear_window_placement(id);
         self.hdr_store.remove_window_state(id);
         for child_id in transient_children {
             self.notify_window_hdr_changed(child_id);

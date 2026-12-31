@@ -49,6 +49,12 @@ struct DispatchContext {
     removed_window_id: Option<WindowId>,
 }
 
+#[derive(Clone, Copy)]
+enum PendingPlacementOverride {
+    ToggleFloating { id: WindowId, was_floating: bool },
+    Grab { id: WindowId },
+}
+
 fn action_may_change_floating(action: &Action) -> bool {
     matches!(
         action,
@@ -798,6 +804,72 @@ impl KylverState {
         }
     }
 
+    pub(super) fn dispatch_rule_action(&mut self, action: Action) {
+        let prev = self.suppress_placement_override;
+        self.suppress_placement_override = true;
+        self.dispatch(action);
+        self.suppress_placement_override = prev;
+    }
+
+    fn capture_pending_placement_override(
+        &self,
+        action: &Action,
+    ) -> Option<PendingPlacementOverride> {
+        if self.suppress_placement_override || self.core.is_locked() {
+            return None;
+        }
+        match *action {
+            Action::ToggleFloating { id } => {
+                self.core
+                    .window(id)
+                    .map(|w| PendingPlacementOverride::ToggleFloating {
+                        id,
+                        was_floating: w.floating,
+                    })
+            }
+            Action::ToggleFocusedFloating => self.core.focused_window().and_then(|id| {
+                self.core
+                    .window(id)
+                    .map(|w| PendingPlacementOverride::ToggleFloating {
+                        id,
+                        was_floating: w.floating,
+                    })
+            }),
+            Action::BeginMove { window, .. } | Action::BeginResize { window, .. } => self
+                .core
+                .window(window)
+                .is_some()
+                .then_some(PendingPlacementOverride::Grab { id: window }),
+            _ => None,
+        }
+    }
+
+    fn commit_pending_placement_override(&mut self, pending: Option<PendingPlacementOverride>) {
+        let Some(pending) = pending else {
+            return;
+        };
+        let (id, applied) = match pending {
+            PendingPlacementOverride::ToggleFloating { id, was_floating } => (
+                id,
+                self.core
+                    .window(id)
+                    .is_some_and(|w| w.floating != was_floating),
+            ),
+            PendingPlacementOverride::Grab { id } => (
+                id,
+                self.core.grabbed_window() == Some(id)
+                    && self.core.window(id).is_some_and(|w| w.floating),
+            ),
+        };
+        if applied
+            && self.window_placement_source(id)
+                != kylver_core::rules::PlacementSource::SessionRestore
+        {
+            self.window_placement_sources
+                .insert(id, kylver_core::rules::PlacementSource::UserOverride);
+        }
+    }
+
     pub fn dispatch(&mut self, action: Action) {
         if Self::is_power_housekeeping_action(&action) {
             self.dispatch_power_housekeeping(action);
@@ -810,6 +882,7 @@ impl KylverState {
         self.guard_overview_stash_action(&mut action);
         self.track_structural_action(&action);
         self.normalize_terminal_spawn(&mut action);
+        let pending_override = self.capture_pending_placement_override(&action);
         let ctx = self.prepare_dispatch_context(&mut action);
         let prev_fullscreen = (!self.layer_shell.is_empty()).then(|| {
             self.core
@@ -824,6 +897,7 @@ impl KylverState {
             action,
             Some(&mut self.layout_registry),
         );
+        self.commit_pending_placement_override(pending_override);
         if ctx.prev_focus != self.core.focused_window() {
             self.focus_epoch = self.focus_epoch.wrapping_add(1);
         }

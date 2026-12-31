@@ -7,6 +7,7 @@ mod local_box;
 mod seat_security;
 mod shell_protocol;
 mod toplevel_icon;
+mod toplevel_tag;
 mod wl_pump;
 mod xdg_lifecycle;
 
@@ -21,6 +22,7 @@ fn main() {
         Box::new(background_effect::BackgroundEffectTest),
         Box::new(alpha_modifier::AlphaModifierTest),
         Box::new(toplevel_icon::ToplevelIconTest),
+        Box::new(toplevel_tag::ToplevelTagTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-wayland-core host error: {err}");

@@ -51,6 +51,7 @@ pub mod state;
 pub mod syncobj;
 pub mod theme_watch;
 pub mod toplevel_icon;
+pub mod toplevel_tag;
 pub mod virtual_keyboard;
 pub mod virtual_pointer;
 pub mod wallpaper;

@@ -208,6 +208,7 @@ impl CompositorHandler for KylverState {
         self.color_management.on_surface_destroyed(&surface.id());
         self.on_shortcuts_inhibit_surface_gone(&surface.id());
         crate::toplevel_icon::clear_surface_toplevel_icon(surface);
+        crate::toplevel_tag::clear_surface_toplevel_tag(surface);
         self.unmapped_wayland_toplevels.remove(&surface.id());
         if let Some(layer_id) = self
             .layer_shell

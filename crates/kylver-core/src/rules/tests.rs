@@ -63,6 +63,7 @@ fn six_tier_specificity_and_rank_tuple_order_rules() {
     let input = WindowRuleInput {
         app_id: "xdg-desktop-portal-gtk",
         title: "Open File",
+        tag: "",
         output_name: "DP-1",
         output_serial: "SN-123",
         is_dialog: false,
@@ -463,6 +464,7 @@ fn output_and_output_name_both_checked_with_consistent_case_sensitivity() {
     let on_dp1 = WindowRuleInput {
         app_id: "app",
         title: "",
+        tag: "",
         output_name: "DP-1",
         output_serial: "SN-1",
         is_dialog: false,
@@ -476,6 +478,7 @@ fn output_and_output_name_both_checked_with_consistent_case_sensitivity() {
     let lower_case = WindowRuleInput {
         app_id: "app",
         title: "",
+        tag: "",
         output_name: "dp-1",
         output_serial: "SN-1",
         is_dialog: false,
@@ -520,6 +523,7 @@ fn output_and_output_serial_and_output_name_use_and_semantics() {
     let dp1_sn1 = WindowRuleInput {
         app_id: "app",
         title: "",
+        tag: "",
         output_name: "DP-1",
         output_serial: "SN-1",
         is_dialog: false,
@@ -799,4 +803,255 @@ fn user_override_floating_false_wins_over_lower_priority_default_and_clamps_size
     assert_eq!(ultrawide_rect.height, 796.0);
     assert_eq!(ultrawide_rect.x, (3440.0 - 1200.0) * 0.5);
     assert_eq!(ultrawide_rect.y, 36.0 + (1404.0 - 796.0) * 0.5);
+}
+
+#[test]
+fn tag_matching_requires_non_empty_tag_and_matches_across_domains() {
+    let tag_glob_star = with_placement(
+        make_rule(
+            "any-tag.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Glob("*".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    let tag_exact = with_placement(
+        make_rule(
+            "pip.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Exact("Picture-in-Picture".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    let tag_trans = with_transparency(
+        make_rule(
+            "pip-glass.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Exact("picture-in-picture".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        0.8,
+    );
+    let tag_hdr = with_hdr(make_rule(
+        "pip-hdr.toml",
+        0,
+        WindowRuleMatch {
+            tag: Some(MatchPattern::Glob("picture-*".into())),
+            ..WindowRuleMatch::default()
+        },
+    ));
+    let rules = vec![tag_glob_star, tag_exact, tag_trans, tag_hdr];
+
+    let untagged = WindowRuleInput {
+        app_id: "firefox",
+        title: "Video",
+        ..WindowRuleInput::default()
+    };
+    let none_resolved = resolve_window_rules(&rules, untagged);
+    assert!(none_resolved.placement.is_none());
+    assert!(none_resolved.transparency.is_none());
+    assert!(none_resolved.hdr.is_none());
+
+    let tagged = WindowRuleInput {
+        app_id: "firefox",
+        title: "Video",
+        tag: "picture-in-picture",
+        ..WindowRuleInput::default()
+    };
+    let resolved = resolve_window_rules(&rules, tagged);
+    assert_eq!(
+        resolved.placement.expect("placement").0.filename,
+        "pip.toml"
+    );
+    assert_eq!(
+        resolved.transparency.expect("transparency").0.filename,
+        "pip-glass.toml"
+    );
+    assert_eq!(resolved.hdr.expect("hdr").0.filename, "pip-hdr.toml");
+}
+
+#[test]
+fn tag_tier_outranks_app_id_and_title_including_bundled_defaults() {
+    let input = WindowRuleInput {
+        app_id: "org.kylver.Settings",
+        title: "Kylver Settings",
+        tag: "main window",
+        ..WindowRuleInput::default()
+    };
+    let settings_default = with_placement(
+        make_rule(
+            "kylver-settings.toml",
+            -100,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("org.kylver.Settings".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    let app_and_title = with_placement(
+        make_rule(
+            "settings-title.toml",
+            50,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("org.kylver.Settings".into())),
+                title: Some(MatchPattern::Exact("Kylver Settings".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    let tag_glob = with_placement(
+        make_rule(
+            "main-glob.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Glob("main*".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        false,
+        false,
+    );
+    let tag_exact = with_placement(
+        make_rule(
+            "main-exact.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Exact("main window".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        false,
+        false,
+    );
+    let app_and_tag = with_placement(
+        make_rule(
+            "settings-main.toml",
+            0,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("org.kylver.Settings".into())),
+                tag: Some(MatchPattern::Exact("main window".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        false,
+    );
+
+    let rules_no_app_tag = vec![
+        settings_default.clone(),
+        app_and_title.clone(),
+        tag_glob.clone(),
+    ];
+    assert_eq!(
+        resolve_placement(&rules_no_app_tag, input)
+            .expect("tag glob wins over app+title")
+            .0
+            .filename,
+        "main-glob.toml"
+    );
+
+    let rules_with_exact = vec![
+        settings_default.clone(),
+        app_and_title,
+        tag_glob,
+        tag_exact.clone(),
+    ];
+    assert_eq!(
+        resolve_placement(&rules_with_exact, input)
+            .expect("tag exact wins over tag glob")
+            .0
+            .filename,
+        "main-exact.toml"
+    );
+
+    let rules_all = vec![settings_default, tag_exact, app_and_tag];
+    assert_eq!(
+        resolve_placement(&rules_all, input)
+            .expect("app+tag wins over tag alone")
+            .0
+            .filename,
+        "settings-main.toml"
+    );
+}
+
+#[test]
+fn session_restore_precedes_tag_rules_and_defaults_and_blocks_reeval() {
+    let default_rule = with_placement(
+        make_rule(
+            "kylver-settings.toml",
+            -100,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("org.kylver.Settings".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    let tag_rule = with_placement(
+        make_rule(
+            "tag-tiled.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Exact("main".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        false,
+        false,
+    );
+
+    let (_, default_src) = resolve_initial_placement_with_source(
+        DialogSignals::default(),
+        default_rule
+            .config
+            .placement
+            .as_ref()
+            .map(|s| (&default_rule, s)),
+        None,
+    );
+    assert_eq!(default_src, PlacementSource::Rule);
+    assert!(default_src.allows_rule_reevaluation());
+
+    let (tag_placement, tag_src) = resolve_initial_placement_with_source(
+        DialogSignals::default(),
+        tag_rule.config.placement.as_ref().map(|s| (&tag_rule, s)),
+        None,
+    );
+    assert_eq!(tag_placement, InitialPlacement::Tiled);
+    assert_eq!(tag_src, PlacementSource::TagRule);
+    assert!(tag_src.allows_rule_reevaluation());
+
+    let restored = InitialPlacement::Float {
+        centered: false,
+        center_on_parent: false,
+        initial_size: Some(Size::new(640, 480)),
+    };
+    let (final_placement, final_src) = resolve_initial_placement_with_source(
+        DialogSignals::default(),
+        tag_rule.config.placement.as_ref().map(|s| (&tag_rule, s)),
+        Some(restored),
+    );
+    assert_eq!(final_placement, restored);
+    assert_eq!(final_src, PlacementSource::SessionRestore);
+    assert!(!final_src.allows_rule_reevaluation());
+    assert!(!PlacementSource::UserOverride.allows_rule_reevaluation());
+    assert!(PlacementSource::Default < PlacementSource::Rule);
+    assert!(PlacementSource::Rule < PlacementSource::TagRule);
+    assert!(PlacementSource::TagRule < PlacementSource::UserOverride);
+    assert!(PlacementSource::UserOverride < PlacementSource::SessionRestore);
 }
