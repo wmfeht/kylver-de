@@ -46,6 +46,22 @@ struct EisDevices {
     text: Option<Device>,
 }
 
+impl EisDevices {
+    fn clear_device(&mut self, closed: &Device) {
+        for slot in [
+            &mut self.keyboard,
+            &mut self.pointer,
+            &mut self.pointer_abs,
+            &mut self.touch,
+            &mut self.text,
+        ] {
+            if slot.as_ref() == Some(closed) {
+                *slot = None;
+            }
+        }
+    }
+}
+
 fn now_ms() -> u32 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -460,6 +476,7 @@ async fn run_eis_loop(cfg: EisSessionConfig) {
                 }
                 EisRequest::DeviceClosed(closed) => {
                     release_all_inputs(&cfg.translator, &cfg.wayland, cfg.virtual_input_id);
+                    devices.clear_device(&closed.device);
                     closed.device.remove();
                 }
                 EisRequest::DeviceStopEmulating(_) => {

@@ -215,3 +215,225 @@ fn select_devices_option_validation_rejects_invalid_masks_and_persist_modes() {
 
     let _ = Arc::new(KeysymMapper::default_us());
 }
+
+#[test]
+fn translator_preserves_explicit_left_shift_across_uppercase_keysym() {
+    let mapper = KeysymMapper::default_us();
+    let mut tr = RemoteInputTranslator::new(DEVICE_TYPE_KEYBOARD, Vec::new(), (1280, 720), mapper);
+
+    let shift_down = tr.translate(NormalizedInputEvent::KeyboardKeycode {
+        time_ms: 1,
+        evdev_keycode: 42,
+        pressed: true,
+    });
+    assert_eq!(
+        shift_down,
+        vec![VirtualInputCommand::KeyboardKey {
+            time_ms: 1,
+            evdev_keycode: 42,
+            pressed: true,
+        }]
+    );
+
+    let sym_down = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 2,
+        keysym: 0x0041,
+        pressed: true,
+    });
+    assert_eq!(
+        sym_down,
+        vec![VirtualInputCommand::KeyboardKey {
+            time_ms: 2,
+            evdev_keycode: 30,
+            pressed: true,
+        }]
+    );
+
+    let sym_up = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 3,
+        keysym: 0x0041,
+        pressed: false,
+    });
+    assert_eq!(
+        sym_up,
+        vec![VirtualInputCommand::KeyboardKey {
+            time_ms: 3,
+            evdev_keycode: 30,
+            pressed: false,
+        }]
+    );
+
+    let shift_up = tr.translate(NormalizedInputEvent::KeyboardKeycode {
+        time_ms: 4,
+        evdev_keycode: 42,
+        pressed: false,
+    });
+    assert_eq!(
+        shift_up,
+        vec![VirtualInputCommand::KeyboardKey {
+            time_ms: 4,
+            evdev_keycode: 42,
+            pressed: false,
+        }]
+    );
+
+    // Reverse handoff: auto-shift upgraded to explicit shift, then explicit released first.
+    let auto_down = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 10,
+        keysym: 0x0041,
+        pressed: true,
+    });
+    assert_eq!(auto_down.len(), 2);
+    assert!(
+        tr.translate(NormalizedInputEvent::KeyboardKeycode {
+            time_ms: 11,
+            evdev_keycode: 42,
+            pressed: true,
+        })
+        .is_empty()
+    );
+    assert!(
+        tr.translate(NormalizedInputEvent::KeyboardKeycode {
+            time_ms: 12,
+            evdev_keycode: 42,
+            pressed: false,
+        })
+        .is_empty()
+    );
+    let final_up = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 13,
+        keysym: 0x0041,
+        pressed: false,
+    });
+    assert_eq!(
+        final_up,
+        vec![
+            VirtualInputCommand::KeyboardKey {
+                time_ms: 13,
+                evdev_keycode: 30,
+                pressed: false,
+            },
+            VirtualInputCommand::KeyboardKey {
+                time_ms: 13,
+                evdev_keycode: 42,
+                pressed: false,
+            },
+        ]
+    );
+}
+
+#[test]
+fn start_rollback_preserves_unselected_devices_for_screencast_only_session() {
+    use crate::screencast::{ScreenCastBackend, SelectSourcesParams};
+
+    struct UnusedMedia;
+    impl crate::screencast::ScreenCastMediaBackend for UnusedMedia {
+        fn catalog(
+            &self,
+        ) -> Result<crate::wayland_capture::CaptureCatalog, crate::screencast::ScreenCastError>
+        {
+            Ok(crate::wayland_capture::CaptureCatalog::new())
+        }
+
+        fn populate_thumbnails<'a>(
+            &'a self,
+            _offered: &'a mut [crate::picker_client::OfferedCandidate],
+            _thumb_dir: &'a crate::picker_client::ThumbnailDirGuard,
+            _cancel_token: &'a RequestCancelToken,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async {})
+        }
+
+        fn start_stream<'a>(
+            &'a self,
+            _session_label: String,
+            _stream_index: usize,
+            _source: crate::screencast::ResolvedCaptureSource,
+            _cursor_mode: crate::wayland_capture::CursorMode,
+            _cancel_token: RequestCancelToken,
+            _on_target_closed: Arc<dyn Fn() + Send + Sync>,
+        ) -> crate::screencast::MediaFuture<'a, StartedMediaStream> {
+            Box::pin(async { Err(crate::screencast::ScreenCastError::Cancelled) })
+        }
+    }
+
+    struct UnusedPicker;
+    impl PortalPickerTransport for UnusedPicker {
+        fn pick_sources<'a>(
+            &'a self,
+            _request_id: &'a str,
+            _app_id: &'a str,
+            _options_json: &'a str,
+            _candidates_json: &'a str,
+        ) -> crate::picker_client::PickerFuture<'a, (bool, String, bool)> {
+            Box::pin(async { Ok((false, "[]".to_owned(), false)) })
+        }
+
+        fn cancel_pick<'a>(
+            &'a self,
+            _request_id: &'a str,
+        ) -> crate::picker_client::PickerFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let requests = RequestRegistry::new();
+    let sessions_reg = SessionRegistry::new();
+    let sc = ScreenCastBackend::with_components(
+        requests.clone(),
+        sessions_reg.clone(),
+        RestoreTokenStore::in_memory(),
+        Arc::new(UnusedMedia),
+        Arc::new(UnusedPicker),
+    );
+    let wayland = Arc::new(
+        PortalWaylandClient::connect_socket(std::path::PathBuf::from(
+            "/nonexistent/kylver-rd-unit.sock",
+        ))
+        .expect("lazy client"),
+    );
+    let rd = RemoteDesktopBackend::from_screencast(&sc, requests, sessions_reg, wayland);
+    let sess_path =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/unit/s1").expect("path");
+    let req_path =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/unit/r1").expect("req");
+    {
+        let mut guard = rd
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(
+            sess_path.to_string(),
+            RemoteDesktopSessionRecord {
+                owner_app_id: "com.example.Test".to_owned(),
+                owner_bus_name: None,
+                state: SessionState::Configuring {
+                    devices: None,
+                    screencast: Some(SelectSourcesParams {
+                        types: 1,
+                        multiple: false,
+                        cursor_mode: crate::wayland_capture::CursorMode::Embedded,
+                        restore_token: None,
+                        persist_mode: PersistMode::DoNotPersist,
+                    }),
+                },
+            },
+        );
+    }
+
+    let cancel = RequestCancelToken::new();
+    let start_req = StartRequest {
+        backend: &rd,
+        request_handle: &req_path,
+        session_key: sess_path.as_str(),
+        app_id: "com.example.Test",
+        cancel_token: &cancel,
+    };
+    let params = start_req.begin(None).expect("begin");
+    start_req.rollback(params);
+
+    let mut dev_opts = HashMap::new();
+    dev_opts.insert("types".to_owned(), OwnedValue::from(DEVICE_TYPE_POINTER));
+    let (code, _) = rd.select_devices(None, &req_path, &sess_path, "com.example.Test", &dev_opts);
+    assert_eq!(code, PORTAL_RESPONSE_SUCCESS);
+}

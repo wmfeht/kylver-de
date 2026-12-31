@@ -181,6 +181,8 @@ pub struct RemoteInputTranslator {
     pressed_buttons: HashSet<u32>,
     pressed_keys: HashSet<u32>,
     auto_shifted_keysyms: HashSet<u32>,
+    explicit_shift_held: bool,
+    shift_synthesized: bool,
     primary_touch: Option<u32>,
 }
 
@@ -202,6 +204,8 @@ impl RemoteInputTranslator {
             pressed_buttons: HashSet::new(),
             pressed_keys: HashSet::new(),
             auto_shifted_keysyms: HashSet::new(),
+            explicit_shift_held: false,
+            shift_synthesized: false,
             primary_touch: None,
         }
     }
@@ -318,7 +322,11 @@ impl RemoteInputTranslator {
                 pressed,
             } => {
                 if self.allows_keyboard() {
-                    self.push_key(&mut out, time_ms, evdev_keycode, pressed);
+                    if evdev_keycode == EVDEV_KEY_LEFTSHIFT {
+                        self.push_explicit_shift(&mut out, time_ms, pressed);
+                    } else {
+                        self.push_key(&mut out, time_ms, evdev_keycode, pressed);
+                    }
                 }
             }
             NormalizedInputEvent::KeyboardKeysym {
@@ -403,6 +411,8 @@ impl RemoteInputTranslator {
             });
         }
         self.auto_shifted_keysyms.clear();
+        self.explicit_shift_held = false;
+        self.shift_synthesized = false;
         out
     }
 
@@ -497,6 +507,30 @@ impl RemoteInputTranslator {
         });
     }
 
+    fn push_explicit_shift(
+        &mut self,
+        out: &mut Vec<VirtualInputCommand>,
+        time_ms: u32,
+        pressed: bool,
+    ) {
+        if pressed {
+            self.explicit_shift_held = true;
+            if self.shift_synthesized {
+                self.shift_synthesized = false;
+                return;
+            }
+            self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, true);
+        } else {
+            self.explicit_shift_held = false;
+            if self.auto_shifted_keysyms.is_empty() {
+                self.shift_synthesized = false;
+                self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, false);
+            } else {
+                self.shift_synthesized = true;
+            }
+        }
+    }
+
     fn push_keysym(
         &mut self,
         out: &mut Vec<VirtualInputCommand>,
@@ -508,8 +542,9 @@ impl RemoteInputTranslator {
             return;
         };
         if pressed {
-            if needs_shift && self.auto_shifted_keysyms.is_empty() {
+            if needs_shift && !self.explicit_shift_held && !self.shift_synthesized {
                 self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, true);
+                self.shift_synthesized = true;
             }
             if needs_shift {
                 self.auto_shifted_keysyms.insert(keysym);
@@ -517,8 +552,14 @@ impl RemoteInputTranslator {
             self.push_key(out, time_ms, evdev_keycode, true);
         } else {
             self.push_key(out, time_ms, evdev_keycode, false);
-            if self.auto_shifted_keysyms.remove(&keysym) && self.auto_shifted_keysyms.is_empty() {
-                self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, false);
+            if self.auto_shifted_keysyms.remove(&keysym)
+                && self.auto_shifted_keysyms.is_empty()
+                && self.shift_synthesized
+            {
+                self.shift_synthesized = false;
+                if !self.explicit_shift_held {
+                    self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, false);
+                }
             }
         }
     }

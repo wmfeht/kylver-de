@@ -45,8 +45,26 @@ pub(super) struct StartRequest<'a> {
 }
 
 pub(super) struct StartParams {
-    devices: SelectDevicesParams,
+    devices: Option<SelectDevicesParams>,
     screencast: Option<SelectSourcesParams>,
+}
+
+impl StartParams {
+    fn device_types(&self) -> u32 {
+        self.devices.as_ref().map_or(0, |d| d.types)
+    }
+
+    fn device_restore_token(&self) -> Option<&str> {
+        self.devices
+            .as_ref()
+            .and_then(|d| d.restore_token.as_deref())
+    }
+
+    fn device_persist_mode(&self) -> PersistMode {
+        self.devices
+            .as_ref()
+            .map_or(PersistMode::DoNotPersist, |d| d.persist_mode)
+    }
 }
 
 struct Selection {
@@ -95,7 +113,7 @@ impl StartRequest<'_> {
                     return None;
                 }
                 Some(StartParams {
-                    devices: devices.unwrap_or_default(),
+                    devices,
                     screencast,
                 })
             }
@@ -132,7 +150,7 @@ impl StartRequest<'_> {
 
     fn effective_persist_mode(params: &StartParams) -> PersistMode {
         match (
-            params.devices.persist_mode,
+            params.device_persist_mode(),
             params.screencast.as_ref().map(|s| s.persist_mode),
         ) {
             (PersistMode::DoNotPersist, Some(sc)) => sc,
@@ -141,7 +159,7 @@ impl StartRequest<'_> {
     }
 
     fn restore(&self, params: &StartParams, catalog: Option<&CaptureCatalog>) -> Option<Selection> {
-        let token = params.devices.restore_token.as_deref().or_else(|| {
+        let token = params.device_restore_token().or_else(|| {
             params
                 .screencast
                 .as_ref()
@@ -155,10 +173,11 @@ impl StartRequest<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .redeem(self.app_id, token, now)?;
         let saved_devices = record.remote_device_types?;
-        if (params.devices.types & !saved_devices) != 0 {
+        let requested_types = params.device_types();
+        if (requested_types & !saved_devices) != 0 {
             return None;
         }
-        let granted_devices = saved_devices & params.devices.types;
+        let granted_devices = saved_devices & requested_types;
         let sources = if let Some(sc_params) = params.screencast.as_ref() {
             match_restore_record_to_catalog(&record, sc_params, catalog?)?
         } else {
@@ -218,7 +237,7 @@ impl StartRequest<'_> {
                 return Err(PORTAL_RESPONSE_OTHER);
             }
             let opts = RemoteDesktopPickerOptions {
-                device_types: params.devices.types,
+                device_types: params.device_types(),
                 has_screencast: true,
                 allow_monitors: sc_params.allow_monitors(),
                 allow_windows: sc_params.allow_windows(),
@@ -229,7 +248,7 @@ impl StartRequest<'_> {
             (offered, opts)
         } else {
             let opts = RemoteDesktopPickerOptions {
-                device_types: params.devices.types,
+                device_types: params.device_types(),
                 has_screencast: false,
                 allow_monitors: false,
                 allow_windows: false,
@@ -498,7 +517,7 @@ impl StartRequest<'_> {
         (PORTAL_RESPONSE_SUCCESS, results)
     }
 
-    fn rollback(&self, params: StartParams) {
+    pub(super) fn rollback(&self, params: StartParams) {
         let mut guard = self
             .backend
             .sessions
@@ -508,7 +527,7 @@ impl StartRequest<'_> {
             && matches!(rec.state, SessionState::Starting { .. })
         {
             rec.state = SessionState::Configuring {
-                devices: Some(params.devices),
+                devices: params.devices,
                 screencast: params.screencast,
             };
         }

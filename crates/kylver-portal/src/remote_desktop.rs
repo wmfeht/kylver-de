@@ -426,7 +426,7 @@ impl RemoteDesktopBackend {
         let (server_stream, client_stream) = UnixStream::pair().map_err(|err| {
             zbus::fdo::Error::Failed(format!("failed to create EIS socket pair: {err}"))
         })?;
-        let (prev_cancel, prev_task, eis_cfg) = {
+        let (prev_cancel, prev_task, had_prev, eis_cfg) = {
             let mut guard = self
                 .sessions
                 .lock()
@@ -462,13 +462,27 @@ impl RemoteDesktopBackend {
                 virtual_input_id,
                 cancel,
             };
-            (prev_cancel, prev_task, cfg)
+            let had_prev = prev_cancel.is_some() || prev_task.is_some();
+            (prev_cancel, prev_task, had_prev, cfg)
         };
         if let Some(cancel) = prev_cancel {
             cancel.cancel();
         }
         if let Some(task) = prev_task {
             task.abort();
+        }
+        if had_prev {
+            // prev_task.abort() stops run_eis_loop before its trailing release_all_inputs().
+            let cmds = eis_cfg
+                .translator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .release_all(now_ms());
+            if !cmds.is_empty() {
+                let _ = self
+                    .wayland
+                    .send_virtual_input(eis_cfg.virtual_input_id, cmds);
+            }
         }
         let task = spawn_eis_session(eis_cfg);
         let mut guard = self

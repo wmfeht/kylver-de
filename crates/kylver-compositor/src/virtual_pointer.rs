@@ -226,16 +226,20 @@ impl VirtualPointerInstance {
         self.pressed_buttons.contains(&button)
     }
 
-    fn record_press(&mut self, button: u32) {
-        if !self.pressed_buttons.contains(&button)
-            && self.pressed_buttons.len() < MAX_TRACKED_VP_PRESSED_BUTTONS
+    fn record_press(&mut self, button: u32) -> bool {
+        if self.pressed_buttons.contains(&button)
+            || self.pressed_buttons.len() >= MAX_TRACKED_VP_PRESSED_BUTTONS
         {
-            self.pressed_buttons.push(button);
+            return false;
         }
+        self.pressed_buttons.push(button);
+        true
     }
 
-    fn record_release(&mut self, button: u32) {
+    fn record_release(&mut self, button: u32) -> bool {
+        let before = self.pressed_buttons.len();
         self.pressed_buttons.retain(|&b| b != button);
+        self.pressed_buttons.len() != before
     }
 }
 
@@ -400,13 +404,23 @@ fn flush_virtual_pointer_frame(state: &mut KylverState, id: VirtualPointerId) {
                 button,
                 state: btn_state,
             } => {
-                if let Some(inst) = state.virtual_pointers.instances.get_mut(&id) {
-                    match btn_state {
-                        ButtonState::Pressed => inst.record_press(button),
-                        ButtonState::Released => inst.record_release(button),
+                let any_held_before = state.virtual_pointers.any_holds_button(button);
+                let changed =
+                    state.virtual_pointers.instances.get_mut(&id).is_some_and(
+                        |inst| match btn_state {
+                            ButtonState::Pressed => inst.record_press(button),
+                            ButtonState::Released => inst.record_release(button),
+                        },
+                    );
+                let should_emit = match btn_state {
+                    ButtonState::Pressed => changed && !any_held_before,
+                    ButtonState::Released => {
+                        changed && !state.virtual_pointers.any_holds_button(button)
                     }
+                };
+                if should_emit {
+                    state.apply_pointer_button(button, btn_state, time);
                 }
-                state.apply_pointer_button(button, btn_state, time);
             }
         }
     }
@@ -720,5 +734,37 @@ mod tests {
             Some(ButtonState::Pressed)
         );
         assert_eq!(parse_button_state(WEnum::Unknown(5)), None);
+    }
+
+    #[test]
+    fn record_press_enforces_cap_and_release_tracking() {
+        #[derive(Default)]
+        struct TestState;
+        struct DummyClientData;
+        impl smithay::reexports::wayland_server::backend::ClientData for DummyClientData {}
+
+        let display: smithay::reexports::wayland_server::Display<TestState> =
+            smithay::reexports::wayland_server::Display::new().expect("display");
+        let (srv, _cli) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let client = display
+            .handle()
+            .insert_client(srv, std::sync::Arc::new(DummyClientData))
+            .expect("client");
+        let mut inst = VirtualPointerInstance {
+            client_id: client.id(),
+            valid_seat: true,
+            mapped_output: None,
+            pressed_buttons: Vec::new(),
+            pending: PendingPointerFrame::default(),
+        };
+        let cap = u32::try_from(MAX_TRACKED_VP_PRESSED_BUTTONS).expect("small cap");
+        for i in 0..cap {
+            assert!(inst.record_press(0x110 + i));
+        }
+        assert!(!inst.record_press(0x110));
+        assert!(!inst.record_press(0x110 + cap));
+        assert!(!inst.record_release(0x110 + cap));
+        assert!(inst.record_release(0x110));
+        assert!(inst.record_press(0x110 + cap));
     }
 }
