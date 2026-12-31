@@ -2,6 +2,7 @@
 
 pub mod autostart;
 pub mod backend;
+pub mod background_effect;
 pub mod capture;
 pub mod color_management;
 pub mod ctm;

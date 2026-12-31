@@ -14,6 +14,7 @@ use crate::{
 };
 
 use super::{
+    backdrop::PlannedPanelBackdrop,
     hdr_resolve::{
         OutputHdrFrameState, build_surface_scene_item, is_10bit_resolved_buffer,
         surface_desc_is_hdr,
@@ -23,6 +24,7 @@ use super::{
         collect_surface_tree_back_to_front, resolve_surface_logical_draw_size, screen_pose,
         snap_coord_to_physical_grid,
     },
+    render_backdrop::PanelLayerPlanCtx,
     scanout::logical_to_physical_scanout_rect,
     types::{ResolvedSurfaceBuffer, SyncedSurfaceBuffers},
 };
@@ -42,6 +44,7 @@ pub(super) struct LayerEmitCtx<'a> {
     pub(super) has_fullscreen: bool,
     pub(super) overview_active: bool,
     pub(super) show_top_chrome: bool,
+    pub(super) client_blur_px: u32,
 }
 
 impl LayerEmitCtx<'_> {
@@ -125,12 +128,26 @@ fn emit_snapped_surface_tree(
     ctx: &LayerEmitCtx<'_>,
     root: &WlSurface,
     origin: (f32, f32),
+    backdrop_ctx: &PanelLayerPlanCtx<'_>,
+    planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
 ) {
     for (surf, sub_offset) in collect_surface_tree_back_to_front(root, (0, 0)) {
         let Some(resolved) = ctx.synced.get(&surf) else {
             continue;
         };
         let draw_rect = snapped_surface_draw_rect(origin, sub_offset, resolved, ctx.px_per_logical);
+        let plans = super::client_blur::rect_surface_client_blur_plans(
+            &surf,
+            resolved,
+            draw_rect,
+            ctx.client_blur_px,
+        );
+        super::client_blur::push_planned_client_backdrops(
+            backdrop_ctx,
+            &plans,
+            items,
+            planned_backdrops,
+        );
         let mut quad = SceneQuad::new(screen_pose(draw_rect, 1.0));
         quad.uv_rect = resolved.src_uv;
         let is_10bit = is_10bit_resolved_buffer(resolved);
@@ -148,6 +165,8 @@ pub(super) fn emit_layer_level(
     items: &mut Vec<SceneItem<'_>>,
     ctx: &LayerEmitCtx<'_>,
     layer: LayerLevel,
+    backdrop_ctx: &PanelLayerPlanCtx<'_>,
+    planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
 ) {
     if !ctx.should_emit_layers() {
         return;
@@ -166,6 +185,8 @@ pub(super) fn emit_layer_level(
             ctx,
             &record.wl_surface,
             (record.geometry.x as f32, record.geometry.y as f32),
+            backdrop_ctx,
+            planned_backdrops,
         );
     }
 }
@@ -174,6 +195,8 @@ pub(super) fn emit_layer_popups_for_layers(
     items: &mut Vec<SceneItem<'_>>,
     ctx: &LayerEmitCtx<'_>,
     layers: &[LayerLevel],
+    backdrop_ctx: &PanelLayerPlanCtx<'_>,
+    planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
 ) {
     if !ctx.should_emit_layers() {
         return;
@@ -194,7 +217,14 @@ pub(super) fn emit_layer_popups_for_layers(
                     continue;
                 }
                 let origin = layer_popup_origin(record, popup_loc, popup.geometry().loc);
-                emit_snapped_surface_tree(items, ctx, popup_wl, (origin.0 as f32, origin.1 as f32));
+                emit_snapped_surface_tree(
+                    items,
+                    ctx,
+                    popup_wl,
+                    (origin.0 as f32, origin.1 as f32),
+                    backdrop_ctx,
+                    planned_backdrops,
+                );
             }
         }
     }

@@ -117,6 +117,7 @@ fn has_non_attr_visual_dirty(states: &SurfaceData, is_subsurface: bool) -> bool 
         }
     }
     crate::frame_pacing::has_pending_fifo_set_barrier(states)
+        || crate::background_effect::has_pending_blur_region_dirty(states)
         || crate::color_management::has_pending_color_state_dirty(states)
 }
 
@@ -160,6 +161,7 @@ fn pre_commit_surface_hook(state: &mut KylverState, _dh: &DisplayHandle, surface
                 input_region_changed,
             },
         );
+        crate::background_effect::mark_pending_explicit_commit(states);
         if !syncobj_enabled || kind != PendingBufferCommitKind::NewBuffer {
             return None;
         }

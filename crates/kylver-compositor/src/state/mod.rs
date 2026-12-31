@@ -70,6 +70,7 @@ use smithay::{
 };
 
 use crate::{
+    background_effect::BackgroundEffectState,
     capture::CaptureManager,
     color_management::ColorManagementState,
     data_control::ClipboardPersistenceStore,
@@ -390,6 +391,7 @@ pub struct KylverState {
     presentation_clock_id: u32,
     pub tearing_control_state: TearingControlState,
     pub frame_pacing: FramePacingState,
+    pub background_effect: BackgroundEffectState,
     pub content_type_state: ContentTypeState,
     last_output_vblanks: HashMap<OutputId, (LastVBlankSample, crate::presentation::FrameContents)>,
     presentation_evidence: crate::presentation::PresentationEvidenceTracker,

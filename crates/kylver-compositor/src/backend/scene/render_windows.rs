@@ -77,6 +77,7 @@ pub(super) struct WindowEmitCtx<'a, 's> {
     pub(super) grabbed_id: Option<WindowId>,
     pub(super) wallpaper_blur_layers: &'s [super::wallpaper_blur::BlurredWallpaperLayer],
     pub(super) clear_color: [f32; 4],
+    pub(super) client_blur_px: u32,
 }
 
 struct WindowGeometryPrep<'a> {
@@ -245,21 +246,31 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         win_id: WindowId,
         wl_surface: &WlSurface,
         layout: &SurfaceQuadLayout<'_>,
+        client_blur: (u32, &PanelLayerPlanCtx<'_>, &mut Vec<PlannedPanelBackdrop>),
     ) {
+        let (blur_px, backdrop_ctx, planned_backdrops) = client_blur;
         let root_id = wl_surface.id();
         for (surf, sub_offset) in collect_surface_tree_back_to_front(wl_surface, (0, 0)) {
             let Some(resolved) = self.synced.get(&surf) else {
                 continue;
             };
-            let quad = if surf.id() == root_id {
+            let is_root = surf.id() == root_id;
+            let quad = if is_root {
                 build_root_surface_quad(layout, resolved)
             } else {
                 build_subsurface_quad(layout, resolved, sub_offset)
             };
             if let Some(mut quad) = quad {
-                if surf.id() == root_id
-                    && let Some(contents) = contents.take()
-                {
+                let plans = super::client_blur::window_node_client_blur_plans(
+                    &surf, is_root, sub_offset, layout, resolved, blur_px,
+                );
+                super::client_blur::push_planned_client_backdrops(
+                    backdrop_ctx,
+                    &plans,
+                    items,
+                    planned_backdrops,
+                );
+                if is_root && let Some(contents) = contents.take() {
                     contents.record_window_commit(
                         win_id,
                         crate::state::surface_content_commit_seq(&surf),
@@ -284,6 +295,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         win_and_size: (WindowId, Size),
         surface_pose: &WindowPose,
         prep_and_clip: (&WindowGeometryPrep<'_>, Rect),
+        client_blur: (u32, &PanelLayerPlanCtx<'_>, &mut Vec<PlannedPanelBackdrop>),
     ) {
         let (win_id, committed_size) = win_and_size;
         let (prep, clipped_content_rect) = prep_and_clip;
@@ -326,7 +338,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             }
             return;
         }
-        self.push_wayland_surface_tree(contents, items, win_id, &wl_surface, &layout);
+        self.push_wayland_surface_tree(contents, items, win_id, &wl_surface, &layout, client_blur);
     }
 
     fn push_window_resize_crossfade(
@@ -723,12 +735,23 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         }
         let mut surface_pose = prep.pose.clone();
         surface_pose.opacity = item.transparency.combined_opacity(surface_pose.opacity);
+        let client_blur_px = if !item.in_overview
+            && !self.isolating_window
+            && !item.compositor_blur_overrides_client
+            && prep.pose.is_identity_transform()
+            && surface_pose.opacity > 0.01
+        {
+            self.client_blur_px
+        } else {
+            0
+        };
         self.push_window_client_surfaces(
             contents,
             items,
             (item.id, item.committed_size),
             &surface_pose,
             (prep, clipped),
+            (client_blur_px, backdrop_ctx, planned_backdrops),
         );
         self.push_window_resize_crossfade(items, item.id, &surface_pose, (prep, clipped));
     }
@@ -812,6 +835,8 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         &self,
         items: &mut Vec<SceneItem<'_>>,
         ordered_windows: &[OrderedVisibleWindow],
+        backdrop_ctx: &PanelLayerPlanCtx<'_>,
+        planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
     ) {
         if self.overview_active {
             return;
@@ -833,19 +858,63 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
                     })
                 })
                 .unwrap_or(SsdInsets::ZERO);
+            let popup_blur_px = if item.pose.opacity > 0.01 {
+                self.client_blur_px
+            } else {
+                0
+            };
             for (popup, popup_loc) in PopupManager::popups_for_surface(toplevel.wl_surface()) {
                 let Some(origin) =
                     project_popup_origin(&item.pose, insets, popup_loc, popup.geometry().loc)
                 else {
                     continue;
                 };
-                push_surface_tree_items_with_hdr(
-                    items,
-                    popup.wl_surface(),
-                    (origin, item.pose.opacity),
-                    self.synced,
-                    (self.hdr_ctx, self.state, Some(item.id)),
-                );
+                if popup_blur_px == 0 {
+                    push_surface_tree_items_with_hdr(
+                        items,
+                        popup.wl_surface(),
+                        (origin, item.pose.opacity),
+                        self.synced,
+                        (self.hdr_ctx, self.state, Some(item.id)),
+                    );
+                    continue;
+                }
+                for (surf, loc) in collect_surface_tree_back_to_front(popup.wl_surface(), origin) {
+                    let Some(resolved) = self.synced.get(&surf) else {
+                        continue;
+                    };
+                    let draw_rect = Rect::new(
+                        loc.x as f32,
+                        loc.y as f32,
+                        resolved.surface_size.0.max(1) as f32,
+                        resolved.surface_size.1.max(1) as f32,
+                    );
+                    let plans = super::client_blur::rect_surface_client_blur_plans(
+                        &surf,
+                        resolved,
+                        draw_rect,
+                        popup_blur_px,
+                    );
+                    super::client_blur::push_planned_client_backdrops(
+                        backdrop_ctx,
+                        &plans,
+                        items,
+                        planned_backdrops,
+                    );
+                    let mut quad = SceneQuad::new(screen_pose(draw_rect, item.pose.opacity));
+                    quad.uv_rect = resolved.src_uv;
+                    let is_10bit = is_10bit_resolved_buffer(resolved);
+                    let color = self.hdr_ctx.surface_color_and_icc(
+                        self.state,
+                        Some(item.id),
+                        &surf,
+                        is_10bit,
+                    );
+                    quad.color_uniforms = color.uniforms;
+                    quad.icc_digest = color.icc_digest;
+                    let is_hdr = surface_desc_is_hdr(&surf);
+                    items.push(build_surface_scene_item(resolved, quad, is_hdr));
+                }
             }
         }
     }
@@ -1046,8 +1115,10 @@ pub(super) fn emit_xdg_popups_layer(
     items: &mut Vec<SceneItem<'_>>,
     ctx: &WindowEmitCtx<'_, '_>,
     ordered_windows: &[OrderedVisibleWindow],
+    backdrop_ctx: &PanelLayerPlanCtx<'_>,
+    planned_backdrops: &mut Vec<PlannedPanelBackdrop>,
 ) {
-    ctx.emit_xdg_popups(items, ordered_windows);
+    ctx.emit_xdg_popups(items, ordered_windows, backdrop_ctx, planned_backdrops);
 }
 
 pub(super) fn emit_override_redirect_layer(
