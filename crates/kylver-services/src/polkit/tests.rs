@@ -822,3 +822,192 @@ fn authentication_agent_verifies_polkit_bus_owner_not_uid_zero() {
         );
     });
 }
+
+struct WarnCapture {
+    messages: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl tracing::Subscriber for WarnCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.level() <= &tracing::Level::WARN
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct MsgVisitor(String);
+        impl tracing::field::Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut visitor = MsgVisitor(String::new());
+        event.record(&mut visitor);
+        self.messages
+            .lock()
+            .expect("lock messages")
+            .push((event.metadata().target().to_owned(), visitor.0));
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+#[test]
+fn unauthorized_polkit_caller_emits_tracing_warn() {
+    let daemon = PrivateDbusDaemon::start();
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = WarnCapture {
+        messages: Arc::clone(&messages),
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let agent = PolkitAgent::offline();
+        let agent_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .expect("agent addr")
+            .serve_at(
+                POLKIT_AGENT_PATH,
+                PolkitDbusInterface {
+                    inner: Arc::clone(&agent.inner),
+                },
+            )
+            .expect("serve_at")
+            .build()
+            .await
+            .expect("agent conn");
+        let agent_unique = agent_conn.unique_name().expect("unique").to_string();
+        let owner_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .expect("owner addr")
+            .build()
+            .await
+            .expect("owner conn");
+        let impostor_conn = zbus::connection::Builder::address(daemon.address.as_str())
+            .expect("impostor addr")
+            .build()
+            .await
+            .expect("impostor conn");
+
+        assert!(
+            call_begin_auth(&impostor_conn, &agent_unique, "c-warn-unowned")
+                .await
+                .is_err()
+        );
+        owner_conn
+            .request_name(POLKIT_BUS_NAME)
+            .await
+            .expect("claim");
+        assert!(
+            call_cancel_auth(&impostor_conn, &agent_unique, "c-warn-mismatch")
+                .await
+                .is_err()
+        );
+    });
+
+    let logged = messages.lock().expect("lock messages");
+    assert!(
+        logged
+            .iter()
+            .any(|(t, m)| t == "kylver_services::polkit" && m.contains("failed to resolve")),
+        "expected unowned PolicyKit1 warn log, got {logged:?}"
+    );
+    assert!(
+        logged
+            .iter()
+            .any(|(t, m)| t == "kylver_services::polkit" && m.contains("unauthorized")),
+        "expected unauthorized caller warn log, got {logged:?}"
+    );
+}
+
+#[test]
+fn process_helper_keeps_stdin_open_for_multistep_and_restart_guards_front() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = write_executable_script(
+        &dir,
+        "multistep-helper.sh",
+        r#"#!/bin/sh
+IFS= read -r _cookie
+echo "PAM_PROMPT_ECHO_OFF Password:"
+IFS= read -r pw
+if [ "$pw" != "step1" ]; then
+  echo "PAM_ERROR_MSG Bad password"
+  echo "FAILURE"
+  exit 1
+fi
+echo "PAM_PROMPT_ECHO_ON OTP:"
+IFS= read -r otp
+if [ "$otp" = "654321" ]; then
+  echo "SUCCESS"
+  exit 0
+fi
+echo "PAM_ERROR_MSG Bad OTP"
+echo "FAILURE"
+exit 1
+"#,
+    );
+    let agent = process_agent(helper, PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM));
+    let drive_cookie = agent.unlock_drive("/dev/nvme0n1p9", "Data").expect("drive");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        assert!(!agent.restart_session(&drive_cookie));
+        assert!(!agent.restart_session("missing"));
+        let r1 = agent.enqueue_test_prompt(
+            "proc-1",
+            "org.freedesktop.policykit.exec",
+            "First",
+            "",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+        let _r2 = agent.enqueue_test_prompt(
+            "proc-2",
+            "org.freedesktop.policykit.exec",
+            "Second",
+            "",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+        assert!(!agent.restart_session("proc-2"));
+
+        let next = agent
+            .submit("proc-1", "alice", "step1".to_owned())
+            .await
+            .expect("submit step1");
+        assert_eq!(
+            next,
+            SubmitOutcome::NeedsInput {
+                prompt_text: "OTP:".to_owned(),
+                echo_on: true,
+                info_message: None,
+                error_message: None,
+            }
+        );
+        let done = agent
+            .submit("proc-1", "alice", "654321".to_owned())
+            .await
+            .expect("submit otp");
+        assert_eq!(done, SubmitOutcome::Succeeded);
+        assert!(r1.await.expect("r1").is_ok());
+    });
+}

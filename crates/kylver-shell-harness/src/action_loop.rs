@@ -241,6 +241,7 @@ impl HarnessActionLoop {
                 .unwrap_or_else(|| "US".to_owned()),
             open_generation: 1,
             args,
+            ..ModalCtx::default()
         }
     }
 

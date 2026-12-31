@@ -496,6 +496,7 @@ pub(super) fn build_polkit_table(lua: &Lua, ctx: &ApiContext) -> mlua::Result<Ta
         "queue",
         "respond",
         "submit",
+        "retry",
         "cancel",
         "select_identity",
         "unlock_drive",

@@ -130,6 +130,8 @@ pub struct PowerSnapshot {
     pub charge_limit_percent: u8,
     #[serde(default)]
     pub top_up_active: bool,
+    #[serde(default)]
+    pub lid_closed: bool,
 }
 
 impl PowerSnapshot {

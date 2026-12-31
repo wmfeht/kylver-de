@@ -113,6 +113,18 @@ fn check_invalid_replies_and_cancel(bridge: &RealHostBridge, hub: &ServiceHub) {
             .is_err()
     );
 
+    assert!(
+        bridge
+            .service_call(
+                "kylver.polkit",
+                ServiceDomain::Polkit,
+                "retry",
+                json!("unknown-cookie"),
+            )
+            .expect("polkit.retry unknown")
+            == json!(false)
+    );
+
     let cancelled = bridge
         .service_call(
             "kylver.polkit",
