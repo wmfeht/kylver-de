@@ -352,7 +352,7 @@ fn clear_focus_map_entry(
     }
 }
 
-fn clear_moved_window_focus_records(
+pub(super) fn clear_moved_window_focus_records(
     state: &mut CompositorState,
     id: WindowId,
     old_key: WorkspaceKey,

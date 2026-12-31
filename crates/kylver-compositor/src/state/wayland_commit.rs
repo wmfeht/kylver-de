@@ -979,8 +979,9 @@ impl KylverState {
         let committed_size = self.resolve_window_committed_size(surface, snap);
         let is_pending = self.pending_toplevel_placement.contains_key(&win_id);
         let first_buffer = is_pending && self.has_mapping_buffer(surface, snap);
+        let is_dragged = self.toplevel_drag.is_dragged_window(win_id);
         self.apply_committed_window_size(win_id, committed_size, false);
-        if is_pending {
+        if is_pending && !is_dragged {
             let _ = self.apply_auto_float_placement(win_id, first_buffer);
         }
 
@@ -996,6 +997,9 @@ impl KylverState {
             && let Some(client_size) = self.compute_floating_target_client_size(win_id, &inputs)
         {
             self.sync_floating_wayland_frame_for_commit(win_id, client_size);
+        }
+        if is_dragged {
+            self.position_active_dragged_toplevel();
         }
         if first_buffer {
             self.finish_pending_first_buffer(win_id);

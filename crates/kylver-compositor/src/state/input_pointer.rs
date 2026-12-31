@@ -230,8 +230,15 @@ impl KylverState {
     fn deliver_unconstrained_pointer_motion(&mut self, spec: UnconstrainedMotionSpec<'_>) {
         self.move_pointer_across_outputs(spec.next);
         self.sync_image_copy_cursors();
+        if self.dnd_active && self.toplevel_drag.is_active_pointer_drag() {
+            self.position_active_dragged_toplevel_at(spec.next);
+        }
         let serial = SERIAL_COUNTER.next_serial();
-        let under_hit = self.surface_under_pointer_with_window();
+        let excluded_window = self
+            .dnd_active
+            .then(|| self.toplevel_drag.active_dragged_window_id())
+            .flatten();
+        let under_hit = self.surface_under_point_excluding_window(spec.next, excluded_window);
         let hit_window_id = under_hit.as_ref().and_then(|(_, _, id)| *id);
         let under = under_hit.map(|(target, origin, _)| (target, origin));
         self.record_pointer_motion_target(under.as_ref(), spec.next);
@@ -286,6 +293,7 @@ impl KylverState {
             return true;
         }
         if !self.has_active_pointer_constraint()
+            && !self.dnd_active
             && self.try_activate_input_capture_on_motion(self.pointer_location, delta.x, delta.y)
         {
             return true;
@@ -337,6 +345,7 @@ impl KylverState {
             return;
         }
         if !self.has_active_pointer_constraint()
+            && !self.dnd_active
             && self.try_activate_input_capture_on_motion(prev, unclamped_delta.x, unclamped_delta.y)
         {
             return;
@@ -458,8 +467,11 @@ impl KylverState {
 
     pub fn cancel_dnd(&mut self, serial: Serial, time_msec: u32) {
         if !self.dnd_active {
+            self.flush_pending_toplevel_drag_finalize();
             return;
         }
+        let is_touch_drag = self.toplevel_drag.is_active_touch_drag();
+        self.toplevel_drag.begin_cancel();
         self.last_pointer_surface_local = None;
         let pointer = self.pointer.clone();
         pointer.motion(
@@ -473,8 +485,15 @@ impl KylverState {
         );
         pointer.unset_grab(self, serial, time_msec);
         pointer.frame(self);
+        if is_touch_drag {
+            let touch = self.touch.clone();
+            if touch.is_grabbed() {
+                touch.unset_grab(self);
+            }
+        }
         self.dnd_active = false;
         self.dnd_icon = None;
+        self.flush_pending_toplevel_drag_finalize();
         self.refresh_pointer_focus(time_msec);
         self.needs_redraw = true;
     }

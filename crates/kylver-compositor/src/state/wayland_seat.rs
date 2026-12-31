@@ -207,12 +207,8 @@ impl PrimarySelectionHandler for KylverState {
 }
 
 impl ClientDndGrabHandler for KylverState {
-    fn started(
-        &mut self,
-        _source: Option<WlDataSource>,
-        icon: Option<WlSurface>,
-        seat: Seat<Self>,
-    ) {
+    fn started(&mut self, source: Option<WlDataSource>, icon: Option<WlSurface>, seat: Seat<Self>) {
+        let drag_input = self.toplevel_drag.take_pending_input();
         if self.core.is_locked() {
             if let Some(pointer) = seat.get_pointer() {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -231,15 +227,23 @@ impl ClientDndGrabHandler for KylverState {
             surface,
             offset: (0, 0).into(),
         });
+        if let Some(drag_id) = self
+            .toplevel_drag
+            .on_drag_started(source.as_ref().map(Resource::id), drag_input)
+        {
+            self.activate_attached_drag_toplevel(drag_id);
+        }
         self.sync_dnd_icon_output_membership();
         self.needs_redraw = true;
         debug!(
             has_icon = self.dnd_icon.is_some(),
+            has_toplevel_drag = self.toplevel_drag.has_active_drag(),
             "started Wayland DnD grab"
         );
     }
 
     fn dropped(&mut self, _target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
+        self.defer_finish_active_toplevel_drag();
         self.dnd_active = false;
         self.dnd_icon = None;
         self.needs_redraw = true;

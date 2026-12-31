@@ -488,32 +488,40 @@ impl KylverState {
                 session_override,
             );
         let managed = ManagedWindow::Wayland(surface);
-        let floating_rect = if let Some(ref restored) = restored_session {
-            if restored.state.floating {
-                self.clamped_restored_floating_rect(target_key, &restored.state)
-                    .or_else(|| {
-                        self.resolve_initial_floating_rect(
-                            &managed,
-                            target_key,
-                            same_ws_parent,
-                            placement_decision,
-                            raw_hints,
-                            should_focus,
-                        )
-                    })
+        let drag_placement =
+            self.toplevel_drag_initial_placement(&wl_id, &managed, target_key, raw_hints, false);
+        let (target_key, should_focus, floating_rect) =
+            if let Some((drag_key, drag_rect)) = drag_placement {
+                (drag_key, false, Some(drag_rect))
             } else {
-                None
-            }
-        } else {
-            self.resolve_initial_floating_rect(
-                &managed,
-                target_key,
-                same_ws_parent,
-                placement_decision,
-                raw_hints,
-                should_focus,
-            )
-        };
+                let floating_rect = if let Some(ref restored) = restored_session {
+                    if restored.state.floating {
+                        self.clamped_restored_floating_rect(target_key, &restored.state)
+                            .or_else(|| {
+                                self.resolve_initial_floating_rect(
+                                    &managed,
+                                    target_key,
+                                    same_ws_parent,
+                                    placement_decision,
+                                    raw_hints,
+                                    should_focus,
+                                )
+                            })
+                    } else {
+                        None
+                    }
+                } else {
+                    self.resolve_initial_floating_rect(
+                        &managed,
+                        target_key,
+                        same_ws_parent,
+                        placement_decision,
+                        raw_hints,
+                        should_focus,
+                    )
+                };
+                (target_key, should_focus, floating_rect)
+            };
         let preserve_obstructing = should_preserve_obstructing(
             is_modal,
             floating_rect.is_some(),
@@ -523,7 +531,7 @@ impl KylverState {
         let size_hints =
             self.initial_wayland_size_hints(&managed, raw_hints, target_key, should_focus);
 
-        if restored_session.is_some() {
+        if restored_session.is_some() || drag_placement.is_some() {
             self.sync_surface_to_output(&wl_surface, target_key.output);
         } else {
             self.enter_surface_on_focused_output(&wl_surface);
@@ -607,7 +615,13 @@ impl KylverState {
             self.bind_session_window(&wl_id, id);
             self.record_session_state_for_window(id);
         }
+        self.on_toplevel_drag_surface_registered(&wl_id, id);
         id
+    }
+
+    pub(crate) fn has_live_wayland_toplevel_role(&self, wl_id: &ObjectId) -> bool {
+        self.surface_to_window.contains_key(wl_id)
+            || self.unmapped_wayland_toplevels.contains_key(wl_id)
     }
 
     fn apply_initial_wayland_state_requests(
@@ -718,6 +732,7 @@ impl KylverState {
     }
 
     pub(super) fn unmap_wayland_toplevel(&mut self, surface: &WlSurface) {
+        self.on_toplevel_drag_surface_gone(&surface.id());
         let Some(toplevel) =
             self.unmanage_wayland_toplevel(&surface.id(), "xdg_toplevel unmapped via null buffer")
         else {

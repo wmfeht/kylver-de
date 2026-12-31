@@ -270,6 +270,11 @@ pub enum Action {
         id: WindowId,
         rect: Rect,
     },
+    UpdateDraggedFloatingWindow {
+        id: WindowId,
+        rect: Rect,
+        target_output: Option<OutputId>,
+    },
     WindowMetadataChanged {
         id: WindowId,
         app_id: String,

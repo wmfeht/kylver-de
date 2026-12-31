@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use crate::effect::Effect;
-use crate::geometry::WindowId;
+use crate::geometry::{Rect, WindowId};
 use crate::layout_engine::LayoutEngine;
 use crate::state::CompositorState;
 
@@ -15,6 +15,7 @@ pub(crate) struct ReduceCtx<'a, 'b> {
     pub(crate) check_obstructing_visibility: bool,
     pub(crate) preserve_obstructing: bool,
     pub(crate) prev_focus: Option<WindowId>,
+    pub(crate) raise_dragged_window: Option<(WindowId, Rect)>,
 }
 
 impl<'a, 'b> ReduceCtx<'a, 'b> {
@@ -33,6 +34,7 @@ impl<'a, 'b> ReduceCtx<'a, 'b> {
             check_obstructing_visibility: false,
             preserve_obstructing: false,
             prev_focus,
+            raise_dragged_window: None,
         }
     }
 }

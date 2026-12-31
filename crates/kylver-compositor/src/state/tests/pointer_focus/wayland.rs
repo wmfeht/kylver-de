@@ -139,7 +139,7 @@ impl<C: Dispatch<WlRegistry, ()> + 'static> TestClient<C> {
 pub(in crate::state::tests) struct TestWindow {
     pub surface: WlSurface,
     pub xdg: XdgSurface,
-    top: XdgToplevel,
+    pub top: XdgToplevel,
 }
 
 impl TestWindow {

@@ -62,6 +62,7 @@ fn action_may_change_floating(action: &Action) -> bool {
         Action::ToggleFloating { .. }
             | Action::ToggleFocusedFloating
             | Action::SetFloatingRect { .. }
+            | Action::UpdateDraggedFloatingWindow { .. }
             | Action::BeginMove { .. }
             | Action::BeginResize { .. }
             | Action::UpdateGrab { .. }
@@ -98,6 +99,7 @@ fn action_skips_tab_badge_refresh(action: &Action) -> bool {
         action,
         Action::FocusWindow { .. }
             | Action::UpdateGrab { .. }
+            | Action::UpdateDraggedFloatingWindow { .. }
             | Action::WindowCommittedSize { .. }
             | Action::SetWindowSizeHints { .. }
             | Action::OverviewHoverItem(_)
@@ -123,6 +125,7 @@ fn action_should_broadcast(action: &Action) -> bool {
     !matches!(
         action,
         Action::UpdateGrab { .. }
+            | Action::UpdateDraggedFloatingWindow { .. }
             | Action::WindowCommittedSize { .. }
             | Action::SetWindowSizeHints { .. }
             | Action::OverviewHoverItem(_)
@@ -756,6 +759,10 @@ impl KylverState {
             if !ctx.was_overview {
                 self.cancel_three_finger_layout_swipe();
                 self.close_hdr_popover();
+                if self.dnd_active {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    self.cancel_dnd(serial, self.elapsed_ms());
+                }
             } else {
                 self.active_swipe = None;
             }
@@ -827,7 +834,7 @@ impl KylverState {
         }
     }
 
-    pub(super) fn dispatch_rule_action(&mut self, action: Action) {
+    pub(crate) fn dispatch_rule_action(&mut self, action: Action) {
         let prev = self.suppress_placement_override;
         self.suppress_placement_override = true;
         self.dispatch(action);
