@@ -3,6 +3,7 @@
 mod actions;
 mod clients;
 mod harness;
+mod probes;
 
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
@@ -47,10 +48,10 @@ impl Test for PortalGlobalShortcutsTest {
         TestInfo {
             id: "portal-global-shortcuts".to_owned(),
             description: Some(
-                "xx-hotkey-v1, kylver_portal_bridge_manager_v1 v3 hotkey sessions, GlobalShortcuts v2 persistence/ConfigureShortcuts/prompt fail-closed, safe-trigger policy, exclusivity, lone modifier taps, inhibit/lock rules, and security context gating"
+                "Stateful interleaved model for GlobalHotkeyEngine, xx-hotkey-v1, kylver_portal_bridge_manager_v1 v3, GlobalShortcuts v2 over D-Bus, app-shortcuts.toml persistence, consumption, lone modifier taps, keyboard-shortcuts-inhibit-v1, ext-session-lock, compositor bind precedence, Settings revocation, sandbox gating, and reconnect/resync"
                     .to_owned(),
             ),
-            max_steps: Some(24),
+            max_steps: Some(40),
             bug: None,
             services: None,
             hosts: vec!["global_shortcuts".to_owned()],
