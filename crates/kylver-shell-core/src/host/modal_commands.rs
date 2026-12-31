@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_services::polkit::PolkitPromptKind;
-
+use super::auto_modal::polkit_modal_args;
 use super::transport::HostTransport;
 use super::{
     CommandResult, HostRuntime, POLKIT_MODAL_EXTENSION_ID, PORTAL_PICKER_MODAL_EXTENSION_ID,
@@ -14,6 +13,7 @@ impl<T: HostTransport> HostRuntime<T> {
         args: &[String],
     ) -> Result<serde_json::Value, String> {
         match action {
+            "expect" => self.expect_polkit(args),
             "unlockDrive" | "unlock_drive" | "unlock-drive" => self.unlock_drive(args),
             "status" | "state" | "snapshot" => {
                 let snapshot = self.hub.polkit().snapshot();
@@ -101,28 +101,30 @@ impl<T: HostTransport> HostRuntime<T> {
         }))
     }
 
+    fn expect_polkit(&self, args: &[String]) -> CommandResult {
+        let [command, reason] = args else {
+            return Err("polkit expect requires <command> <reason>".to_owned());
+        };
+        let receipt = self
+            .hub
+            .polkit()
+            .expect(command, reason)
+            .map_err(|err| err.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "command": receipt.command,
+            "reason": receipt.reason,
+            "ttl_secs": receipt.ttl_secs,
+        }))
+    }
+
     fn show_polkit(&self) -> CommandResult {
         let modal_args = self
             .hub
             .polkit()
             .snapshot()
             .active
-            .map(|active| match active.kind {
-                PolkitPromptKind::DriveUnlock { device, label } => serde_json::json!({
-                    "mode": "drive_unlock",
-                    "cookie": active.cookie,
-                    "action_id": active.action_id,
-                    "message": active.message,
-                    "device": device,
-                    "label": label,
-                }),
-                PolkitPromptKind::Polkit => serde_json::json!({
-                    "mode": "polkit",
-                    "cookie": active.cookie,
-                    "action_id": active.action_id,
-                    "message": active.message,
-                }),
-            })
+            .map(|active| polkit_modal_args(&active))
             .unwrap_or_else(|| serde_json::json!({}));
         self.auto_modal()
             .open(POLKIT_MODAL_EXTENSION_ID, modal_args, |_| true);

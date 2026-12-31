@@ -281,6 +281,107 @@ fn handle_shell_command_routes_polkit_unlock_drive_and_portal_picker() {
     check_picker(&mut runtime, &records);
 }
 
+#[test]
+fn handle_shell_command_routes_polkit_expect_and_propagates_modal_args() {
+    use kylver_services::polkit::PolkitIdentity;
+    use std::collections::BTreeMap;
+
+    let (mut runtime, records) = new_test_host(DisplayCutouts::empty());
+
+    // Wrong arg count and empty fields must return errors cleanly.
+    runtime.handle_shell_command(
+        CommandRoute {
+            seq: 10,
+            target: "polkit",
+            action: "expect",
+        },
+        r#"["only-command"]"#,
+    );
+    assert!(
+        !records
+            .lock()
+            .expect("records")
+            .shell_replies
+            .last()
+            .expect("reply")
+            .1
+    );
+
+    runtime.handle_shell_command(
+        CommandRoute {
+            seq: 11,
+            target: "polkit",
+            action: "expect",
+        },
+        r#"["pacman -Syu", ""]"#,
+    );
+    assert!(
+        !records
+            .lock()
+            .expect("records")
+            .shell_replies
+            .last()
+            .expect("reply")
+            .1
+    );
+
+    // Valid registration via Kylver shell dispatch.
+    runtime.handle_shell_command(
+        CommandRoute {
+            seq: 12,
+            target: "polkit",
+            action: "expect",
+        },
+        r#"["pacman -Syu", "Install system updates"]"#,
+    );
+    {
+        let rec = records.lock().expect("records");
+        let (seq, ok, payload) = rec.shell_replies.last().expect("expect reply");
+        assert_eq!(*seq, 12);
+        assert!(*ok, "polkit expect should succeed: {payload}");
+        let parsed: serde_json::Value = serde_json::from_str(payload).expect("json");
+        assert_eq!(parsed["ok"], serde_json::json!(true));
+        assert_eq!(parsed["command"], serde_json::json!("pacman -Syu"));
+        assert_eq!(
+            parsed["reason"],
+            serde_json::json!("Install system updates")
+        );
+        assert_eq!(parsed["ttl_secs"], serde_json::json!(60));
+    }
+
+    let mut details = BTreeMap::new();
+    details.insert("program".to_owned(), "/usr/bin/pacman".to_owned());
+    details.insert("command_line".to_owned(), "/usr/bin/pacman -Syu".to_owned());
+    let _rx = runtime.hub.polkit().enqueue_test_prompt_with_details(
+        "expect-cookie-1",
+        "org.freedesktop.policykit.exec",
+        "Authenticate to run pacman",
+        "dialog-password",
+        details,
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+
+    let active = runtime.hub.polkit().snapshot().active.expect("active");
+    assert_eq!(
+        active.expected_reason.as_deref(),
+        Some("Install system updates")
+    );
+    let modal_args = super::super::auto_modal::polkit_modal_args(&active);
+    assert_eq!(
+        modal_args["expected_reason"],
+        serde_json::json!("Install system updates")
+    );
+    assert_eq!(
+        modal_args["details"]["command_line"],
+        serde_json::json!("/usr/bin/pacman -Syu")
+    );
+    assert!(runtime.hub.polkit().cancel("expect-cookie-1"));
+}
+
 fn check_picker(runtime: &mut TestHost, records: &Records) {
     // 3. portal-picker status & cancel
     let _rx = runtime

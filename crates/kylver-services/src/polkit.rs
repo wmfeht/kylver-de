@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -93,6 +94,10 @@ pub struct PolkitPrompt {
     pub error_message: Option<String>,
     #[serde(default)]
     pub session_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<PolkitRequester>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +135,13 @@ pub use validation::{
     validate_polkit_cookie, validate_polkit_username,
 };
 
+mod attribution;
+pub use attribution::{PolkitRequester, detect_pkexec_requester, detect_pkexec_requester_in};
+mod expect;
+pub use expect::{
+    DEFAULT_EXPECT_TTL, ExpectationReceipt, ExpectationStore, PKEXEC_TRUNC_PREFIX_LEN,
+    PKEXEC_TRUNC_SEP, PKEXEC_TRUNC_SUFFIX_LEN, PKEXEC_TRUNCATED_LEN, command_matches,
+};
 mod helpers;
 pub use helpers::{HelperLine, SecretBytes, SubmitOutcome, parse_helper_line};
 mod registration;
@@ -171,7 +183,10 @@ impl PolkitState {
 
 struct PolkitAgentInner {
     helpers: PolkitHelperConfig,
+    proc_root: PathBuf,
+    target_uid: u32,
     state: RwLock<PolkitState>,
+    expectations: Mutex<ExpectationStore>,
     next_attempt_id: AtomicU64,
     active_sessions: Mutex<HashMap<String, submission::ActiveSession>>,
     subscribers: Mutex<Vec<Subscriber>>,
@@ -200,6 +215,7 @@ impl PolkitAgentInner {
     fn enqueue_polkit_prompt(
         self: &Arc<Self>,
         request: PromptRequest,
+        requester: Option<PolkitRequester>,
         reply_tx: Option<oneshot::Sender<Result<(), PolkitDbusError>>>,
     ) -> Result<(), PolkitDbusError> {
         let PromptRequest {
@@ -211,7 +227,9 @@ impl PolkitAgentInner {
             identities,
         } = request;
         let selected_identity = select_default_identity(&identities);
-        let prompt = PolkitPrompt {
+        let program = details.get("program").cloned();
+        let command_line = details.get("command_line").cloned();
+        let mut prompt = PolkitPrompt {
             cookie,
             kind: PolkitPromptKind::Polkit,
             action_id,
@@ -226,6 +244,8 @@ impl PolkitAgentInner {
             info_message: None,
             error_message: None,
             session_active: false,
+            requester,
+            expected_reason: None,
         };
         let is_front = {
             let mut st = self
@@ -238,6 +258,12 @@ impl PolkitAgentInner {
                     prompt.cookie
                 )));
             }
+            // Lock order is strictly state -> expectations so duplicate cookies never consume an entry.
+            prompt.expected_reason = self
+                .expectations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take_matching(program.as_deref(), command_line.as_deref(), Instant::now());
             // Polkit prompts take priority ahead of queued DriveUnlock prompts.
             let insert_pos = st
                 .prompts
@@ -438,6 +464,25 @@ impl PolkitDbusInterface {
         }
         let resolved = parse_polkit_identities(&identities);
         let ordered_details: BTreeMap<String, String> = details.into_iter().collect();
+        let proc_root = self.inner.proc_root.clone();
+        let target_uid = self.inner.target_uid;
+        let program = ordered_details.get("program").cloned();
+        let command_line = ordered_details.get("command_line").cloned();
+        let requester = if program.is_some() || command_line.is_some() {
+            tokio::task::spawn_blocking(move || {
+                detect_pkexec_requester_in(
+                    &proc_root,
+                    target_uid,
+                    program.as_deref(),
+                    command_line.as_deref(),
+                )
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
         let (reply_tx, reply_rx) = oneshot::channel();
         self.inner.enqueue_polkit_prompt(
             PromptRequest {
@@ -448,6 +493,7 @@ impl PolkitDbusInterface {
                 cookie,
                 identities: resolved,
             },
+            requester,
             Some(reply_tx),
         )?;
         match reply_rx.await {
@@ -484,13 +530,30 @@ impl PolkitAgent {
 
     #[must_use]
     pub fn offline_with_helpers(helpers: PolkitHelperConfig) -> Self {
+        Self::build(
+            helpers,
+            PathBuf::from("/proc"),
+            rustix::process::getuid().as_raw(),
+        )
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn offline_with_proc_root(proc_root: PathBuf, target_uid: u32) -> Self {
+        Self::build(PolkitHelperConfig::default(), proc_root, target_uid)
+    }
+
+    fn build(helpers: PolkitHelperConfig, proc_root: PathBuf, target_uid: u32) -> Self {
         Self {
             inner: Arc::new(PolkitAgentInner {
                 helpers,
+                proc_root,
+                target_uid,
                 state: RwLock::new(PolkitState {
                     registered: false,
                     prompts: VecDeque::new(),
                 }),
+                expectations: Mutex::new(ExpectationStore::default()),
                 next_attempt_id: AtomicU64::new(0),
                 active_sessions: Mutex::new(HashMap::new()),
                 subscribers: Mutex::new(Vec::new()),
@@ -499,6 +562,18 @@ impl PolkitAgent {
                 rt_handle: Mutex::new(None),
             }),
         }
+    }
+
+    pub fn expect(
+        &self,
+        command: impl AsRef<str>,
+        reason: impl AsRef<str>,
+    ) -> Result<ExpectationReceipt, ServiceError> {
+        self.inner
+            .expectations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register(command.as_ref(), reason.as_ref(), Instant::now())
     }
 
     pub fn attach_runtime(&self, rt: &tokio::runtime::Handle) {
@@ -567,6 +642,12 @@ impl PolkitAgent {
         details: BTreeMap<String, String>,
         identities: Vec<PolkitIdentity>,
     ) -> oneshot::Receiver<Result<(), PolkitDbusError>> {
+        let requester = detect_pkexec_requester_in(
+            &self.inner.proc_root,
+            self.inner.target_uid,
+            details.get("program").map(String::as_str),
+            details.get("command_line").map(String::as_str),
+        );
         let (tx, rx) = oneshot::channel();
         if let Err(err) = self.inner.enqueue_polkit_prompt(
             PromptRequest {
@@ -577,6 +658,7 @@ impl PolkitAgent {
                 cookie: cookie.into(),
                 identities,
             },
+            requester,
             Some(tx),
         ) {
             let (err_tx, err_rx) = oneshot::channel();
@@ -623,6 +705,8 @@ impl PolkitAgent {
                         info_message: None,
                         error_message: None,
                         session_active: false,
+                        requester: None,
+                        expected_reason: None,
                     },
                     attempt_id: 0,
                     reply_tx: None,
@@ -685,6 +769,8 @@ impl PolkitAgent {
     }
 }
 
+#[cfg(test)]
+mod expect_attribution_tests;
 #[cfg(test)]
 mod socket_tests;
 #[cfg(test)]
