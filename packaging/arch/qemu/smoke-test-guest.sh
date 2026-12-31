@@ -100,14 +100,17 @@ SYSTEMD_UNITS=(
   /usr/lib/systemd/user/xdg-desktop-portal-kylver.service
 )
 
-MIN_EXTENSIONS=23
+MIN_EXTENSIONS=18
+MIN_SEARCH_PROVIDERS=5
+MIN_SYNC_TARGETS=17
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] Would verify pacman database (`pacman -Q kylver-de` and `pacman -Qk kylver-de`)\n'
   printf '[dry-run] Would verify 7 binaries in /usr/bin and zero missing ldd libraries: %s\n' "${BINARIES[*]}"
-  printf '[dry-run] Would verify PAM policy, Wayland session, desktop entry, portal descriptors, 3 D-Bus services, 5 systemd units, emojis.json, input.toml, and >= %d bundled extensions\n' "${MIN_EXTENSIONS}"
+  printf '[dry-run] Would verify PAM policy, Wayland session, desktop entry, portal descriptors, 3 D-Bus services, 5 systemd units, preset, NVIDIA profile, license, emojis.json, input.toml, rules/kylver-settings.toml, >= %d extensions, >= %d search providers, and >= %d sync targets\n' \
+    "${MIN_EXTENSIONS}" "${MIN_SEARCH_PROVIDERS}" "${MIN_SYNC_TARGETS}"
   printf '[dry-run] Would verify systemd user unit syntax via `systemd-analyze`\n'
-  printf '[dry-run] Would verify `kylver --version` and `kylverctl --help`\n'
+  printf '[dry-run] Would verify `kylver --version`, `kylverctl --help`, and `kylverctl login-manager status --root <tmp>`\n'
   if [[ "${REQUIRE_SESSION}" -eq 1 ]]; then
     printf '[dry-run] Would require live session (`kylverctl ping`, `kylver-shell`, `kylver-portal`)\n'
   else
@@ -150,8 +153,8 @@ for bin in "${BINARIES[@]}"; do
   fi
 
   if ldd_out="$(ldd "${bin_path}" 2>&1)"; then
-    if printf '%s\n' "${ldd_out}" | grep -q "not found"; then
-      missing_libs="$(printf '%s\n' "${ldd_out}" | grep "not found" | tr '\n' '; ')"
+    if grep -q "not found" <<< "${ldd_out}"; then
+      missing_libs="$(grep "not found" <<< "${ldd_out}" | tr '\n' '; ')"
       fail "missing shared libraries for ${bin_path}: ${missing_libs}"
     else
       pass "ldd clean (zero missing libraries): ${bin_path}"
@@ -208,7 +211,11 @@ done
 
 for asset_file in \
   /usr/share/kylver/emojis/emojis.json \
-  /usr/share/kylver/input.toml; do
+  /usr/share/kylver/input.toml \
+  /usr/share/kylver/rules/kylver-settings.toml \
+  /usr/lib/systemd/user-preset/90-kylver.preset \
+  /usr/share/nvidia/nvidia-application-profiles-rc.d/50-kylver.json \
+  /usr/share/licenses/kylver-de/LICENSE; do
   if [[ -s "${asset_file}" ]]; then
     pass "bundled asset present: ${asset_file}"
   else
@@ -216,22 +223,31 @@ for asset_file in \
   fi
 done
 
-ext_count=0
-if [[ -d /usr/share/kylver/extensions ]]; then
-  shopt -s nullglob
-  for manifest in /usr/share/kylver/extensions/kylver.*/manifest.toml; do
-    if [[ -f "${manifest}" ]]; then
-      ext_count=$((ext_count + 1))
-    fi
-  done
-  shopt -u nullglob
-fi
+check_plugin_dir() {
+  local label="$1"
+  local dir="$2"
+  local min_count="$3"
+  local count=0
+  if [[ -d "${dir}" ]]; then
+    shopt -s nullglob
+    local manifest
+    for manifest in "${dir}"/kylver.*/manifest.toml; do
+      if [[ -f "${manifest}" ]]; then
+        count=$((count + 1))
+      fi
+    done
+    shopt -u nullglob
+  fi
+  if [[ "${count}" -ge "${min_count}" ]]; then
+    pass "bundled ${label} verified: ${count} (>= ${min_count})"
+  else
+    fail "expected at least ${min_count} bundled ${label} under ${dir}, found ${count}"
+  fi
+}
 
-if [[ "${ext_count}" -ge "${MIN_EXTENSIONS}" ]]; then
-  pass "bundled extensions verified: ${ext_count} (>= ${MIN_EXTENSIONS})"
-else
-  fail "expected at least ${MIN_EXTENSIONS} bundled extensions under /usr/share/kylver/extensions, found ${ext_count}"
-fi
+check_plugin_dir "extensions" /usr/share/kylver/extensions "${MIN_EXTENSIONS}"
+check_plugin_dir "search providers" /usr/share/kylver/search_providers "${MIN_SEARCH_PROVIDERS}"
+check_plugin_dir "sync targets" /usr/share/kylver/sync "${MIN_SYNC_TARGETS}"
 
 # 4. Systemd user unit syntax verification
 if command -v systemd-analyze >/dev/null 2>&1; then
@@ -264,6 +280,14 @@ if /usr/bin/kylverctl --help >/dev/null 2>&1; then
 else
   fail "kylverctl --help failed"
 fi
+
+lm_tmp="$(mktemp -d)"
+if lm_out="$(/usr/bin/kylverctl login-manager status --root "${lm_tmp}" 2>&1)"; then
+  pass "kylverctl login-manager status --root <tmp> exited 0"
+else
+  fail "kylverctl login-manager status --root <tmp> failed: ${lm_out}"
+fi
+rm -rf "${lm_tmp}"
 
 # 6. Live session verification (enforced when --require-session or session detected)
 session_active=0

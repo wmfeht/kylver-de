@@ -52,6 +52,7 @@ RUN if [[ "${USE_RUSTUP}" == "1" ]]; then \
       pam \
       pipewire \
       pipewire-audio \
+      ffmpeg \
       wireplumber \
       xdg-desktop-portal \
       xorg-xwayland \

@@ -42,6 +42,12 @@ post_upgrade() {
 EOF
 }
 
+pre_remove() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --global disable kylver.service kylver-shell.service >/dev/null 2>&1 || true
+  fi
+}
+
 post_remove() {
   cat <<'EOF'
 ==> Kylver DE removed.

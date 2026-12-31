@@ -384,6 +384,7 @@ fn assert_install_notices(install_path: &Path) {
             "set -euo pipefail; source \"$1\"; \
              post_install 0.1.0-1; \
              post_upgrade 0.1.0-2 0.1.0-1; \
+             pre_remove 0.1.0-2; \
              post_remove 0.1.0-2",
         )
         .arg("--")

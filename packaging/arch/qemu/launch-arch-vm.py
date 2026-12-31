@@ -77,6 +77,8 @@ NATIVE_MAKEPKG_DEPS = (
     "systemd",
     "pam",
     "pipewire",
+    "pipewire-audio",
+    "ffmpeg",
     "wireplumber",
     "xdg-desktop-portal",
     "xorg-xwayland",

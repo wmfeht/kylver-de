@@ -14,6 +14,7 @@ REPO_NAME="kylver-local"
 USER_NAME="kylver"
 USER_PASSWORD="kylver"
 AUTOLOGIN_MODE="keep" # keep | enable | disable
+STOCK_MODE=0
 DRY_RUN=0
 
 usage() {
@@ -34,6 +35,9 @@ Options:
                          launch of `exec kylver --session`
   --no-autologin         Remove TTY1 autologin drop-in and managed ~/.bash_profile
                          auto-launch block
+  --stock                Install only kylver-de, VM Vulkan drivers, openssh, and
+                         sudo (omit foot, ttf-firacode-nerd,
+                         xdg-desktop-portal-gtk, and redundant PKGBUILD deps)
   --dry-run              Print planned provisioning steps without requiring root
                          or modifying the system
   -h, --help             Show this help message and exit
@@ -109,6 +113,10 @@ while [[ $# -gt 0 ]]; do
       AUTOLOGIN_MODE="disable"
       shift
       ;;
+    --stock)
+      STOCK_MODE=1
+      shift
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -139,27 +147,38 @@ if [[ -z "${REPO_DIR}" || "${REPO_DIR}" != /* ]]; then
   die "--repo-dir must be an absolute path (got '${REPO_DIR}')"
 fi
 
-PACKAGES=(
-  kylver-de
-  mesa
-  vulkan-virtio
-  vulkan-swrast
-  foot
-  ttf-firacode-nerd
-  xdg-desktop-portal-gtk
-  seatd
-  polkit
-  pipewire
-  wireplumber
-  dbus-broker
-  openssh
-  sudo
-)
+if [[ "${STOCK_MODE}" -eq 1 ]]; then
+  PACKAGES=(
+    kylver-de
+    vulkan-virtio
+    vulkan-swrast
+    openssh
+    sudo
+  )
+else
+  PACKAGES=(
+    kylver-de
+    mesa
+    vulkan-virtio
+    vulkan-swrast
+    foot
+    ttf-firacode-nerd
+    xdg-desktop-portal-gtk
+    seatd
+    polkit
+    pipewire
+    wireplumber
+    dbus-broker
+    openssh
+    sudo
+  )
+fi
 
 USER_GROUPS=(wheel video input seat render)
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   printf '[dry-run] Local pacman repo  : [%s] -> file://%s\n' "${REPO_NAME}" "${REPO_DIR}"
+  printf '[dry-run] Stock mode         : %s\n' "$([[ "${STOCK_MODE}" -eq 1 ]] && printf 'yes' || printf 'no')"
   printf '[dry-run] Packages           : %s\n' "${PACKAGES[*]}"
   printf '[dry-run] Services to enable : seatd.service, sshd.service (if installed)\n'
   printf '[dry-run] Test user          : %s (groups: %s, sudoers: /etc/sudoers.d/90-kylver-qemu)\n' \

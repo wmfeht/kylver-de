@@ -155,6 +155,45 @@ pub(super) fn assert_provisioning(arch_dir: &Path) {
     assert!(provision_stdout.contains("Server = file:///mnt/kylver-repo"));
     assert!(provision_stdout.contains("vulkan-virtio"));
     assert!(provision_stdout.contains("vulkan-swrast"));
+
+    let stock_dry = Command::new(arch_dir.join("qemu/kylver-qemu-provision.sh"))
+        .args(["--dry-run", "--stock", "--repo-dir", "/mnt/kylver-repo"])
+        .output()
+        .expect("run kylver-qemu-provision.sh --dry-run --stock");
+    assert!(
+        stock_dry.status.success(),
+        "kylver-qemu-provision.sh --dry-run --stock failed: {}",
+        String::from_utf8_lossy(&stock_dry.stderr)
+    );
+    let stock_stdout = String::from_utf8_lossy(&stock_dry.stdout);
+    assert!(stock_stdout.contains("[dry-run] Stock mode         : yes"));
+    let pkgs_line = stock_stdout
+        .lines()
+        .find(|line| line.starts_with("[dry-run] Packages"))
+        .expect("missing Packages line in --stock dry-run output");
+    for required in [
+        "kylver-de",
+        "vulkan-virtio",
+        "vulkan-swrast",
+        "openssh",
+        "sudo",
+    ] {
+        assert!(
+            pkgs_line.contains(required),
+            "--stock packages missing `{required}`: {pkgs_line}"
+        );
+    }
+    for extra in [
+        "foot",
+        "ttf-firacode-nerd",
+        "xdg-desktop-portal-gtk",
+        "mesa",
+    ] {
+        assert!(
+            !pkgs_line.contains(extra),
+            "--stock packages must omit extra `{extra}`: {pkgs_line}"
+        );
+    }
 }
 
 pub(super) fn assert_smoke_test(arch_dir: &Path) {
@@ -170,6 +209,10 @@ pub(super) fn assert_smoke_test(arch_dir: &Path) {
     let smoke_stdout = String::from_utf8_lossy(&smoke_dry.stdout);
     assert!(smoke_stdout.contains("pacman -Q kylver-de"));
     assert!(smoke_stdout.contains("kylverctl ping"));
+    assert!(smoke_stdout.contains("search providers"));
+    assert!(smoke_stdout.contains("sync targets"));
+    assert!(smoke_stdout.contains("rules/kylver-settings.toml"));
+    assert!(smoke_stdout.contains("login-manager status"));
 }
 
 pub(super) fn assert_headless_guest(arch_dir: &Path, temp: &Path, fake_image: &Path) {
@@ -409,6 +452,17 @@ pub(super) fn assert_mise_tasks(root: &Path) {
 pub(super) fn assert_launcher(root: &Path) {
     let launcher = root.join("packaging/arch/qemu/launch-arch-vm.py");
     assert!(launcher.is_file(), "missing {}", launcher.display());
+    let launcher_src = fs::read_to_string(&launcher).expect("read launch-arch-vm.py");
+    for dep in xtask::arch::ARCH_DEPENDS
+        .iter()
+        .chain(xtask::arch::ARCH_MAKEDEPENDS.iter())
+    {
+        let quoted = format!("\"{dep}\"");
+        assert!(
+            launcher_src.contains(&quoted),
+            "launch-arch-vm.py NATIVE_MAKEPKG_DEPS missing `{dep}`"
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
