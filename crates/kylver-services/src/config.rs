@@ -254,6 +254,7 @@ pub struct ShellConfig {
     pub audio: AudioPreferencesConfig,
     pub capture: CaptureConfig,
     pub extensions: ExtensionsConfig,
+    pub updates: kylver_tokens::UpdatesConfig,
 }
 
 impl Default for ShellConfig {
@@ -277,6 +278,7 @@ impl Default for ShellConfig {
             audio: AudioPreferencesConfig::default(),
             capture: CaptureConfig::default(),
             extensions: ExtensionsConfig::default(),
+            updates: kylver_tokens::UpdatesConfig::default(),
         }
     }
 }
@@ -481,6 +483,7 @@ impl ShellConfig {
             audio: self.audio.normalized(),
             capture: self.capture.normalized(),
             extensions: self.extensions.normalized(),
+            updates: self.updates,
         }
     }
 }

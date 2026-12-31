@@ -35,6 +35,7 @@ pub(in crate::host) fn save_shell_config(host: &LiveSettingsHost, cfg: &ShellCon
     };
     write_res.map_err(|err| format!("Failed to save shell.toml: {err}"))?;
     let _ = host.load_shell_config_tracked();
+    host.update_service.apply_config(cfg.updates);
     let _ = host.send_ipc(&ControlRequest::ShellReload);
     Ok(())
 }

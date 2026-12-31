@@ -118,7 +118,9 @@ fn hash_panel_state(panel: &PanelDrawSpec, panel_host: &MemfdPanelHost) -> u64 {
             fnv1a_mix_u64(&mut state_hash, u64::from(v.to_bits()));
         }
         fnv1a_mix_u64(&mut state_hash, u64::from(br.blur_px));
-        fnv1a_mix_u64(&mut state_hash, u64::from(br.corner_radius_px.to_bits()));
+        for r in br.corner_radii_px {
+            fnv1a_mix_u64(&mut state_hash, u64::from(r.to_bits()));
+        }
         fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_radius_px.to_bits()));
         fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_offset[0].to_bits()));
         fnv1a_mix_u64(&mut state_hash, u64::from(br.shadow_offset[1].to_bits()));
@@ -265,35 +267,17 @@ fn resolve_window_ssd_chrome<'a>(
     win_id: WindowId,
     is_fullscreen: bool,
     has_deco_plan: bool,
-) -> (SsdInsets, f32, Option<&'a PendingSsdDraw>) {
+) -> (SsdInsets, [f32; 4], SsdInsets, Option<&'a PendingSsdDraw>) {
     let Some((ssd_spec, pending)) = input.window_ssd_specs.get(&win_id) else {
-        return (SsdInsets::ZERO, 0.0, None);
+        return (SsdInsets::ZERO, [0.0; 4], SsdInsets::ZERO, None);
     };
-    let (insets, radius) = super::render_windows::resolve_window_ssd_geometry(
+    let (insets, radii, chrome_insets) = super::render_windows::resolve_window_ssd_geometry(
         *input.ssd_metrics,
         (ssd_spec, pending.as_ref()),
         is_fullscreen,
         has_deco_plan,
     );
-    (insets, radius, pending.as_ref())
-}
-
-fn compute_window_deco_radius(
-    deco_plan: Option<WindowDecorationPlan>,
-    pose_scale: f32,
-    is_fullscreen: bool,
-) -> f32 {
-    if is_fullscreen {
-        return 0.0;
-    }
-    let raw_max = deco_plan.map_or(0.0_f32, |p| {
-        p.client_radii.into_iter().fold(0.0_f32, f32::max)
-    });
-    if pose_scale < 0.999 {
-        raw_max * pose_scale.clamp(0.35, 1.0)
-    } else {
-        raw_max
-    }
+    (insets, radii, chrome_insets, pending.as_ref())
 }
 
 fn mix_deco_view_id(
@@ -372,10 +356,20 @@ fn mix_deco_plan_chrome(
     deco_commit_hash
 }
 
-fn hash_window_chrome_pose(hash: &mut u64, pose: &WindowPose, content_radius_px: f32) {
+fn hash_window_chrome_pose(
+    hash: &mut u64,
+    pose: &WindowPose,
+    frame_radii_px: [f32; 4],
+    content_radii_px: [f32; 4],
+) {
     hash_window_pose_transform(hash, pose);
     fnv1a_mix_u64(hash, u64::from(pose.opacity.to_bits()));
-    fnv1a_mix_u64(hash, u64::from(content_radius_px.to_bits()));
+    for r in frame_radii_px {
+        fnv1a_mix_u64(hash, u64::from(r.to_bits()));
+    }
+    for r in content_radii_px {
+        fnv1a_mix_u64(hash, u64::from(r.to_bits()));
+    }
 }
 
 fn project_chrome_content_and_halo(
@@ -415,10 +409,11 @@ fn hash_window_chrome_base(
     input: &DamageSnapshotInput<'_>,
     item: &OrderedVisibleWindow,
     pose: &WindowPose,
-    content_radius_px: f32,
+    frame_radii_px: [f32; 4],
+    content_radii_px: [f32; 4],
 ) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    hash_window_chrome_pose(&mut hash, pose, content_radius_px);
+    hash_window_chrome_pose(&mut hash, pose, frame_radii_px, content_radii_px);
     for v in [
         u64::from(item.committed_size.width as u32),
         u64::from(item.committed_size.height as u32),
@@ -437,13 +432,14 @@ fn hash_window_chrome_base(
 fn build_window_chrome_element(
     input: &DamageSnapshotInput<'_>,
     item: &OrderedVisibleWindow,
-    pose_and_rects: (&WindowPose, Rect, Rect, f32),
+    pose_and_rects: (&WindowPose, Rect, Rect, [f32; 4], [f32; 4]),
     chrome_extras: (Option<&PendingSsdDraw>, Option<WindowDecorationPlan>),
 ) -> Option<TrackedDamageElement> {
-    let (pose, visual_rect, content_rect, content_radius_px) = pose_and_rects;
+    let (pose, visual_rect, content_rect, frame_radii_px, content_radii_px) = pose_and_rects;
     let (pending_ssd, deco_plan) = chrome_extras;
     let mut chrome_logical = visual_rect;
-    let mut chrome_hash = hash_window_chrome_base(input, item, pose, content_radius_px);
+    let mut chrome_hash =
+        hash_window_chrome_base(input, item, pose, frame_radii_px, content_radii_px);
     if let Some(ssd) = pending_ssd {
         fnv1a_mix_u64(&mut chrome_hash, ssd.content_revision);
         let win_is_hdr = window_is_native_hdr(input.state, ssd.window_id, input.hdr_ctx.output_id);
@@ -513,10 +509,10 @@ fn resolve_chrome_ring_damage(
 
 fn push_rune_window_damage_element(
     input: &DamageSnapshotInput<'_>,
-    win_and_surf: (WindowId, &WlSurface, &WindowPose, Rect),
+    win_and_surf: (WindowId, &WlSurface, &WindowPose, Rect, [f32; 4]),
     out: &mut Vec<TrackedDamageElement>,
 ) -> bool {
-    let (win_id, wl_surface, pose, content_rect) = win_and_surf;
+    let (win_id, wl_surface, pose, content_rect, content_radii_px) = win_and_surf;
     let Some(rune_surf) = input.state.rune_surfaces.surface(&wl_surface.id()) else {
         return false;
     };
@@ -538,6 +534,9 @@ fn push_rune_window_damage_element(
         panel_surf.last_frame_seq().map_or(u64::MAX, u64::from),
     );
     fnv1a_mix_u64(&mut rune_hash, u64::from(pose.opacity.to_bits()));
+    for r in content_radii_px {
+        fnv1a_mix_u64(&mut rune_hash, u64::from(r.to_bits()));
+    }
     if !rune_pose.is_identity_transform() {
         fnv1a_mix_u64(&mut rune_hash, 0x3D00_0001);
         hash_window_pose_transform(&mut rune_hash, &rune_pose);
@@ -593,7 +592,8 @@ fn build_window_node_damage_element(
         pose: Some(&quad.pose),
         uv_rect: quad.uv_rect,
         opacity: quad.effective_opacity(),
-        corner_radius_px: quad.corner_radius_px,
+        corner_radii_px: quad.corner_radii_px,
+        clip_rect: quad.clip_rect,
         color_uniforms: color.uniforms,
         icc_digest: color.icc_digest,
     };
@@ -615,7 +615,13 @@ fn push_window_surface_elements(
     if matches!(window, ManagedWindow::Wayland(_))
         && push_rune_window_damage_element(
             input,
-            (win_id, &wl_surface, layout.pose, layout.content_rect),
+            (
+                win_id,
+                &wl_surface,
+                layout.pose,
+                layout.content_rect,
+                layout.content_radii_px,
+            ),
             out,
         )
     {
@@ -653,7 +659,7 @@ fn push_single_managed_window_damage(
     out: &mut Vec<TrackedDamageElement>,
 ) {
     let deco_plan = input.window_decorations.get(&item.id).copied();
-    let (insets, ssd_radius_px, pending_ssd) =
+    let (insets, ssd_radii_px, chrome_insets, pending_ssd) =
         resolve_window_ssd_chrome(input, item.id, item.fullscreen, deco_plan.is_some());
     let snap_pixel_grid = should_snap_window_to_pixel_grid(
         &item.pose,
@@ -678,11 +684,10 @@ fn push_single_managed_window_damage(
         return;
     }
     let (eff_sx, eff_sy) = effective_pose.effective_scale();
-    let content_radius_px = ssd_radius_px.max(compute_window_deco_radius(
-        deco_plan,
-        eff_sx.min(eff_sy),
-        item.fullscreen,
-    ));
+    let deco_radii_px =
+        super::render_windows::compute_deco_radii(deco_plan, eff_sx.min(eff_sy), item.fullscreen);
+    let (frame_radii_px, content_radii_px) =
+        super::render_windows::resolve_window_radii(ssd_radii_px, deco_radii_px, chrome_insets);
 
     if let Some(chrome) = build_window_chrome_element(
         input,
@@ -691,7 +696,8 @@ fn push_single_managed_window_damage(
             &effective_pose,
             visual_rect,
             content_rect,
-            content_radius_px,
+            frame_radii_px,
+            content_radii_px,
         ),
         (pending_ssd, deco_plan),
     ) {
@@ -709,7 +715,7 @@ fn push_single_managed_window_damage(
         pose: &surface_pose,
         content_rect,
         clipped_content_rect: content_rect,
-        content_radius_px,
+        content_radii_px,
         geo_offset: window_geo_offset(input.state, item.id),
         anchor_offset,
         px_per_logical: input.px_per_logical,
@@ -762,7 +768,8 @@ fn push_surface_tree_damage(
             pose: None,
             uv_rect: resolved.src_uv,
             opacity,
-            corner_radius_px: 0.0,
+            corner_radii_px: [0.0; 4],
+            clip_rect: None,
             color_uniforms: color.uniforms,
             icc_digest: color.icc_digest,
         };
@@ -862,7 +869,8 @@ fn push_single_override_redirect_damage(
             pose: None,
             uv_rect: resolved.src_uv,
             opacity: 1.0,
-            corner_radius_px: 0.0,
+            corner_radii_px: [0.0; 4],
+            clip_rect: None,
             color_uniforms: color.uniforms,
             icc_digest: color.icc_digest,
         };
@@ -1098,7 +1106,8 @@ fn push_snapped_surface_tree_damage(
             pose: None,
             uv_rect: resolved.src_uv,
             opacity: 1.0,
-            corner_radius_px: 0.0,
+            corner_radii_px: [0.0; 4],
+            clip_rect: None,
             color_uniforms: color.uniforms,
             icc_digest: color.icc_digest,
         };
@@ -1255,7 +1264,7 @@ mod tests {
         let br = BackdropBlurRegion {
             rect: Rect::new(100.0, 100.0, 200.0, 40.0),
             blur_px: 16,
-            corner_radius_px: 8.0,
+            corner_radii_px: [8.0; 4],
             shadow_radius_px: 10.0,
             shadow_offset: [0.0, 4.0],
             shadow_color: [0.0, 0.0, 0.0, 0.5],

@@ -16,7 +16,7 @@ pub(super) fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
 
     let top_bar_region = BackdropBlurRegion {
         rect: Rect::new(0.0, 0.0, 1920.0, 34.0),
-        corner_radius_px: 0.0,
+        corner_radii_px: [0.0; 4],
         blur_px: 12,
         opacity_u8: 185,
         tint_rgba: [0.08, 0.10, 0.14, 0.55],
@@ -26,7 +26,7 @@ pub(super) fn bench_suite_4_backdrop_blur(rows: &mut Vec<BenchRow>) {
     };
     let quick_settings_region = BackdropBlurRegion {
         rect: Rect::new(1544.0, 46.0, 360.0, 456.0),
-        corner_radius_px: 14.0,
+        corner_radii_px: [14.0; 4],
         blur_px: 16,
         opacity_u8: 200,
         tint_rgba: [0.09, 0.11, 0.16, 0.62],

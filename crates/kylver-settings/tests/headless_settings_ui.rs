@@ -178,7 +178,7 @@ fn click_control(rt: &mut Panel, key: &str, context: &str) {
 
 #[test]
 fn renders_all_fifteen_pages_cpu_only_with_instances_and_r8_atlas() {
-    assert_eq!(SettingsPage::ALL.len(), 17);
+    assert_eq!(SettingsPage::ALL.len(), 18);
     assert_eq!(NAV_GROUPS.len(), 4);
 
     let viewports = [
@@ -548,6 +548,7 @@ fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::E
         SettingsPage::Bluetooth => pages::bluetooth::build(probe, &mut menu_layer),
         SettingsPage::PowerLock => pages::power_lock::build(probe, &mut menu_layer),
         SettingsPage::Startup => pages::startup::build(probe, &mut menu_layer),
+        SettingsPage::Updates => pages::updates::build(probe),
         SettingsPage::System => pages::system::build(probe),
     }
 }
@@ -555,6 +556,9 @@ fn build_page_elements(probe: &SettingsState, page: SettingsPage) -> Vec<rune::E
 fn assert_sidebar_matches_render_for_all_pages(query: &str) {
     let (_probe_host, mut probe) = page_state(SettingsPage::Appearance);
     for page in SettingsPage::ALL {
+        if page == SettingsPage::Updates && !kylver_tokens::updates::updater_enabled() {
+            continue;
+        }
         probe.navigate_to(page);
         probe.search_query.replace_text(query);
         let sidebar = probe.page_matches_search(page);

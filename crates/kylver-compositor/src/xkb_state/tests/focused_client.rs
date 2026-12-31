@@ -33,6 +33,7 @@ pub(super) struct KbdClient {
     binding: Binding,
     pub(super) key_count: usize,
     pub(super) key_events: Vec<(u32, wl_keyboard::KeyState)>,
+    pub(super) last_enter_keys: Option<Vec<u32>>,
 }
 
 delegate_dispatch!(KbdClient: [wl_registry::WlRegistry: ()] => TestDispatch);
@@ -130,6 +131,16 @@ impl HandleEvent<wl_keyboard::WlKeyboard> for KbdClient {
         _: (&wl_keyboard::WlKeyboard, &QueueHandle<Self>),
     ) {
         match event {
+            wl_keyboard::Event::Enter { keys, .. } => {
+                let decoded = keys
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
+                self.last_enter_keys = Some(decoded);
+            }
             wl_keyboard::Event::Key {
                 key, state: value, ..
             } => {

@@ -50,6 +50,7 @@ pub mod wallpaper_exr;
 pub mod wallpaper_hdr;
 pub mod wallpaper_hdr_resize;
 mod wallpaper_ultrahdr;
+pub mod xdg_foreign;
 pub mod xkb_state;
 pub mod xwayland;
 

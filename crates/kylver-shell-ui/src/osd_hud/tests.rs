@@ -451,3 +451,25 @@ fn osd_surface_handles_ipc_click_through_and_virtual_clock() {
     }
     assert!(Duration::from_millis(EXIT_ANIMATION_MS) > Duration::ZERO);
 }
+
+#[test]
+fn osd_show_clamps_direct_payload_percent_to_150() {
+    let mut state = OsdState::new();
+    for (input, expected_pct, expected_has_progress) in [
+        (Some(250), 150, true),
+        (Some(150), 150, true),
+        (Some(0), 0, true),
+        (None, 0, false),
+    ] {
+        let _ = state.reduce(OsdAction::Show {
+            payload: OsdPayload {
+                percent: input,
+                ..OsdPayload::default()
+            },
+            default_icon: Some("volume"),
+            now_ms: 10,
+        });
+        assert_eq!(state.percent, expected_pct, "input={input:?}");
+        assert_eq!(state.has_progress, expected_has_progress, "input={input:?}");
+    }
+}

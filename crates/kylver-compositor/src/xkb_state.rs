@@ -759,6 +759,8 @@ impl XkbRuntimeState {
             state.sync_lock_keyboard_focus();
         }
         let allow_focus_delivery = Self::allow_focus_delivery(state, keyboard);
+        let clear_unfocused_forwarded =
+            keyboard.current_focus().is_none() && !keyboard.is_grabbed();
 
         let (keymap_names, live_layout) = Self::read_live_xkb_layouts(state, keyboard);
         let preserved_group = self.group_to_preserve(live_layout, keymap_names.len());
@@ -774,7 +776,12 @@ impl XkbRuntimeState {
                 release_serial,
                 time_ms,
                 |state, modifiers, _| {
-                    Self::filter_release(state, modifiers, code, allow_focus_delivery)
+                    Self::filter_release(
+                        state,
+                        modifiers,
+                        code,
+                        allow_focus_delivery || clear_unfocused_forwarded,
+                    )
                 },
             );
         }
@@ -1783,6 +1790,62 @@ mod tests {
         );
         assert_ctrl_alt_released(&state.modifiers);
         assert!(xkb_runtime.pressed_keycodes().is_empty());
+    }
+
+    #[test]
+    fn pause_reset_while_locked_clears_forwarded_keys_before_refocus() {
+        const EV_A: u32 = 30;
+        let code_a = Keycode::new(EV_A + 8);
+
+        let (mut session, mut state) = FocusedClient::for_pause();
+        let keyboard = state.keyboard.clone();
+        let pre_lock_focus = keyboard.current_focus();
+        assert!(pre_lock_focus.is_some());
+
+        let mut xkb_runtime =
+            XkbRuntimeState::from_keyboard_handle(&keyboard, KeyboardConfig::default());
+        xkb_runtime.record_key_transition(code_a, KeyState::Pressed);
+        let _ = keyboard.input::<(), _>(
+            &mut state,
+            code_a,
+            KeyState::Pressed,
+            SERIAL_COUNTER.next_serial(),
+            10,
+            |state, modifiers, _| {
+                state.modifiers = *modifiers;
+                FilterResult::Forward
+            },
+        );
+        session.pump(&mut state);
+        assert!(
+            session
+                .client
+                .key_events
+                .contains(&(EV_A, wl_keyboard::KeyState::Pressed))
+        );
+
+        state.dispatch(Action::LockSession);
+        assert!(state.core.is_locked());
+        assert!(keyboard.current_focus().is_none());
+        session.pump(&mut state);
+        let key_events_while_locked = session.client.key_count;
+
+        let released = xkb_runtime.reset_pressed_keys_for_pause(
+            &mut state,
+            &keyboard,
+            SERIAL_COUNTER.next_serial(),
+            100,
+        );
+        assert_eq!(released, 1);
+        session.pump(&mut state);
+        assert_eq!(session.client.key_count, key_events_while_locked);
+
+        session.client.last_enter_keys = None;
+        state.dispatch(Action::SessionUnlocked);
+        keyboard.set_focus(&mut state, pre_lock_focus, SERIAL_COUNTER.next_serial());
+        session.pump(&mut state);
+
+        assert_eq!(session.client.last_enter_keys, Some(Vec::new()));
     }
 
     #[test]

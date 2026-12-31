@@ -260,9 +260,18 @@ impl KylverState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let (output_scale_120, transform) =
                 self.resolve_preferred_scale_and_transform(&guard.entered);
-            let scale_120 =
-                resolve_scale_120_for_sync(output_scale_120, guard.last_scale_120, target);
+            let output_scale_changed =
+                guard.last_output_scale_120 != 0 && guard.last_output_scale_120 != output_scale_120;
+            let scale_120 = resolve_scale_120_for_sync(
+                output_scale_120,
+                guard.last_scale_120,
+                ScaleSyncTarget {
+                    output_changed: target.output_changed || output_scale_changed,
+                    ..target
+                },
+            );
             emit_surface_v6_preferences(surface, &mut guard, scale_120, transform);
+            guard.last_output_scale_120 = output_scale_120;
             scale_120
         } else {
             let output_scale_120 = self.resolve_preferred_scale_and_transform(&[]).0;

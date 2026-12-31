@@ -197,6 +197,12 @@ pub enum Command {
         #[arg(long, default_value_t = false)]
         strict: bool,
     },
+
+    #[command(about = "Inspect install source, check cached update status, or apply updates")]
+    Update {
+        #[command(subcommand)]
+        command: crate::update::UpdateSubcommand,
+    },
 }
 
 impl Command {
@@ -238,7 +244,9 @@ impl Command {
             Self::Input { command } => command.to_request(),
             Self::Sync { command } => command.to_request(),
             Self::Quit => ControlRequest::Quit,
-            Self::Launch(_) | Self::Doctor { .. } | Self::Drive(_) => return None,
+            Self::Launch(_) | Self::Doctor { .. } | Self::Drive(_) | Self::Update { .. } => {
+                return None;
+            }
         })
     }
 }

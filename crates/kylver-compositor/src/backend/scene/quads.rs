@@ -100,7 +100,7 @@ pub(super) struct SurfaceQuadLayout<'a> {
     pub(super) pose: &'a WindowPose,
     pub(super) content_rect: Rect,
     pub(super) clipped_content_rect: Rect,
-    pub(super) content_radius_px: f32,
+    pub(super) content_radii_px: [f32; 4],
     pub(super) geo_offset: Point<i32, Logical>,
     pub(super) anchor_offset: (f32, f32),
     pub(super) px_per_logical: (f32, f32),
@@ -325,10 +325,10 @@ pub(super) fn build_root_surface_quad(
         clip_rect_with_uv(draw_rect, uv_rect, layout.clipped_content_rect)?;
     let mut quad = SceneQuad::new(child_pose_sharing_pivot(layout.pose, final_rect));
     quad.uv_rect = final_uv;
-    if layout.content_radius_px > 0.0 {
-        quad.clip_rect = Some(RoundedClipRect::new(
+    if layout.content_radii_px.iter().any(|&r| r > 0.0) {
+        quad.clip_rect = Some(RoundedClipRect::with_radii(
             layout.content_rect,
-            layout.content_radius_px,
+            layout.content_radii_px,
         ));
     }
     Some(quad)
@@ -352,10 +352,10 @@ pub(super) fn build_subsurface_quad(
         clip_rect_with_uv(sub_rect, resolved.src_uv, layout.clipped_content_rect)?;
     let mut quad = SceneQuad::new(child_pose_sharing_pivot(layout.pose, clipped_rect));
     quad.uv_rect = clipped_uv;
-    if layout.content_radius_px > 0.0 {
-        quad.clip_rect = Some(RoundedClipRect::new(
+    if layout.content_radii_px.iter().any(|&r| r > 0.0) {
+        quad.clip_rect = Some(RoundedClipRect::with_radii(
             layout.content_rect,
-            layout.content_radius_px,
+            layout.content_radii_px,
         ));
     }
     Some(quad)

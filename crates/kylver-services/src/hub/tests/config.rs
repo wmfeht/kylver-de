@@ -35,6 +35,33 @@ fn reload_syncs_committed_changes_even_when_the_shell_already_previews_them() {
 }
 
 #[test]
+fn watcher_reload_preserves_preview_when_disk_unchanged_and_clears_when_disk_changes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = ServicePaths::in_dir(dir.path());
+    let theme_path = paths.user_theme.clone().expect("user theme");
+    fs::create_dir_all(theme_path.parent().expect("parent")).expect("mkdir");
+    fs::write(&theme_path, "preset = \"nord\"\n").expect("write nord");
+
+    let hub = ServiceHub::with_paths(paths);
+    let _ = hub
+        .preview_theme_preset(Some("tokyo-night"))
+        .expect("preview tokyo-night");
+
+    let (snap, changed) = hub.inner.reload_theme_from_watcher();
+    assert!(!changed);
+    assert_eq!(snap.active_preset, "tokyo-night");
+    assert_eq!(hub.preview_theme_slug().as_deref(), Some("tokyo-night"));
+    assert_eq!(hub.snapshot().theme.active_preset, "tokyo-night");
+
+    fs::write(&theme_path, "preset = \"gruvbox-dark\"\n").expect("write gruvbox");
+    let (snap, changed) = hub.inner.reload_theme_from_watcher();
+    assert!(changed);
+    assert_eq!(snap.active_preset, "gruvbox-dark");
+    assert_eq!(hub.preview_theme_slug(), None);
+    assert_eq!(hub.snapshot().theme.active_preset, "gruvbox-dark");
+}
+
+#[test]
 fn shell_theme_variants_follow_previews_and_reload_without_tinting_sync_inputs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = ServicePaths::in_dir(dir.path());

@@ -483,3 +483,87 @@ fn observe_panel_requires_one_v12_manager_owning_the_surface() {
         assert!(!send(&state));
     }
 }
+
+#[test]
+fn explicit_manager_destroy_keeps_existing_panels_live_until_disconnect() {
+    use kylver_protocol::wayland::client::kylver_shell_manager_v1::{Edge, PanelLayer, PanelRole};
+
+    let (_dir, mut display, mut state, ..) = hdr::make_hdr_state("manager-destroy-live-panels");
+    let (conn, mut queue, mut client) = hdr::connect_client(&mut display, &mut state, 12);
+    let qh = queue.handle();
+    let surface = client
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&qh, ());
+    let manager = client.manager.take().expect("manager");
+    let panel = manager.create_panel(
+        &surface,
+        None,
+        PanelRole::Bar,
+        PanelLayer::Bar,
+        "bar".into(),
+        &qh,
+        (),
+    );
+    panel.set_exclusive_zone(Edge::Top, 36);
+    panel.set_visible(1);
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    assert_eq!(state.shell.panels().count(), 1);
+    let panel_id = state.shell.panels().next().expect("panel").id;
+    let output_id = state.core.focused_output();
+    assert_eq!(state.core.output(output_id).expect("output").insets.top, 36);
+
+    manager.destroy();
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    assert!(!state.shell.is_connected());
+    assert!(state.shell.has_mounted_panels());
+    assert_eq!(
+        state.shell.panels().count(),
+        1,
+        "explicit manager.destroy must leave live panels intact"
+    );
+    assert!(state.shell.panels().any(|p| p.id == panel_id));
+    state.sync_shell_exclusive_zone();
+    assert_eq!(
+        state.core.output(output_id).expect("output").insets.top,
+        36,
+        "live panel exclusive zone must persist after explicit manager.destroy"
+    );
+
+    panel.set_visible(0);
+    pump(
+        (&mut display, &mut state),
+        (&conn, &mut queue, &mut client),
+        4,
+    );
+    assert!(
+        !state
+            .shell
+            .panels()
+            .next()
+            .expect("panel still alive")
+            .visible
+    );
+
+    drop(panel);
+    drop(surface);
+    drop(queue);
+    drop(conn);
+    display
+        .dispatch_clients(&mut state)
+        .expect("dispatch disconnect");
+    assert_eq!(
+        state.shell.panels().count(),
+        0,
+        "disconnecting the client must prune remaining panels"
+    );
+}

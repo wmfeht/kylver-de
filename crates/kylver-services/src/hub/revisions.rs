@@ -25,13 +25,14 @@ pub enum ServiceSlice {
     Monitor,
     Polkit,
     PortalPicker,
+    Updates,
 }
 
 // Keep canonical iteration, initialization and both access paths in lockstep.
 macro_rules! revisions {
     ($($slice:ident => $field:ident),+ $(,)?) => {
         impl ServiceSlice {
-            pub const ALL: [Self; 20] = [$(Self::$slice),+];
+            pub const ALL: [Self; 21] = [$(Self::$slice),+];
         }
 
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +82,7 @@ revisions! {
     Monitor => monitor,
     Polkit => polkit,
     PortalPicker => portal_picker,
+    Updates => updates,
 }
 
 impl SliceRevisions {
@@ -88,7 +90,7 @@ impl SliceRevisions {
     pub fn changed_slices(&self, since: &Self) -> Vec<ServiceSlice> {
         ServiceSlice::ALL
             .into_iter()
-            .filter(|&slice| self.get(slice) != since.get(slice))
+            .filter(|&slice| self.get(slice) > since.get(slice))
             .collect()
     }
 
@@ -96,6 +98,6 @@ impl SliceRevisions {
     pub fn any_changed(&self, since: &Self, interest: &[ServiceSlice]) -> bool {
         interest
             .iter()
-            .any(|&slice| self.get(slice) != since.get(slice))
+            .any(|&slice| self.get(slice) > since.get(slice))
     }
 }

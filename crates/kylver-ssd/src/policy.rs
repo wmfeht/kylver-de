@@ -155,6 +155,29 @@ impl SsdInsets {
             (content.height.max(0.0) + inset.top + inset.bottom).max(0.0),
         )
     }
+
+    #[must_use]
+    pub fn mask_corner_radii(&self, radii: [f32; 4]) -> [f32; 4] {
+        let inset = self.sanitized();
+        let has_top = inset.top > 0.0;
+        let has_right = inset.right > 0.0;
+        let has_bottom = inset.bottom > 0.0;
+        let has_left = inset.left > 0.0;
+        [
+            if has_top || has_left { 0.0 } else { radii[0] },
+            if has_top || has_right { 0.0 } else { radii[1] },
+            if has_bottom || has_right {
+                0.0
+            } else {
+                radii[2]
+            },
+            if has_bottom || has_left {
+                0.0
+            } else {
+                radii[3]
+            },
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -325,6 +348,21 @@ impl SsdMetrics {
                 right: bw,
                 bottom: bw,
                 left: bw,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn chrome_insets(&self, style: DecorationStyle) -> SsdInsets {
+        match style {
+            DecorationStyle::None | DecorationStyle::TilingBorder => SsdInsets::ZERO,
+            DecorationStyle::TabStrip => SsdInsets {
+                top: sanitize_non_neg(self.tab_strip_height),
+                ..SsdInsets::ZERO
+            },
+            DecorationStyle::FloatingTitlebar => SsdInsets {
+                top: sanitize_non_neg(self.titlebar_height),
+                ..SsdInsets::ZERO
             },
         }
     }
@@ -681,5 +719,122 @@ mod tests {
             let normalized = SsdMetrics::from_tokens(&raw.clone().normalized());
             assert_eq!(metrics_bits(&direct), metrics_bits(&normalized));
         }
+    }
+
+    #[test]
+    fn mask_corner_radii_squares_corners_adjoining_positive_edges() {
+        let r = [4.0, 6.0, 8.0, 10.0];
+        assert_eq!(SsdInsets::ZERO.mask_corner_radii(r), r);
+        assert_eq!(
+            SsdInsets {
+                top: 1.0,
+                ..SsdInsets::ZERO
+            }
+            .mask_corner_radii(r),
+            [0.0, 0.0, 8.0, 10.0]
+        );
+        assert_eq!(
+            SsdInsets {
+                right: 1.0,
+                ..SsdInsets::ZERO
+            }
+            .mask_corner_radii(r),
+            [4.0, 0.0, 0.0, 10.0]
+        );
+        assert_eq!(
+            SsdInsets {
+                bottom: 1.0,
+                ..SsdInsets::ZERO
+            }
+            .mask_corner_radii(r),
+            [4.0, 6.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            SsdInsets {
+                left: 1.0,
+                ..SsdInsets::ZERO
+            }
+            .mask_corner_radii(r),
+            [0.0, 6.0, 8.0, 0.0]
+        );
+        assert_eq!(
+            SsdInsets {
+                top: 2.0,
+                left: 3.0,
+                ..SsdInsets::ZERO
+            }
+            .mask_corner_radii(r),
+            [0.0, 0.0, 8.0, 0.0]
+        );
+        assert_eq!(
+            SsdInsets {
+                bottom: 2.0,
+                right: 3.0,
+                ..SsdInsets::ZERO
+            }
+            .mask_corner_radii(r),
+            [4.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(
+            SsdInsets {
+                top: 2.0,
+                bottom: 2.0,
+                ..SsdInsets::ZERO
+            }
+            .mask_corner_radii(r),
+            [0.0; 4]
+        );
+        assert_eq!(
+            SsdInsets {
+                left: 2.0,
+                right: 2.0,
+                ..SsdInsets::ZERO
+            }
+            .mask_corner_radii(r),
+            [0.0; 4]
+        );
+        assert_eq!(SsdInsets::uniform(1.0).mask_corner_radii(r), [0.0; 4]);
+        assert_eq!(
+            SsdInsets {
+                top: -5.0,
+                right: f32::NAN,
+                bottom: f32::NEG_INFINITY,
+                left: 0.0,
+            }
+            .mask_corner_radii(r),
+            r
+        );
+    }
+
+    #[test]
+    fn chrome_insets_excludes_plain_tiling_border() {
+        let metrics = SsdMetrics::from_tokens(&SemanticTokens::dark_default());
+        assert_eq!(
+            metrics.chrome_insets(DecorationStyle::None),
+            SsdInsets::ZERO
+        );
+        assert!(
+            !metrics
+                .insets(DecorationStyle::TilingBorder, SsdWindowState::Focused)
+                .is_zero()
+        );
+        assert_eq!(
+            metrics.chrome_insets(DecorationStyle::TilingBorder),
+            SsdInsets::ZERO
+        );
+        assert_eq!(
+            metrics.chrome_insets(DecorationStyle::FloatingTitlebar),
+            SsdInsets {
+                top: metrics.titlebar_height,
+                ..SsdInsets::ZERO
+            }
+        );
+        assert_eq!(
+            metrics.chrome_insets(DecorationStyle::TabStrip),
+            SsdInsets {
+                top: metrics.tab_strip_height,
+                ..SsdInsets::ZERO
+            }
+        );
     }
 }

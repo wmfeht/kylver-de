@@ -56,6 +56,7 @@ impl StartMenuState {
             power_confirm_extension_overrides(&snapshot.config.extensions);
         state.bar_top_inset = compute_bar_top_inset(snapshot);
         state.launcher_shortcut = resolve_launcher_shortcut(&snapshot.keybinds);
+        state.update_indicator = update_indicator_from_snapshot(snapshot);
         state.last_slices = Some(snapshot.slices);
         state.rebuild_tree_rows();
         state
@@ -82,6 +83,10 @@ impl StartMenuState {
             snap.slices
                 .any_changed(&p, &[ServiceSlice::Launcher, ServiceSlice::Compositor])
         });
+        let updates_changed = prev.is_none_or(|p| {
+            snap.slices
+                .any_changed(&p, &[ServiceSlice::Updates, ServiceSlice::Config])
+        });
 
         self.last_slices = Some(snap.slices);
 
@@ -93,6 +98,13 @@ impl StartMenuState {
         }
         if config_changed {
             self.sync_config(snap, &mut changes);
+        }
+        if updates_changed {
+            let next_indicator = update_indicator_from_snapshot(snap);
+            if self.update_indicator != next_indicator {
+                self.update_indicator = next_indicator;
+                changes.redraw = true;
+            }
         }
         changes.dismiss_menu |= (self.effective_top_inset() - prev_top_inset).abs() > f32::EPSILON;
         if launcher_changed {
@@ -316,6 +328,28 @@ fn active_theme_slug_from_snapshot(snap: &ShellSnapshot) -> String {
     } else {
         snap.theme.tokens.name.clone()
     }
+}
+
+fn update_indicator_from_snapshot(snap: &ShellSnapshot) -> Option<super::UpdateIndicator> {
+    if !kylver_tokens::updates::updater_enabled() || !snap.config.updates.show_indicator {
+        return None;
+    }
+    if snap.updates.binary_replaced_on_disk {
+        return Some(super::UpdateIndicator {
+            badge_label: "Restart",
+            tooltip: "Kylver was updated on disk — open Updates to restart".to_owned(),
+            restart_required: true,
+        });
+    }
+    if !snap.updates.has_visible_update() {
+        return None;
+    }
+    let rel = snap.updates.available_release()?;
+    Some(super::UpdateIndicator {
+        badge_label: "Update",
+        tooltip: format!("Kylver {} is available — open Updates", rel.tag),
+        restart_required: false,
+    })
 }
 
 pub(crate) fn strip_look_transparency(

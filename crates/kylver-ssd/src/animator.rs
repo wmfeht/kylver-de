@@ -12,7 +12,6 @@ use crate::resolve::{
 
 const PROGRESS_EPS: f32 = 0.002;
 const VELOCITY_EPS: f32 = 0.01;
-const FOCUS_FADE_SECS: f32 = 0.090;
 
 fn omega_from_stiffness(stiffness: f32) -> f32 {
     if stiffness.is_finite() && stiffness > 0.0 {
@@ -38,16 +37,10 @@ struct DecorationSpring {
     omega: f32,
 }
 
-struct FocusFade {
-    from: Vec<ResolvedGlowLayer>,
-    elapsed: f32,
-}
-
 struct WindowAnimState {
     target: ResolvedDecoration,
     last_resolved: ResolvedDecoration,
     spring: Option<DecorationSpring>,
-    fade: Option<FocusFade>,
     focus: Option<bool>,
     visible: bool,
 }
@@ -58,7 +51,6 @@ impl WindowAnimState {
             target: initial.clone(),
             last_resolved: initial,
             spring: None,
-            fade: None,
             focus,
             visible: true,
         }
@@ -96,16 +88,11 @@ impl WindowAnimState {
     fn retarget(&mut self, next: ResolvedDecoration, previous_focus: Option<bool>) {
         if previous_focus.zip(self.focus).is_some_and(|(a, b)| a != b) {
             self.switch_focus(&next);
-        } else if self.target.glows != next.glows {
-            self.fade = None;
         }
 
         // Only restart the spring if its own target changed, not on every focus reversal.
         if self.target != next {
-            let mut from = self.last_resolved.clone();
-            if self.fade.is_some() {
-                from.glows.clone_from(&next.glows);
-            }
+            let from = self.last_resolved.clone();
             self.spring = (from != next).then(|| DecorationSpring {
                 from,
                 progress: SpringScalar::new(0.0),
@@ -117,10 +104,7 @@ impl WindowAnimState {
 
     fn switch_focus(&mut self, next: &ResolvedDecoration) {
         self.last_resolved.borders.clone_from(&next.borders);
-        self.fade = (self.last_resolved.glows != next.glows).then(|| FocusFade {
-            from: self.last_resolved.glows.clone(),
-            elapsed: 0.0,
-        });
+        self.last_resolved.glows.clone_from(&next.glows);
         // Remove focus feedback from both ends of any ongoing shadow/radius spring.
         self.target.borders.clone_from(&next.borders);
         self.target.glows.clone_from(&next.glows);
@@ -146,20 +130,6 @@ impl WindowAnimState {
         }
     }
 
-    fn step_fade(&mut self, dt: f32) {
-        let Some(fade) = &mut self.fade else {
-            return;
-        };
-        fade.elapsed += dt;
-        if fade.elapsed >= FOCUS_FADE_SECS {
-            self.last_resolved.glows.clone_from(&self.target.glows);
-            self.fade = None;
-        } else {
-            let t = fade.elapsed / FOCUS_FADE_SECS;
-            self.last_resolved.glows = Blend(t * (2.0 - t)).glows(&fade.from, &self.target.glows);
-        }
-    }
-
     fn step(&mut self, dt_secs: f32) -> WindowStepOutcome {
         if !self.is_transitioning() || dt_secs <= 0.0 {
             return WindowStepOutcome {
@@ -168,7 +138,6 @@ impl WindowAnimState {
             };
         }
         self.step_spring(dt_secs);
-        self.step_fade(dt_secs);
         WindowStepOutcome {
             still_moving: self.is_transitioning(),
             changed: true,
@@ -176,7 +145,7 @@ impl WindowAnimState {
     }
 
     fn is_transitioning(&self) -> bool {
-        self.spring.is_some() || self.fade.is_some()
+        self.spring.is_some()
     }
 }
 

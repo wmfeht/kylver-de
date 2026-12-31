@@ -37,7 +37,7 @@ pub(super) struct CachedRegionSignature {
     output_size: (u32, u32),
     target_format: wgpu::TextureFormat,
     rect_bits: [u32; 4],
-    corner_radius_bits: u32,
+    corner_radii_bits: [u32; 4],
     blur_px: u32,
     opacity_u8: u8,
     tint_bits: [u32; 4],
@@ -79,7 +79,7 @@ impl CachedRegionSignature {
                 canonical_f32_bits(region.rect.width),
                 canonical_f32_bits(region.rect.height),
             ],
-            corner_radius_bits: canonical_f32_bits(region.corner_radius_px),
+            corner_radii_bits: region.corner_radii_px.map(canonical_f32_bits),
             blur_px: region.blur_px.min(MAX_BLUR_RADIUS_PX),
             opacity_u8: region.opacity_u8,
             tint_bits: [

@@ -261,6 +261,14 @@ impl<S: 'static> CpuPanelRuntime<S> {
         self.dirty = true;
     }
 
+    pub(super) fn cancel_inputs_on_hide(&mut self) {
+        self.runtime.cancel_pointer();
+        self.runtime.pointer_leave();
+        self.runtime.window_focus(false);
+        self.last_hover = None;
+        self.dirty = true;
+    }
+
     pub fn key_event(&mut self, event: KeyEvent, pressed: bool, repeat: bool) -> bool {
         let handled = if pressed {
             if repeat {
@@ -650,6 +658,9 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         if !self.surface.change_visibility(visible) {
             return;
         }
+        if !visible {
+            self.runtime.cancel_inputs_on_hide();
+        }
         let hook = if visible {
             &mut self.hooks.on_show
         } else {
@@ -677,18 +688,30 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
     }
 
     fn on_pointer_move(&mut self, x: f32, y: f32) {
+        if !self.surface.visible {
+            return;
+        }
         self.runtime.pointer_move(x, y);
     }
 
     fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        if !self.surface.visible {
+            return;
+        }
         self.runtime.pointer_button(x, y, button, pressed);
     }
 
     fn on_pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        if !self.surface.visible {
+            return;
+        }
         self.runtime.pointer_scroll(x, y, dx, dy);
     }
 
     fn on_pointer_wheel(&mut self, event: WheelEvent) {
+        if !self.surface.visible {
+            return;
+        }
         self.runtime.pointer_wheel(event);
     }
 
@@ -711,6 +734,9 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
         repeat: bool,
         dispatcher: &ShellDispatcher,
     ) -> bool {
+        if !self.surface.visible && pressed {
+            return false;
+        }
         let handled = self.runtime.key_event(event, pressed, repeat);
         self.drain_actions(dispatcher);
         handled
@@ -725,14 +751,23 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
     }
 
     fn on_ime_preedit(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
+        if !self.surface.visible {
+            return;
+        }
         self.runtime.ime_preedit(text, cursor_begin, cursor_end);
     }
 
     fn on_ime_commit(&mut self, text: String) {
+        if !self.surface.visible {
+            return;
+        }
         self.runtime.ime_commit(text);
     }
 
     fn on_ime_delete_surrounding(&mut self, before_length: u32, after_length: u32) {
+        if !self.surface.visible {
+            return;
+        }
         self.runtime
             .ime_delete_surrounding(before_length, after_length);
     }
@@ -742,6 +777,9 @@ impl<S: 'static> PanelDriver for RunePanelComponent<S> {
     }
 
     fn on_touch(&mut self, id: i32, phase: TouchPhase, x: f32, y: f32, time_ms: u32) {
+        if !self.surface.visible {
+            return;
+        }
         self.runtime.touch(id, phase, x, y, time_ms);
     }
 
@@ -899,6 +937,12 @@ impl ComponentPanelDriver {
     pub const fn cpu_runtime_mut(&mut self) -> &mut CpuPanelRuntime<ComponentHost> {
         &mut self.runtime
     }
+
+    // Production keeps `surface.visible` and `ctx.visible` in lockstep; tests and
+    // dev-driver callers may construct drivers with `ctx.visible = true` directly.
+    fn accepts_input(&self) -> bool {
+        self.surface.visible || self.runtime.runtime().state.ctx.visible
+    }
 }
 
 impl PanelDriver for ComponentPanelDriver {
@@ -993,6 +1037,9 @@ impl PanelDriver for ComponentPanelDriver {
         if !self.surface.change_visibility(visible) {
             return;
         }
+        if !visible {
+            self.runtime.cancel_inputs_on_hide();
+        }
         let _ = self.runtime.update_state(|host, _tx| {
             host.ctx.visible = visible;
             if visible {
@@ -1028,18 +1075,30 @@ impl PanelDriver for ComponentPanelDriver {
     }
 
     fn on_pointer_move(&mut self, x: f32, y: f32) {
+        if !self.accepts_input() {
+            return;
+        }
         self.runtime.pointer_move(x, y);
     }
 
     fn on_pointer_button(&mut self, x: f32, y: f32, button: PointerButton, pressed: bool) {
+        if !self.accepts_input() {
+            return;
+        }
         self.runtime.pointer_button(x, y, button, pressed);
     }
 
     fn on_pointer_scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+        if !self.accepts_input() {
+            return;
+        }
         self.runtime.pointer_scroll(x, y, dx, dy);
     }
 
     fn on_pointer_wheel(&mut self, event: WheelEvent) {
+        if !self.accepts_input() {
+            return;
+        }
         self.runtime.pointer_wheel(event);
     }
 
@@ -1062,6 +1121,9 @@ impl PanelDriver for ComponentPanelDriver {
         repeat: bool,
         _dispatcher: &ShellDispatcher,
     ) -> bool {
+        if !self.accepts_input() && pressed {
+            return false;
+        }
         self.runtime.key_event(event, pressed, repeat)
     }
 
@@ -1074,14 +1136,23 @@ impl PanelDriver for ComponentPanelDriver {
     }
 
     fn on_ime_preedit(&mut self, text: Option<String>, cursor_begin: i32, cursor_end: i32) {
+        if !self.accepts_input() {
+            return;
+        }
         self.runtime.ime_preedit(text, cursor_begin, cursor_end);
     }
 
     fn on_ime_commit(&mut self, text: String) {
+        if !self.accepts_input() {
+            return;
+        }
         self.runtime.ime_commit(text);
     }
 
     fn on_ime_delete_surrounding(&mut self, before_length: u32, after_length: u32) {
+        if !self.accepts_input() {
+            return;
+        }
         self.runtime
             .ime_delete_surrounding(before_length, after_length);
     }
@@ -1091,6 +1162,9 @@ impl PanelDriver for ComponentPanelDriver {
     }
 
     fn on_touch(&mut self, id: i32, phase: TouchPhase, x: f32, y: f32, time_ms: u32) {
+        if !self.accepts_input() {
+            return;
+        }
         self.runtime.touch(id, phase, x, y, time_ms);
     }
 

@@ -8,6 +8,7 @@ mod launch;
 mod shell_control;
 #[cfg(test)]
 mod tests;
+mod update;
 
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -87,6 +88,7 @@ fn execute_local_command(
             };
             Some(execute_doctor(&ctx, options, out, err))
         }
+        Command::Update { command } => Some(update::execute(command, cli.json, out, err)),
         Command::Hdr { command } => execute_hdr_calibration(command, cli, out, err),
         Command::Shell { command } => {
             let env = ShellControlEnv::from_env(cli.socket_path());

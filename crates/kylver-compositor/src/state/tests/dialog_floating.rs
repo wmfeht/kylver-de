@@ -1123,3 +1123,103 @@ fn dialog_popup_parent_entry_uses_effective_modal_z_index() {
     );
     assert!(popup_parents[dialog_pos].0 > popup_parents[parent_pos].0);
 }
+
+#[test]
+fn xdg_foreign_v2_self_parent_rejects_without_deadlock() {
+    let (mut display, mut state, mut client) =
+        desktop("kylver-xdg-foreign-self-test", Size::new(1280, 720));
+    let shell = client.shell(6, 6);
+    let win = shell.window();
+    let win_id = client.map(&mut display, &mut state, &win);
+
+    let (_exported, handle) = export_toplevel(&mut client, &mut display, &mut state, &win);
+    let (imported, _import_data) = import_toplevel(&client, handle);
+    imported.set_parent_of(&win.surface);
+    let _ = client.conn.flush();
+    display
+        .dispatch_clients(&mut state)
+        .expect("self-parent must not deadlock");
+    display.flush_clients().expect("flush protocol error");
+
+    assert_eq!(state.modal_parent_window(win_id), None);
+    let err = client.conn.protocol_error().or_else(|| {
+        if let Some(guard) = client.conn.prepare_read() {
+            let _ = guard.read();
+        }
+        client.conn.protocol_error()
+    });
+    assert!(
+        err.is_some(),
+        "self-parenting must post zxdg_imported_v2::Error::InvalidSurface"
+    );
+}
+
+#[test]
+fn xdg_foreign_v2_cycle_rejects_without_deadlock() {
+    let (mut display, mut state, mut client_a) =
+        desktop("kylver-xdg-foreign-cycle-test", Size::new(1280, 720));
+    let mut client_b = DesktopClient::connect(&mut display, &mut state, ClientState::default());
+
+    let shell_a = client_a.shell(6, 6);
+    let win_a = shell_a.window();
+    let win_a_id = client_a.map(&mut display, &mut state, &win_a);
+    let (_exported_a, handle_a) = export_toplevel(&mut client_a, &mut display, &mut state, &win_a);
+
+    let shell_b = client_b.shell(6, 6);
+    let win_b = shell_b.window();
+    let (imported_a, _data_a) = import_toplevel(&client_b, handle_a);
+    imported_a.set_parent_of(&win_b.surface);
+    let win_b_id = client_b.map(&mut display, &mut state, &win_b);
+    assert_eq!(state.modal_parent_window(win_b_id), Some(win_a_id));
+
+    let (_exported_b, handle_b) = export_toplevel(&mut client_b, &mut display, &mut state, &win_b);
+    let (imported_b, _data_b) = import_toplevel(&client_a, handle_b);
+    imported_b.set_parent_of(&win_a.surface);
+    let _ = client_a.conn.flush();
+    display
+        .dispatch_clients(&mut state)
+        .expect("cycle must not deadlock");
+    display.flush_clients().expect("flush protocol error");
+
+    assert_eq!(state.modal_parent_window(win_a_id), None);
+    let err = client_a.conn.protocol_error().or_else(|| {
+        if let Some(guard) = client_a.conn.prepare_read() {
+            let _ = guard.read();
+        }
+        client_a.conn.protocol_error()
+    });
+    assert!(
+        err.is_some(),
+        "cyclic parenting must post zxdg_imported_v2::Error::InvalidSurface"
+    );
+}
+
+#[test]
+fn xdg_foreign_v2_revoking_export_notifies_live_importers() {
+    let (mut display, mut state, mut app_client) =
+        desktop("kylver-xdg-foreign-revoke-test", Size::new(1280, 720));
+    let mut portal_client =
+        DesktopClient::connect(&mut display, &mut state, ClientState::default());
+
+    let app_shell = app_client.shell(6, 6);
+    let parent = app_shell.window();
+    let _parent_id = app_client.map(&mut display, &mut state, &parent);
+    let (exported, handle) = export_toplevel(&mut app_client, &mut display, &mut state, &parent);
+
+    let portal_shell = portal_client.shell(6, 6);
+    let child = portal_shell.window();
+    let (imported, import_data) = import_toplevel(&portal_client, handle);
+    imported.set_parent_of(&child.surface);
+    let child_id = portal_client.map(&mut display, &mut state, &child);
+    assert!(state.has_cross_client_parent(child_id));
+
+    exported.destroy();
+    app_client.pump(&mut display, &mut state);
+    portal_client.pump(&mut display, &mut state);
+
+    assert!(
+        *import_data.destroyed.lock().expect("destroyed lock"),
+        "destroying export must emit zxdg_imported_v2::Event::Destroyed"
+    );
+    assert!(!state.has_cross_client_parent(child_id));
+}

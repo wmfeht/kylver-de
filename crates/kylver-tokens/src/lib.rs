@@ -15,6 +15,7 @@ pub mod rules;
 pub mod shell_process_config;
 pub mod tokens;
 pub mod tone;
+pub mod updates;
 pub mod wallpaper;
 pub mod wallpaper_hdr;
 pub mod window_styles;
@@ -86,6 +87,12 @@ pub use tokens::{
     TextTokens, TransparencyTokens, TypeTokens, clamp_roundness,
 };
 pub use tone::{Oklab, ThemeTone, ensure_contrast, oklab_to_srgb, srgb_to_oklab};
+pub use updates::{
+    AvailableReleaseInfo, BuildInfo, BuildKind, Channel, DetectionReport, ExecutableInfo,
+    INSTALL_SOURCE_MARKER_REL_PATH, INSTALLER_STATE_PATH, InstallProvider, InstallSource,
+    InstallerState, ManagedInstall, SOURCE_COMMIT_REL_PATH, UpdateCheckCache, UpdateCheckStatus,
+    UpdateNetworkError, UpdateSnapshot, UpdateState, UpdatesConfig, Version,
+};
 pub use wallpaper::{
     OutputWallpaperEntry, SUPPORTED_WALLPAPER_EXTENSIONS, SYSTEM_WALLPAPERS_DIR, SpanSlice,
     ThemeWallpaperSelection, WallpaperEntry, WallpaperFit, WallpaperImage, WallpaperMode,

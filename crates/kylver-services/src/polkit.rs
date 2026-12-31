@@ -194,7 +194,7 @@ impl PolkitAgentInner {
         &self,
         request: PromptRequest,
         reply_tx: Option<oneshot::Sender<Result<(), PolkitDbusError>>>,
-    ) {
+    ) -> Result<(), PolkitDbusError> {
         let PromptRequest {
             action_id,
             message,
@@ -222,6 +222,12 @@ impl PolkitAgentInner {
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.prompts.iter().any(|p| p.prompt.cookie == prompt.cookie) {
+                return Err(PolkitDbusError::Failed(format!(
+                    "duplicate polkit cookie: {}",
+                    prompt.cookie
+                )));
+            }
             // Polkit prompts take priority ahead of queued DriveUnlock prompts.
             let insert_pos = st
                 .prompts
@@ -232,6 +238,7 @@ impl PolkitAgentInner {
                 .insert(insert_pos, PromptEntry { prompt, reply_tx });
         }
         self.notify();
+        Ok(())
     }
 
     fn cancel_prompt(&self, cookie: &str, reason: &str) -> bool {
@@ -353,7 +360,7 @@ struct PolkitDbusInterface {
     inner: Arc<PolkitAgentInner>,
 }
 
-async fn verify_sender_is_root(
+async fn verify_sender_is_polkit_authority(
     conn: &Connection,
     header: &zbus::message::Header<'_>,
 ) -> Result<(), PolkitDbusError> {
@@ -363,13 +370,15 @@ async fn verify_sender_is_root(
     let dbus = DBusProxy::new(conn)
         .await
         .map_err(|e| PolkitDbusError::Failed(format!("DBusProxy failed: {e}")))?;
-    let uid = dbus
-        .get_connection_unix_user(BusName::from(sender.clone()))
+    let polkit_name = BusName::from_static_str(POLKIT_BUS_NAME)
+        .map_err(|e| PolkitDbusError::Failed(format!("invalid polkit bus name: {e}")))?;
+    let owner = dbus
+        .get_name_owner(polkit_name)
         .await
-        .map_err(|e| PolkitDbusError::Failed(format!("GetConnectionUnixUser failed: {e}")))?;
-    if uid != 0 {
+        .map_err(|e| PolkitDbusError::Failed(format!("GetNameOwner failed: {e}")))?;
+    if owner.as_str() != sender.as_str() {
         return Err(PolkitDbusError::Failed(format!(
-            "unauthorized AuthenticationAgent caller uid {uid} (expected uid 0)"
+            "unauthorized AuthenticationAgent caller {sender} (expected {POLKIT_BUS_NAME} owner {owner})"
         )));
     }
     Ok(())
@@ -393,7 +402,7 @@ impl PolkitDbusInterface {
         cookie: String,
         identities: Vec<(String, HashMap<String, OwnedValue>)>,
     ) -> Result<(), PolkitDbusError> {
-        verify_sender_is_root(conn, &header).await?;
+        verify_sender_is_polkit_authority(conn, &header).await?;
         if validate_polkit_cookie(&cookie).is_err() {
             return Err(PolkitDbusError::Failed("invalid polkit cookie".to_owned()));
         }
@@ -410,7 +419,7 @@ impl PolkitDbusInterface {
                 identities: resolved,
             },
             Some(reply_tx),
-        );
+        )?;
         match reply_rx.await {
             Ok(result) => result,
             Err(_) => Err(PolkitDbusError::Cancelled(
@@ -426,7 +435,7 @@ impl PolkitDbusInterface {
         #[zbus(header)] header: zbus::message::Header<'_>,
         cookie: String,
     ) -> Result<(), PolkitDbusError> {
-        verify_sender_is_root(conn, &header).await?;
+        verify_sender_is_polkit_authority(conn, &header).await?;
         self.inner
             .cancel_prompt(&cookie, "Cancelled by polkit authority");
         Ok(())
@@ -520,7 +529,7 @@ impl PolkitAgent {
         identities: Vec<PolkitIdentity>,
     ) -> oneshot::Receiver<Result<(), PolkitDbusError>> {
         let (tx, rx) = oneshot::channel();
-        self.inner.enqueue_polkit_prompt(
+        if let Err(err) = self.inner.enqueue_polkit_prompt(
             PromptRequest {
                 action_id: action_id.into(),
                 message: message.into(),
@@ -530,7 +539,11 @@ impl PolkitAgent {
                 identities,
             },
             Some(tx),
-        );
+        ) {
+            let (err_tx, err_rx) = oneshot::channel();
+            let _ = err_tx.send(Err(err));
+            return err_rx;
+        }
         rx
     }
 

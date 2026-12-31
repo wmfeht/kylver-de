@@ -100,6 +100,20 @@ pub fn run_verify_staging(args: &VerifyStagingArgs, out: &mut dyn Write) -> Resu
     let input_toml_path = kylver_share.join("input.toml");
     check_staged_file(&input_toml_path, MODE_DATA_FILE, &mut errors);
 
+    let marker_path = kylver_share.join("install-source.toml");
+    let marker_required = std::env::var("KYLVER_INSTALL_PROVIDER")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if (marker_required || marker_path.exists())
+        && let Some(marker) = read_staged_text_file(&marker_path, MODE_DATA_FILE, &mut errors)
+        && (!marker.contains("provider =") || !marker.contains("schema ="))
+    {
+        errors.push(format!(
+            "staged install-source marker {} is missing required schema/provider fields",
+            marker_path.display()
+        ));
+    }
+
     let pam_path = join_destdir(&args.destdir, Path::new("/etc/pam.d/kylver-lock"));
     Runtime {
         needles: &leaked_destdir_needles,

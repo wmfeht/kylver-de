@@ -36,67 +36,40 @@ fn has_transient_mod(mods: &ModifiersState) -> bool {
     mods.ctrl || mods.alt || mods.shift || mods.logo
 }
 
-fn known_bug_with_msg(id: &str, issue: &str, msg: String) -> Failure {
-    let mut f = Failure::known_bug(id).with_issue(issue);
-    f.message = msg;
-    f
-}
-
 fn check_seat_modifiers_clean(app: &ImeVkbApp) -> Option<Failure> {
     let mods = app.comp.state.keyboard.modifier_state();
     if !has_transient_mod(&mods) {
         return None;
     }
-    let msg = format!(
-        "transient modifiers stuck after teardown: {mods:?} (duplicate_mod_press={})",
-        app.saw_duplicate_physical_mod_press
-    );
-    if app.saw_duplicate_physical_mod_press {
-        Some(known_bug_with_msg(
-            "duplicate-modifier-press-sticks-xkb",
-            "#832",
-            msg,
-        ))
-    } else {
-        Some(Failure::assert("no-stuck-transient-modifiers", msg))
-    }
+    Some(Failure::assert(
+        "no-stuck-transient-modifiers",
+        format!("transient modifiers stuck after teardown: {mods:?}"),
+    ))
 }
 
 fn check_focused_client_clean(app: &ImeVkbApp) -> Option<Failure> {
     let idx = app.focused_app?;
     let client = &app.apps[idx].state;
     if !client.pressed_keys.is_empty() {
-        let msg = format!(
-            "focused app {idx} still has stuck wl_keyboard keys after teardown: {:?} (kbd_log={:?}, paused_while_locked={})",
-            client.pressed_keys, client.kbd_events, app.paused_while_locked_with_held_keys,
-        );
-        return if app.paused_while_locked_with_held_keys {
-            Some(known_bug_with_msg(
-                "xkb-pause-leaks-forwarded-pressed-keys",
-                "#831",
-                msg,
-            ))
-        } else {
-            Some(Failure::assert("no-stuck-client-keys", msg))
-        };
+        return Some(Failure::assert(
+            "no-stuck-client-keys",
+            format!(
+                "focused app {idx} still has stuck wl_keyboard keys after teardown: {:?} (kbd_log={:?})",
+                client.pressed_keys, client.kbd_events,
+            ),
+        ));
     }
     let cm = &client.modifiers;
     if cm.depressed == 0 && cm.latched == 0 {
         return None;
     }
-    let msg = format!(
-        "focused app {idx} still has stuck wl_keyboard modifiers after teardown: depressed={} latched={} locked={} group={}",
-        cm.depressed, cm.latched, cm.locked, cm.group
-    );
-    if app.saw_duplicate_physical_mod_press {
-        Some(known_bug_with_msg(
-            "duplicate-modifier-press-sticks-xkb",
-            "#832",
-            msg,
-        ))
-    } else {
-        Some(Failure::assert("no-stuck-client-modifiers", msg))
-    }
+    Some(Failure::assert(
+        "no-stuck-client-modifiers",
+        format!(
+            "focused app {idx} still has stuck wl_keyboard modifiers after teardown: depressed={} latched={} locked={} group={}",
+            cm.depressed, cm.latched, cm.locked, cm.group
+        ),
+    ))
 }
 
 fn check_no_dangling_popups(app: &ImeVkbApp) -> Option<Failure> {
@@ -247,17 +220,11 @@ fn check_vkb_protocol_errors(app: &ImeVkbApp) -> Option<Failure> {
     if vkb.display_errors.is_empty() {
         return None;
     }
-    let msg = format!(
-        "VKB client received wl_display.error: {:?} (keymap_only_while_locked={})",
-        vkb.display_errors, app.vkb_keymap_only_while_locked
-    );
-    if app.vkb_keymap_only_while_locked {
-        Some(known_bug_with_msg(
-            "vkb-keymap-dropped-while-locked",
-            "#836",
-            msg,
-        ))
-    } else {
-        Some(Failure::assert("vkb-no-protocol-errors", msg))
-    }
+    Some(Failure::assert(
+        "vkb-no-protocol-errors",
+        format!(
+            "VKB client received wl_display.error: {:?}",
+            vkb.display_errors
+        ),
+    ))
 }

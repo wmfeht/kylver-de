@@ -169,6 +169,14 @@ pub const SETTINGS_DESTINATIONS: &[SettingsDestination] = &[
         direct_in_launcher: false,
     },
     SettingsDestination {
+        slug: "updates",
+        title: "Updates",
+        description: "Install source, release channel, update notifications",
+        icon: "download",
+        aliases: &["update", "upgrade", "version", "channel", "releases"],
+        direct_in_launcher: false,
+    },
+    SettingsDestination {
         slug: "system",
         title: "System & Diagnostics",
         description: "Health, editor, reload, paths",
@@ -193,6 +201,7 @@ pub fn resolve_settings_page_slug(raw: &str) -> Option<&'static str> {
     }
     SETTINGS_DESTINATIONS
         .iter()
+        .filter(|dest| dest.slug != "updates" || kylver_tokens::updates::updater_enabled())
         .find(|dest| dest.slug == normalized || dest.aliases.contains(&normalized.as_str()))
         .map(|dest| dest.slug)
 }

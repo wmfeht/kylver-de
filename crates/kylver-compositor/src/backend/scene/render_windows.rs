@@ -83,7 +83,8 @@ struct WindowGeometryPrep<'a> {
     pose: WindowPose,
     content_rect: Rect,
     visual_rect: Rect,
-    content_radius_px: f32,
+    frame_radii_px: [f32; 4],
+    content_radii_px: [f32; 4],
     snap_pixel_grid: bool,
     pending_ssd: Option<&'a PendingSsdDraw>,
     deco_plan: Option<WindowDecorationPlan>,
@@ -95,17 +96,17 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         win_id: WindowId,
         is_fullscreen: bool,
         has_deco_plan: bool,
-    ) -> (SsdInsets, f32, Option<&'s PendingSsdDraw>) {
+    ) -> (SsdInsets, [f32; 4], SsdInsets, Option<&'s PendingSsdDraw>) {
         let Some((spec, pending)) = self.window_ssd_specs.get(&win_id) else {
-            return (SsdInsets::ZERO, 0.0, None);
+            return (SsdInsets::ZERO, [0.0; 4], SsdInsets::ZERO, None);
         };
-        let (insets, radius) = resolve_window_ssd_geometry(
+        let (insets, radii, chrome_insets) = resolve_window_ssd_geometry(
             self.ssd_metrics,
             (spec, pending.as_ref()),
             is_fullscreen,
             has_deco_plan,
         );
-        (insets, radius, pending.as_ref())
+        (insets, radii, chrome_insets, pending.as_ref())
     }
 
     fn prepare_window_geometry(
@@ -113,7 +114,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         item: &OrderedVisibleWindow,
     ) -> Option<WindowGeometryPrep<'s>> {
         let deco_plan = self.window_decorations.get(&item.id).copied();
-        let (insets, ssd_radius_px, pending_ssd) =
+        let (insets, ssd_radii_px, chrome_insets, pending_ssd) =
             self.resolve_ssd_info(item.id, item.fullscreen, deco_plan.is_some());
         let snap_pixel_grid = should_snap_window_to_pixel_grid(
             &item.pose,
@@ -145,12 +146,15 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let vis_h = (pose.rect.height * eff_sy).max(1.0);
         let vis_x = pose.rect.x + (pose.rect.width - vis_w) * pose.anchor.x;
         let vis_y = pose.rect.y + (pose.rect.height - vis_h) * pose.anchor.y;
-        let deco_radius_px = compute_deco_radius(deco_plan, eff_sx.min(eff_sy), item.fullscreen);
+        let deco_radii_px = compute_deco_radii(deco_plan, eff_sx.min(eff_sy), item.fullscreen);
+        let (frame_radii_px, content_radii_px) =
+            resolve_window_radii(ssd_radii_px, deco_radii_px, chrome_insets);
         Some(WindowGeometryPrep {
             pose,
             content_rect,
             visual_rect: Rect::new(vis_x, vis_y, vis_w, vis_h),
-            content_radius_px: ssd_radius_px.max(deco_radius_px),
+            frame_radii_px,
+            content_radii_px,
             snap_pixel_grid,
             pending_ssd,
             deco_plan,
@@ -214,10 +218,10 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             clip_rect_with_uv(draw_rect, uv_rect, layout.clipped_content_rect)
         {
             let mut quad = SceneQuad::new(child_pose_sharing_pivot(layout.pose, final_rect));
-            if layout.content_radius_px > 0.0 {
-                quad.clip_rect = Some(RoundedClipRect::new(
+            if layout.content_radii_px.iter().any(|&r| r > 0.0) {
+                quad.clip_rect = Some(RoundedClipRect::with_radii(
                     layout.content_rect,
-                    layout.content_radius_px,
+                    layout.content_radii_px,
                 ));
             }
             quad.uv_rect = final_uv;
@@ -302,7 +306,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             pose: surface_pose,
             content_rect: prep.content_rect,
             clipped_content_rect,
-            content_radius_px: prep.content_radius_px,
+            content_radii_px: prep.content_radii_px,
             geo_offset,
             anchor_offset,
             px_per_logical: self.px_per_logical,
@@ -348,10 +352,10 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             clip_rect_with_uv(draw_rect, uv_rect, clipped_content_rect)
         {
             let mut quad = SceneQuad::new(child_pose_sharing_pivot(surface_pose, final_rect));
-            if prep.content_radius_px > 0.0 {
-                quad.clip_rect = Some(RoundedClipRect::new(
+            if prep.content_radii_px.iter().any(|&r| r > 0.0) {
+                quad.clip_rect = Some(RoundedClipRect::with_radii(
                     prep.content_rect,
-                    prep.content_radius_px,
+                    prep.content_radii_px,
                 ));
             }
             quad.uv_rect = final_uv;
@@ -458,11 +462,24 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
             return;
         }
         if let Some(scrim_rect) = clip_rect_optional(prep.pose.rect, content_viewport_clip) {
+            let radii = prep.frame_radii_px;
+            let has_any = radii.iter().any(|&r| r > 0.0);
+            let all_equal = radii.iter().all(|&r| r == radii[0]);
+            let (corner_radius_px, clip_rect) = if !has_any {
+                (0.0, None)
+            } else if all_equal && scrim_rect == prep.pose.rect {
+                (radii[0], None)
+            } else {
+                (
+                    0.0,
+                    Some(RoundedClipRect::with_radii(prep.pose.rect, radii)),
+                )
+            };
             items.push(SceneItem::SolidRect {
                 pose: child_pose_sharing_pivot(&prep.pose, scrim_rect),
-                corner_radius_px: prep.content_radius_px,
+                corner_radius_px,
                 color: MODAL_PARENT_SCRIM_COLOR,
-                clip_rect: None,
+                clip_rect,
                 color_uniforms: None,
             });
         }
@@ -559,8 +576,11 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         prep: &WindowGeometryPrep<'_>,
         clipped: Rect,
     ) {
-        let clip_rect = (prep.content_radius_px > 0.0)
-            .then(|| RoundedClipRect::new(prep.content_rect, prep.content_radius_px));
+        let clip_rect = prep
+            .content_radii_px
+            .iter()
+            .any(|&r| r > 0.0)
+            .then(|| RoundedClipRect::with_radii(prep.content_rect, prep.content_radii_px));
         let needs_clear_base = self
             .wallpaper_blur_layers
             .first()
@@ -596,7 +616,7 @@ impl<'a, 's> WindowEmitCtx<'a, 's> {
         let geom = &backdrop_ctx.geometry;
         let blur_region = BackdropBlurRegion {
             rect: prep.content_rect,
-            corner_radius_px: prep.content_radius_px,
+            corner_radii_px: prep.content_radii_px,
             blur_px: item.transparency.blur_px,
             opacity_u8: 0,
             tint_rgba: [0.0; 4],
@@ -903,13 +923,18 @@ pub(super) fn resolve_window_ssd_geometry(
     entry: (&SsdWindowSpec, Option<&PendingSsdDraw>),
     is_fullscreen: bool,
     has_deco_plan: bool,
-) -> (SsdInsets, f32) {
+) -> (SsdInsets, [f32; 4], SsdInsets) {
     let (spec, pending) = entry;
     let metrics = pending.map_or(base_metrics, |draw| {
         resolve_window_ssd_metrics(base_metrics, draw)
     });
     let insets = if pending.is_some() {
         metrics.insets(spec.style, spec.state)
+    } else {
+        SsdInsets::ZERO
+    };
+    let chrome_insets = if pending.is_some() && !is_fullscreen {
+        metrics.chrome_insets(spec.style)
     } else {
         SsdInsets::ZERO
     };
@@ -921,7 +946,7 @@ pub(super) fn resolve_window_ssd_geometry(
     } else {
         metrics.content_radius(spec.style, spec.state)
     };
-    (insets, radius)
+    (insets, [radius; 4], chrome_insets)
 }
 
 pub(super) fn project_popup_origin(
@@ -940,22 +965,38 @@ pub(super) fn project_popup_origin(
     ))
 }
 
-fn compute_deco_radius(
+pub(super) fn compute_deco_radii(
     deco_plan: Option<WindowDecorationPlan>,
     pose_scale: f32,
     is_fullscreen: bool,
-) -> f32 {
+) -> [f32; 4] {
     if is_fullscreen {
-        return 0.0;
+        return [0.0; 4];
     }
-    let raw_max = deco_plan.map_or(0.0_f32, |p| {
-        p.client_radii.into_iter().fold(0.0_f32, f32::max)
-    });
-    if pose_scale < 0.999 {
-        raw_max * pose_scale.clamp(0.35, 1.0)
+    let Some(plan) = deco_plan else {
+        return [0.0; 4];
+    };
+    let scale = if pose_scale < 0.999 {
+        pose_scale.clamp(0.35, 1.0)
     } else {
-        raw_max
-    }
+        1.0
+    };
+    plan.client_radii.map(|r| r.max(0.0) * scale)
+}
+
+pub(super) fn resolve_window_radii(
+    ssd_radii_px: [f32; 4],
+    deco_radii_px: [f32; 4],
+    chrome_insets: SsdInsets,
+) -> ([f32; 4], [f32; 4]) {
+    let frame_radii_px = [
+        ssd_radii_px[0].max(deco_radii_px[0]),
+        ssd_radii_px[1].max(deco_radii_px[1]),
+        ssd_radii_px[2].max(deco_radii_px[2]),
+        ssd_radii_px[3].max(deco_radii_px[3]),
+    ];
+    let content_radii_px = chrome_insets.mask_corner_radii(frame_radii_px);
+    (frame_radii_px, content_radii_px)
 }
 
 fn clip_rect_optional(rect: Rect, clip: Option<Rect>) -> Option<Rect> {

@@ -277,6 +277,31 @@ impl LuauModalSurface {
         }
     }
 
+    fn close_active_on_hide_or_drop(&self, reason: &'static str) {
+        let mut closed_theme_picker = false;
+        if let Some(closed) = self.active_modal.clear() {
+            if native::is_native_picker_id(&closed.ext_id) {
+                self.close_native_picker(&closed.ext_id, reason);
+                closed_theme_picker = closed.ext_id == crate::theme_picker::THEME_PICKER_MODAL_ID;
+            } else if let Ok(Some(h)) =
+                crate::luau_renderer::try_extension_handle(&self.extensions, &closed.ext_id)
+            {
+                h.try_on_modal_close(reason);
+            }
+        }
+        if !closed_theme_picker {
+            let needs_close = self
+                .native_theme_picker
+                .state_handle()
+                .lock()
+                .is_ok_and(|st| st.opened || st.preview_active);
+            if needs_close {
+                self.native_theme_picker.close(reason);
+            }
+        }
+        self.sync_image_pool_for_modal(None);
+    }
+
     fn modal_node(&self, ext_id: &str, modal_ctx: &ModalCtx) -> Option<kylver_luau::ViewNode> {
         let handle = match crate::luau_renderer::try_extension_handle(&self.extensions, ext_id) {
             Ok(handle) => handle?,
@@ -442,7 +467,7 @@ impl ShellComponent for LuauModalSurface {
     fn on_hide(&mut self) {
         self.rendered_protected.set(false);
         self.has_rendered_modal.store(false, Ordering::Release);
-        self.sync_image_pool_for_modal(None);
+        self.close_active_on_hide_or_drop("hide");
     }
 
     fn on_context(&mut self, ctx: &SurfaceContext) {
@@ -620,7 +645,7 @@ impl ShellComponent for LuauModalSurface {
 
 impl Drop for LuauModalSurface {
     fn drop(&mut self) {
-        self.image_pool.clear();
+        self.close_active_on_hide_or_drop("close");
     }
 }
 

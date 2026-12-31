@@ -166,7 +166,7 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     let mut out = Vec::new();
     let mut first = true;
 
-    if let Some(card) = identity_card(look, &query) {
+    if let Some(card) = identity_card(state, look, &query) {
         out.push(card);
         first = false;
     }
@@ -205,11 +205,11 @@ pub fn build(state: &SettingsState) -> Vec<El> {
     out
 }
 
-fn identity_card(look: &KylverLook, query: &SearchQuery) -> Option<El> {
+fn identity_card(state: &SettingsState, look: &KylverLook, query: &SearchQuery) -> Option<El> {
     if !IDENTITY_META.matches(query) {
         return None;
     }
-    let version = env!("CARGO_PKG_VERSION");
+    let build = &state.updates.build_info;
     let kit = &look.kit;
     let c = &kit.c;
 
@@ -222,8 +222,9 @@ fn identity_card(look: &KylverLook, query: &SearchQuery) -> Option<El> {
         .border(1.0, kit.alpha(c.bg_accent, 0.45))
         .child(look.icon_el(IconName::KylverLogo, 30.0, c.icon_accent));
 
-    let title_row = row()
+    let mut title_row = row()
         .gap(10.0)
+        .flex_wrap()
         .items_center()
         .child(
             text("Kylver \u{00B7} Desktop Settings")
@@ -231,7 +232,14 @@ fn identity_card(look: &KylverLook, query: &SearchQuery) -> Option<El> {
                 .font(page_title_font(look))
                 .color(c.text_base),
         )
-        .child(badge_pill(look, format!("v{version}"), BadgeTone::Accent));
+        .child(badge_pill(
+            look,
+            format!("v{}", build.version),
+            BadgeTone::Accent,
+        ));
+    if let Some(commit) = build.short_commit() {
+        title_row = title_row.child(badge_pill(look, commit, BadgeTone::Muted));
+    }
 
     let stack_subtitle = text(
         "kylver-de \u{00B7} Smithay \u{00B7} Vulkan/wgpu \u{00B7} Rune memfd Bridge \u{00B7} Luau VM",
@@ -240,6 +248,26 @@ fn identity_card(look: &KylverLook, query: &SearchQuery) -> Option<El> {
     .font(row_desc_font(look))
     .color(c.text_muted)
     .wrap();
+
+    let updater_label = if !kylver_tokens::updates::updater_enabled() {
+        "Updater: disabled"
+    } else if state.shell_config.updates.auto_check {
+        "Auto-check: on"
+    } else {
+        "Auto-check: off"
+    };
+    let metadata_row = row()
+        .key("about-identity-install-meta")
+        .gap(8.0)
+        .flex_wrap()
+        .items_center()
+        .pt(2.0)
+        .child(badge_pill(
+            look,
+            format!("Source: {}", state.updates.install_source.display_name()),
+            BadgeTone::Muted,
+        ))
+        .child(badge_pill(look, updater_label, BadgeTone::Muted));
 
     let card_row = row()
         .key("about-identity-card")
@@ -257,7 +285,8 @@ fn identity_card(look: &KylverLook, query: &SearchQuery) -> Option<El> {
                 .min_w(0.0)
                 .gap(4.0)
                 .child(title_row)
-                .child(stack_subtitle),
+                .child(stack_subtitle)
+                .child(metadata_row),
         );
 
     group_card(look, vec![Some(card_row)])

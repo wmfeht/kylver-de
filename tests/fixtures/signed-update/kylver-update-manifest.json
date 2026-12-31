@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "repository": "wmfeht/kylver-de",
+  "tag": "v0.2.0",
+  "source_commit": "0123456789abcdef0123456789abcdef01234567",
+  "artifacts": [
+    {
+      "name": "kylver-de-0.2.0-1-x86_64.pkg.tar.zst",
+      "target": "x86_64-unknown-linux-gnu",
+      "format": "arch-pkg",
+      "size": 42,
+      "sha256": "747637d6cf32fee150d9eeb8366dab014307c9c575c3bfe5b61ffb848ab5cea9"
+    }
+  ]
+}

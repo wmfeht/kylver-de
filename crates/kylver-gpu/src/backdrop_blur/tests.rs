@@ -40,7 +40,7 @@ fn blur_px_zero_executes_zero_passes_and_allocates_zero_scratch_textures() {
 
     let region = BackdropBlurRegion {
         rect: Rect::new(32.0, 32.0, 64.0, 64.0),
-        corner_radius_px: 12.0,
+        corner_radii_px: [12.0; 4],
         blur_px: 0,
         ..BackdropBlurRegion::default()
     };
@@ -81,7 +81,7 @@ fn scissor_clipped_backdrop_blur_blurs_inside_rounded_rect_and_leaves_outside_cr
 
     let region = BackdropBlurRegion {
         rect: Rect::new(64.0, 64.0, 128.0, 128.0),
-        corner_radius_px: 16.0,
+        corner_radii_px: [16.0; 4],
         blur_px: 12,
         ..BackdropBlurRegion::default()
     };
@@ -147,7 +147,7 @@ fn analytical_drop_shadow_darkens_outer_perimeter_smoothly_without_allocating_bl
 
     let region = BackdropBlurRegion {
         rect: Rect::new(64.0, 64.0, 128.0, 128.0),
-        corner_radius_px: 12.0,
+        corner_radii_px: [12.0; 4],
         blur_px: 0, // shadow-only: must NOT allocate blur scratch textures!
         opacity_u8: 255,
         tint_rgba: [0.0, 0.0, 0.0, 0.0],
@@ -286,7 +286,7 @@ fn clear_frosted_glass_zero_opacity_and_partial_opacity_avoid_sharp_ghosting() {
     let (target_tex_2, target_view_2) = create_scene_texture(&ctx, w, h, &original);
     let partial_glass = BackdropBlurRegion {
         rect: Rect::new(64.0, 64.0, 128.0, 128.0),
-        corner_radius_px: 12.0,
+        corner_radii_px: [12.0; 4],
         blur_px: 12,
         opacity_u8: 128,
         tint_rgba: [0.0, 0.0, 0.0, 0.0],
@@ -459,7 +459,7 @@ fn half_res_backdrop_blur_handles_odd_output_dimensions_cleanly() {
 
     let region = BackdropBlurRegion {
         rect: Rect::new(47.0, 35.0, 161.0, 121.0),
-        corner_radius_px: 12.0,
+        corner_radii_px: [12.0; 4],
         blur_px: 12,
         ..BackdropBlurRegion::default()
     };
@@ -512,7 +512,7 @@ fn backdrop_blur_transformed_blurs_strictly_inside_rotated_scaled_panel_region()
     //   py in [120 - 48*1.5, 120 - 8*1.5] = [48, 108] (height 60)
     let logical_panel = BackdropBlurRegion {
         rect: Rect::new(8.0, 8.0, 40.0, 32.0),
-        corner_radius_px: 0.0,
+        corner_radii_px: [0.0; 4],
         blur_px: 10,
         opacity_u8: 0,
         tint_rgba: [0.0, 0.0, 0.0, 0.0],
@@ -584,7 +584,7 @@ fn check_invisible(scene: &Scene<'_>) {
     let mut fresh = BackdropBlurPipeline::new();
     let invisible = BackdropBlurRegion {
         rect: Rect::new(64.0, 64.0, 128.0, 128.0),
-        corner_radius_px: 12.0,
+        corner_radii_px: [12.0; 4],
         blur_px: 0,
         opacity_u8: 0,
         tint_rgba: [1.0, 0.0, 0.0, 1.0],
@@ -607,7 +607,7 @@ fn srgb_tint() -> BackdropBlurRegion {
     // Without sRGB->linear conversion, hardware sRGB encoding would double-gamma to `[187, 137, 223]`!
     BackdropBlurRegion {
         rect: Rect::new(8.0, 8.0, 48.0, 48.0),
-        corner_radius_px: 0.0,
+        corner_radii_px: [0.0; 4],
         blur_px: 4,
         opacity_u8: 255,
         tint_rgba: [0.5, 0.25, 0.75, 1.0],
@@ -620,7 +620,7 @@ fn srgb_tint() -> BackdropBlurRegion {
 fn clear_panel() -> BackdropBlurRegion {
     BackdropBlurRegion {
         rect: Rect::new(64.0, 64.0, 128.0, 128.0),
-        corner_radius_px: 12.0,
+        corner_radii_px: [12.0; 4],
         blur_px: 12,
         opacity_u8: 0,
         tint_rgba: [1.0, 0.0, 0.0, 1.0],
@@ -633,7 +633,7 @@ fn clear_panel() -> BackdropBlurRegion {
 fn nonfinite_panel() -> BackdropBlurRegion {
     BackdropBlurRegion {
         rect: Rect::new(8.0, 8.0, 48.0, 48.0),
-        corner_radius_px: f32::NAN,
+        corner_radii_px: [f32::NAN; 4],
         blur_px: 4,
         tint_rgba: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0],
         shadow_radius_px: 6.0,
@@ -641,4 +641,49 @@ fn nonfinite_panel() -> BackdropBlurRegion {
         shadow_color: [f32::NAN, 0.0, 0.0, f32::NAN],
         ..BackdropBlurRegion::default()
     }
+}
+
+#[test]
+fn per_corner_blur_keeps_top_square_and_rounds_bottom_corners() {
+    let (ctx, mut pipeline) = test_pipeline();
+    let w = 120_u32;
+    let h = 120_u32;
+    let scene_pixels = make_solid_rgba(w, h, [0, 0, 0, 255]);
+    let (_scene_tex, scene_view) = create_scene_texture(&ctx, w, h, &scene_pixels);
+    let (target_tex, target_view) = create_scene_texture(&ctx, w, h, &scene_pixels);
+    let region = BackdropBlurRegion {
+        rect: Rect::new(10.0, 10.0, 100.0, 100.0),
+        corner_radii_px: [0.0, 0.0, 20.0, 20.0],
+        blur_px: 8,
+        opacity_u8: 255,
+        tint_rgba: [1.0, 0.0, 0.0, 1.0],
+        ..BackdropBlurRegion::default()
+    };
+    let scene = Scene::new(&ctx, &scene_view, &target_view, (w, h));
+    let _ = scene.draw(
+        &mut pipeline,
+        Panels::Single(&region),
+        ("kylver-test-per-corner-blur", "encode per-corner blur"),
+    );
+    let out = crate::readback_texture_rgba(&ctx, &target_tex, w, h).expect("readback");
+    assert_eq!(
+        pixel_at(&out, w, 10, 10)[0],
+        255,
+        "TL square must stay tinted"
+    );
+    assert_eq!(
+        pixel_at(&out, w, 109, 10)[0],
+        255,
+        "TR square must stay tinted"
+    );
+    assert_eq!(
+        pixel_at(&out, w, 109, 109)[0],
+        0,
+        "BR rounded must stay clipped"
+    );
+    assert_eq!(
+        pixel_at(&out, w, 10, 109)[0],
+        0,
+        "BL rounded must stay clipped"
+    );
 }

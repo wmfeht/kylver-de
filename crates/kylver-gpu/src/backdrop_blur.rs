@@ -66,7 +66,7 @@ const BLUR_SHADER_WGSL: &str = include_str!("shaders/blur.wgsl");
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BackdropBlurRegion {
     pub rect: Rect,
-    pub corner_radius_px: f32,
+    pub corner_radii_px: [f32; 4],
     pub blur_px: u32,
     pub opacity_u8: u8,
     pub tint_rgba: [f32; 4],
@@ -79,7 +79,7 @@ impl Default for BackdropBlurRegion {
     fn default() -> Self {
         Self {
             rect: Rect::default(),
-            corner_radius_px: 0.0,
+            corner_radii_px: [0.0; 4],
             blur_px: 0,
             opacity_u8: u8::MAX,
             tint_rgba: [0.0, 0.0, 0.0, 0.0],
@@ -103,6 +103,20 @@ fn sanitize_corner_radius(radius: f32) -> f32 {
         radius.max(0.0)
     } else {
         0.0
+    }
+}
+
+const fn transform_corner_radii(radii: [f32; 4], transform: OutputTransform) -> [f32; 4] {
+    let [tl, tr, br, bl] = radii;
+    match transform {
+        OutputTransform::Normal => [tl, tr, br, bl],
+        OutputTransform::Rotate90 => [tr, br, bl, tl],
+        OutputTransform::Rotate180 => [br, bl, tl, tr],
+        OutputTransform::Rotate270 => [bl, tl, tr, br],
+        OutputTransform::Flipped => [tr, tl, bl, br],
+        OutputTransform::Flipped90 => [tl, bl, br, tr],
+        OutputTransform::Flipped180 => [bl, br, tr, tl],
+        OutputTransform::Flipped270 => [br, tr, tl, bl],
     }
 }
 
@@ -130,7 +144,7 @@ impl BackdropBlurRegion {
         let shadow_offset_y = finite_offset(effects.shadow_offset_y);
         Self {
             rect,
-            corner_radius_px: sanitize_corner_radius(corner_radius_px),
+            corner_radii_px: [sanitize_corner_radius(corner_radius_px); 4],
             blur_px,
             opacity_u8: glass.opacity_u8,
             tint_rgba: [tint.r, tint.g, tint.b, tint.a],
@@ -143,6 +157,12 @@ impl BackdropBlurRegion {
                 shadow_color.a,
             ],
         }
+    }
+
+    #[must_use]
+    pub const fn with_corner_radii(mut self, corner_radii_px: [f32; 4]) -> Self {
+        self.corner_radii_px = corner_radii_px;
+        self
     }
 
     #[must_use]
@@ -161,11 +181,14 @@ impl BackdropBlurRegion {
             transform,
         };
         let rect = geometry.physical_rect(self.rect);
-        let corner_radius_px = if self.corner_radius_px.is_finite() && self.corner_radius_px > 0.0 {
-            self.corner_radius_px * scale
-        } else {
-            0.0
-        };
+        let scaled_radii = self.corner_radii_px.map(|r| {
+            if r.is_finite() && r > 0.0 {
+                r * scale
+            } else {
+                0.0
+            }
+        });
+        let corner_radii_px = transform_corner_radii(scaled_radii, transform);
         let blur_px = if self.blur_px == 0 {
             0
         } else {
@@ -181,7 +204,7 @@ impl BackdropBlurRegion {
         let shadow_offset = geometry.physical_offset(self.shadow_offset);
         Self {
             rect,
-            corner_radius_px,
+            corner_radii_px,
             blur_px,
             opacity_u8: self.opacity_u8,
             tint_rgba: self.tint_rgba,

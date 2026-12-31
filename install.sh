@@ -4,6 +4,13 @@
 set -euo pipefail
 
 KYLVER_DEFAULT_REPO="wmfeht/kylver-de"
+# Keep in lockstep with data/update-keys.json (verified by scripts/test_sign_update_manifest.py).
+RELEASE_PUBLIC_KEYS=()
+MANIFEST_FILENAME="kylver-update-manifest.json"
+SIGNATURES_FILENAME="kylver-update-manifest.signatures.json"
+MAX_MANIFEST_BYTES=32768
+MAX_SIGNATURES_BYTES=8192
+MAX_ARCHIVE_BYTES=268435456
 KYLVER_DESKTOP_PACKAGES=(
   networkmanager
   bluez
@@ -24,6 +31,9 @@ TARGET_OVERRIDE=""
 FROM_SOURCE=0
 LOCAL_PKG_PATH=""
 REQ_VERSION=""
+REQ_CHANNEL=""
+DO_UPGRADE=0
+ALLOW_DOWNGRADE=0
 MINIMAL=0
 SESSION_MODE=""
 DO_UNINSTALL=0
@@ -35,11 +45,13 @@ OS_RELEASE_PATH=""
 USER_HOME=""
 CONFIG_DIR=""
 STATE_DIR=""
+INSTALLER_STATE_FILE=""
 TARGET_USER=""
 HOST_ARCH=""
 REPO=""
 RELEASE_BASE_URL=""
 API_URL=""
+API_LIST_URL=""
 SDDM_BACKUP_DIR=""
 SDDM_MANIFEST=""
 GREETD_BACKUP_DIR=""
@@ -65,6 +77,9 @@ EFFECTIVE_SESSION_MODE=""
 SDDM_AUTOLOGIN_FILES=()
 SDDM_CREATE_AUTOLOGIN=0
 ACQUIRED_PKG_PATH=""
+ACQUIRED_TAG=""
+ACQUIRED_ORIGIN=""
+EFFECTIVE_CHANNEL="stable"
 WORK_TMP=""
 
 info() {
@@ -94,7 +109,7 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Install or uninstall kylver-de on Vanilla Arch Linux or Omarchy.
+Install, upgrade, or uninstall kylver-de on Vanilla Arch Linux or Omarchy.
 
 Works both from a local git checkout and piped via curl:
   curl -fsSL https://raw.githubusercontent.com/wmfeht/kylver-de/master/install.sh | bash -s -- [OPTIONS]
@@ -102,10 +117,13 @@ Works both from a local git checkout and piped via curl:
 Options:
   --dry-run                        Print the planned actions without elevating or changing files
   -y, --yes                        Accept confirmation prompts automatically
+  --upgrade                        Upgrade an existing kylver-de installation without changing login setup
+  --channel=stable|preview|nightly Release channel to install or upgrade from (default: stable)
+  --allow-downgrade                Permit installing an older version during --upgrade
   --target=arch|omarchy            Override auto-detected distribution profile
   --from-source                    Build the Arch package locally from source instead of downloading a release
   --pkg <path>                     Install a prebuilt local kylver-de Arch package (.pkg.tar.*)
-  --version <tag>                  Install a specific release tag (e.g. v0.1.0)
+  --version <tag>                  Install a specific release tag (e.g. v0.2.0)
   --minimal                        Skip recommended desktop stack packages on Vanilla Arch
   --session-mode=autologin|picker|keep
                                    Login manager session handoff mode for greetd / Omarchy SDDM
@@ -181,6 +199,23 @@ parse_args() {
         REQ_VERSION="$2"
         shift 2
         ;;
+      --channel=*)
+        REQ_CHANNEL="${1#--channel=}"
+        shift
+        ;;
+      --channel)
+        require_value "$1" "$#"
+        REQ_CHANNEL="$2"
+        shift 2
+        ;;
+      --upgrade)
+        DO_UPGRADE=1
+        shift
+        ;;
+      --allow-downgrade)
+        ALLOW_DOWNGRADE=1
+        shift
+        ;;
       --minimal)
         MINIMAL=1
         shift
@@ -240,8 +275,23 @@ validate_args() {
     esac
   fi
 
+  if [[ -n "${REQ_CHANNEL}" ]]; then
+    case "${REQ_CHANNEL}" in
+      stable|preview|nightly) ;;
+      *) die "invalid --channel '${REQ_CHANNEL}' (expected 'stable', 'preview', or 'nightly')" ;;
+    esac
+  fi
+
   if [[ "${PURGE_CONFIG}" -eq 1 && "${DO_UNINSTALL}" -eq 0 ]]; then
     die "--purge-config requires --uninstall"
+  fi
+
+  if [[ "${ALLOW_DOWNGRADE}" -eq 1 && "${DO_UPGRADE}" -eq 0 ]]; then
+    die "--allow-downgrade requires --upgrade"
+  fi
+
+  if [[ "${DO_UPGRADE}" -eq 1 && "${DO_UNINSTALL}" -eq 1 ]]; then
+    die "--upgrade cannot be combined with --uninstall"
   fi
 
   if [[ "${DO_UNINSTALL}" -eq 1 && "${FROM_SOURCE}" -eq 1 ]]; then
@@ -288,6 +338,7 @@ init_paths() {
     CONFIG_DIR=""
   fi
   STATE_DIR="${KYLVER_STATE_DIR:-${ROOT_PREFIX}/var/lib/kylver-installer}"
+  INSTALLER_STATE_FILE="${STATE_DIR}/install-source.toml"
   SDDM_BACKUP_DIR="${STATE_DIR}/sddm-backup"
   SDDM_MANIFEST="${SDDM_BACKUP_DIR}/manifest.tsv"
   GREETD_BACKUP_DIR="${STATE_DIR}/greetd-backup"
@@ -297,6 +348,7 @@ init_paths() {
   REPO="${KYLVER_REPO:-${KYLVER_DEFAULT_REPO}}"
   RELEASE_BASE_URL="${KYLVER_RELEASE_BASE_URL:-https://github.com/${REPO}/releases}"
   API_URL="${KYLVER_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
+  API_LIST_URL="${KYLVER_API_LIST_URL:-https://api.github.com/repos/${REPO}/releases?per_page=30}"
   SKIP_SUDO="${KYLVER_SKIP_SUDO:-0}"
   LOCAL_REPO_ROOT="$(find_repo_root || true)"
 }
@@ -1328,51 +1380,310 @@ normalize_version_tag() {
   fi
 }
 
+read_installer_state_field() {
+  local key="$1"
+  [[ -f "${INSTALLER_STATE_FILE}" ]] || return 1
+  awk -F'=' -v k="${key}" '
+    $1 ~ ("^[[:space:]]*" k "[[:space:]]*$") {
+      val = $2
+      sub(/^[[:space:]]*"/, "", val)
+      sub(/"[[:space:]]*$/, "", val)
+      print val
+      exit
+    }
+  ' "${INSTALLER_STATE_FILE}"
+}
+
+resolve_effective_channel() {
+  if [[ -n "${REQ_CHANNEL}" ]]; then
+    EFFECTIVE_CHANNEL="${REQ_CHANNEL}"
+    return 0
+  fi
+  if [[ "${DO_UPGRADE}" -eq 1 ]]; then
+    local saved=""
+    saved="$(read_installer_state_field channel || true)"
+    case "${saved}" in
+      stable|preview|nightly)
+        EFFECTIVE_CHANNEL="${saved}"
+        return 0
+        ;;
+    esac
+  fi
+  EFFECTIVE_CHANNEL="stable"
+}
+
 fetch_latest_version_tag() {
   command -v curl >/dev/null 2>&1 || die "curl is required to fetch prebuilt releases"
-  local tag=""
-  local json
-  json="$(curl -fsSL "${API_URL}" 2>/dev/null || true)"
-  if [[ -n "${json}" ]]; then
-    if command -v jq >/dev/null 2>&1; then
-      tag="$(printf '%s' "${json}" | jq -r '.tag_name // empty' 2>/dev/null || true)"
-    else
-      tag="$(printf '%s' "${json}" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' | head -n 1 | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p')"
+  local tag="" api_tmp=""
+  api_tmp="$(mktemp)"
+  if [[ "${EFFECTIVE_CHANNEL}" == "stable" ]]; then
+    if download_bounded "${API_URL}" "${api_tmp}" 2097152 2>/dev/null; then
+      if command -v jq >/dev/null 2>&1; then
+        tag="$(jq -r 'if .prerelease or .draft then empty else (.tag_name // empty) end' "${api_tmp}" 2>/dev/null || true)"
+      elif command -v python3 >/dev/null 2>&1; then
+        tag="$(python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+if not d.get("draft") and not d.get("prerelease"):
+    print(d.get("tag_name", ""))
+' "${api_tmp}" 2>/dev/null || true)"
+      else
+        tag="$(grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]*"' "${api_tmp}" | head -n 1 | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p')"
+      fi
+    fi
+    # Reject any prerelease tag when stable channel is requested.
+    if [[ "${tag}" == *-* ]]; then
+      tag=""
+    fi
+  else
+    if download_bounded "${API_LIST_URL}" "${api_tmp}" 2097152 2>/dev/null; then
+      if command -v python3 >/dev/null 2>&1; then
+        tag="$(python3 -c '
+import json, re, sys
+path, channel, arch = sys.argv[1], sys.argv[2], sys.argv[3]
+releases = json.load(open(path, "r", encoding="utf-8"))
+pkg_re = re.compile(r"^kylver-de-[A-Za-z0-9._-]+-" + re.escape(arch) + r"\.pkg\.tar\.zst$")
+def ver_key(t):
+    raw = t[1:] if t.startswith("v") else t
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$", raw)
+    if not m:
+        return None
+    core = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    pre = m.group(4)
+    if pre is None:
+        return (core, 4, 0, 0)
+    for rank, name in ((0, "nightly"), (1, "alpha"), (2, "beta"), (3, "rc")):
+        if pre.startswith(name + "."):
+            nums = pre[len(name) + 1:].split(".")
+            if all(p.isdigit() for p in nums) and 1 <= len(nums) <= 2:
+                return (core, rank, int(nums[0]), int(nums[1]) if len(nums) == 2 else 0)
+    return None
+best = None
+for rel in releases:
+    if rel.get("draft"):
+        continue
+    t = rel.get("tag_name", "")
+    if channel == "preview" and "-nightly." in t:
+        continue
+    assets = {a.get("name", "") for a in rel.get("assets", [])}
+    if "kylver-update-manifest.json" not in assets or "kylver-update-manifest.signatures.json" not in assets:
+        continue
+    if not any(pkg_re.match(n) and not n.startswith("kylver-de-debug-") for n in assets):
+        continue
+    k = ver_key(t)
+    if k is None:
+        continue
+    if best is None or k > best[0]:
+        best = (k, t)
+if best is not None:
+    print(best[1])
+' "${api_tmp}" "${EFFECTIVE_CHANNEL}" "${HOST_ARCH}" 2>/dev/null || true)"
+      elif command -v jq >/dev/null 2>&1; then
+        tag="$(jq -r --arg ch "${EFFECTIVE_CHANNEL}" --arg arch "${HOST_ARCH}" '
+          [.[] | select((.draft | not)
+            and (if $ch == "preview" then ((.tag_name // "") | contains("-nightly.") | not) else true end)
+            and ([.assets[]?.name] | index("kylver-update-manifest.json") != null)
+            and ([.assets[]?.name] | index("kylver-update-manifest.signatures.json") != null)
+            and any(.assets[]?.name; test("^kylver-de-[A-Za-z0-9._-]+-" + $arch + "\\.pkg\\.tar\\.zst$") and (startswith("kylver-de-debug-") | not))
+          )][0].tag_name // empty' "${api_tmp}" 2>/dev/null || true)"
+      fi
     fi
   fi
+  rm -f "${api_tmp}"
   if [[ -z "${tag}" || "${tag}" == "null" ]] || ! is_valid_version_tag "${tag}"; then
     return 1
   fi
   printf '%s\n' "${tag}"
 }
 
-verify_sha256_file() {
-  local sums_file="$1"
-  local pkg_name="$2"
-  local pkg_path="$3"
+download_bounded() {
+  local url="$1"
+  local dest="$2"
+  local max_bytes="$3"
+  local size curl_status
+  local -a curl_opts=(
+    -fsSL
+    --proto '=https'
+    --proto-redir '=https'
+    --max-redirs 5
+    --connect-timeout 15
+    --max-time 300
+    --max-filesize "${max_bytes}"
+  )
 
-  local expected actual
-  expected="$(awk -v name="${pkg_name}" '$2 == name || $2 == ("*" name) { print $1; exit }' "${sums_file}")"
-  if [[ -z "${expected}" || ! "${expected}" =~ ^[0-9a-fA-F]{64}$ ]]; then
-    die "missing or invalid SHA-256 entry for ${pkg_name} in SHA256SUMS"
+  # Cap transferred bytes during streaming so a hostile endpoint cannot exhaust tmpfs.
+  set +o pipefail
+  curl "${curl_opts[@]}" "${url}" | head -c "$((max_bytes + 1))" > "${dest}"
+  curl_status="${PIPESTATUS[0]}"
+  set -o pipefail
+
+  size="$(wc -c < "${dest}" | tr -d '[:space:]')"
+  if [[ ! "${size}" =~ ^[0-9]+$ ]] || (( size > max_bytes )); then
+    rm -f "${dest}"
+    die "downloaded file from ${url} exceeded size limit (${max_bytes} bytes)"
+  fi
+  if (( curl_status != 0 )); then
+    rm -f "${dest}"
+    return 1
+  fi
+}
+
+hex_to_bin() {
+  local hex="$1"
+  local out="$2"
+  local i byte escaped=""
+  for (( i = 0; i < ${#hex}; i += 2 )); do
+    byte="${hex:i:2}"
+    escaped+="\\x${byte}"
+  done
+  # shellcheck disable=SC2059
+  printf "${escaped}" > "${out}"
+}
+
+verify_ed25519_manifest() {
+  local manifest_file="$1"
+  local sigs_file="$2"
+
+  command -v openssl >/dev/null 2>&1 || die "openssl is required to verify signed release manifests"
+  if [[ "${#RELEASE_PUBLIC_KEYS[@]}" -eq 0 ]]; then
+    die "no trusted release public keys are configured in install.sh"
   fi
 
-  actual="$(sha256sum "${pkg_path}" | awk '{ print $1 }')"
-  if [[ "${actual,,}" != "${expected,,}" ]]; then
-    die "SHA-256 verification failed for ${pkg_name} (expected ${expected}, got ${actual})"
+  local msg_file="${WORK_TMP}/manifest-signed-message.bin"
+  printf 'kylver-update-manifest-v1\0' > "${msg_file}"
+  cat "${manifest_file}" >> "${msg_file}"
+
+  local sig_pairs=""
+  if command -v jq >/dev/null 2>&1; then
+    sig_pairs="$(jq -r '
+      if (.schema == 1 and (.signatures | type == "array") and (.signatures | length >= 1) and (.signatures | length <= 8)) then
+        .signatures[] | "\(.key_id)\t\(.signature)"
+      else
+        error("invalid signature envelope")
+      end
+    ' "${sigs_file}" 2>/dev/null)" || die "invalid release signature envelope"
+  elif command -v python3 >/dev/null 2>&1; then
+    sig_pairs="$(python3 -c '
+import json, sys
+data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+sigs = data.get("signatures")
+if data.get("schema") != 1 or not isinstance(sigs, list) or not (1 <= len(sigs) <= 8):
+    sys.exit(1)
+for entry in sigs:
+    print(str(entry["key_id"]) + "\t" + str(entry["signature"]))
+' "${sigs_file}" 2>/dev/null)" || die "invalid release signature envelope"
+  else
+    die "jq or python3 is required to parse signed release metadata"
+  fi
+
+  local pub_hex pub_bin pub_der key_id entry_kid entry_sig sig_bin
+  for pub_hex in "${RELEASE_PUBLIC_KEYS[@]}"; do
+    pub_hex="${pub_hex,,}"
+    if [[ ! "${pub_hex}" =~ ^[0-9a-f]{64}$ ]]; then
+      continue
+    fi
+    pub_bin="${WORK_TMP}/pub.raw"
+    pub_der="${WORK_TMP}/pub.der"
+    hex_to_bin "${pub_hex}" "${pub_bin}"
+    key_id="$(sha256sum "${pub_bin}" | awk '{ print $1 }')"
+    hex_to_bin "302a300506032b6570032100${pub_hex}" "${pub_der}"
+
+    while IFS=$'\t' read -r entry_kid entry_sig; do
+      [[ "${entry_kid}" == "${key_id}" ]] || continue
+      if [[ ! "${entry_sig}" =~ ^[0-9a-fA-F]{128}$ ]]; then
+        continue
+      fi
+      sig_bin="${WORK_TMP}/sig.bin"
+      hex_to_bin "${entry_sig,,}" "${sig_bin}"
+      if openssl pkeyutl -verify -rawin -pubin -keyform DER \
+        -inkey "${pub_der}" -in "${msg_file}" -sigfile "${sig_bin}" >/dev/null 2>&1; then
+        return 0
+      fi
+    done <<< "${sig_pairs}"
+  done
+
+  die "no trusted release key signed ${MANIFEST_FILENAME}"
+}
+
+extract_signed_artifact() {
+  local manifest_file="$1"
+  local expected_tag="$2"
+  local target_triple="${HOST_ARCH}-unknown-linux-gnu"
+
+  if command -v jq >/dev/null 2>&1; then
+    jq -r --arg repo "${REPO}" --arg tag "${expected_tag}" --arg target "${target_triple}" --argjson max_size "${MAX_ARCHIVE_BYTES}" '
+      if (.schema != 1 or .repository != $repo or .tag != $tag or ((.source_commit // "") | test("^[0-9a-f]{40}$") | not)) then
+        error("manifest identity mismatch")
+      elif ((.artifacts | type != "array") or (.artifacts | length < 1) or (.artifacts | length > 8)) then
+        error("invalid artifact list")
+      else
+        [.artifacts[] | select(.target == $target and .format == "arch-pkg")] as $matches |
+        if ($matches | length != 1) then
+          error("missing arch artifact")
+        else
+          $matches[0] |
+          if ((.size | type != "number") or .size <= 0 or .size > $max_size or ((.sha256 // "") | test("^[0-9a-f]{64}$") | not)) then
+            error("invalid artifact metadata")
+          else
+            "\(.name)\t\(.size)\t\(.sha256)"
+          end
+        end
+      end
+    ' "${manifest_file}" 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, re, sys
+data = json.loads(open(sys.argv[1], encoding="utf-8").read())
+repo, tag, target, max_size = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+if data.get("schema") != 1 or data.get("repository") != repo or data.get("tag") != tag:
+    sys.exit(1)
+if not re.match(r"^[0-9a-f]{40}$", str(data.get("source_commit", ""))):
+    sys.exit(1)
+arts = data.get("artifacts")
+if not isinstance(arts, list) or not (1 <= len(arts) <= 8):
+    sys.exit(1)
+matches = [a for a in arts if a.get("target") == target and a.get("format") == "arch-pkg"]
+if len(matches) != 1:
+    sys.exit(1)
+a = matches[0]
+size = a.get("size")
+sha = str(a.get("sha256", ""))
+if not isinstance(size, int) or size <= 0 or size > max_size or not re.match(r"^[0-9a-f]{64}$", sha):
+    sys.exit(1)
+print(str(a["name"]) + "\t" + str(size) + "\t" + sha)
+' "${manifest_file}" "${REPO}" "${expected_tag}" "${target_triple}" "${MAX_ARCHIVE_BYTES}" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+verify_archive_digest_and_size() {
+  local pkg_path="$1"
+  local expected_size="$2"
+  local expected_sha="$3"
+  local actual_size actual_sha
+
+  actual_size="$(wc -c < "${pkg_path}" | tr -d '[:space:]')"
+  if [[ "${actual_size}" != "${expected_size}" ]]; then
+    die "downloaded package size mismatch (expected ${expected_size} bytes, got ${actual_size})"
+  fi
+
+  actual_sha="$(sha256sum "${pkg_path}" | awk '{ print $1 }')"
+  if [[ "${actual_sha,,}" != "${expected_sha,,}" ]]; then
+    die "SHA-256 verification failed (expected ${expected_sha}, got ${actual_sha})"
   fi
 }
 
 offer_from_source_fallback() {
   local reason="$1"
   warn "${reason}"
-  if [[ "${ASSUME_YES}" -eq 1 ]]; then
-    die "prebuilt release artifact unavailable; re-run with --from-source to build locally"
+  if [[ "${ASSUME_YES}" -eq 1 || "${DO_UPGRADE}" -eq 1 ]]; then
+    die "signed prebuilt release artifact unavailable; re-run with --from-source to build locally"
   fi
 
   local reply=""
   if ! read_prompt "Build and install from source instead? [y/N]: " reply; then
-    die "prebuilt release artifact unavailable; re-run with --from-source to build locally"
+    die "signed prebuilt release artifact unavailable; re-run with --from-source to build locally"
   fi
   case "${reply}" in
     y|Y|yes|YES)
@@ -1388,50 +1699,54 @@ offer_from_source_fallback() {
 download_prebuilt_pkg() {
   command -v curl >/dev/null 2>&1 || die "curl is required to download prebuilt releases"
   command -v sha256sum >/dev/null 2>&1 || die "sha256sum is required to verify release integrity"
+  command -v openssl >/dev/null 2>&1 || die "openssl is required to verify signed release manifests"
 
-  local tag sums_file pkg_name pkg_path
+  local tag manifest_file sigs_file artifact_line pkg_name expected_size expected_sha pkg_path
   if [[ -n "${REQ_VERSION}" ]]; then
     tag="$(normalize_version_tag "${REQ_VERSION}")"
   else
     if ! tag="$(fetch_latest_version_tag)"; then
-      offer_from_source_fallback "Could not determine latest prebuilt release from ${API_URL}."
+      offer_from_source_fallback "Could not determine latest prebuilt release for channel '${EFFECTIVE_CHANNEL}'."
       return 1
     fi
   fi
 
-  sums_file="${WORK_TMP}/SHA256SUMS"
-  if ! curl -fsSL "${RELEASE_BASE_URL}/download/${tag}/SHA256SUMS" -o "${sums_file}"; then
-    offer_from_source_fallback "No SHA256SUMS release asset found for ${tag} (${HOST_ARCH})."
+  manifest_file="${WORK_TMP}/${MANIFEST_FILENAME}"
+  sigs_file="${WORK_TMP}/${SIGNATURES_FILENAME}"
+  if ! download_bounded "${RELEASE_BASE_URL}/download/${tag}/${MANIFEST_FILENAME}" "${manifest_file}" "${MAX_MANIFEST_BYTES}"; then
+    offer_from_source_fallback "No signed release manifest (${MANIFEST_FILENAME}) found for ${tag}."
+    return 1
+  fi
+  if ! download_bounded "${RELEASE_BASE_URL}/download/${tag}/${SIGNATURES_FILENAME}" "${sigs_file}" "${MAX_SIGNATURES_BYTES}"; then
+    offer_from_source_fallback "No release signatures (${SIGNATURES_FILENAME}) found for ${tag}."
     return 1
   fi
 
-  pkg_name="$(awk -v arch="${HOST_ARCH}" '
-    {
-      name = $2
-      sub(/^\*/, "", name)
-      if (name ~ ("^kylver-de-[A-Za-z0-9._-]+-" arch "\\.pkg\\.tar\\.zst$") && name !~ /debug/) {
-        print name
-        exit
-      }
-    }
-  ' "${sums_file}")"
+  info "Verifying Ed25519 signature for ${tag}..."
+  verify_ed25519_manifest "${manifest_file}" "${sigs_file}"
+  info "Signature verified."
 
-  if [[ -z "${pkg_name}" ]]; then
-    offer_from_source_fallback "No prebuilt ${HOST_ARCH} Arch package found in SHA256SUMS for ${tag}."
-    return 1
+  if ! artifact_line="$(extract_signed_artifact "${manifest_file}" "${tag}")" || [[ -z "${artifact_line}" ]]; then
+    die "signed manifest for ${tag} does not contain a valid ${HOST_ARCH} Arch package"
+  fi
+  IFS=$'\t' read -r pkg_name expected_size expected_sha <<< "${artifact_line}"
+  if [[ ! "${pkg_name}" =~ ^kylver-de-[A-Za-z0-9._-]+-${HOST_ARCH}\.pkg\.tar\.zst$ ]]; then
+    die "signed manifest names an unexpected package artifact '${pkg_name}'"
   fi
 
   pkg_path="${WORK_TMP}/${pkg_name}"
   info "Downloading ${pkg_name} (${tag})..."
-  if ! curl -fsSL "${RELEASE_BASE_URL}/download/${tag}/${pkg_name}" -o "${pkg_path}"; then
+  if ! download_bounded "${RELEASE_BASE_URL}/download/${tag}/${pkg_name}" "${pkg_path}" "${expected_size}"; then
     offer_from_source_fallback "Failed to download ${pkg_name} for ${tag}."
     return 1
   fi
 
-  info "Verifying SHA-256 checksum for ${pkg_name}..."
-  verify_sha256_file "${sums_file}" "${pkg_name}" "${pkg_path}"
-  info "Checksum verified."
+  info "Verifying signed size and SHA-256 digest for ${pkg_name}..."
+  verify_archive_digest_and_size "${pkg_path}" "${expected_size}" "${expected_sha}"
+  info "Digest verified."
   ACQUIRED_PKG_PATH="${pkg_path}"
+  ACQUIRED_TAG="${tag}"
+  ACQUIRED_ORIGIN="release-pkg"
 }
 
 build_from_source_pkg() {
@@ -1477,12 +1792,17 @@ build_from_source_pkg() {
   )"
   [[ -n "${built_pkg}" ]] || die "expected built package in ${out_dir} for ${HOST_ARCH}, found none"
   ACQUIRED_PKG_PATH="${built_pkg}"
+  ACQUIRED_TAG="${REQ_VERSION:+$(normalize_version_tag "${REQ_VERSION}")}"
+  ACQUIRED_ORIGIN="from-source"
 }
 
 acquire_package() {
   ACQUIRED_PKG_PATH=""
+  ACQUIRED_TAG=""
+  ACQUIRED_ORIGIN=""
   if [[ -n "${LOCAL_PKG_PATH}" ]]; then
     ACQUIRED_PKG_PATH="${LOCAL_PKG_PATH}"
+    ACQUIRED_ORIGIN="local-pkg"
     return 0
   fi
   if [[ "${FROM_SOURCE}" -eq 0 ]]; then
@@ -1490,11 +1810,53 @@ acquire_package() {
       return 0
     fi
     if [[ "${FROM_SOURCE}" -eq 0 ]]; then
-      die "failed to acquire prebuilt package"
+      die "failed to acquire signed prebuilt package"
     fi
   fi
 
   build_from_source_pkg
+}
+
+toml_escape_basic() {
+  local s="$1"
+  s="${s//$'\r'/}"
+  s="${s//$'\n'/}"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '%s' "${s}"
+}
+
+write_installer_state() {
+  local pkg_base="" state_tmp=""
+  if [[ -n "${ACQUIRED_PKG_PATH}" ]]; then
+    pkg_base="$(basename "${ACQUIRED_PKG_PATH}")"
+  fi
+  local origin_e target_e channel_e tag_e pkg_e
+  origin_e="$(toml_escape_basic "${ACQUIRED_ORIGIN:-release-pkg}")"
+  target_e="$(toml_escape_basic "${TARGET}")"
+  channel_e="$(toml_escape_basic "${EFFECTIVE_CHANNEL}")"
+  tag_e="$(toml_escape_basic "${ACQUIRED_TAG}")"
+  pkg_e="$(toml_escape_basic "${pkg_base}")"
+
+  state_tmp="${WORK_TMP:-/tmp}/install-source.toml.$$"
+  cat > "${state_tmp}" <<EOF
+origin = "${origin_e}"
+target = "${target_e}"
+channel = "${channel_e}"
+installed_tag = "${tag_e}"
+installed_pkg = "${pkg_e}"
+EOF
+  run_priv mkdir -p "${STATE_DIR}"
+  run_priv install -m 0644 "${state_tmp}" "${INSTALLER_STATE_FILE}.tmp.$$"
+  run_priv mv -f "${INSTALLER_STATE_FILE}.tmp.$$" "${INSTALLER_STATE_FILE}"
+  rm -f "${state_tmp}"
+}
+
+remove_installer_state() {
+  if [[ -f "${INSTALLER_STATE_FILE}" ]]; then
+    run_priv rm -f "${INSTALLER_STATE_FILE}"
+    info "Removed installer state ${INSTALLER_STATE_FILE}."
+  fi
 }
 
 describe_login_manager_plan() {
@@ -1777,6 +2139,7 @@ purge_user_config() {
 cmd_install() {
   normalize_arch
   detect_target
+  resolve_effective_channel
   detect_gpu_vulkan
   detect_enabled_dm
 
@@ -1817,6 +2180,7 @@ cmd_install() {
 
   section "Installing kylver-de package"
   run_priv pacman -U --needed --noconfirm "${ACQUIRED_PKG_PATH}"
+  write_installer_state
 
   if [[ "${TARGET}" == "arch" && "${MINIMAL}" -eq 1 ]]; then
     local has_icd=0 p
@@ -1837,6 +2201,150 @@ cmd_install() {
   print_next_steps
 }
 
+installed_pkg_version() {
+  pacman -Q kylver-de 2>/dev/null | awk '{ print $2; exit }'
+}
+
+pkgver_from_filename() {
+  local base
+  base="$(basename "$1")"
+  # kylver-de-<pkgver>-<pkgrel>-<arch>.pkg.tar.<ext>
+  if [[ "${base}" =~ ^kylver-de-([A-Za-z0-9._+:]+-[0-9]+)-[^-]+\.pkg\.tar\. ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  return 1
+}
+
+compare_arch_versions() {
+  local lhs="$1"
+  local rhs="$2"
+  if command -v vercmp >/dev/null 2>&1; then
+    vercmp "${lhs}" "${rhs}"
+    return 0
+  fi
+  if [[ "${lhs}" == "${rhs}" ]]; then
+    printf '0\n'
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import re, sys
+def parse_pkgrel(raw):
+    if not raw or not all(p.isdigit() for p in raw.split(".")):
+        return None
+    return tuple(int(p) for p in raw.split("."))
+def parse(v):
+    epoch = 0
+    if ":" in v:
+        ep, v = v.split(":", 1)
+        if not ep.isdigit():
+            return None
+        epoch = int(ep)
+    if "-" in v:
+        up, rel_raw = v.rsplit("-", 1)
+        pkgrel = parse_pkgrel(rel_raw)
+        if pkgrel is None:
+            return None
+    else:
+        up, pkgrel = v, (0,)
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(.*)$", up)
+    if not m:
+        return None
+    maj, min_, pat, rest = int(m.group(1)), int(m.group(2)), int(m.group(3)), m.group(4).lstrip(".")
+    if not rest:
+        return (epoch, maj, min_, pat, 4, 0, 0, pkgrel)
+    if rest.startswith("a0nightly"):
+        nums = [int(x) for x in re.findall(r"\d+", rest[len("a0nightly"):])]
+        return (epoch, maj, min_, pat, 0, nums[0] if len(nums) > 0 else 0, nums[1] if len(nums) > 1 else 0, pkgrel)
+    for rank, name in ((0, "nightly"), (1, "alpha"), (2, "beta"), (3, "rc")):
+        if rest.startswith(name):
+            nums = [int(x) for x in re.findall(r"\d+", rest[len(name):])]
+            p = nums[0] if len(nums) > 0 else 0
+            s = nums[1] if len(nums) > 1 else 0
+            return (epoch, maj, min_, pat, rank, p, s, pkgrel)
+    return None
+a, b = parse(sys.argv[1]), parse(sys.argv[2])
+if a is None or b is None:
+    sys.exit(2)
+print(-1 if a < b else (1 if a > b else 0))
+' "${lhs}" "${rhs}"
+    return $?
+  fi
+  return 2
+}
+
+cmd_upgrade() {
+  normalize_arch
+  detect_target
+  resolve_effective_channel
+
+  if ! pkg_installed kylver-de; then
+    die "kylver-de is not currently installed; run install.sh without --upgrade for first-time setup"
+  fi
+
+  local current_ver=""
+  current_ver="$(installed_pkg_version || true)"
+
+  section "Kylver DE Upgrade Plan"
+  info "  Target profile : ${TARGET}"
+  info "  Channel        : ${EFFECTIVE_CHANNEL}"
+  info "  Installed      : ${current_ver:-unknown}"
+  if [[ -n "${REQ_VERSION}" ]]; then
+    info "  Requested tag  : $(normalize_version_tag "${REQ_VERSION}")"
+  elif [[ -n "${LOCAL_PKG_PATH}" ]]; then
+    info "  Package source : --pkg (${LOCAL_PKG_PATH})"
+  elif [[ "${FROM_SOURCE}" -eq 1 ]]; then
+    info "  Package source : --from-source"
+  else
+    info "  Package source : signed GitHub Release (${REPO})"
+  fi
+
+  if [[ "${DRY_RUN}" -eq 1 ]]; then
+    info ""
+    info "[dry-run] No changes were made."
+    return 0
+  fi
+
+  info ""
+  confirm_action "Proceed with upgrade?"
+
+  WORK_TMP="$(mktemp -d)"
+  acquire_package
+
+  local candidate_ver="" cmp=0
+  candidate_ver="$(pkgver_from_filename "${ACQUIRED_PKG_PATH}" || true)"
+  if [[ -n "${current_ver}" && -n "${candidate_ver}" ]]; then
+    if ! cmp="$(compare_arch_versions "${candidate_ver}" "${current_ver}")"; then
+      if [[ "${ALLOW_DOWNGRADE}" -eq 0 ]]; then
+        die "could not safely compare installed version ${current_ver} with ${candidate_ver} (pass --allow-downgrade to override)"
+      fi
+      cmp=1
+    fi
+    if [[ "${cmp}" == "-1" && "${ALLOW_DOWNGRADE}" -eq 0 ]]; then
+      die "refusing to downgrade kylver-de from ${current_ver} to ${candidate_ver} (pass --allow-downgrade to override)"
+    fi
+    if [[ "${cmp}" == "0" && -z "${REQ_VERSION}" && -z "${LOCAL_PKG_PATH}" && "${FROM_SOURCE}" -eq 0 ]]; then
+      info "kylver-de ${current_ver} is already up to date."
+      write_installer_state
+      return 0
+    fi
+  elif [[ "${ALLOW_DOWNGRADE}" -eq 0 ]]; then
+    die "could not determine installed or candidate package version (pass --allow-downgrade to override)"
+  fi
+
+  section "Upgrading kylver-de package"
+  run_priv pacman -U --noconfirm "${ACQUIRED_PKG_PATH}"
+  write_installer_state
+  reload_user_systemd
+  run_health_check
+
+  section "Next steps"
+  info "  * Restart the desktop shell without closing apps:"
+  info "      systemctl --user restart kylver-shell.service xdg-desktop-portal-kylver.service"
+  info "  * Log out and back in to run the updated kylver compositor binary."
+}
+
 cmd_uninstall() {
   detect_target
   print_uninstall_plan
@@ -1852,6 +2360,7 @@ cmd_uninstall() {
 
   restore_sddm_backups
   restore_greetd_backups
+  remove_installer_state
 
   if pkg_installed kylver-de; then
     section "Removing kylver-de package"
@@ -1873,6 +2382,8 @@ main() {
 
   if [[ "${DO_UNINSTALL}" -eq 1 ]]; then
     cmd_uninstall
+  elif [[ "${DO_UPGRADE}" -eq 1 ]]; then
+    cmd_upgrade
   else
     cmd_install
   fi

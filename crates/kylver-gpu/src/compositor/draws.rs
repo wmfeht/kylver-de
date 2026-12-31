@@ -52,20 +52,22 @@ pub(super) struct QuadUniforms {
     clip_row1: [f32; 4],
     clip_row2: [f32; 4],
     rect_size: [f32; 2],
-    corner_radius_px: f32,
     opacity: f32,
+    output_scale: f32,
     uv_origin: [f32; 2],
     uv_size: [f32; 2],
     solid_color: [f32; 4],
-    output_scale: f32,
-    flags: u32,
-    clip_corner_radius_px: f32,
-    _pad0: u32,
+    corner_radii_px: [f32; 4],
     clip_rect: [f32; 4],
+    clip_corner_radii_px: [f32; 4],
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 const _: () = {
-    assert!(size_of::<QuadUniforms>() == 128);
+    assert!(size_of::<QuadUniforms>() == 160);
     assert!(size_of::<QuadUniforms>().is_multiple_of(16));
 };
 
@@ -128,23 +130,25 @@ impl QuadUniforms {
             ],
             clip_row2: [lw[0], lw[1], lw[2], aa_scale],
             rect_size: [pose.rect.width, pose.rect.height],
-            corner_radius_px: 0.0,
             opacity: clamp_opacity(pose.opacity),
+            output_scale: basis.effective_output_scale,
             uv_origin: [0.0, 0.0],
             uv_size: [1.0, 1.0],
             solid_color: [0.0; 4],
-            output_scale: basis.effective_output_scale,
-            flags,
-            clip_corner_radius_px: 0.0,
-            _pad0: 0,
+            corner_radii_px: [0.0; 4],
             clip_rect: [0.0; 4],
+            clip_corner_radii_px: [0.0; 4],
+            flags,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         })
     }
 
     fn textured(quad: &SceneQuad, geometry: &PassGeometry) -> Option<Self> {
         let base = Self::logical(&quad.pose, &geometry.basis)?;
         let mut uniforms = Self {
-            corner_radius_px: sanitize_radius(quad.corner_radius_px),
+            corner_radii_px: sanitize_radii(quad.corner_radii_px),
             opacity: quad.effective_opacity(),
             uv_origin: [quad.uv_rect.x, quad.uv_rect.y],
             uv_size: [quad.uv_rect.width, quad.uv_rect.height],
@@ -182,7 +186,7 @@ impl QuadUniforms {
             clip.rect.width,
             clip.rect.height,
         ];
-        self.clip_corner_radius_px = sanitize_radius(clip.corner_radius_px);
+        self.clip_corner_radii_px = sanitize_radii(clip.corner_radii_px);
         true
     }
 
@@ -194,16 +198,18 @@ impl QuadUniforms {
             clip_row1: [0.0, -phys_dy, 1.0 - (py as f32) * phys_dy, 0.0],
             clip_row2: [0.0, 0.0, 1.0, 1.0],
             rect_size: [pw as f32, ph as f32],
-            corner_radius_px: 0.0,
             opacity: 1.0,
+            output_scale: 1.0,
             uv_origin: [0.0, 0.0],
             uv_size: [1.0, 1.0],
             solid_color: [0.0; 4],
-            output_scale: 1.0,
-            flags: fmt_flags.to_bitmask(),
-            clip_corner_radius_px: 0.0,
-            _pad0: 0,
+            corner_radii_px: [0.0; 4],
             clip_rect: [0.0; 4],
+            clip_corner_radii_px: [0.0; 4],
+            flags: fmt_flags.to_bitmask(),
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         }
     }
 
@@ -223,16 +229,18 @@ impl QuadUniforms {
             ],
             clip_row2: [0.0, 0.0, 1.0, basis.effective_output_scale],
             rect_size: basis.effective_logical_size,
-            corner_radius_px: 0.0,
             opacity: 1.0,
+            output_scale: basis.effective_output_scale,
             uv_origin: [0.0, 0.0],
             uv_size: [1.0, 1.0],
             solid_color: frame.clear_color,
-            output_scale: basis.effective_output_scale,
-            flags: FLAG_SOLID_COLOR,
-            clip_corner_radius_px: 0.0,
-            _pad0: 0,
+            corner_radii_px: [0.0; 4],
             clip_rect: [0.0; 4],
+            clip_corner_radii_px: [0.0; 4],
+            flags: FLAG_SOLID_COLOR,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         }
     }
 }
@@ -389,7 +397,7 @@ impl DrawInputs<'_> {
         let (clip_rect, color_uniforms) = extras;
         let base = QuadUniforms::logical(pose, &self.geometry.basis)?;
         let mut uniforms = QuadUniforms {
-            corner_radius_px: sanitize_radius(corner_radius_px),
+            corner_radii_px: [sanitize_radius(corner_radius_px); 4],
             solid_color: color,
             flags: base.flags | FLAG_SOLID_COLOR,
             ..base
@@ -605,4 +613,8 @@ fn sanitize_radius(radius: f32) -> f32 {
     } else {
         0.0
     }
+}
+
+fn sanitize_radii(radii: [f32; 4]) -> [f32; 4] {
+    radii.map(sanitize_radius)
 }

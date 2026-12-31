@@ -39,9 +39,6 @@ pub struct ImeVkbApp {
     pub ime: Option<ImeWireClient>,
     pub vkb: Option<VkbWireClient>,
     pub physical_held: BTreeSet<u32>,
-    pub paused_while_locked_with_held_keys: bool,
-    pub saw_duplicate_physical_mod_press: bool,
-    pub vkb_keymap_only_while_locked: bool,
     pub time_ms: u32,
     pub err: Option<Failure>,
 }
@@ -63,9 +60,6 @@ impl ImeVkbApp {
             ime: None,
             vkb: None,
             physical_held: BTreeSet::new(),
-            paused_while_locked_with_held_keys: false,
-            saw_duplicate_physical_mod_press: false,
-            vkb_keymap_only_while_locked: false,
             time_ms: 100,
             err: None,
         };
@@ -296,7 +290,6 @@ impl ImeVkbApp {
 
     fn vkb_connect(&mut self) {
         if self.vkb.is_none() {
-            self.vkb_keymap_only_while_locked = false;
             self.vkb = Some(VkbWireClient::connect(&mut self.comp));
         }
     }
@@ -305,19 +298,11 @@ impl ImeVkbApp {
         let Some(vkb) = self.vkb.as_mut() else {
             return;
         };
-        let was_uploaded = vkb.keymap_uploaded;
         let layout = match kind {
             KeymapKind::Us => "us",
             KeymapKind::De => "de",
         };
         vkb.upload_keymap(&mut self.comp, layout);
-        if self.comp.state.core.is_locked() {
-            if !was_uploaded {
-                self.vkb_keymap_only_while_locked = true;
-            }
-        } else {
-            self.vkb_keymap_only_while_locked = false;
-        }
     }
 
     fn vkb_key(&mut self, key: u32, down: bool) {
@@ -344,23 +329,18 @@ impl ImeVkbApp {
             vkb.destroy(&mut self.comp);
         }
         self.vkb = None;
-        self.vkb_keymap_only_while_locked = false;
         self.comp.dispatch();
     }
 
     fn vkb_disconnect(&mut self) {
         self.vkb = None;
-        self.vkb_keymap_only_while_locked = false;
         self.comp.dispatch();
     }
 
     fn physical_key(&mut self, evdev_key: u32, pressed: bool) {
         let keycode = Keycode::new(evdev_key.saturating_add(8));
         let key_state = if pressed {
-            let was_held = !self.physical_held.insert(evdev_key);
-            if was_held && is_modifier_evdev(evdev_key) {
-                self.saw_duplicate_physical_mod_press = true;
-            }
+            self.physical_held.insert(evdev_key);
             KeyState::Pressed
         } else {
             self.physical_held.remove(&evdev_key);
@@ -379,9 +359,6 @@ impl ImeVkbApp {
     }
 
     fn reset_paused_keys(&mut self) {
-        if self.comp.state.core.is_locked() && !self.physical_held.is_empty() {
-            self.paused_while_locked_with_held_keys = true;
-        }
         let kbd = self.comp.state.keyboard.clone();
         let mut xkb = std::mem::take(&mut self.comp.state.xkb_runtime);
         let _ = xkb.reset_pressed_keys_for_pause(
@@ -438,10 +415,6 @@ impl ImeVkbApp {
         self.pump_all();
         self.err = verify_clean_keyboard_state(self);
     }
-}
-
-const fn is_modifier_evdev(evdev: u32) -> bool {
-    matches!(evdev, 29 | 42 | 54 | 56 | 97 | 100 | 125 | 126)
 }
 
 fn connect_text_window(

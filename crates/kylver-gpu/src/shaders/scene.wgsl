@@ -30,26 +30,28 @@ struct QuadUniforms {
     clip_row2: vec4<f32>,
     // Unscaled logical window rect size in pixels `(width, height)`.
     rect_size: vec2<f32>,
-    // Rounded-rectangle corner radius in window-local logical pixels (`0.0` = sharp corners).
-    corner_radius_px: f32,
     // Effective quad opacity in `[0.0, 1.0]`.
     opacity: f32,
+    // Output fractional scale factor (`scale_120 / 120.0`, e.g. `1.0`, `1.25`, `1.5`, `2.0`).
+    output_scale: f32,
     // Normalized UV source crop origin `(u0, v0)`.
     uv_origin: vec2<f32>,
     // Normalized UV source crop extent `(du, dv)`.
     uv_size: vec2<f32>,
     // Straight RGBA fill color used when `FLAG_SOLID_COLOR` is set.
     solid_color: vec4<f32>,
-    // Output fractional scale factor (`scale_120 / 120.0`, e.g. `1.0`, `1.25`, `1.5`, `2.0`).
-    output_scale: f32,
-    // Bitmask of `FLAG_*` constants.
-    flags: u32,
-    // Corner radius of `clip_rect` in unscaled logical pixels (used when `FLAG_CLIP_RECT` is set).
-    clip_corner_radius_px: f32,
-    _pad0: u32,
+    // Per-corner radii `[tl, tr, br, bl]` in window-local logical pixels.
+    corner_radii_px: vec4<f32>,
     // Optional rounded clip rect `[local_x, local_y, width, height]` in quad-local unscaled
     // logical pixels (origin relative to `rect_origin`, active when `FLAG_CLIP_RECT` is set).
     clip_rect: vec4<f32>,
+    // Per-corner radii `[tl, tr, br, bl]` of `clip_rect` in unscaled logical pixels.
+    clip_corner_radii_px: vec4<f32>,
+    // Bitmask of `FLAG_*` constants.
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 
 @group(0) @binding(0)
@@ -195,6 +197,12 @@ fn screen_space_uv(clip_xy: vec2<f32>, inv_fb_size: vec2<f32>, transform_code: u
     }
 }
 
+fn select_corner_radius(p: vec2<f32>, radii: vec4<f32>) -> f32 {
+    let top = select(radii.x, radii.y, p.x >= 0.0);
+    let bottom = select(radii.w, radii.z, p.x >= 0.0);
+    return select(top, bottom, p.y >= 0.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Compute derivatives in uniform control flow before branching.
@@ -222,11 +230,15 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     var coverage = 1.0;
     let max_r = 0.5 * min(u.rect_size.x, u.rect_size.y);
-    let r = clamp(u.corner_radius_px, 0.0, max_r);
-    let needs_edge_aa = r > 0.0 || (u.flags & FLAG_EDGE_AA) != 0u;
+    let max_corner = max(
+        max(u.corner_radii_px.x, u.corner_radii_px.y),
+        max(u.corner_radii_px.z, u.corner_radii_px.w),
+    );
+    let needs_edge_aa = max_corner > 0.0 || (u.flags & FLAG_EDGE_AA) != 0u;
     if (needs_edge_aa) {
         let half_size = 0.5 * u.rect_size;
         let p = in.local_pos - half_size;
+        let r = clamp(select_corner_radius(p, u.corner_radii_px), 0.0, max_r);
         let d_screen = sd_rounded_box_screen(p, half_size, r, dpos_dx, dpos_dy, aa_scale);
         coverage = 1.0 - smoothstep(-0.5, 0.5, d_screen);
     }
@@ -235,10 +247,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let clip_size = max(u.clip_rect.zw, vec2<f32>(0.0, 0.0));
         let clip_half = 0.5 * clip_size;
         let clip_center = u.clip_rect.xy + clip_half;
+        let clip_p = in.local_pos - clip_center;
         let clip_max_r = 0.5 * min(clip_size.x, clip_size.y);
-        let clip_r = clamp(u.clip_corner_radius_px, 0.0, clip_max_r);
+        let clip_r = clamp(select_corner_radius(clip_p, u.clip_corner_radii_px), 0.0, clip_max_r);
         let d_clip_screen = sd_rounded_box_screen(
-            in.local_pos - clip_center,
+            clip_p,
             clip_half,
             clip_r,
             dpos_dx,

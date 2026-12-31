@@ -6,7 +6,7 @@
 struct BlurUniforms {
     // `[rect.x, rect.y, rect.width, rect.height]` in output pixels.
     rect: vec4<f32>,
-    // `[target_width, target_height, corner_radius_px, opacity]` (`opacity` in `0.0..=1.0`).
+    // `[target_width, target_height, unused, opacity]` (`opacity` in `0.0..=1.0`).
     output_and_style: vec4<f32>,
     // `[step_uv_x, step_uv_y, tap_count, center_weight]` for separable Gaussian blur passes.
     blur_params: vec4<f32>,
@@ -18,6 +18,8 @@ struct BlurUniforms {
     shadow_params: vec4<f32>,
     // Straight RGBA drop-shadow color `[r, g, b, a]` (linearized on sRGB targets).
     shadow_color: vec4<f32>,
+    // Per-corner radii `[tl, tr, br, bl]` in output pixels.
+    corner_radii_px: vec4<f32>,
     // Up to 16 CPU-precomputed normalized linear-filter taps packed 2 per vec4:
     // `[offset_a, weight_a, offset_b, weight_b]`.
     taps: array<vec4<f32>, 8>,
@@ -43,10 +45,16 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32
     return vec4<f32>(pos, 0.0, 1.0);
 }
 
+fn select_corner_radius(p: vec2<f32>, radii: vec4<f32>) -> f32 {
+    let top = select(radii.x, radii.y, p.x >= 0.0);
+    let bottom = select(radii.w, radii.z, p.x >= 0.0);
+    return select(top, bottom, p.y >= 0.0);
+}
+
 // Exact Euclidean signed distance to an axis-aligned rounded rectangle centered at the origin.
 // Negative inside, zero on the boundary, positive outside.
-fn rounded_rect_sdf(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
-    let r = clamp(radius, 0.0, min(half_size.x, half_size.y));
+fn rounded_rect_sdf(p: vec2<f32>, half_size: vec2<f32>, radii: vec4<f32>) -> f32 {
+    let r = clamp(select_corner_radius(p, radii), 0.0, min(half_size.x, half_size.y));
     let q = abs(p) - (half_size - vec2<f32>(r, r));
     return length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - r;
 }
@@ -132,7 +140,7 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let rect_size = u.rect.zw;
     let half_size = rect_size * 0.5;
     let center = rect_origin + half_size;
-    let dist = rounded_rect_sdf(pos.xy - center, half_size, u.output_and_style.z);
+    let dist = rounded_rect_sdf(pos.xy - center, half_size, u.corner_radii_px);
     let coverage = 1.0 - smoothstep(-0.5, 0.5, dist);
     if (coverage <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -156,16 +164,16 @@ fn fs_shadow(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let rect_size = u.rect.zw;
     let half_size = rect_size * 0.5;
     let panel_center = rect_origin + half_size;
-    let corner_radius = u.output_and_style.z;
+    let corner_radii = u.corner_radii_px;
 
-    let panel_dist = rounded_rect_sdf(pos.xy - panel_center, half_size, corner_radius);
+    let panel_dist = rounded_rect_sdf(pos.xy - panel_center, half_size, corner_radii);
     let outside_panel = smoothstep(-0.5, 0.5, panel_dist);
     if (outside_panel <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
 
     let shadow_center = panel_center + u.shadow_params.xy;
-    let shadow_dist = rounded_rect_sdf(pos.xy - shadow_center, half_size, corner_radius);
+    let shadow_dist = rounded_rect_sdf(pos.xy - shadow_center, half_size, corner_radii);
     let sigma = max(u.shadow_params.z * 0.5, 0.5);
     let falloff = 0.5 * (1.0 - approx_erf(shadow_dist / (1.41421356 * sigma)));
 

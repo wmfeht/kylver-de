@@ -336,3 +336,69 @@ fn assert_depressed(app: &App, expected: u32, message: &str) {
         app.events.modifiers_log
     );
 }
+
+pub(super) fn check_keymap_while_locked(mut server: Server) {
+    let (mut app, _win) = App::focused(&mut server, "server wl_surface");
+    let pre_lock_focus = server.state.keyboard.current_focus();
+    assert!(pre_lock_focus.is_some());
+
+    let xkb_ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    let us_keymap = compile_keymap(&xkb_ctx, "us", "compile us keymap");
+    let us_keymap_text = VirtualKeymap::new(&us_keymap);
+
+    server.state.dispatch(kylver_core::Action::LockSession);
+    assert!(server.state.core.is_locked());
+
+    let mut vk_cli = server.virtual_keyboard(&us_keymap_text);
+    app.events.keys.clear();
+    app.events.modifiers_log.clear();
+
+    let mut locked_input = Vec::new();
+    locked_input.extend_from_slice(&wl_msg_u32s(5, 2, &[0x04, 0, 0, 0]));
+    locked_input.extend_from_slice(&wl_msg_u32s(5, 1, &[100, EVDEV_KEY_A, 1]));
+    locked_input.extend_from_slice(&wl_msg_u32s(5, 1, &[110, EVDEV_KEY_A, 0]));
+    server.send(&mut vk_cli, &locked_input);
+    app.pump(&mut server);
+    assert!(!server.state.modifiers.ctrl);
+    assert!(app.events.keys.is_empty());
+
+    let locked_events = drain_raw_events(&mut vk_cli);
+    assert!(
+        !locked_events.iter().any(|(id, op, _)| *id == 1 && *op == 0),
+        "locked key/modifiers must be dropped without wl_display.error: {locked_events:?}"
+    );
+
+    server.state.dispatch(kylver_core::Action::SessionUnlocked);
+    server.state.keyboard.clone().set_focus(
+        &mut server.state,
+        pre_lock_focus,
+        smithay::utils::SERIAL_COUNTER.next_serial(),
+    );
+    app.pump(&mut server);
+    app.events.keys.clear();
+    app.events.modifiers_log.clear();
+
+    let mut unlocked_input = Vec::new();
+    unlocked_input.extend_from_slice(&wl_msg_u32s(5, 2, &[0x04, 0, 0, 0]));
+    unlocked_input.extend_from_slice(&wl_msg_u32s(5, 1, &[200, EVDEV_KEY_A, 1]));
+    unlocked_input.extend_from_slice(&wl_msg_u32s(5, 1, &[210, EVDEV_KEY_A, 0]));
+    server.send(&mut vk_cli, &unlocked_input);
+    app.pump(&mut server);
+
+    let unlocked_events = drain_raw_events(&mut vk_cli);
+    assert!(
+        !unlocked_events
+            .iter()
+            .any(|(id, op, _)| *id == 1 && *op == 0),
+        "unlocked key/modifiers after locked keymap upload must not trigger wl_display.error: {unlocked_events:?}"
+    );
+    assert!(server.state.modifiers.ctrl);
+    assert!(
+        app.events
+            .keys
+            .iter()
+            .any(|k| k.key == EVDEV_KEY_A && k.pressed),
+        "expected KEY_A press after unlock; got {:?}",
+        app.events.keys
+    );
+}

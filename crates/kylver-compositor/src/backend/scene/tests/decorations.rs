@@ -165,28 +165,22 @@ fn verify_deco_fast_path_and_transient_routing(
     );
 
     state.dispatch(Action::FocusWindow { id: w1 });
-    // A long idle before dispatch must not consume the new glow fade.
-    assert!(state.tick_animations_at(state.last_tick + Duration::from_millis(250)));
-    assert!(state.ssd_engine.is_window_transitioning(w1, true));
+    // Focus switches snap border and glow together with no separate fade.
+    assert!(!state.tick_animations_at(state.last_tick + Duration::from_millis(250)));
+    assert!(!state.ssd_engine.is_window_transitioning(w1, true));
     let patches_before = scene.decoration_host.patch_cache_len();
     let _ = scene.sync_window_decorations(ctx_ref, ctx_gen, state);
-    assert_eq!(
+    assert!(matches!(
         scene.window_decoration_surface_ids(w1),
         (
-            Some(DecorationSurfaceId::WindowNineSlice {
-                window_id: w1,
-                pass_tag: 0
-            }),
-            Some(DecorationSurfaceId::WindowNineSlice {
-                window_id: w1,
-                pass_tag: 1
-            }),
+            Some(DecorationSurfaceId::NineSlicePatch(_)),
+            Some(DecorationSurfaceId::NineSlicePatch(_)),
         )
-    );
+    ));
     assert_eq!(scene.decoration_host.patch_cache_len(), patches_before);
     let _ = state.take_needs_redraw();
     assert!(!state.tick_animations_at(state.last_tick + Duration::from_millis(90)));
-    assert!(state.take_needs_redraw(), "present the final cached glow");
+    assert!(!state.take_needs_redraw());
     assert!(!step_16ms(state));
     assert!(!state.take_needs_redraw());
 }

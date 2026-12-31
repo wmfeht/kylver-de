@@ -314,12 +314,12 @@ fn glassy_bar_blur_region_uses_visible_input_region_instead_of_shadow_bleed() {
         (
             docked.rect,
             docked.blur_regions[0].rect,
-            docked.blur_regions[0].corner_radius_px
+            docked.blur_regions[0].corner_radii_px
         ),
         (
             Rect::new(0.0, 0.0, 1920.0, 76.0),
             Rect::new(0.0, 0.0, 1920.0, 30.0),
-            0.0
+            [0.0; 4]
         )
     );
     assert!(docked.blur_regions[0].blur_px > 0);
@@ -342,7 +342,12 @@ fn glassy_bar_blur_region_uses_visible_input_region_instead_of_shadow_bleed() {
             Rect::new(10.0, 8.0, 1900.0, 30.0)
         )
     );
-    assert!(float_spec.blur_regions[0].corner_radius_px > 0.0);
+    assert!(
+        float_spec.blur_regions[0]
+            .corner_radii_px
+            .iter()
+            .all(|&r| r > 0.0)
+    );
 
     // 3. Clearing input_region back to None falls back cleanly to full panel geometry.
     let fb_spec = commit_bar_input_region_and_build_spec(
@@ -358,8 +363,8 @@ fn glassy_bar_blur_region_uses_visible_input_region_instead_of_shadow_bleed() {
     assert_eq!(
         (
             fb_spec.blur_regions[0].rect,
-            fb_spec.blur_regions[0].corner_radius_px
+            fb_spec.blur_regions[0].corner_radii_px
         ),
-        (Rect::new(0.0, 0.0, 1920.0, 30.0), 0.0)
+        (Rect::new(0.0, 0.0, 1920.0, 30.0), [0.0; 4])
     );
 }

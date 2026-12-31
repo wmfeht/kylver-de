@@ -174,21 +174,32 @@ fn keybinds_page_renders_hardware_overlays_and_persists_lockscreen_policy() {
 #[test]
 fn settings_page_parse_covers_all_fifteen_pages_and_aliases() {
     for &(slug, expected) in PAGE_ALIASES {
+        let want =
+            if expected == SettingsPage::Updates && !kylver_tokens::updates::updater_enabled() {
+                None
+            } else {
+                Some(expected)
+            };
         assert_eq!(
             SettingsPage::parse(slug),
-            Some(expected),
-            "slug `{slug}` must parse to {expected:?}"
+            want,
+            "slug `{slug}` must parse to {want:?}"
         );
         assert_eq!(
             SettingsPage::parse(&format!("  {slug}  ")),
-            Some(expected),
+            want,
             "padded slug `{slug}` must parse cleanly"
         );
     }
 
     // Every canonical key round-trips cleanly.
     for page in SettingsPage::ALL {
-        assert_eq!(SettingsPage::parse(page.key()), Some(page));
+        let want = if page == SettingsPage::Updates && !kylver_tokens::updates::updater_enabled() {
+            None
+        } else {
+            Some(page)
+        };
+        assert_eq!(SettingsPage::parse(page.key()), want);
     }
     assert_eq!(SettingsPage::parse("nonexistent-page"), None);
 
@@ -479,9 +490,9 @@ fn assert_keybind_search(state: &mut SettingsState) {
 }
 
 fn assert_nav_counts() {
-    // NAV_GROUPS, NAV_ENTRIES, and SettingsPage::ALL stay 1:1 synchronized across all 17 pages.
-    assert_eq!(SettingsPage::ALL.len(), 17);
-    assert_eq!(NAV_ENTRIES.len(), 17);
+    // NAV_GROUPS, NAV_ENTRIES, and SettingsPage::ALL stay 1:1 synchronized across all 18 pages.
+    assert_eq!(SettingsPage::ALL.len(), 18);
+    assert_eq!(NAV_ENTRIES.len(), 18);
     assert_eq!(NAV_GROUPS.len(), 4);
 }
 
@@ -565,6 +576,9 @@ const PAGE_ALIASES: &[(&str, SettingsPage)] = &[
     ("lockscreen", SettingsPage::PowerLock),
     ("startup", SettingsPage::Startup),
     ("autostart", SettingsPage::Startup),
+    ("updates", SettingsPage::Updates),
+    ("update", SettingsPage::Updates),
+    ("upgrade", SettingsPage::Updates),
     ("system", SettingsPage::System),
     ("integrations", SettingsPage::System),
     ("editor", SettingsPage::System),

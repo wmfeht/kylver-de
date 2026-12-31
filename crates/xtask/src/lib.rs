@@ -667,7 +667,122 @@ fn install_assets(
         input_toml_dst.display()
     )?;
     atomic_write_file(&input_toml_dst, &input_toml_bytes, MODE_DATA_FILE)?;
+    install_source_metadata(repo_root, layout, ctx)?;
     Ok(())
+}
+
+fn install_source_metadata(
+    repo_root: &Path,
+    layout: &InstallLayout,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    if let Some(marker_content) = render_install_source_marker(layout.is_local) {
+        let marker_dst = layout.install_kylver_data_dir.join("install-source.toml");
+        writeln!(
+            ctx.stdout,
+            "Installing install-source marker -> {}",
+            marker_dst.display()
+        )?;
+        atomic_write_file(&marker_dst, marker_content.as_bytes(), MODE_DATA_FILE)?;
+    }
+
+    if let Some(commit) = resolve_source_commit(repo_root) {
+        let commit_dst = layout.install_kylver_data_dir.join("SOURCE_COMMIT");
+        writeln!(
+            ctx.stdout,
+            "Installing SOURCE_COMMIT -> {}",
+            commit_dst.display()
+        )?;
+        atomic_write_file(
+            &commit_dst,
+            format!("{commit}\n").as_bytes(),
+            MODE_DATA_FILE,
+        )?;
+    }
+    Ok(())
+}
+
+fn render_install_source_marker(is_local: bool) -> Option<String> {
+    if is_local {
+        return Some("schema = 1\nprovider = \"local-source\"\nmanager = \"xtask\"\n".to_owned());
+    }
+    // Only embed a system install-source marker when the packager explicitly declares the provider;
+    // otherwise let runtime package-DB detection classify local makepkg, pacman sync repos, Omarchy,
+    // RPM, and dpkg installations accurately.
+    let provider = env_non_empty("KYLVER_INSTALL_PROVIDER")?;
+    let manager = env_non_empty("KYLVER_INSTALL_MANAGER").unwrap_or_else(|| {
+        if provider.eq_ignore_ascii_case("github-release") {
+            "install.sh".to_owned()
+        } else {
+            provider.clone()
+        }
+    });
+    let package = env_non_empty("KYLVER_INSTALL_PACKAGE").unwrap_or_else(|| "kylver-de".to_owned());
+    let channel = env_non_empty("KYLVER_INSTALL_CHANNEL").unwrap_or_else(default_install_channel);
+
+    let mut out = format!(
+        "schema = 1\nprovider = \"{}\"\nmanager = \"{}\"\npackage = \"{}\"\nchannel = \"{}\"\n",
+        escape_toml_str(&provider),
+        escape_toml_str(&manager),
+        escape_toml_str(&package),
+        escape_toml_str(&channel),
+    );
+    if let Some(cmd) = env_non_empty("KYLVER_INSTALL_UPDATE_COMMAND") {
+        out.push_str(&format!("update_command = \"{}\"\n", escape_toml_str(&cmd)));
+    }
+    if let Some(alt) = env_non_empty("KYLVER_INSTALL_ALTERNATE_PACKAGE") {
+        out.push_str(&format!(
+            "alternate_package = \"{}\"\n",
+            escape_toml_str(&alt)
+        ));
+    }
+    Some(out)
+}
+
+fn default_install_channel() -> String {
+    match env_non_empty("KYLVER_RELEASE_TAG").as_deref() {
+        Some(tag) if tag.contains("-nightly.") => "nightly".to_owned(),
+        Some(tag) if tag.contains('-') => "preview".to_owned(),
+        _ => "stable".to_owned(),
+    }
+}
+
+fn resolve_source_commit(repo_root: &Path) -> Option<String> {
+    if let Some(explicit) = env_non_empty("KYLVER_BUILD_COMMIT")
+        && explicit.len() == 40
+        && explicit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Some(explicit);
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sha = String::from_utf8(output.stdout).ok()?;
+    let trimmed = sha.trim();
+    (trimmed.len() == 40
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then(|| trimmed.to_owned())
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|val| val.trim().to_owned())
+        .filter(|val| !val.is_empty())
+}
+
+fn escape_toml_str(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn install_licenses(repo_root: &Path, dest: &Path) -> Result<()> {

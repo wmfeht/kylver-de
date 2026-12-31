@@ -134,12 +134,27 @@ impl SettingsState {
     }
 
     pub fn copy_system_diagnostics_report(&mut self) -> bool {
-        let Some(markdown) = self
+        let Some(mut markdown) = self
             .system_diagnostics_report()
             .map(|report| report.to_sanitized_markdown(&RedactionContext::from_env()))
         else {
             return false;
         };
+        let build = &self.updates.build_info;
+        let commit = build.short_commit().unwrap_or("unknown");
+        let updater = if !kylver_tokens::updates::updater_enabled() {
+            "disabled-by-build"
+        } else if self.shell_config.updates.auto_check {
+            "auto-check-on"
+        } else {
+            "auto-check-off"
+        };
+        markdown.push_str(&format!(
+            "\n- Version: v{} ({commit})\n- Install source: {}\n- Channel: {}\n- Updater: {updater}\n",
+            build.version,
+            self.updates.install_source.display_name(),
+            self.updates.effective_channel.as_str(),
+        ));
         self.copy_network_detail(DIAGNOSTICS_COPY_KEY, &markdown);
         true
     }

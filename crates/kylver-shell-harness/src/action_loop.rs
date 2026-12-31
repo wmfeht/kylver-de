@@ -298,6 +298,7 @@ impl HarnessActionLoop {
             ReloadTheme => {
                 let _ = hub.reload_theme();
             }
+            SyncCompositorTheme => {}
             ApplyThemePreset(preset) => {
                 let _ = hub.apply_theme_preset(&preset);
             }
@@ -503,6 +504,7 @@ fn simple_action_json(action: &ShellAction) -> Value {
     use ShellAction::*;
     match action {
         ReloadTheme => json!({ "kind": "ReloadTheme" }),
+        SyncCompositorTheme => json!({ "kind": "SyncCompositorTheme" }),
         ApplyThemePreset(name) => json!({ "kind": "ApplyThemePreset", "name": name }),
         OpenSettings(page) => json!({ "kind": "OpenSettings", "page": page }),
         SimulateUserActivity => json!({ "kind": "SimulateUserActivity" }),

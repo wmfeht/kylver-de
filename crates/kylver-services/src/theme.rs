@@ -253,6 +253,7 @@ pub struct WallpaperCatalogEntry {
 struct ThemePreviewState {
     active_preview: Option<ThemeSnapshot>,
     last_revision: u64,
+    local_commit_recorded: bool,
 }
 
 impl ThemePreviewState {
@@ -260,6 +261,7 @@ impl ThemePreviewState {
         Self {
             active_preview: None,
             last_revision: initial_revision,
+            local_commit_recorded: false,
         }
     }
 
@@ -422,6 +424,17 @@ impl ThemeService {
         next
     }
 
+    fn finish_local_commit(&self, mut next: ThemeSnapshot) -> ThemeSnapshot {
+        let mut guard = self
+            .preview_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_preview = None;
+        guard.local_commit_recorded = true;
+        next.revision = guard.next_revision(next.revision);
+        next
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> ThemeSnapshot {
         let guard = self
@@ -458,10 +471,48 @@ impl ThemeService {
         self.finish_committed_update(next)
     }
 
+    #[must_use]
+    pub fn reload_for_watcher(&self) -> (ThemeSnapshot, bool) {
+        let previous = self.committed_snapshot();
+        let next = (*self.store.reload()).clone();
+        self.log_layer_warnings();
+        if !committed_snapshot_changed(&previous, &next) {
+            return (self.snapshot(), false);
+        }
+        (self.finish_committed_update(next), true)
+    }
+
     pub fn apply_toml(&self, toml_payload: &str) -> Result<ThemeSnapshot, ServiceError> {
         let ov = ThemeOverride::from_toml_str(toml_payload)?;
         let next = (*self.store.apply_override(&ov)).clone();
         Ok(self.finish_committed_update(next))
+    }
+
+    pub fn apply_compositor_toml(
+        &self,
+        toml_payload: &str,
+    ) -> Result<(ThemeSnapshot, bool), ServiceError> {
+        let ov = ThemeOverride::from_toml_str(toml_payload)?;
+        let previous = self.committed_snapshot();
+        let local_commit = self
+            .preview_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .local_commit_recorded;
+        if self.store.user_path().is_some_and(Path::is_file) {
+            let disk = (*self.store.reload()).clone();
+            self.log_layer_warnings();
+            if committed_snapshot_changed(&previous, &disk) {
+                return Ok((self.finish_committed_update(disk), true));
+            }
+            if committed_matches_override(&disk, &ov, self.store.themes_dirs()) || local_commit {
+                return Ok((self.snapshot(), false));
+            }
+        } else if committed_matches_override(&previous, &ov, self.store.themes_dirs()) {
+            return Ok((self.snapshot(), false));
+        }
+        let next = (*self.store.apply_override(&ov)).clone();
+        Ok((self.finish_committed_update(next), true))
     }
 
     pub fn apply_preset(&self, preset_name: &str) -> Result<ThemeSnapshot, ServiceError> {
@@ -474,7 +525,7 @@ impl ThemeService {
             match self.store.persist_active_theme_clean(&slug) {
                 Ok(()) => {
                     let next = (*self.store.reload()).clone();
-                    return Ok(self.finish_committed_update(next));
+                    return Ok(self.finish_local_commit(next));
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -490,7 +541,7 @@ impl ThemeService {
             .set_theme(&slug)
             .map(|snap| (*snap).clone())
             .map_err(ServiceError::Token)?;
-        Ok(self.finish_committed_update(next))
+        Ok(self.finish_local_commit(next))
     }
 
     pub fn preview_theme_preset(&self, slug: Option<&str>) -> Result<ThemeSnapshot, ServiceError> {
@@ -678,7 +729,7 @@ impl ThemeService {
                 })?;
         }
         let next = (*self.store.reload()).clone();
-        Ok(self.finish_committed_update(next))
+        Ok(self.finish_local_commit(next))
     }
 
     pub fn set_wallpaper_targeted(
@@ -722,7 +773,7 @@ impl ThemeService {
                     ServiceError::Config(format!("failed to persist wallpaper selection: {err}"))
                 })?;
             let next = (*self.store.reload()).clone();
-            return Ok(self.finish_committed_update(next));
+            return Ok(self.finish_local_commit(next));
         }
         let next = (*self.store.apply_override(&ThemeOverride {
             wallpaper: Some(canon_str),
@@ -730,7 +781,7 @@ impl ThemeService {
             ..ThemeOverride::default()
         }))
         .clone();
-        Ok(self.finish_committed_update(next))
+        Ok(self.finish_local_commit(next))
     }
 
     pub fn clear_wallpaper_targeted(
@@ -762,7 +813,7 @@ impl ThemeService {
             res.map_err(|err| ServiceError::Config(format!("failed to clear wallpaper: {err}")))?;
         }
         let next = (*self.store.reload()).clone();
-        Ok(self.finish_committed_update(next))
+        Ok(self.finish_local_commit(next))
     }
 
     pub fn set_text_size(&self, px: f32) -> Result<ThemeSnapshot, ServiceError> {
@@ -792,7 +843,7 @@ impl ThemeService {
             }
         }
         let next = (*self.store.apply_override(&patch)).clone();
-        Ok(self.finish_committed_update(next))
+        Ok(self.finish_local_commit(next))
     }
 
     pub fn cycle_wallpaper(&self, delta: isize) -> Result<ThemeSnapshot, ServiceError> {
@@ -833,6 +884,24 @@ impl ThemeService {
     pub fn available_presets() -> &'static [&'static str] {
         bundled_preset_names()
     }
+}
+
+fn committed_snapshot_changed(previous: &ThemeSnapshot, next: &ThemeSnapshot) -> bool {
+    previous.active_preset != next.active_preset
+        || previous.tokens != next.tokens
+        || previous.wallpaper_config != next.wallpaper_config
+}
+
+fn committed_matches_override(
+    base: &ThemeSnapshot,
+    ov: &ThemeOverride,
+    themes_dirs: &[PathBuf],
+) -> bool {
+    let mut tokens = base.tokens.clone();
+    let active_preset = ov
+        .apply_to_with_dirs(&mut tokens, themes_dirs)
+        .unwrap_or_else(|| base.active_preset.clone());
+    tokens == base.tokens && active_preset == base.active_preset
 }
 
 #[cfg(test)]

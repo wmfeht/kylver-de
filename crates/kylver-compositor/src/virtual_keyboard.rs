@@ -468,7 +468,13 @@ impl Dispatch<ZwpVirtualKeyboardV1, VirtualKeyboardUserData> for KylverState {
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        if state.core.is_locked() && !matches!(request, zwp_virtual_keyboard_v1::Request::Destroy) {
+        if state.core.is_locked()
+            && !matches!(
+                request,
+                zwp_virtual_keyboard_v1::Request::Destroy
+                    | zwp_virtual_keyboard_v1::Request::Keymap { .. }
+            )
+        {
             debug!("dropping zwp_virtual_keyboard_v1 request while session is locked");
             return;
         }

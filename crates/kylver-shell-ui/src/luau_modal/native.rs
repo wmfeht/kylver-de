@@ -131,6 +131,7 @@ pub(super) fn close_native_picker(surface: &LuauModalSurface, ext_id: &str, reas
         "replaced" => "replaced",
         "toggle" => "toggle",
         "command" => "command",
+        "hide" => "hide",
         _ => "close",
     };
     match ext_id {
