@@ -588,6 +588,7 @@ impl HeadlessSetup {
             .state
             .flush_display_clients(&mut self.data.display);
         self.data.state.shutdown_hdr_state();
+        self.data.state.shutdown_session_state();
         Ok(())
     }
 

@@ -258,6 +258,9 @@ impl KylverState {
         force: bool,
         update: impl FnOnce(&mut ToplevelState),
     ) {
+        if self.suppress_initial_configure_for == Some(id) {
+            return;
+        }
         let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) else {
             return;
         };
@@ -281,7 +284,7 @@ impl KylverState {
         }
     }
 
-    pub(super) fn configure_xdg_placement(&mut self, id: WindowId, force: bool) {
+    pub(crate) fn configure_xdg_placement(&mut self, id: WindowId, force: bool) {
         let Some(win) = self.core.prepare_placement_configure(id) else {
             return;
         };

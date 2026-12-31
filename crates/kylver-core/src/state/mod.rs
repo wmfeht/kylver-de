@@ -615,6 +615,21 @@ impl CompositorState {
         win.size_hints = normalized;
         true
     }
+
+    pub fn set_window_weight(&mut self, id: WindowId, weight: f32) -> bool {
+        if !weight.is_finite() {
+            return false;
+        }
+        let clamped = weight.clamp(0.1, 100.0);
+        let Some(win) = self.windows.get_mut(&id) else {
+            return false;
+        };
+        if (win.weight - clamped).abs() <= f32::EPSILON {
+            return false;
+        }
+        win.weight = clamped;
+        true
+    }
 }
 
 #[cfg(test)]

@@ -12,8 +12,20 @@ workspace = true
 
 [features]
 default = []
-server = ["dep:wayland-server", "dep:wayland-backend", "dep:wayland-scanner"]
-client = ["dep:wayland-client", "dep:wayland-backend", "dep:wayland-scanner"]
+server = [
+    "dep:wayland-server",
+    "dep:wayland-backend",
+    "dep:wayland-scanner",
+    "dep:wayland-protocols",
+    "wayland-protocols/server",
+]
+client = [
+    "dep:wayland-client",
+    "dep:wayland-backend",
+    "dep:wayland-scanner",
+    "dep:wayland-protocols",
+    "wayland-protocols/client",
+]
 
 [dependencies]
 kylver-tokens.workspace = true
@@ -24,6 +36,7 @@ thiserror.workspace = true
 
 wayland-backend = { workspace = true, optional = true }
 wayland-client = { workspace = true, optional = true }
+wayland-protocols = { workspace = true, optional = true }
 wayland-scanner = { workspace = true, optional = true }
 wayland-server = { workspace = true, optional = true }
 
