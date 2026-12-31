@@ -10,6 +10,7 @@ mod monitors;
 mod perf;
 mod ssd_input;
 mod wallpaper;
+mod wayland_frame_pacing;
 mod wayland_output_color;
 mod wayland_presentation_syncobj;
 
@@ -28,6 +29,7 @@ fn main() {
         Box::new(gpu_pure::GpuPureTest),
         Box::new(wayland_output_color::WaylandOutputColorTest),
         Box::new(wayland_presentation_syncobj::WaylandPresentationSyncobjTest),
+        Box::new(wayland_frame_pacing::WaylandFramePacingTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-compositor host error: {err}");
