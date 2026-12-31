@@ -32,6 +32,23 @@ fn parses_helper_line_protocol_and_passwd_entries() {
             "PAM_TEXT_INFO Touch sensor",
             HelperLine::PamTextInfo("Touch sensor".to_owned()),
         ),
+        ("PAM_TEXT_INFO", HelperLine::PamTextInfo(String::new())),
+        (
+            "PAM_PROMPT_ECHO_OFF_BOGUS foo",
+            HelperLine::Unknown("PAM_PROMPT_ECHO_OFF_BOGUS foo".to_owned()),
+        ),
+        (
+            "PAM_PROMPT_ECHO_ON_BOGUS foo",
+            HelperLine::Unknown("PAM_PROMPT_ECHO_ON_BOGUS foo".to_owned()),
+        ),
+        (
+            "PAM_ERROR_MSG_BOGUS bar",
+            HelperLine::Unknown("PAM_ERROR_MSG_BOGUS bar".to_owned()),
+        ),
+        (
+            "PAM_TEXT_INFO_BOGUS baz",
+            HelperLine::Unknown("PAM_TEXT_INFO_BOGUS baz".to_owned()),
+        ),
         ("SUCCESS\n", HelperLine::Success),
         ("FAILURE\r\n", HelperLine::Failure),
         (

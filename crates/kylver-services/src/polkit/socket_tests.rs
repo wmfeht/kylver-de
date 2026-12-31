@@ -601,3 +601,67 @@ fn socket_starts_next_queued_prompt_only_after_front_finishes() {
         server.await.expect("server join");
     });
 }
+
+#[test]
+fn converse_drains_buffered_responses_on_terminal_lines() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        for (wire, expected) in [
+            (b"SUCCESS\n".as_slice(), SubmitOutcome::Succeeded),
+            (
+                b"PAM_ERROR_MSG Denied\nFAILURE\n".as_slice(),
+                SubmitOutcome::Failed("Denied".to_owned()),
+            ),
+            (
+                b"".as_slice(),
+                SubmitOutcome::Failed("Authentication failed".to_owned()),
+            ),
+        ] {
+            for _ in 0..40 {
+                let (mut server_end, client_end) = tokio::io::duplex(256);
+                let (read_half, write_half) = tokio::io::split(client_end);
+                tokio::io::AsyncWriteExt::write_all(&mut server_end, wire)
+                    .await
+                    .expect("write wire");
+                drop(server_end);
+
+                let (resp_tx, resp_rx) = tokio::sync::mpsc::channel(4);
+                let (reply_tx, reply_rx) = oneshot::channel();
+                resp_tx
+                    .send(helpers::SessionResponse {
+                        secret: SecretBytes::from_string("pw".to_owned()),
+                        reply_tx,
+                    })
+                    .await
+                    .expect("buffer response");
+                let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+                let res = helpers::converse_with_helper(
+                    read_half,
+                    Some(write_half),
+                    None,
+                    resp_rx,
+                    &mut cancel_rx,
+                    |_| {},
+                )
+                .await;
+                let helpers::SessionResult { outcome, waiters } = res;
+                assert_eq!(
+                    outcome.as_ref().expect("outcome"),
+                    &expected,
+                    "unexpected outcome for wire {wire:?}"
+                );
+                assert_eq!(waiters.len(), 1, "buffered response waiter lost");
+                helpers::SessionResult {
+                    outcome: Ok(SubmitOutcome::Cancelled),
+                    waiters,
+                }
+                .resolve_waiters(outcome);
+                assert_eq!(reply_rx.await.expect("reply").expect("ok"), expected);
+            }
+        }
+    });
+}

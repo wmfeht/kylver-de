@@ -25,6 +25,15 @@ pub enum HelperLine {
     Unknown(String),
 }
 
+fn strip_keyword<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(keyword)?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
 #[must_use]
 pub fn parse_helper_line(line: &str) -> HelperLine {
     let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -34,17 +43,17 @@ pub fn parse_helper_line(line: &str) -> HelperLine {
     if trimmed == "FAILURE" {
         return HelperLine::Failure;
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_PROMPT_ECHO_OFF") {
-        return HelperLine::PamPromptEchoOff(rest.trim().to_owned());
+    if let Some(rest) = strip_keyword(trimmed, "PAM_PROMPT_ECHO_OFF") {
+        return HelperLine::PamPromptEchoOff(rest.to_owned());
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_PROMPT_ECHO_ON") {
-        return HelperLine::PamPromptEchoOn(rest.trim().to_owned());
+    if let Some(rest) = strip_keyword(trimmed, "PAM_PROMPT_ECHO_ON") {
+        return HelperLine::PamPromptEchoOn(rest.to_owned());
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_ERROR_MSG") {
-        return HelperLine::PamErrorMsg(rest.trim().to_owned());
+    if let Some(rest) = strip_keyword(trimmed, "PAM_ERROR_MSG") {
+        return HelperLine::PamErrorMsg(rest.to_owned());
     }
-    if let Some(rest) = trimmed.strip_prefix("PAM_TEXT_INFO") {
-        return HelperLine::PamTextInfo(rest.trim().to_owned());
+    if let Some(rest) = strip_keyword(trimmed, "PAM_TEXT_INFO") {
+        return HelperLine::PamTextInfo(rest.to_owned());
     }
     HelperLine::Unknown(trimmed.to_owned())
 }
@@ -383,7 +392,7 @@ async fn next_conversation_event<R: AsyncRead + Unpin>(
     }
 }
 
-async fn converse_with_helper<R, W>(
+pub(super) async fn converse_with_helper<R, W>(
     reader: R,
     mut writer: Option<W>,
     initial_response: Option<SessionResponse>,
@@ -445,6 +454,10 @@ where
         }
     };
     drop(writer);
+    response_rx.close();
+    while let Ok(resp) = response_rx.try_recv() {
+        state.store_queued_response(resp);
+    }
     state.finish(outcome)
 }
 

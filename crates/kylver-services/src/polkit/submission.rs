@@ -147,13 +147,15 @@ impl PolkitAgentInner {
                         entry.prompt.error_message = None;
                     }
                 }
+                // Lock order is strictly state -> active_sessions so snapshot() never shows
+                // AwaitingInput before take_session_response_tx() sees AwaitingPrompt.
+                self.set_session_phase_for_update(cookie, attempt_id, update_phase);
                 true
             } else {
                 false
             }
         };
         if updated {
-            self.set_session_phase_for_update(cookie, attempt_id, update_phase);
             self.notify();
         }
     }
