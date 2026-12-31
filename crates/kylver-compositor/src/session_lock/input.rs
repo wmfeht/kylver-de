@@ -57,6 +57,7 @@ impl KylverState {
 
         // 3. Deactivate any active pointer lock/confinement constraint and clear gesture drags.
         self.deactivate_pointer_constraint();
+        self.deactivate_shortcuts_inhibit_for_focus_loss();
         self.clear_lock_transient_input_state();
 
         // 4. Clear keyboard, pointer, cursor bitmap, clipboard, and primary selection focus.

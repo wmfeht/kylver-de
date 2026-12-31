@@ -733,10 +733,14 @@ impl KylverState {
         }
         if now_overview {
             self.deactivate_pointer_constraint();
+            self.deactivate_shortcuts_inhibit_for_focus_loss();
         } else {
             self.overview_pan_drag = false;
             self.overview_stash_hovered = false;
             self.overview_launch_button_hovered = None;
+            if ctx.was_overview {
+                self.sync_shortcuts_inhibit_for_current_focus();
+            }
             if !ctx.skip_tab_badge_refresh {
                 self.refresh_tab_badge_cache();
             }

@@ -37,6 +37,7 @@ pub const DEFAULT_CURSOR_SIZE: u32 = 24;
 
 pub const DEFAULT_WORKSPACE_SWIPE_FINGERS: u32 = 3;
 pub const DEFAULT_OVERVIEW_SWIPE_FINGERS: u32 = 4;
+pub const DEFAULT_RELEASE_CHORD: &str = "Super+Escape";
 
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -435,6 +436,153 @@ impl GesturesConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ReleaseModifiers {
+    pub super_key: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+impl ReleaseModifiers {
+    #[must_use]
+    pub const fn has_primary_modifier(self) -> bool {
+        self.super_key || self.ctrl || self.alt
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReleaseChord {
+    pub modifiers: ReleaseModifiers,
+    pub key: String,
+}
+
+impl ReleaseChord {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let mut modifiers = ReleaseModifiers::default();
+        let mut key: Option<String> = None;
+
+        for raw_part in spec.split('+') {
+            parse_release_chord_token(raw_part, spec, &mut modifiers, &mut key)?;
+        }
+
+        let Some(key) = key else {
+            return Err(format!("missing key name in release chord `{spec}`"));
+        };
+        if !modifiers.has_primary_modifier() {
+            return Err(format!(
+                "release chord `{spec}` must include Super, Ctrl, or Alt"
+            ));
+        }
+        Ok(Self { modifiers, key })
+    }
+
+    #[must_use]
+    pub fn default_chord() -> Self {
+        Self::parse(DEFAULT_RELEASE_CHORD).expect("default release chord must be valid")
+    }
+
+    #[must_use]
+    pub fn matches(&self, pressed: ReleaseModifiers, key_name: &str, nested_alt_mod: bool) -> bool {
+        if pressed.ctrl != self.modifiers.ctrl || pressed.shift != self.modifiers.shift {
+            return false;
+        }
+        let super_alt_match = match (self.modifiers.super_key, self.modifiers.alt) {
+            (true, false) => {
+                if nested_alt_mod {
+                    pressed.super_key || pressed.alt
+                } else {
+                    pressed.super_key && !pressed.alt
+                }
+            }
+            (false, true) => pressed.alt && !pressed.super_key,
+            (true, true) => pressed.super_key && pressed.alt,
+            (false, false) => !pressed.super_key && !pressed.alt,
+        };
+        super_alt_match && canonicalize_release_key_name(key_name) == self.key
+    }
+}
+
+fn parse_release_chord_token(
+    raw_part: &str,
+    spec: &str,
+    modifiers: &mut ReleaseModifiers,
+    key: &mut Option<String>,
+) -> Result<(), String> {
+    let part = raw_part.trim();
+    if part.is_empty() {
+        return Err(format!("empty token in release chord `{spec}`"));
+    }
+    let lowered = part.to_ascii_lowercase();
+    if apply_release_modifier_token(&lowered, modifiers) {
+        return Ok(());
+    }
+    if key.is_some() {
+        return Err(format!("multiple keys specified in release chord `{spec}`"));
+    }
+    *key = Some(canonicalize_release_key_name(&lowered));
+    Ok(())
+}
+
+fn apply_release_modifier_token(token: &str, modifiers: &mut ReleaseModifiers) -> bool {
+    match token {
+        "mod" | "super" | "meta" => {
+            modifiers.super_key = true;
+            true
+        }
+        "ctrl" | "control" => {
+            modifiers.ctrl = true;
+            true
+        }
+        "alt" => {
+            modifiers.alt = true;
+            true
+        }
+        "shift" => {
+            modifiers.shift = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn canonicalize_release_key_name(raw: &str) -> String {
+    let lowered = raw.trim().to_ascii_lowercase();
+    match lowered.as_str() {
+        "esc" | "escape" => "escape".to_owned(),
+        "enter" | "return" => "return".to_owned(),
+        "spacebar" | "space" => "space".to_owned(),
+        _ => lowered,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutsConfig {
+    pub release_chord: String,
+}
+
+impl Default for ShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            release_chord: DEFAULT_RELEASE_CHORD.to_owned(),
+        }
+    }
+}
+
+impl ShortcutsConfig {
+    #[must_use]
+    pub fn normalized(self) -> Self {
+        let trimmed = self.release_chord.trim();
+        let release_chord = if ReleaseChord::parse(trimmed).is_ok() {
+            trimmed.to_owned()
+        } else {
+            DEFAULT_RELEASE_CHORD.to_owned()
+        };
+        Self { release_chord }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceOverrideConfig {
@@ -527,6 +675,7 @@ pub struct InputConfig {
     pub pointer: PointerConfig,
     pub cursor: CursorConfig,
     pub gestures: GesturesConfig,
+    pub shortcuts: ShortcutsConfig,
     #[serde(
         default,
         rename = "device",
@@ -545,6 +694,7 @@ impl InputConfig {
             pointer: self.pointer.normalized(),
             cursor: self.cursor.normalized(),
             gestures: self.gestures.normalized(),
+            shortcuts: self.shortcuts.normalized(),
             devices: self
                 .devices
                 .into_iter()
@@ -669,6 +819,13 @@ pub struct GesturesConfigOverride {
     pub pinch_to_client: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutsConfigOverride {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_chord: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfigOverride {
@@ -682,6 +839,8 @@ pub struct InputConfigOverride {
     pub cursor: Option<CursorConfigOverride>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gestures: Option<GesturesConfigOverride>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortcuts: Option<ShortcutsConfigOverride>,
     #[serde(
         default,
         rename = "device",
@@ -756,6 +915,9 @@ impl InputConfigOverride {
                 inactive_timeout_ms: cur.inactive_timeout_ms,
             }),
             gestures: self.gestures,
+            shortcuts: self.shortcuts.map(|sc| ShortcutsConfigOverride {
+                release_chord: sc.release_chord.map(|v| v.trim().to_owned()),
+            }),
             devices: self
                 .devices
                 .into_iter()
@@ -783,6 +945,9 @@ impl InputConfigOverride {
         }
         if let Some(gest) = &self.gestures {
             gest.apply_to(&mut target.gestures);
+        }
+        if let Some(shortcuts) = &self.shortcuts {
+            shortcuts.apply_to(&mut target.shortcuts);
         }
 
         if !self.devices.is_empty() {
@@ -871,6 +1036,12 @@ impl GesturesConfigOverride {
             &mut target.workspace_swipe_invert,
         );
         apply_if_present(&self.pinch_to_client, &mut target.pinch_to_client);
+    }
+}
+
+impl ShortcutsConfigOverride {
+    fn apply_to(&self, target: &mut ShortcutsConfig) {
+        apply_if_present(&self.release_chord, &mut target.release_chord);
     }
 }
 
@@ -1340,6 +1511,7 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
                 inactive_timeout_ms: 5000,
             },
             gestures: GesturesConfig::default(),
+            shortcuts: ShortcutsConfig::default(),
             devices: vec![DeviceOverrideConfig {
                 match_name: Some("  *Mouse*  ".to_owned()),
                 sysname: Some("  ".to_owned()),
@@ -1800,5 +1972,87 @@ calibration_matrix = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
         });
         assert!(matches!(update, Err(TokenError::Io { .. })));
         assert!(user_dir_as_file.is_dir());
+    }
+
+    #[test]
+    fn shortcuts_release_chord_parses_defaults_and_falls_back_on_invalid() {
+        let default_cfg = InputConfig::from_toml_str("").expect("parse empty input.toml");
+        assert_eq!(default_cfg.shortcuts.release_chord, DEFAULT_RELEASE_CHORD);
+
+        let custom =
+            InputConfig::from_toml_str("[shortcuts]\nrelease_chord = \"  Ctrl+Alt+BackSpace  \"\n")
+                .expect("parse custom release chord");
+        assert_eq!(custom.shortcuts.release_chord, "Ctrl+Alt+BackSpace");
+
+        for invalid in [
+            "",
+            "   ",
+            "Escape",
+            "Shift+A",
+            "Super+",
+            "Super+A+B",
+            "Super++Escape",
+            "Ctrl+ +Escape",
+        ] {
+            let cfg =
+                InputConfig::from_toml_str(&format!("[shortcuts]\nrelease_chord = {invalid:?}\n"))
+                    .expect("invalid chord must fall back instead of failing");
+            assert_eq!(
+                cfg.shortcuts.release_chord, DEFAULT_RELEASE_CHORD,
+                "invalid release_chord {invalid:?} must fall back to default"
+            );
+        }
+
+        let mut base =
+            InputConfig::from_toml_str("[shortcuts]\nrelease_chord = \"Ctrl+Alt+Escape\"\n")
+                .expect("parse base");
+        let ov = InputConfigOverride::from_toml_str("[shortcuts]\nrelease_chord = \"Escape\"\n")
+            .expect("parse invalid override");
+        ov.apply_to(&mut base);
+        assert_eq!(base.shortcuts.release_chord, DEFAULT_RELEASE_CHORD);
+    }
+
+    #[test]
+    fn release_chord_matching_respects_modifiers_aliases_and_nested_alt() {
+        let super_esc = ReleaseChord::parse("Mod+Esc").expect("parse Mod+Esc");
+        assert_eq!(super_esc.key, "escape");
+        let super_only = ReleaseModifiers {
+            super_key: true,
+            ..ReleaseModifiers::default()
+        };
+        let alt_only = ReleaseModifiers {
+            alt: true,
+            ..ReleaseModifiers::default()
+        };
+        let super_shift = ReleaseModifiers {
+            super_key: true,
+            shift: true,
+            ..ReleaseModifiers::default()
+        };
+        assert!(super_esc.matches(super_only, "Escape", false));
+        assert!(!super_esc.matches(alt_only, "Escape", false));
+        assert!(super_esc.matches(alt_only, "Escape", true));
+        assert!(!super_esc.matches(super_shift, "Escape", false));
+
+        let ctrl_alt_esc = ReleaseChord::parse("Ctrl+Alt+Escape").expect("parse Ctrl+Alt+Escape");
+        let ctrl_alt = ReleaseModifiers {
+            ctrl: true,
+            alt: true,
+            ..ReleaseModifiers::default()
+        };
+        let ctrl_alt_super = ReleaseModifiers {
+            ctrl: true,
+            alt: true,
+            super_key: true,
+            ..ReleaseModifiers::default()
+        };
+        assert!(ctrl_alt_esc.matches(ctrl_alt, "escape", false));
+        assert!(ctrl_alt_esc.matches(ctrl_alt, "Escape", true));
+        assert!(!ctrl_alt_esc.matches(ctrl_alt_super, "Escape", false));
+
+        let enter_alias = ReleaseChord::parse("Super+Enter").expect("parse Super+Enter");
+        assert!(enter_alias.matches(super_only, "Return", false));
+        let space_alias = ReleaseChord::parse("Super+Spacebar").expect("parse Super+Spacebar");
+        assert!(space_alias.matches(super_only, "space", false));
     }
 }

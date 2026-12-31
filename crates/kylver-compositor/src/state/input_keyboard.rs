@@ -24,6 +24,7 @@ use crate::{
 
 use super::{
     KylverState, OverviewKeyOutcome,
+    input_inhibit::{InhibitedKeyDecision, ShortcutOwnership, classify_inhibited_key},
     input_key_repeat::{WorkflowKeyQuery, keybind_candidate_syms},
     surface_geometry::{managed_window_metadata, wayland_toplevel_metadata},
     vt_switch_target,
@@ -39,6 +40,7 @@ struct TranslatedCopyPaste {
 struct KeyFilterOutcome {
     suppressed_release: bool,
     cancel_dnd: bool,
+    release_shortcuts_inhibit: bool,
     overview_close_window: Option<WindowId>,
     matched_chord: Option<KeyChord>,
     translated_copy_paste: Option<TranslatedCopyPaste>,
@@ -495,6 +497,30 @@ impl KylverState {
             .unwrap_or(FilterResult::Forward)
     }
 
+    fn evaluate_inhibited_key_press(
+        &self,
+        input: &KeyFilterInput<'_>,
+        keysym_handle: &KeysymHandle<'_>,
+        outcome: &mut KeyFilterOutcome,
+    ) -> Option<FilterResult<Vec<Action>>> {
+        if self.shortcut_ownership() != ShortcutOwnership::ClientInhibited {
+            return None;
+        }
+        let (candidate_syms, sym_count) = keybind_candidate_syms(keysym_handle);
+        match classify_inhibited_key(
+            self.release_chord.chord(),
+            input.modifiers,
+            &candidate_syms[..sym_count],
+            self.nested_alt_mod,
+        ) {
+            InhibitedKeyDecision::ReleaseInhibitor => {
+                outcome.release_shortcuts_inhibit = true;
+                Some(FilterResult::Intercept(Vec::new()))
+            }
+            InhibitedKeyDecision::ForwardToClient => Some(FilterResult::Forward),
+        }
+    }
+
     fn evaluate_unlocked_key_press(
         &mut self,
         input: &KeyFilterInput<'_>,
@@ -514,6 +540,13 @@ impl KylverState {
         }
         if let Some(escape) = self.evaluate_unlocked_escape(keysym_handle, outcome) {
             return escape;
+        }
+        if let Some(inhibited) = self.evaluate_inhibited_key_press(input, keysym_handle, outcome) {
+            return inhibited;
+        }
+        // Keep held release-chord repeats swallowed after inhibition deactivates.
+        if input.is_repeat && self.suppressed_keys.contains(&input.keycode) {
+            return FilterResult::Intercept(Vec::new());
         }
         self.evaluate_unlocked_bindings(input, keysym_handle, outcome)
     }
@@ -645,6 +678,7 @@ impl KylverState {
         let forwarded_press = post.key_state == KeyState::Pressed
             && !self.core.is_locked()
             && !post.outcome.cancel_dnd
+            && !post.outcome.release_shortcuts_inhibit
             && post.outcome.overview_close_window.is_none()
             && intercepted_actions.is_none();
         if !forwarded_press {
@@ -691,6 +725,10 @@ impl KylverState {
         self.maybe_record_forwarded_key_serial(post, intercepted_actions.as_ref());
         if post.outcome.cancel_dnd {
             self.cancel_dnd(post.serial, post.time);
+            return;
+        }
+        if post.outcome.release_shortcuts_inhibit {
+            self.release_shortcuts_inhibit_via_chord();
             return;
         }
         if let Some(win_id) = post.outcome.overview_close_window {

@@ -48,6 +48,9 @@ overview_swipe_fingers = 4  # 0 disables compositor overview swipe
 workspace_swipe_invert = false
 pinch_to_client = true
 
+[shortcuts]
+release_chord = "Super+Escape" # Releases active shortcut inhibition (shared escape hatch)
+
 # Optional per-device override blocks (evaluated in declaration order; later matches override earlier):
 # [[device]]
 # match_name = "*Logitech*MX Master*" # Exact name or glob (`*` / `?`)

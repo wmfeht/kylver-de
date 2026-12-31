@@ -43,6 +43,7 @@ use smithay::{
         foreign_toplevel_list::ForeignToplevelListState,
         fractional_scale::FractionalScaleManagerState,
         idle_inhibit::IdleInhibitManagerState,
+        keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
         pointer_gestures::PointerGesturesState,
@@ -123,6 +124,7 @@ mod input_events;
 mod input_gestures;
 mod input_hit_test;
 mod input_ime_echo;
+mod input_inhibit;
 mod input_key_repeat;
 mod input_keyboard;
 mod input_pointer;
@@ -296,6 +298,8 @@ pub struct KylverState {
     suppressed_pointer_buttons: HashSet<u32>,
     suppressed_tablet_buttons: HashSet<u32>,
     suppressed_tablet_tip: bool,
+    pub(crate) release_chord: input_inhibit::ConfiguredReleaseChord,
+    pub(crate) shortcuts_inhibit: input_inhibit::InputShortcutsInhibitState,
     pub display_handle: DisplayHandle,
     pub socket_name: String,
     pub compositor_state: CompositorState,
@@ -380,6 +384,7 @@ pub struct KylverState {
     pub relative_pointer_state: RelativePointerManagerState,
     pub pointer_constraints_state: PointerConstraintsState,
     pub idle_inhibit_state: IdleInhibitManagerState,
+    pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
     pub presentation_state: PresentationState,
     presentation_clock_id: u32,
     pub tearing_control_state: TearingControlState,
