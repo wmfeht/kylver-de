@@ -220,6 +220,7 @@ pub fn match_restore_record_to_catalog(
                 }
                 resolved.push(restore_window(spec, catalog)?);
             }
+            RestoreTargetKind::RemoteDesktop => return None,
         }
     }
     Some(resolved)

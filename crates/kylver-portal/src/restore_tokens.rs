@@ -31,9 +31,10 @@ pub const PERSIST_MODE_APPLICATION: u32 = 1;
 
 pub const PERSIST_MODE_PERSISTENT: u32 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 pub enum PersistMode {
+    #[default]
     DoNotPersist = PERSIST_MODE_NONE,
     Application = PERSIST_MODE_APPLICATION,
     Persistent = PERSIST_MODE_PERSISTENT,
@@ -61,6 +62,7 @@ impl PersistMode {
 pub enum RestoreTargetKind {
     Monitor,
     Window,
+    RemoteDesktop,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +87,8 @@ pub struct RestoreTokenRecord {
     pub window_title_hint: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_targets: Vec<RestoreTargetSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_device_types: Option<u32>,
     pub cursor_mode: u32,
     pub persist_mode: u32,
     pub updated_unix_ms: u64,
@@ -123,10 +127,38 @@ impl RestoreTokenRecord {
             target_app_id: first.target_app_id.clone(),
             window_title_hint: first.window_title_hint.clone(),
             extra_targets: extra,
+            remote_device_types: None,
             cursor_mode,
             persist_mode: persist_mode.as_u32(),
             updated_unix_ms,
         })
+    }
+
+    #[must_use]
+    pub fn for_remote_desktop(
+        device_types: u32,
+        targets: &[RestoreTargetSpec],
+        cursor_mode: u32,
+        persist_mode: PersistMode,
+        updated_unix_ms: u64,
+    ) -> Self {
+        if let Some(mut rec) =
+            Self::from_targets(targets, cursor_mode, persist_mode, updated_unix_ms)
+        {
+            rec.remote_device_types = Some(device_types);
+            return rec;
+        }
+        Self {
+            target_kind: RestoreTargetKind::RemoteDesktop,
+            connector_name: None,
+            target_app_id: None,
+            window_title_hint: None,
+            extra_targets: Vec::new(),
+            remote_device_types: Some(device_types),
+            cursor_mode,
+            persist_mode: persist_mode.as_u32(),
+            updated_unix_ms,
+        }
     }
 }
 
@@ -735,6 +767,7 @@ mod tests {
             target_app_id: None,
             window_title_hint: None,
             extra_targets: Vec::new(),
+            remote_device_types: None,
             cursor_mode: 2,
             persist_mode,
             updated_unix_ms: ts,

@@ -6,6 +6,7 @@ pub mod inhibit;
 pub mod picker_client;
 pub mod portal_wayland;
 pub mod pw_stream;
+pub mod remote_desktop;
 pub mod request;
 pub mod restore_tokens;
 pub mod screencast;
@@ -41,6 +42,7 @@ use zbus::{
 pub use global_shortcuts::GlobalShortcutsBackend;
 pub use inhibit::InhibitBackend;
 pub use portal_wayland::PortalWaylandClient;
+pub use remote_desktop::RemoteDesktopBackend;
 pub use request::{RequestRegistry, SessionRegistry};
 pub use screencast::{LiveScreenCastMediaBackend, ScreenCastBackend};
 pub use screenshot::ScreenshotBackend;
@@ -68,6 +70,8 @@ pub const PORTAL_INHIBIT_INTERFACE: &str = "org.freedesktop.impl.portal.Inhibit"
 
 pub const PORTAL_WALLPAPER_INTERFACE: &str = "org.freedesktop.impl.portal.Wallpaper";
 
+pub const PORTAL_REMOTE_DESKTOP_INTERFACE: &str = "org.freedesktop.impl.portal.RemoteDesktop";
+
 pub const PORTAL_INTERFACES: &[&str] = &[
     PORTAL_SETTINGS_INTERFACE,
     PORTAL_SCREENCAST_INTERFACE,
@@ -75,6 +79,7 @@ pub const PORTAL_INTERFACES: &[&str] = &[
     PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
     PORTAL_INHIBIT_INTERFACE,
     PORTAL_WALLPAPER_INTERFACE,
+    PORTAL_REMOTE_DESKTOP_INTERFACE,
 ];
 
 pub const PORTAL_CAPTURE_IMAGE_FORMAT: ImageFormat = ImageFormat::Png;
@@ -85,7 +90,7 @@ pub type RequestNameFlagSet = <RequestNameFlags as std::ops::BitOr>::Output;
 #[command(
     name = "kylver-portal",
     version,
-    about = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts, Inhibit, Wallpaper)"
+    about = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts, Inhibit, Wallpaper, RemoteDesktop)"
 )]
 pub struct Cli {
     #[arg(long, default_value_t = false)]
@@ -186,7 +191,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         .await
         .context("failed to subscribe to org.freedesktop.DBus.NameLost")?;
 
-    // Register all six XDG Desktop Portal backend interfaces at /org/freedesktop/portal/desktop
+    // Register all seven XDG Desktop Portal backend interfaces at /org/freedesktop/portal/desktop
     // BEFORE claiming org.freedesktop.impl.portal.desktop.kylver so early callers never race a
     // missing object or interface.
     let backends = register_backends(&connection).await?;
@@ -230,6 +235,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
 
 // Keep all registrations alive through shutdown, dropping in reverse startup order.
 struct RegisteredBackends {
+    _remote_desktop: RemoteDesktopBackend,
     _wallpaper: WallpaperBackend,
     inhibit: InhibitBackend,
     shortcuts: GlobalShortcutsBackend,
@@ -316,7 +322,21 @@ async fn register_backends(connection: &Connection) -> Result<RegisteredBackends
             format!("failed to register {PORTAL_WALLPAPER_INTERFACE} at {PORTAL_OBJECT_PATH}")
         })?;
 
+    let remote_desktop_backend = RemoteDesktopBackend::from_screencast(
+        &screencast_backend,
+        request_registry.clone(),
+        session_registry.clone(),
+        Arc::clone(&wayland),
+    );
+    remote_desktop_backend
+        .register(connection)
+        .await
+        .with_context(|| {
+            format!("failed to register {PORTAL_REMOTE_DESKTOP_INTERFACE} at {PORTAL_OBJECT_PATH}")
+        })?;
+
     Ok(RegisteredBackends {
+        _remote_desktop: remote_desktop_backend,
         _wallpaper: wallpaper_backend,
         inhibit: inhibit_backend,
         shortcuts: global_shortcuts_backend,

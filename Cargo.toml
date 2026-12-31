@@ -80,6 +80,7 @@ moxcms = "0.8"
 notify = "8.2"
 pipewire = "0.9"
 png = "0.18"
+reis = { version = "0.7", features = ["tokio"] }
 ring = "0.17"
 # Rune is pinned to one git rev across the workspace (direct Vulkan backend via `rune::wgpu`).
 rune = { version = "0.0.1", git = "https://github.com/anomalyco/rune", rev = "73ad977d70207c50628244d018a8602c077e4616", default-features = false, features = ["embedded-fonts", "png", "svg", "wgsl-compiler", "retained-paint", "uber-shaders"] }

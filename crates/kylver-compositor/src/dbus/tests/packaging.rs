@@ -41,13 +41,14 @@ fn ini_values<'a>(sections: &'a Sections, section: &str, key: &str) -> Vec<&'a s
         .unwrap_or_default()
 }
 const PORTAL_BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.kylver";
-const PORTAL_INTERFACES: [&str; 6] = [
+const PORTAL_INTERFACES: [&str; 7] = [
     "org.freedesktop.impl.portal.Settings",
     "org.freedesktop.impl.portal.ScreenCast",
     "org.freedesktop.impl.portal.Screenshot",
     "org.freedesktop.impl.portal.GlobalShortcuts",
     "org.freedesktop.impl.portal.Inhibit",
     "org.freedesktop.impl.portal.Wallpaper",
+    "org.freedesktop.impl.portal.RemoteDesktop",
 ];
 fn assert_entries(file: &Sections, section: &str, expected: &[(&str, &str)]) {
     for &(key, value) in expected {
@@ -346,7 +347,7 @@ pub(super) fn portal_interfaces(repo_root: &Path) {
     assert_eq!(
         portal_ifaces.len(),
         PORTAL_INTERFACES.len(),
-        "data/kylver.portal must declare exactly the six kylver portal interfaces"
+        "data/kylver.portal must declare exactly the seven kylver portal interfaces"
     );
 }
 

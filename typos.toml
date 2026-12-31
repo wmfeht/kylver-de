@@ -47,6 +47,11 @@ CLL = "CLL"
 ABL = "ABL"
 gam = "gam"
 LOD = "LOD"
+# Emulated Input Server (libei/libeis) protocol and pure-Rust reis crate.
+eis = "eis"
+Eis = "Eis"
+EIS = "EIS"
+reis = "reis"
 
 [default.extend-identifiers]
 WRONLY = "WRONLY"

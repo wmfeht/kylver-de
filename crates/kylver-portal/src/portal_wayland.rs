@@ -74,6 +74,71 @@ pub enum PortalHotkeyEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualPointerAxis {
+    Vertical,
+    Horizontal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VirtualPointerAxisSource {
+    Wheel,
+    Finger,
+    Continuous,
+    WheelTilt,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VirtualInputCommand {
+    PointerMotion {
+        time_ms: u32,
+        dx: f64,
+        dy: f64,
+    },
+    PointerMotionAbsolute {
+        time_ms: u32,
+        x: u32,
+        y: u32,
+        x_extent: u32,
+        y_extent: u32,
+    },
+    PointerButton {
+        time_ms: u32,
+        button: u32,
+        pressed: bool,
+    },
+    PointerAxis {
+        time_ms: u32,
+        axis: VirtualPointerAxis,
+        value: f64,
+    },
+    PointerAxisSource {
+        source: VirtualPointerAxisSource,
+    },
+    PointerAxisStop {
+        time_ms: u32,
+        axis: VirtualPointerAxis,
+    },
+    PointerAxisDiscrete {
+        time_ms: u32,
+        axis: VirtualPointerAxis,
+        value: f64,
+        discrete: i32,
+    },
+    PointerFrame,
+    KeyboardKey {
+        time_ms: u32,
+        evdev_keycode: u32,
+        pressed: bool,
+    },
+    KeyboardModifiers {
+        depressed: u32,
+        latched: u32,
+        locked: u32,
+        group: u32,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum WaylandEndpoint {
     Env,
@@ -129,6 +194,19 @@ pub(crate) enum PortalWaylandCommand {
         session_id: u64,
     },
     RemoveHotkeySession {
+        id: u64,
+    },
+    AddVirtualInputSession {
+        id: u64,
+        want_pointer: bool,
+        want_keyboard: bool,
+        keymap_xkb: Arc<[u8]>,
+    },
+    SendVirtualInput {
+        id: u64,
+        commands: Vec<VirtualInputCommand>,
+    },
+    RemoveVirtualInputSession {
         id: u64,
     },
     Shutdown,
@@ -215,6 +293,7 @@ pub struct PortalWaylandClient {
     cmd_tx: CommandSender,
     next_wallpaper_id: AtomicU64,
     next_hotkey_session_id: AtomicU64,
+    next_virtual_input_session_id: AtomicU64,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -250,6 +329,7 @@ impl PortalWaylandClient {
             cmd_tx,
             next_wallpaper_id: AtomicU64::new(1),
             next_hotkey_session_id: AtomicU64::new(1),
+            next_virtual_input_session_id: AtomicU64::new(1),
             worker: Mutex::new(Some(handle)),
         })
     }
@@ -413,6 +493,42 @@ impl PortalWaylandClient {
     pub fn remove_hotkey_session(&self, id: u64) -> Result<(), PortalWaylandError> {
         self.cmd_tx
             .send(PortalWaylandCommand::RemoveHotkeySession { id })
+    }
+
+    pub fn create_virtual_input_session(
+        &self,
+        want_pointer: bool,
+        want_keyboard: bool,
+        keymap_xkb: Arc<[u8]>,
+    ) -> Result<u64, PortalWaylandError> {
+        let id = self
+            .next_virtual_input_session_id
+            .fetch_add(1, Ordering::Relaxed);
+        self.cmd_tx
+            .send(PortalWaylandCommand::AddVirtualInputSession {
+                id,
+                want_pointer,
+                want_keyboard,
+                keymap_xkb,
+            })?;
+        Ok(id)
+    }
+
+    pub fn send_virtual_input(
+        &self,
+        id: u64,
+        commands: Vec<VirtualInputCommand>,
+    ) -> Result<(), PortalWaylandError> {
+        if commands.is_empty() {
+            return Ok(());
+        }
+        self.cmd_tx
+            .send(PortalWaylandCommand::SendVirtualInput { id, commands })
+    }
+
+    pub fn remove_virtual_input_session(&self, id: u64) -> Result<(), PortalWaylandError> {
+        self.cmd_tx
+            .send(PortalWaylandCommand::RemoveVirtualInputSession { id })
     }
 
     pub fn shutdown(&self) {

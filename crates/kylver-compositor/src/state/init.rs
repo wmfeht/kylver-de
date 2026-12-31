@@ -269,6 +269,7 @@ state_parts! {
         portal_bridge: PortalBridgeState,
         session_lock: SessionLockRuntime,
         virtual_keyboards: VirtualKeyboardRegistry,
+        virtual_pointers: crate::virtual_pointer::VirtualPointerRegistry,
         xwayland_scale_mode: XWaylandScaleMode,
         last_xwayland_scale_mode: Option<XWaylandScaleMode>,
         xwayland_selection_bridge: XWaylandSelectionBridge,
@@ -820,7 +821,7 @@ fn init_system_bell_settings() -> (kylver_tokens::SystemBellMode, SystemBellPlay
     }
 }
 
-fn init_desktop_services() -> DesktopServices {
+fn init_desktop_services(display_handle: &DisplayHandle) -> DesktopServices {
     #[cfg(test)]
     let (hdr_store, hdr_watcher) = (HdrConfigStore::in_memory(), None);
     #[cfg(not(test))]
@@ -873,6 +874,9 @@ fn init_desktop_services() -> DesktopServices {
         portal_bridge: PortalBridgeState::new(),
         session_lock: SessionLockRuntime::new(),
         virtual_keyboards: VirtualKeyboardRegistry::new(),
+        virtual_pointers: crate::virtual_pointer::VirtualPointerRegistry::with_global(
+            display_handle,
+        ),
         xwayland_scale_mode: XWaylandScaleMode::default(),
         last_xwayland_scale_mode: Some(XWaylandScaleMode::default()),
         xwayland_selection_bridge: XWaylandSelectionBridge::new(),
@@ -893,7 +897,7 @@ pub(super) fn build_kylver_state(
         init_outputs_and_core(&backend, paths.active_layout, &initial_theme, &plugins);
     let (stash, frame_scheduling, shell_config_watcher) = init_shell_config_and_stash();
     let runtime = init_runtime(&outputs, primary_id, &initial_theme, &seat.pointer);
-    let services = init_desktop_services();
+    let services = init_desktop_services(&backend.display_handle);
 
     Ok(StateParts {
         plugins,

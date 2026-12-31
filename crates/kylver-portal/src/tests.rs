@@ -9,9 +9,9 @@ use image::ImageFormat;
 use super::{
     Cli, NameRequestPolicy, PORTAL_BUS_NAME, PORTAL_CAPTURE_IMAGE_FORMAT, PORTAL_DESKTOP_NAME,
     PORTAL_GLOBAL_SHORTCUTS_INTERFACE, PORTAL_INHIBIT_INTERFACE, PORTAL_INTERFACES,
-    PORTAL_OBJECT_PATH, PORTAL_SCREENCAST_INTERFACE, PORTAL_SCREENSHOT_INTERFACE,
-    PORTAL_SETTINGS_INTERFACE, PORTAL_WALLPAPER_INTERFACE, compositor_ipc_socket_path,
-    required_capture_protocols, run,
+    PORTAL_OBJECT_PATH, PORTAL_REMOTE_DESKTOP_INTERFACE, PORTAL_SCREENCAST_INTERFACE,
+    PORTAL_SCREENSHOT_INTERFACE, PORTAL_SETTINGS_INTERFACE, PORTAL_WALLPAPER_INTERFACE,
+    compositor_ipc_socket_path, required_capture_protocols, run,
 };
 
 fn parse_ini_strict(content: &str) -> Result<BTreeMap<String, BTreeMap<String, String>>, String> {
@@ -123,6 +123,7 @@ fn well_known_portal_constants_and_policies_match_xdg_spec() {
             PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
             PORTAL_INHIBIT_INTERFACE,
             PORTAL_WALLPAPER_INTERFACE,
+            PORTAL_REMOTE_DESKTOP_INTERFACE,
         ]
     );
     assert_eq!(

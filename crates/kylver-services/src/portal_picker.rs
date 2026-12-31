@@ -111,6 +111,7 @@ pub enum PortalPickerMode {
     ScreenCast,
     WallpaperPreview,
     GlobalShortcuts,
+    RemoteDesktop,
 }
 
 impl PortalPickerMode {
@@ -159,6 +160,22 @@ pub struct ShortcutsApprovalSpec {
     pub items: Vec<ShortcutApprovalItem>,
 }
 
+pub const REMOTE_DESKTOP_DEVICE_MASK: u32 = 1 | 2 | 4;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDesktopApprovalSpec {
+    pub device_types: u32,
+    #[serde(default)]
+    pub has_screencast: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDesktopApprovalDecision {
+    pub device_types: u32,
+    #[serde(default)]
+    pub selected_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalPickerRequest {
     pub request_id: String,
@@ -175,6 +192,8 @@ pub struct PortalPickerRequest {
     pub wallpaper: Option<WallpaperPreviewSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shortcuts: Option<ShortcutsApprovalSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_desktop: Option<RemoteDesktopApprovalSpec>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +325,7 @@ pub fn parse_pick_sources_payload(
         candidates,
         wallpaper: None,
         shortcuts: None,
+        remote_desktop: None,
     })
 }
 
@@ -394,6 +414,7 @@ pub fn parse_wallpaper_preview_payload(
             height: raw.height,
         }),
         shortcuts: None,
+        remote_desktop: None,
     })
 }
 
@@ -496,6 +517,104 @@ pub fn parse_configure_shortcuts_payload(
             configure_only,
             items,
         }),
+        remote_desktop: None,
+    })
+}
+
+pub fn parse_remote_desktop_payload(
+    request_id: String,
+    app_id: String,
+    options_json: &str,
+    candidates_json: &str,
+) -> Result<PortalPickerRequest, PortalPickerDbusError> {
+    let _ = validate_request_id(&request_id)?;
+    if options_json.len() > MAX_OPTIONS_JSON_BYTES {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "options_json exceeds maximum allowed size".to_owned(),
+        ));
+    }
+    if candidates_json.len() > MAX_CANDIDATES_JSON_BYTES {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "candidates_json exceeds maximum allowed size".to_owned(),
+        ));
+    }
+
+    #[derive(Deserialize)]
+    struct RawRemoteDesktopOptions {
+        device_types: u32,
+        #[serde(default)]
+        has_screencast: bool,
+        #[serde(default)]
+        allow_monitors: bool,
+        #[serde(default)]
+        allow_windows: bool,
+        #[serde(default)]
+        multiple: bool,
+        #[serde(default)]
+        allow_persist: bool,
+        #[serde(default = "default_cursor_mode")]
+        cursor_mode: u32,
+    }
+
+    let options: RawRemoteDesktopOptions = serde_json::from_str(options_json)
+        .map_err(|e| PortalPickerDbusError::InvalidArgs(format!("invalid options_json: {e}")))?;
+    if (options.device_types & !REMOTE_DESKTOP_DEVICE_MASK) != 0 {
+        return Err(PortalPickerDbusError::InvalidArgs(format!(
+            "invalid remote desktop device_types bitmask: {}",
+            options.device_types
+        )));
+    }
+    if !options.has_screencast && options.device_types == 0 {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "standalone remote desktop request must ask for at least one device type".to_owned(),
+        ));
+    }
+    if options.has_screencast && !options.allow_monitors && !options.allow_windows {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "combined remote desktop request must allow monitors or windows".to_owned(),
+        ));
+    }
+
+    let candidates: Vec<PortalCandidate> = if candidates_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(candidates_json).map_err(|e| {
+            PortalPickerDbusError::InvalidArgs(format!("invalid candidates_json: {e}"))
+        })?
+    };
+    if candidates.len() > MAX_CANDIDATES {
+        return Err(PortalPickerDbusError::InvalidArgs(format!(
+            "too many candidates ({} > {MAX_CANDIDATES})",
+            candidates.len()
+        )));
+    }
+    if !options.has_screencast && !candidates.is_empty() {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "standalone remote desktop request cannot offer screencast candidates".to_owned(),
+        ));
+    }
+    if candidates.iter().any(|c| c.id.is_empty()) {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "candidate id cannot be empty".to_owned(),
+        ));
+    }
+
+    Ok(PortalPickerRequest {
+        request_id,
+        app_id,
+        mode: PortalPickerMode::RemoteDesktop,
+        allow_monitors: options.has_screencast && options.allow_monitors,
+        allow_windows: options.has_screencast && options.allow_windows,
+        multiple: options.has_screencast && options.multiple,
+        allow_persist: options.allow_persist,
+        cursor_mode: options.cursor_mode,
+        candidates,
+        wallpaper: None,
+        shortcuts: None,
+        remote_desktop: Some(RemoteDesktopApprovalSpec {
+            device_types: options.device_types,
+            has_screencast: options.has_screencast,
+        }),
     })
 }
 
@@ -558,6 +677,9 @@ impl PortalPickerRequest {
                 .into_iter()
                 .collect();
         }
+        if self.mode == PortalPickerMode::RemoteDesktop {
+            return self.normalize_remote_desktop_selection(&selected_ids);
+        }
         let mut normalized = Vec::new();
         for id in selected_ids {
             if id.is_empty() || normalized.contains(&id) {
@@ -572,6 +694,47 @@ impl PortalPickerRequest {
             }
         }
         normalized
+    }
+
+    fn normalize_remote_desktop_selection(&self, selected_ids: &[String]) -> Vec<String> {
+        let Some(spec) = self.remote_desktop.as_ref() else {
+            return Vec::new();
+        };
+        let Some(raw_json) = selected_ids.first() else {
+            return Vec::new();
+        };
+        let Ok(dec) = serde_json::from_str::<RemoteDesktopApprovalDecision>(raw_json) else {
+            return Vec::new();
+        };
+        if (dec.device_types & !spec.device_types) != 0 {
+            return Vec::new();
+        }
+        let normalized_ids = if !spec.has_screencast {
+            if dec.device_types == 0 || !dec.selected_ids.is_empty() {
+                return Vec::new();
+            }
+            Vec::new()
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(dec.selected_ids.len());
+            let mut out = Vec::with_capacity(dec.selected_ids.len());
+            for id in dec.selected_ids {
+                if id.is_empty() || !seen.insert(id.clone()) || !self.allows_candidate(&id) {
+                    return Vec::new();
+                }
+                out.push(id);
+            }
+            if out.is_empty() || (!self.multiple && out.len() > 1) {
+                return Vec::new();
+            }
+            out
+        };
+        serde_json::to_string(&RemoteDesktopApprovalDecision {
+            device_types: dec.device_types,
+            selected_ids: normalized_ids,
+        })
+        .ok()
+        .into_iter()
+        .collect()
     }
 }
 
@@ -843,6 +1006,48 @@ impl PortalPickerDbusInterface {
             Ok(Err(err)) => Err(err),
             Err(_) => Err(PortalPickerDbusError::Cancelled(
                 "Portal shortcuts request dropped".to_owned(),
+            )),
+        }
+    }
+
+    #[zbus(name = "PickRemoteDesktop")]
+    async fn pick_remote_desktop(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        request_id: String,
+        app_id: String,
+        options_json: String,
+        candidates_json: String,
+    ) -> Result<(bool, String, u32, bool), PortalPickerDbusError> {
+        verify_sender_is_self_uid(conn, &header).await?;
+        let request =
+            parse_remote_desktop_payload(request_id, app_id, &options_json, &candidates_json)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner.enqueue(request, Some(reply_tx))?;
+        match reply_rx.await {
+            Ok(Ok((false, _, _))) => Ok((false, "[]".to_owned(), 0, false)),
+            Ok(Ok((true, wrapper_json, persist))) => {
+                let items: Vec<String> = serde_json::from_str(&wrapper_json).map_err(|e| {
+                    PortalPickerDbusError::Failed(format!("failed to decode decision wrapper: {e}"))
+                })?;
+                let inner_json = items.into_iter().next().unwrap_or_default();
+                let dec: RemoteDesktopApprovalDecision = serde_json::from_str(&inner_json)
+                    .map_err(|e| {
+                        PortalPickerDbusError::Failed(format!(
+                            "failed to decode remote desktop decision: {e}"
+                        ))
+                    })?;
+                let selected_ids_json = serde_json::to_string(&dec.selected_ids).map_err(|e| {
+                    PortalPickerDbusError::Failed(format!(
+                        "failed to encode selected remote desktop IDs: {e}"
+                    ))
+                })?;
+                Ok((true, selected_ids_json, dec.device_types, persist))
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(PortalPickerDbusError::Cancelled(
+                "Portal remote desktop request dropped".to_owned(),
             )),
         }
     }

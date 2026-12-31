@@ -73,6 +73,11 @@ pub(super) fn portal_picker_modal_args(
     {
         obj.insert("shortcuts".to_owned(), val);
     }
+    if let (Some(remote_desktop), Some(obj)) = (&active.remote_desktop, args.as_object_mut())
+        && let Ok(val) = serde_json::to_value(remote_desktop)
+    {
+        obj.insert("remote_desktop".to_owned(), val);
+    }
     args
 }
 

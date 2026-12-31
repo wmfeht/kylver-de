@@ -407,6 +407,7 @@ pub struct KylverState {
     pub session_lock: SessionLockRuntime,
     pub ime: ImeState,
     pub virtual_keyboards: VirtualKeyboardRegistry,
+    pub virtual_pointers: crate::virtual_pointer::VirtualPointerRegistry,
     suppress_dpms_broadcast: bool,
     pending_wake_key_swallow: bool,
     pending_suspend_request: bool,
