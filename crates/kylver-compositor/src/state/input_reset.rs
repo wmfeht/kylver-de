@@ -294,6 +294,7 @@ impl KylverState {
         let _ = xkb_runtime.reset_pressed_keys_for_pause(self, &keyboard, serial, time_ms);
         self.xkb_runtime = xkb_runtime;
 
+        let _ = self.portal_bridge.input_capture.abort_all_for_lock(time_ms);
         self.suppressed_pointer_buttons.clear();
         self.cancel_active_touches();
         self.cancel_active_gestures(serial, time_ms);

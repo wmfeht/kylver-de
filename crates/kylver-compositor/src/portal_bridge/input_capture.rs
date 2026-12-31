@@ -33,12 +33,15 @@ pub const MAX_PORTAL_INPUT_CAPTURE_SESSIONS: usize = 16;
 pub const MAX_PORTAL_INPUT_CAPTURE_BARRIERS: usize = 64;
 pub const MAX_PORTAL_INPUT_CAPTURE_APP_ID_BYTES: usize = 256;
 
+const MAX_PORTAL_INPUT_CAPTURE_OVERFLOW_IDS: usize = 1024;
+
 #[derive(Debug)]
 struct InputCaptureSessionRecord {
     resource: KylverPortalInputCaptureV1,
     _app_id: String,
     capabilities: u32,
     pending_barriers: Vec<BarrierSegment>,
+    overflow_barrier_ids: Vec<u32>,
     active_barriers: Vec<ValidatedBarrier>,
     barriers_zone_set: u32,
     enabled: bool,
@@ -209,6 +212,12 @@ impl PortalInputCaptureSessions {
         self.active
             .as_mut()
             .is_some_and(|a| a.captured_keys.remove(&keycode))
+    }
+
+    pub(crate) fn has_captured_button(&self, button: u32) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.captured_buttons.contains(&button))
     }
 
     pub(crate) fn record_captured_button(&mut self, button: u32, state: ButtonState) {
@@ -570,6 +579,7 @@ pub(super) fn handle_create_input_capture_session(
             _app_id: clean_app,
             capabilities,
             pending_barriers: Vec::new(),
+            overflow_barrier_ids: Vec::new(),
             active_barriers: Vec::new(),
             barriers_zone_set: 0,
             enabled: false,
@@ -595,9 +605,13 @@ fn handle_commit_barriers(
         return;
     };
     let pending = std::mem::take(&mut rec.pending_barriers);
+    let overflow = std::mem::take(&mut rec.overflow_barrier_ids);
     if zone_set != current_zone_set {
         for seg in pending {
             resource.barrier_failed(commit_id, seg.id);
+        }
+        for barrier_id in overflow {
+            resource.barrier_failed(commit_id, barrier_id);
         }
         resource.barriers_committed(commit_id);
         return;
@@ -606,6 +620,9 @@ fn handle_commit_barriers(
     rec.active_barriers = valid;
     rec.barriers_zone_set = zone_set;
     for barrier_id in failed {
+        resource.barrier_failed(commit_id, barrier_id);
+    }
+    for barrier_id in overflow {
         resource.barrier_failed(commit_id, barrier_id);
     }
     resource.barriers_committed(commit_id);
@@ -631,6 +648,7 @@ impl Dispatch<KylverPortalInputCaptureV1, ()> for KylverState {
                     .get_mut(&session_id)
                 {
                     rec.pending_barriers.clear();
+                    rec.overflow_barrier_ids.clear();
                 }
             }
             kylver_portal_input_capture_v1::Request::AddBarrier {
@@ -645,15 +663,19 @@ impl Dispatch<KylverPortalInputCaptureV1, ()> for KylverState {
                     .input_capture
                     .sessions
                     .get_mut(&session_id)
-                    && rec.pending_barriers.len() < MAX_PORTAL_INPUT_CAPTURE_BARRIERS
                 {
-                    rec.pending_barriers.push(BarrierSegment {
-                        id: barrier_id,
-                        x1,
-                        y1,
-                        x2,
-                        y2,
-                    });
+                    if rec.pending_barriers.len() < MAX_PORTAL_INPUT_CAPTURE_BARRIERS {
+                        rec.pending_barriers.push(BarrierSegment {
+                            id: barrier_id,
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                        });
+                    } else if rec.overflow_barrier_ids.len() < MAX_PORTAL_INPUT_CAPTURE_OVERFLOW_IDS
+                    {
+                        rec.overflow_barrier_ids.push(barrier_id);
+                    }
                 }
             }
             kylver_portal_input_capture_v1::Request::CommitBarriers {
@@ -694,6 +716,7 @@ impl Dispatch<KylverPortalInputCaptureV1, ()> for KylverState {
                     .input_capture
                     .sessions
                     .get_mut(&session_id)
+                    && rec.enabled
                 {
                     rec.enabled = false;
                     if rec.resource.is_alive() {

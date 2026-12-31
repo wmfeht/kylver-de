@@ -846,9 +846,17 @@ fn parse_create_session_options(
     })
 }
 
+const MAX_BARRIERS_PER_COMMIT: usize = 1024;
+
 fn parse_barriers(
     raw: &[HashMap<String, OwnedValue>],
 ) -> Result<Vec<PortalPointerBarrier>, String> {
+    if raw.len() > MAX_BARRIERS_PER_COMMIT {
+        return Err(format!(
+            "barrier count {} exceeds limit {MAX_BARRIERS_PER_COMMIT}",
+            raw.len()
+        ));
+    }
     let mut out = Vec::with_capacity(raw.len());
     for entry in raw {
         let id = entry

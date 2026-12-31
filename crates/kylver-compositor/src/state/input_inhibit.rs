@@ -261,6 +261,11 @@ impl KylverState {
         )
     }
 
+    #[must_use]
+    pub(crate) fn should_bypass_ime_for_input_capture(&self) -> bool {
+        self.is_input_capture_active() && self.portal_bridge.input_capture.active_has_keyboard()
+    }
+
     pub(crate) fn show_release_chord_osd(&mut self, kind: ReleaseOsdKind) {
         if !self.shell.is_connected() {
             return;

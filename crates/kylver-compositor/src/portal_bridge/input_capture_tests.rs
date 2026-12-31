@@ -239,7 +239,7 @@ impl IcFixture {
             None,
         )
         .expect("state");
-        let _ = state.add_output(OutputSummary {
+        state.configure_primary_output(OutputSummary {
             name: "DP-1".to_owned(),
             width: 1920,
             height: 1080,
@@ -578,5 +578,116 @@ fn input_capture_release_chord_vt_switch_lock_abort_and_cap_gating() {
     assert!(!fx.state.portal_bridge.input_capture.active_has_keyboard());
     session.destroy();
     ptr_only.destroy();
+    fx.pump();
+}
+
+#[test]
+fn input_capture_regression_overflow_subpixel_button_pause_and_disable_dedup() {
+    let mut fx = IcFixture::new("ic-regress");
+    let mgr = fx.manager();
+    let session = mgr.create_input_capture_session(
+        "com.example.Regress".to_owned(),
+        InputCaptureCapability::Keyboard as u32 | InputCaptureCapability::Pointer as u32,
+        &fx.qh,
+        (),
+    );
+    fx.pump();
+    let zs = fx.latest_zone_set();
+
+    // Overflow past MAX_PORTAL_INPUT_CAPTURE_BARRIERS is reported in barrier_failed.
+    session.clear_pending_barriers();
+    for id in 1..=65_u32 {
+        session.add_barrier(id, 0, 0, 10, 0);
+    }
+    session.commit_barriers(zs, 77);
+    fx.pump();
+    assert!(fx.client.events.contains(&IcEvent::BarrierFailed {
+        commit_id: 77,
+        barrier_id: 65,
+    }));
+
+    // Half-open right barrier triggers on sub-pixel motion from clamped edge.
+    session.clear_pending_barriers();
+    session.add_barrier(2, 1920, 0, 1920, 1080);
+    session.commit_barriers(zs, 78);
+    session.enable();
+    fx.pump();
+
+    // Active pointer button drag blocks barrier crossing until released.
+    fx.state
+        .apply_pointer_button(0x111, ButtonState::Pressed, 10);
+    fx.state.pointer_location = Point::from((1919.0, 300.0));
+    let _ =
+        fx.state
+            .apply_relative_pointer_motion((0.5, 0.0).into(), (0.5, 0.0).into(), 11, 11_000);
+    fx.pump();
+    assert!(!fx.state.is_input_capture_active());
+    fx.state
+        .apply_pointer_button(0x111, ButtonState::Released, 12);
+
+    // Sub-pixel push past clamped right edge crosses half-open right barrier.
+    fx.state.pointer_location = Point::from((1919.0, 300.0));
+    let _ =
+        fx.state
+            .apply_relative_pointer_motion((0.5, 0.0).into(), (0.5, 0.0).into(), 13, 13_000);
+    fx.pump();
+    assert!(fx.state.is_input_capture_active());
+
+    // Uncaptured pointer button release must not emit a phantom captured release.
+    fx.client.events.clear();
+    fx.state
+        .apply_pointer_button(0x111, ButtonState::Released, 14);
+    fx.pump();
+    assert!(
+        !fx.client
+            .events
+            .iter()
+            .any(|ev| matches!(ev, IcEvent::Button { button: 0x111, .. }))
+    );
+
+    // VT switch / session pause aborts active capture and releases held captured inputs.
+    fx.state
+        .handle_key_event(Keycode::new(EV_A + 8), KeyState::Pressed, 13);
+    fx.state
+        .apply_pointer_button(0x110, ButtonState::Pressed, 14);
+    fx.pump();
+    fx.client.events.clear();
+    fx.state.reset_input_state_for_session_pause();
+    fx.pump();
+    assert!(!fx.state.is_input_capture_active());
+    assert!(fx.client.events.iter().any(|ev| matches!(
+        ev,
+        IcEvent::Key {
+            key: EV_A,
+            pressed: false
+        }
+    )));
+    assert!(fx.client.events.iter().any(|ev| matches!(
+        ev,
+        IcEvent::Button {
+            button: 0x110,
+            pressed: false
+        }
+    )));
+    assert_eq!(
+        fx.client
+            .events
+            .iter()
+            .filter(|ev| matches!(ev, IcEvent::Disabled))
+            .count(),
+        1
+    );
+
+    // Redundant Disable on an already-disabled session does not emit duplicate Disabled.
+    fx.client.events.clear();
+    session.disable();
+    fx.pump();
+    assert!(
+        !fx.client
+            .events
+            .iter()
+            .any(|ev| matches!(ev, IcEvent::Disabled))
+    );
+    session.destroy();
     fx.pump();
 }

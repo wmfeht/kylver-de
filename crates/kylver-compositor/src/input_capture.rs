@@ -63,6 +63,7 @@ pub enum ZoneEdge {
 pub struct ValidatedBarrier {
     pub segment: BarrierSegment,
     pub edge: ZoneEdge,
+    pub half_open: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,20 +126,20 @@ fn match_horizontal_edge(
     by: i64,
     x_lo: i64,
     x_hi: i64,
-) -> Option<ZoneEdge> {
+) -> Option<(ZoneEdge, bool)> {
     if x_lo < zone.left() || x_hi > zone.right() {
         return None;
     }
     if by == zone.top()
         && !has_adjacent_horizontal_neighbor(zones, zone_idx, zone.top(), x_lo, x_hi, true)
     {
-        return Some(ZoneEdge::Top);
+        return Some((ZoneEdge::Top, false));
     }
     // Accept both inclusive (y + h - 1) and half-open (y + h) outer edge coordinates.
     if (by == zone.bottom() - 1 || by == zone.bottom())
         && !has_adjacent_horizontal_neighbor(zones, zone_idx, zone.bottom(), x_lo, x_hi, false)
     {
-        return Some(ZoneEdge::Bottom);
+        return Some((ZoneEdge::Bottom, by == zone.bottom()));
     }
     None
 }
@@ -150,19 +151,19 @@ fn match_vertical_edge(
     bx: i64,
     y_lo: i64,
     y_hi: i64,
-) -> Option<ZoneEdge> {
+) -> Option<(ZoneEdge, bool)> {
     if y_lo < zone.top() || y_hi > zone.bottom() {
         return None;
     }
     if bx == zone.left()
         && !has_adjacent_vertical_neighbor(zones, zone_idx, zone.left(), y_lo, y_hi, true)
     {
-        return Some(ZoneEdge::Left);
+        return Some((ZoneEdge::Left, false));
     }
     if (bx == zone.right() - 1 || bx == zone.right())
         && !has_adjacent_vertical_neighbor(zones, zone_idx, zone.right(), y_lo, y_hi, false)
     {
-        return Some(ZoneEdge::Right);
+        return Some((ZoneEdge::Right, bx == zone.right()));
     }
     None
 }
@@ -192,8 +193,12 @@ pub fn validate_barrier(zones: &[CaptureZone], seg: BarrierSegment) -> Option<Va
         } else {
             match_vertical_edge(zones, idx, zone, i64::from(seg.x1), y_lo, y_hi)
         };
-        if let Some(edge) = edge {
-            return Some(ValidatedBarrier { segment: seg, edge });
+        if let Some((edge, half_open)) = edge {
+            return Some(ValidatedBarrier {
+                segment: seg,
+                edge,
+                half_open,
+            });
         }
     }
     None
@@ -232,12 +237,20 @@ fn horizontal_crossing(
     let crossed = if top {
         delta.1 < 0.0 && prev.1 >= ey && end_y <= ey
     } else {
-        delta.1 > 0.0 && prev.1 <= ey && end_y >= ey
+        // Clamped pointer stops at bottom - 1, so sub-pixel pushes past bottom - 1 must cross half-open edges.
+        delta.1 > 0.0
+            && ((prev.1 <= ey && end_y >= ey)
+                || (barrier.half_open && prev.1 >= ey - 1.0 && end_y > ey - 1.0))
     };
     if !crossed {
         return None;
     }
-    let t = ((ey - prev.1) / delta.1).clamp(0.0, 1.0);
+    let eff_y = if !top && barrier.half_open && prev.1 >= ey - 1.0 && end_y < ey {
+        ey - 1.0
+    } else {
+        ey
+    };
+    let t = ((eff_y - prev.1) / delta.1).clamp(0.0, 1.0);
     let hit_x = prev.0 + delta.0 * t;
     let x_lo = f64::from(barrier.segment.x1.min(barrier.segment.x2));
     let x_hi = f64::from(barrier.segment.x1.max(barrier.segment.x2));
@@ -265,12 +278,19 @@ fn vertical_crossing(
     let crossed = if left {
         delta.0 < 0.0 && prev.0 >= ex && end_x <= ex
     } else {
-        delta.0 > 0.0 && prev.0 <= ex && end_x >= ex
+        delta.0 > 0.0
+            && ((prev.0 <= ex && end_x >= ex)
+                || (barrier.half_open && prev.0 >= ex - 1.0 && end_x > ex - 1.0))
     };
     if !crossed {
         return None;
     }
-    let t = ((ex - prev.0) / delta.0).clamp(0.0, 1.0);
+    let eff_x = if !left && barrier.half_open && prev.0 >= ex - 1.0 && end_x < ex {
+        ex - 1.0
+    } else {
+        ex
+    };
+    let t = ((eff_x - prev.0) / delta.0).clamp(0.0, 1.0);
     let hit_y = prev.1 + delta.1 * t;
     let y_lo = f64::from(barrier.segment.y1.min(barrier.segment.y2));
     let y_hi = f64::from(barrier.segment.y1.max(barrier.segment.y2));
@@ -501,5 +521,14 @@ mod tests {
 
         // Non-finite deltas ignored.
         assert!(check_barrier_crossing((500.0, 0.0), f64::NAN, -1.0, &barriers).is_none());
+
+        // Sub-pixel pushes from clamped edge (right-1, bottom-1) cross half-open barriers.
+        let right_sub =
+            check_barrier_crossing((1919.0, 300.0), 0.5, 0.0, &barriers).expect("right subpixel");
+        assert_eq!(right_sub.barrier_id, 13);
+        let bottom_sub =
+            check_barrier_crossing((500.0, 1079.0), 0.0, 0.5, &barriers).expect("bottom subpixel");
+        assert_eq!(bottom_sub.barrier_id, 11);
+        assert!(check_barrier_crossing((500.0, 1079.0), 5.0, 0.0, &barriers).is_none());
     }
 }
