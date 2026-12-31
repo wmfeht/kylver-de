@@ -5,6 +5,7 @@ mod background_effect;
 mod layer_shell;
 mod local_box;
 mod seat_security;
+mod session_management;
 mod shell_protocol;
 mod toplevel_icon;
 mod toplevel_tag;
@@ -23,6 +24,7 @@ fn main() {
         Box::new(alpha_modifier::AlphaModifierTest),
         Box::new(toplevel_icon::ToplevelIconTest),
         Box::new(toplevel_tag::ToplevelTagTest),
+        Box::new(session_management::SessionManagementTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-wayland-core host error: {err}");
