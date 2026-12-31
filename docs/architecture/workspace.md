@@ -166,7 +166,7 @@ flowchart BT
 - `layouts/` — Bundled `--!strict` `.luau` compositor layouts (`dwindle`, `floating`, `master`, `scroll`)
 - `decorations/` — Bundled `--!strict` `.luau` window decoration packs (`default`, `minimal`, `neon`)
 - `workflows/` — Bundled `--!strict` `.luau` keybind & workflow scripts
-- `rules/` — Bundled composable window rules (`satty.toml`, GTK/portal dialog auto-float defaults) staged to `/usr/share/kylver/rules/`
+- `rules/` — Bundled composable window rules (`kylver-settings.toml`, `satty.toml`, GTK/portal dialog auto-float defaults) staged to `/usr/share/kylver/rules/`
 - `search_providers/` — Bundled `--!strict` `.luau` launcher search providers (`apps`, `menu`, `windows`, `calculator`, `command-runner`); `kylver.files` is a native Rust provider in `kylver-services`
 - `sync/` — 16 bundled `--!strict` `.luau` external theme & settings sync targets
 - `types/` — `kylver-{shell,layout,decoration,workflow,sync,search}.d.luau` host API definitions checked by `mise run luau-check`
