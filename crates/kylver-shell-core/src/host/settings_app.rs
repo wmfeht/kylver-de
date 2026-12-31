@@ -56,21 +56,55 @@ fn settings_socket_path_with(xdg_runtime_dir: Option<&Path>) -> PathBuf {
 fn resolve_settings_binary() -> String {
     let env_override = std::env::var("KYLVER_SETTINGS_BIN").ok();
     let current_exe = std::env::current_exe().ok();
-    resolve_settings_binary_with(env_override.as_deref(), current_exe.as_deref())
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    resolve_settings_binary_with_home(
+        env_override.as_deref(),
+        current_exe.as_deref(),
+        home.as_deref(),
+    )
 }
 
+#[cfg(test)]
 fn resolve_settings_binary_with(env_override: Option<&str>, current_exe: Option<&Path>) -> String {
+    resolve_settings_binary_with_home(env_override, current_exe, None)
+}
+
+fn resolve_settings_binary_with_home(
+    env_override: Option<&str>,
+    current_exe: Option<&Path>,
+    home: Option<&Path>,
+) -> String {
     if let Some(bin) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
         return bin.to_owned();
     }
-    if let Some(sibling) = current_exe
-        .and_then(Path::parent)
-        .map(|dir| dir.join(SETTINGS_BIN_NAME))
-        .filter(|path| path.is_file())
-    {
-        return sibling.to_string_lossy().into_owned();
+    if let Some(exe) = current_exe {
+        let is_system_exe = exe.starts_with("/usr/bin") || exe.starts_with("/usr/local/bin");
+        if is_system_exe && let Some(local_override) = home.and_then(local_settings_override) {
+            return local_override.to_string_lossy().into_owned();
+        }
+        if let Some(sibling) = exe
+            .parent()
+            .map(|dir| dir.join(SETTINGS_BIN_NAME))
+            .filter(|path| path.is_file())
+        {
+            return sibling.to_string_lossy().into_owned();
+        }
     }
-    SETTINGS_BIN_NAME.to_owned()
+    home.and_then(local_settings_override).map_or_else(
+        || SETTINGS_BIN_NAME.to_owned(),
+        |path| path.to_string_lossy().into_owned(),
+    )
+}
+
+fn local_settings_override(home: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    let candidate = home.join(".local/bin").join(SETTINGS_BIN_NAME);
+    let is_exec = std::fs::metadata(&candidate)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0);
+    is_exec.then_some(candidate)
 }
 
 fn try_focus_running_settings(
@@ -208,5 +242,86 @@ impl<T: HostTransport> HostRuntime<T> {
                 }
             }
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent");
+        }
+        std::fs::write(path, "#!/bin/sh\n").expect("write stub");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    #[test]
+    fn resolve_settings_binary_prefers_local_override_for_system_shell_exe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let local_override = home.join(".local/bin/kylver-settings");
+        write_exec(&local_override);
+
+        assert_eq!(
+            resolve_settings_binary_with_home(
+                Some(" /custom/settings "),
+                Some(Path::new("/usr/bin/kylver-shell")),
+                Some(&home),
+            ),
+            "/custom/settings"
+        );
+        assert_eq!(
+            resolve_settings_binary_with_home(
+                None,
+                Some(Path::new("/usr/bin/kylver-shell")),
+                Some(&home),
+            ),
+            local_override.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_settings_binary_with_home(
+                None,
+                Some(Path::new("/usr/local/bin/kylver-shell")),
+                Some(&home),
+            ),
+            local_override.to_string_lossy()
+        );
+
+        let dev_dir = tmp.path().join("target/debug");
+        let dev_shell = dev_dir.join("kylver-shell");
+        let dev_settings = dev_dir.join("kylver-settings");
+        write_exec(&dev_shell);
+        write_exec(&dev_settings);
+        assert_eq!(
+            resolve_settings_binary_with_home(None, Some(&dev_shell), Some(&home)),
+            dev_settings.to_string_lossy()
+        );
+        assert_eq!(
+            resolve_settings_binary_with(None, Some(Path::new("/nonexistent/kylver-shell"))),
+            SETTINGS_BIN_NAME
+        );
+    }
+
+    #[test]
+    fn resolve_settings_binary_ignores_non_executable_local_override() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("home");
+        let local_override = home.join(".local/bin/kylver-settings");
+        std::fs::create_dir_all(local_override.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&local_override, "not executable").expect("write");
+        std::fs::set_permissions(&local_override, std::fs::Permissions::from_mode(0o644))
+            .expect("chmod 644");
+
+        assert_eq!(
+            resolve_settings_binary_with_home(
+                None,
+                Some(Path::new("/nonexistent/bin/kylver-shell")),
+                Some(&home),
+            ),
+            SETTINGS_BIN_NAME
+        );
     }
 }

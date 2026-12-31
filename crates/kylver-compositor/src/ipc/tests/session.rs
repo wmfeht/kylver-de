@@ -7,7 +7,10 @@ use std::io::{BufRead, BufReader};
 use kylver_core::Size;
 use smithay::reexports::wayland_server::Display;
 
-use crate::state::{SETTINGS_APP_ID, resolve_settings_binary_with, settings_socket_path_with};
+use crate::state::{
+    SETTINGS_APP_ID, resolve_settings_binary_with, resolve_settings_binary_with_home,
+    settings_socket_path_with,
+};
 
 #[test]
 fn settings_ipc_spawns_when_closed_and_focuses_with_socket_ping_when_open() {
@@ -27,6 +30,39 @@ fn settings_ipc_spawns_when_closed_and_focuses_with_socket_ping_when_open() {
     assert_eq!(
         resolve_settings_binary_with(None, Some(Path::new("/nonexistent/bin/kylver"))),
         "kylver-settings"
+    );
+    let home = tmp.path().join("home");
+    let local_settings = home.join(".local/bin/kylver-settings");
+    fs::create_dir_all(local_settings.parent().expect("parent")).expect("mkdir");
+    fs::write(&local_settings, "#!/bin/sh\n").expect("write stub");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&local_settings, fs::Permissions::from_mode(0o644)).expect("chmod");
+        assert_eq!(
+            resolve_settings_binary_with_home(
+                None,
+                Some(Path::new("/nonexistent/bin/kylver")),
+                Some(&home),
+            ),
+            "kylver-settings"
+        );
+        fs::set_permissions(&local_settings, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    assert_eq!(
+        resolve_settings_binary_with_home(None, Some(Path::new("/usr/bin/kylver")), Some(&home)),
+        local_settings.to_string_lossy()
+    );
+    assert_eq!(
+        resolve_settings_binary_with_home(
+            None,
+            Some(Path::new("/usr/local/bin/kylver")),
+            Some(&home),
+        ),
+        local_settings.to_string_lossy()
+    );
+    assert_eq!(
+        resolve_settings_binary_with_home(None, Some(&fake_exe), Some(&home)),
+        sibling_settings.to_string_lossy()
     );
     assert_eq!(
         settings_socket_path_with(Some(tmp.path())),

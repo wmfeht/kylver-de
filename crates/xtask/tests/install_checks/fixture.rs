@@ -89,6 +89,10 @@ pub(crate) struct Sandbox {
     pub(crate) target_dir: PathBuf,
     pub(crate) source_bin_dir: PathBuf,
     pub(crate) no_shell: Option<String>,
+    pub(crate) xdg_current_desktop: Option<String>,
+    pub(crate) xdg_session_desktop: Option<String>,
+    pub(crate) kylver_socket: Option<PathBuf>,
+    pub(crate) system_prefix: PathBuf,
 }
 
 impl Sandbox {
@@ -110,6 +114,7 @@ impl Sandbox {
             fs::create_dir_all(dir).expect("create sandbox directory");
         }
 
+        let system_prefix = root.join("system-usr");
         let sb = Self {
             _temp: temp,
             root,
@@ -120,6 +125,10 @@ impl Sandbox {
             target_dir,
             source_bin_dir,
             no_shell: None,
+            xdg_current_desktop: None,
+            xdg_session_desktop: None,
+            kylver_socket: None,
+            system_prefix,
         };
         sb.seed_dummy_binaries("v1");
         let release_bin_dir = sb.target_dir.join("release");
@@ -150,6 +159,10 @@ impl Sandbox {
             xdg_data_home: Some(self.data_home.clone()),
             cargo_target_dir: Some(self.target_dir.clone()),
             no_shell: self.no_shell.clone(),
+            xdg_current_desktop: self.xdg_current_desktop.clone(),
+            xdg_session_desktop: self.xdg_session_desktop.clone(),
+            kylver_socket: self.kylver_socket.clone(),
+            system_prefix: Some(self.system_prefix.clone()),
         }
     }
 

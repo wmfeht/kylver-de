@@ -23,6 +23,21 @@ pub(crate) fn assets(pkgdir: &Path) {
         let dir = pkgdir.join("usr/share/kylver").join(subdir);
         assert!(dir.is_dir(), "missing FHS data dir {}", dir.display());
     }
+    for provider in [
+        "kylver.apps",
+        "kylver.calculator",
+        "kylver.command-runner",
+        "kylver.menu",
+        "kylver.windows",
+    ] {
+        for file in ["manifest.toml", "init.luau"] {
+            let path = pkgdir
+                .join("usr/share/kylver/search_providers")
+                .join(provider)
+                .join(file);
+            assert!(path.is_file(), "missing staged {path:?}");
+        }
+    }
     assert!(
         pkgdir
             .join("usr/share/kylver/types/kylver-shell.d.luau")
@@ -162,6 +177,7 @@ pub(crate) fn units(pkgdir: &Path) {
     assert!(staged_shell_unit.contains("ExecCondition=/usr/bin/kylver-shell --check-enabled"));
     assert!(staged_shell_unit.contains("ExecStart=/usr/bin/kylver-shell"));
     assert!(staged_shell_unit.contains("WantedBy=kylver-session.target kylver.service"));
+    assert!(staged_shell_unit.contains("KillMode=process"));
     assert!(!staged_shell_unit.contains("__GL_4718a5"));
     let staged_preset = pkgdir.join("usr/lib/systemd/user-preset/90-kylver.preset");
     assert!(staged_preset.is_file(), "missing staged systemd preset");

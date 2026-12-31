@@ -64,6 +64,7 @@ pub const BUNDLED_ASSET_DIRS: &[(&str, &str)] = &[
     ("decorations", "decorations"),
     ("workflows", "workflows"),
     ("sync", "sync"),
+    ("search_providers", "search_providers"),
     ("rules", "rules"),
     ("types", "types"),
     ("data/themes", "themes"),
@@ -201,6 +202,9 @@ pub struct UninstallArgs {
     #[arg(long, value_name = "DIR")]
     pub bin_dir: Option<PathBuf>,
 
+    #[arg(long)]
+    pub stop_live_session: bool,
+
     #[arg(
         long,
         value_enum,
@@ -219,6 +223,10 @@ pub struct EnvPaths {
     pub xdg_data_home: Option<PathBuf>,
     pub cargo_target_dir: Option<PathBuf>,
     pub no_shell: Option<String>,
+    pub xdg_current_desktop: Option<String>,
+    pub xdg_session_desktop: Option<String>,
+    pub kylver_socket: Option<PathBuf>,
+    pub system_prefix: Option<PathBuf>,
 }
 
 impl EnvPaths {
@@ -231,7 +239,35 @@ impl EnvPaths {
             xdg_data_home: read_non_empty_path("XDG_DATA_HOME"),
             cargo_target_dir: read_non_empty_path("CARGO_TARGET_DIR"),
             no_shell: env::var(NO_SHELL_ENV_VAR).ok(),
+            xdg_current_desktop: env_non_empty("XDG_CURRENT_DESKTOP"),
+            xdg_session_desktop: env_non_empty("XDG_SESSION_DESKTOP"),
+            kylver_socket: read_non_empty_path("KYLVER_SOCKET"),
+            system_prefix: None,
         }
+    }
+
+    #[must_use]
+    pub fn system_prefix(&self) -> &Path {
+        self.system_prefix
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/usr"))
+    }
+
+    #[must_use]
+    pub fn is_live_kylver_session(&self) -> bool {
+        let is_kylver_desktop = |val: &str| {
+            val.split(':')
+                .any(|part| part.trim().eq_ignore_ascii_case("kylver"))
+        };
+        self.kylver_socket.is_some()
+            || self
+                .xdg_current_desktop
+                .as_deref()
+                .is_some_and(is_kylver_desktop)
+            || self
+                .xdg_session_desktop
+                .as_deref()
+                .is_some_and(is_kylver_desktop)
     }
 
     #[must_use]
@@ -469,6 +505,10 @@ fn validate_binaries(source_bin_dir: &Path, profile: BuildProfile) -> Result<()>
 }
 
 fn validate_asset_dirs(repo_root: &Path) -> Result<()> {
+    validate_bundled_assets(repo_root)
+}
+
+pub(crate) fn validate_bundled_assets(repo_root: &Path) -> Result<()> {
     for rel_src in BUNDLED_ASSET_DIRS
         .iter()
         .map(|(src, _)| *src)
@@ -477,6 +517,12 @@ fn validate_asset_dirs(repo_root: &Path) -> Result<()> {
         let src_dir = repo_root.join(rel_src);
         if !src_dir.is_dir() {
             bail!("bundled asset directory not found at {}", src_dir.display());
+        }
+    }
+    for rel_file in ["data/input.toml"].into_iter().chain(LICENSE_DOCS) {
+        let path = repo_root.join(rel_file);
+        if !path.is_file() {
+            bail!("required source asset not found at {}", path.display());
         }
     }
     Ok(())
@@ -522,7 +568,7 @@ pub fn run_install(args: &InstallArgs, ctx: &mut TaskContext<'_>) -> Result<()> 
             bin_dir: &layout.install_bin_dir,
             kylver_data_dir: &layout.install_kylver_data_dir,
             systemd_user_dir: &layout.systemd_user_dir,
-            system_prefix: Path::new("/usr"),
+            system_prefix: ctx.env_paths.system_prefix(),
         };
         return render_status(&paths, ctx.stdout);
     }
@@ -581,6 +627,11 @@ fn install_full_dry_run(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_
     dry_run::services(&resolved.repo_root, &resolved.layout, ctx.stdout)?;
     if resolved.layout.is_local {
         dry_run::local_services(resolved.args.enable_systemd, ctx.env_paths, ctx.stdout)?;
+        warn_if_shadowing_system_install(
+            &resolved.layout,
+            ctx.env_paths.system_prefix(),
+            ctx.stderr,
+        )?;
     }
     dry_run::complete(ctx.stdout)
 }
@@ -604,8 +655,8 @@ fn install_full(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Re
     )?;
 
     install_binaries(&resolved.source_bin_dir, &resolved.layout, ctx)?;
-    install_assets(&resolved.repo_root, &resolved.layout, ctx)?;
-    install_licenses(&resolved.repo_root, &resolved.layout.license_dir)?;
+    install_bundled_assets(&resolved.repo_root, &resolved.layout, ctx)?;
+    install_source_metadata(&resolved.repo_root, &resolved.layout, ctx)?;
     install_desktop_entries(&resolved.repo_root, &resolved.layout, ctx)?;
     install_services(&resolved.repo_root, &resolved.layout, ctx)?;
     install_systemd_preset(&resolved.repo_root, &resolved.layout, ctx)?;
@@ -614,9 +665,40 @@ fn install_full(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Re
     install_pam_policy(&resolved.repo_root, &resolved.layout, ctx)?;
     if resolved.layout.is_local {
         configure_local_services(resolved.args.enable_systemd, ctx)?;
+        warn_if_shadowing_system_install(
+            &resolved.layout,
+            ctx.env_paths.system_prefix(),
+            ctx.stderr,
+        )?;
     }
 
     writeln!(ctx.stdout, "Kylver installation complete.")?;
+    Ok(())
+}
+
+pub(crate) fn system_install_exists(system_prefix: &Path) -> bool {
+    BINARIES
+        .iter()
+        .any(|bin| path_exists_or_symlink(&system_prefix.join("bin").join(bin)))
+        || path_exists_or_symlink(&system_prefix.join("share/kylver"))
+}
+
+fn warn_if_shadowing_system_install(
+    layout: &InstallLayout,
+    system_prefix: &Path,
+    stderr: &mut dyn Write,
+) -> Result<()> {
+    if !layout.is_local || !system_install_exists(system_prefix) {
+        return Ok(());
+    }
+    writeln!(
+        stderr,
+        "warning: existing system installation detected under {}; local overrides in {}, {}, and {} will shadow future system package upgrades. Inspect with `mise run install-local -- --status` or remove them with `mise run uninstall-local`.",
+        system_prefix.display(),
+        layout.install_bin_dir.display(),
+        layout.install_kylver_data_dir.display(),
+        layout.systemd_user_dir.display(),
+    )?;
     Ok(())
 }
 
@@ -639,7 +721,7 @@ fn install_binaries(
     Ok(())
 }
 
-fn install_assets(
+pub(crate) fn install_bundled_assets(
     repo_root: &Path,
     layout: &InstallLayout,
     ctx: &mut TaskContext<'_>,
@@ -667,7 +749,44 @@ fn install_assets(
         input_toml_dst.display()
     )?;
     atomic_write_file(&input_toml_dst, &input_toml_bytes, MODE_DATA_FILE)?;
-    install_source_metadata(repo_root, layout, ctx)?;
+    install_licenses(repo_root, &layout.license_dir)?;
+    Ok(())
+}
+
+pub(crate) fn describe_bundled_assets(
+    repo_root: &Path,
+    layout: &InstallLayout,
+    out: &mut dyn Write,
+) -> Result<()> {
+    writeln!(
+        out,
+        "[dry-run] Would install license and third-party notices in {}",
+        layout.license_dir.display()
+    )?;
+    for (rel_src, dest_subdir) in BUNDLED_ASSET_DIRS {
+        if let Some(user_config_dir) = &layout.user_config_dir {
+            writeln!(
+                out,
+                "[dry-run] Would atomically sync directory: {} -> {} (preserving {})",
+                repo_root.join(rel_src).display(),
+                layout.install_kylver_data_dir.join(dest_subdir).display(),
+                user_config_dir.display()
+            )?;
+        } else {
+            writeln!(
+                out,
+                "[dry-run] Would atomically sync directory: {} -> {}",
+                repo_root.join(rel_src).display(),
+                layout.install_kylver_data_dir.join(dest_subdir).display()
+            )?;
+        }
+    }
+    writeln!(
+        out,
+        "[dry-run] Would install reference input config: {} -> {} (0644)",
+        repo_root.join("data/input.toml").display(),
+        layout.install_kylver_data_dir.join("input.toml").display()
+    )?;
     Ok(())
 }
 
@@ -1101,7 +1220,7 @@ pub fn run_uninstall(args: &UninstallArgs, ctx: &mut TaskContext<'_>) -> Result<
     };
 
     if args.dry_run {
-        return uninstall_full_dry_run(&resolved, ctx.stdout);
+        return uninstall_full_dry_run(&resolved, ctx);
     }
     uninstall_full(&resolved, ctx)
 }
@@ -1114,7 +1233,17 @@ struct ResolvedUninstall<'a> {
     kylver_config_dir: PathBuf,
 }
 
-fn uninstall_full_dry_run(resolved: &ResolvedUninstall<'_>, out: &mut dyn Write) -> Result<()> {
+fn uninstall_full_dry_run(
+    resolved: &ResolvedUninstall<'_>,
+    ctx: &mut TaskContext<'_>,
+) -> Result<()> {
+    if ctx.env_paths.is_live_kylver_session() && !resolved.args.stop_live_session {
+        writeln!(
+            ctx.stderr,
+            "warning: active Kylver session detected; full `uninstall --local` refuses without `--stop-live-session`. Log out first or use `--only <component>`."
+        )?;
+    }
+    let out = &mut *ctx.stdout;
     writeln!(
         out,
         "[dry-run] Would run: systemctl --user stop kylver-session.target kylver-shell.service xdg-desktop-portal-kylver.service kylver.service"
@@ -1134,7 +1263,27 @@ fn uninstall_full_dry_run(resolved: &ResolvedUninstall<'_>, out: &mut dyn Write)
     dry_run::config(out, &resolved.kylver_config_dir, resolved.args.purge_config)
 }
 
+fn ensure_safe_uninstall(stop_live_session: bool, ctx: &mut TaskContext<'_>) -> Result<()> {
+    if stop_live_session {
+        return Ok(());
+    }
+    let live_reason = if ctx.env_paths.is_live_kylver_session() {
+        Some("an active Kylver session environment was detected")
+    } else {
+        let active = ctx.systemctl.run_user(&["is-active", "kylver.service"])?;
+        (active.success && active.stdout.trim() == "active")
+            .then_some("`kylver.service` is currently active")
+    };
+    if let Some(reason) = live_reason {
+        bail!(
+            "refusing to run full `uninstall --local` while {reason} because stopping `kylver.service` would terminate the live desktop session. Log out and run `mise run uninstall-local` from a TTY or another session, remove individual overrides with `--only <component>`, or pass `--stop-live-session` to terminate the live session anyway."
+        );
+    }
+    Ok(())
+}
+
 fn uninstall_full(resolved: &ResolvedUninstall<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
+    ensure_safe_uninstall(resolved.args.stop_live_session, ctx)?;
     stop_and_disable_units(ctx)?;
     for (_, path) in &resolved.managed_files {
         remove_managed_with_log(path, ctx)?;
@@ -1150,6 +1299,14 @@ fn uninstall_full(resolved: &ResolvedUninstall<'_>, ctx: &mut TaskContext<'_>) -
             ctx.stdout,
             "Preserving user config directory {} (pass --purge-config to remove)",
             resolved.kylver_config_dir.display()
+        )?;
+    }
+
+    if system_install_exists(ctx.env_paths.system_prefix()) {
+        writeln!(
+            ctx.stdout,
+            "System installation under {} remains intact and will be used on next login.",
+            ctx.env_paths.system_prefix().display()
         )?;
     }
 

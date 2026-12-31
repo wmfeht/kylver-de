@@ -2,7 +2,7 @@
 
 use super::archive::{ArchiveEntry, is_valid_arch_pkginfo_pkgver, parse_tar_tv_line};
 use super::json::validate_non_empty_json_container;
-use super::plugins::parse_sync_manifest_assets;
+use super::plugins::parse_plugin_manifest_assets;
 use super::runtime::{Config, systemd_exec_is_absolute};
 use super::*;
 use std::os::unix::fs::PermissionsExt;
@@ -246,20 +246,33 @@ fn sibling_destdir_matches_only_at_path_boundaries() {
 fn parse_sync_manifest_entry_defaults_and_rejects_traversal_and_curdir() {
     let mut errors = Vec::new();
     assert_eq!(
-        parse_sync_manifest_assets(
+        parse_plugin_manifest_assets(
             "manifest.toml",
             "id = \"kylver.kitty\"\nkind = \"sync\"\n",
+            "sync.luau",
             &mut errors,
         )
         .entry,
         Some("sync.luau".to_owned())
     );
     assert!(errors.is_empty());
+    assert_eq!(
+        parse_plugin_manifest_assets(
+            "manifest.toml",
+            "id = \"kylver.demo\"\n",
+            "init.luau",
+            &mut errors,
+        )
+        .entry,
+        Some("init.luau".to_owned())
+    );
+    assert!(errors.is_empty());
 
     assert_eq!(
-            parse_sync_manifest_assets(
+            parse_plugin_manifest_assets(
                 "manifest.toml",
                 "id = \"kylver.kitty\"\nentry = \"custom/reducer.luau\" # comment\n[defaults]\nentry = \"ignored\"\n",
+                "sync.luau",
                 &mut errors,
             ).entry,
             Some("custom/reducer.luau".to_owned())
@@ -267,8 +280,13 @@ fn parse_sync_manifest_entry_defaults_and_rejects_traversal_and_curdir() {
     assert!(errors.is_empty());
 
     assert_eq!(
-        parse_sync_manifest_assets("manifest.toml", "entry = \"../escape.luau\"\n", &mut errors)
-            .entry,
+        parse_plugin_manifest_assets(
+            "manifest.toml",
+            "entry = \"../escape.luau\"\n",
+            "sync.luau",
+            &mut errors,
+        )
+        .entry,
         None
     );
     assert!(
@@ -280,9 +298,10 @@ fn parse_sync_manifest_entry_defaults_and_rejects_traversal_and_curdir() {
 
     let mut curdir_errors = Vec::new();
     assert_eq!(
-        parse_sync_manifest_assets(
+        parse_plugin_manifest_assets(
             "manifest.toml",
             "entry = \"./sync.luau\"\n",
+            "sync.luau",
             &mut curdir_errors,
         )
         .entry,
@@ -310,7 +329,7 @@ templates = [
 [permissions]
 writes = ["$XDG_CONFIG_HOME/demo/out"]
 "#;
-    let assets = parse_sync_manifest_assets("manifest.toml", manifest, &mut errors);
+    let assets = parse_plugin_manifest_assets("manifest.toml", manifest, "sync.luau", &mut errors);
     assert!(errors.is_empty(), "unexpected errors: {errors:?}");
     assert_eq!(assets.entry.as_deref(), Some("sync.luau"));
     assert_eq!(
@@ -324,7 +343,8 @@ id = "kylver.demo"
 kind = "sync"
 templates = ["./templates/a.tmpl", "../escape.tmpl"]
 "#;
-    let bad_assets = parse_sync_manifest_assets("manifest.toml", bad_manifest, &mut bad_errors);
+    let bad_assets =
+        parse_plugin_manifest_assets("manifest.toml", bad_manifest, "sync.luau", &mut bad_errors);
     assert!(bad_assets.templates.is_empty());
     assert_eq!(
         bad_errors.len(),

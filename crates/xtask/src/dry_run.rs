@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::{
-    BINARIES, BUNDLED_ASSET_DIRS, DBUS_TEMPLATES, EnvPaths, InstallLayout, MANAGED_MARKER,
-    NVIDIA_PROFILE_SRC, Path, Result, SYSTEMD_PRESET_SRC, SYSTEMD_UNITS, Write,
+    BINARIES, DBUS_TEMPLATES, EnvPaths, InstallLayout, MANAGED_MARKER, NVIDIA_PROFILE_SRC, Path,
+    Result, SYSTEMD_PRESET_SRC, SYSTEMD_UNITS, Write, describe_bundled_assets,
 };
 
 pub(super) fn binaries(
@@ -22,35 +22,7 @@ pub(super) fn binaries(
 }
 
 pub(super) fn assets(repo_root: &Path, layout: &InstallLayout, out: &mut dyn Write) -> Result<()> {
-    writeln!(
-        out,
-        "[dry-run] Would install license and third-party notices in {}",
-        layout.license_dir.display()
-    )?;
-    for (rel_src, dest_subdir) in BUNDLED_ASSET_DIRS {
-        if let Some(user_config_dir) = &layout.user_config_dir {
-            writeln!(
-                out,
-                "[dry-run] Would atomically sync directory: {} -> {} (preserving {})",
-                repo_root.join(rel_src).display(),
-                layout.install_kylver_data_dir.join(dest_subdir).display(),
-                user_config_dir.display()
-            )?;
-        } else {
-            writeln!(
-                out,
-                "[dry-run] Would atomically sync directory: {} -> {}",
-                repo_root.join(rel_src).display(),
-                layout.install_kylver_data_dir.join(dest_subdir).display()
-            )?;
-        }
-    }
-    writeln!(
-        out,
-        "[dry-run] Would install reference input config: {} -> {} (0644)",
-        repo_root.join("data/input.toml").display(),
-        layout.install_kylver_data_dir.join("input.toml").display()
-    )?;
+    describe_bundled_assets(repo_root, layout, out)?;
     writeln!(
         out,
         "[dry-run] Would install managed desktop entry: {} -> {} (0644)",

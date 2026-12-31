@@ -10,8 +10,8 @@ use fixture::{
 use install_checks::{assert_absent, assert_contains, fixture, snapshot_tree};
 use std::fs;
 use xtask::{
-    ASSET_COMPONENT_DIRS, BuildProfile, Cli, Command, Component, InstallArgs, StatusPaths,
-    normalize_components, packages_for_components, render_status,
+    ASSET_COMPONENT_DIRS, BUNDLED_ASSET_DIRS, BuildProfile, Cli, Command, Component, InstallArgs,
+    StatusPaths, normalize_components, packages_for_components, render_status,
 };
 
 struct RecordedInstall {
@@ -391,7 +391,25 @@ fn install_and_uninstall_only_assets_skips_cargo_and_reloads_all_subsystems() {
     for (_, subdir) in ASSET_COMPONENT_DIRS {
         assert!(kylver_data.join(subdir).is_dir(), "missing {subdir}");
     }
-    assert_absent(&kylver_data, &["wallpapers", "emojis", "input.toml"]);
+    for (_, subdir) in BUNDLED_ASSET_DIRS {
+        assert!(kylver_data.join(subdir).is_dir(), "missing {subdir}");
+    }
+    assert!(
+        kylver_data.join("input.toml").is_file(),
+        "missing input.toml"
+    );
+    assert!(
+        kylver_data
+            .join("licenses/THIRD_PARTY_LICENSES.md")
+            .is_file(),
+        "missing licenses"
+    );
+    assert!(
+        kylver_data
+            .join("search_providers/kylver.apps/manifest.toml")
+            .is_file(),
+        "missing search_providers/kylver.apps/manifest.toml"
+    );
 
     let mut systemctl = RecordingSystemctl::default();
     let mut control = RecordingControl::default();
@@ -399,15 +417,25 @@ fn install_and_uninstall_only_assets_skips_cargo_and_reloads_all_subsystems() {
     uninstall.only = vec![Component::Assets];
     sb.run_uninstall_with_control(&uninstall, &mut systemctl, &mut control)
         .expect("uninstall --only assets");
-    for (_, subdir) in ASSET_COMPONENT_DIRS {
+    for (_, subdir) in BUNDLED_ASSET_DIRS {
         assert!(!kylver_data.join(subdir).exists(), "leftover {subdir}");
     }
+    assert_absent(&kylver_data, &["input.toml", "licenses"]);
     assert_eq!(control.calls, expected_reloads);
 }
 
 #[test]
-fn install_only_portal_and_broker_refresh_units_and_restart() {
+fn install_only_portal_and_broker_refresh_units_and_defer_broker_restart() {
     let sb = Sandbox::new();
+    write_file(&sb.system_prefix.join("bin/kylver"), "sys");
+
+    let mut dry_args = sb.local_install_args();
+    dry_args.only = vec![Component::Broker];
+    dry_args.dry_run = true;
+    let dry = run_install_recorded(&sb, &dry_args);
+    assert_contains(&dry.stdout, &["broker changes take effect on next login"]);
+    assert!(!dry.stdout.contains("restart kylver-broker.service"));
+
     let mut portal_args = sb.local_install_args();
     portal_args.only = vec![Component::Portal, Component::Broker];
 
@@ -433,9 +461,41 @@ fn install_only_portal_and_broker_refresh_units_and_restart() {
         vec![
             vec!["daemon-reload"],
             vec!["restart", "xdg-desktop-portal-kylver.service"],
-            vec!["restart", "kylver-broker.service"],
         ]
     );
+    assert_contains(
+        &install.stdout,
+        &["broker change takes effect on next login"],
+    );
+    assert_contains(
+        &install.stderr,
+        &["pins broker authentication", "--only compositor,broker"],
+    );
+
+    let mut paired_args = sb.local_install_args();
+    paired_args.only = vec![Component::Compositor, Component::Broker];
+    let paired = run_install_recorded(&sb, &paired_args);
+    assert!(
+        paired.stderr.is_empty(),
+        "paired compositor+broker install must not warn: {}",
+        paired.stderr
+    );
+    assert!(paired.systemctl.calls == vec![vec!["daemon-reload"]]);
+
+    let mut uninstall_systemctl = RecordingSystemctl::default();
+    let mut uninstall_control = RecordingControl::default();
+    let mut uninstall_args = sb.local_uninstall_args();
+    uninstall_args.only = vec![Component::Broker];
+    let (u_stdout, u_stderr) = sb
+        .run_uninstall_with_control(
+            &uninstall_args,
+            &mut uninstall_systemctl,
+            &mut uninstall_control,
+        )
+        .expect("uninstall --only broker");
+    assert!(u_stderr.is_empty(), "unexpected stderr: {u_stderr}");
+    assert_eq!(uninstall_systemctl.calls, vec![vec!["daemon-reload"]]);
+    assert_contains(&u_stdout, &["broker revert takes effect on next login"]);
 }
 
 #[test]
@@ -501,6 +561,10 @@ fn render_status_reports_local_overrides_managed_units_and_system_paths() {
             "kylver-shell",
             "(managed)",
             "extensions",
+            "search_providers",
+            "wallpapers",
+            "emojis",
+            "types",
         ],
     );
 }

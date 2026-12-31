@@ -190,8 +190,8 @@ pub use types::{
     MAX_ACTIVATION_TOKENS_PER_CLIENT, SETTINGS_APP_ID, SETTINGS_BIN_NAME, SelectionOrigin,
     SettingsLaunchOutcome, ShellRestartPhase, SurfaceOutputState, VISUAL_BELL_DURATION,
     XdgOutputManager, client_is_sandboxed, compute_resize_anchor_offset, resolve_settings_binary,
-    resolve_settings_binary_with, settings_socket_path, settings_socket_path_with,
-    settings_socket_path_with_uid, vt_switch_target,
+    resolve_settings_binary_with, resolve_settings_binary_with_home, settings_socket_path,
+    settings_socket_path_with, settings_socket_path_with_uid, vt_switch_target,
 };
 use types::{
     ActiveKeyRepeat, ActiveSwipeGesture, CachedSurfaceBufferSize, GHOST_LAUNCH_AFFINITY_TTL,

@@ -16,6 +16,7 @@ Restart=on-failure
 RestartSec=1s
 TimeoutStartSec=15s
 TimeoutStopSec=5s
+KillMode=process
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=131072
 Environment=RUST_LOG=kylver_shell=info,kylver_shell_core=info,kylver_shell_ui=info,kylver_services=info,kylver_luau=info
