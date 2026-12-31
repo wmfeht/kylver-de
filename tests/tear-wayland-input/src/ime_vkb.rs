@@ -2,9 +2,9 @@
 
 mod checks;
 mod engine;
-mod ime_wire;
+pub(crate) mod ime_wire;
 mod text_client;
-mod vkb_wire;
+pub(crate) mod vkb_wire;
 
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};

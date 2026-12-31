@@ -75,6 +75,7 @@ mod pointer_axis;
 mod pointer_constraints;
 mod pointer_dnd_and_init;
 mod pointer_focus;
+mod shortcuts_inhibit;
 mod stash;
 mod stash_overview_rescue;
 mod stash_resume;

@@ -3,6 +3,7 @@
 mod data_control;
 mod ime_vkb;
 mod local_box;
+mod shortcuts_inhibit;
 mod wire;
 mod xwayland;
 
@@ -13,6 +14,7 @@ fn main() {
         Box::new(ime_vkb::ImeVkbTest),
         Box::new(data_control::DataControlTest),
         Box::new(xwayland::XWaylandBridgeTest),
+        Box::new(shortcuts_inhibit::ShortcutsInhibitTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-wayland-input host error: {err}");

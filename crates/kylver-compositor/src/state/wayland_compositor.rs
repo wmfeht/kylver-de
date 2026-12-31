@@ -199,6 +199,7 @@ impl CompositorHandler for KylverState {
 
     fn destroyed(&mut self, surface: &WlSurface) {
         self.color_management.on_surface_destroyed(&surface.id());
+        self.on_shortcuts_inhibit_surface_gone(&surface.id());
         self.unmapped_wayland_toplevels.remove(&surface.id());
         if let Some(layer_id) = self
             .layer_shell

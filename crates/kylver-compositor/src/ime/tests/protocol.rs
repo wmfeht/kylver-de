@@ -279,3 +279,88 @@ fn xf86_hardware_keys_bypass_active_ime_keyboard_grab_and_dispatch_to_shell() {
         "unmodified XF86AudioRaiseVolume and XF86MonBrightnessUp must bypass active IME grab"
     );
 }
+
+#[test]
+fn custom_non_super_release_chord_bypasses_active_ime_keyboard_grab() {
+    let (mut display, mut state) = test_server(
+        "kylver-ime-release-chord-bypass-test",
+        CoreSize::new(1280, 720),
+    );
+    state
+        .update_input_override(|ov| {
+            ov.shortcuts.get_or_insert_default().release_chord = Some("Ctrl+Alt+Escape".to_owned());
+        })
+        .expect("set custom release chord");
+    let _ime_cli = install_ime_grab(&mut display, &mut state);
+
+    let (app_srv, mut app_cli) = UnixStream::pair().expect("app socket pair");
+    let app_client = display
+        .handle()
+        .insert_client(app_srv, Arc::new(ClientState::default()))
+        .expect("insert app client");
+    raw_write_and_dispatch(
+        &mut app_cli,
+        &wl_msg_u32s(1, 1, &[2]),
+        &mut display,
+        &mut state,
+    );
+    let globals = parse_registry_globals(&drain_raw_events(&mut app_cli), 2);
+    let (seat_name, _) = *globals.get("wl_seat").expect("wl_seat");
+    let (comp_name, _) = *globals.get("wl_compositor").expect("wl_compositor");
+    let (inhibit_name, _) = *globals
+        .get("zwp_keyboard_shortcuts_inhibit_manager_v1")
+        .expect("inhibit manager");
+    let mut setup = Vec::new();
+    setup.extend_from_slice(&wl_bind_msg(seat_name, "wl_seat", 7, 3));
+    setup.extend_from_slice(&wl_bind_msg(comp_name, "wl_compositor", 6, 4));
+    setup.extend_from_slice(&wl_bind_msg(
+        inhibit_name,
+        "zwp_keyboard_shortcuts_inhibit_manager_v1",
+        1,
+        5,
+    ));
+    setup.extend_from_slice(&wl_msg_u32s(4, 0, &[6]));
+    setup.extend_from_slice(&wl_msg_u32s(5, 1, &[7, 6, 3]));
+    raw_write_and_dispatch(&mut app_cli, &setup, &mut display, &mut state);
+
+    let wl_surface = app_client
+        .object_from_protocol_id::<smithay::reexports::wayland_server::protocol::wl_surface::WlSurface>(
+            &display.handle(),
+            6,
+        )
+        .expect("app wl_surface");
+    let kbd = state.keyboard.clone();
+    kbd.set_focus(
+        &mut state,
+        Some(FocusTarget::Wayland(wl_surface)),
+        smithay::utils::SERIAL_COUNTER.next_serial(),
+    );
+    let _ = display.flush_clients();
+    let initial = drain_raw_events(&mut app_cli);
+    assert!(
+        initial.iter().any(|(obj, op, _)| *obj == 7 && *op == 0),
+        "focusing inhibited surface must emit inhibitor.active"
+    );
+
+    for (evdev, down, time) in [
+        (29_u32, true, 10_u32),
+        (56, true, 11),
+        (1, true, 12),
+        (1, false, 13),
+        (56, false, 14),
+        (29, false, 15),
+    ] {
+        let st = if down {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        state.handle_key_event(Keycode::new(evdev + 8), st, time);
+    }
+    let _ = display.flush_clients();
+    let events = drain_raw_events(&mut app_cli);
+    assert!(
+        events.iter().any(|(obj, op, _)| *obj == 7 && *op == 1),
+        "Ctrl+Alt+Escape must bypass active IME grab and emit inhibitor.inactive"
+    );
+}

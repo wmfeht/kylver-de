@@ -6,10 +6,11 @@ use smithay::{
     backend::input::TabletToolDescriptor,
     delegate_content_type, delegate_cursor_shape, delegate_dmabuf, delegate_drm_syncobj,
     delegate_foreign_toplevel_list, delegate_fractional_scale, delegate_idle_inhibit,
-    delegate_pointer_constraints, delegate_pointer_gestures, delegate_presentation,
-    delegate_relative_pointer, delegate_seat, delegate_shm, delegate_single_pixel_buffer,
-    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
-    delegate_xdg_system_bell, delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
+    delegate_keyboard_shortcuts_inhibit, delegate_pointer_constraints, delegate_pointer_gestures,
+    delegate_presentation, delegate_relative_pointer, delegate_seat, delegate_shm,
+    delegate_single_pixel_buffer, delegate_viewporter, delegate_xdg_activation,
+    delegate_xdg_decoration, delegate_xdg_shell, delegate_xdg_system_bell,
+    delegate_xwayland_keyboard_grab, delegate_xwayland_shell,
     input::{Seat, SeatHandler, SeatState, keyboard::LedState, pointer::CursorImageStatus},
     reexports::{
         wayland_protocols::{
@@ -39,6 +40,10 @@ use smithay::{
     utils::SERIAL_COUNTER,
     wayland::{
         compositor::{CompositorState, SubsurfaceUserData, SurfaceUserData},
+        keyboard_shortcuts_inhibit::{
+            KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState,
+            KeyboardShortcutsInhibitor,
+        },
         output::{OutputManagerState, OutputUserData, WlOutputData},
         seat::WaylandFocus,
         selection::{
@@ -78,6 +83,7 @@ impl SeatHandler for KylverState {
             set_data_device_focus(&self.display_handle, seat, None);
             set_primary_focus(&self.display_handle, seat, None);
             crate::ime::sync_text_input_focus(self, None);
+            self.sync_shortcuts_inhibit_on_focus(seat, None);
             return;
         }
         let client = focused
@@ -87,6 +93,7 @@ impl SeatHandler for KylverState {
         set_primary_focus(&self.display_handle, seat, client);
         crate::ime::sync_text_input_focus(self, focused);
         self.sync_xwayland_selections_on_focus_change(focused);
+        self.sync_shortcuts_inhibit_on_focus(seat, focused);
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -120,6 +127,20 @@ impl TabletSeatHandler for KylverState {
             self.sync_image_copy_cursors();
             self.needs_redraw = true;
         }
+    }
+}
+
+impl KeyboardShortcutsInhibitHandler for KylverState {
+    fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut KeyboardShortcutsInhibitState {
+        &mut self.keyboard_shortcuts_inhibit_state
+    }
+
+    fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        self.on_new_shortcuts_inhibitor(inhibitor);
+    }
+
+    fn inhibitor_destroyed(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        self.on_shortcuts_inhibitor_destroyed(inhibitor);
     }
 }
 
@@ -358,6 +379,7 @@ delegate_relative_pointer!(KylverState);
 delegate_pointer_constraints!(KylverState);
 delegate_pointer_gestures!(KylverState);
 delegate_idle_inhibit!(KylverState);
+delegate_keyboard_shortcuts_inhibit!(KylverState);
 delegate_presentation!(KylverState);
 delegate_content_type!(KylverState);
 delegate_xwayland_shell!(KylverState);

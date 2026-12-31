@@ -578,6 +578,7 @@ impl KylverState {
         reason: &str,
     ) -> Option<ToplevelSurface> {
         self.prune_touch_points_for_surface(wl_id);
+        self.on_shortcuts_inhibit_surface_gone(wl_id);
         let id = self.surface_to_window.get(wl_id).copied()?;
         if self.pointer.current_focus().is_some_and(|focus| {
             focus

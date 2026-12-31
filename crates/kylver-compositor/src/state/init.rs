@@ -47,6 +47,7 @@ use smithay::{
         foreign_toplevel_list::ForeignToplevelListState,
         fractional_scale::FractionalScaleManagerState,
         idle_inhibit::IdleInhibitManagerState,
+        keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
         pointer_gestures::PointerGesturesState,
@@ -171,6 +172,7 @@ state_parts! {
         pointer_gestures_state: PointerGesturesState,
         tablet_manager_state: TabletManagerState,
         idle_inhibit_state: IdleInhibitManagerState,
+        keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
         presentation_state: PresentationState,
         tearing_control_state: TearingControlState,
         content_type_state: ContentTypeState,
@@ -190,6 +192,7 @@ state_parts! {
         input_store: InputConfigStore,
         input_watcher: Option<ThemeWatcher>,
         last_applied_cursor: (String, u32),
+        release_chord: super::input_inhibit::ConfiguredReleaseChord,
     }
     bundle session: SessionBundle {
         display_handle: DisplayHandle,
@@ -268,7 +271,7 @@ state_parts! {
         last_night_light_snapshot_push, headless_mode, suppress_activation_env, default_top_inset,
         modifiers, nested_alt_mod, keyboard_locks, pending_led_state, active_key_repeat,
         suppressed_keys, suppressed_pointer_buttons, suppressed_tablet_buttons,
-        suppressed_tablet_tip,
+        suppressed_tablet_tip, shortcuts_inhibit,
         modal_windows, headless_modal_parents, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
         pending_resize_anchors, focus_epoch, last_visual_bell, last_audible_bell, system_bell_count, system_bell_sound_count, pending_bell_event,
@@ -457,6 +460,9 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
         pointer_gestures_state: PointerGesturesState::new::<KylverState>(display_handle),
         tablet_manager_state: TabletManagerState::new::<KylverState>(display_handle),
         idle_inhibit_state: IdleInhibitManagerState::new::<KylverState>(display_handle),
+        keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState::new::<KylverState>(
+            display_handle,
+        ),
         presentation_state: PresentationState::new::<KylverState>(
             display_handle,
             CLOCK_MONOTONIC_ID,
@@ -549,6 +555,9 @@ fn init_seat_bundle(display_handle: &DisplayHandle) -> anyhow::Result<SeatBundle
         input_store,
         input_watcher,
         last_applied_cursor: initial_cursor,
+        release_chord: super::input_inhibit::ConfiguredReleaseChord::from_config(
+            &initial_input_cfg.shortcuts.release_chord,
+        ),
     })
 }
 

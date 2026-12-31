@@ -277,6 +277,18 @@ impl KeyboardTarget<KylverState> for FocusTarget {
 
     fn leave(&self, seat: &Seat<KylverState>, data: &mut KylverState, serial: Serial) {
         data.ime.client_keys.reset(&[]);
+        // Smithay skips SeatHandler::focus_changed(seat, None) when clearing keyboard focus.
+        match self {
+            Self::Wayland(s) => data.on_shortcuts_inhibit_surface_leave(seat, s),
+            Self::X11(x) => {
+                if let Some(s) = x.wl_surface() {
+                    data.on_shortcuts_inhibit_surface_leave(seat, &s);
+                }
+            }
+            Self::ShellPanel(_) | Self::LayerSurface(_) | Self::LockSurface(_) => {
+                data.sync_shortcuts_inhibit_on_focus(seat, None);
+            }
+        }
         match self {
             Self::Wayland(s) | Self::ShellPanel(s) | Self::LayerSurface(s) => {
                 KeyboardTarget::leave(s, seat, data, serial);
