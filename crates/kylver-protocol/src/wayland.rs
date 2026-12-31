@@ -62,7 +62,8 @@ pub mod client {
     }
 
     pub use self::portal_bridge_bindings::{
-        kylver_portal_bridge_manager_v1, kylver_portal_inhibit_v1, kylver_portal_session_monitor_v1,
+        kylver_portal_bridge_manager_v1, kylver_portal_inhibit_v1,
+        kylver_portal_session_monitor_v1, kylver_portal_wallpaper_request_v1,
     };
 }
 
@@ -106,7 +107,8 @@ pub mod server {
     }
 
     pub use self::portal_bridge_bindings::{
-        kylver_portal_bridge_manager_v1, kylver_portal_inhibit_v1, kylver_portal_session_monitor_v1,
+        kylver_portal_bridge_manager_v1, kylver_portal_inhibit_v1,
+        kylver_portal_session_monitor_v1, kylver_portal_wallpaper_request_v1,
     };
 }
 
@@ -922,19 +924,24 @@ mod tests {
     #[test]
     fn client_portal_bridge_bindings_match_expected_schema() {
         use super::client::kylver_portal_bridge_manager_v1::{
-            Error as BridgeError, InhibitFlag, KylverPortalBridgeManagerV1,
+            Error as BridgeError, InhibitFlag, KylverPortalBridgeManagerV1, WallpaperTarget,
         };
         use super::client::kylver_portal_inhibit_v1::KylverPortalInhibitV1;
         use super::client::kylver_portal_session_monitor_v1::{
             KylverPortalSessionMonitorV1, SessionState,
         };
+        use super::client::kylver_portal_wallpaper_request_v1::{
+            ErrorCode as WallpaperErrorCode, KylverPortalWallpaperRequestV1,
+        };
         use wayland_client::Proxy;
 
         let manager = KylverPortalBridgeManagerV1::interface();
-        assert_eq!(manager.version, 1);
+        assert_eq!(manager.version, 2);
         assert_eq!(manager.requests[0].name, "create_inhibit_handle");
         assert_eq!(manager.requests[1].name, "create_session_monitor");
         assert_eq!(manager.requests[2].name, "destroy");
+        assert_eq!(manager.requests[3].name, "set_wallpaper");
+        assert_eq!(manager.requests[3].since, 2);
 
         let inhibit = KylverPortalInhibitV1::interface();
         assert_eq!(inhibit.version, 1);
@@ -947,12 +954,27 @@ mod tests {
         assert_eq!(monitor.requests[0].name, "query_end_response");
         assert_eq!(monitor.requests[1].name, "destroy");
 
+        let wallpaper = KylverPortalWallpaperRequestV1::interface();
+        assert_eq!(wallpaper.version, 1);
+        assert_eq!(wallpaper.events[0].name, "done");
+        assert_eq!(wallpaper.events[1].name, "failed");
+        assert_eq!(wallpaper.requests[0].name, "destroy");
+
         assert_eq!(InhibitFlag::Logout as u32, 1);
         assert_eq!(InhibitFlag::UserSwitch as u32, 2);
         assert_eq!(InhibitFlag::Suspend as u32, 4);
         assert_eq!(InhibitFlag::Idle as u32, 8);
         assert_eq!(BridgeError::InvalidFlags as u32, 0);
         assert_eq!(BridgeError::LimitExceeded as u32, 1);
+        assert_eq!(WallpaperTarget::Background as u32, 1);
+        assert_eq!(WallpaperTarget::Lockscreen as u32, 2);
+        assert_eq!(WallpaperTarget::Both as u32, 3);
+        assert_eq!(WallpaperErrorCode::InvalidTarget as u32, 0);
+        assert_eq!(WallpaperErrorCode::InvalidPath as u32, 1);
+        assert_eq!(WallpaperErrorCode::UnsupportedFormat as u32, 2);
+        assert_eq!(WallpaperErrorCode::FileTooLarge as u32, 3);
+        assert_eq!(WallpaperErrorCode::ApplyFailed as u32, 4);
+        assert_eq!(WallpaperErrorCode::LimitExceeded as u32, 5);
         assert_eq!(SessionState::Running as u32, 1);
         assert_eq!(SessionState::QueryEnd as u32, 2);
         assert_eq!(SessionState::Ending as u32, 3);
@@ -962,26 +984,37 @@ mod tests {
     #[test]
     fn server_portal_bridge_bindings_match_expected_schema() {
         use super::server::kylver_portal_bridge_manager_v1::{
-            InhibitFlag, KylverPortalBridgeManagerV1, Request as ManagerRequest,
+            InhibitFlag, KylverPortalBridgeManagerV1, Request as ManagerRequest, WallpaperTarget,
         };
         use super::server::kylver_portal_inhibit_v1::KylverPortalInhibitV1;
         use super::server::kylver_portal_session_monitor_v1::{
             KylverPortalSessionMonitorV1, SessionState,
         };
+        use super::server::kylver_portal_wallpaper_request_v1::{
+            ErrorCode as WallpaperErrorCode, KylverPortalWallpaperRequestV1,
+        };
         use wayland_server::Resource;
 
         let manager = KylverPortalBridgeManagerV1::interface();
-        assert_eq!(manager.version, 1);
+        assert_eq!(manager.version, 2);
         assert_eq!(manager.requests[0].name, "create_inhibit_handle");
         assert_eq!(manager.requests[1].name, "create_session_monitor");
         assert_eq!(manager.requests[2].name, "destroy");
+        assert_eq!(manager.requests[3].name, "set_wallpaper");
+        assert_eq!(manager.requests[3].since, 2);
 
         assert_eq!(KylverPortalInhibitV1::interface().version, 1);
         assert_eq!(KylverPortalSessionMonitorV1::interface().version, 1);
+        assert_eq!(KylverPortalWallpaperRequestV1::interface().version, 1);
         assert_eq!(InhibitFlag::Logout as u32, 1);
         assert_eq!(InhibitFlag::UserSwitch as u32, 2);
         assert_eq!(InhibitFlag::Suspend as u32, 4);
         assert_eq!(InhibitFlag::Idle as u32, 8);
+        assert_eq!(WallpaperTarget::Background as u32, 1);
+        assert_eq!(WallpaperTarget::Lockscreen as u32, 2);
+        assert_eq!(WallpaperTarget::Both as u32, 3);
+        assert_eq!(WallpaperErrorCode::InvalidTarget as u32, 0);
+        assert_eq!(WallpaperErrorCode::LimitExceeded as u32, 5);
         assert_eq!(SessionState::Running as u32, 1);
         assert_eq!(SessionState::QueryEnd as u32, 2);
         assert_eq!(SessionState::Ending as u32, 3);
@@ -997,6 +1030,14 @@ mod tests {
             }
             ManagerRequest::CreateSessionMonitor { id } => {
                 let _ = id;
+            }
+            ManagerRequest::SetWallpaper {
+                id,
+                app_id,
+                path,
+                target,
+            } => {
+                let _ = (id, app_id, path, target);
             }
             ManagerRequest::Destroy => {}
         };

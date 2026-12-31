@@ -211,6 +211,11 @@ fn apply_wallpaper_fallback(
     }) {
         wallpaper_config.span = None;
     }
+    if wallpaper_config.lockscreen.as_ref().is_some_and(|lock| {
+        !lock.path.trim().is_empty() && !is_readable_wallpaper_file(Path::new(&lock.path))
+    }) {
+        wallpaper_config.lockscreen = None;
+    }
     wallpaper_config.outputs.retain(|entry| {
         entry.path.trim().is_empty() || is_readable_wallpaper_file(Path::new(&entry.path))
     });

@@ -38,17 +38,27 @@ export type PortalCandidateItem = {
 	icon_path: string?,
 }
 
+export type WallpaperPreviewItem = {
+	target: "background" | "lockscreen" | "both",
+	filename: string,
+	preview_path: string?,
+	width: number,
+	height: number,
+}
+
 export type PortalPickerState = {
 	opened: boolean,
 	resolved: boolean,
 	request_id: string,
 	app_id: string,
+	mode: "screen-cast" | "wallpaper-preview",
 	allow_monitors: boolean,
 	allow_windows: boolean,
 	multiple: boolean,
 	allow_persist: boolean,
 	cursor_mode: number,
 	candidates: { PortalCandidateItem },
+	wallpaper: WallpaperPreviewItem?,
 	active_tab: "monitor" | "window",
 	focused_index: number,
 	selected_ids: { string },
@@ -205,6 +215,41 @@ local function fetch_active_request(): any
 	return nil
 end
 
+local function parse_wallpaper_preview(raw: any): WallpaperPreviewItem?
+	if type(raw) ~= "table" then
+		return nil
+	end
+	local raw_target = if type(raw.target) == "string" then string.lower(trim(raw.target)) else "both"
+	local target: "background" | "lockscreen" | "both" = if raw_target == "background"
+		then "background"
+		elseif raw_target == "lockscreen" then "lockscreen"
+		else "both"
+	local filename = if type(raw.filename) == "string" and trim(raw.filename) ~= ""
+		then trim(raw.filename)
+		else "Selected image"
+	local preview_path = if type(raw.preview_path) == "string" and trim(raw.preview_path) ~= ""
+		then trim(raw.preview_path)
+		else nil
+	local width = if type(raw.width) == "number" and raw.width > 0 then math.floor(raw.width) else 0
+	local height = if type(raw.height) == "number" and raw.height > 0 then math.floor(raw.height) else 0
+	return {
+		target = target,
+		filename = filename,
+		preview_path = preview_path,
+		width = width,
+		height = height,
+	}
+end
+
+local function wallpaper_target_label(target: "background" | "lockscreen" | "both"): string
+	if target == "background" then
+		return "Desktop background"
+	elseif target == "lockscreen" then
+		return "Lock screen"
+	end
+	return "Desktop & lock screen"
+end
+
 local function apply_request(state: PortalPickerState, req: any)
 	local req_id = if type(req.request_id) == "string" then trim(req.request_id) else ""
 	local is_new = req_id ~= state.request_id
@@ -212,6 +257,31 @@ local function apply_request(state: PortalPickerState, req: any)
 	state.request_id = req_id
 	state.resolved = false
 	state.app_id = if type(req.app_id) == "string" then trim(req.app_id) else ""
+	local wallpaper = parse_wallpaper_preview(req.wallpaper)
+	local is_wallpaper = req.mode == "wallpaper-preview" or wallpaper ~= nil
+	if is_wallpaper then
+		state.mode = "wallpaper-preview"
+		state.wallpaper = wallpaper
+			or {
+				target = "both",
+				filename = "Selected image",
+				preview_path = nil,
+				width = 0,
+				height = 0,
+			}
+		state.allow_monitors = false
+		state.allow_windows = false
+		state.multiple = false
+		state.allow_persist = false
+		state.candidates = {}
+		state.selected_ids = { "wallpaper" }
+		state.persist = false
+		state.focused_index = 0
+		return
+	end
+
+	state.mode = "screen-cast"
+	state.wallpaper = nil
 	state.allow_monitors = if type(req.allow_monitors) == "boolean" then req.allow_monitors else true
 	state.allow_windows = if type(req.allow_windows) == "boolean" then req.allow_windows else true
 	if not state.allow_monitors and not state.allow_windows then
@@ -356,12 +426,14 @@ function M.init(_ctx: any): PortalPickerState
 		resolved = false,
 		request_id = "",
 		app_id = "",
+		mode = "screen-cast",
 		allow_monitors = true,
 		allow_windows = true,
 		multiple = false,
 		allow_persist = false,
 		cursor_mode = 1,
 		candidates = {},
+		wallpaper = nil,
 		active_tab = "monitor",
 		focused_index = 0,
 		selected_ids = {},
@@ -481,6 +553,8 @@ function M.on_key(state: PortalPickerState, ev: any): (boolean, string?)
 	elseif key == "Enter" or key == "Return" or key == "KP_Enter" then
 		confirm_and_close(state)
 		return true, nil
+	elseif state.mode == "wallpaper-preview" then
+		return false, nil
 	elseif key == "Tab" or key == "ISO_Left_Tab" then
 		toggle_tab(state)
 	elseif not delta and not space then
@@ -504,8 +578,20 @@ end
 
 function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 	if action_id == "cancel" then
+		if type(payload) == "table" and type(payload.request_id) == "string" and payload.request_id ~= state.request_id then
+			return
+		end
 		cancel_and_close(state, "escape")
 	elseif action_id == "confirm" then
+		confirm_and_close(state)
+	elseif action_id == "confirm_wallpaper" then
+		if state.mode ~= "wallpaper-preview" or state.request_id == "" then
+			return
+		end
+		if type(payload) == "table" and payload.request_id ~= state.request_id then
+			return
+		end
+		state.selected_ids = { "wallpaper" }
 		confirm_and_close(state)
 	elseif action_id == "switch_tab" then
 		local val: string? = nil
@@ -1193,8 +1279,317 @@ local function render_footer_summary(state: PortalPickerState, stacked: boolean,
 	})
 end
 
+local function render_wallpaper_preview_modal(state: PortalPickerState, ctx: any): ViewNode
+	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
+	local radius = math.min(math.max(0, corner_radius), 12)
+	local card_radius = math.min(radius, 8)
+	local thumb_radius = math.max(0, card_radius - 2)
+	local is_light = ctx.is_light == true
+
+	local border_w: number = if type(ctx.card_border_width) == "number" and ctx.card_border_width >= 0
+		then math.ceil(ctx.card_border_width)
+		else 1
+	local outer_w = math.floor(math.min(560, math.max(320, ctx.monitor_width or 1920) * 0.90))
+	local outer_h = math.floor(math.max(240, ctx.monitor_height or 1080) * 0.82)
+	local width = math.max(160, outer_w - 2 * border_w)
+	local inner_radius = math.max(0, radius - border_w)
+	local content_width = math.max(160, width - 2 * BODY_PAD_H)
+	local scale = math.max(1, ctx.font_scale or 1)
+	local chrome_bg = if is_light then "surface.opaque" else "surface.deep"
+	local body_bg = if is_light then "surface.raised" else "surface.base"
+
+	local wp: WallpaperPreviewItem = state.wallpaper
+		or {
+			target = "both",
+			filename = "Selected image",
+			preview_path = nil,
+			width = 0,
+			height = 0,
+		}
+	local requester_id = if state.app_id ~= "" then state.app_id else "Unknown application"
+	local target_label = wallpaper_target_label(wp.target)
+	local target_icon = if wp.target == "lockscreen" then "lock" else "monitor"
+	local header_h = math.max(40, math.ceil(22 * scale) + 2 * CHROME_PAD_V)
+	local requester_h = estimate_requester_height(requester_id, content_width, scale)
+	local stack_footer = width < 420 * scale
+	local footer_h = if stack_footer
+		then math.max(84, 32 + math.ceil(20 * scale) + 10 + 2 * CHROME_PAD_V)
+		else math.max(48, 32 + 2 * CHROME_PAD_V)
+	local meta_h = math.max(36, math.ceil(36 * scale))
+	local fixed = header_h + 1 + 2 * BODY_PAD_V + requester_h + SECTION_GAP + meta_h + SECTION_GAP + 1 + footer_h
+	local preview_height = math.clamp(outer_h - fixed, 120, 260)
+	local dims_label = if wp.width > 0 and wp.height > 0
+		then (tostring(wp.width) .. "×" .. tostring(wp.height))
+		else ""
+
+	local header = ui.row({
+		key = "portal-header",
+		width = width,
+		padding = { v = CHROME_PAD_V, h = CHROME_PAD_H },
+		gap = 10,
+		align = "center",
+		bg = chrome_bg,
+		corners = { tl = inner_radius, tr = inner_radius, br = 0, bl = 0 },
+	}, {
+		ui.icon({
+			key = "portal-header-icon",
+			name = "image",
+			size = 18,
+			color = "text.accent",
+		}),
+		ui.text("Set wallpaper", {
+			key = "portal-title",
+			color = "text.strong",
+			font_size = 16,
+			font_weight = "bold",
+			flex = 1,
+			min_width = 0,
+			wrap = true,
+		}),
+	})
+
+	local requester_block = ui.col({
+		key = "portal-requester",
+		width = content_width,
+		gap = 2,
+	}, {
+		ui.text("Requested by", {
+			key = "portal-requester-label",
+			color = "text.muted",
+			font_size = 12,
+			font_weight = "normal",
+		}),
+		ui.text(requester_id, {
+			key = "portal-requester-id",
+			color = "text.strong",
+			font_size = 13,
+			font_weight = "semibold",
+			width = content_width,
+			min_width = 0,
+			wrap = true,
+		}),
+	})
+
+	local preview_frame: ViewNode
+	if wp.preview_path ~= nil and wp.preview_path ~= "" then
+		local inner_img_w = math.max(80, content_width - 2 * CARD_PAD)
+		local inner_img_h = math.max(80, preview_height - 2 * CARD_PAD)
+		preview_frame = ui.box({
+			key = "portal-wallpaper-preview-frame",
+			width = content_width,
+			height = preview_height,
+			padding = CARD_PAD,
+			radius = card_radius,
+			bg = chrome_bg,
+			border_color = "border.subtle",
+			border_width = 1,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.image({
+				key = "portal-wallpaper-preview-img",
+				source = wp.preview_path,
+				width = inner_img_w,
+				height = inner_img_h,
+				fit = "contain",
+				radius = thumb_radius,
+				placeholder_bg = chrome_bg,
+			}),
+		})
+	else
+		preview_frame = ui.col({
+			key = "portal-wallpaper-preview-fallback",
+			width = content_width,
+			height = math.min(180, preview_height),
+			padding = 12,
+			gap = 8,
+			radius = card_radius,
+			bg = chrome_bg,
+			border_color = "border.subtle",
+			border_width = 1,
+			align = "center",
+			justify = "center",
+		}, {
+			ui.icon({
+				key = "portal-wallpaper-preview-icon",
+				name = "image",
+				size = 28,
+				color = "text.muted",
+			}),
+			ui.text(wp.filename, {
+				key = "portal-wallpaper-preview-name",
+				color = "text.strong",
+				font_size = 13,
+				font_weight = "semibold",
+				align = "center",
+				width = math.max(24, content_width - 24),
+				ellipsize = true,
+			}),
+		})
+	end
+
+	local file_meta_children: { ViewNode } = {
+		ui.text(wp.filename, {
+			key = "portal-wallpaper-filename",
+			color = "text.strong",
+			font_size = 12,
+			font_weight = "semibold",
+			flex = 1,
+			min_width = 0,
+			ellipsize = true,
+		}),
+	}
+	if dims_label ~= "" then
+		table.insert(
+			file_meta_children,
+			ui.text(dims_label, {
+				key = "portal-wallpaper-dims",
+				color = "text.base",
+				font_size = 12,
+			})
+		)
+	end
+
+	local meta_block = ui.col({
+		key = "portal-wallpaper-meta",
+		width = content_width,
+		gap = 4,
+	}, {
+		ui.row({
+			key = "portal-wallpaper-file-row",
+			width = content_width,
+			align = "center",
+			justify = "space-between",
+			gap = 8,
+		}, file_meta_children),
+		ui.row({
+			key = "portal-wallpaper-target-row",
+			width = content_width,
+			align = "center",
+			gap = 6,
+		}, {
+			ui.icon({
+				key = "portal-wallpaper-target-icon",
+				name = target_icon,
+				size = 14,
+				color = "text.accent",
+			}),
+			ui.text(target_label, {
+				key = "portal-wallpaper-target-label",
+				color = "text.base",
+				font_size = 12,
+				flex = 1,
+				min_width = 0,
+				ellipsize = true,
+			}),
+		}),
+	})
+
+	local body = ui.col({
+		key = "portal-body",
+		width = width,
+		padding = { v = BODY_PAD_V, h = BODY_PAD_H },
+		gap = SECTION_GAP,
+		bg = body_bg,
+	}, {
+		requester_block,
+		preview_frame,
+		meta_block,
+	})
+
+	local footer_summary = ui.row({
+		key = "portal-footer-summary",
+		width = if stack_footer then content_width else nil,
+		flex = if stack_footer then nil else 1,
+		min_width = 0,
+		align = "center",
+		gap = 8,
+		a11y_label = "Apply to " .. target_label,
+	}, {
+		ui.icon({
+			key = "portal-footer-icon",
+			name = target_icon,
+			size = 15,
+			color = "text.base",
+		}),
+		ui.text("Apply to: " .. target_label, {
+			key = "portal-footer-summary-text",
+			color = "text.base",
+			font_size = 12,
+			flex = 1,
+			min_width = 0,
+			ellipsize = true,
+		}),
+	})
+
+	local footer_actions = ui.row({
+		key = "portal-footer-actions",
+		width = if stack_footer then content_width else nil,
+		align = "center",
+		justify = if stack_footer then "end" else nil,
+		gap = 8,
+	}, {
+		ui.button({
+			key = "portal-cancel-btn",
+			label = "Cancel",
+			variant = "default",
+			bg = body_bg,
+			color = "text.strong",
+			border_width = 1,
+			border_color = "text.muted",
+			hover_bg = "hover",
+			padding = { v = 6, h = 14 },
+			font_size = 12,
+			on_press = ui.action("cancel", { request_id = state.request_id }),
+		}),
+		ui.button({
+			key = "portal-apply-btn",
+			label = "Apply",
+			variant = "default",
+			bg = "surface.accent",
+			color = "text.inverse",
+			border_width = 1,
+			border_color = "surface.accent",
+			padding = { v = 6, h = 16 },
+			font_size = 12,
+			on_press = ui.action("confirm_wallpaper", { request_id = state.request_id }),
+		}),
+	})
+
+	local footer_props: ContainerProps = {
+		key = "portal-footer",
+		width = width,
+		padding = { v = CHROME_PAD_V, h = CHROME_PAD_H },
+		align = if stack_footer then "start" else "center",
+		justify = if stack_footer then nil else "space-between",
+		gap = if stack_footer then 10 else 12,
+		bg = chrome_bg,
+		corners = { tl = 0, tr = 0, br = inner_radius, bl = inner_radius },
+	}
+	local footer_children: { ViewNode } = { footer_summary, footer_actions }
+	local footer = if stack_footer
+		then ui.col(footer_props, footer_children)
+		else ui.row(footer_props, footer_children)
+
+	return ui.col({
+		key = "kylver-portal-picker-modal",
+		width = outer_w,
+		padding = border_w,
+		gap = 0,
+	}, {
+		header,
+		ui.separator({ key = "portal-header-sep", width = width }),
+		body,
+		ui.separator({ key = "portal-footer-sep", width = width }),
+		footer,
+	})
+end
+
 function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
+	if state.mode == "wallpaper-preview" then
+		return render_wallpaper_preview_modal(state, ctx)
+	end
 	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local card_radius = math.min(radius, 8)

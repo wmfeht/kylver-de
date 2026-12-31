@@ -284,6 +284,9 @@ pub(super) fn rewrite_wallpaper_selection(
     if let Some(ref mut span) = out.span {
         span.path = rewrite_wallpaper_path(&span.path, path_map);
     }
+    if let Some(ref mut lockscreen) = out.lockscreen {
+        lockscreen.path = rewrite_wallpaper_path(&lockscreen.path, path_map);
+    }
     for output in &mut out.outputs {
         output.path = rewrite_wallpaper_path(&output.path, path_map);
     }

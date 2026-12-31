@@ -11,6 +11,7 @@ pub mod restore_tokens;
 pub mod screencast;
 pub mod screenshot;
 pub mod settings;
+pub mod wallpaper;
 pub mod wayland_capture;
 
 use std::{path::PathBuf, sync::Arc};
@@ -47,6 +48,7 @@ pub use settings::{
     PortalSettingChange, PortalSettingValue, PortalSettings, PortalSettingsBackend,
     PortalSettingsError, SettingsSyncHandle,
 };
+pub use wallpaper::WallpaperBackend;
 
 pub const PORTAL_BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.kylver";
 
@@ -64,12 +66,15 @@ pub const PORTAL_GLOBAL_SHORTCUTS_INTERFACE: &str = "org.freedesktop.impl.portal
 
 pub const PORTAL_INHIBIT_INTERFACE: &str = "org.freedesktop.impl.portal.Inhibit";
 
+pub const PORTAL_WALLPAPER_INTERFACE: &str = "org.freedesktop.impl.portal.Wallpaper";
+
 pub const PORTAL_INTERFACES: &[&str] = &[
     PORTAL_SETTINGS_INTERFACE,
     PORTAL_SCREENCAST_INTERFACE,
     PORTAL_SCREENSHOT_INTERFACE,
     PORTAL_GLOBAL_SHORTCUTS_INTERFACE,
     PORTAL_INHIBIT_INTERFACE,
+    PORTAL_WALLPAPER_INTERFACE,
 ];
 
 pub const PORTAL_CAPTURE_IMAGE_FORMAT: ImageFormat = ImageFormat::Png;
@@ -80,7 +85,7 @@ pub type RequestNameFlagSet = <RequestNameFlags as std::ops::BitOr>::Output;
 #[command(
     name = "kylver-portal",
     version,
-    about = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts, Inhibit)"
+    about = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts, Inhibit, Wallpaper)"
 )]
 pub struct Cli {
     #[arg(long, default_value_t = false)]
@@ -181,7 +186,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         .await
         .context("failed to subscribe to org.freedesktop.DBus.NameLost")?;
 
-    // Register all five XDG Desktop Portal backend interfaces at /org/freedesktop/portal/desktop
+    // Register all six XDG Desktop Portal backend interfaces at /org/freedesktop/portal/desktop
     // BEFORE claiming org.freedesktop.impl.portal.desktop.kylver so early callers never race a
     // missing object or interface.
     let backends = register_backends(&connection).await?;
@@ -223,6 +228,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
 
 // Keep all registrations alive through shutdown, dropping in reverse startup order.
 struct RegisteredBackends {
+    _wallpaper: WallpaperBackend,
     inhibit: InhibitBackend,
     _shortcuts: GlobalShortcutsBackend,
     _screenshot: ScreenshotBackend,
@@ -292,7 +298,20 @@ async fn register_backends(connection: &Connection) -> Result<RegisteredBackends
             format!("failed to register {PORTAL_INHIBIT_INTERFACE} at {PORTAL_OBJECT_PATH}")
         })?;
 
+    let wallpaper_backend = WallpaperBackend::live(
+        connection.clone(),
+        request_registry.clone(),
+        Arc::clone(&wayland),
+    );
+    wallpaper_backend
+        .register(connection)
+        .await
+        .with_context(|| {
+            format!("failed to register {PORTAL_WALLPAPER_INTERFACE} at {PORTAL_OBJECT_PATH}")
+        })?;
+
     Ok(RegisteredBackends {
+        _wallpaper: wallpaper_backend,
         inhibit: inhibit_backend,
         _shortcuts: global_shortcuts_backend,
         _screenshot: screenshot_backend,

@@ -17,7 +17,13 @@ use crate::{
     idle::PortalInhibitorEntry, security_context::can_view_privileged_desktop, state::KylverState,
 };
 
-pub const PORTAL_BRIDGE_VERSION: u32 = 1;
+mod wallpaper;
+pub use wallpaper::{
+    MAX_PORTAL_WALLPAPER_ALLOC_BYTES, MAX_PORTAL_WALLPAPER_DIM, MAX_PORTAL_WALLPAPER_FILE_BYTES,
+    MAX_PORTAL_WALLPAPER_PATH_BYTES, PortalWallpaperTarget,
+};
+
+pub const PORTAL_BRIDGE_VERSION: u32 = 2;
 
 pub const MAX_PORTAL_INHIBIT_HANDLES: usize = 256;
 
@@ -41,6 +47,7 @@ pub struct PortalBridgeState {
     session_state: SessionState,
     screensaver_active: bool,
     monitors: HashMap<ObjectId, PortalSessionMonitorRecord>,
+    lockscreen_wallpaper_override: Option<String>,
 }
 
 impl Default for PortalBridgeState {
@@ -56,7 +63,17 @@ impl PortalBridgeState {
             session_state: SessionState::Running,
             screensaver_active: false,
             monitors: HashMap::new(),
+            lockscreen_wallpaper_override: None,
         }
+    }
+
+    #[must_use]
+    pub fn lockscreen_wallpaper_override(&self) -> Option<&str> {
+        self.lockscreen_wallpaper_override.as_deref()
+    }
+
+    pub(crate) fn set_lockscreen_wallpaper_override(&mut self, path: Option<String>) {
+        self.lockscreen_wallpaper_override = path;
     }
 
     #[must_use]
@@ -325,6 +342,24 @@ impl Dispatch<KylverPortalBridgeManagerV1, ()> for KylverState {
             }
             kylver_portal_bridge_manager_v1::Request::CreateSessionMonitor { id } => {
                 handle_create_session_monitor(state, client, resource, id, data_init);
+            }
+            kylver_portal_bridge_manager_v1::Request::SetWallpaper {
+                id,
+                app_id,
+                path,
+                target,
+            } => {
+                wallpaper::handle_set_wallpaper(
+                    state,
+                    client,
+                    id,
+                    wallpaper::SetWallpaperArgs {
+                        app_id,
+                        path,
+                        target,
+                    },
+                    data_init,
+                );
             }
             kylver_portal_bridge_manager_v1::Request::Destroy => {}
             _ => {}

@@ -531,6 +531,8 @@ pub struct ThemeWallpaperSelection {
     pub cleared: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<WallpaperImage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lockscreen: Option<WallpaperImage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub outputs: Vec<OutputWallpaperEntry>,
 }
@@ -542,6 +544,7 @@ impl ThemeWallpaperSelection {
             && self.path.trim().is_empty()
             && !self.cleared
             && self.span.is_none()
+            && self.lockscreen.is_none()
             && self.outputs.is_empty()
     }
 
@@ -560,6 +563,14 @@ impl ThemeWallpaperSelection {
                 (!p.is_empty()).then_some((p, s.fit))
             })
             .or_else(|| self.default_image())
+    }
+
+    #[must_use]
+    pub fn lockscreen_image(&self) -> Option<(&str, WallpaperFit)> {
+        self.lockscreen.as_ref().and_then(|s| {
+            let p = s.path.trim();
+            (!p.is_empty()).then_some((p, s.fit))
+        })
     }
 
     pub fn set_output(&mut self, selector: MonitorSelector, path: String, fit: WallpaperFit) {
@@ -1127,5 +1138,35 @@ mod tests {
             .expect_err("must refuse overwriting malformed wallpapers.toml");
         assert!(matches!(err, TokenError::InvalidToml(_)));
         assert_eq!(fs::read_to_string(&state_path).expect("read"), broken);
+    }
+
+    #[test]
+    fn theme_wallpaper_selection_persists_lockscreen_override() {
+        let dir = TempDir::new().expect("tempdir");
+        let state_path = dir.path().join("wallpapers.toml");
+        let mut selection = ThemeWallpaperSelection::default();
+        assert!(selection.is_empty());
+        assert_eq!(selection.lockscreen_image(), None);
+
+        selection.lockscreen = Some(WallpaperImage {
+            path: "/wp/lock.png".to_owned(),
+            fit: WallpaperFit::Contain,
+        });
+        assert!(!selection.is_empty());
+        assert_eq!(
+            selection.lockscreen_image(),
+            Some(("/wp/lock.png", WallpaperFit::Contain))
+        );
+
+        let mut state = WallpaperState::default();
+        state.themes.insert("nord".to_owned(), selection);
+        state.save_to_file(&state_path).expect("save");
+        let loaded = WallpaperState::try_load_from_file(&state_path).expect("load");
+        assert_eq!(
+            loaded
+                .get("nord")
+                .and_then(ThemeWallpaperSelection::lockscreen_image),
+            Some(("/wp/lock.png", WallpaperFit::Contain))
+        );
     }
 }

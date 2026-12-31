@@ -19,8 +19,8 @@ use wayland_client::{
 };
 
 use super::{
-    INITIAL_RECONNECT_BACKOFF, MAX_RECONNECT_BACKOFF, PortalWaylandCommand, SharedStatus,
-    WaylandEndpoint, next_reconnect_backoff,
+    INITIAL_RECONNECT_BACKOFF, MAX_RECONNECT_BACKOFF, PortalWallpaperApplyError,
+    PortalWaylandCommand, SharedStatus, WaylandEndpoint, next_reconnect_backoff,
     state::{ConnectionState, DesiredInhibit, DesiredMonitor, DesiredState},
 };
 
@@ -213,6 +213,12 @@ impl Worker {
                 Ok(PortalWaylandCommand::RemoveMonitor { id }) => {
                     self.desired.monitors.remove(&id);
                 }
+                Ok(PortalWaylandCommand::SetWallpaper { reply_tx, .. }) => {
+                    let _ = reply_tx.send(Err(PortalWallpaperApplyError::Unavailable(
+                        "portal Wayland client is not connected to the compositor".to_owned(),
+                    )));
+                }
+                Ok(PortalWaylandCommand::CancelWallpaper { .. }) => {}
                 Ok(PortalWaylandCommand::Shutdown)
                 | Err(mpsc::error::TryRecvError::Disconnected) => {
                     return false;
@@ -261,6 +267,18 @@ impl Worker {
                     self.desired.monitors.remove(&id);
                     dirty |= state.remove_monitor(id);
                 }
+                Ok(PortalWaylandCommand::SetWallpaper {
+                    id,
+                    app_id,
+                    path,
+                    target,
+                    reply_tx,
+                }) => {
+                    dirty |= state.create_wallpaper_request(id, app_id, path, target, reply_tx, qh);
+                }
+                Ok(PortalWaylandCommand::CancelWallpaper { id }) => {
+                    dirty |= state.cancel_wallpaper_request(id);
+                }
                 Ok(PortalWaylandCommand::Shutdown)
                 | Err(mpsc::error::TryRecvError::Disconnected) => {
                     return (false, dirty);
@@ -286,6 +304,7 @@ impl Worker {
         self.status.set_connected(
             &state.globals.available,
             state.globals.bridge_manager.is_some(),
+            state.globals.bridge_manager_version,
         );
         if state.sync_all_desired(&self.desired, &qh) {
             let _ = flush_nonblocking(conn);
@@ -323,11 +342,12 @@ impl Worker {
         if state.manager_removed {
             state.manager_removed = false;
             state.destroy_live_children();
-            self.status.set_has_bridge_manager(false);
+            self.status.set_bridge_manager(false, 0);
         }
         if state.manager_appeared {
             state.manager_appeared = false;
-            self.status.set_has_bridge_manager(true);
+            self.status
+                .set_bridge_manager(true, state.globals.bridge_manager_version);
             if state.sync_all_desired(&self.desired, qh) {
                 let _ = flush_nonblocking(conn);
             }

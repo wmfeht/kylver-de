@@ -6,18 +6,19 @@ use std::{
 };
 
 use kylver_protocol::wayland::client::{
-    kylver_portal_bridge_manager_v1::{InhibitFlag, KylverPortalBridgeManagerV1},
+    kylver_portal_bridge_manager_v1::{InhibitFlag, KylverPortalBridgeManagerV1, WallpaperTarget},
     kylver_portal_inhibit_v1::KylverPortalInhibitV1,
     kylver_portal_session_monitor_v1::{self, KylverPortalSessionMonitorV1},
+    kylver_portal_wallpaper_request_v1::{self, KylverPortalWallpaperRequestV1},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     protocol::wl_registry::{self, WlRegistry},
 };
 
-use super::{PortalSessionMonitorEvent, SharedStatus};
+use super::{PortalSessionMonitorEvent, PortalWallpaperApplyError, SharedStatus};
 
 pub(super) struct DesiredInhibit {
     pub(super) app_id: String,
@@ -38,12 +39,13 @@ pub(super) struct DesiredState {
 #[derive(Default)]
 pub(super) struct PortalWaylandGlobals {
     pub(super) bridge_manager: Option<KylverPortalBridgeManagerV1>,
+    pub(super) bridge_manager_version: u32,
     bridge_manager_global_name: Option<u32>,
     pub(super) available: BTreeMap<String, (u32, u32)>,
 }
 
 impl PortalWaylandGlobals {
-    // Future portal backends (#886, #880, #882, #894) bind sibling globals here
+    // Future portal backends (#880, #882, #894) bind sibling globals here
     // (such as virtual pointer/keyboard managers) on the same shared connection.
     fn bind_global(
         &mut self,
@@ -55,11 +57,13 @@ impl PortalWaylandGlobals {
     ) -> bool {
         self.available.insert(interface.to_owned(), (name, version));
         if interface == "kylver_portal_bridge_manager_v1" && self.bridge_manager.is_none() {
-            self.bridge_manager = Some(registry.bind(name, version.min(1), qh, ()));
+            let bound_version = version.min(2);
+            self.bridge_manager = Some(registry.bind(name, bound_version, qh, ()));
+            self.bridge_manager_version = bound_version;
             self.bridge_manager_global_name = Some(name);
             debug!(
                 global_name = name,
-                version = version.min(1),
+                version = bound_version,
                 "bound kylver_portal_bridge_manager_v1 on shared portal Wayland connection"
             );
             return true;
@@ -74,6 +78,7 @@ impl PortalWaylandGlobals {
             if let Some(manager) = self.bridge_manager.take() {
                 manager.destroy();
             }
+            self.bridge_manager_version = 0;
             self.bridge_manager_global_name = None;
             return true;
         }
@@ -84,9 +89,15 @@ impl PortalWaylandGlobals {
         if let Some(manager) = self.bridge_manager.take() {
             manager.destroy();
         }
+        self.bridge_manager_version = 0;
         self.bridge_manager_global_name = None;
         self.available.clear();
     }
+}
+
+pub(super) struct LiveWallpaperRequest {
+    proxy: KylverPortalWallpaperRequestV1,
+    reply_tx: oneshot::Sender<Result<(), PortalWallpaperApplyError>>,
 }
 
 pub(super) struct ConnectionState {
@@ -94,6 +105,7 @@ pub(super) struct ConnectionState {
     pub(super) live_inhibits: HashMap<u64, KylverPortalInhibitV1>,
     pub(super) live_monitors: HashMap<u64, KylverPortalSessionMonitorV1>,
     pub(super) monitor_senders: HashMap<u64, mpsc::UnboundedSender<PortalSessionMonitorEvent>>,
+    pub(super) live_wallpapers: HashMap<u64, LiveWallpaperRequest>,
     pub(super) status: Arc<SharedStatus>,
     pub(super) manager_appeared: bool,
     pub(super) manager_removed: bool,
@@ -106,6 +118,7 @@ impl ConnectionState {
             live_inhibits: HashMap::new(),
             live_monitors: HashMap::new(),
             monitor_senders: HashMap::new(),
+            live_wallpapers: HashMap::new(),
             status,
             manager_appeared: false,
             manager_removed: false,
@@ -229,12 +242,71 @@ impl ConnectionState {
         false
     }
 
+    pub(super) fn create_wallpaper_request(
+        &mut self,
+        id: u64,
+        app_id: String,
+        path: String,
+        target: u32,
+        reply_tx: oneshot::Sender<Result<(), PortalWallpaperApplyError>>,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        let Some(manager) = self.globals.bridge_manager.clone() else {
+            let _ = reply_tx.send(Err(PortalWallpaperApplyError::Unavailable(
+                "kylver_portal_bridge_manager_v1 global is not available".to_owned(),
+            )));
+            return false;
+        };
+        if self.globals.bridge_manager_version < 2 {
+            let _ = reply_tx.send(Err(PortalWallpaperApplyError::Unavailable(
+                "compositor portal bridge does not support set_wallpaper (requires v2)".to_owned(),
+            )));
+            return false;
+        }
+        let wire_target = match target {
+            1 => WallpaperTarget::Background,
+            2 => WallpaperTarget::Lockscreen,
+            3 => WallpaperTarget::Both,
+            _ => {
+                let _ = reply_tx.send(Err(PortalWallpaperApplyError::Rejected {
+                    code: 0,
+                    message: format!("invalid wallpaper target {target}"),
+                }));
+                return false;
+            }
+        };
+        let proxy = manager.set_wallpaper(app_id, path, wire_target, qh, id);
+        self.live_wallpapers
+            .insert(id, LiveWallpaperRequest { proxy, reply_tx });
+        true
+    }
+
+    pub(super) fn cancel_wallpaper_request(&mut self, id: u64) -> bool {
+        if let Some(entry) = self.live_wallpapers.remove(&id) {
+            entry.proxy.destroy();
+            let _ = entry
+                .reply_tx
+                .send(Err(PortalWallpaperApplyError::Cancelled));
+            return true;
+        }
+        false
+    }
+
     pub(super) fn destroy_live_children(&mut self) {
         for (_, handle) in self.live_inhibits.drain() {
             handle.destroy();
         }
         for (_, monitor) in self.live_monitors.drain() {
             monitor.destroy();
+        }
+        for (_, entry) in self.live_wallpapers.drain() {
+            entry.proxy.destroy();
+            let _ = entry
+                .reply_tx
+                .send(Err(PortalWallpaperApplyError::Unavailable(
+                    "compositor portal bridge disconnected before wallpaper request finished"
+                        .to_owned(),
+                )));
         }
         self.monitor_senders.clear();
     }
@@ -306,6 +378,47 @@ impl Dispatch<KylverPortalSessionMonitorV1, u64> for ConnectionState {
             }
             _ => {}
         }
+    }
+}
+
+impl Dispatch<KylverPortalWallpaperRequestV1, u64> for ConnectionState {
+    fn event(
+        state: &mut Self,
+        proxy: &KylverPortalWallpaperRequestV1,
+        event: kylver_portal_wallpaper_request_v1::Event,
+        request_id: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some(entry) = state.live_wallpapers.remove(request_id) else {
+            proxy.destroy();
+            return;
+        };
+        match event {
+            kylver_portal_wallpaper_request_v1::Event::Done => {
+                let _ = entry.reply_tx.send(Ok(()));
+            }
+            kylver_portal_wallpaper_request_v1::Event::Failed { code, message } => {
+                let raw_code = match code {
+                    WEnum::Value(val) => val as u32,
+                    WEnum::Unknown(raw) => raw,
+                };
+                let _ = entry
+                    .reply_tx
+                    .send(Err(PortalWallpaperApplyError::Rejected {
+                        code: raw_code,
+                        message,
+                    }));
+            }
+            _ => {
+                let _ = entry
+                    .reply_tx
+                    .send(Err(PortalWallpaperApplyError::Unavailable(
+                        "unexpected wallpaper request event".to_owned(),
+                    )));
+            }
+        }
+        entry.proxy.destroy();
     }
 }
 

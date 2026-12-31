@@ -21,6 +21,7 @@ fn sample_request(id: &str, multiple: bool, allow_persist: bool) -> PortalPicker
     PortalPickerRequest {
         request_id: id.to_owned(),
         app_id: "org.mozilla.firefox".to_owned(),
+        mode: PortalPickerMode::ScreenCast,
         allow_monitors: true,
         allow_windows: true,
         multiple,
@@ -31,6 +32,7 @@ fn sample_request(id: &str, multiple: bool, allow_persist: bool) -> PortalPicker
             sample_candidate("eDP-1", PortalSourceKind::Monitor, "eDP-1"),
             sample_candidate("win-42", PortalSourceKind::Window, "Terminal"),
         ],
+        wallpaper: None,
     }
 }
 
@@ -342,11 +344,13 @@ fn enrich_portal_picker_snapshot_prefers_dynamic_window_icon_and_falls_back_to_d
         active: Some(PortalPickerRequest {
             request_id: "req-icons".to_owned(),
             app_id: "org.mozilla.firefox".to_owned(),
+            mode: PortalPickerMode::ScreenCast,
             allow_monitors: true,
             allow_windows: true,
             multiple: false,
             allow_persist: false,
             cursor_mode: 1,
+            wallpaper: None,
             candidates: vec![
                 sample_candidate("mon:DP-1", PortalSourceKind::Monitor, "DP-1"),
                 PortalCandidate {
@@ -412,4 +416,72 @@ fn enrich_portal_picker_snapshot_prefers_dynamic_window_icon_and_falls_back_to_d
         cands[3].icon_path.as_deref(),
         Some("/usr/share/icons/notes.png")
     );
+}
+
+#[test]
+fn wallpaper_preview_payload_validation_and_confirm_cancel_lifecycle() {
+    assert!(
+        parse_wallpaper_preview_payload(
+            "wp-bad-target".to_owned(),
+            "app".to_owned(),
+            "panel".to_owned(),
+            "{}",
+        )
+        .is_err()
+    );
+    assert!(
+        parse_wallpaper_preview_payload(
+            "wp-rel-path".to_owned(),
+            "app".to_owned(),
+            "both".to_owned(),
+            r#"{"preview_path":"relative/preview.png"}"#,
+        )
+        .is_err()
+    );
+    assert!(
+        parse_wallpaper_preview_payload(
+            "wp-ctrl".to_owned(),
+            "app".to_owned(),
+            "both".to_owned(),
+            r#"{"filename":"bad\nname.png"}"#,
+        )
+        .is_err()
+    );
+
+    let req = parse_wallpaper_preview_payload(
+        "wp-ok-1".to_owned(),
+        "org.example.Viewer".to_owned(),
+        "lockscreen".to_owned(),
+        r#"{"filename":"sky.png","preview_path":"/tmp/sky.png","width":1920,"height":1080}"#,
+    )
+    .expect("valid wallpaper preview payload");
+    assert_eq!(req.mode, PortalPickerMode::WallpaperPreview);
+    assert_eq!(
+        req.wallpaper.as_ref().map(|w| w.target.as_str()),
+        Some("lockscreen")
+    );
+
+    let svc = PortalPickerService::offline();
+    let mut rx = svc.enqueue_test_request(req);
+    assert!(!svc.confirm("wp-ok-1", vec![], false));
+    assert!(!svc.confirm("wp-ok-1", vec!["wrong".to_owned()], false));
+    assert!(svc.confirm(
+        "wp-ok-1",
+        vec![WALLPAPER_PREVIEW_CONFIRM_ID.to_owned()],
+        false,
+    ));
+    let reply = rx.try_recv().expect("reply").expect("ok");
+    assert_eq!(reply, (true, r#"["wallpaper"]"#.to_owned(), false));
+    assert_empty(&svc);
+
+    let req2 = parse_wallpaper_preview_payload(
+        "wp-cancel-1".to_owned(),
+        "org.example.Viewer".to_owned(),
+        "background".to_owned(),
+        "{}",
+    )
+    .expect("valid cancel payload");
+    let mut rx2 = svc.enqueue_test_request(req2);
+    assert!(svc.cancel("wp-cancel-1"));
+    assert_cancelled(rx2.try_recv().expect("cancel reply").expect("ok"));
 }

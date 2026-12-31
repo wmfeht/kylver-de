@@ -1954,15 +1954,27 @@ export type PortalCandidate = {
 	icon_path: string?,
 }
 
+export type PortalPickerMode = "screen-cast" | "wallpaper-preview"
+
+export type WallpaperPreviewSpec = {
+	target: "background" | "lockscreen" | "both" | string,
+	filename: string,
+	preview_path: string?,
+	width: number,
+	height: number,
+}
+
 export type PortalPickerRequest = {
 	request_id: string,
 	app_id: string,
+	mode: PortalPickerMode?,
 	allow_monitors: boolean,
 	allow_windows: boolean,
 	multiple: boolean,
 	allow_persist: boolean,
 	cursor_mode: number,
 	candidates: { PortalCandidate },
+	wallpaper: WallpaperPreviewSpec?,
 }
 
 export type PortalPickerSnapshot = {

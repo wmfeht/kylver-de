@@ -1,6 +1,6 @@
 [package]
 name = "kylver-portal"
-description = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts, Inhibit)"
+description = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts, Inhibit, Wallpaper)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
