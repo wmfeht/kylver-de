@@ -56,6 +56,7 @@ impl ShellSnapshot {
     fn update_windows(
         &mut self,
         next: KylverCompositorSnapshot,
+        next_windows: Vec<OpenWindowEntry>,
         changed: &mut Vec<ServiceSlice>,
     ) -> bool {
         if self.compositor == next {
@@ -67,12 +68,6 @@ impl ShellSnapshot {
             changed.push(ServiceSlice::Idle);
         }
         let outputs_changed = self.compositor.outputs() != next.outputs();
-        let next_windows: Vec<OpenWindowEntry> = next
-            .visible_windows()
-            .into_iter()
-            .map(OpenWindowEntry::from)
-            .collect();
-
         let windows_changed = if self.launcher.open_windows == next_windows {
             false
         } else {
@@ -83,6 +78,12 @@ impl ShellSnapshot {
         changed.push(ServiceSlice::Compositor);
         if windows_changed {
             changed.push(ServiceSlice::Launcher);
+            if crate::portal_picker::enrich_portal_picker_snapshot_from_launcher(
+                &mut self.portal_picker,
+                &self.launcher,
+            ) {
+                changed.push(ServiceSlice::PortalPicker);
+            }
         }
         outputs_changed
     }
@@ -243,10 +244,22 @@ impl ServiceHub {
         self.inner
             .notifications
             .set_fullscreen_active(fullscreen_active);
+        let current_launcher = Arc::clone(&self.inner.snapshot_arc().launcher);
+        let next_windows: Vec<OpenWindowEntry> = next
+            .visible_windows()
+            .into_iter()
+            .map(|w| {
+                OpenWindowEntry::from_summary_with_fallback(
+                    w,
+                    &current_launcher.apps,
+                    Some(&self.inner.icon_cache),
+                )
+            })
+            .collect();
         let mut outputs_changed = false;
         self.inner.mutate_slices(|snap| {
             let mut changed = Vec::new();
-            outputs_changed = snap.update_windows(next, &mut changed);
+            outputs_changed = snap.update_windows(next, next_windows, &mut changed);
             if replace_changed(&mut snap.capture.status, next_capture) {
                 changed.push(ServiceSlice::Capture);
             }
@@ -318,6 +331,12 @@ impl ServiceHub {
                 });
             };
         }
+        let current_launcher = Arc::clone(&self.inner.snapshot_arc().launcher);
+        let mut enriched_portal_picker = self.inner.portal_picker.snapshot();
+        crate::portal_picker::enrich_portal_picker_snapshot_from_launcher(
+            &mut enriched_portal_picker,
+            &current_launcher,
+        );
         sync_slices! {
             Tray => tray: self.inner.tray.snapshot(),
             Media => media: self.inner.media.snapshot(),
@@ -329,7 +348,7 @@ impl ServiceHub {
             Bluetooth => bluetooth: self.inner.bluetooth.snapshot(),
             Monitors => brightness_by_connector: self.inner.monitors.snapshot(),
             Polkit => polkit: self.inner.polkit.snapshot(),
-            PortalPicker => portal_picker: self.inner.portal_picker.snapshot(),
+            PortalPicker => portal_picker: enriched_portal_picker,
         }
     }
 }

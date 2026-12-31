@@ -47,6 +47,8 @@ pub(super) fn sample_candidates() -> Vec<PortalCandidate> {
             width: 2560,
             height: 1440,
             thumbnail_path: None,
+            icon_name: None,
+            icon_path: None,
         },
         PortalCandidate {
             id: "window:win-7".to_owned(),
@@ -57,6 +59,8 @@ pub(super) fn sample_candidates() -> Vec<PortalCandidate> {
             width: 1280,
             height: 720,
             thumbnail_path: None,
+            icon_name: None,
+            icon_path: None,
         },
     ]
 }

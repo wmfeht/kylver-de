@@ -237,6 +237,7 @@ fn assert_label_badges(engine: &mut SsdEngine, tokens: &SemanticTokens) {
         selected: false,
         hovered: false,
         protected: false,
+        has_external_icon_texture: false,
     };
     let plain_label = engine.compile_window_label(&spec, tokens, 1);
     spec.origin_badge = Some("WS 2 · DP-2".to_owned());
@@ -256,6 +257,7 @@ fn assert_label_badges(engine: &mut SsdEngine, tokens: &SemanticTokens) {
                 selected: false,
                 hovered: false,
                 protected: false,
+                has_external_icon_texture: false,
             },
             tokens,
             1,

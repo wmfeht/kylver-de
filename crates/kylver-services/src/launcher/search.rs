@@ -957,8 +957,8 @@ pub(super) fn window_to_row(win: &OpenWindowEntry, score: i64, disambiguate: boo
         kind: MenuKind::Window,
         badge: AppBadge::None,
         icon: "app-window".to_owned(),
-        app_icon: win.app_id.clone(),
-        icon_path: None,
+        app_icon: win.icon_name.clone().unwrap_or_else(|| win.app_id.clone()),
+        icon_path: win.icon_path.as_deref().map(std::path::PathBuf::from),
         app_id: win.app_id.clone(),
         label: label.clone(),
         original_label: String::new(),
@@ -1094,6 +1094,8 @@ mod tests {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         }];
         let recent = vec![RecentFile {
             path: PathBuf::from("/home/alice/docs/firefox-profile.txt"),
@@ -1344,6 +1346,8 @@ mod tests {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         }];
         let recent = vec![RecentFile {
             path: PathBuf::from("/home/alice/firefox-notes.md"),
@@ -1448,6 +1452,8 @@ mod tests {
                 focused: false,
                 floating: false,
                 fullscreen: false,
+                icon_name: None,
+                icon_path: None,
             },
             OpenWindowEntry {
                 window_id: 104,
@@ -1457,6 +1463,8 @@ mod tests {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                icon_name: None,
+                icon_path: None,
             },
             OpenWindowEntry {
                 window_id: 105,
@@ -1466,6 +1474,8 @@ mod tests {
                 focused: false,
                 floating: false,
                 fullscreen: false,
+                icon_name: None,
+                icon_path: None,
             },
         ];
         let searched = window_rows(&windows, "root", "spotify", true);
@@ -1823,6 +1833,8 @@ mod tests {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         }];
         let win_rows = search_open_window_rows(&windows, "root", "wezterm", true);
         assert_eq!(win_rows.len(), 1);
@@ -1945,5 +1957,93 @@ mod tests {
             })
             .is_none()
         }));
+    }
+
+    #[test]
+    fn window_icon_resolution_prefers_theme_name_then_buffer_path_then_desktop_fallback() {
+        use crate::icon_lookup::XdgIconCache;
+        use crate::launcher::model::resolve_window_icon;
+        use kylver_protocol::ipc::WindowSummary;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let icon_dir = dir.path().join("hicolor/64x64/apps");
+        std::fs::create_dir_all(&icon_dir).expect("mkdir");
+        let themed_png = icon_dir.join("mail-dynamic.png");
+        std::fs::write(&themed_png, b"\x89PNG").expect("write themed icon");
+        let cache = XdgIconCache::with_roots(
+            8,
+            vec![dir.path().to_path_buf()],
+            Some(vec!["hicolor".to_owned()]),
+        );
+
+        let apps = vec![DesktopApp {
+            id: "apps.mail".to_owned(),
+            desktop_id: "org.example.Mail.desktop".to_owned(),
+            name: "Mail".to_owned(),
+            generic_name: String::new(),
+            comment: String::new(),
+            exec: "mail".to_owned(),
+            raw_exec: "mail".to_owned(),
+            desktop_file: PathBuf::from("/usr/share/applications/org.example.Mail.desktop"),
+            icon_name: "mail-desktop".to_owned(),
+            icon_path: Some(PathBuf::from("/usr/share/icons/mail-desktop.png")),
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            startup_wm_class: Some("MailWM".to_owned()),
+            terminal: false,
+            prefers_non_default_gpu: false,
+            badge: AppBadge::None,
+        }];
+
+        // 1. Named dynamic icon resolved via active theme wins over buffer path and .desktop.
+        let named = WindowSummary {
+            id: 1,
+            app_id: "MailWM".to_owned(),
+            icon_name: Some("mail-dynamic".to_owned()),
+            icon_path: Some("/run/user/1000/win-1.png".to_owned()),
+            ..WindowSummary::default()
+        };
+        let resolved_named = resolve_window_icon(&named, &apps, Some(&cache));
+        assert_eq!(resolved_named.icon_name.as_deref(), Some("mail-dynamic"));
+        assert_eq!(
+            resolved_named.icon_path.as_deref(),
+            Some(themed_png.to_string_lossy().as_ref())
+        );
+
+        // 2. Unresolvable icon name falls back to client SHM buffer icon_path.
+        let buffered = WindowSummary {
+            id: 2,
+            app_id: "MailWM".to_owned(),
+            icon_name: Some("nonexistent-icon".to_owned()),
+            icon_path: Some("/run/user/1000/win-2.png".to_owned()),
+            ..WindowSummary::default()
+        };
+        let resolved_buf = resolve_window_icon(&buffered, &apps, Some(&cache));
+        assert_eq!(resolved_buf.icon_name.as_deref(), Some("nonexistent-icon"));
+        assert_eq!(
+            resolved_buf.icon_path.as_deref(),
+            Some("/run/user/1000/win-2.png")
+        );
+
+        // 3. Unset icon (or path traversal attempt) falls back to .desktop icon by startup_wm_class.
+        let traversal = WindowSummary {
+            id: 3,
+            app_id: "MailWM".to_owned(),
+            icon_name: Some("../etc/passwd".to_owned()),
+            icon_path: None,
+            ..WindowSummary::default()
+        };
+        let entry = OpenWindowEntry::from_summary_with_fallback(&traversal, &apps, Some(&cache));
+        assert_eq!(entry.icon_name.as_deref(), Some("mail-desktop"));
+        assert_eq!(
+            entry.icon_path.as_deref(),
+            Some("/usr/share/icons/mail-desktop.png")
+        );
+        let row = window_to_row(&entry, 100, false);
+        assert_eq!(row.app_icon, "mail-desktop");
+        assert_eq!(
+            row.icon_path.as_deref(),
+            Some(std::path::Path::new("/usr/share/icons/mail-desktop.png"))
+        );
     }
 }

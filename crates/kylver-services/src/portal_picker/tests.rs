@@ -12,6 +12,8 @@ fn sample_candidate(id: &str, kind: PortalSourceKind, title: &str) -> PortalCand
         width: 2560,
         height: 1440,
         thumbnail_path: None,
+        icon_name: None,
+        icon_path: None,
     }
 }
 
@@ -272,5 +274,142 @@ fn assert_invalid_payloads() {
             r#"[{"id":"","kind":"monitor","title":"bad"}]"#,
         )
         .is_err()
+    );
+}
+
+#[test]
+fn enrich_portal_picker_snapshot_prefers_dynamic_window_icon_and_falls_back_to_desktop() {
+    let mut app_entry = crate::launcher::DesktopApp {
+        id: "apps.notes".to_owned(),
+        desktop_id: "org.example.Notes.desktop".to_owned(),
+        name: "Notes".to_owned(),
+        generic_name: String::new(),
+        comment: String::new(),
+        exec: "notes".to_owned(),
+        raw_exec: "notes".to_owned(),
+        desktop_file: std::path::PathBuf::from("/usr/share/applications/org.example.Notes.desktop"),
+        icon_name: "notes-desktop".to_owned(),
+        icon_path: Some(std::path::PathBuf::from("/usr/share/icons/notes.png")),
+        categories: Vec::new(),
+        keywords: Vec::new(),
+        startup_wm_class: Some("org.example.Notes".to_owned()),
+        terminal: false,
+        prefers_non_default_gpu: false,
+        badge: crate::launcher::AppBadge::None,
+    };
+    app_entry.id = "org.example.Notes".to_owned();
+    let launcher = crate::launcher::LauncherSnapshot {
+        apps: vec![app_entry],
+        open_windows: vec![
+            crate::launcher::OpenWindowEntry {
+                window_id: 1,
+                app_id: "org.example.Notes".to_owned(),
+                title: "Scratchpad".to_owned(),
+                workspace_id: 1,
+                focused: true,
+                floating: false,
+                fullscreen: false,
+                icon_name: Some("notes-dynamic".to_owned()),
+                icon_path: Some("/run/user/1000/win-1.png".to_owned()),
+            },
+            crate::launcher::OpenWindowEntry {
+                window_id: 2,
+                app_id: "org.example.Notes".to_owned(),
+                title: "Duplicate".to_owned(),
+                workspace_id: 1,
+                focused: false,
+                floating: false,
+                fullscreen: false,
+                icon_name: Some("icon-a".to_owned()),
+                icon_path: Some("/run/user/1000/win-2.png".to_owned()),
+            },
+            crate::launcher::OpenWindowEntry {
+                window_id: 3,
+                app_id: "org.example.Notes".to_owned(),
+                title: "Duplicate".to_owned(),
+                workspace_id: 1,
+                focused: false,
+                floating: false,
+                fullscreen: false,
+                icon_name: Some("icon-b".to_owned()),
+                icon_path: Some("/run/user/1000/win-3.png".to_owned()),
+            },
+        ],
+        ..crate::launcher::LauncherSnapshot::default()
+    };
+
+    let mut snap = PortalPickerSnapshot {
+        active: Some(PortalPickerRequest {
+            request_id: "req-icons".to_owned(),
+            app_id: "org.mozilla.firefox".to_owned(),
+            allow_monitors: true,
+            allow_windows: true,
+            multiple: false,
+            allow_persist: false,
+            cursor_mode: 1,
+            candidates: vec![
+                sample_candidate("mon:DP-1", PortalSourceKind::Monitor, "DP-1"),
+                PortalCandidate {
+                    id: "win:1".to_owned(),
+                    kind: PortalSourceKind::Window,
+                    title: "Scratchpad".to_owned(),
+                    subtitle: "org.example.Notes".to_owned(),
+                    app_id: Some("org.example.Notes".to_owned()),
+                    width: 0,
+                    height: 0,
+                    thumbnail_path: None,
+                    icon_name: None,
+                    icon_path: None,
+                },
+                PortalCandidate {
+                    id: "win:dup".to_owned(),
+                    kind: PortalSourceKind::Window,
+                    title: "Duplicate".to_owned(),
+                    subtitle: "org.example.Notes".to_owned(),
+                    app_id: Some("org.example.Notes".to_owned()),
+                    width: 0,
+                    height: 0,
+                    thumbnail_path: None,
+                    icon_name: None,
+                    icon_path: None,
+                },
+                PortalCandidate {
+                    id: "win:other".to_owned(),
+                    kind: PortalSourceKind::Window,
+                    title: "Unmatched".to_owned(),
+                    subtitle: "org.example.Notes".to_owned(),
+                    app_id: Some("org.example.Notes".to_owned()),
+                    width: 0,
+                    height: 0,
+                    thumbnail_path: None,
+                    icon_name: None,
+                    icon_path: None,
+                },
+            ],
+        }),
+        queue_len: 1,
+    };
+
+    assert!(enrich_portal_picker_snapshot_from_launcher(
+        &mut snap, &launcher
+    ));
+    let cands = &snap.active.expect("active").candidates;
+    assert_eq!(cands[0].icon_name, None);
+    assert_eq!(cands[0].icon_path, None);
+    assert_eq!(cands[1].icon_name.as_deref(), Some("notes-dynamic"));
+    assert_eq!(
+        cands[1].icon_path.as_deref(),
+        Some("/run/user/1000/win-1.png")
+    );
+    // Ambiguous duplicate (app_id, title) with conflicting icons falls back to .desktop icon.
+    assert_eq!(cands[2].icon_name.as_deref(), Some("notes-desktop"));
+    assert_eq!(
+        cands[2].icon_path.as_deref(),
+        Some("/usr/share/icons/notes.png")
+    );
+    assert_eq!(cands[3].icon_name.as_deref(), Some("notes-desktop"));
+    assert_eq!(
+        cands[3].icon_path.as_deref(),
+        Some("/usr/share/icons/notes.png")
     );
 }

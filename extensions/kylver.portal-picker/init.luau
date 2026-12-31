@@ -34,6 +34,8 @@ export type PortalCandidateItem = {
 	width: number,
 	height: number,
 	thumbnail_path: string?,
+	icon_name: string?,
+	icon_path: string?,
 }
 
 export type PortalPickerState = {
@@ -78,6 +80,12 @@ local function parse_candidates(raw: { PortalCandidate }?): { PortalCandidateIte
 			local app_id = if type(item.app_id) == "string" and trim(item.app_id) ~= ""
 				then trim(item.app_id)
 				else nil
+			local icon_name = if type(item.icon_name) == "string" and trim(item.icon_name) ~= ""
+				then trim(item.icon_name)
+				else nil
+			local icon_path = if type(item.icon_path) == "string" and trim(item.icon_path) ~= ""
+				then trim(item.icon_path)
+				else nil
 			table.insert(out, {
 				id = item.id,
 				kind = kind,
@@ -87,6 +95,8 @@ local function parse_candidates(raw: { PortalCandidate }?): { PortalCandidateIte
 				width = if type(item.width) == "number" and item.width > 0 then math.floor(item.width) else 0,
 				height = if type(item.height) == "number" and item.height > 0 then math.floor(item.height) else 0,
 				thumbnail_path = thumb,
+				icon_name = icon_name,
+				icon_path = icon_path,
 			})
 		end
 	end
@@ -706,13 +716,23 @@ local function render_selection_row(
 		wrap = is_monitor,
 		ellipsize = not is_monitor,
 	}
-	local row_children: { ViewNode } = {
-		ui.icon({
+	local icon_node: ViewNode = if not is_monitor and cand.icon_path ~= nil and cand.icon_path ~= ""
+		then ui.image({
+			key = "portal-selection-icon:" .. cand.id,
+			source = cand.icon_path,
+			width = SUMMARY_ICON_SIZE,
+			height = SUMMARY_ICON_SIZE,
+			fit = "contain",
+			placeholder_bg = "transparent",
+		})
+		else ui.icon({
 			key = "portal-selection-icon:" .. cand.id,
 			glyph = if is_monitor then "󰍹" else "󰖯",
 			size = SUMMARY_ICON_SIZE,
 			color = if is_monitor then "accent" else "text.muted",
-		}),
+		})
+	local row_children: { ViewNode } = {
+		icon_node,
 		ui.text(cand.title, name_props),
 	}
 	if is_monitor and cand.width > 0 and cand.height > 0 then
@@ -973,14 +993,35 @@ local function render_candidate_card(
 	local body: ViewNode
 	if has_thumb and cand.thumbnail_path ~= nil then
 		local thumb_w = math.max(24, inner_w - 2 * CARD_PAD)
+		local title_node = ui.text(primary_lbl, {
+			key = "portal-card-title:" .. cand.id,
+			color = "text.strong",
+			font_size = 12,
+			font_weight = "semibold",
+			flex = if cand.kind == "window" and cand.icon_path ~= nil then 1 else nil,
+			min_width = if cand.kind == "window" and cand.icon_path ~= nil then 0 else nil,
+			ellipsize = true,
+		})
+		local title_row: ViewNode = if cand.kind == "window" and cand.icon_path ~= nil and cand.icon_path ~= ""
+			then ui.row({
+				key = "portal-card-title-row:" .. cand.id,
+				width = thumb_w,
+				gap = 6,
+				align = "center",
+			}, {
+				ui.image({
+					key = "portal-card-icon:" .. cand.id,
+					source = cand.icon_path,
+					width = 16,
+					height = 16,
+					fit = "contain",
+					placeholder_bg = "transparent",
+				}),
+				title_node,
+			})
+			else title_node
 		local meta_children: { ViewNode } = {
-			ui.text(primary_lbl, {
-				key = "portal-card-title:" .. cand.id,
-				color = "text.strong",
-				font_size = 12,
-				font_weight = "semibold",
-				ellipsize = true,
-			}),
+			title_row,
 		}
 		if secondary_lbl ~= nil and secondary_lbl ~= "" then
 			table.insert(
@@ -1015,13 +1056,24 @@ local function render_candidate_card(
 			}, meta_children),
 		})
 	else
-		local center_children: { ViewNode } = {
-			ui.icon({
+		local fallback_icon: ViewNode = if cand.kind == "window" and cand.icon_path ~= nil and cand.icon_path ~= ""
+			then ui.image({
+				key = "portal-thumb-icon:" .. cand.id,
+				source = cand.icon_path,
+				width = 28,
+				height = 28,
+				fit = "contain",
+				radius = thumb_radius,
+				placeholder_bg = "transparent",
+			})
+			else ui.icon({
 				key = "portal-thumb-icon:" .. cand.id,
 				name = icon_name,
 				size = 28,
 				color = icon_color,
-			}),
+			})
+		local center_children: { ViewNode } = {
+			fallback_icon,
 			ui.text(primary_lbl, {
 				key = "portal-card-title:" .. cand.id,
 				color = "text.strong",

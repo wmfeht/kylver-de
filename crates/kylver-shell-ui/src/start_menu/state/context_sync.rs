@@ -281,7 +281,7 @@ fn launcher_from_snapshot(snap: &ShellSnapshot) -> LauncherSnapshot {
     if next_launcher.open_windows.is_empty() && !visible_windows.is_empty() {
         next_launcher.open_windows = visible_windows
             .into_iter()
-            .map(OpenWindowEntry::from)
+            .map(|w| OpenWindowEntry::from_summary_with_fallback(w, &next_launcher.apps, None))
             .collect();
     }
     if needs_override_sync(&next_launcher) {

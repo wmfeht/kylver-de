@@ -315,7 +315,7 @@ impl StageBSceneHost {
         OverviewSectionRenderPlan { header, empty_hint }
     }
 
-    fn load_ghost_icon_for_path(
+    pub(super) fn load_ghost_icon_for_path(
         &mut self,
         ctx: &VulkanHostContext,
         icon_path: Option<&str>,
@@ -357,6 +357,7 @@ impl StageBSceneHost {
             selected: card.selected,
             hovered: card.hovered,
             protected: false,
+            has_external_icon_texture: false,
         };
         let compiled = ssd_engine.compile_window_label(&label_spec, ov.tokens, ov.theme_rev);
         let label_surface_key = compiled.cache_key ^ GHOST_LABEL_KEY_SALT;
@@ -388,6 +389,7 @@ impl StageBSceneHost {
                 frame: None,
                 ghost_icon_view: None,
                 label: None,
+                label_icon_view: None,
             };
         }
 
@@ -440,6 +442,7 @@ impl StageBSceneHost {
             frame,
             ghost_icon_view,
             label,
+            label_icon_view: None,
         }
     }
 
@@ -579,6 +582,7 @@ impl StageBSceneHost {
                     frame: None,
                     ghost_icon_view: None,
                     label: next_plans.get(win_id).and_then(|p| p.label),
+                    label_icon_view: next_plans.get(win_id).and_then(|p| p.label_icon_view),
                 },
                 OverviewItemId::GhostApp(desktop_id) => self.sync_ghost_overview_card(
                     (card, desktop_id),

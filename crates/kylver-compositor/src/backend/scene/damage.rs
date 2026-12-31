@@ -534,6 +534,7 @@ mod tests {
                 64,
             )),
             label: None,
+            label_icon_view: None,
             tab_indicator: None,
         };
 
@@ -645,6 +646,7 @@ mod tests {
                 64,
             )),
             label: None,
+            label_icon_view: None,
             tab_indicator: None,
         }
     }
@@ -704,6 +706,7 @@ mod tests {
             underlay: None,
             overlay: None,
             label: None,
+            label_icon_view: None,
             tab_indicator: None,
         };
         let p5 = tracker.plan_frame(1, make_snap(empty_plan, 4));
@@ -847,6 +850,7 @@ mod tests {
                 64,
             )),
             label: None,
+            label_icon_view: None,
             tab_indicator: None,
         };
         let tight_plan = super::super::types::WindowDecorationPlan {

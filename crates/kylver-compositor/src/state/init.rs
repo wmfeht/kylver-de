@@ -101,6 +101,7 @@ use crate::{
     shell_supervisor::{ShellOwnershipMode, SupervisorStatus},
     stash::{OverviewConfig, StashConfig, StashSuspendManager, WorkspaceConfig},
     theme_watch::ThemeWatcher,
+    toplevel_icon::ToplevelIconState,
     virtual_keyboard::VirtualKeyboardRegistry,
     xdg_foreign::KylverXdgForeignState,
     xkb_state::XkbRuntimeState,
@@ -155,6 +156,7 @@ state_parts! {
         xdg_dialog_state: XdgDialogState,
         xdg_foreign_state: KylverXdgForeignState,
         xdg_system_bell_state: XdgSystemBellState,
+        toplevel_icon: ToplevelIconState,
         foreign_toplevel_list: ForeignToplevelListState,
         shm_state: ShmState,
         dmabuf_state: DmabufState,
@@ -437,6 +439,7 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
         xdg_dialog_state: XdgDialogState::new::<KylverState>(display_handle),
         xdg_foreign_state: KylverXdgForeignState::new(display_handle),
         xdg_system_bell_state: XdgSystemBellState::new::<KylverState>(display_handle),
+        toplevel_icon: ToplevelIconState::new(display_handle),
         foreign_toplevel_list: ForeignToplevelListState::new_with_filter::<KylverState>(
             display_handle,
             |client| !client_is_sandboxed(client),

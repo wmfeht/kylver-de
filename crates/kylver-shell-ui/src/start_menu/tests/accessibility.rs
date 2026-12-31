@@ -321,6 +321,8 @@ fn active_descendant_survives_refresh_and_ime_composition_is_unintercepted() {
         focused: false,
         floating: false,
         fullscreen: false,
+        icon_name: None,
+        icon_path: None,
     });
     let hub = ServiceHub::offline();
     let mut snap = hub.snapshot();

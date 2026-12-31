@@ -45,6 +45,8 @@ fn spotify_window(
         focused,
         floating: false,
         fullscreen: false,
+        icon_name: None,
+        icon_path: None,
     }
 }
 

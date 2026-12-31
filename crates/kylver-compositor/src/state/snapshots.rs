@@ -292,6 +292,7 @@ impl KylverState {
             .get(&id)
             .map(managed_window_metadata)
             .unwrap_or_default();
+        let (icon_name, icon_path) = self.toplevel_icon.window_icon_metadata(id);
         let pose = self
             .visual_pose(id)
             .unwrap_or_else(|| win_state.desired_pose.clone());
@@ -342,6 +343,8 @@ impl KylverState {
             content_max_nits,
             hdr_override_source,
             has_hdr_override,
+            icon_name,
+            icon_path,
         })
     }
 

@@ -14,15 +14,7 @@ pub(super) fn build_launcher_snapshot(comp: &CompositorSnapshot) -> LauncherSnap
     let open_windows: Vec<OpenWindowEntry> = comp
         .windows
         .iter()
-        .map(|w| OpenWindowEntry {
-            window_id: w.id,
-            app_id: w.app_id.clone(),
-            title: w.title.clone(),
-            workspace_id: w.workspace_id,
-            focused: w.focused,
-            floating: w.floating,
-            fullscreen: w.fullscreen,
-        })
+        .map(|w| OpenWindowEntry::from_summary_with_fallback(w, &apps, None))
         .collect();
 
     let recent_files = recent_files();

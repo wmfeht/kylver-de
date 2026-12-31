@@ -473,6 +473,7 @@ impl KylverState {
         self.enter_surface_on_focused_output(&wl_surface);
         self.windows.insert(id, managed);
         self.surface_to_window.insert(wl_id.clone(), id);
+        self.sync_window_toplevel_icon(id, &wl_surface);
         info!(
             ?id,
             floating = floating_rect.is_some(),
@@ -615,6 +616,7 @@ impl KylverState {
             self.restore_focus_after_modal(modal_parent, was_focused);
         }
         self.dispatch(Action::WindowRemoved { id });
+        self.toplevel_icon.remove_window(id);
         self.hdr_store.remove_window_state(id);
         for child_id in transient_children {
             self.notify_window_hdr_changed(child_id);

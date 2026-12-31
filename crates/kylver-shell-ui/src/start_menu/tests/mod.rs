@@ -120,6 +120,8 @@ fn fixture_launcher() -> LauncherSnapshot {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         },
         OpenWindowEntry {
             window_id: 77,
@@ -129,6 +131,8 @@ fn fixture_launcher() -> LauncherSnapshot {
             focused: true,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         },
     ];
     let recent_files = vec![RecentFile {

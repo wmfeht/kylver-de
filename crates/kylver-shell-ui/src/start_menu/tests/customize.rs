@@ -28,6 +28,8 @@ fn strata_launcher() -> LauncherSnapshot {
             focused: true,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         }],
         recent_files: vec![RecentFile {
             path: PathBuf::from("/tmp/readme.md"),

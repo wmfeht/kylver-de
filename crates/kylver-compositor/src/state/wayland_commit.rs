@@ -965,6 +965,7 @@ impl KylverState {
     ) {
         self.ensure_initial_wayland_configure(win_id);
         self.sync_window_metadata(win_id);
+        self.sync_toplevel_icon_on_commit(surface);
         self.sync_window_size_hints(win_id);
         if self.core.is_overview_active() && !self.recent_overview_close_requests.is_empty() {
             let _ = self.maybe_rescue_overview_close_modal_for_child(win_id);

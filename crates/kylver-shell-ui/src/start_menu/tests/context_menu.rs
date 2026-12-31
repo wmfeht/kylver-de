@@ -247,6 +247,8 @@ fn check_unrelated_ticks(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         });
     snap.slices.bump(ServiceSlice::Compositor);
     assert!(state.apply_context(&context(snap.clone(), true)));
@@ -377,6 +379,8 @@ fn check_window_matches(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         });
     snap.slices.bump(ServiceSlice::Compositor);
     assert!(state.apply_context(&context(snap.clone(), true)));
@@ -396,6 +400,8 @@ fn check_window_matches(state: &mut StartMenuState, snap: &mut ShellSnapshot) {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         });
     snap.slices.bump(ServiceSlice::Compositor);
     assert!(state.apply_context(&context(snap.clone(), true)));

@@ -485,8 +485,23 @@ impl ServiceHubInner {
             .subscribe(self.on_change(ServiceSlice::Monitors, |s| &mut s.brightness_by_connector));
         self.polkit
             .subscribe(self.on_change(ServiceSlice::Polkit, |s| &mut s.polkit));
-        self.portal_picker
-            .subscribe(self.on_change(ServiceSlice::PortalPicker, |s| &mut s.portal_picker));
+        let portal_weak = Arc::downgrade(self);
+        self.portal_picker.subscribe(move |picker_snap| {
+            let Some(inner) = portal_weak.upgrade() else {
+                return;
+            };
+            let mut enriched = picker_snap.clone();
+            let launcher = Arc::clone(&inner.snapshot_arc().launcher);
+            crate::portal_picker::enrich_portal_picker_snapshot_from_launcher(
+                &mut enriched,
+                &launcher,
+            );
+            inner.set_slice(
+                ServiceSlice::PortalPicker,
+                |s| &mut s.portal_picker,
+                enriched,
+            );
+        });
         self.updates.subscribe(Arc::new(
             self.on_change(ServiceSlice::Updates, |s| &mut s.updates),
         ));

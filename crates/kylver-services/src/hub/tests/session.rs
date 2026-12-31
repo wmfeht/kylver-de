@@ -219,6 +219,8 @@ fn check_picker_shutdown(hub: &ServiceHub, picker_hits: &AtomicUsize, polkit_hit
                 width: 2560,
                 height: 1440,
                 thumbnail_path: None,
+                icon_name: None,
+                icon_path: None,
             }],
         });
     assert_eq!(picker_hits.load(Ordering::Acquire), 1);

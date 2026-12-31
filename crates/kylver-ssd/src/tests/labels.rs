@@ -19,6 +19,7 @@ fn window_label_compiles_populates_atlas_buckets_width_and_invalidates_cache_key
         selected: false,
         hovered: false,
         protected: false,
+        has_external_icon_texture: false,
     };
 
     let first = engine.compile_window_label(&base_spec, &tokens, 1);
@@ -98,6 +99,7 @@ fn window_label_handles_empty_fallbacks_long_title_truncation_and_cache_eviction
             selected: false,
             hovered: false,
             protected: false,
+            has_external_icon_texture: false,
         },
         &tokens,
         1,
@@ -123,6 +125,7 @@ fn window_label_handles_empty_fallbacks_long_title_truncation_and_cache_eviction
                 selected: true,
                 hovered: false,
                 protected: false,
+                has_external_icon_texture: false,
             },
             &tokens,
             1,
@@ -151,6 +154,7 @@ fn assert_subtitles(engine: &mut SsdEngine, tokens: &SemanticTokens) {
                 selected: false,
                 hovered: false,
                 protected: false,
+                has_external_icon_texture: false,
             },
             tokens,
             1,
@@ -189,6 +193,7 @@ fn assert_eviction(engine: &mut SsdEngine, tokens: &SemanticTokens) {
                 selected: false,
                 hovered: false,
                 protected: false,
+                has_external_icon_texture: false,
             },
             tokens,
             1,
@@ -216,6 +221,7 @@ fn assert_eviction(engine: &mut SsdEngine, tokens: &SemanticTokens) {
             selected: false,
             hovered: false,
             protected: false,
+            has_external_icon_texture: false,
         },
         tokens,
         1,
