@@ -1,0 +1,420 @@
+// SPDX-License-Identifier: MIT
+
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+use zbus::zvariant::Str;
+
+use super::*;
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let id = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "kylver-portal-wp-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn save_test_image(path: &std::path::Path, width: u32, height: u32, format: ImageFormat) {
+    let img = RgbaImage::from_pixel(width, height, Rgba([0x22, 0x88, 0xcc, 0xff]));
+    let mut file = fs::File::create(path).expect("create image");
+    DynamicImage::ImageRgba8(img)
+        .write_to(&mut file, format)
+        .expect("write test image");
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn crafted_oversized_png(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    out.extend_from_slice(&13_u32.to_be_bytes());
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+    let iend = b"IEND";
+    out.extend_from_slice(&0_u32.to_be_bytes());
+    out.extend_from_slice(iend);
+    out.extend_from_slice(&png_crc32(iend).to_be_bytes());
+    out
+}
+
+fn file_uri(path: &std::path::Path) -> String {
+    crate::screenshot::path_to_file_uri(path).expect("file uri")
+}
+
+struct RecordingBridge {
+    calls: Mutex<Vec<(String, String, u32)>>,
+    delay: Duration,
+    result: Result<(), PortalWallpaperApplyError>,
+}
+
+impl RecordingBridge {
+    fn ok() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
+            result: Ok(()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, String, u32)> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl WallpaperBridge for RecordingBridge {
+    fn apply_wallpaper<'a>(
+        &'a self,
+        app_id: String,
+        path: String,
+        target: u32,
+        cancel_token: RequestCancelToken,
+    ) -> WallpaperFuture<'a, Result<(), PortalWallpaperApplyError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((app_id, path, target));
+            if !self.delay.is_zero() {
+                tokio::select! {
+                    () = tokio::time::sleep(self.delay) => {}
+                    () = cancel_token.cancelled() => {
+                        return Err(PortalWallpaperApplyError::Cancelled);
+                    }
+                }
+            }
+            self.result.clone()
+        })
+    }
+}
+
+struct MockPreview {
+    outcome: Option<Result<bool, WallpaperPreviewError>>,
+    calls: Mutex<Vec<(String, String, String, WallpaperPreviewRequest)>>,
+}
+
+impl MockPreview {
+    fn returning(result: Result<bool, WallpaperPreviewError>) -> Self {
+        Self {
+            outcome: Some(result),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn hang() -> Self {
+        Self {
+            outcome: None,
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, String, String, WallpaperPreviewRequest)> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl WallpaperPreviewClient for MockPreview {
+    fn confirm_wallpaper<'a>(
+        &'a self,
+        request_id: &'a str,
+        app_id: &'a str,
+        target: &'a str,
+        preview: &'a WallpaperPreviewRequest,
+        cancel_token: &'a RequestCancelToken,
+    ) -> WallpaperFuture<'a, Result<bool, WallpaperPreviewError>> {
+        self.calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((
+                request_id.to_owned(),
+                app_id.to_owned(),
+                target.to_owned(),
+                preview.clone(),
+            ));
+        Box::pin(async move {
+            match &self.outcome {
+                Some(Ok(val)) => Ok(*val),
+                Some(Err(_)) => Err(WallpaperPreviewError::Unavailable),
+                None => {
+                    cancel_token.cancelled().await;
+                    Ok(false)
+                }
+            }
+        })
+    }
+}
+
+#[test]
+fn parse_file_uri_accepts_local_uris_and_rejects_malformed_or_remote() {
+    assert_eq!(
+        parse_file_uri("file:///tmp/my%20wallpaper.png").expect("percent-encoded space"),
+        PathBuf::from("/tmp/my wallpaper.png")
+    );
+    assert_eq!(
+        parse_file_uri("file://localhost/home/user/pic.jpg").expect("localhost"),
+        PathBuf::from("/home/user/pic.jpg")
+    );
+
+    for bad in [
+        "",
+        "http://example.com/a.png",
+        "file://evil.example/a.png",
+        "file:///tmp/a%2.png",
+        "file:///tmp/a%2G.png",
+        "file:///tmp/a%00b.png",
+        "file:///tmp/a%0Ab.png",
+        "file:///tmp/../etc/passwd.png",
+        "file:///tmp/a.png?raw=1",
+        "file:///tmp/a.png#frag",
+        "file://localhost",
+        "/tmp/not-a-uri.png",
+    ] {
+        assert!(
+            parse_file_uri(bad).is_err(),
+            "expected URI rejection: {bad}"
+        );
+    }
+}
+
+#[test]
+fn options_parsing_handles_defaults_targets_and_invalid_types() {
+    let empty = HashMap::new();
+    assert_eq!(
+        SetWallpaperOptions::from_portal_options(&empty).expect("defaults"),
+        SetWallpaperOptions {
+            target: WallpaperTarget::Both,
+            show_preview: false,
+        }
+    );
+
+    let mut opts = HashMap::new();
+    opts.insert(
+        "set-on".to_owned(),
+        OwnedValue::from(Str::from("lockscreen")),
+    );
+    opts.insert("show-preview".to_owned(), OwnedValue::from(true));
+    assert_eq!(
+        SetWallpaperOptions::from_portal_options(&opts).expect("explicit"),
+        SetWallpaperOptions {
+            target: WallpaperTarget::Lockscreen,
+            show_preview: true,
+        }
+    );
+
+    let mut bad_target = HashMap::new();
+    bad_target.insert("set-on".to_owned(), OwnedValue::from(Str::from("panel")));
+    assert!(SetWallpaperOptions::from_portal_options(&bad_target).is_err());
+
+    let mut bad_type = HashMap::new();
+    bad_type.insert(
+        "show-preview".to_owned(),
+        OwnedValue::from(Str::from("true")),
+    );
+    assert!(SetWallpaperOptions::from_portal_options(&bad_type).is_err());
+}
+
+#[test]
+fn file_validation_enforces_symlink_format_corruption_and_dimension_limits() {
+    let tmp = TempDirGuard::new("validation");
+
+    let valid_png = tmp.path().join("valid.png");
+    save_test_image(&valid_png, 1280, 720, ImageFormat::Png);
+    let validated = validate_wallpaper_file(&valid_png, true).expect("valid png with preview");
+    assert_eq!((validated.width, validated.height), (1280, 720));
+    let preview_bytes = validated.preview_png.expect("preview bytes");
+    let preview_img = image::load_from_memory(&preview_bytes).expect("decode preview png");
+    assert!(preview_img.width() <= MAX_PREVIEW_WIDTH);
+    assert!(preview_img.height() <= MAX_PREVIEW_HEIGHT);
+
+    let valid_jpg = tmp.path().join("valid.jpg");
+    save_test_image(&valid_jpg, 64, 48, ImageFormat::Jpeg);
+    assert!(validate_wallpaper_file(&valid_jpg, false).is_ok());
+
+    let link_png = tmp.path().join("link.png");
+    symlink(&valid_png, &link_png).expect("symlink");
+    assert!(validate_wallpaper_file(&link_png, false).is_err());
+
+    let dir_png = tmp.path().join("dir.png");
+    fs::create_dir(&dir_png).expect("dir");
+    assert!(validate_wallpaper_file(&dir_png, false).is_err());
+
+    let empty_png = tmp.path().join("empty.png");
+    fs::write(&empty_png, b"").expect("empty");
+    assert!(validate_wallpaper_file(&empty_png, false).is_err());
+
+    let fake_png = tmp.path().join("fake.png");
+    fs::write(&fake_png, b"not actually a png").expect("fake");
+    assert!(validate_wallpaper_file(&fake_png, false).is_err());
+
+    let svg = tmp.path().join("vector.svg");
+    fs::write(&svg, b"<svg/>").expect("svg");
+    assert!(validate_wallpaper_file(&svg, false).is_err());
+
+    let oversized = tmp.path().join("bomb.png");
+    fs::write(&oversized, crafted_oversized_png(20_000, 20_000)).expect("oversized");
+    assert!(validate_wallpaper_file(&oversized, false).is_err());
+}
+
+#[tokio::test]
+async fn backend_handles_preview_approve_cancel_unavailable_and_request_close() {
+    let tmp = TempDirGuard::new("backend");
+    let preview_root = tmp.path().join("thumbs");
+    let wp_path = tmp.path().join("scene.png");
+    save_test_image(&wp_path, 32, 24, ImageFormat::Png);
+    let uri = file_uri(&wp_path);
+
+    let requests = RequestRegistry::new();
+    let bridge = Arc::new(RecordingBridge::ok());
+    let cancel_preview = Arc::new(MockPreview::returning(Ok(false)));
+    let backend_cancel =
+        WallpaperBackend::with_deps(requests.clone(), bridge.clone(), cancel_preview.clone())
+            .with_preview_root(preview_root.clone());
+
+    let mut preview_opts = HashMap::new();
+    preview_opts.insert("show-preview".to_owned(), OwnedValue::from(true));
+    preview_opts.insert(
+        "set-on".to_owned(),
+        OwnedValue::from(Str::from("background")),
+    );
+
+    let h1 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/wp1").expect("h1");
+    let code = backend_cancel
+        .set_wallpaper_uri(
+            PortalCallContext::local(),
+            h1,
+            "org.example.Viewer".to_owned(),
+            String::new(),
+            uri.clone(),
+            preview_opts.clone(),
+        )
+        .await;
+    assert_eq!(code, PORTAL_RESPONSE_CANCELLED);
+    assert!(bridge.calls().is_empty());
+    let preview_call = &cancel_preview.calls()[0];
+    assert_eq!(preview_call.1, "org.example.Viewer");
+    assert_eq!(preview_call.2, "background");
+    assert_eq!(preview_call.3.filename, "scene.png");
+    assert!(preview_call.3.preview_path.is_some());
+    assert!(
+        !PathBuf::from(preview_call.3.preview_path.as_deref().expect("path")).exists(),
+        "preview PNG must be removed after confirmation returns"
+    );
+
+    let approve_preview = Arc::new(MockPreview::returning(Ok(true)));
+    let backend_approve =
+        WallpaperBackend::with_deps(requests.clone(), bridge.clone(), approve_preview)
+            .with_preview_root(preview_root.clone());
+    let h2 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/wp2").expect("h2");
+    let code = backend_approve
+        .set_wallpaper_uri(
+            PortalCallContext::local(),
+            h2,
+            "org.example.Viewer".to_owned(),
+            String::new(),
+            uri.clone(),
+            preview_opts.clone(),
+        )
+        .await;
+    assert_eq!(code, PORTAL_RESPONSE_SUCCESS);
+    assert_eq!(
+        bridge.calls(),
+        vec![(
+            "org.example.Viewer".to_owned(),
+            fs::canonicalize(&wp_path)
+                .expect("canon")
+                .to_string_lossy()
+                .into_owned(),
+            WallpaperTarget::Background.as_wire(),
+        )]
+    );
+
+    let unavailable = Arc::new(MockPreview::returning(Err(
+        WallpaperPreviewError::Unavailable,
+    )));
+    let backend_unavail =
+        WallpaperBackend::with_deps(requests.clone(), bridge.clone(), unavailable)
+            .with_preview_root(preview_root.clone());
+    let h3 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/wp3").expect("h3");
+    let code = backend_unavail
+        .set_wallpaper_uri(
+            PortalCallContext::local(),
+            h3,
+            "org.example.Viewer".to_owned(),
+            String::new(),
+            uri.clone(),
+            preview_opts.clone(),
+        )
+        .await;
+    assert_eq!(code, PORTAL_RESPONSE_OTHER);
+
+    let hanging = Arc::new(MockPreview::hang());
+    let backend_close = WallpaperBackend::with_deps(requests.clone(), bridge, hanging)
+        .with_preview_root(preview_root);
+    let h4 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/wp4").expect("h4");
+    let h4_path = h4.to_string();
+    let req_clone = requests.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let _ = req_clone.cancel_by_path(&h4_path);
+    });
+    let code = backend_close
+        .set_wallpaper_uri(
+            PortalCallContext::local(),
+            h4,
+            "org.example.Viewer".to_owned(),
+            String::new(),
+            uri,
+            preview_opts,
+        )
+        .await;
+    assert_eq!(code, PORTAL_RESPONSE_CANCELLED);
+}

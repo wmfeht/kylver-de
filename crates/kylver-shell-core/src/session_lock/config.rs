@@ -126,6 +126,26 @@ impl LockRuntimeConfig {
     }
 
     pub fn apply_wallpaper_status_json(&mut self, data: &serde_json::Value) {
+        if let Some(lock_obj) = data
+            .get("lockscreen")
+            .and_then(serde_json::Value::as_object)
+            && let Some(path) = lock_obj
+                .get("path")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            self.wallpaper_path = Some(PathBuf::from(path));
+            if let Some(fit) = lock_obj
+                .get("fit")
+                .and_then(serde_json::Value::as_str)
+                .and_then(WallpaperFit::parse_str)
+            {
+                self.wallpaper_fit = fit;
+            }
+            self.output_wallpapers.clear();
+            return;
+        }
         let Some(outputs) = data.get("outputs").and_then(serde_json::Value::as_array) else {
             return;
         };

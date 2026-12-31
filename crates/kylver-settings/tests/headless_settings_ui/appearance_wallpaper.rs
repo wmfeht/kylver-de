@@ -253,6 +253,7 @@ fn setup_per_monitor_ui() -> (Arc<InMemorySettingsHost>, Panel) {
         fit: WallpaperFit::Cover,
         cleared: false,
         span: None,
+        lockscreen: None,
         outputs: vec![OutputWallpaperEntry {
             monitor: MonitorSelector::by_connector("DP-1"),
             path: "/wp/dp1.png".to_owned(),

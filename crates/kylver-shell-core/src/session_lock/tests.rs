@@ -759,3 +759,32 @@ fn lock_wallpaper_cache_enforces_lru_cap() {
     }
     assert_eq!(cache.cached_prepared_count(), MAX_WALLPAPER_CACHE_ENTRIES);
 }
+
+#[test]
+fn apply_wallpaper_status_json_honors_explicit_lockscreen_override() {
+    let mut cfg = LockRuntimeConfig::default();
+    let desktop_status = serde_json::json!({
+        "mode": "per-monitor",
+        "lockscreen": null,
+        "outputs": [
+            { "name": "DP-1", "path": "/wp/desktop.png", "fit": "cover" }
+        ]
+    });
+    cfg.apply_wallpaper_status_json(&desktop_status);
+    assert_eq!(cfg.output_wallpapers.len(), 1);
+
+    let lock_status = serde_json::json!({
+        "mode": "per-monitor",
+        "lockscreen": { "path": "/wp/lock.png", "fit": "contain" },
+        "outputs": [
+            { "name": "DP-1", "path": "/wp/desktop.png", "fit": "cover" }
+        ]
+    });
+    cfg.apply_wallpaper_status_json(&lock_status);
+    assert_eq!(
+        cfg.wallpaper_path,
+        Some(std::path::PathBuf::from("/wp/lock.png"))
+    );
+    assert_eq!(cfg.wallpaper_fit, WallpaperFit::Contain);
+    assert!(cfg.output_wallpapers.is_empty());
+}

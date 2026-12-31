@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use super::auto_modal::polkit_modal_args;
+use super::auto_modal::{polkit_modal_args, portal_picker_modal_args};
 use super::transport::HostTransport;
 use super::{
     CommandResult, HostRuntime, POLKIT_MODAL_EXTENSION_ID, PORTAL_PICKER_MODAL_EXTENSION_ID,
@@ -183,17 +183,7 @@ impl<T: HostTransport> HostRuntime<T> {
             .portal_picker()
             .snapshot()
             .active
-            .map(|active| {
-                serde_json::json!({
-                    "request_id": active.request_id,
-                    "app_id": active.app_id,
-                    "allow_monitors": active.allow_monitors,
-                    "allow_windows": active.allow_windows,
-                    "multiple": active.multiple,
-                    "allow_persist": active.allow_persist,
-                    "cursor_mode": active.cursor_mode,
-                })
-            })
+            .map(|active| portal_picker_modal_args(&active))
             .unwrap_or_else(|| serde_json::json!({}));
         self.auto_modal()
             .open(PORTAL_PICKER_MODAL_EXTENSION_ID, modal_args, |_| true);

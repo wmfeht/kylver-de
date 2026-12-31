@@ -177,11 +177,13 @@ fn check_portal_confirmation(bridge: &RealHostBridge, hub: &ServiceHub) {
     let req1 = PortalPickerRequest {
         request_id: "pick-1".to_owned(),
         app_id: "com.obsproject.Studio".to_owned(),
+        mode: kylver_services::portal_picker::PortalPickerMode::ScreenCast,
         allow_monitors: true,
         allow_windows: true,
         multiple: true,
         allow_persist: true,
         cursor_mode: 2,
+        wallpaper: None,
         candidates: vec![
             PortalCandidate {
                 id: "mon:DP-1".to_owned(),
@@ -240,11 +242,13 @@ fn check_portal_cancel(bridge: &RealHostBridge, hub: &ServiceHub) {
     let req2 = PortalPickerRequest {
         request_id: "pick-2".to_owned(),
         app_id: "firefox".to_owned(),
+        mode: kylver_services::portal_picker::PortalPickerMode::ScreenCast,
         allow_monitors: true,
         allow_windows: false,
         multiple: false,
         allow_persist: false,
         cursor_mode: 1,
+        wallpaper: None,
         candidates: vec![],
     };
     let mut rx2 = hub.portal_picker().enqueue_test_request(req2);

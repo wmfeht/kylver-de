@@ -14,7 +14,7 @@
     cannot see or bind it.
   </description>
 
-  <interface name="kylver_portal_bridge_manager_v1" version="1">
+  <interface name="kylver_portal_bridge_manager_v1" version="2">
     <description summary="privileged factory global for portal capability handles">
       Bound by `kylver-portal` over its shared auto-reconnecting Wayland
       connection. Capability-specific child objects are created from sibling
@@ -38,6 +38,15 @@
       </description>
       <entry name="invalid_flags" value="0" summary="inhibit flags are empty or contain unknown bits"/>
       <entry name="limit_exceeded" value="1" summary="maximum active portal handles or monitors reached"/>
+    </enum>
+
+    <enum name="wallpaper_target" since="2">
+      <description summary="target surface for org.freedesktop.impl.portal.Wallpaper">
+        Matches the standard XDG Desktop Portal Wallpaper `set-on` values.
+      </description>
+      <entry name="background" value="1" summary="apply wallpaper to desktop background"/>
+      <entry name="lockscreen" value="2" summary="apply wallpaper to lock screen"/>
+      <entry name="both" value="3" summary="apply wallpaper to desktop background and lock screen"/>
     </enum>
 
     <request name="create_inhibit_handle">
@@ -66,6 +75,19 @@
         Releases the manager binding. Existing child objects remain valid until
         destroyed individually or the client disconnects.
       </description>
+    </request>
+
+    <request name="set_wallpaper" since="2">
+      <description summary="apply a validated wallpaper file for org.freedesktop.impl.portal.Wallpaper">
+        Requests live application and persistence of a local wallpaper image on
+        the specified target. Validation and apply failures are reported
+        non-fatally on the returned request object so sibling handles on the
+        shared portal connection remain unaffected.
+      </description>
+      <arg name="id" type="new_id" interface="kylver_portal_wallpaper_request_v1" summary="new wallpaper request handle"/>
+      <arg name="app_id" type="string" summary="application identifier requesting the wallpaper change"/>
+      <arg name="path" type="string" summary="absolute filesystem path to the validated image file"/>
+      <arg name="target" type="uint" enum="wallpaper_target" summary="wallpaper_target value"/>
     </request>
   </interface>
 
@@ -124,6 +146,46 @@
     <request name="destroy" type="destructor">
       <description summary="destroy this session monitor">
         Unsubscribes from session state notifications.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="kylver_portal_wallpaper_request_v1" version="1">
+    <description summary="one-shot portal wallpaper apply request handle">
+      Reports completion or non-fatal failure of a `set_wallpaper` request.
+      The client should destroy this object after receiving `done` or `failed`,
+      or to cancel waiting.
+    </description>
+
+    <enum name="error_code">
+      <description summary="non-fatal failure codes for set_wallpaper requests">
+        Reported in the `failed` event when validation or application fails.
+      </description>
+      <entry name="invalid_target" value="0" summary="unknown wallpaper_target value"/>
+      <entry name="invalid_path" value="1" summary="path is invalid, relative, symlinked, or not a regular file"/>
+      <entry name="unsupported_format" value="2" summary="image format or dimensions are unsupported or corrupt"/>
+      <entry name="file_too_large" value="3" summary="image file exceeds compositor size limit"/>
+      <entry name="apply_failed" value="4" summary="failed to apply or persist wallpaper"/>
+      <entry name="limit_exceeded" value="5" summary="maximum concurrent wallpaper requests reached"/>
+    </enum>
+
+    <event name="done">
+      <description summary="wallpaper request succeeded">
+        The requested wallpaper passed validation and was applied.
+      </description>
+    </event>
+
+    <event name="failed">
+      <description summary="wallpaper request failed">
+        The requested wallpaper was rejected or could not be applied.
+      </description>
+      <arg name="code" type="uint" enum="error_code" summary="error_code value"/>
+      <arg name="message" type="string" summary="human-readable error summary"/>
+    </event>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy this wallpaper request handle">
+        Releases the request handle.
       </description>
     </request>
   </interface>

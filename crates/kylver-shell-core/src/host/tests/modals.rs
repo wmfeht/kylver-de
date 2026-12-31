@@ -159,11 +159,13 @@ fn portal_picker_auto_modal_opens_and_closes_on_cancel() {
     let req = PortalPickerRequest {
         request_id: "req-auto-1".to_owned(),
         app_id: "org.mozilla.firefox".to_owned(),
+        mode: kylver_services::portal_picker::PortalPickerMode::ScreenCast,
         allow_monitors: true,
         allow_windows: true,
         multiple: false,
         allow_persist: true,
         cursor_mode: 2,
+        wallpaper: None,
         candidates: vec![PortalCandidate {
             id: "mon:DP-1".to_owned(),
             kind: PortalSourceKind::Monitor,
@@ -392,11 +394,13 @@ fn check_picker(runtime: &mut TestHost, records: &Records) {
         .enqueue_test_request(PortalPickerRequest {
             request_id: "cmd-pick-1".to_owned(),
             app_id: "obs".to_owned(),
+            mode: kylver_services::portal_picker::PortalPickerMode::ScreenCast,
             allow_monitors: true,
             allow_windows: true,
             multiple: false,
             allow_persist: false,
             cursor_mode: 1,
+            wallpaper: None,
             candidates: vec![],
         });
     runtime.handle_shell_command(

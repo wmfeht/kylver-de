@@ -21,6 +21,10 @@ const MAX_REQUEST_ID_BYTES: usize = 256;
 const MAX_OPTIONS_JSON_BYTES: usize = 16 * 1024;
 const MAX_CANDIDATES_JSON_BYTES: usize = 512 * 1024;
 const MAX_CANDIDATES: usize = 256;
+const MAX_WALLPAPER_FILENAME_BYTES: usize = 256;
+const MAX_PREVIEW_PATH_BYTES: usize = 4096;
+
+pub const WALLPAPER_PREVIEW_CONFIRM_ID: &str = "wallpaper";
 
 const fn default_true() -> bool {
     true
@@ -95,16 +99,48 @@ impl Default for PortalPickerOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PortalPickerMode {
+    #[default]
+    ScreenCast,
+    WallpaperPreview,
+}
+
+impl PortalPickerMode {
+    #[must_use]
+    pub const fn is_screen_cast(&self) -> bool {
+        matches!(self, Self::ScreenCast)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallpaperPreviewSpec {
+    pub target: String,
+    #[serde(default)]
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_path: Option<String>,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortalPickerRequest {
     pub request_id: String,
     pub app_id: String,
+    #[serde(default, skip_serializing_if = "PortalPickerMode::is_screen_cast")]
+    pub mode: PortalPickerMode,
     pub allow_monitors: bool,
     pub allow_windows: bool,
     pub multiple: bool,
     pub allow_persist: bool,
     pub cursor_mode: u32,
     pub candidates: Vec<PortalCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wallpaper: Option<WallpaperPreviewSpec>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -227,12 +263,101 @@ pub fn parse_pick_sources_payload(
     Ok(PortalPickerRequest {
         request_id,
         app_id,
+        mode: PortalPickerMode::ScreenCast,
         allow_monitors: options.allow_monitors,
         allow_windows: options.allow_windows,
         multiple: options.multiple,
         allow_persist: options.allow_persist,
         cursor_mode: options.cursor_mode,
         candidates,
+        wallpaper: None,
+    })
+}
+
+fn validate_wallpaper_target(target: &str) -> Result<&str, PortalPickerDbusError> {
+    match target {
+        "background" | "lockscreen" | "both" => Ok(target),
+        _ => Err(PortalPickerDbusError::InvalidArgs(format!(
+            "invalid wallpaper preview target `{target}`"
+        ))),
+    }
+}
+
+fn validate_preview_text(raw: &str, max_bytes: usize) -> Result<String, PortalPickerDbusError> {
+    if raw.len() > max_bytes || raw.chars().any(char::is_control) {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "invalid wallpaper preview metadata".to_owned(),
+        ));
+    }
+    Ok(raw.to_owned())
+}
+
+pub fn parse_wallpaper_preview_payload(
+    request_id: String,
+    app_id: String,
+    target: String,
+    options_json: &str,
+) -> Result<PortalPickerRequest, PortalPickerDbusError> {
+    let _ = validate_request_id(&request_id)?;
+    let _ = validate_wallpaper_target(&target)?;
+    if options_json.len() > MAX_OPTIONS_JSON_BYTES {
+        return Err(PortalPickerDbusError::InvalidArgs(
+            "options_json exceeds maximum allowed size".to_owned(),
+        ));
+    }
+
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct RawWallpaperOptions {
+        filename: String,
+        preview_path: Option<String>,
+        width: u32,
+        height: u32,
+    }
+
+    let raw: RawWallpaperOptions = if options_json.trim().is_empty() {
+        RawWallpaperOptions::default()
+    } else {
+        serde_json::from_str(options_json).map_err(|e| {
+            PortalPickerDbusError::InvalidArgs(format!("invalid wallpaper options_json: {e}"))
+        })?
+    };
+
+    let filename = validate_preview_text(raw.filename.trim(), MAX_WALLPAPER_FILENAME_BYTES)?;
+    let preview_path = match raw
+        .preview_path
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        Some(path) => {
+            let validated = validate_preview_text(&path, MAX_PREVIEW_PATH_BYTES)?;
+            if !std::path::Path::new(&validated).is_absolute() {
+                return Err(PortalPickerDbusError::InvalidArgs(
+                    "wallpaper preview_path must be absolute".to_owned(),
+                ));
+            }
+            Some(validated)
+        }
+        None => None,
+    };
+
+    Ok(PortalPickerRequest {
+        request_id,
+        app_id,
+        mode: PortalPickerMode::WallpaperPreview,
+        allow_monitors: false,
+        allow_windows: false,
+        multiple: false,
+        allow_persist: false,
+        cursor_mode: 1,
+        candidates: Vec::new(),
+        wallpaper: Some(WallpaperPreviewSpec {
+            target,
+            filename,
+            preview_path,
+            width: raw.width,
+            height: raw.height,
+        }),
     })
 }
 
@@ -250,6 +375,16 @@ impl PortalPickerRequest {
     }
 
     fn normalize_selection(&self, selected_ids: Vec<String>) -> Vec<String> {
+        if self.mode == PortalPickerMode::WallpaperPreview {
+            return if selected_ids
+                .iter()
+                .any(|id| id == WALLPAPER_PREVIEW_CONFIRM_ID)
+            {
+                vec![WALLPAPER_PREVIEW_CONFIRM_ID.to_owned()]
+            } else {
+                Vec::new()
+            };
+        }
         let mut normalized = Vec::new();
         for id in selected_ids {
             if id.is_empty() || normalized.contains(&id) {
@@ -481,6 +616,29 @@ impl PortalPickerDbusInterface {
             Ok(result) => result,
             Err(_) => Err(PortalPickerDbusError::Cancelled(
                 "Portal picker request dropped".to_owned(),
+            )),
+        }
+    }
+
+    #[zbus(name = "PreviewWallpaper")]
+    async fn preview_wallpaper(
+        &self,
+        #[zbus(connection)] conn: &Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+        request_id: String,
+        app_id: String,
+        target: String,
+        options_json: String,
+    ) -> Result<bool, PortalPickerDbusError> {
+        verify_sender_is_self_uid(conn, &header).await?;
+        let request = parse_wallpaper_preview_payload(request_id, app_id, target, &options_json)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.inner.enqueue(request, Some(reply_tx))?;
+        match reply_rx.await {
+            Ok(Ok((accepted, _, _))) => Ok(accepted),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(PortalPickerDbusError::Cancelled(
+                "Portal wallpaper preview request dropped".to_owned(),
             )),
         }
     }

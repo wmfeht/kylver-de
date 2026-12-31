@@ -347,6 +347,9 @@ mod shortcuts;
 #[path = "portal_dbus_e2e/inhibit.rs"]
 mod inhibit;
 
+#[path = "portal_dbus_e2e/wallpaper.rs"]
+mod wallpaper;
+
 // Authentic org.kylver.Shell.PortalPicker D-Bus service for private-bus E2E
 
 struct IncomingPickerCall {
@@ -686,4 +689,17 @@ async fn inhibit_lifecycle_disconnect_and_bridge_reconnect_on_private_bus() {
     };
 
     inhibit::run(&tmp, &bus).await;
+}
+
+// Test 7: Wallpaper URI validation, preview cancel/approve, Request.Close() & bridge v2/v1
+
+#[tokio::test]
+async fn wallpaper_uri_validation_preview_close_and_bridge_on_private_bus() {
+    let tmp = IsolatedTempDir::new("wallpaper-e2e");
+    let Some(bus) = PrivateDbusDaemon::spawn(&tmp) else {
+        eprintln!("skipping private-bus test: dbus-daemon binary not installed");
+        return;
+    };
+
+    wallpaper::run(&tmp, &bus).await;
 }

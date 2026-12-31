@@ -1,0 +1,421 @@
+// SPDX-License-Identifier: MIT
+
+use std::{
+    collections::HashMap, fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf,
+    sync::Arc,
+};
+
+use tracing::{debug, warn};
+use zbus::{
+    Connection,
+    zvariant::{OwnedObjectPath, OwnedValue},
+};
+
+use crate::{
+    PORTAL_OBJECT_PATH,
+    picker_client::{ThumbnailDirGuard, bound_picker_request_id},
+    portal_wayland::{PortalWallpaperApplyError, PortalWaylandClient},
+    request::{
+        PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER, PORTAL_RESPONSE_SUCCESS,
+        PortalCallContext, RequestCancelToken, RequestRegistry, validate_owned_object_path,
+    },
+};
+
+mod bridge;
+mod validation;
+
+pub use bridge::{
+    DbusWallpaperPreviewClient, WallpaperBridge, WallpaperFuture, WallpaperPreviewClient,
+    WallpaperPreviewError, WallpaperPreviewRequest, WaylandWallpaperBridge,
+};
+pub use validation::{
+    MAX_PREVIEW_HEIGHT, MAX_PREVIEW_WIDTH, MAX_WALLPAPER_ALLOC_BYTES, MAX_WALLPAPER_DIM,
+    MAX_WALLPAPER_FILE_BYTES, MAX_WALLPAPER_PATH_BYTES, MAX_WALLPAPER_URI_BYTES,
+    ValidatedWallpaper, WallpaperValidationError, is_supported_wallpaper_extension, parse_file_uri,
+    validate_wallpaper_file,
+};
+
+pub const WALLPAPER_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperTarget {
+    Background = 1,
+    Lockscreen = 2,
+    Both = 3,
+}
+
+impl WallpaperTarget {
+    pub fn parse_option(raw: &str) -> Option<Self> {
+        match raw {
+            "background" => Some(Self::Background),
+            "lockscreen" => Some(Self::Lockscreen),
+            "both" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Lockscreen => "lockscreen",
+            Self::Both => "both",
+        }
+    }
+
+    #[must_use]
+    pub const fn as_wire(self) -> u32 {
+        self as u32
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SetWallpaperOptions {
+    pub target: WallpaperTarget,
+    pub show_preview: bool,
+}
+
+impl SetWallpaperOptions {
+    pub fn from_portal_options(options: &HashMap<String, OwnedValue>) -> Result<Self, String> {
+        let target = match options.get("set-on") {
+            Some(val) => {
+                let raw = <&str>::try_from(val)
+                    .map_err(|_| "option `set-on` must be a string".to_owned())?;
+                WallpaperTarget::parse_option(raw)
+                    .ok_or_else(|| format!("invalid `set-on` target `{raw}`"))?
+            }
+            None => WallpaperTarget::Both,
+        };
+        let show_preview = match options.get("show-preview") {
+            Some(val) => bool::try_from(val)
+                .map_err(|_| "option `show-preview` must be a boolean".to_owned())?,
+            None => false,
+        };
+        Ok(Self {
+            target,
+            show_preview,
+        })
+    }
+}
+
+fn write_preview_png(
+    preview_root: Option<&std::path::Path>,
+    request_id: &str,
+    png_bytes: &[u8],
+) -> Option<(ThumbnailDirGuard, PathBuf)> {
+    let guard_res = match preview_root {
+        Some(root) => ThumbnailDirGuard::create_in(root, request_id).map(Some),
+        None => ThumbnailDirGuard::create_default(request_id),
+    };
+    let guard = match guard_res {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return None,
+        Err(err) => {
+            warn!(error = %err, "failed to create preview directory for wallpaper portal");
+            return None;
+        }
+    };
+    let path = guard.dir().join("preview.png");
+    let mut file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(err) => {
+            warn!(error = %err, "failed to create wallpaper preview PNG");
+            return None;
+        }
+    };
+    if let Err(err) = file.write_all(png_bytes).and_then(|()| file.flush()) {
+        warn!(error = %err, "failed to write wallpaper preview PNG");
+        return None;
+    }
+    Some((guard, path))
+}
+
+#[derive(Clone)]
+pub struct WallpaperBackend {
+    requests: RequestRegistry,
+    bridge: Arc<dyn WallpaperBridge>,
+    preview: Arc<dyn WallpaperPreviewClient>,
+    preview_root: Option<PathBuf>,
+}
+
+impl std::fmt::Debug for WallpaperBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WallpaperBackend").finish_non_exhaustive()
+    }
+}
+
+impl WallpaperBackend {
+    #[must_use]
+    pub fn live(
+        connection: Connection,
+        requests: RequestRegistry,
+        wayland: Arc<PortalWaylandClient>,
+    ) -> Self {
+        Self::with_deps(
+            requests,
+            Arc::new(WaylandWallpaperBridge::new(wayland)),
+            Arc::new(DbusWallpaperPreviewClient::new(connection)),
+        )
+    }
+
+    #[must_use]
+    pub fn with_deps(
+        requests: RequestRegistry,
+        bridge: Arc<dyn WallpaperBridge>,
+        preview: Arc<dyn WallpaperPreviewClient>,
+    ) -> Self {
+        Self {
+            requests,
+            bridge,
+            preview,
+            preview_root: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_preview_root(mut self, preview_root: PathBuf) -> Self {
+        self.preview_root = Some(preview_root);
+        self
+    }
+
+    pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
+        let iface = WallpaperDbusInterface {
+            backend: self.clone(),
+            connection: Some(connection.clone()),
+        };
+        let _ = connection
+            .object_server()
+            .at(PORTAL_OBJECT_PATH, iface)
+            .await?;
+        Ok(())
+    }
+
+    async fn begin_request(
+        &self,
+        ctx: PortalCallContext<'_>,
+        handle: OwnedObjectPath,
+    ) -> Result<crate::request::ActiveRequestGuard, crate::request::PortalLifecycleError> {
+        match ctx.connection {
+            Some(conn) => {
+                self.requests
+                    .begin_dbus(conn.clone(), handle, ctx.caller_bus_name.map(str::to_owned))
+                    .await
+            }
+            None => self.requests.begin_local(&handle),
+        }
+    }
+
+    pub async fn set_wallpaper_uri(
+        &self,
+        ctx: PortalCallContext<'_>,
+        handle: OwnedObjectPath,
+        app_id: String,
+        _parent_window: String,
+        uri: String,
+        options: HashMap<String, OwnedValue>,
+    ) -> u32 {
+        let Ok(validated_handle) = validate_owned_object_path(&handle) else {
+            return PORTAL_RESPONSE_OTHER;
+        };
+        let parsed_options = match SetWallpaperOptions::from_portal_options(&options) {
+            Ok(opts) => opts,
+            Err(err) => {
+                debug!(error = %err, "rejected invalid SetWallpaperURI options");
+                return PORTAL_RESPONSE_OTHER;
+            }
+        };
+        let path = match parse_file_uri(&uri) {
+            Ok(path) => path,
+            Err(err) => {
+                debug!(error = %err, "rejected invalid SetWallpaperURI URI");
+                return PORTAL_RESPONSE_OTHER;
+            }
+        };
+        let Ok(req_guard) = self.begin_request(ctx, validated_handle.clone()).await else {
+            return PORTAL_RESPONSE_OTHER;
+        };
+        let cancel_token = req_guard.cancel_token();
+        let response = self
+            .execute_set_wallpaper(
+                &validated_handle,
+                &app_id,
+                path,
+                parsed_options,
+                cancel_token,
+            )
+            .await;
+        req_guard.finish().await;
+        response
+    }
+
+    async fn execute_set_wallpaper(
+        &self,
+        handle: &OwnedObjectPath,
+        app_id: &str,
+        path: PathBuf,
+        options: SetWallpaperOptions,
+        cancel_token: RequestCancelToken,
+    ) -> u32 {
+        let show_preview = options.show_preview;
+        let validated =
+            match tokio::task::spawn_blocking(move || validate_wallpaper_file(&path, show_preview))
+                .await
+            {
+                Ok(Ok(validated)) => validated,
+                Ok(Err(err)) => {
+                    debug!(error = %err, "rejected wallpaper image file");
+                    return PORTAL_RESPONSE_OTHER;
+                }
+                Err(err) => {
+                    warn!(error = %err, "wallpaper validation task panicked");
+                    return PORTAL_RESPONSE_OTHER;
+                }
+            };
+        if cancel_token.is_cancelled() {
+            return PORTAL_RESPONSE_CANCELLED;
+        }
+
+        if show_preview {
+            let preview_req_id = bound_picker_request_id(handle.as_str());
+            let preview_outcome = self
+                .confirm_preview(
+                    &preview_req_id,
+                    app_id,
+                    options.target,
+                    &validated,
+                    &cancel_token,
+                )
+                .await;
+            match preview_outcome {
+                PreviewOutcome::Approved => {}
+                PreviewOutcome::Cancelled => return PORTAL_RESPONSE_CANCELLED,
+                PreviewOutcome::Failed => return PORTAL_RESPONSE_OTHER,
+            }
+        }
+        if cancel_token.is_cancelled() {
+            return PORTAL_RESPONSE_CANCELLED;
+        }
+
+        let canonical_str = validated.canonical_path.to_string_lossy().into_owned();
+        match self
+            .bridge
+            .apply_wallpaper(
+                app_id.to_owned(),
+                canonical_str,
+                options.target.as_wire(),
+                cancel_token,
+            )
+            .await
+        {
+            Ok(()) => PORTAL_RESPONSE_SUCCESS,
+            Err(PortalWallpaperApplyError::Cancelled) => PORTAL_RESPONSE_CANCELLED,
+            Err(err) => {
+                debug!(error = %err, "failed to apply wallpaper via compositor bridge");
+                PORTAL_RESPONSE_OTHER
+            }
+        }
+    }
+
+    async fn confirm_preview(
+        &self,
+        request_id: &str,
+        app_id: &str,
+        target: WallpaperTarget,
+        validated: &ValidatedWallpaper,
+        cancel_token: &RequestCancelToken,
+    ) -> PreviewOutcome {
+        let preview_file = validated
+            .preview_png
+            .as_deref()
+            .and_then(|bytes| write_preview_png(self.preview_root.as_deref(), request_id, bytes));
+        let preview_path = preview_file
+            .as_ref()
+            .map(|(_, path)| path.to_string_lossy().into_owned());
+        let preview_req = WallpaperPreviewRequest {
+            filename: validated.filename.clone(),
+            preview_path,
+            width: validated.width,
+            height: validated.height,
+        };
+        let decision = self
+            .preview
+            .confirm_wallpaper(
+                request_id,
+                app_id,
+                target.as_str(),
+                &preview_req,
+                cancel_token,
+            )
+            .await;
+        drop(preview_file);
+        if cancel_token.is_cancelled() {
+            return PreviewOutcome::Cancelled;
+        }
+        match decision {
+            Ok(true) => PreviewOutcome::Approved,
+            Ok(false) => PreviewOutcome::Cancelled,
+            Err(err) => {
+                debug!(error = %err, "wallpaper preview dialog failed");
+                PreviewOutcome::Failed
+            }
+        }
+    }
+}
+
+enum PreviewOutcome {
+    Approved,
+    Cancelled,
+    Failed,
+}
+
+mod dbus_interface {
+    use std::collections::HashMap;
+
+    use zbus::{Connection, message::Header, zvariant::OwnedObjectPath, zvariant::OwnedValue};
+
+    use super::{WALLPAPER_VERSION, WallpaperBackend};
+
+    pub(super) struct WallpaperDbusInterface {
+        pub(super) backend: WallpaperBackend,
+        pub(super) connection: Option<Connection>,
+    }
+
+    #[zbus::interface(name = "org.freedesktop.impl.portal.Wallpaper")]
+    impl WallpaperDbusInterface {
+        #[zbus(name = "SetWallpaperURI")]
+        pub(super) async fn set_wallpaper_uri(
+            &self,
+            #[zbus(header)] header: Header<'_>,
+            handle: OwnedObjectPath,
+            app_id: String,
+            parent_window: String,
+            uri: String,
+            options: HashMap<String, OwnedValue>,
+        ) -> u32 {
+            let sender = header.sender().map(|s| s.to_string());
+            let ctx = crate::request::PortalCallContext {
+                connection: self.connection.as_ref(),
+                caller_bus_name: sender.as_deref(),
+            };
+            self.backend
+                .set_wallpaper_uri(ctx, handle, app_id, parent_window, uri, options)
+                .await
+        }
+
+        #[zbus(property, name = "version")]
+        pub(super) fn version(&self) -> u32 {
+            WALLPAPER_VERSION
+        }
+    }
+}
+
+use dbus_interface::WallpaperDbusInterface;
+
+#[cfg(test)]
+mod tests;

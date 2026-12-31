@@ -9,9 +9,14 @@ use std::{
 use kylver_core::{Action, Size};
 use kylver_protocol::wayland::{
     client::{
-        kylver_portal_bridge_manager_v1::{InhibitFlag, KylverPortalBridgeManagerV1},
+        kylver_portal_bridge_manager_v1::{
+            InhibitFlag, KylverPortalBridgeManagerV1, WallpaperTarget,
+        },
         kylver_portal_inhibit_v1::KylverPortalInhibitV1,
         kylver_portal_session_monitor_v1::{self, KylverPortalSessionMonitorV1, SessionState},
+        kylver_portal_wallpaper_request_v1::{
+            self, ErrorCode as WallpaperErrorCode, KylverPortalWallpaperRequestV1,
+        },
     },
     server::kylver_portal_session_monitor_v1::SessionState as ServerSessionState,
 };
@@ -26,6 +31,12 @@ use wayland_protocols::wp::idle_inhibit::zv1::client::{
 
 use crate::state::{ClientState, KylverState};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WallpaperReply {
+    Done,
+    Failed(WallpaperErrorCode, String),
+}
+
 #[derive(Default)]
 struct BridgeTestClient {
     manager: Option<KylverPortalBridgeManagerV1>,
@@ -34,6 +45,7 @@ struct BridgeTestClient {
     idle_inhibit_mgr: Option<ZwpIdleInhibitManagerV1>,
     session_states: Vec<SessionState>,
     screensaver_states: Vec<bool>,
+    wallpaper_replies: Vec<WallpaperReply>,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for BridgeTestClient {
@@ -53,7 +65,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for BridgeTestClient {
         {
             match interface.as_str() {
                 "kylver_portal_bridge_manager_v1" if state.manager.is_none() => {
-                    state.manager = Some(registry.bind(name, version.min(1), qh, ()));
+                    state.manager = Some(registry.bind(name, version.min(2), qh, ()));
                 }
                 "wl_compositor" if state.compositor.is_none() => {
                     state.compositor = Some(registry.bind(name, version.min(4), qh, ()));
@@ -85,6 +97,32 @@ impl Dispatch<KylverPortalSessionMonitorV1, ()> for BridgeTestClient {
             } => state.session_states.push(next),
             kylver_portal_session_monitor_v1::Event::ScreensaverActiveChanged { active } => {
                 state.screensaver_states.push(active != 0);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<KylverPortalWallpaperRequestV1, ()> for BridgeTestClient {
+    fn event(
+        state: &mut Self,
+        _proxy: &KylverPortalWallpaperRequestV1,
+        event: kylver_portal_wallpaper_request_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            kylver_portal_wallpaper_request_v1::Event::Done => {
+                state.wallpaper_replies.push(WallpaperReply::Done);
+            }
+            kylver_portal_wallpaper_request_v1::Event::Failed {
+                code: WEnum::Value(code),
+                message,
+            } => {
+                state
+                    .wallpaper_replies
+                    .push(WallpaperReply::Failed(code, message));
             }
             _ => {}
         }
@@ -415,4 +453,216 @@ fn portal_logout_inhibitor_removal_clears_cached_active_portal_flags() {
     assert_eq!(fx.state.idle_tracker.portal_inhibitor_count(), 0);
     assert_eq!(fx.state.idle_tracker.active_portal_flags, 0);
     assert!(fx.state.idle_tracker.active_portal_labels.is_empty());
+}
+
+fn save_solid_png(path: &std::path::Path, rgba: [u8; 4]) {
+    let img = image::RgbaImage::from_pixel(16, 12, image::Rgba(rgba));
+    img.save(path).expect("save solid png");
+}
+
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn oversized_png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(17);
+    ihdr.extend_from_slice(b"IHDR");
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    out.extend_from_slice(&13_u32.to_be_bytes());
+    out.extend_from_slice(&ihdr);
+    out.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+    out
+}
+
+#[test]
+fn portal_wallpaper_applies_background_lockscreen_and_both_targets() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let bg_a = tmp.path().join("bg-a.png");
+    let lock_b = tmp.path().join("lock-b.png");
+    let both_c = tmp.path().join("both-c.png");
+    save_solid_png(&bg_a, [0x10, 0x20, 0x30, 0xff]);
+    save_solid_png(&lock_b, [0x40, 0x50, 0x60, 0xff]);
+    save_solid_png(&both_c, [0x70, 0x80, 0x90, 0xff]);
+
+    let bg_a_canon = std::fs::canonicalize(&bg_a)
+        .expect("canon a")
+        .to_string_lossy()
+        .into_owned();
+    let lock_b_canon = std::fs::canonicalize(&lock_b)
+        .expect("canon b")
+        .to_string_lossy()
+        .into_owned();
+    let both_c_canon = std::fs::canonicalize(&both_c)
+        .expect("canon c")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut fx = BridgeFixture::new("portal-bridge-wallpaper-targets");
+    let mgr = fx.manager();
+
+    let req1 = mgr.set_wallpaper(
+        "org.example.Viewer".to_owned(),
+        bg_a_canon.clone(),
+        WallpaperTarget::Background,
+        &fx.qh,
+        (),
+    );
+    fx.pump();
+    req1.destroy();
+    assert_eq!(
+        fx.client.wallpaper_replies.pop(),
+        Some(WallpaperReply::Done)
+    );
+    assert_eq!(
+        fx.state.theme_store.snapshot().tokens.wallpaper.as_deref(),
+        Some(bg_a_canon.as_str())
+    );
+    assert_eq!(
+        fx.state.lockscreen_wallpaper_path().as_deref(),
+        Some(bg_a_canon.as_str())
+    );
+    assert!(fx.state.wallpaper_status_json()["lockscreen"].is_null());
+
+    let req2 = mgr.set_wallpaper(
+        "org.example.Viewer".to_owned(),
+        lock_b_canon.clone(),
+        WallpaperTarget::Lockscreen,
+        &fx.qh,
+        (),
+    );
+    fx.pump();
+    req2.destroy();
+    assert_eq!(
+        fx.client.wallpaper_replies.pop(),
+        Some(WallpaperReply::Done)
+    );
+    assert_eq!(
+        fx.state.theme_store.snapshot().tokens.wallpaper.as_deref(),
+        Some(bg_a_canon.as_str())
+    );
+    assert_eq!(
+        fx.state.lockscreen_wallpaper_path().as_deref(),
+        Some(lock_b_canon.as_str())
+    );
+    assert_eq!(
+        fx.state.wallpaper_status_json()["lockscreen"]["path"].as_str(),
+        Some(lock_b_canon.as_str())
+    );
+
+    let req3 = mgr.set_wallpaper(
+        "org.example.Viewer".to_owned(),
+        both_c_canon.clone(),
+        WallpaperTarget::Both,
+        &fx.qh,
+        (),
+    );
+    fx.pump();
+    req3.destroy();
+    assert_eq!(
+        fx.client.wallpaper_replies.pop(),
+        Some(WallpaperReply::Done)
+    );
+    assert_eq!(
+        fx.state.theme_store.snapshot().tokens.wallpaper.as_deref(),
+        Some(both_c_canon.as_str())
+    );
+    assert_eq!(
+        fx.state.lockscreen_wallpaper_path().as_deref(),
+        Some(both_c_canon.as_str())
+    );
+    assert!(fx.state.wallpaper_status_json()["lockscreen"].is_null());
+}
+
+#[test]
+fn portal_wallpaper_rejects_bad_paths_formats_and_keeps_sibling_handles_alive() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let valid_png = tmp.path().join("valid.png");
+    save_solid_png(&valid_png, [0xaa, 0xbb, 0xcc, 0xff]);
+    let link_png = tmp.path().join("link.png");
+    std::os::unix::fs::symlink(&valid_png, &link_png).expect("symlink");
+    let fake_png = tmp.path().join("fake.png");
+    std::fs::write(&fake_png, b"not an image").expect("fake");
+    let empty_png = tmp.path().join("empty.png");
+    std::fs::write(&empty_png, b"").expect("empty");
+    let txt_file = tmp.path().join("note.txt");
+    std::fs::write(&txt_file, b"hello").expect("txt");
+    let bomb_png = tmp.path().join("bomb.png");
+    std::fs::write(&bomb_png, oversized_png_header(20_000, 20_000)).expect("bomb");
+
+    let mut fx = BridgeFixture::new("portal-bridge-wallpaper-reject");
+    let mgr = fx.manager();
+    let inhibit = mgr.create_inhibit_handle(
+        "mpv".to_owned(),
+        "video".to_owned(),
+        InhibitFlag::Idle as u32,
+        &fx.qh,
+        (),
+    );
+
+    let cases = [
+        ("relative.png".to_owned(), WallpaperErrorCode::InvalidPath),
+        (
+            format!("{}/../valid.png", tmp.path().display()),
+            WallpaperErrorCode::InvalidPath,
+        ),
+        (
+            format!("{}/bad\nname.png", tmp.path().display()),
+            WallpaperErrorCode::InvalidPath,
+        ),
+        (
+            link_png.to_string_lossy().into_owned(),
+            WallpaperErrorCode::InvalidPath,
+        ),
+        (
+            txt_file.to_string_lossy().into_owned(),
+            WallpaperErrorCode::UnsupportedFormat,
+        ),
+        (
+            fake_png.to_string_lossy().into_owned(),
+            WallpaperErrorCode::UnsupportedFormat,
+        ),
+        (
+            empty_png.to_string_lossy().into_owned(),
+            WallpaperErrorCode::UnsupportedFormat,
+        ),
+        (
+            bomb_png.to_string_lossy().into_owned(),
+            WallpaperErrorCode::UnsupportedFormat,
+        ),
+    ];
+
+    for (path, expected_code) in cases {
+        let req = mgr.set_wallpaper(
+            "org.example.App".to_owned(),
+            path.clone(),
+            WallpaperTarget::Background,
+            &fx.qh,
+            (),
+        );
+        fx.pump();
+        req.destroy();
+        match fx.client.wallpaper_replies.pop() {
+            Some(WallpaperReply::Failed(code, _)) => {
+                assert_eq!(code, expected_code, "unexpected error code for {path}");
+            }
+            other => panic!("expected Failed({expected_code:?}) for {path}, got {other:?}"),
+        }
+    }
+
+    assert!(fx.state.idle_tracker.has_portal_idle_inhibitor());
+    inhibit.destroy();
+    fx.pump();
+    assert!(!fx.state.idle_tracker.has_portal_idle_inhibitor());
 }

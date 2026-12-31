@@ -14,7 +14,7 @@ use std::{
 
 use rustix::event::{EventfdFlags, eventfd};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 mod state;
 mod worker;
@@ -35,6 +35,16 @@ pub enum PortalWaylandError {
 pub enum PortalSessionMonitorEvent {
     StateChanged { state: u32 },
     ScreensaverActiveChanged { active: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PortalWallpaperApplyError {
+    #[error("compositor portal bridge is unavailable: {0}")]
+    Unavailable(String),
+    #[error("compositor rejected wallpaper (code {code}): {message}")]
+    Rejected { code: u32, message: String },
+    #[error("wallpaper request was cancelled")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +73,16 @@ pub(crate) enum PortalWaylandCommand {
     RemoveMonitor {
         id: u64,
     },
+    SetWallpaper {
+        id: u64,
+        app_id: String,
+        path: String,
+        target: u32,
+        reply_tx: oneshot::Sender<Result<(), PortalWallpaperApplyError>>,
+    },
+    CancelWallpaper {
+        id: u64,
+    },
     Shutdown,
 }
 
@@ -70,15 +90,23 @@ pub(crate) enum PortalWaylandCommand {
 pub(crate) struct SharedStatus {
     connected: AtomicBool,
     has_bridge_manager: AtomicBool,
+    bridge_manager_version: AtomicU64,
     connect_count: AtomicU64,
     globals: RwLock<BTreeMap<String, u32>>,
 }
 
 impl SharedStatus {
-    fn set_connected(&self, globals: &BTreeMap<String, (u32, u32)>, has_manager: bool) {
+    fn set_connected(
+        &self,
+        globals: &BTreeMap<String, (u32, u32)>,
+        has_manager: bool,
+        manager_version: u32,
+    ) {
         self.update_globals(globals);
         self.has_bridge_manager
             .store(has_manager, Ordering::Release);
+        self.bridge_manager_version
+            .store(u64::from(manager_version), Ordering::Release);
         self.connected.store(true, Ordering::Release);
         self.connect_count.fetch_add(1, Ordering::AcqRel);
     }
@@ -86,6 +114,7 @@ impl SharedStatus {
     fn set_disconnected(&self) {
         self.connected.store(false, Ordering::Release);
         self.has_bridge_manager.store(false, Ordering::Release);
+        self.bridge_manager_version.store(0, Ordering::Release);
         self.globals
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -103,9 +132,11 @@ impl SharedStatus {
         }
     }
 
-    fn set_has_bridge_manager(&self, has_manager: bool) {
+    fn set_bridge_manager(&self, has_manager: bool, version: u32) {
         self.has_bridge_manager
             .store(has_manager, Ordering::Release);
+        self.bridge_manager_version
+            .store(u64::from(version), Ordering::Release);
     }
 }
 
@@ -134,6 +165,7 @@ impl CommandSender {
 pub struct PortalWaylandClient {
     status: Arc<SharedStatus>,
     cmd_tx: CommandSender,
+    next_wallpaper_id: AtomicU64,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -167,6 +199,7 @@ impl PortalWaylandClient {
         Ok(Self {
             status,
             cmd_tx,
+            next_wallpaper_id: AtomicU64::new(1),
             worker: Mutex::new(Some(handle)),
         })
     }
@@ -244,8 +277,42 @@ impl PortalWaylandClient {
             .send(PortalWaylandCommand::QueryEndResponse { id })
     }
 
+    #[must_use]
+    pub fn bridge_manager_version(&self) -> u32 {
+        u32::try_from(self.status.bridge_manager_version.load(Ordering::Acquire)).unwrap_or(0)
+    }
+
     pub fn remove_monitor(&self, id: u64) -> Result<(), PortalWaylandError> {
         self.cmd_tx.send(PortalWaylandCommand::RemoveMonitor { id })
+    }
+
+    pub fn start_wallpaper(
+        &self,
+        app_id: String,
+        path: String,
+        target: u32,
+    ) -> Result<
+        (
+            u64,
+            oneshot::Receiver<Result<(), PortalWallpaperApplyError>>,
+        ),
+        PortalWaylandError,
+    > {
+        let id = self.next_wallpaper_id.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx.send(PortalWaylandCommand::SetWallpaper {
+            id,
+            app_id,
+            path,
+            target,
+            reply_tx,
+        })?;
+        Ok((id, reply_rx))
+    }
+
+    pub fn cancel_wallpaper(&self, id: u64) -> Result<(), PortalWaylandError> {
+        self.cmd_tx
+            .send(PortalWaylandCommand::CancelWallpaper { id })
     }
 
     pub fn shutdown(&self) {

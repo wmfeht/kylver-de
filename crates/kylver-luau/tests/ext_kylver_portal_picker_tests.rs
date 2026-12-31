@@ -778,3 +778,124 @@ fn portal_picker_renders_window_icon_images_when_present() {
         other => panic!("expected selection summary icon image, got {other:?}"),
     }
 }
+
+#[test]
+fn portal_picker_wallpaper_preview_renders_confirms_cancels_and_guards_stale_actions() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(json!({
+        "request_id": "wp-req-1",
+        "app_id": "org.example.LongImageViewerApp",
+        "mode": "wallpaper-preview",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": false,
+        "cursor_mode": 1,
+        "candidates": [],
+        "wallpaper": {
+            "target": "lockscreen",
+            "filename": "aurora.png",
+            "preview_path": "/run/user/1000/kylver-portal-thumbs/wp-req-1/preview.png",
+            "width": 3840,
+            "height": 2160
+        }
+    }));
+
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open");
+    let tree = mgr.render_modal(id, &ctx).expect("render");
+
+    match find_node_by_key(&tree, "portal-title") {
+        Some(ViewNode::Text { text, .. }) => assert_eq!(text, "Set wallpaper"),
+        other => panic!("expected Set wallpaper heading, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "portal-requester-id") {
+        Some(ViewNode::Text { text, .. }) => {
+            assert_eq!(text, "org.example.LongImageViewerApp");
+        }
+        other => panic!("expected wrapped requester id, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "portal-wallpaper-preview-img") {
+        Some(ViewNode::Image { source, .. }) => {
+            assert_eq!(
+                source,
+                "/run/user/1000/kylver-portal-thumbs/wp-req-1/preview.png"
+            );
+        }
+        other => panic!("expected preview image node, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "portal-wallpaper-target-label") {
+        Some(ViewNode::Text { text, .. }) => assert_eq!(text, "Lock screen"),
+        other => panic!("expected Lock screen target label, got {other:?}"),
+    }
+
+    bridge.clear_calls();
+    mgr.on_action(id, "confirm_wallpaper", json!({ "request_id": "stale-id" }))
+        .expect("stale confirm");
+    assert!(bridge.lock_state().calls.is_empty());
+
+    mgr.on_action(id, "confirm_wallpaper", json!({ "request_id": "wp-req-1" }))
+        .expect("valid confirm");
+    let confirmed = bridge.lock_state().calls.iter().any(|(d, m, p)| {
+        *d == ServiceDomain::Portal
+            && m == "confirm"
+            && p == &json!(["wp-req-1", ["wallpaper"], false])
+    });
+    assert!(confirmed, "expected confirm call for wallpaper preview");
+
+    bridge.push_request(json!({
+        "request_id": "wp-req-2",
+        "app_id": "org.example.Viewer",
+        "mode": "wallpaper-preview",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": false,
+        "cursor_mode": 1,
+        "candidates": [],
+        "wallpaper": {
+            "target": "background",
+            "filename": "sunset.jpg",
+            "width": 1920,
+            "height": 1080
+        }
+    }));
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open 2");
+    let fallback_tree = mgr.render_modal(id, &ctx).expect("render fallback");
+    assert!(find_node_by_key(&fallback_tree, "portal-wallpaper-preview-fallback").is_some());
+    bridge.clear_calls();
+    press_key(&mut mgr, "Escape");
+    let cancelled =
+        bridge.lock_state().calls.iter().any(|(d, m, p)| {
+            *d == ServiceDomain::Portal && m == "cancel" && p == &json!("wp-req-2")
+        });
+    assert!(cancelled, "Escape must cancel wallpaper preview");
+
+    bridge.push_request(json!({
+        "request_id": "wp-req-3",
+        "app_id": "org.example.Viewer",
+        "mode": "wallpaper-preview",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": false,
+        "cursor_mode": 1,
+        "candidates": [],
+        "wallpaper": {
+            "target": "both",
+            "filename": "forest.png",
+            "width": 0,
+            "height": 0
+        }
+    }));
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open 3");
+    bridge.clear_calls();
+    mgr.on_modal_close(id, "outside_click");
+    let closed_cancel =
+        bridge.lock_state().calls.iter().any(|(d, m, p)| {
+            *d == ServiceDomain::Portal && m == "cancel" && p == &json!("wp-req-3")
+        });
+    assert!(closed_cancel, "outside_click must cancel wallpaper preview");
+}

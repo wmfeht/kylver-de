@@ -50,6 +50,27 @@ pub(super) fn polkit_modal_args(active: &PolkitPrompt) -> serde_json::Value {
     args
 }
 
+pub(super) fn portal_picker_modal_args(
+    active: &kylver_services::portal_picker::PortalPickerRequest,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({
+        "request_id": active.request_id,
+        "app_id": active.app_id,
+        "mode": active.mode,
+        "allow_monitors": active.allow_monitors,
+        "allow_windows": active.allow_windows,
+        "multiple": active.multiple,
+        "allow_persist": active.allow_persist,
+        "cursor_mode": active.cursor_mode,
+    });
+    if let (Some(wallpaper), Some(obj)) = (&active.wallpaper, args.as_object_mut())
+        && let Ok(val) = serde_json::to_value(wallpaper)
+    {
+        obj.insert("wallpaper".to_owned(), val);
+    }
+    args
+}
+
 impl ShellHost {
     pub fn attach_polkit_auto_modal(&self) {
         let modal = AutoModal::new(self);
@@ -75,15 +96,7 @@ impl ShellHost {
         self.hub
             .subscribe_slices(&[ServiceSlice::PortalPicker], move |snap| {
                 if let Some(active) = &snap.portal_picker.active {
-                    let args = serde_json::json!({
-                        "request_id": active.request_id,
-                        "app_id": active.app_id,
-                        "allow_monitors": active.allow_monitors,
-                        "allow_windows": active.allow_windows,
-                        "multiple": active.multiple,
-                        "allow_persist": active.allow_persist,
-                        "cursor_mode": active.cursor_mode,
-                    });
+                    let args = portal_picker_modal_args(active);
                     modal.open(PORTAL_PICKER_MODAL_EXTENSION_ID, args, |h| {
                         h.portal_picker().snapshot().active.is_some()
                     });

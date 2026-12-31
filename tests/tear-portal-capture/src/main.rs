@@ -4,6 +4,7 @@ mod image_capture;
 mod local_box;
 mod portal_inhibit;
 mod portal_screencast;
+mod portal_wallpaper;
 mod session_lock_idle;
 mod wayland_util;
 
@@ -15,6 +16,7 @@ fn main() {
         Box::new(session_lock_idle::WaylandSessionLockIdleTest),
         Box::new(portal_screencast::PortalScreencastPipewireTest),
         Box::new(portal_inhibit::PortalInhibitTest),
+        Box::new(portal_wallpaper::PortalWallpaperTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-portal-capture host error: {err}");

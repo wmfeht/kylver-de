@@ -205,11 +205,13 @@ fn check_picker_shutdown(hub: &ServiceHub, picker_hits: &AtomicUsize, polkit_hit
         .enqueue_test_request(PortalPickerRequest {
             request_id: "hub-pick-1".to_owned(),
             app_id: "org.mozilla.firefox".to_owned(),
+            mode: crate::portal_picker::PortalPickerMode::ScreenCast,
             allow_monitors: true,
             allow_windows: true,
             multiple: false,
             allow_persist: false,
             cursor_mode: 1,
+            wallpaper: None,
             candidates: vec![PortalCandidate {
                 id: "DP-1".to_owned(),
                 kind: PortalSourceKind::Monitor,
