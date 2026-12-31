@@ -552,3 +552,92 @@ fn xx_hotkey_global_hidden_from_sandboxed_clients() {
             .any(|g| g == "kylver_portal_bridge_manager_v1")
     );
 }
+
+#[test]
+fn xx_hotkey_unknown_modifier_bits_revokes_prior_binding_and_releases_held() {
+    let (mut display, mut state) = new_test_state("kylver-hotkeys-unknown-mods");
+    let (srv, cli) = UnixStream::pair().expect("pair");
+    let _server_client = display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(cli).expect("conn");
+    let mut queue = conn.new_event_queue::<HotkeyTestClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut data = HotkeyTestClient::default();
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut data);
+
+    let xx_mgr = data.xx_mgr.clone().expect("xx_hotkey_manager_v1");
+    let hk = xx_mgr.create_hotkey(&qh, ());
+    hk.set_key_trigger(b'm' as u32, Modifier::Ctrl as u32 | Modifier::Alt as u32);
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut data);
+    assert_eq!(state.hotkeys.len(), 1);
+
+    state.handle_key_event(Keycode::new(EV_LEFTCTRL + 8), KeyState::Pressed, 10);
+    state.handle_key_event(Keycode::new(EV_LEFTALT + 8), KeyState::Pressed, 11);
+    state.handle_key_event(Keycode::new(EV_M + 8), KeyState::Pressed, 12);
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut data);
+    assert_eq!(data.triggered.len(), 1);
+
+    hk.set_key_trigger(b'm' as u32, 0x10 | Modifier::Ctrl as u32);
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut data);
+    assert!(
+        state.hotkeys.is_empty(),
+        "unknown modifier bits must remove prior binding from engine"
+    );
+    assert_eq!(state.xx_hotkey.bound_count(), 0);
+    assert_eq!(data.released.len(), 1);
+    assert_eq!(data.revoked.len(), 1);
+    assert_eq!(data.revoked[0].0, WEnum::Value(XxDenyReason::Unknown));
+    hk.set_button_trigger(BTN_SIDE, 0);
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut data);
+    assert_eq!(state.hotkeys.len(), 1);
+
+    hk.set_button_trigger(BTN_SIDE, 0x20);
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut data);
+    assert!(
+        state.hotkeys.is_empty(),
+        "unknown button modifier bits must remove prior binding from engine"
+    );
+    assert_eq!(data.revoked.len(), 2);
+}
+
+#[test]
+fn pointer_button_hotkey_orphan_release_stays_suppressed_and_clears_on_normal_release() {
+    let (mut display, mut state) = new_test_state("kylver-hotkeys-btn-suppress");
+    let (srv, cli) = UnixStream::pair().expect("pair");
+    let _server_client = display
+        .handle()
+        .insert_client(srv, Arc::new(ClientState::default()))
+        .expect("insert client");
+    let conn = Connection::from_socket(cli).expect("conn");
+    let mut queue = conn.new_event_queue::<HotkeyTestClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut data = HotkeyTestClient::default();
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut data);
+
+    let xx_mgr = data.xx_mgr.clone().expect("xx_hotkey_manager_v1");
+    let hk = xx_mgr.create_hotkey(&qh, ());
+    hk.set_button_trigger(BTN_SIDE, 0);
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut data);
+
+    state.apply_pointer_button(BTN_SIDE, ButtonState::Pressed, 10);
+    state.apply_pointer_button(BTN_SIDE, ButtonState::Released, 20);
+    assert!(
+        !state.is_pointer_button_suppressed(BTN_SIDE),
+        "normal release must clear suppressed_pointer_buttons"
+    );
+
+    state.apply_pointer_button(BTN_SIDE, ButtonState::Pressed, 30);
+    assert!(state.is_pointer_button_suppressed(BTN_SIDE));
+    hk.set_key_trigger(b'm' as u32, Modifier::Ctrl as u32 | Modifier::Alt as u32);
+    pump_client(&mut display, &mut state, &conn, &mut queue, &mut data);
+    assert_eq!(data.released.len(), 2);
+    state.apply_pointer_button(BTN_SIDE, ButtonState::Released, 40);
+    assert!(
+        !state.is_pointer_button_suppressed(BTN_SIDE),
+        "orphan release must consume and clear suppressed_pointer_buttons"
+    );
+}

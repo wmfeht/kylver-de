@@ -179,6 +179,27 @@ fn apply_xx_trigger(state: &mut KylverState, resource: &XxHotkeyV1, trigger: Hot
     }
 }
 
+fn reject_xx_trigger(
+    state: &mut KylverState,
+    resource: &XxHotkeyV1,
+    reason: HotkeyDenyReason,
+    message: String,
+) {
+    let existing_id = state
+        .xx_hotkey
+        .hotkeys
+        .get(&resource.id())
+        .and_then(|rec| rec.engine_id);
+    if let Some(prev) = existing_id {
+        let now_ms = state.elapsed_ms();
+        let actions = state.hotkeys.revoke(prev, reason, message, now_ms);
+        state.dispatch_hotkey_actions(actions);
+        state.push_shell_state_snapshot();
+    } else if resource.is_alive() {
+        resource.revoked(reason.to_xx_wire(), message);
+    }
+}
+
 fn remove_xx_hotkey(state: &mut KylverState, obj_id: &ObjectId) {
     let Some(removed) = state.xx_hotkey.hotkeys.remove(obj_id) else {
         return;
@@ -297,8 +318,10 @@ impl Dispatch<XxHotkeyV1, ()> for KylverState {
             }
             xx_hotkey_v1::Request::SetKeyTrigger { keysym, modifiers } => {
                 let Some(mods) = modifiers_from_wire(modifiers) else {
-                    resource.revoked(
-                        HotkeyDenyReason::InvalidTrigger.to_xx_wire(),
+                    reject_xx_trigger(
+                        state,
+                        resource,
+                        HotkeyDenyReason::InvalidTrigger,
                         "unknown modifier bits".to_owned(),
                     );
                     return;
@@ -308,8 +331,10 @@ impl Dispatch<XxHotkeyV1, ()> for KylverState {
             }
             xx_hotkey_v1::Request::SetButtonTrigger { button, modifiers } => {
                 let Some(mods) = modifiers_from_wire(modifiers) else {
-                    resource.revoked(
-                        HotkeyDenyReason::InvalidTrigger.to_xx_wire(),
+                    reject_xx_trigger(
+                        state,
+                        resource,
+                        HotkeyDenyReason::InvalidTrigger,
                         "unknown modifier bits".to_owned(),
                     );
                     return;

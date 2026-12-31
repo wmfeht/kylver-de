@@ -503,7 +503,8 @@ impl KylverState {
             if !hk.actions.is_empty() {
                 self.dispatch_hotkey_actions(hk.actions);
             }
-            if hk.consume || self.suppressed_pointer_buttons.remove(&button) {
+            let was_suppressed = self.suppressed_pointer_buttons.remove(&button);
+            if hk.consume || was_suppressed {
                 return;
             }
         }
@@ -517,6 +518,7 @@ impl KylverState {
                 self.dispatch_hotkey_actions(hk.actions);
             }
             if hk.consume {
+                self.suppressed_pointer_buttons.insert(button);
                 return;
             }
         }
@@ -538,5 +540,10 @@ impl KylverState {
             return;
         }
         self.deliver_pointer_button_to_seat(input);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_pointer_button_suppressed(&self, button: u32) -> bool {
+        self.suppressed_pointer_buttons.contains(&button)
     }
 }

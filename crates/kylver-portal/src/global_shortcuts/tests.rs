@@ -34,6 +34,7 @@ use crate::request::validate_object_path;
 struct RecordingBridge {
     opened_events: Mutex<Vec<(String, String)>>,
     bound_events: Mutex<Vec<(String, String, Vec<ShortcutDescriptor>)>>,
+    unbound_events: Mutex<Vec<(String, String, String)>>,
     closed_events: Mutex<Vec<(String, String)>>,
     event_rxs: Mutex<HashMap<String, mpsc::UnboundedReceiver<PortalHotkeyEvent>>>,
 }
@@ -43,6 +44,7 @@ impl RecordingBridge {
         Self {
             opened_events: Mutex::new(Vec::new()),
             bound_events: Mutex::new(Vec::new()),
+            unbound_events: Mutex::new(Vec::new()),
             closed_events: Mutex::new(Vec::new()),
             event_rxs: Mutex::new(HashMap::new()),
         }
@@ -92,6 +94,17 @@ impl GlobalShortcutsBridge for RecordingBridge {
                 session_handle.to_owned(),
                 app_id.to_owned(),
                 shortcuts.to_vec(),
+            ));
+    }
+
+    fn on_shortcut_unbound(&self, session_handle: &str, app_id: &str, shortcut_id: &str) {
+        self.unbound_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((
+                session_handle.to_owned(),
+                app_id.to_owned(),
+                shortcut_id.to_owned(),
             ));
     }
 
@@ -503,6 +516,17 @@ async fn configure_shortcuts_and_revocation_update_store_and_session() {
             .expect("saved ptt shortcut present")
             .enabled
     );
+    assert_eq!(
+        *bridge
+            .unbound_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        vec![(
+            s1.to_string(),
+            "org.example.Voice".to_owned(),
+            "ptt".to_owned(),
+        )]
+    );
 }
 
 #[test]
@@ -515,7 +539,6 @@ fn dbus_interface_exposes_global_shortcuts_v2_contract() {
             SessionRegistry::new(),
             Arc::new(RecordingBridge::new()),
         ),
-        connection: None,
     };
     assert_eq!(
         GlobalShortcutsDbusInterface::name(),
@@ -540,5 +563,95 @@ fn dbus_interface_exposes_global_shortcuts_v2_contract() {
     assert!(
         xml.contains("name=\"version\" type=\"u\" access=\"read\""),
         "missing version property in XML: {xml}"
+    );
+}
+
+#[tokio::test]
+async fn configure_shortcuts_reconciles_sibling_session_for_same_app() {
+    let dir = TempDirGuard::new("sibling-reconcile");
+    let store = AppShortcutsStore::at_path(dir.path().join("app-shortcuts.toml"));
+    let bridge = Arc::new(RecordingBridge::new());
+    let prompt = Arc::new(MockPromptClient::approving(Some(vec![
+        ShortcutApprovalDecision {
+            id: "overlay".to_owned(),
+            trigger: "F9".to_owned(),
+            enabled: true,
+        },
+    ])));
+    let backend = GlobalShortcutsBackend::with_deps(
+        RequestRegistry::new(),
+        SessionRegistry::new(),
+        Arc::clone(&bridge) as Arc<dyn GlobalShortcutsBridge>,
+        store,
+        Arc::clone(&prompt) as Arc<dyn GlobalShortcutsPromptClient>,
+    );
+    let h1 = validate_object_path("/org/freedesktop/portal/desktop/request/1/sr1").expect("h1");
+    let s1 = validate_object_path("/org/freedesktop/portal/desktop/session/1/sr1").expect("s1");
+    let h2 = validate_object_path("/org/freedesktop/portal/desktop/request/1/sr2").expect("h2");
+    let s2 = validate_object_path("/org/freedesktop/portal/desktop/session/1/sr2").expect("s2");
+    let _ = backend
+        .create_session(
+            None,
+            Some(":1.60".to_owned()),
+            h1,
+            s1.clone(),
+            "org.example.Sibling".to_owned(),
+            HashMap::new(),
+        )
+        .await;
+    let _ = backend
+        .create_session(
+            None,
+            Some(":1.61".to_owned()),
+            h2.clone(),
+            s2.clone(),
+            "org.example.Sibling".to_owned(),
+            HashMap::new(),
+        )
+        .await;
+    let mut opts = HashMap::new();
+    opts.insert(
+        "preferred_trigger".to_owned(),
+        OwnedValue::from(Str::from("F9".to_owned())),
+    );
+    let (code, _) = backend
+        .bind_shortcuts(
+            PortalCallContext::local_caller(":1.61"),
+            h2,
+            s2.clone(),
+            vec![("overlay".to_owned(), opts)],
+            String::new(),
+            HashMap::new(),
+        )
+        .await;
+    assert_eq!(code, PORTAL_RESPONSE_SUCCESS);
+    assert_eq!(
+        backend.shortcuts_for_session(s2.as_str()).expect("s2")[0].trigger_description,
+        "F9"
+    );
+
+    *prompt
+        .next_decision
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(vec![ShortcutApprovalDecision {
+            id: "overlay".to_owned(),
+            trigger: "F9".to_owned(),
+            enabled: false,
+        }]);
+    assert!(
+        backend
+            .configure_shortcuts_and_wait(
+                PortalCallContext::local_caller(":1.60"),
+                s1,
+                String::new(),
+                HashMap::new(),
+            )
+            .await
+    );
+    assert_eq!(
+        backend.shortcuts_for_session(s2.as_str()).expect("s2")[0].trigger_description,
+        "",
+        "sibling session must be cleared when ConfigureShortcuts disables shared app shortcut"
     );
 }

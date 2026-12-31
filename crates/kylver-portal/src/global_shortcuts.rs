@@ -207,7 +207,6 @@ impl GlobalShortcutsBackend {
     pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
         let iface = GlobalShortcutsDbusInterface {
             backend: self.clone(),
-            connection: Some(connection.clone()),
         };
         let _ = connection
             .object_server()
@@ -246,6 +245,15 @@ impl GlobalShortcutsBackend {
         connection: Option<&Connection>,
         cfg: &AppShortcutsConfig,
     ) {
+        self.reconcile_sessions_inner(connection, cfg, None).await;
+    }
+
+    async fn reconcile_sessions_inner(
+        &self,
+        connection: Option<&Connection>,
+        cfg: &AppShortcutsConfig,
+        app_filter: Option<&str>,
+    ) {
         let updates: Vec<(String, String, Vec<ShortcutDescriptor>)> = {
             let mut guard = self
                 .sessions
@@ -253,6 +261,9 @@ impl GlobalShortcutsBackend {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut changed = Vec::new();
             for (session_handle, session) in guard.iter_mut() {
+                if app_filter.is_some_and(|target| session.app_id != target) {
+                    continue;
+                }
                 let mut next = session.shortcuts.clone();
                 let mut dirty = false;
                 for sc in &mut next {
@@ -652,7 +663,7 @@ impl GlobalShortcutsBackend {
 
         let cfg = self.store.load();
         let req_ids: Vec<&str> = parsed.iter().map(|sc| sc.id.as_str()).collect();
-        let final_descriptors = if cfg.has_all_shortcut_ids(&app_id, &req_ids) {
+        let (final_descriptors, updated_cfg) = if cfg.has_all_shortcut_ids(&app_id, &req_ids) {
             let resolved = Self::resolve_saved_descriptors(&cfg, &app_id, &parsed);
             if descriptions_differ(&cfg, &app_id, &resolved) {
                 let _ = self.store.update(|c| {
@@ -667,7 +678,7 @@ impl GlobalShortcutsBackend {
                     }
                 });
             }
-            resolved
+            (resolved, None)
         } else {
             let items = Self::build_approval_items(&cfg, &app_id, &parsed);
             let request_id = bound_picker_request_id(handle.as_str());
@@ -696,7 +707,7 @@ impl GlobalShortcutsBackend {
                     return (PORTAL_RESPONSE_OTHER, HashMap::new());
                 }
             };
-            if let Err(err) = self.store.update(|c| {
+            let saved_cfg = match self.store.update(|c| {
                 for (sc, raw_trigger, enabled) in &applied {
                     c.upsert_shortcut(
                         &app_id,
@@ -707,9 +718,16 @@ impl GlobalShortcutsBackend {
                     );
                 }
             }) {
-                warn!(error = %err, "failed to persist app-shortcuts.toml");
-            }
-            applied.into_iter().map(|(sc, _, _)| sc).collect()
+                Ok(next) => Some(next),
+                Err(err) => {
+                    warn!(error = %err, "failed to persist app-shortcuts.toml");
+                    None
+                }
+            };
+            (
+                applied.into_iter().map(|(sc, _, _)| sc).collect(),
+                saved_cfg,
+            )
         };
 
         let Some(bound_app_id) = self.replace_owned_shortcuts(
@@ -730,6 +748,10 @@ impl GlobalShortcutsBackend {
         if let Some(conn) = ctx.connection {
             let _ = self
                 .emit_shortcuts_changed(conn, validated_session.clone(), &final_descriptors)
+                .await;
+        }
+        if let Some(ref cfg) = updated_cfg {
+            self.reconcile_sessions_inner(ctx.connection, cfg, Some(&bound_app_id))
                 .await;
         }
 
@@ -781,7 +803,7 @@ impl GlobalShortcutsBackend {
         let Ok(applied) = Self::apply_decisions_to_descriptors(&combined, &decisions) else {
             return false;
         };
-        if let Err(err) = self.store.update(|c| {
+        let updated_cfg = match self.store.update(|c| {
             for (sc, raw_trigger, enabled) in &applied {
                 c.upsert_shortcut(
                     &app_id,
@@ -792,8 +814,12 @@ impl GlobalShortcutsBackend {
                 );
             }
         }) {
-            warn!(error = %err, "failed to persist configured app-shortcuts.toml");
-        }
+            Ok(next) => Some(next),
+            Err(err) => {
+                warn!(error = %err, "failed to persist configured app-shortcuts.toml");
+                None
+            }
+        };
         let updated: Vec<ShortcutDescriptor> = applied.into_iter().map(|(sc, _, _)| sc).collect();
         let Some(bound_app_id) =
             self.replace_owned_shortcuts(validated_session.as_str(), ctx.caller_bus_name, &updated)
@@ -805,6 +831,10 @@ impl GlobalShortcutsBackend {
         if let Some(conn) = ctx.connection {
             let _ = self
                 .emit_shortcuts_changed(conn, validated_session, &updated)
+                .await;
+        }
+        if let Some(ref cfg) = updated_cfg {
+            self.reconcile_sessions_inner(ctx.connection, cfg, Some(&bound_app_id))
                 .await;
         }
         true
@@ -982,6 +1012,11 @@ async fn run_event_forwarder(
                     let _ = backend.store.update(|cfg| {
                         let _ = cfg.set_enabled(&app_id, &shortcut_id, false);
                     });
+                    backend.bridge.on_shortcut_unbound(
+                        session_handle.as_str(),
+                        &app_id,
+                        &shortcut_id,
+                    );
                 }
                 if let Some((_, updated)) = backend.update_single_shortcut_trigger(
                     session_handle.as_str(),
@@ -1021,7 +1056,6 @@ mod dbus_interface {
 
     pub(super) struct GlobalShortcutsDbusInterface {
         pub(super) backend: GlobalShortcutsBackend,
-        pub(super) connection: Option<Connection>,
     }
 
     #[zbus::interface(name = "org.freedesktop.impl.portal.GlobalShortcuts")]
@@ -1029,6 +1063,7 @@ mod dbus_interface {
         #[zbus(name = "CreateSession")]
         pub(super) async fn create_session(
             &self,
+            #[zbus(connection)] connection: &Connection,
             #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             session_handle: OwnedObjectPath,
@@ -1038,7 +1073,7 @@ mod dbus_interface {
             let sender = header.sender().map(|s| s.to_string());
             self.backend
                 .create_session(
-                    self.connection.as_ref(),
+                    Some(connection),
                     sender,
                     handle,
                     session_handle,
@@ -1061,8 +1096,13 @@ mod dbus_interface {
         }
 
         #[zbus(name = "BindShortcuts")]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "D-Bus BindShortcuts signature requires 5 args plus injected zbus connection and header"
+        )]
         pub(super) async fn bind_shortcuts(
             &self,
+            #[zbus(connection)] connection: &Connection,
             #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             session_handle: OwnedObjectPath,
@@ -1072,7 +1112,7 @@ mod dbus_interface {
         ) -> (u32, HashMap<String, OwnedValue>) {
             let sender = header.sender().map(|s| s.to_string());
             let ctx = PortalCallContext {
-                connection: self.connection.as_ref(),
+                connection: Some(connection),
                 caller_bus_name: sender.as_deref(),
             };
             self.backend
@@ -1090,6 +1130,7 @@ mod dbus_interface {
         #[zbus(name = "ConfigureShortcuts")]
         pub(super) async fn configure_shortcuts(
             &self,
+            #[zbus(connection)] connection: &Connection,
             #[zbus(header)] header: Header<'_>,
             session_handle: OwnedObjectPath,
             parent_window: String,
@@ -1097,10 +1138,10 @@ mod dbus_interface {
         ) {
             let sender = header.sender().map(|s| s.to_string());
             let backend = self.backend.clone();
-            let conn = self.connection.clone();
+            let conn = connection.clone();
             tokio::spawn(async move {
                 let ctx = PortalCallContext {
-                    connection: conn.as_ref(),
+                    connection: Some(&conn),
                     caller_bus_name: sender.as_deref(),
                 };
                 let _ = backend
