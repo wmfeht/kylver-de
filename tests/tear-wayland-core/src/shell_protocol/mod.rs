@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod actions;
-mod client;
+pub mod client;
 mod invariants;
 
 use kylver_compositor::state::KylverState;
