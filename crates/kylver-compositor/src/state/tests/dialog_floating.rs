@@ -885,7 +885,7 @@ fn bundled_portal_rules_float_and_user_enabled_false_suppresses() {
         "bundled rules/*.toml must load with zero errors, got {:?}",
         state.rules_store.last_errors()
     );
-    assert_eq!(state.rules_store.rules().len(), 7);
+    assert_eq!(state.rules_store.rules().len(), 8);
 
     let shell = client.shell(6, 6);
     let base = shell.window();

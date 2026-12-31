@@ -724,3 +724,79 @@ fn unfocused_multiplier_theme_fallback_and_fullscreen_exemption() {
     assert!(fs_active.blur_enabled);
     assert!(fs_active.forces_compositing());
 }
+
+#[test]
+fn user_override_floating_false_wins_over_lower_priority_default_and_clamps_size() {
+    let input = WindowRuleInput {
+        app_id: "org.kylver.Settings",
+        title: "Kylver Settings",
+        ..WindowRuleInput::default()
+    };
+    let mut default_rule = with_placement(
+        make_rule(
+            "kylver-settings.toml",
+            -100,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("org.kylver.Settings".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    default_rule
+        .config
+        .placement
+        .as_mut()
+        .expect("placement")
+        .initial_size = Some([1200, 760]);
+
+    let default_placement = resolve_placement(std::slice::from_ref(&default_rule), input)
+        .expect("default placement")
+        .1;
+    assert_eq!(
+        resolve_initial_placement(DialogSignals::default(), Some(default_placement)),
+        InitialPlacement::Float {
+            centered: true,
+            center_on_parent: true,
+            initial_size: Some(Size::new(1200, 760)),
+        }
+    );
+
+    let mut user_override = with_placement(
+        make_rule(
+            "a-settings-tiled.toml",
+            0,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("org.kylver.Settings".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        false,
+        false,
+    );
+    user_override.layer = RuleSourceLayer::User;
+
+    let rules = vec![default_rule, user_override];
+    let (winner, section) = resolve_placement(&rules, input).expect("override winner");
+    assert_eq!(winner.filename, "a-settings-tiled.toml");
+    assert_eq!(winner.layer, RuleSourceLayer::User);
+    assert_eq!(
+        resolve_initial_placement(DialogSignals::default(), Some(section)),
+        InitialPlacement::Tiled
+    );
+
+    let small_usable = Rect::new(0.0, 36.0, 1280.0, 684.0);
+    let small_rect = centered_floating_rect(small_usable, small_usable, (1200.0, 796.0));
+    assert_eq!(small_rect.y, 36.0);
+    assert_eq!(small_rect.height, 684.0);
+    assert!(small_rect.width <= 1280.0);
+
+    let ultrawide_usable = Rect::new(0.0, 36.0, 3440.0, 1404.0);
+    let ultrawide_rect =
+        centered_floating_rect(ultrawide_usable, ultrawide_usable, (1200.0, 796.0));
+    assert_eq!(ultrawide_rect.width, 1200.0);
+    assert_eq!(ultrawide_rect.height, 796.0);
+    assert_eq!(ultrawide_rect.x, (3440.0 - 1200.0) * 0.5);
+    assert_eq!(ultrawide_rect.y, 36.0 + (1404.0 - 796.0) * 0.5);
+}

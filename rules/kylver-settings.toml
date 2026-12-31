@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT
+
+[rule]
+id = "kylver-settings"
+label = "Kylver Settings"
+# Keep below default user rule priority (0) so exact-match user overrides win regardless of filename.
+priority = -100
+
+[match]
+app_id = { mode = "exact", value = "org.kylver.Settings" }
+
+[placement]
+floating = true
+centered = true
+initial_size = [1200, 760]

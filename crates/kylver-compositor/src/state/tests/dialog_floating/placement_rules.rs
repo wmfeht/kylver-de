@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: MIT
 
+use std::os::fd::AsFd;
+
+use rustix::fs::{MemfdFlags, memfd_create};
+use wayland_client::protocol::{
+    wl_buffer::WlBuffer,
+    wl_shm::{Format, WlShm},
+};
+
 use super::*;
 
 #[test]
@@ -309,4 +317,266 @@ fn end_grab_drag_detach_syncs_dialog_parents_and_overview_toggle_keeps_fullscree
             .fullscreen,
         "ToggleFloating during overview must not clear fullscreen on parent"
     );
+}
+
+fn shm_rect_buffer(client: &DesktopClient, width: i32, height: i32) -> WlBuffer {
+    let shm = client.bind::<WlShm>(1);
+    let qh = client.queue.handle();
+    let memfd =
+        memfd_create(c"kylver-settings-rule-test", MemfdFlags::CLOEXEC).expect("memfd_create");
+    let file = std::fs::File::from(memfd);
+    let len = width * height * 4;
+    file.set_len(len.try_into().expect("positive size"))
+        .expect("set_len");
+    let pool = shm.create_pool(file.as_fd(), len, &qh, ());
+    pool.create_buffer(0, width, height, width * 4, Format::Argb8888, &qh, ())
+}
+
+fn repo_rules_dir() -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+    assert!(dir.is_dir(), "expected repo rules/ directory");
+    dir
+}
+
+#[test]
+fn bundled_settings_rule_floats_centers_sizes_and_allows_manual_tiling() {
+    let repo_rules = repo_rules_dir();
+
+    let (mut display, mut state, mut client) =
+        desktop("kylver-rules-settings-test", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    state.reload_rules_from_dirs(vec![repo_rules], None);
+    assert!(
+        state.rules_store.last_errors().is_empty(),
+        "bundled rules/*.toml must load with zero errors, got {:?}",
+        state.rules_store.last_errors()
+    );
+
+    let shell = client.shell(6, 6);
+    let base = shell.window();
+    let base_id = client.map(&mut display, &mut state, &base);
+    let base_rect_before = state.core.window(base_id).expect("base").desired_pose.rect;
+    let base_size_before = client.events.last_size;
+    let base_hist_before = toplevel_configure_len(&client, &base);
+
+    let settings = shell.window();
+    settings.top.set_app_id("org.kylver.Settings".to_owned());
+    settings.top.set_title("Kylver Settings".to_owned());
+    let settings_id = client.map(&mut display, &mut state, &settings);
+
+    assert_toplevel_no_split_configures_since(
+        &client,
+        &base,
+        base_hist_before,
+        base_size_before,
+        "settings rule base",
+    );
+    assert_toplevel_first_configure_floating(&client, &settings, "settings rule");
+
+    let settings_top_id = settings.top.id().protocol_id();
+    let (first_size, _) = client
+        .events
+        .toplevel_configure_history
+        .get(&settings_top_id)
+        .and_then(|h| h.first())
+        .expect("initial configure for settings");
+    assert_eq!(*first_size, (1200, 760));
+
+    let usable = Rect::new(0.0, 36.0, 1600.0, 864.0);
+    let insets = crate::ssd_input::floating_window_ssd_insets(
+        &state,
+        settings_id,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+    let settings_win = state.core.window(settings_id).expect("settings");
+    assert!(
+        settings_win.floating,
+        "bundled kylver-settings.toml must float org.kylver.Settings"
+    );
+    assert_eq!(
+        settings_win.desired_pose.rect.width,
+        1200.0 + insets.left + insets.right
+    );
+    assert_eq!(
+        settings_win.desired_pose.rect.height,
+        760.0 + insets.top + insets.bottom
+    );
+    assert_centered_over(settings_win.desired_pose.rect, usable, "settings rule");
+    assert_eq!(
+        state
+            .core
+            .window(base_id)
+            .expect("base after")
+            .desired_pose
+            .rect,
+        base_rect_before,
+        "tiled window must not reflow when Settings opens"
+    );
+
+    let buf = shm_rect_buffer(&client, 1200, 760);
+    settings.surface.attach(Some(&buf), 0, 0);
+    settings.surface.commit();
+    client.pump(&mut display, &mut state);
+
+    state.dispatch(Action::ToggleFloating { id: settings_id });
+    assert!(
+        !state
+            .core
+            .window(settings_id)
+            .expect("settings tiled")
+            .floating,
+        "user must be able to manually tile Settings"
+    );
+
+    settings.top.set_title("Kylver Settings — Audio".to_owned());
+    settings.surface.commit();
+    client.pump(&mut display, &mut state);
+    assert!(
+        !state
+            .core
+            .window(settings_id)
+            .expect("settings remains tiled")
+            .floating,
+        "manual tiling must stick across subsequent title updates and commits"
+    );
+
+    state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));
+}
+
+#[test]
+fn bundled_settings_rule_clamps_on_small_display_and_stays_compact_on_ultrawide() {
+    let repo_rules = repo_rules_dir();
+
+    let (mut small_display, mut small_state, mut small_client) =
+        desktop("kylver-rules-settings-small", Size::new(1280, 720));
+    small_state.dispatch(Action::SetTopInset(36));
+    small_state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    small_state.reload_rules_from_dirs(vec![repo_rules.clone()], None);
+    let small_shell = small_client.shell(6, 6);
+    let small_settings = small_shell.window();
+    small_settings
+        .top
+        .set_app_id("org.kylver.Settings".to_owned());
+    let small_id = small_client.map(&mut small_display, &mut small_state, &small_settings);
+    let small_rect = small_state
+        .core
+        .window(small_id)
+        .expect("small settings")
+        .desired_pose
+        .rect;
+    assert!(small_state.core.window(small_id).expect("win").floating);
+    assert_eq!(small_rect.y, 36.0);
+    assert_eq!(small_rect.height, 684.0);
+    assert!(small_rect.width <= 1280.0);
+    small_state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));
+
+    let (mut wide_display, mut wide_state, mut wide_client) =
+        desktop("kylver-rules-settings-wide", Size::new(3440, 1440));
+    wide_state.dispatch(Action::SetTopInset(36));
+    wide_state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+    wide_state.reload_rules_from_dirs(vec![repo_rules], None);
+    let wide_shell = wide_client.shell(6, 6);
+    let wide_settings = wide_shell.window();
+    wide_settings
+        .top
+        .set_app_id("org.kylver.Settings".to_owned());
+    let wide_id = wide_client.map(&mut wide_display, &mut wide_state, &wide_settings);
+    let wide_insets = crate::ssd_input::floating_window_ssd_insets(
+        &wide_state,
+        wide_id,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+    let wide_usable = Rect::new(0.0, 36.0, 3440.0, 1404.0);
+    let wide_win = wide_state.core.window(wide_id).expect("wide settings");
+    assert!(wide_win.floating);
+    assert_eq!(
+        wide_win.desired_pose.rect.width,
+        1200.0 + wide_insets.left + wide_insets.right
+    );
+    assert_eq!(
+        wide_win.desired_pose.rect.height,
+        760.0 + wide_insets.top + wide_insets.bottom
+    );
+    assert_centered_over(
+        wide_win.desired_pose.rect,
+        wide_usable,
+        "ultrawide settings",
+    );
+    wide_state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));
+}
+
+#[test]
+fn user_rules_override_bundled_settings_default_by_priority_and_filename() {
+    let repo_rules = repo_rules_dir();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let user_rules = tmp.path().join("rules");
+    std::fs::create_dir_all(&user_rules).expect("mkdir user rules");
+
+    let (mut display, mut state, mut client) =
+        desktop("kylver-rules-settings-override", Size::new(1600, 900));
+    state.dispatch(Action::SetTopInset(36));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.master".into()));
+
+    let early_override = user_rules.join("a-settings-tiled.toml");
+    std::fs::write(
+        &early_override,
+        r#"
+[match]
+app_id = { mode = "exact", value = "org.kylver.Settings" }
+
+[placement]
+floating = false
+"#,
+    )
+    .expect("write early user override");
+    state.reload_rules_from_dirs(
+        vec![repo_rules.clone(), user_rules.clone()],
+        Some(user_rules.clone()),
+    );
+    assert!(state.rules_store.last_errors().is_empty());
+
+    let shell = client.shell(6, 6);
+    let tiled_by_rule = shell.window();
+    tiled_by_rule
+        .top
+        .set_app_id("org.kylver.Settings".to_owned());
+    let tiled_id = client.map(&mut display, &mut state, &tiled_by_rule);
+    assert!(
+        !state
+            .core
+            .window(tiled_id)
+            .expect("settings overridden tiled")
+            .floating,
+        "exact-match user rule at default priority must override bundled kylver-settings.toml"
+    );
+
+    std::fs::remove_file(&early_override).expect("remove early override");
+    std::fs::write(
+        user_rules.join("kylver-settings.toml"),
+        r#"
+[rule]
+enabled = false
+
+[match]
+app_id = { mode = "exact", value = "org.kylver.Settings" }
+"#,
+    )
+    .expect("write suppression override");
+    state.reload_rules_from_dirs(vec![repo_rules, user_rules.clone()], Some(user_rules));
+    assert!(state.rules_store.last_errors().is_empty());
+
+    let suppressed = shell.window();
+    suppressed.top.set_app_id("org.kylver.Settings".to_owned());
+    let suppressed_id = client.map(&mut display, &mut state, &suppressed);
+    assert!(
+        !state
+            .core
+            .window(suppressed_id)
+            .expect("settings suppressed")
+            .floating,
+        "same-filename enabled = false override must suppress bundled kylver-settings.toml"
+    );
+
+    state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));
 }
