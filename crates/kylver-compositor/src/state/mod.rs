@@ -333,6 +333,7 @@ pub struct KylverState {
     unmapped_wayland_toplevels: HashMap<ObjectId, UnmappedWaylandToplevel>,
     pending_compositor_resize_serial: HashMap<WindowId, Serial>,
     suppress_compositor_resize_serial_for: Option<WindowId>,
+    suppress_initial_configure_for: Option<WindowId>,
     pending_resize_anchors: HashMap<WindowId, PendingResizeAnchor>,
     system_bell_mode: kylver_tokens::SystemBellMode,
     pub last_visual_bell: Option<Instant>,

@@ -547,6 +547,11 @@ impl KylverState {
         {
             tl_session.restored();
         }
+        let prev_suppress_configure = restored_session.as_ref().map(|_| {
+            let prev = self.suppress_initial_configure_for;
+            self.suppress_initial_configure_for = Some(id);
+            prev
+        });
         let placement_action = InitialWindowPlacement {
             output: target_key.output,
             workspace: target_key.index,
@@ -588,6 +593,11 @@ impl KylverState {
         if let Some(restored) = restored_session {
             self.apply_restored_session_state(id, &restored.state);
             self.bind_session_window(&wl_id, id);
+            if let Some(prev) = prev_suppress_configure {
+                self.suppress_initial_configure_for = prev;
+            }
+            let _ = self.core.prepare_placement_configure(id);
+            self.sync_window_configure_from_core(id);
         } else {
             self.apply_initial_wayland_state_requests(
                 id,

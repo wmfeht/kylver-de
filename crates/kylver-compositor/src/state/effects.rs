@@ -258,6 +258,9 @@ impl KylverState {
         force: bool,
         update: impl FnOnce(&mut ToplevelState),
     ) {
+        if self.suppress_initial_configure_for == Some(id) {
+            return;
+        }
         let Some(ManagedWindow::Wayland(toplevel)) = self.windows.get(&id) else {
             return;
         };

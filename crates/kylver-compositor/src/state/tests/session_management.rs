@@ -1209,3 +1209,117 @@ fn already_mapped_after_unmap_and_rename_errors_and_connector_fallback() {
         assert_eq!(c.data.restored_toplevels, 0);
     }
 }
+
+#[test]
+fn restore_sends_maximized_and_fullscreen_on_first_initial_configure() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sessions_dir = tmp.path().join("sessions");
+
+    let (mut display, mut state) = test_state("kylver-sess-first-cfg", Size::new(1280, 720));
+    state.set_session_store_dir(sessions_dir);
+    let mut c = ClientHarness::connect(&mut display, &mut state, ClientState::default());
+    let qh = c.eq.handle();
+    let mgr = c.data.session_mgr.clone().expect("mgr");
+
+    let s1 = mgr.get_session(Reason::Launch, None, &qh, "s1".to_owned());
+    let (surf_m, xdg_m, top_m) = c.create_uncommitted_toplevel();
+    let _tl_m = s1.add_toplevel(&top_m, "max".to_owned(), &qh, "max".to_owned());
+    surf_m.commit();
+    c.pump(&mut display, &mut state);
+    let sid = c.data.created_ids[0].clone();
+    let win_m = newest_window(&state);
+    state.dispatch(Action::ToggleFloating { id: win_m });
+    state.dispatch(Action::SetFloatingRect {
+        id: win_m,
+        rect: Rect::new(80.0, 90.0, 500.0, 360.0),
+    });
+    state.dispatch(Action::SetMaximized {
+        id: win_m,
+        maximized: true,
+    });
+    top_m.destroy();
+    xdg_m.destroy();
+    surf_m.destroy();
+    c.pump(&mut display, &mut state);
+
+    let (surf_f, xdg_f, top_f) = c.create_uncommitted_toplevel();
+    let _tl_f = s1.add_toplevel(&top_f, "fs".to_owned(), &qh, "fs".to_owned());
+    surf_f.commit();
+    c.pump(&mut display, &mut state);
+    let win_f = newest_window(&state);
+    state.dispatch(Action::SetMaximized {
+        id: win_f,
+        maximized: true,
+    });
+    state.dispatch(Action::SetFullscreen {
+        id: win_f,
+        fullscreen: true,
+    });
+
+    top_f.destroy();
+    xdg_f.destroy();
+    surf_f.destroy();
+    s1.destroy();
+    c.pump(&mut display, &mut state);
+
+    let s2 = mgr.get_session(Reason::Recover, Some(sid), &qh, "s2".to_owned());
+    c.data.events.clear();
+    let (surf_rm, _xdg_rm, top_rm) = c.create_uncommitted_toplevel();
+    let _tl_rm = s2.restore_toplevel(&top_rm, "max".to_owned(), &qh, "max".to_owned());
+    surf_rm.commit();
+    c.pump(&mut display, &mut state);
+    let max_cfgs: Vec<&RecordedEvent> = c
+        .data
+        .events
+        .iter()
+        .filter(|e| matches!(e, RecordedEvent::ToplevelConfigure { .. }))
+        .collect();
+    assert_eq!(
+        max_cfgs.len(),
+        1,
+        "expected single initial configure for maximized restore: {:?}",
+        c.data.events
+    );
+    match &max_cfgs[0] {
+        RecordedEvent::ToplevelConfigure { states, .. } => {
+            assert!(
+                state_has_flag(states, xdg_toplevel::State::Maximized),
+                "first configure missing Maximized: {:?}",
+                c.data.events
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    top_rm.destroy();
+    _xdg_rm.destroy();
+    surf_rm.destroy();
+    c.pump(&mut display, &mut state);
+    c.data.events.clear();
+    let (surf_rf, _xdg_rf, top_rf) = c.create_uncommitted_toplevel();
+    let _tl_rf = s2.restore_toplevel(&top_rf, "fs".to_owned(), &qh, "fs".to_owned());
+    surf_rf.commit();
+    c.pump(&mut display, &mut state);
+    let fs_cfgs: Vec<&RecordedEvent> = c
+        .data
+        .events
+        .iter()
+        .filter(|e| matches!(e, RecordedEvent::ToplevelConfigure { .. }))
+        .collect();
+    assert_eq!(
+        fs_cfgs.len(),
+        1,
+        "expected single initial configure for fullscreen restore: {:?}",
+        c.data.events
+    );
+    match &fs_cfgs[0] {
+        RecordedEvent::ToplevelConfigure { states, .. } => {
+            assert!(
+                state_has_flag(states, xdg_toplevel::State::Fullscreen),
+                "first configure missing Fullscreen: {:?}",
+                c.data.events
+            );
+        }
+        _ => unreachable!(),
+    }
+}
