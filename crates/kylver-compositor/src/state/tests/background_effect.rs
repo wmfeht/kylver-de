@@ -516,10 +516,14 @@ fn synchronized_subsurface_defers_and_coalesces_blur_region_until_parent_commit(
     let r1 = comp.create_region(&qh, ());
     r1.add(0, 0, 20, 20);
     effect.set_blur_region(Some(&r1));
-    child.commit();
+    parent.commit();
     pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
 
     let srv_child = server_surface_for(&display, &sc, &child);
+    assert!(!surface_has_effective_blur_region(&srv_child, (100, 100)));
+
+    child.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
     assert!(!surface_has_effective_blur_region(&srv_child, (100, 100)));
 
     let r2 = comp.create_region(&qh, ());
@@ -529,13 +533,26 @@ fn synchronized_subsurface_defers_and_coalesces_blur_region_until_parent_commit(
     pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
     assert!(!surface_has_effective_blur_region(&srv_child, (100, 100)));
 
+    let r3 = comp.create_region(&qh, ());
+    r3.add(50, 50, 10, 10);
+    effect.set_blur_region(Some(&r3));
     parent.commit();
     pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
     assert_eq!(
         surface_blur_rects_and_id(&srv_child, (100, 100))
-            .expect("applied on parent commit")
+            .expect("applied only committed child state on parent commit")
             .1,
         vec![Rect::new(10.0, 15.0, 30.0, 25.0)]
+    );
+
+    child.commit();
+    parent.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(
+        surface_blur_rects_and_id(&srv_child, (100, 100))
+            .expect("applied r3 once child committed")
+            .1,
+        vec![Rect::new(50.0, 50.0, 10.0, 10.0)]
     );
 }
 

@@ -161,6 +161,7 @@ fn pre_commit_surface_hook(state: &mut KylverState, _dh: &DisplayHandle, surface
                 input_region_changed,
             },
         );
+        crate::background_effect::mark_pending_explicit_commit(states);
         if !syncobj_enabled || kind != PendingBufferCommitKind::NewBuffer {
             return None;
         }

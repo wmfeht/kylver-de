@@ -52,16 +52,46 @@ struct BackgroundEffectSurfaceId(u64);
 #[derive(Debug, Default, Clone)]
 pub struct BackgroundEffectCachedState {
     pub blur_region: Option<RegionAttributes>,
+    explicit_commit: bool,
+    apply_on_merge: bool,
 }
 
 impl Cacheable for BackgroundEffectCachedState {
     fn commit(&mut self, _dh: &DisplayHandle) -> Self {
-        self.clone()
+        // Smithay's `commit_sync_surface_tree` calls `Cacheable::commit` on
+        // synchronized subsurfaces during a parent commit even when the child
+        // never issued `wl_surface.commit`; only explicit child commits apply.
+        if !std::mem::take(&mut self.explicit_commit) {
+            return Self {
+                blur_region: None,
+                explicit_commit: false,
+                apply_on_merge: false,
+            };
+        }
+        Self {
+            blur_region: self.blur_region.clone(),
+            explicit_commit: false,
+            apply_on_merge: true,
+        }
     }
 
     fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
-        into.blur_region = self.blur_region;
+        if self.apply_on_merge {
+            into.blur_region = self.blur_region;
+            into.apply_on_merge = true;
+        }
     }
+}
+
+pub fn mark_pending_explicit_commit(states: &SurfaceData) {
+    if states.data_map.get::<BackgroundEffectSurfaceId>().is_none() {
+        return;
+    }
+    states
+        .cached_state
+        .get::<BackgroundEffectCachedState>()
+        .pending()
+        .explicit_commit = true;
 }
 
 #[derive(Debug)]

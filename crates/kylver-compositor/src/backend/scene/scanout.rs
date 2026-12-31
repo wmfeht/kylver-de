@@ -357,7 +357,7 @@ fn build_scanout_candidate(
     })
 }
 
-pub(crate) fn resolve_scanout_window_opacity(
+pub fn resolve_scanout_window_opacity(
     state: &KylverState,
     win_id: WindowId,
     pose_opacity: f32,
