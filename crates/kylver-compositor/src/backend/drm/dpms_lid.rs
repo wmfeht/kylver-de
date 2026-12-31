@@ -281,7 +281,9 @@ pub(super) fn advance_drm_suspend_barrier(rt: &mut DrmRuntime, now: Instant) {
     });
     if rt.state.take_pending_suspend_request() {
         rt.suspend_barrier_deadline = None;
-        if !rt.logind.suspend() {
+        if rt.state.idle_tracker.has_portal_suspend_inhibitor() {
+            debug!("skipping lid-close suspend while a portal Suspend inhibitor is active");
+        } else if !rt.logind.suspend() {
             debug!("lid-close LockAndSuspend requested while LogindBridge is offline");
         }
     } else if !rt.state.core.power().has_pending_suspend() {

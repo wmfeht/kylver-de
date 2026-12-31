@@ -1,6 +1,6 @@
 [package]
 name = "kylver-portal"
-description = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts)"
+description = "Kylver out-of-process XDG Desktop Portal backend (Settings, PipeWire ScreenCast, Screenshot, GlobalShortcuts, Inhibit)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -31,3 +31,7 @@ tracing-subscriber.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 zbus.workspace = true
+
+[dev-dependencies]
+kylver-protocol = { workspace = true, features = ["client", "server"] }
+wayland-server.workspace = true

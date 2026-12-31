@@ -101,6 +101,7 @@ impl KylverState {
             .active_inhibitor_roots()
             .map(|root| self.inhibitor_label(&root))
             .collect();
+        apps.extend(self.idle_tracker.portal_inhibitor_labels());
         apps.sort_unstable();
         apps.dedup();
         apps
@@ -146,23 +147,38 @@ impl KylverState {
 
     pub fn recompute_idle_inhibition(&mut self, now: Instant) {
         let _ = self.idle_tracker.prune_dead_inhibitors();
-        if self.idle_tracker.inhibitor_surface_count() == 0 && !self.idle_tracker.is_inhibited() {
+        if self.idle_tracker.inhibitor_surface_count() == 0
+            && self.idle_tracker.portal_inhibitor_count() == 0
+            && !self.idle_tracker.is_inhibited()
+            && self.idle_tracker.active_roots.is_empty()
+            && self.idle_tracker.active_portal_flags == 0
+            && self.idle_tracker.active_portal_labels.is_empty()
+        {
             return;
         }
-        let changed = !self.active_inhibitor_roots().map(|root| root.id()).eq(self
+        let surfaces_changed = !self.active_inhibitor_roots().map(|root| root.id()).eq(self
             .idle_tracker
             .active_roots
             .iter()
             .cloned());
-        if changed {
+        if surfaces_changed {
             self.idle_tracker.active_roots = self
                 .active_inhibitor_roots()
                 .map(|root| root.id())
                 .collect();
         }
-        self.idle_tracker
-            .set_inhibited(!self.idle_tracker.active_roots.is_empty(), now);
-        if changed {
+        let portal_flags = self.idle_tracker.portal_inhibit_flags();
+        let portal_labels = self.idle_tracker.portal_inhibitor_labels();
+        let portal_changed = portal_flags != self.idle_tracker.active_portal_flags
+            || portal_labels != self.idle_tracker.active_portal_labels;
+        if portal_changed {
+            self.idle_tracker.active_portal_flags = portal_flags;
+            self.idle_tracker.active_portal_labels = portal_labels;
+        }
+        let inhibited =
+            !self.idle_tracker.active_roots.is_empty() || self.idle_tracker.portal_blocks_idle();
+        self.idle_tracker.set_inhibited(inhibited, now);
+        if surfaces_changed || portal_changed {
             self.push_shell_state_snapshot();
         }
     }
@@ -238,6 +254,7 @@ impl KylverState {
             }
             self.shell
                 .broadcast_lock_state_changed(current.0, current.1);
+            self.sync_portal_screensaver_state();
         }
     }
 }

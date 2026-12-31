@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<protocol name="kylver_portal_bridge_v1">
+  <copyright>
+    Copyright (c) 2026 kylver-de contributors.
+    Licensed under the MIT License.
+  </copyright>
+
+  <description summary="privileged Wayland bridge between kylver-portal and kylver-compositor">
+    This private protocol backs XDG Desktop Portal capabilities that lack an
+    exact standard Wayland protocol (starting with org.freedesktop.impl.portal.Inhibit).
+    Unlike unprivileged protocols, `kylver_portal_bridge_manager_v1` is gated
+    by `can_view_privileged_desktop` so `wp_security_context_v1` sandboxes
+    cannot see or bind it.
+  </description>
+
+  <interface name="kylver_portal_bridge_manager_v1" version="1">
+    <description summary="privileged factory global for portal capability handles">
+      Bound by `kylver-portal` over its shared auto-reconnecting Wayland
+      connection. Capability-specific child objects are created from sibling
+      factory requests so future portal backends can extend this manager
+      without breaking existing handles.
+    </description>
+
+    <enum name="inhibit_flag">
+      <description summary="org.freedesktop.impl.portal.Inhibit flag bitmask">
+        Matches the standard XDG Desktop Portal Inhibit flags.
+      </description>
+      <entry name="logout" value="1" summary="inhibit session logout"/>
+      <entry name="user_switch" value="2" summary="inhibit user switching"/>
+      <entry name="suspend" value="4" summary="inhibit system suspend"/>
+      <entry name="idle" value="8" summary="inhibit session idle"/>
+    </enum>
+
+    <enum name="error">
+      <description summary="fatal protocol errors for kylver_portal_bridge_manager_v1">
+        Protocol errors raised when a client violates manager invariants.
+      </description>
+      <entry name="invalid_flags" value="0" summary="inhibit flags are empty or contain unknown bits"/>
+      <entry name="limit_exceeded" value="1" summary="maximum active portal handles or monitors reached"/>
+    </enum>
+
+    <request name="create_inhibit_handle">
+      <description summary="create an active portal inhibit handle">
+        Registers an inhibit request on behalf of a desktop portal caller. The
+        inhibition remains active until the returned object is destroyed or the
+        owning client disconnects.
+      </description>
+      <arg name="id" type="new_id" interface="kylver_portal_inhibit_v1" summary="new inhibit handle"/>
+      <arg name="app_id" type="string" summary="application identifier requesting inhibition"/>
+      <arg name="reason" type="string" summary="human-readable reason for inhibition"/>
+      <arg name="flags" type="uint" summary="non-empty inhibit_flag bitmask"/>
+    </request>
+
+    <request name="create_session_monitor">
+      <description summary="create a session lifecycle monitor">
+        Subscribes to compositor session-state transitions (`Running`,
+        `QueryEnd`, `Ending`) and screensaver/lock activity for
+        `org.freedesktop.impl.portal.Inhibit`.
+      </description>
+      <arg name="id" type="new_id" interface="kylver_portal_session_monitor_v1" summary="new session monitor"/>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy the portal bridge manager binding">
+        Releases the manager binding. Existing child objects remain valid until
+        destroyed individually or the client disconnects.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="kylver_portal_inhibit_v1" version="1">
+    <description summary="active portal inhibit request handle">
+      Destroying this object or disconnecting the owning client deterministically
+      releases the associated inhibition in the compositor.
+    </description>
+
+    <request name="destroy" type="destructor">
+      <description summary="release this portal inhibit handle">
+        Removes the inhibition immediately from compositor tracking.
+      </description>
+    </request>
+  </interface>
+
+  <interface name="kylver_portal_session_monitor_v1" version="1">
+    <description summary="session state monitor for org.freedesktop.impl.portal.Inhibit">
+      Receives session lifecycle transitions and lets the portal acknowledge
+      `QueryEnd` transitions.
+    </description>
+
+    <enum name="session_state">
+      <description summary="XDG portal Inhibit session state values">
+        Matches the `session-state` values defined by
+        `org.freedesktop.impl.portal.Inhibit`.
+      </description>
+      <entry name="running" value="1" summary="session is running normally"/>
+      <entry name="query_end" value="2" summary="session end is being queried"/>
+      <entry name="ending" value="3" summary="session is ending"/>
+    </enum>
+
+    <event name="state_changed">
+      <description summary="notify that the compositor session state changed">
+        Emitted on monitor creation with the current session state and on every
+        subsequent transition.
+      </description>
+      <arg name="state" type="uint" enum="session_state" summary="new session_state value"/>
+    </event>
+
+    <event name="screensaver_active_changed">
+      <description summary="notify that screensaver or lock state changed">
+        Emitted on monitor creation with the current lock state and whenever
+        the session locks or unlocks (`1` active, `0` inactive).
+      </description>
+      <arg name="active" type="uint" summary="non-zero when screensaver/lock is active"/>
+    </event>
+
+    <request name="query_end_response">
+      <description summary="acknowledge a QueryEnd state transition">
+        Indicates that the monitored portal client finished handling a
+        `query_end` notification.
+      </description>
+    </request>
+
+    <request name="destroy" type="destructor">
+      <description summary="destroy this session monitor">
+        Unsubscribes from session state notifications.
+      </description>
+    </request>
+  </interface>
+</protocol>

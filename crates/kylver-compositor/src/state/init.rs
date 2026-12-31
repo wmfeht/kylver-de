@@ -93,6 +93,7 @@ use crate::{
     output_management::OutputManagementState,
     output_registry::OutputRegistry,
     perf::PerfMonitor,
+    portal_bridge::PortalBridgeState,
     presentation::{CLOCK_MONOTONIC_ID, TearingControlState},
     rune_surface::RuneSurfaceState,
     security_context::{SecurityContextRegistry, can_view_privileged_desktop},
@@ -265,6 +266,7 @@ state_parts! {
         security_context_registry: SecurityContextRegistry,
         presentation_clock_id: u32,
         idle_tracker: IdleTracker,
+        portal_bridge: PortalBridgeState,
         session_lock: SessionLockRuntime,
         virtual_keyboards: VirtualKeyboardRegistry,
         xwayland_scale_mode: XWaylandScaleMode,
@@ -426,6 +428,7 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
         (),
     );
     let _ = display_handle.create_global::<KylverState, KylverRuneSurfaceManagerV1, ()>(2, ());
+    crate::portal_bridge::register_portal_bridge_global(display_handle);
     let _ = display_handle.create_global::<KylverState, ZwlrScreencopyManagerV1, ()>(3, ());
     crate::image_capture::register_image_capture_globals(display_handle);
     let _ = display_handle.create_global::<KylverState, ZwlrOutputManagerV1, ()>(4, ());
@@ -866,6 +869,7 @@ fn init_desktop_services() -> DesktopServices {
         security_context_registry: SecurityContextRegistry::new(),
         presentation_clock_id: CLOCK_MONOTONIC_ID,
         idle_tracker: IdleTracker::new(),
+        portal_bridge: PortalBridgeState::new(),
         session_lock: SessionLockRuntime::new(),
         virtual_keyboards: VirtualKeyboardRegistry::new(),
         xwayland_scale_mode: XWaylandScaleMode::default(),

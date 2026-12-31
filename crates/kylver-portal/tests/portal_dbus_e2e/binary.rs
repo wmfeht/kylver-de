@@ -142,7 +142,7 @@ pub(super) async fn run(tmp: &IsolatedTempDir, bus: &PrivateDbusDaemon) {
 }
 
 async fn check_interfaces(client_conn: &Connection) {
-    // 3. Introspect /org/freedesktop/portal/desktop to verify all 4 backend interfaces.
+    // 3. Introspect /org/freedesktop/portal/desktop to verify all 5 backend interfaces.
     let introspect_proxy = build_proxy(
         client_conn,
         PORTAL_BUS_NAME,

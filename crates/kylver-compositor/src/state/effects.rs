@@ -872,6 +872,7 @@ impl KylverState {
             Effect::SpawnProcess { program, args } => self.spawn_process_effect(&program, &args),
             Effect::QuitCompositor => {
                 info!("executing QuitCompositor effect");
+                let _ = self.notify_portal_session_ending();
                 self.should_quit = true;
             }
             Effect::OpenSettings { page } => {
