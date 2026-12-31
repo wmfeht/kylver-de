@@ -731,3 +731,128 @@ fn release_chord_fallback_and_classifier_pure_helpers() {
         InhibitedKeyDecision::ForwardToClient
     );
 }
+
+#[test]
+fn focus_window_cross_workspace_does_not_spuriously_activate_inhibited_window() {
+    let mut rig = InhibitRig::new("kylver-inhibit-cross-ws-focus-test");
+    rig.focus_a();
+    rig.state.dispatch(Action::SwitchWorkspace(2));
+    rig.pump();
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::Compositor
+    );
+
+    let _inhibitor = rig.inhibit_a();
+    assert_eq!(rig.client_a.data.active_events, 0);
+    rig.shell.data.commands.clear();
+
+    assert!(rig.state.focus_window(rig.id_b));
+    rig.pump();
+    assert_eq!(rig.client_a.data.active_events, 0);
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::Compositor
+    );
+    assert!(
+        rig.osd_labels()
+            .iter()
+            .all(|l| !l.contains("Shortcuts inhibited"))
+    );
+}
+
+#[test]
+fn set_focus_none_deactivates_inhibited_shortcuts_and_clears_released_state() {
+    let mut rig = InhibitRig::new("kylver-inhibit-focus-none-test");
+    rig.focus_a();
+    let _inhibitor = rig.inhibit_a();
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::ClientInhibited
+    );
+
+    let kbd = rig.state.keyboard.clone();
+    kbd.set_focus(
+        &mut rig.state,
+        None,
+        smithay::utils::SERIAL_COUNTER.next_serial(),
+    );
+    rig.pump();
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::Compositor
+    );
+    rig.press_chord(&[EV_LEFTMETA, EV_O], 10);
+    assert!(rig.state.core.is_overview_active());
+    rig.state.dispatch(Action::CloseOverview {
+        mode: kylver_core::CloseOverviewMode::Cancel,
+    });
+    rig.pump();
+
+    let server_surf_a = rig
+        .state
+        .windows
+        .get(&rig.id_a)
+        .and_then(crate::xwayland::ManagedWindow::wl_surface)
+        .expect("server surface a");
+    kbd.set_focus(
+        &mut rig.state,
+        Some(crate::focus::FocusTarget::Wayland(server_surf_a)),
+        smithay::utils::SERIAL_COUNTER.next_serial(),
+    );
+    rig.pump();
+    assert_eq!(rig.client_a.data.active_events, 2);
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::ClientInhibited
+    );
+
+    // Release via chord, shift focus away to B during Overview, then cancel back to A:
+    // focus genuinely left A and returned, so A's inhibitor reactivates.
+    rig.press_chord(&[EV_LEFTMETA, EV_ESC], 20);
+    assert_eq!(rig.client_a.data.inactive_events, 1);
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::Compositor
+    );
+    rig.state.dispatch(Action::OpenOverview);
+    rig.pump();
+    rig.focus_b();
+    rig.state.dispatch(Action::CloseOverview {
+        mode: kylver_core::CloseOverviewMode::Cancel,
+    });
+    rig.pump();
+    assert_eq!(rig.client_a.data.active_events, 3);
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::ClientInhibited
+    );
+}
+
+#[test]
+fn released_inhibitor_reactivates_after_session_lock_drops_focus() {
+    let mut rig = InhibitRig::new("kylver-inhibit-lock-release-reset-test");
+    rig.focus_a();
+    let _inhibitor = rig.inhibit_a();
+    assert_eq!(rig.client_a.data.active_events, 1);
+
+    rig.press_chord(&[EV_LEFTMETA, EV_ESC], 10);
+    assert_eq!(rig.client_a.data.inactive_events, 1);
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::Compositor
+    );
+
+    rig.state.dispatch(Action::LockSession);
+    rig.pump();
+    assert!(rig.state.core.is_locked());
+
+    assert!(rig.state.admin_unlock_from_logind());
+    rig.pump();
+    assert!(!rig.state.core.is_locked());
+    assert_eq!(rig.client_a.data.active_events, 2);
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::ClientInhibited
+    );
+}

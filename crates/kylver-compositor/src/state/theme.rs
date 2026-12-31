@@ -658,13 +658,28 @@ impl KylverState {
         else {
             return false;
         };
-        if self.core.focused_output() != output {
-            self.dispatch(Action::FocusOutput { id: output });
-        }
-        if workspace != self.core.active_workspace_on(output) {
-            self.dispatch(Action::SwitchWorkspaceOnOutput { output, workspace });
+        let needs_output_switch = self.core.focused_output() != output;
+        let needs_workspace_switch = workspace != self.core.active_workspace_on(output);
+        if needs_output_switch || needs_workspace_switch {
+            let prev = std::mem::replace(&mut self.suppress_focus_effects, true);
+            if needs_output_switch {
+                self.dispatch(Action::FocusOutput { id: output });
+            }
+            if needs_workspace_switch {
+                self.dispatch(Action::SwitchWorkspaceOnOutput { output, workspace });
+            }
+            self.suppress_focus_effects = prev;
         }
         self.dispatch(Action::FocusWindow { id });
+        if (needs_output_switch || needs_workspace_switch)
+            && !self.core.is_locked()
+            && self.core.focused_window() == Some(id)
+        {
+            self.sync_window_configure_from_core(id);
+            self.sync_keyboard_focus_to_focused_window(
+                smithay::utils::SERIAL_COUNTER.next_serial(),
+            );
+        }
         true
     }
 

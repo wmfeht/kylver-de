@@ -218,6 +218,25 @@ impl KylverState {
         }
     }
 
+    #[must_use]
+    pub(crate) fn should_bypass_ime_for_release_chord(
+        &self,
+        modifiers: &ModifiersState,
+        keysym_handle: &smithay::input::keyboard::KeysymHandle<'_>,
+    ) -> bool {
+        if self.shortcut_ownership() != ShortcutOwnership::ClientInhibited {
+            return false;
+        }
+        let (candidate_syms, sym_count) =
+            super::input_key_repeat::keybind_candidate_syms(keysym_handle);
+        keysyms_match_release_chord(
+            self.release_chord.chord(),
+            modifiers,
+            &candidate_syms[..sym_count],
+            self.nested_alt_mod,
+        )
+    }
+
     pub(crate) fn show_release_chord_osd(&mut self, kind: ReleaseOsdKind) {
         if !self.shell.is_connected() {
             return;
@@ -281,7 +300,31 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    pub(super) fn sync_shortcuts_inhibit_on_focus(
+    pub(crate) fn on_shortcuts_inhibit_surface_leave(
+        &mut self,
+        seat: &Seat<Self>,
+        surface: &WlSurface,
+    ) {
+        let seat_name = seat.name();
+        let surface_id = surface.id();
+        if self
+            .shortcuts_inhibit
+            .active_surface_for_seat(seat_name)
+            .is_some_and(|active_id| active_id == &surface_id)
+        {
+            let _ = self.shortcuts_inhibit.deactivate_seat_silently(seat_name);
+        }
+        if self
+            .shortcuts_inhibit
+            .released_by_seat
+            .get(seat_name)
+            .is_some_and(|entry| entry.surface_id == surface_id)
+        {
+            self.shortcuts_inhibit.released_by_seat.remove(seat_name);
+        }
+    }
+
+    pub(crate) fn sync_shortcuts_inhibit_on_focus(
         &mut self,
         seat: &Seat<Self>,
         focused: Option<&FocusTarget>,
@@ -290,6 +333,9 @@ impl KylverState {
         if self.is_session_locked() || self.core.is_overview_active() {
             // Per keyboard-shortcuts-inhibit-v1, focus loss restores shortcuts without `inactive`.
             let _ = self.shortcuts_inhibit.deactivate_seat_silently(&seat_name);
+            if self.is_session_locked() {
+                self.shortcuts_inhibit.released_by_seat.remove(&seat_name);
+            }
             return;
         }
         let Some(wl) = focused.and_then(|target| self.focus_target_inhibitable_surface(target))
