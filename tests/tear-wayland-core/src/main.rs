@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod alpha_modifier;
 mod background_effect;
 mod layer_shell;
 mod local_box;
@@ -17,6 +18,7 @@ fn main() {
         Box::new(shell_protocol::ShellProtocolTest),
         Box::new(layer_shell::LayerShellTest),
         Box::new(background_effect::BackgroundEffectTest),
+        Box::new(alpha_modifier::AlphaModifierTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-wayland-core host error: {err}");

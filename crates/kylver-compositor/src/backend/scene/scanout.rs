@@ -367,9 +367,26 @@ pub fn resolve_scanout_window_opacity(
     let is_fullscreen = state.core.window(win_id).is_some_and(|w| w.fullscreen);
     let transparency = state.resolve_window_transparency(win_id, is_focused, is_fullscreen);
     let has_client_blur = state.window_has_effective_client_blur(win_id);
+    let (effective_opacity, client_alpha_translucent) =
+        if transparency.overrides_client_alpha_modifier() {
+            (transparency.combined_opacity(pose_opacity), false)
+        } else {
+            let root_alpha = state.window_root_alpha_multiplier(win_id);
+            let translucent = state.window_tree_has_non_opaque_client_alpha(win_id);
+            (
+                crate::alpha_modifier::multiply_opacity(
+                    transparency.combined_opacity(pose_opacity),
+                    root_alpha,
+                ),
+                translucent,
+            )
+        };
     (
-        transparency.combined_opacity(pose_opacity),
-        surface_is_opaque && !transparency.forces_compositing() && !has_client_blur,
+        effective_opacity,
+        surface_is_opaque
+            && !transparency.forces_compositing()
+            && !has_client_blur
+            && !client_alpha_translucent,
     )
 }
 

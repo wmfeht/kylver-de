@@ -389,6 +389,61 @@ impl KylverState {
         );
         found.get()
     }
+
+    #[must_use]
+    pub fn window_root_alpha_multiplier(&self, id: WindowId) -> f32 {
+        self.windows
+            .get(&id)
+            .and_then(ManagedWindow::wl_surface)
+            .map_or(1.0, |wl| {
+                crate::alpha_modifier::surface_alpha_multiplier(&wl)
+            })
+    }
+
+    #[must_use]
+    pub(crate) fn window_tree_has_non_opaque_client_alpha(&self, id: WindowId) -> bool {
+        let Some(wl_surface) = self.windows.get(&id).and_then(ManagedWindow::wl_surface) else {
+            return false;
+        };
+        let root_id = wl_surface.id();
+        let found = std::cell::Cell::new(false);
+        with_surface_tree_downward(
+            &wl_surface,
+            (),
+            |_, _, ()| {
+                if found.get() {
+                    TraversalAction::SkipChildren
+                } else {
+                    TraversalAction::DoChildren(())
+                }
+            },
+            |surf, states, ()| {
+                if found.get() {
+                    return;
+                }
+                let is_root = surf.id() == root_id;
+                if super::surface_geometry::surface_local_logical_size(states, is_root, None)
+                    .is_some()
+                    && crate::alpha_modifier::states_has_non_opaque_alpha_modifier(states)
+                {
+                    found.set(true);
+                }
+            },
+            |_, _, ()| !found.get(),
+        );
+        found.get()
+    }
+
+    #[must_use]
+    pub fn window_has_non_opaque_client_alpha(&self, id: WindowId) -> bool {
+        if self
+            .resolve_window_transparency_for_current_state(id)
+            .overrides_client_alpha_modifier()
+        {
+            return false;
+        }
+        self.window_tree_has_non_opaque_client_alpha(id)
+    }
 }
 
 fn resolve_rune_glass_transparency(

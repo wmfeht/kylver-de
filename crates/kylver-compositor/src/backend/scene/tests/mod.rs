@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use kylver_gpu::wgpu;
+mod alpha_modifier;
 mod backdrop_blur;
 mod background_effect;
 mod buffer_caches;

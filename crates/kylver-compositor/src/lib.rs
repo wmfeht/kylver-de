@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+pub mod alpha_modifier;
 pub mod autostart;
 pub mod backend;
 pub mod background_effect;

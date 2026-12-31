@@ -474,9 +474,13 @@ pub(super) fn push_surface_tree_items_with_hdr(
         };
         let w = resolved.surface_size.0.max(1) as f32;
         let h = resolved.surface_size.1.max(1) as f32;
+        let eff_opacity = crate::alpha_modifier::multiply_opacity(
+            opacity,
+            crate::alpha_modifier::surface_alpha_multiplier(&surf),
+        );
         let mut quad = SceneQuad::new(screen_pose(
             Rect::new(loc.x as f32, loc.y as f32, w, h),
-            opacity,
+            eff_opacity,
         ));
         quad.uv_rect = resolved.src_uv;
         let is_10bit = super::hdr_resolve::is_10bit_resolved_buffer(resolved);

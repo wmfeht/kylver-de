@@ -60,6 +60,7 @@ macro_rules! desktop_event {
 }
 
 mod activation;
+mod alpha_modifier;
 mod background_effect;
 mod commits_and_frames;
 mod dialog_floating;
