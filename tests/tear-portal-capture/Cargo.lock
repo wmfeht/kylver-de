@@ -1352,6 +1352,7 @@ dependencies = [
  "kylver-tokens",
  "libc",
  "pipewire",
+ "reis",
  "rustix 1.1.7",
  "serde",
  "serde_json",
@@ -1361,6 +1362,7 @@ dependencies = [
  "tracing-subscriber",
  "wayland-client",
  "wayland-protocols",
+ "xkbcommon",
  "zbus",
 ]
 
@@ -1401,6 +1403,7 @@ dependencies = [
  "kylver-protocol",
  "kylver-tokens",
  "pipewire",
+ "reis",
  "rustix 1.1.7",
  "serde",
  "serde_json",
@@ -2430,6 +2433,19 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "reis"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4b967ec6489a42067a20724f11987bb96178ea796873cbe1afd25fb93ee6f85f"
+dependencies = [
+ "enumflags2",
+ "futures-util",
+ "log",
+ "rustix 1.1.7",
+ "tokio",
+]
 
 [[package]]
 name = "rune"

@@ -2,6 +2,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    io::Write,
+    os::fd::AsFd,
     sync::Arc,
 };
 
@@ -14,18 +16,29 @@ use kylver_protocol::wayland::{
         kylver_portal_inhibit_v1::KylverPortalInhibitV1,
         kylver_portal_session_monitor_v1::{self, KylverPortalSessionMonitorV1},
         kylver_portal_wallpaper_request_v1::{self, KylverPortalWallpaperRequestV1},
+        zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+        zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+        zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+        zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
     },
     unpack_u64,
 };
+use rustix::fs::{MemfdFlags, memfd_create};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
-    protocol::wl_registry::{self, WlRegistry},
+    protocol::{
+        wl_keyboard::KeymapFormat,
+        wl_pointer,
+        wl_registry::{self, WlRegistry},
+        wl_seat::WlSeat,
+    },
 };
 
 use super::{
     PortalHotkeyEvent, PortalSessionMonitorEvent, PortalWallpaperApplyError, SharedStatus,
+    VirtualInputCommand, VirtualPointerAxis, VirtualPointerAxisSource,
 };
 
 pub(super) struct DesiredInhibit {
@@ -50,11 +63,18 @@ pub(super) struct DesiredHotkeySession {
     pub(super) bindings: BTreeMap<String, DesiredHotkeyBinding>,
 }
 
+pub(super) struct DesiredVirtualInput {
+    pub(super) want_pointer: bool,
+    pub(super) want_keyboard: bool,
+    pub(super) keymap_xkb: Arc<[u8]>,
+}
+
 #[derive(Default)]
 pub(super) struct DesiredState {
     pub(super) inhibits: BTreeMap<u64, DesiredInhibit>,
     pub(super) monitors: BTreeMap<u64, DesiredMonitor>,
     pub(super) hotkey_sessions: BTreeMap<u64, DesiredHotkeySession>,
+    pub(super) virtual_inputs: BTreeMap<u64, DesiredVirtualInput>,
 }
 
 #[derive(Default)]
@@ -62,12 +82,25 @@ pub(super) struct PortalWaylandGlobals {
     pub(super) bridge_manager: Option<KylverPortalBridgeManagerV1>,
     pub(super) bridge_manager_version: u32,
     bridge_manager_global_name: Option<u32>,
+    pub(super) virtual_pointer_manager: Option<ZwlrVirtualPointerManagerV1>,
+    virtual_pointer_global_name: Option<u32>,
+    pub(super) virtual_keyboard_manager: Option<ZwpVirtualKeyboardManagerV1>,
+    virtual_keyboard_global_name: Option<u32>,
+    pub(super) seat: Option<WlSeat>,
+    seat_global_name: Option<u32>,
     pub(super) available: BTreeMap<String, (u32, u32)>,
 }
 
+#[derive(Default)]
+pub(super) struct GlobalChanges {
+    pub(super) bridge_appeared: bool,
+    pub(super) bridge_removed: bool,
+    pub(super) virtual_input_appeared: bool,
+    pub(super) virtual_pointer_removed: bool,
+    pub(super) virtual_keyboard_removed: bool,
+}
+
 impl PortalWaylandGlobals {
-    // Future portal backends (#880, #882, #894) bind sibling globals here
-    // (such as virtual pointer/keyboard managers) on the same shared connection.
     fn bind_global(
         &mut self,
         registry: &WlRegistry,
@@ -75,43 +108,90 @@ impl PortalWaylandGlobals {
         interface: &str,
         version: u32,
         qh: &QueueHandle<ConnectionState>,
-    ) -> bool {
+    ) -> GlobalChanges {
         self.available.insert(interface.to_owned(), (name, version));
-        if interface == "kylver_portal_bridge_manager_v1" && self.bridge_manager.is_none() {
-            let bound_version = version.min(3);
-            self.bridge_manager = Some(registry.bind(name, bound_version, qh, ()));
-            self.bridge_manager_version = bound_version;
-            self.bridge_manager_global_name = Some(name);
-            debug!(
-                global_name = name,
-                version = bound_version,
-                "bound kylver_portal_bridge_manager_v1 on shared portal Wayland connection"
-            );
-            return true;
+        let mut changes = GlobalChanges::default();
+        match interface {
+            "kylver_portal_bridge_manager_v1" if self.bridge_manager.is_none() => {
+                let bound_version = version.min(3);
+                self.bridge_manager = Some(registry.bind(name, bound_version, qh, ()));
+                self.bridge_manager_version = bound_version;
+                self.bridge_manager_global_name = Some(name);
+                debug!(
+                    global_name = name,
+                    version = bound_version,
+                    "bound kylver_portal_bridge_manager_v1 on shared portal Wayland connection"
+                );
+                changes.bridge_appeared = true;
+            }
+            "zwlr_virtual_pointer_manager_v1" if self.virtual_pointer_manager.is_none() => {
+                let bound_version = version.min(2);
+                self.virtual_pointer_manager = Some(registry.bind(name, bound_version, qh, ()));
+                self.virtual_pointer_global_name = Some(name);
+                changes.virtual_input_appeared = true;
+            }
+            "zwp_virtual_keyboard_manager_v1" if self.virtual_keyboard_manager.is_none() => {
+                self.virtual_keyboard_manager = Some(registry.bind(name, 1, qh, ()));
+                self.virtual_keyboard_global_name = Some(name);
+                changes.virtual_input_appeared = true;
+            }
+            "wl_seat" if self.seat.is_none() => {
+                self.seat = Some(registry.bind(name, version.min(8), qh, ()));
+                self.seat_global_name = Some(name);
+                changes.virtual_input_appeared = true;
+            }
+            _ => {}
         }
-        false
+        changes
     }
 
-    fn remove_global(&mut self, name: u32) -> bool {
+    fn remove_global(&mut self, name: u32) -> GlobalChanges {
         self.available
             .retain(|_, (global_name, _)| *global_name != name);
+        let mut changes = GlobalChanges::default();
         if self.bridge_manager_global_name == Some(name) {
             if let Some(manager) = self.bridge_manager.take() {
                 manager.destroy();
             }
             self.bridge_manager_version = 0;
             self.bridge_manager_global_name = None;
-            return true;
+            changes.bridge_removed = true;
         }
-        false
+        if self.virtual_pointer_global_name == Some(name) {
+            if let Some(mgr) = self.virtual_pointer_manager.take() {
+                mgr.destroy();
+            }
+            self.virtual_pointer_global_name = None;
+            changes.virtual_pointer_removed = true;
+        }
+        if self.virtual_keyboard_global_name == Some(name) {
+            let _ = self.virtual_keyboard_manager.take();
+            self.virtual_keyboard_global_name = None;
+            changes.virtual_keyboard_removed = true;
+        }
+        if self.seat_global_name == Some(name) {
+            let _ = self.seat.take();
+            self.seat_global_name = None;
+            changes.virtual_pointer_removed = true;
+            changes.virtual_keyboard_removed = true;
+        }
+        changes
     }
 
     fn destroy_all(&mut self) {
         if let Some(manager) = self.bridge_manager.take() {
             manager.destroy();
         }
+        if let Some(mgr) = self.virtual_pointer_manager.take() {
+            mgr.destroy();
+        }
+        let _ = self.virtual_keyboard_manager.take();
+        let _ = self.seat.take();
         self.bridge_manager_version = 0;
         self.bridge_manager_global_name = None;
+        self.virtual_pointer_global_name = None;
+        self.virtual_keyboard_global_name = None;
+        self.seat_global_name = None;
         self.available.clear();
     }
 }
@@ -119,6 +199,11 @@ impl PortalWaylandGlobals {
 pub(super) struct LiveWallpaperRequest {
     proxy: KylverPortalWallpaperRequestV1,
     reply_tx: oneshot::Sender<Result<(), PortalWallpaperApplyError>>,
+}
+
+pub(super) struct LiveVirtualInput {
+    pointer: Option<ZwlrVirtualPointerV1>,
+    keyboard: Option<ZwpVirtualKeyboardV1>,
 }
 
 pub(super) struct ConnectionState {
@@ -129,9 +214,13 @@ pub(super) struct ConnectionState {
     pub(super) live_wallpapers: HashMap<u64, LiveWallpaperRequest>,
     pub(super) live_hotkey_sessions: HashMap<u64, KylverPortalHotkeySessionV1>,
     pub(super) hotkey_senders: HashMap<u64, mpsc::UnboundedSender<PortalHotkeyEvent>>,
+    pub(super) live_virtual_inputs: HashMap<u64, LiveVirtualInput>,
     pub(super) status: Arc<SharedStatus>,
     pub(super) manager_appeared: bool,
     pub(super) manager_removed: bool,
+    pub(super) virtual_input_appeared: bool,
+    pub(super) virtual_pointer_removed: bool,
+    pub(super) virtual_keyboard_removed: bool,
 }
 
 impl ConnectionState {
@@ -144,9 +233,13 @@ impl ConnectionState {
             live_wallpapers: HashMap::new(),
             live_hotkey_sessions: HashMap::new(),
             hotkey_senders: HashMap::new(),
+            live_virtual_inputs: HashMap::new(),
             status,
             manager_appeared: false,
             manager_removed: false,
+            virtual_input_appeared: false,
+            virtual_pointer_removed: false,
+            virtual_keyboard_removed: false,
         }
     }
 
@@ -155,10 +248,10 @@ impl ConnectionState {
         desired: &DesiredState,
         qh: &QueueHandle<Self>,
     ) -> bool {
+        let mut dirty = self.sync_virtual_inputs(desired, qh);
         let Some(manager) = self.globals.bridge_manager.clone() else {
-            return false;
+            return dirty;
         };
-        let mut dirty = false;
         for (&id, entry) in &desired.inhibits {
             if !self.live_inhibits.contains_key(&id) {
                 dirty |= self.create_inhibit_with(&manager, id, entry, qh);
@@ -177,6 +270,18 @@ impl ConnectionState {
                     dirty = true;
                 }
             }
+        }
+        dirty
+    }
+
+    pub(super) fn sync_virtual_inputs(
+        &mut self,
+        desired: &DesiredState,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        let mut dirty = false;
+        for (&id, entry) in &desired.virtual_inputs {
+            dirty |= self.ensure_virtual_input_devices(id, entry, qh);
         }
         dirty
     }
@@ -405,6 +510,89 @@ impl ConnectionState {
         false
     }
 
+    pub(super) fn ensure_virtual_input_devices(
+        &mut self,
+        id: u64,
+        entry: &DesiredVirtualInput,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        let mut dirty = false;
+        let vp_mgr = self.globals.virtual_pointer_manager.clone();
+        let vk_mgr = self.globals.virtual_keyboard_manager.clone();
+        let seat = self.globals.seat.clone();
+        let live = self
+            .live_virtual_inputs
+            .entry(id)
+            .or_insert(LiveVirtualInput {
+                pointer: None,
+                keyboard: None,
+            });
+        if entry.want_pointer
+            && live.pointer.is_none()
+            && let Some(mgr) = vp_mgr
+        {
+            live.pointer = Some(mgr.create_virtual_pointer(seat.as_ref(), qh, ()));
+            dirty = true;
+        }
+        if entry.want_keyboard
+            && live.keyboard.is_none()
+            && !entry.keymap_xkb.is_empty()
+            && let (Some(mgr), Some(wl_seat)) = (vk_mgr, seat)
+        {
+            let vk = mgr.create_virtual_keyboard(&wl_seat, qh, ());
+            if upload_virtual_keymap(&vk, &entry.keymap_xkb) {
+                live.keyboard = Some(vk);
+                dirty = true;
+            } else {
+                vk.destroy();
+            }
+        }
+        dirty
+    }
+
+    pub(super) fn send_virtual_input(&self, id: u64, commands: &[VirtualInputCommand]) -> bool {
+        let Some(live) = self.live_virtual_inputs.get(&id) else {
+            return false;
+        };
+        let mut dirty = false;
+        for cmd in commands {
+            dirty |= apply_virtual_input_command(live, cmd);
+        }
+        dirty
+    }
+
+    pub(super) fn remove_virtual_input_session(&mut self, id: u64) -> bool {
+        let Some(live) = self.live_virtual_inputs.remove(&id) else {
+            return false;
+        };
+        let mut dirty = false;
+        if let Some(vp) = live.pointer {
+            vp.destroy();
+            dirty = true;
+        }
+        if let Some(vk) = live.keyboard {
+            vk.destroy();
+            dirty = true;
+        }
+        dirty
+    }
+
+    pub(super) fn destroy_live_virtual_pointers(&mut self) {
+        for live in self.live_virtual_inputs.values_mut() {
+            if let Some(vp) = live.pointer.take() {
+                vp.destroy();
+            }
+        }
+    }
+
+    pub(super) fn destroy_live_virtual_keyboards(&mut self) {
+        for live in self.live_virtual_inputs.values_mut() {
+            if let Some(vk) = live.keyboard.take() {
+                vk.destroy();
+            }
+        }
+    }
+
     pub(super) fn destroy_live_children(&mut self) {
         for (_, handle) in self.live_inhibits.drain() {
             handle.destroy();
@@ -430,7 +618,154 @@ impl ConnectionState {
 
     pub(super) fn destroy_all(&mut self) {
         self.destroy_live_children();
+        self.destroy_live_virtual_pointers();
+        self.destroy_live_virtual_keyboards();
+        self.live_virtual_inputs.clear();
         self.globals.destroy_all();
+    }
+}
+
+fn upload_virtual_keymap(vk: &ZwpVirtualKeyboardV1, keymap_bytes: &[u8]) -> bool {
+    let Ok(fd) = memfd_create(c"kylver-portal-vk", MemfdFlags::CLOEXEC) else {
+        return false;
+    };
+    let mut file = std::fs::File::from(fd);
+    let needs_nul = keymap_bytes.last() != Some(&0);
+    let total_len = keymap_bytes.len().saturating_add(usize::from(needs_nul));
+    let Ok(size) = u32::try_from(total_len) else {
+        return false;
+    };
+    if file.write_all(keymap_bytes).is_err() {
+        return false;
+    }
+    if needs_nul && file.write_all(&[0]).is_err() {
+        return false;
+    }
+    vk.keymap(KeymapFormat::XkbV1 as u32, file.as_fd(), size);
+    true
+}
+
+const fn map_axis(axis: VirtualPointerAxis) -> wl_pointer::Axis {
+    match axis {
+        VirtualPointerAxis::Vertical => wl_pointer::Axis::VerticalScroll,
+        VirtualPointerAxis::Horizontal => wl_pointer::Axis::HorizontalScroll,
+    }
+}
+
+const fn map_axis_source(source: VirtualPointerAxisSource) -> wl_pointer::AxisSource {
+    match source {
+        VirtualPointerAxisSource::Wheel => wl_pointer::AxisSource::Wheel,
+        VirtualPointerAxisSource::Finger => wl_pointer::AxisSource::Finger,
+        VirtualPointerAxisSource::Continuous => wl_pointer::AxisSource::Continuous,
+        VirtualPointerAxisSource::WheelTilt => wl_pointer::AxisSource::WheelTilt,
+    }
+}
+
+fn apply_virtual_input_command(live: &LiveVirtualInput, cmd: &VirtualInputCommand) -> bool {
+    match cmd {
+        VirtualInputCommand::PointerMotion { time_ms, dx, dy } => {
+            let Some(vp) = live.pointer.as_ref() else {
+                return false;
+            };
+            vp.motion(*time_ms, *dx, *dy);
+            true
+        }
+        VirtualInputCommand::PointerMotionAbsolute {
+            time_ms,
+            x,
+            y,
+            x_extent,
+            y_extent,
+        } => {
+            let Some(vp) = live.pointer.as_ref() else {
+                return false;
+            };
+            vp.motion_absolute(*time_ms, *x, *y, *x_extent, *y_extent);
+            true
+        }
+        VirtualInputCommand::PointerButton {
+            time_ms,
+            button,
+            pressed,
+        } => {
+            let Some(vp) = live.pointer.as_ref() else {
+                return false;
+            };
+            let state = if *pressed {
+                wl_pointer::ButtonState::Pressed
+            } else {
+                wl_pointer::ButtonState::Released
+            };
+            vp.button(*time_ms, *button, state);
+            true
+        }
+        VirtualInputCommand::PointerAxis {
+            time_ms,
+            axis,
+            value,
+        } => {
+            let Some(vp) = live.pointer.as_ref() else {
+                return false;
+            };
+            vp.axis(*time_ms, map_axis(*axis), *value);
+            true
+        }
+        VirtualInputCommand::PointerAxisSource { source } => {
+            let Some(vp) = live.pointer.as_ref() else {
+                return false;
+            };
+            vp.axis_source(map_axis_source(*source));
+            true
+        }
+        VirtualInputCommand::PointerAxisStop { time_ms, axis } => {
+            let Some(vp) = live.pointer.as_ref() else {
+                return false;
+            };
+            vp.axis_stop(*time_ms, map_axis(*axis));
+            true
+        }
+        VirtualInputCommand::PointerAxisDiscrete {
+            time_ms,
+            axis,
+            value,
+            discrete,
+        } => {
+            let Some(vp) = live.pointer.as_ref() else {
+                return false;
+            };
+            vp.axis_discrete(*time_ms, map_axis(*axis), *value, *discrete);
+            true
+        }
+        VirtualInputCommand::PointerFrame => {
+            let Some(vp) = live.pointer.as_ref() else {
+                return false;
+            };
+            vp.frame();
+            true
+        }
+        VirtualInputCommand::KeyboardKey {
+            time_ms,
+            evdev_keycode,
+            pressed,
+        } => {
+            let Some(vk) = live.keyboard.as_ref() else {
+                return false;
+            };
+            vk.key(*time_ms, *evdev_keycode, u32::from(*pressed));
+            true
+        }
+        VirtualInputCommand::KeyboardModifiers {
+            depressed,
+            latched,
+            locked,
+            group,
+        } => {
+            let Some(vk) = live.keyboard.as_ref() else {
+                return false;
+            };
+            vk.modifiers(*depressed, *latched, *locked, *group);
+            true
+        }
     }
 }
 
@@ -449,17 +784,27 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ConnectionState {
                 interface,
                 version,
             } => {
-                if state
+                let changes = state
                     .globals
-                    .bind_global(registry, name, &interface, version, qh)
-                {
+                    .bind_global(registry, name, &interface, version, qh);
+                if changes.bridge_appeared {
                     state.manager_appeared = true;
+                }
+                if changes.virtual_input_appeared {
+                    state.virtual_input_appeared = true;
                 }
                 state.status.update_globals(&state.globals.available);
             }
             wl_registry::Event::GlobalRemove { name } => {
-                if state.globals.remove_global(name) {
+                let changes = state.globals.remove_global(name);
+                if changes.bridge_removed {
                     state.manager_removed = true;
+                }
+                if changes.virtual_pointer_removed {
+                    state.virtual_pointer_removed = true;
+                }
+                if changes.virtual_keyboard_removed {
+                    state.virtual_keyboard_removed = true;
                 }
                 state.status.update_globals(&state.globals.available);
             }
@@ -615,3 +960,8 @@ impl Dispatch<KylverPortalHotkeySessionV1, u64> for ConnectionState {
 
 delegate_noop!(ConnectionState: ignore KylverPortalBridgeManagerV1);
 delegate_noop!(ConnectionState: ignore KylverPortalInhibitV1);
+delegate_noop!(ConnectionState: ignore ZwlrVirtualPointerManagerV1);
+delegate_noop!(ConnectionState: ignore ZwlrVirtualPointerV1);
+delegate_noop!(ConnectionState: ignore ZwpVirtualKeyboardManagerV1);
+delegate_noop!(ConnectionState: ignore ZwpVirtualKeyboardV1);
+delegate_noop!(ConnectionState: ignore WlSeat);

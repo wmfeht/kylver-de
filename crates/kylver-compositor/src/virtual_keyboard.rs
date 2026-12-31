@@ -324,6 +324,28 @@ pub(crate) fn on_ime_keyboard_grab_ended(state: &mut KylverState) {
     }
 }
 
+pub(crate) fn abort_held_keys_for_lock(state: &mut KylverState) {
+    let mut held = Vec::new();
+    for inst in state.virtual_keyboards.instances.values_mut() {
+        inst.modifiers = VirtualModifiers::default();
+        if inst.valid_seat {
+            held.append(&mut inst.pressed_keys);
+        } else {
+            inst.pressed_keys.clear();
+        }
+    }
+    let _dispatch_guard = state.ime.enter_virtual_keyboard_dispatch();
+    for entry in held {
+        entry.release_on_disconnect(state);
+    }
+    let _ = restore_physical_keymap_if_virtual_active(state);
+    let allow_focus_delivery = matches!(
+        state.keyboard.current_focus(),
+        Some(FocusTarget::LockSurface(_))
+    );
+    apply_effective_modifiers(state, allow_focus_delivery);
+}
+
 fn cleanup_virtual_keyboard(state: &mut KylverState, vk_id: VirtualKeyboardId) {
     let Some(removed) = state.virtual_keyboards.instances.remove(&vk_id) else {
         return;

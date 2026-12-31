@@ -172,6 +172,16 @@ struct ScreenCastSessionRecord {
     state: SessionState,
 }
 
+pub(crate) trait RemoteDesktopSelectSourcesHook: Send + Sync {
+    fn try_select_sources(
+        &self,
+        caller_bus_name: Option<&str>,
+        session_handle: &str,
+        app_id: &str,
+        params: SelectSourcesParams,
+    ) -> Option<u32>;
+}
+
 #[derive(Clone)]
 pub struct ScreenCastBackend {
     requests: RequestRegistry,
@@ -182,6 +192,7 @@ pub struct ScreenCastBackend {
     picker: Arc<dyn PortalPickerTransport>,
     thumb_root_override: Option<std::path::PathBuf>,
     live_media: Option<Arc<LiveScreenCastMediaBackend>>,
+    remote_desktop_hook: Arc<Mutex<Option<Arc<dyn RemoteDesktopSelectSourcesHook>>>>,
 }
 
 impl ScreenCastBackend {
@@ -204,6 +215,7 @@ impl ScreenCastBackend {
             picker,
             thumb_root_override: None,
             live_media: Some(live_media),
+            remote_desktop_hook: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -224,7 +236,31 @@ impl ScreenCastBackend {
             picker,
             thumb_root_override: None,
             live_media: None,
+            remote_desktop_hook: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(crate) fn set_remote_desktop_hook(&self, hook: Arc<dyn RemoteDesktopSelectSourcesHook>) {
+        *self
+            .remote_desktop_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    pub(crate) fn restore_store(&self) -> Arc<Mutex<RestoreTokenStore>> {
+        Arc::clone(&self.restore_store)
+    }
+
+    pub(crate) fn media(&self) -> Arc<dyn ScreenCastMediaBackend> {
+        Arc::clone(&self.media)
+    }
+
+    pub(crate) fn picker(&self) -> Arc<dyn PortalPickerTransport> {
+        Arc::clone(&self.picker)
+    }
+
+    pub(crate) fn thumb_root_override(&self) -> Option<std::path::PathBuf> {
+        self.thumb_root_override.clone()
     }
 
     #[must_use]
@@ -367,6 +403,22 @@ impl ScreenCastBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(record) = guard.get_mut(session_handle.as_str()) else {
+            drop(guard);
+            let hook = self
+                .remote_desktop_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook
+                && let Some(code) = hook.try_select_sources(
+                    caller_bus_name,
+                    session_handle.as_str(),
+                    app_id,
+                    params,
+                )
+            {
+                return (code, HashMap::new());
+            }
             return (PORTAL_RESPONSE_OTHER, HashMap::new());
         };
         if !caller_matches_session(record, app_id, caller_bus_name) {

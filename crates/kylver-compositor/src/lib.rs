@@ -51,6 +51,7 @@ pub mod syncobj;
 pub mod theme_watch;
 pub mod toplevel_icon;
 pub mod virtual_keyboard;
+pub mod virtual_pointer;
 pub mod wallpaper;
 pub mod wallpaper_exr;
 pub mod wallpaper_hdr;

@@ -23,7 +23,7 @@ use super::{
     PortalWaylandCommand, SharedStatus, WaylandEndpoint, next_reconnect_backoff,
     state::{
         ConnectionState, DesiredHotkeyBinding, DesiredHotkeySession, DesiredInhibit,
-        DesiredMonitor, DesiredState,
+        DesiredMonitor, DesiredState, DesiredVirtualInput,
     },
 };
 
@@ -268,6 +268,25 @@ impl Worker {
                 Ok(PortalWaylandCommand::RemoveHotkeySession { id }) => {
                     self.desired.hotkey_sessions.remove(&id);
                 }
+                Ok(PortalWaylandCommand::AddVirtualInputSession {
+                    id,
+                    want_pointer,
+                    want_keyboard,
+                    keymap_xkb,
+                }) => {
+                    self.desired.virtual_inputs.insert(
+                        id,
+                        DesiredVirtualInput {
+                            want_pointer,
+                            want_keyboard,
+                            keymap_xkb,
+                        },
+                    );
+                }
+                Ok(PortalWaylandCommand::SendVirtualInput { .. }) => {}
+                Ok(PortalWaylandCommand::RemoveVirtualInputSession { id }) => {
+                    self.desired.virtual_inputs.remove(&id);
+                }
                 Ok(PortalWaylandCommand::Shutdown)
                 | Err(mpsc::error::TryRecvError::Disconnected) => {
                     return false;
@@ -377,6 +396,27 @@ impl Worker {
                     self.desired.hotkey_sessions.remove(&id);
                     dirty |= state.remove_hotkey_session(id);
                 }
+                Ok(PortalWaylandCommand::AddVirtualInputSession {
+                    id,
+                    want_pointer,
+                    want_keyboard,
+                    keymap_xkb,
+                }) => {
+                    let entry = DesiredVirtualInput {
+                        want_pointer,
+                        want_keyboard,
+                        keymap_xkb,
+                    };
+                    dirty |= state.ensure_virtual_input_devices(id, &entry, qh);
+                    self.desired.virtual_inputs.insert(id, entry);
+                }
+                Ok(PortalWaylandCommand::SendVirtualInput { id, commands }) => {
+                    dirty |= state.send_virtual_input(id, &commands);
+                }
+                Ok(PortalWaylandCommand::RemoveVirtualInputSession { id }) => {
+                    self.desired.virtual_inputs.remove(&id);
+                    dirty |= state.remove_virtual_input_session(id);
+                }
                 Ok(PortalWaylandCommand::Shutdown)
                 | Err(mpsc::error::TryRecvError::Disconnected) => {
                     return (false, dirty);
@@ -399,6 +439,9 @@ impl Worker {
         let established_at = Instant::now();
         state.manager_appeared = false;
         state.manager_removed = false;
+        state.virtual_input_appeared = false;
+        state.virtual_pointer_removed = false;
+        state.virtual_keyboard_removed = false;
         self.status.set_connected(
             &state.globals.available,
             state.globals.bridge_manager.is_some(),
@@ -442,11 +485,25 @@ impl Worker {
             state.destroy_live_children();
             self.status.set_bridge_manager(false, 0);
         }
+        if state.virtual_pointer_removed {
+            state.virtual_pointer_removed = false;
+            state.destroy_live_virtual_pointers();
+        }
+        if state.virtual_keyboard_removed {
+            state.virtual_keyboard_removed = false;
+            state.destroy_live_virtual_keyboards();
+        }
         if state.manager_appeared {
             state.manager_appeared = false;
             self.status
                 .set_bridge_manager(true, state.globals.bridge_manager_version);
             if state.sync_all_desired(&self.desired, qh) {
+                let _ = flush_nonblocking(conn);
+            }
+        }
+        if state.virtual_input_appeared {
+            state.virtual_input_appeared = false;
+            if state.sync_virtual_inputs(&self.desired, qh) {
                 let _ = flush_nonblocking(conn);
             }
         }

@@ -34,6 +34,7 @@ fn sample_request(id: &str, multiple: bool, allow_persist: bool) -> PortalPicker
         ],
         wallpaper: None,
         shortcuts: None,
+        remote_desktop: None,
     }
 }
 
@@ -353,6 +354,7 @@ fn enrich_portal_picker_snapshot_prefers_dynamic_window_icon_and_falls_back_to_d
             cursor_mode: 1,
             wallpaper: None,
             shortcuts: None,
+            remote_desktop: None,
             candidates: vec![
                 sample_candidate("mon:DP-1", PortalSourceKind::Monitor, "DP-1"),
                 PortalCandidate {
@@ -486,4 +488,107 @@ fn wallpaper_preview_payload_validation_and_confirm_cancel_lifecycle() {
     let mut rx2 = svc.enqueue_test_request(req2);
     assert!(svc.cancel("wp-cancel-1"));
     assert_cancelled(rx2.try_recv().expect("cancel reply").expect("ok"));
+}
+
+#[test]
+fn remote_desktop_payload_validation_and_subset_enforcement() {
+    assert!(
+        parse_remote_desktop_payload(
+            "rd-bad-bits".to_owned(),
+            "app".to_owned(),
+            r#"{"device_types":8,"has_screencast":false}"#,
+            "[]",
+        )
+        .is_err()
+    );
+    assert!(
+        parse_remote_desktop_payload(
+            "rd-empty-standalone".to_owned(),
+            "app".to_owned(),
+            r#"{"device_types":0,"has_screencast":false}"#,
+            "[]",
+        )
+        .is_err()
+    );
+    assert!(
+        parse_remote_desktop_payload(
+            "rd-standalone-cands".to_owned(),
+            "app".to_owned(),
+            r#"{"device_types":3,"has_screencast":false}"#,
+            r#"[{"id":"mon:DP-1","kind":"monitor","title":"DP-1"}]"#,
+        )
+        .is_err()
+    );
+
+    let standalone = parse_remote_desktop_payload(
+        "rd-ok-1".to_owned(),
+        "com.rustdesk.RustDesk".to_owned(),
+        r#"{"device_types":3,"has_screencast":false,"allow_persist":true}"#,
+        "[]",
+    )
+    .expect("valid standalone request");
+    assert_eq!(standalone.mode, PortalPickerMode::RemoteDesktop);
+
+    let svc = PortalPickerService::offline();
+    let mut rx = svc.enqueue_test_request(standalone);
+    assert!(!svc.confirm(
+        "rd-ok-1",
+        vec![r#"{"device_types":7,"selected_ids":[]}"#.to_owned()],
+        true
+    ));
+    assert!(!svc.confirm(
+        "rd-ok-1",
+        vec![r#"{"device_types":0,"selected_ids":[]}"#.to_owned()],
+        true
+    ));
+    assert!(!svc.confirm(
+        "rd-ok-1",
+        vec![r#"{"device_types":2,"selected_ids":["mon:DP-1"]}"#.to_owned()],
+        true,
+    ));
+    assert!(svc.confirm(
+        "rd-ok-1",
+        vec![r#"{"device_types":2,"selected_ids":[]}"#.to_owned()],
+        true
+    ));
+    assert_eq!(
+        rx.try_recv().expect("reply").expect("ok"),
+        (
+            true,
+            r#"["{\"device_types\":2,\"selected_ids\":[]}"]"#.to_owned(),
+            true
+        )
+    );
+
+    let combined = parse_remote_desktop_payload(
+        "rd-comb-1".to_owned(),
+        "com.rustdesk.RustDesk".to_owned(),
+        r#"{"device_types":7,"has_screencast":true,"allow_monitors":true,"allow_windows":false,"multiple":false,"allow_persist":true}"#,
+        r#"[{"id":"monitor:DP-1","kind":"monitor","title":"DP-1"},{"id":"window:1","kind":"window","title":"Win"}]"#,
+    )
+    .expect("valid combined request");
+    let mut rx_comb = svc.enqueue_test_request(combined);
+    assert!(!svc.confirm(
+        "rd-comb-1",
+        vec![r#"{"device_types":3,"selected_ids":["window:1"]}"#.to_owned()],
+        true,
+    ));
+    assert!(!svc.confirm(
+        "rd-comb-1",
+        vec![r#"{"device_types":3,"selected_ids":[]}"#.to_owned()],
+        true,
+    ));
+    assert!(svc.confirm(
+        "rd-comb-1",
+        vec![r#"{"device_types":3,"selected_ids":["monitor:DP-1"]}"#.to_owned()],
+        true,
+    ));
+    assert_eq!(
+        rx_comb.try_recv().expect("reply").expect("ok"),
+        (
+            true,
+            r#"["{\"device_types\":3,\"selected_ids\":[\"monitor:DP-1\"]}"]"#.to_owned(),
+            true
+        )
+    );
 }

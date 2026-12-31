@@ -8,6 +8,10 @@ const _: &[u8] = include_bytes!("../../../protocols/kylver-shell-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/kylver-rune-surface-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/kylver-portal-bridge-v1.xml");
 const _: &[u8] = include_bytes!("../../../protocols/xx-hotkey-v1.xml");
+#[cfg(any(feature = "client", feature = "server"))]
+const _: &[u8] = include_bytes!("../../../protocols/wlr-virtual-pointer-unstable-v1.xml");
+#[cfg(any(feature = "client", feature = "server"))]
+const _: &[u8] = include_bytes!("../../../protocols/virtual-keyboard-unstable-v1.xml");
 #[cfg(feature = "server")]
 const _: &[u8] = include_bytes!("../../../protocols/frog-color-management-v1.xml");
 
@@ -79,6 +83,46 @@ pub mod client {
     }
 
     pub use self::xx_hotkey_bindings::{xx_hotkey_manager_v1, xx_hotkey_v1};
+
+    mod wlr_virtual_pointer_bindings {
+        use wayland_client;
+        use wayland_client::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_client::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!(
+                "../../protocols/wlr-virtual-pointer-unstable-v1.xml"
+            );
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!(
+            "../../protocols/wlr-virtual-pointer-unstable-v1.xml"
+        );
+    }
+
+    pub use self::wlr_virtual_pointer_bindings::{
+        zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+    };
+
+    mod virtual_keyboard_bindings {
+        use wayland_client;
+        use wayland_client::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_client::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!(
+                "../../protocols/virtual-keyboard-unstable-v1.xml"
+            );
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!("../../protocols/virtual-keyboard-unstable-v1.xml");
+    }
+
+    pub use self::virtual_keyboard_bindings::{
+        zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
+    };
 }
 
 #[cfg(feature = "server")]
@@ -137,6 +181,46 @@ pub mod server {
     }
 
     pub use self::xx_hotkey_bindings::{xx_hotkey_manager_v1, xx_hotkey_v1};
+
+    mod wlr_virtual_pointer_bindings {
+        use wayland_server;
+        use wayland_server::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_server::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!(
+                "../../protocols/wlr-virtual-pointer-unstable-v1.xml"
+            );
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_server_code!(
+            "../../protocols/wlr-virtual-pointer-unstable-v1.xml"
+        );
+    }
+
+    pub use self::wlr_virtual_pointer_bindings::{
+        zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+    };
+
+    mod virtual_keyboard_bindings {
+        use wayland_server;
+        use wayland_server::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_server::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!(
+                "../../protocols/virtual-keyboard-unstable-v1.xml"
+            );
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_server_code!("../../protocols/virtual-keyboard-unstable-v1.xml");
+    }
+
+    pub use self::virtual_keyboard_bindings::{
+        zwp_virtual_keyboard_manager_v1, zwp_virtual_keyboard_v1,
+    };
 }
 
 #[cfg(feature = "server")]
@@ -1139,5 +1223,52 @@ mod tests {
         assert_eq!(sess.events[3].name, "deactivated");
         assert_eq!(sess.events[4].name, "revoked");
         assert_eq!(PortalDenyReason::AlreadyBound as u32, 1);
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn client_virtual_input_bindings_match_expected_schema() {
+        use super::client::{
+            zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+            zwlr_virtual_pointer_v1::{Error as VirtualPointerError, ZwlrVirtualPointerV1},
+            zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+            zwp_virtual_keyboard_v1::{Error as VirtualKeyboardError, ZwpVirtualKeyboardV1},
+        };
+        use wayland_client::Proxy;
+
+        let vp_mgr = ZwlrVirtualPointerManagerV1::interface();
+        assert_eq!(vp_mgr.version, 2);
+        assert_eq!(vp_mgr.requests[0].name, "create_virtual_pointer");
+        assert_eq!(vp_mgr.requests[1].name, "destroy");
+        assert_eq!(
+            vp_mgr.requests[2].name,
+            "create_virtual_pointer_with_output"
+        );
+
+        let vp = ZwlrVirtualPointerV1::interface();
+        assert_eq!(vp.version, 2);
+        assert_eq!(vp.requests[0].name, "motion");
+        assert_eq!(vp.requests[1].name, "motion_absolute");
+        assert_eq!(vp.requests[2].name, "button");
+        assert_eq!(vp.requests[3].name, "axis");
+        assert_eq!(vp.requests[4].name, "frame");
+        assert_eq!(vp.requests[5].name, "axis_source");
+        assert_eq!(vp.requests[6].name, "axis_stop");
+        assert_eq!(vp.requests[7].name, "axis_discrete");
+        assert_eq!(vp.requests[8].name, "destroy");
+        assert_eq!(VirtualPointerError::InvalidAxis as u32, 0);
+        assert_eq!(VirtualPointerError::InvalidAxisSource as u32, 1);
+
+        let vk_mgr = ZwpVirtualKeyboardManagerV1::interface();
+        assert_eq!(vk_mgr.version, 1);
+        assert_eq!(vk_mgr.requests[0].name, "create_virtual_keyboard");
+
+        let vk = ZwpVirtualKeyboardV1::interface();
+        assert_eq!(vk.version, 1);
+        assert_eq!(vk.requests[0].name, "keymap");
+        assert_eq!(vk.requests[1].name, "key");
+        assert_eq!(vk.requests[2].name, "modifiers");
+        assert_eq!(vk.requests[3].name, "destroy");
+        assert_eq!(VirtualKeyboardError::NoKeymap as u32, 0);
     }
 }

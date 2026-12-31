@@ -457,4 +457,14 @@ impl KylverState {
         self.refresh_pointer_focus(time_msec);
         self.needs_redraw = true;
     }
+
+    pub fn apply_virtual_pointer_axis(&mut self, frame: smithay::input::pointer::AxisFrame) {
+        if self.core.is_locked() {
+            return;
+        }
+        self.notify_user_activity(Instant::now());
+        let pointer = self.pointer.clone();
+        pointer.axis(self, frame);
+        pointer.frame(self);
+    }
 }

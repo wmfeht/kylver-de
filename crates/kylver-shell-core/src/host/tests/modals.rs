@@ -167,6 +167,7 @@ fn portal_picker_auto_modal_opens_and_closes_on_cancel() {
         cursor_mode: 2,
         wallpaper: None,
         shortcuts: None,
+        remote_desktop: None,
         candidates: vec![PortalCandidate {
             id: "mon:DP-1".to_owned(),
             kind: PortalSourceKind::Monitor,
@@ -403,6 +404,7 @@ fn check_picker(runtime: &mut TestHost, records: &Records) {
             cursor_mode: 1,
             wallpaper: None,
             shortcuts: None,
+            remote_desktop: None,
             candidates: vec![],
         });
     runtime.handle_shell_command(

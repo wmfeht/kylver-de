@@ -987,3 +987,116 @@ fn portal_picker_global_shortcuts_renders_captures_toggles_and_confirms() {
         bridge.lock_state().calls
     );
 }
+
+#[test]
+fn portal_picker_remote_desktop_standalone_and_combined_flows() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(json!({
+        "request_id": "rd-standalone-1",
+        "app_id": "com.rustdesk.RustDesk",
+        "mode": "remote-desktop",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": true,
+        "cursor_mode": 1,
+        "candidates": [],
+        "remote_desktop": {
+            "device_types": 3,
+            "has_screencast": false
+        }
+    }));
+
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    let _ = mgr
+        .on_modal_open(id, json!({}), &ctx)
+        .expect("open standalone");
+    let tree = mgr.render_modal(id, &ctx).expect("render standalone");
+    assert_eq!(text_value(&tree, "portal-title"), "Allow remote control");
+    assert_eq!(
+        text_value(&tree, "portal-requester-id"),
+        "com.rustdesk.RustDesk"
+    );
+    assert!(find_node_by_key(&tree, "portal-rd-device:1").is_some());
+    assert!(find_node_by_key(&tree, "portal-rd-device:2").is_some());
+    assert!(find_node_by_key(&tree, "portal-rd-device:4").is_none());
+    assert!(find_node_by_key(&tree, "portal-candidate-grid").is_none());
+
+    // Attempting to enable unrequested Touchscreen bit (4) is ignored.
+    mgr.on_action(id, "toggle_device", json!({ "bit": 4, "checked": true }))
+        .expect("ignore unrequested bit");
+    // Uncheck Keyboard (1), keeping Pointer (2).
+    mgr.on_action(id, "toggle_device", json!({ "bit": 1, "checked": false }))
+        .expect("uncheck keyboard");
+    mgr.on_action(id, "toggle_persist", json!({ "checked": true }))
+        .expect("enable persist");
+    bridge.clear_calls();
+    mgr.on_action(
+        id,
+        "confirm_remote_desktop",
+        json!({ "request_id": "rd-standalone-1" }),
+    )
+    .expect("confirm standalone");
+    assert!(
+        bridge.lock_state().calls.iter().any(|(d, m, p)| {
+            *d == ServiceDomain::Portal
+                && m == "confirm"
+                && p == &json!([
+                    "rd-standalone-1",
+                    ["{\"device_types\":2,\"selected_ids\":[]}"],
+                    true
+                ])
+        }),
+        "expected standalone remote-desktop confirm with device_types=2; calls={:?}",
+        bridge.lock_state().calls
+    );
+
+    // Combined RemoteDesktop + ScreenCast flow requires selecting at least one source.
+    bridge.push_request(json!({
+        "request_id": "rd-combined-1",
+        "app_id": "com.example.RemoteSupport",
+        "mode": "remote-desktop",
+        "allow_monitors": true,
+        "allow_windows": true,
+        "multiple": false,
+        "allow_persist": true,
+        "cursor_mode": 2,
+        "candidates": [
+            { "id": "monitor:DP-1", "kind": "monitor", "title": "DP-1", "width": 2560, "height": 1440 }
+        ],
+        "remote_desktop": {
+            "device_types": 7,
+            "has_screencast": true
+        }
+    }));
+    let _ = mgr
+        .on_modal_open(id, json!({}), &ctx)
+        .expect("open combined");
+    let comb_tree = mgr.render_modal(id, &ctx).expect("render combined");
+    assert_eq!(
+        text_value(&comb_tree, "portal-title"),
+        "Share screen & allow remote control"
+    );
+    assert!(matches!(
+        find_node_by_key(&comb_tree, "portal-share-btn"),
+        Some(ViewNode::Button { disabled: true, .. })
+    ));
+    press_key(&mut mgr, "Space");
+    bridge.clear_calls();
+    press_key(&mut mgr, "Enter");
+    assert!(
+        bridge.lock_state().calls.iter().any(|(d, m, p)| {
+            *d == ServiceDomain::Portal
+                && m == "confirm"
+                && p == &json!([
+                    "rd-combined-1",
+                    ["{\"device_types\":7,\"selected_ids\":[\"monitor:DP-1\"]}"],
+                    false
+                ])
+        }),
+        "expected combined remote-desktop confirm; calls={:?}",
+        bridge.lock_state().calls
+    );
+}

@@ -85,6 +85,27 @@ pub enum PickerDecision {
     Cancelled,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDesktopPickerOptions {
+    pub device_types: u32,
+    pub has_screencast: bool,
+    pub allow_monitors: bool,
+    pub allow_windows: bool,
+    pub multiple: bool,
+    pub allow_persist: bool,
+    pub cursor_mode: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteDesktopPickerDecision {
+    Accepted {
+        granted_devices: u32,
+        selected_ids: Vec<String>,
+        persist: bool,
+    },
+    Cancelled,
+}
+
 #[derive(Debug, Error)]
 pub enum PickerError {
     #[error("portal picker JSON error: {0}")]
@@ -275,6 +296,20 @@ pub trait PortalPickerTransport: Send + Sync {
     ) -> PickerFuture<'a, (bool, String, bool)>;
 
     fn cancel_pick<'a>(&'a self, request_id: &'a str) -> PickerFuture<'a, ()>;
+
+    fn pick_remote_desktop<'a>(
+        &'a self,
+        _request_id: &'a str,
+        _app_id: &'a str,
+        _options_json: &'a str,
+        _candidates_json: &'a str,
+    ) -> PickerFuture<'a, (bool, String, u32, bool)> {
+        Box::pin(async {
+            Err(PickerError::Unavailable(
+                "PickRemoteDesktop is not supported by this picker transport".to_owned(),
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -347,6 +382,26 @@ impl PortalPickerTransport for DbusPickerClient {
             Ok(())
         })
     }
+
+    fn pick_remote_desktop<'a>(
+        &'a self,
+        request_id: &'a str,
+        app_id: &'a str,
+        options_json: &'a str,
+        candidates_json: &'a str,
+    ) -> PickerFuture<'a, (bool, String, u32, bool)> {
+        Box::pin(async move {
+            let proxy = self.build_proxy().await?;
+            let reply: (bool, String, u32, bool) = proxy
+                .call(
+                    "PickRemoteDesktop",
+                    &(request_id, app_id, options_json, candidates_json),
+                )
+                .await
+                .map_err(classify_picker_dbus_error)?;
+            Ok(reply)
+        })
+    }
 }
 
 pub async fn run_picker_dialog(
@@ -381,6 +436,113 @@ pub async fn run_picker_dialog(
         result = pick_fut => {
             let (accepted, selected_ids_json, persist) = result?;
             validate_picker_response(accepted, &selected_ids_json, persist, options, candidates)
+        }
+    }
+}
+
+pub fn validate_remote_desktop_response(
+    accepted: bool,
+    selected_ids_json: &str,
+    granted_devices: u32,
+    persist: bool,
+    options: &RemoteDesktopPickerOptions,
+    offered: &[PortalCandidate],
+) -> Result<RemoteDesktopPickerDecision, PickerError> {
+    if !accepted {
+        return Ok(RemoteDesktopPickerDecision::Cancelled);
+    }
+    if (granted_devices & !options.device_types) != 0 {
+        return Err(PickerError::InvalidSelection(format!(
+            "picker returned unrequested device_types {granted_devices} (requested {})",
+            options.device_types
+        )));
+    }
+    let selected: Vec<String> = if selected_ids_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(selected_ids_json)?
+    };
+    if !options.has_screencast {
+        if granted_devices == 0 {
+            return Err(PickerError::InvalidSelection(
+                "accepted standalone remote desktop response granted no device types".to_owned(),
+            ));
+        }
+        if !selected.is_empty() {
+            return Err(PickerError::InvalidSelection(
+                "standalone remote desktop response unexpectedly selected sources".to_owned(),
+            ));
+        }
+        return Ok(RemoteDesktopPickerDecision::Accepted {
+            granted_devices,
+            selected_ids: Vec::new(),
+            persist: persist && options.allow_persist,
+        });
+    }
+    if selected.is_empty() {
+        return Err(PickerError::InvalidSelection(
+            "accepted combined remote desktop response selected no screencast sources".to_owned(),
+        ));
+    }
+    if !options.multiple && selected.len() > 1 {
+        return Err(PickerError::InvalidSelection(format!(
+            "picker returned {} IDs when multiple=false",
+            selected.len()
+        )));
+    }
+    let sc_opts = PortalPickerOptions {
+        allow_monitors: options.allow_monitors,
+        allow_windows: options.allow_windows,
+        multiple: options.multiple,
+        allow_persist: options.allow_persist,
+        cursor_mode: options.cursor_mode,
+    };
+    validate_selected_ids(&selected, &sc_opts, offered)?;
+    Ok(RemoteDesktopPickerDecision::Accepted {
+        granted_devices,
+        selected_ids: selected,
+        persist: persist && options.allow_persist,
+    })
+}
+
+pub async fn run_remote_desktop_picker_dialog(
+    transport: &dyn PortalPickerTransport,
+    request_id: &str,
+    app_id: &str,
+    options: &RemoteDesktopPickerOptions,
+    candidates: &[PortalCandidate],
+    cancel_token: &RequestCancelToken,
+) -> Result<RemoteDesktopPickerDecision, PickerError> {
+    if cancel_token.is_cancelled() {
+        return Ok(RemoteDesktopPickerDecision::Cancelled);
+    }
+    let options_json = serde_json::to_string(options)?;
+    let candidates_json = serde_json::to_string(candidates)?;
+    let pick_fut =
+        transport.pick_remote_desktop(request_id, app_id, &options_json, &candidates_json);
+
+    tokio::select! {
+        biased;
+        () = cancel_token.cancelled() => {
+            if let Err(err) = transport.cancel_pick(request_id).await {
+                warn!(
+                    request_id,
+                    error = %err,
+                    "failed to send CancelPick after remote desktop Request.Close()"
+                );
+            }
+            Ok(RemoteDesktopPickerDecision::Cancelled)
+        }
+        result = pick_fut => {
+            let (accepted, selected_ids_json, granted_devices, persist) = result?;
+            validate_remote_desktop_response(
+                accepted,
+                &selected_ids_json,
+                granted_devices,
+                persist,
+                options,
+                candidates,
+            )
         }
     }
 }

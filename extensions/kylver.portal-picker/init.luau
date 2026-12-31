@@ -55,12 +55,17 @@ export type ShortcutApprovalItem = {
 	conflict: string?,
 }
 
+local DEVICE_KEYBOARD = 1
+local DEVICE_POINTER = 2
+local DEVICE_TOUCH = 4
+local DEVICE_ALL_MASK = 7
+
 export type PortalPickerState = {
 	opened: boolean,
 	resolved: boolean,
 	request_id: string,
 	app_id: string,
-	mode: "screen-cast" | "wallpaper-preview" | "global-shortcuts",
+	mode: "screen-cast" | "wallpaper-preview" | "global-shortcuts" | "remote-desktop",
 	allow_monitors: boolean,
 	allow_windows: boolean,
 	multiple: boolean,
@@ -71,6 +76,9 @@ export type PortalPickerState = {
 	shortcuts_configure_only: boolean,
 	shortcut_items: { ShortcutApprovalItem },
 	capturing_shortcut_index: number,
+	rd_requested_devices: number,
+	rd_granted_devices: number,
+	rd_has_screencast: boolean,
 	active_tab: "monitor" | "window",
 	focused_index: number,
 	selected_ids: { string },
@@ -327,6 +335,28 @@ local function encode_shortcut_decisions(items: { ShortcutApprovalItem }): strin
 	return "[" .. table.concat(parts, ",") .. "]"
 end
 
+local function encode_remote_desktop_decision(device_types: number, selected_ids: { string }): string
+	local id_parts: { string } = {}
+	for _, id in ipairs(selected_ids) do
+		table.insert(id_parts, json_escape_string(id))
+	end
+	return "{\"device_types\":"
+		.. tostring(math.floor(device_types))
+		.. ",\"selected_ids\":["
+		.. table.concat(id_parts, ",")
+		.. "]}"
+end
+
+local function can_confirm_remote_desktop(state: PortalPickerState): boolean
+	if state.request_id == "" then
+		return false
+	end
+	if state.rd_has_screencast then
+		return #state.selected_ids >= 1
+	end
+	return state.rd_granted_devices > 0
+end
+
 local function is_modifier_only_key(key: string): boolean
 	return key == "Shift"
 		or key == "Shift_L"
@@ -431,11 +461,75 @@ local function apply_request(state: PortalPickerState, req: any)
 		return
 	end
 
+	if req.mode == "remote-desktop" or type(req.remote_desktop) == "table" then
+		state.mode = "remote-desktop"
+		state.wallpaper = nil
+		state.shortcuts_configure_only = false
+		state.shortcut_items = {}
+		state.capturing_shortcut_index = 0
+		local rd: any = if type(req.remote_desktop) == "table" then req.remote_desktop else {}
+		local req_devices = if type(rd.device_types) == "number"
+			then bit32.band(math.floor(rd.device_types), DEVICE_ALL_MASK)
+			else 0
+		local has_sc = rd.has_screencast == true
+		state.rd_requested_devices = req_devices
+		state.rd_has_screencast = has_sc
+		state.allow_persist = req.allow_persist == true
+		state.cursor_mode = if type(req.cursor_mode) == "number" then req.cursor_mode else 1
+		if has_sc then
+			state.allow_monitors = if type(req.allow_monitors) == "boolean" then req.allow_monitors else true
+			state.allow_windows = if type(req.allow_windows) == "boolean" then req.allow_windows else false
+			if not state.allow_monitors and not state.allow_windows then
+				state.allow_monitors = true
+			end
+			state.multiple = req.multiple == true
+			state.candidates = parse_candidates(req.candidates)
+		else
+			state.allow_monitors = false
+			state.allow_windows = false
+			state.multiple = false
+			state.candidates = {}
+		end
+		if is_new then
+			state.rd_granted_devices = req_devices
+			state.selected_ids = {}
+			state.persist = false
+			if has_sc then
+				if state.allow_monitors and not state.allow_windows then
+					state.active_tab = "monitor"
+				elseif state.allow_windows and not state.allow_monitors then
+					state.active_tab = "window"
+				elseif count_by_kind(state.candidates, "monitor") > 0 then
+					state.active_tab = "monitor"
+				elseif count_by_kind(state.candidates, "window") > 0 then
+					state.active_tab = "window"
+				else
+					state.active_tab = "monitor"
+				end
+				state.focused_index = 1
+			else
+				state.focused_index = 0
+			end
+		elseif has_sc then
+			state.rd_granted_devices = bit32.band(state.rd_granted_devices, req_devices)
+			reconcile_selection(state)
+		else
+			state.rd_granted_devices = bit32.band(state.rd_granted_devices, req_devices)
+		end
+		if has_sc then
+			clamp_focus(state, #visible_candidates(state))
+		end
+		return
+	end
+
 	state.mode = "screen-cast"
 	state.wallpaper = nil
 	state.shortcuts_configure_only = false
 	state.shortcut_items = {}
 	state.capturing_shortcut_index = 0
+	state.rd_requested_devices = 0
+	state.rd_granted_devices = 0
+	state.rd_has_screencast = false
 	state.allow_monitors = if type(req.allow_monitors) == "boolean" then req.allow_monitors else true
 	state.allow_windows = if type(req.allow_windows) == "boolean" then req.allow_windows else true
 	if not state.allow_monitors and not state.allow_windows then
@@ -571,6 +665,15 @@ local function confirm_and_close(state: PortalPickerState)
 	pcall(shell.ui.close_modal, MODAL_ID, "apply")
 end
 
+local function confirm_remote_desktop_and_close(state: PortalPickerState)
+	if not can_confirm_remote_desktop(state) then
+		return
+	end
+	local source_ids: { string } = if state.rd_has_screencast then state.selected_ids else {}
+	state.selected_ids = { encode_remote_desktop_decision(state.rd_granted_devices, source_ids) }
+	confirm_and_close(state)
+end
+
 -- Lifecycle Hooks
 
 function M.init(_ctx: any): PortalPickerState
@@ -591,6 +694,9 @@ function M.init(_ctx: any): PortalPickerState
 		shortcuts_configure_only = false,
 		shortcut_items = {},
 		capturing_shortcut_index = 0,
+		rd_requested_devices = 0,
+		rd_granted_devices = 0,
+		rd_has_screencast = false,
 		active_tab = "monitor",
 		focused_index = 0,
 		selected_ids = {},
@@ -750,9 +856,13 @@ function M.on_key(state: PortalPickerState, ev: any): (boolean, string?)
 		cancel_and_close(state, "escape")
 		return true, nil
 	elseif key == "Enter" or key == "Return" or key == "KP_Enter" then
-		confirm_and_close(state)
+		if state.mode == "remote-desktop" then
+			confirm_remote_desktop_and_close(state)
+		else
+			confirm_and_close(state)
+		end
 		return true, nil
-	elseif state.mode == "wallpaper-preview" then
+	elseif state.mode == "wallpaper-preview" or (state.mode == "remote-desktop" and not state.rd_has_screencast) then
 		return false, nil
 	elseif key == "Tab" or key == "ISO_Left_Tab" then
 		toggle_tab(state)
@@ -802,6 +912,30 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 		state.capturing_shortcut_index = 0
 		state.selected_ids = { encode_shortcut_decisions(state.shortcut_items) }
 		confirm_and_close(state)
+	elseif action_id == "toggle_device" then
+		if state.mode ~= "remote-desktop" or type(payload) ~= "table" or type(payload.bit) ~= "number" then
+			return
+		end
+		local bit = math.floor(payload.bit)
+		if bit32.band(state.rd_requested_devices, bit) == 0 then
+			return
+		end
+		local enabled = if type(payload.checked) == "boolean"
+			then payload.checked
+			else bit32.band(state.rd_granted_devices, bit) == 0
+		if enabled then
+			state.rd_granted_devices = bit32.bor(state.rd_granted_devices, bit)
+		else
+			state.rd_granted_devices = bit32.band(state.rd_granted_devices, bit32.bnot(bit))
+		end
+	elseif action_id == "confirm_remote_desktop" then
+		if state.mode ~= "remote-desktop" or state.request_id == "" then
+			return
+		end
+		if type(payload) == "table" and payload.request_id ~= state.request_id then
+			return
+		end
+		confirm_remote_desktop_and_close(state)
 	elseif action_id == "toggle_shortcut" then
 		if state.mode ~= "global-shortcuts" or type(payload) ~= "table" or type(payload.id) ~= "string" then
 			return
@@ -2164,6 +2298,137 @@ local function render_global_shortcuts_modal(state: PortalPickerState, ctx: any)
 	})
 end
 
+local function render_device_permission_row(
+	state: PortalPickerState,
+	bit: number,
+	icon_name: string,
+	title: string,
+	desc: string,
+	content_width: number,
+	card_radius: number,
+	chrome_bg: string
+): ViewNode
+	local checked = bit32.band(state.rd_granted_devices, bit) ~= 0
+	return ui.row({
+		key = "portal-rd-device:" .. tostring(bit),
+		width = content_width,
+		padding = { v = 8, h = 10 },
+		gap = 10,
+		align = "center",
+		justify = "space-between",
+		radius = card_radius,
+		bg = chrome_bg,
+		border_width = 1,
+		border_color = if checked then "accent" else "border.subtle",
+	}, {
+		ui.row({
+			key = "portal-rd-device-info:" .. tostring(bit),
+			flex = 1,
+			min_width = 0,
+			gap = 10,
+			align = "center",
+		}, {
+			ui.icon({
+				key = "portal-rd-device-icon:" .. tostring(bit),
+				name = icon_name,
+				size = 16,
+				color = if checked then "text.accent" else "text.muted",
+			}),
+			ui.col({
+				key = "portal-rd-device-text:" .. tostring(bit),
+				flex = 1,
+				min_width = 0,
+				gap = 2,
+			}, {
+				ui.text(title, {
+					key = "portal-rd-device-title:" .. tostring(bit),
+					color = "text.strong",
+					font_size = 13,
+					font_weight = "semibold",
+				}),
+				ui.text(desc, {
+					key = "portal-rd-device-desc:" .. tostring(bit),
+					color = "text.base",
+					font_size = 11,
+					wrap = true,
+				}),
+			}),
+		}),
+		ui.toggle({
+			key = "portal-rd-device-toggle:" .. tostring(bit),
+			label = "",
+			a11y_label = title,
+			checked = checked,
+			on_change = ui.action("toggle_device", { bit = bit }),
+		}),
+	})
+end
+
+local function render_device_permissions_section(
+	state: PortalPickerState,
+	content_width: number,
+	card_radius: number,
+	chrome_bg: string
+): (ViewNode?, number)
+	if state.mode ~= "remote-desktop" or state.rd_requested_devices == 0 then
+		return nil, 0
+	end
+	local rows: { ViewNode } = {
+		ui.text("Control permissions", {
+			key = "portal-rd-section-label",
+			color = "text.muted",
+			font_size = 11,
+			font_weight = "bold",
+		}),
+	}
+	local row_count = 0
+	if bit32.band(state.rd_requested_devices, DEVICE_KEYBOARD) ~= 0 then
+		row_count = row_count + 1
+		table.insert(rows, render_device_permission_row(
+			state,
+			DEVICE_KEYBOARD,
+			"keyboard",
+			"Keyboard",
+			"Send keystrokes and keyboard shortcuts",
+			content_width,
+			card_radius,
+			chrome_bg
+		))
+	end
+	if bit32.band(state.rd_requested_devices, DEVICE_POINTER) ~= 0 then
+		row_count = row_count + 1
+		table.insert(rows, render_device_permission_row(
+			state,
+			DEVICE_POINTER,
+			"mouse-pointer",
+			"Pointer",
+			"Move the cursor, click, and scroll",
+			content_width,
+			card_radius,
+			chrome_bg
+		))
+	end
+	if bit32.band(state.rd_requested_devices, DEVICE_TOUCH) ~= 0 then
+		row_count = row_count + 1
+		table.insert(rows, render_device_permission_row(
+			state,
+			DEVICE_TOUCH,
+			"hand",
+			"Touchscreen",
+			"Send touch gestures and taps",
+			content_width,
+			card_radius,
+			chrome_bg
+		))
+	end
+	local approx_h = 18 + row_count * 58
+	return ui.col({
+		key = "portal-rd-permissions",
+		width = content_width,
+		gap = 6,
+	}, rows), approx_h
+end
+
 function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local ctx: any = if type(modal_ctx) == "table" then modal_ctx else {}
 	if state.mode == "wallpaper-preview" then
@@ -2172,6 +2437,8 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	if state.mode == "global-shortcuts" then
 		return render_global_shortcuts_modal(state, ctx)
 	end
+	local is_remote = state.mode == "remote-desktop"
+	local show_sources = (not is_remote) or state.rd_has_screencast
 	local corner_radius: number = if type(ctx.corner_radius) == "number" then ctx.corner_radius else 12
 	local radius = math.min(math.max(0, corner_radius), 12)
 	local card_radius = math.min(radius, 8)
@@ -2193,11 +2460,12 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local body_bg = if is_light then "surface.raised" else "surface.base"
 
 	local requester_id = if state.app_id ~= "" then state.app_id else "Unknown application"
-	local tabs = state.allow_monitors and state.allow_windows
+	local perms_node, perms_height = render_device_permissions_section(state, content_width, card_radius, chrome_bg)
+	local tabs = show_sources and state.allow_monitors and state.allow_windows
 	local header_h = math.max(40, math.ceil(22 * scale) + 2 * CHROME_PAD_V)
 	local requester_h = estimate_requester_height(requester_id, content_width, scale)
 	local monitors, windows = selected_by_kind(state)
-	local show_summary = state.multiple and (#monitors + #windows > 0)
+	local show_summary = show_sources and state.multiple and (#monitors + #windows > 0)
 	local summary_node: ViewNode? = nil
 	local summary_height = 0
 	if show_summary then
@@ -2208,6 +2476,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		then math.max(84, 32 + math.ceil(20 * scale) + 10 + 2 * CHROME_PAD_V)
 		else math.max(48, 32 + 2 * CHROME_PAD_V)
 	local fixed = header_h + 1 + 2 * BODY_PAD_V + requester_h + SECTION_GAP
+		+ (if perms_node ~= nil then perms_height + SECTION_GAP else 0)
 		+ (if tabs then math.ceil(18 * scale) + 14 + SECTION_GAP else 0)
 		+ (if show_summary then summary_height + SECTION_GAP else 0)
 		+ (if state.allow_persist then 30 + SECTION_GAP else 0)
@@ -2217,6 +2486,12 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local card_height = math.min(90, math.max(80, math.floor(grid_height)))
 	local thumb_width = math.max(24, card_width - 2 * CARD_PAD - 2)
 	local thumb_height = math.min(math.ceil(thumb_width * 9 / 16), math.max(16, grid_height - 26 - math.ceil(28 * scale)))
+
+	local heading = if is_remote and state.rd_has_screencast
+		then "Share screen & allow remote control"
+		elseif is_remote then "Allow remote control"
+		else "Share your screen"
+	local header_icon = if is_remote then "monitor-smartphone" else "screen-share"
 
 	local header = ui.row({
 		key = "portal-header",
@@ -2229,11 +2504,11 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	}, {
 		ui.icon({
 			key = "portal-header-icon",
-			name = "screen-share",
+			name = header_icon,
 			size = 18,
 			color = "text.accent",
 		}),
-		ui.text("Share your screen", {
+		ui.text(heading, {
 			key = "portal-title",
 			color = "text.strong",
 			font_size = 16,
@@ -2267,6 +2542,9 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	})
 
 	local body_children: { any } = { requester_block }
+	if perms_node ~= nil then
+		table.insert(body_children, perms_node)
+	end
 
 	if tabs then
 		local mon_count = count_by_kind(state.candidates, "monitor")
@@ -2307,70 +2585,72 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		)
 	end
 
-	local vis = visible_candidates(state)
-	if #vis == 0 then
-		local empty_msg = if state.active_tab == "window"
-			then "No shareable windows available"
-			else "No monitors available"
-		table.insert(
-			body_children,
-			ui.box({
-				key = "portal-empty-state",
-				width = content_width,
-				height = math.min(180, grid_height),
-				bg = body_bg,
-				border_color = "text.muted",
-				border_width = 1,
-				radius = card_radius,
-				align = "center",
-				justify = "center",
-			}, {
-				ui.text(empty_msg, {
-					key = "portal-empty-label",
-					color = "text.base",
-					font_size = 13,
-				}),
-			})
-		)
-	else
-		local cards: { any } = {}
-		for idx, cand in ipairs(vis) do
-			local selected = is_selected(state, cand.id)
-			local focused = idx == state.focused_index
+	if show_sources then
+		local vis = visible_candidates(state)
+		if #vis == 0 then
+			local empty_msg = if state.active_tab == "window"
+				then "No shareable windows available"
+				else "No monitors available"
 			table.insert(
-				cards,
-				render_candidate_card(
-					state,
-					cand,
-					selected,
-					focused,
-					body_bg,
-					card_width,
-					card_height,
-					thumb_height,
-					card_radius,
-					thumb_radius
+				body_children,
+				ui.box({
+					key = "portal-empty-state",
+					width = content_width,
+					height = math.min(180, grid_height),
+					bg = body_bg,
+					border_color = "text.muted",
+					border_width = 1,
+					radius = card_radius,
+					align = "center",
+					justify = "center",
+				}, {
+					ui.text(empty_msg, {
+						key = "portal-empty-label",
+						color = "text.base",
+						font_size = 13,
+					}),
+				})
+			)
+		else
+			local cards: { any } = {}
+			for idx, cand in ipairs(vis) do
+				local selected = is_selected(state, cand.id)
+				local focused = idx == state.focused_index
+				table.insert(
+					cards,
+					render_candidate_card(
+						state,
+						cand,
+						selected,
+						focused,
+						body_bg,
+						card_width,
+						card_height,
+						thumb_height,
+						card_radius,
+						thumb_radius
+					)
 				)
+			end
+
+			table.insert(
+				body_children,
+				ui.scroll({
+					key = "portal-candidate-scroll",
+					width = content_width,
+					max_height = grid_height,
+					axis = "vertical",
+				}, {
+					ui.grid({
+						key = "portal-candidate-grid",
+						width = content_width,
+						columns = GRID_COLUMNS,
+						row_gap = GRID_GAP,
+						col_gap = GRID_GAP,
+					}, cards),
+				})
 			)
 		end
-
-		table.insert(
-			body_children,
-			ui.scroll({
-				key = "portal-candidate-scroll",
-				width = content_width,
-				max_height = grid_height,
-				axis = "vertical",
-			}, {
-				ui.grid({
-					key = "portal-candidate-grid",
-					width = content_width,
-					columns = GRID_COLUMNS,
-					row_gap = GRID_GAP,
-					col_gap = GRID_GAP,
-				}, cards),
-			})
-		)
 	end
 
 	if summary_node ~= nil then
@@ -2399,10 +2679,16 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		bg = body_bg,
 	}, body_children)
 
-	local can_share = #state.selected_ids >= 1
-	local share_label = if state.multiple and #state.selected_ids > 1
+	local can_share = if is_remote then can_confirm_remote_desktop(state) else #state.selected_ids >= 1
+	local share_label = if is_remote and state.rd_has_screencast
+		then "Share & Allow"
+		elseif is_remote then "Allow"
+		elseif state.multiple and #state.selected_ids > 1
 		then ("Share (" .. tostring(#state.selected_ids) .. ")")
 		else "Share"
+	local confirm_action = if is_remote
+		then ui.action("confirm_remote_desktop", { request_id = state.request_id })
+		else ui.action("confirm")
 
 	local footer_actions = ui.row({
 		key = "portal-footer-actions",
@@ -2436,7 +2722,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			opacity = if can_share then 1 else 0.85,
 			padding = { v = 6, h = 16 },
 			font_size = 12,
-			on_press = ui.action("confirm"),
+			on_press = confirm_action,
 		}),
 	})
 
@@ -2450,8 +2736,33 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		bg = chrome_bg,
 		corners = { tl = 0, tr = 0, br = inner_radius, bl = inner_radius },
 	}
+	local footer_summary_node = if is_remote and not state.rd_has_screencast
+		then ui.row({
+			key = "portal-footer-summary",
+			width = if stack_footer then content_width else nil,
+			flex = if stack_footer then nil else 1,
+			min_width = 0,
+			align = "center",
+			gap = 8,
+		}, {
+			ui.icon({
+				key = "portal-footer-icon",
+				name = "shield-alert",
+				size = 15,
+				color = "text.base",
+			}),
+			ui.text("Control access can be stopped anytime", {
+				key = "portal-footer-summary-text",
+				color = "text.base",
+				font_size = 12,
+				flex = 1,
+				min_width = 0,
+				ellipsize = true,
+			}),
+		})
+		else render_footer_summary(state, stack_footer, content_width)
 	local footer_children: { ViewNode } = {
-		render_footer_summary(state, stack_footer, content_width),
+		footer_summary_node,
 		footer_actions,
 	}
 	local footer = if stack_footer
