@@ -54,11 +54,16 @@ pub fn probe_security_context_gating(
             ),
         ));
     }
-    if host.data.globals.get("kylver_portal_bridge_manager_v1") != Some(&3) {
+    if host
+        .data
+        .globals
+        .get("kylver_portal_bridge_manager_v1")
+        .is_none_or(|&v| v < 3)
+    {
         return Err((
             "missing-bridge-v3".to_owned(),
             format!(
-                "host missing kylver_portal_bridge_manager_v1 v3: {:?}",
+                "host missing kylver_portal_bridge_manager_v1 >= v3: {:?}",
                 host.data.globals
             ),
         ));

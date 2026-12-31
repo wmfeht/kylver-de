@@ -2,6 +2,7 @@
 
 mod actions;
 mod harness;
+mod probes;
 
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
@@ -46,10 +47,10 @@ impl Test for PortalInputCaptureTest {
         TestInfo {
             id: "portal-input-capture".to_owned(),
             description: Some(
-                "Stateful interleaved model for kylver_portal_input_capture_v1, InputCapture v1 D-Bus, reis EIS receiver, barrier validation, output hotplug zone_set invalidation, release chord escape, VT switch ownership, ext-session-lock abort, wrong-caller rejection, and compositor restart fail-safe"
+                "Stateful interleaved model for kylver_portal_input_capture_v1, InputCapture v1 D-Bus, reis EIS receiver, barrier validation, half-open sub-pixel crossings, capability gating, modifiers, held input release, output hotplug/resize zone_set invalidation, release chord + custom chord + OSD + IME bypass, VT switch pause, ext-session-lock abort, security-context sandbox gating, wrong-caller/app_id/Sender rejection, and compositor restart fail-safe"
                     .to_owned(),
             ),
-            max_steps: Some(36),
+            max_steps: Some(48),
             bug: None,
             services: None,
             hosts: vec!["input_capture".to_owned()],
