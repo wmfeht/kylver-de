@@ -116,7 +116,8 @@ fn has_non_attr_visual_dirty(states: &SurfaceData, is_subsurface: bool) -> bool 
             return true;
         }
     }
-    crate::color_management::has_pending_color_state_dirty(states)
+    crate::frame_pacing::has_pending_fifo_set_barrier(states)
+        || crate::color_management::has_pending_color_state_dirty(states)
 }
 
 fn record_pending_commit_info(states: &SurfaceData, info: PendingCommitInfo) {
@@ -170,6 +171,7 @@ fn pre_commit_surface_hook(state: &mut KylverState, _dh: &DisplayHandle, surface
     if let Some(acquire_point) = maybe_acquire {
         attach_syncobj_acquire_blocker(state, surface, acquire_point);
     }
+    crate::frame_pacing::pre_commit_frame_pacing(state, surface);
 }
 
 impl CompositorHandler for KylverState {
@@ -198,6 +200,7 @@ impl CompositorHandler for KylverState {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.on_surface_destroyed_frame_pacing(&surface.id());
         self.color_management.on_surface_destroyed(&surface.id());
         self.on_shortcuts_inhibit_surface_gone(&surface.id());
         self.unmapped_wayland_toplevels.remove(&surface.id());

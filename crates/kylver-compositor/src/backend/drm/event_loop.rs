@@ -409,6 +409,12 @@ fn plan_event_loop_wait(bundle: &mut DrmSessionBundle, animating: bool) -> Durat
             bundle.rt.state.next_idle_deadline(now),
             bundle.rt.state.next_stash_freeze_deadline(now),
             bundle.rt.state.next_key_repeat_deadline(now),
+            bundle.rt.state.next_frame_pacing_deadline(
+                now,
+                crate::presentation::current_clock_duration(
+                    bundle.rt.state.presentation_clock_id(),
+                ),
+            ),
             span_debounce_wait_timeout(
                 bundle.rt.scene.span_debounce_deadline(),
                 now,
@@ -1121,8 +1127,48 @@ fn pace_idle_client_frame_callbacks(rt: &mut DrmRuntime) {
     pace_inactive_workspace_frame_callbacks(rt);
 }
 
+fn poll_drm_frame_pacing(rt: &mut DrmRuntime) {
+    let now = Instant::now();
+    let clock_now = crate::presentation::current_clock_duration(rt.state.presentation_clock_id());
+    let sched_cfg = rt.effective_frame_scheduling_config();
+    let mut output_cutoffs = std::collections::HashMap::with_capacity(rt.outputs.len());
+    let mut max_cutoff = clock_now;
+    let has_any_output = rt.outputs.values().any(DrmOutputSlot::is_active);
+    for (&output_id, slot) in &rt.outputs {
+        if !slot.is_active() {
+            continue;
+        }
+        let bypass = slot_bypass_late_latch(&rt.state, slot, rt.slot_async_flip_caps(slot));
+        let may_present_immediately =
+            sched_cfg.frame_scheduling == crate::FrameSchedulingMode::Immediate || bypass;
+        let next_vblank_clock = slot
+            .scheduler
+            .predict_next_vblank(now, slot_frame_interval(slot))
+            .map(|vb| clock_now.saturating_add(vb.saturating_duration_since(now)));
+        let cutoff = crate::frame_pacing::commit_timing_latch_cutoff(
+            clock_now,
+            next_vblank_clock,
+            may_present_immediately,
+        );
+        max_cutoff = max_cutoff.max(cutoff);
+        output_cutoffs.insert(output_id, cutoff);
+    }
+    let dh = rt.display_handle.clone();
+    rt.state.poll_frame_pacing_with_cutoff(
+        now,
+        max_cutoff,
+        has_any_output,
+        |oid| {
+            oid.and_then(|id| output_cutoffs.get(&id).copied())
+                .unwrap_or(clock_now)
+        },
+        &dh,
+    );
+}
+
 fn drive_active_outputs_frame_pass(rt: &mut DrmRuntime, animating: &mut bool) {
     super::cursor_sync::flush_pending_hw_cursor_moves(rt);
+    poll_drm_frame_pacing(rt);
     if rt.state.flush_pending_atlas_resync() {
         rt.mark_all_enabled_outputs_dirty();
     }
@@ -1174,6 +1220,10 @@ fn flush_paused_or_headless_outputs(rt: &mut DrmRuntime) {
     // clients blocked on pending commits or release timeline points.
     let _ = rt.state.take_inactive_sync_commit();
     signal_all_surface_explicit_sync_points(&rt.state);
+    let dh = rt.display_handle.clone();
+    let clock_now = crate::presentation::current_clock_duration(rt.state.presentation_clock_id());
+    rt.state
+        .poll_frame_pacing_with_cutoff(Instant::now(), clock_now, false, |_| clock_now, &dh);
     rt.state.ack_headless_shell_frames();
     rt.state.shell.flush_frame_dones();
     rt.state.rune_surfaces.flush_frame_dones();

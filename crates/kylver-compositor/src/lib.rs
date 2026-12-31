@@ -12,6 +12,7 @@ pub mod dpms;
 pub mod edid;
 pub mod focus;
 pub mod foreign_toplevel;
+pub mod frame_pacing;
 pub mod frame_scheduling;
 pub mod gamma_control;
 pub mod hdr_store;

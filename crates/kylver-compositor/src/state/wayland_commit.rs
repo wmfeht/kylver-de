@@ -569,6 +569,11 @@ impl KylverState {
         };
         self.update_redraw_flag_for_commit(surface_visible, snap.commit_info);
         self.track_commit_buffer_and_syncobj(surface, snap);
+        self.on_commit_applied_frame_pacing(
+            surface,
+            snap.commit_info.kind == PendingBufferCommitKind::Removed,
+            surface_visible,
+        );
         let track_capture = snap.commit_info.visual_dirty
             && !self.core.is_locked()
             && (self.image_capture.has_damage_tracking_sessions() || self.capture.is_recording());

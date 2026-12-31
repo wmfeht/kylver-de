@@ -19,9 +19,14 @@ impl PendingPresentationFeedbacks {
             surface,
             (),
             |_, _, ()| TraversalAction::DoChildren(()),
-            |_, states, ()| {
+            |surf, states, ()| {
                 let mut guard = states.cached_state.get::<PresentationFeedbackCachedState>();
                 self.callbacks.append(&mut guard.current().callbacks);
+                if let Some(barrier_id) =
+                    crate::frame_pacing::active_fifo_barrier_id_from_states(states)
+                {
+                    self.fifo_barriers.push((surf.id(), barrier_id));
+                }
             },
             |_, _, ()| true,
         );
