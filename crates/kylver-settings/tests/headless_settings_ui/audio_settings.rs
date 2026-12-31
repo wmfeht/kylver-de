@@ -1062,3 +1062,431 @@ fn graph_list_and_devices_views_keep_stable_order_across_mutations_and_recreatio
         ]
     );
 }
+
+fn find_el(els: &[rune::ElementInfo], key: &str) -> rune::ElementInfo {
+    els.iter()
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .cloned()
+        .unwrap_or_else(|| panic!("missing element `{key}`"))
+}
+
+fn socket_center(rt: &Panel, key: &str) -> (f32, f32) {
+    rt.runtime()
+        .find(key)
+        .unwrap_or_else(|| panic!("missing socket `{key}`"))
+}
+
+fn card_center(rt: &Panel, key: &str) -> (f32, f32) {
+    let rect = find_rect(&rt.runtime().elements(), key);
+    (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5)
+}
+
+fn drag_between(rt: &mut Panel, start: (f32, f32), end: (f32, f32), label: &str) {
+    rt.pointer_move(start.0, start.1);
+    rt.pointer_button(start.0, start.1, PointerButton::Primary, true);
+    rt.pointer_move(end.0, end.1);
+    step_expect_frame(rt, label);
+}
+
+fn assert_device_socket_geometry(els: &[rune::ElementInfo], device_id: u32, is_input: bool) {
+    let card = find_rect(els, &format!("audio-graph-device-{device_id}"));
+    let socket = find_el(els, &format!("audio-device-socket-{device_id}"));
+    assert_eq!(socket.rect[2], 24.0);
+    assert_eq!(socket.rect[3], 24.0);
+    let expected_x = if is_input { card[0] + card[2] } else { card[0] };
+    let cx = socket.rect[0] + socket.rect[2] * 0.5;
+    let cy = socket.rect[1] + socket.rect[3] * 0.5;
+    assert!(
+        (cx - expected_x).abs() <= 0.5,
+        "cx={cx} expected={expected_x}"
+    );
+    assert!(
+        (cy - (card[1] + 49.0)).abs() <= 0.5,
+        "cy={cy} expected={}",
+        card[1] + 49.0
+    );
+}
+
+#[test]
+fn output_device_socket_drag_matches_app_socket_and_moves_topmost_when_unselected() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    step_expect_frame(&mut rt, "init 1");
+    step_expect_frame(&mut rt, "init 2");
+
+    let els = rt.runtime().elements();
+    assert_device_socket_geometry(&els, 41, false);
+    assert_device_socket_geometry(&els, 42, false);
+    assert_device_socket_geometry(&els, 51, true);
+    assert_device_socket_geometry(&els, 52, true);
+    let connected_41 = find_el(&els, "audio-device-socket-41");
+    assert_eq!(connected_41.role, "button");
+    assert!(
+        connected_41
+            .label
+            .as_deref()
+            .is_some_and(|l| l.contains("HD 600") && l.contains("Discord"))
+    );
+    let unconnected_52 = find_el(&els, "audio-device-socket-52");
+    assert_ne!(unconnected_52.role, "button");
+    assert!(unconnected_52.label.is_none());
+
+    let start = socket_center(&rt, "audio-device-socket-41");
+    let target = card_center(&rt, "audio-graph-device-42");
+
+    rt.pointer_move(start.0, start.1);
+    rt.pointer_button(start.0, start.1, PointerButton::Primary, true);
+    rt.pointer_move(start.0 - 3.0, start.1);
+    step_expect_frame(&mut rt, "device drag 3px");
+    assert!(!rt.inspect_state(|s| s.audio_routing.is_dragging()));
+
+    rt.pointer_move(start.0 - 5.0, start.1);
+    step_expect_frame(&mut rt, "device drag 5px");
+    assert!(rt.inspect_state(|s| s.audio_routing.is_dragging()));
+    assert_eq!(
+        rt.inspect_state(|s| s.audio_routing.drag.as_ref().map(|d| (
+            d.stream.node_id,
+            d.direction,
+            d.current_device_id,
+            d.source_socket_key.clone(),
+        ))),
+        Some((
+            61,
+            AudioStreamDirection::Playback,
+            Some(41),
+            "audio-device-socket-41".to_owned(),
+        ))
+    );
+
+    rt.pointer_move(target.0, target.1);
+    step_expect_frame(&mut rt, "device drag snapped");
+    assert_eq!(
+        rt.inspect_state(|s| s
+            .audio_routing
+            .drag
+            .as_ref()
+            .and_then(|d| d.snapped_device_id)),
+        Some(42)
+    );
+    let desk_vol_before = host.load_audio().sinks[1].volume_pct;
+    rt.pointer_button(target.0, target.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "device drag released");
+    assert_discord_moved_to_desk(&host);
+    assert_eq!(host.load_audio().sinks[1].volume_pct, desk_vol_before);
+}
+
+#[test]
+fn input_device_socket_drag_respects_selection_and_activates_new_device_socket() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    step_expect_frame(&mut rt, "init 1");
+    step_expect_frame(&mut rt, "init 2");
+
+    click_key(&mut rt, "audio-graph-app-stream-71");
+    step_expect_frame(&mut rt, "obs selected");
+    let src_51 = socket_center(&rt, "audio-device-socket-51");
+    let card_52 = card_center(&rt, "audio-graph-device-52");
+    drag_between(&mut rt, src_51, card_52, "drag obs from input 51 to 52");
+    assert_eq!(
+        rt.inspect_state(|s| s.audio_routing.drag.as_ref().map(|d| (
+            d.stream.node_id,
+            d.direction,
+            d.snapped_device_id
+        ))),
+        Some((71, AudioStreamDirection::Record, Some(52)))
+    );
+    rt.pointer_button(card_52.0, card_52.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "obs moved to 52");
+    assert_eq!(
+        host.load_audio().stream_route(71).direct_device_id(),
+        Some(52)
+    );
+    assert_eq!(
+        host.load_audio().stream_route(72).direct_device_id(),
+        Some(51)
+    );
+
+    let sock_52 = find_el(&rt.runtime().elements(), "audio-device-socket-52");
+    assert_eq!(sock_52.role, "button");
+    let src_52 = socket_center(&rt, "audio-device-socket-52");
+    let card_51 = card_center(&rt, "audio-graph-device-51");
+    drag_between(
+        &mut rt,
+        src_52,
+        card_51,
+        "drag obs back from input 52 to 51",
+    );
+    rt.pointer_button(card_51.0, card_51.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "obs moved back to 51");
+    assert_eq!(
+        host.load_audio().stream_route(71).direct_device_id(),
+        Some(51)
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_routing.selected_entry_id = None;
+        s.audio_routing.selected_direction = None;
+        true
+    });
+    step_expect_frame(&mut rt, "cleared selection");
+    drag_between(
+        &mut rt,
+        src_51,
+        card_52,
+        "drag topmost discord input from 51",
+    );
+    rt.pointer_button(card_52.0, card_52.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "discord input moved to 52");
+    assert_eq!(
+        host.load_audio().stream_route(72).direct_device_id(),
+        Some(52)
+    );
+    assert_eq!(
+        host.load_audio().stream_route(71).direct_device_id(),
+        Some(51)
+    );
+}
+
+#[test]
+fn device_socket_disambiguation_selected_connected_and_unrelated_selection() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    step_expect_frame(&mut rt, "init 1");
+    step_expect_frame(&mut rt, "init 2");
+
+    let sock_41 = socket_center(&rt, "audio-device-socket-41");
+    let card_42 = card_center(&rt, "audio-graph-device-42");
+    let sock_52 = socket_center(&rt, "audio-device-socket-52");
+
+    click_key(&mut rt, "audio-graph-app-stream-62");
+    step_expect_frame(&mut rt, "spotify selected");
+    drag_between(
+        &mut rt,
+        sock_52,
+        (sock_52.0 + 30.0, sock_52.1),
+        "drag unconnected 52",
+    );
+    assert!(!rt.inspect_state(|s| s.audio_routing.has_active_drag()));
+    assert_eq!(
+        rt.inspect_state(|s| s.audio_routing.selected_entry_id.clone()),
+        Some("stream-62".to_owned())
+    );
+    rt.pointer_button(sock_52.0 + 30.0, sock_52.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "released unconnected 52");
+
+    drag_between(&mut rt, sock_41, card_42, "drag spotify via device 41");
+    rt.pointer_button(card_42.0, card_42.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "spotify moved to 42");
+    assert_eq!(
+        host.load_audio().stream_route(62).direct_device_id(),
+        Some(42)
+    );
+    assert_eq!(
+        host.load_audio().stream_route(61).direct_device_id(),
+        Some(41)
+    );
+
+    let _ = rt.update_state(|s, _| {
+        s.audio_move_stream(AudioMoveIntent {
+            stream_id: 62,
+            direction: AudioStreamDirection::Playback,
+            target_device_id: 41,
+        });
+        true
+    });
+    step_expect_frame(&mut rt, "spotify back on 41");
+
+    click_key(&mut rt, "audio-graph-app-stream-63");
+    step_expect_frame(&mut rt, "firefox on 42 selected");
+    drag_between(
+        &mut rt,
+        sock_41,
+        card_42,
+        "fallback topmost discord from 41",
+    );
+    rt.pointer_button(card_42.0, card_42.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "discord moved via fallback");
+    assert_eq!(
+        host.load_audio().stream_route(61).direct_device_id(),
+        Some(42)
+    );
+    assert_eq!(
+        host.load_audio().stream_route(62).direct_device_id(),
+        Some(41)
+    );
+}
+
+#[test]
+fn device_socket_cancel_same_device_and_cross_direction_drops_write_nothing() {
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    rt.set_keyboard_focus(true);
+    step_expect_frame(&mut rt, "init 1");
+    step_expect_frame(&mut rt, "init 2");
+
+    let sock_41 = socket_center(&rt, "audio-device-socket-41");
+    let card_41 = card_center(&rt, "audio-graph-device-41");
+    let card_52 = card_center(&rt, "audio-graph-device-52");
+
+    drag_between(
+        &mut rt,
+        sock_41,
+        (sock_41.0 - 28.0, sock_41.1 + 12.0),
+        "dragging 41",
+    );
+    assert!(rt.inspect_state(|s| s.audio_routing.is_dragging()));
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    step_expect_frame(&mut rt, "escape cancels device 41 drag");
+    assert!(!rt.inspect_state(|s| s.audio_routing.is_dragging()));
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-device-socket-41")
+    );
+    rt.pointer_button(
+        sock_41.0 - 28.0,
+        sock_41.1 + 12.0,
+        PointerButton::Primary,
+        false,
+    );
+    step_expect_frame(&mut rt, "released cancelled 41");
+
+    drag_between(&mut rt, sock_41, card_52, "drag output 41 over input 52");
+    assert_eq!(
+        rt.inspect_state(|s| s
+            .audio_routing
+            .drag
+            .as_ref()
+            .and_then(|d| d.snapped_device_id)),
+        None
+    );
+    rt.pointer_button(card_52.0, card_52.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "released over input 52");
+
+    drag_between(&mut rt, sock_41, card_41, "drag output 41 over itself");
+    assert_eq!(
+        rt.inspect_state(|s| s
+            .audio_routing
+            .drag
+            .as_ref()
+            .and_then(|d| d.snapped_device_id)),
+        None
+    );
+    rt.pointer_button(card_41.0, card_41.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "released over itself");
+    assert!(host.audio_move_requests().is_empty());
+
+    let sock_51 = socket_center(&rt, "audio-device-socket-51");
+    drag_between(
+        &mut rt,
+        sock_51,
+        (sock_51.0 + 30.0, sock_51.1 + 12.0),
+        "dragging 51",
+    );
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    step_expect_frame(&mut rt, "escape cancels device 51 drag");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-device-socket-51")
+    );
+    rt.pointer_button(
+        sock_51.0 + 30.0,
+        sock_51.1 + 12.0,
+        PointerButton::Primary,
+        false,
+    );
+    step_expect_frame(&mut rt, "released cancelled 51");
+    assert!(host.audio_move_requests().is_empty());
+
+    let _ = rt.key_event(KeyEvent::from(Key::Enter), true, false);
+    step_expect_frame(&mut rt, "enter on device socket 51");
+    step_expect_frame(&mut rt, "focus alt input button");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-use-device-52")
+    );
+    let _ = rt.key_event(KeyEvent::from(Key::Escape), true, false);
+    step_expect_frame(&mut rt, "escape restores device socket 51 focus");
+    assert_eq!(
+        rt.runtime().presented_focus_key(),
+        Some("audio-device-socket-51")
+    );
+}
+
+#[test]
+fn device_socket_restrictions_enforce_unavailable_readonly_and_pending_move() {
+    let mut unavail = InMemorySettingsHost::routing_graph_fixture();
+    unavail.routing.capabilities.stream_routing = false;
+    let (unavail_host, mut unavail_rt) = open_fixture_runtime(unavail, (1280.0, 824.0));
+    step_expect_frame(&mut unavail_rt, "unavail init");
+    let u_sock = socket_center(&unavail_rt, "audio-device-socket-41");
+    let u_target = card_center(&unavail_rt, "audio-graph-device-42");
+    drag_between(&mut unavail_rt, u_sock, u_target, "drag while unavailable");
+    assert!(!unavail_rt.inspect_state(|s| s.audio_routing.has_active_drag()));
+    unavail_rt.pointer_button(u_target.0, u_target.1, PointerButton::Primary, false);
+    step_expect_frame(&mut unavail_rt, "released unavailable");
+    assert!(unavail_host.audio_move_requests().is_empty());
+
+    let mut ro_snap = InMemorySettingsHost::routing_graph_fixture();
+    ro_snap
+        .routing
+        .stream_meta
+        .get_mut(&63)
+        .expect("stream 63")
+        .observed_route = ObservedRoute::External {
+        target_node_id: 99,
+        target_name: "Loopback".to_owned(),
+    };
+    let (ro_host, mut ro_rt) = open_fixture_runtime(ro_snap, (1280.0, 824.0));
+    step_expect_frame(&mut ro_rt, "readonly init");
+    click_key(&mut ro_rt, "audio-graph-app-stream-62");
+    step_expect_frame(&mut ro_rt, "select spotify");
+    let ro_sock = socket_center(&ro_rt, "audio-device-socket-42");
+    let ro_target = card_center(&ro_rt, "audio-graph-device-41");
+    drag_between(&mut ro_rt, ro_sock, ro_target, "drag readonly device 42");
+    assert!(!ro_rt.inspect_state(|s| s.audio_routing.has_active_drag()));
+    assert_eq!(
+        ro_rt.inspect_state(|s| s.audio_routing.selected_entry_id.clone()),
+        Some("stream-62".to_owned())
+    );
+    ro_rt.pointer_button(ro_target.0, ro_target.1, PointerButton::Primary, false);
+    step_expect_frame(&mut ro_rt, "released readonly");
+    assert!(ro_host.audio_move_requests().is_empty());
+
+    let (host, mut rt) = open_graph_fixture((1280.0, 824.0));
+    host.set_audio_defer_move_confirmation(true);
+    step_expect_frame(&mut rt, "pending init 1");
+    step_expect_frame(&mut rt, "pending init 2");
+    let _ = rt.update_state(|s, _| {
+        s.audio_move_stream(AudioMoveIntent {
+            stream_id: 61,
+            direction: AudioStreamDirection::Playback,
+            target_device_id: 42,
+        });
+        true
+    });
+    step_expect_frame(&mut rt, "discord pending");
+    let sock_41 = socket_center(&rt, "audio-device-socket-41");
+    let card_42 = card_center(&rt, "audio-graph-device-42");
+    drag_between(&mut rt, sock_41, card_42, "drag topmost while pending");
+    assert!(!rt.inspect_state(|s| s.audio_routing.has_active_drag()));
+    rt.pointer_button(card_42.0, card_42.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "released pending topmost");
+    assert_eq!(host.audio_move_requests().len(), 1);
+
+    click_key(&mut rt, "audio-graph-app-stream-62");
+    step_expect_frame(&mut rt, "select idle spotify");
+    drag_between(
+        &mut rt,
+        sock_41,
+        card_42,
+        "drag idle spotify while 61 pending",
+    );
+    assert_eq!(
+        rt.inspect_state(|s| s
+            .audio_routing
+            .drag
+            .as_ref()
+            .map(|d| (d.stream.node_id, d.snapped_device_id))),
+        Some((62, Some(42)))
+    );
+    rt.pointer_button(card_42.0, card_42.1, PointerButton::Primary, false);
+    step_expect_frame(&mut rt, "released idle spotify");
+    assert_eq!(host.audio_move_requests().len(), 2);
+    assert_eq!(host.audio_move_requests()[1].stream.node_id, 62);
+}

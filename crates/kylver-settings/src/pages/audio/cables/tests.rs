@@ -443,3 +443,85 @@ fn full_audio_graph_page_emits_dot_grid_and_cables_across_regular_selected_and_p
     );
     assert_cable_segments_visible(rt.instances(), graph_rect, palette);
 }
+
+#[test]
+fn device_end_drag_keeps_app_socket_anchored_for_input_and_output() {
+    let raw_host = Arc::new(InMemorySettingsHost::new());
+    raw_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let state = SettingsState::new(raw_host, SettingsPage::Audio);
+    let entries = build_app_entries(&state.audio);
+    let (mut geometry, _, _) = collect_all_four_cable_scene(&state);
+    let _ = geometry.record_device_socket(52, [80.0, 290.0]);
+    let canvas_bg = state.look.transparency.opaque(state.look.kit.c.bg_base);
+    let empty_pending = BTreeMap::new();
+
+    let output_drag = ActiveAudioWireDrag {
+        stream: state.audio.stream_handle(61).expect("stream 61"),
+        direction: AudioStreamDirection::Playback,
+        entry_id: "call-72-61".to_owned(),
+        app_label: "Discord".to_owned(),
+        source_socket_key: "audio-device-socket-41".to_owned(),
+        current_device_id: Some(41),
+        start_window: [820.0, 90.0],
+        pointer_window: [760.0, 180.0],
+        dragging: true,
+        snapped_device_id: None,
+    };
+    let output_scene = CableScene {
+        snapshot: &state.audio,
+        entries: &entries,
+        selected_entry_id: Some("call-72-61"),
+        geometry: &geometry,
+        drag: Some(&output_drag),
+        pending: &empty_pending,
+        canvas_bg,
+    };
+    let output_cables = collect_cables(&output_scene);
+    assert!(has_cable(
+        &output_cables,
+        [560.0, 100.0],
+        [760.0, 180.0],
+        (true, false, true)
+    ));
+    assert!(has_cable(
+        &output_cables,
+        [560.0, 100.0],
+        [820.0, 90.0],
+        (false, true, false)
+    ));
+
+    let input_drag = ActiveAudioWireDrag {
+        stream: state.audio.stream_handle(71).expect("stream 71"),
+        direction: AudioStreamDirection::Record,
+        entry_id: "stream-71".to_owned(),
+        app_label: "OBS Studio".to_owned(),
+        source_socket_key: "audio-device-socket-51".to_owned(),
+        current_device_id: Some(51),
+        start_window: [80.0, 120.0],
+        pointer_window: [100.0, 270.0],
+        dragging: true,
+        snapped_device_id: Some(52),
+    };
+    let input_scene = CableScene {
+        snapshot: &state.audio,
+        entries: &entries,
+        selected_entry_id: Some("stream-71"),
+        geometry: &geometry,
+        drag: Some(&input_drag),
+        pending: &empty_pending,
+        canvas_bg,
+    };
+    let input_cables = collect_cables(&input_scene);
+    assert!(has_cable(
+        &input_cables,
+        [340.0, 220.0],
+        [80.0, 290.0],
+        (true, false, true)
+    ));
+    assert!(has_cable(
+        &input_cables,
+        [80.0, 120.0],
+        [340.0, 220.0],
+        (false, true, false)
+    ));
+}

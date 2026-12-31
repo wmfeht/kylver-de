@@ -149,7 +149,7 @@ fn build_available_routing_sections(
     out
 }
 
-fn resolve_selected_entry<'a>(
+pub(in crate::pages::audio) fn resolve_selected_entry<'a>(
     state: &SettingsState,
     entries: &'a [AppRoutingEntry<'a>],
 ) -> Option<&'a AppRoutingEntry<'a>> {
