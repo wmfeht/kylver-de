@@ -328,16 +328,23 @@ pub(super) fn check_pactl(app: &mut PwApp, variant: u8) {
 
 fn check_pactl_devices() -> Result<(), (String, String)> {
     let raw = r#"[
+        {"index": 2, "name": "alsa_hdmi", "description": "HDMI", "mute": false,
+         "volume": {"front-left": {"value_percent": "100%"}},
+         "state": "IDLE", "properties": {"object.id": "52"}},
         {"index": 1, "name": "alsa_out", "description": "Speakers", "mute": false,
          "volume": {"front-left": {"value_percent": "80%"}, "front-right": {"value_percent": "120%"}},
          "active_port": "analog-output", "state": "RUNNING",
          "properties": {"object.id": "44"}},
-        {"index": 2, "name": "alsa_out.monitor", "description": "Monitor", "mute": false,
+        {"index": 3, "name": "alsa_out.monitor", "description": "Monitor", "mute": false,
          "volume": {"mono": {"value_percent": "100%"}}}
     ]"#;
-    let devs = parse_pactl_devices_json(raw, Some("alsa_out"))
+    let devs = parse_pactl_devices_json(raw, Some("alsa_hdmi"))
         .map_err(|e| ("pactl-devices-parse".to_owned(), format!("{e}")))?;
-    let expected = devs.len() == 1 && devs[0].id == 44 && devs[0].is_default;
+    let expected = devs.len() == 2
+        && devs[0].id == 44
+        && !devs[0].is_default
+        && devs[1].id == 52
+        && devs[1].is_default;
     if !expected {
         return Err((
             "pactl-devices-parse".to_owned(),
@@ -421,6 +428,24 @@ pub(super) fn check_snapshot_invariants(snap: &PipeWireSnapshot) -> Result<(), F
         return Err(Failure::assert(
             "nodes-sorted",
             "PipeWireSnapshot nodes not sorted by id",
+        ));
+    }
+    if !snap.sinks.windows(2).all(|w| w[0].id <= w[1].id) {
+        return Err(Failure::assert(
+            "sinks-sorted-by-id",
+            "PipeWireSnapshot sinks not sorted by id",
+        ));
+    }
+    if !snap.sources.windows(2).all(|w| w[0].id <= w[1].id) {
+        return Err(Failure::assert(
+            "sources-sorted-by-id",
+            "PipeWireSnapshot sources not sorted by id",
+        ));
+    }
+    if !snap.streams.windows(2).all(|w| w[0].id <= w[1].id) {
+        return Err(Failure::assert(
+            "streams-sorted-by-id",
+            "PipeWireSnapshot streams not sorted by id",
         ));
     }
     Ok(())

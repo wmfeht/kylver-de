@@ -36,11 +36,11 @@ pub(crate) mod audio_routing;
 mod audio_volume;
 mod bar;
 pub use audio_routing::{
-    ActiveAudioWireDrag, AudioGraphGeometry, AudioMoveIntent, AudioRoutingUiState, AudioUndoEntry,
-    AudioViewMode, CONFIRM_PULSE_DURATION, ConfirmPulse, DEVICE_SNAP_MARGIN_PX,
-    GRAPH_AUTO_MAX_ROWS, GRAPH_MIN_CONTENT_WIDTH, KeyboardWireOrigin, PENDING_MOVE_TIMEOUT,
-    PendingAudioMove, PendingMoveStage, ReconcileEffects, RoutePrefError, RoutingFeedback,
-    WIRE_DRAG_THRESHOLD_PX,
+    ActiveAudioWireDrag, AppOrderKey, AudioGraphGeometry, AudioMoveIntent, AudioRoutingUiState,
+    AudioStableOrder, AudioUndoEntry, AudioViewMode, CONFIRM_PULSE_DURATION, ConfirmPulse,
+    DEVICE_SNAP_MARGIN_PX, GRAPH_AUTO_MAX_ROWS, GRAPH_MIN_CONTENT_WIDTH, KeyboardWireOrigin,
+    PENDING_MOVE_TIMEOUT, PendingAudioMove, PendingMoveStage, ReconcileEffects, RoutePrefError,
+    RoutingFeedback, WIRE_DRAG_THRESHOLD_PX,
 };
 pub(crate) use bar::builtin_bar_widget_label;
 mod bluetooth;
@@ -667,7 +667,8 @@ impl SettingsState {
     }
 
     pub fn navigate_to(&mut self, page: SettingsPage) {
-        let page_changed = self.page != page;
+        let prev_page = self.page;
+        let page_changed = prev_page != page;
         if page_changed {
             self.save_current_page_scroll();
         }
@@ -721,6 +722,12 @@ impl SettingsState {
             self.clear_display_identify();
         }
         if page_changed {
+            if prev_page == SettingsPage::Audio || page == SettingsPage::Audio {
+                self.audio_routing.order.clear();
+            }
+            if page == SettingsPage::Audio {
+                self.sync_audio_order();
+            }
             self.sync_audio_mic_monitor();
         }
     }

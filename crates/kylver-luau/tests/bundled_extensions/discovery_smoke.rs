@@ -200,6 +200,86 @@ fn check_audio(
     mgr.dispatch_action("kylver.audio", "set_default_sink", json!({ "id": 43 }))
         .expect("set_default_sink");
     assert_eq!(host.lock_state().default_sink_id, 43);
+
+    let collect_prefixed_keys = |node: &ViewNode, prefix: &str| -> Vec<String> {
+        let mut out = Vec::new();
+        fn walk(n: &ViewNode, prefix: &str, out: &mut Vec<String>) {
+            let key = match n {
+                ViewNode::Row { props, .. } | ViewNode::Col { props, .. } => {
+                    props.events.key.as_deref()
+                }
+                _ => None,
+            };
+            if let Some(k) = key
+                && k.starts_with(prefix)
+            {
+                out.push(k.to_owned());
+            }
+            for child in view_children(n) {
+                walk(child, prefix, out);
+            }
+        }
+        walk(node, prefix, &mut out);
+        out
+    };
+    let panel_after_default = mgr
+        .render_panel("kylver.audio", panel_ctx)
+        .expect("audio panel after default switch");
+    assert_eq!(
+        collect_prefixed_keys(&panel_after_default, "sink:"),
+        vec!["sink:42", "sink:43"]
+    );
+
+    let reordered_and_new = json!({
+        "available": true,
+        "default_sink_id": 43,
+        "default_source_id": 88,
+        "sinks": [
+            {
+                "id": 20, "name": "alsa_output.usb", "description": "USB DAC",
+                "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": false, "state": "idle"
+            },
+            {
+                "id": 43, "name": "bluez_output.headphones", "description": "Studio Headphones",
+                "volume": 0.8, "volume_pct": 80, "muted": false, "is_default": true, "state": "running"
+            },
+            {
+                "id": 42, "name": "alsa_output.pci.analog-stereo", "description": "Built-in Speakers",
+                "volume": 0.85, "volume_pct": 85, "muted": true, "is_default": false, "state": "idle"
+            }
+        ],
+        "sources": [
+            {
+                "id": 88, "name": "alsa_input.pci.analog-stereo", "description": "Internal Microphone",
+                "volume": 0.75, "volume_pct": 75, "muted": false, "is_default": true, "state": "idle"
+            }
+        ],
+        "streams": [
+            {
+                "id": 50, "name": "audacity", "description": "Capture",
+                "app_name": "Audacity", "direction": "record",
+                "volume": 1.0, "volume_pct": 100, "muted": false, "state": "running"
+            },
+            {
+                "id": 305, "name": "firefox-audio", "description": "YouTube Music",
+                "app_name": "Firefox", "direction": "playback",
+                "volume": 0.9, "volume_pct": 90, "muted": false, "state": "running"
+            }
+        ]
+    });
+    let touched = mgr.deliver_event("pipewire.changed", reordered_and_new);
+    assert!(touched.iter().any(|id| id == "kylver.audio"));
+    let panel_after_reorder = mgr
+        .render_panel("kylver.audio", panel_ctx)
+        .expect("audio panel after reorder and stream recreation");
+    assert_eq!(
+        collect_prefixed_keys(&panel_after_reorder, "sink:"),
+        vec!["sink:42", "sink:43", "sink:20"]
+    );
+    assert_eq!(
+        collect_prefixed_keys(&panel_after_reorder, "stream:"),
+        vec!["stream:305", "stream:50"]
+    );
 }
 
 fn check_network(

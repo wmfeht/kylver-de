@@ -29,7 +29,8 @@ pub use search::{SEARCH_KEYWORDS, matches_query, matches_search, search_hits};
 use self::controls::{
     AUDIO_CONTROL_GAP, AudioLayout, AudioRowSpec, audio_row, plain_status_label, warning_ink,
 };
-use self::model::{AppRoutingEntry, build_app_entries};
+pub(crate) use self::model::app_order_keys;
+use self::model::{AppRoutingEntry, build_ordered_app_entries};
 use self::search::{NOTIFICATION_SOUND_META, SYSTEM_BELL_META, UNAVAILABLE_META};
 
 const SYSTEM_BELL_OPTIONS: &[(&str, SystemBellMode)] = &[
@@ -108,7 +109,7 @@ fn build_available_routing_sections(
     content_width: f32,
 ) -> Vec<El> {
     let mut out = Vec::new();
-    let entries = build_app_entries(&state.audio);
+    let entries = build_ordered_app_entries(&state.audio, &state.audio_routing.order);
     let safe_width = if content_width.is_finite() {
         content_width
     } else {

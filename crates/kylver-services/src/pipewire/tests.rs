@@ -73,6 +73,46 @@ fn parses_pw_dump_sinks_sources_streams_and_defaults() {
     );
 }
 
+#[test]
+fn changing_default_device_keeps_sinks_and_sources_sorted_by_id() {
+    let dump = |default_sink: &str, default_source: &str| {
+        format!(
+            r#"[
+                {{"id":10,"type":"PipeWire:Interface:Metadata","props":{{"metadata.name":"default"}},"metadata":[
+                    {{"key":"default.audio.sink","value":{{"name":"{default_sink}"}}}},
+                    {{"key":"default.audio.source","value":{{"name":"{default_source}"}}}}
+                ]}},
+                {{"id":42,"type":"PipeWire:Interface:Node","info":{{"state":"running","props":{{"node.name":"sink.b","media.class":"Audio/Sink"}}}}}},
+                {{"id":41,"type":"PipeWire:Interface:Node","info":{{"state":"running","props":{{"node.name":"sink.a","media.class":"Audio/Sink"}}}}}},
+                {{"id":52,"type":"PipeWire:Interface:Node","info":{{"state":"running","props":{{"node.name":"src.b","media.class":"Audio/Source"}}}}}},
+                {{"id":51,"type":"PipeWire:Interface:Node","info":{{"state":"running","props":{{"node.name":"src.a","media.class":"Audio/Source"}}}}}}
+            ]"#
+        )
+    };
+
+    let first = parse_pw_dump_audio(&dump("sink.a", "src.a")).expect("first");
+    let second = parse_pw_dump_audio(&dump("sink.b", "src.b")).expect("second");
+    let ids = |devs: &[AudioDevice]| devs.iter().map(|d| d.id).collect::<Vec<_>>();
+    assert_eq!(ids(&first.sinks), vec![41, 42]);
+    assert_eq!(ids(&second.sinks), vec![41, 42]);
+    assert_eq!(ids(&first.sources), vec![51, 52]);
+    assert_eq!(ids(&second.sources), vec![51, 52]);
+    assert_eq!(
+        (second.default_sink_id, second.default_source_id),
+        (Some(42), Some(52))
+    );
+
+    let pactl_raw = r#"[
+        {"index": 2, "name": "sink.b", "description": "B", "mute": false, "volume": {}, "properties": {"object.id": "42"}},
+        {"index": 1, "name": "sink.a", "description": "A", "mute": false, "volume": {}, "properties": {"object.id": "41"}}
+    ]"#;
+    let pactl_first = parse_pactl_devices_json(pactl_raw, Some("sink.a")).expect("pactl a");
+    let pactl_second = parse_pactl_devices_json(pactl_raw, Some("sink.b")).expect("pactl b");
+    assert_eq!(ids(&pactl_first), vec![41, 42]);
+    assert_eq!(ids(&pactl_second), vec![41, 42]);
+    assert!(pactl_second[1].is_default && !pactl_second[0].is_default);
+}
+
 const CLIENT_AND_VIDEO_DUMP: &str = r#"[
         {
             "id": 100,

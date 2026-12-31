@@ -360,6 +360,31 @@ impl SettingsState {
         );
     }
 
+    pub(crate) fn stabilize_audio_snapshot(
+        &mut self,
+        snapshot: &mut kylver_services::PipeWireSnapshot,
+    ) {
+        self.audio_routing.order.reconcile_devices(
+            &mut snapshot.sinks,
+            &mut snapshot.sources,
+            &snapshot.routing.device_meta,
+        );
+    }
+
+    pub(crate) fn sync_audio_app_order(&mut self) {
+        let keys = crate::pages::audio::app_order_keys(&self.audio);
+        self.audio_routing.order.reconcile_apps(&keys);
+    }
+
+    pub(crate) fn sync_audio_order(&mut self) {
+        self.audio_routing.order.reconcile_devices(
+            &mut self.audio.sinks,
+            &mut self.audio.sources,
+            &self.audio.routing.device_meta,
+        );
+        self.sync_audio_app_order();
+    }
+
     pub fn reconcile_audio_routing(&mut self) {
         let effects = self
             .audio_routing

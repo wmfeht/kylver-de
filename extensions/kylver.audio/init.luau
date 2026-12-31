@@ -155,7 +155,9 @@ local function apply_snapshot(state: AudioState, snap: any): boolean
 				table.insert(sinks, dev)
 			end
 		end
-		state.sinks = sinks
+		local ordered_sinks, next_sink_order = Panel.stabilize_devices(state.sink_order, sinks)
+		state.sinks = ordered_sinks
+		state.sink_order = next_sink_order
 	end
 
 	if type(snap.sources) == "table" then
@@ -166,7 +168,9 @@ local function apply_snapshot(state: AudioState, snap: any): boolean
 				table.insert(sources, dev)
 			end
 		end
-		state.sources = sources
+		local ordered_sources, next_source_order = Panel.stabilize_devices(state.source_order, sources)
+		state.sources = ordered_sources
+		state.source_order = next_source_order
 	end
 
 	if type(snap.streams) == "table" then
@@ -177,7 +181,9 @@ local function apply_snapshot(state: AudioState, snap: any): boolean
 				table.insert(streams, st)
 			end
 		end
-		state.streams = streams
+		local ordered_streams, next_stream_order = Panel.stabilize_streams(state.stream_order, streams)
+		state.streams = ordered_streams
+		state.stream_order = next_stream_order
 	end
 
 	if type(snap.default_sink_id) == "number" then
@@ -388,6 +394,9 @@ function M.init(ctx: InitCtx): AudioState
 		sinks = {},
 		sources = {},
 		streams = {},
+		sink_order = {},
+		source_order = {},
+		stream_order = {},
 		default_sink_id = nil,
 		default_source_id = nil,
 		panel_open = false,
