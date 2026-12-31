@@ -97,6 +97,8 @@ fn many_apps_snapshot(pin_count: usize, app_count: usize) -> ShellSnapshot {
         focused: true,
         floating: false,
         fullscreen: false,
+        icon_name: None,
+        icon_path: None,
     }];
     let mut snap = ServiceHub::offline().snapshot();
     snap.launcher = Arc::new(launcher);
@@ -866,6 +868,8 @@ fn async_dynamic_conflict_emits_notification_once_across_keystrokes() {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         });
     refreshed.launcher = Arc::new(launcher);
     refreshed
@@ -1108,6 +1112,8 @@ fn sync_launcher_invalidates_inflight_async_search() {
         focused: false,
         floating: false,
         fullscreen: false,
+        icon_name: None,
+        icon_path: None,
     });
     launcher_snap.launcher = Arc::new(launcher);
     launcher_snap

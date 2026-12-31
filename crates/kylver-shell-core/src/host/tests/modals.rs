@@ -173,6 +173,8 @@ fn portal_picker_auto_modal_opens_and_closes_on_cancel() {
             width: 2560,
             height: 1440,
             thumbnail_path: None,
+            icon_name: None,
+            icon_path: None,
         }],
     };
     let _reply_rx = hub.portal_picker().enqueue_test_request(req);

@@ -192,6 +192,8 @@ fn check_portal_confirmation(bridge: &RealHostBridge, hub: &ServiceHub) {
                 width: 2560,
                 height: 1440,
                 thumbnail_path: None,
+                icon_name: None,
+                icon_path: None,
             },
             PortalCandidate {
                 id: "win:42".to_owned(),
@@ -202,6 +204,8 @@ fn check_portal_confirmation(bridge: &RealHostBridge, hub: &ServiceHub) {
                 width: 1200,
                 height: 800,
                 thumbnail_path: None,
+                icon_name: None,
+                icon_path: None,
             },
         ],
     };

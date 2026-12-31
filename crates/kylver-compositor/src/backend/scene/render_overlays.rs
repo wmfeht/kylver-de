@@ -275,6 +275,47 @@ fn emit_single_overview_card_label(
         plan.label,
         (label_rect, alpha, ctx.viewport_clip),
     );
+    if let Some(icon) = plan.label_icon_view {
+        emit_window_label_icon_quad(items, ctx, label_rect, icon, alpha);
+    }
+}
+
+fn emit_window_label_icon_quad(
+    items: &mut Vec<SceneItem<'_>>,
+    ctx: &OverviewEmitCtx<'_>,
+    label_rect: Rect,
+    icon: (u64, u32, u32),
+    alpha: f32,
+) {
+    let (icon_view_id, iw, ih) = icon;
+    let slot_side = 28.0_f32;
+    let src_w = iw.max(1) as f32;
+    let src_h = ih.max(1) as f32;
+    let fit = (slot_side / src_w).min(slot_side / src_h);
+    let draw_w = (src_w * fit).max(1.0);
+    let draw_h = (src_h * fit).max(1.0);
+    let slot_x = label_rect.x + 10.0;
+    let slot_y = label_rect.y + (label_rect.height - slot_side) * 0.5;
+    let icon_rect = Rect::new(
+        slot_x + (slot_side - draw_w) * 0.5,
+        slot_y + (slot_side - draw_h) * 0.5,
+        draw_w,
+        draw_h,
+    );
+    let full_uv = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let clipped = match ctx.viewport_clip {
+        Some(vp) => clip_rect_with_uv(icon_rect, full_uv, vp),
+        None => Some((icon_rect, full_uv)),
+    };
+    if let Some((final_rect, final_uv)) = clipped {
+        let mut quad = SceneQuad::new(screen_pose(final_rect, alpha));
+        quad.uv_rect = final_uv;
+        quad.flags.straight_alpha = true;
+        items.push(SceneItem::TexturedQuad {
+            texture: SceneTextureKey::ExternalView(icon_view_id),
+            quad,
+        });
+    }
 }
 
 pub(super) fn emit_overview_card_labels(

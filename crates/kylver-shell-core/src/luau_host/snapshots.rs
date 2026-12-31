@@ -129,6 +129,8 @@ fn launcher_snapshot(snap: &ShellSnapshot) -> Value {
                 "workspace_id": w.workspace_id,
                 "focused": w.focused,
                 "floating": w.floating,
+                "icon_name": w.icon_name,
+                "icon_path": w.icon_path,
             })
         })
         .collect();

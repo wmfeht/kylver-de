@@ -1,0 +1,737 @@
+// SPDX-License-Identifier: MIT
+
+use std::fs::File;
+use std::io::{Seek as _, SeekFrom, Write as _};
+use std::os::fd::AsFd as _;
+use std::path::PathBuf;
+
+use kylver_compositor::toplevel_icon::{
+    MAX_ICON_BUFFERS, MAX_ICON_SCALE, MAX_TOPLEVEL_ICON_DIMENSION, PREFERRED_ICON_SIZES,
+};
+use rustix::fs::{MemfdFlags, memfd_create};
+use tear_host::Failure;
+use wayland_client::protocol::wl_shm;
+use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1;
+use wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1;
+
+use super::client::{
+    ConnectedIconClient, TrackedToplevel, connect_probe_client, connect_sandboxed_probe_client,
+    create_icon_shm_buffer,
+};
+use super::invariants::decode_png_rgba;
+use super::{IconProbeKind, ToplevelIconApp};
+use crate::wl_pump::{pump_client_once, pump_server_only};
+
+fn pump_probe(app: &mut ToplevelIconApp, cli: &mut ConnectedIconClient) -> Option<String> {
+    let mut first_err = None;
+    for _ in 0..8 {
+        let _ = cli.conn.flush();
+        pump_server_only(&mut app.display, &mut app.state);
+        if let Some(err) = pump_client_once(&cli.conn, &mut cli.queue, &mut cli.data)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+        }
+    }
+    first_err
+}
+
+fn expect_error_code(err: Option<String>, expected_code: u32, label: &str) -> Result<(), Failure> {
+    let needle = format!("code: {expected_code}");
+    match err {
+        Some(ref msg) if msg.contains(&needle) => Ok(()),
+        other => Err(Failure::assert(
+            label,
+            format!("expected protocol error code {expected_code}, got {other:?}"),
+        )),
+    }
+}
+
+fn expect_no_error(err: Option<String>, label: &str) -> Result<(), Failure> {
+    match err {
+        None => Ok(()),
+        Some(msg) => Err(Failure::assert(
+            label,
+            format!("unexpected protocol error: {msg}"),
+        )),
+    }
+}
+
+fn map_probe_toplevel(
+    app: &mut ToplevelIconApp,
+    cli: &mut ConnectedIconClient,
+    app_id: &str,
+) -> Result<TrackedToplevel, Failure> {
+    let qh = cli.qh.clone();
+    let comp = cli
+        .data
+        .compositor
+        .clone()
+        .ok_or_else(|| Failure::assert("probe-comp", "missing wl_compositor"))?;
+    let wm = cli
+        .data
+        .wm_base
+        .clone()
+        .ok_or_else(|| Failure::assert("probe-wm", "missing xdg_wm_base"))?;
+    let shm = cli
+        .data
+        .shm
+        .clone()
+        .ok_or_else(|| Failure::assert("probe-shm", "missing wl_shm"))?;
+    let wl_surface = comp.create_surface(&qh, ());
+    let xdg_surface = wm.get_xdg_surface(&wl_surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    toplevel.set_app_id(app_id.to_owned());
+    toplevel.set_title(app_id.to_owned());
+    wl_surface.commit();
+    let _ = pump_probe(app, cli);
+    let buffer = create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF00_0000)?;
+    wl_surface.attach(Some(&buffer.buffer), 0, 0);
+    wl_surface.commit();
+    let _ = pump_probe(app, cli);
+    Ok(TrackedToplevel {
+        wl_surface,
+        xdg_surface,
+        toplevel,
+        buffer,
+    })
+}
+
+fn create_sparse_shm_buffer(
+    shm: &wl_shm::WlShm,
+    qh: &wayland_client::QueueHandle<super::client::IconClientData>,
+    dim: i32,
+) -> Result<crate::wl_pump::ShmBuffer, Failure> {
+    let stride = dim * 4;
+    let len = (stride as usize) * (dim as usize);
+    let fd = memfd_create("kylver-tear-sparse", MemfdFlags::CLOEXEC)
+        .map_err(|e| Failure::assert("memfd", format!("{e}")))?;
+    let file = File::from(fd);
+    file.set_len(len as u64)
+        .map_err(|e| Failure::assert("set-len", format!("{e}")))?;
+    let pool = shm.create_pool(file.as_fd(), len as i32, qh, ());
+    let buffer = pool.create_buffer(0, dim, dim, stride, wl_shm::Format::Argb8888, qh, ());
+    Ok(crate::wl_pump::ShmBuffer {
+        _file: file,
+        pool,
+        buffer,
+        width: dim,
+        height: dim,
+    })
+}
+
+fn run_immutable_probe(
+    app: &mut ToplevelIconApp,
+    cli: &mut ConnectedIconClient,
+    kind: IconProbeKind,
+) -> Result<(), Failure> {
+    let qh = cli.qh.clone();
+    let mgr = cli.data.icon_mgr.clone().unwrap();
+    let comp = cli.data.compositor.clone().unwrap();
+    let wm = cli.data.wm_base.clone().unwrap();
+    let shm = cli.data.shm.clone().unwrap();
+    let surf = comp.create_surface(&qh, ());
+    let xdg = wm.get_xdg_surface(&surf, &qh, ());
+    let tl = xdg.get_toplevel(&qh, ());
+    let icon = mgr.create_icon(&qh, ());
+    match kind {
+        IconProbeKind::ImmutableSetName => {
+            icon.set_name("first".to_owned());
+            mgr.set_icon(&tl, Some(&icon));
+            icon.set_name("second".to_owned());
+            expect_error_code(
+                pump_probe(app, cli),
+                xdg_toplevel_icon_v1::Error::Immutable as u32,
+                "probe-immutable-name",
+            )
+        }
+        IconProbeKind::ImmutableEmptyIconSetName => {
+            mgr.set_icon(&tl, Some(&icon));
+            icon.set_name("after-empty".to_owned());
+            expect_error_code(
+                pump_probe(app, cli),
+                xdg_toplevel_icon_v1::Error::Immutable as u32,
+                "probe-immutable-empty-name",
+            )
+        }
+        IconProbeKind::ImmutableAddBuffer => {
+            mgr.set_icon(&tl, Some(&icon));
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF00_0000)?;
+            icon.add_buffer(&buf.buffer, 1);
+            expect_error_code(
+                pump_probe(app, cli),
+                xdg_toplevel_icon_v1::Error::Immutable as u32,
+                "probe-immutable-buffer",
+            )
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn run_invalid_buffer_probe(
+    app: &mut ToplevelIconApp,
+    cli: &mut ConnectedIconClient,
+    kind: IconProbeKind,
+) -> Result<(), Failure> {
+    let qh = cli.qh.clone();
+    let mgr = cli.data.icon_mgr.clone().unwrap();
+    let shm = cli.data.shm.clone().unwrap();
+    let icon = mgr.create_icon(&qh, ());
+    let invalid = xdg_toplevel_icon_v1::Error::InvalidBuffer as u32;
+    match kind {
+        IconProbeKind::InvalidNonSquareBuffer => {
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 32, 16, wl_shm::Format::Argb8888, 0xFF00_0000)?;
+            icon.add_buffer(&buf.buffer, 1);
+            expect_error_code(pump_probe(app, cli), invalid, "probe-non-square")
+        }
+        IconProbeKind::InvalidNonShmBuffer => {
+            let spb = cli
+                .data
+                .single_pixel
+                .clone()
+                .ok_or_else(|| Failure::assert("probe-spb", "missing single_pixel manager"))?;
+            let buf = spb.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &qh, ());
+            icon.add_buffer(&buf, 1);
+            expect_error_code(pump_probe(app, cli), invalid, "probe-non-shm")
+        }
+        IconProbeKind::InvalidFormat => {
+            let fd = memfd_create("kylver-tear-rgb565", MemfdFlags::CLOEXEC)
+                .map_err(|e| Failure::assert("memfd", format!("{e}")))?;
+            let file = File::from(fd);
+            let len = 16 * 16 * 2;
+            file.set_len(len as u64)
+                .map_err(|e| Failure::assert("set-len", format!("{e}")))?;
+            let pool = shm.create_pool(file.as_fd(), len, &qh, ());
+            let buf = pool.create_buffer(0, 16, 16, 32, wl_shm::Format::Rgb565, &qh, ());
+            icon.add_buffer(&buf, 1);
+            expect_error_code(
+                pump_probe(app, cli),
+                wl_shm::Error::InvalidFormat as u32,
+                "probe-invalid-format",
+            )
+        }
+        IconProbeKind::InvalidScale => {
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF00_0000)?;
+            icon.add_buffer(&buf.buffer, 0);
+            expect_error_code(pump_probe(app, cli), invalid, "probe-invalid-scale")
+        }
+        IconProbeKind::InvalidScaleNegative => {
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF00_0000)?;
+            icon.add_buffer(&buf.buffer, -1);
+            expect_error_code(pump_probe(app, cli), invalid, "probe-invalid-scale-neg")
+        }
+        IconProbeKind::InvalidScaleTooLarge => {
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF00_0000)?;
+            icon.add_buffer(&buf.buffer, MAX_ICON_SCALE + 1);
+            expect_error_code(pump_probe(app, cli), invalid, "probe-invalid-scale-max")
+        }
+        IconProbeKind::InvalidOversized513 => {
+            let buf =
+                create_sparse_shm_buffer(&shm, &qh, (MAX_TOPLEVEL_ICON_DIMENSION + 1) as i32)?;
+            icon.add_buffer(&buf.buffer, 1);
+            expect_error_code(pump_probe(app, cli), invalid, "probe-oversized-513")
+        }
+        IconProbeKind::InvalidTooManyBuffers => {
+            let mut held = Vec::with_capacity(MAX_ICON_BUFFERS + 2);
+            for i in 0..MAX_ICON_BUFFERS {
+                let buf = create_sparse_shm_buffer(&shm, &qh, (16 + i) as i32)?;
+                icon.add_buffer(&buf.buffer, 1);
+                held.push(buf);
+            }
+            let repl = create_sparse_shm_buffer(&shm, &qh, 16)?;
+            icon.add_buffer(&repl.buffer, 1);
+            held.push(repl);
+            expect_no_error(pump_probe(app, cli), "probe-replace-at-max-buffers")?;
+            let extra = create_sparse_shm_buffer(&shm, &qh, (16 + MAX_ICON_BUFFERS) as i32)?;
+            icon.add_buffer(&extra.buffer, 1);
+            expect_error_code(pump_probe(app, cli), invalid, "probe-too-many-buffers")
+        }
+        IconProbeKind::InvalidTotalBytesExceeded => {
+            let mut held = Vec::with_capacity(6);
+            for s in 1..=4 {
+                let buf = create_sparse_shm_buffer(&shm, &qh, MAX_TOPLEVEL_ICON_DIMENSION as i32)?;
+                icon.add_buffer(&buf.buffer, s);
+                held.push(buf);
+            }
+            let repl = create_sparse_shm_buffer(&shm, &qh, MAX_TOPLEVEL_ICON_DIMENSION as i32)?;
+            icon.add_buffer(&repl.buffer, 4);
+            held.push(repl);
+            expect_no_error(pump_probe(app, cli), "probe-replace-at-max-bytes")?;
+            let extra = create_sparse_shm_buffer(&shm, &qh, MAX_TOPLEVEL_ICON_DIMENSION as i32)?;
+            icon.add_buffer(&extra.buffer, 5);
+            expect_error_code(pump_probe(app, cli), invalid, "probe-total-bytes-exceeded")
+        }
+        IconProbeKind::TruncatedShmPool => {
+            let fd = memfd_create("kylver-tear-trunc", MemfdFlags::CLOEXEC)
+                .map_err(|e| Failure::assert("memfd", format!("{e}")))?;
+            let file = File::from(fd);
+            let len = 16 * 16 * 4;
+            file.set_len(len as u64)
+                .map_err(|e| Failure::assert("set-len", format!("{e}")))?;
+            let pool = shm.create_pool(file.as_fd(), len, &qh, ());
+            let buf = pool.create_buffer(0, 16, 16, 64, wl_shm::Format::Argb8888, &qh, ());
+            let _ = pump_probe(app, cli);
+            file.set_len(0)
+                .map_err(|e| Failure::assert("trunc", format!("{e}")))?;
+            icon.add_buffer(&buf, 1);
+            expect_error_code(
+                pump_probe(app, cli),
+                wl_shm::Error::InvalidFd as u32,
+                "probe-truncated-shm",
+            )
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn run_buffer_refcount_probe(
+    app: &mut ToplevelIconApp,
+    cli: &mut ConnectedIconClient,
+    kind: IconProbeKind,
+) -> Result<(), Failure> {
+    let qh = cli.qh.clone();
+    let mgr = cli.data.icon_mgr.clone().unwrap();
+    let shm = cli.data.shm.clone().unwrap();
+    let no_buf = xdg_toplevel_icon_v1::Error::NoBuffer as u32;
+    match kind {
+        IconProbeKind::NoBufferOnPrematureDestroy => {
+            let icon = mgr.create_icon(&qh, ());
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF00_0000)?;
+            icon.add_buffer(&buf.buffer, 1);
+            let _ = pump_probe(app, cli);
+            buf.destroy();
+            expect_error_code(pump_probe(app, cli), no_buf, "probe-no-buffer")
+        }
+        IconProbeKind::NoBufferAfterSetIcon => {
+            let tl = map_probe_toplevel(app, cli, "tear-probe-nobuf-imm")?;
+            let icon = mgr.create_icon(&qh, ());
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF11_2233)?;
+            icon.add_buffer(&buf.buffer, 1);
+            mgr.set_icon(&tl.toplevel, Some(&icon));
+            let _ = pump_probe(app, cli);
+            buf.destroy();
+            expect_error_code(pump_probe(app, cli), no_buf, "probe-no-buffer-immutable")
+        }
+        IconProbeKind::NoBufferDuplicateSameBufRefcount => {
+            let icon = mgr.create_icon(&qh, ());
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 32, 32, wl_shm::Format::Argb8888, 0xFF11_2233)?;
+            icon.add_buffer(&buf.buffer, 1);
+            icon.add_buffer(&buf.buffer, 1);
+            let _ = pump_probe(app, cli);
+            buf.destroy();
+            expect_error_code(pump_probe(app, cli), no_buf, "probe-dup-same-buf-refcount")
+        }
+        IconProbeKind::NoBufferReplaceOneOfTwoScales => {
+            let icon = mgr.create_icon(&qh, ());
+            let buf1 =
+                create_icon_shm_buffer(&shm, &qh, 32, 32, wl_shm::Format::Argb8888, 0xFF11_1111)?;
+            let buf2 =
+                create_icon_shm_buffer(&shm, &qh, 32, 32, wl_shm::Format::Argb8888, 0xFF22_2222)?;
+            icon.add_buffer(&buf1.buffer, 1);
+            icon.add_buffer(&buf1.buffer, 2);
+            icon.add_buffer(&buf2.buffer, 1);
+            let _ = pump_probe(app, cli);
+            buf1.destroy();
+            expect_error_code(pump_probe(app, cli), no_buf, "probe-replace-one-scale")
+        }
+        IconProbeKind::ReplaceSameSizeAllowsOldDestroy => {
+            let icon = mgr.create_icon(&qh, ());
+            let old_buf =
+                create_icon_shm_buffer(&shm, &qh, 32, 32, wl_shm::Format::Argb8888, 0xFF11_1111)?;
+            let new_buf =
+                create_icon_shm_buffer(&shm, &qh, 32, 32, wl_shm::Format::Argb8888, 0xFF22_2222)?;
+            icon.add_buffer(&old_buf.buffer, 1);
+            icon.add_buffer(&new_buf.buffer, 1);
+            old_buf.destroy();
+            expect_no_error(pump_probe(app, cli), "probe-replace-old-destroy")?;
+            icon.destroy();
+            new_buf.destroy();
+            Ok(())
+        }
+        IconProbeKind::ReplaceBothScalesAllowsOldDestroy => {
+            let icon = mgr.create_icon(&qh, ());
+            let buf1 =
+                create_icon_shm_buffer(&shm, &qh, 32, 32, wl_shm::Format::Argb8888, 0xFF11_1111)?;
+            let buf2 =
+                create_icon_shm_buffer(&shm, &qh, 32, 32, wl_shm::Format::Argb8888, 0xFF22_2222)?;
+            let buf3 =
+                create_icon_shm_buffer(&shm, &qh, 32, 32, wl_shm::Format::Argb8888, 0xFF33_3333)?;
+            icon.add_buffer(&buf1.buffer, 1);
+            icon.add_buffer(&buf1.buffer, 2);
+            icon.add_buffer(&buf2.buffer, 1);
+            icon.add_buffer(&buf3.buffer, 2);
+            buf1.destroy();
+            expect_no_error(pump_probe(app, cli), "probe-replace-both-scales")?;
+            icon.destroy();
+            buf2.destroy();
+            buf3.destroy();
+            Ok(())
+        }
+        IconProbeKind::NoBufferSharedAcrossTwoIcons => {
+            let icon1 = mgr.create_icon(&qh, ());
+            let icon2 = mgr.create_icon(&qh, ());
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF44_5566)?;
+            icon1.add_buffer(&buf.buffer, 1);
+            icon2.add_buffer(&buf.buffer, 1);
+            icon1.destroy();
+            let _ = pump_probe(app, cli);
+            buf.destroy();
+            expect_error_code(pump_probe(app, cli), no_buf, "probe-shared-buf-two-icons")
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn run_lifecycle_probe(
+    app: &mut ToplevelIconApp,
+    cli: &mut ConnectedIconClient,
+    kind: IconProbeKind,
+) -> Result<(), Failure> {
+    let qh = cli.qh.clone();
+    let mgr = cli.data.icon_mgr.clone().unwrap();
+    let shm = cli.data.shm.clone().unwrap();
+    match kind {
+        IconProbeKind::DestroyImmutableIconBeforeBufferAndCommit => {
+            let tl = map_probe_toplevel(app, cli, "tear-probe-imm-destroy")?;
+            let icon = mgr.create_icon(&qh, ());
+            let mut buf =
+                create_icon_shm_buffer(&shm, &qh, 32, 32, wl_shm::Format::Argb8888, 0xFF33_6699)?;
+            icon.add_buffer(&buf.buffer, 1);
+            mgr.set_icon(&tl.toplevel, Some(&icon));
+            icon.destroy();
+            let _ = pump_probe(app, cli);
+            let len = buf._file.metadata().map(|m| m.len() as usize).unwrap_or(0);
+            buf._file
+                .seek(SeekFrom::Start(0))
+                .and_then(|_| buf._file.write_all(&vec![0u8; len]))
+                .map_err(|e| Failure::assert("zero-memfd", format!("{e}")))?;
+            buf.destroy();
+            tl.wl_surface.commit();
+            expect_no_error(pump_probe(app, cli), "probe-imm-destroy-before-commit")?;
+            let win_id = app
+                .state
+                .find_window_by_app_id("tear-probe-imm-destroy")
+                .ok_or_else(|| Failure::assert("probe-win", "missing probe window"))?;
+            let path = PathBuf::from(
+                app.state
+                    .toplevel_icon
+                    .window_icon_path(win_id)
+                    .ok_or_else(|| Failure::assert("probe-png", "missing probe icon path"))?,
+            );
+            let (w, h, rgba) = decode_png_rgba(&path)?;
+            if (w, h) != (32, 32) || rgba != [0x33, 0x66, 0x99, 0xFF] {
+                return Err(Failure::assert(
+                    "probe-imm-pixels",
+                    format!("unexpected pixels {w}x{h} {rgba:?}"),
+                ));
+            }
+            tl.destroy();
+            let _ = pump_probe(app, cli);
+            if path.exists() {
+                return Err(Failure::assert("probe-imm-leak", "probe PNG leaked"));
+            }
+            Ok(())
+        }
+        IconProbeKind::ManagerDestroyLeavesLiveIcon => {
+            let tl = map_probe_toplevel(app, cli, "tear-probe-mgr-destroy")?;
+            let (global_name, global_ver) = cli.data.icon_mgr_global.unwrap();
+            let reg = cli.data.registry.clone().unwrap();
+            let icon = mgr.create_icon(&qh, ());
+            mgr.destroy();
+            icon.set_name("org.example.AfterMgrDestroy".to_owned());
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFFAB_CDEF)?;
+            icon.add_buffer(&buf.buffer, 1);
+            let mgr2: XdgToplevelIconManagerV1 = reg.bind(global_name, global_ver.min(1), &qh, ());
+            mgr2.set_icon(&tl.toplevel, Some(&icon));
+            tl.wl_surface.commit();
+            expect_no_error(pump_probe(app, cli), "probe-mgr-destroy")?;
+            let win_id = app
+                .state
+                .find_window_by_app_id("tear-probe-mgr-destroy")
+                .ok_or_else(|| Failure::assert("probe-mgr-win", "missing window"))?;
+            let (name, path_opt) = app.state.toplevel_icon.window_icon_metadata(win_id);
+            if name.as_deref() != Some("org.example.AfterMgrDestroy") {
+                return Err(Failure::assert(
+                    "probe-mgr-name",
+                    format!("unexpected name {name:?}"),
+                ));
+            }
+            let path = PathBuf::from(
+                path_opt.ok_or_else(|| Failure::assert("probe-mgr-png", "missing PNG path"))?,
+            );
+            let (w, h, rgba) = decode_png_rgba(&path)?;
+            if (w, h) != (16, 16) || rgba != [0xAB, 0xCD, 0xEF, 0xFF] {
+                return Err(Failure::assert(
+                    "probe-mgr-pixels",
+                    format!("unexpected pixels {w}x{h} {rgba:?}"),
+                ));
+            }
+            icon.destroy();
+            buf.destroy();
+            tl.destroy();
+            let _ = pump_probe(app, cli);
+            Ok(())
+        }
+        IconProbeKind::SharedIconTwoToplevels => {
+            let tl1 = map_probe_toplevel(app, cli, "tear-probe-shared-1")?;
+            let tl2 = map_probe_toplevel(app, cli, "tear-probe-shared-2")?;
+            let icon = mgr.create_icon(&qh, ());
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 24, 24, wl_shm::Format::Argb8888, 0xFF77_8899)?;
+            icon.add_buffer(&buf.buffer, 1);
+            mgr.set_icon(&tl1.toplevel, Some(&icon));
+            mgr.set_icon(&tl2.toplevel, Some(&icon));
+            icon.destroy();
+            buf.destroy();
+            tl1.wl_surface.commit();
+            tl2.wl_surface.commit();
+            expect_no_error(pump_probe(app, cli), "probe-shared-icon")?;
+            let w1 = app
+                .state
+                .find_window_by_app_id("tear-probe-shared-1")
+                .ok_or_else(|| Failure::assert("probe-shared-w1", "missing w1"))?;
+            let w2 = app
+                .state
+                .find_window_by_app_id("tear-probe-shared-2")
+                .ok_or_else(|| Failure::assert("probe-shared-w2", "missing w2"))?;
+            let p1 = PathBuf::from(
+                app.state
+                    .toplevel_icon
+                    .window_icon_path(w1)
+                    .ok_or_else(|| Failure::assert("probe-shared-p1", "missing p1"))?,
+            );
+            let p2 = PathBuf::from(
+                app.state
+                    .toplevel_icon
+                    .window_icon_path(w2)
+                    .ok_or_else(|| Failure::assert("probe-shared-p2", "missing p2"))?,
+            );
+            if p1 == p2 {
+                return Err(Failure::assert(
+                    "probe-shared-same-path",
+                    "distinct toplevels must not share cached PNG path",
+                ));
+            }
+            tl1.destroy();
+            let _ = pump_probe(app, cli);
+            if p1.exists() || !p2.exists() {
+                return Err(Failure::assert(
+                    "probe-shared-unlink",
+                    format!(
+                        "expected p1 gone & p2 alive: p1={} p2={}",
+                        p1.exists(),
+                        p2.exists()
+                    ),
+                ));
+            }
+            let (_, _, rgba) = decode_png_rgba(&p2)?;
+            if rgba != [0x77, 0x88, 0x99, 0xFF] {
+                return Err(Failure::assert(
+                    "probe-shared-p2-pixels",
+                    format!("unexpected p2 pixels {rgba:?}"),
+                ));
+            }
+            tl2.destroy();
+            let _ = pump_probe(app, cli);
+            if p2.exists() {
+                return Err(Failure::assert("probe-shared-p2-leak", "p2 PNG leaked"));
+            }
+            Ok(())
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn run_sandbox_probe(
+    app: &mut ToplevelIconApp,
+    creator_id: smithay::reexports::wayland_server::backend::ClientId,
+) -> Result<(), Failure> {
+    let (_sbx_srv, mut sbx) = connect_sandboxed_probe_client(&mut app.display, creator_id)?;
+    let _ = pump_probe(app, &mut sbx);
+    if sbx.data.icon_mgr_global.map(|(_, v)| v) != Some(1)
+        || sbx.data.icon_sizes != PREFERRED_ICON_SIZES
+        || sbx.data.icon_done_count != 1
+    {
+        return Err(Failure::assert(
+            "probe-sandbox-global",
+            format!(
+                "sandboxed client saw global={:?} sizes={:?} done={}",
+                sbx.data.icon_mgr_global, sbx.data.icon_sizes, sbx.data.icon_done_count
+            ),
+        ));
+    }
+    let tl = map_probe_toplevel(app, &mut sbx, "tear-probe-sandbox")?;
+    let mgr = sbx.data.icon_mgr.clone().unwrap();
+    let shm = sbx.data.shm.clone().unwrap();
+    let qh = sbx.qh.clone();
+    let icon = mgr.create_icon(&qh, ());
+    let buf = create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF13_579B)?;
+    icon.add_buffer(&buf.buffer, 1);
+    mgr.set_icon(&tl.toplevel, Some(&icon));
+    tl.wl_surface.commit();
+    expect_no_error(pump_probe(app, &mut sbx), "probe-sandbox-commit")?;
+    let win_id = app
+        .state
+        .find_window_by_app_id("tear-probe-sandbox")
+        .ok_or_else(|| Failure::assert("probe-sbx-win", "missing sandbox window"))?;
+    let path = PathBuf::from(
+        app.state
+            .toplevel_icon
+            .window_icon_path(win_id)
+            .ok_or_else(|| Failure::assert("probe-sbx-png", "missing sandbox PNG"))?,
+    );
+    let (_, _, rgba) = decode_png_rgba(&path)?;
+    if rgba != [0x13, 0x57, 0x9B, 0xFF] {
+        return Err(Failure::assert(
+            "probe-sbx-pixels",
+            format!("unexpected sandbox pixels {rgba:?}"),
+        ));
+    }
+    icon.destroy();
+    buf.destroy();
+    tl.destroy();
+    let _ = pump_probe(app, &mut sbx);
+    if path.exists() {
+        return Err(Failure::assert("probe-sbx-leak", "sandbox PNG leaked"));
+    }
+    Ok(())
+}
+
+fn run_disconnect_probe(app: &mut ToplevelIconApp, kind: IconProbeKind) -> Result<(), Failure> {
+    let before = app.state.toplevel_icon.cached_file_count();
+    let (srv, mut cli) = connect_probe_client(&mut app.display)?;
+    let _ = pump_probe(app, &mut cli);
+    let mgr = cli.data.icon_mgr.clone().unwrap();
+    let shm = cli.data.shm.clone().unwrap();
+    let qh = cli.qh.clone();
+
+    let leaked_path = match kind {
+        IconProbeKind::ClientDisconnectCleanup => {
+            let tl = map_probe_toplevel(app, &mut cli, "tear-probe-disconnect")?;
+            let icon = mgr.create_icon(&qh, ());
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF24_68AC)?;
+            icon.add_buffer(&buf.buffer, 1);
+            mgr.set_icon(&tl.toplevel, Some(&icon));
+            tl.wl_surface.commit();
+            expect_no_error(pump_probe(app, &mut cli), "probe-disconnect-commit")?;
+            let win_id = app
+                .state
+                .find_window_by_app_id("tear-probe-disconnect")
+                .ok_or_else(|| Failure::assert("probe-disc-win", "missing disconnect window"))?;
+            let path = PathBuf::from(
+                app.state
+                    .toplevel_icon
+                    .window_icon_path(win_id)
+                    .ok_or_else(|| Failure::assert("probe-disc-png", "missing disconnect PNG"))?,
+            );
+            if !path.exists() {
+                return Err(Failure::assert("probe-disc-missing", "PNG not written"));
+            }
+            // Intentionally drop client, icon, buffer, and toplevel without destroy requests.
+            drop(tl);
+            drop(icon);
+            drop(buf);
+            Some(path)
+        }
+        IconProbeKind::ClientDisconnectWithActiveIcon => {
+            let icon = mgr.create_icon(&qh, ());
+            let buf =
+                create_icon_shm_buffer(&shm, &qh, 16, 16, wl_shm::Format::Argb8888, 0xFF24_68AC)?;
+            icon.add_buffer(&buf.buffer, 1);
+            let _ = pump_probe(app, &mut cli);
+            drop(icon);
+            drop(buf);
+            None
+        }
+        _ => unreachable!(),
+    };
+    drop(cli);
+    drop(srv);
+    pump_server_only(&mut app.display, &mut app.state);
+    pump_server_only(&mut app.display, &mut app.state);
+    if let Some(path) = leaked_path
+        && path.exists()
+    {
+        return Err(Failure::assert(
+            "probe-disconnect-leak",
+            format!("PNG survived abrupt client disconnect: {path:?}"),
+        ));
+    }
+    if app.state.toplevel_icon.cached_file_count() != before {
+        return Err(Failure::assert(
+            "probe-disconnect-count",
+            format!(
+                "cached_file_count changed across disconnect: before={before} after={}",
+                app.state.toplevel_icon.cached_file_count()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn run_probe(app: &mut ToplevelIconApp, kind: IconProbeKind) -> Result<(), Failure> {
+    if matches!(
+        kind,
+        IconProbeKind::ClientDisconnectCleanup | IconProbeKind::ClientDisconnectWithActiveIcon
+    ) {
+        return run_disconnect_probe(app, kind);
+    }
+    let (srv, mut cli) = connect_probe_client(&mut app.display)?;
+    let _ = pump_probe(app, &mut cli);
+    if cli.data.icon_mgr.is_none()
+        || cli.data.shm.is_none()
+        || cli.data.compositor.is_none()
+        || cli.data.wm_base.is_none()
+    {
+        return Err(Failure::assert(
+            "probe-globals",
+            "missing required Wayland globals",
+        ));
+    }
+    let res = match kind {
+        IconProbeKind::ImmutableSetName
+        | IconProbeKind::ImmutableAddBuffer
+        | IconProbeKind::ImmutableEmptyIconSetName => run_immutable_probe(app, &mut cli, kind),
+        IconProbeKind::InvalidNonSquareBuffer
+        | IconProbeKind::InvalidNonShmBuffer
+        | IconProbeKind::InvalidFormat
+        | IconProbeKind::InvalidScale
+        | IconProbeKind::InvalidScaleNegative
+        | IconProbeKind::InvalidScaleTooLarge
+        | IconProbeKind::InvalidOversized513
+        | IconProbeKind::InvalidTooManyBuffers
+        | IconProbeKind::InvalidTotalBytesExceeded
+        | IconProbeKind::TruncatedShmPool => run_invalid_buffer_probe(app, &mut cli, kind),
+        IconProbeKind::NoBufferOnPrematureDestroy
+        | IconProbeKind::NoBufferAfterSetIcon
+        | IconProbeKind::NoBufferDuplicateSameBufRefcount
+        | IconProbeKind::NoBufferReplaceOneOfTwoScales
+        | IconProbeKind::ReplaceSameSizeAllowsOldDestroy
+        | IconProbeKind::ReplaceBothScalesAllowsOldDestroy
+        | IconProbeKind::NoBufferSharedAcrossTwoIcons => {
+            run_buffer_refcount_probe(app, &mut cli, kind)
+        }
+        IconProbeKind::DestroyImmutableIconBeforeBufferAndCommit
+        | IconProbeKind::ManagerDestroyLeavesLiveIcon
+        | IconProbeKind::SharedIconTwoToplevels => run_lifecycle_probe(app, &mut cli, kind),
+        IconProbeKind::SandboxVisibilityAndIcon => run_sandbox_probe(app, srv.id()),
+        IconProbeKind::ClientDisconnectCleanup | IconProbeKind::ClientDisconnectWithActiveIcon => {
+            unreachable!()
+        }
+    };
+    drop(cli);
+    drop(srv);
+    pump_server_only(&mut app.display, &mut app.state);
+    res
+}

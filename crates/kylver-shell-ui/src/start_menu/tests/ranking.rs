@@ -45,6 +45,8 @@ fn ranking_fixture_windows() -> Vec<OpenWindowEntry> {
             focused: true,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         },
         OpenWindowEntry {
             window_id: 102,
@@ -54,6 +56,8 @@ fn ranking_fixture_windows() -> Vec<OpenWindowEntry> {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         },
         OpenWindowEntry {
             window_id: 103,
@@ -63,6 +67,8 @@ fn ranking_fixture_windows() -> Vec<OpenWindowEntry> {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         },
         OpenWindowEntry {
             window_id: 104,
@@ -72,6 +78,8 @@ fn ranking_fixture_windows() -> Vec<OpenWindowEntry> {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         },
         OpenWindowEntry {
             window_id: 105,
@@ -81,6 +89,8 @@ fn ranking_fixture_windows() -> Vec<OpenWindowEntry> {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         },
         OpenWindowEntry {
             window_id: 106,
@@ -90,6 +100,8 @@ fn ranking_fixture_windows() -> Vec<OpenWindowEntry> {
             focused: false,
             floating: false,
             fullscreen: false,
+            icon_name: None,
+            icon_path: None,
         },
     ]
 }

@@ -8,7 +8,7 @@ use kylver_kit::fonts::register_shell_fonts_on_runtime;
 use kylver_kit::icons::{self, IconName};
 use rune::render::Instance;
 use rune::text::Atlas;
-use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, row, text};
+use rune::{Color, Cx, El, Env, FontSmoothing, Runtime, TextStyle, col, el, row, text};
 
 use crate::overview_card::{
     CompiledOverviewCardFrame, MIN_CAPTION_NON_TEXT_CONTRAST, MIN_CAPTION_TEXT_CONTRAST,
@@ -64,6 +64,7 @@ pub struct WindowLabelSpec {
     pub selected: bool,
     pub hovered: bool,
     pub protected: bool,
+    pub has_external_icon_texture: bool,
 }
 
 impl Default for WindowLabelSpec {
@@ -80,6 +81,7 @@ impl Default for WindowLabelSpec {
             selected: false,
             hovered: false,
             protected: false,
+            has_external_icon_texture: false,
         }
     }
 }
@@ -191,6 +193,7 @@ struct WindowLabelView {
     selected: bool,
     hovered: bool,
     protected: bool,
+    has_external_icon_texture: bool,
 }
 
 #[derive(Clone)]
@@ -246,6 +249,7 @@ impl Default for LabelViewState {
                 selected: false,
                 hovered: false,
                 protected: false,
+                has_external_icon_texture: false,
             }),
             look: KylverLook::default(),
         }
@@ -650,6 +654,9 @@ impl LabelCompiler {
         if spec.protected {
             cache_key ^= 0x5052_4f54_4543_5401;
         }
+        if spec.has_external_icon_texture {
+            cache_key ^= 0x4558_5449_434f_4e01;
+        }
 
         self.compile_cached(
             ViewKey {
@@ -670,6 +677,7 @@ impl LabelCompiler {
                     selected: spec.selected,
                     hovered: spec.hovered,
                     protected: spec.protected,
+                    has_external_icon_texture: spec.has_external_icon_texture,
                 })
             },
         )
@@ -869,7 +877,11 @@ fn render_window_label_el(look: &KylverLook, label: &WindowLabelView) -> El {
     let show_app_subtitle =
         !readable_app.is_empty() && !readable_app.eq_ignore_ascii_case(&primary_title);
 
-    let icon_tile = build_icon_badge(&theme, (&label.app_id, &primary_title), label.selected);
+    let icon_tile = if label.has_external_icon_texture {
+        el().w(28.0).h(28.0).a11y_hidden()
+    } else {
+        build_icon_badge(&theme, (&label.app_id, &primary_title), label.selected)
+    };
     let text_col = build_label_text(
         &theme,
         label,

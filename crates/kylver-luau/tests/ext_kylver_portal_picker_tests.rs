@@ -727,3 +727,54 @@ fn portal_picker_separates_heading_from_full_wrapped_requester_id() {
         "Notes"
     );
 }
+
+#[test]
+fn portal_picker_renders_window_icon_images_when_present() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(json!({
+        "request_id": "req-win-icons",
+        "app_id": "org.mozilla.firefox",
+        "allow_monitors": false,
+        "allow_windows": true,
+        "multiple": true,
+        "allow_persist": false,
+        "cursor_mode": 1,
+        "candidates": [
+            {
+                "id": "win:no-thumb",
+                "kind": "window",
+                "title": "Mail",
+                "app_id": "org.example.Mail",
+                "icon_name": "mail-unread",
+                "icon_path": "/run/user/1000/win-1.png"
+            },
+            {
+                "id": "win:with-thumb",
+                "kind": "window",
+                "title": "Browser",
+                "app_id": "org.example.Browser",
+                "thumbnail_path": "/tmp/browser-thumb.png",
+                "icon_path": "/run/user/1000/win-2.png"
+            }
+        ]
+    }));
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open");
+    press_key(&mut mgr, "Space");
+    let tree = mgr.render_modal(id, &ctx).expect("render");
+
+    match find_node_by_key(&tree, "portal-thumb-icon:win:no-thumb") {
+        Some(ViewNode::Image { source, .. }) => assert_eq!(source, "/run/user/1000/win-1.png"),
+        other => panic!("expected fallback window icon image, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "portal-card-icon:win:with-thumb") {
+        Some(ViewNode::Image { source, .. }) => assert_eq!(source, "/run/user/1000/win-2.png"),
+        other => panic!("expected thumbnail title-row icon image, got {other:?}"),
+    }
+    match find_node_by_key(&tree, "portal-selection-icon:win:no-thumb") {
+        Some(ViewNode::Image { source, .. }) => assert_eq!(source, "/run/user/1000/win-1.png"),
+        other => panic!("expected selection summary icon image, got {other:?}"),
+    }
+}

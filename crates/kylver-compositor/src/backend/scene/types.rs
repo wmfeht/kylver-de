@@ -340,6 +340,7 @@ pub(super) struct WindowDecorationPlan {
     pub(super) underlay: Option<(DecorationSurfaceId, RenderMode, u32, u32)>,
     pub(super) overlay: Option<(DecorationSurfaceId, RenderMode, u32, u32)>,
     pub(super) label: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    pub(super) label_icon_view: Option<(u64, u32, u32)>,
     pub(super) tab_indicator: Option<(DecorationSurfaceId, i32, i32, u32, u32, u32, u32)>,
 }
 
@@ -354,6 +355,7 @@ pub(super) struct OverviewCardRenderPlan {
     pub(super) frame: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
     pub(super) ghost_icon_view: Option<(u64, u32, u32)>,
     pub(super) label: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    pub(super) label_icon_view: Option<(u64, u32, u32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

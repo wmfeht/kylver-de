@@ -207,6 +207,7 @@ impl CompositorHandler for KylverState {
         self.on_surface_destroyed_frame_pacing(&surface.id());
         self.color_management.on_surface_destroyed(&surface.id());
         self.on_shortcuts_inhibit_surface_gone(&surface.id());
+        crate::toplevel_icon::clear_surface_toplevel_icon(surface);
         self.unmapped_wayland_toplevels.remove(&surface.id());
         if let Some(layer_id) = self
             .layer_shell
@@ -241,6 +242,7 @@ impl CompositorHandler for KylverState {
 
 impl BufferHandler for KylverState {
     fn buffer_destroyed(&mut self, buffer: &wl_buffer::WlBuffer) {
+        self.toplevel_icon.on_buffer_destroyed(&buffer.id());
         if let Some(id) = self.buffer_ids.remove(&buffer.id()) {
             self.evicted_client_buffers.push(id);
         }

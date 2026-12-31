@@ -43,6 +43,7 @@ struct SyncWindowEntry {
     outgoing: bool,
     title: String,
     app_id: String,
+    icon_path: Option<String>,
     badge: Option<String>,
     tab_strip: Option<TabStripSpec>,
 }
@@ -375,6 +376,10 @@ fn collect_primary_sync_entries(
             outgoing: entry.outgoing,
             title,
             app_id,
+            icon_path: state
+                .toplevel_icon
+                .window_icon_path(entry.id)
+                .map(str::to_owned),
             badge,
             tab_strip,
         });
@@ -511,6 +516,10 @@ fn collect_entries_for_secondary_output(
             outgoing: false,
             title,
             app_id,
+            icon_path: state
+                .toplevel_icon
+                .window_icon_path(win.id)
+                .map(str::to_owned),
             badge,
             tab_strip,
         });
@@ -629,16 +638,24 @@ fn is_stale_decoration_surface(
     }
 }
 
+struct EntryLabelPlan {
+    label: Option<(DecorationSurfaceId, u32, u32, u32, u32)>,
+    icon_view: Option<(u64, u32, u32)>,
+}
+
 impl StageBSceneHost {
     fn sync_entry_label(
         &mut self,
         entry: SyncWindowEntry,
         ssd_and_build: (&mut SsdEngine, &WindowPlanBuildCtx<'_>),
         updated: &mut bool,
-    ) -> Option<(DecorationSurfaceId, u32, u32, u32, u32)> {
+    ) -> EntryLabelPlan {
         let (ssd_engine, build) = ssd_and_build;
         if !build.overview.active || !entry.in_overview {
-            return None;
+            return EntryLabelPlan {
+                label: None,
+                icon_view: None,
+            };
         }
         let card_opt = build
             .overview_card_by_win
@@ -650,13 +667,17 @@ impl StageBSceneHost {
             ly + lh > build.overview.avail_top && ly < build.overview.out_h as f32
         });
         if !label_in_viewport {
-            return None;
+            return EntryLabelPlan {
+                label: None,
+                icon_view: None,
+            };
         }
         let label_max_w = card_opt
             .map(|card| card.cell_rect.width.round().max(1.0) as u32)
             .unwrap_or(entry.vis_w)
             .min(build.overview.out_w)
             .max(1);
+        let label_icon_view = self.load_ghost_icon_for_path(build.ctx, entry.icon_path.as_deref());
         let spec = WindowLabelSpec {
             window_id: entry.id,
             title: entry.title,
@@ -671,9 +692,11 @@ impl StageBSceneHost {
             selected: !entry.outgoing && build.overview_selected == Some(entry.id),
             hovered: !entry.outgoing && build.overview_hovered == Some(entry.id),
             protected: false,
+            has_external_icon_texture: label_icon_view.is_some(),
         };
         let compiled_label = ssd_engine.compile_window_label(&spec, build.tokens, build.theme_rev);
-        self.sync_window_label_pass(build.ctx, (entry.id, &compiled_label, ssd_engine), updated)
+        let label = self
+            .sync_window_label_pass(build.ctx, (entry.id, &compiled_label, ssd_engine), updated)
             .map(|meta| {
                 (
                     meta.surface_id,
@@ -682,7 +705,11 @@ impl StageBSceneHost {
                     meta.target_width,
                     meta.target_height,
                 )
-            })
+            });
+        EntryLabelPlan {
+            label,
+            icon_view: label_icon_view,
+        }
     }
 
     fn sync_entry_tab_indicator(
@@ -737,7 +764,7 @@ impl StageBSceneHost {
                 .map(|m| (m.surface_id, pass.mode, m.target_width, m.target_height))
         });
         let tab_indicator = self.sync_entry_tab_indicator(&entry, (ssd_engine, build), updated);
-        let label = self.sync_entry_label(entry, (ssd_engine, build), updated);
+        let label_plan = self.sync_entry_label(entry, (ssd_engine, build), updated);
         (
             win_id,
             WindowDecorationPlan {
@@ -745,7 +772,8 @@ impl StageBSceneHost {
                 underlay_hole_inset: compiled.underlay_hole_inset,
                 underlay,
                 overlay,
-                label,
+                label: label_plan.label,
+                label_icon_view: label_plan.icon_view,
                 tab_indicator,
             },
         )

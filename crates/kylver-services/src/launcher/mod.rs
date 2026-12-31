@@ -88,7 +88,8 @@ pub use luau_provider::{
 pub use model::{
     AppBadge, BuiltInMenuRoute, CALCULATOR_ITEM_ID_PREFIX, DesktopApp, DisplayRow,
     LauncherActionKind, MenuItem, MenuKind, MenuTree, OpenWindowEntry, PowerActionKind, RecentFile,
-    RowSection,
+    ResolvedWindowIcon, RowSection, find_desktop_app_for_window, resolve_window_icon,
+    sanitize_window_icon_name,
 };
 pub use pins::{
     MAX_PIN_SHORTCUT_SLOTS, PIN_SLOT_DIGITS, PIN_SLOT_LABELS, PinEntry, PinStore, PinTarget,
@@ -255,7 +256,7 @@ impl LauncherSnapshot {
             .windows
             .iter()
             .filter(|w| !w.stashed)
-            .map(OpenWindowEntry::from)
+            .map(|w| OpenWindowEntry::from_summary_with_fallback(w, &apps, params.icon_cache))
             .collect();
         let (recent_files, recent_files_status) = match params.recent_xbel_path {
             _ if params.max_recent == 0 => (Vec::new(), RecentFilesStatus::Disabled),

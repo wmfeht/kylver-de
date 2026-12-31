@@ -63,6 +63,10 @@ pub struct PortalCandidate {
     pub height: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumbnail_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,6 +112,59 @@ pub struct PortalPickerSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<PortalPickerRequest>,
     pub queue_len: usize,
+}
+
+fn candidate_window_icon(
+    candidate: &PortalCandidate,
+    open_windows: &[crate::launcher::OpenWindowEntry],
+    apps: &[crate::launcher::DesktopApp],
+) -> (Option<String>, Option<String>) {
+    let app_id = candidate.app_id.as_deref().unwrap_or("").trim();
+    let title = candidate.title.trim();
+    let mut matched = open_windows
+        .iter()
+        .filter(|w| w.app_id.trim() == app_id && w.title.trim() == title);
+    if let Some(first) = matched.next() {
+        let same_icon = matched
+            .all(|other| other.icon_name == first.icon_name && other.icon_path == first.icon_path);
+        if same_icon && (first.icon_name.is_some() || first.icon_path.is_some()) {
+            return (first.icon_name.clone(), first.icon_path.clone());
+        }
+    }
+    let desktop = crate::launcher::find_desktop_app_for_window(apps, app_id);
+    let icon_name = desktop
+        .map(|app| app.icon_name.clone())
+        .filter(|s| !s.is_empty());
+    let icon_path = desktop
+        .and_then(|app| app.icon_path.as_ref())
+        .map(|p| p.to_string_lossy().into_owned());
+    (icon_name, icon_path)
+}
+
+pub fn enrich_portal_picker_snapshot_from_launcher(
+    snapshot: &mut PortalPickerSnapshot,
+    launcher: &crate::launcher::LauncherSnapshot,
+) -> bool {
+    let Some(req) = snapshot.active.as_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    for candidate in &mut req.candidates {
+        if candidate.kind != PortalSourceKind::Window {
+            continue;
+        }
+        if candidate.icon_name.is_some() || candidate.icon_path.is_some() {
+            continue;
+        }
+        let (icon_name, icon_path) =
+            candidate_window_icon(candidate, &launcher.open_windows, &launcher.apps);
+        if icon_name.is_some() || icon_path.is_some() {
+            candidate.icon_name = icon_name;
+            candidate.icon_path = icon_path;
+            changed = true;
+        }
+    }
+    changed
 }
 
 pub type PortalPickerReply = Result<(bool, String, bool), PortalPickerDbusError>;

@@ -1,0 +1,671 @@
+// SPDX-License-Identifier: MIT
+
+use std::{
+    fs::File,
+    io::{Seek as _, SeekFrom, Write as _},
+    os::fd::AsFd as _,
+    os::unix::net::UnixStream,
+    path::PathBuf,
+    sync::Arc,
+};
+
+use kylver_core::Size;
+use smithay::{
+    reexports::wayland_server::{Client as ServerClient, Display},
+    wayland::security_context::SecurityContext,
+};
+use wayland_client::{
+    Connection, EventQueue, QueueHandle,
+    backend::protocol::ProtocolError,
+    protocol::{
+        wl_buffer, wl_compositor::WlCompositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    },
+};
+use wayland_protocols::{
+    wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1,
+    xdg::{
+        shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base},
+        toplevel_icon::v1::client::{
+            xdg_toplevel_icon_manager_v1::{self, XdgToplevelIconManagerV1},
+            xdg_toplevel_icon_v1::{self, XdgToplevelIconV1},
+        },
+    },
+};
+
+use super::{
+    ClientState, KylverState,
+    pointer_focus::wayland::{ack_configure, dispatch_event},
+    test_state,
+};
+use crate::toplevel_icon::{MAX_TOPLEVEL_ICON_DIMENSION, PREFERRED_ICON_SIZES, sanitize_icon_name};
+
+#[derive(Default)]
+struct IconClient {
+    compositor: Option<WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    single_pixel: Option<WpSinglePixelBufferManagerV1>,
+    icon_mgr: Option<XdgToplevelIconManagerV1>,
+    icon_mgr_version: Option<u32>,
+    icon_sizes: Vec<i32>,
+    icon_done_count: u32,
+}
+
+dispatch_event!(
+    IconClient,
+    wl_registry::WlRegistry,
+    |client, proxy, event, qh| {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    client.compositor = Some(proxy.bind(name, version.min(6), qh, ()));
+                }
+                "wl_shm" => {
+                    client.shm = Some(proxy.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_wm_base" => {
+                    client.wm_base = Some(proxy.bind(name, version.min(6), qh, ()));
+                }
+                "wp_single_pixel_buffer_manager_v1" => {
+                    client.single_pixel = Some(proxy.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_toplevel_icon_manager_v1" => {
+                    client.icon_mgr_version = Some(version);
+                    client.icon_mgr = Some(proxy.bind(name, version.min(1), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+);
+dispatch_event!(
+    IconClient,
+    XdgToplevelIconManagerV1,
+    |client, _proxy, event, _qh| {
+        match event {
+            xdg_toplevel_icon_manager_v1::Event::IconSize { size } => {
+                client.icon_sizes.push(size);
+            }
+            xdg_toplevel_icon_manager_v1::Event::Done => {
+                client.icon_done_count += 1;
+            }
+            _ => {}
+        }
+    }
+);
+dispatch_event!(IconClient, xdg_surface::XdgSurface, |_, surf, ev, _| {
+    ack_configure(surf, ev)
+});
+wayland_client::delegate_noop!(IconClient: ignore WlCompositor);
+wayland_client::delegate_noop!(IconClient: ignore wl_shm::WlShm);
+wayland_client::delegate_noop!(IconClient: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(IconClient: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(IconClient: ignore wl_surface::WlSurface);
+wayland_client::delegate_noop!(IconClient: ignore xdg_wm_base::XdgWmBase);
+wayland_client::delegate_noop!(IconClient: ignore xdg_toplevel::XdgToplevel);
+wayland_client::delegate_noop!(IconClient: ignore WpSinglePixelBufferManagerV1);
+wayland_client::delegate_noop!(IconClient: ignore XdgToplevelIconV1);
+
+fn pump_client(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+    conn: &Connection,
+    eq: &mut EventQueue<IconClient>,
+    client: &mut IconClient,
+) {
+    for _ in 0..8 {
+        let _ = conn.flush();
+        let _ = display.dispatch_clients(state);
+        let _ = display.flush_clients();
+        let _ = eq.dispatch_pending(client);
+        if let Some(guard) = conn.prepare_read() {
+            let _ = guard.read();
+        }
+        let _ = eq.dispatch_pending(client);
+    }
+}
+
+fn connect_client(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+    creator_client_id: Option<smithay::reexports::wayland_server::backend::ClientId>,
+) -> (ServerClient, Connection, EventQueue<IconClient>, IconClient) {
+    let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+    let client_data: Arc<dyn smithay::reexports::wayland_server::backend::ClientData> =
+        match creator_client_id {
+            Some(creator_id) => {
+                let mut cs = ClientState::default();
+                cs.security_context = Some(SecurityContext {
+                    sandbox_engine: Some("flatpak".to_owned()),
+                    app_id: Some("org.example.Sandboxed".to_owned()),
+                    instance_id: Some("sbx-icon".to_owned()),
+                    creator_client_id: creator_id,
+                });
+                Arc::new(cs)
+            }
+            None => Arc::new(ClientState::default()),
+        };
+    let server_client = display
+        .handle()
+        .insert_client(server_sock, client_data)
+        .expect("insert_client");
+    let conn = Connection::from_socket(client_sock).expect("client connection");
+    let mut eq = conn.new_event_queue::<IconClient>();
+    let qh = eq.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut client = IconClient::default();
+    pump_client(display, state, &conn, &mut eq, &mut client);
+    pump_client(display, state, &conn, &mut eq, &mut client);
+    (server_client, conn, eq, client)
+}
+
+fn make_shm_buffer_with_pixels(
+    qh: &QueueHandle<IconClient>,
+    shm: &wl_shm::WlShm,
+    w: i32,
+    h: i32,
+    format: wl_shm::Format,
+    pixels: &[u8],
+) -> (File, wl_shm_pool::WlShmPool, wl_buffer::WlBuffer) {
+    let fd = rustix::fs::memfd_create(c"kylver-icon-test", rustix::fs::MemfdFlags::CLOEXEC)
+        .expect("memfd");
+    let mut file = File::from(fd);
+    file.write_all(pixels).expect("write pixels");
+    file.flush().expect("flush pixels");
+    let pool = shm.create_pool(file.as_fd(), pixels.len() as i32, qh, ());
+    let buf = pool.create_buffer(0, w, h, w * 4, format, qh, ());
+    (file, pool, buf)
+}
+
+fn solid_pixels_u32(w: usize, h: usize, word: u32) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(w * h * 4);
+    for _ in 0..(w * h) {
+        bytes.extend_from_slice(&word.to_ne_bytes());
+    }
+    bytes
+}
+
+fn map_toplevel(
+    display: &mut Display<KylverState>,
+    state: &mut KylverState,
+    conn: &Connection,
+    eq: &mut EventQueue<IconClient>,
+    client: &mut IconClient,
+) -> (
+    wl_surface::WlSurface,
+    xdg_surface::XdgSurface,
+    xdg_toplevel::XdgToplevel,
+    File,
+    wl_shm_pool::WlShmPool,
+    wl_buffer::WlBuffer,
+) {
+    let qh = eq.handle();
+    let comp = client.compositor.as_ref().expect("compositor").clone();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let wm = client.wm_base.as_ref().expect("wm_base").clone();
+    let surf = comp.create_surface(&qh, ());
+    let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
+    let toplevel = xdg_surf.get_toplevel(&qh, ());
+    toplevel.set_app_id("org.example.IconApp".to_owned());
+    toplevel.set_title("Icon Test Window".to_owned());
+    surf.commit();
+    pump_client(display, state, conn, eq, client);
+
+    let px = solid_pixels_u32(16, 16, 0xFF10_2030);
+    let (file, pool, buf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Argb8888, &px);
+    surf.attach(Some(&buf), 0, 0);
+    surf.commit();
+    pump_client(display, state, conn, eq, client);
+    (surf, xdg_surf, toplevel, file, pool, buf)
+}
+
+fn decode_png_rgba(path: &PathBuf) -> (u32, u32, Vec<u8>) {
+    let file = File::open(path).expect("open cached PNG");
+    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut reader = decoder.read_info().expect("read PNG header");
+    let mut buf = vec![0u8; reader.output_buffer_size().expect("png buf size")];
+    let info = reader.next_frame(&mut buf).expect("decode PNG frame");
+    buf.truncate(info.buffer_size());
+    (info.width, info.height, buf)
+}
+
+#[test]
+fn sanitize_icon_name_rejects_paths_and_control_chars() {
+    assert_eq!(sanitize_icon_name("firefox"), Some("firefox".to_owned()));
+    assert_eq!(
+        sanitize_icon_name("  org.example.App-1_icon  "),
+        Some("org.example.App-1_icon".to_owned())
+    );
+    assert_eq!(sanitize_icon_name(""), None);
+    assert_eq!(sanitize_icon_name("   "), None);
+    assert_eq!(sanitize_icon_name("../etc/passwd"), None);
+    assert_eq!(sanitize_icon_name("/etc/shadow"), None);
+    assert_eq!(sanitize_icon_name("a/b"), None);
+    assert_eq!(sanitize_icon_name("a\\b"), None);
+    assert_eq!(sanitize_icon_name("bad\0name"), None);
+    assert_eq!(sanitize_icon_name("bad\nname"), None);
+    assert_eq!(sanitize_icon_name(".hidden"), None);
+}
+
+#[test]
+fn global_advertised_with_preferred_sizes_for_regular_and_sandboxed_clients() {
+    let (mut display, mut state) = test_state("kylver-icon-global", Size::new(1280, 720));
+    let (reg_server, _rc, _req, regular) = connect_client(&mut display, &mut state, None);
+    assert_eq!(regular.icon_mgr_version, Some(1));
+    assert_eq!(regular.icon_sizes, PREFERRED_ICON_SIZES);
+    assert_eq!(regular.icon_done_count, 1);
+
+    let (_sbx_server, _sc, _seq, sandboxed) =
+        connect_client(&mut display, &mut state, Some(reg_server.id()));
+    assert_eq!(sandboxed.icon_mgr_version, Some(1));
+    assert_eq!(sandboxed.icon_sizes, PREFERRED_ICON_SIZES);
+    assert_eq!(sandboxed.icon_done_count, 1);
+}
+
+#[test]
+fn named_icon_is_double_buffered_survives_icon_destroy_and_clears_on_none_or_empty() {
+    let (mut display, mut state) = test_state("kylver-icon-named", Size::new(1280, 720));
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let (surf, _xdg_surf, toplevel, _file, _pool, _buf) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let qh = eq.handle();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let icon = mgr.create_icon(&qh, ());
+    icon.set_name("org.example.Mail".to_owned());
+    mgr.set_icon(&toplevel, Some(&icon));
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let before_commit = state.window_summaries();
+    assert_eq!(before_commit.len(), 1);
+    assert_eq!(before_commit[0].icon_name, None);
+
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    icon.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let after_commit = state.window_summaries();
+    assert_eq!(
+        after_commit[0].icon_name.as_deref(),
+        Some("org.example.Mail")
+    );
+    assert_eq!(after_commit[0].icon_path, None);
+
+    // Setting an empty icon resets the toplevel icon just like None.
+    let empty_icon = mgr.create_icon(&qh, ());
+    mgr.set_icon(&toplevel, Some(&empty_icon));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(state.window_summaries()[0].icon_name, None);
+
+    // Setting a path-traversal name is sanitized to None.
+    let bad_name_icon = mgr.create_icon(&qh, ());
+    bad_name_icon.set_name("../secret".to_owned());
+    mgr.set_icon(&toplevel, Some(&bad_name_icon));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(state.window_summaries()[0].icon_name, None);
+
+    // Named icon followed by None clears cleanly.
+    let icon2 = mgr.create_icon(&qh, ());
+    icon2.set_name("firefox".to_owned());
+    mgr.set_icon(&toplevel, Some(&icon2));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(
+        state.window_summaries()[0].icon_name.as_deref(),
+        Some("firefox")
+    );
+    mgr.set_icon(&toplevel, None);
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(state.window_summaries()[0].icon_name, None);
+}
+
+#[test]
+fn shm_buffer_icon_copies_pixels_replaces_duplicates_and_cleans_up_files() {
+    let (mut display, mut state) = test_state("kylver-icon-shm", Size::new(1280, 720));
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let (surf, _xdg_surf, toplevel, _file, _pool, _buf) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let qh = eq.handle();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let icon = mgr.create_icon(&qh, ());
+    // Premultiplied ARGB8888: A=0x80 (128), R=0x40 (64 -> ~128 straight), G=0x00, B=0x80 (128 -> 255 straight).
+    let old_px = solid_pixels_u32(32, 32, 0xFF00_FF00);
+    let (_f_old, _p_old, buf_old) =
+        make_shm_buffer_with_pixels(&qh, &shm, 32, 32, wl_shm::Format::Argb8888, &old_px);
+    icon.add_buffer(&buf_old, 1);
+
+    // Replacing (32x32, scale 1) releases the old buffer hook so destroying buf_old is legal.
+    let new_px = solid_pixels_u32(32, 32, 0x8040_0080);
+    let (mut f_new, _p_new, buf_new) =
+        make_shm_buffer_with_pixels(&qh, &shm, 32, 32, wl_shm::Format::Argb8888, &new_px);
+    icon.add_buffer(&buf_new, 1);
+    buf_old.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(conn.protocol_error().is_none());
+
+    // Also add a 64x64 XRGB8888 buffer (exact preferred target size) at scale 2.
+    let best_px = solid_pixels_u32(64, 64, 0x0011_2233);
+    let (mut f_best, _p_best, buf_best) =
+        make_shm_buffer_with_pixels(&qh, &shm, 64, 64, wl_shm::Format::Xrgb8888, &best_px);
+    icon.add_buffer(&buf_best, 2);
+
+    mgr.set_icon(&toplevel, Some(&icon));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    // Destroy icon first, then buffers, and zero backing memfds — copied pixels must survive.
+    icon.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    buf_new.destroy();
+    buf_best.destroy();
+    f_new.seek(SeekFrom::Start(0)).expect("seek new");
+    f_new.write_all(&vec![0u8; new_px.len()]).expect("zero new");
+    f_best.seek(SeekFrom::Start(0)).expect("seek best");
+    f_best
+        .write_all(&vec![0u8; best_px.len()])
+        .expect("zero best");
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(conn.protocol_error().is_none());
+
+    let path1 = PathBuf::from(
+        state.window_summaries()[0]
+            .icon_path
+            .clone()
+            .expect("icon_path"),
+    );
+    let (w, h, rgba) = decode_png_rgba(&path1);
+    assert_eq!((w, h), (64, 64));
+    assert_eq!(&rgba[..4], &[0x11, 0x22, 0x33, 0xFF]);
+    assert_eq!(state.toplevel_icon.cached_file_count(), 1);
+
+    // Replace with the premultiplied ARGB8888 buffer icon and confirm old file is deleted.
+    let icon2 = mgr.create_icon(&qh, ());
+    let premul_px = solid_pixels_u32(32, 32, 0x8040_0080);
+    let (_fp, _pp, buf_premul) =
+        make_shm_buffer_with_pixels(&qh, &shm, 32, 32, wl_shm::Format::Argb8888, &premul_px);
+    icon2.add_buffer(&buf_premul, 1);
+    mgr.set_icon(&toplevel, Some(&icon2));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let path2 = PathBuf::from(
+        state.window_summaries()[0]
+            .icon_path
+            .clone()
+            .expect("icon_path 2"),
+    );
+    assert_ne!(path1, path2);
+    assert!(!path1.exists(), "replaced cached PNG must be removed");
+    let (w2, h2, rgba2) = decode_png_rgba(&path2);
+    assert_eq!((w2, h2), (32, 32));
+    assert_eq!(&rgba2[..4], &[128, 0, 255, 128]);
+
+    // Destroying the toplevel removes the cached icon file.
+    icon2.destroy();
+    toplevel.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(!path2.exists(), "destroyed window icon PNG must be removed");
+    assert_eq!(state.toplevel_icon.cached_file_count(), 0);
+}
+
+#[test]
+fn icon_set_before_initial_map_applies_on_map_and_clears_on_none() {
+    let (mut display, mut state) = test_state("kylver-icon-premap", Size::new(1280, 720));
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let qh = eq.handle();
+    let comp = client.compositor.as_ref().expect("compositor").clone();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let wm = client.wm_base.as_ref().expect("wm_base").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let surf = comp.create_surface(&qh, ());
+    let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
+    let toplevel = xdg_surf.get_toplevel(&qh, ());
+    let icon = mgr.create_icon(&qh, ());
+    icon.set_name("org.example.PreMap".to_owned());
+    let px = solid_pixels_u32(24, 24, 0xFFAA_BBCC);
+    let (_f, _p, ibuf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 24, 24, wl_shm::Format::Argb8888, &px);
+    icon.add_buffer(&ibuf, 1);
+    mgr.set_icon(&toplevel, Some(&icon));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let win_px = solid_pixels_u32(16, 16, 0xFF00_0000);
+    let (_wf, _wp, wbuf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Argb8888, &win_px);
+    surf.attach(Some(&wbuf), 0, 0);
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let summaries = state.window_summaries();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(
+        summaries[0].icon_name.as_deref(),
+        Some("org.example.PreMap")
+    );
+    assert!(summaries[0].icon_path.is_some());
+    let cached = PathBuf::from(summaries[0].icon_path.clone().expect("path"));
+    assert!(cached.exists());
+
+    mgr.set_icon(&toplevel, None);
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(!cached.exists());
+    assert_eq!(state.window_summaries()[0].icon_name, None);
+    assert_eq!(state.window_summaries()[0].icon_path, None);
+}
+
+#[test]
+fn set_name_after_set_icon_raises_immutable_without_panicking() {
+    let (mut display, mut state) = test_state("kylver-icon-imm-name", Size::new(1280, 720));
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let (_surf, _xdg_surf, toplevel, _file, _pool, _buf) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let qh = eq.handle();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let icon = mgr.create_icon(&qh, ());
+    icon.set_name("first".to_owned());
+    mgr.set_icon(&toplevel, Some(&icon));
+    icon.set_name("second".to_owned());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let err: ProtocolError = conn.protocol_error().expect("expected immutable error");
+    assert_eq!(err.code, xdg_toplevel_icon_v1::Error::Immutable as u32);
+}
+
+#[test]
+fn add_buffer_after_set_icon_raises_immutable_without_panicking() {
+    let (mut display, mut state) = test_state("kylver-icon-imm-buf", Size::new(1280, 720));
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let (_surf, _xdg_surf, toplevel, _file, _pool, _buf) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let qh = eq.handle();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let icon = mgr.create_icon(&qh, ());
+    icon.set_name("immutable-test".to_owned());
+    mgr.set_icon(&toplevel, Some(&icon));
+    let px = solid_pixels_u32(16, 16, 0xFF11_2233);
+    let (_f, _p, ibuf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Argb8888, &px);
+    icon.add_buffer(&ibuf, 1);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let err: ProtocolError = conn.protocol_error().expect("expected immutable error");
+    assert_eq!(err.code, xdg_toplevel_icon_v1::Error::Immutable as u32);
+}
+
+#[test]
+fn non_square_non_shm_and_oversized_buffers_raise_invalid_buffer() {
+    // 1. Non-square SHM buffer.
+    {
+        let (mut display, mut state) = test_state("kylver-icon-nonsq", Size::new(1280, 720));
+        let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+        let qh = eq.handle();
+        let shm = client.shm.as_ref().expect("shm").clone();
+        let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+        let icon = mgr.create_icon(&qh, ());
+        let px = solid_pixels_u32(32, 16, 0xFF11_2233);
+        let (_f, _p, buf) =
+            make_shm_buffer_with_pixels(&qh, &shm, 32, 16, wl_shm::Format::Argb8888, &px);
+        icon.add_buffer(&buf, 1);
+        pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+        let err = conn.protocol_error().expect("expected invalid_buffer");
+        assert_eq!(err.code, xdg_toplevel_icon_v1::Error::InvalidBuffer as u32);
+    }
+
+    // 2. Non-SHM single-pixel buffer.
+    {
+        let (mut display, mut state) = test_state("kylver-icon-nonshm", Size::new(1280, 720));
+        let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+        let qh = eq.handle();
+        let spb = client.single_pixel.as_ref().expect("single_pixel").clone();
+        let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+        let icon = mgr.create_icon(&qh, ());
+        let buf = spb.create_u32_rgba_buffer(0, 0, 0, u32::MAX, &qh, ());
+        icon.add_buffer(&buf, 1);
+        pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+        let err = conn.protocol_error().expect("expected invalid_buffer");
+        assert_eq!(err.code, xdg_toplevel_icon_v1::Error::InvalidBuffer as u32);
+    }
+
+    // 3. Oversized square SHM buffer.
+    {
+        let (mut display, mut state) = test_state("kylver-icon-huge", Size::new(1280, 720));
+        let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+        let qh = eq.handle();
+        let shm = client.shm.as_ref().expect("shm").clone();
+        let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+        let icon = mgr.create_icon(&qh, ());
+        let dim = (MAX_TOPLEVEL_ICON_DIMENSION + 1) as i32;
+        let len = (dim as usize) * (dim as usize) * 4;
+        let fd = rustix::fs::memfd_create(c"kylver-icon-huge", rustix::fs::MemfdFlags::CLOEXEC)
+            .expect("memfd");
+        let file = File::from(fd);
+        file.set_len(len as u64).expect("set_len");
+        let pool = shm.create_pool(file.as_fd(), len as i32, &qh, ());
+        let buf = pool.create_buffer(0, dim, dim, dim * 4, wl_shm::Format::Argb8888, &qh, ());
+        icon.add_buffer(&buf, 1);
+        pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+        let err = conn.protocol_error().expect("expected invalid_buffer");
+        assert_eq!(err.code, xdg_toplevel_icon_v1::Error::InvalidBuffer as u32);
+    }
+}
+
+#[test]
+fn destroying_buffer_before_icon_raises_no_buffer() {
+    let (mut display, mut state) = test_state("kylver-icon-nobuf", Size::new(1280, 720));
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let qh = eq.handle();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let icon = mgr.create_icon(&qh, ());
+    let px = solid_pixels_u32(16, 16, 0xFF11_2233);
+    let (_f, _p, buf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Argb8888, &px);
+    icon.add_buffer(&buf, 1);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    buf.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let err = conn.protocol_error().expect("expected no_buffer");
+    assert_eq!(err.code, xdg_toplevel_icon_v1::Error::NoBuffer as u32);
+}
+
+#[test]
+fn unsupported_format_and_invalid_scale_raise_invalid_buffer() {
+    for scale in [0, -1, 17] {
+        let (mut display, mut state) = test_state("kylver-icon-scale", Size::new(1280, 720));
+        let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+        let qh = eq.handle();
+        let shm = client.shm.as_ref().expect("shm").clone();
+        let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+        let icon = mgr.create_icon(&qh, ());
+        let px = solid_pixels_u32(16, 16, 0xFF11_2233);
+        let (_f, _p, buf) =
+            make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Argb8888, &px);
+        icon.add_buffer(&buf, scale);
+        pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+        let err = conn.protocol_error().expect("expected invalid_buffer");
+        assert_eq!(err.code, xdg_toplevel_icon_v1::Error::InvalidBuffer as u32);
+    }
+
+    let (mut display, mut state) = test_state("kylver-icon-fmt", Size::new(1280, 720));
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let qh = eq.handle();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+    let icon = mgr.create_icon(&qh, ());
+    let fd = rustix::fs::memfd_create(c"kylver-icon-fmt", rustix::fs::MemfdFlags::CLOEXEC)
+        .expect("memfd");
+    let file = File::from(fd);
+    let len = 16 * 16 * 2;
+    file.set_len(len as u64).expect("set_len");
+    let pool = shm.create_pool(file.as_fd(), len, &qh, ());
+    let buf = pool.create_buffer(0, 16, 16, 32, wl_shm::Format::Rgb565, &qh, ());
+    icon.add_buffer(&buf, 1);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let err = conn.protocol_error().expect("expected invalid_format");
+    assert_eq!(err.code, wl_shm::Error::InvalidFormat as u32);
+}
+
+#[test]
+fn abgr8888_and_xbgr8888_icon_buffers_decode_accurately() {
+    let (mut display, mut state) = test_state("kylver-icon-abgr", Size::new(1280, 720));
+    let (_sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let (surf, _xdg_surf, toplevel, _file, _pool, _buf) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let qh = eq.handle();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let icon_abgr = mgr.create_icon(&qh, ());
+    let abgr_px = solid_pixels_u32(16, 16, 0xFF33_2211);
+    let (_fa, _pa, bufa) =
+        make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Abgr8888, &abgr_px);
+    icon_abgr.add_buffer(&bufa, 1);
+    mgr.set_icon(&toplevel, Some(&icon_abgr));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let path_a = PathBuf::from(
+        state.window_summaries()[0]
+            .icon_path
+            .clone()
+            .expect("abgr icon_path"),
+    );
+    let (_, _, rgba_a) = decode_png_rgba(&path_a);
+    assert_eq!(&rgba_a[..4], &[0x11, 0x22, 0x33, 0xFF]);
+
+    let icon_xbgr = mgr.create_icon(&qh, ());
+    let xbgr_px = solid_pixels_u32(16, 16, 0x0044_5566);
+    let (_fx, _px, bufx) =
+        make_shm_buffer_with_pixels(&qh, &shm, 16, 16, wl_shm::Format::Xbgr8888, &xbgr_px);
+    icon_xbgr.add_buffer(&bufx, 1);
+    mgr.set_icon(&toplevel, Some(&icon_xbgr));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let path_x = PathBuf::from(
+        state.window_summaries()[0]
+            .icon_path
+            .clone()
+            .expect("xbgr icon_path"),
+    );
+    let (_, _, rgba_x) = decode_png_rgba(&path_x);
+    assert_eq!(&rgba_x[..4], &[0x66, 0x55, 0x44, 0xFF]);
+}

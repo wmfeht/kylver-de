@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use kylver_protocol::ipc::WindowSummary;
 use serde::{Deserialize, Serialize};
 
+use crate::icon_lookup::XdgIconCache;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MenuKind {
@@ -217,7 +219,107 @@ impl DesktopApp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedWindowIcon {
+    pub icon_name: Option<String>,
+    pub icon_path: Option<String>,
+}
+
+#[must_use]
+pub fn sanitize_window_icon_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('.')
+        || trimmed.contains(['/', '\\', '\0'])
+        || trimmed.contains("..")
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
+#[must_use]
+pub fn find_desktop_app_for_window<'a>(
+    apps: &'a [DesktopApp],
+    app_id: &str,
+) -> Option<&'a DesktopApp> {
+    let needle = app_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let needle_stem = needle.strip_suffix(".desktop").unwrap_or(needle);
+    apps.iter().find(|app| {
+        let desktop_stem = app
+            .desktop_id
+            .strip_suffix(".desktop")
+            .unwrap_or(&app.desktop_id);
+        app.desktop_id.eq_ignore_ascii_case(needle)
+            || desktop_stem.eq_ignore_ascii_case(needle_stem)
+            || app.id.eq_ignore_ascii_case(needle)
+            || app
+                .startup_wm_class
+                .as_deref()
+                .is_some_and(|wm| wm.eq_ignore_ascii_case(needle))
+    })
+}
+
+#[must_use]
+pub fn resolve_window_icon(
+    summary: &WindowSummary,
+    apps: &[DesktopApp],
+    icon_cache: Option<&XdgIconCache>,
+) -> ResolvedWindowIcon {
+    let dynamic_name = summary
+        .icon_name
+        .as_deref()
+        .and_then(sanitize_window_icon_name);
+    if let Some(name) = dynamic_name
+        && let Some(path) = icon_cache.and_then(|cache| cache.resolve(name, None))
+    {
+        return ResolvedWindowIcon {
+            icon_name: Some(name.to_owned()),
+            icon_path: Some(path.to_string_lossy().into_owned()),
+        };
+    }
+    if let Some(path) = summary
+        .icon_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        return ResolvedWindowIcon {
+            icon_name: dynamic_name.map(str::to_owned),
+            icon_path: Some(path.to_owned()),
+        };
+    }
+    let desktop = find_desktop_app_for_window(apps, &summary.app_id);
+    let icon_name = dynamic_name.map(str::to_owned).or_else(|| {
+        desktop
+            .map(|app| app.icon_name.clone())
+            .filter(|s| !s.is_empty())
+    });
+    let icon_path = desktop.and_then(|app| {
+        app.icon_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| {
+                (!app.icon_name.trim().is_empty())
+                    .then(|| {
+                        icon_cache
+                            .and_then(|c| c.resolve(&app.icon_name, None))
+                            .map(|p| p.to_string_lossy().into_owned())
+                    })
+                    .flatten()
+            })
+    });
+    ResolvedWindowIcon {
+        icon_name,
+        icon_path,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OpenWindowEntry {
     pub window_id: u64,
     pub app_id: String,
@@ -226,6 +328,8 @@ pub struct OpenWindowEntry {
     pub focused: bool,
     pub floating: bool,
     pub fullscreen: bool,
+    pub icon_name: Option<String>,
+    pub icon_path: Option<String>,
 }
 
 impl OpenWindowEntry {
@@ -279,10 +383,13 @@ impl OpenWindowEntry {
             base
         }
     }
-}
-
-impl From<&WindowSummary> for OpenWindowEntry {
-    fn from(summary: &WindowSummary) -> Self {
+    #[must_use]
+    pub fn from_summary_with_fallback(
+        summary: &WindowSummary,
+        apps: &[DesktopApp],
+        icon_cache: Option<&XdgIconCache>,
+    ) -> Self {
+        let icon = resolve_window_icon(summary, apps, icon_cache);
         Self {
             window_id: summary.id,
             app_id: summary.app_id.clone(),
@@ -291,7 +398,15 @@ impl From<&WindowSummary> for OpenWindowEntry {
             focused: summary.focused,
             floating: summary.floating,
             fullscreen: summary.fullscreen,
+            icon_name: icon.icon_name,
+            icon_path: icon.icon_path,
         }
+    }
+}
+
+impl From<&WindowSummary> for OpenWindowEntry {
+    fn from(summary: &WindowSummary) -> Self {
+        Self::from_summary_with_fallback(summary, &[], None)
     }
 }
 

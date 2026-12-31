@@ -86,6 +86,7 @@ mod subsurface_commits;
 mod system_bell;
 mod tablet_delivery;
 mod tablet_pressure;
+mod toplevel_icon;
 mod touch;
 mod universal_copy_paste;
 mod wayland_toplevel;

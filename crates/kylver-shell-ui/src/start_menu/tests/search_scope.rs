@@ -13,6 +13,8 @@ fn paired_fixture_launcher() -> LauncherSnapshot {
         focused: false,
         floating: false,
         fullscreen: false,
+        icon_name: None,
+        icon_path: None,
     });
     launcher.recent_files.push(RecentFile {
         path: PathBuf::from(

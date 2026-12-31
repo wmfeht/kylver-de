@@ -1950,6 +1950,8 @@ export type PortalCandidate = {
 	width: number,
 	height: number,
 	thumbnail_path: string?,
+	icon_name: string?,
+	icon_path: string?,
 }
 
 export type PortalPickerRequest = {

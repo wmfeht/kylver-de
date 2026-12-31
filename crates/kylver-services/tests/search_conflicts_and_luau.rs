@@ -168,6 +168,8 @@ fn fixture_snapshot() -> LauncherSnapshot {
         focused: true,
         floating: false,
         fullscreen: false,
+        icon_name: None,
+        icon_path: None,
     }];
     snap.recent_files = vec![RecentFile {
         path: PathBuf::from("/tmp/readme.md"),

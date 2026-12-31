@@ -20,6 +20,8 @@ fn window_entry(window_id: u64, title: &str) -> OpenWindowEntry {
         focused: false,
         floating: false,
         fullscreen: false,
+        icon_name: None,
+        icon_path: None,
     }
 }
 
