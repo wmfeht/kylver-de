@@ -150,6 +150,9 @@ impl KylverState {
         if self.idle_tracker.inhibitor_surface_count() == 0
             && self.idle_tracker.portal_inhibitor_count() == 0
             && !self.idle_tracker.is_inhibited()
+            && self.idle_tracker.active_roots.is_empty()
+            && self.idle_tracker.active_portal_flags == 0
+            && self.idle_tracker.active_portal_labels.is_empty()
         {
             return;
         }

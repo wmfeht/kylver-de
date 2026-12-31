@@ -208,13 +208,26 @@ impl InhibitBackend {
                 handle: handle_key.clone(),
                 backend: self.clone(),
             };
-            if let Err(err) = conn.object_server().at(&validated, req_iface).await {
-                let _ = self
-                    .inhibits
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&handle_key);
-                return Err(zbus::fdo::Error::Failed(err.to_string()));
+            match conn.object_server().at(&validated, req_iface).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    let _ = self
+                        .inhibits
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&handle_key);
+                    return Err(zbus::fdo::Error::InvalidArgs(format!(
+                        "request handle already registered: {handle_key}"
+                    )));
+                }
+                Err(err) => {
+                    let _ = self
+                        .inhibits
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&handle_key);
+                    return Err(zbus::fdo::Error::Failed(err.to_string()));
+                }
             }
         }
 
@@ -380,20 +393,42 @@ impl InhibitBackend {
             return PORTAL_RESPONSE_OTHER;
         }
 
-        if let Some(rx) = self.bridge.add_monitor(id)
-            && let Some(conn) = connection
-        {
-            let task = self.spawn_monitor_forwarder(conn.clone(), validated_session, rx);
-            if let Some(entry) = self
+        let still_active = self
+            .monitors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&session_key)
+            .is_some_and(|entry| entry.id == id);
+        if !still_active {
+            return PORTAL_RESPONSE_SUCCESS;
+        }
+
+        let maybe_rx = self.bridge.add_monitor(id);
+        let mut maybe_task = if let (Some(rx), Some(conn)) = (maybe_rx, connection) {
+            Some(self.spawn_monitor_forwarder(conn.clone(), validated_session, rx))
+        } else {
+            None
+        };
+
+        let attached = {
+            let mut guard = self
                 .monitors
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_mut(&session_key)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = guard.get_mut(&session_key)
+                && entry.id == id
             {
-                entry.forward_task = Some(task);
+                entry.forward_task = maybe_task.take();
+                true
             } else {
+                false
+            }
+        };
+        if !attached {
+            if let Some(task) = maybe_task {
                 task.abort();
             }
+            self.bridge.remove_monitor(id);
         }
 
         PORTAL_RESPONSE_SUCCESS
@@ -823,5 +858,88 @@ mod tests {
             connection: None,
         };
         assert_eq!(iface.version(), 3);
+    }
+
+    struct ClosingBridge {
+        sessions: SessionRegistry,
+        owner: String,
+        active: Mutex<std::collections::BTreeSet<u64>>,
+    }
+
+    impl InhibitBridge for ClosingBridge {
+        fn add_inhibit(&self, _id: u64, _app_id: &str, _reason: &str, _flags: u32) {}
+
+        fn remove_inhibit(&self, _id: u64) {}
+
+        fn add_monitor(
+            &self,
+            id: u64,
+        ) -> Option<mpsc::UnboundedReceiver<PortalSessionMonitorEvent>> {
+            self.active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id);
+            let sessions = self.sessions.clone();
+            let owner = self.owner.clone();
+            let rt = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                let _ = rt.block_on(sessions.close_sessions_for_owner(&owner));
+            })
+            .join()
+            .expect("close_sessions_for_owner thread");
+            None
+        }
+
+        fn query_end_response(&self, _id: u64) {}
+
+        fn remove_monitor(&self, id: u64) {
+            self.active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn create_monitor_cleans_up_bridge_when_session_closes_concurrently() {
+        for idx in 0..32_u32 {
+            let sessions = SessionRegistry::new();
+            let owner = format!(":1.{}", 900 + idx);
+            let bridge = Arc::new(ClosingBridge {
+                sessions: sessions.clone(),
+                owner: owner.clone(),
+                active: Mutex::new(std::collections::BTreeSet::new()),
+            });
+            let backend = InhibitBackend::with_bridge(sessions.clone(), bridge.clone());
+            let handle = OwnedObjectPath::try_from(format!(
+                "/org/freedesktop/portal/desktop/request/race_{idx}"
+            ))
+            .expect("handle");
+            let sess = OwnedObjectPath::try_from(format!(
+                "/org/freedesktop/portal/desktop/session/race_{idx}"
+            ))
+            .expect("sess");
+            let code = backend
+                .create_monitor(
+                    None,
+                    Some(owner.clone()),
+                    handle,
+                    sess,
+                    "race".to_owned(),
+                    String::new(),
+                )
+                .await;
+            assert_eq!(code, PORTAL_RESPONSE_SUCCESS);
+            let _ = sessions.close_sessions_for_owner(&owner).await;
+            assert_eq!(backend.active_monitor_count(), 0);
+            assert!(
+                bridge
+                    .active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty(),
+                "monitor leaked on concurrent close at iteration {idx}"
+            );
+        }
     }
 }

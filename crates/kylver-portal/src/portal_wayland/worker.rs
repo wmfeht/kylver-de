@@ -4,7 +4,7 @@ use std::{
     io,
     os::{fd::OwnedFd, unix::net::UnixStream},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rustix::{
@@ -25,6 +25,7 @@ use super::{
 };
 
 const MAX_PREPARE_READ_ATTEMPTS: usize = 16;
+const HEALTHY_CONNECTION_DURATION: Duration = Duration::from_secs(1);
 
 pub(super) fn signal_eventfd(fd: &OwnedFd) {
     let one = 1_u64.to_ne_bytes();
@@ -150,7 +151,6 @@ impl Worker {
                 }
                 Some(Ok(conn)) => {
                     logged_missing_env = false;
-                    backoff = INITIAL_RECONNECT_BACKOFF;
                     conn
                 }
                 Some(Err(err)) => {
@@ -168,10 +168,13 @@ impl Worker {
                 }
             };
 
-            let keep_running = self.run_connected(&conn);
+            let (keep_running, was_healthy) = self.run_connected(&conn);
             self.status.set_disconnected();
             if !keep_running {
                 break;
+            }
+            if was_healthy {
+                backoff = INITIAL_RECONNECT_BACKOFF;
             }
             if !self.sleep_with_wakeup(backoff) {
                 break;
@@ -267,7 +270,7 @@ impl Worker {
         }
     }
 
-    fn run_connected(&mut self, conn: &Connection) -> bool {
+    fn run_connected(&mut self, conn: &Connection) -> (bool, bool) {
         let mut event_queue: EventQueue<ConnectionState> = conn.new_event_queue();
         let qh = event_queue.handle();
         let mut state = ConnectionState::new(Arc::clone(&self.status));
@@ -275,8 +278,9 @@ impl Worker {
 
         if let Err(err) = event_queue.roundtrip(&mut state) {
             debug!(error = %err, "portal Wayland initial roundtrip failed");
-            return true;
+            return (true, false);
         }
+        let established_at = Instant::now();
         state.manager_appeared = false;
         state.manager_removed = false;
         self.status.set_connected(
@@ -293,7 +297,7 @@ impl Worker {
             if !keep_running {
                 state.destroy_all();
                 let _ = conn.flush();
-                return false;
+                return (false, true);
             }
             self.handle_manager_changes(conn, &mut state, &qh);
             if dirty {
@@ -301,7 +305,10 @@ impl Worker {
             }
             if !self.wait_for_events(conn, &mut event_queue, &mut state) {
                 state.destroy_all();
-                return true;
+                return (
+                    true,
+                    established_at.elapsed() >= HEALTHY_CONNECTION_DURATION,
+                );
             }
             self.handle_manager_changes(conn, &mut state, &qh);
         }

@@ -282,4 +282,32 @@ mod tests {
         }
         assert_eq!(backoff, MAX_RECONNECT_BACKOFF);
     }
+
+    #[test]
+    fn reconnect_backoff_grows_on_immediate_disconnect() {
+        use std::{os::unix::net::UnixListener, time::Instant};
+
+        let sock = std::env::temp_dir().join(format!(
+            "kylver-portal-wl-backoff-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).expect("bind");
+        let client = PortalWaylandClient::connect_socket(sock.clone()).expect("client");
+
+        let mut accepts = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (stream, _) = listener.accept().expect("accept");
+            accepts.push(Instant::now());
+            drop(stream);
+        }
+        client.shutdown();
+        let _ = std::fs::remove_file(&sock);
+
+        let total = accepts[3].duration_since(accepts[0]);
+        assert!(
+            total >= Duration::from_millis(280),
+            "expected exponential backoff across immediate disconnects (50+100+200ms), got {total:?}"
+        );
+    }
 }

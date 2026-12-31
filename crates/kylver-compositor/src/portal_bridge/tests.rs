@@ -391,3 +391,28 @@ fn portal_session_monitor_emits_lifecycle_and_lock_transitions_and_tracks_respon
     fx.pump();
     assert_eq!(fx.state.portal_bridge.monitor_count(), 0);
 }
+
+#[test]
+fn portal_logout_inhibitor_removal_clears_cached_active_portal_flags() {
+    let mut fx = BridgeFixture::new("portal-bridge-logout-clear");
+    let mgr = fx.manager();
+    let logout = mgr.create_inhibit_handle(
+        "steam".to_owned(),
+        "updating".to_owned(),
+        InhibitFlag::Logout as u32,
+        &fx.qh,
+        (),
+    );
+    fx.pump();
+    assert_eq!(
+        fx.state.idle_tracker.active_portal_flags,
+        InhibitFlag::Logout as u32
+    );
+    assert!(!fx.state.idle_tracker.is_inhibited());
+
+    logout.destroy();
+    fx.pump();
+    assert_eq!(fx.state.idle_tracker.portal_inhibitor_count(), 0);
+    assert_eq!(fx.state.idle_tracker.active_portal_flags, 0);
+    assert!(fx.state.idle_tracker.active_portal_labels.is_empty());
+}
