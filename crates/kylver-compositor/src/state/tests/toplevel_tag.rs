@@ -3,7 +3,7 @@
 use std::{fs::File, os::fd::AsFd as _, os::unix::net::UnixStream, path::PathBuf, sync::Arc};
 
 use kylver_core::{
-    Action, Rect, Size, WindowId,
+    Action, Rect, ResizeEdges, Size, WindowId,
     rules::{InitialPlacement, PlacementSource},
 };
 use kylver_protocol::ipc::WindowSummary;
@@ -768,4 +768,128 @@ fn multiple_windows_can_share_tag_independently() {
     let cleared_count = after.iter().filter(|s| s.tag.is_none()).count();
     assert_eq!(tagged_count, 1);
     assert_eq!(cleared_count, 1);
+}
+
+#[test]
+fn begin_resize_detaching_sole_tiled_window_records_user_override() {
+    let (mut display, mut state) = test_state("tag-resize-detach", Size::new(1600, 900));
+    state.set_rules_store(WindowRuleStore::in_memory(vec![make_placement_rule(
+        "tiled.toml",
+        0,
+        WindowRuleMatch {
+            tag: Some(MatchPattern::Exact("tiled".to_owned())),
+            ..WindowRuleMatch::default()
+        },
+        false,
+        false,
+        None,
+    )]));
+    let (_srv, conn, mut eq, mut client) =
+        connect_client(&mut display, &mut state, ClientState::default());
+    let qh = eq.handle();
+    let tag_mgr = client.tag_mgr.clone().expect("tag manager");
+
+    let (wl_surface, _xdg_surface, toplevel) = make_toplevel(&client, &qh);
+    wl_surface.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let win_id = single_window_id(&state);
+    let _buf = attach_shm_buffer(&client, &qh, &wl_surface, 640, 480);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let rect = state.core.window(win_id).expect("window").desired_pose.rect;
+    state.dispatch(Action::BeginResize {
+        window: win_id,
+        pointer: (rect.x + rect.width, rect.y + rect.height),
+        edges: Some(ResizeEdges::BOTTOM_RIGHT),
+    });
+    state.dispatch(Action::EndGrab);
+    assert!(state.core.window(win_id).expect("floated").floating);
+    assert_eq!(
+        state.window_placement_source(win_id),
+        PlacementSource::UserOverride
+    );
+
+    tag_mgr.set_toplevel_tag(&toplevel, "tiled".to_owned());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(
+        state.core.window(win_id).expect("stays floating").floating,
+        "tag rule must not clobber window floated by BeginResize"
+    );
+}
+
+#[test]
+fn noop_grab_and_toggle_while_fullscreen_or_stashed_do_not_stamp_user_override() {
+    let (mut display, mut state) = test_state("tag-noop-override", Size::new(1600, 900));
+    state.set_rules_store(WindowRuleStore::in_memory(vec![make_placement_rule(
+        "pip.toml",
+        0,
+        WindowRuleMatch {
+            tag: Some(MatchPattern::Exact("pip".to_owned())),
+            ..WindowRuleMatch::default()
+        },
+        true,
+        true,
+        Some([420, 260]),
+    )]));
+    let (_srv, conn, mut eq, mut client) =
+        connect_client(&mut display, &mut state, ClientState::default());
+    let qh = eq.handle();
+    let tag_mgr = client.tag_mgr.clone().expect("tag manager");
+
+    let (wl_surface, _xdg_surface, toplevel) = make_toplevel(&client, &qh);
+    tag_mgr.set_toplevel_tag(&toplevel, "pip".to_owned());
+    wl_surface.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let win_id = single_window_id(&state);
+    let _buf = attach_shm_buffer(&client, &qh, &wl_surface, 420, 260);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert_eq!(
+        state.window_placement_source(win_id),
+        PlacementSource::TagRule
+    );
+
+    state.dispatch(Action::SetFullscreen {
+        id: win_id,
+        fullscreen: true,
+    });
+    state.dispatch(Action::BeginMove {
+        window: win_id,
+        pointer: (200.0, 200.0),
+    });
+    state.dispatch(Action::BeginResize {
+        window: win_id,
+        pointer: (400.0, 400.0),
+        edges: Some(ResizeEdges::BOTTOM_RIGHT),
+    });
+    assert_eq!(
+        state.window_placement_source(win_id),
+        PlacementSource::TagRule
+    );
+    state.dispatch(Action::SetFullscreen {
+        id: win_id,
+        fullscreen: false,
+    });
+
+    state.dispatch(Action::StashWindow(win_id));
+    state.dispatch(Action::ToggleFloating { id: win_id });
+    state.dispatch(Action::BeginMove {
+        window: win_id,
+        pointer: (200.0, 200.0),
+    });
+    assert_eq!(
+        state.window_placement_source(win_id),
+        PlacementSource::TagRule
+    );
+    let ws = state.core.window(win_id).expect("stashed").workspace;
+    state.dispatch(Action::UnstashWindow {
+        id: win_id,
+        target_workspace: ws,
+    });
+
+    tag_mgr.set_toplevel_tag(&toplevel, String::new());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(
+        !state.core.window(win_id).expect("unstashed").floating,
+        "clearing tag after unstash must still re-evaluate placement"
+    );
 }

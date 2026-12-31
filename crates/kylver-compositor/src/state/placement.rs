@@ -221,14 +221,14 @@ impl KylverState {
     }
 
     #[must_use]
-    pub(crate) fn window_placement_source(&self, id: WindowId) -> PlacementSource {
+    pub fn window_placement_source(&self, id: WindowId) -> PlacementSource {
         self.window_placement_sources
             .get(&id)
             .copied()
             .unwrap_or_default()
     }
 
-    pub(crate) fn record_window_placement(
+    pub fn record_window_placement(
         &mut self,
         id: WindowId,
         source: PlacementSource,
