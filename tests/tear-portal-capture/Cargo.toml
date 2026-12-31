@@ -14,6 +14,7 @@ kylver-portal = { path = "../../crates/kylver-portal" }
 kylver-protocol = { path = "../../crates/kylver-protocol", features = ["client", "server"] }
 kylver-tokens = { path = "../../crates/kylver-tokens" }
 pipewire = "0.9"
+reis = { version = "0.7", features = ["tokio"] }
 rustix = { version = "1.1", default-features = false, features = ["fs", "net", "process"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
