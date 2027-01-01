@@ -85,6 +85,7 @@ fn canonical_relative(raw: &str) -> bool {
 }
 
 struct Manifest<'a> {
+    kind_label: &'a str,
     label: &'a str,
     errors: &'a mut Vec<String>,
     entry: Option<Result<&'a str, ()>>,
@@ -97,8 +98,9 @@ impl<'a> Manifest<'a> {
         if canonical_relative(raw) {
             return Some(raw.to_owned());
         }
+        let kind_label = self.kind_label;
         let label = self.label;
-        self.errors.push(format!("{label}: sync manifest `{field}` path `{raw}` must be a canonical relative path inside the plugin directory"));
+        self.errors.push(format!("{label}: {kind_label} manifest `{field}` path `{raw}` must be a canonical relative path inside the plugin directory"));
         None
     }
 
@@ -215,12 +217,14 @@ impl<'a> Manifest<'a> {
 }
 
 pub(super) fn parse_plugin_manifest_assets(
+    kind_label: &str,
     label: &str,
     manifest_content: &str,
     default_entry: &str,
     errors: &mut Vec<String>,
 ) -> SyncManifestAssets {
     let mut manifest = Manifest {
+        kind_label,
         label,
         errors,
         entry: None,

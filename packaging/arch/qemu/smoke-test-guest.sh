@@ -250,6 +250,30 @@ check_plugin_dir "extensions" /usr/share/kylver/extensions "${MIN_EXTENSIONS}"
 check_plugin_dir "search providers" /usr/share/kylver/search_providers "${MIN_SEARCH_PROVIDERS}"
 check_plugin_dir "sync targets" /usr/share/kylver/sync "${MIN_SYNC_TARGETS}"
 
+check_asset_pack_dir() {
+  local label="$1"
+  local dir="$2"
+  local count=0
+  if [[ -d "${dir}" ]]; then
+    shopt -s nullglob
+    local manifest
+    for manifest in "${dir}"/*/manifest.toml; do
+      if [[ -f "${manifest}" ]]; then
+        count=$((count + 1))
+      fi
+    done
+    shopt -u nullglob
+  fi
+  if [[ "${count}" -ge 1 ]]; then
+    pass "bundled ${label} verified: ${count}"
+  else
+    fail "expected at least 1 bundled ${label} pack under ${dir}, found ${count}"
+  fi
+}
+
+check_asset_pack_dir "decorations" /usr/share/kylver/decorations
+check_asset_pack_dir "layouts" /usr/share/kylver/layouts
+
 # 4. Systemd user unit syntax verification
 if command -v systemd-analyze >/dev/null 2>&1; then
   analyze_args=()
@@ -280,6 +304,12 @@ if /usr/bin/kylverctl --help >/dev/null 2>&1; then
   pass "kylverctl --help exited 0"
 else
   fail "kylverctl --help failed"
+fi
+
+if /usr/bin/kylver-plugin-preview --help >/dev/null 2>&1; then
+  pass "kylver-plugin-preview --help exited 0"
+else
+  fail "kylver-plugin-preview --help failed"
 fi
 
 lm_tmp="$(mktemp -d)"

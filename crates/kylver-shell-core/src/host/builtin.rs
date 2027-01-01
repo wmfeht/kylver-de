@@ -61,6 +61,9 @@ impl<T: HostTransport> HostRuntime<T> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     sync_shell_config_to_extensions(&mut mgr, &cfg);
                 }
+                if let Some(ref on_reload) = self.on_reload {
+                    on_reload();
+                }
                 self.apply_service_snapshot(Arc::new(self.hub.snapshot()));
                 self.refresh_visible_panels();
                 Ok(serde_json::json!({ "reloaded": true }))

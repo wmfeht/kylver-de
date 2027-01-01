@@ -174,7 +174,7 @@ pub fn resolve_settings_binary_with_home(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(Path::new);
-    crate::shell_protocol::resolve_companion_binary_with(
+    kylver_tokens::resolve_companion_binary_with(
         SETTINGS_BIN_NAME,
         env_bin,
         current_exe,

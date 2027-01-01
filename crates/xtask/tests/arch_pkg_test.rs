@@ -384,6 +384,58 @@ fn canonical_pkgbuild_srcinfo_and_install_scriptlet_have_exact_parity_and_valid_
 }
 
 fn assert_install_notices(install_path: &Path) {
+    let stub_dir = TempDir::new().expect("tempdir for stub systemctl");
+    let stub_bin = stub_dir.path().join("systemctl");
+    let stub_log = stub_dir.path().join("systemctl.log");
+    let etc_user = stub_dir.path().join("etc-systemd-user");
+    let usr_user = stub_dir.path().join("usr-lib-systemd-user");
+    let removable_wants = etc_user.join("kylver-session.target.wants");
+    let preserved_wants = etc_user.join("graphical-session.target.wants");
+    let unrelated_empty_wants = etc_user.join("unrelated.target.wants");
+    let wrong_target_wants = etc_user.join("wrong-target.target.wants");
+    fs::create_dir_all(&removable_wants).expect("mkdir removable wants");
+    fs::create_dir_all(&preserved_wants).expect("mkdir preserved wants");
+    fs::create_dir_all(&unrelated_empty_wants).expect("mkdir unrelated empty wants");
+    fs::create_dir_all(&wrong_target_wants).expect("mkdir wrong target wants");
+    fs::create_dir_all(&usr_user).expect("mkdir usr user units");
+    fs::write(usr_user.join("kylver.service"), "[Unit]\n").expect("write unit");
+    fs::write(usr_user.join("kylver-shell.service"), "[Unit]\n").expect("write shell unit");
+    fs::write(usr_user.join("other.service"), "[Unit]\n").expect("write other unit");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        fs::write(
+            &stub_bin,
+            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"$SYSTEMCTL_LOG\"\n",
+        )
+        .expect("write stub systemctl");
+        fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod stub systemctl");
+        symlink(
+            usr_user.join("kylver.service"),
+            removable_wants.join("kylver.service"),
+        )
+        .expect("link removable kylver.service");
+        symlink(
+            usr_user.join("kylver-shell.service"),
+            preserved_wants.join("kylver-shell.service"),
+        )
+        .expect("link removable kylver-shell.service");
+        symlink(
+            etc_user.join("custom-kylver.service"),
+            preserved_wants.join("kylver.service"),
+        )
+        .expect("link local override");
+        symlink(
+            usr_user.join("other.service"),
+            wrong_target_wants.join("kylver.service"),
+        )
+        .expect("link mismatched unit under usr_user");
+        symlink("/dev/null", etc_user.join("masked.service")).expect("mask link");
+    }
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let stubbed_path = format!("{}:{base_path}", stub_dir.path().display());
     let scriptlet_check = Command::new("bash")
         .arg("-c")
         .arg(
@@ -395,6 +447,10 @@ fn assert_install_notices(install_path: &Path) {
         )
         .arg("--")
         .arg(install_path)
+        .env("PATH", stubbed_path)
+        .env("SYSTEMCTL_LOG", &stub_log)
+        .env("KYLVER_ETC_SYSTEMD_USER_DIR", &etc_user)
+        .env("KYLVER_USR_SYSTEMD_USER_DIR", &usr_user)
         .output()
         .expect("run kylver-de.install scriptlet functions");
     assert!(
@@ -402,6 +458,44 @@ fn assert_install_notices(install_path: &Path) {
         "kylver-de.install execution failed: {}",
         String::from_utf8_lossy(&scriptlet_check.stderr)
     );
+    let logged = fs::read_to_string(&stub_log).unwrap_or_default();
+    assert!(
+        !logged.contains("--global disable"),
+        "pre_remove must not call systemctl --global disable (got: {logged})"
+    );
+    assert!(
+        !removable_wants.exists(),
+        "empty .wants dir must be removed after unlinking /usr/lib/systemd/user symlinks"
+    );
+    assert!(
+        !preserved_wants.join("kylver-shell.service").exists(),
+        "/usr/lib/systemd/user symlink must be removed"
+    );
+    assert!(
+        fs::symlink_metadata(preserved_wants.join("kylver.service")).is_ok(),
+        "local override symlink outside /usr/lib/systemd/user must be preserved"
+    );
+    assert!(
+        preserved_wants.exists(),
+        "non-empty .wants dir must be preserved"
+    );
+    assert!(
+        unrelated_empty_wants.exists(),
+        "unrelated empty .wants dir must be preserved"
+    );
+    assert!(
+        fs::symlink_metadata(wrong_target_wants.join("kylver.service")).is_ok(),
+        "symlink pointing to a different unit under unit_prefix must be preserved"
+    );
+    assert!(
+        wrong_target_wants.exists(),
+        ".wants dir with no removed Kylver symlinks must be preserved"
+    );
+    assert!(
+        fs::symlink_metadata(etc_user.join("masked.service")).is_ok(),
+        "/dev/null mask must be preserved"
+    );
+
     let notice = String::from_utf8(scriptlet_check.stdout).expect("utf8 notice");
     for expected_snippet in [
         "kylver --session",
@@ -411,7 +505,7 @@ fn assert_install_notices(install_path: &Path) {
         "greetd-tuigreet",
         "omarchy-system-login",
         "/var/lib/kylver-installer/",
-        "seat,video,input",
+        "seat,video,input,render",
         "i2c",
         "seatd.service",
         "systemctl --user daemon-reload",

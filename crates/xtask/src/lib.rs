@@ -15,8 +15,8 @@ pub use crate::arch::{
     sha256_bytes, sha256_file, validate_arch_pkgver, validate_arch_repo_name,
 };
 pub use crate::components::{
-    ASSET_COMPONENT_DIRS, ASSET_RELOAD_COMMANDS, BuildProfile, Component, ComponentSpec,
-    StatusPaths, normalize_components, packages_for_components, render_status,
+    ASSET_RELOAD_COMMANDS, BuildProfile, Component, ComponentSpec, StatusPaths,
+    normalize_components, packages_for_components, render_status,
 };
 pub use crate::verify::{
     ARCH_PAM_BACKUP_PATH, ARCH_PKGNAME, REQUIRED_ARCH_DEPENDS, VerifyArchPkgArgs,
@@ -37,7 +37,7 @@ use kylver_tokens::{
 use crate::fs_ops::{
     MANAGED_MARKER, MODE_DATA_FILE, ManagedRemoveOutcome, ManagedWriteOutcome,
     atomic_install_binary, atomic_sync_dir, atomic_write_file, install_managed_file, join_destdir,
-    path_exists_or_symlink, remove_managed_file,
+    path_exists_or_symlink, remove_file_if_present, remove_managed_file,
 };
 use crate::render::{
     UnitRenderParams, render_dbus_service, render_managed_config_file, render_settings_desktop,
@@ -45,7 +45,8 @@ use crate::render::{
 };
 use crate::runner::{
     BuildRunner, CargoBuildRunner, CommandOutcome, ControlRunner, ProcessControlRunner,
-    ProcessSystemctlRunner, SystemctlRunner,
+    ProcessSystemctlRunner, RECORDER_REQUIRE_LIBAV_ENV, SystemctlRunner,
+    resolve_recorder_require_libav,
 };
 
 pub const BINARIES: &[&str] = &[
@@ -252,6 +253,14 @@ impl EnvPaths {
         self.system_prefix
             .as_deref()
             .unwrap_or_else(|| Path::new("/usr"))
+    }
+
+    #[must_use]
+    pub fn system_prefixes(&self) -> Vec<&Path> {
+        if let Some(prefix) = self.system_prefix.as_deref() {
+            return vec![prefix];
+        }
+        vec![Path::new("/usr"), Path::new("/usr/local")]
     }
 
     #[must_use]
@@ -608,16 +617,22 @@ fn run_component_install(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'
         env_paths: ctx.env_paths,
     };
     if resolved.args.dry_run {
-        return components::install_selected_dry_run(&plan, ctx.stdout);
+        return components::install_selected_dry_run(&plan, ctx.stdout, ctx.stderr);
     }
     components::install_selected(&plan, ctx)
 }
 
 fn install_full_dry_run(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Result<()> {
     if !resolved.args.skip_build {
+        let explicit_libav = env::var(RECORDER_REQUIRE_LIBAV_ENV).ok();
+        let env_prefix = match resolve_recorder_require_libav(BINARIES, explicit_libav.as_deref())?
+        {
+            Some(val) => format!("{RECORDER_REQUIRE_LIBAV_ENV}={val} "),
+            None => String::new(),
+        };
         writeln!(
             ctx.stdout,
-            "[dry-run] Would run: {} -p {} (in {})",
+            "[dry-run] Would run: {env_prefix}{} -p {} (in {})",
             resolved.profile.cargo_command_label(),
             BINARIES.join(" -p "),
             resolved.repo_root.display()
@@ -628,11 +643,7 @@ fn install_full_dry_run(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_
     dry_run::services(&resolved.repo_root, &resolved.layout, ctx.stdout)?;
     if resolved.layout.is_local {
         dry_run::local_services(resolved.args.enable_systemd, ctx.env_paths, ctx.stdout)?;
-        warn_if_shadowing_system_install(
-            &resolved.layout,
-            ctx.env_paths.system_prefix(),
-            ctx.stderr,
-        )?;
+        warn_if_shadowing_system_install(&resolved.layout, ctx.env_paths, ctx.stderr)?;
     }
     dry_run::complete(ctx.stdout)
 }
@@ -666,11 +677,7 @@ fn install_full(resolved: &ResolvedInstall<'_>, ctx: &mut TaskContext<'_>) -> Re
     install_pam_policy(&resolved.repo_root, &resolved.layout, ctx)?;
     if resolved.layout.is_local {
         configure_local_services(resolved.args.enable_systemd, ctx)?;
-        warn_if_shadowing_system_install(
-            &resolved.layout,
-            ctx.env_paths.system_prefix(),
-            ctx.stderr,
-        )?;
+        warn_if_shadowing_system_install(&resolved.layout, ctx.env_paths, ctx.stderr)?;
     }
 
     writeln!(ctx.stdout, "Kylver installation complete.")?;
@@ -682,24 +689,43 @@ pub(crate) fn system_install_exists(system_prefix: &Path) -> bool {
         .iter()
         .any(|bin| path_exists_or_symlink(&system_prefix.join("bin").join(bin)))
         || path_exists_or_symlink(&system_prefix.join("share/kylver"))
+        || path_exists_or_symlink(&system_prefix.join("share/wayland-sessions/kylver.desktop"))
 }
 
-fn warn_if_shadowing_system_install(
+pub(crate) fn warn_if_shadowing_system_install(
     layout: &InstallLayout,
-    system_prefix: &Path,
+    env_paths: &EnvPaths,
     stderr: &mut dyn Write,
 ) -> Result<()> {
-    if !layout.is_local || !system_install_exists(system_prefix) {
+    if !layout.is_local {
         return Ok(());
     }
-    writeln!(
-        stderr,
-        "warning: existing system installation detected under {}; local overrides in {}, {}, and {} will shadow future system package upgrades. Inspect with `mise run install-local -- --status` or remove them with `mise run uninstall-local`.",
-        system_prefix.display(),
-        layout.install_bin_dir.display(),
-        layout.install_kylver_data_dir.display(),
-        layout.systemd_user_dir.display(),
-    )?;
+    let prefixes: Vec<&Path> = env_paths
+        .system_prefixes()
+        .into_iter()
+        .filter(|prefix| system_install_exists(prefix))
+        .collect();
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    for system_prefix in prefixes {
+        writeln!(
+            stderr,
+            "warning: existing system installation detected under {}; local overrides in {}, {}, and {} will shadow future system package upgrades. Inspect with `mise run install-local -- --status` or remove them with `mise run uninstall-local`.",
+            system_prefix.display(),
+            layout.install_bin_dir.display(),
+            layout.install_kylver_data_dir.display(),
+            layout.systemd_user_dir.display(),
+        )?;
+        let wayland_session = system_prefix.join("share/wayland-sessions/kylver.desktop");
+        if layout.wayland_sessions_dir.is_none() && path_exists_or_symlink(&wayland_session) {
+            writeln!(
+                stderr,
+                "warning: {} exists and launches the system compositor on display-manager login; local overrides do not replace system wayland-sessions entries.",
+                wayland_session.display(),
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -1234,14 +1260,25 @@ struct ResolvedUninstall<'a> {
     kylver_config_dir: PathBuf,
 }
 
+fn detect_live_session_reason(ctx: &mut TaskContext<'_>) -> Result<Option<&'static str>> {
+    if ctx.env_paths.is_live_kylver_session() {
+        return Ok(Some("an active Kylver session environment was detected"));
+    }
+    let active = ctx.systemctl.run_user(&["is-active", "kylver.service"])?;
+    Ok((active.success && active.stdout.trim() == "active")
+        .then_some("`kylver.service` is currently active"))
+}
+
 fn uninstall_full_dry_run(
     resolved: &ResolvedUninstall<'_>,
     ctx: &mut TaskContext<'_>,
 ) -> Result<()> {
-    if ctx.env_paths.is_live_kylver_session() && !resolved.args.stop_live_session {
+    if !resolved.args.stop_live_session
+        && let Some(reason) = detect_live_session_reason(ctx)?
+    {
         writeln!(
             ctx.stderr,
-            "warning: active Kylver session detected; full `uninstall --local` refuses without `--stop-live-session`. Log out first or use `--only <component>`."
+            "warning: {reason}; full `uninstall --local` refuses without `--stop-live-session`. Log out first or use `--only <component>`."
         )?;
     }
     let out = &mut *ctx.stdout;
@@ -1268,14 +1305,7 @@ fn ensure_safe_uninstall(stop_live_session: bool, ctx: &mut TaskContext<'_>) -> 
     if stop_live_session {
         return Ok(());
     }
-    let live_reason = if ctx.env_paths.is_live_kylver_session() {
-        Some("an active Kylver session environment was detected")
-    } else {
-        let active = ctx.systemctl.run_user(&["is-active", "kylver.service"])?;
-        (active.success && active.stdout.trim() == "active")
-            .then_some("`kylver.service` is currently active")
-    };
-    if let Some(reason) = live_reason {
+    if let Some(reason) = detect_live_session_reason(ctx)? {
         bail!(
             "refusing to run full `uninstall --local` while {reason} because stopping `kylver.service` would terminate the live desktop session. Log out and run `mise run uninstall-local` from a TTY or another session, remove individual overrides with `--only <component>`, or pass `--stop-live-session` to terminate the live session anyway."
         );
@@ -1303,11 +1333,16 @@ fn uninstall_full(resolved: &ResolvedUninstall<'_>, ctx: &mut TaskContext<'_>) -
         )?;
     }
 
-    if system_install_exists(ctx.env_paths.system_prefix()) {
+    for prefix in ctx
+        .env_paths
+        .system_prefixes()
+        .into_iter()
+        .filter(|prefix| system_install_exists(prefix))
+    {
         writeln!(
             ctx.stdout,
             "System installation under {} remains intact and will be used on next login.",
-            ctx.env_paths.system_prefix().display()
+            prefix.display()
         )?;
     }
 
@@ -1347,9 +1382,8 @@ fn stop_and_disable_units(ctx: &mut TaskContext<'_>) -> Result<()> {
 fn remove_binaries(bin_dir: &Path, ctx: &mut TaskContext<'_>) -> Result<()> {
     for bin in BINARIES {
         let path = bin_dir.join(bin);
-        if path_exists_or_symlink(&path) {
-            writeln!(ctx.stdout, "Removing binary {}", path.display())?;
-            fs::remove_file(&path).with_context(|| format!("remove binary {}", path.display()))?;
+        if remove_file_if_present(&path)? {
+            writeln!(ctx.stdout, "Removed binary {}", path.display())?;
         }
     }
     Ok(())

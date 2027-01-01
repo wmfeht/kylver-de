@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: MIT
+
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "prctl(PR_SET_PDEATHSIG) and getppid are direct async-signal-safe Linux libc syscalls"
+)]
+fn apply_parent_death_signal(parent_pid: i32) -> std::io::Result<()> {
+    // SAFETY: `PR_SET_PDEATHSIG` takes an integer signal number with no pointers.
+    let prctl_res = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) };
+    if prctl_res != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `getppid` is an async-signal-safe syscall with no preconditions.
+    let current_ppid = unsafe { libc::getppid() };
+    // Guard against the parent exiting in the race window between fork and prctl.
+    if parent_pid > 0 && current_ppid != parent_pid {
+        return Err(std::io::Error::from_raw_os_error(libc::EPIPE));
+    }
+    Ok(())
+}
+
+// PR_SET_PDEATHSIG fires on parent-thread exit (avoid spawn_blocking/short-lived threads)
+// and is cleared across setuid/setgid execve (e.g., polkit-agent-helper-1).
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "CommandExt::pre_exec is unsafe because it runs after fork; apply_parent_death_signal is async-signal-safe"
+)]
+pub(crate) fn configure_parent_death_signal(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    let parent_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: `apply_parent_death_signal` allocates nothing, takes no locks, and invokes only
+    // async-signal-safe libc syscalls (`prctl` and `getppid`).
+    unsafe {
+        cmd.pre_exec(move || apply_parent_death_signal(parent_pid));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn configure_parent_death_signal(_cmd: &mut std::process::Command) {}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::{apply_parent_death_signal, configure_parent_death_signal};
+
+    #[test]
+    fn helper_receives_sigterm_when_parent_process_exits() {
+        if let Ok(marker_path) = std::env::var("KYLVER_PDEATHSIG_TEST_MARKER") {
+            let mut helper = Command::new("sh");
+            helper.args([
+                "-c",
+                "trap 'printf terminated > \"$1\"; exit 0' TERM; while :; do sleep 0.05; done",
+                "--",
+                &marker_path,
+            ]);
+            configure_parent_death_signal(&mut helper);
+            let child = helper.spawn().expect("spawn helper");
+            std::mem::forget(child);
+            std::thread::sleep(Duration::from_millis(120));
+            return;
+        }
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let marker = tmp.path().join("marker");
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "parent_death::tests::helper_receives_sigterm_when_parent_process_exits",
+                "--nocapture",
+            ])
+            .env("KYLVER_PDEATHSIG_TEST_MARKER", &marker)
+            .status()
+            .expect("spawn test parent subprocess");
+        assert!(status.success(), "test parent subprocess failed: {status}");
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            fs::read_to_string(&marker).expect("marker written on SIGTERM"),
+            "terminated"
+        );
+    }
+
+    #[test]
+    fn mismatched_parent_pid_returns_epipe() {
+        if std::env::var_os("KYLVER_PDEATHSIG_MISMATCH_CHILD").is_some() {
+            let own_pid = i32::try_from(std::process::id()).expect("pid fits in i32");
+            let err = apply_parent_death_signal(own_pid).expect_err("expected EPIPE");
+            assert_eq!(err.raw_os_error(), Some(libc::EPIPE));
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let status = Command::new(exe)
+            .args([
+                "--exact",
+                "parent_death::tests::mismatched_parent_pid_returns_epipe",
+                "--nocapture",
+            ])
+            .env("KYLVER_PDEATHSIG_MISMATCH_CHILD", "1")
+            .status()
+            .expect("spawn mismatch child");
+        assert!(status.success(), "mismatch child failed: {status}");
+    }
+}

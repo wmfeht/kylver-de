@@ -76,6 +76,7 @@ impl DdcutilTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::parent_death::configure_parent_death_signal(cmd.as_std_mut());
 
         let child = match cmd.spawn() {
             Ok(child) => child,

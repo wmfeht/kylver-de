@@ -1083,6 +1083,66 @@ test_signed_manifest_and_upgrade() {
   assert_file_missing "--uninstall removes install-source.toml state" "${box}/state/install-source.toml"
 }
 
+test_resolve_kylverctl_and_implicit_root_autologin() {
+  local box out rc
+  box="$(new_sandbox resolve-kylverctl)"
+
+  # Source install.sh helper functions in a clean subshell without executing main.
+  set +e
+  out="$(
+    bash -c '
+      set -euo pipefail
+      source "$1"
+      ROOT_PREFIX=""
+      SKIP_SUDO=0
+      PATH="$2"
+      resolve_kylverctl
+    ' -- "${REPO_ROOT}/install.sh" "${box}/bin" 2>&1
+  )"; rc=$?
+  set -e
+  if [[ -x /usr/bin/kylverctl ]]; then
+    assert_eq "resolve_kylverctl prefers /usr/bin/kylverctl when ROOT_PREFIX is empty" "/usr/bin/kylverctl" "${out}"
+  else
+    assert_eq "resolve_kylverctl refuses PATH fallback without KYLVER_SKIP_SUDO=1" "1" "${rc}"
+  fi
+
+  set +e
+  out="$(
+    bash -c '
+      set -euo pipefail
+      source "$1"
+      ROOT_PREFIX=""
+      SKIP_SUDO=1
+      PATH="$2"
+      resolve_kylverctl
+    ' -- "${REPO_ROOT}/install.sh" "${box}/bin" 2>&1
+  )"; rc=$?
+  set -e
+  assert_eq "resolve_kylverctl allows fallback under SKIP_SUDO=1" "0" "${rc}"
+
+  set +e
+  out="$(
+    bash -c '
+      set -euo pipefail
+      source "$1"
+      LOGIN_MANAGER="greetd"
+      TARGET="arch"
+      EFFECTIVE_SESSION_MODE="autologin"
+      TARGET_USER="root"
+      TARGET_USER_EXPLICIT=0
+      SKIP_SUDO=1
+      ROOT_PREFIX="$2"
+      STATE_DIR="$2/state"
+      USER_HOME="$2/home"
+      PATH="$2/bin:$PATH"
+      apply_login_manager_mode
+    ' -- "${REPO_ROOT}/install.sh" "${box}" 2>&1
+  )"; rc=$?
+  set -e
+  assert_eq "implicit root autologin fails closed" "1" "${rc}"
+  assert_contains "implicit root autologin mentions KYLVER_TARGET_USER" "${out}" "KYLVER_TARGET_USER"
+}
+
 main() {
   test_syntax_and_lint
   test_cli_validation
@@ -1099,6 +1159,7 @@ main() {
   test_curl_pipe_mode
   test_signed_manifest_and_upgrade
   test_uninstall_without_kylverctl_preserves_backups
+  test_resolve_kylverctl_and_implicit_root_autologin
 
   printf '\nSummary: %d passed, %d failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
   [[ "${FAIL_COUNT}" -eq 0 ]]

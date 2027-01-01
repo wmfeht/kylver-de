@@ -657,3 +657,241 @@ fn backup_manifest_rejects_unsafe_paths_and_keeps_dir_on_missing_backup() {
     assert_eq!(report.warnings.len(), 1);
     assert!(store.backup_dir().exists());
 }
+
+#[test]
+fn setup_preserves_existing_mode_and_records_owner_while_supporting_legacy_manifests() {
+    use std::os::unix::fs::MetadataExt;
+
+    let sb = Sandbox::new();
+    sb.write("/etc/os-release", "ID=arch\n", 0o644);
+    sb.link_dm("greetd.service");
+    let greetd_path = sb.write("/etc/greetd/config.toml", "[terminal]\nvt = 1\n", 0o640);
+    let orig_meta = fs::metadata(&greetd_path).expect("stat orig greetd");
+
+    let (code, _, err) = sb.run(
+        &parse_lm(&["setup", "--mode", "autologin", "--user", "tester"]),
+        Some("tester"),
+        false,
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{err}");
+    assert_eq!(file_mode(&greetd_path), 0o640);
+
+    let store = BackupStore::greetd(sb.root.clone(), sb.state_dir.clone());
+    let manifest = fs::read_to_string(store.manifest_path()).expect("read manifest");
+    let cols: Vec<&str> = manifest.trim().split('\t').collect();
+    assert_eq!(cols.len(), 6, "expected 6-column manifest: {manifest}");
+    assert_eq!(cols[3], orig_meta.uid().to_string());
+    assert_eq!(cols[4], orig_meta.gid().to_string());
+    assert_eq!(cols[5], "0640");
+
+    let (code, _, err) = sb.run(&parse_lm(&["restore"]), Some("tester"), false);
+    assert_eq!(code, ExitCode::SUCCESS, "{err}");
+    assert_eq!(file_mode(&greetd_path), 0o640);
+
+    // Verify legacy 3-column manifests remain readable and preserve live file mode on re-setup.
+    let sddm_sb = Sandbox::new();
+    sddm_sb.write("/etc/os-release", "ID=omarchy\n", 0o644);
+    sddm_sb.link_dm("sddm.service");
+    let sddm_path = sddm_sb.write(
+        "/etc/sddm.conf.d/autologin.conf",
+        "[Autologin]\nUser=tester\nSession=hyprland\n",
+        0o600,
+    );
+    let sddm_store = BackupStore::sddm(sddm_sb.root.clone(), sddm_sb.state_dir.clone());
+    let backup_file = sddm_store.backup_file_for("/etc/sddm.conf.d/autologin.conf");
+    fs::create_dir_all(backup_file.parent().expect("parent")).expect("mkdir backup files");
+    fs::write(&backup_file, "[Autologin]\nUser=tester\nSession=hyprland\n").expect("write backup");
+    fs::set_permissions(&backup_file, fs::Permissions::from_mode(0o600)).expect("chmod backup");
+    fs::write(
+        sddm_store.manifest_path(),
+        "modified\t/etc/sddm.conf.d/autologin.conf\tfiles/etc/sddm.conf.d/autologin.conf\n",
+    )
+    .expect("write legacy manifest");
+
+    let (code, _, err) = sddm_sb.run(
+        &parse_lm(&["setup", "--mode", "picker"]),
+        Some("tester"),
+        false,
+    );
+    assert_eq!(code, ExitCode::SUCCESS, "{err}");
+    assert_eq!(file_mode(&sddm_path), 0o600);
+    let report = sddm_store.restore(false).expect("restore legacy manifest");
+    assert!(report.warnings.is_empty());
+    assert_eq!(file_mode(&sddm_path), 0o600);
+}
+
+#[test]
+fn backup_and_detect_reject_symlinks_oversized_files_control_chars_and_trailing_slashes() {
+    let sb = Sandbox::new();
+    let store = BackupStore::sddm(sb.root.clone(), sb.state_dir.clone());
+    fs::create_dir_all(store.backup_dir()).expect("mkdir backup");
+
+    let real_target = sb.write("/etc/real.conf", "secret", 0o600);
+    let symlink_manifest = store.manifest_path().to_path_buf();
+    symlink(&real_target, &symlink_manifest).expect("symlink manifest");
+    assert!(store.load_entries().is_err());
+    assert!(!store.has_manifest());
+    fs::remove_file(&symlink_manifest).expect("remove symlink manifest");
+
+    for bad_manifest in [
+        "modified\t/etc/sddm.conf.d/a\rb.conf\tfiles/etc/sddm.conf.d/ab.conf\n",
+        "modified\t/etc/sddm.conf.d/\tfiles/etc/sddm.conf.d/a.conf\n",
+        "modified\t/etc/sddm.conf.d/a.conf\tfiles/etc/sddm.conf.d/\n",
+        "modified\t/etc/sddm.conf.d/a.conf\tfiles/etc/sddm.conf.d/a\rb.conf\n",
+    ] {
+        fs::write(store.manifest_path(), bad_manifest).expect("write bad manifest");
+        assert!(
+            store.load_entries().is_err(),
+            "expected rejection for {bad_manifest:?}"
+        );
+    }
+
+    let huge_path = sb.write(
+        "/etc/sddm.conf.d/huge.conf",
+        &"x".repeat((super::backup::MAX_CONFIG_BYTES + 1) as usize),
+        0o644,
+    );
+    fs::write(store.manifest_path(), "").expect("clear manifest");
+    assert!(
+        store
+            .backup_once(&huge_path, "/etc/sddm.conf.d/huge.conf")
+            .is_err()
+    );
+
+    let conf_dir = sb.root.join("etc/sddm.conf.d");
+    symlink(&real_target, conf_dir.join("link.conf")).expect("symlink dropin");
+    fs::write(
+        conf_dir.join("bad\tname.conf"),
+        "[Autologin]\nUser=tester\n",
+    )
+    .expect("write control char dropin");
+    fs::write(conf_dir.join("good.conf"), "[Autologin]\nUser=tester\n")
+        .expect("write valid dropin");
+    let found = super::detect::find_sddm_autologin_files(&sb.root, &store).expect("scan dropins");
+    let rels: Vec<&str> = found.iter().map(|f| f.rel_path.as_str()).collect();
+    assert_eq!(rels, vec!["/etc/sddm.conf.d/good.conf"]);
+
+    // Missing BackupKind::Created target must not error or be reported as removed.
+    fs::write(
+        store.manifest_path(),
+        "created\t/etc/sddm.conf.d/never-created.conf\t-\n",
+    )
+    .expect("write created manifest");
+    let report = store.restore(false).expect("restore missing created");
+    assert!(report.removed.is_empty());
+    assert!(report.warnings.is_empty());
+}
+
+#[test]
+fn detect_enabled_dm_skips_dev_null_masked_links() {
+    let sb = Sandbox::new();
+    let systemd_dir = sb.root.join("etc/systemd/system");
+    let wants_dir = systemd_dir.join("multi-user.target.wants");
+    fs::create_dir_all(&wants_dir).expect("mkdir wants");
+    symlink("/dev/null", systemd_dir.join("display-manager.service"))
+        .expect("mask display-manager");
+    symlink("/dev/null", wants_dir.join("greetd.service")).expect("mask greetd");
+
+    let env = LoginManagerEnv {
+        root: sb.root.clone(),
+        state_dir: sb.state_dir.clone(),
+        user_home: None,
+        default_user: Some("tester".to_owned()),
+    };
+    let probe = FakeProbe::default();
+    assert_eq!(super::detect::detect_enabled_dm(&env, &probe), None);
+
+    symlink(
+        "/usr/lib/systemd/system/sddm.service",
+        wants_dir.join("sddm.service"),
+    )
+    .expect("enable sddm");
+    assert_eq!(
+        super::detect::detect_enabled_dm(&env, &probe).as_deref(),
+        Some("sddm")
+    );
+}
+
+#[test]
+fn write_attrs_and_restore_preserve_owner_and_mode_for_3_and_5_column_manifests() {
+    use std::os::unix::fs::MetadataExt;
+
+    let sb = Sandbox::new();
+    let target = sb.write("/etc/greetd/config.toml", "live\n", 0o640);
+    let live_meta = fs::metadata(&target).expect("stat live target");
+    let store = BackupStore::greetd(sb.root.clone(), sb.state_dir.clone());
+    let backup_file = store.backup_file_for("/etc/greetd/config.toml");
+    fs::create_dir_all(backup_file.parent().expect("backup parent")).expect("mkdir backup");
+    fs::write(&backup_file, "orig\n").expect("write backup");
+    fs::set_permissions(&backup_file, fs::Permissions::from_mode(0o600)).expect("chmod backup");
+
+    // 5-column manifest: keep manifest owner even when live target exists with different owner,
+    // while taking mode from the live file.
+    fs::write(
+        store.manifest_path(),
+        "modified\t/etc/greetd/config.toml\tfiles/etc/greetd/config.toml\t1234\t5678\n",
+    )
+    .expect("write 5-column manifest");
+    let five_col = store.load_entries().expect("load 5-column manifest");
+    assert_eq!(
+        store
+            .write_attrs_for(&target, &five_col[0])
+            .expect("5-col attrs with live file"),
+        (0o640, Some((1234, 5678)))
+    );
+    let missing_target = sb.root.join("etc/greetd/missing.toml");
+    assert_eq!(
+        store
+            .write_attrs_for(&missing_target, &five_col[0])
+            .expect("5-col attrs without live file"),
+        (0o644, Some((1234, 5678)))
+    );
+
+    // Restore attribute resolution preserves backup owner on legacy 3-column manifests
+    // and manifest owner on 5-column manifests.
+    assert_eq!(
+        super::backup::resolve_restore_attrs(None, None, (42, 43), 0o600),
+        (0o600, Some((42, 43)))
+    );
+    assert_eq!(
+        super::backup::resolve_restore_attrs(Some((1234, 5678)), None, (42, 43), 0o600),
+        (0o600, Some((1234, 5678)))
+    );
+    assert_eq!(
+        super::backup::resolve_restore_attrs(Some((1234, 5678)), Some(0o640), (42, 43), 0o600),
+        (0o640, Some((1234, 5678)))
+    );
+
+    // End-to-end 3-column manifest keeps live mode and owner in write_attrs_for.
+    fs::write(
+        store.manifest_path(),
+        "modified\t/etc/greetd/config.toml\tfiles/etc/greetd/config.toml\n",
+    )
+    .expect("write 3-column manifest");
+    let three_col = store.load_entries().expect("load 3-column manifest");
+    assert_eq!(
+        store
+            .write_attrs_for(&target, &three_col[0])
+            .expect("3-col attrs"),
+        (0o640, Some((live_meta.uid(), live_meta.gid())))
+    );
+
+    // End-to-end 5-column restore (using current uid/gid so unprivileged fchown succeeds)
+    // restores backup content and backup mode.
+    fs::write(
+        store.manifest_path(),
+        format!(
+            "modified\t/etc/greetd/config.toml\tfiles/etc/greetd/config.toml\t{}\t{}\n",
+            live_meta.uid(),
+            live_meta.gid()
+        ),
+    )
+    .expect("write 5-column live-owner manifest");
+    let report = store.restore(false).expect("restore 5-column manifest");
+    assert!(report.warnings.is_empty());
+    assert_eq!(
+        fs::read_to_string(&target).expect("read restored"),
+        "orig\n"
+    );
+    assert_eq!(file_mode(&target), 0o600);
+}

@@ -118,7 +118,7 @@ pub(crate) fn resolve_recorder_binary_with(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(Path::new);
-    crate::shell_protocol::resolve_companion_binary_with(
+    kylver_tokens::resolve_companion_binary_with(
         RECORDER_BIN_NAME,
         env_bin,
         current_exe,

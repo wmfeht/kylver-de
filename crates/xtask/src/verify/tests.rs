@@ -247,6 +247,7 @@ fn parse_sync_manifest_entry_defaults_and_rejects_traversal_and_curdir() {
     let mut errors = Vec::new();
     assert_eq!(
         parse_plugin_manifest_assets(
+            "sync target",
             "manifest.toml",
             "id = \"kylver.kitty\"\nkind = \"sync\"\n",
             "sync.luau",
@@ -258,6 +259,7 @@ fn parse_sync_manifest_entry_defaults_and_rejects_traversal_and_curdir() {
     assert!(errors.is_empty());
     assert_eq!(
         parse_plugin_manifest_assets(
+            "search provider",
             "manifest.toml",
             "id = \"kylver.demo\"\n",
             "init.luau",
@@ -270,6 +272,7 @@ fn parse_sync_manifest_entry_defaults_and_rejects_traversal_and_curdir() {
 
     assert_eq!(
             parse_plugin_manifest_assets(
+                "sync target",
                 "manifest.toml",
                 "id = \"kylver.kitty\"\nentry = \"custom/reducer.luau\" # comment\n[defaults]\nentry = \"ignored\"\n",
                 "sync.luau",
@@ -281,6 +284,7 @@ fn parse_sync_manifest_entry_defaults_and_rejects_traversal_and_curdir() {
 
     assert_eq!(
         parse_plugin_manifest_assets(
+            "search provider",
             "manifest.toml",
             "entry = \"../escape.luau\"\n",
             "sync.luau",
@@ -290,15 +294,17 @@ fn parse_sync_manifest_entry_defaults_and_rejects_traversal_and_curdir() {
         None
     );
     assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("must be a canonical relative path")),
+        errors.iter().any(|e| {
+            e.contains("search provider manifest")
+                && e.contains("must be a canonical relative path")
+        }),
         "expected traversal error, got: {errors:?}"
     );
 
     let mut curdir_errors = Vec::new();
     assert_eq!(
         parse_plugin_manifest_assets(
+            "sync target",
             "manifest.toml",
             "entry = \"./sync.luau\"\n",
             "sync.luau",
@@ -329,7 +335,13 @@ templates = [
 [permissions]
 writes = ["$XDG_CONFIG_HOME/demo/out"]
 "#;
-    let assets = parse_plugin_manifest_assets("manifest.toml", manifest, "sync.luau", &mut errors);
+    let assets = parse_plugin_manifest_assets(
+        "sync target",
+        "manifest.toml",
+        manifest,
+        "sync.luau",
+        &mut errors,
+    );
     assert!(errors.is_empty(), "unexpected errors: {errors:?}");
     assert_eq!(assets.entry.as_deref(), Some("sync.luau"));
     assert_eq!(
@@ -343,8 +355,13 @@ id = "kylver.demo"
 kind = "sync"
 templates = ["./templates/a.tmpl", "../escape.tmpl"]
 "#;
-    let bad_assets =
-        parse_plugin_manifest_assets("manifest.toml", bad_manifest, "sync.luau", &mut bad_errors);
+    let bad_assets = parse_plugin_manifest_assets(
+        "sync target",
+        "manifest.toml",
+        bad_manifest,
+        "sync.luau",
+        &mut bad_errors,
+    );
     assert!(bad_assets.templates.is_empty());
     assert_eq!(
         bad_errors.len(),
