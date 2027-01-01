@@ -1325,6 +1325,21 @@ impl ToplevelDragApp {
             ProbeKind::DataControlCoexistence => probes::probe_data_control_coexistence(),
             ProbeKind::TouchCancelDuringDrag => probes::probe_touch_cancel_during_drag(),
             ProbeKind::MaximizedAndTagRuleRestore => probes::probe_maximized_and_tag_rule_restore(),
+            ProbeKind::OverlappingStartDrag => probes::probe_overlapping_start_drag(),
+            ProbeKind::TouchDragCancelOverAcceptingTarget => {
+                probes::probe_touch_drag_cancel_over_accepting_target()
+            }
+            ProbeKind::TouchOriginDestroyMidDrag => probes::probe_touch_origin_destroy_mid_drag(),
+            ProbeKind::StashedAndFullscreenGuarded => {
+                probes::probe_stashed_and_fullscreen_guarded()
+            }
+            ProbeKind::CrossOutputFocusValid => probes::probe_cross_output_focus_valid(),
+            ProbeKind::MaximizedFloatingPreRectRestore => {
+                probes::probe_maximized_floating_pre_rect_restore()
+            }
+            ProbeKind::HotkeyMidDragExcludesDraggedWindow => {
+                probes::probe_hotkey_mid_drag_excludes_dragged_window()
+            }
         };
     }
 
@@ -1341,10 +1356,24 @@ impl ToplevelDragApp {
         if let Some(e) = self.locker.protocol_error() {
             return Some(Failure::assert("locker-protocol-error", e));
         }
-        if format!("{:?}", self.comp.state.toplevel_drag).contains("has_pending_finalize: true") {
+        if self.comp.state.toplevel_drag.has_pending_finalize() {
             return Some(Failure::assert(
                 "no-dangling-pending-finalize",
                 "toplevel_drag.has_pending_finalize() leaked across step",
+            ));
+        }
+        if self.is_interactive()
+            && let Some(fid) = self.comp.state.core.focused_window()
+            && let Some(fw) = self.comp.state.core.window(fid)
+            && fw.output != self.comp.state.core.focused_output()
+        {
+            return Some(Failure::assert(
+                "focused-window-matches-focused-output",
+                format!(
+                    "focused_window {fid:?} is on {:?}, but focused_output is {:?}",
+                    fw.output,
+                    self.comp.state.core.focused_output()
+                ),
             ));
         }
         let active_win = self.comp.state.toplevel_drag.active_dragged_window_id();

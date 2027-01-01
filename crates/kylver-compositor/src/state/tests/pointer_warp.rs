@@ -1716,6 +1716,9 @@ fn input_region_rounding_csd_shadow_margin_null_buffer_and_scaled_xwayland_warp(
     fix.client
         .data
         .warp(&fix.window.surface, 5.0, 5.0, geo_serial);
+    fix.client
+        .data
+        .warp(&fix.window.surface, 390.0, 290.0, geo_serial);
     fix.pump();
     assert_eq!(
         fix.state.pointer_location, before_shadow,

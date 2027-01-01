@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::Write;
 use std::os::fd::AsFd;
 
 use kylver_compositor::state::ClientState;
@@ -58,6 +57,7 @@ pub struct InhibitClientState {
     pub shm: Option<WlShm>,
     pub wm_base: Option<XdgWmBase>,
     pub seat: Option<WlSeat>,
+    pub seat_global: Option<(u32, u32)>,
     pub keyboard: Option<WlKeyboard>,
     pub inhibit_mgr: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
     pub pending_configure: Option<u32>,
@@ -92,7 +92,10 @@ impl OnEvent<WlRegistry> for InhibitClientState {
             "wl_compositor" => self.compositor = Some(reg.bind(name, version.min(6), qh, ())),
             "wl_shm" => self.shm = Some(reg.bind(name, version.min(1), qh, ())),
             "xdg_wm_base" => self.wm_base = Some(reg.bind(name, version.min(6), qh, ())),
-            "wl_seat" => self.seat = Some(reg.bind(name, version.min(7), qh, ())),
+            "wl_seat" => {
+                self.seat_global = Some((name, version.min(7)));
+                self.seat = Some(reg.bind(name, version.min(7), qh, ()));
+            }
             "zwp_keyboard_shortcuts_inhibit_manager_v1" => {
                 self.inhibit_mgr = Some(reg.bind(name, version.min(1), qh, ()));
             }
@@ -606,12 +609,10 @@ where
     S: wayland_client::Dispatch<WlShmPool, ()> + wayland_client::Dispatch<WlBuffer, ()> + 'static,
 {
     let fd = memfd_create(c"tear-inhibit-shm", MemfdFlags::CLOEXEC).expect("memfd_create");
-    let mut memfd = File::from(fd);
+    let memfd = File::from(fd);
     let stride = width * 4;
     let byte_len = usize::try_from(stride * height).expect("positive byte_len");
-    memfd
-        .write_all(&vec![0xff_u8; byte_len])
-        .expect("write shm buffer");
+    memfd.set_len(byte_len as u64).expect("set_len shm buffer");
     let pool = shm.create_pool(memfd.as_fd(), stride * height, qh, ());
     let buffer = pool.create_buffer(0, width, height, stride, ShmFormat::Argb8888, qh, ());
     (memfd, pool, buffer)

@@ -92,14 +92,7 @@ trait OnWarpEvent<I: Proxy>: Sized {
 impl<I: Proxy, C: wayland_client::Dispatch<I, ()> + OnWarpEvent<I>>
     wayland_client::Dispatch<I, (), C> for WarpDispatch
 {
-    fn event(
-        c: &mut C,
-        p: &I,
-        ev: I::Event,
-        _: &(),
-        _: &Connection,
-        qh: &QueueHandle<C>,
-    ) {
+    fn event(c: &mut C, p: &I, ev: I::Event, _: &(), _: &Connection, qh: &QueueHandle<C>) {
         c.on_event(p, ev, qh);
     }
 }
@@ -129,6 +122,7 @@ pub struct WarpClientData {
     pub entered_outputs: HashMap<ObjectId, HashSet<u32>>,
     pub pending_configures: HashMap<ObjectId, u32>,
     pub entered_surface: Option<ObjectId>,
+    pub destroyed_entered_surface: Option<ObjectId>,
     pub last_enter_serial: Option<u32>,
     pub stale_enter_serial: Option<u32>,
     pub last_button_serial: Option<u32>,
@@ -324,8 +318,12 @@ impl OnWarpEvent<WlPointer> for WarpClientData {
                 self.enters += 1;
             }
             wl_pointer::Event::Leave { surface, .. } => {
+                let destroyed = self.destroyed_entered_surface.take();
                 match self.entered_surface.take() {
                     Some(prev) if prev == surface.id() => {}
+                    Some(prev)
+                        if surface.id().protocol_id() == 0 && destroyed.as_ref() == Some(&prev) => {
+                    }
                     other => {
                         if self.enter_leave_violation.is_none() {
                             self.enter_leave_violation = Some(format!(
@@ -599,8 +597,8 @@ impl WarpClient {
         let sock_path = dir.path().join("warp-sandbox.sock");
         let listener = UnixListener::bind(&sock_path).expect("bind sandbox listener");
         listener.set_nonblocking(true).expect("nb listener");
-        let close_fd = memfd_create(c"tear-warp-secctx-close", MemfdFlags::CLOEXEC)
-            .expect("close memfd");
+        let close_fd =
+            memfd_create(c"tear-warp-secctx-close", MemfdFlags::CLOEXEC).expect("close memfd");
 
         let qh = host.queue.handle();
         let mgr = host
@@ -813,7 +811,12 @@ impl WarpClient {
         (surf, buf)
     }
 
-    pub fn start_dummy_drag(&mut self, comp: &mut IsolatedCompositor, origin: &WlSurface, serial: u32) -> WlDataSource {
+    pub fn start_dummy_drag(
+        &mut self,
+        comp: &mut IsolatedCompositor,
+        origin: &WlSurface,
+        serial: u32,
+    ) -> WlDataSource {
         let qh = self.handle();
         let src = self
             .data

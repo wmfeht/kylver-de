@@ -86,7 +86,10 @@ pub(crate) fn map_win_with_id(
     Ok((handle, win_id))
 }
 
-pub(crate) fn window_root_origin(comp: &IsolatedCompositor, win_id: WindowId) -> Point<f64, Logical> {
+pub(crate) fn window_root_origin(
+    comp: &IsolatedCompositor,
+    win_id: WindowId,
+) -> Point<f64, Logical> {
     let win = comp.state.core.window(win_id).expect("window state");
     let pose = comp
         .state
@@ -182,7 +185,8 @@ impl PointerWarpApp {
         let portal_ic = PortalIcClient::connect(&mut comp);
 
         let (win_a, win_a_id) = map_win_with_id(&mut comp, &mut client_a, WIN_A_BUF, WIN_A_GEO)?;
-        let sub_a = client_a.create_subsurface(&mut comp, &win_a.surface, SUB_A_OFF, Some(SUB_A_SZ));
+        let sub_a =
+            client_a.create_subsurface(&mut comp, &win_a.surface, SUB_A_OFF, Some(SUB_A_SZ));
         let (sibling_a, sibling_a_id) =
             map_win_with_id(&mut comp, &mut client_a, (280, 200), (0, 0, 280, 200))?;
         let (win_b, win_b_id) = map_win_with_id(&mut comp, &mut client_b, WIN_B_BUF, WIN_B_GEO)?;
@@ -211,10 +215,7 @@ impl PointerWarpApp {
         let origin_a = window_root_origin(&comp, win_a_id);
         comp.state
             .apply_pointer_motion((origin_a.x + 25.0, origin_a.y + 25.0).into(), 10);
-        pump_clients(
-            &mut comp,
-            &mut [&mut client_a, &mut client_b, &mut sandbox],
-        );
+        pump_clients(&mut comp, &mut [&mut client_a, &mut client_b, &mut sandbox]);
         let serial = client_a
             .data
             .last_enter_serial
@@ -309,11 +310,7 @@ impl PointerWarpApp {
 
     fn reposition_win_a(&mut self) {
         let out1 = self.comp.state.primary_output().map(|o| o.id);
-        let target_out = if self.edge_a {
-            Some(self._out2)
-        } else {
-            out1
-        };
+        let target_out = if self.edge_a { Some(self._out2) } else { out1 };
         let target_ws = target_out
             .and_then(|oid| self.comp.state.core.output(oid))
             .map_or(1, |o| o.active_workspace);
@@ -357,9 +354,9 @@ impl PointerWarpApp {
                 id: self.win_b_id,
                 rect: Rect::new(rect.x + 160.0, rect.y + 40.0, 360.0, 260.0),
             });
-            self.comp.state.dispatch(Action::FocusWindow {
-                id: self.win_b_id,
-            });
+            self.comp
+                .state
+                .dispatch(Action::FocusWindow { id: self.win_b_id });
         } else {
             if out1.is_some() {
                 self.comp.state.dispatch(Action::RelocateWindowToWorkspace {
@@ -393,6 +390,10 @@ impl PointerWarpApp {
             WarpAction::TogglePopupA => {
                 if let Some(win_a) = self.win_a.as_mut() {
                     if let Some(popup) = win_a.popup.take() {
+                        if self.client_a.data.entered_surface.as_ref() == Some(&popup.surface.id())
+                        {
+                            self.client_a.data.destroyed_entered_surface = Some(popup.surface.id());
+                        }
                         popup.destroy();
                     } else {
                         let popup = self.client_a.attach_popup(
@@ -515,9 +516,11 @@ impl PointerWarpApp {
             }
             WarpAction::ToggleImplicitGrab => {
                 if self.implicit_grab {
-                    self.comp
-                        .state
-                        .apply_pointer_button(BTN_LEFT, ButtonState::Released, self.time_ms);
+                    self.comp.state.apply_pointer_button(
+                        BTN_LEFT,
+                        ButtonState::Released,
+                        self.time_ms,
+                    );
                     self.implicit_grab = false;
                 } else if !self.session_locked
                     && !self.comp.state.core.is_overview_active()
@@ -526,9 +529,11 @@ impl PointerWarpApp {
                     && !self.input_capture_active
                     && self.comp.state.pointer.current_focus().is_some()
                 {
-                    self.comp
-                        .state
-                        .apply_pointer_button(BTN_LEFT, ButtonState::Pressed, self.time_ms);
+                    self.comp.state.apply_pointer_button(
+                        BTN_LEFT,
+                        ButtonState::Pressed,
+                        self.time_ms,
+                    );
                     self.implicit_grab = true;
                 }
             }
@@ -593,13 +598,17 @@ impl PointerWarpApp {
                 {
                     self.do_focus(FocusTargetKind::WinA);
                     self.pump_all();
-                    self.comp
-                        .state
-                        .apply_pointer_button(BTN_LEFT, ButtonState::Pressed, self.time_ms);
+                    self.comp.state.apply_pointer_button(
+                        BTN_LEFT,
+                        ButtonState::Pressed,
+                        self.time_ms,
+                    );
                     self.pump_all();
                     if let Some(serial) = self.client_a.data.last_button_serial {
                         let surf = self.win_a.as_ref().expect("win_a").surface.clone();
-                        let src = self.client_a.start_dummy_drag(&mut self.comp, &surf, serial);
+                        let src = self
+                            .client_a
+                            .start_dummy_drag(&mut self.comp, &surf, serial);
                         self.dnd_source = Some(src);
                         self.implicit_grab = false;
                     } else {
@@ -670,9 +679,11 @@ impl PointerWarpApp {
             }
             WarpAction::PressKeyForSerial => {
                 if !self.session_locked && !self.comp.state.core.is_overview_active() {
-                    self.comp
-                        .state
-                        .handle_key_event(Keycode::new(KEY_A), KeyState::Pressed, self.time_ms);
+                    self.comp.state.handle_key_event(
+                        Keycode::new(KEY_A),
+                        KeyState::Pressed,
+                        self.time_ms,
+                    );
                     self.comp.state.handle_key_event(
                         Keycode::new(KEY_A),
                         KeyState::Released,
@@ -686,9 +697,11 @@ impl PointerWarpApp {
                     && !self.comp.state.dnd_active
                     && !self.implicit_grab
                 {
-                    self.comp
-                        .state
-                        .apply_pointer_button(BTN_LEFT, ButtonState::Pressed, self.time_ms);
+                    self.comp.state.apply_pointer_button(
+                        BTN_LEFT,
+                        ButtonState::Pressed,
+                        self.time_ms,
+                    );
                     self.comp.state.apply_pointer_button(
                         BTN_LEFT,
                         ButtonState::Released,
@@ -719,6 +732,15 @@ impl PointerWarpApp {
                     }
                     WarpProbeKind::DisconnectCleanupAndRapidWarps => {
                         probes::probe_disconnect_cleanup_and_rapid_warps()
+                    }
+                    WarpProbeKind::PoseCornerPrecisionF64 => {
+                        probes::probe_pose_corner_precision_f64()
+                    }
+                    WarpProbeKind::ConfinedFloatingSsdInsets => {
+                        probes::probe_confined_floating_ssd_insets()
+                    }
+                    WarpProbeKind::InputRegionRoundingAndNullBufferRoot => {
+                        probes::probe_input_region_rounding_and_null_buffer_root()
                     }
                 };
                 if let Some(f) = failure {
@@ -811,10 +833,7 @@ impl PointerWarpApp {
             CoordKind::AtWidth => (w, 20.0),
             CoordKind::OutsideInputRegion => (320.0, 280.0),
             CoordKind::OccludedByB => (260.0, 140.0),
-            CoordKind::OverSubA => (
-                f64::from(SUB_A_OFF.0) + 40.0,
-                f64::from(SUB_A_OFF.1) + 40.0,
-            ),
+            CoordKind::OverSubA => (f64::from(SUB_A_OFF.0) + 40.0, f64::from(SUB_A_OFF.1) + 40.0),
             CoordKind::OutputEdge => (380.0, 140.0),
         }
     }
@@ -843,15 +862,36 @@ impl PointerWarpApp {
         serial_kind: SerialKind,
     ) {
         let (target_surf, serial) = match (caller, surface) {
-            (ClientKind::B, SurfaceTarget::WinA | SurfaceTarget::SubA | SurfaceTarget::PopupA | SurfaceTarget::SiblingA | SurfaceTarget::SandboxWin) => {
-                (self.win_b.as_ref().expect("win_b").surface.clone(), self.client_a.data.last_enter_serial.unwrap_or(0))
-            }
-            (ClientKind::Sandbox, SurfaceTarget::WinA | SurfaceTarget::SubA | SurfaceTarget::PopupA | SurfaceTarget::SiblingA | SurfaceTarget::WinB) => {
-                (self.sandbox_win.as_ref().expect("sandbox_win").surface.clone(), self.client_a.data.last_enter_serial.unwrap_or(0))
-            }
-            (ClientKind::A, SurfaceTarget::WinB | SurfaceTarget::SandboxWin) => {
-                (self.win_a.as_ref().expect("win_a").surface.clone(), self.client_b.data.last_enter_serial.unwrap_or(0))
-            }
+            (
+                ClientKind::B,
+                SurfaceTarget::WinA
+                | SurfaceTarget::SubA
+                | SurfaceTarget::PopupA
+                | SurfaceTarget::SiblingA
+                | SurfaceTarget::SandboxWin,
+            ) => (
+                self.win_b.as_ref().expect("win_b").surface.clone(),
+                self.client_a.data.last_enter_serial.unwrap_or(0),
+            ),
+            (
+                ClientKind::Sandbox,
+                SurfaceTarget::WinA
+                | SurfaceTarget::SubA
+                | SurfaceTarget::PopupA
+                | SurfaceTarget::SiblingA
+                | SurfaceTarget::WinB,
+            ) => (
+                self.sandbox_win
+                    .as_ref()
+                    .expect("sandbox_win")
+                    .surface
+                    .clone(),
+                self.client_a.data.last_enter_serial.unwrap_or(0),
+            ),
+            (ClientKind::A, SurfaceTarget::WinB | SurfaceTarget::SandboxWin) => (
+                self.win_a.as_ref().expect("win_a").surface.clone(),
+                self.client_b.data.last_enter_serial.unwrap_or(0),
+            ),
             _ => {
                 let Some(surf) = self.resolve_target_surface(surface) else {
                     return;
@@ -910,10 +950,64 @@ impl PointerWarpApp {
         self.pump_all();
 
         let after_pos = self.comp.state.pointer_location;
-        let moved = (after_pos.x - before_pos.x).abs() > 1e-4
-            || (after_pos.y - before_pos.y).abs() > 1e-4;
+        let moved =
+            (after_pos.x - before_pos.x).abs() > 1e-4 || (after_pos.y - before_pos.y).abs() > 1e-4;
 
-        // Side-effect invariants on every warp request.
+        self.check_warp_side_effects(before_focus_win, was_idle, before_idle_resumes);
+        self.check_warp_gates(
+            before_session_locked,
+            before_input_capture,
+            before_grab,
+            before_dnd,
+            before_locked,
+            before_pos,
+            after_pos,
+            moved,
+        );
+
+        let cross_client = (caller == ClientKind::B && surface != SurfaceTarget::WinB)
+            || (caller == ClientKind::Sandbox && surface != SurfaceTarget::SandboxWin);
+        let invalid_serial = matches!(
+            serial_kind,
+            SerialKind::Zero | SerialKind::Wrong | SerialKind::Button | SerialKind::Keyboard
+        ) || (serial_kind == SerialKind::Stale
+            && serial != self.client_a.data.last_enter_serial.unwrap_or(u32::MAX));
+        if (cross_client || invalid_serial) && moved {
+            self.set_error(
+                "warp-unauthorized-move",
+                format!(
+                    "unauthorized warp moved pointer: caller={caller:?} surface={surface:?} serial={serial_kind:?} {before_pos:?}->{after_pos:?}"
+                ),
+            );
+        }
+
+        if caller == ClientKind::A
+            && surface == SurfaceTarget::WinA
+            && win_a_target_occluded_by_b
+            && !before_confined
+            && !self.implicit_grab
+        {
+            self.check_warp_occlusion_leak(
+                before_b_entered.is_none(),
+                before_ptr_client,
+                before_b_confined,
+                before_pos,
+                after_pos,
+                moved,
+            );
+        }
+
+        if caller == ClientKind::A && surface == SurfaceTarget::WinA && before_confined {
+            self.check_confined_warp_local(after_pos);
+        }
+    }
+
+    fn check_warp_side_effects(
+        &mut self,
+        before_focus_win: Option<WindowId>,
+        was_idle: bool,
+        before_idle_resumes: usize,
+    ) {
         if self.client_a.data.buttons != 0
             || self.client_b.data.buttons != 0
             || self.sandbox.data.buttons != 0
@@ -941,8 +1035,23 @@ impl PointerWarpApp {
                 ),
             );
         }
+    }
 
-        // Gated states must reject silently without breaking active owners/grabs/locks.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "captures pre/post warp snapshots without extra wrapper struct"
+    )]
+    fn check_warp_gates(
+        &mut self,
+        before_session_locked: bool,
+        before_input_capture: bool,
+        before_grab: bool,
+        before_dnd: bool,
+        before_locked: bool,
+        before_pos: Point<f64, Logical>,
+        after_pos: Point<f64, Logical>,
+        moved: bool,
+    ) {
         let blocked_gate = before_session_locked
             || before_input_capture
             || self.comp.state.core.is_overview_active()
@@ -963,66 +1072,47 @@ impl PointerWarpApp {
                 format!("warp moved pointer or broke lock (moved={moved})"),
             );
         }
+    }
 
-        // Cross-client caller or wrong serial must never move pointer.
-        let cross_client = (caller == ClientKind::B && surface != SurfaceTarget::WinB)
-            || (caller == ClientKind::Sandbox && surface != SurfaceTarget::SandboxWin);
-        let invalid_serial = matches!(
-            serial_kind,
-            SerialKind::Zero | SerialKind::Wrong | SerialKind::Button | SerialKind::Keyboard
-        ) || (serial_kind == SerialKind::Stale
-            && serial != self.client_a.data.last_enter_serial.unwrap_or(u32::MAX));
-        if (cross_client || invalid_serial) && moved {
+    fn check_warp_occlusion_leak(
+        &mut self,
+        b_was_unentered: bool,
+        before_ptr_client: Option<smithay::reexports::wayland_server::backend::ClientId>,
+        before_b_confined: bool,
+        before_pos: Point<f64, Logical>,
+        after_pos: Point<f64, Logical>,
+        moved: bool,
+    ) {
+        if b_was_unentered && (self.client_b.data.enters > 0 || self.client_b.data.motions > 0) {
             self.set_error(
-                "warp-unauthorized-move",
+                "warp-occlusion-leak-to-b",
                 format!(
-                    "unauthorized warp moved pointer: caller={caller:?} surface={surface:?} serial={serial_kind:?} {before_pos:?}->{after_pos:?}"
+                    "client A warp onto point occluded by client B leaked enters={} motions={} to B (pointer {before_pos:?}->{after_pos:?})",
+                    self.client_b.data.enters, self.client_b.data.motions
                 ),
             );
         }
-
-        // Occluded point under client B must not leak enter/motion to client B.
-        if caller == ClientKind::A
-            && surface == SurfaceTarget::WinA
-            && win_a_target_occluded_by_b
-            && !before_confined
-            && !self.implicit_grab
+        if before_ptr_client == Some(self.client_a.server.id())
+            && moved
+            && before_b_confined == self.client_b.data.confined
         {
-            if before_b_entered.is_none()
-                && (self.client_b.data.enters > 0 || self.client_b.data.motions > 0)
-            {
+            let after_ptr_client = self
+                .comp
+                .state
+                .pointer
+                .current_focus()
+                .and_then(|f| f.wl_surface().and_then(|w| w.client().map(|c| c.id())));
+            if after_ptr_client == Some(self.client_b.server.id()) {
                 self.set_error(
-                    "warp-occlusion-leak-to-b",
-                    format!(
-                        "client A warp onto point occluded by client B leaked enters={} motions={} to B (pointer {before_pos:?}->{after_pos:?})",
-                        self.client_b.data.enters, self.client_b.data.motions
-                    ),
+                    "warp-occlusion-focus-leak",
+                    "client A warp transferred pointer focus to client B",
                 );
             }
-            if before_ptr_client == Some(self.client_a.server.id())
-                && moved
-                && before_b_confined == self.client_b.data.confined
-            {
-                let after_ptr_client = self
-                    .comp
-                    .state
-                    .pointer
-                    .current_focus()
-                    .and_then(|f| f.wl_surface().and_then(|w| w.client().map(|c| c.id())));
-                if after_ptr_client == Some(self.client_b.server.id()) {
-                    self.set_error(
-                        "warp-occlusion-focus-leak",
-                        "client A warp transferred pointer focus to client B",
-                    );
-                }
-            }
         }
+    }
 
-        // Confined warp near output edge must deliver coordinates matching actual clamped pointer.
-        if caller == ClientKind::A
-            && surface == SurfaceTarget::WinA
-            && before_confined
-            && self.client_a.data.confined
+    fn check_confined_warp_local(&mut self, after_pos: Point<f64, Logical>) {
+        if self.client_a.data.confined
             && self.client_a.data.motions > 0
             && !self.implicit_grab
             && self

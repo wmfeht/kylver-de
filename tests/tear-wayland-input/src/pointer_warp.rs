@@ -72,6 +72,9 @@ pub enum WarpProbeKind {
     PointerConstraints,
     InputOwnerGatingAndSideEffects,
     DisconnectCleanupAndRapidWarps,
+    PoseCornerPrecisionF64,
+    ConfinedFloatingSsdInsets,
+    InputRegionRoundingAndNullBufferRoot,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -197,29 +200,144 @@ impl Test for PointerWarpTest {
             out.push(Choice::exact(WarpAction::Focus { target }).weight(3));
         }
         for (surface, coord, serial, caller) in [
-            (SurfaceTarget::WinA, CoordKind::Inside, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::Zero, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::MaxFixed, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::Negative, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::AtWidth, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::OutsideInputRegion, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::OccludedByB, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::OverSubA, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::OutputEdge, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::SubA, CoordKind::Inside, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::SubA, CoordKind::Zero, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::SubA, CoordKind::AtWidth, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::PopupA, CoordKind::Inside, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::SiblingA, CoordKind::Inside, SerialKind::Enter, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::Inside, SerialKind::Zero, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::Inside, SerialKind::Wrong, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::Inside, SerialKind::Button, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::Inside, SerialKind::Keyboard, ClientKind::A),
-            (SurfaceTarget::WinA, CoordKind::Inside, SerialKind::Stale, ClientKind::A),
-            (SurfaceTarget::WinB, CoordKind::Inside, SerialKind::Enter, ClientKind::B),
-            (SurfaceTarget::WinA, CoordKind::Inside, SerialKind::Enter, ClientKind::B),
-            (SurfaceTarget::SandboxWin, CoordKind::Inside, SerialKind::Enter, ClientKind::Sandbox),
-            (SurfaceTarget::WinA, CoordKind::Inside, SerialKind::Enter, ClientKind::Sandbox),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Inside,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Zero,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::MaxFixed,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Negative,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::AtWidth,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::OutsideInputRegion,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::OccludedByB,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::OverSubA,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::OutputEdge,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::SubA,
+                CoordKind::Inside,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::SubA,
+                CoordKind::Zero,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::SubA,
+                CoordKind::AtWidth,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::PopupA,
+                CoordKind::Inside,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::SiblingA,
+                CoordKind::Inside,
+                SerialKind::Enter,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Inside,
+                SerialKind::Zero,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Inside,
+                SerialKind::Wrong,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Inside,
+                SerialKind::Button,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Inside,
+                SerialKind::Keyboard,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Inside,
+                SerialKind::Stale,
+                ClientKind::A,
+            ),
+            (
+                SurfaceTarget::WinB,
+                CoordKind::Inside,
+                SerialKind::Enter,
+                ClientKind::B,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Inside,
+                SerialKind::Enter,
+                ClientKind::B,
+            ),
+            (
+                SurfaceTarget::SandboxWin,
+                CoordKind::Inside,
+                SerialKind::Enter,
+                ClientKind::Sandbox,
+            ),
+            (
+                SurfaceTarget::WinA,
+                CoordKind::Inside,
+                SerialKind::Enter,
+                ClientKind::Sandbox,
+            ),
         ] {
             out.push(
                 Choice::exact(WarpAction::Warp {
@@ -260,6 +378,9 @@ impl Test for PointerWarpTest {
             WarpProbeKind::PointerConstraints,
             WarpProbeKind::InputOwnerGatingAndSideEffects,
             WarpProbeKind::DisconnectCleanupAndRapidWarps,
+            WarpProbeKind::PoseCornerPrecisionF64,
+            WarpProbeKind::ConfinedFloatingSsdInsets,
+            WarpProbeKind::InputRegionRoundingAndNullBufferRoot,
         ] {
             out.push(Choice::exact(WarpAction::RunProbe { kind }).weight(1));
         }

@@ -378,19 +378,26 @@ impl KylverState {
         let managed = self.windows.get(&win_id)?;
         let wl_surface = managed.wl_surface()?;
         let is_x11 = managed.as_wayland().is_none();
-        let geo_offset = if is_x11 {
-            (0, 0).into()
-        } else {
-            window_geometry_offset(&wl_surface)
-        };
+        let eff_geo = (!is_x11)
+            .then(|| super::effective_window_geometry(&wl_surface, None))
+            .flatten();
+        let geo_offset = eff_geo.map(|geo| geo.loc).unwrap_or_default();
         let insets = crate::ssd_input::window_content_insets(
             self,
             win_id,
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
         let content_rect = insets.content_rect(pose.rect);
-        let content_w = content_rect.width.round() as i32;
-        let content_h = content_rect.height.round() as i32;
+        let (content_w, content_h) = match eff_geo {
+            Some(geo) => (
+                (content_rect.width.round() as i32).min(geo.size.w),
+                (content_rect.height.round() as i32).min(geo.size.h),
+            ),
+            None => (
+                content_rect.width.round() as i32,
+                content_rect.height.round() as i32,
+            ),
+        };
         if content_w <= 0 || content_h <= 0 {
             return None;
         }
