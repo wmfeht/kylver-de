@@ -1724,6 +1724,24 @@ fn input_region_rounding_csd_shadow_margin_null_buffer_and_scaled_xwayland_warp(
         fix.state.pointer_location, before_shadow,
         "confined warp must reject CSD shadow margin"
     );
+    fix.client
+        .data
+        .warp(&fix.window.surface, 20.0, 20.0, geo_serial);
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (geo_origin.x, geo_origin.y),
+        "confined warp accepts min xdg window geometry boundary",
+    );
+    fix.client
+        .data
+        .warp(&fix.window.surface, 379.0, 279.0, geo_serial);
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (geo_origin.x + 359.0, geo_origin.y + 259.0),
+        "confined warp accepts max xdg window geometry boundary",
+    );
     confine.destroy();
     fix.window.xdg.set_window_geometry(0, 0, 400, 300);
     fix.window.surface.commit();
@@ -1780,4 +1798,166 @@ fn input_region_rounding_csd_shadow_margin_null_buffer_and_scaled_xwayland_warp(
         (xw_origin.x + 100.0, xw_origin.y + 60.0),
         "scaled XWayland warp",
     );
+}
+
+#[test]
+fn confined_csd_geometry_offset_relative_motion_and_hint_stay_in_geometry() {
+    let mut fix = WarpFixture::new("kylver-warp-csd-geo-offset", (400, 300));
+    fix.window.xdg.set_window_geometry(20, 20, 360, 260);
+    fix.window.surface.commit();
+    fix.pump();
+    fix.state.dispatch(Action::SetFloatingRect {
+        id: fix.win_id,
+        rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+    });
+    settle(&mut fix.state);
+    let insets = crate::ssd_input::window_content_insets(
+        &fix.state,
+        fix.win_id,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+
+    for (extra_w, extra_h, label) in [(0.0, 0.0, "exact"), (40.0, 40.0, "oversized")] {
+        fix.state.dispatch(Action::SetFloatingRect {
+            id: fix.win_id,
+            rect: Rect::new(
+                100.0,
+                100.0,
+                360.0 + extra_w + insets.left + insets.right,
+                260.0 + extra_h + insets.top + insets.bottom,
+            ),
+        });
+        settle(&mut fix.state);
+        let root_origin = fix.root_origin();
+        let content_origin = fix.content_origin();
+        let serial = fix.enter_at((content_origin.x + 180.0, content_origin.y + 130.0).into());
+        let qh = fix.client.handle();
+        let confine = fix
+            .client
+            .data
+            .constraints
+            .as_ref()
+            .expect("constraints")
+            .confine_pointer(
+                &fix.window.surface,
+                fix.client.data.pointer.as_ref().expect("pointer"),
+                None,
+                zwp_pointer_constraints_v1::Lifetime::Persistent,
+                &qh,
+                (),
+            );
+        fix.pump();
+        assert!(fix.client.data.confined, "{label}: confine active");
+
+        fix.client
+            .data
+            .warp(&fix.window.surface, 370.0, 270.0, serial);
+        fix.pump();
+        assert_point_close(
+            fix.state.pointer_location,
+            (root_origin.x + 370.0, root_origin.y + 270.0),
+            label,
+        );
+        fix.client.data.reset_counters();
+        let _ = fix.state.apply_relative_pointer_motion(
+            (1.0, 0.0).into(),
+            (1.0, 0.0).into(),
+            20,
+            20_000,
+        );
+        fix.pump();
+        let local = fix.client.data.last_local.expect("relative motion local");
+        assert!(
+            (local.0 - 371.0).abs() < 0.25 && (local.1 - 270.0).abs() < 0.25,
+            "{label}: expected (371, 270) without geo_offset snap, got {local:?}"
+        );
+
+        fix.client.data.reset_counters();
+        let _ = fix.state.apply_relative_pointer_motion(
+            (40.0, 40.0).into(),
+            (40.0, 40.0).into(),
+            30,
+            30_000,
+        );
+        fix.pump();
+        let max_local = fix.client.data.last_local.expect("max clamped local");
+        assert!(
+            (max_local.0 - 379.0).abs() < 0.25 && (max_local.1 - 279.0).abs() < 0.25,
+            "{label}: expected right/bottom clamp (379, 279), got {max_local:?}"
+        );
+        assert_point_close(
+            fix.state.pointer_location,
+            (content_origin.x + 359.0, content_origin.y + 259.0),
+            label,
+        );
+
+        fix.client.data.reset_counters();
+        let _ = fix.state.apply_relative_pointer_motion(
+            (-500.0, -500.0).into(),
+            (-500.0, -500.0).into(),
+            40,
+            40_000,
+        );
+        fix.pump();
+        let min_local = fix.client.data.last_local.expect("min clamped local");
+        assert!(
+            (min_local.0 - 20.0).abs() < 0.25 && (min_local.1 - 20.0).abs() < 0.25,
+            "{label}: expected left/top clamp (20, 20), got {min_local:?}"
+        );
+        assert_point_close(
+            fix.state.pointer_location,
+            (content_origin.x, content_origin.y),
+            label,
+        );
+        confine.destroy();
+        fix.pump();
+    }
+
+    let content_origin = fix.content_origin();
+    let qh = fix.client.handle();
+    let lock = fix
+        .client
+        .data
+        .constraints
+        .as_ref()
+        .expect("constraints")
+        .lock_pointer(
+            &fix.window.surface,
+            fix.client.data.pointer.as_ref().expect("pointer"),
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &qh,
+            (),
+        );
+    fix.pump();
+    assert!(fix.client.data.locked);
+
+    lock.set_cursor_position_hint(379.0, 279.0);
+    fix.window.surface.commit();
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (content_origin.x + 359.0, content_origin.y + 259.0),
+        "locked hint preserves max geometry corner",
+    );
+
+    lock.set_cursor_position_hint(395.0, 295.0);
+    fix.window.surface.commit();
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (content_origin.x + 359.0, content_origin.y + 259.0),
+        "locked hint clamps right/bottom shadow margin",
+    );
+
+    lock.set_cursor_position_hint(5.0, 5.0);
+    fix.window.surface.commit();
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (content_origin.x, content_origin.y),
+        "locked hint clamps top/left shadow margin",
+    );
+    lock.destroy();
+    fix.pump();
 }

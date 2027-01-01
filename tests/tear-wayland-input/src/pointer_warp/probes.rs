@@ -1843,6 +1843,43 @@ pub fn probe_input_region_rounding_and_null_buffer_root() -> Option<Failure> {
             ),
         ));
     }
+    cli.data.warp_default(&win.surface, 20.0, 20.0, geo_serial);
+    cli.pump(&mut comp);
+    if !point_close(
+        comp.state.pointer_location,
+        (geo_origin.x + 20.0, geo_origin.y + 20.0),
+        0.05,
+    ) {
+        confine.destroy();
+        sub.destroy();
+        win.destroy();
+        return Some(Failure::assert(
+            "confined-csd-geo-min-accepted",
+            format!(
+                "confined warp rejected min geometry corner: {:?}",
+                comp.state.pointer_location
+            ),
+        ));
+    }
+    cli.data
+        .warp_default(&win.surface, 379.0, 279.0, geo_serial);
+    cli.pump(&mut comp);
+    if !point_close(
+        comp.state.pointer_location,
+        (geo_origin.x + 379.0, geo_origin.y + 279.0),
+        0.05,
+    ) {
+        confine.destroy();
+        sub.destroy();
+        win.destroy();
+        return Some(Failure::assert(
+            "confined-csd-geo-max-accepted",
+            format!(
+                "confined warp rejected max geometry corner: {:?}",
+                comp.state.pointer_location
+            ),
+        ));
+    }
     confine.destroy();
     cli.pump(&mut comp);
 
