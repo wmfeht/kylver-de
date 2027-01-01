@@ -465,10 +465,20 @@ fn bundled_settings_rule_clamps_on_small_display_and_stays_compact_on_ultrawide(
         .expect("small settings")
         .desired_pose
         .rect;
+    let small_insets = crate::ssd_input::floating_window_ssd_insets(
+        &small_state,
+        small_id,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+    let small_usable = Rect::new(0.0, 36.0, 1280.0, 684.0);
     assert!(small_state.core.window(small_id).expect("win").floating);
+    assert_eq!(
+        small_rect.width,
+        (1200.0 + small_insets.left + small_insets.right).clamp(160.0, small_usable.width)
+    );
     assert_eq!(small_rect.y, 36.0);
     assert_eq!(small_rect.height, 684.0);
-    assert!(small_rect.width <= 1280.0);
+    assert_centered_over(small_rect, small_usable, "small display settings");
     small_state.set_rules_store(WindowRuleStore::in_memory(Vec::new()));
 
     let (mut wide_display, mut wide_state, mut wide_client) =

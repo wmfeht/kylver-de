@@ -893,3 +893,248 @@ fn noop_grab_and_toggle_while_fullscreen_or_stashed_do_not_stamp_user_override()
         "clearing tag after unstash must still re-evaluate placement"
     );
 }
+
+#[test]
+fn sanitize_rejects_oversized_padded_control_and_bidi_chars_before_trim() {
+    let padded_over = format!(" {} ", "a".repeat(MAX_TOPLEVEL_TAG_BYTES));
+    assert_eq!(sanitize_toplevel_tag(&padded_over), None);
+    let desc_over = format!(" {} ", "d".repeat(MAX_TOPLEVEL_DESCRIPTION_BYTES));
+    assert_eq!(sanitize_toplevel_description(&desc_over), None);
+    for bad in [
+        "\nfoo",
+        "foo\n",
+        "\tfoo",
+        "foo\t",
+        "a\u{2028}b",
+        "a\u{2029}b",
+        "a\u{202E}b",
+        "a\u{2066}b",
+        "a\u{200F}b",
+    ] {
+        assert_eq!(sanitize_toplevel_tag(bad), None, "tag {bad:?}");
+        assert_eq!(sanitize_toplevel_description(bad), None, "desc {bad:?}");
+    }
+    assert_eq!(sanitize_toplevel_tag("  ok  ").as_deref(), Some("ok"));
+}
+
+#[test]
+fn end_grab_detach_and_floating_layout_grab_stamp_user_override() {
+    let (mut display, mut state) = test_state("tag-endgrab-floatws", Size::new(1600, 900));
+    state.set_rules_store(WindowRuleStore::in_memory(vec![make_placement_rule(
+        "tiled.toml",
+        0,
+        WindowRuleMatch {
+            tag: Some(MatchPattern::Exact("tiled".to_owned())),
+            ..WindowRuleMatch::default()
+        },
+        false,
+        false,
+        None,
+    )]));
+    let (_srv, conn, mut eq, mut client) =
+        connect_client(&mut display, &mut state, ClientState::default());
+    let qh = eq.handle();
+    let tag_mgr = client.tag_mgr.clone().expect("tag manager");
+
+    let (wl_surface, _xdg_surface, toplevel) = make_toplevel(&client, &qh);
+    wl_surface.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let win_id = single_window_id(&state);
+    let _buf = attach_shm_buffer(&client, &qh, &wl_surface, 640, 480);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    state.dispatch(Action::BeginMove {
+        window: win_id,
+        pointer: (200.0, 200.0),
+    });
+    state.dispatch(Action::UpdateGrab {
+        pointer: (220.0, 220.0),
+    });
+    state.dispatch(Action::EndGrab);
+    assert!(state.core.window(win_id).expect("detached").floating);
+    assert_eq!(
+        state.window_placement_source(win_id),
+        PlacementSource::UserOverride
+    );
+    tag_mgr.set_toplevel_tag(&toplevel, "tiled".to_owned());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(state.core.window(win_id).expect("stays floating").floating);
+
+    // Floating-layout workspace grab also stamps UserOverride even while win.floating stays false.
+    state.dispatch(Action::SwitchWorkspace(2));
+    state.dispatch(Action::SetWorkspaceLayout("kylver.floating".into()));
+    let (wl_s2, _xdg_s2, _tl_s2) = make_toplevel(&client, &qh);
+    wl_s2.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let win2 = *state
+        .core
+        .window_order()
+        .iter()
+        .find(|&&id| id != win_id)
+        .expect("second window");
+    let _buf2 = attach_shm_buffer(&client, &qh, &wl_s2, 500, 400);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(
+        !state
+            .core
+            .window(win2)
+            .expect("floating layout win")
+            .floating
+    );
+    state.dispatch(Action::BeginMove {
+        window: win2,
+        pointer: (100.0, 100.0),
+    });
+    assert_eq!(
+        state.window_placement_source(win2),
+        PlacementSource::UserOverride
+    );
+    state.dispatch(Action::EndGrab);
+}
+
+#[test]
+fn rule_id_suppressed_for_restore_and_modal_and_guards_block_reeval() {
+    let (mut display, mut state) = test_state("tag-guards-and-ruleid", Size::new(1600, 900));
+    let mut rule_a = make_placement_rule(
+        "rule-a.toml",
+        0,
+        WindowRuleMatch {
+            tag: Some(MatchPattern::Exact("a".to_owned())),
+            ..WindowRuleMatch::default()
+        },
+        true,
+        true,
+        None,
+    );
+    rule_a.config.rule.id = "shared-id".to_owned();
+    let mut rule_b = make_placement_rule(
+        "rule-b.toml",
+        0,
+        WindowRuleMatch {
+            tag: Some(MatchPattern::Exact("b".to_owned())),
+            ..WindowRuleMatch::default()
+        },
+        true,
+        false,
+        None,
+    );
+    rule_b.config.rule.id = "shared-id".to_owned();
+    state.set_rules_store(WindowRuleStore::in_memory(vec![rule_a, rule_b]));
+
+    let input = kylver_core::rules::WindowRuleInput {
+        tag: "a",
+        ..kylver_core::rules::WindowRuleInput::default()
+    };
+    let (_, src_restore, rid_restore) = state.resolve_placement_decision_for_inputs(
+        input,
+        kylver_core::rules::DialogSignals::default(),
+        Some(InitialPlacement::Tiled),
+    );
+    assert_eq!(src_restore, PlacementSource::SessionRestore);
+    assert_eq!(rid_restore, None);
+
+    let (_, src_modal, rid_modal) = state.resolve_placement_decision_for_inputs(
+        input,
+        kylver_core::rules::DialogSignals {
+            is_modal: true,
+            ..kylver_core::rules::DialogSignals::default()
+        },
+        None,
+    );
+    assert_eq!(src_modal, PlacementSource::Default);
+    assert_eq!(rid_modal, None);
+
+    let (_srv, conn, mut eq, mut client) =
+        connect_client(&mut display, &mut state, ClientState::default());
+    let qh = eq.handle();
+    let tag_mgr = client.tag_mgr.clone().expect("tag manager");
+    let (wl_surface, _xdg_surface, toplevel) = make_toplevel(&client, &qh);
+    tag_mgr.set_toplevel_tag(&toplevel, "a".to_owned());
+    wl_surface.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let win_id = single_window_id(&state);
+    let _buf = attach_shm_buffer(&client, &qh, &wl_surface, 400, 300);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let rect_a = state.core.window(win_id).expect("win a").desired_pose.rect;
+    assert!(rect_a.x > 0.0);
+
+    // Distinct files sharing [rule] id still re-evaluate centered change when initial_size is None.
+    tag_mgr.set_toplevel_tag(&toplevel, "b".to_owned());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let rect_b = state.core.window(win_id).expect("win b").desired_pose.rect;
+    assert_eq!(rect_b.x, 0.0);
+
+    // Locked, overview, and active-grab guards prevent re-evaluation mutating state.
+    state.dispatch(Action::LockSession);
+    tag_mgr.set_toplevel_tag(&toplevel, String::new());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(
+        state
+            .core
+            .window(win_id)
+            .expect("locked stays floating")
+            .floating
+    );
+    state.dispatch(Action::SessionUnlocked);
+
+    state.dispatch(Action::OpenOverview);
+    assert!(!state.reevaluate_placement_for_tag(win_id));
+    state.dispatch(Action::CloseOverview {
+        mode: kylver_core::CloseOverviewMode::Cancel,
+    });
+
+    state.dispatch(Action::BeginMove {
+        window: win_id,
+        pointer: (100.0, 100.0),
+    });
+    assert!(!state.reevaluate_placement_for_tag(win_id));
+    assert_eq!(state.core.grabbed_window(), Some(win_id));
+    state.dispatch(Action::CancelGrab);
+}
+
+#[test]
+fn pending_float_to_tiled_tag_change_reconciles_client_maximize() {
+    let (mut display, mut state) = test_state("tag-pending-max", Size::new(1600, 900));
+    state.set_rules_store(WindowRuleStore::in_memory(vec![
+        make_placement_rule(
+            "float.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Exact("float".to_owned())),
+                ..WindowRuleMatch::default()
+            },
+            true,
+            true,
+            Some([500, 320]),
+        ),
+        make_placement_rule(
+            "tiled.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Exact("tiled".to_owned())),
+                ..WindowRuleMatch::default()
+            },
+            false,
+            false,
+            None,
+        ),
+    ]));
+    let (_srv, conn, mut eq, mut client) =
+        connect_client(&mut display, &mut state, ClientState::default());
+    let qh = eq.handle();
+    let tag_mgr = client.tag_mgr.clone().expect("tag manager");
+    let (wl_surface, _xdg_surface, toplevel) = make_toplevel(&client, &qh);
+    tag_mgr.set_toplevel_tag(&toplevel, "float".to_owned());
+    toplevel.set_maximized();
+    wl_surface.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let win_id = single_window_id(&state);
+    assert!(state.core.window(win_id).expect("float").floating);
+    assert!(state.core.window(win_id).expect("max").maximized);
+
+    tag_mgr.set_toplevel_tag(&toplevel, "tiled".to_owned());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let win = state.core.window(win_id).expect("tiled");
+    assert!(!win.floating);
+    assert!(!win.maximized);
+}

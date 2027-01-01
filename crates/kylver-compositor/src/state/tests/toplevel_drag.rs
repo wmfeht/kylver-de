@@ -8,7 +8,14 @@ use std::{
 };
 
 use kylver_core::{Action, Rect, Size, WindowId, rules::PlacementSource};
-use kylver_protocol::ipc::OutputSummary;
+use kylver_protocol::{
+    ipc::OutputSummary,
+    wayland::client::{
+        xdg_session_manager_v1::{Reason as SessionReason, XdgSessionManagerV1},
+        xdg_session_v1::{self, XdgSessionV1},
+        xdg_toplevel_session_v1::{self, XdgToplevelSessionV1},
+    },
+};
 use kylver_tokens::{
     WindowRuleStore,
     hdr::MatchPattern,
@@ -68,6 +75,9 @@ struct DragProtoClient {
     drag_mgr: Option<XdgToplevelDragManagerV1>,
     drag_mgr_version: Option<u32>,
     tag_mgr: Option<XdgToplevelTagManagerV1>,
+    session_mgr: Option<XdgSessionManagerV1>,
+    created_session_ids: Vec<String>,
+    restored_toplevel_count: usize,
     last_press_serial: Option<u32>,
     last_touch_serial: Option<u32>,
     last_enter_serial: Option<u32>,
@@ -150,6 +160,21 @@ wayland_client::delegate_noop!(DragProtoClient: ignore WlDataOffer);
 wayland_client::delegate_noop!(DragProtoClient: ignore XdgToplevelDragManagerV1);
 wayland_client::delegate_noop!(DragProtoClient: ignore XdgToplevelDragV1);
 wayland_client::delegate_noop!(DragProtoClient: ignore XdgToplevelTagManagerV1);
+wayland_client::delegate_noop!(DragProtoClient: ignore XdgSessionManagerV1);
+dispatch_event!(DragProtoClient, XdgSessionV1, |client, _, event, _| {
+    if let xdg_session_v1::Event::Created { session_id } = event {
+        client.created_session_ids.push(session_id);
+    }
+});
+dispatch_event!(
+    DragProtoClient,
+    XdgToplevelSessionV1,
+    |client, _, event, _| {
+        if matches!(event, xdg_toplevel_session_v1::Event::Restored) {
+            client.restored_toplevel_count += 1;
+        }
+    }
+);
 
 impl DragProtoClient {
     fn bind_global(&mut self, reg: &WlRegistry, ev: wl_registry::Event, qh: &QueueHandle<Self>) {
@@ -174,6 +199,9 @@ impl DragProtoClient {
                 }
                 "xdg_toplevel_tag_manager_v1" => {
                     self.tag_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                }
+                "xdg_session_manager_v1" => {
+                    self.session_mgr = Some(reg.bind(name, version.min(1), qh, ()));
                 }
                 _ => {}
             }
@@ -1530,4 +1558,76 @@ fn can_start_drag_respects_input_owner_and_overview() {
         InputOwner::SessionLocked,
         false
     ));
+}
+
+#[test]
+fn pre_commit_drag_attach_discards_pending_session_restore() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (mut display, mut state) = test_state("kylver-drag-vs-restore", Size::new(1280, 720));
+    state.set_session_store_dir(tmp.path().join("sessions"));
+    let mut client = ProtoConn::connect(&mut display, &mut state, ClientState::default());
+    let qh = client.handle();
+    let mgr = client.data.session_mgr.clone().expect("session mgr");
+
+    let s1 = mgr.get_session(SessionReason::Launch, None, &qh, ());
+    let (saved_win, saved_id, _buf1) = client.map_window(&mut display, &mut state, (400, 300));
+    let _tl1 = s1.add_toplevel(&saved_win.top, "tab".to_owned(), &qh, ());
+    client.pump(&mut display, &mut state);
+    let sid = client.data.created_session_ids[0].clone();
+    state.dispatch(Action::SetMaximized {
+        id: saved_id,
+        maximized: true,
+    });
+    state.dispatch(Action::SetFullscreen {
+        id: saved_id,
+        fullscreen: true,
+    });
+    saved_win.top.destroy();
+    saved_win.xdg.destroy();
+    saved_win.surface.destroy();
+    s1.destroy();
+    client.pump(&mut display, &mut state);
+
+    let (origin, origin_id, _buf2) = client.map_window(&mut display, &mut state, (400, 300));
+    state.dispatch(Action::FocusWindow { id: origin_id });
+    settle(&mut state);
+    let origin_rect = state
+        .core
+        .window(origin_id)
+        .expect("origin")
+        .desired_pose
+        .rect;
+    let (_source, drag) = press_and_start_drag(
+        &mut display,
+        &mut state,
+        &mut client,
+        &origin.surface,
+        (
+            f64::from(origin_rect.x + 80.0),
+            f64::from(origin_rect.y + 80.0),
+        ),
+        300,
+    );
+
+    let s2 = mgr.get_session(SessionReason::Recover, Some(sid), &qh, ());
+    let torn_win = client.create_unmapped_window();
+    let _tl2 = s2.restore_toplevel(&torn_win.top, "tab".to_owned(), &qh, ());
+    drag.attach(&torn_win.top, 40, 10);
+    let before: HashSet<WindowId> = state.windows.keys().copied().collect();
+    torn_win.surface.commit();
+    client.pump(&mut display, &mut state);
+
+    let torn_id = *state
+        .windows
+        .keys()
+        .find(|id| !before.contains(id))
+        .expect("torn window registered");
+    let win = state.core.window(torn_id).expect("torn win");
+    assert_eq!(client.data.restored_toplevel_count, 0);
+    assert!(!win.maximized);
+    assert!(!win.fullscreen);
+    assert_ne!(
+        state.window_placement_source(torn_id),
+        PlacementSource::SessionRestore
+    );
 }

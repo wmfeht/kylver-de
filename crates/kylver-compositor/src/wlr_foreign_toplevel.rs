@@ -97,6 +97,12 @@ impl WlrForeignToplevelState {
         id
     }
 
+    pub(crate) fn set_suppress_sync(&mut self, suppress: bool) -> bool {
+        let prev = self.suppress_sync;
+        self.suppress_sync = suppress;
+        prev
+    }
+
     #[must_use]
     pub fn bound_manager_count(&self) -> usize {
         self.managers.len()
@@ -481,7 +487,18 @@ fn restore_stashed_window(state: &mut KylverState, window_id: WindowId) {
         ),
         None => {
             let focused = state.core.focused_output();
-            (focused, state.core.active_workspace_on(focused).max(1))
+            let target = if state
+                .outputs
+                .get(focused)
+                .is_some_and(crate::output_registry::ManagedOutput::is_independent)
+            {
+                focused
+            } else if let Some(first) = state.outputs.iter().find(|o| o.is_independent()) {
+                first.id
+            } else {
+                return;
+            };
+            (target, state.core.active_workspace_on(target).max(1))
         }
     };
     with_batched_sync(state, |st| {
@@ -554,13 +571,19 @@ fn handle_set_fullscreen(state: &mut KylverState, window_id: WindowId, output: O
         None => None,
     };
     with_batched_sync(state, |st| {
-        if let Some(oid) = target_output
-            && st.core.output_for_window(window_id) != Some(oid)
-        {
-            st.dispatch(Action::MoveWindowToOutput {
-                window: window_id,
-                output: oid,
-            });
+        if let Some(oid) = target_output {
+            if st.core.output_for_window(window_id) != Some(oid) {
+                st.dispatch(Action::MoveWindowToOutput {
+                    window: window_id,
+                    output: oid,
+                });
+            }
+            if !st.core.is_locked()
+                && !st.core.is_overview_active()
+                && st.core.focused_output() != oid
+            {
+                st.dispatch(Action::FocusOutput { id: oid });
+            }
         }
         st.dispatch(Action::SetFullscreen {
             id: window_id,

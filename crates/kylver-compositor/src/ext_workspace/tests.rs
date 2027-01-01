@@ -781,3 +781,38 @@ fn destroyed_group_still_updates_live_workspace_state() {
         Some(WorkspaceState::Active)
     );
 }
+
+#[test]
+fn unsupported_requests_do_not_starve_activate() {
+    let (mut display, mut state) = new_state("kylver-ext-ws-no-starve");
+    let (_obs_srv, mut obs, _obs_reg) =
+        connect_client(&display, ClientState::default(), WorkspaceClient::new(true));
+    pump_one(&mut display, &mut state, &mut obs);
+
+    let g_id = obs.state.group_order[0].clone();
+    let mgr = obs.state.manager.clone().expect("manager");
+    let group_handle = obs.state.groups[&g_id].handle.clone().expect("group");
+    let ws1 = obs
+        .state
+        .ws_by_name(&g_id, "1")
+        .handle
+        .clone()
+        .expect("ws1");
+    let ws4 = obs
+        .state
+        .ws_by_name(&g_id, "4")
+        .handle
+        .clone()
+        .expect("ws4");
+
+    for _ in 0..1200 {
+        ws1.deactivate();
+        ws1.assign(&group_handle);
+        group_handle.create_workspace("ignored".to_owned());
+        ws1.remove();
+    }
+    ws4.activate();
+    mgr.commit();
+    pump_one(&mut display, &mut state, &mut obs);
+    assert_eq!(state.core.active_workspace(), 4);
+}

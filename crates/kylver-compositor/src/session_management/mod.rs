@@ -34,12 +34,14 @@ pub mod store;
 mod tests;
 
 pub use store::{
+    MAX_ACTIVE_SESSIONS_PER_CLIENT, MAX_ENCODED_NAMESPACE_COMPONENT_BYTES,
     MAX_NAMESPACE_COMPONENT_BYTES, MAX_SESSION_FILE_BYTES, MAX_SESSION_ID_BYTES, MAX_SESSIONS,
-    MAX_TOPLEVEL_NAME_BYTES, MAX_TOPLEVELS_PER_SESSION, PersistedSession, PersistedToplevelState,
-    SESSION_DEBOUNCE_DELAY, SESSION_DIR_MODE, SESSION_FILE_MODE, SESSION_SCHEMA_VERSION,
-    SESSION_TTL_SECS, SavedRect, SessionKey, SessionNamespace, SessionStore,
-    default_session_store_dir, is_valid_generated_session_id, is_valid_session_id,
-    is_valid_toplevel_name, now_epoch_secs, sanitize_namespace_component, sanitize_tiled_weight,
+    MAX_SESSIONS_PER_SANDBOX_NAMESPACE, MAX_TOPLEVEL_NAME_BYTES, MAX_TOPLEVELS_PER_SESSION,
+    PersistedSession, PersistedToplevelState, SESSION_DEBOUNCE_DELAY, SESSION_DIR_MODE,
+    SESSION_FILE_MODE, SESSION_SCHEMA_VERSION, SESSION_TTL_SECS, SavedRect, SessionKey,
+    SessionNamespace, SessionStore, default_session_store_dir, is_valid_generated_session_id,
+    is_valid_sanitized_component, is_valid_session_id, is_valid_toplevel_name, now_epoch_secs,
+    sanitize_namespace_component, sanitize_tiled_weight,
 };
 
 const INERT_HANDLE_ID: u64 = 0;
@@ -148,8 +150,8 @@ pub fn client_session_namespace(client: &Client) -> SessionNamespace {
             }
             None => SessionNamespace::Unsandboxed,
         },
-        // Fail-closed: isolate clients lacking ClientState from unsandboxed sessions.
-        None => SessionNamespace::sandboxed(Some("unknown"), None),
+        // Fail-closed: isolate clients lacking ClientState from unsandboxed and sandboxed namespaces.
+        None => SessionNamespace::MissingClientState,
     }
 }
 
@@ -234,6 +236,13 @@ impl SessionManagementState {
 
     fn active_keys(&self) -> HashSet<SessionKey> {
         self.active_owners.keys().cloned().collect()
+    }
+
+    fn active_session_count_for_client(&self, client_id: &ClientId) -> usize {
+        self.active_sessions
+            .values()
+            .filter(|s| s.client_id == *client_id)
+            .count()
     }
 
     fn live_names_for_session(&self, handle_id: u64) -> HashSet<String> {
@@ -502,8 +511,8 @@ impl KylverState {
         Some(
             PersistedToplevelState {
                 has_saved_state: true,
-                output_serial,
-                output_name,
+                output_serial: String::new(),
+                output_name: String::new(),
                 workspace: win.workspace.max(1),
                 floating: win.floating,
                 floating_rect: raw_floating_rect.and_then(SavedRect::from_rect),
@@ -512,7 +521,7 @@ impl KylverState {
                 tiled_weight: sanitize_tiled_weight(Some(win.weight)),
                 last_used_epoch_secs: now_epoch_secs(),
             }
-            .sanitized(),
+            .from_raw_output(&output_serial, &output_name),
         )
     }
 
@@ -691,6 +700,15 @@ impl KylverState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         let client_id = client.id();
+        if self
+            .session_management
+            .active_session_count_for_client(&client_id)
+            >= MAX_ACTIVE_SESSIONS_PER_CLIENT
+        {
+            tracing::warn!("client reached active session limit; refusing activate");
+            data_init.init(id, SessionHandleData::inert());
+            return;
+        }
         if let Some(&prev_handle) = self.session_management.active_owners.get(&key) {
             let same_client = self
                 .session_management
@@ -740,6 +758,15 @@ impl KylverState {
         namespace: SessionNamespace,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        if self
+            .session_management
+            .active_session_count_for_client(&client.id())
+            >= MAX_ACTIVE_SESSIONS_PER_CLIENT
+        {
+            tracing::warn!("client reached active session limit; refusing create");
+            data_init.init(id, SessionHandleData::inert());
+            return;
+        }
         let active_keys = self.session_management.active_keys();
         let (key, evicted) = match self.session_management.store.create_session(
             namespace,
@@ -749,7 +776,7 @@ impl KylverState {
         ) {
             Ok(result) => result,
             Err(err) => {
-                error!(error = %err, "failed to allocate CSPRNG session_id");
+                error!(error = %err, "failed to create session");
                 data_init.init(id, SessionHandleData::inert());
                 return;
             }
