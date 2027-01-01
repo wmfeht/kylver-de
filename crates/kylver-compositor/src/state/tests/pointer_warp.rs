@@ -986,6 +986,54 @@ fn warps_across_scaled_transformed_multi_monitor_outputs_and_scaled_window_pose(
         (local.0 - 80.0).abs() < 0.2 && (local.1 - 60.0).abs() < 0.2,
         "transformed pose delivered local expected (80, 60), got {local:?}"
     );
+    let pose_qh = pose_fix.client.handle();
+    let pose_region = pose_fix
+        .client
+        .data
+        .globals
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_region(&pose_qh, ());
+    pose_region.add(40, 40, 200, 180);
+    let pose_confine = pose_fix
+        .client
+        .data
+        .constraints
+        .as_ref()
+        .expect("constraints")
+        .confine_pointer(
+            &pose_fix.window.surface,
+            pose_fix.client.data.pointer.as_ref().expect("pointer"),
+            Some(&pose_region),
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &pose_qh,
+            (),
+        );
+    pose_fix.pump();
+    assert!(pose_fix.client.data.confined);
+    pose_fix.client.data.reset_counters();
+    pose_fix
+        .client
+        .data
+        .warp(&pose_fix.window.surface, 120.0, 100.0, pose_serial);
+    pose_fix.pump();
+    let (cex, cey) = pose.project_point(120.0, 100.0).expect("confined proj");
+    assert_point_close(
+        pose_fix.state.pointer_location,
+        (f64::from(cex), f64::from(cey)),
+        "confined transformed pose warp",
+    );
+    pose_fix.client.data.reset_counters();
+    pose_fix
+        .client
+        .data
+        .warp(&pose_fix.window.surface, 10.0, 10.0, pose_serial);
+    pose_fix.pump();
+    assert_eq!(pose_fix.client.data.motions, 0);
+    pose_confine.destroy();
+    pose_region.destroy();
+    pose_fix.pump();
 }
 
 #[test]
@@ -1300,5 +1348,212 @@ fn handles_destroy_cleanup_and_no_hover_stealing_or_activity_bump() {
     fix.window.top.destroy();
     fix.window.xdg.destroy();
     fix.window.surface.destroy();
+    fix.pump();
+}
+
+#[test]
+fn rejects_occluded_cross_client_warp_and_unmapped_intermediate_subsurface() {
+    let mut fix = WarpFixture::new("kylver-warp-occlusion", (400, 300));
+    let qh = fix.client.handle();
+    let mid_unmapped = fix
+        .client
+        .data
+        .globals
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&qh, ());
+    let _mid_role = fix
+        .client
+        .data
+        .subcompositor
+        .as_ref()
+        .expect("subcompositor")
+        .get_subsurface(&mid_unmapped, &fix.window.surface, &qh, ());
+    mid_unmapped.commit();
+
+    let leaf = fix
+        .client
+        .data
+        .globals
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_surface(&qh, ());
+    let leaf_role = fix
+        .client
+        .data
+        .subcompositor
+        .as_ref()
+        .expect("subcompositor")
+        .get_subsurface(&leaf, &mid_unmapped, &qh, ());
+    leaf_role.set_position(10, 10);
+    let (_lpool, lbuf) = fix.client.data.globals.buffer(&qh, c"warp-leaf", (80, 80));
+    leaf.attach(Some(&lbuf), 0, 0);
+    leaf.commit();
+    fix.window.surface.commit();
+    fix.pump();
+
+    let mut other = TestClient::new(&fix.display, WarpClient::default());
+    other.pump(&mut fix.display, &mut fix.state, 8);
+    let other_qh = other.handle();
+    other.data.setup_pointer(&other_qh);
+    let other_win = other.data.globals.window(&other_qh);
+    let (_opool, obuf) = other
+        .data
+        .globals
+        .buffer(&other_qh, c"warp-occ-b", (300, 200));
+    other_win.attach(&obuf);
+    other.pump_pair(&mut fix.client, &mut fix.display, &mut fix.state);
+    let win_b = fix
+        .state
+        .windows
+        .keys()
+        .copied()
+        .find(|&id| id != fix.win_id)
+        .expect("second window id");
+    fix.state.dispatch(Action::SetFloatingRect {
+        id: fix.win_id,
+        rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+    });
+    fix.state.dispatch(Action::SetFloatingRect {
+        id: win_b,
+        rect: Rect::new(260.0, 140.0, 300.0, 200.0),
+    });
+    let b_lock = other
+        .data
+        .constraints
+        .as_ref()
+        .expect("other constraints")
+        .lock_pointer(
+            &other_win.surface,
+            other.data.pointer.as_ref().expect("other pointer"),
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &other_qh,
+            (),
+        );
+    other.pump_pair(&mut fix.client, &mut fix.display, &mut fix.state);
+    settle(&mut fix.state);
+
+    let origin = fix.root_origin();
+    let start: Point<f64, Logical> = (origin.x + 25.0, origin.y + 60.0).into();
+    let serial = fix.enter_at(start);
+    // Raise win_b above win_a while pointer focus remains on win_a.
+    fix.state.dispatch(Action::FocusWindow { id: win_b });
+    settle(&mut fix.state);
+
+    other.data.reset_counters();
+    fix.client.data.warp(&leaf, 20.0, 20.0, serial);
+    fix.client
+        .data
+        .warp(&fix.window.surface, 260.0, 140.0, serial);
+    other.pump_pair(&mut fix.client, &mut fix.display, &mut fix.state);
+    assert_point_close(
+        fix.state.pointer_location,
+        (start.x, start.y),
+        "unmapped ancestor and occluded warp rejected",
+    );
+    assert_eq!(other.data.enters, 0);
+    assert_eq!(other.data.motions, 0);
+    assert!(!other.data.locked);
+
+    b_lock.destroy();
+    other.pump_pair(&mut fix.client, &mut fix.display, &mut fix.state);
+}
+
+#[test]
+fn confined_clamped_warp_reports_clamped_local_and_seam_warp_keeps_window_focus() {
+    let mut fix = WarpFixture::new("kylver-warp-clamp-seam", (400, 300));
+    let second_id = fix.state.outputs.register_output(
+        &fix.display.handle(),
+        OutputSummary {
+            name: "DP-2".to_owned(),
+            width: 1440,
+            height: 2560,
+            refresh_mhz: 60_000,
+            scale_120: 240,
+            transform: 1,
+            x: 1280,
+            y: 0,
+            enabled: true,
+            ..OutputSummary::default()
+        },
+    );
+    let second = fix.state.outputs.get(second_id).expect("DP-2");
+    let spec = second.to_core_state(1, 1, kylver_core::OutputInsets::default());
+    fix.state.dispatch(Action::OutputUpdated(spec));
+
+    // Straddling seam between DP-1 and DP-2 must preserve focused_window while moving pointer.
+    fix.state.dispatch(Action::SetFloatingRect {
+        id: fix.win_id,
+        rect: Rect::new(1100.0, 100.0, 400.0, 300.0),
+    });
+    settle(&mut fix.state);
+    let seam_origin = fix.root_origin();
+    let seam_serial = fix.enter_at((seam_origin.x + 20.0, seam_origin.y + 20.0).into());
+    fix.client
+        .data
+        .warp(&fix.window.surface, 320.0, 120.0, seam_serial);
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (seam_origin.x + 320.0, seam_origin.y + 120.0),
+        "seam warp crosses onto DP-2",
+    );
+    assert_eq!(fix.state.core.focused_window(), Some(fix.win_id));
+
+    // Confined pointer hanging off DP-2 right edge delivers exact clamped surface-local coords.
+    fix.state.dispatch(Action::RelocateWindowToWorkspace {
+        windows: vec![fix.win_id],
+        output: Some(second_id),
+        workspace: 1,
+        restore_focus: None,
+        restore_fullscreen: Box::new([]),
+        restore_last_fullscreen_focus: None,
+        restore_maximized: Box::new([]),
+        restore_last_maximized_focus: None,
+    });
+    fix.state.dispatch(Action::SetFloatingRect {
+        id: fix.win_id,
+        rect: Rect::new(2360.0, 100.0, 400.0, 300.0),
+    });
+    settle(&mut fix.state);
+    let edge_origin = fix.root_origin();
+    let edge_serial = fix.enter_at((edge_origin.x + 40.0, edge_origin.y + 40.0).into());
+    let qh = fix.client.handle();
+    let confine = fix
+        .client
+        .data
+        .constraints
+        .as_ref()
+        .expect("constraints")
+        .confine_pointer(
+            &fix.window.surface,
+            fix.client.data.pointer.as_ref().expect("pointer"),
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &qh,
+            (),
+        );
+    fix.pump();
+    assert!(fix.client.data.confined);
+    fix.client.data.reset_counters();
+    fix.client
+        .data
+        .warp(&fix.window.surface, 320.0, 100.0, edge_serial);
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (2559.0, edge_origin.y + 100.0),
+        "confined edge warp clamped global",
+    );
+    let local = fix.client.data.last_local.expect("clamped motion local");
+    let expected_lx = 2559.0 - edge_origin.x;
+    assert!(
+        (local.0 - expected_lx).abs() < 0.25 && (local.1 - 100.0).abs() < 0.25,
+        "expected clamped local ({expected_lx:.2}, 100.00), got {local:?}"
+    );
+    confine.destroy();
     fix.pump();
 }

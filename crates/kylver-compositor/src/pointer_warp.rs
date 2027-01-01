@@ -13,7 +13,7 @@ use smithay::{
     },
     utils::{Logical, Point, SERIAL_COUNTER, Serial},
     wayland::{
-        compositor::{RegionAttributes, SurfaceAttributes, with_states},
+        compositor::{RegionAttributes, SurfaceAttributes, get_parent, with_states},
         seat::WaylandFocus,
     },
 };
@@ -121,10 +121,38 @@ fn scale_client_point(
     }
 }
 
+fn subsurface_chain_mapped(surface: &WlSurface, root: &WlSurface) -> bool {
+    let mut cur = surface.clone();
+    for _ in 0..KylverState::MAX_SURFACE_PARENT_DEPTH {
+        if cur.id() == root.id() {
+            return true;
+        }
+        let Some(parent) = get_parent(&cur) else {
+            return false;
+        };
+        if parent == cur {
+            return false;
+        }
+        if cur.id() != surface.id() {
+            let mapped = with_states(&cur, |states| {
+                surface_local_logical_size(states, false, None)
+            })
+            .is_some_and(|sz| sz.w > 0 && sz.h > 0);
+            if !mapped {
+                return false;
+            }
+        }
+        cur = parent;
+    }
+    false
+}
+
 struct ResolvedWarpRequest {
     focus: FocusTarget,
     focused_wl: WlSurface,
+    target_root: WlSurface,
     root_local: Point<f64, Logical>,
+    unclamped_global: Point<f64, Logical>,
     global: Point<f64, Logical>,
     placement: WarpRootPlacement,
 }
@@ -192,6 +220,9 @@ impl KylverState {
         if target_root != focused_root || !target_root.same_client_as(&surface.id()) {
             return None;
         }
+        if !subsurface_chain_mapped(surface, &target_root) {
+            return None;
+        }
         let placement = self.warp_root_placement(&target_root)?;
         let is_root = surface.id() == target_root.id();
         let (width, height) = resolved_surface_size(surface, is_root, &placement)?;
@@ -207,15 +238,82 @@ impl KylverState {
             validated_local.y + f64::from(target_sub_offset.y),
         )
             .into();
-        let global = placement.project_root_local(root_local)?;
-        let global = self.clamp_pointer(global);
+        let unclamped_global = placement.project_root_local(root_local)?;
+        let global = self.clamp_pointer(unclamped_global);
         Some(ResolvedWarpRequest {
             focus,
             focused_wl,
+            target_root,
             root_local,
+            unclamped_global,
             global,
             placement,
         })
+    }
+
+    fn warp_hit_matches_target_root(
+        &self,
+        under: Option<&(FocusTarget, Point<f64, Logical>)>,
+        target_root: &WlSurface,
+    ) -> bool {
+        let Some((target, _)) = under else {
+            return false;
+        };
+        let Some(hit_wl) = target.wl_surface() else {
+            return false;
+        };
+        if !hit_wl.same_client_as(&target_root.id()) {
+            return false;
+        }
+        subsurface_root_and_offset(&hit_wl)
+            .is_some_and(|(hit_root, _)| hit_root.id() == target_root.id())
+    }
+
+    fn resolve_confined_warp_local(
+        &self,
+        req: &ResolvedWarpRequest,
+        focused_sub_offset: Point<i32, Logical>,
+        focused_size: (f64, f64),
+        region: Option<&RegionAttributes>,
+    ) -> Option<Point<f64, Logical>> {
+        let xw_scale = self.xwayland_surface_scale(&req.focused_wl);
+        let raw_root_local: Point<f64, Logical> = (
+            req.root_local.x - f64::from(focused_sub_offset.x),
+            req.root_local.y - f64::from(focused_sub_offset.y),
+        )
+            .into();
+        let requested_local = validate_warp_coords(
+            raw_root_local.x,
+            raw_root_local.y,
+            focused_size.0,
+            focused_size.1,
+        )?;
+        let requested_raw = scale_client_point(requested_local, xw_scale);
+        if region.is_some_and(|r| !r.contains(requested_raw.to_i32_round())) {
+            return None;
+        }
+        if req.global == req.unclamped_global {
+            return Some(requested_local);
+        }
+        // Unproject clamped global coordinates through the exact root placement so delivered
+        // surface-local motion and region checks match the actual landed cursor position.
+        let clamped_root_local = req.placement.unproject_root_local(req.global)?;
+        let clamped_raw_local: Point<f64, Logical> = (
+            clamped_root_local.x - f64::from(focused_sub_offset.x),
+            clamped_root_local.y - f64::from(focused_sub_offset.y),
+        )
+            .into();
+        let clamped_local = validate_warp_coords(
+            clamped_raw_local.x,
+            clamped_raw_local.y,
+            focused_size.0,
+            focused_size.1,
+        )?;
+        let clamped_raw = scale_client_point(clamped_local, xw_scale);
+        if region.is_some_and(|r| !r.contains(clamped_raw.to_i32_round())) {
+            return None;
+        }
+        Some(clamped_local)
     }
 
     fn apply_confined_pointer_warp(
@@ -228,45 +326,22 @@ impl KylverState {
             return;
         };
         let is_root = req.focused_wl.id() == focused_root.id();
-        let Some((width, height)) = resolved_surface_size(&req.focused_wl, is_root, &req.placement)
+        let Some(focused_size) = resolved_surface_size(&req.focused_wl, is_root, &req.placement)
         else {
             return;
         };
-        let raw_root_local: Point<f64, Logical> = (
-            req.root_local.x - f64::from(focused_sub_offset.x),
-            req.root_local.y - f64::from(focused_sub_offset.y),
-        )
-            .into();
         let Some(focused_local) =
-            validate_warp_coords(raw_root_local.x, raw_root_local.y, width, height)
+            self.resolve_confined_warp_local(req, focused_sub_offset, focused_size, region)
         else {
             return;
         };
-        let focused_raw =
-            scale_client_point(focused_local, self.xwayland_surface_scale(&req.focused_wl));
-        if region.is_some_and(|r| !r.contains(focused_raw.to_i32_round())) {
-            return;
-        }
         let origin: Point<f64, Logical> = (
             req.global.x - focused_local.x,
             req.global.y - focused_local.y,
         )
             .into();
-        // If output clamping pulled the target back, verify the clamped point remains confined.
-        if let Some(r) = region
-            && let Some(bounds) = self.surface_bounds_for_wl(&req.focused_wl)
-        {
-            let clamped_local: Point<f64, Logical> =
-                (req.global.x - bounds.loc.x, req.global.y - bounds.loc.y).into();
-            let clamped_raw =
-                scale_client_point(clamped_local, self.xwayland_surface_scale(&req.focused_wl));
-            if !r.contains(clamped_raw.to_i32_round()) {
-                return;
-            }
-        }
         self.auto_centered_pointer = None;
         self.pointer_location = req.global;
-        self.sync_pointer_output_focus(req.global);
         self.sync_image_copy_cursors();
         self.last_pointer_surface_local = Some(focused_local);
         let motion_serial = SERIAL_COUNTER.next_serial();
@@ -286,12 +361,14 @@ impl KylverState {
         self.needs_redraw = true;
     }
 
-    fn apply_unconstrained_pointer_warp(&mut self, next: Point<f64, Logical>) {
+    fn apply_unconstrained_pointer_warp(
+        &mut self,
+        next: Point<f64, Logical>,
+        under: Option<(FocusTarget, Point<f64, Logical>)>,
+    ) {
         self.auto_centered_pointer = None;
         self.pointer_location = next;
-        self.sync_pointer_output_focus(next);
         self.sync_image_copy_cursors();
-        let under = self.surface_under_point(next);
         if !self.pointer.is_grabbed() {
             self.record_pointer_motion_target(under.as_ref(), next);
         }
@@ -334,7 +411,11 @@ impl KylverState {
                 self.apply_confined_pointer_warp(&req, region.as_ref());
             }
             ActivePointerConstraint::None => {
-                self.apply_unconstrained_pointer_warp(req.global);
+                let under = self.surface_under_point(req.global);
+                if !self.warp_hit_matches_target_root(under.as_ref(), &req.target_root) {
+                    return;
+                }
+                self.apply_unconstrained_pointer_warp(req.global, under);
             }
         }
     }

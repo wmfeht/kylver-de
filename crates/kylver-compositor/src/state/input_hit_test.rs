@@ -130,6 +130,22 @@ pub(crate) enum WarpRootPlacement {
     },
 }
 
+fn managed_identity_root_origin(
+    pose: &WindowPose,
+    offset: (f32, f32),
+    insets: kylver_ssd::SsdInsets,
+    anchor_delta: (f32, f32),
+    geo_offset: Point<i32, Logical>,
+) -> Point<f64, Logical> {
+    let content_origin_x = pose.rect.x + offset.0 + insets.left + anchor_delta.0;
+    let content_origin_y = pose.rect.y + offset.1 + insets.top + anchor_delta.1;
+    (
+        f64::from(content_origin_x.round() as i32 - geo_offset.x),
+        f64::from(content_origin_y.round() as i32 - geo_offset.y),
+    )
+        .into()
+}
+
 impl WarpRootPlacement {
     #[must_use]
     pub(crate) const fn is_x11(&self) -> bool {
@@ -164,17 +180,14 @@ impl WarpRootPlacement {
                 ..
             } => {
                 if pose.is_identity_transform() {
-                    let content_origin_x = pose.rect.x + offset.0 + insets.left + anchor_delta.0;
-                    let content_origin_y = pose.rect.y + offset.1 + insets.top + anchor_delta.1;
-                    Some(
-                        (
-                            f64::from(content_origin_x.round() as i32 - geo_offset.x)
-                                + root_local.x,
-                            f64::from(content_origin_y.round() as i32 - geo_offset.y)
-                                + root_local.y,
-                        )
-                            .into(),
-                    )
+                    let origin = managed_identity_root_origin(
+                        pose,
+                        *offset,
+                        *insets,
+                        *anchor_delta,
+                        *geo_offset,
+                    );
+                    Some((origin.x + root_local.x, origin.y + root_local.y).into())
                 } else {
                     let pose_local_x = root_local.x + f64::from(insets.left + anchor_delta.0)
                         - f64::from(geo_offset.x);
@@ -185,6 +198,47 @@ impl WarpRootPlacement {
                         (pose_local_x as f32, pose_local_y as f32),
                     )?;
                     Some((f64::from(gx), f64::from(gy)).into())
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn unproject_root_local(
+        &self,
+        global: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        match self {
+            Self::Flat { origin, .. } => Some((global.x - origin.x, global.y - origin.y).into()),
+            Self::ManagedWindow {
+                pose,
+                offset,
+                insets,
+                anchor_delta,
+                geo_offset,
+                ..
+            } => {
+                if pose.is_identity_transform() {
+                    let origin = managed_identity_root_origin(
+                        pose,
+                        *offset,
+                        *insets,
+                        *anchor_delta,
+                        *geo_offset,
+                    );
+                    Some((global.x - origin.x, global.y - origin.y).into())
+                } else {
+                    let (pose_local_x, pose_local_y) =
+                        pose.unproject_point_f64(*offset, (global.x, global.y))?;
+                    Some(
+                        (
+                            pose_local_x - f64::from(insets.left + anchor_delta.0)
+                                + f64::from(geo_offset.x),
+                            pose_local_y - f64::from(insets.top + anchor_delta.1)
+                                + f64::from(geo_offset.y),
+                        )
+                            .into(),
+                    )
                 }
             }
         }

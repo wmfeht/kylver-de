@@ -66,7 +66,7 @@ const fn should_preserve_obstructing(
 }
 
 impl KylverState {
-    pub(super) const MAX_SURFACE_PARENT_DEPTH: usize = 64;
+    pub(crate) const MAX_SURFACE_PARENT_DEPTH: usize = 64;
 
     pub(super) fn focused_window_target(&self) -> Option<FocusTarget> {
         self.core

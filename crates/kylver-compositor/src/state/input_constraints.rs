@@ -231,13 +231,12 @@ impl KylverState {
         ))
     }
 
-    fn activate_surface_constraint_at_origin(
+    fn activate_surface_constraint_at_local(
         &self,
         surface: &WlSurface,
         pointer: &PointerHandle<Self>,
-        origin: Point<f64, Logical>,
+        raw_local: Point<f64, Logical>,
     ) {
-        let raw_local = self.pointer_location - origin;
         let local = if let Some((sx, sy)) = self.xwayland_surface_scale(surface) {
             Point::<f64, Logical>::from((raw_local.x * sx, raw_local.y * sy))
         } else {
@@ -256,6 +255,15 @@ impl KylverState {
                 c.activate();
             }
         });
+    }
+
+    fn activate_surface_constraint_at_origin(
+        &self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        origin: Point<f64, Logical>,
+    ) {
+        self.activate_surface_constraint_at_local(surface, pointer, self.pointer_location - origin);
     }
 
     fn exclusive_allows_surface(&self, surface: Option<&WlSurface>) -> bool {
@@ -364,11 +372,19 @@ impl PointerConstraintsHandler for KylverState {
         if !pointer_focus_matches_surface(pointer, surface) {
             return;
         }
-        let origin = self
-            .surface_bounds_for_wl(surface)
-            .map(|r| r.loc)
-            .unwrap_or_default();
-        self.activate_surface_constraint_at_origin(surface, pointer, origin);
+        let local = self
+            .transformed_surface_local_for_target(
+                &FocusTarget::Wayland(surface.clone()),
+                self.pointer_location,
+            )
+            .unwrap_or_else(|| {
+                let origin = self
+                    .surface_bounds_for_wl(surface)
+                    .map(|r| r.loc)
+                    .unwrap_or_default();
+                self.pointer_location - origin
+            });
+        self.activate_surface_constraint_at_local(surface, pointer, local);
         self.needs_redraw = true;
     }
 
