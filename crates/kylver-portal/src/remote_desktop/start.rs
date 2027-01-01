@@ -167,12 +167,15 @@ impl StartRequest<'_> {
         })?;
         let now = current_unix_ms();
         let requested_types = params.device_types();
-        let (granted_devices, sources) = self
-            .backend
-            .restore_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .redeem_if(self.app_id, token, now, |record| {
+        let persist = Self::effective_persist_mode(params);
+        let consume_on_match = persist == PersistMode::DoNotPersist;
+        let (granted_devices, sources) = {
+            let mut store = self
+                .backend
+                .restore_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let validate = |record: &RestoreTokenRecord| {
                 let saved_devices = record.remote_device_types?;
                 if (requested_types & !saved_devices) != 0 {
                     return None;
@@ -184,7 +187,13 @@ impl StartRequest<'_> {
                     Vec::new()
                 };
                 Some((granted_devices, sources))
-            })?;
+            };
+            if consume_on_match {
+                store.redeem_and_consume_if(self.app_id, token, now, validate)?
+            } else {
+                store.redeem_if(self.app_id, token, now, validate)?
+            }
+        };
         debug!(
             session = self.session_key,
             app_id = self.app_id,
@@ -192,15 +201,6 @@ impl StartRequest<'_> {
             stream_count = sources.len(),
             "auto-matched RemoteDesktop session from restore token"
         );
-        let persist = Self::effective_persist_mode(params);
-        if persist == PersistMode::DoNotPersist {
-            let _ = self
-                .backend
-                .restore_store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .revoke(self.app_id, token);
-        }
         Some(Selection {
             granted_devices,
             sources,

@@ -1352,3 +1352,55 @@ fn portal_picker_normalizes_captured_keys_flags_duplicates_and_toggles_wallpaper
         "Release anytime with Ctrl+Alt+Escape"
     );
 }
+
+fn collect_text_values(node: &ViewNode, out: &mut Vec<String>) {
+    match node {
+        ViewNode::Text { text, .. } => out.push(text.clone()),
+        ViewNode::Row { children, .. }
+        | ViewNode::Col { children, .. }
+        | ViewNode::Stack { children, .. }
+        | ViewNode::Scroll { children, .. }
+        | ViewNode::Grid { children, .. }
+        | ViewNode::Box { children, .. } => {
+            for child in children {
+                collect_text_values(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn portal_picker_sanitizes_app_id_on_utf8_boundary() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    let mut mgr = load_manager(bridge.clone());
+    let ctx = default_modal_ctx();
+    let expected = "a".repeat(255);
+    let boundary_app_id = format!("{expected}é");
+    assert_eq!(boundary_app_id.len(), 257);
+    bridge.push_request(json!({
+        "request_id": "utf8-app-id-1",
+        "app_id": boundary_app_id,
+        "mode": "wallpaper-preview",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": false,
+        "cursor_mode": 1,
+        "candidates": [],
+        "wallpaper": { "target": "background", "filename": "sky.png", "width": 800, "height": 600 }
+    }));
+    let id = "kylver.portal-picker";
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open wp");
+    let tree = mgr.render_modal(id, &ctx).expect("render wp");
+    let mut texts = Vec::new();
+    collect_text_values(&tree, &mut texts);
+    assert!(
+        texts.iter().all(|t| !t.contains('\u{fffd}')),
+        "rendered text must not contain replacement char: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.contains(&expected)),
+        "expected clean 255-byte prefix without split multi-byte char: {texts:?}"
+    );
+}

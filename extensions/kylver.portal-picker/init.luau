@@ -324,7 +324,15 @@ local function sanitize_display_text(raw: string, max_bytes: number): string
 	stripped = string.gsub(stripped, "\239\187\191", "")
 	stripped = trim(stripped)
 	if #stripped > max_bytes then
-		return string.sub(stripped, 1, max_bytes)
+		local cutoff = max_bytes
+		while cutoff > 0 do
+			local next_byte = string.byte(stripped, cutoff + 1)
+			if next_byte == nil or next_byte < 0x80 or next_byte > 0xBF then
+				break
+			end
+			cutoff -= 1
+		end
+		return string.sub(stripped, 1, cutoff)
 	end
 	return stripped
 end

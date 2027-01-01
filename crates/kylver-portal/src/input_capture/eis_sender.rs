@@ -264,11 +264,18 @@ fn register_eis_rw(context: eis::Context) -> io::Result<AsyncFd<eis::Context>> {
 }
 
 fn try_flush_eis(context: &eis::Context) -> Result<bool, io::Error> {
-    match context.flush() {
-        Ok(()) => Ok(false),
-        Err(err) if io::Error::from(err).kind() == io::ErrorKind::WouldBlock => Ok(true),
-        Err(err) if io::Error::from(err).kind() == io::ErrorKind::Interrupted => Ok(true),
-        Err(err) => Err(err.into()),
+    loop {
+        match context.flush() {
+            Ok(()) => return Ok(false),
+            Err(err) => {
+                let io_err = io::Error::from(err);
+                match io_err.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => return Ok(true),
+                    _ => return Err(io_err),
+                }
+            }
+        }
     }
 }
 

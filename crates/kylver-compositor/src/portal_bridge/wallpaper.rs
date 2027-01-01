@@ -6,8 +6,15 @@ use std::{
     io::{BufReader, Read},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Component, Path},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
 };
+
+#[cfg(test)]
+use std::sync::{Condvar, Mutex};
 
 use image::{ImageFormat, ImageReader, Limits};
 use kylver_protocol::wayland::server::{
@@ -18,7 +25,6 @@ use kylver_tokens::{ThemeSnapshot, ThemeStore};
 use smithay::reexports::wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, New, Resource, WEnum, backend::ClientId,
 };
-use std::sync::Arc;
 use tracing::{debug, warn};
 
 use crate::state::KylverState;
@@ -80,43 +86,225 @@ enum WallpaperJobOutcome {
         target: PortalWallpaperTarget,
         canonical_path: String,
     },
+    Cancelled,
     Failed(WallpaperFailure),
 }
 
+struct WallpaperJob {
+    job_seq: u64,
+    app_id: String,
+    raw_path: String,
+    target: PortalWallpaperTarget,
+    theme_store: ThemeStore,
+    cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_gate: Option<Arc<WorkerGate>>,
+}
+
 struct WallpaperJobDone {
-    job_id: u64,
+    job_seq: u64,
     app_id: String,
     outcome: WallpaperJobOutcome,
 }
 
 #[derive(Debug)]
+struct InFlightHandle {
+    resource: KylverPortalWallpaperRequestV1,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct ActiveJobGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        let _ = self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct WorkerGate {
+    state: Mutex<(bool, bool)>,
+    cvar: Condvar,
+}
+
+#[cfg(test)]
+impl WorkerGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn enter_and_wait(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.0 = true;
+        self.cvar.notify_all();
+        while !guard.1 {
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) fn wait_until_entered(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !guard.0 {
+            guard = self
+                .cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.1 = true;
+        self.cvar.notify_all();
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct PortalWallpaperJobs {
-    next_id: u64,
-    in_flight: HashMap<u64, KylverPortalWallpaperRequestV1>,
+    next_seq: u64,
+    last_applied_seq: u64,
+    active_jobs: Arc<AtomicUsize>,
+    in_flight: HashMap<u64, InFlightHandle>,
+    job_tx: Option<mpsc::Sender<WallpaperJob>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     result_tx: mpsc::Sender<WallpaperJobDone>,
     result_rx: mpsc::Receiver<WallpaperJobDone>,
+    #[cfg(test)]
+    next_test_gate: Option<Arc<WorkerGate>>,
 }
 
 impl Default for PortalWallpaperJobs {
     fn default() -> Self {
         let (result_tx, result_rx) = mpsc::channel();
         Self {
-            next_id: 1,
+            next_seq: 1,
+            last_applied_seq: 0,
+            active_jobs: Arc::new(AtomicUsize::new(0)),
             in_flight: HashMap::new(),
+            job_tx: None,
+            worker: None,
             result_tx,
             result_rx,
+            #[cfg(test)]
+            next_test_gate: None,
+        }
+    }
+}
+
+impl Drop for PortalWallpaperJobs {
+    fn drop(&mut self) {
+        for entry in self.in_flight.values() {
+            entry.cancelled.store(true, Ordering::Release);
+        }
+        #[cfg(test)]
+        if let Some(gate) = self.next_test_gate.take() {
+            gate.release();
+        }
+        self.job_tx.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
 
 impl PortalWallpaperJobs {
-    #[cfg(test)]
+    #[must_use]
     pub(crate) fn has_in_flight(&self) -> bool {
-        !self.in_flight.is_empty()
+        !self.in_flight.is_empty() || self.active_jobs.load(Ordering::Acquire) > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_job_gate(&mut self, gate: Arc<WorkerGate>) {
+        self.next_test_gate = Some(gate);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_completed_persisted_for_test(
+        &mut self,
+        job_seq: u64,
+        app_id: String,
+        target: PortalWallpaperTarget,
+        snapshot: Arc<ThemeSnapshot>,
+    ) {
+        let _ = self.result_tx.send(WallpaperJobDone {
+            job_seq,
+            app_id,
+            outcome: WallpaperJobOutcome::Persisted { target, snapshot },
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_job_count(&self) -> usize {
+        self.active_jobs.load(Ordering::Acquire)
     }
 
     fn prune_dead(&mut self) {
-        self.in_flight.retain(|_, res| res.is_alive());
+        self.in_flight.retain(|_, entry| {
+            if entry.resource.is_alive() {
+                true
+            } else {
+                entry.cancelled.store(true, Ordering::Release);
+                false
+            }
+        });
+    }
+
+    fn cancel_by_resource(&mut self, resource: &KylverPortalWallpaperRequestV1) {
+        self.in_flight.retain(|_, entry| {
+            if entry.resource.id() == resource.id() || !entry.resource.is_alive() {
+                entry.cancelled.store(true, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    fn ensure_worker(&mut self) -> Result<&mpsc::Sender<WallpaperJob>, std::io::Error> {
+        if self.job_tx.is_none() {
+            let (job_tx, job_rx) = mpsc::channel();
+            let result_tx = self.result_tx.clone();
+            let active_jobs = Arc::clone(&self.active_jobs);
+            let worker = std::thread::Builder::new()
+                .name("kylver-portal-wp".to_owned())
+                .spawn(move || worker_loop(job_rx, result_tx, active_jobs))?;
+            self.job_tx = Some(job_tx);
+            self.worker = Some(worker);
+        }
+        Ok(self.job_tx.as_ref().expect("worker sender initialized"))
+    }
+}
+
+fn worker_loop(
+    job_rx: mpsc::Receiver<WallpaperJob>,
+    result_tx: mpsc::Sender<WallpaperJobDone>,
+    active_jobs: Arc<AtomicUsize>,
+) {
+    while let Ok(job) = job_rx.recv() {
+        let _active_guard = ActiveJobGuard(Arc::clone(&active_jobs));
+        #[cfg(test)]
+        if let Some(gate) = job.test_gate.as_ref() {
+            gate.enter_and_wait();
+        }
+        let outcome = run_wallpaper_job(job.raw_path, job.target, job.theme_store, &job.cancelled);
+        let _ = result_tx.send(WallpaperJobDone {
+            job_seq: job.job_seq,
+            app_id: job.app_id,
+            outcome,
+        });
     }
 }
 
@@ -325,7 +513,11 @@ fn run_wallpaper_job(
     raw_path: String,
     target: PortalWallpaperTarget,
     theme_store: ThemeStore,
+    cancelled: &AtomicBool,
 ) -> WallpaperJobOutcome {
+    if cancelled.load(Ordering::Acquire) {
+        return WallpaperJobOutcome::Cancelled;
+    }
     let canonical_path = match validate_wallpaper_request(&raw_path, target) {
         Ok(path) => path,
         Err(err) => return WallpaperJobOutcome::Failed(err),
@@ -336,6 +528,9 @@ fn run_wallpaper_job(
             target,
             PortalWallpaperTarget::Background | PortalWallpaperTarget::Both
         );
+        if cancelled.load(Ordering::Acquire) {
+            return WallpaperJobOutcome::Cancelled;
+        }
         if let Err(err) =
             theme_store.persist_user_wallpaper_update(&active_preset, clear_theme_toml, |entry| {
                 crate::state::apply_portal_wallpaper_target(entry, target, &canonical_path);
@@ -349,6 +544,8 @@ fn run_wallpaper_job(
         }
         let snapshot = theme_store.reload();
         WallpaperJobOutcome::Persisted { target, snapshot }
+    } else if cancelled.load(Ordering::Acquire) {
+        WallpaperJobOutcome::Cancelled
     } else {
         WallpaperJobOutcome::InMemory {
             target,
@@ -379,8 +576,10 @@ pub(super) fn handle_set_wallpaper(
         );
         return;
     };
-    state.portal_bridge.wallpaper_jobs.prune_dead();
-    if state.portal_bridge.wallpaper_jobs.in_flight.len() >= MAX_CONCURRENT_WALLPAPER_REQUESTS {
+    let jobs = &mut state.portal_bridge.wallpaper_jobs;
+    jobs.prune_dead();
+    // Bound by live worker jobs rather than Wayland handle count so destroyed handles cannot bypass the cap.
+    if jobs.active_jobs.load(Ordering::Acquire) >= MAX_CONCURRENT_WALLPAPER_REQUESTS {
         debug!(
             client_id = ?client.id(),
             app_id = %app_id,
@@ -393,36 +592,65 @@ pub(super) fn handle_set_wallpaper(
         return;
     }
 
-    let job_id = state.portal_bridge.wallpaper_jobs.next_id;
-    state.portal_bridge.wallpaper_jobs.next_id = job_id.wrapping_add(1).max(1);
-    let result_tx = state.portal_bridge.wallpaper_jobs.result_tx.clone();
-    let theme_store = state.theme_store.clone();
-    let raw_path = args.path;
-    let app_id_job = app_id.clone();
-
-    state
-        .portal_bridge
-        .wallpaper_jobs
-        .in_flight
-        .insert(job_id, req_resource.clone());
-
-    if let Err(err) = std::thread::Builder::new()
-        .name("kylver-portal-wp".to_owned())
-        .spawn(move || {
-            let outcome = run_wallpaper_job(raw_path, target, theme_store);
-            let _ = result_tx.send(WallpaperJobDone {
-                job_id,
-                app_id: app_id_job,
-                outcome,
-            });
-        })
-    {
-        let _ = state.portal_bridge.wallpaper_jobs.in_flight.remove(&job_id);
+    if let Err(err) = jobs.ensure_worker() {
         warn!(client_id = ?client.id(), app_id = %app_id, error = %err, "failed to spawn wallpaper validation worker");
         if req_resource.is_alive() {
             req_resource.failed(
                 ErrorCode::ApplyFailed,
                 "failed to spawn wallpaper worker thread".to_owned(),
+            );
+        }
+        return;
+    }
+
+    let Some(job_seq) = jobs.next_seq.checked_add(1).map(|next| {
+        let cur = jobs.next_seq;
+        jobs.next_seq = next;
+        cur
+    }) else {
+        req_resource.failed(
+            ErrorCode::LimitExceeded,
+            "wallpaper request sequence exhausted".to_owned(),
+        );
+        return;
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    #[cfg(test)]
+    let test_gate = jobs.next_test_gate.take();
+    jobs.active_jobs.fetch_add(1, Ordering::AcqRel);
+    jobs.in_flight.insert(
+        job_seq,
+        InFlightHandle {
+            resource: req_resource.clone(),
+            cancelled: Arc::clone(&cancelled),
+        },
+    );
+
+    let job = WallpaperJob {
+        job_seq,
+        app_id: app_id.clone(),
+        raw_path: args.path,
+        target,
+        theme_store: state.theme_store.clone(),
+        cancelled,
+        #[cfg(test)]
+        test_gate,
+    };
+    let send_res = jobs
+        .job_tx
+        .as_ref()
+        .expect("worker sender initialized")
+        .send(job);
+    if send_res.is_err() {
+        let _ = jobs.in_flight.remove(&job_seq);
+        let _ = jobs.active_jobs.fetch_sub(1, Ordering::AcqRel);
+        jobs.job_tx = None;
+        jobs.worker = None;
+        warn!(client_id = ?client.id(), app_id = %app_id, "wallpaper validation worker exited unexpectedly");
+        if req_resource.is_alive() {
+            req_resource.failed(
+                ErrorCode::ApplyFailed,
+                "wallpaper worker thread unavailable".to_owned(),
             );
         }
     }
@@ -435,43 +663,56 @@ pub(crate) fn poll_completed_wallpaper_jobs(state: &mut KylverState) -> bool {
     }
     let mut changed = false;
     for done in completed {
-        let Some(req_resource) = state
+        let req_entry = state
             .portal_bridge
             .wallpaper_jobs
             .in_flight
-            .remove(&done.job_id)
-        else {
-            continue;
-        };
+            .remove(&done.job_seq);
         match done.outcome {
             WallpaperJobOutcome::Persisted { target, snapshot } => {
-                let _ = state.finish_portal_wallpaper_snapshot(snapshot);
-                changed = true;
-                if req_resource.is_alive() {
+                // Keep compositor state synced with what was written even if the handle was destroyed post-persist.
+                if done.job_seq > state.portal_bridge.wallpaper_jobs.last_applied_seq {
+                    state.portal_bridge.wallpaper_jobs.last_applied_seq = done.job_seq;
+                    let _ = state.finish_portal_wallpaper_snapshot(snapshot);
+                    changed = true;
+                }
+                if let Some(entry) = req_entry
+                    && entry.resource.is_alive()
+                {
                     debug!(app_id = %done.app_id, target = target.as_str(), "applied portal wallpaper request");
-                    req_resource.done();
+                    entry.resource.done();
                 }
             }
             WallpaperJobOutcome::InMemory {
                 target,
                 canonical_path,
             } => {
-                state.apply_in_memory_portal_wallpaper(canonical_path, target);
-                changed = true;
-                if req_resource.is_alive() {
+                if let Some(entry) = req_entry
+                    && entry.resource.is_alive()
+                {
+                    if done.job_seq > state.portal_bridge.wallpaper_jobs.last_applied_seq {
+                        state.portal_bridge.wallpaper_jobs.last_applied_seq = done.job_seq;
+                        state.apply_in_memory_portal_wallpaper(canonical_path, target);
+                        changed = true;
+                    }
                     debug!(app_id = %done.app_id, target = target.as_str(), "applied in-memory portal wallpaper request");
-                    req_resource.done();
+                    entry.resource.done();
                 }
             }
+            WallpaperJobOutcome::Cancelled => {
+                debug!(app_id = %done.app_id, job_seq = done.job_seq, "skipped cancelled portal wallpaper request");
+            }
             WallpaperJobOutcome::Failed(err) => {
-                if req_resource.is_alive() {
+                if let Some(entry) = req_entry
+                    && entry.resource.is_alive()
+                {
                     debug!(
                         app_id = %done.app_id,
                         code = ?err.code,
                         error = %err.message,
                         "rejected portal wallpaper request"
                     );
-                    req_resource.failed(err.code, err.message);
+                    entry.resource.failed(err.code, err.message);
                 }
             }
         }
@@ -492,10 +733,14 @@ impl Dispatch<KylverPortalWallpaperRequestV1, ()> for KylverState {
     }
 
     fn destroyed(
-        _state: &mut Self,
+        state: &mut Self,
         _client_id: ClientId,
-        _resource: &KylverPortalWallpaperRequestV1,
+        resource: &KylverPortalWallpaperRequestV1,
         _data: &(),
     ) {
+        state
+            .portal_bridge
+            .wallpaper_jobs
+            .cancel_by_resource(resource);
     }
 }

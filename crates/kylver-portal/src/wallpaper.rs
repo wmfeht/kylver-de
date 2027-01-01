@@ -157,11 +157,52 @@ fn default_pinned_wallpaper_dir() -> Option<PathBuf> {
         .map(|home| PathBuf::from(home).join(".local/state/kylver/portal-wallpapers"))
 }
 
-fn pin_validated_wallpaper_bytes(
+struct WallpaperPreviewMeta {
+    filename: String,
+    width: u32,
+    height: u32,
+    preview_png: Option<Vec<u8>>,
+}
+
+struct StagedPinnedWallpaper {
+    tmp_path: Option<PathBuf>,
+    final_path: PathBuf,
+    expected_len: u64,
+}
+
+impl StagedPinnedWallpaper {
+    fn promote(mut self) -> Result<PathBuf, std::io::Error> {
+        if let Ok(meta) = fs::symlink_metadata(&self.final_path)
+            && meta.file_type().is_file()
+            && meta.len() == self.expected_len
+        {
+            if let Some(tmp_path) = self.tmp_path.take() {
+                let _ = fs::remove_file(tmp_path);
+            }
+            return Ok(self.final_path.clone());
+        }
+        if let Some(tmp_path) = self.tmp_path.take() {
+            fs::rename(&tmp_path, &self.final_path).inspect_err(|_| {
+                let _ = fs::remove_file(&tmp_path);
+            })?;
+        }
+        Ok(self.final_path.clone())
+    }
+}
+
+impl Drop for StagedPinnedWallpaper {
+    fn drop(&mut self) {
+        if let Some(tmp_path) = self.tmp_path.take() {
+            let _ = fs::remove_file(tmp_path);
+        }
+    }
+}
+
+fn stage_validated_wallpaper_bytes(
     pinned_root: Option<&std::path::Path>,
     extension: &str,
     bytes: &[u8],
-) -> Result<PathBuf, std::io::Error> {
+) -> Result<StagedPinnedWallpaper, std::io::Error> {
     let dir = pinned_root
         .map(std::path::Path::to_path_buf)
         .or_else(default_pinned_wallpaper_dir)
@@ -187,12 +228,17 @@ fn pin_validated_wallpaper_bytes(
         "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => extension,
         _ => "png",
     };
-    let final_path = dir.join(format!("wp-{hash:016x}-{}.{ext}", bytes.len()));
+    let expected_len = bytes.len() as u64;
+    let final_path = dir.join(format!("wp-{hash:016x}-{expected_len}.{ext}"));
     if let Ok(meta) = fs::symlink_metadata(&final_path)
         && meta.file_type().is_file()
-        && meta.len() == bytes.len() as u64
+        && meta.len() == expected_len
     {
-        return Ok(final_path);
+        return Ok(StagedPinnedWallpaper {
+            tmp_path: None,
+            final_path,
+            expected_len,
+        });
     }
     static PIN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = PIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -203,17 +249,16 @@ fn pin_validated_wallpaper_bytes(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(&tmp_path)?;
-    let write_res = file
-        .write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .and_then(|()| {
-            drop(file);
-            fs::rename(&tmp_path, &final_path)
-        });
-    if write_res.is_err() {
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
         let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    write_res.map(|()| final_path)
+    Ok(StagedPinnedWallpaper {
+        tmp_path: Some(tmp_path),
+        final_path,
+        expected_len,
+    })
 }
 
 #[derive(Clone)]
@@ -363,20 +408,54 @@ impl WallpaperBackend {
                 Err(_) => return PORTAL_RESPONSE_OTHER,
             },
         };
-        let validated =
-            match tokio::task::spawn_blocking(move || validate_wallpaper_file(&path, show_preview))
-                .await
-            {
-                Ok(Ok(validated)) => validated,
-                Ok(Err(err)) => {
-                    debug!(error = %err, "rejected wallpaper image file");
-                    return PORTAL_RESPONSE_OTHER;
-                }
-                Err(err) => {
-                    warn!(error = %err, "wallpaper validation task panicked");
-                    return PORTAL_RESPONSE_OTHER;
-                }
+        let preview_root = self.preview_root.clone();
+        let (staged, pinned_early, preview_meta) = match tokio::task::spawn_blocking(move || {
+            let validated = validate_wallpaper_file(&path, show_preview)?;
+            let ValidatedWallpaper {
+                canonical_path: _,
+                filename,
+                extension,
+                validated_bytes,
+                width,
+                height,
+                preview_png,
+            } = validated;
+            let staged = stage_validated_wallpaper_bytes(
+                preview_root.as_deref(),
+                &extension,
+                &validated_bytes,
+            )
+            .map_err(WallpaperValidationError::Io)?;
+            drop(validated_bytes);
+            let (staged, pinned_early) = if show_preview {
+                (Some(staged), None)
+            } else {
+                let final_path = staged.promote().map_err(WallpaperValidationError::Io)?;
+                (None, Some(final_path))
             };
+            Ok::<_, WallpaperValidationError>((
+                staged,
+                pinned_early,
+                WallpaperPreviewMeta {
+                    filename,
+                    width,
+                    height,
+                    preview_png,
+                },
+            ))
+        })
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => {
+                debug!(error = %err, "rejected wallpaper image file");
+                return PORTAL_RESPONSE_OTHER;
+            }
+            Err(err) => {
+                warn!(error = %err, "wallpaper validation task panicked");
+                return PORTAL_RESPONSE_OTHER;
+            }
+        };
         drop(_permit);
         if cancel_token.is_cancelled() {
             return PORTAL_RESPONSE_CANCELLED;
@@ -389,7 +468,7 @@ impl WallpaperBackend {
                     &preview_req_id,
                     app_id,
                     options.target,
-                    &validated,
+                    &preview_meta,
                     &cancel_token,
                 )
                 .await;
@@ -399,20 +478,21 @@ impl WallpaperBackend {
                 PreviewOutcome::Failed => return PORTAL_RESPONSE_OTHER,
             }
         }
+        drop(preview_meta);
         if cancel_token.is_cancelled() {
             return PORTAL_RESPONSE_CANCELLED;
         }
 
-        let pinned_path = match pin_validated_wallpaper_bytes(
-            self.preview_root.as_deref(),
-            &validated.extension,
-            &validated.validated_bytes,
-        ) {
-            Ok(path) => path,
-            Err(err) => {
-                warn!(error = %err, "failed to pin validated wallpaper bytes");
-                return PORTAL_RESPONSE_OTHER;
-            }
+        let pinned_path = match (pinned_early, staged) {
+            (Some(path), _) => path,
+            (None, Some(staged)) => match staged.promote() {
+                Ok(path) => path,
+                Err(err) => {
+                    warn!(error = %err, "failed to promote staged wallpaper file");
+                    return PORTAL_RESPONSE_OTHER;
+                }
+            },
+            (None, None) => return PORTAL_RESPONSE_OTHER,
         };
         let pinned_str = pinned_path.to_string_lossy().into_owned();
         match self
@@ -439,10 +519,10 @@ impl WallpaperBackend {
         request_id: &str,
         app_id: &str,
         target: WallpaperTarget,
-        validated: &ValidatedWallpaper,
+        meta: &WallpaperPreviewMeta,
         cancel_token: &RequestCancelToken,
     ) -> PreviewOutcome {
-        let preview_file = validated
+        let preview_file = meta
             .preview_png
             .as_deref()
             .and_then(|bytes| write_preview_png(self.preview_root.as_deref(), request_id, bytes));
@@ -450,10 +530,10 @@ impl WallpaperBackend {
             .as_ref()
             .map(|(_, path)| path.to_string_lossy().into_owned());
         let preview_req = WallpaperPreviewRequest {
-            filename: validated.filename.clone(),
+            filename: meta.filename.clone(),
             preview_path,
-            width: validated.width,
-            height: validated.height,
+            width: meta.width,
+            height: meta.height,
         };
         let decision = self
             .preview

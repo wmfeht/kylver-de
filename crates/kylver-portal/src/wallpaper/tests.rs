@@ -474,3 +474,206 @@ async fn concurrent_same_image_pinning_succeeds() {
         assert_eq!(task.await.expect("join"), PORTAL_RESPONSE_SUCCESS);
     }
 }
+
+fn dir_entries_with_prefix(dir: &std::path::Path, prefix: &str) -> Vec<PathBuf> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix))
+        })
+        .collect()
+}
+
+struct InspectingPreview {
+    root: PathBuf,
+    outcome: Result<bool, WallpaperPreviewError>,
+    saw_staged_0600: std::sync::atomic::AtomicBool,
+}
+
+impl WallpaperPreviewClient for InspectingPreview {
+    fn confirm_wallpaper<'a>(
+        &'a self,
+        _request_id: &'a str,
+        _app_id: &'a str,
+        _target: &'a str,
+        _preview: &'a WallpaperPreviewRequest,
+        _cancel_token: &'a RequestCancelToken,
+    ) -> WallpaperFuture<'a, Result<bool, WallpaperPreviewError>> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmps = dir_entries_with_prefix(&self.root, ".tmp-");
+        let wps = dir_entries_with_prefix(&self.root, "wp-");
+        if tmps.len() == 1
+            && wps.is_empty()
+            && fs::metadata(&tmps[0])
+                .map(|m| m.permissions().mode() & 0o777 == 0o600)
+                .unwrap_or(false)
+        {
+            self.saw_staged_0600.store(true, Ordering::Release);
+        }
+        let outcome = match &self.outcome {
+            Ok(val) => Ok(*val),
+            Err(_) => Err(WallpaperPreviewError::Unavailable),
+        };
+        Box::pin(async move { outcome })
+    }
+}
+
+#[tokio::test]
+async fn preview_staging_cleans_temp_files_and_persists_0600_on_approve() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("staging");
+    let wp_path = tmp.path().join("staged.png");
+    save_test_image(&wp_path, 48, 32, ImageFormat::Png);
+    let uri = file_uri(&wp_path);
+
+    let mut preview_opts = HashMap::new();
+    preview_opts.insert("show-preview".to_owned(), OwnedValue::from(true));
+
+    let cancel_root = tmp.path().join("cancel-root");
+    let cancel_preview = Arc::new(InspectingPreview {
+        root: cancel_root.clone(),
+        outcome: Ok(false),
+        saw_staged_0600: std::sync::atomic::AtomicBool::new(false),
+    });
+    let cancel_backend = WallpaperBackend::with_deps(
+        RequestRegistry::new(),
+        Arc::new(RecordingBridge::ok()),
+        cancel_preview.clone(),
+    )
+    .with_preview_root(cancel_root.clone());
+    let h_cancel =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/stage_cancel")
+            .expect("handle");
+    assert_eq!(
+        cancel_backend
+            .set_wallpaper_uri(
+                PortalCallContext::local(),
+                h_cancel,
+                "org.example.Stage".to_owned(),
+                String::new(),
+                uri.clone(),
+                preview_opts.clone(),
+            )
+            .await,
+        PORTAL_RESPONSE_CANCELLED
+    );
+    assert!(cancel_preview.saw_staged_0600.load(Ordering::Acquire));
+    assert!(dir_entries_with_prefix(&cancel_root, ".tmp-").is_empty());
+    assert!(dir_entries_with_prefix(&cancel_root, "wp-").is_empty());
+
+    let unavail_root = tmp.path().join("unavail-root");
+    let unavail_preview = Arc::new(InspectingPreview {
+        root: unavail_root.clone(),
+        outcome: Err(WallpaperPreviewError::Unavailable),
+        saw_staged_0600: std::sync::atomic::AtomicBool::new(false),
+    });
+    let unavail_backend = WallpaperBackend::with_deps(
+        RequestRegistry::new(),
+        Arc::new(RecordingBridge::ok()),
+        unavail_preview.clone(),
+    )
+    .with_preview_root(unavail_root.clone());
+    let h_unavail =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/stage_unavail")
+            .expect("handle");
+    assert_eq!(
+        unavail_backend
+            .set_wallpaper_uri(
+                PortalCallContext::local(),
+                h_unavail,
+                "org.example.Stage".to_owned(),
+                String::new(),
+                uri.clone(),
+                preview_opts.clone(),
+            )
+            .await,
+        PORTAL_RESPONSE_OTHER
+    );
+    assert!(unavail_preview.saw_staged_0600.load(Ordering::Acquire));
+    assert!(dir_entries_with_prefix(&unavail_root, ".tmp-").is_empty());
+    assert!(dir_entries_with_prefix(&unavail_root, "wp-").is_empty());
+
+    let approve_root = tmp.path().join("approve-root");
+    let approve_bridge = Arc::new(RecordingBridge::ok());
+    let approve_preview = Arc::new(InspectingPreview {
+        root: approve_root.clone(),
+        outcome: Ok(true),
+        saw_staged_0600: std::sync::atomic::AtomicBool::new(false),
+    });
+    let approve_backend = WallpaperBackend::with_deps(
+        RequestRegistry::new(),
+        approve_bridge.clone(),
+        approve_preview.clone(),
+    )
+    .with_preview_root(approve_root.clone());
+    let h_approve =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/stage_approve")
+            .expect("handle");
+    assert_eq!(
+        approve_backend
+            .set_wallpaper_uri(
+                PortalCallContext::local(),
+                h_approve,
+                "org.example.Stage".to_owned(),
+                String::new(),
+                uri.clone(),
+                preview_opts,
+            )
+            .await,
+        PORTAL_RESPONSE_SUCCESS
+    );
+    assert!(approve_preview.saw_staged_0600.load(Ordering::Acquire));
+    assert!(dir_entries_with_prefix(&approve_root, ".tmp-").is_empty());
+    let pinned = PathBuf::from(&approve_bridge.calls()[0].1);
+    assert_eq!(
+        fs::metadata(&pinned).expect("meta").permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read(&pinned).expect("pinned bytes"),
+        fs::read(&wp_path).expect("orig bytes")
+    );
+
+    let direct_root = tmp.path().join("direct-root");
+    let direct_bridge = Arc::new(RecordingBridge::ok());
+    let direct_backend = WallpaperBackend::with_deps(
+        RequestRegistry::new(),
+        direct_bridge.clone(),
+        Arc::new(MockPreview::returning(Err(
+            WallpaperPreviewError::Unavailable,
+        ))),
+    )
+    .with_preview_root(direct_root.clone());
+    let h_direct =
+        OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/stage_direct")
+            .expect("handle");
+    assert_eq!(
+        direct_backend
+            .set_wallpaper_uri(
+                PortalCallContext::local(),
+                h_direct,
+                "org.example.Stage".to_owned(),
+                String::new(),
+                uri,
+                HashMap::new(),
+            )
+            .await,
+        PORTAL_RESPONSE_SUCCESS
+    );
+    assert!(dir_entries_with_prefix(&direct_root, ".tmp-").is_empty());
+    let direct_pinned = PathBuf::from(&direct_bridge.calls()[0].1);
+    assert_eq!(
+        fs::metadata(&direct_pinned)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}

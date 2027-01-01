@@ -178,24 +178,25 @@ impl InputCaptureBackend {
     ) -> Option<(u32, String)> {
         let token = opts.restore_token.as_deref()?;
         let now = current_unix_ms();
-        let granted = self
-            .restore_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .redeem_if(app_id, token, now, |rec| {
+        let consume_on_match = opts.persist_mode == PersistMode::DoNotPersist;
+        let granted = {
+            let mut store = self
+                .restore_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let validate = |rec: &RestoreTokenRecord| {
                 let saved_caps = rec.input_capture_capabilities?;
                 if (opts.capabilities & !saved_caps) != 0 {
                     return None;
                 }
                 Some(saved_caps & opts.capabilities)
-            })?;
-        if opts.persist_mode == PersistMode::DoNotPersist {
-            let _ = self
-                .restore_store
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .revoke(app_id, token);
-        }
+            };
+            if consume_on_match {
+                store.redeem_and_consume_if(app_id, token, now, validate)?
+            } else {
+                store.redeem_if(app_id, token, now, validate)?
+            }
+        };
         Some((granted, token.to_owned()))
     }
 

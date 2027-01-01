@@ -150,16 +150,34 @@ struct BridgeFixture {
 
 impl BridgeFixture {
     fn new(name: &str) -> Self {
+        Self::new_with_store(name, None)
+    }
+
+    fn new_with_store(name: &str, theme_store: Option<kylver_tokens::ThemeStore>) -> Self {
         let display: Display<KylverState> = Display::new().expect("display");
-        let state = KylverState::new(
-            display.handle(),
-            name.to_owned(),
-            Size::new(1280, 720),
-            false,
-            None,
-            None,
-            None,
-        )
+        let state = match theme_store {
+            Some(store) => KylverState::new_with_config_paths(
+                display.handle(),
+                name.to_owned(),
+                Size::new(1280, 720),
+                false,
+                None,
+                None,
+                None,
+                store,
+                None,
+                None,
+            ),
+            None => KylverState::new(
+                display.handle(),
+                name.to_owned(),
+                Size::new(1280, 720),
+                false,
+                None,
+                None,
+                None,
+            ),
+        }
         .expect("state");
         let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
         let _server_client = display
@@ -183,6 +201,20 @@ impl BridgeFixture {
         };
         fixture.pump();
         fixture
+    }
+
+    fn dispatch_no_wait(&mut self) {
+        let _ = self.conn.flush();
+        self.display
+            .dispatch_clients(&mut self.state)
+            .expect("dispatch server");
+        self.display.flush_clients().expect("flush server");
+        if let Some(guard) = self.queue.prepare_read() {
+            let _ = guard.read();
+        }
+        self.queue
+            .dispatch_pending(&mut self.client)
+            .expect("dispatch client");
     }
 
     fn pump(&mut self) {
@@ -766,4 +798,135 @@ fn portal_wallpaper_target_clears_per_monitor_outputs_and_span_lockscreen() {
         entry.span.as_ref().map(|s| s.path.as_str()),
         Some("/wp/new-span.png")
     );
+}
+
+#[test]
+fn portal_wallpaper_cancelled_handle_skips_persist_and_enforces_active_cap() {
+    use super::wallpaper::WorkerGate;
+
+    struct ReleaseGateOnDrop(Arc<WorkerGate>);
+    impl Drop for ReleaseGateOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let valid_png = tmp.path().join("wall.png");
+    save_solid_png(&valid_png, [0x20, 0x40, 0x60, 0xff]);
+    let valid_canon = std::fs::canonicalize(&valid_png)
+        .expect("canon")
+        .to_string_lossy()
+        .into_owned();
+    let theme_path = tmp.path().join("theme.toml");
+    let theme_store = kylver_tokens::ThemeStore::load_from_paths(None, Some(theme_path));
+    let wp_state_path = theme_store
+        .wallpaper_state_path()
+        .expect("wallpaper_state_path")
+        .to_path_buf();
+
+    let mut fx = BridgeFixture::new_with_store("portal-bridge-wp-cancel", Some(theme_store));
+    let gate = WorkerGate::new();
+    let _release = ReleaseGateOnDrop(Arc::clone(&gate));
+    fx.state
+        .portal_bridge
+        .wallpaper_jobs
+        .set_next_job_gate(Arc::clone(&gate));
+    let mgr = fx.manager();
+
+    let req1 = mgr.set_wallpaper(
+        "org.example.First".to_owned(),
+        valid_canon.clone(),
+        WallpaperTarget::Background,
+        &fx.qh,
+        (),
+    );
+    fx.dispatch_no_wait();
+    gate.wait_until_entered();
+    req1.destroy();
+    fx.dispatch_no_wait();
+    assert_eq!(fx.state.portal_bridge.wallpaper_jobs.active_job_count(), 1);
+
+    for idx in 1..super::MAX_CONCURRENT_WALLPAPER_REQUESTS {
+        let req = mgr.set_wallpaper(
+            format!("org.example.Fill{idx}"),
+            valid_canon.clone(),
+            WallpaperTarget::Background,
+            &fx.qh,
+            (),
+        );
+        fx.dispatch_no_wait();
+        req.destroy();
+        fx.dispatch_no_wait();
+    }
+    assert_eq!(
+        fx.state.portal_bridge.wallpaper_jobs.active_job_count(),
+        super::MAX_CONCURRENT_WALLPAPER_REQUESTS
+    );
+
+    let overflow_req = mgr.set_wallpaper(
+        "org.example.Overflow".to_owned(),
+        valid_canon,
+        WallpaperTarget::Background,
+        &fx.qh,
+        (),
+    );
+    fx.dispatch_no_wait();
+    overflow_req.destroy();
+    fx.dispatch_no_wait();
+    assert!(
+        matches!(
+            fx.client.wallpaper_replies.pop(),
+            Some(WallpaperReply::Failed(WallpaperErrorCode::LimitExceeded, _))
+        ),
+        "expected LimitExceeded while worker jobs are still active"
+    );
+
+    gate.release();
+    fx.pump();
+    assert_eq!(fx.state.portal_bridge.wallpaper_jobs.active_job_count(), 0);
+    assert!(
+        !wp_state_path.exists(),
+        "destroyed wallpaper requests must not persist wallpapers.toml"
+    );
+    assert!(fx.state.theme_store.snapshot().tokens.wallpaper.is_none());
+}
+
+#[test]
+fn portal_wallpaper_ignores_stale_completed_sequence() {
+    let mut fx = BridgeFixture::new("portal-bridge-wp-seq");
+    let snap = fx.state.theme_store.snapshot();
+
+    fx.state
+        .portal_bridge
+        .wallpaper_jobs
+        .inject_completed_persisted_for_test(
+            5,
+            "org.example.Newer".to_owned(),
+            super::PortalWallpaperTarget::Background,
+            Arc::clone(&snap),
+        );
+    assert!(fx.state.poll_portal_wallpaper_requests());
+
+    fx.state
+        .portal_bridge
+        .wallpaper_jobs
+        .inject_completed_persisted_for_test(
+            3,
+            "org.example.Stale".to_owned(),
+            super::PortalWallpaperTarget::Background,
+            Arc::clone(&snap),
+        );
+    assert!(!fx.state.poll_portal_wallpaper_requests());
+
+    fx.state
+        .portal_bridge
+        .wallpaper_jobs
+        .inject_completed_persisted_for_test(
+            6,
+            "org.example.Newest".to_owned(),
+            super::PortalWallpaperTarget::Background,
+            snap,
+        );
+    assert!(fx.state.poll_portal_wallpaper_requests());
 }

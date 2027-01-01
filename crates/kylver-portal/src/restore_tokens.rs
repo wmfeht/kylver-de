@@ -495,6 +495,27 @@ impl RestoreTokenStore {
         now_unix_ms: u64,
         validate: impl FnOnce(&RestoreTokenRecord) -> Option<T>,
     ) -> Option<T> {
+        self.redeem_if_inner(app_id, token, now_unix_ms, false, validate)
+    }
+
+    pub fn redeem_and_consume_if<T>(
+        &mut self,
+        app_id: &str,
+        token: &str,
+        now_unix_ms: u64,
+        validate: impl FnOnce(&RestoreTokenRecord) -> Option<T>,
+    ) -> Option<T> {
+        self.redeem_if_inner(app_id, token, now_unix_ms, true, validate)
+    }
+
+    fn redeem_if_inner<T>(
+        &mut self,
+        app_id: &str,
+        token: &str,
+        now_unix_ms: u64,
+        consume_on_match: bool,
+        validate: impl FnOnce(&RestoreTokenRecord) -> Option<T>,
+    ) -> Option<T> {
         if token.is_empty() {
             return None;
         }
@@ -520,11 +541,17 @@ impl RestoreTokenStore {
                     let rec = self.entries.get(&key)?;
                     validate(rec)?
                 };
-                if let Some(rec) = self.entries.get_mut(&key) {
+                if consume_on_match {
+                    let _ = self.entries.remove(&key);
+                } else if let Some(rec) = self.entries.get_mut(&key) {
                     rec.updated_unix_ms = now_unix_ms;
                 }
                 if was_persistent && let Err(err) = self.save_persistent_to_disk() {
-                    debug!(error = %err, "failed to flush restore token LRU timestamp update");
+                    debug!(
+                        error = %err,
+                        consumed = consume_on_match,
+                        "failed to flush restore token update"
+                    );
                 }
                 Some(result)
             }
@@ -1128,5 +1155,48 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
         let count = parsed["entries"].as_array().expect("entries").len();
         assert!((1..16).contains(&count), "unexpected count {count}");
+    }
+
+    #[test]
+    fn redeem_and_consume_if_preserves_on_reject_and_deletes_on_match() {
+        let dir = TestTempDir::new("redeem_consume");
+        let path = dir.path.join("tokens.json");
+        let mut store = RestoreTokenStore::load_from_path(path.clone(), 100);
+        let issued = store
+            .issue(
+                "com.example.App",
+                monitor_record("DP-1", PERSIST_MODE_PERSISTENT, 100),
+                100,
+            )
+            .expect("issue")
+            .expect("token");
+
+        let rejected: Option<u32> =
+            store.redeem_and_consume_if("com.example.App", &issued, 200, |_| None);
+        assert!(rejected.is_none());
+        let entry = store
+            .entries
+            .get(&("com.example.App".to_owned(), issued.clone()))
+            .expect("entry preserved");
+        assert_eq!(entry.updated_unix_ms, 100);
+        assert!(
+            RestoreTokenStore::load_from_path(path.clone(), 200)
+                .entries
+                .contains_key(&("com.example.App".to_owned(), issued.clone()))
+        );
+
+        let matched = store
+            .redeem_and_consume_if("com.example.App", &issued, 300, |rec| Some(rec.cursor_mode));
+        assert_eq!(matched, Some(2));
+        assert!(
+            !store
+                .entries
+                .contains_key(&("com.example.App".to_owned(), issued.clone()))
+        );
+        assert!(
+            !RestoreTokenStore::load_from_path(path, 300)
+                .entries
+                .contains_key(&("com.example.App".to_owned(), issued))
+        );
     }
 }

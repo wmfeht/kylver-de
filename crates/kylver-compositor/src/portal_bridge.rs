@@ -345,8 +345,8 @@ impl KylverState {
         wallpaper::poll_completed_wallpaper_jobs(self)
     }
 
-    #[cfg(test)]
-    pub(crate) fn has_pending_portal_wallpaper_jobs(&self) -> bool {
+    #[must_use]
+    pub fn has_pending_portal_wallpaper_jobs(&self) -> bool {
         self.portal_bridge.wallpaper_jobs.has_in_flight()
     }
 }

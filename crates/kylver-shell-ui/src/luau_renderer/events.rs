@@ -427,7 +427,7 @@ pub fn describe_key(ev: &KeyEvent) -> String {
         Key::PageDown => "PageDown".to_owned(),
         Key::Function(n) => format!("F{n}"),
         Key::Command(' ') => "Space".to_owned(),
-        Key::Command(ch) => ch.to_string(),
+        Key::Command(ch) => ch.to_lowercase().to_string(),
         Key::Text(s) if s == " " => "Space".to_owned(),
         Key::Text(s) => s.clone(),
         other => format!("{other:?}"),
@@ -454,4 +454,30 @@ pub fn key_event_to_json_with_repeat(ev: &KeyEvent, repeat: bool) -> Value {
         "super": ev.mods.cmd,
         "repeat": repeat,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Key, KeyEvent, Mods};
+
+    use super::describe_key;
+
+    #[test]
+    fn describe_key_lowercases_single_char_command_and_names_space() {
+        let upper = KeyEvent {
+            key: Key::Command('M'),
+            mods: Mods::default(),
+        };
+        let lower = KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods::default(),
+        };
+        let space = KeyEvent {
+            key: Key::Command(' '),
+            mods: Mods::default(),
+        };
+        assert_eq!(describe_key(&upper), "m");
+        assert_eq!(describe_key(&lower), "a");
+        assert_eq!(describe_key(&space), "Space");
+    }
 }

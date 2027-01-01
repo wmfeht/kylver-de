@@ -522,12 +522,20 @@ impl PortalWallpaperApp {
             return Ok(());
         }
 
-        if !show_preview {
+        if !show_preview || matches!(preview, PreviewCase::SymlinkPreviewRoot) {
             if !observed.is_empty() {
-                return Err((
-                    "wp-unexpected-preview".to_owned(),
-                    "preview called when show-preview=false".to_owned(),
-                ));
+                let (tag, msg) = if matches!(preview, PreviewCase::SymlinkPreviewRoot) {
+                    (
+                        "wp-preview-symlink-followed",
+                        "preview called despite symlink staging root",
+                    )
+                } else {
+                    (
+                        "wp-unexpected-preview",
+                        "preview called when show-preview=false",
+                    )
+                };
+                return Err((tag.to_owned(), msg.to_owned()));
             }
         } else {
             if observed.len() != 1 {
@@ -564,14 +572,7 @@ impl PortalWallpaperApp {
                     format!("unsafe bidi char leaked in filename: {:?}", call.filename),
                 ));
             }
-            if matches!(preview, PreviewCase::SymlinkPreviewRoot) {
-                if call.preview_path.is_some() {
-                    return Err((
-                        "wp-preview-symlink-followed".to_owned(),
-                        "preview wrote through symlink preview root".to_owned(),
-                    ));
-                }
-            } else if let Some(ref ppath) = call.preview_path
+            if let Some(ref ppath) = call.preview_path
                 && Path::new(ppath).exists()
             {
                 return Err((
@@ -1020,9 +1021,9 @@ impl PortalWallpaperApp {
             loop {
                 peer.pump(server)
                     .map_err(|e| ("direct-destroy-pump".to_owned(), e))?;
-                if want_bg.is_none()
-                    || server.state.theme_store.snapshot().tokens.wallpaper == want_bg
-                {
+                if !server.state.has_pending_portal_wallpaper_jobs() {
+                    peer.pump(server)
+                        .map_err(|e| ("direct-destroy-pump".to_owned(), e))?;
                     break;
                 }
                 if Instant::now() >= deadline {
@@ -1033,9 +1034,17 @@ impl PortalWallpaperApp {
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            if let Some(canon) = want_bg {
-                self.ghost_bg = Some(canon);
+            let current_bg = server.state.theme_store.snapshot().tokens.wallpaper.clone();
+            if current_bg != self.ghost_bg && current_bg != want_bg {
+                return Err((
+                    "direct-destroy-unexpected-bg".to_owned(),
+                    format!(
+                        "unexpected wallpaper after destroy: got={current_bg:?} prev={:?} want={want_bg:?}",
+                        self.ghost_bg
+                    ),
+                ));
             }
+            self.ghost_bg = current_bg;
             if server.state.idle_tracker.portal_inhibitor_count() != base_inhibits {
                 return Err((
                     "direct-destroy-lost".to_owned(),

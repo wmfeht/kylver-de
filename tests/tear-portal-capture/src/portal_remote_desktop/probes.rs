@@ -1170,6 +1170,15 @@ pub fn probe_virtual_input_and_restore_hardening() -> Result<(), (String, String
             ),
         ));
     }
+    if !surface.data.key_events.contains(&(30, false)) {
+        return Err((
+            "pause-virtual-key-stuck".to_owned(),
+            format!(
+                "reset_input_state_for_session_pause did not release key 30: {:?}",
+                surface.data.key_events
+            ),
+        ));
+    }
     drop(vk);
     drop(vp);
     surface.teardown(&mut server);
