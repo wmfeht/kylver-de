@@ -144,6 +144,7 @@ impl Dispatch<WlDataSource, DataSourceUserData> for KylverState {
         );
         if is_destroy {
             state.clear_selection_owner_for_source(&resource.id());
+            state.on_toplevel_drag_source_destroyed(&resource.id(), false);
         }
     }
 
@@ -157,6 +158,7 @@ impl Dispatch<WlDataSource, DataSourceUserData> for KylverState {
             state, client, resource, data,
         );
         state.clear_selection_owner_for_source(&resource.id());
+        state.on_toplevel_drag_source_destroyed(&resource.id(), true);
     }
 }
 
@@ -170,6 +172,44 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for KylverState {
         dh: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
+        match &request {
+            wl_data_device::Request::SetSelection {
+                source: Some(src), ..
+            } => {
+                let src_id = src.id();
+                if state.toplevel_drag.is_source_registered_for_drag(&src_id) {
+                    if let Some(manager) = state.toplevel_drag.drag_source_manager(&src_id) {
+                        manager.post_error(
+                            smithay::reexports::wayland_protocols::xdg::toplevel_drag::v1::server::xdg_toplevel_drag_manager_v1::Error::InvalidSource,
+                            "wl_data_source already used for toplevel drag",
+                        );
+                    }
+                    return;
+                }
+                state.toplevel_drag.mark_source_used_for_selection(src_id);
+            }
+            wl_data_device::Request::StartDrag { source, serial, .. } => {
+                if !crate::toplevel_drag::ToplevelDragState::can_start_drag(
+                    state.input_owner(),
+                    state.core.is_overview_active(),
+                ) {
+                    if let Some(src) = source.as_ref() {
+                        src.cancelled();
+                    }
+                    return;
+                }
+                let dnd_serial = smithay::utils::Serial::from(*serial);
+                let input = if state.pointer.has_grab(dnd_serial) {
+                    crate::toplevel_drag::DragInput::Pointer
+                } else if let Some(slot) = state.touch_slot_for_grab_serial(dnd_serial) {
+                    crate::toplevel_drag::DragInput::Touch(slot)
+                } else {
+                    crate::toplevel_drag::DragInput::None
+                };
+                state.toplevel_drag.set_pending_input(input);
+            }
+            _ => {}
+        }
         let pending = if let wl_data_device::Request::SetSelection { source, .. } = &request {
             SelectionDispatch { state, client, dh }.record(
                 SelectionTarget::Clipboard,
@@ -183,6 +223,10 @@ impl Dispatch<WlDataDevice, DataDeviceUserData> for KylverState {
         <DataDeviceState as Dispatch<WlDataDevice, DataDeviceUserData, Self>>::request(
             state, client, resource, request, data, dh, data_init,
         );
+        let _ = state.toplevel_drag.take_pending_input();
+        if state.toplevel_drag.has_pending_finalize() {
+            state.flush_pending_toplevel_drag_finalize();
+        }
 
         if pending {
             state.clear_pending_owner(SelectionTarget::Clipboard);

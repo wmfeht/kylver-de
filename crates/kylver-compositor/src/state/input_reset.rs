@@ -169,10 +169,21 @@ impl KylverState {
 
         let mut already_cancelled = collect_unframed_touch_clients(&active_slots, &unframed_slots);
 
+        let is_touch_drag = self.dnd_active && self.toplevel_drag.is_active_touch_drag();
+        if is_touch_drag {
+            self.toplevel_drag.begin_cancel();
+        }
         let touch = self.touch.clone();
         touch.cancel(self);
         if touch.is_grabbed() {
             touch.unset_grab(self);
+        }
+        if is_touch_drag {
+            self.dnd_active = false;
+            self.dnd_icon = None;
+        }
+        if self.toplevel_drag.has_pending_finalize() {
+            self.flush_pending_toplevel_drag_finalize();
         }
 
         // Smithay 0.7's `TouchInternal::cancel` skips slots whose `current >= pending` (i.e. any
@@ -243,14 +254,14 @@ impl KylverState {
         self.release_tablet_fallback_presses(time_ms, send_fallback_release);
     }
 
-    fn cancel_dnd_for_session_pause(&mut self, serial: Serial, time_ms: u32) {
+    pub(crate) fn cancel_dnd_without_refocus(&mut self, serial: Serial, time_ms: u32) {
         if !self.dnd_active {
+            self.dnd_icon = None;
+            self.flush_pending_toplevel_drag_finalize();
             return;
         }
-        if !self.core.is_locked() {
-            self.cancel_dnd(serial, time_ms);
-            return;
-        }
+        let is_touch_drag = self.toplevel_drag.is_active_touch_drag();
+        self.toplevel_drag.begin_cancel();
         self.last_pointer_surface_local = None;
         let pointer = self.pointer.clone();
         pointer.motion(
@@ -264,8 +275,27 @@ impl KylverState {
         );
         pointer.unset_grab(self, serial, time_ms);
         pointer.frame(self);
+        if is_touch_drag {
+            let touch = self.touch.clone();
+            if touch.is_grabbed() {
+                touch.unset_grab(self);
+            }
+        }
         self.dnd_active = false;
         self.dnd_icon = None;
+        self.flush_pending_toplevel_drag_finalize();
+    }
+
+    fn cancel_dnd_for_session_pause(&mut self, serial: Serial, time_ms: u32) {
+        if !self.dnd_active {
+            self.flush_pending_toplevel_drag_finalize();
+            return;
+        }
+        if !self.core.is_locked() {
+            self.cancel_dnd(serial, time_ms);
+            return;
+        }
+        self.cancel_dnd_without_refocus(serial, time_ms);
     }
 
     fn unset_remaining_seat_grabs(&mut self, serial: Serial, time_ms: u32) {
@@ -281,6 +311,9 @@ impl KylverState {
         let touch = self.touch.clone();
         if touch.is_grabbed() {
             touch.unset_grab(self);
+        }
+        if self.toplevel_drag.has_pending_finalize() {
+            self.flush_pending_toplevel_drag_finalize();
         }
     }
 

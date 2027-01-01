@@ -335,7 +335,16 @@ impl KylverState {
                 return;
             }
             self.active_touch_locations.insert(slot, pos);
-            self.surface_under_point(pos)
+            let is_touch_drag =
+                self.dnd_active && self.toplevel_drag.is_active_touch_drag_slot(slot);
+            if is_touch_drag {
+                self.position_active_dragged_toplevel_at(pos);
+            }
+            let excluded = is_touch_drag
+                .then(|| self.toplevel_drag.active_dragged_window_id())
+                .flatten();
+            self.surface_under_point_excluding_window(pos, excluded)
+                .map(|(target, origin, _)| (target, origin))
         };
         self.touch_unframed_slots.insert(slot);
         let touch = self.touch.clone();
@@ -377,8 +386,11 @@ impl KylverState {
             },
         );
         let dnd_dropped = was_dnd && !self.dnd_active;
-        if dnd_dropped && let Some(pos) = drop_pos {
-            self.focus_after_dnd_drop(pos, serial);
+        if dnd_dropped {
+            self.flush_pending_toplevel_drag_finalize();
+            if let Some(pos) = drop_pos {
+                self.focus_after_dnd_drop(pos, serial);
+            }
         }
     }
 

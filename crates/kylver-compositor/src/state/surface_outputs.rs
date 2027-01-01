@@ -411,6 +411,20 @@ impl KylverState {
             })
             .or_else(|| self.focused_output().map(|out| out.id))
             .or_else(|| self.primary_output().map(|out| out.id));
+        if self.toplevel_drag.is_dragged_window(id)
+            && let Some(bounds) = self.core.window(id).map(|w| w.desired_pose.rect)
+        {
+            self.sync_surface_outputs_by_bounds(&wl, bounds, target_id);
+            if window.as_wayland().is_some() {
+                let popups: Vec<WlSurface> = PopupManager::popups_for_surface(&wl)
+                    .map(|(popup, _)| popup.wl_surface().clone())
+                    .collect();
+                for popup_wl in popups {
+                    self.sync_surface_outputs_by_bounds(&popup_wl, bounds, target_id);
+                }
+            }
+            return;
+        }
         let desired: Vec<OutputId> = target_id.into_iter().collect();
 
         let pose_scale = self.settled_window_pose_scale(id);

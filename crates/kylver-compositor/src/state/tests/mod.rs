@@ -87,6 +87,7 @@ mod subsurface_commits;
 mod system_bell;
 mod tablet_delivery;
 mod tablet_pressure;
+mod toplevel_drag;
 mod toplevel_icon;
 mod toplevel_tag;
 mod touch;

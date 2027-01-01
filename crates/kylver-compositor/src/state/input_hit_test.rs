@@ -234,6 +234,7 @@ impl KylverState {
         ))
     }
 
+    #[cfg(test)]
     pub(super) fn surface_under_pointer_with_window(
         &self,
     ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
@@ -520,9 +521,10 @@ impl KylverState {
         })
     }
 
-    fn overlay_or_popup_surface_under_point(
+    fn overlay_or_popup_surface_under_point_excluding(
         &self,
         pos: Point<f64, Logical>,
+        excluded_window: Option<WindowId>,
     ) -> Option<(FocusTarget, Point<f64, Logical>)> {
         self.shell_panel_under_point_in_layers(
             pos,
@@ -540,7 +542,7 @@ impl KylverState {
         })
         .or_else(|| self.layer_popups_under_point(pos, false))
         .or_else(|| self.layer_surface_under_point_for_level(pos, LayerLevel::Top))
-        .or_else(|| self.popup_surface_under_point(pos))
+        .or_else(|| self.popup_surface_under_point_excluding(pos, excluded_window))
         .or_else(|| {
             self.shell_panel_under_point_in_layers(
                 pos,
@@ -554,6 +556,14 @@ impl KylverState {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
+        self.surface_under_point_excluding_window(pos, None)
+    }
+
+    pub(crate) fn surface_under_point_excluding_window(
+        &self,
+        pos: Point<f64, Logical>,
+        excluded_window: Option<WindowId>,
+    ) -> Option<(FocusTarget, Point<f64, Logical>, Option<WindowId>)> {
         if self.core.is_locked() {
             return self
                 .lock_surface_under_point(pos)
@@ -564,7 +574,9 @@ impl KylverState {
                 .overview_chrome_under_point(pos)
                 .map(|(target, origin)| (target, origin, None));
         }
-        if let Some((target, origin)) = self.overlay_or_popup_surface_under_point(pos) {
+        if let Some((target, origin)) =
+            self.overlay_or_popup_surface_under_point_excluding(pos, excluded_window)
+        {
             return Some((target, origin, None));
         }
 
@@ -573,6 +585,7 @@ impl KylverState {
             .core
             .window_order()
             .iter()
+            .filter(|&&win_id| excluded_window != Some(win_id))
             .filter_map(|&win_id| self.hit_window_candidate_at(win_id, pos, sliding))
             .max_by_key(|c| (c.effective_z, c.win_id));
 
@@ -725,6 +738,14 @@ impl KylverState {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(FocusTarget, Point<f64, Logical>)> {
+        self.popup_surface_under_point_excluding(pos, None)
+    }
+
+    fn popup_surface_under_point_excluding(
+        &self,
+        pos: Point<f64, Logical>,
+        excluded_window: Option<WindowId>,
+    ) -> Option<(FocusTarget, Point<f64, Logical>)> {
         if self.core.is_overview_active() {
             return None;
         }
@@ -732,6 +753,9 @@ impl KylverState {
             return Some(or_hit);
         }
         for (_, win_id, win_x, win_y) in self.collect_visible_popup_parents() {
+            if excluded_window == Some(win_id) {
+                continue;
+            }
             if let Some(hit) = self.hit_test_popups_for_window(win_id, (win_x, win_y), pos) {
                 return Some(hit);
             }

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-use crate::geometry::{Rect, WindowId};
+use crate::geometry::{DecorationStyle, Rect, WindowId};
 use crate::output::{OutputId, WorkspaceKey};
-use crate::state::{CompositorState, MIN_FLOATING_VISIBLE_X, MIN_FLOATING_VISIBLE_Y, WindowState};
+use crate::state::{
+    CompositorState, DRAG_ACTIVE_Z, MIN_FLOATING_VISIBLE_X, MIN_FLOATING_VISIBLE_Y, WindowState,
+};
 
 use super::ctx::ReduceCtx;
 
@@ -216,4 +218,85 @@ pub(crate) fn handle_update_floating_rect(ctx: &mut ReduceCtx<'_, '_>, id: Windo
             ctx.layout_dirty |= is_visible_ws;
         }
     }
+}
+
+fn is_finite_rect(rect: Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.width.is_finite() && rect.height.is_finite()
+}
+
+fn resolve_drag_target_key(
+    state: &CompositorState,
+    old_key: WorkspaceKey,
+    target_output: Option<OutputId>,
+) -> Option<WorkspaceKey> {
+    let out_id = target_output.filter(|&id| id != old_key.output)?;
+    let out = state.outputs.get(&out_id).filter(|o| o.is_independent())?;
+    Some(WorkspaceKey::new(out_id, out.active_workspace))
+}
+
+pub(crate) fn apply_dragged_floating_pose(state: &mut CompositorState, id: WindowId, rect: Rect) {
+    let Some(win) = state.windows.get_mut(&id) else {
+        return;
+    };
+    if win.stashed || win.fullscreen {
+        return;
+    }
+    win.floating_rect = Some(rect);
+    win.desired_pose.rect = rect;
+    win.desired_pose.z_index = DRAG_ACTIVE_Z;
+    win.desired_pose.hidden = false;
+    win.desired_pose.tab_strip = None;
+    if win.desired_pose.decorations == DecorationStyle::None {
+        win.desired_pose.decorations = DecorationStyle::FloatingTitlebar;
+    }
+}
+
+pub(crate) fn handle_update_dragged_floating_window(
+    ctx: &mut ReduceCtx<'_, '_>,
+    id: WindowId,
+    raw_rect: Rect,
+    target_output: Option<OutputId>,
+) {
+    if ctx.state.overview.active || !is_finite_rect(raw_rect) {
+        return;
+    }
+    let Some((old_key, was_floating, was_maximized)) = ctx
+        .state
+        .windows
+        .get(&id)
+        .filter(|w| !w.stashed && !w.fullscreen)
+        .map(|w| (w.workspace_key(), w.floating, w.maximized))
+    else {
+        return;
+    };
+    let rect = Rect::new(
+        raw_rect.x,
+        raw_rect.y,
+        raw_rect.width.max(1.0),
+        raw_rect.height.max(1.0),
+    );
+    let moved_key = resolve_drag_target_key(ctx.state, old_key, target_output);
+    ctx.state.return_home_bookmarks.remove(&id);
+    if !was_floating {
+        super::window_modes::dispatch_floating_changed(ctx, old_key, id, true);
+    }
+    if let Some(new_key) = moved_key {
+        super::workspace_move::clear_moved_window_focus_records(ctx.state, id, old_key);
+        if let Some(win) = ctx.state.windows.get_mut(&id) {
+            win.output = new_key.output;
+            win.workspace = new_key.index;
+        }
+    }
+    if let Some(win) = ctx.state.windows.get_mut(&id) {
+        win.floating = true;
+        win.maximized = false;
+        win.pre_maximize_floating_rect = None;
+    }
+    let final_key = moved_key.unwrap_or(old_key);
+    if ctx.state.last_maximized_focus.get(&final_key) == Some(&id) {
+        ctx.state.last_maximized_focus.remove(&final_key);
+    }
+    apply_dragged_floating_pose(ctx.state, id, rect);
+    ctx.layout_dirty |= !was_floating || was_maximized || moved_key.is_some();
+    ctx.raise_dragged_window = Some((id, rect));
 }

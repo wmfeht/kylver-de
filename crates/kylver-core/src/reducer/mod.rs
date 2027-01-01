@@ -251,6 +251,13 @@ fn try_dispatch_window_modes(ctx: &mut ReduceCtx<'_, '_>, action: Action) -> Res
         Action::UpdateFloatingRect { id, rect } => {
             floating::handle_update_floating_rect(ctx, id, rect);
         }
+        Action::UpdateDraggedFloatingWindow {
+            id,
+            rect,
+            target_output,
+        } => {
+            floating::handle_update_dragged_floating_window(ctx, id, rect, target_output);
+        }
         Action::ToggleFloating { id } => window_modes::handle_toggle_floating(ctx, id),
         Action::ToggleFocusedFloating => window_modes::handle_toggle_focused_floating(ctx),
         Action::ToggleFullscreen => window_modes::handle_toggle_fullscreen(ctx),
@@ -570,6 +577,9 @@ fn finalize_reduce(ctx: &mut ReduceCtx<'_, '_>) {
     if ctx.layout_dirty {
         layout_apply::apply_layout(ctx.state, ctx.layout);
         grab::apply_active_move_pose(ctx.state);
+        if let Some((drag_id, drag_rect)) = ctx.raise_dragged_window {
+            floating::apply_dragged_floating_pose(ctx.state, drag_id, drag_rect);
+        }
         ctx.configure_dirty = true;
     }
 

@@ -481,6 +481,7 @@ impl KylverState {
         }
 
         if was_dnd && !self.dnd_active {
+            self.flush_pending_toplevel_drag_finalize();
             self.focus_after_dnd_drop(self.pointer_location, button_serial);
             self.refresh_pointer_focus(input.time_msec);
         } else if input.state == ButtonState::Released {
