@@ -79,6 +79,7 @@ use crate::{
     capture::CaptureManager,
     color_management::ColorManagementState,
     data_control::ClipboardPersistenceStore,
+    ext_workspace::ExtWorkspaceState,
     foreign_toplevel::ForeignToplevelRegistry,
     frame_pacing::FramePacingState,
     frame_scheduling::FrameSchedulingConfig,
@@ -107,6 +108,7 @@ use crate::{
     toplevel_icon::ToplevelIconState,
     toplevel_tag::ToplevelTagState,
     virtual_keyboard::VirtualKeyboardRegistry,
+    wlr_foreign_toplevel::WlrForeignToplevelState,
     xdg_foreign::KylverXdgForeignState,
     xkb_state::XkbRuntimeState,
     xwayland::{XWaylandOutputSpace, XWaylandScaleMode, XWaylandSelectionBridge},
@@ -267,6 +269,8 @@ state_parts! {
         color_arbiter: ColorControlArbiter,
         night_light: NightLightManager,
         foreign_toplevels: ForeignToplevelRegistry,
+        ext_workspace: ExtWorkspaceState,
+        wlr_foreign_toplevel: WlrForeignToplevelState,
         clipboard_persistence: ClipboardPersistenceStore,
         recent_input_serials: VecDeque<(Serial, ClientId, Instant)>,
         security_context_registry: SecurityContextRegistry,
@@ -444,6 +448,8 @@ fn init_protocol_globals(display_handle: &DisplayHandle) -> ProtocolGlobals {
     crate::pointer_warp::register_pointer_warp_global(display_handle);
     let _ = display_handle.create_global::<KylverState, ZwlrOutputManagerV1, ()>(4, ());
     let _ = display_handle.create_global::<KylverState, ZwlrGammaControlManagerV1, ()>(1, ());
+    crate::ext_workspace::register_ext_workspace_global(display_handle);
+    crate::wlr_foreign_toplevel::register_wlr_foreign_toplevel_global(display_handle);
     crate::color_management::register_color_management_globals(display_handle);
 
     ProtocolGlobals {
@@ -884,6 +890,8 @@ fn init_desktop_services(display_handle: &DisplayHandle) -> DesktopServices {
         color_arbiter: ColorControlArbiter,
         night_light: NightLightManager::load_default(),
         foreign_toplevels: ForeignToplevelRegistry::new(),
+        ext_workspace: ExtWorkspaceState::new(),
+        wlr_foreign_toplevel: WlrForeignToplevelState::new(),
         clipboard_persistence: ClipboardPersistenceStore::new(),
         recent_input_serials: VecDeque::with_capacity(MAX_RECENT_INPUT_SERIALS),
         security_context_registry: SecurityContextRegistry::new(),

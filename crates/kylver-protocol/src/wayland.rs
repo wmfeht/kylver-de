@@ -14,6 +14,9 @@ const _: &[u8] = include_bytes!("../../../protocols/wlr-virtual-pointer-unstable
 const _: &[u8] = include_bytes!("../../../protocols/virtual-keyboard-unstable-v1.xml");
 #[cfg(any(feature = "client", feature = "server"))]
 const _: &[u8] = include_bytes!("../../../protocols/xdg-session-management-v1.xml");
+#[cfg(feature = "client")]
+const _: &[u8] =
+    include_bytes!("../../../protocols/wlr-foreign-toplevel-management-unstable-v1.xml");
 #[cfg(feature = "server")]
 const _: &[u8] = include_bytes!("../../../protocols/frog-color-management-v1.xml");
 
@@ -106,6 +109,27 @@ pub mod client {
 
     pub use self::wlr_virtual_pointer_bindings::{
         zwlr_virtual_pointer_manager_v1, zwlr_virtual_pointer_v1,
+    };
+
+    mod wlr_foreign_toplevel_management_bindings {
+        use wayland_client;
+        use wayland_client::protocol::*;
+
+        pub mod __interfaces {
+            use wayland_client::protocol::__interfaces::*;
+            wayland_scanner::generate_interfaces!(
+                "../../protocols/wlr-foreign-toplevel-management-unstable-v1.xml"
+            );
+        }
+        use self::__interfaces::*;
+
+        wayland_scanner::generate_client_code!(
+            "../../protocols/wlr-foreign-toplevel-management-unstable-v1.xml"
+        );
+    }
+
+    pub use self::wlr_foreign_toplevel_management_bindings::{
+        zwlr_foreign_toplevel_handle_v1, zwlr_foreign_toplevel_manager_v1,
     };
 
     mod virtual_keyboard_bindings {
