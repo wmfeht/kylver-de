@@ -2,9 +2,7 @@
 
 use std::time::Instant;
 
-use kylver_core::{
-    Action, DecorationStyle, LayerKeyboardInteractivity, ResizeEdges, Size, WindowId,
-};
+use kylver_core::{Action, ChromeMode, LayerKeyboardInteractivity, ResizeEdges, Size, WindowId};
 use smithay::{
     desktop::{
         PopupGrab, PopupKeyboardGrab, PopupKind, PopupPointerGrab, PopupUngrabStrategy,
@@ -40,7 +38,7 @@ use crate::focus::FocusTarget;
 
 use super::{KylverState, UnmappedWaylandToplevel, effects::set_xdg_state_flag};
 
-type ConfigureKey = (Size, Option<DecorationStyle>, bool, bool, bool, bool);
+type ConfigureKey = (Size, Option<ChromeMode>, bool, bool, bool, bool);
 
 fn map_xdg_resize_edge(edges: xdg_toplevel::ResizeEdge) -> Option<ResizeEdges> {
     match edges {
@@ -65,7 +63,7 @@ impl KylverState {
         self.core.window(id).map(|w| {
             (
                 w.configured_size,
-                self.core.configured_decoration(id),
+                self.core.configured_chrome(id),
                 w.activated,
                 w.configured_tiled,
                 w.configured_fullscreen,

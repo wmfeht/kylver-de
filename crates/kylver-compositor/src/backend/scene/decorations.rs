@@ -457,7 +457,7 @@ fn update_secondary_window_ssd(
         urgent: false,
         xwayland: matches!(state.windows.get(&win.id), Some(ManagedWindow::X11(_))),
         is_light: tokens.is_light,
-        decoration_style: win.pose.decorations,
+        chrome_mode: win.pose.chrome_mode(),
         layout_id: state.core.workspace_layout_id_on(win.output, win.workspace),
         workspace: win.workspace,
         window_count,
@@ -469,9 +469,7 @@ fn update_secondary_window_ssd(
         scale: win.pose.scale,
         tab_strip: win.pose.tab_strip.as_ref(),
     };
-    state
-        .ssd_engine
-        .update_window(&mut state.decoration_registry, &deco_ctx, tokens, theme_rev);
+    state.ssd_engine.update_window(&deco_ctx, tokens, theme_rev);
 }
 
 fn collect_entries_for_secondary_output(
@@ -566,7 +564,7 @@ fn build_gradient_draws(pass: &CompiledPass) -> Vec<GradientRingDraw> {
             rect: eff.rect,
             radii: eff.radii,
             widths: eff.widths,
-            is_conic: eff.kind == kylver_core::GradientKind::Conic,
+            is_conic: eff.kind == kylver_ssd::GradientKind::Conic,
             angle_rad: eff.angle_rad,
             stop_count: eff.stop_count,
             stops: eff.stops,

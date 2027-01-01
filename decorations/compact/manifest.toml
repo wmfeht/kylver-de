@@ -1,0 +1,6 @@
+id = "kylver.compact"
+name = "Kylver Compact"
+version = "0.1.0"
+kind = "decoration"
+entry = "decoration.luau"
+description = "Slim 30px titlebar with pill controls and compact tab strips with hover close buttons."

@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, time::Instant};
 
-use kylver_core::{DecorationStyle, OutputId, Rect, WindowId, WindowPose};
+use kylver_core::{ChromeMode, OutputId, Rect, WindowId, WindowPose};
 use kylver_gpu::{
     DRM_FORMAT_MOD_INVALID, DirectScanoutFallbackReason, MemfdPanelHost, MemfdPanelSurface,
     MultiPlaneScanoutDecision, OutputScanoutCaps, OutputTransform, OverlayBlocker,
@@ -507,7 +507,7 @@ fn build_window_scanout_candidate(
     let buffer_id = input.state.lookup_client_buffer_id(&info.wl_buffer)?;
     let ssd_spec =
         build_ssd_window_spec_with_policy(input.state, win_id, None, input.scene.ssd_negotiation());
-    let has_ssd = ssd_spec.is_some_and(|spec| spec.style != DecorationStyle::None);
+    let has_ssd = ssd_spec.is_some_and(|spec| spec.chrome_mode != ChromeMode::None);
     let has_popups = managed_window_has_popups(managed);
     let has_subsurfaces = surface_has_subsurfaces(&wl_surface);
     let has_animation = window_has_active_animation(input, win_id, pose);

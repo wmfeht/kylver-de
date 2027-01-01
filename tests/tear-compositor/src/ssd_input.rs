@@ -7,8 +7,8 @@ use kylver_compositor::ssd_input::{
 };
 use kylver_compositor::state::KylverState;
 use kylver_core::{
-    Action, DecorationStyle, LayoutEngine, LayoutInput, LayoutOutput, Rect, Size, WindowId,
-    WindowPose,
+    Action, LayoutEngine, LayoutInput, LayoutOutput, Rect, Size, TabEntrySpec, TabPosition,
+    TabStripSpec, WindowId, WindowPose,
 };
 use kylver_ssd::{
     SsdHitZone, SsdMetrics, SsdNegotiationMode, SsdNegotiationPolicy, SsdWindowSpec,
@@ -97,7 +97,19 @@ impl LayoutEngine for TabStripTestLayout {
                 WindowPose {
                     rect,
                     z_index: z,
-                    decorations: DecorationStyle::TabStrip,
+                    tab_strip: Some(TabStripSpec {
+                        position: TabPosition::Top,
+                        place_within_column: true,
+                        tabs: input
+                            .windows
+                            .iter()
+                            .map(|tw| TabEntrySpec {
+                                id: tw.id,
+                                active: tw.id == win.id,
+                                urgent: false,
+                            })
+                            .collect(),
+                    }),
                     ..WindowPose::default()
                 },
             );
@@ -355,17 +367,17 @@ impl SsdHost {
                 r.y + tb.bar_rect.y + tb.bar_rect.height * 0.5,
             ),
             ZoneTarget::CloseBtn => tb
-                .close_button
+                .close_button()
                 .map_or((r.x + r.width - 10.0, r.y + 12.0), |b| {
                     (r.x + b.x + b.width * 0.5, r.y + b.y + b.height * 0.5)
                 }),
             ZoneTarget::FloatBtn => tb
-                .float_button
+                .float_button()
                 .map_or((r.x + r.width - 40.0, r.y + 12.0), |b| {
                     (r.x + b.x + b.width * 0.5, r.y + b.y + b.height * 0.5)
                 }),
             ZoneTarget::MaximizeBtn => tb
-                .maximize_button
+                .maximize_button()
                 .map_or((r.x + r.width - 70.0, r.y + 12.0), |b| {
                     (r.x + b.x + b.width * 0.5, r.y + b.y + b.height * 0.5)
                 }),

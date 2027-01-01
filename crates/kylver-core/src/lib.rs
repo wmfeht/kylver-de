@@ -31,20 +31,19 @@ pub use astronomy::{
     DaylightKind, DaylightTimes, SolarPosition, daylight_times, solar_position, subsolar_point,
 };
 pub use decoration::{
-    BorderDashSpec, BorderFireSpec, BorderGradientSpec, BorderLayerSpec, BorderLiquidMetalSpec,
-    BorderPaint, BorderPlacement, BorderPlasmaSpec, BorderWidths, ColorRef, CompiledDecorationSet,
-    CornerRadiusSpec, DecorationPatch, DecorationProvider, DecorationRule, DecorationSpec,
-    DecorationTransitionSpec, GlowLayerSpec, GlowPlacement, GlowPulseSpec, GradientKind,
-    GradientStopSpec, MAX_BLEED_PX, MAX_BLUR_PX, MAX_BORDER_WIDTH_PX, MAX_DECORATION_BORDERS,
-    MAX_DECORATION_GLOWS, MAX_DECORATION_GRADIENT_STOPS, MAX_DECORATION_RULES,
-    MAX_DECORATION_SHADOWS, MAX_OFFSET_PX, MAX_RADIUS_PX, MAX_SPREAD_PX, MIN_SPREAD_PX,
-    PLASMA_EFFECT_MARK_BASE, RadiusKind, RulePredicate, ShadowLayerSpec, StringMatcher,
+    ButtonSide, ButtonStyle, ChromeBackground, ChromeDivider, ChromePatch, ChromeProvider,
+    ChromeRule, ChromeSpec, ColorRef, CompiledChromeSet, MAX_BUTTON_SIZE_PX, MAX_CHROME_GAP_PX,
+    MAX_CHROME_HEIGHT_PX, MAX_CHROME_PADDING_PX, MAX_CHROME_RULES, MAX_COMPACT_INDICATOR_PX,
+    MAX_DECORATION_GRADIENT_STOPS, MAX_TAB_INDICATOR_PX, MAX_TITLEBAR_BUTTONS, MIN_BUTTON_SIZE_PX,
+    MIN_CHROME_HEIGHT_PX, MIN_COMPACT_INDICATOR_PX, MIN_TAB_INDICATOR_PX, PLASMA_EFFECT_MARK_BASE,
+    RulePredicate, StringMatcher, TabCloseVisibility, TabStripPatch, TabStripRecipe, TabStyle,
+    TabTruncation, TitlebarAlign, TitlebarButton, TitlebarPatch, TitlebarRecipe,
     WindowDecorationContext,
 };
 pub use effect::Effect;
 pub use geometry::{
-    Anchor, DEFAULT_WORKSPACE_COUNT, DecorationStyle, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT,
-    Rect, Size, WindowId, WindowPose, WindowSizeHints, clamp_workspace_count,
+    Anchor, ChromeMode, DEFAULT_WORKSPACE_COUNT, MAX_WORKSPACE_COUNT, MIN_WORKSPACE_COUNT, Rect,
+    Size, WindowChrome, WindowId, WindowPose, WindowSizeHints, clamp_workspace_count,
 };
 pub use gpu_policy::{
     CrossGpuPresentationTier, DmabufFormatPair, FeedbackTranche, FeedbackTrancheKind, GpuCandidate,

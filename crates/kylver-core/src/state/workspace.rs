@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::geometry::{DecorationStyle, clamp_workspace_count};
+use crate::geometry::{ChromeMode, WindowChrome, clamp_workspace_count};
 use crate::layout_engine::WorkspaceSummary;
 use crate::output::{OutputId, WorkspaceKey};
 
@@ -145,11 +145,20 @@ impl CompositorState {
     }
 
     #[must_use]
-    pub fn floating_decoration_style_for_key(&self, key: WorkspaceKey) -> DecorationStyle {
+    pub fn floating_chrome_for_key(&self, key: WorkspaceKey) -> WindowChrome {
         if self.is_workspace_key_floating_layout(key) {
-            DecorationStyle::FloatingTitlebar
+            WindowChrome::Titlebar
         } else {
-            DecorationStyle::TilingBorder
+            WindowChrome::None
+        }
+    }
+
+    #[must_use]
+    pub fn floating_chrome_mode_for_key(&self, key: WorkspaceKey) -> ChromeMode {
+        if self.is_workspace_key_floating_layout(key) {
+            ChromeMode::Titlebar
+        } else {
+            ChromeMode::None
         }
     }
 

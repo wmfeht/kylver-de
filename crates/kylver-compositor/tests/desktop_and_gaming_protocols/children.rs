@@ -2,7 +2,7 @@
 
 use super::fixture::{Desktop, Toplevel};
 use kylver_compositor::{focus::FocusTarget, state::KylverState};
-use kylver_core::{Action, DecorationStyle, OutputId, Rect, Size, WindowId, WindowState};
+use kylver_core::{Action, ChromeMode, OutputId, Rect, Size, WindowId, WindowState};
 use kylver_protocol::ipc::{OutputModeSummary, OutputSummary};
 use wayland_protocols::xdg::dialog::v1::client::xdg_dialog_v1::XdgDialogV1;
 
@@ -195,10 +195,7 @@ fn assert_background_children(state: &KylverState, children: &Children, parent_r
         children.modal_id,
         kylver_ssd::SsdNegotiationPolicy::default(),
     );
-    assert_eq!(
-        m_win.desired_pose.decorations,
-        DecorationStyle::TilingBorder
-    );
+    assert_eq!(m_win.desired_pose.chrome_mode(), ChromeMode::None);
     assert_eq!(m_rect.width, 360.0 + chrome.horizontal());
     assert_eq!(m_rect.height, 220.0 + chrome.vertical());
     assert_centered(m_rect, parent_rect, "modal M");

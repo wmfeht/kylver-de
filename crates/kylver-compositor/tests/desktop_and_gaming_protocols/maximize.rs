@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::fixture::{Desktop, Toplevel};
-use kylver_core::{Action, CloseOverviewMode, DecorationStyle, Rect, Size, WindowId};
+use kylver_core::{Action, ChromeMode, CloseOverviewMode, Rect, Size, WindowId};
 use wayland_protocols::xdg::shell::client::xdg_toplevel::State;
 
 #[path = "maximize/activation.rs"]
@@ -361,7 +361,8 @@ fn bordered_desktop() -> Desktop {
         true,
         Some("kylver.master"),
     );
-    // The built-in border reserves client space; Luau borders draw outside it.
+    // Window borders are always owned by window_styles and draw outside client space even
+    // when no Luau chrome plugin is loaded.
     state.decoration_registry = kylver_luau::DecorationPluginRegistry::discover(Vec::new(), None);
     Desktop::connect(display, state, _tmp)
 }
@@ -380,9 +381,7 @@ fn check_hidden_slot(mut desktop: Desktop) {
     desktop.state.dispatch(Action::SwitchWorkspace(2));
     desktop.pump();
     let expected = content_size(&desktop, id, slot);
-    if desktop.state.track_renderer_buffers {
-        assert!(expected.0 < slot.width.round() as i32);
-    }
+    assert_eq!(expected.0, slot.width.round() as i32);
     for maximize in [false, true] {
         desktop.app.clear_configures(&win);
         if maximize {
@@ -462,7 +461,7 @@ fn tabbed_scroll() -> (Desktop, Toplevel, WindowId, Toplevel) {
     }
     desktop.pump();
     let active = desktop.state.core.window(id).expect("active tab");
-    assert_eq!(active.desired_pose.decorations, DecorationStyle::TabStrip);
+    assert_eq!(active.desired_pose.chrome_mode(), ChromeMode::TabStrip);
     assert!(!active.desired_pose.hidden);
     (desktop, tab, id, peer)
 }
@@ -504,20 +503,10 @@ fn client_maximize_hidden_scroll_tab_recovers_strip_after_fullscreen() {
     assert_eq!(desktop.app.last_configure(&tab), Some((1600, 900)));
     desktop.state.dispatch(Action::SwitchWorkspace(2));
     desktop.pump();
-    // The decoration plan owns the border when a plugin is loaded; otherwise the legacy strip
-    // uses the unfocused border width.
     let tokens = desktop.state.theme_store.snapshot().tokens.clone();
-    let metrics = kylver_ssd::SsdMetrics::from_tokens(&tokens);
-    let metrics = if desktop.state.decoration_registry.is_plugin_loaded() {
-        metrics.without_border()
-    } else {
-        metrics
-    };
+    let metrics = kylver_ssd::SsdMetrics::from_tokens(&tokens).without_border();
     let content = metrics
-        .insets(
-            DecorationStyle::TabStrip,
-            kylver_ssd::SsdWindowState::Normal,
-        )
+        .insets(ChromeMode::TabStrip, kylver_ssd::SsdWindowState::Normal)
         .content_rect(frame);
     let hidden = (content.width.round() as i32, content.height.round() as i32);
     desktop.app.clear_configures(&tab);

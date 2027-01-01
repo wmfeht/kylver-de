@@ -15,7 +15,7 @@ export type Anchor = {
 	y: number,
 }
 
-export type DecorationStyle = "none" | "tiling_border" | "tab_strip" | "floating_titlebar"
+export type WindowChrome = "none" | "titlebar"
 
 export type Direction = "left" | "right" | "up" | "down"
 
@@ -47,7 +47,7 @@ export type WindowPose = {
 	perspective: number?,
 	z_index: number?,
 	opacity: number?,
-	decorations: DecorationStyle?,
+	chrome: WindowChrome?,
 	hidden: boolean?,
 	hover_focusable: boolean?,
 	tab_strip: TabStripPose?,

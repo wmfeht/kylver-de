@@ -411,7 +411,7 @@ impl KylverState {
         if raw_hints == WindowSizeHints::UNCONSTRAINED {
             return WindowSizeHints::UNCONSTRAINED;
         }
-        let style = self.core.floating_decoration_style_for_key(key);
+        let style = self.core.floating_chrome_mode_for_key(key);
         let insets = crate::ssd_input::ssd_insets_for_managed(
             self,
             managed,

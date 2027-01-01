@@ -292,7 +292,7 @@ pub(super) fn choices(out: &mut Vec<Choice<TokensAction>>) {
     }
     out.push(Choice::exact(TokensAction::PersistBaseSizeNan));
 
-    for deco in [DEFAULT_DECORATION_ID, "kylver.neon", "kylver.minimal", "  "] {
+    for deco in [DEFAULT_DECORATION_ID, "kylver.compact", "kylver.left", "  "] {
         out.push(Choice::exact(TokensAction::PersistDecoration(
             deco.to_owned(),
         )));

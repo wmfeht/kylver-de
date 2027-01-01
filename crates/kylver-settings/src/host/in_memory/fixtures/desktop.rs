@@ -353,19 +353,19 @@ pub(super) fn decorations() -> Vec<DecorationPackSummary> {
             )),
         },
         DecorationPackSummary {
-            id: "kylver.neon".to_owned(),
-            name: "Neon".to_owned(),
+            id: "kylver.compact".to_owned(),
+            name: "Compact".to_owned(),
             is_custom: false,
             editor_target: EditorTarget::File(PathBuf::from(
-                "/virtual/config/kylver/decorations/neon/decoration.luau",
+                "/virtual/config/kylver/decorations/compact/decoration.luau",
             )),
         },
         DecorationPackSummary {
-            id: "kylver.minimal".to_owned(),
-            name: "Minimal".to_owned(),
+            id: "kylver.left".to_owned(),
+            name: "Left".to_owned(),
             is_custom: false,
             editor_target: EditorTarget::File(PathBuf::from(
-                "/virtual/config/kylver/decorations/minimal/decoration.luau",
+                "/virtual/config/kylver/decorations/left/decoration.luau",
             )),
         },
     ]

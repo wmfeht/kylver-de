@@ -13,7 +13,7 @@ pub(in crate::host) fn list_decorations(host: &LiveSettingsHost) -> Vec<Decorati
     let user_deco_root = cfg_root.join("decorations");
 
     let mut ids = compositor_packs(host);
-    for builtin in [DEFAULT_DECORATION_ID, "kylver.neon", "kylver.minimal"] {
+    for builtin in [DEFAULT_DECORATION_ID, "kylver.compact", "kylver.left"] {
         add_pack(&mut ids, builtin);
     }
     for root in kylver_data_dirs(&XdgEnv::from_env(), "decorations") {

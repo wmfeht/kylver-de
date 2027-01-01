@@ -888,8 +888,12 @@ fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDam
             .get(&item.id)
             .and_then(|(ssd_spec, pending)| {
                 pending.as_ref().map(|draw| {
-                    super::render_windows::resolve_window_ssd_metrics(*input.ssd_metrics, draw)
-                        .insets(ssd_spec.style, ssd_spec.state)
+                    super::render_windows::resolve_window_ssd_metrics(
+                        *input.ssd_metrics,
+                        ssd_spec,
+                        draw,
+                    )
+                    .insets(ssd_spec.chrome_mode, ssd_spec.state)
                 })
             })
             .unwrap_or(SsdInsets::ZERO);

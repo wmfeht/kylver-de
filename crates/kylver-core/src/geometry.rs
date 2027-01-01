@@ -81,12 +81,18 @@ impl Default for Anchor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DecorationStyle {
-    None,
+pub enum WindowChrome {
     #[default]
-    TilingBorder,
+    None,
+    Titlebar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChromeMode {
+    #[default]
+    None,
+    Titlebar,
     TabStrip,
-    FloatingTitlebar,
 }
 
 pub const MIN_PERSPECTIVE_W: f32 = 0.05;
@@ -106,10 +112,23 @@ pub struct WindowPose {
     pub perspective: f32,
     pub z_index: i32,
     pub opacity: f32,
-    pub decorations: DecorationStyle,
+    pub chrome: WindowChrome,
     pub hidden: bool,
     pub hover_focusable: bool,
     pub tab_strip: Option<TabStripSpec>,
+}
+
+impl WindowPose {
+    #[must_use]
+    pub const fn chrome_mode(&self) -> ChromeMode {
+        if self.tab_strip.is_some() {
+            ChromeMode::TabStrip
+        } else if matches!(self.chrome, WindowChrome::Titlebar) {
+            ChromeMode::Titlebar
+        } else {
+            ChromeMode::None
+        }
+    }
 }
 
 impl Default for WindowPose {
@@ -126,7 +145,7 @@ impl Default for WindowPose {
             perspective: 0.0,
             z_index: 0,
             opacity: 1.0,
-            decorations: DecorationStyle::TilingBorder,
+            chrome: WindowChrome::None,
             hidden: false,
             hover_focusable: true,
             tab_strip: None,

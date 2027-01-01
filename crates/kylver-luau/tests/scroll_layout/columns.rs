@@ -188,10 +188,10 @@ fn column_width_presets_set_maximize_expand_and_edges() {
     layout.command("toggle_maximize_window_to_edges");
     let edge_pose = layout.pose(2);
     assert_eq!(edge_pose.rect, Rect::new(0.0, 36.0, 1920.0, 1044.0));
-    assert_eq!(edge_pose.decorations, DecorationStyle::None);
+    assert_eq!(edge_pose.chrome_mode(), ChromeMode::None);
     assert_eq!(edge_pose.z_index, 40);
     layout.command("toggle_maximize_window_to_edges");
-    assert_eq!(layout.pose(2).decorations, DecorationStyle::TilingBorder);
+    assert_eq!(layout.pose(2).chrome_mode(), ChromeMode::None);
 }
 
 #[test]
@@ -448,7 +448,7 @@ fn assert_tabbed_column(layout: &Layout) -> Rect {
 
     assert!(!p2.hidden);
     assert_eq!(p2.opacity, 1.0);
-    assert_eq!(p2.decorations, DecorationStyle::TabStrip);
+    assert_eq!(p2.chrome_mode(), ChromeMode::TabStrip);
     let strip = p2
         .tab_strip
         .as_ref()

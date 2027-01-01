@@ -21,7 +21,7 @@ is_light = false
 base_radius = 4.0
 roundness = 0.0
 
-# Active Luau window decoration pack (e.g. "kylver.default", "kylver.neon", "kylver.minimal").
+# Active Luau window chrome decoration pack (e.g. "kylver.default", "kylver.compact", "kylver.left").
 decoration = "kylver.default"
 
 [surface]

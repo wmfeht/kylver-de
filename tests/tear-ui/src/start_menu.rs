@@ -167,6 +167,8 @@ fn sample_windows(drop_windows: bool) -> Vec<OpenWindowEntry> {
                 focused: false,
                 floating: false,
                 fullscreen: false,
+                icon_name: None,
+                icon_path: None,
             },
             OpenWindowEntry {
                 window_id: 20,
@@ -176,6 +178,8 @@ fn sample_windows(drop_windows: bool) -> Vec<OpenWindowEntry> {
                 focused: true,
                 floating: false,
                 fullscreen: false,
+                icon_name: None,
+                icon_path: None,
             },
         ]
     }

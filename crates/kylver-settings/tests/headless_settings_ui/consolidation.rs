@@ -204,7 +204,7 @@ fn bar_owns_bar_effects_reports_floating_inheritance_and_suppresses_transparent_
     assert!(
         deco_texts
             .iter()
-            .any(|t| t == "Inherited from Default \u{00B7} Floating"),
+            .any(|t| t == "Inherited from Window styles \u{00B7} Floating"),
         "unexpected Appearance bar decoration summary texts: {deco_texts:?}"
     );
     assert!(
@@ -274,13 +274,13 @@ fn bar_effect_override_precedence_matches_linked_summary_when_parent_effect_is_o
         &rt,
         "settings-row-bar-glow",
         "settings-switch-bar-glow",
-        ("Saved override: Off", "Inherited from Default: Off"),
+        ("Saved override: Off", "Inherited from Window styles: Off"),
     );
     assert_bar_effect_row_locked(
         &rt,
         "settings-row-bar-shadow",
         "settings-switch-bar-shadow",
-        ("Saved override: Off", "Inherited from Default: Off"),
+        ("Saved override: Off", "Inherited from Window styles: Off"),
     );
     for (query, id) in [("bar glow", "bar-glow"), ("bar shadow", "bar-shadow")] {
         let hits = rt.inspect_state(|s| pages::bar::search_hits(s, &SearchQuery::parse(query)));

@@ -13,7 +13,7 @@ type Anchor = {
 	y: number,
 }
 
-type DecorationStyle = "none" | "tiling_border" | "tab_strip" | "floating_titlebar"
+type WindowChrome = "none" | "titlebar"
 
 type WindowPose = {
 	rect: Rect,
@@ -22,7 +22,7 @@ type WindowPose = {
 	rotation: number?,
 	z_index: number?,
 	opacity: number?,
-	decorations: DecorationStyle?,
+	chrome: WindowChrome?,
 	hidden: boolean?,
 	hover_focusable: boolean?,
 }
@@ -111,7 +111,6 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 			rotation = 0.0,
 			z_index = 0,
 			opacity = 1.0,
-			decorations = "tiling_border",
 			hover_focusable = true,
 		}
 	elseif count >= 2 then
@@ -163,7 +162,6 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 			rotation = 0.0,
 			z_index = 0,
 			opacity = 1.0,
-			decorations = "tiling_border",
 			hover_focusable = true,
 		}
 
@@ -202,7 +200,6 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 				rotation = 0.0,
 				z_index = i - 1,
 				opacity = 1.0,
-				decorations = "tiling_border",
 				hover_focusable = true,
 			}
 			cur_y += h + inner
@@ -242,7 +239,6 @@ function MasterLayout.compute(ctx: LayoutContext): { [number]: WindowPose }
 				rotation = 0.0,
 				z_index = if is_focused then float_base_z + float_count + 10 else float_base_z + idx - 1,
 				opacity = 1.0,
-				decorations = "tiling_border",
 				hover_focusable = true,
 			}
 		end

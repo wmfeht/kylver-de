@@ -7,7 +7,7 @@ mod indicator;
 mod overview;
 
 use decoration::check_compiled_decoration;
-use kylver_core::{CompiledDecorationSet, WindowDecorationContext, WindowId};
+use kylver_core::{WindowDecorationContext, WindowId};
 use kylver_ssd::SsdEngine;
 use kylver_tokens::{SemanticTokens, kylver_light};
 use serde::{Deserialize, Serialize};
@@ -87,7 +87,6 @@ pub enum SsdAction {
 
 pub struct SsdApp {
     pub engine: SsdEngine,
-    pub set: CompiledDecorationSet,
     pub tokens: SemanticTokens,
     pub theme_rev: u64,
     pub last_revision: u64,
@@ -134,7 +133,7 @@ impl SsdApp {
                     ..WindowDecorationContext::default()
                 };
                 self.engine
-                    .update_window(&mut self.set, &ctx, &self.tokens, self.theme_rev);
+                    .update_window(&ctx, &self.tokens, self.theme_rev);
                 self.tracked.insert(win_id);
             }
             SsdAction::SetCustomContinuous { .. } => self.check_custom(action),
@@ -199,7 +198,6 @@ impl Host for SsdHost {
             let engine = SsdEngine::new(&tokens, 1);
             Ok(SsdApp {
                 engine,
-                set: CompiledDecorationSet::builtin_default(),
                 tokens,
                 theme_rev: 1,
                 last_revision: 0,

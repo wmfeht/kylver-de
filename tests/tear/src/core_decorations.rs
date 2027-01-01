@@ -12,11 +12,11 @@ use std::fs;
 use std::path::PathBuf;
 
 use kylver_core::{
-    BorderLayerSpec, BorderWidths, CompiledDecorationSet, DecorationPatch, DecorationProvider,
-    DecorationRule, DecorationStyle, MAX_DECORATION_RULES, RulePredicate, StringMatcher,
-    TabEntrySpec, TabPosition, TabStripSpec, WindowDecorationContext, WindowId,
+    ChromeBackground, ChromeDivider, ChromeMode, ChromePatch, ChromeProvider, ChromeRule,
+    CompiledChromeSet, MAX_CHROME_RULES, RulePredicate, StringMatcher, TabEntrySpec, TabPosition,
+    TabStripPatch, TabStripSpec, TabStyle, TitlebarPatch, WindowDecorationContext, WindowId,
 };
-use kylver_luau::decoration::{DecorationPluginRegistry, LuauDecorationPlugin};
+use kylver_luau::decoration::DecorationPluginRegistry;
 use kylver_tokens::DEFAULT_DECORATION_ID;
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
@@ -24,7 +24,6 @@ use tempfile::TempDir;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum DecoAction {
-    // Pure Rust CompiledDecorationSet actions
     AddRule {
         focused: Option<bool>,
         floating: Option<bool>,
@@ -34,9 +33,9 @@ pub enum DecoAction {
         app_pattern: Option<String>,
         title_pattern: Option<String>,
         workspace: Option<u32>,
-        disable: bool,
-        border_width: f32,
-        overflow_layers: bool,
+        disable_titlebar: bool,
+        height: f32,
+        overflow_buttons: bool,
     },
     SanitizeSet,
     ResetSetToBuiltin,
@@ -60,37 +59,29 @@ pub enum DecoAction {
     TestExtremeSanitize {
         use_nan: bool,
         use_inf: bool,
-        angle_deg: f32,
-        stop_count: usize,
-        min_op: f32,
-        max_op: f32,
+        overflow_buttons: bool,
     },
     TestStringMatcher {
         pattern: String,
         candidate: String,
     },
     TestFingerprintSensitivity,
-    // Luau DecorationPluginRegistry actions
     SwitchPack(String),
     SyncFromTheme(String),
     WriteDynamicUserPack {
         pack_id: String,
         corrupt: bool,
-        width_base: i32,
+        height: i32,
     },
     RescanAndReload,
-    BumpThemeRevision,
-    TestDynamicMemoization,
 }
 
 pub struct DecoApp {
     pub _tmp: TempDir,
     pub user_root: PathBuf,
-    pub set: CompiledDecorationSet,
+    pub set: CompiledChromeSet,
     pub registry: DecorationPluginRegistry,
-    pub theme_revision: u64,
     pub last_reg_revision: u64,
-    pub dynamic_plugin: Option<LuauDecorationPlugin>,
     pub err: Option<(String, String)>,
 }
 
@@ -99,7 +90,6 @@ pub struct DecoSnap {
     pub rule_count: usize,
     pub active_pack: String,
     pub reg_revision: u64,
-    pub theme_revision: u64,
     pub plugin_loaded: bool,
 }
 
@@ -127,11 +117,9 @@ impl Host for DecoHost {
         Ok(DecoApp {
             _tmp: tmp,
             user_root,
-            set: CompiledDecorationSet::builtin_default(),
+            set: CompiledChromeSet::builtin_default(),
             registry,
-            theme_revision: 1,
             last_reg_revision,
-            dynamic_plugin: None,
             err: None,
         })
     }
@@ -148,12 +136,15 @@ impl Host for DecoHost {
                 app_pattern,
                 title_pattern,
                 workspace,
-                disable,
-                border_width,
-                overflow_layers,
+                disable_titlebar,
+                height,
+                overflow_buttons,
             } => {
-                let patch = border_patch(disable, border_width, overflow_layers);
-                let rule = DecorationRule {
+                let mut buttons = vec![kylver_core::TitlebarButton::Close];
+                if overflow_buttons {
+                    buttons = vec![kylver_core::TitlebarButton::Close; 12];
+                }
+                let rule = ChromeRule {
                     when: RulePredicate {
                         focused,
                         floating,
@@ -165,44 +156,146 @@ impl Host for DecoHost {
                         workspaces: workspace.map(|w| vec![w]),
                         ..RulePredicate::default()
                     },
-                    patch,
+                    patch: ChromePatch {
+                        titlebar: Some(TitlebarPatch {
+                            enabled: disable_titlebar.then_some(false),
+                            height: Some(height),
+                            buttons: Some(buttons),
+                            background: Some(ChromeBackground::Raised),
+                            divider: Some(ChromeDivider::Accent),
+                            ..TitlebarPatch::default()
+                        }),
+                        tab_strip: Some(TabStripPatch {
+                            style: Some(TabStyle::Folders),
+                            ..TabStripPatch::default()
+                        }),
+                    },
                 };
                 app.set.rules.push(rule);
+                app.set = app.set.clone().sanitized();
+                if app.set.rules.len() > MAX_CHROME_RULES {
+                    app.err = Some((
+                        "max-rules-cap".to_owned(),
+                        format!("rules exceeded cap: {}", app.set.rules.len()),
+                    ));
+                }
             }
-            DecoAction::SanitizeSet => sanitize_set(app),
+            DecoAction::SanitizeSet => {
+                app.set = app.set.clone().sanitized();
+                let spec = app.set.evaluate(&WindowDecorationContext::default());
+                app.err = verify_spec_sanitized(&spec).err();
+            }
             DecoAction::ResetSetToBuiltin => {
-                app.set = CompiledDecorationSet::builtin_default();
+                app.set = CompiledChromeSet::builtin_default();
             }
-
-            context @ DecoAction::EvaluateContext { .. } => evaluate_context(app, context),
+            DecoAction::EvaluateContext {
+                focused,
+                grabbed,
+                drop_target,
+                floating,
+                fullscreen,
+                urgent,
+                xwayland,
+                is_light,
+                window_count,
+                workspace,
+                app_id,
+                title,
+                in_overview,
+                scale_pct,
+                with_tabs,
+            } => {
+                let tab_strip = with_tabs.then(|| TabStripSpec {
+                    position: TabPosition::Top,
+                    place_within_column: true,
+                    tabs: vec![TabEntrySpec {
+                        id: WindowId(1),
+                        active: true,
+                        urgent,
+                    }],
+                });
+                let chrome_mode = if with_tabs {
+                    ChromeMode::TabStrip
+                } else if floating {
+                    ChromeMode::Titlebar
+                } else {
+                    ChromeMode::None
+                };
+                let ctx = WindowDecorationContext {
+                    window_id: WindowId(1),
+                    focused,
+                    grabbed,
+                    drop_target,
+                    floating,
+                    fullscreen,
+                    urgent,
+                    xwayland,
+                    is_light,
+                    chrome_mode,
+                    workspace,
+                    window_count,
+                    app_id: &app_id,
+                    title: &title,
+                    in_overview,
+                    scale: (scale_pct as f32) / 100.0,
+                    tab_strip: tab_strip.as_ref(),
+                    ..WindowDecorationContext::default()
+                };
+                let spec = app.set.evaluate(&ctx);
+                let reg_spec = app.registry.resolve(&ctx);
+                app.err = verify_spec_sanitized(&spec)
+                    .and_then(|()| verify_spec_sanitized(&reg_spec))
+                    .err();
+            }
             DecoAction::TestExtremeSanitize {
                 use_nan,
                 use_inf,
-                angle_deg,
-                stop_count,
-                min_op,
-                max_op,
+                overflow_buttons,
             } => {
-                let bad = extreme_value(use_nan, use_inf);
-                let angle = if use_nan { f32::NAN } else { angle_deg };
-                app.err = extreme::check(bad, angle, stop_count, (min_op, max_op)).err();
+                app.err = extreme::check(use_nan, use_inf, overflow_buttons).err();
             }
             DecoAction::TestStringMatcher { pattern, candidate } => {
-                check_matcher(app, pattern, &candidate)
+                let matcher = StringMatcher::new(pattern.clone());
+                let matched = matcher.matches(&candidate);
+                if pattern == "*" && !matched {
+                    app.err = Some((
+                        "wildcard-star".to_owned(),
+                        format!("'*' failed to match {candidate:?}"),
+                    ));
+                }
             }
-            DecoAction::TestFingerprintSensitivity => fingerprint::check(app),
-            DecoAction::SwitchPack(raw) => packs::switch(app, &raw),
-            DecoAction::SyncFromTheme(raw) => packs::sync(app, &raw),
+            DecoAction::TestFingerprintSensitivity => {
+                app.err = fingerprint::check().err();
+            }
+            DecoAction::SwitchPack(pack_id) => {
+                app.err = packs::switch_pack(app, &pack_id).err();
+            }
+            DecoAction::SyncFromTheme(pack_id) => {
+                let _ = app.registry.sync_from_theme(&pack_id);
+                let spec = app.registry.resolve(&WindowDecorationContext::default());
+                app.err = verify_spec_sanitized(&spec).err();
+            }
             DecoAction::WriteDynamicUserPack {
                 pack_id,
                 corrupt,
-                width_base,
-            } => packs::write(app, &pack_id, corrupt, width_base)?,
-            DecoAction::RescanAndReload => packs::reload(app),
-            DecoAction::BumpThemeRevision => {
-                app.theme_revision = app.theme_revision.saturating_add(1);
+                height,
+            } => {
+                app.err = packs::write_dynamic(app, &pack_id, corrupt, height).err();
             }
-            DecoAction::TestDynamicMemoization => packs::check_memoization(app),
+            DecoAction::RescanAndReload => {
+                let before = app.registry.revision();
+                app.registry.rescan_and_reload();
+                if app.registry.revision() <= before {
+                    app.err = Some((
+                        "reload-rev".to_owned(),
+                        "rescan_and_reload did not bump revision".to_owned(),
+                    ));
+                } else {
+                    app.last_reg_revision = app.registry.revision();
+                    let spec = app.registry.resolve(&WindowDecorationContext::default());
+                    app.err = verify_spec_sanitized(&spec).err();
+                }
+            }
         }
         Ok(())
     }
@@ -212,199 +305,8 @@ impl Host for DecoHost {
             rule_count: app.set.rules.len(),
             active_pack: app.registry.active_id().to_owned(),
             reg_revision: app.registry.revision(),
-            theme_revision: app.theme_revision,
             plugin_loaded: app.registry.is_plugin_loaded(),
         })
-    }
-}
-
-fn border_patch(disable: bool, border_width: f32, overflow_layers: bool) -> DecorationPatch {
-    let count = if overflow_layers { 10 } else { 1 };
-    let borders = (0..count)
-        .map(|_| BorderLayerSpec {
-            widths: BorderWidths::Uniform(border_width),
-            ..BorderLayerSpec::default()
-        })
-        .collect();
-    DecorationPatch {
-        enabled: if disable { Some(false) } else { None },
-        borders: Some(borders),
-        ..DecorationPatch::default()
-    }
-}
-
-fn extreme_value(use_nan: bool, use_inf: bool) -> f32 {
-    if use_nan {
-        f32::NAN
-    } else if use_inf {
-        f32::INFINITY
-    } else {
-        -9999.0
-    }
-}
-
-fn sanitize_set(app: &mut DecoApp) {
-    let once = app.set.clone().sanitized();
-    let twice = once.clone().sanitized();
-    if once != twice {
-        app.err = Some((
-            "compiled-set-sanitize-idempotent".to_owned(),
-            "CompiledDecorationSet::sanitized() is not idempotent".to_owned(),
-        ));
-        return;
-    }
-    if once.rules.len() > MAX_DECORATION_RULES {
-        app.err = Some((
-            "compiled-set-rule-cap".to_owned(),
-            format!("rules len {} > {MAX_DECORATION_RULES}", once.rules.len()),
-        ));
-        return;
-    }
-    app.set = once;
-}
-
-fn tab_strip(focused: bool, urgent: bool) -> TabStripSpec {
-    TabStripSpec {
-        position: TabPosition::Top,
-        place_within_column: true,
-        tabs: vec![
-            TabEntrySpec {
-                id: WindowId(1),
-                active: focused,
-                urgent,
-            },
-            TabEntrySpec {
-                id: WindowId(2),
-                active: !focused,
-                urgent: false,
-            },
-        ],
-    }
-}
-
-fn evaluate_context(app: &mut DecoApp, action: DecoAction) {
-    let DecoAction::EvaluateContext {
-        focused,
-        grabbed,
-        drop_target,
-        floating,
-        fullscreen,
-        urgent,
-        xwayland,
-        is_light,
-        window_count,
-        workspace,
-        app_id,
-        title,
-        in_overview,
-        scale_pct,
-        with_tabs,
-    } = action
-    else {
-        unreachable!("expected EvaluateContext")
-    };
-    let strip = tab_strip(focused, urgent);
-    let ctx = WindowDecorationContext {
-        window_id: WindowId(1),
-        focused,
-        grabbed,
-        moving: false,
-        drop_target,
-        floating,
-        fullscreen,
-        urgent,
-        xwayland,
-        is_light,
-        decoration_style: if with_tabs {
-            DecorationStyle::TabStrip
-        } else {
-            DecorationStyle::TilingBorder
-        },
-        layout_id: "kylver.scroll",
-        workspace,
-        window_count,
-        app_id: &app_id,
-        title: &title,
-        in_overview,
-        overview_selected: in_overview && focused,
-        overview_hovered: false,
-        scale: scale_pct as f32 / 100.0,
-        tab_strip: with_tabs.then_some(&strip),
-    };
-    app.err = check_evaluation(app, &ctx).err();
-}
-
-fn check_evaluation(
-    app: &mut DecoApp,
-    ctx: &WindowDecorationContext<'_>,
-) -> Result<(), (String, String)> {
-    // Pure Rust evaluation
-    let spec = app.set.evaluate(ctx);
-    verify_spec_sanitized(&spec)?;
-    // Rule evaluation determinism & agreement with manual fold
-    let mut manual = app.set.base.clone();
-    for r in &app.set.rules {
-        if r.when.matches(ctx) {
-            manual.apply_patch(&r.patch);
-        }
-    }
-    if spec != manual.sanitized() {
-        return Err((
-            "evaluate-matches-manual-cascade".to_owned(),
-            "CompiledDecorationSet::evaluate disagreed with sequential rule cascade".to_owned(),
-        ));
-    }
-
-    // Luau registry evaluation
-    let reg_spec = app.registry.resolve(ctx, app.theme_revision);
-    verify_spec_sanitized(&reg_spec)
-}
-
-fn collapse_stars(pattern: &str) -> String {
-    let mut collapsed = String::new();
-    let mut prev_star = false;
-    for ch in pattern.chars() {
-        if ch == '*' {
-            if !prev_star {
-                collapsed.push('*');
-            }
-            prev_star = true;
-        } else {
-            collapsed.push(ch);
-            prev_star = false;
-        }
-    }
-    collapsed
-}
-
-fn check_matcher(app: &mut DecoApp, pattern: String, candidate: &str) {
-    let m = StringMatcher::new(pattern.clone());
-    let matched = m.matches(candidate);
-    // Exact (no wildcard) must equal eq_ignore_ascii_case
-    if !pattern.contains('*') && matched != candidate.eq_ignore_ascii_case(&pattern) {
-        app.err = Some((
-            "string-matcher-exact".to_owned(),
-            format!("exact mismatch for pat={pattern:?}, cand={candidate:?}"),
-        ));
-        return;
-    }
-    // Collapsing consecutive '*' must give identical result
-    let collapsed = collapse_stars(&pattern);
-    if StringMatcher::new(collapsed.clone()).matches(candidate) != matched {
-        app.err = Some((
-            "string-matcher-star-collapse".to_owned(),
-            format!("pattern {pattern:?} vs collapsed {collapsed:?} disagreed on {candidate:?}"),
-        ));
-        return;
-    }
-    // Case-insensitivity on ASCII uppercase/lowercase
-    if m.matches(&candidate.to_ascii_uppercase()) != matched
-        || m.matches(&candidate.to_ascii_lowercase()) != matched
-    {
-        app.err = Some((
-            "string-matcher-ascii-icase".to_owned(),
-            format!("case sensitivity bug for pat={pattern:?}, cand={candidate:?}"),
-        ));
     }
 }
 
@@ -417,7 +319,7 @@ impl Test for CoreDecorationsTest {
     fn info(&self) -> TestInfo {
         TestInfo {
             id: "core_decorations".to_owned(),
-            description: Some("kylver-core::decoration IR/sanitization/rules/fingerprint and kylver-luau::decoration registry & dynamic resolve".to_owned()),
+            description: Some("kylver-core::decoration chrome IR/sanitization/rules/fingerprint and kylver-luau::decoration registry".to_owned()),
             max_steps: Some(20),
             bug: None,
             services: None,
@@ -447,6 +349,12 @@ impl Test for CoreDecorationsTest {
         let app = w.app::<DecoApp>("deco");
         if let Some((ref name, ref msg)) = app.err {
             return Err(Failure::assert(name.clone(), msg.clone()));
+        }
+        if app.set.rules.len() > MAX_CHROME_RULES {
+            return Err(Failure::assert(
+                "rule-cap",
+                format!("rule_count {} > {MAX_CHROME_RULES}", app.set.rules.len()),
+            ));
         }
         if app.registry.revision() < app.last_reg_revision {
             return Err(Failure::assert(

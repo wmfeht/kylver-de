@@ -197,14 +197,14 @@ fn apply_floating_resize_drag(
     let new_rect = Rect::new(new_x, new_y, new_w, new_h);
     ctx.state.return_home_bookmarks.remove(&window_id);
     let keep_tiled_membership = ctx.state.is_workspace_key_floating_layout(key);
-    let floating_style = ctx.state.floating_decoration_style_for_key(key);
+    let floating_chrome = ctx.state.floating_chrome_for_key(key);
     if let Some(win) = ctx.state.windows.get_mut(&window_id) {
         if !keep_tiled_membership {
             win.floating = true;
         }
         win.floating_rect = Some(new_rect);
         win.desired_pose.rect = new_rect;
-        win.desired_pose.decorations = floating_style;
+        win.desired_pose.chrome = floating_chrome;
     }
     ctx.configure_dirty = true;
 }

@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use kylver_core::{DecorationStyle, WindowId};
+use kylver_core::{ChromeMode, WindowId};
 use kylver_gpu::{BackdropCacheKey, ClientBufferId, GpuError, MemfdPanelHost, VulkanHostContext};
 use kylver_ssd::{SsdMetrics, SsdWindowSpec};
 use rune::render::Instance;
@@ -19,7 +19,7 @@ use smithay::{
 
 use crate::{
     cursor_theme::ssd_cursor_to_cursor_icon,
-    ssd_input::{SsdCursorIcon, build_ssd_window_spec_with_policy, legacy_ssd_owns_border},
+    ssd_input::{SsdCursorIcon, build_ssd_window_spec_with_policy},
     state::KylverState,
     xwayland::ManagedWindow,
 };
@@ -175,15 +175,11 @@ impl StageBSceneHost {
         else {
             return;
         };
-        // Match `ssd_input::legacy_ssd_owns_border` so inset, hit-testing, and rendering never
-        // diverge; also fall back to the legacy SSD border if no decoration plan exists.
-        let decoration_owns_border =
-            !legacy_ssd_owns_border(state) && self.window_decorations.contains_key(&win_id);
+        let decoration_owns_border = self.window_decorations.contains_key(&win_id);
         let draw_border = !decoration_owns_border;
-        let use_ssd_builder = match spec.style {
-            DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => !item.in_overview,
-            DecorationStyle::TilingBorder => draw_border && !item.in_overview,
-            DecorationStyle::None => false,
+        let use_ssd_builder = match spec.chrome_mode {
+            ChromeMode::Titlebar | ChromeMode::TabStrip => !item.in_overview,
+            ChromeMode::None => draw_border && !item.in_overview,
         };
         let Some((_, ref tokens, _)) = self.cached_theme else {
             unreachable!("cached_theme was populated before sync_window_ssd_spec_entry");

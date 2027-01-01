@@ -4,7 +4,7 @@ use kylver_compositor::ssd_input::{
     build_ssd_window_spec_with_policy, desired_window_content_insets, floating_window_ssd_insets,
     window_content_insets,
 };
-use kylver_core::{DecorationStyle, WindowId};
+use kylver_core::{ChromeMode, WindowId};
 use kylver_ssd::SsdInsets;
 
 use super::SsdApp;
@@ -42,18 +42,18 @@ fn negative_top(desired: &SsdInsets, floating: &SsdInsets) -> bool {
 
 fn decoration_error(app: &SsdApp, id: WindowId) -> Option<(String, String)> {
     let spec = build_ssd_window_spec_with_policy(&app.state, id, None, app.policy)?;
-    if spec.style == DecorationStyle::TabStrip && spec.tabs.is_empty() {
+    if spec.chrome_mode == ChromeMode::TabStrip && spec.tabs.is_empty() {
         return Some((
             "tabstrip-nonempty-tabs".to_owned(),
             format!("TabStrip window {id:?} has empty tabs"),
         ));
     }
     if app.state.core.window(id).is_some_and(|win| win.fullscreen)
-        && spec.style != DecorationStyle::None
+        && spec.chrome_mode != ChromeMode::None
     {
         return Some((
             "fullscreen-no-ssd".to_owned(),
-            format!("fullscreen window {id:?} got style {:?}", spec.style),
+            format!("fullscreen window {id:?} got chrome {:?}", spec.chrome_mode),
         ));
     }
     None

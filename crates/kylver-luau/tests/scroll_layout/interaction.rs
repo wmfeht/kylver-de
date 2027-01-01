@@ -111,7 +111,7 @@ fn single_tab_hides_indicator_drag_into_tabbed_column_and_swipe_cancel() {
     layout.command("toggle_column_tabbed_display");
     // With `tab_indicator_hide_when_single = true`, a 1-window tabbed column suppresses `tab_strip`.
     assert!(layout.pose(1).tab_strip.is_none());
-    assert_eq!(layout.pose(1).decorations, DecorationStyle::TilingBorder);
+    assert_eq!(layout.pose(1).chrome_mode(), ChromeMode::None);
 
     // Add window 2 and drag-drop it onto the center of tabbed column 1 -> joins as tab 2!
     layout.add(2);
@@ -128,7 +128,7 @@ fn single_tab_hides_indicator_drag_into_tabbed_column_and_swipe_cancel() {
     layout.apply(Action::EndGrab);
     layout.assert_visible_tab(2, &[1]);
 
-    assert_eq!(layout.pose(2).decorations, DecorationStyle::TabStrip);
+    assert_eq!(layout.pose(2).chrome_mode(), ChromeMode::TabStrip);
     assert_eq!(
         layout
             .pose(2)
@@ -412,9 +412,9 @@ fn preview_tab_drop(layout: &mut Layout) {
         "dragged window must stay visible when hovering over a tabbed column"
     );
     assert_eq!(
-        dragged_pose.decorations,
-        DecorationStyle::TilingBorder,
-        "dragged window must retain TilingBorder decorations when hovering over a tabbed column"
+        dragged_pose.chrome_mode(),
+        ChromeMode::None,
+        "dragged window must omit tab-strip chrome when hovering over a tabbed column"
     );
     assert!(
         dragged_pose.tab_strip.is_none(),
@@ -425,7 +425,7 @@ fn preview_tab_drop(layout: &mut Layout) {
         !col1_preview_pose.hidden,
         "hovered tabbed column's existing active tab must remain visible during preview"
     );
-    assert_eq!(col1_preview_pose.decorations, DecorationStyle::TabStrip);
+    assert_eq!(col1_preview_pose.chrome_mode(), ChromeMode::TabStrip);
     assert_eq!(
         col1_preview_pose
             .tab_strip

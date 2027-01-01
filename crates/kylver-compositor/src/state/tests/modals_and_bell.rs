@@ -393,7 +393,7 @@ fn assert_modal_close_button(state: &mut KylverState, b_id: WindowId) {
         kylver_ssd::SsdWindowState::Focused,
         &metrics,
     );
-    let close_btn = layout.close_button.expect("close button must fit");
+    let close_btn = layout.close_button().expect("close button must fit");
     assert_eq!(
         crate::ssd_input::route_ssd_button_press(
             state,

@@ -322,14 +322,14 @@ fn assert_transparent_bar_summary(rt: &mut Panel) {
 
 #[test]
 fn bar_shadow_glow_summary_shows_source_states_preserves_values_and_returns_via_keyboard() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (SETTINGS_WIDTH, 2600.0));
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (SETTINGS_WIDTH, 2800.0));
     rt.runtime_mut().on_key = Some(SettingsState::handle_key);
     enable_default_inherited_bar_effects(&mut rt);
     assert_row_contains_all(
         &rt,
         "settings-row-appearance-bar-decoration-effects",
         &[
-            "Inherited from Default \u{00B7} Floating",
+            "Inherited from Window styles \u{00B7} Floating",
             "Shadow",
             "Glow",
             "On",
@@ -339,7 +339,7 @@ fn bar_shadow_glow_summary_shows_source_states_preserves_values_and_returns_via_
     );
 
     let _ = rt.update_state(|s, _| {
-        s.set_decoration("kylver.neon");
+        s.set_decoration("kylver.left");
         s.patch_effects(SurfaceEffectsOverride {
             shell_inherit_decorations: Some(false),
             bar_decoration_effects: Some(true),
@@ -348,11 +348,11 @@ fn bar_shadow_glow_summary_shows_source_states_preserves_values_and_returns_via_
         });
         true
     });
-    step_expect_frame(&mut rt, "inherited from Neon with shadow off");
+    step_expect_frame(&mut rt, "inherited from Window styles with shadow off");
     assert_row_contains_all(
         &rt,
         "settings-row-appearance-bar-decoration-effects",
-        &["Inherited from Neon"],
+        &["Inherited from Window styles"],
     );
     assert_saved_effect_values(&mut rt);
 

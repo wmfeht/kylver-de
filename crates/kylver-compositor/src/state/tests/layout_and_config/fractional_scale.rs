@@ -58,7 +58,7 @@ function TestScale.compute(ctx, state)
 			rotation = 0.0,
 			z_index = 10,
 			opacity = 1.0,
-			decorations = "none",
+			chrome = "none",
 		}
 	end
 	return poses

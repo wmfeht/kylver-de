@@ -203,7 +203,7 @@ fn move_column_to_workspace_preserves_tabbed_display_and_active_tab() {
     assert_eq!(layout.rect(2).width, 1100.0);
     layout.assert_visible_tab(2, &[1, 3]);
 
-    assert_eq!(layout.pose(2).decorations, DecorationStyle::TabStrip);
+    assert_eq!(layout.pose(2).chrome_mode(), ChromeMode::TabStrip);
     let strip = layout
         .pose(2)
         .tab_strip

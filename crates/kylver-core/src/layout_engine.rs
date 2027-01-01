@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::geometry::{DecorationStyle, Rect, Size, WindowId, WindowPose};
+use crate::geometry::{Rect, Size, WindowChrome, WindowId, WindowPose};
 use crate::layout_contract::{LayoutEffects, LayoutEvent, LayoutValue};
 use crate::overview::{OverviewLayout, OverviewLayoutInput};
 use crate::state::FLOATING_BASE_Z;
@@ -166,7 +166,7 @@ fn place_floating_workspace(input: &LayoutInput, area: UsableArea, poses: &mut L
             WindowPose {
                 rect,
                 z_index,
-                decorations: DecorationStyle::FloatingTitlebar,
+                chrome: WindowChrome::Titlebar,
                 hover_focusable: false,
                 ..WindowPose::default()
             },
@@ -317,7 +317,7 @@ fn place_pinned_floating(
             WindowPose {
                 rect,
                 z_index,
-                decorations: DecorationStyle::TilingBorder,
+                chrome: WindowChrome::None,
                 hover_focusable: true,
                 ..WindowPose::default()
             },
@@ -329,7 +329,7 @@ fn tiled_pose(rect: Rect, z_index: i32) -> WindowPose {
     WindowPose {
         rect,
         z_index,
-        decorations: DecorationStyle::TilingBorder,
+        chrome: WindowChrome::None,
         hover_focusable: true,
         ..WindowPose::default()
     }

@@ -1,13 +1,34 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::{
-    BorderDashSpec, BorderLayerSpec, BorderPaint, BorderPlacement, BorderWidths, ColorRef,
-    CornerRadiusSpec, DecorationSpec, GlowLayerSpec, GlowPlacement, GlowPulseSpec, GradientKind,
-    MAX_BLEED_PX, RadiusKind, ShadowLayerSpec,
-};
+use kylver_core::ColorRef;
+pub use kylver_core::{MAX_DECORATION_GRADIENT_STOPS, PLASMA_EFFECT_MARK_BASE};
 use kylver_kit::{KylverLook, to_rune_color};
-use kylver_tokens::SemanticTokens;
+pub use kylver_tokens::{BorderPlacement, GlowPlacement};
 use rune::Color;
+
+pub const MAX_BLEED_PX: f32 = 96.0;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GradientKind {
+    #[default]
+    Linear,
+    Conic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorderDashSpec {
+    pub dash: f32,
+    pub gap: f32,
+    pub phase: f32,
+    pub speed: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlowPulseSpec {
+    pub period_secs: f32,
+    pub min_opacity: f32,
+    pub max_opacity: f32,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct BleedInsets {
@@ -324,163 +345,6 @@ impl ResolvedDecoration {
         }
         self.visible_overlay_borders().next().is_some()
             || self.visible_glows(GlowPlacement::Inner).next().is_some()
-    }
-}
-
-#[must_use]
-pub fn resolve_spec(
-    spec: &DecorationSpec,
-    tokens: &SemanticTokens,
-    look: &KylverLook,
-) -> ResolvedDecoration {
-    if !spec.enabled {
-        return ResolvedDecoration::disabled();
-    }
-
-    let radii = resolve_radii(spec.radius, tokens);
-
-    let borders = spec
-        .borders
-        .iter()
-        .filter(|b| b.enabled && b.opacity > 1e-4 && b.widths.max_width() > 0.01)
-        .map(|b| resolve_border(b, look))
-        .collect();
-
-    let shadows = spec
-        .shadows
-        .iter()
-        .filter(|s| s.enabled && s.opacity > 1e-4)
-        .map(|s| resolve_shadow(s, look))
-        .collect();
-
-    let glows = spec
-        .glows
-        .iter()
-        .filter(|g| g.enabled && g.opacity > 1e-4)
-        .map(|g| resolve_glow(g, look))
-        .collect();
-
-    let motion = tokens.motion.normalized();
-    ResolvedDecoration {
-        enabled: true,
-        radii,
-        continuous_corners: spec.radius.continuous,
-        borders,
-        shadows,
-        glows,
-        transition_enabled: spec.transition.enabled && motion.animations_enabled,
-        spring_stiffness: spec.transition.stiffness.unwrap_or(motion.spring_stiffness),
-        spring_damping: spec.transition.damping.unwrap_or(motion.spring_damping),
-    }
-}
-
-fn resolve_radii(spec: CornerRadiusSpec, tokens: &SemanticTokens) -> [f32; 4] {
-    let raw = match spec.kind {
-        RadiusKind::Fixed(r) => r,
-        RadiusKind::TokenScaled { scale } => [tokens.base_radius * scale; 4],
-    };
-    raw.map(|r| {
-        if spec.scale_with_roundness {
-            tokens.scaled_radius(r)
-        } else {
-            r.max(0.0)
-        }
-    })
-}
-
-fn resolve_border(spec: &BorderLayerSpec, look: &KylverLook) -> ResolvedBorderLayer {
-    let widths = match spec.widths {
-        BorderWidths::Uniform(w) => [w; 4],
-        BorderWidths::Sides {
-            top,
-            right,
-            bottom,
-            left,
-        } => [top, right, bottom, left],
-    };
-
-    let paint = match &spec.paint {
-        BorderPaint::Solid(c) => ResolvedBorderPaint::Solid(resolve_color(c, look)),
-        BorderPaint::PlasmaLightning(p) => ResolvedBorderPaint::PlasmaLightning {
-            color: resolve_color(&p.color, look),
-            intensity: p.intensity,
-            speed: p.speed,
-            is_light: look.is_light,
-        },
-        BorderPaint::Fire(f) => ResolvedBorderPaint::Fire {
-            color: resolve_color(&f.color, look),
-            intensity: f.intensity,
-            speed: f.speed,
-            is_light: look.is_light,
-        },
-        BorderPaint::LiquidMetal(m) => ResolvedBorderPaint::LiquidMetal {
-            color: resolve_color(&m.color, look),
-            intensity: m.intensity,
-            speed: m.speed,
-            is_light: look.is_light,
-        },
-        BorderPaint::Gradient(g) => ResolvedBorderPaint::Gradient {
-            kind: g.kind,
-            angle_deg: g.angle_deg,
-            speed_deg_per_sec: g.speed_deg_per_sec,
-            stops: g
-                .stops
-                .iter()
-                .map(|s| ResolvedGradientStop {
-                    pos: s.pos,
-                    color: resolve_color(&s.color, look),
-                })
-                .collect(),
-        },
-    };
-
-    ResolvedBorderLayer {
-        widths,
-        placement: spec.placement,
-        inset: spec.inset,
-        paint,
-        dash: spec.dash,
-        opacity: spec.opacity.clamp(0.0, 1.0),
-    }
-}
-
-fn resolve_effect(
-    blur: f32,
-    color: &ColorRef,
-    opacity: f32,
-    look: &KylverLook,
-) -> (f32, Color, f32) {
-    (
-        blur.max(0.0),
-        resolve_color(color, look),
-        opacity.clamp(0.0, 1.0),
-    )
-}
-
-fn resolve_shadow(spec: &ShadowLayerSpec, look: &KylverLook) -> ResolvedShadowLayer {
-    let (blur, color, opacity) = resolve_effect(spec.blur, &spec.color, spec.opacity, look);
-    ResolvedShadowLayer {
-        x: spec.x,
-        y: spec.y,
-        blur,
-        spread: spec.spread,
-        color,
-        opacity,
-        punch_out: spec.punch_out,
-    }
-}
-
-fn resolve_glow(spec: &GlowLayerSpec, look: &KylverLook) -> ResolvedGlowLayer {
-    let (blur, color, opacity) = resolve_effect(spec.blur, &spec.color, spec.opacity, look);
-    ResolvedGlowLayer {
-        placement: spec.placement,
-        x: spec.x,
-        y: spec.y,
-        blur,
-        spread: spec.spread,
-        color,
-        opacity,
-        pulse: spec.pulse,
     }
 }
 

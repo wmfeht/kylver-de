@@ -26,7 +26,7 @@ use kylver_compositor::{
     ctm::ColorTransformMatrix,
     state::{ClientState, KylverState},
 };
-use kylver_core::{Action, Anchor, DecorationStyle, Rect, Size, WindowId, WindowPose};
+use kylver_core::{Action, Anchor, ChromeMode, Rect, Size, WindowChrome, WindowId, WindowPose};
 use kylver_gpu::{
     BackdropBlurPipeline, BackdropBlurRegion, BlurPassStats, ClientBufferId, DRM_FORMAT_ABGR8888,
     DRM_FORMAT_ARGB8888, DRM_FORMAT_ARGB2101010, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_XRGB8888,

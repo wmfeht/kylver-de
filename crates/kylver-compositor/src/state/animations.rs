@@ -184,7 +184,7 @@ impl KylverState {
             urgent: win.urgent,
             xwayland: matches!(self.windows.get(&entry.id), Some(ManagedWindow::X11(_))),
             is_light: pass.snap.tokens.is_light,
-            decoration_style: entry.pose.decorations,
+            chrome_mode: entry.pose.chrome_mode(),
             layout_id: self.core.workspace_layout_id_for_key(win.workspace_key()),
             workspace: entry.workspace,
             window_count: pass.window_count,
@@ -196,12 +196,8 @@ impl KylverState {
             scale: entry.pose.scale,
             tab_strip: entry.pose.tab_strip.as_ref(),
         };
-        self.ssd_engine.update_window(
-            &mut self.decoration_registry,
-            &ctx,
-            &pass.snap.tokens,
-            pass.theme_rev,
-        );
+        self.ssd_engine
+            .update_window(&ctx, &pass.snap.tokens, pass.theme_rev);
     }
 
     pub(crate) fn sync_window_decorations_state(&mut self, snap: &ThemeSnapshot) {

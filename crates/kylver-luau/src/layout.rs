@@ -7,10 +7,10 @@ use std::{
 };
 
 use kylver_core::{
-    Anchor, DecorationStyle, Direction, DragKind, GesturePhase, LayoutEffects, LayoutEngine,
-    LayoutEvent, LayoutInput, LayoutOutput, LayoutValue, MasterFallbackLayout, OverviewLayout,
-    OverviewLayoutInput, Rect, TabEntrySpec, TabPosition, TabStripSpec, WindowId, WindowPose,
-    WorkspaceMoveRequest, WorkspaceTarget,
+    Anchor, Direction, DragKind, GesturePhase, LayoutEffects, LayoutEngine, LayoutEvent,
+    LayoutInput, LayoutOutput, LayoutValue, MasterFallbackLayout, OverviewLayout,
+    OverviewLayoutInput, Rect, TabEntrySpec, TabPosition, TabStripSpec, WindowChrome, WindowId,
+    WindowPose, WorkspaceMoveRequest, WorkspaceTarget,
 };
 use mlua::{Function, Lua, LuaSerdeExt, MultiValue, RegistryKey, Table, Value};
 use tracing::{info, warn};

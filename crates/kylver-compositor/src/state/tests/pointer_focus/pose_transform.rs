@@ -45,7 +45,7 @@ function TestPose.init_workspace(_ctx)
 		rotate_x = 0.0,
 		rotate_y = 0.0,
 		perspective = 0.0,
-		decorations = "none",
+		chrome = "none",
 	}
 end
 
@@ -66,7 +66,7 @@ function TestPose.on_command(state, command, args, _ctx)
 	if type(args.rotate_x) == "number" then state.rotate_x = args.rotate_x end
 	if type(args.rotate_y) == "number" then state.rotate_y = args.rotate_y end
 	if type(args.perspective) == "number" then state.perspective = args.perspective end
-	if type(args.decorations) == "string" then state.decorations = args.decorations end
+	if type(args.chrome) == "string" then state.chrome = args.chrome end
 	return state, { handled = true }
 end
 
@@ -86,7 +86,7 @@ function TestPose.compute(ctx, state)
 			perspective = s.perspective,
 			z_index = 10,
 			opacity = 1.0,
-			decorations = s.decorations,
+			chrome = s.chrome,
 			hover_focusable = false,
 		}
 	end
@@ -473,8 +473,8 @@ fn scaled_window_with_geo_offset_and_ssd_insets_inverse_transforms_coords() {
     let mut args = BTreeMap::new();
     args.insert("scale".to_owned(), LayoutValue::Float(0.5));
     args.insert(
-        "decorations".to_owned(),
-        LayoutValue::String("floating_titlebar".to_owned()),
+        "chrome".to_owned(),
+        LayoutValue::String("titlebar".to_owned()),
     );
     fix.set_pose(args);
     let pose = fix.pose();
@@ -483,7 +483,7 @@ fn scaled_window_with_geo_offset_and_ssd_insets_inverse_transforms_coords() {
         fix.win_id(),
         kylver_ssd::SsdNegotiationPolicy::default(),
     );
-    assert!(insets.top > 0.0, "floating_titlebar must produce top inset");
+    assert!(insets.top > 0.0, "titlebar must produce top inset");
 
     let content_x = 190.0;
     let content_y = 130.0;

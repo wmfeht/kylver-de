@@ -43,12 +43,12 @@ glow_blur = 0.0
         .persist_user_roundness(1.5)
         .expect("persist roundness");
     store
-        .persist_user_decoration("kylver.neon")
+        .persist_user_decoration("kylver.left")
         .expect("persist decoration");
     let reloaded = store.reload();
     assert_eq!(reloaded.active_preset, "everforest");
     assert!((reloaded.tokens.roundness - 1.5).abs() < 1e-6);
-    assert_eq!(reloaded.tokens.decoration, "kylver.neon");
+    assert_eq!(reloaded.tokens.decoration, "kylver.left");
 
     // Switching preset clears stale top-level decoration override while preserving roundness.
     store

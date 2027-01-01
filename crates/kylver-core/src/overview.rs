@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Anchor, DecorationStyle, OutputId, Rect, Size, StashSuspendState, WindowId, WindowPose,
+    Anchor, OutputId, Rect, Size, StashSuspendState, WindowChrome, WindowId, WindowPose,
     WorkspaceKey,
 };
 
@@ -739,7 +739,7 @@ fn preview_pose(rect: Rect, scale: f32, selected: bool, card_idx: usize) -> Wind
         rotation: 0.0,
         z_index,
         opacity,
-        decorations: DecorationStyle::TilingBorder,
+        chrome: WindowChrome::None,
         hidden: false,
         hover_focusable: false,
         tab_strip: None,

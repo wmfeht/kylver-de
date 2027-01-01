@@ -97,15 +97,8 @@ impl LockScreenView {
     #[must_use]
     pub fn render(state: &LockSurfaceState) -> El {
         let mut look = KylverLook::from_tokens(&state.tokens);
-        if state.tokens.effects.shell_inherit_decorations
-            && let Some(dec) = state.decoration.as_ref()
-        {
-            let chrome = crate::resolve_shell_decoration_chrome(
-                &dec.pack_id,
-                &dec.spec,
-                &state.tokens,
-                &look,
-            );
+        if state.tokens.effects.shell_inherit_decorations {
+            let chrome = crate::resolve_shell_decoration_chrome(&state.tokens, &look);
             look = look.with_decoration(chrome);
         }
         Self::render_with_look(state, &look)

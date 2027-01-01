@@ -529,7 +529,7 @@ fn top_left_resize_anchor_pins_root_subsurface_and_pad_strips_for_grow_shrink_an
     let base_pose = WindowPose {
         rect: Rect::new(114.0, 35.0, 1222.0, 731.0),
         z_index: 10,
-        decorations: kylver_core::DecorationStyle::FloatingTitlebar,
+        chrome: kylver_core::WindowChrome::Titlebar,
         ..WindowPose::default()
     };
     let content_rect = Rect::new(116.0, 67.0, 1218.0, 697.0);
@@ -583,7 +583,7 @@ fn negative_subsurface_geo_offset_aligns_subsurface_and_root_without_overlap() {
     let pose = WindowPose {
         rect: Rect::new(100.0, 100.0, 300.0, 230.0),
         z_index: 1,
-        decorations: kylver_core::DecorationStyle::None,
+        chrome: kylver_core::WindowChrome::None,
         ..WindowPose::default()
     };
     let root_buf = make_shm_resolved_buffer(10, (300, 200), (300, 200));

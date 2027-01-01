@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 
-use kylver_core::{Action, DecorationStyle, ResizeEdges, WindowId, WindowPose, WindowState};
+use kylver_core::{
+    Action, ChromeMode, ChromeSpec, ResizeEdges, WindowDecorationContext, WindowId, WindowPose,
+    WindowState,
+};
 use kylver_protocol::wayland::server::kylver_shell_manager_v1::{PanelLayer, PanelRole};
 use kylver_ssd::{
     ResizeEdge, SsdHitGeometry, SsdHitZone, SsdMetrics, SsdNegotiationPolicy, SsdTabItem,
-    SsdWindowSpec, SsdWindowState, hit_test_window_geometry_local,
-    inverse_transform_point_with_y_offset, is_local_point_in_client_area,
-    negotiate_decoration_style,
+    SsdWindowSpec, SsdWindowState, TabStripHitState, hit_test_window_geometry_local,
+    inverse_transform_point_with_y_offset, is_local_point_in_client_area, negotiate_chrome_mode,
 };
 use smithay::{
     reexports::wayland_protocols::xdg::{
@@ -54,6 +56,7 @@ impl SsdCursorIcon {
             Some(SsdHitZone::TitlebarDrag) => Self::Grab,
             Some(
                 SsdHitZone::ButtonClose
+                | SsdHitZone::ButtonMinimize
                 | SsdHitZone::ButtonFloat
                 | SsdHitZone::ButtonMaximize
                 | SsdHitZone::TabSelect(_)
@@ -170,7 +173,13 @@ impl SsdHoverState {
             return (self.update(Some((win_id, SsdHitZone::ClientArea))), true);
         }
 
-        let hit = hit_test_windows_ssd_with_policy(state, point.0, point.1, policy);
+        let hit = hit_test_windows_ssd_with_policy_and_hover(
+            state,
+            point.0,
+            point.1,
+            policy,
+            (self.window_id, self.zone),
+        );
         (self.update(hit), false)
     }
 
@@ -248,34 +257,27 @@ pub fn build_ssd_window_spec_with_policy(
         .unwrap_or_default();
     let is_maximized = !win.fullscreen && (win.maximized || surface_maximized);
 
-    let style = negotiate_decoration_style(
+    let chrome_mode = negotiate_chrome_mode(
         policy.mode,
-        pose.decorations,
+        pose.chrome_mode(),
         client_prefers_csd,
         win.fullscreen,
     );
 
-    let ssd_state = if state.core.grabbed_window() == Some(window_id) {
-        SsdWindowState::Grabbed
-    } else if state.core.active_drop_target() == Some(window_id) {
-        SsdWindowState::DropTarget
-    } else if state.core.focused_window() == Some(window_id) {
-        SsdWindowState::Focused
-    } else {
-        SsdWindowState::Normal
-    };
-
-    let tabs = if style == DecorationStyle::TabStrip {
+    let ssd_state = ssd_window_state_for(state, window_id);
+    let tabs = if chrome_mode == ChromeMode::TabStrip {
         collect_tab_strip_items(state, window_id, win.workspace, &pose)
     } else {
         Vec::new()
     };
+    let chrome = resolve_chrome_for_window(state, win, chrome_mode, (&app_id, &title));
 
     Some(SsdWindowSpec {
         window_id,
         title,
         app_id,
-        style,
+        chrome_mode,
+        chrome,
         state: ssd_state,
         is_floating: win.floating,
         is_maximized,
@@ -299,7 +301,7 @@ pub fn window_content_insets(
     };
     let (pose, _) = visual_pose_ref(state, win);
     let geom = resolve_window_hit_geometry(state, win, pose, policy);
-    insets_for_resolved_style(state, geom.style, geom.state)
+    insets_for_resolved_style(state, win, geom.chrome_mode, geom.state)
 }
 
 #[must_use]
@@ -318,7 +320,7 @@ pub(crate) fn configured_window_content_insets(
     let Some(win) = state.core.window(window_id) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
-    let requested = state.core.configured_decoration(window_id);
+    let requested = state.core.configured_chrome(window_id);
     insets_with_configured_activation(state, win, requested)
 }
 
@@ -326,9 +328,7 @@ pub(crate) fn floating_commit_insets(
     state: &KylverState,
     win: &WindowState,
 ) -> kylver_ssd::SsdInsets {
-    let style = state
-        .core
-        .floating_decoration_style_for_key(win.workspace_key());
+    let style = state.core.floating_chrome_mode_for_key(win.workspace_key());
     insets_with_configured_activation(state, win, Some(style))
 }
 
@@ -336,10 +336,10 @@ pub(crate) fn floating_commit_insets(
 fn insets_with_configured_activation(
     state: &KylverState,
     win: &WindowState,
-    requested: Option<DecorationStyle>,
+    requested: Option<ChromeMode>,
 ) -> kylver_ssd::SsdInsets {
     let policy = SsdNegotiationPolicy::default();
-    let Some(style) = target_style(state, win.id, policy, requested) else {
+    let Some(chrome_mode) = target_style(state, win.id, policy, requested) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
     let ssd_state = if win.activated {
@@ -347,7 +347,7 @@ fn insets_with_configured_activation(
     } else {
         SsdWindowState::Normal
     };
-    insets_for_resolved_style(state, style, ssd_state)
+    insets_for_resolved_style(state, win, chrome_mode, ssd_state)
 }
 
 #[must_use]
@@ -363,31 +363,50 @@ pub fn floating_window_ssd_insets(
 pub(crate) fn ssd_insets_for_managed(
     state: &KylverState,
     managed: &ManagedWindow,
-    style: DecorationStyle,
+    style: ChromeMode,
     is_focused: bool,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
     let client_prefers_csd = extract_managed_window_ssd_flags(managed).0;
-    let resolved = negotiate_decoration_style(policy.mode, style, client_prefers_csd, false);
+    let resolved = negotiate_chrome_mode(policy.mode, style, client_prefers_csd, false);
+    if resolved == ChromeMode::None {
+        return kylver_ssd::SsdInsets::ZERO;
+    }
+    let theme = state.theme_store.snapshot();
+    let (app_id, title) = crate::state::managed_window_metadata(managed);
+    let ctx = WindowDecorationContext {
+        focused: is_focused,
+        is_light: theme.tokens.is_light,
+        chrome_mode: resolved,
+        app_id: &app_id,
+        title: &title,
+        ..WindowDecorationContext::default()
+    };
+    let chrome = kylver_core::ChromeProvider::resolve(&state.decoration_registry, &ctx);
     let ssd_state = if is_focused {
         SsdWindowState::Focused
     } else {
         SsdWindowState::Normal
     };
-    insets_for_resolved_style(state, resolved, ssd_state)
+    SsdMetrics::from_tokens_and_chrome(&theme.tokens, &chrome)
+        .without_border()
+        .insets(resolved, ssd_state)
 }
 
 fn target_insets(
     state: &KylverState,
     window_id: WindowId,
     policy: SsdNegotiationPolicy,
-    style: Option<DecorationStyle>,
+    style: Option<ChromeMode>,
 ) -> kylver_ssd::SsdInsets {
-    let Some(style) = target_style(state, window_id, policy, style) else {
+    let Some(win) = state.core.window(window_id) else {
+        return kylver_ssd::SsdInsets::ZERO;
+    };
+    let Some(chrome_mode) = target_style(state, window_id, policy, style) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
     let ssd_state = ssd_window_state_for(state, window_id);
-    insets_for_resolved_style(state, style, ssd_state)
+    insets_for_resolved_style(state, win, chrome_mode, ssd_state)
 }
 
 #[must_use]
@@ -397,41 +416,40 @@ pub fn resize_window_content_insets(
     as_floating: bool,
     policy: SsdNegotiationPolicy,
 ) -> kylver_ssd::SsdInsets {
+    let Some(win) = state.core.window(window_id) else {
+        return kylver_ssd::SsdInsets::ZERO;
+    };
     let requested = if as_floating {
         floating_style_for_window(state, window_id)
     } else {
         None
     };
-    let Some(style) = target_style(state, window_id, policy, requested) else {
+    let Some(chrome_mode) = target_style(state, window_id, policy, requested) else {
         return kylver_ssd::SsdInsets::ZERO;
     };
-    insets_for_resolved_style(state, style, SsdWindowState::Grabbed)
+    insets_for_resolved_style(state, win, chrome_mode, SsdWindowState::Grabbed)
 }
 
-fn floating_style_for_window(state: &KylverState, window_id: WindowId) -> Option<DecorationStyle> {
+fn floating_style_for_window(state: &KylverState, window_id: WindowId) -> Option<ChromeMode> {
     let win = state.core.window(window_id)?;
-    Some(
-        state
-            .core
-            .floating_decoration_style_for_key(win.workspace_key()),
-    )
+    Some(state.core.floating_chrome_mode_for_key(win.workspace_key()))
 }
 
 fn target_style(
     state: &KylverState,
     window_id: WindowId,
     policy: SsdNegotiationPolicy,
-    requested: Option<DecorationStyle>,
-) -> Option<DecorationStyle> {
+    requested: Option<ChromeMode>,
+) -> Option<ChromeMode> {
     let win = state.core.window(window_id)?;
     let client_prefers_csd = state
         .windows
         .get(&window_id)
         .map(|w| extract_managed_window_ssd_flags(w).0)
         .unwrap_or(false);
-    Some(negotiate_decoration_style(
+    Some(negotiate_chrome_mode(
         policy.mode,
-        requested.unwrap_or(win.desired_pose.decorations),
+        requested.unwrap_or_else(|| win.desired_pose.chrome_mode()),
         client_prefers_csd,
         win.fullscreen,
     ))
@@ -449,36 +467,73 @@ fn ssd_window_state_for(state: &KylverState, window_id: WindowId) -> SsdWindowSt
     }
 }
 
-pub(crate) fn legacy_ssd_owns_border(state: &KylverState) -> bool {
-    !state.decoration_registry.is_plugin_loaded()
+fn resolve_chrome_for_window(
+    state: &KylverState,
+    win: &WindowState,
+    chrome_mode: ChromeMode,
+    (app_id, title): (&str, &str),
+) -> ChromeSpec {
+    let theme = state.theme_store.snapshot();
+    let grabbed = state.core.move_grabbed_window() == Some(win.id);
+    let moving = !grabbed && state.moving_drag_windows.contains(&win.id);
+    let ctx = WindowDecorationContext {
+        window_id: win.id,
+        focused: state.core.focused_window() == Some(win.id),
+        moving,
+        grabbed,
+        drop_target: !moving && state.core.active_drop_target() == Some(win.id),
+        floating: win.floating,
+        fullscreen: win.fullscreen,
+        urgent: win.urgent,
+        xwayland: matches!(state.windows.get(&win.id), Some(ManagedWindow::X11(_))),
+        is_light: theme.tokens.is_light,
+        chrome_mode,
+        layout_id: state.core.workspace_layout_id_for_key(win.workspace_key()),
+        workspace: win.workspace,
+        window_count: state.core.window_order().len(),
+        app_id,
+        title,
+        in_overview: state.core.is_overview_active(),
+        ..WindowDecorationContext::default()
+    };
+    kylver_core::ChromeProvider::resolve(&state.decoration_registry, &ctx)
 }
 
 fn ssd_metrics_for_state(state: &KylverState) -> SsdMetrics {
     let theme = state.theme_store.snapshot();
-    let metrics = SsdMetrics::from_tokens(&theme.tokens);
-    if legacy_ssd_owns_border(state) {
-        metrics
-    } else {
-        metrics.without_border()
+    SsdMetrics::from_tokens(&theme.tokens).without_border()
+}
+
+fn ssd_metrics_for_window(
+    state: &KylverState,
+    win: &WindowState,
+    chrome_mode: ChromeMode,
+) -> SsdMetrics {
+    if chrome_mode == ChromeMode::None {
+        return ssd_metrics_for_state(state);
     }
+    let theme = state.theme_store.snapshot();
+    let (app_id, title) = state
+        .windows
+        .get(&win.id)
+        .map(crate::state::managed_window_metadata)
+        .unwrap_or_else(|| (win.app_id.clone(), win.title.clone()));
+    let chrome = resolve_chrome_for_window(state, win, chrome_mode, (&app_id, &title));
+    SsdMetrics::from_tokens_and_chrome(&theme.tokens, &chrome).without_border()
 }
 
 fn insets_for_resolved_style(
     state: &KylverState,
-    style: DecorationStyle,
+    win: &WindowState,
+    chrome_mode: ChromeMode,
     ssd_state: SsdWindowState,
 ) -> kylver_ssd::SsdInsets {
-    let uses_ssd_insets = match style {
-        DecorationStyle::FloatingTitlebar | DecorationStyle::TabStrip => true,
-        DecorationStyle::TilingBorder => {
-            state.track_renderer_buffers && legacy_ssd_owns_border(state)
+    match chrome_mode {
+        ChromeMode::Titlebar | ChromeMode::TabStrip => {
+            ssd_metrics_for_window(state, win, chrome_mode).insets(chrome_mode, ssd_state)
         }
-        DecorationStyle::None => false,
-    };
-    if !uses_ssd_insets {
-        return kylver_ssd::SsdInsets::ZERO;
+        ChromeMode::None => kylver_ssd::SsdInsets::ZERO,
     }
-    ssd_metrics_for_state(state).insets(style, ssd_state)
 }
 
 #[must_use]
@@ -497,6 +552,17 @@ pub fn hit_test_windows_ssd_with_policy(
     point_y: f32,
     policy: SsdNegotiationPolicy,
 ) -> Option<(WindowId, SsdHitZone)> {
+    hit_test_windows_ssd_with_policy_and_hover(state, point_x, point_y, policy, (None, None))
+}
+
+#[must_use]
+pub fn hit_test_windows_ssd_with_policy_and_hover(
+    state: &KylverState,
+    point_x: f32,
+    point_y: f32,
+    policy: SsdNegotiationPolicy,
+    (hovered_win, hovered_zone): (Option<WindowId>, Option<SsdHitZone>),
+) -> Option<(WindowId, SsdHitZone)> {
     if state.core.is_overview_active()
         || state.has_exclusive_keyboard_overlay()
         || state.has_active_pointer_constraint()
@@ -504,16 +570,33 @@ pub fn hit_test_windows_ssd_with_policy(
         return None;
     }
     let hit = topmost_window_at_point(state, point_x, point_y)?;
-    let metrics = ssd_metrics_for_state(state);
     let geom = resolve_window_hit_geometry(state, hit.win, hit.pose, policy);
-    let tab_count = if geom.style == DecorationStyle::TabStrip
-        && hit.local_y < metrics.insets(geom.style, geom.state).top
+    let metrics = ssd_metrics_for_window(state, hit.win, geom.chrome_mode);
+    let tab_state = if geom.chrome_mode == ChromeMode::TabStrip
+        && hit.local_y < metrics.insets(geom.chrome_mode, geom.state).top
     {
-        count_tab_strip_items(state, hit.win.id, hit.win.workspace, hit.pose)
+        let active_index = hit
+            .pose
+            .tab_strip
+            .as_ref()
+            .and_then(|ts| ts.tabs.iter().position(|t| t.active));
+        let hovered_tab = if hovered_win == Some(hit.win.id) {
+            match hovered_zone {
+                Some(SsdHitZone::TabSelect(idx) | SsdHitZone::TabClose(idx)) => Some(idx),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        TabStripHitState {
+            tab_count: count_tab_strip_items(state, hit.win.id, hit.win.workspace, hit.pose),
+            active_index,
+            hovered_tab,
+        }
     } else {
-        0
+        TabStripHitState::default()
     };
-    hit_test_window_geometry_local(&geom, tab_count, &metrics, hit.local_x, hit.local_y)
+    hit_test_window_geometry_local(&geom, tab_state, &metrics, hit.local_x, hit.local_y)
         .map(|zone| (hit.win.id, zone))
 }
 
@@ -578,6 +661,7 @@ fn left_button_ssd_outcome(
     let action = match zone {
         SsdHitZone::ClientArea => return SsdPointerOutcome::ClientArea { window_id },
         SsdHitZone::ButtonClose => return button_outcome(window_id, zone, None),
+        SsdHitZone::ButtonMinimize => Action::StashWindow(window_id),
         SsdHitZone::ButtonFloat => Action::ToggleFloating { id: window_id },
         SsdHitZone::ButtonMaximize => {
             let currently_maximized = state
@@ -728,18 +812,19 @@ fn resolve_window_hit_geometry(
         .map(extract_managed_window_ssd_flags)
         .unwrap_or((false, false));
     let is_maximized = !win.fullscreen && (win.maximized || surface_maximized);
-    let style = negotiate_decoration_style(
+    let chrome_mode = negotiate_chrome_mode(
         policy.mode,
-        pose.decorations,
+        pose.chrome_mode(),
         client_prefers_csd,
         win.fullscreen,
     );
     let ssd_state = ssd_window_state_for(state, win.id);
     SsdHitGeometry {
-        style,
+        chrome_mode,
         state: ssd_state,
         is_floating: win.floating,
         is_maximized,
+        is_fullscreen: win.fullscreen,
         width: pose.rect.width,
         height: pose.rect.height,
     }
@@ -966,7 +1051,7 @@ fn workspace_tabs(
             return None;
         }
         let (other_pose, _) = visual_pose_ref(state, win);
-        (other_pose.decorations == DecorationStyle::TabStrip || id == active_window_id)
+        (other_pose.chrome_mode() == ChromeMode::TabStrip || id == active_window_id)
             .then_some((id, win))
     })
 }
@@ -1013,6 +1098,7 @@ fn collect_tab_strip_items(
             app_id,
             active,
             focused: focused_id == Some(id),
+            urgent: win.is_some_and(|w| w.urgent),
         }
     };
     let fallback = || item(active_window_id, state.core.window(active_window_id), true);
@@ -1096,7 +1182,7 @@ fn extract_managed_window_ssd_info(window: &ManagedWindow) -> (String, String, b
 
 #[cfg(test)]
 mod tests {
-    use kylver_core::{Action, DecorationStyle, Rect, Size, WindowId, WindowPose};
+    use kylver_core::{Action, ChromeMode, Rect, Size, WindowId, WindowPose};
     use kylver_ssd::{
         ResizeEdge, SsdHitZone, SsdMetrics, SsdWindowState, compute_tab_strip_layout,
         compute_titlebar_layout,
@@ -1155,7 +1241,19 @@ mod tests {
                     WindowPose {
                         rect: self.rect,
                         z_index: z,
-                        decorations: DecorationStyle::TabStrip,
+                        tab_strip: Some(kylver_core::TabStripSpec {
+                            position: kylver_core::TabPosition::Top,
+                            place_within_column: true,
+                            tabs: input
+                                .windows
+                                .iter()
+                                .map(|tw| kylver_core::TabEntrySpec {
+                                    id: tw.id,
+                                    active: tw.id == win.id,
+                                    urgent: false,
+                                })
+                                .collect(),
+                        }),
                         ..WindowPose::default()
                     },
                 );
@@ -1168,7 +1266,7 @@ mod tests {
         state: &KylverState,
         win_id: WindowId,
         rect: Rect,
-        layout: kylver_ssd::TitlebarLayout,
+        layout: &kylver_ssd::TitlebarLayout,
     ) {
         let drag_x = rect.x + layout.title_rect.x + 12.0;
         let drag_y = rect.y + layout.bar_rect.y + layout.bar_rect.height * 0.5;
@@ -1198,7 +1296,7 @@ mod tests {
         rect: Rect,
         layout: kylver_ssd::TitlebarLayout,
     ) {
-        let float_btn = layout.float_button.expect("float button must fit");
+        let float_btn = layout.float_button().expect("float button must fit");
         let float_x = rect.x + float_btn.x + float_btn.width * 0.5;
         let float_y = rect.y + float_btn.y + float_btn.height * 0.5;
         assert_eq!(
@@ -1214,7 +1312,7 @@ mod tests {
         );
 
         // Maximize dispatches real maximize (not fullscreen).
-        let max_btn = layout.maximize_button.expect("maximize button must fit");
+        let max_btn = layout.maximize_button().expect("maximize button must fit");
         let max_x = rect.x + max_btn.x + max_btn.width * 0.5;
         let max_y = rect.y + max_btn.y + max_btn.height * 0.5;
         assert_eq!(
@@ -1286,15 +1384,15 @@ mod tests {
         let tokens = state.theme_store.snapshot().tokens.clone();
         let metrics = SsdMetrics::from_tokens(&tokens);
         let spec = build_ssd_window_spec(&state, win_id, None).expect("spec must exist");
-        assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
+        assert_eq!(spec.chrome_mode, ChromeMode::Titlebar);
         assert_eq!(spec.state, SsdWindowState::Focused);
         assert!(spec.is_floating);
 
         let layout = compute_titlebar_layout(rect.width, spec.state, &metrics);
 
-        assert_titlebar_drag(&state, win_id, rect, layout);
+        assert_titlebar_drag(&state, win_id, rect, &layout);
 
-        let close_btn = layout.close_button.expect("close button must fit");
+        let close_btn = layout.close_button().expect("close button must fit");
         let close_x = rect.x + close_btn.x + close_btn.width * 0.5;
         let close_y = rect.y + close_btn.y + close_btn.height * 0.5;
         assert_eq!(
@@ -1402,7 +1500,7 @@ mod tests {
         );
 
         // Move onto close button -> Pointer.
-        let close_btn = layout.close_button.expect("close button");
+        let close_btn = layout.close_button().expect("close button");
         assert!(hover.update_from_pointer(
             &state,
             rect.x + close_btn.x + close_btn.width * 0.5,
@@ -1503,55 +1601,39 @@ mod tests {
         let force_ssd = SsdNegotiationPolicy::new(SsdNegotiationMode::ForceSsd);
         let allow_csd = SsdNegotiationPolicy::new(SsdNegotiationMode::AllowCsd);
 
-        // Legacy X11 window receives full FloatingTitlebar under every non-fullscreen policy.
+        // Legacy X11 window receives full Titlebar under every non-fullscreen policy.
         for policy in [prefer_ssd, force_ssd, allow_csd] {
             assert_eq!(
-                policy.negotiate(
-                    DecorationStyle::FloatingTitlebar,
-                    legacy_x11_prefers_csd,
-                    false
-                ),
-                DecorationStyle::FloatingTitlebar
+                policy.negotiate(ChromeMode::Titlebar, legacy_x11_prefers_csd, false),
+                ChromeMode::Titlebar
             );
         }
 
-        // CSD X11/Wayland client:
-        // - PreferSsd downgrades FloatingTitlebar -> TilingBorder (no double titlebars)
-        // - ForceSsd retains FloatingTitlebar
-        // - AllowCsd disables SSD (DecorationStyle::None)
+        // CSD client:
+        // - PreferSsd drops redundant Titlebar -> None (window_styles still owns frame border)
+        // - ForceSsd retains Titlebar
+        // - AllowCsd disables chrome (ChromeMode::None)
         assert_eq!(
-            prefer_ssd.negotiate(
-                DecorationStyle::FloatingTitlebar,
-                csd_x11_prefers_csd,
-                false
-            ),
-            DecorationStyle::TilingBorder
+            prefer_ssd.negotiate(ChromeMode::Titlebar, csd_x11_prefers_csd, false),
+            ChromeMode::None
         );
         assert_eq!(
-            force_ssd.negotiate(
-                DecorationStyle::FloatingTitlebar,
-                csd_x11_prefers_csd,
-                false
-            ),
-            DecorationStyle::FloatingTitlebar
+            force_ssd.negotiate(ChromeMode::Titlebar, csd_x11_prefers_csd, false),
+            ChromeMode::Titlebar
         );
         assert_eq!(
-            allow_csd.negotiate(
-                DecorationStyle::FloatingTitlebar,
-                csd_x11_prefers_csd,
-                false
-            ),
-            DecorationStyle::None
+            allow_csd.negotiate(ChromeMode::Titlebar, csd_x11_prefers_csd, false),
+            ChromeMode::None
         );
 
-        // Fullscreen always resolves to DecorationStyle::None across all policies.
+        // Fullscreen always resolves to ChromeMode::None across all policies.
         let (_display, mut state) = create_test_state(Size::new(1280, 720));
         enable_floating_layout(&mut state);
         let win_id = add_floating_window(&mut state, Rect::new(100.0, 80.0, 480.0, 320.0));
         for policy in [prefer_ssd, force_ssd, allow_csd] {
             let spec = build_ssd_window_spec_with_policy(&state, win_id, None, policy)
                 .expect("floating window spec");
-            assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
+            assert_eq!(spec.chrome_mode, ChromeMode::Titlebar);
         }
 
         state.dispatch(Action::SetFullscreen {
@@ -1562,7 +1644,7 @@ mod tests {
         for policy in [prefer_ssd, force_ssd, allow_csd] {
             let spec = build_ssd_window_spec_with_policy(&state, win_id, None, policy)
                 .expect("fullscreen window spec");
-            assert_eq!(spec.style, DecorationStyle::None);
+            assert_eq!(spec.chrome_mode, ChromeMode::None);
             // Fullscreen window routes clicks at top-left directly to ClientArea.
             assert_eq!(
                 route_ssd_button_press_with_policy(&state, 16.0, 12.0, true, policy),
@@ -1617,7 +1699,7 @@ mod tests {
         maximized: bool,
     ) {
         let layout = compute_titlebar_layout(rect.width, SsdWindowState::Focused, metrics);
-        let btn = layout.maximize_button.expect("maximize button must fit");
+        let btn = layout.maximize_button().expect("maximize button must fit");
         let outcome = route_ssd_button_press(
             state,
             rect.x + btn.x + btn.width * 0.5,
@@ -1659,7 +1741,7 @@ mod tests {
 
         let spec = build_ssd_window_spec(&state, win_id, None).expect("maximized spec");
         assert!(spec.is_maximized);
-        assert_eq!(spec.style, DecorationStyle::FloatingTitlebar);
+        assert_eq!(spec.chrome_mode, ChromeMode::Titlebar);
 
         // Border resize handle on the right edge is suppressed while maximized.
         let max_rect = state.visual_pose(win_id).expect("maximized pose").rect;
@@ -1766,7 +1848,7 @@ mod tests {
             "continuous client-area pointer motion must perform zero SsdWindowSpec builds"
         );
 
-        // Verify fast path also engages for fullscreen (`DecorationStyle::None`) windows.
+        // Verify fast path also engages for fullscreen (`ChromeMode::None`) windows.
         state.dispatch(Action::SetFullscreen {
             id: win_id,
             fullscreen: true,
@@ -1846,9 +1928,9 @@ mod tests {
         let tokens = state.theme_store.snapshot().tokens.clone();
         let metrics = SsdMetrics::from_tokens(&tokens);
         let layout = compute_titlebar_layout(rect.width, SsdWindowState::Focused, &metrics);
-        let close_btn = layout.close_button.expect("close button must fit");
-        let max_btn = layout.maximize_button.expect("maximize button must fit");
-        let float_btn = layout.float_button.expect("float button must fit");
+        let close_btn = layout.close_button().expect("close button must fit");
+        let max_btn = layout.maximize_button().expect("maximize button must fit");
+        let float_btn = layout.float_button().expect("float button must fit");
 
         let mut hover = SsdHoverState::new();
         reset_spec_build_count();
@@ -2435,7 +2517,7 @@ mod tests {
         let w2_pose = state.visual_pose(w2).expect("w2 pose");
         assert!(!w1_pose.hidden);
         assert!(w2_pose.hidden);
-        assert_eq!(w1_pose.decorations, DecorationStyle::TabStrip);
+        assert_eq!(w1_pose.chrome_mode(), ChromeMode::TabStrip);
         let strip = w1_pose.tab_strip.as_ref().expect("w1 pose tab_strip");
         assert_eq!(
             strip
@@ -2447,7 +2529,7 @@ mod tests {
         );
         // Titlebar spec for W1 MUST list both W1 and hidden background tab W2 (not [W1] alone).
         let spec = build_ssd_window_spec(state, w1, None).expect("w1 spec");
-        assert_eq!(spec.style, DecorationStyle::TabStrip);
+        assert_eq!(spec.chrome_mode, ChromeMode::TabStrip);
         assert_eq!(spec.tabs.len(), 2);
         assert_eq!(
             count_tab_strip_items(state, w1, 1, &w1_pose),
@@ -2604,7 +2686,7 @@ mod tests {
     ) -> (SsdWindowSpec, SsdWindowSpec) {
         // Column A's SSD spec lists ONLY [W1, W2]; Column B's lists ONLY [W3, W4, W5].
         let col_a_spec = build_ssd_window_spec(state, w1, None).expect("col A spec");
-        assert_eq!(col_a_spec.style, DecorationStyle::TabStrip);
+        assert_eq!(col_a_spec.chrome_mode, ChromeMode::TabStrip);
         assert_eq!(count_tab_strip_items(state, w1, 1, w1_pose), 2);
         assert_eq!(
             col_a_spec
@@ -2616,7 +2698,7 @@ mod tests {
         );
 
         let col_b_spec = build_ssd_window_spec(state, w3, None).expect("col B spec");
-        assert_eq!(col_b_spec.style, DecorationStyle::TabStrip);
+        assert_eq!(col_b_spec.chrome_mode, ChromeMode::TabStrip);
         assert_eq!(count_tab_strip_items(state, w3, 1, w3_pose), 3);
         assert_eq!(
             col_b_spec
@@ -2787,7 +2869,6 @@ mod tests {
         // Partially stale pose.tab_strip keeps only live windows in both count and collect.
         let mut pose_partial = WindowPose {
             rect: Rect::new(0.0, 0.0, 600.0, 400.0),
-            decorations: DecorationStyle::TabStrip,
             tab_strip: Some(TabStripSpec {
                 position: TabPosition::Left,
                 place_within_column: false,
@@ -2836,9 +2917,9 @@ mod tests {
         let win_id = add_floating_window(&mut state, rect);
         let policy = SsdNegotiationPolicy::default();
 
-        // Tiling layout: border only, zero titlebar top inset, former titlebar hits ClientArea.
+        // Tiling layout: no titlebar chrome, zero top inset, former titlebar hits ClientArea.
         let tiled_spec = build_ssd_window_spec(&state, win_id, None).expect("tiled spec");
-        assert_eq!(tiled_spec.style, DecorationStyle::TilingBorder);
+        assert_eq!(tiled_spec.chrome_mode, ChromeMode::None);
         let tiled_insets = floating_window_ssd_insets(&state, win_id, policy);
         assert!(
             tiled_insets.top <= 2.0,
@@ -2859,7 +2940,7 @@ mod tests {
         ));
         settle_reconciler(&mut state);
         let float_spec = build_ssd_window_spec(&state, win_id, None).expect("float spec");
-        assert_eq!(float_spec.style, DecorationStyle::FloatingTitlebar);
+        assert_eq!(float_spec.chrome_mode, ChromeMode::Titlebar);
         let float_insets = floating_window_ssd_insets(&state, win_id, policy);
         assert!(
             float_insets.top > 20.0,
@@ -2876,7 +2957,7 @@ mod tests {
         ));
         settle_reconciler(&mut state);
         let back_spec = build_ssd_window_spec(&state, win_id, None).expect("back spec");
-        assert_eq!(back_spec.style, DecorationStyle::TilingBorder);
+        assert_eq!(back_spec.chrome_mode, ChromeMode::None);
         assert!(floating_window_ssd_insets(&state, win_id, policy).top <= 2.0);
         assert_eq!(
             hit_test_windows_ssd(&state, rect.x + rect.width * 0.5, rect.y + 12.0),

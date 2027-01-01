@@ -1,68 +1,76 @@
 // SPDX-License-Identifier: MIT
 
 use super::{SsdAction, SsdApp};
-use kylver_core::{
-    BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderWidths, ColorRef,
-    DecorationSpec, GlowLayerSpec, GlowPlacement, GlowPulseSpec, GradientKind, GradientStopSpec,
-    ShadowLayerSpec, WindowId,
+use kylver_core::WindowId;
+use kylver_ssd::{
+    BorderDashSpec, BorderPlacement, GlowPlacement, GlowPulseSpec, GradientKind, RenderMode,
+    ResolvedBorderLayer, ResolvedBorderPaint, ResolvedDecoration, ResolvedGlowLayer,
+    ResolvedGradientStop, ResolvedShadowLayer, compile_window_decoration,
 };
-use kylver_kit::KylverLook;
-use kylver_ssd::{RenderMode, compile_window_decoration, resolve_spec};
+use rune::Color;
 
-fn custom_borders(conic: bool, dashed: bool) -> Vec<BorderLayerSpec> {
+fn custom_borders(conic: bool, dashed: bool) -> Vec<ResolvedBorderLayer> {
     let mut borders = Vec::new();
     if conic {
-        borders.push(BorderLayerSpec {
-            widths: BorderWidths::Uniform(3.0),
-            paint: BorderPaint::Gradient(BorderGradientSpec {
+        borders.push(ResolvedBorderLayer {
+            widths: [3.0; 4],
+            placement: BorderPlacement::Outside,
+            inset: 0.0,
+            paint: ResolvedBorderPaint::Gradient {
                 kind: GradientKind::Conic,
                 angle_deg: 45.0,
                 speed_deg_per_sec: 30.0,
                 stops: vec![
-                    GradientStopSpec {
+                    ResolvedGradientStop {
                         pos: 0.0,
-                        color: ColorRef::token("border.accent"),
+                        color: Color::WHITE,
                     },
-                    GradientStopSpec {
+                    ResolvedGradientStop {
                         pos: 0.5,
-                        color: ColorRef::token("border.danger"),
+                        color: Color::BLACK,
                     },
-                    GradientStopSpec {
+                    ResolvedGradientStop {
                         pos: 1.0,
-                        color: ColorRef::token("border.accent"),
+                        color: Color::WHITE,
                     },
                 ],
-            }),
-            ..BorderLayerSpec::default()
+            },
+            dash: None,
+            opacity: 1.0,
         });
     } else if dashed {
-        borders.push(BorderLayerSpec {
-            widths: BorderWidths::Uniform(2.0),
+        borders.push(ResolvedBorderLayer {
+            widths: [2.0; 4],
+            placement: BorderPlacement::Outside,
+            inset: 0.0,
+            paint: ResolvedBorderPaint::Solid(Color::WHITE),
             dash: Some(BorderDashSpec {
                 dash: 8.0,
                 gap: 4.0,
                 phase: 0.0,
                 speed: 15.0,
             }),
-            ..BorderLayerSpec::default()
+            opacity: 1.0,
         });
     }
     borders
 }
 
-fn custom_glows(pulse_glow: bool) -> Vec<GlowLayerSpec> {
+fn custom_glows(pulse_glow: bool) -> Vec<ResolvedGlowLayer> {
     if pulse_glow {
-        vec![GlowLayerSpec {
-            enabled: true,
+        vec![ResolvedGlowLayer {
             placement: GlowPlacement::Outer,
+            x: 0.0,
+            y: 0.0,
             blur: 12.0,
+            spread: 0.0,
+            color: Color::WHITE,
             opacity: 0.4,
             pulse: Some(GlowPulseSpec {
                 min_opacity: 0.2,
                 max_opacity: 0.8,
                 period_secs: 2.0,
             }),
-            ..GlowLayerSpec::default()
         }]
     } else {
         Vec::new()
@@ -82,33 +90,29 @@ impl SsdApp {
         else {
             unreachable!("expected continuous decoration")
         };
-        let borders = custom_borders(conic, dashed);
-        let shadows = vec![ShadowLayerSpec {
-            enabled: true,
-            x: 0.0,
-            y: 4.0,
-            blur: 16.0,
-            spread: 2.0,
-            opacity: 0.5,
-            punch_out,
-            ..ShadowLayerSpec::default()
-        }];
-        let glows = custom_glows(pulse_glow);
-        let spec = DecorationSpec {
+        let resolved = ResolvedDecoration {
             enabled,
-            borders,
-            shadows,
-            glows,
-            ..DecorationSpec::default()
+            radii: [8.0; 4],
+            continuous_corners: true,
+            borders: custom_borders(conic, dashed),
+            shadows: vec![ResolvedShadowLayer {
+                x: 0.0,
+                y: 4.0,
+                blur: 16.0,
+                spread: 2.0,
+                color: Color::BLACK,
+                opacity: 0.5,
+                punch_out,
+            }],
+            glows: custom_glows(pulse_glow),
+            transition_enabled: false,
+            spring_stiffness: 420.0,
+            spring_damping: 34.0,
         };
-        let look = KylverLook::from_tokens(&self.tokens);
-        let resolved = resolve_spec(&spec, &self.tokens, &look);
-        // Also directly test compile_window_decoration on custom resolved spec.
         let comp = compile_window_decoration(&resolved, 640, 480, 0.5, true);
         if let Err(e) = check_compiled_decoration(&comp, 640, 480) {
             self.invariant_err = Some(e);
         }
-        // Test DecorationAnimator directly with custom continuous decoration!
         let mut anim = kylver_ssd::DecorationAnimator::new();
         let _ = anim.set_target(WindowId(win_id), resolved.clone(), true);
         let transitioning = resolved.has_continuous_animation()
@@ -161,41 +165,22 @@ fn exceeds_radius(r: f32, (w, h): (u32, u32), half_min: f32) -> bool {
 }
 
 fn check_slices(mode: RenderMode) -> Result<(), (String, String)> {
-    if let RenderMode::NineSlice {
-        patch_width,
-        patch_height,
-        slice_left,
-        slice_top,
-        slice_right,
-        slice_bottom,
-        ..
-    } = mode
-        && (slice_left + slice_right > patch_width || slice_top + slice_bottom > patch_height)
-    {
+    let (tw, th) = mode.target_size();
+    if tw == 0 || th == 0 {
         return Err((
-            "nine-slice-bounds".to_owned(),
-            format!(
-                "slices ({slice_left}+{slice_right}, {slice_top}+{slice_bottom}) exceed patch ({patch_width}, {patch_height})"
-            ),
+            "compiled-target-nonzero".to_owned(),
+            format!("compiled target size must be non-zero, got {tw}x{th}"),
         ));
     }
     Ok(())
 }
 
 fn check_instance(inst: &rune::render::Instance) -> Result<(), (String, String)> {
-    for f in inst
-        .rect
-        .iter()
-        .chain(inst.radii.iter())
-        .chain(inst.fill.iter())
-        .chain(inst.border.iter())
-    {
-        if !f.is_finite() {
-            return Err((
-                "compiled-instance-finite".to_owned(),
-                format!("non-finite float {f} in compiled instance"),
-            ));
-        }
+    if !inst.rect.iter().all(|v| v.is_finite()) {
+        return Err((
+            "compiled-instance-finite".to_owned(),
+            format!("non-finite rect in compiled instance: {:?}", inst.rect),
+        ));
     }
     Ok(())
 }

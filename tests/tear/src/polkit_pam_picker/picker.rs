@@ -67,6 +67,8 @@ fn build_candidates_payload(input: &ValidationInput) -> String {
             width: 1920,
             height: 1080,
             thumbnail_path: None,
+            icon_name: None,
+            icon_path: None,
         })
         .collect();
     serde_json::to_string(&many).unwrap_or_default()
@@ -83,6 +85,8 @@ fn sample_candidates() -> Vec<PortalCandidate> {
             width: 2560,
             height: 1440,
             thumbnail_path: None,
+            icon_name: None,
+            icon_path: None,
         },
         PortalCandidate {
             id: "win-1".to_owned(),
@@ -93,6 +97,8 @@ fn sample_candidates() -> Vec<PortalCandidate> {
             width: 1200,
             height: 800,
             thumbnail_path: None,
+            icon_name: None,
+            icon_path: None,
         },
         PortalCandidate {
             id: "win-2".to_owned(),
@@ -103,6 +109,8 @@ fn sample_candidates() -> Vec<PortalCandidate> {
             width: 1600,
             height: 900,
             thumbnail_path: None,
+            icon_name: None,
+            icon_path: None,
         },
     ]
 }
@@ -112,12 +120,17 @@ pub(super) fn enqueue(app: &mut PppApp, input: EnqueueInput) {
     let request = PortalPickerRequest {
         request_id: input.req_id.clone(),
         app_id: "app.screen".to_owned(),
+        mode: kylver_services::PortalPickerMode::ScreenCast,
         allow_monitors: input.allow_monitors,
         allow_windows: input.allow_windows,
         multiple: input.multiple,
         allow_persist: input.allow_persist,
         cursor_mode: 1,
         candidates: sample_candidates(),
+        wallpaper: None,
+        shortcuts: None,
+        remote_desktop: None,
+        input_capture: None,
     };
 
     let mut rx = app.picker.enqueue_test_request(request);

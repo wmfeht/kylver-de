@@ -2,20 +2,21 @@
 
 use kylver_tokens::Rgba;
 
-use crate::{DecorationStyle, TabPosition, TabStripSpec, WindowId};
+use crate::{ChromeMode, TabPosition, TabStripSpec, WindowId};
 
-pub const MAX_DECORATION_BORDERS: usize = 4;
-pub const MAX_DECORATION_SHADOWS: usize = 4;
-pub const MAX_DECORATION_GLOWS: usize = 4;
+pub const MAX_CHROME_RULES: usize = 64;
+pub const MAX_TITLEBAR_BUTTONS: usize = 6;
+pub const MIN_CHROME_HEIGHT_PX: f32 = 24.0;
+pub const MAX_CHROME_HEIGHT_PX: f32 = 64.0;
+pub const MAX_CHROME_PADDING_PX: f32 = 32.0;
+pub const MAX_CHROME_GAP_PX: f32 = 24.0;
+pub const MIN_BUTTON_SIZE_PX: f32 = 16.0;
+pub const MAX_BUTTON_SIZE_PX: f32 = 40.0;
+pub const MIN_TAB_INDICATOR_PX: f32 = 1.0;
+pub const MAX_TAB_INDICATOR_PX: f32 = 6.0;
+pub const MIN_COMPACT_INDICATOR_PX: u32 = 2;
+pub const MAX_COMPACT_INDICATOR_PX: u32 = 8;
 pub const MAX_DECORATION_GRADIENT_STOPS: usize = 8;
-pub const MAX_DECORATION_RULES: usize = 64;
-pub const MAX_BORDER_WIDTH_PX: f32 = 32.0;
-pub const MAX_BLUR_PX: f32 = 64.0;
-pub const MAX_SPREAD_PX: f32 = 32.0;
-pub const MIN_SPREAD_PX: f32 = -24.0;
-pub const MAX_OFFSET_PX: f32 = 64.0;
-pub const MAX_RADIUS_PX: f32 = 64.0;
-pub const MAX_BLEED_PX: f32 = 96.0;
 pub const PLASMA_EFFECT_MARK_BASE: u32 = 0x1000;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,584 +75,489 @@ impl ColorRef {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum RadiusKind {
-    Fixed([f32; 4]),
-    TokenScaled { scale: f32 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CornerRadiusSpec {
-    pub kind: RadiusKind,
-    pub continuous: bool,
-    pub scale_with_roundness: bool,
-}
-
-impl Default for CornerRadiusSpec {
-    fn default() -> Self {
-        Self {
-            kind: RadiusKind::TokenScaled { scale: 2.0 },
-            continuous: true,
-            scale_with_roundness: true,
-        }
-    }
-}
-
-impl CornerRadiusSpec {
-    #[must_use]
-    pub const fn zero() -> Self {
-        Self {
-            kind: RadiusKind::Fixed([0.0; 4]),
-            continuous: false,
-            scale_with_roundness: false,
-        }
-    }
-
-    #[must_use]
-    pub const fn uniform(radius: f32) -> Self {
-        Self {
-            kind: RadiusKind::Fixed([radius; 4]),
-            continuous: true,
-            scale_with_roundness: true,
-        }
-    }
-
-    #[must_use]
-    pub fn sanitized(self) -> Self {
-        let kind = match self.kind {
-            RadiusKind::Fixed(r) => RadiusKind::Fixed([
-                clamp_finite(r[0], 0.0, MAX_RADIUS_PX, 0.0),
-                clamp_finite(r[1], 0.0, MAX_RADIUS_PX, 0.0),
-                clamp_finite(r[2], 0.0, MAX_RADIUS_PX, 0.0),
-                clamp_finite(r[3], 0.0, MAX_RADIUS_PX, 0.0),
-            ]),
-            RadiusKind::TokenScaled { scale } => RadiusKind::TokenScaled {
-                scale: clamp_finite(scale, 0.0, 16.0, 2.0),
-            },
-        };
-        Self {
-            kind,
-            continuous: self.continuous,
-            scale_with_roundness: self.scale_with_roundness,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum BorderPlacement {
+pub enum TitlebarAlign {
     #[default]
-    Outside,
+    Left,
     Center,
-    Inside,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum BorderWidths {
-    Uniform(f32),
-    Sides {
-        top: f32,
-        right: f32,
-        bottom: f32,
-        left: f32,
-    },
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ButtonSide {
+    Left,
+    #[default]
+    Right,
 }
 
-impl Default for BorderWidths {
-    fn default() -> Self {
-        Self::Uniform(2.0)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TitlebarButton {
+    Close,
+    Maximize,
+    Minimize,
+    Pin,
+    Icon,
 }
 
-impl BorderWidths {
-    #[must_use]
-    pub const fn as_trbl(self) -> [f32; 4] {
-        match self {
-            Self::Uniform(w) => [w, w, w, w],
-            Self::Sides {
-                top,
-                right,
-                bottom,
-                left,
-            } => [top, right, bottom, left],
-        }
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ButtonStyle {
+    #[default]
+    Icons,
+    Dots,
+    Pills,
+}
 
-    #[must_use]
-    pub fn max_width(self) -> f32 {
-        let [t, r, b, l] = self.as_trbl();
-        t.max(r).max(b).max(l).max(0.0)
-    }
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum ChromeBackground {
+    #[default]
+    Bar,
+    Raised,
+    Base,
+    Transparent,
+    Color(ColorRef),
+}
 
-    #[must_use]
-    pub fn is_uniform(self) -> bool {
-        match self {
-            Self::Uniform(_) => true,
-            Self::Sides {
-                top,
-                right,
-                bottom,
-                left,
-            } => {
-                (top - right).abs() < 1e-4
-                    && (top - bottom).abs() < 1e-4
-                    && (top - left).abs() < 1e-4
-            }
-        }
-    }
-
+impl ChromeBackground {
     #[must_use]
     pub fn sanitized(self) -> Self {
         match self {
-            Self::Uniform(w) => Self::Uniform(clamp_finite(w, 0.0, MAX_BORDER_WIDTH_PX, 0.0)),
-            Self::Sides {
-                top,
-                right,
-                bottom,
-                left,
-            } => Self::Sides {
-                top: clamp_finite(top, 0.0, MAX_BORDER_WIDTH_PX, 0.0),
-                right: clamp_finite(right, 0.0, MAX_BORDER_WIDTH_PX, 0.0),
-                bottom: clamp_finite(bottom, 0.0, MAX_BORDER_WIDTH_PX, 0.0),
-                left: clamp_finite(left, 0.0, MAX_BORDER_WIDTH_PX, 0.0),
-            },
+            Self::Color(c) => Self::Color(c.sanitized()),
+            other => other,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum GradientKind {
+pub enum ChromeDivider {
     #[default]
-    Linear,
-    Conic,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct GradientStopSpec {
-    pub pos: f32,
-    pub color: ColorRef,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BorderGradientSpec {
-    pub kind: GradientKind,
-    pub angle_deg: f32,
-    pub speed_deg_per_sec: f32,
-    pub stops: Vec<GradientStopSpec>,
-}
-
-impl BorderGradientSpec {
-    #[must_use]
-    pub fn sanitized(mut self) -> Self {
-        self.angle_deg = if self.angle_deg.is_finite() {
-            self.angle_deg.rem_euclid(360.0)
-        } else {
-            90.0
-        };
-        self.speed_deg_per_sec = clamp_finite(self.speed_deg_per_sec, -720.0, 720.0, 0.0);
-        self.stops.truncate(MAX_DECORATION_GRADIENT_STOPS);
-        for stop in &mut self.stops {
-            stop.pos = clamp_finite(stop.pos, 0.0, 1.0, 0.0);
-            stop.color = stop.color.clone().sanitized();
-        }
-        self.stops.sort_by(|a, b| {
-            a.pos
-                .partial_cmp(&b.pos)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        self
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BorderPlasmaSpec {
-    pub color: ColorRef,
-    pub intensity: f32,
-    pub speed: f32,
-}
-
-impl BorderPlasmaSpec {
-    #[must_use]
-    pub fn sanitized(self) -> Self {
-        Self {
-            color: self.color.sanitized(),
-            intensity: clamp_finite(self.intensity, 0.0, 3.0, 1.0),
-            speed: clamp_finite(self.speed, 0.0, 5.0, 1.0),
-        }
-    }
-}
-
-pub type BorderFireSpec = BorderPlasmaSpec;
-pub type BorderLiquidMetalSpec = BorderPlasmaSpec;
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum BorderPaint {
-    Solid(ColorRef),
-    Gradient(BorderGradientSpec),
-    PlasmaLightning(BorderPlasmaSpec),
-    Fire(BorderFireSpec),
-    LiquidMetal(BorderLiquidMetalSpec),
-}
-
-impl BorderPaint {
-    #[must_use]
-    pub fn sanitized(self) -> Self {
-        match self {
-            Self::Solid(c) => Self::Solid(c.sanitized()),
-            Self::Gradient(g) => {
-                let g = g.sanitized();
-                if g.stops.len() < 2 {
-                    let fallback = g
-                        .stops
-                        .into_iter()
-                        .next()
-                        .map_or_else(|| ColorRef::token("border.base"), |s| s.color);
-                    Self::Solid(fallback)
-                } else {
-                    Self::Gradient(g)
-                }
-            }
-            Self::PlasmaLightning(p) => Self::PlasmaLightning(p.sanitized()),
-            Self::Fire(f) => Self::Fire(f.sanitized()),
-            Self::LiquidMetal(m) => Self::LiquidMetal(m.sanitized()),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BorderDashSpec {
-    pub dash: f32,
-    pub gap: f32,
-    pub phase: f32,
-    pub speed: f32,
-}
-
-impl BorderDashSpec {
-    #[must_use]
-    pub fn sanitized(self) -> Self {
-        Self {
-            dash: clamp_finite(self.dash, 1.0, 256.0, 8.0),
-            gap: clamp_finite(self.gap, 1.0, 256.0, 6.0),
-            phase: if self.phase.is_finite() {
-                self.phase
-            } else {
-                0.0
-            },
-            speed: clamp_finite(self.speed, -512.0, 512.0, 0.0),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BorderLayerSpec {
-    pub enabled: bool,
-    pub widths: BorderWidths,
-    pub placement: BorderPlacement,
-    pub inset: f32,
-    pub paint: BorderPaint,
-    pub dash: Option<BorderDashSpec>,
-    pub opacity: f32,
-}
-
-impl Default for BorderLayerSpec {
-    fn default() -> Self {
-        Self::solid(2.0, "border.subtle")
-    }
-}
-
-impl BorderLayerSpec {
-    fn solid(width: f32, token: &str) -> Self {
-        Self {
-            enabled: true,
-            widths: BorderWidths::Uniform(width),
-            placement: BorderPlacement::Outside,
-            inset: 0.0,
-            paint: BorderPaint::Solid(ColorRef::token(token)),
-            dash: None,
-            opacity: 1.0,
-        }
-    }
-
-    #[must_use]
-    pub fn sanitized(self) -> Self {
-        Self {
-            enabled: self.enabled,
-            widths: self.widths.sanitized(),
-            placement: self.placement,
-            inset: clamp_finite(self.inset, -32.0, 32.0, 0.0),
-            paint: self.paint.sanitized(),
-            dash: self.dash.map(BorderDashSpec::sanitized),
-            opacity: clamp_finite(self.opacity, 0.0, 1.0, 1.0),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ShadowLayerSpec {
-    pub enabled: bool,
-    pub x: f32,
-    pub y: f32,
-    pub blur: f32,
-    pub spread: f32,
-    pub color: ColorRef,
-    pub opacity: f32,
-    pub punch_out: bool,
-}
-
-impl Default for ShadowLayerSpec {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            x: 0.0,
-            y: 8.0,
-            blur: 20.0,
-            spread: 0.0,
-            color: ColorRef::rgba(Rgba::from_rgb8(0, 0, 0)),
-            opacity: 0.38,
-            punch_out: true,
-        }
-    }
-}
-
-fn sanitize_layer_geometry(x: &mut f32, y: &mut f32, blur: &mut f32, spread: &mut f32) {
-    *x = clamp_finite(*x, -MAX_OFFSET_PX, MAX_OFFSET_PX, 0.0);
-    *y = clamp_finite(*y, -MAX_OFFSET_PX, MAX_OFFSET_PX, 0.0);
-    *blur = clamp_finite(*blur, 0.0, MAX_BLUR_PX, 0.0);
-    *spread = clamp_finite(*spread, MIN_SPREAD_PX, MAX_SPREAD_PX, 0.0);
-}
-
-impl ShadowLayerSpec {
-    #[must_use]
-    pub fn sanitized(mut self) -> Self {
-        sanitize_layer_geometry(&mut self.x, &mut self.y, &mut self.blur, &mut self.spread);
-        Self {
-            color: self.color.sanitized(),
-            opacity: clamp_finite(self.opacity, 0.0, 1.0, 0.38),
-            ..self
-        }
-    }
+    Subtle,
+    Base,
+    Accent,
+    None,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum GlowPlacement {
+pub enum TabStyle {
     #[default]
-    Outer,
-    Inner,
+    Pills,
+    Folders,
+    Underline,
+    Compact,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GlowPulseSpec {
-    pub period_secs: f32,
-    pub min_opacity: f32,
-    pub max_opacity: f32,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TabCloseVisibility {
+    #[default]
+    Always,
+    Active,
+    Hover,
+    Never,
 }
 
-impl GlowPulseSpec {
-    #[must_use]
-    pub fn sanitized(self) -> Self {
-        let min_op = clamp_finite(self.min_opacity, 0.0, 1.0, 0.15);
-        let max_op = clamp_finite(self.max_opacity, 0.0, 1.0, 0.35);
-        Self {
-            period_secs: clamp_finite(self.period_secs, 0.2, 60.0, 3.0),
-            min_opacity: min_op.min(max_op),
-            max_opacity: min_op.max(max_op),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct GlowLayerSpec {
-    pub enabled: bool,
-    pub placement: GlowPlacement,
-    pub x: f32,
-    pub y: f32,
-    pub blur: f32,
-    pub spread: f32,
-    pub color: ColorRef,
-    pub opacity: f32,
-    pub pulse: Option<GlowPulseSpec>,
-}
-
-impl Default for GlowLayerSpec {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            placement: GlowPlacement::Outer,
-            x: 0.0,
-            y: 0.0,
-            blur: 18.0,
-            spread: 1.0,
-            color: ColorRef::token("surface.accent"),
-            opacity: 0.26,
-            pulse: None,
-        }
-    }
-}
-
-impl GlowLayerSpec {
-    #[must_use]
-    pub fn sanitized(mut self) -> Self {
-        sanitize_layer_geometry(&mut self.x, &mut self.y, &mut self.blur, &mut self.spread);
-        Self {
-            color: self.color.sanitized(),
-            opacity: clamp_finite(self.opacity, 0.0, 1.0, 0.26),
-            pulse: self.pulse.map(GlowPulseSpec::sanitized),
-            ..self
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct DecorationTransitionSpec {
-    pub enabled: bool,
-    pub stiffness: Option<f32>,
-    pub damping: Option<f32>,
-}
-
-impl Default for DecorationTransitionSpec {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            stiffness: None,
-            damping: None,
-        }
-    }
-}
-
-impl DecorationTransitionSpec {
-    #[must_use]
-    pub fn sanitized(self) -> Self {
-        Self {
-            enabled: self.enabled,
-            stiffness: self.stiffness.map(|s| clamp_finite(s, 10.0, 5000.0, 420.0)),
-            damping: self.damping.map(|d| clamp_finite(d, 1.0, 500.0, 34.0)),
-        }
-    }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum TabTruncation {
+    #[default]
+    Ellipsis,
+    Clip,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct DecorationSpec {
+pub struct TitlebarRecipe {
     pub enabled: bool,
-    pub radius: CornerRadiusSpec,
-    pub borders: Vec<BorderLayerSpec>,
-    pub shadows: Vec<ShadowLayerSpec>,
-    pub glows: Vec<GlowLayerSpec>,
-    pub transition: DecorationTransitionSpec,
+    pub height: Option<f32>,
+    pub padding_x: Option<f32>,
+    pub title_align: TitlebarAlign,
+    pub button_side: ButtonSide,
+    pub buttons: Vec<TitlebarButton>,
+    pub button_style: ButtonStyle,
+    pub button_size: Option<f32>,
+    pub button_gap: Option<f32>,
+    pub background: ChromeBackground,
+    pub divider: ChromeDivider,
+    pub show_icon: bool,
+    pub show_focus_dot: bool,
+    pub show_title: bool,
 }
 
-impl Default for DecorationSpec {
+impl Default for TitlebarRecipe {
     fn default() -> Self {
         Self {
             enabled: true,
-            radius: CornerRadiusSpec::default(),
-            borders: vec![BorderLayerSpec::default()],
-            shadows: vec![ShadowLayerSpec::default()],
-            glows: Vec::new(),
-            transition: DecorationTransitionSpec::default(),
+            height: None,
+            padding_x: None,
+            title_align: TitlebarAlign::Left,
+            button_side: ButtonSide::Right,
+            buttons: vec![
+                TitlebarButton::Pin,
+                TitlebarButton::Maximize,
+                TitlebarButton::Close,
+            ],
+            button_style: ButtonStyle::Icons,
+            button_size: None,
+            button_gap: None,
+            background: ChromeBackground::Bar,
+            divider: ChromeDivider::Subtle,
+            show_icon: true,
+            show_focus_dot: true,
+            show_title: true,
         }
     }
 }
 
-impl DecorationSpec {
-    #[must_use]
-    pub const fn disabled() -> Self {
-        Self {
-            enabled: false,
-            radius: CornerRadiusSpec::zero(),
-            borders: Vec::new(),
-            shadows: Vec::new(),
-            glows: Vec::new(),
-            transition: DecorationTransitionSpec {
-                enabled: false,
-                stiffness: None,
-                damping: None,
-            },
+impl TitlebarRecipe {
+    pub fn apply_patch(&mut self, patch: &TitlebarPatch) {
+        if let Some(v) = patch.enabled {
+            self.enabled = v;
         }
-    }
-
-    pub fn apply_patch(&mut self, patch: &DecorationPatch) {
-        if let Some(enabled) = patch.enabled {
-            self.enabled = enabled;
+        if let Some(v) = patch.height {
+            self.height = Some(v);
         }
-        if let Some(radius) = patch.radius {
-            self.radius = radius;
+        if let Some(v) = patch.padding_x {
+            self.padding_x = Some(v);
         }
-        if let Some(borders) = &patch.borders {
-            self.borders.clone_from(borders);
+        if let Some(v) = patch.title_align {
+            self.title_align = v;
         }
-        if let Some(shadows) = &patch.shadows {
-            self.shadows.clone_from(shadows);
+        if let Some(v) = patch.button_side {
+            self.button_side = v;
         }
-        if let Some(glows) = &patch.glows {
-            self.glows.clone_from(glows);
+        if let Some(buttons) = &patch.buttons {
+            self.buttons.clone_from(buttons);
         }
-        if let Some(transition) = patch.transition {
-            self.transition = transition;
+        if let Some(v) = patch.button_style {
+            self.button_style = v;
+        }
+        if let Some(v) = patch.button_size {
+            self.button_size = Some(v);
+        }
+        if let Some(v) = patch.button_gap {
+            self.button_gap = Some(v);
+        }
+        if let Some(bg) = &patch.background {
+            self.background = bg.clone();
+        }
+        if let Some(v) = patch.divider {
+            self.divider = v;
+        }
+        if let Some(v) = patch.show_icon {
+            self.show_icon = v;
+        }
+        if let Some(v) = patch.show_focus_dot {
+            self.show_focus_dot = v;
+        }
+        if let Some(v) = patch.show_title {
+            self.show_title = v;
         }
     }
 
     #[must_use]
     pub fn sanitized(mut self) -> Self {
-        self.radius = self.radius.sanitized();
-        self.borders.truncate(MAX_DECORATION_BORDERS);
-        self.borders = self
-            .borders
-            .into_iter()
-            .map(BorderLayerSpec::sanitized)
-            .collect();
-        self.shadows.truncate(MAX_DECORATION_SHADOWS);
-        self.shadows = self
-            .shadows
-            .into_iter()
-            .map(ShadowLayerSpec::sanitized)
-            .collect();
-        self.glows.truncate(MAX_DECORATION_GLOWS);
-        self.glows = self
-            .glows
-            .into_iter()
-            .map(GlowLayerSpec::sanitized)
-            .collect();
-        self.transition = self.transition.sanitized();
+        self.height = self
+            .height
+            .map(|h| clamp_finite(h, MIN_CHROME_HEIGHT_PX, MAX_CHROME_HEIGHT_PX, 41.0));
+        self.padding_x = self
+            .padding_x
+            .map(|p| clamp_finite(p, 0.0, MAX_CHROME_PADDING_PX, 8.0));
+        self.buttons.truncate(MAX_TITLEBAR_BUTTONS);
+        self.button_size = self
+            .button_size
+            .map(|s| clamp_finite(s, MIN_BUTTON_SIZE_PX, MAX_BUTTON_SIZE_PX, 32.0));
+        self.button_gap = self
+            .button_gap
+            .map(|g| clamp_finite(g, 0.0, MAX_CHROME_GAP_PX, 4.0));
+        self.background = self.background.sanitized();
         self
     }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct DecorationPatch {
+pub struct TitlebarPatch {
     pub enabled: Option<bool>,
-    pub radius: Option<CornerRadiusSpec>,
-    pub borders: Option<Vec<BorderLayerSpec>>,
-    pub shadows: Option<Vec<ShadowLayerSpec>>,
-    pub glows: Option<Vec<GlowLayerSpec>>,
-    pub transition: Option<DecorationTransitionSpec>,
+    pub height: Option<f32>,
+    pub padding_x: Option<f32>,
+    pub title_align: Option<TitlebarAlign>,
+    pub button_side: Option<ButtonSide>,
+    pub buttons: Option<Vec<TitlebarButton>>,
+    pub button_style: Option<ButtonStyle>,
+    pub button_size: Option<f32>,
+    pub button_gap: Option<f32>,
+    pub background: Option<ChromeBackground>,
+    pub divider: Option<ChromeDivider>,
+    pub show_icon: Option<bool>,
+    pub show_focus_dot: Option<bool>,
+    pub show_title: Option<bool>,
 }
 
-impl DecorationPatch {
+impl TitlebarPatch {
     #[must_use]
     pub fn sanitized(mut self) -> Self {
-        self.radius = self.radius.map(CornerRadiusSpec::sanitized);
-        if let Some(mut borders) = self.borders {
-            borders.truncate(MAX_DECORATION_BORDERS);
-            self.borders = Some(
-                borders
-                    .into_iter()
-                    .map(BorderLayerSpec::sanitized)
-                    .collect(),
-            );
+        self.height = self
+            .height
+            .map(|h| clamp_finite(h, MIN_CHROME_HEIGHT_PX, MAX_CHROME_HEIGHT_PX, 41.0));
+        self.padding_x = self
+            .padding_x
+            .map(|p| clamp_finite(p, 0.0, MAX_CHROME_PADDING_PX, 8.0));
+        if let Some(ref mut buttons) = self.buttons {
+            buttons.truncate(MAX_TITLEBAR_BUTTONS);
         }
-        if let Some(mut shadows) = self.shadows {
-            shadows.truncate(MAX_DECORATION_SHADOWS);
-            self.shadows = Some(
-                shadows
-                    .into_iter()
-                    .map(ShadowLayerSpec::sanitized)
-                    .collect(),
-            );
+        self.button_size = self
+            .button_size
+            .map(|s| clamp_finite(s, MIN_BUTTON_SIZE_PX, MAX_BUTTON_SIZE_PX, 32.0));
+        self.button_gap = self
+            .button_gap
+            .map(|g| clamp_finite(g, 0.0, MAX_CHROME_GAP_PX, 4.0));
+        self.background = self.background.map(ChromeBackground::sanitized);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabStripRecipe {
+    pub enabled: bool,
+    pub height: Option<f32>,
+    pub padding_x: Option<f32>,
+    pub padding_y: Option<f32>,
+    pub gap: Option<f32>,
+    pub style: TabStyle,
+    pub close_visibility: TabCloseVisibility,
+    pub close_size: Option<f32>,
+    pub indicator_height: f32,
+    pub compact_indicator_thickness: u32,
+    pub background: ChromeBackground,
+    pub divider: ChromeDivider,
+    pub active_background: Option<ColorRef>,
+    pub active_indicator: Option<ColorRef>,
+    pub urgent_indicator: Option<ColorRef>,
+    pub hover_background: Option<ColorRef>,
+    pub show_icon: bool,
+    pub show_title: bool,
+    pub truncate: TabTruncation,
+}
+
+impl Default for TabStripRecipe {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            height: None,
+            padding_x: None,
+            padding_y: None,
+            gap: None,
+            style: TabStyle::Pills,
+            close_visibility: TabCloseVisibility::Always,
+            close_size: None,
+            indicator_height: 2.0,
+            compact_indicator_thickness: 4,
+            background: ChromeBackground::Bar,
+            divider: ChromeDivider::Subtle,
+            active_background: None,
+            active_indicator: None,
+            urgent_indicator: None,
+            hover_background: None,
+            show_icon: true,
+            show_title: true,
+            truncate: TabTruncation::Ellipsis,
         }
-        if let Some(mut glows) = self.glows {
-            glows.truncate(MAX_DECORATION_GLOWS);
-            self.glows = Some(glows.into_iter().map(GlowLayerSpec::sanitized).collect());
+    }
+}
+
+impl TabStripRecipe {
+    pub fn apply_patch(&mut self, patch: &TabStripPatch) {
+        self.apply_geometry_patch(patch);
+        self.apply_style_patch(patch);
+        self.apply_color_patch(patch);
+    }
+
+    fn apply_geometry_patch(&mut self, patch: &TabStripPatch) {
+        if let Some(v) = patch.enabled {
+            self.enabled = v;
         }
-        self.transition = self.transition.map(DecorationTransitionSpec::sanitized);
+        if let Some(v) = patch.height {
+            self.height = Some(v);
+        }
+        if let Some(v) = patch.padding_x {
+            self.padding_x = Some(v);
+        }
+        if let Some(v) = patch.padding_y {
+            self.padding_y = Some(v);
+        }
+        if let Some(v) = patch.gap {
+            self.gap = Some(v);
+        }
+        if let Some(v) = patch.close_size {
+            self.close_size = Some(v);
+        }
+        if let Some(v) = patch.indicator_height {
+            self.indicator_height = v;
+        }
+        if let Some(v) = patch.compact_indicator_thickness {
+            self.compact_indicator_thickness = v;
+        }
+    }
+
+    fn apply_style_patch(&mut self, patch: &TabStripPatch) {
+        if let Some(v) = patch.style {
+            self.style = v;
+        }
+        if let Some(v) = patch.close_visibility {
+            self.close_visibility = v;
+        }
+        if let Some(v) = patch.divider {
+            self.divider = v;
+        }
+        if let Some(v) = patch.show_icon {
+            self.show_icon = v;
+        }
+        if let Some(v) = patch.show_title {
+            self.show_title = v;
+        }
+        if let Some(v) = patch.truncate {
+            self.truncate = v;
+        }
+    }
+
+    fn apply_color_patch(&mut self, patch: &TabStripPatch) {
+        if let Some(bg) = &patch.background {
+            self.background = bg.clone();
+        }
+        if let Some(c) = &patch.active_background {
+            self.active_background = Some(c.clone());
+        }
+        if let Some(c) = &patch.active_indicator {
+            self.active_indicator = Some(c.clone());
+        }
+        if let Some(c) = &patch.urgent_indicator {
+            self.urgent_indicator = Some(c.clone());
+        }
+        if let Some(c) = &patch.hover_background {
+            self.hover_background = Some(c.clone());
+        }
+    }
+
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.height = self
+            .height
+            .map(|h| clamp_finite(h, MIN_CHROME_HEIGHT_PX, MAX_CHROME_HEIGHT_PX, 41.0));
+        self.padding_x = self
+            .padding_x
+            .map(|p| clamp_finite(p, 0.0, MAX_CHROME_PADDING_PX, 8.0));
+        self.padding_y = self
+            .padding_y
+            .map(|p| clamp_finite(p, 0.0, MAX_CHROME_PADDING_PX * 0.5, 2.0));
+        self.gap = self
+            .gap
+            .map(|g| clamp_finite(g, 0.0, MAX_CHROME_GAP_PX, 4.0));
+        self.close_size = self
+            .close_size
+            .map(|s| clamp_finite(s, MIN_BUTTON_SIZE_PX, MAX_BUTTON_SIZE_PX, 32.0));
+        self.indicator_height = clamp_finite(
+            self.indicator_height,
+            MIN_TAB_INDICATOR_PX,
+            MAX_TAB_INDICATOR_PX,
+            2.0,
+        );
+        self.compact_indicator_thickness = self
+            .compact_indicator_thickness
+            .clamp(MIN_COMPACT_INDICATOR_PX, MAX_COMPACT_INDICATOR_PX);
+        self.background = self.background.sanitized();
+        self.active_background = self.active_background.map(ColorRef::sanitized);
+        self.active_indicator = self.active_indicator.map(ColorRef::sanitized);
+        self.urgent_indicator = self.urgent_indicator.map(ColorRef::sanitized);
+        self.hover_background = self.hover_background.map(ColorRef::sanitized);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TabStripPatch {
+    pub enabled: Option<bool>,
+    pub height: Option<f32>,
+    pub padding_x: Option<f32>,
+    pub padding_y: Option<f32>,
+    pub gap: Option<f32>,
+    pub style: Option<TabStyle>,
+    pub close_visibility: Option<TabCloseVisibility>,
+    pub close_size: Option<f32>,
+    pub indicator_height: Option<f32>,
+    pub compact_indicator_thickness: Option<u32>,
+    pub background: Option<ChromeBackground>,
+    pub divider: Option<ChromeDivider>,
+    pub active_background: Option<ColorRef>,
+    pub active_indicator: Option<ColorRef>,
+    pub urgent_indicator: Option<ColorRef>,
+    pub hover_background: Option<ColorRef>,
+    pub show_icon: Option<bool>,
+    pub show_title: Option<bool>,
+    pub truncate: Option<TabTruncation>,
+}
+
+impl TabStripPatch {
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.height = self
+            .height
+            .map(|h| clamp_finite(h, MIN_CHROME_HEIGHT_PX, MAX_CHROME_HEIGHT_PX, 41.0));
+        self.padding_x = self
+            .padding_x
+            .map(|p| clamp_finite(p, 0.0, MAX_CHROME_PADDING_PX, 8.0));
+        self.padding_y = self
+            .padding_y
+            .map(|p| clamp_finite(p, 0.0, MAX_CHROME_PADDING_PX * 0.5, 2.0));
+        self.gap = self
+            .gap
+            .map(|g| clamp_finite(g, 0.0, MAX_CHROME_GAP_PX, 4.0));
+        self.close_size = self
+            .close_size
+            .map(|s| clamp_finite(s, MIN_BUTTON_SIZE_PX, MAX_BUTTON_SIZE_PX, 32.0));
+        self.indicator_height = self
+            .indicator_height
+            .map(|h| clamp_finite(h, MIN_TAB_INDICATOR_PX, MAX_TAB_INDICATOR_PX, 2.0));
+        self.compact_indicator_thickness = self
+            .compact_indicator_thickness
+            .map(|t| t.clamp(MIN_COMPACT_INDICATOR_PX, MAX_COMPACT_INDICATOR_PX));
+        self.background = self.background.map(ChromeBackground::sanitized);
+        self.active_background = self.active_background.map(ColorRef::sanitized);
+        self.active_indicator = self.active_indicator.map(ColorRef::sanitized);
+        self.urgent_indicator = self.urgent_indicator.map(ColorRef::sanitized);
+        self.hover_background = self.hover_background.map(ColorRef::sanitized);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChromeSpec {
+    pub titlebar: TitlebarRecipe,
+    pub tab_strip: TabStripRecipe,
+}
+
+impl ChromeSpec {
+    pub fn apply_patch(&mut self, patch: &ChromePatch) {
+        if let Some(titlebar) = &patch.titlebar {
+            self.titlebar.apply_patch(titlebar);
+        }
+        if let Some(tab_strip) = &patch.tab_strip {
+            self.tab_strip.apply_patch(tab_strip);
+        }
+    }
+
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.titlebar = self.titlebar.sanitized();
+        self.tab_strip = self.tab_strip.sanitized();
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChromePatch {
+    pub titlebar: Option<TitlebarPatch>,
+    pub tab_strip: Option<TabStripPatch>,
+}
+
+impl ChromePatch {
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.titlebar = self.titlebar.map(TitlebarPatch::sanitized);
+        self.tab_strip = self.tab_strip.map(TabStripPatch::sanitized);
         self
     }
 }
@@ -700,7 +606,7 @@ pub struct RulePredicate {
     pub solo: Option<bool>,
     pub xwayland: Option<bool>,
     pub is_light: Option<bool>,
-    pub decoration_styles: Option<Vec<DecorationStyle>>,
+    pub chrome_modes: Option<Vec<ChromeMode>>,
     pub layout_ids: Option<Vec<StringMatcher>>,
     pub app_ids: Option<Vec<StringMatcher>>,
     pub titles: Option<Vec<StringMatcher>>,
@@ -743,8 +649,8 @@ impl RulePredicate {
     }
 
     fn matches_selectors(&self, ctx: &WindowDecorationContext<'_>) -> bool {
-        if let Some(styles) = &self.decoration_styles
-            && !styles.contains(&ctx.decoration_style)
+        if let Some(modes) = &self.chrome_modes
+            && !modes.contains(&ctx.chrome_mode)
         {
             return false;
         }
@@ -762,26 +668,26 @@ impl RulePredicate {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct DecorationRule {
+pub struct ChromeRule {
     pub when: RulePredicate,
-    pub patch: DecorationPatch,
+    pub patch: ChromePatch,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct CompiledDecorationSet {
-    pub base: DecorationSpec,
-    pub rules: Vec<DecorationRule>,
+pub struct CompiledChromeSet {
+    pub base: ChromeSpec,
+    pub rules: Vec<ChromeRule>,
 }
 
-impl Default for CompiledDecorationSet {
+impl Default for CompiledChromeSet {
     fn default() -> Self {
         Self::builtin_default()
     }
 }
 
-impl CompiledDecorationSet {
+impl CompiledChromeSet {
     #[must_use]
-    pub fn evaluate(&self, ctx: &WindowDecorationContext<'_>) -> DecorationSpec {
+    pub fn evaluate(&self, ctx: &WindowDecorationContext<'_>) -> ChromeSpec {
         let mut spec = self.base.clone();
         for rule in &self.rules {
             if rule.when.matches(ctx) {
@@ -794,7 +700,7 @@ impl CompiledDecorationSet {
     #[must_use]
     pub fn sanitized(mut self) -> Self {
         self.base = self.base.sanitized();
-        self.rules.truncate(MAX_DECORATION_RULES);
+        self.rules.truncate(MAX_CHROME_RULES);
         for rule in &mut self.rules {
             rule.patch = rule.patch.clone().sanitized();
         }
@@ -804,229 +710,39 @@ impl CompiledDecorationSet {
     #[must_use]
     pub fn builtin_default() -> Self {
         Self {
-            base: DecorationSpec {
-                enabled: true,
-                radius: CornerRadiusSpec {
-                    kind: RadiusKind::TokenScaled { scale: 2.0 },
-                    continuous: true,
-                    scale_with_roundness: true,
-                },
-                borders: vec![BorderLayerSpec::solid(1.0, "border.base")],
-                shadows: vec![
-                    ShadowLayerSpec {
-                        y: 2.0,
-                        blur: 5.0,
-                        spread: -1.0,
-                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
-                        opacity: 0.24,
-                        ..ShadowLayerSpec::default()
-                    },
-                    ShadowLayerSpec {
-                        y: 7.0,
-                        blur: 22.0,
-                        spread: -1.0,
-                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
-                        opacity: 0.26,
-                        ..ShadowLayerSpec::default()
-                    },
-                ],
-                glows: Vec::new(),
-                transition: DecorationTransitionSpec::default(),
-            },
+            base: ChromeSpec::default(),
             rules: vec![
-                DecorationRule::focused(),
-                DecorationRule::moving(),
-                DecorationRule::grabbed(),
-                DecorationRule::drop_target(),
-                DecorationRule::floating(),
-                DecorationRule::disable_when(RulePredicate {
-                    fullscreen: Some(true),
-                    ..RulePredicate::default()
-                }),
-                DecorationRule::disable_when(RulePredicate {
-                    decoration_styles: Some(vec![DecorationStyle::None]),
-                    ..RulePredicate::default()
-                }),
-            ],
-        }
-    }
-}
-
-impl DecorationRule {
-    fn inner_glow(token: &str, blur: f32, opacity: f32) -> GlowLayerSpec {
-        GlowLayerSpec {
-            enabled: true,
-            placement: GlowPlacement::Inner,
-            x: 0.0,
-            y: 0.0,
-            blur,
-            spread: 0.0,
-            color: ColorRef::token(token),
-            opacity,
-            pulse: None,
-        }
-    }
-
-    fn focused() -> Self {
-        DecorationRule {
-            when: RulePredicate {
-                focused: Some(true),
-                ..RulePredicate::default()
-            },
-            patch: DecorationPatch {
-                borders: Some(Vec::new()),
-                shadows: Some(vec![
-                    ShadowLayerSpec {
-                        y: 2.0,
-                        blur: 5.0,
-                        spread: 1.0,
-                        color: ColorRef::rgba(Rgba::from_rgb8(0x10, 0x1c, 0x26)),
-                        opacity: 0.65,
-                        ..ShadowLayerSpec::default()
+                ChromeRule {
+                    when: RulePredicate {
+                        focused: Some(false),
+                        ..RulePredicate::default()
                     },
-                    ShadowLayerSpec {
-                        y: 8.0,
-                        blur: 22.0,
-                        spread: 2.0,
-                        color: ColorRef::rgba(Rgba::from_rgb8(0x10, 0x1c, 0x26)),
-                        opacity: 0.45,
-                        ..ShadowLayerSpec::default()
+                    patch: ChromePatch {
+                        titlebar: Some(TitlebarPatch {
+                            background: Some(ChromeBackground::Raised),
+                            ..TitlebarPatch::default()
+                        }),
+                        tab_strip: None,
                     },
-                ]),
-                glows: Some(Vec::new()),
-                ..DecorationPatch::default()
-            },
-        }
-    }
-
-    fn moving() -> Self {
-        DecorationRule {
-            when: RulePredicate {
-                moving: Some(true),
-                ..RulePredicate::default()
-            },
-            patch: DecorationPatch {
-                borders: Some(vec![BorderLayerSpec::solid(1.0, "text.muted")]),
-                shadows: Some(vec![
-                    ShadowLayerSpec {
-                        y: 1.0,
-                        blur: 4.0,
-                        spread: -1.0,
-                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
-                        opacity: 0.18,
-                        ..ShadowLayerSpec::default()
+                },
+                ChromeRule {
+                    when: RulePredicate {
+                        urgent: Some(true),
+                        ..RulePredicate::default()
                     },
-                    ShadowLayerSpec {
-                        y: 4.0,
-                        blur: 12.0,
-                        spread: -1.0,
-                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
-                        opacity: 0.18,
-                        ..ShadowLayerSpec::default()
-                    },
-                ]),
-                glows: Some(Vec::new()),
-                ..DecorationPatch::default()
-            },
-        }
-    }
-
-    fn grabbed() -> Self {
-        DecorationRule {
-            when: RulePredicate {
-                grabbed: Some(true),
-                ..RulePredicate::default()
-            },
-            patch: DecorationPatch {
-                borders: Some(vec![BorderLayerSpec::solid(2.0, "text.warning")]),
-                shadows: Some(vec![
-                    ShadowLayerSpec {
-                        y: 4.0,
-                        blur: 9.0,
-                        spread: -1.0,
-                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
-                        opacity: 0.30,
-                        ..ShadowLayerSpec::default()
-                    },
-                    ShadowLayerSpec {
-                        y: 14.0,
-                        blur: 32.0,
-                        spread: -3.0,
-                        color: ColorRef::rgba(Rgba::from_rgb8(0x0f, 0x18, 0x21)),
-                        opacity: 0.38,
-                        ..ShadowLayerSpec::default()
-                    },
-                ]),
-                glows: Some(Vec::new()),
-                ..DecorationPatch::default()
-            },
-        }
-    }
-
-    fn drop_target() -> Self {
-        DecorationRule {
-            when: RulePredicate {
-                drop_target: Some(true),
-                ..RulePredicate::default()
-            },
-            patch: DecorationPatch {
-                borders: Some(vec![BorderLayerSpec::solid(3.0, "text.success")]),
-                glows: Some(vec![
-                    GlowLayerSpec {
-                        enabled: true,
-                        placement: GlowPlacement::Outer,
-                        x: 0.0,
-                        y: 0.0,
-                        blur: 18.0,
-                        spread: 1.5,
-                        color: ColorRef::token("text.success"),
-                        opacity: 0.30,
-                        pulse: Some(GlowPulseSpec {
-                            period_secs: 1.8,
-                            min_opacity: 0.22,
-                            max_opacity: 0.38,
+                    patch: ChromePatch {
+                        titlebar: Some(TitlebarPatch {
+                            divider: Some(ChromeDivider::Accent),
+                            ..TitlebarPatch::default()
+                        }),
+                        tab_strip: Some(TabStripPatch {
+                            divider: Some(ChromeDivider::Accent),
+                            urgent_indicator: Some(ColorRef::token("border.danger")),
+                            ..TabStripPatch::default()
                         }),
                     },
-                    Self::inner_glow("text.success", 6.0, 0.16),
-                ]),
-                ..DecorationPatch::default()
-            },
-        }
-    }
-
-    fn floating() -> Self {
-        DecorationRule {
-            when: RulePredicate {
-                floating: Some(true),
-                ..RulePredicate::default()
-            },
-            patch: DecorationPatch {
-                shadows: Some(vec![
-                    ShadowLayerSpec {
-                        y: 14.0,
-                        blur: 30.0,
-                        opacity: 0.48,
-                        ..ShadowLayerSpec::default()
-                    },
-                    ShadowLayerSpec {
-                        y: 3.0,
-                        blur: 8.0,
-                        opacity: 0.28,
-                        ..ShadowLayerSpec::default()
-                    },
-                ]),
-                ..DecorationPatch::default()
-            },
-        }
-    }
-
-    fn disable_when(when: RulePredicate) -> Self {
-        Self {
-            when,
-            patch: DecorationPatch {
-                enabled: Some(false),
-                ..DecorationPatch::default()
-            },
+                },
+            ],
         }
     }
 }
@@ -1043,7 +759,7 @@ pub struct WindowDecorationContext<'a> {
     pub urgent: bool,
     pub xwayland: bool,
     pub is_light: bool,
-    pub decoration_style: DecorationStyle,
+    pub chrome_mode: ChromeMode,
     pub layout_id: &'a str,
     pub workspace: u32,
     pub window_count: usize,
@@ -1069,7 +785,7 @@ impl Default for WindowDecorationContext<'_> {
             urgent: false,
             xwayland: false,
             is_light: false,
-            decoration_style: DecorationStyle::TilingBorder,
+            chrome_mode: ChromeMode::None,
             layout_id: crate::DEFAULT_LAYOUT_ID,
             workspace: 1,
             window_count: 1,
@@ -1122,11 +838,10 @@ impl WindowDecorationContext<'_> {
         mix_u64(&mut h, self.state_flags());
         mix_u64(
             &mut h,
-            match self.decoration_style {
-                DecorationStyle::None => 0,
-                DecorationStyle::TilingBorder => 1,
-                DecorationStyle::TabStrip => 2,
-                DecorationStyle::FloatingTitlebar => 3,
+            match self.chrome_mode {
+                ChromeMode::None => 0,
+                ChromeMode::Titlebar => 1,
+                ChromeMode::TabStrip => 2,
             },
         );
         mix_u64(&mut h, u64::from(self.workspace));
@@ -1164,17 +879,12 @@ impl WindowDecorationContext<'_> {
     }
 }
 
-pub trait DecorationProvider {
-    fn resolve(&mut self, ctx: &WindowDecorationContext<'_>, theme_revision: u64)
-    -> DecorationSpec;
+pub trait ChromeProvider {
+    fn resolve(&self, ctx: &WindowDecorationContext<'_>) -> ChromeSpec;
 }
 
-impl DecorationProvider for CompiledDecorationSet {
-    fn resolve(
-        &mut self,
-        ctx: &WindowDecorationContext<'_>,
-        _theme_revision: u64,
-    ) -> DecorationSpec {
+impl ChromeProvider for CompiledChromeSet {
+    fn resolve(&self, ctx: &WindowDecorationContext<'_>) -> ChromeSpec {
         self.evaluate(ctx)
     }
 }
@@ -1217,72 +927,48 @@ fn wildcard_match_ascii_icase(pattern: &str, text: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn assert_solid_paint(spec: &DecorationSpec, token: &str) {
-        assert_eq!(
-            spec.borders[0].paint,
-            BorderPaint::Solid(ColorRef::token(token))
-        );
-    }
-
-    fn assert_drop_target_border(spec: &DecorationSpec) {
-        assert_eq!(spec.borders.len(), 1);
-        assert!(spec.borders[0].dash.is_none());
-        assert_eq!(spec.borders[0].widths, BorderWidths::Uniform(3.0));
-        assert_solid_paint(spec, "text.success");
-    }
-
-    fn assert_drop_target_glows(spec: &DecorationSpec) {
-        assert_eq!(spec.glows.len(), 2);
-        let outer = &spec.glows[0];
-        assert_eq!(outer.placement, GlowPlacement::Outer);
-        assert!(outer.pulse.is_some());
-        let inner = &spec.glows[1];
-        assert_eq!(inner.placement, GlowPlacement::Inner);
-        assert!(inner.pulse.is_none());
-    }
-
     #[test]
-    fn builtin_default_cascade_resolves_window_states() {
-        let set = CompiledDecorationSet::builtin_default();
+    fn builtin_default_chrome_cascade_resolves_focus_and_urgent_states() {
+        let set = CompiledChromeSet::builtin_default();
 
-        // Unfocused tiled window gets 1px base border + dual shadow + no glow
-        let unfocused = WindowDecorationContext {
+        let focused = WindowDecorationContext {
             window_id: WindowId(1),
-            focused: false,
+            focused: true,
             ..WindowDecorationContext::default()
         };
-        let u_spec = set.evaluate(&unfocused);
-        assert!(u_spec.enabled);
-        assert_eq!(u_spec.borders.len(), 1);
-        assert_solid_paint(&u_spec, "border.base");
-        assert_eq!(u_spec.shadows.len(), 2);
-        assert!(u_spec.glows.is_empty());
-
-        // Focused window (Everfjord default) is borderless with deeper dual shadow
-        let focused = WindowDecorationContext {
-            focused: true,
-            ..unfocused.clone()
-        };
         let f_spec = set.evaluate(&focused);
-        assert!(f_spec.borders.is_empty());
-        assert_eq!(f_spec.shadows.len(), 2);
-        assert!(f_spec.glows.is_empty());
+        assert_eq!(f_spec.titlebar.background, ChromeBackground::Bar);
+        assert_eq!(f_spec.titlebar.divider, ChromeDivider::Subtle);
+        assert_eq!(f_spec.titlebar.button_side, ButtonSide::Right);
+        assert_eq!(
+            f_spec.titlebar.buttons,
+            vec![
+                TitlebarButton::Pin,
+                TitlebarButton::Maximize,
+                TitlebarButton::Close
+            ]
+        );
 
-        // Drop target gets solid undashed accent border + breathing outer glow + inner rim glow
-        let drop = WindowDecorationContext {
-            drop_target: true,
-            ..unfocused.clone()
+        let unfocused = WindowDecorationContext {
+            focused: false,
+            ..focused.clone()
         };
-        let d_spec = set.evaluate(&drop);
-        assert_drop_target_border(&d_spec);
-        assert_drop_target_glows(&d_spec);
+        assert_eq!(
+            set.evaluate(&unfocused).titlebar.background,
+            ChromeBackground::Raised
+        );
 
-        // Fullscreen disables decorations cleanly
-        let fs = WindowDecorationContext {
-            fullscreen: true,
+        let urgent = WindowDecorationContext {
+            urgent: true,
             ..focused
         };
-        assert!(!set.evaluate(&fs).enabled);
+        let u_spec = set.evaluate(&urgent);
+        assert_eq!(u_spec.titlebar.divider, ChromeDivider::Accent);
+        assert_eq!(u_spec.tab_strip.divider, ChromeDivider::Accent);
+        assert_eq!(
+            u_spec.tab_strip.urgent_indicator,
+            Some(ColorRef::token("border.danger"))
+        );
     }
 
     #[test]
@@ -1303,61 +989,41 @@ mod tests {
         }
     }
 
-    fn oversized_decoration() -> DecorationSpec {
-        DecorationSpec {
-            enabled: true,
-            radius: CornerRadiusSpec::uniform(f32::NAN),
-            borders: (0..10)
-                .map(|_| BorderLayerSpec {
-                    widths: BorderWidths::Uniform(999.0),
-                    opacity: f32::INFINITY,
-                    ..BorderLayerSpec::default()
-                })
-                .collect(),
-            shadows: (0..10)
-                .map(|_| ShadowLayerSpec {
-                    blur: 999.0,
-                    x: -999.0,
-                    spread: 500.0,
-                    ..ShadowLayerSpec::default()
-                })
-                .collect(),
-            glows: (0..10)
-                .map(|_| GlowLayerSpec {
-                    blur: f32::NEG_INFINITY,
-                    ..GlowLayerSpec::default()
-                })
-                .collect(),
-            transition: DecorationTransitionSpec {
-                enabled: true,
-                stiffness: Some(f32::NAN),
-                damping: Some(-5.0),
+    #[test]
+    fn sanitization_enforces_button_cap_and_clamps_non_finite_values() {
+        let spec = ChromeSpec {
+            titlebar: TitlebarRecipe {
+                height: Some(f32::NAN),
+                padding_x: Some(999.0),
+                buttons: vec![TitlebarButton::Close; 12],
+                button_size: Some(2.0),
+                button_gap: Some(-4.0),
+                ..TitlebarRecipe::default()
+            },
+            tab_strip: TabStripRecipe {
+                height: Some(999.0),
+                padding_y: Some(f32::INFINITY),
+                indicator_height: 99.0,
+                compact_indicator_thickness: 99,
+                close_size: Some(f32::NEG_INFINITY),
+                ..TabStripRecipe::default()
             },
         }
-    }
+        .sanitized();
 
-    fn assert_layer_caps(spec: &DecorationSpec) {
-        assert_eq!(spec.borders.len(), MAX_DECORATION_BORDERS);
-        assert_eq!(spec.shadows.len(), MAX_DECORATION_SHADOWS);
-        assert_eq!(spec.glows.len(), MAX_DECORATION_GLOWS);
-    }
-
-    #[test]
-    fn sanitization_enforces_caps_and_clamps_non_finite_values() {
-        let spec = oversized_decoration().sanitized();
-        assert_layer_caps(&spec);
-        assert_eq!(spec.borders[0].widths.max_width(), MAX_BORDER_WIDTH_PX);
-        assert_eq!(spec.borders[0].opacity, 1.0);
-        assert_clamped_shadow(&spec.shadows[0]);
-        assert_eq!(spec.glows[0].blur, 0.0);
-        assert_eq!(spec.radius.kind, RadiusKind::Fixed([0.0; 4]));
-        assert_eq!(spec.transition.damping, Some(1.0));
-    }
-
-    fn assert_clamped_shadow(shadow: &ShadowLayerSpec) {
-        assert_eq!(shadow.blur, MAX_BLUR_PX);
-        assert_eq!(shadow.x, -MAX_OFFSET_PX);
-        assert_eq!(shadow.spread, MAX_SPREAD_PX);
+        assert_eq!(spec.titlebar.height, Some(41.0));
+        assert_eq!(spec.titlebar.padding_x, Some(MAX_CHROME_PADDING_PX));
+        assert_eq!(spec.titlebar.buttons.len(), MAX_TITLEBAR_BUTTONS);
+        assert_eq!(spec.titlebar.button_size, Some(MIN_BUTTON_SIZE_PX));
+        assert_eq!(spec.titlebar.button_gap, Some(0.0));
+        assert_eq!(spec.tab_strip.height, Some(MAX_CHROME_HEIGHT_PX));
+        assert_eq!(spec.tab_strip.padding_y, Some(2.0));
+        assert_eq!(spec.tab_strip.indicator_height, MAX_TAB_INDICATOR_PX);
+        assert_eq!(
+            spec.tab_strip.compact_indicator_thickness,
+            MAX_COMPACT_INDICATOR_PX
+        );
+        assert_eq!(spec.tab_strip.close_size, Some(32.0));
     }
 
     #[test]
@@ -1365,9 +1031,12 @@ mod tests {
         let base = WindowDecorationContext::default();
         let mut focused = base.clone();
         focused.focused = true;
+        let mut chrome = base.clone();
+        chrome.chrome_mode = ChromeMode::TabStrip;
         let mut titled = base.clone();
         titled.title = "Terminal";
         assert_ne!(base.state_fingerprint(), focused.state_fingerprint());
+        assert_ne!(base.state_fingerprint(), chrome.state_fingerprint());
         assert_ne!(base.state_fingerprint(), titled.state_fingerprint());
     }
 }

@@ -45,8 +45,8 @@ const WALLPAPER_META: SearchMeta = SearchMeta::new(
 const DECORATION_META: SearchMeta = SearchMeta::new(
     "decoration-pack",
     "Window decoration pack",
-    "In-compositor Luau SSD pack drawing window titlebars, frames, and active highlights.",
-    "window decoration pack ssd chrome border titlebar luau",
+    "In-compositor Luau SSD pack defining floating titlebar and tab-strip chrome.",
+    "window decoration pack ssd chrome titlebar tab strip luau",
 );
 const SHELL_INHERIT_META: SearchMeta = SearchMeta::new(
     "shell-inherit-decorations",

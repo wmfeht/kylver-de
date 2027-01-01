@@ -36,7 +36,7 @@ impl CustomOverviewLayout {
                     perspective: 0.0,
                     z_index: 20,
                     opacity: 2.5,
-                    decorations: DecorationStyle::TilingBorder,
+                    chrome: WindowChrome::None,
                     hidden: true,
                     hover_focusable: true,
                     tab_strip: Some(TabStripSpec {

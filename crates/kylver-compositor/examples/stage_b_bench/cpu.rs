@@ -239,12 +239,13 @@ fn window_spec(
     (scale, rotation): (f32, f32),
     is_floating: bool,
 ) -> SsdWindowSpec {
-    let (offset, title, app_id, style, focused) = if is_floating {
+    let (offset, title, app_id, chrome_mode, chrome, focused) = if is_floating {
         (
             4,
             "Floating Inspector",
             "org.kylver.settings",
-            DecorationStyle::FloatingTitlebar,
+            ChromeMode::Titlebar,
+            WindowChrome::Titlebar,
             3,
         )
     } else {
@@ -252,7 +253,8 @@ fn window_spec(
             0,
             "Terminal Tile",
             "org.kylver.terminal",
-            DecorationStyle::TilingBorder,
+            ChromeMode::None,
+            WindowChrome::None,
             0,
         )
     };
@@ -260,7 +262,8 @@ fn window_spec(
         window_id: WindowId(idx as u64 + offset + 1),
         title: format!("{title} {}", idx + 1),
         app_id: app_id.to_owned(),
-        style,
+        chrome_mode,
+        chrome: kylver_core::ChromeSpec::default(),
         state: if idx == focused {
             SsdWindowState::Focused
         } else {
@@ -275,7 +278,7 @@ fn window_spec(
             rotation,
             z_index: idx as i32 + offset as i32,
             opacity: 1.0,
-            decorations: style,
+            chrome,
             ..WindowPose::default()
         },
         tabs: Vec::new(),

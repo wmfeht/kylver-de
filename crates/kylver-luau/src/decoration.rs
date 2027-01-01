@@ -1,52 +1,43 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use kylver_core::{
-    BorderDashSpec, BorderGradientSpec, BorderLayerSpec, BorderPaint, BorderPlacement,
-    BorderWidths, ColorRef, CompiledDecorationSet, CornerRadiusSpec, DecorationPatch,
-    DecorationProvider, DecorationRule, DecorationSpec, DecorationStyle, DecorationTransitionSpec,
-    GlowLayerSpec, GlowPlacement, GlowPulseSpec, GradientKind, GradientStopSpec,
-    MAX_DECORATION_BORDERS, MAX_DECORATION_GLOWS, MAX_DECORATION_GRADIENT_STOPS,
-    MAX_DECORATION_RULES, MAX_DECORATION_SHADOWS, RadiusKind, RulePredicate, ShadowLayerSpec,
-    StringMatcher, WindowDecorationContext, WindowId,
+    ButtonSide, ButtonStyle, ChromeBackground, ChromeDivider, ChromeMode, ChromePatch,
+    ChromeProvider, ChromeRule, ChromeSpec, ColorRef, CompiledChromeSet, MAX_CHROME_RULES,
+    MAX_TITLEBAR_BUTTONS, RulePredicate, StringMatcher, TabCloseVisibility, TabStripPatch,
+    TabStyle, TabTruncation, TitlebarAlign, TitlebarButton, TitlebarPatch, WindowDecorationContext,
 };
 use kylver_tokens::{DEFAULT_DECORATION_ID, Rgba};
-use mlua::{Function, Lua, Table, Value};
+use mlua::{Table, Value};
 use tracing::{info, warn};
 
 use crate::{
     error::LuauError,
-    manifest::{DefaultValue, PluginKind, PluginManifest},
+    manifest::{PluginKind, PluginManifest},
     sandbox::{DEFAULT_DECORATION_BUDGET, create_sandboxed_vm, run_with_budget},
 };
 
 mod parse;
-use parse::{parse_compiled_set, parse_decoration_patch};
+use parse::parse_compiled_set;
 
-pub const NEON_DECORATION_ID: &str = "kylver.neon";
-pub const MINIMAL_DECORATION_ID: &str = "kylver.minimal";
+pub const COMPACT_DECORATION_ID: &str = "kylver.compact";
+pub const LEFT_DECORATION_ID: &str = "kylver.left";
 
 const CANONICAL_DECORATION_ORDER: [&str; 3] = [
     DEFAULT_DECORATION_ID,
-    NEON_DECORATION_ID,
-    MINIMAL_DECORATION_ID,
+    COMPACT_DECORATION_ID,
+    LEFT_DECORATION_ID,
 ];
-
-const MODULE_KEY: &str = "__kylver_decoration_module";
-const MAX_RESOLVE_CACHE_ENTRIES: usize = 256;
 
 pub struct LuauDecorationPlugin {
     manifest: PluginManifest,
     plugin_dir: PathBuf,
-    compiled: CompiledDecorationSet,
-    dynamic_vm: Option<Lua>,
-    budget: Duration,
-    resolve_cache: HashMap<WindowId, (u64, u64, DecorationSpec)>,
+    compiled: CompiledChromeSet,
 }
 
 impl LuauDecorationPlugin {
@@ -71,7 +62,7 @@ impl LuauDecorationPlugin {
         })?;
 
         let lua = create_sandboxed_vm(&manifest.id)?;
-        let (compiled, has_resolve) = run_with_budget(&lua, &manifest.id, budget, || {
+        let compiled = run_with_budget(&lua, &manifest.id, budget, || {
             let chunk_name = format!("@{}/{}", manifest.id, manifest.entry);
             let value: Value = lua.load(&source).set_name(&chunk_name).eval()?;
             let Value::Table(module) = value else {
@@ -80,22 +71,13 @@ impl LuauDecorationPlugin {
                     value.type_name()
                 )));
             };
-
-            let compiled = parse_compiled_set(&manifest.id, &module)?;
-            let has_resolve = matches!(module.get::<Value>("resolve")?, Value::Function(_));
-            if has_resolve {
-                lua.set_named_registry_value(MODULE_KEY, module)?;
-            }
-            Ok((compiled, has_resolve))
+            parse_compiled_set(&manifest.id, &module)
         })?;
 
         Ok(Self {
             manifest,
             plugin_dir: plugin_dir.to_path_buf(),
             compiled,
-            dynamic_vm: has_resolve.then_some(lua),
-            budget,
-            resolve_cache: HashMap::new(),
         })
     }
 
@@ -110,87 +92,19 @@ impl LuauDecorationPlugin {
     }
 
     #[must_use]
-    pub const fn has_dynamic_resolver(&self) -> bool {
-        self.dynamic_vm.is_some()
-    }
-
-    #[must_use]
-    pub const fn compiled_set(&self) -> &CompiledDecorationSet {
+    pub const fn compiled_set(&self) -> &CompiledChromeSet {
         &self.compiled
     }
 
-    pub fn clear_cache(&mut self) {
-        self.resolve_cache.clear();
-    }
-
-    pub fn resolve_spec(
-        &mut self,
-        ctx: &WindowDecorationContext<'_>,
-        theme_revision: u64,
-    ) -> Result<DecorationSpec, LuauError> {
-        let Some(lua) = self.dynamic_vm.as_ref() else {
-            return Ok(self.compiled.evaluate(ctx));
-        };
-
-        let fingerprint = ctx.state_fingerprint();
-        if let Some((_, _, spec)) = self
-            .resolve_cache
-            .get(&ctx.window_id)
-            .filter(|(fp, rev, _)| *fp == fingerprint && *rev == theme_revision)
-        {
-            return Ok(spec.clone());
-        }
-
-        let mut spec = self.compiled.evaluate(ctx);
-        let plugin_id = self.manifest.id.clone();
-        let defaults = &self.manifest.defaults;
-
-        let patch_opt = run_with_budget(lua, &plugin_id, self.budget, || {
-            let module: Table = lua.named_registry_value(MODULE_KEY)?;
-            let resolve_fn: Function = module.get("resolve")?;
-            let lua_ctx = build_decoration_ctx(lua, ctx, defaults)?;
-            let raw: Value = resolve_fn.call(lua_ctx)?;
-            match raw {
-                Value::Nil => Ok(None),
-                Value::Table(tbl) => Ok(Some(parse_decoration_patch(&plugin_id, &tbl)?)),
-                other => Err(mlua::Error::RuntimeError(format!(
-                    "decoration plugin `{plugin_id}` resolve(ctx) must return a table or nil, got {}",
-                    other.type_name()
-                ))),
-            }
-        })?;
-
-        if let Some(patch) = patch_opt {
-            spec.apply_patch(&patch);
-            spec = spec.sanitized();
-        }
-
-        if self.resolve_cache.len() >= MAX_RESOLVE_CACHE_ENTRIES {
-            self.resolve_cache.clear();
-        }
-        self.resolve_cache
-            .insert(ctx.window_id, (fingerprint, theme_revision, spec.clone()));
-        Ok(spec)
+    #[must_use]
+    pub fn resolve_spec(&self, ctx: &WindowDecorationContext<'_>) -> ChromeSpec {
+        self.compiled.evaluate(ctx)
     }
 }
 
-impl DecorationProvider for LuauDecorationPlugin {
-    fn resolve(
-        &mut self,
-        ctx: &WindowDecorationContext<'_>,
-        theme_revision: u64,
-    ) -> DecorationSpec {
-        match self.resolve_spec(ctx, theme_revision) {
-            Ok(spec) => spec,
-            Err(err) => {
-                warn!(
-                    plugin_id = %self.manifest.id,
-                    error = %err,
-                    "Luau decoration resolve(ctx) error; falling back to compiled static cascade"
-                );
-                self.compiled.evaluate(ctx)
-            }
-        }
+impl ChromeProvider for LuauDecorationPlugin {
+    fn resolve(&self, ctx: &WindowDecorationContext<'_>) -> ChromeSpec {
+        self.resolve_spec(ctx)
     }
 }
 
@@ -199,7 +113,7 @@ pub struct DecorationPluginRegistry {
     discovered: BTreeMap<String, PathBuf>,
     loaded: BTreeMap<String, LuauDecorationPlugin>,
     active_id: String,
-    fallback: CompiledDecorationSet,
+    fallback: CompiledChromeSet,
     revision: u64,
 }
 
@@ -212,7 +126,7 @@ impl DecorationPluginRegistry {
             discovered: BTreeMap::new(),
             loaded: BTreeMap::new(),
             active_id,
-            fallback: CompiledDecorationSet::builtin_default(),
+            fallback: CompiledChromeSet::builtin_default(),
             revision: 1,
         };
         registry.rescan_and_reload();
@@ -313,7 +227,7 @@ impl DecorationPluginRegistry {
             self.active_id = canonical.clone();
             self.revision = self.revision.saturating_add(1);
         }
-        info!(decoration_id = %self.active_id, "activated Luau decoration pack");
+        info!(decoration_id = %self.active_id, "activated Luau chrome decoration pack");
         Ok(canonical)
     }
 
@@ -357,9 +271,8 @@ impl DecorationPluginRegistry {
                 Ok(plugin) => {
                     info!(
                         plugin_id = %plugin.manifest().id,
-                        dynamic = plugin.has_dynamic_resolver(),
                         dir = %dir.display(),
-                        "loaded Luau decoration pack"
+                        "loaded Luau chrome decoration pack"
                     );
                     next_loaded.insert(id.clone(), plugin);
                 }
@@ -368,7 +281,7 @@ impl DecorationPluginRegistry {
                         plugin_id = %id,
                         dir = %dir.display(),
                         error = %err,
-                        "failed to load Luau decoration pack; preserving last-known-good if available"
+                        "failed to load Luau chrome decoration pack; preserving last-known-good if available"
                     );
                     if let Some(previous) = self.loaded.remove(id) {
                         next_loaded.insert(id.clone(), previous);
@@ -384,20 +297,16 @@ impl DecorationPluginRegistry {
             warn!(
                 plugin_id = %self.active_id,
                 roots = ?self.roots,
-                "active Luau decoration pack not found; using built-in Rust fallback"
+                "active Luau chrome decoration pack not found; using built-in Rust fallback"
             );
         }
     }
 }
 
-impl DecorationProvider for DecorationPluginRegistry {
-    fn resolve(
-        &mut self,
-        ctx: &WindowDecorationContext<'_>,
-        theme_revision: u64,
-    ) -> DecorationSpec {
-        if let Some(plugin) = self.loaded.get_mut(&self.active_id) {
-            return plugin.resolve(ctx, theme_revision);
+impl ChromeProvider for DecorationPluginRegistry {
+    fn resolve(&self, ctx: &WindowDecorationContext<'_>) -> ChromeSpec {
+        if let Some(plugin) = self.loaded.get(&self.active_id) {
+            return plugin.resolve(ctx);
         }
         self.fallback.evaluate(ctx)
     }
@@ -422,60 +331,6 @@ fn decoration_id(path: &Path) -> Option<String> {
             );
             None
         }
-    }
-}
-
-fn build_decoration_ctx(
-    lua: &Lua,
-    ctx: &WindowDecorationContext<'_>,
-    defaults: &BTreeMap<String, DefaultValue>,
-) -> mlua::Result<Table> {
-    let tbl = lua.create_table()?;
-    tbl.set("id", ctx.window_id.0)?;
-    tbl.set("focused", ctx.focused)?;
-    tbl.set("moving", ctx.moving)?;
-    tbl.set("grabbed", ctx.grabbed)?;
-    tbl.set("drop_target", ctx.drop_target)?;
-    tbl.set("floating", ctx.floating)?;
-    tbl.set("tiled", !ctx.floating && !ctx.fullscreen)?;
-    tbl.set("fullscreen", ctx.fullscreen)?;
-    tbl.set("urgent", ctx.urgent)?;
-    tbl.set("solo", ctx.window_count == 1)?;
-    tbl.set("xwayland", ctx.xwayland)?;
-    tbl.set("is_light", ctx.is_light)?;
-    tbl.set(
-        "decoration_style",
-        decoration_style_str(ctx.decoration_style),
-    )?;
-    tbl.set("layout_id", ctx.layout_id)?;
-    tbl.set("workspace", ctx.workspace)?;
-    tbl.set("window_count", ctx.window_count)?;
-    tbl.set("app_id", ctx.app_id)?;
-    tbl.set("title", ctx.title)?;
-    tbl.set("in_overview", ctx.in_overview)?;
-    tbl.set("overview_selected", ctx.overview_selected)?;
-    tbl.set("overview_hovered", ctx.overview_hovered)?;
-    tbl.set("scale", f64::from(ctx.scale))?;
-
-    let defaults_tbl = lua.create_table()?;
-    for (k, v) in defaults {
-        match v {
-            DefaultValue::Bool(b) => defaults_tbl.set(k.as_str(), *b)?,
-            DefaultValue::Int(i) => defaults_tbl.set(k.as_str(), *i)?,
-            DefaultValue::Float(f) => defaults_tbl.set(k.as_str(), *f)?,
-            DefaultValue::String(s) => defaults_tbl.set(k.as_str(), s.as_str())?,
-        }
-    }
-    tbl.set("defaults", defaults_tbl)?;
-    Ok(tbl)
-}
-
-const fn decoration_style_str(style: DecorationStyle) -> &'static str {
-    match style {
-        DecorationStyle::None => "none",
-        DecorationStyle::TilingBorder => "tiling_border",
-        DecorationStyle::TabStrip => "tab_strip",
-        DecorationStyle::FloatingTitlebar => "floating_titlebar",
     }
 }
 

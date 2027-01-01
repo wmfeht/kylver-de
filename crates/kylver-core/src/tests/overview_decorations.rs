@@ -74,8 +74,8 @@ fn assert_titlebar_restored(
     effects: &[Effect],
 ) {
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::FloatingTitlebar
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::Titlebar
     );
     assert!(!state.window(w1).expect("w1").activated);
     assert!(effects.contains(&Effect::ConfigureWindow {
@@ -114,8 +114,8 @@ fn floating_origin() -> (CompositorState, [WindowId; 2], Size) {
     );
     let w1_size = state.window(w1).expect("w1").configured_size;
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::FloatingTitlebar
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::Titlebar
     );
     assert!(state.window(w1).expect("w1").activated);
     assert!(!state.window(w1).expect("w1").configured_tiled);
@@ -124,8 +124,8 @@ fn floating_origin() -> (CompositorState, [WindowId; 2], Size) {
     let _ = reduce(&mut state, Action::WindowAdded { id: w2 });
     let _ = reduce(&mut state, Action::SwitchWorkspace(1));
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::FloatingTitlebar
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::Titlebar
     );
 
     (state, [w1, w2], w1_size)
@@ -137,8 +137,8 @@ fn confirming_remote_tile_restores_inactive_floating_titlebar() {
     let open_fx = reduce(&mut state, Action::OpenOverview);
     assert_no_configure(&open_fx);
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::TilingBorder
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::None
     );
     let ws_fx = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
     assert_no_configure(&ws_fx);
@@ -170,8 +170,8 @@ fn confirming_empty_workspace_after_removal_restores_floating_titlebar() {
     let _ = reduce(&mut state, Action::SwitchWorkspace(1));
     assert!(state.window(w1).expect("w1").activated);
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::FloatingTitlebar
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::Titlebar
     );
     let _ = reduce(&mut state, Action::OpenOverview);
     let _ = reduce(&mut state, Action::OverviewSwitchWorkspaceDelta(1));
@@ -206,7 +206,15 @@ impl LayoutEngine for TabStripLayout {
                         (input.output_size.width - 24).max(1) as f32,
                         (input.output_size.height - 24).max(1) as f32,
                     ),
-                    decorations: DecorationStyle::TabStrip,
+                    tab_strip: Some(TabStripSpec {
+                        position: TabPosition::Top,
+                        place_within_column: true,
+                        tabs: vec![TabEntrySpec {
+                            id: w.id,
+                            active: true,
+                            urgent: false,
+                        }],
+                    }),
                     ..WindowPose::default()
                 },
             );
@@ -228,8 +236,8 @@ fn overview_confirm_restores_off_workspace_tab_strip_decorations() {
     );
     let w1_size = state.window(w1).expect("w1").configured_size;
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::TabStrip
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::TabStrip
     );
 
     let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(2), Some(&mut engine));
@@ -240,8 +248,8 @@ fn overview_confirm_restores_off_workspace_tab_strip_decorations() {
     );
     let _ = reduce_with_layout(&mut state, Action::SwitchWorkspace(1), Some(&mut engine));
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::TabStrip
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::TabStrip
     );
 
     let _ = reduce_with_layout(&mut state, Action::OpenOverview, Some(&mut engine));
@@ -259,8 +267,8 @@ fn overview_confirm_restores_off_workspace_tab_strip_decorations() {
     );
     assert_eq!(state.active_workspace(), 2);
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::TabStrip
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::TabStrip
     );
     assert!(!state.window(w1).expect("w1").activated);
     assert_configuration(&confirm_fx, w1, w1_size, false);
@@ -277,7 +285,7 @@ impl LayoutEngine for FloatingTitlebarPlugin {
                     w.id,
                     WindowPose {
                         rect,
-                        decorations: DecorationStyle::FloatingTitlebar,
+                        chrome: WindowChrome::Titlebar,
                         ..WindowPose::default()
                     },
                 );
@@ -314,11 +322,11 @@ fn assert_layout_switch_configures(
     state: &mut CompositorState,
     w1: WindowId,
     layout_id: &str,
-    expected: DecorationStyle,
+    expected: ChromeMode,
 ) {
     let effects = reduce(state, Action::SetWorkspaceLayout(layout_id.to_owned()));
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
         expected
     );
     assert!(
@@ -333,15 +341,15 @@ fn assert_layout_switch_configures(
 fn floating_titlebar_is_gated_on_floating_layout_across_switch_move_and_resize() {
     let (mut state, w1, rect) = setup_floating_window_with_dual_workspaces();
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::TilingBorder
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::None
     );
 
     let mut plugin = FloatingTitlebarPlugin;
     let _ = reduce_with_layout(&mut state, Action::Relayout, Some(&mut plugin));
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::TilingBorder
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::None
     );
 
     let _ = reduce(
@@ -359,42 +367,32 @@ fn floating_titlebar_is_gated_on_floating_layout_across_switch_move_and_resize()
         },
     );
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::TilingBorder
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::None
     );
     let _ = reduce(&mut state, Action::EndGrab);
 
-    assert_layout_switch_configures(
-        &mut state,
-        w1,
-        FLOATING_LAYOUT_ID,
-        DecorationStyle::FloatingTitlebar,
-    );
-    assert_layout_switch_configures(
-        &mut state,
-        w1,
-        DEFAULT_LAYOUT_ID,
-        DecorationStyle::TilingBorder,
-    );
+    assert_layout_switch_configures(&mut state, w1, FLOATING_LAYOUT_ID, ChromeMode::Titlebar);
+    assert_layout_switch_configures(&mut state, w1, DEFAULT_LAYOUT_ID, ChromeMode::None);
 
     let _ = reduce(&mut state, Action::MoveFocusedToWorkspace(2));
     assert_eq!(
-        state.floating_decoration_style_for_key(state.window(w1).expect("w1").workspace_key()),
-        DecorationStyle::FloatingTitlebar
+        state.floating_chrome_mode_for_key(state.window(w1).expect("w1").workspace_key()),
+        ChromeMode::Titlebar
     );
     let _ = reduce(&mut state, Action::SwitchWorkspace(2));
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::FloatingTitlebar
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::Titlebar
     );
     let _ = reduce(&mut state, Action::MoveFocusedToWorkspace(1));
     assert_eq!(
-        state.floating_decoration_style_for_key(state.window(w1).expect("w1").workspace_key()),
-        DecorationStyle::TilingBorder
+        state.floating_chrome_mode_for_key(state.window(w1).expect("w1").workspace_key()),
+        ChromeMode::None
     );
     let _ = reduce(&mut state, Action::SwitchWorkspace(1));
     assert_eq!(
-        state.window(w1).expect("w1").desired_pose.decorations,
-        DecorationStyle::TilingBorder
+        state.window(w1).expect("w1").desired_pose.chrome_mode(),
+        ChromeMode::None
     );
 }

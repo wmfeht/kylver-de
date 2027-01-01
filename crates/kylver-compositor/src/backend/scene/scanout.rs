@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use kylver_core::{DecorationStyle, OutputCoreState, OutputId, Rect, WindowId, WindowPose};
+use kylver_core::{ChromeMode, OutputCoreState, OutputId, Rect, WindowId, WindowPose};
 use kylver_gpu::{
     DirectScanoutDecision, DirectScanoutFallbackReason, OutputScanoutCaps, OutputTransform,
     OverlayBlocker, OverlayBlockerKind, ScanoutCandidateSurface, evaluate_direct_scanout,
@@ -308,7 +308,7 @@ fn build_scanout_candidate(
         })?;
 
     let ssd_spec = build_ssd_window_spec_with_policy(ctx.state, win_id, None, host.ssd_negotiation);
-    let has_ssd = ssd_spec.is_some_and(|spec| spec.style != DecorationStyle::None);
+    let has_ssd = ssd_spec.is_some_and(|spec| spec.chrome_mode != ChromeMode::None);
     let has_popups = match managed {
         ManagedWindow::Wayland(toplevel) => PopupManager::popups_for_surface(toplevel.wl_surface())
             .next()

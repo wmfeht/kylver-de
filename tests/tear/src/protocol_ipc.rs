@@ -168,7 +168,7 @@ fn build_request(kind: RequestKind) -> ControlRequest {
         },
         RequestKind::DecorationSet => ControlRequest::Decoration {
             command: DecorationCommand::Set {
-                id: "kylver.neon".to_owned(),
+                id: "kylver.left".to_owned(),
             },
         },
         RequestKind::WallpaperSet => ControlRequest::Wallpaper {

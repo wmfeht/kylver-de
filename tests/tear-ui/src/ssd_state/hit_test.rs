@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 
 use super::{SsdAction, SsdApp};
-use kylver_core::{Anchor, DecorationStyle, Rect, WindowId, WindowPose};
+use kylver_core::{Anchor, ChromeMode, ChromeSpec, Rect, WindowChrome, WindowId, WindowPose};
 use kylver_ssd::{
     SsdHitZone, SsdMetrics, SsdNegotiationMode, SsdTabItem, SsdWindowSpec, SsdWindowState,
     compute_tab_strip_layout, compute_titlebar_layout, hit_test_window, hit_test_window_local,
-    inverse_transform_point, negotiate_decoration_style,
+    inverse_transform_point, negotiate_chrome_mode,
 };
 use std::f32::consts::FRAC_PI_2;
 
@@ -30,16 +30,16 @@ fn window_tabs(tab_count: usize) -> Vec<SsdTabItem> {
             app_id: "foot".to_owned(),
             active: i == 0,
             focused: i == 0,
+            urgent: false,
         })
         .collect()
 }
 
-fn decoration_style(style: u8) -> DecorationStyle {
-    match style % 4 {
-        0 => DecorationStyle::None,
-        1 => DecorationStyle::TilingBorder,
-        2 => DecorationStyle::TabStrip,
-        _ => DecorationStyle::FloatingTitlebar,
+fn chrome_mode(style: u8) -> ChromeMode {
+    match style % 3 {
+        0 => ChromeMode::None,
+        1 => ChromeMode::TabStrip,
+        _ => ChromeMode::Titlebar,
     }
 }
 
@@ -53,7 +53,7 @@ fn window_state(state: u8) -> SsdWindowState {
 }
 
 fn hit_test_pose(
-    dec_style: DecorationStyle,
+    mode: ChromeMode,
     (w, h): (f32, f32),
     scale: f32,
     rotation_idx: u8,
@@ -70,7 +70,11 @@ fn hit_test_pose(
         anchor: Anchor { x: 0.5, y: 0.5 },
         rotation,
         opacity: 1.0,
-        decorations: dec_style,
+        chrome: if mode == ChromeMode::Titlebar {
+            WindowChrome::Titlebar
+        } else {
+            WindowChrome::None
+        },
         ..WindowPose::default()
     }
 }
@@ -91,16 +95,17 @@ impl SsdApp {
         else {
             unreachable!("expected hit test")
         };
-        let dec_style = decoration_style(style);
-        self.check_fullscreen(dec_style);
+        let mode = chrome_mode(style);
+        self.check_fullscreen(mode);
         let win_state = window_state(state);
-        let pose = hit_test_pose(dec_style, (w, h), scale, rotation_idx);
+        let pose = hit_test_pose(mode, (w, h), scale, rotation_idx);
         let tabs = window_tabs(tab_count);
         let spec = SsdWindowSpec {
             window_id: WindowId(50),
             title: "Test Window".to_owned(),
             app_id: "foot".to_owned(),
-            style: dec_style,
+            chrome_mode: mode,
+            chrome: ChromeSpec::default(),
             state: win_state,
             is_floating: floating,
             is_maximized: maximized,
@@ -112,19 +117,18 @@ impl SsdApp {
 
         self.check_roundtrip(&pose);
         self.check_titlebar(&spec, &metrics, &pose);
-        if dec_style == DecorationStyle::TabStrip {
+        if mode == ChromeMode::TabStrip {
             self.check_slots(&spec, &metrics);
         }
     }
 
-    fn check_fullscreen(&mut self, dec_style: DecorationStyle) {
-        // Fullscreen negotiation invariant.
+    fn check_fullscreen(&mut self, mode_req: ChromeMode) {
         for mode in [
             SsdNegotiationMode::PreferSsd,
             SsdNegotiationMode::ForceSsd,
             SsdNegotiationMode::AllowCsd,
         ] {
-            if negotiate_decoration_style(mode, dec_style, true, true) != DecorationStyle::None {
+            if negotiate_chrome_mode(mode, mode_req, true, true) != ChromeMode::None {
                 self.invariant_err = Some((
                     "fullscreen-disables-ssd".to_owned(),
                     format!("fullscreen with {mode:?} did not return None"),
@@ -156,21 +160,19 @@ impl SsdApp {
 
     fn check_titlebar(&mut self, spec: &SsdWindowSpec, metrics: &SsdMetrics, pose: &WindowPose) {
         let (w, h) = (pose.rect.width, pose.rect.height);
-        let (dec_style, win_state) = (spec.style, spec.state);
+        let (mode, win_state) = (spec.chrome_mode, spec.state);
         let (floating, maximized) = (spec.is_floating, spec.is_maximized);
-        // Titlebar button hit-test accuracy when FloatingTitlebar & tall enough for titlebar.
-        let insets = metrics.insets(dec_style, win_state);
-        let fits = dec_style == DecorationStyle::FloatingTitlebar
-            && w >= 40.0
-            && h >= insets.top + insets.bottom + 20.0;
+        let insets = metrics.insets(mode, win_state);
+        let fits =
+            mode == ChromeMode::Titlebar && w >= 40.0 && h >= insets.top + insets.bottom + 20.0;
         if !fits {
             return;
         }
         let layout = compute_titlebar_layout(w, win_state, metrics);
         for (btn_opt, expected) in [
-            (layout.close_button, SsdHitZone::ButtonClose),
-            (layout.maximize_button, SsdHitZone::ButtonMaximize),
-            (layout.float_button, SsdHitZone::ButtonFloat),
+            (layout.close_button(), SsdHitZone::ButtonClose),
+            (layout.maximize_button(), SsdHitZone::ButtonMaximize),
+            (layout.float_button(), SsdHitZone::ButtonFloat),
         ] {
             if let Some(btn) = btn_opt {
                 let cx = btn.x + btn.width * 0.5;

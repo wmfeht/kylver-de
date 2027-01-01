@@ -53,7 +53,7 @@ function TestPose.init_workspace(_ctx)
 		anchor_x = 0.5,
 		anchor_y = 0.5,
 		rotation = 0.25,
-		decorations = "none",
+		chrome = "none",
 	}
 end
 
@@ -77,7 +77,7 @@ function TestPose.compute(ctx, state)
 			rotation = s.rotation,
 			z_index = 10,
 			opacity = 1.0,
-			decorations = s.decorations,
+			chrome = s.chrome,
 			hover_focusable = false,
 		}
 	end
