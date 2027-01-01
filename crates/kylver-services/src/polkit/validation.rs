@@ -136,15 +136,20 @@ pub fn validate_polkit_cookie(cookie: &str) -> Result<&str, ServiceError> {
     Ok(cookie)
 }
 
-pub fn validate_polkit_username<'a>(
-    username: &'a str,
-    identities: &[PolkitIdentity],
-) -> Result<&'a str, ServiceError> {
+pub(super) fn validate_polkit_username_syntax(username: &str) -> Result<&str, ServiceError> {
     if is_empty_or_flag(username) || username.chars().any(is_control_or_space) {
         return Err(ServiceError::InvalidArgs(format!(
             "invalid polkit username: {username}"
         )));
     }
+    Ok(username)
+}
+
+pub fn validate_polkit_username<'a>(
+    username: &'a str,
+    identities: &[PolkitIdentity],
+) -> Result<&'a str, ServiceError> {
+    validate_polkit_username_syntax(username)?;
     if !identities.iter().any(|id| id.username == username) {
         return Err(ServiceError::InvalidArgs(format!(
             "username '{username}' is not in prompt identities"
@@ -190,7 +195,7 @@ pub fn parse_polkit_identities(
             let username = uid
                 .and_then(lookup_username_by_uid)
                 .or_else(|| uid.map(|u| u.to_string()))
-                .unwrap_or_else(|| "root".to_owned());
+                .unwrap_or_default();
             out.push(PolkitIdentity {
                 kind: kind.clone(),
                 uid,
@@ -220,5 +225,5 @@ pub(super) fn select_default_identity(identities: &[PolkitIdentity]) -> String {
     identities
         .first()
         .map(|id| id.username.clone())
-        .unwrap_or_else(|| "root".to_owned())
+        .unwrap_or_default()
 }

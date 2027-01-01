@@ -487,7 +487,7 @@ fn apply_live_server_effect(
             HelperMsg::PromptOff(s) | HelperMsg::PromptOn(s) => {
                 let text = s.trim().to_owned();
                 let echo_on = matches!(msg, HelperMsg::PromptOn(_));
-                if phase == ConnPhase::QueuedSecret {
+                if phase == ConnPhase::QueuedSecret && !echo_on {
                     expected_resp_len += 1;
                     err = None;
                     phase = ConnPhase::WaitingReply;
@@ -984,10 +984,16 @@ fn select_identity(
 
 fn restart_session(app: &mut PpsApp, cookie: String) -> Result<(), (String, String)> {
     let snap = app.agent.snapshot();
+    let waiting_reply = app
+        .active_conn_by_cookie
+        .get(&cookie)
+        .and_then(|id| app.conns.get(id))
+        .is_some_and(|c| matches!(c.phase, ConnPhase::QueuedSecret | ConnPhase::WaitingReply));
     let expected = snap
         .queue
         .first()
-        .is_some_and(|p| p.cookie == cookie && matches!(p.kind, PolkitPromptKind::Polkit));
+        .is_some_and(|p| p.cookie == cookie && matches!(p.kind, PolkitPromptKind::Polkit))
+        && !waiting_reply;
     let username = snap.queue.first().map(|p| p.selected_identity.clone());
     let min_id = max_conn_id(app);
     let old_conn = if expected {

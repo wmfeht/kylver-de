@@ -527,6 +527,9 @@ impl ExtensionHandle {
         &self,
         key_event: serde_json::Value,
     ) -> (bool, Option<String>) {
+        let Some(_guard) = self.try_acquire_in_flight() else {
+            return (false, None);
+        };
         let Ok(mut ext) = self.instance.try_lock() else {
             return (false, None);
         };
@@ -1208,5 +1211,40 @@ return M
         ));
         assert!(start.elapsed() < Duration::from_millis(100));
         drop(stale_guard);
+    }
+
+    #[test]
+    fn try_on_modal_key_with_reveal_skips_when_in_flight() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let dir = tmp.path().join("test.modal_key_guard");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(
+            dir.join("manifest.toml"),
+            "id = \"test.modal_key_guard\"\nname = \"test\"\nversion = \"0.1.0\"\nkinds = [\"modal\"]\n",
+        )
+        .expect("manifest");
+        std::fs::write(
+            dir.join("init.luau"),
+            "local M = {}\nfunction M.init() return { hits = 0 } end\nfunction M.on_key(s) s.hits += 1; return true, 'target' end\nfunction M.render_modal(s) return ui.text(tostring(s.hits)) end\nreturn M\n",
+        )
+        .expect("script");
+        let mut mgr = ExtensionManager::new(Arc::new(NoopHostBridge));
+        mgr.load_extension_dir(&dir, crate::ext_manifest::ManifestSource::User)
+            .expect("load");
+        let handle = mgr
+            .extension_handle("test.modal_key_guard")
+            .expect("handle");
+
+        let guard = handle.try_acquire_in_flight().expect("guard");
+        assert_eq!(
+            handle.try_on_modal_key_with_reveal(json!({ "key": "Enter" })),
+            (false, None)
+        );
+        drop(guard);
+
+        assert_eq!(
+            handle.try_on_modal_key_with_reveal(json!({ "key": "Enter" })),
+            (true, Some("target".to_owned()))
+        );
     }
 }

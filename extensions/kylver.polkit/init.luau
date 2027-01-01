@@ -25,6 +25,7 @@ export type PolkitState = {
 	icon_name: string,
 	prompt_text: string,
 	has_prompt: boolean,
+	has_received_prompt: boolean,
 	echo_on: boolean,
 	info_message: string,
 	session_active: boolean,
@@ -51,6 +52,45 @@ local M = {}
 
 local function trim(s: string): string
 	return (string.gsub(s, "^%s*(.-)%s*$", "%1"))
+end
+
+local function sanitize_ascii_fallback(raw: string): string
+	local out: { string } = {}
+	for i = 1, #raw do
+		local b = string.byte(raw, i)
+		if b ~= nil and b >= 0x20 and b ~= 0x7F then
+			table.insert(out, string.char(b))
+		end
+	end
+	return trim(table.concat(out))
+end
+
+local function is_forbidden_codepoint(cp: number): boolean
+	return cp < 0x20
+		or (cp >= 0x7F and cp <= 0x9F)
+		or (cp >= 0x200B and cp <= 0x200F)
+		or (cp >= 0x2028 and cp <= 0x202E)
+		or (cp >= 0x2066 and cp <= 0x2069)
+		or cp == 0xFEFF
+end
+
+local function sanitize_display_text(raw: string): string
+	if raw == "" then
+		return ""
+	end
+	local ok, cleaned = pcall(function(): string
+		local out: { string } = {}
+		for _, cp in utf8.codes(raw) do
+			if not is_forbidden_codepoint(cp) then
+				table.insert(out, utf8.char(cp))
+			end
+		end
+		return trim(table.concat(out))
+	end)
+	if ok and type(cleaned) == "string" then
+		return cleaned
+	end
+	return sanitize_ascii_fallback(raw)
 end
 
 local function utf8_char_len(s: string): number
@@ -130,11 +170,12 @@ end
 local function is_promptless_wait(state: PolkitState): boolean
 	return state.mode == "polkit"
 		and not state.has_prompt
-		and (state.session_active or state.info_message ~= "")
+		and (state.session_active or (state.info_message ~= "" and not state.has_received_prompt))
 end
 
 local function reset_pam_state(state: PolkitState)
 	state.has_prompt = false
+	state.has_received_prompt = false
 	state.echo_on = false
 	state.info_message = ""
 	state.session_active = false
@@ -150,7 +191,7 @@ end
 
 local function parse_requester(raw: any): (string, string, number?)
 	if type(raw) == "string" then
-		local name = trim(raw)
+		local name = sanitize_display_text(raw)
 		if name ~= "" then
 			return "", name, nil
 		end
@@ -159,25 +200,31 @@ local function parse_requester(raw: any): (string, string, number?)
 	if type(raw) ~= "table" then
 		return "", "", nil
 	end
-	local name = if type(raw.name) == "string" then trim(raw.name) else ""
+	local name = if type(raw.name) == "string" then sanitize_display_text(raw.name) else ""
 	if name == "" then
 		return "", "", nil
 	end
-	local id = if type(raw.id) == "string" then trim(raw.id) else ""
+	local id = if type(raw.id) == "string" then sanitize_display_text(raw.id) else ""
 	local pid = if type(raw.pid) == "number" then raw.pid else nil
 	return id, name, pid
 end
 
 local function format_command_line(state: PolkitState): string
 	local cmd = state.details["command_line"]
-	if type(cmd) == "string" and trim(cmd) ~= "" then
-		return trim(cmd)
+	if type(cmd) == "string" then
+		local clean = sanitize_display_text(cmd)
+		if clean ~= "" then
+			return clean
+		end
 	end
 	local prog = state.details["program"]
-	if type(prog) == "string" and trim(prog) ~= "" then
-		return trim(prog)
+	if type(prog) == "string" then
+		local clean = sanitize_display_text(prog)
+		if clean ~= "" then
+			return clean
+		end
 	end
-	return state.action_id
+	return sanitize_display_text(state.action_id)
 end
 
 -- Prompt Parsing & State Sync
@@ -225,7 +272,7 @@ local function parse_details(raw: any, device: string): { [string]: string }
 	end
 	for k, v in pairs(raw) do
 		if type(k) == "string" and k ~= "" and type(v) == "string" then
-			local val = trim(v)
+			local val = sanitize_display_text(v)
 			if val ~= "" and val ~= device then
 				out[k] = val
 			end
@@ -263,8 +310,11 @@ local function parse_prompt_status(raw: any): (boolean, string)
 				return true, ""
 			elseif lower == "error" then
 				local msg = raw.message or raw.error
-				if type(msg) == "string" and trim(msg) ~= "" then
-					return false, trim(msg)
+				if type(msg) == "string" then
+					local clean = sanitize_display_text(msg)
+					if clean ~= "" then
+						return false, clean
+					end
 				end
 				return false, "Authentication failed. Try again."
 			end
@@ -295,6 +345,9 @@ end
 
 local function build_detail_entries(state: PolkitState): { DetailEntry }
 	local entries: { DetailEntry } = {}
+	if state.requester_name ~= "" and state.message ~= "" then
+		table.insert(entries, { label = "Message", value = state.message })
+	end
 	if state.action_id ~= "" then
 		table.insert(entries, { label = "Action", value = state.action_id })
 	end
@@ -337,24 +390,40 @@ local function apply_active_prompt(state: PolkitState, prompt: any)
 		elseif type(prompt.kind) == "string" then prompt.kind
 		else "polkit"
 
-	local raw_prompt = if type(prompt.prompt_text) == "string" then trim(prompt.prompt_text) else ""
+	local raw_prompt = if type(prompt.prompt_text) == "string"
+		then sanitize_display_text(prompt.prompt_text)
+		else ""
 	local has_prompt = raw_prompt ~= ""
+	local was_session_active = state.session_active
 	state.has_prompt = has_prompt
 	state.echo_on = prompt.echo_on == true
-	state.info_message = if type(prompt.info_message) == "string" then trim(prompt.info_message) else ""
+	state.info_message = if type(prompt.info_message) == "string"
+		then sanitize_display_text(prompt.info_message)
+		else ""
 	state.session_active = prompt.session_active == true
+	if is_new_cookie then
+		state.has_received_prompt = has_prompt
+	elseif has_prompt then
+		state.has_received_prompt = true
+	elseif (not was_session_active) and state.session_active then
+		state.has_received_prompt = false
+	end
 
 	if kind_tag == "drive-unlock" or kind_tag == "drive_unlock" then
 		local dev = if kind_tbl ~= nil and type(kind_tbl.device) == "string" then kind_tbl.device else ""
-		local lbl = if kind_tbl ~= nil and type(kind_tbl.label) == "string" and trim(kind_tbl.label) ~= ""
-			then trim(kind_tbl.label)
+		local raw_lbl = if kind_tbl ~= nil and type(kind_tbl.label) == "string"
+			then sanitize_display_text(kind_tbl.label)
+			else ""
+		local lbl = if raw_lbl ~= ""
+			then raw_lbl
 			else (if dev ~= "" then dev else "Encrypted Drive")
 		state.mode = "drive_unlock"
 		state.drive_device = dev
 		state.drive_label = lbl
-		state.message = if type(prompt.message) == "string" and trim(prompt.message) ~= ""
-			then trim(prompt.message)
-			else ("Unlock " .. lbl)
+		local drive_msg = if type(prompt.message) == "string"
+			then sanitize_display_text(prompt.message)
+			else ""
+		state.message = if drive_msg ~= "" then drive_msg else ("Unlock " .. lbl)
 		state.action_id = drive_action_id(prompt.action_id, dev)
 		state.identities = {}
 		state.selected_identity = ""
@@ -365,10 +434,13 @@ local function apply_active_prompt(state: PolkitState, prompt: any)
 		state.mode = "polkit"
 		state.drive_device = ""
 		state.drive_label = ""
-		state.action_id = if type(prompt.action_id) == "string" then trim(prompt.action_id) else ""
-		state.message = if type(prompt.message) == "string" and trim(prompt.message) ~= ""
-			then trim(prompt.message)
-			else "Authentication is required"
+		state.action_id = if type(prompt.action_id) == "string"
+			then sanitize_display_text(prompt.action_id)
+			else ""
+		local polkit_msg = if type(prompt.message) == "string"
+			then sanitize_display_text(prompt.message)
+			else ""
+		state.message = if polkit_msg ~= "" then polkit_msg else "Authentication is required"
 		state.icon_name = if type(prompt.icon_name) == "string" then prompt.icon_name else ""
 		state.prompt_text = if has_prompt then raw_prompt else "Enter password..."
 		local req_id, req_name, req_pid = parse_requester(prompt.requester)
@@ -376,7 +448,7 @@ local function apply_active_prompt(state: PolkitState, prompt: any)
 		state.requester_name = req_name
 		state.requester_pid = req_pid
 		state.expected_reason = if type(prompt.expected_reason) == "string"
-			then trim(prompt.expected_reason)
+			then sanitize_display_text(prompt.expected_reason)
 			else ""
 
 		local ids = parse_identities(prompt.identities)
@@ -410,7 +482,9 @@ local function apply_active_prompt(state: PolkitState, prompt: any)
 	state.pending = cookie ~= ""
 
 	local is_auth, status_err = parse_prompt_status(prompt.status)
-	local inline_err = if type(prompt.error_message) == "string" then trim(prompt.error_message) else ""
+	local inline_err = if type(prompt.error_message) == "string"
+		then sanitize_display_text(prompt.error_message)
+		else ""
 	local effective_err = if status_err ~= "" then status_err else inline_err
 	if is_new_cookie then
 		wipe_password(state)
@@ -571,15 +645,16 @@ local function retry_active(state: PolkitState)
 		return
 	end
 	wipe_password(state)
-	state.error_text = ""
 	local ok_r, started = pcall(shell.polkit.retry, state.cookie)
 	if ok_r and started == true then
+		state.error_text = ""
 		state.authenticating = true
 		state.session_active = true
 		state.has_prompt = false
+		state.has_received_prompt = false
 		state.echo_on = false
 		state.info_message = ""
-	elseif not ok_r then
+	else
 		set_error(state, extract_submit_error(ok_r, started, "Failed to restart authentication."))
 	end
 end
@@ -589,16 +664,21 @@ local function apply_needs_input(state: PolkitState, res: any)
 	state.authenticating = false
 	state.session_active = true
 	state.has_prompt = true
+	state.has_received_prompt = true
 	state.echo_on = res.echo_on == true
-	state.prompt_text = if type(res.prompt_text) == "string" and trim(res.prompt_text) ~= ""
-		then trim(res.prompt_text)
-		else "Enter response..."
+	local clean_prompt = if type(res.prompt_text) == "string"
+		then sanitize_display_text(res.prompt_text)
+		else ""
+	state.prompt_text = if clean_prompt ~= "" then clean_prompt else "Enter response..."
 	if type(res.info_message) == "string" then
-		state.info_message = trim(res.info_message)
+		state.info_message = sanitize_display_text(res.info_message)
 	end
 	wipe_password(state)
-	if type(res.error_message) == "string" and trim(res.error_message) ~= "" then
-		set_error(state, trim(res.error_message))
+	local clean_err = if type(res.error_message) == "string"
+		then sanitize_display_text(res.error_message)
+		else ""
+	if clean_err ~= "" then
+		set_error(state, clean_err)
 	else
 		state.error_text = ""
 	end
@@ -769,6 +849,7 @@ function M.init(_ctx: any): PolkitState
 		icon_name = "",
 		prompt_text = "Enter password...",
 		has_prompt = false,
+		has_received_prompt = false,
 		echo_on = false,
 		info_message = "",
 		session_active = false,
@@ -1203,6 +1284,7 @@ local function build_reason_banner(reason: string, inner_width: number, field_ra
 		padding = { h = 10, v = 7 },
 		gap = 7,
 		align = "center",
+		a11y_label = "Reported reason: " .. reason,
 	}, {
 		ui.icon({
 			key = "polkit-reason-icon",
@@ -1210,13 +1292,24 @@ local function build_reason_banner(reason: string, inner_width: number, field_ra
 			size = 14,
 			color = "auth.muted",
 		}),
-		ui.text(reason, {
-			key = "polkit-reason-text",
+		ui.col({
+			key = "polkit-reason-content",
 			flex = 1,
 			min_width = 0,
-			color = "auth.strong",
-			font_size = 12,
-			wrap = true,
+			gap = 1,
+		}, {
+			ui.text("Reported reason:", {
+				key = "polkit-reason-label",
+				color = "auth.muted",
+				font_size = 10.5,
+				font_weight = "semibold",
+			}),
+			ui.text(reason, {
+				key = "polkit-reason-text",
+				color = "auth.strong",
+				font_size = 12,
+				wrap = true,
+			}),
 		}),
 	})
 end
@@ -1233,9 +1326,13 @@ local function build_header_band(
 ): any
 	local has_agent = (not is_drive) and state.requester_name ~= ""
 	local has_reason = (not is_drive) and state.expected_reason ~= ""
+	local target_user = if has_agent and type(state.details["user"]) == "string"
+		then state.details["user"]
+		else ""
 	local header_icon = if is_drive then "hard-drive" elseif has_agent then "terminal" else "lock"
-	local header_title = if has_agent
-		then ("Authorize " .. state.requester_name .. " to run command")
+	local header_title = if has_agent and target_user ~= ""
+		then ("Authorize " .. state.requester_name .. " to run command as " .. target_user)
+		elseif has_agent then ("Authorize " .. state.requester_name .. " to run command")
 		elseif state.message ~= "" then state.message
 		elseif is_drive then ("Unlock " .. (if state.drive_label ~= "" then state.drive_label else "Encrypted Drive"))
 		else "Authentication is required"
@@ -1462,11 +1559,15 @@ local function build_cue_row(
 	inner_width: number,
 	font_scale: number
 ): any
+	local stack_cues = caps_lock and inner_width < 310 * font_scale
 	local pw_label = ui.text(resolve_input_label(state, is_drive), {
 		key = "polkit-password-label",
+		flex = if stack_cues then nil else 1,
+		min_width = 0,
 		color = "auth.strong",
 		font_size = 12.5,
 		font_weight = "bold",
+		wrap = true,
 	})
 
 	local cues: { any } = {
@@ -1520,7 +1621,6 @@ local function build_cue_row(
 		gap = 12,
 	}, cues)
 
-	local stack_cues = caps_lock and inner_width < 310 * font_scale
 	if stack_cues then
 		return ui.col({
 			key = "polkit-cue-row",
@@ -1669,9 +1769,14 @@ local function build_info_banner(
 	})
 end
 
-local function build_clamshell_banner(inner_width: number, promptless: boolean): any
-	local notice = if promptless
+local function build_clamshell_banner(
+	inner_width: number,
+	promptless: boolean,
+	can_switch_account: boolean
+): any
+	local notice = if promptless and can_switch_account
 		then "Laptop lid is closed. Open the lid to use the fingerprint reader, or switch account."
+		elseif promptless then "Laptop lid is closed. Open the lid to use the fingerprint reader."
 		else "Laptop lid is closed — open it to use the fingerprint reader."
 	return ui.row({
 		key = "polkit-clamshell-banner",
@@ -1825,7 +1930,10 @@ function M.render_modal(state: PolkitState, modal_ctx: any): any
 		)
 	end
 	if show_clamshell then
-		table.insert(password_section_children, build_clamshell_banner(inner_width, promptless))
+		table.insert(
+			password_section_children,
+			build_clamshell_banner(inner_width, promptless, #state.identities > 1)
+		)
 	end
 	if not promptless then
 		table.insert(

@@ -114,6 +114,17 @@ impl ExpectationStore {
     }
 }
 
+fn is_forbidden_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
 fn validate_field<'a>(raw: &'a str, label: &str, max_len: usize) -> Result<&'a str, ServiceError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -126,9 +137,9 @@ fn validate_field<'a>(raw: &'a str, label: &str, max_len: usize) -> Result<&'a s
             "polkit expect {label} exceeds {max_len} bytes"
         )));
     }
-    if trimmed.chars().any(char::is_control) {
+    if trimmed.chars().any(is_forbidden_text_char) {
         return Err(ServiceError::InvalidArgs(format!(
-            "polkit expect {label} cannot contain control characters"
+            "polkit expect {label} cannot contain control or formatting characters"
         )));
     }
     Ok(trimmed)
@@ -136,6 +147,23 @@ fn validate_field<'a>(raw: &'a str, label: &str, max_len: usize) -> Result<&'a s
 
 #[must_use]
 pub fn command_matches(expected: &str, program: Option<&str>, command_line: Option<&str>) -> bool {
+    command_matches_mode(expected, program, command_line, true)
+}
+
+pub(super) fn command_matches_strict(
+    candidate: &str,
+    program: Option<&str>,
+    command_line: Option<&str>,
+) -> bool {
+    command_matches_mode(candidate, program, command_line, false)
+}
+
+fn command_matches_mode(
+    expected: &str,
+    program: Option<&str>,
+    command_line: Option<&str>,
+    allow_argless_prefix: bool,
+) -> bool {
     let expected = expected.trim();
     if expected.is_empty() {
         return false;
@@ -151,7 +179,13 @@ pub fn command_matches(expected: &str, program: Option<&str>, command_line: Opti
     let expected_is_path = expected_token.contains('/');
 
     if expected_is_path {
-        matches_path_command(expected, expected_has_args, program, command_line)
+        matches_path_command(
+            expected,
+            expected_has_args,
+            program,
+            command_line,
+            allow_argless_prefix,
+        )
     } else {
         matches_bare_command(
             expected,
@@ -160,6 +194,7 @@ pub fn command_matches(expected: &str, program: Option<&str>, command_line: Opti
             expected_has_args,
             program,
             command_line,
+            allow_argless_prefix,
         )
     }
 }
@@ -169,16 +204,20 @@ fn matches_path_command(
     expected_has_args: bool,
     program: Option<&str>,
     command_line: Option<&str>,
+    allow_argless_prefix: bool,
 ) -> bool {
     if let Some(cmdline) = command_line {
         if matches_exact_or_truncated(expected, cmdline) {
             return true;
         }
-        if !expected_has_args {
+        if allow_argless_prefix && !expected_has_args {
             let (cmd_token, _) = split_first_token(cmdline, program);
             if cmd_token == expected {
                 return true;
             }
+        }
+        if !allow_argless_prefix {
+            return false;
         }
     }
     !expected_has_args && program == Some(expected)
@@ -191,15 +230,17 @@ fn matches_bare_command(
     expected_has_args: bool,
     program: Option<&str>,
     command_line: Option<&str>,
+    allow_argless_prefix: bool,
 ) -> bool {
-    if !expected_has_args {
+    if !expected_has_args && (allow_argless_prefix || command_line.is_none()) {
         if program.is_some_and(|p| basename(p) == expected_token) {
             return true;
         }
-        return command_line.is_some_and(|cmdline| {
-            let (cmd_token, _) = split_first_token(cmdline, program);
-            basename(cmd_token) == expected_token
-        });
+        return allow_argless_prefix
+            && command_line.is_some_and(|cmdline| {
+                let (cmd_token, _) = split_first_token(cmdline, program);
+                basename(cmd_token) == expected_token
+            });
     }
 
     let Some(cmdline) = command_line else {

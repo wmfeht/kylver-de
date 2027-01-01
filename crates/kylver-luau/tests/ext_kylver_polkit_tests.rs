@@ -753,3 +753,149 @@ fn polkit_multistep_echo_on_promptless_retry_and_clamshell_warning() {
         .expect("ipc otp");
     assert!(!ipc_otp.to_string().contains("123456"));
 }
+
+#[derive(Default)]
+struct RetryFailBridge {
+    inner: PolkitMockBridge,
+}
+
+impl HostBridge for RetryFailBridge {
+    fn ui_command(&self, ext_id: &str, command: UiCommand) -> HostResult<Value> {
+        self.inner.ui_command(ext_id, command)
+    }
+
+    fn service_call(
+        &self,
+        ext_id: &str,
+        domain: ServiceDomain,
+        method: &str,
+        params: Value,
+    ) -> HostResult<Value> {
+        if domain == ServiceDomain::Polkit && method == "retry" {
+            return Ok(Value::Bool(false));
+        }
+        self.inner.service_call(ext_id, domain, method, params)
+    }
+}
+
+#[test]
+fn polkit_sanitizes_bidi_preserves_prompt_on_failure_and_handles_retry_false() {
+    let bridge = Arc::new(RetryFailBridge::default());
+    bridge.inner.push_prompt(json!({
+        "cookie": "cookie-sanitize",
+        "kind": { "kind": "polkit" },
+        "action_id": "org.freedesktop.policykit.exec",
+        "message": "Run psql as postgres",
+        "identities": [{ "kind": "unix-user", "uid": 1000, "username": "alice" }],
+        "selected_identity": "alice",
+        "details": {
+            "command_line": "/usr/bin/psql\u{202e} -U postgres",
+            "user": "postgres",
+        },
+        "requester": { "id": "claude\u{200b}-code", "name": "Claude\u{2066} Code" },
+        "expected_reason": "Inspect\u{202e} schema\u{200b} safely\u{2028}!",
+        "status": { "state": "authenticating" },
+        "info_message": "Place your finger on the reader",
+        "session_active": true,
+    }));
+    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+    assert!(mgr.discover_and_load().is_empty());
+
+    let ctx = ModalCtx {
+        lid_closed: true,
+        ..default_modal_ctx(false)
+    };
+    let _ = mgr
+        .on_modal_open("kylver.polkit", json!({}), &ctx)
+        .expect("open");
+    let st = mgr
+        .on_ipc("kylver.polkit", "state", Vec::new())
+        .expect("state");
+    assert_eq!(st["requester_name"], json!("Claude Code"));
+    assert_eq!(st["expected_reason"], json!("Inspect schema safely!"));
+
+    let tree = mgr.render_modal("kylver.polkit", &ctx).expect("render");
+    let mut texts = Vec::new();
+    collect_all_strings(&tree, &mut texts);
+    assert!(texts.contains(&"Reported reason:".to_owned()), "{texts:?}");
+    assert!(
+        texts.contains(&"Authorize Claude Code to run command as postgres".to_owned()),
+        "{texts:?}"
+    );
+    assert!(
+        texts.contains(&"/usr/bin/psql -U postgres".to_owned()),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(
+            |t| t.contains("Open the lid to use the fingerprint reader.")
+                && !t.contains("switch account")
+        ),
+        "single-identity clamshell banner must omit switch account: {texts:?}"
+    );
+    let reason_banner =
+        find_node_by_key(&tree, "polkit-reason-banner").expect("reason banner node");
+    let ViewNode::Row { props, .. } = reason_banner else {
+        panic!("expected Row for polkit-reason-banner");
+    };
+    assert_eq!(
+        props.events.a11y_label.as_deref(),
+        Some("Reported reason: Inspect schema safely!")
+    );
+
+    // retry returning false sets fallback error instead of clearing error_text.
+    mgr.deliver_event(
+        "polkit.changed",
+        json!({
+            "cookie": "cookie-sanitize",
+            "kind": { "kind": "polkit" },
+            "identities": [{ "kind": "unix-user", "uid": 1000, "username": "alice" }],
+            "selected_identity": "alice",
+            "status": { "state": "error", "message": "Timed out" },
+            "info_message": "Place your finger on the reader",
+            "session_active": false,
+        }),
+    );
+    mgr.on_action("kylver.polkit", "retry", Value::Null)
+        .expect("retry action");
+    let after_retry = mgr
+        .on_ipc("kylver.polkit", "state", Vec::new())
+        .expect("state after retry");
+    assert_eq!(
+        after_retry["error_text"],
+        json!("Failed to restart authentication.")
+    );
+    assert_eq!(after_retry["authenticating"], json!(false));
+
+    // Once a prompt has been received, failure keeps the password field visible even with info_message.
+    mgr.deliver_event(
+        "polkit.changed",
+        json!({
+            "cookie": "cookie-sanitize",
+            "kind": { "kind": "polkit" },
+            "identities": [{ "kind": "unix-user", "uid": 1000, "username": "alice" }],
+            "selected_identity": "alice",
+            "status": { "state": "awaiting-input" },
+            "prompt_text": "Password:",
+            "info_message": "Enter password then code",
+            "session_active": true,
+        }),
+    );
+    mgr.deliver_event(
+        "polkit.changed",
+        json!({
+            "cookie": "cookie-sanitize",
+            "kind": { "kind": "polkit" },
+            "identities": [{ "kind": "unix-user", "uid": 1000, "username": "alice" }],
+            "selected_identity": "alice",
+            "status": { "state": "error", "message": "Wrong password" },
+            "info_message": "Enter password then code",
+            "session_active": false,
+        }),
+    );
+    let prompted_fail_tree = mgr
+        .render_modal("kylver.polkit", &default_modal_ctx(false))
+        .expect("render prompted failure");
+    assert!(find_node_by_key(&prompted_fail_tree, "polkit-password-field").is_some());
+    assert!(find_node_by_key(&prompted_fail_tree, "polkit-retry-btn").is_none());
+}

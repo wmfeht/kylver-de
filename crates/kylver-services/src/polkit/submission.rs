@@ -9,8 +9,8 @@ use super::helpers::{
     HelperRequest, SessionResponse, SessionUpdate, run_polkit_helper_session, run_udisks_unlock,
 };
 use super::{
-    PolkitAgent, PolkitAgentInner, PolkitPromptKind, PolkitPromptStatus, SecretBytes, ServiceError,
-    SubmitOutcome, validate_polkit_cookie, validate_polkit_username,
+    PolkitAgent, PolkitAgentInner, PolkitPromptKind, PolkitPromptStatus, PromptEntry, SecretBytes,
+    ServiceError, SubmitOutcome, validate_polkit_cookie, validate_polkit_username,
 };
 
 const SESSION_RESPONSE_CAPACITY: usize = 4;
@@ -30,6 +30,77 @@ pub(super) struct ActiveSession {
     pub(super) response_tx: Option<mpsc::Sender<SessionResponse>>,
 }
 
+pub(super) fn cancel_session(old: Option<ActiveSession>) {
+    if let Some(mut session) = old
+        && let Some(tx) = session.cancel_tx.take()
+    {
+        let _ = tx.send(());
+    }
+}
+
+fn validated_polkit_session_target(entry: &PromptEntry) -> Option<(String, String)> {
+    if !matches!(entry.prompt.kind, PolkitPromptKind::Polkit) || entry.prompt.identities.is_empty()
+    {
+        return None;
+    }
+    validate_polkit_cookie(&entry.prompt.cookie).ok()?;
+    validate_polkit_username(&entry.prompt.selected_identity, &entry.prompt.identities).ok()?;
+    Some((
+        entry.prompt.cookie.clone(),
+        entry.prompt.selected_identity.clone(),
+    ))
+}
+
+fn apply_session_started(entry: &mut PromptEntry, attempt_id: u64) {
+    entry.attempt_id = attempt_id;
+    entry.had_prompt = false;
+    entry.prompt.status = PolkitPromptStatus::Authenticating;
+    entry.prompt.prompt_text = None;
+    entry.prompt.echo_on = false;
+    entry.prompt.info_message = None;
+    entry.prompt.error_message = None;
+    entry.prompt.session_active = true;
+}
+
+struct SubmitCancelGuard {
+    inner: Arc<PolkitAgentInner>,
+    cookie: String,
+    attempt_id: u64,
+    disarmed: bool,
+}
+
+impl SubmitCancelGuard {
+    fn new(inner: &Arc<PolkitAgentInner>, cookie: &str, attempt_id: u64) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            cookie: cookie.to_owned(),
+            attempt_id,
+            disarmed: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for SubmitCancelGuard {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            self.inner.abort_attempt(&self.cookie, self.attempt_id);
+        }
+    }
+}
+
+struct PreparedPolkitSession {
+    cookie: String,
+    username: String,
+    attempt_id: u64,
+    displaced: Option<ActiveSession>,
+    response_rx: mpsc::Receiver<SessionResponse>,
+    cancel_rx: oneshot::Receiver<()>,
+}
+
 impl PolkitAgentInner {
     fn next_attempt_id(&self) -> u64 {
         self.next_attempt_id
@@ -37,19 +108,11 @@ impl PolkitAgentInner {
             .wrapping_add(1)
     }
 
-    fn insert_active_session(&self, cookie: &str, session: ActiveSession) {
-        let prev = {
-            let mut map = self
-                .active_sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.insert(cookie.to_owned(), session)
-        };
-        if let Some(mut old) = prev
-            && let Some(tx) = old.cancel_tx.take()
-        {
-            let _ = tx.send(());
-        }
+    pub(super) fn take_active_session_locked(&self, cookie: &str) -> Option<ActiveSession> {
+        self.active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(cookie)
     }
 
     // Only remove our own attempt's session so an earlier cancelled attempt cannot
@@ -68,41 +131,130 @@ impl PolkitAgentInner {
     }
 
     pub(super) fn abort_session(&self, cookie: &str) {
-        let removed = self
-            .active_sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(cookie);
-        if let Some(mut old) = removed
-            && let Some(tx) = old.cancel_tx.take()
-        {
-            let _ = tx.send(());
-        }
+        cancel_session(self.take_active_session_locked(cookie));
     }
 
-    pub(super) fn mark_session_started(&self, cookie: &str, attempt_id: u64) -> bool {
-        let updated = {
+    fn abort_attempt(&self, cookie: &str, attempt_id: u64) {
+        let (removed, updated) = {
             let mut st = self
                 .state
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = st.prompts.iter_mut().find(|e| e.prompt.cookie == cookie) {
-                entry.attempt_id = attempt_id;
-                entry.prompt.status = PolkitPromptStatus::Authenticating;
-                entry.prompt.prompt_text = None;
-                entry.prompt.echo_on = false;
-                entry.prompt.info_message = None;
-                entry.prompt.error_message = None;
-                entry.prompt.session_active = true;
+            let mut map = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = if map.get(cookie).is_some_and(|s| s.attempt_id == attempt_id) {
+                map.remove(cookie)
+            } else {
+                None
+            };
+            let updated = if removed.is_some()
+                && let Some(entry) = st
+                    .prompts
+                    .iter_mut()
+                    .find(|e| e.prompt.cookie == cookie && e.attempt_id == attempt_id)
+            {
+                entry.prompt.session_active = false;
+                if matches!(entry.prompt.status, PolkitPromptStatus::Authenticating) {
+                    entry.prompt.status = PolkitPromptStatus::AwaitingInput;
+                }
+                if matches!(entry.prompt.kind, PolkitPromptKind::Polkit) {
+                    entry.prompt.prompt_text = None;
+                    entry.prompt.echo_on = false;
+                }
                 true
             } else {
                 false
-            }
+            };
+            (removed, updated)
         };
+        cancel_session(removed);
         if updated {
             self.notify();
         }
-        updated
+    }
+
+    fn prepare_session_locked(
+        &self,
+        entry: &mut PromptEntry,
+        cookie: String,
+        username: String,
+        phase: SessionPhase,
+    ) -> PreparedPolkitSession {
+        let attempt_id = self.next_attempt_id();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (response_tx, response_rx) = mpsc::channel(SESSION_RESPONSE_CAPACITY);
+        let displaced = self
+            .active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                cookie.clone(),
+                ActiveSession {
+                    attempt_id,
+                    username: username.clone(),
+                    phase,
+                    cancel_tx: Some(cancel_tx),
+                    response_tx: Some(response_tx),
+                },
+            );
+        apply_session_started(entry, attempt_id);
+        PreparedPolkitSession {
+            cookie,
+            username,
+            attempt_id,
+            displaced,
+            response_rx,
+            cancel_rx,
+        }
+    }
+
+    fn spawn_helper_task(
+        self: &Arc<Self>,
+        prepared: PreparedPolkitSession,
+        initial_response: Option<SessionResponse>,
+        rt: &tokio::runtime::Handle,
+    ) {
+        let PreparedPolkitSession {
+            cookie,
+            username,
+            attempt_id,
+            displaced,
+            response_rx,
+            cancel_rx,
+        } = prepared;
+        cancel_session(displaced);
+        self.notify();
+
+        let inner = Arc::clone(self);
+        let helpers = self.helpers.clone();
+        rt.spawn(async move {
+            let update_inner = Arc::clone(&inner);
+            let update_cookie = cookie.clone();
+            let result = run_polkit_helper_session(
+                &helpers,
+                HelperRequest {
+                    cookie: cookie.clone(),
+                    username,
+                },
+                initial_response,
+                response_rx,
+                cancel_rx,
+                move |update| update_inner.apply_session_update(&update_cookie, attempt_id, update),
+            )
+            .await;
+            let final_outcome = inner.finish_session(&cookie, attempt_id, &result.outcome);
+            let settled = match &result.outcome {
+                Err(_) if final_outcome.is_err() => result.outcome,
+                _ => final_outcome,
+            };
+            super::helpers::SessionResult {
+                outcome: Ok(SubmitOutcome::Cancelled),
+                waiters: result.waiters,
+            }
+            .resolve_waiters(settled);
+        });
     }
 
     pub(super) fn apply_session_update(
@@ -131,6 +283,7 @@ impl PolkitAgentInner {
                         prompt_text,
                         echo_on,
                     } => {
+                        entry.had_prompt = true;
                         entry.prompt.prompt_text = Some(prompt_text);
                         entry.prompt.echo_on = echo_on;
                         entry.prompt.status = PolkitPromptStatus::AwaitingInput;
@@ -189,7 +342,7 @@ impl PolkitAgentInner {
         let still_current = self.remove_session(cookie, attempt_id);
         match outcome {
             Ok(SubmitOutcome::Succeeded) => {
-                if self.complete_prompt_success(cookie, attempt_id) {
+                if still_current && self.complete_prompt_success(cookie, attempt_id) {
                     Ok(SubmitOutcome::Succeeded)
                 } else {
                     Ok(SubmitOutcome::Cancelled)
@@ -228,6 +381,9 @@ impl PolkitAgentInner {
                 entry.prompt.prompt_text = None;
                 entry.prompt.echo_on = false;
                 entry.prompt.error_message = None;
+                if entry.had_prompt {
+                    entry.prompt.info_message = None;
+                }
                 true
             } else {
                 false
@@ -255,33 +411,29 @@ impl PolkitAgentInner {
         else {
             return;
         };
-        let target = {
-            let st = self
+        let prepared = {
+            let mut st = self
                 .state
-                .read()
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.prompts.front().and_then(|entry| {
-                matches!(entry.prompt.kind, PolkitPromptKind::Polkit).then(|| {
-                    (
-                        entry.prompt.cookie.clone(),
-                        entry.prompt.selected_identity.clone(),
-                    )
-                })
-            })
-        };
-        let Some((cookie, username)) = target else {
-            return;
-        };
-        let already_running = {
-            let map = self
+            let Some(entry) = st.prompts.front_mut() else {
+                return;
+            };
+            let Some((cookie, username)) = validated_polkit_session_target(entry) else {
+                return;
+            };
+            let already_running = self
                 .active_sessions
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.get(&cookie).is_some_and(|s| s.username == username)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cookie)
+                .is_some_and(|s| s.username == username);
+            if already_running {
+                return;
+            }
+            self.prepare_session_locked(entry, cookie, username, SessionPhase::Starting)
         };
-        if !already_running {
-            let _ = self.spawn_polkit_session(&cookie, &username, &rt, None);
-        }
+        self.spawn_helper_task(prepared, None, &rt);
     }
 
     pub(super) fn spawn_polkit_session(
@@ -290,77 +442,38 @@ impl PolkitAgentInner {
         username: &str,
         rt: &tokio::runtime::Handle,
         initial_response: Option<SessionResponse>,
-    ) -> bool {
-        let attempt_id = self.next_attempt_id();
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        let (response_tx, response_rx) = mpsc::channel(SESSION_RESPONSE_CAPACITY);
-
-        let initial_phase = if initial_response.is_some() {
+    ) -> Option<u64> {
+        let phase = if initial_response.is_some() {
             SessionPhase::WaitingReply
         } else {
             SessionPhase::Starting
         };
-        self.insert_active_session(
-            cookie,
-            ActiveSession {
-                attempt_id,
-                username: username.to_owned(),
-                phase: initial_phase,
-                cancel_tx: Some(cancel_tx),
-                response_tx: Some(response_tx),
-            },
-        );
-
-        // Verify prompt is still queued AFTER inserting our session handle so a concurrent
-        // cancel_prompt/cancel_all either removes our handle or causes mark_session_started
-        // to return false before we ever connect or spawn a helper.
-        if !self.mark_session_started(cookie, attempt_id) {
-            self.remove_session(cookie, attempt_id);
-            if let Some(mut resp) = initial_response {
-                resp.secret.zeroize_now();
-                let _ = resp.reply_tx.send(Ok(SubmitOutcome::Cancelled));
-            }
-            return false;
-        }
-
-        let inner = Arc::clone(self);
-        let helpers = self.helpers.clone();
-        let cookie_owned = cookie.to_owned();
-        let username_owned = username.to_owned();
-        rt.spawn(async move {
-            let update_inner = Arc::clone(&inner);
-            let update_cookie = cookie_owned.clone();
-            let result = run_polkit_helper_session(
-                &helpers,
-                HelperRequest {
-                    cookie: cookie_owned.clone(),
-                    username: username_owned,
-                },
-                initial_response,
-                response_rx,
-                cancel_rx,
-                move |update| update_inner.apply_session_update(&update_cookie, attempt_id, update),
-            )
-            .await;
-            let final_outcome = inner.finish_session(&cookie_owned, attempt_id, &result.outcome);
-            let settled = match &result.outcome {
-                Err(_) if final_outcome.is_err() => result.outcome,
-                _ => final_outcome,
+        let prepared = {
+            let mut st = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = st.prompts.iter_mut().find(|e| {
+                e.prompt.cookie == cookie && matches!(e.prompt.kind, PolkitPromptKind::Polkit)
+            }) else {
+                if let Some(mut resp) = initial_response {
+                    resp.secret.zeroize_now();
+                    let _ = resp.reply_tx.send(Ok(SubmitOutcome::Cancelled));
+                }
+                return None;
             };
-            super::helpers::SessionResult {
-                outcome: Ok(SubmitOutcome::Cancelled),
-                waiters: result.waiters,
-            }
-            .resolve_waiters(settled);
-        });
-        true
+            self.prepare_session_locked(entry, cookie.to_owned(), username.to_owned(), phase)
+        };
+        let attempt_id = prepared.attempt_id;
+        self.spawn_helper_task(prepared, initial_response, rt);
+        Some(attempt_id)
     }
 
     fn take_session_response_tx(
         &self,
         cookie: &str,
         username: &str,
-    ) -> Option<mpsc::Sender<SessionResponse>> {
+    ) -> Option<(u64, mpsc::Sender<SessionResponse>)> {
         let mut map = self
             .active_sessions
             .lock()
@@ -375,11 +488,14 @@ impl PolkitAgentInner {
             return None;
         }
         session.phase = SessionPhase::WaitingReply;
-        session.response_tx.clone()
+        session
+            .response_tx
+            .clone()
+            .map(|tx| (session.attempt_id, tx))
     }
 
-    fn sync_selected_identity_for_submit(&self, cookie: &str, username: &str) -> bool {
-        let changed = {
+    pub(super) fn sync_selected_identity_for_submit(&self, cookie: &str, username: &str) -> bool {
+        let displaced = {
             let mut st = self
                 .state
                 .write()
@@ -388,15 +504,25 @@ impl PolkitAgentInner {
                 && entry.prompt.selected_identity != username
             {
                 entry.prompt.selected_identity = username.to_owned();
-                true
+                entry.attempt_id = 0;
+                entry.had_prompt = false;
+                entry.prompt.prompt_text = None;
+                entry.prompt.echo_on = false;
+                entry.prompt.info_message = None;
+                entry.prompt.error_message = None;
+                entry.prompt.status = PolkitPromptStatus::AwaitingInput;
+                entry.prompt.session_active = false;
+                Some(self.take_active_session_locked(cookie))
             } else {
-                false
+                None
             }
         };
-        if changed {
-            self.abort_session(cookie);
+        if let Some(old) = displaced {
+            cancel_session(old);
+            true
+        } else {
+            false
         }
-        changed
     }
 }
 
@@ -456,23 +582,42 @@ impl PolkitAgent {
         device: &str,
         mut secret: SecretBytes,
     ) -> Result<SubmitOutcome, ServiceError> {
-        let attempt_id = self.inner.next_attempt_id();
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        self.inner.insert_active_session(
-            cookie,
-            ActiveSession {
-                attempt_id,
-                username: String::new(),
-                phase: SessionPhase::WaitingReply,
-                cancel_tx: Some(cancel_tx),
-                response_tx: None,
-            },
-        );
-        if !self.inner.mark_session_started(cookie, attempt_id) {
-            self.inner.remove_session(cookie, attempt_id);
-            secret.zeroize_now();
-            return Ok(SubmitOutcome::Cancelled);
-        }
+        let (attempt_id, displaced, cancel_rx) = {
+            let mut st = self
+                .inner
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(entry) = st.prompts.iter_mut().find(|e| {
+                e.prompt.cookie == cookie
+                    && matches!(e.prompt.kind, PolkitPromptKind::DriveUnlock { .. })
+            }) else {
+                secret.zeroize_now();
+                return Ok(SubmitOutcome::Cancelled);
+            };
+            let attempt_id = self.inner.next_attempt_id();
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            let displaced = self
+                .inner
+                .active_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    cookie.to_owned(),
+                    ActiveSession {
+                        attempt_id,
+                        username: String::new(),
+                        phase: SessionPhase::WaitingReply,
+                        cancel_tx: Some(cancel_tx),
+                        response_tx: None,
+                    },
+                );
+            apply_session_started(entry, attempt_id);
+            (attempt_id, displaced, cancel_rx)
+        };
+        cancel_session(displaced);
+        self.inner.notify();
+        let mut guard = SubmitCancelGuard::new(&self.inner, cookie, attempt_id);
         let outcome = run_udisks_unlock(
             &self.inner.helpers.udisksctl_program,
             device,
@@ -480,6 +625,7 @@ impl PolkitAgent {
             cancel_rx,
         )
         .await;
+        guard.disarm();
         let res = self.inner.finish_session(cookie, attempt_id, &outcome);
         match outcome {
             Err(err) if res.is_err() => Err(err),
@@ -507,13 +653,18 @@ impl PolkitAgent {
         let mut response = SessionResponse { secret, reply_tx };
 
         if !switched
-            && let Some(response_tx) = self.inner.take_session_response_tx(cookie, &effective_user)
+            && let Some((attempt_id, response_tx)) =
+                self.inner.take_session_response_tx(cookie, &effective_user)
         {
+            let mut guard = SubmitCancelGuard::new(&self.inner, cookie, attempt_id);
             match response_tx.send(response).await {
                 Ok(()) => {
-                    return reply_rx.await.unwrap_or(Ok(SubmitOutcome::Cancelled));
+                    let out = reply_rx.await.unwrap_or(Ok(SubmitOutcome::Cancelled));
+                    guard.disarm();
+                    return out;
                 }
                 Err(send_err) => {
+                    guard.disarm();
                     // The previous session exited right before send; spawn a fresh session with the secret.
                     response = send_err.0;
                 }
@@ -521,32 +672,51 @@ impl PolkitAgent {
         }
 
         let rt = tokio::runtime::Handle::current();
-        let _ = self
-            .inner
-            .spawn_polkit_session(cookie, &effective_user, &rt, Some(response));
-        reply_rx.await.unwrap_or(Ok(SubmitOutcome::Cancelled))
+        let Some(attempt_id) =
+            self.inner
+                .spawn_polkit_session(cookie, &effective_user, &rt, Some(response))
+        else {
+            return Ok(SubmitOutcome::Cancelled);
+        };
+        let mut guard = SubmitCancelGuard::new(&self.inner, cookie, attempt_id);
+        let out = reply_rx.await.unwrap_or(Ok(SubmitOutcome::Cancelled));
+        guard.disarm();
+        out
     }
 
     pub fn restart_session(&self, cookie: &str) -> bool {
         let Some(rt) = self.inner.runtime_handle() else {
             return false;
         };
-        let target = {
-            let st = self
+        let prepared = {
+            let mut st = self
                 .inner
                 .state
-                .read()
+                .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            st.prompts.front().and_then(|entry| {
-                (entry.prompt.cookie == cookie
-                    && matches!(entry.prompt.kind, PolkitPromptKind::Polkit))
-                .then(|| entry.prompt.selected_identity.clone())
-            })
+            let Some(entry) = st.prompts.front_mut() else {
+                return false;
+            };
+            if entry.prompt.cookie != cookie {
+                return false;
+            }
+            let Some((cookie_owned, username)) = validated_polkit_session_target(entry) else {
+                return false;
+            };
+            let waiting_reply = self
+                .inner
+                .active_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(cookie)
+                .is_some_and(|s| s.phase == SessionPhase::WaitingReply);
+            if waiting_reply {
+                return false;
+            }
+            self.inner
+                .prepare_session_locked(entry, cookie_owned, username, SessionPhase::Starting)
         };
-        let Some(username) = target else {
-            return false;
-        };
-        self.inner
-            .spawn_polkit_session(cookie, &username, &rt, None)
+        self.inner.spawn_helper_task(prepared, None, &rt);
+        true
     }
 }
