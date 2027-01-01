@@ -585,6 +585,15 @@ impl SemanticTokens {
     }
 
     #[must_use]
+    pub fn window_outer_base_radius(&self) -> f32 {
+        if self.base_radius.is_finite() {
+            self.base_radius.clamp(0.0, 32.0) * 2.0
+        } else {
+            8.0
+        }
+    }
+
+    #[must_use]
     pub fn concentric_inner_radius(&self, outer_base: f32, padding: f32) -> f32 {
         let pad = if padding.is_finite() {
             padding.max(0.0)

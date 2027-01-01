@@ -16,6 +16,8 @@ use crate::cli::CliConfig;
 use crate::host::PreviewApp;
 use crate::view::{build_component_host, preview_view};
 
+const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum ScriptStep {
@@ -72,6 +74,44 @@ pub fn run_headless(cli: &CliConfig) -> Result<()> {
     Ok(())
 }
 
+fn sync_layout_bounds(runtime: &mut Runtime<ComponentHost>) {
+    let elements = runtime.elements();
+    let find_rect = |key: &str| {
+        elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some(key) && !el.exiting)
+            .map(|el| el.rect)
+    };
+    let mock = find_rect("preview-chrome-window");
+    let toolbar_h = find_rect("preview-toolbar").map_or(0.0, |r| r[3]);
+    let banner_h = find_rect("preview-diagnostics-banner").map_or(0.0, |r| r[3]);
+    let args = if let Some(r) = mock {
+        vec![
+            r[0].to_string(),
+            r[1].to_string(),
+            r[2].to_string(),
+            r[3].to_string(),
+            toolbar_h.to_string(),
+            banner_h.to_string(),
+        ]
+    } else {
+        vec![
+            "0".to_owned(),
+            "0".to_owned(),
+            "0".to_owned(),
+            "0".to_owned(),
+            toolbar_h.to_string(),
+            banner_h.to_string(),
+        ]
+    };
+    let _ = runtime.update_if(|host, _| {
+        let _ = host
+            .component
+            .on_command("layout_bounds", &args, &host.dispatcher);
+        false
+    });
+}
+
 fn settle(runtime: &mut Runtime<ComponentHost>, passes: usize) {
     let mut t = 0.0_f64;
     for _ in 0..passes {
@@ -85,11 +125,12 @@ fn settle(runtime: &mut Runtime<ComponentHost>, passes: usize) {
         });
         let _ = runtime.frame(0.016);
     }
+    sync_layout_bounds(runtime);
 }
 
 fn apply_script(runtime: &mut Runtime<ComponentHost>, path: &Path) -> Result<()> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read --script file {}", path.display()))?;
+    let raw = kylver_services::io_host::read_regular_file_utf8(path, MAX_SCRIPT_BYTES)
+        .map_err(|err| anyhow::anyhow!("failed to read --script file {}: {err}", path.display()))?;
     let steps: Vec<ScriptStep> = serde_json::from_str(&raw)
         .with_context(|| format!("invalid JSON script in {}", path.display()))?;
 
@@ -146,28 +187,47 @@ fn apply_script(runtime: &mut Runtime<ComponentHost>, path: &Path) -> Result<()>
                 settle(runtime, 2);
             }
             ScriptStep::Wait { secs } => {
+                if !secs.is_finite() || secs < 0.0 {
+                    bail!("script wait `secs` must be a finite non-negative number, got {secs}");
+                }
                 let dt = secs.clamp(0.0, 10.0);
                 let _ = runtime.frame(dt);
                 settle(runtime, 2);
             }
             ScriptStep::Action { name, arg } => {
                 let args = match arg {
-                    Some(v) => vec![name, v],
-                    None => vec![name],
+                    Some(v) => vec![name.clone(), v],
+                    None => vec![name.clone()],
                 };
+                let mut cmd_err: Option<String> = None;
                 let _ = runtime.update_if(|host, _| {
-                    host.component
-                        .on_command("action", &args, &host.dispatcher)
-                        .is_ok()
+                    match host.component.on_command("action", &args, &host.dispatcher) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            cmd_err = Some(err);
+                            false
+                        }
+                    }
                 });
+                if let Some(err) = cmd_err {
+                    bail!("script action `{name}` failed: {err}");
+                }
                 settle(runtime, 3);
             }
             ScriptStep::Reload => {
+                let mut cmd_err: Option<String> = None;
                 let _ = runtime.update_if(|host, _| {
-                    host.component
-                        .on_command("reload", &[], &host.dispatcher)
-                        .is_ok()
+                    match host.component.on_command("reload", &[], &host.dispatcher) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            cmd_err = Some(err);
+                            false
+                        }
+                    }
                 });
+                if let Some(err) = cmd_err {
+                    bail!("script reload failed: {err}");
+                }
                 settle(runtime, 3);
             }
         }

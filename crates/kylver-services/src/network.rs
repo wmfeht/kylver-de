@@ -284,7 +284,7 @@ pub struct NetworkService {
 impl NetworkService {
     #[must_use]
     pub fn offline() -> Self {
-        Self::with_sys_net_root(PathBuf::from("/sys/class/net"))
+        Self::with_sys_net_root(PathBuf::from("/nonexistent/kylver-offline-sys-class-net"))
     }
 
     #[must_use]
@@ -424,6 +424,7 @@ impl NetworkService {
                 "Wi-Fi SSID must not be empty".to_owned(),
             ));
         }
+        let _conn = self.connection().await?;
         let args = vec![
             "connection".to_owned(),
             "delete".to_owned(),
@@ -435,6 +436,7 @@ impl NetworkService {
 
     pub async fn connection_forget_uuid(&self, uuid: &str) -> Result<String, ServiceError> {
         let args = wifi_actions::build_nmcli_delete_uuid_args(uuid)?;
+        let _conn = self.connection().await?;
         run_command_with_stdin("nmcli", &args, None).await
     }
 }

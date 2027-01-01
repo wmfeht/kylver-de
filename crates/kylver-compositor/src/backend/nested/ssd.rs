@@ -4,7 +4,7 @@ use super::{BTN_LEFT, NestedEventOutcome};
 use crate::{
     ssd_input::{
         SsdCursorIcon, SsdHoverState, SsdPointerOutcome, has_obstructing_panel_at,
-        has_override_redirect_at, route_ssd_button_press_with_policy,
+        has_override_redirect_at, route_ssd_button_press_with_policy_and_hover,
     },
     state::KylverState,
     xwayland::ManagedWindow,
@@ -95,7 +95,14 @@ impl Decorations<'_> {
             action,
             close_window,
             ..
-        } = route_ssd_button_press_with_policy(state, px, py, button_code == BTN_LEFT, self.policy)
+        } = route_ssd_button_press_with_policy_and_hover(
+            state,
+            px,
+            py,
+            button_code == BTN_LEFT,
+            self.policy,
+            self.hover.hovered(),
+        )
         else {
             return;
         };

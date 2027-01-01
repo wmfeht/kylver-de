@@ -5,6 +5,7 @@ use kylver_tokens::DEFAULT_DECORATION_ID;
 use tear_host::Choice;
 
 use super::DecoAction;
+use super::review_probes::{RadiusKind, RootOverrideSpec, TabStyleKind};
 
 pub(super) fn all() -> Vec<Choice<DecoAction>> {
     let mut out = vec![
@@ -89,6 +90,65 @@ pub(super) fn all() -> Vec<Choice<DecoAction>> {
             corrupt,
             height: 34,
         }));
+    }
+    for (root_h, base_style, root_style, thickness, hex) in [
+        (
+            30,
+            TabStyleKind::Pills,
+            TabStyleKind::Underline,
+            0,
+            "#112233",
+        ),
+        (52, TabStyleKind::Pills, TabStyleKind::Folders, 5, "#223344"),
+        (
+            20,
+            TabStyleKind::Underline,
+            TabStyleKind::Compact,
+            99,
+            "#334455",
+        ),
+        (
+            80,
+            TabStyleKind::Folders,
+            TabStyleKind::Compact,
+            1,
+            "#445566",
+        ),
+    ] {
+        out.push(
+            Choice::exact(DecoAction::ProbeRootOverride(RootOverrideSpec {
+                base_height: 41,
+                root_height: root_h,
+                base_tab_style: base_style,
+                root_tab_style: root_style,
+                compact_thickness: thickness,
+                active_bg_hex: hex.to_owned(),
+            }))
+            .weight(2),
+        );
+    }
+    for style in [
+        TabStyleKind::Compact,
+        TabStyleKind::Underline,
+        TabStyleKind::Folders,
+    ] {
+        for thickness in [0, 2, 5, 8, 99] {
+            out.push(Choice::exact(DecoAction::ProbeCompactAndActiveBg {
+                style,
+                compact_thickness: thickness,
+            }));
+        }
+    }
+    for kind in [
+        RadiusKind::Normal,
+        RadiusKind::Large,
+        RadiusKind::Negative,
+        RadiusKind::AboveMax,
+        RadiusKind::Nan,
+        RadiusKind::PosInf,
+        RadiusKind::NegInf,
+    ] {
+        out.push(Choice::exact(DecoAction::ProbeTokensAndRetiredPacks(kind)));
     }
     out
 }

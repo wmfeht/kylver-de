@@ -7,10 +7,10 @@ use anyhow::{Context, Result, bail};
 use kylver_core::ChromeMode;
 use kylver_protocol::ipc::CompositorSnapshot;
 use kylver_services::{
-    BluetoothSnapshot, CaptureServiceSnapshot, ClipboardEntry, ClockSnapshot,
-    DisplayBrightnessInfo, Fcitx5Snapshot, IdleSnapshot, MediaSnapshot, MonitorSnapshot,
-    NetworkSnapshot, NotificationSnapshot, PipeWireSnapshot, PolkitSnapshot, PortalPickerSnapshot,
-    PowerSnapshot, ServiceHub, ServiceSlice, ShellConfig, TraySnapshot,
+    BluetoothSnapshot, CaptureServiceSnapshot, ClipboardEntry, ClockSnapshot, Fcitx5Snapshot,
+    IdleSnapshot, MediaSnapshot, MonitorSnapshot, NetworkSnapshot, NotificationSnapshot,
+    PipeWireSnapshot, PolkitSnapshot, PortalPickerSnapshot, PowerSnapshot, ServiceHub,
+    ServiceSlice, ShellConfig, TraySnapshot,
 };
 use kylver_shell_harness::fixtures::FixtureProfile;
 use kylver_tokens::{SemanticTokens, ThemeTone};
@@ -18,6 +18,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::str::FromStr;
+
+const MAX_OVERLAY_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_MERGE_DEPTH: usize = 32;
 
 const VALID_SLICE_KEYS: &[&str] = &[
     "brightness_by_connector",
@@ -130,11 +133,19 @@ impl PreviewOverlay {
 }
 
 pub fn deep_merge_json(base: &mut Value, patch: &Value) {
+    deep_merge_json_depth(base, patch, 0);
+}
+
+fn deep_merge_json_depth(base: &mut Value, patch: &Value, depth: usize) {
+    if depth >= MAX_MERGE_DEPTH {
+        *base = patch.clone();
+        return;
+    }
     match (base, patch) {
         (Value::Object(base_map), Value::Object(patch_map)) => {
             for (key, value) in patch_map {
                 match base_map.get_mut(key) {
-                    Some(existing) => deep_merge_json(existing, value),
+                    Some(existing) => deep_merge_json_depth(existing, value, depth + 1),
                     None => {
                         base_map.insert(key.clone(), value.clone());
                     }
@@ -147,14 +158,38 @@ pub fn deep_merge_json(base: &mut Value, patch: &Value) {
     }
 }
 
+fn validate_json_depth(value: &Value, depth: usize) -> Result<()> {
+    if depth > MAX_MERGE_DEPTH {
+        bail!("overlay nesting depth exceeds maximum of {MAX_MERGE_DEPTH}");
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                validate_json_depth(item, depth + 1)?;
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values() {
+                validate_json_depth(v, depth + 1)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
 #[must_use]
 pub fn auto_detect_overlay_path(plugin_dir: &Path) -> Option<PathBuf> {
     let json = plugin_dir.join("preview.json");
-    if json.is_file() {
+    if is_regular_non_symlink(&json) {
         return Some(json);
     }
     let toml = plugin_dir.join("preview.toml");
-    if toml.is_file() {
+    if is_regular_non_symlink(&toml) {
         return Some(toml);
     }
     None
@@ -165,12 +200,7 @@ pub fn load_overlay(
     explicit_path: Option<&Path>,
 ) -> Result<Option<PreviewOverlay>> {
     let target = match explicit_path {
-        Some(path) => {
-            if !path.is_file() {
-                bail!("overlay file does not exist: {}", path.display());
-            }
-            path.to_path_buf()
-        }
+        Some(path) => path.to_path_buf(),
         None => match auto_detect_overlay_path(plugin_dir) {
             Some(path) => path,
             None => return Ok(None),
@@ -181,8 +211,8 @@ pub fn load_overlay(
 }
 
 pub fn parse_overlay_file(path: &Path) -> Result<PreviewOverlay> {
-    let raw = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read overlay file {}", path.display()))?;
+    let raw = kylver_services::io_host::read_regular_file_utf8(path, MAX_OVERLAY_BYTES)
+        .map_err(|err| anyhow::anyhow!("failed to read overlay file {}: {err}", path.display()))?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -209,6 +239,7 @@ pub fn parse_overlay_file(path: &Path) -> Result<PreviewOverlay> {
 }
 
 pub fn parse_overlay_value(root: Value, source_path: Option<PathBuf>) -> Result<PreviewOverlay> {
+    validate_json_depth(&root, 0)?;
     let Value::Object(mut map) = root else {
         bail!("preview overlay root must be a JSON/TOML object");
     };
@@ -229,7 +260,10 @@ pub fn parse_overlay_value(root: Value, source_path: Option<PathBuf>) -> Result<
         None => None,
     };
 
-    if let Some(Value::Object(nested)) = map.remove("snapshot") {
+    if let Some(snapshot_val) = map.remove("snapshot") {
+        let Value::Object(nested) = snapshot_val else {
+            bail!("overlay `snapshot` must be a JSON/TOML object");
+        };
         for (k, v) in nested {
             if let Some(existing) = map.get_mut(&k) {
                 deep_merge_json(existing, &v);
@@ -395,14 +429,20 @@ pub fn apply_overlay_to_hub(hub: &ServiceHub, overlay: &PreviewOverlay) -> Resul
                 hub.update_compositor_snapshot(next);
             }
             "brightness_by_connector" => {
-                let next: BTreeMap<String, DisplayBrightnessInfo> = merge_typed(
-                    "brightness_by_connector",
-                    &snap.brightness_by_connector,
-                    patch,
-                )?;
-                for info in next.into_values() {
-                    hub.monitors().set_connector_info(info);
+                let patch_map = patch
+                    .as_object()
+                    .context("overlay `brightness_by_connector` slice must be an object")?;
+                let mut next = BTreeMap::new();
+                for (connector, entry_patch) in patch_map {
+                    let info = if let Some(existing) = snap.brightness_by_connector.get(connector) {
+                        merge_typed("brightness_by_connector", existing, entry_patch)?
+                    } else {
+                        serde_json::from_value(entry_patch.clone())
+                            .context("failed to apply overlay to `brightness_by_connector` entry")?
+                    };
+                    next.insert(connector.clone(), info);
                 }
+                hub.monitors().replace_connectors(next);
             }
             "theme" => apply_theme_overlay(hub, patch)?,
             "idle" | "notifications" | "capture" | "polkit" | "portal_picker" | "clipboard"

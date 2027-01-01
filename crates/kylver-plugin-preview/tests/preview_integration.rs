@@ -444,3 +444,420 @@ fn view_source_uses_theme_tokens_without_hardcoded_hex_colors() {
         );
     }
 }
+
+#[test]
+fn extension_preview_sandboxes_xdg_and_blocks_fs_and_network_stats() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ext_dir = tmp.path().join("sandbox-ext");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        "id = \"test.sandbox\"\nname = \"Sandbox\"\nversion = \"0.1.0\"\nentry = \"init.luau\"\nkinds = [\"bar\"]\ncapabilities = [\"ui\", \"fs\", \"network\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        "local M = {}\nfunction M.render_bar(_ctx)\n  return ui.text(\"ok\")\nend\nreturn M\n",
+    )
+    .expect("write init.luau");
+
+    let cli = CliConfig {
+        plugin_path: ext_dir,
+        embedded_fonts: true,
+        ..CliConfig::default()
+    };
+    let app = PreviewApp::from_cli(&cli).expect("init app");
+    let PreviewBackend::Extension(ext) = app.backend else {
+        panic!("expected extension backend");
+    };
+    use kylver_luau::{HostBridge, ServiceDomain};
+    let xdg = ext.bridge.xdg_paths().expect("xdg_paths");
+    assert!(xdg.home.starts_with("/nonexistent/"));
+    let secret = tmp.path().join("secret.txt");
+    std::fs::write(&secret, "private").expect("write secret");
+    let s = secret.to_string_lossy().into_owned();
+    assert!(ext.bridge.fs_read("test.sandbox", &s).is_err());
+    assert!(
+        ext.bridge
+            .fs_write_atomic("test.sandbox", &s, b"x")
+            .is_err()
+    );
+    assert!(ext.bridge.fs_exists("test.sandbox", &s).is_err());
+    assert!(
+        ext.bridge
+            .service_call(
+                "test.sandbox",
+                ServiceDomain::Network,
+                "stats",
+                json!({ "iface": "lo" })
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn overlay_non_setter_and_config_are_not_reapplied_every_poll_tick() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ext_dir = tmp.path().join("tick-ext");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        "id = \"test.tick\"\nname = \"Tick\"\nversion = \"0.1.0\"\nentry = \"init.luau\"\nkinds = [\"bar\"]\ncapabilities = [\"ui\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        "local M = {}\nfunction M.render_bar(_ctx)\n  return ui.text(\"ok\")\nend\nreturn M\n",
+    )
+    .expect("write init.luau");
+    let overlay_path = ext_dir.join("preview.json");
+    std::fs::write(
+        &overlay_path,
+        r#"{
+            "idle": { "stay_awake": true },
+            "config": { "bar": { "floating": true } },
+            "theme": { "tone": "darker" }
+        }"#,
+    )
+    .expect("write overlay");
+
+    let cli = CliConfig {
+        plugin_path: ext_dir,
+        embedded_fonts: true,
+        ..CliConfig::default()
+    };
+    let mut app = PreviewApp::from_cli(&cli).expect("init app");
+    let (stay_awake, floating) = match &app.backend {
+        PreviewBackend::Extension(ext) => {
+            let snap = ext.hub.snapshot();
+            (snap.idle.stay_awake, snap.config.bar.floating)
+        }
+        PreviewBackend::Chrome(_) => panic!("expected extension"),
+    };
+    assert!(stay_awake);
+    assert!(floating);
+    let _ = app.poll_tick(0.05);
+    if let PreviewBackend::Extension(ext) = &mut app.backend {
+        ext.hub.patch_snapshot_slices(|s| {
+            s.idle.stay_awake = false;
+            vec![kylver_services::ServiceSlice::Idle]
+        });
+        let mut cfg = ext.hub.snapshot().config;
+        cfg.bar.floating = false;
+        ext.hub.set_config(cfg);
+    }
+    let _ = app.poll_tick(0.08);
+    let rev_before = match &app.backend {
+        PreviewBackend::Extension(ext) => ext.hub.snapshot().revision,
+        PreviewBackend::Chrome(_) => panic!("expected extension"),
+    };
+
+    assert!(!app.poll_tick(0.1));
+    assert!(!app.poll_tick(0.2));
+    let (rev_after, stay_after, float_after) = match &app.backend {
+        PreviewBackend::Extension(ext) => {
+            let snap = ext.hub.snapshot();
+            (
+                snap.revision,
+                snap.idle.stay_awake,
+                snap.config.bar.floating,
+            )
+        }
+        PreviewBackend::Chrome(_) => panic!("expected extension"),
+    };
+    assert_eq!(rev_before, rev_after);
+    assert!(!stay_after);
+    assert!(!float_after);
+}
+
+#[test]
+fn initial_overlay_error_surfaces_and_reload_clears_deleted_overlay_and_renamed_id() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ext_dir = tmp.path().join("lifecycle-ext");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        "id = \"test.old\"\nname = \"Old\"\nversion = \"0.1.0\"\nentry = \"init.luau\"\nkinds = [\"bar\"]\ncapabilities = [\"ui\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        "local M = {}\nfunction M.render_bar(_ctx)\n  return ui.text(\"ok\")\nend\nreturn M\n",
+    )
+    .expect("write init.luau");
+    let overlay_path = ext_dir.join("preview.json");
+    std::fs::write(
+        &overlay_path,
+        r#"{ "theme": { "preset": "does-not-exist" }, "events": [{ "name": "Go", "topic": "x", "payload": {} }] }"#,
+    )
+    .expect("write bad overlay");
+
+    let cli = CliConfig {
+        plugin_path: ext_dir.clone(),
+        embedded_fonts: true,
+        ..CliConfig::default()
+    };
+    let mut app = PreviewApp::from_cli(&cli).expect("init app");
+    assert!(app.ui.diagnostic.is_some());
+    assert_eq!(app.ui.synthetic_events.len(), 1);
+
+    std::fs::remove_file(&overlay_path).expect("delete overlay");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        "id = \"test.new\"\nname = \"New\"\nversion = \"0.1.0\"\nentry = \"init.luau\"\nkinds = [\"bar\"]\ncapabilities = [\"ui\"]\n",
+    )
+    .expect("rename ext id");
+    app.reload_all();
+    assert!(app.overlay_path.is_none());
+    assert!(app.ui.synthetic_events.is_empty());
+    assert!(app.ui.diagnostic.is_none());
+    let PreviewBackend::Extension(ext) = app.backend else {
+        panic!("expected extension");
+    };
+    assert_eq!(ext.ext_id(), "test.new");
+    let ids: Vec<String> = ext
+        .extensions
+        .lock()
+        .expect("lock")
+        .list_extensions()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(ids, vec!["test.new".to_owned()]);
+}
+
+#[test]
+fn overlay_guards_depth_non_object_snapshot_symlinks_and_connector_replacement() {
+    let mut deep = json!(1);
+    for _ in 0..40 {
+        deep = json!({ "a": deep });
+    }
+    assert!(parse_overlay_value(deep, None).is_err());
+    assert!(parse_overlay_value(json!({ "snapshot": "bad" }), None).is_err());
+
+    let tmp = TempDir::new().expect("tempdir");
+    let real = tmp.path().join("real.json");
+    std::fs::write(&real, "{}").expect("write real");
+    let link = tmp.path().join("preview.json");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink");
+    assert!(auto_detect_overlay_path(tmp.path()).is_none());
+    assert!(parse_overlay_file(&link).is_err());
+
+    let hub = ServiceHub::offline();
+    hub.monitors()
+        .set_connector_info(kylver_services::DisplayBrightnessInfo::unavailable(
+            "HDMI-1",
+        ));
+    let ov = parse_overlay_value(
+        json!({
+            "brightness_by_connector": {
+                "DP-2": {
+                    "connector": "",
+                    "available": true,
+                    "percent": 55,
+                    "backend": { "kind": "unavailable" }
+                }
+            }
+        }),
+        None,
+    )
+    .expect("parse connector overlay");
+    let _ = apply_overlay_to_hub(&hub, &ov).expect("apply overlay");
+    let map = hub.snapshot().brightness_by_connector;
+    assert!(!map.contains_key("HDMI-1"));
+    assert!(map.contains_key("DP-2"));
+}
+
+#[test]
+fn cli_rejects_conflicting_panel_modal_oversized_size_and_accepts_separator() {
+    assert!(
+        parse_cli(vec![
+            "plugin".to_owned(),
+            "--open-panel".to_owned(),
+            "--open-modal".to_owned(),
+        ])
+        .is_err()
+    );
+    assert!(
+        parse_cli(vec![
+            "plugin".to_owned(),
+            "--size".to_owned(),
+            "99999x800".to_owned(),
+        ])
+        .is_err()
+    );
+    let parsed = parse_cli(vec!["--".to_owned(), "-weird-dir".to_owned()])
+        .expect("parse with --")
+        .expect("config");
+    assert_eq!(parsed.plugin_path, PathBuf::from("-weird-dir"));
+}
+
+#[test]
+fn script_rejects_nan_wait_and_propagates_unknown_action() {
+    let tmp = TempDir::new().expect("tempdir");
+    let nan_script = tmp.path().join("nan.json");
+    std::fs::write(&nan_script, r#"[{ "op": "wait", "secs": -1.0 }]"#).expect("write");
+    let nan_cli = CliConfig {
+        plugin_path: bundled_decoration("left"),
+        embedded_fonts: true,
+        headless: kylver_plugin_preview::cli::HeadlessOptions {
+            script: Some(nan_script),
+            ..Default::default()
+        },
+        ..CliConfig::default()
+    };
+    assert!(run_headless(&nan_cli).is_err());
+
+    let bad_action = tmp.path().join("bad.json");
+    std::fs::write(&bad_action, r#"[{ "op": "action", "name": "no_such_op" }]"#).expect("write");
+    let bad_cli = CliConfig {
+        plugin_path: bundled_decoration("left"),
+        embedded_fonts: true,
+        headless: kylver_plugin_preview::cli::HeadlessOptions {
+            script: Some(bad_action),
+            ..Default::default()
+        },
+        ..CliConfig::default()
+    };
+    assert!(run_headless(&bad_cli).is_err());
+}
+
+#[test]
+fn watcher_retains_debounced_paths_and_updates_extra_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("ext");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let entry = dir.join("init.luau");
+    std::fs::write(&entry, "return {}").expect("write entry");
+    let extra_dir = tmp.path().join("extra");
+    std::fs::create_dir_all(&extra_dir).expect("mkdir extra");
+    let extra = extra_dir.join("data.json");
+    std::fs::write(&extra, "{}").expect("write extra");
+
+    let mut watcher = PreviewWatcher::new(&dir, vec![extra.clone()]).expect("watcher");
+    std::thread::sleep(Duration::from_millis(120));
+    std::fs::write(&entry, "return { a = 1 }").expect("touch entry");
+    assert!(matches!(watcher.poll(), Some(WatchEvent::Reload(_))));
+
+    std::fs::write(&extra, "{\"a\":1}").expect("touch extra immediately");
+    assert!(watcher.poll().is_none());
+    std::thread::sleep(Duration::from_millis(120));
+    match watcher.poll() {
+        Some(WatchEvent::Reload(paths)) => assert!(paths.contains(&extra)),
+        other => panic!("expected retained reload including extra, got {other:?}"),
+    }
+
+    watcher.update_extra_file(&dir, Some(extra.clone()));
+    std::thread::sleep(Duration::from_millis(120));
+    std::fs::write(&extra, "{\"a\":2}").expect("touch extra after update");
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(matches!(watcher.poll(), Some(WatchEvent::Reload(_))));
+}
+
+#[test]
+fn chrome_hover_client_area_preserves_toolbar_state_and_default_active_tab_focused() {
+    let tmp = TempDir::new().expect("tempdir");
+    let deco_dir = tmp.path().join("deco");
+    std::fs::create_dir_all(&deco_dir).expect("mkdir");
+    std::fs::write(
+        deco_dir.join("manifest.toml"),
+        "id = \"test.deco\"\nname = \"Deco\"\nversion = \"0.1.0\"\nkind = \"decoration\"\nentry = \"decoration.luau\"\n",
+    )
+    .expect("write manifest");
+    std::fs::write(deco_dir.join("decoration.luau"), "return { rules = {} }").expect("write");
+    let ov = parse_overlay_value(
+        json!({ "chrome": { "chrome_mode": "tab_strip", "tabs": [{ "title": "One" }] } }),
+        None,
+    )
+    .expect("overlay");
+    let host = kylver_plugin_preview::chrome::ChromePreviewHost::new(deco_dir, ov.chrome);
+    let mut ui = PreviewUiState::new(
+        DetectedKind::ChromeDecoration,
+        "test.deco".to_owned(),
+        "Deco".to_owned(),
+    );
+    ui.chrome_mode = ChromeMode::TabStrip;
+    ui.chrome_state = PreviewChromeState::HoverClose;
+    ui.pointer_hit_zone = Some(kylver_ssd::SsdHitZone::ClientArea);
+    let tokens = kylver_tokens::SemanticTokens::dark_default();
+    let snap = host.build_snapshot(&ui, &tokens, (1280.0, 720.0));
+    assert_eq!(
+        snap.spec.hovered_zone,
+        Some(kylver_ssd::SsdHitZone::ButtonClose)
+    );
+    assert!(snap.spec.tabs[0].active);
+    assert!(snap.spec.tabs[0].focused);
+}
+
+#[test]
+fn overlay_parse_errors_survive_poll_tick_and_override_stale_semantic_errors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let ext_dir = tmp.path().join("parse-err-ext");
+    std::fs::create_dir_all(&ext_dir).expect("mkdir");
+    std::fs::write(
+        ext_dir.join("manifest.toml"),
+        "id = \"test.parse\"\nname = \"Parse\"\nversion = \"0.1.0\"\nentry = \"init.luau\"\nkinds = [\"bar\"]\ncapabilities = [\"ui\"]\n",
+    )
+    .expect("write manifest");
+    std::fs::write(
+        ext_dir.join("init.luau"),
+        "local M = {}\nfunction M.render_bar(_ctx)\n  return ui.text(\"ok\")\nend\nreturn M\n",
+    )
+    .expect("write init.luau");
+
+    let overlay_path = ext_dir.join("preview.json");
+    std::fs::write(&overlay_path, "{broken").expect("write malformed overlay");
+
+    let cli = CliConfig {
+        plugin_path: ext_dir.clone(),
+        embedded_fonts: true,
+        ..CliConfig::default()
+    };
+    let mut app = PreviewApp::from_cli(&cli).expect("init app with malformed auto overlay");
+    let startup_diag = app
+        .ui
+        .diagnostic
+        .clone()
+        .expect("startup overlay parse error expected");
+    assert_eq!(startup_diag.kind, "Overlay error");
+
+    let _ = app.poll_tick(0.05);
+    let _ = app.poll_tick(0.10);
+    assert_eq!(app.ui.diagnostic.as_ref(), Some(&startup_diag));
+
+    std::fs::write(&overlay_path, "{}").expect("fix overlay");
+    app.reload_all();
+    let _ = app.poll_tick(0.15);
+    assert!(app.ui.diagnostic.is_none());
+
+    std::fs::write(
+        &overlay_path,
+        r#"{ "theme": { "preset": "does-not-exist" } }"#,
+    )
+    .expect("write semantic overlay error");
+    let mut semantic_app = PreviewApp::from_cli(&cli).expect("init app with semantic error");
+    let semantic_diag = semantic_app
+        .ui
+        .diagnostic
+        .clone()
+        .expect("semantic overlay error expected");
+    assert!(semantic_diag.message.contains("does-not-exist"));
+
+    std::fs::write(&overlay_path, "{broken").expect("break overlay syntax");
+    semantic_app.reload_all();
+    let reload_diag = semantic_app
+        .ui
+        .diagnostic
+        .clone()
+        .expect("reload parse error expected");
+    assert_eq!(reload_diag.kind, "Overlay error");
+    assert!(reload_diag.stale);
+    assert!(!reload_diag.message.contains("does-not-exist"));
+
+    let _ = semantic_app.poll_tick(0.05);
+    assert_eq!(semantic_app.ui.diagnostic.as_ref(), Some(&reload_diag));
+
+    std::fs::write(&overlay_path, "{}").expect("fix overlay again");
+    semantic_app.reload_all();
+    assert!(semantic_app.ui.diagnostic.is_none());
+}

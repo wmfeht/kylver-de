@@ -712,7 +712,27 @@ pub fn route_ssd_button_press_with_policy(
     is_left_button: bool,
     policy: SsdNegotiationPolicy,
 ) -> SsdPointerOutcome {
-    let Some((window_id, zone)) = hit_test_windows_ssd_with_policy(state, point_x, point_y, policy)
+    route_ssd_button_press_with_policy_and_hover(
+        state,
+        point_x,
+        point_y,
+        is_left_button,
+        policy,
+        (None, None),
+    )
+}
+
+#[must_use]
+pub fn route_ssd_button_press_with_policy_and_hover(
+    state: &KylverState,
+    point_x: f32,
+    point_y: f32,
+    is_left_button: bool,
+    policy: SsdNegotiationPolicy,
+    hover: (Option<WindowId>, Option<SsdHitZone>),
+) -> SsdPointerOutcome {
+    let Some((window_id, zone)) =
+        hit_test_windows_ssd_with_policy_and_hover(state, point_x, point_y, policy, hover)
     else {
         return SsdPointerOutcome::Miss;
     };
@@ -933,8 +953,8 @@ fn try_fast_client_area_window(
     let (local_x, local_y) =
         inverse_transform_point_with_y_offset(pose, offset_y, point_x, point_y)?;
 
-    let metrics = ssd_metrics_for_state(state);
     let geom = resolve_window_hit_geometry(state, win, pose, policy);
+    let metrics = ssd_metrics_for_window(state, win, geom.chrome_mode);
     if !is_local_point_in_client_area(&geom, &metrics, local_x, local_y) {
         return None;
     }
@@ -2962,6 +2982,128 @@ mod tests {
         assert_eq!(
             hit_test_windows_ssd(&state, rect.x + rect.width * 0.5, rect.y + 12.0),
             Some((win_id, SsdHitZone::ClientArea))
+        );
+    }
+
+    #[test]
+    fn hover_only_tab_close_routes_close_when_hovered_and_select_when_not() {
+        let (_display, mut state, mut scroll) = create_scroll_test_state(Size::new(1280, 720));
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pack_dir = tmp.path().join("hover-close");
+        std::fs::create_dir_all(&pack_dir).expect("mkdir");
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            "id = \"test.hover-close\"\nname = \"Hover Close\"\nversion = \"0.1.0\"\nkind = \"decoration\"\nentry = \"decoration.luau\"\n",
+        )
+        .expect("write manifest");
+        std::fs::write(
+            pack_dir.join("decoration.luau"),
+            r#"return { base = { tab_strip = { height = 30, style = "compact", close_visibility = "hover", close_size = 24, padding_x = 6, padding_y = 2, gap = 2 } } }"#,
+        )
+        .expect("write decoration");
+        state.decoration_registry = kylver_luau::DecorationPluginRegistry::discover(
+            vec![tmp.path().to_path_buf()],
+            Some("test.hover-close"),
+        );
+
+        let win_a = add_titled_window_scroll(&mut state, &mut scroll, "org.test.alpha", "Alpha");
+        let _win_b = add_titled_window_scroll(&mut state, &mut scroll, "org.test.beta", "Beta");
+        dispatch_with_scroll(&mut state, &mut scroll, Action::FocusWindow { id: win_a });
+        run_scroll_cmd(&mut state, &mut scroll, "consume_window_into_column");
+        run_scroll_cmd(&mut state, &mut scroll, "toggle_column_tabbed_display");
+        settle_reconciler(&mut state);
+
+        let policy = SsdNegotiationPolicy::default();
+        let spec =
+            build_ssd_window_spec_with_policy(&state, win_a, None, policy).expect("tab strip spec");
+        assert_eq!(spec.chrome_mode, ChromeMode::TabStrip);
+        let theme = state.theme_store.snapshot();
+        let metrics =
+            SsdMetrics::from_tokens_and_chrome(&theme.tokens, &spec.chrome).without_border();
+        let hovered_slots = kylver_ssd::compute_tab_strip_layout_for_state(
+            spec.pose.rect.width,
+            spec.state,
+            TabStripHitState {
+                tab_count: spec.tabs.len().max(1),
+                active_index: spec.tabs.iter().position(|t| t.active),
+                hovered_tab: Some(0),
+            },
+            &metrics,
+        );
+        let close_rect = hovered_slots[0]
+            .close_button
+            .expect("close button when hovered");
+        let px = spec.pose.rect.x + close_rect.x + close_rect.width * 0.5;
+        let py = spec.pose.rect.y + close_rect.y + close_rect.height * 0.5;
+
+        let without_hover = route_ssd_button_press_with_policy(&state, px, py, true, policy);
+        assert!(
+            matches!(
+                without_hover,
+                SsdPointerOutcome::HandledAction {
+                    zone: SsdHitZone::TabSelect(0),
+                    close_window: false,
+                    ..
+                }
+            ),
+            "expected TabSelect(0) without hover, got {without_hover:?}"
+        );
+
+        let with_hover = route_ssd_button_press_with_policy_and_hover(
+            &state,
+            px,
+            py,
+            true,
+            policy,
+            (Some(win_a), Some(SsdHitZone::TabSelect(0))),
+        );
+        assert!(
+            matches!(
+                with_hover,
+                SsdPointerOutcome::HandledAction {
+                    zone: SsdHitZone::TabClose(0),
+                    close_window: true,
+                    ..
+                }
+            ),
+            "expected TabClose(0) with hover, got {with_hover:?}"
+        );
+    }
+
+    #[test]
+    fn fast_client_area_respects_active_chrome_recipe_height() {
+        let (_display, mut state) = create_test_state(Size::new(1280, 720));
+        enable_floating_layout(&mut state);
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let pack_dir = tmp.path().join("tall-bar");
+        std::fs::create_dir_all(&pack_dir).expect("mkdir");
+        std::fs::write(
+            pack_dir.join("manifest.toml"),
+            "id = \"test.tall-bar\"\nname = \"Tall Bar\"\nversion = \"0.1.0\"\nkind = \"decoration\"\nentry = \"decoration.luau\"\n",
+        )
+        .expect("write manifest");
+        std::fs::write(
+            pack_dir.join("decoration.luau"),
+            "return { base = { titlebar = { height = 56 } } }",
+        )
+        .expect("write decoration");
+        state.decoration_registry = kylver_luau::DecorationPluginRegistry::discover(
+            vec![tmp.path().to_path_buf()],
+            Some("test.tall-bar"),
+        );
+
+        let win_id = add_floating_window(&mut state, Rect::new(100.0, 80.0, 500.0, 360.0));
+        let pose = state.visual_pose(win_id).expect("pose");
+        let policy = SsdNegotiationPolicy::default();
+        let px = pose.rect.x + pose.rect.width * 0.5;
+        let py = pose.rect.y + 48.0;
+        assert_eq!(
+            try_fast_client_area_window(&state, win_id, (px, py), policy),
+            None
+        );
+        assert_eq!(
+            hit_test_windows_ssd_with_policy(&state, px, py, policy),
+            Some((win_id, SsdHitZone::TitlebarDrag))
         );
     }
 }

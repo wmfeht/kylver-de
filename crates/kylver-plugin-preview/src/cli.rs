@@ -15,6 +15,7 @@ use crate::state::PreviewChromeState;
 
 pub const DEFAULT_PREVIEW_WIDTH: f32 = 1280.0;
 pub const DEFAULT_PREVIEW_HEIGHT: f32 = 800.0;
+const MAX_VIEWPORT_DIMENSION: f32 = 8192.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct HeadlessOptions {
@@ -208,6 +209,18 @@ pub fn parse_cli(raw_args: Vec<String>) -> Result<Option<CliConfig>> {
             "--script" => cfg.headless.script = Some(PathBuf::from(next_val()?)),
             "--crop" => cfg.headless.crop = Some(next_val()?),
             "--settle" => cfg.headless.settle = true,
+            "--" => {
+                if let Some(path_arg) = args.next() {
+                    if positional_path.is_some() {
+                        bail!("unexpected extra positional argument `{path_arg}`");
+                    }
+                    positional_path = Some(PathBuf::from(path_arg));
+                }
+                if let Some(extra) = args.next() {
+                    bail!("unexpected extra positional argument `{extra}`");
+                }
+                break;
+            }
             other if other.starts_with('-') => {
                 bail!("unknown flag `{other}` (pass --help for usage)");
             }
@@ -220,6 +233,9 @@ pub fn parse_cli(raw_args: Vec<String>) -> Result<Option<CliConfig>> {
         }
     }
 
+    if cfg.open_panel && cfg.open_modal {
+        bail!("--open-panel and --open-modal are mutually exclusive");
+    }
     let Some(plugin_path) = positional_path else {
         bail!(
             "missing <PLUGIN_DIR> argument (usage: kylver-plugin-preview <PLUGIN_DIR> [OPTIONS])"
@@ -258,6 +274,9 @@ fn parse_dimensions(raw: &str) -> Result<(f32, f32)> {
     };
     let w = parse_positive_float("--size width", w_str)?;
     let h = parse_positive_float("--size height", h_str)?;
+    if w > MAX_VIEWPORT_DIMENSION || h > MAX_VIEWPORT_DIMENSION {
+        bail!("--size dimensions must not exceed {MAX_VIEWPORT_DIMENSION:.0}px, got `{raw}`");
+    }
     Ok((w, h))
 }
 

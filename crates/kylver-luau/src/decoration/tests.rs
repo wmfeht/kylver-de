@@ -221,3 +221,24 @@ fn unknown_enum_values_and_corrupt_reload_preserve_last_known_good() {
         ButtonStyle::Dots
     );
 }
+
+#[test]
+fn root_fields_apply_alongside_base_table() {
+    let tmp = TempDir::new().expect("tempdir");
+    let script = r#"
+return {
+	base = {
+		titlebar = { height = 36, button_style = "dots" },
+	},
+	titlebar = { padding_x = 12 },
+	tab_strip = { style = "compact" },
+}
+"#;
+    let dir = write_pack(tmp.path(), "hybrid", "user.hybrid", script);
+    let plugin = LuauDecorationPlugin::load_dir(&dir).expect("load hybrid pack");
+    let spec = plugin.resolve(&WindowDecorationContext::default());
+    assert_eq!(spec.titlebar.height, Some(36.0));
+    assert_eq!(spec.titlebar.button_style, ButtonStyle::Dots);
+    assert_eq!(spec.titlebar.padding_x, Some(12.0));
+    assert_eq!(spec.tab_strip.style, TabStyle::Compact);
+}

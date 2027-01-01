@@ -45,7 +45,7 @@ use super::{
 use crate::{
     dpms::{InputWakeKind, classify_evdev_key_wake},
     input_config::DeviceRegistry,
-    ssd_input::{SsdPointerOutcome, route_ssd_button_press_with_policy},
+    ssd_input::{SsdPointerOutcome, route_ssd_button_press_with_policy_and_hover},
     state::InputDeviceContext,
 };
 
@@ -586,12 +586,13 @@ fn try_handle_ssd_pointer_button(
         action,
         close_window,
         ..
-    } = route_ssd_button_press_with_policy(
+    } = route_ssd_button_press_with_policy_and_hover(
         &rt.state,
         px,
         py,
         button == BTN_LEFT,
         rt.scene.ssd_negotiation(),
+        rt.scene.ssd_hover.hovered(),
     )
     else {
         return false;

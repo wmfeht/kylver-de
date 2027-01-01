@@ -55,7 +55,7 @@ The 22-crate Cargo workspace builds the desktop, the development tools (`kylver-
 | `crates/kylver-recorder` | `kylver-recorder` | `kylver-protocol`, `kylver-tokens` |
 | `crates/kylver-settings` | `kylver-settings` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-tokens` |
 | `crates/kylver-plugin-preview` | `kylver-plugin-preview` | `kylver-core`, `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-shell-harness`, `kylver-shell-ui`, `kylver-ssd`, `kylver-tokens` |
-| `crates/kylver-shell-harness` | `kylver-shell-harness` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-tokens` (dev-only headless harness) |
+| `crates/kylver-shell-harness` | `kylver-shell-harness` | `kylver-kit`, `kylver-luau`, `kylver-protocol` (`client`), `kylver-services`, `kylver-shell-core`, `kylver-shell-ui`, `kylver-tokens` (headless fixture harness shared by tests and `kylver-plugin-preview`) |
 | `crates/kylver-broker` | `kylver-broker` | `kylver-protocol` (`default-features = false`) |
 | `crates/kylver-dev-driver` | `kylver-dev-driver` | `kylver-core`, `kylver-luau`, `kylver-protocol`, `kylver-services`, `kylver-settings`, `kylver-shell-core`, `kylver-shell-harness`, `kylver-shell-ui` (dev only) |
 | `crates/kylverctl` | `kylverctl` | `kylver-protocol` (`default-features = false`), `kylver-tokens` |

@@ -7,22 +7,26 @@ use kylver_kit::panel_ui::scale_text_style;
 use kylver_kit::{IconName, KylverLook, icon_el};
 use kylver_services::BarBackgroundMode;
 use kylver_shell_core::{
-    BarEdge, ComponentHost, KeyboardMode, PanelRole, ShellComponent, ShellDispatcher,
-    SurfaceContext, SurfaceLayer, SurfacePlacement, SurfaceSpec, parse_bar_edge,
+    ComponentHost, KeyboardMode, PanelRole, ShellComponent, ShellDispatcher, SurfaceContext,
+    SurfaceLayer, SurfacePlacement, SurfaceSpec, parse_bar_edge,
 };
 use kylver_ssd::{SsdHitZone, build_ssd_preview_el};
 use rune::{Color, Cx, El, KeyEvent, TextStyle, Tx, col, el, row, spacer, text};
 use serde_json::{Value, json};
 
-use crate::chrome::ChromePreviewSnapshot;
+use crate::chrome::{ChromePreviewSnapshot, effective_hovered_zone};
 use crate::detect::DetectedKind;
 use crate::extension::ExtensionPreviewHost;
 use crate::host::{PreviewApp, PreviewBackend};
-use crate::state::{DiagnosticReport, PREVIEW_BAR_SCALES, PREVIEW_SCALES, PreviewAction};
+use crate::state::{DiagnosticReport, PreviewAction};
 
 const CONTROL_HEIGHT_PX: f32 = 28.0;
 const CONTROL_PAD_X: f32 = 8.0;
 const DIVIDER_HEIGHT_PX: f32 = 16.0;
+const DIAGNOSTICS_MAX_HEIGHT_PX: f32 = 120.0;
+const DIAGNOSTICS_MAX_MESSAGE_CHARS: usize = 240;
+const DIAGNOSTICS_MAX_DETAIL_CHARS: usize = 480;
+const DIAGNOSTICS_MAX_DETAIL_LINES: usize = 6;
 
 pub struct PreviewShellComponent {
     pub app: PreviewApp,
@@ -116,7 +120,7 @@ impl ShellComponent for PreviewShellComponent {
             .key("preview-stage")
             .w_full()
             .grow(1.0)
-            .min_h(0.0)
+            .min_h(120.0)
             .fill(look.bg_base)
             .clip_rounded(0.0)
             .child(match &self.app.backend {
@@ -172,7 +176,39 @@ impl ShellComponent for PreviewShellComponent {
             "reload" => {
                 self.app.reload_all();
                 self.refresh_telemetry();
-                Ok(json!({ "reloaded": true, "count": self.app.ui.reload_count }))
+                Ok(json!({
+                    "reloaded": true,
+                    "count": self.app.ui.reload_count,
+                    "overlay_path": self.app.overlay_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                }))
+            }
+            "layout_bounds" => {
+                let mock_rect = if args.len() >= 4 {
+                    match (
+                        args[0].parse::<f32>(),
+                        args[1].parse::<f32>(),
+                        args[2].parse::<f32>(),
+                        args[3].parse::<f32>(),
+                    ) {
+                        (Ok(x), Ok(y), Ok(w), Ok(h)) if w > 0.0 && h > 0.0 => {
+                            Some(kylver_core::Rect::new(x, y, w, h))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let toolbar_h = args
+                    .get(4)
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                let banner_h = args
+                    .get(5)
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                self.app
+                    .update_layout_bounds(mock_rect, toolbar_h, banner_h);
+                Ok(json!({ "ok": true }))
             }
             "viewport" => {
                 let w = args
@@ -201,6 +237,13 @@ impl ShellComponent for PreviewShellComponent {
                     .and_then(|s| s.parse::<f32>().ok())
                     .unwrap_or(0.0);
                 let changed = self.app.on_pointer_move(x, y);
+                if changed {
+                    self.refresh_telemetry();
+                }
+                Ok(json!({ "changed": changed }))
+            }
+            "pointer_leave" => {
+                let changed = self.app.on_pointer_leave();
                 if changed {
                     self.refresh_telemetry();
                 }
@@ -442,11 +485,7 @@ fn chrome_metrics_strip(
     eval_us: u64,
     look: &KylverLook,
 ) -> El {
-    let hover = app
-        .ui
-        .pointer_hit_zone
-        .or_else(|| app.ui.chrome_state.hovered_zone())
-        .map_or_else(|| "none".to_owned(), format_hit_zone);
+    let hover = effective_hovered_zone(&app.ui).map_or_else(|| "none".to_owned(), format_hit_zone);
 
     let items = [
         ("State", app.ui.chrome_state.label().to_owned()),
@@ -501,7 +540,25 @@ fn chrome_metrics_strip(
     strip
 }
 
+fn truncate_diagnostic_text(raw: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut lines: Vec<&str> = raw.lines().take(max_lines).collect();
+    let line_truncated = raw.lines().count() > max_lines;
+    let joined = lines.join("\n");
+    lines.clear();
+    let char_truncated = joined.chars().count() > max_chars;
+    let mut out = if char_truncated {
+        joined.chars().take(max_chars).collect::<String>()
+    } else {
+        joined
+    };
+    if line_truncated || char_truncated {
+        out.push('…');
+    }
+    out
+}
+
 fn diagnostics_banner(diag: &DiagnosticReport, look: &KylverLook) -> El {
+    let summary = truncate_diagnostic_text(&diag.message, 2, DIAGNOSTICS_MAX_MESSAGE_CHARS);
     let mut details = col().grow(1.0).min_w(0.0).gap(look.space.xxs).child(
         row()
             .gap(look.space.xs)
@@ -513,15 +570,20 @@ fn diagnostics_banner(diag: &DiagnosticReport, look: &KylverLook) -> El {
                     .color(look.text_strong),
             )
             .child(
-                text(&diag.message)
+                text(summary)
                     .font(mono_font(look, 12.0))
                     .color(look.text_strong)
                     .wrap(),
             ),
     );
     if let Some(ref extra) = diag.detail {
+        let bounded = truncate_diagnostic_text(
+            extra,
+            DIAGNOSTICS_MAX_DETAIL_LINES,
+            DIAGNOSTICS_MAX_DETAIL_CHARS,
+        );
         details = details.child(
-            text(extra)
+            text(bounded)
                 .font(mono_font(look, 11.0))
                 .color(look.text_base)
                 .wrap(),
@@ -531,6 +593,8 @@ fn diagnostics_banner(diag: &DiagnosticReport, look: &KylverLook) -> El {
     row()
         .key("preview-diagnostics-banner")
         .w_full()
+        .max_h(DIAGNOSTICS_MAX_HEIGHT_PX)
+        .clip_rounded(0.0)
         .px(look.space.md)
         .py(look.space.sm)
         .gap(look.space.sm)
@@ -798,25 +862,25 @@ fn toolbar_btn(
     };
     let weight = if active { 600.0 } else { 500.0 };
 
-    let mut inner = row()
+    let mut btn = row()
+        .key(key.into())
+        .role("button")
+        .label(label)
+        .focusable(true)
         .h(CONTROL_HEIGHT_PX)
         .px(CONTROL_PAD_X)
         .gap(look.space.xs)
         .items_center()
         .radius(look.kit.radius.md)
         .fill(bg)
-        .border(1.0, border);
-    if let Some(name) = icon {
-        inner = inner.child(icon_el(name, 13.0, fg));
-    }
-    inner = inner.child(text(label).font(label_font(look, 12.0, weight)).color(fg));
-
-    el().key(key.into())
         .hover_fill(look.kit.c.hover)
-        .radius(look.kit.radius.md)
+        .border(1.0, border)
         .focus_ring(2.0, 1.0, look.border_accent)
-        .on_press(on_press)
-        .child(inner)
+        .on_press(on_press);
+    if let Some(name) = icon {
+        btn = btn.child(icon_el(name, 13.0, fg));
+    }
+    btn.child(text(label).font(label_font(look, 12.0, weight)).color(fg))
 }
 
 fn label_font(look: &KylverLook, size: f32, weight: f32) -> TextStyle {
@@ -897,9 +961,46 @@ fn parse_named_action(name: &str, param: Option<&str>) -> Result<PreviewAction, 
         "cycle_tabs" => Ok(PreviewAction::CycleTabCount),
         "toggle_hit_overlay" => Ok(PreviewAction::ToggleHitOverlay),
         "reload" => Ok(PreviewAction::ReloadRequested),
-        _ => {
-            let _ = (PREVIEW_SCALES, PREVIEW_BAR_SCALES, BarEdge::Top);
-            Err(format!("unknown preview action `{name}`"))
-        }
+        _ => Err(format!("unknown preview action `{name}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_text_is_bounded_by_lines_and_chars() {
+        let long_msg = "x".repeat(400);
+        let truncated_msg = truncate_diagnostic_text(&long_msg, 2, DIAGNOSTICS_MAX_MESSAGE_CHARS);
+        assert!(truncated_msg.ends_with('…'));
+        assert!(truncated_msg.chars().count() <= DIAGNOSTICS_MAX_MESSAGE_CHARS + 1);
+
+        let many_lines = (0..20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let truncated_detail = truncate_diagnostic_text(
+            &many_lines,
+            DIAGNOSTICS_MAX_DETAIL_LINES,
+            DIAGNOSTICS_MAX_DETAIL_CHARS,
+        );
+        assert!(truncated_detail.ends_with('…'));
+        assert_eq!(
+            truncated_detail.lines().count(),
+            DIAGNOSTICS_MAX_DETAIL_LINES
+        );
+    }
+
+    #[test]
+    fn diagnostics_text_does_not_truncate_trailing_newlines() {
+        assert_eq!(
+            truncate_diagnostic_text("single line\n", 2, DIAGNOSTICS_MAX_MESSAGE_CHARS),
+            "single line"
+        );
+        assert_eq!(
+            truncate_diagnostic_text("first\r\nsecond\r\n", 2, DIAGNOSTICS_MAX_MESSAGE_CHARS),
+            "first\nsecond"
+        );
     }
 }

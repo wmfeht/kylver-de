@@ -102,6 +102,11 @@ fn expand_tilde(raw: &str, home: &str) -> PathBuf {
 
 impl RealHostBridge {
     pub(super) fn read_file(&self, path: &str) -> HostResult<Vec<u8>> {
+        if self.offline_io_sandbox {
+            return Err(HostError::Unsupported(
+                "fs.read disabled in offline sandbox".to_owned(),
+            ));
+        }
         let target = self.validate_fs_path(path)?;
         self.try_block_on_timeout(
             FAST_BRIDGE_OP_TIMEOUT,
@@ -112,6 +117,11 @@ impl RealHostBridge {
     }
 
     pub(super) fn write_file(&self, path: &str, data: &[u8]) -> HostResult<()> {
+        if self.offline_io_sandbox {
+            return Err(HostError::Unsupported(
+                "fs.write_atomic disabled in offline sandbox".to_owned(),
+            ));
+        }
         if data.len() > MAX_FS_WRITE_BYTES {
             return Err(HostError::InvalidArgument(format!(
                 "write payload exceeds {MAX_FS_WRITE_BYTES} byte limit"

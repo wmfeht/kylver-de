@@ -7,12 +7,11 @@ use kylver_core::{
     ChromeMode, ChromeSpec, CompiledChromeSet, Rect, TabEntrySpec, TabPosition, TabStripSpec,
     WindowDecorationContext, WindowId, WindowPose,
 };
-use kylver_kit::KylverLook;
 use kylver_luau::LuauDecorationPlugin;
 use kylver_ssd::{
-    ResolvedDecoration, SsdHitZone, SsdMetrics, SsdTabItem, SsdWindowSpec, SsdWindowState,
-    TabSlotLayout, TabStripHitState, ThemeRef, TitlebarLayout, compute_tab_strip_layout_for_state,
-    compute_titlebar_layout, hit_test_window_local, resolve_preview_decoration,
+    SsdHitZone, SsdMetrics, SsdTabItem, SsdWindowSpec, SsdWindowState, TabSlotLayout,
+    TabStripHitState, TitlebarLayout, compute_tab_strip_layout_for_state, compute_titlebar_layout,
+    hit_test_window_local,
 };
 use kylver_tokens::SemanticTokens;
 use serde_json::{Value, json};
@@ -36,7 +35,6 @@ const SAMPLE_TABS: [(&str, &str); 6] = [
 pub struct ChromePreviewSnapshot {
     pub spec: SsdWindowSpec,
     pub metrics: SsdMetrics,
-    pub resolved: ResolvedDecoration,
     pub titlebar_layout: TitlebarLayout,
     pub tab_slots: Vec<TabSlotLayout>,
     pub mock_origin: (f32, f32),
@@ -50,8 +48,7 @@ pub struct ChromePreviewHost {
     reloads: u64,
     last_eval_us: u64,
     diagnostic: Option<DiagnosticReport>,
-    pub last_mock_origin: (f32, f32),
-    pub last_mock_size: (f32, f32),
+    rendered_mock_rect: Option<Rect>,
 }
 
 impl ChromePreviewHost {
@@ -65,8 +62,7 @@ impl ChromePreviewHost {
             reloads: 0,
             last_eval_us: 0,
             diagnostic: None,
-            last_mock_origin: (0.0, 0.0),
-            last_mock_size: (DEFAULT_MOCK_WIDTH, DEFAULT_MOCK_HEIGHT),
+            rendered_mock_rect: None,
         };
         let _ = host.reload(false);
         host
@@ -74,6 +70,10 @@ impl ChromePreviewHost {
 
     pub fn set_overlay(&mut self, overlay: Option<ChromeOverlay>) {
         self.overlay = overlay;
+    }
+
+    pub fn set_rendered_mock_rect(&mut self, rect: Option<Rect>) {
+        self.rendered_mock_rect = rect;
     }
 
     pub fn reload(&mut self, is_reload: bool) -> (Option<DiagnosticReport>, String) {
@@ -149,8 +149,15 @@ impl ChromePreviewHost {
         let width = requested_w.clamp(240.0, max_w.max(240.0));
         let height = requested_h.clamp(160.0, max_h.max(160.0));
 
-        let origin_x = ((canvas_size.0 - width) * 0.5).max(16.0);
-        let origin_y = ((canvas_size.1 - 52.0 - height) * 0.5).max(16.0);
+        let (origin_x, origin_y) = self.rendered_mock_rect.map_or_else(
+            || {
+                (
+                    ((canvas_size.0 - width) * 0.5).max(0.0),
+                    ((canvas_size.1 - height) * 0.5).max(0.0),
+                )
+            },
+            |rect| (rect.x, rect.y),
+        );
 
         let title = ov
             .and_then(|o| o.title.as_deref())
@@ -171,9 +178,7 @@ impl ChromePreviewHost {
             | PreviewChromeState::HoverTab => SsdWindowState::Focused,
         };
         let urgent = ui.chrome_state == PreviewChromeState::Urgent;
-        let hovered_zone = ui
-            .pointer_hit_zone
-            .or_else(|| ui.chrome_state.hovered_zone());
+        let hovered_zone = effective_hovered_zone(ui);
 
         let tabs = build_tabs(ui.tab_count, ssd_state.is_active(), urgent, ov);
         let tab_strip_spec = (ui.chrome_mode == ChromeMode::TabStrip).then(|| TabStripSpec {
@@ -215,8 +220,6 @@ impl ChromePreviewHost {
 
         let chrome: ChromeSpec = self.last_good.evaluate(&ctx);
         let metrics = SsdMetrics::from_tokens_and_chrome(tokens, &chrome);
-        let look = KylverLook::from_tokens_with_focus(tokens, ssd_state.is_active());
-        let resolved = resolve_preview_decoration(&ctx, ThemeRef::new(tokens, 1), &look);
 
         let pose = WindowPose {
             rect: Rect::new(0.0, 0.0, width, height),
@@ -244,7 +247,6 @@ impl ChromePreviewHost {
         ChromePreviewSnapshot {
             spec,
             metrics,
-            resolved,
             titlebar_layout,
             tab_slots,
             mock_origin: (origin_x, origin_y),
@@ -261,13 +263,18 @@ impl ChromePreviewHost {
         y: f32,
     ) -> Option<SsdHitZone> {
         let snap = self.build_snapshot(ui, tokens, canvas_size);
-        let local_x = x - snap.mock_origin.0;
-        let local_y = y - snap.mock_origin.1;
-        if local_x < 0.0
-            || local_y < 0.0
-            || local_x > snap.spec.pose.rect.width
-            || local_y > snap.spec.pose.rect.height
-        {
+        let (origin_x, origin_y, width, height) = self.rendered_mock_rect.map_or(
+            (
+                snap.mock_origin.0,
+                snap.mock_origin.1,
+                snap.spec.pose.rect.width,
+                snap.spec.pose.rect.height,
+            ),
+            |r| (r.x, r.y, r.width, r.height),
+        );
+        let local_x = x - origin_x;
+        let local_y = y - origin_y;
+        if local_x < 0.0 || local_y < 0.0 || local_x > width || local_y > height {
             return None;
         }
         hit_test_window_local(&snap.spec, &snap.metrics, local_x, local_y)
@@ -330,7 +337,7 @@ impl ChromePreviewHost {
                 "tab_style": format!("{:?}", snap.metrics.tab_style),
             },
             "hit_zones": hit_zones,
-            "hovered_zone": ui.pointer_hit_zone.or_else(|| ui.chrome_state.hovered_zone()).map(|z| format!("{z:?}")),
+            "hovered_zone": effective_hovered_zone(ui).map(|z| format!("{z:?}")),
             "diagnostic": self.diagnostic.as_ref().map(|d| json!({
                 "kind": d.kind,
                 "message": d.message,
@@ -352,13 +359,16 @@ fn build_tabs(
         return ov_tabs
             .iter()
             .enumerate()
-            .map(|(i, tab)| SsdTabItem {
-                window_id: WindowId((i + 1) as u64),
-                title: tab.title.clone(),
-                app_id: tab.app_id.clone(),
-                active: tab.active || (i == 0 && !ov_tabs.iter().any(|t| t.active)),
-                focused: tab.focused || (focused && tab.active),
-                urgent: tab.urgent || (urgent && i == 1.min(ov_tabs.len() - 1)),
+            .map(|(i, tab)| {
+                let active = tab.active || (i == 0 && !ov_tabs.iter().any(|t| t.active));
+                SsdTabItem {
+                    window_id: WindowId((i + 1) as u64),
+                    title: tab.title.clone(),
+                    app_id: tab.app_id.clone(),
+                    active,
+                    focused: tab.focused || (focused && active),
+                    urgent: tab.urgent || (urgent && i == 1.min(ov_tabs.len() - 1)),
+                }
             })
             .collect();
     }
@@ -379,6 +389,13 @@ fn build_tabs(
             }
         })
         .collect()
+}
+
+pub(crate) fn effective_hovered_zone(ui: &PreviewUiState) -> Option<SsdHitZone> {
+    match ui.pointer_hit_zone {
+        Some(SsdHitZone::ClientArea) | None => ui.chrome_state.hovered_zone(),
+        Some(zone) => Some(zone),
+    }
 }
 
 pub(crate) fn classify_luau_error(message: &str) -> &'static str {

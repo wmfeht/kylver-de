@@ -13,6 +13,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 kylver-compositor = { path = "../../crates/kylver-compositor" }
 kylver-core = { path = "../../crates/kylver-core" }
 kylver-gpu = { path = "../../crates/kylver-gpu" }
+kylver-luau = { path = "../../crates/kylver-luau" }
 kylver-protocol = { path = "../../crates/kylver-protocol", features = ["client", "server"] }
 kylver-ssd = { path = "../../crates/kylver-ssd" }
 kylver-tokens = { path = "../../crates/kylver-tokens" }

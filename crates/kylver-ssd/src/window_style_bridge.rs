@@ -29,11 +29,7 @@ pub(crate) fn resolve_window_decoration(
 
     let tokens = theme.tokens;
     let motion = tokens.motion.normalized();
-    let outer_base = if tokens.base_radius.is_finite() {
-        tokens.base_radius.clamp(0.0, 32.0) * 2.0
-    } else {
-        8.0
-    };
+    let outer_base = tokens.window_outer_base_radius();
     let radius = tokens.scaled_radius(outer_base);
     let mut resolved = ResolvedDecoration {
         enabled: true,

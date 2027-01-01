@@ -43,7 +43,7 @@ fn apply_pack_and_flags(
     bar_decoration_effects: bool,
     shell_inherit_decorations: bool,
 ) -> ShellSnapshot {
-    let style_override = if profile_id == "kylver.neon" {
+    let style_override = if profile_id == "glow" {
         r##"
 [window_styles.focused.border]
 enabled = true
@@ -163,7 +163,7 @@ fn docked_and_floating_bar_decoration_effects_bleed_input_region_and_border_gati
     let (_tmp, hub) = hub_with_bundled_decorations();
     let dispatcher = ShellDispatcher::noop();
     // 1. Default disabled state: docked bar has tight 30px height, no shadows, default full input.
-    let snap_off = apply_pack_and_flags(&hub, "kylver.neon", false, false);
+    let snap_off = apply_pack_and_flags(&hub, "glow", false, false);
     let ctx_off = context("bar:DP-1", snap_off, (1920.0, 30.0));
     let mut bar = StatusBar::new()
         .with_panel_id("bar:DP-1")
@@ -208,7 +208,7 @@ fn assert_floating_surface(expanded_float: LogicalRect) {
 fn check_shell_only(bar: &mut MountedBar, hub: &ServiceHub, dispatcher: &ShellDispatcher) {
     // 2. #92 enabled ALONE (`shell_inherit_decorations = true`, `bar_decoration_effects = false`):
     //    docked bar must NOT get 4-sided window borders OR decoration bleed!
-    let snap_shell_only = apply_pack_and_flags(hub, "kylver.neon", false, true);
+    let snap_shell_only = apply_pack_and_flags(hub, "glow", false, true);
     let ctx_shell_only = context("bar:DP-1", snap_shell_only, (1920.0, 30.0));
     bar.on_context(&ctx_shell_only);
     let _ = bar
@@ -227,13 +227,13 @@ fn check_shell_only(bar: &mut MountedBar, hub: &ServiceHub, dispatcher: &ShellDi
 }
 
 fn check_docked_neon(bar: &mut MountedBar, hub: &ServiceHub, dispatcher: &ShellDispatcher) {
-    // 3. #63 enabled (`bar_decoration_effects = true`) with `kylver.neon` on DOCKED bar:
+    // 3. #63 enabled (`bar_decoration_effects = true`) with glowing window styles on DOCKED bar:
     //    - surface height expands by unclipped shadow/glow bleed (30 + 46 = 76px)
     //    - exclusive zone remains strictly 30px (bar height only, NOT bleed!)
     //    - input_region covers ONLY the visible bar rect (0, 0, 1920, 30) so bleed is click-through
     //    - docked bar still has NO 4-sided window borders
     //    - Rune emits both outer shadow/glow and inner rim glow instances
-    let snap_bar_on = apply_pack_and_flags(hub, "kylver.neon", true, true);
+    let snap_bar_on = apply_pack_and_flags(hub, "glow", true, true);
     let expanded_docked = {
         let pre_ctx = context("bar:DP-1", snap_bar_on.clone(), (1920.0, 30.0));
         bar.on_context(&pre_ctx);
@@ -322,7 +322,7 @@ fn switch_to_floating_via_transparent(
 }
 
 fn check_floating_neon(bar: &mut MountedBar, hub: &ServiceHub, dispatcher: &ShellDispatcher) {
-    let snap_float = apply_pack_and_flags(hub, "kylver.neon", false, true);
+    let snap_float = apply_pack_and_flags(hub, "glow", false, true);
     let pre_float_ctx = context("bar:DP-1", snap_float.clone(), (1920.0, 30.0));
     bar.on_context(&pre_float_ctx);
     let expanded_float = bar.desired_geometry(OUTPUT, true);
@@ -360,10 +360,10 @@ fn check_floating_neon(bar: &mut MountedBar, hub: &ServiceHub, dispatcher: &Shel
 }
 
 fn check_floating_minimal(bar: &mut MountedBar, hub: &ServiceHub, dispatcher: &ShellDispatcher) {
-    // 6. Live switch to `kylver.minimal` updates the mounted bar without restart:
+    // 6. Live switch to `flat` updates the mounted bar without restart:
     //    bleed drops to 0, geometry shrinks to exact pill rect (10, 8, 1900, 30), shadows vanish,
     //    input_region returns to None, and border drops to crisp 1px hairline.
-    let snap_min = apply_pack_and_flags(hub, "kylver.minimal", true, true);
+    let snap_min = apply_pack_and_flags(hub, "flat", true, true);
     let min_ctx = context("bar:DP-1", snap_min, (1900.0, BAR_HEIGHT));
     bar.on_context(&min_ctx);
     assert_eq!(
@@ -398,7 +398,7 @@ fn start_menu_inherits_window_decorations_and_live_reloads_packs() {
     let dispatcher = ShellDispatcher::noop();
 
     // 1. Default mode (`shell_inherit_decorations = false`): standard 1px border + theme effects.
-    let snap_off = apply_pack_and_flags(&hub, "kylver.neon", false, false);
+    let snap_off = apply_pack_and_flags(&hub, "glow", false, false);
     let mut panel = StartMenu::from_state(StartMenuState::from_snapshot(&snap_off))
         .into_rune_panel()
         .expect("create start menu");
@@ -412,8 +412,8 @@ fn start_menu_inherits_window_decorations_and_live_reloads_packs() {
     let (_, inner_off) = count_shadow_instances(panel.cpu_runtime().instances());
     assert_eq!(inner_off, 0, "default Start Menu has no inner rim glow");
 
-    // 2. Enable #92 with `kylver.neon`: Start Menu inherits 2.5px neon border + outer & inner glow.
-    let snap_neon = apply_pack_and_flags(&hub, "kylver.neon", false, true);
+    // 2. Enable #92 with `glow`: Start Menu inherits 2.5px glow border + outer & inner glow.
+    let snap_neon = apply_pack_and_flags(&hub, "glow", false, true);
     let ctx_neon = context(START_MENU_ID, snap_neon, (1280.0, 900.0));
     panel.on_context(&ctx_neon);
     let _ = panel
@@ -440,8 +440,8 @@ fn start_menu_inherits_window_decorations_and_live_reloads_packs() {
         "Start Menu must inherit neon 2.5px border width"
     );
 
-    // 3. Live switch to `kylver.minimal`: shadows and glows vanish, border drops to 1px hairline.
-    let snap_min = apply_pack_and_flags(&hub, "kylver.minimal", false, true);
+    // 3. Live switch to `flat`: shadows and glows vanish, border drops to 1px hairline.
+    let snap_min = apply_pack_and_flags(&hub, "flat", false, true);
     let ctx_min = context(START_MENU_ID, snap_min, (1280.0, 900.0));
     panel.on_context(&ctx_min);
     // Rune animates retiring shadows when the new theme removes them.
@@ -590,9 +590,9 @@ fn luau_panel_modal_and_hud_surfaces_inherit_window_decorations_live() {
     });
 
     let packs = DecorationPacks {
-        off: apply_pack_and_flags(&hub, "kylver.neon", false, false),
-        neon: apply_pack_and_flags(&hub, "kylver.neon", false, true),
-        minimal: apply_pack_and_flags(&hub, "kylver.minimal", false, true),
+        off: apply_pack_and_flags(&hub, "glow", false, false),
+        neon: apply_pack_and_flags(&hub, "glow", false, true),
+        minimal: apply_pack_and_flags(&hub, "flat", false, true),
     };
     // 1. LuauPanelSurface
     let panel_surface =
@@ -623,7 +623,7 @@ fn notification_toast_surface_inherits_window_decorations_and_preserves_card_inp
     });
     assert!(outcome.id > 0);
 
-    let snap_off = apply_pack_and_flags(&hub, "kylver.neon", false, false);
+    let snap_off = apply_pack_and_flags(&hub, "glow", false, false);
     let surface = NotificationToastSurface::new(hub.clone());
     let mut driver = ComponentPanelDriver::new(
         Box::new(surface),
@@ -637,9 +637,9 @@ fn notification_toast_surface_inherits_window_decorations_and_preserves_card_inp
         0
     );
 
-    // Enable #92 with `kylver.neon`: toast inherits shadows + outer/inner glows, while input
+    // Enable #92 with `glow`: toast inherits shadows + outer/inner glows, while input
     // region stays strictly scoped to the toast card rect (not the shadow bleed).
-    let snap_neon = apply_pack_and_flags(&hub, "kylver.neon", false, true);
+    let snap_neon = apply_pack_and_flags(&hub, "glow", false, true);
     driver.on_context(&context(
         NOTIFICATION_TOAST_SURFACE_ID,
         snap_neon,
@@ -659,8 +659,8 @@ fn notification_toast_surface_inherits_window_decorations_and_preserves_card_inp
     assert_eq!(toast_input.len(), 1);
     assert!(toast_input[0].width >= 300.0 && toast_input[0].width <= 440.0);
 
-    // Live switch to `kylver.minimal`: shadows and glows clear cleanly.
-    let snap_min = apply_pack_and_flags(&hub, "kylver.minimal", false, true);
+    // Live switch to `flat`: shadows and glows clear cleanly.
+    let snap_min = apply_pack_and_flags(&hub, "flat", false, true);
     driver.on_context(&context(
         NOTIFICATION_TOAST_SURFACE_ID,
         snap_min,
@@ -880,7 +880,7 @@ fn component_panel_driver_bars_expand_geometry_and_clamp_input_region_on_top_and
         cfg.bar.floating = false;
         cfg.bar.background = BarBackgroundMode::Opaque;
         hub.set_config(cfg);
-        let snap = apply_pack_and_flags(&hub, "kylver.neon", true, false);
+        let snap = apply_pack_and_flags(&hub, "glow", true, false);
 
         let (_status_bar, expected_local_y) = check_status_bar(&snap, edge, &dispatcher);
         // 2. `LuauStatusBar` mounted via `ComponentPanelDriver`

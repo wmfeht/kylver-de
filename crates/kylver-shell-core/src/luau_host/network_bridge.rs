@@ -11,6 +11,16 @@ use super::{
 
 impl RealHostBridge {
     pub(super) fn handle_network_call(&self, method: &str, params: Value) -> HostResult<Value> {
+        if self.offline_io_sandbox
+            && matches!(
+                method,
+                "stats" | "scan" | "set_radio" | "connect" | "disconnect" | "forget"
+            )
+        {
+            return Err(HostError::Unsupported(format!(
+                "network.{method} disabled in offline sandbox"
+            )));
+        }
         let snap = self.hub.snapshot();
         match method {
             "snapshot" | "status" | "read" => {

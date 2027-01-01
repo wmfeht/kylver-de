@@ -1166,6 +1166,7 @@ dependencies = [
  "kylver-compositor",
  "kylver-core",
  "kylver-gpu",
+ "kylver-luau",
  "kylver-protocol",
  "kylver-ssd",
  "kylver-tokens",
