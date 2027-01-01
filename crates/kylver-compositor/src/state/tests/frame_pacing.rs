@@ -1069,10 +1069,10 @@ fn unmap_and_destroy_queue_blocker_cleared_and_timer_surfaces_prune_incrementall
         assert!(s.pump().is_none());
         assert_eq!(s.state.frame_pacing.active_fifo_count(), 1);
 
-        fifo.wait_barrier();
         surface.attach(None, 0, 0);
         surface.commit();
         assert!(s.pump().is_none());
+        assert_eq!(s.state.frame_pacing.active_fifo_count(), 0);
         assert!(s.state.frame_pacing.has_pending_cleared_clients());
         let dh = s.display.handle();
         s.state.flush_pending_frame_pacing_blocker_cleared(&dh);
@@ -1132,4 +1132,46 @@ fn unmap_and_destroy_queue_blocker_cleared_and_timer_surfaces_prune_incrementall
         s.state.flush_pending_frame_pacing_blocker_cleared(&dh);
         assert!(!s.state.frame_pacing.has_pending_cleared_clients());
     }
+}
+
+#[test]
+fn blocked_unmap_set_barrier_wakes_queued_wait_barrier() {
+    let mut s = PacingSession::new("fifo-unmap-set-wait", ClientState::default());
+    let (surface, _toplevel, server_surface) = s.create_mapped_window();
+    let qh = s.qh();
+    let fifo = s
+        .client
+        .fifo_mgr
+        .clone()
+        .expect("fifo_mgr")
+        .get_fifo(&surface, &qh, ());
+    let buf2 = s.make_buffer();
+    let srv_id = server_surface.id();
+
+    let acq = smithay::wayland::compositor::Barrier::new(false);
+    smithay::wayland::compositor::add_blocker(&server_surface, acq.clone());
+    fifo.set_barrier();
+    surface.attach(None, 0, 0);
+    surface.commit();
+    fifo.wait_barrier();
+    commit_new_buffer(&surface, &buf2);
+    assert!(s.pump().is_none());
+
+    let dh = s.display.handle();
+    acq.signal();
+    if let Some(cli) = server_surface.client()
+        && let Some(cs) = cli.get_data::<ClientState>()
+    {
+        cs.compositor_state.blocker_cleared(&mut s.state, &dh);
+    }
+    assert!(s.state.frame_pacing.has_pending_cleared_clients());
+    s.state.flush_pending_frame_pacing_blocker_cleared(&dh);
+    assert!(s.pump().is_none());
+    let remapped = s
+        .state
+        .windows
+        .values()
+        .any(|w| w.wl_surface().is_some_and(|ws| ws.id() == srv_id));
+    assert!(remapped, "queued wait_barrier commit must not strand");
+    assert_eq!(s.state.frame_pacing.active_fifo_count(), 0);
 }

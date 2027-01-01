@@ -452,6 +452,9 @@ impl KylverState {
         if is_unmap {
             if let Some((_, b)) = applied_barrier {
                 b.signal();
+                if let Some(client) = surface.client() {
+                    self.frame_pacing.queue_cleared_client(client);
+                }
             }
             if let Some((client, prev)) =
                 self.frame_pacing.model.clear_fifo_for_surface(&surface_id)

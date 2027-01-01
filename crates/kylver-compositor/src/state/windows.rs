@@ -538,7 +538,6 @@ impl KylverState {
         }
         self.windows.insert(id, managed);
         self.surface_to_window.insert(wl_id.clone(), id);
-        self.sync_window_toplevel_icon(id, &wl_surface);
         let _ = self.sync_window_toplevel_tag(id, &wl_surface);
         self.record_window_placement(id, placement_source, placement_rule_id);
         info!(

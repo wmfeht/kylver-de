@@ -1141,13 +1141,7 @@ mod tests {
             .wl_surface
             .clone();
         assert_eq!(layer_tree_blocker_opacity(&state, &root_wl), u8::MAX);
-        with_states(&root_wl, |states| {
-            states
-                .cached_state
-                .get::<crate::alpha_modifier::AlphaModifierCachedState>()
-                .current()
-                .multiplier = Some(0);
-        });
+        crate::alpha_modifier::set_test_alpha_multiplier(&root_wl, Some(0));
         assert_eq!(layer_tree_blocker_opacity(&state, &root_wl), 0);
     }
 }
