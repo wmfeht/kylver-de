@@ -37,7 +37,10 @@ use super::{
     pointer_focus::wayland::{ack_configure, dispatch_event},
     test_state,
 };
-use crate::toplevel_icon::{MAX_TOPLEVEL_ICON_DIMENSION, PREFERRED_ICON_SIZES, sanitize_icon_name};
+use crate::toplevel_icon::{
+    MAX_STORED_ICON_DIMENSION, MAX_TOPLEVEL_ICON_DIMENSION, PREFERRED_ICON_SIZES,
+    sanitize_icon_name,
+};
 
 #[derive(Default)]
 struct IconClient {
@@ -781,10 +784,10 @@ fn identical_icon_buffers_deduplicate_png_files_and_unmapped_set_icon_skips_disk
 
 #[test]
 fn retained_best_rgba_quota_tracks_frozen_and_unmapped_destroyed_icons() {
-    use crate::toplevel_icon::{MAX_PENDING_BYTES_PER_CLIENT, MAX_TOPLEVEL_ICON_DIMENSION};
+    use crate::toplevel_icon::MAX_PENDING_BYTES_PER_CLIENT;
 
-    let dim = MAX_TOPLEVEL_ICON_DIMENSION as i32;
-    let one_icon_bytes = (MAX_TOPLEVEL_ICON_DIMENSION as usize).pow(2) * 4;
+    let dim = MAX_STORED_ICON_DIMENSION as i32;
+    let one_icon_bytes = (MAX_STORED_ICON_DIMENSION as usize).pow(2) * 4;
     let max_retained = MAX_PENDING_BYTES_PER_CLIENT / one_icon_bytes;
 
     let (mut display, mut state) = test_state("kylver-icon-retained", Size::new(1280, 720));
@@ -795,7 +798,7 @@ fn retained_best_rgba_quota_tracks_frozen_and_unmapped_destroyed_icons() {
     let shm = client.shm.as_ref().expect("shm").clone();
     let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
 
-    let fd = rustix::fs::memfd_create(c"kylver-icon-512", rustix::fs::MemfdFlags::CLOEXEC)
+    let fd = rustix::fs::memfd_create(c"kylver-icon-256", rustix::fs::MemfdFlags::CLOEXEC)
         .expect("memfd");
     let file = File::from(fd);
     file.set_len(one_icon_bytes as u64).expect("set_len");
@@ -874,4 +877,144 @@ fn retained_best_rgba_quota_tracks_frozen_and_unmapped_destroyed_icons() {
     let _ = display.dispatch_clients(&mut state);
     let _ = display.dispatch_clients(&mut state);
     assert_eq!(state.toplevel_icon.client_quota_usage(&sc.id()), (0, 0));
+}
+
+fn quadrant_pixels_u32(dim: usize) -> Vec<u8> {
+    let half = dim / 2;
+    let mut bytes = Vec::with_capacity(dim * dim * 4);
+    for y in 0..dim {
+        for x in 0..dim {
+            let word: u32 = match (x < half, y < half) {
+                (true, true) => 0xFFFF_0000,   // top-left: red
+                (false, true) => 0xFF00_FF00,  // top-right: green
+                (true, false) => 0xFF00_00FF,  // bottom-left: blue
+                (false, false) => 0xFFFF_FFFF, // bottom-right: white
+            };
+            bytes.extend_from_slice(&word.to_ne_bytes());
+        }
+    }
+    bytes
+}
+
+#[test]
+fn oversized_square_icons_downscale_on_ingest_with_quadrant_and_premul_fidelity() {
+    let (mut display, mut state) = test_state("kylver-icon-786", Size::new(1280, 720));
+    let (sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let (surf, _xdg_surf, toplevel, _file, _pool, _buf) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let qh = eq.handle();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    // Tidal Hi-Fi ships a 786x786 square PNG window icon.
+    let quad_px = quadrant_pixels_u32(786);
+    let (_fq, _pq, quad_buf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 786, 786, wl_shm::Format::Argb8888, &quad_px);
+    let icon = mgr.create_icon(&qh, ());
+    icon.add_buffer(&quad_buf, 1);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(conn.protocol_error().is_none());
+    let stored_bytes = (MAX_STORED_ICON_DIMENSION as usize).pow(2) * 4;
+    assert_eq!(
+        state.toplevel_icon.client_quota_usage(&sc.id()),
+        (1, stored_bytes)
+    );
+
+    mgr.set_icon(&toplevel, Some(&icon));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let path = PathBuf::from(state.window_summaries()[0].icon_path.clone().expect("path"));
+    let (w, h, rgba) = decode_png_rgba(&path);
+    assert_eq!(
+        (w, h),
+        (MAX_STORED_ICON_DIMENSION, MAX_STORED_ICON_DIMENSION)
+    );
+    let dim = MAX_STORED_ICON_DIMENSION as usize;
+    let px_at = |x: usize, y: usize| &rgba[(y * dim + x) * 4..(y * dim + x + 1) * 4];
+    assert_eq!(px_at(16, 16), &[255, 0, 0, 255]);
+    assert_eq!(px_at(dim - 16, 16), &[0, 255, 0, 255]);
+    assert_eq!(px_at(16, dim - 16), &[0, 0, 255, 255]);
+    assert_eq!(px_at(dim - 16, dim - 16), &[255, 255, 255, 255]);
+
+    // 1024x1024 premultiplied ARGB8888 downscales with exact unpremultiplied RGBA.
+    let premul_px = solid_pixels_u32(1024, 1024, 0x8040_0080);
+    let (_fp, _pp, premul_buf) =
+        make_shm_buffer_with_pixels(&qh, &shm, 1024, 1024, wl_shm::Format::Argb8888, &premul_px);
+    let icon2 = mgr.create_icon(&qh, ());
+    icon2.add_buffer(&premul_buf, 2);
+    mgr.set_icon(&toplevel, Some(&icon2));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let path2 = PathBuf::from(
+        state.window_summaries()[0]
+            .icon_path
+            .clone()
+            .expect("path2"),
+    );
+    let (w2, h2, rgba2) = decode_png_rgba(&path2);
+    assert_eq!(
+        (w2, h2),
+        (MAX_STORED_ICON_DIMENSION, MAX_STORED_ICON_DIMENSION)
+    );
+    assert_eq!(&rgba2[..4], &[128, 0, 255, 128]);
+}
+
+#[test]
+fn oversized_icons_key_by_source_dimension_and_cap_4096_memory() {
+    let (mut display, mut state) = test_state("kylver-icon-4096", Size::new(1280, 720));
+    let (sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let (surf, _xdg_surf, toplevel, _file, _pool, _buf) =
+        map_toplevel(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let qh = eq.handle();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.icon_mgr.as_ref().expect("icon_mgr").clone();
+
+    let max_dim = MAX_TOPLEVEL_ICON_DIMENSION as i32;
+    let sparse_len = (max_dim as usize) * (max_dim as usize) * 4;
+    let fd = rustix::fs::memfd_create(c"kylver-icon-4096", rustix::fs::MemfdFlags::CLOEXEC)
+        .expect("memfd");
+    let file = File::from(fd);
+    file.set_len(sparse_len as u64).expect("set_len");
+    let pool = shm.create_pool(file.as_fd(), sparse_len as i32, &qh, ());
+    let buf_4096 = pool.create_buffer(
+        0,
+        max_dim,
+        max_dim,
+        max_dim * 4,
+        wl_shm::Format::Argb8888,
+        &qh,
+        (),
+    );
+
+    let px_256 = solid_pixels_u32(256, 256, 0xFF12_3456);
+    let (_f2, _p2, buf_256) =
+        make_shm_buffer_with_pixels(&qh, &shm, 256, 256, wl_shm::Format::Argb8888, &px_256);
+
+    let icon = mgr.create_icon(&qh, ());
+    icon.add_buffer(&buf_4096, 1);
+    icon.add_buffer(&buf_256, 1);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    assert!(conn.protocol_error().is_none());
+
+    // Both buffers are stored at 256x256 (256 KiB each) and keyed independently by source size.
+    let one_stored = (MAX_STORED_ICON_DIMENSION as usize).pow(2) * 4;
+    assert_eq!(
+        state.toplevel_icon.client_quota_usage(&sc.id()),
+        (1, one_stored * 2)
+    );
+
+    // Selection prefers 256 over 4096 (closer to TARGET_ICON_PX = 64).
+    mgr.set_icon(&toplevel, Some(&icon));
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let path = PathBuf::from(state.window_summaries()[0].icon_path.clone().expect("path"));
+    let (w, h, rgba) = decode_png_rgba(&path);
+    assert_eq!((w, h), (256, 256));
+    assert_eq!(&rgba[..4], &[0x12, 0x34, 0x56, 0xFF]);
+
+    // Destroying buf_4096 before icon still raises NoBuffer (was not overwritten by buf_256).
+    buf_4096.destroy();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let err = conn.protocol_error().expect("expected no_buffer");
+    assert_eq!(err.code, xdg_toplevel_icon_v1::Error::NoBuffer as u32);
 }
