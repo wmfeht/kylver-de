@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -61,6 +61,18 @@ struct IconBufferEntry {
     decoded: DecodedIconBuffer,
 }
 
+#[derive(Debug)]
+struct RetainedRgbaLease {
+    counter: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for RetainedRgbaLease {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedToplevelIcon {
     pub icon_name: Option<String>,
@@ -68,6 +80,7 @@ pub struct ResolvedToplevelIcon {
     pub best_size: Option<(u32, u32)>,
     pub content_hash: u64,
     pub png_hash: Option<u64>,
+    _retained_lease: Option<Arc<RetainedRgbaLease>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -226,6 +239,18 @@ impl XdgToplevelIconUserData {
         if self.is_over_quota() {
             return None;
         }
+        if let Some(existing) = self.frozen.get() {
+            return existing.clone();
+        }
+        let client_id = self
+            .quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .client_id
+            .clone();
+        let retained_counter = client_id
+            .as_ref()
+            .map(|cid| state.retained_counter_for(cid));
         let resolved = self
             .frozen
             .get_or_init(|| {
@@ -233,7 +258,7 @@ impl XdgToplevelIconUserData {
                     .builder
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let out = build_resolved_icon(&builder);
+                let out = build_resolved_icon(&mut builder, retained_counter);
                 builder.buffers.clear();
                 builder.buffers.shrink_to_fit();
                 builder.icon_name = None;
@@ -268,16 +293,26 @@ impl XdgToplevelIconUserData {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedPngRef {
+    hash: u64,
+    file_id: u64,
+}
+
 #[derive(Debug, Default)]
 struct WindowIconRecord {
     icon_name: Option<String>,
     icon_path: Option<String>,
     content_hash: Option<u64>,
-    png_hash: Option<u64>,
+    png_ref: Option<CachedPngRef>,
 }
 
 #[derive(Debug)]
 struct CachedPngFile {
+    file_id: u64,
+    width: u32,
+    height: u32,
+    png_len: u64,
     path: PathBuf,
     ref_count: usize,
 }
@@ -286,6 +321,28 @@ struct CachedPngFile {
 struct ClientIconQuota {
     live_icons: usize,
     pending_bytes: usize,
+    retained_bytes: Arc<AtomicUsize>,
+}
+
+impl ClientIconQuota {
+    fn retained_len(&self) -> usize {
+        self.retained_bytes.load(Ordering::Acquire)
+    }
+
+    fn total_bytes_checked(&self) -> Option<usize> {
+        self.pending_bytes.checked_add(self.retained_len())
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.pending_bytes.saturating_add(self.retained_len())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.live_icons == 0
+            && self.pending_bytes == 0
+            && self.retained_len() == 0
+            && Arc::strong_count(&self.retained_bytes) == 1
+    }
 }
 
 #[derive(Debug)]
@@ -301,7 +358,7 @@ pub struct ToplevelIconState {
     cache_dir: Option<PathBuf>,
     next_file_seq: u64,
     windows: HashMap<WindowId, WindowIconRecord>,
-    files_by_hash: HashMap<u64, CachedPngFile>,
+    files_by_hash: HashMap<u64, Vec<CachedPngFile>>,
     named_icon_cache: HashMap<String, Option<String>>,
     client_quotas: HashMap<ClientId, ClientIconQuota>,
     buffer_watchers: HashMap<ObjectId, Vec<BufferWatcher>>,
@@ -324,7 +381,20 @@ impl ToplevelIconState {
         }
     }
 
+    fn retained_counter_for(&mut self, client_id: &ClientId) -> Arc<AtomicUsize> {
+        Arc::clone(
+            &self
+                .client_quotas
+                .entry(client_id.clone())
+                .or_default()
+                .retained_bytes,
+        )
+    }
+
     fn try_reserve_icon_slot(&mut self, client_id: ClientId) -> bool {
+        if !self.client_quotas.contains_key(&client_id) {
+            self.client_quotas.retain(|_, q| !q.is_empty());
+        }
         let quota = self.client_quotas.entry(client_id).or_default();
         if quota.live_icons >= MAX_ICONS_PER_CLIENT {
             return false;
@@ -336,7 +406,7 @@ impl ToplevelIconState {
     fn release_icon_slot(&mut self, client_id: &ClientId) {
         if let Some(quota) = self.client_quotas.get_mut(client_id) {
             quota.live_icons = quota.live_icons.saturating_sub(1);
-            if quota.live_icons == 0 && quota.pending_bytes == 0 {
+            if quota.is_empty() {
                 self.client_quotas.remove(client_id);
             }
         }
@@ -348,21 +418,24 @@ impl ToplevelIconState {
         delta: usize,
     ) -> Result<(), &'static str> {
         let quota = self.client_quotas.entry(client_id.clone()).or_default();
-        let next = quota
+        let next_total = quota
+            .total_bytes_checked()
+            .and_then(|total| total.checked_add(delta))
+            .ok_or("client icon byte quota overflow")?;
+        if next_total > MAX_PENDING_BYTES_PER_CLIENT {
+            return Err("client exceeded maximum pending toplevel icon bytes");
+        }
+        quota.pending_bytes = quota
             .pending_bytes
             .checked_add(delta)
             .ok_or("client icon byte quota overflow")?;
-        if next > MAX_PENDING_BYTES_PER_CLIENT {
-            return Err("client exceeded maximum pending toplevel icon bytes");
-        }
-        quota.pending_bytes = next;
         Ok(())
     }
 
     fn release_pending_bytes(&mut self, client_id: &ClientId, delta: usize) {
         if let Some(quota) = self.client_quotas.get_mut(client_id) {
             quota.pending_bytes = quota.pending_bytes.saturating_sub(delta);
-            if quota.live_icons == 0 && quota.pending_bytes == 0 {
+            if quota.is_empty() {
                 self.client_quotas.remove(client_id);
             }
         }
@@ -372,7 +445,7 @@ impl ToplevelIconState {
     pub fn client_quota_usage(&self, client_id: &ClientId) -> (usize, usize) {
         self.client_quotas
             .get(client_id)
-            .map_or((0, 0), |q| (q.live_icons, q.pending_bytes))
+            .map_or((0, 0), |q| (q.live_icons, q.total_bytes()))
     }
 
     #[must_use]
@@ -487,7 +560,7 @@ impl ToplevelIconState {
 
     #[must_use]
     pub fn cached_file_count(&self) -> usize {
-        self.files_by_hash.len()
+        self.files_by_hash.values().map(Vec::len).sum()
     }
 
     fn acquire_png_file(
@@ -497,30 +570,70 @@ impl ToplevelIconState {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) -> Option<(u64, String)> {
-        if let Some(existing) = self.files_by_hash.get_mut(&png_hash) {
-            existing.ref_count = existing.ref_count.saturating_add(1);
-            return Some((png_hash, existing.path.to_string_lossy().into_owned()));
-        }
+    ) -> Option<(CachedPngRef, String)> {
         let encoded = encode_rgba_png(width, height, rgba)?;
-        let path = self.write_cached_png(id, &encoded)?;
+        let encoded_len = encoded.len() as u64;
+        if let Some(bucket) = self.files_by_hash.get_mut(&png_hash)
+            && let Some(existing) = bucket.iter_mut().find(|entry| {
+                entry.width == width
+                    && entry.height == height
+                    && entry.png_len == encoded_len
+                    && fs::read(&entry.path).ok().as_deref() == Some(encoded.as_slice())
+            })
+        {
+            existing.ref_count = existing.ref_count.saturating_add(1);
+            return Some((
+                CachedPngRef {
+                    hash: png_hash,
+                    file_id: existing.file_id,
+                },
+                existing.path.to_string_lossy().into_owned(),
+            ));
+        }
+        let (file_id, path) = self.write_cached_png(id, &encoded)?;
         let path_str = path.to_string_lossy().into_owned();
         self.files_by_hash
-            .insert(png_hash, CachedPngFile { path, ref_count: 1 });
-        Some((png_hash, path_str))
+            .entry(png_hash)
+            .or_default()
+            .push(CachedPngFile {
+                file_id,
+                width,
+                height,
+                png_len: encoded_len,
+                path,
+                ref_count: 1,
+            });
+        Some((
+            CachedPngRef {
+                hash: png_hash,
+                file_id,
+            },
+            path_str,
+        ))
     }
 
-    fn release_png_hash(&mut self, png_hash: Option<u64>) {
-        let Some(hash) = png_hash else {
+    fn release_png_ref(&mut self, png_ref: Option<CachedPngRef>) {
+        let Some(png_ref) = png_ref else {
             return;
         };
-        let remove_path = if let Some(entry) = self.files_by_hash.get_mut(&hash) {
-            if entry.ref_count > 1 {
-                entry.ref_count -= 1;
-                None
+        let remove_path = if let Some(bucket) = self.files_by_hash.get_mut(&png_ref.hash) {
+            let removed = if let Some(pos) = bucket
+                .iter()
+                .position(|entry| entry.file_id == png_ref.file_id)
+            {
+                if bucket[pos].ref_count > 1 {
+                    bucket[pos].ref_count -= 1;
+                    None
+                } else {
+                    Some(bucket.swap_remove(pos).path)
+                }
             } else {
-                self.files_by_hash.remove(&hash).map(|removed| removed.path)
+                None
+            };
+            if bucket.is_empty() {
+                self.files_by_hash.remove(&png_ref.hash);
             }
+            removed
         } else {
             None
         };
@@ -542,10 +655,10 @@ impl ToplevelIconState {
         {
             return false;
         }
-        let (png_hash, icon_path) = match (&icon.best_rgba, icon.png_hash) {
+        let (png_ref, icon_path) = match (&icon.best_rgba, icon.png_hash) {
             (Some((w, h, rgba)), Some(hash)) => {
                 match self.acquire_png_file(id, hash, *w, *h, rgba) {
-                    Some((h, path)) => (Some(h), Some(path)),
+                    Some((file_ref, path)) => (Some(file_ref), Some(path)),
                     None => (None, None),
                 }
             }
@@ -558,10 +671,10 @@ impl ToplevelIconState {
             icon_name: icon.icon_name.clone(),
             icon_path,
             content_hash: Some(icon.content_hash),
-            png_hash,
+            png_ref,
         };
         if let Some(prev) = self.windows.insert(id, next) {
-            self.release_png_hash(prev.png_hash);
+            self.release_png_ref(prev.png_ref);
         }
         true
     }
@@ -570,7 +683,7 @@ impl ToplevelIconState {
         let Some(prev) = self.windows.remove(&id) else {
             return false;
         };
-        self.release_png_hash(prev.png_hash);
+        self.release_png_ref(prev.png_ref);
         true
     }
 
@@ -609,7 +722,7 @@ impl ToplevelIconState {
         self.cache_dir.as_deref()
     }
 
-    fn write_cached_png(&mut self, id: WindowId, png_bytes: &[u8]) -> Option<PathBuf> {
+    fn write_cached_png(&mut self, id: WindowId, png_bytes: &[u8]) -> Option<(u64, PathBuf)> {
         let seq = self.next_file_seq;
         self.next_file_seq = self.next_file_seq.wrapping_add(1);
         let dir = self.ensure_cache_dir()?;
@@ -632,15 +745,17 @@ impl ToplevelIconState {
             let _ = fs::remove_file(&path);
             return None;
         }
-        Some(path)
+        Some((seq, path))
     }
 }
 
 impl Drop for ToplevelIconState {
     fn drop(&mut self) {
         self.windows.clear();
-        for (_, file) in self.files_by_hash.drain() {
-            remove_cached_file(Some(file.path));
+        for (_, bucket) in self.files_by_hash.drain() {
+            for file in bucket {
+                remove_cached_file(Some(file.path));
+            }
         }
         if let Some(dir) = self.cache_dir.take() {
             let _ = fs::remove_dir(dir);
@@ -712,9 +827,12 @@ fn fnv1a_mix(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn build_resolved_icon(builder: &IconBuilderState) -> Option<Arc<ResolvedToplevelIcon>> {
-    let best = select_best_icon_buffer(&builder.buffers);
-    if builder.icon_name.is_none() && best.is_none() {
+fn build_resolved_icon(
+    builder: &mut IconBuilderState,
+    retained_counter: Option<Arc<AtomicUsize>>,
+) -> Option<Arc<ResolvedToplevelIcon>> {
+    let best_idx = select_best_icon_buffer(&builder.buffers);
+    if builder.icon_name.is_none() && best_idx.is_none() {
         return None;
     }
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -725,8 +843,9 @@ fn build_resolved_icon(builder: &IconBuilderState) -> Option<Arc<ResolvedTopleve
     } else {
         fnv1a_mix(&mut hash, &[0]);
     }
-    let (best_rgba, best_size, png_hash) = match best {
-        Some(entry) => {
+    let (best_rgba, best_size, png_hash, retained_lease) = match best_idx {
+        Some(idx) => {
+            let entry = builder.buffers.swap_remove(idx);
             let mut p_hash: u64 = 0xcbf2_9ce4_8422_2325;
             fnv1a_mix(&mut p_hash, &entry.decoded.width.to_le_bytes());
             fnv1a_mix(&mut p_hash, &entry.decoded.height.to_le_bytes());
@@ -736,19 +855,28 @@ fn build_resolved_icon(builder: &IconBuilderState) -> Option<Arc<ResolvedTopleve
             fnv1a_mix(&mut hash, &entry.decoded.height.to_le_bytes());
             fnv1a_mix(&mut hash, &entry.decoded.scale.to_le_bytes());
             fnv1a_mix(&mut hash, &entry.decoded.rgba);
+            let rgba_len = entry.decoded.rgba.len();
+            let lease = retained_counter.filter(|_| rgba_len > 0).map(|counter| {
+                counter.fetch_add(rgba_len, Ordering::AcqRel);
+                Arc::new(RetainedRgbaLease {
+                    counter,
+                    bytes: rgba_len,
+                })
+            });
             (
                 Some((
                     entry.decoded.width,
                     entry.decoded.height,
-                    Arc::clone(&entry.decoded.rgba),
+                    entry.decoded.rgba,
                 )),
                 Some((entry.decoded.width, entry.decoded.height)),
                 Some(p_hash),
+                lease,
             )
         }
         None => {
             fnv1a_mix(&mut hash, &[0]);
-            (None, None, None)
+            (None, None, None, None)
         }
     };
     if builder.icon_name.is_none() && best_rgba.is_none() {
@@ -760,19 +888,24 @@ fn build_resolved_icon(builder: &IconBuilderState) -> Option<Arc<ResolvedTopleve
         best_size,
         content_hash: hash,
         png_hash,
+        _retained_lease: retained_lease,
     }))
 }
 
-fn select_best_icon_buffer(buffers: &[IconBufferEntry]) -> Option<&IconBufferEntry> {
-    buffers.iter().min_by_key(|entry| {
-        let size = entry.decoded.width;
-        let dist_rank = if size >= TARGET_ICON_PX {
-            (0u8, size - TARGET_ICON_PX)
-        } else {
-            (1u8, TARGET_ICON_PX - size)
-        };
-        (dist_rank, std::cmp::Reverse(entry.decoded.scale))
-    })
+fn select_best_icon_buffer(buffers: &[IconBufferEntry]) -> Option<usize> {
+    buffers
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, entry)| {
+            let size = entry.decoded.width;
+            let dist_rank = if size >= TARGET_ICON_PX {
+                (0u8, size - TARGET_ICON_PX)
+            } else {
+                (1u8, TARGET_ICON_PX - size)
+            };
+            (dist_rank, std::cmp::Reverse(entry.decoded.scale))
+        })
+        .map(|(idx, _)| idx)
 }
 
 fn unpremultiply_channel(c: u8, a: u8) -> u8 {
@@ -895,6 +1028,9 @@ fn copy_shm_icon_rgba(buffer: &WlBuffer, scale: i32) -> Result<DecodedIconBuffer
         ));
     }
     let copied = with_buffer_contents(buffer, |ptr, pool_len, data| {
+        if ptr.is_null() {
+            return Err(CopyIconError::BadMap);
+        }
         let (dim, offset, stride, format) =
             validate_shm_icon_layout(&data, pool_len).map_err(CopyIconError::Protocol)?;
         let dim_usize = dim as usize;
@@ -905,12 +1041,14 @@ fn copy_shm_icon_rgba(buffer: &WlBuffer, scale: i32) -> Result<DecodedIconBuffer
             let row_offset = offset + y * stride;
             for (i, dst) in row_scratch.iter_mut().enumerate() {
                 let src_ptr = ptr.wrapping_add(row_offset + i);
-                // SAFETY: validate_shm_icon_layout guarantees `pool_len <= isize::MAX as usize`
-                // and `row_offset + row_bytes <= pool_len`; Smithay guarantees `ptr` is mapped and
-                // readable for `pool_len` bytes for the duration of this closure; `read_volatile`
-                // on `u8` has alignment 1, stays strictly inside `[ptr, ptr + pool_len)`, never
-                // constructs a shared `&[u8]` over mutable client memory, and tolerates concurrent
-                // `MAP_SHARED` client writes into the shm pool without Rust data-race UB.
+                // SAFETY: `ptr` is checked non-null above; `validate_shm_icon_layout` guarantees
+                // `pool_len <= isize::MAX as usize` and `row_offset + row_bytes <= pool_len`;
+                // Smithay guarantees `ptr` is mapped and readable for `pool_len` bytes for the
+                // duration of this closure and installs a `SIGBUS` handler covering truncated
+                // backing files; `read_volatile` on `u8` has alignment 1, stays strictly inside
+                // `[ptr, ptr + pool_len)`, never constructs a shared `&[u8]` over mutable client
+                // memory, and tolerates concurrent `MAP_SHARED` client writes into the shm pool
+                // without Rust data-race UB.
                 *dst = unsafe { src_ptr.read_volatile() };
             }
             let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
@@ -1189,7 +1327,7 @@ mod tests {
                 icon_name: Some("my-app".to_owned()),
                 icon_path: Some("/tmp/fallback.png".to_owned()),
                 content_hash: Some(1),
-                png_hash: None,
+                png_ref: None,
             },
         );
         assert_eq!(state.overview_icon_path(win), Some(themed_str));
@@ -1199,5 +1337,55 @@ mod tests {
             Some("/tmp/fallback.png".to_owned())
         );
         let _ = display.flush_clients();
+    }
+
+    #[test]
+    fn acquire_png_file_isolates_hash_collisions_and_tracks_refcounts() {
+        let display =
+            smithay::reexports::wayland_server::Display::<KylverState>::new().expect("display");
+        let mut state = ToplevelIconState::new(&display.handle());
+        let forced_hash = 0xDEAD_BEEF_CAFE_BABE;
+        let rgba_a = vec![255, 0, 0, 255];
+        let rgba_b = vec![0, 255, 0, 255];
+        let rgba_c = vec![0, 255, 0, 255, 0, 0, 255, 255, 1, 2, 3, 255, 4, 5, 6, 255];
+
+        let (ref_a1, path_a1) = state
+            .acquire_png_file(WindowId(1), forced_hash, 1, 1, &rgba_a)
+            .expect("file a1");
+        let (ref_a2, path_a2) = state
+            .acquire_png_file(WindowId(2), forced_hash, 1, 1, &rgba_a)
+            .expect("file a2");
+        assert_eq!(ref_a1, ref_a2);
+        assert_eq!(path_a1, path_a2);
+        assert_eq!(state.cached_file_count(), 1);
+
+        let (ref_b, path_b) = state
+            .acquire_png_file(WindowId(3), forced_hash, 1, 1, &rgba_b)
+            .expect("file b");
+        assert_ne!(ref_a1, ref_b);
+        assert_ne!(path_a1, path_b);
+        assert_eq!(state.cached_file_count(), 2);
+
+        let (ref_c, path_c) = state
+            .acquire_png_file(WindowId(4), forced_hash, 2, 2, &rgba_c)
+            .expect("file c");
+        assert_ne!(ref_b, ref_c);
+        assert_ne!(path_b, path_c);
+        assert_eq!(state.cached_file_count(), 3);
+
+        state.release_png_ref(Some(ref_a1));
+        assert!(Path::new(&path_a1).exists());
+        assert_eq!(state.cached_file_count(), 3);
+
+        state.release_png_ref(Some(ref_a2));
+        assert!(!Path::new(&path_a1).exists());
+        assert!(Path::new(&path_b).exists());
+        assert!(Path::new(&path_c).exists());
+        assert_eq!(state.cached_file_count(), 2);
+
+        state.release_png_ref(Some(ref_b));
+        state.release_png_ref(Some(ref_c));
+        assert_eq!(state.cached_file_count(), 0);
+        assert!(state.files_by_hash.is_empty());
     }
 }

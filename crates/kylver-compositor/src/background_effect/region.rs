@@ -52,7 +52,8 @@ impl I64Rect {
     }
 
     fn area(self) -> i128 {
-        i128::from(self.x1 - self.x0) * i128::from(self.y1 - self.y0)
+        (i128::from(self.x1) - i128::from(self.x0))
+            .saturating_mul(i128::from(self.y1) - i128::from(self.y0))
     }
 
     fn union(self, other: Self) -> Self {
@@ -197,7 +198,7 @@ fn reduce_i64_rects_by_union(rects: &mut Vec<I64Rect>, max_len: usize) {
             for (j, &rj) in rects.iter().enumerate().take(end).skip(i + 1) {
                 let u = ri.union(rj);
                 let union_area = u.area();
-                let growth = union_area - area_i - rj.area();
+                let growth = union_area.saturating_sub(area_i).saturating_sub(rj.area());
                 let cost = (growth, union_area);
                 if cost < best_cost {
                     best_cost = cost;
@@ -207,7 +208,7 @@ fn reduce_i64_rects_by_union(rects: &mut Vec<I64Rect>, max_len: usize) {
         }
         let (i, j) = best_pair;
         rects[i] = rects[i].union(rects[j]);
-        let _ = rects.swap_remove(j);
+        let _ = rects.remove(j);
     }
 }
 
@@ -292,5 +293,82 @@ pub fn region_attrs_eq(a: Option<&RegionAttributes>, b: Option<&RegionAttributes
                     })
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn i64_rect_area_widens_before_subtracting_and_saturates_extreme_bounds() {
+        let wide = I64Rect {
+            x0: i64::MIN / 2,
+            y0: -10,
+            x1: i64::MAX / 2,
+            y1: 10,
+        };
+        assert_eq!(
+            wide.area(),
+            (i128::from(i64::MAX / 2) - i128::from(i64::MIN / 2)) * 20
+        );
+
+        let extreme = I64Rect {
+            x0: i64::MIN,
+            y0: i64::MIN,
+            x1: i64::MAX,
+            y1: i64::MAX,
+        };
+        assert_eq!(extreme.area(), i128::MAX);
+        let mut rects = vec![
+            extreme,
+            I64Rect {
+                x0: 0,
+                y0: 0,
+                x1: 10,
+                y1: 10,
+            },
+        ];
+        reduce_i64_rects_by_union(&mut rects, 1);
+        assert_eq!(rects, vec![extreme]);
+    }
+
+    #[test]
+    fn reduce_i64_rects_by_union_preserves_sorted_y0_order() {
+        let mut rects = vec![
+            I64Rect {
+                x0: 0,
+                y0: 0,
+                x1: 10,
+                y1: 10,
+            },
+            I64Rect {
+                x0: 0,
+                y0: 1,
+                x1: 10,
+                y1: 11,
+            },
+            I64Rect {
+                x0: 0,
+                y0: 100,
+                x1: 10,
+                y1: 110,
+            },
+            I64Rect {
+                x0: 0,
+                y0: 200,
+                x1: 10,
+                y1: 210,
+            },
+            I64Rect {
+                x0: 0,
+                y0: 300,
+                x1: 10,
+                y1: 310,
+            },
+        ];
+        reduce_i64_rects_by_union(&mut rects, 3);
+        assert_eq!(rects.len(), 3);
+        assert!(rects.windows(2).all(|w| w[0].y0 <= w[1].y0));
     }
 }

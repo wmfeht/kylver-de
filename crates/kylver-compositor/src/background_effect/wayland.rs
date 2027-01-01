@@ -214,6 +214,19 @@ pub fn surface_has_effective_blur_region(surface: &WlSurface, surface_size: (i32
     surface_blur_rects_and_id(surface, surface_size).is_some()
 }
 
+#[cfg(test)]
+pub(crate) fn set_test_blur_region(surface: &WlSurface, effect_id: u64, attrs: RegionAttributes) {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .insert_if_missing_threadsafe(|| BackgroundEffectSurfaceId(effect_id));
+        let mut cached = states.cached_state.get::<BackgroundEffectCachedState>();
+        let current = cached.current();
+        current.blur_region = Some(Arc::new(attrs));
+        current.normalized_rects = None;
+    });
+}
+
 fn ensure_surface_effect_id(surface: &WlSurface, state: &BackgroundEffectState) {
     with_states(surface, |states| {
         states

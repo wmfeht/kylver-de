@@ -1046,3 +1046,192 @@ fn layer_shell_overlay_surface_client_blur_renders_and_tracks_damage_halo() {
         .expect("layer damage element");
     assert!(layer_elem.blur_halo_bounds.expect("layer halo").height > 90);
 }
+
+#[test]
+fn popup_blur_is_gated_on_isolation_and_active_keys_skip_faded_surfaces() {
+    use crate::backend::scene::client_blur::{
+        ActiveClientBlurQuery, fill_active_client_backdrop_keys,
+    };
+    use crate::backend::scene::types::client_backdrop_panel_id;
+    use crate::background_effect::surface_blur_rects_and_id;
+
+    let (mut display, mut state) = new_scene_state();
+    let clear = argb_solid((DIMS.0 as i32, DIMS.1 as i32), [0, 0, 0, 0]);
+    let mut win = BgTestWindow::spawn(
+        &mut display,
+        &mut state,
+        "popup-gate-app",
+        (DIMS.0 as i32, DIMS.1 as i32),
+        &clear,
+    );
+    win.set_blur_rects(&mut display, &mut state, &[(0, 0, 100, 50)], &[], true);
+    win.attach_popup_with_blur(&mut display, &mut state, (120, 60, 80, 60));
+
+    let out_id = state.core.focused_output();
+    let mut visible = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    collect_visible_windows_for_output_into(
+        &state,
+        VisibleWindowQuery {
+            output_id: out_id,
+            target_workspace: state.core.active_workspace_on(out_id),
+            logical_origin: (0.0, 0.0),
+            only_window: None,
+        },
+        &mut visible,
+        &mut seen,
+    );
+    let win_wl = state.windows[&win.win_id].wl_surface().expect("wl");
+    let popup_wl = smithay::desktop::PopupManager::popups_for_surface(&win_wl)
+        .next()
+        .expect("popup")
+        .0
+        .wl_surface()
+        .clone();
+    let mut synced = SyncedSurfaceBuffers::default();
+    let make_resolved = |id: u64, size: (u32, u32)| ResolvedSurfaceBuffer {
+        texture_key: kylver_gpu::SceneTextureKey::ShmBuffer(kylver_gpu::ClientBufferId(id)),
+        buffer_id: Some(kylver_gpu::ClientBufferId(id)),
+        buffer_size: size,
+        surface_size: (size.0 as i32, size.1 as i32),
+        src_uv: Rect::new(0.0, 0.0, 1.0, 1.0),
+        commit: None,
+        is_dmabuf: false,
+        dmabuf_format: None,
+        buffer_transform: OutputTransform::Normal,
+        is_opaque: false,
+        single_pixel_u32: None,
+        held_buffer: None,
+    };
+    synced.surfaces.insert(win_wl.id(), make_resolved(1, DIMS));
+    synced
+        .surfaces
+        .insert(popup_wl.id(), make_resolved(2, (80, 60)));
+
+    let win_effect_id = surface_blur_rects_and_id(&win_wl, (DIMS.0 as i32, DIMS.1 as i32))
+        .expect("win blur")
+        .0;
+    let popup_effect_id = surface_blur_rects_and_id(&popup_wl, (80, 60))
+        .expect("popup blur")
+        .0;
+    let win_panel_id = client_backdrop_panel_id(win_effect_id);
+    let popup_panel_id = client_backdrop_panel_id(popup_effect_id);
+
+    let active_keys_for =
+        |state: &KylverState,
+         synced: &SyncedSurfaceBuffers,
+         windows: &[crate::backend::scene::window_layout::OrderedVisibleWindow]| {
+            let mut keys = std::collections::HashSet::new();
+            fill_active_client_backdrop_keys(
+                &mut keys,
+                &ActiveClientBlurQuery {
+                    state,
+                    synced,
+                    ordered_windows: windows,
+                    output_id_raw: out_id.0,
+                    scene_output_id: out_id,
+                    has_fullscreen: false,
+                    overview_active: false,
+                },
+            );
+            keys
+        };
+
+    let normal_keys = active_keys_for(&state, &synced, &visible);
+    assert!(normal_keys.iter().any(|k| k.panel_id == win_panel_id));
+    assert!(normal_keys.iter().any(|k| k.panel_id == popup_panel_id));
+
+    let orig_opacity = visible[0].pose.opacity;
+    visible[0].pose.opacity = 0.01;
+    let faded_keys = active_keys_for(&state, &synced, &visible);
+    visible[0].pose.opacity = orig_opacity;
+    assert!(faded_keys.is_empty());
+
+    let mut layer_client = TestLayerClient::connect(&mut display, &mut state);
+    let (layer_wl, _, layer_id) =
+        layer_client.create_mapped_layer(&mut display, &mut state, 3, "fade-layer", DIMS, 0);
+    let srv_layer_wl = state
+        .layer_shell
+        .record(layer_id)
+        .expect("layer record")
+        .wl_surface
+        .clone();
+    let _ = layer_wl;
+    synced
+        .surfaces
+        .insert(srv_layer_wl.id(), make_resolved(3, DIMS));
+    let layer_attrs = {
+        let mut attrs = smithay::wayland::compositor::RegionAttributes::default();
+        attrs.rects.push((
+            smithay::wayland::compositor::RectangleKind::Add,
+            smithay::utils::Rectangle::new((0, 0).into(), (80, 60).into()),
+        ));
+        attrs
+    };
+    crate::background_effect::set_test_blur_region(&srv_layer_wl, 9999, layer_attrs);
+    let layer_panel_id = client_backdrop_panel_id(9999);
+    assert!(
+        active_keys_for(&state, &synced, &[])
+            .iter()
+            .any(|k| k.panel_id == layer_panel_id)
+    );
+
+    crate::alpha_modifier::set_test_alpha_multiplier(&srv_layer_wl, Some(0));
+    assert!(
+        active_keys_for(&state, &synced, &[])
+            .iter()
+            .all(|k| k.panel_id != layer_panel_id)
+    );
+
+    let ctx = VulkanHostContext::new().expect("VulkanHostContext");
+    let panel_host = MemfdPanelHost::new_internal_texture(ctx);
+    let spec = OutputRenderTargetSpec::unscaled(out_id, DIMS);
+    let hdr_ctx = OutputHdrFrameState::resolve(&state, spec, false);
+    let tracker = OutputDamageTracker::new();
+    let ssd_metrics = SsdMetrics::from_tokens(&SemanticTokens::dark_default());
+    let snap = |isolating: bool| {
+        build_output_damage_snapshot(&DamageSnapshotInput {
+            tracker: &tracker,
+            state: &state,
+            panel_host: &panel_host,
+            synced: &synced,
+            ordered_windows: &visible,
+            window_ssd_specs: &std::collections::HashMap::new(),
+            window_decorations: &std::collections::HashMap::new(),
+            deco_view_ids: &std::collections::HashMap::new(),
+            deco_content_revs: &std::collections::HashMap::new(),
+            panel_specs: &[],
+            ssd_metrics: &ssd_metrics,
+            spec,
+            src_origin: (0.0, 0.0),
+            src_logical_size: [DIMS.0 as f32, DIMS.1 as f32],
+            scene_phys_size: DIMS,
+            scene_scale: 1.0,
+            scene_transform: OutputTransform::Normal,
+            px_per_logical: (1.0, 1.0),
+            multi_output: false,
+            scene_output_id: out_id,
+            target_workspace: 1,
+            theme_revision: 1,
+            wallpaper_generations: [None, None],
+            has_fullscreen: false,
+            active_color_matrix: None,
+            force_full_frame: false,
+            software_cursor_metrics: None,
+            ssd_hover_cursor: SsdCursorIcon::Default,
+            overview_active: false,
+            isolating_window: isolating,
+            is_workspace_sliding: false,
+            hdr_ctx: &hdr_ctx,
+        })
+    };
+    let popup_halo = |s: &crate::backend::damage::OutputSceneSnapshot| {
+        s.elements
+            .iter()
+            .find(|e| matches!(e.key, DamageElementKey::PopupSurface(_)))
+            .expect("popup damage element")
+            .blur_halo_bounds
+    };
+    assert!(popup_halo(&snap(false)).is_some());
+    assert!(popup_halo(&snap(true)).is_none());
+}

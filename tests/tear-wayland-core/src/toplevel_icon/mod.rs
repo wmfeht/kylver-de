@@ -50,10 +50,11 @@ pub enum IconProbeKind {
     PerClientLiveIconCap,
     PendingByteCapAndFreezeClearsBuilder,
     DeadWatcherPrunedAndUnmappedDedup,
+    RetainedUnmappedRgbaQuota,
 }
 
 impl IconProbeKind {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::ImmutableSetName,
         Self::ImmutableAddBuffer,
         Self::ImmutableEmptyIconSetName,
@@ -83,6 +84,7 @@ impl IconProbeKind {
         Self::PerClientLiveIconCap,
         Self::PendingByteCapAndFreezeClearsBuilder,
         Self::DeadWatcherPrunedAndUnmappedDedup,
+        Self::RetainedUnmappedRgbaQuota,
     ];
 }
 
