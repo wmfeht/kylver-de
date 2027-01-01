@@ -4,6 +4,8 @@ mod actions;
 mod client;
 mod invariants;
 mod probes;
+mod probes_oversized;
+mod probes_quotas;
 
 use kylver_compositor::state::KylverState;
 use kylver_core::Size;
@@ -30,7 +32,11 @@ pub enum IconProbeKind {
     InvalidScale,
     InvalidScaleNegative,
     InvalidScaleTooLarge,
-    InvalidOversized513,
+    InvalidOversizedOverMax,
+    OversizedDownscaled786,
+    OversizedDownscaled4096AndSourceKeying,
+    OversizedPaddedMixedPremulAndStrided,
+    OversizedMultiSelectionAndReplacement,
     InvalidTooManyBuffers,
     InvalidTotalBytesExceeded,
     NoBufferOnPrematureDestroy,
@@ -54,7 +60,7 @@ pub enum IconProbeKind {
 }
 
 impl IconProbeKind {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 34] = [
         Self::ImmutableSetName,
         Self::ImmutableAddBuffer,
         Self::ImmutableEmptyIconSetName,
@@ -64,7 +70,11 @@ impl IconProbeKind {
         Self::InvalidScale,
         Self::InvalidScaleNegative,
         Self::InvalidScaleTooLarge,
-        Self::InvalidOversized513,
+        Self::InvalidOversizedOverMax,
+        Self::OversizedDownscaled786,
+        Self::OversizedDownscaled4096AndSourceKeying,
+        Self::OversizedPaddedMixedPremulAndStrided,
+        Self::OversizedMultiSelectionAndReplacement,
         Self::InvalidTooManyBuffers,
         Self::InvalidTotalBytesExceeded,
         Self::NoBufferOnPrematureDestroy,
