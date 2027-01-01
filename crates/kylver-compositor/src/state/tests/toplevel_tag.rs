@@ -961,8 +961,21 @@ fn end_grab_detach_and_floating_layout_grab_stamp_user_override() {
     assert!(state.core.window(win_id).expect("stays floating").floating);
 
     // Floating-layout workspace grab also stamps UserOverride even while win.floating stays false.
+    let mut layouts = state.core.available_layouts().to_vec();
+    if !layouts.iter().any(|id| id == "kylver.floating") {
+        layouts.push("kylver.floating".to_owned());
+    }
+    let default_layout = layouts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "kylver.master".to_owned());
+    state.dispatch(Action::SetAvailableLayouts {
+        layouts,
+        default_layout,
+    });
     state.dispatch(Action::SwitchWorkspace(2));
     state.dispatch(Action::SetWorkspaceLayout("kylver.floating".into()));
+    assert!(state.core.is_workspace_floating_layout(2));
     let (wl_s2, _xdg_s2, _tl_s2) = make_toplevel(&client, &qh);
     wl_s2.commit();
     pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
@@ -1137,4 +1150,69 @@ fn pending_float_to_tiled_tag_change_reconciles_client_maximize() {
     let win = state.core.window(win_id).expect("tiled");
     assert!(!win.floating);
     assert!(!win.maximized);
+}
+
+#[test]
+fn float_to_float_centered_change_without_initial_size_preserves_existing_rect_size() {
+    let (mut display, mut state) = test_state("tag-nosize-recenter", Size::new(1600, 900));
+    state.set_rules_store(WindowRuleStore::in_memory(vec![
+        make_placement_rule(
+            "panel.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Exact("panel".to_owned())),
+                ..WindowRuleMatch::default()
+            },
+            true,
+            false,
+            Some([520, 300]),
+        ),
+        make_placement_rule(
+            "nosize-center.toml",
+            0,
+            WindowRuleMatch {
+                tag: Some(MatchPattern::Exact("nosize-center".to_owned())),
+                ..WindowRuleMatch::default()
+            },
+            true,
+            true,
+            None,
+        ),
+    ]));
+    let (_srv, conn, mut eq, mut client) =
+        connect_client(&mut display, &mut state, ClientState::default());
+    let qh = eq.handle();
+    let tag_mgr = client.tag_mgr.clone().expect("tag manager");
+
+    let (wl_surface, _xdg_surface, toplevel) = make_toplevel(&client, &qh);
+    wl_surface.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let win_id = single_window_id(&state);
+    let _buf = attach_shm_buffer(&client, &qh, &wl_surface, 640, 420);
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    tag_mgr.set_toplevel_tag(&toplevel, "panel".to_owned());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let panel_rect = state
+        .core
+        .window(win_id)
+        .expect("panel")
+        .floating_rect
+        .expect("panel rect");
+    assert_eq!(panel_rect.x, 0.0);
+    assert_eq!(panel_rect.y, 0.0);
+
+    // Client has not yet committed a 520x300 buffer; recentering must keep panel_rect's size.
+    tag_mgr.set_toplevel_tag(&toplevel, "nosize-center".to_owned());
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+    let recentered = state
+        .core
+        .window(win_id)
+        .expect("recentered")
+        .floating_rect
+        .expect("recentered rect");
+    assert_eq!(recentered.width, panel_rect.width);
+    assert_eq!(recentered.height, panel_rect.height);
+    assert!(recentered.x > 0.0);
+    assert!(recentered.y > 0.0);
 }

@@ -113,10 +113,15 @@ pub enum ProbeKind {
     ForeignToplevelLockscreenAndStop,
     AllOutputsRemovedAndRestored,
     ExtWorkspaceOutputLeaveAndStopAfterDestroy,
+    FullscreenUnfocusedOutputFocusInvariant,
+    UnchangedMetadataCommitSkipsDone,
+    UnsupportedExtWorkspaceOpsDoNotStarveActivate,
+    BatchedExtWorkspaceCommitSyncsOnce,
+    ZeroOutputLimboBlocksRestoreStashedFallback,
 }
 
 impl ProbeKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 17] = [
         Self::SandboxGatingEndToEnd,
         Self::ExtWorkspaceInitialSnapshotAndLateBind,
         Self::ExtWorkspaceOutputTopologyAndRename,
@@ -129,6 +134,11 @@ impl ProbeKind {
         Self::ForeignToplevelLockscreenAndStop,
         Self::AllOutputsRemovedAndRestored,
         Self::ExtWorkspaceOutputLeaveAndStopAfterDestroy,
+        Self::FullscreenUnfocusedOutputFocusInvariant,
+        Self::UnchangedMetadataCommitSkipsDone,
+        Self::UnsupportedExtWorkspaceOpsDoNotStarveActivate,
+        Self::BatchedExtWorkspaceCommitSyncsOnce,
+        Self::ZeroOutputLimboBlocksRestoreStashedFallback,
     ];
 }
 

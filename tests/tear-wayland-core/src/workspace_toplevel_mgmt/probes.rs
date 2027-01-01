@@ -1598,6 +1598,308 @@ fn probe_ws_output_leave_and_stop_after_destroy() -> Result<(), Failure> {
     Ok(())
 }
 
+fn probe_fs_unfocused_output_focus_invariant() -> Result<(), Failure> {
+    let mut env = MiniEnv::new("probe-fs-focus-inv")?;
+    let mut app = ConnectedApp::connect(&mut env.display)?;
+    let mut obs = ConnectedObserver::connect_pair(&mut env.display, true, true, Some(3))?;
+    no_err("fsf-init", env.pump_app_obs(&mut app, &mut obs))?;
+
+    let out_a = env.state.outputs.iter().next().unwrap().id;
+    let out_b = env.add_output("DP-2", 1280, None);
+    let _wa = app.create_window("WinA", "org.tear.WinA", None, true)?;
+    no_err("fsf-wa", env.pump_app_obs(&mut app, &mut obs))?;
+    let win_a = *env.state.windows.keys().next().unwrap();
+
+    let _wb = app.create_window("WinB", "org.tear.WinB", None, true)?;
+    no_err("fsf-wb", env.pump_app_obs(&mut app, &mut obs))?;
+    let win_b = *env.state.windows.keys().find(|&&id| id != win_a).unwrap();
+    env.state.dispatch(Action::MoveWindowToOutput {
+        window: win_b,
+        output: out_b,
+    });
+    env.state.dispatch(Action::FocusOutput { id: out_a });
+    env.state.dispatch(Action::FocusWindow { id: win_a });
+    no_err("fsf-setup", env.pump_app_obs(&mut app, &mut obs))?;
+
+    // Direct SetFullscreen on unfocused output B must not split focused_output (A) from focused (WB on B).
+    env.state.dispatch(Action::SetFullscreen {
+        id: win_b,
+        fullscreen: true,
+    });
+    no_err("fsf-direct", env.pump_app_obs(&mut app, &mut obs))?;
+    check(
+        env.state.core.focused_output() == out_a
+            && env.state.core.focused_window() == Some(win_a)
+            && env.state.core.window(win_b).is_some_and(|w| w.fullscreen),
+        "fsf-direct-invariant",
+        format!(
+            "direct fullscreen on unfocused output B split focus: out={:?} win={:?}",
+            env.state.core.focused_output(),
+            env.state.core.focused_window()
+        ),
+    )?;
+    env.state.dispatch(Action::SetFullscreen {
+        id: win_b,
+        fullscreen: false,
+    });
+
+    // Wire set_fullscreen(out_b) on WinA while unlocked moves WinA, focuses out_b, and stays coherent.
+    let h_a = obs
+        .data
+        .ft
+        .by_title("WinA")
+        .unwrap()
+        .handle
+        .clone()
+        .unwrap();
+    let wl_b = obs.data.bound_output_by_name("DP-2").unwrap();
+    h_a.set_fullscreen(Some(&wl_b));
+    no_err("fsf-wire", env.pump_app_obs(&mut app, &mut obs))?;
+    check(
+        env.state.core.output_for_window(win_a) == Some(out_b)
+            && env.state.core.focused_output() == out_b
+            && env.state.core.focused_window() == Some(win_a)
+            && env.state.core.window(win_a).is_some_and(|w| w.fullscreen),
+        "fsf-wire-coherent",
+        format!(
+            "wire set_fullscreen(out_b) left incoherent focus: out={:?} win={:?}",
+            env.state.core.focused_output(),
+            env.state.core.focused_window()
+        ),
+    )?;
+    h_a.unset_fullscreen();
+    env.state.dispatch(Action::MoveWindowToOutput {
+        window: win_a,
+        output: out_a,
+    });
+    env.state.dispatch(Action::FocusOutput { id: out_a });
+    env.state.dispatch(Action::FocusWindow { id: win_a });
+    no_err("fsf-reset", env.pump_app_obs(&mut app, &mut obs))?;
+
+    // Under overview, set_fullscreen(out_b) must not steal focused_output.
+    env.state.dispatch(Action::OpenOverview);
+    h_a.set_fullscreen(Some(&wl_b));
+    no_err("fsf-ov", env.pump_app_obs(&mut app, &mut obs))?;
+    check(
+        env.state.core.focused_output() == out_a,
+        "fsf-ov-no-steal",
+        format!(
+            "set_fullscreen during overview stole focused_output: {:?}",
+            env.state.core.focused_output()
+        ),
+    )?;
+    env.state.dispatch(Action::CloseOverview {
+        mode: kylver_core::CloseOverviewMode::Cancel,
+    });
+
+    obs.release_resources();
+    Ok(())
+}
+
+fn probe_unchanged_metadata_commit_skips_done() -> Result<(), Failure> {
+    let mut env = MiniEnv::new("probe-meta-skip")?;
+    let mut app = ConnectedApp::connect(&mut env.display)?;
+    let mut obs = ConnectedObserver::connect_pair(&mut env.display, true, false, Some(3))?;
+    no_err("ms-init", env.pump_app_obs(&mut app, &mut obs))?;
+
+    let w = app.create_window("Same", "org.tear.Same", None, true)?;
+    no_err("ms-map", env.pump_app_obs(&mut app, &mut obs))?;
+    let done_before = obs.data.ft.by_title("Same").unwrap().done_count;
+
+    for _ in 0..5 {
+        w.toplevel.set_title("Same".to_owned());
+        w.toplevel.set_app_id("org.tear.Same".to_owned());
+        w.surface.commit();
+        no_err("ms-noop", env.pump_app_obs(&mut app, &mut obs))?;
+    }
+    check(
+        obs.data.ft.by_title("Same").unwrap().done_count == done_before,
+        "ms-unchanged-no-done",
+        format!(
+            "unchanged metadata commits emitted extra done: {done_before} -> {}",
+            obs.data.ft.by_title("Same").unwrap().done_count
+        ),
+    )?;
+
+    w.toplevel.set_title("Changed".to_owned());
+    w.surface.commit();
+    no_err("ms-changed", env.pump_app_obs(&mut app, &mut obs))?;
+    let done_after_change = obs.data.ft.by_title("Changed").unwrap().done_count;
+    check(
+        done_after_change == done_before + 1,
+        "ms-changed-one-done",
+        format!("expected 1 done after title change: {done_before} -> {done_after_change}"),
+    )?;
+
+    w.surface.commit();
+    no_err("ms-plain-commit", env.pump_app_obs(&mut app, &mut obs))?;
+    check(
+        obs.data.ft.by_title("Changed").unwrap().done_count == done_after_change,
+        "ms-plain-commit-no-done",
+        "plain wl_surface.commit emitted spurious done",
+    )?;
+
+    w.destroy();
+    obs.release_resources();
+    Ok(())
+}
+
+fn probe_unsupported_ws_ops_do_not_starve_activate() -> Result<(), Failure> {
+    let mut env = MiniEnv::new("probe-ws-starve")?;
+    let mut obs = ConnectedObserver::connect_pair(&mut env.display, true, true, None)?;
+    no_err("st-init", env.pump_obs(&mut obs))?;
+
+    let mgr = obs.data.ws_managers[&0].handle.clone().unwrap();
+    let g1_id = obs.data.ws_managers[&0].live_groups()[0].0.clone();
+    let g1 = obs.data.ws_managers[&0].groups[&g1_id]
+        .handle
+        .clone()
+        .unwrap();
+    let ws1 = ws_handle_by_name(&obs, 0, 0, "1")?;
+    let ws3 = ws_handle_by_name(&obs, 0, 0, "3")?;
+
+    // Exceed MAX_PENDING_WORKSPACE_OPS (1024) with unsupported ops before a real Activate.
+    for _ in 0..275 {
+        ws1.deactivate();
+        ws1.assign(&g1);
+        g1.create_workspace("ignored".to_owned());
+        ws1.remove();
+    }
+    ws3.activate();
+    mgr.commit();
+    no_err("st-commit", env.pump_obs(&mut obs))?;
+    check(
+        env.state.core.active_workspace() == 3,
+        "st-activate-not-starved",
+        format!(
+            "unsupported ext_workspace ops starved Activate(3); active={}",
+            env.state.core.active_workspace()
+        ),
+    )?;
+    obs.release_resources();
+    Ok(())
+}
+
+fn probe_batched_ws_commit_syncs_once() -> Result<(), Failure> {
+    let mut env = MiniEnv::new("probe-ws-batch-sync")?;
+    let mut app = ConnectedApp::connect(&mut env.display)?;
+    let mut obs = ConnectedObserver::connect_pair(&mut env.display, true, true, Some(3))?;
+    no_err("bs-init", env.pump_app_obs(&mut app, &mut obs))?;
+
+    let _wa = app.create_window("BatchA", "org.tear.BatchA", None, true)?;
+    no_err("bs-wa", env.pump_app_obs(&mut app, &mut obs))?;
+
+    let mgr = obs.data.primary_ws().unwrap().handle.clone().unwrap();
+    let ws1 = ws_handle_by_name(&obs, 0, 0, "1")?;
+    let ws2 = ws_handle_by_name(&obs, 0, 0, "2")?;
+    let ws3 = ws_handle_by_name(&obs, 0, 0, "3")?;
+    let ws4 = ws_handle_by_name(&obs, 0, 0, "4")?;
+    let ws5 = ws_handle_by_name(&obs, 0, 0, "5")?;
+
+    let ws_done_before = obs.data.primary_ws().unwrap().done_count;
+    let ft_done_before = obs.data.ft.by_title("BatchA").unwrap().done_count;
+    for _ in 0..4 {
+        ws2.activate();
+        ws3.activate();
+        ws4.activate();
+        ws5.activate();
+    }
+    ws2.activate();
+    mgr.commit();
+    no_err("bs-commit", env.pump_app_obs(&mut app, &mut obs))?;
+    let ws_delta = obs.data.primary_ws().unwrap().done_count - ws_done_before;
+    let ft_delta = obs.data.ft.by_title("BatchA").unwrap().done_count - ft_done_before;
+    check(
+        env.state.core.active_workspace() == 2 && ws_delta == 1 && ft_delta <= 1,
+        "bs-single-sync",
+        format!("expected ws_delta=1 ft_delta<=1, got ws_delta={ws_delta} ft_delta={ft_delta}"),
+    )?;
+
+    // Net no-op batch must emit 0 done events on both protocols.
+    let ws_done_noop = obs.data.primary_ws().unwrap().done_count;
+    let ft_done_noop = obs.data.ft.by_title("BatchA").unwrap().done_count;
+    ws4.activate();
+    ws1.activate();
+    ws3.activate();
+    ws2.activate();
+    mgr.commit();
+    no_err("bs-noop", env.pump_app_obs(&mut app, &mut obs))?;
+    check(
+        obs.data.primary_ws().unwrap().done_count == ws_done_noop
+            && obs.data.ft.by_title("BatchA").unwrap().done_count == ft_done_noop,
+        "bs-noop-zero-done",
+        format!(
+            "net-noop batch emitted done: ws={} ft={}",
+            obs.data.primary_ws().unwrap().done_count - ws_done_noop,
+            obs.data.ft.by_title("BatchA").unwrap().done_count - ft_done_noop
+        ),
+    )?;
+    obs.release_resources();
+    Ok(())
+}
+
+fn probe_zero_output_limbo_blocks_restore_stashed_fallback() -> Result<(), Failure> {
+    let mut env = MiniEnv::new("probe-zero-stash")?;
+    let mut app = ConnectedApp::connect(&mut env.display)?;
+    let mut obs = ConnectedObserver::connect_pair(&mut env.display, true, true, Some(3))?;
+    no_err("zs-init", env.pump_app_obs(&mut app, &mut obs))?;
+
+    let out1 = env.state.outputs.iter().next().unwrap().id;
+    let out2 = env.add_output("DP-2", 1280, None);
+    let _w = app.create_window("StashLimbo", "org.tear.StashLimbo", None, true)?;
+    no_err("zs-map", env.pump_app_obs(&mut app, &mut obs))?;
+    let wid = *env.state.windows.keys().next().unwrap();
+    env.state.dispatch(Action::MoveWindowToOutput {
+        window: wid,
+        output: out2,
+    });
+    env.state.dispatch(Action::StashWindow(wid));
+    env.state.remove_output(out2);
+    env.state.remove_output(out1);
+    no_err("zs-limbo", env.pump_app_obs(&mut app, &mut obs))?;
+    check(
+        env.state.outputs.iter().all(|o| !o.is_independent()),
+        "zs-is-limbo",
+        "expected zero independent outputs",
+    )?;
+
+    let h = obs
+        .data
+        .ft
+        .by_title("StashLimbo")
+        .unwrap()
+        .handle
+        .clone()
+        .unwrap();
+    let seat = obs.data.seats[0].clone();
+    h.unset_minimized();
+    h.activate(&seat);
+    no_err("zs-blocked", env.pump_app_obs(&mut app, &mut obs))?;
+    check(
+        env.state.core.window(wid).is_some_and(|w| w.stashed),
+        "zs-stayed-stashed",
+        "restore_stashed_window unstashed into stale focused_output during zero-output limbo",
+    )?;
+
+    let restored = env.add_output("DP-RESTORED", 0, None);
+    no_err("zs-restore-out", env.pump_app_obs(&mut app, &mut obs))?;
+    h.unset_minimized();
+    no_err("zs-unstash", env.pump_app_obs(&mut app, &mut obs))?;
+    check(
+        env.state
+            .core
+            .window(wid)
+            .is_some_and(|w| !w.stashed && w.output == restored),
+        "zs-unstashed-on-restored",
+        format!(
+            "expected unstashed on restored output {restored:?}, got {:?}",
+            env.state.core.window(wid).map(|w| (w.stashed, w.output))
+        ),
+    )?;
+    obs.release_resources();
+    Ok(())
+}
+
 pub fn run_probe(_app: &mut WorkspaceToplevelMgmtApp, kind: ProbeKind) -> Result<(), Failure> {
     match kind {
         ProbeKind::SandboxGatingEndToEnd => probe_sandbox_gating(),
@@ -1615,6 +1917,17 @@ pub fn run_probe(_app: &mut WorkspaceToplevelMgmtApp, kind: ProbeKind) -> Result
         ProbeKind::AllOutputsRemovedAndRestored => probe_all_outputs_removed_and_restored(),
         ProbeKind::ExtWorkspaceOutputLeaveAndStopAfterDestroy => {
             probe_ws_output_leave_and_stop_after_destroy()
+        }
+        ProbeKind::FullscreenUnfocusedOutputFocusInvariant => {
+            probe_fs_unfocused_output_focus_invariant()
+        }
+        ProbeKind::UnchangedMetadataCommitSkipsDone => probe_unchanged_metadata_commit_skips_done(),
+        ProbeKind::UnsupportedExtWorkspaceOpsDoNotStarveActivate => {
+            probe_unsupported_ws_ops_do_not_starve_activate()
+        }
+        ProbeKind::BatchedExtWorkspaceCommitSyncsOnce => probe_batched_ws_commit_syncs_once(),
+        ProbeKind::ZeroOutputLimboBlocksRestoreStashedFallback => {
+            probe_zero_output_limbo_blocks_restore_stashed_fallback()
         }
     }
 }

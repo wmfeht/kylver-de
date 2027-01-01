@@ -228,6 +228,11 @@ impl KylverState {
             .unwrap_or_default()
     }
 
+    #[must_use]
+    pub fn window_placement_rule_id(&self, id: WindowId) -> Option<&str> {
+        self.window_placement_rule_ids.get(&id).map(String::as_str)
+    }
+
     pub fn record_window_placement(
         &mut self,
         id: WindowId,
@@ -422,11 +427,12 @@ impl KylverState {
             .get(&id)
             .map(raw_managed_window_size_hints)
             .unwrap_or(WindowSizeHints::UNCONSTRAINED);
-        let effective_committed = if prefer_rule_size && initial_size.is_some() {
-            Size::default()
-        } else {
-            committed_size
-        };
+        let effective_committed =
+            if prefer_rule_size && (initial_size.is_some() || existing_floating_rect.is_some()) {
+                Size::default()
+            } else {
+                committed_size
+            };
         let desired = compute_dialog_desired_size(
             anchor_rect,
             &DialogSizeSpec {
