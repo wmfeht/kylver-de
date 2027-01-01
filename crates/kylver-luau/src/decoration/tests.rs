@@ -46,8 +46,10 @@ fn bundled_chrome_packs_load_in_canonical_order_and_resolve_distinct_recipes() {
 
     let def = reg.resolve(&focused_ctx);
     assert_eq!(def.titlebar.height, Some(41.0));
-    assert_eq!(def.titlebar.button_side, ButtonSide::Right);
-    assert_eq!(def.titlebar.button_style, ButtonStyle::Icons);
+    assert_eq!(
+        (def.titlebar.button_side, def.titlebar.button_style),
+        (ButtonSide::Right, ButtonStyle::Icons)
+    );
     assert_eq!(
         def.titlebar.buttons,
         vec![
@@ -56,8 +58,9 @@ fn bundled_chrome_packs_load_in_canonical_order_and_resolve_distinct_recipes() {
             TitlebarButton::Close
         ]
     );
-    assert_eq!(def.tab_strip.style, TabStyle::Pills);
-    assert_eq!(def.tab_strip.close_visibility, TabCloseVisibility::Always);
+    let tabs = def.tab_strip;
+    assert_eq!(tabs.style, TabStyle::Pills);
+    assert_eq!(tabs.close_visibility, TabCloseVisibility::Always);
 
     let mut reg = reg;
     assert_eq!(
@@ -71,29 +74,56 @@ fn bundled_chrome_packs_load_in_canonical_order_and_resolve_distinct_recipes() {
         compact.titlebar.buttons,
         vec![TitlebarButton::Maximize, TitlebarButton::Close]
     );
-    assert_eq!(compact.tab_strip.style, TabStyle::Compact);
-    assert_eq!(
-        compact.tab_strip.close_visibility,
-        TabCloseVisibility::Hover
-    );
-    assert_eq!(compact.tab_strip.close_size, Some(24.0));
+    let tabs = compact.tab_strip;
+    assert_eq!(tabs.style, TabStyle::Compact);
+    assert_eq!(tabs.close_visibility, TabCloseVisibility::Hover);
+    assert_eq!(tabs.close_size, Some(24.0));
+}
 
+#[test]
+fn bundled_left_keeps_traffic_light_targets_adjacent_across_focus_changes() {
+    let mut reg = DecorationPluginRegistry::discover(vec![bundled_decorations_dir()], None);
     assert_eq!(reg.set_active("left").expect("left"), "kylver.left");
+    let focused_ctx = WindowDecorationContext {
+        focused: true,
+        chrome_mode: ChromeMode::Titlebar,
+        ..WindowDecorationContext::default()
+    };
     let left = reg.resolve(&focused_ctx);
-    assert_eq!(left.titlebar.height, Some(38.0));
-    assert_eq!(left.titlebar.title_align, TitlebarAlign::Center);
-    assert_eq!(left.titlebar.button_side, ButtonSide::Left);
-    assert_eq!(left.titlebar.button_style, ButtonStyle::Dots);
+    let inactive = reg.resolve(&WindowDecorationContext {
+        focused: false,
+        ..focused_ctx
+    });
+    for bar in [&left.titlebar, &inactive.titlebar] {
+        assert_eq!(bar.height, Some(28.0));
+        assert_eq!(bar.padding_x, Some(4.0));
+        assert_eq!((bar.button_size, bar.button_gap), (Some(20.0), Some(0.0)));
+    }
+    assert_ne!(left.titlebar.background, inactive.titlebar.background);
+    let inactive_light = reg.resolve(&WindowDecorationContext {
+        focused: false,
+        is_light: true,
+        ..focused_ctx
+    });
+    assert_eq!(inactive_light.titlebar.background, ChromeBackground::Raised);
+
+    let bar = left.titlebar;
+    assert_eq!(bar.title_align, TitlebarAlign::Center);
     assert_eq!(
-        left.titlebar.buttons,
+        (bar.button_side, bar.button_style),
+        (ButtonSide::Left, ButtonStyle::Dots)
+    );
+    assert_eq!(
+        bar.buttons,
         vec![
             TitlebarButton::Close,
             TitlebarButton::Minimize,
             TitlebarButton::Maximize
         ]
     );
-    assert_eq!(left.tab_strip.style, TabStyle::Folders);
-    assert_eq!(left.tab_strip.close_visibility, TabCloseVisibility::Active);
+    let tabs = left.tab_strip;
+    assert_eq!(tabs.style, TabStyle::Folders);
+    assert_eq!(tabs.close_visibility, TabCloseVisibility::Active);
 
     let urgent_ctx = WindowDecorationContext {
         urgent: true,
@@ -108,10 +138,7 @@ fn bundled_chrome_packs_load_in_canonical_order_and_resolve_distinct_recipes() {
     );
 }
 
-#[test]
-fn conditional_rules_match_app_id_floating_chrome_and_colors() {
-    let tmp = TempDir::new().expect("tempdir");
-    let script = r##"
+const CONDITIONAL_RULES: &str = r##"
 --!strict
 return {
 	base = {
@@ -144,7 +171,11 @@ return {
 	},
 }
 "##;
-    let dir = write_pack(tmp.path(), "custom", "user.custom", script);
+
+#[test]
+fn conditional_rules_match_app_id_floating_chrome_and_colors() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = write_pack(tmp.path(), "custom", "user.custom", CONDITIONAL_RULES);
     let plugin = LuauDecorationPlugin::load_dir(&dir).expect("load custom pack");
 
     let base_ctx = WindowDecorationContext {
@@ -168,10 +199,11 @@ return {
         base.titlebar.background,
         ChromeBackground::Color(ColorRef::Rgba(_))
     ));
-    assert_eq!(base.tab_strip.style, TabStyle::Underline);
-    assert_eq!(base.tab_strip.truncate, TabTruncation::Clip);
+    let tabs = base.tab_strip;
+    assert_eq!(tabs.style, TabStyle::Underline);
+    assert_eq!(tabs.truncate, TabTruncation::Clip);
     assert_eq!(
-        base.tab_strip.hover_background,
+        tabs.hover_background,
         Some(ColorRef::token("surface.elevated"))
     );
 
@@ -237,8 +269,10 @@ return {
     let dir = write_pack(tmp.path(), "hybrid", "user.hybrid", script);
     let plugin = LuauDecorationPlugin::load_dir(&dir).expect("load hybrid pack");
     let spec = plugin.resolve(&WindowDecorationContext::default());
-    assert_eq!(spec.titlebar.height, Some(36.0));
+    assert_eq!(
+        (spec.titlebar.height, spec.titlebar.padding_x),
+        (Some(36.0), Some(12.0))
+    );
     assert_eq!(spec.titlebar.button_style, ButtonStyle::Dots);
-    assert_eq!(spec.titlebar.padding_x, Some(12.0));
     assert_eq!(spec.tab_strip.style, TabStyle::Compact);
 }
