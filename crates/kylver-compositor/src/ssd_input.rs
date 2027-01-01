@@ -279,7 +279,7 @@ pub fn build_ssd_window_spec_with_policy(
         chrome_mode,
         chrome,
         state: ssd_state,
-        is_floating: win.floating,
+        is_floating: state.uses_floating_placement(win),
         is_maximized,
         pose,
         tabs,
@@ -842,7 +842,7 @@ fn resolve_window_hit_geometry(
     SsdHitGeometry {
         chrome_mode,
         state: ssd_state,
-        is_floating: win.floating,
+        is_floating: state.uses_floating_placement(win),
         is_maximized,
         is_fullscreen: win.fullscreen,
         width: pose.rect.width,

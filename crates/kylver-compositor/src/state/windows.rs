@@ -313,7 +313,7 @@ impl KylverState {
         }
     }
 
-    pub(super) fn uses_floating_placement(&self, window: &kylver_core::WindowState) -> bool {
+    pub(crate) fn uses_floating_placement(&self, window: &kylver_core::WindowState) -> bool {
         window.floating
             || self
                 .core

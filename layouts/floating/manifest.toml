@@ -1,13 +1,17 @@
+# SPDX-License-Identifier: MIT
 id = "kylver.floating"
 name = "Floating"
-version = "0.1.0"
+version = "0.2.0"
 kind = "layout"
 entry = "layout.luau"
 icon = "layout-floating"
 focus_policy = "click"
-description = "Free-floating cascaded window layout with per-window position/size memory and focus raise."
+description = "Drag to an edge for a half or a corner for a quarter. Drag a shared edge to resize both sides."
 
 [defaults]
 width_ratio = 0.68
 height_ratio = 0.72
 cascade_step_px = 36
+edge_trigger_px = 16
+corner_reach_px = 96
+magnet_px = 8

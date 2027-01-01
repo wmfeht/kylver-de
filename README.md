@@ -89,6 +89,8 @@ Hold `Mod` unless noted:
 | Toggle Do Not Disturb / Dismiss notification | `Shift+N` / `Ctrl+N` |
 | Lock session / Quit session | `Esc` / `Shift+E` |
 
+On the **`floating`** layout, drag a titlebar to a screen edge for a half or a corner for a quarter. Release to accept the preview. Drag a shared border to resize both sides while keeping the configured gaps. Drag the titlebar away to restore the previous size. From the terminal, use `kylverctl layout cmd snap zone=top-right` or `kylverctl layout cmd unsnap`.
+
 On the **`scroll`** layout: `Mod+G` toggles column tabs, `Mod+R` cycles preset widths, `Mod+Ctrl+M` maximizes a column, `Mod+[` / `Mod+]` move windows into or out of adjacent columns, and `Mod+Ctrl+1–0` moves an entire column to a workspace.
 
 ### Launcher Prefixes

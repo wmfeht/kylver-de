@@ -98,10 +98,11 @@ pub(crate) fn handle_begin_move(
         .state
         .output_at(pointer.0, pointer.1)
         .or(Some(origin_output));
-    let was_floating = win_floating || ctx.state.is_workspace_key_floating_layout(key);
+    let floating_layout = ctx.state.is_workspace_key_floating_layout(key);
+    let was_floating = win_floating || floating_layout;
     ctx.state.focused = Some(window_id);
 
-    let handled = if was_floating {
+    let handled = if win_floating && !floating_layout {
         false
     } else {
         dispatch_plugin_drag_begin(ctx, key, DragKind::Move, (window_id, pointer, None))
@@ -146,7 +147,7 @@ pub(crate) fn handle_begin_resize(
         .filter(|e| !e.is_empty())
         .unwrap_or_else(|| ResizeEdges::from_pointer(start_rect, pointer));
 
-    let handled = if win_floating || floating_layout {
+    let handled = if win_floating && !floating_layout {
         false
     } else {
         dispatch_plugin_drag_begin(
@@ -160,6 +161,9 @@ pub(crate) fn handle_begin_resize(
     ctx.state.drag_plugin_handled = handled;
 
     if handled {
+        if floating_layout {
+            ctx.state.return_home_bookmarks.remove(&window_id);
+        }
         grab_resize::start_plugin_resize_grab(
             ctx,
             window_id,
@@ -404,9 +408,20 @@ fn dispatch_plugin_drag_end(
 
 fn end_plugin_grab(ctx: &mut ReduceCtx<'_, '_>, grab: ActiveGrab) {
     reset_grab_flags(ctx.state);
-    let (kind, window_id, pointer, cross_target) = extract_plugin_grab_end(ctx.state, grab);
+    let (kind, window_id, pointer, cross_target) = extract_plugin_grab_end(ctx.state, &grab);
     dispatch_plugin_drag_end(ctx, (kind, window_id, pointer), cross_target.is_some());
-    if let Some(target_out) = cross_target
+    if matches!(
+        grab,
+        ActiveGrab::Move {
+            was_floating: true,
+            ..
+        }
+    ) {
+        ctx.state.return_home_bookmarks.remove(&window_id);
+        if cross_target.is_some() {
+            end_builtin_move_grab(ctx, grab);
+        }
+    } else if let Some(target_out) = cross_target
         && let Some(target_ws) = ctx
             .state
             .outputs
@@ -423,9 +438,9 @@ fn end_plugin_grab(ctx: &mut ReduceCtx<'_, '_>, grab: ActiveGrab) {
 
 fn extract_plugin_grab_end(
     state: &CompositorState,
-    grab: ActiveGrab,
+    grab: &ActiveGrab,
 ) -> (DragKind, WindowId, (f32, f32), Option<OutputId>) {
-    match grab {
+    match *grab {
         ActiveGrab::Move {
             window,
             current_pointer,
@@ -567,14 +582,14 @@ pub(crate) fn handle_cancel_grab(ctx: &mut ReduceCtx<'_, '_>) {
     ctx.state.drop_preview = None;
     ctx.state.snap_tiled_springs = false;
     if ctx.state.drag_plugin_handled {
-        cancel_plugin_grab(ctx, grab);
+        cancel_plugin_grab(ctx, &grab);
     } else if let ActiveGrab::Resize { .. } = grab {
         grab_resize::revert_builtin_resize_grab(ctx.state, grab);
     }
     ctx.layout_dirty = true;
 }
 
-fn cancel_plugin_grab(ctx: &mut ReduceCtx<'_, '_>, grab: ActiveGrab) {
+fn cancel_plugin_grab(ctx: &mut ReduceCtx<'_, '_>, grab: &ActiveGrab) {
     reset_grab_flags(ctx.state);
     let (kind, window_id, pointer, _) = extract_plugin_grab_end(ctx.state, grab);
     dispatch_plugin_drag_end(ctx, (kind, window_id, pointer), true);
@@ -644,9 +659,9 @@ pub(crate) fn apply_active_move_pose(state: &mut CompositorState) {
     win.desired_pose.opacity = 0.94;
     win.desired_pose.hidden = false;
     win.desired_pose.tab_strip = None;
-    win.desired_pose.chrome = if is_floating_ws {
-        WindowChrome::Titlebar
-    } else {
-        WindowChrome::None
-    };
+    if is_floating_ws {
+        win.desired_pose.chrome = WindowChrome::Titlebar;
+    } else if !state.drag_plugin_handled {
+        win.desired_pose.chrome = WindowChrome::None;
+    }
 }

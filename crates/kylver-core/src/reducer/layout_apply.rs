@@ -558,19 +558,18 @@ fn apply_workspace_layout(
     move_ctx: (Option<WorkspaceKey>, Option<PreviewSwap>),
 ) {
     let key = target.key;
-    if state.overview.active
-        && key.output == state.focused_output
-        && key.index == state.overview.workspace
-    {
-        return;
-    }
     let (active_tiled_move_key, preview_swap) = move_ctx;
     let mut input = state.layout_input_for_key(key);
     let is_preview_ws = preview_swap
         .filter(|p| p.key == key)
         .is_some_and(|p| swap_layout_input_windows(&mut input.windows, p.a, p.b));
     let preserve_tiled_rect = is_preview_ws || active_tiled_move_key == Some(key);
-    let computed_poses = compute_poses_with_fallback(layout, &input);
+    let plugin_poses = layout
+        .as_deref_mut()
+        .and_then(|engine| engine.compute(&input).ok());
+    let save_bounds = plugin_poses.is_some() && !state.drag_plugin_handled;
+    let computed_poses =
+        plugin_poses.unwrap_or_else(|| MasterFallbackLayout.compute(&input).unwrap_or_default());
 
     let usable_rect = compute_usable_rect(target);
     let offset = (
@@ -582,22 +581,30 @@ fn apply_workspace_layout(
         state,
         computed_poses,
         (key, offset, usable_rect),
-        (is_floating_ws, preserve_tiled_rect),
+        (
+            FloatingPoseMode::new(is_floating_ws, save_bounds),
+            preserve_tiled_rect,
+        ),
     );
     apply_fallback_floating_poses(state, key, (usable_rect, is_floating_ws), &handled_floating);
     apply_fullscreen_poses(state, key, target.out_rect);
 }
 
-fn compute_poses_with_fallback(
-    layout: &mut Option<&mut dyn LayoutEngine>,
-    input: &crate::layout_engine::LayoutInput,
-) -> LayoutOutput {
-    if let Some(engine) = layout.as_deref_mut()
-        && let Ok(poses) = engine.compute(input)
-    {
-        return poses;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatingPoseMode {
+    TiledWorkspace,
+    Temporary,
+    Persist,
+}
+
+impl FloatingPoseMode {
+    const fn new(floating: bool, save_bounds: bool) -> Self {
+        match (floating, save_bounds) {
+            (false, _) => Self::TiledWorkspace,
+            (true, false) => Self::Temporary,
+            (true, true) => Self::Persist,
+        }
     }
-    MasterFallbackLayout.compute(input).unwrap_or_default()
 }
 
 fn compute_usable_rect(target: WorkspaceLayoutTarget) -> Rect {
@@ -615,10 +622,10 @@ fn apply_computed_poses(
     state: &mut CompositorState,
     computed_poses: LayoutOutput,
     geom: (WorkspaceKey, (f32, f32), Rect),
-    flags: (bool, bool),
+    flags: (FloatingPoseMode, bool),
 ) -> BTreeSet<WindowId> {
     let (key, (offset_x, offset_y), usable_rect) = geom;
-    let (is_floating_ws, preserve_tiled_rect) = flags;
+    let (mode, preserve_tiled_rect) = flags;
     let top_maximized_tiled = focus::top_maximized_tiled_on_key(state, key);
     let mut max_tiled_z = MAXIMIZED_TILED_Z;
     let mut handled_floating = BTreeSet::new();
@@ -633,10 +640,10 @@ fn apply_computed_poses(
             continue;
         }
         if win.floating {
-            apply_floating_window_pose(win, pose, usable_rect, (is_floating_ws, false));
+            apply_floating_window_pose(win, pose, usable_rect, mode);
             handled_floating.insert(id);
-        } else if is_floating_ws {
-            apply_floating_window_pose(win, pose, usable_rect, (true, true));
+        } else if mode != FloatingPoseMode::TiledWorkspace {
+            apply_floating_window_pose(win, pose, usable_rect, mode);
         } else {
             if !preserve_tiled_rect {
                 win.tiled_rect = pose.rect;
@@ -661,19 +668,22 @@ fn apply_floating_window_pose(
     win: &mut WindowState,
     mut pose: WindowPose,
     usable_rect: Rect,
-    (is_floating_ws, is_floating_ws_member): (bool, bool),
+    mode: FloatingPoseMode,
 ) {
-    pose.chrome = resolve_floating_pose_chrome(pose.chrome, is_floating_ws);
+    pose.chrome =
+        resolve_floating_pose_chrome(pose.chrome, mode != FloatingPoseMode::TiledWorkspace);
     if win.maximized && !win.fullscreen {
-        apply_maximized_floating_pose(win, &mut pose, usable_rect, is_floating_ws_member);
+        apply_maximized_floating_pose(win, &mut pose, usable_rect, !win.floating);
         win.desired_pose = pose;
         return;
     }
-    if let Some(saved) = win.floating_rect {
-        let collapsed = pose.rect.width <= 1.0 || pose.rect.height <= 1.0;
-        if is_floating_ws_member || collapsed {
-            pose.rect = saved;
-        }
+    let collapsed = pose.rect.width <= 1.0 || pose.rect.height <= 1.0;
+    if let Some(saved) = win.floating_rect.filter(|_| collapsed) {
+        pose.rect = saved;
+    }
+    // Keep all saved bounds intact until a shared resize or move is committed.
+    if mode == FloatingPoseMode::Persist && !win.fullscreen {
+        win.floating_rect = Some(pose.rect);
     }
     win.desired_pose = pose;
 }
