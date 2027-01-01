@@ -3,6 +3,7 @@
 mod checks;
 mod choices;
 mod hdr;
+mod theme_picker;
 
 use std::sync::mpsc;
 
@@ -13,7 +14,7 @@ use kylver_services::{
 use kylver_shell_core::{ShellAction, ShellDispatcher};
 use kylver_shell_ui::{
     ClipboardModalAction, ClipboardModalState, EmojiPickerAction, EmojiPickerState,
-    HdrPopoverSurface, OsdAction, OsdPayload, OsdState,
+    HdrPopoverSurface, OsdAction, OsdPayload, OsdState, ThemePickerAction, ThemePickerOverlay,
 };
 use serde::{Deserialize, Serialize};
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
@@ -112,6 +113,22 @@ pub enum OverlayAction {
     HdrSetVisible(bool),
     HdrKey(u8),
     HdrStepFrame,
+    ThemeOpen {
+        filter: String,
+    },
+    ThemeClose,
+    ThemeType(String),
+    ThemeBackspace,
+    ThemeClearFilter,
+    ThemeEscape,
+    ThemeStep(isize),
+    ThemeSetViewport {
+        width: f32,
+        height: f32,
+        font_scale: f32,
+        preset_idx: usize,
+        roundness: Option<f32>,
+    },
 }
 
 pub struct OverlayApp {
@@ -123,6 +140,9 @@ pub struct OverlayApp {
     pub hdr_dispatcher: ShellDispatcher,
     pub hdr_rx: mpsc::Receiver<ShellAction>,
     pub hdr_last_seq: u32,
+    pub theme_picker: ThemePickerOverlay,
+    pub theme_viewport: theme_picker::ThemeViewport,
+    pub theme_dirty: bool,
     pub invariant_err: Option<(String, String)>,
 }
 
@@ -288,6 +308,14 @@ impl OverlayApp {
             | OsdClearIdentify
             | OsdHide(_)
             | OsdTick(_) => self.apply_osd(action),
+            ThemeOpen { .. }
+            | ThemeClose
+            | ThemeType(_)
+            | ThemeBackspace
+            | ThemeClearFilter
+            | ThemeEscape
+            | ThemeStep(_)
+            | ThemeSetViewport { .. } => self.apply_theme(action),
             other => self.apply_hdr(other),
         }
     }
@@ -507,6 +535,13 @@ impl Host for OverlayHost {
             let dispatcher = ShellDispatcher::from_mpsc(tx);
             let hdr = HdrPopoverSurface::new(dispatcher.clone())
                 .map_err(|e| Failure::assert("hdr-popover-init", format!("{e}")))?;
+            let theme_picker = ThemePickerOverlay::new(
+                None,
+                kylver_shell_ui::default_image_cache(),
+                dispatcher.clone(),
+            );
+            theme_picker
+                .dispatch_action(ThemePickerAction::SyncThemes(theme_picker::sample_catalog()));
             Ok(OverlayApp {
                 clipboard: ClipboardModalState::default(),
                 emoji: EmojiPickerState::default(),
@@ -516,6 +551,9 @@ impl Host for OverlayHost {
                 hdr_dispatcher: dispatcher,
                 hdr_rx: rx,
                 hdr_last_seq: 0,
+                theme_picker,
+                theme_viewport: theme_picker::ThemeViewport::default(),
+                theme_dirty: false,
                 invariant_err: None,
             })
         })

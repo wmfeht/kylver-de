@@ -174,7 +174,7 @@ fn check_osd_json(o: &OsdState) -> Result<(), Failure> {
 }
 
 impl OverlayApp {
-    pub(super) fn validate(&self) -> Result<(), Failure> {
+    pub(super) fn validate(&mut self) -> Result<(), Failure> {
         if let Some((ref name, ref msg)) = self.invariant_err {
             return Err(Failure::assert(name.clone(), msg.clone()));
         }
@@ -189,6 +189,7 @@ impl OverlayApp {
         check_emoji_state(&self.emoji)?;
         check_osd_phase(&self.osd)?;
         check_osd_percent(&self.osd)?;
-        check_osd_json(&self.osd)
+        check_osd_json(&self.osd)?;
+        self.check_theme_picker()
     }
 }

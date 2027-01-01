@@ -147,7 +147,7 @@ fn device_matches_target(
     let Some(meta) = snap.routing.device_meta.get(&dev.id) else {
         return false;
     };
-    if meta.device_key != device_key {
+    if device_key.trim().is_empty() || meta.device_key != device_key {
         return false;
     }
     match port.map(str::trim).filter(|s| !s.is_empty()) {
