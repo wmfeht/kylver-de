@@ -792,6 +792,8 @@ impl KylverState {
         if ctx.should_broadcast {
             self.sync_all_window_output_memberships();
             self.push_shell_state_snapshot();
+            crate::ext_workspace::sync_ext_workspaces(self);
+            crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(self);
         }
         self.sync_lock_state_broadcast();
         self.recompute_idle_inhibition(Instant::now());
@@ -1045,6 +1047,7 @@ impl KylverState {
         };
         let (app_id, title) = managed_window_metadata(managed);
         self.foreign_toplevels.update_metadata(id, &title, &app_id);
+        crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(self);
         let changed = self
             .core
             .window(id)

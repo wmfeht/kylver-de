@@ -249,7 +249,12 @@ impl KylverState {
     }
 }
 
-impl OutputHandler for KylverState {}
+impl OutputHandler for KylverState {
+    fn output_bound(&mut self, output: smithay::output::Output, wl_output: wl_output::WlOutput) {
+        crate::ext_workspace::on_wl_output_bound(self, &output, &wl_output);
+        crate::wlr_foreign_toplevel::on_wl_output_bound(self, &output, &wl_output);
+    }
+}
 
 impl XdgShellHandler for KylverState {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
@@ -452,6 +457,7 @@ impl XdgShellHandler for KylverState {
         if !self.relocate_unmapped_child_to_parent_workspace(id) {
             self.finish_child_placement(id, false);
         }
+        crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(self);
     }
 }
 

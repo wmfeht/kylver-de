@@ -138,6 +138,8 @@ impl KylverState {
         }
         self.reposition_pointer_after_output_add(id, had_independent);
         self.push_shell_state_snapshot();
+        crate::ext_workspace::sync_ext_workspaces(self);
+        crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(self);
         self.needs_redraw = true;
         id
     }
@@ -188,6 +190,8 @@ impl KylverState {
         let time_ms = self.elapsed_ms();
         self.refresh_pointer_focus(time_ms);
         self.push_shell_state_snapshot();
+        crate::ext_workspace::sync_ext_workspaces(self);
+        crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(self);
         self.needs_redraw = true;
         Some(removed)
     }
@@ -357,6 +361,8 @@ impl KylverState {
         }
         self.sync_image_copy_cursors();
         self.push_shell_state_snapshot();
+        crate::ext_workspace::sync_ext_workspaces(self);
+        crate::wlr_foreign_toplevel::sync_wlr_foreign_toplevels(self);
         self.needs_redraw = true;
     }
 
