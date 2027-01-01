@@ -70,8 +70,7 @@ pub(crate) fn validate_warp_coords(
 }
 
 fn surface_accepts_input_point(surface: &WlSurface, raw_local: Point<f64, Logical>) -> bool {
-    let surf_pt: Point<i32, Logical> =
-        (raw_local.x.floor() as i32, raw_local.y.floor() as i32).into();
+    let surf_pt: Point<i32, Logical> = raw_local.to_i32_round();
     with_states(surface, |states| {
         states
             .cached_state
@@ -88,14 +87,14 @@ fn resolved_surface_size(
     is_root: bool,
     placement: &WarpRootPlacement,
 ) -> Option<(f64, f64)> {
-    let fallback = is_root.then(|| placement.fallback_size()).flatten();
     if is_root && placement.is_x11() {
-        return fallback
+        return placement
+            .fallback_size()
             .filter(|sz| sz.width > 0 && sz.height > 0)
             .map(|sz| (f64::from(sz.width), f64::from(sz.height)));
     }
     with_states(surface, |states| {
-        surface_local_logical_size(states, is_root, fallback)
+        surface_local_logical_size(states, false, None)
     })
     .filter(|sz| sz.w > 0 && sz.h > 0)
     .map(|sz| (f64::from(sz.w), f64::from(sz.h)))
@@ -225,6 +224,9 @@ impl KylverState {
         }
         let placement = self.warp_root_placement(&target_root)?;
         let is_root = surface.id() == target_root.id();
+        if !is_root && resolved_surface_size(&target_root, true, &placement).is_none() {
+            return None;
+        }
         let (width, height) = resolved_surface_size(surface, is_root, &placement)?;
         let raw_local: Point<f64, Logical> = (x, y).into();
         let logical_local = unscale_client_point(raw_local, self.xwayland_surface_scale(surface));
@@ -293,11 +295,17 @@ impl KylverState {
             return None;
         }
         if req.global == req.unclamped_global {
+            if !req.placement.root_local_in_content(req.root_local) {
+                return None;
+            }
             return Some(requested_local);
         }
         // Unproject clamped global coordinates through the exact root placement so delivered
         // surface-local motion and region checks match the actual landed cursor position.
         let clamped_root_local = req.placement.unproject_root_local(req.global)?;
+        if !req.placement.root_local_in_content(clamped_root_local) {
+            return None;
+        }
         let clamped_raw_local: Point<f64, Logical> = (
             clamped_root_local.x - f64::from(focused_sub_offset.x),
             clamped_root_local.y - f64::from(focused_sub_offset.y),

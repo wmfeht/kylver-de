@@ -73,6 +73,13 @@ pub enum ProbeKind {
     DataControlCoexistence,
     TouchCancelDuringDrag,
     MaximizedAndTagRuleRestore,
+    OverlappingStartDrag,
+    TouchDragCancelOverAcceptingTarget,
+    TouchOriginDestroyMidDrag,
+    StashedAndFullscreenGuarded,
+    CrossOutputFocusValid,
+    MaximizedFloatingPreRectRestore,
+    HotkeyMidDragExcludesDraggedWindow,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -321,6 +328,13 @@ impl Test for ToplevelDragTest {
             ProbeKind::DataControlCoexistence,
             ProbeKind::TouchCancelDuringDrag,
             ProbeKind::MaximizedAndTagRuleRestore,
+            ProbeKind::OverlappingStartDrag,
+            ProbeKind::TouchDragCancelOverAcceptingTarget,
+            ProbeKind::TouchOriginDestroyMidDrag,
+            ProbeKind::StashedAndFullscreenGuarded,
+            ProbeKind::CrossOutputFocusValid,
+            ProbeKind::MaximizedFloatingPreRectRestore,
+            ProbeKind::HotkeyMidDragExcludesDraggedWindow,
         ] {
             out.push(Choice::exact(DragAction::RunProbe { kind }).weight(1));
         }

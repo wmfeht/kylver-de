@@ -65,11 +65,12 @@ fn inverse_pose_local_point(
     offset_y: f32,
     pos: Point<f64, Logical>,
 ) -> Option<(f64, f64)> {
+    const EDGE_EPS: f64 = 1e-9;
     pose.projected_corners()?;
     let (local_x, local_y) = pose.unproject_point_f64((offset_x, offset_y), (pos.x, pos.y))?;
-    let in_x = (0.0..f64::from(pose.rect.width)).contains(&local_x);
-    let in_y = (0.0..f64::from(pose.rect.height)).contains(&local_y);
-    (in_x && in_y).then_some((local_x, local_y))
+    let in_x = (-EDGE_EPS..f64::from(pose.rect.width)).contains(&local_x);
+    let in_y = (-EDGE_EPS..f64::from(pose.rect.height)).contains(&local_y);
+    (in_x && in_y).then_some((local_x.max(0.0), local_y.max(0.0)))
 }
 
 fn projected_popup_anchor_origin(
@@ -106,7 +107,7 @@ pub(crate) fn subsurface_root_and_offset(
         offset.x += loc.x;
         offset.y += loc.y;
         if parent == cur {
-            return Some((cur, offset));
+            return None;
         }
         cur = parent;
     }
@@ -163,6 +164,24 @@ impl WarpRootPlacement {
     }
 
     #[must_use]
+    pub(crate) fn root_local_in_content(&self, root_local: Point<f64, Logical>) -> bool {
+        let Self::ManagedWindow {
+            geo_offset,
+            content_size,
+            ..
+        } = self
+        else {
+            return true;
+        };
+        let content_x = root_local.x - f64::from(geo_offset.x);
+        let content_y = root_local.y - f64::from(geo_offset.y);
+        content_x >= 0.0
+            && content_y >= 0.0
+            && content_x < f64::from(content_size.width)
+            && content_y < f64::from(content_size.height)
+    }
+
+    #[must_use]
     pub(crate) fn project_root_local(
         &self,
         root_local: Point<f64, Logical>,
@@ -193,11 +212,9 @@ impl WarpRootPlacement {
                         - f64::from(geo_offset.x);
                     let pose_local_y = root_local.y + f64::from(insets.top + anchor_delta.1)
                         - f64::from(geo_offset.y);
-                    let (gx, gy) = pose.project_point_with_offset(
-                        *offset,
-                        (pose_local_x as f32, pose_local_y as f32),
-                    )?;
-                    Some((f64::from(gx), f64::from(gy)).into())
+                    let (gx, gy) =
+                        pose.project_point_with_offset_f64(*offset, (pose_local_x, pose_local_y))?;
+                    Some((gx, gy).into())
                 }
             }
         }
@@ -361,19 +378,26 @@ impl KylverState {
         let managed = self.windows.get(&win_id)?;
         let wl_surface = managed.wl_surface()?;
         let is_x11 = managed.as_wayland().is_none();
-        let geo_offset = if is_x11 {
-            (0, 0).into()
-        } else {
-            window_geometry_offset(&wl_surface)
-        };
+        let eff_geo = (!is_x11)
+            .then(|| super::effective_window_geometry(&wl_surface, None))
+            .flatten();
+        let geo_offset = eff_geo.map(|geo| geo.loc).unwrap_or_default();
         let insets = crate::ssd_input::window_content_insets(
             self,
             win_id,
             kylver_ssd::SsdNegotiationPolicy::default(),
         );
         let content_rect = insets.content_rect(pose.rect);
-        let content_w = content_rect.width.round() as i32;
-        let content_h = content_rect.height.round() as i32;
+        let (content_w, content_h) = match eff_geo {
+            Some(geo) => (
+                (content_rect.width.round() as i32).min(geo.size.w),
+                (content_rect.height.round() as i32).min(geo.size.h),
+            ),
+            None => (
+                content_rect.width.round() as i32,
+                content_rect.height.round() as i32,
+            ),
+        };
         if content_w <= 0 || content_h <= 0 {
             return None;
         }

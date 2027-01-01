@@ -357,6 +357,9 @@ impl KylverState {
                 time: time_msec,
             },
         );
+        if self.toplevel_drag.has_pending_finalize() {
+            self.flush_pending_toplevel_drag_finalize();
+        }
     }
 
     pub fn handle_touch_up(&mut self, slot: TouchSlot, time_msec: u32) {

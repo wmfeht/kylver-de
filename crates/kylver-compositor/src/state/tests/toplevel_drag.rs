@@ -1561,6 +1561,377 @@ fn can_start_drag_respects_input_owner_and_overview() {
 }
 
 #[test]
+fn overlapping_start_drag_is_rejected_and_preserves_active_drag() {
+    let (mut display, mut state) = test_state("kylver-drag-overlap", Size::new(1280, 720));
+    let mut client = ProtoConn::connect(&mut display, &mut state, ClientState::default());
+    let (origin, origin_id, _b1) = client.map_window(&mut display, &mut state, (300, 200));
+    let (tab_a, tab_a_id, _b2) = client.map_window(&mut display, &mut state, (260, 180));
+    let (tab_b, _tab_b_id, _b3) = client.map_window(&mut display, &mut state, (260, 180));
+    state.dispatch(Action::FocusWindow { id: origin_id });
+    settle(&mut state);
+    let r = state
+        .core
+        .window(origin_id)
+        .expect("origin")
+        .desired_pose
+        .rect;
+    let (src_a, drag_a) = press_and_start_drag(
+        &mut display,
+        &mut state,
+        &mut client,
+        &origin.surface,
+        (f64::from(r.x + 40.0), f64::from(r.y + 40.0)),
+        10,
+    );
+    drag_a.attach(&tab_a.top, 10, 10);
+    client.pump(&mut display, &mut state);
+    assert!(state.toplevel_drag.is_dragged_window(tab_a_id));
+
+    let serial = client.data.last_press_serial.expect("press serial");
+    let qh = client.handle();
+    let src_b = client
+        .data
+        .ddm
+        .as_ref()
+        .expect("ddm")
+        .create_data_source(&qh, ());
+    let drag_b = client
+        .data
+        .drag_mgr
+        .as_ref()
+        .expect("mgr")
+        .get_xdg_toplevel_drag(&src_b, &qh, ());
+    drag_b.attach(&tab_b.top, 10, 10);
+    client.data.data_device.as_ref().expect("dd").start_drag(
+        Some(&src_b),
+        &origin.surface,
+        None,
+        serial,
+    );
+    client.pump(&mut display, &mut state);
+
+    assert_eq!(client.data.cancelled_count, 1);
+    assert!(state.dnd_active);
+    assert!(state.toplevel_drag.is_dragged_window(tab_a_id));
+
+    state.apply_pointer_button(0x110, ButtonState::Released, 20);
+    client.pump(&mut display, &mut state);
+    assert!(!state.dnd_active);
+    assert!(!state.toplevel_drag.has_active_drag());
+    drag_b.destroy();
+    src_b.destroy();
+    drag_a.destroy();
+    src_a.destroy();
+    client.pump(&mut display, &mut state);
+}
+
+#[test]
+fn touch_drag_cancel_over_accepting_target_delivers_cancelled_not_drop() {
+    use smithay::backend::input::TouchSlot;
+
+    for mode in [
+        "cancel_dnd",
+        "touch_cancel",
+        "without_refocus",
+        "source_destroy",
+    ] {
+        let (mut display, mut state) =
+            test_state(&format!("kylver-touch-cancel-{mode}"), Size::new(1280, 720));
+        let mut src_client = ProtoConn::connect(&mut display, &mut state, ClientState::default());
+        let mut dst_client = ProtoConn::connect(&mut display, &mut state, ClientState::default());
+        dst_client.data.auto_accept_mime = Some("text/plain".to_owned());
+        dst_client.data.auto_accept_action = Some(DndAction::Move);
+
+        let (origin, origin_id, _b1) = src_client.map_window(&mut display, &mut state, (300, 200));
+        let (tab, tab_id, _b2) = src_client.map_window(&mut display, &mut state, (260, 180));
+        let (_dst, dst_id, _b3) = dst_client.map_window(&mut display, &mut state, (360, 260));
+        pump_pair(&mut src_client, &mut dst_client, &mut display, &mut state);
+        state.dispatch(Action::FocusWindow { id: origin_id });
+        settle(&mut state);
+        let origin_r = state
+            .core
+            .window(origin_id)
+            .expect("origin")
+            .desired_pose
+            .rect;
+        let dst_r = state.core.window(dst_id).expect("dst").desired_pose.rect;
+        let slot = TouchSlot::from(Some(2_u32));
+        src_client.data.last_touch_serial = None;
+        state.handle_touch_down(
+            slot,
+            (f64::from(origin_r.x + 40.0), f64::from(origin_r.y + 40.0)).into(),
+            10,
+        );
+        state.handle_touch_frame();
+        pump_pair(&mut src_client, &mut dst_client, &mut display, &mut state);
+        let serial = src_client.data.last_touch_serial.expect("touch serial");
+        let qh = src_client.handle();
+        let src = src_client
+            .data
+            .ddm
+            .as_ref()
+            .expect("ddm")
+            .create_data_source(&qh, ());
+        src.offer("text/plain".to_owned());
+        src.set_actions(DndAction::Move);
+        let drag = src_client
+            .data
+            .drag_mgr
+            .as_ref()
+            .expect("mgr")
+            .get_xdg_toplevel_drag(&src, &qh, ());
+        drag.attach(&tab.top, 20, 20);
+        src_client
+            .data
+            .data_device
+            .as_ref()
+            .expect("dd")
+            .start_drag(Some(&src), &origin.surface, None, serial);
+        pump_pair(&mut src_client, &mut dst_client, &mut display, &mut state);
+
+        state.handle_touch_motion(
+            slot,
+            (f64::from(dst_r.x + 80.0), f64::from(dst_r.y + 80.0)).into(),
+            20,
+        );
+        state.handle_touch_frame();
+        pump_pair(&mut src_client, &mut dst_client, &mut display, &mut state);
+        assert!(dst_client.data.dnd_enter_count >= 1, "{mode}: entered dst");
+
+        match mode {
+            "cancel_dnd" => state.cancel_dnd(SERIAL_COUNTER.next_serial(), 30),
+            "touch_cancel" => state.handle_touch_cancel(slot),
+            "without_refocus" => {
+                state.cancel_dnd_without_refocus(SERIAL_COUNTER.next_serial(), 30);
+            }
+            "source_destroy" => {
+                src.destroy();
+            }
+            _ => unreachable!(),
+        }
+        pump_pair(&mut src_client, &mut dst_client, &mut display, &mut state);
+
+        assert_eq!(dst_client.data.drop_count, 0, "{mode}: must not emit drop");
+        assert_eq!(
+            src_client.data.drop_performed_count, 0,
+            "{mode}: must not emit dnd_drop_performed"
+        );
+        if mode != "source_destroy" {
+            assert!(
+                src_client.data.cancelled_count >= 1,
+                "{mode}: must emit cancelled"
+            );
+        }
+        assert!(!state.dnd_active, "{mode}: dnd inactive");
+        assert!(
+            !state.toplevel_drag.has_pending_finalize(),
+            "{mode}: flushed"
+        );
+        if mode == "source_destroy" {
+            assert_ne!(
+                state.window_placement_source(tab_id),
+                PlacementSource::UserOverride,
+                "{mode}: must not stamp UserOverride"
+            );
+        } else {
+            assert!(
+                !state.core.window(tab_id).expect("tab").floating,
+                "{mode}: tab restored tiled"
+            );
+        }
+        drag.destroy();
+        if mode != "source_destroy" {
+            src.destroy();
+        }
+        pump_pair(&mut src_client, &mut dst_client, &mut display, &mut state);
+    }
+}
+
+#[test]
+fn origin_destroy_during_touch_drag_cancels_and_flushes_attached_window() {
+    use smithay::backend::input::TouchSlot;
+
+    let (mut display, mut state) = test_state("kylver-drag-origin-destroy", Size::new(1280, 720));
+    let mut client = ProtoConn::connect(&mut display, &mut state, ClientState::default());
+    let (origin, origin_id, _b1) = client.map_window(&mut display, &mut state, (300, 200));
+    let (tab, tab_id, _b2) = client.map_window(&mut display, &mut state, (260, 180));
+    state.dispatch(Action::FocusWindow { id: origin_id });
+    settle(&mut state);
+    let r = state
+        .core
+        .window(origin_id)
+        .expect("origin")
+        .desired_pose
+        .rect;
+    let slot = TouchSlot::from(Some(3_u32));
+    state.handle_touch_down(
+        slot,
+        (f64::from(r.x + 40.0), f64::from(r.y + 40.0)).into(),
+        10,
+    );
+    state.handle_touch_frame();
+    client.pump(&mut display, &mut state);
+    let serial = client.data.last_touch_serial.expect("touch serial");
+    let qh = client.handle();
+    let src = client
+        .data
+        .ddm
+        .as_ref()
+        .expect("ddm")
+        .create_data_source(&qh, ());
+    let drag = client
+        .data
+        .drag_mgr
+        .as_ref()
+        .expect("mgr")
+        .get_xdg_toplevel_drag(&src, &qh, ());
+    drag.attach(&tab.top, 20, 20);
+    client.data.data_device.as_ref().expect("dd").start_drag(
+        Some(&src),
+        &origin.surface,
+        None,
+        serial,
+    );
+    client.pump(&mut display, &mut state);
+    assert!(state.toplevel_drag.is_dragged_window(tab_id));
+    assert_eq!(
+        state.core.window(tab_id).expect("tab").desired_pose.z_index,
+        1000
+    );
+
+    origin.top.destroy();
+    origin.xdg.destroy();
+    origin.surface.destroy();
+    client.pump(&mut display, &mut state);
+
+    assert!(!state.dnd_active);
+    assert!(!state.toplevel_drag.has_active_drag());
+    assert!(!state.toplevel_drag.has_pending_finalize());
+    assert!(!state.core.window(tab_id).expect("tab").floating);
+    assert_ne!(
+        state.core.window(tab_id).expect("tab").desired_pose.z_index,
+        1000
+    );
+    assert_ne!(
+        state.window_placement_source(tab_id),
+        PlacementSource::UserOverride
+    );
+    drag.destroy();
+    src.destroy();
+    client.pump(&mut display, &mut state);
+}
+
+#[test]
+fn maximized_floating_cancel_preserves_pre_maximize_rect_and_hotkey_refresh_excludes_dragged() {
+    let (mut display, mut state) = test_state("kylver-drag-max-pre-rect", Size::new(1280, 720));
+    add_second_output(&mut state);
+    let mut client = ProtoConn::connect(&mut display, &mut state, ClientState::default());
+    let (origin, origin_id, _b1) = client.map_window(&mut display, &mut state, (300, 200));
+    let (tab, tab_id, _b2) = client.map_window(&mut display, &mut state, (260, 180));
+    state.dispatch(Action::FocusWindow { id: origin_id });
+    let orig_rect = Rect::new(100.0, 120.0, 420.0, 320.0);
+    state.dispatch(Action::SetFloatingRect {
+        id: tab_id,
+        rect: orig_rect,
+    });
+    state.dispatch(Action::SetMaximized {
+        id: tab_id,
+        maximized: true,
+    });
+    settle(&mut state);
+
+    let r = state.core.window(tab_id).expect("tab").desired_pose.rect;
+    let (src, drag) = press_and_start_drag(
+        &mut display,
+        &mut state,
+        &mut client,
+        &tab.surface,
+        (f64::from(r.x + 60.0), f64::from(r.y + 60.0)),
+        10,
+    );
+    drag.attach(&tab.top, 20, 20);
+    client.pump(&mut display, &mut state);
+    state.apply_pointer_motion((300.0, 260.0).into(), 20);
+    client.pump(&mut display, &mut state);
+    let enters_before = client.data.dnd_enter_count;
+    state.refresh_pointer_focus(25);
+    client.pump(&mut display, &mut state);
+    assert_eq!(
+        client.data.dnd_enter_count, enters_before,
+        "refresh_pointer_focus must exclude active dragged window"
+    );
+
+    state.cancel_dnd(SERIAL_COUNTER.next_serial(), 30);
+    client.pump(&mut display, &mut state);
+    let restored = state.core.window(tab_id).expect("restored");
+    assert!(restored.maximized);
+    assert_eq!(restored.pre_maximize_floating_rect, Some(orig_rect));
+    state.dispatch(Action::SetMaximized {
+        id: tab_id,
+        maximized: false,
+    });
+    assert_eq!(
+        state.core.window(tab_id).expect("unmax").floating_rect,
+        Some(orig_rect)
+    );
+    drag.destroy();
+    src.destroy();
+    state.apply_pointer_button(0x110, ButtonState::Released, 40);
+    client.pump(&mut display, &mut state);
+
+    // Cross-output drag reconciles state.focused so it never points at Output 2 while Output 1 stays focused.
+    let second_out = state
+        .core
+        .outputs()
+        .keys()
+        .copied()
+        .find(|&id| id != state.core.focused_output())
+        .expect("second output");
+    state.dispatch(Action::FocusWindow { id: tab_id });
+    assert_eq!(state.core.focused_window(), Some(tab_id));
+    state.dispatch(Action::UpdateDraggedFloatingWindow {
+        id: tab_id,
+        rect: Rect::new(1400.0, 100.0, 420.0, 320.0),
+        target_output: Some(second_out),
+    });
+    let focused_after = state.core.focused_window();
+    assert_ne!(focused_after, Some(tab_id));
+    if let Some(fid) = focused_after {
+        assert_eq!(
+            state.core.window(fid).expect("focused").output,
+            state.core.focused_output()
+        );
+    }
+
+    // Fullscreen and stashed windows are ignored on drag attach and settle.
+    state.dispatch(Action::SetFullscreen {
+        id: tab_id,
+        fullscreen: true,
+    });
+    state.record_window_placement(tab_id, PlacementSource::Default, None);
+    let (src_fs, drag_fs) = press_and_start_drag(
+        &mut display,
+        &mut state,
+        &mut client,
+        &origin.surface,
+        (100.0, 100.0),
+        100,
+    );
+    drag_fs.attach(&tab.top, 10, 10);
+    client.pump(&mut display, &mut state);
+    assert!(!state.toplevel_drag.is_dragged_window(tab_id));
+    state.apply_pointer_button(0x110, ButtonState::Released, 110);
+    client.pump(&mut display, &mut state);
+    assert_ne!(
+        state.window_placement_source(tab_id),
+        PlacementSource::UserOverride
+    );
+    drag_fs.destroy();
+    src_fs.destroy();
+    client.pump(&mut display, &mut state);
+}
+
+#[test]
 fn pre_commit_drag_attach_discards_pending_session_restore() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (mut display, mut state) = test_state("kylver-drag-vs-restore", Size::new(1280, 720));

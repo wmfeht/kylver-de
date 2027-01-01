@@ -15,8 +15,9 @@ use tear_host::Failure;
 
 use super::clients::{InhibitAppClient, LockerClient, OsdShellClient};
 use super::probes::{
-    probe_already_inhibited_error, probe_layer_shell_cannot_inhibit,
-    probe_manager_destroy_keeps_inhibitor,
+    probe_already_inhibited_error, probe_double_bound_wl_seat, probe_layer_shell_cannot_inhibit,
+    probe_manager_destroy_keeps_inhibitor, probe_release_chord_snapshot_and_aliases,
+    probe_surface_gone_cleanup,
 };
 use super::{ChordChoice, ShortcutsInhibitAction, ShortcutsInhibitSnap};
 use crate::ime_vkb::ime_wire::ImeWireClient;
@@ -33,6 +34,10 @@ const EV_O: u32 = 24;
 const EV_LEFTCTRL: u32 = 29;
 const EV_LEFTALT: u32 = 56;
 const EV_F2: u32 = 60;
+const EV_PAGEUP: u32 = 104;
+const EV_PAGEDOWN: u32 = 109;
+const EV_INSERT: u32 = 110;
+const EV_DELETE: u32 = 111;
 const EV_LEFTMETA: u32 = 125;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +45,10 @@ enum ActiveChord {
     Super,
     CtrlAlt,
     Ctrl,
+    CtrlAltDel,
+    SuperPgDn,
+    SuperPgUp,
+    SuperIns,
 }
 
 impl ActiveChord {
@@ -48,6 +57,10 @@ impl ActiveChord {
             Self::Super => DEFAULT_RELEASE_CHORD,
             Self::CtrlAlt => "Ctrl+Alt+Escape",
             Self::Ctrl => "Ctrl+Escape",
+            Self::CtrlAltDel => "Ctrl+Alt+Del",
+            Self::SuperPgDn => "Super+PgDn",
+            Self::SuperPgUp => "Super+PgUp",
+            Self::SuperIns => "Super+Ins",
         }
     }
 
@@ -56,6 +69,10 @@ impl ActiveChord {
             Self::Super => &[EV_LEFTMETA, EV_ESC],
             Self::CtrlAlt => &[EV_LEFTCTRL, EV_LEFTALT, EV_ESC],
             Self::Ctrl => &[EV_LEFTCTRL, EV_ESC],
+            Self::CtrlAltDel => &[EV_LEFTCTRL, EV_LEFTALT, EV_DELETE],
+            Self::SuperPgDn => &[EV_LEFTMETA, EV_PAGEDOWN],
+            Self::SuperPgUp => &[EV_LEFTMETA, EV_PAGEUP],
+            Self::SuperIns => &[EV_LEFTMETA, EV_INSERT],
         }
     }
 }
@@ -230,6 +247,15 @@ impl ShortcutsInhibitApp {
             ShortcutsInhibitAction::ProbeLayerShellCannotInhibit => {
                 self.err = probe_layer_shell_cannot_inhibit();
             }
+            ShortcutsInhibitAction::ProbeDoubleBoundSeat => {
+                self.err = probe_double_bound_wl_seat();
+            }
+            ShortcutsInhibitAction::ProbeReleaseChordSnapshotAndAliases => {
+                self.err = probe_release_chord_snapshot_and_aliases();
+            }
+            ShortcutsInhibitAction::ProbeSurfaceGoneCleanup => {
+                self.err = probe_surface_gone_cleanup();
+            }
             ShortcutsInhibitAction::TeardownAndVerifyClean => self.teardown_and_verify_clean(),
         }
     }
@@ -320,10 +346,14 @@ impl ShortcutsInhibitApp {
                 }
             }
         }
-        if self.comp.state.core.is_overview_active() || self.comp.state.core.is_locked() {
+        if self.comp.state.core.is_locked() {
             for app in &mut self.apps {
                 app.deactivate_silently();
             }
+            return;
+        }
+        // Overview temporarily restores compositor ownership without clearing active_by_seat (#904 M3).
+        if self.comp.state.core.is_overview_active() {
             return;
         }
         if let Some(idx) = next
@@ -539,13 +569,19 @@ impl ShortcutsInhibitApp {
                 "super-o-restored-opens-overview",
                 "Super+O did not open Overview while compositor owned shortcuts",
             );
-        } else if self.comp.state.core.is_overview_active() && !was_overview {
-            for app in &mut self.apps {
-                app.deactivate_silently();
-            }
         }
         if was_overview && !self.comp.state.core.is_overview_active() {
+            let was_active = [self.apps[0].active, self.apps[1].active];
+            let _ = self.osd.drain_labels(&mut self.comp);
             self.sync_after_overview_close();
+            let labels = self.osd.drain_labels(&mut self.comp);
+            self.assert_no_restored_osd(&labels, "overview-close-super-o-no-restored-osd");
+            if self.focused_app.is_some_and(|idx| was_active[idx]) {
+                self.assert_no_inhibited_osd(
+                    &labels,
+                    "overview-close-super-o-no-dup-inhibited-osd",
+                );
+            }
         }
     }
 
@@ -818,6 +854,59 @@ impl ShortcutsInhibitApp {
                     ov.shortcuts.get_or_insert_default().release_chord = Some("Mod+Esc".to_owned());
                 })
             }
+            ChordChoice::CtrlAltDelAlias => {
+                self.active_chord = ActiveChord::CtrlAltDel;
+                self.expected_label = "Ctrl+Alt+Del".to_owned();
+                self.comp.state.update_input_override(|ov| {
+                    ov.shortcuts.get_or_insert_default().release_chord =
+                        Some("Ctrl+Alt+Del".to_owned());
+                })
+            }
+            ChordChoice::SuperPgDnAlias => {
+                self.active_chord = ActiveChord::SuperPgDn;
+                self.expected_label = "Super+PgDn".to_owned();
+                self.comp.state.update_input_override(|ov| {
+                    ov.shortcuts.get_or_insert_default().release_chord =
+                        Some("Super+PgDn".to_owned());
+                })
+            }
+            ChordChoice::SuperPgUpAlias => {
+                self.active_chord = ActiveChord::SuperPgUp;
+                self.expected_label = "Super+PgUp".to_owned();
+                self.comp.state.update_input_override(|ov| {
+                    ov.shortcuts.get_or_insert_default().release_chord =
+                        Some("Super+PgUp".to_owned());
+                })
+            }
+            ChordChoice::SuperInsAlias => {
+                self.active_chord = ActiveChord::SuperIns;
+                self.expected_label = "Super+Ins".to_owned();
+                self.comp.state.update_input_override(|ov| {
+                    ov.shortcuts.get_or_insert_default().release_chord =
+                        Some("Super+Ins".to_owned());
+                })
+            }
+            ChordChoice::InvalidUnknownKeysym
+            | ChordChoice::InvalidModifierShift
+            | ChordChoice::InvalidModifierLock
+            | ChordChoice::InvalidModifierLevel5 => {
+                let raw = match kind {
+                    ChordChoice::InvalidUnknownKeysym => "Super+Ecsape",
+                    ChordChoice::InvalidModifierShift => "Super+Shift_L",
+                    ChordChoice::InvalidModifierLock => "Super+Caps_Lock",
+                    ChordChoice::InvalidModifierLevel5 => "Super+ISO_Level5_Shift",
+                    _ => unreachable!(),
+                };
+                self.active_chord = ActiveChord::Super;
+                self.expected_label = DEFAULT_RELEASE_CHORD.to_owned();
+                let res = self.comp.state.update_input_override(|ov| {
+                    ov.shortcuts.get_or_insert_default().release_chord = Some(raw.to_owned());
+                });
+                if let Err(err) = res {
+                    self.set_error("set-release-chord", format!("config reload failed: {err}"));
+                }
+                return;
+            }
             ChordChoice::InvalidEmpty
             | ChordChoice::InvalidBareEscape
             | ChordChoice::InvalidShiftOnly
@@ -831,23 +920,52 @@ impl ShortcutsInhibitApp {
                 };
                 self.active_chord = ActiveChord::Super;
                 self.expected_label = DEFAULT_RELEASE_CHORD.to_owned();
-                self.comp.state.update_input_override(|ov| {
+                let res = self.comp.state.update_input_override(|ov| {
                     ov.shortcuts.get_or_insert_default().release_chord = Some(raw.to_owned());
-                })
+                });
+                if let Err(err) = res {
+                    self.set_error("set-release-chord", format!("config reload failed: {err}"));
+                    return;
+                }
+                let snap = self.comp.state.input_store.snapshot();
+                if snap.rejected_release_chord.as_deref() != Some(raw) {
+                    self.set_error(
+                        "release-chord-rejected-tracked",
+                        format!(
+                            "expected rejected_release_chord={raw:?}, got {:?}",
+                            snap.rejected_release_chord
+                        ),
+                    );
+                    return;
+                }
+                if snap.config.shortcuts.release_chord != self.expected_label {
+                    self.set_error(
+                        "release-chord-config-normalized",
+                        format!(
+                            "expected normalized release_chord {:?}, got {:?}",
+                            self.expected_label, snap.config.shortcuts.release_chord
+                        ),
+                    );
+                }
+                return;
             }
         };
         if let Err(err) = res {
             self.set_error("set-release-chord", format!("config reload failed: {err}"));
             return;
         }
-        let configured = self
-            .comp
-            .state
-            .input_store
-            .snapshot()
-            .config
-            .shortcuts
-            .release_chord;
+        let snap = self.comp.state.input_store.snapshot();
+        if snap.rejected_release_chord.is_some() {
+            self.set_error(
+                "valid-release-chord-not-rejected",
+                format!(
+                    "expected rejected_release_chord=None for {:?}, got {:?}",
+                    self.expected_label, snap.rejected_release_chord
+                ),
+            );
+            return;
+        }
+        let configured = snap.config.shortcuts.release_chord;
         if configured != self.expected_label {
             self.set_error(
                 "release-chord-config-normalized",
@@ -865,19 +983,23 @@ impl ShortcutsInhibitApp {
         }
         let _ = self.osd.drain_labels(&mut self.comp);
         if self.comp.state.core.is_overview_active() {
+            let was_active = [self.apps[0].active, self.apps[1].active];
             self.comp.state.dispatch(Action::CloseOverview {
                 mode: CloseOverviewMode::Cancel,
             });
             self.pump_all();
             self.sync_after_overview_close();
+            let labels = self.osd.drain_labels(&mut self.comp);
+            self.assert_no_restored_osd(&labels, "overview-close-silent");
+            if self.focused_app.is_some_and(|idx| was_active[idx]) {
+                self.assert_no_inhibited_osd(&labels, "overview-close-no-dup-inhibited-osd");
+            }
         } else {
             self.comp.state.dispatch(Action::OpenOverview);
             self.pump_all();
-            for app in &mut self.apps {
-                app.deactivate_silently();
-            }
             let labels = self.osd.drain_labels(&mut self.comp);
             self.assert_no_restored_osd(&labels, "overview-open-silent");
+            self.assert_no_inhibited_osd(&labels, "overview-open-no-inhibited-osd");
         }
     }
 
@@ -1081,6 +1203,18 @@ impl ShortcutsInhibitApp {
         }
     }
 
+    fn assert_no_inhibited_osd(&mut self, labels: &[String], check: &'static str) {
+        if labels
+            .iter()
+            .any(|l| l.starts_with("Shortcuts inhibited — press "))
+        {
+            self.set_error(
+                check,
+                format!("unexpected duplicate \"Shortcuts inhibited\" OSD: {labels:?}"),
+            );
+        }
+    }
+
     fn check_oracle_invariants(&self) -> Option<Failure> {
         for (i, app) in self.apps.iter().enumerate() {
             if let Some(err) = app.client.conn.protocol_error() {
@@ -1132,5 +1266,23 @@ impl ShortcutsInhibitApp {
             ));
         }
         None
+    }
+}
+
+impl Drop for ShortcutsInhibitApp {
+    fn drop(&mut self) {
+        self.ime = None;
+        self.vkb = None;
+        let _ = self.locker.unlock(&mut self.comp);
+        for app in &mut self.apps {
+            app.client.buffer.destroy();
+            app.client._pool.destroy();
+            if app.client.surface_alive {
+                app.client.surface.destroy();
+                app.client.surface_alive = false;
+            }
+            app.client.pump(&mut self.comp);
+        }
+        self.comp.dispatch();
     }
 }

@@ -183,11 +183,12 @@ fn compute_copy_paste_modifiers(
     synth
 }
 
-fn is_modifier_or_lock_keysym(sym: Keysym) -> bool {
+pub(super) fn is_modifier_or_lock_keysym(sym: Keysym) -> bool {
     matches!(
         sym.raw(),
         xkb::keysyms::KEY_Shift_L..=xkb::keysyms::KEY_Hyper_R
             | xkb::keysyms::KEY_ISO_Lock..=xkb::keysyms::KEY_ISO_Last_Group_Lock
+            | xkb::keysyms::KEY_ISO_Level5_Shift..=xkb::keysyms::KEY_ISO_Level5_Lock
             | xkb::keysyms::KEY_Mode_switch
             | xkb::keysyms::KEY_Num_Lock
             | xkb::keysyms::KEY_Scroll_Lock

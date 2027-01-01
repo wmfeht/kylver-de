@@ -777,7 +777,6 @@ impl KylverState {
         }
         if now_overview {
             self.deactivate_pointer_constraint();
-            self.deactivate_shortcuts_inhibit_for_focus_loss();
         } else {
             self.overview_pan_drag = false;
             self.overview_stash_hovered = false;

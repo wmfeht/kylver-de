@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use kylver_tokens::{DEFAULT_RELEASE_CHORD, ReleaseChord, ReleaseModifiers};
+use kylver_tokens::{
+    DEFAULT_RELEASE_CHORD, InputConfigSnapshot, ReleaseChord, ReleaseModifiers,
+    canonicalize_release_key_name,
+};
 use smithay::{
     input::{
         Seat,
@@ -56,11 +59,27 @@ impl Default for ConfiguredReleaseChord {
     }
 }
 
+fn validate_release_chord_key(key: &str) -> Result<(), String> {
+    let canonical = canonicalize_release_key_name(key);
+    let sym = xkb::keysym_from_name(&canonical, xkb::KEYSYM_CASE_INSENSITIVE);
+    if sym.raw() == xkb::keysyms::KEY_NoSymbol {
+        return Err(format!("unknown XKB keysym `{key}`"));
+    }
+    if super::input_keyboard::is_modifier_or_lock_keysym(sym) {
+        return Err(format!("release chord key `{key}` cannot be a modifier"));
+    }
+    Ok(())
+}
+
 impl ConfiguredReleaseChord {
     #[must_use]
     pub(crate) fn from_config(raw: &str) -> Self {
         let trimmed = raw.trim();
-        match ReleaseChord::parse(trimmed) {
+        let parsed = ReleaseChord::parse(trimmed).and_then(|chord| {
+            validate_release_chord_key(&chord.key)?;
+            Ok(chord)
+        });
+        match parsed {
             Ok(chord) => Self {
                 label: trimmed.to_owned(),
                 chord,
@@ -75,6 +94,14 @@ impl ConfiguredReleaseChord {
                 Self::default()
             }
         }
+    }
+
+    #[must_use]
+    pub(crate) fn from_snapshot(snapshot: &InputConfigSnapshot) -> Self {
+        if let Some(rejected) = snapshot.rejected_release_chord.as_deref() {
+            return Self::from_config(rejected);
+        }
+        Self::from_config(&snapshot.config.shortcuts.release_chord)
     }
 
     #[must_use]
@@ -156,10 +183,10 @@ impl InputShortcutsInhibitState {
             .map(|entry| &entry.surface_id)
     }
 
-    fn is_released_on_seat(&self, seat_name: &str, inhibitor: &KeyboardShortcutsInhibitor) -> bool {
+    fn is_released_on_seat(&self, seat_name: &str, surface_id: &ObjectId) -> bool {
         self.released_by_seat
             .get(seat_name)
-            .is_some_and(|entry| entry.inhibitor == *inhibitor)
+            .is_some_and(|entry| entry.surface_id == *surface_id)
     }
 
     fn clear_released_unless_surface(&mut self, seat_name: &str, surface_id: &ObjectId) {
@@ -366,12 +393,10 @@ impl KylverState {
         focused: Option<&FocusTarget>,
     ) {
         let seat_name = seat.name().to_owned();
-        if self.is_session_locked() || self.core.is_overview_active() {
+        if self.is_session_locked() {
             // Per keyboard-shortcuts-inhibit-v1, focus loss restores shortcuts without `inactive`.
             let _ = self.shortcuts_inhibit.deactivate_seat_silently(&seat_name);
-            if self.is_session_locked() {
-                self.shortcuts_inhibit.released_by_seat.remove(&seat_name);
-            }
+            self.shortcuts_inhibit.released_by_seat.remove(&seat_name);
             return;
         }
         let Some(wl) = focused.and_then(|target| self.focus_target_inhibitable_surface(target))
@@ -390,6 +415,9 @@ impl KylverState {
         }
         self.shortcuts_inhibit
             .clear_released_unless_surface(&seat_name, &surface_id);
+        if self.core.is_overview_active() {
+            return;
+        }
         if self.shortcuts_inhibit.is_active_for_seat(&seat_name) {
             return;
         }
@@ -398,7 +426,7 @@ impl KylverState {
         };
         if self
             .shortcuts_inhibit
-            .is_released_on_seat(&seat_name, &inhibitor)
+            .is_released_on_seat(&seat_name, &surface_id)
         {
             return;
         }
@@ -431,13 +459,18 @@ impl KylverState {
             return;
         }
         let seat_name = seat.name().to_owned();
+        let surface_id = focused_wl.id();
         if self
             .shortcuts_inhibit
-            .is_released_on_seat(&seat_name, &inhibitor)
+            .active_surface_for_seat(&seat_name)
+            .is_some_and(|active_id| active_id == &surface_id)
+            || self
+                .shortcuts_inhibit
+                .is_released_on_seat(&seat_name, &surface_id)
         {
             return;
         }
-        self.activate_shortcut_inhibitor(&seat_name, focused_wl.id(), inhibitor);
+        self.activate_shortcut_inhibitor(&seat_name, surface_id, inhibitor);
     }
 
     pub(super) fn on_shortcuts_inhibitor_destroyed(

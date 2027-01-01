@@ -364,7 +364,7 @@ pub(super) fn clear_moved_window_focus_records(
     clear_focus_map_entry(&mut state.last_maximized_focus, old_key, id);
 }
 
-fn ensure_active_workspace_focus_valid(
+pub(super) fn ensure_active_workspace_focus_valid(
     state: &mut CompositorState,
     suggested_focus: Option<WindowId>,
 ) {

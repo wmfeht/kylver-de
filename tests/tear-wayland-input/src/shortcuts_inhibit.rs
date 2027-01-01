@@ -20,6 +20,14 @@ pub enum ChordChoice {
     InvalidBareEscape,
     InvalidShiftOnly,
     InvalidMultiKey,
+    CtrlAltDelAlias,
+    SuperPgDnAlias,
+    SuperPgUpAlias,
+    SuperInsAlias,
+    InvalidUnknownKeysym,
+    InvalidModifierShift,
+    InvalidModifierLock,
+    InvalidModifierLevel5,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -50,6 +58,9 @@ pub enum ShortcutsInhibitAction {
     ProbeAlreadyInhibitedError,
     ProbeManagerDestroyKeepsInhibitor,
     ProbeLayerShellCannotInhibit,
+    ProbeDoubleBoundSeat,
+    ProbeReleaseChordSnapshotAndAliases,
+    ProbeSurfaceGoneCleanup,
     TeardownAndVerifyClean,
 }
 
@@ -181,6 +192,14 @@ fn append_input_and_chord_choices(out: &mut Vec<Choice<ShortcutsInhibitAction>>)
         ChordChoice::InvalidBareEscape,
         ChordChoice::InvalidShiftOnly,
         ChordChoice::InvalidMultiKey,
+        ChordChoice::CtrlAltDelAlias,
+        ChordChoice::SuperPgDnAlias,
+        ChordChoice::SuperPgUpAlias,
+        ChordChoice::SuperInsAlias,
+        ChordChoice::InvalidUnknownKeysym,
+        ChordChoice::InvalidModifierShift,
+        ChordChoice::InvalidModifierLock,
+        ChordChoice::InvalidModifierLevel5,
     ] {
         out.push(Choice::exact(ShortcutsInhibitAction::SetReleaseChord { kind }).weight(2));
     }
@@ -203,6 +222,13 @@ fn append_precedence_and_probe_choices(out: &mut Vec<Choice<ShortcutsInhibitActi
     ));
     out.push(Choice::exact(
         ShortcutsInhibitAction::ProbeLayerShellCannotInhibit,
+    ));
+    out.push(Choice::exact(ShortcutsInhibitAction::ProbeDoubleBoundSeat));
+    out.push(Choice::exact(
+        ShortcutsInhibitAction::ProbeReleaseChordSnapshotAndAliases,
+    ));
+    out.push(Choice::exact(
+        ShortcutsInhibitAction::ProbeSurfaceGoneCleanup,
     ));
     out.push(Choice::exact(ShortcutsInhibitAction::TeardownAndVerifyClean).weight(3));
 }

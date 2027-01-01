@@ -340,10 +340,20 @@ impl WindowPose {
         offset: (f32, f32),
         local: (f32, f32),
     ) -> Option<(f32, f32)> {
-        let basis = PoseBasis::from_pose(self, offset)?;
-        let (sx, sy) = basis.project_f64(f64::from(local.0), f64::from(local.1))?;
+        let (sx, sy) =
+            self.project_point_with_offset_f64(offset, (f64::from(local.0), f64::from(local.1)))?;
         let (sx32, sy32) = (sx as f32, sy as f32);
         (sx32.is_finite() && sy32.is_finite()).then_some((sx32, sy32))
+    }
+
+    #[must_use]
+    pub fn project_point_with_offset_f64(
+        &self,
+        offset: (f32, f32),
+        local: (f64, f64),
+    ) -> Option<(f64, f64)> {
+        let basis = PoseBasis::from_pose(self, offset)?;
+        basis.project_f64(local.0, local.1)
     }
 
     #[must_use]

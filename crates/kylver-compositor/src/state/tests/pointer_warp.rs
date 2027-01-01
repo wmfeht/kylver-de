@@ -1557,3 +1557,407 @@ fn confined_clamped_warp_reports_clamped_local_and_seam_warp_keeps_window_focus(
     confine.destroy();
     fix.pump();
 }
+
+#[test]
+fn rotated_scaled_pose_corner_warp_uses_f64_precision() {
+    let tmp_plugins = tempfile::TempDir::new().expect("plugin tempdir");
+    let plugin_dir = tmp_plugins.path().join("test_warp_pose_corner");
+    std::fs::create_dir_all(&plugin_dir).expect("create plugin dir");
+    std::fs::write(plugin_dir.join("manifest.toml"), POSE_TEST_MANIFEST).expect("manifest");
+    std::fs::write(plugin_dir.join("layout.luau"), POSE_TEST_LUAU).expect("layout");
+    let mut fix = WarpFixture::with_layouts(
+        "kylver-warp-corner",
+        (400, 300),
+        Some(tmp_plugins.path()),
+        Some("kylver.test_warp_pose"),
+    );
+    let mut args = BTreeMap::new();
+    args.insert("scale".to_owned(), LayoutValue::Float(0.5));
+    args.insert("rotation".to_owned(), LayoutValue::Float(0.25));
+    fix.state.dispatch(Action::LayoutCommand {
+        command: "set_pose".to_owned(),
+        args,
+    });
+    settle(&mut fix.state);
+    let pose = fix.state.visual_pose(fix.win_id).expect("pose");
+    let (cx, cy) = pose
+        .project_point_with_offset_f64((0.0, 0.0), (200.0, 150.0))
+        .expect("center");
+    let serial = fix.enter_at((cx, cy).into());
+    fix.client.data.reset_counters();
+    fix.client.data.warp(&fix.window.surface, 0.0, 0.0, serial);
+    fix.pump();
+    let (ex, ey) = pose
+        .project_point_with_offset_f64((0.0, 0.0), (0.0, 0.0))
+        .expect("corner");
+    assert_eq!(
+        fix.client.data.motions, 1,
+        "corner warp must not be dropped"
+    );
+    assert_point_close(fix.state.pointer_location, (ex, ey), "rotated corner warp");
+
+    let placement = fix
+        .state
+        .warp_root_placement(&fix.server_wl_surface())
+        .expect("placement");
+    let projected = placement
+        .project_root_local((0.0, 0.0).into())
+        .expect("proj");
+    let roundtrip = placement.unproject_root_local(projected).expect("unproj");
+    assert!(
+        (roundtrip.x).abs() < 1e-9 && (roundtrip.y).abs() < 1e-9,
+        "f64 corner round-trip drifted: {roundtrip:?}"
+    );
+}
+
+#[test]
+fn confined_floating_ssd_warp_relative_motion_has_no_inset_jump() {
+    let mut fix = WarpFixture::new("kylver-warp-ssd-confine", (400, 300));
+    fix.state.dispatch(Action::SetFloatingRect {
+        id: fix.win_id,
+        rect: Rect::new(160.0, 140.0, 400.0, 300.0),
+    });
+    settle(&mut fix.state);
+    let insets = crate::ssd_input::window_content_insets(
+        &fix.state,
+        fix.win_id,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+    let origin = fix.content_origin();
+    let serial = fix.enter_at((origin.x + 20.0, origin.y + 20.0).into());
+    let qh = fix.client.handle();
+    let confine = fix
+        .client
+        .data
+        .constraints
+        .as_ref()
+        .expect("constraints")
+        .confine_pointer(
+            &fix.window.surface,
+            fix.client.data.pointer.as_ref().expect("pointer"),
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &qh,
+            (),
+        );
+    fix.pump();
+    assert!(fix.client.data.confined);
+    fix.client
+        .data
+        .warp(&fix.window.surface, 30.0, 25.0, serial);
+    fix.pump();
+    fix.client.data.reset_counters();
+    let _ =
+        fix.state
+            .apply_relative_pointer_motion((2.0, 0.0).into(), (2.0, 0.0).into(), 20, 20_000);
+    fix.pump();
+    let local = fix.client.data.last_local.expect("relative motion local");
+    assert!(
+        (local.0 - 32.0).abs() < 0.25 && (local.1 - 25.0).abs() < 0.25,
+        "expected no inset jump (insets={insets:?}); got {local:?}"
+    );
+    confine.destroy();
+    fix.pump();
+}
+
+#[test]
+fn input_region_rounding_csd_shadow_margin_null_buffer_and_scaled_xwayland_warp() {
+    let mut fix = WarpFixture::new("kylver-warp-edge-cases", (400, 300));
+    let origin = fix.root_origin();
+    let serial = fix.enter_at((origin.x + 5.0, origin.y + 5.0).into());
+    let qh = fix.client.handle();
+    let region = fix
+        .client
+        .data
+        .globals
+        .compositor
+        .as_ref()
+        .expect("compositor")
+        .create_region(&qh, ());
+    region.add(0, 0, 10, 10);
+    fix.window.surface.set_input_region(Some(&region));
+    fix.window.surface.commit();
+    fix.pump();
+
+    // 9.6 rounds to 10 (outside [0, 10)), whereas floor() would accept 9.
+    let before = fix.state.pointer_location;
+    fix.client.data.warp(&fix.window.surface, 9.6, 5.0, serial);
+    fix.pump();
+    assert_eq!(
+        fix.state.pointer_location, before,
+        "9.6 rounds outside region"
+    );
+    fix.window.surface.set_input_region(None);
+    fix.window.surface.commit();
+    fix.pump();
+
+    // Confined warp rejects CSD shadow margin outside xdg window geometry.
+    fix.window.xdg.set_window_geometry(20, 20, 360, 260);
+    fix.window.surface.commit();
+    fix.pump();
+    let geo_origin = fix.content_origin();
+    let geo_serial = fix.enter_at((geo_origin.x + 30.0, geo_origin.y + 30.0).into());
+    let confine = fix
+        .client
+        .data
+        .constraints
+        .as_ref()
+        .expect("constraints")
+        .confine_pointer(
+            &fix.window.surface,
+            fix.client.data.pointer.as_ref().expect("pointer"),
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &qh,
+            (),
+        );
+    fix.pump();
+    let before_shadow = fix.state.pointer_location;
+    fix.client
+        .data
+        .warp(&fix.window.surface, 5.0, 5.0, geo_serial);
+    fix.client
+        .data
+        .warp(&fix.window.surface, 390.0, 290.0, geo_serial);
+    fix.pump();
+    assert_eq!(
+        fix.state.pointer_location, before_shadow,
+        "confined warp must reject CSD shadow margin"
+    );
+    fix.client
+        .data
+        .warp(&fix.window.surface, 20.0, 20.0, geo_serial);
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (geo_origin.x, geo_origin.y),
+        "confined warp accepts min xdg window geometry boundary",
+    );
+    fix.client
+        .data
+        .warp(&fix.window.surface, 379.0, 279.0, geo_serial);
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (geo_origin.x + 359.0, geo_origin.y + 259.0),
+        "confined warp accepts max xdg window geometry boundary",
+    );
+    confine.destroy();
+    fix.window.xdg.set_window_geometry(0, 0, 400, 300);
+    fix.window.surface.commit();
+    fix.pump();
+
+    // Null-buffer root is rejected before refresh_pointer_focus clears pointer focus.
+    let null_serial =
+        fix.enter_at((fix.content_origin().x + 20.0, fix.content_origin().y + 20.0).into());
+    let before_null = fix.state.pointer_location;
+    fix.window.surface.attach(None, 0, 0);
+    fix.window.surface.commit();
+    fix.pump();
+    fix.client
+        .data
+        .warp(&fix.window.surface, 100.0, 100.0, null_serial);
+    fix.pump();
+    assert_eq!(
+        fix.state.pointer_location, before_null,
+        "null-buffer root must reject warp"
+    );
+
+    // Scaled XWayland warp divides incoming coordinates by output scale (2x).
+    let mut xw_fix = WarpFixture::new("kylver-warp-xwayland-scale", (400, 300));
+    let out_id = xw_fix.state.outputs.primary_output().expect("primary").id;
+    xw_fix
+        .state
+        .reconfigure_output(
+            out_id,
+            OutputSummary {
+                name: "DP-1".to_owned(),
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 60_000,
+                scale_120: 240,
+                x: 0,
+                y: 0,
+                enabled: true,
+                ..OutputSummary::default()
+            },
+        )
+        .expect("reconfigure 2x");
+    xw_fix.state.xwayland_client = Some(xw_fix.client.server.clone());
+    xw_fix.state.sync_xwayland_scale();
+    settle(&mut xw_fix.state);
+    let xw_origin = xw_fix.root_origin();
+    let xw_serial = xw_fix.enter_at((xw_origin.x + 20.0, xw_origin.y + 20.0).into());
+    xw_fix
+        .client
+        .data
+        .warp(&xw_fix.window.surface, 200.0, 120.0, xw_serial);
+    xw_fix.pump();
+    assert_point_close(
+        xw_fix.state.pointer_location,
+        (xw_origin.x + 100.0, xw_origin.y + 60.0),
+        "scaled XWayland warp",
+    );
+}
+
+#[test]
+fn confined_csd_geometry_offset_relative_motion_and_hint_stay_in_geometry() {
+    let mut fix = WarpFixture::new("kylver-warp-csd-geo-offset", (400, 300));
+    fix.window.xdg.set_window_geometry(20, 20, 360, 260);
+    fix.window.surface.commit();
+    fix.pump();
+    fix.state.dispatch(Action::SetFloatingRect {
+        id: fix.win_id,
+        rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+    });
+    settle(&mut fix.state);
+    let insets = crate::ssd_input::window_content_insets(
+        &fix.state,
+        fix.win_id,
+        kylver_ssd::SsdNegotiationPolicy::default(),
+    );
+
+    for (extra_w, extra_h, label) in [(0.0, 0.0, "exact"), (40.0, 40.0, "oversized")] {
+        fix.state.dispatch(Action::SetFloatingRect {
+            id: fix.win_id,
+            rect: Rect::new(
+                100.0,
+                100.0,
+                360.0 + extra_w + insets.left + insets.right,
+                260.0 + extra_h + insets.top + insets.bottom,
+            ),
+        });
+        settle(&mut fix.state);
+        let root_origin = fix.root_origin();
+        let content_origin = fix.content_origin();
+        let serial = fix.enter_at((content_origin.x + 180.0, content_origin.y + 130.0).into());
+        let qh = fix.client.handle();
+        let confine = fix
+            .client
+            .data
+            .constraints
+            .as_ref()
+            .expect("constraints")
+            .confine_pointer(
+                &fix.window.surface,
+                fix.client.data.pointer.as_ref().expect("pointer"),
+                None,
+                zwp_pointer_constraints_v1::Lifetime::Persistent,
+                &qh,
+                (),
+            );
+        fix.pump();
+        assert!(fix.client.data.confined, "{label}: confine active");
+
+        fix.client
+            .data
+            .warp(&fix.window.surface, 370.0, 270.0, serial);
+        fix.pump();
+        assert_point_close(
+            fix.state.pointer_location,
+            (root_origin.x + 370.0, root_origin.y + 270.0),
+            label,
+        );
+        fix.client.data.reset_counters();
+        let _ = fix.state.apply_relative_pointer_motion(
+            (1.0, 0.0).into(),
+            (1.0, 0.0).into(),
+            20,
+            20_000,
+        );
+        fix.pump();
+        let local = fix.client.data.last_local.expect("relative motion local");
+        assert!(
+            (local.0 - 371.0).abs() < 0.25 && (local.1 - 270.0).abs() < 0.25,
+            "{label}: expected (371, 270) without geo_offset snap, got {local:?}"
+        );
+
+        fix.client.data.reset_counters();
+        let _ = fix.state.apply_relative_pointer_motion(
+            (40.0, 40.0).into(),
+            (40.0, 40.0).into(),
+            30,
+            30_000,
+        );
+        fix.pump();
+        let max_local = fix.client.data.last_local.expect("max clamped local");
+        assert!(
+            (max_local.0 - 379.0).abs() < 0.25 && (max_local.1 - 279.0).abs() < 0.25,
+            "{label}: expected right/bottom clamp (379, 279), got {max_local:?}"
+        );
+        assert_point_close(
+            fix.state.pointer_location,
+            (content_origin.x + 359.0, content_origin.y + 259.0),
+            label,
+        );
+
+        fix.client.data.reset_counters();
+        let _ = fix.state.apply_relative_pointer_motion(
+            (-500.0, -500.0).into(),
+            (-500.0, -500.0).into(),
+            40,
+            40_000,
+        );
+        fix.pump();
+        let min_local = fix.client.data.last_local.expect("min clamped local");
+        assert!(
+            (min_local.0 - 20.0).abs() < 0.25 && (min_local.1 - 20.0).abs() < 0.25,
+            "{label}: expected left/top clamp (20, 20), got {min_local:?}"
+        );
+        assert_point_close(
+            fix.state.pointer_location,
+            (content_origin.x, content_origin.y),
+            label,
+        );
+        confine.destroy();
+        fix.pump();
+    }
+
+    let content_origin = fix.content_origin();
+    let qh = fix.client.handle();
+    let lock = fix
+        .client
+        .data
+        .constraints
+        .as_ref()
+        .expect("constraints")
+        .lock_pointer(
+            &fix.window.surface,
+            fix.client.data.pointer.as_ref().expect("pointer"),
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Persistent,
+            &qh,
+            (),
+        );
+    fix.pump();
+    assert!(fix.client.data.locked);
+
+    lock.set_cursor_position_hint(379.0, 279.0);
+    fix.window.surface.commit();
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (content_origin.x + 359.0, content_origin.y + 259.0),
+        "locked hint preserves max geometry corner",
+    );
+
+    lock.set_cursor_position_hint(395.0, 295.0);
+    fix.window.surface.commit();
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (content_origin.x + 359.0, content_origin.y + 259.0),
+        "locked hint clamps right/bottom shadow margin",
+    );
+
+    lock.set_cursor_position_hint(5.0, 5.0);
+    fix.window.surface.commit();
+    fix.pump();
+    assert_point_close(
+        fix.state.pointer_location,
+        (content_origin.x, content_origin.y),
+        "locked hint clamps top/left shadow margin",
+    );
+    lock.destroy();
+    fix.pump();
+}

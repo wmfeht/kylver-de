@@ -566,7 +566,8 @@ fn init_seat_bundle(display_handle: &DisplayHandle) -> anyhow::Result<SeatBundle
     #[cfg(not(test))]
     let input_store = InputConfigStore::load_default();
     let input_watcher = build_input_watcher(&input_store);
-    let initial_input_cfg = input_store.snapshot().config;
+    let initial_input_snapshot = input_store.snapshot();
+    let initial_input_cfg = &initial_input_snapshot.config;
     let initial_kb_cfg = initial_input_cfg.keyboard.clone().normalized();
     let (raw_cursor_theme, cursor_size) =
         crate::cursor_theme::effective_cursor_config(&initial_input_cfg.cursor);
@@ -596,8 +597,8 @@ fn init_seat_bundle(display_handle: &DisplayHandle) -> anyhow::Result<SeatBundle
         input_store,
         input_watcher,
         last_applied_cursor: initial_cursor,
-        release_chord: super::input_inhibit::ConfiguredReleaseChord::from_config(
-            &initial_input_cfg.shortcuts.release_chord,
+        release_chord: super::input_inhibit::ConfiguredReleaseChord::from_snapshot(
+            &initial_input_snapshot,
         ),
     })
 }

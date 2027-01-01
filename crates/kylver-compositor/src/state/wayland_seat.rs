@@ -221,16 +221,19 @@ impl ClientDndGrabHandler for KylverState {
             debug!("rejected Wayland DnD grab while session is locked");
             return;
         }
+        if self.dnd_active || self.toplevel_drag.has_active_drag() {
+            debug!("ignoring overlapping Wayland DnD grab callback");
+            return;
+        }
         self.deactivate_pointer_constraint();
+        let source_id = source.as_ref().map(Resource::id);
         self.dnd_active = true;
         self.dnd_icon = icon.map(|surface| DndIcon {
             surface,
             offset: (0, 0).into(),
         });
-        if let Some(drag_id) = self
-            .toplevel_drag
-            .on_drag_started(source.as_ref().map(Resource::id), drag_input)
-        {
+        self.toplevel_drag.set_active_dnd_source(source_id.clone());
+        if let Some(drag_id) = self.toplevel_drag.on_drag_started(source_id, drag_input) {
             self.activate_attached_drag_toplevel(drag_id);
         }
         self.sync_dnd_icon_output_membership();
@@ -243,7 +246,8 @@ impl ClientDndGrabHandler for KylverState {
     }
 
     fn dropped(&mut self, _target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
-        self.defer_finish_active_toplevel_drag();
+        let expected_source = self.toplevel_drag.take_active_dnd_source();
+        self.defer_finish_active_toplevel_drag_for_source(expected_source.as_ref());
         self.dnd_active = false;
         self.dnd_icon = None;
         self.needs_redraw = true;

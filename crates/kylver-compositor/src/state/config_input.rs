@@ -206,9 +206,9 @@ impl KylverState {
     }
 
     pub fn apply_input_config(&mut self) {
-        let cfg = self.input_store.snapshot().config;
-        self.release_chord =
-            super::input_inhibit::ConfiguredReleaseChord::from_config(&cfg.shortcuts.release_chord);
+        let snapshot = self.input_store.snapshot();
+        let cfg = &snapshot.config;
+        self.release_chord = super::input_inhibit::ConfiguredReleaseChord::from_snapshot(&snapshot);
         self.apply_keyboard_config_if_changed(&cfg.keyboard);
         self.pending_device_reconfig = true;
         self.apply_cursor_config_if_changed();

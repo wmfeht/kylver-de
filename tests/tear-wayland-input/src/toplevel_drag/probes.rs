@@ -824,8 +824,7 @@ pub fn probe_disconnect_source_first_and_drag_first() -> Option<Failure> {
             .apply_pointer_button(BTN_LEFT, ButtonState::Released, 20);
         comp.dispatch();
 
-        let pending_fin =
-            format!("{:?}", comp.state.toplevel_drag).contains("has_pending_finalize: true");
+        let pending_fin = comp.state.toplevel_drag.has_pending_finalize();
         if comp.state.dnd_active
             || comp.state.toplevel_drag.has_active_drag()
             || pending_fin
@@ -1148,7 +1147,7 @@ pub fn probe_touch_cancel_during_drag() -> Option<Failure> {
     comp.state.handle_touch_cancel(slot);
     c.pump(&mut comp);
 
-    if format!("{:?}", comp.state.toplevel_drag).contains("has_pending_finalize: true") {
+    if comp.state.toplevel_drag.has_pending_finalize() {
         cleanup_handles(&mut comp, &mut c, vec![origin, tab]);
         return Some(Failure::assert(
             "touch-cancel-flushes-finalize",
@@ -1226,5 +1225,669 @@ pub fn probe_maximized_and_tag_rule_restore() -> Option<Failure> {
     src.destroy();
     let _ = PlacementSource::UserOverride;
     cleanup_handles(&mut comp, &mut c, vec![origin, tab]);
+    None
+}
+
+fn start_touch_drag_with_target(
+    comp: &mut IsolatedCompositor,
+    src_cli: &mut DragClient,
+    dst_cli: &mut DragClient,
+    origin: (&WlSurface, Rect),
+    tab_top: &wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel,
+    slot: TouchSlot,
+    time_ms: u32,
+) -> Option<(
+    wayland_client::protocol::wl_data_source::WlDataSource,
+    wayland_protocols::xdg::toplevel_drag::v1::client::xdg_toplevel_drag_v1::XdgToplevelDragV1,
+)> {
+    let (origin_surf, origin_rect) = origin;
+    src_cli.data.last_touch_down_serial = None;
+    comp.state.handle_touch_down(
+        slot,
+        (
+            f64::from(origin_rect.x + 50.0),
+            f64::from(origin_rect.y + 50.0),
+        )
+            .into(),
+        time_ms,
+    );
+    comp.state.handle_touch_frame();
+    pump_clients(comp, &mut [src_cli, dst_cli]);
+    let serial = src_cli.data.last_touch_down_serial?;
+    let (src, drag) = src_cli.create_source_and_drag();
+    drag.attach(tab_top, 20, 20);
+    src_cli
+        .data
+        .data_device
+        .as_ref()?
+        .start_drag(Some(&src), origin_surf, None, serial);
+    pump_clients(comp, &mut [src_cli, dst_cli]);
+    Some((src, drag))
+}
+
+pub fn probe_overlapping_start_drag() -> Option<Failure> {
+    let mut comp = new_multi_output_comp("tear-drag-overlap-probe").ok()?;
+    let mut c = DragClient::connect(&mut comp, ClientState::default());
+    let (origin, origin_id) = map_and_find_id(&mut comp, &mut c, (300, 200), (0, 0));
+    let (tab_a, tab_a_id) = map_and_find_id(&mut comp, &mut c, (260, 180), (0, 0));
+    let (tab_b, tab_b_id) = map_and_find_id(&mut comp, &mut c, (260, 180), (0, 0));
+    let (tab_c, tab_c_id) = map_and_find_id(&mut comp, &mut c, (240, 160), (0, 0));
+    comp.state.dispatch(Action::FocusWindow { id: origin_id });
+    comp.settle_animations();
+    let r = comp.state.core.window(origin_id)?.desired_pose.rect;
+    let (src_a, drag_a) = press_and_start_pointer_drag(
+        &mut comp,
+        &mut c,
+        &origin.surface,
+        (f64::from(r.x + 50.0), f64::from(r.y + 50.0)),
+        10,
+    );
+    drag_a.attach(&tab_a.toplevel, 10, 10);
+    c.pump(&mut comp);
+    if !comp.state.toplevel_drag.is_dragged_window(tab_a_id) {
+        cleanup_handles(&mut comp, &mut c, vec![origin, tab_a, tab_b, tab_c]);
+        return Some(Failure::assert(
+            "overlap-start-a",
+            "drag_a did not attach tab_a",
+        ));
+    }
+
+    // Reuse grab serial for overlapping start_drag(src_b); src_b must cancel without disturbing drag_a.
+    let serial = c.data.last_press_serial?;
+    c.data.reset_dnd_counters();
+    let (src_b, drag_b) = c.create_source_and_drag();
+    drag_b.attach(&tab_b.toplevel, 10, 10);
+    c.data
+        .data_device
+        .as_ref()?
+        .start_drag(Some(&src_b), &origin.surface, None, serial);
+    c.pump(&mut comp);
+    if c.data.cancelled_count != 1
+        || !comp.state.dnd_active
+        || comp.state.toplevel_drag.active_dragged_window_id() != Some(tab_a_id)
+        || comp
+            .state
+            .core
+            .window(tab_b_id)
+            .is_some_and(|w| w.desired_pose.z_index == DRAG_ACTIVE_Z)
+    {
+        cleanup_handles(&mut comp, &mut c, vec![origin, tab_a, tab_b, tab_c]);
+        return Some(Failure::assert(
+            "overlap-start-b-rejected",
+            format!(
+                "overlapping start_drag failed: cancelled={} dnd={} active={:?}",
+                c.data.cancelled_count,
+                comp.state.dnd_active,
+                comp.state.toplevel_drag.active_dragged_window_id()
+            ),
+        ));
+    }
+
+    // Destroying rejected src_b must not clear active_dnd_source or disturb drag_a.
+    drag_b.destroy();
+    src_b.destroy();
+    c.pump(&mut comp);
+    if !comp.state.dnd_active
+        || comp.state.toplevel_drag.active_dragged_window_id() != Some(tab_a_id)
+    {
+        cleanup_handles(&mut comp, &mut c, vec![origin, tab_a, tab_b, tab_c]);
+        return Some(Failure::assert(
+            "overlap-destroy-b-keeps-a",
+            "destroying rejected src_b corrupted active drag_a",
+        ));
+    }
+
+    comp.state
+        .apply_pointer_button(BTN_LEFT, ButtonState::Released, 20);
+    c.pump(&mut comp);
+    if comp.state.dnd_active
+        || comp.state.toplevel_drag.has_active_drag()
+        || comp.state.toplevel_drag.has_pending_finalize()
+    {
+        cleanup_handles(&mut comp, &mut c, vec![origin, tab_a, tab_b, tab_c]);
+        return Some(Failure::assert(
+            "overlap-release-a-clean",
+            "releasing drag_a left active or pending_finalize state",
+        ));
+    }
+    drag_a.destroy();
+    src_a.destroy();
+
+    // Immediately starting a subsequent drag must flush cleanly and activate tab_c.
+    let (src_c, drag_c) = press_and_start_pointer_drag(
+        &mut comp,
+        &mut c,
+        &origin.surface,
+        (f64::from(r.x + 50.0), f64::from(r.y + 50.0)),
+        30,
+    );
+    drag_c.attach(&tab_c.toplevel, 12, 12);
+    c.pump(&mut comp);
+    if comp.state.toplevel_drag.active_dragged_window_id() != Some(tab_c_id) {
+        cleanup_handles(&mut comp, &mut c, vec![origin, tab_a, tab_b, tab_c]);
+        return Some(Failure::assert(
+            "overlap-subsequent-drag-c",
+            "subsequent drag_c did not activate cleanly after drag_a",
+        ));
+    }
+    comp.state
+        .apply_pointer_button(BTN_LEFT, ButtonState::Released, 40);
+    c.pump(&mut comp);
+    drag_c.destroy();
+    src_c.destroy();
+    cleanup_handles(&mut comp, &mut c, vec![origin, tab_a, tab_b, tab_c]);
+    None
+}
+
+pub fn probe_touch_drag_cancel_over_accepting_target() -> Option<Failure> {
+    for mode in [
+        "cancel_dnd",
+        "touch_cancel",
+        "escape",
+        "overview",
+        "lock",
+        "session_pause",
+        "source_destroy",
+    ] {
+        let mut comp = new_multi_output_comp(&format!("tear-touch-acc-{mode}")).ok()?;
+        let mut src_cli = DragClient::connect(&mut comp, ClientState::default());
+        let mut dst_cli = DragClient::connect(&mut comp, ClientState::default());
+        let mut locker = (mode == "lock").then(|| super::client::LockerClient::connect(&mut comp));
+        dst_cli.data.auto_accept_mime = Some(DND_MIME.to_owned());
+        dst_cli.data.auto_accept_action = Some(DndAction::Move);
+
+        let (origin, origin_id) = map_and_find_id(&mut comp, &mut src_cli, (300, 200), (0, 0));
+        let (tab, tab_id) = map_and_find_id(&mut comp, &mut src_cli, (240, 180), (0, 0));
+        let (dst, dst_id) = map_and_find_id(&mut comp, &mut dst_cli, (400, 300), (0, 0));
+        comp.state.dispatch(Action::SetFloatingRect {
+            id: dst_id,
+            rect: Rect::new(420.0, 220.0, 400.0, 300.0),
+        });
+        comp.state.dispatch(Action::FocusWindow { id: origin_id });
+        comp.settle_animations();
+        let origin_r = comp.state.core.window(origin_id)?.desired_pose.rect;
+        let dst_r = comp.state.core.window(dst_id)?.desired_pose.rect;
+        let before_floating = comp.state.core.window(tab_id)?.floating;
+
+        let slot = TouchSlot::from(Some(2));
+        let (src, drag) = start_touch_drag_with_target(
+            &mut comp,
+            &mut src_cli,
+            &mut dst_cli,
+            (&origin.surface, origin_r),
+            &tab.toplevel,
+            slot,
+            10,
+        )?;
+        src_cli.data.reset_dnd_counters();
+        dst_cli.data.reset_dnd_counters();
+        comp.state.handle_touch_motion(
+            slot,
+            (f64::from(dst_r.x + 80.0), f64::from(dst_r.y + 80.0)).into(),
+            20,
+        );
+        comp.state.handle_touch_frame();
+        pump_clients(&mut comp, &mut [&mut src_cli, &mut dst_cli]);
+        if dst_cli.data.dnd_enter_count == 0 {
+            if let Some(ref mut lk) = locker {
+                lk.cleanup(&mut comp);
+            }
+            cleanup_handles(&mut comp, &mut src_cli, vec![origin, tab]);
+            cleanup_handles(&mut comp, &mut dst_cli, vec![dst]);
+            return Some(Failure::assert(
+                "touch-acc-enter-setup",
+                format!("{mode}: accepting target did not receive wl_data_device.enter"),
+            ));
+        }
+
+        match mode {
+            "cancel_dnd" => comp
+                .state
+                .cancel_dnd(smithay::utils::SERIAL_COUNTER.next_serial(), 30),
+            "touch_cancel" => comp.state.handle_touch_cancel(slot),
+            "escape" => {
+                comp.state.handle_key_event(
+                    smithay::backend::input::Keycode::new(1 + 8),
+                    smithay::backend::input::KeyState::Pressed,
+                    30,
+                );
+                comp.state.handle_key_event(
+                    smithay::backend::input::Keycode::new(1 + 8),
+                    smithay::backend::input::KeyState::Released,
+                    31,
+                );
+            }
+            "overview" => comp.state.dispatch(Action::OpenOverview),
+            "lock" => {
+                if let Some(ref mut lk) = locker {
+                    let _ = lk.lock(&mut comp);
+                }
+            }
+            "session_pause" => comp.state.reset_input_state_for_session_pause(),
+            "source_destroy" => src.destroy(),
+            _ => unreachable!(),
+        }
+        pump_clients(&mut comp, &mut [&mut src_cli, &mut dst_cli]);
+
+        let failed = dst_cli.data.drop_count != 0
+            || src_cli.data.drop_performed_count != 0
+            || (mode != "source_destroy" && src_cli.data.cancelled_count == 0)
+            || comp.state.dnd_active
+            || comp.state.toplevel_drag.has_active_drag()
+            || comp.state.toplevel_drag.has_pending_finalize()
+            || comp.state.touch.is_grabbed();
+        let tab_floating = comp.state.core.window(tab_id).map(|w| w.floating);
+        let tab_z = comp
+            .state
+            .core
+            .window(tab_id)
+            .map(|w| w.desired_pose.z_index);
+        let tab_src = comp.state.window_placement_source(tab_id);
+        let restore_failed = if matches!(mode, "source_destroy" | "lock") {
+            tab_src == PlacementSource::UserOverride || tab_z == Some(DRAG_ACTIVE_Z)
+        } else {
+            tab_floating != Some(before_floating)
+        };
+        if failed || restore_failed {
+            let msg = format!(
+                "{mode}: drop={} drop_perf={} cancelled={} dnd={} active={} pending_fin={} touch_grab={} float={tab_floating:?} (want {before_floating}) src={tab_src:?}",
+                dst_cli.data.drop_count,
+                src_cli.data.drop_performed_count,
+                src_cli.data.cancelled_count,
+                comp.state.dnd_active,
+                comp.state.toplevel_drag.has_active_drag(),
+                comp.state.toplevel_drag.has_pending_finalize(),
+                comp.state.touch.is_grabbed(),
+            );
+            if let Some(ref mut lk) = locker {
+                lk.cleanup(&mut comp);
+            }
+            drag.destroy();
+            if mode != "source_destroy" {
+                src.destroy();
+            }
+            cleanup_handles(&mut comp, &mut src_cli, vec![origin, tab]);
+            cleanup_handles(&mut comp, &mut dst_cli, vec![dst]);
+            return Some(Failure::assert("touch-cancel-over-target-cancelled", msg));
+        }
+
+        if let Some(ref mut lk) = locker {
+            lk.cleanup(&mut comp);
+        }
+        drag.destroy();
+        if mode != "source_destroy" {
+            src.destroy();
+        }
+        cleanup_handles(&mut comp, &mut src_cli, vec![origin, tab]);
+        cleanup_handles(&mut comp, &mut dst_cli, vec![dst]);
+    }
+    None
+}
+
+pub fn probe_touch_origin_destroy_mid_drag() -> Option<Failure> {
+    for unmap_only in [false, true] {
+        let mut comp = new_multi_output_comp(if unmap_only {
+            "tear-orig-unmap"
+        } else {
+            "tear-orig-destroy"
+        })
+        .ok()?;
+        let mut src_cli = DragClient::connect(&mut comp, ClientState::default());
+        let mut dst_cli = DragClient::connect(&mut comp, ClientState::default());
+        dst_cli.data.auto_accept_mime = Some(DND_MIME.to_owned());
+        dst_cli.data.auto_accept_action = Some(DndAction::Move);
+
+        let (origin_handle, origin_id) =
+            map_and_find_id(&mut comp, &mut src_cli, (300, 200), (0, 0));
+        let mut origin = Some(origin_handle);
+        let (tab, tab_id) = map_and_find_id(&mut comp, &mut src_cli, (240, 180), (0, 0));
+        let (dst, dst_id) = map_and_find_id(&mut comp, &mut dst_cli, (400, 300), (0, 0));
+        comp.state.dispatch(Action::SetFloatingRect {
+            id: dst_id,
+            rect: Rect::new(420.0, 220.0, 400.0, 300.0),
+        });
+        comp.state.dispatch(Action::FocusWindow { id: origin_id });
+        comp.settle_animations();
+        let origin_r = comp.state.core.window(origin_id)?.desired_pose.rect;
+        let dst_r = comp.state.core.window(dst_id)?.desired_pose.rect;
+        let before_floating = comp.state.core.window(tab_id)?.floating;
+
+        let slot = TouchSlot::from(Some(3));
+        let origin_surf = origin.as_ref()?.surface.clone();
+        let (src, drag) = start_touch_drag_with_target(
+            &mut comp,
+            &mut src_cli,
+            &mut dst_cli,
+            (&origin_surf, origin_r),
+            &tab.toplevel,
+            slot,
+            10,
+        )?;
+        src_cli.data.reset_dnd_counters();
+        dst_cli.data.reset_dnd_counters();
+        comp.state.handle_touch_motion(
+            slot,
+            (f64::from(dst_r.x + 80.0), f64::from(dst_r.y + 80.0)).into(),
+            20,
+        );
+        comp.state.handle_touch_frame();
+        pump_clients(&mut comp, &mut [&mut src_cli, &mut dst_cli]);
+
+        if unmap_only {
+            if let Some(ref mut orig) = origin {
+                orig.unmap();
+            }
+        } else if let Some(orig) = origin.take() {
+            orig.destroy_all();
+        }
+        pump_clients(&mut comp, &mut [&mut src_cli, &mut dst_cli]);
+
+        let tab_w = comp.state.core.window(tab_id);
+        let tab_src = comp.state.window_placement_source(tab_id);
+        let bad = comp.state.dnd_active
+            || comp.state.toplevel_drag.has_active_drag()
+            || comp.state.toplevel_drag.has_pending_finalize()
+            || comp.state.touch.is_grabbed()
+            || dst_cli.data.drop_count != 0
+            || src_cli.data.drop_performed_count != 0
+            || src_cli.data.cancelled_count == 0
+            || tab_w.is_some_and(|w| w.desired_pose.z_index == DRAG_ACTIVE_Z)
+            || tab_w.map(|w| w.floating) != Some(before_floating)
+            || tab_src == PlacementSource::UserOverride;
+        if bad {
+            let msg = format!(
+                "unmap_only={unmap_only}: dnd={} active={} pending_fin={} touch_grab={} drop={} drop_perf={} cancelled={} z={:?} float={:?} (want {before_floating}) src={tab_src:?}",
+                comp.state.dnd_active,
+                comp.state.toplevel_drag.has_active_drag(),
+                comp.state.toplevel_drag.has_pending_finalize(),
+                comp.state.touch.is_grabbed(),
+                dst_cli.data.drop_count,
+                src_cli.data.drop_performed_count,
+                src_cli.data.cancelled_count,
+                tab_w.map(|w| w.desired_pose.z_index),
+                tab_w.map(|w| w.floating),
+            );
+            drag.destroy();
+            src.destroy();
+            let mut remaining = vec![tab];
+            if let Some(orig) = origin.take() {
+                remaining.push(orig);
+            }
+            cleanup_handles(&mut comp, &mut src_cli, remaining);
+            cleanup_handles(&mut comp, &mut dst_cli, vec![dst]);
+            return Some(Failure::assert(
+                "touch-origin-gone-cancels-and-flushes",
+                msg,
+            ));
+        }
+        drag.destroy();
+        src.destroy();
+        let mut remaining = vec![tab];
+        if let Some(orig) = origin.take() {
+            remaining.push(orig);
+        }
+        cleanup_handles(&mut comp, &mut src_cli, remaining);
+        cleanup_handles(&mut comp, &mut dst_cli, vec![dst]);
+    }
+    None
+}
+
+pub fn probe_stashed_and_fullscreen_guarded() -> Option<Failure> {
+    let mut comp = new_multi_output_comp("tear-drag-stash-fs").ok()?;
+    let mut c = DragClient::connect(&mut comp, ClientState::default());
+    let (origin, origin_id) = map_and_find_id(&mut comp, &mut c, (300, 200), (0, 0));
+    let (fs_win, fs_id) = map_and_find_id(&mut comp, &mut c, (260, 180), (0, 0));
+    let (st_win, st_id) = map_and_find_id(&mut comp, &mut c, (260, 180), (0, 0));
+    comp.state.dispatch(Action::FocusWindow { id: origin_id });
+    comp.state.dispatch(Action::SetFullscreen {
+        id: fs_id,
+        fullscreen: true,
+    });
+    comp.state.dispatch(Action::StashWindow(st_id));
+    comp.state
+        .record_window_placement(fs_id, PlacementSource::Default, None);
+    comp.state
+        .record_window_placement(st_id, PlacementSource::Default, None);
+    comp.settle_animations();
+    let origin_r = comp.state.core.window(origin_id)?.desired_pose.rect;
+
+    for (label, target_top, target_id, t) in [
+        ("fullscreen", fs_win.toplevel.clone(), fs_id, 10_u32),
+        ("stashed", st_win.toplevel.clone(), st_id, 40_u32),
+    ] {
+        let (src, drag) = press_and_start_pointer_drag(
+            &mut comp,
+            &mut c,
+            &origin.surface,
+            (f64::from(origin_r.x + 50.0), f64::from(origin_r.y + 50.0)),
+            t,
+        );
+        drag.attach(&target_top, 10, 10);
+        c.pump(&mut comp);
+        comp.state
+            .apply_pointer_motion((500.0, 250.0).into(), t + 10);
+        c.pump(&mut comp);
+        let is_dragged = comp.state.toplevel_drag.is_dragged_window(target_id);
+        let z = comp
+            .state
+            .core
+            .window(target_id)
+            .map(|w| w.desired_pose.z_index);
+        comp.state
+            .apply_pointer_button(BTN_LEFT, ButtonState::Released, t + 20);
+        c.pump(&mut comp);
+        let src_after = comp.state.window_placement_source(target_id);
+        let still_guarded = match label {
+            "fullscreen" => comp
+                .state
+                .core
+                .window(target_id)
+                .is_some_and(|w| w.fullscreen),
+            "stashed" => comp.state.core.window(target_id).is_some_and(|w| w.stashed),
+            _ => unreachable!(),
+        };
+        drag.destroy();
+        src.destroy();
+        if is_dragged
+            || z == Some(DRAG_ACTIVE_Z)
+            || src_after == PlacementSource::UserOverride
+            || !still_guarded
+        {
+            cleanup_handles(&mut comp, &mut c, vec![origin, fs_win, st_win]);
+            return Some(Failure::assert(
+                "stash-fullscreen-drag-guarded",
+                format!(
+                    "{label}: dragged={is_dragged} z={z:?} src={src_after:?} guarded={still_guarded}"
+                ),
+            ));
+        }
+    }
+    cleanup_handles(&mut comp, &mut c, vec![origin, fs_win, st_win]);
+    None
+}
+
+pub fn probe_cross_output_focus_valid() -> Option<Failure> {
+    let mut comp = new_multi_output_comp("tear-drag-cross-out-focus").ok()?;
+    let mut c = DragClient::connect(&mut comp, ClientState::default());
+    let (origin, origin_id) = map_and_find_id(&mut comp, &mut c, (300, 200), (0, 0));
+    let (tab, tab_id) = map_and_find_id(&mut comp, &mut c, (260, 180), (0, 0));
+    let out1 = comp.state.primary_output()?.id;
+    let out2 = comp.state.outputs.iter().find(|o| o.id != out1)?.id;
+    comp.state.dispatch(Action::SetFloatingRect {
+        id: origin_id,
+        rect: Rect::new(40.0, 40.0, 300.0, 200.0),
+    });
+    comp.state.dispatch(Action::FocusWindow { id: tab_id });
+    comp.settle_animations();
+    let tab_r = comp.state.core.window(tab_id)?.desired_pose.rect;
+    let (src, drag) = press_and_start_pointer_drag(
+        &mut comp,
+        &mut c,
+        &tab.surface,
+        (f64::from(tab_r.x + 50.0), f64::from(tab_r.y + 50.0)),
+        10,
+    );
+    drag.attach(&tab.toplevel, 20, 20);
+    c.pump(&mut comp);
+    comp.state.apply_pointer_motion((1700.0, 260.0).into(), 20);
+    c.pump(&mut comp);
+    let focused_out = comp.state.core.focused_output();
+    let focused_win = comp.state.core.focused_window();
+    let tab_out = comp.state.core.window(tab_id)?.output;
+    let focus_mismatch = focused_win.is_some_and(|fid| {
+        comp.state
+            .core
+            .window(fid)
+            .is_none_or(|w| w.output != focused_out)
+    });
+    comp.state
+        .apply_pointer_button(BTN_LEFT, ButtonState::Released, 30);
+    c.pump(&mut comp);
+    drag.destroy();
+    src.destroy();
+    cleanup_handles(&mut comp, &mut c, vec![origin, tab]);
+    if tab_out != out2 || focus_mismatch {
+        return Some(Failure::assert(
+            "cross-output-focus-valid",
+            format!(
+                "tab_out={tab_out:?} (want {out2:?}) focused_out={focused_out:?} focused_win={focused_win:?}"
+            ),
+        ));
+    }
+    None
+}
+
+pub fn probe_maximized_floating_pre_rect_restore() -> Option<Failure> {
+    for via_escape in [false, true] {
+        let mut comp = new_multi_output_comp(if via_escape {
+            "tear-drag-pre-rect-esc"
+        } else {
+            "tear-drag-pre-rect-api"
+        })
+        .ok()?;
+        let mut c = DragClient::connect(&mut comp, ClientState::default());
+        let (origin, origin_id) = map_and_find_id(&mut comp, &mut c, (300, 200), (0, 0));
+        let (tab, tab_id) = map_and_find_id(&mut comp, &mut c, (260, 180), (0, 0));
+        let orig_rect = Rect::new(140.0, 120.0, 320.0, 220.0);
+        comp.state.dispatch(Action::FocusWindow { id: origin_id });
+        comp.state.dispatch(Action::SetFloatingRect {
+            id: tab_id,
+            rect: orig_rect,
+        });
+        comp.state.dispatch(Action::SetMaximized {
+            id: tab_id,
+            maximized: true,
+        });
+        comp.settle_animations();
+        let tab_r = comp.state.core.window(tab_id)?.desired_pose.rect;
+        let (src, drag) = press_and_start_pointer_drag(
+            &mut comp,
+            &mut c,
+            &tab.surface,
+            (f64::from(tab_r.x + 50.0), f64::from(tab_r.y + 50.0)),
+            10,
+        );
+        drag.attach(&tab.toplevel, 20, 20);
+        c.pump(&mut comp);
+        comp.state.apply_pointer_motion((1500.0, 260.0).into(), 20);
+        c.pump(&mut comp);
+        if via_escape {
+            comp.state.handle_key_event(
+                smithay::backend::input::Keycode::new(1 + 8),
+                smithay::backend::input::KeyState::Pressed,
+                30,
+            );
+            comp.state.handle_key_event(
+                smithay::backend::input::Keycode::new(1 + 8),
+                smithay::backend::input::KeyState::Released,
+                31,
+            );
+        } else {
+            comp.state
+                .cancel_dnd(smithay::utils::SERIAL_COUNTER.next_serial(), 30);
+        }
+        c.pump(&mut comp);
+        let restored = comp.state.core.window(tab_id)?;
+        let pre_rect = restored.pre_maximize_floating_rect;
+        let was_max = restored.maximized;
+        comp.state.dispatch(Action::SetMaximized {
+            id: tab_id,
+            maximized: false,
+        });
+        comp.settle_animations();
+        let unmax_rect = comp.state.core.window(tab_id)?.floating_rect;
+        drag.destroy();
+        src.destroy();
+        comp.state
+            .apply_pointer_button(BTN_LEFT, ButtonState::Released, 40);
+        cleanup_handles(&mut comp, &mut c, vec![origin, tab]);
+        if !was_max || pre_rect != Some(orig_rect) || unmax_rect != Some(orig_rect) {
+            return Some(Failure::assert(
+                "maximized-floating-pre-rect-restore",
+                format!(
+                    "via_escape={via_escape}: max={was_max} pre_rect={pre_rect:?} unmax={unmax_rect:?} (want {orig_rect:?})"
+                ),
+            ));
+        }
+    }
+    None
+}
+
+pub fn probe_hotkey_mid_drag_excludes_dragged_window() -> Option<Failure> {
+    let mut comp = new_multi_output_comp("tear-drag-hotkey-excl").ok()?;
+    let mut src_cli = DragClient::connect(&mut comp, ClientState::default());
+    let mut dst_cli = DragClient::connect(&mut comp, ClientState::default());
+    dst_cli.data.auto_accept_mime = Some(DND_MIME.to_owned());
+    dst_cli.data.auto_accept_action = Some(DndAction::Move);
+
+    let (origin, origin_id) = map_and_find_id(&mut comp, &mut src_cli, (260, 180), (0, 0));
+    let (tab, tab_id) = map_and_find_id(&mut comp, &mut src_cli, (280, 200), (0, 0));
+    let (dst, dst_id) = map_and_find_id(&mut comp, &mut dst_cli, (460, 360), (0, 0));
+    comp.state.dispatch(Action::SetFloatingRect {
+        id: dst_id,
+        rect: Rect::new(360.0, 180.0, 460.0, 360.0),
+    });
+    comp.state.dispatch(Action::FocusWindow { id: origin_id });
+    comp.settle_animations();
+    let origin_r = comp.state.core.window(origin_id)?.desired_pose.rect;
+    let (src, drag) = press_and_start_pointer_drag(
+        &mut comp,
+        &mut src_cli,
+        &origin.surface,
+        (f64::from(origin_r.x + 50.0), f64::from(origin_r.y + 50.0)),
+        10,
+    );
+    drag.attach(&tab.toplevel, 20, 20);
+    pump_clients(&mut comp, &mut [&mut src_cli, &mut dst_cli]);
+
+    // Position dragged window directly over dst at pointer location, then invoke refresh_pointer_focus.
+    comp.state.apply_pointer_motion((480.0, 300.0).into(), 20);
+    pump_clients(&mut comp, &mut [&mut src_cli, &mut dst_cli]);
+    if !comp.state.toplevel_drag.is_dragged_window(tab_id) {
+        cleanup_handles(&mut comp, &mut src_cli, vec![origin, tab]);
+        cleanup_handles(&mut comp, &mut dst_cli, vec![dst]);
+        return Some(Failure::assert(
+            "hotkey-excl-setup",
+            "tab not actively dragged",
+        ));
+    }
+    src_cli.data.reset_dnd_counters();
+    comp.state.refresh_pointer_focus(25);
+    pump_clients(&mut comp, &mut [&mut src_cli, &mut dst_cli]);
+    let leaked_to_dragged = src_cli.data.dnd_enter_surfaces.contains(&tab.surface.id())
+        || src_cli.data.dnd_enter_count > 0;
+    comp.state
+        .apply_pointer_button(BTN_LEFT, ButtonState::Released, 30);
+    pump_clients(&mut comp, &mut [&mut src_cli, &mut dst_cli]);
+    drag.destroy();
+    src.destroy();
+    cleanup_handles(&mut comp, &mut src_cli, vec![origin, tab]);
+    cleanup_handles(&mut comp, &mut dst_cli, vec![dst]);
+    if leaked_to_dragged {
+        return Some(Failure::assert(
+            "hotkey-refresh-excludes-dragged-window",
+            "refresh_pointer_focus delivered wl_data_device.enter to the dragged window itself",
+        ));
+    }
     None
 }

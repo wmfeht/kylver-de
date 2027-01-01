@@ -16,8 +16,33 @@ use smithay::{
 use crate::{focus::FocusTarget, xwayland::ManagedWindow};
 
 use super::{
-    ContentResizeAnchor, KylverState, compute_resize_anchor_offset, window_geometry_offset,
+    ContentResizeAnchor, KylverState, compute_resize_anchor_offset, effective_window_geometry,
 };
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SurfaceBounds {
+    pub(crate) origin: Point<f64, Logical>,
+    pub(crate) content: Rectangle<f64, Logical>,
+}
+
+impl SurfaceBounds {
+    fn from_rect(content: Rectangle<f64, Logical>) -> Self {
+        Self {
+            origin: content.loc,
+            content,
+        }
+    }
+
+    pub(crate) fn clamp_point(self, p: Point<f64, Logical>) -> Point<f64, Logical> {
+        let max_x = (self.content.loc.x + self.content.size.w - 1.0).max(self.content.loc.x);
+        let max_y = (self.content.loc.y + self.content.size.h - 1.0).max(self.content.loc.y);
+        (
+            p.x.clamp(self.content.loc.x, max_x),
+            p.y.clamp(self.content.loc.y, max_y),
+        )
+            .into()
+    }
+}
 
 fn is_finite_point(pt: Point<f64, Logical>) -> bool {
     pt.x.is_finite() && pt.y.is_finite()
@@ -125,27 +150,26 @@ impl KylverState {
         &self,
         win_id: WindowId,
         surface: &WlSurface,
-    ) -> Option<Rectangle<f64, Logical>> {
+    ) -> Option<SurfaceBounds> {
         let win = self.core.window(win_id)?;
         let pose = self
             .visual_pose(win_id)
             .unwrap_or_else(|| win.desired_pose.clone());
-        let vis_w = f64::from((pose.rect.width * pose.scale).max(1.0));
-        let vis_h = f64::from((pose.rect.height * pose.scale).max(1.0));
+        let raw_vis_w = f64::from(pose.rect.width * pose.scale);
+        let raw_vis_h = f64::from(pose.rect.height * pose.scale);
         let vis_x = f64::from(pose.rect.x)
-            + (f64::from(pose.rect.width) - vis_w) * f64::from(pose.anchor.x);
+            + (f64::from(pose.rect.width) - raw_vis_w) * f64::from(pose.anchor.x);
         let vis_y = f64::from(pose.rect.y)
-            + (f64::from(pose.rect.height) - vis_h) * f64::from(pose.anchor.y);
-        let geo_offset = if self
+            + (f64::from(pose.rect.height) - raw_vis_h) * f64::from(pose.anchor.y);
+        let is_wayland = self
             .windows
             .get(&win_id)
             .and_then(ManagedWindow::as_wayland)
-            .is_some()
-        {
-            window_geometry_offset(surface)
-        } else {
-            (0, 0).into()
-        };
+            .is_some();
+        let eff_geo = is_wayland
+            .then(|| effective_window_geometry(surface, None))
+            .flatten();
+        let geo_offset = eff_geo.map(|geo| geo.loc).unwrap_or_default();
         let insets = crate::ssd_input::window_content_insets(
             self,
             win_id,
@@ -154,26 +178,38 @@ impl KylverState {
         let content_rect = insets.content_rect(pose.rect);
         let (anchor_dx, anchor_dy) = self.resize_anchor_offset_for_window(win_id, content_rect);
         let pose_scale = f64::from(pose.scale.clamp(0.05, 8.0));
-        Some(Rectangle::new(
-            (
-                f64::from(
-                    (vis_x + f64::from(anchor_dx) * pose_scale).round() as i32
-                        - (f64::from(geo_offset.x) * pose_scale).round() as i32,
-                ),
-                f64::from(
-                    (vis_y + f64::from(anchor_dy) * pose_scale).round() as i32
-                        - (f64::from(geo_offset.y) * pose_scale).round() as i32,
-                ),
+        let content_x = vis_x + f64::from(insets.left + anchor_dx) * pose_scale;
+        let content_y = vis_y + f64::from(insets.top + anchor_dy) * pose_scale;
+        let (content_w_base, content_h_base) = match eff_geo {
+            Some(geo) => (
+                f64::from((content_rect.width.round() as i32).min(geo.size.w)),
+                f64::from((content_rect.height.round() as i32).min(geo.size.h)),
+            ),
+            None => (
+                f64::from(content_rect.width),
+                f64::from(content_rect.height),
+            ),
+        };
+        let content_w = (content_w_base * pose_scale).max(1.0);
+        let content_h = (content_h_base * pose_scale).max(1.0);
+        let content_origin_x = content_x.round() as i32;
+        let content_origin_y = content_y.round() as i32;
+        let geo_dx = (f64::from(geo_offset.x) * pose_scale).round() as i32;
+        let geo_dy = (f64::from(geo_offset.y) * pose_scale).round() as i32;
+        Some(SurfaceBounds {
+            origin: (
+                f64::from(content_origin_x - geo_dx),
+                f64::from(content_origin_y - geo_dy),
             )
                 .into(),
-            (vis_w, vis_h).into(),
-        ))
+            content: Rectangle::new(
+                (f64::from(content_origin_x), f64::from(content_origin_y)).into(),
+                (content_w, content_h).into(),
+            ),
+        })
     }
 
-    pub(crate) fn surface_bounds_for_wl(
-        &self,
-        surface: &WlSurface,
-    ) -> Option<Rectangle<f64, Logical>> {
+    pub(crate) fn surface_bounds_for_wl(&self, surface: &WlSurface) -> Option<SurfaceBounds> {
         if let Some(&win_id) = self.surface_to_window.get(&surface.id()) {
             return self.window_surface_bounds(win_id, surface);
         }
@@ -184,14 +220,14 @@ impl KylverState {
             .find(|w| w.wl_surface().as_ref() == Some(surface))
         {
             let geo = self.x11_surface_logical_rect(or_win);
-            return Some(Rectangle::new(
+            return Some(SurfaceBounds::from_rect(Rectangle::new(
                 (f64::from(geo.x), f64::from(geo.y)).into(),
                 (
                     f64::from(geo.width.max(1.0)),
                     f64::from(geo.height.max(1.0)),
                 )
                     .into(),
-            ));
+            )));
         }
         if let Some(record) = self.layer_shell.record_for_surface(&surface.id()) {
             let (out_x, out_y) = self
@@ -200,7 +236,7 @@ impl KylverState {
                 .map_or((0.0, 0.0), |out| {
                     (f64::from(out.logical_rect.x), f64::from(out.logical_rect.y))
                 });
-            return Some(Rectangle::new(
+            return Some(SurfaceBounds::from_rect(Rectangle::new(
                 (
                     out_x + f64::from(record.geometry.x),
                     out_y + f64::from(record.geometry.y),
@@ -211,13 +247,13 @@ impl KylverState {
                     f64::from(record.geometry.height.max(1)),
                 )
                     .into(),
-            ));
+            )));
         }
         let panel = self.shell.panel_for_surface(surface)?;
         let (out_x, out_y) = self.panel_output(panel).map_or((0.0, 0.0), |out| {
             (f64::from(out.logical_rect.x), f64::from(out.logical_rect.y))
         });
-        Some(Rectangle::new(
+        Some(SurfaceBounds::from_rect(Rectangle::new(
             (
                 out_x + f64::from(panel.geometry.x),
                 out_y + f64::from(panel.geometry.y),
@@ -228,7 +264,7 @@ impl KylverState {
                 f64::from(panel.geometry.height.max(1)),
             )
                 .into(),
-        ))
+        )))
     }
 
     fn activate_surface_constraint_at_local(
@@ -349,9 +385,7 @@ impl KylverState {
         } else {
             location
         };
-        let local_x = logical_hint.x.clamp(0.0, (bounds.size.w - 1.0).max(0.0));
-        let local_y = logical_hint.y.clamp(0.0, (bounds.size.h - 1.0).max(0.0));
-        let next = self.clamp_pointer((bounds.loc.x + local_x, bounds.loc.y + local_y).into());
+        let next = self.clamp_pointer(bounds.clamp_point(bounds.origin + logical_hint));
         self.auto_centered_pointer = None;
         self.pointer_location = next;
         pointer.set_location(next);
@@ -380,7 +414,7 @@ impl PointerConstraintsHandler for KylverState {
             .unwrap_or_else(|| {
                 let origin = self
                     .surface_bounds_for_wl(surface)
-                    .map(|r| r.loc)
+                    .map(|b| b.origin)
                     .unwrap_or_default();
                 self.pointer_location - origin
             });

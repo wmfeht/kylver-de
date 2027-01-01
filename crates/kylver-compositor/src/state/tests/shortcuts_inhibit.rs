@@ -7,7 +7,7 @@ use kylver_protocol::wayland::client::kylver_shell_manager_v1::{self, KylverShel
 use kylver_tokens::{DEFAULT_RELEASE_CHORD, InputConfigOverride};
 use smithay::{
     backend::input::{KeyState, Keycode},
-    reexports::wayland_server::{Client as ServerClient, Display, backend::ObjectId},
+    reexports::wayland_server::{Client as ServerClient, Display, Resource, backend::ObjectId},
 };
 use wayland_client::{
     Connection, EventQueue, Proxy, QueueHandle,
@@ -50,6 +50,7 @@ const EV_LEFTMETA: u32 = 125;
 struct InhibitClient {
     globals: ShmGlobals,
     inhibit_mgr: Option<ZwpKeyboardShortcutsInhibitManagerV1>,
+    second_seat: Option<WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     key_events: Vec<(u32, WlKeyState)>,
     active_events: usize,
@@ -66,9 +67,12 @@ dispatch_event!(
             interface,
             version,
         } = event
-            && interface == "zwp_keyboard_shortcuts_inhibit_manager_v1"
         {
-            client.inhibit_mgr = Some(proxy.bind(name, version.min(1), qh, ()));
+            if interface == "zwp_keyboard_shortcuts_inhibit_manager_v1" {
+                client.inhibit_mgr = Some(proxy.bind(name, version.min(1), qh, ()));
+            } else if interface == "wl_seat" {
+                client.second_seat = Some(proxy.bind(name, version.min(7), qh, ()));
+            }
         }
     }
 );
@@ -681,7 +685,9 @@ fn vt_switch_overview_and_session_lock_override_active_inhibition() {
             .all(|(k, _)| *k != EV_F2)
     );
 
-    // Overview pauses inhibition silently and resumes it when closed.
+    // Overview pauses inhibition without sending `inactive`, duplicate `active`, or OSD.
+    let active_before = rig.client_a.data.active_events;
+    rig.shell.data.commands.clear();
     rig.state.dispatch(Action::OpenOverview);
     rig.pump();
     assert_eq!(
@@ -696,6 +702,12 @@ fn vt_switch_overview_and_session_lock_override_active_inhibition() {
     assert_eq!(
         rig.state.shortcut_ownership(),
         ShortcutOwnership::ClientInhibited
+    );
+    assert_eq!(rig.client_a.data.active_events, active_before);
+    assert!(
+        rig.osd_labels()
+            .iter()
+            .all(|l| !l.contains("Shortcuts inhibited"))
     );
 
     // Session lock unconditionally takes keyboard ownership without emitting `inactive`.
@@ -854,5 +866,140 @@ fn released_inhibitor_reactivates_after_session_lock_drops_focus() {
     assert_eq!(
         rig.state.shortcut_ownership(),
         ShortcutOwnership::ClientInhibited
+    );
+}
+
+#[test]
+fn release_chord_validates_xkb_keysyms_aliases_and_snapshot_rejections() {
+    let del = ConfiguredReleaseChord::from_config("Ctrl+Alt+Del");
+    assert_eq!(del.label(), "Ctrl+Alt+Del");
+    let pgdn = ConfiguredReleaseChord::from_config("Super+PgDn");
+    assert_eq!(pgdn.label(), "Super+PgDn");
+    let super_mods = smithay::input::keyboard::ModifiersState {
+        logo: true,
+        ..Default::default()
+    };
+    let next_sym =
+        smithay::input::keyboard::Keysym::new(smithay::input::keyboard::xkb::keysyms::KEY_Next);
+    assert_eq!(
+        classify_inhibited_key(pgdn.chord(), &super_mods, &[next_sym], false),
+        InhibitedKeyDecision::ReleaseInhibitor
+    );
+
+    for invalid in [
+        "Super+Ecsape",
+        "Super+Shift_L",
+        "Super+Control_R",
+        "Super+Alt_L",
+        "Super+Caps_Lock",
+        "Super+Num_Lock",
+    ] {
+        let fallback = ConfiguredReleaseChord::from_config(invalid);
+        assert_eq!(
+            fallback.label(),
+            DEFAULT_RELEASE_CHORD,
+            "invalid release chord {invalid:?} must fall back"
+        );
+    }
+
+    let snap = kylver_tokens::InputConfigSnapshot {
+        config: kylver_tokens::InputConfig::default(),
+        revision: 1,
+        rejected_release_chord: Some("Escape".to_owned()),
+    };
+    assert_eq!(
+        ConfiguredReleaseChord::from_snapshot(&snap).label(),
+        DEFAULT_RELEASE_CHORD
+    );
+}
+
+#[test]
+fn double_bound_wl_seat_cannot_orphan_or_bypass_released_inhibitor() {
+    let mut rig = InhibitRig::new("kylver-inhibit-double-seat-test");
+    rig.focus_a();
+    let _inhibitor1 = rig.inhibit_a();
+    assert_eq!(rig.client_a.data.active_events, 1);
+    rig.shell.data.commands.clear();
+
+    let second_seat = rig
+        .client_a
+        .data
+        .second_seat
+        .clone()
+        .expect("second wl_seat bind");
+    let mgr = rig
+        .client_a
+        .data
+        .inhibit_mgr
+        .as_ref()
+        .expect("inhibit manager");
+    let inhibitor2 =
+        mgr.inhibit_shortcuts(&rig.win_a.surface, &second_seat, &rig.client_a.handle(), ());
+    rig.pump();
+    assert_eq!(rig.client_a.data.active_events, 1);
+    assert_eq!(rig.client_a.data.inactive_events, 0);
+    assert!(
+        rig.osd_labels()
+            .iter()
+            .all(|l| !l.contains("Shortcuts inhibited"))
+    );
+
+    inhibitor2.destroy();
+    _inhibitor1.destroy();
+    rig.pump();
+
+    let mut rig2 = InhibitRig::new("kylver-inhibit-double-seat-release-test");
+    rig2.focus_a();
+    let _released_inhibitor = rig2.inhibit_a();
+    assert_eq!(rig2.client_a.data.active_events, 1);
+    rig2.press_chord(&[EV_LEFTMETA, EV_ESC], 10);
+    assert_eq!(rig2.client_a.data.inactive_events, 1);
+    assert_eq!(
+        rig2.state.shortcut_ownership(),
+        ShortcutOwnership::Compositor
+    );
+
+    let seat2 = rig2
+        .client_a
+        .data
+        .second_seat
+        .clone()
+        .expect("second wl_seat bind");
+    let mgr2 = rig2
+        .client_a
+        .data
+        .inhibit_mgr
+        .as_ref()
+        .expect("inhibit manager");
+    let _bypass_inhibitor =
+        mgr2.inhibit_shortcuts(&rig2.win_a.surface, &seat2, &rig2.client_a.handle(), ());
+    rig2.pump();
+    assert_eq!(
+        rig2.state.shortcut_ownership(),
+        ShortcutOwnership::Compositor
+    );
+    assert_eq!(rig2.client_a.data.active_events, 1);
+}
+
+#[test]
+fn surface_gone_clears_active_and_released_inhibit_state() {
+    let mut rig = InhibitRig::new("kylver-inhibit-surface-gone-test");
+    rig.focus_a();
+    let _inhibitor = rig.inhibit_a();
+    let wl_id = rig
+        .state
+        .windows
+        .get(&rig.id_a)
+        .and_then(crate::xwayland::ManagedWindow::wl_surface)
+        .expect("wl surface a")
+        .id();
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::ClientInhibited
+    );
+    rig.state.on_shortcuts_inhibit_surface_gone(&wl_id);
+    assert_eq!(
+        rig.state.shortcut_ownership(),
+        ShortcutOwnership::Compositor
     );
 }

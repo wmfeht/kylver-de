@@ -19,9 +19,7 @@ use wayland_client::Proxy;
 use wayland_client::protocol::wl_output::Transform;
 use wayland_protocols::wp::pointer_constraints::zv1::client::zwp_pointer_constraints_v1::Lifetime;
 
-use super::client::{
-    LockerClient, PortalIcClient, ShellPanelClient, WarpClient, pump_clients,
-};
+use super::client::{LockerClient, PortalIcClient, ShellPanelClient, WarpClient, pump_clients};
 use super::engine::{
     BTN_LEFT, KEY_A, OUT_H, OUT_W, POPUP_A_ANCHOR, POPUP_A_GEO_LOC, POPUP_A_SZ, SUB_A_OFF,
     SUB_A_SZ, WIN_A_BUF, WIN_A_GEO, WIN_B_BUF, WIN_B_GEO, map_win_with_id, new_dual_output_comp,
@@ -124,17 +122,28 @@ pub fn probe_global_and_manager_destroy() -> Option<Failure> {
     });
     comp.settle_animations();
     let origin = window_root_origin(&comp, win_id);
-    enter_at(&mut comp, &mut [&mut sandbox], (origin.x + 20.0, origin.y + 20.0).into());
+    enter_at(
+        &mut comp,
+        &mut [&mut sandbox],
+        (origin.x + 20.0, origin.y + 20.0).into(),
+    );
     let serial = sandbox.data.last_enter_serial?;
     let mgr = sandbox.data.pointer_warp.take()?;
     let ptr = sandbox.data.pointer.as_ref()?;
     mgr.warp_pointer(&win.surface, ptr, 120.0, 90.0, serial);
     mgr.destroy();
     sandbox.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (origin.x + 120.0, origin.y + 90.0), 0.1) {
+    if !point_close(
+        comp.state.pointer_location,
+        (origin.x + 120.0, origin.y + 90.0),
+        0.1,
+    ) {
         return Some(Failure::assert(
             "warp-before-destroy",
-            format!("expected warp to succeed before destroy, got {:?}", comp.state.pointer_location),
+            format!(
+                "expected warp to succeed before destroy, got {:?}",
+                comp.state.pointer_location
+            ),
         ));
     }
     if let Some(err) = sandbox.conn.protocol_error() {
@@ -165,39 +174,61 @@ pub fn probe_serial_validation() -> Option<Failure> {
     enter_at(&mut comp, &mut [&mut cli], start);
     let enter_serial = cli.data.last_enter_serial?;
 
-    comp.state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 20);
-    comp.state.apply_pointer_button(BTN_LEFT, ButtonState::Released, 30);
-    comp.state.handle_key_event(Keycode::new(KEY_A), KeyState::Pressed, 40);
-    comp.state.handle_key_event(Keycode::new(KEY_A), KeyState::Released, 50);
+    comp.state
+        .apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 20);
+    comp.state
+        .apply_pointer_button(BTN_LEFT, ButtonState::Released, 30);
+    comp.state
+        .handle_key_event(Keycode::new(KEY_A), KeyState::Pressed, 40);
+    comp.state
+        .handle_key_event(Keycode::new(KEY_A), KeyState::Released, 50);
     cli.pump(&mut comp);
     let btn_serial = cli.data.last_button_serial?;
     let kbd_serial = cli.data.last_kbd_serial?;
 
     cli.data.reset_step_counters();
-    for bad in [0, enter_serial.wrapping_add(1), enter_serial.wrapping_add(99), btn_serial, kbd_serial] {
+    for bad in [
+        0,
+        enter_serial.wrapping_add(1),
+        enter_serial.wrapping_add(99),
+        btn_serial,
+        kbd_serial,
+    ] {
         cli.data.warp_default(&win.surface, 200.0, 150.0, bad);
     }
     cli.pump(&mut comp);
     if !point_close(comp.state.pointer_location, (start.x, start.y), 0.1) || cli.data.motions != 0 {
         return Some(Failure::assert(
             "invalid-serial-accepted",
-            format!("invalid serial moved pointer to {:?} (motions={})", comp.state.pointer_location, cli.data.motions),
+            format!(
+                "invalid serial moved pointer to {:?} (motions={})",
+                comp.state.pointer_location, cli.data.motions
+            ),
         ));
     }
 
     // Second wl_pointer object owned by the same client succeeds with exact enter serial.
-    cli.data.warp(&win.surface, &ptr2, 220.0, 150.0, enter_serial);
+    cli.data
+        .warp(&win.surface, &ptr2, 220.0, 150.0, enter_serial);
     cli.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (origin.x + 220.0, origin.y + 150.0), 0.1) {
+    if !point_close(
+        comp.state.pointer_location,
+        (origin.x + 220.0, origin.y + 150.0),
+        0.1,
+    ) {
         return Some(Failure::assert(
             "second-pointer-failed",
-            format!("second wl_pointer warp failed: {:?}", comp.state.pointer_location),
+            format!(
+                "second wl_pointer warp failed: {:?}",
+                comp.state.pointer_location
+            ),
         ));
     }
 
     // Transitioning focus to child subsurface mints a new enter serial and invalidates root serial.
     cli.data.reset_step_counters();
-    cli.data.warp_default(&sub.surface, 15.0, 20.0, enter_serial);
+    cli.data
+        .warp_default(&sub.surface, 15.0, 20.0, enter_serial);
     cli.pump(&mut comp);
     let sub_serial = cli.data.last_enter_serial?;
     if sub_serial == enter_serial || cli.data.entered_surface != Some(sub.surface.id()) {
@@ -207,7 +238,8 @@ pub fn probe_serial_validation() -> Option<Failure> {
         ));
     }
     let at_sub = comp.state.pointer_location;
-    cli.data.warp_default(&win.surface, 260.0, 200.0, enter_serial);
+    cli.data
+        .warp_default(&win.surface, 260.0, 200.0, enter_serial);
     cli.pump(&mut comp);
     if !point_close(comp.state.pointer_location, (at_sub.x, at_sub.y), 0.1) {
         return Some(Failure::assert(
@@ -219,7 +251,8 @@ pub fn probe_serial_validation() -> Option<Failure> {
     // Stale serial after leaving to empty space is rejected.
     enter_at(&mut comp, &mut [&mut cli], (5.0, 5.0).into());
     let outside = comp.state.pointer_location;
-    cli.data.warp_default(&win.surface, 200.0, 150.0, sub_serial);
+    cli.data
+        .warp_default(&win.surface, 200.0, 150.0, sub_serial);
     cli.pump(&mut comp);
     if !point_close(comp.state.pointer_location, (outside.x, outside.y), 0.1) {
         return Some(Failure::assert(
@@ -271,13 +304,18 @@ pub fn probe_ownership_and_focus() -> Option<Failure> {
 
     // Unfocused sibling toplevel and unfocused same-client popup rejected.
     cli_a.data.warp_default(&sib_a.surface, 80.0, 80.0, serial);
-    cli_a.data.warp_default(&popup_a.surface, 40.0, 40.0, serial);
+    cli_a
+        .data
+        .warp_default(&popup_a.surface, 40.0, 40.0, serial);
     cli_b.data.warp_default(&win_b.surface, 80.0, 80.0, serial);
     pump_clients(&mut comp, &mut [&mut cli_a, &mut cli_b]);
     if !point_close(comp.state.pointer_location, (start.x, start.y), 0.1) {
         return Some(Failure::assert(
             "unfocused-or-cross-client-accepted",
-            format!("expected stay at {start:?}, got {:?}", comp.state.pointer_location),
+            format!(
+                "expected stay at {start:?}, got {:?}",
+                comp.state.pointer_location
+            ),
         ));
     }
 
@@ -298,7 +336,11 @@ pub fn probe_ownership_and_focus() -> Option<Failure> {
     let foreign_ptr_id = 9999_u32;
     comp.send_raw(
         &mut raw_stream,
-        &wl_msg_u32s(3, 1, &[7, foreign_ptr_id, fixed_arg(10.0), fixed_arg(10.0), serial]),
+        &wl_msg_u32s(
+            3,
+            1,
+            &[7, foreign_ptr_id, fixed_arg(10.0), fixed_arg(10.0), serial],
+        ),
     );
     let evs = drain_raw_events(&mut raw_stream);
     if !evs.iter().any(|(obj, op, _)| *obj == 1 && *op == 0) {
@@ -347,14 +389,20 @@ pub fn probe_bounds_fixed_input_region_and_unmapped() -> Option<Failure> {
     let serial = cli.data.last_enter_serial?;
 
     cli.data.reset_step_counters();
-    cli.data.warp_default(&win.surface, -1.0 / 256.0, 50.0, serial);
-    cli.data.warp_default(&win.surface, 50.0, -1.0 / 256.0, serial);
-    cli.data.warp_default(&win.surface, f64::from(WIN_A_BUF.0), 50.0, serial);
-    cli.data.warp_default(&win.surface, 50.0, f64::from(WIN_A_BUF.1), serial);
+    cli.data
+        .warp_default(&win.surface, -1.0 / 256.0, 50.0, serial);
+    cli.data
+        .warp_default(&win.surface, 50.0, -1.0 / 256.0, serial);
+    cli.data
+        .warp_default(&win.surface, f64::from(WIN_A_BUF.0), 50.0, serial);
+    cli.data
+        .warp_default(&win.surface, 50.0, f64::from(WIN_A_BUF.1), serial);
     cli.data.warp_default(&win.surface, 10.0, 50.0, serial);
     cli.data.warp_default(&win.surface, 260.0, 50.0, serial);
-    cli.data.warp_default(&unmapped_sub.surface, 1.0, 1.0, serial);
-    cli.data.warp_default(&leaf_under_unmapped.surface, 10.0, 10.0, serial);
+    cli.data
+        .warp_default(&unmapped_sub.surface, 1.0, 1.0, serial);
+    cli.data
+        .warp_default(&leaf_under_unmapped.surface, 10.0, 10.0, serial);
     cli.pump(&mut comp);
     if !point_close(comp.state.pointer_location, (start.x, start.y), 0.1) {
         return Some(Failure::assert(
@@ -374,10 +422,19 @@ pub fn probe_bounds_fixed_input_region_and_unmapped() -> Option<Failure> {
     let min_y = f64::from(WIN_A_GEO.1);
     cli.data.warp_default(&win.surface, min_x, min_y, serial);
     cli.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (origin.x + min_x, origin.y + min_y), 0.05) {
+    if !point_close(
+        comp.state.pointer_location,
+        (origin.x + min_x, origin.y + min_y),
+        0.05,
+    ) {
         return Some(Failure::assert(
             "geo-min-coord-rejected",
-            format!("expected ({}, {}), got {:?}", origin.x + min_x, origin.y + min_y, comp.state.pointer_location),
+            format!(
+                "expected ({}, {}), got {:?}",
+                origin.x + min_x,
+                origin.y + min_y,
+                comp.state.pointer_location
+            ),
         ));
     }
     let max_x = f64::from(WIN_A_GEO.0 + WIN_A_GEO.2) - 1.0 / 256.0;
@@ -401,14 +458,22 @@ pub fn probe_bounds_fixed_input_region_and_unmapped() -> Option<Failure> {
     if !point_close(comp.state.pointer_location, (at_max.x, at_max.y), 0.05) {
         return Some(Failure::assert(
             "shadow-margin-warp-accepted",
-            format!("warp into CSD shadow margin moved pointer to {:?}", comp.state.pointer_location),
+            format!(
+                "warp into CSD shadow margin moved pointer to {:?}",
+                comp.state.pointer_location
+            ),
         ));
     }
 
     // buffer_scale = 2, buffer_transform = 90 with 400x200 buffer -> logical 100x200.
     // wp_viewport destination 200x150 overrides buffer logical size.
-    let (s_win, s_win_id) = map_win_with_id(&mut comp, &mut cli, (400, 200), (0, 0, 200, 150)).ok()?;
-    let viewport = cli.data.viewporter.as_ref()?.get_viewport(&s_win.surface, &qh, ());
+    let (s_win, s_win_id) =
+        map_win_with_id(&mut comp, &mut cli, (400, 200), (0, 0, 200, 150)).ok()?;
+    let viewport = cli
+        .data
+        .viewporter
+        .as_ref()?
+        .get_viewport(&s_win.surface, &qh, ());
     s_win.surface.set_buffer_scale(2);
     s_win.surface.set_buffer_transform(Transform::_90);
     viewport.set_destination(200, 150);
@@ -420,7 +485,11 @@ pub fn probe_bounds_fixed_input_region_and_unmapped() -> Option<Failure> {
     });
     comp.settle_animations();
     let s_origin = window_root_origin(&comp, s_win_id);
-    enter_at(&mut comp, &mut [&mut cli], (s_origin.x + 20.0, s_origin.y + 20.0).into());
+    enter_at(
+        &mut comp,
+        &mut [&mut cli],
+        (s_origin.x + 20.0, s_origin.y + 20.0).into(),
+    );
     let s_serial = cli.data.last_enter_serial?;
     cli.data.warp_default(&s_win.surface, 0.0, 0.0, s_serial);
     cli.pump(&mut comp);
@@ -430,18 +499,28 @@ pub fn probe_bounds_fixed_input_region_and_unmapped() -> Option<Failure> {
             format!("got {:?}", comp.state.pointer_location),
         ));
     }
-    cli.data.warp_default(&s_win.surface, 180.0, 130.0, s_serial);
+    cli.data
+        .warp_default(&s_win.surface, 180.0, 130.0, s_serial);
     cli.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (s_origin.x + 180.0, s_origin.y + 130.0), 0.1) {
+    if !point_close(
+        comp.state.pointer_location,
+        (s_origin.x + 180.0, s_origin.y + 130.0),
+        0.1,
+    ) {
         return Some(Failure::assert(
             "viewport-warp-failed",
             format!("got {:?}", comp.state.pointer_location),
         ));
     }
     let before_oob = comp.state.pointer_location;
-    cli.data.warp_default(&s_win.surface, 205.0, 130.0, s_serial);
+    cli.data
+        .warp_default(&s_win.surface, 205.0, 130.0, s_serial);
     cli.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (before_oob.x, before_oob.y), 0.1) {
+    if !point_close(
+        comp.state.pointer_location,
+        (before_oob.x, before_oob.y),
+        0.1,
+    ) {
         return Some(Failure::assert(
             "viewport-oob-accepted",
             "warp past wp_viewport destination size was accepted",
@@ -455,7 +534,11 @@ pub fn probe_bounds_fixed_input_region_and_unmapped() -> Option<Failure> {
     cli.pump(&mut comp);
     cli.data.warp_default(&s_win.surface, 20.0, 20.0, s_serial);
     cli.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (before_oob.x, before_oob.y), 0.1) {
+    if !point_close(
+        comp.state.pointer_location,
+        (before_oob.x, before_oob.y),
+        0.1,
+    ) {
         return Some(Failure::assert(
             "empty-input-region-accepted",
             "warp into empty input_region was accepted",
@@ -513,7 +596,12 @@ pub fn probe_occluded_points() -> Option<Failure> {
     cli_b.pump(&mut comp);
 
     // Mount a shell panel overlapping the top strip of win_a.
-    let _panel = ShellPanelClient::mount(&mut comp, ClientLayer::Overlay, "tear-warp-bar", (100, 100, 400, 32));
+    let _panel = ShellPanelClient::mount(
+        &mut comp,
+        ClientLayer::Overlay,
+        "tear-warp-bar",
+        (100, 100, 400, 32),
+    );
 
     let origin_a = window_root_origin(&comp, win_a_id);
     let start: Point<f64, Logical> = (origin_a.x + 25.0, origin_a.y + 60.0).into();
@@ -525,7 +613,10 @@ pub fn probe_occluded_points() -> Option<Failure> {
     if cli_a.data.entered_surface != Some(win_a.surface.id()) {
         return Some(Failure::assert(
             "occlusion-setup-a",
-            format!("expected win_a to hold pointer focus, got {:?}", cli_a.data.entered_surface),
+            format!(
+                "expected win_a to hold pointer focus, got {:?}",
+                cli_a.data.entered_surface
+            ),
         ));
     }
     let pa = comp.state.core.window(win_a_id)?.desired_pose.clone();
@@ -533,19 +624,27 @@ pub fn probe_occluded_points() -> Option<Failure> {
     if pb.z_index <= pa.z_index {
         return Some(Failure::assert(
             "occlusion-setup-z",
-            format!("expected win_b z ({}) > win_a z ({})", pb.z_index, pa.z_index),
+            format!(
+                "expected win_b z ({}) > win_a z ({})",
+                pb.z_index, pa.z_index
+            ),
         ));
     }
     cli_a.data.reset_step_counters();
     cli_b.data.reset_step_counters();
-    cli_a.data.warp_default(&win_a.surface, 260.0, 140.0, serial);
+    cli_a
+        .data
+        .warp_default(&win_a.surface, 260.0, 140.0, serial);
     pump_clients(&mut comp, &mut [&mut cli_a, &mut cli_b]);
     if cli_b.data.enters > 0 || cli_b.data.motions > 0 || cli_b.data.locked {
         return Some(Failure::assert(
             "occluded-by-b-leaked",
             format!(
                 "client A warp onto win_b leaked enters={} motions={} locked={} to client B (ptr={:?})",
-                cli_b.data.enters, cli_b.data.motions, cli_b.data.locked, comp.state.pointer_location
+                cli_b.data.enters,
+                cli_b.data.motions,
+                cli_b.data.locked,
+                comp.state.pointer_location
             ),
         ));
     }
@@ -602,10 +701,13 @@ pub fn probe_occluded_points() -> Option<Failure> {
     // 5. Implicit ClickGrab while win_b overlaps win_a must not leak to win_b.
     enter_at(&mut comp, &mut [&mut cli_a, &mut cli_b], start);
     let grab_serial = cli_a.data.last_enter_serial?;
-    comp.state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 50);
+    comp.state
+        .apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 50);
     pump_clients(&mut comp, &mut [&mut cli_a, &mut cli_b]);
     cli_b.data.reset_step_counters();
-    cli_a.data.warp_default(&win_a.surface, 260.0, 140.0, grab_serial);
+    cli_a
+        .data
+        .warp_default(&win_a.surface, 260.0, 140.0, grab_serial);
     pump_clients(&mut comp, &mut [&mut cli_a, &mut cli_b]);
     if cli_b.data.enters > 0 || cli_b.data.motions > 0 || cli_b.data.locked {
         return Some(Failure::assert(
@@ -613,7 +715,8 @@ pub fn probe_occluded_points() -> Option<Failure> {
             "implicit grab warp leaked to client B",
         ));
     }
-    comp.state.apply_pointer_button(BTN_LEFT, ButtonState::Released, 60);
+    comp.state
+        .apply_pointer_button(BTN_LEFT, ButtonState::Released, 60);
 
     b_lock.destroy();
     sub_a.destroy();
@@ -657,13 +760,21 @@ pub fn probe_popups_and_layer_surfaces() -> Option<Failure> {
     {
         return Some(Failure::assert(
             "popup-enter-setup",
-            format!("expected popup focus at {popup_pt:?}, got {:?}", cli.data.entered_surface),
+            format!(
+                "expected popup focus at {popup_pt:?}, got {:?}",
+                cli.data.entered_surface
+            ),
         ));
     }
     let before_loc = comp.state.pointer_location;
-    cli.data.warp_default(&popup.surface, 80.0, 60.0, pop_serial);
+    cli.data
+        .warp_default(&popup.surface, 80.0, 60.0, pop_serial);
     cli.pump(&mut comp);
-    if point_close(comp.state.pointer_location, (before_loc.x, before_loc.y), 0.1) {
+    if point_close(
+        comp.state.pointer_location,
+        (before_loc.x, before_loc.y),
+        0.1,
+    ) {
         return Some(Failure::assert(
             "popup-warp-rejected",
             "valid warp on focused popup with non-zero geometry offset was rejected",
@@ -672,7 +783,10 @@ pub fn probe_popups_and_layer_surfaces() -> Option<Failure> {
     if cli.data.entered_surface != Some(popup.surface.id()) {
         return Some(Failure::assert(
             "popup-warp-lost-focus",
-            format!("expected popup surface focus, got {:?}", cli.data.entered_surface),
+            format!(
+                "expected popup surface focus, got {:?}",
+                cli.data.entered_surface
+            ),
         ));
     }
     let (plx, ply) = cli.data.last_local?;
@@ -709,20 +823,24 @@ pub fn probe_popups_and_layer_surfaces() -> Option<Failure> {
     comp.send_raw(&mut layer_stream, &msg);
     let evs = drain_raw_events(&mut layer_stream);
     let cfg_serial = evs.iter().find_map(|(id, op, p)| {
-        (*id == 10 && *op == 0 && p.len() >= 4)
-            .then(|| crate::wire::decode_u32(p))
+        (*id == 10 && *op == 0 && p.len() >= 4).then(|| crate::wire::decode_u32(p))
     })?;
     let lw = 300_i32;
     let lh = 100_i32;
     let stride = lw * 4;
     let fd = memfd_create(c"tear-warp-layer-shm", MemfdFlags::CLOEXEC).ok()?;
     let mut file = std::fs::File::from(fd);
-    file.write_all(&vec![0x77_u8; (stride * lh) as usize]).ok()?;
+    file.write_all(&vec![0x77_u8; (stride * lh) as usize])
+        .ok()?;
     let pool_msg = wl_msg_u32s(4, 0, &[11, (stride * lh) as u32]);
     comp.send_raw_with_fd(&mut layer_stream, &pool_msg, file.as_fd());
     let mut map_msg = Vec::new();
     map_msg.extend_from_slice(&wl_msg_u32s(10, 6, &[cfg_serial])); // ack_configure
-    map_msg.extend_from_slice(&wl_msg_u32s(11, 0, &[12, 0, lw as u32, lh as u32, stride as u32, 0])); // create_buffer
+    map_msg.extend_from_slice(&wl_msg_u32s(
+        11,
+        0,
+        &[12, 0, lw as u32, lh as u32, stride as u32, 0],
+    )); // create_buffer
     map_msg.extend_from_slice(&wl_msg_u32s(9, 1, &[12, 0, 0])); // attach
     map_msg.extend_from_slice(&wl_msg_u32s(9, 6, &[])); // commit
     comp.send_raw(&mut layer_stream, &map_msg);
@@ -736,12 +854,19 @@ pub fn probe_popups_and_layer_surfaces() -> Option<Failure> {
     })?;
     comp.send_raw(
         &mut layer_stream,
-        &wl_msg_u32s(7, 1, &[9, 8, fixed_arg(210.0), fixed_arg(60.0), layer_enter_serial]),
+        &wl_msg_u32s(
+            7,
+            1,
+            &[9, 8, fixed_arg(210.0), fixed_arg(60.0), layer_enter_serial],
+        ),
     );
     if !point_close(comp.state.pointer_location, (210.0, 60.0), 0.2) {
         return Some(Failure::assert(
             "layer-warp-failed",
-            format!("expected layer warp to (210, 60), got {:?}", comp.state.pointer_location),
+            format!(
+                "expected layer warp to (210, 60), got {:?}",
+                comp.state.pointer_location
+            ),
         ));
     }
 
@@ -770,7 +895,11 @@ pub fn probe_multi_monitor_scaled_transformed_and_pose() -> Option<Failure> {
     comp.settle_animations();
 
     let origin = window_root_origin(&comp, win_id);
-    enter_at(&mut comp, &mut [&mut cli], (origin.x + 20.0, origin.y + 20.0).into());
+    enter_at(
+        &mut comp,
+        &mut [&mut cli],
+        (origin.x + 20.0, origin.y + 20.0).into(),
+    );
     let serial = cli.data.last_enter_serial?;
     let (cursor_surf, cursor_buf) = cli.set_cursor_surface(&mut comp, serial);
     let out1_id = comp.state.primary_output()?.id;
@@ -780,7 +909,11 @@ pub fn probe_multi_monitor_scaled_transformed_and_pose() -> Option<Failure> {
     // Warp across the seam onto DP-2 (2x scale, 90 deg transform -> logical 1280..2560).
     cli.data.warp_default(&win.surface, 360.0, 120.0, serial);
     cli.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (origin.x + 360.0, origin.y + 120.0), 0.1) {
+    if !point_close(
+        comp.state.pointer_location,
+        (origin.x + 360.0, origin.y + 120.0),
+        0.1,
+    ) {
         return Some(Failure::assert(
             "seam-warp-pos",
             format!("got {:?}", comp.state.pointer_location),
@@ -789,7 +922,10 @@ pub fn probe_multi_monitor_scaled_transformed_and_pose() -> Option<Failure> {
     if comp.state.core.focused_window() != Some(win_id) {
         return Some(Failure::assert(
             "seam-warp-lost-focus",
-            format!("expected focused_window={win_id:?}, got {:?}", comp.state.core.focused_window()),
+            format!(
+                "expected focused_window={win_id:?}, got {:?}",
+                comp.state.core.focused_window()
+            ),
         ));
     }
     let after_cursor_outputs = cli.data.entered_output_names(&cursor_surf);
@@ -820,11 +956,20 @@ pub fn probe_multi_monitor_scaled_transformed_and_pose() -> Option<Failure> {
     });
     comp.settle_animations();
     let edge_o = window_root_origin(&comp, win_id);
-    enter_at(&mut comp, &mut [&mut cli], (edge_o.x + 40.0, edge_o.y + 40.0).into());
+    enter_at(
+        &mut comp,
+        &mut [&mut cli],
+        (edge_o.x + 40.0, edge_o.y + 40.0).into(),
+    );
     let edge_serial = cli.data.last_enter_serial?;
-    cli.data.warp_default(&win.surface, 420.0, 100.0, edge_serial);
+    cli.data
+        .warp_default(&win.surface, 420.0, 100.0, edge_serial);
     cli.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (f64::from(OUT_W * 2 - 1), edge_o.y + 100.0), 0.1) {
+    if !point_close(
+        comp.state.pointer_location,
+        (f64::from(OUT_W * 2 - 1), edge_o.y + 100.0),
+        0.1,
+    ) {
         return Some(Failure::assert(
             "dp2-edge-clamp",
             format!("got {:?}", comp.state.pointer_location),
@@ -864,7 +1009,8 @@ pub fn probe_multi_monitor_scaled_transformed_and_pose() -> Option<Failure> {
         state: pose_state,
     };
     let mut pcli = WarpClient::connect(&mut pose_comp, ClientState::default());
-    let (pwin, pwin_id) = map_win_with_id(&mut pose_comp, &mut pcli, (400, 300), (0, 0, 400, 300)).ok()?;
+    let (pwin, pwin_id) =
+        map_win_with_id(&mut pose_comp, &mut pcli, (400, 300), (0, 0, 400, 300)).ok()?;
     let mut args = BTreeMap::new();
     args.insert("scale".to_owned(), LayoutValue::Float(0.5));
     args.insert("rotation".to_owned(), LayoutValue::Float(0.25));
@@ -875,16 +1021,27 @@ pub fn probe_multi_monitor_scaled_transformed_and_pose() -> Option<Failure> {
     pose_comp.settle_animations();
     let pose: WindowPose = pose_comp.state.visual_pose(pwin_id)?;
     let (cx, cy) = pose.project_point(200.0, 150.0)?;
-    enter_at(&mut pose_comp, &mut [&mut pcli], (f64::from(cx), f64::from(cy)).into());
+    enter_at(
+        &mut pose_comp,
+        &mut [&mut pcli],
+        (f64::from(cx), f64::from(cy)).into(),
+    );
     let p_serial = pcli.data.last_enter_serial?;
     pcli.data.reset_step_counters();
     pcli.data.warp_default(&pwin.surface, 80.0, 60.0, p_serial);
     pcli.pump(&mut pose_comp);
     let (ex, ey) = pose.project_point(80.0, 60.0)?;
-    if !point_close(pose_comp.state.pointer_location, (f64::from(ex), f64::from(ey)), 0.15) {
+    if !point_close(
+        pose_comp.state.pointer_location,
+        (f64::from(ex), f64::from(ey)),
+        0.15,
+    ) {
         return Some(Failure::assert(
             "transformed-pose-warp-pos",
-            format!("expected ({ex:.2}, {ey:.2}), got {:?}", pose_comp.state.pointer_location),
+            format!(
+                "expected ({ex:.2}, {ey:.2}), got {:?}",
+                pose_comp.state.pointer_location
+            ),
         ));
     }
     let (lx, ly) = pcli.data.last_local?;
@@ -908,24 +1065,39 @@ pub fn probe_multi_monitor_scaled_transformed_and_pose() -> Option<Failure> {
     );
     pcli.pump(&mut pose_comp);
     if !pcli.data.confined {
-        return Some(Failure::assert("pose-confine-setup", "expected confined active on pose"));
+        return Some(Failure::assert(
+            "pose-confine-setup",
+            "expected confined active on pose",
+        ));
     }
     let p_cur_serial = pcli.data.last_enter_serial?;
     pcli.data.reset_step_counters();
-    pcli.data.warp_default(&pwin.surface, 120.0, 100.0, p_cur_serial);
+    pcli.data
+        .warp_default(&pwin.surface, 120.0, 100.0, p_cur_serial);
     pcli.pump(&mut pose_comp);
     let (cex, cey) = pose.project_point(120.0, 100.0)?;
-    if !point_close(pose_comp.state.pointer_location, (f64::from(cex), f64::from(cey)), 0.15) {
+    if !point_close(
+        pose_comp.state.pointer_location,
+        (f64::from(cex), f64::from(cey)),
+        0.15,
+    ) {
         return Some(Failure::assert(
             "pose-confined-warp-pos",
-            format!("expected ({cex:.2}, {cey:.2}), got {:?}", pose_comp.state.pointer_location),
+            format!(
+                "expected ({cex:.2}, {cey:.2}), got {:?}",
+                pose_comp.state.pointer_location
+            ),
         ));
     }
     pcli.data.reset_step_counters();
-    pcli.data.warp_default(&pwin.surface, 10.0, 10.0, p_cur_serial);
+    pcli.data
+        .warp_default(&pwin.surface, 10.0, 10.0, p_cur_serial);
     pcli.pump(&mut pose_comp);
     if pcli.data.motions != 0 {
-        return Some(Failure::assert("pose-confined-oob", "confined pose allowed warp outside region"));
+        return Some(Failure::assert(
+            "pose-confined-oob",
+            "confined pose allowed warp outside region",
+        ));
     }
     pconf.destroy();
     preg.destroy();
@@ -970,7 +1142,10 @@ pub fn probe_pointer_constraints() -> Option<Failure> {
         || cli.data.rel_motions != 0
         || !point_close(comp.state.pointer_location, (start.x, start.y), 0.1)
     {
-        return Some(Failure::assert("locked-warp-failed", "locked warp violated contract"));
+        return Some(Failure::assert(
+            "locked-warp-failed",
+            "locked warp violated contract",
+        ));
     }
     lock.destroy();
     cli.pump(&mut comp);
@@ -1005,7 +1180,11 @@ pub fn probe_pointer_constraints() -> Option<Failure> {
     if !cli.data.confined
         || cli.data.motions != 1
         || cli.data.rel_motions != 0
-        || !point_close(comp.state.pointer_location, (origin.x + 140.0, origin.y + 160.0), 0.1)
+        || !point_close(
+            comp.state.pointer_location,
+            (origin.x + 140.0, origin.y + 160.0),
+            0.1,
+        )
     {
         return Some(Failure::assert(
             "confined-in-region-failed",
@@ -1036,12 +1215,19 @@ pub fn probe_pointer_constraints() -> Option<Failure> {
     });
     comp.settle_animations();
     let edge_o = window_root_origin(&comp, win_id);
-    enter_at(&mut comp, &mut [&mut cli], (edge_o.x + 40.0, edge_o.y + 40.0).into());
+    enter_at(
+        &mut comp,
+        &mut [&mut cli],
+        (edge_o.x + 40.0, edge_o.y + 40.0).into(),
+    );
     let edge_serial = cli.data.last_enter_serial?;
     if cli.data.entered_surface != Some(win.surface.id()) {
         return Some(Failure::assert(
             "confined-edge-setup",
-            format!("expected win focus at edge, got {:?}", cli.data.entered_surface),
+            format!(
+                "expected win focus at edge, got {:?}",
+                cli.data.entered_surface
+            ),
         ));
     }
     let edge_confine = cli.data.constraints.as_ref()?.confine_pointer(
@@ -1054,10 +1240,14 @@ pub fn probe_pointer_constraints() -> Option<Failure> {
     );
     cli.pump(&mut comp);
     if !cli.data.confined {
-        return Some(Failure::assert("confined-edge-not-active", "expected confined active"));
+        return Some(Failure::assert(
+            "confined-edge-not-active",
+            "expected confined active",
+        ));
     }
     cli.data.reset_step_counters();
-    cli.data.warp_default(&win.surface, 320.0, 100.0, edge_serial);
+    cli.data
+        .warp_default(&win.surface, 320.0, 100.0, edge_serial);
     cli.pump(&mut comp);
     let actual_pos = comp.state.pointer_location;
     let (lx, ly) = cli.data.last_local?;
@@ -1085,8 +1275,7 @@ pub fn probe_input_owner_gating_and_side_effects() -> Option<Failure> {
     let mut portal_ic = PortalIcClient::connect(&mut comp);
     let (win, win_id) = map_win_with_id(&mut comp, &mut cli, WIN_A_BUF, WIN_A_GEO).ok()?;
     let sub = cli.create_subsurface(&mut comp, &win.surface, SUB_A_OFF, Some(SUB_A_SZ));
-    let (sib, sib_id) =
-        map_win_with_id(&mut comp, &mut cli, (240, 180), (0, 0, 240, 180)).ok()?;
+    let (sib, sib_id) = map_win_with_id(&mut comp, &mut cli, (240, 180), (0, 0, 240, 180)).ok()?;
     comp.state.dispatch(Action::SetFloatingRect {
         id: win_id,
         rect: Rect::new(100.0, 100.0, 400.0, 300.0),
@@ -1120,8 +1309,15 @@ pub fn probe_input_owner_gating_and_side_effects() -> Option<Failure> {
     }
     cli.data.warp_default(&win.surface, 200.0, 160.0, serial);
     cli.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (origin.x + 200.0, origin.y + 160.0), 0.1) {
-        return Some(Failure::assert("shortcut-inhibited-warp-rejected", "warp rejected"));
+    if !point_close(
+        comp.state.pointer_location,
+        (origin.x + 200.0, origin.y + 160.0),
+        0.1,
+    ) {
+        return Some(Failure::assert(
+            "shortcut-inhibited-warp-rejected",
+            "warp rejected",
+        ));
     }
     inh.destroy();
     cli.pump(&mut comp);
@@ -1134,13 +1330,19 @@ pub fn probe_input_owner_gating_and_side_effects() -> Option<Failure> {
         (),
     );
     cli.pump(&mut comp);
-    let _ = comp.state.idle_tracker.poll(Instant::now() + Duration::from_secs(2));
+    let _ = comp
+        .state
+        .idle_tracker
+        .poll(Instant::now() + Duration::from_secs(2));
     cli.pump(&mut comp);
     cli.data.warp_default(&sub.surface, 20.0, 20.0, serial);
     cli.pump(&mut comp);
     let warp_sub_serial = cli.data.last_enter_serial?;
     if !cli.data.idle_idled || cli.data.idle_resumes != 0 {
-        return Some(Failure::assert("warp-resumed-idle", "warp woke idle tracker"));
+        return Some(Failure::assert(
+            "warp-resumed-idle",
+            "warp woke idle tracker",
+        ));
     }
     let tok = cli.data.activation.as_ref()?.get_activation_token(&qh, ());
     tok.set_serial(warp_sub_serial, cli.data.seat.as_ref()?);
@@ -1148,7 +1350,10 @@ pub fn probe_input_owner_gating_and_side_effects() -> Option<Failure> {
     tok.commit();
     cli.pump(&mut comp);
     let token_str = cli.data.last_activation_token.take()?;
-    cli.data.activation.as_ref()?.activate(token_str, &sib.surface);
+    cli.data
+        .activation
+        .as_ref()?
+        .activate(token_str, &sib.surface);
     cli.pump(&mut comp);
     if comp.state.core.focused_window() == Some(sib_id) {
         return Some(Failure::assert(
@@ -1162,36 +1367,53 @@ pub fn probe_input_owner_gating_and_side_effects() -> Option<Failure> {
     // Overview, compositor grab, real DnD grab, PortalInputCapture, and SessionLock all reject.
     let cur = comp.state.pointer_location;
     comp.state.dispatch(Action::ToggleOverview);
-    cli.data.warp_default(&win.surface, 280.0, 180.0, warp_sub_serial);
+    cli.data
+        .warp_default(&win.surface, 280.0, 180.0, warp_sub_serial);
     cli.pump(&mut comp);
     if !point_close(comp.state.pointer_location, (cur.x, cur.y), 0.1) {
-        return Some(Failure::assert("overview-warp-allowed", "overview allowed warp"));
+        return Some(Failure::assert(
+            "overview-warp-allowed",
+            "overview allowed warp",
+        ));
     }
-    comp.state.dispatch(Action::CloseOverview { mode: CloseOverviewMode::Cancel });
+    comp.state.dispatch(Action::CloseOverview {
+        mode: CloseOverviewMode::Cancel,
+    });
 
     comp.state.dispatch(Action::BeginMove {
         window: win_id,
         pointer: (cur.x as f32, cur.y as f32),
     });
-    cli.data.warp_default(&win.surface, 280.0, 180.0, warp_sub_serial);
+    cli.data
+        .warp_default(&win.surface, 280.0, 180.0, warp_sub_serial);
     cli.pump(&mut comp);
     if !point_close(comp.state.pointer_location, (cur.x, cur.y), 0.1) {
-        return Some(Failure::assert("grab-warp-allowed", "compositor grab allowed warp"));
+        return Some(Failure::assert(
+            "grab-warp-allowed",
+            "compositor grab allowed warp",
+        ));
     }
     comp.state.dispatch(Action::CancelGrab);
 
     // Real DnD grab via start_drag.
     enter_at(&mut comp, &mut [&mut cli], start);
     let pre_dnd_serial = cli.data.last_enter_serial?;
-    comp.state.apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 70);
+    comp.state
+        .apply_pointer_button(BTN_LEFT, ButtonState::Pressed, 70);
     cli.pump(&mut comp);
     let btn_serial = cli.data.last_button_serial?;
     let src = cli.start_dummy_drag(&mut comp, &win.surface, btn_serial);
     let dnd_pos = comp.state.pointer_location;
-    cli.data.warp_default(&win.surface, 280.0, 180.0, pre_dnd_serial);
+    cli.data
+        .warp_default(&win.surface, 280.0, 180.0, pre_dnd_serial);
     cli.pump(&mut comp);
-    if !comp.state.dnd_active || !point_close(comp.state.pointer_location, (dnd_pos.x, dnd_pos.y), 0.1) {
-        return Some(Failure::assert("dnd-warp-allowed", "DnD grab allowed warp or broke drag"));
+    if !comp.state.dnd_active
+        || !point_close(comp.state.pointer_location, (dnd_pos.x, dnd_pos.y), 0.1)
+    {
+        return Some(Failure::assert(
+            "dnd-warp-allowed",
+            "DnD grab allowed warp or broke drag",
+        ));
     }
     comp.state.cancel_dnd(Serial::from(999), 80);
     src.destroy();
@@ -1200,25 +1422,41 @@ pub fn probe_input_owner_gating_and_side_effects() -> Option<Failure> {
     // Real PortalInputCapture.
     portal_ic.enable_top_barrier(&mut comp);
     comp.state.pointer_location = (400.0, 5.0).into();
-    let _ = comp.state.apply_relative_pointer_motion((0.0, -10.0).into(), (0.0, -10.0).into(), 90, 90_000);
+    let _ = comp.state.apply_relative_pointer_motion(
+        (0.0, -10.0).into(),
+        (0.0, -10.0).into(),
+        90,
+        90_000,
+    );
     let ic_pos = comp.state.pointer_location;
     if !comp.state.is_input_capture_active() {
-        return Some(Failure::assert("ic-setup", "expected PortalInputCapture active"));
+        return Some(Failure::assert(
+            "ic-setup",
+            "expected PortalInputCapture active",
+        ));
     }
-    cli.data.warp_default(&win.surface, 280.0, 180.0, pre_dnd_serial);
+    cli.data
+        .warp_default(&win.surface, 280.0, 180.0, pre_dnd_serial);
     cli.pump(&mut comp);
     if !point_close(comp.state.pointer_location, (ic_pos.x, ic_pos.y), 0.1) {
-        return Some(Failure::assert("ic-warp-allowed", "PortalInputCapture allowed warp"));
+        return Some(Failure::assert(
+            "ic-warp-allowed",
+            "PortalInputCapture allowed warp",
+        ));
     }
     portal_ic.release_and_destroy(&mut comp);
 
     // Real ext-session-lock-v1.
     let _ = locker.lock(&mut comp);
     let lock_pos = comp.state.pointer_location;
-    cli.data.warp_default(&win.surface, 280.0, 180.0, pre_dnd_serial);
+    cli.data
+        .warp_default(&win.surface, 280.0, 180.0, pre_dnd_serial);
     cli.pump(&mut comp);
     if !point_close(comp.state.pointer_location, (lock_pos.x, lock_pos.y), 0.1) {
-        return Some(Failure::assert("lock-warp-allowed", "ext-session-lock allowed warp"));
+        return Some(Failure::assert(
+            "lock-warp-allowed",
+            "ext-session-lock allowed warp",
+        ));
     }
     locker.unlock(&mut comp);
 
@@ -1250,14 +1488,20 @@ pub fn probe_disconnect_cleanup_and_rapid_warps() -> Option<Failure> {
 
     // Rapid alternating root <-> subsurface warps keeping enter/leave strictly paired.
     let origin = window_root_origin(&comp, win_id);
-    enter_at(&mut comp, &mut [&mut cli, &mut sandbox], (origin.x + 20.0, origin.y + 20.0).into());
+    enter_at(
+        &mut comp,
+        &mut [&mut cli, &mut sandbox],
+        (origin.x + 20.0, origin.y + 20.0).into(),
+    );
     for i in 0..10 {
         let serial = cli.data.last_enter_serial?;
         cli.data.reset_step_counters();
         if i % 2 == 0 {
-            cli.data.warp_default(&sub.surface, 15.0 + f64::from(i), 20.0, serial);
+            cli.data
+                .warp_default(&sub.surface, 15.0 + f64::from(i), 20.0, serial);
         } else {
-            cli.data.warp_default(&win.surface, 260.0 + f64::from(i), 180.0, serial);
+            cli.data
+                .warp_default(&win.surface, 260.0 + f64::from(i), 180.0, serial);
         }
         pump_clients(&mut comp, &mut [&mut cli, &mut sandbox]);
         if let Some(v) = &cli.data.enter_leave_violation {
@@ -1271,26 +1515,44 @@ pub fn probe_disconnect_cleanup_and_rapid_warps() -> Option<Failure> {
         if cli.data.entered_surface.as_ref() != Some(&expected_id) {
             return Some(Failure::assert(
                 "rapid-warp-focus-mismatch",
-                format!("iter {i}: expected {expected_id:?}, got {:?}", cli.data.entered_surface),
+                format!(
+                    "iter {i}: expected {expected_id:?}, got {:?}",
+                    cli.data.entered_surface
+                ),
             ));
         }
     }
 
     // Focus sandboxed client, queue warp, disconnect abruptly, verify cli recovers cleanly.
     let s_origin = window_root_origin(&comp, s_win_id);
-    enter_at(&mut comp, &mut [&mut cli, &mut sandbox], (s_origin.x + 20.0, s_origin.y + 20.0).into());
+    enter_at(
+        &mut comp,
+        &mut [&mut cli, &mut sandbox],
+        (s_origin.x + 20.0, s_origin.y + 20.0).into(),
+    );
     let s_serial = sandbox.data.last_enter_serial?;
-    sandbox.data.warp_default(&s_win.surface, 150.0, 100.0, s_serial);
+    sandbox
+        .data
+        .warp_default(&s_win.surface, 150.0, 100.0, s_serial);
     drop(s_win);
     drop(sandbox);
     comp.dispatch();
     cli.pump(&mut comp);
 
-    enter_at(&mut comp, &mut [&mut cli], (origin.x + 20.0, origin.y + 20.0).into());
+    enter_at(
+        &mut comp,
+        &mut [&mut cli],
+        (origin.x + 20.0, origin.y + 20.0).into(),
+    );
     let recovery_serial = cli.data.last_enter_serial?;
-    cli.data.warp_default(&win.surface, 250.0, 150.0, recovery_serial);
+    cli.data
+        .warp_default(&win.surface, 250.0, 150.0, recovery_serial);
     cli.pump(&mut comp);
-    if !point_close(comp.state.pointer_location, (origin.x + 250.0, origin.y + 150.0), 0.1) {
+    if !point_close(
+        comp.state.pointer_location,
+        (origin.x + 250.0, origin.y + 150.0),
+        0.1,
+    ) {
         return Some(Failure::assert(
             "post-disconnect-warp-failed",
             format!("got {:?}", comp.state.pointer_location),
@@ -1301,5 +1563,351 @@ pub fn probe_disconnect_cleanup_and_rapid_warps() -> Option<Failure> {
     win.destroy();
     cli.pump(&mut comp);
     let _ = OUT_H;
+    None
+}
+
+fn new_pose_comp(name: &str) -> Option<IsolatedCompositor> {
+    let tmp_plugins = tempfile::TempDir::new().ok()?;
+    let plugin_dir = tmp_plugins.path().join("tear_warp_pose");
+    std::fs::create_dir_all(&plugin_dir).ok()?;
+    std::fs::write(plugin_dir.join("manifest.toml"), POSE_TEST_MANIFEST).ok()?;
+    std::fs::write(plugin_dir.join("layout.luau"), POSE_TEST_LUAU).ok()?;
+    let display: Display<KylverState> = Display::new().ok()?;
+    let mut pose_state = KylverState::new_with_theme_store(
+        display.handle(),
+        name.to_owned(),
+        Size::new(OUT_W, OUT_H),
+        false,
+        Some(tmp_plugins.path()),
+        None,
+        Some("kylver.tear_warp_pose"),
+        ThemeStore::new(SemanticTokens::default()),
+    )
+    .ok()?;
+    pose_state.headless_mode = true;
+    pose_state.track_renderer_buffers = true;
+    pose_state.monitor_store = kylver_compositor::monitors::MonitorConfigStore::in_memory();
+    pose_state.set_input_store(InputConfigStore::load_from_paths(None, None));
+    Some(IsolatedCompositor {
+        _tmp: tmp_plugins,
+        display,
+        state: pose_state,
+    })
+}
+
+pub fn probe_pose_corner_precision_f64() -> Option<Failure> {
+    let mut comp = new_pose_comp("tear-warp-probe-f64-corner")?;
+    let mut cli = WarpClient::connect(&mut comp, ClientState::default());
+    let (win, win_id) = map_win_with_id(&mut comp, &mut cli, (400, 300), (0, 0, 400, 300)).ok()?;
+
+    for (scale, rotation) in [(0.5_f64, 0.25_f64), (0.7, -0.35)] {
+        let mut args = BTreeMap::new();
+        args.insert("scale".to_owned(), LayoutValue::Float(scale));
+        args.insert("rotation".to_owned(), LayoutValue::Float(rotation));
+        comp.state.dispatch(Action::LayoutCommand {
+            command: "set_pose".to_owned(),
+            args,
+        });
+        comp.settle_animations();
+        let pose: WindowPose = comp.state.visual_pose(win_id)?;
+        let (cx, cy) = pose.project_point_with_offset_f64((0.0, 0.0), (200.0, 150.0))?;
+        enter_at(&mut comp, &mut [&mut cli], (cx, cy).into());
+        let serial = cli.data.last_enter_serial?;
+        let eps = 1.0 / 256.0;
+        for (lx, ly) in [
+            (0.0, 0.0),
+            (400.0 - eps, 0.0),
+            (0.0, 300.0 - eps),
+            (400.0 - eps, 300.0 - eps),
+        ] {
+            cli.data.reset_step_counters();
+            cli.data.warp_default(&win.surface, lx, ly, serial);
+            cli.pump(&mut comp);
+            let (ex, ey) = pose.project_point_with_offset_f64((0.0, 0.0), (lx, ly))?;
+            if cli.data.motions != 1 || !point_close(comp.state.pointer_location, (ex, ey), 0.05) {
+                win.destroy();
+                cli.pump(&mut comp);
+                return Some(Failure::assert(
+                    "pose-f64-corner-precision",
+                    format!(
+                        "scale={scale} rot={rotation} corner=({lx}, {ly}): motions={} got={:?} want=({ex:.6}, {ey:.6})",
+                        cli.data.motions, comp.state.pointer_location
+                    ),
+                ));
+            }
+        }
+    }
+    win.destroy();
+    cli.pump(&mut comp);
+    None
+}
+
+pub fn probe_confined_floating_ssd_insets() -> Option<Failure> {
+    for with_region in [false, true] {
+        let mut comp = new_dual_output_comp(if with_region {
+            "tear-warp-ssd-confine-reg"
+        } else {
+            "tear-warp-ssd-confine-full"
+        })
+        .ok()?;
+        let mut cli = WarpClient::connect(&mut comp, ClientState::default());
+        let (win, win_id) =
+            map_win_with_id(&mut comp, &mut cli, (400, 300), (0, 0, 400, 300)).ok()?;
+        comp.state.dispatch(Action::SetFloatingRect {
+            id: win_id,
+            rect: Rect::new(160.0, 140.0, 400.0, 300.0),
+        });
+        comp.settle_animations();
+        let origin = window_root_origin(&comp, win_id);
+        enter_at(
+            &mut comp,
+            &mut [&mut cli],
+            (origin.x + 25.0, origin.y + 25.0).into(),
+        );
+        let serial = cli.data.last_enter_serial?;
+        let qh = cli.handle();
+        let reg = with_region.then(|| {
+            let r = cli
+                .data
+                .compositor
+                .as_ref()
+                .expect("compositor")
+                .create_region(&qh, ());
+            r.add(0, 0, 200, 180);
+            r
+        });
+        let confine = cli.data.constraints.as_ref()?.confine_pointer(
+            &win.surface,
+            cli.data.pointer.as_ref()?,
+            reg.as_ref(),
+            Lifetime::Persistent,
+            &qh,
+            (),
+        );
+        cli.pump(&mut comp);
+        if !cli.data.confined {
+            if let Some(r) = reg {
+                r.destroy();
+            }
+            confine.destroy();
+            win.destroy();
+            cli.pump(&mut comp);
+            return Some(Failure::assert(
+                "ssd-confine-setup",
+                "confine did not activate",
+            ));
+        }
+
+        cli.data.reset_step_counters();
+        cli.data.warp_default(&win.surface, 30.0, 25.0, serial);
+        cli.pump(&mut comp);
+        let warp_local = cli.data.last_local;
+        cli.data.reset_step_counters();
+        let _ = comp.state.apply_relative_pointer_motion(
+            (2.0, -1.0).into(),
+            (2.0, -1.0).into(),
+            20,
+            20_000,
+        );
+        cli.pump(&mut comp);
+        let rel_local = cli.data.last_local;
+        let bad = warp_local
+            .is_none_or(|(wx, wy)| (wx - 30.0).abs() > 0.25 || (wy - 25.0).abs() > 0.25)
+            || rel_local
+                .is_none_or(|(rx, ry)| (rx - 32.0).abs() > 0.25 || (ry - 24.0).abs() > 0.25);
+        confine.destroy();
+        if let Some(r) = reg {
+            r.destroy();
+        }
+        win.destroy();
+        cli.pump(&mut comp);
+        if bad {
+            return Some(Failure::assert(
+                "confined-ssd-no-inset-jump",
+                format!(
+                    "with_region={with_region}: warp_local={warp_local:?} rel_local={rel_local:?} (want (30,25) -> (32,24))"
+                ),
+            ));
+        }
+    }
+    None
+}
+
+pub fn probe_input_region_rounding_and_null_buffer_root() -> Option<Failure> {
+    let mut comp = new_dual_output_comp("tear-warp-region-round-null").ok()?;
+    let mut cli = WarpClient::connect(&mut comp, ClientState::default());
+    let (win, win_id) = map_win_with_id(&mut comp, &mut cli, (400, 300), (0, 0, 400, 300)).ok()?;
+    let sub = cli.create_subsurface(&mut comp, &win.surface, (30, 30), Some((120, 100)));
+    comp.state.dispatch(Action::SetFloatingRect {
+        id: win_id,
+        rect: Rect::new(100.0, 100.0, 400.0, 300.0),
+    });
+    comp.settle_animations();
+
+    let origin = window_root_origin(&comp, win_id);
+    let start: Point<f64, Logical> = (origin.x + 5.0, origin.y + 5.0).into();
+    enter_at(&mut comp, &mut [&mut cli], start);
+    let serial = cli.data.last_enter_serial?;
+    let qh = cli.handle();
+
+    // #917 L1: input region uses to_i32_round(), so 9.6 rejects (rounds to 10) while 9.4 accepts (rounds to 9).
+    let region = cli.data.compositor.as_ref()?.create_region(&qh, ());
+    region.add(0, 0, 10, 10);
+    win.surface.set_input_region(Some(&region));
+    win.surface.commit();
+    cli.pump(&mut comp);
+    let before = comp.state.pointer_location;
+    cli.data.warp_default(&win.surface, 9.6, 5.0, serial);
+    cli.data.warp_default(&win.surface, 5.0, 9.6, serial);
+    cli.pump(&mut comp);
+    if !point_close(comp.state.pointer_location, (before.x, before.y), 0.05) {
+        region.destroy();
+        sub.destroy();
+        win.destroy();
+        return Some(Failure::assert(
+            "input-region-rounds-9-6-out",
+            format!(
+                "9.6 unexpectedly accepted: {:?}",
+                comp.state.pointer_location
+            ),
+        ));
+    }
+    cli.data.warp_default(&win.surface, 9.4, 5.0, serial);
+    cli.pump(&mut comp);
+    if !point_close(
+        comp.state.pointer_location,
+        (origin.x + 9.4, origin.y + 5.0),
+        0.05,
+    ) {
+        region.destroy();
+        sub.destroy();
+        win.destroy();
+        return Some(Failure::assert(
+            "input-region-rounds-9-4-in",
+            format!(
+                "9.4 unexpectedly rejected: {:?}",
+                comp.state.pointer_location
+            ),
+        ));
+    }
+    win.surface.set_input_region(None);
+    region.destroy();
+
+    // #917 L2: confined warp rejects CSD shadow margin outside xdg window geometry.
+    win.xdg_surface.set_window_geometry(20, 20, 360, 260);
+    win.surface.commit();
+    cli.pump(&mut comp);
+    let geo_origin = window_root_origin(&comp, win_id);
+    enter_at(
+        &mut comp,
+        &mut [&mut cli],
+        (geo_origin.x + 200.0, geo_origin.y + 200.0).into(),
+    );
+    let geo_serial = cli.data.last_enter_serial?;
+    let confine = cli.data.constraints.as_ref()?.confine_pointer(
+        &win.surface,
+        cli.data.pointer.as_ref()?,
+        None,
+        Lifetime::Persistent,
+        &qh,
+        (),
+    );
+    cli.pump(&mut comp);
+    if !cli.data.confined {
+        confine.destroy();
+        sub.destroy();
+        win.destroy();
+        return Some(Failure::assert(
+            "csd-confine-setup",
+            "confine_pointer did not activate on root win.surface",
+        ));
+    }
+    let before_shadow = comp.state.pointer_location;
+    cli.data.warp_default(&win.surface, 5.0, 5.0, geo_serial);
+    cli.data
+        .warp_default(&win.surface, 390.0, 290.0, geo_serial);
+    cli.pump(&mut comp);
+    if !point_close(
+        comp.state.pointer_location,
+        (before_shadow.x, before_shadow.y),
+        0.05,
+    ) {
+        confine.destroy();
+        sub.destroy();
+        win.destroy();
+        return Some(Failure::assert(
+            "confined-csd-shadow-margin-rejected",
+            format!(
+                "confined warp entered CSD shadow margin: {:?}",
+                comp.state.pointer_location
+            ),
+        ));
+    }
+    cli.data.warp_default(&win.surface, 20.0, 20.0, geo_serial);
+    cli.pump(&mut comp);
+    if !point_close(
+        comp.state.pointer_location,
+        (geo_origin.x + 20.0, geo_origin.y + 20.0),
+        0.05,
+    ) {
+        confine.destroy();
+        sub.destroy();
+        win.destroy();
+        return Some(Failure::assert(
+            "confined-csd-geo-min-accepted",
+            format!(
+                "confined warp rejected min geometry corner: {:?}",
+                comp.state.pointer_location
+            ),
+        ));
+    }
+    cli.data
+        .warp_default(&win.surface, 379.0, 279.0, geo_serial);
+    cli.pump(&mut comp);
+    if !point_close(
+        comp.state.pointer_location,
+        (geo_origin.x + 379.0, geo_origin.y + 279.0),
+        0.05,
+    ) {
+        confine.destroy();
+        sub.destroy();
+        win.destroy();
+        return Some(Failure::assert(
+            "confined-csd-geo-max-accepted",
+            format!(
+                "confined warp rejected max geometry corner: {:?}",
+                comp.state.pointer_location
+            ),
+        ));
+    }
+    confine.destroy();
+    cli.pump(&mut comp);
+
+    // #917 L2: unmapped null-buffer root rejects warps on both root and child subsurface before focus refresh.
+    let before_null = comp.state.pointer_location;
+    win.surface.attach(None, 0, 0);
+    win.surface.commit();
+    cli.data
+        .warp_default(&win.surface, 100.0, 100.0, geo_serial);
+    cli.data.warp_default(&sub.surface, 10.0, 10.0, geo_serial);
+    cli.pump(&mut comp);
+    if !point_close(
+        comp.state.pointer_location,
+        (before_null.x, before_null.y),
+        0.05,
+    ) {
+        sub.destroy();
+        win.destroy();
+        return Some(Failure::assert(
+            "null-buffer-root-warp-rejected",
+            format!(
+                "null-buffer root accepted warp: {:?}",
+                comp.state.pointer_location
+            ),
+        ));
+    }
+    sub.destroy();
+    win.destroy();
+    cli.pump(&mut comp);
     None
 }

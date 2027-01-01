@@ -7,7 +7,7 @@ use kylver_luau::FocusPolicy;
 use smithay::{
     input::pointer::{MotionEvent, RelativeMotionEvent},
     reexports::wayland_server::protocol::wl_surface::WlSurface,
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial},
+    utils::{Logical, Point, SERIAL_COUNTER, Serial},
     wayland::{
         compositor::RegionAttributes,
         pointer_constraints::{PointerConstraint, with_pointer_constraint},
@@ -17,7 +17,7 @@ use smithay::{
 
 use crate::focus::FocusTarget;
 
-use super::KylverState;
+use super::{KylverState, input_constraints::SurfaceBounds};
 
 pub(crate) enum ActivePointerConstraint {
     Locked,
@@ -27,7 +27,7 @@ pub(crate) enum ActivePointerConstraint {
 
 struct ConfinedMotionTarget<'a> {
     wl: &'a WlSurface,
-    bounds: Rectangle<f64, Logical>,
+    bounds: SurfaceBounds,
     region: Option<&'a RegionAttributes>,
 }
 
@@ -144,17 +144,7 @@ impl KylverState {
         delta: Point<f64, Logical>,
     ) -> Point<f64, Logical> {
         let bounds = target.bounds;
-        let max_x = (bounds.loc.x + bounds.size.w - 1.0).max(bounds.loc.x);
-        let max_y = (bounds.loc.y + bounds.size.h - 1.0).max(bounds.loc.y);
-        let clamp_to_bounds = |p: Point<f64, Logical>| {
-            self.clamp_pointer(
-                (
-                    p.x.clamp(bounds.loc.x, max_x),
-                    p.y.clamp(bounds.loc.y, max_y),
-                )
-                    .into(),
-            )
-        };
+        let clamp_to_bounds = |p: Point<f64, Logical>| self.clamp_pointer(bounds.clamp_point(p));
         let xw_scale = self.xwayland_surface_scale(target.wl);
         let candidates = [
             clamp_to_bounds(self.pointer_location + delta),
@@ -163,7 +153,7 @@ impl KylverState {
         ];
         candidates
             .into_iter()
-            .find(|&cand| point_in_confined_region(cand, bounds.loc, target.region, xw_scale))
+            .find(|&cand| point_in_confined_region(cand, bounds.origin, target.region, xw_scale))
             .unwrap_or(self.pointer_location)
     }
 
@@ -179,7 +169,7 @@ impl KylverState {
             ActivePointerConstraint::Locked => {
                 let origin = self
                     .surface_bounds_for_wl(&wl)
-                    .map(|r| r.loc)
+                    .map(|b| b.origin)
                     .unwrap_or_default();
                 let pointer = self.pointer.clone();
                 pointer.relative_motion(self, Some((focus, origin)), rel_event);
@@ -196,18 +186,18 @@ impl KylverState {
                 let next = self.resolve_confined_next_point(&target, rel_event.delta);
                 self.pointer_location = next;
                 self.sync_image_copy_cursors();
-                self.last_pointer_surface_local = Some(next - bounds.loc);
+                self.last_pointer_surface_local = Some(next - bounds.origin);
                 let pointer = self.pointer.clone();
                 pointer.motion(
                     self,
-                    Some((focus.clone(), bounds.loc)),
+                    Some((focus.clone(), bounds.origin)),
                     &MotionEvent {
                         location: next,
                         serial,
                         time: time_msec,
                     },
                 );
-                pointer.relative_motion(self, Some((focus, bounds.loc)), rel_event);
+                pointer.relative_motion(self, Some((focus, bounds.origin)), rel_event);
                 pointer.frame(self);
                 self.sync_cursor_output_membership();
                 Some(true)
@@ -259,6 +249,9 @@ impl KylverState {
             pointer.relative_motion(self, under.clone(), rel);
         }
         pointer.frame(self);
+        if self.toplevel_drag.has_pending_finalize() {
+            self.flush_pending_toplevel_drag_finalize();
+        }
         self.sync_cursor_output_membership();
 
         if !self.core.is_locked()
@@ -445,7 +438,13 @@ impl KylverState {
             return;
         }
         let serial = SERIAL_COUNTER.next_serial();
-        let under = self.surface_under_pointer();
+        let excluded_window = self
+            .dnd_active
+            .then(|| self.toplevel_drag.active_dragged_window_id())
+            .flatten();
+        let under = self
+            .surface_under_point_excluding_window(self.pointer_location, excluded_window)
+            .map(|(target, origin, _)| (target, origin));
         if !self.pointer.is_grabbed() {
             self.record_pointer_motion_target(under.as_ref(), self.pointer_location);
         }
@@ -473,7 +472,7 @@ impl KylverState {
             self.flush_pending_toplevel_drag_finalize();
             return;
         }
-        let is_touch_drag = self.toplevel_drag.is_active_touch_drag();
+        let is_touch_drag = self.is_touch_dnd_active();
         self.toplevel_drag.begin_cancel();
         self.last_pointer_surface_local = None;
         let pointer = self.pointer.clone();
@@ -489,10 +488,7 @@ impl KylverState {
         pointer.unset_grab(self, serial, time_msec);
         pointer.frame(self);
         if is_touch_drag {
-            let touch = self.touch.clone();
-            if touch.is_grabbed() {
-                touch.unset_grab(self);
-            }
+            self.cancel_touch_dnd_grab(time_msec);
         }
         self.dnd_active = false;
         self.dnd_icon = None;
