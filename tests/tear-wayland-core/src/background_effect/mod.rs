@@ -66,6 +66,8 @@ pub enum BgProbeKind {
     SurfaceDestroyedWithNone,
     InertDestroyAfterSurfaceDestroy,
     ManagerDestroyKeepsEffectAlive,
+    RawRegionOpsCappedAndArcCached,
+    SubtractSplitTailAndClientCapCoalesce,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -589,6 +591,8 @@ fn push_rule_and_probe_choices(out: &mut Vec<Choice<BgEffectAction>>) {
         BgProbeKind::SurfaceDestroyedWithNone,
         BgProbeKind::InertDestroyAfterSurfaceDestroy,
         BgProbeKind::ManagerDestroyKeepsEffectAlive,
+        BgProbeKind::RawRegionOpsCappedAndArcCached,
+        BgProbeKind::SubtractSplitTailAndClientCapCoalesce,
     ] {
         out.push(Choice::exact(BgEffectAction::Probe { kind }));
     }

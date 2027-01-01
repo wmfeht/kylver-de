@@ -103,6 +103,7 @@ pub use self::frame_request::{FrameRenderRequest, FrameRenderTarget};
 pub(crate) use self::frozen_render::FrozenScreenshot;
 pub(crate) use self::hdr_helpers::window_is_native_hdr;
 pub(crate) use self::hdr_resolve::{output_id_is_hdr, resolve_output_hdr_calibration};
+pub use self::layer_surfaces::layer_tree_blocker_opacity;
 pub(crate) use self::scanout::non_scanout_occluder_blocker;
 pub(crate) use self::scanout::{
     OutputCaptureScanoutInput, OutputCaptureScanoutMode, classify_output_capture_scanout_mode,

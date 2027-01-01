@@ -308,7 +308,7 @@ fn check_surface_model(
             format!("{label}: overlapping blur rects: {rects:?}"),
         ));
     }
-    for r in &rects {
+    for r in rects.as_ref() {
         if r.x < 0.0
             || r.y < 0.0
             || r.width <= 0.0
@@ -400,12 +400,15 @@ fn check_rule_precedence_and_scanout(app: &BackgroundEffectApp) -> Result<(), Fa
         ));
     }
     let is_fullscreen = app.state.core.window(win_id).is_some_and(|w| w.fullscreen);
-    let expected_comp_blur = app.theme.expected_compositor_blur_px() > 0
-        && match app.rule_mode {
-            RuleMode::BlurTrue => true,
-            RuleMode::BlurTrueFullscreenExempt => !is_fullscreen,
-            RuleMode::None | RuleMode::BlurFalse | RuleMode::BlurUnsetNative => false,
-        };
+    let rule_blur_px = app
+        .theme
+        .expected_compositor_blur_px()
+        .max(app.theme.expected_client_blur_px());
+    let expected_comp_blur = match app.rule_mode {
+        RuleMode::BlurTrue => rule_blur_px > 0,
+        RuleMode::BlurTrueFullscreenExempt => !is_fullscreen && rule_blur_px > 0,
+        RuleMode::None | RuleMode::BlurFalse | RuleMode::BlurUnsetNative => false,
+    };
     let expected_opaque = !expected_client_blur && !expected_comp_blur;
     let (eff_opacity, actual_opaque) =
         resolve_scanout_window_opacity(&app.state, win_id, 1.0, true);

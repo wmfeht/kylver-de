@@ -43,6 +43,11 @@ use wayland_client::{
     },
 };
 use wayland_protocols::{
+    ext::session_lock::v1::client::{
+        ext_session_lock_manager_v1::ExtSessionLockManagerV1,
+        ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
+        ext_session_lock_v1::{self, ExtSessionLockV1},
+    },
     wp::{
         commit_timing::v1::client::{
             wp_commit_timer_v1::WpCommitTimerV1,
@@ -80,6 +85,9 @@ pub(super) struct PacingClientData {
     pub(super) fifo_mgr: Option<WpFifoManagerV1>,
     pub(super) commit_timing_mgr: Option<WpCommitTimingManagerV1>,
     pub(super) presentation: Option<WpPresentation>,
+    pub(super) lock_mgr: Option<ExtSessionLockManagerV1>,
+    pub(super) lock_confirmed: bool,
+    pub(super) lock_finished: bool,
     pub(super) fifo_version: Option<u32>,
     pub(super) commit_timing_version: Option<u32>,
 }
@@ -87,6 +95,8 @@ pub(super) struct PacingClientData {
 delegate_dispatch!(PacingClientData: [WlRegistry: ()] => PacingDispatch);
 delegate_dispatch!(PacingClientData: [XdgWmBase: ()] => PacingDispatch);
 delegate_dispatch!(PacingClientData: [XdgSurface: ()] => PacingDispatch);
+delegate_dispatch!(PacingClientData: [ExtSessionLockV1: ()] => PacingDispatch);
+delegate_dispatch!(PacingClientData: [ExtSessionLockSurfaceV1: ()] => PacingDispatch);
 delegate_noop!(PacingClientData: ignore WlCompositor);
 delegate_noop!(PacingClientData: ignore WlSubcompositor);
 delegate_noop!(PacingClientData: ignore WlSubsurface);
@@ -102,6 +112,7 @@ delegate_noop!(PacingClientData: ignore WpCommitTimingManagerV1);
 delegate_noop!(PacingClientData: ignore WpCommitTimerV1);
 delegate_noop!(PacingClientData: ignore WpPresentation);
 delegate_noop!(PacingClientData: ignore WpPresentationFeedback);
+delegate_noop!(PacingClientData: ignore ExtSessionLockManagerV1);
 
 impl HandlePacingEvent<WlRegistry> for PacingClientData {
     fn handle(
@@ -133,6 +144,9 @@ impl HandlePacingEvent<WlRegistry> for PacingClientData {
                 self.commit_timing_mgr = Some(reg.bind(name, version.min(1), qh, ()));
             }
             "wp_presentation" => self.presentation = Some(reg.bind(name, version.min(2), qh, ())),
+            "ext_session_lock_manager_v1" => {
+                self.lock_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+            }
             _ => {}
         }
     }
@@ -160,6 +174,34 @@ impl HandlePacingEvent<XdgSurface> for PacingClientData {
     ) {
         if let xdg_surface::Event::Configure { serial } = ev {
             xdg.ack_configure(serial);
+        }
+    }
+}
+
+impl HandlePacingEvent<ExtSessionLockV1> for PacingClientData {
+    fn handle(
+        &mut self,
+        ev: ext_session_lock_v1::Event,
+        (): &(),
+        (_lock, _): (&ExtSessionLockV1, &QueueHandle<Self>),
+    ) {
+        match ev {
+            ext_session_lock_v1::Event::Locked => self.lock_confirmed = true,
+            ext_session_lock_v1::Event::Finished => self.lock_finished = true,
+            _ => {}
+        }
+    }
+}
+
+impl HandlePacingEvent<ExtSessionLockSurfaceV1> for PacingClientData {
+    fn handle(
+        &mut self,
+        ev: ext_session_lock_surface_v1::Event,
+        (): &(),
+        (ls, _): (&ExtSessionLockSurfaceV1, &QueueHandle<Self>),
+    ) {
+        if let ext_session_lock_surface_v1::Event::Configure { serial, .. } = ev {
+            ls.ack_configure(serial);
         }
     }
 }
@@ -574,6 +616,7 @@ impl FramePacingEngine {
             FramePacingAction::ToggleWorkspaceHidden(hidden) => self.toggle_hidden(hidden),
             FramePacingAction::PollOutputUnavailable => self.poll_output_unavailable()?,
             FramePacingAction::ClearAllDpmsOff => self.clear_all_dpms_off()?,
+            FramePacingAction::FlushPendingCleared => self.flush_pending_cleared()?,
             FramePacingAction::RecreateOrDestroySlot { slot } => {
                 self.recreate_or_destroy_slot(usize::from(slot))?;
             }
@@ -959,6 +1002,20 @@ impl FramePacingEngine {
         Ok(())
     }
 
+    fn flush_pending_cleared(&mut self) -> Result<(), (String, String)> {
+        let dh = self.display.handle();
+        self.state.flush_pending_frame_pacing_blocker_cleared(&dh);
+        if self.state.frame_pacing.has_pending_cleared_clients() {
+            return Err((
+                "pending-cleared-not-drained".to_owned(),
+                "has_pending_cleared_clients remained true after flush".to_owned(),
+            ));
+        }
+        self.pump_all()?;
+        self.settle_queues();
+        Ok(())
+    }
+
     fn clear_all_shadow_fifo(&mut self) {
         for s in self.slots.iter_mut().flatten() {
             if let Some(tok) = s.active_fifo.take() {
@@ -1146,18 +1203,45 @@ impl FramePacingEngine {
                 format!("pending_timer_count={actual_timers} != expected={expected_timers}"),
             ));
         }
+        if actual_timers == 0 {
+            let heap_len = self.state.frame_pacing.timer_heap_len();
+            if heap_len != 0 {
+                return Err((
+                    "timer-heap-not-cleared".to_owned(),
+                    format!("timer_heap_len={heap_len} while pending_timer_count=0"),
+                ));
+            }
+            let tracked = self.state.frame_pacing.tracked_timer_surface_count();
+            if tracked != 0 {
+                return Err((
+                    "timer-surfaces-not-pruned".to_owned(),
+                    format!("tracked_timer_surface_count={tracked} while pending_timer_count=0"),
+                ));
+            }
+        }
         let clock_now = current_clock_duration(self.state.presentation_clock_id());
         let deadline = self
             .state
             .next_frame_pacing_deadline(Instant::now(), clock_now);
-        let should_have_deadline = actual_fifo > 0 || actual_timers > 0;
-        if deadline.is_some() != should_have_deadline {
-            return Err((
-                "next-deadline-presence-mismatch".to_owned(),
-                format!(
-                    "next_frame_pacing_deadline={deadline:?} while active_fifo={actual_fifo}, pending_timers={actual_timers}"
-                ),
-            ));
+        if self.state.frame_pacing.has_pending_cleared_clients() {
+            if deadline != Some(Duration::ZERO) {
+                return Err((
+                    "pending-cleared-deadline-mismatch".to_owned(),
+                    format!(
+                        "next_frame_pacing_deadline={deadline:?} while has_pending_cleared_clients=true"
+                    ),
+                ));
+            }
+        } else {
+            let should_have_deadline = actual_fifo > 0 || actual_timers > 0;
+            if deadline.is_some() != should_have_deadline {
+                return Err((
+                    "next-deadline-presence-mismatch".to_owned(),
+                    format!(
+                        "next_frame_pacing_deadline={deadline:?} while active_fifo={actual_fifo}, pending_timers={actual_timers}"
+                    ),
+                ));
+            }
         }
         Ok(())
     }

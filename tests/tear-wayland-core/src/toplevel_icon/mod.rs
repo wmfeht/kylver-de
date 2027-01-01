@@ -47,10 +47,13 @@ pub enum IconProbeKind {
     ClientDisconnectCleanup,
     ClientDisconnectWithActiveIcon,
     TruncatedShmPool,
+    PerClientLiveIconCap,
+    PendingByteCapAndFreezeClearsBuilder,
+    DeadWatcherPrunedAndUnmappedDedup,
 }
 
 impl IconProbeKind {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 29] = [
         Self::ImmutableSetName,
         Self::ImmutableAddBuffer,
         Self::ImmutableEmptyIconSetName,
@@ -77,6 +80,9 @@ impl IconProbeKind {
         Self::ClientDisconnectCleanup,
         Self::ClientDisconnectWithActiveIcon,
         Self::TruncatedShmPool,
+        Self::PerClientLiveIconCap,
+        Self::PendingByteCapAndFreezeClearsBuilder,
+        Self::DeadWatcherPrunedAndUnmappedDedup,
     ];
 }
 

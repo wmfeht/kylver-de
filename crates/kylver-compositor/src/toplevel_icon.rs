@@ -368,17 +368,15 @@ impl ToplevelIconState {
         }
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn client_quota_usage(&self, client_id: &ClientId) -> (usize, usize) {
+    pub fn client_quota_usage(&self, client_id: &ClientId) -> (usize, usize) {
         self.client_quotas
             .get(client_id)
             .map_or((0, 0), |q| (q.live_icons, q.pending_bytes))
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn watcher_count(&self) -> usize {
+    pub fn watcher_count(&self) -> usize {
         self.buffer_watchers.values().map(Vec::len).sum()
     }
 

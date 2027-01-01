@@ -130,6 +130,7 @@ fn append_presentation_and_fallback_actions(out: &mut Vec<Choice<FramePacingActi
     out.push(Choice::exact(FramePacingAction::ToggleWorkspaceHidden(false)).weight(2));
     out.push(Choice::exact(FramePacingAction::PollOutputUnavailable));
     out.push(Choice::exact(FramePacingAction::ClearAllDpmsOff));
+    out.push(Choice::exact(FramePacingAction::FlushPendingCleared).weight(2));
     out.push(Choice::exact(FramePacingAction::ToggleSecondaryClient).weight(2));
 }
 
@@ -157,6 +158,10 @@ fn append_probes(out: &mut Vec<Choice<FramePacingAction>>) {
         ProbeKind::CommitTimingShortRealWakeup,
         ProbeKind::PureModelDifferential,
         ProbeKind::FifoAndTimerStaleSnapshotSuperseded,
+        ProbeKind::TimerHeapBoundedAndCleared,
+        ProbeKind::SyncSubsurfaceSetThenDesyncWait,
+        ProbeKind::UnmapAndChildDestroyFlushBlockerCleared,
+        ProbeKind::LockSurfaceSubsurfaceAndDpmsVisibility,
     ] {
         out.push(Choice::exact(FramePacingAction::RunProbe(kind)));
     }

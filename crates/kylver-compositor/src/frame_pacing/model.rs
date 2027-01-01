@@ -213,9 +213,8 @@ impl<K, C, B> FramePacingModel<K, C, B> {
         self.fifo_barriers.is_empty() && self.timers.is_empty()
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub(super) fn timer_heap_len(&self) -> usize {
+    pub fn timer_heap_len(&self) -> usize {
         self.timer_heap.len()
     }
 }

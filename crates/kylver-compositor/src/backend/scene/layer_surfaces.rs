@@ -280,7 +280,7 @@ pub(crate) fn layer_tree_logical_bounds(
     bounds
 }
 
-fn layer_tree_blocker_opacity(state: &KylverState, root: &WlSurface) -> u8 {
+pub fn layer_tree_blocker_opacity(state: &KylverState, root: &WlSurface) -> u8 {
     let mut any_mapped = false;
     let mut any_visible = false;
     let mut min_alpha = 1.0_f32;

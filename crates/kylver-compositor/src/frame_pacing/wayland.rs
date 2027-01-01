@@ -181,10 +181,14 @@ impl FramePacingState {
         !self.pending_cleared_clients.is_empty()
     }
 
-    #[cfg(test)]
     #[must_use]
-    pub(crate) fn tracked_timer_surface_count(&self) -> usize {
+    pub fn tracked_timer_surface_count(&self) -> usize {
         self.timer_surfaces.len()
+    }
+
+    #[must_use]
+    pub fn timer_heap_len(&self) -> usize {
+        self.model.timer_heap_len()
     }
 
     fn queue_cleared_client(&mut self, client: Client) {

@@ -66,6 +66,8 @@ pub enum AlphaProbeKind {
     ManagerDestroyKeepsObjectAlive,
     DestroyResetAndRecreateWithoutSet,
     DestroyAndRecreateStaleSafety,
+    SilentDestroyOnDisconnectAfterSurfaceDestroy,
+    LayerTreeBlockerOpacityIgnoresUnmappedSubsurface,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -534,6 +536,8 @@ fn push_rule_and_probe_choices(out: &mut Vec<Choice<AlphaModifierAction>>) {
         AlphaProbeKind::ManagerDestroyKeepsObjectAlive,
         AlphaProbeKind::DestroyResetAndRecreateWithoutSet,
         AlphaProbeKind::DestroyAndRecreateStaleSafety,
+        AlphaProbeKind::SilentDestroyOnDisconnectAfterSurfaceDestroy,
+        AlphaProbeKind::LayerTreeBlockerOpacityIgnoresUnmappedSubsurface,
     ] {
         out.push(Choice::exact(AlphaModifierAction::Probe { kind }));
     }
