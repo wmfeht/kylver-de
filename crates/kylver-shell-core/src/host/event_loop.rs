@@ -202,6 +202,7 @@ impl ShellHost {
             active_modal: self.active_modal,
             ext_configs: self.ext_configs,
             extensions: self.extensions.take(),
+            on_reload: self.on_reload.take(),
             tooltips: self.tooltips,
             idle_daemon: args.idle_daemon,
             launcher_panel_id: self.launcher_panel_id,

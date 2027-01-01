@@ -244,6 +244,7 @@ fn read_plugin_assets(
 
     match fs::read_to_string(manifest_path) {
         Ok(content) => parse_plugin_manifest_assets(
+            label,
             &manifest_path.display().to_string(),
             &content,
             default_entry,

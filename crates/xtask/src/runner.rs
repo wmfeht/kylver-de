@@ -129,7 +129,7 @@ impl BuildRunner for CargoBuildRunner {
                 .map_or_else(|| "signal".to_owned(), |code| code.to_string());
             if require_libav == Some("1") {
                 bail!(
-                    "`{label}` exited with status {code} ({RECORDER_REQUIRE_LIBAV_ENV}=1 is enabled for kylver-recorder; install libav development packages or pass {RECORDER_REQUIRE_LIBAV_ENV}=0 to explicitly allow the mock backend)"
+                    "`{label}` exited with status {code} ({RECORDER_REQUIRE_LIBAV_ENV}=1 is enabled for kylver-recorder; if the error mentions libav/ffmpeg, install libav development packages or pass {RECORDER_REQUIRE_LIBAV_ENV}=0 to explicitly allow the mock backend)"
                 );
             }
             bail!("`{label}` exited with status {code}");

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use kylver_services::{IncomingNotification, NotificationUrgency, ServiceHub};
 
-use super::launch::spawn_detached_app;
+use super::launch::spawn_scoped_command;
 use super::transport::HostTransport;
 use super::{HostRuntime, SETTINGS_BIN_NAME, SETTINGS_SOCKET_NAME, SETTINGS_SOCKET_TIMEOUT};
 
@@ -74,37 +74,19 @@ fn resolve_settings_binary_with_home(
     current_exe: Option<&Path>,
     home: Option<&Path>,
 ) -> String {
-    if let Some(bin) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
-        return bin.to_owned();
-    }
-    if let Some(exe) = current_exe {
-        let is_system_exe = exe.starts_with("/usr/bin") || exe.starts_with("/usr/local/bin");
-        if is_system_exe && let Some(local_override) = home.and_then(local_settings_override) {
-            return local_override.to_string_lossy().into_owned();
-        }
-        if let Some(sibling) = exe
-            .parent()
-            .map(|dir| dir.join(SETTINGS_BIN_NAME))
-            .filter(|path| path.is_file())
-        {
-            return sibling.to_string_lossy().into_owned();
-        }
-    }
-    home.and_then(local_settings_override).map_or_else(
-        || SETTINGS_BIN_NAME.to_owned(),
-        |path| path.to_string_lossy().into_owned(),
+    let env_bin = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    kylver_tokens::resolve_companion_binary_with(
+        SETTINGS_BIN_NAME,
+        env_bin,
+        current_exe,
+        home,
+        false,
     )
-}
-
-fn local_settings_override(home: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    if home.as_os_str().is_empty() {
-        return None;
-    }
-    let candidate = home.join(".local/bin").join(SETTINGS_BIN_NAME);
-    let is_exec = std::fs::metadata(&candidate)
-        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0);
-    is_exec.then_some(candidate)
+    .to_string_lossy()
+    .into_owned()
 }
 
 fn try_focus_running_settings(
@@ -229,7 +211,9 @@ impl<T: HostTransport> HostRuntime<T> {
                 }
                 SettingsFocusAttempt::NotRunning => {
                     let args: Vec<String> = page.into_iter().collect();
-                    if let Err(err) = spawn_detached_app(&bin, &args, false, &displays) {
+                    if let Err(err) =
+                        spawn_scoped_command("kylver-settings", &bin, &args, false, None, &displays)
+                    {
                         let msg = format!("Failed to launch {bin}: {err}");
                         tracing::warn!(
                             target: super::LOG_TARGET,

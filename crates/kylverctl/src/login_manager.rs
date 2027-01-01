@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 
-use backup::{BackupStore, RestoreManagerReport, atomic_write};
+use backup::{BackupStore, RestoreManagerReport, atomic_write_with_owner};
 use detect::{
     DetectionState, GREETD_CONFIG_REL, LoginManager, SDDM_NEW_AUTOLOGIN_REL, TargetProfile,
     detect_state, join_root, normalize_root,
@@ -25,7 +25,6 @@ use render::{
 };
 
 const DEFAULT_STATE_DIR_REL: &str = "/var/lib/kylver-installer";
-const CONFIG_FILE_MODE: u32 = 0o644;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SessionMode {
@@ -359,8 +358,9 @@ fn apply_greetd(
     );
 
     if !dry_run {
-        store.backup_once(&config_path, GREETD_CONFIG_REL)?;
-        atomic_write(&config_path, rendered.as_bytes(), CONFIG_FILE_MODE)?;
+        let entry = store.backup_once(&config_path, GREETD_CONFIG_REL)?;
+        let (mode, owner) = store.write_attrs_for(&config_path, &entry)?;
+        atomic_write_with_owner(&config_path, rendered.as_bytes(), mode, owner)?;
     }
 
     notes.push(format!(
@@ -415,18 +415,25 @@ fn apply_sddm(
                 let target_path = join_root(&env.root, SDDM_NEW_AUTOLOGIN_REL);
                 let rendered = render_sddm_new_autologin(&user);
                 if !dry_run {
-                    store.backup_once(&target_path, SDDM_NEW_AUTOLOGIN_REL)?;
-                    atomic_write(&target_path, rendered.as_bytes(), CONFIG_FILE_MODE)?;
+                    let entry = store.backup_once(&target_path, SDDM_NEW_AUTOLOGIN_REL)?;
+                    let (mode, owner) = store.write_attrs_for(&target_path, &entry)?;
+                    atomic_write_with_owner(&target_path, rendered.as_bytes(), mode, owner)?;
                 }
                 changed_files.push(target_path);
             } else {
                 for target in &state.sddm_autologin_files {
                     if !dry_run {
-                        store.backup_once(&target.abs_path, &target.rel_path)?;
+                        let entry = store.backup_once(&target.abs_path, &target.rel_path)?;
+                        let (mode, owner) = store.write_attrs_for(&target.abs_path, &entry)?;
                         let src =
                             store.original_or_current_text(&target.abs_path, &target.rel_path)?;
                         let rendered = render_sddm_autologin(&src, &user);
-                        atomic_write(&target.abs_path, rendered.as_bytes(), CONFIG_FILE_MODE)?;
+                        atomic_write_with_owner(
+                            &target.abs_path,
+                            rendered.as_bytes(),
+                            mode,
+                            owner,
+                        )?;
                     }
                     changed_files.push(target.abs_path.clone());
                 }
@@ -455,10 +462,11 @@ fn apply_sddm(
             }
             for target in &state.sddm_autologin_files {
                 if !dry_run {
-                    store.backup_once(&target.abs_path, &target.rel_path)?;
+                    let entry = store.backup_once(&target.abs_path, &target.rel_path)?;
+                    let (mode, owner) = store.write_attrs_for(&target.abs_path, &entry)?;
                     let src = store.original_or_current_text(&target.abs_path, &target.rel_path)?;
                     let rendered = render_sddm_picker(&src);
-                    atomic_write(&target.abs_path, rendered.as_bytes(), CONFIG_FILE_MODE)?;
+                    atomic_write_with_owner(&target.abs_path, rendered.as_bytes(), mode, owner)?;
                 }
                 changed_files.push(target.abs_path.clone());
             }

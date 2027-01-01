@@ -522,13 +522,14 @@ async fn wait_retry_or_wake(
 }
 
 fn spawn_pw_cat(program: &str, selector: &str) -> Result<Child, std::io::Error> {
-    Command::new(program)
-        .args(build_pw_cat_args(Some(selector)))
+    let mut cmd = Command::new(program);
+    cmd.args(build_pw_cat_args(Some(selector)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    crate::parent_death::configure_parent_death_signal(cmd.as_std_mut());
+    cmd.spawn()
 }
 
 fn check_session_control(

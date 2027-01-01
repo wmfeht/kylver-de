@@ -14,15 +14,15 @@ pub const PREVIEW_BINARY_ENV: &str = "KYLVER_PLUGIN_PREVIEW_BIN";
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 pub enum PluginSubcommand {
-    #[command(about = "Preview a shell extension or chrome decoration pack with dummy data")]
+    #[command(
+        about = "Preview a shell extension or chrome decoration pack with dummy data",
+        disable_help_flag = true
+    )]
     Preview {
-        #[arg(value_name = "PATH")]
-        path: PathBuf,
-
         #[arg(
             trailing_var_arg = true,
             allow_hyphen_values = true,
-            value_name = "ARGS"
+            value_name = "PATH_OR_ARGS"
         )]
         args: Vec<String>,
     },
@@ -34,55 +34,32 @@ pub(crate) fn resolve_preview_binary_with(
     current_exe: Option<&Path>,
     home: Option<&Path>,
 ) -> PathBuf {
-    if let Some(override_bin) = env_bin.filter(|p| !p.as_os_str().is_empty()) {
-        return override_bin.to_path_buf();
-    }
-    if let Some(exe) = current_exe {
-        if (exe.starts_with("/usr/bin") || exe.starts_with("/usr/local/bin"))
-            && let Some(local) = home.and_then(local_bin_override)
-        {
-            return local;
-        }
-        if let Some(sibling) = find_sibling_binary(exe) {
-            return sibling;
-        }
-    }
-    home.and_then(local_bin_override)
-        .unwrap_or_else(|| PathBuf::from(PREVIEW_BINARY_NAME))
+    kylver_tokens::resolve_companion_binary_with(
+        PREVIEW_BINARY_NAME,
+        env_bin,
+        current_exe,
+        home,
+        true,
+    )
 }
 
-fn local_bin_override(home: &Path) -> Option<PathBuf> {
-    if home.as_os_str().is_empty() {
-        return None;
-    }
-    let candidate = home.join(".local/bin").join(PREVIEW_BINARY_NAME);
-    is_executable_file(&candidate).then_some(candidate)
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
-}
-
-fn find_sibling_binary(exe: &Path) -> Option<PathBuf> {
-    // Also inspect Cargo test ancestor directories under deps/ and build/<pkg>/<hash>/out/.
-    exe.parent()?
-        .ancestors()
-        .take(5)
-        .map(|dir| dir.join(PREVIEW_BINARY_NAME))
-        .find(|candidate| candidate.is_file())
-}
-
-pub(crate) fn build_preview_command(binary: &Path, path: &Path, args: &[String]) -> Command {
+pub(crate) fn build_preview_command(binary: &Path, args: &[String]) -> Command {
     let mut cmd = Command::new(binary);
-    cmd.arg(path).args(args);
+    cmd.args(args);
     cmd
 }
 
 pub(crate) fn execute(command: &PluginSubcommand, json: bool, err: &mut impl Write) -> ExitCode {
     match command {
-        PluginSubcommand::Preview { path, args } => {
+        PluginSubcommand::Preview { args } => {
+            if args.is_empty() {
+                let payload = ControlResponse::err(
+                    "missing <PATH> argument (usage: kylverctl plugin preview <PATH> [ARGS...]; pass --help for options)"
+                        .to_owned(),
+                );
+                let _ = writeln!(err, "{}", format_error_response(&payload, json));
+                return ExitCode::FAILURE;
+            }
             let env_bin = std::env::var_os(PREVIEW_BINARY_ENV).map(PathBuf::from);
             let current_exe = std::env::current_exe().ok();
             let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -91,7 +68,7 @@ pub(crate) fn execute(command: &PluginSubcommand, json: bool, err: &mut impl Wri
                 current_exe.as_deref(),
                 home.as_deref(),
             );
-            let mut cmd = build_preview_command(&binary, path, args);
+            let mut cmd = build_preview_command(&binary, args);
             match cmd.status() {
                 Ok(status) => status.code().map_or(ExitCode::FAILURE, |code| {
                     ExitCode::from(u8::try_from(code).unwrap_or(1))
@@ -142,13 +119,60 @@ mod tests {
         .expect("parse plugin preview");
         assert!(cli.to_request().is_none());
         let Command::Plugin {
-            command: PluginSubcommand::Preview { path, args },
+            command: PluginSubcommand::Preview { args },
         } = cli.command
         else {
             panic!("expected Plugin Preview command");
         };
-        assert_eq!(path, PathBuf::from("extensions/kylver.audio"));
-        assert_eq!(args, vec!["--fixture", "stress", "--snap", "/tmp/out.png"]);
+        assert_eq!(
+            args,
+            vec![
+                "extensions/kylver.audio",
+                "--fixture",
+                "stress",
+                "--snap",
+                "/tmp/out.png"
+            ]
+        );
+    }
+
+    #[test]
+    fn cli_forwards_list_fixtures_and_help_without_path_or_separator() {
+        for flag in ["--list-fixtures", "--help", "-h"] {
+            let cli = Cli::try_parse_from(["kylverctl", "plugin", "preview", flag])
+                .expect("parse plugin preview flag");
+            let Command::Plugin {
+                command: PluginSubcommand::Preview { args },
+            } = cli.command
+            else {
+                panic!("expected Plugin Preview command");
+            };
+            assert_eq!(args, vec![flag]);
+        }
+
+        let separated =
+            Cli::try_parse_from(["kylverctl", "plugin", "preview", "--", "--list-fixtures"])
+                .expect("parse separated flag");
+        let Command::Plugin {
+            command: PluginSubcommand::Preview { args },
+        } = separated.command
+        else {
+            panic!("expected Plugin Preview command");
+        };
+        assert_eq!(args, vec!["--list-fixtures"]);
+    }
+
+    #[test]
+    fn execute_rejects_empty_preview_args_cleanly() {
+        let mut err = Vec::new();
+        let code = execute(
+            &PluginSubcommand::Preview { args: Vec::new() },
+            false,
+            &mut err,
+        );
+        assert_eq!(code, ExitCode::FAILURE);
+        let msg = String::from_utf8(err).expect("utf8 stderr");
+        assert!(msg.contains("missing <PATH>"), "unexpected error: {msg}");
     }
 
     #[test]
@@ -187,8 +211,11 @@ mod tests {
     fn build_preview_command_preserves_path_and_args() {
         let cmd = build_preview_command(
             Path::new("/bin/echo"),
-            Path::new("decorations/left"),
-            &["--tabs".to_owned(), "5".to_owned()],
+            &[
+                "decorations/left".to_owned(),
+                "--tabs".to_owned(),
+                "5".to_owned(),
+            ],
         );
         let argv: Vec<String> = cmd
             .get_args()

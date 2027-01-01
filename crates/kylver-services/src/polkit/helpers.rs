@@ -219,13 +219,14 @@ async fn write_prompt_response<W: AsyncWrite + Unpin>(
 }
 
 fn spawn_polkit_helper(program: &Path, username: &str) -> std::io::Result<tokio::process::Child> {
-    Command::new(program)
-        .arg(username)
+    let mut cmd = Command::new(program);
+    cmd.arg(username)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    crate::parent_death::configure_parent_death_signal(cmd.as_std_mut());
+    cmd.spawn()
 }
 
 fn spawn_bounded_stderr_drain(
@@ -652,19 +653,20 @@ pub(super) async fn run_udisks_unlock(
     }
 
     let device_arg = format!("--block-device={device}");
-    let mut child = Command::new(program)
-        .args([
-            "unlock",
-            "--no-user-interaction",
-            &device_arg,
-            "--key-file",
-            "/dev/stdin",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "unlock",
+        "--no-user-interaction",
+        &device_arg,
+        "--key-file",
+        "/dev/stdin",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+    crate::parent_death::configure_parent_death_signal(cmd.as_std_mut());
+    let mut child = cmd.spawn()?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let write_res = stdin.write_all(secret.as_bytes()).await;

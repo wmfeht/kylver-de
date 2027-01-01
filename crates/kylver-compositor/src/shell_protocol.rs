@@ -52,7 +52,6 @@ pub use peer::{
     ExternalShellTrustConfig, TrustDecision, TrustRejectionReason, classify_accepted_client,
     verify_external_shell_peer,
 };
-pub(crate) use spawn::resolve_companion_binary_with;
 pub use spawn::{resolve_shell_binary, spawn_trusted_shell, spawn_trusted_shell_for_state};
 
 pub enum LaunchDesktopAppDispatch {

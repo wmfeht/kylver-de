@@ -47,6 +47,7 @@ CONFIG_DIR=""
 STATE_DIR=""
 INSTALLER_STATE_FILE=""
 TARGET_USER=""
+TARGET_USER_EXPLICIT=0
 HOST_ARCH=""
 REPO=""
 RELEASE_BASE_URL=""
@@ -343,7 +344,16 @@ init_paths() {
   SDDM_MANIFEST="${SDDM_BACKUP_DIR}/manifest.tsv"
   GREETD_BACKUP_DIR="${STATE_DIR}/greetd-backup"
   GREETD_MANIFEST="${GREETD_BACKUP_DIR}/manifest.tsv"
-  TARGET_USER="${KYLVER_TARGET_USER:-${SUDO_USER:-$(id -un)}}"
+  if [[ -n "${KYLVER_TARGET_USER:-}" ]]; then
+    TARGET_USER="${KYLVER_TARGET_USER}"
+    TARGET_USER_EXPLICIT=1
+  elif [[ -n "${SUDO_USER:-}" ]]; then
+    TARGET_USER="${SUDO_USER}"
+    TARGET_USER_EXPLICIT=0
+  else
+    TARGET_USER="$(id -un)"
+    TARGET_USER_EXPLICIT=0
+  fi
   HOST_ARCH="${KYLVER_ARCH:-$(uname -m)}"
   REPO="${KYLVER_REPO:-${KYLVER_DEFAULT_REPO}}"
   RELEASE_BASE_URL="${KYLVER_RELEASE_BASE_URL:-https://github.com/${REPO}/releases}"
@@ -852,11 +862,16 @@ find_sddm_autologin_files() {
 }
 
 resolve_kylverctl() {
-  if [[ -n "${ROOT_PREFIX}" && -x "${ROOT_PREFIX}/usr/bin/kylverctl" ]]; then
-    printf '%s\n' "${ROOT_PREFIX}/usr/bin/kylverctl"
+  if [[ -n "${ROOT_PREFIX}" ]]; then
+    if [[ -x "${ROOT_PREFIX}/usr/bin/kylverctl" ]]; then
+      printf '%s\n' "${ROOT_PREFIX}/usr/bin/kylverctl"
+      return 0
+    fi
+  elif [[ -x /usr/bin/kylverctl ]]; then
+    printf '%s\n' /usr/bin/kylverctl
     return 0
   fi
-  if command -v kylverctl >/dev/null 2>&1; then
+  if [[ "${SKIP_SUDO}" == "1" ]] && command -v kylverctl >/dev/null 2>&1; then
     command -v kylverctl
     return 0
   fi
@@ -880,14 +895,20 @@ apply_login_manager_mode() {
     die "kylverctl is required after installing kylver-de to configure ${LOGIN_MANAGER}"
   fi
 
+  if [[ "${EFFECTIVE_SESSION_MODE}" == "autologin" && "${TARGET_USER_EXPLICIT}" -eq 0 && "${TARGET_USER}" == "root" ]]; then
+    die "cannot infer non-root autologin user when running as root; set KYLVER_TARGET_USER=<user> or run via sudo"
+  fi
+
   local args=(
     login-manager setup
     --mode "${EFFECTIVE_SESSION_MODE}"
     --manager "${LOGIN_MANAGER}"
     --target "${TARGET}"
-    --user "${TARGET_USER}"
     --state-dir "${STATE_DIR}"
   )
+  if [[ "${TARGET_USER_EXPLICIT}" -eq 1 || "${TARGET_USER}" != "root" ]]; then
+    args+=(--user "${TARGET_USER}")
+  fi
   if [[ -n "${ROOT_PREFIX}" ]]; then
     args+=(--root "${ROOT_PREFIX}")
   fi
@@ -2088,4 +2109,6 @@ main() {
   fi
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]:-}" == "" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  main "$@"
+fi

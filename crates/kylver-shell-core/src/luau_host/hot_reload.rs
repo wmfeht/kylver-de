@@ -50,7 +50,7 @@ pub fn spawn_extension_hot_reload_with_bridge(
     dispatcher: ShellDispatcher,
     bridge: Option<Arc<RealHostBridge>>,
 ) -> Result<ExtensionHotReloadGuard, LuauError> {
-    let watcher = ExtensionWatcher::new(roots)?;
+    let mut watcher = ExtensionWatcher::new(roots)?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_clone = Arc::clone(&stop);
     let weak_ext = Arc::downgrade(&extensions);
@@ -65,6 +65,9 @@ pub fn spawn_extension_hot_reload_with_bridge(
                 };
                 if stop_clone.load(Ordering::Relaxed) {
                     break;
+                }
+                if watcher.take_needs_rewatch() {
+                    let _ = watcher.refresh_watches();
                 }
                 let Some(ext_arc) = weak_ext.upgrade() else {
                     break;

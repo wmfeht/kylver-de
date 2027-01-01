@@ -2014,6 +2014,7 @@ dependencies = [
 name = "kylver-tokens"
 version = "0.1.0"
 dependencies = [
+ "rustix 1.1.6",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
@@ -5361,6 +5362,7 @@ dependencies = [
  "anyhow",
  "clap",
  "kylver-tokens",
+ "rustix 1.1.6",
  "tempfile",
 ]
 

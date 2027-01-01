@@ -34,6 +34,7 @@ pub mod tz;
 pub mod updates;
 
 mod hub;
+mod parent_death;
 
 use thiserror::Error;
 

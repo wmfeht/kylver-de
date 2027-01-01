@@ -10,8 +10,8 @@ use fixture::{
 use install_checks::{assert_absent, assert_contains, fixture, snapshot_tree};
 use std::fs;
 use xtask::{
-    ASSET_COMPONENT_DIRS, BUNDLED_ASSET_DIRS, BuildProfile, Cli, Command, Component, InstallArgs,
-    StatusPaths, normalize_components, packages_for_components, render_status,
+    BUNDLED_ASSET_DIRS, BuildProfile, Cli, Command, Component, InstallArgs, StatusPaths,
+    normalize_components, packages_for_components, render_status,
 };
 
 struct RecordedInstall {
@@ -388,9 +388,6 @@ fn install_and_uninstall_only_assets_skips_cargo_and_reloads_all_subsystems() {
     assert_eq!(install.control.calls, expected_reloads);
 
     let kylver_data = sb.data_home.join("kylver");
-    for (_, subdir) in ASSET_COMPONENT_DIRS {
-        assert!(kylver_data.join(subdir).is_dir(), "missing {subdir}");
-    }
     for (_, subdir) in BUNDLED_ASSET_DIRS {
         assert!(kylver_data.join(subdir).is_dir(), "missing {subdir}");
     }
@@ -476,10 +473,12 @@ fn install_only_portal_and_broker_refresh_units_and_defer_broker_restart() {
     paired_args.only = vec![Component::Compositor, Component::Broker];
     let paired = run_install_recorded(&sb, &paired_args);
     assert!(
-        paired.stderr.is_empty(),
-        "paired compositor+broker install must not warn: {}",
+        !paired.stderr.contains("pins broker authentication"),
+        "paired compositor+broker install must not emit broker split warning: {}",
         paired.stderr
     );
+    assert_contains(&paired.stderr, &["existing system installation detected"]);
+    assert!(sb.config_home.join("systemd/user/kylver.service").is_file());
     assert!(paired.systemctl.calls == vec![vec!["daemon-reload"]]);
 
     let mut uninstall_systemctl = RecordingSystemctl::default();
@@ -499,6 +498,47 @@ fn install_only_portal_and_broker_refresh_units_and_defer_broker_restart() {
 }
 
 #[test]
+fn broker_warning_checks_active_kylver_service_target_and_shadow_warns_on_wayland_session() {
+    let sb = Sandbox::new();
+    write_file(&sb.system_prefix.join("bin/kylver"), "sys");
+    write_file(
+        &sb.system_prefix
+            .join("share/wayland-sessions/kylver.desktop"),
+        "[Desktop Entry]\nExec=/usr/bin/kylver --session\n",
+    );
+    // Local kylver binary exists without a matching kylver.service override -> still warn!
+    write_file(&sb.bin_dir.join("kylver"), "local");
+
+    let mut broker_args = sb.local_install_args();
+    broker_args.only = vec![Component::Broker];
+    let install = run_install_recorded(&sb, &broker_args);
+    assert_contains(
+        &install.stderr,
+        &[
+            "pins broker authentication",
+            "no local kylver.service override found",
+            "wayland-sessions/kylver.desktop",
+        ],
+    );
+
+    // Once kylver.service ExecStart points to local bin/kylver, broker warning clears.
+    write_file(
+        &sb.config_home.join("systemd/user/kylver.service"),
+        &format!(
+            "# managed-by: kylver\n[Service]\nExecStart={} --external-shell\n",
+            sb.bin_dir.join("kylver").display()
+        ),
+    );
+    let after = run_install_recorded(&sb, &broker_args);
+    assert!(
+        !after.stderr.contains("pins broker authentication"),
+        "matching local kylver.service must suppress broker warning: {}",
+        after.stderr
+    );
+    assert_contains(&after.stderr, &["wayland-sessions/kylver.desktop"]);
+}
+
+#[test]
 fn install_only_compositor_and_dry_run_settings_ctl_do_not_restart_services() {
     let sb = Sandbox::new();
     let mut comp_args = sb.local_install_args();
@@ -506,7 +546,8 @@ fn install_only_compositor_and_dry_run_settings_ctl_do_not_restart_services() {
     let comp = run_install_recorded(&sb, &comp_args);
     assert!(comp.stderr.is_empty());
     assert!(sb.bin_dir.join("kylver").is_file());
-    assert!(comp.systemctl.calls.is_empty());
+    assert!(sb.config_home.join("systemd/user/kylver.service").is_file());
+    assert_eq!(comp.systemctl.calls, vec![vec!["daemon-reload"]]);
     assert_contains(&comp.stdout, &["next login"]);
 
     let mut dry_args = sb.local_install_args();
@@ -566,5 +607,44 @@ fn render_status_reports_local_overrides_managed_units_and_system_paths() {
             "emojis",
             "types",
         ],
+    );
+    let header = text.lines().next().expect("status header");
+    let local_col = header
+        .find("Local Override")
+        .expect("Local Override column");
+    let preview_line = text
+        .lines()
+        .find(|line| line.starts_with("plugin-preview"))
+        .expect("plugin-preview row");
+    assert_eq!(
+        preview_line.get(local_col..).and_then(|s| s.chars().next()),
+        Some('-'),
+        "plugin-preview row must align with Local Override column:\n{header}\n{preview_line}"
+    );
+}
+
+#[test]
+fn recorder_dry_run_prints_require_libav_and_system_prefixes_include_usr_local() {
+    let sb = Sandbox::new();
+    let mut args = sb.local_install_args();
+    args.skip_build = false;
+    args.dry_run = true;
+    args.only = vec![Component::Recorder];
+    let dry = run_install_recorded(&sb, &args);
+    assert_contains(
+        &dry.stdout,
+        &[
+            "KYLVER_RECORDER_REQUIRE_LIBAV=",
+            "cargo build --profile release-fast -p kylver-recorder",
+        ],
+    );
+
+    let defaults = xtask::EnvPaths::default();
+    assert_eq!(
+        defaults.system_prefixes(),
+        vec![
+            std::path::Path::new("/usr"),
+            std::path::Path::new("/usr/local"),
+        ]
     );
 }
