@@ -87,7 +87,9 @@ fn projected_popup_anchor_origin(
     }
 }
 
-fn subsurface_root_and_offset(surface: &WlSurface) -> Option<(WlSurface, Point<i32, Logical>)> {
+pub(crate) fn subsurface_root_and_offset(
+    surface: &WlSurface,
+) -> Option<(WlSurface, Point<i32, Logical>)> {
     let mut cur = surface.clone();
     let mut offset: Point<i32, Logical> = (0, 0).into();
     for _ in 0..KylverState::MAX_SURFACE_PARENT_DEPTH {
@@ -103,9 +105,144 @@ fn subsurface_root_and_offset(surface: &WlSurface) -> Option<(WlSurface, Point<i
         });
         offset.x += loc.x;
         offset.y += loc.y;
+        if parent == cur {
+            return Some((cur, offset));
+        }
         cur = parent;
     }
     None
+}
+
+pub(crate) enum WarpRootPlacement {
+    ManagedWindow {
+        pose: WindowPose,
+        offset: (f32, f32),
+        insets: kylver_ssd::SsdInsets,
+        anchor_delta: (f32, f32),
+        geo_offset: Point<i32, Logical>,
+        content_size: kylver_core::Size,
+        is_x11: bool,
+    },
+    Flat {
+        origin: Point<f64, Logical>,
+        fallback_size: Option<kylver_core::Size>,
+        is_x11: bool,
+    },
+}
+
+fn managed_identity_root_origin(
+    pose: &WindowPose,
+    offset: (f32, f32),
+    insets: kylver_ssd::SsdInsets,
+    anchor_delta: (f32, f32),
+    geo_offset: Point<i32, Logical>,
+) -> Point<f64, Logical> {
+    let content_origin_x = pose.rect.x + offset.0 + insets.left + anchor_delta.0;
+    let content_origin_y = pose.rect.y + offset.1 + insets.top + anchor_delta.1;
+    (
+        f64::from(content_origin_x.round() as i32 - geo_offset.x),
+        f64::from(content_origin_y.round() as i32 - geo_offset.y),
+    )
+        .into()
+}
+
+impl WarpRootPlacement {
+    #[must_use]
+    pub(crate) const fn is_x11(&self) -> bool {
+        match self {
+            Self::ManagedWindow { is_x11, .. } | Self::Flat { is_x11, .. } => *is_x11,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn fallback_size(&self) -> Option<kylver_core::Size> {
+        match self {
+            Self::ManagedWindow { content_size, .. } => Some(*content_size),
+            Self::Flat { fallback_size, .. } => *fallback_size,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn project_root_local(
+        &self,
+        root_local: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        match self {
+            Self::Flat { origin, .. } => {
+                Some((origin.x + root_local.x, origin.y + root_local.y).into())
+            }
+            Self::ManagedWindow {
+                pose,
+                offset,
+                insets,
+                anchor_delta,
+                geo_offset,
+                ..
+            } => {
+                if pose.is_identity_transform() {
+                    let origin = managed_identity_root_origin(
+                        pose,
+                        *offset,
+                        *insets,
+                        *anchor_delta,
+                        *geo_offset,
+                    );
+                    Some((origin.x + root_local.x, origin.y + root_local.y).into())
+                } else {
+                    let pose_local_x = root_local.x + f64::from(insets.left + anchor_delta.0)
+                        - f64::from(geo_offset.x);
+                    let pose_local_y = root_local.y + f64::from(insets.top + anchor_delta.1)
+                        - f64::from(geo_offset.y);
+                    let (gx, gy) = pose.project_point_with_offset(
+                        *offset,
+                        (pose_local_x as f32, pose_local_y as f32),
+                    )?;
+                    Some((f64::from(gx), f64::from(gy)).into())
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn unproject_root_local(
+        &self,
+        global: Point<f64, Logical>,
+    ) -> Option<Point<f64, Logical>> {
+        match self {
+            Self::Flat { origin, .. } => Some((global.x - origin.x, global.y - origin.y).into()),
+            Self::ManagedWindow {
+                pose,
+                offset,
+                insets,
+                anchor_delta,
+                geo_offset,
+                ..
+            } => {
+                if pose.is_identity_transform() {
+                    let origin = managed_identity_root_origin(
+                        pose,
+                        *offset,
+                        *insets,
+                        *anchor_delta,
+                        *geo_offset,
+                    );
+                    Some((global.x - origin.x, global.y - origin.y).into())
+                } else {
+                    let (pose_local_x, pose_local_y) =
+                        pose.unproject_point_f64(*offset, (global.x, global.y))?;
+                    Some(
+                        (
+                            pose_local_x - f64::from(insets.left + anchor_delta.0)
+                                + f64::from(geo_offset.x),
+                            pose_local_y - f64::from(insets.top + anchor_delta.1)
+                                + f64::from(geo_offset.y),
+                        )
+                            .into(),
+                    )
+                }
+            }
+        }
+    }
 }
 
 fn point_in_logical_rect(pos: Point<f64, Logical>, rect: Rect) -> bool {
@@ -209,6 +346,170 @@ impl KylverState {
     ) -> Option<(FocusTarget, Point<f64, Logical>)> {
         self.surface_under_point_with_window(pos)
             .map(|(target, origin, _)| (target, origin))
+    }
+
+    fn window_warp_placement(&self, win_id: WindowId) -> Option<WarpRootPlacement> {
+        let win = self.core.window(win_id)?;
+        if !self.core.is_workspace_key_visible(win.workspace_key()) {
+            return None;
+        }
+        let sliding = self.reconciler.is_workspace_sliding();
+        let (pose, offset_x, offset_y) = self.active_window_visual_pose_ref(win, sliding)?;
+        if !is_pose_opaque_and_shown(pose, win.desired_pose.opacity) {
+            return None;
+        }
+        let managed = self.windows.get(&win_id)?;
+        let wl_surface = managed.wl_surface()?;
+        let is_x11 = managed.as_wayland().is_none();
+        let geo_offset = if is_x11 {
+            (0, 0).into()
+        } else {
+            window_geometry_offset(&wl_surface)
+        };
+        let insets = crate::ssd_input::window_content_insets(
+            self,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let content_rect = insets.content_rect(pose.rect);
+        let content_w = content_rect.width.round() as i32;
+        let content_h = content_rect.height.round() as i32;
+        if content_w <= 0 || content_h <= 0 {
+            return None;
+        }
+        let anchor_delta = self.resize_anchor_offset_for_window(win_id, content_rect);
+        Some(WarpRootPlacement::ManagedWindow {
+            pose: pose.clone(),
+            offset: (offset_x, offset_y),
+            insets,
+            anchor_delta,
+            geo_offset,
+            content_size: kylver_core::Size::new(content_w, content_h),
+            is_x11,
+        })
+    }
+
+    fn popup_warp_placement(
+        &self,
+        popup: &PopupKind,
+        root: &WlSurface,
+    ) -> Option<WarpRootPlacement> {
+        let popup_root = find_popup_root_surface(popup).ok()?;
+        let popup_geo = popup.geometry();
+        let fallback_size = (popup_geo.size.w > 0 && popup_geo.size.h > 0)
+            .then(|| kylver_core::Size::new(popup_geo.size.w, popup_geo.size.h));
+        if let Some(record) = self.layer_shell.record_for_surface(&popup_root.id()) {
+            let (out_x, out_y) =
+                self.layer_output_origin_if_hit_testable(record.output_id, record.current.layer)?;
+            let (_, popup_loc) = PopupManager::popups_for_surface(&record.wl_surface)
+                .find(|(p, _)| p.wl_surface() == root)?;
+            return Some(WarpRootPlacement::Flat {
+                origin: (
+                    out_x + f64::from(record.geometry.x + popup_loc.x - popup_geo.loc.x),
+                    out_y + f64::from(record.geometry.y + popup_loc.y - popup_geo.loc.y),
+                )
+                    .into(),
+                fallback_size,
+                is_x11: false,
+            });
+        }
+        let &win_id = self.surface_to_window.get(&popup_root.id())?;
+        let win = self.core.window(win_id)?;
+        if !self.core.is_workspace_key_visible(win.workspace_key()) {
+            return None;
+        }
+        let ManagedWindow::Wayland(toplevel) = self.windows.get(&win_id)? else {
+            return None;
+        };
+        let sliding = self.reconciler.is_workspace_sliding();
+        let (pose, ox, oy) = self.active_window_visual_pose_ref(win, sliding)?;
+        if !is_pose_opaque_and_shown(pose, win.desired_pose.opacity)
+            || pose.projected_corners().is_none()
+        {
+            return None;
+        }
+        let (_, popup_loc) = PopupManager::popups_for_surface(toplevel.wl_surface())
+            .find(|(p, _)| p.wl_surface() == root)?;
+        let insets = crate::ssd_input::window_content_insets(
+            self,
+            win_id,
+            kylver_ssd::SsdNegotiationPolicy::default(),
+        );
+        let (sx, sy) = pose.project_point_with_offset(
+            (ox, oy),
+            (
+                insets.left + popup_loc.x as f32,
+                insets.top + popup_loc.y as f32,
+            ),
+        )?;
+        Some(WarpRootPlacement::Flat {
+            origin: (
+                f64::from(sx.round() as i32 - popup_geo.loc.x),
+                f64::from(sy.round() as i32 - popup_geo.loc.y),
+            )
+                .into(),
+            fallback_size,
+            is_x11: false,
+        })
+    }
+
+    pub(crate) fn warp_root_placement(&self, root: &WlSurface) -> Option<WarpRootPlacement> {
+        if let Some(&win_id) = self.surface_to_window.get(&root.id()) {
+            return self.window_warp_placement(win_id);
+        }
+        if let Some(popup) = self.popups.find_popup(root) {
+            return self.popup_warp_placement(&popup, root);
+        }
+        if let Some(or_win) = self
+            .override_redirect_windows
+            .iter()
+            .rev()
+            .find(|w| w.wl_surface().as_ref() == Some(root))
+        {
+            let geo = self.x11_surface_logical_rect(or_win);
+            return Some(WarpRootPlacement::Flat {
+                origin: (f64::from(geo.x), f64::from(geo.y)).into(),
+                fallback_size: Some(kylver_core::Size::new(
+                    geo.width.max(1.0).round() as i32,
+                    geo.height.max(1.0).round() as i32,
+                )),
+                is_x11: true,
+            });
+        }
+        if let Some(record) = self.layer_shell.record_for_surface(&root.id()) {
+            let (out_x, out_y) =
+                self.layer_output_origin_if_hit_testable(record.output_id, record.current.layer)?;
+            return Some(WarpRootPlacement::Flat {
+                origin: (
+                    out_x + f64::from(record.geometry.x),
+                    out_y + f64::from(record.geometry.y),
+                )
+                    .into(),
+                fallback_size: (record.geometry.width > 0 && record.geometry.height > 0)
+                    .then(|| kylver_core::Size::new(record.geometry.width, record.geometry.height)),
+                is_x11: false,
+            });
+        }
+        let panel = self.shell.panel_for_surface(root)?;
+        let (out_x, out_y) = self.panel_output(panel).map_or((0.0, 0.0), |out| {
+            (f64::from(out.logical_rect.x), f64::from(out.logical_rect.y))
+        });
+        Some(WarpRootPlacement::Flat {
+            origin: (
+                out_x + f64::from(panel.geometry.x),
+                out_y + f64::from(panel.geometry.y),
+            )
+                .into(),
+            fallback_size: (panel.geometry.width > 0 && panel.geometry.height > 0)
+                .then(|| {
+                    Some(kylver_core::Size::new(
+                        i32::try_from(panel.geometry.width).ok()?,
+                        i32::try_from(panel.geometry.height).ok()?,
+                    ))
+                })
+                .flatten(),
+            is_x11: false,
+        })
     }
 
     pub(super) fn lock_surface_under_point(
