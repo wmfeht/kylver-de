@@ -367,15 +367,20 @@ fn set_tag(app: &mut ToplevelTagApp, slot: WindowSlot, tag: TagPreset) -> Result
         .is_some_and(|w| w.committed_size.width == 0 || w.committed_size.height == 0);
     entry.source = next_outcome.source;
     entry.active_rule_id = next_outcome.rule_id;
+    let centered_changed = prev_centered != Some(next_outcome.centered);
     if !next_outcome.floating {
         entry.floating = false;
         entry.expected_rule_size = None;
         entry.expected_centered = None;
         entry.user_moved_or_resized = false;
-    } else if !prev_floating || is_pending || (rule_changed && next_outcome.initial_size.is_some())
+    } else if !prev_floating
+        || is_pending
+        || (rule_changed && (next_outcome.initial_size.is_some() || centered_changed))
     {
         entry.floating = true;
-        entry.expected_rule_size = next_outcome.initial_size;
+        if next_outcome.initial_size.is_some() || !prev_floating || is_pending {
+            entry.expected_rule_size = next_outcome.initial_size;
+        }
         entry.expected_centered = Some(next_outcome.centered);
         entry.user_moved_or_resized = false;
     }

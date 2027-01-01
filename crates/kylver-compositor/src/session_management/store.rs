@@ -2,25 +2,32 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs::{self, DirBuilder, File},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use kylver_core::Rect;
+use rustix::{
+    fs::{AtFlags, CWD, Mode, OFlags, openat, renameat, unlinkat},
+    process::geteuid,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 pub const MAX_SESSIONS: usize = 256;
+pub const MAX_SESSIONS_PER_SANDBOX_NAMESPACE: usize = 32;
+pub const MAX_ACTIVE_SESSIONS_PER_CLIENT: usize = 16;
 pub const MAX_TOPLEVELS_PER_SESSION: usize = 64;
 pub const SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 pub const SESSION_DEBOUNCE_DELAY: Duration = Duration::from_millis(500);
 pub const MAX_SESSION_ID_BYTES: usize = 256;
 pub const MAX_TOPLEVEL_NAME_BYTES: usize = 256;
 pub const MAX_NAMESPACE_COMPONENT_BYTES: usize = 256;
+pub const MAX_ENCODED_NAMESPACE_COMPONENT_BYTES: usize = 16 * 1024;
 pub const MAX_SESSION_FILE_BYTES: u64 = 256 * 1024;
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
 pub const SESSION_DIR_MODE: u32 = 0o700;
@@ -29,6 +36,7 @@ const SESSION_ID_BYTES: usize = 16;
 const GENERATED_SESSION_ID_LEN: usize = SESSION_ID_BYTES * 2;
 const MIN_TILED_WEIGHT: f32 = 0.1;
 const MAX_TILED_WEIGHT: f32 = 100.0;
+const STALE_TMP_AGE: Duration = Duration::from_secs(60);
 
 static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -54,6 +62,7 @@ pub fn default_session_store_dir() -> Option<PathBuf> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SessionNamespace {
     Unsandboxed,
+    MissingClientState,
     Sandboxed {
         sandbox_engine: String,
         app_id: String,
@@ -70,16 +79,23 @@ impl SessionNamespace {
     }
 
     #[must_use]
-    fn sanitized(self) -> Self {
+    pub fn is_valid_encoded(&self) -> bool {
         match self {
-            Self::Unsandboxed => Self::Unsandboxed,
+            Self::Unsandboxed | Self::MissingClientState => true,
             Self::Sandboxed {
                 sandbox_engine,
                 app_id,
-            } => Self::Sandboxed {
-                sandbox_engine: sanitize_namespace_component(&sandbox_engine),
-                app_id: sanitize_namespace_component(&app_id),
-            },
+            } => {
+                is_valid_sanitized_component(sandbox_engine) && is_valid_sanitized_component(app_id)
+            }
+        }
+    }
+
+    #[must_use]
+    const fn max_sessions(&self) -> usize {
+        match self {
+            Self::Unsandboxed => MAX_SESSIONS,
+            Self::Sandboxed { .. } | Self::MissingClientState => MAX_SESSIONS_PER_SANDBOX_NAMESPACE,
         }
     }
 }
@@ -162,15 +178,26 @@ impl PersistedToplevelState {
     }
 
     #[must_use]
-    pub fn sanitized(mut self) -> Self {
-        self.output_serial = sanitize_namespace_component(&self.output_serial);
-        self.output_name = sanitize_namespace_component(&self.output_name);
+    pub fn from_raw_output(mut self, output_serial: &str, output_name: &str) -> Self {
+        self.output_serial = sanitize_namespace_component(output_serial.trim());
+        self.output_name = sanitize_namespace_component(output_name.trim());
+        self.normalized_fields()
+    }
+
+    #[must_use]
+    pub fn normalized_fields(mut self) -> Self {
         self.workspace = self.workspace.max(1);
         self.floating_rect = self
             .floating_rect
             .and_then(|r| SavedRect::from_rect(Rect::new(r.x, r.y, r.width, r.height)));
         self.tiled_weight = sanitize_tiled_weight(self.tiled_weight);
         self
+    }
+
+    #[must_use]
+    pub fn has_valid_encoded_outputs(&self) -> bool {
+        is_valid_sanitized_component(&self.output_serial)
+            && is_valid_sanitized_component(&self.output_name)
     }
 
     #[must_use]
@@ -232,31 +259,64 @@ pub fn is_valid_generated_session_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn is_upper_hex_digit(b: u8) -> bool {
+    b.is_ascii_digit() || (b'A'..=b'F').contains(&b)
+}
+
+#[must_use]
+pub fn is_valid_sanitized_component(encoded: &str) -> bool {
+    if encoded.len() > MAX_ENCODED_NAMESPACE_COMPONENT_BYTES
+        || encoded.contains("..")
+        || encoded.contains('/')
+        || encoded.contains('\\')
+        || encoded.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let bytes = encoded.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len()
+                || !is_upper_hex_digit(bytes[i + 1])
+                || !is_upper_hex_digit(bytes[i + 2])
+            {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
 #[must_use]
 pub fn sanitize_namespace_component(raw: &str) -> String {
-    // Percent-escape control chars, `%`, path separators, and `..` so sanitization stays injective.
+    // Percent-escape control chars, `%`, path separators, and `..` without truncating so encoding stays injective.
     let mut out = String::with_capacity(raw.len().min(MAX_NAMESPACE_COMPONENT_BYTES));
     let mut chars = raw.chars().peekable();
+    let mut utf8_buf = [0u8; 4];
     while let Some(ch) = chars.next() {
-        let mut encoded = String::new();
-        let next_piece = if ch == '.' && chars.peek() == Some(&'.') {
+        if ch == '.' && chars.peek() == Some(&'.') {
             chars.next();
-            "%2E%2E"
+            out.push_str("%2E%2E");
         } else if ch.is_control() || matches!(ch, '%' | '/' | '\\') {
-            for byte in ch.to_string().bytes() {
-                encoded.push_str(&format!("%{byte:02X}"));
+            for &byte in ch.encode_utf8(&mut utf8_buf).as_bytes() {
+                push_percent_byte(&mut out, byte);
             }
-            encoded.as_str()
         } else {
-            encoded.push(ch);
-            encoded.as_str()
-        };
-        if out.len() + next_piece.len() > MAX_NAMESPACE_COMPONENT_BYTES {
-            break;
+            out.push(ch);
         }
-        out.push_str(next_piece);
     }
     out
+}
+
+fn push_percent_byte(out: &mut String, byte: u8) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push('%');
+    out.push(HEX[usize::from(byte >> 4)] as char);
+    out.push(HEX[usize::from(byte & 0x0f)] as char);
 }
 
 fn read_urandom_128() -> io::Result<[u8; SESSION_ID_BYTES]> {
@@ -276,37 +336,106 @@ fn encode_hex_128(bytes: [u8; SESSION_ID_BYTES]) -> String {
     out
 }
 
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    if !dir.exists() {
-        DirBuilder::new()
-            .recursive(true)
-            .mode(SESSION_DIR_MODE)
-            .create(dir)?;
-    }
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.file_type().is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "session store path is not a regular directory",
-        ));
-    }
-    fs::set_permissions(dir, fs::Permissions::from_mode(SESSION_DIR_MODE))?;
-    Ok(())
+fn is_owner_only_dir(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_dir()
+        && meta.uid() == geteuid().as_raw()
+        && (meta.permissions().mode() & 0o077) == 0
 }
 
-fn session_file_path(dir: &Path, session_id: &str) -> io::Result<PathBuf> {
+fn is_owner_only_file(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_file()
+        && meta.uid() == geteuid().as_raw()
+        && (meta.permissions().mode() & 0o077) == 0
+}
+
+fn open_dir_nofollow(dir: &Path) -> io::Result<File> {
+    let fd = openat(
+        CWD,
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    if !meta.file_type().is_dir() || meta.uid() != geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "session store path is not a user-owned directory",
+        ));
+    }
+    Ok(file)
+}
+
+fn ensure_private_dir_fd(dir: &Path) -> io::Result<File> {
+    match DirBuilder::new()
+        .recursive(true)
+        .mode(SESSION_DIR_MODE)
+        .create(dir)
+    {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(err) => return Err(err),
+    }
+    let dir_file = open_dir_nofollow(dir)?;
+    dir_file.set_permissions(fs::Permissions::from_mode(SESSION_DIR_MODE))?;
+    Ok(dir_file)
+}
+
+fn session_file_name(session_id: &str) -> io::Result<String> {
     if !is_valid_generated_session_id(session_id) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing filesystem path for non-generated session_id",
         ));
     }
-    Ok(dir.join(format!("{session_id}.json")))
+    Ok(format!("{session_id}.json"))
+}
+
+fn is_stale_tmp_file_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some((stem, _suffix)) = rest.split_once(".tmp.") else {
+        return false;
+    };
+    is_valid_generated_session_id(stem)
+}
+
+fn cleanup_stale_tmp_files(dir_fd: &File, file_names: &[String]) {
+    let now = SystemTime::now();
+    for name in file_names {
+        if !is_stale_tmp_file_name(name) {
+            continue;
+        }
+        let Ok(fd) = openat(
+            dir_fd,
+            name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            continue;
+        };
+        let file = File::from(fd);
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.uid() != geteuid().as_raw() {
+            continue;
+        }
+        let is_old = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= STALE_TMP_AGE);
+        if is_old {
+            let _ = unlinkat(dir_fd, name.as_str(), AtFlags::empty());
+        }
+    }
 }
 
 fn write_session_file_atomic(dir: &Path, session: &PersistedSession) -> io::Result<()> {
-    let final_path = session_file_path(dir, &session.session_id)?;
-    ensure_private_dir(dir)?;
+    let final_name = session_file_name(&session.session_id)?;
     let bytes = serde_json::to_vec(session)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
     if bytes.len() as u64 > MAX_SESSION_FILE_BYTES {
@@ -315,68 +444,90 @@ fn write_session_file_atomic(dir: &Path, session: &PersistedSession) -> io::Resu
             "serialized session exceeds maximum size",
         ));
     }
+    let dir_fd = ensure_private_dir_fd(dir)?;
     let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(
-        ".{}.tmp.{}.{seq}",
-        session.session_id,
-        std::process::id()
-    ));
+    let tmp_name = format!(".{}.tmp.{}.{seq}", session.session_id, std::process::id());
     let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(SESSION_FILE_MODE)
-            .open(&tmp_path)?;
+        let fd = openat(
+            &dir_fd,
+            tmp_name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(SESSION_FILE_MODE),
+        )
+        .map_err(io::Error::from)?;
+        let mut file = File::from(fd);
+        file.set_permissions(fs::Permissions::from_mode(SESSION_FILE_MODE))?;
         file.write_all(&bytes)?;
         file.sync_all()?;
         Ok(())
     })();
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
         return Err(err);
     }
-    if let Err(err) = fs::rename(&tmp_path, &final_path) {
-        let _ = fs::remove_file(&tmp_path);
+    if let Err(err) =
+        renameat(&dir_fd, tmp_name.as_str(), &dir_fd, final_name.as_str()).map_err(io::Error::from)
+    {
+        let _ = unlinkat(&dir_fd, tmp_name.as_str(), AtFlags::empty());
         return Err(err);
     }
+    dir_fd.sync_all()?;
     Ok(())
 }
 
 fn delete_session_file(dir: &Path, session_id: &str) -> io::Result<()> {
-    let path = session_file_path(dir, session_id)?;
-    if !dir.exists() {
-        return Ok(());
-    }
-    let dir_meta = fs::symlink_metadata(dir)?;
-    if !dir_meta.file_type().is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "session store path is not a regular directory",
-        ));
-    }
-    match fs::remove_file(&path) {
-        Ok(()) => Ok(()),
+    let file_name = session_file_name(session_id)?;
+    let dir_fd = match open_dir_nofollow(dir) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    delete_session_file_in_dir(&dir_fd, &file_name)
+}
+
+fn delete_session_file_in_dir(dir_fd: &File, file_name: &str) -> io::Result<()> {
+    match unlinkat(dir_fd, file_name, AtFlags::empty()).map_err(io::Error::from) {
+        Ok(()) => {
+            dir_fd.sync_all()?;
+            Ok(())
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
 }
 
-fn parse_session_file(path: &Path, stem: &str) -> Option<PersistedSession> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() || meta.len() > MAX_SESSION_FILE_BYTES {
+fn parse_session_file(dir_fd: &File, file_name: &str, stem: &str) -> Option<PersistedSession> {
+    let fd = openat(
+        dir_fd,
+        file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !is_owner_only_file(&meta) || meta.len() > MAX_SESSION_FILE_BYTES {
         return None;
     }
-    let bytes = fs::read(path).ok()?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(4096));
+    file.take(MAX_SESSION_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_SESSION_FILE_BYTES {
+        return None;
+    }
     let mut parsed: PersistedSession = serde_json::from_slice(&bytes).ok()?;
-    if parsed.version != SESSION_SCHEMA_VERSION || parsed.session_id != stem {
+    if parsed.version != SESSION_SCHEMA_VERSION
+        || parsed.session_id != stem
+        || !parsed.namespace.is_valid_encoded()
+    {
         return None;
     }
-    parsed.namespace = parsed.namespace.sanitized();
     parsed.toplevels = parsed
         .toplevels
         .into_iter()
-        .filter(|(name, _)| is_valid_toplevel_name(name))
-        .map(|(name, state)| (name, state.sanitized()))
+        .filter(|(name, state)| is_valid_toplevel_name(name) && state.has_valid_encoded_outputs())
+        .map(|(name, state)| (name, state.normalized_fields()))
         .collect();
     Some(parsed)
 }
@@ -422,7 +573,7 @@ fn prune_toplevels_over_limit(
 pub struct SessionStore {
     dir: Option<PathBuf>,
     sessions: HashMap<SessionKey, PersistedSession>,
-    used_ids: HashSet<String>,
+    id_to_key: HashMap<String, SessionKey>,
     dirty_ids: HashSet<String>,
     debounce_deadline: Option<Instant>,
 }
@@ -459,6 +610,14 @@ impl SessionStore {
     }
 
     #[must_use]
+    pub fn namespace_session_count(&self, namespace: &SessionNamespace) -> usize {
+        self.sessions
+            .keys()
+            .filter(|key| &key.namespace == namespace)
+            .count()
+    }
+
+    #[must_use]
     pub fn get(&self, key: &SessionKey) -> Option<&PersistedSession> {
         self.sessions.get(key)
     }
@@ -471,7 +630,7 @@ impl SessionStore {
     pub fn set_dir_and_reload(&mut self, dir: Option<PathBuf>, now_secs: u64) {
         self.dir = dir;
         self.sessions.clear();
-        self.used_ids.clear();
+        self.id_to_key.clear();
         self.dirty_ids.clear();
         self.debounce_deadline = None;
         self.reload(now_secs);
@@ -481,35 +640,48 @@ impl SessionStore {
         let Some(dir) = self.dir.clone() else {
             return;
         };
-        if !dir.exists() {
-            return;
-        }
-        let Ok(meta) = fs::symlink_metadata(&dir) else {
+        let dir_fd = match open_dir_nofollow(&dir) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(path = %dir.display(), error = %err, "refusing to load sessions directory");
+                return;
+            }
+        };
+        let Ok(dir_meta) = dir_fd.metadata() else {
             return;
         };
-        if !meta.file_type().is_dir() {
-            warn!(path = %dir.display(), "refusing to load sessions from non-directory path");
+        if !is_owner_only_dir(&dir_meta) {
+            warn!(path = %dir.display(), mode = format_args!("{:o}", dir_meta.permissions().mode() & 0o777), "refusing to load sessions from non-private directory");
+            return;
+        }
+        let Ok(path_meta) = fs::symlink_metadata(&dir) else {
+            return;
+        };
+        if path_meta.dev() != dir_meta.dev() || path_meta.ino() != dir_meta.ino() {
+            warn!(path = %dir.display(), "session store directory changed during reload");
             return;
         }
         let Ok(entries) = fs::read_dir(&dir) else {
             return;
         };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
+        let file_names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        cleanup_stale_tmp_files(&dir_fd, &file_names);
+        for file_name in file_names {
             let Some(stem) = file_name.strip_suffix(".json") else {
                 continue;
             };
             if !is_valid_generated_session_id(stem) {
                 continue;
             }
-            let Some(mut session) = parse_session_file(&path, stem) else {
+            let Some(mut session) = parse_session_file(&dir_fd, &file_name, stem) else {
                 continue;
             };
             if is_expired(session.last_used_epoch_secs, now_secs) {
-                let _ = delete_session_file(&dir, stem);
+                let _ = delete_session_file_in_dir(&dir_fd, &file_name);
                 continue;
             }
             let empty_live = HashSet::new();
@@ -523,15 +695,36 @@ impl SessionStore {
                 namespace: session.namespace.clone(),
                 session_id: id.clone(),
             };
-            self.used_ids.insert(id.clone());
+            self.id_to_key.insert(id.clone(), key.clone());
             self.sessions.insert(key, session);
             if !pruned.is_empty() {
                 self.mark_dirty(&id, Instant::now());
             }
         }
+        self.enforce_reload_limits(&dir_fd);
+    }
+
+    fn enforce_reload_limits(&mut self, dir_fd: &File) {
         let empty_active = HashSet::new();
-        for evicted in self.evict_sessions_over_limit(MAX_SESSIONS, &empty_active) {
-            let _ = delete_session_file(&dir, &evicted.session_id);
+        let namespaces: Vec<SessionNamespace> = self
+            .sessions
+            .keys()
+            .map(|k| k.namespace.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for ns in namespaces {
+            let limit = ns.max_sessions();
+            for evicted in self.evict_inactive_over_limit(Some(&ns), limit, &empty_active) {
+                if let Ok(name) = session_file_name(&evicted.session_id) {
+                    let _ = delete_session_file_in_dir(dir_fd, &name);
+                }
+            }
+        }
+        for evicted in self.evict_inactive_over_limit(None, MAX_SESSIONS, &empty_active) {
+            if let Ok(name) = session_file_name(&evicted.session_id) {
+                let _ = delete_session_file_in_dir(dir_fd, &name);
+            }
         }
     }
 
@@ -549,9 +742,7 @@ impl SessionStore {
             .map(|(key, _)| key.clone())
             .collect();
         for key in &expired {
-            self.sessions.remove(key);
-            self.used_ids.remove(&key.session_id);
-            self.dirty_ids.remove(&key.session_id);
+            self.remove_session_record(key);
             if let Some(dir) = self.dir.as_deref()
                 && let Err(err) = delete_session_file(dir, &key.session_id)
             {
@@ -561,34 +752,49 @@ impl SessionStore {
         expired
     }
 
-    fn oldest_session_key(&self, active_keys: &HashSet<SessionKey>) -> Option<SessionKey> {
-        let inactive = self
-            .sessions
-            .iter()
-            .filter(|(key, _)| !active_keys.contains(*key))
-            .min_by_key(|(key, s)| (s.last_used_epoch_secs, key.session_id.as_str()))
-            .map(|(key, _)| key.clone());
-        inactive.or_else(|| {
-            self.sessions
-                .iter()
-                .min_by_key(|(key, s)| (s.last_used_epoch_secs, key.session_id.as_str()))
-                .map(|(key, _)| key.clone())
-        })
+    fn remove_session_record(&mut self, key: &SessionKey) -> Option<PersistedSession> {
+        let removed = self.sessions.remove(key)?;
+        self.id_to_key.remove(&key.session_id);
+        self.dirty_ids.remove(&key.session_id);
+        if self.dirty_ids.is_empty() {
+            self.debounce_deadline = None;
+        }
+        Some(removed)
     }
 
-    fn evict_sessions_over_limit(
+    fn oldest_inactive_session_key(
+        &self,
+        namespace: Option<&SessionNamespace>,
+        active_keys: &HashSet<SessionKey>,
+    ) -> Option<SessionKey> {
+        self.sessions
+            .iter()
+            .filter(|(key, _)| {
+                namespace.is_none_or(|ns| &key.namespace == ns) && !active_keys.contains(*key)
+            })
+            .min_by_key(|(key, s)| (s.last_used_epoch_secs, key.session_id.as_str()))
+            .map(|(key, _)| key.clone())
+    }
+
+    fn count_matching(&self, namespace: Option<&SessionNamespace>) -> usize {
+        match namespace {
+            Some(ns) => self.namespace_session_count(ns),
+            None => self.sessions.len(),
+        }
+    }
+
+    fn evict_inactive_over_limit(
         &mut self,
+        namespace: Option<&SessionNamespace>,
         limit: usize,
         active_keys: &HashSet<SessionKey>,
     ) -> Vec<SessionKey> {
         let mut evicted = Vec::new();
-        while self.sessions.len() > limit {
-            let Some(victim) = self.oldest_session_key(active_keys) else {
+        while self.count_matching(namespace) > limit {
+            let Some(victim) = self.oldest_inactive_session_key(namespace, active_keys) else {
                 break;
             };
-            self.sessions.remove(&victim);
-            self.used_ids.remove(&victim.session_id);
-            self.dirty_ids.remove(&victim.session_id);
+            self.remove_session_record(&victim);
             if let Some(dir) = self.dir.as_deref()
                 && let Err(err) = delete_session_file(dir, &victim.session_id)
             {
@@ -602,7 +808,7 @@ impl SessionStore {
     fn generate_unique_session_id(&self) -> io::Result<String> {
         for _ in 0..8 {
             let candidate = encode_hex_128(read_urandom_128()?);
-            if !self.used_ids.contains(&candidate) {
+            if !self.id_to_key.contains_key(&candidate) {
                 return Ok(candidate);
             }
         }
@@ -619,15 +825,50 @@ impl SessionStore {
         now_secs: u64,
         now_instant: Instant,
     ) -> io::Result<(SessionKey, Vec<SessionKey>)> {
-        let mut evicted = self.prune_expired(now_secs, active_keys);
-        evicted.extend(self.evict_sessions_over_limit(MAX_SESSIONS.saturating_sub(1), active_keys));
+        if !namespace.is_valid_encoded() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid encoded session namespace",
+            ));
+        }
         let session_id = self.generate_unique_session_id()?;
-        let namespace = namespace.sanitized();
+        let ns_limit = namespace.max_sessions();
+        let mut evicted = self.prune_expired(now_secs, active_keys);
+        if self.namespace_session_count(&namespace) >= ns_limit
+            && self
+                .oldest_inactive_session_key(Some(&namespace), active_keys)
+                .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::QuotaExceeded,
+                "namespace active session quota reached",
+            ));
+        }
+        if self.sessions.len() >= MAX_SESSIONS
+            && self
+                .oldest_inactive_session_key(None, active_keys)
+                .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::QuotaExceeded,
+                "global active session quota reached",
+            ));
+        }
+        evicted.extend(self.evict_inactive_over_limit(
+            Some(&namespace),
+            ns_limit.saturating_sub(1),
+            active_keys,
+        ));
+        evicted.extend(self.evict_inactive_over_limit(
+            None,
+            MAX_SESSIONS.saturating_sub(1),
+            active_keys,
+        ));
         let key = SessionKey {
             namespace: namespace.clone(),
             session_id: session_id.clone(),
         };
-        self.used_ids.insert(session_id.clone());
+        self.id_to_key.insert(session_id.clone(), key.clone());
         self.sessions.insert(
             key.clone(),
             PersistedSession {
@@ -673,7 +914,7 @@ impl SessionStore {
                 MAX_TOPLEVELS_PER_SESSION.saturating_sub(1),
             )
         };
-        session.toplevels.insert(name, entry);
+        session.toplevels.insert(name, entry.normalized_fields());
         session.last_used_epoch_secs = now_secs;
         let id = session.session_id.clone();
         self.mark_dirty(&id, now_instant);
@@ -691,14 +932,14 @@ impl SessionStore {
         let Some(session) = self.sessions.get_mut(key) else {
             return false;
         };
+        let mut updated = next.normalized_fields();
         let changed = match session.toplevels.get(name) {
-            Some(prev) => !prev.same_window_state(&next),
+            Some(prev) => !prev.same_window_state(&updated),
             None => true,
         };
         if !changed {
             return false;
         }
-        let mut updated = next.sanitized();
         updated.last_used_epoch_secs = now_secs;
         session.toplevels.insert(name.to_owned(), updated);
         session.last_used_epoch_secs = now_secs;
@@ -751,13 +992,8 @@ impl SessionStore {
     }
 
     pub fn remove_session_immediately(&mut self, key: &SessionKey) -> bool {
-        let Some(_removed) = self.sessions.remove(key) else {
+        if self.remove_session_record(key).is_none() {
             return false;
-        };
-        self.used_ids.remove(&key.session_id);
-        self.dirty_ids.remove(&key.session_id);
-        if self.dirty_ids.is_empty() {
-            self.debounce_deadline = None;
         }
         if let Some(dir) = self.dir.as_deref()
             && let Err(err) = delete_session_file(dir, &key.session_id)
@@ -773,19 +1009,37 @@ impl SessionStore {
             .get_or_insert(now_instant + SESSION_DEBOUNCE_DELAY);
     }
 
+    fn session_by_id(&self, session_id: &str) -> Option<&PersistedSession> {
+        let key = self.id_to_key.get(session_id)?;
+        self.sessions.get(key)
+    }
+
     fn flush_single(&mut self, session_id: &str) {
-        self.dirty_ids.remove(session_id);
-        if self.dirty_ids.is_empty() {
-            self.debounce_deadline = None;
-        }
         let Some(dir) = self.dir.as_deref() else {
+            self.dirty_ids.remove(session_id);
+            if self.dirty_ids.is_empty() {
+                self.debounce_deadline = None;
+            }
             return;
         };
-        let Some(session) = self.sessions.values().find(|s| s.session_id == session_id) else {
+        let Some(session) = self.session_by_id(session_id) else {
+            self.dirty_ids.remove(session_id);
+            if self.dirty_ids.is_empty() {
+                self.debounce_deadline = None;
+            }
             return;
         };
-        if let Err(err) = write_session_file_atomic(dir, session) {
-            warn!(error = %err, session_id, "failed to persist session file");
+        match write_session_file_atomic(dir, session) {
+            Ok(()) => {
+                self.dirty_ids.remove(session_id);
+                if self.dirty_ids.is_empty() {
+                    self.debounce_deadline = None;
+                }
+            }
+            Err(err) => {
+                self.mark_dirty(session_id, Instant::now());
+                warn!(error = %err, session_id, "failed to persist session file; keeping dirty for retry");
+            }
         }
     }
 
@@ -800,26 +1054,33 @@ impl SessionStore {
     }
 
     pub fn flush_all(&mut self) -> usize {
-        self.debounce_deadline = None;
         if self.dirty_ids.is_empty() {
+            self.debounce_deadline = None;
             return 0;
         }
-        let ids: Vec<String> = self.dirty_ids.drain().collect();
         let Some(dir) = self.dir.as_deref() else {
+            self.dirty_ids.clear();
+            self.debounce_deadline = None;
             return 0;
         };
+        let ids: Vec<String> = self.dirty_ids.iter().cloned().collect();
         let mut written = 0;
+        let mut remaining = HashSet::new();
         for session_id in ids {
-            let Some(session) = self.sessions.values().find(|s| s.session_id == session_id) else {
+            let Some(session) = self.session_by_id(&session_id) else {
                 continue;
             };
             match write_session_file_atomic(dir, session) {
                 Ok(()) => written += 1,
                 Err(err) => {
-                    warn!(error = %err, session_id = %session_id, "failed to flush session file");
+                    warn!(error = %err, session_id = %session_id, "failed to flush session file; keeping dirty for retry");
+                    remaining.insert(session_id);
                 }
             }
         }
+        self.dirty_ids = remaining;
+        self.debounce_deadline =
+            (!self.dirty_ids.is_empty()).then(|| Instant::now() + SESSION_DEBOUNCE_DELAY);
         written
     }
 }

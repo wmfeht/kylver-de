@@ -1323,3 +1323,91 @@ fn restore_sends_maximized_and_fullscreen_on_first_initial_configure() {
         _ => unreachable!(),
     }
 }
+
+#[test]
+fn restore_toplevel_overrides_bundled_kylver_settings_rule_without_recording_rule_id() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let sessions_dir = tmp.path().join("sessions");
+    let rules_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../rules");
+
+    let (mut display, mut state) = test_state("kylver-sess-settings-rule", Size::new(1600, 900));
+    state.set_session_store_dir(sessions_dir);
+    state.reload_rules_from_dirs(vec![rules_dir], None);
+    let mut c = ClientHarness::connect(&mut display, &mut state, ClientState::default());
+    let qh = c.eq.handle();
+    let mgr = c.data.session_mgr.clone().expect("mgr");
+
+    let s1 = mgr.get_session(Reason::Launch, None, &qh, "s1".to_owned());
+    let (surf, xdg, top) = c.create_uncommitted_toplevel();
+    top.set_app_id("org.kylver.Settings".to_owned());
+    let _tl = s1.add_toplevel(&top, "settings".to_owned(), &qh, "settings".to_owned());
+    surf.commit();
+    c.pump(&mut display, &mut state);
+    let sid = c.data.created_ids[0].clone();
+    let win = newest_window(&state);
+    assert!(state.core.window(win).expect("default floating").floating);
+    state.dispatch(Action::ToggleFloating { id: win });
+    assert!(!state.core.window(win).expect("tiled").floating);
+    top.destroy();
+    xdg.destroy();
+    surf.destroy();
+    s1.destroy();
+    c.pump(&mut display, &mut state);
+
+    let s2 = mgr.get_session(Reason::Recover, Some(sid), &qh, "s2".to_owned());
+    let (surf2, _xdg2, top2) = c.create_uncommitted_toplevel();
+    top2.set_app_id("org.kylver.Settings".to_owned());
+    let _tl2 = s2.restore_toplevel(&top2, "settings".to_owned(), &qh, "settings2".to_owned());
+    surf2.commit();
+    c.pump(&mut display, &mut state);
+    let restored = newest_window(&state);
+    assert!(
+        !state
+            .core
+            .window(restored)
+            .expect("restored tiled")
+            .floating
+    );
+    assert_eq!(
+        state.window_placement_source(restored),
+        PlacementSource::SessionRestore
+    );
+    assert!(
+        !state.window_placement_rule_ids.contains_key(&restored),
+        "SessionRestore must not record overridden rule_id"
+    );
+}
+
+#[test]
+fn per_client_active_session_cap_and_surface_destroy_before_toplevel() {
+    let (mut display, mut state) = test_state("kylver-sess-cap-destroy", Size::new(1280, 720));
+    let mut c = ClientHarness::connect(&mut display, &mut state, ClientState::default());
+    let qh = c.eq.handle();
+    let mgr = c.data.session_mgr.clone().expect("mgr");
+
+    let mut handles = Vec::new();
+    for i in 0..(crate::session_management::MAX_ACTIVE_SESSIONS_PER_CLIENT + 4) {
+        handles.push(mgr.get_session(Reason::Launch, None, &qh, format!("s-{i}")));
+    }
+    c.pump(&mut display, &mut state);
+    assert_eq!(
+        state.session_management.active_session_count(),
+        crate::session_management::MAX_ACTIVE_SESSIONS_PER_CLIENT
+    );
+    assert_eq!(
+        c.data.created_ids.len(),
+        crate::session_management::MAX_ACTIVE_SESSIONS_PER_CLIENT
+    );
+    assert_eq!(c.data.replaced_sessions, 0);
+
+    // Destroying wl_surface before xdg_toplevel still detaches the session toplevel binding.
+    let (surf, _xdg, top) = c.create_uncommitted_toplevel();
+    let _tl = handles[0].add_toplevel(&top, "early-surf".to_owned(), &qh, "early".to_owned());
+    surf.commit();
+    c.pump(&mut display, &mut state);
+    assert_eq!(state.session_management.tracked_window_count(), 1);
+    surf.destroy();
+    c.pump(&mut display, &mut state);
+    assert_eq!(state.session_management.tracked_window_count(), 0);
+    drop(top);
+}

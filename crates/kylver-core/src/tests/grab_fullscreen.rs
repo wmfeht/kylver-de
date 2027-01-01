@@ -187,3 +187,42 @@ fn entering_fullscreen_mid_move_cancels_grab_and_preview() {
     );
     assert_fullscreen_pose(&state, w_float);
 }
+
+#[test]
+fn set_fullscreen_on_unfocused_output_preserves_focused_output_invariant() {
+    let mut state = CompositorState::new(Size::new(1920, 1080));
+    let out_a = state.focused_output();
+    let out2 = make_output(2, "DP-2", Rect::new(1920.0, 0.0, 1280.0, 720.0), 1);
+    let out_b = out2.id;
+    let _ = reduce(&mut state, Action::OutputAdded(out2));
+    let w_a = state.allocate_window_id();
+    let w_b = state.allocate_window_id();
+    let _ = reduce(&mut state, Action::WindowAdded { id: w_a });
+    let _ = reduce(&mut state, Action::WindowAdded { id: w_b });
+    let _ = reduce(
+        &mut state,
+        Action::MoveWindowToOutput {
+            window: w_b,
+            output: out_b,
+        },
+    );
+    let _ = reduce(&mut state, Action::FocusOutput { id: out_a });
+    let _ = reduce(&mut state, Action::FocusWindow { id: w_a });
+    assert_eq!(state.focused_output(), out_a);
+    assert_eq!(state.focused_window(), Some(w_a));
+
+    let _ = reduce(
+        &mut state,
+        Action::SetFullscreen {
+            id: w_b,
+            fullscreen: true,
+        },
+    );
+    assert!(state.window(w_b).expect("w_b").fullscreen);
+    assert_eq!(state.focused_output(), out_a);
+    assert_eq!(
+        state.focused_window(),
+        Some(w_a),
+        "fullscreening a window on unfocused output B must not split focused_output and focused"
+    );
+}

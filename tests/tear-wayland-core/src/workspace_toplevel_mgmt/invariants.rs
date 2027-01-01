@@ -659,5 +659,22 @@ pub fn check_invariants(app: &mut WorkspaceToplevelMgmtApp) -> Result<(), Failur
         ));
     }
 
+    if !app.state.core.is_locked()
+        && !app.state.core.is_overview_active()
+        && !app.independent_output_ids().is_empty()
+        && let Some(focused_wid) = app.state.core.focused_window()
+    {
+        let focused_out = app.state.core.focused_output();
+        if app.state.core.output_for_window(focused_wid) != Some(focused_out) {
+            return Err(Failure::assert(
+                "focused-window-output-mismatch",
+                format!(
+                    "focused_window {focused_wid:?} is on {:?} while focused_output is {focused_out:?}",
+                    app.state.core.output_for_window(focused_wid)
+                ),
+            ));
+        }
+    }
+
     Ok(())
 }

@@ -16,7 +16,8 @@ use smithay::reexports::wayland_server::{Client, Display};
 use tear_host::Failure;
 use wayland_client::backend::protocol::ProtocolError;
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::security_context::v1::client::wp_security_context_manager_v1::WpSecurityContextManagerV1;
@@ -27,6 +28,9 @@ use wayland_protocols::xdg::shell::client::{
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, XdgToplevel},
     xdg_wm_base::XdgWmBase,
+};
+use wayland_protocols::xdg::toplevel_drag::v1::client::{
+    xdg_toplevel_drag_manager_v1::XdgToplevelDragManagerV1, xdg_toplevel_drag_v1::XdgToplevelDragV1,
 };
 use wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1;
 
@@ -80,6 +84,11 @@ pub struct SessionClientData {
     pub wm_dialog: Option<XdgWmDialogV1>,
     pub tag_mgr: Option<XdgToplevelTagManagerV1>,
     pub sec_ctx_mgr: Option<WpSecurityContextManagerV1>,
+    pub seat: Option<wl_seat::WlSeat>,
+    pub pointer: Option<wl_pointer::WlPointer>,
+    pub ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
+    pub drag_mgr: Option<XdgToplevelDragManagerV1>,
+    pub last_press_serial: Option<u32>,
     pub session_mgr_global: Option<(u32, u32)>,
     pub session_mgr: Option<XdgSessionManagerV1>,
     pub events: Vec<WireEvent>,
@@ -135,12 +144,47 @@ fn on_registry(
             "wp_security_context_manager_v1" => {
                 state.sec_ctx_mgr = Some(reg.bind(name, version.min(1), qh, ()));
             }
+            "wl_seat" => {
+                state.seat = Some(reg.bind(name, version.min(5), qh, ()));
+            }
+            "wl_data_device_manager" => {
+                state.ddm = Some(reg.bind(name, version.min(3), qh, ()));
+            }
+            "xdg_toplevel_drag_manager_v1" => {
+                state.drag_mgr = Some(reg.bind(name, version.min(1), qh, ()));
+            }
             "xdg_session_manager_v1" => {
                 state.session_mgr_global = Some((name, version));
                 state.session_mgr = Some(reg.bind(name, version.min(1), qh, ()));
             }
             _ => {}
         }
+    }
+}
+
+fn on_seat(
+    state: &mut SessionClientData,
+    event: wl_seat::Event,
+    seat: &wl_seat::WlSeat,
+    qh: &QueueHandle<SessionClientData>,
+) {
+    if let wl_seat::Event::Capabilities { capabilities } = event
+        && let WEnum::Value(caps) = capabilities
+        && caps.contains(wl_seat::Capability::Pointer)
+        && state.pointer.is_none()
+    {
+        state.pointer = Some(seat.get_pointer(qh, ()));
+    }
+}
+
+fn on_pointer(state: &mut SessionClientData, event: wl_pointer::Event) {
+    if let wl_pointer::Event::Button {
+        serial,
+        state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+        ..
+    } = event
+    {
+        state.last_press_serial = Some(serial);
     }
 }
 
@@ -167,11 +211,7 @@ fn on_xdg_surface(state: &mut SessionClientData, event: xdg_surface::Event, prox
     }
 }
 
-fn on_xdg_toplevel(
-    state: &mut SessionClientData,
-    event: xdg_toplevel::Event,
-    proxy: &XdgToplevel,
-) {
+fn on_xdg_toplevel(state: &mut SessionClientData, event: xdg_toplevel::Event, proxy: &XdgToplevel) {
     if let xdg_toplevel::Event::Configure {
         width,
         height,
@@ -251,6 +291,8 @@ impl wayland_client::Dispatch<XdgToplevelSessionV1, u64> for SessionClientData {
 }
 
 crate::wl_dispatch!(SessionClientData, wl_registry::WlRegistry, () => on_registry(proxy, queue));
+crate::wl_dispatch!(SessionClientData, wl_seat::WlSeat, () => on_seat(proxy, queue));
+crate::wl_dispatch!(SessionClientData, wl_pointer::WlPointer, () => on_pointer);
 crate::wl_dispatch!(SessionClientData, XdgWmBase, () => pong_wm_base(proxy));
 crate::wl_dispatch!(SessionClientData, XdgSurface, () => on_xdg_surface(proxy));
 crate::wl_dispatch!(SessionClientData, XdgToplevel, () => on_xdg_toplevel(proxy));
@@ -260,9 +302,15 @@ delegate_noop!(SessionClientData: ignore wl_shm::WlShm);
 delegate_noop!(SessionClientData: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(SessionClientData: ignore wl_buffer::WlBuffer);
 delegate_noop!(SessionClientData: ignore wl_surface::WlSurface);
+delegate_noop!(SessionClientData: ignore wl_data_device_manager::WlDataDeviceManager);
+delegate_noop!(SessionClientData: ignore wl_data_device::WlDataDevice);
+delegate_noop!(SessionClientData: ignore wl_data_source::WlDataSource);
+delegate_noop!(SessionClientData: ignore wl_data_offer::WlDataOffer);
 delegate_noop!(SessionClientData: ignore XdgWmDialogV1);
 delegate_noop!(SessionClientData: ignore XdgDialogV1);
 delegate_noop!(SessionClientData: ignore XdgToplevelTagManagerV1);
+delegate_noop!(SessionClientData: ignore XdgToplevelDragManagerV1);
+delegate_noop!(SessionClientData: ignore XdgToplevelDragV1);
 delegate_noop!(SessionClientData: ignore WpSecurityContextManagerV1);
 delegate_noop!(
     SessionClientData: ignore
@@ -488,7 +536,12 @@ impl ConnectedSessionClient {
         })
     }
 
-    pub fn attach_and_commit(&mut self, handle: &mut ToplevelHandle, width: i32, height: i32) -> Result<(), Failure> {
+    pub fn attach_and_commit(
+        &mut self,
+        handle: &mut ToplevelHandle,
+        width: i32,
+        height: i32,
+    ) -> Result<(), Failure> {
         let shm = self
             .data
             .shm

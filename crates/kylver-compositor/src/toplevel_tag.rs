@@ -105,9 +105,26 @@ impl ToplevelTagState {
     }
 }
 
+const fn is_disallowed_metadata_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn sanitize_bounded_text(raw: &str, max_bytes: usize) -> Option<String> {
+    if raw.is_empty() || raw.len() > max_bytes || raw.chars().any(is_disallowed_metadata_char) {
+        return None;
+    }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > max_bytes || trimmed.chars().any(char::is_control) {
+    if trimmed.is_empty() {
         return None;
     }
     Some(trimmed.to_owned())

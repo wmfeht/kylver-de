@@ -228,6 +228,11 @@ impl KylverState {
             .unwrap_or_default()
     }
 
+    #[must_use]
+    pub fn window_placement_rule_id(&self, id: WindowId) -> Option<&str> {
+        self.window_placement_rule_ids.get(&id).map(String::as_str)
+    }
+
     pub fn record_window_placement(
         &mut self,
         id: WindowId,
@@ -248,6 +253,7 @@ impl KylverState {
     pub(crate) fn clear_window_placement(&mut self, id: WindowId) {
         self.window_placement_sources.remove(&id);
         self.window_placement_rule_ids.remove(&id);
+        self.window_placement_centered.remove(&id);
     }
 
     #[must_use]
@@ -258,9 +264,16 @@ impl KylverState {
         session_restore: Option<InitialPlacement>,
     ) -> (InitialPlacement, PlacementSource, Option<String>) {
         let matched = resolve_placement(self.rules_store.rules(), input);
-        let rule_id = matched.map(|(rule, _)| rule.id().to_owned());
         let (placement, source) =
             resolve_initial_placement_with_source(signals, matched, session_restore);
+        let rule_id = match source {
+            PlacementSource::Rule | PlacementSource::TagRule => {
+                matched.map(|(rule, _)| placement_rule_key(rule))
+            }
+            PlacementSource::Default
+            | PlacementSource::UserOverride
+            | PlacementSource::SessionRestore => None,
+        };
         (placement, source, rule_id)
     }
 
@@ -414,11 +427,12 @@ impl KylverState {
             .get(&id)
             .map(raw_managed_window_size_hints)
             .unwrap_or(WindowSizeHints::UNCONSTRAINED);
-        let effective_committed = if prefer_rule_size && initial_size.is_some() {
-            Size::default()
-        } else {
-            committed_size
-        };
+        let effective_committed =
+            if prefer_rule_size && (initial_size.is_some() || existing_floating_rect.is_some()) {
+                Size::default()
+            } else {
+                committed_size
+            };
         let desired = compute_dialog_desired_size(
             anchor_rect,
             &DialogSizeSpec {
@@ -430,6 +444,7 @@ impl KylverState {
             },
         );
         let rect = compute_placed_floating_rect(usable, anchor_rect, desired, should_center);
+        self.window_placement_centered.insert(id, centered);
         self.dispatch_rule_action(Action::SetFloatingRect { id, rect });
     }
 
@@ -477,7 +492,16 @@ impl KylverState {
         let Some(win) = self.core.window(id) else {
             return false;
         };
-        if win.fullscreen || win.maximized || win.stashed || self.modal_windows.contains(&id) {
+        let is_pending = self.pending_toplevel_placement.contains_key(&id);
+        let allow_pending_client_max = is_pending && self.has_initial_maximize(id);
+        if self.core.is_locked()
+            || self.core.is_overview_active()
+            || self.core.grabbed_window() == Some(id)
+            || win.fullscreen
+            || (win.maximized && !allow_pending_client_max)
+            || win.stashed
+            || self.modal_windows.contains(&id)
+        {
             return false;
         }
         if !self.window_placement_source(id).allows_rule_reevaluation() {
@@ -487,13 +511,14 @@ impl KylverState {
         let committed_size = win.committed_size;
         let existing_floating_rect = win.floating.then_some(win.floating_rect).flatten();
         let win_key = win.workspace_key();
-        let is_pending = self.pending_toplevel_placement.contains_key(&id);
         let prev_rule_id = self.window_placement_rule_ids.get(&id).cloned();
+        let prev_centered = self.window_placement_centered.get(&id).copied();
         let (placement, next_source, next_rule_id) = self.resolve_window_placement_with_source(id);
         let rule_changed = prev_rule_id != next_rule_id;
         self.record_window_placement(id, next_source, next_rule_id);
         let changed = match placement {
             InitialPlacement::Tiled => {
+                self.window_placement_centered.remove(&id);
                 if was_tiled {
                     false
                 } else {
@@ -501,7 +526,12 @@ impl KylverState {
                     true
                 }
             }
-            InitialPlacement::Float { initial_size, .. } => {
+            InitialPlacement::Float {
+                centered,
+                initial_size,
+                ..
+            } => {
+                let centered_changed = prev_centered != Some(centered);
                 if was_tiled {
                     self.dispatch_rule_action(Action::ToggleFloating { id });
                     self.apply_float_placement_rect(
@@ -513,7 +543,9 @@ impl KylverState {
                         true,
                     );
                     true
-                } else if is_pending || (rule_changed && initial_size.is_some()) {
+                } else if is_pending
+                    || (rule_changed && (initial_size.is_some() || centered_changed))
+                {
                     self.apply_float_placement_rect(
                         id,
                         win_key,
@@ -533,4 +565,17 @@ impl KylverState {
         }
         changed
     }
+}
+
+fn placement_rule_key(rule: &kylver_tokens::rules::WindowRule) -> String {
+    let layer = match rule.layer {
+        kylver_tokens::rules::RuleSourceLayer::System => "system",
+        kylver_tokens::rules::RuleSourceLayer::User => "user",
+    };
+    let identity = if rule.path.as_os_str().is_empty() {
+        rule.filename.as_str()
+    } else {
+        rule.path.to_str().unwrap_or(rule.filename.as_str())
+    };
+    format!("{layer}:{identity}")
 }

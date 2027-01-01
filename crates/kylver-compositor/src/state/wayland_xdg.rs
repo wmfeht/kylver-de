@@ -144,7 +144,7 @@ impl KylverState {
         }
     }
 
-    fn has_initial_maximize(&self, id: WindowId) -> bool {
+    pub(super) fn has_initial_maximize(&self, id: WindowId) -> bool {
         self.pending_toplevel_placement
             .get(&id)
             .is_some_and(|placement| placement.client_maximize)

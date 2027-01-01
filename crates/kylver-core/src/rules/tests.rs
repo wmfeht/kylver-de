@@ -1055,3 +1055,38 @@ fn session_restore_precedes_tag_rules_and_defaults_and_blocks_reeval() {
     assert!(PlacementSource::TagRule < PlacementSource::UserOverride);
     assert!(PlacementSource::UserOverride < PlacementSource::SessionRestore);
 }
+
+#[test]
+fn empty_placement_section_does_not_shadow_matching_rule() {
+    let input = WindowRuleInput {
+        app_id: "org.kylver.Settings",
+        title: "Kylver Settings",
+        tag: "settings",
+        ..WindowRuleInput::default()
+    };
+    let settings_default = with_placement(
+        make_rule(
+            "kylver-settings.toml",
+            -100,
+            WindowRuleMatch {
+                app_id: Some(MatchPattern::Exact("org.kylver.Settings".into())),
+                ..WindowRuleMatch::default()
+            },
+        ),
+        true,
+        true,
+    );
+    let mut empty_placement = make_rule(
+        "empty-placement.toml",
+        100,
+        WindowRuleMatch {
+            tag: Some(MatchPattern::Exact("settings".into())),
+            ..WindowRuleMatch::default()
+        },
+    );
+    empty_placement.config.placement = Some(PlacementRuleSection::default());
+
+    let rules = vec![settings_default, empty_placement];
+    let (winner, _) = resolve_placement(&rules, input).expect("settings default still wins");
+    assert_eq!(winner.filename, "kylver-settings.toml");
+}

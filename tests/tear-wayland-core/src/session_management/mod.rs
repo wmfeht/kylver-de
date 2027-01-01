@@ -197,10 +197,17 @@ pub enum SessionProbeKind {
     SandboxIsolationAndReplacementRaces,
     StoragePermissionsAtomicEvictionTtl,
     UnmapRemapAndReplaceEdgeCases,
+    InjectiveEscapingPast256AndSingleEscape,
+    QuotasAndNoActiveEviction,
+    ReloadSecurityAndStaleTmpCleanup,
+    WriteFailureDirtyRetry,
+    PreCommitDragDiscardsSessionRestore,
+    MissingClientStateIsolation,
+    SurfaceDestroyedBeforeToplevelCleanup,
 }
 
 impl SessionProbeKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 18] = [
         Self::GlobalVisibilityAndManagerDestroy,
         Self::SessionLifecycleAndOwnerReplacement,
         Self::AllManagerErrors,
@@ -212,6 +219,13 @@ impl SessionProbeKind {
         Self::SandboxIsolationAndReplacementRaces,
         Self::StoragePermissionsAtomicEvictionTtl,
         Self::UnmapRemapAndReplaceEdgeCases,
+        Self::InjectiveEscapingPast256AndSingleEscape,
+        Self::QuotasAndNoActiveEviction,
+        Self::ReloadSecurityAndStaleTmpCleanup,
+        Self::WriteFailureDirtyRetry,
+        Self::PreCommitDragDiscardsSessionRestore,
+        Self::MissingClientStateIsolation,
+        Self::SurfaceDestroyedBeforeToplevelCleanup,
     ];
 }
 
@@ -439,8 +453,8 @@ pub fn create_compositor(
 
 impl SessionManagementApp {
     fn open() -> Result<Self, Failure> {
-        let tmp = TempDir::new()
-            .map_err(|e| Failure::assert("tempdir", format!("TempDir::new: {e}")))?;
+        let tmp =
+            TempDir::new().map_err(|e| Failure::assert("tempdir", format!("TempDir::new: {e}")))?;
         let store_dir = tmp.path().join("sessions");
         let rules_dir = tmp.path().join("rules");
         fs::create_dir_all(&rules_dir)
@@ -491,7 +505,12 @@ impl SessionManagementApp {
         for (_, cli) in &mut extracted {
             refs.push(cli);
         }
-        let err = pump_many(&mut self.display, &mut self.state, &mut self.sec_host, &mut refs);
+        let err = pump_many(
+            &mut self.display,
+            &mut self.state,
+            &mut self.sec_host,
+            &mut refs,
+        );
         drop(refs);
         for (kind, cli) in extracted {
             self.clients.insert(kind, cli);
@@ -510,9 +529,9 @@ impl SessionManagementApp {
             .values()
             .filter(|w| {
                 w.win_id.is_some()
-                    && w.binding
-                        .as_ref()
-                        .is_some_and(|b| self.sessions.get(&b.session_slot).is_some_and(|s| s.alive))
+                    && w.binding.as_ref().is_some_and(|b| {
+                        self.sessions.get(&b.session_slot).is_some_and(|s| s.alive)
+                    })
             })
             .count()
     }
@@ -528,9 +547,7 @@ impl SessionManagementApp {
         if !list.contains(&session_id) {
             list.push(session_id.clone());
         }
-        self.saved_sessions
-            .entry((ns, session_id))
-            .or_default();
+        self.saved_sessions.entry((ns, session_id)).or_default();
         Ok(())
     }
 
@@ -679,9 +696,7 @@ impl Test for SessionManagementTest {
                         (
                             ws,
                             e.committed,
-                            e.binding
-                                .as_ref()
-                                .map(|b| (b.session_slot, b.name.clone())),
+                            e.binding.as_ref().map(|b| (b.session_slot, b.name.clone())),
                             e.binding.as_ref().is_some_and(|b| b.handle.is_some()),
                         )
                     })
@@ -811,8 +826,7 @@ impl Test for SessionManagementTest {
                                     .is_some_and(|set| set.contains(target));
                             let taken_live = target != current_name
                                 && windows.iter().any(|(_, _, bi, _)| {
-                                    bi.as_ref()
-                                        .is_some_and(|(s, n)| *s == *bs && n == target)
+                                    bi.as_ref().is_some_and(|(s, n)| *s == *bs && n == target)
                                 });
                             if !taken_saved && !taken_live {
                                 out.push(
@@ -842,8 +856,7 @@ impl Test for SessionManagementTest {
                             if live_taken {
                                 continue;
                             }
-                            let already_saved =
-                                saved_set.is_some_and(|set| set.contains(target));
+                            let already_saved = saved_set.is_some_and(|set| set.contains(target));
                             if !already_saved {
                                 out.push(
                                     Choice::exact(SessionAction::BindToplevel {

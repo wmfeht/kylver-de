@@ -447,6 +447,22 @@ impl KylverState {
         let pre = self.capture_pre_add_workspace_snapshot();
         let initial_key = WorkspaceKey::new(self.core.focused_output(), pre.initial_workspace);
         let restored_session = self.take_pending_session_restore(&wl_id);
+        let probe_managed = ManagedWindow::Wayland(surface);
+        let drag_placement = self.toplevel_drag_initial_placement(
+            &wl_id,
+            &probe_managed,
+            initial_key,
+            raw_hints,
+            false,
+        );
+        let ManagedWindow::Wayland(surface) = probe_managed else {
+            unreachable!("just wrapped Wayland surface");
+        };
+        let restored_session = if drag_placement.is_some() {
+            None
+        } else {
+            restored_session
+        };
         let (target_key, raw_parent) = if let Some(ref restored) = restored_session {
             let parent = surface
                 .parent()
@@ -488,8 +504,6 @@ impl KylverState {
                 session_override,
             );
         let managed = ManagedWindow::Wayland(surface);
-        let drag_placement =
-            self.toplevel_drag_initial_placement(&wl_id, &managed, target_key, raw_hints, false);
         let (target_key, should_focus, floating_rect) =
             if let Some((drag_key, drag_rect)) = drag_placement {
                 (drag_key, false, Some(drag_rect))
@@ -540,6 +554,12 @@ impl KylverState {
         self.surface_to_window.insert(wl_id.clone(), id);
         let _ = self.sync_window_toplevel_tag(id, &wl_surface);
         self.record_window_placement(id, placement_source, placement_rule_id);
+        if restored_session.is_none()
+            && drag_placement.is_none()
+            && let InitialPlacement::Float { centered, .. } = placement_decision
+        {
+            self.window_placement_centered.insert(id, centered);
+        }
         info!(
             ?id,
             floating = floating_rect.is_some(),
@@ -559,60 +579,72 @@ impl KylverState {
             self.suppress_initial_configure_for = Some(id);
             prev
         });
-        let placement_action = InitialWindowPlacement {
-            output: target_key.output,
-            workspace: target_key.index,
-            floating_rect,
-            app_id: app_id.clone(),
-            title: title.clone(),
-            size_hints,
-            modal_parent: is_modal.then_some(raw_parent).flatten(),
-            preserve_obstructing,
-            focus: should_focus,
-        };
-        self.dispatch(Action::WindowAddedWithPlacement {
-            id,
-            placement: placement_action,
-        });
+        let apply_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let placement_action = InitialWindowPlacement {
+                output: target_key.output,
+                workspace: target_key.index,
+                floating_rect,
+                app_id: app_id.clone(),
+                title: title.clone(),
+                size_hints,
+                modal_parent: is_modal.then_some(raw_parent).flatten(),
+                preserve_obstructing,
+                focus: should_focus,
+            };
+            self.dispatch(Action::WindowAddedWithPlacement {
+                id,
+                placement: placement_action,
+            });
 
-        let pending = if target_key == initial_key {
-            self.build_pending_placement(pre)
-        } else {
-            PendingToplevelPlacement {
-                initial_workspace: target_key.index,
-                client_maximize: false,
-                prev_focus: None,
-                exited_fullscreen: Vec::new(),
-                prev_last_fullscreen_focus: None,
-                exited_maximized: Vec::new(),
-                prev_last_maximized_focus: None,
+            let pending = if target_key == initial_key {
+                self.build_pending_placement(pre)
+            } else {
+                PendingToplevelPlacement {
+                    initial_workspace: target_key.index,
+                    client_maximize: false,
+                    prev_focus: None,
+                    exited_fullscreen: Vec::new(),
+                    prev_last_fullscreen_focus: None,
+                    exited_maximized: Vec::new(),
+                    prev_last_maximized_focus: None,
+                }
+            };
+            self.pending_toplevel_placement.insert(id, pending);
+            self.foreign_toplevels.register::<Self>(
+                &mut self.foreign_toplevel_list,
+                id,
+                title,
+                app_id,
+            );
+            self.sync_window_output_membership(id);
+            self.capture_wayland_window_pidfd(id);
+            self.thaw_frozen_unit_for_new_wayland_window(id);
+            self.finalize_registered_toplevel_modal_state(id, has_parent, is_modal, should_focus);
+            self.reconcile_existing_children_of_parent(&wl_id);
+
+            if let Some(restored) = restored_session {
+                self.apply_restored_session_state(id, &restored.state);
+                self.bind_session_window(&wl_id, id);
+                if let Some(prev) = prev_suppress_configure {
+                    self.suppress_initial_configure_for = prev;
+                }
+                let _ = self.core.prepare_placement_configure(id);
+                self.sync_window_configure_from_core(id);
+            } else {
+                self.apply_initial_wayland_state_requests(
+                    id,
+                    requested_maximized,
+                    requested_fullscreen,
+                );
+                self.bind_session_window(&wl_id, id);
+                self.record_session_state_for_window(id);
             }
-        };
-        self.pending_toplevel_placement.insert(id, pending);
-        self.foreign_toplevels
-            .register::<Self>(&mut self.foreign_toplevel_list, id, title, app_id);
-        self.sync_window_output_membership(id);
-        self.capture_wayland_window_pidfd(id);
-        self.thaw_frozen_unit_for_new_wayland_window(id);
-        self.finalize_registered_toplevel_modal_state(id, has_parent, is_modal, should_focus);
-        self.reconcile_existing_children_of_parent(&wl_id);
-
-        if let Some(restored) = restored_session {
-            self.apply_restored_session_state(id, &restored.state);
-            self.bind_session_window(&wl_id, id);
+        }));
+        if let Err(payload) = apply_result {
             if let Some(prev) = prev_suppress_configure {
                 self.suppress_initial_configure_for = prev;
             }
-            let _ = self.core.prepare_placement_configure(id);
-            self.sync_window_configure_from_core(id);
-        } else {
-            self.apply_initial_wayland_state_requests(
-                id,
-                requested_maximized,
-                requested_fullscreen,
-            );
-            self.bind_session_window(&wl_id, id);
-            self.record_session_state_for_window(id);
+            std::panic::resume_unwind(payload);
         }
         self.on_toplevel_drag_surface_registered(&wl_id, id);
         id

@@ -294,7 +294,7 @@ state_parts! {
         suppressed_keys, suppressed_pointer_buttons, suppressed_tablet_buttons,
         suppressed_tablet_tip, shortcuts_inhibit, hotkeys, xx_hotkey,
         modal_windows, headless_modal_parents, xdg_dialog_surfaces, pending_toplevel_placement, unmapped_wayland_toplevels,
-        window_placement_sources, window_placement_rule_ids, suppress_placement_override,
+        window_placement_sources, window_placement_rule_ids, window_placement_centered, suppress_placement_override,
         pending_compositor_resize_serial, suppress_compositor_resize_serial_for,
         suppress_initial_configure_for,
         pending_resize_anchors, focus_epoch, last_visual_bell, last_audible_bell, system_bell_count, system_bell_sound_count, pending_bell_event,
