@@ -281,14 +281,21 @@ impl SettingsState {
                 {
                     self.stabilize_audio_snapshot(&mut next);
                 }
-                if let AudioDiff::None | AudioDiff::VolumeOrMute =
-                    classify_audio_diff(&self.audio, &next)
-                {
-                    apply_live_audio_fields_in_place(&mut self.audio, &next);
-                    if on_audio {
-                        self.seed_audio_order_if_empty();
+                match classify_audio_diff(&self.audio, &next) {
+                    AudioDiff::None => {
+                        if on_audio {
+                            self.seed_audio_order_if_empty();
+                        }
+                        return (false, false);
                     }
-                    return (true, false);
+                    AudioDiff::VolumeOrMute => {
+                        apply_live_audio_fields_in_place(&mut self.audio, &next);
+                        if on_audio {
+                            self.seed_audio_order_if_empty();
+                        }
+                        return (true, false);
+                    }
+                    AudioDiff::Structural { .. } => {}
                 }
                 self.audio = next;
                 if on_audio && (streams_changed || self.audio_routing.order.is_empty_apps()) {

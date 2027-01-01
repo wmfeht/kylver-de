@@ -314,3 +314,46 @@ fn source_device_unplug_mid_drag_emits_feedback_and_external_move_updates_curren
         Some("audio-socket-out-61")
     );
 }
+
+#[test]
+fn source_device_unplug_transfers_focus_from_device_socket_without_resize() {
+    let (raw_host, mut state) = graph_state();
+    state.audio_select_view(crate::state::AudioViewMode::Graph);
+    let mut rt = rune::Runtime::new(
+        state,
+        |s: &SettingsState, cx: &mut rune::Cx<SettingsState>| crate::view(s, cx),
+        (1280.0, 900.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("audio-device-socket-41", true));
+    rt.frame(0.016);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.focused && el.key.as_deref() == Some("audio-device-socket-41"))
+    );
+
+    let meta_61 = resolve_device_drag_meta(&rt.state, 41, AudioStreamDirection::Playback)
+        .expect("discord on 41");
+    begin_socket_drag(&mut rt.state, [800.0, 100.0], &meta_61);
+    rt.state.audio_routing.drag.as_mut().expect("drag").dragging = true;
+    raw_host.mutate_audio_snapshot(|a| {
+        a.sinks.retain(|d| d.id != 41);
+        a.routing.device_meta.remove(&41);
+    });
+    rt.update(|s, _| s.refresh_audio());
+    rt.frame(0.016);
+    rt.frame(0.016);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.focused && el.key.as_deref() == Some("audio-socket-out-61")),
+        "expected focus on audio-socket-out-61, got {:?}",
+        rt.elements()
+            .iter()
+            .filter(|el| el.focused)
+            .map(|el| el.key.as_deref())
+            .collect::<Vec<_>>()
+    );
+}

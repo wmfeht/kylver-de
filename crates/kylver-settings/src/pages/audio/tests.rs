@@ -800,6 +800,14 @@ fn volume_only_poll_updates_in_place_without_reordering_or_reconciling_routing()
     );
     assert!(state.audio_routing.feedback.is_none());
     assert!(!state.poll_audio());
+
+    // Host order staying flipped relative to seeded UI order must remain a no-op poll.
+    state.audio.sinks.reverse();
+    assert!(!state.poll_audio());
+    assert_eq!(
+        state.audio.sinks.iter().map(|d| d.id).collect::<Vec<_>>(),
+        initial_sinks
+    );
 }
 
 #[test]
