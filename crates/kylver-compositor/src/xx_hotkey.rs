@@ -251,10 +251,21 @@ impl Dispatch<XxHotkeyManagerV1, ()> for KylverState {
                 state.xx_hotkey.manager_app_ids.insert(resource.id(), clean);
             }
             xx_hotkey_manager_v1::Request::CreateHotkey { id } => {
-                state
-                    .xx_hotkey
-                    .hotkeys
-                    .retain(|_, rec| rec.resource.is_alive());
+                let mut dead_engine_ids = Vec::new();
+                state.xx_hotkey.hotkeys.retain(|_, rec| {
+                    if rec.resource.is_alive() {
+                        true
+                    } else {
+                        if let Some(engine_id) = rec.engine_id {
+                            dead_engine_ids.push(engine_id);
+                        }
+                        false
+                    }
+                });
+                for engine_id in dead_engine_ids {
+                    state.xx_hotkey.by_engine_id.remove(&engine_id);
+                    let _ = state.hotkeys.unregister(engine_id);
+                }
                 let total = state.xx_hotkey.hotkeys.len();
                 let per_client = state.xx_hotkey.client_hotkey_count(&client.id());
                 if total >= MAX_XX_HOTKEYS_TOTAL || per_client >= MAX_XX_HOTKEYS_PER_CLIENT {

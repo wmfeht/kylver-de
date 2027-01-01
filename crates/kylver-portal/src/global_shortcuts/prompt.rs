@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: MIT
 
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -54,21 +59,31 @@ pub trait GlobalShortcutsPromptClient: Send + Sync {
         items: &'a [ShortcutApprovalItem],
         cancel_token: &'a RequestCancelToken,
     ) -> PromptFuture<'a, Result<Option<Vec<ShortcutApprovalDecision>>, ShortcutsPromptError>>;
+
+    fn clear_connection(&self) {}
 }
 
 #[derive(Debug, Clone)]
 pub struct DbusGlobalShortcutsPromptClient {
-    connection: Connection,
+    connection: Arc<Mutex<Option<Connection>>>,
 }
 
 impl DbusGlobalShortcutsPromptClient {
     #[must_use]
     pub fn new(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            connection: Arc::new(Mutex::new(Some(connection))),
+        }
     }
 
     async fn build_proxy(&self) -> Result<Proxy<'static>, ShortcutsPromptError> {
-        let builder = zbus::proxy::Builder::<Proxy<'static>>::new(&self.connection)
+        let conn = self
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or(ShortcutsPromptError::Unavailable)?;
+        let builder = zbus::proxy::Builder::<Proxy<'static>>::new(&conn)
             .destination(PORTAL_PICKER_BUS_NAME)?
             .path(PORTAL_PICKER_OBJECT_PATH)?
             .interface(PORTAL_PICKER_INTERFACE)?;
@@ -144,6 +159,13 @@ impl GlobalShortcutsPromptClient for DbusGlobalShortcutsPromptClient {
                 },
             }
         })
+    }
+
+    fn clear_connection(&self) {
+        *self
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 

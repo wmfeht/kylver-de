@@ -467,13 +467,26 @@ pub(super) async fn run(tmp: &IsolatedTempDir, bus: &PrivateDbusDaemon) {
     .expect("direct timeout")
     .expect("direct rpc");
     assert_eq!(code, PORTAL_RESPONSE_SUCCESS);
+    let bridge_calls = bridge_server.calls();
+    assert_eq!(bridge_calls.len(), 1);
+    assert_eq!(bridge_calls[0].app_id, "org.example.Browser");
     assert_eq!(
-        bridge_server.calls(),
-        vec![RecordedWallpaper {
-            app_id: "org.example.Browser".to_owned(),
-            path: wp_canon.clone(),
-            target: WallpaperTarget::Background.as_wire(),
-        }]
+        bridge_calls[0].target,
+        WallpaperTarget::Background.as_wire()
+    );
+    let pinned_path = Path::new(&bridge_calls[0].path);
+    assert_ne!(pinned_path, Path::new(&wp_canon));
+    assert_eq!(
+        fs::metadata(pinned_path)
+            .expect("pinned meta")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::read(pinned_path).expect("read pinned"),
+        fs::read(&wp_canon).expect("read orig")
     );
 
     let cancel_h = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/wp/cancel")

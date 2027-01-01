@@ -5,8 +5,7 @@ use std::collections::HashSet;
 pub const INPUT_CAPTURE_CAP_KEYBOARD: u32 = 1;
 pub const INPUT_CAPTURE_CAP_POINTER: u32 = 2;
 pub const INPUT_CAPTURE_CAP_TOUCHSCREEN: u32 = 4;
-pub const INPUT_CAPTURE_CAP_MASK: u32 =
-    INPUT_CAPTURE_CAP_KEYBOARD | INPUT_CAPTURE_CAP_POINTER | INPUT_CAPTURE_CAP_TOUCHSCREEN;
+pub const INPUT_CAPTURE_CAP_MASK: u32 = INPUT_CAPTURE_CAP_KEYBOARD | INPUT_CAPTURE_CAP_POINTER;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputOwner {
@@ -238,19 +237,20 @@ fn horizontal_crossing(
         delta.1 < 0.0 && prev.1 >= ey && end_y <= ey
     } else {
         // Clamped pointer stops at bottom - 1, so sub-pixel pushes past bottom - 1 must cross half-open edges.
-        delta.1 > 0.0
-            && ((prev.1 <= ey && end_y >= ey)
-                || (barrier.half_open && prev.1 >= ey - 1.0 && end_y > ey - 1.0))
+        delta.1 > 0.0 && ((prev.1 <= ey && end_y >= ey) || (barrier.half_open && end_y > ey - 1.0))
     };
     if !crossed {
         return None;
     }
-    let eff_y = if !top && barrier.half_open && prev.1 >= ey - 1.0 && end_y < ey {
-        ey - 1.0
+    let t = if !top && barrier.half_open && end_y < ey {
+        if prev.1 >= ey - 1.0 {
+            1.0
+        } else {
+            (((ey - 1.0) - prev.1) / delta.1).clamp(0.0, 1.0)
+        }
     } else {
-        ey
+        ((ey - prev.1) / delta.1).clamp(0.0, 1.0)
     };
-    let t = ((eff_y - prev.1) / delta.1).clamp(0.0, 1.0);
     let hit_x = prev.0 + delta.0 * t;
     let x_lo = f64::from(barrier.segment.x1.min(barrier.segment.x2));
     let x_hi = f64::from(barrier.segment.x1.max(barrier.segment.x2));
@@ -278,19 +278,20 @@ fn vertical_crossing(
     let crossed = if left {
         delta.0 < 0.0 && prev.0 >= ex && end_x <= ex
     } else {
-        delta.0 > 0.0
-            && ((prev.0 <= ex && end_x >= ex)
-                || (barrier.half_open && prev.0 >= ex - 1.0 && end_x > ex - 1.0))
+        delta.0 > 0.0 && ((prev.0 <= ex && end_x >= ex) || (barrier.half_open && end_x > ex - 1.0))
     };
     if !crossed {
         return None;
     }
-    let eff_x = if !left && barrier.half_open && prev.0 >= ex - 1.0 && end_x < ex {
-        ex - 1.0
+    let t = if !left && barrier.half_open && end_x < ex {
+        if prev.0 >= ex - 1.0 {
+            1.0
+        } else {
+            (((ex - 1.0) - prev.0) / delta.0).clamp(0.0, 1.0)
+        }
     } else {
-        ex
+        ((ex - prev.0) / delta.0).clamp(0.0, 1.0)
     };
-    let t = ((eff_x - prev.0) / delta.0).clamp(0.0, 1.0);
     let hit_y = prev.1 + delta.1 * t;
     let y_lo = f64::from(barrier.segment.y1.min(barrier.segment.y2));
     let y_hi = f64::from(barrier.segment.y1.max(barrier.segment.y2));
@@ -308,12 +309,12 @@ fn vertical_crossing(
 }
 
 #[must_use]
-pub fn check_barrier_crossing(
+pub(crate) fn check_barrier_crossing_with_t(
     prev: (f64, f64),
     dx: f64,
     dy: f64,
     barriers: &[ValidatedBarrier],
-) -> Option<BarrierCrossing> {
+) -> Option<(f64, BarrierCrossing)> {
     if !prev.0.is_finite() || !prev.1.is_finite() || !dx.is_finite() || !dy.is_finite() {
         return None;
     }
@@ -331,7 +332,17 @@ pub fn check_barrier_crossing(
             best = Some((t, crossing));
         }
     }
-    best.map(|(_, crossing)| crossing)
+    best
+}
+
+#[must_use]
+pub fn check_barrier_crossing(
+    prev: (f64, f64),
+    dx: f64,
+    dy: f64,
+    barriers: &[ValidatedBarrier],
+) -> Option<BarrierCrossing> {
+    check_barrier_crossing_with_t(prev, dx, dy, barriers).map(|(_, crossing)| crossing)
 }
 
 #[cfg(test)]
@@ -530,5 +541,17 @@ mod tests {
             check_barrier_crossing((500.0, 1079.0), 0.0, 0.5, &barriers).expect("bottom subpixel");
         assert_eq!(bottom_sub.barrier_id, 11);
         assert!(check_barrier_crossing((500.0, 1079.0), 5.0, 0.0, &barriers).is_none());
+
+        // Sub-pixel push at bottom edge (t=1.0) must lose to earlier orthogonal right-edge crossing (t=0.2).
+        let corner_right =
+            check_barrier_crossing((1919.0, 1079.0), 5.0, 0.5, &barriers).expect("corner right");
+        assert_eq!(corner_right.barrier_id, 13);
+
+        // Inward move entering clamped zone (1079, 1080) crosses bottom half-open barrier.
+        let enter_clamp =
+            check_barrier_crossing((500.0, 1070.0), 0.0, 9.5, &barriers).expect("enter clamp");
+        assert_eq!(enter_clamp.barrier_id, 11);
+
+        assert_eq!(INPUT_CAPTURE_CAP_MASK & INPUT_CAPTURE_CAP_TOUCHSCREEN, 0);
     }
 }

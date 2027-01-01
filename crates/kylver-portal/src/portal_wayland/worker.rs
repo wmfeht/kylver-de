@@ -566,10 +566,12 @@ impl Worker {
         }
         if state.manager_appeared {
             state.manager_appeared = false;
-            self.status
-                .set_bridge_manager(true, state.globals.bridge_manager_version);
-            if state.sync_all_desired(&self.desired, qh) {
-                let _ = flush_nonblocking(conn);
+            if state.globals.bridge_manager.is_some() {
+                self.status
+                    .set_bridge_manager(true, state.globals.bridge_manager_version);
+                if state.sync_all_desired(&self.desired, qh) {
+                    let _ = flush_nonblocking(conn);
+                }
             }
         }
         if state.virtual_input_appeared {
@@ -642,17 +644,26 @@ impl Worker {
     }
 
     fn sleep_with_wakeup(&mut self, dur: Duration) -> bool {
-        let ts = duration_to_timespec(dur);
-        let mut poll_fds = [PollFd::new(&self.wakeup_fd, PollFlags::IN)];
-        match poll(&mut poll_fds, Some(&ts)) {
-            Ok(_) => {
-                drain_eventfd(&self.wakeup_fd);
-                self.drain_commands_disconnected()
+        let deadline = Instant::now() + dur;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return true;
             }
-            Err(Errno::INTR) => true,
-            Err(err) => {
-                warn!(error = %err, "portal Wayland backoff poll() failed");
-                false
+            let ts = duration_to_timespec(remaining);
+            let mut poll_fds = [PollFd::new(&self.wakeup_fd, PollFlags::IN)];
+            match poll(&mut poll_fds, Some(&ts)) {
+                Ok(_) => {
+                    drain_eventfd(&self.wakeup_fd);
+                    if !self.drain_commands_disconnected() {
+                        return false;
+                    }
+                }
+                Err(Errno::INTR) => continue,
+                Err(err) => {
+                    warn!(error = %err, "portal Wayland backoff poll() failed");
+                    return false;
+                }
             }
         }
     }

@@ -17,6 +17,9 @@ pub const AVAILABLE_DEVICE_TYPES: u32 =
 
 const EVDEV_BTN_LEFT: u32 = 0x110;
 const EVDEV_KEY_LEFTSHIFT: u32 = 42;
+const EVDEV_KEY_RIGHTSHIFT: u32 = 54;
+const XK_SHIFT_L: u32 = 0xffe1;
+const XK_SHIFT_R: u32 = 0xffe2;
 const XKB_EVDEV_OFFSET: u32 = 8;
 const DEFAULT_DESKTOP_EXTENT: (u32, u32) = (1920, 1080);
 
@@ -181,9 +184,12 @@ pub struct RemoteInputTranslator {
     pressed_buttons: HashSet<u32>,
     pressed_keys: HashSet<u32>,
     auto_shifted_keysyms: HashSet<u32>,
-    explicit_shift_held: bool,
+    explicit_shift_left: bool,
+    explicit_shift_right: bool,
     shift_synthesized: bool,
     primary_touch: Option<u32>,
+    pointer_left_held: bool,
+    touch_left_held: bool,
 }
 
 impl RemoteInputTranslator {
@@ -204,9 +210,12 @@ impl RemoteInputTranslator {
             pressed_buttons: HashSet::new(),
             pressed_keys: HashSet::new(),
             auto_shifted_keysyms: HashSet::new(),
-            explicit_shift_held: false,
+            explicit_shift_left: false,
+            explicit_shift_right: false,
             shift_synthesized: false,
             primary_touch: None,
+            pointer_left_held: false,
+            touch_left_held: false,
         }
     }
 
@@ -322,10 +331,14 @@ impl RemoteInputTranslator {
                 pressed,
             } => {
                 if self.allows_keyboard() {
-                    if evdev_keycode == EVDEV_KEY_LEFTSHIFT {
-                        self.push_explicit_shift(&mut out, time_ms, pressed);
+                    if evdev_keycode == EVDEV_KEY_LEFTSHIFT || evdev_keycode == EVDEV_KEY_RIGHTSHIFT
+                    {
+                        self.push_explicit_shift(&mut out, time_ms, evdev_keycode, pressed);
                     } else {
                         self.push_key(&mut out, time_ms, evdev_keycode, pressed);
+                        if !pressed {
+                            self.clear_auto_shifted_for_keycode(&mut out, time_ms, evdev_keycode);
+                        }
                     }
                 }
             }
@@ -371,7 +384,7 @@ impl RemoteInputTranslator {
             | NormalizedInputEvent::TouchCancel { time_ms, slot } => {
                 if self.allows_touch() && self.primary_touch == Some(slot) {
                     self.primary_touch = None;
-                    self.push_button(&mut out, time_ms, EVDEV_BTN_LEFT, false);
+                    self.set_touch_left(&mut out, time_ms, false);
                 }
             }
         }
@@ -381,15 +394,19 @@ impl RemoteInputTranslator {
     pub fn release_all(&mut self, time_ms: u32) -> Vec<VirtualInputCommand> {
         let mut out = Vec::new();
         let mut had_pointer = false;
-        if self.primary_touch.take().is_some() {
-            self.pressed_buttons.remove(&EVDEV_BTN_LEFT);
-            out.push(VirtualInputCommand::PointerButton {
-                time_ms,
-                button: EVDEV_BTN_LEFT,
-                pressed: false,
-            });
-            had_pointer = true;
+        if self.primary_touch.take().is_some() || self.touch_left_held {
+            self.touch_left_held = false;
+            if !self.pointer_left_held {
+                self.pressed_buttons.remove(&EVDEV_BTN_LEFT);
+                out.push(VirtualInputCommand::PointerButton {
+                    time_ms,
+                    button: EVDEV_BTN_LEFT,
+                    pressed: false,
+                });
+                had_pointer = true;
+            }
         }
+        self.pointer_left_held = false;
         let buttons: Vec<u32> = self.pressed_buttons.drain().collect();
         for button in buttons {
             out.push(VirtualInputCommand::PointerButton {
@@ -411,7 +428,8 @@ impl RemoteInputTranslator {
             });
         }
         self.auto_shifted_keysyms.clear();
-        self.explicit_shift_held = false;
+        self.explicit_shift_left = false;
+        self.explicit_shift_right = false;
         self.shift_synthesized = false;
         out
     }
@@ -428,6 +446,25 @@ impl RemoteInputTranslator {
         (self.granted_devices & DEVICE_TYPE_TOUCHSCREEN) != 0
     }
 
+    fn set_touch_left(&mut self, out: &mut Vec<VirtualInputCommand>, time_ms: u32, pressed: bool) {
+        if self.touch_left_held == pressed {
+            return;
+        }
+        self.touch_left_held = pressed;
+        if !self.pointer_left_held {
+            if pressed {
+                self.pressed_buttons.insert(EVDEV_BTN_LEFT);
+            } else {
+                self.pressed_buttons.remove(&EVDEV_BTN_LEFT);
+            }
+            out.push(VirtualInputCommand::PointerButton {
+                time_ms,
+                button: EVDEV_BTN_LEFT,
+                pressed,
+            });
+        }
+    }
+
     fn push_button(
         &mut self,
         out: &mut Vec<VirtualInputCommand>,
@@ -435,6 +472,15 @@ impl RemoteInputTranslator {
         button: u32,
         pressed: bool,
     ) {
+        if button == EVDEV_BTN_LEFT {
+            if self.pointer_left_held == pressed {
+                return;
+            }
+            self.pointer_left_held = pressed;
+            if self.touch_left_held {
+                return;
+            }
+        }
         if pressed {
             self.pressed_buttons.insert(button);
         } else {
@@ -507,26 +553,62 @@ impl RemoteInputTranslator {
         });
     }
 
+    const fn explicit_shift_held(&self) -> bool {
+        self.explicit_shift_left || self.explicit_shift_right
+    }
+
+    fn clear_auto_shifted_for_keycode(
+        &mut self,
+        out: &mut Vec<VirtualInputCommand>,
+        time_ms: u32,
+        evdev_keycode: u32,
+    ) {
+        let mapper = &self.keysym_mapper;
+        let prev_len = self.auto_shifted_keysyms.len();
+        self.auto_shifted_keysyms
+            .retain(|&sym| mapper.lookup(sym).is_none_or(|(kc, _)| kc != evdev_keycode));
+        if self.auto_shifted_keysyms.len() < prev_len
+            && self.auto_shifted_keysyms.is_empty()
+            && self.shift_synthesized
+        {
+            self.shift_synthesized = false;
+            if !self.explicit_shift_held() {
+                self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, false);
+            }
+        }
+    }
+
     fn push_explicit_shift(
         &mut self,
         out: &mut Vec<VirtualInputCommand>,
         time_ms: u32,
+        evdev_keycode: u32,
         pressed: bool,
     ) {
+        let is_left = evdev_keycode == EVDEV_KEY_LEFTSHIFT;
         if pressed {
-            self.explicit_shift_held = true;
-            if self.shift_synthesized {
-                self.shift_synthesized = false;
-                return;
-            }
-            self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, true);
-        } else {
-            self.explicit_shift_held = false;
-            if self.auto_shifted_keysyms.is_empty() {
-                self.shift_synthesized = false;
-                self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, false);
+            if is_left {
+                self.explicit_shift_left = true;
+                if self.shift_synthesized {
+                    self.shift_synthesized = false;
+                    return;
+                }
             } else {
-                self.shift_synthesized = true;
+                self.explicit_shift_right = true;
+            }
+            self.push_key(out, time_ms, evdev_keycode, true);
+        } else {
+            if is_left {
+                self.explicit_shift_left = false;
+                if self.auto_shifted_keysyms.is_empty() || self.explicit_shift_right {
+                    self.shift_synthesized = false;
+                    self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, false);
+                } else {
+                    self.shift_synthesized = true;
+                }
+            } else {
+                self.explicit_shift_right = false;
+                self.push_key(out, time_ms, EVDEV_KEY_RIGHTSHIFT, false);
             }
         }
     }
@@ -538,11 +620,19 @@ impl RemoteInputTranslator {
         keysym: u32,
         pressed: bool,
     ) {
+        if keysym == XK_SHIFT_L {
+            self.push_explicit_shift(out, time_ms, EVDEV_KEY_LEFTSHIFT, pressed);
+            return;
+        }
+        if keysym == XK_SHIFT_R {
+            self.push_explicit_shift(out, time_ms, EVDEV_KEY_RIGHTSHIFT, pressed);
+            return;
+        }
         let Some((evdev_keycode, needs_shift)) = self.keysym_mapper.lookup(keysym) else {
             return;
         };
         if pressed {
-            if needs_shift && !self.explicit_shift_held && !self.shift_synthesized {
+            if needs_shift && !self.explicit_shift_held() && !self.shift_synthesized {
                 self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, true);
                 self.shift_synthesized = true;
             }
@@ -557,7 +647,7 @@ impl RemoteInputTranslator {
                 && self.shift_synthesized
             {
                 self.shift_synthesized = false;
-                if !self.explicit_shift_held {
+                if !self.explicit_shift_held() {
                     self.push_key(out, time_ms, EVDEV_KEY_LEFTSHIFT, false);
                 }
             }
@@ -587,7 +677,7 @@ impl RemoteInputTranslator {
             x_extent: x_ext,
             y_extent: y_ext,
         });
-        self.push_button(out, time_ms, EVDEV_BTN_LEFT, true);
+        self.set_touch_left(out, time_ms, true);
     }
 
     fn map_absolute(&self, stream_id: u32, x: f64, y: f64) -> Option<(u32, u32, u32, u32)> {
@@ -595,9 +685,8 @@ impl RemoteInputTranslator {
             return None;
         }
         let (x_ext, y_ext) = (self.desktop_extent.0.max(1), self.desktop_extent.1.max(1));
-        let (desk_x, desk_y) = if stream_id != 0
-            && let Some(region) = self.streams.iter().find(|s| s.node_id == stream_id)
-        {
+        let (desk_x, desk_y) = if stream_id != 0 {
+            let region = self.streams.iter().find(|s| s.node_id == stream_id)?;
             let rx = x.clamp(0.0, f64::from(region.width.max(1)));
             let ry = y.clamp(0.0, f64::from(region.height.max(1)));
             (

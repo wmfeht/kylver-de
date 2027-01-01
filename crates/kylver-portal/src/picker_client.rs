@@ -338,21 +338,33 @@ pub trait PortalPickerTransport: Send + Sync {
             ))
         })
     }
+
+    fn clear_connection(&self) {}
 }
 
 #[derive(Debug, Clone)]
 pub struct DbusPickerClient {
-    connection: Connection,
+    connection: std::sync::Arc<std::sync::Mutex<Option<Connection>>>,
 }
 
 impl DbusPickerClient {
     #[must_use]
     pub fn new(connection: Connection) -> Self {
-        Self { connection }
+        Self {
+            connection: std::sync::Arc::new(std::sync::Mutex::new(Some(connection))),
+        }
     }
 
     async fn build_proxy(&self) -> Result<Proxy<'static>, PickerError> {
-        let builder = zbus::proxy::Builder::<Proxy<'static>>::new(&self.connection)
+        let conn = self
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                PickerError::Unavailable("kylver-shell portal picker is shut down".to_owned())
+            })?;
+        let builder = zbus::proxy::Builder::<Proxy<'static>>::new(&conn)
             .destination(PORTAL_PICKER_BUS_NAME)?
             .path(PORTAL_PICKER_OBJECT_PATH)?
             .interface(PORTAL_PICKER_INTERFACE)?;
@@ -445,6 +457,13 @@ impl PortalPickerTransport for DbusPickerClient {
                 .map_err(classify_picker_dbus_error)?;
             Ok(reply)
         })
+    }
+
+    fn clear_connection(&self) {
+        *self
+            .connection
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 }
 

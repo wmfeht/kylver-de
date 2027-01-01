@@ -488,12 +488,13 @@ impl RestoreTokenStore {
         Ok(Some(token))
     }
 
-    pub fn redeem(
+    pub fn redeem_if<T>(
         &mut self,
         app_id: &str,
         token: &str,
         now_unix_ms: u64,
-    ) -> Option<RestoreTokenRecord> {
+        validate: impl FnOnce(&RestoreTokenRecord) -> Option<T>,
+    ) -> Option<T> {
         if token.is_empty() {
             return None;
         }
@@ -515,17 +516,30 @@ impl RestoreTokenStore {
                 None
             }
             Some((false, was_persistent)) => {
-                let updated = {
-                    let rec = self.entries.get_mut(&key)?;
-                    rec.updated_unix_ms = now_unix_ms;
-                    rec.clone()
+                let result = {
+                    let rec = self.entries.get(&key)?;
+                    validate(rec)?
                 };
+                if let Some(rec) = self.entries.get_mut(&key) {
+                    rec.updated_unix_ms = now_unix_ms;
+                }
                 if was_persistent && let Err(err) = self.save_persistent_to_disk() {
                     debug!(error = %err, "failed to flush restore token LRU timestamp update");
                 }
-                Some(updated)
+                Some(result)
             }
         }
+    }
+
+    pub fn redeem(
+        &mut self,
+        app_id: &str,
+        token: &str,
+        now_unix_ms: u64,
+    ) -> Option<RestoreTokenRecord> {
+        let mut updated = self.redeem_if(app_id, token, now_unix_ms, |rec| Some(rec.clone()))?;
+        updated.updated_unix_ms = now_unix_ms;
+        Some(updated)
     }
 
     pub fn revoke(&mut self, app_id: &str, token: &str) -> Result<bool, RestoreTokenError> {
@@ -624,11 +638,23 @@ impl RestoreTokenStore {
                 .then_with(|| a.token.cmp(&b.token))
         });
 
-        let payload = PersistedStoreFile {
-            version: RESTORE_TOKEN_SCHEMA_VERSION,
-            entries: persisted,
+        let json_bytes = loop {
+            let payload = PersistedStoreFile {
+                version: RESTORE_TOKEN_SCHEMA_VERSION,
+                entries: persisted.clone(),
+            };
+            let bytes = serde_json::to_vec_pretty(&payload)?;
+            if bytes.len() as u64 <= MAX_STORE_FILE_BYTES {
+                break bytes;
+            }
+            if persisted.is_empty() {
+                return Err(RestoreTokenError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "restore token store exceeds maximum serialized size",
+                )));
+            }
+            let _ = persisted.remove(0);
         };
-        let json_bytes = serde_json::to_vec_pretty(&payload)?;
 
         let suffix = generate_restore_token()?;
         let tmp_name = format!(
@@ -1034,5 +1060,21 @@ mod tests {
 
         let store = RestoreTokenStore::load_from_path(fifo_path, 1_700_000_000_000);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn redeem_if_leaves_timestamp_unchanged_on_predicate_reject() {
+        let mut store = RestoreTokenStore::in_memory();
+        let issued = store
+            .issue("com.example.App", monitor_record("DP-1", 1, 100), 100)
+            .expect("issue")
+            .expect("token");
+        let rejected: Option<u32> = store.redeem_if("com.example.App", &issued, 999, |_| None);
+        assert!(rejected.is_none());
+        let entry = store
+            .entries
+            .get(&("com.example.App".to_owned(), issued))
+            .expect("entry preserved");
+        assert_eq!(entry.updated_unix_ms, 100);
     }
 }

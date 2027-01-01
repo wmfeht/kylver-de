@@ -164,7 +164,7 @@ impl BridgeFixture {
         let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
         let _server_client = display
             .handle()
-            .insert_client(server_sock, Arc::new(ClientState::default()))
+            .insert_client(server_sock, Arc::new(ClientState::trusted_portal()))
             .expect("insert client");
         let conn = Connection::from_socket(client_sock).expect("connect");
         let queue = conn.new_event_queue::<BridgeTestClient>();
@@ -197,6 +197,17 @@ impl BridgeFixture {
         for _ in 0..4 {
             let _ = conn.flush();
             display.dispatch_clients(state).expect("dispatch server");
+            let _ = state.poll_portal_wallpaper_requests();
+            display.flush_clients().expect("flush server");
+            if let Some(guard) = queue.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(client).expect("dispatch client");
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.has_pending_portal_wallpaper_jobs() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = state.poll_portal_wallpaper_requests();
             display.flush_clients().expect("flush server");
             if let Some(guard) = queue.prepare_read() {
                 let _ = guard.read();
@@ -665,4 +676,94 @@ fn portal_wallpaper_rejects_bad_paths_formats_and_keeps_sibling_handles_alive() 
     inhibit.destroy();
     fx.pump();
     assert!(!fx.state.idle_tracker.has_portal_idle_inhibitor());
+}
+
+#[test]
+fn portal_bridge_hidden_from_untrusted_and_shell_clients() {
+    for client_state in [ClientState::default(), ClientState::trusted_shell()] {
+        let mut display: Display<KylverState> = Display::new().expect("display");
+        let mut state = KylverState::new(
+            display.handle(),
+            "portal-bridge-hidden".to_owned(),
+            Size::new(1280, 720),
+            false,
+            None,
+            None,
+            None,
+        )
+        .expect("state");
+        let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
+        let _server_client = display
+            .handle()
+            .insert_client(server_sock, Arc::new(client_state))
+            .expect("insert client");
+        let conn = Connection::from_socket(client_sock).expect("connect");
+        let mut queue = conn.new_event_queue::<BridgeTestClient>();
+        let qh = queue.handle();
+        let mut client = BridgeTestClient::default();
+        let _registry = conn.display().get_registry(&qh, ());
+        for _ in 0..4 {
+            let _ = conn.flush();
+            display.dispatch_clients(&mut state).expect("dispatch");
+            display.flush_clients().expect("flush");
+            if let Some(guard) = queue.prepare_read() {
+                let _ = guard.read();
+            }
+            queue.dispatch_pending(&mut client).expect("client");
+        }
+        assert!(
+            client.manager.is_none(),
+            "kylver_portal_bridge_manager_v1 must be hidden from non-portal clients"
+        );
+    }
+}
+
+#[test]
+fn portal_wallpaper_target_clears_per_monitor_outputs_and_span_lockscreen() {
+    use kylver_tokens::{ThemeWallpaperSelection, WallpaperFit, WallpaperImage, WallpaperMode};
+
+    let mut entry = ThemeWallpaperSelection {
+        mode: WallpaperMode::PerMonitor,
+        outputs: vec![kylver_tokens::OutputWallpaperEntry {
+            monitor: kylver_tokens::MonitorSelector::by_connector("DP-1"),
+            path: "/wp/old-dp1.png".to_owned(),
+            fit: WallpaperFit::Cover,
+        }],
+        lockscreen: Some(WallpaperImage {
+            path: "/wp/old-lock.png".to_owned(),
+            fit: WallpaperFit::Cover,
+        }),
+        ..ThemeWallpaperSelection::default()
+    };
+    crate::state::apply_portal_wallpaper_target(
+        &mut entry,
+        crate::portal_bridge::PortalWallpaperTarget::Background,
+        "/wp/new-bg.png",
+    );
+    assert_eq!(entry.mode, WallpaperMode::Same);
+    assert!(entry.outputs.is_empty());
+    assert_eq!(entry.path, "/wp/new-bg.png");
+    assert_eq!(
+        entry.lockscreen.as_ref().map(|l| l.path.as_str()),
+        Some("/wp/old-lock.png")
+    );
+
+    entry.mode = WallpaperMode::Span;
+    entry.outputs.push(kylver_tokens::OutputWallpaperEntry {
+        monitor: kylver_tokens::MonitorSelector::by_connector("DP-1"),
+        path: "/wp/old-dp1.png".to_owned(),
+        fit: WallpaperFit::Cover,
+    });
+    crate::state::apply_portal_wallpaper_target(
+        &mut entry,
+        crate::portal_bridge::PortalWallpaperTarget::Both,
+        "/wp/new-span.png",
+    );
+    assert_eq!(entry.mode, WallpaperMode::Span);
+    assert!(entry.outputs.is_empty());
+    assert!(entry.lockscreen.is_none());
+    assert_eq!(
+        entry.span.as_ref().map(|s| s.path.as_str()),
+        Some("/wp/new-span.png")
+    );
 }

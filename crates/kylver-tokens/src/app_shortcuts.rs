@@ -2,16 +2,110 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
-    io::ErrorKind,
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
+use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 
 use crate::{error::TokenError, input::atomic_write_string, paths::XdgEnv};
 
 pub const APP_SHORTCUTS_FILENAME: &str = "app-shortcuts.toml";
+pub const MAX_APP_SHORTCUTS_FILE_BYTES: u64 = 1024 * 1024;
+
+pub fn read_app_shortcuts_bytes_bounded(path: &Path) -> Result<Option<Vec<u8>>, TokenError> {
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(TokenError::Io {
+                path: path.display().to_string(),
+                message: err.to_string(),
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|err| TokenError::Io {
+        path: path.display().to_string(),
+        message: err.to_string(),
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(TokenError::Io {
+            path: path.display().to_string(),
+            message: "app-shortcuts path must be a regular file".to_owned(),
+        });
+    }
+    if meta.len() > MAX_APP_SHORTCUTS_FILE_BYTES {
+        return Err(TokenError::Io {
+            path: path.display().to_string(),
+            message: format!("app-shortcuts file exceeds {MAX_APP_SHORTCUTS_FILE_BYTES} bytes"),
+        });
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024));
+    file.take(MAX_APP_SHORTCUTS_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| TokenError::Io {
+            path: path.display().to_string(),
+            message: err.to_string(),
+        })?;
+    if bytes.len() as u64 > MAX_APP_SHORTCUTS_FILE_BYTES {
+        return Err(TokenError::Io {
+            path: path.display().to_string(),
+            message: format!("app-shortcuts file exceeds {MAX_APP_SHORTCUTS_FILE_BYTES} bytes"),
+        });
+    }
+    Ok(Some(bytes))
+}
+
+fn lock_file_path(path: &Path) -> PathBuf {
+    let mut lock_name = path.file_name().map_or_else(
+        || std::ffi::OsString::from(APP_SHORTCUTS_FILENAME),
+        ToOwned::to_owned,
+    );
+    lock_name.push(".lock");
+    path.with_file_name(lock_name)
+}
+
+pub fn with_app_shortcuts_file_lock<T>(
+    path: &Path,
+    f: impl FnOnce() -> Result<T, TokenError>,
+) -> Result<T, TokenError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| TokenError::Io {
+            path: parent.display().to_string(),
+            message: err.to_string(),
+        })?;
+    }
+    let lock_path = lock_file_path(path);
+    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(flags.bits() as i32)
+        .open(&lock_path)
+        .map_err(|err| TokenError::Io {
+            path: lock_path.display().to_string(),
+            message: err.to_string(),
+        })?;
+    lock_file.lock().map_err(|err| TokenError::Io {
+        path: lock_path.display().to_string(),
+        message: err.to_string(),
+    })?;
+    let result = f();
+    let _ = lock_file.unlock();
+    result
+}
 
 const fn default_true() -> bool {
     true
@@ -63,18 +157,25 @@ pub struct AppShortcutsConfig {
 
 impl AppShortcutsConfig {
     pub fn load_from_path(path: &Path) -> Result<Self, TokenError> {
-        let raw = match fs::read_to_string(path) {
-            Ok(content) => content,
-            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => {
-                return Err(TokenError::Io {
-                    path: path.display().to_string(),
-                    message: err.to_string(),
-                });
-            }
+        let Some(bytes) = read_app_shortcuts_bytes_bounded(path)? else {
+            return Ok(Self::default());
         };
+        let raw = String::from_utf8(bytes)
+            .map_err(|err| TokenError::InvalidToml(format!("{}: {err}", path.display())))?;
         toml::from_str(&raw)
             .map_err(|err| TokenError::InvalidToml(format!("{}: {err}", path.display())))
+    }
+
+    pub fn update_file_locked(
+        path: &Path,
+        mutate: impl FnOnce(&mut Self),
+    ) -> Result<Self, TokenError> {
+        with_app_shortcuts_file_lock(path, || {
+            let mut cfg = Self::load_from_path(path)?;
+            mutate(&mut cfg);
+            cfg.save_to_path(path)?;
+            Ok(cfg)
+        })
     }
 
     pub fn load_default() -> Result<Self, TokenError> {

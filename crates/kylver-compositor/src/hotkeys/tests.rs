@@ -432,7 +432,7 @@ fn xx_hotkey_and_portal_bridge_v3_end_to_end_wayland_dispatch() {
     let (srv, cli) = UnixStream::pair().expect("pair");
     let _server_client = display
         .handle()
-        .insert_client(srv, Arc::new(ClientState::default()))
+        .insert_client(srv, Arc::new(ClientState::trusted_portal()))
         .expect("insert client");
     let conn = Connection::from_socket(cli).expect("conn");
     let mut queue = conn.new_event_queue::<HotkeyTestClient>();

@@ -7,7 +7,7 @@ use kylver_protocol::{
     wayland::{
         pack_u64,
         server::{
-            kylver_portal_bridge_manager_v1::{self, KylverPortalBridgeManagerV1},
+            kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
             kylver_portal_hotkey_session_v1::{
                 self, DenyReason as PortalDenyReason, KylverPortalHotkeySessionV1,
             },
@@ -134,7 +134,7 @@ fn truncate_clean(raw: &str, max_bytes: usize) -> String {
 pub(super) fn handle_create_hotkey_session(
     state: &mut KylverState,
     client: &Client,
-    manager: &KylverPortalBridgeManagerV1,
+    _manager: &KylverPortalBridgeManagerV1,
     id: New<KylverPortalHotkeySessionV1>,
     app_id: String,
     data_init: &mut DataInit<'_, KylverState>,
@@ -145,9 +145,9 @@ pub(super) fn handle_create_hotkey_session(
     }
     if state.portal_bridge.hotkey_sessions.session_count() >= MAX_PORTAL_HOTKEY_SESSIONS {
         let _ = data_init.init(id, ());
-        manager.post_error(
-            kylver_portal_bridge_manager_v1::Error::LimitExceeded,
-            "maximum active kylver_portal_hotkey_session_v1 handles reached",
+        debug!(
+            client_id = ?client.id(),
+            "rejected kylver_portal_hotkey_session_v1 non-fatally at session limit"
         );
         return;
     }
@@ -266,6 +266,11 @@ fn handle_bind_shortcut(
             )
         })
     else {
+        resource.bind_failed(
+            shortcut_id,
+            PortalDenyReason::LimitExceeded,
+            "maximum active portal hotkey sessions reached".to_owned(),
+        );
         return;
     };
 

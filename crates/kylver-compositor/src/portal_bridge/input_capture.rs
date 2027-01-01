@@ -23,7 +23,7 @@ use tracing::debug;
 use crate::{
     input_capture::{
         BarrierSegment, CaptureZone, INPUT_CAPTURE_CAP_KEYBOARD, INPUT_CAPTURE_CAP_MASK,
-        INPUT_CAPTURE_CAP_POINTER, ValidatedBarrier, check_barrier_crossing,
+        INPUT_CAPTURE_CAP_POINTER, ValidatedBarrier, check_barrier_crossing_with_t,
         validate_barrier_batch,
     },
     state::{KylverState, input_inhibit::ReleaseOsdKind},
@@ -33,15 +33,17 @@ pub const MAX_PORTAL_INPUT_CAPTURE_SESSIONS: usize = 16;
 pub const MAX_PORTAL_INPUT_CAPTURE_BARRIERS: usize = 64;
 pub const MAX_PORTAL_INPUT_CAPTURE_APP_ID_BYTES: usize = 256;
 
-const MAX_PORTAL_INPUT_CAPTURE_OVERFLOW_IDS: usize = 1024;
+const MAX_PORTAL_INPUT_CAPTURE_OVERFLOW_IDS: usize = 4096;
 
 #[derive(Debug)]
 struct InputCaptureSessionRecord {
+    seq: u64,
     resource: KylverPortalInputCaptureV1,
     _app_id: String,
     capabilities: u32,
     pending_barriers: Vec<BarrierSegment>,
     overflow_barrier_ids: Vec<u32>,
+    overflow_truncated: bool,
     active_barriers: Vec<ValidatedBarrier>,
     barriers_zone_set: u32,
     enabled: bool,
@@ -64,6 +66,7 @@ pub(crate) struct PortalInputCaptureSessions {
     sessions: HashMap<ObjectId, InputCaptureSessionRecord>,
     active: Option<ActiveCapture>,
     next_activation_id: u32,
+    next_session_seq: u64,
 }
 
 impl Default for PortalInputCaptureSessions {
@@ -74,6 +77,7 @@ impl Default for PortalInputCaptureSessions {
             sessions: HashMap::new(),
             active: None,
             next_activation_id: 1,
+            next_session_seq: 1,
         }
     }
 }
@@ -238,36 +242,62 @@ impl PortalInputCaptureSessions {
         prev: (f64, f64),
         dx: f64,
         dy: f64,
+        initial_mods: SerializedMods,
     ) -> Option<(f64, f64)> {
         if self.active.is_some() {
             return None;
         }
         self.prune_dead();
-        let mut matched: Option<(ObjectId, u32, f64, f64)> = None;
-        for (session_id, rec) in &self.sessions {
-            if !rec.enabled || rec.barriers_zone_set != self.zone_set || !rec.resource.is_alive() {
+        let mut candidates: Vec<(u64, ObjectId)> = self
+            .sessions
+            .iter()
+            .filter(|(_, rec)| {
+                rec.enabled && rec.barriers_zone_set == self.zone_set && rec.resource.is_alive()
+            })
+            .map(|(id, rec)| (rec.seq, id.clone()))
+            .collect();
+        candidates.sort_by_key(|(seq, _)| *seq);
+        let mut matched: Option<(f64, u64, ObjectId, u32, f64, f64)> = None;
+        for (seq, session_id) in candidates {
+            let Some(rec) = self.sessions.get(&session_id) else {
                 continue;
-            }
-            if let Some(hit) = check_barrier_crossing(prev, dx, dy, &rec.active_barriers) {
-                matched = Some((session_id.clone(), hit.barrier_id, hit.x, hit.y));
-                break;
+            };
+            if let Some((t, hit)) =
+                check_barrier_crossing_with_t(prev, dx, dy, &rec.active_barriers)
+                && matched.as_ref().is_none_or(|(best_t, best_seq, ..)| {
+                    t < *best_t || ((t - *best_t).abs() <= f64::EPSILON && seq < *best_seq)
+                })
+            {
+                matched = Some((t, seq, session_id, hit.barrier_id, hit.x, hit.y));
             }
         }
-        let (session_id, barrier_id, x, y) = matched?;
+        let (_, _, session_id, barrier_id, x, y) = matched?;
         let activation_id = self.alloc_activation_id();
         let capabilities = self.sessions.get(&session_id)?.capabilities;
+        let has_nonzero_mods = initial_mods.depressed != 0
+            || initial_mods.latched != 0
+            || initial_mods.locked != 0
+            || initial_mods.layout_effective != 0;
         self.active = Some(ActiveCapture {
             session_id: session_id.clone(),
             activation_id,
             capabilities,
             captured_keys: HashSet::new(),
             captured_buttons: HashSet::new(),
-            last_mods: None,
+            last_mods: Some(initial_mods),
         });
         if let Some(rec) = self.sessions.get(&session_id)
             && rec.resource.is_alive()
         {
             rec.resource.activated(activation_id, barrier_id, x, y);
+            if has_nonzero_mods && (capabilities & INPUT_CAPTURE_CAP_KEYBOARD) != 0 {
+                rec.resource.keyboard_modifiers(
+                    initial_mods.depressed,
+                    initial_mods.latched,
+                    initial_mods.locked,
+                    initial_mods.layout_effective,
+                );
+            }
         }
         Some((x, y))
     }
@@ -351,6 +381,14 @@ impl PortalInputCaptureSessions {
         let Some(res) = self.active_resource_for(INPUT_CAPTURE_CAP_KEYBOARD) else {
             return false;
         };
+        let wire_state = match state {
+            KeyState::Pressed => {
+                self.record_captured_key(keycode);
+                CaptureKeyState::Pressed
+            }
+            KeyState::Released => CaptureKeyState::Released,
+        };
+        res.keyboard_key(time_ms, keycode.raw().saturating_sub(8), wire_state);
         let send_mods = self
             .active
             .as_ref()
@@ -364,14 +402,6 @@ impl PortalInputCaptureSessions {
                 mods.layout_effective,
             );
         }
-        let wire_state = match state {
-            KeyState::Pressed => {
-                self.record_captured_key(keycode);
-                CaptureKeyState::Pressed
-            }
-            KeyState::Released => CaptureKeyState::Released,
-        };
-        res.keyboard_key(time_ms, keycode.raw().saturating_sub(8), wire_state);
         true
     }
 
@@ -459,10 +489,11 @@ impl KylverState {
         {
             return false;
         }
+        let initial_mods = self.keyboard.modifier_state().serialized;
         let Some((ax, ay)) =
             self.portal_bridge
                 .input_capture
-                .try_activate((prev.x, prev.y), dx, dy)
+                .try_activate((prev.x, prev.y), dx, dy, initial_mods)
         else {
             return false;
         };
@@ -547,11 +578,12 @@ pub(super) fn handle_create_input_capture_session(
         return;
     }
     if state.portal_bridge.input_capture.session_count() >= MAX_PORTAL_INPUT_CAPTURE_SESSIONS {
-        let _ = data_init.init(id, ());
-        manager.post_error(
-            kylver_portal_bridge_manager_v1::Error::LimitExceeded,
-            "maximum active kylver_portal_input_capture_v1 sessions reached",
+        let resource = data_init.init(id, ());
+        debug!(
+            client_id = ?client.id(),
+            "rejected kylver_portal_input_capture_v1 non-fatally at session limit"
         );
+        resource.disabled();
         return;
     }
     let zones = collect_output_zones(state);
@@ -559,6 +591,8 @@ pub(super) fn handle_create_input_capture_session(
 
     let resource = data_init.init(id, ());
     let session_id = resource.id();
+    let seq = state.portal_bridge.input_capture.next_session_seq;
+    state.portal_bridge.input_capture.next_session_seq = seq.wrapping_add(1).max(1);
     let clean_app = super::truncate_utf8(&app_id, MAX_PORTAL_INPUT_CAPTURE_APP_ID_BYTES);
     debug!(
         client_id = ?client.id(),
@@ -575,11 +609,13 @@ pub(super) fn handle_create_input_capture_session(
     state.portal_bridge.input_capture.sessions.insert(
         session_id,
         InputCaptureSessionRecord {
+            seq,
             resource,
             _app_id: clean_app,
             capabilities,
             pending_barriers: Vec::new(),
             overflow_barrier_ids: Vec::new(),
+            overflow_truncated: false,
             active_barriers: Vec::new(),
             barriers_zone_set: 0,
             enabled: false,
@@ -606,12 +642,16 @@ fn handle_commit_barriers(
     };
     let pending = std::mem::take(&mut rec.pending_barriers);
     let overflow = std::mem::take(&mut rec.overflow_barrier_ids);
+    let overflow_truncated = std::mem::take(&mut rec.overflow_truncated);
     if zone_set != current_zone_set {
         for seg in pending {
             resource.barrier_failed(commit_id, seg.id);
         }
         for barrier_id in overflow {
             resource.barrier_failed(commit_id, barrier_id);
+        }
+        if overflow_truncated {
+            resource.barrier_failed(commit_id, 0);
         }
         resource.barriers_committed(commit_id);
         return;
@@ -624,6 +664,9 @@ fn handle_commit_barriers(
     }
     for barrier_id in overflow {
         resource.barrier_failed(commit_id, barrier_id);
+    }
+    if overflow_truncated {
+        resource.barrier_failed(commit_id, 0);
     }
     resource.barriers_committed(commit_id);
 }
@@ -649,6 +692,7 @@ impl Dispatch<KylverPortalInputCaptureV1, ()> for KylverState {
                 {
                     rec.pending_barriers.clear();
                     rec.overflow_barrier_ids.clear();
+                    rec.overflow_truncated = false;
                 }
             }
             kylver_portal_input_capture_v1::Request::AddBarrier {
@@ -675,6 +719,8 @@ impl Dispatch<KylverPortalInputCaptureV1, ()> for KylverState {
                     } else if rec.overflow_barrier_ids.len() < MAX_PORTAL_INPUT_CAPTURE_OVERFLOW_IDS
                     {
                         rec.overflow_barrier_ids.push(barrier_id);
+                    } else {
+                        rec.overflow_truncated = true;
                     }
                 }
             }

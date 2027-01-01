@@ -35,6 +35,13 @@ pub fn can_view_trusted_shell(client: &Client) -> bool {
 }
 
 #[must_use]
+pub fn can_view_trusted_portal(client: &Client) -> bool {
+    client
+        .get_data::<ClientState>()
+        .is_some_and(|data| data.is_trusted_portal && !data.is_sandboxed())
+}
+
+#[must_use]
 pub fn can_view_privileged_desktop(client: &Client) -> bool {
     !client_is_sandboxed(client)
 }

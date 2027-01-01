@@ -57,14 +57,12 @@ impl WaylandGlobalShortcutsBridge {
     }
 
     fn ensure_session_id(&self, session_handle: &str, app_id: &str) -> Option<u64> {
-        {
-            let guard = self
-                .sessions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(entry) = guard.get(session_handle) {
-                return Some(entry.wayland_id);
-            }
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.get(session_handle) {
+            return Some(entry.wayland_id);
         }
         let (wayland_id, event_rx) = match self.wayland.create_hotkey_session(app_id.to_owned()) {
             Ok(pair) => pair,
@@ -77,17 +75,14 @@ impl WaylandGlobalShortcutsBridge {
                 return None;
             }
         };
-        let mut guard = self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = guard
-            .entry(session_handle.to_owned())
-            .or_insert(SessionBridgeEntry {
+        guard.insert(
+            session_handle.to_owned(),
+            SessionBridgeEntry {
                 wayland_id,
                 event_rx: Some(event_rx),
-            });
-        Some(entry.wayland_id)
+            },
+        );
+        Some(wayland_id)
     }
 }
 

@@ -166,23 +166,25 @@ impl StartRequest<'_> {
                 .and_then(|s| s.restore_token.as_deref())
         })?;
         let now = current_unix_ms();
-        let record = self
+        let requested_types = params.device_types();
+        let (granted_devices, sources) = self
             .backend
             .restore_store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .redeem(self.app_id, token, now)?;
-        let saved_devices = record.remote_device_types?;
-        let requested_types = params.device_types();
-        if (requested_types & !saved_devices) != 0 {
-            return None;
-        }
-        let granted_devices = saved_devices & requested_types;
-        let sources = if let Some(sc_params) = params.screencast.as_ref() {
-            match_restore_record_to_catalog(&record, sc_params, catalog?)?
-        } else {
-            Vec::new()
-        };
+            .redeem_if(self.app_id, token, now, |record| {
+                let saved_devices = record.remote_device_types?;
+                if (requested_types & !saved_devices) != 0 {
+                    return None;
+                }
+                let granted_devices = saved_devices & requested_types;
+                let sources = if let Some(sc_params) = params.screencast.as_ref() {
+                    match_restore_record_to_catalog(record, sc_params, catalog?)?
+                } else {
+                    Vec::new()
+                };
+                Some((granted_devices, sources))
+            })?;
         debug!(
             session = self.session_key,
             app_id = self.app_id,
@@ -191,6 +193,14 @@ impl StartRequest<'_> {
             "auto-matched RemoteDesktop session from restore token"
         );
         let persist = Self::effective_persist_mode(params);
+        if persist == PersistMode::DoNotPersist {
+            let _ = self
+                .backend
+                .restore_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .revoke(self.app_id, token);
+        }
         Some(Selection {
             granted_devices,
             sources,
@@ -601,20 +611,12 @@ fn resolve_selected(
             return Err(PORTAL_RESPONSE_OTHER);
         };
         if let Some(output) = &entry.output {
-            let width = u32::try_from(if output.mode_width > 0 {
-                output.mode_width
-            } else {
-                output.logical_width.max(1)
-            })
-            .unwrap_or(1920)
-            .max(1);
-            let height = u32::try_from(if output.mode_height > 0 {
-                output.mode_height
-            } else {
-                output.logical_height.max(1)
-            })
-            .unwrap_or(1080)
-            .max(1);
+            let width = u32::try_from(output.logical_width.max(1))
+                .unwrap_or(1920)
+                .max(1);
+            let height = u32::try_from(output.logical_height.max(1))
+                .unwrap_or(1080)
+                .max(1);
             chosen.push(ResolvedCaptureSource {
                 id: format!("monitor:{}", output.connector_name),
                 target: crate::wayland_capture::CaptureTarget::Output(

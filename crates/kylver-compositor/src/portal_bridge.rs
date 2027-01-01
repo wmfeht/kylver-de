@@ -14,7 +14,7 @@ use smithay::reexports::wayland_server::{
 use tracing::debug;
 
 use crate::{
-    idle::PortalInhibitorEntry, security_context::can_view_privileged_desktop, state::KylverState,
+    idle::PortalInhibitorEntry, security_context::can_view_trusted_portal, state::KylverState,
 };
 
 mod hotkeys;
@@ -29,8 +29,8 @@ pub use input_capture::{
     MAX_PORTAL_INPUT_CAPTURE_SESSIONS,
 };
 pub use wallpaper::{
-    MAX_PORTAL_WALLPAPER_ALLOC_BYTES, MAX_PORTAL_WALLPAPER_DIM, MAX_PORTAL_WALLPAPER_FILE_BYTES,
-    MAX_PORTAL_WALLPAPER_PATH_BYTES, PortalWallpaperTarget,
+    MAX_CONCURRENT_WALLPAPER_REQUESTS, MAX_PORTAL_WALLPAPER_ALLOC_BYTES, MAX_PORTAL_WALLPAPER_DIM,
+    MAX_PORTAL_WALLPAPER_FILE_BYTES, MAX_PORTAL_WALLPAPER_PATH_BYTES, PortalWallpaperTarget,
 };
 
 pub const PORTAL_BRIDGE_VERSION: u32 = 4;
@@ -60,6 +60,7 @@ pub struct PortalBridgeState {
     lockscreen_wallpaper_override: Option<String>,
     pub(crate) hotkey_sessions: hotkeys::PortalHotkeySessions,
     pub(crate) input_capture: input_capture::PortalInputCaptureSessions,
+    pub(crate) wallpaper_jobs: wallpaper::PortalWallpaperJobs,
 }
 
 impl Default for PortalBridgeState {
@@ -78,6 +79,7 @@ impl PortalBridgeState {
             lockscreen_wallpaper_override: None,
             hotkey_sessions: hotkeys::PortalHotkeySessions::default(),
             input_capture: input_capture::PortalInputCaptureSessions::default(),
+            wallpaper_jobs: wallpaper::PortalWallpaperJobs::default(),
         }
     }
 
@@ -338,6 +340,15 @@ impl KylverState {
             .portal_bridge
             .set_screensaver_active(self.core.is_locked());
     }
+
+    pub fn poll_portal_wallpaper_requests(&mut self) -> bool {
+        wallpaper::poll_completed_wallpaper_jobs(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_portal_wallpaper_jobs(&self) -> bool {
+        self.portal_bridge.wallpaper_jobs.has_in_flight()
+    }
 }
 
 impl GlobalDispatch<KylverPortalBridgeManagerV1, ()> for KylverState {
@@ -357,7 +368,7 @@ impl GlobalDispatch<KylverPortalBridgeManagerV1, ()> for KylverState {
     }
 
     fn can_view(client: Client, _global_data: &()) -> bool {
-        can_view_privileged_desktop(&client)
+        can_view_trusted_portal(&client)
     }
 }
 

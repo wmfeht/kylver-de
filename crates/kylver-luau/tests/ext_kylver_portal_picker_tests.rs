@@ -943,8 +943,12 @@ fn portal_picker_global_shortcuts_renders_captures_toggles_and_confirms() {
         "Conflicts with com.obsproject.Studio (record)"
     );
 
-    mgr.on_action(id, "capture_shortcut", json!({ "id": "ptt" }))
-        .expect("enter capture");
+    mgr.on_action(
+        id,
+        "capture_shortcut",
+        json!({ "request_id": "gs-req-1", "id": "ptt" }),
+    )
+    .expect("enter capture");
     let capturing = mgr.render_modal(id, &ctx).expect("render capturing");
     assert!(find_node_by_key(&capturing, "portal-shortcut-mouse4:ptt").is_some());
     bridge.clear_calls();
@@ -954,18 +958,22 @@ fn portal_picker_global_shortcuts_renders_captures_toggles_and_confirms() {
         "Escape during shortcut capture must exit capture without cancelling the modal"
     );
 
-    mgr.on_action(id, "capture_shortcut", json!({ "id": "ptt" }))
-        .expect("re-enter capture");
+    mgr.on_action(
+        id,
+        "capture_shortcut",
+        json!({ "request_id": "gs-req-1", "id": "ptt" }),
+    )
+    .expect("re-enter capture");
     mgr.on_action(
         id,
         "set_shortcut_trigger",
-        json!({ "id": "ptt", "trigger": "BTN_SIDE" }),
+        json!({ "request_id": "gs-req-1", "id": "ptt", "trigger": "BTN_SIDE" }),
     )
     .expect("set mouse4");
     mgr.on_action(
         id,
         "toggle_shortcut",
-        json!({ "id": "ptt", "checked": true }),
+        json!({ "request_id": "gs-req-1", "id": "ptt", "checked": true }),
     )
     .expect("ensure enabled");
 
@@ -1024,12 +1032,32 @@ fn portal_picker_remote_desktop_standalone_and_combined_flows() {
     assert!(find_node_by_key(&tree, "portal-rd-device:4").is_none());
     assert!(find_node_by_key(&tree, "portal-candidate-grid").is_none());
 
-    // Attempting to enable unrequested Touchscreen bit (4) is ignored.
-    mgr.on_action(id, "toggle_device", json!({ "bit": 4, "checked": true }))
-        .expect("ignore unrequested bit");
-    // Uncheck Keyboard (1), keeping Pointer (2).
-    mgr.on_action(id, "toggle_device", json!({ "bit": 1, "checked": false }))
-        .expect("uncheck keyboard");
+    // Default-OFF permissions keep Allow disabled until explicitly granted.
+    assert!(matches!(
+        find_node_by_key(&tree, "portal-share-btn"),
+        Some(ViewNode::Button { disabled: true, .. })
+    ));
+
+    // Attempting to enable unrequested Touchscreen bit (4) or stale request_id is ignored.
+    mgr.on_action(
+        id,
+        "toggle_device",
+        json!({ "request_id": "stale", "bit": 2, "checked": true }),
+    )
+    .expect("ignore stale request_id");
+    mgr.on_action(
+        id,
+        "toggle_device",
+        json!({ "request_id": "rd-standalone-1", "bit": 4, "checked": true }),
+    )
+    .expect("ignore unrequested bit");
+    // Explicitly enable Pointer (2) only.
+    mgr.on_action(
+        id,
+        "toggle_device",
+        json!({ "request_id": "rd-standalone-1", "bit": 2, "checked": true }),
+    )
+    .expect("enable pointer");
     mgr.on_action(id, "toggle_persist", json!({ "checked": true }))
         .expect("enable persist");
     bridge.clear_calls();
@@ -1081,7 +1109,24 @@ fn portal_picker_remote_desktop_standalone_and_combined_flows() {
     );
     assert!(matches!(
         find_node_by_key(&comb_tree, "portal-share-btn"),
-        Some(ViewNode::Button { disabled: true, .. })
+        Some(ViewNode::Button {
+            disabled: true,
+            label,
+            ..
+        }) if label == "Share"
+    ));
+    for bit in [1, 2, 4] {
+        mgr.on_action(
+            id,
+            "toggle_device",
+            json!({ "request_id": "rd-combined-1", "bit": bit, "checked": true }),
+        )
+        .expect("enable device");
+    }
+    let ready_tree = mgr.render_modal(id, &ctx).expect("render combined ready");
+    assert!(matches!(
+        find_node_by_key(&ready_tree, "portal-share-btn"),
+        Some(ViewNode::Button { label, .. }) if label == "Share & Allow"
     ));
     press_key(&mut mgr, "Space");
     bridge.clear_calls();
@@ -1136,23 +1181,42 @@ fn portal_picker_input_capture_consent_and_subset_flow() {
     assert!(find_node_by_key(&tree, "portal-rd-device:4").is_none());
     assert!(find_node_by_key(&tree, "portal-candidate-grid").is_none());
 
-    // Unrequested touchscreen bit is ignored.
-    mgr.on_action(id, "toggle_device", json!({ "bit": 4, "checked": true }))
-        .expect("ignore unrequested bit");
-    // Disabling all requested capabilities disables the Allow button.
-    mgr.on_action(id, "toggle_device", json!({ "bit": 1, "checked": false }))
-        .expect("disable kbd");
-    mgr.on_action(id, "toggle_device", json!({ "bit": 2, "checked": false }))
-        .expect("disable ptr");
+    // Default-OFF capabilities keep Allow disabled; footer displays release chord.
+    assert!(matches!(
+        find_node_by_key(&tree, "portal-share-btn"),
+        Some(ViewNode::Button { disabled: true, .. })
+    ));
+    assert_eq!(
+        text_value(&tree, "portal-footer-summary-text"),
+        "Release anytime with Super+Escape"
+    );
+
+    // Unrequested touchscreen bit and stale request_id are ignored.
+    mgr.on_action(
+        id,
+        "toggle_device",
+        json!({ "request_id": "ic-1", "bit": 4, "checked": true }),
+    )
+    .expect("ignore unrequested bit");
+    mgr.on_action(
+        id,
+        "toggle_device",
+        json!({ "request_id": "stale", "bit": 2, "checked": true }),
+    )
+    .expect("ignore stale request_id");
     let disabled_tree = mgr.render_modal(id, &ctx).expect("render disabled");
     assert!(matches!(
         find_node_by_key(&disabled_tree, "portal-share-btn"),
         Some(ViewNode::Button { disabled: true, .. })
     ));
 
-    // Re-enable pointer only, toggle persist, and confirm.
-    mgr.on_action(id, "toggle_device", json!({ "bit": 2, "checked": true }))
-        .expect("enable ptr");
+    // Enable pointer only, toggle persist, and confirm.
+    mgr.on_action(
+        id,
+        "toggle_device",
+        json!({ "request_id": "ic-1", "bit": 2, "checked": true }),
+    )
+    .expect("enable ptr");
     mgr.on_action(id, "toggle_persist", json!({ "checked": true }))
         .expect("enable persist");
     bridge.clear_calls();
@@ -1166,5 +1230,125 @@ fn portal_picker_input_capture_consent_and_subset_flow() {
         }),
         "expected input-capture confirm with capabilities=2; calls={:?}",
         bridge.lock_state().calls
+    );
+}
+
+#[test]
+fn portal_picker_normalizes_captured_keys_flags_duplicates_and_toggles_wallpaper_focus() {
+    let bridge = Arc::new(PortalMockBridge::default());
+    bridge.push_request(json!({
+        "request_id": "gs-norm-1",
+        "app_id": "org.example.Shortcuts",
+        "mode": "global-shortcuts",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": false,
+        "cursor_mode": 1,
+        "candidates": [],
+        "shortcuts": {
+            "configure_only": false,
+            "items": [
+                { "id": "a", "description": "Mute", "trigger": "CTRL+m", "enabled": true },
+                { "id": "b", "description": "Push", "trigger": "F9", "enabled": true }
+            ]
+        }
+    }));
+
+    let mut mgr = load_manager(Arc::clone(&bridge));
+    let ctx = default_modal_ctx();
+    let id = "kylver.portal-picker";
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open gs");
+
+    // Capture Debug-formatted Command('m') with ctrl=true on shortcut "b" -> "CTRL+m", flagging duplicate conflict.
+    mgr.on_action(
+        id,
+        "capture_shortcut",
+        json!({ "request_id": "gs-norm-1", "id": "b" }),
+    )
+    .expect("capture b");
+    assert!(mgr.on_modal_key(id, json!({ "key": "Command('m')", "ctrl": true })));
+    let dup_tree = mgr.render_modal(id, &ctx).expect("render dup");
+    assert!(matches!(
+        find_node_by_key(&dup_tree, "portal-shortcut-capture:b"),
+        Some(ViewNode::Button { label, .. }) if label == "CTRL+m"
+    ));
+    assert_eq!(
+        text_value(&dup_tree, "portal-shortcut-conflict:a"),
+        "Conflicts with another shortcut in this dialog"
+    );
+    assert_eq!(
+        text_value(&dup_tree, "portal-shortcut-conflict:b"),
+        "Conflicts with another shortcut in this dialog"
+    );
+
+    // Unmodified letter key is rejected during capture.
+    mgr.on_action(
+        id,
+        "capture_shortcut",
+        json!({ "request_id": "gs-norm-1", "id": "b" }),
+    )
+    .expect("re-capture b");
+    assert!(mgr.on_modal_key(id, json!({ "key": "a" })));
+    let still_cap = mgr.render_modal(id, &ctx).expect("still capturing");
+    assert!(matches!(
+        find_node_by_key(&still_cap, "portal-shortcut-capture:b"),
+        Some(ViewNode::Button { label, .. }) if label == "Press keys…"
+    ));
+    assert!(mgr.on_modal_key(id, json!({ "key": "Function(10)" })));
+    let fixed_tree = mgr.render_modal(id, &ctx).expect("render fixed");
+    assert!(matches!(
+        find_node_by_key(&fixed_tree, "portal-shortcut-capture:b"),
+        Some(ViewNode::Button { label, .. }) if label == "F10"
+    ));
+    assert!(find_node_by_key(&fixed_tree, "portal-shortcut-conflict:a").is_none());
+
+    mgr.on_action(id, "cancel", json!({ "request_id": "gs-norm-1" }))
+        .expect("cancel gs-norm-1");
+
+    // Wallpaper Tab moves focus to Cancel so Enter cancels instead of confirming.
+    bridge.push_request(json!({
+        "request_id": "wp-focus-1",
+        "app_id": "org.example.Viewer",
+        "mode": "wallpaper-preview",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": false,
+        "cursor_mode": 1,
+        "candidates": [],
+        "wallpaper": { "target": "background", "filename": "sky.png", "width": 800, "height": 600 }
+    }));
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open wp");
+    bridge.clear_calls();
+    press_key(&mut mgr, "Tab");
+    press_key(&mut mgr, "Enter");
+    assert!(
+        bridge.lock_state().calls.iter().any(|(d, m, p)| {
+            *d == ServiceDomain::Portal && m == "cancel" && p == &json!("wp-focus-1")
+        }),
+        "Tab then Enter on wallpaper preview must cancel; calls={:?}",
+        bridge.lock_state().calls
+    );
+
+    // InputCapture masks out Touchscreen bit (4) even when supplied in request payload.
+    bridge.push_request(json!({
+        "request_id": "ic-mask-1",
+        "app_id": "com.deskflow.Deskflow",
+        "mode": "input-capture",
+        "allow_monitors": false,
+        "allow_windows": false,
+        "multiple": false,
+        "allow_persist": false,
+        "cursor_mode": 1,
+        "candidates": [],
+        "input_capture": { "capabilities": 7, "release_chord": "Ctrl+Alt+Escape" }
+    }));
+    let _ = mgr.on_modal_open(id, json!({}), &ctx).expect("open ic");
+    let ic_tree = mgr.render_modal(id, &ctx).expect("render ic");
+    assert!(find_node_by_key(&ic_tree, "portal-rd-device:4").is_none());
+    assert_eq!(
+        text_value(&ic_tree, "portal-footer-summary-text"),
+        "Release anytime with Ctrl+Alt+Escape"
     );
 }

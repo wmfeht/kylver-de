@@ -163,6 +163,7 @@ mod stash_resume;
 mod surface_geometry;
 mod surface_outputs;
 mod theme;
+pub(crate) use theme::apply_portal_wallpaper_target;
 mod transparency;
 mod types;
 mod wayland_commit;

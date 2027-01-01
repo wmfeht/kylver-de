@@ -178,6 +178,7 @@ impl NestedBackend {
         self.state.poll_plugin_reloads();
         self.state.poll_hdr_runtime_events();
         let _ = self.state.poll_capture_completions();
+        let _ = self.state.poll_portal_wallpaper_requests();
         let (_, rec_events, rec_snap) = self.state.capture.poll_recorder_ipc(
             None,
             self.graphics.scene.capture_context_ref(),

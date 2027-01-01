@@ -134,10 +134,61 @@ pub(super) fn verify(
     }
 }
 
-#[must_use]
-pub fn verify_external_shell_peer(
+pub const PORTAL_BIN_NAME: &str = "kylver-portal";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalPortalTrustConfig {
+    pub expected_uid: Uid,
+    pub expected_exe: PathBuf,
+    pub allow_dynamic_resolve: bool,
+}
+
+impl ExternalPortalTrustConfig {
+    #[must_use]
+    pub fn for_current_user() -> Self {
+        let env_bin = std::env::var_os("KYLVER_PORTAL_BIN").map(PathBuf::from);
+        let current_exe = std::env::current_exe().ok();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        Self::for_current_user_with(env_bin.as_deref(), current_exe.as_deref(), home.as_deref())
+    }
+
+    pub(super) fn for_current_user_with(
+        env_bin: Option<&Path>,
+        current_exe: Option<&Path>,
+        home: Option<&Path>,
+    ) -> Self {
+        let has_env_bin = env_bin.is_some_and(|v| !v.as_os_str().is_empty());
+        let expected_exe = kylver_tokens::resolve_companion_binary_with(
+            PORTAL_BIN_NAME,
+            env_bin,
+            current_exe,
+            home,
+            true,
+        );
+        Self {
+            expected_uid: getuid(),
+            expected_exe,
+            allow_dynamic_resolve: !has_env_bin,
+        }
+    }
+}
+
+pub(super) fn effective_portal_expected_exe(
+    trust: &ExternalPortalTrustConfig,
+    current_exe: Option<&Path>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if trust.allow_dynamic_resolve {
+        kylver_tokens::resolve_companion_binary_with(PORTAL_BIN_NAME, None, current_exe, home, true)
+    } else {
+        trust.expected_exe.clone()
+    }
+}
+
+fn verify_peer_against_exe(
     stream: &UnixStream,
-    trust: &ExternalShellTrustConfig,
+    expected_uid: Uid,
+    expected_exe: &Path,
 ) -> TrustDecision {
     let Ok(ucred) = socket_peercred(stream) else {
         return TrustDecision::Untrusted {
@@ -152,21 +203,20 @@ pub fn verify_external_shell_peer(
         };
     }
 
-    if ucred.uid != trust.expected_uid {
+    if ucred.uid != expected_uid {
         return TrustDecision::Untrusted {
             reason: TrustRejectionReason::UidMismatch {
                 actual: ucred.uid.as_raw(),
-                expected: trust.expected_uid.as_raw(),
+                expected: expected_uid.as_raw(),
             },
         };
     }
 
-    let current_exe = std::env::current_exe().ok();
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let expected_exe = effective_expected_exe(trust, current_exe.as_deref(), home.as_deref());
-    let Ok(expected_exe_canon) = canonicalize_expected_exe(&expected_exe) else {
+    let Ok(expected_exe_canon) = canonicalize_expected_exe(expected_exe) else {
         return TrustDecision::Untrusted {
-            reason: TrustRejectionReason::CanonicalizationFailed { path: expected_exe },
+            reason: TrustRejectionReason::CanonicalizationFailed {
+                path: expected_exe.to_path_buf(),
+            },
         };
     };
 
@@ -177,15 +227,26 @@ pub fn verify_external_shell_peer(
         };
     };
 
-    let decision = verify(
+    verify(
         PeerIdentity {
             pid,
             uid: ucred.uid,
             peer_exe_link: &peer_exe_link,
         },
-        trust.expected_uid,
+        expected_uid,
         &expected_exe_canon,
-    );
+    )
+}
+
+#[must_use]
+pub fn verify_external_shell_peer(
+    stream: &UnixStream,
+    trust: &ExternalShellTrustConfig,
+) -> TrustDecision {
+    let current_exe = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let expected_exe = effective_expected_exe(trust, current_exe.as_deref(), home.as_deref());
+    let decision = verify_peer_against_exe(stream, trust.expected_uid, &expected_exe);
 
     if let TrustDecision::TrustedShell { pid, .. } = &decision
         && let Some(expected_unit) = trust.require_systemd_unit.as_deref()
@@ -193,6 +254,18 @@ pub fn verify_external_shell_peer(
         check_unit(*pid, expected_unit);
     }
     decision
+}
+
+#[must_use]
+pub fn verify_external_portal_peer(
+    stream: &UnixStream,
+    trust: &ExternalPortalTrustConfig,
+) -> TrustDecision {
+    let current_exe = std::env::current_exe().ok();
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let expected_exe =
+        effective_portal_expected_exe(trust, current_exe.as_deref(), home.as_deref());
+    verify_peer_against_exe(stream, trust.expected_uid, &expected_exe)
 }
 
 fn check_unit(pid: i32, expected_unit: &str) {
@@ -223,36 +296,76 @@ pub fn classify_accepted_client(
     mode: ShellOwnershipMode,
     trust: Option<&ExternalShellTrustConfig>,
 ) -> ClientState {
-    if mode != ShellOwnershipMode::ExternalSystemd {
-        return ClientState::default();
-    }
-    let Some(trust) = trust else {
-        warn!(
-            "ExternalSystemd shell ownership active without ExternalShellTrustConfig; treating client as untrusted"
-        );
-        return ClientState::default();
-    };
-    match verify_external_shell_peer(stream, trust) {
-        TrustDecision::TrustedShell { pid, exe } => {
-            info!(
-                pid,
-                exe = %exe.display(),
-                "authenticated external kylver-shell peer via SO_PEERCRED"
-            );
-            ClientState::trusted_external_shell(pid)
+    let portal_trust = ExternalPortalTrustConfig::for_current_user();
+    classify_accepted_client_with_portal(stream, mode, trust, Some(&portal_trust))
+}
+
+#[must_use]
+pub fn classify_accepted_client_with_portal(
+    stream: &UnixStream,
+    mode: ShellOwnershipMode,
+    shell_trust: Option<&ExternalShellTrustConfig>,
+    portal_trust: Option<&ExternalPortalTrustConfig>,
+) -> ClientState {
+    if mode == ShellOwnershipMode::ExternalSystemd {
+        match shell_trust {
+            None => {
+                warn!(
+                    "ExternalSystemd shell ownership active without ExternalShellTrustConfig; treating client as untrusted for shell role"
+                );
+            }
+            Some(trust) => match verify_external_shell_peer(stream, trust) {
+                TrustDecision::TrustedShell { pid, exe } => {
+                    info!(
+                        pid,
+                        exe = %exe.display(),
+                        "authenticated external kylver-shell peer via SO_PEERCRED"
+                    );
+                    return ClientState::trusted_external_shell(pid);
+                }
+                TrustDecision::Untrusted {
+                    reason: TrustRejectionReason::DeletedExecutable { ref exe },
+                } => {
+                    warn!(
+                        exe = %exe.display(),
+                        "rejected external shell peer running a deleted/upgraded executable; restart kylver.service and kylver-shell.service"
+                    );
+                }
+                TrustDecision::Untrusted { reason } => {
+                    debug!(
+                        ?reason,
+                        "accepted client did not match external kylver-shell"
+                    );
+                }
+            },
         }
-        TrustDecision::Untrusted { reason } => {
-            if let TrustRejectionReason::DeletedExecutable { ref exe } = reason {
+    }
+
+    if let Some(trust) = portal_trust {
+        match verify_external_portal_peer(stream, trust) {
+            TrustDecision::TrustedShell { pid, exe } => {
+                info!(
+                    pid,
+                    exe = %exe.display(),
+                    "authenticated kylver-portal peer via SO_PEERCRED"
+                );
+                return ClientState::trusted_external_portal(pid);
+            }
+            TrustDecision::Untrusted {
+                reason: TrustRejectionReason::DeletedExecutable { ref exe },
+            } => {
                 warn!(
                     exe = %exe.display(),
-                    "rejected external shell peer running a deleted/upgraded executable; restart kylver.service and kylver-shell.service"
+                    "rejected kylver-portal peer running a deleted/upgraded executable; restart kylver-portal"
                 );
-            } else {
+            }
+            TrustDecision::Untrusted { reason } => {
                 debug!(?reason, "accepted regular (untrusted) Wayland client");
             }
-            ClientState::default()
         }
     }
+
+    ClientState::default()
 }
 
 fn is_deleted_proc_exe(path: &Path) -> bool {

@@ -789,6 +789,7 @@ fn poll_runtime_reloads_and_outputs(rt: &mut DrmRuntime) {
     expire_vt_switch_hdr_recovery_if_due(rt, Instant::now());
     reapply_pending_device_config(rt);
     let _ = rt.state.poll_capture_completions();
+    let _ = rt.state.poll_portal_wallpaper_requests();
     sync_recorder_calloop_source(rt);
     rt.drain_retired_recording_pins();
     let evicted = rt.state.capture.take_evicted_recording_buffer_ids();

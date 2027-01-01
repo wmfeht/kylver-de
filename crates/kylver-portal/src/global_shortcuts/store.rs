@@ -1,13 +1,18 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    fs,
+    fs::OpenOptions,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::SystemTime,
 };
 
-use kylver_tokens::{AppShortcutsConfig, TokenError, user_app_shortcuts_path};
+use kylver_tokens::{
+    AppShortcutsConfig, TokenError, app_shortcuts::read_app_shortcuts_bytes_bounded,
+    user_app_shortcuts_path,
+};
+use tracing::warn;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FileFingerprint {
@@ -18,18 +23,24 @@ pub(super) struct FileFingerprint {
 
 impl FileFingerprint {
     fn read(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
-        let content = fs::read(path).ok()?;
+        let modified = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .ok()
+            .and_then(|f| f.metadata().ok())
+            .and_then(|m| m.modified().ok());
+        let content = read_app_shortcuts_bytes_bounded(path).ok()??;
         Some(Self {
-            len: meta.len(),
-            modified: meta.modified().ok(),
+            len: content.len() as u64,
+            modified,
             content,
         })
     }
 }
 
 enum StoreBacking {
-    Disk(PathBuf),
+    Disk { path: PathBuf, rmw_lock: Mutex<()> },
     Memory(Mutex<AppShortcutsConfig>),
 }
 
@@ -52,7 +63,10 @@ impl AppShortcutsStore {
     pub fn at_path(path: PathBuf) -> Self {
         let fp = FileFingerprint::read(&path);
         Self {
-            backing: Arc::new(StoreBacking::Disk(path)),
+            backing: Arc::new(StoreBacking::Disk {
+                path,
+                rmw_lock: Mutex::new(()),
+            }),
             last_fingerprint: Arc::new(Mutex::new(fp)),
         }
     }
@@ -68,20 +82,26 @@ impl AppShortcutsStore {
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         match self.backing.as_ref() {
-            StoreBacking::Disk(path) => Some(path.as_path()),
+            StoreBacking::Disk { path, .. } => Some(path.as_path()),
             StoreBacking::Memory(_) => None,
         }
     }
 
     pub fn load(&self) -> AppShortcutsConfig {
         match self.backing.as_ref() {
-            StoreBacking::Disk(path) => {
+            StoreBacking::Disk { path, .. } => {
                 let fp = FileFingerprint::read(path);
                 *self
                     .last_fingerprint
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = fp;
-                AppShortcutsConfig::load_from_path(path).unwrap_or_default()
+                match AppShortcutsConfig::load_from_path(path) {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        warn!(path = %path.display(), error = %err, "failed to load app-shortcuts.toml");
+                        AppShortcutsConfig::default()
+                    }
+                }
             }
             StoreBacking::Memory(cfg) => cfg
                 .lock()
@@ -95,10 +115,11 @@ impl AppShortcutsStore {
         mutate: impl FnOnce(&mut AppShortcutsConfig),
     ) -> Result<AppShortcutsConfig, TokenError> {
         match self.backing.as_ref() {
-            StoreBacking::Disk(path) => {
-                let mut cfg = AppShortcutsConfig::load_from_path(path).unwrap_or_default();
-                mutate(&mut cfg);
-                cfg.save_to_path(path)?;
+            StoreBacking::Disk { path, rmw_lock } => {
+                let _rmw = rmw_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let cfg = AppShortcutsConfig::update_file_locked(path, mutate)?;
                 let fp = FileFingerprint::read(path);
                 *self
                     .last_fingerprint
@@ -118,7 +139,7 @@ impl AppShortcutsStore {
 
     #[must_use]
     pub fn reload_if_changed(&self) -> Option<AppShortcutsConfig> {
-        let StoreBacking::Disk(path) = self.backing.as_ref() else {
+        let StoreBacking::Disk { path, .. } = self.backing.as_ref() else {
             return None;
         };
         let next_fp = FileFingerprint::read(path);
@@ -131,6 +152,12 @@ impl AppShortcutsStore {
         }
         *last = next_fp;
         drop(last);
-        Some(AppShortcutsConfig::load_from_path(path).unwrap_or_default())
+        match AppShortcutsConfig::load_from_path(path) {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                warn!(path = %path.display(), error = %err, "ignoring invalid app-shortcuts.toml reload");
+                None
+            }
+        }
     }
 }

@@ -53,12 +53,16 @@ export type ShortcutApprovalItem = {
 	preferred_trigger: string?,
 	enabled: boolean,
 	conflict: string?,
+	server_conflict: string?,
+	initial_trigger: string?,
 }
 
 local DEVICE_KEYBOARD = 1
 local DEVICE_POINTER = 2
 local DEVICE_TOUCH = 4
 local DEVICE_ALL_MASK = 7
+local DEVICE_IC_MASK = 3
+local MAX_DISPLAY_APP_ID_BYTES = 256
 
 export type PortalPickerState = {
 	opened: boolean,
@@ -73,12 +77,15 @@ export type PortalPickerState = {
 	cursor_mode: number,
 	candidates: { PortalCandidateItem },
 	wallpaper: WallpaperPreviewItem?,
+	wallpaper_focus: "apply" | "cancel",
 	shortcuts_configure_only: boolean,
 	shortcut_items: { ShortcutApprovalItem },
 	capturing_shortcut_index: number,
 	rd_requested_devices: number,
 	rd_granted_devices: number,
 	rd_has_screencast: boolean,
+	rd_device_focus_index: number,
+	ic_release_chord: string,
 	active_tab: "monitor" | "window",
 	focused_index: number,
 	selected_ids: { string },
@@ -301,11 +308,61 @@ local function parse_shortcut_items(raw: any): (boolean, { ShortcutApprovalItem 
 					preferred_trigger = pref,
 					enabled = raw_entry.enabled ~= false,
 					conflict = conflict,
+					server_conflict = conflict,
+					initial_trigger = trig,
 				})
 			end
 		end
 	end
 	return configure_only, out
+end
+
+local function sanitize_display_text(raw: string, max_bytes: number): string
+	local stripped = string.gsub(raw, "[%c]", "")
+	stripped = string.gsub(stripped, "\226\128[\139-\143\168-\174]", "")
+	stripped = string.gsub(stripped, "\226\129[\160-\169]", "")
+	stripped = string.gsub(stripped, "\239\187\191", "")
+	stripped = trim(stripped)
+	if #stripped > max_bytes then
+		return string.sub(stripped, 1, max_bytes)
+	end
+	return stripped
+end
+
+local function recompute_shortcut_conflicts(state: PortalPickerState)
+	local counts: { [string]: number } = {}
+	for _, item in ipairs(state.shortcut_items) do
+		local norm = string.upper(trim(item.trigger))
+		if item.enabled and norm ~= "" then
+			counts[norm] = (counts[norm] or 0) + 1
+		end
+	end
+	for _, item in ipairs(state.shortcut_items) do
+		local norm = string.upper(trim(item.trigger))
+		if item.enabled and norm ~= "" and (counts[norm] or 0) > 1 then
+			item.conflict = "another shortcut in this dialog"
+		elseif item.server_conflict ~= nil and trim(item.trigger) == trim(item.initial_trigger or "") then
+			item.conflict = item.server_conflict
+		else
+			item.conflict = nil
+		end
+	end
+end
+
+local function requested_device_bits(state: PortalPickerState): { number }
+	local out: { number } = {}
+	local mask = if state.mode == "input-capture" then DEVICE_IC_MASK else DEVICE_ALL_MASK
+	local req = bit32.band(state.rd_requested_devices, mask)
+	if bit32.band(req, DEVICE_KEYBOARD) ~= 0 then
+		table.insert(out, DEVICE_KEYBOARD)
+	end
+	if bit32.band(req, DEVICE_POINTER) ~= 0 then
+		table.insert(out, DEVICE_POINTER)
+	end
+	if bit32.band(req, DEVICE_TOUCH) ~= 0 then
+		table.insert(out, DEVICE_TOUCH)
+	end
+	return out
 end
 
 local function json_escape_string(s: string): string
@@ -382,13 +439,80 @@ local function is_modifier_only_key(key: string): boolean
 		or key == "Meta_R"
 end
 
+local KEY_NAME_MAP: { [string]: string? } = {
+	ArrowUp = "Up",
+	ArrowDown = "Down",
+	ArrowLeft = "Left",
+	ArrowRight = "Right",
+	PageUp = "Prior",
+	PageDown = "Next",
+	Enter = "Return",
+	Backspace = "BackSpace",
+	Delete = "Delete",
+	Escape = "Escape",
+	Tab = "Tab",
+	Home = "Home",
+	End = "End",
+	Space = "space",
+	[" "] = "space",
+}
+
+local function normalize_captured_key(raw: string): string?
+	local mapped = KEY_NAME_MAP[raw]
+	if mapped ~= nil then
+		return mapped
+	end
+	local cmd_char = string.match(raw, "^Command%('(.)'%)$")
+	if cmd_char ~= nil then
+		return string.lower(cmd_char)
+	end
+	local ch_str = string.match(raw, "^Character%(\"(.)\"%)$")
+	if ch_str ~= nil then
+		return ch_str
+	end
+	local fn_num = string.match(raw, "^Function%((%d+)%)$")
+	if fn_num ~= nil then
+		return "F" .. fn_num
+	end
+	if string.match(raw, "^F%d+$") ~= nil then
+		return raw
+	end
+	if string.match(raw, "^XF86[%w_]+$") ~= nil then
+		return raw
+	end
+	if #raw == 1 then
+		return raw
+	end
+	if is_modifier_only_key(raw) then
+		return raw
+	end
+	return nil
+end
+
+local function is_safe_unmodified_key(key_token: string): boolean
+	if string.match(key_token, "^F%d+$") ~= nil then
+		return true
+	end
+	if string.match(key_token, "^XF86[%w_]+$") ~= nil then
+		return true
+	end
+	if is_modifier_only_key(key_token) then
+		return true
+	end
+	return false
+end
+
 local function format_captured_trigger(ev: any): string?
 	local raw_key = if type(ev.key) == "string" then trim(ev.key) else ""
 	if raw_key == "" then
 		return nil
 	end
-	if is_modifier_only_key(raw_key) then
-		return raw_key
+	local key_token = normalize_captured_key(raw_key)
+	if key_token == nil then
+		return nil
+	end
+	if is_modifier_only_key(key_token) then
+		return key_token
 	end
 	local mods = if type(ev.mods) == "table" then ev.mods else nil
 	local parts: { string } = {}
@@ -410,7 +534,9 @@ local function format_captured_trigger(ev: any): string?
 	if has_super then
 		table.insert(parts, "LOGO")
 	end
-	local key_token = if raw_key == " " or raw_key == "Space" then "space" else raw_key
+	if #parts == 0 and not is_safe_unmodified_key(key_token) then
+		return nil
+	end
 	table.insert(parts, key_token)
 	return table.concat(parts, "+")
 end
@@ -421,7 +547,9 @@ local function apply_request(state: PortalPickerState, req: any)
 
 	state.request_id = req_id
 	state.resolved = false
-	state.app_id = if type(req.app_id) == "string" then trim(req.app_id) else ""
+	state.app_id = if type(req.app_id) == "string"
+		then sanitize_display_text(req.app_id, MAX_DISPLAY_APP_ID_BYTES)
+		else ""
 	local wallpaper = parse_wallpaper_preview(req.wallpaper)
 	local is_wallpaper = req.mode == "wallpaper-preview" or wallpaper ~= nil
 	if is_wallpaper then
@@ -445,6 +573,9 @@ local function apply_request(state: PortalPickerState, req: any)
 		state.selected_ids = { "wallpaper" }
 		state.persist = false
 		state.focused_index = 0
+		if is_new then
+			state.wallpaper_focus = "apply"
+		end
 		return
 	end
 
@@ -498,7 +629,8 @@ local function apply_request(state: PortalPickerState, req: any)
 			state.candidates = {}
 		end
 		if is_new then
-			state.rd_granted_devices = req_devices
+			state.rd_granted_devices = 0
+			state.rd_device_focus_index = if req_devices ~= 0 then 1 else 0
 			state.selected_ids = {}
 			state.persist = false
 			if has_sc then
@@ -537,8 +669,11 @@ local function apply_request(state: PortalPickerState, req: any)
 		state.capturing_shortcut_index = 0
 		local ic: any = if type(req.input_capture) == "table" then req.input_capture else {}
 		local req_caps = if type(ic.capabilities) == "number"
-			then bit32.band(math.floor(ic.capabilities), DEVICE_ALL_MASK)
+			then bit32.band(math.floor(ic.capabilities), DEVICE_IC_MASK)
 			else 0
+		state.ic_release_chord = if type(ic.release_chord) == "string" and trim(ic.release_chord) ~= ""
+			then sanitize_display_text(ic.release_chord, 64)
+			else "Super+Escape"
 		state.rd_requested_devices = req_caps
 		state.rd_has_screencast = false
 		state.allow_monitors = false
@@ -548,7 +683,8 @@ local function apply_request(state: PortalPickerState, req: any)
 		state.cursor_mode = 1
 		state.candidates = {}
 		if is_new then
-			state.rd_granted_devices = req_caps
+			state.rd_granted_devices = 0
+			state.rd_device_focus_index = if req_caps ~= 0 then 1 else 0
 			state.selected_ids = {}
 			state.persist = false
 			state.focused_index = 0
@@ -735,12 +871,15 @@ function M.init(_ctx: any): PortalPickerState
 		cursor_mode = 1,
 		candidates = {},
 		wallpaper = nil,
+		wallpaper_focus = "apply",
 		shortcuts_configure_only = false,
 		shortcut_items = {},
 		capturing_shortcut_index = 0,
 		rd_requested_devices = 0,
 		rd_granted_devices = 0,
 		rd_has_screencast = false,
+		rd_device_focus_index = 0,
+		ic_release_chord = "Super+Escape",
 		active_tab = "monitor",
 		focused_index = 0,
 		selected_ids = {},
@@ -864,7 +1003,7 @@ function M.on_key(state: PortalPickerState, ev: any): (boolean, string?)
 			local item = state.shortcut_items[state.capturing_shortcut_index]
 			if captured ~= nil and item ~= nil then
 				item.trigger = captured
-				item.conflict = nil
+				recompute_shortcut_conflicts(state)
 				state.capturing_shortcut_index = 0
 				state.selected_ids = { encode_shortcut_decisions(state.shortcut_items) }
 			end
@@ -880,16 +1019,78 @@ function M.on_key(state: PortalPickerState, ev: any): (boolean, string?)
 		elseif key == "ArrowUp" or key == "Up" then
 			state.focused_index = state.focused_index - 1
 			clamp_focus(state, #state.shortcut_items)
-			return true, nil
+			local item = state.shortcut_items[state.focused_index]
+			return true, if item ~= nil then ("portal-shortcut-row:" .. item.id) else nil
 		elseif key == "ArrowDown" or key == "Down" then
 			state.focused_index = state.focused_index + 1
 			clamp_focus(state, #state.shortcut_items)
-			return true, nil
+			local item = state.shortcut_items[state.focused_index]
+			return true, if item ~= nil then ("portal-shortcut-row:" .. item.id) else nil
 		elseif space then
 			local item = state.shortcut_items[state.focused_index]
 			if item ~= nil then
 				item.enabled = not item.enabled
+				recompute_shortcut_conflicts(state)
 				state.selected_ids = { encode_shortcut_decisions(state.shortcut_items) }
+				return true, "portal-shortcut-row:" .. item.id
+			end
+			return true, nil
+		end
+		return false, nil
+	end
+
+	if state.mode == "wallpaper-preview" then
+		if key == "Escape" or key == "Esc" then
+			cancel_and_close(state, "escape")
+			return true, nil
+		elseif key == "Tab" or key == "ISO_Left_Tab" or key == "ArrowLeft" or key == "Left" or key == "ArrowRight" or key == "Right" then
+			state.wallpaper_focus = if state.wallpaper_focus == "apply" then "cancel" else "apply"
+			return true, if state.wallpaper_focus == "apply" then "portal-apply-btn" else "portal-cancel-btn"
+		elseif key == "Enter" or key == "Return" or key == "KP_Enter" then
+			if state.wallpaper_focus == "cancel" then
+				cancel_and_close(state, "escape")
+			else
+				state.selected_ids = { "wallpaper" }
+				confirm_and_close(state)
+			end
+			return true, nil
+		end
+		return false, nil
+	end
+
+	if state.mode == "input-capture" or (state.mode == "remote-desktop" and not state.rd_has_screencast) then
+		local bits = requested_device_bits(state)
+		if key == "Escape" or key == "Esc" then
+			cancel_and_close(state, "escape")
+			return true, nil
+		elseif key == "Tab" or key == "ArrowDown" or key == "Down" then
+			if #bits > 0 then
+				state.rd_device_focus_index = (state.rd_device_focus_index % #bits) + 1
+				return true, "portal-rd-device:" .. tostring(bits[state.rd_device_focus_index])
+			end
+			return false, nil
+		elseif key == "ISO_Left_Tab" or key == "ArrowUp" or key == "Up" then
+			if #bits > 0 then
+				state.rd_device_focus_index = ((state.rd_device_focus_index - 2) % #bits) + 1
+				return true, "portal-rd-device:" .. tostring(bits[state.rd_device_focus_index])
+			end
+			return false, nil
+		elseif space then
+			local bit = bits[state.rd_device_focus_index]
+			if bit ~= nil then
+				if bit32.band(state.rd_granted_devices, bit) ~= 0 then
+					state.rd_granted_devices = bit32.band(state.rd_granted_devices, bit32.bnot(bit))
+				else
+					state.rd_granted_devices = bit32.bor(state.rd_granted_devices, bit)
+				end
+				return true, "portal-rd-device:" .. tostring(bit)
+			end
+			return false, nil
+		elseif key == "Enter" or key == "Return" or key == "KP_Enter" then
+			if state.mode == "input-capture" then
+				confirm_input_capture_and_close(state)
+			else
+				confirm_remote_desktop_and_close(state)
 			end
 			return true, nil
 		end
@@ -902,14 +1103,10 @@ function M.on_key(state: PortalPickerState, ev: any): (boolean, string?)
 	elseif key == "Enter" or key == "Return" or key == "KP_Enter" then
 		if state.mode == "remote-desktop" then
 			confirm_remote_desktop_and_close(state)
-		elseif state.mode == "input-capture" then
-			confirm_input_capture_and_close(state)
 		else
 			confirm_and_close(state)
 		end
 		return true, nil
-	elseif state.mode == "wallpaper-preview" or state.mode == "input-capture" or (state.mode == "remote-desktop" and not state.rd_has_screencast) then
-		return false, nil
 	elseif key == "Tab" or key == "ISO_Left_Tab" then
 		toggle_tab(state)
 	elseif not delta and not space then
@@ -959,10 +1156,19 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 		state.selected_ids = { encode_shortcut_decisions(state.shortcut_items) }
 		confirm_and_close(state)
 	elseif action_id == "toggle_device" then
-		if (state.mode ~= "remote-desktop" and state.mode ~= "input-capture") or type(payload) ~= "table" or type(payload.bit) ~= "number" then
+		if (state.mode ~= "remote-desktop" and state.mode ~= "input-capture") or state.request_id == "" or type(payload) ~= "table" or type(payload.bit) ~= "number" then
+			return
+		end
+		if payload.request_id ~= state.request_id then
 			return
 		end
 		local bit = math.floor(payload.bit)
+		if bit ~= DEVICE_KEYBOARD and bit ~= DEVICE_POINTER and bit ~= DEVICE_TOUCH then
+			return
+		end
+		if state.mode == "input-capture" and bit == DEVICE_TOUCH then
+			return
+		end
 		if bit32.band(state.rd_requested_devices, bit) == 0 then
 			return
 		end
@@ -991,7 +1197,10 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 		end
 		confirm_input_capture_and_close(state)
 	elseif action_id == "toggle_shortcut" then
-		if state.mode ~= "global-shortcuts" or type(payload) ~= "table" or type(payload.id) ~= "string" then
+		if state.mode ~= "global-shortcuts" or state.request_id == "" or type(payload) ~= "table" or type(payload.id) ~= "string" then
+			return
+		end
+		if payload.request_id ~= state.request_id then
 			return
 		end
 		for _, item in ipairs(state.shortcut_items) do
@@ -999,12 +1208,16 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 				item.enabled = if type(payload.checked) == "boolean"
 					then payload.checked
 					else not item.enabled
+				recompute_shortcut_conflicts(state)
 				state.selected_ids = { encode_shortcut_decisions(state.shortcut_items) }
 				return
 			end
 		end
 	elseif action_id == "capture_shortcut" then
-		if state.mode ~= "global-shortcuts" or type(payload) ~= "table" or type(payload.id) ~= "string" then
+		if state.mode ~= "global-shortcuts" or state.request_id == "" or type(payload) ~= "table" or type(payload.id) ~= "string" then
+			return
+		end
+		if payload.request_id ~= state.request_id then
 			return
 		end
 		for idx, item in ipairs(state.shortcut_items) do
@@ -1015,14 +1228,17 @@ function M.on_action(state: PortalPickerState, action_id: string, payload: any)
 			end
 		end
 	elseif action_id == "set_shortcut_trigger" then
-		if state.mode ~= "global-shortcuts" or type(payload) ~= "table" or type(payload.id) ~= "string" then
+		if state.mode ~= "global-shortcuts" or state.request_id == "" or type(payload) ~= "table" or type(payload.id) ~= "string" then
+			return
+		end
+		if payload.request_id ~= state.request_id then
 			return
 		end
 		local next_trigger = if type(payload.trigger) == "string" then trim(payload.trigger) else ""
 		for _, item in ipairs(state.shortcut_items) do
 			if item.id == payload.id then
 				item.trigger = next_trigger
-				item.conflict = nil
+				recompute_shortcut_conflicts(state)
 				state.capturing_shortcut_index = 0
 				state.selected_ids = { encode_shortcut_decisions(state.shortcut_items) }
 				return
@@ -1950,16 +2166,24 @@ local function render_wallpaper_preview_modal(state: PortalPickerState, ctx: any
 		}),
 	})
 
-	local body = ui.col({
-		key = "portal-body",
+	local body_max_h = math.max(120, outer_h - header_h - footer_h - 2)
+	local body = ui.scroll({
+		key = "portal-body-scroll",
 		width = width,
-		padding = { v = BODY_PAD_V, h = BODY_PAD_H },
-		gap = SECTION_GAP,
-		bg = body_bg,
+		max_height = body_max_h,
+		axis = "vertical",
 	}, {
-		requester_block,
-		preview_frame,
-		meta_block,
+		ui.col({
+			key = "portal-body",
+			width = width,
+			padding = { v = BODY_PAD_V, h = BODY_PAD_H },
+			gap = SECTION_GAP,
+			bg = body_bg,
+		}, {
+			requester_block,
+			preview_frame,
+			meta_block,
+		}),
 	})
 
 	local footer_summary = ui.row({
@@ -1997,11 +2221,12 @@ local function render_wallpaper_preview_modal(state: PortalPickerState, ctx: any
 		ui.button({
 			key = "portal-cancel-btn",
 			label = "Cancel",
+			a11y_label = "Cancel wallpaper change",
 			variant = "default",
 			bg = body_bg,
 			color = "text.strong",
-			border_width = 1,
-			border_color = "text.muted",
+			border_width = if state.wallpaper_focus == "cancel" then 2 else 1,
+			border_color = if state.wallpaper_focus == "cancel" then "border.focus" else "text.muted",
 			hover_bg = "hover",
 			padding = { v = 6, h = 14 },
 			font_size = 12,
@@ -2010,11 +2235,12 @@ local function render_wallpaper_preview_modal(state: PortalPickerState, ctx: any
 		ui.button({
 			key = "portal-apply-btn",
 			label = "Apply",
+			a11y_label = "Apply wallpaper",
 			variant = "default",
 			bg = "surface.accent",
 			color = "text.inverse",
-			border_width = 1,
-			border_color = "surface.accent",
+			border_width = if state.wallpaper_focus == "apply" then 2 else 1,
+			border_color = if state.wallpaper_focus == "apply" then "border.focus" else "surface.accent",
 			padding = { v = 6, h = 16 },
 			font_size = 12,
 			on_press = ui.action("confirm_wallpaper", { request_id = state.request_id }),
@@ -2094,7 +2320,7 @@ local function render_shortcut_row(
 				}),
 				ui.text(item.id, {
 					key = "portal-shortcut-id:" .. item.id,
-					color = "text.muted",
+					color = "text.base",
 					font_size = 11,
 					ellipsize = true,
 				}),
@@ -2107,20 +2333,22 @@ local function render_shortcut_row(
 				ui.button({
 					key = "portal-shortcut-capture:" .. item.id,
 					label = chip_label,
+					a11y_label = "Rebind shortcut " .. item.description,
 					variant = "default",
 					bg = chip_bg,
 					color = chip_color,
 					border_width = 1,
 					border_color = chip_border,
-					padding = { v = 4, h = 10 },
+					padding = { v = 5, h = 10 },
 					font_size = 12,
-					on_press = ui.action("capture_shortcut", { id = item.id }),
+					on_press = ui.action("capture_shortcut", { request_id = state.request_id, id = item.id }),
 				}),
 				ui.toggle({
 					key = "portal-shortcut-toggle:" .. item.id,
 					label = "",
+					a11y_label = "Enable shortcut " .. item.description,
 					checked = item.enabled,
-					on_change = ui.action("toggle_shortcut", { id = item.id }),
+					on_change = ui.action("toggle_shortcut", { request_id = state.request_id, id = item.id }),
 				}),
 			}),
 		}),
@@ -2137,38 +2365,44 @@ local function render_shortcut_row(
 				ui.button({
 					key = "portal-shortcut-mouse4:" .. item.id,
 					label = "Mouse 4",
+					a11y_label = "Bind " .. item.description .. " to Mouse 4",
 					variant = "default",
 					bg = chrome_bg,
 					color = "text.base",
 					border_width = 1,
 					border_color = "border.subtle",
-					padding = { v = 3, h = 8 },
+					min_height = 24,
+					padding = { v = 5, h = 10 },
 					font_size = 11,
-					on_press = ui.action("set_shortcut_trigger", { id = item.id, trigger = "BTN_SIDE" }),
+					on_press = ui.action("set_shortcut_trigger", { request_id = state.request_id, id = item.id, trigger = "BTN_SIDE" }),
 				}),
 				ui.button({
 					key = "portal-shortcut-mouse5:" .. item.id,
 					label = "Mouse 5",
+					a11y_label = "Bind " .. item.description .. " to Mouse 5",
 					variant = "default",
 					bg = chrome_bg,
 					color = "text.base",
 					border_width = 1,
 					border_color = "border.subtle",
-					padding = { v = 3, h = 8 },
+					min_height = 24,
+					padding = { v = 5, h = 10 },
 					font_size = 11,
-					on_press = ui.action("set_shortcut_trigger", { id = item.id, trigger = "BTN_EXTRA" }),
+					on_press = ui.action("set_shortcut_trigger", { request_id = state.request_id, id = item.id, trigger = "BTN_EXTRA" }),
 				}),
 				ui.button({
 					key = "portal-shortcut-clear:" .. item.id,
 					label = "Clear",
+					a11y_label = "Clear binding for " .. item.description,
 					variant = "default",
 					bg = chrome_bg,
 					color = "text.base",
 					border_width = 1,
 					border_color = "border.subtle",
-					padding = { v = 3, h = 8 },
+					min_height = 24,
+					padding = { v = 5, h = 10 },
 					font_size = 11,
-					on_press = ui.action("set_shortcut_trigger", { id = item.id, trigger = "" }),
+					on_press = ui.action("set_shortcut_trigger", { request_id = state.request_id, id = item.id, trigger = "" }),
 				}),
 			})
 		)
@@ -2329,7 +2563,7 @@ local function render_global_shortcuts_modal(state: PortalPickerState, ctx: any)
 	}, {
 		ui.text("Click a shortcut to rebind or press Esc to cancel capture", {
 			key = "portal-shortcuts-hint",
-			color = "text.muted",
+			color = "text.base",
 			font_size = 11,
 			flex = 1,
 			min_width = 0,
@@ -2343,6 +2577,7 @@ local function render_global_shortcuts_modal(state: PortalPickerState, ctx: any)
 			ui.button({
 				key = "portal-cancel-btn",
 				label = "Cancel",
+				a11y_label = "Cancel shortcut approval",
 				variant = "default",
 				bg = body_bg,
 				color = "text.strong",
@@ -2351,11 +2586,12 @@ local function render_global_shortcuts_modal(state: PortalPickerState, ctx: any)
 				hover_bg = "hover",
 				padding = { v = 6, h = 14 },
 				font_size = 12,
-				on_press = ui.action("cancel"),
+				on_press = ui.action("cancel", { request_id = state.request_id }),
 			}),
 			ui.button({
 				key = "portal-shortcuts-confirm-btn",
 				label = confirm_label,
+				a11y_label = confirm_label .. " global shortcuts",
 				variant = "default",
 				bg = "surface.accent",
 				color = "text.inverse",
@@ -2390,7 +2626,8 @@ local function render_device_permission_row(
 	desc: string,
 	content_width: number,
 	card_radius: number,
-	chrome_bg: string
+	chrome_bg: string,
+	focused: boolean
 ): ViewNode
 	local checked = bit32.band(state.rd_granted_devices, bit) ~= 0
 	return ui.row({
@@ -2402,8 +2639,8 @@ local function render_device_permission_row(
 		justify = "space-between",
 		radius = card_radius,
 		bg = chrome_bg,
-		border_width = 1,
-		border_color = if checked then "accent" else "border.subtle",
+		border_width = if focused then 2 else 1,
+		border_color = if focused then "border.focus" elseif checked then "accent" else "border.subtle",
 	}, {
 		ui.row({
 			key = "portal-rd-device-info:" .. tostring(bit),
@@ -2443,7 +2680,7 @@ local function render_device_permission_row(
 			label = "",
 			a11y_label = title,
 			checked = checked,
-			on_change = ui.action("toggle_device", { bit = bit }),
+			on_change = ui.action("toggle_device", { request_id = state.request_id, bit = bit }),
 		}),
 	})
 end
@@ -2452,7 +2689,8 @@ local function render_device_permissions_section(
 	state: PortalPickerState,
 	content_width: number,
 	card_radius: number,
-	chrome_bg: string
+	chrome_bg: string,
+	scale: number
 ): (ViewNode?, number)
 	if (state.mode ~= "remote-desktop" and state.mode ~= "input-capture") or state.rd_requested_devices == 0 then
 		return nil, 0
@@ -2462,11 +2700,13 @@ local function render_device_permissions_section(
 	local rows: { ViewNode } = {
 		ui.text(section_title, {
 			key = "portal-rd-section-label",
-			color = "text.muted",
+			color = "text.base",
 			font_size = 11,
 			font_weight = "bold",
 		}),
 	}
+	local bits = requested_device_bits(state)
+	local focused_bit = if not state.rd_has_screencast then bits[state.rd_device_focus_index] else nil
 	local row_count = 0
 	if bit32.band(state.rd_requested_devices, DEVICE_KEYBOARD) ~= 0 then
 		row_count = row_count + 1
@@ -2478,7 +2718,8 @@ local function render_device_permissions_section(
 			if is_capture then "Share keystrokes when captured" else "Send keystrokes and keyboard shortcuts",
 			content_width,
 			card_radius,
-			chrome_bg
+			chrome_bg,
+			focused_bit == DEVICE_KEYBOARD
 		))
 	end
 	if bit32.band(state.rd_requested_devices, DEVICE_POINTER) ~= 0 then
@@ -2491,23 +2732,25 @@ local function render_device_permissions_section(
 			if is_capture then "Share mouse movement, clicks, and scrolling" else "Move the cursor, click, and scroll",
 			content_width,
 			card_radius,
-			chrome_bg
+			chrome_bg,
+			focused_bit == DEVICE_POINTER
 		))
 	end
-	if bit32.band(state.rd_requested_devices, DEVICE_TOUCH) ~= 0 then
+	if not is_capture and bit32.band(state.rd_requested_devices, DEVICE_TOUCH) ~= 0 then
 		row_count = row_count + 1
 		table.insert(rows, render_device_permission_row(
 			state,
 			DEVICE_TOUCH,
 			"hand",
 			"Touchscreen",
-			if is_capture then "Share touch input when captured" else "Send touch gestures and taps",
+			"Send touch gestures and taps",
 			content_width,
 			card_radius,
-			chrome_bg
+			chrome_bg,
+			focused_bit == DEVICE_TOUCH
 		))
 	end
-	local approx_h = 18 + row_count * 58
+	local approx_h = math.ceil((18 + row_count * 58) * scale)
 	return ui.col({
 		key = "portal-rd-permissions",
 		width = content_width,
@@ -2547,7 +2790,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 	local body_bg = if is_light then "surface.raised" else "surface.base"
 
 	local requester_id = if state.app_id ~= "" then state.app_id else "Unknown application"
-	local perms_node, perms_height = render_device_permissions_section(state, content_width, card_radius, chrome_bg)
+	local perms_node, perms_height = render_device_permissions_section(state, content_width, card_radius, chrome_bg, scale)
 	local tabs = show_sources and state.allow_monitors and state.allow_windows
 	local header_h = math.max(40, math.ceil(22 * scale) + 2 * CHROME_PAD_V)
 	local requester_h = estimate_requester_height(requester_id, content_width, scale)
@@ -2760,17 +3003,26 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 		)
 	end
 
-	local body = ui.col({
+	local body_max_h = math.max(120, outer_h - header_h - footer_h - 2)
+	local body_col = ui.col({
 		key = "portal-body",
 		width = width,
 		padding = { v = BODY_PAD_V, h = BODY_PAD_H },
 		gap = SECTION_GAP,
 		bg = body_bg,
 	}, body_children)
+	local body = if is_remote or is_capture
+		then ui.scroll({
+			key = "portal-body-scroll",
+			width = width,
+			max_height = body_max_h,
+			axis = "vertical",
+		}, { body_col })
+		else body_col
 
 	local can_share = if is_remote or is_capture then can_confirm_remote_desktop(state) else #state.selected_ids >= 1
 	local share_label = if is_remote and state.rd_has_screencast
-		then "Share & Allow"
+		then (if state.rd_granted_devices > 0 then "Share & Allow" else "Share")
 		elseif is_remote or is_capture then "Allow"
 		elseif state.multiple and #state.selected_ids > 1
 		then ("Share (" .. tostring(#state.selected_ids) .. ")")
@@ -2799,7 +3051,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			hover_bg = "hover",
 			padding = { v = 6, h = 14 },
 			font_size = 12,
-			on_press = ui.action("cancel"),
+			on_press = ui.action("cancel", { request_id = state.request_id }),
 		}),
 		ui.button({
 			key = "portal-share-btn",
@@ -2844,7 +3096,7 @@ function M.render_modal(state: PortalPickerState, modal_ctx: any): any
 			}),
 			ui.text(
 				if is_capture
-					then "Input capture can be released anytime"
+					then ("Release anytime with " .. state.ic_release_chord)
 					else "Control access can be stopped anytime",
 				{
 					key = "portal-footer-summary-text",

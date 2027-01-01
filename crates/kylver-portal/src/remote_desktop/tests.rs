@@ -437,3 +437,108 @@ fn start_rollback_preserves_unselected_devices_for_screencast_only_session() {
     let (code, _) = rd.select_devices(None, &req_path, &sess_path, "com.example.Test", &dev_opts);
     assert_eq!(code, PORTAL_RESPONSE_SUCCESS);
 }
+
+#[test]
+fn translator_separates_touch_and_pointer_left_tracks_shift_and_rejects_unknown_stream() {
+    let mapper = KeysymMapper::default_us();
+    let streams = vec![StreamRegion {
+        node_id: 42,
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        mapping_id: "DP-1".to_owned(),
+    }];
+    let mut tr = RemoteInputTranslator::new(AVAILABLE_DEVICE_TYPES, streams, (1920, 1080), mapper);
+
+    // Unknown nonzero stream_id must be rejected instead of falling back to global coordinates.
+    assert!(
+        tr.translate(NormalizedInputEvent::PointerMotionAbsolute {
+            time_ms: 1,
+            stream_id: 99,
+            x: 10.0,
+            y: 20.0,
+        })
+        .is_empty()
+    );
+
+    // Touch and pointer left buttons are tracked separately.
+    let ptr_down = tr.translate(NormalizedInputEvent::PointerButton {
+        time_ms: 2,
+        button: 0x110,
+        pressed: true,
+    });
+    assert_eq!(ptr_down.len(), 1);
+    let touch_down = tr.translate(NormalizedInputEvent::TouchDown {
+        time_ms: 3,
+        stream_id: 42,
+        slot: 1,
+        x: 100.0,
+        y: 100.0,
+    });
+    assert!(
+        !touch_down
+            .iter()
+            .any(|c| matches!(c, VirtualInputCommand::PointerButton { .. }))
+    );
+    let ptr_up = tr.translate(NormalizedInputEvent::PointerButton {
+        time_ms: 4,
+        button: 0x110,
+        pressed: false,
+    });
+    assert!(ptr_up.is_empty(), "touch still holds left button");
+    let touch_up = tr.translate(NormalizedInputEvent::TouchUp {
+        time_ms: 5,
+        slot: 1,
+    });
+    assert_eq!(
+        touch_up,
+        vec![VirtualInputCommand::PointerButton {
+            time_ms: 5,
+            button: 0x110,
+            pressed: false,
+        }]
+    );
+
+    // Auto-shifted keysym released via raw keycode must release synthesized left shift.
+    let sym_down = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 6,
+        keysym: 0x0041,
+        pressed: true,
+    });
+    assert_eq!(
+        sym_down,
+        vec![
+            VirtualInputCommand::KeyboardKey {
+                time_ms: 6,
+                evdev_keycode: 42,
+                pressed: true,
+            },
+            VirtualInputCommand::KeyboardKey {
+                time_ms: 6,
+                evdev_keycode: 30,
+                pressed: true,
+            },
+        ]
+    );
+    let raw_up = tr.translate(NormalizedInputEvent::KeyboardKeycode {
+        time_ms: 7,
+        evdev_keycode: 30,
+        pressed: false,
+    });
+    assert_eq!(
+        raw_up,
+        vec![
+            VirtualInputCommand::KeyboardKey {
+                time_ms: 7,
+                evdev_keycode: 30,
+                pressed: false,
+            },
+            VirtualInputCommand::KeyboardKey {
+                time_ms: 7,
+                evdev_keycode: 42,
+                pressed: false,
+            },
+        ]
+    );
+}

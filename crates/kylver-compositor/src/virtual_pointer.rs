@@ -197,7 +197,16 @@ struct PendingPointerFrame {
 
 impl PendingPointerFrame {
     fn push_op(&mut self, op: PendingPointerOp) {
-        if self.ops.len() < MAX_PENDING_POINTER_OPS {
+        let is_release = matches!(
+            op,
+            PendingPointerOp::Button {
+                state: ButtonState::Released,
+                ..
+            }
+        );
+        if self.ops.len() < MAX_PENDING_POINTER_OPS
+            || (is_release && self.ops.len() < MAX_PENDING_POINTER_OPS * 2)
+        {
             self.ops.push(op);
         }
     }
@@ -432,6 +441,7 @@ fn flush_virtual_pointer_frame(state: &mut KylverState, id: VirtualPointerId) {
 
 fn release_button_on_seat(state: &mut KylverState, button: u32, silent_locked: bool) {
     if silent_locked || state.core.is_locked() {
+        state.clear_suppressed_pointer_button(button);
         let pointer = state.pointer.clone();
         pointer.button(
             state,

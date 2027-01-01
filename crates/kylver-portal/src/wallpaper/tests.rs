@@ -365,16 +365,20 @@ async fn backend_handles_preview_approve_cancel_unavailable_and_request_close() 
         )
         .await;
     assert_eq!(code, PORTAL_RESPONSE_SUCCESS);
+    let calls = bridge.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "org.example.Viewer");
+    assert_eq!(calls[0].2, WallpaperTarget::Background.as_wire());
+    let pinned = PathBuf::from(&calls[0].1);
+    assert!(
+        pinned.starts_with(&preview_root),
+        "expected pinned path under preview_root, got {}",
+        pinned.display()
+    );
+    assert_ne!(pinned, fs::canonicalize(&wp_path).expect("canon"));
     assert_eq!(
-        bridge.calls(),
-        vec![(
-            "org.example.Viewer".to_owned(),
-            fs::canonicalize(&wp_path)
-                .expect("canon")
-                .to_string_lossy()
-                .into_owned(),
-            WallpaperTarget::Background.as_wire(),
-        )]
+        fs::read(&pinned).expect("read pinned"),
+        fs::read(&wp_path).expect("read orig")
     );
 
     let unavailable = Arc::new(MockPreview::returning(Err(
@@ -417,4 +421,19 @@ async fn backend_handles_preview_approve_cancel_unavailable_and_request_close() 
         )
         .await;
     assert_eq!(code, PORTAL_RESPONSE_CANCELLED);
+}
+
+#[test]
+fn parse_file_uri_accepts_uppercase_scheme_and_strips_bidi_filename() {
+    assert_eq!(
+        parse_file_uri("FILE:///tmp/wall.png").expect("uppercase scheme"),
+        PathBuf::from("/tmp/wall.png")
+    );
+    let tmp = TempDirGuard::new("bidi");
+    let tricky = tmp.path().join("photo\u{202e}gnp.png");
+    save_test_image(&tricky, 16, 16, ImageFormat::Png);
+    let validated = validate_wallpaper_file(&tricky, false).expect("validate");
+    assert!(!validated.filename.contains('\u{202e}'));
+    assert_eq!(validated.extension, "png");
+    assert!(!validated.validated_bytes.is_empty());
 }

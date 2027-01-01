@@ -83,6 +83,8 @@ struct GlobalShortcutsSession {
     app_id: String,
     owner_bus_name: Option<String>,
     shortcuts: Vec<ShortcutDescriptor>,
+    cancel_token: RequestCancelToken,
+    forward_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct AutoApprovePromptClient;
@@ -215,6 +217,34 @@ impl GlobalShortcutsBackend {
         Ok(())
     }
 
+    pub async fn unregister(&self, connection: &Connection) {
+        let _ = connection
+            .object_server()
+            .remove::<GlobalShortcutsDbusInterface, _>(PORTAL_OBJECT_PATH)
+            .await;
+    }
+
+    pub fn clear_connection(&self) {
+        self.prompt.clear_connection();
+    }
+
+    pub fn close_all(&self) {
+        let removed: Vec<(String, GlobalShortcutsSession)> = {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain().collect()
+        };
+        for (session_key, mut session) in removed {
+            session.cancel_token.cancel();
+            if let Some(task) = session.forward_task.take() {
+                task.abort();
+            }
+            self.bridge.on_session_closed(&session_key, &session.app_id);
+        }
+    }
+
     #[must_use]
     pub fn spawn_config_watcher(&self, connection: Connection) -> ShortcutsConfigWatcherHandle {
         let (stop_tx, mut stop_rx) = oneshot::channel();
@@ -324,10 +354,20 @@ impl GlobalShortcutsBackend {
             return;
         };
         let backend = self.clone();
+        let session_key = session_handle.to_string();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
+            let task = handle.spawn(async move {
                 run_event_forwarder(backend, connection, session_handle, app_id, rx).await;
             });
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(session) = guard.get_mut(&session_key) {
+                session.forward_task = Some(task);
+            } else {
+                task.abort();
+            }
         }
     }
 
@@ -363,6 +403,8 @@ impl GlobalShortcutsBackend {
                     app_id: app_id.clone(),
                     owner_bus_name: owner_bus_name.clone(),
                     shortcuts: initial_shortcuts,
+                    cancel_token: RequestCancelToken::new(),
+                    forward_task: None,
                 },
             );
         }
@@ -375,7 +417,11 @@ impl GlobalShortcutsBackend {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&key_for_close);
-            if let Some(session) = removed {
+            if let Some(mut session) = removed {
+                session.cancel_token.cancel();
+                if let Some(task) = session.forward_task.take() {
+                    task.abort();
+                }
                 bridge_for_close.on_session_closed(&key_for_close, &session.app_id);
             }
         });
@@ -663,22 +709,10 @@ impl GlobalShortcutsBackend {
 
         let cfg = self.store.load();
         let req_ids: Vec<&str> = parsed.iter().map(|sc| sc.id.as_str()).collect();
-        let (final_descriptors, updated_cfg) = if cfg.has_all_shortcut_ids(&app_id, &req_ids) {
+        let (final_descriptors, pending_persist) = if cfg.has_all_shortcut_ids(&app_id, &req_ids) {
             let resolved = Self::resolve_saved_descriptors(&cfg, &app_id, &parsed);
-            if descriptions_differ(&cfg, &app_id, &resolved) {
-                let _ = self.store.update(|c| {
-                    for sc in &resolved {
-                        if let Some(entry) = c
-                            .apps
-                            .get_mut(&app_id)
-                            .and_then(|a| a.shortcuts.get_mut(&sc.id))
-                        {
-                            entry.description.clone_from(&sc.description);
-                        }
-                    }
-                });
-            }
-            (resolved, None)
+            let persist_desc = descriptions_differ(&cfg, &app_id, &resolved);
+            (resolved, if persist_desc { Some(Vec::new()) } else { None })
         } else {
             let items = Self::build_approval_items(&cfg, &app_id, &parsed);
             let request_id = bound_picker_request_id(handle.as_str());
@@ -707,10 +741,25 @@ impl GlobalShortcutsBackend {
                     return (PORTAL_RESPONSE_OTHER, HashMap::new());
                 }
             };
-            let saved_cfg = match self.store.update(|c| {
+            let descs: Vec<ShortcutDescriptor> =
+                applied.iter().map(|(sc, _, _)| sc.clone()).collect();
+            (descs, Some(applied))
+        };
+
+        let Some(bound_app_id) = self.replace_owned_shortcuts(
+            validated_session.as_str(),
+            ctx.caller_bus_name,
+            &final_descriptors,
+        ) else {
+            req_guard.finish().await;
+            return (PORTAL_RESPONSE_OTHER, HashMap::new());
+        };
+
+        let updated_cfg = match pending_persist {
+            Some(applied) if !applied.is_empty() => match self.store.update(|c| {
                 for (sc, raw_trigger, enabled) in &applied {
                     c.upsert_shortcut(
-                        &app_id,
+                        &bound_app_id,
                         &sc.id,
                         sc.description.clone(),
                         raw_trigger.clone(),
@@ -723,20 +772,22 @@ impl GlobalShortcutsBackend {
                     warn!(error = %err, "failed to persist app-shortcuts.toml");
                     None
                 }
-            };
-            (
-                applied.into_iter().map(|(sc, _, _)| sc).collect(),
-                saved_cfg,
-            )
-        };
-
-        let Some(bound_app_id) = self.replace_owned_shortcuts(
-            validated_session.as_str(),
-            ctx.caller_bus_name,
-            &final_descriptors,
-        ) else {
-            req_guard.finish().await;
-            return (PORTAL_RESPONSE_OTHER, HashMap::new());
+            },
+            Some(_) => {
+                let _ = self.store.update(|c| {
+                    for sc in &final_descriptors {
+                        if let Some(entry) = c
+                            .apps
+                            .get_mut(&bound_app_id)
+                            .and_then(|a| a.shortcuts.get_mut(&sc.id))
+                        {
+                            entry.description.clone_from(&sc.description);
+                        }
+                    }
+                });
+                None
+            }
+            None => None,
         };
 
         self.bridge.on_shortcuts_bound(
@@ -792,7 +843,16 @@ impl GlobalShortcutsBackend {
         }
         let items = Self::build_approval_items(&cfg, &app_id, &combined);
         let request_id = bound_picker_request_id(&format!("cfg:{}", validated_session.as_str()));
-        let cancel_token = RequestCancelToken::new();
+        let cancel_token = {
+            let guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(session) = guard.get(validated_session.as_str()) else {
+                return false;
+            };
+            session.cancel_token.clone()
+        };
         let Ok(Some(decisions)) = self
             .prompt
             .prompt_shortcuts(&request_id, &app_id, true, &items, &cancel_token)
@@ -803,10 +863,17 @@ impl GlobalShortcutsBackend {
         let Ok(applied) = Self::apply_decisions_to_descriptors(&combined, &decisions) else {
             return false;
         };
+        let updated: Vec<ShortcutDescriptor> =
+            applied.iter().map(|(sc, _, _)| sc.clone()).collect();
+        let Some(bound_app_id) =
+            self.replace_owned_shortcuts(validated_session.as_str(), ctx.caller_bus_name, &updated)
+        else {
+            return false;
+        };
         let updated_cfg = match self.store.update(|c| {
             for (sc, raw_trigger, enabled) in &applied {
                 c.upsert_shortcut(
-                    &app_id,
+                    &bound_app_id,
                     &sc.id,
                     sc.description.clone(),
                     raw_trigger.clone(),
@@ -819,12 +886,6 @@ impl GlobalShortcutsBackend {
                 warn!(error = %err, "failed to persist configured app-shortcuts.toml");
                 None
             }
-        };
-        let updated: Vec<ShortcutDescriptor> = applied.into_iter().map(|(sc, _, _)| sc).collect();
-        let Some(bound_app_id) =
-            self.replace_owned_shortcuts(validated_session.as_str(), ctx.caller_bus_name, &updated)
-        else {
-            return false;
         };
         self.bridge
             .on_shortcuts_bound(validated_session.as_str(), &bound_app_id, &updated);

@@ -142,6 +142,9 @@ impl RemoteDesktopDbusInterface {
         let Ok(evdev_btn) = u32::try_from(button) else {
             return;
         };
+        if state > 1 {
+            return;
+        }
         let sender = header.sender().map(|s| s.as_str());
         self.backend.dispatch_notify(
             sender,
@@ -149,7 +152,7 @@ impl RemoteDesktopDbusInterface {
             NormalizedInputEvent::PointerButton {
                 time_ms: super::now_ms(),
                 button: evdev_btn,
-                pressed: state != 0,
+                pressed: state == 1,
             },
             true,
         );
@@ -204,7 +207,7 @@ impl RemoteDesktopDbusInterface {
             NormalizedInputEvent::PointerAxisDiscrete {
                 time_ms: super::now_ms(),
                 axis: parsed_axis,
-                steps,
+                steps: steps.clamp(-64, 64),
             },
             true,
         );
@@ -222,6 +225,9 @@ impl RemoteDesktopDbusInterface {
         let Ok(evdev_keycode) = u32::try_from(keycode) else {
             return;
         };
+        if state > 1 {
+            return;
+        }
         let sender = header.sender().map(|s| s.as_str());
         self.backend.dispatch_notify(
             sender,
@@ -229,7 +235,7 @@ impl RemoteDesktopDbusInterface {
             NormalizedInputEvent::KeyboardKeycode {
                 time_ms: super::now_ms(),
                 evdev_keycode,
-                pressed: state != 0,
+                pressed: state == 1,
             },
             false,
         );
@@ -247,6 +253,9 @@ impl RemoteDesktopDbusInterface {
         let Ok(raw_sym) = u32::try_from(keysym) else {
             return;
         };
+        if state > 1 {
+            return;
+        }
         let sender = header.sender().map(|s| s.as_str());
         self.backend.dispatch_notify(
             sender,
@@ -254,7 +263,7 @@ impl RemoteDesktopDbusInterface {
             NormalizedInputEvent::KeyboardKeysym {
                 time_ms: super::now_ms(),
                 keysym: raw_sym,
-                pressed: state != 0,
+                pressed: state == 1,
             },
             false,
         );

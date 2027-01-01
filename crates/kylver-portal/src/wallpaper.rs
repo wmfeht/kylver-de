@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
-    collections::HashMap, fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf,
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::PathBuf,
     sync::Arc,
 };
 
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 use zbus::{
     Connection,
@@ -36,6 +41,7 @@ pub use validation::{
 };
 
 pub const WALLPAPER_VERSION: u32 = 1;
+pub const MAX_CONCURRENT_WALLPAPER_DECODES: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WallpaperTarget {
@@ -136,12 +142,82 @@ fn write_preview_png(
     Some((guard, path))
 }
 
+fn default_pinned_wallpaper_dir() -> Option<PathBuf> {
+    if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(state_home).join("kylver/portal-wallpapers"));
+    }
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(data_home).join("kylver/portal-wallpapers"));
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/state/kylver/portal-wallpapers"))
+}
+
+fn pin_validated_wallpaper_bytes(
+    pinned_root: Option<&std::path::Path>,
+    extension: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, std::io::Error> {
+    let dir = pinned_root
+        .map(std::path::Path::to_path_buf)
+        .or_else(default_pinned_wallpaper_dir)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "unable to resolve pinned portal wallpaper directory",
+            )
+        })?;
+    crate::restore_tokens::ensure_private_dir_strict(&dir).map_err(|err| match err {
+        crate::restore_tokens::PrivateDirError::Io(io_err) => io_err,
+        crate::restore_tokens::PrivateDirError::Symlink(path) => std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing symlink directory {}", path.display()),
+        ),
+    })?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let ext = match extension {
+        "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => extension,
+        _ => "png",
+    };
+    let final_path = dir.join(format!("wp-{hash:016x}-{}.{ext}", bytes.len()));
+    if let Ok(meta) = fs::symlink_metadata(&final_path)
+        && meta.file_type().is_file()
+        && meta.len() == bytes.len() as u64
+    {
+        return Ok(final_path);
+    }
+    let tmp_path = dir.join(format!(".tmp-{}-{hash:016x}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp_path)?;
+    let write_res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&tmp_path, &final_path)
+        });
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res.map(|()| final_path)
+}
+
 #[derive(Clone)]
 pub struct WallpaperBackend {
     requests: RequestRegistry,
     bridge: Arc<dyn WallpaperBridge>,
     preview: Arc<dyn WallpaperPreviewClient>,
     preview_root: Option<PathBuf>,
+    decode_permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for WallpaperBackend {
@@ -175,6 +251,7 @@ impl WallpaperBackend {
             bridge,
             preview,
             preview_root: None,
+            decode_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_WALLPAPER_DECODES)),
         }
     }
 
@@ -187,13 +264,23 @@ impl WallpaperBackend {
     pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
         let iface = WallpaperDbusInterface {
             backend: self.clone(),
-            connection: Some(connection.clone()),
         };
         let _ = connection
             .object_server()
             .at(PORTAL_OBJECT_PATH, iface)
             .await?;
         Ok(())
+    }
+
+    pub async fn unregister(&self, connection: &Connection) {
+        let _ = connection
+            .object_server()
+            .remove::<WallpaperDbusInterface, _>(PORTAL_OBJECT_PATH)
+            .await;
+    }
+
+    pub fn clear_connection(&self) {
+        self.preview.clear_connection();
     }
 
     async fn begin_request(
@@ -263,6 +350,14 @@ impl WallpaperBackend {
         cancel_token: RequestCancelToken,
     ) -> u32 {
         let show_preview = options.show_preview;
+        let _permit = tokio::select! {
+            biased;
+            () = cancel_token.cancelled() => return PORTAL_RESPONSE_CANCELLED,
+            permit = self.decode_permits.acquire() => match permit {
+                Ok(p) => p,
+                Err(_) => return PORTAL_RESPONSE_OTHER,
+            },
+        };
         let validated =
             match tokio::task::spawn_blocking(move || validate_wallpaper_file(&path, show_preview))
                 .await
@@ -277,6 +372,7 @@ impl WallpaperBackend {
                     return PORTAL_RESPONSE_OTHER;
                 }
             };
+        drop(_permit);
         if cancel_token.is_cancelled() {
             return PORTAL_RESPONSE_CANCELLED;
         }
@@ -302,12 +398,23 @@ impl WallpaperBackend {
             return PORTAL_RESPONSE_CANCELLED;
         }
 
-        let canonical_str = validated.canonical_path.to_string_lossy().into_owned();
+        let pinned_path = match pin_validated_wallpaper_bytes(
+            self.preview_root.as_deref(),
+            &validated.extension,
+            &validated.validated_bytes,
+        ) {
+            Ok(path) => path,
+            Err(err) => {
+                warn!(error = %err, "failed to pin validated wallpaper bytes");
+                return PORTAL_RESPONSE_OTHER;
+            }
+        };
+        let pinned_str = pinned_path.to_string_lossy().into_owned();
         match self
             .bridge
             .apply_wallpaper(
                 app_id.to_owned(),
-                canonical_str,
+                pinned_str,
                 options.target.as_wire(),
                 cancel_token,
             )
@@ -383,14 +490,18 @@ mod dbus_interface {
 
     pub(super) struct WallpaperDbusInterface {
         pub(super) backend: WallpaperBackend,
-        pub(super) connection: Option<Connection>,
     }
 
     #[zbus::interface(name = "org.freedesktop.impl.portal.Wallpaper")]
     impl WallpaperDbusInterface {
         #[zbus(name = "SetWallpaperURI")]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "D-Bus method signature mirrors XDG Wallpaper.SetWallpaperURI plus zbus header/connection"
+        )]
         pub(super) async fn set_wallpaper_uri(
             &self,
+            #[zbus(connection)] conn: &Connection,
             #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             app_id: String,
@@ -400,7 +511,7 @@ mod dbus_interface {
         ) -> u32 {
             let sender = header.sender().map(|s| s.to_string());
             let ctx = crate::request::PortalCallContext {
-                connection: self.connection.as_ref(),
+                connection: Some(conn),
                 caller_bus_name: sender.as_deref(),
             };
             self.backend
