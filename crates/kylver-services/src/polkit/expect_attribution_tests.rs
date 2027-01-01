@@ -1014,3 +1014,39 @@ fn attribution_drops_truncated_trailing_environ_entry() {
     .expect("complete trailing entry");
     assert_eq!(found.id, "claude-code");
 }
+
+#[test]
+fn attribution_fails_closed_when_parent_stat_is_missing_or_malformed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_user_proc(tmp.path(), 10, "claude", 1, &["claude"], &["CLAUDECODE=1"]);
+    write_pkexec(
+        tmp.path(),
+        11,
+        1000,
+        10,
+        &["pkexec", "/usr/bin/pacman", "-Syu"],
+        200,
+    );
+
+    fs::write(tmp.path().join("10/stat"), "10 (claude) malformed").expect("bad parent stat");
+    assert_eq!(
+        detect_pkexec_requester_in(
+            tmp.path(),
+            1000,
+            Some("/usr/bin/pacman"),
+            Some("/usr/bin/pacman -Syu"),
+        ),
+        None
+    );
+
+    fs::remove_file(tmp.path().join("10/stat")).expect("remove parent stat");
+    assert_eq!(
+        detect_pkexec_requester_in(
+            tmp.path(),
+            1000,
+            Some("/usr/bin/pacman"),
+            Some("/usr/bin/pacman -Syu"),
+        ),
+        None
+    );
+}

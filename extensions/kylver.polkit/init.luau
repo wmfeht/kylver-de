@@ -58,7 +58,7 @@ local function sanitize_ascii_fallback(raw: string): string
 	local out: { string } = {}
 	for i = 1, #raw do
 		local b = string.byte(raw, i)
-		if b ~= nil and b >= 0x20 and b ~= 0x7F then
+		if b ~= nil and b >= 0x20 and b < 0x7F then
 			table.insert(out, string.char(b))
 		end
 	end
@@ -272,9 +272,10 @@ local function parse_details(raw: any, device: string): { [string]: string }
 	end
 	for k, v in pairs(raw) do
 		if type(k) == "string" and k ~= "" and type(v) == "string" then
+			local key = sanitize_display_text(k)
 			local val = sanitize_display_text(v)
-			if val ~= "" and val ~= device then
-				out[k] = val
+			if key ~= "" and val ~= "" and val ~= device then
+				out[key] = val
 			end
 		end
 	end
@@ -623,7 +624,7 @@ end
 
 local function extract_submit_error(ok: boolean, res: any, fallback: string): string
 	if not ok then
-		local err_str = trim(tostring(res))
+		local err_str = sanitize_display_text(tostring(res))
 		if err_str ~= "" then
 			return err_str
 		end
@@ -631,11 +632,17 @@ local function extract_submit_error(ok: boolean, res: any, fallback: string): st
 	end
 	if type(res) == "table" then
 		local candidate = res.error or res.message
-		if type(candidate) == "string" and trim(candidate) ~= "" then
-			return trim(candidate)
+		if type(candidate) == "string" then
+			local clean = sanitize_display_text(candidate)
+			if clean ~= "" then
+				return clean
+			end
 		end
-	elseif type(res) == "string" and trim(res) ~= "" then
-		return trim(res)
+	elseif type(res) == "string" then
+		local clean = sanitize_display_text(res)
+		if clean ~= "" then
+			return clean
+		end
 	end
 	return fallback
 end
@@ -884,9 +891,10 @@ function M.on_open(state: PolkitState, args: any, _modal_ctx: any): any
 	local req_mode = if type(tbl.mode) == "string" then tbl.mode else ""
 
 	if req_mode == "drive_unlock" or req_mode == "drive-unlock" then
-		local device = if type(tbl.device) == "string" then trim(tbl.device) else ""
-		local label = if type(tbl.label) == "string" and trim(tbl.label) ~= ""
-			then trim(tbl.label)
+		local device = if type(tbl.device) == "string" then sanitize_display_text(tbl.device) else ""
+		local raw_label = if type(tbl.label) == "string" then sanitize_display_text(tbl.label) else ""
+		local label = if raw_label ~= ""
+			then raw_label
 			else (if device ~= "" then device else "Encrypted Drive")
 		local cookie = if type(tbl.cookie) == "string" then trim(tbl.cookie) else ""
 		local action_id = drive_action_id(tbl.action_id, device)
@@ -1161,9 +1169,10 @@ function M.on_ipc(state: PolkitState, action: string, args: any): any
 		}
 	elseif action == "unlockDrive" or action == "unlock_drive" then
 		local device = if type(args) == "table" and type(args[1]) == "string" then trim(args[1]) else ""
-		local label = if type(args) == "table" and type(args[2]) == "string" and trim(args[2]) ~= ""
-			then trim(args[2])
-			else device
+		local raw_label = if type(args) == "table" and type(args[2]) == "string"
+			then sanitize_display_text(args[2])
+			else ""
+		local label = if raw_label ~= "" then raw_label else sanitize_display_text(device)
 		if device == "" then
 			return "error: device is required"
 		end

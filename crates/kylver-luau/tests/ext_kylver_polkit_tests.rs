@@ -774,6 +774,18 @@ impl HostBridge for RetryFailBridge {
         if domain == ServiceDomain::Polkit && method == "retry" {
             return Ok(Value::Bool(false));
         }
+        if domain == ServiceDomain::Polkit
+            && method == "unlock_drive"
+            && params
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(Value::as_str)
+                == Some("/dev/fail")
+        {
+            return Err(kylver_luau::HostError::OperationFailed(
+                "host\u{202e} boom\u{200b}".to_owned(),
+            ));
+        }
         self.inner.service_call(ext_id, domain, method, params)
     }
 }
@@ -791,6 +803,7 @@ fn polkit_sanitizes_bidi_preserves_prompt_on_failure_and_handles_retry_false() {
         "details": {
             "command_line": "/usr/bin/psql\u{202e} -U postgres",
             "user": "postgres",
+            "extra\u{202e}_key\u{200b}": "extra\u{2066}_val",
         },
         "requester": { "id": "claude\u{200b}-code", "name": "Claude\u{2066} Code" },
         "expected_reason": "Inspect\u{202e} schema\u{200b} safely\u{2028}!",
@@ -798,7 +811,8 @@ fn polkit_sanitizes_bidi_preserves_prompt_on_failure_and_handles_retry_false() {
         "info_message": "Place your finger on the reader",
         "session_active": true,
     }));
-    let mut mgr = ExtensionManager::with_dirs(bridge, Some(bundled_extensions_dir()), None);
+    let bridge_clone = Arc::clone(&bridge);
+    let mut mgr = ExtensionManager::with_dirs(bridge_clone, Some(bundled_extensions_dir()), None);
     assert!(mgr.discover_and_load().is_empty());
 
     let ctx = ModalCtx {
@@ -814,6 +828,8 @@ fn polkit_sanitizes_bidi_preserves_prompt_on_failure_and_handles_retry_false() {
     assert_eq!(st["requester_name"], json!("Claude Code"));
     assert_eq!(st["expected_reason"], json!("Inspect schema safely!"));
 
+    mgr.on_action("kylver.polkit", "toggle_details", Value::Null)
+        .expect("toggle details");
     let tree = mgr.render_modal("kylver.polkit", &ctx).expect("render");
     let mut texts = Vec::new();
     collect_all_strings(&tree, &mut texts);
@@ -826,6 +842,14 @@ fn polkit_sanitizes_bidi_preserves_prompt_on_failure_and_handles_retry_false() {
         texts.contains(&"/usr/bin/psql -U postgres".to_owned()),
         "{texts:?}"
     );
+    assert!(texts.contains(&"extra_key:".to_owned()), "{texts:?}");
+    assert!(texts.contains(&"extra_val".to_owned()), "{texts:?}");
+    for bad_ch in ['\u{202e}', '\u{200b}', '\u{2066}', '\u{2028}'] {
+        assert!(
+            texts.iter().all(|t| !t.contains(bad_ch)),
+            "unsanitized char {bad_ch:?} leaked into {texts:?}"
+        );
+    }
     assert!(
         texts.iter().any(
             |t| t.contains("Open the lid to use the fingerprint reader.")
@@ -881,6 +905,34 @@ fn polkit_sanitizes_bidi_preserves_prompt_on_failure_and_handles_retry_false() {
             "session_active": true,
         }),
     );
+    for (outcome, expected_err) in [
+        (
+            json!({ "ok": false, "error": "Bad\u{202e} password\u{200b}" }),
+            "Bad password",
+        ),
+        (
+            json!({ "ok": false, "message": "Denied\u{2066} now\u{2028}!" }),
+            "Denied now!",
+        ),
+        (
+            Value::String("Plain\u{202e} failure".to_owned()),
+            "Plain failure",
+        ),
+        (
+            json!({ "ok": false, "error": "\u{202e}\u{200b}" }),
+            "Authentication failed. Try again.",
+        ),
+    ] {
+        bridge.inner.push_submit_outcome(outcome);
+        assert!(mgr.on_modal_key("kylver.polkit", json!({ "key": "a", "text": "s" })));
+        mgr.on_action("kylver.polkit", "submit", Value::Null)
+            .expect("submit");
+        let after_submit = mgr
+            .on_ipc("kylver.polkit", "state", Vec::new())
+            .expect("state after submit");
+        assert_eq!(after_submit["error_text"], json!(expected_err));
+    }
+
     mgr.deliver_event(
         "polkit.changed",
         json!({
@@ -898,4 +950,117 @@ fn polkit_sanitizes_bidi_preserves_prompt_on_failure_and_handles_retry_false() {
         .expect("render prompted failure");
     assert!(find_node_by_key(&prompted_fail_tree, "polkit-password-field").is_some());
     assert!(find_node_by_key(&prompted_fail_tree, "polkit-retry-btn").is_none());
+
+    // on_open drive_unlock sanitizes device, label, and detail keys.
+    let _ = mgr
+        .on_modal_open(
+            "kylver.polkit",
+            json!({
+                "mode": "drive_unlock",
+                "device": "/dev/sda1\u{202e}",
+                "label": "My\u{200b} Vault\u{2066}",
+                "details": { "slot\u{202e}": "0\u{200b}" },
+            }),
+            &ctx,
+        )
+        .expect("open drive_unlock");
+    let drive_st = mgr
+        .on_ipc("kylver.polkit", "state", Vec::new())
+        .expect("drive state");
+    assert_eq!(drive_st["drive_device"], json!("/dev/sda1"));
+    assert_eq!(drive_st["drive_label"], json!("My Vault"));
+    assert_eq!(drive_st["message"], json!("Unlock My Vault"));
+    mgr.on_action("kylver.polkit", "toggle_details", Value::Null)
+        .expect("toggle drive details");
+    let drive_tree = mgr
+        .render_modal("kylver.polkit", &ctx)
+        .expect("render drive");
+    let mut drive_texts = Vec::new();
+    collect_all_strings(&drive_tree, &mut drive_texts);
+    assert!(drive_texts.contains(&"slot:".to_owned()), "{drive_texts:?}");
+    assert!(drive_texts.contains(&"0".to_owned()), "{drive_texts:?}");
+
+    let _ = mgr
+        .on_modal_open(
+            "kylver.polkit",
+            json!({
+                "mode": "drive_unlock",
+                "device": "/dev/sda2\u{202e}",
+                "label": "\u{202e}\u{200b}",
+            }),
+            &ctx,
+        )
+        .expect("open drive_unlock fallback");
+    let drive_fb = mgr
+        .on_ipc("kylver.polkit", "state", Vec::new())
+        .expect("drive fallback state");
+    assert_eq!(drive_fb["drive_device"], json!("/dev/sda2"));
+    assert_eq!(drive_fb["drive_label"], json!("/dev/sda2"));
+    assert_eq!(drive_fb["message"], json!("Unlock /dev/sda2"));
+
+    // on_ipc unlockDrive sanitizes explicit label, fallback device label, and pcall error strings.
+    bridge.inner.clear_calls();
+    assert_eq!(
+        mgr.on_ipc(
+            "kylver.polkit",
+            "unlockDrive",
+            vec![
+                json!("/dev/sdb1\u{202e}"),
+                json!("Backup\u{202e} Drive\u{200b}")
+            ],
+        )
+        .expect("unlockDrive"),
+        json!("ok")
+    );
+    assert_eq!(
+        mgr.on_ipc(
+            "kylver.polkit",
+            "unlockDrive",
+            vec![json!("/dev/sdb2\u{202e}"), json!("\u{202e}")],
+        )
+        .expect("unlockDrive fallback"),
+        json!("ok")
+    );
+    let err_res = mgr
+        .on_ipc(
+            "kylver.polkit",
+            "unlockDrive",
+            vec![json!("/dev/fail"), json!("Fail")],
+        )
+        .expect("unlockDrive err");
+    let err_str = err_res.as_str().expect("error string");
+    assert!(
+        err_str.starts_with("error: runtime error: host boom"),
+        "unexpected error: {err_str:?}"
+    );
+    assert!(
+        !err_str.contains('\u{202e}') && !err_str.contains('\u{200b}'),
+        "unsanitized error: {err_str:?}"
+    );
+    let unlock_labels: Vec<String> = bridge
+        .inner
+        .lock_state()
+        .calls
+        .iter()
+        .filter(|(d, m, _)| *d == ServiceDomain::Polkit && m == "unlock_drive")
+        .filter_map(|(_, _, p)| p.get(1).and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert_eq!(unlock_labels, vec!["Backup Drive", "/dev/sdb2"]);
+
+    // Execute the exact Luau helper slice to verify malformed UTF-8 strips 0x00..=0x1F, 0x7F, and 0x80..=0xFF.
+    let src = std::fs::read_to_string(bundled_extensions_dir().join("kylver.polkit/init.luau"))
+        .expect("read init.luau");
+    let start = src.find("local function trim(").expect("trim start");
+    let end = src
+        .find("local function utf8_char_len(")
+        .expect("utf8_char_len start");
+    let helper_src = &src[start..end];
+    let lua = mlua::Lua::new();
+    let cleaned: String = lua
+        .load(format!(
+            "{helper_src}\nreturn sanitize_display_text(\"  a\\x01\\x1f b\\x7f\\x80\\x9f\\xfe\\xff~  \")"
+        ))
+        .eval()
+        .expect("eval sanitize_display_text");
+    assert_eq!(cleaned, "a b~");
 }

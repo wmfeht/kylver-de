@@ -282,8 +282,141 @@ pub(super) fn restart_and_select_race_probe(app: &mut PpsApp) -> Result<(), (Str
             let _ = rig.agent.cancel(&cookie);
             drop(root_conns);
         }
+        check_submit_vs_select_identity_race(&rig, &ids).await?;
         Ok(())
     })
+}
+
+async fn check_submit_vs_select_identity_race(
+    rig: &TestRig,
+    ids: &[PolkitIdentity],
+) -> Result<(), (String, String)> {
+    for iter in 0..8 {
+        let cookie = format!("h18-subsel-{iter}");
+        let mut reply_rx =
+            rig.agent
+                .enqueue_test_prompt(cookie.clone(), "org.example", "Auth", "", ids.to_vec());
+        let mut initial = accept_with_header(&rig.listener, "pps-h18-subsel-init").await?;
+        if initial.username != "alice" {
+            return Err(fail(
+                "pps-h18-subsel-init-user",
+                format!("iter {iter}: expected alice, got {:?}", initial.username),
+            ));
+        }
+        if iter >= 4 {
+            write_wire(
+                &mut initial.writer,
+                b"PAM_PROMPT_ECHO_OFF Password: \n",
+                "pps-h18-subsel-pw",
+            )
+            .await?;
+            wait_agent_snap(&rig.agent, "pps-h18-subsel-await", |s| {
+                s.queue.iter().any(|p| {
+                    p.cookie == cookie
+                        && p.status == PolkitPromptStatus::AwaitingInput
+                        && p.prompt_text.is_some()
+                })
+            })
+            .await?;
+        }
+        let a_sub = Arc::clone(&rig.agent);
+        let c_sub = cookie.clone();
+        let sub_task =
+            tokio::spawn(async move { a_sub.submit(&c_sub, "alice", "alice-pw".to_owned()).await });
+        let a_sel = Arc::clone(&rig.agent);
+        let c_sel = cookie.clone();
+        let sel_task = tokio::spawn(async move { a_sel.select_identity(&c_sel, "root") });
+        let switched = tokio::time::timeout(WAIT_TIMEOUT, sel_task)
+            .await
+            .map_err(|_| fail("pps-h18-subsel-sel-timeout", "select_identity timeout"))?
+            .map_err(|e| fail("pps-h18-subsel-sel-join", format!("{e}")))?;
+        if !switched {
+            return Err(fail(
+                "pps-h18-subsel-sel-false",
+                format!("iter {iter}: select_identity(root) returned false"),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut conns = vec![initial];
+        while let Ok(Ok((stream, _))) =
+            tokio::time::timeout(Duration::from_millis(10), rig.listener.accept()).await
+        {
+            if let Ok(conn) = read_header(stream, "pps-h18-subsel-hdr").await
+                && conn.cookie == cookie
+            {
+                conns.push(conn);
+            }
+        }
+        let snap = rig.agent.snapshot();
+        let prompt = snap.queue.iter().find(|p| p.cookie == cookie);
+        let Some(winner) = prompt.map(|p| p.selected_identity.clone()) else {
+            return Err(fail(
+                "pps-h18-subsel-missing",
+                format!("iter {iter}: prompt missing from snapshot: {snap:?}"),
+            ));
+        };
+        let mut winner_conns = Vec::new();
+        for mut conn in conns {
+            if conn.username == winner {
+                winner_conns.push(conn);
+            } else {
+                let _ = conn.writer.write_all(b"SUCCESS\n").await;
+                let _ = conn.writer.flush().await;
+                // A stale alice socket may still receive alice-pw if submit raced just before cancel.
+                let deadline = tokio::time::Instant::now() + WAIT_TIMEOUT;
+                loop {
+                    let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    match tokio::time::timeout(remain, conn.lines.next_line()).await {
+                        Ok(Ok(None)) | Ok(Err(_)) => break,
+                        Ok(Ok(Some(line))) if conn.username == "alice" && line == "alice-pw" => {}
+                        Ok(Ok(Some(line))) => {
+                            return Err(fail(
+                                "pps-h18-subsel-stale-data",
+                                format!("iter {iter}: unexpected data on stale socket: {line:?}"),
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(fail(
+                                "pps-h18-subsel-stale-eof",
+                                format!(
+                                    "iter {iter}: stale {:?} socket stayed open for winner {winner:?}",
+                                    conn.username
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if winner_conns.is_empty() || !prompt.is_some_and(|p| p.session_active) {
+            return Err(fail(
+                "pps-h18-subsel-no-winner",
+                format!(
+                    "iter {iter}: winner={winner:?} conns={} prompt={prompt:?}",
+                    winner_conns.len()
+                ),
+            ));
+        }
+        if reply_rx.try_recv().is_ok() {
+            return Err(fail(
+                "pps-h18-subsel-stale-reply",
+                format!("iter {iter}: stale SUCCESS resolved {winner:?} prompt"),
+            ));
+        }
+        let _ = rig.agent.cancel(&cookie);
+        drop(winner_conns);
+        let sub_out = tokio::time::timeout(WAIT_TIMEOUT, sub_task)
+            .await
+            .map_err(|_| fail("pps-h18-subsel-sub-timeout", "submit join timeout"))?
+            .map_err(|e| fail("pps-h18-subsel-sub-join", format!("{e}")))?;
+        if matches!(sub_out, Ok(SubmitOutcome::Succeeded)) {
+            return Err(fail(
+                "pps-h18-subsel-succeeded",
+                format!("iter {iter}: stale SUCCESS produced Succeeded"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn queued_secret_echo_on_probe(app: &mut PpsApp) -> Result<(), (String, String)> {

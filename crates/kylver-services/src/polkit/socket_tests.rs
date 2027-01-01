@@ -665,3 +665,130 @@ fn converse_drains_buffered_responses_on_terminal_lines() {
         }
     });
 }
+
+#[test]
+fn socket_submit_alice_racing_select_identity_root_keeps_session_consistent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("submit-select-race.socket");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    let agent = Arc::new(socket_agent(
+        sock_path.clone(),
+        PathBuf::from("/nonexistent/polkit-agent-helper-1"),
+    ));
+    agent.attach_runtime(rt.handle());
+
+    rt.block_on(async {
+        let listener = UnixListener::bind(&sock_path).expect("bind");
+        for iter in 0..8 {
+            let cookie = format!("race-sub-sel-{iter}");
+            let mut reply_rx = agent.enqueue_test_prompt(
+                cookie.clone(),
+                "org.example",
+                "Auth",
+                "",
+                alice_and_root(),
+            );
+            let (s0, _) = tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept())
+                .await
+                .expect("accept init")
+                .expect("stream");
+            let (r0, mut w0) = s0.into_split();
+            let mut l0 = BufReader::new(r0).lines();
+            let u0 = l0.next_line().await.expect("u0").unwrap_or_default();
+            let c0 = l0.next_line().await.expect("c0").unwrap_or_default();
+            assert_eq!((u0.as_str(), c0.as_str()), ("alice", cookie.as_str()));
+            if iter >= 4 {
+                w0.write_all(b"PAM_PROMPT_ECHO_OFF Password: \n")
+                    .await
+                    .expect("prompt");
+                w0.flush().await.expect("flush");
+                let _ = wait_for_snapshot(&agent, |s| {
+                    s.queue.iter().any(|p| {
+                        p.cookie == cookie
+                            && p.status == PolkitPromptStatus::AwaitingInput
+                            && p.prompt_text.is_some()
+                    })
+                })
+                .await;
+            }
+
+            let a_sub = Arc::clone(&agent);
+            let c_sub = cookie.clone();
+            let sub_task = tokio::spawn(async move {
+                a_sub.submit(&c_sub, "alice", "alice-pw".to_owned()).await
+            });
+            let a_sel = Arc::clone(&agent);
+            let c_sel = cookie.clone();
+            let sel_task = tokio::spawn(async move { a_sel.select_identity(&c_sel, "root") });
+            assert!(sel_task.await.expect("sel join"));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+            let mut conns = vec![(u0, l0, w0)];
+            while let Ok(Ok((stream, _))) =
+                tokio::time::timeout(std::time::Duration::from_millis(10), listener.accept()).await
+            {
+                let (r, w) = stream.into_split();
+                let mut lines = BufReader::new(r).lines();
+                let user = lines.next_line().await.expect("u").unwrap_or_default();
+                let c = lines.next_line().await.expect("c").unwrap_or_default();
+                if c == cookie {
+                    conns.push((user, lines, w));
+                }
+            }
+
+            let snap = agent.snapshot();
+            let prompt = snap
+                .queue
+                .iter()
+                .find(|p| p.cookie == cookie)
+                .expect("prompt present");
+            let winner = prompt.selected_identity.clone();
+            assert!(prompt.session_active, "iter {iter}: winner not active");
+            {
+                let map = agent.inner.active_sessions.lock().expect("sessions");
+                let live = map.get(&cookie).expect("live session");
+                assert_eq!(live.username, winner, "iter {iter}: session/selected mismatch");
+            }
+
+            let mut winner_conns = Vec::new();
+            for (user, mut lines, mut writer) in conns {
+                if user == winner {
+                    winner_conns.push((lines, writer));
+                } else {
+                    let _ = writer.write_all(b"SUCCESS\n").await;
+                    let _ = writer.flush().await;
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                    loop {
+                        let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        match tokio::time::timeout(remain, lines.next_line()).await {
+                            Ok(Ok(None)) | Ok(Err(_)) => break,
+                            Ok(Ok(Some(line))) if user == "alice" && line == "alice-pw" => {}
+                            other => panic!(
+                                "iter {iter}: stale {user} socket stayed open for winner {winner}: {other:?}"
+                            ),
+                        }
+                    }
+                }
+            }
+            assert!(!winner_conns.is_empty(), "iter {iter}: no {winner} conn");
+            assert!(
+                reply_rx.try_recv().is_err(),
+                "iter {iter}: stale SUCCESS completed {winner} prompt"
+            );
+            let _ = agent.cancel(&cookie);
+            drop(winner_conns);
+            let sub_out = tokio::time::timeout(std::time::Duration::from_secs(2), sub_task)
+                .await
+                .expect("sub join timeout")
+                .expect("sub join");
+            assert!(
+                !matches!(sub_out, Ok(SubmitOutcome::Succeeded)),
+                "iter {iter}: stale submit succeeded"
+            );
+        }
+    });
+}

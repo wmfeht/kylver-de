@@ -1502,3 +1502,131 @@ fn abort_attempt_blocks_late_prompt_update() {
     assert_eq!(snap.queue[0].prompt_text, None);
     assert_eq!(snap.queue[0].status, PolkitPromptStatus::AwaitingInput);
 }
+
+#[test]
+fn spawn_polkit_session_rejects_stale_identity_and_attempt() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let agent = Arc::new(PolkitAgent::offline());
+    let ids = vec![
+        PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        },
+        PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(0),
+            username: "root".to_owned(),
+        },
+    ];
+    let _rx = agent.enqueue_test_prompt("c-race-guard", "org.example", "Auth", "", ids);
+    assert!(agent.select_identity("c-race-guard", "root"));
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let root_attempt_id = 55;
+    {
+        let mut st = agent.inner.state.write().expect("state");
+        st.prompts[0].attempt_id = root_attempt_id;
+        st.prompts[0].prompt.session_active = true;
+    }
+    agent
+        .inner
+        .active_sessions
+        .lock()
+        .expect("sessions")
+        .insert(
+            "c-race-guard".to_owned(),
+            submission::ActiveSession {
+                attempt_id: root_attempt_id,
+                username: "root".to_owned(),
+                phase: submission::SessionPhase::Starting,
+                cancel_tx: Some(cancel_tx),
+                response_tx: None,
+            },
+        );
+
+    let (reply_tx, mut reply_rx) = oneshot::channel();
+    let stale_resp = helpers::SessionResponse {
+        secret: SecretBytes::from_string("alice-pw".to_owned()),
+        reply_tx,
+    };
+    assert_eq!(
+        agent.inner.spawn_polkit_session(
+            "c-race-guard",
+            "alice",
+            Some(12),
+            rt.handle(),
+            Some(stale_resp),
+        ),
+        None
+    );
+    assert_eq!(
+        reply_rx.try_recv().expect("cancelled reply").expect("ok"),
+        SubmitOutcome::Cancelled
+    );
+    assert!(cancel_rx.try_recv().is_err(), "root session was cancelled");
+    {
+        let map = agent.inner.active_sessions.lock().expect("sessions");
+        let root_sess = map.get("c-race-guard").expect("root session intact");
+        assert_eq!(root_sess.username, "root");
+        assert_eq!(root_sess.attempt_id, root_attempt_id);
+    }
+    assert_eq!(agent.snapshot().queue[0].selected_identity, "root");
+
+    // Identity bounced back to alice with a newer attempt: stale attempt 12 must still fail closed.
+    assert!(agent.select_identity("c-race-guard", "alice"));
+    let (cancel_tx2, mut cancel_rx2) = oneshot::channel();
+    let alice_new_attempt = 77;
+    {
+        let mut st = agent.inner.state.write().expect("state");
+        st.prompts[0].attempt_id = alice_new_attempt;
+        st.prompts[0].prompt.session_active = true;
+    }
+    agent
+        .inner
+        .active_sessions
+        .lock()
+        .expect("sessions")
+        .insert(
+            "c-race-guard".to_owned(),
+            submission::ActiveSession {
+                attempt_id: alice_new_attempt,
+                username: "alice".to_owned(),
+                phase: submission::SessionPhase::Starting,
+                cancel_tx: Some(cancel_tx2),
+                response_tx: None,
+            },
+        );
+    let (reply_tx2, mut reply_rx2) = oneshot::channel();
+    let stale_resp2 = helpers::SessionResponse {
+        secret: SecretBytes::from_string("alice-pw".to_owned()),
+        reply_tx: reply_tx2,
+    };
+    assert_eq!(
+        agent.inner.spawn_polkit_session(
+            "c-race-guard",
+            "alice",
+            Some(12),
+            rt.handle(),
+            Some(stale_resp2),
+        ),
+        None
+    );
+    assert_eq!(
+        reply_rx2.try_recv().expect("cancelled reply").expect("ok"),
+        SubmitOutcome::Cancelled
+    );
+    assert!(
+        cancel_rx2.try_recv().is_err(),
+        "newer alice session was cancelled"
+    );
+    let map = agent.inner.active_sessions.lock().expect("sessions");
+    assert_eq!(
+        map.get("c-race-guard")
+            .expect("newer alice session intact")
+            .attempt_id,
+        alice_new_attempt
+    );
+}

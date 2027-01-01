@@ -165,13 +165,14 @@ fn walk_parent_chain(
             break;
         }
         let proc_dir = proc_root.join(current_pid.to_string());
-        let stat_before = read_stat_info(&proc_dir);
-        if stat_before.is_some_and(|s| is_exited_state(s.state)) {
+        let Some(stat_before) = read_stat_info(&proc_dir) else {
+            break;
+        };
+        if is_exited_state(stat_before.state) {
             break;
         }
-        if let (Some(parent_start), Some(child_start)) =
-            (stat_before.map(|s| s.starttime), child_starttime)
-            && parent_start > child_start
+        if let Some(child_start) = child_starttime
+            && stat_before.starttime > child_start
         {
             break;
         }
@@ -192,8 +193,10 @@ fn walk_parent_chain(
             None
         };
 
-        let stat_after = read_stat_info(&proc_dir);
-        if stat_changed(stat_before, stat_after) {
+        let Some(stat_after) = read_stat_info(&proc_dir) else {
+            break;
+        };
+        if stat_changed(Some(stat_before), Some(stat_after)) {
             break;
         }
 
@@ -216,7 +219,7 @@ fn walk_parent_chain(
             });
         }
 
-        child_starttime = stat_after.map(|s| s.starttime).or(child_starttime);
+        child_starttime = Some(stat_after.starttime);
         let Some(ppid) = next_ppid else {
             break;
         };

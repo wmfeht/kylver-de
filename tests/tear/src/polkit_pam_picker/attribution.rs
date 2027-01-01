@@ -318,6 +318,61 @@ fn check_exited_recycled_and_order() -> Result<(), (String, String)> {
             ));
         }
     }
+    // Live pkexec under an exited parent (Z/X/x) must fail closed.
+    write_proc(
+        tmp.path(),
+        ProcSpec {
+            pid: 11,
+            comm: "pkexec",
+            real_uid: 1000,
+            ppid: 10,
+            state: 'S',
+            starttime: 500,
+            cmdline: b"pkexec\0/usr/bin/pacman\0-Syu\0",
+            environ: b"",
+        },
+    )?;
+    for state in ['Z', 'X', 'x'] {
+        write_proc(
+            tmp.path(),
+            ProcSpec {
+                pid: 10,
+                comm: "claude",
+                real_uid: 1000,
+                ppid: 1,
+                state,
+                starttime: 400,
+                cmdline: b"claude\0",
+                environ: b"CLAUDECODE=1\0",
+            },
+        )?;
+        if detect_pkexec_requester_in(
+            tmp.path(),
+            1000,
+            Some("/usr/bin/pacman"),
+            Some("/usr/bin/pacman -Syu"),
+        )
+        .is_some()
+        {
+            return Err((
+                "polkit-attr-parent-exited-state".to_owned(),
+                format!("attributed exited parent state {state}"),
+            ));
+        }
+    }
+    write_proc(
+        tmp.path(),
+        ProcSpec {
+            pid: 10,
+            comm: "claude",
+            real_uid: 1000,
+            ppid: 1,
+            state: 'S',
+            starttime: 400,
+            cmdline: b"claude\0",
+            environ: b"CLAUDECODE=1\0",
+        },
+    )?;
     // Child starttime < parent starttime => recycled parent PID.
     write_proc(
         tmp.path(),
