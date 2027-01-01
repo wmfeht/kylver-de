@@ -106,6 +106,7 @@ pub enum InhibitAction {
     ProbeBridgeCaps,
     ProbeDbusWire,
     ProbeMonitorCreateCloseRace,
+    ProbeStaleInhibitAndMonitor,
 }
 
 fn push_inhibit_choices(choices: &mut Vec<Choice<InhibitAction>>) {
@@ -216,5 +217,6 @@ pub fn build_choices() -> Vec<Choice<InhibitAction>> {
     choices.push(Choice::exact(InhibitAction::ProbeBridgeCaps));
     choices.push(Choice::exact(InhibitAction::ProbeDbusWire));
     choices.push(Choice::exact(InhibitAction::ProbeMonitorCreateCloseRace));
+    choices.push(Choice::exact(InhibitAction::ProbeStaleInhibitAndMonitor));
     choices
 }

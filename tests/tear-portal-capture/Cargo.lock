@@ -1377,6 +1377,7 @@ dependencies = [
  "thiserror 2.0.27",
  "wayland-backend",
  "wayland-client",
+ "wayland-protocols",
  "wayland-scanner",
  "wayland-server",
 ]
@@ -1420,6 +1421,7 @@ dependencies = [
 name = "kylver-tokens"
 version = "0.1.0"
 dependencies = [
+ "rustix 1.1.7",
  "serde",
  "thiserror 2.0.27",
  "toml",

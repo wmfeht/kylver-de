@@ -32,10 +32,10 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
 use super::{
     actions::{FileCase, PreviewCase, TargetCase, UriCase, WallpaperAction},
     clients::{BridgePeer, CompositorServer, WallpaperReply},
-    fixtures::{WallpaperFixtures, count_entries, file_uri},
+    fixtures::{WallpaperFixtures, count_entries, file_uri, verify_pinned_root},
     probes::{
-        probe_bridge_v1, probe_controlled_bridge, probe_dbus_wire, probe_persisted_targets,
-        probe_sandbox_gating,
+        probe_bridge_v1, probe_concurrency_and_pinning, probe_controlled_bridge, probe_dbus_wire,
+        probe_persisted_targets, probe_sandbox_gating,
     },
 };
 
@@ -66,6 +66,7 @@ struct ObservedPreviewCall {
     request_id: String,
     app_id: String,
     target: String,
+    filename: String,
     preview_path: Option<String>,
     preview_perms_ok: bool,
     preview_dims_ok: bool,
@@ -130,6 +131,7 @@ impl WallpaperPreviewClient for ScriptedPreview {
                 request_id: request_id.to_owned(),
                 app_id: app_id.to_owned(),
                 target: target.to_owned(),
+                filename: preview.filename.clone(),
                 preview_path: preview.preview_path.clone(),
                 preview_perms_ok,
                 preview_dims_ok,
@@ -146,7 +148,7 @@ impl WallpaperPreviewClient for ScriptedPreview {
                 }
                 PreviewMode::WaitCancel => {
                     if let Some(notify) = entered {
-                        notify.notify_waiters();
+                        notify.notify_one();
                     }
                     cancel_token.cancelled().await;
                     Ok(false)
@@ -200,6 +202,7 @@ pub struct PortalWallpaperApp {
     ctrl_probed: bool,
     persist_probed: bool,
     dbus_probed: bool,
+    concurrency_probed: bool,
     pub err: Option<(String, String)>,
 }
 
@@ -249,6 +252,7 @@ impl PortalWallpaperApp {
             ctrl_probed: false,
             persist_probed: false,
             dbus_probed: false,
+            concurrency_probed: false,
             err: None,
         })
     }
@@ -449,6 +453,7 @@ impl PortalWallpaperApp {
             WallpaperAction::ProbeControlledBridge => self.act_probe_controlled(),
             WallpaperAction::ProbePersistedTargets => self.act_probe_persisted(),
             WallpaperAction::ProbeDbusWire => self.act_probe_dbus(),
+            WallpaperAction::ProbeConcurrencyAndPinning => self.act_probe_concurrency(),
         }
     }
 
@@ -553,6 +558,12 @@ impl PortalWallpaperApp {
                     ),
                 ));
             }
+            if call.filename.contains('\u{202e}') || call.filename.contains('\u{200f}') {
+                return Err((
+                    "wp-bidi-filename".to_owned(),
+                    format!("unsafe bidi char leaked in filename: {:?}", call.filename),
+                ));
+            }
             if matches!(preview, PreviewCase::SymlinkPreviewRoot) {
                 if call.preview_path.is_some() {
                     return Err((
@@ -572,8 +583,10 @@ impl PortalWallpaperApp {
 
         let expected_code = match preview {
             PreviewCase::Cancel | PreviewCase::CloseDuringPreview => PORTAL_RESPONSE_CANCELLED,
-            PreviewCase::Unavailable | PreviewCase::DbusError => PORTAL_RESPONSE_OTHER,
-            PreviewCase::NoPreview | PreviewCase::Approve | PreviewCase::SymlinkPreviewRoot => {
+            PreviewCase::Unavailable | PreviewCase::DbusError | PreviewCase::SymlinkPreviewRoot => {
+                PORTAL_RESPONSE_OTHER
+            }
+            PreviewCase::NoPreview | PreviewCase::Approve => {
                 if self.server.is_some() {
                     PORTAL_RESPONSE_SUCCESS
                 } else {
@@ -590,14 +603,94 @@ impl PortalWallpaperApp {
                 ),
             ));
         }
+        if matches!(file, FileCase::ValidBidiFilename) {
+            let validated = kylver_portal::wallpaper::validate_wallpaper_file(&path, false)
+                .map_err(|e| ("wp-bidi-validate".to_owned(), e.to_string()))?;
+            if validated.filename.contains('\u{202e}') {
+                return Err((
+                    "wp-bidi-filename-validate".to_owned(),
+                    format!(
+                        "validate_wallpaper_file kept bidi char: {:?}",
+                        validated.filename
+                    ),
+                ));
+            }
+        }
         if expected_code == PORTAL_RESPONSE_SUCCESS {
-            let canon = fs::canonicalize(&path)
-                .map_err(|e| ("wp-canon".to_owned(), e.to_string()))?
-                .to_string_lossy()
-                .into_owned();
-            self.apply_ghost_target(target, canon);
+            let applied = self.verify_and_read_applied_pinned_path(target, &path)?;
+            self.apply_ghost_target(target, applied);
         }
         Ok(())
+    }
+
+    fn verify_and_read_applied_pinned_path(
+        &self,
+        target: TargetCase,
+        src_path: &Path,
+    ) -> Result<String, (String, String)> {
+        let Some(server) = self.server.as_ref() else {
+            return Err(("wp-missing-server".to_owned(), "server offline".to_owned()));
+        };
+        let applied = match target {
+            TargetCase::Lockscreen => server
+                .state
+                .portal_bridge
+                .lockscreen_wallpaper_override()
+                .map(str::to_owned),
+            TargetCase::Default | TargetCase::Background | TargetCase::Both => {
+                server.state.theme_store.snapshot().tokens.wallpaper.clone()
+            }
+            TargetCase::InvalidString
+            | TargetCase::InvalidType
+            | TargetCase::InvalidPreviewType => None,
+        }
+        .ok_or_else(|| {
+            (
+                "wp-missing-applied-path".to_owned(),
+                format!("expected applied path for target={target:?}"),
+            )
+        })?;
+        let pinned = Path::new(&applied);
+        if !pinned.starts_with(&self.fixtures.preview_root) {
+            return Err((
+                "wp-not-pinned".to_owned(),
+                format!(
+                    "expected pinned path under {}, got {}",
+                    self.fixtures.preview_root.display(),
+                    pinned.display()
+                ),
+            ));
+        }
+        let canon_src =
+            fs::canonicalize(src_path).map_err(|e| ("wp-canon".to_owned(), e.to_string()))?;
+        if pinned == canon_src {
+            return Err((
+                "wp-unpinned-source-path".to_owned(),
+                "compositor received raw source path instead of pinned copy".to_owned(),
+            ));
+        }
+        let mode = fs::metadata(pinned)
+            .map_err(|e| ("wp-pinned-stat".to_owned(), e.to_string()))?
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode != 0o600 {
+            return Err((
+                "wp-pinned-mode".to_owned(),
+                format!("expected pinned mode 0600, got {mode:o}"),
+            ));
+        }
+        let pinned_bytes =
+            fs::read(pinned).map_err(|e| ("wp-pinned-read".to_owned(), e.to_string()))?;
+        let src_bytes =
+            fs::read(src_path).map_err(|e| ("wp-src-read".to_owned(), e.to_string()))?;
+        if pinned_bytes != src_bytes {
+            return Err((
+                "wp-pinned-bytes".to_owned(),
+                "pinned wallpaper bytes differ from source file".to_owned(),
+            ));
+        }
+        Ok(applied)
     }
 
     fn act_uri_check(&mut self, case: UriCase) -> Result<(), (String, String)> {
@@ -655,11 +748,8 @@ impl PortalWallpaperApp {
         }
         if expected == PORTAL_RESPONSE_SUCCESS {
             let p = parsed.expect("validated ok");
-            let canon = fs::canonicalize(&p)
-                .map_err(|e| ("uri-canon".to_owned(), e.to_string()))?
-                .to_string_lossy()
-                .into_owned();
-            self.apply_ghost_target(TargetCase::Background, canon);
+            let applied = self.verify_and_read_applied_pinned_path(TargetCase::Background, &p)?;
+            self.apply_ghost_target(TargetCase::Background, applied);
         }
         Ok(())
     }
@@ -926,9 +1016,23 @@ impl PortalWallpaperApp {
         };
         if destroy_immediately {
             req.destroy();
-            peer.pump(server)
-                .map_err(|e| ("direct-destroy-pump".to_owned(), e))?;
-            // handle_set_wallpaper runs synchronously before the pipelined destroy arrives.
+            let deadline = Instant::now() + SYNC_TIMEOUT;
+            loop {
+                peer.pump(server)
+                    .map_err(|e| ("direct-destroy-pump".to_owned(), e))?;
+                if want_bg.is_none()
+                    || server.state.theme_store.snapshot().tokens.wallpaper == want_bg
+                {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err((
+                        "direct-destroy-timeout".to_owned(),
+                        "timed out waiting for async wallpaper job after destroy".to_owned(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
             if let Some(canon) = want_bg {
                 self.ghost_bg = Some(canon);
             }
@@ -940,8 +1044,18 @@ impl PortalWallpaperApp {
             }
             return Ok(());
         }
-        peer.pump(server)
-            .map_err(|e| ("direct-pump".to_owned(), e))?;
+        let deadline = Instant::now() + SYNC_TIMEOUT;
+        while peer.state.wallpaper_replies.is_empty() {
+            peer.pump(server)
+                .map_err(|e| ("direct-pump".to_owned(), e))?;
+            if Instant::now() >= deadline {
+                return Err((
+                    "direct-reply-timeout".to_owned(),
+                    format!("timed out waiting for set_wallpaper reply for file={file:?}"),
+                ));
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
         req.destroy();
         match (peer.state.wallpaper_replies.pop(), want_err) {
             (Some((7, WallpaperReply::Done)), None) => {
@@ -1059,6 +1173,15 @@ impl PortalWallpaperApp {
         Ok(())
     }
 
+    fn act_probe_concurrency(&mut self) -> Result<(), (String, String)> {
+        if self.concurrency_probed {
+            return Ok(());
+        }
+        probe_concurrency_and_pinning(&self.fixtures)?;
+        self.concurrency_probed = true;
+        Ok(())
+    }
+
     fn verify_invariants(&self) -> Result<(), (String, String)> {
         if self.requests.active_count() != 0 {
             return Err((
@@ -1069,11 +1192,8 @@ impl PortalWallpaperApp {
                 ),
             ));
         }
-        if count_entries(&self.fixtures.preview_root).unwrap_or(1) != 0 {
-            return Err((
-                "inv-preview-cleanup".to_owned(),
-                "leftover files or directories in preview_root".to_owned(),
-            ));
+        if let Err(msg) = verify_pinned_root(&self.fixtures.preview_root) {
+            return Err(("inv-preview-cleanup".to_owned(), msg));
         }
         if count_entries(&self.fixtures.symlink_preview_target).unwrap_or(1) != 0 {
             return Err((

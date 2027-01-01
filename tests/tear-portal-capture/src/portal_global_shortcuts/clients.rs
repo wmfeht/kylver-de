@@ -658,7 +658,7 @@ impl CompositorServer {
                 Ok((stream, _)) => {
                     self.display
                         .handle()
-                        .insert_client(stream, Arc::new(ClientState::default()))
+                        .insert_client(stream, Arc::new(ClientState::trusted_portal()))
                         .map_err(|e| format!("insert_client failed: {e}"))?;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,

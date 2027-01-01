@@ -294,93 +294,424 @@ impl TrustedShellObserver {
     }
 }
 
-#[derive(Default)]
-struct GlobalListClient {
-    globals: Vec<(String, u32)>,
-}
-
-impl Dispatch<wl_registry::WlRegistry, ()> for GlobalListClient {
-    fn event(
-        state: &mut Self,
-        _registry: &wl_registry::WlRegistry,
-        event: wl_registry::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-        if let wl_registry::Event::Global {
-            interface, version, ..
-        } = event
-        {
-            state.globals.push((interface, version));
-        }
-    }
-}
-
 pub fn check_sandbox_hides_bridge_global(
     display: &mut Display<KylverState>,
     state: &mut KylverState,
 ) -> Result<(), String> {
-    let (priv_srv, priv_cli) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (bridge_name, bridge_ver) = crate::wayland_util::find_portal_bridge_global(display, state)
+        .map_err(|(k, m)| format!("{k}: {m}"))?;
+    if bridge_ver < 4 {
+        return Err(format!(
+            "trusted_portal client missing kylver_portal_bridge_manager_v1 v4: got v{bridge_ver}"
+        ));
+    }
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        display,
+        state,
+        ClientState::default(),
+        "unsandboxed-non-portal",
+        bridge_name,
+        bridge_ver,
+    )
+    .map_err(|(k, m)| format!("{k}: {m}"))?;
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        display,
+        state,
+        ClientState::trusted_shell(),
+        "trusted-shell-non-portal",
+        bridge_name,
+        bridge_ver,
+    )
+    .map_err(|(k, m)| format!("{k}: {m}"))?;
+
+    let (priv_srv, _priv_cli) = UnixStream::pair().map_err(|e| e.to_string())?;
     let priv_client = display
         .handle()
         .insert_client(priv_srv, Arc::new(ClientState::default()))
         .map_err(|e| e.to_string())?;
-    let priv_globals = collect_globals(display, state, priv_cli)?;
-    let has_v4 = priv_globals
-        .iter()
-        .any(|(iface, ver)| iface == "kylver_portal_bridge_manager_v1" && *ver >= 4);
-    if !has_v4 {
-        return Err(format!(
-            "unsandboxed client missing kylver_portal_bridge_manager_v1 v4: {priv_globals:?}"
-        ));
-    }
-
-    let (sbx_srv, sbx_cli) = UnixStream::pair().map_err(|e| e.to_string())?;
-    let _sbx_client = display
-        .handle()
-        .insert_client(
-            sbx_srv,
-            Arc::new(ClientState::sandboxed(SecurityContext {
-                sandbox_engine: Some("flatpak".to_owned()),
-                app_id: Some("com.example.Sandboxed".to_owned()),
-                instance_id: Some("ic-sbx-1".to_owned()),
-                creator_client_id: priv_client.id(),
-            })),
-        )
-        .map_err(|e| e.to_string())?;
-    let sbx_globals = collect_globals(display, state, sbx_cli)?;
-    if sbx_globals
-        .iter()
-        .any(|(iface, _)| iface == "kylver_portal_bridge_manager_v1")
-    {
-        return Err(
-            "wp_security_context_v1 sandbox saw kylver_portal_bridge_manager_v1".to_owned(),
-        );
-    }
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        display,
+        state,
+        ClientState::sandboxed(SecurityContext {
+            sandbox_engine: Some("flatpak".to_owned()),
+            app_id: Some("com.example.Sandboxed".to_owned()),
+            instance_id: Some("ic-sbx-1".to_owned()),
+            creator_client_id: priv_client.id(),
+        }),
+        "wp-security-context-sandbox",
+        bridge_name,
+        bridge_ver,
+    )
+    .map_err(|(k, m)| format!("{k}: {m}"))?;
     Ok(())
 }
 
-fn collect_globals(
-    display: &mut Display<KylverState>,
-    state: &mut KylverState,
-    sock: UnixStream,
-) -> Result<Vec<(String, u32)>, String> {
-    let conn = Connection::from_socket(sock).map_err(|e| e.to_string())?;
-    let mut queue = conn.new_event_queue::<GlobalListClient>();
+#[derive(Default)]
+struct IcWireClient {
+    mgr: Option<
+        kylver_protocol::wayland::client::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
+    >,
+    events: Vec<(u32, String)>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for IcWireClient {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "kylver_portal_bridge_manager_v1"
+            && state.mgr.is_none()
+        {
+            state.mgr = Some(registry.bind(name, version.min(4), qh, ()));
+        }
+    }
+}
+
+impl
+    Dispatch<
+        kylver_protocol::wayland::client::kylver_portal_input_capture_v1::KylverPortalInputCaptureV1,
+        u32,
+    > for IcWireClient
+{
+    fn event(
+        state: &mut Self,
+        _proxy: &kylver_protocol::wayland::client::kylver_portal_input_capture_v1::KylverPortalInputCaptureV1,
+        event: kylver_protocol::wayland::client::kylver_portal_input_capture_v1::Event,
+        tag: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use kylver_protocol::wayland::client::kylver_portal_input_capture_v1::Event;
+        match event {
+            Event::Disabled => state.events.push((*tag, "disabled".to_owned())),
+            Event::Activated { barrier_id, .. } => {
+                state.events.push((*tag, format!("activated:{barrier_id}")));
+            }
+            Event::BarrierFailed { barrier_id, .. } => {
+                state
+                    .events
+                    .push((*tag, format!("barrier_failed:{barrier_id}")));
+            }
+            Event::BarriersCommitted { .. } => {
+                state.events.push((*tag, "barriers_committed".to_owned()));
+            }
+            Event::ZonesChanged { zone_set } => {
+                state.events.push((*tag, format!("zones:{zone_set}")));
+            }
+            Event::KeyboardKey { key, .. } => {
+                state.events.push((*tag, format!("key:{key}")));
+            }
+            Event::KeyboardModifiers { depressed, .. } => {
+                state.events.push((*tag, format!("mods:{depressed}")));
+            }
+            _ => {}
+        }
+    }
+}
+
+wayland_client::delegate_noop!(
+    IcWireClient: ignore
+        kylver_protocol::wayland::client::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1
+);
+
+pub fn probe_bridge_limits_barriers_and_order() -> Result<(), (String, String)> {
+    use kylver_compositor::{
+        input_capture::{
+            BarrierSegment, CaptureZone, INPUT_CAPTURE_CAP_MASK, INPUT_CAPTURE_CAP_TOUCHSCREEN,
+            check_barrier_crossing, validate_barrier,
+        },
+        portal_bridge::MAX_PORTAL_INPUT_CAPTURE_SESSIONS,
+    };
+    use kylver_core::Size;
+    use kylver_protocol::ipc::OutputSummary;
+    use smithay::backend::input::{KeyState, Keycode};
+
+    // Half-open sub-pixel t=1.0 loses to earlier orthogonal right-edge crossing (t=0.2),
+    // and inward move entering (1079, 1080) crosses bottom half-open barrier (#913 M4).
+    let zones = [CaptureZone {
+        x: 0,
+        y: 0,
+        width: 1920,
+        height: 1080,
+    }];
+    let bottom = validate_barrier(
+        &zones,
+        BarrierSegment {
+            id: 1,
+            x1: 0,
+            y1: 1080,
+            x2: 1920,
+            y2: 1080,
+        },
+    )
+    .expect("bottom");
+    let right = validate_barrier(
+        &zones,
+        BarrierSegment {
+            id: 2,
+            x1: 1920,
+            y1: 0,
+            x2: 1920,
+            y2: 1080,
+        },
+    )
+    .expect("right");
+    let barriers = vec![bottom, right];
+    let corner =
+        check_barrier_crossing((1919.0, 1079.0), 5.0, 0.5, &barriers).ok_or_else(|| {
+            (
+                "ic-corner-none".to_owned(),
+                "expected corner crossing".to_owned(),
+            )
+        })?;
+    if corner.barrier_id != barriers[1].segment.id {
+        return Err((
+            "ic-half-open-t".to_owned(),
+            format!(
+                "sub-pixel bottom push beat earlier right-edge crossing: {:?}",
+                corner
+            ),
+        ));
+    }
+    if check_barrier_crossing((500.0, 1070.0), 0.0, 9.5, &barriers).is_none() {
+        return Err((
+            "ic-inward-clamp".to_owned(),
+            "inward move entering (ey-1, ey) did not trigger half-open bottom barrier".to_owned(),
+        ));
+    }
+    if (INPUT_CAPTURE_CAP_MASK & INPUT_CAPTURE_CAP_TOUCHSCREEN) != 0 {
+        return Err((
+            "ic-touch-unmasked".to_owned(),
+            "compositor INPUT_CAPTURE_CAP_MASK still advertises Touchscreen".to_owned(),
+        ));
+    }
+
+    let (mut display, mut state, _tmp) =
+        crate::wayland_util::init_headless_compositor("tear-ic-hard", Size::new(1920, 1080))
+            .map_err(|e| ("ic-hard-init".to_owned(), format!("{e:?}")))?;
+    state.configure_primary_output(OutputSummary {
+        name: "DP-1".to_owned(),
+        width: 1920,
+        height: 1080,
+        x: 0,
+        y: 0,
+        scale_120: 120,
+        refresh_mhz: 60_000,
+        enabled: true,
+        ..OutputSummary::default()
+    });
+
+    // Non-fatal cap emitting disabled() at MAX_PORTAL_INPUT_CAPTURE_SESSIONS + 1 (H-15).
+    let conn = crate::wayland_util::connect_pair(&mut display, ClientState::trusted_portal())
+        .map_err(|e| ("ic-cap-conn".to_owned(), e))?;
+    let mut queue = conn.new_event_queue::<IcWireClient>();
     let qh = queue.handle();
-    let mut cli = GlobalListClient::default();
     let _reg = conn.display().get_registry(&qh, ());
-    for _ in 0..4 {
+    let mut cli = IcWireClient::default();
+    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
+        .map_err(|e| ("ic-cap-reg".to_owned(), e))?;
+    let mgr = cli.mgr.clone().ok_or_else(|| {
+        (
+            "ic-cap-mgr".to_owned(),
+            "trusted_portal missing mgr".to_owned(),
+        )
+    })?;
+    let mut handles = Vec::with_capacity(MAX_PORTAL_INPUT_CAPTURE_SESSIONS);
+    for idx in 0..MAX_PORTAL_INPUT_CAPTURE_SESSIONS {
+        handles.push(mgr.create_input_capture_session(
+            format!("org.tear.Cap{idx}"),
+            3,
+            &qh,
+            u32::try_from(idx + 1).unwrap_or(1),
+        ));
+    }
+    let overflow = mgr.create_input_capture_session("org.tear.Overflow".to_owned(), 3, &qh, 99);
+    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
+        .map_err(|e| ("ic-cap-fill".to_owned(), e))?;
+    if let Some(err) = conn.protocol_error() {
+        return Err((
+            "ic-cap-fatal".to_owned(),
+            format!("session cap raised fatal manager error: {err:?}"),
+        ));
+    }
+    if !cli
+        .events
+        .iter()
+        .any(|(tag, ev)| *tag == 99 && ev == "disabled")
+    {
+        return Err((
+            "ic-cap-no-disabled".to_owned(),
+            format!("overflow session did not emit disabled(): {:?}", cli.events),
+        ));
+    }
+    overflow.destroy();
+    for h in handles {
+        h.destroy();
+    }
+    cli.events.clear();
+    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
+        .map_err(|e| ("ic-cap-cleanup".to_owned(), e))?;
+
+    // Overflow cap 4096 + truncation sentinel barrier_id=0 (#913 L2).
+    let s_ovf = mgr.create_input_capture_session("org.tear.OvfBar".to_owned(), 3, &qh, 200);
+    s_ovf.clear_pending_barriers();
+    for id in 1..=(64_u32 + 4096 + 1) {
+        s_ovf.add_barrier(id, -100, -100, -100, -50);
+    }
+    s_ovf.commit_barriers(state.portal_bridge.input_capture_zone_set(), 1);
+    let deadline = Instant::now() + SYNC_TIMEOUT;
+    loop {
         let _ = conn.flush();
-        let _ = display.dispatch_clients(state);
+        let _ = display.dispatch_clients(&mut state);
         let _ = display.flush_clients();
+        let _ = queue.dispatch_pending(&mut cli);
         if let Some(guard) = queue.prepare_read() {
             let _ = guard.read();
         }
         let _ = queue.dispatch_pending(&mut cli);
+        if cli
+            .events
+            .iter()
+            .any(|(tag, ev)| *tag == 200 && ev == "barriers_committed")
+            || Instant::now() >= deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    Ok(cli.globals)
+    if !cli
+        .events
+        .iter()
+        .any(|(tag, ev)| *tag == 200 && ev == "barrier_failed:0")
+    {
+        return Err((
+            "ic-overflow-no-sentinel".to_owned(),
+            format!(
+                "expected barrier_failed:0 truncation sentinel, got len={} sample={:?}",
+                cli.events.len(),
+                &cli.events[..cli.events.len().min(5)]
+            ),
+        ));
+    }
+    s_ovf.destroy();
+    cli.events.clear();
+    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
+        .map_err(|e| ("ic-ovf-cleanup".to_owned(), e))?;
+
+    // Deterministic session_seq FIFO on tie, initial nonzero mods, and post-key mod ordering (#913 L1/L2).
+    let zs = state.portal_bridge.input_capture_zone_set();
+    let s1 = mgr.create_input_capture_session("org.tear.Seq1".to_owned(), 3, &qh, 10);
+    let s2 = mgr.create_input_capture_session("org.tear.Seq2".to_owned(), 3, &qh, 20);
+    for (s, cid) in [(&s1, 1_u32), (&s2, 2_u32)] {
+        s.clear_pending_barriers();
+        s.add_barrier(cid, 0, 0, 1919, 0);
+        s.commit_barriers(zs, cid);
+        s.enable();
+    }
+    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
+        .map_err(|e| ("ic-seq-setup".to_owned(), e))?;
+    cli.events.clear();
+    // Hold Shift_L before crossing so initial modifiers are nonzero.
+    state.handle_key_event(Keycode::new(42 + 8), KeyState::Pressed, 10);
+    state.apply_pointer_motion(smithay::utils::Point::from((500.0, 2.0)), 11);
+    state.apply_pointer_motion(smithay::utils::Point::from((500.0, -5.0)), 12);
+    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
+        .map_err(|e| ("ic-seq-fire".to_owned(), e))?;
+    if !cli
+        .events
+        .iter()
+        .any(|(tag, ev)| *tag == 10 && ev.starts_with("activated:"))
+    {
+        return Err((
+            "ic-seq-fifo".to_owned(),
+            format!(
+                "expected earlier session_seq (tag 10) to win tie, got {:?}",
+                cli.events
+            ),
+        ));
+    }
+    if !cli
+        .events
+        .iter()
+        .any(|(tag, ev)| *tag == 10 && ev.starts_with("mods:") && ev != "mods:0")
+    {
+        return Err((
+            "ic-initial-mods".to_owned(),
+            format!(
+                "expected nonzero initial modifiers on activation, got {:?}",
+                cli.events
+            ),
+        ));
+    }
+    cli.events.clear();
+    state.handle_key_event(Keycode::new(29 + 8), KeyState::Pressed, 13);
+    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
+        .map_err(|e| ("ic-post-mod".to_owned(), e))?;
+    let key_pos = cli
+        .events
+        .iter()
+        .position(|(tag, ev)| *tag == 10 && ev == "key:29");
+    let mod_pos = cli
+        .events
+        .iter()
+        .position(|(tag, ev)| *tag == 10 && ev.starts_with("mods:"));
+    match (key_pos, mod_pos) {
+        (Some(kp), Some(mp)) if kp < mp => {}
+        other => {
+            return Err((
+                "ic-mod-before-key".to_owned(),
+                format!(
+                    "expected KeyboardKey before KeyboardModifiers, got {other:?} in {:?}",
+                    cli.events
+                ),
+            ));
+        }
+    }
+    state.handle_key_event(Keycode::new(29 + 8), KeyState::Released, 14);
+    state.handle_key_event(Keycode::new(42 + 8), KeyState::Released, 15);
+    s1.release(0, 1, 1919.0, 1079.0);
+    s1.disable();
+    s2.disable();
+    s1.clear_pending_barriers();
+    s1.add_barrier(11, 0, 1080, 1920, 1080);
+    s1.commit_barriers(zs, 11);
+    s1.enable();
+    s2.clear_pending_barriers();
+    s2.add_barrier(22, 1920, 0, 1920, 1080);
+    s2.commit_barriers(zs, 22);
+    s2.enable();
+    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
+        .map_err(|e| ("ic-earliest-t-setup".to_owned(), e))?;
+    cli.events.clear();
+    state.apply_pointer_motion(smithay::utils::Point::from((1919.0, 1079.0)), 16);
+    state.apply_pointer_motion(smithay::utils::Point::from((1924.0, 1079.5)), 17);
+    crate::wayland_util::pump_queue(&conn, &mut queue, &mut cli, (&mut display, &mut state))
+        .map_err(|e| ("ic-earliest-t-fire".to_owned(), e))?;
+    if !cli
+        .events
+        .iter()
+        .any(|(tag, ev)| *tag == 20 && ev == "activated:22")
+    {
+        return Err((
+            "ic-earliest-t-lost".to_owned(),
+            format!(
+                "expected later session_seq (tag 20) with earlier t to win, got {:?}",
+                cli.events
+            ),
+        ));
+    }
+    s1.destroy();
+    s2.destroy();
+    Ok(())
 }
 
 fn wl_msg_u32s(obj: u32, opcode: u16, args: &[u32]) -> Vec<u8> {
@@ -525,7 +856,7 @@ pub async fn run_negative_dbus_and_sender_probes(
     restore_token: Option<&str>,
     picker_calls: &Arc<std::sync::atomic::AtomicUsize>,
     next_req: &mut dyn FnMut() -> OwnedObjectPath,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let empty: HashMap<String, OwnedValue> = HashMap::new();
     let r1 = next_req();
     let r2 = next_req();
@@ -622,10 +953,12 @@ pub async fn run_negative_dbus_and_sender_probes(
         }
     }
 
+    let mut next_token = None;
     if let Some(tok) = restore_token {
         let before = picker_calls.load(std::sync::atomic::Ordering::SeqCst);
         let mut opts = HashMap::new();
         opts.insert("capabilities".to_owned(), OwnedValue::from(CAP_POINTER));
+        opts.insert("persist_mode".to_owned(), OwnedValue::from(2_u32));
         opts.insert(
             "restore_token".to_owned(),
             OwnedValue::from(Str::from(tok.to_owned())),
@@ -633,7 +966,7 @@ pub async fn run_negative_dbus_and_sender_probes(
         let req = next_req();
         let sess = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/tear/tok")
             .expect("path");
-        let (code, _): (u32, HashMap<String, OwnedValue>) = proxy
+        let (code, res): (u32, HashMap<String, OwnedValue>) = proxy
             .call(
                 "CreateSession",
                 &(req, sess.clone(), "com.deskflow.Tear", "", &opts),
@@ -643,6 +976,10 @@ pub async fn run_negative_dbus_and_sender_probes(
         if code != 0 {
             return Err(format!("restore_token reuse failed with code {code}"));
         }
+        next_token = res
+            .get("restore_token")
+            .and_then(|v| <&str>::try_from(v).ok())
+            .map(str::to_owned);
         let after = picker_calls.load(std::sync::atomic::Ordering::SeqCst);
         if after != before {
             return Err("restore_token reuse did not skip picker".to_owned());
@@ -682,7 +1019,7 @@ pub async fn run_negative_dbus_and_sender_probes(
     ) {
         return Err(format!("Sender EIS client was not rejected: {next:?}"));
     }
-    Ok(())
+    Ok(next_token)
 }
 
 pub fn make_barrier(id: u32, pos: (i32, i32, i32, i32)) -> HashMap<String, OwnedValue> {

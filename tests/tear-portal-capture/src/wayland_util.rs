@@ -165,3 +165,139 @@ pub fn secondary_output_summary(name: &str, size: (u32, u32), x: i32) -> OutputS
         ..OutputSummary::default()
     }
 }
+
+#[derive(Default)]
+struct RawGlobalList {
+    globals: std::collections::BTreeMap<String, (u32, u32)>,
+}
+
+impl Dispatch<wayland_client::protocol::wl_registry::WlRegistry, ()> for RawGlobalList {
+    fn event(
+        state: &mut Self,
+        _registry: &wayland_client::protocol::wl_registry::WlRegistry,
+        event: wayland_client::protocol::wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wayland_client::protocol::wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            state.globals.insert(interface, (name, version));
+        }
+    }
+}
+
+impl Dispatch<kylver_protocol::wayland::client::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1, ()>
+    for RawGlobalList
+{
+    fn event(
+        _state: &mut Self,
+        _proxy: &kylver_protocol::wayland::client::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
+        _event: kylver_protocol::wayland::client::kylver_portal_bridge_manager_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+pub fn find_portal_bridge_global(
+    display: &mut Display<KylverState>,
+    comp_state: &mut KylverState,
+) -> Result<(u32, u32), (String, String)> {
+    let conn = connect_pair(display, ClientState::trusted_portal())
+        .map_err(|e| ("portal-global-conn".to_owned(), e))?;
+    let mut queue = conn.new_event_queue::<RawGlobalList>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut list = RawGlobalList::default();
+    pump_queue(&conn, &mut queue, &mut list, (display, comp_state))
+        .map_err(|e| ("portal-global-pump".to_owned(), e))?;
+    list.globals
+        .get("kylver_portal_bridge_manager_v1")
+        .copied()
+        .ok_or_else(|| {
+            (
+                "portal-global-missing".to_owned(),
+                format!(
+                    "trusted_portal client missing kylver_portal_bridge_manager_v1: {:?}",
+                    list.globals
+                ),
+            )
+        })
+}
+
+pub fn assert_client_cannot_see_or_bind_portal_bridge(
+    display: &mut Display<KylverState>,
+    comp_state: &mut KylverState,
+    client_state: ClientState,
+    label: &str,
+    global_name: u32,
+    global_version: u32,
+) -> Result<(), (String, String)> {
+    let conn = connect_pair(display, client_state).map_err(|e| (format!("{label}-conn"), e))?;
+    let mut queue = conn.new_event_queue::<RawGlobalList>();
+    let qh = queue.handle();
+    let reg = conn.display().get_registry(&qh, ());
+    let mut list = RawGlobalList::default();
+    pump_queue(&conn, &mut queue, &mut list, (display, comp_state))
+        .map_err(|e| (format!("{label}-pump"), e))?;
+    if !list.globals.contains_key("wl_compositor") {
+        return Err((
+            format!("{label}-missing-wl"),
+            format!("{label} missing wl_compositor: {:?}", list.globals),
+        ));
+    }
+    if list.globals.contains_key("kylver_portal_bridge_manager_v1") {
+        return Err((
+            format!("{label}-bridge-exposed"),
+            format!("{label} must not see kylver_portal_bridge_manager_v1"),
+        ));
+    }
+    let _: kylver_protocol::wayland::client::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1 =
+        reg.bind(global_name, global_version.min(4), &qh, ());
+    let _ = conn.flush();
+    let mut rejected = false;
+    for _ in 0..8 {
+        let _ = display.dispatch_clients(comp_state);
+        let _ = display.flush_clients();
+        let _ = queue.dispatch_pending(&mut list);
+        if let Some(guard) = queue.prepare_read() {
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Protocol(_)) => {
+                    rejected = true;
+                    break;
+                }
+                Err(wayland_client::backend::WaylandError::Io(err))
+                    if err.kind() == std::io::ErrorKind::InvalidInput =>
+                {
+                    rejected = true;
+                    break;
+                }
+                Err(wayland_client::backend::WaylandError::Io(err))
+                    if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    rejected = true;
+                    break;
+                }
+            }
+        }
+        let _ = queue.dispatch_pending(&mut list);
+        if conn.protocol_error().is_some() {
+            rejected = true;
+            break;
+        }
+    }
+    if !rejected {
+        return Err((
+            format!("{label}-bind-allowed"),
+            format!("{label} was not rejected binding kylver_portal_bridge_manager_v1"),
+        ));
+    }
+    Ok(())
+}

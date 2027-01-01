@@ -39,7 +39,7 @@ use super::{
     clients::{BridgePeer, CompositorServer},
     probes::{
         probe_bridge_caps, probe_dbus_wire, probe_monitor_create_close_race, probe_protocol_errors,
-        probe_sandbox_gating,
+        probe_sandbox_gating, probe_stale_inhibit_and_monitor,
     },
 };
 
@@ -111,6 +111,7 @@ pub struct PortalInhibitApp {
     dbus_probed: bool,
     race_probed: bool,
     caps_probed: bool,
+    stale_probed: bool,
     pub err: Option<(String, String)>,
 }
 
@@ -157,6 +158,7 @@ impl PortalInhibitApp {
             dbus_probed: false,
             race_probed: false,
             caps_probed: false,
+            stale_probed: false,
             err: None,
         })
     }
@@ -339,6 +341,9 @@ impl PortalInhibitApp {
             InhibitAction::ProbeBridgeCaps => self.act_probe_bridge_caps(),
             InhibitAction::ProbeDbusWire => self.act_probe_dbus_wire(),
             InhibitAction::ProbeMonitorCreateCloseRace => self.act_probe_race(),
+            InhibitAction::ProbeStaleInhibitAndMonitor => {
+                self.act_probe_stale_inhibit_and_monitor()
+            }
         }
     }
 
@@ -901,6 +906,15 @@ impl PortalInhibitApp {
         }
         probe_monitor_create_close_race()?;
         self.race_probed = true;
+        Ok(())
+    }
+
+    fn act_probe_stale_inhibit_and_monitor(&mut self) -> Result<(), (String, String)> {
+        if self.stale_probed {
+            return Ok(());
+        }
+        probe_stale_inhibit_and_monitor()?;
+        self.stale_probed = true;
         Ok(())
     }
 

@@ -242,6 +242,8 @@ pub enum RemoteDesktopAction {
     ProbeButtonCap32,
     ProbeKeysymWithShiftHeld,
     ProbeStartWhileLocked,
+    ProbeTranslateAndBoundsHardening,
+    ProbeVirtualInputAndRestoreHardening,
 }
 
 fn c(action: RemoteDesktopAction, weight: u32) -> Choice<RemoteDesktopAction> {
@@ -522,5 +524,10 @@ pub fn build_choices() -> Vec<Choice<RemoteDesktopAction>> {
     out.push(c(RemoteDesktopAction::ProbeButtonCap32, 5));
     out.push(c(RemoteDesktopAction::ProbeKeysymWithShiftHeld, 5));
     out.push(c(RemoteDesktopAction::ProbeStartWhileLocked, 6));
+    out.push(c(RemoteDesktopAction::ProbeTranslateAndBoundsHardening, 6));
+    out.push(c(
+        RemoteDesktopAction::ProbeVirtualInputAndRestoreHardening,
+        6,
+    ));
     out
 }

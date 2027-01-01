@@ -179,7 +179,8 @@ pub struct BridgePeer {
 
 impl BridgePeer {
     pub fn connect(server: &mut CompositorServer) -> Result<Self, String> {
-        let conn = crate::wayland_util::connect_pair(&mut server.display, ClientState::default())?;
+        let conn =
+            crate::wayland_util::connect_pair(&mut server.display, ClientState::trusted_portal())?;
         let mut queue: EventQueue<BridgeClientState> = conn.new_event_queue();
         let qh = queue.handle();
         let registry = conn.display().get_registry(&qh, ());
@@ -256,7 +257,7 @@ impl CompositorServer {
                 Ok((stream, _)) => {
                     self.display
                         .handle()
-                        .insert_client(stream, Arc::new(ClientState::default()))
+                        .insert_client(stream, Arc::new(ClientState::trusted_portal()))
                         .map_err(|e| format!("insert_client failed: {e}"))?;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,

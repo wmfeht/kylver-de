@@ -288,6 +288,8 @@ pub enum GlobalShortcutsAction {
     ProbeSecurityContextGating,
     ProbeTriggerPolicyMatrix,
     ProbeRevokeSurvivesRestart,
+    ProbeBridgeLimitsAndCleanup,
+    ProbeStoreAndLifecycleHardening,
 }
 
 fn push_xx_choices(choices: &mut Vec<Choice<GlobalShortcutsAction>>) {
@@ -522,6 +524,8 @@ fn push_input_and_env_choices(choices: &mut Vec<Choice<GlobalShortcutsAction>>) 
     choices.push(Choice::exact(GlobalShortcutsAction::ProbeSecurityContextGating).weight(1));
     choices.push(Choice::exact(GlobalShortcutsAction::ProbeTriggerPolicyMatrix).weight(1));
     choices.push(Choice::exact(GlobalShortcutsAction::ProbeRevokeSurvivesRestart).weight(2));
+    choices.push(Choice::exact(GlobalShortcutsAction::ProbeBridgeLimitsAndCleanup).weight(2));
+    choices.push(Choice::exact(GlobalShortcutsAction::ProbeStoreAndLifecycleHardening).weight(2));
 }
 
 pub fn build_choices() -> Vec<Choice<GlobalShortcutsAction>> {

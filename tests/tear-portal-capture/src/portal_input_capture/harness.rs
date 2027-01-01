@@ -52,7 +52,7 @@ use super::{
     probes::{
         EisReceiver, RawImeGrabClient, SYNC_TIMEOUT, TrustedShellObserver, ZoneList,
         check_sandbox_hides_bridge_global, connect_eis_receiver, drain_eis_events, make_barrier,
-        run_negative_dbus_and_sender_probes,
+        probe_bridge_limits_barriers_and_order, run_negative_dbus_and_sender_probes,
     },
 };
 
@@ -227,7 +227,7 @@ impl LiveCompositor {
             let _ = self
                 .display
                 .handle()
-                .insert_client(stream, Arc::new(ClientState::default()));
+                .insert_client(stream, Arc::new(ClientState::trusted_portal()));
         }
         let _ = self.display.dispatch_clients(&mut self.state);
         let _ = self.display.flush_clients();
@@ -386,6 +386,7 @@ pub struct PortalInputCaptureApp {
     locked: bool,
     eis: Option<EisReceiver>,
     req_seq: u64,
+    hardening_probed: bool,
     pub err: Option<(String, String)>,
 }
 
@@ -524,6 +525,7 @@ impl PortalInputCaptureApp {
             locked: false,
             eis: None,
             req_seq: 1,
+            hardening_probed: false,
             err: None,
         })
     }
@@ -1762,8 +1764,13 @@ impl PortalInputCaptureApp {
                     &mut next_req,
                 ));
                 self.req_seq = seq;
-                if let Err(e) = res {
-                    self.fail("negative_dbus_probe", e);
+                match res {
+                    Ok(rotated) => {
+                        if tok.is_some() {
+                            self.restore_token = rotated;
+                        }
+                    }
+                    Err(e) => self.fail("negative_dbus_probe", e),
                 }
                 self.eis = None;
             }
@@ -1924,12 +1931,339 @@ impl PortalInputCaptureApp {
                     self.fail(name, msg);
                 }
             }
+            InputCaptureAction::ProbeHardeningAndLimits => {
+                if !self.hardening_probed {
+                    self.hardening_probed = true;
+                    if let Err((name, msg)) = probe_bridge_limits_barriers_and_order() {
+                        self.fail(&name, msg);
+                    } else if let Err((name, msg)) = self.run_dbus_shared_store_and_cap_probe() {
+                        self.fail(&name, msg);
+                    }
+                }
+            }
         }
         if let Some(eis) = self.eis.as_mut() {
             drain_eis_events(eis, &self.rt, 2);
         }
         self.drain_signals(2);
         self.check_invariants();
+    }
+
+    fn run_dbus_shared_store_and_cap_probe(&mut self) -> Result<(), (String, String)> {
+        use kylver_portal::{
+            RemoteDesktopBackend, ScreenCastBackend,
+            input_capture::MAX_INPUT_CAPTURE_SESSIONS,
+            picker_client::PortalPickerTransport,
+            remote_desktop::DEVICE_TYPE_POINTER,
+            restore_tokens::{PersistMode, RestoreTokenRecord},
+            screencast::{
+                MediaFuture, ScreenCastError, ScreenCastMediaBackend, StartedMediaStream,
+            },
+            wayland_capture::CaptureCatalog,
+        };
+        struct DummyMedia;
+        impl ScreenCastMediaBackend for DummyMedia {
+            fn catalog(&self) -> Result<CaptureCatalog, ScreenCastError> {
+                Ok(CaptureCatalog::new())
+            }
+            fn populate_thumbnails<'a>(
+                &'a self,
+                _offered: &'a mut [kylver_portal::picker_client::OfferedCandidate],
+                _thumb_dir: &'a kylver_portal::picker_client::ThumbnailDirGuard,
+                _cancel_token: &'a kylver_portal::request::RequestCancelToken,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+                Box::pin(async {})
+            }
+            fn start_stream<'a>(
+                &'a self,
+                _label: String,
+                _idx: usize,
+                _source: kylver_portal::screencast::ResolvedCaptureSource,
+                _cursor: kylver_portal::wayland_capture::CursorMode,
+                _cancel: kylver_portal::request::RequestCancelToken,
+                _closed: Arc<dyn Fn() + Send + Sync>,
+            ) -> MediaFuture<'a, StartedMediaStream> {
+                Box::pin(async { Err(ScreenCastError::Cancelled) })
+            }
+        }
+
+        if SUPPORTED_CAPABILITIES != (CAP_KEYBOARD | CAP_POINTER) {
+            return Err((
+                "ic-caps-not-3".to_owned(),
+                format!("expected SUPPORTED_CAPABILITIES == 3, got {SUPPORTED_CAPABILITIES}"),
+            ));
+        }
+        let dir = TempDir::new().map_err(|e| ("ic-sc-tmp".to_owned(), e.to_string()))?;
+        let token_path = dir.path().join("shared-tokens.json");
+        let shared_store = Arc::new(std::sync::Mutex::new(RestoreTokenStore::load_from_path(
+            token_path.clone(),
+            current_unix_ms(),
+        )));
+        let sc = ScreenCastBackend::with_components(
+            RequestRegistry::new(),
+            SessionRegistry::new(),
+            RestoreTokenStore::load_from_path(token_path.clone(), current_unix_ms()),
+            Arc::new(DummyMedia),
+            Arc::new(CountingApprovePicker {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }) as Arc<dyn PortalPickerTransport>,
+        );
+        let shared_from_sc = Arc::clone(&shared_store);
+        let _rd = RemoteDesktopBackend::from_screencast(
+            &sc,
+            RequestRegistry::new(),
+            SessionRegistry::new(),
+            Arc::clone(&self.wayland),
+        );
+        let dbus = DbusDaemon::spawn().map_err(|e| ("ic-cap-dbus".to_owned(), e))?;
+        let mut comp = LiveCompositor::spawn(&dir, "ic-cap-16.sock")
+            .map_err(|e| ("ic-cap-comp".to_owned(), e))?;
+        let wl = Arc::new(
+            PortalWaylandClient::connect_socket(comp.socket_path.clone())
+                .map_err(|e| ("ic-cap-wl".to_owned(), e.to_string()))?,
+        );
+        wait_wayland(&mut comp, &wl, 4).map_err(|e| ("ic-cap-wait".to_owned(), e))?;
+
+        let picker_calls = Arc::new(AtomicUsize::new(0));
+        let ic = InputCaptureBackend::with_shared_store(
+            RequestRegistry::new(),
+            SessionRegistry::new(),
+            Arc::clone(&shared_from_sc),
+            Arc::new(CountingApprovePicker {
+                calls: Arc::clone(&picker_calls),
+            }),
+            Arc::clone(&wl),
+        );
+        // Verify shared RestoreTokenStore persists both ScreenCast/RD and InputCapture tokens (H-14).
+        let now = current_unix_ms();
+        let sc_tok = shared_from_sc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .issue(
+                "com.shared.App",
+                RestoreTokenRecord::for_remote_desktop(
+                    DEVICE_TYPE_POINTER,
+                    &[],
+                    1,
+                    PersistMode::Persistent,
+                    now,
+                ),
+                now,
+            )
+            .map_err(|e| ("ic-sc-tok".to_owned(), e.to_string()))?
+            .ok_or_else(|| ("ic-sc-tok-none".to_owned(), "missing sc tok".to_owned()))?;
+        let ic_tok = shared_from_sc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .issue(
+                "com.shared.Ic",
+                RestoreTokenRecord::for_input_capture(CAP_POINTER, PersistMode::Persistent, now),
+                now,
+            )
+            .map_err(|e| ("ic-ic-tok".to_owned(), e.to_string()))?
+            .ok_or_else(|| ("ic-ic-tok-none".to_owned(), "missing ic tok".to_owned()))?;
+        drop(shared_store);
+        let mut reloaded = RestoreTokenStore::load_from_path(token_path, now);
+        if reloaded.redeem("com.shared.App", &sc_tok, now).is_none()
+            || reloaded.redeem("com.shared.Ic", &ic_tok, now).is_none()
+        {
+            return Err((
+                "ic-shared-store-lost".to_owned(),
+                "shared RestoreTokenStore dropped token from sibling portal".to_owned(),
+            ));
+        }
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let addr = dbus.address.clone();
+        let ic_bg = ic.clone();
+        let shared_bg = Arc::clone(&shared_from_sc);
+        let calls_bg = Arc::clone(&picker_calls);
+        let rt_mt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| ("ic-cap-rt".to_owned(), e.to_string()))?;
+        let worker = std::thread::spawn(move || {
+            let res = rt_mt.block_on(async move {
+                let svc = zbus::connection::Builder::address(addr.as_str())
+                    .map_err(|e| e.to_string())?
+                    .name(PORTAL_BUS_NAME)
+                    .map_err(|e| e.to_string())?
+                    .build()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                ic_bg.register(&svc).await.map_err(|e| e.to_string())?;
+                let cli = zbus::connection::Builder::address(addr.as_str())
+                    .map_err(|e| e.to_string())?
+                    .build()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let proxy = zbus::proxy::Builder::<DbusProxy<'static>>::new(&cli)
+                    .destination(PORTAL_BUS_NAME)
+                    .map_err(|e| e.to_string())?
+                    .path(PORTAL_OBJECT_PATH)
+                    .map_err(|e| e.to_string())?
+                    .interface(PORTAL_INPUT_CAPTURE_INTERFACE)
+                    .map_err(|e| e.to_string())?
+                    .cache_properties(CacheProperties::No)
+                    .build()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let empty: HashMap<String, OwnedValue> = HashMap::new();
+                // Touchscreen-only (4) must be rejected (#913 M3).
+                let mut touch_opts = HashMap::new();
+                touch_opts.insert("capabilities".to_owned(), OwnedValue::from(4_u32));
+                let r_t =
+                    OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/ic_cap/t")
+                        .map_err(|e| e.to_string())?;
+                let s_t =
+                    OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/ic_cap/t")
+                        .map_err(|e| e.to_string())?;
+                let (tc, _): (u32, HashMap<String, OwnedValue>) = proxy
+                    .call(
+                        "CreateSession",
+                        &(r_t, s_t, "com.cap.Touch", "", &touch_opts),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if tc == 0 {
+                    return Err("Touchscreen-only InputCapture session was accepted".to_owned());
+                }
+
+                // DoNotPersist restore token redeem must revoke the token.
+                let mut rp_opts = HashMap::new();
+                rp_opts.insert("capabilities".to_owned(), OwnedValue::from(CAP_POINTER));
+                rp_opts.insert("persist_mode".to_owned(), OwnedValue::from(0_u32));
+                rp_opts.insert(
+                    "restore_token".to_owned(),
+                    OwnedValue::from(zbus::zvariant::Str::from(ic_tok.clone())),
+                );
+                let before_calls = calls_bg.load(Ordering::SeqCst);
+                let r_rp =
+                    OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/ic_cap/rp")
+                        .map_err(|e| e.to_string())?;
+                let s_rp =
+                    OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/ic_cap/rp")
+                        .map_err(|e| e.to_string())?;
+                let (rpc, _): (u32, HashMap<String, OwnedValue>) = proxy
+                    .call(
+                        "CreateSession",
+                        &(r_rp, s_rp.clone(), "com.shared.Ic", "", &rp_opts),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if rpc != 0 || calls_bg.load(Ordering::SeqCst) != before_calls {
+                    return Err(format!(
+                        "DoNotPersist restore failed or hit picker: code={rpc}"
+                    ));
+                }
+                if shared_bg
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .redeem("com.shared.Ic", &ic_tok, current_unix_ms())
+                    .is_some()
+                {
+                    return Err("InputCapture DoNotPersist redeem did not revoke token".to_owned());
+                }
+                let _: () = cli
+                    .call_method(
+                        Some(PORTAL_BUS_NAME),
+                        s_rp,
+                        Some("org.freedesktop.impl.portal.Session"),
+                        "Close",
+                        &(),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .body()
+                    .deserialize()
+                    .map_err(|e| e.to_string())?;
+
+                // Fill MAX_INPUT_CAPTURE_SESSIONS (16); session #17 must return OTHER (2) non-fatally (H-15).
+                let mut open_sessions = Vec::with_capacity(MAX_INPUT_CAPTURE_SESSIONS);
+                for idx in 0..MAX_INPUT_CAPTURE_SESSIONS {
+                    let mut opts = HashMap::new();
+                    opts.insert("capabilities".to_owned(), OwnedValue::from(CAP_POINTER));
+                    let r = OwnedObjectPath::try_from(format!(
+                        "/org/freedesktop/portal/desktop/request/ic_cap/r_{idx}"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                    let s = OwnedObjectPath::try_from(format!(
+                        "/org/freedesktop/portal/desktop/session/ic_cap/s_{idx}"
+                    ))
+                    .map_err(|e| e.to_string())?;
+                    let (code, _): (u32, HashMap<String, OwnedValue>) = proxy
+                        .call("CreateSession", &(r, s.clone(), "com.cap.Fill", "", &opts))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if code != 0 {
+                        return Err(format!("session {idx} failed with {code}"));
+                    }
+                    open_sessions.push(s);
+                }
+                let mut opts17 = HashMap::new();
+                opts17.insert("capabilities".to_owned(), OwnedValue::from(CAP_POINTER));
+                let r17 = OwnedObjectPath::try_from(
+                    "/org/freedesktop/portal/desktop/request/ic_cap/r_17",
+                )
+                .map_err(|e| e.to_string())?;
+                let s17 = OwnedObjectPath::try_from(
+                    "/org/freedesktop/portal/desktop/session/ic_cap/s_17",
+                )
+                .map_err(|e| e.to_string())?;
+                let (code17, _): (u32, HashMap<String, OwnedValue>) = proxy
+                    .call(
+                        "CreateSession",
+                        &(r17, s17, "com.cap.Overflow", "", &opts17),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if code17 == 0 {
+                    return Err("session #17 exceeded MAX_INPUT_CAPTURE_SESSIONS (16)".to_owned());
+                }
+                for s in open_sessions {
+                    let _ = cli
+                        .call_method(
+                            Some(PORTAL_BUS_NAME),
+                            s,
+                            Some("org.freedesktop.impl.portal.Session"),
+                            "Close",
+                            &(),
+                        )
+                        .await;
+                }
+                let _ = empty;
+                ic_bg.clear_connection();
+                ic_bg.unregister(&svc).await;
+                if proxy.get_property::<u32>("version").await.is_ok() {
+                    return Err("InputCapture interface remained after unregister()".to_owned());
+                }
+                Ok(())
+            });
+            done_bg.store(true, std::sync::atomic::Ordering::Release);
+            res
+        });
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            comp.pump();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let res = worker.join().map_err(|_| {
+            (
+                "ic-cap-join".to_owned(),
+                "ic cap worker panicked".to_owned(),
+            )
+        })?;
+        let still_connected = wl.is_connected();
+        wl.shutdown();
+        res.map_err(|e| ("ic-cap-dbus".to_owned(), e))?;
+        if !still_connected {
+            return Err((
+                "ic-cap-disconnected".to_owned(),
+                "session #17 disconnected PortalWaylandClient".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
