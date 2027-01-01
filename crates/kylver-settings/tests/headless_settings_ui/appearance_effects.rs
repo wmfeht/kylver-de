@@ -322,7 +322,7 @@ fn assert_transparent_bar_summary(rt: &mut Panel) {
 
 #[test]
 fn bar_shadow_glow_summary_shows_source_states_preserves_values_and_returns_via_keyboard() {
-    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (SETTINGS_WIDTH, 2600.0));
+    let (_host, mut rt) = open_page_at_size(SettingsPage::Appearance, (SETTINGS_WIDTH, 2800.0));
     rt.runtime_mut().on_key = Some(SettingsState::handle_key);
     enable_default_inherited_bar_effects(&mut rt);
     assert_row_contains_all(

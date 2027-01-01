@@ -207,6 +207,8 @@ impl Host for LauncherHost {
                     focused,
                     floating: false,
                     fullscreen: false,
+                    icon_name: None,
+                    icon_path: None,
                 });
             }
             LauncherAction::ClearWindows => app.windows.clear(),
