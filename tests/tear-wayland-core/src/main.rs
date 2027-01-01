@@ -10,6 +10,7 @@ mod shell_protocol;
 mod toplevel_icon;
 mod toplevel_tag;
 mod wl_pump;
+mod workspace_toplevel_mgmt;
 mod xdg_lifecycle;
 
 use tear_host::{ErasedTest, serve_tests};
@@ -25,6 +26,7 @@ fn main() {
         Box::new(toplevel_icon::ToplevelIconTest),
         Box::new(toplevel_tag::ToplevelTagTest),
         Box::new(session_management::SessionManagementTest),
+        Box::new(workspace_toplevel_mgmt::WorkspaceToplevelMgmtTest),
     ];
     if let Err(err) = serve_tests(tests) {
         eprintln!("kylver-tear-wayland-core host error: {err}");
