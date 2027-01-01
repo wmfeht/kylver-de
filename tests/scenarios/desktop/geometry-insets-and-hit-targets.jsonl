@@ -25,3 +25,10 @@
 {"settle":{"timeout_ms":5000}}
 {"expect":{"output":{"ref":"screen","layout":"floating","usable_insets_consistent":true}},"message":"Floating layout retains consistent exclusive zones"}
 {"expect":{"window":{"ref":"one","bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"Floating window content bounds and hit target are consistent"}
+{"window":{"ref":"two","action":"toggle_float"}}
+{"window":{"ref":"two","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"two","focused":true,"floating":true,"bounds_match":true,"content_insets_consistent":true,"hit_target_in_content":true}},"message":"A pinned window retains its frame and hit target in Floating"}
+{"window":{"ref":"one","action":"focus"}}
+{"settle":{"timeout_ms":5000}}
+{"expect":{"window":{"ref":"one","focused":true,"floating":false,"bounds_match":true,"hit_target_in_content":true}},"message":"An unpinned floating window can rise above the pinned window"}

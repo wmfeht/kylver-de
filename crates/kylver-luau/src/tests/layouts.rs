@@ -14,6 +14,7 @@ mod drag;
 mod floating;
 mod focus;
 mod overview;
+mod snapping;
 mod spatial;
 mod stacking;
 

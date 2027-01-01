@@ -342,3 +342,55 @@ fn toggling_floating_mid_drag_clears_active_grab_and_reverts_live_preview() {
     assert!(state.window(w1).expect("w1").floating);
     let _ = reduce(&mut state, Action::CancelGrab);
 }
+
+struct TitlebarLayout;
+
+impl LayoutEngine for TitlebarLayout {
+    fn compute(&mut self, input: &LayoutInput) -> Result<LayoutOutput, String> {
+        let mut poses = MasterFallbackLayout.compute(input)?;
+        for pose in poses.values_mut() {
+            pose.chrome = WindowChrome::Titlebar;
+        }
+        Ok(poses)
+    }
+
+    fn on_event(
+        &mut self,
+        _: u32,
+        event: &LayoutEvent,
+        _: &LayoutInput,
+    ) -> Result<LayoutEffects, String> {
+        Ok(LayoutEffects {
+            handled: matches!(
+                event,
+                LayoutEvent::DragBegin { .. } | LayoutEvent::DragUpdate { .. }
+            ),
+            ..LayoutEffects::default()
+        })
+    }
+}
+
+#[test]
+fn plugin_move_keeps_the_requested_titlebar_through_each_drag_frame() {
+    let mut state = CompositorState::new(Size::new(1200, 800));
+    let window = state.allocate_window_id();
+    let mut layout = TitlebarLayout;
+    for action in [
+        Action::WindowAdded { id: window },
+        Action::BeginMove {
+            window,
+            pointer: (400.0, 30.0),
+        },
+        Action::UpdateGrab {
+            pointer: (500.0, 210.0),
+        },
+        Action::UpdateGrab {
+            pointer: (1.0, 300.0),
+        },
+        Action::EndGrab,
+    ] {
+        let _ = reduce_with_layout(&mut state, action, Some(&mut layout));
+        let pose = &state.window(window).expect("dragged window").desired_pose;
+        assert_eq!(pose.chrome, WindowChrome::Titlebar);
+    }
+}

@@ -3,7 +3,7 @@
 use super::*;
 use kylver_core::{DEFAULT_MASTER_RATIO, OutputCoreState, OutputId, OutputInsets, WindowChrome};
 
-fn second_output(workspace: u32) -> OutputCoreState {
+pub(super) fn second_output(workspace: u32) -> OutputCoreState {
     OutputCoreState {
         id: OutputId(2),
         name: "DP-2".to_owned(),
