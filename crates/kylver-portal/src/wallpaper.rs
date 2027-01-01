@@ -6,7 +6,10 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use tokio::sync::Semaphore;
@@ -191,7 +194,9 @@ fn pin_validated_wallpaper_bytes(
     {
         return Ok(final_path);
     }
-    let tmp_path = dir.join(format!(".tmp-{}-{hash:016x}", std::process::id()));
+    static PIN_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".tmp-{}-{seq}-{hash:016x}", std::process::id()));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)

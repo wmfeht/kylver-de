@@ -655,3 +655,106 @@ async fn configure_shortcuts_reconciles_sibling_session_for_same_app() {
         "sibling session must be cleared when ConfigureShortcuts disables shared app shortcut"
     );
 }
+
+#[tokio::test]
+async fn bind_failed_and_non_user_revoked_unbind_from_bridge() {
+    let req_reg = RequestRegistry::new();
+    let sess_reg = SessionRegistry::new();
+    let bridge = Arc::new(RecordingBridge::new());
+    let store = AppShortcutsStore::in_memory(AppShortcutsConfig::default());
+    let prompt = Arc::new(MockPromptClient::approving(Some(vec![
+        ShortcutApprovalDecision {
+            id: "ptt".to_owned(),
+            trigger: "BTN_SIDE".to_owned(),
+            enabled: true,
+        },
+        ShortcutApprovalDecision {
+            id: "ov".to_owned(),
+            trigger: "BTN_EXTRA".to_owned(),
+            enabled: true,
+        },
+    ])));
+    let backend = GlobalShortcutsBackend::with_deps(
+        req_reg,
+        sess_reg,
+        Arc::clone(&bridge) as Arc<dyn GlobalShortcutsBridge>,
+        store.clone(),
+        Arc::clone(&prompt) as Arc<dyn GlobalShortcutsPromptClient>,
+    );
+    let h1 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/bf_1").expect("h1");
+    let s1 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/bf_1").expect("s1");
+    let tx = bridge.insert_event_channel(s1.as_str());
+    let (code, _) = backend
+        .create_session(
+            None,
+            Some(":1.70".to_owned()),
+            h1,
+            s1.clone(),
+            "org.example.BindFail".to_owned(),
+            HashMap::new(),
+        )
+        .await;
+    assert_eq!(code, PORTAL_RESPONSE_SUCCESS);
+
+    let h2 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/bf_2").expect("h2");
+    let mut o1 = HashMap::new();
+    o1.insert(
+        "preferred_trigger".to_owned(),
+        OwnedValue::from(Str::from("BTN_SIDE".to_owned())),
+    );
+    let mut o2 = HashMap::new();
+    o2.insert(
+        "preferred_trigger".to_owned(),
+        OwnedValue::from(Str::from("BTN_EXTRA".to_owned())),
+    );
+    let (code, _) = backend
+        .bind_shortcuts(
+            PortalCallContext::local_caller(":1.70"),
+            h2,
+            s1.clone(),
+            vec![("ptt".to_owned(), o1), ("ov".to_owned(), o2)],
+            String::new(),
+            HashMap::new(),
+        )
+        .await;
+    assert_eq!(code, PORTAL_RESPONSE_SUCCESS);
+
+    tx.send(PortalHotkeyEvent::BindFailed {
+        shortcut_id: "ptt".to_owned(),
+        reason: 1,
+        message: "already bound".to_owned(),
+    })
+    .expect("send bind_failed");
+    tx.send(PortalHotkeyEvent::Revoked {
+        shortcut_id: "ov".to_owned(),
+        reason: 0,
+        message: "not permitted".to_owned(),
+    })
+    .expect("send revoked");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let unbound = bridge
+        .unbound_events
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    assert!(
+        unbound
+            .iter()
+            .any(|(s, a, id)| s == s1.as_str() && a == "org.example.BindFail" && id == "ptt"),
+        "BindFailed must unbind from bridge desired state: {unbound:?}"
+    );
+    assert!(
+        unbound
+            .iter()
+            .any(|(s, a, id)| s == s1.as_str() && a == "org.example.BindFail" && id == "ov"),
+        "non-user Revoked must unbind from bridge desired state: {unbound:?}"
+    );
+    assert!(
+        store
+            .load()
+            .get("org.example.BindFail", "ov")
+            .is_some_and(|e| e.enabled),
+        "non-user Revoked must not persist enabled = false"
+    );
+}

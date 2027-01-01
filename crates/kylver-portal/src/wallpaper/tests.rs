@@ -437,3 +437,40 @@ fn parse_file_uri_accepts_uppercase_scheme_and_strips_bidi_filename() {
     assert_eq!(validated.extension, "png");
     assert!(!validated.validated_bytes.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_same_image_pinning_succeeds() {
+    let tmp = TempDirGuard::new("conc_pin");
+    let preview_root = tmp.path().join("pinned");
+    let wp_path = tmp.path().join("same.png");
+    save_test_image(&wp_path, 64, 48, ImageFormat::Png);
+    let uri = format!("file://{}", wp_path.display());
+    let bridge = Arc::new(RecordingBridge::ok());
+    let preview = Arc::new(MockPreview::returning(Ok(true)));
+    let backend = WallpaperBackend::with_deps(RequestRegistry::new(), bridge, preview)
+        .with_preview_root(preview_root);
+
+    let mut tasks = Vec::new();
+    for idx in 0..8_u32 {
+        let b = backend.clone();
+        let u = uri.clone();
+        let h = OwnedObjectPath::try_from(format!(
+            "/org/freedesktop/portal/desktop/request/wp/conc_{idx}"
+        ))
+        .expect("handle");
+        tasks.push(tokio::spawn(async move {
+            b.set_wallpaper_uri(
+                PortalCallContext::local(),
+                h,
+                "org.example.Conc".to_owned(),
+                String::new(),
+                u,
+                HashMap::new(),
+            )
+            .await
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.expect("join"), PORTAL_RESPONSE_SUCCESS);
+    }
+}

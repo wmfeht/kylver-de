@@ -1046,6 +1046,9 @@ async fn run_event_forwarder(
                     message = %message,
                     "compositor rejected portal shortcut binding"
                 );
+                backend
+                    .bridge
+                    .on_shortcut_unbound(session_handle.as_str(), &app_id, &shortcut_id);
                 if let Some((_, updated)) = backend.update_single_shortcut_trigger(
                     session_handle.as_str(),
                     &shortcut_id,
@@ -1073,12 +1076,10 @@ async fn run_event_forwarder(
                     let _ = backend.store.update(|cfg| {
                         let _ = cfg.set_enabled(&app_id, &shortcut_id, false);
                     });
-                    backend.bridge.on_shortcut_unbound(
-                        session_handle.as_str(),
-                        &app_id,
-                        &shortcut_id,
-                    );
                 }
+                backend
+                    .bridge
+                    .on_shortcut_unbound(session_handle.as_str(), &app_id, &shortcut_id);
                 if let Some((_, updated)) = backend.update_single_shortcut_trigger(
                     session_handle.as_str(),
                     &shortcut_id,

@@ -638,22 +638,43 @@ impl RestoreTokenStore {
                 .then_with(|| a.token.cmp(&b.token))
         });
 
-        let json_bytes = loop {
-            let payload = PersistedStoreFile {
+        #[derive(Serialize)]
+        struct PersistedStoreFileRef<'a> {
+            version: u32,
+            entries: &'a [PersistedEntry],
+        }
+        let serialize_slice = |entries: &[PersistedEntry]| -> Result<Vec<u8>, RestoreTokenError> {
+            Ok(serde_json::to_vec_pretty(&PersistedStoreFileRef {
                 version: RESTORE_TOKEN_SCHEMA_VERSION,
-                entries: persisted.clone(),
-            };
-            let bytes = serde_json::to_vec_pretty(&payload)?;
-            if bytes.len() as u64 <= MAX_STORE_FILE_BYTES {
-                break bytes;
+                entries,
+            })?)
+        };
+        let full_bytes = serialize_slice(&persisted)?;
+        let json_bytes = if full_bytes.len() as u64 <= MAX_STORE_FILE_BYTES {
+            full_bytes
+        } else {
+            let mut lo = 1usize;
+            let mut hi = persisted.len();
+            let mut best: Option<Vec<u8>> = None;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let candidate = serialize_slice(&persisted[mid..])?;
+                if candidate.len() as u64 <= MAX_STORE_FILE_BYTES {
+                    best = Some(candidate);
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid - 1;
+                } else {
+                    lo = mid + 1;
+                }
             }
-            if persisted.is_empty() {
-                return Err(RestoreTokenError::Io(io::Error::new(
+            best.ok_or_else(|| {
+                RestoreTokenError::Io(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "restore token store exceeds maximum serialized size",
-                )));
-            }
-            let _ = persisted.remove(0);
+                ))
+            })?
         };
 
         let suffix = generate_restore_token()?;
@@ -1076,5 +1097,36 @@ mod tests {
             .get(&("com.example.App".to_owned(), issued))
             .expect("entry preserved");
         assert_eq!(entry.updated_unix_ms, 100);
+    }
+
+    #[test]
+    fn save_evicts_oldest_entries_to_stay_under_max_store_file_bytes() {
+        let dir = TestTempDir::new("evict_max_bytes");
+        let path = dir.path.join("tokens.json");
+        let now = 1_700_000_000_000_u64;
+        let mut store = RestoreTokenStore::load_from_path(path.clone(), now);
+        let long_conn = "b".repeat(40_000);
+        for idx in 0..16_u64 {
+            let rec = RestoreTokenRecord::from_targets(
+                &[RestoreTargetSpec {
+                    target_kind: RestoreTargetKind::Monitor,
+                    connector_name: Some(format!("{long_conn}-{idx}")),
+                    target_app_id: None,
+                    window_title_hint: None,
+                }],
+                1,
+                PersistMode::Persistent,
+                now + idx,
+            )
+            .expect("record");
+            let _ = store
+                .issue(&format!("org.example.Evict{idx}"), rec, now + idx)
+                .expect("issue");
+        }
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.len() as u64 <= MAX_STORE_FILE_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        let count = parsed["entries"].as_array().expect("entries").len();
+        assert!((1..16).contains(&count), "unexpected count {count}");
     }
 }
