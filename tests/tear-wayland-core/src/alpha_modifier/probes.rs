@@ -216,13 +216,13 @@ fn probe_inert_destroy(
     surf.destroy();
     let _ = probe.pump(display, state);
     alpha.destroy();
-    if let Some(err) = probe.pump(display, state) {
-        return Err(Failure::assert(
-            "probe-inert-destroy",
-            format!("expected inert destroy after surface destroy, got: {err}"),
-        ));
-    }
-    Ok(())
+    let err = probe.pump(display, state);
+    require_protocol_error(
+        "probe-inert-destroy",
+        err,
+        0,
+        "wp_alpha_modifier_surface_v1",
+    )
 }
 
 fn probe_manager_destroy_keeps_object(

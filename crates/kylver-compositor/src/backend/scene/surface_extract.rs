@@ -334,6 +334,12 @@ pub(crate) fn inspect_shm_cursor_surface(
     if !surface.alive() || surface_has_subsurfaces(surface) {
         return None;
     }
+    let has_non_opaque_alpha = smithay::wayland::compositor::with_states(surface, |states| {
+        crate::alpha_modifier::states_has_non_opaque_alpha_modifier(states)
+    });
+    if has_non_opaque_alpha {
+        return None;
+    }
     let ((hx, hy), buffer_scale) = read_cursor_surface_attrs(surface);
     let scale_factor = shm_cursor_scale_factor(buffer_scale, scale_120)?;
     let (wl_buffer, commit) = extract_identity_cursor_buffer(surface)?;

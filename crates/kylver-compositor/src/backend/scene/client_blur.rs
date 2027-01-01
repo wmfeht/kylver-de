@@ -11,7 +11,9 @@ use smithay::{
 };
 
 use crate::{
-    background_effect::surface_blur_rects_and_id, state::KylverState, xwayland::ManagedWindow,
+    background_effect::{coalesce_rects_to_cap, surface_blur_rects_and_id},
+    state::KylverState,
+    xwayland::ManagedWindow,
 };
 
 use super::{
@@ -29,9 +31,16 @@ use super::{
         snap_coord_to_physical_grid,
     },
     render_backdrop::PanelLayerPlanCtx,
-    types::{ResolvedSurfaceBuffer, SyncedSurfaceBuffers, client_backdrop_panel_id},
+    types::{
+        ResolvedSurfaceBuffer, SyncedSurfaceBuffers, client_backdrop_panel_id,
+        is_client_backdrop_panel_id,
+    },
     window_layout::OrderedVisibleWindow,
 };
+
+pub(super) const MAX_CLIENT_BLUR_RECTS_PER_SURFACE: usize = 16;
+pub(super) const MAX_CLIENT_BLUR_REGIONS_PER_BATCH: usize = 16;
+pub(super) const MAX_GLOBAL_CLIENT_BLUR_REGIONS: usize = 64;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ClientBlurPlan {
@@ -117,7 +126,8 @@ pub(super) fn surface_client_blur_plans(
         return Vec::new();
     };
     let panel_id = client_backdrop_panel_id(effect_id);
-    local_rects
+    let bounded_rects = coalesce_rects_to_cap(&local_rects, MAX_CLIENT_BLUR_RECTS_PER_SURFACE);
+    bounded_rects
         .into_iter()
         .filter_map(map_rect)
         .enumerate()
@@ -243,7 +253,16 @@ pub(super) fn push_planned_client_backdrops(
         deco_external_gens: backdrop_ctx.deco_external_gens,
         deco_content_revs: &backdrop_ctx.host.deco_content_revs,
     };
-    for plan in plans {
+    let existing_client_backdrops = planned_backdrops
+        .iter()
+        .filter(|b| is_client_backdrop_panel_id(b.cache_key.panel_id))
+        .count();
+    let global_remaining = MAX_GLOBAL_CLIENT_BLUR_REGIONS.saturating_sub(existing_client_backdrops);
+    let budget = global_remaining.min(MAX_CLIENT_BLUR_REGIONS_PER_BATCH);
+    if budget == 0 {
+        return;
+    }
+    for plan in plans.iter().take(budget) {
         let cache_key = BackdropCacheKey::with_region(
             backdrop_ctx.cache_output_id,
             plan.panel_id,
@@ -292,13 +311,24 @@ fn insert_surface_keys(
         return;
     };
     let panel_id = client_backdrop_panel_id(effect_id);
-    for idx in 0..rects.len() {
+    let count = rects.len().min(MAX_CLIENT_BLUR_RECTS_PER_SURFACE);
+    for idx in 0..count {
         active_keys.insert(BackdropCacheKey::with_region(
             output_id_raw,
             panel_id,
             idx as u32,
         ));
     }
+}
+
+fn node_effective_opacity(base_opacity: f32, surface: &WlSurface, apply_alpha_mod: bool) -> f32 {
+    if !apply_alpha_mod {
+        return base_opacity;
+    }
+    crate::alpha_modifier::multiply_opacity(
+        base_opacity,
+        crate::alpha_modifier::surface_alpha_multiplier(surface),
+    )
 }
 
 fn insert_window_client_keys(
@@ -314,12 +344,16 @@ fn insert_window_client_keys(
     };
     let wl_surface = toplevel.wl_surface();
     let effective_opacity = item.transparency.combined_opacity(item.pose.opacity);
+    let override_client_alpha = item.transparency.overrides_client_alpha_modifier();
     let root_eligible = !item.in_overview
         && !item.compositor_blur_overrides_client
         && item.pose.is_identity_transform()
         && effective_opacity > 0.01;
     if root_eligible {
         for (surf, _) in collect_surface_tree_back_to_front(wl_surface, (0, 0)) {
+            if node_effective_opacity(effective_opacity, &surf, !override_client_alpha) <= 0.01 {
+                continue;
+            }
             if let Some(resolved) = synced.get(&surf) {
                 insert_surface_keys(active_keys, output_id_raw, &surf, resolved.surface_size);
             }
@@ -334,6 +368,9 @@ fn insert_window_client_keys(
             continue;
         }
         for (surf, _) in collect_surface_tree_back_to_front(popup_wl, (0, 0)) {
+            if node_effective_opacity(item.pose.opacity, &surf, true) <= 0.01 {
+                continue;
+            }
             if let Some(resolved) = synced.get(&surf) {
                 insert_surface_keys(active_keys, output_id_raw, &surf, resolved.surface_size);
             }
@@ -370,6 +407,9 @@ fn insert_layer_client_keys(
             continue;
         }
         for (surf, _) in collect_surface_tree_back_to_front(&record.wl_surface, (0, 0)) {
+            if node_effective_opacity(1.0, &surf, true) <= 0.01 {
+                continue;
+            }
             if let Some(resolved) = synced.get(&surf) {
                 insert_surface_keys(active_keys, output_id_raw, &surf, resolved.surface_size);
             }
@@ -395,6 +435,9 @@ fn insert_layer_client_keys(
                         continue;
                     }
                     for (surf, _) in collect_surface_tree_back_to_front(popup_wl, (0, 0)) {
+                        if node_effective_opacity(1.0, &surf, true) <= 0.01 {
+                            continue;
+                        }
                         if let Some(resolved) = synced.get(&surf) {
                             insert_surface_keys(
                                 active_keys,

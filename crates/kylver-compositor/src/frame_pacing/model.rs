@@ -2,7 +2,7 @@
 
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, HashSet},
     hash::Hash,
     time::{Duration, Instant},
 };
@@ -212,6 +212,12 @@ impl<K, C, B> FramePacingModel<K, C, B> {
     pub fn is_idle(&self) -> bool {
         self.fifo_barriers.is_empty() && self.timers.is_empty()
     }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn timer_heap_len(&self) -> usize {
+        self.timer_heap.len()
+    }
 }
 
 impl<K: Eq + Hash + Clone, C, B> FramePacingModel<K, C, B> {
@@ -404,7 +410,24 @@ impl<K: Eq + Hash + Clone, C, B> FramePacingModel<K, C, B> {
         for item in deferred {
             self.timer_heap.push(item);
         }
+        self.compact_timer_heap();
         released
+    }
+
+    pub fn active_timer_keys(&self) -> HashSet<K> {
+        self.timers
+            .values()
+            .map(|entry| entry.key.clone())
+            .collect()
+    }
+
+    fn compact_timer_heap(&mut self) {
+        if self.timers.is_empty() {
+            self.timer_heap.clear();
+        } else if self.timer_heap.len() > self.timers.len().saturating_mul(2).max(64) {
+            self.timer_heap
+                .retain(|Reverse(key)| self.timers.contains_key(&key.seq));
+        }
     }
 
     pub fn remove_surface(&mut self, key: &K) -> Vec<(C, B)> {
@@ -422,6 +445,7 @@ impl<K: Eq + Hash + Clone, C, B> FramePacingModel<K, C, B> {
                 cleared.push((entry.client, entry.barrier));
             }
         }
+        self.compact_timer_heap();
         cleared
     }
 
@@ -684,5 +708,44 @@ mod tests {
             vec![(2, FifoClearReason::StallFallback, 20, b2)]
         );
         assert!(model.is_idle());
+    }
+
+    #[test]
+    fn timer_heap_clears_when_empty_and_compacts_tombstones() {
+        let mut model: FramePacingModel<u32, u32, u64> = FramePacingModel::new();
+        let now_clock = Duration::from_secs(10);
+        let far = TargetTimestamp::from_duration(Duration::from_secs(10_000));
+        for id in 1..=100 {
+            assert!(
+                model
+                    .register_commit_timer(id, id, far, u64::from(id), now_clock)
+                    .is_none()
+            );
+        }
+        assert_eq!(model.timer_heap_len(), 100);
+        for id in 1..=100 {
+            let _ = model.remove_surface(&id);
+        }
+        assert!(model.is_idle());
+        assert_eq!(model.timer_heap_len(), 0);
+
+        let keep_id = 999;
+        assert!(
+            model
+                .register_commit_timer(keep_id, keep_id, far, 999, now_clock)
+                .is_none()
+        );
+        for id in 1..=100 {
+            assert!(
+                model
+                    .register_commit_timer(id, id, far, u64::from(id), now_clock)
+                    .is_none()
+            );
+        }
+        for id in 1..=100 {
+            let _ = model.remove_surface(&id);
+        }
+        assert_eq!(model.pending_timer_count(), 1);
+        assert_eq!(model.timer_heap_len(), 1);
     }
 }

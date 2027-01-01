@@ -1246,6 +1246,13 @@ local function render_selection_row(
 			fit = "contain",
 			placeholder_bg = "transparent",
 		})
+		elseif not is_monitor and cand.icon_name ~= nil and cand.icon_name ~= ""
+		then ui.icon({
+			key = "portal-selection-icon:" .. cand.id,
+			name = cand.icon_name,
+			size = SUMMARY_ICON_SIZE,
+			color = "text.muted",
+		})
 		else ui.icon({
 			key = "portal-selection-icon:" .. cand.id,
 			glyph = if is_monitor then "󰍹" else "󰖯",
@@ -1514,16 +1521,20 @@ local function render_candidate_card(
 	local body: ViewNode
 	if has_thumb and cand.thumbnail_path ~= nil then
 		local thumb_w = math.max(24, inner_w - 2 * CARD_PAD)
+		local cand_icon_path = cand.icon_path
+		local cand_icon_name = cand.icon_name
+		local has_win_icon = cand.kind == "window"
+			and ((cand_icon_path ~= nil and cand_icon_path ~= "") or (cand_icon_name ~= nil and cand_icon_name ~= ""))
 		local title_node = ui.text(primary_lbl, {
 			key = "portal-card-title:" .. cand.id,
 			color = "text.strong",
 			font_size = 12,
 			font_weight = "semibold",
-			flex = if cand.kind == "window" and cand.icon_path ~= nil then 1 else nil,
-			min_width = if cand.kind == "window" and cand.icon_path ~= nil then 0 else nil,
+			flex = if has_win_icon then 1 else nil,
+			min_width = if has_win_icon then 0 else nil,
 			ellipsize = true,
 		})
-		local title_row: ViewNode = if cand.kind == "window" and cand.icon_path ~= nil and cand.icon_path ~= ""
+		local title_row: ViewNode = if cand.kind == "window" and cand_icon_path ~= nil and cand_icon_path ~= ""
 			then ui.row({
 				key = "portal-card-title-row:" .. cand.id,
 				width = thumb_w,
@@ -1532,11 +1543,26 @@ local function render_candidate_card(
 			}, {
 				ui.image({
 					key = "portal-card-icon:" .. cand.id,
-					source = cand.icon_path,
+					source = cand_icon_path,
 					width = 16,
 					height = 16,
 					fit = "contain",
 					placeholder_bg = "transparent",
+				}),
+				title_node,
+			})
+			elseif cand.kind == "window" and cand_icon_name ~= nil and cand_icon_name ~= ""
+			then ui.row({
+				key = "portal-card-title-row:" .. cand.id,
+				width = thumb_w,
+				gap = 6,
+				align = "center",
+			}, {
+				ui.icon({
+					key = "portal-card-icon:" .. cand.id,
+					name = cand_icon_name,
+					size = 16,
+					color = "text.base",
 				}),
 				title_node,
 			})
@@ -1577,10 +1603,12 @@ local function render_candidate_card(
 			}, meta_children),
 		})
 	else
-		local fallback_icon: ViewNode = if cand.kind == "window" and cand.icon_path ~= nil and cand.icon_path ~= ""
+		local cand_icon_path = cand.icon_path
+		local cand_icon_name = cand.icon_name
+		local fallback_icon: ViewNode = if cand.kind == "window" and cand_icon_path ~= nil and cand_icon_path ~= ""
 			then ui.image({
 				key = "portal-thumb-icon:" .. cand.id,
-				source = cand.icon_path,
+				source = cand_icon_path,
 				width = 28,
 				height = 28,
 				fit = "contain",
@@ -1589,7 +1617,9 @@ local function render_candidate_card(
 			})
 			else ui.icon({
 				key = "portal-thumb-icon:" .. cand.id,
-				name = icon_name,
+				name = if cand.kind == "window" and cand_icon_name ~= nil and cand_icon_name ~= ""
+					then cand_icon_name
+					else icon_name,
 				size = 28,
 				color = icon_color,
 			})

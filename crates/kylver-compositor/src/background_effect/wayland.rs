@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use std::sync::{
-    Mutex,
+    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -25,7 +25,7 @@ use smithay::{
 
 use crate::state::KylverState;
 
-use super::region::{region_attrs_eq, resolve_clipped_region_rects};
+use super::region::{cap_raw_region_attributes, region_attrs_eq, resolve_clipped_region_rects};
 
 #[derive(Debug, Default)]
 struct BackgroundEffectObjectMarker(Mutex<Option<ObjectId>>);
@@ -49,9 +49,12 @@ impl BackgroundEffectObjectMarker {
 #[derive(Debug, Clone, Copy)]
 struct BackgroundEffectSurfaceId(u64);
 
+type NormalizedBlurRects = ((i32, i32), Arc<[Rect]>);
+
 #[derive(Debug, Default, Clone)]
 pub struct BackgroundEffectCachedState {
-    pub blur_region: Option<RegionAttributes>,
+    pub blur_region: Option<Arc<RegionAttributes>>,
+    normalized_rects: Option<NormalizedBlurRects>,
     explicit_commit: bool,
     apply_on_merge: bool,
 }
@@ -64,12 +67,14 @@ impl Cacheable for BackgroundEffectCachedState {
         if !std::mem::take(&mut self.explicit_commit) {
             return Self {
                 blur_region: None,
+                normalized_rects: None,
                 explicit_commit: false,
                 apply_on_merge: false,
             };
         }
         Self {
             blur_region: self.blur_region.clone(),
+            normalized_rects: None,
             explicit_commit: false,
             apply_on_merge: true,
         }
@@ -77,6 +82,9 @@ impl Cacheable for BackgroundEffectCachedState {
 
     fn merge_into(self, into: &mut Self, _dh: &DisplayHandle) {
         if self.apply_on_merge {
+            if !region_attrs_eq(into.blur_region.as_deref(), self.blur_region.as_deref()) {
+                into.normalized_rects = None;
+            }
             into.blur_region = self.blur_region;
             into.apply_on_merge = true;
         }
@@ -159,20 +167,29 @@ pub fn has_pending_blur_region_dirty(states: &SurfaceData) -> bool {
     }
     let mut cached = states.cached_state.get::<BackgroundEffectCachedState>();
     let current = cached.current().blur_region.clone();
-    let pending = cached.pending().blur_region.as_ref();
-    !region_attrs_eq(pending, current.as_ref())
+    let pending = cached.pending().blur_region.as_deref();
+    !region_attrs_eq(pending, current.as_deref())
 }
 
 #[must_use]
 pub fn states_blur_rects_and_id(
     states: &SurfaceData,
     surface_size: (i32, i32),
-) -> Option<(u64, Vec<Rect>)> {
+) -> Option<(u64, Arc<[Rect]>)> {
     let effect_id = states.data_map.get::<BackgroundEffectSurfaceId>()?.0;
     let rects = {
         let mut cached = states.cached_state.get::<BackgroundEffectCachedState>();
-        let region = cached.current().blur_region.as_ref()?;
-        resolve_clipped_region_rects(region, surface_size)
+        let current = cached.current();
+        let region = Arc::clone(current.blur_region.as_ref()?);
+        if let Some((cached_size, cached_rects)) = &current.normalized_rects
+            && *cached_size == surface_size
+        {
+            Arc::clone(cached_rects)
+        } else {
+            let resolved: Arc<[Rect]> = resolve_clipped_region_rects(&region, surface_size).into();
+            current.normalized_rects = Some((surface_size, Arc::clone(&resolved)));
+            resolved
+        }
     };
     (!rects.is_empty()).then_some((effect_id, rects))
 }
@@ -186,7 +203,7 @@ pub fn states_have_effective_blur_region(states: &SurfaceData, surface_size: (i3
 pub fn surface_blur_rects_and_id(
     surface: &WlSurface,
     surface_size: (i32, i32),
-) -> Option<(u64, Vec<Rect>)> {
+) -> Option<(u64, Arc<[Rect]>)> {
     with_states(surface, |states| {
         states_blur_rects_and_id(states, surface_size)
     })
@@ -227,11 +244,10 @@ fn detach_and_queue_clear(resource: &ExtBackgroundEffectSurfaceV1, data: &Weak<W
                 }
             });
         if cleared_owner {
-            states
-                .cached_state
-                .get::<BackgroundEffectCachedState>()
-                .pending()
-                .blur_region = None;
+            let mut cached = states.cached_state.get::<BackgroundEffectCachedState>();
+            let pending = cached.pending();
+            pending.blur_region = None;
+            pending.normalized_rects = None;
         }
     });
 }
@@ -345,13 +361,14 @@ impl Dispatch<ExtBackgroundEffectSurfaceV1, Weak<WlSurface>> for KylverState {
                 let copied = region
                     .as_ref()
                     .map(get_region_attributes)
-                    .filter(|attrs| !attrs.rects.is_empty());
+                    .filter(|attrs| !attrs.rects.is_empty())
+                    .map(cap_raw_region_attributes)
+                    .map(Arc::new);
                 with_states(&surface, |states| {
-                    states
-                        .cached_state
-                        .get::<BackgroundEffectCachedState>()
-                        .pending()
-                        .blur_region = copied;
+                    let mut cached = states.cached_state.get::<BackgroundEffectCachedState>();
+                    let pending = cached.pending();
+                    pending.blur_region = copied;
+                    pending.normalized_rects = None;
                 });
             }
             ext_background_effect_surface_v1::Request::Destroy => {

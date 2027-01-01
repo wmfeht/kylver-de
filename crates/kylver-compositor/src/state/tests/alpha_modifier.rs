@@ -296,7 +296,13 @@ fn destroy_after_surface_destroy_is_inert_and_manager_destroy_keeps_object() {
     pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
     alpha.destroy();
     pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
-    assert!(conn.protocol_error().is_none());
+    let err = conn
+        .protocol_error()
+        .expect("expected no_surface on destroy");
+    assert_eq!(
+        err.code,
+        wp_alpha_modifier_surface_v1::Error::NoSurface as u32
+    );
 }
 
 #[test]
@@ -558,4 +564,25 @@ fn compositor_opacity_rule_precedence_and_non_opaque_predicate() {
     surf.commit();
     pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
     assert!(state.window_has_non_opaque_client_alpha(win_id));
+}
+
+#[test]
+fn alpha_modified_cursor_surface_is_rejected_from_hw_cursor_fast_path() {
+    let (mut display, mut state) = test_state("kylver-alpha-cursor", Size::new(1280, 720));
+    let (sc, conn, mut eq, mut client) = connect_client(&mut display, &mut state, None);
+    let qh = eq.handle();
+    let comp = client.compositor.as_ref().expect("compositor").clone();
+    let shm = client.shm.as_ref().expect("shm").clone();
+    let mgr = client.alpha_mgr.as_ref().expect("alpha_mgr").clone();
+
+    let surf = comp.create_surface(&qh, ());
+    let (_file, _pool, buf) = make_shm_buffer(&qh, &shm, 16, 16);
+    let alpha = mgr.get_surface(&surf, &qh, ());
+    alpha.set_multiplier(0x8000_0000);
+    surf.attach(Some(&buf), 0, 0);
+    surf.commit();
+    pump_client(&mut display, &mut state, &conn, &mut eq, &mut client);
+
+    let srv_surf = server_surface_for(&display, &sc, &surf);
+    assert!(crate::backend::scene::inspect_shm_cursor_surface(&srv_surf, 120).is_none());
 }

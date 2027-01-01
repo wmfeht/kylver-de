@@ -3,7 +3,10 @@
 mod region;
 mod wayland;
 
-pub use region::{MAX_BLUR_REGION_RECTS, region_attrs_eq, resolve_clipped_region_rects};
+pub use region::{
+    MAX_BLUR_REGION_RECTS, MAX_RAW_BLUR_REGION_OPS, coalesce_rects_to_cap, region_attrs_eq,
+    resolve_clipped_region_rects,
+};
 pub use wayland::{
     BackgroundEffectCachedState, BackgroundEffectState, has_pending_blur_region_dirty,
     mark_pending_explicit_commit, states_blur_rects_and_id, states_have_effective_blur_region,

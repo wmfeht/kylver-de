@@ -11,6 +11,8 @@ use super::{
 };
 use crate::compositor::QuadColorUniforms;
 
+pub const MAX_CACHED_BACKDROP_PANELS: usize = 128;
+
 static NEXT_CACHED_BACKDROP_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn next_cached_backdrop_generation() -> u64 {
@@ -234,12 +236,17 @@ impl BackdropBlurPipeline {
         device: &wgpu::Device,
         PanelUpdate { key, signature }: PanelUpdate,
         cached_rect: [u32; 4],
-    ) {
+    ) -> bool {
         let target_format = signature.target_format;
         // Reuse existing per-panel texture in-place when dimensions and format match; reallocate
         // only on first populate or size/format change.
         let cached_w = cached_rect[2].max(1);
         let cached_h = cached_rect[3].max(1);
+        if !self.cached_panels.contains_key(&key)
+            && self.cached_panels.len() >= MAX_CACHED_BACKDROP_PANELS
+        {
+            return false;
+        }
         let needs_alloc = self
             .cached_panels
             .get(&key)
@@ -253,6 +260,7 @@ impl BackdropBlurPipeline {
             entry.phys_rect = cached_rect;
             entry.signature = signature;
         }
+        true
     }
 
     pub(super) fn update_panel(
@@ -299,11 +307,13 @@ impl BackdropBlurPipeline {
             self.cached_panels.remove(&key);
             return Ok((None, stats));
         }
-        self.ensure_panel(
+        if !self.ensure_panel(
             input.ctx.device(),
             PanelUpdate { key, signature },
             crop.rect,
-        );
+        ) {
+            return Ok((None, stats));
+        }
         let (shadows, quad) = self.render(input, &batch, Destination::Panel(key, crop))?;
         stats.shadow_passes_executed = shadows;
         stats.backdrop_cache_misses = 1;

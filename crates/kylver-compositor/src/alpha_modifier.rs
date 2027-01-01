@@ -272,6 +272,13 @@ impl Dispatch<WpAlphaModifierSurfaceV1, Weak<WlSurface>> for KylverState {
                 });
             }
             wp_alpha_modifier_surface_v1::Request::Destroy => {
+                if data.upgrade().is_err() {
+                    resource.post_error(
+                        wp_alpha_modifier_surface_v1::Error::NoSurface,
+                        "the wl_surface associated with this wp_alpha_modifier_surface_v1 object has been destroyed",
+                    );
+                    return;
+                }
                 detach_and_queue_reset(resource, data);
             }
             _ => {}

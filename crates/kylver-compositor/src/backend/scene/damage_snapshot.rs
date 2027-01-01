@@ -822,7 +822,7 @@ fn push_surface_tree_damage(
 ) -> bool {
     let (root, origin, opacity, owner_window_id) = root_and_origin;
     let proj = input.projection();
-    let blur_px = if apply_client_blur && opacity > 0.01 {
+    let blur_px = if apply_client_blur && !input.isolating_window && opacity > 0.01 {
         input.state.client_backdrop_blur_px()
     } else {
         0
@@ -909,7 +909,7 @@ fn push_popup_elements(input: &DamageSnapshotInput<'_>, out: &mut Vec<TrackedDam
             let _ = push_surface_tree_damage(
                 input,
                 (popup.wl_surface(), origin, item.pose.opacity, Some(item.id)),
-                true,
+                !input.isolating_window,
                 DamageElementKey::PopupSurface,
                 out,
             );

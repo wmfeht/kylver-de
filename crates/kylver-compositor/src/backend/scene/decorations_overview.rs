@@ -332,6 +332,59 @@ impl StageBSceneHost {
         loaded
     }
 
+    pub(super) fn evict_window_icon_path_if_unused(&mut self, old_path: &str) {
+        if self.window_icon_paths.values().any(|p| p == old_path) {
+            return;
+        }
+        if let Some(view_id) = self.window_icon_cache.remove_key(old_path) {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ExternalView(view_id));
+        }
+    }
+
+    pub(super) fn prune_window_icons(&mut self, live_ids: &HashSet<WindowId>) {
+        let removed_paths: Vec<String> = self
+            .window_icon_paths
+            .iter()
+            .filter(|(id, _)| !live_ids.contains(id))
+            .map(|(_, path)| path.clone())
+            .collect();
+        self.window_icon_paths.retain(|id, _| live_ids.contains(id));
+        for old_path in removed_paths {
+            self.evict_window_icon_path_if_unused(&old_path);
+        }
+    }
+
+    pub(super) fn load_window_icon_for_window(
+        &mut self,
+        ctx: &VulkanHostContext,
+        window_id: WindowId,
+        icon_path: Option<&str>,
+    ) -> Option<(u64, u32, u32)> {
+        let next_path = icon_path.map(str::trim).filter(|s| !s.is_empty());
+        let prev_path = match next_path {
+            Some(path) => {
+                let prev = self.window_icon_paths.insert(window_id, path.to_owned());
+                prev.filter(|old| old != path)
+            }
+            None => self.window_icon_paths.remove(&window_id),
+        };
+        if let Some(old_path) = prev_path {
+            self.evict_window_icon_path_if_unused(&old_path);
+        }
+        let path = next_path?;
+        let (loaded, evicted) =
+            self.window_icon_cache
+                .get_or_load(ctx, path, &mut self.next_deco_view_id);
+        for evicted_view_id in evicted {
+            let _ = self
+                .compositor
+                .evict_texture(SceneTextureKey::ExternalView(evicted_view_id));
+        }
+        loaded
+    }
+
     fn sync_ghost_card_label(
         &mut self,
         card_and_meta: (&OverviewCardGeometry, String, u32),

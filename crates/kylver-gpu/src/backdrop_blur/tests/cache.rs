@@ -234,3 +234,34 @@ fn assert_warm_hit(stats: BlurPassStats) {
     assert_eq!(stats.backdrop_cache_misses, 0);
     assert_eq!(stats.blur_passes_executed, 0);
 }
+
+#[test]
+fn cached_panels_cap_rejects_excess_allocations() {
+    let (ctx, mut pipeline) = test_pipeline();
+    let w = 64_u32;
+    let h = 64_u32;
+    let pixels = make_vertical_stripe_rgba(w, h, 4);
+    let (_src_tex, src_view) = create_scene_texture(&ctx, w, h, &pixels);
+    let region = BackdropBlurRegion {
+        rect: Rect::new(0.0, 0.0, 8.0, 8.0),
+        corner_radii_px: [0.0; 4],
+        blur_px: 4,
+        opacity_u8: 200,
+        tint_rgba: [0.0; 4],
+        shadow_radius_px: 0.0,
+        shadow_offset: [0.0, 0.0],
+        shadow_color: [0.0; 4],
+    };
+    let scene = PanelScene {
+        ctx: &ctx,
+        src_view: &src_view,
+        size: (w, h),
+    };
+    let fp = BackdropContentFingerprint(1);
+    let limit = super::super::cache::MAX_CACHED_BACKDROP_PANELS;
+    for i in 0..(limit + 8) {
+        let key = BackdropCacheKey::new(1, i as u64 + 1);
+        let _ = scene.update(&mut pipeline, key, (&region, fp));
+    }
+    assert_eq!(pipeline.cached_backdrop_count(), limit);
+}

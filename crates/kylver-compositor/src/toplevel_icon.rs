@@ -40,6 +40,9 @@ pub const MAX_ICON_SCALE: i32 = 16;
 pub const MAX_ICON_BUFFERS: usize = 16;
 pub const MAX_ICON_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_ICON_NAME_BYTES: usize = 255;
+pub const MAX_ICONS_PER_CLIENT: usize = 64;
+pub const MAX_PENDING_BYTES_PER_CLIENT: usize = 16 * 1024 * 1024;
+const MAX_NAMED_ICON_CACHE_ENTRIES: usize = 256;
 const TARGET_ICON_PX: u32 = 64;
 
 static CACHE_INSTANCE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -61,9 +64,10 @@ struct IconBufferEntry {
 #[derive(Debug, Clone)]
 pub struct ResolvedToplevelIcon {
     pub icon_name: Option<String>,
-    pub best_png: Option<Arc<[u8]>>,
+    pub best_rgba: Option<(u32, u32, Arc<[u8]>)>,
     pub best_size: Option<(u32, u32)>,
     pub content_hash: u64,
+    pub png_hash: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -102,20 +106,64 @@ struct IconBuilderState {
 }
 
 #[derive(Debug, Default)]
+struct BuilderQuotaCharge {
+    client_id: Option<ClientId>,
+    over_quota: bool,
+    charged_bytes: usize,
+}
+
+#[derive(Debug, Default)]
 pub struct XdgToplevelIconUserData {
     builder: Mutex<IconBuilderState>,
     frozen: OnceLock<Option<Arc<ResolvedToplevelIcon>>>,
+    quota: Mutex<BuilderQuotaCharge>,
 }
 
 impl XdgToplevelIconUserData {
+    fn for_client(client_id: ClientId, over_quota: bool) -> Self {
+        Self {
+            builder: Mutex::new(IconBuilderState::default()),
+            frozen: OnceLock::new(),
+            quota: Mutex::new(BuilderQuotaCharge {
+                client_id: Some(client_id),
+                over_quota,
+                charged_bytes: 0,
+            }),
+        }
+    }
+
+    fn is_over_quota(&self) -> bool {
+        self.quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .over_quota
+    }
+
     fn is_immutable(&self) -> bool {
         self.frozen.get().is_some()
+    }
+
+    fn release_charged_bytes(&self, state: &mut ToplevelIconState) {
+        let (client_id, bytes) = {
+            let mut quota = self
+                .quota
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bytes = std::mem::take(&mut quota.charged_bytes);
+            (quota.client_id.clone(), bytes)
+        };
+        if bytes > 0
+            && let Some(client_id) = client_id
+        {
+            state.release_pending_bytes(&client_id, bytes);
+        }
     }
 
     fn insert_buffer(
         &self,
         new_id: ObjectId,
         decoded: DecodedIconBuffer,
+        state: &mut ToplevelIconState,
     ) -> Result<Option<ObjectId>, &'static str> {
         let new_bytes = decoded.rgba.len();
         let mut builder = self
@@ -147,6 +195,19 @@ impl XdgToplevelIconUserData {
         if next_total > MAX_ICON_TOTAL_BYTES {
             return Err("icon exceeded maximum total pixel bytes");
         }
+        let mut quota = self
+            .quota
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let client_id = quota.client_id.clone();
+        if let Some(ref cid) = client_id {
+            if next_total > quota.charged_bytes {
+                state.try_charge_pending_bytes(cid, next_total - quota.charged_bytes)?;
+            } else if next_total < quota.charged_bytes {
+                state.release_pending_bytes(cid, quota.charged_bytes - next_total);
+            }
+            quota.charged_bytes = next_total;
+        }
 
         let entry = IconBufferEntry {
             buffer_id: new_id,
@@ -161,16 +222,49 @@ impl XdgToplevelIconUserData {
         Ok(old_buffer_id)
     }
 
-    fn freeze(&self) -> Option<Arc<ResolvedToplevelIcon>> {
-        self.frozen
+    fn freeze(&self, state: &mut ToplevelIconState) -> Option<Arc<ResolvedToplevelIcon>> {
+        if self.is_over_quota() {
+            return None;
+        }
+        let resolved = self
+            .frozen
             .get_or_init(|| {
-                let builder = self
+                let mut builder = self
                     .builder
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                build_resolved_icon(&builder)
+                let out = build_resolved_icon(&builder);
+                builder.buffers.clear();
+                builder.buffers.shrink_to_fit();
+                builder.icon_name = None;
+                builder.total_bytes = 0;
+                out
             })
-            .clone()
+            .clone();
+        self.release_charged_bytes(state);
+        resolved
+    }
+
+    fn on_destroy(&self, state: &mut ToplevelIconState) {
+        self.release_charged_bytes(state);
+        let (client_id, over_quota) = {
+            let mut quota = self
+                .quota
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (quota.client_id.take(), quota.over_quota)
+        };
+        if !over_quota && let Some(client_id) = client_id {
+            state.release_icon_slot(&client_id);
+        }
+        let mut builder = self
+            .builder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        builder.buffers.clear();
+        builder.buffers.shrink_to_fit();
+        builder.icon_name = None;
+        builder.total_bytes = 0;
     }
 }
 
@@ -178,8 +272,20 @@ impl XdgToplevelIconUserData {
 struct WindowIconRecord {
     icon_name: Option<String>,
     icon_path: Option<String>,
-    cached_file: Option<PathBuf>,
     content_hash: Option<u64>,
+    png_hash: Option<u64>,
+}
+
+#[derive(Debug)]
+struct CachedPngFile {
+    path: PathBuf,
+    ref_count: usize,
+}
+
+#[derive(Debug, Default)]
+struct ClientIconQuota {
+    live_icons: usize,
+    pending_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -195,6 +301,9 @@ pub struct ToplevelIconState {
     cache_dir: Option<PathBuf>,
     next_file_seq: u64,
     windows: HashMap<WindowId, WindowIconRecord>,
+    files_by_hash: HashMap<u64, CachedPngFile>,
+    named_icon_cache: HashMap<String, Option<String>>,
+    client_quotas: HashMap<ClientId, ClientIconQuota>,
     buffer_watchers: HashMap<ObjectId, Vec<BufferWatcher>>,
 }
 
@@ -208,13 +317,79 @@ impl ToplevelIconState {
             cache_dir: None,
             next_file_seq: 1,
             windows: HashMap::new(),
+            files_by_hash: HashMap::new(),
+            named_icon_cache: HashMap::new(),
+            client_quotas: HashMap::new(),
             buffer_watchers: HashMap::new(),
         }
+    }
+
+    fn try_reserve_icon_slot(&mut self, client_id: ClientId) -> bool {
+        let quota = self.client_quotas.entry(client_id).or_default();
+        if quota.live_icons >= MAX_ICONS_PER_CLIENT {
+            return false;
+        }
+        quota.live_icons += 1;
+        true
+    }
+
+    fn release_icon_slot(&mut self, client_id: &ClientId) {
+        if let Some(quota) = self.client_quotas.get_mut(client_id) {
+            quota.live_icons = quota.live_icons.saturating_sub(1);
+            if quota.live_icons == 0 && quota.pending_bytes == 0 {
+                self.client_quotas.remove(client_id);
+            }
+        }
+    }
+
+    fn try_charge_pending_bytes(
+        &mut self,
+        client_id: &ClientId,
+        delta: usize,
+    ) -> Result<(), &'static str> {
+        let quota = self.client_quotas.entry(client_id.clone()).or_default();
+        let next = quota
+            .pending_bytes
+            .checked_add(delta)
+            .ok_or("client icon byte quota overflow")?;
+        if next > MAX_PENDING_BYTES_PER_CLIENT {
+            return Err("client exceeded maximum pending toplevel icon bytes");
+        }
+        quota.pending_bytes = next;
+        Ok(())
+    }
+
+    fn release_pending_bytes(&mut self, client_id: &ClientId, delta: usize) {
+        if let Some(quota) = self.client_quotas.get_mut(client_id) {
+            quota.pending_bytes = quota.pending_bytes.saturating_sub(delta);
+            if quota.live_icons == 0 && quota.pending_bytes == 0 {
+                self.client_quotas.remove(client_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn client_quota_usage(&self, client_id: &ClientId) -> (usize, usize) {
+        self.client_quotas
+            .get(client_id)
+            .map_or((0, 0), |q| (q.live_icons, q.pending_bytes))
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn watcher_count(&self) -> usize {
+        self.buffer_watchers.values().map(Vec::len).sum()
+    }
+
+    fn prune_dead_watchers(watchers: &mut Vec<BufferWatcher>) {
+        watchers.retain(|w| w.icon.upgrade().is_ok_and(|icon| icon.is_alive()));
     }
 
     pub fn watch_buffer(&mut self, buffer_id: ObjectId, icon: &XdgToplevelIconV1) {
         let icon_id = icon.id();
         let watchers = self.buffer_watchers.entry(buffer_id).or_default();
+        Self::prune_dead_watchers(watchers);
         if let Some(existing) = watchers.iter_mut().find(|w| w.icon_id == icon_id) {
             existing.ref_count = existing.ref_count.saturating_add(1);
             return;
@@ -237,6 +412,7 @@ impl ToplevelIconState {
                 watchers.swap_remove(pos);
             }
         }
+        Self::prune_dead_watchers(watchers);
         if watchers.is_empty() {
             self.buffer_watchers.remove(buffer_id);
         }
@@ -244,7 +420,8 @@ impl ToplevelIconState {
 
     pub fn unwatch_icon(&mut self, icon_id: &ObjectId) {
         self.buffer_watchers.retain(|_, watchers| {
-            watchers.retain(|w| &w.icon_id != icon_id);
+            watchers
+                .retain(|w| &w.icon_id != icon_id && w.icon.upgrade().is_ok_and(|r| r.is_alive()));
             !watchers.is_empty()
         });
     }
@@ -283,12 +460,73 @@ impl ToplevelIconState {
         self.windows.get(&id)?.icon_path.as_deref()
     }
 
+    pub fn overview_icon_path(&mut self, id: WindowId) -> Option<String> {
+        let (icon_name, fallback_path) = {
+            let rec = self.windows.get(&id)?;
+            (rec.icon_name.clone(), rec.icon_path.clone())
+        };
+        if let Some(name) = icon_name
+            && let Some(themed) = self.resolve_named_icon_png(&name)
+        {
+            return Some(themed);
+        }
+        fallback_path
+    }
+
+    fn resolve_named_icon_png(&mut self, icon_name: &str) -> Option<String> {
+        if let Some(cached) = self.named_icon_cache.get(icon_name) {
+            return cached.clone();
+        }
+        let sanitized = sanitize_icon_name(icon_name)?;
+        let resolved = lookup_xdg_hicolor_png(&sanitized);
+        if self.named_icon_cache.len() >= MAX_NAMED_ICON_CACHE_ENTRIES {
+            self.named_icon_cache.clear();
+        }
+        self.named_icon_cache
+            .insert(sanitized.to_owned(), resolved.clone());
+        resolved
+    }
+
     #[must_use]
     pub fn cached_file_count(&self) -> usize {
-        self.windows
-            .values()
-            .filter(|rec| rec.cached_file.is_some())
-            .count()
+        self.files_by_hash.len()
+    }
+
+    fn acquire_png_file(
+        &mut self,
+        id: WindowId,
+        png_hash: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<(u64, String)> {
+        if let Some(existing) = self.files_by_hash.get_mut(&png_hash) {
+            existing.ref_count = existing.ref_count.saturating_add(1);
+            return Some((png_hash, existing.path.to_string_lossy().into_owned()));
+        }
+        let encoded = encode_rgba_png(width, height, rgba)?;
+        let path = self.write_cached_png(id, &encoded)?;
+        let path_str = path.to_string_lossy().into_owned();
+        self.files_by_hash
+            .insert(png_hash, CachedPngFile { path, ref_count: 1 });
+        Some((png_hash, path_str))
+    }
+
+    fn release_png_hash(&mut self, png_hash: Option<u64>) {
+        let Some(hash) = png_hash else {
+            return;
+        };
+        let remove_path = if let Some(entry) = self.files_by_hash.get_mut(&hash) {
+            if entry.ref_count > 1 {
+                entry.ref_count -= 1;
+                None
+            } else {
+                self.files_by_hash.remove(&hash).map(|removed| removed.path)
+            }
+        } else {
+            None
+        };
+        remove_cached_file(remove_path);
     }
 
     pub fn set_window_icon(
@@ -306,21 +544,26 @@ impl ToplevelIconState {
         {
             return false;
         }
-        let cached_file = icon
-            .best_png
-            .as_deref()
-            .and_then(|png| self.write_cached_png(id, png));
-        let icon_path = cached_file
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned());
+        let (png_hash, icon_path) = match (&icon.best_rgba, icon.png_hash) {
+            (Some((w, h, rgba)), Some(hash)) => {
+                match self.acquire_png_file(id, hash, *w, *h, rgba) {
+                    Some((h, path)) => (Some(h), Some(path)),
+                    None => (None, None),
+                }
+            }
+            _ => (None, None),
+        };
+        if icon.icon_name.is_none() && icon_path.is_none() {
+            return self.remove_window(id);
+        }
         let next = WindowIconRecord {
             icon_name: icon.icon_name.clone(),
             icon_path,
-            cached_file,
             content_hash: Some(icon.content_hash),
+            png_hash,
         };
         if let Some(prev) = self.windows.insert(id, next) {
-            remove_cached_file(prev.cached_file);
+            self.release_png_hash(prev.png_hash);
         }
         true
     }
@@ -329,7 +572,7 @@ impl ToplevelIconState {
         let Some(prev) = self.windows.remove(&id) else {
             return false;
         };
-        remove_cached_file(prev.cached_file);
+        self.release_png_hash(prev.png_hash);
         true
     }
 
@@ -397,8 +640,9 @@ impl ToplevelIconState {
 
 impl Drop for ToplevelIconState {
     fn drop(&mut self) {
-        for (_, rec) in self.windows.drain() {
-            remove_cached_file(rec.cached_file);
+        self.windows.clear();
+        for (_, file) in self.files_by_hash.drain() {
+            remove_cached_file(Some(file.path));
         }
         if let Some(dir) = self.cache_dir.take() {
             let _ = fs::remove_dir(dir);
@@ -410,6 +654,40 @@ fn remove_cached_file(path: Option<PathBuf>) {
     if let Some(path) = path {
         let _ = fs::remove_file(path);
     }
+}
+
+fn lookup_xdg_hicolor_png(icon_name: &str) -> Option<String> {
+    const SIZES: &[&str] = &["64x64", "48x48", "32x32", "128x128", "256x256", "16x16"];
+    let file_name = format!("{icon_name}.png");
+    let mut base_dirs = Vec::new();
+    if let Some(home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        base_dirs.push(PathBuf::from(home));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        base_dirs.push(PathBuf::from(home).join(".local/share"));
+    }
+    if let Some(dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
+        base_dirs.extend(std::env::split_paths(&dirs));
+    } else {
+        base_dirs.push(PathBuf::from("/usr/local/share"));
+        base_dirs.push(PathBuf::from("/usr/share"));
+    }
+    for base in base_dirs {
+        for size in SIZES {
+            let candidate = base
+                .join("icons/hicolor")
+                .join(size)
+                .join("apps")
+                .join(&file_name);
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+        let pixmap = base.join("pixmaps").join(&file_name);
+        if pixmap.is_file() {
+            return Some(pixmap.to_string_lossy().into_owned());
+        }
+    }
+    None
 }
 
 #[must_use]
@@ -449,37 +727,41 @@ fn build_resolved_icon(builder: &IconBuilderState) -> Option<Arc<ResolvedTopleve
     } else {
         fnv1a_mix(&mut hash, &[0]);
     }
-    let (best_png, best_size) = match best {
+    let (best_rgba, best_size, png_hash) = match best {
         Some(entry) => {
+            let mut p_hash: u64 = 0xcbf2_9ce4_8422_2325;
+            fnv1a_mix(&mut p_hash, &entry.decoded.width.to_le_bytes());
+            fnv1a_mix(&mut p_hash, &entry.decoded.height.to_le_bytes());
+            fnv1a_mix(&mut p_hash, &entry.decoded.rgba);
             fnv1a_mix(&mut hash, &[1]);
             fnv1a_mix(&mut hash, &entry.decoded.width.to_le_bytes());
             fnv1a_mix(&mut hash, &entry.decoded.height.to_le_bytes());
             fnv1a_mix(&mut hash, &entry.decoded.scale.to_le_bytes());
             fnv1a_mix(&mut hash, &entry.decoded.rgba);
-            let encoded = encode_rgba_png(
-                entry.decoded.width,
-                entry.decoded.height,
-                &entry.decoded.rgba,
+            (
+                Some((
+                    entry.decoded.width,
+                    entry.decoded.height,
+                    Arc::clone(&entry.decoded.rgba),
+                )),
+                Some((entry.decoded.width, entry.decoded.height)),
+                Some(p_hash),
             )
-            .map(Arc::<[u8]>::from);
-            let size = encoded
-                .is_some()
-                .then_some((entry.decoded.width, entry.decoded.height));
-            (encoded, size)
         }
         None => {
             fnv1a_mix(&mut hash, &[0]);
-            (None, None)
+            (None, None, None)
         }
     };
-    if builder.icon_name.is_none() && best_png.is_none() {
+    if builder.icon_name.is_none() && best_rgba.is_none() {
         return None;
     }
     Some(Arc::new(ResolvedToplevelIcon {
         icon_name: builder.icon_name.clone(),
-        best_png,
+        best_rgba,
         best_size,
         content_hash: hash,
+        png_hash,
     }))
 }
 
@@ -590,32 +872,48 @@ fn validate_shm_icon_layout(
     let required_end = last_row_offset
         .checked_add(row_bytes)
         .ok_or("icon wl_buffer layout overflow")?;
-    if required_end > pool_len {
+    if required_end > pool_len
+        || required_end > isize::MAX as usize
+        || pool_len > isize::MAX as usize
+    {
         return Err("icon wl_buffer extends beyond wl_shm_pool size");
     }
     Ok((dim, offset, stride, data.format))
 }
 
+enum CopyIconError {
+    Protocol(&'static str),
+    BadMap,
+}
+
 #[expect(
     unsafe_code,
-    reason = "Smithay's wl_shm::with_buffer_contents exposes a raw *const u8 into client shared memory; row-wise copy_nonoverlapping avoids UB from aliasing &[u8] slices"
+    reason = "Smithay's wl_shm::with_buffer_contents exposes a raw *const u8 into a client MAP_SHARED pool; byte-wise volatile loads avoid UB from aliasing &[u8] slices or concurrent client writes without F_SEAL_WRITE"
 )]
-fn copy_shm_icon_rgba(buffer: &WlBuffer, scale: i32) -> Result<DecodedIconBuffer, &'static str> {
+fn copy_shm_icon_rgba(buffer: &WlBuffer, scale: i32) -> Result<DecodedIconBuffer, CopyIconError> {
     if !(1..=MAX_ICON_SCALE).contains(&scale) {
-        return Err("icon buffer scale must be between 1 and 16");
+        return Err(CopyIconError::Protocol(
+            "icon buffer scale must be between 1 and 16",
+        ));
     }
     let copied = with_buffer_contents(buffer, |ptr, pool_len, data| {
-        let (dim, offset, stride, format) = validate_shm_icon_layout(&data, pool_len)?;
+        let (dim, offset, stride, format) =
+            validate_shm_icon_layout(&data, pool_len).map_err(CopyIconError::Protocol)?;
         let dim_usize = dim as usize;
         let row_bytes = dim_usize * 4;
         let mut rgba = vec![0u8; row_bytes * dim_usize];
         let mut row_scratch = vec![0u8; row_bytes];
         for y in 0..dim_usize {
-            let src_ptr = ptr.wrapping_add(offset + y * stride);
-            // SAFETY: validate_shm_icon_layout proves offset + y * stride + row_bytes <= pool_len,
-            // and `row_scratch` is a freshly owned buffer disjoint from the client shm mapping.
-            unsafe {
-                std::ptr::copy_nonoverlapping(src_ptr, row_scratch.as_mut_ptr(), row_bytes);
+            let row_offset = offset + y * stride;
+            for (i, dst) in row_scratch.iter_mut().enumerate() {
+                let src_ptr = ptr.wrapping_add(row_offset + i);
+                // SAFETY: validate_shm_icon_layout guarantees `pool_len <= isize::MAX as usize`
+                // and `row_offset + row_bytes <= pool_len`; Smithay guarantees `ptr` is mapped and
+                // readable for `pool_len` bytes for the duration of this closure; `read_volatile`
+                // on `u8` has alignment 1, stays strictly inside `[ptr, ptr + pool_len)`, never
+                // constructs a shared `&[u8]` over mutable client memory, and tolerates concurrent
+                // `MAP_SHARED` client writes into the shm pool without Rust data-race UB.
+                *dst = unsafe { src_ptr.read_volatile() };
             }
             let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
             for (src_px, dst_px) in row_scratch
@@ -636,12 +934,13 @@ fn copy_shm_icon_rgba(buffer: &WlBuffer, scale: i32) -> Result<DecodedIconBuffer
     });
     match copied {
         Ok(inner) => inner,
-        Err(BufferAccessError::NotManaged) => Err("the wl_buffer must be backed by wl_shm"),
-        Err(
-            BufferAccessError::BadMap
-            | BufferAccessError::NotReadable
-            | BufferAccessError::NotWritable,
-        ) => Err("failed to read wl_shm icon buffer"),
+        Err(BufferAccessError::NotManaged) => Err(CopyIconError::Protocol(
+            "the wl_buffer must be backed by wl_shm",
+        )),
+        Err(BufferAccessError::BadMap) => Err(CopyIconError::BadMap),
+        Err(BufferAccessError::NotReadable | BufferAccessError::NotWritable) => {
+            Err(CopyIconError::Protocol("failed to read wl_shm icon buffer"))
+        }
     }
 }
 
@@ -725,7 +1024,7 @@ impl GlobalDispatch<XdgToplevelIconManagerV1, ()> for KylverState {
 impl Dispatch<XdgToplevelIconManagerV1, ()> for KylverState {
     fn request(
         state: &mut Self,
-        _client: &Client,
+        client: &Client,
         _manager: &XdgToplevelIconManagerV1,
         request: xdg_toplevel_icon_manager_v1::Request,
         _data: &(),
@@ -734,7 +1033,12 @@ impl Dispatch<XdgToplevelIconManagerV1, ()> for KylverState {
     ) {
         match request {
             xdg_toplevel_icon_manager_v1::Request::CreateIcon { id } => {
-                data_init.init(id, XdgToplevelIconUserData::default());
+                let client_id = client.id();
+                let over_quota = !state.toplevel_icon.try_reserve_icon_slot(client_id.clone());
+                data_init.init(
+                    id,
+                    XdgToplevelIconUserData::for_client(client_id, over_quota),
+                );
             }
             xdg_toplevel_icon_manager_v1::Request::SetIcon { toplevel, icon } => {
                 let Some(toplevel_surface) = state.xdg_shell_state.get_toplevel(&toplevel) else {
@@ -743,7 +1047,7 @@ impl Dispatch<XdgToplevelIconManagerV1, ()> for KylverState {
                 let resolved = icon.and_then(|icon_res| {
                     icon_res
                         .data::<XdgToplevelIconUserData>()
-                        .and_then(XdgToplevelIconUserData::freeze)
+                        .and_then(|data| data.freeze(&mut state.toplevel_icon))
                 });
                 with_states(toplevel_surface.wl_surface(), |states| {
                     let mut cached = states.cached_state.get::<ToplevelIconCachedState>();
@@ -770,6 +1074,9 @@ impl Dispatch<XdgToplevelIconV1, XdgToplevelIconUserData> for KylverState {
     ) {
         match request {
             xdg_toplevel_icon_v1::Request::SetName { icon_name } => {
+                if data.is_over_quota() {
+                    return;
+                }
                 if data.is_immutable() {
                     icon.post_error(
                         xdg_toplevel_icon_v1::Error::Immutable,
@@ -783,6 +1090,13 @@ impl Dispatch<XdgToplevelIconV1, XdgToplevelIconUserData> for KylverState {
                     .icon_name = sanitize_icon_name(&icon_name);
             }
             xdg_toplevel_icon_v1::Request::AddBuffer { buffer, scale } => {
+                if data.is_over_quota() {
+                    icon.post_error(
+                        xdg_toplevel_icon_v1::Error::InvalidBuffer,
+                        "client exceeded maximum number of live toplevel icon objects",
+                    );
+                    return;
+                }
                 if data.is_immutable() {
                     icon.post_error(
                         xdg_toplevel_icon_v1::Error::Immutable,
@@ -799,13 +1113,15 @@ impl Dispatch<XdgToplevelIconV1, XdgToplevelIconUserData> for KylverState {
                 }
                 let decoded = match copy_shm_icon_rgba(&buffer, scale) {
                     Ok(decoded) => decoded,
-                    Err(msg) => {
+                    // Smithay already posted wl_shm::Error::InvalidFd on BadMap; avoid a conflicting error.
+                    Err(CopyIconError::BadMap) => return,
+                    Err(CopyIconError::Protocol(msg)) => {
                         icon.post_error(xdg_toplevel_icon_v1::Error::InvalidBuffer, msg);
                         return;
                     }
                 };
                 let new_buf_id = buffer.id();
-                match data.insert_buffer(new_buf_id.clone(), decoded) {
+                match data.insert_buffer(new_buf_id.clone(), decoded, &mut state.toplevel_icon) {
                     Ok(old_buf_id) => {
                         state.toplevel_icon.watch_buffer(new_buf_id, icon);
                         if let Some(old_id) = old_buf_id {
@@ -818,6 +1134,7 @@ impl Dispatch<XdgToplevelIconV1, XdgToplevelIconUserData> for KylverState {
                 }
             }
             xdg_toplevel_icon_v1::Request::Destroy => {
+                data.on_destroy(&mut state.toplevel_icon);
                 state.toplevel_icon.unwatch_icon(&icon.id());
             }
             _ => {}
@@ -828,8 +1145,61 @@ impl Dispatch<XdgToplevelIconV1, XdgToplevelIconUserData> for KylverState {
         state: &mut Self,
         _client: ClientId,
         resource: &XdgToplevelIconV1,
-        _data: &XdgToplevelIconUserData,
+        data: &XdgToplevelIconUserData,
     ) {
+        data.on_destroy(&mut state.toplevel_icon);
         state.toplevel_icon.unwatch_icon(&resource.id());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_shm_icon_layout_rejects_pool_larger_than_isize_max() {
+        let data = BufferData {
+            offset: 0,
+            width: 4,
+            height: 4,
+            stride: 16,
+            format: wl_shm::Format::Argb8888,
+        };
+        assert!(validate_shm_icon_layout(&data, 64).is_ok());
+        assert!(validate_shm_icon_layout(&data, (isize::MAX as usize).saturating_add(1)).is_err());
+    }
+
+    #[test]
+    fn overview_icon_path_prefers_named_icon_lookup_and_falls_back_to_buffer_path() {
+        let mut display =
+            smithay::reexports::wayland_server::Display::<KylverState>::new().expect("display");
+        let mut state = ToplevelIconState::new(&display.handle());
+        let win = WindowId(42);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let themed_png = dir.path().join("themed.png");
+        std::fs::write(&themed_png, b"png").expect("write themed");
+        let themed_str = themed_png.to_string_lossy().into_owned();
+        state
+            .named_icon_cache
+            .insert("my-app".to_owned(), Some(themed_str.clone()));
+        state
+            .named_icon_cache
+            .insert("missing-app".to_owned(), None);
+        state.windows.insert(
+            win,
+            WindowIconRecord {
+                icon_name: Some("my-app".to_owned()),
+                icon_path: Some("/tmp/fallback.png".to_owned()),
+                content_hash: Some(1),
+                png_hash: None,
+            },
+        );
+        assert_eq!(state.overview_icon_path(win), Some(themed_str));
+        state.windows.get_mut(&win).expect("rec").icon_name = Some("missing-app".to_owned());
+        assert_eq!(
+            state.overview_icon_path(win),
+            Some("/tmp/fallback.png".to_owned())
+        );
+        let _ = display.flush_clients();
     }
 }

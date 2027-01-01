@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::rune_surface::RUNE_SURFACE_PANEL_ID_BIT;
 use kylver_core::{OutputId, Rect, Size, WindowId};
 use kylver_gpu::{
     AcquireSyncHandle, BlurPassStats, ClientBufferId, DecorationSurfaceId, ExplicitSyncPool,
@@ -50,6 +51,12 @@ pub(super) const WINDOW_BACKDROP_ID_BIT: u64 = 1_u64 << 62;
 #[must_use]
 pub(super) const fn client_backdrop_panel_id(effect_id: u64) -> u64 {
     CLIENT_BACKDROP_ID_BIT | (effect_id & ((1_u64 << 61) - 1))
+}
+
+#[must_use]
+pub(super) const fn is_client_backdrop_panel_id(panel_id: u64) -> bool {
+    (panel_id & (WINDOW_BACKDROP_ID_BIT | RUNE_SURFACE_PANEL_ID_BIT)) == 0
+        && (panel_id & CLIENT_BACKDROP_ID_BIT) != 0
 }
 
 #[must_use]
