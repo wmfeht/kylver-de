@@ -739,3 +739,45 @@ fn dynamic_sync_for_urgency_workspace_count_and_outputs() {
     surface.destroy();
     pump_two(&mut display, &mut state, &mut app, &mut obs);
 }
+
+#[test]
+fn destroyed_group_still_updates_live_workspace_state() {
+    let (mut display, mut state) = new_state("kylver-ext-ws-destroyed-group");
+    let (_obs_srv, mut obs, _obs_reg) =
+        connect_client(&display, ClientState::default(), WorkspaceClient::new(true));
+    pump_one(&mut display, &mut state, &mut obs);
+
+    let g1_id = obs.state.group_order[0].clone();
+    let g1_handle = obs.state.groups[&g1_id].handle.clone().expect("g1");
+    let ws1_id = obs
+        .state
+        .ws_by_name(&g1_id, "1")
+        .handle
+        .as_ref()
+        .expect("ws1")
+        .id();
+    let ws2_id = obs
+        .state
+        .ws_by_name(&g1_id, "2")
+        .handle
+        .as_ref()
+        .expect("ws2")
+        .id();
+
+    g1_handle.destroy();
+    pump_one(&mut display, &mut state, &mut obs);
+
+    let done_before = obs.state.done_count;
+    state.dispatch(Action::SwitchWorkspace(2));
+    pump_one(&mut display, &mut state, &mut obs);
+
+    assert_eq!(obs.state.done_count, done_before + 1);
+    assert_eq!(
+        obs.state.workspaces[&ws1_id].state,
+        Some(WorkspaceState::empty())
+    );
+    assert_eq!(
+        obs.state.workspaces[&ws2_id].state,
+        Some(WorkspaceState::Active)
+    );
+}

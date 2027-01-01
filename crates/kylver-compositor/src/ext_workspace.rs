@@ -327,6 +327,13 @@ impl ManagerEmitter<'_> {
                     changed = true;
                 }
             }
+            for (&idx, ws_snap) in &snap.workspaces {
+                if let Some(ws) = bound.workspaces.get_mut(&idx)
+                    && update_workspace(ws, ws_snap)
+                {
+                    changed = true;
+                }
+            }
             return changed;
         };
         if bound.last_caps != snap.capabilities {
