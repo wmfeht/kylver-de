@@ -4,15 +4,23 @@ use std::fmt;
 use std::path::Path;
 use std::process::Stdio;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use std::time::Duration;
+
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroize;
 
-use super::{PolkitHelperConfig, ServiceError, validate_block_device_path};
+use super::validation::validate_polkit_username_syntax;
+use super::{PolkitHelperConfig, ServiceError, validate_block_device_path, validate_polkit_cookie};
 
 const MAX_STDERR_BYTES: usize = 4096;
+const MAX_HELPER_LINE_BYTES: usize = 16 * 1024;
+const HELPER_EXIT_GRACE: Duration = Duration::from_secs(2);
+const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HelperLine {
@@ -166,7 +174,11 @@ async fn write_bytes<W: AsyncWrite + Unpin>(writer: &mut Option<W>, data: &[u8],
     }
 }
 
-async fn write_cookie<W: AsyncWrite + Unpin>(writer: &mut Option<W>, cookie: &str) {
+async fn write_cookie<W: AsyncWrite + Unpin>(
+    writer: &mut Option<W>,
+    cookie: &str,
+) -> Result<(), ServiceError> {
+    validate_polkit_cookie(cookie)?;
     let mut cookie_line = Vec::with_capacity(cookie.len() + 1);
     cookie_line.extend_from_slice(cookie.as_bytes());
     cookie_line.push(b'\n');
@@ -176,13 +188,16 @@ async fn write_cookie<W: AsyncWrite + Unpin>(writer: &mut Option<W>, cookie: &st
         "polkit helper closed stdin after cookie",
     )
     .await;
+    Ok(())
 }
 
 async fn write_socket_header<W: AsyncWrite + Unpin>(
     writer: &mut Option<W>,
     username: &str,
     cookie: &str,
-) {
+) -> Result<(), ServiceError> {
+    validate_polkit_username_syntax(username)?;
+    validate_polkit_cookie(cookie)?;
     // polkit-agent-helper-1 --socket-activated reads username first, then cookie.
     let mut header = Vec::with_capacity(username.len() + cookie.len() + 2);
     header.extend_from_slice(username.as_bytes());
@@ -190,6 +205,7 @@ async fn write_socket_header<W: AsyncWrite + Unpin>(
     header.extend_from_slice(cookie.as_bytes());
     header.push(b'\n');
     write_bytes(writer, &header, "polkit helper closed socket after header").await;
+    Ok(())
 }
 
 async fn write_prompt_response<W: AsyncWrite + Unpin>(
@@ -219,6 +235,8 @@ async fn write_prompt_response<W: AsyncWrite + Unpin>(
 }
 
 fn spawn_polkit_helper(program: &Path, username: &str) -> std::io::Result<tokio::process::Child> {
+    validate_polkit_username_syntax(username)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()))?;
     let mut cmd = Command::new(program);
     cmd.arg(username)
         .stdin(Stdio::piped())
@@ -325,12 +343,29 @@ impl ConversationState {
         on_update: &mut impl FnMut(SessionUpdate),
     ) {
         if let Some(mut resp) = self.queued_response.take() {
-            self.last_error = None;
-            on_update(SessionUpdate::Submitting);
-            write_prompt_response(writer, &mut resp.secret).await;
-            self.pending_reply = Some(resp.reply_tx);
-            self.awaiting_prompt = false;
-            return;
+            if !echo_on && !resp.reply_tx.is_closed() {
+                self.last_error = None;
+                on_update(SessionUpdate::Submitting);
+                write_prompt_response(writer, &mut resp.secret).await;
+                self.pending_reply = Some(resp.reply_tx);
+                self.awaiting_prompt = false;
+                return;
+            }
+            resp.secret.zeroize_now();
+            if echo_on && !resp.reply_tx.is_closed() {
+                on_update(SessionUpdate::Prompt {
+                    prompt_text: prompt_text.clone(),
+                    echo_on,
+                });
+                let _ = resp.reply_tx.send(Ok(SubmitOutcome::NeedsInput {
+                    prompt_text,
+                    echo_on,
+                    info_message: self.last_info.clone(),
+                    error_message: self.last_error.clone(),
+                }));
+                self.awaiting_prompt = true;
+                return;
+            }
         }
         on_update(SessionUpdate::Prompt {
             prompt_text: prompt_text.clone(),
@@ -353,6 +388,10 @@ impl ConversationState {
         mut resp: SessionResponse,
         on_update: &mut impl FnMut(SessionUpdate),
     ) {
+        if resp.reply_tx.is_closed() {
+            resp.secret.zeroize_now();
+            return;
+        }
         if !self.awaiting_prompt {
             self.store_queued_response(resp);
             return;
@@ -373,15 +412,64 @@ impl ConversationState {
     }
 }
 
+// Does not clear `buf` on entry so partial reads survive `tokio::select!` cancellation.
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk_len = pos + 1;
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                buf.clear();
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "polkit helper line exceeded maximum length",
+                ));
+            }
+            buf.extend_from_slice(&available[..chunk_len]);
+            reader.consume(chunk_len);
+            break;
+        }
+        let len = available.len();
+        if buf.len().saturating_add(len) > max_bytes {
+            buf.clear();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "polkit helper line exceeded maximum length",
+            ));
+        }
+        buf.extend_from_slice(available);
+        reader.consume(len);
+    }
+    let raw = std::mem::take(buf);
+    String::from_utf8(raw).map(Some).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid utf-8 line from polkit helper",
+        )
+    })
+}
+
 async fn next_conversation_event<R: AsyncRead + Unpin>(
-    lines: &mut tokio::io::Lines<BufReader<R>>,
+    reader: &mut BufReader<R>,
+    line_buf: &mut Vec<u8>,
+    max_line_bytes: usize,
     response_rx: &mut mpsc::Receiver<SessionResponse>,
     response_open: &mut bool,
     cancel_rx: &mut oneshot::Receiver<()>,
 ) -> Option<NextConvEvent> {
     tokio::select! {
         _ = &mut *cancel_rx => Some(NextConvEvent::Cancelled),
-        next = lines.next_line() => Some(NextConvEvent::Line(next)),
+        next = read_bounded_line(reader, line_buf, max_line_bytes) => Some(NextConvEvent::Line(next)),
         maybe_resp = recv_response_or_pending(response_rx, *response_open) => {
             if let Some(resp) = maybe_resp {
                 Some(NextConvEvent::Response(resp))
@@ -395,21 +483,49 @@ async fn next_conversation_event<R: AsyncRead + Unpin>(
 
 pub(super) async fn converse_with_helper<R, W>(
     reader: R,
+    writer: Option<W>,
+    initial_response: Option<SessionResponse>,
+    response_rx: mpsc::Receiver<SessionResponse>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    on_update: impl FnMut(SessionUpdate),
+) -> SessionResult
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    converse_with_helper_max_line(
+        reader,
+        writer,
+        initial_response,
+        response_rx,
+        cancel_rx,
+        MAX_HELPER_LINE_BYTES,
+        on_update,
+    )
+    .await
+}
+
+async fn converse_with_helper_max_line<R, W>(
+    reader: R,
     mut writer: Option<W>,
     initial_response: Option<SessionResponse>,
     mut response_rx: mpsc::Receiver<SessionResponse>,
     cancel_rx: &mut oneshot::Receiver<()>,
+    max_line_bytes: usize,
     mut on_update: impl FnMut(SessionUpdate),
 ) -> SessionResult
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
+    let mut buf_reader = BufReader::new(reader);
+    let mut line_buf = Vec::new();
     let mut state = ConversationState::new(initial_response);
     let outcome = loop {
         let Some(event) = next_conversation_event(
-            &mut lines,
+            &mut buf_reader,
+            &mut line_buf,
+            max_line_bytes,
             &mut response_rx,
             &mut state.response_open,
             cancel_rx,
@@ -472,7 +588,9 @@ async fn run_polkit_helper_socket(
 ) -> SessionResult {
     let (read_half, write_half) = stream.into_split();
     let mut writer = Some(write_half);
-    write_socket_header(&mut writer, &request.username, &request.cookie).await;
+    if let Err(err) = write_socket_header(&mut writer, &request.username, &request.cookie).await {
+        return error_result(err, initial_response);
+    }
     converse_with_helper(
         read_half,
         writer,
@@ -516,13 +634,39 @@ async fn run_polkit_helper_process(
     cancel_rx: &mut oneshot::Receiver<()>,
     on_update: impl FnMut(SessionUpdate),
 ) -> SessionResult {
+    run_polkit_helper_process_with_grace(
+        program,
+        request,
+        initial_response,
+        response_rx,
+        cancel_rx,
+        HELPER_EXIT_GRACE,
+        on_update,
+    )
+    .await
+}
+
+pub(super) async fn run_polkit_helper_process_with_grace(
+    program: &Path,
+    request: &HelperRequest,
+    initial_response: Option<SessionResponse>,
+    response_rx: mpsc::Receiver<SessionResponse>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    exit_grace: Duration,
+    on_update: impl FnMut(SessionUpdate),
+) -> SessionResult {
     let mut child = match spawn_polkit_helper(program, &request.username) {
         Ok(child) => child,
         Err(err) => return error_result(ServiceError::Io(err), initial_response),
     };
-    let stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
+    let mut stderr_task = spawn_bounded_stderr_drain(child.stderr.take());
     let mut stdin = child.stdin.take();
-    write_cookie(&mut stdin, &request.cookie).await;
+    if let Err(err) = write_cookie(&mut stdin, &request.cookie).await {
+        drop(stdin);
+        let _ = child.kill().await;
+        stderr_task.abort();
+        return error_result(err, initial_response);
+    }
 
     let Some(stdout) = child.stdout.take() else {
         drop(stdin);
@@ -558,18 +702,34 @@ async fn run_polkit_helper_process(
                 waiters: conv.waiters,
             };
         }
-        st = child.wait() => match st {
-            Ok(st) => st,
-            Err(err) => {
+        waited = tokio::time::timeout(exit_grace, child.wait()) => match waited {
+            Ok(Ok(st)) => st,
+            Ok(Err(err)) => {
                 stderr_task.abort();
                 return SessionResult {
                     outcome: Err(ServiceError::Io(err)),
                     waiters: conv.waiters,
                 };
             }
+            Err(_elapsed) => {
+                let _ = child.kill().await;
+                stderr_task.abort();
+                return SessionResult {
+                    outcome: Ok(SubmitOutcome::Failed(
+                        "Authentication helper timed out exiting".to_owned(),
+                    )),
+                    waiters: conv.waiters,
+                };
+            }
         },
     };
-    let stderr = stderr_task.await.unwrap_or_default();
+    let stderr = match tokio::time::timeout(STDERR_DRAIN_GRACE, &mut stderr_task).await {
+        Ok(res) => res.unwrap_or_default(),
+        Err(_) => {
+            stderr_task.abort();
+            String::new()
+        }
+    };
 
     let outcome = if matches!(conv.outcome, Ok(SubmitOutcome::Succeeded)) && status.success() {
         Ok(SubmitOutcome::Succeeded)
@@ -601,6 +761,11 @@ pub(super) async fn run_polkit_helper_session(
     mut cancel_rx: oneshot::Receiver<()>,
     on_update: impl FnMut(SessionUpdate),
 ) -> SessionResult {
+    if let Err(err) = validate_polkit_cookie(&request.cookie)
+        .and_then(|_| validate_polkit_username_syntax(&request.username))
+    {
+        return error_result(err, initial_response);
+    }
     if let Some(socket_path) = helpers.polkit_helper_socket.as_deref() {
         let connect_res = tokio::select! {
             _ = &mut cancel_rx => {

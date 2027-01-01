@@ -58,7 +58,7 @@ fn write_proc(root: &Path, entry: ProcFixture<'_>) {
     }
     fs::write(dir.join("environ"), env_bytes).expect("write environ");
 
-    let mut stat_fields = vec!["0"; 19];
+    let mut stat_fields = vec!["0"; 18];
     let start_str = entry.starttime.to_string();
     stat_fields.push(&start_str);
     fs::write(
@@ -769,4 +769,284 @@ fn agent_populates_requester_and_expect_reason_without_consuming_on_duplicate_co
     let json = serde_json::to_value(&drive_prompt).expect("serialize");
     assert!(json.get("requester").is_none());
     assert!(json.get("expected_reason").is_none());
+}
+
+#[test]
+fn expect_rejects_bidi_line_separator_and_zero_width_chars() {
+    let mut store = ExpectationStore::default();
+    let now = Instant::now();
+    for bad in [
+        "ok\u{200b}zwsp",
+        "ok\u{200f}rlm",
+        "ok\u{2028}ls",
+        "ok\u{2029}ps",
+        "ok\u{202e}rlo",
+        "ok\u{2066}lri",
+        "ok\u{2069}pdi",
+        "ok\u{feff}bom",
+    ] {
+        assert!(
+            store.register("pacman", bad, now).is_err(),
+            "expected reason rejection for {bad:?}"
+        );
+        assert!(
+            store.register(bad, "reason", now).is_err(),
+            "expected command rejection for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn attribution_handles_non_utf8_cmdline_strict_args_and_stat_guards() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    // Non-UTF-8 argv[0] must fail closed instead of shifting `claude` into slot 0.
+    write_user_proc(tmp.path(), 10, "wrapper", 1, &["wrapper"], &[]);
+    fs::write(tmp.path().join("10/cmdline"), b"\xff\xfe\0claude\0").expect("bad argv0");
+    write_pkexec(
+        tmp.path(),
+        11,
+        1000,
+        10,
+        &["pkexec", "/usr/bin/pacman", "-Syu"],
+        200,
+    );
+    assert_eq!(
+        detect_pkexec_requester_in(
+            tmp.path(),
+            1000,
+            Some("/usr/bin/pacman"),
+            Some("/usr/bin/pacman -Syu")
+        ),
+        None
+    );
+
+    // Non-UTF-8 slot inside pkexec cmdline must fail closed without shifting indices.
+    let bad_pkexec = tempfile::tempdir().expect("tempdir");
+    write_user_proc(
+        bad_pkexec.path(),
+        20,
+        "claude",
+        1,
+        &["claude"],
+        &["CLAUDECODE=1"],
+    );
+    write_pkexec(bad_pkexec.path(), 21, 1000, 20, &["pkexec"], 300);
+    for cmd in [
+        b"pkexec\0\xff\0/usr/bin/pacman\0-Syu\0".as_slice(),
+        b"pkexec\0--user\0\xff\0/usr/bin/pacman\0-Syu\0".as_slice(),
+        b"pkexec\0/usr/bin/pacman\0\xff\0".as_slice(),
+    ] {
+        fs::write(bad_pkexec.path().join("21/cmdline"), cmd).expect("bad pkexec cmdline");
+        assert_eq!(
+            detect_pkexec_requester_in(
+                bad_pkexec.path(),
+                1000,
+                Some("/usr/bin/pacman"),
+                Some("/usr/bin/pacman -Syu")
+            ),
+            None
+        );
+    }
+
+    // Bare pkexec /usr/bin/visudo must not steal attribution from visudo -f ...
+    let strict = tempfile::tempdir().expect("tempdir");
+    write_user_proc(
+        strict.path(),
+        30,
+        "claude",
+        1,
+        &["claude"],
+        &["CLAUDECODE=1"],
+    );
+    write_pkexec(
+        strict.path(),
+        31,
+        1000,
+        30,
+        &["pkexec", "/usr/bin/visudo"],
+        400,
+    );
+    assert_eq!(
+        detect_pkexec_requester_in(
+            strict.path(),
+            1000,
+            Some("/usr/bin/visudo"),
+            Some("/usr/bin/visudo -f /etc/sudoers.d/foo")
+        ),
+        None
+    );
+    assert!(
+        detect_pkexec_requester_in(
+            strict.path(),
+            1000,
+            Some("/usr/bin/visudo"),
+            Some("/usr/bin/visudo")
+        )
+        .is_some()
+    );
+    assert!(
+        detect_pkexec_requester_in(strict.path(), 1000, Some("/usr/bin/visudo"), None).is_some()
+    );
+
+    // Exited states Z/X/x are skipped, and parent starttime > child starttime stops walk.
+    let states = tempfile::tempdir().expect("tempdir");
+    write_user_proc(states.path(), 40, "claude", 1, &["claude"], &[]);
+    for state in ['Z', 'X', 'x'] {
+        write_pkexec(
+            states.path(),
+            41,
+            1000,
+            40,
+            &["pkexec", "/usr/bin/pacman", "-Syu"],
+            500,
+        );
+        let pad = vec!["0"; 18].join(" ");
+        fs::write(
+            states.path().join("41/stat"),
+            format!("41 (pkexec) {state} {pad} 500\n"),
+        )
+        .expect("zombie stat");
+        assert_eq!(
+            detect_pkexec_requester_in(
+                states.path(),
+                1000,
+                Some("/usr/bin/pacman"),
+                Some("/usr/bin/pacman -Syu")
+            ),
+            None
+        );
+    }
+    write_pkexec(
+        states.path(),
+        41,
+        1000,
+        40,
+        &["pkexec", "/usr/bin/pacman", "-Syu"],
+        300,
+    );
+    assert_eq!(
+        detect_pkexec_requester_in(
+            states.path(),
+            1000,
+            Some("/usr/bin/pacman"),
+            Some("/usr/bin/pacman -Syu")
+        ),
+        None
+    );
+
+    // Newer starttime with a lower PID beats older starttime with a higher PID.
+    let ordering = tempfile::tempdir().expect("tempdir");
+    write_user_proc(
+        ordering.path(),
+        5,
+        "bash",
+        1,
+        &["bash"],
+        &["ANTIGRAVITY_AGENT=1"],
+    );
+    write_pkexec(
+        ordering.path(),
+        6,
+        1000,
+        5,
+        &["pkexec", "/usr/bin/pacman", "-Syu"],
+        900,
+    );
+    write_user_proc(ordering.path(), 50, "bash", 1, &["bash"], &["OPENCODE=1"]);
+    write_pkexec(
+        ordering.path(),
+        99,
+        1000,
+        50,
+        &["pkexec", "/usr/bin/pacman", "-Syu"],
+        600,
+    );
+    let newest = detect_pkexec_requester_in(
+        ordering.path(),
+        1000,
+        Some("/usr/bin/pacman"),
+        Some("/usr/bin/pacman -Syu"),
+    )
+    .expect("newest starttime");
+    assert_eq!(newest.id, "antigravity");
+}
+
+#[test]
+fn attribution_drops_truncated_trailing_environ_entry() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_user_proc(tmp.path(), 10, "bash", 1, &["bash"], &[]);
+    let suffix = b"CLAUDECODE=1";
+    let mut env = vec![b'A'; 256 * 1024 - suffix.len() - 1];
+    env.push(0);
+    env.extend_from_slice(suffix);
+    assert_eq!(env.len(), 256 * 1024);
+    fs::write(tmp.path().join("10/environ"), &env).expect("truncated environ");
+    write_pkexec(
+        tmp.path(),
+        11,
+        1000,
+        10,
+        &["pkexec", "/usr/bin/pacman", "-Syu"],
+        200,
+    );
+    assert_eq!(
+        detect_pkexec_requester_in(
+            tmp.path(),
+            1000,
+            Some("/usr/bin/pacman"),
+            Some("/usr/bin/pacman -Syu")
+        ),
+        None
+    );
+
+    let mut complete_env = vec![b'A'; 256 * 1024 - suffix.len() - 2];
+    complete_env.push(0);
+    complete_env.extend_from_slice(suffix);
+    complete_env.push(0);
+    assert_eq!(complete_env.len(), 256 * 1024);
+    fs::write(tmp.path().join("10/environ"), &complete_env).expect("complete environ");
+    let found = detect_pkexec_requester_in(
+        tmp.path(),
+        1000,
+        Some("/usr/bin/pacman"),
+        Some("/usr/bin/pacman -Syu"),
+    )
+    .expect("complete trailing entry");
+    assert_eq!(found.id, "claude-code");
+}
+
+#[test]
+fn attribution_fails_closed_when_parent_stat_is_missing_or_malformed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    write_user_proc(tmp.path(), 10, "claude", 1, &["claude"], &["CLAUDECODE=1"]);
+    write_pkexec(
+        tmp.path(),
+        11,
+        1000,
+        10,
+        &["pkexec", "/usr/bin/pacman", "-Syu"],
+        200,
+    );
+
+    fs::write(tmp.path().join("10/stat"), "10 (claude) malformed").expect("bad parent stat");
+    assert_eq!(
+        detect_pkexec_requester_in(
+            tmp.path(),
+            1000,
+            Some("/usr/bin/pacman"),
+            Some("/usr/bin/pacman -Syu"),
+        ),
+        None
+    );
+
+    fs::remove_file(tmp.path().join("10/stat")).expect("remove parent stat");
+    assert_eq!(
+        detect_pkexec_requester_in(
+            tmp.path(),
+            1000,
+            Some("/usr/bin/pacman"),
+            Some("/usr/bin/pacman -Syu"),
+        ),
+        None
+    );
 }

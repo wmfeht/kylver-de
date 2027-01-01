@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::expect::{basename, command_matches};
+use super::expect::{basename, command_matches_strict};
 
 const MAX_PARENT_DEPTH: usize = 32;
 const MAX_COMM_BYTES: usize = 128;
@@ -59,8 +59,9 @@ pub fn detect_pkexec_requester_in(
         return None;
     }
 
-    let (_pkexec_pid, ppid) = find_matching_pkexec(proc_root, target_uid, program, command_line)?;
-    walk_parent_chain(proc_root, target_uid, ppid)
+    let (_pkexec_pid, ppid, starttime) =
+        find_matching_pkexec(proc_root, target_uid, program, command_line)?;
+    walk_parent_chain(proc_root, target_uid, ppid, starttime)
 }
 
 fn find_matching_pkexec(
@@ -68,9 +69,9 @@ fn find_matching_pkexec(
     target_uid: u32,
     program: Option<&str>,
     command_line: Option<&str>,
-) -> Option<(u32, u32)> {
+) -> Option<(u32, u32, Option<u64>)> {
     let entries = fs::read_dir(proc_root).ok()?;
-    let mut best: Option<((u64, u32), u32)> = None;
+    let mut best: Option<((u64, u32), u32, Option<u64>)> = None;
 
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
@@ -90,14 +91,24 @@ fn find_matching_pkexec(
         if let Some((starttime, ppid)) =
             inspect_pkexec_candidate(&proc_dir, target_uid, program, command_line)
         {
-            let key = (starttime, pid);
-            if best.is_none_or(|(best_key, _)| key > best_key) {
-                best = Some((key, ppid));
+            let key = (starttime.unwrap_or(0), pid);
+            if best.is_none_or(|(best_key, _, _)| key > best_key) {
+                best = Some((key, ppid, starttime));
             }
         }
     }
 
-    best.map(|((_, pid), ppid)| (pid, ppid))
+    best.map(|((_, pid), ppid, starttime)| (pid, ppid, starttime))
+}
+
+fn read_stat_info(proc_dir: &Path) -> Option<StatInfo> {
+    read_bounded(&proc_dir.join("stat"), MAX_STAT_BYTES)
+        .and_then(|bytes| parse_stat_info(&String::from_utf8_lossy(&bytes)))
+}
+
+fn stat_changed(before: Option<StatInfo>, after: Option<StatInfo>) -> bool {
+    after.is_some_and(|s| is_exited_state(s.state))
+        || before.map(|s| s.starttime) != after.map(|s| s.starttime)
 }
 
 fn inspect_pkexec_candidate(
@@ -105,7 +116,12 @@ fn inspect_pkexec_candidate(
     target_uid: u32,
     program: Option<&str>,
     command_line: Option<&str>,
-) -> Option<(u64, u32)> {
+) -> Option<(Option<u64>, u32)> {
+    let stat_before = read_stat_info(proc_dir);
+    if stat_before.is_some_and(|s| is_exited_state(s.state)) {
+        return None;
+    }
+
     let comm_bytes = read_bounded(&proc_dir.join("comm"), MAX_COMM_BYTES)?;
     let comm = std::str::from_utf8(&comm_bytes).ok()?.trim();
     if comm != "pkexec" {
@@ -121,22 +137,24 @@ fn inspect_pkexec_candidate(
     let ppid = ppid.filter(|&p| p > 0)?;
 
     let cmdline_bytes = read_bounded(&proc_dir.join("cmdline"), MAX_CMDLINE_BYTES)?;
-    let args = parse_nul_utf8(&cmdline_bytes);
+    let args = parse_nul_args(&cmdline_bytes);
     let target_cmd = extract_pkexec_command(&args)?;
-    if !command_matches(&target_cmd, program, command_line) {
+    if !command_matches_strict(&target_cmd, program, command_line) {
         return None;
     }
 
-    let starttime = read_bounded(&proc_dir.join("stat"), MAX_STAT_BYTES)
-        .and_then(|bytes| parse_stat_starttime(&String::from_utf8_lossy(&bytes)))
-        .unwrap_or(0);
-    Some((starttime, ppid))
+    let stat_after = read_stat_info(proc_dir);
+    if stat_changed(stat_before, stat_after) {
+        return None;
+    }
+    Some((stat_after.map(|s| s.starttime), ppid))
 }
 
 fn walk_parent_chain(
     proc_root: &Path,
     target_uid: u32,
     start_ppid: u32,
+    mut child_starttime: Option<u64>,
 ) -> Option<PolkitRequester> {
     let mut visited = HashSet::new();
     let mut current_pid = start_ppid;
@@ -147,6 +165,18 @@ fn walk_parent_chain(
             break;
         }
         let proc_dir = proc_root.join(current_pid.to_string());
+        let Some(stat_before) = read_stat_info(&proc_dir) else {
+            break;
+        };
+        if is_exited_state(stat_before.state) {
+            break;
+        }
+        if let Some(child_start) = child_starttime
+            && stat_before.starttime > child_start
+        {
+            break;
+        }
+
         let Some(status_bytes) = read_bounded(&proc_dir.join("status"), MAX_STATUS_BYTES) else {
             break;
         };
@@ -155,7 +185,22 @@ fn walk_parent_chain(
             break;
         }
 
-        if let Some((id, name)) = detect_process_agent(&proc_dir) {
+        let proc_hit = detect_process_agent(&proc_dir);
+        let env_hit = if proc_hit.is_none() && env_match.is_none() {
+            read_bounded(&proc_dir.join("environ"), MAX_ENVIRON_BYTES)
+                .and_then(|bytes| detect_agent_from_env(&bytes))
+        } else {
+            None
+        };
+
+        let Some(stat_after) = read_stat_info(&proc_dir) else {
+            break;
+        };
+        if stat_changed(Some(stat_before), Some(stat_after)) {
+            break;
+        }
+
+        if let Some((id, name)) = proc_hit {
             return match env_match {
                 Some(ref matched) if matched.id != id => env_match,
                 _ => Some(PolkitRequester {
@@ -166,10 +211,7 @@ fn walk_parent_chain(
             };
         }
 
-        if env_match.is_none()
-            && let Some(environ_bytes) = read_bounded(&proc_dir.join("environ"), MAX_ENVIRON_BYTES)
-            && let Some((id, name)) = detect_agent_from_env(&environ_bytes)
-        {
+        if let Some((id, name)) = env_hit {
             env_match = Some(PolkitRequester {
                 id: id.to_owned(),
                 name: name.to_owned(),
@@ -177,6 +219,7 @@ fn walk_parent_chain(
             });
         }
 
+        child_starttime = Some(stat_after.starttime);
         let Some(ppid) = next_ppid else {
             break;
         };
@@ -195,8 +238,11 @@ fn detect_process_agent(proc_dir: &Path) -> Option<(&'static str, &'static str)>
         return comm_hit;
     }
     let cmdline_bytes = read_bounded(&proc_dir.join("cmdline"), MAX_CMDLINE_BYTES)?;
-    let args = parse_nul_utf8(&cmdline_bytes);
-    let argv0 = args.first()?;
+    let args = parse_nul_args(&cmdline_bytes);
+    let argv0 = std::str::from_utf8(args.first()?).ok()?;
+    if argv0.is_empty() {
+        return None;
+    }
     agent_from_binary_name(basename(argv0))
 }
 
@@ -213,7 +259,13 @@ fn agent_from_binary_name(name: &str) -> Option<(&'static str, &'static str)> {
 }
 
 fn detect_agent_from_env(environ_bytes: &[u8]) -> Option<(&'static str, &'static str)> {
-    for entry in parse_nul_utf8(environ_bytes) {
+    let complete = if environ_bytes.len() >= MAX_ENVIRON_BYTES && environ_bytes.last() != Some(&0) {
+        let end = environ_bytes.iter().rposition(|&b| b == 0)?;
+        &environ_bytes[..=end]
+    } else {
+        environ_bytes
+    };
+    for entry in parse_nul_utf8(complete) {
         let Some((key, value)) = entry.split_once('=') else {
             continue;
         };
@@ -231,14 +283,14 @@ fn detect_agent_from_env(environ_bytes: &[u8]) -> Option<(&'static str, &'static
     None
 }
 
-fn extract_pkexec_command(args: &[&str]) -> Option<String> {
-    let argv0 = args.first()?;
+fn extract_pkexec_command(args: &[&[u8]]) -> Option<String> {
+    let argv0 = std::str::from_utf8(args.first()?).ok()?;
     if basename(argv0) != "pkexec" {
         return None;
     }
     let mut idx = 1;
     while idx < args.len() {
-        let arg = args[idx];
+        let arg = std::str::from_utf8(args[idx]).ok()?;
         match arg {
             "--" => {
                 idx += 1;
@@ -247,10 +299,17 @@ fn extract_pkexec_command(args: &[&str]) -> Option<String> {
             "--version" | "--help" => return None,
             "--disable-internal-agent" | "--keep-cwd" => idx += 1,
             "--user" => {
+                if args
+                    .get(idx + 1)
+                    .is_some_and(|v| std::str::from_utf8(v).is_err())
+                {
+                    return None;
+                }
                 idx += 2;
             }
             _ if arg.starts_with("--user=") => idx += 1,
             _ if arg.starts_with('-') => idx += 1,
+            "" => return None,
             _ => break,
         }
     }
@@ -258,7 +317,11 @@ fn extract_pkexec_command(args: &[&str]) -> Option<String> {
     if rest.is_empty() {
         return None;
     }
-    let joined = rest.join(" ");
+    let mut parts = Vec::with_capacity(rest.len());
+    for part in rest {
+        parts.push(std::str::from_utf8(part).ok()?);
+    }
+    let joined = parts.join(" ");
     let trimmed = joined.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
@@ -279,10 +342,31 @@ fn parse_status_uid_ppid(status: &str) -> (Option<u32>, Option<u32>) {
     (real_uid, ppid)
 }
 
-fn parse_stat_starttime(stat: &str) -> Option<u64> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StatInfo {
+    state: char,
+    starttime: u64,
+}
+
+fn is_exited_state(state: char) -> bool {
+    matches!(state, 'Z' | 'X' | 'x')
+}
+
+fn parse_stat_info(stat: &str) -> Option<StatInfo> {
     let after_comm = stat.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let state = fields.next()?.chars().next()?;
     // Field 3 (state) is index 0 after ')'; field 22 (starttime) is index 19.
-    after_comm.split_whitespace().nth(19)?.parse().ok()
+    let starttime = fields.nth(18)?.parse().ok()?;
+    Some(StatInfo { state, starttime })
+}
+
+fn parse_nul_args(bytes: &[u8]) -> Vec<&[u8]> {
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    trimmed.split(|&b| b == 0).collect()
 }
 
 fn parse_nul_utf8(bytes: &[u8]) -> Vec<&str> {

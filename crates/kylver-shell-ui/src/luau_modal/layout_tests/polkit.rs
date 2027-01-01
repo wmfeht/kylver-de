@@ -384,7 +384,10 @@ fn coding_agent_header_badge_and_reason_fit_card_at_both_widths() {
                 assert_eq!(texts_in(&h, "agent-badge"), ["Claude Code"]);
                 assert_eq!(
                     texts_in(&h, "reason-banner"),
-                    ["Install requested system packages and refresh package database"]
+                    [
+                        "Reported reason:",
+                        "Install requested system packages and refresh package database"
+                    ]
                 );
                 click(&mut h, "submit-btn");
                 assert_eq!(texts_in(&h, "error-text"), ["Password is required"]);
@@ -405,7 +408,10 @@ fn non_agent_expected_reason_keeps_default_header_and_resets_on_reopen() {
     let mut h = prompt((400.0, 800.0), 1.0, args);
     assert_layout(&h, "Authenticate");
     assert_eq!(texts_in(&h, "title"), ["Authenticate to run pacman"]);
-    assert_eq!(texts_in(&h, "reason-banner"), ["Update system packages"]);
+    assert_eq!(
+        texts_in(&h, "reason-banner"),
+        ["Reported reason:", "Update system packages"]
+    );
     assert!(
         !h.runtime
             .runtime()
@@ -478,5 +484,44 @@ fn coding_agent_prompt_fits_in_square_corner_mode() {
     h.settle_and_step();
     assert_layout(&h, "Authenticate");
     assert_eq!(texts_in(&h, "agent-badge"), ["OpenCode"]);
-    assert_eq!(texts_in(&h, "reason-banner"), ["Reload SSH configuration"]);
+    assert_eq!(
+        texts_in(&h, "reason-banner"),
+        ["Reported reason:", "Reload SSH configuration"]
+    );
+}
+
+#[test]
+fn agent_target_user_detail_message_and_long_prompt_label_fit_narrow_card() {
+    let args = json!({
+        "cookie": "agent-user-wrap",
+        "action_id": "org.freedesktop.policykit.exec",
+        "message": "Authentication is needed to run /usr/bin/psql as user postgres",
+        "identities": ["alice"],
+        "details": {
+            "program": "/usr/bin/psql",
+            "command_line": "/usr/bin/psql -U postgres",
+            "user": "postgres",
+        },
+        "requester": {
+            "id": "claude-code",
+            "name": "Claude Code",
+        },
+        "expected_reason": "Inspect database schema",
+        "prompt_text": "Enter hardware authenticator PIN code:",
+    });
+    let mut h = prompt_with_state((400.0, 800.0), 1.0, args, (true, "DE"));
+    assert_layout(&h, "Authenticate");
+    assert_eq!(
+        texts_in(&h, "title"),
+        ["Authorize Claude Code to run command as postgres"]
+    );
+    click(&mut h, "details-toggle");
+    let detail_texts = texts_in(&h, "details-panel");
+    assert!(
+        detail_texts.contains(&"Message:".to_owned())
+            && detail_texts.contains(
+                &"Authentication is needed to run /usr/bin/psql as user postgres".to_owned()
+            ),
+        "expected original message in details panel, got {detail_texts:?}"
+    );
 }

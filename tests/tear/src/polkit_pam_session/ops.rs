@@ -20,7 +20,7 @@ use super::{
     PromptTerminal, ServerTarget, SubmitExpectation, TerminalKind,
 };
 
-const WAIT_TIMEOUT: Duration = Duration::from_millis(800);
+pub(super) const WAIT_TIMEOUT: Duration = Duration::from_millis(800);
 const SETTLE_WINDOW: Duration = Duration::from_millis(15);
 
 pub(super) fn dispatch(app: &mut PpsApp, action: PpsAction) {
@@ -52,11 +52,26 @@ fn run_action(app: &mut PpsApp, action: PpsAction) -> Result<(), (String, String
         PpsAction::FallbackProcessProbe { mode } => fallback_process_probe(app, mode),
         PpsAction::HelperLineProbe { line } => helper_line_probe(&line),
         PpsAction::StartingRaceProbe { terminal } => starting_race_probe(app, terminal),
+        PpsAction::RestartAndSelectRaceProbe => super::probes::restart_and_select_race_probe(app),
+        PpsAction::QueuedSecretEchoOnProbe => super::probes::queued_secret_echo_on_probe(app),
+        PpsAction::ClosedWaiterEchoOffProbe => super::probes::closed_waiter_echo_off_probe(app),
+        PpsAction::IdentitySwitchStaleSuccessProbe => {
+            super::probes::identity_switch_stale_success_probe(app)
+        }
+        PpsAction::DropSubmitCancelProbe {
+            from_awaiting_prompt,
+        } => super::probes::drop_submit_cancel_probe(app, from_awaiting_prompt),
+        PpsAction::PromptedInfoClearProbe {
+            queued_secret,
+            send_prompt,
+        } => super::probes::prompted_info_clear_probe(app, queued_secret, send_prompt),
+        PpsAction::EmptyIdentitiesProbe => super::probes::empty_identities_probe(app),
+        PpsAction::OversizedLineProbe { mode } => super::probes::oversized_line_probe(app, mode),
         PpsAction::DrainSubmits => drain_expected_submits(app, None),
     }
 }
 
-fn fail(name: &str, msg: impl Into<String>) -> (String, String) {
+pub(super) fn fail(name: &str, msg: impl Into<String>) -> (String, String) {
     (name.to_owned(), msg.into())
 }
 
@@ -85,6 +100,7 @@ fn record_event(app: &mut PpsApp, ev: ServerEvent) {
                     last_info: None,
                     last_error: None,
                     last_prompt: None,
+                    had_prompt: false,
                     cmd_tx: Some(cmd_tx),
                 },
             );
@@ -395,6 +411,35 @@ fn resolve_target_conn(app: &PpsApp, target: &ServerTarget) -> Option<u64> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SendCtx {
+    was_front: bool,
+    min_id: u64,
+}
+
+struct FinishSpec<'a> {
+    cookie: &'a str,
+    term: TerminalKind,
+    last_error: Option<String>,
+    last_info: Option<String>,
+    had_prompt: bool,
+    ctx: SendCtx,
+}
+
+fn capture_send_context(app: &PpsApp, conn_id: u64) -> SendCtx {
+    let conn_cookie = app.conns.get(&conn_id).map(|c| c.cookie.as_str());
+    let was_front = app
+        .agent
+        .snapshot()
+        .queue
+        .first()
+        .is_some_and(|p| conn_cookie == Some(p.cookie.as_str()));
+    SendCtx {
+        was_front,
+        min_id: max_conn_id(app),
+    }
+}
+
 fn server_send(
     app: &mut PpsApp,
     target: ServerTarget,
@@ -407,10 +452,11 @@ fn server_send(
     if is_stale {
         return send_to_stale_conn(app, conn_id, &msg);
     }
+    let ctx = capture_send_context(app, conn_id);
     if !send_cmd_to_conn(app, conn_id, &msg) {
         return Ok(());
     }
-    apply_live_server_effect(app, conn_id, &[msg])
+    apply_live_server_effect(app, conn_id, &[msg], ctx)
 }
 
 fn server_send_batch(app: &mut PpsApp, msgs: Vec<HelperMsg>) -> Result<(), (String, String)> {
@@ -429,10 +475,11 @@ fn server_send_batch(app: &mut PpsApp, msgs: Vec<HelperMsg>) -> Result<(), (Stri
     let Some(tx) = app.conns.get(&conn_id).and_then(|c| c.cmd_tx.clone()) else {
         return Ok(());
     };
+    let ctx = capture_send_context(app, conn_id);
     if tx.send(ServerCmd::Write(payload)).is_err() {
         return Ok(());
     }
-    apply_live_server_effect(app, conn_id, &msgs)
+    apply_live_server_effect(app, conn_id, &msgs, ctx)
 }
 
 fn send_to_stale_conn(
@@ -459,8 +506,9 @@ fn apply_live_server_effect(
     app: &mut PpsApp,
     conn_id: u64,
     msgs: &[HelperMsg],
+    ctx: SendCtx,
 ) -> Result<(), (String, String)> {
-    let (cookie, prev_info, prev_error, prev_phase, prev_resp_len) = {
+    let (cookie, prev_info, prev_error, prev_phase, prev_resp_len, prev_had_prompt) = {
         let Some(conn) = app.conns.get(&conn_id) else {
             return Ok(());
         };
@@ -470,14 +518,17 @@ fn apply_live_server_effect(
             conn.last_error.clone(),
             conn.phase,
             conn.responses.len(),
+            conn.had_prompt,
         )
     };
     let mut info = prev_info;
     let mut err = prev_error;
     let mut phase = prev_phase;
+    let mut had_prompt = prev_had_prompt;
     let mut expected_resp_len = prev_resp_len;
     let mut prompt_seen: Option<(String, bool)> = None;
     let mut prompt_consumed_queued = false;
+    let mut queued_rejected_echo_on = false;
     let mut terminal: Option<TerminalKind> = None;
 
     for msg in msgs {
@@ -487,12 +538,16 @@ fn apply_live_server_effect(
             HelperMsg::PromptOff(s) | HelperMsg::PromptOn(s) => {
                 let text = s.trim().to_owned();
                 let echo_on = matches!(msg, HelperMsg::PromptOn(_));
-                if phase == ConnPhase::QueuedSecret {
+                had_prompt = true;
+                if phase == ConnPhase::QueuedSecret && !echo_on {
                     expected_resp_len += 1;
                     err = None;
                     phase = ConnPhase::WaitingReply;
                     prompt_consumed_queued = true;
                 } else {
+                    if phase == ConnPhase::QueuedSecret && echo_on {
+                        queued_rejected_echo_on = true;
+                    }
                     prompt_seen = Some((text, echo_on));
                     phase = ConnPhase::AwaitingPrompt;
                 }
@@ -512,13 +567,25 @@ fn apply_live_server_effect(
         conn.last_info = info.clone();
         conn.last_error = err.clone();
         conn.phase = phase;
+        conn.had_prompt = had_prompt;
         if let Some(p) = &prompt_seen {
             conn.last_prompt = Some(p.clone());
         }
     }
 
     if let Some(term) = terminal {
-        return finish_live_conn(app, conn_id, &cookie, term, err);
+        return finish_live_conn(
+            app,
+            conn_id,
+            FinishSpec {
+                cookie: &cookie,
+                term,
+                last_error: err,
+                last_info: info,
+                had_prompt,
+                ctx,
+            },
+        );
     }
 
     if prompt_consumed_queued {
@@ -585,6 +652,18 @@ fn apply_live_server_effect(
                 })
         })?;
         drain_expected_submits(app, Some(conn_id))?;
+        if queued_rejected_echo_on {
+            settle_pause(app);
+            let actual_len = app.conns.get(&conn_id).map_or(0, |c| c.responses.len());
+            if actual_len > prev_resp_len {
+                return Err(fail(
+                    "pps-queued-secret-sent-on-echo-on",
+                    format!(
+                        "queued secret was sent on PAM_PROMPT_ECHO_ON on conn {conn_id}: prev={prev_resp_len} actual={actual_len}"
+                    ),
+                ));
+            }
+        }
         return Ok(());
     }
 
@@ -626,17 +705,16 @@ fn find_prompt(queue: &[PolkitPrompt], cookie: &str) -> Option<PolkitPrompt> {
 fn finish_live_conn(
     app: &mut PpsApp,
     conn_id: u64,
-    cookie: &str,
-    term: TerminalKind,
-    last_error: Option<String>,
+    spec: FinishSpec<'_>,
 ) -> Result<(), (String, String)> {
-    let was_front = app
-        .agent
-        .snapshot()
-        .queue
-        .first()
-        .is_some_and(|p| p.cookie == cookie);
-    let min_id = max_conn_id(app);
+    let FinishSpec {
+        cookie,
+        term,
+        last_error,
+        last_info,
+        had_prompt,
+        ctx: SendCtx { was_front, min_id },
+    } = spec;
     app.active_conn_by_cookie.remove(cookie);
     if let Some(conn) = app.conns.get_mut(&conn_id) {
         conn.terminal_sent = Some(term);
@@ -669,6 +747,7 @@ fn finish_live_conn(
         }
         TerminalKind::Failure | TerminalKind::Eof => {
             let expected_msg = last_error.unwrap_or_else(|| "Authentication failed".to_owned());
+            let expected_info = if had_prompt { None } else { last_info };
             for sub in &mut app.pending_submits {
                 if sub.conn_id == Some(conn_id)
                     && matches!(sub.expected, SubmitExpectation::Pending)
@@ -685,7 +764,9 @@ fn finish_live_conn(
                         p.status == PolkitPromptStatus::Error(msg_ref.clone())
                             && !p.session_active
                             && p.prompt_text.is_none()
+                            && !p.echo_on
                             && p.error_message.is_none()
+                            && p.info_message == expected_info
                     })
             })?;
             drain_expected_submits(app, Some(conn_id))?;
@@ -984,10 +1065,16 @@ fn select_identity(
 
 fn restart_session(app: &mut PpsApp, cookie: String) -> Result<(), (String, String)> {
     let snap = app.agent.snapshot();
+    let waiting_reply = app
+        .active_conn_by_cookie
+        .get(&cookie)
+        .and_then(|id| app.conns.get(id))
+        .is_some_and(|c| matches!(c.phase, ConnPhase::QueuedSecret | ConnPhase::WaitingReply));
     let expected = snap
         .queue
         .first()
-        .is_some_and(|p| p.cookie == cookie && matches!(p.kind, PolkitPromptKind::Polkit));
+        .is_some_and(|p| p.cookie == cookie && matches!(p.kind, PolkitPromptKind::Polkit))
+        && !waiting_reply;
     let username = snap.queue.first().map(|p| p.selected_identity.clone());
     let min_id = max_conn_id(app);
     let old_conn = if expected {
@@ -1400,26 +1487,32 @@ fn starting_race_probe(app: &mut PpsApp, terminal: HelperMsg) -> Result<(), (Str
             drop(write_half);
             drop(lines);
 
-            let out = tokio::time::timeout(WAIT_TIMEOUT, submit_task)
+            let submit_res = tokio::time::timeout(WAIT_TIMEOUT, submit_task)
                 .await
                 .map_err(|_| fail("pps-race-timeout", format!("iter {iter} submit timed out")))?
-                .map_err(|e| fail("pps-race-join", format!("{e}")))?
-                .map_err(|e| fail("pps-race-err", format!("{e}")))?;
+                .map_err(|e| fail("pps-race-join", format!("{e}")))?;
             let _ = retry_stop_tx.send(());
             let (returned_listener, _retries) = retry_task
                 .await
                 .map_err(|e| fail("pps-race-retry-join", format!("{e}")))?;
             listener = returned_listener;
-            let expected_ok = match terminal {
-                HelperMsg::Success => matches!(out, SubmitOutcome::Succeeded),
-                HelperMsg::Failure | HelperMsg::CloseEof => matches!(out, SubmitOutcome::Failed(_)),
+            let expected_ok = match (&terminal, &submit_res) {
+                (HelperMsg::Success, Ok(SubmitOutcome::Succeeded)) => true,
+                // Success may remove the prompt before the spawned submit() task enters submission_target().
+                (HelperMsg::Success, Err(ServiceError::InvalidArgs(msg)))
+                    if msg.contains("unknown polkit prompt cookie") =>
+                {
+                    true
+                }
+                (HelperMsg::Failure | HelperMsg::CloseEof, Ok(SubmitOutcome::Failed(_))) => true,
+                (HelperMsg::Success | HelperMsg::Failure | HelperMsg::CloseEof, _) => false,
                 _ => true,
             };
             if !expected_ok {
                 return Err(fail(
                     "pps-starting-race-lost-outcome",
                     format!(
-                        "submit racing {terminal:?} at iter {iter} returned {out:?} instead of matching terminal outcome"
+                        "submit racing {terminal:?} at iter {iter} returned {submit_res:?} instead of matching terminal outcome"
                     ),
                 ));
             }

@@ -1028,3 +1028,605 @@ exit 1
         assert!(r1.await.expect("r1").is_ok());
     });
 }
+
+#[test]
+fn queued_response_is_not_sent_to_echo_on_or_closed_waiter() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let (mut server_end, client_end) = tokio::io::duplex(256);
+        let (read_half, write_half) = tokio::io::split(client_end);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (_resp_tx, resp_rx) = tokio::sync::mpsc::channel(2);
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let mut seen_prompt = None;
+
+        tokio::io::AsyncWriteExt::write_all(
+            &mut server_end,
+            b"PAM_PROMPT_ECHO_ON Verification code: \nFAILURE\n",
+        )
+        .await
+        .expect("write echo-on");
+        drop(server_end);
+
+        let res = helpers::converse_with_helper(
+            read_half,
+            Some(write_half),
+            Some(helpers::SessionResponse {
+                secret: SecretBytes::from_string("super-secret".to_owned()),
+                reply_tx,
+            }),
+            resp_rx,
+            &mut cancel_rx,
+            |u| {
+                if let helpers::SessionUpdate::Prompt { echo_on, .. } = u {
+                    seen_prompt = Some(echo_on);
+                }
+            },
+        )
+        .await;
+        assert_eq!(seen_prompt, Some(true));
+        assert_eq!(
+            reply_rx.await.expect("waiter").expect("ok"),
+            SubmitOutcome::NeedsInput {
+                prompt_text: "Verification code:".to_owned(),
+                echo_on: true,
+                info_message: None,
+                error_message: None,
+            }
+        );
+        assert!(res.waiters.is_empty());
+
+        let (mut server_end2, client_end2) = tokio::io::duplex(256);
+        let (read_half2, write_half2) = tokio::io::split(client_end2);
+        let (dead_tx, dead_rx) = oneshot::channel();
+        drop(dead_rx);
+        let (_resp_tx2, resp_rx2) = tokio::sync::mpsc::channel(2);
+        let (_cancel_tx2, mut cancel_rx2) = oneshot::channel();
+        let mut got_submitting = false;
+        let mut got_prompt = false;
+
+        let reader_task = tokio::spawn(async move {
+            tokio::io::AsyncWriteExt::write_all(
+                &mut server_end2,
+                b"PAM_PROMPT_ECHO_OFF Password: \n",
+            )
+            .await
+            .expect("write echo-off");
+            tokio::io::AsyncWriteExt::shutdown(&mut server_end2)
+                .await
+                .expect("shutdown write half");
+            let mut buf = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut server_end2, &mut buf)
+                .await
+                .expect("read server");
+            buf
+        });
+
+        let _ = helpers::converse_with_helper(
+            read_half2,
+            Some(write_half2),
+            Some(helpers::SessionResponse {
+                secret: SecretBytes::from_string("never-send".to_owned()),
+                reply_tx: dead_tx,
+            }),
+            resp_rx2,
+            &mut cancel_rx2,
+            |u| match u {
+                helpers::SessionUpdate::Submitting => got_submitting = true,
+                helpers::SessionUpdate::Prompt { echo_on: false, .. } => got_prompt = true,
+                _ => {}
+            },
+        )
+        .await;
+        let received = reader_task.await.expect("join reader");
+        assert!(
+            received.is_empty(),
+            "secret must not be written to closed waiter: {received:?}"
+        );
+        assert!(!got_submitting);
+        assert!(got_prompt);
+    });
+}
+
+#[test]
+fn identity_switch_resets_attempt_and_stale_success_cannot_complete_prompt() {
+    let agent = Arc::new(PolkitAgent::offline());
+    let ids = vec![
+        PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        },
+        PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(0),
+            username: "root".to_owned(),
+        },
+    ];
+    let mut reply_rx = agent.enqueue_test_prompt("c-stale", "org.example", "Auth", "", ids);
+    {
+        let mut st = agent.inner.state.write().expect("state");
+        st.prompts[0].attempt_id = 77;
+        st.prompts[0].prompt.info_message = Some("old info".to_owned());
+    }
+    assert!(agent.select_identity("c-stale", "root"));
+    {
+        let st = agent.inner.state.read().expect("state");
+        assert_eq!(st.prompts[0].attempt_id, 0);
+        assert_eq!(st.prompts[0].prompt.info_message, None);
+    }
+
+    let stale_out = agent
+        .inner
+        .finish_session("c-stale", 0, &Ok(SubmitOutcome::Succeeded))
+        .expect("finish stale");
+    assert_eq!(stale_out, SubmitOutcome::Cancelled);
+    assert_eq!(agent.snapshot().queue.len(), 1);
+    assert!(reply_rx.try_recv().is_err());
+
+    {
+        let mut st = agent.inner.state.write().expect("state");
+        st.prompts[0].attempt_id = 88;
+        st.prompts[0].prompt.info_message = Some("stale".to_owned());
+    }
+    assert!(
+        agent
+            .inner
+            .sync_selected_identity_for_submit("c-stale", "alice")
+    );
+    let snap = agent.snapshot();
+    assert_eq!(snap.queue[0].selected_identity, "alice");
+    assert_eq!(snap.queue[0].info_message, None);
+}
+
+#[test]
+fn restart_session_refuses_waiting_reply_and_drop_guard_cancels_submit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = write_executable_script(
+        &dir,
+        "hang-after-pw.sh",
+        "#!/bin/sh\nIFS= read -r _c\necho 'PAM_PROMPT_ECHO_OFF Password:'\nIFS= read -r _p\nexec sleep 30\n",
+    );
+    let agent = Arc::new(process_agent(
+        helper,
+        PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    ));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let _rx = agent.enqueue_test_prompt(
+        "c-drop",
+        "org.freedesktop.policykit.exec",
+        "Auth",
+        "",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+
+    rt.block_on(async {
+        let a2 = Arc::clone(&agent);
+        let check = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            a2.restart_session("c-drop")
+        });
+        let timed = tokio::time::timeout(
+            std::time::Duration::from_millis(80),
+            agent.submit("c-drop", "alice", "pw".to_owned()),
+        )
+        .await;
+        assert!(timed.is_err(), "submit should time out and drop");
+        assert!(
+            !check.await.expect("join check"),
+            "restart_session must not clobber active WaitingReply session"
+        );
+        assert!(
+            agent
+                .inner
+                .active_sessions
+                .lock()
+                .expect("sessions")
+                .is_empty(),
+            "drop guard must remove cancelled attempt"
+        );
+        let snap = agent.snapshot();
+        assert!(!snap.queue[0].session_active);
+        assert_eq!(snap.queue[0].status, PolkitPromptStatus::AwaitingInput);
+    });
+}
+
+#[test]
+fn helper_exit_grace_kills_lingering_process_and_rejects_oversized_line() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let linger = write_executable_script(
+        &dir,
+        "linger.sh",
+        "#!/bin/sh\nIFS= read -r _c\necho SUCCESS\nexec sleep 30\n",
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let (_resp_tx, resp_rx) = tokio::sync::mpsc::channel(1);
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let started = std::time::Instant::now();
+        let res = helpers::run_polkit_helper_process_with_grace(
+            &linger,
+            &helpers::HelperRequest {
+                cookie: "c-linger".to_owned(),
+                username: "alice".to_owned(),
+            },
+            None,
+            resp_rx,
+            &mut cancel_rx,
+            std::time::Duration::from_millis(80),
+            |_| {},
+        )
+        .await;
+        assert!(matches!(res.outcome, Ok(SubmitOutcome::Failed(_))));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let (mut server_end, client_end) = tokio::io::duplex(32 * 1024);
+        let (read_half, write_half) = tokio::io::split(client_end);
+        let writer = tokio::spawn(async move {
+            let giant = vec![b'A'; 16 * 1024 + 32];
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut server_end, &giant).await;
+        });
+        let (_rtx, rrx) = tokio::sync::mpsc::channel(1);
+        let (_ctx, mut crx) = oneshot::channel();
+        let res =
+            helpers::converse_with_helper(read_half, Some(write_half), None, rrx, &mut crx, |_| {})
+                .await;
+        writer.abort();
+        assert!(matches!(
+            res.outcome,
+            Err(ServiceError::Io(ref err)) if err.kind() == std::io::ErrorKind::InvalidData
+        ));
+    });
+}
+
+#[test]
+fn prompted_failure_clears_info_message_and_empty_identities_skip_autostart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("no-autostart.socket");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let agent = PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+        polkit_helper_program: PathBuf::from("/nonexistent/helper"),
+        polkit_helper_socket: Some(sock_path.clone()),
+        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    });
+
+    rt.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind");
+        agent.attach_runtime(&tokio::runtime::Handle::current());
+        let mut no_uid_details = HashMap::new();
+        no_uid_details.insert("uid".to_owned(), OwnedValue::from(-1i32));
+        let parsed = parse_polkit_identities(&[("unix-user".to_owned(), no_uid_details)]);
+        assert_eq!(parsed[0].username, "");
+        assert_eq!(select_default_identity(&[]), "");
+
+        let _r_empty = agent.enqueue_test_prompt("empty-ids", "org.example", "Auth", "", vec![]);
+        assert!(!agent.restart_session("empty-ids"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(40), listener.accept())
+                .await
+                .is_err(),
+            "empty identities must not auto-start helper"
+        );
+        assert!(agent.cancel("empty-ids"));
+
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let (_ctx, crx) = oneshot::channel();
+        let invalid_res = helpers::run_polkit_helper_session(
+            agent.helper_config(),
+            helpers::HelperRequest {
+                cookie: "bad\ncookie".to_owned(),
+                username: "-root".to_owned(),
+            },
+            None,
+            rx,
+            crx,
+            |_| {},
+        )
+        .await;
+        assert!(matches!(
+            invalid_res.outcome,
+            Err(ServiceError::InvalidArgs(_))
+        ));
+
+        let _r_prompted = agent.enqueue_test_prompt(
+            "c-prompted",
+            "org.example",
+            "Auth",
+            "",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+        let attempt_id = {
+            let mut st = agent.inner.state.write().expect("state");
+            st.prompts[0].had_prompt = true;
+            st.prompts[0].prompt.info_message = Some("Enter password then OTP".to_owned());
+            st.prompts[0].attempt_id
+        };
+        let _ = agent.inner.finish_session(
+            "c-prompted",
+            attempt_id,
+            &Ok(SubmitOutcome::Failed("Wrong password".to_owned())),
+        );
+        assert_eq!(agent.snapshot().queue[0].info_message, None);
+    });
+}
+
+#[test]
+fn queued_secret_prompt_failure_clears_info_message() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sock_path = dir.path().join("queued-info-clear.socket");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let agent = Arc::new(PolkitAgent::offline_with_helpers(PolkitHelperConfig {
+        polkit_helper_program: dir.path().join("missing-helper"),
+        polkit_helper_socket: Some(sock_path.clone()),
+        udisksctl_program: PathBuf::from(DEFAULT_UDISKSCTL_PROGRAM),
+    }));
+
+    rt.block_on(async {
+        let listener = UnixListener::bind(&sock_path).expect("bind");
+        agent.attach_runtime(&tokio::runtime::Handle::current());
+        let _rx = agent.enqueue_test_prompt(
+            "c-queued-info",
+            "org.example",
+            "Auth",
+            "",
+            vec![PolkitIdentity {
+                kind: "unix-user".to_owned(),
+                uid: Some(1000),
+                username: "alice".to_owned(),
+            }],
+        );
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (read_half, mut write_half) = stream.into_split();
+        let mut lines = BufReader::new(read_half).lines();
+        assert_eq!(
+            lines.next_line().await.expect("user").as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            lines.next_line().await.expect("cookie").as_deref(),
+            Some("c-queued-info")
+        );
+        write_half
+            .write_all(b"PAM_TEXT_INFO Enter password then OTP\n")
+            .await
+            .expect("info");
+        write_half.flush().await.expect("flush info");
+        for _ in 0..50 {
+            if agent.snapshot().queue[0].info_message.as_deref() == Some("Enter password then OTP")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let a_sub = Arc::clone(&agent);
+        let sub_task = tokio::spawn(async move {
+            a_sub
+                .submit("c-queued-info", "alice", "wrong-pw".to_owned())
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        write_half
+            .write_all(b"PAM_PROMPT_ECHO_OFF Password: \n")
+            .await
+            .expect("prompt");
+        write_half.flush().await.expect("flush prompt");
+        assert_eq!(
+            lines.next_line().await.expect("pw").as_deref(),
+            Some("wrong-pw")
+        );
+        write_half.write_all(b"FAILURE\n").await.expect("fail");
+        write_half.flush().await.expect("flush fail");
+
+        let out = sub_task.await.expect("join").expect("ok");
+        assert!(matches!(out, SubmitOutcome::Failed(_)));
+        let snap = agent.snapshot();
+        assert_eq!(snap.queue[0].info_message, None);
+    });
+}
+
+#[test]
+fn abort_attempt_blocks_late_prompt_update() {
+    let agent = Arc::new(PolkitAgent::offline());
+    let _rx = agent.enqueue_test_prompt(
+        "c-abort-late",
+        "org.example",
+        "Auth",
+        "",
+        vec![PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        }],
+    );
+    let (cancel_tx, _cancel_rx) = oneshot::channel();
+    let attempt_id = 42;
+    {
+        let mut st = agent.inner.state.write().expect("state");
+        st.prompts[0].attempt_id = attempt_id;
+        st.prompts[0].prompt.session_active = true;
+        st.prompts[0].prompt.status = PolkitPromptStatus::Authenticating;
+    }
+    agent
+        .inner
+        .active_sessions
+        .lock()
+        .expect("sessions")
+        .insert(
+            "c-abort-late".to_owned(),
+            submission::ActiveSession {
+                attempt_id,
+                username: "alice".to_owned(),
+                phase: submission::SessionPhase::WaitingReply,
+                cancel_tx: Some(cancel_tx),
+                response_tx: None,
+            },
+        );
+    agent.inner.abort_attempt("c-abort-late", attempt_id);
+    agent.inner.apply_session_update(
+        "c-abort-late",
+        attempt_id,
+        helpers::SessionUpdate::Prompt {
+            prompt_text: "Password:".to_owned(),
+            echo_on: false,
+        },
+    );
+    let snap = agent.snapshot();
+    assert!(!snap.queue[0].session_active);
+    assert_eq!(snap.queue[0].prompt_text, None);
+    assert_eq!(snap.queue[0].status, PolkitPromptStatus::AwaitingInput);
+}
+
+#[test]
+fn spawn_polkit_session_rejects_stale_identity_and_attempt() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let agent = Arc::new(PolkitAgent::offline());
+    let ids = vec![
+        PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(1000),
+            username: "alice".to_owned(),
+        },
+        PolkitIdentity {
+            kind: "unix-user".to_owned(),
+            uid: Some(0),
+            username: "root".to_owned(),
+        },
+    ];
+    let _rx = agent.enqueue_test_prompt("c-race-guard", "org.example", "Auth", "", ids);
+    assert!(agent.select_identity("c-race-guard", "root"));
+    let (cancel_tx, mut cancel_rx) = oneshot::channel();
+    let root_attempt_id = 55;
+    {
+        let mut st = agent.inner.state.write().expect("state");
+        st.prompts[0].attempt_id = root_attempt_id;
+        st.prompts[0].prompt.session_active = true;
+    }
+    agent
+        .inner
+        .active_sessions
+        .lock()
+        .expect("sessions")
+        .insert(
+            "c-race-guard".to_owned(),
+            submission::ActiveSession {
+                attempt_id: root_attempt_id,
+                username: "root".to_owned(),
+                phase: submission::SessionPhase::Starting,
+                cancel_tx: Some(cancel_tx),
+                response_tx: None,
+            },
+        );
+
+    let (reply_tx, mut reply_rx) = oneshot::channel();
+    let stale_resp = helpers::SessionResponse {
+        secret: SecretBytes::from_string("alice-pw".to_owned()),
+        reply_tx,
+    };
+    assert_eq!(
+        agent.inner.spawn_polkit_session(
+            "c-race-guard",
+            "alice",
+            Some(12),
+            rt.handle(),
+            Some(stale_resp),
+        ),
+        None
+    );
+    assert_eq!(
+        reply_rx.try_recv().expect("cancelled reply").expect("ok"),
+        SubmitOutcome::Cancelled
+    );
+    assert!(cancel_rx.try_recv().is_err(), "root session was cancelled");
+    {
+        let map = agent.inner.active_sessions.lock().expect("sessions");
+        let root_sess = map.get("c-race-guard").expect("root session intact");
+        assert_eq!(root_sess.username, "root");
+        assert_eq!(root_sess.attempt_id, root_attempt_id);
+    }
+    assert_eq!(agent.snapshot().queue[0].selected_identity, "root");
+
+    // Identity bounced back to alice with a newer attempt: stale attempt 12 must still fail closed.
+    assert!(agent.select_identity("c-race-guard", "alice"));
+    let (cancel_tx2, mut cancel_rx2) = oneshot::channel();
+    let alice_new_attempt = 77;
+    {
+        let mut st = agent.inner.state.write().expect("state");
+        st.prompts[0].attempt_id = alice_new_attempt;
+        st.prompts[0].prompt.session_active = true;
+    }
+    agent
+        .inner
+        .active_sessions
+        .lock()
+        .expect("sessions")
+        .insert(
+            "c-race-guard".to_owned(),
+            submission::ActiveSession {
+                attempt_id: alice_new_attempt,
+                username: "alice".to_owned(),
+                phase: submission::SessionPhase::Starting,
+                cancel_tx: Some(cancel_tx2),
+                response_tx: None,
+            },
+        );
+    let (reply_tx2, mut reply_rx2) = oneshot::channel();
+    let stale_resp2 = helpers::SessionResponse {
+        secret: SecretBytes::from_string("alice-pw".to_owned()),
+        reply_tx: reply_tx2,
+    };
+    assert_eq!(
+        agent.inner.spawn_polkit_session(
+            "c-race-guard",
+            "alice",
+            Some(12),
+            rt.handle(),
+            Some(stale_resp2),
+        ),
+        None
+    );
+    assert_eq!(
+        reply_rx2.try_recv().expect("cancelled reply").expect("ok"),
+        SubmitOutcome::Cancelled
+    );
+    assert!(
+        cancel_rx2.try_recv().is_err(),
+        "newer alice session was cancelled"
+    );
+    let map = agent.inner.active_sessions.lock().expect("sessions");
+    assert_eq!(
+        map.get("c-race-guard")
+            .expect("newer alice session intact")
+            .attempt_id,
+        alice_new_attempt
+    );
+}

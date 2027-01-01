@@ -4,6 +4,7 @@ mod choices;
 mod invariants;
 mod mock_server;
 mod ops;
+mod probes;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -46,6 +47,15 @@ pub enum FallbackMode {
     Exit0WithoutSuccess,
     SuccessWithExit1,
     MultiStepSuccess,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LineProbeMode {
+    OverLimitNoNewline,
+    OverLimitWithNewline,
+    OverLimitAfterPrompt,
+    ExactLimit,
+    InvalidUtf8,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +104,21 @@ pub enum PpsAction {
     StartingRaceProbe {
         terminal: HelperMsg,
     },
+    RestartAndSelectRaceProbe,
+    QueuedSecretEchoOnProbe,
+    ClosedWaiterEchoOffProbe,
+    IdentitySwitchStaleSuccessProbe,
+    DropSubmitCancelProbe {
+        from_awaiting_prompt: bool,
+    },
+    PromptedInfoClearProbe {
+        queued_secret: bool,
+        send_prompt: bool,
+    },
+    EmptyIdentitiesProbe,
+    OversizedLineProbe {
+        mode: LineProbeMode,
+    },
     DrainSubmits,
 }
 
@@ -127,6 +152,7 @@ pub struct ConnRecord {
     pub last_info: Option<String>,
     pub last_error: Option<String>,
     pub last_prompt: Option<(String, bool)>,
+    pub had_prompt: bool,
     pub cmd_tx: Option<mpsc::UnboundedSender<mock_server::ServerCmd>>,
 }
 

@@ -71,6 +71,15 @@ fn polkit_choices(out: &mut Vec<Choice<PppAction>>) {
         }));
     }
     out.push(Choice::exact(PppAction::PolkitCheckIdentitiesAndPasswd));
+    for case in [
+        super::attribution::AttributionCase::ExpectSanitization,
+        super::attribution::AttributionCase::ExpectLifecycle,
+        super::attribution::AttributionCase::StrictArgsAndNonUtf8,
+        super::attribution::AttributionCase::ExitedAndRecycledAndOrder,
+        super::attribution::AttributionCase::TruncatedEnviron,
+    ] {
+        out.push(Choice::exact(PppAction::PolkitCheckAttribution(case)));
+    }
 }
 
 fn pam_choices(out: &mut Vec<Choice<PppAction>>) {

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+mod attribution;
 mod choices;
 mod pam;
 mod picker;
@@ -41,6 +42,7 @@ pub enum PppAction {
         helper_line: String,
     },
     PolkitCheckIdentitiesAndPasswd,
+    PolkitCheckAttribution(attribution::AttributionCase),
     PamSecretOp {
         push_str: String,
         pop_count: usize,
@@ -206,6 +208,7 @@ fn dispatch_action(app: &mut PppApp, action: PppAction) {
             },
         ),
         PppAction::PolkitCheckIdentitiesAndPasswd => polkit::check_identities_and_passwd(app),
+        PppAction::PolkitCheckAttribution(case) => attribution::check_attribution(app, case),
         other => dispatch_pam_or_picker(app, other),
     }
 }

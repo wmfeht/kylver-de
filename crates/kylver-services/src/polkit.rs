@@ -161,6 +161,7 @@ struct PromptRequest {
 struct PromptEntry {
     prompt: PolkitPrompt,
     attempt_id: u64,
+    had_prompt: bool,
     reply_tx: Option<oneshot::Sender<Result<(), PolkitDbusError>>>,
 }
 
@@ -275,6 +276,7 @@ impl PolkitAgentInner {
                 PromptEntry {
                     prompt,
                     attempt_id: 0,
+                    had_prompt: false,
                     reply_tx,
                 },
             );
@@ -709,6 +711,7 @@ impl PolkitAgent {
                         expected_reason: None,
                     },
                     attempt_id: 0,
+                    had_prompt: false,
                     reply_tx: None,
                 });
                 true
@@ -721,7 +724,7 @@ impl PolkitAgent {
     }
 
     pub fn select_identity(&self, cookie: &str, username: &str) -> bool {
-        let (found, changed, is_front_polkit) = {
+        let (found, displaced, is_front_polkit) = {
             let mut st = self
                 .inner
                 .state
@@ -740,9 +743,11 @@ impl PolkitAgent {
                 return false;
             }
             if entry.prompt.selected_identity == username {
-                (true, false, false)
+                (true, None, false)
             } else {
                 entry.prompt.selected_identity = username.to_owned();
+                entry.attempt_id = 0;
+                entry.had_prompt = false;
                 entry.prompt.prompt_text = None;
                 entry.prompt.echo_on = false;
                 entry.prompt.info_message = None;
@@ -750,11 +755,12 @@ impl PolkitAgent {
                 entry.prompt.status = PolkitPromptStatus::AwaitingInput;
                 entry.prompt.session_active = false;
                 let is_front = pos == 0 && matches!(entry.prompt.kind, PolkitPromptKind::Polkit);
-                (true, true, is_front)
+                let old = self.inner.take_active_session_locked(cookie);
+                (true, Some(old), is_front)
             }
         };
-        if changed {
-            self.inner.abort_session(cookie);
+        if let Some(old) = displaced {
+            submission::cancel_session(old);
             if is_front_polkit {
                 self.inner.start_front_session_if_ready();
             }

@@ -2,7 +2,7 @@
 
 use tear_host::Choice;
 
-use super::{FallbackMode, HelperMsg, PpsAction, ServerTarget};
+use super::{FallbackMode, HelperMsg, LineProbeMode, PpsAction, ServerTarget};
 
 pub(super) fn all() -> Vec<Choice<PpsAction>> {
     let mut out = Vec::new();
@@ -83,6 +83,15 @@ fn server_choices(out: &mut Vec<Choice<PpsAction>>) {
         ],
         vec![HelperMsg::Info("Verified".to_owned()), HelperMsg::Success],
         vec![HelperMsg::Error("Denied".to_owned()), HelperMsg::Failure],
+        vec![
+            HelperMsg::Info("Enter password then OTP".to_owned()),
+            HelperMsg::PromptOff("Password: ".to_owned()),
+            HelperMsg::Failure,
+        ],
+        vec![
+            HelperMsg::Info("Place finger on reader".to_owned()),
+            HelperMsg::Failure,
+        ],
     ] {
         out.push(Choice::exact(PpsAction::ServerSendBatch { msgs: batch }));
     }
@@ -166,5 +175,30 @@ fn probe_choices(out: &mut Vec<Choice<PpsAction>>) {
     }
     for terminal in [HelperMsg::Success, HelperMsg::Failure, HelperMsg::CloseEof] {
         out.push(Choice::exact(PpsAction::StartingRaceProbe { terminal }));
+    }
+    out.push(Choice::exact(PpsAction::RestartAndSelectRaceProbe));
+    out.push(Choice::exact(PpsAction::QueuedSecretEchoOnProbe));
+    out.push(Choice::exact(PpsAction::ClosedWaiterEchoOffProbe));
+    out.push(Choice::exact(PpsAction::IdentitySwitchStaleSuccessProbe));
+    for from_awaiting_prompt in [false, true] {
+        out.push(Choice::exact(PpsAction::DropSubmitCancelProbe {
+            from_awaiting_prompt,
+        }));
+    }
+    for (queued_secret, send_prompt) in [(false, true), (true, true), (false, false)] {
+        out.push(Choice::exact(PpsAction::PromptedInfoClearProbe {
+            queued_secret,
+            send_prompt,
+        }));
+    }
+    out.push(Choice::exact(PpsAction::EmptyIdentitiesProbe));
+    for mode in [
+        LineProbeMode::OverLimitNoNewline,
+        LineProbeMode::OverLimitWithNewline,
+        LineProbeMode::OverLimitAfterPrompt,
+        LineProbeMode::ExactLimit,
+        LineProbeMode::InvalidUtf8,
+    ] {
+        out.push(Choice::exact(PpsAction::OversizedLineProbe { mode }));
     }
 }
