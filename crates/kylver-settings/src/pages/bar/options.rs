@@ -64,8 +64,8 @@ const BAR_BORDER_META: SearchMeta = SearchMeta::new(
 pub(super) const BAR_DECO_EFFECTS_META: SearchMeta = SearchMeta::new(
     "bar-decoration-effects",
     "Inherit decoration shadow & glow",
-    "Apply drop shadow and glow effects from the active window decoration pack to docked and floating bars.",
-    "bar decoration drop shadow glow effects inherit window pack chrome",
+    "Apply drop shadow and glow effects from the Focused window style to docked and floating bars.",
+    "bar window style focused drop shadow glow effects inherit chrome",
 );
 pub(super) const BAR_GLOW_META: SearchMeta = SearchMeta::new(
     "bar-glow",
@@ -601,7 +601,7 @@ fn shell_inherit_notice(look: &KylverLook) -> El {
         RowSpec::new(
             "bar-shell-inherit-notice",
             "Floating bar inherits shell effects",
-            "Shell surface decoration inheritance is enabled in Appearance, so this floating bar inherits borders, glow, and drop shadow from the active decoration pack.",
+            "Shell surface decoration inheritance is enabled in Appearance, so this floating bar inherits borders, glow, and drop shadow from the Focused window style.",
         ),
         SummaryBadge::new("Inherited", BadgeTone::Accent),
         LinkTarget {
@@ -627,7 +627,7 @@ fn push_bar_border_row(
     }
     let mut spec = BAR_BORDER_META.row_spec();
     if inherits {
-        spec.description = "Floating bar inherits its border from the active decoration pack while shell inheritance is on in Appearance.";
+        spec.description = "Floating bar inherits its border from the Focused window style while shell inheritance is on in Appearance.";
     }
     rows.push(Some(switch_row(
         &state.look,

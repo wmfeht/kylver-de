@@ -6,6 +6,9 @@ use kylver_kit::KylverLook;
 use kylver_services::{AudioStream, AudioStreamDirection};
 use rune::{Cursor, Drag, El, Key, KeyEvent, Phase, Tx, el, row};
 
+use crate::state::audio_routing::{
+    app_socket_element_key, device_socket_element_key, parse_device_socket_key,
+};
 use crate::state::{ActiveAudioWireDrag, AudioMoveIntent, KeyboardWireOrigin, SettingsState};
 
 use super::super::model::{AppRoutingEntry, build_ordered_app_entries};
@@ -78,16 +81,20 @@ pub(super) fn device_socket_control(state: &SettingsState, spec: DeviceSocketSpe
         })
         .child(dot);
 
-    let Some((entry, _stream)) = target else {
+    let a11y_label = if let Some((entry, _stream)) = target {
+        let connected_count =
+            count_connected_device_entries(state, spec.entries, device_id, direction);
+        device_socket_a11y_label(
+            &spec.device_label,
+            direction,
+            &entry.app_name,
+            connected_count,
+        )
+    } else if dragging && let Some(drag) = state.audio_routing.drag.as_ref() {
+        device_socket_a11y_label(&spec.device_label, direction, &drag.app_label, 1)
+    } else {
         return base.a11y_hidden();
     };
-    let connected_count = count_connected_device_entries(state, spec.entries, device_id, direction);
-    let a11y_label = device_socket_a11y_label(
-        &spec.device_label,
-        direction,
-        &entry.app_name,
-        connected_count,
-    );
     base.role("button")
         .label(a11y_label)
         .focusable(true)
@@ -197,16 +204,8 @@ fn direction_for_device(is_input: bool) -> AudioStreamDirection {
     }
 }
 
-fn device_socket_element_key(device_id: u32) -> String {
-    format!("audio-device-socket-{device_id}")
-}
-
 fn socket_element_key(stream_id: u32, direction: AudioStreamDirection) -> String {
-    let dir_tag = match direction {
-        AudioStreamDirection::Record => "in",
-        AudioStreamDirection::Playback => "out",
-    };
-    format!("audio-socket-{dir_tag}-{stream_id}")
+    app_socket_element_key(stream_id, direction)
 }
 
 fn socket_a11y_label(
@@ -332,23 +331,28 @@ fn activate_socket_keyboard_wire(
     socket_key: &str,
     stream_id: u32,
     direction: AudioStreamDirection,
-) {
+) -> bool {
     s.audio_routing.selected_entry_id = Some(entry_id.to_owned());
     s.audio_routing.selected_direction = Some(direction);
+    if !can_start_wire_drag(s, stream_id) {
+        return false;
+    }
+    let current_id = s.audio.stream_route(stream_id).direct_device_id();
+    let devices = match direction {
+        AudioStreamDirection::Playback => &s.audio.sinks,
+        AudioStreamDirection::Record => &s.audio.sources,
+    };
+    let Some(first_alt) = devices.iter().find(|d| Some(d.id) != current_id) else {
+        return false;
+    };
     s.audio_routing.keyboard_wire_origin = Some(KeyboardWireOrigin {
         socket_key: socket_key.to_owned(),
         stream_id,
         direction,
         focused_index: 0,
     });
-    let current_id = s.audio.stream_route(stream_id).direct_device_id();
-    let devices = match direction {
-        AudioStreamDirection::Playback => &s.audio.sinks,
-        AudioStreamDirection::Record => &s.audio.sources,
-    };
-    if let Some(first_alt) = devices.iter().find(|d| Some(d.id) != current_id) {
-        tx.focus_when_shown(format!("audio-use-device-{}", first_alt.id), true);
-    }
+    tx.focus_when_shown(format!("audio-use-device-{}", first_alt.id), true);
+    true
 }
 
 fn handle_socket_key(
@@ -361,8 +365,7 @@ fn handle_socket_key(
     if !is_socket_activate_key(&ev.key) {
         return false;
     }
-    activate_socket_keyboard_wire(s, tx, entry_id, socket_key, stream_id, direction);
-    true
+    activate_socket_keyboard_wire(s, tx, entry_id, socket_key, stream_id, direction)
 }
 
 fn handle_device_socket_key(
@@ -385,8 +388,7 @@ fn handle_device_socket_key(
         &meta.socket_key,
         meta.stream_id,
         direction,
-    );
-    true
+    )
 }
 
 #[derive(Clone)]
@@ -456,7 +458,15 @@ fn finish_socket_drag(s: &mut SettingsState, d: &Drag, pointer: [f32; 2], tx: &m
     };
     if d.cancelled() || !drag.dragging {
         if d.cancelled() {
-            tx.focus(drag.source_socket_key, true);
+            let focus_key = if let Some(device_id) =
+                parse_device_socket_key(&drag.source_socket_key)
+                && resolve_device_drag_meta(s, device_id, drag.direction).is_none()
+            {
+                socket_element_key(drag.stream.node_id, drag.direction)
+            } else {
+                drag.source_socket_key
+            };
+            tx.focus(focus_key, true);
         }
         return;
     }

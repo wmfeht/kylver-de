@@ -21,8 +21,16 @@ pub(super) const APP_SHORTCUTS_META: SearchMeta = SearchMeta::new(
     "keybinds-app-shortcuts",
     "App shortcuts",
     "Manage saved GlobalShortcuts portal bindings and active xx-hotkey-v1 bindings registered by applications.",
-    "app shortcuts global shortcuts xx-hotkey portal discord obs push-to-talk revoke rebind mouse4 mouse5",
+    "app shortcuts global shortcuts xx-hotkey portal push-to-talk revoke rebind mouse4 mouse5",
 );
+
+pub(super) fn has_app_shortcuts(state: &SettingsState) -> bool {
+    !state.app_shortcuts.apps.is_empty()
+        || state
+            .active_app_hotkeys
+            .iter()
+            .any(|hk| hk.source == AppHotkeySource::XxHotkey)
+}
 
 fn normalize_for_conflict(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -204,7 +212,7 @@ pub(super) fn app_shortcuts_section(
     look: &KylverLook,
     view_filter: &ViewFilter<'_>,
 ) -> Option<El> {
-    if !view_filter.matches_static(APP_SHORTCUTS_META, !state.app_shortcuts.apps.is_empty()) {
+    if !view_filter.matches_static(APP_SHORTCUTS_META, has_app_shortcuts(state)) {
         return None;
     }
     let mut rows: Vec<Option<El>> = Vec::new();
@@ -242,7 +250,7 @@ pub(super) fn app_shortcuts_section(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::InMemorySettingsHost;
+    use crate::host::{InMemorySettingsHost, KylverSettingsHost};
     use crate::state::SettingsPage;
     use std::sync::Arc;
 
@@ -309,5 +317,144 @@ mod tests {
 
         state.revoke_active_app_hotkey(7);
         assert!(state.active_app_hotkeys.is_empty());
+    }
+
+    #[test]
+    fn app_shortcut_recorder_revoke_all_modifier_rules_and_active_visibility() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut cfg = kylver_tokens::AppShortcutsConfig::default();
+        cfg.upsert_shortcut(
+            "com.example.App",
+            "ptt",
+            "Push to Talk".to_owned(),
+            "CTRL+m".to_owned(),
+            true,
+        );
+        host.set_app_shortcuts_config(cfg);
+        host.set_active_app_hotkeys(vec![
+            AppHotkeySummary {
+                id: 11,
+                source: AppHotkeySource::Portal,
+                app_id: "com.example.App".to_owned(),
+                shortcut_id: "ptt".to_owned(),
+                description: "Push to Talk".to_owned(),
+                trigger: "CTRL+m".to_owned(),
+                conflict: None,
+            },
+            AppHotkeySummary {
+                id: 12,
+                source: AppHotkeySource::Portal,
+                app_id: "com.example.App".to_owned(),
+                shortcut_id: "ptt".to_owned(),
+                description: "Push to Talk".to_owned(),
+                trigger: "CTRL+m".to_owned(),
+                conflict: None,
+            },
+        ]);
+        let mut state = SettingsState::new(host.clone(), SettingsPage::Keybinds);
+
+        state.start_recording_app_shortcut("com.example.App", "ptt");
+        assert!(state.recording_app_shortcut.is_some());
+        state.start_recording_keybind("focus-left");
+        assert!(state.recording_app_shortcut.is_none());
+
+        state.start_recording_app_shortcut("com.example.App", "ptt");
+        assert!(state.recording_app_shortcut.is_some());
+        state.start_recording_keybind_search();
+        assert!(state.recording_app_shortcut.is_none());
+
+        let mut tx = rune::Tx::default();
+        state.start_recording_app_shortcut("com.example.App", "ptt");
+        for key in [rune::Key::Enter, rune::Key::Tab, rune::Key::Backspace] {
+            state.clear_status_banner();
+            let ev = rune::KeyEvent::from(key);
+            assert!(state.handle_key(&ev, &mut tx));
+            assert!(state.recording_app_shortcut.is_some());
+            assert!(
+                state
+                    .status_banner
+                    .as_deref()
+                    .is_some_and(|msg| msg.contains("requires Ctrl, Alt, or Super"))
+            );
+            assert_eq!(
+                state
+                    .app_shortcuts
+                    .get("com.example.App", "ptt")
+                    .map(|s| s.trigger.as_str()),
+                Some("CTRL+m")
+            );
+        }
+
+        state.revoke_saved_app_shortcut("com.example.App", "ptt");
+        assert!(state.app_shortcuts.apps.is_empty());
+        assert!(state.active_app_hotkeys.is_empty());
+
+        state.active_app_hotkeys = vec![AppHotkeySummary {
+            id: 98,
+            source: AppHotkeySource::Portal,
+            app_id: "com.example.Orphan".to_owned(),
+            shortcut_id: "orphan".to_owned(),
+            description: "Orphan".to_owned(),
+            trigger: "CTRL+p".to_owned(),
+            conflict: None,
+        }];
+        assert!(!has_app_shortcuts(&state));
+
+        host.set_active_app_hotkeys(vec![AppHotkeySummary {
+            id: 99,
+            source: AppHotkeySource::XxHotkey,
+            app_id: "com.example.Live".to_owned(),
+            shortcut_id: "live".to_owned(),
+            description: "Live".to_owned(),
+            trigger: "BTN_EXTRA".to_owned(),
+            conflict: None,
+        }]);
+        state.active_app_hotkeys = host.active_app_hotkeys();
+        assert!(has_app_shortcuts(&state));
+    }
+
+    #[test]
+    fn navigate_to_clears_recording_app_shortcut_and_stops_key_hijack() {
+        let host = Arc::new(InMemorySettingsHost::new());
+        let mut cfg = kylver_tokens::AppShortcutsConfig::default();
+        cfg.upsert_shortcut(
+            "com.example.App",
+            "ptt",
+            "Push to Talk".to_owned(),
+            "CTRL+m".to_owned(),
+            true,
+        );
+        host.set_app_shortcuts_config(cfg);
+        let mut state = SettingsState::new(host, SettingsPage::Keybinds);
+
+        state.start_recording_app_shortcut("com.example.App", "ptt");
+        assert!(state.recording_app_shortcut.is_some());
+
+        state.navigate_to(SettingsPage::Appearance);
+        assert!(state.recording_app_shortcut.is_none());
+
+        let mut tx = rune::Tx::default();
+        for ev in [
+            rune::KeyEvent::from(rune::Key::Enter),
+            rune::KeyEvent {
+                key: rune::Key::Text("z".to_owned()),
+                mods: rune::Mods {
+                    ctrl: true,
+                    shift: true,
+                    ..rune::Mods::default()
+                },
+            },
+        ] {
+            state.clear_status_banner();
+            assert!(!state.handle_key(&ev, &mut tx));
+            assert!(state.status_banner.is_none());
+            assert_eq!(
+                state
+                    .app_shortcuts
+                    .get("com.example.App", "ptt")
+                    .map(|s| s.trigger.as_str()),
+                Some("CTRL+m")
+            );
+        }
     }
 }

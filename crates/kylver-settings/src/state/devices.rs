@@ -376,19 +376,13 @@ impl SettingsState {
         self.audio_routing.order.reconcile_apps(&keys);
     }
 
-    pub(crate) fn sync_audio_order(&mut self) {
-        self.audio_routing.order.reconcile_devices(
-            &mut self.audio.sinks,
-            &mut self.audio.sources,
-            &self.audio.routing.device_meta,
-        );
-        self.sync_audio_app_order();
-    }
-
     pub fn reconcile_audio_routing(&mut self) {
         let effects = self
             .audio_routing
             .reconcile_snapshot(&self.audio, std::time::Instant::now());
+        if let Some(focus_key) = effects.fallback_focus_key {
+            self.nav.pending_focus_target = Some(focus_key);
+        }
         if !effects.remember_updates.is_empty() {
             let req = kylver_services::RememberRouteRequest {
                 updates: effects.remember_updates,

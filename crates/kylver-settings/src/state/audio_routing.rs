@@ -160,6 +160,7 @@ impl Default for AudioRoutingUiState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReconcileEffects {
     pub remember_updates: Vec<RememberRouteUpdate>,
+    pub fallback_focus_key: Option<String>,
 }
 
 struct ReconcileContext<'a> {
@@ -326,7 +327,7 @@ impl AudioRoutingUiState {
             now,
             effects: ReconcileEffects::default(),
         };
-        self.reconcile_active_drag(snapshot);
+        self.reconcile_active_drag(&mut ctx);
         self.reconcile_pending_moves(&mut ctx);
         self.reconcile_undo(snapshot);
         ctx.effects
@@ -348,32 +349,55 @@ impl AudioRoutingUiState {
         }
     }
 
-    fn reconcile_active_drag(&mut self, snapshot: &PipeWireSnapshot) {
+    fn reconcile_active_drag(&mut self, ctx: &mut ReconcileContext<'_>) {
+        let snapshot = ctx.snapshot;
         let Some(drag) = self.drag.as_ref() else {
             return;
         };
+        let drag_stream_id = drag.stream.node_id;
+        let drag_direction = drag.direction;
         let stream_alive = snapshot
-            .stream_handle(drag.stream.node_id)
+            .stream_handle(drag_stream_id)
             .is_some_and(|h| h == drag.stream);
         if !stream_alive {
             self.drag = None;
             return;
         }
-        if let Some(target_id) = drag.snapped_device_id {
-            let compatible = compatible_device_ids(snapshot, drag.direction);
-            if !compatible.contains(&target_id) {
-                let drag_stream_id = drag.stream.node_id;
-                let actual = route_label(snapshot, drag_stream_id);
-                if let Some(d) = self.drag.as_mut() {
-                    d.snapped_device_id = None;
-                }
-                self.feedback = Some(RoutingFeedback {
-                    stream_id: Some(drag_stream_id),
-                    is_error: true,
-                    message: format!("Target device disconnected; still using {actual}"),
-                    retry_move: None,
-                });
+        let compatible = compatible_device_ids(snapshot, drag_direction);
+        if let Some(source_device_id) = parse_device_socket_key(&drag.source_socket_key)
+            && !compatible.contains(&source_device_id)
+        {
+            let app_label = drag.app_label.clone();
+            let actual = route_label(snapshot, drag_stream_id);
+            self.drag = None;
+            self.feedback = Some(RoutingFeedback {
+                stream_id: Some(drag_stream_id),
+                is_error: true,
+                message: format!("Source device disconnected; {app_label} is now using {actual}"),
+                retry_move: None,
+            });
+            ctx.effects.fallback_focus_key =
+                Some(app_socket_element_key(drag_stream_id, drag_direction));
+            return;
+        }
+        let observed_device_id = snapshot.stream_route(drag_stream_id).direct_device_id();
+        let target_disconnected = drag
+            .snapped_device_id
+            .is_some_and(|target_id| !compatible.contains(&target_id));
+        if let Some(d) = self.drag.as_mut() {
+            d.current_device_id = observed_device_id;
+            if target_disconnected || d.snapped_device_id == observed_device_id {
+                d.snapped_device_id = None;
             }
+        }
+        if target_disconnected {
+            let actual = route_label(snapshot, drag_stream_id);
+            self.feedback = Some(RoutingFeedback {
+                stream_id: Some(drag_stream_id),
+                is_error: true,
+                message: format!("Target device disconnected; still using {actual}"),
+                retry_move: None,
+            });
         }
     }
 
@@ -655,6 +679,24 @@ fn expected_device_handle(
         | ObservedRoute::External { .. }
         | ObservedRoute::Unknown => None,
     }
+}
+
+const DEVICE_SOCKET_KEY_PREFIX: &str = "audio-device-socket-";
+
+pub(crate) fn device_socket_element_key(device_id: u32) -> String {
+    format!("{DEVICE_SOCKET_KEY_PREFIX}{device_id}")
+}
+
+pub(crate) fn parse_device_socket_key(key: &str) -> Option<u32> {
+    key.strip_prefix(DEVICE_SOCKET_KEY_PREFIX)?.parse().ok()
+}
+
+pub(crate) fn app_socket_element_key(stream_id: u32, direction: AudioStreamDirection) -> String {
+    let dir_tag = match direction {
+        AudioStreamDirection::Record => "in",
+        AudioStreamDirection::Playback => "out",
+    };
+    format!("audio-socket-{dir_tag}-{stream_id}")
 }
 
 #[must_use]

@@ -9,6 +9,7 @@ pub(super) fn all() -> Vec<Choice<OverlayAction>> {
     out.extend(emoji());
     out.extend(osd());
     out.extend(hdr_popover());
+    out.extend(theme_picker());
     out
 }
 
@@ -200,5 +201,69 @@ fn hdr_popover() -> Vec<Choice<OverlayAction>> {
         Choice::exact(OverlayAction::HdrKey(4)),
         Choice::exact(OverlayAction::HdrKey(5)),
         Choice::exact(OverlayAction::HdrStepFrame).weight(2),
+    ]
+}
+
+fn theme_picker() -> Vec<Choice<OverlayAction>> {
+    vec![
+        Choice::exact(OverlayAction::ThemeOpen {
+            filter: String::new(),
+        }),
+        Choice::exact(OverlayAction::ThemeOpen {
+            filter: "dark".to_owned(),
+        })
+        .weight(2),
+        Choice::exact(OverlayAction::ThemeOpen {
+            filter: "dark\nline\r\ntwo".to_owned(),
+        })
+        .weight(2),
+        Choice::exact(OverlayAction::ThemeOpen {
+            filter:
+                "supercalifragilistic-long-theme-filter-query-exceeding-hero-card-width-1234567890"
+                    .to_owned(),
+        })
+        .weight(2),
+        Choice::exact(OverlayAction::ThemeType("a\nb".to_owned())),
+        Choice::exact(OverlayAction::ThemeType("light".to_owned())),
+        Choice::exact(OverlayAction::ThemeBackspace),
+        Choice::exact(OverlayAction::ThemeClearFilter),
+        Choice::exact(OverlayAction::ThemeEscape),
+        Choice::exact(OverlayAction::ThemeStep(1)),
+        Choice::exact(OverlayAction::ThemeClose),
+        Choice::exact(OverlayAction::ThemeSetViewport {
+            width: 1440.0,
+            height: 900.0,
+            font_scale: 1.0,
+            preset_idx: 0,
+            roundness: Some(1.0),
+        }),
+        Choice::exact(OverlayAction::ThemeSetViewport {
+            width: 1280.0,
+            height: 720.0,
+            font_scale: 1.25,
+            preset_idx: 1,
+            roundness: Some(0.0),
+        }),
+        Choice::exact(OverlayAction::ThemeSetViewport {
+            width: 640.0,
+            height: 400.0,
+            font_scale: 1.5,
+            preset_idx: 2,
+            roundness: None,
+        }),
+        Choice::exact(OverlayAction::ThemeSetViewport {
+            width: 480.0,
+            height: 320.0,
+            font_scale: 2.0,
+            preset_idx: 3,
+            roundness: Some(1.0),
+        }),
+        Choice::exact(OverlayAction::ThemeSetViewport {
+            width: 360.0,
+            height: 280.0,
+            font_scale: 2.0,
+            preset_idx: 4,
+            roundness: Some(0.0),
+        }),
     ]
 }

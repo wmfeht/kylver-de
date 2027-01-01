@@ -2,6 +2,7 @@
 
 mod choices;
 mod dump;
+mod monitor;
 mod pcm;
 mod routing;
 
@@ -63,6 +64,18 @@ pub enum PwAction {
         trailing_bytes: Vec<u8>,
         inject_non_finite: bool,
     },
+    MonitorNoopBatch {
+        variant: u8,
+    },
+    MonitorVolumePatch {
+        volume_milli: u16,
+        muted: bool,
+    },
+    OptimisticVolumeWrite {
+        fail_wpctl: bool,
+        volume_milli: u16,
+    },
+    OptimisticVolumeInactive,
 }
 
 pub struct PwApp {
@@ -72,7 +85,19 @@ pub struct PwApp {
     pub store: AudioRouteStore,
     pub expected_routes: BTreeMap<SavedAudioRouteKey, SavedAudioDeviceTarget>,
     pub rt: tokio::runtime::Runtime,
+    monitor: Option<monitor::MonitorProbe>,
     pub err: Option<(String, String)>,
+}
+
+impl PwApp {
+    fn ensure_monitor(&mut self) -> Result<&mut monitor::MonitorProbe, (String, String)> {
+        if self.monitor.is_none() {
+            let probe =
+                monitor::MonitorProbe::start().map_err(|e| ("monitor-start".to_owned(), e))?;
+            self.monitor = Some(probe);
+        }
+        Ok(self.monitor.as_mut().expect("monitor initialized"))
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -110,6 +135,7 @@ impl Host for PwHost {
             store,
             expected_routes: BTreeMap::new(),
             rt,
+            monitor: None,
             err: None,
         };
         dump::apply_scenario(&mut app, dump::DumpScenario::Standard, 0);
@@ -218,6 +244,36 @@ fn dispatch_routing_or_math(app: &mut PwApp, action: PwAction) {
                 inject_non_finite,
             },
         ),
+        PwAction::MonitorNoopBatch { variant } => {
+            app.err = app
+                .ensure_monitor()
+                .and_then(|m| m.check_noop_batch(variant))
+                .err();
+        }
+        PwAction::MonitorVolumePatch {
+            volume_milli,
+            muted,
+        } => {
+            app.err = app
+                .ensure_monitor()
+                .and_then(|m| m.check_volume_patch(volume_milli, muted))
+                .err();
+        }
+        PwAction::OptimisticVolumeWrite {
+            fail_wpctl,
+            volume_milli,
+        } => {
+            app.err = app
+                .ensure_monitor()
+                .and_then(|m| m.check_optimistic_volume_write(fail_wpctl, volume_milli))
+                .err();
+        }
+        PwAction::OptimisticVolumeInactive => {
+            app.err = app
+                .ensure_monitor()
+                .and_then(|m| m.check_optimistic_volume_inactive())
+                .err();
+        }
         _ => {}
     }
 }

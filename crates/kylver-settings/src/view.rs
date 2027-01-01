@@ -108,6 +108,19 @@ pub fn view(state: &SettingsState, cx: &mut Cx<SettingsState>) -> El {
 
     if let Some(modal) = active_overlay_modal(state, look) {
         shell = shell.child(modal);
+    } else if let Some(focus_key) = state.nav.pending_focus_target.as_deref() {
+        shell = shell.child(
+            el().key(format!("settings-focus-flush-{focus_key}"))
+                .pin(Some(0.0), Some(0.0), None, None)
+                .size(1.0, 1.0)
+                .inert()
+                .a11y_hidden()
+                .on_layout_tx(|s: &mut SettingsState, _rect: [f32; 4], tx: &mut Tx| {
+                    if !s.flush_pending_focus(tx) {
+                        tx.live_only();
+                    }
+                }),
+        );
     }
 
     shell

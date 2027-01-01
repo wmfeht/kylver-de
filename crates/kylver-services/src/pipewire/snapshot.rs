@@ -71,6 +71,10 @@ pub struct AudioStream {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sec_pid: Option<u32>,
     pub direction: AudioStreamDirection,
     pub volume: f64,

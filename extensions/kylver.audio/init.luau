@@ -44,7 +44,22 @@ local function normalize_device(raw: any): AudioDeviceEntry?
 	}
 end
 
-local function normalize_stream(raw: any): AudioStreamEntry?
+local function optional_non_empty(raw: any): string?
+	if type(raw) == "string" and raw ~= "" then
+		return raw
+	end
+	return nil
+end
+
+local function lookup_stream_meta(snap: any, id: number): any
+	if type(snap) ~= "table" or type(snap.routing) ~= "table" or type(snap.routing.stream_meta) ~= "table" then
+		return nil
+	end
+	local meta_map = snap.routing.stream_meta
+	return meta_map[tostring(id)] or meta_map[id]
+end
+
+local function normalize_stream(raw: any, stream_meta: any): AudioStreamEntry?
 	if type(raw) ~= "table" or type(raw.id) ~= "number" then
 		return nil
 	end
@@ -56,11 +71,17 @@ local function normalize_stream(raw: any): AudioStreamEntry?
 		then math.clamp(math.floor(raw.volume_pct + 0.5), 0, 150)
 		else math.clamp(math.floor(vol * 100 + 0.5), 0, 150)
 	local dir = if type(raw.direction) == "string" then string.lower(raw.direction) else "playback"
+	local meta = if type(stream_meta) == "table" then stream_meta else nil
+	local app_id = optional_non_empty(raw.app_id) or (if meta ~= nil then optional_non_empty(meta.app_id) else nil)
+	local media_role = optional_non_empty(raw.media_role)
+		or (if meta ~= nil then optional_non_empty(meta.media_role) else nil)
 	return {
 		id = math.floor(raw.id),
 		name = if type(raw.name) == "string" then raw.name else "",
 		description = if type(raw.description) == "string" then raw.description else "",
-		app_name = if type(raw.app_name) == "string" and raw.app_name ~= "" then raw.app_name else nil,
+		app_name = optional_non_empty(raw.app_name),
+		app_id = app_id,
+		media_role = media_role,
 		direction = dir,
 		volume = vol,
 		volume_pct = pct,
@@ -81,12 +102,13 @@ local function compute_fingerprint(state: AudioState): string
 		table.insert(
 			parts,
 			string.format(
-				"%d|%s|%s|%s|%s|%d|%s|%s",
+				"%d|%s|%s|%s|%s|%s|%d|%s|%s",
 				s.id,
 				s.name,
 				s.description,
 				s.active_port or "",
 				s.profile or "",
+				s.state,
 				s.volume_pct,
 				if s.muted then "1" else "0",
 				if s.is_default then "1" else "0"
@@ -99,9 +121,13 @@ local function compute_fingerprint(state: AudioState): string
 		table.insert(
 			parts,
 			string.format(
-				"%d|%s|%d|%s|%s",
+				"%d|%s|%s|%s|%s|%s|%d|%s|%s",
 				src.id,
+				src.name,
 				src.description,
+				src.active_port or "",
+				src.profile or "",
+				src.state,
 				src.volume_pct,
 				if src.muted then "1" else "0",
 				if src.is_default then "1" else "0"
@@ -114,9 +140,15 @@ local function compute_fingerprint(state: AudioState): string
 		table.insert(
 			parts,
 			string.format(
-				"%d|%s|%d|%s",
+				"%d|%s|%s|%s|%s|%s|%s|%s|%d|%s",
 				st.id,
-				st.app_name or st.description,
+				st.name,
+				st.description,
+				st.app_name or "",
+				st.app_id or "",
+				st.media_role or "",
+				st.direction,
+				st.state,
 				st.volume_pct,
 				if st.muted then "1" else "0"
 			)
@@ -138,6 +170,98 @@ local function is_audio_snapshot(snap: any): boolean
 		or snap.default_source_id ~= nil
 end
 
+local function same_device_structure(a: AudioDeviceEntry, b: AudioDeviceEntry): boolean
+	return a.name == b.name
+		and a.description == b.description
+		and a.active_port == b.active_port
+		and a.profile == b.profile
+		and a.is_default == b.is_default
+		and a.state == b.state
+end
+
+local function same_stream_structure(a: AudioStreamEntry, b: AudioStreamEntry): boolean
+	return a.name == b.name
+		and a.description == b.description
+		and a.app_name == b.app_name
+		and a.app_id == b.app_id
+		and a.media_role == b.media_role
+		and a.direction == b.direction
+		and a.state == b.state
+end
+
+local function try_patch_devices_in_place(cur: { AudioDeviceEntry }, raw_list: { any }): boolean
+	if #cur ~= #raw_list then
+		return false
+	end
+	local by_id: { [number]: AudioDeviceEntry } = {}
+	for _, dev in ipairs(cur) do
+		by_id[dev.id] = dev
+	end
+	local seen: { [number]: boolean } = {}
+	local updates: { { entry: AudioDeviceEntry, volume: number, volume_pct: number, muted: boolean } } = {}
+	for _, item in ipairs(raw_list) do
+		local next_dev = normalize_device(item)
+		if next_dev == nil or seen[next_dev.id] then
+			return false
+		end
+		local existing = by_id[next_dev.id]
+		if existing == nil or not same_device_structure(existing, next_dev) then
+			return false
+		end
+		seen[next_dev.id] = true
+		table.insert(updates, {
+			entry = existing,
+			volume = next_dev.volume,
+			volume_pct = next_dev.volume_pct,
+			muted = next_dev.muted,
+		})
+	end
+	for _, u in ipairs(updates) do
+		u.entry.volume = u.volume
+		u.entry.volume_pct = u.volume_pct
+		u.entry.muted = u.muted
+	end
+	return true
+end
+
+local function try_patch_streams_in_place(cur: { AudioStreamEntry }, raw_list: { any }, snap: any): boolean
+	if #cur ~= #raw_list then
+		return false
+	end
+	local by_id: { [number]: AudioStreamEntry } = {}
+	for _, st in ipairs(cur) do
+		by_id[st.id] = st
+	end
+	local seen: { [number]: boolean } = {}
+	local updates: { { entry: AudioStreamEntry, volume: number, volume_pct: number, muted: boolean } } = {}
+	for _, item in ipairs(raw_list) do
+		local meta = if type(item) == "table" and type(item.id) == "number"
+			then lookup_stream_meta(snap, math.floor(item.id))
+			else nil
+		local next_st = normalize_stream(item, meta)
+		if next_st == nil or seen[next_st.id] then
+			return false
+		end
+		local existing = by_id[next_st.id]
+		if existing == nil or not same_stream_structure(existing, next_st) then
+			return false
+		end
+		seen[next_st.id] = true
+		table.insert(updates, {
+			entry = existing,
+			volume = next_st.volume,
+			volume_pct = next_st.volume_pct,
+			muted = next_st.muted,
+		})
+	end
+	for _, u in ipairs(updates) do
+		u.entry.volume = u.volume
+		u.entry.volume_pct = u.volume_pct
+		u.entry.muted = u.muted
+	end
+	return true
+end
+
 local function apply_snapshot(state: AudioState, snap: any): boolean
 	if not is_audio_snapshot(snap) then
 		return false
@@ -147,7 +271,7 @@ local function apply_snapshot(state: AudioState, snap: any): boolean
 		state.available = snap.available == true
 	end
 
-	if type(snap.sinks) == "table" then
+	if type(snap.sinks) == "table" and not try_patch_devices_in_place(state.sinks, snap.sinks) then
 		local sinks: { AudioDeviceEntry } = {}
 		for _, item in ipairs(snap.sinks) do
 			local dev = normalize_device(item)
@@ -160,7 +284,7 @@ local function apply_snapshot(state: AudioState, snap: any): boolean
 		state.sink_order = next_sink_order
 	end
 
-	if type(snap.sources) == "table" then
+	if type(snap.sources) == "table" and not try_patch_devices_in_place(state.sources, snap.sources) then
 		local sources: { AudioDeviceEntry } = {}
 		for _, item in ipairs(snap.sources) do
 			local dev = normalize_device(item)
@@ -173,10 +297,13 @@ local function apply_snapshot(state: AudioState, snap: any): boolean
 		state.source_order = next_source_order
 	end
 
-	if type(snap.streams) == "table" then
+	if type(snap.streams) == "table" and not try_patch_streams_in_place(state.streams, snap.streams, snap) then
 		local streams: { AudioStreamEntry } = {}
 		for _, item in ipairs(snap.streams) do
-			local st = normalize_stream(item)
+			local meta = if type(item) == "table" and type(item.id) == "number"
+				then lookup_stream_meta(snap, math.floor(item.id))
+				else nil
+			local st = normalize_stream(item, meta)
 			if st ~= nil then
 				table.insert(streams, st)
 			end

@@ -26,6 +26,8 @@ fn seed_pipewire(hub: &ServiceHub) {
         name: "Music".to_owned(),
         description: "Music Player".to_owned(),
         app_name: Some("Music".to_owned()),
+        app_id: None,
+        media_role: None,
         sec_pid: None,
         direction: kylver_services::pipewire::AudioStreamDirection::Playback,
         volume: 0.80,

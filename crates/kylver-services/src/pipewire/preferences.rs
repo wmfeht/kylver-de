@@ -187,6 +187,9 @@ pub fn resolve_saved_device_target<'a>(
     direction: AudioStreamDirection,
     target: &SavedAudioDeviceTarget,
 ) -> DeviceTargetResolution<'a> {
+    if target.device_key.trim().is_empty() {
+        return DeviceTargetResolution::Missing;
+    }
     let devices = match direction {
         AudioStreamDirection::Playback => &snapshot.sinks,
         AudioStreamDirection::Record => &snapshot.sources,

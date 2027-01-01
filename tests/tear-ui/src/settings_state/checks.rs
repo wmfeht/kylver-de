@@ -31,7 +31,43 @@ fn check_audio_state(s: &SettingsState) -> Result<(), Failure> {
     if !s.audio.available {
         return check_audio_unavailable(s);
     }
+    if let Some(ref drag) = s.audio_routing.drag
+        && let Some(id_str) = drag.source_socket_key.strip_prefix("audio-device-socket-")
+        && let Ok(device_id) = id_str.parse::<u32>()
+    {
+        let alive = match drag.direction {
+            kylver_services::AudioStreamDirection::Playback => {
+                s.audio.sinks.iter().any(|d| d.id == device_id)
+            }
+            kylver_services::AudioStreamDirection::Record => {
+                s.audio.sources.iter().any(|d| d.id == device_id)
+            }
+        };
+        if !alive {
+            return Err(Failure::assert(
+                "audio-drag-source-device-live",
+                format!("active drag still references unplugged source device {device_id}"),
+            ));
+        }
+    }
     check_pending_audio_moves(s)
+}
+
+fn check_recorders_exclusive(s: &SettingsState) -> Result<(), Failure> {
+    let search_rec = s.keybind_search_state().recording;
+    let active = usize::from(s.recording_keybind.is_some())
+        + usize::from(s.recording_app_shortcut.is_some())
+        + usize::from(search_rec);
+    if active > 1 {
+        return Err(Failure::assert(
+            "recorders-mutually-exclusive",
+            format!(
+                "multiple shortcut recorders active simultaneously (keybind={:?}, app={:?}, search={search_rec})",
+                s.recording_keybind, s.recording_app_shortcut
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn check_audio_unavailable(s: &SettingsState) -> Result<(), Failure> {
@@ -99,7 +135,9 @@ fn check_display_state(s: &SettingsState) -> Result<(), Failure> {
     if live_names != draft_names {
         return Err(Failure::assert(
             "display-draft-matches-live",
-            format!("display_draft_outputs {draft_names:?} diverged from live outputs {live_names:?}"),
+            format!(
+                "display_draft_outputs {draft_names:?} diverged from live outputs {live_names:?}"
+            ),
         ));
     }
     Ok(())
@@ -116,6 +154,7 @@ impl SettingsApp {
         self.check_transparency()?;
         self.rt.inspect_state(|s| check_audio_state(s))?;
         self.rt.inspect_state(|s| check_display_state(s))?;
+        self.rt.inspect_state(|s| check_recorders_exclusive(s))?;
         check_widgets(&shell)?;
         self.check_keybinds()?;
         if let Some(ref ed) = shell.general.editor

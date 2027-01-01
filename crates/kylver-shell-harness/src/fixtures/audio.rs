@@ -190,6 +190,8 @@ fn playback(id: u32, name: &str, description: &str, volume_pct: u16) -> AudioStr
         name: name.to_owned(),
         description: description.to_owned(),
         app_name: Some(name.to_owned()),
+        app_id: None,
+        media_role: None,
         sec_pid: None,
         direction: AudioStreamDirection::Playback,
         volume: f64::from(volume_pct) / 100.0,

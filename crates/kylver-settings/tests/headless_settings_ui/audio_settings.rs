@@ -982,6 +982,8 @@ fn graph_list_and_devices_views_keep_stable_order_across_mutations_and_recreatio
             name: "audacity".to_owned(),
             description: "Recording".to_owned(),
             app_name: Some("Audacity".to_owned()),
+            app_id: Some("org.audacityteam.Audacity".to_owned()),
+            media_role: Some("Production".to_owned()),
             sec_pid: None,
             direction: AudioStreamDirection::Record,
             volume: 1.0,

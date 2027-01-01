@@ -178,3 +178,228 @@ fn device_drag_restrictions_block_unavailable_readonly_and_pending_streams() {
         "Built-in mic input socket, connected to OBS Studio"
     );
 }
+
+#[test]
+fn dragged_device_socket_stays_interactive_when_sole_stream_unlinks_and_cancels_to_app_socket() {
+    let (raw_host, mut state) = graph_state();
+    state.audio_select_view(crate::state::AudioViewMode::Graph);
+    let mut rt = rune::Runtime::new(
+        state,
+        |s: &SettingsState, cx: &mut rune::Cx<SettingsState>| crate::view(s, cx),
+        (1280.0, 900.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    let meta_63 = resolve_device_drag_meta(&rt.state, 42, AudioStreamDirection::Playback)
+        .expect("firefox on 42");
+    begin_socket_drag(&mut rt.state, [800.0, 200.0], &meta_63);
+    rt.state.audio_routing.drag.as_mut().expect("drag").dragging = true;
+    raw_host.mutate_audio_snapshot(|a| {
+        a.routing
+            .stream_meta
+            .get_mut(&63)
+            .expect("63")
+            .observed_route = ObservedRoute::Unlinked;
+    });
+    rt.state.refresh_audio();
+    rt.frame(0.016);
+
+    let dev_socket = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some("audio-device-socket-42"))
+        .expect("device socket 42");
+    assert_eq!(dev_socket.role, "button");
+    assert!(dev_socket.focusable);
+    assert!(
+        dev_socket
+            .label
+            .as_deref()
+            .is_some_and(|l| l.contains("Firefox")),
+        "expected active drag app label while target unlinked, got {:?}",
+        dev_socket.label
+    );
+
+    let cancelled_up = Drag {
+        phase: Phase::Up,
+        x: 0.0,
+        y: 0.0,
+        w: 24.0,
+        h: 24.0,
+        start_x: 0.0,
+        start_y: 0.0,
+        dx: 0.0,
+        dy: 0.0,
+        data: 0.0,
+        data_xy: [0.0; 2],
+        data_rect: [0.0; 4],
+        clicks: 1,
+        cancelled: true,
+        escaped: true,
+        rtl: false,
+        touch: false,
+        window: [800.0, 200.0],
+        screen: None,
+        edge: None,
+        press_mods: rune::Mods::default(),
+        velocity: [0.0; 2],
+        time: 0.016,
+        frame_id: 2,
+        telemetry: rune::el::PointerTelemetry::mouse(),
+    };
+    rt.update(|s, tx| {
+        drive_socket_drag(s, &cancelled_up, tx, |state| {
+            resolve_device_drag_meta(state, 42, AudioStreamDirection::Playback)
+        });
+    });
+    rt.frame(0.016);
+    assert!(rt.state.audio_routing.drag.is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.focused && el.key.as_deref() == Some("audio-socket-out-63")),
+        "expected focus on audio-socket-out-63, got {:?}",
+        rt.elements()
+            .iter()
+            .filter(|el| el.focused)
+            .map(|el| el.key.as_deref())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn enter_and_space_on_restricted_device_socket_do_not_set_keyboard_wire_origin() {
+    let (raw_host, mut state) = graph_state();
+    state.audio_select_view(crate::state::AudioViewMode::Graph);
+    raw_host.mutate_audio_snapshot(|a| {
+        a.routing.capabilities.stream_routing = false;
+    });
+    state.refresh_audio();
+    let mut rt = rune::Runtime::new(
+        state,
+        |s: &SettingsState, cx: &mut rune::Cx<SettingsState>| crate::view(s, cx),
+        (1280.0, 900.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    for key in [Key::Enter, Key::Text(" ".to_owned())] {
+        rt.update(|s, tx| {
+            let handled = handle_device_socket_key(
+                s,
+                &KeyEvent::from(key.clone()),
+                tx,
+                41,
+                AudioStreamDirection::Playback,
+            );
+            assert!(!handled);
+        });
+        assert!(rt.state.audio_routing.keyboard_wire_origin.is_none());
+    }
+
+    // Re-enable routing but leave only one sink so no alternate device exists.
+    rt.state.audio.routing.capabilities.stream_routing = true;
+    rt.state.audio.sinks.retain(|d| d.id == 41);
+    rt.update(|s, tx| {
+        let handled = handle_device_socket_key(
+            s,
+            &KeyEvent::from(Key::Enter),
+            tx,
+            41,
+            AudioStreamDirection::Playback,
+        );
+        assert!(!handled);
+    });
+    assert!(rt.state.audio_routing.keyboard_wire_origin.is_none());
+}
+
+#[test]
+fn source_device_unplug_mid_drag_emits_feedback_and_external_move_updates_current_device() {
+    let (raw_host, mut state) = graph_state();
+    let meta_61 = resolve_device_drag_meta(&state, 41, AudioStreamDirection::Playback)
+        .expect("discord on 41");
+    begin_socket_drag(&mut state, [800.0, 100.0], &meta_61);
+    if let Some(drag) = state.audio_routing.drag.as_mut() {
+        drag.dragging = true;
+        drag.snapped_device_id = Some(42);
+    }
+
+    // External move shifts stream 61 from 41 to 42 while dragging.
+    raw_host.mutate_audio_snapshot(|a| {
+        a.routing
+            .stream_meta
+            .get_mut(&61)
+            .expect("61")
+            .observed_route = ObservedRoute::Direct {
+            device_id: 42,
+            device_serial: Some(420),
+        };
+    });
+    state.refresh_audio();
+    let drag = state.audio_routing.drag.as_ref().expect("drag still alive");
+    assert_eq!(drag.current_device_id, Some(42));
+    assert_eq!(drag.snapped_device_id, None);
+
+    // Unplug source device 41 mid-drag -> clears drag, emits feedback, focuses app socket.
+    raw_host.mutate_audio_snapshot(|a| {
+        a.sinks.retain(|d| d.id != 41);
+        a.routing.device_meta.remove(&41);
+    });
+    state.refresh_audio();
+    assert!(state.audio_routing.drag.is_none());
+    let fb = state
+        .audio_routing
+        .feedback
+        .as_ref()
+        .expect("disconnect feedback");
+    assert!(fb.is_error);
+    assert!(fb.message.contains("Source device disconnected"));
+    assert_eq!(
+        state.nav.pending_focus_target.as_deref(),
+        Some("audio-socket-out-61")
+    );
+}
+
+#[test]
+fn source_device_unplug_transfers_focus_from_device_socket_without_resize() {
+    let (raw_host, mut state) = graph_state();
+    state.audio_select_view(crate::state::AudioViewMode::Graph);
+    let mut rt = rune::Runtime::new(
+        state,
+        |s: &SettingsState, cx: &mut rune::Cx<SettingsState>| crate::view(s, cx),
+        (1280.0, 900.0),
+        rune::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("audio-device-socket-41", true));
+    rt.frame(0.016);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.focused && el.key.as_deref() == Some("audio-device-socket-41"))
+    );
+
+    let meta_61 = resolve_device_drag_meta(&rt.state, 41, AudioStreamDirection::Playback)
+        .expect("discord on 41");
+    begin_socket_drag(&mut rt.state, [800.0, 100.0], &meta_61);
+    rt.state.audio_routing.drag.as_mut().expect("drag").dragging = true;
+    raw_host.mutate_audio_snapshot(|a| {
+        a.sinks.retain(|d| d.id != 41);
+        a.routing.device_meta.remove(&41);
+    });
+    rt.update(|s, _| s.refresh_audio());
+    rt.frame(0.016);
+    rt.frame(0.016);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.focused && el.key.as_deref() == Some("audio-socket-out-61")),
+        "expected focus on audio-socket-out-61, got {:?}",
+        rt.elements()
+            .iter()
+            .filter(|el| el.focused)
+            .map(|el| el.key.as_deref())
+            .collect::<Vec<_>>()
+    );
+}

@@ -58,6 +58,24 @@ impl SettingsApp {
             | AudioSetFailNextRemember(_)
             | AudioRetryRemember
             | AudioSelectView(_) => self.apply_audio_external(action),
+            AudioVolumeMutePoll { flip_order, muted } => {
+                self.audio_volume_mute_poll(flip_order, muted);
+            }
+            AudioNavigateRefreshesBeforeSeed => self.audio_navigate_refreshes_before_seed(),
+            AudioEmptyNameWildcardRejected => self.audio_empty_name_wildcard_rejected(),
+            AudioDeviceSocketKeyRestriction { single_sink } => {
+                self.audio_device_socket_key_restriction(single_sink);
+            }
+            AudioSourceUnplugMidDrag => self.audio_source_unplug_mid_drag(),
+            AppShortcutRecorderAndUnmodifiedKeys => {
+                self.app_shortcut_recorder_and_unmodified_keys()
+            }
+            AppShortcutRevokePersistedOnly { fail_persist } => {
+                self.app_shortcut_revoke_persisted_only(fail_persist);
+            }
+            KeybindsChangedFilterActiveHotkeys { with_active } => {
+                self.keybinds_changed_filter_includes_active_hotkeys(with_active);
+            }
             other => self.apply_display_external(other),
         }
     }

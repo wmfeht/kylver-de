@@ -197,3 +197,34 @@ fn saved_routes_persist_restore_once_per_stream_and_forget() {
             .is_empty()
     );
 }
+
+#[test]
+fn empty_device_key_never_matches_unnamed_device() {
+    let raw = r#"[
+        {
+            "id": 40,
+            "type": "PipeWire:Interface:Node",
+            "info": {
+                "state": "running",
+                "props": {
+                    "node.name": "",
+                    "media.class": "Audio/Sink"
+                },
+                "params": { "Props": [{ "mute": false, "channelVolumes": [0.5, 0.5] }] }
+            }
+        }
+    ]"#;
+    let parsed = parse_pw_dump_audio(raw).expect("parse unnamed sink");
+    let snap = build_snapshot_from_pw_dump(parsed, MicPeakSnapshot::default(), true);
+    for bad_key in ["", "   "] {
+        let target = SavedAudioDeviceTarget {
+            device_key: bad_key.to_owned(),
+            port: None,
+            last_known_label: String::new(),
+        };
+        assert_eq!(
+            resolve_saved_device_target(&snap, AudioStreamDirection::Playback, &target),
+            DeviceTargetResolution::Missing
+        );
+    }
+}

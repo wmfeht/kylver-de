@@ -288,6 +288,26 @@ fn audio_routing() -> Vec<Choice<SettingsAction>> {
         Choice::exact(SettingsAction::AudioRetryRemember),
         Choice::exact(SettingsAction::AudioSelectView(0)),
         Choice::exact(SettingsAction::AudioSelectView(1)),
+        Choice::exact(SettingsAction::AudioVolumeMutePoll {
+            flip_order: false,
+            muted: true,
+        }),
+        Choice::exact(SettingsAction::AudioVolumeMutePoll {
+            flip_order: true,
+            muted: false,
+        }),
+        Choice::exact(SettingsAction::AudioNavigateRefreshesBeforeSeed),
+        Choice::exact(SettingsAction::AudioEmptyNameWildcardRejected),
+        Choice::exact(SettingsAction::AudioDeviceSocketKeyRestriction { single_sink: false }),
+        Choice::exact(SettingsAction::AudioDeviceSocketKeyRestriction { single_sink: true }),
+        Choice::exact(SettingsAction::AudioSourceUnplugMidDrag),
+        Choice::exact(SettingsAction::AppShortcutRecorderAndUnmodifiedKeys),
+        Choice::exact(SettingsAction::AppShortcutRevokePersistedOnly { fail_persist: true }),
+        Choice::exact(SettingsAction::AppShortcutRevokePersistedOnly {
+            fail_persist: false,
+        }),
+        Choice::exact(SettingsAction::KeybindsChangedFilterActiveHotkeys { with_active: true }),
+        Choice::exact(SettingsAction::KeybindsChangedFilterActiveHotkeys { with_active: false }),
     ]
 }
 

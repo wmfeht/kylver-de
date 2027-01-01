@@ -87,7 +87,7 @@ fn compute_metrics(output_size: (f32, f32), font_scale: f32, has_filter: bool) -
     let sp = chrome_spacing(compact, mon_w < 680.0);
     let side_chrome = sp.pad_h + sp.nav_btn_w + sp.nav_gap;
     let filter_h = if has_filter {
-        (22.0 * font_scale).ceil() + 8.0
+        32.0_f32.max((22.0 * font_scale).ceil() + 8.0)
     } else {
         0.0
     };
@@ -194,21 +194,21 @@ struct KeycapSpec {
     font_scale: f32,
 }
 
-const FILTER_PAD_LEFT: f32 = 10.0;
-const FILTER_PAD_RIGHT: f32 = 3.0;
-const FILTER_GAP: f32 = 6.0;
 const FILTER_CARET_W: f32 = 2.0;
-const FILTER_CARET_GAP: f32 = 1.0;
 const FILTER_BORDER_W: f32 = 1.0;
 
 fn render_filter_query(filter: &str, text_max_w: f32, metrics: &Metrics, vctx: &ViewCtx<'_>) -> El {
     let look = vctx.look;
+    let single_line = filter.replace(['\r', '\n'], " ");
+    let inner_h = (metrics.filter_h - 2.0 * FILTER_BORDER_W).max(1.0);
     row()
         .key("theme-filter-query-wrap")
-        .gap(FILTER_CARET_GAP)
+        .h(inner_h)
+        .clip_rounded(0.0)
+        .gap(look.space.xxs)
         .items_center()
         .child(
-            text(filter.to_owned())
+            text(single_line)
                 .key("theme-filter-text")
                 .max_w(text_max_w)
                 .font(body_font(
@@ -228,14 +228,21 @@ fn render_filter_query(filter: &str, text_max_w: f32, metrics: &Metrics, vctx: &
         )
 }
 
-fn render_filter_clear_button(clear_size: f32, chip_radius: f32, vctx: &ViewCtx<'_>) -> El {
+fn render_filter_clear_button(
+    clear_size: f32,
+    chip_radius: f32,
+    pad_right: f32,
+    metrics: &Metrics,
+    vctx: &ViewCtx<'_>,
+) -> El {
     let look = vctx.look;
     let dispatch = Arc::clone(&vctx.dispatch);
-    let icon_size = (12.0 * look.font_scale().max(1.0)).ceil().min(24.0);
+    let icon_size = (12.0 * metrics.font_scale).ceil().min(24.0);
     el().key("theme-filter-clear")
+        .role("button")
         .label("Clear search (Esc)")
         .size(clear_size, clear_size)
-        .radius((chip_radius - FILTER_PAD_RIGHT).max(0.0))
+        .radius((chip_radius - pad_right).max(0.0))
         .center()
         .hover_fill(look.kit.c.hover)
         .on_press(move |host: &mut ComponentHost| {
@@ -246,30 +253,34 @@ fn render_filter_clear_button(clear_size: f32, chip_radius: f32, vctx: &ViewCtx<
 
 fn render_filter_pill(state: &ThemePickerState, metrics: &Metrics, vctx: &ViewCtx<'_>) -> El {
     let look = vctx.look;
+    let pad_left = look.space.sm + look.space.xxs;
+    let pad_right = look.space.xs;
+    let gap = look.space.xs + look.space.xxs;
     let search_icon = (13.0 * metrics.font_scale).ceil().min(22.0);
-    let clear_size = (metrics.filter_h - 6.0).max(24.0);
+    let clear_size = (metrics.filter_h - 2.0 * pad_right).max(24.0);
     // Keep the active filter pill compact and bounded by the focused card width.
-    let overhead = FILTER_PAD_LEFT
+    let pill_max_w = metrics.inner_w.min(metrics.hero_w);
+    let overhead = pad_left
         + search_icon
-        + FILTER_GAP
-        + FILTER_CARET_GAP
+        + gap
+        + look.space.xxs
         + FILTER_CARET_W
-        + FILTER_GAP
+        + gap
         + clear_size
-        + FILTER_PAD_RIGHT
+        + pad_right
         + 2.0 * FILTER_BORDER_W;
-    let text_max_w = (metrics.inner_w - overhead).min(metrics.hero_w).max(1.0);
+    let text_max_w = (pill_max_w - overhead).max(1.0);
     let chip_radius = resolve_radius(vctx.corner_radius, (metrics.filter_h * 0.5).floor());
     row()
         .key("theme-filter-pill")
         .h(metrics.filter_h)
-        .max_w(metrics.inner_w)
-        .pl(FILTER_PAD_LEFT)
-        .pr(FILTER_PAD_RIGHT)
-        .gap(FILTER_GAP)
+        .max_w(pill_max_w)
+        .pl(pad_left)
+        .pr(pad_right)
+        .gap(gap)
         .items_center()
         .fill(look.bg_raised)
-        .border(FILTER_BORDER_W, look.border_base)
+        .border(FILTER_BORDER_W, look.text_muted)
         .radius(chip_radius)
         .child(el().key("theme-filter-icon").center().child(icon_el(
             IconName::Search,
@@ -282,7 +293,13 @@ fn render_filter_pill(state: &ThemePickerState, metrics: &Metrics, vctx: &ViewCt
             metrics,
             vctx,
         ))
-        .child(render_filter_clear_button(clear_size, chip_radius, vctx))
+        .child(render_filter_clear_button(
+            clear_size,
+            chip_radius,
+            pad_right,
+            metrics,
+            vctx,
+        ))
 }
 
 fn render_nav_button(spec: NavButtonSpec, metrics: &Metrics, vctx: &ViewCtx<'_>) -> El {

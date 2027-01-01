@@ -3,6 +3,8 @@
 mod checks;
 mod choices;
 mod external;
+mod probes;
+mod shortcut_host;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -178,10 +180,28 @@ pub enum SettingsAction {
     },
     HdrCancelCalibration,
     HdrRefresh,
+    AudioVolumeMutePoll {
+        flip_order: bool,
+        muted: bool,
+    },
+    AudioNavigateRefreshesBeforeSeed,
+    AudioEmptyNameWildcardRejected,
+    AudioDeviceSocketKeyRestriction {
+        single_sink: bool,
+    },
+    AudioSourceUnplugMidDrag,
+    AppShortcutRecorderAndUnmodifiedKeys,
+    AppShortcutRevokePersistedOnly {
+        fail_persist: bool,
+    },
+    KeybindsChangedFilterActiveHotkeys {
+        with_active: bool,
+    },
 }
 
 pub struct SettingsApp {
     pub host: Arc<InMemorySettingsHost>,
+    pub shortcut_host: Arc<shortcut_host::ShortcutTestHost>,
     pub rt: CpuPanelRuntime<SettingsState>,
     pub num_field: NumberFieldState,
     pub invariant_err: Option<(String, String)>,
@@ -232,6 +252,7 @@ impl SettingsApp {
             s.page == page
                 && s.open_choice.is_none()
                 && s.recording_keybind.is_none()
+                && s.recording_app_shortcut.is_none()
                 && !s.confirm_reset_all
                 && !s.font_picker_sans.is_open()
                 && !s.font_picker_mono.is_open()
@@ -642,8 +663,9 @@ impl Host for SettingsHost {
     fn open(&self, _ctx: &HostCtx) -> Result<LocalBox<SettingsApp>, Failure> {
         LocalBox::new(|| {
             let host = Arc::new(InMemorySettingsHost::new());
+            let shortcut_host = Arc::new(shortcut_host::ShortcutTestHost::new(Arc::clone(&host)));
             let trait_host: Arc<dyn KylverSettingsHost> =
-                Arc::clone(&host) as Arc<dyn KylverSettingsHost>;
+                Arc::clone(&shortcut_host) as Arc<dyn KylverSettingsHost>;
             let mut state = SettingsState::new(trait_host, SettingsPage::Appearance);
             state.font_picker_sans.set_installed_families(vec![
                 "Inter".to_owned(),
@@ -664,6 +686,7 @@ impl Host for SettingsHost {
 
             Ok(SettingsApp {
                 host,
+                shortcut_host,
                 rt,
                 num_field: NumberFieldState::new(100.0, Range::new(0.0, 200.0, 10.0).page(20.0))
                     .suffix("%"),

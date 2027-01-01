@@ -18,6 +18,7 @@ pub enum DumpScenario {
     NoDefaultMetadata,
     DuplicateDeviceKeys,
     RecorderAndExternalLinks,
+    EmptyNodeNames,
     Empty,
 }
 
@@ -252,6 +253,45 @@ fn scenario_entries(scenario: DumpScenario) -> Vec<Value> {
             entries.push(link_entry(75, (80, 63), "active"));
             entries
         }
+        DumpScenario::EmptyNodeNames => vec![
+            client_wp(),
+            json!({
+                "id": 20,
+                "type": "PipeWire:Interface:Metadata",
+                "props": { "metadata.name": "default" },
+                "metadata": [
+                    { "subject": 0, "key": "default.audio.sink", "value": "{\"name\":\"\"}" },
+                    { "subject": 0, "key": "default.configured.audio.source", "value": { "name": "   " } }
+                ]
+            }),
+            audio_node(NodeSpec {
+                id: 40,
+                serial: 1040,
+                name: "",
+                media_class: "Audio/Sink",
+                extra_props: json!({}),
+                vol: json!([0.5, 0.5]),
+                muted: false,
+            }),
+            audio_node(NodeSpec {
+                id: 41,
+                serial: 1041,
+                name: "sink.speakers",
+                media_class: "Audio/Sink",
+                extra_props: json!({}),
+                vol: json!([1.0, 1.0]),
+                muted: false,
+            }),
+            audio_node(NodeSpec {
+                id: 50,
+                serial: 1050,
+                name: "   ",
+                media_class: "Audio/Source",
+                extra_props: json!({}),
+                vol: json!([1.0]),
+                muted: false,
+            }),
+        ],
         DumpScenario::Empty => Vec::new(),
     }
 }
@@ -293,11 +333,80 @@ pub(super) fn apply_scenario(app: &mut PwApp, scenario: DumpScenario, shuffle_mo
         return;
     }
 
+    if scenario == DumpScenario::EmptyNodeNames
+        && (parsed_orig.default_sink_id.is_some() || parsed_orig.default_source_id.is_some())
+    {
+        app.err = Some((
+            "empty-default-name-rejected".to_owned(),
+            format!(
+                "empty default metadata was not rejected: sink={:?} source={:?}",
+                parsed_orig.default_sink_id, parsed_orig.default_source_id
+            ),
+        ));
+        return;
+    }
+
     let mut snap = build_snapshot_from_pw_dump(parsed_orig, app.service.snapshot().mic_peak, true);
     snap.routing.generation = app.service.generation();
     snap.routing.saved_routes = app.service.saved_routes();
     snap.routing.capabilities.remember_routes = true;
+    if scenario == DumpScenario::Standard && !check_standard_stream_meta(&snap) {
+        app.err = Some((
+            "standard-stream-app-id-and-role".to_owned(),
+            format!(
+                "unexpected app_id/media_role in Standard streams: {:?}",
+                snap.streams
+            ),
+        ));
+        return;
+    }
+    if scenario == DumpScenario::EmptyNodeNames
+        && snap.sinks.iter().chain(&snap.sources).any(|d| d.is_default)
+    {
+        app.err = Some((
+            "empty-name-never-default".to_owned(),
+            "empty default metadata matched a device".to_owned(),
+        ));
+        return;
+    }
+    if scenario == DumpScenario::EmptyNodeNames {
+        for bad_key in ["", "   "] {
+            let target = kylver_services::pipewire::SavedAudioDeviceTarget {
+                device_key: bad_key.to_owned(),
+                port: None,
+                last_known_label: String::new(),
+            };
+            let res = kylver_services::pipewire::resolve_saved_device_target(
+                &snap,
+                AudioStreamDirection::Playback,
+                &target,
+            );
+            if !matches!(
+                res,
+                kylver_services::pipewire::DeviceTargetResolution::Missing
+            ) {
+                app.err = Some((
+                    "empty-device-key-never-resolves".to_owned(),
+                    format!(
+                        "resolve_saved_device_target({bad_key:?}) matched unnamed device: {res:?}"
+                    ),
+                ));
+                return;
+            }
+        }
+    }
     app.service.set_snapshot(snap);
+}
+
+fn check_standard_stream_meta(snap: &PipeWireSnapshot) -> bool {
+    let ff = snap.streams.iter().find(|s| s.id == 60);
+    let mic = snap.streams.iter().find(|s| s.id == 61);
+    ff.is_some_and(|s| {
+        s.app_id.as_deref() == Some("org.mozilla.firefox")
+            && s.media_role.as_deref() == Some("Music")
+    }) && mic.is_some_and(|s| {
+        s.app_id.as_deref() == Some("com.obsproject.Studio") && s.media_role.is_none()
+    })
 }
 
 pub(super) fn check_malformed(app: &mut PwApp, raw: &str) {
@@ -362,7 +471,11 @@ fn check_pactl_streams() -> Result<(), (String, String)> {
     ]"#;
     let streams = parse_pactl_streams_json(raw, AudioStreamDirection::Playback)
         .map_err(|e| ("pactl-streams-parse".to_owned(), format!("{e}")))?;
-    let valid = streams.len() == 1 && streams[0].volume <= VOLUME_MAX && streams[0].state == "idle";
+    let valid = streams.len() == 1
+        && streams[0].volume <= VOLUME_MAX
+        && streams[0].state == "idle"
+        && streams[0].app_id.is_none()
+        && streams[0].media_role.is_none();
     if !valid {
         return Err((
             "pactl-streams-parse".to_owned(),
@@ -423,6 +536,17 @@ pub(super) fn check_snapshot_invariants(snap: &PipeWireSnapshot) -> Result<(), F
     }
     for stream in &snap.streams {
         check_volume_bounded("stream", stream.volume, stream.volume_pct)?;
+        if let Some(meta) = snap.routing.stream_meta.get(&stream.id)
+            && (stream.app_id != meta.app_id || stream.media_role != meta.media_role)
+        {
+            return Err(Failure::assert(
+                "stream-identity-matches-routing-meta",
+                format!(
+                    "stream {} app_id/media_role ({:?}, {:?}) != stream_meta ({:?}, {:?})",
+                    stream.id, stream.app_id, stream.media_role, meta.app_id, meta.media_role
+                ),
+            ));
+        }
     }
     if !snap.nodes.windows(2).all(|w| w[0].id <= w[1].id) {
         return Err(Failure::assert(

@@ -20,6 +20,7 @@ fn dump_choices(out: &mut Vec<Choice<PwAction>>) {
         DumpScenario::NoDefaultMetadata,
         DumpScenario::DuplicateDeviceKeys,
         DumpScenario::RecorderAndExternalLinks,
+        DumpScenario::EmptyNodeNames,
         DumpScenario::Empty,
     ] {
         for shuffle_mode in 0..3 {
@@ -62,7 +63,9 @@ fn route_choices(out: &mut Vec<Choice<PwAction>>) {
             None,
         ),
         ("   ", true, "", Some("sink.hdmi"), None),
+        ("", true, "", Some("sink.hdmi"), None),
         ("org.mozilla.firefox", true, "", Some("  "), None),
+        ("org.mozilla.firefox", true, "", Some(""), None),
     ] {
         out.push(Choice::exact(PwAction::RememberRoute {
             app_id: app_id.to_owned(),
@@ -86,6 +89,8 @@ fn route_choices(out: &mut Vec<Choice<PwAction>>) {
         (true, "sink.hdmi", None),
         (true, "sink.hdmi", Some("HDMI-1")),
         (true, "sink.missing", None),
+        (true, "", None),
+        (true, "   ", None),
         (false, "source.usb_mic", None),
     ] {
         out.push(Choice::exact(PwAction::ResolveTarget {
@@ -144,4 +149,22 @@ fn move_and_math_choices(out: &mut Vec<Choice<PwAction>>) {
         trailing_bytes: vec![0x11, 0x22, 0x33],
         inject_non_finite: false,
     }));
+    for variant in 0..4 {
+        out.push(Choice::exact(PwAction::MonitorNoopBatch { variant }));
+    }
+    for (volume_milli, muted) in [(512, false), (1000, false), (1000, true), (250, false)] {
+        out.push(Choice::exact(PwAction::MonitorVolumePatch {
+            volume_milli,
+            muted,
+        }));
+    }
+    out.push(Choice::exact(PwAction::OptimisticVolumeWrite {
+        fail_wpctl: false,
+        volume_milli: 500,
+    }));
+    out.push(Choice::exact(PwAction::OptimisticVolumeWrite {
+        fail_wpctl: true,
+        volume_milli: 750,
+    }));
+    out.push(Choice::exact(PwAction::OptimisticVolumeInactive));
 }

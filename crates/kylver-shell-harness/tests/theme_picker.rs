@@ -280,31 +280,40 @@ fn assert_pill_radii(h: &mut HeadlessHarness, tag: &str) {
         "{tag}: filter pill must use quiet 1px border, got {pill_border_w}"
     );
     assert!(
-        approx_color(pill_border, look.border_base),
-        "{tag}: filter pill border {pill_border:?} must match neutral border_base {:?}",
-        look.border_base
+        approx_color(pill_border, look.text_muted),
+        "{tag}: filter pill border {pill_border:?} must match accessible text_muted {:?}",
+        look.text_muted
     );
     assert!(
         !approx_color(pill_border, look.kit.c.border_focus),
         "{tag}: filter pill border must not use focus accent"
     );
 
+    let clear_el = find_el(&els, Part::FilterClear);
+    assert_eq!(
+        clear_el.role, "button",
+        "{tag}: clear control must expose button role"
+    );
     h.pointer_move(
         clear_rect[0] + clear_rect[2] * 0.5,
         clear_rect[1] + clear_rect[3] * 0.5,
     );
     h.settle();
     let clear_inst = find_instance_at(h.instances(), clear_rect);
+    let inset = look.space.xs;
     if look.roundness <= 0.0 {
         assert_eq!(
             clear_inst.radii, [0.0; 4],
             "{tag}: square mode clear button must have 0px corners"
         );
     } else {
+        let expected = (pill_radii[0] - inset).max(0.0);
         assert!(
-            clear_inst.radii[0] <= pill_radii[0],
-            "{tag}: clear radius {:?} must not exceed pill radius {pill_radii:?}",
+            (clear_inst.radii[0] - expected).abs() <= 0.05,
+            "{tag}: clear radius {:?} must match concentric pill radius {} - inset {} = {expected}",
             clear_inst.radii,
+            pill_radii[0],
+            inset
         );
     }
     h.pointer_move(0.0, 0.0);
@@ -428,6 +437,19 @@ fn verify_spec(spec: FontSpec) {
 fn rounded_inter_and_square_firacode_discoverable_search_and_navigation() {
     verify_spec(ROUNDED_INTER);
     verify_spec(SQUARE_FIRACODE);
+    for (tag, roundness) in [("round-06", 0.6), ("round-20", 2.0)] {
+        let mut h = picker_harness((1440.0, 900.0), ROUNDED_INTER);
+        h.hub()
+            .apply_theme_toml(&format!("preset = \"kylver\"\nroundness = {roundness}\n"))
+            .expect("apply roundness");
+        h.settle();
+        type_query(&mut h, "dark");
+        h.settle();
+        let els = h.elements();
+        let frame = h.element_rect(FRAME).expect("frame");
+        assert_pill_compact_above_stage(&els, frame, tag);
+        assert_pill_radii(&mut h, tag);
+    }
 }
 
 #[test]
@@ -501,5 +523,28 @@ fn zero_match_and_narrow_scaled_layout_stay_clean() {
     assert!(
         nf_dots[1] + nf_dots[3] <= nf_footer[1],
         "narrow filtered dots overlap footer: {nf_dots:?} vs {nf_footer:?}"
+    );
+
+    let mut tiny = picker_harness((320.0, 240.0), ROUNDED_INTER);
+    tiny.hub()
+        .apply_theme_toml("preset = \"kylver\"\n[typography]\nbase_size = 24.0\n")
+        .expect("apply 2x font scale theme");
+    tiny.settle();
+    type_query(&mut tiny, "dark\nnewline-query-overflow-check");
+    tiny.settle();
+    let t_els = tiny.elements();
+    let t_frame = tiny.element_rect(FRAME).expect("tiny frame");
+    let t_pill = find_el(&t_els, Part::FilterPill).rect;
+    let t_stage = find_el(&t_els, Part::Stage).rect;
+    let t_clear = find_el(&t_els, Part::FilterClear).rect;
+    assert_contained(t_frame, t_pill, Part::FilterPill);
+    assert_contained(t_pill, t_clear, Part::FilterClear);
+    assert!(
+        t_pill[1] + t_pill[3] <= t_stage[1] + 0.5,
+        "tiny filter pill overlaps stage: {t_pill:?} vs {t_stage:?}"
+    );
+    assert!(
+        !text_under(&t_els, Part::FilterText).contains('\n'),
+        "filter text must sanitize newlines"
     );
 }

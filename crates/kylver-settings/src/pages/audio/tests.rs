@@ -93,6 +93,8 @@ fn pairing_ignores_stream_id_order_and_single_side_mute() {
         name: "audacity".to_owned(),
         description: "Recording".to_owned(),
         app_name: Some("Audacity".to_owned()),
+        app_id: None,
+        media_role: None,
         sec_pid: None,
         direction: AudioStreamDirection::Record,
         volume: 1.0,
@@ -728,4 +730,114 @@ fn audio_volume_sliders_render_and_drag_locally_across_graph_devices_and_list_vi
             "release must flush final commit for {slider_key} in {mode:?}"
         );
     }
+}
+
+#[test]
+fn volume_only_poll_updates_in_place_without_reordering_or_reconciling_routing() {
+    use crate::state::ActiveAudioWireDrag;
+
+    let raw_host = Arc::new(InMemorySettingsHost::new());
+    raw_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let host: Arc<dyn KylverSettingsHost> = raw_host.clone();
+    let mut state = SettingsState::new(host, SettingsPage::Audio);
+
+    let initial_sinks: Vec<u32> = state.audio.sinks.iter().map(|d| d.id).collect();
+    let initial_sources: Vec<u32> = state.audio.sources.iter().map(|d| d.id).collect();
+    let initial_streams: Vec<u32> = state.audio.streams.iter().map(|s| s.id).collect();
+
+    // Seed an active drag pointing at a disconnected device socket so reconcile_active_drag
+    // would clear it and emit feedback if volume-only polling erroneously called reconcile_audio_routing.
+    state.audio_routing.drag = Some(ActiveAudioWireDrag {
+        stream: state.audio.stream_handle(61).expect("stream 61"),
+        direction: AudioStreamDirection::Playback,
+        entry_id: "call-72-61".to_owned(),
+        app_label: "Discord".to_owned(),
+        source_socket_key: "audio-device-socket-999".to_owned(),
+        current_device_id: Some(41),
+        start_window: [0.0, 0.0],
+        pointer_window: [10.0, 10.0],
+        dragging: true,
+        snapped_device_id: None,
+    });
+    // Also reverse state.audio.sinks relative to order to prove reconcile_device_slots is skipped.
+    state.audio.sinks.reverse();
+    let reversed_sinks: Vec<u32> = state.audio.sinks.iter().map(|d| d.id).collect();
+    assert_ne!(reversed_sinks, initial_sinks);
+    raw_host.mutate_audio_snapshot(|a| {
+        a.sinks.reverse();
+        for d in &mut a.sinks {
+            d.volume = 0.63;
+            d.volume_pct = 63;
+        }
+        for s in &mut a.sources {
+            s.muted = true;
+        }
+        for st in &mut a.streams {
+            st.volume = 0.28;
+            st.volume_pct = 28;
+        }
+    });
+
+    assert!(state.poll_audio());
+    assert_eq!(
+        state.audio.sinks.iter().map(|d| d.id).collect::<Vec<_>>(),
+        reversed_sinks
+    );
+    assert_eq!(
+        state.audio.sources.iter().map(|d| d.id).collect::<Vec<_>>(),
+        initial_sources
+    );
+    assert_eq!(
+        state.audio.streams.iter().map(|s| s.id).collect::<Vec<_>>(),
+        initial_streams
+    );
+    assert!(state.audio.sinks.iter().all(|d| d.volume_pct == 63));
+    assert!(state.audio.sources.iter().all(|s| s.muted));
+    assert!(state.audio.streams.iter().all(|st| st.volume_pct == 28));
+    assert!(
+        state.audio_routing.drag.is_some(),
+        "volume-only poll must skip reconcile_audio_routing"
+    );
+    assert!(state.audio_routing.feedback.is_none());
+    assert!(!state.poll_audio());
+
+    // Host order staying flipped relative to seeded UI order must remain a no-op poll.
+    state.audio.sinks.reverse();
+    assert!(!state.poll_audio());
+    assert_eq!(
+        state.audio.sinks.iter().map(|d| d.id).collect::<Vec<_>>(),
+        initial_sinks
+    );
+}
+
+#[test]
+fn navigating_to_audio_refreshes_host_so_lower_id_device_seeds_sorted() {
+    let raw_host = Arc::new(InMemorySettingsHost::new());
+    raw_host.set_audio_snapshot(InMemorySettingsHost::routing_graph_fixture());
+    let host: Arc<dyn KylverSettingsHost> = raw_host.clone();
+    let mut state = SettingsState::new(host, SettingsPage::Audio);
+    state.navigate_to(SettingsPage::Appearance);
+
+    raw_host.mutate_audio_snapshot(|a| {
+        let mut usb = a.sinks[0].clone();
+        usb.id = 25;
+        usb.name = "alsa_output.usb_dac".to_owned();
+        usb.description = "USB DAC".to_owned();
+        a.sinks.push(usb);
+        a.routing.device_meta.insert(
+            25,
+            kylver_services::AudioDeviceIdentity {
+                object_serial: Some(250),
+                device_key: "alsa_output.usb_dac".to_owned(),
+                port_key: Some("USB".to_owned()),
+                can_test_sound: true,
+            },
+        );
+    });
+
+    state.navigate_to(SettingsPage::Audio);
+    assert_eq!(
+        state.audio.sinks.iter().map(|d| d.id).collect::<Vec<_>>(),
+        vec![25, 41, 42]
+    );
 }

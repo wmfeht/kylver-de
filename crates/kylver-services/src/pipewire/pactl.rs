@@ -135,6 +135,8 @@ pub fn parse_pactl_streams_json(
             name,
             description,
             app_name,
+            app_id: None,
+            media_role: None,
             sec_pid: None,
             direction,
             volume,

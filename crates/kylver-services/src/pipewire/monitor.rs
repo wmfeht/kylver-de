@@ -156,6 +156,9 @@ impl PwDumpAccumulator {
                 _ => {}
             }
             let merged = merge_object(self.objects.get(&id), entry);
+            if self.objects.get(&id) == Some(&merged) {
+                continue;
+            }
             self.objects.insert(id, merged);
             changed = true;
         }

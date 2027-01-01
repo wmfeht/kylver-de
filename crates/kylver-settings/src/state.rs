@@ -695,6 +695,7 @@ impl SettingsState {
         self.theme_ownership_ui.reset_modal = None;
         self.theme_ownership_ui.clone_modal = None;
         self.recording_keybind = None;
+        self.recording_app_shortcut = None;
         self.nav.keybind_search.recording = false;
         self.confirm_reset_all = false;
         self.confirm_reset_bar = false;
@@ -734,9 +735,10 @@ impl SettingsState {
                 self.audio_routing.order.clear();
             }
             if page == SettingsPage::Audio {
-                self.sync_audio_order();
+                self.refresh_audio_snapshot();
+            } else {
+                self.sync_audio_mic_monitor();
             }
-            self.sync_audio_mic_monitor();
         }
     }
 

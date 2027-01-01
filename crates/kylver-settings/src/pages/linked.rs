@@ -322,7 +322,7 @@ pub(super) fn bar_effect_effective(
         return ("Hidden (Transparent)".to_owned(), BadgeTone::Muted);
     }
     if bar_decoration_override_active(state) {
-        return ("Overridden by decoration".to_owned(), BadgeTone::Warning);
+        return ("Overridden by Window styles".to_owned(), BadgeTone::Warning);
     }
     if !parent_on {
         return (format!("Off ({parent_name} off)"), BadgeTone::Muted);

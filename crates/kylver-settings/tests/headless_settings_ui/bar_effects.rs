@@ -367,7 +367,7 @@ fn bar_shadow_and_glow_search_results_render_at_wide_and_compact_widths() {
             .expect("bar-shadow hit on Bar");
         assert_eq!(bar_hit.destination, "Bar \u{00B7} Shadow & Glow");
         assert_eq!(bar_hit.focus_key, "settings-switch-bar-decoration-effects");
-        assert_eq!(bar_hit.current_value, "Overridden by decoration");
+        assert_eq!(bar_hit.current_value, "Overridden by Window styles");
     }
 }
 

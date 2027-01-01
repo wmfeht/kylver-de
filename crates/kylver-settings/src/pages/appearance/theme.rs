@@ -57,8 +57,8 @@ const SHELL_INHERIT_META: SearchMeta = SearchMeta::new(
 const BAR_DECORATION_META: SearchMeta = SearchMeta::new(
     "appearance-bar-decoration-effects",
     "Bar shadow and glow",
-    "Managed in Bar. Inherit drop shadow and glow effects from the active window decoration pack on docked and floating status bars.",
-    "window decoration pack bar apply decoration shadow glow effects top status bar docked floating inherit",
+    "Managed in Bar. Inherit drop shadow and glow effects from the Focused window style on docked and floating status bars.",
+    "window styles focused bar apply decoration shadow glow effects top status bar docked floating inherit",
 );
 const CATALOG_META: SearchMeta = SearchMeta::new(
     "appearance-theme-library",
