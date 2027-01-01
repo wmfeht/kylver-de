@@ -839,18 +839,17 @@ fn is_source_class(media_class: &str) -> bool {
         || media_class.eq_ignore_ascii_case("Audio/Duplex")
 }
 
-fn extract_metadata_name(value: Option<&Value>) -> Option<String> {
+pub(super) fn extract_metadata_name(value: Option<&Value>) -> Option<String> {
     let val = value?;
     let name = |v: &Value| v.get("name").and_then(Value::as_str).and_then(nonempty);
     if val.is_object() {
         return name(val);
     }
     let s = val.as_str()?;
-    serde_json::from_str::<Value>(s)
-        .ok()
-        .as_ref()
-        .and_then(name)
-        .or_else(|| nonempty(s))
+    match serde_json::from_str::<Value>(s) {
+        Ok(decoded) => name(&decoded),
+        Err(_) => nonempty(s),
+    }
 }
 
 fn channel_volume(channels: &[Value]) -> Option<f64> {

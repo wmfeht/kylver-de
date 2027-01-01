@@ -695,6 +695,7 @@ impl SettingsState {
         self.theme_ownership_ui.reset_modal = None;
         self.theme_ownership_ui.clone_modal = None;
         self.recording_keybind = None;
+        self.recording_app_shortcut = None;
         self.nav.keybind_search.recording = false;
         self.confirm_reset_all = false;
         self.confirm_reset_bar = false;

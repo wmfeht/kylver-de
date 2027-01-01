@@ -220,6 +220,52 @@ fn dragged_device_socket_stays_interactive_when_sole_stream_unlinks_and_cancels_
         "expected active drag app label while target unlinked, got {:?}",
         dev_socket.label
     );
+
+    let cancelled_up = Drag {
+        phase: Phase::Up,
+        x: 0.0,
+        y: 0.0,
+        w: 24.0,
+        h: 24.0,
+        start_x: 0.0,
+        start_y: 0.0,
+        dx: 0.0,
+        dy: 0.0,
+        data: 0.0,
+        data_xy: [0.0; 2],
+        data_rect: [0.0; 4],
+        clicks: 1,
+        cancelled: true,
+        escaped: true,
+        rtl: false,
+        touch: false,
+        window: [800.0, 200.0],
+        screen: None,
+        edge: None,
+        press_mods: rune::Mods::default(),
+        velocity: [0.0; 2],
+        time: 0.016,
+        frame_id: 2,
+        telemetry: rune::el::PointerTelemetry::mouse(),
+    };
+    rt.update(|s, tx| {
+        drive_socket_drag(s, &cancelled_up, tx, |state| {
+            resolve_device_drag_meta(state, 42, AudioStreamDirection::Playback)
+        });
+    });
+    rt.frame(0.016);
+    assert!(rt.state.audio_routing.drag.is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.focused && el.key.as_deref() == Some("audio-socket-out-63")),
+        "expected focus on audio-socket-out-63, got {:?}",
+        rt.elements()
+            .iter()
+            .filter(|el| el.focused)
+            .map(|el| el.key.as_deref())
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

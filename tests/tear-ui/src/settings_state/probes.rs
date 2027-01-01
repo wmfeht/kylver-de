@@ -271,6 +271,8 @@ impl SettingsApp {
                 });
             }
         });
+        self.rt.runtime_mut().set_viewport((1280.0, 900.0), 1.0);
+        self.rt.runtime_mut().frame(0.016);
         self.host.mutate_audio_snapshot(|pw| {
             if let Some(meta) = pw.routing.stream_meta.get_mut(&61) {
                 meta.observed_route = ObservedRoute::Direct {
@@ -287,6 +289,9 @@ impl SettingsApp {
                 .is_some_and(|d| d.current_device_id == Some(42) && d.snapped_device_id.is_none())
         });
         if !moved_ok {
+            self.rt
+                .runtime_mut()
+                .set_viewport((super::SETTINGS_WIDTH, super::SETTINGS_HEIGHT), 1.0);
             self.invariant_err = Some((
                 "audio-drag-tracks-external-move".to_owned(),
                 "drag did not update current_device_id or clear snapped_device_id after external move".to_owned(),
@@ -298,7 +303,6 @@ impl SettingsApp {
             pw.routing.device_meta.remove(&41);
         });
         self.update(|s| s.refresh_audio());
-        self.rt.runtime_mut().set_viewport((1280.0, 900.0), 1.0);
         self.rt.runtime_mut().frame(0.016);
         self.rt.runtime_mut().frame(0.016);
         let focused_after_2: Vec<_> = self
@@ -416,6 +420,40 @@ impl SettingsApp {
                 ));
                 return;
             }
+        }
+        self.update(|s| {
+            s.navigate_to(SettingsPage::Appearance);
+        });
+        let nav_cleared = self.rt.update_state(|s, tx| {
+            let cleared = s.recording_app_shortcut.is_none();
+            let mut no_hijack = true;
+            for ev in [
+                KeyEvent::from(Key::Enter),
+                KeyEvent {
+                    key: Key::Text("z".to_owned()),
+                    mods: rune::Mods {
+                        ctrl: true,
+                        shift: true,
+                        ..rune::Mods::default()
+                    },
+                },
+            ] {
+                s.status_banner = None;
+                let handled = s.handle_key(&ev, tx);
+                let intact = s.status_banner.is_none()
+                    && s.app_shortcuts
+                        .get("com.example.App", "ptt")
+                        .is_some_and(|sc| sc.trigger == "CTRL+m");
+                no_hijack &= !handled && intact;
+            }
+            cleared && no_hijack
+        });
+        if !nav_cleared {
+            self.invariant_err = Some((
+                "app-shortcut-cleared-by-navigate".to_owned(),
+                "navigate_to did not clear recording_app_shortcut or stop key hijack".to_owned(),
+            ));
+            return;
         }
         self.update(|s| s.cancel_recording_keybind());
     }

@@ -765,3 +765,33 @@ fn optimistic_volume_writer_skips_post_write_dump_when_monitor_active_unless_wri
         "failed volume write must still trigger pw-dump refresh even while monitor is active"
     );
 }
+
+#[test]
+fn extract_metadata_name_rejects_empty_and_missing_json_names() {
+    use serde_json::json;
+
+    for raw in [
+        json!(r#"{"name":""}"#),
+        json!(r#"{"name":"   "}"#),
+        json!("{}"),
+        json!({"name": ""}),
+        json!({"name": "   "}),
+        json!({}),
+        json!("   "),
+    ] {
+        assert_eq!(
+            dump::extract_metadata_name(Some(&raw)),
+            None,
+            "expected None for {raw}"
+        );
+    }
+    assert_eq!(
+        dump::extract_metadata_name(Some(&json!(r#"{"name":"sink.a"}"#))),
+        Some("sink.a".to_owned())
+    );
+    assert_eq!(
+        dump::extract_metadata_name(Some(&json!("sink.a"))),
+        Some("sink.a".to_owned())
+    );
+    assert_eq!(dump::extract_metadata_name(None), None);
+}
