@@ -174,7 +174,7 @@ fn collect_jump_items(state: &SettingsState, view_filter: &ViewFilter<'_>) -> Ve
     }
     if view_filter.matches_static(
         super::app_shortcuts::APP_SHORTCUTS_META,
-        !state.app_shortcuts.apps.is_empty(),
+        super::app_shortcuts::has_app_shortcuts(state),
     ) {
         jumps.push(JumpItem {
             key: "keybinds-jump-app-shortcuts",

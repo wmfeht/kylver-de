@@ -131,6 +131,100 @@ fn audio_slider_keys(target: AudioTarget) -> Vec<String> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AudioDiff {
+    None,
+    VolumeOrMute,
+    Structural { streams_changed: bool },
+}
+
+fn devices_structurally_equal(
+    a: &[kylver_services::AudioDevice],
+    b: &[kylver_services::AudioDevice],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.id == y.id
+                && x.name == y.name
+                && x.description == y.description
+                && x.is_default == y.is_default
+                && x.active_port == y.active_port
+                && x.profile == y.profile
+                && x.state == y.state
+        })
+}
+
+fn streams_structurally_equal(
+    a: &[kylver_services::AudioStream],
+    b: &[kylver_services::AudioStream],
+) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.id == y.id
+                && x.name == y.name
+                && x.description == y.description
+                && x.app_name == y.app_name
+                && x.app_id == y.app_id
+                && x.media_role == y.media_role
+                && x.sec_pid == y.sec_pid
+                && x.direction == y.direction
+                && x.state == y.state
+        })
+}
+
+fn classify_audio_diff(prev: &PipeWireSnapshot, next: &PipeWireSnapshot) -> AudioDiff {
+    let streams_changed = !streams_structurally_equal(&prev.streams, &next.streams)
+        || prev.routing.stream_meta != next.routing.stream_meta;
+    let structural = prev.available != next.available
+        || prev.nodes != next.nodes
+        || prev.active_playback_apps != next.active_playback_apps
+        || prev.default_sink_id != next.default_sink_id
+        || prev.default_source_id != next.default_source_id
+        || prev.routing != next.routing
+        || !devices_structurally_equal(&prev.sinks, &next.sinks)
+        || !devices_structurally_equal(&prev.sources, &next.sources)
+        || streams_changed;
+    if structural {
+        return AudioDiff::Structural { streams_changed };
+    }
+    let devices_live_changed = prev
+        .sinks
+        .iter()
+        .chain(&prev.sources)
+        .zip(next.sinks.iter().chain(&next.sources))
+        .any(|(x, y)| x.volume != y.volume || x.volume_pct != y.volume_pct || x.muted != y.muted);
+    let streams_live_changed =
+        prev.streams.iter().zip(&next.streams).any(|(x, y)| {
+            x.volume != y.volume || x.volume_pct != y.volume_pct || x.muted != y.muted
+        });
+    if devices_live_changed || streams_live_changed || prev.mic_peak != next.mic_peak {
+        AudioDiff::VolumeOrMute
+    } else {
+        AudioDiff::None
+    }
+}
+
+fn apply_live_audio_fields_in_place(dst: &mut PipeWireSnapshot, src: &PipeWireSnapshot) {
+    for (d, s) in dst
+        .sinks
+        .iter_mut()
+        .chain(&mut dst.sources)
+        .zip(src.sinks.iter().chain(&src.sources))
+    {
+        d.volume = s.volume;
+        d.volume_pct = s.volume_pct;
+        d.muted = s.muted;
+    }
+    for (d, s) in dst.streams.iter_mut().zip(&src.streams) {
+        d.volume = s.volume;
+        d.volume_pct = s.volume_pct;
+        d.muted = s.muted;
+    }
+    if dst.mic_peak != src.mic_peak {
+        dst.mic_peak = src.mic_peak.clone();
+    }
+}
+
 impl SettingsState {
     pub(crate) fn sync_audio_mic_monitor(&mut self) {
         let want_active =
@@ -160,18 +254,76 @@ impl SettingsState {
         self.audio_routing.mic_monitor.stop();
     }
 
+    fn apply_audio_snapshot(&mut self, mut next: PipeWireSnapshot) -> (bool, bool) {
+        let on_audio = self.page == super::SettingsPage::Audio;
+        let diff = classify_audio_diff(&self.audio, &next);
+        match diff {
+            AudioDiff::None => {
+                if on_audio {
+                    self.seed_audio_order_if_empty();
+                }
+                (false, false)
+            }
+            AudioDiff::VolumeOrMute => {
+                apply_live_audio_fields_in_place(&mut self.audio, &next);
+                if on_audio {
+                    self.seed_audio_order_if_empty();
+                }
+                (true, false)
+            }
+            AudioDiff::Structural { streams_changed } => {
+                if on_audio
+                    && self.audio_routing.order.devices_need_reconcile(
+                        &next.sinks,
+                        &next.sources,
+                        &next.routing.device_meta,
+                    )
+                {
+                    self.stabilize_audio_snapshot(&mut next);
+                }
+                if let AudioDiff::None | AudioDiff::VolumeOrMute =
+                    classify_audio_diff(&self.audio, &next)
+                {
+                    apply_live_audio_fields_in_place(&mut self.audio, &next);
+                    if on_audio {
+                        self.seed_audio_order_if_empty();
+                    }
+                    return (true, false);
+                }
+                self.audio = next;
+                if on_audio && (streams_changed || self.audio_routing.order.is_empty_apps()) {
+                    self.sync_audio_app_order();
+                }
+                (true, true)
+            }
+        }
+    }
+
+    fn seed_audio_order_if_empty(&mut self) {
+        if self
+            .audio_routing
+            .order
+            .is_unseeded_for(&self.audio.sinks, &self.audio.sources)
+        {
+            self.audio_routing.order.reconcile_devices(
+                &mut self.audio.sinks,
+                &mut self.audio.sources,
+                &self.audio.routing.device_meta,
+            );
+        }
+        if self.audio_routing.order.is_empty_apps() && !self.audio.streams.is_empty() {
+            self.sync_audio_app_order();
+        }
+    }
+
     pub(crate) fn refresh_audio_snapshot(&mut self) {
         let mut next = self.host.load_audio();
         let _ = self.drain_async_audio_volume_errors();
         self.apply_audio_volume_holds(&mut next, Instant::now());
-        if self.page == super::SettingsPage::Audio {
-            self.stabilize_audio_snapshot(&mut next);
+        let (_, structural) = self.apply_audio_snapshot(next);
+        if structural || !self.audio_routing.pending_moves.is_empty() {
+            self.reconcile_audio_routing();
         }
-        self.audio = next;
-        if self.page == super::SettingsPage::Audio {
-            self.sync_audio_app_order();
-        }
-        self.reconcile_audio_routing();
         self.sync_audio_mic_monitor();
     }
 
@@ -179,19 +331,10 @@ impl SettingsState {
         let mut next = self.host.load_audio();
         let had_error = self.drain_async_audio_volume_errors();
         self.apply_audio_volume_holds(&mut next, Instant::now());
-        if self.page == super::SettingsPage::Audio {
-            self.stabilize_audio_snapshot(&mut next);
-        }
-        let changed = next != self.audio;
-        if changed {
-            self.audio = next;
-            if self.page == super::SettingsPage::Audio {
-                self.sync_audio_app_order();
-            }
-        }
+        let (changed, structural) = self.apply_audio_snapshot(next);
         let pulse_expired = self.audio_routing.prune_expired_pulse(Instant::now());
         let had_pending = !self.audio_routing.pending_moves.is_empty();
-        if changed || had_pending {
+        if structural || had_pending {
             self.reconcile_audio_routing();
         }
         self.sync_audio_mic_monitor();

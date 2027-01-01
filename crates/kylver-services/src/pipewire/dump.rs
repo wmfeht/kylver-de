@@ -532,12 +532,16 @@ impl DumpIndex {
             );
         } else if let Some(direction) = audio.direction {
             let stream_routing = self.build_stream_routing(&audio.props, object_serial, &node.name);
+            let app_id = stream_routing.app_id.clone();
+            let media_role = stream_routing.media_role.clone();
             dump.routing.stream_meta.insert(node.id, stream_routing);
             dump.streams.push(AudioStream {
                 id: node.id,
                 name: node.name,
                 description: node.description,
                 app_name: node.app_name,
+                app_id,
+                media_role,
                 sec_pid: node.sec_pid,
                 direction,
                 volume,

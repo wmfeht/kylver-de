@@ -258,7 +258,7 @@ fn has_visible_entries(state: &SettingsState, view_filter: &ViewFilter<'_>) -> b
         );
     let any_app_shortcuts = view_filter.matches_static(
         app_shortcuts::APP_SHORTCUTS_META,
-        !state.app_shortcuts.apps.is_empty(),
+        app_shortcuts::has_app_shortcuts(state),
     );
     any_section || any_app_shortcuts || any_wf || has_switch_card || show_reset
 }

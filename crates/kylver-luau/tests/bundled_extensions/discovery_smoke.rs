@@ -280,6 +280,222 @@ fn check_audio(
         collect_prefixed_keys(&panel_after_reorder, "stream:"),
         vec!["stream:305", "stream:50"]
     );
+
+    // Volume/mute-only update (including flipped input order) preserves order and updates readout.
+    let volume_only_flipped = json!({
+        "available": true,
+        "default_sink_id": 43,
+        "default_source_id": 88,
+        "sinks": [
+            {
+                "id": 20, "name": "alsa_output.usb", "description": "USB DAC",
+                "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": false, "state": "idle"
+            },
+            {
+                "id": 42, "name": "alsa_output.pci.analog-stereo", "description": "Built-in Speakers",
+                "volume": 0.85, "volume_pct": 85, "muted": true, "is_default": false, "state": "idle"
+            },
+            {
+                "id": 43, "name": "bluez_output.headphones", "description": "Studio Headphones",
+                "volume": 0.61, "volume_pct": 61, "muted": false, "is_default": true, "state": "running"
+            }
+        ],
+        "sources": [
+            {
+                "id": 88, "name": "alsa_input.pci.analog-stereo", "description": "Internal Microphone",
+                "volume": 0.42, "volume_pct": 42, "muted": false, "is_default": true, "state": "idle"
+            }
+        ],
+        "streams": [
+            {
+                "id": 50, "name": "audacity", "description": "Capture",
+                "app_name": "Audacity", "direction": "record",
+                "volume": 0.77, "volume_pct": 77, "muted": false, "state": "running"
+            },
+            {
+                "id": 305, "name": "firefox-audio", "description": "YouTube Music",
+                "app_name": "Firefox", "direction": "playback",
+                "volume": 0.33, "volume_pct": 33, "muted": false, "state": "running"
+            }
+        ]
+    });
+    let vol_touched = mgr.deliver_event("pipewire.changed", volume_only_flipped.clone());
+    assert!(vol_touched.iter().any(|id| id == "kylver.audio"));
+    let echo_touched = mgr.deliver_event("pipewire.changed", volume_only_flipped);
+    assert!(
+        !echo_touched.iter().any(|id| id == "kylver.audio"),
+        "echoed identical pipewire.changed payload must return false"
+    );
+    let panel_after_vol = mgr
+        .render_panel("kylver.audio", panel_ctx)
+        .expect("audio panel after volume-only update");
+    assert_eq!(
+        collect_prefixed_keys(&panel_after_vol, "sink:"),
+        vec!["sink:42", "sink:43", "sink:20"]
+    );
+    assert_eq!(
+        collect_prefixed_keys(&panel_after_vol, "stream:"),
+        vec!["stream:305", "stream:50"]
+    );
+    let vol_texts = texts_in(&panel_after_vol);
+    assert!(
+        vol_texts.contains(&"61%") && vol_texts.contains(&"42%") && vol_texts.contains(&"33%"),
+        "expected updated volume readouts in {vol_texts:?}"
+    );
+
+    // Sources keep stabilized order when a lower-ID mic appears and when snapshots flip.
+    let with_two_sources = json!({
+        "available": true,
+        "default_sink_id": 43,
+        "default_source_id": 88,
+        "sources": [
+            {
+                "id": 15, "name": "alsa_input.usb_mic", "description": "USB Mic",
+                "volume": 0.8, "volume_pct": 80, "muted": false, "is_default": false, "state": "idle"
+            },
+            {
+                "id": 88, "name": "alsa_input.pci.analog-stereo", "description": "Internal Microphone",
+                "volume": 0.42, "volume_pct": 42, "muted": false, "is_default": true, "state": "idle"
+            }
+        ]
+    });
+    let _ = mgr.deliver_event("pipewire.changed", with_two_sources);
+    let panel_sources = mgr
+        .render_panel("kylver.audio", panel_ctx)
+        .expect("audio panel with two sources");
+    assert_eq!(
+        collect_prefixed_keys(&panel_sources, "source:"),
+        vec!["source:88", "source:15"]
+    );
+
+    // Mismatched media_role must not steal an earlier app slot during Pass 3.
+    let role_seed = json!({
+        "available": true,
+        "streams": [
+            {
+                "id": 401, "name": "browser", "description": "Track",
+                "app_name": "Browser", "app_id": "org.example.Browser", "media_role": "music",
+                "direction": "playback", "volume": 0.8, "volume_pct": 80, "muted": false, "state": "running"
+            },
+            {
+                "id": 402, "name": "player", "description": "Album",
+                "app_name": "Player", "app_id": "org.example.Player", "media_role": "music",
+                "direction": "playback", "volume": 0.8, "volume_pct": 80, "muted": false, "state": "running"
+            }
+        ]
+    });
+    let _ = mgr.deliver_event("pipewire.changed", role_seed);
+    let role_recreated = json!({
+        "available": true,
+        "streams": [
+            {
+                "id": 403, "name": "browser", "description": "Voice",
+                "app_name": "Browser", "app_id": "org.example.Browser", "media_role": "communication",
+                "direction": "playback", "volume": 0.8, "volume_pct": 80, "muted": false, "state": "running"
+            },
+            {
+                "id": 402, "name": "player", "description": "Album",
+                "app_name": "Player", "app_id": "org.example.Player", "media_role": "music",
+                "direction": "playback", "volume": 0.8, "volume_pct": 80, "muted": false, "state": "running"
+            }
+        ]
+    });
+    let _ = mgr.deliver_event("pipewire.changed", role_recreated);
+    let panel_roles = mgr
+        .render_panel("kylver.audio", panel_ctx)
+        .expect("audio panel after mismatched media_role");
+    assert_eq!(
+        collect_prefixed_keys(&panel_roles, "stream:"),
+        vec!["stream:402", "stream:403"]
+    );
+
+    // Unnamed device recycling a named device's ID must not steal its slot (#897 L2).
+    let named_sinks = json!({
+        "available": true,
+        "sinks": [
+            {
+                "id": 91, "name": "sink.named", "description": "Named",
+                "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": true, "state": "idle"
+            },
+            {
+                "id": 92, "name": "sink.other", "description": "Other",
+                "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": false, "state": "idle"
+            }
+        ]
+    });
+    let _ = mgr.deliver_event("pipewire.changed", named_sinks);
+    let unnamed_recycled = json!({
+        "available": true,
+        "sinks": [
+            {
+                "id": 92, "name": "sink.other", "description": "Other",
+                "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": false, "state": "idle"
+            },
+            {
+                "id": 91, "name": "", "description": "Unnamed",
+                "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": false, "state": "idle"
+            }
+        ]
+    });
+    let _ = mgr.deliver_event("pipewire.changed", unnamed_recycled);
+    let panel_unnamed = mgr
+        .render_panel("kylver.audio", panel_ctx)
+        .expect("audio panel after unnamed recycled id");
+    assert_eq!(
+        collect_prefixed_keys(&panel_unnamed, "sink:"),
+        vec!["sink:92", "sink:91"]
+    );
+
+    // Past 128 slots, only the oldest unoccupied slots are evicted (#897 L3).
+    let batch_128: Vec<Value> = (1..=128)
+        .map(|i| {
+            json!({
+                "id": 1000 + i, "name": format!("evict.sink.{i}"), "description": format!("Sink {i}"),
+                "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": i == 1, "state": "idle"
+            })
+        })
+        .collect();
+    let _ = mgr.deliver_event(
+        "pipewire.changed",
+        json!({ "available": true, "sinks": batch_128 }),
+    );
+    let _ = mgr.deliver_event(
+        "pipewire.changed",
+        json!({
+            "available": true,
+            "sinks": [{
+                "id": 2000, "name": "evict.sink.new", "description": "New",
+                "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": true, "state": "idle"
+            }]
+        }),
+    );
+    let _ = mgr.deliver_event(
+        "pipewire.changed",
+        json!({
+            "available": true,
+            "sinks": [
+                {
+                    "id": 1001, "name": "evict.sink.1", "description": "Oldest",
+                    "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": false, "state": "idle"
+                },
+                {
+                    "id": 2000, "name": "evict.sink.new", "description": "New",
+                    "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": true, "state": "idle"
+                },
+                {
+                    "id": 1128, "name": "evict.sink.128", "description": "Recent",
+                    "volume": 0.5, "volume_pct": 50, "muted": false, "is_default": false, "state": "idle"
+                }
+            ]
+        }),
+    );
+    let panel_evicted = mgr
+        .render_panel("kylver.audio", panel_ctx)
+        .expect("audio panel after slot eviction");
+    assert_eq!(
+        collect_prefixed_keys(&panel_evicted, "sink:"),
+        vec!["sink:1128", "sink:2000", "sink:1001"]
+    );
 }
 
 fn check_network(

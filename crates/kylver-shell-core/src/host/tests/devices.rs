@@ -134,6 +134,8 @@ fn seed_audio(hub: &ServiceHub) {
             name: "firefox".to_owned(),
             description: "Firefox".to_owned(),
             app_name: Some("Firefox".to_owned()),
+            app_id: None,
+            media_role: None,
             sec_pid: None,
             direction: AudioStreamDirection::Playback,
             volume: 1.0,

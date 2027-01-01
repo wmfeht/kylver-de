@@ -734,9 +734,10 @@ impl SettingsState {
                 self.audio_routing.order.clear();
             }
             if page == SettingsPage::Audio {
-                self.sync_audio_order();
+                self.refresh_audio_snapshot();
+            } else {
+                self.sync_audio_mic_monitor();
             }
-            self.sync_audio_mic_monitor();
         }
     }
 

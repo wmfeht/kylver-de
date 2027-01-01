@@ -685,3 +685,83 @@ fn inspect_default_output_detail_rejects_missing_or_invalid_props() {
     ]"#;
     assert_eq!(dump::inspect_default_output_detail(nan_raw), None);
 }
+
+#[test]
+fn monitor_accumulator_ignores_noop_patches() {
+    let mut acc = monitor::PwDumpAccumulator::default();
+    let initial: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[{"id":42,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"node.name":"sink.a","media.class":"Audio/Sink"},"params":{"Props":[{"mute":false,"channelVolumes":[0.125,0.125]}]}}}]"#,
+    )
+    .expect("initial json");
+    assert!(acc.apply_batch(initial.clone()));
+    assert!(!acc.apply_batch(initial));
+
+    let volume_patch: Vec<serde_json::Value> = serde_json::from_str(
+        r#"[{"id":42,"info":{"params":{"Props":[{"mute":false,"channelVolumes":[1.0,1.0]}]}}}]"#,
+    )
+    .expect("volume patch");
+    assert!(acc.apply_batch(volume_patch.clone()));
+    assert!(!acc.apply_batch(volume_patch));
+}
+
+#[test]
+fn optimistic_volume_writer_skips_post_write_dump_when_monitor_active_unless_write_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dump_log = dir.path().join("dump_count");
+    let dump_script = dir.path().join("pw-dump");
+    std::fs::write(
+        &dump_script,
+        format!(
+            "#!/bin/sh\necho x >> \"{}\"\necho '[]'\n",
+            dump_log.display()
+        ),
+    )
+    .expect("write pw-dump");
+    std::fs::set_permissions(&dump_script, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod pw-dump");
+
+    let ok_wpctl = dir.path().join("wpctl-ok");
+    std::fs::write(&ok_wpctl, "#!/bin/sh\nexit 0\n").expect("write ok wpctl");
+    std::fs::set_permissions(&ok_wpctl, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod ok wpctl");
+
+    let fail_wpctl = dir.path().join("wpctl-fail");
+    std::fs::write(&fail_wpctl, "#!/bin/sh\nexit 1\n").expect("write fail wpctl");
+    std::fs::set_permissions(&fail_wpctl, std::fs::Permissions::from_mode(0o700))
+        .expect("chmod fail wpctl");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    let svc_ok = PipeWireService::offline_with_programs(
+        dump_script.to_string_lossy(),
+        ok_wpctl.to_string_lossy(),
+    );
+    svc_ok.inner.monitor_active.store(true, Ordering::Release);
+    rt.block_on(async {
+        let _ = svc_ok.set_volume_optimistic(rt.handle(), 42, 0.5);
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    });
+    assert!(
+        !dump_log.exists(),
+        "monitor-active successful volume write must not trigger pw-dump refresh"
+    );
+
+    let svc_fail = PipeWireService::offline_with_programs(
+        dump_script.to_string_lossy(),
+        fail_wpctl.to_string_lossy(),
+    );
+    svc_fail.inner.monitor_active.store(true, Ordering::Release);
+    rt.block_on(async {
+        let _ = svc_fail.set_volume_optimistic(rt.handle(), 42, 0.5);
+        tokio::time::sleep(std::time::Duration::from_millis(260)).await;
+    });
+    assert!(
+        dump_log.exists(),
+        "failed volume write must still trigger pw-dump refresh even while monitor is active"
+    );
+}

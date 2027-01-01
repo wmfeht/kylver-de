@@ -109,6 +109,7 @@ impl PipeWireService {
     }
 
     async fn write_pending_volumes(self) {
+        let mut had_write_error = false;
         loop {
             let batch: Vec<(u32, f64)> = {
                 let mut pending = self
@@ -128,15 +129,18 @@ impl PipeWireService {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
-                let _ = self.refresh_after_mutation().await;
+                if !self.is_monitor_active() || had_write_error {
+                    let _ = self.refresh_after_mutation().await;
+                }
                 break;
             }
 
-            self.write_volume_batch(batch).await;
+            had_write_error |= self.write_volume_batch(batch).await;
         }
     }
 
-    async fn write_volume_batch(&self, batch: Vec<(u32, f64)>) {
+    async fn write_volume_batch(&self, batch: Vec<(u32, f64)>) -> bool {
+        let mut had_error = false;
         for (id, vol) in batch {
             let id_str = id.to_string();
             let vol_str = format!("{vol:.4}");
@@ -146,8 +150,10 @@ impl PipeWireService {
             )
             .await
             {
+                had_error = true;
                 tracing::debug!(node_id = id, error = %err, "coalesced wpctl set-volume failed");
             }
         }
+        had_error
     }
 }

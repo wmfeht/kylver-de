@@ -650,7 +650,7 @@ fn assert_bar_shadow_search_hit(rt: &mut Panel) {
         .expect("missing Bar search hit for bar shadow");
     assert_eq!(bar_hit.destination, "Bar \u{00B7} Shadow & Glow");
     assert_eq!(bar_hit.focus_key, "settings-switch-bar-decoration-effects");
-    assert_eq!(bar_hit.current_value, "Overridden by decoration");
+    assert_eq!(bar_hit.current_value, "Overridden by Window styles");
 }
 
 fn assert_floating_shell_inherit_locks_both(rt: &mut Panel) {

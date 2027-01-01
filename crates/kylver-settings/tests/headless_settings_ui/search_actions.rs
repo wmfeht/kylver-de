@@ -499,7 +499,8 @@ fn search_focused_escape_and_back_shortcuts_preserve_focus() {
 
 #[test]
 fn unavailable_hardware_exposes_recovery_guidance_in_search_results() {
-    let (_host, mut rt) = open_page(SettingsPage::Displays);
+    let (host, mut rt) = open_page(SettingsPage::Displays);
+    host.mutate_audio_snapshot(|a| a.available = false);
     let _ = rt.update_state(|s, _| {
         s.displays.backlight.available = false;
         s.displays.ddc_brightness.clear();

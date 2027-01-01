@@ -360,8 +360,12 @@ fn filter_pill_meets_contrast_across_all_bundled_presets() {
             .unwrap_or_else(|| panic!("bundled preset `{name}` must load"));
         let look = kylver_kit::look::KylverLook::from_tokens(&tokens);
         let pill_bg = crate::composite_srgb_over(look.bg_raised, look.bg_base);
+        let clear_hover_bg = crate::composite_srgb_over(look.kit.c.hover, pill_bg);
         let text_ratio = crate::linear_contrast_ratio(look.text_strong, pill_bg);
         let icon_ratio = crate::linear_contrast_ratio(look.text_base, pill_bg);
+        let clear_hover_ratio = crate::linear_contrast_ratio(look.text_base, clear_hover_bg);
+        let border_vs_raised = crate::linear_contrast_ratio(look.text_muted, pill_bg);
+        let border_vs_base = crate::linear_contrast_ratio(look.text_muted, look.bg_base);
         let caret_ratio = crate::linear_contrast_ratio(look.kit.c.border_focus, pill_bg);
         assert!(
             text_ratio >= 4.5,
@@ -370,6 +374,18 @@ fn filter_pill_meets_contrast_across_all_bundled_presets() {
         assert!(
             icon_ratio >= 4.5,
             "preset `{name}` filter pill icon contrast {icon_ratio:.2}:1 < 4.5:1"
+        );
+        assert!(
+            clear_hover_ratio >= 3.0,
+            "preset `{name}` filter pill clear hover icon contrast {clear_hover_ratio:.2}:1 < 3.0:1"
+        );
+        assert!(
+            border_vs_raised >= 3.0,
+            "preset `{name}` filter pill border vs raised contrast {border_vs_raised:.2}:1 < 3.0:1"
+        );
+        assert!(
+            border_vs_base >= 3.0,
+            "preset `{name}` filter pill border vs base contrast {border_vs_base:.2}:1 < 3.0:1"
         );
         assert!(
             caret_ratio >= 3.0,

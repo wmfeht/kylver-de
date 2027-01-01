@@ -231,6 +231,7 @@ impl SettingsState {
         self.save_error = None;
         self.recording_generation = self.recording_generation.wrapping_add(1);
         self.pending_recording_cancel = None;
+        self.recording_app_shortcut = None;
         self.nav.keybind_search.recording = false;
         if self.recording_keybind.as_deref() == Some(id) {
             self.recording_keybind = None;
@@ -247,6 +248,7 @@ impl SettingsState {
         self.recording_generation = self.recording_generation.wrapping_add(1);
         self.pending_recording_cancel = None;
         self.recording_keybind = None;
+        self.recording_app_shortcut = None;
         self.nav.keybind_search.recording = !self.nav.keybind_search.recording;
     }
 
@@ -383,7 +385,7 @@ impl SettingsState {
             }
             RecordedKey::NeedsModifier => {
                 self.set_status_banner(
-                    "Shortcut requires Ctrl, Alt, or Super for printable keys \u{2014} press Escape to cancel"
+                    "Shortcut requires Ctrl, Alt, or Super for this key \u{2014} press Escape to cancel"
                         .to_owned(),
                 );
             }
@@ -421,20 +423,25 @@ impl SettingsState {
         if !next.remove_shortcut(app_id, shortcut_id) {
             return;
         }
-        let active_id = self
+        if !self.persist_app_shortcuts(next, "Removed app shortcut") {
+            return;
+        }
+        let active_ids: Vec<u64> = self
             .active_app_hotkeys
             .iter()
-            .find(|hk| {
+            .filter(|hk| {
                 hk.source == kylver_protocol::ipc::AppHotkeySource::Portal
                     && hk.app_id == app_id
                     && hk.shortcut_id == shortcut_id
             })
-            .map(|hk| hk.id);
-        if let Some(id) = active_id {
-            let _ = self.host.revoke_active_app_hotkey(id);
+            .map(|hk| hk.id)
+            .collect();
+        if !active_ids.is_empty() {
+            for id in active_ids {
+                let _ = self.host.revoke_active_app_hotkey(id);
+            }
             self.active_app_hotkeys = self.host.active_app_hotkeys();
         }
-        self.persist_app_shortcuts(next, "Removed app shortcut");
     }
 
     pub fn revoke_active_app_hotkey(&mut self, id: u64) {
@@ -451,15 +458,21 @@ impl SettingsState {
         }
     }
 
-    fn persist_app_shortcuts(&mut self, next: kylver_tokens::AppShortcutsConfig, ok_message: &str) {
+    fn persist_app_shortcuts(
+        &mut self,
+        next: kylver_tokens::AppShortcutsConfig,
+        ok_message: &str,
+    ) -> bool {
         match self.host.save_app_shortcuts_config(&next) {
             Ok(()) => {
                 self.app_shortcuts = next;
                 self.save_error = None;
                 self.set_status_banner(ok_message.to_owned());
+                true
             }
             Err(err) => {
                 self.save_error = Some(err);
+                false
             }
         }
     }
@@ -596,7 +609,8 @@ fn classify_app_shortcut_event(ev: &KeyEvent) -> RecordedKey {
         return RecordedKey::Ignore;
     };
     let has_cmd = ev.mods.ctrl || ev.mods.alt || ev.mods.logo;
-    if requires_mod && !has_cmd {
+    let needs_cmd = requires_mod || matches!(key_name.as_str(), "Return" | "Tab" | "BackSpace");
+    if needs_cmd && !has_cmd {
         return RecordedKey::NeedsModifier;
     }
     let mut parts: Vec<String> = Vec::with_capacity(5);

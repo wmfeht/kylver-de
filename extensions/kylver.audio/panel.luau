@@ -19,6 +19,8 @@ export type AudioStreamEntry = {
 	name: string,
 	description: string,
 	app_name: string?,
+	app_id: string?,
+	media_role: string?,
 	direction: string,
 	volume: number,
 	volume_pct: number,
@@ -36,6 +38,7 @@ export type StreamOrderSlot = {
 	app_key: string,
 	direction: string,
 	label_key: string,
+	media_role: string?,
 }
 
 export type AudioState = {
@@ -74,16 +77,27 @@ local function trim(value: string?): string
 end
 
 local function prune_slots<T>(slots: { T }, taken: { boolean }): { T }
-	if #slots <= MAX_ORDER_SLOTS then
+	local excess = #slots - MAX_ORDER_SLOTS
+	if excess <= 0 then
 		return slots
 	end
 	local kept: { T } = {}
 	for idx, slot in ipairs(slots) do
-		if taken[idx] then
+		if not taken[idx] and excess > 0 then
+			excess -= 1
+		else
 			table.insert(kept, slot)
 		end
 	end
 	return kept
+end
+
+local function all_indices(count: number): { number }
+	local indices: { number } = {}
+	for idx = 1, count do
+		table.insert(indices, idx)
+	end
+	return indices
 end
 
 local function sorted_unmatched_indices<T>(items: { T }, assigned: { [number]: number }, get_id: (T) -> number): { number }
@@ -99,11 +113,32 @@ local function sorted_unmatched_indices<T>(items: { T }, assigned: { [number]: n
 	return unmatched
 end
 
-local function reorder_by_slot<T>(items: { T }, assigned: { [number]: number }): { T }
-	local indices: { number } = {}
-	for idx = 1, #items do
-		table.insert(indices, idx)
+local function claim_pass<T, S>(
+	items: { T },
+	slots: { S },
+	taken: { boolean },
+	assigned: { [number]: number },
+	indices: { number },
+	matches: (S, T, number) -> boolean,
+	on_claim: (S, T, number) -> ()
+)
+	for _, idx in ipairs(indices) do
+		if assigned[idx] == nil then
+			local item = items[idx]
+			for s_idx, slot in ipairs(slots) do
+				if not taken[s_idx] and matches(slot, item, idx) then
+					on_claim(slot, item, idx)
+					taken[s_idx] = true
+					assigned[idx] = s_idx
+					break
+				end
+			end
+		end
 	end
+end
+
+local function reorder_by_slot<T>(items: { T }, assigned: { [number]: number }): { T }
+	local indices = all_indices(#items)
 	table.sort(indices, function(a: number, b: number): boolean
 		return (assigned[a] or 0) < (assigned[b] or 0)
 	end)
@@ -122,6 +157,20 @@ local function stream_id(st: AudioStreamEntry): number
 	return st.id
 end
 
+local function stream_app_key(st: AudioStreamEntry): string
+	local app_id_raw = trim(st.app_id)
+	if app_id_raw ~= "" then
+		return string.lower(app_id_raw)
+	end
+	local app_raw = trim(st.app_name)
+	return string.lower(if app_raw ~= "" then app_raw else trim(st.name))
+end
+
+local function stream_media_role(st: AudioStreamEntry): string?
+	local role_raw = trim(st.media_role)
+	return if role_raw ~= "" then string.lower(role_raw) else nil
+end
+
 function Panel.stabilize_devices(
 	prev_slots: { DeviceOrderSlot },
 	devices: { AudioDeviceEntry }
@@ -132,39 +181,40 @@ function Panel.stabilize_devices(
 	end
 	local taken: { boolean } = {}
 	local assigned: { [number]: number } = {}
-
-	for d_idx, dev in ipairs(devices) do
-		local name = trim(dev.name)
-		for s_idx, slot in ipairs(slots) do
-			if not taken[s_idx] and slot.id == dev.id and (slot.name == name or slot.name == "" or name == "") then
-				if slot.name == "" and name ~= "" then
-					slot.name = name
-				end
-				taken[s_idx] = true
-				assigned[d_idx] = s_idx
-				break
-			end
-		end
+	local names: { string } = {}
+	for idx, dev in ipairs(devices) do
+		names[idx] = trim(dev.name)
 	end
+
+	claim_pass(
+		devices,
+		slots,
+		taken,
+		assigned,
+		all_indices(#devices),
+		function(slot: DeviceOrderSlot, dev: AudioDeviceEntry, d_idx: number): boolean
+			return slot.id == dev.id and slot.name == names[d_idx]
+		end,
+		function(_slot: DeviceOrderSlot, _dev: AudioDeviceEntry, _d_idx: number) end
+	)
+
+	claim_pass(
+		devices,
+		slots,
+		taken,
+		assigned,
+		sorted_unmatched_indices(devices, assigned, device_id),
+		function(slot: DeviceOrderSlot, _dev: AudioDeviceEntry, d_idx: number): boolean
+			return names[d_idx] ~= "" and slot.name == names[d_idx]
+		end,
+		function(slot: DeviceOrderSlot, dev: AudioDeviceEntry, _d_idx: number)
+			slot.id = dev.id
+		end
+	)
 
 	for _, d_idx in ipairs(sorted_unmatched_indices(devices, assigned, device_id)) do
 		local dev = devices[d_idx]
-		local name = trim(dev.name)
-		if name ~= "" then
-			for s_idx, slot in ipairs(slots) do
-				if not taken[s_idx] and slot.name == name then
-					slot.id = dev.id
-					taken[s_idx] = true
-					assigned[d_idx] = s_idx
-					break
-				end
-			end
-		end
-	end
-
-	for _, d_idx in ipairs(sorted_unmatched_indices(devices, assigned, device_id)) do
-		local dev = devices[d_idx]
-		table.insert(slots, { id = dev.id, name = trim(dev.name) })
+		table.insert(slots, { id = dev.id, name = names[d_idx] })
 		local s_idx = #slots
 		taken[s_idx] = true
 		assigned[d_idx] = s_idx
@@ -184,66 +234,73 @@ function Panel.stabilize_streams(
 			app_key = slot.app_key,
 			direction = slot.direction,
 			label_key = slot.label_key,
+			media_role = slot.media_role,
 		})
 	end
 	local app_keys: { string } = {}
 	local label_keys: { string } = {}
+	local roles: { [number]: string? } = {}
 	for idx, st in ipairs(streams) do
-		local app_raw = trim(st.app_name)
-		app_keys[idx] = string.lower(if app_raw ~= "" then app_raw else trim(st.name))
+		app_keys[idx] = stream_app_key(st)
 		label_keys[idx] = string.lower(trim(st.description))
+		roles[idx] = stream_media_role(st)
 	end
 
 	local taken: { boolean } = {}
 	local assigned: { [number]: number } = {}
 
-	for idx, st in ipairs(streams) do
-		local app_key = app_keys[idx]
-		for s_idx, slot in ipairs(slots) do
-			if not taken[s_idx] and slot.id == st.id and slot.app_key == app_key and slot.direction == st.direction then
-				slot.label_key = label_keys[idx]
-				taken[s_idx] = true
-				assigned[idx] = s_idx
-				break
-			end
+	claim_pass(
+		streams,
+		slots,
+		taken,
+		assigned,
+		all_indices(#streams),
+		function(slot: StreamOrderSlot, st: AudioStreamEntry, idx: number): boolean
+			return slot.id == st.id and slot.app_key == app_keys[idx] and slot.direction == st.direction
+		end,
+		function(slot: StreamOrderSlot, _st: AudioStreamEntry, idx: number)
+			slot.label_key = label_keys[idx]
+			slot.media_role = roles[idx]
 		end
-	end
+	)
 
-	for _, idx in ipairs(sorted_unmatched_indices(streams, assigned, stream_id)) do
-		local st = streams[idx]
-		local app_key = app_keys[idx]
-		if app_key ~= "" then
-			for s_idx, slot in ipairs(slots) do
-				if
-					not taken[s_idx]
-					and slot.app_key == app_key
-					and slot.direction == st.direction
-					and slot.label_key == label_keys[idx]
-				then
-					slot.id = st.id
-					taken[s_idx] = true
-					assigned[idx] = s_idx
-					break
-				end
-			end
+	local unmatched = sorted_unmatched_indices(streams, assigned, stream_id)
+	claim_pass(
+		streams,
+		slots,
+		taken,
+		assigned,
+		unmatched,
+		function(slot: StreamOrderSlot, st: AudioStreamEntry, idx: number): boolean
+			return app_keys[idx] ~= ""
+				and label_keys[idx] ~= ""
+				and slot.app_key == app_keys[idx]
+				and slot.direction == st.direction
+				and slot.label_key == label_keys[idx]
+		end,
+		function(slot: StreamOrderSlot, st: AudioStreamEntry, idx: number)
+			slot.id = st.id
+			slot.media_role = roles[idx]
 		end
-	end
+	)
 
-	for _, idx in ipairs(sorted_unmatched_indices(streams, assigned, stream_id)) do
-		local st = streams[idx]
-		local app_key = app_keys[idx]
-		if app_key ~= "" then
-			for s_idx, slot in ipairs(slots) do
-				if not taken[s_idx] and slot.app_key == app_key and slot.direction == st.direction then
-					slot.id = st.id
-					slot.label_key = label_keys[idx]
-					taken[s_idx] = true
-					assigned[idx] = s_idx
-					break
-				end
-			end
+	claim_pass(
+		streams,
+		slots,
+		taken,
+		assigned,
+		unmatched,
+		function(slot: StreamOrderSlot, st: AudioStreamEntry, idx: number): boolean
+			return app_keys[idx] ~= ""
+				and slot.app_key == app_keys[idx]
+				and slot.direction == st.direction
+				and slot.media_role == roles[idx]
+		end,
+		function(slot: StreamOrderSlot, st: AudioStreamEntry, idx: number)
+			slot.id = st.id
+			slot.label_key = label_keys[idx]
 		end
-	end
+	)
 
 	for _, idx in ipairs(sorted_unmatched_indices(streams, assigned, stream_id)) do
 		local st = streams[idx]
@@ -252,6 +309,7 @@ function Panel.stabilize_streams(
 			app_key = app_keys[idx],
 			direction = st.direction,
 			label_key = label_keys[idx],
+			media_role = roles[idx],
 		})
 		local s_idx = #slots
 		taken[s_idx] = true

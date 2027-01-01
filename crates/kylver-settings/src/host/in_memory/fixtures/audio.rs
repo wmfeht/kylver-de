@@ -457,6 +457,8 @@ fn make_stream(spec: &StreamSpec<'_>) -> AudioStream {
         name: spec.name.to_owned(),
         description: spec.description.to_owned(),
         app_name: Some(spec.app_name.to_owned()),
+        app_id: None,
+        media_role: None,
         sec_pid: None,
         direction: spec.direction,
         volume: f64::from(spec.percent) / 100.0,

@@ -76,8 +76,9 @@ pub(super) struct RememberStatus {
     pub toggle_request: Option<RememberRouteRequest>,
 }
 
-#[must_use]
-pub(super) fn build_app_entries(snapshot: &PipeWireSnapshot) -> Vec<AppRoutingEntry<'_>> {
+fn build_sorted_entries_with_keys(
+    snapshot: &PipeWireSnapshot,
+) -> Vec<(AppRoutingEntry<'_>, AppOrderKey)> {
     let by_app = group_streams_by_app(snapshot);
     let mut entries = Vec::new();
     let mut paired_playback_ids = BTreeSet::new();
@@ -99,16 +100,37 @@ pub(super) fn build_app_entries(snapshot: &PipeWireSnapshot) -> Vec<AppRoutingEn
             entries.push(single_entry(stream));
         }
     }
-    entries.sort_by_cached_key(|entry| {
-        let key = entry_order_key(snapshot, entry);
+    let mut keyed: Vec<(AppRoutingEntry<'_>, AppOrderKey)> = entries
+        .into_iter()
+        .map(|entry| {
+            let key = entry_order_key(snapshot, &entry);
+            (entry, key)
+        })
+        .collect();
+    keyed.sort_by(|(_, a), (_, b)| {
         (
-            key.app_name_lower,
-            key.app_key,
-            key.purpose_key,
-            key.primary_stream_id,
+            a.app_name_lower.as_str(),
+            a.app_key.as_str(),
+            a.purpose_key.as_str(),
+            a.primary_stream_id,
         )
+            .cmp(&(
+                b.app_name_lower.as_str(),
+                b.app_key.as_str(),
+                b.purpose_key.as_str(),
+                b.primary_stream_id,
+            ))
     });
-    entries
+    keyed
+}
+
+#[cfg(test)]
+#[must_use]
+pub(super) fn build_app_entries(snapshot: &PipeWireSnapshot) -> Vec<AppRoutingEntry<'_>> {
+    build_sorted_entries_with_keys(snapshot)
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect()
 }
 
 #[must_use]
@@ -116,27 +138,28 @@ pub(super) fn build_ordered_app_entries<'a>(
     snapshot: &'a PipeWireSnapshot,
     order: &AudioStableOrder,
 ) -> Vec<AppRoutingEntry<'a>> {
-    let mut entries = build_app_entries(snapshot);
+    let keyed = build_sorted_entries_with_keys(snapshot);
     if order.is_empty_apps() {
-        return entries;
+        return keyed.into_iter().map(|(entry, _)| entry).collect();
     }
-    let keys: Vec<AppOrderKey> = entries
-        .iter()
-        .map(|entry| entry_order_key(snapshot, entry))
-        .collect();
+    let mut entries: Vec<Option<AppRoutingEntry<'a>>> = Vec::with_capacity(keyed.len());
+    let mut keys: Vec<AppOrderKey> = Vec::with_capacity(keyed.len());
+    for (entry, key) in keyed {
+        entries.push(Some(entry));
+        keys.push(key);
+    }
     let indices = order.order_app_indices(&keys);
-    let mut slots: Vec<Option<AppRoutingEntry<'a>>> = entries.drain(..).map(Some).collect();
     indices
         .into_iter()
-        .filter_map(|idx| slots[idx].take())
+        .filter_map(|idx| entries[idx].take())
         .collect()
 }
 
 #[must_use]
 pub(crate) fn app_order_keys(snapshot: &PipeWireSnapshot) -> Vec<AppOrderKey> {
-    build_app_entries(snapshot)
-        .iter()
-        .map(|entry| entry_order_key(snapshot, entry))
+    build_sorted_entries_with_keys(snapshot)
+        .into_iter()
+        .map(|(_, key)| key)
         .collect()
 }
 

@@ -70,6 +70,23 @@ impl AudioStableOrder {
         self.apps.is_empty()
     }
 
+    #[must_use]
+    pub fn is_unseeded_for(&self, sinks: &[AudioDevice], sources: &[AudioDevice]) -> bool {
+        (!sinks.is_empty() && self.sinks.is_empty())
+            || (!sources.is_empty() && self.sources.is_empty())
+    }
+
+    #[must_use]
+    pub fn devices_need_reconcile(
+        &self,
+        sinks: &[AudioDevice],
+        sources: &[AudioDevice],
+        device_meta: &BTreeMap<u32, AudioDeviceIdentity>,
+    ) -> bool {
+        !devices_match_slots(&self.sinks, sinks, device_meta)
+            || !devices_match_slots(&self.sources, sources, device_meta)
+    }
+
     pub fn reconcile_devices(
         &mut self,
         sinks: &mut Vec<AudioDevice>,
@@ -106,6 +123,28 @@ impl AudioStableOrder {
         ordered.sort_by_key(|&(rank, _)| rank);
         ordered.into_iter().map(|(_, cand_idx)| cand_idx).collect()
     }
+}
+
+fn devices_match_slots(
+    slots: &[DeviceOrderSlot],
+    devices: &[AudioDevice],
+    device_meta: &BTreeMap<u32, AudioDeviceIdentity>,
+) -> bool {
+    if slots.len() > MAX_RETAINED_DEVICE_SLOTS {
+        return false;
+    }
+    let mut slot_pos = 0;
+    for dev in devices {
+        let key = resolve_device_key(dev, device_meta);
+        let Some(rel) = slots[slot_pos..]
+            .iter()
+            .position(|slot| slot.id == dev.id && slot.device_key == key)
+        else {
+            return false;
+        };
+        slot_pos += rel + 1;
+    }
+    true
 }
 
 fn resolve_device_key(
@@ -172,14 +211,9 @@ fn claim_exact_device_ids(
     for (dev_idx, dev) in devices.iter().enumerate() {
         let dev_key = keys[dev_idx].as_str();
         let found = slots.iter().enumerate().find(|(s_idx, slot)| {
-            !slot_taken[*s_idx]
-                && slot.id == dev.id
-                && (slot.device_key == dev_key || slot.device_key.is_empty() || dev_key.is_empty())
+            !slot_taken[*s_idx] && slot.id == dev.id && slot.device_key == dev_key
         });
         if let Some((s_idx, _)) = found {
-            if slots[s_idx].device_key.is_empty() && !dev_key.is_empty() {
-                slots[s_idx].device_key = dev_key.to_owned();
-            }
             slot_taken[s_idx] = true;
             assigned[dev_idx] = Some(s_idx);
         }
@@ -483,5 +517,58 @@ mod tests {
             .map(|i| unpaired[i].primary_stream_id)
             .collect();
         assert_eq!(ordered, vec![61, 62, 72]);
+    }
+
+    #[test]
+    fn empty_device_key_never_steals_named_device_slot_on_recycled_id() {
+        let mut order = AudioStableOrder::default();
+        let mut sinks = vec![dev(41, "sink.named", true), dev(42, "sink.other", false)];
+        let mut sources = Vec::new();
+        order.reconcile_devices(
+            &mut sinks,
+            &mut sources,
+            &meta(&[(41, "sink.named"), (42, "sink.other")]),
+        );
+
+        let mut unnamed_recycled = vec![dev(42, "sink.other", false), dev(41, "", false)];
+        order.reconcile_devices(
+            &mut unnamed_recycled,
+            &mut sources,
+            &meta(&[(42, "sink.other")]),
+        );
+        assert_eq!(ids_of(&unnamed_recycled), vec![42, 41]);
+    }
+
+    #[test]
+    fn devices_need_reconcile_skips_volume_only_updates_and_flags_structural_changes() {
+        let mut order = AudioStableOrder::default();
+        let mut sinks = vec![dev(41, "sink.a", true), dev(42, "sink.b", false)];
+        let mut sources = vec![dev(51, "src.a", true)];
+        let dm = meta(&[
+            (41, "sink.a"),
+            (42, "sink.b"),
+            (51, "src.a"),
+            (30, "sink.c"),
+        ]);
+        assert!(order.devices_need_reconcile(&sinks, &sources, &dm));
+
+        order.reconcile_devices(&mut sinks, &mut sources, &dm);
+        assert!(!order.devices_need_reconcile(&sinks, &sources, &dm));
+
+        let mut vol_changed = sinks.clone();
+        vol_changed[0].volume = 0.42;
+        vol_changed[0].volume_pct = 42;
+        vol_changed[0].muted = true;
+        assert!(!order.devices_need_reconcile(&vol_changed, &sources, &dm));
+
+        let flipped = vec![sinks[1].clone(), sinks[0].clone()];
+        assert!(order.devices_need_reconcile(&flipped, &sources, &dm));
+
+        let mut with_new = sinks.clone();
+        with_new.push(dev(30, "sink.c", false));
+        assert!(order.devices_need_reconcile(&with_new, &sources, &dm));
+
+        let renamed_dm = meta(&[(41, "sink.replaced"), (42, "sink.b"), (51, "src.a")]);
+        assert!(order.devices_need_reconcile(&sinks, &sources, &renamed_dm));
     }
 }

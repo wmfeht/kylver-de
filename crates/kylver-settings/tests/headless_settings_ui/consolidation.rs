@@ -217,7 +217,9 @@ fn bar_owns_bar_effects_reports_floating_inheritance_and_suppresses_transparent_
     );
     let glow_texts = el_texts_inside(&rt, "settings-row-bar-glow");
     assert!(
-        glow_texts.iter().any(|t| t == "Overridden by decoration"),
+        glow_texts
+            .iter()
+            .any(|t| t == "Overridden by Window styles"),
         "unexpected Appearance bar glow summary texts: {glow_texts:?}"
     );
 
@@ -288,7 +290,7 @@ fn bar_effect_override_precedence_matches_linked_summary_when_parent_effect_is_o
             .iter()
             .find(|h| h.id == id)
             .unwrap_or_else(|| panic!("missing `{id}` search hit"));
-        assert_eq!(hit.current_value, "Overridden by decoration");
+        assert_eq!(hit.current_value, "Overridden by Window styles");
     }
 }
 
