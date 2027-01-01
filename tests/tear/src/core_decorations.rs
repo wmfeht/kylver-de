@@ -4,8 +4,10 @@ mod choices;
 mod extreme;
 mod fingerprint;
 mod packs;
+mod review_probes;
 mod sanitized;
 
+use review_probes::{RadiusKind, RootOverrideSpec, TabStyleKind};
 use sanitized::verify_spec_sanitized;
 use std::collections::BTreeSet;
 use std::fs;
@@ -74,6 +76,12 @@ pub enum DecoAction {
         height: i32,
     },
     RescanAndReload,
+    ProbeRootOverride(RootOverrideSpec),
+    ProbeCompactAndActiveBg {
+        style: TabStyleKind,
+        compact_thickness: u32,
+    },
+    ProbeTokensAndRetiredPacks(RadiusKind),
 }
 
 pub struct DecoApp {
@@ -295,6 +303,19 @@ impl Host for DecoHost {
                     let spec = app.registry.resolve(&WindowDecorationContext::default());
                     app.err = verify_spec_sanitized(&spec).err();
                 }
+            }
+            DecoAction::ProbeRootOverride(spec) => {
+                app.err = review_probes::probe_root_override(app, &spec).err();
+            }
+            DecoAction::ProbeCompactAndActiveBg {
+                style,
+                compact_thickness,
+            } => {
+                app.err =
+                    review_probes::probe_compact_and_active_bg(style, compact_thickness).err();
+            }
+            DecoAction::ProbeTokensAndRetiredPacks(kind) => {
+                app.err = review_probes::probe_tokens_and_retired_packs(app, kind).err();
             }
         }
         Ok(())

@@ -3,7 +3,8 @@
 use kylver_compositor::monitors::MonitorConfigStore;
 use kylver_compositor::ssd_input::{
     SsdCursorIcon, SsdHoverState, SsdPointerOutcome, build_ssd_window_spec_with_policy,
-    hit_test_windows_ssd_with_policy, route_ssd_button_press_with_policy,
+    hit_test_windows_ssd_with_policy, hit_test_windows_ssd_with_policy_and_hover,
+    route_ssd_button_press_with_policy_and_hover,
 };
 use kylver_compositor::state::KylverState;
 use kylver_core::{
@@ -18,7 +19,12 @@ use serde::{Deserialize, Serialize};
 use smithay::reexports::wayland_server::Display;
 use tear_host::{Choice, Failure, Host, HostCtx, Hosts, Test, TestInfo, World};
 
+use tempfile::TempDir;
+
+mod chrome_probes;
 mod window_checks;
+
+use chrome_probes::{DecoPackKind, HoverProbeMode};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SsdAction {
@@ -49,6 +55,14 @@ pub enum SsdAction {
     },
     ClearHover,
     SetPolicy(PolicyKind),
+    SwitchPack(DecoPackKind),
+    ProbeHoverTabClose {
+        tab_idx: usize,
+        hover_mode: HoverProbeMode,
+        left_button: bool,
+    },
+    ProbeBorderlessCompactResize,
+    ProbeTallTitlebarFastPath,
     StepAnimations,
 }
 
@@ -122,6 +136,7 @@ use crate::local_box::LocalBox;
 
 pub struct SsdApp {
     pub _display: Display<KylverState>,
+    pub _deco_tmp: TempDir,
     pub state: KylverState,
     pub hover: SsdHoverState,
     pub policy: SsdNegotiationPolicy,
@@ -181,8 +196,12 @@ impl SsdHost {
         )
         .map_err(|e| Failure::assert("state-new", format!("KylverState::new failed: {e}")))?;
         state.monitor_store = MonitorConfigStore::in_memory();
+        let (deco_tmp, registry) =
+            chrome_probes::init_registry().map_err(|(name, msg)| Failure::assert(name, msg))?;
+        state.decoration_registry = registry;
         Ok(SsdApp {
             _display: display,
+            _deco_tmp: deco_tmp,
             state,
             hover: SsdHoverState::new(),
             policy: SsdNegotiationPolicy::default(),
@@ -228,6 +247,23 @@ impl SsdHost {
             }
             SsdAction::SetPolicy(p) => {
                 app.policy = p.to_policy();
+            }
+            SsdAction::SwitchPack(kind) => chrome_probes::switch_pack(app, kind),
+            SsdAction::ProbeHoverTabClose {
+                tab_idx,
+                hover_mode,
+                left_button,
+            } => {
+                chrome_probes::probe_hover_tab_close(app, tab_idx, hover_mode, left_button);
+                return Self::check_windows(app);
+            }
+            SsdAction::ProbeBorderlessCompactResize => {
+                chrome_probes::probe_borderless_compact_resize(app);
+                return Self::check_windows(app);
+            }
+            SsdAction::ProbeTallTitlebarFastPath => {
+                chrome_probes::probe_tall_titlebar_fast_path(app);
+                return Self::check_windows(app);
             }
             SsdAction::StepAnimations => {
                 let _ = app.state.reconciler.reconcile(&app.state.core, 1.0 / 60.0);
@@ -346,11 +382,18 @@ impl SsdHost {
             return Ok(());
         };
         let tokens = app.state.theme_store.snapshot().tokens.clone();
-        let metrics = SsdMetrics::from_tokens(&tokens);
+        let metrics = SsdMetrics::from_tokens_and_chrome(&tokens, &spec.chrome).without_border();
         let (px, py) = Self::zone_point(&spec, &metrics, click.zone_target);
-        let hit = hit_test_windows_ssd_with_policy(&app.state, px, py, app.policy);
-        let outcome =
-            route_ssd_button_press_with_policy(&app.state, px, py, click.left_button, app.policy);
+        let hover = app.hover.hovered();
+        let hit = hit_test_windows_ssd_with_policy_and_hover(&app.state, px, py, app.policy, hover);
+        let outcome = route_ssd_button_press_with_policy_and_hover(
+            &app.state,
+            px,
+            py,
+            click.left_button,
+            app.policy,
+            hover,
+        );
         Self::check_route(app, hit, &outcome, &click)
     }
 
@@ -631,6 +674,32 @@ impl Test for SsdInputTest {
         out.push(Choice::exact(SsdAction::SetPolicy(PolicyKind::PreferSsd)));
         out.push(Choice::exact(SsdAction::SetPolicy(PolicyKind::ForceSsd)));
         out.push(Choice::exact(SsdAction::SetPolicy(PolicyKind::PreferCsd)));
+        out.push(Choice::exact(SsdAction::SwitchPack(DecoPackKind::Default)));
+        out.push(Choice::exact(SsdAction::SwitchPack(DecoPackKind::Compact)).weight(2));
+        out.push(Choice::exact(SsdAction::SwitchPack(DecoPackKind::TallBar)).weight(2));
+        for hover_mode in [
+            HoverProbeMode::None,
+            HoverProbeMode::SameTabSelect,
+            HoverProbeMode::SameTabClose,
+            HoverProbeMode::OtherTabSelect,
+            HoverProbeMode::OtherWindowTabSelect,
+        ] {
+            out.push(
+                Choice::exact(SsdAction::ProbeHoverTabClose {
+                    tab_idx: 0,
+                    hover_mode,
+                    left_button: true,
+                })
+                .weight(2),
+            );
+            out.push(Choice::exact(SsdAction::ProbeHoverTabClose {
+                tab_idx: 1,
+                hover_mode,
+                left_button: false,
+            }));
+        }
+        out.push(Choice::exact(SsdAction::ProbeBorderlessCompactResize).weight(3));
+        out.push(Choice::exact(SsdAction::ProbeTallTitlebarFastPath).weight(3));
         out.push(Choice::exact(SsdAction::StepAnimations));
         out
     }

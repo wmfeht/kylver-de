@@ -269,3 +269,91 @@ pub(super) fn overview() -> [Choice<SsdAction>; 4] {
         }),
     ]
 }
+
+pub(super) fn chrome_reviews() -> Vec<Choice<SsdAction>> {
+    let mut out = Vec::new();
+    for (left_side, width, include_close, close_outermost, with_icon) in [
+        (false, 36.0, true, false, false),
+        (true, 36.0, true, false, false),
+        (true, 36.0, true, false, true),
+        (false, 36.0, true, true, false),
+        (false, 36.0, false, false, false),
+        (true, 64.0, true, false, false),
+        (false, 200.0, true, false, false),
+    ] {
+        out.push(
+            Choice::exact(SsdAction::CheckNarrowButtons {
+                left_side,
+                width,
+                include_close,
+                close_outermost,
+                with_icon,
+            })
+            .weight(2),
+        );
+    }
+    for (padding_x, draw_border, aligned_center, collapsed_buttons) in [
+        (14.0, false, false, false),
+        (14.0, true, false, false),
+        (0.0, false, false, false),
+        (24.0, false, true, false),
+        (14.0, false, false, true),
+        (14.0, true, false, true),
+    ] {
+        out.push(
+            Choice::exact(SsdAction::CheckLeftEmptyTitlebar {
+                padding_x,
+                draw_border,
+                aligned_center,
+                collapsed_buttons,
+            })
+            .weight(2),
+        );
+    }
+    for (button_side_left, padding_x, include_icon, floating) in [
+        (false, 6.0, false, true),
+        (false, 4.0, true, true),
+        (true, 6.0, true, true),
+        (false, 6.0, false, false),
+    ] {
+        out.push(
+            Choice::exact(SsdAction::CheckBorderlessCompactButtons {
+                button_side_left,
+                padding_x,
+                include_icon,
+                floating,
+            })
+            .weight(2),
+        );
+    }
+    for (titlebar_height, tab_style, compact_thickness, indicator_height) in [
+        (30.0, 2, 0, 2.0),
+        (41.0, 2, 5, 2.0),
+        (56.0, 2, 99, 2.0),
+        (64.0, 0, 5, 3.5),
+        (56.0, 1, 5, 10.0),
+    ] {
+        out.push(
+            Choice::exact(SsdAction::CheckActiveChromeSpec {
+                titlebar_height,
+                tab_style,
+                compact_thickness,
+                indicator_height,
+            })
+            .weight(2),
+        );
+    }
+    for style in 0..4 {
+        for explicit_bg in [false, true] {
+            out.push(
+                Choice::exact(SsdAction::CheckTabActiveBackground {
+                    style,
+                    explicit_bg,
+                    active_first: style % 2 == 0,
+                })
+                .weight(2),
+            );
+        }
+    }
+    out
+}

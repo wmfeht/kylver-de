@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 mod choices;
+mod chrome_review;
 mod decoration;
 mod hit_test;
 mod indicator;
@@ -8,7 +9,7 @@ mod overview;
 
 use decoration::check_compiled_decoration;
 use kylver_core::{WindowDecorationContext, WindowId};
-use kylver_ssd::SsdEngine;
+use kylver_ssd::{SsdEngine, SsdSceneBuilder};
 use kylver_tokens::{SemanticTokens, kylver_light};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -83,10 +84,41 @@ pub enum SsdAction {
         workspace: u32,
         max_width: u32,
     },
+    CheckNarrowButtons {
+        left_side: bool,
+        width: f32,
+        include_close: bool,
+        close_outermost: bool,
+        with_icon: bool,
+    },
+    CheckLeftEmptyTitlebar {
+        padding_x: f32,
+        draw_border: bool,
+        aligned_center: bool,
+        collapsed_buttons: bool,
+    },
+    CheckBorderlessCompactButtons {
+        button_side_left: bool,
+        padding_x: f32,
+        include_icon: bool,
+        floating: bool,
+    },
+    CheckActiveChromeSpec {
+        titlebar_height: f32,
+        tab_style: u8,
+        compact_thickness: u32,
+        indicator_height: f32,
+    },
+    CheckTabActiveBackground {
+        style: u8,
+        explicit_bg: bool,
+        active_first: bool,
+    },
 }
 
 pub struct SsdApp {
     pub engine: SsdEngine,
+    pub builder: SsdSceneBuilder,
     pub tokens: SemanticTokens,
     pub theme_rev: u64,
     pub last_revision: u64,
@@ -180,6 +212,57 @@ impl SsdApp {
             SsdAction::CheckTabIndicator { .. } => self.check_indicator(action),
             SsdAction::CheckHitTest { .. } => self.check_hit_test(action),
             SsdAction::CheckOverviewHud { .. } => self.check_overview(action),
+            SsdAction::CheckNarrowButtons {
+                left_side,
+                width,
+                include_close,
+                close_outermost,
+                with_icon,
+            } => self.check_narrow_buttons(
+                left_side,
+                width,
+                include_close,
+                close_outermost,
+                with_icon,
+            ),
+            SsdAction::CheckLeftEmptyTitlebar {
+                padding_x,
+                draw_border,
+                aligned_center,
+                collapsed_buttons,
+            } => self.check_left_empty_titlebar(
+                padding_x,
+                draw_border,
+                aligned_center,
+                collapsed_buttons,
+            ),
+            SsdAction::CheckBorderlessCompactButtons {
+                button_side_left,
+                padding_x,
+                include_icon,
+                floating,
+            } => self.check_borderless_compact_buttons(
+                button_side_left,
+                padding_x,
+                include_icon,
+                floating,
+            ),
+            SsdAction::CheckActiveChromeSpec {
+                titlebar_height,
+                tab_style,
+                compact_thickness,
+                indicator_height,
+            } => self.check_active_chrome_spec(
+                titlebar_height,
+                tab_style,
+                compact_thickness,
+                indicator_height,
+            ),
+            SsdAction::CheckTabActiveBackground {
+                style,
+                explicit_bg,
+                active_first,
+            } => self.check_tab_active_background(style, explicit_bg, active_first),
         }
     }
 }
@@ -198,6 +281,7 @@ impl Host for SsdHost {
             let engine = SsdEngine::new(&tokens, 1);
             Ok(SsdApp {
                 engine,
+                builder: SsdSceneBuilder::new(),
                 tokens,
                 theme_rev: 1,
                 last_revision: 0,
@@ -282,6 +366,7 @@ impl Test for SsdStateTest {
         choices.extend(choices::tab_indicators());
         choices.extend(choices::hit_tests());
         choices.extend(choices::overview());
+        choices.extend(choices::chrome_reviews());
         choices
     }
 
