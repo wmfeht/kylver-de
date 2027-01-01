@@ -15,13 +15,14 @@ use kylver_portal::{
     PORTAL_SCREENCAST_INTERFACE,
     portal_wayland::VirtualInputCommand,
     remote_desktop::{
-        AVAILABLE_DEVICE_TYPES, DEVICE_TYPE_KEYBOARD, DEVICE_TYPE_POINTER, KeysymMapper,
-        NormalizedInputEvent, REMOTE_DESKTOP_VERSION, RemoteDesktopBackend, RemoteInputTranslator,
+        AVAILABLE_DEVICE_TYPES, DEVICE_TYPE_KEYBOARD, DEVICE_TYPE_POINTER, DEVICE_TYPE_TOUCHSCREEN,
+        KeysymMapper, NormalizedInputEvent, REMOTE_DESKTOP_VERSION, RemoteDesktopBackend,
+        RemoteInputTranslator, StreamRegion,
     },
     request::{PORTAL_RESPONSE_OTHER, PORTAL_RESPONSE_SUCCESS},
     restore_tokens::{
-        PERSIST_MODE_PERSISTENT, PersistMode, RestoreTargetKind, RestoreTokenRecord,
-        RestoreTokenStore,
+        MAX_STORE_FILE_BYTES, PERSIST_MODE_PERSISTENT, PersistMode, RestoreTargetKind,
+        RestoreTargetSpec, RestoreTokenRecord, RestoreTokenStore,
     },
     screencast::match_restore_record_to_catalog,
     wayland_capture::{CaptureCatalog, CursorMode, OutputCatalogEntry},
@@ -310,6 +311,32 @@ pub fn probe_security_context_gating(
         "zwp_virtual_keyboard_manager_v1",
         vk_global.0,
         vk_global.1,
+    )?;
+    let (bridge_name, bridge_ver) =
+        crate::wayland_util::find_portal_bridge_global(&mut server.display, &mut server.state)?;
+    if bridge_ver < 4 {
+        return Err((
+            "missing-bridge-v4".to_owned(),
+            format!(
+                "trusted_portal missing kylver_portal_bridge_manager_v1 >= v4: got v{bridge_ver}"
+            ),
+        ));
+    }
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        &mut server.display,
+        &mut server.state,
+        kylver_compositor::state::ClientState::default(),
+        "unsandboxed-non-portal",
+        bridge_name,
+        bridge_ver,
+    )?;
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        &mut server.display,
+        &mut server.state,
+        kylver_compositor::state::ClientState::trusted_shell(),
+        "trusted-shell-non-portal",
+        bridge_name,
+        bridge_ver,
     )?;
     drop(host);
     let _ = server.pump_once();
@@ -798,4 +825,362 @@ pub fn probe_dbus_wire_and_wrong_caller(
             .map_err(|e| ("wire-owner-close".to_owned(), e.to_string()))?;
         Ok(())
     })
+}
+
+pub fn probe_translate_and_bounds_hardening() -> Result<(), (String, String)> {
+    let mapper = KeysymMapper::default_us();
+    let streams = vec![
+        StreamRegion {
+            node_id: 10,
+            x: -1920,
+            y: -100,
+            width: 1920,
+            height: 1080,
+            mapping_id: "left".to_owned(),
+        },
+        StreamRegion {
+            node_id: 20,
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+            mapping_id: "primary".to_owned(),
+        },
+    ];
+    let mut tr = RemoteInputTranslator::new(
+        DEVICE_TYPE_POINTER | DEVICE_TYPE_KEYBOARD | DEVICE_TYPE_TOUCHSCREEN,
+        streams,
+        (3200, 1080),
+        mapper,
+    );
+
+    // Negative region origin shifts coords to non-negative desktop space (#912 M2).
+    let neg_cmds = tr.translate(NormalizedInputEvent::PointerMotionAbsolute {
+        time_ms: 1,
+        stream_id: 10,
+        x: 100.0,
+        y: 50.0,
+    });
+    if !neg_cmds.iter().any(|cmd| {
+        matches!(
+            cmd,
+            VirtualInputCommand::PointerMotionAbsolute { x: 100, y: 50, .. }
+        )
+    }) {
+        return Err((
+            "neg-origin-shift".to_owned(),
+            format!("negative origin stream did not map cleanly: {neg_cmds:?}"),
+        ));
+    }
+
+    // Unknown nonzero stream_id must be rejected instead of falling back to global coords (#912 M2).
+    let bad_ptr = tr.translate(NormalizedInputEvent::PointerMotionAbsolute {
+        time_ms: 2,
+        stream_id: 9999,
+        x: 10.0,
+        y: 10.0,
+    });
+    let bad_touch = tr.translate(NormalizedInputEvent::TouchDown {
+        time_ms: 3,
+        stream_id: 9999,
+        slot: 1,
+        x: 10.0,
+        y: 10.0,
+    });
+    if !bad_ptr.is_empty() || !bad_touch.is_empty() {
+        return Err((
+            "unknown-stream-accepted".to_owned(),
+            format!("unknown stream_id produced commands: ptr={bad_ptr:?} touch={bad_touch:?}"),
+        ));
+    }
+
+    // Touch vs pointer left button separation in both release orders (#912 M1).
+    let btn_down = tr.translate(NormalizedInputEvent::PointerButton {
+        time_ms: 4,
+        button: 0x110,
+        pressed: true,
+    });
+    let t_down = tr.translate(NormalizedInputEvent::TouchDown {
+        time_ms: 5,
+        stream_id: 20,
+        slot: 1,
+        x: 50.0,
+        y: 50.0,
+    });
+    let btn_up = tr.translate(NormalizedInputEvent::PointerButton {
+        time_ms: 6,
+        button: 0x110,
+        pressed: false,
+    });
+    let t_up = tr.translate(NormalizedInputEvent::TouchUp {
+        time_ms: 7,
+        slot: 1,
+    });
+    let count_left = |cmds: &[VirtualInputCommand], want_pressed: bool| {
+        cmds.iter()
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    VirtualInputCommand::PointerButton {
+                        button: 0x110,
+                        pressed,
+                        ..
+                    } if *pressed == want_pressed
+                )
+            })
+            .count()
+    };
+    if count_left(&btn_down, true) != 1
+        || count_left(&t_down, true) != 0
+        || count_left(&btn_up, false) != 0
+        || count_left(&t_up, false) != 1
+    {
+        return Err((
+            "touch-ptr-left-order1".to_owned(),
+            format!(
+                "wrong BTN_LEFT refcounting: btn_down={btn_down:?} t_down={t_down:?} btn_up={btn_up:?} t_up={t_up:?}"
+            ),
+        ));
+    }
+    let t_down2 = tr.translate(NormalizedInputEvent::TouchDown {
+        time_ms: 8,
+        stream_id: 20,
+        slot: 2,
+        x: 50.0,
+        y: 50.0,
+    });
+    let btn_down2 = tr.translate(NormalizedInputEvent::PointerButton {
+        time_ms: 9,
+        button: 0x110,
+        pressed: true,
+    });
+    let t_up2 = tr.translate(NormalizedInputEvent::TouchUp {
+        time_ms: 10,
+        slot: 2,
+    });
+    let btn_up2 = tr.translate(NormalizedInputEvent::PointerButton {
+        time_ms: 11,
+        button: 0x110,
+        pressed: false,
+    });
+    if count_left(&t_down2, true) != 1
+        || count_left(&btn_down2, true) != 0
+        || count_left(&t_up2, false) != 0
+        || count_left(&btn_up2, false) != 1
+    {
+        return Err((
+            "touch-ptr-left-order2".to_owned(),
+            format!(
+                "wrong reverse BTN_LEFT refcounting: t_down2={t_down2:?} btn_down2={btn_down2:?} t_up2={t_up2:?} btn_up2={btn_up2:?}"
+            ),
+        ));
+    }
+
+    // Releasing shifted keysym via raw evdev keycode must clear auto_shifted_keysyms and release Shift (#912 M1).
+    let sym_down = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 12,
+        keysym: 0x0041,
+        pressed: true,
+    });
+    let raw_up = tr.translate(NormalizedInputEvent::KeyboardKeycode {
+        time_ms: 13,
+        evdev_keycode: 30,
+        pressed: false,
+    });
+    let saw_shift_down = sym_down.iter().any(|cmd| {
+        matches!(
+            cmd,
+            VirtualInputCommand::KeyboardKey {
+                evdev_keycode: EV_LEFTSHIFT,
+                pressed: true,
+                ..
+            }
+        )
+    });
+    let saw_shift_up = raw_up.iter().any(|cmd| {
+        matches!(
+            cmd,
+            VirtualInputCommand::KeyboardKey {
+                evdev_keycode: EV_LEFTSHIFT,
+                pressed: false,
+                ..
+            }
+        )
+    });
+    if !saw_shift_down || !saw_shift_up {
+        return Err((
+            "auto-shift-raw-release".to_owned(),
+            format!(
+                "raw keycode release did not clear auto-shift: down={sym_down:?} up={raw_up:?}"
+            ),
+        ));
+    }
+
+    // XK_Shift_L / XK_Shift_R explicit shift keysyms must not leak LEFTSHIFT when released.
+    let _ = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 14,
+        keysym: 0xffe1,
+        pressed: true,
+    });
+    let _ = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 15,
+        keysym: 0x0041,
+        pressed: true,
+    });
+    let ls_up = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 16,
+        keysym: 0xffe1,
+        pressed: false,
+    });
+    let a_up = tr.translate(NormalizedInputEvent::KeyboardKeysym {
+        time_ms: 17,
+        keysym: 0x0041,
+        pressed: false,
+    });
+    if ls_up.iter().any(|cmd| {
+        matches!(
+            cmd,
+            VirtualInputCommand::KeyboardKey {
+                evdev_keycode: EV_LEFTSHIFT,
+                pressed: false,
+                ..
+            }
+        )
+    }) || !a_up.iter().any(|cmd| {
+        matches!(
+            cmd,
+            VirtualInputCommand::KeyboardKey {
+                evdev_keycode: EV_LEFTSHIFT,
+                pressed: false,
+                ..
+            }
+        )
+    }) {
+        return Err((
+            "explicit-shift-l-keysym".to_owned(),
+            format!("XK_Shift_L interaction broke: ls_up={ls_up:?} a_up={a_up:?}"),
+        ));
+    }
+
+    // Write-side MAX_STORE_FILE_BYTES eviction keeps serialized file bounded (#912 M5).
+    let dir = TempDir::new().map_err(|e| ("evict-tmp".to_owned(), e.to_string()))?;
+    let store_path = dir.path().join("tokens.json");
+    let now = 1_700_000_000_000_u64;
+    let mut store = RestoreTokenStore::load_from_path(store_path.clone(), now);
+    let long_conn = "b".repeat(40_000);
+    for idx in 0..16_u64 {
+        let sc_rec = RestoreTokenRecord::from_targets(
+            &[RestoreTargetSpec {
+                target_kind: RestoreTargetKind::Monitor,
+                connector_name: Some(format!("{long_conn}-{idx}")),
+                target_app_id: None,
+                window_title_hint: None,
+            }],
+            1,
+            PersistMode::Persistent,
+            now + idx,
+        )
+        .expect("monitor record");
+        let _ = store
+            .issue(&format!("org.tear.Evict{idx}"), sc_rec, now + idx)
+            .map_err(|e| ("evict-issue-sc".to_owned(), e.to_string()))?;
+    }
+    let raw = std::fs::read_to_string(&store_path)
+        .map_err(|e| ("evict-read".to_owned(), e.to_string()))?;
+    if raw.len() as u64 > MAX_STORE_FILE_BYTES {
+        return Err((
+            "store-over-max-bytes".to_owned(),
+            format!(
+                "restore token store size {} exceeded MAX_STORE_FILE_BYTES ({MAX_STORE_FILE_BYTES})",
+                raw.len()
+            ),
+        ));
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| ("evict-json".to_owned(), e.to_string()))?;
+    let entry_count = parsed["entries"].as_array().map_or(0, Vec::len);
+    if entry_count == 0 || entry_count >= 16 {
+        return Err((
+            "store-eviction-missing".to_owned(),
+            format!("expected eviction to yield 1..16 entries, got {entry_count}"),
+        ));
+    }
+    Ok(())
+}
+
+pub fn probe_virtual_input_and_restore_hardening() -> Result<(), (String, String)> {
+    let dir = TempDir::new().map_err(|e| ("vi-tmp".to_owned(), e.to_string()))?;
+    let sock = dir.path().join("vi.sock");
+    let mut server =
+        CompositorServer::start(sock, "tear-rd-vi").map_err(|e| ("vi-srv".to_owned(), e))?;
+    let mut surface =
+        SurfacePeer::connect_and_focus(&mut server).map_err(|e| ("vi-surf".to_owned(), e))?;
+
+    // Release op past MAX_PENDING_POINTER_OPS (256) must not be dropped (#912 L3).
+    surface.clear();
+    let vp = DirectVpPeer::connect(&mut server, false).map_err(|e| ("vi-vp".to_owned(), e))?;
+    vp.vp.button(1, 0x110, wl_pointer::ButtonState::Pressed);
+    for idx in 0..260_u32 {
+        vp.vp.motion(2 + idx, 1.0, 0.0);
+    }
+    vp.vp.button(300, 0x110, wl_pointer::ButtonState::Released);
+    vp.vp.frame();
+    vp.flush_out();
+    for _ in 0..8 {
+        let _ = server.pump_once();
+        surface.read_in();
+    }
+    let saw_press = surface.data.button_events.contains(&(0x110, true));
+    let saw_release = surface.data.button_events.contains(&(0x110, false));
+    if !saw_press || !saw_release {
+        return Err((
+            "vp-release-dropped-past-256".to_owned(),
+            format!(
+                "expected BTN_LEFT press & release past 256 pending ops, got {:?}",
+                surface.data.button_events
+            ),
+        ));
+    }
+
+    // abort_virtual_input_for_lock via session pause releases held virtual pointer & key (#912 M4).
+    surface.clear();
+    vp.vp.button(400, 0x111, wl_pointer::ButtonState::Pressed);
+    vp.vp.frame();
+    vp.flush_out();
+    let vk =
+        super::clients::DirectVkPeer::connect(&mut server).map_err(|e| ("vi-vk".to_owned(), e))?;
+    vk.vk.key(401, 30, 1);
+    vk.flush_out();
+    for _ in 0..6 {
+        let _ = server.pump_once();
+        surface.read_in();
+    }
+    surface.clear();
+    server.state.reset_input_state_for_session_pause();
+    for _ in 0..6 {
+        let _ = server.pump_once();
+        surface.read_in();
+    }
+    if !surface.data.button_events.contains(&(0x111, false)) {
+        return Err((
+            "pause-virtual-btn-stuck".to_owned(),
+            format!(
+                "reset_input_state_for_session_pause did not release BTN_RIGHT: {:?}",
+                surface.data.button_events
+            ),
+        ));
+    }
+    if !surface.data.key_events.contains(&(30, false)) {
+        return Err((
+            "pause-virtual-key-stuck".to_owned(),
+            format!(
+                "reset_input_state_for_session_pause did not release key 30: {:?}",
+                surface.data.key_events
+            ),
+        ));
+    }
+    drop(vk);
+    drop(vp);
+    surface.teardown(&mut server);
+    Ok(())
 }

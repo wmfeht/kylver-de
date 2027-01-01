@@ -75,6 +75,7 @@ pub enum InputCaptureAction {
     ProbeWrongCallerAndEisSender,
     ProbeSecurityContextSandbox,
     ProbeCustomChordAndIme,
+    ProbeHardeningAndLimits,
 }
 
 fn c(action: InputCaptureAction, weight: u32) -> Choice<InputCaptureAction> {
@@ -192,5 +193,6 @@ pub fn build_choices() -> Vec<Choice<InputCaptureAction>> {
         c(InputCaptureAction::ProbeWrongCallerAndEisSender, 12),
         c(InputCaptureAction::ProbeSecurityContextSandbox, 10),
         c(InputCaptureAction::ProbeCustomChordAndIme, 12),
+        c(InputCaptureAction::ProbeHardeningAndLimits, 12),
     ]
 }

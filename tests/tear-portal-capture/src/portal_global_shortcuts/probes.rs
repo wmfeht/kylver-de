@@ -5,17 +5,29 @@ use std::{
         fd::AsFd,
         unix::net::{UnixListener, UnixStream},
     },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use kylver_compositor::{
     hotkeys::{BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_TASK},
+    portal_bridge::MAX_PORTAL_HOTKEY_SESSIONS,
     security_context::SecurityContextHost,
+    state::ClientState,
 };
-use kylver_protocol::wayland::client::xx_hotkey_v1::{DenyReason as XxDenyReason, Modifier};
+use kylver_protocol::wayland::client::{
+    kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
+    kylver_portal_hotkey_session_v1::{
+        self, DenyReason as PortalDenyReason, KylverPortalHotkeySessionV1,
+    },
+    xx_hotkey_v1::{DenyReason as XxDenyReason, Modifier},
+};
 use smithay::input::keyboard::xkb;
 use tempfile::TempDir;
-use wayland_client::{Connection, EventQueue, backend::protocol::ProtocolError};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, QueueHandle, WEnum, backend::protocol::ProtocolError,
+    delegate_noop, protocol::wl_registry,
+};
 
 use super::clients::{CompositorServer, RegistryOnlyData, XxPeer};
 
@@ -57,17 +69,42 @@ pub fn probe_security_context_gating(
     if host
         .data
         .globals
-        .get("kylver_portal_bridge_manager_v1")
-        .is_none_or(|&v| v < 3)
+        .contains_key("kylver_portal_bridge_manager_v1")
     {
         return Err((
-            "missing-bridge-v3".to_owned(),
+            "non-portal-saw-bridge".to_owned(),
             format!(
-                "host missing kylver_portal_bridge_manager_v1 >= v3: {:?}",
+                "ordinary XxPeer must not see kylver_portal_bridge_manager_v1: {:?}",
                 host.data.globals
             ),
         ));
     }
+    let (global_name, global_version) =
+        crate::wayland_util::find_portal_bridge_global(&mut server.display, &mut server.state)?;
+    if global_version < 3 {
+        return Err((
+            "missing-bridge-v3".to_owned(),
+            format!(
+                "trusted_portal missing kylver_portal_bridge_manager_v1 >= v3: got v{global_version}"
+            ),
+        ));
+    }
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        &mut server.display,
+        &mut server.state,
+        ClientState::default(),
+        "unsandboxed-non-portal",
+        global_name,
+        global_version,
+    )?;
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        &mut server.display,
+        &mut server.state,
+        ClientState::trusted_shell(),
+        "trusted-shell-non-portal",
+        global_name,
+        global_version,
+    )?;
     let sec_mgr = host.data.sec_ctx_mgr.clone().ok_or_else(|| {
         (
             "missing-sec-ctx".to_owned(),
@@ -271,4 +308,183 @@ pub fn probe_trigger_policy_matrix(server: &mut CompositorServer) -> Result<(), 
             format!("expected invalid_app_id (code 1), got {other:?}"),
         )),
     }
+}
+
+#[derive(Default)]
+struct PortalCapClient {
+    mgr: Option<KylverPortalBridgeManagerV1>,
+    bind_failures: Arc<Mutex<Vec<(String, u32)>>>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for PortalCapClient {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+            && interface == "kylver_portal_bridge_manager_v1"
+            && state.mgr.is_none()
+        {
+            state.mgr = Some(registry.bind(name, version.min(3), qh, ()));
+        }
+    }
+}
+
+impl Dispatch<KylverPortalHotkeySessionV1, ()> for PortalCapClient {
+    fn event(
+        state: &mut Self,
+        _proxy: &KylverPortalHotkeySessionV1,
+        event: kylver_portal_hotkey_session_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let kylver_portal_hotkey_session_v1::Event::BindFailed {
+            shortcut_id,
+            reason,
+            ..
+        } = event
+        {
+            let raw = match reason {
+                WEnum::Value(val) => val as u32,
+                WEnum::Unknown(raw) => raw,
+            };
+            state
+                .bind_failures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((shortcut_id, raw));
+        }
+    }
+}
+
+delegate_noop!(PortalCapClient: ignore KylverPortalBridgeManagerV1);
+
+pub fn probe_bridge_limits_and_cleanup(
+    server: &mut CompositorServer,
+) -> Result<(), (String, String)> {
+    let base_sessions = server.state.portal_bridge.hotkey_session_count();
+    let conn =
+        crate::wayland_util::connect_pair(&mut server.display, ClientState::trusted_portal())
+            .map_err(|e| ("cap-connect".to_owned(), e))?;
+    let mut queue = conn.new_event_queue::<PortalCapClient>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut cli = PortalCapClient::default();
+    crate::wayland_util::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut server.display, &mut server.state),
+    )
+    .map_err(|e| ("cap-reg-pump".to_owned(), e))?;
+    let mgr = cli.mgr.clone().ok_or_else(|| {
+        (
+            "cap-no-mgr".to_owned(),
+            "trusted_portal missing bridge mgr".to_owned(),
+        )
+    })?;
+    let remaining = MAX_PORTAL_HOTKEY_SESSIONS.saturating_sub(base_sessions);
+    let mut handles = Vec::with_capacity(remaining);
+    for idx in 0..remaining {
+        handles.push(mgr.create_hotkey_session(format!("org.tear.Cap{idx}"), &qh, ()));
+    }
+    let overflow = mgr.create_hotkey_session("org.tear.Overflow".to_owned(), &qh, ());
+    overflow.bind_shortcut(
+        "overflow_sc".to_owned(),
+        "Overflow".to_owned(),
+        "F24".to_owned(),
+    );
+    crate::wayland_util::pump_queue(
+        &conn,
+        &mut queue,
+        &mut cli,
+        (&mut server.display, &mut server.state),
+    )
+    .map_err(|e| ("cap-fill-pump".to_owned(), e))?;
+    if let Some(err) = conn.protocol_error() {
+        return Err((
+            "cap-fatal-error".to_owned(),
+            format!("hotkey session limit must be non-fatal, got protocol error: {err:?}"),
+        ));
+    }
+    let failures = cli
+        .bind_failures
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if !failures
+        .iter()
+        .any(|(id, code)| id == "overflow_sc" && *code == PortalDenyReason::LimitExceeded as u32)
+    {
+        return Err((
+            "cap-missing-limit-exceeded".to_owned(),
+            format!("expected bind_failed LimitExceeded for overflow session, got {failures:?}"),
+        ));
+    }
+    drop(overflow);
+    drop(handles);
+    drop(mgr);
+    drop(cli);
+    drop(queue);
+    drop(conn);
+    for _ in 0..8 {
+        let _ = server.pump_once();
+        if server.state.portal_bridge.hotkey_session_count() == base_sessions {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if server.state.portal_bridge.hotkey_session_count() != base_sessions {
+        return Err((
+            "cap-session-leak".to_owned(),
+            format!(
+                "hotkey sessions leaked: got {} want {base_sessions}",
+                server.state.portal_bridge.hotkey_session_count()
+            ),
+        ));
+    }
+
+    // Dead xx_hotkey_v1 record pruning: disconnect owner, then allocate a new handle and rebind.
+    let mut p1 =
+        XxPeer::connect(server, "org.tear.Prune1").map_err(|e| ("prune-p1".to_owned(), e))?;
+    let m1 = p1.data.xx_mgr.clone().expect("xx_mgr");
+    let hk1 = m1.create_hotkey(&p1.qh, 1);
+    hk1.set_key_trigger(
+        xkb::keysyms::KEY_F23,
+        Modifier::Ctrl as u32 | Modifier::Alt as u32,
+    );
+    pump_peer(server, &mut p1).map_err(|e| ("prune-p1-pump".to_owned(), e))?;
+    drop(hk1);
+    drop(p1);
+    let mut p2 =
+        XxPeer::connect(server, "org.tear.Prune2").map_err(|e| ("prune-p2".to_owned(), e))?;
+    let m2 = p2.data.xx_mgr.clone().expect("xx_mgr");
+    let hk2 = m2.create_hotkey(&p2.qh, 2);
+    hk2.set_key_trigger(
+        xkb::keysyms::KEY_F23,
+        Modifier::Ctrl as u32 | Modifier::Alt as u32,
+    );
+    pump_peer(server, &mut p2).map_err(|e| ("prune-p2-pump".to_owned(), e))?;
+    let ev2 = p2.drain_slot(2);
+    if !ev2.revoked.is_empty() {
+        return Err((
+            "prune-stale-record".to_owned(),
+            format!(
+                "rebind after dead xx_hotkey_v1 was denied: {:?}",
+                ev2.revoked
+            ),
+        ));
+    }
+    hk2.destroy();
+    pump_peer(server, &mut p2).map_err(|e| ("prune-cleanup".to_owned(), e))?;
+    Ok(())
 }

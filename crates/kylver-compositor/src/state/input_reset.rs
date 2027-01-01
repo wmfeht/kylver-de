@@ -377,6 +377,11 @@ impl KylverState {
         self.xkb_runtime = xkb_runtime;
 
         let _ = self.portal_bridge.input_capture.abort_all_for_lock(time_ms);
+        let hotkey_actions = self.hotkeys.cancel_active_presses(time_ms);
+        if !hotkey_actions.is_empty() {
+            self.dispatch_hotkey_actions(hotkey_actions);
+        }
+        crate::virtual_pointer::abort_virtual_input_for_lock(self);
         self.suppressed_pointer_buttons.clear();
         self.cancel_active_touches();
         self.cancel_active_gestures(serial, time_ms);

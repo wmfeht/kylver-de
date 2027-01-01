@@ -164,7 +164,7 @@ impl CompositorServer {
                 Ok((stream, _)) => {
                     self.display
                         .handle()
-                        .insert_client(stream, Arc::new(ClientState::default()))
+                        .insert_client(stream, Arc::new(ClientState::trusted_portal()))
                         .map_err(|e| format!("insert_client failed: {e}"))?;
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -861,6 +861,19 @@ impl EisSenderClient {
             ei::keyboard::KeyState::Released
         };
         kbd.key(key, st);
+        dev.device().frame(self.serial, time_us);
+        let _ = self.ctx.flush();
+        true
+    }
+
+    pub fn send_scroll_discrete(&self, dx: i32, dy: i32, time_us: u64) -> bool {
+        let Some(dev) = self.pointer.as_ref() else {
+            return false;
+        };
+        let Some(scroll) = dev.interface::<ei::Scroll>() else {
+            return false;
+        };
+        scroll.scroll_discrete(dx, dy);
         dev.device().frame(self.serial, time_us);
         let _ = self.ctx.flush();
         true

@@ -31,7 +31,7 @@ use crate::{
         PortalCaptureZone, PortalInputCaptureEvent, PortalPointerBarrier,
         PortalSessionMonitorEvent, PortalWaylandClient,
     },
-    remote_desktop::{AVAILABLE_DEVICE_TYPES, KeysymMapper},
+    remote_desktop::{DEVICE_TYPE_KEYBOARD, DEVICE_TYPE_POINTER, KeysymMapper},
     request::{
         PORTAL_RESPONSE_CANCELLED, PORTAL_RESPONSE_OTHER, PORTAL_RESPONSE_SUCCESS,
         PortalCallContext, RequestCancelToken, RequestRegistry, SessionRegistry,
@@ -47,11 +47,13 @@ use dbus_interface::InputCaptureDbusInterface;
 use eis_sender::{EisSenderConfig, EisSenderMessage, spawn_eis_sender};
 
 pub const INPUT_CAPTURE_VERSION: u32 = 1;
-pub const SUPPORTED_CAPABILITIES: u32 = AVAILABLE_DEVICE_TYPES;
+pub const SUPPORTED_CAPABILITIES: u32 = DEVICE_TYPE_KEYBOARD | DEVICE_TYPE_POINTER;
+pub const MAX_INPUT_CAPTURE_SESSIONS: usize = 16;
 const MAX_RESTORE_TOKEN_LEN: usize = 256;
 const INPUT_CAPTURE_MONITOR_ID_BASE: u64 = 2_000_000;
 const INITIAL_ZONES_TIMEOUT: Duration = Duration::from_secs(2);
 const BARRIER_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+const EIS_TEARDOWN_GRACE_TIMEOUT: Duration = Duration::from_millis(300);
 
 struct ActiveInputCaptureSession {
     owner_app_id: String,
@@ -94,12 +96,13 @@ impl InputCaptureBackend {
         connection: Connection,
         requests: RequestRegistry,
         sessions_registry: SessionRegistry,
+        restore_store: Arc<Mutex<RestoreTokenStore>>,
         wayland: Arc<PortalWaylandClient>,
     ) -> Self {
-        Self::with_components(
+        Self::with_shared_store(
             requests,
             sessions_registry,
-            RestoreTokenStore::load_default(),
+            restore_store,
             Arc::new(DbusPickerClient::new(connection)),
             wayland,
         )
@@ -113,11 +116,28 @@ impl InputCaptureBackend {
         picker: Arc<dyn PortalPickerTransport>,
         wayland: Arc<PortalWaylandClient>,
     ) -> Self {
+        Self::with_shared_store(
+            requests,
+            sessions_registry,
+            Arc::new(Mutex::new(restore_store)),
+            picker,
+            wayland,
+        )
+    }
+
+    #[must_use]
+    pub fn with_shared_store(
+        requests: RequestRegistry,
+        sessions_registry: SessionRegistry,
+        restore_store: Arc<Mutex<RestoreTokenStore>>,
+        picker: Arc<dyn PortalPickerTransport>,
+        wayland: Arc<PortalWaylandClient>,
+    ) -> Self {
         Self {
             requests,
             sessions_registry,
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            restore_store: Arc::new(Mutex::new(restore_store)),
+            restore_store,
             picker,
             wayland,
             keysym_mapper: KeysymMapper::default_us(),
@@ -136,6 +156,17 @@ impl InputCaptureBackend {
         Ok(())
     }
 
+    pub async fn unregister(&self, connection: &Connection) {
+        let _ = connection
+            .object_server()
+            .remove::<InputCaptureDbusInterface, _>(PORTAL_OBJECT_PATH)
+            .await;
+    }
+
+    pub fn clear_connection(&self) {
+        self.picker.clear_connection();
+    }
+
     fn next_monitor_id(&self) -> u64 {
         self.next_monitor_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -147,16 +178,26 @@ impl InputCaptureBackend {
     ) -> Option<(u32, String)> {
         let token = opts.restore_token.as_deref()?;
         let now = current_unix_ms();
-        let rec = self
-            .restore_store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .redeem(app_id, token, now)?;
-        let saved_caps = rec.input_capture_capabilities?;
-        if (opts.capabilities & !saved_caps) != 0 {
-            return None;
-        }
-        Some((saved_caps & opts.capabilities, token.to_owned()))
+        let consume_on_match = opts.persist_mode == PersistMode::DoNotPersist;
+        let granted = {
+            let mut store = self
+                .restore_store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let validate = |rec: &RestoreTokenRecord| {
+                let saved_caps = rec.input_capture_capabilities?;
+                if (opts.capabilities & !saved_caps) != 0 {
+                    return None;
+                }
+                Some(saved_caps & opts.capabilities)
+            };
+            if consume_on_match {
+                store.redeem_and_consume_if(app_id, token, now, validate)?
+            } else {
+                store.redeem_if(app_id, token, now, validate)?
+            }
+        };
+        Some((granted, token.to_owned()))
     }
 
     fn issue_restore_token(
@@ -263,13 +304,14 @@ impl InputCaptureBackend {
             }
         };
         let session_key = validated_session.to_string();
-        if self
-            .sessions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&session_key)
         {
-            return (PORTAL_RESPONSE_OTHER, HashMap::new());
+            let guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.contains_key(&session_key) || guard.len() >= MAX_INPUT_CAPTURE_SESSIONS {
+                return (PORTAL_RESPONSE_OTHER, HashMap::new());
+            }
         }
 
         let req_guard = match ctx.connection {
@@ -336,7 +378,7 @@ impl InputCaptureBackend {
                 .sessions
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.contains_key(&session_key) {
+            if guard.contains_key(&session_key) || guard.len() >= MAX_INPUT_CAPTURE_SESSIONS {
                 stop_session(session, &self.wayland);
                 return (PORTAL_RESPONSE_OTHER, HashMap::new());
             }
@@ -755,7 +797,7 @@ impl InputCaptureBackend {
             cancel.cancel();
         }
         if let Some(task) = prev_task {
-            task.abort();
+            stop_eis_task_gracefully(task);
         }
         let task = spawn_eis_sender(eis_cfg);
         let mut guard = self
@@ -876,12 +918,28 @@ fn parse_barriers(
     Ok(out)
 }
 
+fn stop_eis_task_gracefully(mut task: JoinHandle<()>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            if timeout(EIS_TEARDOWN_GRACE_TIMEOUT, &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+        });
+    } else {
+        task.abort();
+    }
+}
+
 fn stop_session(mut session: ActiveInputCaptureSession, wayland: &PortalWaylandClient) {
+    drop(session.eis_tx.take());
     if let Some(cancel) = session.eis_cancel.take() {
         cancel.cancel();
     }
     if let Some(task) = session.eis_task.take() {
-        task.abort();
+        stop_eis_task_gracefully(task);
     }
     if let Some(task) = session.monitor_task.take() {
         task.abort();

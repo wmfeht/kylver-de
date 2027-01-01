@@ -398,54 +398,41 @@ impl KylverState {
             .or_else(|| snap.tokens.wallpaper.clone())
     }
 
-    pub(crate) fn set_validated_wallpaper_target(
+    pub(crate) fn finish_portal_wallpaper_snapshot(
+        &mut self,
+        snap: Arc<ThemeSnapshot>,
+    ) -> Arc<ThemeSnapshot> {
+        self.portal_bridge.set_lockscreen_wallpaper_override(None);
+        self.drain_theme_watcher();
+        self.finish_wallpaper_change(snap)
+    }
+
+    pub(crate) fn apply_in_memory_portal_wallpaper(
         &mut self,
         canon_path: String,
         target: crate::portal_bridge::PortalWallpaperTarget,
-    ) -> Result<Arc<ThemeSnapshot>, String> {
+    ) {
         use crate::portal_bridge::PortalWallpaperTarget;
 
-        let current_snap = self.theme_store.snapshot();
-        let active_preset = current_snap.active_preset.clone();
-        let snap = if self.theme_store.wallpaper_state_path().is_some() {
-            let clear_theme_toml = matches!(
-                target,
-                PortalWallpaperTarget::Background | PortalWallpaperTarget::Both
-            );
-            self.theme_store
-                .persist_user_wallpaper_update(&active_preset, clear_theme_toml, |entry| {
-                    apply_portal_wallpaper_target(entry, target, &canon_path);
+        let snap = match target {
+            PortalWallpaperTarget::Background => self.theme_store.apply_override(&ThemeOverride {
+                wallpaper: Some(canon_path),
+                ..ThemeOverride::default()
+            }),
+            PortalWallpaperTarget::Lockscreen => {
+                self.portal_bridge
+                    .set_lockscreen_wallpaper_override(Some(canon_path));
+                self.theme_store.snapshot()
+            }
+            PortalWallpaperTarget::Both => {
+                self.portal_bridge.set_lockscreen_wallpaper_override(None);
+                self.theme_store.apply_override(&ThemeOverride {
+                    wallpaper: Some(canon_path),
+                    ..ThemeOverride::default()
                 })
-                .map_err(|err| {
-                    warn!(wallpaper = %canon_path, error = %err, "failed to persist portal wallpaper");
-                    err.to_string()
-                })?;
-            self.portal_bridge.set_lockscreen_wallpaper_override(None);
-            self.drain_theme_watcher();
-            self.theme_store.reload()
-        } else {
-            match target {
-                PortalWallpaperTarget::Background => {
-                    self.theme_store.apply_override(&ThemeOverride {
-                        wallpaper: Some(canon_path),
-                        ..ThemeOverride::default()
-                    })
-                }
-                PortalWallpaperTarget::Lockscreen => {
-                    self.portal_bridge
-                        .set_lockscreen_wallpaper_override(Some(canon_path));
-                    self.theme_store.snapshot()
-                }
-                PortalWallpaperTarget::Both => {
-                    self.portal_bridge.set_lockscreen_wallpaper_override(None);
-                    self.theme_store.apply_override(&ThemeOverride {
-                        wallpaper: Some(canon_path),
-                        ..ThemeOverride::default()
-                    })
-                }
             }
         };
-        Ok(self.finish_wallpaper_change(snap))
+        let _ = self.finish_wallpaper_change(snap);
     }
 
     pub fn clear_wallpaper_targeted(
@@ -1012,7 +999,7 @@ enum WallpaperWriteTarget {
     Output(MonitorSelector),
 }
 
-fn apply_portal_wallpaper_target(
+pub(crate) fn apply_portal_wallpaper_target(
     entry: &mut kylver_tokens::ThemeWallpaperSelection,
     target: crate::portal_bridge::PortalWallpaperTarget,
     path: &str,
@@ -1021,6 +1008,10 @@ fn apply_portal_wallpaper_target(
 
     match target {
         PortalWallpaperTarget::Background => {
+            if entry.mode == WallpaperMode::PerMonitor {
+                entry.mode = WallpaperMode::Same;
+            }
+            entry.outputs.clear();
             let write_target = if entry.mode == WallpaperMode::Span {
                 WallpaperWriteTarget::DefaultAndSpan
             } else {
@@ -1035,20 +1026,17 @@ fn apply_portal_wallpaper_target(
             });
         }
         PortalWallpaperTarget::Both => {
+            if entry.mode == WallpaperMode::PerMonitor {
+                entry.mode = WallpaperMode::Same;
+            }
+            entry.outputs.clear();
             let write_target = if entry.mode == WallpaperMode::Span {
                 WallpaperWriteTarget::DefaultAndSpan
             } else {
                 WallpaperWriteTarget::Default
             };
             apply_wallpaper_write(entry, &write_target, path, None, None);
-            entry.lockscreen = if entry.outputs.is_empty() {
-                None
-            } else {
-                Some(kylver_tokens::WallpaperImage {
-                    path: path.to_owned(),
-                    fit: entry.fit,
-                })
-            };
+            entry.lockscreen = None;
         }
     }
 }

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Cursor, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -183,9 +184,37 @@ pub(crate) fn sdr_limits() -> Limits {
     limits
 }
 
+const MAX_SDR_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn open_regular_no_follow(path: &Path) -> Result<(File, u64), String> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|err| format!("open {}: {err}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("stat {}: {err}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "wallpaper {} must be a regular file",
+            path.display()
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
 pub(crate) fn decode_sdr_from_path(path: &Path) -> Result<RgbaImage, String> {
-    let mut reader = ImageReader::open(path)
-        .map_err(|err| format!("open {}: {err}", path.display()))?
+    let (file, len) = open_regular_no_follow(path)?;
+    if len > MAX_SDR_FILE_BYTES {
+        return Err(format!(
+            "wallpaper {} exceeds {} byte limit",
+            path.display(),
+            MAX_SDR_FILE_BYTES
+        ));
+    }
+    let bounded = file.take(MAX_SDR_FILE_BYTES + 1);
+    let mut reader = ImageReader::new(BufReader::new(bounded))
         .with_guessed_format()
         .map_err(|err| format!("sniff format {}: {err}", path.display()))?;
     reader.limits(sdr_limits());
@@ -219,8 +248,7 @@ struct ReadPrefixSpec<'a> {
 
 impl ReadPrefixSpec<'_> {
     fn read(&self) -> Result<Vec<u8>, String> {
-        let mut file =
-            File::open(self.path).map_err(|err| format!("open {}: {err}", self.path.display()))?;
+        let (mut file, _) = open_regular_no_follow(self.path)?;
         let mut buf = vec![0u8; self.limit];
         let mut total = 0;
         while total < self.limit {
@@ -243,16 +271,26 @@ struct ReadBoundedSpec<'a> {
 
 impl ReadBoundedSpec<'_> {
     fn read(&self) -> Result<Vec<u8>, String> {
-        let meta = fs::metadata(self.path)
-            .map_err(|err| format!("stat {}: {err}", self.path.display()))?;
-        if meta.len() > self.max_bytes {
+        let (file, len) = open_regular_no_follow(self.path)?;
+        if len > self.max_bytes {
             return Err(format!(
                 "wallpaper {} exceeds {} byte limit",
                 self.path.display(),
                 self.max_bytes
             ));
         }
-        fs::read(self.path).map_err(|err| format!("read {}: {err}", self.path.display()))
+        let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0).min(1024 * 1024));
+        file.take(self.max_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| format!("read {}: {err}", self.path.display()))?;
+        if bytes.len() as u64 > self.max_bytes {
+            return Err(format!(
+                "wallpaper {} exceeds {} byte limit",
+                self.path.display(),
+                self.max_bytes
+            ));
+        }
+        Ok(bytes)
     }
 }
 

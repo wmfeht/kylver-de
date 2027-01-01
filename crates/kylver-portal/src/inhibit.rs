@@ -165,13 +165,19 @@ impl InhibitBackend {
     pub async fn register(&self, connection: &Connection) -> zbus::Result<()> {
         let iface = InhibitDbusInterface {
             backend: self.clone(),
-            connection: Some(connection.clone()),
         };
         let _ = connection
             .object_server()
             .at(PORTAL_OBJECT_PATH, iface)
             .await?;
         Ok(())
+    }
+
+    pub async fn unregister(&self, connection: &Connection) {
+        let _ = connection
+            .object_server()
+            .remove::<InhibitDbusInterface, _>(PORTAL_OBJECT_PATH)
+            .await;
     }
 
     pub async fn inhibit(
@@ -231,7 +237,16 @@ impl InhibitBackend {
             }
         }
 
-        self.bridge.add_inhibit(id, &app_id, &reason, flags);
+        let guard = self
+            .inhibits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(&handle_key)
+            .is_some_and(|existing| existing.id == id)
+        {
+            self.bridge.add_inhibit(id, &app_id, &reason, flags);
+        }
         Ok(())
     }
 
@@ -405,7 +420,7 @@ impl InhibitBackend {
 
         let maybe_rx = self.bridge.add_monitor(id);
         let mut maybe_task = if let (Some(rx), Some(conn)) = (maybe_rx, connection) {
-            Some(self.spawn_monitor_forwarder(conn.clone(), validated_session, rx))
+            Some(self.spawn_monitor_forwarder(id, conn.clone(), validated_session, rx))
         } else {
             None
         };
@@ -436,6 +451,7 @@ impl InhibitBackend {
 
     fn spawn_monitor_forwarder(
         &self,
+        id: u64,
         connection: Connection,
         session_handle: OwnedObjectPath,
         mut rx: mpsc::UnboundedReceiver<PortalSessionMonitorEvent>,
@@ -452,6 +468,9 @@ impl InhibitBackend {
                     let Some(entry) = guard.get_mut(&session_key) else {
                         break;
                     };
+                    if entry.id != id {
+                        break;
+                    }
                     match event {
                         PortalSessionMonitorEvent::StateChanged { state } => {
                             entry.session_state = state;
@@ -536,18 +555,18 @@ impl InhibitBackend {
         for entry in entries {
             self.teardown_inhibit_entry(entry).await;
         }
-        let tasks: Vec<JoinHandle<()>> = {
+        let monitors: Vec<MonitorEntry> = {
             let mut guard = self
                 .monitors
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard
-                .values_mut()
-                .filter_map(|entry| entry.forward_task.take())
-                .collect()
+            guard.drain().map(|(_, entry)| entry).collect()
         };
-        for task in tasks {
-            task.abort();
+        for mut entry in monitors {
+            if let Some(task) = entry.forward_task.take() {
+                task.abort();
+            }
+            self.bridge.remove_monitor(entry.id);
         }
     }
 }
@@ -583,14 +602,18 @@ mod dbus_interface {
 
     pub(super) struct InhibitDbusInterface {
         pub(super) backend: InhibitBackend,
-        pub(super) connection: Option<Connection>,
     }
 
     #[zbus::interface(name = "org.freedesktop.impl.portal.Inhibit")]
     impl InhibitDbusInterface {
         #[zbus(name = "Inhibit")]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "D-Bus method signature mirrors XDG Inhibit.Inhibit plus zbus header/connection"
+        )]
         pub(super) async fn inhibit(
             &self,
+            #[zbus(connection)] conn: &Connection,
             #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             app_id: String,
@@ -600,7 +623,7 @@ mod dbus_interface {
         ) -> zbus::fdo::Result<()> {
             let sender = header.sender().map(|s| s.to_string());
             let ctx = PortalCallContext {
-                connection: self.connection.as_ref(),
+                connection: Some(conn),
                 caller_bus_name: sender.as_deref(),
             };
             self.backend
@@ -611,6 +634,7 @@ mod dbus_interface {
         #[zbus(name = "CreateMonitor")]
         pub(super) async fn create_monitor(
             &self,
+            #[zbus(connection)] conn: &Connection,
             #[zbus(header)] header: Header<'_>,
             handle: OwnedObjectPath,
             session_handle: OwnedObjectPath,
@@ -619,14 +643,7 @@ mod dbus_interface {
         ) -> u32 {
             let sender = header.sender().map(|s| s.to_string());
             self.backend
-                .create_monitor(
-                    self.connection.as_ref(),
-                    sender,
-                    handle,
-                    session_handle,
-                    app_id,
-                    window,
-                )
+                .create_monitor(Some(conn), sender, handle, session_handle, app_id, window)
                 .await
         }
 
@@ -855,7 +872,6 @@ mod tests {
                 SessionRegistry::new(),
                 Arc::new(RecordingBridge::new()),
             ),
-            connection: None,
         };
         assert_eq!(iface.version(), 3);
     }

@@ -21,6 +21,7 @@ use std::{
 use kylver_compositor::{
     portal_bridge::{MAX_PORTAL_INHIBIT_HANDLES, MAX_PORTAL_SESSION_MONITORS},
     security_context::SecurityContextHost,
+    state::ClientState,
 };
 use kylver_core::Action;
 use kylver_portal::{
@@ -242,6 +243,24 @@ pub fn probe_sandbox_gating(server: &mut CompositorServer) -> Result<(), (String
     sec_host.poll(&mut server.state, &dh);
     host.pump(server)
         .map_err(|e| ("sandbox-teardown".to_owned(), e))?;
+    let (global_name, global_version) =
+        crate::wayland_util::find_portal_bridge_global(&mut server.display, &mut server.state)?;
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        &mut server.display,
+        &mut server.state,
+        ClientState::default(),
+        "unsandboxed-non-portal",
+        global_name,
+        global_version,
+    )?;
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        &mut server.display,
+        &mut server.state,
+        ClientState::trusted_shell(),
+        "trusted-shell-non-portal",
+        global_name,
+        global_version,
+    )?;
     Ok(())
 }
 
@@ -775,6 +794,320 @@ pub fn probe_dbus_wire() -> Result<(), (String, String)> {
         return Err((
             "dbus-cleanup-leak".to_owned(),
             format!("leaked inhibits={remaining_inhibits} monitors={remaining_monitors}"),
+        ));
+    }
+    Ok(())
+}
+
+struct EphemeralBridgeState;
+
+impl smithay::reexports::wayland_server::GlobalDispatch<
+    kylver_protocol::wayland::server::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
+    (),
+> for EphemeralBridgeState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &smithay::reexports::wayland_server::DisplayHandle,
+        _client: &smithay::reexports::wayland_server::Client,
+        resource: smithay::reexports::wayland_server::New<
+            kylver_protocol::wayland::server::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
+        >,
+        _global_data: &(),
+        data_init: &mut smithay::reexports::wayland_server::DataInit<'_, Self>,
+    ) {
+        let _ = data_init.init(resource, ());
+    }
+}
+
+impl smithay::reexports::wayland_server::Dispatch<
+    kylver_protocol::wayland::server::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
+    (),
+> for EphemeralBridgeState {
+    fn request(
+        _state: &mut Self,
+        _client: &smithay::reexports::wayland_server::Client,
+        _resource: &kylver_protocol::wayland::server::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
+        _request: kylver_protocol::wayland::server::kylver_portal_bridge_manager_v1::Request,
+        _data: &(),
+        _dhandle: &smithay::reexports::wayland_server::DisplayHandle,
+        _data_init: &mut smithay::reexports::wayland_server::DataInit<'_, Self>,
+    ) {
+    }
+}
+
+struct EphemeralClientData;
+
+impl smithay::reexports::wayland_server::backend::ClientData for EphemeralClientData {
+    fn initialized(&self, _client_id: smithay::reexports::wayland_server::backend::ClientId) {}
+    fn disconnected(
+        &self,
+        _client_id: smithay::reexports::wayland_server::backend::ClientId,
+        _reason: smithay::reexports::wayland_server::backend::DisconnectReason,
+    ) {
+    }
+}
+
+fn probe_same_batch_global_add_remove() -> Result<(), (String, String)> {
+    let dir = TempDir::new().map_err(|e| ("batch-tmp".to_owned(), e.to_string()))?;
+    let sock_path = dir.path().join("batch.sock");
+    let listener =
+        UnixListener::bind(&sock_path).map_err(|e| ("batch-bind".to_owned(), e.to_string()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| ("batch-nb".to_owned(), e.to_string()))?;
+    let mut display: smithay::reexports::wayland_server::Display<EphemeralBridgeState> =
+        smithay::reexports::wayland_server::Display::new()
+            .map_err(|e| ("batch-disp".to_owned(), e.to_string()))?;
+    let mut dh = display.handle();
+    let gid = dh.create_global::<
+        EphemeralBridgeState,
+        kylver_protocol::wayland::server::kylver_portal_bridge_manager_v1::KylverPortalBridgeManagerV1,
+        (),
+    >(4, ());
+    let mut state = EphemeralBridgeState;
+    let wayland = Arc::new(
+        PortalWaylandClient::connect_socket(sock_path)
+            .map_err(|e| ("batch-wl".to_owned(), e.to_string()))?,
+    );
+    let mut removed = false;
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    while !removed && Instant::now() < deadline {
+        if let Ok((stream, _)) = listener.accept() {
+            let _ = dh.insert_client(stream, Arc::new(EphemeralClientData));
+            // Dispatch get_registry, then remove global in the same flush before client reads it.
+            let _ = display.dispatch_clients(&mut state);
+            dh.remove_global::<EphemeralBridgeState>(gid.clone());
+            let _ = display.flush_clients();
+            removed = true;
+        }
+        let _ = display.dispatch_clients(&mut state);
+        let _ = display.flush_clients();
+        thread::sleep(Duration::from_millis(2));
+    }
+    thread::sleep(Duration::from_millis(40));
+    let has_mgr = wayland.has_bridge_manager();
+    let ver = wayland.bridge_manager_version();
+    wayland.shutdown();
+    if has_mgr && ver == 0 {
+        return Err((
+            "batch-add-remove-wedged".to_owned(),
+            "same-batch Global+GlobalRemove left has_bridge_manager=true with version=0".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn probe_stale_inhibit_and_monitor() -> Result<(), (String, String)> {
+    probe_same_batch_global_add_remove()?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| ("stale-rt".to_owned(), e.to_string()))?;
+    let dir = TempDir::new().map_err(|e| ("stale-tmp".to_owned(), e.to_string()))?;
+    let sock_path = dir.path().join("stale.sock");
+    let mut server = CompositorServer::start(sock_path.clone(), "tear-inhibit-stale")
+        .map_err(|e| ("stale-server".to_owned(), e))?;
+    let wayland = Arc::new(
+        PortalWaylandClient::connect_socket(sock_path)
+            .map_err(|e| ("stale-wl".to_owned(), e.to_string()))?,
+    );
+    server
+        .pump_until(PROBE_TIMEOUT, |_| {
+            wayland.is_connected() && wayland.has_bridge_manager()
+        })
+        .map_err(|e| ("stale-connect".to_owned(), e))?;
+    let sessions = SessionRegistry::new();
+    let backend = InhibitBackend::live(Arc::clone(&wayland), sessions.clone());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop);
+    let backend_worker = backend.clone();
+    let worker = thread::spawn(move || {
+        rt.block_on(async move {
+            for idx in 0..32_u32 {
+                let handle = OwnedObjectPath::try_from(format!(
+                    "/org/freedesktop/portal/desktop/request/stale_inh_{idx}"
+                ))
+                .expect("handle");
+                let owner = format!(":1.{}", 700 + (idx % 4));
+                let b1 = backend_worker.clone();
+                let b2 = backend_worker.clone();
+                let h1 = handle.clone();
+                let h2 = handle;
+                let o1 = owner.clone();
+                let o2 = owner;
+                let t1 = tokio::spawn(async move {
+                    let _ = b1
+                        .inhibit(
+                            kylver_portal::request::PortalCallContext::local_caller(&o1),
+                            h1,
+                            "org.tear.Stale".to_owned(),
+                            String::new(),
+                            INHIBIT_FLAG_IDLE,
+                            HashMap::new(),
+                        )
+                        .await;
+                });
+                let t2 = tokio::spawn(async move {
+                    if idx % 2 == 0 {
+                        let _ = b2.close_inhibit_for_caller(h2.as_str(), Some(&o2)).await;
+                    } else {
+                        let _ = b2.release_inhibits_for_owner(&o2).await;
+                    }
+                });
+                let _ = tokio::join!(t1, t2);
+                backend_worker.close_all().await;
+            }
+            stop_worker.store(true, Ordering::Release);
+        });
+    });
+    while !stop.load(Ordering::Acquire) {
+        server
+            .pump_once()
+            .map_err(|e| ("stale-inh-pump".to_owned(), e))?;
+        thread::sleep(Duration::from_millis(1));
+    }
+    worker.join().map_err(|_| {
+        (
+            "stale-join".to_owned(),
+            "stale inhibit worker panicked".to_owned(),
+        )
+    })?;
+    server
+        .pump_ms(Duration::from_millis(40))
+        .map_err(|e| ("stale-inh-settle".to_owned(), e))?;
+    if backend.active_inhibit_count() != 0
+        || server.state.idle_tracker.portal_inhibitor_count() != 0
+    {
+        return Err((
+            "stale-inhibit-orphan".to_owned(),
+            format!(
+                "orphan inhibit left after race: backend={} comp={}",
+                backend.active_inhibit_count(),
+                server.state.idle_tracker.portal_inhibitor_count()
+            ),
+        ));
+    }
+
+    let dbus = DbusDaemonGuard::spawn().map_err(|e| ("stale-dbus".to_owned(), e))?;
+    let rt2 = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| ("stale-rt2".to_owned(), e.to_string()))?;
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let backend_bg = backend.clone();
+    let sessions_bg = sessions.clone();
+    let addr = dbus.address.clone();
+    let worker2 = thread::spawn(move || {
+        let res = rt2.block_on(async move {
+            let conn = zbus::connection::Builder::address(addr.as_str())
+                .map_err(|e| e.to_string())?
+                .name(PORTAL_BUS_NAME)
+                .map_err(|e| e.to_string())?
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            backend_bg
+                .register(&conn)
+                .await
+                .map_err(|e| e.to_string())?;
+            let cli = zbus::connection::Builder::address(addr.as_str())
+                .map_err(|e| e.to_string())?
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let proxy = zbus::proxy::Builder::<DbusProxy<'static>>::new(&cli)
+                .destination(PORTAL_BUS_NAME)
+                .map_err(|e| e.to_string())?
+                .path(PORTAL_OBJECT_PATH)
+                .map_err(|e| e.to_string())?
+                .interface(PORTAL_INHIBIT_INTERFACE)
+                .map_err(|e| e.to_string())?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let _: u32 = proxy
+                .get_property("version")
+                .await
+                .map_err(|e| format!("version before unregister failed: {e}"))?;
+            let req1 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/re_m1")
+                .map_err(|e| e.to_string())?;
+            let req2 = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/re_m2")
+                .map_err(|e| e.to_string())?;
+            let sess = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/re_s")
+                .map_err(|e| e.to_string())?;
+            let code1 = backend_bg
+                .create_monitor(
+                    Some(&conn),
+                    Some(":1.88".to_owned()),
+                    req1,
+                    sess.clone(),
+                    "org.tear.Reuse".to_owned(),
+                    String::new(),
+                )
+                .await;
+            if code1 != PORTAL_RESPONSE_SUCCESS {
+                return Err(format!("first create_monitor returned {code1}"));
+            }
+            sessions_bg
+                .close_session_for_caller(sess.as_str(), Some(":1.88"))
+                .await
+                .map_err(|e| e.to_string())?;
+            let code2 = backend_bg
+                .create_monitor(
+                    Some(&conn),
+                    Some(":1.88".to_owned()),
+                    req2,
+                    sess,
+                    "org.tear.Reuse".to_owned(),
+                    String::new(),
+                )
+                .await;
+            if code2 != PORTAL_RESPONSE_SUCCESS {
+                return Err(format!("reused create_monitor returned {code2}"));
+            }
+            // close_all() must remove monitors directly without calling sessions.close_all().
+            backend_bg.close_all().await;
+            if backend_bg.active_monitor_count() != 0 {
+                return Err("backend.close_all did not clear monitors".to_owned());
+            }
+            sessions_bg.close_all().await;
+            backend_bg.unregister(&conn).await;
+            if proxy.get_property::<u32>("version").await.is_ok() {
+                return Err("Inhibit interface remained registered after unregister()".to_owned());
+            }
+            Ok(())
+        });
+        done_bg.store(true, Ordering::Release);
+        res
+    });
+    while !done.load(Ordering::Acquire) {
+        server
+            .pump_once()
+            .map_err(|e| ("stale-mon-pump".to_owned(), e))?;
+        thread::sleep(Duration::from_millis(2));
+    }
+    let mon_res = worker2.join().map_err(|_| {
+        (
+            "stale-mon-join".to_owned(),
+            "monitor worker panicked".to_owned(),
+        )
+    })?;
+    server
+        .pump_ms(Duration::from_millis(40))
+        .map_err(|e| ("stale-mon-settle".to_owned(), e))?;
+    let remaining_monitors = server.state.portal_bridge.monitor_count();
+    wayland.shutdown();
+    mon_res.map_err(|e| ("stale-monitor".to_owned(), e))?;
+    if remaining_monitors != 0 {
+        return Err((
+            "close-all-monitor-leak".to_owned(),
+            format!("backend.close_all left {remaining_monitors} compositor monitors"),
         ));
     }
     Ok(())

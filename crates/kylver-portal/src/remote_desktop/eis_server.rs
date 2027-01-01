@@ -98,9 +98,11 @@ fn attach_regions(dev: &Device, regions: &[StreamRegion], extent: (u32, u32)) {
             .region(0, 0, extent.0.max(1), extent.1.max(1), 1.0);
         return;
     }
+    let min_x = regions.iter().map(|r| r.x).min().unwrap_or(0).min(0);
+    let min_y = regions.iter().map(|r| r.y).min().unwrap_or(0).min(0);
     for region in regions {
-        let ox = u32::try_from(region.x.max(0)).unwrap_or(0);
-        let oy = u32::try_from(region.y.max(0)).unwrap_or(0);
+        let ox = u32::try_from(region.x.saturating_sub(min_x).max(0)).unwrap_or(0);
+        let oy = u32::try_from(region.y.saturating_sub(min_y).max(0)).unwrap_or(0);
         dev.device()
             .region(ox, oy, region.width.max(1), region.height.max(1), 1.0);
         if !region.mapping_id.is_empty() {
@@ -213,103 +215,108 @@ fn ensure_bound_devices(
     }
 }
 
-fn eis_request_to_event(req: EisRequest) -> Option<NormalizedInputEvent> {
+fn eis_request_to_events(req: EisRequest) -> Vec<NormalizedInputEvent> {
     match req {
-        EisRequest::PointerMotion(ev) => Some(NormalizedInputEvent::PointerMotion {
+        EisRequest::PointerMotion(ev) => vec![NormalizedInputEvent::PointerMotion {
             time_ms: us_to_ms(ev.time),
             dx: f64::from(ev.dx),
             dy: f64::from(ev.dy),
-        }),
+        }],
         EisRequest::PointerMotionAbsolute(ev) => {
-            Some(NormalizedInputEvent::PointerMotionAbsolute {
+            vec![NormalizedInputEvent::PointerMotionAbsolute {
                 time_ms: us_to_ms(ev.time),
                 stream_id: 0,
                 x: f64::from(ev.dx_absolute),
                 y: f64::from(ev.dy_absolute),
-            })
+            }]
         }
-        EisRequest::Button(ev) => Some(NormalizedInputEvent::PointerButton {
+        EisRequest::Button(ev) => vec![NormalizedInputEvent::PointerButton {
             time_ms: us_to_ms(ev.time),
             button: ev.button,
             pressed: ev.state == eis::button::ButtonState::Press,
-        }),
-        EisRequest::ScrollDelta(ev) => Some(NormalizedInputEvent::PointerAxis {
+        }],
+        EisRequest::ScrollDelta(ev) => vec![NormalizedInputEvent::PointerAxis {
             time_ms: us_to_ms(ev.time),
             dx: f64::from(ev.dx),
             dy: f64::from(ev.dy),
             source: VirtualPointerAxisSource::Continuous,
             finish: false,
-        }),
-        EisRequest::ScrollStop(ev) => Some(NormalizedInputEvent::PointerAxisStop {
+        }],
+        EisRequest::ScrollStop(ev) => vec![NormalizedInputEvent::PointerAxisStop {
             time_ms: us_to_ms(ev.time),
             stop_x: ev.x,
             stop_y: ev.y,
-        }),
-        EisRequest::ScrollCancel(ev) => Some(NormalizedInputEvent::PointerAxisStop {
+        }],
+        EisRequest::ScrollCancel(ev) => vec![NormalizedInputEvent::PointerAxisStop {
             time_ms: us_to_ms(ev.time),
             stop_x: ev.x,
             stop_y: ev.y,
-        }),
+        }],
         EisRequest::ScrollDiscrete(ev) => {
             // Each libei discrete unit corresponds to 1/120th of a wheel detent.
-            let steps = if ev.discrete_dy != 0 {
-                (ev.discrete_dy / 120).clamp(-64, 64)
-            } else {
-                (ev.discrete_dx / 120).clamp(-64, 64)
-            };
-            let axis = if ev.discrete_dy != 0 {
-                crate::portal_wayland::VirtualPointerAxis::Vertical
-            } else {
-                crate::portal_wayland::VirtualPointerAxis::Horizontal
-            };
-            let effective_steps = if steps == 0 && (ev.discrete_dy != 0 || ev.discrete_dx != 0) {
-                if ev.discrete_dy != 0 {
+            let mut out = Vec::with_capacity(2);
+            let time_ms = us_to_ms(ev.time);
+            if ev.discrete_dy != 0 {
+                let raw = (ev.discrete_dy / 120).clamp(-64, 64);
+                let steps = if raw == 0 {
                     ev.discrete_dy.signum()
                 } else {
+                    raw
+                };
+                out.push(NormalizedInputEvent::PointerAxisDiscrete {
+                    time_ms,
+                    axis: crate::portal_wayland::VirtualPointerAxis::Vertical,
+                    steps,
+                });
+            }
+            if ev.discrete_dx != 0 {
+                let raw = (ev.discrete_dx / 120).clamp(-64, 64);
+                let steps = if raw == 0 {
                     ev.discrete_dx.signum()
-                }
-            } else {
-                steps
-            };
-            Some(NormalizedInputEvent::PointerAxisDiscrete {
-                time_ms: us_to_ms(ev.time),
-                axis,
-                steps: effective_steps,
-            })
+                } else {
+                    raw
+                };
+                out.push(NormalizedInputEvent::PointerAxisDiscrete {
+                    time_ms,
+                    axis: crate::portal_wayland::VirtualPointerAxis::Horizontal,
+                    steps,
+                });
+            }
+            out
         }
-        EisRequest::KeyboardKey(ev) => Some(NormalizedInputEvent::KeyboardKeycode {
+        EisRequest::KeyboardKey(ev) => vec![NormalizedInputEvent::KeyboardKeycode {
             time_ms: us_to_ms(ev.time),
             evdev_keycode: ev.key,
             pressed: ev.state == eis::keyboard::KeyState::Press,
-        }),
-        EisRequest::TextKeysym(ev) => Some(NormalizedInputEvent::KeyboardKeysym {
+        }],
+        EisRequest::TextKeysym(ev) => vec![NormalizedInputEvent::KeyboardKeysym {
             time_ms: us_to_ms(ev.time),
             keysym: ev.keysym,
             pressed: ev.state == eis::keyboard::KeyState::Press,
-        }),
-        EisRequest::TouchDown(ev) => Some(NormalizedInputEvent::TouchDown {
+        }],
+        EisRequest::TouchDown(ev) => vec![NormalizedInputEvent::TouchDown {
             time_ms: us_to_ms(ev.time),
             stream_id: 0,
             slot: ev.touch_id,
             x: f64::from(ev.x),
             y: f64::from(ev.y),
-        }),
-        EisRequest::TouchMotion(ev) => Some(NormalizedInputEvent::TouchMotion {
+        }],
+        EisRequest::TouchMotion(ev) => vec![NormalizedInputEvent::TouchMotion {
             time_ms: us_to_ms(ev.time),
             stream_id: 0,
             slot: ev.touch_id,
             x: f64::from(ev.x),
             y: f64::from(ev.y),
-        }),
-        EisRequest::TouchUp(ev) => Some(NormalizedInputEvent::TouchUp {
+        }],
+        EisRequest::TouchUp(ev) => vec![NormalizedInputEvent::TouchUp {
             time_ms: us_to_ms(ev.time),
             slot: ev.touch_id,
-        }),
-        EisRequest::TouchCancel(ev) => Some(NormalizedInputEvent::TouchCancel {
+        }],
+        EisRequest::TouchCancel(ev) => vec![NormalizedInputEvent::TouchCancel {
             time_ms: us_to_ms(ev.time),
             slot: ev.touch_id,
-        }),
-        EisRequest::Frame(_) => Some(NormalizedInputEvent::PointerFrame),
+        }],
+        EisRequest::Frame(_) => vec![NormalizedInputEvent::PointerFrame],
         EisRequest::Disconnect
         | EisRequest::Bind(_)
         | EisRequest::DeviceClosed(_)
@@ -317,7 +324,7 @@ fn eis_request_to_event(req: EisRequest) -> Option<NormalizedInputEvent> {
         | EisRequest::Ready(_)
         | EisRequest::DeviceStartEmulating(_)
         | EisRequest::DeviceStopEmulating(_)
-        | EisRequest::TextUtf8(_) => None,
+        | EisRequest::TextUtf8(_) => Vec::new(),
     }
 }
 
@@ -335,11 +342,16 @@ fn release_all_inputs(
     translator: &Arc<Mutex<RemoteInputTranslator>>,
     wayland: &PortalWaylandClient,
     virtual_input_id: u64,
+    cancel: Option<&RequestCancelToken>,
 ) {
-    let commands = translator
+    let guard = translator
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .release_all(now_ms());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cancel.is_some_and(RequestCancelToken::is_cancelled) {
+        return;
+    }
+    let mut tr = guard;
+    let commands = tr.release_all(now_ms());
     dispatch_commands(wayland, virtual_input_id, commands);
 }
 
@@ -367,7 +379,6 @@ pub(crate) async fn read_next_eis_request(
             ready = async_fd.readable() => {
                 let mut guard = ready.ok()?;
                 match guard.get_inner().read() {
-                    Ok(0) => return None,
                     Ok(_) => guard.clear_ready(),
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         guard.clear_ready();
@@ -436,6 +447,7 @@ async fn run_eis_loop(cfg: EisSessionConfig) {
             DisconnectReason::Value,
             Some("RemoteDesktop requires sender EIS context"),
         );
+        let _ = connection.flush();
         return;
     }
 
@@ -454,6 +466,7 @@ async fn run_eis_loop(cfg: EisSessionConfig) {
         if let Err(err) = converter.handle_request(raw_req) {
             debug!(error = %err, "EIS request protocol error; closing client");
             connection.disconnected(DisconnectReason::Protocol, Some("invalid EIS request"));
+            let _ = connection.flush();
             break;
         }
         let mut should_exit = false;
@@ -475,21 +488,37 @@ async fn run_eis_loop(cfg: EisSessionConfig) {
                     }
                 }
                 EisRequest::DeviceClosed(closed) => {
-                    release_all_inputs(&cfg.translator, &cfg.wayland, cfg.virtual_input_id);
+                    release_all_inputs(
+                        &cfg.translator,
+                        &cfg.wayland,
+                        cfg.virtual_input_id,
+                        Some(&cfg.cancel),
+                    );
                     devices.clear_device(&closed.device);
                     closed.device.remove();
                 }
                 EisRequest::DeviceStopEmulating(_) => {
-                    release_all_inputs(&cfg.translator, &cfg.wayland, cfg.virtual_input_id);
+                    release_all_inputs(
+                        &cfg.translator,
+                        &cfg.wayland,
+                        cfg.virtual_input_id,
+                        Some(&cfg.cancel),
+                    );
                 }
                 other => {
-                    if let Some(norm) = eis_request_to_event(other) {
-                        let cmds = cfg
+                    let norms = eis_request_to_events(other);
+                    if !norms.is_empty() {
+                        let mut tr = cfg
                             .translator
                             .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .translate(norm);
-                        dispatch_commands(&cfg.wayland, cfg.virtual_input_id, cmds);
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !cfg.cancel.is_cancelled() {
+                            let mut cmds = Vec::new();
+                            for norm in norms {
+                                cmds.extend(tr.translate(norm));
+                            }
+                            dispatch_commands(&cfg.wayland, cfg.virtual_input_id, cmds);
+                        }
                     }
                 }
             }
@@ -500,9 +529,15 @@ async fn run_eis_loop(cfg: EisSessionConfig) {
         }
     }
 
-    release_all_inputs(&cfg.translator, &cfg.wayland, cfg.virtual_input_id);
+    release_all_inputs(
+        &cfg.translator,
+        &cfg.wayland,
+        cfg.virtual_input_id,
+        Some(&cfg.cancel),
+    );
     if cfg.cancel.is_cancelled() {
         connection.disconnected(DisconnectReason::Disconnected, None);
+        let _ = connection.flush();
     }
 }
 

@@ -404,8 +404,35 @@ fn validate_wallpaper_target(target: &str) -> Result<&str, PortalPickerDbusError
     }
 }
 
+const MAX_APP_ID_DISPLAY_BYTES: usize = 256;
+
+fn is_unsafe_display_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+fn sanitize_portal_app_id(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_APP_ID_DISPLAY_BYTES));
+    for ch in raw.trim().chars() {
+        if is_unsafe_display_char(ch) {
+            continue;
+        }
+        if out.len() + ch.len_utf8() > MAX_APP_ID_DISPLAY_BYTES {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn validate_preview_text(raw: &str, max_bytes: usize) -> Result<String, PortalPickerDbusError> {
-    if raw.len() > max_bytes || raw.chars().any(char::is_control) {
+    if raw.len() > max_bytes || raw.chars().any(is_unsafe_display_char) {
         return Err(PortalPickerDbusError::InvalidArgs(
             "invalid wallpaper preview metadata".to_owned(),
         ));
@@ -421,6 +448,7 @@ pub fn parse_wallpaper_preview_payload(
 ) -> Result<PortalPickerRequest, PortalPickerDbusError> {
     let _ = validate_request_id(&request_id)?;
     let _ = validate_wallpaper_target(&target)?;
+    let app_id = sanitize_portal_app_id(&app_id);
     if options_json.len() > MAX_OPTIONS_JSON_BYTES {
         return Err(PortalPickerDbusError::InvalidArgs(
             "options_json exceeds maximum allowed size".to_owned(),
@@ -452,9 +480,14 @@ pub fn parse_wallpaper_preview_payload(
     {
         Some(path) => {
             let validated = validate_preview_text(&path, MAX_PREVIEW_PATH_BYTES)?;
-            if !std::path::Path::new(&validated).is_absolute() {
+            let parsed_path = std::path::Path::new(&validated);
+            if !parsed_path.is_absolute()
+                || parsed_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
                 return Err(PortalPickerDbusError::InvalidArgs(
-                    "wallpaper preview_path must be absolute".to_owned(),
+                    "wallpaper preview_path must be absolute without parent traversal".to_owned(),
                 ));
             }
             Some(validated)

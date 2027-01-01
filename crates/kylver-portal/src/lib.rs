@@ -190,11 +190,15 @@ pub async fn run(cli: &Cli) -> Result<()> {
         .await
         .context("failed to create org.freedesktop.DBus proxy")?;
 
-    // Subscribe to NameLost before claiming the bus name so an immediate replacement cannot race.
+    // Subscribe to NameLost and NameOwnerChanged before claiming the bus name so early events cannot race.
     let mut name_lost_stream = dbus_proxy
         .receive_name_lost()
         .await
         .context("failed to subscribe to org.freedesktop.DBus.NameLost")?;
+    let owner_changed_stream = dbus_proxy
+        .receive_name_owner_changed()
+        .await
+        .context("failed to subscribe to org.freedesktop.DBus.NameOwnerChanged")?;
 
     // Register all eight XDG Desktop Portal backend interfaces at /org/freedesktop/portal/desktop
     // BEFORE claiming org.freedesktop.impl.portal.desktop.kylver so early callers never race a
@@ -217,22 +221,49 @@ pub async fn run(cli: &Cli) -> Result<()> {
 
     let sync_handle = backends.settings.spawn_sync_task(connection.clone());
     let shortcuts_watcher = backends.shortcuts.spawn_config_watcher(connection.clone());
-    let inhibit_watcher = backends
-        .inhibit
-        .spawn_owner_disconnect_watcher(connection.clone());
-    let session_watcher = backends
-        .sessions
-        .spawn_owner_disconnect_watcher(connection.clone());
+    let inhibit_for_disconnect = backends.inhibit.clone();
+    let sessions_for_disconnect = backends.sessions.clone();
+    let disconnect_watcher =
+        request::spawn_pre_subscribed_disconnect_listener(owner_changed_stream, move |owner| {
+            let inhibit = inhibit_for_disconnect.clone();
+            let sessions = sessions_for_disconnect.clone();
+            async move {
+                let removed = inhibit.release_inhibits_for_owner(&owner).await;
+                if removed > 0 {
+                    debug!(
+                        bus_owner = %owner,
+                        removed_inhibits = removed,
+                        "released portal inhibit handles after caller disconnected from D-Bus"
+                    );
+                }
+                let closed = sessions.close_sessions_for_owner(&owner).await;
+                if closed > 0 {
+                    debug!(
+                        bus_owner = %owner,
+                        closed_sessions = closed,
+                        "closed portal sessions after client disconnected from session D-Bus"
+                    );
+                }
+            }
+        });
 
     wait_for_shutdown(&mut sigterm, &mut sigint, &mut name_lost_stream).await;
 
     backends.requests.cancel_all();
     backends.inhibit.close_all().await;
+    backends.shortcuts.close_all();
     backends.sessions.close_all().await;
-    inhibit_watcher.shutdown().await;
-    session_watcher.shutdown().await;
+    disconnect_watcher.shutdown().await;
     shortcuts_watcher.shutdown().await;
     sync_handle.shutdown().await;
+    backends.input_capture.clear_connection();
+    backends.wallpaper.clear_connection();
+    backends.shortcuts.clear_connection();
+    backends.screencast.picker().clear_connection();
+    backends.input_capture.unregister(&connection).await;
+    backends.wallpaper.unregister(&connection).await;
+    backends.inhibit.unregister(&connection).await;
+    backends.shortcuts.unregister(&connection).await;
     backends.screencast.shutdown_media();
     backends.wayland.shutdown();
     Ok(())
@@ -240,9 +271,9 @@ pub async fn run(cli: &Cli) -> Result<()> {
 
 // Keep all registrations alive through shutdown, dropping in reverse startup order.
 struct RegisteredBackends {
-    _input_capture: InputCaptureBackend,
+    input_capture: InputCaptureBackend,
     _remote_desktop: RemoteDesktopBackend,
-    _wallpaper: WallpaperBackend,
+    wallpaper: WallpaperBackend,
     inhibit: InhibitBackend,
     shortcuts: GlobalShortcutsBackend,
     _screenshot: ScreenshotBackend,
@@ -345,6 +376,7 @@ async fn register_backends(connection: &Connection) -> Result<RegisteredBackends
         connection.clone(),
         request_registry.clone(),
         session_registry.clone(),
+        screencast_backend.restore_store(),
         Arc::clone(&wayland),
     );
     input_capture_backend
@@ -355,9 +387,9 @@ async fn register_backends(connection: &Connection) -> Result<RegisteredBackends
         })?;
 
     Ok(RegisteredBackends {
-        _input_capture: input_capture_backend,
+        input_capture: input_capture_backend,
         _remote_desktop: remote_desktop_backend,
-        _wallpaper: wallpaper_backend,
+        wallpaper: wallpaper_backend,
         inhibit: inhibit_backend,
         shortcuts: global_shortcuts_backend,
         _screenshot: screenshot_backend,

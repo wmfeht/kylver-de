@@ -18,7 +18,7 @@ use zbus::{
 
 mod watcher;
 pub use watcher::SessionWatcherHandle;
-pub(crate) use watcher::spawn_disconnect_listener;
+pub(crate) use watcher::{spawn_disconnect_listener, spawn_pre_subscribed_disconnect_listener};
 
 pub const PORTAL_RESPONSE_SUCCESS: u32 = 0;
 

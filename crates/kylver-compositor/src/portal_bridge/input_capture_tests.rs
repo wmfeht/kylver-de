@@ -219,11 +219,16 @@ struct IcFixture {
     display: Display<KylverState>,
     state: KylverState,
     _server_client: Client,
+    _shell_server_client: Client,
     conn: Connection,
     queue: EventQueue<IcClient>,
     qh: QueueHandle<IcClient>,
     client: IcClient,
     _registry: wl_registry::WlRegistry,
+    shell_conn: Connection,
+    shell_queue: EventQueue<IcClient>,
+    shell_client: IcClient,
+    _shell_registry: wl_registry::WlRegistry,
 }
 
 impl IcFixture {
@@ -253,22 +258,39 @@ impl IcFixture {
         let (server_sock, client_sock) = UnixStream::pair().expect("socket pair");
         let _server_client = display
             .handle()
-            .insert_client(server_sock, Arc::new(ClientState::trusted_shell()))
-            .expect("insert client");
-        let conn = Connection::from_socket(client_sock).expect("connect");
+            .insert_client(server_sock, Arc::new(ClientState::trusted_portal()))
+            .expect("insert portal client");
+        let conn = Connection::from_socket(client_sock).expect("connect portal");
         let queue = conn.new_event_queue::<IcClient>();
         let qh = queue.handle();
         let client = IcClient::default();
         let _registry = conn.display().get_registry(&qh, ());
+
+        let (shell_srv, shell_cli) = UnixStream::pair().expect("shell socket pair");
+        let _shell_server_client = display
+            .handle()
+            .insert_client(shell_srv, Arc::new(ClientState::trusted_shell()))
+            .expect("insert shell client");
+        let shell_conn = Connection::from_socket(shell_cli).expect("connect shell");
+        let shell_queue = shell_conn.new_event_queue::<IcClient>();
+        let shell_qh = shell_queue.handle();
+        let shell_client = IcClient::default();
+        let _shell_registry = shell_conn.display().get_registry(&shell_qh, ());
+
         let mut fx = Self {
             display,
             state,
             _server_client,
+            _shell_server_client,
             conn,
             queue,
             qh,
             client,
             _registry,
+            shell_conn,
+            shell_queue,
+            shell_client,
+            _shell_registry,
         };
         fx.pump();
         fx
@@ -277,6 +299,7 @@ impl IcFixture {
     fn pump(&mut self) {
         for _ in 0..4 {
             let _ = self.conn.flush();
+            let _ = self.shell_conn.flush();
             self.display
                 .dispatch_clients(&mut self.state)
                 .expect("dispatch server");
@@ -287,6 +310,12 @@ impl IcFixture {
             self.queue
                 .dispatch_pending(&mut self.client)
                 .expect("dispatch client");
+            if let Some(guard) = self.shell_queue.prepare_read() {
+                let _ = guard.read();
+            }
+            self.shell_queue
+                .dispatch_pending(&mut self.shell_client)
+                .expect("dispatch shell client");
         }
     }
 
@@ -384,7 +413,7 @@ fn input_capture_barriers_crossing_forwarding_release_and_hotplug() {
         .expect("activated event");
     assert!(fx.state.is_input_capture_active());
     assert!(
-        fx.client
+        fx.shell_client
             .osd_commands
             .iter()
             .any(|s| s.contains("Input captured"))
@@ -505,7 +534,7 @@ fn input_capture_release_chord_vt_switch_lock_abort_and_cap_gating() {
     assert!(!fx.state.is_input_capture_active());
     assert!(fx.client.events.contains(&IcEvent::Disabled));
     assert!(
-        fx.client
+        fx.shell_client
             .osd_commands
             .iter()
             .any(|s| s.contains("Input capture released"))

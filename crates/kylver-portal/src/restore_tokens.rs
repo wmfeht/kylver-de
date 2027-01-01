@@ -488,12 +488,34 @@ impl RestoreTokenStore {
         Ok(Some(token))
     }
 
-    pub fn redeem(
+    pub fn redeem_if<T>(
         &mut self,
         app_id: &str,
         token: &str,
         now_unix_ms: u64,
-    ) -> Option<RestoreTokenRecord> {
+        validate: impl FnOnce(&RestoreTokenRecord) -> Option<T>,
+    ) -> Option<T> {
+        self.redeem_if_inner(app_id, token, now_unix_ms, false, validate)
+    }
+
+    pub fn redeem_and_consume_if<T>(
+        &mut self,
+        app_id: &str,
+        token: &str,
+        now_unix_ms: u64,
+        validate: impl FnOnce(&RestoreTokenRecord) -> Option<T>,
+    ) -> Option<T> {
+        self.redeem_if_inner(app_id, token, now_unix_ms, true, validate)
+    }
+
+    fn redeem_if_inner<T>(
+        &mut self,
+        app_id: &str,
+        token: &str,
+        now_unix_ms: u64,
+        consume_on_match: bool,
+        validate: impl FnOnce(&RestoreTokenRecord) -> Option<T>,
+    ) -> Option<T> {
         if token.is_empty() {
             return None;
         }
@@ -515,17 +537,36 @@ impl RestoreTokenStore {
                 None
             }
             Some((false, was_persistent)) => {
-                let updated = {
-                    let rec = self.entries.get_mut(&key)?;
-                    rec.updated_unix_ms = now_unix_ms;
-                    rec.clone()
+                let result = {
+                    let rec = self.entries.get(&key)?;
+                    validate(rec)?
                 };
-                if was_persistent && let Err(err) = self.save_persistent_to_disk() {
-                    debug!(error = %err, "failed to flush restore token LRU timestamp update");
+                if consume_on_match {
+                    let _ = self.entries.remove(&key);
+                } else if let Some(rec) = self.entries.get_mut(&key) {
+                    rec.updated_unix_ms = now_unix_ms;
                 }
-                Some(updated)
+                if was_persistent && let Err(err) = self.save_persistent_to_disk() {
+                    debug!(
+                        error = %err,
+                        consumed = consume_on_match,
+                        "failed to flush restore token update"
+                    );
+                }
+                Some(result)
             }
         }
+    }
+
+    pub fn redeem(
+        &mut self,
+        app_id: &str,
+        token: &str,
+        now_unix_ms: u64,
+    ) -> Option<RestoreTokenRecord> {
+        let mut updated = self.redeem_if(app_id, token, now_unix_ms, |rec| Some(rec.clone()))?;
+        updated.updated_unix_ms = now_unix_ms;
+        Some(updated)
     }
 
     pub fn revoke(&mut self, app_id: &str, token: &str) -> Result<bool, RestoreTokenError> {
@@ -624,11 +665,44 @@ impl RestoreTokenStore {
                 .then_with(|| a.token.cmp(&b.token))
         });
 
-        let payload = PersistedStoreFile {
-            version: RESTORE_TOKEN_SCHEMA_VERSION,
-            entries: persisted,
+        #[derive(Serialize)]
+        struct PersistedStoreFileRef<'a> {
+            version: u32,
+            entries: &'a [PersistedEntry],
+        }
+        let serialize_slice = |entries: &[PersistedEntry]| -> Result<Vec<u8>, RestoreTokenError> {
+            Ok(serde_json::to_vec_pretty(&PersistedStoreFileRef {
+                version: RESTORE_TOKEN_SCHEMA_VERSION,
+                entries,
+            })?)
         };
-        let json_bytes = serde_json::to_vec_pretty(&payload)?;
+        let full_bytes = serialize_slice(&persisted)?;
+        let json_bytes = if full_bytes.len() as u64 <= MAX_STORE_FILE_BYTES {
+            full_bytes
+        } else {
+            let mut lo = 1usize;
+            let mut hi = persisted.len();
+            let mut best: Option<Vec<u8>> = None;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let candidate = serialize_slice(&persisted[mid..])?;
+                if candidate.len() as u64 <= MAX_STORE_FILE_BYTES {
+                    best = Some(candidate);
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid - 1;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            best.ok_or_else(|| {
+                RestoreTokenError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "restore token store exceeds maximum serialized size",
+                ))
+            })?
+        };
 
         let suffix = generate_restore_token()?;
         let tmp_name = format!(
@@ -1034,5 +1108,95 @@ mod tests {
 
         let store = RestoreTokenStore::load_from_path(fifo_path, 1_700_000_000_000);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn redeem_if_leaves_timestamp_unchanged_on_predicate_reject() {
+        let mut store = RestoreTokenStore::in_memory();
+        let issued = store
+            .issue("com.example.App", monitor_record("DP-1", 1, 100), 100)
+            .expect("issue")
+            .expect("token");
+        let rejected: Option<u32> = store.redeem_if("com.example.App", &issued, 999, |_| None);
+        assert!(rejected.is_none());
+        let entry = store
+            .entries
+            .get(&("com.example.App".to_owned(), issued))
+            .expect("entry preserved");
+        assert_eq!(entry.updated_unix_ms, 100);
+    }
+
+    #[test]
+    fn save_evicts_oldest_entries_to_stay_under_max_store_file_bytes() {
+        let dir = TestTempDir::new("evict_max_bytes");
+        let path = dir.path.join("tokens.json");
+        let now = 1_700_000_000_000_u64;
+        let mut store = RestoreTokenStore::load_from_path(path.clone(), now);
+        let long_conn = "b".repeat(40_000);
+        for idx in 0..16_u64 {
+            let rec = RestoreTokenRecord::from_targets(
+                &[RestoreTargetSpec {
+                    target_kind: RestoreTargetKind::Monitor,
+                    connector_name: Some(format!("{long_conn}-{idx}")),
+                    target_app_id: None,
+                    window_title_hint: None,
+                }],
+                1,
+                PersistMode::Persistent,
+                now + idx,
+            )
+            .expect("record");
+            let _ = store
+                .issue(&format!("org.example.Evict{idx}"), rec, now + idx)
+                .expect("issue");
+        }
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.len() as u64 <= MAX_STORE_FILE_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("json");
+        let count = parsed["entries"].as_array().expect("entries").len();
+        assert!((1..16).contains(&count), "unexpected count {count}");
+    }
+
+    #[test]
+    fn redeem_and_consume_if_preserves_on_reject_and_deletes_on_match() {
+        let dir = TestTempDir::new("redeem_consume");
+        let path = dir.path.join("tokens.json");
+        let mut store = RestoreTokenStore::load_from_path(path.clone(), 100);
+        let issued = store
+            .issue(
+                "com.example.App",
+                monitor_record("DP-1", PERSIST_MODE_PERSISTENT, 100),
+                100,
+            )
+            .expect("issue")
+            .expect("token");
+
+        let rejected: Option<u32> =
+            store.redeem_and_consume_if("com.example.App", &issued, 200, |_| None);
+        assert!(rejected.is_none());
+        let entry = store
+            .entries
+            .get(&("com.example.App".to_owned(), issued.clone()))
+            .expect("entry preserved");
+        assert_eq!(entry.updated_unix_ms, 100);
+        assert!(
+            RestoreTokenStore::load_from_path(path.clone(), 200)
+                .entries
+                .contains_key(&("com.example.App".to_owned(), issued.clone()))
+        );
+
+        let matched = store
+            .redeem_and_consume_if("com.example.App", &issued, 300, |rec| Some(rec.cursor_mode));
+        assert_eq!(matched, Some(2));
+        assert!(
+            !store
+                .entries
+                .contains_key(&("com.example.App".to_owned(), issued.clone()))
+        );
+        assert!(
+            !RestoreTokenStore::load_from_path(path, 300)
+                .entries
+                .contains_key(&("com.example.App".to_owned(), issued))
+        );
     }
 }

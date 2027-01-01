@@ -21,7 +21,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use kylver_compositor::security_context::SecurityContextHost;
+use kylver_compositor::{
+    portal_bridge::MAX_CONCURRENT_WALLPAPER_REQUESTS, security_context::SecurityContextHost,
+    state::ClientState,
+};
 use kylver_portal::{
     InhibitBackend, PORTAL_BUS_NAME, PORTAL_INHIBIT_INTERFACE, PORTAL_OBJECT_PATH,
     PORTAL_WALLPAPER_INTERFACE, PortalWaylandClient, SessionRegistry, WallpaperBackend,
@@ -48,7 +51,7 @@ use super::{
         BridgePeer, CompositorServer, ControlledBehavior, ControlledBridgeServer,
         RegistryOnlyClient, WallpaperReply,
     },
-    fixtures::{WallpaperFixtures, count_entries, file_uri},
+    fixtures::{WallpaperFixtures, file_uri, verify_pinned_root},
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -219,6 +222,24 @@ pub fn probe_sandbox_gating(server: &mut CompositorServer) -> Result<(), (String
     sec_host.poll(&mut server.state, &dh);
     host.pump(server)
         .map_err(|e| ("sandbox-teardown".to_owned(), e))?;
+    let (global_name, global_version) =
+        crate::wayland_util::find_portal_bridge_global(&mut server.display, &mut server.state)?;
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        &mut server.display,
+        &mut server.state,
+        ClientState::default(),
+        "unsandboxed-non-portal",
+        global_name,
+        global_version,
+    )?;
+    crate::wayland_util::assert_client_cannot_see_or_bind_portal_bridge(
+        &mut server.display,
+        &mut server.state,
+        ClientState::trusted_shell(),
+        "trusted-shell-non-portal",
+        global_name,
+        global_version,
+    )?;
     Ok(())
 }
 
@@ -586,6 +607,25 @@ pub fn probe_persisted_targets(fixtures: &WallpaperFixtures) -> Result<(), (Stri
         .to_string_lossy()
         .into_owned();
 
+    let active_preset = server.state.theme_store.snapshot().active_preset.clone();
+    server
+        .state
+        .theme_store
+        .persist_user_wallpaper_update(&active_preset, false, |entry| {
+            entry.mode = kylver_tokens::WallpaperMode::PerMonitor;
+            entry.outputs.push(kylver_tokens::OutputWallpaperEntry {
+                monitor: kylver_tokens::MonitorSelector::by_connector("DP-1"),
+                path: "/tmp/stale-dp1.png".to_owned(),
+                fit: kylver_tokens::WallpaperFit::Cover,
+            });
+            entry.lockscreen = Some(kylver_tokens::WallpaperImage {
+                path: "/tmp/stale-lock.png".to_owned(),
+                fit: kylver_tokens::WallpaperFit::Cover,
+            });
+        })
+        .map_err(|e| ("persist-seed".to_owned(), e.to_string()))?;
+    let _ = server.state.theme_store.reload();
+
     let send_and_expect_done = |peer: &mut BridgePeer,
                                 server: &mut CompositorServer,
                                 tag: u64,
@@ -599,8 +639,18 @@ pub fn probe_persisted_targets(fixtures: &WallpaperFixtures) -> Result<(), (Stri
             &peer.qh,
             tag,
         );
-        peer.pump(server)
-            .map_err(|e| ("persist-pump".to_owned(), e))?;
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        while peer.state.wallpaper_replies.is_empty() {
+            peer.pump(server)
+                .map_err(|e| ("persist-pump".to_owned(), e))?;
+            if Instant::now() >= deadline {
+                return Err((
+                    "persist-timeout".to_owned(),
+                    format!("timed out waiting for Done({tag})"),
+                ));
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
         req.destroy();
         match peer.state.wallpaper_replies.pop() {
             Some((t, WallpaperReply::Done)) if t == tag => Ok(()),
@@ -622,6 +672,14 @@ pub fn probe_persisted_targets(fixtures: &WallpaperFixtures) -> Result<(), (Stri
         != Some(bg.as_str())
     {
         return Err(("persist-bg".to_owned(), "background not applied".to_owned()));
+    }
+    let after_bg_toml =
+        fs::read_to_string(&wp_state).map_err(|e| ("persist-bg-read".to_owned(), e.to_string()))?;
+    if after_bg_toml.contains("/tmp/stale-dp1.png") || !after_bg_toml.contains("mode = \"same\"") {
+        return Err((
+            "persist-per-monitor-switch".to_owned(),
+            format!("PerMonitor->Same did not clear outputs: {after_bg_toml}"),
+        ));
     }
     send_and_expect_done(&mut peer, &mut server, 2, &lock, WireTarget::Lockscreen)?;
     if server.state.lockscreen_wallpaper_path().as_deref() != Some(lock.as_str())
@@ -870,9 +928,7 @@ async fn run_dbus_wire_client(
     if code != PORTAL_RESPONSE_OTHER {
         return Err(format!("missing PortalPicker expected 2, got {code}"));
     }
-    if count_entries(preview_root)? != 0 {
-        return Err("missing PortalPicker leaked preview temp files".to_owned());
-    }
+    verify_pinned_root(preview_root)?;
 
     let picker_conn = zbus::connection::Builder::address(address)
         .map_err(|e| e.to_string())?
@@ -984,9 +1040,10 @@ async fn run_dbus_wire_client(
     if code != PORTAL_RESPONSE_SUCCESS {
         return Err(format!("preview approve expected 0, got {code}"));
     }
-    if Path::new(&ppath).exists() || count_entries(preview_root)? != 0 {
+    if Path::new(&ppath).exists() {
         return Err("preview approve leaked temp file or dir".to_owned());
     }
+    verify_pinned_root(preview_root)?;
 
     let cancel_h = OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/dw_wp_can")
         .map_err(|e| e.to_string())?;
@@ -1024,9 +1081,10 @@ async fn run_dbus_wire_client(
     if code != PORTAL_RESPONSE_CANCELLED {
         return Err(format!("preview cancel expected 1, got {code}"));
     }
-    if Path::new(&ppath).exists() || count_entries(preview_root)? != 0 {
+    if Path::new(&ppath).exists() {
         return Err("preview cancel leaked temp file or dir".to_owned());
     }
+    verify_pinned_root(preview_root)?;
 
     let client_b = zbus::connection::Builder::address(address)
         .map_err(|e| e.to_string())?
@@ -1101,9 +1159,10 @@ async fn run_dbus_wire_client(
     if code != PORTAL_RESPONSE_CANCELLED {
         return Err(format!("Request.Close expected 1, got {code}"));
     }
-    if Path::new(&ppath).exists() || count_entries(preview_root)? != 0 {
+    if Path::new(&ppath).exists() {
         return Err("Request.Close leaked temp preview file or dir".to_owned());
     }
+    verify_pinned_root(preview_root)?;
     if inhibit.active_inhibit_count() != 1 || requests.active_count() != 0 {
         return Err(format!(
             "unexpected counts after dbus wire: inhibits={} requests={}",
@@ -1209,19 +1268,233 @@ pub fn probe_dbus_wire(fixtures: &WallpaperFixtures) -> Result<(), (String, Stri
             format!("leaked {remaining_inhibits} inhibits"),
         ));
     }
-    let want_bg = fs::canonicalize(&fixtures.valid_png_small)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    let want_lock = fs::canonicalize(&fixtures.valid_png_large)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    if bg_path != want_bg || lock_path != want_lock {
+    let want_bg_bytes = fs::read(&fixtures.valid_png_small)
+        .map_err(|e| ("dbus-src-bg".to_owned(), e.to_string()))?;
+    let want_lock_bytes = fs::read(&fixtures.valid_png_large)
+        .map_err(|e| ("dbus-src-lk".to_owned(), e.to_string()))?;
+    let (Some(got_bg), Some(got_lock)) = (bg_path, lock_path) else {
+        return Err((
+            "dbus-target-missing".to_owned(),
+            "missing bg or lockscreen path after dbus wire probe".to_owned(),
+        ));
+    };
+    let got_bg_bytes = fs::read(&got_bg).map_err(|e| ("dbus-read-bg".to_owned(), e.to_string()))?;
+    let got_lock_bytes =
+        fs::read(&got_lock).map_err(|e| ("dbus-read-lk".to_owned(), e.to_string()))?;
+    let bg_mode = fs::metadata(&got_bg)
+        .map_err(|e| ("dbus-stat-bg".to_owned(), e.to_string()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    let lock_mode = fs::metadata(&got_lock)
+        .map_err(|e| ("dbus-stat-lk".to_owned(), e.to_string()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    if got_bg
+        == fs::canonicalize(&fixtures.valid_png_small)
+            .unwrap_or_default()
+            .to_string_lossy()
+        || got_lock
+            == fs::canonicalize(&fixtures.valid_png_large)
+                .unwrap_or_default()
+                .to_string_lossy()
+        || bg_mode != 0o600
+        || lock_mode != 0o600
+        || got_bg_bytes != want_bg_bytes
+        || got_lock_bytes != want_lock_bytes
+    {
         return Err((
             "dbus-target-mismatch".to_owned(),
             format!(
-                "got bg={bg_path:?} lock={lock_path:?}, want bg={want_bg:?} lock={want_lock:?}"
+                "unexpected pinned bg={got_bg} (mode {bg_mode:o}) lock={got_lock} (mode {lock_mode:o})"
             ),
         ));
     }
     Ok(())
+}
+
+pub fn probe_concurrency_and_pinning(fixtures: &WallpaperFixtures) -> Result<(), (String, String)> {
+    let dir = TempDir::new().map_err(|e| ("conc-tmp".to_owned(), e.to_string()))?;
+    let sock_path = dir.path().join("conc.sock");
+    let mut server = CompositorServer::start(sock_path.clone(), "tear-wp-conc")
+        .map_err(|e| ("conc-srv".to_owned(), e))?;
+    let mut peer = BridgePeer::connect(&mut server).map_err(|e| ("conc-peer".to_owned(), e))?;
+    let mgr = peer.manager().map_err(|e| ("conc-mgr".to_owned(), e))?;
+    let _inhibit = mgr.create_inhibit_handle(
+        "org.tear.Sibling".to_owned(),
+        "conc".to_owned(),
+        kylver_portal::inhibit::INHIBIT_FLAG_IDLE,
+        &peer.qh,
+        (),
+    );
+    let src = fs::canonicalize(&fixtures.valid_png_large)
+        .map_err(|e| ("conc-canon".to_owned(), e.to_string()))?
+        .to_string_lossy()
+        .into_owned();
+    let total_reqs = MAX_CONCURRENT_WALLPAPER_REQUESTS + 4;
+    let mut reqs = Vec::with_capacity(total_reqs);
+    for idx in 0..total_reqs {
+        reqs.push(mgr.set_wallpaper(
+            "org.tear.Burst".to_owned(),
+            src.clone(),
+            WireTarget::Background,
+            &peer.qh,
+            u64::try_from(idx + 1).unwrap_or(1),
+        ));
+    }
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    while peer.state.wallpaper_replies.len() < total_reqs {
+        peer.pump(&mut server)
+            .map_err(|e| ("conc-pump".to_owned(), e))?;
+        if Instant::now() >= deadline {
+            return Err((
+                "conc-timeout".to_owned(),
+                format!(
+                    "only got {}/{} replies in burst",
+                    peer.state.wallpaper_replies.len(),
+                    total_reqs
+                ),
+            ));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let limit_exceeded_count = peer
+        .state
+        .wallpaper_replies
+        .iter()
+        .filter(|(_, r)| matches!(r, WallpaperReply::Failed(5, _)))
+        .count();
+    if limit_exceeded_count == 0 {
+        return Err((
+            "conc-missing-limit-exceeded".to_owned(),
+            format!(
+                "expected ErrorCode::LimitExceeded (5) on burst of {total_reqs} (> {MAX_CONCURRENT_WALLPAPER_REQUESTS}), got {:?}",
+                peer.state.wallpaper_replies
+            ),
+        ));
+    }
+    if server.state.idle_tracker.portal_inhibitor_count() != 1 {
+        return Err((
+            "conc-sibling-inhibit-lost".to_owned(),
+            "burst LimitExceeded broke sibling inhibit handle".to_owned(),
+        ));
+    }
+    drop(reqs);
+    drop(peer);
+    let _ = server.pump_once();
+
+    let wayland = Arc::new(
+        PortalWaylandClient::connect_socket(sock_path)
+            .map_err(|e| ("conc-wl".to_owned(), e.to_string()))?,
+    );
+    server
+        .pump_until(PROBE_TIMEOUT, |_| {
+            wayland.is_connected() && wayland.bridge_manager_version() >= 2
+        })
+        .map_err(|e| ("conc-wl-wait".to_owned(), e))?;
+    let dbus = DbusDaemonGuard::spawn().map_err(|e| ("conc-dbus".to_owned(), e))?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .map_err(|e| ("conc-rt".to_owned(), e.to_string()))?;
+    let preview_root = dir.path().join("pin-root");
+    let small_uri = file_uri(&fixtures.valid_png_small);
+    let large_uri = file_uri(&fixtures.valid_png_large);
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let wl_bg = Arc::clone(&wayland);
+    let addr = dbus.address.clone();
+    let worker = thread::spawn(move || {
+        let res = rt.block_on(async move {
+            let conn = zbus::connection::Builder::address(addr.as_str())
+                .map_err(|e| e.to_string())?
+                .name(PORTAL_BUS_NAME)
+                .map_err(|e| e.to_string())?
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let requests = RequestRegistry::new();
+            let wp = WallpaperBackend::live(conn.clone(), requests.clone(), wl_bg)
+                .with_preview_root(preview_root.clone());
+            wp.register(&conn).await.map_err(|e| e.to_string())?;
+            let cli = zbus::connection::Builder::address(addr.as_str())
+                .map_err(|e| e.to_string())?
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let proxy = zbus::proxy::Builder::<DbusProxy<'static>>::new(&cli)
+                .destination(PORTAL_BUS_NAME)
+                .map_err(|e| e.to_string())?
+                .path(PORTAL_OBJECT_PATH)
+                .map_err(|e| e.to_string())?
+                .interface(PORTAL_WALLPAPER_INTERFACE)
+                .map_err(|e| e.to_string())?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let _: u32 = proxy
+                .get_property("version")
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let mut tasks = Vec::new();
+            for idx in 0..6_u32 {
+                let wp_c = wp.clone();
+                let uri = if idx % 2 == 0 {
+                    small_uri.clone()
+                } else {
+                    large_uri.clone()
+                };
+                let h = OwnedObjectPath::try_from(format!(
+                    "/org/freedesktop/portal/desktop/request/conc_sem_{idx}"
+                ))
+                .map_err(|e| e.to_string())?;
+                tasks.push(tokio::spawn(async move {
+                    wp_c.set_wallpaper_uri(
+                        PortalCallContext::local(),
+                        h,
+                        "org.tear.Sem".to_owned(),
+                        String::new(),
+                        uri,
+                        make_opts(Some("background"), false),
+                    )
+                    .await
+                }));
+            }
+            for task in tasks {
+                let code = task.await.map_err(|e| e.to_string())?;
+                if code != PORTAL_RESPONSE_SUCCESS {
+                    return Err(format!(
+                        "concurrent same-image set_wallpaper_uri returned {code}"
+                    ));
+                }
+            }
+            if requests.active_count() != 0 {
+                return Err("concurrent wallpaper calls leaked requests".to_owned());
+            }
+            verify_pinned_root(&preview_root)?;
+            wp.clear_connection();
+            wp.unregister(&conn).await;
+            if proxy.get_property::<u32>("version").await.is_ok() {
+                return Err("Wallpaper interface remained after unregister()".to_owned());
+            }
+            Ok(())
+        });
+        done_bg.store(true, Ordering::Release);
+        res
+    });
+    while !done.load(Ordering::Acquire) {
+        server
+            .pump_once()
+            .map_err(|e| ("conc-srv-pump".to_owned(), e))?;
+        thread::sleep(Duration::from_millis(2));
+    }
+    let res = worker
+        .join()
+        .map_err(|_| ("conc-join".to_owned(), "conc worker panicked".to_owned()))?;
+    wayland.shutdown();
+    res.map_err(|e| ("conc-sem-pin".to_owned(), e))
 }

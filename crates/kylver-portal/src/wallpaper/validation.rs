@@ -3,7 +3,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::{Cursor, Read},
-    os::unix::fs::OpenOptionsExt,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -36,6 +36,8 @@ pub enum WallpaperValidationError {
 pub struct ValidatedWallpaper {
     pub canonical_path: PathBuf,
     pub filename: String,
+    pub extension: String,
+    pub validated_bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub preview_png: Option<Vec<u8>>,
@@ -100,9 +102,12 @@ pub fn parse_file_uri(uri: &str) -> Result<PathBuf, WallpaperValidationError> {
             "URI contains control characters".to_owned(),
         ));
     }
-    let rest = uri.strip_prefix("file://").ok_or_else(|| {
-        WallpaperValidationError::InvalidUri("only file:// URIs are allowed".to_owned())
-    })?;
+    if uri.len() < 7 || !uri[..7].eq_ignore_ascii_case("file://") {
+        return Err(WallpaperValidationError::InvalidUri(
+            "only file:// URIs are allowed".to_owned(),
+        ));
+    }
+    let rest = &uri[7..];
     if rest.contains(['?', '#']) {
         return Err(WallpaperValidationError::InvalidUri(
             "file:// URI must not include query or fragment components".to_owned(),
@@ -171,7 +176,7 @@ fn is_supported_format(format: ImageFormat) -> bool {
     )
 }
 
-fn read_regular_file_bounded(path: &Path) -> Result<Vec<u8>, WallpaperValidationError> {
+fn read_regular_file_bounded(path: &Path) -> Result<(Vec<u8>, PathBuf), WallpaperValidationError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -201,6 +206,19 @@ fn read_regular_file_bounded(path: &Path) -> Result<Vec<u8>, WallpaperValidation
             actual: len,
         });
     }
+    let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let canonical_path = fs::read_link(&fd_link).map_err(|err| {
+        WallpaperValidationError::InvalidPath(format!("failed to resolve opened fd: {err}"))
+    })?;
+    if canonical_path
+        .as_os_str()
+        .as_encoded_bytes()
+        .ends_with(b" (deleted)")
+    {
+        return Err(WallpaperValidationError::InvalidPath(
+            "wallpaper file was unlinked during validation".to_owned(),
+        ));
+    }
     let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0).min(1024 * 1024));
     let read_limit = MAX_WALLPAPER_FILE_BYTES + 1;
     let _ = file.take(read_limit).read_to_end(&mut bytes)?;
@@ -211,7 +229,7 @@ fn read_regular_file_bounded(path: &Path) -> Result<Vec<u8>, WallpaperValidation
             actual,
         });
     }
-    Ok(bytes)
+    Ok((bytes, canonical_path))
 }
 
 fn validate_dimensions(width: u32, height: u32) -> Result<(), WallpaperValidationError> {
@@ -253,6 +271,28 @@ fn encode_preview_png(image: &DynamicImage) -> Result<Vec<u8>, WallpaperValidati
     Ok(out)
 }
 
+fn is_unsafe_filename_char(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+fn format_extension(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::WebP => "webp",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Gif => "gif",
+        _ => "img",
+    }
+}
+
 pub fn validate_wallpaper_file(
     path: &Path,
     build_preview: bool,
@@ -262,7 +302,7 @@ pub fn validate_wallpaper_file(
             "unsupported wallpaper file extension".to_owned(),
         ));
     }
-    let bytes = read_regular_file_bounded(path)?;
+    let (bytes, canonical_path) = read_regular_file_bounded(path)?;
     let mut header_reader = ImageReader::new(Cursor::new(&bytes))
         .with_guessed_format()
         .map_err(|err| WallpaperValidationError::UnsupportedImage(err.to_string()))?;
@@ -297,7 +337,6 @@ pub fn validate_wallpaper_file(
         None
     };
 
-    let canonical_path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let canonical_str = canonical_path.to_str().ok_or_else(|| {
         WallpaperValidationError::InvalidPath("canonical path is not valid UTF-8".to_owned())
     })?;
@@ -313,13 +352,15 @@ pub fn validate_wallpaper_file(
         .filter(|name| !name.is_empty())
         .unwrap_or("wallpaper")
         .chars()
-        .filter(|&ch| !ch.is_control())
+        .filter(|&ch| !is_unsafe_filename_char(ch))
         .take(256)
         .collect();
 
     Ok(ValidatedWallpaper {
         canonical_path,
         filename,
+        extension: format_extension(format).to_owned(),
+        validated_bytes: bytes,
         width,
         height,
         preview_png,

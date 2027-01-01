@@ -30,6 +30,40 @@ where
     }
 }
 
+pub(crate) fn spawn_pre_subscribed_disconnect_listener<F, Fut>(
+    mut owner_stream: zbus::fdo::NameOwnerChangedStream,
+    on_disconnect: F,
+) -> SessionWatcherHandle
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        while !*shutdown_rx.borrow() {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                maybe_msg = owner_stream.next() => {
+                    let Some(msg) = maybe_msg else {
+                        break;
+                    };
+                    if let Some(owner) = parse_disconnect_owner(&msg) {
+                        on_disconnect(owner).await;
+                    }
+                }
+            }
+        }
+    });
+    SessionWatcherHandle {
+        shutdown_tx,
+        task: Some(task),
+    }
+}
+
 impl SessionRegistry {
     #[must_use]
     pub fn spawn_owner_disconnect_watcher(&self, connection: Connection) -> SessionWatcherHandle {

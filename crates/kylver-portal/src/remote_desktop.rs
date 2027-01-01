@@ -400,16 +400,13 @@ impl RemoteDesktopBackend {
             };
             (Arc::clone(&started.translator), vi_id)
         };
-        let mut cmds = {
-            let mut tr = translator
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut out = tr.translate(event);
-            if append_pointer_frame && !out.is_empty() {
-                out.extend(tr.translate(NormalizedInputEvent::PointerFrame));
-            }
-            out
-        };
+        let mut tr = translator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cmds = tr.translate(event);
+        if append_pointer_frame && !cmds.is_empty() {
+            cmds.extend(tr.translate(NormalizedInputEvent::PointerFrame));
+        }
         if !cmds.is_empty() {
             let _ = self
                 .wayland
@@ -472,12 +469,12 @@ impl RemoteDesktopBackend {
             task.abort();
         }
         if had_prev {
-            // prev_task.abort() stops run_eis_loop before its trailing release_all_inputs().
-            let cmds = eis_cfg
+            // Hold translator lock through non-blocking send so aborted EIS loops cannot reorder releases.
+            let mut tr = eis_cfg
                 .translator
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .release_all(now_ms());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let cmds = tr.release_all(now_ms());
             if !cmds.is_empty() {
                 let _ = self
                     .wayland

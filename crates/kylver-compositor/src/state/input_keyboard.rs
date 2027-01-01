@@ -593,6 +593,7 @@ impl KylverState {
     ) -> FilterResult<Vec<Action>> {
         let mod_sym = keysym_handle.modified_sym();
         if let Some(vt) = vt_switch_target(mod_sym.raw()) {
+            self.hotkeys.taint_lone_modifiers();
             self.pending_vt_switch = Some(vt);
             return FilterResult::Intercept(Vec::new());
         }
@@ -944,7 +945,8 @@ impl KylverState {
             is_virtual,
             prev_modifiers,
             suppressed_release: outcome.suppressed_release,
-            skip_capture_mods: outcome.release_input_capture,
+            skip_capture_mods: outcome.release_input_capture
+                || outcome.forward_input_capture_key.is_some(),
             serial,
         });
         if key_state == KeyState::Pressed && !outcome.suppress_idle_wake {

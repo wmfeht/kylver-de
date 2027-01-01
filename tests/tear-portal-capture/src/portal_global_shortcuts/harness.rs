@@ -50,7 +50,9 @@ use super::{
         PortalShortcutSlot, PromptMode, TriggerSpec, XX_CLIENT_COUNT,
     },
     clients::{CompositorServer, SurfacePeer, XxPeer, inject_pointer_axis},
-    probes::{probe_security_context_gating, probe_trigger_policy_matrix},
+    probes::{
+        probe_bridge_limits_and_cleanup, probe_security_context_gating, probe_trigger_policy_matrix,
+    },
 };
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -296,6 +298,7 @@ pub struct PortalGlobalShortcutsApp {
     now_ms: u32,
     next_seq: u64,
     next_server_id: u64,
+    hardening_probed: bool,
     pub err: Option<(String, String)>,
 }
 
@@ -430,6 +433,7 @@ impl PortalGlobalShortcutsApp {
             now_ms: 100,
             next_seq: 1,
             next_server_id: 1,
+            hardening_probed: false,
             err: None,
         })
     }
@@ -758,6 +762,12 @@ impl PortalGlobalShortcutsApp {
             GlobalShortcutsAction::ProbeRevokeSurvivesRestart => {
                 self.act_probe_revoke_survives_restart()
             }
+            GlobalShortcutsAction::ProbeBridgeLimitsAndCleanup => {
+                probe_bridge_limits_and_cleanup(&mut self.server)
+            }
+            GlobalShortcutsAction::ProbeStoreAndLifecycleHardening => {
+                self.act_probe_store_and_lifecycle_hardening()
+            }
         }
     }
 
@@ -1018,30 +1028,6 @@ impl PortalGlobalShortcutsApp {
         })
     }
 
-    fn apply_portal_model_bindings(&mut self, sess: u8) {
-        let Some(ms) = self.portal_sessions.get(&sess) else {
-            return;
-        };
-        let desired_map = ms.bindings.clone();
-        self.bindings
-            .retain(|_, mb| !matches!(mb.owner, Owner::Portal { sess: s, .. } if s == sess));
-        for (sc, trig) in desired_map {
-            let blocked_by_comp = trig == CanonicalTrigger::FnF9 && self.override_f9;
-            if blocked_by_comp || self.bindings.contains_key(&trig) {
-                continue;
-            }
-            self.bindings.insert(
-                trig,
-                ModelBinding {
-                    owner: Owner::Portal { sess, sc },
-                    trigger: trig,
-                    held_by_keycode: None,
-                    held_by_button: None,
-                },
-            );
-        }
-    }
-
     fn act_portal_bind(
         &mut self,
         sess: u8,
@@ -1141,15 +1127,25 @@ impl PortalGlobalShortcutsApp {
     }
 
     fn sync_portal_model_with_actual(&mut self, sess: u8) {
-        // After BindFailed / conflict on the compositor, remove failed shortcut from model bindings.
-        let summaries = self.server.state.hotkeys.summaries();
-        let active_triggers: BTreeSet<String> = summaries.into_iter().map(|s| s.trigger).collect();
-        self.bindings.retain(|trig, mb| {
-            if matches!(mb.owner, Owner::Portal { sess: s, .. } if s == sess) {
-                active_triggers.contains(trig.as_portal_str())
-            } else {
-                true
-            }
+        let Some(app_id) = self.portal_sessions.get(&sess).map(|ms| ms.app.app_id()) else {
+            return;
+        };
+        let active_keys: BTreeSet<(String, String, String)> = self
+            .server
+            .state
+            .hotkeys
+            .summaries()
+            .into_iter()
+            .filter(|s| s.source == AppHotkeySource::Portal)
+            .map(|s| (s.app_id, s.shortcut_id, s.trigger))
+            .collect();
+        self.bindings.retain(|trig, mb| match mb.owner {
+            Owner::Portal { sess: s, sc } if s == sess => active_keys.contains(&(
+                app_id.to_owned(),
+                sc.id().to_owned(),
+                trig.as_portal_str().to_owned(),
+            )),
+            _ => true,
         });
     }
 
@@ -1392,11 +1388,30 @@ impl PortalGlobalShortcutsApp {
                 }
             }
         }
+        self.pump_all(30)?;
+        let active_keys: BTreeSet<(String, String, String)> = self
+            .server
+            .state
+            .hotkeys
+            .summaries()
+            .into_iter()
+            .filter(|s| s.source == AppHotkeySource::Portal)
+            .map(|s| (s.app_id, s.shortcut_id, s.trigger))
+            .collect();
         for sess in affected {
+            let app_id = self.portal_sessions[&sess].app.app_id();
             let desired = self.portal_sessions[&sess].bindings.clone();
             for (sc, trig) in desired {
                 let blocked_by_comp = trig == CanonicalTrigger::FnF9 && self.override_f9;
-                if blocked_by_comp || self.bindings.contains_key(&trig) {
+                let key = (
+                    app_id.to_owned(),
+                    sc.id().to_owned(),
+                    trig.as_portal_str().to_owned(),
+                );
+                if blocked_by_comp
+                    || self.bindings.contains_key(&trig)
+                    || !active_keys.contains(&key)
+                {
                     continue;
                 }
                 self.bindings.insert(
@@ -1410,7 +1425,6 @@ impl PortalGlobalShortcutsApp {
                 );
             }
         }
-        self.pump_all(30)?;
         for sess in self.portal_sessions.keys().copied().collect::<Vec<_>>() {
             self.sync_portal_model_with_actual(sess);
         }
@@ -1452,7 +1466,16 @@ impl PortalGlobalShortcutsApp {
                 format!("AppShortcutRevoke({raw_id}) failed: {response:?}"),
             ));
         }
-        self.pump_all(30)?;
+        if let Some(Owner::Portal { sess, .. }) = mb.as_ref().map(|m| m.owner)
+            && let Some(ms) = self.portal_sessions.get(&sess)
+        {
+            let target_path = ms.session_path.to_string();
+            let _ = self.pump_until_pred(SYNC_TIMEOUT, |app| {
+                app.signals.changed.iter().any(|(s, _)| s == &target_path)
+            });
+        } else {
+            self.pump_all(30)?;
+        }
         if let Some(mb) = mb {
             match mb.owner {
                 Owner::Xx { client, slot } => {
@@ -1632,6 +1655,8 @@ impl PortalGlobalShortcutsApp {
                 } else {
                     self.inhibited = self.surface.data.inhibitor_active;
                 }
+            } else if matches!(key, InputKey::FnF9) && self.override_f9 && !self.locked {
+                self.inhibited = self.surface.data.inhibitor_active;
             }
         }
         Ok(())
@@ -1729,12 +1754,12 @@ impl PortalGlobalShortcutsApp {
         self.held_buttons.insert(code);
         self.pump_all(20)?;
 
-        // Button hotkeys ignore keyboard-shortcuts-inhibit-v1 (#881), respect lock and exact modifiers.
+        // Button hotkeys ignore keyboard-shortcuts-inhibit-v1 (#881), respect lock, overview (#911 L1), and exact modifiers.
         let no_mods = !self.held_keys.contains(&EV_LEFTSHIFT)
             && self.ctrl_ref == 0
             && self.alt_ref == 0
             && self.meta_ref == 0;
-        let active_owner = if !self.locked && no_mods {
+        let active_owner = if !self.locked && !self.overview && no_mods {
             btn.canonical_trigger()
                 .and_then(|tr| self.bindings.get(&tr).cloned())
         } else {
@@ -1829,6 +1854,9 @@ impl PortalGlobalShortcutsApp {
             return Ok(());
         }
         let next = !self.inhibited;
+        if next && self.server.state.keyboard.current_focus().is_none() {
+            return Ok(());
+        }
         self.surface
             .set_inhibit(next)
             .map_err(|e| ("toggle-inhibit".to_owned(), e))?;
@@ -2004,14 +2032,7 @@ impl PortalGlobalShortcutsApp {
                 && app.server.state.portal_bridge.hotkey_session_count() == expected_sessions
         })?;
 
-        let sessions: Vec<u8> = self.portal_sessions.keys().copied().collect();
-        for sess in sessions {
-            self.apply_portal_model_bindings(sess);
-        }
         self.pump_all(30)?;
-        for sess in self.portal_sessions.keys().copied().collect::<Vec<_>>() {
-            self.sync_portal_model_with_actual(sess);
-        }
         let summaries = self.server.state.hotkeys.summaries();
         let cfg = self.store.load();
         for s in &summaries {
@@ -2025,6 +2046,31 @@ impl PortalGlobalShortcutsApp {
                             s.app_id, s.shortcut_id, s.trigger
                         ),
                     ));
+                }
+                if let Some((&sess, sc)) = self.portal_sessions.iter().find_map(|(sess, ms)| {
+                    if ms.app.app_id() != s.app_id {
+                        return None;
+                    }
+                    let slot = if s.shortcut_id == "ptt" {
+                        PortalShortcutSlot::Ptt
+                    } else if s.shortcut_id == "overlay" {
+                        PortalShortcutSlot::Overlay
+                    } else {
+                        return None;
+                    };
+                    let trig = ms.bindings.get(&slot)?;
+                    (trig.as_portal_str() == s.trigger).then_some((sess, slot))
+                }) && let Some(trig) = self.portal_sessions[&sess].bindings.get(&sc).copied()
+                {
+                    self.bindings.insert(
+                        trig,
+                        ModelBinding {
+                            owner: Owner::Portal { sess, sc },
+                            trigger: trig,
+                            held_by_keycode: None,
+                            held_by_button: None,
+                        },
+                    );
                 }
             }
         }
@@ -2172,6 +2218,349 @@ impl PortalGlobalShortcutsApp {
                     ));
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn act_probe_store_and_lifecycle_hardening(&mut self) -> Result<(), (String, String)> {
+        if self.hardening_probed {
+            return Ok(());
+        }
+        self.hardening_probed = true;
+        struct WaitCancelPrompt {
+            entered: Arc<tokio::sync::Notify>,
+            cancelled: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl GlobalShortcutsPromptClient for WaitCancelPrompt {
+            fn prompt_shortcuts<'a>(
+                &'a self,
+                _request_id: &'a str,
+                _app_id: &'a str,
+                _configure_only: bool,
+                _items: &'a [ShortcutApprovalItem],
+                cancel_token: &'a RequestCancelToken,
+            ) -> PromptFuture<'a, Result<Option<Vec<ShortcutApprovalDecision>>, ShortcutsPromptError>>
+            {
+                let entered = Arc::clone(&self.entered);
+                let cancelled = Arc::clone(&self.cancelled);
+                Box::pin(async move {
+                    entered.notify_one();
+                    cancel_token.cancelled().await;
+                    cancelled.store(true, std::sync::atomic::Ordering::Release);
+                    Ok(None)
+                })
+            }
+        }
+
+        let dir = TempDir::new().map_err(|e| ("gs-harden-tmp".to_owned(), e.to_string()))?;
+        let store_path = dir.path().join("app-shortcuts.toml");
+        let store = AppShortcutsStore::at_path(store_path.clone());
+        store
+            .update(|cfg| {
+                cfg.upsert_shortcut(
+                    "org.tear.Seed",
+                    "ptt",
+                    "Seed PTT".to_owned(),
+                    "CTRL+ALT+m".to_owned(),
+                    true,
+                );
+            })
+            .map_err(|e| ("gs-store-seed".to_owned(), e.to_string()))?;
+        let corrupt_bytes = "not valid = [toml\n";
+        std::fs::write(&store_path, corrupt_bytes)
+            .map_err(|e| ("gs-store-corrupt".to_owned(), e.to_string()))?;
+        if store
+            .update(|cfg| {
+                cfg.upsert_shortcut(
+                    "org.tear.Other",
+                    "x",
+                    "X".to_owned(),
+                    "F24".to_owned(),
+                    true,
+                );
+            })
+            .is_ok()
+        {
+            return Err((
+                "gs-store-wiped-corrupt".to_owned(),
+                "store.update succeeded and risked wiping corrupt app-shortcuts.toml".to_owned(),
+            ));
+        }
+        let after_bytes = std::fs::read_to_string(&store_path)
+            .map_err(|e| ("gs-store-reread".to_owned(), e.to_string()))?;
+        if after_bytes != corrupt_bytes {
+            return Err((
+                "gs-store-modified-corrupt".to_owned(),
+                format!("corrupt config was overwritten: {after_bytes:?}"),
+            ));
+        }
+        if store.reload_if_changed().is_some() {
+            return Err((
+                "gs-store-reload-corrupt".to_owned(),
+                "reload_if_changed returned Some on corrupt TOML".to_owned(),
+            ));
+        }
+
+        let clean_path = dir.path().join("clean-shortcuts.toml");
+        let clean_store = AppShortcutsStore::at_path(clean_path.clone());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wait_prompt = Arc::new(WaitCancelPrompt {
+            entered: Arc::clone(&entered),
+            cancelled: Arc::clone(&cancelled),
+        });
+        let sessions = SessionRegistry::new();
+        let sock_path = dir.path().join("gs-harden.sock");
+        let kb_path = dir.path().join("kb.toml");
+        let s_sock = dir.path().join("s.sock");
+        std::fs::write(&kb_path, "[bindings]\n")
+            .map_err(|e| ("gs-harden-kb".to_owned(), e.to_string()))?;
+        let mut srv = CompositorServer::start(sock_path.clone(), kb_path, s_sock, "tear-gs-harden")
+            .map_err(|e| ("gs-harden-srv".to_owned(), e))?;
+        let wl = Arc::new(
+            PortalWaylandClient::connect_socket(sock_path)
+                .map_err(|e| ("gs-harden-wl".to_owned(), e.to_string()))?,
+        );
+        wait_server_until(&mut srv, SYNC_TIMEOUT, |_| {
+            wl.is_connected() && wl.bridge_manager_version() >= 3
+        })
+        .map_err(|e| ("gs-harden-wl-wait".to_owned(), e))?;
+
+        let bridge = Arc::new(WaylandGlobalShortcutsBridge::new(Arc::clone(&wl)));
+        let iso_backend = GlobalShortcutsBackend::with_deps(
+            RequestRegistry::new(),
+            sessions.clone(),
+            bridge,
+            clean_store.clone(),
+            wait_prompt,
+        );
+        let dbus = DbusDaemonGuard::spawn().map_err(|e| ("gs-harden-dbus".to_owned(), e))?;
+        let addr = dbus.address.clone();
+        let b_bg = iso_backend.clone();
+        let s_bg = sessions.clone();
+        let rt_mt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| ("gs-harden-rt".to_owned(), e.to_string()))?;
+        let res = rt_mt.block_on(async move {
+            let conn = zbus::connection::Builder::address(addr.as_str())
+                .map_err(|e| e.to_string())?
+                .name(PORTAL_BUS_NAME)
+                .map_err(|e| e.to_string())?
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            b_bg.register(&conn).await.map_err(|e| e.to_string())?;
+            let cli = zbus::connection::Builder::address(addr.as_str())
+                .map_err(|e| e.to_string())?
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let proxy = zbus::proxy::Builder::<DbusProxy<'static>>::new(&cli)
+                .destination(PORTAL_BUS_NAME)
+                .map_err(|e| e.to_string())?
+                .path(PORTAL_OBJECT_PATH)
+                .map_err(|e| e.to_string())?
+                .interface(GS_INTERFACE)
+                .map_err(|e| e.to_string())?
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let _: u32 = proxy
+                .get_property("version")
+                .await
+                .map_err(|e| e.to_string())?;
+
+            let req_c =
+                OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/harden_c")
+                    .map_err(|e| e.to_string())?;
+            let sess_h =
+                OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/harden_s")
+                    .map_err(|e| e.to_string())?;
+            let (code, _) = b_bg
+                .create_session(
+                    Some(&conn),
+                    Some(":1.401".to_owned()),
+                    req_c,
+                    sess_h.clone(),
+                    "org.tear.Harden".to_owned(),
+                    HashMap::new(),
+                )
+                .await;
+            if code != PORTAL_RESPONSE_SUCCESS {
+                return Err(format!("create_session returned {code}"));
+            }
+
+            // Wrong caller BindShortcuts must NOT persist anything.
+            let mut sc_opts = HashMap::new();
+            sc_opts.insert(
+                "preferred_trigger".to_owned(),
+                OwnedValue::from(Str::from("CTRL+ALT+m")),
+            );
+            sc_opts.insert(
+                "description".to_owned(),
+                OwnedValue::from(Str::from("Hijack")),
+            );
+            let req_b =
+                OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/request/harden_b")
+                    .map_err(|e| e.to_string())?;
+            let (wrong_code, _) = b_bg
+                .bind_shortcuts(
+                    PortalCallContext::local_caller(":1.999"),
+                    req_b,
+                    sess_h.clone(),
+                    vec![("hijack".to_owned(), sc_opts)],
+                    String::new(),
+                    HashMap::new(),
+                )
+                .await;
+            if wrong_code != PORTAL_RESPONSE_OTHER {
+                return Err(format!("wrong caller BindShortcuts returned {wrong_code}"));
+            }
+            if clean_store
+                .load()
+                .get("org.tear.Harden", "hijack")
+                .is_some()
+            {
+                return Err("wrong caller BindShortcuts persisted shortcut".to_owned());
+            }
+
+            // configure_shortcuts_and_wait cancel token must be linked to session close.
+            let b_cfg = b_bg.clone();
+            let sess_cfg = sess_h.clone();
+            let cfg_task = tokio::spawn(async move {
+                b_cfg
+                    .configure_shortcuts_and_wait(
+                        PortalCallContext::local_caller(":1.401"),
+                        sess_cfg,
+                        String::new(),
+                        HashMap::new(),
+                    )
+                    .await
+            });
+            tokio::time::timeout(SYNC_TIMEOUT, entered.notified())
+                .await
+                .map_err(|_| "configure_shortcuts prompt did not start".to_owned())?;
+            s_bg.close_session_for_caller(sess_h.as_str(), Some(":1.401"))
+                .await
+                .map_err(|e| e.to_string())?;
+            let cfg_res = tokio::time::timeout(SYNC_TIMEOUT, cfg_task)
+                .await
+                .map_err(|_| "configure_shortcuts did not cancel on session close".to_owned())?
+                .map_err(|e| e.to_string())?;
+            if cfg_res || !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err("configure_shortcuts did not observe linked session cancel".to_owned());
+            }
+
+            b_bg.close_all();
+            b_bg.clear_connection();
+            b_bg.unregister(&conn).await;
+            if proxy.get_property::<u32>("version").await.is_ok() {
+                return Err("GlobalShortcuts interface remained after unregister()".to_owned());
+            }
+            Ok(())
+        });
+        wl.shutdown();
+        res.map_err(|e| ("gs-harden-dbus".to_owned(), e))?;
+
+        // Session pause cancels active hotkey presses (#911 M1), and VT switch taints lone mods (#911 L1).
+        let mut peer = XxPeer::connect(&mut srv, "org.tear.PauseVt")
+            .map_err(|e| ("gs-pause-peer".to_owned(), e))?;
+        let mgr = peer.data.xx_mgr.clone().expect("xx_mgr");
+        let hk_btn = mgr.create_hotkey(&peer.qh, 1);
+        hk_btn.set_button_trigger(kylver_compositor::hotkeys::BTN_SIDE, 0);
+        let hk_mod = mgr.create_hotkey(&peer.qh, 2);
+        hk_mod.set_key_trigger(xkb::keysyms::KEY_Shift_L, 0);
+        for _ in 0..4 {
+            peer.flush_out();
+            srv.pump_once()
+                .map_err(|e| ("gs-pause-pump".to_owned(), e))?;
+            peer.read_in();
+        }
+        srv.state.apply_pointer_button(
+            kylver_compositor::hotkeys::BTN_SIDE,
+            ButtonState::Pressed,
+            50,
+        );
+        srv.pump_once()
+            .map_err(|e| ("gs-pause-press-pump".to_owned(), e))?;
+        peer.read_in();
+        let ev_down = peer.drain_slot(1);
+        if ev_down.triggered.is_empty() {
+            return Err((
+                "gs-pause-no-press".to_owned(),
+                "BTN_SIDE hotkey did not trigger before pause".to_owned(),
+            ));
+        }
+        srv.state.reset_input_state_for_session_pause();
+        srv.pump_once()
+            .map_err(|e| ("gs-pause-flush".to_owned(), e))?;
+        peer.read_in();
+        let ev_rel = peer.drain_slot(1);
+        if ev_rel.released.is_empty() {
+            return Err((
+                "gs-pause-no-release".to_owned(),
+                "reset_input_state_for_session_pause did not cancel active hotkey press".to_owned(),
+            ));
+        }
+
+        // Overview must suppress pointer-button hotkeys (#911 L1).
+        srv.state.dispatch(Action::ToggleOverview);
+        srv.state.apply_pointer_button(
+            kylver_compositor::hotkeys::BTN_SIDE,
+            ButtonState::Pressed,
+            60,
+        );
+        srv.state.apply_pointer_button(
+            kylver_compositor::hotkeys::BTN_SIDE,
+            ButtonState::Released,
+            70,
+        );
+        srv.pump_once().map_err(|e| ("gs-ov-pump".to_owned(), e))?;
+        peer.read_in();
+        let ev_ov = peer.drain_slot(1);
+        if !ev_ov.triggered.is_empty() {
+            return Err((
+                "gs-overview-button-fired".to_owned(),
+                format!(
+                    "pointer-button hotkey fired in overview: {:?}",
+                    ev_ov.triggered
+                ),
+            ));
+        }
+        srv.state.dispatch(Action::ToggleOverview);
+
+        // Press lone Shift_L, press VT-switch chord (Ctrl+Alt+F2), release Shift_L: must NOT fire.
+        srv.state
+            .handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Pressed, 100);
+        srv.state
+            .handle_key_event(Keycode::new(EV_LEFTCTRL + 8), KeyState::Pressed, 110);
+        srv.state
+            .handle_key_event(Keycode::new(EV_LEFTALT + 8), KeyState::Pressed, 120);
+        srv.state
+            .handle_key_event(Keycode::new(60 + 8), KeyState::Pressed, 130);
+        srv.state
+            .handle_key_event(Keycode::new(60 + 8), KeyState::Released, 140);
+        srv.state
+            .handle_key_event(Keycode::new(EV_LEFTALT + 8), KeyState::Released, 150);
+        srv.state
+            .handle_key_event(Keycode::new(EV_LEFTCTRL + 8), KeyState::Released, 160);
+        srv.state
+            .handle_key_event(Keycode::new(EV_LEFTSHIFT + 8), KeyState::Released, 170);
+        srv.state.pending_vt_switch = None;
+        srv.pump_once().map_err(|e| ("gs-vt-flush".to_owned(), e))?;
+        peer.read_in();
+        let ev_mod = peer.drain_slot(2);
+        if !ev_mod.triggered.is_empty() {
+            return Err((
+                "gs-vt-lone-mod-fired".to_owned(),
+                format!(
+                    "VT switch did not taint lone Shift_L: {:?}",
+                    ev_mod.triggered
+                ),
+            ));
         }
         Ok(())
     }

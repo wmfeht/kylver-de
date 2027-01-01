@@ -956,6 +956,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ConnectionState {
             wl_registry::Event::GlobalRemove { name } => {
                 let changes = state.globals.remove_global(name);
                 if changes.bridge_removed {
+                    state.manager_appeared = false;
                     state.manager_removed = true;
                 }
                 if changes.virtual_pointer_removed {

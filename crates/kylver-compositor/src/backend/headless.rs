@@ -564,6 +564,7 @@ impl HeadlessSetup {
             data.state.ack_headless_shell_frames();
             data.state.process_headless_captures();
             let _ = data.state.poll_capture_completions();
+            let _ = data.state.poll_portal_wallpaper_requests();
             if let Some(ref mut srv) = data.ipc {
                 let _ = srv.poll(&mut data.state);
             }

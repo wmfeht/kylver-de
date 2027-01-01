@@ -56,7 +56,8 @@ use super::{
     probes::{
         probe_axis_validation, probe_button_cap_32, probe_dbus_wire_and_wrong_caller,
         probe_eis_rejects_receiver, probe_keysym_with_shift_held, probe_restore_token_compat,
-        probe_security_context_gating,
+        probe_security_context_gating, probe_translate_and_bounds_hardening,
+        probe_virtual_input_and_restore_hardening,
     },
 };
 
@@ -344,6 +345,8 @@ pub struct PortalRemoteDesktopApp {
     locked: bool,
     now_ms: u32,
     next_seq: u64,
+    translate_probed: bool,
+    vi_probed: bool,
     pub err: Option<(String, String)>,
 }
 
@@ -456,6 +459,8 @@ impl PortalRemoteDesktopApp {
             locked: false,
             now_ms: 100,
             next_seq: 1,
+            translate_probed: false,
+            vi_probed: false,
             err: None,
         })
     }
@@ -748,6 +753,16 @@ impl PortalRemoteDesktopApp {
             }
             RemoteDesktopAction::ProbeKeysymWithShiftHeld => probe_keysym_with_shift_held(),
             RemoteDesktopAction::ProbeStartWhileLocked => self.act_probe_start_while_locked(),
+            RemoteDesktopAction::ProbeTranslateAndBoundsHardening => {
+                self.act_probe_translate_and_bounds_hardening()
+            }
+            RemoteDesktopAction::ProbeVirtualInputAndRestoreHardening => {
+                if self.vi_probed {
+                    return Ok(());
+                }
+                self.vi_probed = true;
+                probe_virtual_input_and_restore_hardening()
+            }
         }
     }
 
@@ -2099,6 +2114,287 @@ impl PortalRemoteDesktopApp {
         .map_err(|(_, msg)| ("locked-start-not-aborted".to_owned(), msg))?;
         if !was_locked {
             self.act_unlock()?;
+        }
+        Ok(())
+    }
+
+    fn act_probe_translate_and_bounds_hardening(&mut self) -> Result<(), (String, String)> {
+        if self.translate_probed {
+            return Ok(());
+        }
+        self.translate_probed = true;
+        probe_translate_and_bounds_hardening()?;
+
+        // Exercise live D-Bus strict 0|1 state, -64..=64 step clamp, diagonal EIS ScrollDiscrete,
+        // and DoNotPersist token revocation on an isolated backend/compositor stack.
+        let dir = TempDir::new().map_err(|e| ("rd-wire-tmp".to_owned(), e.to_string()))?;
+        let sock = dir.path().join("rd-harden.sock");
+        let token_path = dir.path().join("tokens.json");
+        let thumb_root = dir.path().join("thumbs");
+        let mut srv = CompositorServer::start(sock.clone(), "tear-rd-harden")
+            .map_err(|e| ("rd-harden-srv".to_owned(), e))?;
+        let mut surf = SurfacePeer::connect_and_focus(&mut srv)
+            .map_err(|e| ("rd-harden-surf".to_owned(), e))?;
+        let wl = Arc::new(
+            PortalWaylandClient::connect_socket(sock)
+                .map_err(|e| ("rd-harden-wl".to_owned(), e.to_string()))?,
+        );
+        wait_server_until(&mut srv, SYNC_TIMEOUT, |_| {
+            wl.is_connected()
+                && wl.has_bridge_manager()
+                && wl.has_global("zwlr_virtual_pointer_manager_v1")
+                && wl.has_global("zwp_virtual_keyboard_manager_v1")
+        })
+        .map_err(|e| ("rd-harden-wl-wait".to_owned(), e))?;
+        let media = Arc::new(StubMediaBackend::sample());
+        let picker = Arc::new(ControlledPicker::default());
+        picker.set(PickerMode::ApproveAll);
+        let reqs = RequestRegistry::new();
+        let sess_reg = SessionRegistry::new();
+        let store = RestoreTokenStore::load_from_path(token_path.clone(), current_unix_ms());
+        let sc = ScreenCastBackend::with_components(
+            reqs.clone(),
+            sess_reg.clone(),
+            store,
+            Arc::clone(&media) as Arc<dyn ScreenCastMediaBackend>,
+            Arc::clone(&picker) as Arc<dyn PortalPickerTransport>,
+        )
+        .with_thumbnail_root(thumb_root);
+        let rd =
+            RemoteDesktopBackend::from_screencast(&sc, reqs, sess_reg.clone(), Arc::clone(&wl));
+        let dbus = DbusDaemonGuard::spawn().map_err(|e| ("rd-harden-dbus".to_owned(), e))?;
+        let addr = dbus.address.clone();
+        let rt_mt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| ("rd-harden-rt".to_owned(), e.to_string()))?;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let rd_bg = rd.clone();
+        let sc_bg = sc.clone();
+        let sr_bg = sess_reg.clone();
+        let worker = std::thread::spawn(move || {
+            let res = rt_mt.block_on(async move {
+                let svc = zbus::connection::Builder::address(addr.as_str())
+                    .map_err(|e| e.to_string())?
+                    .name(PORTAL_BUS_NAME)
+                    .map_err(|e| e.to_string())?
+                    .build()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                sc_bg.register(&svc).await.map_err(|e| e.to_string())?;
+                rd_bg.register(&svc).await.map_err(|e| e.to_string())?;
+                let cli = zbus::connection::Builder::address(addr.as_str())
+                    .map_err(|e| e.to_string())?
+                    .build()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let proxy = DbusProxy::new(
+                    &cli,
+                    PORTAL_BUS_NAME,
+                    PORTAL_OBJECT_PATH,
+                    PORTAL_REMOTE_DESKTOP_INTERFACE,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                let empty: HashMap<String, OwnedValue> = HashMap::new();
+                let req = |tag: &str| {
+                    OwnedObjectPath::try_from(format!(
+                        "/org/freedesktop/portal/desktop/request/rdh/{tag}"
+                    ))
+                    .expect("req path")
+                };
+                let s1 =
+                    OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/rdh/s1")
+                        .map_err(|e| e.to_string())?;
+                let (c1, _): (u32, HashMap<String, OwnedValue>) = proxy
+                    .call(
+                        "CreateSession",
+                        &(req("c1"), s1.clone(), "com.rdh.App", &empty),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut sel = HashMap::new();
+                sel.insert(
+                    "types".to_owned(),
+                    OwnedValue::from(DEVICE_POINTER | DEVICE_KEYBOARD),
+                );
+                sel.insert("persist_mode".to_owned(), OwnedValue::from(2_u32));
+                let (c2, _): (u32, HashMap<String, OwnedValue>) = proxy
+                    .call(
+                        "SelectDevices",
+                        &(req("d1"), s1.clone(), "com.rdh.App", &sel),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let (c3, start_res): (u32, HashMap<String, OwnedValue>) = proxy
+                    .call("Start", &(req("s1"), s1.clone(), "com.rdh.App", "", &empty))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if c1 != PORTAL_RESPONSE_SUCCESS
+                    || c2 != PORTAL_RESPONSE_SUCCESS
+                    || c3 != PORTAL_RESPONSE_SUCCESS
+                {
+                    return Err(format!("s1 setup failed: {c1} {c2} {c3}"));
+                }
+                let tok = start_res
+                    .get("restore_token")
+                    .and_then(|v| <&str>::try_from(v).ok())
+                    .ok_or_else(|| "missing restore_token on persistent Start".to_owned())?
+                    .to_owned();
+
+                // Strict state=2 must be ignored (#912 L1), steps=500 clamped to 64 (#912 L1).
+                proxy
+                    .call::<_, _, ()>(
+                        "NotifyPointerButton",
+                        &(s1.clone(), &empty, 0x110_i32, 2_u32),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                proxy
+                    .call::<_, _, ()>(
+                        "NotifyKeyboardKeycode",
+                        &(s1.clone(), &empty, 30_i32, 2_u32),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                proxy
+                    .call::<_, _, ()>(
+                        "NotifyKeyboardKeysym",
+                        &(s1.clone(), &empty, 0x61_i32, 2_u32),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                proxy
+                    .call::<_, _, ()>(
+                        "NotifyPointerAxisDiscrete",
+                        &(s1.clone(), &empty, 0_u32, 500_i32),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                // Connect EIS and send diagonal ScrollDiscrete (#912 L2).
+                let fd: zbus::zvariant::OwnedFd = proxy
+                    .call("ConnectToEIS", &(s1.clone(), "com.rdh.App", &empty))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let eis = EisSenderClient::connect_and_negotiate(
+                    fd.into(),
+                    DEVICE_POINTER | DEVICE_KEYBOARD,
+                )
+                .await
+                .map_err(|(n, m)| format!("{n}: {m}"))?;
+                if !eis.send_scroll_discrete(120, -240, 1000) {
+                    return Err("EIS client missing Scroll interface".to_owned());
+                }
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                drop(eis);
+
+                // Redeem token with persist_mode=0 (DoNotPersist) must revoke it (#912 M5).
+                let s2 =
+                    OwnedObjectPath::try_from("/org/freedesktop/portal/desktop/session/rdh/s2")
+                        .map_err(|e| e.to_string())?;
+                let _: (u32, HashMap<String, OwnedValue>) = proxy
+                    .call(
+                        "CreateSession",
+                        &(req("c2"), s2.clone(), "com.rdh.App", &empty),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let mut sel2 = HashMap::new();
+                sel2.insert(
+                    "types".to_owned(),
+                    OwnedValue::from(DEVICE_POINTER | DEVICE_KEYBOARD),
+                );
+                sel2.insert("persist_mode".to_owned(), OwnedValue::from(0_u32));
+                sel2.insert(
+                    "restore_token".to_owned(),
+                    OwnedValue::from(zbus::zvariant::Str::from(tok.clone())),
+                );
+                let _: (u32, HashMap<String, OwnedValue>) = proxy
+                    .call(
+                        "SelectDevices",
+                        &(req("d2"), s2.clone(), "com.rdh.App", &sel2),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let (c_s2, _): (u32, HashMap<String, OwnedValue>) = proxy
+                    .call("Start", &(req("s2"), s2.clone(), "com.rdh.App", "", &empty))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if c_s2 != PORTAL_RESPONSE_SUCCESS {
+                    return Err(format!("DoNotPersist restore Start failed: {c_s2}"));
+                }
+                if RestoreTokenStore::load_from_path(token_path, current_unix_ms())
+                    .redeem("com.rdh.App", &tok, current_unix_ms())
+                    .is_some()
+                {
+                    return Err("DoNotPersist redeem did not revoke old restore token".to_owned());
+                }
+
+                sr_bg.close_all().await;
+                Ok(())
+            });
+            done_bg.store(true, std::sync::atomic::Ordering::Release);
+            res
+        });
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            let _ = srv.pump_once();
+            surf.read_in();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let wire_res = worker.join().map_err(|_| {
+            (
+                "rd-harden-join".to_owned(),
+                "rd harden thread panicked".to_owned(),
+            )
+        })?;
+        for _ in 0..8 {
+            let _ = srv.pump_once();
+            surf.read_in();
+        }
+        surf.teardown(&mut srv);
+        wl.shutdown();
+        wire_res.map_err(|e| ("rd-harden-wire".to_owned(), e))?;
+
+        if !surf.data.button_events.is_empty() || !surf.data.key_events.is_empty() {
+            return Err((
+                "rd-state-2-accepted".to_owned(),
+                format!(
+                    "strict 0|1 state rejected failed: buttons={:?} keys={:?}",
+                    surf.data.button_events, surf.data.key_events
+                ),
+            ));
+        }
+        let saw_v = surf
+            .data
+            .axis_discrete_events
+            .iter()
+            .any(|&(ax, _)| ax == 0);
+        let saw_h = surf
+            .data
+            .axis_discrete_events
+            .iter()
+            .any(|&(ax, _)| ax == 1);
+        let saw_clamped_64 = surf
+            .data
+            .axis_discrete_events
+            .iter()
+            .any(|&(ax, steps)| ax == 0 && steps == 64);
+        let saw_over_64 = surf
+            .data
+            .axis_discrete_events
+            .iter()
+            .any(|&(_, steps)| steps.abs() > 64);
+        if !saw_v || !saw_h || !saw_clamped_64 || saw_over_64 {
+            return Err((
+                "rd-diagonal-scroll-dropped".to_owned(),
+                format!(
+                    "expected both vertical (0) clamped to 64 and horizontal (1) discrete scroll events, got {:?}",
+                    surf.data.axis_discrete_events
+                ),
+            ));
         }
         Ok(())
     }

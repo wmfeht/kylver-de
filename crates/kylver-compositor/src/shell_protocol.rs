@@ -49,7 +49,8 @@ pub use panels::{
     panel_layer_name, panel_layer_rank, panel_role_name,
 };
 pub use peer::{
-    ExternalShellTrustConfig, TrustDecision, TrustRejectionReason, classify_accepted_client,
+    ExternalPortalTrustConfig, ExternalShellTrustConfig, TrustDecision, TrustRejectionReason,
+    classify_accepted_client, classify_accepted_client_with_portal, verify_external_portal_peer,
     verify_external_shell_peer,
 };
 pub use spawn::{resolve_shell_binary, spawn_trusted_shell, spawn_trusted_shell_for_state};

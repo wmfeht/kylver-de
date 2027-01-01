@@ -8,6 +8,7 @@ pub enum UriCase {
     ValidEmptyAuth,
     ValidLocalhost,
     ValidPercentSpace,
+    ValidUppercaseScheme,
     Empty,
     NonFileHttp,
     RawPath,
@@ -37,6 +38,7 @@ impl UriCase {
         Self::ValidEmptyAuth,
         Self::ValidLocalhost,
         Self::ValidPercentSpace,
+        Self::ValidUppercaseScheme,
         Self::Empty,
         Self::NonFileHttp,
         Self::RawPath,
@@ -64,7 +66,10 @@ impl UriCase {
     pub const fn is_valid(self) -> bool {
         matches!(
             self,
-            Self::ValidEmptyAuth | Self::ValidLocalhost | Self::ValidPercentSpace
+            Self::ValidEmptyAuth
+                | Self::ValidLocalhost
+                | Self::ValidPercentSpace
+                | Self::ValidUppercaseScheme
         )
     }
 }
@@ -78,6 +83,7 @@ pub enum FileCase {
     ValidWebp,
     ValidBmp,
     ValidGif,
+    ValidBidiFilename,
     Missing,
     Symlink,
     Directory,
@@ -107,6 +113,7 @@ impl FileCase {
         Self::ValidWebp,
         Self::ValidBmp,
         Self::ValidGif,
+        Self::ValidBidiFilename,
         Self::Missing,
         Self::Symlink,
         Self::Directory,
@@ -137,6 +144,7 @@ impl FileCase {
                 | Self::ValidWebp
                 | Self::ValidBmp
                 | Self::ValidGif
+                | Self::ValidBidiFilename
                 | Self::MismatchedJpegInPng
                 | Self::SymlinkParentDir
         )
@@ -151,6 +159,7 @@ impl FileCase {
             | Self::ValidWebp
             | Self::ValidBmp
             | Self::ValidGif
+            | Self::ValidBidiFilename
             | Self::MismatchedJpegInPng
             | Self::SymlinkParentDir
             | Self::CorruptPngIdat => None,
@@ -258,6 +267,7 @@ pub enum WallpaperAction {
     ProbeControlledBridge,
     ProbePersistedTargets,
     ProbeDbusWire,
+    ProbeConcurrencyAndPinning,
 }
 
 pub fn build_choices() -> Vec<Choice<WallpaperAction>> {
@@ -378,5 +388,6 @@ pub fn build_choices() -> Vec<Choice<WallpaperAction>> {
     choices.push(Choice::exact(WallpaperAction::ProbeControlledBridge).weight(2));
     choices.push(Choice::exact(WallpaperAction::ProbePersistedTargets).weight(2));
     choices.push(Choice::exact(WallpaperAction::ProbeDbusWire).weight(2));
+    choices.push(Choice::exact(WallpaperAction::ProbeConcurrencyAndPinning).weight(2));
     choices
 }

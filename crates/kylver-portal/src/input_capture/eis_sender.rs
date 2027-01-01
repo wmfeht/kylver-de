@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 use std::{
+    io,
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use reis::{
@@ -11,17 +12,19 @@ use reis::{
     handshake::EisHandshaker,
     request::{Device, DeviceCapability, EisRequest, EisRequestConverter, Seat},
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use tokio::{io::unix::AsyncFd, sync::mpsc, task::JoinHandle};
 use tracing::{debug, warn};
 
 use crate::{
     portal_wayland::{PortalInputCaptureEvent, VirtualPointerAxis},
     remote_desktop::{
-        DEVICE_TYPE_KEYBOARD, DEVICE_TYPE_POINTER, DEVICE_TYPE_TOUCHSCREEN,
-        eis_server::{attach_keymap, read_next_eis_request, register_eis_readable},
+        DEVICE_TYPE_KEYBOARD, DEVICE_TYPE_POINTER,
+        eis_server::{attach_keymap, read_next_eis_request},
     },
     request::RequestCancelToken,
 };
+
+const EIS_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone)]
 pub(super) enum EisSenderMessage {
@@ -102,9 +105,6 @@ fn advertised_capabilities(caps_mask: u32) -> reis::enumflags2::BitFlags<DeviceC
     if (caps_mask & DEVICE_TYPE_POINTER) != 0 {
         caps |= DeviceCapability::Pointer | DeviceCapability::Button | DeviceCapability::Scroll;
     }
-    if (caps_mask & DEVICE_TYPE_TOUCHSCREEN) != 0 {
-        caps |= DeviceCapability::Touch;
-    }
     caps
 }
 
@@ -145,20 +145,6 @@ fn bind_requested_devices(
         dev.resumed();
         added.push(dev.clone());
         devices.pointer = Some(dev);
-    }
-    if (granted_capabilities & DEVICE_TYPE_TOUCHSCREEN) != 0
-        && devices.touch.is_none()
-        && requested.contains(DeviceCapability::Touch)
-    {
-        let dev = seat.add_device(
-            Some("kylver-capture-touch"),
-            DeviceType::Virtual,
-            DeviceCapability::Touch.into(),
-            |_| {},
-        );
-        dev.resumed();
-        added.push(dev.clone());
-        devices.touch = Some(dev);
     }
     if devices.emulating {
         if devices.sequence == 0 {
@@ -261,6 +247,57 @@ fn dispatch_input_event(
     }
 }
 
+#[expect(
+    unsafe_code,
+    reason = "tokio requires unsafe AsyncFd::register_with_interest to uphold I/O safety"
+)]
+fn register_eis_rw(context: eis::Context) -> io::Result<AsyncFd<eis::Context>> {
+    // SAFETY: `eis::Context` owns a valid non-blocking `UnixStream` fd that is never replaced or
+    // closed while owned by this `AsyncFd`.
+    unsafe {
+        AsyncFd::register_with_interest(
+            context,
+            tokio::io::Interest::READABLE | tokio::io::Interest::WRITABLE,
+        )
+        .map_err(io::Error::from)
+    }
+}
+
+fn try_flush_eis(context: &eis::Context) -> Result<bool, io::Error> {
+    loop {
+        match context.flush() {
+            Ok(()) => return Ok(false),
+            Err(err) => {
+                let io_err = io::Error::from(err);
+                match io_err.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::WouldBlock => return Ok(true),
+                    _ => return Err(io_err),
+                }
+            }
+        }
+    }
+}
+
+async fn flush_eis_bounded(async_fd: &AsyncFd<eis::Context>, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        match try_flush_eis(async_fd.get_ref()) {
+            Ok(false) | Err(_) => return,
+            Ok(true) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                match tokio::time::timeout(remaining, async_fd.writable()).await {
+                    Ok(Ok(mut guard)) => guard.clear_ready(),
+                    _ => return,
+                }
+            }
+        }
+    }
+}
+
 async fn run_eis_sender_loop(mut cfg: EisSenderConfig) {
     let context = match eis::Context::new(cfg.stream) {
         Ok(ctx) => ctx,
@@ -269,7 +306,7 @@ async fn run_eis_sender_loop(mut cfg: EisSenderConfig) {
             return;
         }
     };
-    let async_fd = match register_eis_readable(context) {
+    let async_fd = match register_eis_rw(context) {
         Ok(fd) => fd,
         Err(err) => {
             warn!(error = %err, "failed to register reis EIS sender fd with tokio");
@@ -285,7 +322,7 @@ async fn run_eis_sender_loop(mut cfg: EisSenderConfig) {
         match handshaker.handle_request(req) {
             Ok(Some(resp)) => break resp,
             Ok(None) => {
-                let _ = async_fd.get_ref().flush();
+                flush_eis_bounded(&async_fd, EIS_SHUTDOWN_FLUSH_TIMEOUT).await;
             }
             Err(err) => {
                 debug!(error = %err, "InputCapture EIS handshake rejected");
@@ -302,7 +339,7 @@ async fn run_eis_sender_loop(mut cfg: EisSenderConfig) {
             DisconnectReason::Value,
             Some("InputCapture requires receiver EIS context"),
         );
-        let _ = connection.flush();
+        flush_eis_bounded(&async_fd, EIS_SHUTDOWN_FLUSH_TIMEOUT).await;
         return;
     }
 
@@ -314,11 +351,27 @@ async fn run_eis_sender_loop(mut cfg: EisSenderConfig) {
         sequence: u32::from(cfg.initial_active),
         ..ReceiverDevices::default()
     };
-    let _ = connection.flush();
+    let mut flush_pending = matches!(try_flush_eis(async_fd.get_ref()), Ok(true));
 
     loop {
         tokio::select! {
-            biased;
+            ready = async_fd.writable(), if flush_pending => {
+                let Ok(mut guard) = ready else {
+                    break;
+                };
+                match try_flush_eis(guard.get_inner()) {
+                    Ok(still_pending) => {
+                        flush_pending = still_pending;
+                        if still_pending {
+                            guard.clear_ready();
+                        }
+                    }
+                    Err(err) => {
+                        debug!(error = %err, "InputCapture EIS flush error; closing client");
+                        break;
+                    }
+                }
+            }
             () = cfg.cancel.cancelled() => break,
             maybe_msg = cfg.event_rx.recv() => {
                 let Some(msg) = maybe_msg else {
@@ -329,7 +382,13 @@ async fn run_eis_sender_loop(mut cfg: EisSenderConfig) {
                     EisSenderMessage::StopEmulating => devices.stop_emulating(),
                     EisSenderMessage::Input(ev) => dispatch_input_event(&connection, &devices, ev),
                 }
-                let _ = connection.flush();
+                match try_flush_eis(async_fd.get_ref()) {
+                    Ok(still_pending) => flush_pending = still_pending,
+                    Err(err) => {
+                        debug!(error = %err, "InputCapture EIS flush error; closing client");
+                        break;
+                    }
+                }
             }
             maybe_req = read_next_eis_request(&async_fd, &cfg.cancel) => {
                 let Some(raw_req) = maybe_req else {
@@ -338,6 +397,7 @@ async fn run_eis_sender_loop(mut cfg: EisSenderConfig) {
                 if let Err(err) = converter.handle_request(raw_req) {
                     debug!(error = %err, "InputCapture EIS protocol error; closing client");
                     connection.disconnected(DisconnectReason::Protocol, Some("invalid EIS request"));
+                    flush_eis_bounded(&async_fd, EIS_SHUTDOWN_FLUSH_TIMEOUT).await;
                     break;
                 }
                 let mut should_exit = false;
@@ -365,7 +425,13 @@ async fn run_eis_sender_loop(mut cfg: EisSenderConfig) {
                         _ => {}
                     }
                 }
-                let _ = connection.flush();
+                match try_flush_eis(async_fd.get_ref()) {
+                    Ok(still_pending) => flush_pending = still_pending,
+                    Err(err) => {
+                        debug!(error = %err, "InputCapture EIS flush error; closing client");
+                        break;
+                    }
+                }
                 if should_exit {
                     break;
                 }
@@ -373,11 +439,18 @@ async fn run_eis_sender_loop(mut cfg: EisSenderConfig) {
         }
     }
 
+    while let Ok(msg) = cfg.event_rx.try_recv() {
+        match msg {
+            EisSenderMessage::StartEmulating => {}
+            EisSenderMessage::StopEmulating => devices.stop_emulating(),
+            EisSenderMessage::Input(ev) => dispatch_input_event(&connection, &devices, ev),
+        }
+    }
     devices.stop_emulating();
     if cfg.cancel.is_cancelled() {
         connection.disconnected(DisconnectReason::Disconnected, None);
     }
-    let _ = connection.flush();
+    flush_eis_bounded(&async_fd, EIS_SHUTDOWN_FLUSH_TIMEOUT).await;
 }
 
 pub(super) fn spawn_eis_sender(cfg: EisSenderConfig) -> JoinHandle<()> {

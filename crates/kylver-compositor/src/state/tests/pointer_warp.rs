@@ -1214,8 +1214,8 @@ fn gates_warp_on_session_lock_overview_grab_dnd_input_capture_and_allows_shortcu
     let _trusted_server = fix
         .display
         .handle()
-        .insert_client(sock, Arc::new(ClientState::trusted_shell()))
-        .expect("insert trusted shell");
+        .insert_client(sock, Arc::new(ClientState::trusted_portal()))
+        .expect("insert trusted portal");
     let conn = Connection::from_socket(peer).expect("connect shell");
     let mut queue = conn.new_event_queue::<TrustedShellClient>();
     let shell_qh = queue.handle();

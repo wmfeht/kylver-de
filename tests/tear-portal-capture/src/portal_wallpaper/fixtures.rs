@@ -272,6 +272,7 @@ pub struct WallpaperFixtures {
     pub valid_webp: PathBuf,
     pub valid_bmp: PathBuf,
     pub valid_gif: PathBuf,
+    pub valid_bidi_png: PathBuf,
     pub missing: PathBuf,
     pub symlink_png: PathBuf,
     pub dir_png: PathBuf,
@@ -340,6 +341,12 @@ impl WallpaperFixtures {
             .map_err(|e| format!("write bmp: {e}"))?;
         let valid_gif = root.join("anim.gif");
         fs::write(&valid_gif, encode_gif_1x1()).map_err(|e| format!("write gif: {e}"))?;
+        let valid_bidi_png = root.join("photo\u{202e}gnp.png");
+        fs::write(
+            &valid_bidi_png,
+            encode_png_rgba(12, 12, [0x44, 0xaa, 0x88, 0xff]),
+        )
+        .map_err(|e| format!("write bidi png: {e}"))?;
 
         let missing = root.join("missing.png");
         let symlink_png = root.join("link.png");
@@ -429,6 +436,7 @@ impl WallpaperFixtures {
             valid_webp,
             valid_bmp,
             valid_gif,
+            valid_bidi_png,
             missing,
             symlink_png,
             dir_png,
@@ -459,6 +467,7 @@ impl WallpaperFixtures {
             FileCase::ValidWebp => &self.valid_webp,
             FileCase::ValidBmp => &self.valid_bmp,
             FileCase::ValidGif => &self.valid_gif,
+            FileCase::ValidBidiFilename => &self.valid_bidi_png,
             FileCase::Missing => &self.missing,
             FileCase::Symlink => &self.symlink_png,
             FileCase::Directory => &self.dir_png,
@@ -486,6 +495,7 @@ impl WallpaperFixtures {
             UriCase::ValidEmptyAuth => file_uri(&self.valid_png_small),
             UriCase::ValidLocalhost => format!("file://localhost{valid_path}"),
             UriCase::ValidPercentSpace => file_uri(&self.valid_png_space),
+            UriCase::ValidUppercaseScheme => format!("FILE://{valid_path}"),
             UriCase::Empty => String::new(),
             UriCase::NonFileHttp => format!("https://example.com{valid_path}"),
             UriCase::RawPath => self.valid_png_small.to_string_lossy().into_owned(),
@@ -531,4 +541,32 @@ pub fn count_entries(dir: &Path) -> Result<usize, String> {
         }
     }
     Ok(count)
+}
+
+pub fn verify_pinned_root(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        return Ok(());
+    }
+    use std::os::unix::fs::PermissionsExt;
+    for entry in fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
+        let path = entry.path();
+        let meta =
+            fs::symlink_metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if meta.file_type().is_dir() {
+            return Err(format!("leftover preview directory {}", path.display()));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!("unexpected non-file entry {}", path.display()));
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("wp-") {
+            return Err(format!("unexpected temp/non-pinned file {name}"));
+        }
+        let mode = meta.permissions().mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!("pinned file {name} has mode {mode:o}, want 600"));
+        }
+    }
+    Ok(())
 }

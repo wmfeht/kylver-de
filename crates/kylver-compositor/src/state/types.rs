@@ -353,6 +353,8 @@ pub struct ClientState {
     pub compositor_state: CompositorClientState,
     pub is_trusted_shell: bool,
     pub trusted_shell_pid: Option<i32>,
+    pub is_trusted_portal: bool,
+    pub trusted_portal_pid: Option<i32>,
     pub security_context: Option<SecurityContext>,
     disconnected: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -364,6 +366,8 @@ impl ClientState {
             compositor_state: CompositorClientState::default(),
             is_trusted_shell: true,
             trusted_shell_pid: None,
+            is_trusted_portal: false,
+            trusted_portal_pid: None,
             security_context: None,
             disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -375,6 +379,34 @@ impl ClientState {
             compositor_state: CompositorClientState::default(),
             is_trusted_shell: true,
             trusted_shell_pid: Some(pid),
+            is_trusted_portal: false,
+            trusted_portal_pid: None,
+            security_context: None,
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[must_use]
+    pub fn trusted_portal() -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            is_trusted_shell: false,
+            trusted_shell_pid: None,
+            is_trusted_portal: true,
+            trusted_portal_pid: None,
+            security_context: None,
+            disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    #[must_use]
+    pub fn trusted_external_portal(pid: i32) -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            is_trusted_shell: false,
+            trusted_shell_pid: None,
+            is_trusted_portal: true,
+            trusted_portal_pid: Some(pid),
             security_context: None,
             disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
@@ -386,6 +418,8 @@ impl ClientState {
             compositor_state: CompositorClientState::default(),
             is_trusted_shell: false,
             trusted_shell_pid: None,
+            is_trusted_portal: false,
+            trusted_portal_pid: None,
             security_context: Some(context),
             disconnected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }

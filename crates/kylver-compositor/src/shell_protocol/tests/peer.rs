@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::shell_protocol::{ExternalPortalTrustConfig, classify_accepted_client_with_portal};
 
 #[test]
 fn verify_peer_identity_accepts_matching_uid_and_canonical_or_symlink_exe() {
@@ -292,5 +293,46 @@ fn external_shell_trust_tracks_live_local_override_unless_pinned() {
     assert_eq!(
         effective_expected_exe(&pinned_by_hint, Some(system_exe), Some(&home)),
         pinned_hint
+    );
+}
+
+#[test]
+fn classify_accepted_client_with_portal_trusts_portal_across_all_modes() {
+    let current_exe = std::env::current_exe().expect("resolve current test executable");
+    let current_uid = getuid();
+    let current_pid = i32::try_from(std::process::id()).expect("current pid fits i32");
+
+    let matching_portal = ExternalPortalTrustConfig {
+        expected_uid: current_uid,
+        expected_exe: current_exe.clone(),
+        allow_dynamic_resolve: false,
+    };
+    let (server_sock, _client_sock) = UnixStream::pair().expect("create UnixStream pair");
+
+    for mode in [
+        ShellOwnershipMode::CompositorOwned,
+        ShellOwnershipMode::Disabled,
+        ShellOwnershipMode::ExternalSystemd,
+    ] {
+        let client =
+            classify_accepted_client_with_portal(&server_sock, mode, None, Some(&matching_portal));
+        assert!(client.is_trusted_portal, "mode {mode:?} must trust portal");
+        assert!(!client.is_trusted_shell, "portal must not gain shell role");
+        assert_eq!(client.trusted_portal_pid, Some(current_pid));
+    }
+
+    let wrong_uid = ExternalPortalTrustConfig {
+        expected_uid: Uid::from_raw(current_uid.as_raw().wrapping_add(1)),
+        expected_exe: current_exe,
+        allow_dynamic_resolve: false,
+    };
+    assert!(
+        !classify_accepted_client_with_portal(
+            &server_sock,
+            ShellOwnershipMode::CompositorOwned,
+            None,
+            Some(&wrong_uid),
+        )
+        .is_trusted_portal
     );
 }
