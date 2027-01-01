@@ -11,9 +11,30 @@ use smithay::{
 use super::{
     MAX_STORED_ICON_DIMENSION, MAX_TOPLEVEL_ICON_DIMENSION, ToplevelIconState, WindowIconRecord,
     cache::PngSpec,
-    decode::{decode_pixel_premul_rgba, unpremultiply_rgba, validate_shm_icon_layout},
+    decode::{
+        ShmIconView, decode_pixel_premul_rgba, read_shm_downscaled, unpremultiply_rgba,
+        validate_shm_icon_layout,
+    },
 };
 use crate::state::KylverState;
+
+fn build_padded_shm_bytes(
+    dim: usize,
+    offset: usize,
+    row_pad: usize,
+    pixel_at: impl Fn(usize, usize) -> u32,
+) -> (Vec<u8>, usize) {
+    let stride = dim * 4 + row_pad;
+    let mut bytes = vec![0xDE_u8; offset + stride * dim];
+    for y in 0..dim {
+        let row_start = offset + y * stride;
+        for x in 0..dim {
+            let start = row_start + x * 4;
+            bytes[start..start + 4].copy_from_slice(&pixel_at(x, y).to_ne_bytes());
+        }
+    }
+    (bytes, stride)
+}
 
 #[test]
 fn validate_shm_icon_layout_accepts_large_square_up_to_limit_and_rejects_above() {
@@ -74,13 +95,71 @@ fn premul_pixel_decode_and_unpremultiply_preserve_transparency_semantics() {
         )),
         [255, 255, 128, 64]
     );
-    // Averaging opaque white [255, 255, 255, 255] with transparent [0, 0, 0, 0] in premul space
-    // yields pure white at ~50% alpha with no dark fringe.
     assert_eq!(
         unpremultiply_rgba([128, 128, 128, 128]),
         [255, 255, 255, 128]
     );
     assert_eq!(MAX_STORED_ICON_DIMENSION, 256);
+}
+
+#[test]
+fn downscale_handles_unaligned_padded_mixed_premul_and_boundary_dimensions() {
+    // 512x512 with odd unaligned offset=3, row_pad=5, and 50/50 opaque white + transparent-stale-red
+    // per 2x2 box averages in premul space to pure white at ~50% alpha with zero red bleed.
+    let (bytes, stride) = build_padded_shm_bytes(512, 3, 5, |x, y| {
+        if (x + y) % 2 == 0 {
+            0xFFFF_FFFF
+        } else {
+            0x00FF_0000
+        }
+    });
+    let data = BufferData {
+        offset: 3,
+        width: 512,
+        height: 512,
+        stride: stride as i32,
+        format: wl_shm::Format::Argb8888,
+    };
+    let view = ShmIconView::from_slice(&bytes, &data).expect("padded view");
+    let out = read_shm_downscaled(&view, MAX_STORED_ICON_DIMENSION);
+    assert_eq!(out.len(), (MAX_STORED_ICON_DIMENSION as usize).pow(2) * 4);
+    assert_eq!(&out[..4], &[255, 255, 255, 128]);
+    assert_eq!(&out[out.len() - 4..], &[255, 255, 255, 128]);
+
+    // Boundary dimensions: 257 (minimal downscale), 1025 (step transition 1->2), 2048 (strided).
+    for (dim, format, word, expected) in [
+        (
+            257usize,
+            wl_shm::Format::Xrgb8888,
+            0x5511_2233u32,
+            [0x11, 0x22, 0x33, 255],
+        ),
+        (
+            1025usize,
+            wl_shm::Format::Abgr8888,
+            0xFF33_2211u32,
+            [0x11, 0x22, 0x33, 255],
+        ),
+        (
+            2048usize,
+            wl_shm::Format::Xbgr8888,
+            0xAA44_5566u32,
+            [0x66, 0x55, 0x44, 255],
+        ),
+    ] {
+        let (buf, st) = build_padded_shm_bytes(dim, 1, 3, |_, _| word);
+        let bd = BufferData {
+            offset: 1,
+            width: dim as i32,
+            height: dim as i32,
+            stride: st as i32,
+            format,
+        };
+        let v = ShmIconView::from_slice(&buf, &bd).expect("boundary view");
+        let rgba = read_shm_downscaled(&v, MAX_STORED_ICON_DIMENSION);
+        assert_eq!(&rgba[..4], &expected, "dim={dim} start");
+        assert_eq!(&rgba[rgba.len() - 4..], &expected, "dim={dim} end");
+    }
 }
 
 #[test]

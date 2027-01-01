@@ -753,6 +753,12 @@ fn dispatch_connected_probe(
         IconProbeKind::OversizedDownscaled4096AndSourceKeying => {
             super::probes_oversized::run_oversized_4096_and_source_keying_probe(app, cli, client_id)
         }
+        IconProbeKind::OversizedPaddedMixedPremulAndStrided => {
+            super::probes_oversized::run_oversized_padded_premul_and_strided_probe(app, cli)
+        }
+        IconProbeKind::OversizedMultiSelectionAndReplacement => {
+            super::probes_oversized::run_oversized_multi_selection_and_replacement_probe(app, cli)
+        }
         IconProbeKind::RetainedUnmappedRgbaQuota => {
             super::probes_quotas::run_retained_unmapped_rgba_quota_probe(app, cli, client_id)
         }
@@ -771,6 +777,8 @@ fn checks_quota_reset(kind: IconProbeKind) -> bool {
             | IconProbeKind::RetainedUnmappedRgbaQuota
             | IconProbeKind::OversizedDownscaled786
             | IconProbeKind::OversizedDownscaled4096AndSourceKeying
+            | IconProbeKind::OversizedPaddedMixedPremulAndStrided
+            | IconProbeKind::OversizedMultiSelectionAndReplacement
     )
 }
 

@@ -70,7 +70,7 @@ impl Cacheable for ToplevelIconCachedState {
             };
         }
         Self {
-            icon: self.icon.clone(),
+            icon: self.icon.take(),
             explicit_update: true,
         }
     }

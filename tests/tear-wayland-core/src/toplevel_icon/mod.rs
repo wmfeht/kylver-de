@@ -35,6 +35,8 @@ pub enum IconProbeKind {
     InvalidOversizedOverMax,
     OversizedDownscaled786,
     OversizedDownscaled4096AndSourceKeying,
+    OversizedPaddedMixedPremulAndStrided,
+    OversizedMultiSelectionAndReplacement,
     InvalidTooManyBuffers,
     InvalidTotalBytesExceeded,
     NoBufferOnPrematureDestroy,
@@ -58,7 +60,7 @@ pub enum IconProbeKind {
 }
 
 impl IconProbeKind {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 34] = [
         Self::ImmutableSetName,
         Self::ImmutableAddBuffer,
         Self::ImmutableEmptyIconSetName,
@@ -71,6 +73,8 @@ impl IconProbeKind {
         Self::InvalidOversizedOverMax,
         Self::OversizedDownscaled786,
         Self::OversizedDownscaled4096AndSourceKeying,
+        Self::OversizedPaddedMixedPremulAndStrided,
+        Self::OversizedMultiSelectionAndReplacement,
         Self::InvalidTooManyBuffers,
         Self::InvalidTotalBytesExceeded,
         Self::NoBufferOnPrematureDestroy,
